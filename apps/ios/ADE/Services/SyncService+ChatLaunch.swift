@@ -78,8 +78,68 @@ func syncShouldUseChatLaunch(
   hostAdvertisesStartLaunch && !knownUnsupported && canSendLiveRequests
 }
 
+/// The request to continue a retained CLI never left this phone.
+struct CloudCliNotSent: Error {}
+
+/// Desktop `sameRepository`: the same address, or two addresses that one live
+/// account project with a stable identity lists (a renamed repository).
+func cloudSameRepository(_ left: String?, _ right: String?, projects: [AccountProject]) -> Bool {
+  let left = AccountProject.normalizeCloudOrigin(left ?? "")
+  let right = AccountProject.normalizeCloudOrigin(right ?? "")
+  guard !left.isEmpty, !right.isEmpty else { return false }
+  if left == right { return true }
+  return projects.contains { project in
+    guard project.isLive, project.repoId != nil || nonEmptyTrimmed(project.stableId) != nil else { return false }
+    let addresses = Set(([project.repoKey] + project.aliases).map(AccountProject.normalizeCloudOrigin))
+    return addresses.contains(left) && addresses.contains(right)
+  }
+}
+
 @MainActor
 extension SyncService {
+  /// Use the same lane/project precedence as command dispatch. A machine's
+  /// fleet key is local to this phone, its account key owns the preference.
+  func checkNewChatConnection(
+    _ fields: [String: Any], choice: NewChatConnectionChoice?, targetProjectId: String?, cli: Bool = false
+  ) throws {
+    let provider = fields["provider"] as? String ?? ""
+    let pin = fields["connectionKeyVersion"]
+    guard (pin == nil || pin is String), pin as? String == choice?.connectionKeyVersion else {
+      throw NSError(domain: "ADE", code: 46, userInfo: [NSLocalizedDescriptionKey: "Choose the API key again before sending."])
+    }
+    if choice?.openCodeSelection != nil || fields["openCodeSelection"] != nil {
+      guard let selected = choice?.openCodeSelection,
+            fields["openCodeSelection"] as? [String: String] == selected.wireFields,
+            fields["model"] == nil || fields["model"] as? String == fields["modelId"] as? String else {
+        throw NSError(domain: "ADE", code: 46, userInfo: [
+          NSLocalizedDescriptionKey: "Choose the OpenCode sign-in or Console plan and model together."
+        ])
+      }
+    }
+    let launch = NewChatConnectionLaunch(
+      provider: provider, modelId: fields["modelId"] as? String ?? "", cli: cli,
+      presetId: fields["presetId"] as? String, instanceId: fields["instanceId"] as? String,
+      credentialId: fields["credentialId"] as? String, cloudKeyVersion: fields["cloudKeyVersion"] as? String,
+      disableAutomaticApiKey: fields["disableAutomaticApiKey"] as? Bool == true, choice: choice
+    )
+    let fleetKey = syncFleetTargetMachineKey(
+      targetProjectId: targetProjectId, laneId: fields["laneId"] as? String, workspaceMachineKey: workspaceMachineKey
+    ) ?? workspaceMachineKey
+    let account = AccountService.shared
+    let key = account.accountMachineKey(forFleetKey: fleetKey) ?? fleetKey
+    let cloud = isCloudFleetKey(fleetKey) || isADECloudMachineKey(key) || key == ADECloudMachine.id
+    let keptSeparate = !cloud && account.identity != nil && (account.verifiedMachine(forFleetKey: fleetKey)?.keptSeparate ?? true)
+    let store = ApiConnectionsStore.shared
+    if let issue = launch.issue(
+      machineKey: cloud ? ADECloudMachine.id : key, keptSeparate: keptSeparate,
+      connections: store.connections, preferences: store.preferences, loaded: store.loaded,
+      cloudSignIns: cloud ? AccountCloudLaunchStore.shared.currentAccountSignIns : nil,
+      signedIn: account.identity != nil, nativeKeys: store.nativeKeys
+    ) {
+      throw NSError(domain: "ADE", code: 46, userInfo: [NSLocalizedDescriptionKey: issue])
+    }
+  }
+
   /// True when a new auto-lane chat can go through `chat.startLaunch`. Older
   /// hosts do not advertise it and keep the chained flow unchanged; offline
   /// launches also take the chained flow, which already knows how to queue.
@@ -154,6 +214,10 @@ extension SyncService {
       requestedCwd: nil,
       presetId: request.chat.presetId,
       instanceId: request.chat.instanceId,
+      credentialId: request.chat.credentialId,
+      cloudKeyVersion: request.chat.cloudKeyVersion,
+      disableAutomaticApiKey: request.chat.disableAutomaticApiKey == true,
+      connectionChoice: request.chat.connectionChoice,
       lead: request.chat.lead
     )
     chatLaunchStore.updateLocal(launchId: request.launchId) { state in
@@ -177,7 +241,7 @@ extension SyncService {
     return snapshot
   }
 
-  private func sendChatLaunchStart(launchId: String) async {
+  private func sendChatLaunchStart(launchId: String, retry: Bool = false) async {
     let state = chatLaunchStore.localState(launchId: launchId)
     guard var local = state.request, !state.startInFlight else { return }
     let scope = chatLaunchScope(launchId: launchId)
@@ -203,6 +267,13 @@ extension SyncService {
       if !attachments.isEmpty {
         chatLaunchStore.update(launchId: launchId) { $0.prompt.attachments = attachments }
       }
+      if retry, local.request.chat.connectionChoice != nil || ConnectionRoute.isConnectionRoute(local.request.chat.presetId) {
+        await ApiConnectionsStore.shared.load(using: self, force: true)
+      } else {
+        await ApiConnectionsStore.shared.prepareForLaunch(
+          provider: local.request.chat.provider, presetId: local.request.chat.presetId, using: self
+        )
+      }
       if chatLaunchTakeCancelledWhileStarting(launchId: launchId) {
         // Deleted while its attachments resolved: nothing reached the host.
         chatLaunchStore.forgetLocalRequest(launchId: launchId)
@@ -213,8 +284,11 @@ extension SyncService {
         createArgs: local.createArgs,
         attachments: attachments
       )
+      let create = local.createArgs
+      let choice = local.request.chat.connectionChoice
       guard let response = try await chatLaunchCommandWakingCloud(launchId: launchId, projectId: scope.projectId, send: {
-        try await self.performCommandRequest(
+        try self.checkNewChatConnection(create, choice: choice, targetProjectId: scope.projectId)
+        return try await self.performCommandRequest(
           action: "chat.startLaunch",
           args: args,
           disconnectOnTimeout: false,
@@ -361,7 +435,7 @@ extension SyncService {
         snapshot.phase = .running
         snapshot.error = nil
       }
-      await sendChatLaunchStart(launchId: launchId)
+      await sendChatLaunchStart(launchId: launchId, retry: true)
       return
     }
     try await sendChatLaunchAction("chat.retryLaunch", launchId: launchId)
@@ -373,13 +447,13 @@ extension SyncService {
     try await sendChatLaunchAction("chat.startLaunchNow", launchId: launchId)
   }
 
-  /// `startChatLaunchNow` for a cloud launch the phone knows only from the
+  /// `chat.startLaunchNow` for a cloud launch the phone knows only from the
   /// account server: sent to the launch's own computer, in its copy of the
   /// project. The computer is connected already (`connectLaunchedCloudComputer`);
   /// its project list may land a moment later.
   func startCloudLaunchNow(launchId: String, instanceId: String, origin: String?) async throws {
     guard let accountKey = cloudServerInstances.first(where: { $0.id == instanceId })?.machineKey else {
-      throw NSError(domain: "ADE", code: 44, userInfo: [NSLocalizedDescriptionKey: "This chat's computer is gone. Retry starts the chat again."])
+      throw NSError(domain: "ADE", code: 44, userInfo: [NSLocalizedDescriptionKey: "\(Brand.cloudName) doesn't list this chat's computer right now. Try again in a moment."])
     }
     let fleetKey = cloudFleetKey(accountMachineKey: accountKey)
     let identity = workRepoIdentity(originUrl: origin)
@@ -389,7 +463,7 @@ extension SyncService {
       // The computer the app is on needs the name too: the tabs may show
       // another of its projects, or an account project no copy serves.
       var listed: [(projectId: String, rootPath: String?, identity: String?)] = []
-      if fleetKey == focusedMachineKey {
+      if fleetKey == workspaceMachineKey {
         for project in projects {
           listed.append((project.id, project.rootPath, workRepoIdentity(owner: project.repoOwner, name: project.repoName)))
         }
@@ -403,7 +477,7 @@ extension SyncService {
       // A launch's computer holds one project; a kept one may hold more.
       if match == nil, listed.count == 1 { match = listed.first }
       // A computer that names no repository: the project the tabs show there.
-      if match == nil, fleetKey == focusedMachineKey {
+      if match == nil, fleetKey == workspaceMachineKey {
         match = listed.first { $0.projectId == activeProjectId && $0.identity == nil }
       }
       if let match {
@@ -423,6 +497,53 @@ extension SyncService {
     )
     guard response is [String: Any] else {
       throw NSError(domain: "ADE", code: 44, userInfo: [NSLocalizedDescriptionKey: "The computer no longer has this start. Retry starts the chat again."])
+    }
+  }
+
+  /// Resolve from the live roster only. A computer can host multiple checkouts
+  /// of a repository, and a foreground project may change during sign-in.
+  func cliRecoveryTarget(_ recovery: CloudCliRecovery) -> (host: ProviderAccountsHost, project: RemoteRosterProject)? {
+    guard let instance = cloudServerInstances.first(where: { $0.id == recovery.instanceId }),
+          !instance.isGone, instance.machineKey?.lowercased() == recovery.machineKey,
+          instance.laneId == nil || instance.laneId == recovery.laneId,
+          let host = connectedProviderHost(instanceId: instance.id), host.providerAccountsConnected,
+          host.supportsProviderAccountsAction(CloudCliRecovery.action),
+          machineAllowsPhoneAction(CloudCliRecovery.action, onMachine: cloudFleetKey(accountMachineKey: recovery.machineKey)),
+          !recovery.origin.isEmpty else { return nil }
+    let roster = (host as? MachineConnection)?.rosterProjects ?? rosterProjects
+    let accountProjects = AccountProjectStore.shared.liveProjects
+    let matches = roster.filter {
+      cloudSameRepository($0.repoOriginUrl, recovery.origin, projects: accountProjects) &&
+        $0.lanes.contains { $0.id == recovery.laneId }
+    }
+    guard matches.count == 1, let project = matches.first, nonEmptyTrimmed(project.projectId) != nil else { return nil }
+    return (host, project)
+  }
+
+  /// Never enqueue or retry after a lost reply. Only the account's status
+  /// endpoint can promote the saved row to an openable session.
+  func continueCloudCli(_ recovery: CloudCliRecovery, target: CloudCliSignInTarget) async throws {
+    guard !Task.isCancelled, let current = cliRecoveryTarget(recovery),
+          target.host === current.host, target.projectId == current.project.projectId,
+          target.rootPath == current.project.rootPath else { throw CloudCliNotSent() }
+    let args: [String: Any] = ["launchId": recovery.launchId, "instanceId": recovery.instanceId, "laneId": recovery.laneId]
+    if let link = current.host as? MachineConnection {
+      do {
+        _ = try await link.sendCommand(action: CloudCliRecovery.action, args: args,
+          projectId: target.projectId, projectRootPath: target.rootPath, queueWhenOffline: false, disconnectOnTimeout: false)
+      } catch let error as NSError where error.domain == "ADE" && error.code == 14
+        && error.userInfo["ADEErrorCode"] as? String == "not_connected" {
+        // The link's own check before it sends. A computer's answer is code 17,
+        // and a link lost after the send carries no `not_connected`.
+        throw CloudCliNotSent()
+      }
+    } else if current.host === self {
+      guard canSendLiveRequests() else { throw CloudCliNotSent() }
+      _ = try await performCommandRequest(action: CloudCliRecovery.action, args: args,
+        disconnectOnTimeout: false, targetProjectId: target.projectId, targetProjectRootPath: target.rootPath,
+        fallbackToActiveProjectScope: false, isRouted: true)
+    } else {
+      throw CloudCliNotSent()
     }
   }
 
@@ -769,7 +890,7 @@ extension SyncService {
     do {
       return try await send()
     } catch where syncLaunchWaitsForCloudWake(error) {
-      let fleetKey = syncFleetParseMarkedProjectId(projectId)?.machineKey ?? focusedMachineKey
+      let fleetKey = syncFleetParseMarkedProjectId(projectId)?.machineKey ?? workspaceMachineKey
       guard let fleetKey, isCloudFleetKey(fleetKey),
             let accountKey = cloudAccountMachineKey(fleetKey: fleetKey)
       else { throw error }

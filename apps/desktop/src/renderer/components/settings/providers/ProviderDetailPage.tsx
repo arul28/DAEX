@@ -10,7 +10,7 @@
  *   on the left, the provider's own settings, compaction, API keys and the
  *   initial context window on the right, all about the computer picked. For
  *   Claude and Codex the computer's account choice (which account new chats
- *   use, Smart balance, Auto-start) heads it.
+ *   use, and Smart balance for Claude) heads it.
  *
  * The page's scope is This computer. Another computer's details and sign-in
  * run under that computer's own scope (`OnComputer`), so nothing they do can
@@ -48,7 +48,7 @@ import { OfflineDetails, ProviderDetailsBody, ProviderSignInControls } from "./P
 import { multiAccountOf, scopeComputerIn, showsAuthActions, signInLivesInDetails, signInsProviderOf, whereProviderOf } from "./providerPageModel";
 
 /** Edits the page's link in place (`replace`), so Back never steps through the edit. */
-function useReplaceSearch(): (edit: (params: URLSearchParams) => void) => void {
+export function useReplaceSearch(): (edit: (params: URLSearchParams) => void) => void {
   const location = useLocation();
   const navigate = useNavigate();
   const locationRef = useRef(location);
@@ -65,7 +65,7 @@ function useReplaceSearch(): (edit: (params: URLSearchParams) => void) => void {
  * "Add account" on another computer's page opens its sheet once (`?add=1`),
  * and leaves the link without it, so Back or a reload never opens it again.
  */
-function useAddAccountLink(): (() => void) | null {
+export function useAddAccountLink(): (() => void) | null {
   const [params] = useSearchParams();
   const replaceSearch = useReplaceSearch();
   const asked = params.get("add") === "1";
@@ -76,7 +76,7 @@ function useAddAccountLink(): (() => void) | null {
  * Top-bar signed-out chip (`?account=<instanceId>`): focuses that account's
  * card once and clears the param so Back or a reload never re-triggers it.
  */
-function useFocusAccountLink(): { instanceId: string; onHandled: () => void } | null {
+export function useFocusAccountLink(): { instanceId: string; onHandled: () => void } | null {
   const [params] = useSearchParams();
   const replaceSearch = useReplaceSearch();
   const instanceId = params.get("account")?.trim() || null;
@@ -87,7 +87,7 @@ function useFocusAccountLink(): { instanceId: string; onHandled: () => void } | 
 }
 
 /** A part of the page drawn under another computer's scope: its Details, or a sign-in for a new account there. */
-export type ProviderComputerPart = "details" | "signin";
+export type ProviderComputerPart = "details" | "signin" | "machine" | "catalog";
 /** How the page shows a part of the provider on another of the person's computers: under that computer's own scope (`ProvidersSection`). */
 export type ProviderOnComputerView = ComponentType<{ providerId: string; machine: ProjectMachine; part: ProviderComputerPart }>;
 

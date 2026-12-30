@@ -108,7 +108,8 @@ namespaces over the wire. Notable rules per family:
 - **`account.getMachineInventory`** — viewer-allowed, token-free, only for an
   online connected machine.
 - **`providerAccounts.*`** (runtime) — `list`, `getSettings`, `refresh` are
-  viewer-allowed; changes and sign-in reads (link, device code) are
+  viewer-allowed; changes and sign-in reads (kept for older clients; current
+  Claude and Codex sign-ins use `pty.authTerminal` private terminals) are
   controller-only. `providerAccountRemoteCommands.ts` forwards each to the
   `provider_instances` action domain.
 - **`usage.*`** — `getAdeStats` (`scope` `account`/`machine`/`project`; `force`
@@ -154,18 +155,18 @@ namespaces over the wire. Notable rules per family:
 - **`cto.*`** — session and identity, home machine, memory, archive, Linear
   reads and the phone's Linear OAuth pair (`startLinearMobileOAuth` /
   `completeLinearMobileOAuth`; DAEX Web starts with `startLinearWebOAuth`).
-  `cto.clearLinearToken` is a connection write (below); `cto.setLinearToken` is
-  for this computer only.
+  `cto.setLinearToken` and `cto.clearLinearToken` are the person's writes (below).
   `cto.getAttention` is strictly read-only (never creates a CTO session). See
   [Linear integration](../linear-integration/README.md#connecting-and-managing-from-mobile).
-- **Connection writes** — `cto.clearLinearToken`, `jira.connect`,
-  `jira.disconnect` and the `appStoreConnect.*` changes are `controllerAllowed`
-  and never queueable: a key must not wait in an outbox, and a late disconnect
-  could remove a newer connection. A desktop, a VPS and a lane-share guest get
-  `forbidden_command` on both ingresses. The brain keeps only a hash of the
-  arguments, in memory, so a Jira token reaches no log, answer or ledger. The
-  other `jira.*` reads are viewer-allowed; Jira issue writes are for this
-  computer only.
+- **Connection and Jira issue writes** — `cto.setLinearToken`,
+  `cto.clearLinearToken`, `jira.connect`, `jira.disconnect`, `jira.addComment`,
+  `jira.updateIssue`, `jira.transitionIssue`, `jira.createIssue` and the
+  `appStoreConnect.*` changes are `controllerAllowed` and never queueable: a key
+  must not wait in an outbox, and a late change could undo a newer one. A desktop,
+  a VPS and a lane-share guest get `forbidden_command` on both ingresses. The
+  brain keeps only a hash of the arguments, in memory, so a key reaches no log,
+  answer or ledger, and a repeated command id runs once. The `jira.*` reads are
+  viewer-allowed.
 - **`macDesktop.*`** — registered only with the Mac Desktop service
   (`hello_ok.features.macDesktopStream`). `getStatus` is viewer-allowed;
   `start`, `stop`, `takeControl` and input are controller-only. The holder id is
@@ -270,7 +271,9 @@ logged.
 
 ## Integration with other sync surfaces
 
-- State effects arrive as replicated rows.
+- State effects arrive as replicated rows on CRDT peers (desktops and legacy
+  phones), or as compact `invalidation_batch` hints that trigger scoped
+  conditional reads on `mobileCacheV1` phones and invalidation-only browsers.
 - After a PTY command the controller sends `terminal_subscribe`. With
   `features.rosterTerminal`, a host streams another open project's terminal named
   by the envelope `projectId` (`syncTerminalStreams.ts`). One terminal input

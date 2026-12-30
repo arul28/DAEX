@@ -6,9 +6,9 @@ import UIKit
 /// A chat's last turn stopped because its agent is signed out on the chat's
 /// machine (`errorInfo.agentCli`, read into `WorkChatEnvelope.signedOutAgent`).
 /// The card takes the composer's place and runs that provider's own sign-in on
-/// the chat's machine, through the same host commands the desktop uses
-/// (`providerAccounts.login*` for Claude and Codex, `ai.cliLogin*` for the CLIs
-/// ADE signs in headlessly, `ai.antigravitySignIn*`), sent to that machine's
+/// the chat's machine: Claude and Codex open the private sign-in terminal
+/// (`ClaudeTerminalSignInSheet` over `pty.authTerminal`), while the other CLIs
+/// use `ai.cliLogin*` and `ai.antigravitySignIn*` routed to that machine's
 /// connection. The phone only opens the link, shows the code, and passes back
 /// a pasted code; the login lands on the machine. Once the machine reads it
 /// back, the turn that stopped is sent again.
@@ -52,8 +52,8 @@ private func workProviderSignInVia(_ provider: String) -> String? {
 }
 
 enum WorkProviderSignInKind: Equatable {
-  /// A Claude or Codex account on the machine.
-  case account(ProviderAccountProvider)
+  /// Claude or Codex on the machine: signed in via `ClaudeTerminalSignInSheet` (`pty.authTerminal`).
+  case terminal
   /// An agent CLI ADE signs in headlessly there.
   case cli
   case antigravity
@@ -63,7 +63,7 @@ enum WorkProviderSignInKind: Equatable {
 
 func workProviderSignInKind(_ provider: String) -> WorkProviderSignInKind {
   let id = provider.lowercased()
-  if let account = ProviderAccountProvider(rawValue: id) { return .account(account) }
+  if ProviderAccountProvider(rawValue: id) != nil { return .terminal }
   switch id {
   case "copilot", "grok", "kimi", "droid", "muse", "devin": return .cli
   case "antigravity": return .antigravity
@@ -95,6 +95,52 @@ func workSignInRecoveredIds(_ transcript: [WorkChatEnvelope]) -> Set<String> {
   return recovered
 }
 
+/// A route refusal isn't resolved by a fresh OAuth login. Keep the draft
+/// editable, but gate Retry, the keyboard and queued sends on the same receipt.
+struct WorkCloudBillingHold: Equatable {
+  let sessionId: String
+  let provider: String
+  let failureId: String
+  let reason: WorkBillingFailure
+  let onKey: Bool
+
+  var message: String {
+    if reason == .subscription {
+      let cli = provider == "codex" ? "Codex CLI" : "Claude Code CLI"
+      return "On \(Brand.cloudName), this subscription needs \(cli). Start a CLI session or switch models."
+    }
+    if reason == .missingKey { return "This API key isn’t available on \(Brand.cloudName). Check Provider settings or switch models." }
+    if onKey { return "API key rejected. Test or replace it in Provider settings, or switch models." }
+    return "API key rejected. Choose a different model or use a subscription in a CLI session."
+  }
+
+  /// Only trust an error from the current provider, up to the last successful
+  /// turn or model change. Assistant and tool text can't set a billing hold.
+  static func latest(
+    in transcript: [WorkChatEnvelope], sessionId: String, provider: String, onKey: Bool
+  ) -> Self? {
+    guard provider == "codex" || provider == "claude" || (provider == "antigravity" && onKey) else { return nil }
+    for envelope in transcript.suffix(80).reversed() where envelope.sessionId == sessionId {
+      if envelope.event.startsNewProviderContext { return nil }
+      switch envelope.event {
+      case .error(_, _, let category, _, _, _):
+        guard let reason = WorkBillingFailure(rawValue: category) else { return nil }
+        if reason == .subscription && (onKey || provider == "antigravity") { return nil }
+        return Self(sessionId: sessionId, provider: provider, failureId: envelope.id, reason: reason, onKey: onKey)
+      case .assistantText, .userMessage, .toolCall, .toolResult, .command:
+        return nil
+      case .done(let status, _, _, _, _, _, _) where status != "failed":
+        return nil
+      case .status(let status, _, _) where status == "started":
+        return nil
+      default:
+        continue
+      }
+    }
+    return nil
+  }
+}
+
 /// The chat's last turn stopped because its own agent is signed out, and
 /// nothing has worked since: the error's envelope id (it keys the card, so a
 /// dismissed card comes back for the next failure), or nil.
@@ -110,7 +156,7 @@ func workLatestSignInFailure(_ transcript: [WorkChatEnvelope], provider: String?
     switch envelope.event {
     case .assistantText(let text, _, _) where !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty:
       return nil
-    case .toolCall, .toolResult, .command:
+    case .toolCall, .toolResult, .command, .error:
       return nil
     case .done(let status, _, _, _, _, _, _) where status == "completed":
       return nil
@@ -141,6 +187,8 @@ func workProviderSignedOutBeforeSend(_ status: Any, provider: String) -> Bool {
         let connection = connections[id] as? [String: Any] else { return false }
   return connection["runtimeDetected"] as? Bool == true
     && connection["authAvailable"] as? Bool == false
+    // A keychain the machine can't read is not a missing login.
+    && connection["signInState"] as? String != "unknown"
     // A login ADE cannot see but the machine still runs with is not a missing one.
     && connection["runtimeAvailable"] as? Bool == false
 }
@@ -162,7 +210,7 @@ enum WorkSignedOutAgents {
 
   /// Names a computer: hashed.
   private static func entry(_ provider: String, on host: ProviderAccountsHost) -> String? {
-    let machine = (host as? SyncService)?.focusedMachineKey ?? (host as? MachineConnection)?.machineKey
+    let machine = (host as? SyncService)?.workspaceMachineKey ?? (host as? MachineConnection)?.machineKey
     guard let machine else { return nil }
     return DpopKeyService.sha256Hex("\(machine)|\(provider.lowercased())")
   }
@@ -200,6 +248,31 @@ func workSignInPageURL(_ url: String?) -> URL? {
   return link
 }
 
+/// How Antigravity signs in on a machine (`ai.antigravitySignInStart`).
+enum AntigravitySignInMethod: Equatable {
+  /// Google's page, with its code pasted back.
+  case google
+  /// The Gemini API key saved on that machine.
+  case geminiKey
+  /// Google Cloud's Agent Platform. An empty project or location clears the saved one.
+  case agentPlatform(project: String, location: String)
+
+  /// The phone is never the machine, so Google's code always comes back by paste.
+  var startArgs: [String: Any] {
+    switch self {
+    case .google:
+      return ["method": "oauth-personal", "transport": "paste"]
+    case .geminiKey:
+      return ["method": "gemini-api-key", "transport": "paste"]
+    case .agentPlatform(let project, let location):
+      return [
+        "method": "agent-platform", "transport": "paste",
+        "agentPlatform": ["project": project, "location": location],
+      ]
+    }
+  }
+}
+
 /// One sign-in on the chat's machine, whichever host flow the provider uses.
 @MainActor
 final class WorkProviderSignInController: ObservableObject {
@@ -215,14 +288,17 @@ final class WorkProviderSignInController: ObservableObject {
 
   let provider: String
   let kind: WorkProviderSignInKind
-  private let host: ProviderAccountsHost?
-  private let instanceId: String?
+  /// Antigravity's method of the current try.
+  private var method: AntigravitySignInMethod = .google
+  private(set) var host: ProviderAccountsHost?
   private let pollLoop: SignInPollLoop
   private let startRetryWaitsNanoseconds: [UInt64]
   private let submitRetryWaitsNanoseconds: [UInt64]
   private let openURLHandler: (URL) -> Void
   private var loginId: String?
   private var openedLoginId: String?
+  /// The Antigravity sign-in that asked for a code. Once it stops asking, it has the code.
+  private var askedForCodeLoginId: String?
   private var attempt = 0
 
   init(
@@ -238,7 +314,6 @@ final class WorkProviderSignInController: ObservableObject {
     self.provider = provider.lowercased()
     self.kind = workProviderSignInKind(provider)
     self.host = host
-    self.instanceId = instanceId
     self.pollLoop = SignInPollLoop(
       intervalNanoseconds: pollIntervalNanoseconds,
       reconnectIntervalNanoseconds: reconnectPollIntervalNanoseconds
@@ -259,13 +334,23 @@ final class WorkProviderSignInController: ObservableObject {
   }
   #endif
 
+  /// Changes with every start, cancel and close: work that ends later compares it.
+  var attemptToken: Int { attempt }
   var signingIn: Bool { phase == .starting || phase == .waiting || phase == .verifying }
   /// The phone has a connection to the chat's machine to sign in on.
   var canReachMachine: Bool { host != nil }
 
-  func start(kimiRegion: String = "global") async {
-    guard let host, !signingIn else { return }
+  /// `newHost`: the live connection of a computer this tap just woke.
+  func start(
+    kimiRegion: String = "global",
+    method: AntigravitySignInMethod = .google,
+    on newHost: ProviderAccountsHost? = nil
+  ) async {
+    guard let host = newHost ?? host, !signingIn else { return }
     await stopOnHost()
+    self.host = host
+    self.method = method
+    askedForCodeLoginId = nil
     attempt += 1
     let current = attempt
     phase = .starting
@@ -296,30 +381,10 @@ final class WorkProviderSignInController: ObservableObject {
     }
   }
 
-  /// The account this controller made on the machine, for a retry.
-  private var createdAccountId: String?
-
   /// Starts the provider's sign-in on the machine. False when there is
   /// nothing to wait for (a newer attempt took over, or no flow here).
   private func begin(on host: ProviderAccountsHost, kimiRegion: String, attempt current: Int) async throws -> Bool {
     switch kind {
-    case .account(let accountProvider):
-      let client = ProviderAccountsClient(host: host)
-      let accounts = try await client.list(accountProvider)
-      // A retry after a create that went through uses that account, never a second one.
-      let account = accounts.first(where: { $0.id == instanceId })
-        ?? accounts.first(where: { $0.id == createdAccountId })
-        ?? accounts.first(where: \.isDefault)
-      let target: ProviderAccount
-      if let account {
-        target = account
-      } else {
-        target = try await client.create(accountProvider)
-        createdAccountId = target.id
-      }
-      let login = try await client.startLogin(id: target.id, provider: accountProvider)
-      guard current == attempt else { return false }
-      apply(state: login.state, loginId: login.loginId, url: login.url, deviceCode: login.deviceCode, awaitingCode: login.awaitingCode, message: login.message)
     case .cli:
       var args: [String: Any] = ["provider": provider]
       if provider == "kimi" { args["kimiRegion"] = kimiRegion }
@@ -327,10 +392,10 @@ final class WorkProviderSignInController: ObservableObject {
       guard current == attempt else { return false }
       applyCli(raw)
     case .antigravity:
-      let raw = try await host.runProviderAccountsCommand("ai.antigravitySignInStart", args: ["method": "oauth-personal"])
+      let raw = try await host.runProviderAccountsCommand("ai.antigravitySignInStart", args: method.startArgs)
       guard current == attempt else { return false }
       applyAntigravity(raw)
-    case .settings:
+    case .terminal, .settings:
       phase = .idle
       return false
     }
@@ -371,10 +436,6 @@ final class WorkProviderSignInController: ObservableObject {
         }
       ) {
         switch kind {
-        case .account:
-          let login = try await ProviderAccountsClient(host: host).submitLoginCode(loginId: loginId, code: trimmed)
-          guard current == self.attempt else { return }
-          self.apply(state: login.state, loginId: login.loginId, url: login.url, deviceCode: login.deviceCode, awaitingCode: login.awaitingCode, message: login.message)
         case .cli:
           let raw = try await host.runProviderAccountsCommand("ai.cliLoginSubmitCode", args: ["loginId": loginId, "code": trimmed])
           guard current == self.attempt else { return }
@@ -383,7 +444,7 @@ final class WorkProviderSignInController: ObservableObject {
           let raw = try await host.runProviderAccountsCommand("ai.antigravitySignInComplete", args: ["flowId": loginId, "callbackUrl": trimmed])
           guard current == self.attempt else { return }
           self.applyAntigravity(raw)
-        case .settings:
+        case .terminal, .settings:
           return
         }
       }
@@ -391,6 +452,8 @@ final class WorkProviderSignInController: ObservableObject {
     } catch {
       guard current == attempt else { return }
       reconnecting = false
+      // The first send arrived and only its answer was lost: the check is on.
+      guard phase != .verifying, phase != .done else { return }
       message = signInFailureMessage(error)
     }
   }
@@ -439,13 +502,11 @@ final class WorkProviderSignInController: ObservableObject {
     let kind = self.kind
     return {
       switch kind {
-      case .account:
-        _ = try? await ProviderAccountsClient(host: host).cancelLogin(loginId: loginId)
       case .cli:
         _ = try? await host.runProviderAccountsCommand("ai.cliLoginCancel", args: ["loginId": loginId])
       case .antigravity:
         _ = try? await host.runProviderAccountsCommand("ai.antigravitySignInCancel", args: ["flowId": loginId])
-      case .settings:
+      case .terminal, .settings:
         break
       }
     }
@@ -466,11 +527,6 @@ final class WorkProviderSignInController: ObservableObject {
       poll: { [weak self] in
         guard let self, current == self.attempt else { return }
         switch self.kind {
-        case .account:
-          guard let loginId = self.loginId else { return }
-          let login = try await ProviderAccountsClient(host: host).loginStatus(loginId: loginId)
-          guard current == self.attempt else { return }
-          self.apply(state: login.state, loginId: login.loginId, url: login.url, deviceCode: login.deviceCode, awaitingCode: login.awaitingCode, message: login.message)
         case .cli:
           guard let loginId = self.loginId else { return }
           let raw = try await host.runProviderAccountsCommand("ai.cliLoginStatus", args: ["loginId": loginId])
@@ -479,8 +535,15 @@ final class WorkProviderSignInController: ObservableObject {
         case .antigravity:
           let raw = try await host.runProviderAccountsCommand("ai.antigravitySignInStatus", args: [:])
           guard current == self.attempt else { return }
+          // The status is the machine's newest sign-in: never follow one that another client started.
+          if let loginId = self.loginId, !loginId.isEmpty,
+             let running = (raw as? [String: Any])?["flowId"] as? String, running != loginId {
+            self.phase = .failed
+            self.message = "Another Antigravity sign-in started on that computer. Try again."
+            return
+          }
           self.applyAntigravity(raw)
-        case .settings:
+        case .terminal, .settings:
           return
         }
       },
@@ -494,7 +557,8 @@ final class WorkProviderSignInController: ObservableObject {
 
   private func apply(state: String, loginId: String, url: String?, deviceCode: String?, awaitingCode: Bool, message: String?) {
     self.loginId = loginId
-    self.url = url
+    // A stopped sign-in sends no link; the steps still show it stopped after the page opened.
+    self.url = url ?? (state == "failed" ? self.url : nil)
     self.deviceCode = deviceCode
     self.awaitingCode = awaitingCode
     switch state {
@@ -505,6 +569,7 @@ final class WorkProviderSignInController: ObservableObject {
       self.message = nil
     case "verifying":
       phase = .verifying
+      self.message = nil
     case "running":
       phase = .waiting
       openOnce(loginId: loginId, url: url)
@@ -532,10 +597,16 @@ final class WorkProviderSignInController: ObservableObject {
     guard let dict = raw as? [String: Any] else { return }
     let flowId = dict["flowId"] as? String ?? loginId ?? ""
     let phaseText = dict["phase"] as? String ?? "failed"
+    let asksForCode = dict["acceptsCallbackUrl"] as? Bool ?? false
+    if asksForCode { askedForCodeLoginId = flowId }
     let state: String
     switch phaseText {
     case "succeeded": state = "succeeded"
     case "verifying": state = "verifying"
+    // The code arrived there and Google still checks it.
+    case "waiting" where !asksForCode && askedForCodeLoginId == flowId: state = "verifying"
+    // A key has no page to approve: the machine only checks it.
+    case "starting" where method != .google, "waiting" where method != .google: state = "verifying"
     case "starting", "waiting": state = "running"
     case "cancelled", "idle": state = "cancelled"
     default: state = "failed"
@@ -545,8 +616,7 @@ final class WorkProviderSignInController: ObservableObject {
       loginId: flowId,
       url: dict["authorizationUrl"] as? String,
       deviceCode: nil,
-      // The phone is never the machine, so Google's return address is pasted back.
-      awaitingCode: dict["acceptsCallbackUrl"] as? Bool ?? false,
+      awaitingCode: asksForCode,
       message: dict["message"] as? String
     )
   }
@@ -569,6 +639,17 @@ struct WorkProviderSignInCard: View {
   /// A brand-new person on a machine with free models: switch the chat to the
   /// machine's free default instead of signing in. Nil hides the offer.
   let onUseFreeModel: (() -> Void)?
+  private let authHost: ProviderAccountsHost?
+  private let authInstanceId: String?
+  /// The DAEX Cloud computer of a chat with no connection of its own (it
+  /// sleeps): only a tap wakes it.
+  private let cloudInstanceId: String?
+  @State private var showTerminal = false
+  @State private var activeTerminalHost: ProviderAccountsHost?
+  @State private var wakingCloud = false
+  @State private var wakeFailed = false
+  @State private var savedClaudeKey = false
+  @State private var addingKey = false
   @StateObject private var controller: WorkProviderSignInController
   @Environment(\.scenePhase) private var scenePhase
   @State private var code = ""
@@ -580,6 +661,7 @@ struct WorkProviderSignInCard: View {
     machineName: String,
     host: ProviderAccountsHost?,
     instanceId: String?,
+    cloudInstanceId: String? = nil,
     reason: WorkProviderSignInReason = .failedTurn,
     onSignedIn: @escaping () -> Void,
     onDismiss: @escaping () -> Void,
@@ -591,6 +673,9 @@ struct WorkProviderSignInCard: View {
     self.onSignedIn = onSignedIn
     self.onDismiss = onDismiss
     self.onUseFreeModel = onUseFreeModel
+    authHost = host
+    authInstanceId = instanceId
+    self.cloudInstanceId = cloudInstanceId
     _controller = StateObject(wrappedValue: WorkProviderSignInController(provider: provider, host: host, instanceId: instanceId))
   }
 
@@ -598,7 +683,84 @@ struct WorkProviderSignInCard: View {
   private var tint: Color { providerTint(provider) }
   private var linkHost: String? { controller.url.flatMap { URL(string: $0)?.host }.map { $0.replacingOccurrences(of: "www.", with: "") } }
 
+  /// The connection to sign in on: the one a wake brought, else the chat's own.
+  private var signInHost: ProviderAccountsHost? { activeTerminalHost ?? authHost }
+
+  /// The DAEX Cloud computer a tap has to wake first. A read, never a wake.
+  private var sleepingCloudId: String? {
+    guard signInHost?.providerAccountsConnected != true else { return nil }
+    return SyncMenuSafePublisher.shared.service.sleepingCloudInstanceId(for: authHost) ?? cloudInstanceId
+  }
+
   var body: some View {
+    if provider == "claude" || provider == "codex" {
+      let shortLabel = provider == "codex" ? "Codex" : "Claude"
+      let connected = signInHost?.providerAccountsConnected == true
+      let sleepingCloudId = self.sleepingCloudId
+      let safeInstanceId: String? = {
+        guard let raw = authInstanceId?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        if raw.hasPrefix("claude-pass-") { return nil }
+        return raw
+      }()
+      ClaudeSignInCard(provider: provider, machineName: machineName, onClose: {
+        controller.close()
+        onDismiss()
+      }) {
+        if savedClaudeKey {
+          Text("API key saved. Select it in the model picker or sign in to continue with this subscription.")
+            .font(.caption)
+        }
+        Button(wakingCloud ? "Waking \(Brand.cloudName)…" : "Sign in to \(shortLabel)") {
+          if let sleepingCloudId {
+            wakeFailed = false
+            wakingCloud = true
+            Task {
+              let liveHost = await SyncMenuSafePublisher.shared.service.claudeAuthHost(instanceId: sleepingCloudId, wake: true)
+              wakingCloud = false
+              if let liveHost {
+                activeTerminalHost = liveHost
+                showTerminal = true
+              } else {
+                wakeFailed = true
+              }
+            }
+          } else if let signInHost, connected {
+            activeTerminalHost = signInHost
+            showTerminal = true
+          }
+        }
+        .buttonStyle(ADEKitButtonStyle(prominent: true))
+        .disabled(wakingCloud || (!connected && sleepingCloudId == nil))
+        .sheet(isPresented: $showTerminal) {
+          if let host = signInHost {
+            ClaudeTerminalSignInSheet(
+              provider: provider,
+              host: host,
+              machineName: machineName,
+              instanceId: safeInstanceId,
+              fallbackToDefaultAccount: true,
+              onKeySaved: { savedClaudeKey = true }
+            ) { _ in onSignedIn() }
+          }
+        }
+        if wakeFailed {
+          Text("Couldn’t wake \(Brand.cloudName). Try again.")
+            .font(.caption)
+            .foregroundStyle(ADEColor.dangerText)
+        } else if !connected && sleepingCloudId == nil {
+          Text("\(machineName) is offline. Reconnect it to sign in.")
+            .font(.caption)
+            .foregroundStyle(ADEColor.textSecondary)
+        }
+        if let onUseFreeModel { freeModelOffer(onUseFreeModel) }
+      }
+      .onDisappear { controller.close() }
+    } else {
+      standardCard
+    }
+  }
+
+  private var standardCard: some View {
     VStack(alignment: .leading, spacing: 10) {
       HStack(spacing: 10) {
         WorkProviderLogo(provider: provider, tint: tint, size: 30)
@@ -634,7 +796,12 @@ struct WorkProviderSignInCard: View {
         .fixedSize(horizontal: false, vertical: true)
 
       if controller.kind != .settings {
-        if controller.canReachMachine {
+        if controller.signingIn || controller.phase == .done {
+          // A dropped link mid-flow keeps the steps: the page stays open in Safari.
+          actionRow
+        } else if wakingCloud || sleepingCloudId != nil {
+          wakeRow
+        } else if controller.canReachMachine {
           actionRow
         } else {
           Text("The phone can't reach \(machineName) right now. Reconnect to it to sign in.")
@@ -642,6 +809,11 @@ struct WorkProviderSignInCard: View {
             .foregroundStyle(ADEColor.textMuted)
             .fixedSize(horizontal: false, vertical: true)
         }
+      }
+
+      if signInHost != nil, ProviderSignInKeySheet.supports(provider), controller.phase != .done, !wakingCloud, sleepingCloudId == nil {
+        Button("Use API key instead") { addingKey = true }
+          .font(.caption).foregroundStyle(.secondary)
       }
 
       if let onUseFreeModel, !controller.signingIn, controller.phase != .done {
@@ -658,6 +830,16 @@ struct WorkProviderSignInCard: View {
     .padding(14)
     .background(tint.opacity(0.08), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(tint.opacity(0.35), lineWidth: 1))
+    // On the card, not on its button: a dropped link must not close it.
+    .sheet(isPresented: $addingKey) {
+      if let signInHost {
+        ProviderSignInKeySheet(provider: provider, host: signInHost, onSaved: {
+          controller.close()
+          // Antigravity's sheet also connects it with the key, so it can run now.
+          if controller.kind == .antigravity { onSignedIn() } else { onDismiss() }
+        })
+      }
+    }
     .onAppear { controller.setSceneActive(scenePhase == .active) }
     .onChange(of: scenePhase) { _, next in
       controller.setSceneActive(next == .active)
@@ -667,6 +849,56 @@ struct WorkProviderSignInCard: View {
     }
     .onDisappear { controller.close() }
     .accessibilityElement(children: .contain)
+  }
+
+  /// The chat's DAEX Cloud computer sleeps: the tap wakes it, then the sign-in starts there.
+  private var wakeRow: some View {
+    let awake = SyncMenuSafePublisher.shared.service.cloudServerInstances.first { $0.id == sleepingCloudId }?.isAwake == true
+    return VStack(alignment: .leading, spacing: 8) {
+      Button {
+        guard let sleepingCloudId, !wakingCloud else { return }
+        wakeFailed = false
+        wakingCloud = true
+        let token = controller.attemptToken
+        Task {
+          let liveHost = await SyncMenuSafePublisher.shared.service.claudeAuthHost(instanceId: sleepingCloudId, wake: true)
+          // The card closed during the wake: no sign-in page opens on another screen.
+          guard token == controller.attemptToken else { return }
+          wakingCloud = false
+          guard let liveHost else {
+            wakeFailed = true
+            return
+          }
+          activeTerminalHost = liveHost
+          await controller.start(kimiRegion: kimiRegion, on: liveHost)
+        }
+      } label: {
+        HStack(spacing: 6) {
+          if wakingCloud { ProgressView().controlSize(.small).tint(.white) }
+          Text(wakingCloud
+            ? (awake ? "Connecting to \(Brand.cloudName)…" : "Waking \(Brand.cloudName)…")
+            : (awake ? "Connect and sign in" : "Wake and sign in"))
+            .font(.subheadline.weight(.semibold))
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: 40)
+      }
+      .buttonStyle(.borderedProminent)
+      .tint(tint)
+      .disabled(wakingCloud)
+      if wakeFailed {
+        Text(awake ? "Couldn’t connect to \(Brand.cloudName). Try again." : "Couldn’t wake \(Brand.cloudName). Try again.")
+          .font(.caption)
+          .foregroundStyle(ADEColor.dangerText)
+      } else {
+        Text(awake
+          ? "This phone isn't connected to \(machineName) right now."
+          : "\(machineName) is asleep. \(CloudBalanceWords(AccountCloudStore.shared.account).wakingUses)")
+          .font(.caption)
+          .foregroundStyle(ADEColor.textSecondary)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+    }
   }
 
   @ViewBuilder
@@ -751,197 +983,5 @@ struct WorkProviderSignInCard: View {
     }
     .font(.footnote)
     .foregroundStyle(ADEColor.textMuted)
-  }
-}
-
-// MARK: - Claude on ADE Cloud
-
-/// The account's answer on Claude for a chat on an ADE Cloud computer. A
-/// cloud computer takes Claude from the account's Claude pass, never from a
-/// sign-in on that one computer, so this is read from the account
-/// (`providerLogins.status`, the same from every machine of the account),
-/// like desktop's `useAdeCloudSignInNeed`. Only a definite answer is kept.
-enum WorkAdeCloudClaudeRead: Equatable {
-  /// A pass works for ADE Cloud.
-  case passWorks
-  /// ADE Cloud has no Claude pass that works.
-  case needsPass(ProviderCloudClaudePassNeed)
-  /// Sign-ins are off for ADE Cloud: the person signs in on each cloud
-  /// computer, so the computer's own sign-in card applies.
-  case signInsOff
-}
-
-/// One definite account answer, for the chat it was read for.
-struct WorkAdeCloudClaudeReadState: Equatable {
-  let key: String
-  let read: WorkAdeCloudClaudeRead
-  let status: ProviderLoginsPhoneStatus
-}
-
-/// `pass-<id>` → `claude-pass/<id>`: the pass a chat's account is; nil for
-/// any other account (desktop `claudePassKeyOfAccountId`).
-func workClaudePassKey(ofAccountId id: String?) -> String? {
-  guard let id = id?.trimmingCharacters(in: .whitespacesAndNewlines), id.hasPrefix("pass-") else { return nil }
-  let rest = id.dropFirst("pass-".count)
-  guard !rest.isEmpty, rest.allSatisfy({ $0.isLetter || $0.isNumber }) else { return nil }
-  return "claude-pass/\(rest)"
-}
-
-/// The account's status as a Claude answer for ADE Cloud, or nil when the
-/// machine could not read the account. `accountId` is the chat's own
-/// account: a chat on one pass stays on it, so another pass that works does
-/// not fix it.
-func workAdeCloudClaudeRead(_ status: ProviderLoginsPhoneStatus, accountId: String? = nil) -> WorkAdeCloudClaudeRead? {
-  guard status.readsAccount else { return nil }
-  if !status.cloud.enabled { return .signInsOff }
-  // The chat's own pass decides: another pass that works does not fix it.
-  // A pass the account no longer has is not this case: the host runs that
-  // chat on its default account, which takes the "New chats" pass, so the
-  // account-wide answer below applies.
-  if let passKey = workClaudePassKey(ofAccountId: accountId),
-     let pass = status.claudePasses?.first(where: { $0.key == passKey }) {
-    // A pass this brain can't read is not known either way.
-    if pass.unreadable == true { return nil }
-    if pass.state == "ended" { return .needsPass(.ended(at: pass.endedAt.map { Date(timeIntervalSince1970: $0 / 1000) })) }
-    if pass.on == false { return .needsPass(.off) }
-    return pass.state != nil ? .passWorks : nil
-  }
-  if let need = providerCloudClaudePassNeed(status) { return .needsPass(need) }
-  // Passes this brain can't read, or none it knows the state of: not known.
-  guard let passes = status.claudePasses,
-        passes.contains(where: { $0.unreadable != true && $0.state != nil && $0.state != "ended" && $0.on != false })
-  else { return nil }
-  return .passWorks
-}
-
-/// The card in the composer's place for Claude on an ADE Cloud computer: it
-/// points at the account's Claude pass, the one thing that fixes it. The
-/// pass is made and renewed in the ADE desktop app; the button opens
-/// Settings › Providers › ADE Cloud › Claude, which says where and how.
-struct WorkAdeCloudClaudePassCard: View {
-  /// What the account says is wrong; nil when the phone could not read it.
-  let need: ProviderCloudClaudePassNeed?
-  let reason: WorkProviderSignInReason
-  /// The chat runs on one named pass, so the card speaks of that pass.
-  var ownPass = false
-  /// The account now has a pass that works: a stopped turn can go again.
-  let passWorks: Bool
-  let onOpenPass: () -> Void
-  let onSendAgain: () -> Void
-  let onDismiss: () -> Void
-
-  private var tint: Color { providerTint("claude") }
-  private var ready: Bool { passWorks && reason == .failedTurn }
-
-  var title: String {
-    if ready { return "Your Claude pass works again" }
-    switch need {
-    case .ended: return "Claude ended your pass"
-    case .off: return ownPass ? "This chat's Claude pass is off" : "Claude is off"
-    case .noPass: return "Approve a Claude pass"
-    case nil: return "No Claude pass works"
-    }
-  }
-
-  var detail: String {
-    if ready { return "Send your message again to run it on \(Brand.cloudName)." }
-    let again = reason == .failedTurn ? " Then send your message again." : ""
-    switch need {
-    case .ended(let at):
-      return providerCloudPassEndedDetail(at) + again
-    case .off where ownPass:
-      return "This chat runs on a Claude pass that is off for \(Brand.cloudName). Turn that pass on in the \(Brand.name) desktop app, in Settings › Providers › \(Brand.cloudName) › Claude." + again
-    case .off:
-      return "Every Claude pass is off for \(Brand.cloudName). Turn one on in the \(Brand.name) desktop app, in Settings › Providers › \(Brand.cloudName) › Claude." + again
-    case .noPass:
-      return "\(Brand.cloudName) never uses Claude's own login. One approve in the \(Brand.name) desktop app lets your cloud chats use your Claude plan for about a year." + again
-    case nil:
-      return "Cloud computers use your account's Claude pass, not a sign-in on the computer. Renew the pass in the \(Brand.name) desktop app, in Settings › Providers › \(Brand.cloudName) › Claude." + again
-    }
-  }
-
-  var body: some View {
-    VStack(alignment: .leading, spacing: 10) {
-      HStack(spacing: 10) {
-        WorkProviderLogo(provider: "claude", tint: tint, size: 30)
-        VStack(alignment: .leading, spacing: 2) {
-          Text(title)
-            .font(.subheadline.weight(.semibold))
-            .foregroundStyle(ADEColor.textPrimary)
-            .fixedSize(horizontal: false, vertical: true)
-          Text("on \(Brand.cloudName)")
-            .font(.caption)
-            .foregroundStyle(ADEColor.textMuted)
-        }
-        Spacer(minLength: 0)
-        Button(action: onDismiss) {
-          Image(systemName: "xmark")
-            .font(.system(size: 12, weight: .bold))
-            .foregroundStyle(ADEColor.textMuted)
-            .frame(width: 28, height: 28)
-        }
-        .accessibilityLabel("Not now")
-      }
-
-      Text(detail)
-        .font(.footnote)
-        .foregroundStyle(ADEColor.textSecondary)
-        .fixedSize(horizontal: false, vertical: true)
-
-      Button(action: ready ? onSendAgain : onOpenPass) {
-        Text(ready ? "Send again" : "Open Claude pass")
-          .font(.subheadline.weight(.semibold))
-          .frame(maxWidth: .infinity)
-          .frame(height: 40)
-      }
-      .buttonStyle(.borderedProminent)
-      .tint(tint)
-      .accessibilityIdentifier(ready ? "Work.SignIn.CloudPass.SendAgain" : "Work.SignIn.CloudPass.Open")
-    }
-    .padding(14)
-    .background(tint.opacity(0.08), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-    .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(tint.opacity(0.35), lineWidth: 1))
-    .accessibilityElement(children: .contain)
-  }
-}
-
-/// Settings › Providers › ADE Cloud › Claude in a sheet, opened from a
-/// chat's pass card. The account's sign-ins, read on the machine the phone
-/// drives (account-wide, so any of the person's machines answers the same).
-struct WorkAdeCloudClaudePassSheet: View {
-  @StateObject private var model: ProviderLoginsModel
-  @Environment(\.dismiss) private var dismiss
-  private let loads: Bool
-
-  init(syncService: SyncService) {
-    _model = StateObject(wrappedValue: ProviderLoginsModel(host: syncService))
-    loads = true
-  }
-
-  /// On the machine that answered the chat's read, starting from its answer.
-  init(readHost: ProviderAccountsHost, status: ProviderLoginsPhoneStatus?, changes: SyncService?) {
-    _model = StateObject(wrappedValue: ProviderLoginsModel(readHost: readHost, status: status, changes: changes))
-    loads = true
-  }
-
-  #if DEBUG
-  init(fixture: ProviderLoginsPhoneStatus) {
-    _model = StateObject(wrappedValue: ProviderLoginsModel(fixture: fixture))
-    loads = false
-  }
-  #endif
-
-  var body: some View {
-    NavigationStack {
-      ProviderCloudProviderPage(model: model, provider: "claude")
-        .toolbar {
-          ToolbarItem(placement: .topBarTrailing) {
-            Button("Done") { dismiss() }
-          }
-        }
-    }
-    .task {
-      if loads { await model.load() }
-    }
   }
 }

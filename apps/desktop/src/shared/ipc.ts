@@ -450,6 +450,7 @@ export const IPC = {
   lanesListDeleteProgress: "ade.lanes.delete.progress.list",
   lanesListDeleted: "ade.lanes.deleted.list",
   lanesRestoreDeleted: "ade.lanes.deleted.restore",
+  lanesDeleteGithubBranch: "ade.lanes.deleteGithubBranch",
   lanesRemoveDeleted: "ade.lanes.deleted.remove",
   lanesGetDeleteRisk: "ade.lanes.delete.risk",
   lanesGetReclaimRisk: "ade.lanes.reclaim.risk",
@@ -1026,6 +1027,8 @@ export const IPC = {
   builtInBrowserStartPreviewStream: "ade.builtInBrowser.startPreviewStream",
   builtInBrowserStopPreviewStream: "ade.builtInBrowser.stopPreviewStream",
   builtInBrowserEvent: "ade.builtInBrowser.event",
+  ptyCreateAuthTerminal: "ade.pty.createAuthTerminal",
+  ptyAuthTerminal: "ade.pty.authTerminal",
   ptyCreate: "ade.pty.create",
   ptyResumeSession: "ade.pty.resumeSession",
   ptySendToSession: "ade.pty.sendToSession",
@@ -1094,6 +1097,7 @@ export const IPC = {
   filesWatchChanges: "ade.files.watchChanges",
   filesStopWatching: "ade.files.stopWatching",
   filesChange: "ade.files.change",
+  filesExternalWorkspacesReset: "ade.files.externalWorkspacesReset",
   filesCreateFile: "ade.files.createFile",
   filesCreateDirectory: "ade.files.createDirectory",
   filesRename: "ade.files.rename",
@@ -1200,6 +1204,13 @@ export const IPC = {
   aiAntigravitySignInStart: "ade.ai.antigravitySignInStart",
   aiAntigravitySignInComplete: "ade.ai.antigravitySignInComplete",
   aiAntigravitySignInCancel: "ade.ai.antigravitySignInCancel",
+  aiCopilotAccountsList: "ade.ai.copilotAccountsList",
+  aiCopilotAccountsReuseGithub: "ade.ai.copilotAccountsReuseGithub",
+  aiCopilotAccountsSignInStart: "ade.ai.copilotAccountsSignInStart",
+  aiCopilotAccountsSignInRead: "ade.ai.copilotAccountsSignInRead",
+  aiCopilotAccountsSetWhere: "ade.ai.copilotAccountsSetWhere",
+  aiCopilotAccountsRemove: "ade.ai.copilotAccountsRemove",
+  aiCopilotAccountsSetDefault: "ade.ai.copilotAccountsSetDefault",
   aiCliLoginStart: "ade.ai.cliLoginStart",
   aiCliLoginStatus: "ade.ai.cliLoginStatus",
   aiCliLoginSubmitCode: "ade.ai.cliLoginSubmitCode",
@@ -1214,10 +1225,13 @@ export const IPC = {
    * Multi-credential provider keys — several named keys per provider, each with
    * its own label, env var, endpoint, protocol and model list.
    *
-   * Deliberately local-IPC only, and deliberately never a read path for the
-   * secret: `get` answers with the same non-secret summary `list` does, so a
-   * compromised renderer cannot pull a key back out of the store.
+   * Local IPC and pinned runtime actions both return summaries only.
+   * The host tests connections without exposing the key to the renderer.
    */
+  apiCredentialsListAccount: "ade.apiCredentials.listAccount",
+  apiCredentialsSaveAccount: "ade.apiCredentials.saveAccount",
+  apiCredentialsTestConnection: "ade.apiCredentials.testConnection",
+  apiCredentialsSetWhere: "ade.apiCredentials.setWhere",
   apiCredentialsList: "ade.apiCredentials.list",
   apiCredentialsStore: "ade.apiCredentials.store",
   apiCredentialsRemove: "ade.apiCredentials.remove",
@@ -1516,6 +1530,7 @@ export const IPC = {
   cloudServerLaunchStatus: "ade.cloud.serverLaunchStatus",
   /** Which provider sign-ins the account carries to ADE Cloud (`GET /cloud/sign-ins` `carried`). Account-level, no pin. */
   cloudCarriedSignIns: "ade.cloud.carriedSignIns",
+  cloudProviderKeys: "ade.cloud.providerKeys",
   /** The models a chat on ADE Cloud can run (`GET /cloud/models`); DAEX Free Models only where their switch reaches the account. Account-level, no pin. */
   cloudModelCatalog: "ade.cloud.modelCatalog",
   /** Sign-ins for cloud machines: the person's provider sign-ins, given to every new cloud machine. */
@@ -1529,10 +1544,11 @@ export const IPC = {
   cloudSignInChanged: "cloud:cloudSignInChanged",
 
   /**
-   * The ADE Cloud iPhone's live view (`cloudPhoneViewHost.ts`). Desktop-only:
-   * an offscreen window in this process paints NoMac's control page, and its
-   * cropped frames come back over `cloudPhoneViewFrame`. No pin: the view is a
-   * window on this computer, not a lane on another machine.
+   * The DAEX Cloud iPhone's page view (`cloudPhoneViewHost.ts`). Desktop-only:
+   * the page is a view over the pane or a hidden window in this process. The
+   * hidden one's frames have no channel: they are lent as GPU textures
+   * (`sharedTexture`). No pin: the view is on this computer, not a lane on
+   * another machine.
    */
   cloudPhoneViewOpen: "ade.cloudPhoneView.open",
   cloudPhoneViewClose: "ade.cloudPhoneView.close",
@@ -1541,10 +1557,15 @@ export const IPC = {
   cloudPhoneViewKey: "ade.cloudPhoneView.key",
   cloudPhoneViewHome: "ade.cloudPhoneView.home",
   cloudPhoneViewSetHidden: "ade.cloudPhoneView.setHidden",
-  /** One painted phone frame (`CloudPhoneViewFrame`), to the renderer that opened the view. */
-  cloudPhoneViewFrame: "ade.cloudPhoneView.frame",
+  /** Where a `native` view goes, and one still of it for the moment something covers it. */
+  cloudPhoneViewSetBounds: "ade.cloudPhoneView.setBounds",
+  cloudPhoneViewStill: "ade.cloudPhoneView.still",
+  /** The person touched or typed in a `native` view, to the renderer that opened it. */
+  cloudPhoneViewActivity: "ade.cloudPhoneView.activity",
   /** A view's lifecycle (`CloudPhoneViewStateEvent`), to the renderer that opened it. */
   cloudPhoneViewState: "ade.cloudPhoneView.state",
+  /** Cloud iPhone lifecycle/build status changed on this brain; re-read immediately instead of waiting for poll cadence. */
+  cloudPhoneStatusChanged: "ade.cloudPhone.statusChanged",
 
   /**
    * The account settings store, reached through the brain's `account_settings`

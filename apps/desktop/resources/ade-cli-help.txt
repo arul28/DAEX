@@ -112,7 +112,7 @@ Agent-focused command-line interface for DAEX.
     $ daex archive list | summary | restore | delete  Archived lanes, chats, and shells (delete needs --confirm)
     $ daex providers accounts list | add | remove | default
                                                     Manage this machine's Claude/Codex logins
-    $ daex proxy status | start | stop | login | logout
+    $ daex proxy status | start | stop | logout
                                                     Manage local subscription sign-ins
     $ daex secrets list | set | copy | request | delete | exec  This project's secrets, in Passwords & Secrets
     $ daex passwords list | status                    Saved logins agents can use (never a value)
@@ -121,7 +121,7 @@ Agent-focused command-line interface for DAEX.
     $ daex scouts list | show | ask | create        DAEX Scouts: the person's permanent helpers (alias: bots)
     $ daex integrations status | connect <provider>   See and connect GitHub, Linear, Jira and App Store Connect
     $ daex asc <asc args…>                          App Store Connect (TestFlight, releases, signing) with the account's key
-    $ daex mcp servers | servers add|remove <name>  Read the MCP servers your agents get; ask to add or remove one
+    $ daex mcp servers | servers add|remove <name>  List, add or remove MCP connections. Use add --another <label> for a second account
     $ daex settings list <words>                    Settings you can change by name, and what each accepts
     $ daex settings get|set|reset <id> [value]      Read or change one; --on "<computer>" where it can differ per computer
     $ daex settings path                            The file with this project's settings on this computer
@@ -353,7 +353,7 @@ Lanes
                                                     env init before returning, a plain unarchive returns immediately
                                                     and restarts Docker in the background (watch lane env init events).
                                                     Run "daex lanes action initEnv --arg laneId=<lane>" for the full sequence
-    $ daex lanes delete <lane> [--dry-run] [--delete-branch] [--delete-remote-branch] [--force]
+    $ daex lanes delete <lane> [--dry-run] [--delete-branch] [--delete-remote-branch] [--keep-chats] [--force]
                                                     Delete a lane and clean up its worktree (optionally also delete its local
                                                     and/or remote branch). Uncommitted files and commits no other branch or
                                                     remote holds are kept for 30 days
@@ -442,15 +442,15 @@ Files
     $ daex files quick-open --workspace <lane> -q src --include-directories
                                                     Also offer folders; they print with a trailing slash
 
-  On another machine (your code there, the one daex shell start --machine uses;
-  paths there are relative to its top, / or \ both work):
-    $ daex files push --machine <name> ./fixture.bin test/fixtures/  Copy a file there (your code is put there at your commit if missing)
+  On another machine (your code there, the shared workspace daex shell start
+  --machine uses; paths there are relative to its top, / or \ both work):
+    $ daex files push --machine <name> ./fixture.bin test/fixtures/  Copy a file there (prepares your code there if missing)
     $ daex files pull --machine <name> build/out.log ./logs/         Copy a file back here
-  Up to 256 MiB per file, sent in chunks and checked by sha256. Use these, not
-  base64 in shell commands. A pushed file git does not track stays there
-  through the next sync (--code fresh drops it); one that replaces a file of
-  the repo is a change made there, so the next sync needs --code as-is or
-  --code fresh.
+  Up to 256 MiB per file, sent in chunks and checked by sha256. Use these for
+  ignored fixtures or build artifacts, not base64 in shell commands. Ordinary
+  workspace edits sync automatically in both directions (older chat-owned
+  copies still require --code as-is or --code fresh after overwriting a
+  tracked file there).
 
 ## daex search --help
 DAEX Search
@@ -614,12 +614,12 @@ Shell sessions
   After start, use the returned session id with:
     $ daex terminal read --terminal <session-id> --text
 
-  On another machine (in your code there: DAEX keeps a copy of this chat's code
-  on that machine, at your commit, which must be pushed, with your uncommitted
-  changes applied):
+  On another machine (in your code there: DAEX keeps a shared workspace
+  for this lane on that machine, syncing unpushed commits, dirty edits, and
+  runner-created files in both directions):
     $ daex shell start --machine <name> --wait -- npm test  Stream the output, exit with its code
-    $ daex shell start --machine <name> --code as-is -- git status  Run on the copy there as it is (not your files)
-    $ daex shell start --machine <name> --code fresh --wait -- npm test  Throw away changes made there first
+    $ daex shell start --machine <name> --code as-is -- git status  Skip preparation and run on the existing copy as it is
+    $ daex shell start --machine <name> --code fresh --wait -- npm test  Throw away changes made there first (older chat-owned copies; shared workspaces resolve conflicts instead)
     $ daex shell clean --machine <name>              Delete your code there and everything it held
     $ daex shell clean remote-work-<id> --machine <name>  Delete the code a chat you started left there.
                                                     Unpushed work stays (exit 1) unless --force. The id
@@ -630,15 +630,18 @@ Shell sessions
     $ daex shell start --machine <name> --no-code --wait -c "df -h | tail -1"
                                                     -c takes one line with shell syntax; that machine's own shell
                                                     runs it (PowerShell on Windows). It works with your code too.
-  --code synced (the default) makes your code there match this checkout before
-  the command runs. Each call opens a new shell there and syncs again, so put
-  all the steps in one call: --wait -- sh -c "npm ci && npm test", or one script.
-  --code as-is sends nothing: it runs on whatever commit the copy there is on
-  (often an older one), not your local files. It prints the copy's commit and
-  your HEAD, and warns on stderr when they differ.
-  Files made there that git does not track (a generated .xcodeproj, a pushed
-  file) stay through a sync; edits there to the repo's files refuse it.
-  --no-code needs no commit or push, only a project open in DAEX there.
+  --code synced (the default) syncs this lane's shared workspace in both
+  directions before the command runs (and flushes runner edits back when it
+  finishes). Concurrent commands can share one workspace, though batching
+  steps in one call (--wait -- sh -c "npm ci && npm test") is still faster.
+  --code as-is skips preparation on an existing copy (live sync and other
+  sessions may still edit it; on older legacy copies, it runs on whatever
+  commit is there and warns on stderr when it differs from HEAD).
+  If both sides edit the same file, DAEX preserves both versions outside the
+  checkout and prints the conflicts directory while other files keep syncing
+  (match the JSON record's "path" to the conflicted file, set "resolve" to
+  "local" or "runner", and rerun).
+  --no-code needs no checkout or push (pure screen/device calls also skip code setup).
   A sleeping DAEX Cloud computer starts for a command that does work
   there and the command waits for it (a Mac takes a few minutes); a read never
   starts one. --no-wake keeps it asleep and fails instead.
@@ -779,9 +782,9 @@ Work chats
                                                     whose id is not found here looks there by itself
     $ daex chat resume-now <session>                Send the usage-limit continue prompt now (alias: resume)
                                                     Exit 1 when the host reports no live usage limit.
-    $ daex chat continue-on-account <session>       Continue a usage-limited chat on another account that still has room
-                                                    Exit 1 when no other account can take it.
-    $ daex chat switch-account <session> --account <email>  Move a Claude or Codex chat to another account; same thread
+    $ daex chat continue-on-account <session>       Continue a usage-limited Claude chat on another Claude account that still has room
+                                                    Claude only (use switch-account for Codex). Exit 1 when no other account can take it.
+    $ daex chat switch-account <session> --account <email>  Move a Claude or Codex chat to another account; same conversation
                                                     Accounts: daex providers accounts list. Exit 1 when refused.
     $ daex chat fallback show|set|clear [session]   The chat's fallback chain: backup models it moves down at a
                                                     usage limit (or other failures you turn on), same chat. set:
@@ -791,6 +794,7 @@ Work chats
     $ daex chat note --quiet-report "Waiting for checks" # Managed chat only. Save routine progress without waking the parent this turn when a PR watch or scheduled wake is armed.
     $ daex chat note --alert-parent "CI broke shared auth" # Managed chat only. Wake a DAEX Lead immediately on an intermediate turn (overrides milestone-only quiet mode).
     $ daex chat note "testing desktop auth fallback" # Update the Work status line (aim for 6 words or fewer; truncated past 72 characters)
+    $ daex chat lead                                 # Make your own chat a DAEX Lead. No approval needed. Only the user changes or ends a Lead.
     $ daex chat no-reply                             # DAEX Lead only. End a routine background wake silently: the whole turn is hidden from the user. Refused when the user wrote in the turn.
     $ daex chat lead-update --text "All 3 PRs merged; starting beta build" # DAEX Lead only. Post a visible user-facing milestone bubble in the middle of a turn (accepts --text-file <path|->). A normal reply needs no command.
     $ daex chat activity debugging                   Name what this turn is doing when DAEX's own detection (from tool calls) cannot tell; use clear to remove it
@@ -852,7 +856,7 @@ Work chats
                                                     Omit --dispatch to stage for the next turn.
                                                     Claude and Cursor take inline and interrupt; Codex and
                                                     OpenCode take inline only. Cursor's interrupt cancels
-                                                    and resends on the same thread, and a Cursor cloud run
+                                                    and resends in the same chat, and a Cursor cloud run
                                                     declines inline and stages instead. Other providers
                                                     reject the flag outright and nothing is sent; omit
                                                     --dispatch to stage the message.
@@ -917,6 +921,9 @@ Work chats
                                                     here and resumes its own conversation there (Claude Code,
                                                     Codex), else starts fresh there with a brief (other agents, or
                                                     --brief). --all includes CLIs.
+                                                    chat move only moves: it refuses --model and keeps each chat's
+                                                    model. To move AND switch model in one command, use
+                                                    chat handoff <session> --to <machine> --model <id> (above).
     $ daex chat move --status <batch-id>             Show batch progress and per-item state
     $ daex chat move --retry <batch-id>              Resume remaining batch items
     $ daex chat fork <session> --model openai/gpt-5.6-sol [--target-lane <lane-id>]
@@ -1009,6 +1016,8 @@ Work chats
     --no-fast, --standard   Disable fast mode explicitly.
     --print-config          Print the createSession payload and permission mapping;
                             does not create a chat.
+    --lead                  Start the chat as a DAEX Lead, which runs its own crew.
+                            It keeps your access limits.
     --parent <sessionId>    Link the new chat as a child of that session.
                             Defaults to $ADE_CHAT_SESSION_ID in tracked agent shells.
     --no-parent             A separate top-level chat that does not report back.
@@ -1038,7 +1047,7 @@ Work chats
     a move with --to refuses both.
     Same-provider, same-lane forks use the provider's own native fork where
     available; switching provider or lane replays the transcript onto a fresh
-    thread in the target lane's worktree, dropping oldest turns only if the
+    chat in the target lane's worktree, dropping oldest turns only if the
     transcript exceeds the replay budget (a share of the target model's context
     window) or the provider input limit.
 
@@ -1159,7 +1168,7 @@ Agent-focused command-line interface for DAEX.
     $ daex archive list | summary | restore | delete  Archived lanes, chats, and shells (delete needs --confirm)
     $ daex providers accounts list | add | remove | default
                                                     Manage this machine's Claude/Codex logins
-    $ daex proxy status | start | stop | login | logout
+    $ daex proxy status | start | stop | logout
                                                     Manage local subscription sign-ins
     $ daex secrets list | set | copy | request | delete | exec  This project's secrets, in Passwords & Secrets
     $ daex passwords list | status                    Saved logins agents can use (never a value)
@@ -1168,7 +1177,7 @@ Agent-focused command-line interface for DAEX.
     $ daex scouts list | show | ask | create        DAEX Scouts: the person's permanent helpers (alias: bots)
     $ daex integrations status | connect <provider>   See and connect GitHub, Linear, Jira and App Store Connect
     $ daex asc <asc args…>                          App Store Connect (TestFlight, releases, signing) with the account's key
-    $ daex mcp servers | servers add|remove <name>  Read the MCP servers your agents get; ask to add or remove one
+    $ daex mcp servers | servers add|remove <name>  List, add or remove MCP connections. Use add --another <label> for a second account
     $ daex settings list <words>                    Settings you can change by name, and what each accepts
     $ daex settings get|set|reset <id> [value]      Read or change one; --on "<computer>" where it can differ per computer
     $ daex settings path                            The file with this project's settings on this computer
@@ -1318,6 +1327,11 @@ Automations
 
   Agents: create one only when the person asks for it. A saved automation runs
   without asking and can start cloud computers.
+
+  Billing guard: an automation, including one run with --cloud, can't use a Claude
+  or ChatGPT/Codex subscription. Its run is refused and names the fix. Give the rule
+  a model on an API key or another provider (daex harness routes --text), and check
+  a subscription's limits with daex usage limits --text.
 
     $ daex automations list [--json]                List automation rules
     $ daex automations show <id> [--json]           Inspect a rule
@@ -1499,7 +1513,7 @@ Agent-focused command-line interface for DAEX.
     $ daex archive list | summary | restore | delete  Archived lanes, chats, and shells (delete needs --confirm)
     $ daex providers accounts list | add | remove | default
                                                     Manage this machine's Claude/Codex logins
-    $ daex proxy status | start | stop | login | logout
+    $ daex proxy status | start | stop | logout
                                                     Manage local subscription sign-ins
     $ daex secrets list | set | copy | request | delete | exec  This project's secrets, in Passwords & Secrets
     $ daex passwords list | status                    Saved logins agents can use (never a value)
@@ -1508,7 +1522,7 @@ Agent-focused command-line interface for DAEX.
     $ daex scouts list | show | ask | create        DAEX Scouts: the person's permanent helpers (alias: bots)
     $ daex integrations status | connect <provider>   See and connect GitHub, Linear, Jira and App Store Connect
     $ daex asc <asc args…>                          App Store Connect (TestFlight, releases, signing) with the account's key
-    $ daex mcp servers | servers add|remove <name>  Read the MCP servers your agents get; ask to add or remove one
+    $ daex mcp servers | servers add|remove <name>  List, add or remove MCP connections. Use add --another <label> for a second account
     $ daex settings list <words>                    Settings you can change by name, and what each accepts
     $ daex settings get|set|reset <id> [value]      Read or change one; --on "<computer>" where it can differ per computer
     $ daex settings path                            The file with this project's settings on this computer
@@ -1753,6 +1767,7 @@ Apple Development
     $ daex apple launch --watch-on-phone         Also post a card that streams this simulator to DAEX Mobile
 
   Cloud iPhone tools (check apple status --machine cloud, repeat --slot <name> when used)
+    $ daex apple build --machine cloud         Check a compile with no phone (uses the phone's credits a minute)
     $ daex apple extend --minutes 5 --machine cloud
     $ daex apple network --limit 20 --machine cloud
     $ daex apple a11y-audit --machine cloud
@@ -1854,9 +1869,9 @@ Apple Development
     $ daex apple install --device <id> --launch  Build once, install (and start) on an extra device
 
   Signed App Store / TestFlight release (local Mac, peer Mac, or Cloud):
-    $ daex apple release --text                  Archive, sign (vaulted ASC key), and upload to TestFlight on this Mac
-    $ daex apple release --machine "<Mac>"       Same on a paired Mac (syncs your checkout automatically)
-    $ daex apple release --machine cloud         Paid plan, default account ASC team only
+    $ daex apple release --upload --text         Archive, sign (vaulted ASC key), and upload to TestFlight on this Mac
+    $ daex apple release --machine "<Mac>" --upload  Same on a paired Mac (syncs your checkout automatically)
+    $ daex apple release --machine cloud --upload  No Mac or credits needed. Uses your default ASC team.
     $ daex apple release --export-only --text    Export signed .ipa locally without uploading
     $ daex apple release --dry-run --text        Full preflight checklist (Xcode, App Store Connect, scheme, bundle id, version, team, icon, export compliance); builds nothing
 
@@ -1873,7 +1888,7 @@ Apple Development
     $ daex apple expo-status --text              Metro servers this lane runs
     $ daex apple expo-stop --text                Stop this lane's Metro
     $ daex apple expo-skills --text              Expo's own agent skills into this project's .daex/skills/
-    $ daex expo preview --machine cloud         Expo Go and Fast Refresh on the DAEX Cloud iPhone
+    $ daex expo preview --machine cloud         Fast Refresh on the DAEX Cloud iPhone, in Expo Go or the app's own build
     $ daex apple tunnel 3000 --machine cloud    Reach local port 3000 from the DAEX Cloud iPhone
 
   Recording:
@@ -1975,9 +1990,16 @@ Expo: preview on the lane's simulator (also: daex expo preview)
   xcodebuild into the lane's cache, then launch against the same Metro.
   No Expo account is needed for either route.
 
-  Use daex expo preview --machine cloud to run Expo Go with Fast Refresh on
-  the DAEX Cloud iPhone. Install dependencies first. If the app needs its
-  own iOS build, run daex apple launch --machine cloud --configuration Release.
+  Use daex expo preview --machine cloud for Fast Refresh on the DAEX Cloud
+  iPhone. Install dependencies first. It opens Expo Go when the app runs there.
+  An app with its own native code is compiled once as a Debug build with a dev
+  client (the build uses the phone's credits a minute, on every plan). Later
+  previews use that build again until the native code changes, on every
+  computer of the account. DAEX adds expo-dev-client only on the build runner,
+  never in your project: an app with a committed ios/ folder must have it.
+  --build always opens the app's own build; --expo-go never compiles.
+  daex apple launch --machine cloud --configuration Release runs the Release
+  build with no dev server (--clean uses no earlier build).
   Use daex expo status --machine cloud to see the preview and its tunnel.
   Use daex expo stop --machine cloud to close Metro and the tunnel.
 
@@ -2248,17 +2270,17 @@ Android Emulator
   start a second emulator or cut every lane's emulator off adb.
 
   Another machine: --machine <name> runs the command on that machine, with
-  no new lane. Without --lane, the emulator there runs your code there (DAEX
-  puts it there at your commit on first use; the commit must be pushed).
+  no new lane. Without --lane, builds and tests run in your lane's shared
+  workspace there (synced automatically in both directions, unpushed and dirty
+  edits included; device-only commands skip code setup).
   Every view of this chat then shows it in the Android tool. status and
   devices put nothing there. --lane <id> uses a lane on that machine
   instead. Files are written there; a screenshot, a recording or a proof
   bundle is also filed in this chat's proof drawer. install and launch with
-  --gradle or --apk, test and preview make your code there match this
-  checkout first, uncommitted changes included (--code as-is runs on
-  whatever commit the copy there is on, not your files, and warns when it is
-  not your HEAD; --code fresh throws away changes made there; an APK that git ignores
-  does not travel: use --gradle). A Gradle build or a boot there waits as
+  --gradle or --apk, test and preview sync the shared workspace first
+  (--code as-is skips preparation on an existing copy; --code fresh is for
+  older chat-owned copies only — shared workspaces preserve conflicts instead; an
+  APK that git ignores does not travel: use --gradle). A Gradle build or a boot there waits as
   long as it would here and prints "still running" lines to stderr
   meanwhile. --clone sets this repo up there first. The emulator's lease is
   let go when this chat's turn ends (it stays on). daex devices use
@@ -2303,6 +2325,9 @@ App Control
   it, and file proof from it. Playwright, agent-browser and Computer Use can
   attach to the same app; DAEX keeps the session and turns captures into chat
   context. Aliases: `daex app` and `daex electron`.
+
+  For a Mac app, pass --mac-app on launch and each follow-up before any --.
+  Use --here or --machine <name> to override the chat's Mac for one command.
 
   Each lane has its own session. --lane defaults to ADE_LANE_ID and --chat-session
   to ADE_CHAT_SESSION_ID. With neither, a call made from inside a lane worktree
@@ -2400,12 +2425,11 @@ App Control
     $ daex app-control actions --text              List every callable app_control action
 
   Another machine: --machine <name> runs the app on that machine with no lane
-  there. The app runs from your code there (at your commit; the commit must
-  be pushed), and this chat owns the session, as for a lane. launch makes
-  your code there match this checkout first, uncommitted changes included
-  (--code as-is runs on whatever commit the copy there is on, not your
-  files, and warns when it is not your HEAD; --code fresh throws away
-  changes made there) and runs in a terminal there; --cwd must be inside this checkout and
+  there. The app runs from this lane's shared workspace there, and this chat
+  owns the session, as for a lane. launch syncs the workspace in both
+  directions first, unpushed and dirty edits included (--code as-is skips
+  preparation on an existing copy; --code fresh is for older chat-owned copies only
+  — shared workspaces preserve conflicts instead) and runs in a terminal there; --cwd must be inside this checkout and
   is the same folder there. status and drivers put nothing there. --lane is
   refused. proof and a captioned recording are filed in this chat's proof
   drawer. daex devices use app@<name> sends every app-control command there
@@ -2432,6 +2456,8 @@ DAEX devices
                                                 Borrow a DAEX Cloud runner (or ios@cloud for the Cloud iPhone); a cloud chat may borrow the other OS only, at full price
     $ daex devices use ios@here                 Back to this machine
     $ daex devices current --text               This chat's choices
+    $ daex devices use "ios@MacBook Pro" --retry
+                                                Only after the person asks to retry following No. Recheck the same approved personal computer for ios or android. Never switches computers or approves spending.
 
   The list reads only: it starts, prompts, grants and copies nothing, and
   exposes no personal screen contents. Each row says what the device is, its

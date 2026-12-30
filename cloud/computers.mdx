@@ -16,7 +16,7 @@ You never set up or manage these computers. One sleeps when its work stops and w
 
 <Steps>
   <Step title="Push your branch">
-    A cloud lane starts from the pushed copy of your branch on GitHub. Push anything the agent needs first. Uncommitted changes stay on your computer.
+    A cloud lane starts from the pushed copy of your branch on DAEX or GitHub. Push anything the agent needs first. Uncommitted changes stay on your computer.
   </Step>
   <Step title="Open the Run on menu">
     In a new chat, click the computer name under the message box (it says **This computer** by default). Pick **DAEX Cloud**.
@@ -32,6 +32,10 @@ You never set up or manage these computers. One sleeps when its work stops and w
 <Frame caption="DAEX Cloud sits in the Run on menu next to your own computers.">
   <img src="/media/current/run-on-menu.jpg" alt="The Run on menu listing This computer, Studio Mac and DAEX Cloud" />
 </Frame>
+
+If sign-in times out before a Claude Code or Codex CLI starts on Linux, look for the launch in **Work** on desktop or web. When DAEX keeps the computer, you can return to the launch for up to seven days from the original request. Opening the card leaves the computer asleep.
+
+Choose **Wake and sign in** and confirm the wake. The computer may use credits while awake. After signing in to the original account, choose **Continue in CLI** to run your original request in the same lane.
 
 From a terminal, or from an agent in another chat:
 
@@ -58,12 +62,12 @@ Before you leave, pick a permission mode that lets the agent do what the task ne
 
 - **Reading never wakes a computer.** Saved chats, the last 5,000 lines of each terminal, the branch and its changed files, and pull requests all come from your account or GitHub.
 - **Sending wakes it.** A message, a command or a Git action wakes the computer, usually within 30 seconds. Close the tab and the message still arrives once.
-- **Before it sleeps**, DAEX saves each lane's chats and any work not on GitHub yet. Nothing is pushed for you.
+- **Before it sleeps**, DAEX saves each lane's chats and any work you haven't pushed yet. Nothing is pushed for you.
 - **A sleeping computer uses no credits.** See [Plans and credits](/cloud/plans-and-credits).
 
 ## Free a computer or move a lane
 
-- **Free a computer.** Open **Manage lane** and pick **Free computer**. DAEX pushes the lane's work to GitHub and removes the computer. The lane and its chats stay, and your next message makes a new computer.
+- **Free a computer.** Open **Manage lane** and pick **Free computer**. DAEX pushes the lane's work and removes the computer. The lane and its chats stay, and your next message makes a new computer.
 - **Delete a lane.** This removes the lane, its computer and its chats.
 - **Move to your own computer.** Open the computer name in one of the lane's chats and pick **Move this lane to**. DAEX lists the unpushed work first.
 

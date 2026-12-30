@@ -13,6 +13,7 @@ const createProvider = ({ fetch, accessToken = async () => "account-token" }: {
   createCloudServerProvider({ accessToken, baseUrl: () => "https://directory.invalid", account: "https://directory.invalid|account", fetch });
 import { createCloudMachine, type CloudMachineCreatorDeps } from "./cloudMachineCreator";
 import { wakeThroughTransition } from "./cloudInstanceOps";
+import { wakeCloudMachineForUse } from "./cloudSleep";
 import { createCloudMachines } from "./cloudMachines";
 import {
   createCloudPendingCreateStore,
@@ -484,6 +485,85 @@ describe("a push on a Mac it just started", () => {
     }
   });
 
+  it("stops a machine command from retrying its wake after Sleep", async () => {
+    vi.useFakeTimers();
+    const start = vi.fn().mockRejectedValueOnce(new CloudProviderError("busy", "try_again", 503)).mockResolvedValue("running");
+    const client = {
+      account: "account",
+      listInstances: async () => [{ id: "box123", metadata: {}, status: "sleeping" }],
+      startInstance: start,
+      sleepInstance: async () => "sleeping",
+      getInstance: async () => ({ status: "running" }),
+    } as never;
+    const machines = createCloudMachines({ accountId: () => "account", client: async () => client, removeAccountMachine: async () => {} });
+    const wake = () => wakeCloudMachineForUse(client, { machineKey: "key", hostname: "box123" }, { cause: "machine_call" });
+    const pending = wake();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(start).toHaveBeenCalledTimes(1);
+    expect((await machines.run({ action: "sleep", instanceId: "box123" })).ok).toBe(true);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await expect(pending).resolves.toMatchObject({ state: "refused" });
+    expect(start).toHaveBeenCalledTimes(1);
+    await expect(wake()).resolves.toMatchObject({ state: "woken" });
+    expect(start).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["sleep again", "refused wake", "refused delete", "wake during cleanup", "updating"])(
+    "orders late wake cleanup against the next action: %s", async (next) => {
+      const sent = Promise.withResolvers<void>();
+      const reply = Promise.withResolvers<void>();
+      const cleaning = Promise.withResolvers<void>();
+      const cleaned = Promise.withResolvers<void>();
+      let awake = false;
+      let wakes = 0;
+      let sleeps = 0;
+      const client = createProvider({ fetch: async (url, init) => {
+        if (url.endsWith("/box456/sleep")) return Response.json({ status: "sleeping" });
+        if (init?.method === "DELETE") return Response.json({ error: { code: "work_not_saved" } }, { status: 409 });
+        if (url.endsWith("/start")) {
+          if (++wakes === 1) { sent.resolve(); await reply.promise; }
+          else if (next === "refused wake") return Response.json({ error: { code: "limit" } }, { status: 409 });
+          awake = true;
+          return Response.json({ status: "running" });
+        }
+        if (url.endsWith("/sleep")) {
+          if (++sleeps > 1) {
+            if (next === "updating") return Response.json({ status: "updating" });
+            if (next === "wake during cleanup") { cleaning.resolve(); await cleaned.promise; }
+          }
+          awake = false;
+          return Response.json({ status: "sleeping" });
+        }
+        throw new Error(url);
+      } });
+      const machines = createCloudMachines({ client: async () => client, removeAccountMachine: async () => {} });
+      const run = (action: "wake" | "sleep" | "delete") => machines.run({ action, instanceId: "box123" });
+      const first = run("wake");
+      await sent.promise;
+      expect((await run("sleep")).ok).toBe(true);
+      if (next === "sleep again") {
+        expect((await run("wake")).ok).toBe(true);
+        expect((await run("sleep")).ok).toBe(true);
+      }
+      if (next === "refused wake") expect((await run("wake")).ok).toBe(false);
+      if (next === "refused delete") expect((await run("delete")).ok).toBe(false);
+      reply.resolve();
+      if (next === "wake during cleanup") {
+        await cleaning.promise;
+        const fresh = run("wake");
+        // Another computer can make progress while this one's Sleep is outstanding.
+        expect((await machines.run({ action: "sleep", instanceId: "box456" })).ok).toBe(true);
+        expect(wakes).toBe(1);
+        cleaned.resolve();
+        expect((await fresh).ok).toBe(true);
+      }
+      const result = await first;
+      expect(result.ok).toBe(false);
+      if (next === "updating") expect(result.message).toMatch(/may have woken/);
+      expect(awake).toBe(next === "wake during cleanup" || next === "updating");
+    },
+  );
+
   it("recovers slow wakes past the 15 s window via getInstance or one bounded follow-up retry", async () => {
     let clock = 1_000_000;
     let starts = 0;
@@ -646,7 +726,7 @@ describe("a push on a Mac it just started", () => {
         { machineKey: "mk-laptop", name: "My Laptop", cloud: null },
         "chat-1",
       );
-      expect(ok).toEqual({ allowAutoClone: false });
+      expect(ok).toEqual({ allowAutoClone: false, verifiedOwn: true });
       expect(instanceCalls).toBe(2);
 
       // A directory-marked cloud machine missing from the warm TTL cache forces an uncached re-read and fails closed.
@@ -684,6 +764,69 @@ describe("a push on a Mac it just started", () => {
       await expect(
         failingAccess.checkRemoteWorkTarget({ machineKey: "mk-laptop", name: "My Laptop", cloud: null }, "chat-1"),
       ).rejects.toThrow(/Couldn't verify/);
+
+      // Signed-out account cannot masquerade as a verified non-Cloud local computer.
+      const signedOutAccess = createCloudBrainAccess(cloudAccessDepsFor({
+        account: () => ({
+          getStatus: () => ({ signedIn: false, userId: null, email: null, name: null, expiresAt: null }),
+          getAccessToken: async () => "",
+        }),
+        directoryBaseUrl: () => "https://directory.invalid",
+        logger: quiet,
+      }));
+      expect(
+        await signedOutAccess.checkRemoteWorkTarget({ machineKey: "mk-laptop", name: "My Laptop", cloud: null }, "chat-1"),
+      ).toEqual({ allowAutoClone: false, verifiedOwn: false });
+    } finally {
+      vi.stubGlobal("fetch", originalFetch);
+    }
+  });
+
+  it("allows a chat to reach its lane's shared runner while keeping legacy runners per-chat and unknown membership closed", async () => {
+    const originalFetch = globalThis.fetch;
+    const instances = [
+      { id: "inst-lane", name: "Lane Runner", status: "running", metadata: { ade_machine_key: "mk-lane" }, runnerLaneId: "lane-1", runnerChatId: null },
+      { id: "inst-chat", name: "Chat Runner", status: "running", metadata: { ade_machine_key: "mk-chat" }, runnerChatId: "chat-legacy" },
+    ];
+    vi.stubGlobal("fetch", vi.fn(async (input: string | URL): Promise<Response> => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/cloud/access")) {
+        return new Response(JSON.stringify({ enabled: true, readOnly: false }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      if (url.includes("/cloud/instances")) {
+        return new Response(JSON.stringify({ data: instances }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      return new Response(null, { status: 404 });
+    }));
+    try {
+      const access = createCloudBrainAccess(cloudAccessDepsFor({
+        account: () => ({
+          getStatus: () => ({ signedIn: true, userId: "user-lane-runner", email: null, name: null, expiresAt: null }),
+          getAccessToken: async () => "tok-lane-runner",
+        }),
+        directoryBaseUrl: () => "https://directory.invalid",
+        logger: quiet,
+      }), {
+        resolveRunnerLaneId: async (chat) => {
+          if (chat === "chat-a1" || chat === "chat-a2") return "lane-1";
+          if (chat === "chat-b1") return "lane-2";
+          if (chat === "chat-unknown") throw new Error("workspace membership unknown");
+          return null;
+        },
+      });
+      const laneRunner = { machineKey: "mk-lane", name: "Lane Runner", cloud: null };
+      const chatRunner = { machineKey: "mk-chat", name: "Chat Runner", cloud: null };
+      await expect(access.checkRemoteWorkTarget(laneRunner, "chat-a1"))
+        .resolves.toEqual({ allowAutoClone: true, forbidWake: true, verifiedOwn: false });
+      await expect(access.checkRemoteWorkTarget(laneRunner, "chat-a2"))
+        .resolves.toEqual({ allowAutoClone: true, forbidWake: true, verifiedOwn: false });
+      await expect(access.checkRemoteWorkTarget(laneRunner, "chat-b1")).rejects.toThrow(/private DAEX Cloud computer/);
+      await expect(access.checkRemoteWorkTarget(laneRunner, "chat-personal")).rejects.toThrow(/private DAEX Cloud computer/);
+      await expect(access.checkRemoteWorkTarget(laneRunner, null)).rejects.toThrow(/private DAEX Cloud computer/);
+      await expect(access.checkRemoteWorkTarget(laneRunner, "chat-unknown")).rejects.toThrow("workspace membership unknown");
+      await expect(access.checkRemoteWorkTarget(chatRunner, "chat-legacy"))
+        .resolves.toEqual({ allowAutoClone: true, forbidWake: true, verifiedOwn: false });
+      await expect(access.checkRemoteWorkTarget(chatRunner, "chat-a1")).rejects.toThrow(/private DAEX Cloud computer/);
     } finally {
       vi.stubGlobal("fetch", originalFetch);
     }
@@ -723,7 +866,7 @@ describe("a push on a Mac it just started", () => {
       const settled = Promise.allSettled(checks);
       // Past every retry's own limit.
       await vi.advanceTimersByTimeAsync(13_000);
-      expect(await settled).toEqual(checks.map(() => ({ status: "fulfilled", value: { allowAutoClone: false } })));
+      expect(await settled).toEqual(checks.map(() => ({ status: "fulfilled", value: { allowAutoClone: false, verifiedOwn: true } })));
       expect(lists).toBe(2);
     } finally {
       vi.unstubAllGlobals();

@@ -22,6 +22,8 @@ struct WorkDeviceSourceBar: View {
   let laneId: String
   /// Non-nil when an agent is currently driving this tool.
   var agentActivity: String? = nil
+  /// There is a device on screen. Off or booting, there is nothing to take over.
+  var deviceLive = true
   /// Optional device model label (e.g. "iPhone 17 Pro") shown ahead of the machine name.
   var deviceLabel: String? = nil
   var remoteDevices: [WorkRemoteWorkDevice] = []
@@ -116,12 +118,17 @@ struct WorkDeviceSourceBar: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
-      if let holdKind = kind.holdKind,
-         activeHold != nil || isAgentActive || syncService.supportsWorkToolHolds(sessionId: sessionId) {
-        holdBar(holdKind: holdKind)
-      }
-      if !options.isEmpty, activeHold?.isHeld != true {
+      if let holdKind = kind.holdKind, let hold = activeHold, hold.isHeld {
+        heldBar(hold, holdKind: holdKind)
+      } else {
         sourceRow
+        if activeHold?.isWaiting == true, let reason = nonEmptyTrimmed(activeHold?.reason) {
+          Text(reason)
+            .font(.caption)
+            .foregroundStyle(ADEColor.textSecondary)
+            .lineLimit(2)
+            .fixedSize(horizontal: false, vertical: true)
+        }
       }
       if let err = switchError ?? holdsStore.lastError {
         Text(err)
@@ -141,203 +148,193 @@ struct WorkDeviceSourceBar: View {
     if let selected = selectedOption, selected.isCloudIphone {
       return selected.name
     }
-    if let deviceLabel = nonEmptyTrimmed(deviceLabel) {
+    // Beside the agent's status the row has room for one name: whose device it is.
+    if !showsAgentStatus, let deviceLabel = nonEmptyTrimmed(deviceLabel) {
       return "\(deviceLabel) · \(machineName)"
     }
     return machineName
   }
 
+  /// The one row: the source on the left; what the agent does, and Take over, on the right.
+  @ViewBuilder
   private var sourceRow: some View {
-    HStack(spacing: 8) {
-      ADEMenu {
-        Section(isAgentActive ? "Ask the agent to use" : (sessionState.unsupported ? "Show the \(kind.noun) of" : "Run the \(kind.noun) on")) {
-          ForEach(options) { option in
-            let isSelected = option.key.lowercased() == selectedOption?.key.lowercased()
-            Button {
-              handlePick(option)
-            } label: {
-              HStack {
-                Label(
-                  option.isCloudIphone && cloudIphoneRateShort != nil
-                    ? "\(option.name) (\(cloudIphoneRateShort!))"
-                    : (option.online ? option.name : "\(option.name) · offline"),
-                  systemImage: isSelected ? "checkmark" : option.symbolName
-                )
-              }
-            }
-            .disabled(pendingKey != nil && !isSelected)
-          }
-        }
-        if sessionState.unsupported && !isAgentActive {
-          Section {
-            Text("Older \(Brand.name) on this machine: picking changes this view only.")
-          }
-        }
-      } label: {
-        HStack(spacing: 6) {
-          if pendingKey != nil {
-            ProgressView()
-              .controlSize(.mini)
-          } else {
-            Image(systemName: selectedOption?.symbolName ?? "desktopcomputer")
-              .font(.system(size: 12, weight: .semibold))
-              .foregroundStyle(selectedOption?.isCloudIphone == true ? ADEColor.accent : ADEColor.textSecondary)
-          }
-          Text(sourceChipTitle)
-            .font(.footnote.weight(.semibold))
-            .foregroundStyle(ADEColor.textPrimary)
-            .lineLimit(1)
-            .truncationMode(.middle)
-          if let selected = selectedOption, !selected.online {
-            Text("offline")
-              .font(.caption2)
-              .foregroundStyle(ADEColor.textMuted)
-          }
-          Image(systemName: "chevron.down")
-            .font(.system(size: 10, weight: .bold))
-            .foregroundStyle(ADEColor.textMuted)
-        }
-        .padding(.horizontal, 11)
-        .padding(.vertical, 7)
-        .background(ADEColor.surfaceBackground, in: Capsule(style: .continuous))
-        .overlay(Capsule(style: .continuous).stroke(ADEColor.border.opacity(0.55), lineWidth: 1))
+    if !options.isEmpty || showsAgentStatus {
+      HStack(spacing: 8) {
+        if !options.isEmpty { sourceMenu.layoutPriority(1) }
+        Spacer(minLength: 0)
+        if showsAgentStatus { agentStatus }
       }
-      .accessibilityLabel("\(kind.noun) source: \(sourceChipTitle)")
-      .accessibilityIdentifier("WorkTool.SourceSwitcher.\(kind.rawValue)")
-
-      Spacer(minLength: 0)
     }
   }
 
+  private var showsAgentStatus: Bool {
+    activeHold?.isWaiting == true || (isAgentActive && deviceLive)
+  }
+
+  /// The status drops its words before the source loses its name.
+  private var agentStatus: some View {
+    ViewThatFits(in: .horizontal) {
+      HStack(spacing: 8) {
+        agentStatusMark
+        agentStatusText
+        takeOverButton
+      }
+      HStack(spacing: 8) {
+        agentStatusMark
+        takeOverButton
+      }
+    }
+    .accessibilityElement(children: .contain)
+  }
+
+  private var agentWaits: Bool { activeHold?.isWaiting == true }
+  private var agentStatusLabel: String { agentWaits ? "Agent needs you" : (agentActivity ?? "") }
+
+  private var agentStatusText: some View {
+    Text(agentStatusLabel)
+      .font(.caption.weight(.medium))
+      .foregroundStyle(agentWaits ? ADEColor.textPrimary : ADEColor.textSecondary)
+      .lineLimit(1)
+      .accessibilityHidden(true)
+  }
+
+  private var agentStatusMark: some View {
+    Circle()
+      .fill(agentWaits ? ADEColor.warning : accentColor)
+      .frame(width: 7, height: 7)
+      .accessibilityElement()
+      .accessibilityLabel(agentWaits ? agentStatusLabel : "Agent: \(agentStatusLabel)")
+  }
+
   @ViewBuilder
-  private func holdBar(holdKind: String) -> some View {
-    let busy = holdsStore.isBusy(sessionId: sessionId, kind: holdKind)
-    let canHold = syncService.supportsWorkToolHolds(sessionId: sessionId)
-
-    if let hold = activeHold, hold.isHeld {
-      VStack(alignment: .leading, spacing: 8) {
-        HStack(spacing: 8) {
-          HStack(spacing: 5) {
-            Circle()
-              .fill(accentColor)
-              .frame(width: 7, height: 7)
-            Text("You have it")
-              .font(.caption.weight(.semibold))
-              .foregroundStyle(ADEColor.textPrimary)
-          }
-          .padding(.horizontal, 8)
-          .padding(.vertical, 3)
-          .background(accentColor.opacity(0.2), in: Capsule())
-
-          if let since = hold.takenAt ?? hold.startedAt, let start = workActivityTimestamp(since) {
-            TimelineView(.periodic(from: .now, by: 1)) { ctx in
-              Text(formatHoldElapsed(from: start, to: ctx.date))
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(ADEColor.textSecondary)
-            }
-          }
-          Spacer(minLength: 0)
-          Button {
-            ADEHaptics.light()
-            Task {
-              let ok = await holdsStore.handBack(sessionId: sessionId, kind: holdKind, laneId: laneId, note: handBackNote, using: syncService)
-              if ok { handBackNote = "" }
-            }
-          } label: {
-            Text(busy ? "Returning…" : "Return to agent")
-              .font(.caption.weight(.semibold))
-              .foregroundStyle(.white)
-              .padding(.horizontal, 10)
-              .padding(.vertical, 6)
-              .background(accentColor, in: Capsule())
-          }
-          .buttonStyle(.plain)
-          .disabled(busy)
-          .accessibilityIdentifier("WorkTool.ReturnToAgent.\(holdKind)")
-        }
-        TextField("Optional note for the agent…", text: $handBackNote)
-          .font(.caption)
-          .textFieldStyle(.roundedBorder)
-          .submitLabel(.done)
-          .onSubmit {
-            Task {
-              let ok = await holdsStore.handBack(sessionId: sessionId, kind: holdKind, laneId: laneId, note: handBackNote, using: syncService)
-              if ok { handBackNote = "" }
-            }
-          }
+  private var takeOverButton: some View {
+    if let holdKind = kind.holdKind, syncService.supportsWorkToolHolds(sessionId: sessionId) {
+      let busy = holdsStore.isBusy(sessionId: sessionId, kind: holdKind)
+      Button(busy ? "Taking over…" : "Take over") {
+        ADEHaptics.light()
+        Task { _ = await holdsStore.takeOver(sessionId: sessionId, kind: holdKind, laneId: laneId, using: syncService) }
       }
-      .padding(10)
-      .background(accentColor.opacity(0.11), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-      .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(accentColor.opacity(0.45), lineWidth: 1))
-    } else if let hold = activeHold, hold.isWaiting {
-      HStack(spacing: 8) {
-        Image(systemName: "hand.wave.fill")
-          .font(.subheadline)
-          .foregroundStyle(ADEColor.warning)
-        VStack(alignment: .leading, spacing: 1) {
-          Text("Agent needs you")
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(ADEColor.textPrimary)
-          if let reason = hold.reason {
-            Text(reason)
-              .font(.caption2)
-              .foregroundStyle(ADEColor.textSecondary)
-              .lineLimit(2)
-          }
-        }
-        Spacer(minLength: 4)
-        if canHold {
+      .buttonStyle(ADEKitButtonStyle(tone: agentWaits ? .warn : .neutral))
+      .fixedSize()
+      .disabled(busy)
+      .accessibilityIdentifier("WorkTool.TakeOver.\(holdKind)")
+    }
+  }
+
+  private var sourceMenu: some View {
+    ADEMenu {
+      Section(isAgentActive ? "Ask the agent to use" : (sessionState.unsupported ? "Show the \(kind.noun) of" : "Run the \(kind.noun) on")) {
+        ForEach(options) { option in
+          let isSelected = option.key.lowercased() == selectedOption?.key.lowercased()
           Button {
-            ADEHaptics.light()
-            Task { _ = await holdsStore.takeOver(sessionId: sessionId, kind: holdKind, laneId: laneId, using: syncService) }
+            handlePick(option)
           } label: {
-            Text(busy ? "Taking…" : "Take over")
-              .font(.caption.weight(.semibold))
-              .foregroundStyle(.black)
-              .padding(.horizontal, 10)
-              .padding(.vertical, 6)
-              .background(ADEColor.warning, in: Capsule())
+            HStack {
+              Label(
+                option.isCloudIphone && cloudIphoneRateShort != nil
+                  ? "\(option.name) (\(cloudIphoneRateShort!))"
+                  : (option.online ? option.name : "\(option.name) · offline"),
+                systemImage: isSelected ? "checkmark" : option.symbolName
+              )
+            }
           }
-          .buttonStyle(.plain)
-          .disabled(busy)
-          .accessibilityIdentifier("WorkTool.TakeOver.\(holdKind)")
+          .disabled(pendingKey != nil && !isSelected)
         }
       }
-      .padding(10)
-      .background(ADEColor.warning.opacity(0.1), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-      .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(ADEColor.warning.opacity(0.4), lineWidth: 1))
-    } else if isAgentActive {
-      HStack(spacing: 8) {
-        Circle()
-          .fill(accentColor)
-          .frame(width: 7, height: 7)
-        Text("Agent: \(agentActivity ?? "")")
-          .font(.caption.weight(.medium))
+      if sessionState.unsupported && !isAgentActive {
+        Section {
+          Text("Older \(Brand.name) on this machine: picking changes this view only.")
+        }
+      }
+    } label: {
+      HStack(spacing: 6) {
+        if pendingKey != nil {
+          ProgressView()
+            .controlSize(.mini)
+        } else {
+          Image(systemName: selectedOption?.symbolName ?? "desktopcomputer")
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(selectedOption?.isCloudIphone == true ? ADEColor.accent : ADEColor.textSecondary)
+        }
+        Text(sourceChipTitle)
+          .font(.footnote.weight(.semibold))
           .foregroundStyle(ADEColor.textPrimary)
           .lineLimit(1)
-        Spacer(minLength: 4)
-        if canHold {
-          Button {
-            ADEHaptics.light()
-            Task { _ = await holdsStore.takeOver(sessionId: sessionId, kind: holdKind, laneId: laneId, using: syncService) }
-          } label: {
-            Label(busy ? "Taking…" : "Take over", systemImage: "hand.raised.fill")
-              .font(.caption.weight(.semibold))
-              .foregroundStyle(ADEColor.textPrimary)
-              .padding(.horizontal, 10)
-              .padding(.vertical, 5)
-              .background(ADEColor.surfaceBackground, in: Capsule())
-              .overlay(Capsule().stroke(ADEColor.border.opacity(0.6), lineWidth: 1))
-          }
-          .buttonStyle(.plain)
-          .disabled(busy)
-          .accessibilityIdentifier("WorkTool.TakeOver.\(holdKind)")
+          .truncationMode(.middle)
+        if let selected = selectedOption, !selected.online {
+          Text("offline")
+            .font(.caption2)
+            .foregroundStyle(ADEColor.textMuted)
         }
+        Image(systemName: "chevron.down")
+          .font(.system(size: 10, weight: .bold))
+          .foregroundStyle(ADEColor.textMuted)
       }
-      .padding(.horizontal, 10)
-      .padding(.vertical, 8)
-      .background(ADEColor.surfaceBackground.opacity(0.7), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+      .padding(.horizontal, 11)
+      .padding(.vertical, 7)
+      .background(ADEColor.surfaceBackground, in: Capsule(style: .continuous))
+      .overlay(Capsule(style: .continuous).stroke(ADEColor.border.opacity(0.55), lineWidth: 1))
     }
+    .accessibilityLabel("\(kind.noun) source: \(sourceChipTitle)")
+    .accessibilityIdentifier("WorkTool.SourceSwitcher.\(kind.rawValue)")
+  }
+
+  private func heldBar(_ hold: WorkToolHoldRecord, holdKind: String) -> some View {
+    let busy = holdsStore.isBusy(sessionId: sessionId, kind: holdKind)
+    return VStack(alignment: .leading, spacing: 8) {
+      HStack(spacing: 8) {
+        HStack(spacing: 5) {
+          Circle()
+            .fill(accentColor)
+            .frame(width: 7, height: 7)
+          Text("You have it")
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(ADEColor.textPrimary)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .background(accentColor.opacity(0.2), in: Capsule())
+
+        if let since = hold.takenAt ?? hold.startedAt, let start = workActivityTimestamp(since) {
+          TimelineView(.periodic(from: .now, by: 1)) { ctx in
+            Text(formatHoldElapsed(from: start, to: ctx.date))
+              .font(.caption.monospacedDigit())
+              .foregroundStyle(ADEColor.textSecondary)
+          }
+        }
+        Spacer(minLength: 0)
+        Button {
+          ADEHaptics.light()
+          Task {
+            let ok = await holdsStore.handBack(sessionId: sessionId, kind: holdKind, laneId: laneId, note: handBackNote, using: syncService)
+            if ok { handBackNote = "" }
+          }
+        } label: {
+          Text(busy ? "Returning…" : "Return to agent")
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(accentColor, in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .disabled(busy)
+        .accessibilityIdentifier("WorkTool.ReturnToAgent.\(holdKind)")
+      }
+      TextField("Optional note for the agent…", text: $handBackNote)
+        .font(.caption)
+        .textFieldStyle(.roundedBorder)
+        .submitLabel(.done)
+        .onSubmit {
+          Task {
+            let ok = await holdsStore.handBack(sessionId: sessionId, kind: holdKind, laneId: laneId, note: handBackNote, using: syncService)
+            if ok { handBackNote = "" }
+          }
+        }
+    }
+    .padding(10)
+    .background(accentColor.opacity(0.11), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(accentColor.opacity(0.45), lineWidth: 1))
   }
 
   private func handlePick(_ option: WorkToolMachineOption) {
@@ -665,7 +662,7 @@ struct LiveStageHoldMenuRow: View {
   }
 }
 
-private func formatHoldElapsed(from start: Date, to now: Date) -> String {
+func formatHoldElapsed(from start: Date, to now: Date) -> String {
   let total = max(0, Int(now.timeIntervalSince(start)))
   let hours = total / 3600
   let minutes = (total % 3600) / 60

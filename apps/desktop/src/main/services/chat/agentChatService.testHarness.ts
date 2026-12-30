@@ -591,6 +591,7 @@ vi.mock("@opencode/client", () => ({
         nextId += 1;
         const info = {
           id: `opencode-v2-session-${mockState.generation}-${nextId}`,
+          ...(args.parentID ? { parentID: args.parentID } : {}),
           title: args.title ?? "",
           metadata: args.metadata ?? {},
           agent: "build",
@@ -646,9 +647,19 @@ vi.mock("@opencode/client", () => ({
           }),
         },
         mcp: { list: vi.fn(async () => ({ data: [] })) },
-        permission: { reply: vi.fn(async () => ({ data: {} })) },
+        permission: {
+          reply: vi.fn(async () => ({ data: {} })),
+          request: { list: vi.fn(async () => ({ data: [] })) },
+        },
         question: { reply: vi.fn(async () => ({ data: {} })), reject: vi.fn(async () => ({ data: {} })) },
         session: {
+          active: vi.fn(async () => ({})),
+          list: vi.fn(async ({ parentID }: { parentID?: string | null } = {}) => ({
+            data: [...sessions.values()].filter((session) =>
+              parentID === undefined ? true : parentID === null ? !session.parentID : session.parentID === parentID
+            ),
+            cursor: {},
+          })),
           create: vi.fn(async (args: any) => {
             if (mockState.openCodeSessionCreateBarrier) await mockState.openCodeSessionCreateBarrier;
             return createSession(args);
@@ -806,6 +817,8 @@ vi.mock("../ai/codexExecutable", () => ({
 // The converters read provider stores (and OpenCode shells out); import tests
 // script the page they return instead. Default: a session with no messages.
 vi.mock("../externalSessions/events", () => ({
+  discoverExternalSessionRecord: vi.fn(async () => null),
+  jsonlSourceFor: vi.fn(() => null),
   loadExternalSessionEvents: vi.fn(async () => ({
     events: [],
     hasOlder: false,
@@ -880,6 +893,7 @@ vi.mock("../ai/claudeModelUtils", () => ({
 }));
 
 vi.mock("../ai/providerRuntimeHealth", () => ({
+  resetProviderRuntimeHealth: vi.fn(),
   getProviderRuntimeHealth: vi.fn(() => null),
   reportProviderRuntimeAuthFailure: vi.fn(),
   reportProviderRuntimeFailure: vi.fn(),
@@ -918,6 +932,7 @@ vi.mock("./droidModelsDiscovery", () => ({
 }));
 
 vi.mock("../ai/authDetector", () => ({
+  invalidateCliAuthStatusCache: vi.fn(),
   detectAllAuth: vi.fn(async () => []),
   readCopilotSavedLogins: vi.fn(async () => []),
   // The ACP adapter reads this to resolve a binary and to gate the catalog.
@@ -995,6 +1010,32 @@ vi.mock("../../../shared/chatTranscript", async (importOriginal) => {
     parseAgentChatTranscript: parse,
     parseAgentChatTranscriptAsync: async (raw: string, options?: unknown) => parse(raw, options),
   };
+});
+
+// A whole-file read goes through the parser stand-in above, which holds the
+// rows a test gives it (none by default). The newest-bytes read never used it.
+vi.mock("./chatTranscriptFileRead", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./chatTranscriptFileRead")>();
+  const { parseAgentChatTranscript: parse } = await import("../../../shared/chatTranscript");
+  const { readHistoryFile, readHistoryFileSync } = await import("../storage/historyCompression");
+  const readThroughStandIn = (file: Buffer, sessionId: string) => {
+    let malformed = false;
+    const envelopes = parse(file.toString("utf8"), {
+      sessionIdFilter: sessionId,
+      onMalformedLine: () => { malformed = true; },
+    }).filter((entry) => entry.sessionId === sessionId);
+    const maxSequence = Math.max(0, ...envelopes.map((entry) => entry.sequence ?? 0));
+    return { envelopes, maxSequence, endsInProgress: false, malformed, tooLarge: false };
+  };
+  const readTranscriptFileSync: typeof actual.readTranscriptFileSync = (transcriptPath, sessionId) =>
+    readThroughStandIn(readHistoryFileSync(transcriptPath), sessionId);
+  const readTranscriptFile: typeof actual.readTranscriptFile = async (transcriptPath, sessionId, options) => {
+    options?.signal?.throwIfAborted();
+    return options?.newestBytes == null
+      ? readThroughStandIn(await readHistoryFile(transcriptPath), sessionId)
+      : actual.readTranscriptFile(transcriptPath, sessionId, options);
+  };
+  return { ...actual, readTranscriptFileSync, readTranscriptFile };
 });
 
 vi.mock("./cursorSdkPool", () => ({
@@ -1344,7 +1385,8 @@ import {
 } from "./crossProviderReplayFork";
 import { acquireDroidSdkConnection } from "./droidSdkPool";
 import { clearCursorCliModelsCache, probeCursorSdkModelDiscovery } from "./cursorModelsDiscovery";
-import type { AdeTurnUsageRecord, AgentChatCreateArgs, AgentChatCreateScheduledWorkArgs, AgentChatCrossMachineHandoffCapsule, AgentChatEventEnvelope, ComputerUseBackendStatus, LaneLinearIssue, PendingInputRequest } from "../../../shared/types";
+import type { AdeTurnUsageRecord, AgentChatCreateArgs, AgentChatCreateScheduledWorkArgs, AgentChatCrossMachineHandoffCapsule, AgentChatEventEnvelope, ComputerUseBackendStatus, LaneLinearIssue, LaneGitHubIssue, PendingInputRequest } from "../../../shared/types";
+import type { LaneJiraIssue } from "../../../shared/types/jira";
 import { PTY_SEND_PRE_DELIVERY_ERROR_CODE } from "../../../shared/types";
 import { makeLinearIssueContextAttachment } from "../../../shared/chatContextAttachments";
 import { stableStringify } from "../shared/utils";
@@ -1695,6 +1737,20 @@ function createLogger() {
 }
 
 function createMockLaneService() {
+  const tracker = <T,>(saved = new Map<string, { issue: T; role: string }[]>()) => ({
+    list: vi.fn(({ chatSessionId }: { chatSessionId: string }) => saved.get(chatSessionId) ?? []),
+    attach: vi.fn(({ chatSessionId, issues, role = "worked", includeInPr = true, closeOnMerge = false }:
+      { chatSessionId: string; issues: T[]; role?: string; includeInPr?: boolean; closeOnMerge?: boolean }) => {
+      const links = issues.map((issue) => ({
+        issue, role, source: "chat_attach", includeInPr, closeOnMerge, evidence: { chatSessionId },
+      }));
+      saved.set(chatSessionId, [...(saved.get(chatSessionId) ?? []), ...links]);
+      return links;
+    }),
+  });
+  const linear = tracker<LaneLinearIssue>(mockState.sessionLinearLinks);
+  const github = tracker<LaneGitHubIssue>();
+  const jira = tracker<LaneJiraIssue>();
   const laneRoots: Record<string, string> = {
     "lane-1": tmpRoot,
     "lane-2": path.join(tmpRoot, "lane-2"),
@@ -1719,6 +1775,7 @@ function createMockLaneService() {
     },
   ];
   return {
+    projectId: "project-1",
     getPrimaryLane: () => ({ laneId: "lane-1", worktreePath: tmpRoot, branchRef: "main" }),
     getLaneBaseAndBranch: vi.fn((laneId: string) => {
       const lane = lanes.find((entry) => entry.id === laneId);
@@ -1771,25 +1828,13 @@ function createMockLaneService() {
       return lane;
     }),
     getLane: vi.fn((laneId: string) => lanes.find((lane) => lane.id === laneId) ?? null),
-    // Session-scoped Linear link store so tests can assert that a launched chat
-    // actually persists its attached issue (FIX 1) and that the directive
-    // injection (FIX 4) sees the attached issues.
-    attachLinearIssueToSession: vi.fn((args: { chatSessionId: string; issues: LaneLinearIssue[]; role?: string }) => {
-      const existing = mockState.sessionLinearLinks.get(args.chatSessionId) ?? [];
-      const links = args.issues.map((issue) => ({
-        issue,
-        role: args.role ?? "worked",
-        source: "chat_attach" as const,
-        includeInPr: true,
-        closeOnMerge: false,
-        evidence: { chatSessionId: args.chatSessionId },
-      }));
-      mockState.sessionLinearLinks.set(args.chatSessionId, [...existing, ...links]);
-      return links;
-    }),
+    attachLinearIssueToSession: linear.attach,
+    listLinearIssuesForSession: linear.list,
+    attachGitHubIssueToSession: github.attach,
+    listGitHubIssuesForSession: github.list,
+    attachJiraIssueToSession: jira.attach,
+    listJiraIssuesForSession: jira.list,
     linkLinearIssues: vi.fn(() => {}),
-    listLinearIssuesForSession: vi.fn((args: { chatSessionId: string }) =>
-      mockState.sessionLinearLinks.get(args.chatSessionId) ?? []),
   } as any;
 }
 
@@ -1944,6 +1989,14 @@ function createMockSessionService() {
         row.lastOutputPreview = preview;
         row.lastActivityAt = new Date().toISOString();
       }
+    }),
+    requestAttention: vi.fn((sessionId: string, message: string, source: string) => {
+      const row = sessions.get(sessionId);
+      if (!row) return false;
+      row.attentionRequestedAt = new Date().toISOString();
+      row.attentionMessage = message;
+      row.attentionSource = source;
+      return true;
     }),
     clearAttentionRequest: vi.fn((sessionId: string, expectedSource?: string, notAfter?: string) => {
       const row = sessions.get(sessionId);

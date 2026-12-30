@@ -253,6 +253,8 @@ export function validateRemoteRuntimeInitializeResult(args: {
     capabilities: {
       projects: true,
       machineProjects: normalizedMachineProjects,
+      connectionRoutes: capabilities.connectionRoutes === true,
+      ...(capabilities.expectedCheckoutCheck === true ? { expectedCheckoutCheck: true } : {}),
       ...(capabilities.clientSendDedupe === true ? { clientSendDedupe: true } : {}),
       ...(capabilities.threadCommentClientDedupe === true ? { threadCommentClientDedupe: true } : {}),
       ...(capabilities.agentCliTypeNow === true ? { agentCliTypeNow: true } : {}),
@@ -683,7 +685,7 @@ export async function resolveBootstrapRuntimeSidecars(args: {
   remoteRuntimeVersion: string | null;
   bundledBinary: string | null;
   sidecarDeps?: RemoteSidecarDeps;
-}): Promise<{ binaryPath: string | null; nativeDepsPath: string | null }> {
+}): Promise<{ binaryPath: string | null; nativeDepsPath: string | null; fromCache?: boolean }> {
   const bundledNativeDeps = bundledNativeDepsPath(args.resourcesPath, args.archLabel);
   if (args.bundledBinary) {
     return { binaryPath: args.bundledBinary, nativeDepsPath: bundledNativeDeps };
@@ -700,7 +702,7 @@ export async function resolveBootstrapRuntimeSidecars(args: {
       bundledBinaryPath: null,
       bundledNativeDepsPath: bundledNativeDeps,
     }, args.sidecarDeps);
-    return { binaryPath: resolved.binaryPath, nativeDepsPath: resolved.nativeDepsPath };
+    return { binaryPath: resolved.binaryPath, nativeDepsPath: resolved.nativeDepsPath, ...(resolved.source === "cache" && { fromCache: true }) };
   } catch (error) {
     const fetchError = error instanceof RemoteSidecarFetchError ? error : null;
     if (!fetchError) {
@@ -1042,7 +1044,8 @@ function remoteSha256Expr(fileExpr: string): string {
 function remoteFileMatchesCommand(fileExpr: string, expectedSize: number, expectedSha256: string): string {
   return [
     `test "$(wc -c < ${fileExpr} | tr -d '[:space:]')" = ${shellQuote(String(expectedSize))}`,
-    `test "$(${remoteSha256Expr(fileExpr)})" = ${shellQuote(expectedSha256)}`,
+    // Separate command substitution from the subshell so dash does not parse arithmetic.
+    `test "$( ${remoteSha256Expr(fileExpr)})" = ${shellQuote(expectedSha256)}`,
   ].join(" && ");
 }
 
@@ -1066,25 +1069,60 @@ function parseRemotePreflightSections(stdout: string): Record<string, string> {
   return sections;
 }
 
+class LinuxRuntimeRecoveryError extends Error {}
+
 async function readRemoteRuntimeIdentity(
   client: Client,
   layout: RemoteRuntimeLayout,
+  linuxTarget?: string,
+  linux = Boolean(linuxTarget),
 ): Promise<{
+  missingDependencies: boolean;
   markerVersion: string | null;
   executableVersion: string | null;
   remoteBinarySha256: string | null;
 }> {
-  const result = await execSsh(client, [
+  // Check the preferred Linux install before an equal version can skip
+  // sidecar resolution. On failure keep the plain version for comparison.
+  const version = `test -x ${layout.binaryExpr} && ${layout.binaryExpr} --version 2>/dev/null || true`;
+  const identity = linuxTarget
+    ? [
+        `if test -x ${layout.binaryExpr}; then`,
+        `  ${linuxRuntimeProbe(layout, linuxTarget)} 2>/dev/null || {`,
+        "    probe_status=$?",
+        `    ${version}`,
+        // Only the SEA preflight's EX_CONFIG warrants replacing a matching install.
+        `    if test "$probe_status" = 78; then ${remotePreflightSection("missing_dependencies", "echo yes")}; fi`,
+        "  }",
+        "fi",
+      ].join("\n")
+    : version;
+  const command = [
     remotePreflightSection("marker_version", `cat ${layout.versionExpr} 2>/dev/null || true`),
     remotePreflightSection("marker_sha256", `cat ${layout.sha256Expr} 2>/dev/null || true`),
-    remotePreflightSection("executable_version", `test -x ${layout.binaryExpr} && ${layout.binaryExpr} --version 2>/dev/null || true`),
-  ].join("; "));
+    remotePreflightSection("executable_version", identity),
+  ].join("; ");
+  const result = await execSsh(client, linux ? linuxRuntimeTransaction(layout, command, true) : command);
+  if (linux && result.code !== 0) {
+    // An unusable alternate must not prevent a clean primary installation.
+    if (!linuxTarget) return { missingDependencies: false, markerVersion: null, executableVersion: null, remoteBinarySha256: null };
+    const message = result.stderr.trim() || "Could not recover the Linux runtime.";
+    if (result.code == null || result.code === 255) throw new Error(message);
+    throw new LinuxRuntimeRecoveryError(message);
+  }
   const sections = parseRemotePreflightSections(result.stdout);
   return {
+    missingDependencies: sections.missing_dependencies === "yes",
     markerVersion: normalizeRuntimeVersion(sections.marker_version ?? ""),
     executableVersion: normalizeRuntimeVersion(sections.executable_version ?? ""),
     remoteBinarySha256: sections.marker_sha256 || null,
   };
+}
+
+// Linux SEA builds can load their startup packages without starting a service.
+// Older builds ignore the opt-in and retain their version check.
+function linuxRuntimeProbe(layout: RemoteRuntimeLayout, archLabel: string): string {
+  return `ADE_RUNTIME_ROOT="${layout.runtimeDirExpr}/${archLabel}" ADE_VERIFY_RUNTIME_DEPS=1 "${layout.binaryExpr}" --version`;
 }
 
 async function readRemoteRuntimeSupportStatus(args: {
@@ -1716,6 +1754,7 @@ async function uploadRuntimeBinary(
   localPath: string,
   appVersion: string,
   localBinarySha256: string,
+  linuxLive = false,
 ): Promise<void> {
   const tempSuffix = remoteUploadTempSuffix();
   const tempExpr = `${layout.binaryExpr}.${tempSuffix}`;
@@ -1726,7 +1765,7 @@ async function uploadRuntimeBinary(
   );
   try {
     await uploadSshFile(client, target, route, connectedConfig, localPath, tempExpr);
-    await execSshOrThrow(client, [
+    const finalize = [
       remoteFileMatchesCommand(tempExpr, fileSizeBytes(localPath), localBinarySha256),
       `chmod +x ${tempExpr}`,
       `mv -f ${tempExpr} ${layout.binaryExpr}`,
@@ -1734,10 +1773,317 @@ async function uploadRuntimeBinary(
       `printf '%s\\n' ${shellQuote(localBinarySha256)} > ${layout.sha256Expr}`,
       `chmod 600 ${layout.versionExpr}`,
       `chmod 600 ${layout.sha256Expr}`,
-    ].join(" && "), `Uploaded ${BRAND.NAME} service did not pass size and checksum verification.`);
+    ].join(" && ");
+    await execSshOrThrow(client, linuxLive ? linuxRuntimeTransaction(layout, `sync -f . && ${finalize}`) : finalize,
+      `Uploaded ${BRAND.NAME} service did not pass size and checksum verification.`);
   } catch (error) {
     await execSsh(client, `rm -f ${tempExpr}`).catch(() => undefined);
     throw error;
+  }
+}
+
+class RejectedLinuxPayload extends Error {}
+
+// The directory lock dies with the remote shell. A rename into the fixed
+// journal publishes the entire rollback record before any live rename. Both
+// commit and completed recovery retire it by renaming it back to the upload.
+function linuxRuntimeTransaction(layout: RemoteRuntimeLayout, command: string, readOnly = false): string {
+  // Keep the parent locked until the probe finishes, without passing the
+  // descriptor to the runtime or any descendants it might leave behind.
+  const action = readOnly ? `(
+${command}
+) 9<&-` : command;
+  return `sh -c ${shellQuote(`set -e
+prepare() {
+  cd "${layout.homeDirExpr}"
+  tx=.runtime-promote-v1
+  exists() { test -e "$1" || test -L "$1"; }
+  if ! command -v flock >/dev/null; then
+    if exists .runtime-promote || exists "$tx"; then exit 1; fi
+    ${readOnly ? "return 0" : "exit 1"}
+  fi
+  exec 9<.
+  flock -w 10 9
+  valid_name() {
+    case "$1" in *[!a-z0-9.-]*) return 1;; esac
+    echo "$1" | grep -Eq '^[.]runtime-upload-[0-9]+-[0-9]{13}-[0-9a-f]{8}[.]tmp$'
+  }
+  owned() {
+    test -d "$1" && ! test -L "$1" && test -f "$1/.daex-upload" &&
+      ! test -L "$1/.daex-upload" && test "$(cat "$1/.daex-upload")" = "$2"
+  }
+  select_files() {
+    arch=$1
+    mode=$2
+    case "$1" in
+      linux-x64|linux-arm64) files="runtime/$1";;
+      *) exit 1;;
+    esac
+    case "$2" in
+      pair) files="$files bin/ade.version bin/ade.sha256 bin/ade";;
+      deps) ;;
+      *) exit 1;;
+    esac
+    for dir in bin runtime; do
+      test ! -L "$dir"
+      test ! -L "$upload/$dir"
+      test ! -L "$tx/$dir"
+      test ! -L "$tx/old/$dir"
+    done
+  }
+  move_new() {
+    # mv -n returns success even when another installer won the destination.
+    mv -Tn "$1" "$2"
+    if exists "$1"; then exit 1; fi
+  }
+  retire() {
+    sync -f .
+    if test "$#" -gt 0 && ! "$@"; then
+      recover
+      retire
+      exit 1
+    fi
+    mv -T "$tx" "$upload"
+    sync -f .
+  }
+  inode() {
+    if exists "$1"; then stat -c %i "$1"; else echo absent; fi
+  }
+  probe() {
+    ADE_RUNTIME_ROOT="$1" ADE_VERIFY_RUNTIME_DEPS=1 bin/ade --version 9<&-
+  }
+  preserve_replaced() {
+    # An installer that does not know our journal can supersede the pair.
+    # Never accept just a replaced binary alongside our half-promoted tree.
+    root=runtime/$arch
+    test -f bin/ade
+    test -x bin/ade
+    test ! -L bin/ade
+    test -d "$root"
+    test ! -L "$root"
+    test -d "$root/node_modules"
+    test ! -L "$root/node_modules"
+    for member in bin/ade "$root"; do
+      test "$(stat -c %d "$member")" = "$journal_dev"
+      if exists "$tx/$member.inode"; then
+        test "$(inode "$member")" != "$(cat "$tx/$member.inode")"
+      fi
+    done
+    identity() { stat -c '%d:%i:%s:%y:%z' bin/ade "$root" "$root/node_modules"; }
+    before=$(identity)
+    version=$(probe "$PWD/$root")
+    version=$(printf '%s\\n' "$version" | sed -E 's/^(ade|daex) +//i')
+    echo "$version" | grep -Eq '^[0-9]+[.][0-9]+[.][0-9]+([-+][a-zA-Z0-9.+-]+)?$'
+    test "$version" != 0.0.0
+    if exists "$root/.ade-version"; then
+      for marker in "$root/.ade-version" bin/ade.version bin/ade.sha256; do
+        test -f "$marker"
+        test ! -L "$marker"
+      done
+      test "$(cat "$root/.ade-version")" = "$version"
+      test "$(cat bin/ade.version)" = "$version"
+      digest=$( ${remoteSha256Expr("bin/ade")})
+      test -n "$digest"
+      test "$(cat bin/ade.sha256)" = "$digest"
+    else
+      # Standalone replaces both members without refreshing desktop markers.
+      # Require proof the binary actually checks dependencies. Old binaries
+      # ignore the opt-in and succeed even on a deliberately invalid root.
+      for member in bin/ade "$root"; do
+        test -f "$tx/$member.prev"
+        test "$(inode "$member")" != "$(cat "$tx/$member.prev")"
+      done
+      test -f "$root/manifest.json"
+      test ! -L "$root/manifest.json"
+      grep -Fq "\\"target\\": \\"$arch\\"" "$root/manifest.json"
+      if probe "$PWD/bin/ade" >/dev/null 2>&1; then exit 1; else test "$?" = 78; fi
+    fi
+    test "$before" = "$(identity)"
+    # Keep the whole journal and backups permanently outside the sweep.
+    upload=".preserved-$upload"
+    if exists "$upload"; then exit 1; fi
+  }
+  recover() {
+    # Preflight ALL members. A conflict at the last rename must not cause
+    # earlier members to be rolled back beneath a foreign installation.
+    journal_dev=$(stat -c %d "$tx")
+    replaced=no
+    for f in $files; do
+      test -f "$tx/$f.inode"
+      test ! -L "$tx/$f.inode"
+      staged_inode=$(cat "$tx/$f.inode")
+      case "$staged_inode" in ''|*[!0-9]*) exit 1;; esac
+      if exists "$tx/returning" && { test "$mode" != deps || exists "$tx/$f"; }; then exit 1; fi
+      if test "$mode" = deps && ! exists "$tx/$f"; then
+        # A standalone installer can replace the live tree even between our
+        # inode check and rollback rename. Keep that move distinguishable
+        # across a second interruption. Never discard a raced-in directory.
+        if ! exists "$tx/returning" && test "$(stat -c %d:%i "$f")" = "$journal_dev:$staged_inode"; then
+          move_new "$f" "$tx/returning"
+        fi
+        if exists "$tx/returning"; then
+          test -d "$tx/returning"
+          test ! -L "$tx/returning"
+          test "$(stat -c %d "$tx/returning")" = "$journal_dev"
+          if test "$(inode "$tx/returning")" = "$staged_inode"; then
+            move_new "$tx/returning" "$tx/$f"
+          elif ! exists "$f"; then
+            move_new "$tx/returning" "$f"
+          fi
+        fi
+        if ! exists "$tx/$f"; then replaced=yes; continue; fi
+      fi
+      if exists "$tx/$f"; then
+        test "$(stat -c %d:%i "$tx/$f")" = "$journal_dev:$staged_inode"
+        if exists "$tx/old/$f"; then
+          if exists "$f"; then replaced=yes; fi
+        elif exists "$tx/$f.prev"; then
+          test "$(inode "$f")" = "$(cat "$tx/$f.prev")" || replaced=yes
+        fi
+      else
+        test "$(stat -c %d:%i "$f")" = "$journal_dev:$staged_inode" || replaced=yes
+      fi
+    done
+    # A deps journal never owns the executable. Even if it changed, an
+    # empty live slot must get back the tree we actually moved aside.
+    if test "$replaced" = yes; then
+      preserve_replaced
+      return
+    fi
+    for f in $files; do
+      if ! exists "$tx/$f"; then
+        # A reboot can renumber devices. Compare both paths on this boot.
+        test "$(stat -c %d:%i "$f")" = "$journal_dev:$(cat "$tx/$f.inode")"
+        mv -T "$f" "$tx/$f"
+      fi
+      if exists "$tx/old/$f"; then
+        if exists "$f"; then exit 1; fi
+        move_new "$tx/old/$f" "$f"
+      fi
+    done
+  }
+  # An unrecognized older lock cannot safely identify its backups.
+  if exists .runtime-promote; then exit 1; fi
+  if exists "$tx"; then
+    test -d "$tx"
+    test ! -L "$tx"
+    test -f "$tx/.daex-upload"
+    test ! -L "$tx/.daex-upload"
+    upload=$(cat "$tx/.daex-upload")
+    valid_name "$upload"
+    if exists "$upload"; then exit 1; fi
+    test -d "$tx/old"
+    test ! -L "$tx/old"
+    arch=$(cat "$tx/arch")
+    mode=$(cat "$tx/mode")
+    select_files "$arch" "$mode"
+    sync -f .
+    recover
+    retire
+  fi
+  # A session channel cannot stay open during SFTP on MaxSessions 1.
+  # Respect existing flock leases, the SSH connection process, and recent
+  # writes (including nested temp files on hosts without visible /proc).
+  for d in .runtime-upload-*.tmp; do
+    owned "$d" "$d" && valid_name "$d" || continue
+    if exists "$d/.lease"; then
+      test -f "$d/.lease" && ! test -L "$d/.lease" || continue
+      if read -r pid token < "$d/.lease"; then
+        case "$pid" in
+          ''|*[!0-9]*) ;;
+          *) if test -n "$token" && test "$token" = "$(stat -c %i "/proc/$pid" 2>/dev/null)"; then continue; fi ;;
+        esac
+      fi
+    fi
+    (
+      flock -n 8 || exit 1
+      recent=$(find "$d" -maxdepth 2 ! -name .daex-upload ! -mmin +10 -print -quit) || exit 1
+      test -n "$recent" || rm -rf -- "$d"
+    ) 8<"$d" || true
+  done
+}
+${readOnly ? `if test -d "${layout.homeDirExpr}"; then prepare; fi` : "prepare"}
+${action}`)}`;
+}
+
+async function installLinuxRuntime(
+  client: Client,
+  target: RemoteRuntimeTarget,
+  route: ConnectedSshRoute,
+  config: OpenSshUploadConfig | null | undefined,
+  layout: RemoteRuntimeLayout,
+  arch: string,
+  version: string,
+  archive: string,
+  expected: { path: string; sha256: string },
+  binary: boolean,
+): Promise<void> {
+  const name = `.runtime-${remoteUploadTempSuffix()}`;
+  const stage = `${layout.homeDirExpr}/${name}`;
+  const staged = {
+    ...layout,
+    binDirExpr: `${stage}/bin`,
+    binaryExpr: binary ? `${stage}/bin/ade` : layout.binaryExpr,
+    sha256Expr: `${stage}/bin/ade.sha256`,
+    versionExpr: `${stage}/bin/ade.version`,
+    runtimeDirExpr: `${stage}/runtime`,
+  };
+  const failure = `Unable to install the Linux ${BRAND.NAME} runtime.`;
+  await execSshOrThrow(client, [
+    `mkdir -p ${layout.binDirExpr} ${layout.runtimeDirExpr}`,
+    `mkdir -m 700 ${stage}`,
+    `echo ${name} > ${stage}/.daex-upload`,
+    `echo "$PPID" "$(stat -c %i /proc/$PPID 2>/dev/null)" > ${stage}/.lease`,
+  ].join(" && "), failure);
+  try {
+    if (binary) {
+      await uploadRuntimeBinary(client, target, route, config, staged, expected.path, version, expected.sha256);
+    }
+    await uploadNativeDepsBundle(client, target, route, config, staged, arch, archive, version);
+    await execSshOrThrow(client, linuxRuntimeTransaction(layout, `
+upload=${name}
+owned "$upload" "$upload"
+select_files "${arch}" "${binary ? "pair" : "deps"}"
+mkdir "$upload/old" "$upload/old/bin" "$upload/old/runtime"
+echo ${arch} > "$upload/arch"
+echo ${binary ? "pair" : "deps"} > "$upload/mode"
+for f in $files; do
+  test -e "$upload/$f"
+  case "$f" in bin/*) test ! -d "$f";; esac
+  inode "$f" > "$upload/$f.prev"
+  stat -c %i "$upload/$f" > "$upload/$f.inode"
+done
+${binary ? "" : `# Both installers outside this lock replace the tree before the binary.
+# Snapshot both before validation and verify the actual moves at commit.
+mkdir "$upload/bin"
+inode bin/ade > "$upload/bin/ade.prev"
+check_binary() {
+  test -f bin/ade && test ! -L bin/ade &&
+    ${remoteFileMatchesCommand("bin/ade", fileSizeBytes(expected.path), expected.sha256)} &&
+    test "$(stat -c %d:%i bin/ade)" = "$(stat -c %d "$1"):$(cat "$1/bin/ade.prev")"
+}
+verify_repair() {
+  check_binary "$tx" &&
+    test "$(inode "$tx/old/$f")" = "$(cat "$tx/$f.prev")" &&
+    test "$(stat -c %d:%i "$f")" = "$(stat -c %d "$tx"):$(cat "$tx/$f.inode")"
+}
+check_binary "$upload" || exit 1
+probe "$PWD/$upload/runtime/${arch}" >/dev/null`}
+test "$(stat -c %d "$upload")" = "$(stat -c %d bin)"
+test "$(stat -c %d "$upload")" = "$(stat -c %d runtime)"
+sync -f .
+mv -T "$upload" "$tx"
+sync -f .
+for f in $files; do
+  if exists "$f"; then mv -T "$f" "$tx/old/$f"; fi
+  ${binary ? "mv -T" : "move_new"} "$tx/$f" "$f"
+done
+${binary ? "retire" : "retire verify_repair"}`), failure);
+  } finally {
+    // Recover ordinary failures immediately. A lost connection leaves the
+    // journal intact for the next identity read. Never clean a live journal.
+    await execSsh(client, linuxRuntimeTransaction(layout,
+      `if owned ${name} ${name}; then rm -rf -- ${name}; fi`), { timeoutMs: 30_000 }).catch(() => undefined);
   }
 }
 
@@ -1753,6 +2099,8 @@ async function uploadNativeDepsBundle(
 ): Promise<void> {
   const localSha256 = hashRuntimeBinary(localPath);
   const remoteArchiveExpr = `${layout.runtimeDirExpr}/ade-${archLabel}.native.tar.gz`;
+  // Linux root may lack CAP_CHOWN. Keep the SSH user's ownership on extraction.
+  const tarFlags = archLabel.startsWith("linux-") ? "-xozf" : "-xzf";
   const tempSuffix = remoteUploadTempSuffix();
   const tempExpr = `${remoteArchiveExpr}.${tempSuffix}`;
   await execSshOrThrow(
@@ -1774,11 +2122,15 @@ async function uploadNativeDepsBundle(
         `mv -f ${tempExpr} ${remoteArchiveExpr}`,
         `rm -rf ${layout.runtimeDirExpr}/${archLabel}`,
         `mkdir -p ${layout.runtimeDirExpr}/${archLabel}`,
-        `tar -xzf ${remoteArchiveExpr} -C ${layout.runtimeDirExpr}/${archLabel}`,
+        `tar ${tarFlags} ${remoteArchiveExpr} -C ${layout.runtimeDirExpr}/${archLabel}`,
+        ...(archLabel.startsWith("linux-") ? [linuxRuntimeProbe(layout, archLabel)] : []),
         `printf '%s\\n' ${shellQuote(appVersion)} > ${layout.runtimeDirExpr}/${archLabel}/.ade-version`,
       ].join(" && "),
       { timeoutMs: REMOTE_ARTIFACT_UPLOAD_TIMEOUT_MS },
     );
+    if (archLabel.startsWith("linux-") && (extract.code !== 0 || normalizeRuntimeVersion(extract.stdout) !== appVersion)) {
+      throw new RejectedLinuxPayload(extract.stderr.trim() || `The staged Linux ${BRAND.NAME} runtime failed dependency or version validation.`);
+    }
     if (extract.code !== 0) {
       throw new Error(extract.stderr.trim() || `Unable to unpack ${BRAND.NAME} service native dependencies on the remote machine.`);
     }
@@ -2822,7 +3174,13 @@ export async function bootstrapRemoteRuntime(rawArgs: {
     const preferredLayout = resolveRemoteRuntimeLayout();
     let layout = preferredLayout;
     let runtimeLayoutFallbackReason: string | null = null;
-    const identity = await readRemoteRuntimeIdentity(ssh, layout);
+    let preferredFailure: unknown;
+    const identity = await readRemoteRuntimeIdentity(ssh, layout, arch.platform === "linux" ? arch.label : undefined)
+      .catch((error: unknown) => {
+        if (!(error instanceof LinuxRuntimeRecoveryError) || isSshCommandRefusedError(error) || isDiskFullError(error)) throw error;
+        preferredFailure = error;
+        return { missingDependencies: false, markerVersion: null, executableVersion: null, remoteBinarySha256: null };
+      });
     let markedRuntimeVersion = identity.markerVersion;
     let remoteBinarySha256 = identity.remoteBinarySha256;
     let executableRuntimeVersion = identity.executableVersion;
@@ -2846,11 +3204,10 @@ export async function bootstrapRemoteRuntime(rawArgs: {
       : null;
     const localSimHelperSha256 = localSimHelper ? hashLocalFile(localSimHelper) : null;
     const localAgentSkillsRoot = bundledAgentSkillsPath(args.resourcesPath, bundledBinary);
-    let remoteBinaryMatchesLocal: boolean | null = null;
 
-    if (!bundledBinary && !executableRuntimeVersion) {
+    if (!preferredFailure && !bundledBinary && !executableRuntimeVersion) {
       for (const candidateLayout of resolveRemoteRuntimeLayoutCandidates().filter((candidate) => candidate.homeDirName !== layout.homeDirName)) {
-        const candidateIdentity = await readRemoteRuntimeIdentity(ssh, candidateLayout);
+        const candidateIdentity = await readRemoteRuntimeIdentity(ssh, candidateLayout, undefined, arch.platform === "linux");
         const candidateExecutableVersion = candidateIdentity.executableVersion;
         if (!candidateExecutableVersion) continue;
         layout = candidateLayout;
@@ -2866,108 +3223,132 @@ export async function bootstrapRemoteRuntime(rawArgs: {
       }
     }
 
-    const sidecars = await resolveBootstrapRuntimeSidecars({
+    const repairDependencies = identity.missingDependencies && !runtimeLayoutFallbackReason
+      && executableRuntimeVersion === args.appVersion;
+    const resolveSidecars = () => resolveBootstrapRuntimeSidecars({
       resourcesPath: args.resourcesPath,
       archLabel: arch.label,
       appVersion: args.appVersion,
-      remoteRuntimeVersion: runtimeVersion,
+      remoteRuntimeVersion: repairDependencies ? null : runtimeVersion,
       bundledBinary,
       sidecarDeps: args.sidecarDeps,
     });
-    const localBinary = sidecars.binaryPath;
-    const localBinarySha256 = localBinary ? hashRuntimeBinary(localBinary) : null;
-    const nativeDepsBundle = sidecars.nativeDepsPath;
-
-    let runtimeUploaded = false;
-    if (localBinary && localBinarySha256 && runtimeVersion === args.appVersion) {
-      if (arch.platform === "darwin") {
-        if (remoteBinarySha256 === localBinarySha256) {
-          const binarySignatureCheck = await execSsh(
-            ssh,
-            `codesign --verify ${layout.binaryExpr} >/dev/null 2>&1 && echo ok || true`,
-          );
-          remoteBinaryMatchesLocal = binarySignatureCheck.stdout.trim() === "ok";
-        } else {
-          remoteBinaryMatchesLocal = false;
-        }
-      } else {
-        const binaryContentCheck = await execSsh(
-          ssh,
-          `${remoteFileMatchesCommand(layout.binaryExpr, fileSizeBytes(localBinary), localBinarySha256)} && echo ok || true`,
-        );
-        remoteBinaryMatchesLocal = binaryContentCheck.stdout.trim() === "ok";
+    const provision = async (sidecars: Awaited<ReturnType<typeof resolveSidecars>>) => {
+      const localBinary = sidecars.binaryPath;
+      const localBinarySha256 = localBinary ? hashRuntimeBinary(localBinary) : null;
+      const nativeDepsBundle = sidecars.nativeDepsPath;
+      if (repairDependencies && !nativeDepsBundle) {
+        throw new Error(`Could not obtain the missing ${BRAND.NAME} runtime dependencies for ${arch.label}.`);
       }
-    }
+      let remoteBinaryMatchesLocal: boolean | null = null;
+      if (localBinary && localBinarySha256 && runtimeVersion === args.appVersion) {
+        if (arch.platform === "darwin") {
+          if (remoteBinarySha256 === localBinarySha256) {
+            const binarySignatureCheck = await execSsh(
+              ssh,
+              `codesign --verify ${layout.binaryExpr} >/dev/null 2>&1 && echo ok || true`,
+            );
+            remoteBinaryMatchesLocal = binarySignatureCheck.stdout.trim() === "ok";
+          } else {
+            remoteBinaryMatchesLocal = false;
+          }
+        } else {
+          const binaryContentCheck = await execSsh(
+            ssh,
+            `${remoteFileMatchesCommand(layout.binaryExpr, fileSizeBytes(localBinary), localBinarySha256)} && echo ok || true`,
+          );
+          remoteBinaryMatchesLocal = binaryContentCheck.stdout.trim() === "ok";
+        }
+      }
 
-    const shouldUploadRuntime = Boolean(localBinary && localBinarySha256 && shouldUploadBundledRuntime({
-      localBinaryAvailable: true,
-      executableVersion: executableRuntimeVersion,
-      markerVersion: markedRuntimeVersion,
-      appVersion: args.appVersion,
-      localBinarySha256,
-      remoteBinarySha256,
-      remoteBinaryMatchesLocal,
-    }));
+      const shouldUploadRuntime = Boolean(localBinary && localBinarySha256 && shouldUploadBundledRuntime({
+        localBinaryAvailable: true,
+        executableVersion: executableRuntimeVersion,
+        markerVersion: markedRuntimeVersion,
+        appVersion: args.appVersion,
+        localBinarySha256,
+        remoteBinarySha256,
+        remoteBinaryMatchesLocal,
+      }));
 
-    const supportStatus = await readRemoteRuntimeSupportStatus({
-      client: ssh,
-      layout,
-      archLabel: arch.label,
-      appVersion: args.appVersion,
-      checkNativeDeps: Boolean(nativeDepsBundle),
-      checkPtyHostWorker: Boolean(localPtyHostWorkerSha256),
-      localPtyHostWorkerSha256,
-      localMacDesktopDriverSha256,
-      localAdeMediaSha256,
-      localSimHelperSha256,
-    });
-    const shouldUploadNativeDeps = Boolean(
-      nativeDepsBundle &&
-      (shouldUploadRuntime || !supportStatus.nativeDepsReady),
-    );
-    if (shouldUploadRuntime || shouldUploadNativeDeps) {
-      await cleanupStaleRemoteUploadArtifacts(ssh, layout);
-    }
-    if (shouldUploadRuntime || shouldUploadNativeDeps) {
-      installDiskSpace = await preflightRemoteInstallDiskSpace({
+      const supportStatus = await readRemoteRuntimeSupportStatus({
         client: ssh,
         layout,
-        binaryBytes:
-          shouldUploadRuntime && localBinary ? fileSizeBytes(localBinary) : 0,
-        nativeArchiveBytes:
-          shouldUploadNativeDeps && nativeDepsBundle
-            ? fileSizeBytes(nativeDepsBundle)
-            : 0,
+        archLabel: arch.label,
+        appVersion: args.appVersion,
+        checkNativeDeps: Boolean(nativeDepsBundle),
+        checkPtyHostWorker: Boolean(localPtyHostWorkerSha256),
+        localPtyHostWorkerSha256,
+        localMacDesktopDriverSha256,
+        localAdeMediaSha256,
+        localSimHelperSha256,
       });
-    }
-
-    const uploadBundledRuntime = async (): Promise<void> => {
-      if (!localBinary || !localBinarySha256) return;
-      await uploadRuntimeBinary(ssh, args.target, connectedRoute, uploadConnectionConfig, layout, localBinary, args.appVersion, localBinarySha256);
-      await signUploadedRuntimeBinaryIfNeeded(ssh, layout, arch.platform);
-      runtimeUploaded = true;
-      runtimeVersion = args.appVersion;
-    };
-
-    step = `installing ${BRAND.NAME} (copying its files)`;
-    if (shouldUploadRuntime) {
-      await uploadBundledRuntime();
-    }
-
-    const ensureNativeDepsReady = async (forceUpload: boolean): Promise<boolean> => {
-      if (!nativeDepsBundle) return false;
-      const shouldUploadNativeDeps = forceUpload || !supportStatus.nativeDepsReady;
-      if (shouldUploadNativeDeps) {
-        await uploadNativeDepsBundle(ssh, args.target, connectedRoute, uploadConnectionConfig, layout, arch.label, nativeDepsBundle, args.appVersion);
+      const shouldUploadNativeDeps = Boolean(
+        nativeDepsBundle &&
+        (shouldUploadRuntime || repairDependencies || !supportStatus.nativeDepsReady),
+      );
+      if (shouldUploadRuntime || shouldUploadNativeDeps) {
+        await cleanupStaleRemoteUploadArtifacts(ssh, layout);
+        installDiskSpace = await preflightRemoteInstallDiskSpace({
+          client: ssh,
+          layout,
+          binaryBytes:
+            shouldUploadRuntime && localBinary ? fileSizeBytes(localBinary) : 0,
+          nativeArchiveBytes:
+            shouldUploadNativeDeps && nativeDepsBundle
+              ? fileSizeBytes(nativeDepsBundle)
+              : 0,
+        });
       }
-      return true;
+      step = `installing ${BRAND.NAME} (copying its files)`;
+      const binary = shouldUploadRuntime && localBinary && localBinarySha256
+        ? { path: localBinary, sha256: localBinarySha256 } : null;
+      if (arch.platform === "linux" && shouldUploadNativeDeps && nativeDepsBundle) {
+        if (!localBinary || !localBinarySha256) throw new Error("Missing Linux runtime binary identity.");
+        await installLinuxRuntime(ssh, args.target, connectedRoute, uploadConnectionConfig, layout,
+          arch.label, args.appVersion, nativeDepsBundle, { path: localBinary, sha256: localBinarySha256 }, shouldUploadRuntime);
+      } else {
+        if (binary) {
+          await uploadRuntimeBinary(ssh, args.target, connectedRoute, uploadConnectionConfig, layout, binary.path, args.appVersion, binary.sha256, arch.platform === "linux");
+          await signUploadedRuntimeBinaryIfNeeded(ssh, layout, arch.platform);
+        }
+        if (shouldUploadNativeDeps && nativeDepsBundle) {
+          await uploadNativeDepsBundle(ssh, args.target, connectedRoute, uploadConnectionConfig, layout, arch.label, nativeDepsBundle, args.appVersion);
+        }
+      }
+      if (binary) runtimeVersion = args.appVersion;
+      return { localBinary, runtimeUploaded: Boolean(binary), nativeDepsReady: Boolean(nativeDepsBundle), supportStatus };
     };
 
-    let nativeDepsReady = await ensureNativeDepsReady(runtimeUploaded);
+    const install = async () => {
+      const sidecars = await resolveSidecars();
+      try {
+        return await provision(sidecars);
+      } catch (error) {
+        if (!(error instanceof RejectedLinuxPayload) || !sidecars.fromCache || !sidecars.nativeDepsPath || isDiskFullError(error)) {
+          throw error;
+        }
+        // Break just this cached pair. A miss downloads both exact-version
+        // assets and verifies SHA256SUMS again. Retry at most once.
+        await fs.promises.rm(sidecars.nativeDepsPath, { force: true });
+        return provision(await resolveSidecars());
+      }
+    };
+    const skipped = { localBinary: null, runtimeUploaded: false, nativeDepsReady: false, supportStatus: null };
+    const { localBinary, runtimeUploaded, nativeDepsReady, supportStatus } = preferredFailure ? skipped : await install().catch((error) => {
+      if (!repairDependencies || isDiskFullError(error) || isSshCommandRefusedError(error)
+        || error instanceof RemoteRuntimeConnectError
+        || (error instanceof RemoteSidecarFetchError && error.kind === "checksum")) throw error;
+      // Skip the broken preferred install entirely. Only the existing validated,
+      // service-disabled alternate RPC is eligible to rescue the connection.
+      preferredFailure = error;
+      return skipped;
+    });
 
     let ptyHostWorkerNodePath: string | null = null;
     let ptyHostWorkerCommandExpr: string | null = null;
     const ensurePtyHostWorkerReady = async (forceUpload: boolean): Promise<boolean> => {
+      if (!supportStatus) return false;
       ptyHostWorkerNodePath = supportStatus.nodePath;
       if (!ptyHostWorkerNodePath) {
         ptyHostWorkerCommandExpr = layout.binaryExpr;
@@ -2994,7 +3375,7 @@ export async function bootstrapRemoteRuntime(rawArgs: {
     // A missing driver costs this machine Mac Desktop, not the connection: say
     // so as a warning and carry on.
     let macDesktopDriverWarning: string | null = null;
-    if (localMacDesktopDriver && localMacDesktopDriverSha256 && !supportStatus.macDesktopDriverReady) {
+    if (localMacDesktopDriver && localMacDesktopDriverSha256 && supportStatus && !supportStatus.macDesktopDriverReady) {
       try {
         await uploadNativeHelper(ssh, args.target, connectedRoute, uploadConnectionConfig, layout, {
           label: "Mac Desktop driver",
@@ -3011,7 +3392,7 @@ export async function bootstrapRemoteRuntime(rawArgs: {
     // Likewise the demo engine: without it this machine's recordings are
     // filed as their raw files, so it is a warning, not a failed connection.
     let adeMediaWarning: string | null = null;
-    if (localAdeMedia && localAdeMediaSha256 && !supportStatus.adeMediaReady) {
+    if (localAdeMedia && localAdeMediaSha256 && supportStatus && !supportStatus.adeMediaReady) {
       try {
         await uploadNativeHelper(ssh, args.target, connectedRoute, uploadConnectionConfig, layout, {
           label: "demo engine",
@@ -3028,7 +3409,7 @@ export async function bootstrapRemoteRuntime(rawArgs: {
     // And the simulator helper: without it this Mac cannot drive or stream
     // its iOS simulators, which costs those features, not the connection.
     let simHelperWarning: string | null = null;
-    if (localSimHelper && localSimHelperSha256 && !supportStatus.simHelperReady) {
+    if (localSimHelper && localSimHelperSha256 && supportStatus && !supportStatus.simHelperReady) {
       try {
         await uploadNativeHelper(ssh, args.target, connectedRoute, uploadConnectionConfig, layout, {
           label: "simulator helper",
@@ -3090,7 +3471,7 @@ export async function bootstrapRemoteRuntime(rawArgs: {
       );
     };
 
-    if (!runtimeVersion) {
+    if (!preferredFailure && !runtimeVersion) {
       const pathVersionCheck = await execSsh(ssh, `${runtimeEnvPrefix}ade --version || true`);
       runtimeVersion = normalizeRuntimeVersion(pathVersionCheck.stdout);
       if (!runtimeVersion) {
@@ -3099,7 +3480,7 @@ export async function bootstrapRemoteRuntime(rawArgs: {
     }
 
     step = `installing ${BRAND.NAME} (copying agent skills)`;
-    await ensureAgentSkillsReady(layout);
+    if (!preferredFailure) await ensureAgentSkillsReady(layout);
 
     step = `starting ${BRAND.NAME}`;
     const command = localBinary || runtimeUploaded
@@ -3127,6 +3508,7 @@ export async function bootstrapRemoteRuntime(rawArgs: {
       && !serviceInstallDisabled;
     let brainStart: RemoteBrainStartOutcome | null = null;
     try {
+      if (preferredFailure) throw preferredFailure;
       openedRuntime = await openRuntimeStartingBrain({
         openRuntime,
         startBrain: mayStartBrain
@@ -3147,10 +3529,10 @@ export async function bootstrapRemoteRuntime(rawArgs: {
         error,
       }];
       for (const candidateLayout of resolveRemoteRuntimeLayoutCandidates().filter((candidate) => candidate.homeDirName !== layout.homeDirName)) {
-        const candidateVersionCheck = await execSsh(
-          ssh,
-          `test -x ${candidateLayout.binaryExpr} && ${candidateLayout.binaryExpr} --version || true`,
-        );
+        const versionCommand = `test -x ${candidateLayout.binaryExpr} && ${candidateLayout.binaryExpr} --version || true`;
+        const candidateVersionCheck = await execSsh(ssh, arch.platform === "linux"
+          ? linuxRuntimeTransaction(candidateLayout, versionCommand, true) : versionCommand);
+        if (candidateVersionCheck.code !== 0) continue;
         const candidateRuntimeVersion = normalizeRuntimeVersion(candidateVersionCheck.stdout);
         if (!candidateRuntimeVersion) continue;
         const candidateNativeDepsCheck = await execSsh(
@@ -3163,9 +3545,10 @@ export async function bootstrapRemoteRuntime(rawArgs: {
           layout: candidateLayout,
           disableRuntimeServiceInstall: true,
         });
-        const candidateCommand = remoteRuntimeRpcCommand(candidateLayout, candidateRuntimeEnvPrefix, "ade");
+        const candidateCommand = remoteRuntimeRpcCommand(candidateLayout, candidateRuntimeEnvPrefix,
+          preferredFailure instanceof LinuxRuntimeRecoveryError ? candidateLayout.binaryExpr : "ade");
         try {
-          await ensureAgentSkillsReady(candidateLayout);
+          if (!(preferredFailure instanceof LinuxRuntimeRecoveryError)) await ensureAgentSkillsReady(candidateLayout);
           openedRuntime = await openValidatedRuntimeClient({
             ssh,
             command: candidateCommand,
@@ -3187,6 +3570,7 @@ export async function bootstrapRemoteRuntime(rawArgs: {
         }
       }
       if (!openedRuntime) {
+        if (preferredFailure) throw preferredFailure;
         // The first attempt is the install this app targets; the rest are other
         // channels' installs tried as a fallback. Say which is which, so the
         // reader does not mistake a missing beta install for the real failure.

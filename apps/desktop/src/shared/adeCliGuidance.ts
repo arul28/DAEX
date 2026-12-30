@@ -296,9 +296,9 @@ export function buildCliSpawnReportGuidance(
     return `DAEX chat ${parent} started you. Nobody waits for your result. If that chat needs it, report it with \`daex chat message\`. ${ADE_PARENT_REPORT_COMMAND_GUIDANCE}`;
   }
   return [
-    `You are a subagent of DAEX chat ${parent} ($ADE_PARENT_CHAT_SESSION_ID). That chat cannot see this terminal, so report to it yourself:`,
-    "- When you finish a task, send a report: what you did, what you checked, and anything left open. Send one for each task you finish, not only when you exit.",
-    "- When you need a decision, put the question and your recommendation in a report and wait; do not ask the user. That chat asks them when it cannot decide.",
+    `You report to DAEX session ${parent} ($ADE_PARENT_CHAT_SESSION_ID). DAEX forwards your final reply on detected turn ends and on exit. Include what you did, what you checked and anything left open.`,
+    "For routine progress with a live watch or scheduled wake, use daex chat note --quiet-report. To wake a Lead for a blocker, use daex chat note --alert-parent with the reason.",
+    "For mid-turn decisions or failed delivery, send your parent a message with your recommendation. Leave user-only approvals to the person.",
     `- ${ADE_PARENT_REPORT_COMMAND_GUIDANCE}`,
   ].join("\n");
 }
@@ -312,11 +312,12 @@ export function buildAdeCliSessionGuidance(
   skillRoots: readonly string[] = getAdeAgentSkillRootsForPrompt(),
   spawnLineage?: AgentSpawnLineage | null,
   machineGuidance?: string | null,
+  codeHostKind?: CodeHostKind,
 ): string {
   const report = buildCliSpawnReportGuidance(spawnLineage);
   const machine = machineGuidance?.trim();
   return [
-    buildAdeCliAgentGuidance(skillRoots),
+    buildAdeCliAgentGuidance(skillRoots, { codeHostKind, terminal: true }),
     "",
     ...(machine ? [machine, ""] : []),
     ADE_CLI_SESSION_SCREEN_RULES,
@@ -356,6 +357,7 @@ export type AdeBootstrapGuidanceOptions = {
    * non-GitHub storage, finish, and publish-to-GitHub guidance.
    */
   codeHostKind?: CodeHostKind;
+  terminal?: boolean;
 };
 
 /** Discrete 109-word storage guidance for DAEX-hosted projects. */
@@ -371,7 +373,7 @@ export const ADE_PUBLISH_GITHUB_CARD_GUIDANCE =
   "To move this project to GitHub when the person asks (or if repo size approaches 1 GB / 32 MiB per file), run `daex projects publish-github --reason \"<one line>\"` to show them an in-chat card.";
 
 /**
- * What to do when the work needs a system or hardware this machine lacks.
+ * How to choose a machine for a job and respect existing permissions.
  * In the prompt, not only in the skills: an agent that hits a wrong-OS wall
  * does not open a machines skill unless something tells it machines exist, and
  * a scout told the person to buy a Windows computer because nothing here named
@@ -381,8 +383,14 @@ export const ADE_PUBLISH_GITHUB_CARD_GUIDANCE =
 export function adeOtherSystemGuidance(): string {
   const cloud = isAgentSkillNamed("daex-cloud", adeWithheldAgentSkills())
     ? ""
-    : " None fits: DAEX Cloud may run it (Windows, Mac, Linux, Android, iPhone). Read `daex-cloud`, then ask before you start one.";
-  return `Wrong OS or hardware here (a Windows installer on a Mac)? Before you call it unverifiable, run \`daex machines list --projects --text\` and \`daex devices --text\`. One fits: ask the person once, naming it and why; after a yes, run the check there with \`--machine "<name>"\`.${cloud}`;
+    : " Consider DAEX Cloud last or on request, within the person's limits. Read `daex-cloud` and require separate Cloud approval at the current price.";
+  return [
+    "For each job, prefer this computer when safe and capable, then a personal computer the person has approved." + cloud,
+    "If blocked here, inspect `daex machines list --projects --capabilities --text` and `daex devices --text`. Reassess between jobs. Keep the active machine and device through retries, proof and cleanup.",
+    "If the person explicitly acknowledges a machine for this work in their prompt, use it within existing permissions. Route a unique trusted match with `--machine <name>`. Never scan chat for names or consent. ‘Only X’ excludes alternatives. If X is unavailable, report why without offering a card. ‘Allow any machines’ removes location limits only.",
+    "A valid chat approval for a personal Mac covers later checks there by this chat and its helpers. Never bypass security, change account permissions or infer approval for a price or sensitive access.",
+    "Explain the need and impact before asking for missing permission. Use `daex devices ask <ios|android|mac>` only for a real decision. Respect No. Explain a wait once and follow DAEX’s instructions without polling or asking again. Say what ran where. Stop only idle resources you started.",
+  ].join(" ");
 }
 
 export function buildAdeBootstrapGuidance(
@@ -407,16 +415,20 @@ export function buildAdeBootstrapGuidance(
         formatAdeAgentSkillRootsForPrompt(skillRoots),
         "No native skills? `daex skill list --text`, then `daex skill show <name> --text`.",
       ]),
-    // The one scene line every agent sees. Without it the skill was opened only
-    // when a model happened to read the index, so scenes almost never appeared.
-    "Visuals: for a chart, a comparison or a choice, add a ```scene block; run `daex scene guide` first.",
-    // The one proof line every agent sees. Chat shows a picture only from the
-    // project's own files or the proof store; an agent that linked a screenshot
-    // it saved to /tmp left the user a chip saying "Outside this project".
-    // Naming the case ("an existing image file") matters: without it agents
-    // opened the browser skill for "put this screenshot in your answer". Do
-    // not add "a chart" here; it pulls chart requests away from scenes.
-    "Images in answers: to show an existing image file, run `daex proof attach <file>` and paste its `cite:` line (stage non-sensitive captures outside the lane workspace/OS temp dir into `.ade/tmp/` first; never copy files from credential, secret, settings, or private agent-data folders); a plain path may not show. Proof or demos for people: **daex-proof-artifacts**.",
+    ...(options.terminal ? [
+      "Proof: run `daex proof attach <file>` for a picture or video and give the person its path. Copy logs or other files into `.ade/tmp/` first. Never attach credentials, secrets, settings or private agent data.",
+    ] : [
+      // The one scene line every agent sees. Without it the skill was opened only
+      // when a model happened to read the index, so scenes almost never appeared.
+      "Visuals: for a chart, a comparison or a choice, add a ```scene block; run `daex scene guide` first.",
+      // The one proof line every agent sees. Chat shows a picture only from the
+      // project's own files or the proof store; an agent that linked a screenshot
+      // it saved to /tmp left the user a chip saying "Outside this project".
+      // Naming the case ("an existing image file") matters: without it agents
+      // opened the browser skill for "put this screenshot in your answer". Do
+      // not add "a chart" here; it pulls chart requests away from scenes.
+      "Images in answers: to show an existing image file, run `daex proof attach <file>` and paste its `cite:` line (a picture or video attaches from any folder; copy a log or other file into `.ade/tmp/` first, never one from a credential, secret, settings or private agent-data folder); a plain path may not show. Proof or demos for people: **daex-proof-artifacts**.",
+    ]),
     // Agents opened about two thirds of recent PRs with `gh`, and rewrote the
     // text of the rest with `gh pr edit`, which drops ADE's footer and leaves
     // cited proof as links GitHub cannot show. For non-GitHub projects, replace
@@ -428,7 +440,7 @@ export function buildAdeBootstrapGuidance(
     // Without this line an agent that needed Linear asked for the API key in
     // chat, where it stays in the transcript. Each command shows a card only
     // the user can answer, and the value never reaches the agent.
-    "Credentials: never ask in chat. `daex secrets request` (a key), `daex integrations connect` (GitHub/Linear/Jira) and `daex mcp servers add` (MCP) show the user a card. Read only requested `daex secrets`; never print them or `.env` files. An MCP server that says to sign in or run `/mcp`: DAEX shows the user its Sign in button, so don't send them to `/mcp`.",
+    "Credentials: never ask in chat. `daex secrets request` (a key), `daex integrations connect` (GitHub/Linear/Jira) and `daex mcp servers add` (MCP) show the user a card. Use a stored key by name (`daex secrets exec --env NAME -- <cmd>`); never print one or a `.env` file. An MCP server that says to sign in or run `/mcp`: DAEX shows the user its Sign in button; don't send them there.",
     adeOtherSystemGuidance(),
     // One default per scenario: same chat and lane, subagents for other
     // models, and one wake per thing waited on, so an agent never polls.
@@ -436,8 +448,8 @@ export function buildAdeBootstrapGuidance(
     // only ever the user's idea.
     // `ade drafts` and `ade settings find` stay named here: without them the
     // 2026-11-16 discovery bench lost both features.
-    `Providers: ${CHAT_PROVIDER_IDS.join(", ")} (\`daex providers status --text\`).`,
-    `Stay in this chat and lane unless asked.${options.subagentRouteStated ? "" : " Another model works as your subagent (`daex new chat --mode chat --provider <p> --model <id>`)."} Subagents report back; ${isNonGithub ? "to wait on a terminal use `daex terminal watch`, else `daex chat scheduled-work create`" : "to wait on a PR use `daex prs watch`, on a terminal `daex terminal watch`, else `daex chat scheduled-work create`"}. Save an automation only when the user asks for one. \`daex drafts\` sends a message as the user. DAEX settings: \`daex settings find <words>\`. Stop processes you start; \`daex help <command>\` shows usage.`,
+    `Providers: ${CHAT_PROVIDER_IDS.join(", ")}. For Cloud helpers check \`daex providers status --json\` on the target (authMethod, cloudWorker). Claude and ChatGPT subscriptions require \`daex new cli --provider <p> --model <id> --prompt "…"\` on DAEX Cloud. Add \`--machine cloud\` only for a new computer. An interactive key default never authorizes a worker. For invalid_api_key, test or replace the key. Signing in again won't help.`,
+    `Stay in this chat and lane unless asked or a part needs separate code.${options.subagentRouteStated ? "" : " Another model works as your subagent (`daex new chat --mode chat --provider <p> --model <id>`)."} Subagents report back; ${isNonGithub ? "to wait on a terminal use `daex terminal watch`, else `daex chat scheduled-work create`" : "to wait on a PR use `daex prs watch`, on a terminal `daex terminal watch`, else `daex chat scheduled-work create`"}. Save an automation only when the user asks for one. \`daex drafts\` sends a message as the user. Asked about a DAEX setting: run \`daex settings find <words>\` yourself before you answer, never guess, and reply with its link. Stop processes you start; \`daex help <command>\` shows usage.`,
     ADE_SESSION_STATUS_PROTOCOL_GUIDANCE,
     ...(isAgentLedgerPromptEnabled() ? [ADE_AGENT_LEDGER_GUIDANCE] : []),
   ].join("\n");

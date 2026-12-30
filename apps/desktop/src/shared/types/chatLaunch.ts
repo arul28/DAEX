@@ -1,11 +1,13 @@
-import type { AgentChatContextAttachment, AgentChatCreateArgs, AgentChatSendArgs, AgentChatFileRef } from "./chat";
+import type { PtyCreateArgs } from "./sessions";
+import type { AgentChatContextAttachment, AgentChatCreateArgs, AgentChatSendArgs, AgentChatFileRef, AgentChatSpawnKind } from "./chat";
 import type { LaneEnvInitStep } from "./config";
 import type { LaneJiraIssue } from "./jira";
 import type { LaneCreator, LaneGitHubIssue, LaneLinearIssue } from "./lanes";
 import type { LaneStart } from "../laneStart";
 import type { OpenProjectBinding } from "./core";
+import type { LeadChildReportMode, SessionLeadConfig } from "../lead";
 import type { SessionWorkGroup } from "../workGroups";
-import type { CLOUD_COMPUTER_LIMIT_CODE, CLOUD_OUTSIDE_AGENT_FREE_CODE, CloudComputerLimitDetail, CloudLaunchSnapshotInfo, CloudRemoteSignInKind } from "../../../../account-directory/src/cloud/contract";
+import type { CLOUD_COMPUTER_LIMIT_CODE, CLOUD_OUTSIDE_AGENT_FREE_CODE, CloudComputerLimitDetail, CloudLaunchSnapshotInfo, CloudLaunchRecord, CloudRemoteSignInKind } from "../../../../account-directory/src/cloud/contract";
 
 /**
  * A chat (or CLI session) launched into a lane that does not exist yet.
@@ -44,8 +46,7 @@ import type { CLOUD_COMPUTER_LIMIT_CODE, CLOUD_OUTSIDE_AGENT_FREE_CODE, CloudCom
  */
 
 /**
- * What the launch starts in its new lane: a chat, a tracked CLI session (the
- * launching client starts it at `awaiting-client`), or nothing (`lane`: the
+ * What the launch starts in its new lane: a chat, a tracked CLI session, or nothing (`lane`: the
  * lane alone, with no `agent` stage; `ade lanes create --machine cloud`).
  */
 export type ChatLaunchKind = "chat" | "cli" | "lane";
@@ -112,7 +113,7 @@ export type ChatLaunchStage = {
 export type ChatLaunchPhase =
   /** Stages are running. */
   | "running"
-  /** CLI only: the lane is ready and the launching client is starting the CLI session. */
+  /** Older brains only: the lane is ready and the launching client is starting the CLI session. */
   | "awaiting-client"
   /** A stage failed. The launch waits for Retry, Start anyway, or Delete. */
   | "failed"
@@ -158,6 +159,14 @@ export type ChatLaunchCloudRefusal = {
  * runs on a machine that already exists.
  */
 export type ChatLaunchCloudState = {
+  /** Only the account service can confirm that the original request is still available on this computer. */
+  retainedCliSignIn?: CloudLaunchRecord["retainedCliSignIn"];
+  /** The CLI login this launch waited for. Kept after the short-lived sign-in code expires. */
+  cliSignInProvider?: "claude" | "codex";
+  /** The Claude login finished ahead of setup. */
+  claudeSignedIn?: boolean;
+  /** The terminal sign-in provider that finished ahead of setup ("claude" or "codex"). */
+  signedInProvider?: "claude" | "codex";
   /** The size picked at Send (a `CloudTierId`); Medium once ADE Cloud started a default Small there (`sizeNote`). */
   sizeId: string;
   /** The computer's size by its own id when it has no tier (picked, or its setup needed 16 GB); `sizeId` is then the tier nearest to it. */
@@ -194,12 +203,19 @@ export type ChatLaunchCloudState = {
    */
   handedOff: boolean;
   /**
-   * True once ADE Cloud's list no longer has this launch's computer (deleted
-   * from ADE, the web page, the phone or a cleanup) before it finished: the
-   * launch failed here, nothing reads that brain again, and Delete closes it
-   * without asking the computer.
+   * True once the launch ended with its computer: nothing reads that brain
+   * again. `completed` or `cancelled`: the lane was deleted, and nothing
+   * failed. `failed`: nobody deleted it, its agent had not started, and Retry
+   * makes a new computer (`CloudLaunchRecord.computerDeleted`), unless
+   * `retryRefused`.
    */
   computerGone?: boolean;
+  /** A failed launch whose agent had begun, on a computer that is gone or still there: no prompt runs twice, so no Retry. */
+  retryRefused?: boolean;
+  /** With `computerGone`: who deleted it (`CloudLaunchRecord.computerDeletedBy`). */
+  computerDeletedBy?: "person" | "other";
+  /** Its computer doesn't answer, and DAEX Cloud has not said that the launch ended: the card says that it looks. */
+  checking?: boolean;
   /** The server's note on a launch cancelled in its sign-in step: what the wait cost (`CloudLaunchRecord.endNote`). */
   endNote?: string | null;
   /**
@@ -235,6 +251,7 @@ export type ChatLaunchCloudState = {
    * Absent otherwise.
    */
   signIn?: {
+    providerInstanceId?: string;
     /** Absent from older hosts. Only known non-code steps can show their instructions in Streamer mode. */
     kind?: CloudRemoteSignInKind;
     label: string;
@@ -265,7 +282,7 @@ export type ChatLaunchSnapshot = {
   mode: ChatLaunchMode;
   /**
    * The chat's session id. Reserved up front for a chat launch; for a CLI
-   * launch it is null until the launching client reports the PTY session.
+   * launch it is null until the brain reports the PTY session.
    */
   sessionId: string | null;
   /** Reserved lane id. The lane row exists once `laneCreated` is true. */
@@ -311,6 +328,15 @@ export type ChatLaunchSnapshot = {
   modelId: string | null;
   /** Workstream Group assigned to this launch's chat, so its booting row renders in the right group immediately. */
   workGroup?: SessionWorkGroup | null;
+  /** The Lead role this launch's chat starts with, so its row is on the Leads shelf however long setup takes. Absent on a launch from an older brain. */
+  lead?: SessionLeadConfig | null;
+  /**
+   * The chat that started this launch and the kind of that link, as the new
+   * chat will carry them, so its row sits under its Lead from the first frame.
+   * Absent when nobody did, or on a launch from an older brain.
+   */
+  orchestrationParentSessionId?: string | null;
+  spawnKind?: AgentChatSpawnKind | null;
   /**
    * What the person picked at Send besides the model (effort, Fast,
    * permissions), so every client shows it while the chat is set up, after a
@@ -480,6 +506,10 @@ export type ChatLaunchArgs = {
   createdBy?: LaneCreator | null;
   /** Required for kind "chat"; ignored for kinds "cli" and "lane". */
   chat?: ChatLaunchChatArgs;
+  /** CLI controls only. The target brain supplies the session, provider and prompt. */
+  cli?: Omit<NonNullable<PtyCreateArgs["runtimeCliLaunch"]>, "provider" | "sessionId" | "initialPrompt">
+    & Pick<AgentChatCreateArgs, "orchestrationParentSessionId" | "spawnKind" | "workGroup" | "noParent">
+    & { childReportMode?: LeadChildReportMode };
   /**
    * Run the launch on a new ADE Cloud computer made for this lane alone.
    * Any kind (a chat, a CLI session, or the lane alone). The desktop app handles it, or a brain's
@@ -532,6 +562,7 @@ export type ChatLaunchCloudTarget = {
   originUrl?: string | null;
 };
 
+export type ResumeCloudCliSignInArgs = { launchId: string; instanceId: string; laneId: string };
 export type ChatLaunchIdArgs = { launchId: string };
 
 /**

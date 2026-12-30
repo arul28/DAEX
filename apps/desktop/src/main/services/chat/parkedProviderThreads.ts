@@ -1,6 +1,11 @@
+import { createHash } from "node:crypto";
 import type { AgentChatEvent, AgentChatEventEnvelope, AgentChatProvider } from "../../../shared/types/chat";
 import { claudePromptCacheTtlOfWrites, CLAUDE_PROMPT_CACHE_TTL_MS, normalizeClaudePromptCache, type ClaudePromptCache, type ClaudePromptCacheTtl } from "../../../shared/claudePromptCache";
+import { savedOpenCodeConnection } from "../../../shared/connectionRoute";
 import { compactFirstIdleMs, measuredThreadTokens, startsNewProviderContext } from "../../../shared/compactFirst";
+import { decodeOpenCodeRegistryId } from "../../../shared/opencodeProviders";
+import { apiConnectionModel } from "../opencode/openCodeApiConnections";
+import { persistedOpenCodePin, type OpenCodeLaunchPin } from "../opencode/openCodeLaunchBinding";
 import { persistedPointerState } from "./providerThreadContinuity";
 
 /**
@@ -96,7 +101,8 @@ export type ParkedProviderThread = {
   /** A preset or stored key carries its own endpoint and config home. */
   presetId: string | null;
   credentialId: string | null;
-  /** Anything else that picks the provider's config home (a Pi profile). */
+  githubUserId?: number;
+  /** A Pi profile, a native key revision, or the fingerprint of the OpenCode payer and key revision. */
   routeKey: string | null;
   /** The worktree the thread ran in. A thread is filed under its folder. */
   laneWorktreePath: string | null;
@@ -253,6 +259,7 @@ export function parkedThreadCacheTtlMs(args: {
 export type ParkedThreadTarget = {
   provider: AgentChatProvider;
   instanceId: string | null;
+  githubUserId?: number;
   presetId: string | null;
   credentialId: string | null;
   routeKey: string | null;
@@ -262,12 +269,39 @@ export type ParkedThreadTarget = {
   contextWindowTokens: number | null;
 };
 
-/** The part of a chat's route that picks a provider's config home beyond its account and preset. */
+/** Null is the original unpinned OpenCode route. A damaged pin must never match it or another damaged pin. */
+function validOpenCodeRoute(key: string | null): boolean {
+  return key === null || /^opencode:v1:[a-f0-9]{64}$/.test(key);
+}
+
+function openCodeRouteKey(identity: (string | null)[]): string {
+  return "opencode:v1:" + createHash("sha256").update(JSON.stringify(identity)).digest("hex");
+}
+
+/** The part of a chat's route beyond its provider account, preset and stored key. */
 export function parkedThreadRouteKey(
   provider: AgentChatProvider,
-  session: { piProfileId?: string | null },
+  session: { piProfileId?: string | null; model?: string | null; modelId?: string | null } & OpenCodeLaunchPin,
 ): string | null {
-  return provider === "pi" ? session.piProfileId?.trim() || "default" : null;
+  // A replacement key can occupy the same "default" slot. A move back may
+  // resume its old thread only on the same revision.
+  if (provider !== "opencode") {
+    return session.connectionKeyVersion ?? (provider === "pi" ? session.piProfileId?.trim() || "default" : null);
+  }
+  const { openCodeSelection: choice, openCodePinInvalid } = persistedOpenCodePin(session);
+  if (openCodePinInvalid) return "opencode:invalid";
+  if (!choice) {
+    const model = session.modelId || session.model;
+    if (session.connectionKeyVersion == null && !apiConnectionModel(model)) return null;
+    // A generic API connection has no Console selection. Its registry ID names
+    // the connection. Without the exact revision, the payer is unknown.
+    const saved = savedOpenCodeConnection(model, session.connectionKeyVersion, session.model);
+    const connection = saved && decodeOpenCodeRegistryId(saved.modelId)?.openCodeProviderId;
+    return connection ? openCodeRouteKey(["api-connection", connection, saved.connectionKeyVersion]) : "opencode:invalid";
+  }
+  // The launch validator checks that both copies of the revision agree.
+  // Fingerprint only that identity, even if the caller has extra key material.
+  return openCodeRouteKey([choice.source, choice.id, choice.keyVersion ?? null]);
 }
 
 export type ParkedThreadReuse =
@@ -296,11 +330,16 @@ export function decideParkedThreadReuse(
   nowMs: number,
 ): ParkedThreadReuse {
   if (parked.provider !== target.provider) return { reuse: false, reason: "provider" };
-  if (!sameNullable(parked.instanceId, target.instanceId)) return { reuse: false, reason: "account" };
+  if (!sameNullable(parked.instanceId, target.instanceId)
+    || (parked.provider === "copilot" && parked.githubUserId !== target.githubUserId)) {
+    return { reuse: false, reason: "account" };
+  }
   if (
     !sameNullable(parked.presetId, target.presetId)
     || !sameNullable(parked.credentialId, target.credentialId)
-    || !sameNullable(parked.routeKey, target.routeKey)
+    || (parked.provider === "opencode"
+      ? !validOpenCodeRoute(parked.routeKey) || parked.routeKey !== target.routeKey
+      : !sameNullable(parked.routeKey, target.routeKey))
   ) {
     return { reuse: false, reason: "route" };
   }
@@ -332,11 +371,15 @@ function normalizeParkedProviderThread(value: unknown): ParkedProviderThread | n
   if (!record.pointer || typeof record.pointer !== "object") return null;
   const named = parkedThreadPointerFor(provider, record.pointer as Record<string, unknown>);
   if (!named || named.ref !== record.ref) return null;
+  const routeKey = provider === "opencode" && record.routeKey === undefined ? null : record.routeKey;
   if (
     !nullableString(record.instanceId)
     || !nullableString(record.presetId)
     || !nullableString(record.credentialId)
-    || !nullableString(record.routeKey)
+    || (record.githubUserId !== undefined && (provider !== "copilot" || typeof record.githubUserId !== "number"
+      || !Number.isSafeInteger(record.githubUserId) || record.githubUserId <= 0))
+    || !nullableString(routeKey)
+    || (provider === "opencode" && !validOpenCodeRoute(routeKey))
     || !nullableString(record.laneWorktreePath)
     || !isFiniteNumber(record.heardThroughSequence)
     || !isFiniteNumber(record.historyGeneration)
@@ -356,7 +399,8 @@ function normalizeParkedProviderThread(value: unknown): ParkedProviderThread | n
     instanceId: record.instanceId,
     presetId: record.presetId,
     credentialId: record.credentialId,
-    routeKey: record.routeKey,
+    ...(typeof record.githubUserId === "number" ? { githubUserId: record.githubUserId } : {}),
+    routeKey,
     laneWorktreePath: record.laneWorktreePath,
     heardThroughSequence: record.heardThroughSequence,
     historyGeneration: record.historyGeneration,

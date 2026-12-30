@@ -45,6 +45,8 @@ export type SettingsMachineScope = {
   pin: OpenProjectBinding | null;
   /** The physical computer ADE runs on, the only one plain IPC reaches. */
   isThisMachine: boolean;
+  /** A Cloud lane uses terminal sign-in even when this desktop runs on the lane. */
+  isCloudComputer?: boolean;
   /** The machine the project tab is bound to. */
   isActiveBinding: boolean;
   online: boolean;
@@ -99,14 +101,12 @@ export const ADE_CLOUD_PLACE_ID = "ade-cloud";
 /**
  * The search part (with its "?") of Settings › Providers › ADE Cloud.
  * `base` keeps the page's own params (the tab); without it the route opens
- * the Providers tab. `provider` opens one provider's page, `renew` the renew
- * sheet for one Claude pass.
+ * the Providers tab. `provider` opens one provider's page.
  */
-export function adeCloudSettingsSearch({ base, provider, renew }: { base?: URLSearchParams; provider?: string; renew?: string } = {}): string {
+export function adeCloudSettingsSearch({ base, provider }: { base?: URLSearchParams; provider?: string } = {}): string {
   const params = new URLSearchParams(base ?? { tab: "agents" });
   params.set("machine", ADE_CLOUD_PLACE_ID);
   if (provider) params.set("provider", provider);
-  if (renew) params.set("renew", renew);
   params.delete("harnesses");
   return `?${params.toString()}`;
 }

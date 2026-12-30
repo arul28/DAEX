@@ -39,6 +39,7 @@ import type {
 import { statusProbeFailed } from "./types";
 import { providerSignedIn, providerStatusConnected } from "./providerConnected";
 import { SIGNED_IN_LABEL, signInStatusView } from "./providerSignInView";
+import { isOpenCodeApiConnectionProviderId } from "../../../../shared/apiConnections";
 import { BRAND } from "../../../../shared/brand";
 import { THIS_MACHINE_NAME } from "../../../../shared/machineIdentity";
 
@@ -352,7 +353,7 @@ export const PROVIDER_DESCRIPTORS: ProviderDescriptor[] = [
   {
     id: "opencode",
     label: "OpenCode",
-    tagline: "SuperGrok OAuth, ChatGPT, Copilot, or API keys — the same providers OpenCode connects.",
+    tagline: "Use a subscription, API key or OpenAI-compatible connection.",
     logo: (size) => <OpenCodeLogo size={size} />,
     permissions: { family: "opencode", isCliWrapped: true, key: "opencode" },
     status: (ctx) => {
@@ -384,7 +385,8 @@ export const PROVIDER_DESCRIPTORS: ProviderDescriptor[] = [
           errorLine: ctx.status.opencodeInventoryError,
         };
       }
-      const connected = ctx.connectedOpenCodeProviders.length;
+      const connected = ctx.connectedOpenCodeProviders.length +
+        (ctx.status?.opencodeProviders?.filter(provider => provider.connected && isOpenCodeApiConnectionProviderId(provider.id)).length ?? 0);
       // OpenCode holds no login of its own; it is signed in when one of its
       // providers is. With none, it still runs (free models), so "Ready".
       // The same rule as `daex providers status`: a login, or a key OpenCode
@@ -408,7 +410,7 @@ export const PROVIDER_DESCRIPTORS: ProviderDescriptor[] = [
     // arbitrary. The count of connected providers is already in the message.
     credentialLine: () => null,
     SignIn: OpenCodeSignIn,
-    signInTitle: "Sign in to a model provider",
+    signInTitle: "Other providers",
     Body: OpenCodeBody,
   },
   // The four ACP providers. They are built from one shared table rather than

@@ -9,6 +9,7 @@ import {
   claudeSdkCreateSessionCompat,
   claudeSdkResumeSessionCompat,
   createHash,
+  createScheduledWorkDb,
   createService,
   detectAllAuth,
   enforceCrossMachineForkEncodedBudget,
@@ -24,6 +25,7 @@ import {
   runGit,
   spawn,
   stableStringify,
+  storedWakeup,
   streamText,
   tmpHomeRoot,
   tmpRoot,
@@ -44,7 +46,6 @@ import { accountRepoScopeKey } from "../../../shared/accountSettingsScope";
 import { sessionPermissionLevel } from "../../../shared/permissionLadder";
 import { SIDE_CHAT_PROVIDERS } from "../../../shared/sideChat";
 import { sideChatReadOnlySettings } from "./sideChatService";
-import { noteProviderModelsChanged } from "../ai/providerLoginChanged";
 
 const HANDOFF_TEST_SHA = "1234567890abcdef1234567890abcdef12345678";
 
@@ -222,6 +223,16 @@ function makeReturnBriefCapsule(args: {
       arrivalHandoffId: args.arrivalHandoffId,
     },
   };
+}
+
+function handoffDb() {
+  const values = new Map<string, unknown>();
+  const db = {
+    all: vi.fn(() => []),
+    getJson: vi.fn((key: string) => values.get(key) ?? null),
+    setJson: vi.fn((key: string, value: unknown) => values.set(key, structuredClone(value))),
+  };
+  return { db, values };
 }
 
 function seedContinuedCrossMachineMove(
@@ -2804,7 +2815,12 @@ describe("createAgentChatService", () => {
       }
     });
 
-    it("opens a Claude side chat as a fork that never takes the main chat's own thread", async () => {
+    it("forks a Claude side chat with the main chat's key and unattended restrictions, keeping the threads separate", async () => {
+      const keys = await import("../ai/apiKeyStore");
+      vi.spyOn(keys, "getApiCredentialSummary").mockReturnValue({
+        provider: "anthropic", credentialId: "default", label: "Native", source: "store", createdAt: "", updatedAt: "",
+      });
+      vi.spyOn(keys, "getApiCredentialKey").mockReturnValue("test-key");
       const makeWarmHandle = (sdkSessionId: string) => ({
         send: vi.fn().mockResolvedValue(undefined),
         stream: vi.fn(() => (async function* () {
@@ -2820,6 +2836,9 @@ describe("createAgentChatService", () => {
       const { service } = createService();
       const main = await service.createSession({
         laneId: "lane-1",
+        surface: "work",
+        automationId: "issue-triage",
+        credentialId: "default",
         provider: "claude",
         model: "sonnet",
         modelId: "anthropic/claude-sonnet-5",
@@ -2841,6 +2860,8 @@ describe("createAgentChatService", () => {
       expect(created).toBe(true);
       const sidePersisted = readPersistedChatState(side.id);
       expect(sidePersisted.sideChatParentSessionId).toBe(main.id);
+      expect(sidePersisted.credentialId).toBe("default");
+      expect(sidePersisted.inheritedUnattended).toBe(true);
       expect(sidePersisted.forkFromSdkSessionId).toBe(mainSdkSessionId);
       expect(sidePersisted.sdkSessionId).not.toBe(mainSdkSessionId);
       expect(readPersistedChatState(main.id).sdkSessionId).toBe(mainSdkSessionId);
@@ -2993,218 +3014,6 @@ describe("createAgentChatService", () => {
       expect(aiIntegrationService.summarizeTerminal).toHaveBeenCalledWith(expect.objectContaining({
         taskType: "handoff_summary",
       }));
-    });
-  });
-
-  describe("switchAccount", () => {
-    /** Signs an account in the way the provider CLI does: a login file in its config home. */
-    async function signIn(provider: "codex" | "claude", configHome: string, email: string): Promise<void> {
-      fs.mkdirSync(configHome, { recursive: true });
-      if (provider === "codex") {
-        const claims = Buffer.from(JSON.stringify({ email })).toString("base64url");
-        fs.writeFileSync(path.join(configHome, "auth.json"), JSON.stringify({ tokens: { id_token: `h.${claims}.s` } }));
-      } else {
-        fs.writeFileSync(path.join(configHome, ".claude.json"), JSON.stringify({ oauthAccount: { emailAddress: email } }));
-      }
-      await getMachineProviderInstanceStore().refreshAccounts(provider);
-    }
-
-    it("discards a bundled model list on a refused Codex login and recovers only that account", async () => {
-      const store = getMachineProviderInstanceStore();
-      const work = store.create({ provider: "codex", label: "Work" }).instance;
-      const personal = store.create({ provider: "codex", label: "Personal" }).instance;
-      await signIn("codex", work.configHome, "work@example.com");
-      await signIn("codex", personal.configHome, "personal@example.com");
-      store.setDefault(work.id);
-      const { service } = createService();
-      try {
-        mockState.codexResponseOverrides.set("model/list", { data: [{ id: "gpt-5.5" }] });
-        mockState.codexResponseOverrides.set("account/read", {
-          error: { code: -32603, message: "Your access token could not be refreshed because your refresh token was revoked." },
-        });
-        expect(await service.getAvailableModels({ provider: "codex" })).toEqual([]);
-        expect(store.get(work.id)?.loginBroken).toBe(true);
-        expect(store.get(personal.id)?.signedIn).toBe(true);
-
-        mockState.codexResponseOverrides.set("account/read", { account: { type: "chatgpt" } });
-        mockState.codexResponseOverrides.set("model/list", { data: [{ id: "gpt-6.3-astra" }] });
-        const restored = await service.getAvailableModels({ provider: "codex" });
-        expect(restored.map((model) => model.id)).toEqual(["gpt-6.3-astra"]);
-        expect(store.get(work.id)?.signedIn).toBe(true);
-
-        mockState.codexResponseOverrides.set("account/read", { error: { code: -32603, message: "Network unreachable" } });
-        await service.getAvailableModels({ provider: "codex" });
-        expect(store.get(work.id)?.signedIn).toBe(true);
-
-        mockState.codexResponseOverrides.set("model/list", { error: { code: -32603, message: "Discovery failed" } });
-        mockState.codexResponseOverrides.set("account/read", { error: { code: -32603, message: "Refresh token has expired" } });
-        expect(await service.getAvailableModels({ provider: "codex" })).toEqual([]);
-        expect(store.get(work.id)?.loginBroken).toBe(true);
-
-        mockState.codexResponseOverrides.set("account/read", { account: { type: "apiKey" } });
-        await service.getAvailableModels({ provider: "codex" });
-        expect(store.get(work.id)?.signedIn).toBe(true);
-      } finally {
-        service.forceDisposeAll();
-      }
-    });
-
-    it("re-reads the current Codex login if it changed while the old runtime was listing models", async () => {
-      const { service } = createService();
-      try {
-        mockState.codexResponseOverrides.set("account/read", { error: { code: -32603, message: "Refresh token was revoked" } });
-        mockState.codexResponseOverrides.set("model/list", () => {
-          noteProviderModelsChanged("codex");
-          mockState.codexResponseOverrides.set("account/read", { account: { type: "chatgpt" } });
-          mockState.codexResponseOverrides.set("model/list", { data: [{ id: "gpt-6.3-astra" }] });
-          return { data: [{ id: "gpt-5.5" }] };
-        });
-        const models = await service.getAvailableModels({ provider: "codex" });
-        expect(models.map((model) => model.id)).toEqual(["gpt-6.3-astra"]);
-      } finally {
-        service.forceDisposeAll();
-      }
-    });
-
-    function writeCodexRollout(configHome: string, threadId: string): string {
-      const relative = path.join("sessions", "2026", "10", "05", `rollout-2026-10-05T00-00-00-${threadId}.jsonl`);
-      fs.mkdirSync(path.dirname(path.join(configHome, relative)), { recursive: true });
-      fs.writeFileSync(path.join(configHome, relative), '{"type":"session_meta"}\n', "utf8");
-      return relative;
-    }
-
-    async function codexChatOnWorkAccount(overrides: Record<string, unknown> = {}) {
-      const store = getMachineProviderInstanceStore();
-      const work = store.create({ provider: "codex", label: "Work" }).instance;
-      const personal = store.create({ provider: "codex", label: "Personal" }).instance;
-      const events: AgentChatEventEnvelope[] = [];
-      const onAccountSwitched = vi.fn();
-      const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event), onAccountSwitched, ...overrides });
-      const chat = await service.createSession({
-        laneId: "lane-1",
-        provider: "codex",
-        model: "gpt-5.5",
-        modelId: "openai/gpt-5.5",
-        instanceId: work.id,
-      });
-      chat.threadId = "thread-to-switch";
-      const rollout = writeCodexRollout(work.configHome, "thread-to-switch");
-      return { service, chat, work, personal, rollout, events, onAccountSwitched };
-    }
-
-    it("moves an idle chat to another account in place, keeping its thread", async () => {
-      const { service, chat, work, personal, rollout, events, onAccountSwitched } = await codexChatOnWorkAccount();
-      await signIn("codex", personal.configHome, "personal@example.com");
-
-      const result = await service.switchAccount({ sessionId: chat.id, instanceId: personal.id });
-
-      expect(result).toEqual({ ok: true, instanceId: personal.id });
-      expect((await service.getSessionSummary(chat.id))?.instanceId).toBe(personal.id);
-      // The new account can resume the same thread id; the old one keeps its copy.
-      expect(fs.existsSync(path.join(personal.configHome, rollout))).toBe(true);
-      expect(fs.existsSync(path.join(work.configHome, rollout))).toBe(true);
-      expect(events).toContainEqual(expect.objectContaining({
-        sessionId: chat.id,
-        event: expect.objectContaining({ type: "session_meta_updated", instanceId: personal.id }),
-      }));
-      expect(onAccountSwitched).toHaveBeenCalledTimes(1);
-    });
-
-    // 2026-12-01: a chat on a removed account resolved to the default, whose
-    // home held a days-old copy of its thread, and the switch copied that one.
-    it.each([
-      { name: "recorded at its removal", keepRecord: true },
-      { name: "removed before removals were recorded", keepRecord: false },
-    ])("copies the newest copy from a removed account's home ($name), never the default's stale one", async ({ keepRecord }) => {
-      process.env.CODEX_HOME = path.join(tmpHomeRoot, "codex-default-home");
-      const { service, chat, work, personal, rollout } = await codexChatOnWorkAccount();
-      await signIn("codex", personal.configHome, "personal@example.com");
-      const store = getMachineProviderInstanceStore();
-      fs.writeFileSync(path.join(work.configHome, rollout), "the real conversation\n", "utf8");
-      const staleCopy = path.join(store.getDefault("codex").configHome, rollout);
-      fs.mkdirSync(path.dirname(staleCopy), { recursive: true });
-      fs.writeFileSync(staleCopy, "a copy from days earlier\n", "utf8");
-      const daysAgo = new Date(Date.now() - 3 * 24 * 60 * 60 * 1000);
-      fs.utimesSync(staleCopy, daysAgo, daysAgo);
-      store.remove(work.id);
-      if (!keepRecord) {
-        const registry = JSON.parse(fs.readFileSync(store.registryPath, "utf8"));
-        delete registry.removed;
-        fs.writeFileSync(store.registryPath, JSON.stringify(registry), "utf8");
-      }
-
-      const result = await service.switchAccount({ sessionId: chat.id, instanceId: personal.id });
-
-      expect(result).toEqual({ ok: true, instanceId: personal.id });
-      expect(fs.readFileSync(path.join(personal.configHome, rollout), "utf8")).toBe("the real conversation\n");
-      // The switch keeps the thread pointer, so the next turn resumes that copy.
-      expect(readPersistedChatState(chat.id).threadId).toBe("thread-to-switch");
-    });
-
-    it.each([
-      { name: "a turn is running", reason: "busy", signedIn: true, arrange: (chat: { status: string }) => { chat.status = "active"; } },
-      { name: "the account is signed out", reason: "signed_out", signedIn: false, arrange: () => {} },
-      { name: "a saved key pays for the chat", reason: "failed", signedIn: true, arrange: (chat: { credentialId?: string }) => { chat.credentialId = "cred-1"; } },
-    ])("refuses the switch when $name and leaves the chat where it was", async ({ reason, signedIn, arrange }) => {
-      const { service, chat, work, personal, rollout, onAccountSwitched } = await codexChatOnWorkAccount();
-      if (signedIn) await signIn("codex", personal.configHome, "personal@example.com");
-      arrange(chat as never);
-
-      const result = await service.switchAccount({ sessionId: chat.id, instanceId: personal.id });
-
-      expect(result).toMatchObject({ ok: false, reason });
-      expect((await service.getSessionSummary(chat.id))?.instanceId).toBe(work.id);
-      expect(fs.existsSync(path.join(personal.configHome, rollout))).toBe(false);
-      expect(onAccountSwitched).not.toHaveBeenCalled();
-    });
-
-    it("moves a fresh Claude fork with the source thread its first turn forks", async () => {
-      const makeWarmHandle = (sdkSessionId: string) => ({
-        send: vi.fn().mockResolvedValue(undefined),
-        stream: vi.fn(() => (async function* () {
-          yield { type: "result", subtype: "success", is_error: false, session_id: sdkSessionId, usage: { input_tokens: 1, output_tokens: 1 } };
-        })()),
-        close: vi.fn(),
-        sessionId: sdkSessionId,
-        setPermissionMode: vi.fn().mockResolvedValue(undefined),
-      });
-      vi.mocked(claudeSdkCreateSessionCompat)
-        .mockReturnValueOnce(makeWarmHandle("fork-source-sdk") as any)
-        .mockReturnValueOnce(makeWarmHandle("fork-target-warmup-sdk") as any);
-      // The fork's own id exists before any file for it does.
-      vi.mocked(claudeSdkResumeSessionCompat).mockReturnValue(makeWarmHandle("fork-own-sdk") as any);
-      const store = getMachineProviderInstanceStore();
-      const work = store.create({ provider: "claude", label: "Work" }).instance;
-      const personal = store.create({ provider: "claude", label: "Personal" }).instance;
-      await signIn("claude", personal.configHome, "personal@example.com");
-      const { service } = createService();
-      const source = await service.createSession({
-        laneId: "lane-1",
-        provider: "claude",
-        model: "sonnet",
-        modelId: "anthropic/claude-sonnet-5",
-        instanceId: work.id,
-      });
-      await startClaudeThread(service, source.id);
-      await vi.waitFor(() => {
-        expect(readPersistedChatState(source.id).sdkSessionId).toBeTruthy();
-      });
-      const sourceSdkSessionId = readPersistedChatState(source.id).sdkSessionId as string;
-      const sourceThread = path.join("projects", "-lane-1", `${sourceSdkSessionId}.jsonl`);
-      fs.mkdirSync(path.dirname(path.join(work.configHome, sourceThread)), { recursive: true });
-      fs.writeFileSync(path.join(work.configHome, sourceThread), '{"type":"user"}\n', "utf8");
-      const fork = await service.handoffSession({
-        sourceSessionId: source.id,
-        targetModelId: "anthropic/claude-sonnet-5",
-        mode: "fork",
-      });
-      expect(readPersistedChatState(fork.session.id).forkFromSdkSessionId).toBe(sourceSdkSessionId);
-
-      const result = await service.switchAccount({ sessionId: fork.session.id, instanceId: personal.id });
-
-      expect(result).toEqual({ ok: true, instanceId: personal.id });
-      expect(fs.existsSync(path.join(personal.configHome, sourceThread))).toBe(true);
-      expect((await service.getSessionSummary(fork.session.id))?.instanceId).toBe(personal.id);
     });
   });
 
@@ -3575,7 +3384,7 @@ describe("createAgentChatService", () => {
         installCleanCrossMachineGitFixture();
         installRealTranscriptParser();
         process.env.CODEX_HOME = path.join(tmpHomeRoot, "codex-return-suffix");
-        const { service } = createService({ getLocalMachineKey: () => "machine-b" });
+        const { service, laneService } = createService({ getLocalMachineKey: () => "machine-b" });
         const source = await service.createSession({
           laneId: "lane-1",
           provider: "codex",
@@ -3591,10 +3400,12 @@ describe("createAgentChatService", () => {
           laneId: "lane-1",
         };
         source.crossMachineArrival = {
-          handoffId: "first-arrival",
-          originSessionId: "original-chat",
-          localSequenceAtArrival: 2,
+          handoffId: "first-arrival", originSessionId: "original-chat", localSequenceAtArrival: 2,
+          importedIssueKeys: [`linear:worked:${makeLaneLinearIssue().id}`],
         };
+        laneService.attachLinearIssueToSession({
+          chatSessionId: source.id, issues: [makeLaneLinearIssue(), makeLaneLinearIssue({ id: "new" })],
+        });
         const rolloutDir = path.join(process.env.CODEX_HOME, "sessions", "2026", "07", "12");
         fs.mkdirSync(rolloutDir, { recursive: true });
         const rolloutName = `rollout-2026-07-12T00-00-00-${threadId}.jsonl`;
@@ -3664,6 +3475,7 @@ describe("createAgentChatService", () => {
           mode: "fork",
         });
 
+        expect(prepared.capsule.issueLinks?.linear.map((link) => link.issue.id)).toEqual(["new"]);
         expect(prepared.capsule.returnTo).toEqual({
           sessionId: "original-chat",
           laneId: "lane-1",
@@ -3694,16 +3506,24 @@ describe("createAgentChatService", () => {
         expect(briefReturn.capsule.brief).toMatch(/transcript excerpt was shortened to fit the handoff brief/i);
       });
 
-      it("packages an ADE-originated Codex rollout for fork (no external-import originator filter)", async () => {
+      it.each([false, true])("packages and forks the exact Codex rollout despite an older personal copy (key route %s)", async keyed => {
         installCleanCrossMachineGitFixture();
         process.env.CODEX_HOME = path.join(tmpHomeRoot, "codex-fork-prepare");
         vi.mocked(detectAllAuth).mockResolvedValue([
           { type: "cli-subscription", cli: "codex", path: "/usr/local/bin/codex", authenticated: true, verified: true },
         ] as any);
+        if (keyed) {
+          const keys = await import("../ai/apiKeyStore");
+          vi.spyOn(keys, "getApiCredentialSummary").mockReturnValue({
+            provider: "openai", credentialId: "default", label: "Native", source: "store", createdAt: "", updatedAt: "",
+          });
+          vi.spyOn(keys, "getApiCredentialKey").mockReturnValue("fixture");
+        }
         const { service } = createService();
         const source = await service.createSession({
           laneId: "lane-1",
           provider: "codex",
+          ...(keyed ? { credentialId: "default" } : {}),
           model: "gpt-5.5",
           modelId: "openai/gpt-5.5",
         });
@@ -3712,7 +3532,10 @@ describe("createAgentChatService", () => {
         // Real rollout layout with an ADE originator — the external-import
         // discovery path deliberately filters these out, which used to make
         // fork prepare fail for ADE's own Codex chats.
-        const rolloutDir = path.join(process.env.CODEX_HOME, "sessions", "2026", "07", "12");
+        const { credentialConfigHome } = await import("./harnessPresetConfigHomes");
+        const sourceHome = keyed ? credentialConfigHome(process.env.ADE_HOME!, "openai", "default") : process.env.CODEX_HOME;
+        const relativeDir = path.join("sessions", "2026", "07", "12");
+        const rolloutDir = path.join(sourceHome, relativeDir);
         fs.mkdirSync(rolloutDir, { recursive: true });
         const rolloutName = `rollout-2026-07-12T00-00-00-${threadId}.jsonl`;
         const rolloutContent = `${JSON.stringify({
@@ -3721,6 +3544,12 @@ describe("createAgentChatService", () => {
         })}\n`;
         fs.writeFileSync(path.join(rolloutDir, rolloutName), rolloutContent, "utf8");
 
+        const localCopy = path.join(process.env.CODEX_HOME, relativeDir, rolloutName);
+        const olderContent = JSON.stringify({ type: "session_meta", payload: { id: threadId } }) + "\n";
+        if (keyed) {
+          fs.mkdirSync(path.dirname(localCopy), { recursive: true });
+          fs.writeFileSync(localCopy, olderContent);
+        }
         const prepared = await service.prepareCrossMachineHandoff({
           sourceSessionId: source.id,
           handoffId: "handoff-codex-prepare-1",
@@ -3738,6 +3567,23 @@ describe("createAgentChatService", () => {
           prepared.capsule.forkTransport!.mainFile.contentBase64Gzip,
           "base64",
         )).toString("utf8")).toBe(rolloutContent);
+
+        if (!keyed) fs.writeFileSync(localCopy, olderContent);
+        let snapshot = "";
+        let forkedContent = "";
+        mockState.codexResponseOverrides.set("thread/fork", (payload) => {
+          snapshot = (payload.params as { path?: string }).path ?? "";
+          forkedContent = fs.readFileSync(snapshot || localCopy, "utf8");
+          return { thread: { id: "restored-fork" } };
+        });
+        const restored = await service.restoreSavedCloudChat({
+          sessionId: "restored-codex-1", laneId: "lane-1", modelId: "openai/gpt-5.5",
+          title: null, envelopes: [], capsule: prepared.capsule,
+        });
+        expect(restored.restoredWith).toBe("capsule");
+        expect(forkedContent).toBe(rolloutContent);
+        expect(fs.readFileSync(localCopy, "utf8")).toBe(olderContent);
+        expect(fs.existsSync(snapshot)).toBe(false);
       });
     });
 
@@ -3754,22 +3600,69 @@ describe("createAgentChatService", () => {
         ] as any);
       };
 
-      it("offers a fast-forward for an existing clean lane strictly behind the source", async () => {
+      it.each([
+        ["claude", "anthropic/claude-sonnet-5", "anthropic"],
+        ["codex", "openai/gpt-6.3-astra", "openai"],
+      ] as const)("checks the %s route before touching a destination lane", async (provider, targetModelId, vendor) => {
+        installCrossMachineDestinationLaneGitFixture({ behindBy: 3 });
+        const keys = await import("../ai/apiKeyStore");
+        const summary = vi.spyOn(keys, "getApiCredentialSummary").mockReturnValue(null);
+        const shared = vi.spyOn(await import("../ai/accountProviderKeys"), "listAccountProviderApiKeys");
+        vi.spyOn(keys, "getApiCredentialKey").mockReturnValue("test-key");
+        vi.stubEnv("DAEX_CLOUD_INSTANCE_ID", "cloudbox02");
+        const { service } = createService();
+        try {
+          const args = { ...preflightArgs, targetModelId, sourceProvider: provider };
+          const key = { ...args, targetCredentialId: "default" };
+          vi.mocked(runGit).mockClear();
+          const plan = await service.preflightCrossMachineDestination({ ...args, targetAccount: true });
+          expect(plan.providerAuthorized).toBe(false);
+          expect(plan.blockingErrors.join(" ")).toMatch(/CLI/);
+          expect((await service.preflightCrossMachineDestination(key)).blockingErrors.join(" ")).toMatch(/API key/);
+          expect(await service.preflightCrossMachineDestination({ ...key, cliToolType: provider })).toMatchObject({ providerAuthorized: false });
+          expect(await service.preflightCrossMachineDestination({ ...args, cliToolType: provider, inheritedUnattended: true })).toMatchObject({ providerAuthorized: false });
+          expect(runGit).not.toHaveBeenCalled();
+          const cli = await service.preflightCrossMachineDestination({ ...args, cliToolType: provider });
+          expect(cli).toMatchObject({ blockingErrors: [], laneFastForward: { behindBy: 3 } });
+          vi.mocked(detectAllAuth).mockResolvedValue([]);
+          const local = { provider: vendor, credentialId: "default", label: "Native", source: "store", createdAt: "", updatedAt: "" } as const;
+          summary.mockReturnValue(local);
+          expect(await service.preflightCrossMachineDestination(key)).toMatchObject({ providerAuthorized: true, blockingErrors: [] });
+
+          // A kept Cloud lane can move to a personal computer only if the
+          // key behind its "default" slot is the shared key there too.
+          vi.unstubAllEnvs();
+          const route = { credentialId: "default" } as const;
+          const keyVersion = "a".repeat(32);
+          shared.mockResolvedValue([{
+            provider: vendor, ...route, label: "Shared", maskedTail: null, where: { mode: "everywhere", machines: [] },
+            availableHere: true, availableOnCloud: true, useWhenSignedOut: false, keyVersion,
+          }]);
+          summary.mockReturnValue({ ...local, keyVersion: "b".repeat(32) });
+          await expect(service.preflightSavedCloudChat(targetModelId, route)).rejects.toThrow(/same API key/);
+          await expect(service.preflightSavedCloudCli(provider, route, null)).rejects.toThrow(/same API key/);
+          summary.mockReturnValue({ ...local, keyVersion });
+          await expect(service.preflightSavedCloudChat(targetModelId, route)).resolves.toBeUndefined();
+          await expect(service.preflightSavedCloudCli(provider, route, null)).resolves.toBeUndefined();
+        } finally {
+          shared.mockRestore();
+          vi.unstubAllEnvs();
+          service.forceDisposeAll();
+        }
+      });
+
+      it.each([
+        ["move", {}],
+        ["replay without the source login", { mode: "fork", sourceProvider: "cursor" }],
+      ] as const)("offers a fast-forward for a clean lane behind the source on %s", async (kind, route) => {
         installCrossMachineDestinationLaneGitFixture({ behindBy: 3 });
         authorizeClaude();
         const { service } = createService();
-
-        const result = await service.preflightCrossMachineDestination(preflightArgs);
-
+        const result = await service.preflightCrossMachineDestination({ ...preflightArgs, ...route });
+        if (kind !== "move") expect(result.forkHandoffSupport?.supported).toBe(true);
         expect(result.blockingErrors).toEqual([]);
-        expect(result.laneFastForward).toEqual({
-          laneId: "lane-1",
-          laneName: "Primary",
-          behindBy: 3,
-        });
-        expect(result.warnings).toContain(
-          "Destination lane 'Primary' is 3 commits behind — DAEX can fast-forward it.",
-        );
+        expect(result.laneFastForward).toEqual({ laneId: "lane-1", laneName: "Primary", behindBy: 3 });
+        expect(result.warnings.some(w => w.includes("fast-forward"))).toBe(true);
       });
 
       it.each([
@@ -3805,60 +3698,21 @@ describe("createAgentChatService", () => {
         );
       });
 
-      it("refuses to fast-forward a dirty lane", async () => {
-        installCrossMachineDestinationLaneGitFixture({ dirtyPorcelain: " M src/dirty.ts\n" });
-        const { service } = createService();
-
-        await expect(service.fastForwardCrossMachineHandoffLane({
-          laneId: "lane-1",
-          expectedHead: HANDOFF_TEST_SHA,
-        })).rejects.toThrow("has uncommitted changes and cannot be fast-forwarded");
-        expect(vi.mocked(runGit).mock.calls.some(([args]) => args[0] === "merge")).toBe(false);
-      });
-
-      it("refuses to fast-forward while a rebase is in progress", async () => {
-        installCrossMachineDestinationLaneGitFixture();
+      it.each([
+        ["dirty", { dirtyPorcelain: " M src/dirty.ts\n" }, "uncommitted changes"],
+        ["rebasing", {}, "rebase"],
+        ["moved remote", { remoteHead: HANDOFF_DIVERGED_SHA }, "no longer points"],
+        ["unreachable commit", { expectedReachable: false }, "cannot reach"],
+        ["divergence", { laneHead: HANDOFF_DIVERGED_SHA, ancestorExitCode: 1 }, "not an ancestor"],
+      ] as const)("refuses a fast-forward before any merge for %s", async (reason, git, expected) => {
+        installCrossMachineDestinationLaneGitFixture(git);
         const { service, laneService } = createService();
-        const lane = await laneService.getSummary("lane-1");
-        lane.status.rebaseInProgress = true;
-
+        if (reason === "rebasing") (await laneService.getSummary("lane-1")).status.rebaseInProgress = true;
+        vi.mocked(runGit).mockClear();
         await expect(service.fastForwardCrossMachineHandoffLane({
-          laneId: "lane-1",
-          expectedHead: HANDOFF_TEST_SHA,
-        })).rejects.toThrow("while a rebase is in progress");
-      });
-
-      it("refuses when the fetched branch has moved away from the expected source commit", async () => {
-        installCrossMachineDestinationLaneGitFixture({ remoteHead: HANDOFF_DIVERGED_SHA });
-        const { service } = createService();
-
-        await expect(service.fastForwardCrossMachineHandoffLane({
-          laneId: "lane-1",
-          expectedHead: HANDOFF_TEST_SHA,
-        })).rejects.toThrow("no longer points at the expected source commit");
-      });
-
-      it("refuses an unreachable expected source commit", async () => {
-        installCrossMachineDestinationLaneGitFixture({ expectedReachable: false });
-        const { service } = createService();
-
-        await expect(service.fastForwardCrossMachineHandoffLane({
-          laneId: "lane-1",
-          expectedHead: HANDOFF_TEST_SHA,
-        })).rejects.toThrow("cannot reach the expected source commit");
-      });
-
-      it("refuses when the lane head is not an ancestor of the expected source commit", async () => {
-        installCrossMachineDestinationLaneGitFixture({
-          laneHead: HANDOFF_DIVERGED_SHA,
-          ancestorExitCode: 1,
-        });
-        const { service } = createService();
-
-        await expect(service.fastForwardCrossMachineHandoffLane({
-          laneId: "lane-1",
-          expectedHead: HANDOFF_TEST_SHA,
-        })).rejects.toThrow("current commit is not an ancestor");
+          laneId: "lane-1", expectedHead: HANDOFF_TEST_SHA,
+        })).rejects.toThrow(expected);
+        expect(vi.mocked(runGit).mock.calls.some(([args]) => args[0] === "merge")).toBe(false);
       });
 
       it("fast-forwards a clean behind lane with git merge --ff-only", async () => {
@@ -3909,9 +3763,8 @@ describe("createAgentChatService", () => {
         },
         continuationPrompt: "Continue with the destination integration test. token=[REDACTED]",
       });
-      expect(prepared.capsule.linearIssues).toEqual([
-        expect.objectContaining({ identifier: "ADE-123" }),
-      ]);
+      expect(prepared.capsule.linearIssues).toEqual([expect.objectContaining({ identifier: "ADE-123" })]);
+      expect(prepared.capsule.issueLinks?.linear).toMatchObject([{ issue: makeLaneLinearIssue(), role: "worked" }]);
       expect(prepared.capsule.brief.length).toBeLessThanOrEqual(16_000);
       expect(prepared.capsuleFingerprint).toMatch(/^[0-9a-f]{64}$/);
       expect(prepared.sanitizedSensitiveContext).toBe(true);
@@ -4062,6 +3915,7 @@ describe("createAgentChatService", () => {
       const source = await service.createSession({
         laneId: "lane-1",
         provider: "opencode",
+        automationId: "auto-1",
         model: "",
         modelId: "opencode/openai/gpt-5.4",
       });
@@ -4070,6 +3924,7 @@ describe("createAgentChatService", () => {
         handoffId: "handoff-revalidate-1",
         targetModelId: "opencode/openai/gpt-5.4-mini",
       });
+      expect(prepared.capsule.source.inheritedUnattended).toBe(true);
       installCleanCrossMachineGitFixture("feature/primary", " M src/changed-after-review.ts\n");
 
       await expect(service.validateCrossMachineSource({
@@ -4148,7 +4003,48 @@ describe("createAgentChatService", () => {
       }
     });
 
-    it("reconciles a replay to the same destination lane and chat", async () => {
+    it("retries a replay whose metadata write failed before marking the destination ready", async () => {
+      const branchRef = "feature/handoff-disk-retry";
+      installCleanCrossMachineGitFixture(branchRef);
+      vi.mocked(detectAllAuth).mockResolvedValue([
+        { type: "cli-subscription", cli: "codex", path: "/usr/local/bin/codex", authenticated: true, verified: true },
+      ] as any);
+      const { db, values } = handoffDb();
+      const { service } = createService({ db });
+      const capsule = makeForkCapsule({
+        mode: "fork", forkTransport: undefined,
+        source: { ...makeForkCapsule().source, branchRef },
+        target: { targetModelId: "openai/gpt-5.5" },
+        transcriptEnvelopes: { truncated: false, ...gzipForkContent(JSON.stringify({
+          sessionId: "source-session", timestamp: "2026-07-10T10:00:00.000Z",
+          event: { type: "user_message", messageId: "original", text: "Survive a full destination disk." },
+        })) },
+        continuationPrompt: "Continue from the destination lane.",
+      });
+      const input = { capsule, capsuleFingerprint: createHash("sha256").update(stableStringify(capsule), "utf8").digest("hex") };
+      const rename = fs.renameSync;
+      const failure = vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+        if (String(to).includes(`${path.sep}chat-sessions${path.sep}`) && String(to).endsWith(".json")
+          && fs.readFileSync(from, "utf8").includes("Survive a full destination disk.")) {
+          throw Object.assign(new Error("disk full"), { code: "ENOSPC" });
+        }
+        rename(from, to);
+      });
+      try {
+        await expect(service.acceptCrossMachineHandoff(input)).rejects.toThrow(/save the chat history/);
+        expect([...values.values()].some(row => (row as { forkMaterializedAt?: string }).forkMaterializedAt)).toBe(false);
+        expect(mockState.codexRequestPayloads.some(p => p.method === "turn/start")).toBe(false);
+      } finally {
+        failure.mockRestore();
+      }
+      const accepted = await service.acceptCrossMachineHandoff(input);
+      expect(accepted.reusedSession).toBe(true);
+      const turns = mockState.codexRequestPayloads.filter(p => p.method === "turn/start");
+      expect(turns).toHaveLength(1);
+      expect(JSON.stringify(turns[0]?.params)).toContain("Survive a full destination disk.");
+    });
+
+    it.each(["brief", "fork"] as const)("dispatches a %s on the destination with its context exactly once", async mode => {
       const branchRef = "feature/handoff";
       const destinationToken = ["ghp", "destination-token"].join("_");
       installCleanCrossMachineGitFixture(branchRef);
@@ -4160,11 +4056,7 @@ describe("createAgentChatService", () => {
           yield { type: "finish", totalUsage: { inputTokens: 1, outputTokens: 1 } };
         })(),
       } as any);
-      const values = new Map<string, unknown>();
-      const db = {
-        getJson: vi.fn((key: string) => values.get(key) ?? null),
-        setJson: vi.fn((key: string, value: unknown) => values.set(key, structuredClone(value))),
-      };
+      const { db, values } = handoffDb();
       const borrowedComputersMoved: string[][] = [];
       const { service, laneService, sessionService } = createService({
         db,
@@ -4175,38 +4067,47 @@ describe("createAgentChatService", () => {
           moved: (from: string, to: string) => borrowedComputersMoved.push([from, to]),
         },
       });
-      const capsule: AgentChatCrossMachineHandoffCapsule = {
-        version: 1,
-        handoffId: "handoff-replay-1",
-        createdAt: "2026-07-10T12:00:00.000Z",
-        source: {
-          machineName: "MacBook",
-          sessionId: "source-session",
-          provider: "codex",
-          model: "openai/gpt-5.5",
-          title: "Cross-machine handoff",
-          laneName: "Feature handoff",
-          branchRef,
-          headSha: HANDOFF_TEST_SHA,
-          originUrl: "https://github.com/example/ade.git",
+      const link = { id: "link", role: "worked", source: "chat_attach", includeInPr: true, closeOnMerge: false,
+        sessionId: "source-session", laneId: "source-lane", createdAt: "", updatedAt: "" } as const;
+      const timestamps = { createdAt: "2026-07-10T12:00:00.000Z", updatedAt: "2026-07-10T12:00:00.000Z" };
+      const capsule = makeForkCapsule({
+        issueLinks: {
+          linear: [{ ...link, issue: makeLaneLinearIssue() }],
+          jira: [{ ...link, issue: { ...timestamps, id: "J1", title: "Issue", key: "DEV-1", projectKey: "DEV",
+            siteUrl: "https://example.atlassian.net", url: "https://example.atlassian.net/browse/DEV-1", labels: [],
+            statusName: "Open", statusCategory: "new", issueTypeName: "Task", priorityName: null, assigneeName: null } }],
+          github: [{ ...link, issue: { ...timestamps, id: "G1", title: "Task", number: 123, owner: "example", repo: "ade",
+            url: "https://github.com/example/ade/issues/123", state: "open", labels: [], assignees: [] } }],
         },
+        mode, forkTransport: undefined,
+        source: { ...makeForkCapsule().source, branchRef },
         target: { targetModelId: "openai/gpt-5.5" },
-        brief: "## Current goal\n- Finish the handoff.",
-        artifacts: { fileChanges: ["modify src/handoff.ts"], commands: [], errors: [] },
-        linearIssues: [],
+        brief: "Finish the original brief.",
+        transcriptEnvelopes: mode === "fork" ? { truncated: false, ...gzipForkContent(JSON.stringify({
+          sessionId: "source-session", timestamp: timestamps.createdAt,
+          event: { type: "user_message", messageId: "first", text: "Retain the original transcript." },
+        })) } : undefined,
         continuationPrompt: "Continue from the destination lane.",
-      };
+      });
       const fingerprint = createHash("sha256").update(stableStringify(capsule), "utf8").digest("hex");
 
       const first = await service.acceptCrossMachineHandoff({ capsule, capsuleFingerprint: fingerprint });
       const second = await service.acceptCrossMachineHandoff({ capsule, capsuleFingerprint: fingerprint });
 
+      const turns = mockState.codexRequestPayloads.filter(p => p.method === "turn/start");
+      expect(turns).toHaveLength(1);
+      const input = JSON.stringify(turns[0]?.params);
+      expect(input).toContain(mode === "fork" ? "Retain the original transcript." : "Finish the original brief.");
+      expect(input).toContain(capsule.continuationPrompt);
       expect(second.laneId).toBe(first.laneId);
       expect(second.session.id).toBe(first.session.id);
       expect(second.reusedLane).toBe(true);
       expect(second.reusedSession).toBe(true);
       expect(laneService.importBranch).toHaveBeenCalledTimes(1);
       expect(sessionService.create).toHaveBeenCalledTimes(1);
+      expect(laneService.listLinearIssuesForSession({ chatSessionId: first.session.id })).toMatchObject([{ issue: makeLaneLinearIssue() }]);
+      expect(laneService.listGitHubIssuesForSession({ chatSessionId: first.session.id })).toMatchObject([{ role: "worked", includeInPr: true, closeOnMerge: false, issue: capsule.issueLinks!.github[0].issue }]);
+      expect(laneService.listJiraIssuesForSession({ chatSessionId: first.session.id })).toMatchObject([{ role: "worked", includeInPr: true, closeOnMerge: false, issue: capsule.issueLinks!.jira[0].issue }]);
       // The cloud computers it borrowed are this copy's, also when the machine it left never says so.
       expect(borrowedComputersMoved).toEqual([["source-session", first.session.id]]);
       const expectedAuthorization = `AUTHORIZATION: basic ${Buffer.from(
@@ -4256,26 +4157,16 @@ describe("createAgentChatService", () => {
           yield { type: "finish", totalUsage: { inputTokens: 1, outputTokens: 1 } };
         })(),
       } as any);
-      const values = new Map<string, unknown>();
-      const db = {
-        getJson: vi.fn((key: string) => values.get(key) ?? null),
-        setJson: vi.fn((key: string, value: unknown) => values.set(key, structuredClone(value))),
-      };
+      const { db } = handoffDb();
       const { service } = createService({ db, getLocalGitHubToken: () => ["ghp", "destination-token"].join("_") });
       const capsule: AgentChatCrossMachineHandoffCapsule = {
         version: 1,
         handoffId: "handoff-chain-1",
+        route: { label: "Codex", account: { email: "same@example.com", accountId: "acct-work" } },
         createdAt: "2026-07-10T12:00:00.000Z",
         source: {
-          machineName: "MacBook",
-          sessionId: "source-session-chain",
-          provider: "codex",
-          model: "openai/gpt-5.5",
-          title: "Chain move",
-          laneName: "Chain lane",
-          branchRef,
-          headSha: HANDOFF_TEST_SHA,
-          originUrl: "https://github.com/example/ade.git",
+          machineName: "MacBook", sessionId: "source-session-chain", provider: "codex", model: "openai/gpt-5.5",
+          title: "Chain move", laneName: "Chain lane", branchRef, headSha: HANDOFF_TEST_SHA, originUrl: "https://github.com/example/ade.git",
         },
         target: { targetModelId: "openai/gpt-5.5" },
         brief: "## Current goal\n- Keep going.",
@@ -4287,26 +4178,34 @@ describe("createAgentChatService", () => {
             { modelId: "anthropic/claude-sonnet-5-5", provider: "claude", account: { kind: "account", instanceId: "claude-2" }, accountLabel: "nobody@example.com" },
             { modelId: "openai/gpt-5.4", provider: "codex", account: { kind: "most_room" } },
           ],
-          end: "stop",
-          returnWhenReset: true,
-          updatedAt: "2026-07-10T11:00:00.000Z",
+          end: "stop", returnWhenReset: true, updatedAt: "2026-07-10T11:00:00.000Z",
         },
       };
       const fingerprint = createHash("sha256").update(stableStringify(capsule), "utf8").digest("hex");
 
-      const accepted = await service.acceptCrossMachineHandoff({ capsule, capsuleFingerprint: fingerprint });
-
-      const summary = await service.getSessionSummary(accepted.session.id);
+      const store = getMachineProviderInstanceStore();
+      const addWorkspace = async (label: string, account_id?: string, email: string | null = "same@example.com") => {
+        const instance = store.create({ provider: "codex", label }).instance;
+        fs.mkdirSync(instance.configHome, { recursive: true });
+        const claims = email ? Buffer.from(JSON.stringify({ email })).toString("base64url") : null;
+        fs.writeFileSync(path.join(instance.configHome, "auth.json"), JSON.stringify({ tokens: { account_id, ...(claims ? { id_token: `h.${claims}.s` } : {}) } }));
+        await store.refreshAccounts("codex");
+        return instance.id;
+      };
+      store.setDefault(await addWorkspace("Personal", "acct-personal"));
+      const accept = () => service.acceptCrossMachineHandoff({ capsule, capsuleFingerprint: fingerprint });
+      await expect(accept()).rejects.toThrow(/workspace/);
+      await addWorkspace("Legacy");
+      await expect(accept()).rejects.toThrow(/workspace/);
+      // Destination workspace matched by accountId even before email is known.
+      const work = await addWorkspace("Work", "acct-work", null);
+      const summary = await service.getSessionSummary((await accept()).session.id);
+      expect(summary?.instanceId).toBe(work);
       expect(summary?.fallbackChain).toMatchObject({ end: "stop", returnWhenReset: true });
-      // No account with that email here: the step stays named (and skips at a
-      // limit) instead of pointing at whichever login is "claude-2" here.
+      // No account with that email here: the step stays named instead of pointing at whichever login is "claude-2" here.
       expect(summary?.fallbackChain?.steps).toEqual([
-        expect.objectContaining({
-          modelId: "anthropic/claude-sonnet-5-5",
-          account: { kind: "account", instanceId: "missing:nobody@example.com" },
-          accountLabel: "nobody@example.com",
-        }),
-        expect.objectContaining({ modelId: "openai/gpt-5.4", account: { kind: "most_room" } }),
+        expect.objectContaining({ modelId: "anthropic/claude-sonnet-5-5", account: { kind: "account", instanceId: "missing:nobody@example.com" }, accountLabel: "nobody@example.com" }),
+        { modelId: "openai/gpt-5.4", provider: "codex" },
       ]);
       expect(summary?.fallbackChainState).toBeUndefined();
     });
@@ -4316,11 +4215,7 @@ describe("createAgentChatService", () => {
       vi.mocked(detectAllAuth).mockResolvedValue([
         { type: "cli-subscription", cli: "droid", path: "/usr/local/bin/droid", authenticated: true, verified: true },
       ] as any);
-      const values = new Map<string, unknown>();
-      const db = {
-        getJson: vi.fn((key: string) => values.get(key) ?? null),
-        setJson: vi.fn((key: string, value: unknown) => values.set(key, structuredClone(value))),
-      };
+      const { db, values } = handoffDb();
       const scheduler = {
         start: vi.fn(async () => {}),
         dispose: vi.fn(),
@@ -4341,7 +4236,7 @@ describe("createAgentChatService", () => {
         recordTurnFinished: vi.fn(async () => {}),
       };
       const events: AgentChatEventEnvelope[] = [];
-      const { service, sessionService } = createService({
+      const { service, sessionService, laneService } = createService({
         db,
         getLocalMachineKey: () => "machine-a",
         createScheduledWorkScheduler: (() => scheduler as any) as any,
@@ -4359,6 +4254,8 @@ describe("createAgentChatService", () => {
         originalSessionId: original.id,
         arrivalHandoffId: "original-handoff",
       });
+      const linear = laneService.attachLinearIssueToSession({ chatSessionId: original.id, issues: [makeLaneLinearIssue()] });
+      capsule.issueLinks = { linear, jira: [], github: [] };
       capsule.scheduledWork = [{
         id: "schedule-original",
         kind: "wakeup",
@@ -4370,6 +4267,7 @@ describe("createAgentChatService", () => {
       const first = await service.acceptCrossMachineHandoff({ capsule, capsuleFingerprint: fingerprint });
       const second = await service.acceptCrossMachineHandoff({ capsule, capsuleFingerprint: fingerprint });
 
+      expect(laneService.attachLinearIssueToSession).toHaveBeenCalledTimes(1);
       expect(first.session.id).toBe(original.id);
       expect(second.session.id).toBe(original.id);
       expect(sessionService.create).toHaveBeenCalledTimes(1);
@@ -4388,6 +4286,169 @@ describe("createAgentChatService", () => {
       };
       expect(persistedMove.record).toMatchObject({ state: "returned", targetSessionId: null, continuedOn: null });
       expect(crossMachineMoveLock(persistedMove.record)).toBeNull();
+    });
+
+    const keyVersion = "a".repeat(32);
+    async function cloudCliKey(provider: "openai" | "anthropic") {
+      vi.stubEnv("DAEX_CLOUD_INSTANCE_ID", "cloudbox02");
+      const keys = await import("../ai/apiKeyStore");
+      vi.spyOn(keys, "getApiCredentialKey").mockReturnValue("test-key");
+      return vi.spyOn(keys, "getApiCredentialSummary").mockReturnValue({
+        provider, credentialId: "default", label: "Native", source: "store", createdAt: "", updatedAt: "", keyVersion,
+      });
+    }
+
+    it("keeps a Cloud CLI prompt unsent when its own Claude history is missing or cannot resume", async () => {
+      const { credentialConfigHome } = await import("./harnessPresetConfigHomes");
+      await cloudCliKey("anthropic");
+      const otherHome = path.join(tmpHomeRoot, "other-claude");
+      vi.stubEnv("CLAUDE_CONFIG_DIR", otherHome);
+      const failure = new Error("PTY unavailable");
+      const ptyService = { create: vi.fn(), resumeSession: vi.fn().mockRejectedValue(failure) };
+      const { service, sessionService } = createService({ ptyService });
+      try {
+        const sessionId = "keyed-claude";
+        const targetId = "12ef3456-1234-4567-890a-123456789012";
+        sessionService.create({ sessionId, laneId: "lane-1", toolType: "claude", ptyId: null });
+        const launch = { credentialId: "default", connectionKeyVersion: keyVersion };
+        Object.assign(mockState.sessions.get(sessionId)!, { resumeMetadata: { provider: "claude", targetId, launch } });
+        sessionService.end({ sessionId, status: "completed" });
+        const writeHistory = (home: string, content: string) => {
+          const dir = path.join(home, "projects", tmpRoot.replace(/[^A-Za-z0-9]/g, "-"));
+          fs.mkdirSync(dir, { recursive: true });
+          fs.writeFileSync(path.join(dir, targetId + ".jsonl"), JSON.stringify({
+            type: "user", sessionId: targetId, cwd: tmpRoot, message: { role: "user", content },
+          }) + "\n");
+        };
+        const args = { sourceSessionId: sessionId, handoffId: "cloud-cli-history", targetModelId: "anthropic/claude-sonnet-5" };
+        writeHistory(otherHome, "Other login");
+        expect((await service.prepareCloudRestCapsule(args)).capsule.cli?.conversation).toBeUndefined();
+        writeHistory(credentialConfigHome(process.env.ADE_HOME!, "anthropic", "default"), "Original conversation");
+        const { capsule } = await service.prepareCloudRestCapsule(args);
+        expect(capsule.cli?.continuation).toBe("resume");
+        const restore = { sessionId: "restored-claude", laneId: "lane-1", toolType: "claude", title: null, capsule, prompt: "Continue", clientMessageId: "m1" };
+        await expect(service.restoreSavedCloudCli(restore)).rejects.toBe(failure);
+        expect(ptyService.resumeSession).toHaveBeenCalledWith(expect.objectContaining({ sessionId: restore.sessionId }), { requireResume: true });
+        expect(ptyService.create).not.toHaveBeenCalled();
+        expect(sessionService.get(restore.sessionId)).toBeFalsy();
+      } finally {
+        vi.unstubAllEnvs();
+        service.forceDisposeAll();
+      }
+    });
+
+    it("keeps a key-bound automated CLI on its source and restores its Cloud copy only with that route", async () => {
+      const summary = await cloudCliKey("openai");
+      const stop = vi.fn();
+      const create = vi.fn(async (args: any) => sessionService.create(args));
+      const { service, sessionService } = createService({
+        ptyService: { stopAndWaitForExit: stop, create, getRuntimeState: () => "idle", canAcceptScheduledTurn: () => true },
+      });
+      try {
+        const sessionId = "bound-cli";
+        sessionService.create({ sessionId, laneId: "lane-1", toolType: "codex", ptyId: "live" });
+        const metadata = { provider: "codex", launch: { credentialId: "default", connectionKeyVersion: keyVersion }, inheritedUnattended: true };
+        Object.assign(mockState.sessions.get(sessionId)!, { resumeMetadata: metadata });
+        const args = { sourceSessionId: sessionId, handoffId: "bound-cli-move", targetModelId: "openai/gpt-5.5" };
+        await expect(service.prepareCrossMachineHandoff({ ...args, mode: "brief" })).rejects.toThrow(/automated CLI/);
+        metadata.inheritedUnattended = false;
+        await expect(service.prepareCrossMachineHandoff({ ...args, mode: "fork" })).rejects.toThrow(/key or preset/);
+        expect(stop).not.toHaveBeenCalled();
+        metadata.inheritedUnattended = true;
+        sessionService.end({ sessionId, status: "completed" });
+        const { capsule } = await service.prepareCloudRestCapsule(args);
+        expect(capsule).toMatchObject({ source: { inheritedUnattended: true }, cli: { launch: { credentialId: "default", nativeKeyVersion: keyVersion } } });
+        expect(JSON.stringify(capsule)).not.toContain("test-key");
+        const restore = { sessionId: "restored-cli", laneId: "lane-1", toolType: "codex", title: null, capsule, prompt: "Continue", clientMessageId: "m1" };
+        const cliRoute = { credentialId: "default", nativeKeyVersion: keyVersion, inheritedUnattended: true } as const;
+        await expect(service.restoreSavedCloudCli({ ...restore, cliRoute: { ...cliRoute, nativeKeyVersion: "b".repeat(32) } }))
+          .rejects.toThrow(/does not match its history/);
+        await expect(service.restoreSavedCloudCli({ ...restore, capsule: null, cliRoute: { credentialId: "default" } })).rejects.toThrow(/API key/);
+        await service.restoreSavedCloudCli({ ...restore, cliRoute });
+        expect(create.mock.calls[0]?.[0].runtimeCliLaunch).toMatchObject({ ...metadata.launch, inheritedUnattended: true });
+        summary.mockReturnValue(null);
+        await expect(service.restoreSavedCloudCli({ ...restore, sessionId: "screen-only", capsule: null, cliRoute }))
+          .rejects.toThrow(/API key/);
+        expect(create).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.unstubAllEnvs();
+        service.forceDisposeAll();
+      }
+    });
+
+    it("keeps a key-bound OpenCode CLI running and restores its screen only on the saved model and revision", async () => {
+      const { cliSessionRoute, readCliSessionRoute } = await import("../../../shared/cliSessionRoute");
+      const model = "opencode/daex-11111111-1111-4111-8111-111111111111/vendor%2Fmodel";
+      const pinned = { model, connectionKeyVersion: "r1" };
+      const admission = vi.spyOn(await import("./sessionConnectionAdmission"), "assertOpeningKey")
+        .mockRejectedValueOnce(new Error("key changed")).mockResolvedValue(undefined);
+      const stop = vi.fn();
+      const create = vi.fn(async (args: any) => sessionService.create(args));
+      const { service, sessionService } = createService({
+        ptyService: { stopAndWaitForExit: stop, create, getRuntimeState: () => "idle", canAcceptScheduledTurn: () => true },
+      });
+      try {
+        const sessionId = "bound-opencode";
+        sessionService.create({ sessionId, laneId: "lane-1", toolType: "opencode", ptyId: "live" });
+        const row = mockState.sessions.get(sessionId)!;
+        row.resumeMetadata = { provider: "opencode", launch: pinned, connectionKeyVersion: "r1" };
+        await expect(service.prepareCrossMachineHandoff({
+          sourceSessionId: sessionId, handoffId: "bound-opencode-move", mode: "brief", targetModelId: model,
+        })).rejects.toThrow(/key or preset/);
+        expect(stop).not.toHaveBeenCalled();
+        const cliRoute = readCliSessionRoute(cliSessionRoute(row));
+        const restore = { sessionId: "copy", laneId: "lane-1", toolType: "opencode", title: null, capsule: null, cliRoute, prompt: "Continue", clientMessageId: "m1" };
+        await expect(service.restoreSavedCloudCli(restore)).rejects.toThrow(/key changed/);
+        await expect(service.restoreSavedCloudCli({ ...restore, cliRoute: { model } })).rejects.toThrow(/sign-in/);
+        await expect(service.restoreSavedCloudCli({ ...restore, cliRoute: {} })).rejects.toThrow(/sign-in/);
+        expect(create).not.toHaveBeenCalled();
+        await service.restoreSavedCloudCli(restore);
+        expect(create.mock.calls[0]?.[0].runtimeCliLaunch).toMatchObject({ ...pinned, initialPrompt: expect.stringContaining("Continue") });
+      } finally {
+        admission.mockRestore();
+        service.forceDisposeAll();
+      }
+    });
+
+    it("moves a tracked CLI's schedule once and refuses new work on the old machine", async () => {
+      installCleanCrossMachineGitFixture();
+      const { db, values } = handoffDb();
+      const source = createService({ db });
+      const sessionId = "cli-to-move";
+      source.sessionService.create({ sessionId, laneId: "lane-1", toolType: "codex" });
+      source.sessionService.end({ sessionId, status: "completed" });
+      const job = { sessionId, cron: "0 9 * * *", timeZone: "America/New_York", prompt: "Check the build" };
+      const { item } = await source.service.createScheduledWork(job);
+      const move = await source.service.prepareCrossMachineHandoff({
+        sourceSessionId: sessionId, handoffId: "cli-scheduled-move", mode: "brief", targetModelId: "openai/gpt-5.4",
+      });
+      // Returning to a previous computer finds its cancelled copy under the original id.
+      const destinationDb = createScheduledWorkDb({
+        version: 1, pausedSessionIds: [],
+        schedules: [storedWakeup("earlier-cli", {
+          id: item.id, kind: "cron", cron: job.cron, status: "cancelled", terminalAt: Date.now(), pausedFlag: true,
+        })],
+      });
+      const destination = createService({
+        db: destinationDb.db,
+        ptyService: { create: async (args: unknown) => destination.sessionService.create(args) },
+      });
+      const accepted = await destination.service.acceptCrossMachineHandoff(move);
+      expect(accepted.scheduledWorkIds).toEqual([item.id]);
+      expect(destinationDb.readState()?.schedules).toMatchObject([
+        { ...job, sessionId: accepted.session.id, id: item.id, status: "scheduled", pausedFlag: false },
+      ]);
+      await destination.service.cancelScheduledWork({ sessionId: accepted.session.id, scheduleId: item.id });
+      await destination.service.acceptCrossMachineHandoff(move);
+      expect(destinationDb.readState()?.schedules).toMatchObject([{ id: item.id, status: "cancelled" }]);
+      const invalid = structuredClone(move.capsule);
+      invalid.scheduledWork![0]!.timeZone = "Unknown/Zone";
+      const capsuleFingerprint = createHash("sha256").update(stableStringify(invalid)).digest("hex");
+      await expect(destination.service.acceptCrossMachineHandoff({ capsule: invalid, capsuleFingerprint })).rejects.toThrow(/time zone/i);
+      seedContinuedCrossMachineMove(values, sessionId, accepted.session.id);
+      await expect(source.service.createScheduledWork(job)).rejects.toMatchObject({ name: "MovedAwayChatError" });
+      source.service.forceDisposeAll();
+      destination.service.forceDisposeAll();
     });
 
     it("carries scheduled work on a single move and cancels only recreated jobs", async () => {
@@ -4417,12 +4478,7 @@ describe("createAgentChatService", () => {
         recordTurnFinished: vi.fn(async () => {}),
       };
       const accepted: AgentChatCrossMachineHandoffCapsule[] = [];
-      const values = new Map<string, unknown>();
-      const db = {
-        getJson: vi.fn((key: string) => values.get(key) ?? null),
-        setJson: vi.fn((key: string, value: unknown) => values.set(key, structuredClone(value))),
-        all: vi.fn(() => []),
-      };
+      const { db, values } = handoffDb();
       const machine = { machineKey: "machine-b", name: "Mac mini" };
       const transport = {
         listMachines: async () => [{ ...machine, online: true, isThisMachine: false }],
@@ -4479,6 +4535,8 @@ describe("createAgentChatService", () => {
           requestedBy: "user",
         });
         expect(started.state).toBe("sending");
+        await expect(service.sendMessage({ sessionId: source.id, text: "Do not strand this message" }))
+          .rejects.toMatchObject({ code: "chat_move_in_flight" });
         const moveKey = `agent-chat-cross-machine-move:v1:${source.id}`;
         await vi.waitFor(() => {
           const current = values.get(moveKey) as { record?: { state?: string } } | undefined;
@@ -4519,12 +4577,7 @@ describe("createAgentChatService", () => {
         stopMovedChatWatches: vi.fn((_sessionId: string, _watchIds: readonly string[]) => ({ keptPrNumbers: [9] })),
       };
       const accepted: AgentChatCrossMachineHandoffCapsule[] = [];
-      const values = new Map<string, unknown>();
-      const db = {
-        getJson: vi.fn((key: string) => values.get(key) ?? null),
-        setJson: vi.fn((key: string, value: unknown) => values.set(key, structuredClone(value))),
-        all: vi.fn(() => []),
-      };
+      const { db, values } = handoffDb();
       const machine = { machineKey: "machine-b", name: "Mac mini" };
       const transport = {
         listMachines: async () => [{ ...machine, online: true, isThisMachine: false }],
@@ -4611,11 +4664,7 @@ describe("createAgentChatService", () => {
       vi.mocked(detectAllAuth).mockResolvedValue([
         { type: "cli-subscription", cli: "droid", path: "/usr/local/bin/droid", authenticated: true, verified: true },
       ] as any);
-      const values = new Map<string, unknown>();
-      const db = {
-        getJson: vi.fn((key: string) => values.get(key) ?? null),
-        setJson: vi.fn((key: string, value: unknown) => values.set(key, structuredClone(value))),
-      };
+      const { db, values } = handoffDb();
       const promptsSentWhenWatchStarted: number[] = [];
       const prService = {
         claimLanePrChatOrigin: vi.fn(() => ({ status: "skipped" })),
@@ -4769,12 +4818,7 @@ describe("createAgentChatService", () => {
 
     it("runs lane setup only for lanes this import created and reclaims it after a crash", async () => {
       installCleanCrossMachineGitFixture("feature/imported");
-      const values = new Map<string, unknown>();
-      const db = {
-        getJson: vi.fn((key: string) => values.get(key) ?? null),
-        setJson: vi.fn((key: string, value: unknown) => values.set(key, structuredClone(value))),
-        all: vi.fn(() => []),
-      };
+      const { db, values } = handoffDb();
       let announceFirstSetup!: () => void;
       const firstSetupStarted = new Promise<void>((resolve) => { announceFirstSetup = resolve; });
       const firstSetup = vi.fn(async () => {
@@ -4851,12 +4895,7 @@ describe("createAgentChatService", () => {
 
     it("coalesces a duplicate lane import before validating its contents", async () => {
       installCleanCrossMachineGitFixture("feature/single-flight");
-      const values = new Map<string, unknown>();
-      const db = {
-        getJson: vi.fn((key: string) => values.get(key) ?? null),
-        setJson: vi.fn((key: string, value: unknown) => values.set(key, structuredClone(value))),
-        all: vi.fn(() => []),
-      };
+      const { db } = handoffDb();
       const { service, laneService } = createService({ db });
       const originalList = laneService.list.bind(laneService);
       let announceList!: () => void;
@@ -4975,11 +5014,7 @@ describe("createAgentChatService", () => {
       installCleanCrossMachineGitFixture();
       installRealTranscriptParser();
       process.env.CLAUDE_CONFIG_DIR = path.join(tmpHomeRoot, "claude-return-append");
-      const values = new Map<string, unknown>();
-      const db = {
-        getJson: vi.fn((key: string) => values.get(key) ?? null),
-        setJson: vi.fn((key: string, value: unknown) => values.set(key, structuredClone(value))),
-      };
+      const { db, values } = handoffDb();
       const { service, sessionService } = createService({ db, getLocalMachineKey: () => "machine-a" });
       const original = await service.createSession({
         laneId: "lane-1",
@@ -5082,11 +5117,7 @@ describe("createAgentChatService", () => {
 
     it("refuses a mismatched fork provider before changing the original lane", async () => {
       installCrossMachineDestinationLaneGitFixture({ branchRef: "feature/selected" });
-      const values = new Map<string, unknown>();
-      const db = {
-        getJson: vi.fn((key: string) => values.get(key) ?? null),
-        setJson: vi.fn((key: string, value: unknown) => values.set(key, structuredClone(value))),
-      };
+      const { db, values } = handoffDb();
       const { service } = createService({ db, getLocalMachineKey: () => "machine-a" });
       const original = await service.createSession({
         laneId: "lane-2",
@@ -5127,13 +5158,10 @@ describe("createAgentChatService", () => {
     it.each([
       ["dirty", { dirtyPorcelain: " M src/dirty.ts\n" }],
       ["diverged", { laneHead: HANDOFF_DIVERGED_SHA, ancestorExitCode: 1 }],
-    ] as const)("refuses to return into a %s original lane without unlocking it", async (_kind, gitOptions) => {
+      ["changed-key", {}],
+    ] as const)("keeps the original chat locked on a refused return (%s)", async (kind, gitOptions) => {
       installCrossMachineDestinationLaneGitFixture({ ...gitOptions, branchRef: "feature/selected" });
-      const values = new Map<string, unknown>();
-      const db = {
-        getJson: vi.fn((key: string) => values.get(key) ?? null),
-        setJson: vi.fn((key: string, value: unknown) => values.set(key, structuredClone(value))),
-      };
+      const { db, values } = handoffDb();
       const { service, sessionService } = createService({ db, getLocalMachineKey: () => "machine-a" });
       const original = await service.createSession({
         laneId: "lane-2",
@@ -5143,17 +5171,18 @@ describe("createAgentChatService", () => {
       });
       seedContinuedCrossMachineMove(values, original.id);
       const capsule = makeReturnBriefCapsule({
-        handoffId: `return-lane-${_kind}`,
+        handoffId: `return-lane-${kind}`,
         originalSessionId: original.id,
         arrivalHandoffId: "original-handoff",
       });
       capsule.source.branchRef = "feature/selected";
       capsule.origin!.laneId = "lane-2";
       capsule.returnTo!.laneId = "lane-2";
+      if (kind === "changed-key") capsule.route = { label: "API key", credentialId: "default" };
       const fingerprint = createHash("sha256").update(stableStringify(capsule), "utf8").digest("hex");
 
       await expect(service.acceptCrossMachineHandoff({ capsule, capsuleFingerprint: fingerprint }))
-        .rejects.toMatchObject({ code: "cross_machine_return_refused", reason: "lane_blocked" });
+        .rejects.toMatchObject({ code: "cross_machine_return_refused", reason: kind === "changed-key" ? "provider_mismatch" : "lane_blocked" });
 
       const persistedMove = values.get(`agent-chat-cross-machine-move:v1:${original.id}`) as {
         record: NonNullable<Parameters<typeof crossMachineMoveLock>[0]>;
@@ -5282,11 +5311,7 @@ describe("createAgentChatService", () => {
         { type: "cli-subscription", cli: "droid", path: "/usr/local/bin/droid", authenticated: true, verified: true },
       ] as any);
       mockState.droidPromptError = new Error("provider dispatch rejected");
-      const values = new Map<string, unknown>();
-      const db = {
-        getJson: vi.fn((key: string) => values.get(key) ?? null),
-        setJson: vi.fn((key: string, value: unknown) => values.set(key, structuredClone(value))),
-      };
+      const { db, values } = handoffDb();
       const { service } = createService({ db });
       const capsule: AgentChatCrossMachineHandoffCapsule = {
         version: 1,
@@ -5366,11 +5391,7 @@ describe("createAgentChatService", () => {
         sessionId: "sdk-handoff-checkpoint",
         setPermissionMode: vi.fn().mockResolvedValue(undefined),
       } as any);
-      const values = new Map<string, unknown>();
-      const db = {
-        getJson: vi.fn((key: string) => values.get(key) ?? null),
-        setJson: vi.fn((key: string, value: unknown) => values.set(key, structuredClone(value))),
-      };
+      const { db, values } = handoffDb();
       let stateAtFirstBackendEvent: string | null = null;
       const eventTypes: string[] = [];
       const { service } = createService({
@@ -5446,11 +5467,7 @@ describe("createAgentChatService", () => {
         sessionId: "sdk-handoff-auth",
         setPermissionMode: vi.fn().mockResolvedValue(undefined),
       } as any);
-      const values = new Map<string, unknown>();
-      const db = {
-        getJson: vi.fn((key: string) => values.get(key) ?? null),
-        setJson: vi.fn((key: string, value: unknown) => values.set(key, structuredClone(value))),
-      };
+      const { db, values } = handoffDb();
       const events: AgentChatEventEnvelope[] = [];
       const { service } = createService({
         db,

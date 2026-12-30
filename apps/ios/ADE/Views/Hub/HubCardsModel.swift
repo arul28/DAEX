@@ -153,7 +153,7 @@ final class HubCardsModel: PublishesOnlyChanges {
     if let userId = AccountProjectStore.shared.activeUserId ?? AccountService.shared.identity?.userId {
       return accountScopePrefix + userId
     }
-    return sync.focusedMachineKey.map { "machine|\($0)" }
+    return sync.workspaceMachineKey.map { "machine|\($0)" }
   }
 
   /// Called as the Hub view is made, so its first frame has the cards. Not
@@ -212,6 +212,8 @@ final class HubCardsModel: PublishesOnlyChanges {
     shared.hasOpened = false
     shared.purgeCount += 1
     HubSavedCardsStore.removeAll()
+    hubResetFleetMergeCaches()
+    hubResetPresentationMemoCache()
   }
 
   private func clear() {
@@ -281,7 +283,7 @@ final class HubCardsModel: PublishesOnlyChanges {
   /// of a computer that is up must not go on saying it needs them. While that
   /// computer is not back, nothing can have changed there.
   func chatClosed() {
-    guard settle.isHolding, let key = openChat?.machineKey ?? sync?.focusedMachineKey, hasAnswered(key) else { return }
+    guard settle.isHolding, let key = openChat?.machineKey ?? sync?.workspaceMachineKey, hasAnswered(key) else { return }
     endSettle()
   }
 
@@ -335,10 +337,10 @@ final class HubCardsModel: PublishesOnlyChanges {
     // A machine whose rows do not show (off, parked, disconnected) keeps its
     // project cards but adds no chats or lanes: the counts follow what the
     // lists show.
-    let focusedListed = sync.focusedRowState != .off
-    let focusedRosters = orderedProjects(sync.projects).map { project in
+    let workspaceListed = sync.workspaceRowState != .off
+    let workspaceRosters = orderedProjects(sync.projects).map { project in
       let roster = rosterEntry(for: project, sync: sync)
-      guard !focusedListed else { return (project: project, roster: roster) }
+      guard !workspaceListed else { return (project: project, roster: roster) }
       // No roster: the card falls back to the project's saved lane count,
       // which must not show while its work is not listed.
       var unlisted = project
@@ -348,14 +350,14 @@ final class HubCardsModel: PublishesOnlyChanges {
     // The connected set, the open project's machines, and every DAEX Cloud
     // computer.
     let machines = fleet.machines.filter { $0.isWanted || $0.isCloud } + fleet.restingCloudMachines
-    let focusedKey = sync.focusedMachineKey
+    let workspaceLinkKey = sync.workspaceMachineKey
     let directory = account.machines
     let input = HubCardBuild(
-      focusedRosters: focusedRosters,
-      states: focusedRosters.map { (sync.isActiveProject($0.project), sync.isSwitchingProject($0.project)) },
-      machines: machines, focusedKey: focusedKey,
+      workspaceRosters: workspaceRosters,
+      states: workspaceRosters.map { (sync.isActiveProject($0.project), sync.isSwitchingProject($0.project)) },
+      machines: machines, workspaceLinkKey: workspaceLinkKey,
       computers: computerIndex(
-        keys: Set(machines.map(\.machineKey) + [focusedKey].compactMap { $0 }),
+        keys: Set(machines.map(\.machineKey) + [workspaceLinkKey].compactMap { $0 }),
         directory: directory, sync: sync, fleet: fleet
       ),
       governsHub: accountProjects.governsHub, live: accountProjects.liveProjects,
@@ -374,7 +376,7 @@ final class HubCardsModel: PublishesOnlyChanges {
       guard let result = await worker.value, started == generation else { return }
       build = nil
       guard userId == account.identity?.userId, revision == accountProjects.revision,
-            focusedKey == sync.focusedMachineKey, input.hidden == HubPhoneHiddenList.shared.keys else {
+            workspaceLinkKey == sync.workspaceMachineKey, input.hidden == HubPhoneHiddenList.shared.keys else {
         rebuild(animation: animation)
         return
       }
@@ -456,10 +458,31 @@ final class HubCardsModel: PublishesOnlyChanges {
   }
 
   private static func filterCounts(_ presentations: [HubProjectPresentation]) -> [HubRosterFilter: Int] {
-    Dictionary(uniqueKeysWithValues: HubRosterFilter.allCases.map { filter in
+    var needsYou = 0
+    var working = 0
+    var waiting = 0
+    var done = 0
+    for presentation in presentations {
       // A project's second folders are folded into its tile; their chats count.
-      (filter, hubRosterFilterCount(presentations, filter: filter))
-    })
+      done += presentation.olderChatCount
+      for lane in presentation.lanes {
+        for row in lane.rows {
+          switch row.boardState.column {
+          case .needsYou: needsYou += 1
+          case .working: working += 1
+          case .waiting: waiting += 1
+          case .done: done += 1
+          }
+        }
+      }
+    }
+    return [
+      .all: needsYou + working + waiting + done,
+      .needsYou: needsYou,
+      .working: working,
+      .waiting: waiting,
+      .done: done,
+    ]
   }
 
   /// The second folders whose project has a tile on the list; a hidden
@@ -526,18 +549,18 @@ final class HubCardsModel: PublishesOnlyChanges {
       let machine = HiddenMachineStore.identity(fromFleetKey: key).flatMap {
         byDevice[$0.folding(options: .caseInsensitive, locale: nil)]
       }
-      let isFocused = key == sync.focusedMachineKey
+      let usesProjectLink = key == sync.workspaceMachineKey
       let name = machine?.displayName
-        ?? (isFocused ? sync.focusedMachineDisplayName : fleet.machine(for: key)?.name)
+        ?? (usesProjectLink ? sync.workspaceMachineDisplayName : fleet.machine(for: key)?.name)
         ?? "Another computer"
       index[key] = HubBuildComputer(
         accountKey: machine?.machineKey,
         name: name,
         // Drawn (a folder's line and dim), so as the screens present it.
-        reachable: isFocused ? sync.presentedLink.showsLive : fleet.machine(for: key)?.state == .live,
+        reachable: usesProjectLink ? sync.presentedLink.showsLive : fleet.machine(for: key)?.state == .live,
         online: machine?.online == true,
         isCloud: sync.isCloudFleetKey(key),
-        isListed: isFocused || (fleet.machine(for: key)?.rowState ?? .off) != .off
+        isListed: usesProjectLink || (fleet.machine(for: key)?.rowState ?? .off) != .off
       )
     }
     return index
@@ -548,7 +571,7 @@ final class HubCardsModel: PublishesOnlyChanges {
   /// Whether a computer this Hub waits for has answered or failed.
   private func hasAnswered(_ key: String) -> Bool {
     guard let sync, let fleet else { return true }
-    if key == sync.focusedMachineKey {
+    if key == sync.workspaceMachineKey {
       switch sync.presentedLink {
       case .live:
         // A host from before the roster never answers with one.
@@ -557,8 +580,8 @@ final class HubCardsModel: PublishesOnlyChanges {
         return false
       case .offline:
         // At a launch the first dial reads the same until it ended.
-        return !settlesLaunch || !sync.focusedMachineListsWork || !sync.canReconnectToSavedHost
-          || sync.primaryDisconnectedByUser || sync.connectionState == .error || sync.lastError != nil
+        return !settlesLaunch || !sync.workspaceMachineListsWork || !sync.canReconnectToSavedHost
+          || sync.workspaceDisconnectedByUser || sync.connectionState == .error || sync.lastError != nil
       }
     }
     guard let machine = fleet.machine(for: key) else {
@@ -575,7 +598,7 @@ final class HubCardsModel: PublishesOnlyChanges {
   private var liveComputers: Set<String> {
     guard let sync, let fleet else { return [] }
     var keys = Set(fleet.machines.filter { $0.listsWork && $0.state == .live }.map(\.machineKey))
-    if sync.presentedLink.showsLive, let key = sync.focusedMachineKey { keys.insert(key) }
+    if sync.presentedLink.showsLive, let key = sync.workspaceMachineKey { keys.insert(key) }
     return keys
   }
 
@@ -725,26 +748,26 @@ final class HubCardsModel: PublishesOnlyChanges {
     let shownIds = Set(shown.map(\.project.id))
     var hiddenChats = Set<String>()
     var hiddenProjects = Set<String>()
-    func visit(_ id: String, roster: RemoteRosterProject?, isFocused: Bool) {
+    func visit(_ id: String, roster: RemoteRosterProject?, usesProjectLink: Bool) {
       let chats = roster?.chats ?? []
       for chat in chats where !listed.contains(chat.id) { hiddenChats.insert(chat.id) }
       // A shown card is never hidden, also when each of its chats is
       // archived: a new chat in it belongs in Activity.
       guard !shownIds.contains(id), !chats.contains(where: { listed.contains($0.id) }) else { return }
-      if isFocused {
-        hiddenProjects.insert(SyncService.activityProjectKey(machineKey: input.focusedKey, projectId: id))
+      if usesProjectLink {
+        hiddenProjects.insert(SyncService.activityProjectKey(machineKey: input.workspaceLinkKey, projectId: id))
       }
       for location in result.merge.projectLocations[id] ?? [] {
         hiddenProjects.insert(SyncService.activityProjectKey(machineKey: location.machineKey, projectId: location.project.id))
       }
     }
-    for entry in input.focusedRosters {
-      visit(entry.project.id, roster: result.merge.mergedRosters[entry.project.id] ?? entry.roster, isFocused: true)
+    for entry in input.workspaceRosters {
+      visit(entry.project.id, roster: result.merge.mergedRosters[entry.project.id] ?? entry.roster, usesProjectLink: true)
     }
     // A folder of a computer that is off is back in Activity with that computer,
     // also while the Hub is not on screen to say so.
     for extra in result.merge.extraProjects where !result.awayCardIds.contains(extra.summary.id) {
-      visit(extra.summary.id, roster: extra.roster, isFocused: false)
+      visit(extra.summary.id, roster: extra.roster, usesProjectLink: false)
     }
     sync.setActivityHidden(chatIds: hiddenChats, projectKeys: hiddenProjects)
   }
@@ -800,7 +823,7 @@ final class HubCardsModel: PublishesOnlyChanges {
       filterCounts: raw(filterCounts),
       agentCounts: raw(agentCounts),
       layoutKey: layoutKey,
-      focusedKey: sync?.focusedMachineKey,
+      workspaceLinkKey: sync?.workspaceMachineKey,
       computers: settle.waitingFor.sorted(),
       place: HubSavedCards.Place(
         rosterFilter: rosterFilter.rawValue,
@@ -828,14 +851,14 @@ final class HubCardsModel: PublishesOnlyChanges {
       ? Dictionary(accountProjects.liveProjects.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
       : [:]
     let onlyOnAccount = Set(saved.accountOnlyIds)
-    let focusedIcons = Dictionary(
+    let workspaceIcons = Dictionary(
       sync.projects.compactMap { project in project.iconDataUrl.map { (project.id, $0) } },
       uniquingKeysWith: { first, _ in first }
     )
     func drawn(_ card: HubSavedCards.Card) -> HubProjectPresentation? {
       let id = card.project.id
       let accountId = saved.accountIds[id] ?? (onlyOnAccount.contains(id) ? id : nil)
-      let icon = card.project.iconDataUrl ?? focusedIcons[id]
+      let icon = card.project.iconDataUrl ?? workspaceIcons[id]
       guard let accountId else { return card.presentation(name: nil, icon: icon) }
       // The account list on disk can be newer: a removed project is gone.
       guard let project = live[accountId] else {
@@ -880,9 +903,9 @@ final class HubCardsModel: PublishesOnlyChanges {
     agentFilter = place.agentFilter.flatMap(HubRosterFilter.init(rawValue:))
     search = place.search
     scroll.note(y: place.y, width: place.width, length: place.length)
-    // A chat of the focused computer is only that computer's.
+    // A chat of the workspace owner is only that computer's.
     guard let chat = place.openChat, route == .chat(id: chat.chat.id, machineKey: chat.machineKey),
-          chat.machineKey != nil || saved.focusedKey == sync.focusedMachineKey
+          chat.machineKey != nil || saved.workspaceLinkKey == sync.workspaceMachineKey
     else { return }
     chatToReopen = HubChatTarget(
       project: chat.project, lane: chat.lane, chat: chat.chat, machineKey: chat.machineKey, isRestored: true

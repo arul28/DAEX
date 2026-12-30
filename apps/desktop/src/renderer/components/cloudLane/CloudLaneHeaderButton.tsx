@@ -1,3 +1,4 @@
+import { isTrackedAgentCliToolType } from "../../../shared/types";
 import { useEffect, useRef, useState } from "react";
 import { idleCleanupWhen, type CloudIdleCleanupEntry } from "../../../shared/adeCloud";
 import { cloudComputerRestartOf } from "../../../shared/cloudComputerChange";
@@ -11,11 +12,12 @@ import { navigateToAppTarget } from "../../lib/openExternal";
 import { showToast } from "../app/toast/toastStore";
 import { confirmDialog } from "../ui/dialog/confirm";
 import {
+  adeCloudLaneComputerForMachine,
   cloudLaneIndexFresh,
   forgetCloudLaneComputer,
   useAdeCloudLaneComputers,
   useCloudLaneComputer,
-  useCloudRunnersForChat,
+  useCloudRunnersForSession,
   type AdeCloudComputerFacts,
   type AdeCloudLaneComputer,
   type AdeCloudRunnerComputer,
@@ -64,7 +66,7 @@ type ScoutCloudComputer = AdeCloudComputerFacts & { instanceId: string; machineK
 const ownerWord = (runningKind: CloudSleepRunning) => (runningKind === "session" ? "session" : "chat");
 
 type OwnCloudPillSubject =
-  | { kind: "lane"; computer: AdeCloudLaneComputer; displayName: string }
+  | { kind: "lane"; trackedCli?: boolean; computer: AdeCloudLaneComputer; displayName: string; pulseWhenWaking?: boolean }
   | { kind: "scout"; computer: ScoutCloudComputer; displayName: string; live: boolean; waking: boolean };
 
 type CloudPillSubject =
@@ -81,15 +83,20 @@ function subjectComputer(subject: CloudPillSubject): Pick<
 function CloudPillCluster({
   own,
   runnerChatId,
+  runnerLaneId,
   turnRunning,
   runningKind,
+  trackedCli = false,
 }: {
   own: OwnCloudPillSubject | null;
   runnerChatId: string | null;
+  /** The session's real lane id (never a personal chat's internal workspace lane). */
+  runnerLaneId: string | null;
   turnRunning: boolean;
   runningKind: CloudSleepRunning;
+  trackedCli?: boolean;
 }) {
-  const allRunners = useCloudRunnersForChat(runnerChatId);
+  const allRunners = useCloudRunnersForSession(runnerChatId, runnerLaneId);
   const runners = own
     ? allRunners.filter((runner) => runner.instanceId !== own.computer.instanceId)
     : allRunners;
@@ -98,6 +105,7 @@ function CloudPillCluster({
     ? (own.computer.os === "mac" ? "mac" : "linux")
     : null;
   const multi = (own ? 1 : 0) + runners.length >= 2;
+  const requestingTrackedCli = trackedCli || (own?.kind === "lane" && own.trackedCli === true);
   // One element for one pill or more: a pill's open card and dialogs stay when another computer comes or goes.
   return (
     <span className="adecm-pill-group">
@@ -108,6 +116,8 @@ function CloudPillCluster({
           turnRunning={turnRunning}
           runningKind={runningKind}
           multi={multi}
+          requestingChatId={runnerChatId}
+          trackedCli={requestingTrackedCli}
         />
       ) : null}
       {runners.map((runner) => (
@@ -117,10 +127,25 @@ function CloudPillCluster({
           turnRunning={turnRunning}
           runningKind={runningKind}
           multi={multi}
+          requestingChatId={runnerChatId}
+          trackedCli={requestingTrackedCli}
         />
       ))}
     </span>
   );
+}
+
+/**
+ * The DAEX Cloud computer a chat or CLI session runs on: its lane's, else the
+ * one its own binding names. A chat an agent started can sit in a lane the
+ * account's list doesn't name (a computer lists one lane), and it runs there
+ * all the same. A chat with no lane has no pill of its own.
+ */
+function useSessionCloudComputer(laneId: string | null, binding: OpenProjectBinding | null): AdeCloudLaneComputer | null {
+  const laneComputer = useCloudLaneComputer(laneId);
+  const { computers } = useAdeCloudLaneComputers();
+  if (laneComputer || !laneId || binding?.kind !== "remote") return laneComputer;
+  return adeCloudLaneComputerForMachine({ hostname: binding.hostname, targetId: binding.targetId }, computers);
 }
 
 /**
@@ -132,20 +157,31 @@ function CloudPillCluster({
 export function CloudLaneHeaderButton({
   laneId,
   runnerChatId = null,
+  runnerLaneId,
   turnRunning,
   runningKind = "chats",
+  pulseWhenWaking,
+  trackedCli = false,
 }: {
   laneId: string | null;
   /** Optional chat session id: renders one pill per live borrowed DAEX Cloud runner alongside any cloud lane computer. */
   runnerChatId?: string | null;
+  /** The session's real lane id for lane-owned runners; defaults to `laneId`, and must be null for personal chats. */
+  runnerLaneId?: string | null;
   turnRunning: boolean;
   runningKind?: CloudSleepRunning;
+  pulseWhenWaking?: boolean;
+  trackedCli?: boolean;
 }) {
-  const laneComputer = useCloudLaneComputer(laneId);
+  const scope = useChatRuntimeScope();
+  // Only an open chat's or session's own computer: a draft (no chat id) runs where its picker says.
+  const laneComputer = useSessionCloudComputer(laneId, runnerChatId && !scope.computerGone ? scope.binding : null);
   const own: OwnCloudPillSubject | null = laneComputer
     ? {
         kind: "lane",
         computer: laneComputer,
+        pulseWhenWaking,
+        trackedCli,
         displayName: laneComputer.laneName ? laneDisplayName({ name: laneComputer.laneName }) : "this lane",
       }
     : null;
@@ -153,8 +189,10 @@ export function CloudLaneHeaderButton({
     <CloudPillCluster
       own={own}
       runnerChatId={runnerChatId}
+      runnerLaneId={runnerLaneId === undefined ? laneId : runnerLaneId}
       turnRunning={turnRunning}
       runningKind={runningKind}
+      trackedCli={trackedCli}
     />
   );
 }
@@ -163,7 +201,7 @@ export function CloudLaneHeaderButton({
  * The same pill and card for a scout that lives on its own DAEX Cloud
  * computer, plus any borrowed DAEX Cloud computer its chat started.
  */
-export function ScoutCloudHeaderButton({ name, instanceId, machineKey, live, waking = false, turnRunning, runnerChatId = null }: {
+export function ScoutCloudHeaderButton({ name, instanceId, machineKey, live, waking = false, turnRunning, runnerChatId = null, runnerLaneId = null }: {
   name: string;
   instanceId: string | null;
   machineKey: string | null;
@@ -174,6 +212,8 @@ export function ScoutCloudHeaderButton({ name, instanceId, machineKey, live, wak
   turnRunning: boolean;
   /** Optional scout chat session id so any borrowed computer shows beside the scout's own. */
   runnerChatId?: string | null;
+  /** A scout chat has no real project lane: null keeps it out of lane-owned runners. */
+  runnerLaneId?: string | null;
 }) {
   const { cloudComputers } = useAdeCloudLaneComputers();
   const listed = cloudComputers.find((entry) => (
@@ -199,6 +239,7 @@ export function ScoutCloudHeaderButton({ name, instanceId, machineKey, live, wak
       <CloudPillCluster
         own={own}
         runnerChatId={runnerChatId}
+        runnerLaneId={runnerLaneId}
         turnRunning={turnRunning}
         runningKind="chats"
       />
@@ -212,12 +253,17 @@ function CloudComputerHeaderPill({
   turnRunning,
   runningKind,
   multi,
+  requestingChatId,
+  trackedCli,
 }: {
   subject: CloudPillSubject;
   turnRunning: boolean;
   runningKind: CloudSleepRunning;
   /** True when two or more cloud pills sit side by side in the header. */
   multi: boolean;
+  /** The chat whose header opened this pill; a lane-owned runner still acts on that chat. */
+  requestingChatId: string | null;
+  trackedCli: boolean;
 }) {
   const computer = subjectComputer(subject);
   const isRunner = subject.kind === "runner";
@@ -233,10 +279,8 @@ function CloudComputerHeaderPill({
   const [deletingRunner, setDeletingRunner] = useState(false);
   // A stop or start asked for here (or in the lane's panel) shows from the click.
   const pendingPower = useCloudLanePendingPower(computer.instanceId);
-  const laneJobs = useCloudLaneJobs(!isRunner);
-  const activeJob = !isRunner
-    ? cloudLaneJobFor(laneJobs, { instanceId: computer.instanceId, laneId: subject.kind === "lane" ? subject.computer.laneId : null })
-    : null;
+  const laneJobs = useCloudLaneJobs(true);
+  const activeJob = cloudLaneJobFor(laneJobs, { instanceId: computer.instanceId, laneId: subject.kind === "lane" ? subject.computer.laneId : null });
   const jobTransitioning = activeJob != null
     && (cloudLaneJobIsLive(activeJob) || (activeJob.phase === "online" && activeJob.requestResumePending === true));
   const jobToLabel = activeJob ? cloudSizeLabel(account, cloudLaneJobSizes(activeJob).to) : null;
@@ -296,7 +340,7 @@ function CloudComputerHeaderPill({
     }
     const hold = holdCloudLanePendingPower(computer.instanceId, "waking");
     if (!hold) return;
-    await noteCloudPersonStart(computer.instanceId);
+    await noteCloudPersonStart(computer.instanceId, requestingChatId ?? scope.sessionId);
     if (scout && computer.machineKey) {
       // The account connect wakes it and connects this window, as a cloud chat's own Wake does.
       clearCloudMachineWakeFailure(computer.machineKey);
@@ -328,6 +372,7 @@ function CloudComputerHeaderPill({
         os={os === "mac" ? "Mac" : "Linux"}
         borrowed={isRunner && multi}
         multi={multi}
+        pulseWhenWaking={subject.kind === "lane" && subject.pulseWhenWaking}
         stateWord={stateWord}
         power={power}
         alert={alert}
@@ -347,6 +392,8 @@ function CloudComputerHeaderPill({
           idle={idle}
           turnRunning={turnRunning}
           runningKind={runningKind}
+          requestingChatId={requestingChatId}
+          trackedCli={trackedCli}
           deletingRunner={deletingRunner}
           onDeletingRunnerChange={setDeletingRunner}
           onWake={() => void wakeNow()}
@@ -371,17 +418,17 @@ function CloudLaneAwakeWatch({ awake, online }: { awake: boolean; online: boolea
   return null;
 }
 
-export function SessionCloudLaneButton({ session, runtimePin }: { session: Pick<TerminalSessionSummary, "id" | "laneId" | "status">; runtimePin: OpenProjectBinding | null }) {
+export function SessionCloudLaneButton({ session, runtimePin, pulseWhenWaking }: { pulseWhenWaking?: boolean; session: Pick<TerminalSessionSummary, "id" | "laneId" | "status" | "toolType"> & Partial<Pick<TerminalSessionSummary, "tracked">>; runtimePin: OpenProjectBinding | null }) {
   const laneId = session.laneId ?? null;
-  const computer = useCloudLaneComputer(laneId);
-  const borrowed = useCloudRunnersForChat(session.id);
   const boundBinding = useAppStore((state) => state.projectBinding);
+  const computer = useSessionCloudComputer(laneId, runtimePin ?? boundBinding);
+  const borrowed = useCloudRunnersForSession(session.id, laneId);
   if (!computer && !borrowed.length) return null;
   return (
     <ChatRuntimeScopeProvider pin={runtimePin} binding={runtimePin ?? boundBinding} laneId={laneId} sessionId={null}>
       <ChatMachineWakeProvider>
         {computer ? <SessionWakeFailureToast name={computer.laneName ? laneDisplayName({ name: computer.laneName }) : "this lane"} /> : null}
-        <CloudLaneHeaderButton laneId={laneId} runnerChatId={session.id} turnRunning={session.status === "running"} runningKind="session" />
+        <CloudLaneHeaderButton pulseWhenWaking={pulseWhenWaking} laneId={laneId} runnerChatId={session.id} runnerLaneId={laneId} turnRunning={session.status === "running"} runningKind="session" trackedCli={session.tracked && isTrackedAgentCliToolType(session.toolType)} />
       </ChatMachineWakeProvider>
     </ChatRuntimeScopeProvider>
   );
@@ -412,6 +459,8 @@ function CloudLaneStatusMenu({
   idle,
   turnRunning,
   runningKind,
+  requestingChatId,
+  trackedCli,
   deletingRunner,
   onDeletingRunnerChange,
   onWake,
@@ -427,6 +476,8 @@ function CloudLaneStatusMenu({
   idle: CloudIdleCleanupEntry | null;
   turnRunning: boolean;
   runningKind: CloudSleepRunning;
+  requestingChatId: string | null;
+  trackedCli: boolean;
   deletingRunner: boolean;
   onDeletingRunnerChange: (deleting: boolean) => void;
   onWake: () => void;
@@ -449,6 +500,7 @@ function CloudLaneStatusMenu({
   const jobs = useCloudLaneJobs();
   // Only match real lane jobs by laneId; runner computers match only by instanceId.
   const job = cloudLaneJobFor(jobs, { instanceId: computer.instanceId, laneId });
+  const changing = job != null && cloudLaneJobIsLive(job);
   const setup = useLaneSetupStatusLine(laneId);
   const mac = computer.os === "mac" || box?.os === "mac";
   const macPhase = box?.os === "mac" ? cloudMacPhaseOf(box.mac, box.status) : computer.macPhase ?? null;
@@ -464,7 +516,7 @@ function CloudLaneStatusMenu({
     job,
     setup,
     timeText: priceTimeText,
-    inChat: runningKind === "chats",
+    inChat: runningKind === "chats" || (trackedCli && runningKind === "session"),
     cloudChatRunner,
   });
   const runnerWhyLine = isRunner
@@ -475,7 +527,7 @@ function CloudLaneStatusMenu({
   const life = cloudLaneChangesAvailable();
   const held = heldIdleEntry(idle);
   const allows = (action: CloudComputerAction) => cloudMachineAllows(box ?? computer, action);
-  const startable = !deletingRunner && !signedOut && (mac
+  const startable = !deletingRunner && !changing && !signedOut && (mac
     ? (power === "asleep" || (macPhase === "start_failed" && power === "trouble")) && !box?.unavailable && !computer.unavailable
     : power === "asleep");
   const restart = cloudComputerRestartOf(box) ?? computer.restart ?? null;
@@ -511,11 +563,15 @@ function CloudLaneStatusMenu({
     onDeletingRunnerChange(true);
     const hold = holdCloudLanePendingPower(computer.instanceId, "stopping");
     try {
-      const result = await callCloudMachineAction({
-        instanceId: computer.instanceId,
-        action: "delete",
-        machineKey: box?.machineKey ?? computer.machineKey,
-      });
+      const ask = { instanceId: computer.instanceId, action: "delete" as const, machineKey: box?.machineKey ?? computer.machineKey };
+      let result = await callCloudMachineAction(ask);
+      if (result && !result.ok && result.notSaved && await confirmDialog({
+        title: `${BRAND.NAME} couldn't save a copy of ${targetPhrase}`,
+        message: `${result.message} If you delete it now, work that isn't on GitHub is gone.`,
+        confirmLabel: "Delete without a copy",
+        destructive: true,
+        size: "sm",
+      })) result = await callCloudMachineAction({ ...ask, withoutCopy: true });
       if (result?.ok) {
         hold?.answered();
         forgetCloudLaneComputer(computer.instanceId, box?.machineKey ?? computer.machineKey);
@@ -542,10 +598,12 @@ function CloudLaneStatusMenu({
 
   const viewMacScreenNow = () => {
     if (subject.kind === "runner") {
-      // Pin this chat's screen tool to the borrowed Mac runner first so WorkDesktopTool
-      // opens that Mac runner's display instead of the local machine's screen.
+      // Pin the requesting chat's screen tool to the borrowed Mac runner first so
+      // WorkDesktopTool opens that Mac runner's display, even when a lane owns the runner.
+      const requestingSessionId = requestingChatId ?? subject.runner.chatId;
+      if (!requestingSessionId) return;
       void setChatDeviceSource({
-        sessionId: subject.runner.chatId,
+        sessionId: requestingSessionId,
         pin: scope.pin,
         kind: "screen",
         machine: { kind: "cloud", os: "mac" },
@@ -559,13 +617,13 @@ function CloudLaneStatusMenu({
 
   const actions: CloudMachineCardActions = {
     onWake: startable ? run(onWake) : undefined,
-    onSignIn: signedOut && !deletingRunner && power !== "waking" && power !== "stopping"
+    onSignIn: signedOut && !deletingRunner && !changing && power !== "waking" && power !== "stopping"
       ? run(() => void signInCloudComputerAgain(computer.instanceId, targetPhrase))
       : undefined,
-    onSleep: !deletingRunner && power === "awake" && !model.changing ? run(sleepNow) : undefined,
-    onResize: !deletingRunner && (life || cloudLaneMovesAvailable()) && !model.changing && allows("resize") ? run(onSize) : undefined,
-    onGrowDisk: !deletingRunner && cloudLaneGrowDiskOffered({ machine: box, mac, ready: power !== "trouble" && box?.state !== "deleting", changing: model.changing }) ? run(onGrowDisk) : undefined,
-    onKeep: idle && window.ade.cloud?.keepIdleComputer
+    onSleep: !deletingRunner && !changing && power === "awake" ? run(sleepNow) : undefined,
+    onResize: !deletingRunner && (life || cloudLaneMovesAvailable()) && !changing && allows("resize") ? run(onSize) : undefined,
+    onGrowDisk: !deletingRunner && cloudLaneGrowDiskOffered({ machine: box, mac, ready: power !== "trouble" && box?.state !== "deleting", changing }) ? run(onGrowDisk) : undefined,
+    onKeep: idle && !changing && window.ade.cloud?.keepIdleComputer
       ? run(() => void keepCloudComputer(
         computer.instanceId,
         targetPhrase,
@@ -576,15 +634,15 @@ function CloudLaneStatusMenu({
             : `Send ${subject.displayName} a message to keep it.`,
       ))
       : undefined,
-    onDeleteAnyway: held && canDeleteIdleComputerAnyway() ? run(() => void deleteIdleComputerAnyway(held)) : undefined,
-    onDeleteLane: deletingRunner
+    onDeleteAnyway: held && !changing && canDeleteIdleComputerAnyway() ? run(() => void deleteIdleComputerAnyway(held)) : undefined,
+    onDeleteLane: deletingRunner || changing
       ? undefined
       : isRunner
         ? run(() => void deleteRunnerNow())
         // A scout's computer goes with the scout, in its settings.
         : (life && subject.kind === "lane" ? run(() => void deleteCloudLaneWithCheck({ instanceId: computer.instanceId, laneName: subject.displayName, askFirst: true })) : undefined),
     deleteLabel: isRunner ? deleteBorrowedLabel : undefined,
-    onFree: subject.kind === "lane" && life && macPhase !== "drive_lost"
+    onFree: subject.kind === "lane" && !changing && life && macPhase !== "drive_lost"
       ? run(() => void freeCloudLaneWithConfirm({
         instanceId: computer.instanceId,
         laneName: subject.displayName,
@@ -595,13 +653,13 @@ function CloudLaneStatusMenu({
     onCloudPage: run(cloudPage),
     // Its price has no ads: they cover the chat's own computer.
     onManageAds: cloudChatRunner ? undefined : run(() => navigateToAppTarget({ kind: "settings", tab: "ade-cloud", anchor: "cloud-ads" })),
-    onViewScreen: mac && viewerReachable && (!isRunner || computer.state === "running") ? run(viewMacScreenNow) : undefined,
+    onViewScreen: mac && viewerReachable && !changing && (!isRunner || computer.state === "running") ? run(viewMacScreenNow) : undefined,
     onShowJob: job && model.job
       ? run(() => {
         if (!openCloudLaneJobBar(job.jobId)) cloudPage();
       })
       : undefined,
-    onClearCaches: !isRunner && !mac && box?.lane && clearable > 0 && isAdeAvailable(window.ade.cloud?.clearCaches)
+    onClearCaches: !isRunner && !mac && !changing && box?.lane && clearable > 0 && isAdeAvailable(window.ade.cloud?.clearCaches)
       ? run(() => void clearLaneComputerCaches({ instanceId: computer.instanceId, box, name: subject.displayName, asleep: power !== "awake" }))
       : undefined,
     onRetryStatus: read.retry,
@@ -695,7 +753,8 @@ export function keepLaneComputer(instanceId: string, name: string): Promise<void
   return keepCloudComputer(instanceId, `${name}'s computer`, "Send a message in the lane to keep it.");
 }
 
-async function sleepRunnerComputer(instanceId: string, targetPhrase: string, running: number, what: CloudSleepRunning = "chats", mac = false): Promise<void> {
+/** `running`: how many of its chats run now, or null when the window can't tell; it then asks too. */
+export async function sleepRunnerComputer(instanceId: string, targetPhrase: string, running: number | null, what: CloudSleepRunning = "chats", mac = false): Promise<void> {
   if (cloudLanePendingPower(instanceId)) return;
   if (!(await confirmCloudSleep(targetPhrase, running, what, mac))) return;
   const hold = holdCloudLanePendingPower(instanceId, "stopping");
@@ -715,7 +774,7 @@ async function sleepRunnerComputer(instanceId: string, targetPhrase: string, run
   refreshCloudMachines();
 }
 
-export async function sleepLaneComputer(instanceId: string, name: string, running: number, what: CloudSleepRunning = "chats", mac = false): Promise<void> {
+export async function sleepLaneComputer(instanceId: string, name: string, running: number | null, what: CloudSleepRunning = "chats", mac = false): Promise<void> {
   if (cloudLanePendingPower(instanceId)) return;
   if (!(await confirmCloudSleep(mac ? `${name}'s Mac` : `${name}'s computer`, running, what, mac))) return;
   const hold = holdCloudLanePendingPower(instanceId, "stopping");

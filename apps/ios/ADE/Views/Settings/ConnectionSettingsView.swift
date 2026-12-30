@@ -131,6 +131,11 @@ struct ConnectionSettingsView: View {
     }
     .machineViewerHost()
     .adeToast($machineController.toast)
+    .onChange(of: syncService.settingsLinkNotice, initial: true) { _, notice in
+      guard let notice else { return }
+      machineController.toast = notice
+      syncService.settingsLinkNotice = nil
+    }
     // Settings is a sheet over the app root, which hides the root's toast: a
     // sign-up from Settings › Account says what happened to its invite here.
     // Held while the sign-in sheet covers this page, so it is seen.
@@ -246,6 +251,7 @@ struct ConnectionSettingsView: View {
             ADESettingsSidebarLink(title: route.title, symbol: route.symbol, tint: route.tint, value: rowValue(route)) {
               page(route)
             }
+            .settingsCopyLinkMenu(route) { machineController.toast = $0 }
           }
         }
       }
@@ -282,6 +288,7 @@ struct ConnectionSettingsView: View {
                 SettingsRootRowLink(title: route.title, symbol: route.symbol, tint: route.tint, value: rowValue(route)) {
                   page(route)
                 }
+                .settingsCopyLinkMenu(route) { machineController.toast = $0 }
               }
             }
           }
@@ -372,18 +379,30 @@ struct ConnectionSettingsView: View {
     case .chat: SettingsChatPage(syncService: syncService)
     case .voice: SettingsVoicePage()
     case .providers: SettingsProvidersPage(syncService: syncService)
-    case .integrations: SettingsIntegrationsPage(syncService: syncService)
+    case .integrations:
+      SettingsIntegrationsPage(syncService: syncService)
+        .id(account.currentPairingAuthorization?.generation)
     case .passwords:
       // A stale link from before a sign-out still lands on the page, which
       // says it needs an account rather than showing an empty vault.
       PasswordsListPage()
     case .adeCloud:
-      // A stale link from before access changed still lands on nothing.
       if syncService.cloudSettingsOffered {
         CloudSettingsPage(syncService: syncService)
+      } else {
+        // A link, or a page left open while access changed.
+        ADESettingsPage(route: .adeCloud) {
+          ADESettingsNotice(
+            message: account.isSignedIn
+              ? "\(Brand.cloudName) is not available for this account."
+              : "Sign in to \(Brand.name) to use \(Brand.cloudName).",
+            tone: .neutral
+          )
+        }
       }
     case .projects:
-      SettingsProjectsPage()
+      SettingsProjectsPage(syncService: syncService)
+        .id(account.currentPairingAuthorization?.generation)
     case .notifications:
       ADESettingsPage(route: .notifications) {
         SettingsPushDeliverySection(
@@ -500,6 +519,7 @@ struct ConnectionSettingsView: View {
           ) {
             accountPage
           }
+          .settingsCopyLinkMenu(.account) { machineController.toast = $0 }
         }
       case .loading:
         HStack(spacing: 12) {
@@ -888,7 +908,7 @@ struct SettingsConnectionSnapshot: Equatable {
   var hostCompatibilityMissingActions: [String] = []
   var hostStallNotice: SyncHostStallNotice?
   var hostStorageWaitNotice: SyncHostStorageWaitNotice?
-  /// The focused machine is off the link because it is installing an update
+  /// The workspace owner is off the link because it is installing an update
   /// ("Updating Studio…" and its detail). Nil while connected or in any doubt.
   var updatingTitle: String?
   var updatingDetail: String?
@@ -1028,7 +1048,7 @@ private final class SettingsConnectionPresentationModel: ObservableObject {
       }
       return machines.first(where: { $0.displayName == subject.name })?.machineKey
     }
-    // The focused machine went quiet to install an update: say so instead of
+    // The workspace owner went quiet to install an update: say so instead of
     // "Can't reach this computer".
     let updating: SyncMachineUpdatingVerdict? = health.transport.isConnected ? nil : {
       let identity = activeProfile?.hostIdentity?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1036,12 +1056,12 @@ private final class SettingsConnectionPresentationModel: ObservableObject {
         AccountService.shared.machines.first { $0.deviceId?.caseInsensitiveCompare(identity) == .orderedSame }
       }
       return syncMachineUpdatingVerdict(
-        machineKey: syncService.focusedMachineKey,
+        machineKey: syncService.workspaceMachineKey,
         account: account,
         connected: false,
-        currentVersion: syncService.focusedMachineKey.flatMap { syncService.hostAppVersionByMachineKey[$0] },
-        facts: syncService.focusedMachineKey.flatMap { syncService.hostUpdateFactsByMachineKey[$0] },
-        manuallyDisconnected: syncService.primaryDisconnectedByUser,
+        currentVersion: syncService.workspaceMachineKey.flatMap { syncService.hostAppVersionByMachineKey[$0] },
+        facts: syncService.workspaceMachineKey.flatMap { syncService.hostUpdateFactsByMachineKey[$0] },
+        manuallyDisconnected: syncService.workspaceDisconnectedByUser,
         syncService: syncService,
         fleet: nil
       )
@@ -1215,11 +1235,16 @@ func settingsMachineRowErrorsRetiring<Failure>(
 // MARK: - Settings › Projects
 
 /// The account's projects, one list whatever computer holds them.
-/// Tapping a project opens `ProjectLocationScreen` to inspect folders, clone
-/// onto another machine, or change the main checkout used for new lanes.
+/// Tapping a project opens `SettingsProjectDetailPage` to manage which DAEX MCP
+/// accounts apply to the project and open `ProjectLocationScreen` for folders and copies.
 private struct SettingsProjectsPage: View {
+  let syncService: SyncService
   @ObservedObject private var store = AccountProjectStore.shared
   @ObservedObject private var account = AccountService.shared
+  /// The project a link named (`?project=ap_…`), opened over the list.
+  @State private var linkedProject: LinkedProject?
+
+  private struct LinkedProject: Identifiable { let id: String }
 
   private var projects: [AccountProject] {
     store.liveProjects.sorted { lhs, rhs in
@@ -1238,7 +1263,7 @@ private struct SettingsProjectsPage: View {
           ADESettingsRows {
             ForEach(projects) { project in
               NavigationLink {
-                ProjectLocationScreen(projectId: project.id)
+                SettingsProjectDetailPage(projectId: project.id, syncService: syncService)
               } label: {
                 ADESettingsRow(
                   title: project.shownName,
@@ -1258,10 +1283,36 @@ private struct SettingsProjectsPage: View {
       }
     }
     .refreshable { await store.refresh() }
+    // A sheet, not a push: a push is dropped while this page itself slides in.
+    .sheet(item: $linkedProject) { linked in
+      NavigationStack {
+        SettingsProjectDetailPage(projectId: linked.id, syncService: syncService)
+          .toolbar {
+            ToolbarItem(placement: .confirmationAction) {
+              Button("Done") { linkedProject = nil }
+            }
+          }
+      }
+      // The page's own Close would close all of Settings.
+      .environment(\.settingsClose, nil)
+    }
+    // After the publish: the new value is not readable, or clearable, inside it.
+    .onReceive(syncService.$settingsRequestedAnchor) { _ in Task { @MainActor in openLinkedProject() } }
+    .onChange(of: store.phase) { _, _ in openLinkedProject() }
+    .onChange(of: account.phase) { _, _ in openLinkedProject() }
     .task(id: account.phase == .signedIn) {
       if account.phase == .signedIn && store.liveProjects.isEmpty {
         await store.refresh()
       }
     }
+  }
+
+  /// Once the first read ends: before that, every project looks removed. With
+  /// no list (signed out, offline), the page says why and the link is spent.
+  private func openLinkedProject() {
+    guard let id = syncService.settingsRequestedAnchor, ADEDeepLinkURLParsing.isAccountProjectId(id), account.phase != .loading else { return }
+    if account.phase == .signedIn, projects.isEmpty, store.phase == .inactive || store.phase == .loading { return }
+    syncService.settingsRequestedAnchor = nil
+    if account.phase == .signedIn, !projects.isEmpty || store.phase == .ready { linkedProject = LinkedProject(id: id) }
   }
 }

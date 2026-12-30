@@ -615,6 +615,7 @@ export function CloudToolGate({
   pin,
   opened,
   runsElsewhere = false,
+  chatId = null,
   children,
 }: {
   tool: string;
@@ -624,6 +625,8 @@ export function CloudToolGate({
    * Runs on row): the tool never needs this computer, so it never wakes it.
    */
   runsElsewhere?: boolean | null;
+  /** The active chat/CLI session this tool panel serves, when known (for runner Start proofs). */
+  chatId?: string | null;
   /** The last tool a person clicked open, and when. */
   opened: WorkToolOpen | null;
   children: ReactNode;
@@ -661,7 +664,7 @@ export function CloudToolGate({
     if (!instanceId || !machineAction) return;
     setWaking(true);
     setWakeError(null);
-    void noteCloudPersonStart(instanceId).then(() => machineAction({ instanceId, action: "wake" })).then(
+    void noteCloudPersonStart(instanceId, chatId).then(() => machineAction({ instanceId, action: "wake" })).then(
       (result) => {
         setWaking(false);
         if (result && !result.ok) setWakeError(result.message || "Couldn’t wake the computer. Try again in a few minutes.");
@@ -672,7 +675,7 @@ export function CloudToolGate({
         setWakeError(error instanceof Error ? error.message : `${BRAND.NAME} couldn't connect to this environment. Try again.`);
       },
     );
-  }, [instanceId, refresh]);
+  }, [chatId, instanceId, refresh]);
 
   if (!needsComputer || !box || (!down && !waking && !signedOut && box.state !== "starting")) {
     return (

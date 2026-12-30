@@ -2,10 +2,11 @@
 // code reads, before any module reads one at load time (shared/envAliases.ts).
 import "../shared/envAliasesInit";
 import "./services/git/inheritedGitEnvInit";
+import { persistedChatIsResting } from "./services/sessions/restingChat";
 import { describeDaexEnvAliasConflicts, takeDaexEnvAliasConflicts } from "../shared/envAliases";
 import { closeAllCloudPhoneViews } from "./services/adeCloud/registerCloudPhoneViewIpc";
 import { reportCloudMacViewPages } from "./services/adeCloud/cloudMacViewPage";
-import { isCloudPhoneViewWindow } from "./services/adeCloud/cloudPhoneViewHost";
+import { isCloudPhoneViewWindow } from "./services/adeCloud/cloudPhoneNomacSurface";
 import { isQuickPromptWindow } from "./services/quickPrompt/quickPromptWindow";
 import { isPopoutWindow } from "./services/popout/popoutWindow";
 import { registerPopout } from "./services/popout/registerPopout";
@@ -564,6 +565,7 @@ import {
 import { isTerminalSessionDone, sessionRestedAt } from "../shared/types/sessions";
 import { createLinearCredentialService } from "./services/cto/linearCredentialService";
 import { createAccountVaultBridge } from "./services/account/accountVaultBridge";
+import { ACCOUNT_VAULT_PROVIDER_KEYS_LIST } from "../shared/types/accountVault";
 import type { createMcpRegistryAuthTokenResolver } from "./services/mcp/mcpOAuthRenewal";
 import { MCP_SECRET_VAULT_KIND } from "../shared/mcpRegistry";
 import { getOrCreateLocalAccountMachineIdentity } from "./services/account/localMachineIdentity";
@@ -617,6 +619,7 @@ import { createDesktopAppSettings } from "./services/settings/desktopAppSettings
 import { configureBuiltInBrowserWebAuthn, openBuiltInBrowserSession } from "./services/builtInBrowser/builtInBrowserWebAuthn";
 import { LocalRuntimeConnectionPool } from "./services/localRuntime/localRuntimeConnectionPool";
 import type { createSyncService } from "./services/sync/syncService";
+import type { SyncProjectCatalogListOptions } from "./services/sync/syncHostService";
 import {
   blockPackagedLaunchForCrossChannelSyncConflict,
   startCrossChannelSyncHostConflictCheck,
@@ -3304,6 +3307,7 @@ app.whenReady().then(async () => {
   const normalizeProjectRoot = (projectRoot: string) =>
     path.resolve(projectRoot);
   const projectContexts = new Map<string, AppContext>();
+  let openCodeRegistryReady = false;
   const projectInitPromises = new Map<string, Promise<AppContext>>();
   const closeContextPromises = new Map<string, Promise<void>>();
   const windowProjectRoots = new Map<number, string | null>();
@@ -3901,6 +3905,15 @@ app.whenReady().then(async () => {
     getRootPath: () => bootedUsageScopeRoot([...projectContexts.values()]),
     logger: localRuntimeLogger,
   });
+  // Provider keys belong to the account, so Settings manages them with no
+  // project open too. The brain then opens only the native key items.
+  const providerKeyVaultBridge = createAccountVaultBridge({
+    getPool: () => localRuntimePool,
+    getRootPath: () => bootedUsageScopeRoot([...projectContexts.values()]),
+    machineFallback: true,
+    machineListScope: ACCOUNT_VAULT_PROVIDER_KEYS_LIST,
+    logger: localRuntimeLogger,
+  });
   // Keep one shared token resolver, initialized only by an in-process
   // project. Normal desktop launches delegate these requests to the Brain.
   let mcpResolver: ReturnType<typeof createMcpRegistryAuthTokenResolver> | undefined;
@@ -4067,7 +4080,12 @@ app.whenReady().then(async () => {
 
   const pendingProjectRootsForWindow = (windowId: number | null): string[] => {
     if (windowId == null) return [];
-    return Array.from(windowPendingProjectRoots.get(windowId)?.keys() ?? []);
+    const pending = Array.from(windowPendingProjectRoots.get(windowId)?.keys() ?? []);
+    const awaited = windowAwaitedProjectRoot.get(windowId);
+    if (awaited && !pending.some((root) => pathsEqual(root, awaited))) {
+      pending.push(awaited);
+    }
+    return pending;
   };
 
   const authorizePendingWindowProjectRoot = (
@@ -4517,6 +4535,7 @@ app.whenReady().then(async () => {
   ): void => {
     if (bindQuickPromptPopup(windowId, { remote: binding })) return;
     if (windowId != null) {
+      windowAwaitedProjectRoot.delete(windowId);
       windowProjectRoots.set(windowId, null);
       windowProjectBindings.set(windowId, binding);
     }
@@ -5833,7 +5852,7 @@ app.whenReady().then(async () => {
     },
   });
   app.on("will-quit", () => openProjectDataWatch.dispose());
-  // The ADE Cloud iPhone's offscreen views (registerCloudPhoneViewIpc).
+  // The DAEX Cloud iPhone's page views (registerCloudPhoneViewIpc).
   app.on("will-quit", () => closeAllCloudPhoneViews());
   // The one recovery service for this machine. It owns `restartServiceAndWait`,
   // the verified restart sequence behind the Repair button, and the post-update
@@ -6350,6 +6369,8 @@ app.whenReady().then(async () => {
     const accountAuthService = getSharedAccountAuthService({ logger });
     initApiKeyStore(projectRoot, {
       credentialStore: createDesktopCredentialStore(machineAdeLayout.secretsDir),
+      // This store outlives the project, and key management must too.
+      providerKeyVault: providerKeyVaultBridge,
       getAccountVault: () => accountVaultBridge,
       getAccountUserId: () => accountAuthService.getStatus().userId,
       logger,
@@ -6657,11 +6678,14 @@ app.whenReady().then(async () => {
 
     // Late-bound: the chat service that owns the work does not exist yet at
     // this point, and the settle path must not depend on construction order.
+    let liveWorkChats: () => string[] = () => [];
+    let activeWatchChats: () => string[] = () => [];
     const lateSettle = createLateBoundSettle();
     const sessionService = createSessionService({
       db,
       logger,
       checkSettle: lateSettle.checkSettle,
+      activeWatchSessionIds: () => [...liveWorkChats(), ...activeWatchChats()],
       onRemoteSettleWrite: lateSettle.onRemoteSettleWrite,
       listSubagentLinks: lateSettle.listSubagentLinks,
       // Read at call time: the automation service is built later.
@@ -6691,7 +6715,7 @@ app.whenReady().then(async () => {
         logger.warn("sessions.closed_stranded_running", { ...stranded, reason });
       }
       const reconciledSessions = sessionService.reconcileStaleRunningSessions({
-        status: "detached",
+        isRestingChat: ({ id }) => persistedChatIsResting(adePaths.chatSessionsDir, id, logger),
         ...processRegistry.staleSessionOwnerScope(),
       });
       if (reconciledSessions > 0) {
@@ -7423,6 +7447,31 @@ app.whenReady().then(async () => {
 
     // ADE Free Models: one relay for every in-process project runtime.
     const { freeModelsRelayDepsFor, processFreeModelsRelay } = await import("./services/freeModels/freeModelsRelay");
+    // In-process desktop projects do not run the CLI's bootstrap. Share one
+    // registry here too, loading it only when an in-process project starts.
+    if (!openCodeRegistryReady) {
+      const [{ attachOpenCodePlanRegistry }, { createModelRegistryStore, createWorkerRegistryFetcher }] = await Promise.all([
+        import("./services/opencode/openCodeLaunchBinding"),
+        import("./services/router/modelRegistryStore"),
+      ]);
+      if (!openCodeRegistryReady) {
+        attachOpenCodePlanRegistry(createModelRegistryStore({
+          dir: path.join(machineAdeLayout.adeDir, "router"),
+          overrideFile: process.env.ADE_MODEL_REGISTRY_FILE?.trim() || null,
+          logger: localRuntimeLogger,
+          fetchSnapshot: createWorkerRegistryFetcher({
+            baseUrl: () => getSharedAccountDirectoryBaseUrl(),
+            getToken: async () => {
+              const auth = getSharedAccountAuthService({ secretsDir: machineAdeLayout.secretsDir });
+              const token = await requireSignedInAccountAccessToken(auth);
+              if (!token) throw new Error("Sign in to DAEX to refresh the OpenCode model list.");
+              return token;
+            },
+          }),
+        }));
+        openCodeRegistryReady = true;
+      }
+    }
     const agentChatService = createAgentChatService({
       projectHomeDir: settingsDir,
       listActivePrWatches: () => prService.chatWatchStore.activeBySession(),
@@ -7698,6 +7747,7 @@ app.whenReady().then(async () => {
       },
     });
     agentChatServiceRef = agentChatService;
+    liveWorkChats = () => agentChatService.listLiveWorkChatIds();
     // A restored deleted lane takes back the chats its delete kept.
     laneService.setOnDeletedLaneRestored((args) => agentChatService.reopenDeletedChatsWithLane(args));
     // A new CLI session that names no account starts where a new chat would.
@@ -7732,6 +7782,8 @@ app.whenReady().then(async () => {
       getChatLiveness: chatLivenessReader(agentChatService),
       isChatMovedAway: (sessionId) => Boolean(agentChatService.getCrossMachineMoveLock(sessionId, "terminal_watch")),
     });
+    activeWatchChats = () => (terminalWatchServiceRef?.listWatches() ?? [])
+      .filter((watch) => watch.status === "active").map((watch) => watch.chatSessionId);
     prMergeAutoSettlementServiceRef = createPrMergeAutoSettlementService({
       db,
       projectId,
@@ -7745,6 +7797,7 @@ app.whenReady().then(async () => {
       listArchivedWorkingChats: agentChatService.listArchivedWorkingChats,
       sessionIdentityKeyNow: agentChatService.sessionIdentityKeyNow,
       persistChatRecordsForLane: (laneId) => agentChatService.persistChatRecordsForLane(laneId),
+      settleCliResumeTargets: agentChatService.settleCliResumeTargets,
       disposeForLane: (laneId, options) => agentChatService.disposeForLane(laneId, options),
       releaseDeletingChats: (laneId) => agentChatService.releaseDeletingChats(laneId),
     };
@@ -8761,6 +8814,12 @@ app.whenReady().then(async () => {
           projectConfigService,
           laneService,
           automationService,
+          readCloudKeys: async () => {
+            const baseUrl = getSharedAccountDirectoryBaseUrl();
+            if (!baseUrl || !accountAuthService.getStatus().signedIn) return null;
+            const { createCloudApiClient } = await import("../shared/cloudApiClient");
+            return createCloudApiClient({ baseUrl, accessToken: async options => (await getAccountAccessToken(options)) ?? null }).accountSignIns();
+          },
         })
       : null;
 
@@ -10102,6 +10161,12 @@ app.whenReady().then(async () => {
   const replaceDormantContext = (projectRoot = ""): void => {
     const previous = dormantContext as AppContext | undefined;
     if (previous) {
+      // Further stopWatching calls reach the replacement, not this service.
+      try {
+        previous.fileService?.dispose();
+      } catch (error) {
+        previous.logger.warn("files.dormant_dispose_failed", { name: error instanceof Error ? error.name : "unknown" });
+      }
       try {
         previous.usageTrackingService?.dispose();
       } catch {
@@ -10110,6 +10175,19 @@ app.whenReady().then(async () => {
     }
     dormantContext = createDormantProjectContext(projectRoot);
     syncDormantUsageTrackingState();
+    if (!previous) return;
+    // Remote and unbound windows share this local registry. Their bindings
+    // can stay unchanged when a different window closes its last project.
+    for (const win of adeWindows()) {
+      if (win.isDestroyed() || win.webContents.isDestroyed()) continue;
+      const root = windowProjectRoots.get(win.id);
+      if (root && projectContexts.has(root)) continue;
+      try {
+        win.webContents.send(IPC.filesExternalWorkspacesReset);
+      } catch (error) {
+        dormantContext.logger.warn("files.reset_notify_failed", { name: error instanceof Error ? error.name : "unknown" });
+      }
+    }
   };
 
   const disposeContextResources = async (ctx: AppContext): Promise<void> => {
@@ -10391,6 +10469,7 @@ app.whenReady().then(async () => {
     ctx: AppContext,
     recent?: RecentProjectInspection | null,
     gitOriginUrl?: string | null,
+    options?: SyncProjectCatalogListOptions,
   ): Promise<SyncMobileProjectSummary> {
     let laneCount = recent?.summary.laneCount ?? 0;
     if (!recent?.summary.laneCount && ctx.laneService) {
@@ -10404,7 +10483,8 @@ app.whenReady().then(async () => {
       ctx.project.rootPath,
       gitOriginUrl ?? recent?.summary.gitOriginUrl ?? readGitOriginUrl(ctx.project.rootPath),
     );
-    if (!repositoryIdentity.repoOwner || !repositoryIdentity.repoName) {
+    // Discovery skips the runtime's icon-bearing catalog. Don't trigger a remote lookup in its place.
+    if (options?.includeIcons !== false && (!repositoryIdentity.repoOwner || !repositoryIdentity.repoName)) {
       try {
         const remote = await ctx.githubService.getRemoteStatus();
         if (remote.repo) {
@@ -10425,7 +10505,7 @@ app.whenReady().then(async () => {
       ...repositoryIdentity,
       defaultBaseRef: ctx.project.baseRef,
       lastOpenedAt: recent?.summary.lastOpenedAt ?? null,
-      ...mobileProjectMetadata(ctx.project.rootPath),
+      ...mobileProjectMetadata(ctx.project.rootPath, options),
       laneCount,
       isAvailable: fs.existsSync(ctx.project.rootPath),
       isCached: false,
@@ -10436,6 +10516,7 @@ app.whenReady().then(async () => {
   function mobileProjectSummaryForRecent(
     recent: RecentProjectInspection,
     gitOriginUrl?: string | null,
+    options?: SyncProjectCatalogListOptions,
   ): SyncMobileProjectSummary {
     const normalizedRoot = normalizeProjectRoot(recent.summary.rootPath);
     return {
@@ -10445,7 +10526,7 @@ app.whenReady().then(async () => {
       ...checkoutRepositoryIdentity(recent.summary.rootPath, gitOriginUrl),
       defaultBaseRef: recent.defaultBaseRef,
       lastOpenedAt: recent.summary.lastOpenedAt,
-      ...mobileProjectMetadata(recent.summary.rootPath),
+      ...mobileProjectMetadata(recent.summary.rootPath, options),
       laneCount: recent.summary.laneCount ?? 0,
       isAvailable: recent.summary.exists,
       isCached: false,
@@ -10453,11 +10534,13 @@ app.whenReady().then(async () => {
     };
   }
 
-  function mobileProjectMetadata(root: string) {
+  function mobileProjectMetadata(root: string, { includeIcons = true }: SyncProjectCatalogListOptions = {}) {
     const row = mobileAccountRow(root);
-    if (!row) return { iconDataUrl: mobileProjectIconDataUrl(root) };
-    const iconDataUrl = row.iconSource ? row.iconDataUrl ?? null : mobileProjectIconDataUrl(root);
-    mobileMetadata.detect(row, iconDataUrl);
+    const iconDataUrl = !includeIcons
+      ? null
+      : row?.iconSource ? row.iconDataUrl ?? null : mobileProjectIconDataUrl(root);
+    if (!row) return { iconDataUrl };
+    if (includeIcons) mobileMetadata.detect(row, iconDataUrl);
     return { accountProjectId: row.id, displayName: row.displayName ?? row.name, iconDataUrl };
   }
 
@@ -10469,7 +10552,7 @@ app.whenReady().then(async () => {
     }
   }
 
-  async function listMobileSyncProjects(): Promise<{ projects: SyncMobileProjectSummary[] }> {
+  async function listMobileSyncProjects(options?: SyncProjectCatalogListOptions): Promise<{ projects: SyncMobileProjectSummary[] }> {
     // Remote recents belong to another machine; the paired phone pairs to this
     // host's local catalog, so skip them (and avoid disk-inspecting remote paths).
     const recentProjects = readLocalRecentProjects()
@@ -10481,7 +10564,8 @@ app.whenReady().then(async () => {
     // fallback catalog. When it is already connected, its registry is the
     // canonical and cheap source of git origins; otherwise each project's own
     // Git config names it.
-    const runtimeProjects = localRuntimePool.getStatus().connectionState === "connected"
+    // The runtime's projects.list also resolves icons. Discovery needs neither those nor remote origins.
+    const runtimeProjects = options?.includeIcons !== false && localRuntimePool.getStatus().connectionState === "connected"
       ? await localRuntimePool.projects().catch(() => [])
       : [];
     const runtimeProjectByRoot = new Map(
@@ -10493,7 +10577,7 @@ app.whenReady().then(async () => {
       const root = normalizeProjectRoot(recent.summary.rootPath);
       byRoot.set(
         root,
-        mobileProjectSummaryForRecent(recent, runtimeProjectByRoot.get(root)?.gitOriginUrl ?? recent.summary.gitOriginUrl),
+        mobileProjectSummaryForRecent(recent, runtimeProjectByRoot.get(root)?.gitOriginUrl ?? recent.summary.gitOriginUrl, options),
       );
     }
     const contextSummaries = await Promise.all(
@@ -10506,6 +10590,7 @@ app.whenReady().then(async () => {
               ctx,
               recentByRoot.get(root) ?? null,
               runtimeProjectByRoot.get(root)?.gitOriginUrl,
+              options,
             ),
           ] as const
         ),
@@ -11051,16 +11136,13 @@ app.whenReady().then(async () => {
     "user",
   );
 
-  const switchProjectFromDialog = async (
+  const openResolvedProjectFromDialog = async (
+    windowId: number | null,
     selectedPath: string,
+    startedAt: number,
     options: { trustGitOwnership?: boolean; webContentsId?: number | null; savedProject?: boolean } = {},
   ): Promise<ProjectInfo> => {
-    const startedAt = Date.now();
-    const windowId = currentIpcWindowId();
-    const renamedRoot = await followRenamedFolder(selectedPath);
-    if (renamedRoot && !pathsEqual(renamedRoot, normalizeProjectRoot(selectedPath))) return await switchProjectFromDialog(renamedRoot, options);
     let repoRoot: string | null = null;
-    const pendingSelectedRootCleanup = authorizePendingWindowProjectRoot(windowId, selectedPath);
     let pendingRepoRootCleanup: (() => void) | null = null;
     const logOpenStep = (
       step: string,
@@ -11336,6 +11418,26 @@ app.whenReady().then(async () => {
       throw error;
     } finally {
       pendingRepoRootCleanup?.();
+    }
+  };
+
+  const switchProjectFromDialog = async (
+    selectedPath: string,
+    options: { trustGitOwnership?: boolean; webContentsId?: number | null; savedProject?: boolean } = {},
+  ): Promise<ProjectInfo> => {
+    const startedAt = Date.now();
+    const windowId = currentIpcWindowId();
+    // Authorize the requested root synchronously before any await (including
+    // `followRenamedFolder`) so local runtime calls triggered by the tab switch
+    // cannot race ahead of pending-root authorization and fail with a refusal.
+    const pendingSelectedRootCleanup = authorizePendingWindowProjectRoot(windowId, selectedPath);
+    try {
+      const renamedRoot = await followRenamedFolder(selectedPath);
+      if (renamedRoot && !pathsEqual(renamedRoot, normalizeProjectRoot(selectedPath))) {
+        return await switchProjectFromDialog(renamedRoot, options);
+      }
+      return await openResolvedProjectFromDialog(windowId, selectedPath, startedAt, options);
+    } finally {
       pendingSelectedRootCleanup();
     }
   };
@@ -11343,6 +11445,9 @@ app.whenReady().then(async () => {
   const closeProjectByPath = async (projectRoot: string): Promise<void> => {
     const normalizedRoot = normalizeProjectRoot(projectRoot);
     const wasActive = activeProjectRoot === normalizedRoot;
+    for (const [windowId, awaited] of windowAwaitedProjectRoot) {
+      if (pathsEqual(awaited, normalizedRoot)) windowAwaitedProjectRoot.delete(windowId);
+    }
     for (const [windowId, root] of windowProjectRoots) {
       const tabRoots = windowProjectTabRoots.get(windowId);
       tabRoots?.delete(normalizedRoot);
@@ -11380,7 +11485,7 @@ app.whenReady().then(async () => {
       if (nextRoot == null && (activeProjectRoot === previousRoot || activeProjectRoot == null)) {
         setForegroundProject(firstOpenWindowProjectRoot());
       }
-      replaceDormantContext(previousRoot);
+      if (nextRoot == null) replaceDormantContext(previousRoot);
       scheduleProjectContextRebalance();
       return;
     }
@@ -14206,14 +14311,16 @@ app.whenReady().then(async () => {
     },
     openProjectWindow,
   });
-  // The account bridge is available on the welcome screen, before any project
-  // context has initialized the API-key service. Bind the machine credential
-  // store once here so a sign-out from that screen still purges account keys.
+  // Daemon-backed projects never run the in-process key store initializer.
+  // The bridge works with or without a booted project. The brain still owns automatic key sync and migration.
   initApiKeyStore(path.dirname(machineAdeLayout.adeDir), {
     credentialStore: createDesktopCredentialStore(machineAdeLayout.secretsDir),
-    getAccountUserId: () => getSharedAccountAuthService({
-      secretsDir: machineAdeLayout.secretsDir,
-    }).getStatus().userId,
+    providerKeyVault: providerKeyVaultBridge,
+    getAccountUserId: () => {
+      const status = sharedAccountAuth.getStatus();
+      return status.signedIn ? status.userId : null;
+    },
+    logger: getMachineMainLogger(),
     analytics: productAnalyticsService,
   });
 
@@ -14271,10 +14378,11 @@ app.whenReady().then(async () => {
     analytics: productAnalyticsService,
     logger: getMachineMainLogger(),
   });
-  // Direct GitHub reads with that sign-in (no machine). Account-scoped: no pin.
+  // Direct GitHub reads & PR actions with account sign-in + desktop gh/PAT fallback. Account-scoped: no pin.
   registerGithubDirectIpc({
     tokenClient: accountGithubAppClient,
     getAccountUserId: () => getSharedAccountAuthService({ secretsDir: machineAdeLayout.secretsDir }).getStatus().userId,
+    credentialStore: createDesktopCredentialStore(machineAdeLayout.secretsDir),
     logger: getMachineMainLogger(),
   });
 

@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef } from "react";
 import type { OpenProjectBinding, TerminalSessionSummary } from "../../../shared/types";
+import { isTrackedAgentCliToolType } from "../../../shared/types/sessions";
+import { enqueueCliInput, setCliInputRoute } from "./cliInputBoxState";
 import type { AgentChatSteerResult } from "../../../shared/types/chat";
 import type { DeviceKind } from "../../../shared/types/deviceSources";
 import { supportsActiveTurnDispatchMode } from "../../../shared/types/chat";
@@ -10,6 +12,7 @@ import { noteCloudAdsSentInChat } from "../../state/cloudAdsSent";
 import { newClientSendId } from "../../../shared/adeCloud/chatQueue";
 import { showToast } from "../app/toast/toastStore";
 import { withChatPin } from "../chat/chatMachinePin";
+import { useChatPaneScope } from "../chat/agentChatApi";
 import { deviceSourceErrorText } from "./chatDeviceSources";
 import { DEVICE_KINDS } from "./workToolCatalog";
 import type { ToolHold, ToolHoldKind } from "../../../shared/types/toolHolds";
@@ -65,6 +68,9 @@ export function useToolHandoff(args: {
 }) {
   const { sessionId, pin, session, turnRunning, active, openTools, effectiveTool } = args;
   const laneId = args.laneId ?? session?.laneId ?? null;
+  const paneScope = useChatPaneScope();
+  const proofSurface = paneScope?.kind === "personal" ? "personal" as const : undefined;
+  const proofLaneId = proofSurface === "personal" ? null : laneId;
   const canTellAgent = agentTakesNotesMidTurn(session);
   const pinRef = useRef(pin);
   pinRef.current = pin;
@@ -137,11 +143,23 @@ export function useToolHandoff(args: {
   const askAgent = useCallback(async (text: string): Promise<boolean> => {
     if (!sessionId) return false;
     const chatPin = pinRef.current;
+    if (session?.id === sessionId && session.tracked && isTrackedAgentCliToolType(session.toolType)) {
+      if (!chatPin) return false;
+      // Same serialized, prompt-aware delivery as the CLI input box.
+      setCliInputRoute(sessionId, { pin: chatPin, offline: false });
+      const saved = enqueueCliInput(sessionId, text, []);
+      if (!saved) showToast({ tone: "warning", title: "Queued in this window only", message: "Storage is full. Keep this window open until the CLI receives your request." });
+      return true;
+    }
     if (turnRunningRef.current) {
       const result = await noteToAgent(sessionId, chatPin, text, canTellRef.current ? "inline" : undefined, true);
       if (!result) return false;
       // The person's own words: Pricing v3's proof, as the composer's steer.
-      noteCloudAdsSentInChat(chatPin, sessionId, result.steerId);
+      noteCloudAdsSentInChat(chatPin, sessionId, result.steerId, {
+        laneId: proofLaneId,
+        surface: proofSurface,
+        remoteWork: session?.remoteWork,
+      });
       showToast({
         id: "work-tools-agent-note",
         tone: result.queued ? "info" : "success",
@@ -155,13 +173,17 @@ export function useToolHandoff(args: {
       await sendWithCloudWakeMark(sessionId, chatPin, () => withChatPin(chatPin, (scopedPin) => (
         window.ade.agentChat.send({ sessionId, text, clientSendId, sentByUser: true }, scopedPin)
       )));
-      noteCloudAdsSentInChat(chatPin, sessionId, clientSendId);
+      noteCloudAdsSentInChat(chatPin, sessionId, clientSendId, {
+        laneId: proofLaneId,
+        surface: proofSurface,
+        remoteWork: session?.remoteWork,
+      });
       return true;
     } catch (error) {
       showToast({ tone: "error", title: "Couldn't reach the agent", message: deviceSourceErrorText(error), report: false });
       return false;
     }
-  }, [noteToAgent, sessionId]);
+  }, [noteToAgent, proofLaneId, proofSurface, session, sessionId]);
 
   /**
    * Set while a tap, not the button, is what took a tool over: each tool's own

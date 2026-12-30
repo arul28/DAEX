@@ -26,8 +26,11 @@ import { expireCloudLaunches, failUnjoinedLaunches } from "./cloud/launches";
 import { runProjectComputerDeletes } from "./cloud/projectComputers";
 import { runCloudMoves } from "./cloud/moves";
 import { sweepStaleBackupUploads } from "./cloud/laneBackups";
+import { pruneDeletedLanes } from "./cloud/deletedLanes";
+import { runDeleteAsks } from "./cloud/deleteAsks";
+import { runLaneArchives } from "./cloud/laneArchive";
 import { runPlanCleanupPicks } from "./cloud/planCleanup";
-import { runIdleCleanup } from "./cloud/idleCleanup";
+import { runIdleCleanup, scrubIgnoredNames } from "./cloud/idleCleanup";
 import { runScoutTextsCron } from "./cloud/scoutTexts";
 import { runBotComputerReleases } from "./cloud/botComputerRelease";
 import { createComputerProvider } from "./cloud/computerProvider";
@@ -35,6 +38,7 @@ import { handleCloudBillingPublicRequest, isCloudBillingPublicRequest, reportExt
 import type { CloudEnv } from "./cloud/store";
 import * as Sentry from "@sentry/cloudflare";
 import { handleRequest } from "./directory";
+import { scheduledTaskFailed } from "./operationalFailures";
 import { logScheduledCleanupFailure } from "./logging";
 import { cloudflareTransientKind, logCloudflareTransient, retryD1Reads, transientUnavailableResponse } from "../../worker-common/src/cloudflareTransient";
 import { reportJobFailure, reportRequest, type PostHogLogsEnv } from "../../worker-common/src/posthogLogs";
@@ -72,6 +76,8 @@ import { handleAccountModelFavoritesRequest, isAccountModelFavoritesRequest } fr
 import { cleanupAccountSpend, handleAccountSpendRequest, isAccountSpendRequest } from "./spendCap/routes";
 import { cleanupAgentLedger, handleAccountLedgerRequest, isAccountLedgerRequest } from "./agentLedger/routes";
 import { handleGithubAppRequest, isGithubAppRequest, type GithubAppEnv } from "./githubApp/routes";
+import { handleCopilotGithubRequest, isCopilotGithubRequest, type CopilotGithubEnv } from "./copilotGithub/routes";
+import { runCopilotGithubCron } from "./copilotGithub/grants";
 import { matchTrustedWebClientOrigin } from "./trustedOrigin";
 import { handleComposioRequest, isComposioRequest, type ComposioEnv } from "./composio/routes";
 import { runComposioCronCleanup } from "./composio/store";
@@ -95,7 +101,7 @@ import {
 } from "./usageResearch";
 
 type WorkerEnv = DiagnosticsEnv & UsageResearchEnv & ModelRegistryEnv & MusicDeveloperTokenEnv & JevBonusEnv & DaexVoiceEnv
-  & SignupAnalyticsEnv & SentryEnv & PostHogLogsEnv & CloudEnv & LaneShareEnv & AccountProjectEnv & GithubAppEnv
+  & SignupAnalyticsEnv & SentryEnv & PostHogLogsEnv & CloudEnv & LaneShareEnv & AccountProjectEnv & GithubAppEnv & CopilotGithubEnv
   & ComposioEnv & LatestReleasesEnv & UpdatesEnv & WelcomeEmailEnv & MachineGrantEnv & LifecycleEmailEnv;
 
 const WORKER_NAME = "ade-account-directory";
@@ -200,6 +206,9 @@ function route(request: Request, env: WorkerEnv, ctx?: ExecutionContext): Promis
   // Opt-in Agent Friction & Feedback Ledger (src/agentLedger): account bearer,
   // machines only (no CORS).
   if (isAccountLedgerRequest(url)) return handleAccountLedgerRequest(request, env);
+  // Multi-account GitHub Copilot OAuth (src/copilotGithub): dedicated zero-permission
+  // app + automatic reuse of DAEX for GitHub with per-account WhereScope.
+  if (isCopilotGithubRequest(url)) return handleCopilotGithubRequest(request, env, held.waitUntil);
   // The account's GitHub App sign-in (src/githubApp): account bearer and the
   // same exact-origin CORS, except the callback and Setup URL pages that a
   // browser opens. 503 for every bearer route until its two secrets are set.
@@ -277,14 +286,14 @@ export default Sentry.withSentry(sentryOptions, {
           (error: unknown) => {
             logScheduledCleanupFailure({ task, error });
             reportJobFailure(env, ctx, WORKER_NAME, task, error);
+            scheduledTaskFailed(task, error, event.scheduledTime);
           },
         );
     // One Sentry cron monitor (the Team plan includes one; never add
     // `cronTriggersIntegration`, which makes a billed monitor per trigger).
     // It is upserted by the check-in, alerts when a minute's tick goes
     // missing, and is reached only from `production` (src/sentry.ts sends
-    // nothing else). Each sweep's own failure is a log line above, not a
-    // failed check-in.
+    // nothing else). Individual sweep failures are reported separately.
     //
     // One closing check-in per tick, captured here rather than through
     // `Sentry.withMonitor`: that forks the isolation scope and loses the
@@ -389,6 +398,7 @@ export default Sentry.withSentry(sentryOptions, {
         // limit windows; 03:17 UTC also renews up to 50 grants whose refresh
         // token ends within 30 days. Every other tick makes no query.
         settle("github_app", () => runGithubAppCron(env, event.scheduledTime)),
+        settle("copilot_github", () => runCopilotGithubCron(env, event.scheduledTime)),
         // Composio connections: expire 30-minute background approval cards and
         // prune old burst windows and resolved approvals.
         settle("composio_cleanup", () => runComposioCronCleanup(env.DB, Date.now())),
@@ -465,6 +475,22 @@ export default Sentry.withSentry(sentryOptions, {
         // Lane backup uploads nobody committed (`laneBackups.ts`): their parts
         // go. One indexed read when none is stale.
         settle("cloud_backup_uploads", () => sweepStaleBackupUploads(env, Date.now())),
+        // Deleted lanes past their 30 days: their saved work goes.
+        settle("cloud_deleted_lanes", () => pruneDeletedLanes(env, Date.now())),
+        // The names of ignored files that the last Worker still wrote: once.
+        settle("cloud_ignored_names", () => scrubIgnoredNames(env, Date.now())),
+        // The computers of archived lanes that rest with everything saved go,
+        // their lanes kept. One indexed read when there are none.
+        settle("cloud_lane_archives", async () => {
+          const provider = createComputerProvider(env);
+          if (provider) await runLaneArchives(env, provider, Date.now());
+        }),
+        // The deletes no request is left to do: a person's that was cut off, and the computers that deleted chats had
+        // borrowed. One indexed read when there are none.
+        settle("cloud_delete_asks", async () => {
+          const provider = createComputerProvider(env);
+          if (provider) await runDeleteAsks(env, provider, Date.now());
+        }),
         // The computers a person picked to free for a cheaper plan: saved,
         // then freed, a few a tick. One indexed read when no pick waits.
         settle("cloud_plan_cleanups", async () => {

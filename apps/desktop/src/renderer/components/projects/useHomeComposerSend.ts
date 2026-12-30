@@ -22,6 +22,7 @@ import { isSupersededRemoteOpenError, useAppStore } from "../../state/appStore";
 import type { useOptionalWebWorkspace, useWebMachines } from "../../webclient/workspace/WebWorkspaceContext";
 import { ACCOUNT_MACHINE_TARGET_PREFIX } from "../app/projectTabGrouping";
 import type { HomeComposerSubmitPayload } from "../home/HomeComposer";
+import { useHomeComposerDraftStore } from "../home/homeLayout";
 import type { NoticeAction } from "../ui/notice";
 import { openHomeWorkDraft } from "./openHomeWorkDraft";
 import { createHostedProjectTracked } from "./hostedProjectCreate";
@@ -151,6 +152,7 @@ export function useHomeComposerSend(args: {
       attachments,
       launch,
       laneId,
+      homeDestination: useHomeComposerDraftStore.getState().destination,
       ...(payload.action ? { action: payload.action } : {}),
       ...(onLaunchAccepted ? { onLaunchAccepted } : {}),
       ...(onLaunchRejected ? { onLaunchRejected } : {}),
@@ -166,8 +168,8 @@ export function useHomeComposerSend(args: {
               setRowError("No online computer is available for personal chats right now.");
               return false;
             }
-            const targetId = await workspace.connectMachineEntry(activeWebMachine);
-            await workspace.adapter.activateChats(targetId);
+            // Something else opened meanwhile: the prompt stays here, never on another machine.
+            if (!await workspace.adapter.activateChats((choice) => workspace.connectMachineEntry(activeWebMachine, choice))) return false;
           } else {
             cancelNewTab();
           }
@@ -192,6 +194,13 @@ export function useHomeComposerSend(args: {
         if (!openHomeWorkDraft(laneId ?? "", THIS_MACHINE_ID)) return false;
         queueHomePromptHandoff({
           ...prompt,
+          // The new project exists now: a prompt that comes back must not make another.
+          ...(target.kind === "new" ? {
+            homeDestination: {
+              target: { kind: "local-folder" as const, id: `folder:${activeRootPath}`, rootPath: activeRootPath, displayName: latest.project?.displayName ?? "" },
+              machine: null,
+            },
+          } : {}),
           target: { kind: "project", rootPath: activeRootPath, bindingKey: activeBindingKey },
         });
         navigate("/work");
@@ -274,6 +283,7 @@ export function useHomeComposerSend(args: {
               cloudSizeId: prompt.launch.cloudSizeId ?? "small",
               cloudOs: prompt.launch.cloudOs ?? "linux",
             },
+            homeDestination: { target: { kind: "project", id: `account:${activeBinding.projectId}` }, machine: null },
             target: { kind: "project", accountProjectId: activeBinding.projectId, bindingKey: key },
           });
           navigate("/work");

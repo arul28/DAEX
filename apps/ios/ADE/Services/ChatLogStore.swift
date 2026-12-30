@@ -591,6 +591,7 @@ actor ChatLogStore {
       evictForTotalBudget(protecting: Set(targets.map { $0.0 }))
     }
     if !ok {
+      CrashReporting.reportSyncFailure(.chatLogFlush, operation: "transaction", outcome: "buffer_discarded")
       chatLogLog.error("flush failed; dropped \(targets.count, privacy: .public) buffered chat(s)")
     }
   }
@@ -974,6 +975,7 @@ actor ChatLogStore {
     }
     closeConnection()
     openRetryAfter = Date().addingTimeInterval(30)
+    CrashReporting.reportSyncFailure(.chatLogOpen, outcome: "reopen_failed", retry: "backoff_30s")
     chatLogLog.error("chat log store unavailable; retrying in 30 s")
     return false
   }
@@ -1169,6 +1171,9 @@ actor ChatLogStore {
     chatLogLog.error("\(context, privacy: .public) failed (\(rc, privacy: .public)): \(message, privacy: .public)")
     let primary = rc & 0xff
     if primary == SQLITE_CORRUPT || primary == SQLITE_NOTADB || (primary == SQLITE_ERROR && context == "prepare") {
+      CrashReporting.reportSyncFailure(
+        .chatLogReset, reason: primary == SQLITE_CORRUPT ? "corrupt" : primary == SQLITE_NOTADB ? "not_db" : "prepare_failed"
+      )
       needsReset = true
     }
   }

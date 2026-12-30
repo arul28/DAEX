@@ -73,13 +73,15 @@ Click **Test**. Its menu has three choices:
 
 Under **Runs on**, choose the computer that runs the rule. To run with no computer on, turn on **Run on DAEX Cloud** and choose a size. See [Plans and credits](/cloud/plans-and-credits).
 
+An automation runs without you, so it can't use a Claude or ChatGPT/Codex subscription, on any computer. Choose an Anthropic or OpenAI API key, Bedrock, Vertex AI, a custom provider or another model. A subscription sign-in works in chats and CLI sessions.
+
 ## Webhooks
 
 A webhook trigger gives you a private URL. Ask a chat to create it, for example `Make a webhook that runs an agent when Sentry reports a new error.` The chat saves the signing secret for you. While your computer sleeps, requests wait for up to 3 days.
 
 ## Wait one time
 
-A chat can wait one time for a pull request, a Linear issue or a callback, with no saved rule. Ask, for example, `Wake me when both pull requests are merged.` See or cancel these under **Active waits**.
+A chat can wait one time for a pull request, a GitHub Actions run, a Linear issue or a callback, with no saved rule. Ask, for example, `Wake me when both pull requests are merged.` See or cancel these under **Active waits**.
 
 ## See what happened
 

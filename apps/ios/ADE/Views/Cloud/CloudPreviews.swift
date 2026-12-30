@@ -67,9 +67,9 @@ enum CloudPreviews {
       return AnyView(ProvidersCloudFixture(syncService: sync, status: status))
     case "duo-provider-signin":
       let controller = WorkProviderSignInController(
-        fixtureProvider: "codex",
+        fixtureProvider: "grok",
         phase: .waiting,
-        url: "https://auth.openai.com/codex/device",
+        url: "https://accounts.x.ai/device",
         deviceCode: "WXYZ-1234"
       )
       return AnyView(ProviderSignInSheet(fixture: controller, machineName: "Mac Studio", expected: "arul@example.com"))
@@ -754,12 +754,8 @@ enum CloudPreviews {
   static func signInsFixture() -> ProviderLoginsPhoneStatus? {
     let json = """
     {"thisComputer":{"capture":"on","reason":null,"message":null,"label":"Mac Studio","cloudComputer":false,"lastPassAt":null},
-     "cloud":{"enabled":true,"inUse":{},"claude":{"smartBalance":false}},
+     "cloud":{"enabled":true,"inUse":{}},
      "signIns":[
-       {"key":"codex/mac-studio.default","provider":"codex","slot":"default","class":"renewing",
-        "origin":{"label":"Mac Studio","platform":"darwin","thisComputer":true},
-        "account":{"email":"arul@example.com","id":null},"capturedAt":"2026-11-10T18:00:00Z",
-        "renewedAt":"2026-11-11T14:10:00Z","renewedBy":"Mac Studio","onForCloud":true,"inUseOnCloud":true},
        {"key":"grok/macbook.default","provider":"grok","slot":"default","class":"renewing",
         "origin":{"label":"MacBook","platform":"darwin","thisComputer":false},
         "account":{"email":"arul@x.ai","id":null},"capturedAt":"2026-11-09T12:00:00Z",
@@ -770,14 +766,13 @@ enum CloudPreviews {
         "renewedAt":null,"renewedBy":null,"onForCloud":true,"inUseOnCloud":true}
      ],
      "providers":[
-       {"provider":"codex","carry":"carried","message":"","local":{"state":"captured","key":"codex/mac-studio.default"}},
+       {"provider":"codex","carry":"never","message":"","local":{"state":"not_checked","key":null}},
        {"provider":"grok","carry":"carried","message":"","local":{"state":"not_signed_in","key":null}},
        {"provider":"cursor","carry":"carried","message":"","local":{"state":"captured","key":"cursor/mac-studio.default"}},
        {"provider":"muse","carry":"fallback","message":"","local":{"state":"not_checked","key":null}},
        {"provider":"claude","carry":"never","message":"","local":{"state":"not_checked","key":null}}
      ],
-     "applied":null,
-     "claudePasses":[{"key":"claude-pass/0123456789ab","unreadable":false,"label":"Claude pass","email":"arul@work.com","on":true,"newChats":true,"endsInDays":200}]}
+     "applied":null}
     """
     return try? JSONDecoder().decode(ProviderLoginsPhoneStatus.self, from: Data(json.utf8))
   }

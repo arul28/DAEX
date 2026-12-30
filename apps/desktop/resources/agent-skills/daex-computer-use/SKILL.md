@@ -5,9 +5,11 @@ description: "Any computer use: drive app, screen, simulator or web page, click,
 
 # DAEX computer use
 
-Use CLI, APIs or tests first. For visible behavior use the requested backend; if unavailable, stop and report — never switch to or record the user's screen, never quit/hide/touch others' apps, never pass `--consent`, `--allow-prompt` or `--role cto`, and never repair DAEX (no installing deps or restarting a brain/service). Always invoke `"$DAEX_CLI_PATH"` (PowerShell: `& "$env:DAEX_CLI_PATH"`) for `daex`.
+Use CLI, APIs or tests first. For visible behavior use the requested backend; if unavailable, stop and report — never switch to or record the user's screen, never quit/hide/touch others' apps, never pass `--consent`, `--allow-prompt` or `--role cto`, and never repair DAEX (no installing deps or restarting a brain/service; launching DAEX Desktop in the background when `daex browser --here` needs it is allowed). Always invoke `"$DAEX_CLI_PATH"` (PowerShell: `& "$env:DAEX_CLI_PATH"`) for `daex`.
 
-**Pick the surface:** web/localhost → **daex-browser** (`attach` only on request) · Electron → **daex-app-control** · iOS → **daex-apple** (`apple plan preview --ask`) · Expo → **daex-expo** (`expo plan preview --ask`) · Android → **daex-android** (never Simulator.app or raw emulator) · Scout helping on user's screen → `daex screen-control` (`references/copilot.md`, Scouts only) · other native UI → `daex screen` below · wrong OS/hardware or overloaded local machine → `daex machines list --projects --capabilities --text` & `daex devices --text` (read-only viewing, input and streaming per machine, agent lane vs personal screen; never guess an `unknown`; `references/other-machines.md`, or borrowed DAEX Cloud compute via `app@cloud`/`screen@cloud`/`android@cloud`/`--machine cloud` in **daex-cloud** — offer in thread first, never auto-start).
+**Pick the surface:** web/localhost → **daex-browser** (`attach` only on request) · Electron → **daex-app-control** · iOS → **daex-apple** (`apple plan preview --text`) · Expo → **daex-expo** (`expo plan preview --text`) · Android → **daex-android** (never Simulator.app or raw emulator) · Scout helping on user's screen → `daex screen-control` (`references/copilot.md`, Scouts only) · other native UI → `daex screen` below.
+
+**Where to work.** Follow the person's limits. Prefer this computer when safe and capable, then an approved personal machine, then separately approved DAEX Cloud. Reassess between jobs. Keep the active session for follow-ups and cleanup. See `references/other-machines.md` for routing with `--machine`, permissions and waits.
 
 ## Golden Loop (`daex screen`)
 1. **Start & observe** (`status` → `start` → `open` → `observe`) before acting; use fresh handles.

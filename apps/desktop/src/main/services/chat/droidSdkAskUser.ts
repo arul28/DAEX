@@ -4,10 +4,11 @@ import type { DroidSdkAskUserRequest } from "./droidSdkProtocol";
 // Droid's ask-user payload (`AskUserQuestion`, @factory/droid-sdk 0.11) has
 // `topic`, `question`, `options: string[]` and an optional
 // `optionDescriptions: string[]` index-aligned with `options` (what choosing
-// each option means). There is no multiSelect and no default-value field. We
+// each option means). The optional multiSelect flag permits several picks. We
 // trim display labels, but keep raw option strings as values because Droid
 // expects exact answer text.
 export function summarizeDroidAskUser(params: DroidSdkTypes.AskUserRequestParams): DroidSdkAskUserRequest {
+  const seen = new Set<number>();
   const questions = (params.questions ?? []).map((question, index) => {
     const topic = typeof question.topic === "string" ? question.topic.trim() : "";
     const descriptions = Array.isArray(question.optionDescriptions) ? question.optionDescriptions : [];
@@ -21,8 +22,15 @@ export function summarizeDroidAskUser(params: DroidSdkTypes.AskUserRequestParams
         ...(typeof description === "string" && description.trim().length ? { description: description.trim() } : {}),
       }];
     });
+    // The SDK accepts repeated indexes. Keep them on the wire, but give each
+    // card field its own key, including when a positional fallback collides.
+    const sdkIndex = question.index ?? index + 1;
+    const id = seen.has(sdkIndex) ? `q_${sdkIndex}_${index + 1}` : `q_${sdkIndex}`;
+    seen.add(sdkIndex);
     return {
-      id: `q_${question.index ?? index + 1}`,
+      id,
+      index: sdkIndex,
+      ...(question.multiSelect === true ? { multiSelect: true } : {}),
       ...(topic.length ? { header: topic } : {}),
       question: question.question,
       ...(options.length ? { options } : {}),

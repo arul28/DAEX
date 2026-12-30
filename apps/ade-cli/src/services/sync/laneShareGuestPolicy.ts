@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import {
   LANE_SHARE_GUEST_MAX_TYPED_LINE_CHARS,
   laneShareDisplayName,
+  laneShareGuestConnectionRefusal,
   laneShareRightsEnded,
   type LaneShareRights,
 } from "../../../../desktop/src/shared/laneShareRights";
@@ -225,7 +226,7 @@ export const LANE_SHARE_GUEST_COMMANDS: Readonly<Record<string, LaneShareGuestCo
     needs: (rights) => rights.speak.drafts,
     kind: "write",
   },
-  "chat.updateDraft": { scope: "none", args: ["id", "text"], needs: (rights) => rights.speak.drafts, kind: "write" },
+  "chat.updateDraft": { scope: "none", args: ["id", "text", "expectedUpdatedAt", "expectedStatus"], needs: (rights) => rights.speak.drafts, kind: "write" },
   "chat.deleteDraft": { scope: "none", args: ["id"], needs: (rights) => rights.speak.drafts, kind: "write" },
   "chat.send": { scope: "session", kinds: CHAT, args: ["text", "clientSendId"], needs: (rights) => rights.speak.send, kind: "write" },
   "chat.steer": { scope: "session", kinds: CHAT, args: ["text", "dispatchMode", "clientSendId"], needs: (rights) => rights.speak.steer, kind: "write" },
@@ -530,8 +531,15 @@ export function evaluateLaneShareGuestCommand(args: {
   | { ok: true; args: Record<string, unknown>; rule: LaneShareGuestCommandRule; session: LaneShareGuestSessionInfo | null }
   | { ok: false; refusal: LaneShareGuestRefusal } {
   if (!isLaneShareGuestCommand(args.action)) return refusal();
+  // Dropping the payer while keeping modelId would turn a reconnect into
+  // an ordinary guest edit.
+  if (Object.hasOwn(args.args, "openCodeReconnect")) return refusal();
   const rule = LANE_SHARE_GUEST_COMMANDS[args.action]!;
   if (!rule.needs(args.role.rights)) return refusal("Your access to this shared lane does not include this.", "lane_share_right_missing");
+  if (["chat.create", "chat.updateSession", "work.startCliSession"].includes(args.action)) {
+    const problem = laneShareGuestConnectionRefusal(args.args);
+    if (problem) return refusal(problem);
+  }
   // Only the listed arguments survive. The conditional list reply (`{
   // signature, notModified }` with no rows) cannot be filtered row by row, so
   // its flags are not listed and a guest always gets the plain list.

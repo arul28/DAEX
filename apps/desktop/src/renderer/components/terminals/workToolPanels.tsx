@@ -78,8 +78,9 @@ function loadOnUse<C extends ComponentType<any>>(load: () => Promise<C>): { Pane
         return component;
       },
       (error: unknown) => {
-        // A chunk that failed to load may load on the next try.
-        pending = null;
+        // Vite marks failed CSS preloads as seen; keep those rejected so explicit open triggers chunk recovery.
+        const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+        if (!/Unable to preload CSS for/i.test(message)) pending = null;
         throw error;
       },
     );

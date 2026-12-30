@@ -2,16 +2,13 @@
  * The person's sign-ins for cloud machines, as the account vault keeps them.
  * A new cloud machine never gets them in its env (the Worker and the host
  * would see them): its brain reads them from the vault
- * (providerLogins/providerLoginApplyPass.ts, claudePass/claudePassSync.ts).
- * No terminal and no Electron here, so the desktop and the brain both read it. Claude's sign-in
- * that makes its token is cloudClaudeSignIn.ts.
+ * (providerLogins/providerLoginApplyPass.ts). Old Claude records can only be removed.
  *
  * One vault item per sign-in, so two windows saving different keys never
  * overwrite each other. A value is never logged or returned to a window.
  */
 
 import {
-  CLAUDE_TOKEN_PATTERN,
   CLOUD_KEY_API_STORE_KIND,
   CLOUD_SIGN_INS,
   cloudKeyApiStoreRows,
@@ -63,14 +60,12 @@ function apiStoreOf(vaults: CloudSignInVaults, id: CloudSignInId, logger?: Logge
 }
 
 /** The key a sign-in's item holds now; null when none or unreadable (the removal then keeps a computer's own key). */
-async function heldToken(vault: CloudVault, id: CloudSignInId): Promise<string | null> {
-  return await vault.get().then((read) => (read.ok ? parseStored(id, read.value)?.token ?? null : null), () => null);
+async function heldToken(vault: CloudVault): Promise<string | null> {
+  return await vault.get().then((read) => (read.ok ? parseStored(read.value)?.token ?? null : null), () => null);
 }
 
-// The stored form (vault keys, values, the token pattern) is shared with the account server (shared/cloudSignIns.ts).
-
-function parseStored(id: CloudSignInId, raw: string | null): StoredCloudSignIn | null {
-  const parsed = parseCloudSignIn(raw, (token) => id !== "claude" || CLAUDE_TOKEN_PATTERN.test(token));
+function parseStored(raw: string | null): StoredCloudSignIn | null {
+  const parsed = parseCloudSignIn(raw);
   return parsed ? { v: 1, token: parsed.token, savedAt: parsed.savedAt ?? 0 } : null;
 }
 
@@ -81,18 +76,21 @@ export async function saveCloudSignIn(
   token: string,
   logger?: Logger,
 ): Promise<boolean> {
+  if (id === "claude") return false;
   const vault = vaults(cloudSignInVaultKey(id));
   if (!vault) return false;
   const ok = await vault.set(encodeCloudSignIn(token, Date.now())).catch(() => {
     logger?.warn?.("cloud.cloud_sign_in_save_threw", { id, reason: "vault_write_threw" });
     return false;
   });
-  if (!ok) logger?.warn?.("cloud.cloud_sign_in_save_failed", { id });
-  // Best effort: the `cloud-key-<id>` item stays the copy older cloud computers read, so a failed mirror loses nothing.
-  else if (id !== "claude" && !(await mirrorCloudKeyToApiStore(apiStoreOf(vaults, id, logger), id, token))) {
-    logger?.warn?.("cloud.cloud_key_mirror_failed", { id });
+  if (!ok) {
+    logger?.warn?.("cloud.cloud_sign_in_save_failed", { id });
+    return false;
   }
-  return ok;
+  // Cloud computers read this mirror first. A stale value would shadow the new key.
+  const mirrored = await mirrorCloudKeyToApiStore(apiStoreOf(vaults, id, logger), id, token).catch(() => false);
+  if (!mirrored) logger?.warn?.("cloud.cloud_key_mirror_failed", { id });
+  return mirrored;
 }
 
 /** Forgets one sign-in. False when the account refused. */
@@ -106,7 +104,7 @@ export async function removeCloudSignIn(
   // The key it held, so the one store's copy of the same key goes with it. The
   // copy goes first: the item names the key, so a failed removal can be tried again.
   if (id !== "claude") {
-    const held = await heldToken(vault, id);
+    const held = await heldToken(vault);
     if (!(await unmirrorCloudKeyFromApiStore(apiStoreOf(vaults, id, logger), id, held))) {
       logger?.warn?.("cloud.cloud_key_unmirror_failed", { id });
       return false;
@@ -122,16 +120,16 @@ type ReadResult = { id: CloudSignInId; stored: StoredCloudSignIn | null; readabl
 
 async function readAll(vaults: CloudSignInVaults | null, logger: Logger): Promise<ReadResult[] | null> {
   // Signed out of ADE: there is no account to read.
-  if (!vaults?.(cloudSignInVaultKey("claude"))) return null;
+  if (!vaults) return null;
   return await Promise.all(CLOUD_SIGN_INS.map(async ({ id }): Promise<ReadResult> => {
     const vault = vaults(cloudSignInVaultKey(id));
     if (!vault) return { id, stored: null, readable: false };
     try {
       const read = await vault.get();
       if (!read.ok) return { id, stored: null, readable: false };
-      const stored = parseStored(id, read.value);
+      const stored = parseStored(read.value);
       // A key saved on a computer's Providers page is ADE Cloud's key too (the one store).
-      const keys = stored || id === "claude" ? null : cloudKeyApiStoreRows(id);
+      const keys = stored ? null : cloudKeyApiStoreRows(id);
       const inApiStore = keys
         ? Boolean((await readApiStore(vaults, keys.cloud, id, logger)) || (await readApiStore(vaults, keys.own, id, logger)))
         : false;
@@ -148,7 +146,7 @@ async function readAll(vaults: CloudSignInVaults | null, logger: Logger): Promis
 export async function readCloudSignIns(
   vaults: CloudSignInVaults | null,
   logger?: Logger,
-): Promise<Pick<CloudSignInStatus, "saved" | "unknown">> {
+): Promise<CloudSignInStatus> {
   const results = await readAll(vaults, logger);
   return {
     saved: CLOUD_SIGN_INS.map(({ id }) => {

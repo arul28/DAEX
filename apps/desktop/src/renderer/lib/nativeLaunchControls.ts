@@ -276,8 +276,8 @@ export function applyUnifiedPermissionToNativeControls(
   modelId: string,
   mode: AgentChatPermissionMode,
   current: NativeControlState,
+  provider = resolveChatRuntimeProvider(modelId),
 ): NativeControlState {
-  const provider = resolveChatRuntimeProvider(modelId);
   const next = { ...current, cursorConfigValues: { ...current.cursorConfigValues } };
 
   if (provider === "claude") {

@@ -16,6 +16,9 @@ struct WorkActivityIndicator: View {
   let isStreaming: Bool
   var toolCount: Int = 0
   var onOpenActivity: (() -> Void)? = nil
+  /// The chat's machine and agent, to read how far an agent's first setup is.
+  var agentSetupHost: ProviderAccountsHost? = nil
+  var agentSetupProvider: String? = nil
 
   /// Anchors the elapsed label to when the streaming turn began. Held in
   /// `@State` so it survives transcript re-renders; only re-derived when the
@@ -29,6 +32,8 @@ struct WorkActivityIndicator: View {
   /// `TimelineView` is immune to that, auto-pauses off-screen, and writes no
   /// per-tick `@State` so it can't trigger a transcript re-render storm.
   @State private var turnStart: Date?
+  /// Percent of the agent's first download, while the turn waits for it.
+  @State private var agentSetupPercent: Int?
 
   @ViewBuilder
   var body: some View {
@@ -42,7 +47,7 @@ struct WorkActivityIndicator: View {
         let statusContent = ViewThatFits(in: .horizontal) {
           HStack(spacing: 8) {
             activityLabel(presentation: presentation, elapsed: elapsed)
-            if let detail = presentation.detail {
+            if let detail = presentation.initializesAgent ? agentSetupPercent.map({ "\($0)%" }) : presentation.detail {
               Text(detail)
                 .font(.caption2.monospaced())
                 .foregroundStyle(ADEColor.textMuted)
@@ -83,6 +88,30 @@ struct WorkActivityIndicator: View {
       }
       .onAppear { syncTurnStart() }
       .onChange(of: transcript.count) { _, _ in syncTurnStart() }
+      .task(id: presentation.initializesAgent) {
+        await followAgentSetup(presentation.initializesAgent)
+      }
+    }
+  }
+
+  /// Reads the agent's download about once a second, only while the turn waits
+  /// for it. A read with no answer keeps the last percentage and is asked again;
+  /// a download that ended leaves the line without one. `downloading` is also
+  /// true while an older copy is still on disk (`state` is then "ready").
+  private func followAgentSetup(_ initializing: Bool) async {
+    agentSetupPercent = nil
+    guard initializing, let agentSetupHost, let agentSetupProvider else { return }
+    while !Task.isCancelled {
+      let status = await workPinnedToolStatus(provider: agentSetupProvider, host: agentSetupHost)
+      guard !Task.isCancelled else { return }
+      if let status {
+        guard status.downloading == true || status.state == "downloading" else {
+          agentSetupPercent = nil
+          return
+        }
+        agentSetupPercent = status.percent
+      }
+      try? await Task.sleep(nanoseconds: 1_000_000_000)
     }
   }
 
@@ -184,12 +213,15 @@ struct WorkActivityIndicator: View {
     let detail: String?
     let tint: Color
     let kind: DaexActivityKind
+    /// The turn waits while its machine gets the agent for the first time.
+    let initializesAgent: Bool
 
-    init(label: String, detail: String?, tint: Color, kind: DaexActivityKind = .working) {
+    init(label: String, detail: String?, tint: Color, kind: DaexActivityKind = .working, initializesAgent: Bool = false) {
       self.label = label
       self.detail = detail
       self.tint = tint
       self.kind = kind
+      self.initializesAgent = initializesAgent
     }
 
     var accessibilityLabel: String {
@@ -224,6 +256,7 @@ struct WorkActivityIndicator: View {
     endedTurnIds: Set<String>,
     hiddenLedgerItemIds: Set<String>
   ) -> Presentation? {
+    if let wait = agentSetupWait(fromSortedTranscript: sortedTranscript) { return wait }
     let workingFallback = Presentation(label: "Working", detail: nil, tint: ADEColor.accent, kind: .working)
     // Helpers that stand by now: what they did before is over too.
     var parkedHelperIds: Set<String> = []
@@ -372,6 +405,27 @@ struct WorkActivityIndicator: View {
     }
 
     return workingFallback
+  }
+
+  /// "Initializing Codex…" while that notice is the newest event of the chat
+  /// (desktop `deriveAgentSetupWait`). A message sent during the wait does not
+  /// end it. A machine on an older version still writes "Getting Codex ready";
+  /// it reads the same.
+  private static func agentSetupWait(fromSortedTranscript sortedTranscript: [WorkChatEnvelope]) -> Presentation? {
+    for envelope in sortedTranscript.reversed() {
+      switch envelope.event {
+      case .userMessage:
+        continue
+      case .systemNotice(let kind, let message, _, _, _) where kind == AgentChatNoticeKind.agentDownload.rawValue:
+        let label = message.trimmingCharacters(in: .whitespacesAndNewlines)
+          .replacingOccurrences(of: "^Getting (.+) ready$", with: "Initializing $1", options: .regularExpression)
+        guard !label.isEmpty else { return nil }
+        return Presentation(label: "\(label)…", detail: nil, tint: ADEColor.accent, kind: .working, initializesAgent: true)
+      default:
+        return nil
+      }
+    }
+    return nil
   }
 
   static func endedTurnId(from envelope: WorkChatEnvelope) -> String? {

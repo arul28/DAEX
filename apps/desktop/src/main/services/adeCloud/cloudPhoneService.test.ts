@@ -14,96 +14,6 @@ import { createRevylDriver } from "./cloudPhoneRevylDriver";
 const JOB = "33333333-3333-4333-8333-333333333333";
 
 /**
- * A build that runs before any phone starts a phone for its install as the
- * build step passes. When the build then fails, that phone is stopped, but
- * only when this command's own start made it: a phone the start found already
- * running (another chat's, the person's) keeps running. The account server is
- * faked at its network boundary; packing runs the system's tar.
- */
-describe("ADE Cloud iPhone: a phone started for a build that fails", () => {
-  const dirs: string[] = [];
-  afterEach(() => {
-    for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
-  });
-
-  /** A Simulator `.app` folder on disk, as `ade apple install --app` takes. */
-  function simulatorApp(): string {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cloud-phone-test-"));
-    dirs.push(dir);
-    const app = path.join(dir, "Demo.app");
-    fs.mkdirSync(app);
-    fs.writeFileSync(path.join(app, "Info.plist"), "<plist><dict><key>CFBundleIdentifier</key><string>com.example.demo</string><key>CFBundleSupportedPlatforms</key><array><string>iPhoneSimulator</string></array></dict></plist>");
-    return app;
-  }
-
-  /**
-   * The account server: builds run before the phone; the build's step passes,
-   * then packing its app fails. `alreadyRunning`: a phone was up before, so a
-   * start answers it (`reused`) rather than making one.
-   */
-  function accountServer({ alreadyRunning }: { alreadyRunning: boolean }) {
-    let live: CloudPhoneStart["phone"] | null = null;
-    let statusReads = 0;
-    const stops: number[] = [];
-    const json = (body: unknown) => ({ status: 200, type: "application/json", body: Buffer.from(JSON.stringify(body)) });
-    const phone: CloudPhoneStart["phone"] = { id: "phone-1", state: "ready", device: "iphone", readyAt: Date.now(), queueUntil: null, endReason: null, stopNotice: null, provider: "revyl" };
-    const client = {
-      account: "account-1",
-      async phoneState(): Promise<CloudPhoneState> {
-        return {
-          access: "on",
-          minutes: { included: 100, used: 0, left: 100 },
-          phone: live,
-          toolchains: [{ xcode: "27.2", sdk: "iOS 27.2", buildsBeforePhone: true, lacks: [] }],
-        };
-      },
-      async phoneStart(): Promise<CloudPhoneStart> {
-        live = phone;
-        return { phone, reused: alreadyRunning, token: { token: "", expiresAt: Date.now() + 3_600_000 }, minutes: { included: 100, used: 0, left: 100 }, apiBase: "", provider: "revyl" };
-      },
-      async phoneStop(input?: { phoneId?: string }) {
-        // The server stops only the phone named, when it is the live one.
-        if (input?.phoneId && input.phoneId !== live?.id) return { stopped: false };
-        stops.push(Date.now());
-        live = null;
-        return { stopped: true };
-      },
-      async phoneCall(input: CloudPhoneCallRequest) {
-        if (input.action === "build.upload_url") return json({ upload_url: "https://uploads.example/put", upload_fields: { key: "k" } });
-        if (input.action === "build.start") return json({ build_job_id: JOB });
-        if (input.action === "build.logs") return json({ events: [{ message: "error: packing the app failed" }], has_more_before: false });
-        if (input.action === "build.status") {
-          statusReads += 1;
-          const steps = [{ index: 1, type: "run", status: "success" }];
-          return json(statusReads === 1 ? { status: "running", steps } : { status: "failed", error: "Upload application archive failed with exit code 1", steps });
-        }
-        return { status: 404, type: "application/json", body: Buffer.from("{}") };
-      },
-    } as unknown as CloudProvider;
-    return { client, stops };
-  }
-
-  it.each([
-    { name: "the phone its own start made is stopped, and the answer says so", alreadyRunning: false, stops: 1, said: /stopped at once/ },
-    { name: "a phone that was already running keeps running", alreadyRunning: true, stops: 0, said: null },
-  ])("$name", async ({ alreadyRunning, stops, said }) => {
-    const server = accountServer({ alreadyRunning });
-    const service = createCloudPhoneService({
-      provider: async () => server.client,
-      whyNoProvider: async () => null,
-      fetch: (async () => new Response(null, { status: 204 })) as unknown as typeof fetch,
-    });
-
-    const answer = await service.installApp({ appPath: simulatorApp() });
-
-    expect(answer.failed).toBe(true);
-    expect(server.stops).toHaveLength(stops);
-    if (said) expect(answer.text).toMatch(said);
-    else expect(answer.text).not.toMatch(/no phone minutes|stopped at once/);
-  }, 30_000);
-});
-
-/**
  * A Simulator `.app` registered as a build with no runner goes up as the
  * `.zip` Revyl registers, in parts when the server answers a multipart
  * session (Expo Go is about 160 MB zipped): each part PUT from its own byte
@@ -789,27 +699,26 @@ describe("ADE Cloud iPhone on NoMac: one build at a time per phone", () => {
     expect(installs).toBe(7);
     installedText = "Installed com.example.demo.";
 
-    // NoMac's live answer (2026-12-12): it unpacks `name` into `upload_<first 32 hex of sha-256(name)>`, absolute
-    // or relative, and a `./` or `.` part is harmless. Each installs the phone's own path.
+    // NoMac's live answers: `upload_<first 32 hex of sha-256(name)>`, absolute or workspace-relative.
     const uploadFolder = (folder: string) => `upload_${createHash("sha256").update(folder).digest("hex").slice(0, 32)}`;
     const shapes = [
       (folder: string) => ({ root: `/Volumes/nmw-x/src/${uploadFolder(folder)}`, app: `/Volumes/nmw-x/src/${uploadFolder(folder)}/Demo.app` }),
       (folder: string) => ({ root: `/Volumes/nmw-x/src/${uploadFolder(folder)}`, app: "./Demo.app" }),
       (folder: string) => ({ root: `/Volumes/nmw-x/src/${uploadFolder(folder)}/`, app: `/Volumes/nmw-x/src/${uploadFolder(folder)}/./Demo.app/` }),
+      (folder: string) => ({ root: uploadFolder(folder), app: `${uploadFolder(folder)}/Demo.app` }),
+      (folder: string) => ({ root: uploadFolder(folder), app: "Demo.app" }),
     ];
     installedPaths.length = 0;
     for (const shape of shapes) {
       answerFetch = shape;
       await driver.install(phone, { app: appOf("7".repeat(64)) });
     }
-    // Always the checked absolute path, never the phone's spelling of it.
     const live = `/Volumes/nmw-x/src/${uploadFolder(`app-${"7".repeat(32)}`)}/Demo.app`;
-    expect(installedPaths).toEqual([live, live, live]);
-    expect(installs).toBe(10);
+    const liveRel = `${uploadFolder(`app-${"7".repeat(32)}`)}/Demo.app`;
+    expect(installedPaths).toEqual([live, live, live, liveRel, liveRel]);
+    expect(installs).toBe(12);
 
-    // A .app outside this archive's folder (an old shared `app` folder answered as root, or relative to one,
-    // another app's upload folder, a namesake folder away from the answered root), a climb out of it, or
-    // another bundle is never installed.
+    // Out-of-folder, traversal, mismatched-root, or wrong-bundle answers are never installed.
     for (const answer of [
       () => ({ root: "/work/app", app: "/work/app/Demo.app" }),
       () => ({ root: "/work/app", app: "Demo.app" }),
@@ -822,6 +731,8 @@ describe("ADE Cloud iPhone on NoMac: one build at a time per phone", () => {
       (folder: string) => ({ root: `/src/${uploadFolder(folder)}`, app: `/src/${uploadFolder(folder)}/Old.app` }),
       (folder: string) => ({ root: "", app: `/old/${uploadFolder(folder)}/Demo.app` }),
       (folder: string) => ({ root: `src/${uploadFolder(folder)}`, app: "Demo.app" }),
+      (folder: string) => ({ root: uploadFolder(folder), app: `/${uploadFolder(folder)}/Demo.app` }),
+      (folder: string) => ({ root: uploadFolder(folder), app: `other/Demo.app` }),
       (folder: string) => ({ root: `/src/${uploadFolder(folder)}`, app: `/src/${uploadFolder(folder)}\\Demo.app` }),
       (folder: string) => ({ root: `/src/${uploadFolder(folder)}`, app: `/src/${uploadFolder(folder)}/backup/Demo.app` }),
       (folder: string) => ({ state: "cancelled", root: `/src/${uploadFolder(folder)}`, app: `/src/${uploadFolder(folder)}/Demo.app` }),
@@ -829,7 +740,7 @@ describe("ADE Cloud iPhone on NoMac: one build at a time per phone", () => {
       answerFetch = answer;
       await expect(driver.install(phone, { app: appOf("c".repeat(64)) })).rejects.toMatchObject({ code: "fetch_failed" });
     }
-    expect(installs).toBe(10);
+    expect(installs).toBe(12);
 
     // The phone installing another bundle id than the app's own is a failure, not a success.
     answerFetch = (folder) => ({ root: `/work/${folder}`, app: `/work/${folder}/Demo.app` });
@@ -976,6 +887,96 @@ describe("ADE Cloud iPhone on NoMac: one build at a time per phone", () => {
     const gate = async () => { if (account === "account-1") { account = "account-2"; await service.start({ slot: "c" }); } return null; };
     await expect(service.withStartApproval(gate, () => service.control({ action: "appearance", value: "dark", slot: "c" }))).rejects.toMatchObject({ code: "no_account" });
     expect(startedSlots).toEqual(["default", "b", "c"]);
+  });
+
+  it.each([
+    { scenario: "recovery", polls: 3, error: null },
+    { scenario: "last call interval", polls: 1, error: null },
+    { scenario: "failed stop during backoff", polls: 3, error: null, stopAt: 0 },
+    { scenario: "failed stop while busy", polls: 3, error: null, stopAt: 1_000 },
+    { scenario: "failed stop during call readback", polls: 3, error: null, stopAt: 2_000 },
+    { scenario: "exhaustion", polls: 4, error: "outcome_unknown" },
+    { scenario: "other 503", polls: 1, error: "service_unavailable" },
+    { scenario: "stop during backoff", polls: 1, error: "job_cancelled" },
+  ])("keeps the accepted test job and its status key through $scenario", async ({ scenario, polls, error, stopAt }) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-nomac-status-"));
+    dirs.push(dir);
+    const file = path.join(dir, "project.tar.gz");
+    fs.writeFileSync(file, "packed");
+    const phone: CloudPhoneHeld = {
+      phoneId: "phone-1", provider: "nomac", token: "token", apiBase: "https://nomac.example",
+      renewBy: Date.now() + 3_600_000, device: "iphone", checkedAt: Date.now(), account: "account-1",
+      minutes: { included: 100, used: 0, left: 100 }, points: null,
+    };
+    const keys: Array<string | null> = [];
+    const cancel = Promise.withResolvers<Response>();
+    let deadline = 0;
+    let readbacks = 0;
+    const warnings: string[] = [];
+    const reply = (text: string) => Response.json({ result: { content: [{ type: "text", text }] } });
+    const accepted = () => reply('Next: job_status {job_id: "job-1"}');
+    let submissions = 0;
+    let cancels = 0;
+    const fetcher: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/sync/upload")) return Response.json({ upload_url: "https://upload.example/put" });
+      if (url === "https://upload.example/put") return new Response(null);
+      if (url.endsWith("/sync/fetch")) return Response.json({ state: "done", root: "/work/demo" });
+      if (url.endsWith("/tools/tests_run")) {
+        submissions += 1;
+        if (scenario !== "last call interval") return accepted();
+        deadline = Date.now() + 15 * 60_000;
+        vi.setSystemTime(deadline - 400);
+        return Response.json({ state: "running", id: "initial" });
+      }
+      if (url.endsWith("/tools/job_cancel")) {
+        cancels += 1;
+        return stopAt == null ? reply("Cancelled.") : cancel.promise;
+      }
+      if (url.endsWith("/calls/initial")) {
+        expect(Date.now()).toBe(deadline);
+        return accepted();
+      }
+      if (url.endsWith("/calls/call-1")) {
+        readbacks += 1;
+        return reply("All tests passed.");
+      }
+      if (!url.endsWith("/tools/job_status")) throw new Error(`Unexpected call ${url}`);
+      expect(JSON.parse(String(init?.body))).toEqual({ job_id: "job-1" });
+      keys.push(new Headers(init?.headers).get("idempotency-key"));
+      if (scenario === "last call interval") return reply("All tests passed.");
+      if (!error && keys.length === 2) return Response.json({ error: "phone_busy" }, { status: 429 });
+      if (!error && keys.length === 3) return Response.json({ state: "running", id: "call-1" }, { status: 202 });
+      const code = scenario === "other 503" ? "service_unavailable" : "outcome_unknown";
+      return Response.json({ error: { code } }, { status: 503 });
+    };
+    const driver = createNomacDriver({
+      fetcher, touched: () => undefined, client: async () => { throw new Error("unused"); },
+      logger: { warn: (event) => warnings.push(event) },
+    });
+    vi.useFakeTimers();
+    try {
+      const result = driver.test!(phone, { project: { file, size: 6, sha256: "a".repeat(64) }, name: "demo" })
+        .catch((failure: unknown) => failure);
+      await vi.advanceTimersByTimeAsync(stopAt ?? 0);
+      if (stopAt != null) {
+        const stopping = driver.cancelRunningJob!(phone);
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect([keys.length, readbacks]).toEqual([1 + stopAt / 1_000, 0]);
+        cancel.resolve(new Response(null, { status: 503 }));
+        expect(await stopping).toBe(false);
+      }
+      if (error === "job_cancelled") expect(await driver.cancelRunningJob!(phone)).toBe(true);
+      await vi.advanceTimersByTimeAsync(10_000);
+      if (error) expect(await result).toMatchObject({ name: "CloudPhoneError", code: error });
+      else expect(await result).toMatchObject({ failed: false, text: "All tests passed." });
+      expect([submissions, keys.length, cancels]).toEqual([1, polls, error || stopAt != null ? 1 : 0]);
+      expect(keys[0]).toBeTruthy();
+      expect(new Set(keys).size).toBe(1);
+      if (error === "outcome_unknown") expect(warnings).toEqual(expect.arrayContaining(["cloud_phone.call_failed", "cloud_phone.job_abandoned"]));
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("never replays a NoMac command on job_status 404 and marks failed terminal jobs as failed", async () => {

@@ -1,4 +1,5 @@
 import { BATCH_SOURCE_CHECK_TIMEOUT_MS } from "../../../shared/readTimeoutPolicy";
+import { assertConnectionRouteSupport, connectionRoutesEnabled } from "../../../shared/connectionRouteCapability";
 import { isWorkToolShowSurface } from "../../../shared/types/workToolShow";
 import type { SyncWorkToolShowPayload } from "../../../shared/types/sync";
 import type {
@@ -18,6 +19,7 @@ import type {
   SyncMacDesktopStreamRecordPayload,
   SyncMobileProjectSummary,
   SyncProjectCatalogPayload,
+  SyncProjectHostChangedPayload,
   SyncProjectSwitchResultPayload,
   SyncProjectActionResultPayload,
   SyncProjectCloneRequestEnvelope,
@@ -65,6 +67,7 @@ import {
   type WebRelayAccess,
 } from "./relayPolicy";
 import {
+  normalizeCommandRoutingFeatures,
   platformFromNavigator,
   SyncConnection,
   SyncConnectionError,
@@ -75,6 +78,7 @@ import {
   sharedDefaultIndexedDbStorage,
   WebClientEnvStore,
   type WebClientEnvironmentRecord,
+  type WebClientPairing,
   type WebClientEnvironmentPruneResult,
   type WebClientStorage,
 } from "./envStore";
@@ -90,6 +94,13 @@ import {
   releaseProjectHostRecoveryClient,
 } from "./projectHostRecoveryStore";
 import { BRAND } from "../../../shared/brand";
+
+/**
+ * The runtime commands whose answer is the same from every project of a
+ * computer. Runtime scope alone does not say so: a terminal, a Cloud card and
+ * the GitHub activity are the asked project's own.
+ */
+const COMPUTER_OWNED_COMMAND = /^(?:ai\.|providerLogins\.|usage\.(?:get|refresh|note)Quota)/;
 
 export class AdeSyncError extends Error {
   constructor(message: string, readonly code: string, readonly details?: unknown) {
@@ -115,6 +126,12 @@ export type AdeSyncActiveProjectChange = Readonly<{
   catalog: SyncProjectCatalogPayload;
 }>;
 
+export type AdeSyncTablesChangedMeta = Readonly<{
+  source: "in_place_project_switch";
+  projectId: string;
+  sameProject: boolean;
+}>;
+
 export type WebAccountSessionLease = Readonly<{
   userId: string;
   generation: number;
@@ -123,6 +140,13 @@ export type WebAccountSessionLease = Readonly<{
 export type SendCommandOptions = {
   projectId?: string | null;
   timeoutMs?: number;
+  /**
+   * Resends a command whose answer was lost, once the first send has settled:
+   * for the same id, action and args the machine joins the running command or
+   * replays its answer (kept 30 minutes), so it does not run twice. A new id
+   * when omitted; one that is still waiting is refused.
+   */
+  commandId?: string;
   /** Called once when the machine accepts the command (its `command_ack`). */
   onAccepted?: () => void;
 };
@@ -195,7 +219,6 @@ type TerminalInputOperation = {
 type ClientEvents = {
   status: AdeSyncClientStatus;
   brainStatus: SyncBrainStatusPayload;
-  tablesChanged: Set<string>;
   chatEvent: SyncChatEventPayload;
   macDesktopStreamRecord: SyncMacDesktopStreamRecordPayload;
   macDesktopStreamEnded: SyncMacDesktopStreamEndedPayload;
@@ -207,6 +230,7 @@ type ClientEvents = {
   accountProjectsChanged: null;
   projectCatalog: SyncProjectCatalogPayload;
   activeProjectChanged: AdeSyncActiveProjectChange;
+  foregroundResumed: { hiddenMs: number; online: boolean };
 };
 
 type ListenerMap = {
@@ -226,6 +250,7 @@ const LONG_RUNNING_COMMAND_TIMEOUT_MS: ReadonlyMap<string, number> = new Map([
     "lanes.create",
     "lanes.importBranch",
     "lanes.restoreDeleted",
+    "lanes.deleteGithubBranch",
     "lanes.unarchive",
     "lanes.archiveAndReclaim",
     "lanes.delete",
@@ -275,6 +300,16 @@ function longRunningCommandTimeout(action: string, args: Record<string, unknown>
   return LONG_RUNNING_COMMAND_TIMEOUT_MS.get(action);
 }
 const DEFAULT_RESTORATION_TIMEOUT_MS = 15_000;
+const IN_PLACE_PROJECT_SWITCH_TIMEOUT_MS = 10_000;
+const FULL_PROJECT_SWITCH_INVALIDATION_TABLES = [
+  "lanes",
+  "sessions",
+  "agent_chats",
+  "pull_requests",
+  "files",
+  "github",
+  "rebase",
+] as const;
 const DEFAULT_TERMINAL_INPUT_ACK_TIMEOUT_MS = 2_000;
 const DEFAULT_TERMINAL_INPUT_MAX_ATTEMPTS = 4;
 const DEFAULT_TERMINAL_INPUT_RETRY_WINDOW_MS = 30_000;
@@ -329,6 +364,24 @@ function terminalPayloadRange(
 /** The shortest gap between two of this client's requests to host its own project again. */
 const OWN_PROJECT_REASSERT_MIN_MS = 15_000;
 
+type ReassertProgress = { stage: "switch_request" | "persist_environment" | "reconnect" };
+
+function reassertFailureReason(error: unknown) {
+  if (error instanceof WebRelayAuthRequiredError) return "auth";
+  if (error instanceof SyncConnectionError) return "connection_failed";
+  if (!(error instanceof AdeSyncError)) return "error";
+  switch (error.code) {
+    case "project_switch_failed": return "refused";
+    case "project_changed": return "project_changed";
+    case "timeout": return "timeout";
+    case "restoration_missing": return "restoration_missing";
+    case "not_connected":
+    case "disconnected":
+    case "connection_lost_outcome_unknown": return "disconnected";
+    default: return "error";
+  }
+}
+
 function openProjectFromCatalog(projects: SyncMobileProjectSummary[] | undefined): string | null {
   return projects?.find((project) => project.isOpen)?.id ?? projects?.[0]?.id ?? null;
 }
@@ -348,6 +401,28 @@ function mapRelayAuthError(error: unknown): never {
 function timeout<T>(pending: PendingRequest<T>, requests: Map<string, PendingRequest<T>>, requestId: string): void {
   requests.delete(requestId);
   pending.reject(new AdeSyncError(`Timed out waiting for ${BRAND.NAME} machine response.`, "timeout"));
+}
+
+/**
+ * The project this page moved each environment to, until the saved environment
+ * names it. Shared by the clients: a parked machine can come back on another one.
+ */
+const unsavedProjects = new Map<string, { projectId: string }>();
+
+/**
+ * One queue of environment writes per store. The clients of a page share the
+ * store, and each write reads the record first, so two queues could undo each
+ * other's change.
+ */
+const environmentWriteQueues = new WeakMap<object, { tail: Promise<void> }>();
+
+function environmentWriteQueue(storage: object): { tail: Promise<void> } {
+  let queue = environmentWriteQueues.get(storage);
+  if (!queue) {
+    queue = { tail: Promise.resolve() };
+    environmentWriteQueues.set(storage, queue);
+  }
+  return queue;
 }
 
 export class AdeSyncClient {
@@ -407,7 +482,19 @@ export class AdeSyncClient {
   private readonly terminalInputQueue: TerminalInputOperation[] = [];
   private terminalInputQueueBytes = 0;
   private streamSubscriptionsPaused = false;
-  private environmentPersistenceTail: Promise<void> = Promise.resolve();
+  private disposed = false;
+  private projectSwitchTail: Promise<void> = Promise.resolve();
+  /** Switches sent over the live socket whose new project is not applied here yet. */
+  private inPlaceProjectSwitchesInProgress = 0;
+  private readonly inPlaceProjectSwitchWaiters = new Map<string, {
+    resolve: (event: { payload: SyncProjectHostChangedPayload; requestId: string | null } | null) => void;
+    requestId: string;
+    targetProjectId: string;
+    generation: number;
+    envId: string | null;
+    timer: ReturnType<typeof setTimeout>;
+  }>();
+  private readonly environmentWrites: { tail: Promise<void> };
   private readonly restorationTimeoutMs: number;
   private readonly terminalInputAckTimeoutMs: number;
   private readonly terminalInputMaxAttempts: number;
@@ -421,10 +508,13 @@ export class AdeSyncClient {
     return () => { this.showListeners.delete(id); };
   }
 
+  private readonly tablesChangedListeners = new Set<
+    (tables: Set<string>, meta?: AdeSyncTablesChangedMeta) => void
+  >();
+
   private readonly listeners: ListenerMap = {
     status: new Set(),
     brainStatus: new Set(),
-    tablesChanged: new Set(),
     chatEvent: new Set(),
     macDesktopStreamRecord: new Set(),
     macDesktopStreamEnded: new Set(),
@@ -436,6 +526,7 @@ export class AdeSyncClient {
     accountProjectsChanged: new Set(),
     projectCatalog: new Set(),
     activeProjectChanged: new Set(),
+    foregroundResumed: new Set(),
   };
 
   constructor(options: {
@@ -449,7 +540,9 @@ export class AdeSyncClient {
     terminalInputMaxAttempts?: number;
     document?: Document | null;
   } = {}) {
-    this.envStore = new WebClientEnvStore(options.storage ?? sharedDefaultIndexedDbStorage());
+    const storage = options.storage ?? sharedDefaultIndexedDbStorage();
+    this.envStore = new WebClientEnvStore(storage);
+    this.environmentWrites = environmentWriteQueue(storage);
     this.connection = options.connection ?? new SyncConnection({
       socketFactory: options.socketFactory,
       transportOpenTimeoutMs: options.transportOpenTimeoutMs,
@@ -510,18 +603,61 @@ export class AdeSyncClient {
       });
       this.beginRestoration(payload);
     });
-    this.connection.on("pairingRejected", ({ envId }) => {
-      void this.removeEnvironment(envId).catch((error: unknown) => {
+    this.connection.on("pairingRejected", ({ envId, ...pairing }) => {
+      void this.removeEnvironmentIfMatching(envId, pairing).catch((error: unknown) => {
         captureError(error, { fingerprint: ["web-sync", "remove-rejected-pairing"] });
       });
     });
     this.connection.on("close", ({ code, reason }) => {
       this.ownProjectHeldAfterReassert = false;
+      this.cancelAllInPlaceProjectSwitchWaiters();
       this.invalidateGeneration(connectionLost(
         "Connection lost — outcome unknown. Check the current state before retrying.",
         "connection_lost_outcome_unknown",
         { closeCode: code, reason },
       ), { preserveTerminalInputs: true });
+    });
+    this.connection.on("projectHostChanged", (event) => {
+      // With a request id the host only confirms that it did not change.
+      if (event.requestId == null) this.handleProjectHostHandoff();
+      for (const waiter of this.inPlaceProjectSwitchWaiters.values()) {
+        if (
+          waiter.generation === this.clientGeneration
+          && waiter.envId === this.selectedEnvId
+          && (event.requestId === waiter.requestId || event.payload.projectId === waiter.targetProjectId)
+        ) {
+          this.inPlaceProjectSwitchWaiters.delete(waiter.requestId);
+          clearTimeout(waiter.timer);
+          waiter.resolve(event);
+          return;
+        }
+      }
+      // Unsolicited in-place project host handoff (triggered by another client):
+      // keep command descriptors & host metadata aligned with the new project host.
+      if (this.latestHello) {
+        this.latestHello = {
+          ...this.latestHello,
+          serverDbSiteId: event.payload.serverDbSiteId ?? this.latestHello.serverDbSiteId,
+          serverDbVersion: event.payload.serverDbVersion ?? this.latestHello.serverDbVersion,
+          features: normalizeCommandRoutingFeatures(
+            event.payload.features,
+            this.latestHello.features?.commandRouting?.actions,
+          ),
+        };
+      }
+    });
+    this.connection.on("foregroundResumed", (info) => {
+      if (this.readiness === "ready" && this.connection.isConnected()) {
+        // Re-assert active chat subscriptions with their current sequence
+        // cursor so any stream silently dropped during tab hibernation or host
+        // handoff resumes immediately without duplicate transcript bytes.
+        // Without a cursor the host answers with a whole snapshot, so such a
+        // chat relies on `foregroundResumed` listeners to read its tail again.
+        for (const subscription of this.chatSubscriptions.values()) {
+          if (subscription.sinceSeq != null) this.sendChatSubscribe(subscription, false);
+        }
+        this.emit("foregroundResumed", info);
+      }
     });
     this.connection.on("brainStatus", (payload) => {
       this.hostIdentity = { deviceId: payload.brain?.deviceId, deviceName: payload.brain?.deviceName };
@@ -548,7 +684,7 @@ export class AdeSyncClient {
         machineName: this.hostIdentity?.deviceName,
       });
     });
-    this.connection.on("tablesChanged", (tables) => this.emit("tablesChanged", tables));
+    this.connection.on("tablesChanged", (tables) => this.emitTablesChanged(tables));
     this.connection.on("projectCatalog", (payload) => {
       this.currentCatalog = payload;
       this.resolveProjectCatalog(payload, this.clientGeneration);
@@ -557,6 +693,9 @@ export class AdeSyncClient {
       if (openProject && openProject.id === this.activeProjectId && this.ownProjectReassertedAtMs > 0) {
         this.ownProjectHeldAfterReassert = true;
       }
+      // This browser's own in-place switch has not moved `activeProjectId` yet:
+      // a catalog that already names the target is not another client's move.
+      if (this.inPlaceProjectSwitchesInProgress > 0) return;
       // Moved away again after this browser asked for its project back, on the
       // same connection: another client wants this brain on its project. This
       // browser follows the brain, so the two do not keep moving it.
@@ -907,13 +1046,17 @@ export class AdeSyncClient {
     const previousEnvId = this.selectedEnvId;
     this.relayAccess = relayAccess;
     this.selectedEnvId = envId;
-    this.activeProjectId = environment.activeProjectId ?? null;
+    // The saved environment can still name the project left a moment ago.
+    this.activeProjectId = unsavedProjects.get(envId)?.projectId
+      ?? environment.activeProjectId
+      ?? null;
     this.currentCatalog = null;
     if (previousEnvId !== envId) {
       this.setHostUpdating(null);
       this.setHostUpdateBlock(null);
       this.setHostGoingAway(null);
     }
+    this.cancelAllInPlaceProjectSwitchWaiters();
     this.invalidateGeneration(connectionLost("Connection replaced.", "disconnected"), options);
     await this.envStore.setSelectedEnvId(envId);
     await this.connection.connect(
@@ -925,6 +1068,7 @@ export class AdeSyncClient {
   }
 
   disconnect(): void {
+    this.cancelAllInPlaceProjectSwitchWaiters();
     this.connection.disconnect({ reconnect: false });
     this.relayAccess = SIGNED_OUT_RELAY_ACCESS;
     this.currentCatalog = null;
@@ -946,6 +1090,20 @@ export class AdeSyncClient {
 
   async listEnvironments(): Promise<WebClientEnvironmentRecord[]> {
     return await this.envStore.listEnvironments();
+  }
+
+  async removeEnvironmentIfMatching(envId: string, expected: WebClientPairing) {
+    const generation = this.clientGeneration;
+    await this.drainEnvironmentPersistence();
+    const result = await this.envStore.removeEnvironmentIfMatching(envId, expected);
+    // The manager can reuse a released client while storage is busy.
+    if (result !== "changed" && generation === this.clientGeneration && this.selectedEnvId === envId) {
+      this.disconnect();
+      this.selectedEnvId = null;
+      this.activeProjectId = null;
+      this.emitStatus();
+    }
+    return result;
   }
 
   async removeEnvironment(envId: string): Promise<void> {
@@ -989,6 +1147,20 @@ export class AdeSyncClient {
     return this.connection.getStatus().state === "error" && this.connection.willReconnect();
   }
 
+  /** Whether a dropped link comes back by itself. False after a refusal, a disconnect, or a cloud computer going to rest. */
+  willReconnect(): boolean {
+    return this.connection.willReconnect();
+  }
+
+  /**
+   * Changes when someone disconnects, replaces or moves this connection, and
+   * stays the same while a dropped link dials again on its own. Work that may
+   * outlive a drop, but not a disconnect, compares it.
+   */
+  getLinkEpoch(): number {
+    return this.connection.getOperationGeneration();
+  }
+
   subscribe(listener: (status: AdeSyncClientStatus) => void): () => void {
     return this.on("status", listener);
   }
@@ -999,8 +1171,14 @@ export class AdeSyncClient {
     opts: SendCommandOptions = {},
   ): Promise<unknown> {
     const generation = this.requireReadyGeneration();
-    const commandId = uuid();
-    const projectId = opts.projectId ?? this.activeProjectId;
+    // A saved draft can reconnect to a different host version before Send.
+    assertConnectionRouteSupport(this.supportsConnectionRoutes(), action, args);
+    const commandId = opts.commandId ?? uuid();
+    // Taking over a waiting entry would leave its caller without an answer.
+    if (this.pendingCommands.has(commandId)) {
+      throw new AdeSyncError("This command is already waiting for its answer.", "duplicate_command_id");
+    }
+    const projectId = opts.projectId ?? this.projectForCommand(action);
     const promise = new Promise<unknown>((resolve, reject) => {
       const pending: PendingCommand = {
         commandId,
@@ -1032,6 +1210,29 @@ export class AdeSyncClient {
       this.rejectPending(this.pendingCommands, commandId, this.connectionError(error));
     }
     return await promise;
+  }
+
+  /**
+   * The project a command is sent with when its caller names none.
+   *
+   * A restored client keeps its last project even when this computer no
+   * longer has it (or it came from another computer), or its folder is gone.
+   * The computer then refuses everything sent with it, unless that project is
+   * the open one, which answers without its folder. A command for the
+   * computer's own accounts, keys or limits takes one of the computer's projects
+   * instead: the open one, which its sync host serves. Every other command keeps
+   * the lost id, so it is refused and never runs in another project.
+   */
+  private projectForCommand(action: string): string | null {
+    const active = this.activeProjectId;
+    const projects = this.currentCatalog?.projects;
+    const listed = projects?.find((project) => project.id === active);
+    if (!active || !projects || listed?.isOpen || (listed && listed.isAvailable !== false)) return active;
+    if (!COMPUTER_OWNED_COMMAND.test(action)
+      || this.getCommandDescriptors().find((entry) => entry.action === action)?.scope !== "runtime") return active;
+    return (projects.find((project) => project.isOpen) ?? projects.find((project) => project.isAvailable))?.id
+      // With no other project to ask, the computer's own refusal says what is wrong with this one.
+      ?? (listed ? active : null);
   }
 
   async requestFile<TAction extends SupportedFileAction>(
@@ -1307,19 +1508,87 @@ export class AdeSyncClient {
     projectId: string,
     rootPath: string | null = null,
   ): Promise<SyncProjectSwitchResultPayload> {
-    // A reassert in flight ends with a re-dial that rejects every pending
-    // request, this one too. The person's choice waits for it, then wins.
-    const reassert = this.ownProjectReassert;
-    if (reassert) await reassert;
-    return await this.sendProjectSwitch(projectId, rootPath);
+    // Serialize overlapping project switches so rapid tab clicks never overwrite
+    // each other's in-place handoff waiter or trigger spurious legacy re-dials.
+    const previous = this.projectSwitchTail;
+    let release!: () => void;
+    this.projectSwitchTail = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await previous;
+    try {
+      const reassert = this.ownProjectReassert;
+      if (reassert) await reassert;
+      return await this.sendProjectSwitch(projectId, rootPath);
+    } finally {
+      release();
+    }
+  }
+
+  private cancelAllInPlaceProjectSwitchWaiters(): void {
+    for (const waiter of [...this.inPlaceProjectSwitchWaiters.values()]) {
+      this.inPlaceProjectSwitchWaiters.delete(waiter.requestId);
+      clearTimeout(waiter.timer);
+      waiter.resolve(null);
+    }
   }
 
   private async sendProjectSwitch(
     projectId: string,
     rootPath: string | null = null,
+    progress?: ReassertProgress,
+  ): Promise<SyncProjectSwitchResultPayload> {
+    let inPlace = this.supportsProjectSwitchInPlace();
+    if (inPlace) this.inPlaceProjectSwitchesInProgress += 1;
+    const endInPlace = () => {
+      if (!inPlace) return;
+      inPlace = false;
+      this.inPlaceProjectSwitchesInProgress -= 1;
+    };
+    try {
+      return await this.runProjectSwitch(projectId, rootPath, progress, inPlace, endInPlace);
+    } finally {
+      endInPlace();
+    }
+  }
+
+  private async runProjectSwitch(
+    projectId: string,
+    rootPath: string | null,
+    progress: ReassertProgress | undefined,
+    canSwitchInPlace: boolean,
+    endInPlace: () => void,
   ): Promise<SyncProjectSwitchResultPayload> {
     const generation = this.requireReadyGeneration();
+    const startEnvId = this.selectedEnvId;
     const requestId = uuid();
+    const isSwitchStillOwned = () => !this.disposed
+      && this.clientGeneration === generation
+      && this.selectedEnvId === startEnvId;
+    let inPlaceWaiterPromise: Promise<{ payload: SyncProjectHostChangedPayload; requestId: string | null } | null> | null = null;
+    const clearInPlaceWaiter = () => {
+      const waiter = this.inPlaceProjectSwitchWaiters.get(requestId);
+      if (!waiter) return;
+      this.inPlaceProjectSwitchWaiters.delete(requestId);
+      clearTimeout(waiter.timer);
+    };
+    if (canSwitchInPlace) {
+      inPlaceWaiterPromise = new Promise((resolve) => {
+        const settle = (event: { payload: SyncProjectHostChangedPayload; requestId: string | null } | null) => {
+          clearInPlaceWaiter();
+          resolve(event);
+        };
+        const timer = setTimeout(() => settle(null), IN_PLACE_PROJECT_SWITCH_TIMEOUT_MS);
+        this.inPlaceProjectSwitchWaiters.set(requestId, {
+          requestId,
+          targetProjectId: projectId,
+          generation,
+          envId: startEnvId,
+          timer,
+          resolve: settle,
+        });
+      });
+    }
     const promise = new Promise<SyncProjectSwitchResultPayload>((resolve, reject) => {
       const pending: PendingRequest<SyncProjectSwitchResultPayload> = {
         resolve,
@@ -1336,45 +1605,150 @@ export class AdeSyncClient {
         payload: { projectId, ...(rootPath ? { rootPath } : {}) },
       });
     } catch (error) {
+      clearInPlaceWaiter();
       this.rejectPending(this.pendingProjectSwitches, requestId, this.connectionError(error));
     }
-    const result = await promise;
-    if (result.ok) {
-      const envId = this.selectedEnvId;
-      const previousProjectId = this.activeProjectId;
-      // The route this connection is on works right now: the re-dial below
-      // starts with it instead of walking the direct routes again.
-      const liveEndpoint = this.connection.getStatus().endpoint ?? null;
-      this.streamSubscriptionsPaused = true;
-      try {
-        this.activeProjectId = result.project?.id ?? projectId;
-        if (envId) {
-          this.connection.disconnect({ reconnect: false, code: 1000, reason: "Project switch" });
-          this.currentCatalog = null;
+    let result: SyncProjectSwitchResultPayload;
+    try {
+      result = await promise;
+    } catch (error) {
+      clearInPlaceWaiter();
+      throw error;
+    }
+    if (!result.ok) {
+      clearInPlaceWaiter();
+      return result;
+    }
+    if (!isSwitchStillOwned()) {
+      clearInPlaceWaiter();
+      throw connectionLost("Connection changed before the project switch completed.", "disconnected");
+    }
+
+    const targetProjectId = result.project?.id ?? projectId;
+    const activeWaiter = this.inPlaceProjectSwitchWaiters.get(requestId);
+    if (activeWaiter) {
+      activeWaiter.targetProjectId = targetProjectId;
+    }
+    const previousProjectId = this.activeProjectId;
+    const sameProject = targetProjectId === previousProjectId;
+
+    // Fast path: host advertised `projectSwitchInPlaceV1`, so the existing
+    // WebSocket is handed directly to the target project's sync host with zero
+    // disconnect, zero TLS/Relay handshake, and zero DPoP re-authentication.
+    if (inPlaceWaiterPromise) {
+      const hostChanged = await inPlaceWaiterPromise;
+      if (!isSwitchStillOwned()) {
+        throw connectionLost("Connection changed before the project switch completed.", "disconnected");
+      }
+      const confirmed = hostChanged != null
+        && this.connection.isConnected()
+        && (hostChanged.payload.projectId === targetProjectId
+          || (hostChanged.payload.projectId == null && hostChanged.requestId === requestId));
+      if (confirmed) {
+        let updatedCatalog = this.currentCatalog;
+        if (result.project && this.currentCatalog) {
+          const switched = result.project;
+          const merged = this.currentCatalog.projects.some((entry) => entry.id === switched.id)
+            ? this.currentCatalog.projects.map((entry) => (entry.id === switched.id ? switched : entry))
+            : [...this.currentCatalog.projects, switched];
+          updatedCatalog = {
+            projects: merged.map((entry) => (
+              entry.id === switched.id || entry.isOpen !== true
+                ? entry
+                : { ...entry, isOpen: false }
+            )),
+          };
+          this.currentCatalog = updatedCatalog;
         }
-        // The project in front did not change (the brain was asked to host
-        // this browser's project again): its chat and terminal streams stay,
-        // and the next hello subscribes them again. Typed terminal input waits
-        // for that reconnect too, instead of failing.
-        const sameProject = this.activeProjectId === previousProjectId;
-        this.invalidateGeneration(
-          connectionLost("Project connection changed.", "disconnected"),
-          { preserveTerminalInputs: sameProject && envId != null },
-        );
-        if (!sameProject) this.retireActiveProjectStreams();
-        await this.persistCurrentEnvironment((environment) => ({
+        if (this.latestHello) {
+          this.latestHello = {
+            ...this.latestHello,
+            serverDbSiteId: hostChanged.payload.serverDbSiteId ?? this.latestHello.serverDbSiteId,
+            serverDbVersion: hostChanged.payload.serverDbVersion ?? this.latestHello.serverDbVersion,
+            ...(updatedCatalog ? { projects: updatedCatalog.projects } : {}),
+            features: normalizeCommandRoutingFeatures(
+              hostChanged.payload.features,
+              this.latestHello.features?.commandRouting?.actions,
+            ),
+          };
+        }
+        this.activeProjectId = targetProjectId;
+        if (!sameProject) {
+          this.advanceActiveProjectBoundary();
+          this.retireActiveProjectStreams();
+        } else {
+          this.resubscribeStreams();
+        }
+        // Not awaited: the switch is announced below in this same turn, before
+        // a newer catalog or a lost connection can make it out of date.
+        this.noteUnsavedProject(targetProjectId);
+        void this.persistCurrentEnvironment((environment) => ({
           ...environment,
           port: result.connection?.port ?? environment.port,
           addressCandidates: result.connection?.addressCandidates ?? environment.addressCandidates,
           hostIdentity: result.connection?.hostIdentity ?? environment.hostIdentity,
-          activeProjectId: this.activeProjectId,
-        }));
-        if (envId) {
-          await this.connect(envId, this.relayAccess, liveEndpoint, { preserveTerminalInputs: sameProject });
+          activeProjectId: targetProjectId,
+        })).catch(() => undefined);
+        if (updatedCatalog) {
+          this.emit("projectCatalog", updatedCatalog);
+          const nextProject = updatedCatalog.projects.find((entry) => entry.id === targetProjectId) ?? result.project ?? null;
+          if (!sameProject && nextProject) {
+            this.emit("activeProjectChanged", {
+              previousProjectId,
+              project: nextProject,
+              catalog: updatedCatalog,
+            });
+          }
         }
-      } finally {
-        this.streamSubscriptionsPaused = false;
+        this.emitStatus();
+        this.emitTablesChanged(new Set(FULL_PROJECT_SWITCH_INVALIDATION_TABLES), {
+          source: "in_place_project_switch",
+          projectId: targetProjectId,
+          sameProject,
+        });
+        return result;
       }
+    }
+
+    endInPlace();
+    // Legacy fallback (older host, projectless brain, or socket dropped during
+    // handoff): tear down and re-dial starting with the last working endpoint.
+    // Never dial again if the client was disconnected, disposed, or switched.
+    if (!isSwitchStillOwned()) {
+      throw connectionLost("Connection changed before the project switch completed.", "disconnected");
+    }
+    const envId = startEnvId;
+    const liveEndpoint = this.connection.getStatus().endpoint ?? null;
+    this.streamSubscriptionsPaused = true;
+    try {
+      this.activeProjectId = targetProjectId;
+      this.noteUnsavedProject(targetProjectId);
+      if (envId) {
+        this.connection.disconnect({ reconnect: false, code: 1000, reason: "Project switch" });
+        this.currentCatalog = null;
+      }
+      this.invalidateGeneration(
+        connectionLost("Project connection changed.", "disconnected"),
+        { preserveTerminalInputs: sameProject && envId != null },
+      );
+      if (!sameProject) this.retireActiveProjectStreams();
+      if (progress) progress.stage = "persist_environment";
+      // Read now: the save can wait behind another client's save, and this
+      // client can be on another computer by then.
+      const activeProjectId = this.activeProjectId;
+      await this.persistCurrentEnvironment((environment) => ({
+        ...environment,
+        port: result.connection?.port ?? environment.port,
+        addressCandidates: result.connection?.addressCandidates ?? environment.addressCandidates,
+        hostIdentity: result.connection?.hostIdentity ?? environment.hostIdentity,
+        activeProjectId,
+      }));
+      if (envId && !this.disposed && this.selectedEnvId === envId) {
+        if (progress) progress.stage = "reconnect";
+        await this.connect(envId, this.relayAccess, liveEndpoint, { preserveTerminalInputs: sameProject });
+      }
+    } finally {
+      this.streamSubscriptionsPaused = false;
     }
     return result;
   }
@@ -1434,6 +1808,31 @@ export class AdeSyncClient {
     return this.latestHello?.features.commandRouting.actions ?? [];
   }
 
+  supportsProjectSwitchInPlace(): boolean {
+    return this.latestHello?.features?.projectSwitchInPlaceV1 === true && this.connection.isConnected();
+  }
+
+  supportsConnectionRoutes(): boolean {
+    return this.readiness === "ready" && this.connection.isConnected()
+      && connectionRoutesEnabled(this.latestHello?.features);
+  }
+
+  hasChatSubscription(sessionId: string): boolean {
+    return this.chatSubscriptions.has(sessionId);
+  }
+
+  hasTerminalSubscription(sessionId: string): boolean {
+    return this.terminalSubscriptions.has(sessionId);
+  }
+
+  probeOrReconnectNow(options?: { forceProbe?: boolean }): void {
+    this.connection.probeOrReconnectNow(options);
+  }
+
+  onForegroundResumed(listener: (info: { hiddenMs: number; online: boolean }) => void): () => void {
+    return this.on("foregroundResumed", listener);
+  }
+
   setBackgroundReconnect(background: boolean): void {
     this.connection.setBackgroundReconnect(background);
   }
@@ -1442,8 +1841,15 @@ export class AdeSyncClient {
     return this.on("brainStatus", listener);
   }
 
-  onTablesChanged(listener: (tables: Set<string>) => void): () => void {
-    return this.on("tablesChanged", listener);
+  onTablesChanged(
+    listener: (tables: Set<string>, meta?: AdeSyncTablesChangedMeta) => void,
+  ): () => void {
+    this.tablesChangedListeners.add(listener);
+    return () => this.tablesChangedListeners.delete(listener);
+  }
+
+  private emitTablesChanged(tables: Set<string>, meta?: AdeSyncTablesChangedMeta): void {
+    for (const listener of this.tablesChangedListeners) listener(tables, meta);
   }
 
   onChatEvent(listener: (payload: SyncChatEventPayload) => void): () => void {
@@ -1526,6 +1932,7 @@ export class AdeSyncClient {
   }
 
   dispose(): void {
+    this.disposed = true;
     this.disconnect();
     if (this.ownProjectReassertTimer != null) clearTimeout(this.ownProjectReassertTimer);
     this.ownProjectReassertTimer = null;
@@ -1535,6 +1942,7 @@ export class AdeSyncClient {
     // only if it is the one bound. Disposing a background session must leave
     // the active machine's Fix and Retry armed.
     releaseProjectHostRecoveryClient(this);
+    this.tablesChangedListeners.clear();
     for (const listeners of Object.values(this.listeners)) listeners.clear();
   }
 
@@ -1585,12 +1993,19 @@ export class AdeSyncClient {
       // Local persistence is useful bookkeeping, not a connectivity barrier.
       // IndexedDB may be slow or unavailable in private/embedded contexts, so
       // do not let it hold an otherwise healthy live connection in restoring.
-      void this.persistCurrentEnvironment((environment) => ({
-        ...environment,
-        activeProjectId: this.activeProjectId,
-        lastConnectedAt: nowIso(),
-        lastGoodEndpoint: this.connection.getStatus().endpoint,
-      }), this.connection.getStatus().envId).catch(() => undefined);
+      // Read the values now: the save can wait behind another client's save,
+      // and this client can be on another computer by then.
+      if (this.connectedToSelectedEnvironment()) {
+        const { envId: restoredEnvId, endpoint: lastGoodEndpoint } = this.connection.getStatus();
+        const activeProjectId = this.activeProjectId;
+        const lastConnectedAt = nowIso();
+        void this.persistCurrentEnvironment((environment) => ({
+          ...environment,
+          activeProjectId,
+          lastConnectedAt,
+          lastGoodEndpoint,
+        }), restoredEnvId).catch(() => undefined);
+      }
 
       if (generation !== this.clientGeneration || !this.connection.isConnected()) {
         throw connectionLost("Connection changed while restoring.", "disconnected");
@@ -2238,12 +2653,36 @@ export class AdeSyncClient {
     }
   }
 
+  /**
+   * This socket moved to another project's host. The host before it dropped
+   * every request in flight and each chat stream of another project, and no
+   * socket close reports that. Switch requests stay: the new host answers them.
+   */
+  private handleProjectHostHandoff(): void {
+    const ownSwitchMovesAway = [...this.inPlaceProjectSwitchWaiters.values()]
+      .some((waiter) => waiter.targetProjectId !== this.activeProjectId);
+    this.rejectPendingProjectRequests(ownSwitchMovesAway
+      ? this.activeProjectChangedError()
+      : connectionLost(
+          "The computer opened another project. Check the current state before retrying.",
+          "connection_lost_outcome_unknown",
+        ));
+    this.rebindForeignProjectStreams();
+  }
+
+  private rejectPendingProjectRequests(error: Error): void {
+    this.rejectPendingCommands(error);
+    this.rejectAllIn(this.pendingFiles, error);
+    this.rejectAllIn(this.pendingTerminalHistory, error);
+  }
+
   private rebindForeignProjectStreams(): void {
     if (this.readiness !== "ready" || !this.connection.isConnected()) return;
     for (const subscription of this.chatSubscriptions.values()) {
+      // A Scout chat names no project here, but its home is another project.
       const isForeignProject = !subscription.bindsActiveProject
         && subscription.payload.chatScope !== "personal"
-        && Boolean(subscription.payload.projectId);
+        && (Boolean(subscription.payload.projectId) || subscription.payload.chatScope === "bot");
       if (!isForeignProject) continue;
       // The shared-listener handoff deliberately carries only the new active
       // project's stream state. Re-open explicit foreign-project quick looks
@@ -2256,22 +2695,8 @@ export class AdeSyncClient {
   private advanceActiveProjectBoundary(): void {
     const error = this.activeProjectChangedError();
     this.clientGeneration += 1;
-    this.rejectPendingCommands(error);
-    for (const [requestId, pending] of this.pendingFiles) {
-      clearTimeout(pending.timer);
-      this.pendingFiles.delete(requestId);
-      pending.reject(error);
-    }
-    for (const [requestId, pending] of this.pendingTerminalHistory) {
-      clearTimeout(pending.timer);
-      this.pendingTerminalHistory.delete(requestId);
-      pending.reject(error);
-    }
-    for (const [requestId, pending] of this.pendingProjectSwitches) {
-      clearTimeout(pending.timer);
-      this.pendingProjectSwitches.delete(requestId);
-      pending.reject(error);
-    }
+    this.rejectPendingProjectRequests(error);
+    this.rejectAllIn(this.pendingProjectSwitches, error);
     this.rejectTerminalInputQueue(error);
   }
 
@@ -2311,12 +2736,27 @@ export class AdeSyncClient {
       }
       return;
     }
+    const env = this.selectedEnvId;
+    const progress: ReassertProgress = { stage: "switch_request" };
+    const report = (reason: ReturnType<typeof reassertFailureReason>) => {
+      // A successful switch itself replaces the connection generation.
+      // Only a change of target makes the answer stale.
+      const stale = own !== this.activeProjectId || env !== this.selectedEnvId || reason === "project_changed";
+      const retry = stale ? "none"
+        : this.ownProjectReassertTimer != null ? "scheduled"
+        : !this.connection.isConnected() && this.connection.willReconnect() ? "reconnecting" : "none";
+      const outcome = stale ? "stale" : retry !== "none" ? "retrying"
+        : this.hostGoingAway || reason === "disconnected" ? "interrupted" : "failed";
+      forwardSignalToSentry("web.sync_own_project_reassert_failed", {
+        stage: progress.stage, operation: "reassert_project", reason, outcome, retry,
+      }, reason === "refused" ? "own_project_reassert_failed:refused" : "own_project_reassert_failed:error", "warn");
+    };
     this.ownProjectReassertedAtMs = now;
-    const reassert: Promise<void> = this.sendProjectSwitch(own).then(
+    const reassert: Promise<void> = this.sendProjectSwitch(own, null, progress).then(
       (result) => {
-        if (!result.ok) forwardSignalToSentry("web.sync_own_project_reassert_failed", { reason: "refused" }, "own_project_reassert_failed:refused", "warn");
+        if (!result.ok) report("refused");
       },
-      () => forwardSignalToSentry("web.sync_own_project_reassert_failed", { reason: "error" }, "own_project_reassert_failed:error", "warn"),
+      (error: unknown) => report(reassertFailureReason(error)),
     ).finally(() => {
       if (this.ownProjectReassert === reassert) this.ownProjectReassert = null;
     });
@@ -2334,6 +2774,8 @@ export class AdeSyncClient {
       catalog,
     });
     this.emitStatus();
+    if (!this.connectedToSelectedEnvironment()) return;
+    this.noteUnsavedProject(project.id);
     void this.persistCurrentEnvironment((environment) => ({
       ...environment,
       activeProjectId: project.id,
@@ -2429,12 +2871,26 @@ export class AdeSyncClient {
         ));
   }
 
+  /**
+   * False while a pairing connects: the socket is on the new computer, and the
+   * selected one and its project are still the previous. The pairing saves its
+   * own environment, so nothing else may write one until then.
+   */
+  private connectedToSelectedEnvironment(): boolean {
+    return this.connection.getStatus().envId === this.selectedEnvId;
+  }
+
+  private noteUnsavedProject(projectId: string): void {
+    if (this.selectedEnvId) unsavedProjects.set(this.selectedEnvId, { projectId });
+  }
+
   private async persistCurrentEnvironment(
     update: (environment: WebClientEnvironmentRecord) => WebClientEnvironmentRecord,
     envId = this.selectedEnvId,
   ): Promise<void> {
     if (!envId) return;
-    const persistence = this.environmentPersistenceTail
+    const unsaved = unsavedProjects.get(envId);
+    const persistence = this.environmentWrites.tail
       .catch(() => undefined)
       .then(async () => {
         const current = await this.envStore.getEnvironment(envId);
@@ -2442,13 +2898,17 @@ export class AdeSyncClient {
         const next = update(current);
         if (next === current) return;
         await this.envStore.saveEnvironment(next);
+        // Only this save's own choice: a later one has its own save on the way.
+        if (unsaved && unsavedProjects.get(envId) === unsaved && next.activeProjectId === unsaved.projectId) {
+          unsavedProjects.delete(envId);
+        }
       });
-    this.environmentPersistenceTail = persistence;
+    this.environmentWrites.tail = persistence;
     await persistence;
   }
 
   private async drainEnvironmentPersistence(): Promise<void> {
-    await this.environmentPersistenceTail.catch(() => undefined);
+    await this.environmentWrites.tail.catch(() => undefined);
   }
 
   private emitStatus(): void {

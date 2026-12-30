@@ -38,7 +38,12 @@ function executeCjsBundleSource(source: string, assetName: string, bundleRequire
   const compiled = vm.compileFunction(
     source,
     ["exports", "require", "module", "__filename", "__dirname"],
-    { filename },
+    {
+      // Native import() ignores NODE_PATH. Resolve external SDKs from the same
+      // runtime as the SEA bootstrap's require, even when the binary lives elsewhere.
+      filename: path.join(process.env.ADE_RESOLVED_RUNTIME_ROOT || dirname, assetName),
+      importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER,
+    },
   );
   compiled.call(mod.exports, mod.exports, bundleRequire, mod, filename, dirname);
   return mod.exports;

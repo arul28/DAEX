@@ -8,7 +8,9 @@ import { codedError, isCodedError, isErrnoLikeCode } from "../../../shared/coded
 import { carryExpected, expectedErrorKind, markExpected } from "../../../shared/expectedError";
 import { StorageNotAnsweringError } from "./unansweringRoots";
 import type { Logger } from "../logging/logger";
-import { captureError, captureProblem } from "../../../shared/sentry/capture";
+import { captureError, captureProblem, isPackagedSentryHost, wasReportedToSentry } from "../../../shared/sentry/capture";
+import { isExpectedOutcome } from "../../../shared/sentry/expectedFailure";
+import { reportDesktopFailure } from "../../sentry/desktopFailure";
 import { isSqliteBusyOrLockedError, isSqliteIoError, isSqliteDamagedDataError, sqliteErrorClass, sqliteIoErrorNotFromDrive } from "./sqliteErrors";
 import { safeJsonParse } from "../shared/utils";
 import { isNoSpaceError, readVolumeSpace } from "../storage/volume";
@@ -660,13 +662,16 @@ async function ensureCrrTablesYielding(db: DatabaseSyncType, logger?: Logger): P
       return clean;
     } catch (error) {
       if (!isSqliteBusyOrLockedError(error)) throw error;
+      logger?.warn("db.auto_vacuum_setup_deferred", {
+        error: error instanceof Error ? error.message : String(error),
+      });
     }
     await waitForPeerLockRetry();
   }
   return ensureCrrTables(db, logger);
 }
 
-function openRawDatabase(dbPath: string): DatabaseSyncType {
+function openRawDatabase(dbPath: string, logger?: Logger): DatabaseSyncType {
   reapRestoredDatabaseClosures();
   ensureParentDir(dbPath);
   const db = new DatabaseSync(dbPath, { allowExtension: true });
@@ -691,6 +696,23 @@ function openRawDatabase(dbPath: string): DatabaseSyncType {
     // the start for each nested statement. 2,800 inserts in a savepoint took
     // 40 s instead of 0.9 s, on the brain's main thread.
     db.exec("PRAGMA cache_size = -16384");
+    // Enable incremental auto-vacuum on brand-new empty databases so they never
+    // need a blocking one-time full VACUUM later to start reclaiming freed pages.
+    // Bounded to a short attempt timeout (matching `trySetSynchronousNormal`) so
+    // an exclusive lock held by a peer opener cannot freeze the event loop for 5s.
+    try {
+      withAttemptBusyTimeout(db, () => {
+        const pageCountRow = getRow<{ page_count?: number }>(db, "PRAGMA page_count");
+        if (Number(pageCountRow?.page_count ?? 0) === 0) {
+          db.exec("PRAGMA auto_vacuum = INCREMENTAL");
+        }
+      });
+    } catch (error) {
+      if (!isSqliteBusyOrLockedError(error)) throw error;
+      logger?.warn("db.auto_vacuum_setup_deferred", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
   } catch (error) {
     closeDatabase(db);
     throw error;
@@ -861,8 +883,19 @@ function allRows<T>(db: DatabaseSyncType, sql: string, params: Array<SqlValue | 
   }
 }
 
+const HAS_TABLE_SQL = "select 1 as present from sqlite_master where type = 'table' and name = ? limit 1";
+const SQLITE_SCHEMA = 17;
+
 function rawHasTable(db: DatabaseSyncType, tableName: string): boolean {
-  return Boolean(getRow(db, "select 1 as present from sqlite_master where type = 'table' and name = ? limit 1", [tableName]));
+  try {
+    return Boolean(getRow(db, HAS_TABLE_SQL, [tableName]));
+  } catch (error) {
+    // A peer's DDL can outlast SQLite's automatic recompile during open.
+    // Reprepare only this catalog read once. A failed probe must still throw.
+    if ((error as { errcode?: unknown })?.errcode !== SQLITE_SCHEMA) throw error;
+    statementCaches.get(db)?.delete(HAS_TABLE_SQL);
+    return Boolean(getRow(db, HAS_TABLE_SQL, [tableName]));
+  }
 }
 
 // One cached statement for every table, instead of a `pragma table_info('<table>')`
@@ -1522,6 +1555,7 @@ const LOCAL_ONLY_CRR_EXCLUDED_TABLES = new Set([
   // Which dead agent shells this machine may archive. It describes this
   // machine's own launches and typing, so a peer must never receive it.
   "agent_shell_cleanup",
+  "watched_command_cleanup",
   // Local-only index of session spawn lineage (parent id + spawnKind) so
   // settled-subagent rollup queries stay indexed in SQLite without changing
   // the CRR-replicated `terminal_sessions` schema.
@@ -1749,12 +1783,61 @@ function hasCrsqlMetadata(db: DatabaseSyncType): boolean {
   );
 }
 
+// Only the native targets shipped by package-native-deps.mjs. The embedded
+// SDK distribution deliberately omits CR-SQLite even on those targets.
+const CRSQLITE_TARGETS = new Set(["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64", "win32-x64"]);
+type CrrOpenDiagnostics = {
+  unavailable: "extension_missing" | "load_failed" | "probe_failed" | null;
+  tables: Set<"conversion_failed" | "trigger_repair_failed" | "integrity_failed" | "integrity_incomplete">;
+  triggers: Map<string, "trigger_drop_failed" | "trigger_disable_failed">;
+};
+// Keyed by the opening connection so overlapping opens never share evidence.
+// Trigger names are only for local verification, never part of a capture.
+const crrOpening = new WeakMap<DatabaseSyncType, CrrOpenDiagnostics>();
+
+function reportableCrrFailure(error: unknown): boolean {
+  try {
+    return !isTransientSqliteError(error) && !isSqliteIoError(error) && !isNoSpaceError(error)
+      && !["sqlite_readonly", "sqlite_full", "eio", "erofs"].includes(sqliteErrorClass(error))
+      && !(error instanceof StorageNotAnsweringError) && !classifyStorageFault(error)
+      && !isExpectedOutcome(error) && !wasReportedToSentry(error);
+  } catch {
+    return false;
+  }
+}
+
+function reportCrrOpen(db: DatabaseSyncType, loaded: boolean): void {
+  const evidence = crrOpening.get(db);
+  if (!evidence) return;
+  crrOpening.delete(db);
+  if (!loaded && evidence.unavailable) {
+    reportDesktopFailure("crsqlite", evidence.unavailable, undefined, { outcome: "sync_disabled" });
+  }
+  if (loaded) {
+    for (const kind of evidence.tables) reportDesktopFailure("crr", kind, undefined, { outcome: "table_degraded" });
+  }
+  // A later migration may have removed the trigger or its table. Read only
+  // after a failed drop and never turn an inconclusive check into a failure.
+  for (const [name, kind] of evidence.triggers) {
+    if (loaded && kind === "trigger_disable_failed") continue;
+    try {
+      if (getRow(db, "select 1 from sqlite_master where type = 'trigger' and name = ? limit 1", [name])) {
+        reportDesktopFailure("crr", kind, undefined, { outcome: "trigger_left" });
+      }
+    } catch {
+      // Diagnostics cannot change the outcome of a successful open.
+    }
+  }
+}
+
 function isCrsqliteRuntimeUsable(db: DatabaseSyncType): boolean {
   try {
     getRow(db, "select crsql_db_version() as db_version");
     getRow(db, "select crsql_internal_sync_bit() as sync_bit");
     return true;
-  } catch {
+  } catch (error) {
+    const evidence = crrOpening.get(db);
+    if (evidence && reportableCrrFailure(error)) evidence.unavailable = "probe_failed";
     return false;
   }
 }
@@ -1830,6 +1913,8 @@ function dropCrrTriggers(db: DatabaseSyncType, tableName: string, logger?: Logge
     try {
       runStatement(db, `drop trigger if exists ${quoteIdentifier(triggerName)}`);
     } catch (error) {
+      const evidence = crrOpening.get(db);
+      if (evidence && evidence.triggers.size < 16 && reportableCrrFailure(error)) evidence.triggers.set(triggerName, "trigger_drop_failed");
       logger?.warn("db.crr_trigger_drop_failed", {
         tableName,
         triggerName,
@@ -2526,6 +2611,8 @@ function disableCrrTriggersForUnavailableRuntime(db: DatabaseSyncType, logger?: 
     try {
       runStatement(db, `drop trigger if exists ${quoteIdentifier(trigger.name)}`);
     } catch (error) {
+      const evidence = crrOpening.get(db);
+      if (evidence && evidence.triggers.size < 16 && reportableCrrFailure(error)) evidence.triggers.set(trigger.name, "trigger_disable_failed");
       logger?.warn("db.crsqlite_trigger_disable_failed", {
         tableName: trigger.tbl_name,
         triggerName: trigger.name,
@@ -2630,6 +2717,7 @@ function repairPhoneCriticalCrrTables(db: DatabaseSyncType, logger?: Logger): vo
       rebuildCrrTableWithBackfill(db, tableName);
       const remainingMismatch = tableNeedsCrrRepair(db, tableName);
       if (remainingMismatch) {
+        crrOpening.get(db)?.tables.add("integrity_incomplete");
         logger?.warn("db.crr_integrity_repair_incomplete", {
           tableName,
           ...remainingMismatch,
@@ -2639,6 +2727,8 @@ function repairPhoneCriticalCrrTables(db: DatabaseSyncType, logger?: Logger): vo
       }
     } catch (error) {
       if (isSqliteBusyOrLockedError(error)) throw error;
+      const evidence = crrOpening.get(db);
+      if (evidence && reportableCrrFailure(error)) evidence.tables.add("integrity_failed");
       logger?.warn("db.crr_integrity_repair_failed", {
         tableName,
         error: error instanceof Error ? error.message : String(error),
@@ -2648,6 +2738,10 @@ function repairPhoneCriticalCrrTables(db: DatabaseSyncType, logger?: Logger): vo
 }
 
 function ensureCrrTables(db: DatabaseSyncType, logger?: Logger): boolean {
+  // A busy peer can force this entire pass to run again. Only its final
+  // result establishes whether a conversion or integrity repair stayed broken.
+  const evidence = crrOpening.get(db);
+  evidence?.tables.clear();
   removeOrphanedCrrMetadata(db, logger);
   removeExcludedCrrMetadata(db, logger);
 
@@ -2664,7 +2758,7 @@ function ensureCrrTables(db: DatabaseSyncType, logger?: Logger): boolean {
    * phone-critical table still throws, because a phone whose core tables
    * silently stop replicating is worse than an open that fails loudly.
    */
-  const convertToCrr = (tableName: string): void => {
+  const convertToCrr = (tableName: string, repairingTriggers = false): void => {
     try {
       getRow(db, "select crsql_as_crr(?) as ok", [tableName]);
     } catch (error) {
@@ -2676,6 +2770,9 @@ function ensureCrrTables(db: DatabaseSyncType, logger?: Logger): boolean {
       // replicating.
       if (!hasCrrRefusedSchema(db, tableName)) throw error;
       allClean = false;
+      if (evidence && reportableCrrFailure(error)) {
+        evidence.tables.add(repairingTriggers ? "trigger_repair_failed" : "conversion_failed");
+      }
       logger?.warn("db.crr_conversion_failed", {
         tableName,
         error: error instanceof Error ? error.message : String(error),
@@ -2692,7 +2789,7 @@ function ensureCrrTables(db: DatabaseSyncType, logger?: Logger): boolean {
     const state = crrTableState(crrSchema, tableName);
     if (state.hasClock) {
       if (state.triggerCount < 3) {
-        convertToCrr(tableName);
+        convertToCrr(tableName, true);
       }
       if (!repairTargets.has(tableName)) {
         continue;
@@ -2719,6 +2816,7 @@ function ensureCrrTables(db: DatabaseSyncType, logger?: Logger): boolean {
       const remainingMismatch = tableNeedsCrrRepair(db, tableName);
       if (remainingMismatch) {
         allClean = false;
+        evidence?.tables.add("integrity_incomplete");
         logger?.warn("db.crr_integrity_repair_incomplete", {
           tableName,
           ...remainingMismatch,
@@ -2731,6 +2829,7 @@ function ensureCrrTables(db: DatabaseSyncType, logger?: Logger): boolean {
       // runs the whole pass again.
       if (isSqliteBusyOrLockedError(error)) throw error;
       allClean = false;
+      if (evidence && reportableCrrFailure(error)) evidence.tables.add("integrity_failed");
       logger?.warn("db.crr_integrity_repair_failed", {
         tableName,
         error: error instanceof Error ? error.message : String(error),
@@ -3384,15 +3483,25 @@ function safeAddColumn(db: CachedMigrationDb, sql: string): boolean {
   }
 }
 
-function makeCrrAwareDb({
+export function makeCrrAwareDb({
+  dbPath,
   getDb,
   isCrsqliteLoaded,
+  readFreeBytes = () => !dbPath || dbPath === ":memory:"
+    ? null
+    : readVolumeSpace(path.dirname(dbPath))?.freeBytes ?? null,
   logger,
 }: {
+  dbPath: string;
   getDb: () => DatabaseSyncType;
   isCrsqliteLoaded: () => boolean;
+  readFreeBytes?: () => number | null;
   logger?: Logger;
 }): MigrationDb {
+  const isStorageFailure = (error: unknown): boolean =>
+    isSqliteIoError(error) || error instanceof StorageNotAnsweringError
+    || sqliteErrorClass(error) === "sqlite_full" || isNoSpaceError(error);
+
   // A table whose sync metadata is broken loses it, takes the ALTER as a plain
   // table, and becomes a CRR again at once. Without this a project whose one
   // table is broken never opens: cr-sqlite's `crsql_commit_alter` fails
@@ -3420,9 +3529,11 @@ function makeCrrAwareDb({
       getRow(db, "select crsql_as_crr(?) as ok", [tableName]);
     } catch (error) {
       if (isSqliteBusyOrLockedError(error)) throw error;
-      // `ensureCrrTables` converts it on the next open, or reports why it can't.
+      // Keep the reconversion diagnostic. Only non-storage failures can
+      // safely wait for ensureCrrTables to retry the conversion.
       logger?.warn("db.crr_alter_reconvert_failed", { tableName, error: error instanceof Error ? error.message : String(error) });
       captureError(error, { level: "warning", fingerprint: ["db", "crr_alter_reconvert_failed"], tags: { table: tableName } });
+      if (isStorageFailure(error)) throw error;
     }
   };
   return {
@@ -3446,7 +3557,13 @@ function makeCrrAwareDb({
           } catch (error) {
             // Commit the alter even on failure so the CRR state stays consistent,
             // then re-throw so callers can handle duplicate-column upgrades.
-            getRow(db, "select crsql_commit_alter(?) as ok", [alterTable]);
+            try {
+              getRow(db, "select crsql_commit_alter(?) as ok", [alterTable]);
+            } catch {
+              // Cleanup can fail after SQLite has already rolled back a full
+              // database. Preserve the ALTER error and any caller transaction.
+              if (!inCallerTransaction) safeRollbackTransaction(db);
+            }
             throw error;
           }
           try {
@@ -3455,12 +3572,21 @@ function makeCrrAwareDb({
             // A lock is the sibling process: the open waits and runs again. A
             // failing disk or a full one is not broken metadata, and stripping
             // would throw away clocks and tombstones that are still good.
-            if (
-              isSqliteBusyOrLockedError(error)
-              || isSqliteIoError(error)
-              || sqliteErrorClass(error) === "sqlite_full"
-              || inCallerTransaction
-            ) throw error;
+            if (inCallerTransaction || isSqliteBusyOrLockedError(error) || isStorageFailure(error)) throw error;
+            // cr-sqlite 0.16.3 can hide SQLITE_FULL behind a generic compaction
+            // error. Only veto a destructive reset at known emergency headroom.
+            // The original failure still belongs to the open's error handler.
+            if (error instanceof Error && /failed compacting tables post alteration/i.test(error.message)) {
+              const freeBytes = readFreeBytes();
+              if (freeBytes != null && freeBytes >= 0 && freeBytes < 16 * 1024 * 1024) {
+                try {
+                  logger?.warn("db.crr_alter_reset_skipped_low_disk", { freeSpace: "under_16_mib" });
+                } catch {
+                  // A log failure on the same volume must not mask the cause.
+                }
+                throw error;
+              }
+            }
             alterAsPlainTable(db, alterTable, sql, params, error instanceof Error ? error.message : String(error));
           }
           return;
@@ -3995,6 +4121,8 @@ function migrate(baseDb: MigrationDb, rawDb: DatabaseSyncType) {
   safeAddColumn(db, "alter table terminal_sessions add column status_note text");
   safeAddColumn(db, "alter table terminal_sessions add column work_group_json text");
   safeAddColumn(db, "alter table terminal_sessions add column lead_json text");
+  // Startup checks for unfinished drawings and settled Leads can skip ordinary sessions.
+  db.run("create index if not exists idx_terminal_sessions_leads on terminal_sessions(id) where lead_json is not null");
   safeAddColumn(db, "alter table terminal_sessions add column activity_status_json text");
   safeAddColumn(db, "alter table terminal_sessions add column activity_status_changed_at text");
   safeAddColumn(db, "alter table terminal_sessions add column attention_requested_at text");
@@ -4040,6 +4168,14 @@ function migrate(baseDb: MigrationDb, rawDb: DatabaseSyncType) {
       launched_at text not null,
       user_input_at text,
       retired_reason text
+    )
+  `);
+  // These commands can only be archived. Keep them out of the App Control
+  // deletion ledger, including if this database is opened by an older app.
+  db.run(`
+    create table if not exists watched_command_cleanup (
+      session_id text primary key,
+      started_at text not null
     )
   `);
   // Machine-local index of session spawn lineage (orchestration parent +
@@ -6006,10 +6142,17 @@ async function openKvDbOnce(
   const hasCrsqlite = extensionPath != null;
   const desiredSiteId = ensureLocalSiteIdFile(dbPath);
   const existedBeforeOpen = fs.existsSync(dbPath);
-  let db = openRawDatabase(dbPath);
+  let db = openRawDatabase(dbPath, logger);
   let crsqliteLoaded = false;
+  const evidence: CrrOpenDiagnostics | null = !options.isWarmup && isPackagedSentryHost() && process.env.ADE_RUNTIME_PROFILE !== "embedded"
+    && CRSQLITE_TARGETS.has(`${process.platform}-${process.arch}`)
+    ? { unavailable: null, tables: new Set(), triggers: new Map() } : null;
   const loadCrsqliteIfAvailable = (): boolean => {
     if (crsqliteLoaded) return true;
+    if (evidence) {
+      crrOpening.set(db, evidence);
+      evidence.unavailable = extensionPath ? null : "extension_missing";
+    }
     if (!extensionPath) return false;
     try {
       loadCrsqlite(db, extensionPath);
@@ -6019,6 +6162,7 @@ async function openKvDbOnce(
       }
     } catch (error) {
       crsqliteLoaded = false;
+      if (evidence && reportableCrrFailure(error)) evidence.unavailable = "load_failed";
       logger.warn("db.crsqlite_unavailable", {
         dbPath,
         reason: "extension failed to load",
@@ -6028,6 +6172,7 @@ async function openKvDbOnce(
     return crsqliteLoaded;
   };
   const crrAwareDb = makeCrrAwareDb({
+    dbPath,
     getDb: () => db,
     isCrsqliteLoaded: () => crsqliteLoaded,
     logger,
@@ -6187,7 +6332,7 @@ async function openKvDbOnce(
       }
       if (retrofittedLegacyPrimaryKeySchema) {
         closeDatabase(db);
-        db = openRawDatabase(dbPath);
+        db = openRawDatabase(dbPath, logger);
         runStatement(db, "pragma foreign_keys = on");
         await ensureWalJournalMode(db, logger);
         crsqliteLoaded = false;
@@ -6207,7 +6352,7 @@ async function openKvDbOnce(
       }
       if (retrofittedForeignKeySchema) {
         closeDatabase(db);
-        db = openRawDatabase(dbPath);
+        db = openRawDatabase(dbPath, logger);
         runStatement(db, "pragma foreign_keys = on");
         await ensureWalJournalMode(db, logger);
         crsqliteLoaded = false;
@@ -6243,7 +6388,7 @@ async function openKvDbOnce(
 
       if (readCurrentSiteId(db) !== desiredSiteId) {
         closeDatabase(db);
-        db = openRawDatabase(dbPath);
+        db = openRawDatabase(dbPath, logger);
         runStatement(db, "pragma foreign_keys = on");
         await ensureWalJournalMode(db, logger);
         crsqliteLoaded = false;
@@ -6368,10 +6513,13 @@ async function openKvDbOnce(
     const fragmentation = pageCount > 0 ? freePagesBefore / pageCount : 0;
     const autoVacuum = Number(getRow<{ auto_vacuum: number }>(db, "pragma auto_vacuum")?.auto_vacuum ?? 0);
     const AUTO_VACUUM_INCREMENTAL = 2;
-    // Bounded per-call incremental budget: at most 25 chunks * 2,000 pages =
-    // 50k pages reclaimed without ever running a blocking full VACUUM again.
-    const INCREMENTAL_VACUUM_CHUNK_PAGES = 2_000;
-    const INCREMENTAL_VACUUM_MAX_ITERATIONS = 25;
+    // Bounded per-call incremental budget: smaller chunks + a wall-clock cap +
+    // a WAL growth guard so synchronous node:sqlite vacuuming cannot stall the
+    // main thread or balloon -wal when another process holds a read snapshot.
+    const INCREMENTAL_VACUUM_CHUNK_PAGES = 512;
+    const INCREMENTAL_VACUUM_MAX_ITERATIONS = 50;
+    const INCREMENTAL_VACUUM_MAX_MS = 100;
+    const INCREMENTAL_VACUUM_MAX_WAL_BYTES = 64 * 1024 * 1024;
     let itemsAffected = 0;
     let skippedReason: DbMaintenanceResult["skippedReason"] = null;
     let mode: "full" | "incremental" | "none" = "none";
@@ -6382,20 +6530,68 @@ async function openKvDbOnce(
       const pages = Number(getRow<{ page_count: number }>(db, "pragma page_count")?.page_count ?? 0);
       return pages > 0 ? freePages / pages : 0;
     };
+    const readWalBytes = (): number => {
+      try {
+        return fs.statSync(`${dbPath}-wal`).size;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return 0;
+        throw error;
+      }
+    };
+    // Never block the main thread for `busy_timeout` (5s) inside
+    // `wal_checkpoint(TRUNCATE)` when a read-only CLI worker pins a WAL
+    // snapshot: run a non-blocking PASSIVE checkpoint first, then try a
+    // zero-timeout TRUNCATE only if PASSIVE observed zero pinned frames.
+    const checkpointWalBestEffort = (): void => {
+      const passive = getRow<{ busy: number; log: number; checkpointed: number }>(
+        db,
+        "pragma wal_checkpoint(PASSIVE)",
+      );
+      if (
+        Number(passive?.busy ?? 1) === 0
+        && Number(passive?.log ?? -1) === Number(passive?.checkpointed ?? -2)
+        && readWalBytes() > 0
+      ) {
+        db.exec("PRAGMA busy_timeout = 0");
+        try {
+          getRow(db, "pragma wal_checkpoint(TRUNCATE)");
+        } catch (error) {
+          if (!isSqliteBusyOrLockedError(error)) throw error;
+          logger.warn("db.wal_checkpoint_truncate_deferred", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        } finally {
+          db.exec(`PRAGMA busy_timeout = ${DEFAULT_BUSY_TIMEOUT_MS}`);
+        }
+      }
+    };
 
     if (autoVacuum === AUTO_VACUUM_INCREMENTAL) {
       // Incremental auto-vacuum is already active: never run a blocking full
       // VACUUM again. Reclaim the freelist in bounded chunks until it drops
-      // below the threshold fraction or the per-call budget is exhausted.
+      // below the threshold fraction, the wall-clock/page budget is reached,
+      // or a pinned WAL exceeds its growth cap.
       if (freePagesBefore > 0) {
-        mode = "incremental";
+        // Flush any unpinned WAL written by preceding prunes/compactions before
+        // enforcing the pinned-WAL growth cap so iteration 0 is never starved.
+        if (readWalBytes() >= INCREMENTAL_VACUUM_MAX_WAL_BYTES) {
+          checkpointWalBestEffort();
+        }
         let freeNow = freePagesBefore;
+        let iterationsRun = 0;
+        const startedAt = Date.now();
         for (let iteration = 0; iteration < INCREMENTAL_VACUUM_MAX_ITERATIONS && freeNow > 0; iteration += 1) {
+          if (readWalBytes() >= INCREMENTAL_VACUUM_MAX_WAL_BYTES) break;
+          if (iteration > 0 && Date.now() - startedAt >= INCREMENTAL_VACUUM_MAX_MS) break;
           db.exec(`PRAGMA incremental_vacuum(${INCREMENTAL_VACUUM_CHUNK_PAGES})`);
+          iterationsRun += 1;
           freeNow = readFreePages();
           if (readFragmentation(freeNow) < threshold) break;
         }
-        itemsAffected = Math.max(0, freePagesBefore - freeNow);
+        if (iterationsRun > 0) {
+          mode = "incremental";
+          itemsAffected = Math.max(0, freePagesBefore - freeNow);
+        }
       } else {
         skippedReason = "below_threshold";
       }
@@ -6411,7 +6607,7 @@ async function openKvDbOnce(
       skippedReason = "below_threshold";
     }
 
-    getRow(db, "pragma wal_checkpoint(TRUNCATE)");
+    checkpointWalBestEffort();
     const afterBytes = sqliteFootprintBytes(dbPath);
     const bytesReclaimed = Math.max(0, beforeBytes - afterBytes);
     logger.info("db.maintenance_vacuum", {
@@ -6836,6 +7032,7 @@ async function openKvDbOnce(
 
   // Open databases, for the brain's write-ahead-log sampling (`dbActivity.ts`).
   noteDbOpened(dbPath);
+  reportCrrOpen(db, crsqliteLoaded);
   let closed = false;
   return {
     getJson: <T,>(key: string): T | null => {

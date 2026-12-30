@@ -216,9 +216,11 @@ export type CrossMachineHandoffDestinationDeps<TManaged extends { session: Agent
   /** The scheduler once it has loaded; null when this host has none. */
   scheduledWork: () => Promise<Pick<ChatScheduledWorkScheduler, "upsert" | "list"> | null>;
   chat: {
+    restoreHandoffIssues?: (capsule: AgentChatCrossMachineHandoffCapsule, sessionId: string) => void;
     /** The chat's session row, when it is an ADE chat of this project. */
     readChatRow: (sessionId: string) => { laneId: string; archivedAt?: string | null } | null;
     tryManaged: (sessionId: string) => TManaged | null;
+    returnRouteRefusal: (managed: TManaged, capsule: AgentChatCrossMachineHandoffCapsule) => Promise<string | null>;
     assertOwnedHere: (sessionId: string, action: string) => void;
     readMove: (sessionId: string) => CrossMachineHandoffPersisted | null;
     writeMove: (sessionId: string, value: CrossMachineHandoffPersisted | null) => void;
@@ -805,10 +807,11 @@ export function createCrossMachineHandoffDestination<TManaged extends { session:
         prompt: item.prompt,
         ...(item.reason ? { reason: item.reason } : {}),
         ...(item.cron ? { cron: item.cron } : {}),
+        ...(item.timeZone ? { timeZone: item.timeZone } : {}),
         ...(item.runAt ? { fireAt: Date.parse(item.runAt) } : {}),
         ...(item.expiresAt ? { expiresAt: Date.parse(item.expiresAt) } : {}),
         ...(item.paused ? { status: "paused", pausedFlag: true } : {}),
-      });
+      }, capsule.cli ? { fromCliMove: true } : undefined);
     }
   };
 
@@ -965,6 +968,10 @@ export function createCrossMachineHandoffDestination<TManaged extends { session:
         saveDestinationState("complete");
         return returned(managed);
       }
+      if (!unlocked) {
+        const refusal = await deps.chat.returnRouteRefusal(managed, capsule);
+        if (refusal) return refuse("provider_mismatch", refusal);
+      }
 
       let destinationOrigin: string;
       let branchRef: string;
@@ -1084,6 +1091,13 @@ export function createCrossMachineHandoffDestination<TManaged extends { session:
       }
 
       if (!receiptStep("unlocked")) {
+        // Git and provider history restoration can outlive a key or account.
+        const refusal = await deps.chat.returnRouteRefusal(managed, capsule);
+        if (refusal) return refuse("provider_mismatch", refusal);
+        if (capsule.source.inheritedUnattended && !managed.session.inheritedUnattended) {
+          managed.session.inheritedUnattended = true;
+          deps.chat.persist(managed);
+        }
         const lockingMove = () => {
           const move = deps.chat.readMove(address.sessionId);
           return move?.record.handoffId === address.arrivalHandoffId
@@ -1092,6 +1106,7 @@ export function createCrossMachineHandoffDestination<TManaged extends { session:
             ? move
             : null;
         };
+        deps.chat.restoreHandoffIssues?.(capsule, address.sessionId);
         await recreateScheduledWork(capsule, address.sessionId, { reopens: lockingMove() !== null });
         const move = lockingMove();
         if (move) {

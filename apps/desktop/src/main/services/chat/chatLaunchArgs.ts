@@ -1,3 +1,7 @@
+import { isLaunchProfile, isTrackedCliPermissionMode, trackedCliNativeModes, validateLaunchProfilePermissionMode } from "../../../shared/cliLaunch";
+import { assertCliModelAllowed } from "../../../shared/adeFreeModels";
+import { decodeConnectionRoute, isConnectionRoute } from "../../../shared/connectionRoute";
+import { parseOpenCodeModelSelection } from "./sessionConnectionAdmission";
 import {
   AGENT_CHAT_ACP_PERMISSION_MODE_VALUES,
   AGENT_CHAT_COPILOT_CONTEXT_TIER_VALUES,
@@ -24,7 +28,7 @@ import { normalizeCopilotAutoTier } from "../../../shared/copilotAutoTier";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { normalizeHarnessPreset } from "../../../shared/harnessPresets";
 import { normalizeLaneCreator } from "../../../shared/laneCreator";
-import { normalizeSessionLeadConfig } from "../../../shared/lead";
+import { leadMadeByAgent, normalizeSessionLeadConfig } from "../../../shared/lead";
 import { parseLaneGitHubIssueValue } from "../../../shared/laneGitHubIssue";
 import { parseLaneJiraIssueValue } from "../../../shared/laneJiraIssue";
 import { parseLaneLinearIssueValue } from "../../../shared/laneLinearIssue";
@@ -34,6 +38,14 @@ import { parseGuestCommentSelections, parseThreadCommentClientIds, type ChatThre
 import { readRequestedWorkGroup } from "../../../shared/workGroups";
 import { isRecord } from "../shared/utils";
 import { normalizeClientSendId } from "./chatClientSendLedger";
+import { assertDirectCliPayload, cliConnectionKeyVersion } from "./trackedCliSelection";
+import { isCloudKeyVersion } from "../../../../../account-directory/src/cloud/contract";
+
+/** Preserve the exact key picked on another controller. Never drop a malformed revision into an unpinned send. */
+export function requireCloudKeyVersion(value: unknown): string {
+  if (!isCloudKeyVersion(value)) throw new AdeExpectedError("Choose the Cloud API key again before sending.", "user");
+  return value;
+}
 
 /** `{ clientSendId }` when the value is a usable id (`normalizeClientSendId`), else nothing. */
 export function clientSendIdField(value: unknown): { clientSendId?: string } {
@@ -125,6 +137,18 @@ export function parseCursorConfigValues(
  * lane-share guests use, and those do not name chats.
  */
 export function parseAgentChatCreateFields(value: Record<string, unknown>): Omit<AgentChatCreateArgs, "laneId"> {
+  // Validate before legacy normalization can trim a damaged route or drop a second payer.
+  if (typeof value.presetId === "string" && isConnectionRoute(value.presetId)) {
+    const route = decodeConnectionRoute(value.presetId);
+    if (!route || value.provider !== route.harness || (value.model ?? value.modelId) !== route.model
+      || (value.modelId != null && value.modelId !== route.model)
+      || value.credentialId != null || value.instanceId != null || value.presetSnapshot != null
+      || value.openCodeSelection !== undefined || value.keyVersion !== undefined
+      || value.connectionKeyVersion !== undefined || value.cloudKeyVersion !== undefined) {
+      throw new AdeExpectedError("Choose the API connection and its model together.", "user");
+    }
+    if (value.model == null) value = { ...value, model: route.model };
+  }
   const parsed: Omit<AgentChatCreateArgs, "laneId"> = {
     provider: (asTrimmedString(value.provider) ?? "codex") as AgentChatCreateArgs["provider"],
     model: asTrimmedString(value.model) ?? "",
@@ -158,6 +182,12 @@ export function parseAgentChatCreateFields(value: Record<string, unknown>): Omit
   // travels; the machine that owns the lane resolves it against its own store.
   const instanceId = asTrimmedString(value.instanceId);
   if (instanceId) parsed.instanceId = instanceId;
+  if (parsed.provider === "copilot" && value.githubUserId != null) {
+    if (typeof value.githubUserId !== "number" || !Number.isSafeInteger(value.githubUserId) || value.githubUserId <= 0) {
+      throw new Error("Choose a valid Copilot GitHub account.");
+    }
+    parsed.githubUserId = value.githubUserId;
+  }
   if ("piProfileId" in value) parsed.piProfileId = value.piProfileId == null ? null : asTrimmedString(value.piProfileId) ?? null;
   if ("piProviderId" in value) parsed.piProviderId = value.piProviderId == null ? null : asTrimmedString(value.piProviderId) ?? null;
   if ("piModelId" in value) parsed.piModelId = value.piModelId == null ? null : asTrimmedString(value.piModelId) ?? null;
@@ -194,14 +224,40 @@ export function parseAgentChatCreateFields(value: Record<string, unknown>): Omit
   // A saved harness preset the caller picked (the phone's Custom section). The
   // runtime resolves it against its own account-scoped list and machine stores;
   // an id that no longer names a preset fails the chat's turns, not the create.
+  if (value.disableAutomaticApiKey === true) parsed.disableAutomaticApiKey = true;
+  if (value.cloudKeyVersion !== undefined) parsed.cloudKeyVersion = requireCloudKeyVersion(value.cloudKeyVersion);
+  // Local key versions and OpenCode vault revisions are opaque. Never
+  // normalize a malformed selection into a launch on the current key.
+  if (value.connectionKeyVersion !== undefined) {
+    const version = value.connectionKeyVersion;
+    if (typeof version !== "string" || !/^[A-Za-z0-9._:+/=~-]{1,256}$/.test(version)
+      || parsed.cloudKeyVersion !== undefined || parsed.instanceId || value.presetId) {
+      throw new AdeExpectedError("Choose the API key again before starting this chat.", "user");
+    }
+    parsed.connectionKeyVersion = version;
+  }
+  if (value.openCodeSelection !== undefined) {
+    const model = parsed.modelId || parsed.model;
+    const selection = parseOpenCodeModelSelection(value.openCodeSelection, model);
+    if (!selection || value.provider !== "opencode" || !model
+      || value.presetId || value.presetSnapshot || value.credentialId || value.instanceId
+      || parsed.cloudKeyVersion !== undefined || parsed.connectionKeyVersion !== selection.keyVersion
+      || [value.model, value.modelId].some(id => id != null && id !== "" && id !== model)) {
+      throw new AdeExpectedError("Choose the OpenCode sign-in or Console plan and its model together.", "user");
+    }
+    parsed.openCodeSelection = selection;
+    // Keep model-only and modelId-only requests off the host's auto-pick path.
+    parsed.model = model;
+  }
+  if (asTrimmedString(value.credentialId)) parsed.credentialId = asTrimmedString(value.credentialId)!;
   if (asTrimmedString(value.presetId)) parsed.presetId = asTrimmedString(value.presetId)!;
   // The launching machine's copy of that preset, for a list not synced here yet.
   const presetSnapshot = parsed.presetId ? normalizeHarnessPreset(value.presetSnapshot) : null;
   if (presetSnapshot && presetSnapshot.id === parsed.presetId) parsed.presetSnapshot = presetSnapshot;
   const workGroup = readRequestedWorkGroup(value.workGroup);
   if (workGroup !== undefined) parsed.workGroup = workGroup;
-  if (value.lead != null && !parsed.runtimeActor) {
-    const lead = normalizeSessionLeadConfig(value.lead);
+  if (value.lead != null) {
+    const lead = parsed.runtimeActor ? leadMadeByAgent(value.lead) : normalizeSessionLeadConfig(value.lead);
     if (!lead) throw new AdeExpectedError("lead must be a valid Lead configuration.", "user");
     parsed.lead = lead;
   }
@@ -251,6 +307,7 @@ export function parseAgentChatSendArgs(value: Record<string, unknown>): AgentCha
   }
   return {
     sessionId: requireString(value.sessionId, "chat.send requires sessionId."),
+    ...(value.cloudKeyVersion !== undefined ? { cloudKeyVersion: requireCloudKeyVersion(value.cloudKeyVersion) } : {}),
     text,
     ...messageFields,
     ...(typeof value.compactFirst === "boolean" ? { compactFirst: value.compactFirst } : {}),
@@ -280,9 +337,15 @@ function parseChatLaunchChat(value: unknown): ChatLaunchChatArgs {
   requireString(rawCreate.provider, "chat.startLaunch requires chat.create.provider.");
   if (typeof rawMessage.text !== "string") throw new Error("chat.startLaunch requires chat.message.text.");
   // An empty model is fine: the launch service auto-picks one (same as chat.create).
+  const automationId = asTrimmedString(rawCreate.automationId);
+  const automationRunId = asTrimmedString(rawCreate.automationRunId);
   const create: ChatLaunchChatArgs["create"] = {
     ...parseAgentChatCreateFields(rawCreate),
-    ...(asTrimmedString(rawCreate.credentialId) ? { credentialId: asTrimmedString(rawCreate.credentialId)! } : {}),
+    // Cloud runs open on the Work surface. The receiving brain needs their
+    // run identity to enforce unattended sign-in rules on every turn.
+    ...(automationId ? { automationId, ...(rawCreate.surface === "automation" ? { surface: "automation" as const } : {}) } : {}),
+    ...(automationRunId ? { automationRunId } : {}),
+    ...(rawCreate.inheritedUnattended === true ? { inheritedUnattended: true as const } : {}),
     // A title the caller chose for the chat (`daex chat launch --title`); the
     // chat keeps it instead of an AI title. The launch's own `title` is only its label.
     ...(asTrimmedString(rawCreate.title) ? { title: asTrimmedString(rawCreate.title)! } : {}),
@@ -385,6 +448,44 @@ export function parseChatLaunchArgs(value: unknown): ChatLaunchArgs {
   const kind = chatLaunchKindOf(record.kind);
   const attachments = parseAgentChatFileRefs(record.attachments);
   const chat = kind === "chat" ? parseChatLaunchChat(record.chat) : undefined;
+  let cli: ChatLaunchArgs["cli"];
+  if (kind === "cli") {
+    const raw = record.cli == null ? {} : requireRecord(record.cli, "chat.startLaunch");
+    const provider = asTrimmedString(record.provider);
+    if (!isLaunchProfile(provider) || provider === "shell") throw new Error("Choose a CLI provider.");
+    const payload = { ...raw, provider: record.provider };
+    const openCodeSelection = assertDirectCliPayload({ ...payload, modelId: record.modelId ?? raw.modelId });
+    // A nested modelId must not be hidden by a matching outer picker model.
+    if (record.modelId != null && raw.modelId != null && raw.modelId !== record.modelId) assertDirectCliPayload(payload);
+    const permissionMode = asTrimmedString(raw.permissionMode) ?? "default";
+    if (!isTrackedCliPermissionMode(permissionMode)) throw new Error("Choose a valid CLI permission mode.");
+    validateLaunchProfilePermissionMode(provider, permissionMode);
+    assertCliModelAllowed(asTrimmedString(record.modelId), asTrimmedString(raw.model));
+    // Only the boot host may restore a parent, spawn kind or report mode from its grant.
+    const workGroup = readRequestedWorkGroup(raw.workGroup);
+    cli = {
+      ...(raw.inheritedUnattended === true ? { inheritedUnattended: true as const } : {}),
+      ...((provider === "antigravity" || provider === "copilot") && raw.disableAutomaticApiKey === true ? { disableAutomaticApiKey: true } : {}),
+      ...(raw.cloudKeyVersion !== undefined ? { cloudKeyVersion: requireCloudKeyVersion(raw.cloudKeyVersion) } : {}),
+      ...(raw.connectionKeyVersion !== undefined ? { connectionKeyVersion: cliConnectionKeyVersion(raw.connectionKeyVersion) } : {}),
+      ...(openCodeSelection ? { openCodeSelection } : {}),
+      ...(asTrimmedString(raw.automationId) ? {
+        automationId: asTrimmedString(raw.automationId)!,
+        automationRunId: asTrimmedString(raw.automationRunId) ?? undefined,
+        surface: "automation" as const,
+      } : {}),
+      ...(workGroup !== undefined ? { workGroup } : {}),
+      permissionMode,
+      ...trackedCliNativeModes(provider, raw),
+      model: asTrimmedString(raw.model) ?? asTrimmedString(record.modelId),
+      reasoningEffort: asTrimmedString(raw.reasoningEffort),
+      ...(typeof raw.fastMode === "boolean" ? { fastMode: raw.fastMode } : {}),
+      ...(raw.fastTier === "ultrafast" ? { fastTier: "ultrafast" } : {}),
+      ...(asTrimmedString(raw.presetId) ? { presetId: asTrimmedString(raw.presetId)! } : {}),
+      ...(asTrimmedString(raw.credentialId) ? { credentialId: asTrimmedString(raw.credentialId)! } : {}),
+      ...(asTrimmedString(raw.instanceId) ? { instanceId: asTrimmedString(raw.instanceId)! } : {}),
+    };
+  }
   const laneConfig = parseChatLaunchLaneConfig(record.laneConfig);
   // An ADE Cloud launch's desktop stages, for any kind. A `cloud` target is
   // the desktop's to act on, so a brain never parses one.
@@ -409,6 +510,7 @@ export function parseChatLaunchArgs(value: unknown): ChatLaunchArgs {
     ...(asTrimmedString(record.title) ? { title: asTrimmedString(record.title) } : {}),
     ...(asTrimmedString(record.originClientId) ? { originClientId: asTrimmedString(record.originClientId) } : {}),
     ...(chat ? { chat } : {}),
+    ...(cli ? { cli } : {}),
     ...(priorStages.length ? { priorStages } : {}),
     ...(record.startFetched === true ? { startFetched: true } : {}),
     ...(setupStartedAt && Number.isFinite(Date.parse(setupStartedAt)) ? { setupStartedAt } : {}),
@@ -416,6 +518,18 @@ export function parseChatLaunchArgs(value: unknown): ChatLaunchArgs {
 }
 
 /** `chat.getLaunch` / `cancelLaunch` / `retryLaunch` / `startLaunchNow`. */
+export function parseResumeCloudCliSignInArgs(value: unknown) {
+  const record = requireRecord(value, "chat.resumeCloudCliSignIn");
+  if (Object.keys(record).some((key) => !["launchId", "instanceId", "laneId"].includes(key))) {
+    throw new Error("A sign-in can only continue the original CLI request.");
+  }
+  return {
+    launchId: requireString(record.launchId, "A launch is required."),
+    instanceId: requireString(record.instanceId, "A Cloud computer is required."),
+    laneId: requireString(record.laneId, "A lane is required."),
+  };
+}
+
 export function parseChatLaunchIdArgs(value: unknown, actionName: string): ChatLaunchIdArgs {
   const record = requireRecord(value, actionName);
   return { launchId: requireString(record.launchId, `${actionName} requires launchId.`) };

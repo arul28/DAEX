@@ -16,6 +16,10 @@ import type {
   RemoteRuntimeHandoffStoragePreflightResult,
 } from "./types";
 import { BRAND } from "./brand";
+import { AdeExpectedError } from "./expectedError";
+import { decodeOpenCodeRegistryId } from "./opencodeProviders";
+import { decodeConnectionRoute, isConnectionRoute, savedOpenCodeConnection } from "./connectionRoute";
+import { isCopilotGithubUserId } from "./types/copilotAccounts";
 import { isLinkedWorktree, type LinkedWorktreeFlags } from "./linkedWorktree";
 import { folderMayBeThere, type FolderPresence } from "./projectFolderState";
 
@@ -477,8 +481,13 @@ export function decodeCrossMachineDestinationPreflightResult(
     // Absent on older destinations; only an explicit true means support.
     ...(record.gitBundleSupport === true ? { gitBundleSupport: true } : {}),
     ...(record.batchMoveSupport === 1 ? { batchMoveSupport: 1 } : {}),
+    ...(record.issueLinkSupport === 1 ? { issueLinkSupport: 1 } : {}),
     ...(record.cliMoveSupport === 1 ? { cliMoveSupport: 1 } : {}),
     ...(record.heldMessageSupport === 1 ? { heldMessageSupport: 1 } : {}),
+    ...(typeof record.connectionPresetId === "string" && decodeConnectionRoute(record.connectionPresetId)
+      ? { connectionPresetId: record.connectionPresetId } : {}),
+    ...(isMoveKeyVersion(record.connectionKeyVersion) ? { connectionKeyVersion: record.connectionKeyVersion } : {}),
+    ...(isCopilotGithubUserId(record.githubUserId) ? { githubUserId: record.githubUserId } : {}),
   };
 }
 
@@ -616,6 +625,45 @@ export function decodeCrossMachineLaneImportArgs(value: unknown): AgentChatCross
   };
 }
 
+/** Whether two models run through one saved OpenCode API connection, so one key revision covers both. */
+export function sameOpenCodeConnection(sourceModel: unknown, targetModel: unknown, version: unknown): boolean {
+  const source = savedOpenCodeConnection(sourceModel, version);
+  const target = savedOpenCodeConnection(targetModel, version);
+  return !!source && !!target && decodeOpenCodeRegistryId(source.modelId)?.openCodeProviderId
+    === decodeOpenCodeRegistryId(target.modelId)?.openCodeProviderId;
+}
+
+/** A move cannot represent a local OpenCode login or a Console plan. */
+export function assertNoOpenCodeSignInMove(source: { openCodeSelection?: unknown }): void {
+  if (source.openCodeSelection === undefined) return;
+  throw new AdeExpectedError("This move cannot keep the selected OpenCode sign-in or plan. Keep this chat on its current computer.", "user");
+}
+
+/** A key revision as a move carries it: an opaque name for one saved key, never the key. */
+export function isMoveKeyVersion(value: unknown): value is string {
+  return typeof value === "string" && /^[A-Za-z0-9._:+/=~-]{1,256}$/.test(value);
+}
+
+/** Never send a secret, preset body or account identity to a machine preview. */
+export function crossMachinePreflightRoute(route?: {
+  presetId?: string | null;
+  credentialId?: string | null;
+  connectionKeyVersion?: string;
+  githubUserId?: number;
+  instanceId?: string | null;
+  account?: unknown;
+  dropped?: boolean;
+} | null): Pick<AgentChatCrossMachineDestinationPreflightArgs,
+  "targetPresetId" | "targetCredentialId" | "targetConnectionKeyVersion" | "targetGithubUserId" | "targetAccount"> {
+  if (!route || route.dropped) return {};
+  if (route.presetId) return { targetPresetId: route.presetId };
+  const version = route.connectionKeyVersion !== undefined
+    ? { targetConnectionKeyVersion: route.connectionKeyVersion } : {};
+  if (route.credentialId) return { targetCredentialId: route.credentialId, ...version };
+  if (route.account || route.instanceId) return { targetAccount: true };
+  return route.githubUserId !== undefined ? { targetGithubUserId: route.githubUserId } : version;
+}
+
 export function decodeCrossMachineDestinationPreflightArgs(value: unknown): AgentChatCrossMachineDestinationPreflightArgs {
   if (!isArgsRecord(value)) throw new Error("The destination preflight request is malformed.");
   const mode = value.mode == null ? undefined : typeof value.mode === "string" ? value.mode.trim() : value.mode;
@@ -626,7 +674,34 @@ export function decodeCrossMachineDestinationPreflightArgs(value: unknown): Agen
   const batchLaneImportId = optionalArgString(value.batchLaneImportId, "The destination preflight has an invalid batch lane import id.");
   const returnToLaneId = optionalArgString(value.returnToLaneId, "The destination preflight has an invalid return lane id.");
   const cliToolType = optionalArgString(value.cliToolType, "The destination preflight has an invalid CLI tool type.");
+  const presetId = optionalArgString(value.targetPresetId, "Invalid move preset.");
+  const credentialId = optionalArgString(value.targetCredentialId, "Invalid move credential.");
+  if (isConnectionRoute(presetId)) {
+    const route = decodeConnectionRoute(presetId);
+    if (!route || presetId !== value.targetPresetId || value.targetAccount === true || cliToolType
+      || value.connectionKeyVersion !== undefined || value.openCodeSelection !== undefined
+      || value.targetConnectionKeyVersion !== undefined || value.targetOpenCodeSelection !== undefined
+      || value.cloudKeyVersion !== undefined || value.instanceId || value.credentialId
+      || route.model !== value.targetModelId || (sourceProvider && route.harness !== sourceProvider)) {
+      throw new Error("This move must keep the chat's API key, harness and model together.");
+    }
+  }
+  const keyVersion = optionalArgString(value.targetConnectionKeyVersion, "Invalid move key version.");
+  if (keyVersion !== undefined && (!isMoveKeyVersion(keyVersion) || presetId || value.targetAccount === true || cliToolType
+    || (credentialId ? credentialId !== "default" : !savedOpenCodeConnection(value.targetModelId, keyVersion)))) {
+    throw new Error("This move must keep the chat's API key and model together.");
+  }
+  const githubUserId = value.targetGithubUserId;
+  if (githubUserId !== undefined && (!isCopilotGithubUserId(githubUserId) || presetId || credentialId || keyVersion !== undefined
+    || value.targetAccount === true || (sourceProvider && sourceProvider !== "copilot"))) {
+    throw new Error("This move must keep the chat's GitHub account.");
+  }
+  if ((presetId && credentialId) || (presetId?.length ?? 0) > 2_000 || (credentialId?.length ?? 0) > 200) {
+    throw new Error("Invalid sign-in for this move.");
+  }
   return {
+    ...crossMachinePreflightRoute({ presetId, credentialId, connectionKeyVersion: keyVersion, githubUserId, account: value.targetAccount === true }),
+    ...(value.inheritedUnattended === true ? { inheritedUnattended: true as const } : {}),
     targetModelId: requireArgString(
       value.targetModelId,
       "The destination preflight requires targetModelId.",

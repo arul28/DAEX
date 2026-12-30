@@ -1,3 +1,4 @@
+import { createSyncStallTracker, isLocalServiceDefect, syncRequestFault, type SyncFault } from "../../sentry/brainServiceProblem";
 import fs from "node:fs";
 import path from "node:path";
 import { writeFileAtomic } from "../../../../desktop/src/main/services/state/durableFile";
@@ -453,6 +454,8 @@ export function createAccountCacheStore<
   let revisionCache: AccountCacheFile<TRow, TPending> | null = null;
   /** The last `persist()` failed, so the file may be behind this cache. */
   let lastPersistFailed = false;
+  const observeSync = config.changeMarkKind && createSyncStallTracker(`${config.changeMarkKind}_sync`);
+  let syncFault: SyncFault<"settings_sync" | "vault_sync"> = null;
   let corruptEntryLogged = false;
   let syncInFlight: Promise<AccountCacheSyncStatus> | null = null;
   let syncTimer: ReturnType<typeof setInterval> | null = null;
@@ -551,6 +554,7 @@ export function createAccountCacheStore<
     if (cache && cache.accountUserId === accountUserId) return cache;
     if (cache && cache.accountUserId !== accountUserId) {
       // The signed-in account changed under us. Start clean rather than merge.
+      observeSync?.(null);
       epoch += 1;
       if (!accountUserId) {
         // Sign-out is not an account switch. Settings are supposed to survive
@@ -588,7 +592,10 @@ export function createAccountCacheStore<
       )
       || (loadedAccountUserId ?? null) !== accountUserId
     ) {
-      if (persistedOwnerChanged) epoch += 1;
+      if (persistedOwnerChanged) {
+        observeSync?.(null);
+        epoch += 1;
+      }
       cache = emptyCache(accountUserId);
       return cache;
     }
@@ -652,7 +659,7 @@ export function createAccountCacheStore<
     };
   }
 
-  function persist(): boolean {
+  function persist(duringSync = false): boolean {
     revisionCount += 1;
     if (!cache) return true;
     const { rows, ...rest } = cache;
@@ -670,6 +677,7 @@ export function createAccountCacheStore<
       return true;
     } catch (error) {
       lastPersistFailed = true;
+      if (duringSync) syncFault = isLocalServiceDefect(error) ? "cache_stalled_write" : null;
       log.warn(config.events.writeFailed, {
         error: error instanceof Error ? error.message : String(error ?? ""),
       });
@@ -860,12 +868,16 @@ export function createAccountCacheStore<
     }
   };
 
-  const noteError = (error: unknown): void => {
+  const noteError = (operation: "pull" | "upload", error: unknown): void => {
+    syncFault = isRecord(error) && error.status === 503
+      ? `${operation}_stalled_http_503`
+      : syncRequestFault(operation, error);
     lastErrorRateLimited = isRecord(error) && error.status === 429;
     lastErrorOffline = isRecord(error) && typeof error.code === "string" && OFFLINE_CODES.has(error.code);
   };
 
   async function runSync(): Promise<AccountCacheSyncStatus> {
+    syncFault = null;
     lastErrorRateLimited = false;
     lastErrorOffline = false;
     if (!config.hasRelay()) return "unavailable";
@@ -907,7 +919,7 @@ export function createAccountCacheStore<
       try {
         checked = await findSupersededWrites(checkable, abandoned);
       } catch (error) {
-        noteError(error);
+        noteError("pull", error);
         lastError = describeSyncFailure(error, "pull");
         warnLimited(config.events.pullFailed, { phase: "stale_check", error: errorText(error) }, errorText(error));
         return "failed";
@@ -917,7 +929,7 @@ export function createAccountCacheStore<
       if (checked.superseded.length) {
         const dropped = new Set(checked.superseded.map((entry) => entry.seq));
         appliedRemoteRows = applySuperseded(checked.superseded) || appliedRemoteRows;
-        if (!persist()) return "failed";
+        if (!persist(true)) return "failed";
         due = due.filter((entry) => !dropped.has(entry.seq));
       }
     }
@@ -941,7 +953,7 @@ export function createAccountCacheStore<
         appliedRemoteRows = applyUploadResult(due, result) || result.rowsChanged === true || appliedRemoteRows;
         // Persist immediately so a later pull failure cannot resurrect a PUT
         // the Worker already accepted.
-        if (!persist()) return "failed";
+        if (!persist(true)) return "failed";
         if (result.error !== undefined) uploadFailure = result.error;
       } else if (config.noteUncertainInFlight) {
         const inFlightByKey = new Map<string, TPending>();
@@ -962,7 +974,7 @@ export function createAccountCacheStore<
         }
       }
       if (uploadFailure !== undefined) {
-        noteError(uploadFailure);
+        noteError("upload", uploadFailure);
         lastError = describeSyncFailure(uploadFailure, "upload");
         warnLimited(config.events.uploadFailed, {
           pending: due.length,
@@ -1056,7 +1068,7 @@ export function createAccountCacheStore<
           after.cursor = page.cursor;
           pageChanged = true;
         }
-        if ((pageChanged || lastPersistFailed) && !persist()) return "failed";
+        if ((pageChanged || lastPersistFailed) && !persist(true)) return "failed";
         if (appliedRemoteRows) notifyRemoteRowsApplied();
         if (!page.truncated) {
           if (uploadFailure !== undefined) return "failed";
@@ -1069,7 +1081,7 @@ export function createAccountCacheStore<
       }
       return "unavailable";
     } catch (error) {
-      noteError(error);
+      noteError("pull", error);
       lastError = describeSyncFailure(error, "pull");
       warnLimited(config.events.pullFailed, { error: errorText(error) }, errorText(error));
       return "failed";
@@ -1316,7 +1328,10 @@ export function createAccountCacheStore<
           }
           // A reset during the pass (sign-out, account switch) owns the state
           // now; this pass's failure must not hold the next owner back.
-          if (epoch === epochAtStart) recordSyncOutcome(status, lastErrorRateLimited);
+          if (epoch === epochAtStart) {
+            recordSyncOutcome(status, lastErrorRateLimited);
+            observeSync?.(status === "failed" ? syncFault : null);
+          }
           return status;
         })
         .finally(() => {
@@ -1446,8 +1461,9 @@ export function createAccountCacheStore<
           return;
         }
         // Nothing moved remotely and nothing is queued: the cache is as fresh
-        // as a pull would make it. Listeners still get their tick so local
-        // follow-up work (applying vault secrets, migration) keeps its cadence.
+        // as a pull would make it. Sync-completion listeners still get their
+        // tick so local follow-up work (applying vault secrets, migration)
+        // keeps its cadence; remote-rows listeners are not called at all.
         notifySyncListeners("ready");
       }, Math.max(1_000, Math.trunc(intervalMs)));
       // A moved mark pulls at once instead of waiting for the next tick, so a
@@ -1470,6 +1486,7 @@ export function createAccountCacheStore<
     },
 
     reset(): void {
+      observeSync?.(null);
       epoch += 1;
       forgetLastSync();
       cache = emptyCache(config.getAccountUserId());
@@ -1482,6 +1499,7 @@ export function createAccountCacheStore<
     },
 
     resetAndDelete(): void {
+      observeSync?.(null);
       epoch += 1;
       forgetLastSync();
       cache = emptyCache(config.getAccountUserId());

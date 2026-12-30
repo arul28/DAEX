@@ -167,6 +167,21 @@ export function onAccountScope(listener: (next: AccountScope, previous: AccountS
   return () => scopeListeners.delete(listener);
 }
 
+/** The account once a real status says (null while signed out), or undefined when none does within `timeoutMs`. */
+export function whenAccountScopeKnown(timeoutMs = 10_000): Promise<AccountScope> {
+  const current = accountScope();
+  if (current !== undefined) return Promise.resolve(current);
+  return new Promise((resolve) => {
+    const finish = (value: AccountScope) => {
+      clearTimeout(timer);
+      stop();
+      resolve(value);
+    };
+    const stop = onAccountScope((next) => finish(next));
+    const timer = setTimeout(() => finish(undefined), timeoutMs);
+  });
+}
+
 /**
  * A storage key that belongs to the account signed in here: `parts` joined
  * with ":", then "::" and the account (`signed-out` while signed out). Null

@@ -4,6 +4,7 @@ import { closeLaneSharesForAccount } from "./laneShares/routes";
 import { deleteAccountProjects } from "./accountProjects/store";
 import { deleteAgentLedgerAccount } from "./agentLedger/routes";
 import { deleteGithubAppAccount, type GithubAppEnv } from "./githubApp/grants";
+import { deleteCopilotGithubAccount, type CopilotGithubEnv } from "./copilotGithub/grants";
 import { deleteComposioAccount } from "./composio/store";
 import { deleteCloudAccount } from "./cloud/accountDeletion";
 import { alertDeletedAccountBillingGaveUp, cancelDeletedAccountBilling } from "./cloud/billing";
@@ -88,6 +89,7 @@ const ERASURE_STEPS: readonly ErasureStep[] = [
   { error: "account_updates_delete_failed", event: "updates.account_delete_failed", area: "updates", namesUser: true, run: (env, userId) => deleteAccountUpdateState(env.DB, userId) },
   // The GitHub App grant: its token is deleted at GitHub where the secrets allow (best effort), then the rows go.
   { error: "github_app_delete_failed", event: "github_app.account_delete_failed", area: "github_app", namesUser: true, run: (env, userId) => deleteGithubAppAccount(env as GithubAppEnv, userId) },
+  { error: "copilot_github_delete_failed", event: "copilot_github.account_delete_failed", area: "copilot_github", namesUser: true, run: (env, userId) => deleteCopilotGithubAccount(env as CopilotGithubEnv, userId) },
   // Composio connected accounts: revoke upstream at Composio (best effort) and purge D1 rows.
   { error: "composio_delete_failed", event: "composio.account_delete_failed", area: "composio", namesUser: true, run: (env, userId) => deleteComposioAccount(env, userId) },
   { error: "cloud_delete_failed", event: "cloud.account_delete_failed", namesUser: true, run: (env, userId) => deleteCloudAccount(env, userId) },

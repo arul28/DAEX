@@ -3,6 +3,7 @@ import type { CloudLaunchRecord } from "../../../shared/accountCloudLaunches";
 import { captureError } from "../../../shared/sentry/capture";
 import { openExternalUrl } from "../../lib/openExternal";
 import { Banner } from "../ui/notice";
+import { CloudSignInStep } from "./launch/CloudSignInStep";
 import { CloudSignInCodeField, CopyHiddenCloudCode } from "./launch/CloudSignInCodeField";
 import { useStreamerMode } from "../../lib/streamerMode";
 import { cloudSignInStepWords } from "../../../shared/cloudSignInStep";
@@ -131,6 +132,9 @@ export function CloudQueueSendCard({
   const signIn = record?.state === "waiting_for_sign_in" ? record.signIn ?? null : null;
   const approval = record?.state === "needs_approval" ? record.approval : null;
   // The step's words, as on a launch card (no free-model move: this chat keeps its provider). Worked out on each render.
+  if (signIn && (signIn.provider === "claude" || signIn.kind === "terminal")) {
+    return <CloudSignInStep signIn={signIn} instanceId={record?.instanceId ?? null} machineKey={record?.machineKey} launchId={null} onChanged={read} />;
+  }
   const words = signIn ? cloudSignInStepWords(signIn, Date.now(), streamerMode) : null;
   const signInLine = words ? [signIn?.kind === "api_key" || signIn?.kind === "desktop" ? null : words.instruction, words.timeLeft, words.charge].filter(Boolean).join(" ") : "";
   const actions = [
@@ -158,7 +162,7 @@ export function CloudQueueSendCard({
           ? streamerMode
             ? <CopyHiddenCloudCode code={signIn.userCode} />
             : <span className="select-all font-mono text-[18px] tabular-nums tracking-[0.12em]" aria-label="Sign-in code">{signIn.userCode}</span>
-          : signIn?.jobId && (signIn.needsPastedCode || signIn.kind === "url_paste")
+          : signIn?.jobId && (signIn.needsPastedCode ?? signIn.kind === "url_paste")
             ? <CloudSignInCodeField key={`${signIn.jobId}:${signIn.url ?? ""}`} jobId={signIn.jobId} instanceId={record?.instanceId ?? null} className="text-[12px]" onSent={read} />
             : undefined,
         dismiss: failed || started ? { onDismiss: onDone } : undefined,

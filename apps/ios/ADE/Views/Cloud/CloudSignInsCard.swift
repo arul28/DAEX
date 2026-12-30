@@ -101,7 +101,7 @@ struct CloudSignInsCard: View {
   var body: some View {
     let tiles = store.signIns.map(providerCloudTiles) ?? []
     let ready = tiles.filter { $0.state == .signedIn }
-    let rest = tiles.filter { $0.state != .signedIn }
+    let rest = tiles.filter { $0.state != .signedIn && $0.state != .perComputer }
     let readyCount = ready.count + (githubReady ? 1 : 0)
     ADEKitCard(title: "Sign-ins on \(Brand.cloudName)", symbol: "key", count: readyCount == 0 ? nil : "\(readyCount)", flush: true) {
       VStack(alignment: .leading, spacing: 0) {
@@ -146,6 +146,10 @@ struct CloudSignInsCard: View {
               .padding(.horizontal, ADEKit.inset)
               .padding(.vertical, 10)
             }
+          }
+          ForEach(tiles.filter { $0.state == .perComputer }) { tile in
+            ADESettingsHairline()
+            ProviderCloudProviderRow(tile: tile)
           }
           ADESettingsHairline()
           ADESettingsRow(

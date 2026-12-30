@@ -14,9 +14,14 @@ import { childWakeToken, configureExternalChatStore, externalChatContext } from 
 import { resolveMachineAdeLayout } from "../projects/machineLayout";
 import { ProjectRegistry } from "../projects/projectRegistry";
 import { runCloudBootLaunch, takeCloudLaunch, type CloudBootLaunchDeps } from "./cloudBootLaunch";
-import { waitForSignIn } from "./cloudLaunchSignInWait";
+import { createProviderReady } from "./cloudLaunchSignInWait";
 
 const logger = { info: () => {}, warn: () => {} };
+const signedInAccount = {
+  isSignedIn: () => true,
+  startDeviceLogin: async () => { throw new Error("already signed in"); },
+  pollDeviceLogin: async () => { throw new Error("already signed in"); },
+};
 const LAUNCH = "2b3c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d6e";
 
 /**
@@ -57,13 +62,16 @@ describe("takeCloudLaunch: a server copy's join file", () => {
 
   it.each<[string, Record<string, string>, string | null, { launchId: string; joinCode: null } | null]>([
     ["on the same computer, before its launch ended, goes on with it, with no code", { ADE_HOST_INSTANCE_ID: "cloud:copy1" }, null, { launchId: LAUNCH, joinCode: null }],
+    ["ended with a queued prompt, continues delivery", { ADE_HOST_INSTANCE_ID: "cloud:copy1" }, "owed", { launchId: LAUNCH, joinCode: null }],
     ["once its launch ended, takes none", { ADE_HOST_INSTANCE_ID: "cloud:copy1" }, "ended", null],
     ["on a copy of this computer, takes none", { ADE_HOST_INSTANCE_ID: "cloud:copy2" }, null, null],
     ["on a host that names no computer, takes none", {}, null, null],
   ])("a restart after the file was read, %s", async (_label, laterEnv, bootPhase, expected) => {
     hand(JSON.stringify({ launchId: LAUNCH, join: "copy-code" }));
     expect(takeCloudLaunch(adeDir, logger, { ...spentEnv(), ADE_HOST_INSTANCE_ID: "cloud:copy1" })).toEqual({ launchId: LAUNCH, joinCode: "copy-code" });
-    if (bootPhase) fs.writeFileSync(path.join(adeDir, "cloud", "boot-launch.json"), JSON.stringify({ launchId: LAUNCH, phase: bootPhase }));
+    if (bootPhase) fs.writeFileSync(path.join(adeDir, "cloud", "boot-launch.json"), JSON.stringify({
+      launchId: LAUNCH, phase: "ended", messagesOwed: bootPhase === "owed" ? { sessionId: "cli", kind: "cli" } : undefined,
+    }));
 
     expect(takeCloudLaunch(adeDir, logger, { ...spentEnv(), ...laterEnv })).toEqual(expected);
     // Never the code: only the launch is kept.
@@ -128,26 +136,43 @@ describe("runCloudBootLaunch: a machine launch", () => {
     },
   } as unknown as CloudApiClient;
 
-  const boot = () => runCloudBootLaunch({
-    launchId: LAUNCH,
-    joinCode: null,
-    instanceId: "madenew12345",
-    stateFile,
-    logger,
-    api: () => api,
-    account: {
-      isSignedIn: () => true,
-      startDeviceLogin: async () => { throw new Error("already signed in"); },
-      pollDeviceLogin: async () => { throw new Error("already signed in"); },
-    },
+  const boot = (overrides: Partial<CloudBootLaunchDeps> = {}) => runCloudBootLaunch({
+    launchId: LAUNCH, joinCode: null, instanceId: "madenew12345", stateFile, logger, api: () => api,
+    account: signedInAccount,
     approveHeadless: null,
     setUpProject: async () => {
       setUps += 1;
       throw new Error("a machine launch has no project");
     },
     launches: async () => { throw new Error("a machine launch starts no chat"); },
-    sleep: async () => {},
+    sleep: async () => {}, ...overrides,
   } satisfies CloudBootLaunchDeps);
+
+  it("reports an owed CLI batch after sign-in outlasts the boot retries", async () => {
+    const owed = { sessionId: "cli", kind: "cli" };
+    fs.writeFileSync(stateFile, JSON.stringify({ launchId: LAUNCH, phase: "ended", projectId: "p", messagesOwed: owed }));
+    let settled: ((submitted: boolean) => void) | undefined;
+    const delivered: [string, string][] = [];
+    let ready = false;
+    await boot({
+      api: () => ({
+        launchMessages: async () => ({ messages: [{ seq: 2, state: "queued", messageId: "two", text: "next" }] }),
+        claimLaunchMessage: async () => {},
+        reportLaunchMessage: async (_: string, id: string, update: { state: string }) => delivered.push([id, update.state]),
+      }) as unknown as CloudApiClient,
+      typeIntoCli: async (_, __, message) => {
+        expect(ready).toBe(false);
+        settled ??= message.onSignInSettled;
+        return "held_for_sign_in";
+      },
+    });
+    expect(delivered).toEqual([]);
+    expect(JSON.parse(fs.readFileSync(stateFile, "utf8")).messagesOwed).toEqual(owed);
+    ready = true;
+    await settled!(true);
+    expect(delivered).toEqual([["two", "delivered"]]);
+    expect(JSON.parse(fs.readFileSync(stateFile, "utf8")).messagesOwed).toBeUndefined();
+  });
 
   const doneReport = { state: "done", stages: [expect.objectContaining({ id: "computer", status: "done" }), expect.objectContaining({ id: "join", status: "done" })] };
 
@@ -196,6 +221,14 @@ describe("runCloudBootLaunch: a chat started from the phone", () => {
   });
   afterEach(() => fs.rmSync(dir, { recursive: true, force: true }));
 
+  it.each(["codex", "claude"])("recognizes the %s environment key without a saved login", async provider => {
+    const key = provider === "codex" ? "OPENAI_API_KEY" : "ANTHROPIC_API_KEY";
+    const ready = createProviderReady(async () => [], {
+      HOME: dir, ADE_HOME: path.join(dir, ".ade"), CODEX_HOME: path.join(dir, ".codex"), [key]: "test-key",
+    });
+    expect(await ready(provider, { instanceId: provider })).toBe("ready");
+  });
+
   it.each([
     { name: "Claude full access", provider: "claude", modelId: "anthropic/claude-sonnet-5", permissions: "full-auto", create: { interactionMode: "default", claudePermissionMode: "bypassPermissions" } },
     { name: "Codex full access", provider: "codex", modelId: "openai/gpt-5.5", permissions: "full-auto", create: { codexConfigSource: "flags", codexSandbox: "danger-full-access", codexApprovalPolicy: "never" } },
@@ -235,11 +268,7 @@ describe("runCloudBootLaunch: a chat started from the phone", () => {
       stateFile: path.join(dir, "cloud-launch.json"),
       logger,
       api: () => api,
-      account: {
-        isSignedIn: () => true,
-        startDeviceLogin: async () => { throw new Error("already signed in"); },
-        pollDeviceLogin: async () => { throw new Error("already signed in"); },
-      },
+      account: signedInAccount,
       approveHeadless: null,
       setUpProject: async () => ({ projectId: "project-1", rootPath: dir }),
       // This brain's launch pipeline, which hands `chat.create` to the chat service.
@@ -257,7 +286,10 @@ describe("runCloudBootLaunch: a chat started from the phone", () => {
     expect(started).toHaveLength(1);
     // The word is the pick, except the fallback "default" beside the provider's own fields.
     const word = permissions === "default" && !keepsWord ? {} : { permissionMode: permissions };
-    expect(started[0]!.chat.create).toEqual({ provider, model: modelId, modelId, ...word, ...create });
+    // A preference edited while this computer was starting cannot opt
+    // the already submitted message into key billing.
+    const billing = ["claude", "codex", "antigravity"].includes(provider) ? { disableAutomaticApiKey: true } : {};
+    expect(started[0]!.chat.create).toEqual({ provider, model: modelId, modelId, ...word, ...create, ...billing });
   });
 
   // The computer can stay the person's own: an agent that starts there works on their plan.
@@ -282,11 +314,7 @@ describe("runCloudBootLaunch: a chat started from the phone", () => {
       stateFile: path.join(dir, "cloud-launch.json"),
       logger,
       api: () => api,
-      account: {
-        isSignedIn: () => true,
-        startDeviceLogin: async () => { throw new Error("already signed in"); },
-        pollDeviceLogin: async () => { throw new Error("already signed in"); },
-      },
+      account: signedInAccount,
       approveHeadless: null,
       setUpProject: async () => {
         copied = true;
@@ -327,11 +355,7 @@ describe("runCloudBootLaunch: a chat started from the phone", () => {
       stateFile: path.join(dir, "cloud-launch.json"),
       logger,
       api: () => api,
-      account: {
-        isSignedIn: () => true,
-        startDeviceLogin: async () => { throw new Error("already signed in"); },
-        pollDeviceLogin: async () => { throw new Error("already signed in"); },
-      },
+      account: signedInAccount,
       approveHeadless: null,
       setUpProject: async () => ({ projectId: "project-1", rootPath: dir }),
       launches: async () => ({
@@ -348,7 +372,7 @@ describe("runCloudBootLaunch: a chat started from the phone", () => {
     expect(started[0]!.chat.create).toMatchObject({ provider: "claude", permissionMode: "full-auto" });
   });
 
-  it("a chat another chat started has that parent, and the token its reports need, before it exists", async () => {
+  it.each(["chat", "cli"])("a granted %s knows its external parent and wake token before it starts", async (kind) => {
     const request = {
       launchId: LAUNCH,
       kind: "chat",
@@ -370,11 +394,16 @@ describe("runCloudBootLaunch: a chat started from the phone", () => {
         },
       },
     };
+    const { chat, ...base } = request;
+    const granted = kind === "cli" ? {
+      ...base, kind: "lane", cli: chat,
+      launch: { kind, cli: { orchestrationParentSessionId: "forged", spawnKind: "peer" }, parentGrant: request.launch.parentGrant },
+    } : request;
     configureExternalChatStore(path.join(dir, "external-chats.json"));
     const started: Array<Record<string, any>> = [];
     const known: unknown[] = [];
     const api = {
-      launchStatus: async () => ({ launchId: LAUNCH, kind: "chat", state: "joined", request, stages: [] }),
+      launchStatus: async () => ({ launchId: LAUNCH, kind: granted.kind, state: "joined", request: granted, stages: [] }),
       reportLaunchStages: async () => ({}),
     } as unknown as CloudApiClient;
 
@@ -385,11 +414,7 @@ describe("runCloudBootLaunch: a chat started from the phone", () => {
       stateFile: path.join(dir, "cloud-launch.json"),
       logger,
       api: () => api,
-      account: {
-        isSignedIn: () => true,
-        startDeviceLogin: async () => { throw new Error("already signed in"); },
-        pollDeviceLogin: async () => { throw new Error("already signed in"); },
-      },
+      account: signedInAccount,
       approveHeadless: null,
       setUpProject: async () => ({ projectId: "project-1", rootPath: dir }),
       launches: async () => ({
@@ -407,11 +432,13 @@ describe("runCloudBootLaunch: a chat started from the phone", () => {
     configureExternalChatStore(null);
 
     // The parent as the grant names it, never one the launch's own args claim.
-    expect(started[0]!.chat.create).toMatchObject({ orchestrationParentSessionId: "remote:device-a:lead-1", spawnKind: "subagent" });
+    expect(kind === "cli" ? started[0]!.cli : started[0]!.chat.create).toMatchObject({
+      orchestrationParentSessionId: "remote:device-a:lead-1", spawnKind: "subagent", childReportMode: "on_milestone",
+    });
     expect(known).toEqual(["token-token-token-token-1234", "key-a", "auto-edit", "on_milestone"]);
   });
 
-  it("strips chat.create.lead in cloudBootLaunch unless request.madeBy.kind is person without a parentGrant", async () => {
+  it("keeps a person's chat.create.lead in cloudBootLaunch, holds an agent's to a plain one and drops any other", async () => {
     const leadConfig = createDefaultLeadConfig({ seed: "boot-lead-authz" });
     const runWith = async (
       madeBy: Record<string, unknown> | undefined,
@@ -459,11 +486,7 @@ describe("runCloudBootLaunch: a chat started from the phone", () => {
         stateFile: path.join(subDir, "cloud-launch.json"),
         logger,
         api: () => api,
-        account: {
-          isSignedIn: () => true,
-          startDeviceLogin: async () => { throw new Error("already signed in"); },
-          pollDeviceLogin: async () => { throw new Error("already signed in"); },
-        },
+        account: signedInAccount,
         approveHeadless: null,
         setUpProject: async () => ({ projectId: "project-1", rootPath: subDir }),
         launches: async () => ({
@@ -479,16 +502,23 @@ describe("runCloudBootLaunch: a chat started from the phone", () => {
       return started[0]!;
     };
 
+    // An agent's Lead: no avatar drawing is owed to it.
+    const plainLead = { v: 1, avatar: { autoUpgradedAt: expect.any(String) } };
     configureExternalChatStore(path.join(dir, "external-chats-lead.json"));
     try {
       expect((await runWith({ kind: "person" })).chat.create.lead).toMatchObject({ v: 1 });
       expect((await runWith({ kind: "person" }, { createdBy: { kind: "person" } })).chat.create.lead).toMatchObject({ v: 1 });
-      expect((await runWith({ kind: "person" }, { createdBy: { kind: "agent", chatSessionId: "c1" } })).chat.create.lead).toBeUndefined();
-      expect((await runWith({ kind: "person" }, { createdBy: { kind: "cli" } })).chat.create.lead).toBeUndefined();
-      expect((await runWith({ kind: "agent", agent: "chat", chatSessionId: "scout-1" })).chat.create.lead).toBeUndefined();
+      expect((await runWith({ kind: "person" }, { createdBy: { kind: "agent", chatSessionId: "c1" } })).chat.create.lead).toMatchObject(plainLead);
+      expect((await runWith({ kind: "person" }, { createdBy: { kind: "cli" } })).chat.create.lead).toMatchObject(plainLead);
+      expect((await runWith({ kind: "agent", agent: "chat", chatSessionId: "scout-1" })).chat.create.lead).toMatchObject(plainLead);
+      expect((await runWith({ kind: "person" }, { createdBy: { kind: "automation" } })).chat.create.lead).toBeUndefined();
       expect((await runWith({ kind: "automation", ruleId: "rule-1" })).chat.create.lead).toBeUndefined();
+      const automated = (await runWith({ kind: "agent", agent: "automation", chatSessionId: "c1" })).chat.create;
+      expect(automated.lead).toBeUndefined();
+      expect(automated.inheritedUnattended).toBe(true);
+      expect(automated).toMatchObject({ runtimeActor: { kind: "agent", chatSessionId: null }, noParent: true });
       expect((await runWith(undefined)).chat.create.lead).toBeUndefined();
-      expect((await runWith({ kind: "person" }, { withGrant: true })).chat.create.lead).toBeUndefined();
+      expect((await runWith({ kind: "person" }, { withGrant: true })).chat.create.lead).toMatchObject(plainLead);
       const laneOnlyNonPerson = await runWith({ kind: "agent", agent: "chat", chatSessionId: "scout-1" }, { omitRequestChat: true, topLevelLead: true });
       expect(laneOnlyNonPerson.lead).toBeUndefined();
       expect(laneOnlyNonPerson.chat?.create?.lead).toBeUndefined();
@@ -543,11 +573,7 @@ describe("runCloudBootLaunch: a chat started from the phone", () => {
       stateFile: path.join(dir, "cloud-launch.json"),
       logger,
       api: () => api,
-      account: {
-        isSignedIn: () => true,
-        startDeviceLogin: async () => { throw new Error("already signed in"); },
-        pollDeviceLogin: async () => { throw new Error("already signed in"); },
-      },
+      account: signedInAccount,
       approveHeadless: null,
       setUpProject: async () => ({ projectId: "project-1", rootPath: dir }),
       launches: async () => ({
@@ -614,11 +640,7 @@ describe("runCloudBootLaunch: a chat started from the phone", () => {
       stateFile: path.join(dir, "cloud-launch.json"),
       logger,
       api: () => api,
-      account: {
-        isSignedIn: () => true,
-        startDeviceLogin: async () => { throw new Error("already signed in"); },
-        pollDeviceLogin: async () => { throw new Error("already signed in"); },
-      },
+      account: signedInAccount,
       approveHeadless: null,
       setUpProject: async () => ({ projectId: "project-1", rootPath: dir }),
       launches: async () => ({
@@ -683,11 +705,7 @@ describe("runCloudBootLaunch: the clone's branches", () => {
       stateFile: path.join(dir, "cloud-launch.json"),
       logger,
       api: () => api,
-      account: {
-        isSignedIn: () => true,
-        startDeviceLogin: async () => { throw new Error("already signed in"); },
-        pollDeviceLogin: async () => { throw new Error("already signed in"); },
-      },
+      account: signedInAccount,
       approveHeadless: null,
       setUpProject: async () => ({ projectId: "project-1", rootPath: dir, freshClone }),
       fetchLaneBranch: async (_root, branch) => {
@@ -730,11 +748,7 @@ describe("runCloudBootLaunch: the clone's branches", () => {
         launchStatus: async () => ({ launchId: LAUNCH, kind: "lane", state: "joined", request, stages: [] }),
         reportLaunchStages: async (_launchId: string, update: CloudLaunchStagesUpdate) => { reports.push(update); },
       }) as unknown as CloudApiClient,
-      account: {
-        isSignedIn: () => true,
-        startDeviceLogin: async () => { throw new Error("already signed in"); },
-        pollDeviceLogin: async () => { throw new Error("already signed in"); },
-      },
+      account: signedInAccount,
       approveHeadless: null,
       setUpProject: async () => {
         asked += 1;
@@ -1020,11 +1034,7 @@ describe("runCloudBootLaunch: background setup and snapshot timing", () => {
       stateFile: path.join(dir, "cloud-launch.json"),
       logger,
       api: () => api,
-      account: {
-        isSignedIn: () => true,
-        startDeviceLogin: async () => { throw new Error("already signed in"); },
-        pollDeviceLogin: async () => { throw new Error("already signed in"); },
-      },
+      account: signedInAccount,
       approveHeadless: null,
       setUpProject: async (_url, options) => {
         partial = options.partialClone;
@@ -1119,11 +1129,7 @@ describe("runCloudBootLaunch: background setup and snapshot timing", () => {
       stateFile: path.join(dir, "cloud-launch.json"),
       logger,
       api: () => api,
-      account: {
-        isSignedIn: () => true,
-        startDeviceLogin: async () => { throw new Error("already signed in"); },
-        pollDeviceLogin: async () => { throw new Error("already signed in"); },
-      },
+      account: signedInAccount,
       approveHeadless: null,
       setUpProject: async () => ({
         projectId: "project-1",
@@ -1149,6 +1155,69 @@ describe("runCloudBootLaunch: background setup and snapshot timing", () => {
     expect(reports.map((r) => r.state)).toEqual(["joined", "done"]);
     expect(reports.at(-1)?.stages?.find((s) => s.id === "environment")?.status).toBe("warning");
     expect(refreshes).toHaveLength(0);
+  });
+
+  it.each(["key", "model", "saved chat", "saved CLI", "saved Gemini"])("checks the %s before delivering a continued Cloud message", async scenario => {
+    const savedRoute = scenario.startsWith("saved");
+    const cli = scenario === "saved CLI";
+    const gemini = scenario === "saved Gemini";
+    const request = {
+      ...makeRequest(),
+      chat: {
+        ...makeRequest().chat,
+        ...(!savedRoute ? { credentialId: "default" } : {}),
+        ...(gemini ? { provider: "antigravity", modelId: "antigravity/gemini-3-pro" } : {}),
+      },
+      continueChat: { machineKey: "old", chatId: "chat-1", ...(cli ? { kind: "cli" } : {}) },
+    };
+    const reports: CloudLaunchStagesUpdate[] = [];
+    const sendChatMessage = vi.fn();
+    const typeIntoCli = vi.fn();
+    const restore = vi.fn(async () => ({ sessionId: "chat-1", promptSent: cli }));
+    const sync = vi.fn(async () => {});
+    const current = baseSnapshot({ kind: "lane", phase: "completed", sessionId: null, sessionCreated: false, agentStarted: false }) as never;
+    await runCloudBootLaunch({
+      launchId: LAUNCH, joinCode: null, instanceId: "1234567890", stateFile: path.join(dir, "cloud-launch.json"),
+      logger, account: signedInAccount, approveHeadless: null,
+      api: () => ({
+        launchStatus: async () => ({ launchId: LAUNCH, kind: "chat", state: "joined", request, stages: [] }),
+        savedSession: async () => ({ session: { toolType: "claude", cliRoute: { credentialId: "default" } } }),
+        savedChat: async () => ({ chat: { provider: "antigravity", settings: { credentialId: "default" } } }),
+        launchMessages: async () => ({ messages: [] }),
+        reportLaunchStages: async (_id: string, update: CloudLaunchStagesUpdate) => { reports.push(update); return {}; },
+      }) as unknown as CloudApiClient,
+      setUpProject: async () => ({ projectId: "project-1", rootPath: dir }),
+      waitForProviderLoginSync: savedRoute ? sync : undefined,
+      providerReady: async (_provider, route) => {
+        if (!route?.credentialId) return { kind: "failed", error: "CLI subscription only" };
+        expect(route?.credentialId).toBe("default");
+        expect(route?.useStoredKey).toBeUndefined();
+        return scenario === "key" ? { kind: "failed", error: "refused key" } : "ready";
+      },
+      continueChat: restore,
+      typeIntoCli,
+      applyChatSettings: async () => { if (!savedRoute) throw new Error("refused model"); },
+      sendChatMessage,
+      launches: async () => ({
+        start: async (_args, beforeAgent) => {
+          await beforeAgent?.(new AbortController().signal);
+          return current;
+        },
+        get: async () => current, cancelKeepingLane: async () => {}, subscribe: () => () => {},
+      }),
+    });
+    if (savedRoute) {
+      expect(sync).toHaveBeenCalledTimes(1);
+      expect(restore).toHaveBeenCalledTimes(1);
+      expect(sendChatMessage).toHaveBeenCalledTimes(cli ? 0 : 1);
+      expect(typeIntoCli).not.toHaveBeenCalled();
+      expect(reports.some(record => record.state === "waiting_for_sign_in")).toBe(false);
+      return;
+    }
+    expect(reports.at(-1)).toMatchObject({ state: "failed", error: expect.stringContaining("refused " + scenario) });
+    expect(restore).toHaveBeenCalledTimes(scenario === "key" ? 0 : 1);
+    if (scenario === "model") expect(restore).toHaveBeenCalledWith("project-1", expect.objectContaining({ credentialId: "default" }));
+    expect(sendChatMessage).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -1186,11 +1255,7 @@ describe("runCloudBootLaunch: background setup and snapshot timing", () => {
           throw new CloudApiError("This launch isn't running.", "launch_closed", 409);
         },
       }) as unknown as CloudApiClient,
-      account: {
-        isSignedIn: () => true,
-        startDeviceLogin: async () => { throw new Error("already signed in"); },
-        pollDeviceLogin: async () => { throw new Error("already signed in"); },
-      },
+      account: signedInAccount,
       approveHeadless: null,
       // A setup's report is refused while the computer still joins the account.
       afterJoin: () => new Promise<void>((resolve) => { if (savedChat) resolve(); else joined = resolve; }),
@@ -1208,27 +1273,44 @@ describe("runCloudBootLaunch: background setup and snapshot timing", () => {
   });
 
   it.each([
-    { cancelled: true, sent: 0, phase: "cancelled" },
-    { cancelled: false, sent: 1, phase: "completed" },
-  ])("the first message, with a cancel in the middle of the lane's setup: $cancelled", async ({ cancelled, sent, phase }) => {
+    { cli: false, cancelled: true, sent: 0, phase: "cancelled" },
+    { cli: false, cancelled: false, sent: 1, phase: "completed" },
+    { cli: true, cancelled: false, sent: 1, phase: "completed" },
+  ])("sign-in overlaps clone and setup, then gates the first message (cli $cli, cancel $cancelled)", async ({ cli, cancelled, sent, phase }) => {
     let state = "joined";
     const network = () => new Promise((resolve) => setImmediate(resolve));
     let settingUp: boolean | null = null;
     const seen: Record<string, boolean | null> = {};
+    let signedIn = false;
+    let show!: () => void;
+    const shown = new Promise<void>((resolve) => { show = resolve; });
+    let finishSetup!: () => void;
+    const setupDone = new Promise<void>((resolve) => { finishSetup = resolve; });
+    const routes: unknown[] = [];
+    const createSession = vi.fn(async (_request: unknown) => ({}));
     const sendMessage = vi.fn(async () => { seen.message = settingUp; });
+    const createPty = vi.fn(async ({ sessionId }: { sessionId?: string }) => {
+      seen.message = settingUp;
+      return { sessionId: sessionId!, ptyId: "new-pty", pid: 1 };
+    });
+    const typed = vi.fn(async () => "delivered" as const);
+    const reports: Array<{ state?: string; sessionId?: string }> = [];
     const removed = vi.fn(async () => {});
     // The real launch pipeline: only its lane, its setup and its chat are stand-ins.
     const service = createChatLaunchService({
       launchesDir: path.join(dir, "launches"),
       logger: { ...logger, debug: () => {}, error: () => {} } as never,
       laneService: { create: async () => ({ id: "lane-cloud-1", name: "Fix it", worktreePath: dir }), delete: removed } as never,
-      agentChatService: { createSession: async () => ({}), sendMessage, deleteSession: removed, emitAdeCard: async () => {}, subscribeToEvents: () => () => {} } as never,
+      ptyService: { create: createPty, dispose: vi.fn() },
+      agentChatService: { createSession, sendMessage, deleteSession: removed, emitAdeCard: async () => {}, subscribeToEvents: () => () => {} } as never,
       fetchStartBranch: async () => ({ baseRef: "origin/main", baseSha: "a".repeat(40), fetch: "ok" }),
       planEnvironment: () => ({ hasEnvironment: true, templateId: null, templateName: null }),
       // The server hears the cancel inside the stage, which reports nothing until it ends.
       runEnvironment: async () => {
         await network();
         seen.setup = settingUp;
+        signedIn = true;
+        finishSetup();
         if (cancelled) state = "cancelled";
         return { laneId: "lane-cloud-1", steps: [], startedAt: "", completedAt: "", overallStatus: "completed" } as never;
       },
@@ -1244,21 +1326,51 @@ describe("runCloudBootLaunch: background setup and snapshot timing", () => {
       api: () => ({
         launchStatus: async () => {
           await network();
-          return { launchId: LAUNCH, kind: "chat", state, request: { ...makeRequest(), lane: { id: "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d", name: "Fix it" } }, stages: [] };
+          const { chat, ...base } = makeRequest();
+          const request = {
+            ...base,
+            ...(cli ? {
+              kind: "lane",
+              cli: { ...chat, attachments: [
+                { fileId: "doc", name: "notes.txt", contentType: "text/plain", sizeBytes: 5 },
+                { fileId: "paste", name: "pasted-123.txt", contentType: "text/plain", sizeBytes: 11 },
+              ] },
+              launch: {
+                kind: "cli", cloudFileIntents: [null, "user_prompt"],
+                cli: { workGroup: { id: "grp_tests", name: "Tests" }, instanceId: "claude", presetId: "custom" },
+                parentGrant: { parentSessionId: "remote:device-a:lead-1", machineKey: "key-a", wakeToken: "token-token-token-token-1234", spawnKind: "subagent" },
+              },
+            // Claude and Codex subscriptions launch through the CLI. Use a provider with
+            // a Chat sign-in gate for the two SDK cases.
+            } : { chat: { ...chat, provider: "grok", modelId: "grok/grok-4" } }),
+            lane: { id: "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d", name: "Fix it" },
+          };
+          return { launchId: LAUNCH, kind: request.kind, state, request, stages: [] };
         },
-        reportLaunchStages: async () => {
+        readLaunchFile: async (_id: string, fileId: string) => new TextEncoder().encode(fileId === "paste" ? "stack trace" : "notes").buffer,
+        reportLaunchStages: async (_id: string, update: { state?: string; sessionId?: string }) => {
+          reports.push(update);
+          if (update.state === "waiting_for_sign_in") show();
           await network();
           if (state === "cancelled") throw new CloudApiError("This launch isn't running.", "launch_closed", 409);
         },
-        launchMessages: async () => ({ messages: [] }),
+        launchMessages: async () => ({ messages: cli ? [{ seq: 2, state: "queued", messageId: "more", text: "Test it" }] : [] }),
+        claimLaunchMessage: async () => {},
+        reportLaunchMessage: async () => {},
       }) as unknown as CloudApiClient,
-      account: {
-        isSignedIn: () => true,
-        startDeviceLogin: async () => { throw new Error("already signed in"); },
-        pollDeviceLogin: async () => { throw new Error("already signed in"); },
-      },
+      account: signedInAccount,
       approveHeadless: null,
-      setUpProject: async () => ({ projectId: "project-1", rootPath: dir }),
+      providerReady: async (_provider, route) => {
+        routes.push(route);
+        if (!signedIn) return "missing";
+        if (!cli) route?.useStoredKey?.("default");
+        return "ready";
+      },
+      typeIntoCli: typed,
+      setUpProject: async () => {
+        await shown;
+        return { projectId: "project-1", rootPath: dir };
+      },
       launches: async () => ({
         start: service.start,
         get: async (launchId) => service.get({ launchId }),
@@ -1267,82 +1379,31 @@ describe("runCloudBootLaunch: background setup and snapshot timing", () => {
         subscribe: service.subscribe,
       }),
       onSettingUp: (now) => { settingUp = now; },
-      sleep: async () => {},
+      sleep: async () => { await setupDone; },
     } satisfies CloudBootLaunchDeps);
     expect(service.get({ launchId: LAUNCH })?.phase).toBe(phase);
-    expect(sendMessage).toHaveBeenCalledTimes(sent);
+    expect(sendMessage).toHaveBeenCalledTimes(cli ? 0 : sent);
+    expect(createPty).toHaveBeenCalledTimes(cli ? 1 : 0);
+    if (!cli && sent) {
+      // A sign-in that finishes after the card appeared never switches the
+      // waiting chat to an automatically picked key.
+      expect(createSession).toHaveBeenCalledWith(expect.objectContaining({ provider: "grok" }));
+      expect(createSession.mock.calls[0]?.[0]).not.toHaveProperty("credentialId");
+    }
+    if (cli) {
+      expect(routes[0]).toMatchObject({ cli: true, instanceId: "claude", presetId: "custom" });
+      expect(createPty).toHaveBeenCalledWith(expect.objectContaining({
+        sessionId: LAUNCH, chatSessionId: LAUNCH, allowNewSessionId: true, workGroup: { id: "grp_tests", name: "Tests" },
+        spawnLineage: { parentChatSessionId: "remote:device-a:lead-1", spawnKind: "subagent" },
+        runtimeCliLaunch: expect.objectContaining({ initialPrompt: expect.stringMatching(/notes\.txt\n\nPasted text:\nstack trace\n\nFix it$/) }),
+      }), { openingSubmit: { origin: "cloud", messageId: makeRequest().chat.messageId } });
+      expect(reports).toContainEqual(expect.objectContaining({ state: "done", sessionId: LAUNCH }));
+      expect(typed).toHaveBeenCalledWith("project-1", LAUNCH, expect.objectContaining({ text: "Test it" }));
+    }
     expect(removed).not.toHaveBeenCalled();
     // Another chat of the lane waits while the setup runs, not for the first chat.
     expect([seen, settingUp]).toEqual([cancelled ? { setup: true } : { setup: true, message: false }, false]);
     service.dispose();
-  });
-});
-
-describe("waitForSignIn: waits for initial provider-login sync before showing a sign-in card", () => {
-  it("skips the sign-in card when the initial provider-login sync supplies the login", async () => {
-    let synced = false;
-    const shown: unknown[] = [];
-    const started: string[] = [];
-
-    const outcome = await waitForSignIn(
-      {
-        logger,
-        providerReady: async () => (synced ? "ready" : "missing"),
-        waitForProviderLoginSync: async () => {
-          synced = true;
-        },
-        remoteSignIn: {
-          start: async (provider) => {
-            started.push(provider);
-            return { jobId: "job-1", state: "pending", url: "https://example.com", userCode: null, needsPastedCode: true, reason: null, codeSent: false, verdict: null };
-          },
-          status: async () => ({ jobId: "job-1", state: "pending", url: "https://example.com", userCode: null, needsPastedCode: true, reason: null, codeSent: false, verdict: null }),
-        },
-      },
-      "claude",
-      {
-        show: async (signIn) => {
-          shown.push(signIn);
-          return true;
-        },
-        logMeta: { chatId: "chat-1" },
-      },
-      async () => {},
-    );
-
-    expect(outcome).toEqual({ kind: "ready", waited: false });
-    expect(shown).toHaveLength(0);
-    expect(started).toHaveLength(0);
-  });
-
-  it("shows the sign-in card once the bounded sync wait expires and the provider is still missing", async () => {
-    const shown: unknown[] = [];
-    let checks = 0;
-
-    const outcome = await waitForSignIn(
-      {
-        logger,
-        providerReady: async () => {
-          checks += 1;
-          return checks >= 3 ? "ready" : "missing";
-        },
-        // Never settles on its own: the bounded initial wait must still let sign-in proceed.
-        waitForProviderLoginSync: () => new Promise<void>(() => {}),
-      },
-      "claude",
-      {
-        show: async (signIn) => {
-          shown.push(signIn);
-          return true;
-        },
-        initialSyncWaitMs: 0,
-        logMeta: { chatId: "chat-2" },
-      },
-      async () => {},
-    );
-
-    expect(outcome).toEqual({ kind: "ready", waited: true });
-    expect(shown).toHaveLength(1);
   });
 });
 

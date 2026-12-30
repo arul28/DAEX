@@ -38,6 +38,7 @@ struct WorkChatHeaderMenuModel: Equatable {
   var showsRename: Bool = true
   /// The host has `chat.restartSession`.
   var showsRestartAgent: Bool = false
+  var terminalDeleteLabel: String? = nil
   /// The lane tools running now (the same set the pills show), for Tools ▸.
   var tools: [WorkChatToolMenuItem] = []
   /// The chat's machine advertises the ADE Cloud iPhone.
@@ -54,6 +55,8 @@ struct WorkChatHeaderMenuModel: Equatable {
   var sideChatStatus: String? = nil
   /// The chat is a Lead: its items say so.
   var isLead: Bool = false
+  /// Where the chat is: what Delete is about, so the menu follows a change of it.
+  var place: SyncPlace? = nil
   /// The chat's computer takes voice calls, and calls are on for this account.
   var offersCall: Bool = false
 }
@@ -163,7 +166,10 @@ struct WorkChatActionsMenuItems: View {
       }
     }
     if let provider, let session {
-      WorkSessionActionsMenuContent(row: row(provider, session), includesSelect: false)
+      WorkSessionActionsMenuContent(
+        row: row(provider, session), includesSelect: false,
+        onRestartCli: !isChatSession(session) && model.showsRestartAgent ? onRestartAgent : nil
+      )
     } else {
       let goesToLane = model.showsLaneActions && model.laneAvailable
       if goesToLane || shareTarget != nil {
@@ -201,6 +207,7 @@ struct WorkChatActionsMenuItems: View {
     let delete = onDelete
     row.onRename = { _ in rename() }
     row.onDelete = { _ in delete() }
+    row.onDeleteSession = { _ in delete() }
     // The Lead's chat is gone once it is a scout: this chat asks, so it can leave.
     if row.leadMenu?.onSaveAsScout != nil, let makeScout {
       row.leadMenu?.onSaveAsScout = { _ in makeScout() }
@@ -542,7 +549,7 @@ struct WorkChatSessionMenuItems: View {
 
   private var deleteButton: some View {
     Button(role: .destructive, action: onDelete) {
-      Label(model.isLead ? "Delete Lead" : "Delete chat", systemImage: "trash")
+      Label(model.terminalDeleteLabel ?? (model.isLead ? "Delete Lead" : "Delete chat"), systemImage: "trash")
     }
   }
 }
@@ -1109,9 +1116,9 @@ struct WorkChatMessageBubble: View, Equatable {
 func workChipNavigationURL(_ chip: WorkChip) -> URL? {
   switch chip.origin {
   case .link(let link):
-    // A setting or a desktop page is changed in ADE on a computer; the pill
-    // names where, and a tap here would have nowhere to land.
-    if link.kind == .setting || link.kind == .place { return nil }
+    // A desktop page the phone has no page for: the pill names where. A
+    // setting opens Settings, which says so when the phone does not have it.
+    if link.kind == .place { return nil }
     return URL(string: link.url)
   case .model, .permission:
     // A model or permission chip names a setting, not a place.
@@ -1146,6 +1153,9 @@ func workChipNavigationURL(_ chip: WorkChip) -> URL? {
     case .machine:
       guard let encoded = mention.id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) else { return nil }
       return URL(string: "ade://machine/\(encoded)")
+    case .cloud:
+      // An offload choice describes an OS and size, with no machine to open.
+      return nil
     case .terminal:
       // No surface navigates to a terminal session from a chat bubble.
       return nil
@@ -1863,6 +1873,7 @@ func workAssistantMessageAccessibilityLabel(_ preview: WorkAssistantMessagePrevi
 }
 
 func workChatAccessibilityPreview(_ markdown: String) -> String {
+  let markdown = WorkMentionConnection.preview(markdown)
   guard markdown.count > workChatAccessibilityPreviewLimit else { return markdown }
   return "\(markdown.prefix(workChatAccessibilityPreviewLimit))..."
 }
@@ -3413,7 +3424,7 @@ func workAdeMessageReasonLabel(_ reason: String) -> String {
   switch reason {
   case "interrupted_turn_recovery": return "Resuming your last request after a restart"
   case "stall_nudge": return "Asked for a status check"
-  case "continuity_recovery": return "Rebuilt this chat's thread from \(Brand.name) history"
+  case "continuity_recovery": return "Rebuilt this chat from \(Brand.name) history"
   case "plan_followup": return "Sent your plan decision"
   case "background_work_ended": return "A background job it was waiting on finished"
   case "background_work_lost": return "Background work it was waiting on was lost"
@@ -3647,21 +3658,23 @@ func workLeadStatusLine(
   guard isLeadRunning || !crew.isEmpty else { return nil }
   let step = isLeadRunning ? step : nil
   if let step, !workLeadVagueSteps.contains(step) { return step }
-  if let note = workLeadUsableNote(statusNote) { return note }
-  if crew.count > 1 { return "Working on \(crew.count) threads" }
+  // The Lead's note tells of its own turn: while only the crew works, it is from before.
+  if isLeadRunning, let note = workLeadUsableNote(statusNote) { return note }
+  if crew.count > 1 { return "\(crew.count) agents working" }
   if let only = crew.first {
-    if let note = workLeadUsableNote(only.childStatusNote) { return note }
     let title = workSubagentMeaningfulName(only)
       .replacingOccurrences(of: #"^\s*running\s+"#, with: "", options: [.regularExpression, .caseInsensitive])
-    let name = ctoClipWords(title.prefix(1).uppercased() + title.dropFirst(), max: 42)
-    if name.isEmpty { return "Working on 1 thread" }
-    // A subagent's name says what it does; a thread's title only names it.
-    return workChatInfoChildSessionId(only) != nil && name.count <= 30 ? "Working on \(name)" : name
+    let name = ctoClipWords(title.prefix(1).uppercased() + title.dropFirst(), max: 36)
+    if let note = workLeadUsableNote(only.childStatusNote) {
+      return name.isEmpty ? note : "\(name) · \(note)"
+    }
+    return name.isEmpty ? "1 agent working" : "\(name) · working"
   }
-  return step ?? "Thinking…"
+  return step ?? "Thinking"
 }
 
-/// A Lead's live status, directly above the composer: its face and one line.
+/// A Lead's live status, directly above the composer: its small face and one
+/// line, inline like any chat's working line, with no surface of its own.
 /// Tapping it opens the steps, or Chat Info between turns; for a thread that
 /// waits for the person, that thread.
 struct WorkLeadWorkingFooter: View {
@@ -3671,6 +3684,14 @@ struct WorkLeadWorkingFooter: View {
   let status: String
   /// How many threads need the person; `status` names the first.
   let waitingCount: Int
+  /// What that first thread asks, in its agent's words.
+  var asks: String? = nil
+  /// Neither the Lead nor its crew works: `status` says what it waits for.
+  var atRest = false
+  /// Genuine unresolved failure shown at rest (outranks pure passive waiting).
+  var failed = false
+  /// Compact unresolved failure indicator kept visible alongside active work.
+  var failureTag: String? = nil
   let hint: String
   var onOpen: (() -> Void)? = nil
 
@@ -3682,10 +3703,27 @@ struct WorkLeadWorkingFooter: View {
 
   private static let holdSeconds: TimeInterval = 1.5
 
-  private var line: String { needsYou ? status : held?.line ?? status }
+  private var line: String { (needsYou || failed) ? status : held?.line ?? status }
   private var needsYou: Bool { waitingCount > 0 }
-  private var ask: String { waitingCount > 1 ? "and \(waitingCount - 1) more need you" : "needs you" }
-  private var spoken: String { needsYou ? "\(status) \(ask)" : line }
+  private static func ask(_ waitingCount: Int) -> String {
+    waitingCount > 1 ? "needs you, and \(waitingCount - 1) more" : "needs you"
+  }
+  /// `ask` with "needs you" underlined, as on desktop.
+  private static func underlinedAsk(_ waitingCount: Int) -> AttributedString {
+    var text = AttributedString(ask(waitingCount))
+    if let range = text.range(of: "needs you") { text[range].underlineStyle = .single }
+    return text
+  }
+  /// The whole request in one line, as VoiceOver says it. The chat announces it
+  /// (`WorkChatSessionView`), since this view moves between two rows.
+  static func spokenRequest(status: String, waitingCount: Int, asks: String?) -> String {
+    "\(status) \(ask(waitingCount))\(asks.map { ": \($0)" } ?? "")"
+  }
+  private var spoken: String {
+    if needsYou { return Self.spokenRequest(status: status, waitingCount: waitingCount, asks: asks) }
+    if let failureTag, !failed { return "\(line), \(failureTag)" }
+    return line
+  }
   /// Large text puts what asks the person on its own line, so it always fits.
   private var textLayout: AnyLayout {
     dynamicTypeSize.isAccessibilitySize
@@ -3698,41 +3736,64 @@ struct WorkLeadWorkingFooter: View {
       onOpen?()
     } label: {
       HStack(spacing: 8) {
-        LeadAvatarView(
-          lead: lead,
-          seed: seed,
-          appearance: needsYou ? LeadAvatarAppearance(state: .blocked) : .working,
-          size: 30
-        )
-        textLayout {
-          Text(line)
-            .truncationMode(.tail)
-            .contentTransition(.opacity)
-            // The phone has no tooltip, so large text gets a second line.
-            .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
-            .multilineTextAlignment(.leading)
-          if needsYou {
-            // Never clipped: it is what asks the person to act.
-            Text(ask)
-              .foregroundStyle(ADEColor.activityText(for: .amber))
-              .fixedSize()
+        if atRest && !needsYou && !failed {
+          Image(systemName: status.hasPrefix("Watching") || status.hasPrefix("Shipping") ? "arrow.triangle.pull" : "alarm")
+            .font(.footnote.weight(.medium))
+            .foregroundStyle(ADEColor.textMuted)
+            .frame(width: 24, height: 24)
+        } else {
+          LeadAvatarView(
+            lead: lead,
+            seed: seed,
+            appearance: (needsYou || failed) ? LeadAvatarAppearance(state: .blocked) : .working,
+            size: 24
+          )
+        }
+        if failed && !needsYou {
+          Image(systemName: "xmark.circle.fill")
+            .font(.footnote.weight(.semibold))
+            .foregroundStyle(ADEColor.danger)
+        }
+        VStack(alignment: .leading, spacing: 1) {
+          textLayout {
+            Text(line)
+              .foregroundStyle(failed && !needsYou ? ADEColor.danger : ADEColor.textSecondary)
+              .truncationMode(.tail)
+              .contentTransition(.opacity)
+              // The phone has no tooltip, so large text gets a second line.
+              .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
+              .multilineTextAlignment(.leading)
+            if needsYou {
+              // Never clipped: it is what asks the person to act.
+              Text(Self.underlinedAsk(waitingCount))
+                .foregroundStyle(ADEColor.activityText(for: .amber))
+                .fixedSize()
+            } else if let failureTag, !failed {
+              Text("· \(failureTag)")
+                .foregroundStyle(ADEColor.danger)
+                .fixedSize()
+            }
+          }
+          if needsYou, let asks {
+            Text(asks)
+              .foregroundStyle(ADEColor.textPrimary)
+              .lineLimit(2)
+              .multilineTextAlignment(.leading)
           }
         }
         .font(.footnote.weight(.medium))
         .foregroundStyle(ADEColor.textSecondary)
       }
       .padding(.leading, 4)
-      .padding(.trailing, 14)
-      .padding(.vertical, 3)
-      .workChatGlass(in: Capsule(style: .continuous))
       .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: line)
       .frame(minHeight: 44)
       .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
     .allowsHitTesting(onOpen != nil)
-    // The 44 pt tap area reaches into the gaps above and below, not the layout.
-    .padding(.vertical, -4)
+    // The 44 pt tap area reaches into the gaps above and below, not the layout:
+    // one line is as tall as the pill row it can share.
+    .padding(.vertical, -(44 - workChatComposerChipRowHeight) / 2)
     .dynamicTypeSize(...workComposerMaxDynamicType)
     .frame(maxWidth: .infinity, alignment: .leading)
     .task(id: needsYou ? nil : status) {
@@ -3745,9 +3806,6 @@ struct WorkLeadWorkingFooter: View {
     }
     .accessibilityLabel(spoken)
     .accessibilityHint(onOpen == nil ? "" : hint)
-    .onChange(of: needsYou ? spoken : nil, initial: true) { _, request in
-      if let request { AccessibilityNotification.Announcement(request).post() }
-    }
     .accessibilityIdentifier("Work.Chat.LeadWorkingFooter")
   }
 }

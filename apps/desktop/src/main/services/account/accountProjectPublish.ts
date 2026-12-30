@@ -1,6 +1,7 @@
 import { ACCOUNT_PROJECT_ID_PATTERN, ACCOUNT_PROJECT_LIST_MAX_BYTES, ACCOUNT_PROJECT_PATHS, coerceAccountProjectListResult, type AccountProjectListResult } from "../../../shared/accountProject";
 import {
   createAccountProjectPublisher,
+  PUBLISH_UNCONFIRMED_CODE,
   type AccountProjectPublishAnswer,
   type AccountPublishSession,
 } from "../../../shared/accountProjectPublish";
@@ -8,6 +9,8 @@ import { readBoundedAccountDirectoryJson } from "../../../shared/accountDirector
 import { BRAND } from "../../../shared/brand";
 import { codedError, parseCodedErrorMessage } from "../../../shared/codedError";
 import { isRecord } from "../../../shared/guards";
+import { reportDesktopFailure } from "../../sentry/desktopFailure";
+import { isProgrammingError } from "../../../shared/sentry/expectedFailure";
 import type { PublishProjectInput } from "../../../shared/types";
 
 const LIST_TIMEOUT_MS = 20_000;
@@ -91,6 +94,13 @@ export function createAccountProjectPublish(deps: AccountProjectPublishDeps) {
       return { ok: true, result, project };
     } catch (error) {
       const { code = "unavailable", message } = parseCodedErrorMessage(error);
+      // The publisher checks the directory after an ambiguous POST. Report only
+      // if that check could not establish an answer, never the initial timeout.
+      if (code === PUBLISH_UNCONFIRMED_CODE) {
+        reportDesktopFailure("project_publish", "outcome_unknown", error, { outcome: "unknown" });
+      } else if (isProgrammingError(error)) {
+        reportDesktopFailure("project_publish", "unexpected", error);
+      }
       const pages = error as { manageUrl?: unknown; githubNewUrl?: unknown };
       return {
         ok: false,

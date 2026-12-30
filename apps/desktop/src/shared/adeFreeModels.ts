@@ -28,13 +28,16 @@ export const ADE_FREE_OPENCODE_PROVIDER_ID = "ade-free";
 export const ADE_FREE_MODELS_SOURCE_ID = "ade-free";
 
 /** Who made a model: the family its logo and name go by (`ProviderLogo`, iOS `providerAssetName`). */
-export type AdeFreeModelMaker = "deepseek" | "zai" | "openai" | "meta";
+export type AdeFreeModelMaker = "deepseek" | "zai" | "openai" | "meta" | "minimax" | "anthropic" | "particle";
 
 export const ADE_FREE_MODEL_MAKER_LABELS: Record<AdeFreeModelMaker, string> = {
   deepseek: "DeepSeek",
   zai: "Z.ai",
   openai: "OpenAI",
   meta: "Meta",
+  minimax: "MiniMax",
+  anthropic: "Anthropic",
+  particle: "Particle",
 };
 
 /** How fast a model uses the day's allowance, cheapest first. Words, never prices: nobody pays for these. */
@@ -50,6 +53,11 @@ export type AdeFreeModel = {
   cost: AdeFreeModelCost;
   /** Wears a "New" tag in the picker. Cleared a few weeks after its release. */
   isNew?: true;
+  /**
+   * Available only on paid DAEX plans (Plus, Pro, Max). Shown to Free accounts
+   * as an upgrade perk (`upgradeModelIds`) and enforced by the account server.
+   */
+  paidOnly?: true;
   /**
    * The alias of the model that took this one's place. The picker leaves this
    * one out wherever the newer one runs; saved chats keep working on it.
@@ -91,12 +99,16 @@ const adeFreeId = (alias: string): string => `opencode/${ADE_FREE_OPENCODE_PROVI
 
 /** The last release without the models DAEX's own key runs, and without Muse Ember 1.1. */
 const BEFORE_OWN_KEY_MODELS = "1.2.147-beta.1";
+/** The last release without the expanded own-key lineup (MiniMax M3.1 Flash, GPT-6 Luna, Claude Haiku 5.5, Particle-1). */
+const BEFORE_EXPANDED_FREE_MODELS = "1.2.154-beta.13";
 
 /**
- * Every DAEX Free Model, in the picker's order: the one that uses the day's
- * allowance slowest first. What a new chat starts on is
- * `ADE_FREE_DEFAULT_MODEL_IDS`, never this order. `deepseek-v4.1-flash` (the
- * 1017 release) keeps its first alias: saved chats name it.
+ * Every DAEX Free Model, in the picker's order: the ones that use the day's
+ * allowance slowest first (and never draw from the bar while under their
+ * hosted cap in US/CA), followed by paid-plan free models. What a new chat
+ * starts on is `ADE_FREE_DEFAULT_MODEL_IDS`, never this order.
+ * `deepseek-v4.1-flash` (the 1017 release) keeps its first alias: saved chats
+ * name it, and all three hosted models remain selectable.
  */
 export const ADE_FREE_MODELS: readonly AdeFreeModel[] = [
   {
@@ -132,7 +144,6 @@ export const ADE_FREE_MODELS: readonly AdeFreeModel[] = [
     displayName: "DeepSeek V4.1 Flash 1017",
     maker: "deepseek",
     cost: "very_low",
-    replacedBy: "deepseek-v4.1-flash-1214",
     contextWindow: 128_000,
     maxOutputTokens: 32_000,
     capabilities: { tools: true, vision: true, reasoning: true, streaming: true },
@@ -145,7 +156,7 @@ export const ADE_FREE_MODELS: readonly AdeFreeModel[] = [
     id: adeFreeId("muse-ember-1.1"),
     displayName: "Muse Ember 1.1",
     maker: "meta",
-    cost: "low",
+    cost: "very_low",
     isNew: true,
     contextWindow: 128_000,
     maxOutputTokens: 32_000,
@@ -156,11 +167,76 @@ export const ADE_FREE_MODELS: readonly AdeFreeModel[] = [
     afterRelease: BEFORE_OWN_KEY_MODELS,
   },
   {
+    alias: "minimax-m3.1-flash",
+    id: adeFreeId("minimax-m3.1-flash"),
+    displayName: "MiniMax M3.1 Flash",
+    maker: "minimax",
+    cost: "very_low",
+    isNew: true,
+    contextWindow: 128_000,
+    maxOutputTokens: 32_000,
+    capabilities: { tools: true, vision: true, reasoning: true, streaming: true },
+    reasoningTiers: ["low", "medium", "high"],
+    defaultReasoningEffort: "medium",
+    mediaInput: [],
+    afterRelease: BEFORE_EXPANDED_FREE_MODELS,
+  },
+  {
+    alias: "gpt-6-luna",
+    id: adeFreeId("gpt-6-luna"),
+    displayName: "GPT-6 Luna",
+    maker: "openai",
+    cost: "very_low",
+    isNew: true,
+    contextWindow: 128_000,
+    maxOutputTokens: 32_000,
+    capabilities: { tools: true, vision: true, reasoning: true, streaming: true },
+    reasoningTiers: ["low", "medium", "high", "xhigh", "max"],
+    defaultReasoningEffort: "medium",
+    mediaInput: [],
+    afterRelease: BEFORE_EXPANDED_FREE_MODELS,
+  },
+  {
+    alias: "claude-haiku-5-5",
+    id: adeFreeId("claude-haiku-5-5"),
+    displayName: "Claude Haiku 5.5",
+    maker: "anthropic",
+    cost: "very_low",
+    isNew: true,
+    // Capped at 80K (20K headroom under 100K) because upstream rates jump 5x
+    // past 100K input tokens; the account server also enforces this ceiling with
+    // `context_length_exceeded`.
+    contextWindow: 80_000,
+    maxOutputTokens: 16_000,
+    capabilities: { tools: true, vision: true, reasoning: true, streaming: true },
+    reasoningTiers: ["low", "medium", "high", "max"],
+    defaultReasoningEffort: "medium",
+    mediaInput: [],
+    afterRelease: BEFORE_EXPANDED_FREE_MODELS,
+  },
+  {
+    alias: "particle-1",
+    id: adeFreeId("particle-1"),
+    displayName: "Particle-1",
+    maker: "particle",
+    cost: "low",
+    paidOnly: true,
+    isNew: true,
+    contextWindow: 128_000,
+    maxOutputTokens: 32_000,
+    capabilities: { tools: true, vision: true, reasoning: true, streaming: true },
+    reasoningTiers: ["low", "medium", "high"],
+    defaultReasoningEffort: "high",
+    mediaInput: [],
+    afterRelease: BEFORE_EXPANDED_FREE_MODELS,
+  },
+  {
     alias: "gpt-6.1-terra",
     id: adeFreeId("gpt-6.1-terra"),
     displayName: "GPT-6.1 Terra",
     maker: "openai",
     cost: "medium",
+    paidOnly: true,
     isNew: true,
     contextWindow: 128_000,
     maxOutputTokens: 32_000,
@@ -176,6 +252,7 @@ export const ADE_FREE_MODELS: readonly AdeFreeModel[] = [
     displayName: "GPT-6.2 Sol",
     maker: "openai",
     cost: "high",
+    paidOnly: true,
     isNew: true,
     contextWindow: 128_000,
     maxOutputTokens: 32_000,
@@ -211,6 +288,12 @@ export function adeFreeModelById(modelId: string | null | undefined): AdeFreeMod
   if (direct) return direct;
   const prefix = `${ADE_FREE_OPENCODE_PROVIDER_ID}/`;
   return id.startsWith(prefix) ? adeFreeModelByAlias(id.slice(prefix.length)) : null;
+}
+
+export const ADE_FREE_MODELS_CHAT_ONLY_MESSAGE = `${BRAND.NAME} Free Models are chat-only.`;
+
+export function assertCliModelAllowed(...models: (string | null | undefined)[]): void {
+  if (models.some(isAdeFreeModelId)) throw new Error(ADE_FREE_MODELS_CHAT_ONLY_MESSAGE);
 }
 
 export function isAdeFreeModelId(modelId: string | null | undefined): boolean {
@@ -328,22 +411,26 @@ export function adeFreeModelsConsentPresentation(serverMessage: string): ChatErr
         nextAction: `Allow tracking for ${BRAND.NAME} on this iPhone, or switch model.`,
       }
     : {
-        // Not agreed yet, or agreed while the account's email couldn't be read: either way the switch.
+        // Ads off, not agreed yet, or agreed while the account's email couldn't be read: either way the switch.
         title: `${BRAND.NAME} Free Models can't run yet`,
         body: serverMessage,
-        nextAction: `Turn ${BRAND.NAME} Free Models on (or off and on again), or switch model.`,
+        nextAction: `Turn ads on for ${BRAND.NAME} Free Models (or off and on again), or switch model.`,
       };
 }
 
-/** The refusals that hold one model back while others run: the way on is another model, or GitHub for the second. */
+/** The refusals that hold one model back while others run: the way on is another model, GitHub, or Plus. */
 export const ADE_FREE_MODELS_NO_ADS_CODE = "free_models_no_ads";
 export const ADE_FREE_MODELS_CONNECT_GITHUB_CODE = "free_models_connect_github";
+export const ADE_FREE_MODELS_PLAN_REQUIRED_CODE = "free_models_plan_required";
 /** `free_models_no_ads`: ten ad requests in a row found none to serve, and only ads pay for this model. */
 export const ADE_FREE_MODELS_NO_ADS_REFUSAL =
-  "We're unable to serve ads on this connection right now, so this model isn't available here. Switch to an OpenCode Zen free model or sign in with a provider you already have.";
-/** `free_models_connect_github`: an account with neither GitHub nor a card used its smaller day of the models on DAEX's own key. */
+  "We're unable to serve ads on this connection right now, so this model isn't available here. Switch to another free model or sign in with a provider you already have.";
+/** `free_models_connect_github`: an unverified account used its smaller daily limit of the models on DAEX's own key. */
 export const ADE_FREE_MODELS_CONNECT_GITHUB_REFUSAL =
-  "You've used today's free limit on this model. Connect GitHub in Settings to unlock the full daily allowance, or switch to DeepSeek/GLM or your own provider.";
+  "You've used the smaller daily limit for this model. It resets at midnight UTC. Connect a GitHub account at least 30 days old in Settings to raise it, or switch to another free model or a provider you already have an account for.";
+/** `free_models_plan_required`: a Free account tried to run a paid-plan DAEX Free Model. */
+export const ADE_FREE_MODELS_PLAN_REQUIRED_REFUSAL =
+  `This free model is included with ${BRAND.NAME} Plus, Pro, and Max plans. Upgrade to unlock it along with 2× the daily allowance, or switch to another ${BRAND.NAME} Free Model.`;
 
 /**
  * The card the host sends for a refusal of one model, for the clients that
@@ -352,7 +439,8 @@ export const ADE_FREE_MODELS_CONNECT_GITHUB_REFUSAL =
  */
 export function adeFreeModelsHeldPresentation(refusal: AdeFreeModelsServerRefusal): ChatErrorPresentation | null {
   if (refusal.code === ADE_FREE_MODELS_NO_ADS_CODE) return { title: "This model needs ads", body: refusal.message };
-  if (refusal.code === ADE_FREE_MODELS_CONNECT_GITHUB_CODE) return { title: "Connect GitHub to keep going", body: refusal.message };
+  if (refusal.code === ADE_FREE_MODELS_CONNECT_GITHUB_CODE) return { title: "Free model limit reached", body: refusal.message };
+  if (refusal.code === ADE_FREE_MODELS_PLAN_REQUIRED_CODE) return { title: `Included with ${BRAND.NAME} Plus`, body: refusal.message };
   return null;
 }
 

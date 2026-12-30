@@ -182,8 +182,22 @@ func adeUsageCountdown(milliseconds: Double) -> String {
   return "\(max(1, minutes))m"
 }
 
-/// The pacing pill, read off the window with the LEAST headroom — the one that
-/// decides when this login stops working (desktop `paceVisual`).
+private func adeUsageIsSideLimitWindow(_ window: MobileUsageQuotaWindow) -> Bool {
+  if window.windowType == "weekly_oauth_apps" || window.windowType == "weekly_cowork" {
+    return true
+  }
+  return window.label?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "extra usage"
+}
+
+private func adeUsageWindowPoolName(_ window: MobileUsageQuotaWindow) -> String? {
+  guard let label = window.label?.trimmingCharacters(in: .whitespacesAndNewlines),
+        let range = label.range(of: " · ") else { return nil }
+  let pool = String(label[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+  return pool.isEmpty ? nil : pool
+}
+
+/// The pacing pill, read with independent model pools in mind (desktop
+/// `summarizeAccountLimit` + `paceVisual`).
 struct ADEUsagePaceTone: Equatable {
   enum Tone { case calm, warm, hot, cool }
   var label: String
@@ -199,10 +213,43 @@ struct ADEUsagePaceTone: Equatable {
   }
 
   static func tightest(_ segments: [ADEUsageLimitSegment], now: Date = Date()) -> ADEUsagePaceTone? {
-    guard let tightest = segments.min(by: { $0.percentLeft < $1.percentLeft }) else { return nil }
-    // A spent limit is not "ahead" of anything: it stops the account now.
-    if tightest.percentLeft <= 0 { return ADEUsagePaceTone(label: "Limit hit", tone: .hot) }
-    guard let pace = adeUsageWindowPace(tightest.window, now: now),
+    let main = segments.filter { !adeUsageIsSideLimitWindow($0.window) }
+    let core = main.isEmpty ? segments : main
+    guard !core.isEmpty else { return nil }
+
+    var poolOrder: [String] = []
+    var byPool: [String: [ADEUsageLimitSegment]] = [:]
+    for segment in core {
+      let pool = adeUsageWindowPoolName(segment.window) ?? ""
+      if byPool[pool] == nil { poolOrder.append(pool) }
+      byPool[pool, default: []].append(segment)
+    }
+
+    var exhaustedPools: [String] = []
+    var usableTightests: [ADEUsageLimitSegment] = []
+    for pool in poolOrder {
+      guard let poolTightest = byPool[pool]?.min(by: { $0.percentLeft < $1.percentLeft }) else { continue }
+      if poolTightest.percentLeft <= 0 {
+        exhaustedPools.append(pool.isEmpty ? "Model pool" : pool)
+      } else {
+        usableTightests.append(poolTightest)
+      }
+    }
+
+    // All independent pools exhausted -> the whole account is stopped now.
+    if usableTightests.isEmpty {
+      return ADEUsagePaceTone(label: "Limit hit", tone: .hot)
+    }
+    // Only a subset of independent pools hit 0% -> amber partial-limit pill.
+    if !exhaustedPools.isEmpty {
+      let label = exhaustedPools.count == 1
+        ? "\(exhaustedPools[0]) at limit"
+        : "\(exhaustedPools.count) of \(poolOrder.count) pools at limit"
+      return ADEUsagePaceTone(label: label, tone: .warm)
+    }
+
+    guard let tightest = usableTightests.min(by: { $0.percentLeft < $1.percentLeft }),
+          let pace = adeUsageWindowPace(tightest.window, now: now),
           pace.elapsedFraction > 0 else { return nil }
     let delta = pace.paceDelta
     let magnitude = Int(abs(delta).rounded())

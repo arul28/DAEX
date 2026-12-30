@@ -109,6 +109,7 @@ daex proof publish --pr <number|url> --in-body
 - Needs `gh` 2.99.0+ and a `gh` login (or a saved GitHub PAT), not the DAEX GitHub App token (GitHub's upload endpoint refuses App tokens). On a DAEX Cloud computer it asks DAEX's token endpoint (`use=upload`, which prefers the account's `gh` login copy and falls back to a saved PAT); the `gh` shell shim also requests `use=upload` for `--attach`. When only the DAEX GitHub App token is available (for example, a cloud-only account with no `gh` login or PAT), `daex proof publish` falls back to uploading the proof file to DAEX's hosted R2 store (`POST /cloud/pr-proof`, served at an unguessable `/pr-proof/<id>.<ext>` URL) and embeds the HTTPS URL directly in the PR comment or body without `--attach`.
 - Limits: 10 MB per picture; 10 MB per video on GitHub Free, 100 MB on paid plans. Skipped items are listed with the reason.
 - Posted items get a `github_pr` owner link, shown as a "PR #N" chip.
+- On a DAEX Cloud computer, posted pictures also go to the chat's saved copy, so a Lead can cite them. See [DAEX Cloud › Proof in a saved chat](./ade-cloud/README.md).
 
 ### Other commands
 
@@ -241,6 +242,21 @@ id through the chat's runtime if not in the list); iOS through
 `WorkProofCitationView`. The web client pulls files over 8 MiB in
 `readArtifactRange` slices into a blob URL (≤ 256 MiB); its CSP allows
 `media-src 'self' data: blob:`.
+
+**Proof on another computer.** A Lead cites a proof that its helper made on
+another computer. The chat's own computer is asked first. If it has no such
+proof, clients ask the other connected computers with a copy of the project:
+helpers' computers first, DAEX Cloud last. They keep the owner per account and
+artifact id, and send every read of the file (preview, full size, download) to
+that owner. Desktop and web: `state/proofOwners.ts`, `useProofOwner.ts`; iOS:
+`WorkProofOwners` (`SyncService+Artifacts.swift`). A computer that is off or
+asleep is never asked or woken: the card names it, and asks once it connects.
+A "no" counts for that connection only, so a computer that connects again is
+asked again. A copy that has the record but not the file (sync copies only the
+record) counts as "no". When a file read fails, the owner is asked if it still
+has the proof. A text proof shows its computer and path on desktop and web,
+because Files refuses the proof folder; the iPhone reads the text. Scout,
+personal and shared chats do not search.
 
 ### Proof in the CTO's answer
 

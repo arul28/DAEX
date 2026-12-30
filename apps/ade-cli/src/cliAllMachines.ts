@@ -246,15 +246,23 @@ function warnOtherProjectHere(options: GlobalOptions, registeredHere: readonly J
 function usageSide(options: GlobalOptions, registeredHere: JsonObject[]): LocalSide {
   const side = { repository: { identities: new Set<string>(), accountProjectIds: new Set<string>() }, oneFolder: true };
   const root = namedRoot(options);
-  const unread = unreadProjectAt(registeredHere, root ?? process.cwd());
-  if (!unread && (root || projectHolding(registeredHere, process.cwd()))) {
-    return { ...side, folder: { rootPath: root ?? resolveRoots(options).projectRoot, projectId: null } };
-  }
+  const cwd = root ? null : process.cwd();
+  const heldHere = cwd ? projectHolding(registeredHere, cwd) : null;
   const isThere = folderIsThere(registeredHere);
   const openedAt = (project: JsonObject): number => (typeof project.lastOpenedAt === "number" ? project.lastOpenedAt : 0);
   const [standIn] = registeredHere
     .filter((project) => isThere(project) && unreadFolder(project).length === 0 && asString(project.rootPath) && asString(project.projectId))
     .sort((a, b) => openedAt(b) - openedAt(a));
+  // An unlisted shell folder may sit on a hung drive; if a healthy project can
+  // answer usage limits for this machine, pick it before touching `cwd` at all
+  // (including `unreadProjectAt` -> `throughFirstLink` -> `fs.readlinkSync`).
+  if (!root && !heldHere && standIn) {
+    return { ...side, folder: { rootPath: standIn.rootPath as string, projectId: standIn.projectId as string } };
+  }
+  const unread = unreadProjectAt(registeredHere, root ?? cwd!);
+  if (!unread && (root || heldHere)) {
+    return { ...side, folder: { rootPath: root ?? resolveRoots(options).projectRoot, projectId: null } };
+  }
   if (standIn) return { ...side, folder: { rootPath: standIn.rootPath as string, projectId: standIn.projectId as string } };
   return unread
     ? { ...side, folder: null, unread: unreadFolder(unread) }

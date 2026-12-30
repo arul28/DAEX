@@ -37,11 +37,13 @@ import { isAdeAvailable } from "../../lib/adeAvailability";
  */
 export function McpRefreshChip({
   sessionId,
+  cli = false,
   runtimePin = null,
   turnActive,
   pendingInputItemId,
 }: {
   sessionId: string;
+  cli?: boolean;
   /** The chat's machine; null for the tab's own. */
   runtimePin?: OpenProjectBinding | null;
   turnActive: boolean;
@@ -52,7 +54,7 @@ export function McpRefreshChip({
   const status = answer?.sessionId === sessionId ? answer : null;
   const hidden = useBannerDismissals();
   const { signingIn, signIn } = useMcpSignIn({
-    signedIn: "This chat picks it up with your next message. New chats get it too, with every provider.",
+    signedIn: cli ? "Signed in. Relaunch the CLI to load this connection." : "Sign-in saved for this connection. Check whether the chat needs a refresh.",
   });
   const [settingsTick, setSettingsTick] = React.useState(0);
   const [busy, setBusy] = React.useState(false);
@@ -73,32 +75,45 @@ export function McpRefreshChip({
     }
     // The chat's machine is not known yet: there is nothing to compare, and
     // the effect runs again when the pin arrives.
-    if (!pinRef.current) {
+    const currentPin = pinRef.current;
+    if (!currentPin) {
       setAnswer(null);
       return undefined;
     }
     let active = true;
-    void withChatPin(pinRef.current, (chatPin) => read({ chatSessionId: sessionId }, chatPin))
-      .then((next) => {
-        if (!active) return;
-        const missing = Array.isArray(next?.missing) ? next.missing : [];
-        const changed = Array.isArray(next?.changed) ? next.changed : [];
-        setAnswer({
-          sessionId,
-          changes: {
-            added: missing.filter((name) => !changed.includes(name)),
-            changed,
-            removed: Array.isArray(next?.removed) ? next.removed : [],
-          },
-          needsSignIn: Array.isArray(next?.needsSignIn) ? next.needsSignIn.filter((name) => typeof name === "string") : [],
-          signInKeys: next?.signInKeys ?? {},
+    const fetchStatus = () => {
+      void withChatPin(currentPin, (chatPin) => read({ chatSessionId: sessionId }, chatPin))
+        .then((next) => {
+          if (!active) return;
+          const missing = Array.isArray(next?.missing) ? next.missing : [];
+          const changed = Array.isArray(next?.changed) ? next.changed : [];
+          setAnswer({
+            sessionId,
+            changes: {
+              added: missing.filter((name) => !changed.includes(name)),
+              changed,
+              removed: Array.isArray(next?.removed) ? next.removed : [],
+            },
+            needsSignIn: Array.isArray(next?.needsSignIn) ? next.needsSignIn.filter((name) => typeof name === "string") : [],
+            signInKeys: next?.signInKeys ?? {},
+          });
+        })
+        .catch((error: unknown) => {
+          // No chip is the safe fallback; report why the read failed.
+          captureError(error, { fingerprint: ["mcp_refresh_chip", "chat_status_read"] });
+          if (active) setAnswer(null);
         });
-      })
-      .catch((error: unknown) => {
-        // No chip is the safe fallback; report why the read failed.
-        captureError(error, { fingerprint: ["mcp_refresh_chip", "chat_status_read"] });
-        if (active) setAnswer(null);
-      });
+    };
+    // Defer the MCP drift/sign-in chip probe on remote/web switches so it never
+    // competes with `chat.openBundle` on the relay and cancels on quick switches.
+    if (currentPin.kind === "remote") {
+      const timer = window.setTimeout(fetchStatus, 350);
+      return () => {
+        active = false;
+        window.clearTimeout(timer);
+      };
+    }
+    fetchStatus();
     return () => { active = false; };
     // A rebuilt pin with the same key is the same machine.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -122,6 +137,14 @@ export function McpRefreshChip({
     />
   ) : null;
   if (!added.length && !changed.length && !removed.length) return signInChip;
+  if (cli) return <>{signInChip}<StatusChip
+    tone="accent"
+    icon={<Plugs size={10} weight="bold" />}
+    label={`MCP unavailable · ${added.length}`}
+    help={`This CLI could not load ${added.join(", ")}. Check MCP servers in Settings and relaunch the CLI.`}
+    actions={[]}
+    hide={{ id: "mcp-refresh", content: JSON.stringify(added) }}
+  /></>;
   const help = [
     added.length ? `New: ${nameList(added)}.` : "",
     changed.length ? `Changed: ${nameList(changed)}.` : "",
@@ -179,13 +202,16 @@ function McpSignInChip({ names, signingIn, onSignIn, onHide }: {
         </>
       )}
       actions={canSignIn ? [{
-        label: signingIn === name ? "Waiting for browser…" : "Sign in",
-        disabled: signingIn != null,
+        label: signingIn === name ? "Cancel sign-in" : "Sign in",
+        disabled: signingIn != null && signingIn !== name,
         testId: "chat-mcp-sign-in",
-        onClick: () => onSignIn(name),
+        onClick: () => {
+          if (signingIn === name) void window.ade?.mcpRegistry?.cancelSignIn({ server: name });
+          else onSignIn(name);
+        },
       }] : []}
       help={canSignIn
-        ? "Signs in once in your browser, for every agent on every computer. This chat picks it up with your next message."
+        ? "Opens your browser to sign in to this connection. Project and computer access still apply."
         : "Sign in to it from Settings › Integrations in the desktop app."}
       onDismiss={() => onHide(name)}
       hideTooltip="Hide. Sign in later in Settings"
@@ -213,10 +239,11 @@ type ChatMcpChanges = { added: string[]; changed: string[]; removed: string[] };
 
 const NO_CHANGES: ChatMcpChanges = { added: [], changed: [], removed: [] };
 
-/** "Added" only when that is all it is; an edit or a server turned off is a change. */
+/** "Added" or "removed" only when that is all it is; otherwise a change. */
 function chipLabel({ added, changed, removed }: ChatMcpChanges): string {
   const count = added.length + changed.length + removed.length;
   if (added.length === count) return count === 1 ? "New integration added" : "New integrations added";
+  if (removed.length === count) return count === 1 ? "Integration removed" : "Integrations removed";
   return count === 1 ? "Integration changed" : "Integrations changed";
 }
 

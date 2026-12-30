@@ -19,7 +19,16 @@
  *   swapping web account panels during a brief reconnect flicker.
  */
 import { useCallback, useEffect, useRef, useSyncExternalStore } from "react";
+import { stripAnsiSequences } from "../../../../shared/ansiStrip";
+import { sameMachineKey } from "../../../../shared/machineAddress";
+import { machineScopePin } from "../../../../shared/machineScope";
+import type { AuthTerminalProvider, OpenProjectBinding } from "../../../../shared/types";
 import { useSettingsMachineScope } from "../SettingsMachineScope";
+import { plainErrorText } from "../../../lib/plainError";
+import { connectMachine } from "../../../lib/machineConnect";
+import { adeCloudLaneComputersNow } from "../../../state/adeCloudLaneIndex";
+import { adeCloudLaneMachineKey } from "../../../state/adeCloudLaneWake";
+import { rootAppStoreApi } from "../../../state/appStore";
 import {
   isMachineNeedsUpdateError,
   isTurnInFlightError,
@@ -392,4 +401,176 @@ export function useSignInPoll({
       }
     };
   }, [active, immediate, intervalMs, reconnectIntervalMs, timeoutMs]);
+}
+
+// Work on the accumulated stream, never on individual packets. Claude prints
+// a blank line or its next prompt after the link. Do not publish a partial URL.
+export function claudeLoginUrl(output: string): string | null {
+  const text = stripAnsiSequences(output).replace(/\r\n?/g, "\n");
+  const lines = text.split("\n");
+  for (let i = lines.length - 2; i >= 0; i--) {
+    const start = lines[i]!.match(/https:\/\/[^\s<>"']*/i)?.[0];
+    if (!start) continue;
+    let link = start;
+    let next = i + 1;
+    while (next < lines.length && /^[\w%&+./=?#~:-]+$/.test(lines[next]!.trim())) {
+      link += lines[next++]!.trim();
+    }
+    if (next >= lines.length || /%(?:[\da-f]?)$/i.test(link)) continue;
+    try {
+      const url = new URL(link);
+      if (next === lines.length - 1 && !lines[next]!.trim()) continue;
+      if (!url.username && !url.password && !url.port && /(^|\.)(claude\.ai|anthropic\.com)$/i.test(url.hostname)
+        && url.search && /auth|login/i.test(url.pathname)) return link;
+    } catch { /* Another output chunk may finish the link. */ }
+  }
+  return null;
+}
+
+const CODEX_DEVICE_CODE_EXACT = /^[A-Z0-9]{4}-[A-Z0-9]{4,6}$/;
+const CODEX_DEVICE_CODE_ALL = /\b[A-Z0-9]{4}-[A-Z0-9]{4,6}\b/g;
+
+// Work on the accumulated stream from `codex login --device-auth`. Only publish
+// a URL or device code once a subsequent line completes it so wrapped or
+// half-streamed tokens are never surfaced prematurely.
+export function codexDeviceAuthPrompt(output: string): { url: string | null; code: string | null } {
+  const normalized = output
+    .replace(/\u001b\[\d*(?:;\d*)?[Hf]/g, "\n")
+    .replace(/\u001b\[\d*[ABEFde]/g, "\n")
+    .replace(/\u001b\[\d*[CDGa`]/g, " ");
+  const text = stripAnsiSequences(normalized).replace(/\r\n?/g, "\n");
+  const lines = text.split("\n");
+
+  let url: string | null = null;
+  for (let i = lines.length - 2; i >= 0; i--) {
+    const start = lines[i]!.match(/https:\/\/[^\s<>"']*/i)?.[0];
+    if (!start) continue;
+    let link = start;
+    let next = i + 1;
+    while (next < lines.length) {
+      const part = lines[next]!.trim();
+      if (!part || CODEX_DEVICE_CODE_EXACT.test(part) || !/^[\w%&+./=?#~:-]+$/.test(part)) break;
+      link += part;
+      next++;
+    }
+    if (next >= lines.length || /%(?:[\da-f]?)$/i.test(link)) continue;
+    if (next === lines.length - 1 && !lines[next]!.trim()) continue;
+    link = link.replace(/[).,;\]]+$/, "");
+    try {
+      const parsed = new URL(link);
+      if (!parsed.username && !parsed.password && !parsed.port
+        && /(^|\.)(openai\.com|chatgpt\.com)$/i.test(parsed.hostname)
+        && (/(?:device|auth|login|codex|oauth)/i.test(parsed.pathname) || parsed.hostname.toLowerCase().startsWith("auth."))) {
+        url = parsed.toString();
+        break;
+      }
+    } catch { /* Another output chunk may finish the link. */ }
+  }
+
+  let code: string | null = null;
+  // Only inspect completed lines (terminated by a newline) so a partial code at
+  // the end of the buffer is never published before its remaining characters arrive.
+  const completed = lines.slice(0, -1).join("\n").replace(/https:\/\/[^\s<>"']+/gi, " ");
+  const matches = completed.match(CODEX_DEVICE_CODE_ALL);
+  if (matches?.length) {
+    code = matches[matches.length - 1]!;
+  } else if (url) {
+    try {
+      const param = new URL(url).searchParams.get("user_code")?.trim();
+      if (param && CODEX_DEVICE_CODE_EXACT.test(param)) code = param;
+    } catch { /* ignore */ }
+  }
+
+  return { url, code };
+}
+
+const CLOUD_ASLEEP_OR_BACKOFF_PATTERN = /REMOTE_CONNECT_BACKOFF|the computer is asleep|service connection failed recently/i;
+const STALE_PROVIDER_ACCOUNT_PATTERN = /This (?:Claude|Codex) account is no longer available\./i;
+const LEGACY_CLAUDE_ACCOUNT_ERROR_PATTERN = /Choose a Claude account on this computer\./i;
+/** Codex names its device-code endpoint in network and server errors too; those are not a refusal. */
+const CODEX_SETTINGS_HINT_EXCLUSION_PATTERN = /error sending request|connection|network|dns|certificate|timed? ?out|status:? (?:429|5\d\d)/i;
+const CODEX_SETTINGS_HINT_SIGNAL_PATTERN = /device.?code|device.?auth|\b403\b|forbidden|disabled|security settings|not enabled|not allowed/i;
+const CLI_NOISE_LINE_PATTERN = /^(?:[─━═│┃┌┐└┘├┤┬┴┼╭╮╰╯•·▪▫▸▹▻►⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏\s]+|https?:\/\/\S+|[A-Z0-9]{4}-[A-Z0-9]{4,6}|follow these steps.*|1\.\s*open.*|2\.\s*enter.*|enter this one-time code.*|device codes are a common phishing target.*|never share this code.*|continue only if.*|welcome to codex.*|openai.s command-line coding agent|successfully logged in.*|waiting for.*|press enter.*)$/i;
+
+export function isCloudComputerAsleepOrBackoffError(error: unknown): boolean {
+  if (!error) return false;
+  const code = typeof error === "object" && "code" in error ? String((error as { code?: unknown }).code ?? "") : "";
+  if (code === "REMOTE_CONNECT_BACKOFF") return true;
+  const message = error instanceof Error ? error.message : String(error);
+  return CLOUD_ASLEEP_OR_BACKOFF_PATTERN.test(message);
+}
+
+/** True when `pin` targets a DAEX Cloud computer that is currently asleep/offline. */
+export function isCloudPinSleeping(pin: OpenProjectBinding | null | undefined): boolean {
+  if (pin?.kind !== "remote") return false;
+  const machineKey = adeCloudLaneMachineKey(pin);
+  if (!machineKey) return false;
+  const entry = rootAppStoreApi.getState().crossMachineLanesByMachineId[pin.targetId];
+  if (entry?.online === true) return false;
+  const computer = adeCloudLaneComputersNow().find((item) => sameMachineKey(item.machineKey, machineKey));
+  if (computer) return computer.state !== "running";
+  return entry?.online === false;
+}
+
+/**
+ * Wake a sleeping DAEX Cloud computer before starting an explicit user-triggered
+ * sign-in, returning an updated remote pin once connected. No-op for local or
+ * non-Cloud computers, and never called passively.
+ */
+export async function ensureCloudSignInComputerAwake(
+  pin: OpenProjectBinding | null | undefined,
+  options?: { forceWake?: boolean },
+): Promise<OpenProjectBinding | null> {
+  if (!pin || pin.kind !== "remote") return pin ?? null;
+  const machineKey = adeCloudLaneMachineKey(pin);
+  if (!machineKey) return pin;
+  if (!options?.forceWake && !isCloudPinSleeping(pin)) return pin;
+  const address = await connectMachine(machineKey);
+  if (address.kind !== "remote") return pin;
+  return machineScopePin(address);
+}
+
+export function isStaleProviderAccountError(error: unknown): boolean {
+  if (!error) return false;
+  const message = error instanceof Error ? error.message : String(error);
+  return STALE_PROVIDER_ACCOUNT_PATTERN.test(message);
+}
+
+export function translateAuthTerminalStartError(
+  provider: AuthTerminalProvider,
+  error: unknown,
+  fallback: string,
+): string {
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  if (provider === "codex" && (LEGACY_CLAUDE_ACCOUNT_ERROR_PATTERN.test(message) || isUnsupportedAdeActionError(error))) {
+    return "That computer runs an older DAEX that can’t sign in to Codex here. Update DAEX on it, then try again.";
+  }
+  return plainErrorText(error, fallback);
+}
+
+/** Extract the last meaningful diagnostic line from ANSI terminal output on failure. */
+export function lastMeaningfulCliErrorLine(output: string): string | null {
+  const text = stripAnsiSequences(output).replace(/\r\n?/g, "\n");
+  const lines = text.split("\n");
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i]!.trim().replace(/\s+/g, " ");
+    if (!line || line.length < 4) continue;
+    if (CLI_NOISE_LINE_PATTERN.test(line)) continue;
+    return line.length > 220 ? `${line.slice(0, 219)}…` : line;
+  }
+  return null;
+}
+
+/**
+ * Show the ChatGPT security settings link ONLY when the Codex CLI itself
+ * says that device-code sign-in was refused — never on a host error (sleep,
+ * connection, older DAEX, stale account), a network error or a plain exit.
+ */
+export function isCodexDeviceSettingsHintRelevant(
+  failureKind: "cli-exit" | "host-error",
+  message: string,
+): boolean {
+  return failureKind === "cli-exit"
+    && !CODEX_SETTINGS_HINT_EXCLUSION_PATTERN.test(message)
+    && CODEX_SETTINGS_HINT_SIGNAL_PATTERN.test(message);
 }

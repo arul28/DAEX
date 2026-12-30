@@ -270,8 +270,8 @@ function planOf(plan: Record<string, unknown> | null, members: readonly TeamBoar
 }
 
 /** The conversation ids on this swarm's roster (for transcript reads); empty when there is no swarm. */
-export async function antigravitySwarmMemberIds(coordinatorId: string): Promise<Set<string>> {
-  const dir = antigravitySwarmDir(coordinatorId, antigravityCliDir());
+export async function antigravitySwarmMemberIds(coordinatorId: string, cliDir = antigravityCliDir()): Promise<Set<string>> {
+  const dir = antigravitySwarmDir(coordinatorId, cliDir);
   const ids = new Set<string>();
   if (!dir) return ids;
   for (const [, raw] of rosterOf(await readSmallJsonObjectCached(path.join(dir, "members.json"), MEMBERS_MAX_BYTES))) {

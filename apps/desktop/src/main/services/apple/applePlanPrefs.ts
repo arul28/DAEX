@@ -208,7 +208,7 @@ export function createApplePlanPrefsStore(deps: {
     const laneScope = laneScopeOf(input.laneId);
     const projectDefaults = readScope(projectId, "");
     const laneDefaults = laneScope ? readScope(projectId, laneScope) : {};
-    const resolved: Partial<Record<ApplePlanPrefSlot, { value: string; source: ApplePlanPrefSource; label: string | null; price?: string | null }>> = {};
+    const resolved: Partial<Record<ApplePlanPrefSlot, { value: string; source: ApplePlanPrefSource; label: string | null; price?: string | null; at?: string | null }>> = {};
 
     const chatIos = typeof input.chatIosOverride === "string" && input.chatIosOverride.trim()
       ? input.chatIosOverride.trim()

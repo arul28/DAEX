@@ -284,7 +284,7 @@ async function sendOne(env: WelcomeEmailEnv, db: D1Database, row: DueRow, sender
 
   let answer: ResendAnswer;
   try {
-    answer = await postToResend(env, sender.resendKey, {
+    answer = await postToResend(env, sender.resendKey, "welcome", {
       from: FROM_ADDRESS,
       to: [user.email],
       subject: email.subject,

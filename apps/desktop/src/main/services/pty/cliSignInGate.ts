@@ -4,8 +4,8 @@
  *
  * 1. Before the CLI starts, `readCliLaunchSignIn` reads the saved sign-in on
  *    the lane's machine with the launch's own environment (its account's
- *    config home, the Claude pass and Copilot token the spawn adds). Disk and
- *    environment only: no CLI starts, it takes milliseconds. "signed-out"
+ *    config home, the Copilot token the spawn adds). Checks local files,
+ *    credential stores and the environment. "signed-out"
  *    holds the launch behind the sign-in card; "unknown" never does (a key
  *    helper, a keyring, a provider whose login the disk cannot show).
  * 2. When the disk said yes and the CLI still shows its signed-out screen
@@ -22,11 +22,11 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import type { TerminalResumeProvider } from "../../../shared/types";
-import { COPILOT_TOKEN_ENV_KEYS, factoryConfigHome, ghHostsFiles, qwenConfigHome } from "../shared/providerConfigHomes";
+import { factoryConfigHome, qwenConfigHome, readEnvCaseInsensitive } from "../shared/providerConfigHomes";
 import { captureError } from "../../../shared/sentry/capture";
-import { withCopilotCarriedEnv } from "../providerLogins/providerLoginCopilotEnv";
 import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
 import { loadQwenUserSettings } from "../ai/qwenUserSettings";
+import { claudeLoginMenuOnScreen } from "./turnSignals/firstRunPrompts";
 
 export type CliLaunchSignInState = "signed-in" | "signed-out" | "unknown";
 
@@ -44,8 +44,8 @@ async function nonEmptyFile(target: string): Promise<boolean> {
 }
 
 /**
- * Whether `provider`'s CLI has a sign-in it can start on, read from disk and
- * `env` only. `env` is the launch's: its config-home overrides decide which
+ * Whether `provider`'s CLI has a sign-in it can start on, read locally.
+ * `env` is the launch's: its config-home overrides decide which
  * files count. Never throws; a read that fails is "unknown".
  *
  * Cursor keeps its login in the OS secret store or a DPAPI-sealed file, which
@@ -58,20 +58,23 @@ async function nonEmptyFile(target: string): Promise<boolean> {
 export async function readCliLaunchSignIn(
   provider: TerminalResumeProvider,
   env: NodeJS.ProcessEnv,
-  options: { projectRoot?: string | null } = {},
+  options: { projectRoot?: string | null; copilotAuth?: { kind: string } | null } = {},
 ): Promise<CliLaunchSignInState> {
   try {
     switch (provider) {
       case "claude": {
         const status = await import("../ai/providerConnectionStatus");
-        if (envSet(env, ...status.CLAUDE_AUTH_ENV_KEYS)) return "signed-in";
+        if (status.claudeAuthEnvPresent(env)) return "signed-in";
         // A routed Claude Code (ADE's proxy, a gateway) brings its own sign-in.
         if (envSet(env, "ANTHROPIC_BASE_URL")) return "unknown";
         // A key only a helper command can make: whether it works is not on disk.
-        if (await status.claudeApiKeyHelperConfigured(env, options.projectRoot ?? null)) return "unknown";
+        if (isAdeCloudComputer(env)
+          ? await status.cloudClaudeCliRouteConfigured(env, options.projectRoot)
+          : await status.claudeApiKeyHelperConfigured(env, options.projectRoot)) return "unknown";
         const sources = await import("../ai/providerCredentialSources");
-        const configHome = env.CLAUDE_CONFIG_DIR?.trim() || undefined;
-        const creds = await sources.readClaudeCredentials({ allowKeychain: false, skipMissCache: true, ...(configHome ? { configHome } : {}) });
+        const { baseClaudeLoginHome } = await import("../shared/providerConfigHomes");
+        const configHome = baseClaudeLoginHome(env);
+        const creds = await sources.readClaudeFileLogin(configHome);
         if (creds) return "signed-in";
         if (process.platform === "darwin") {
           // The item's attributes only: no Keychain prompt.
@@ -84,8 +87,14 @@ export async function readCliLaunchSignIn(
       case "codex": {
         // Codex can be set up to read a key from the environment instead.
         if (envSet(env, "OPENAI_API_KEY", "CODEX_API_KEY")) return "unknown";
+        const { codexCustomProviderRouteConfigured } = await import("../ai/codexCustomProviderRoute");
+        if (await codexCustomProviderRouteConfigured(env)) return "signed-in";
         const status = await import("../ai/providerConnectionStatus");
-        return (await status.savedSignInPresent("codex", env)) ? "signed-in" : "signed-out";
+        const login = await status.probeSavedCodexLogin(env, {
+          treatUnavailableAsAbsent: true, requireSubscriptionFile: isAdeCloudComputer(env),
+        });
+        if (login === "unreadable") return "unknown";
+        return login === "present" ? "signed-in" : "signed-out";
       }
       case "droid": {
         if (envSet(env, "FACTORY_API_KEY")) return "signed-in";
@@ -131,15 +140,11 @@ export async function readCliLaunchSignIn(
         return process.platform === "darwin" ? "unknown" : "signed-out";
       }
       case "copilot": {
-        // The spawn adds the account's Copilot token on a cloud computer.
-        const carried = withCopilotCarriedEnv(env);
-        if (envSet(carried, ...COPILOT_TOKEN_ENV_KEYS)) return "signed-in";
-        const { readAgentCliSavedLogin } = await import("../ai/authDetector");
-        if ((await readAgentCliSavedLogin("copilot", env)).signedIn) return "signed-in";
-        for (const hostsFile of ghHostsFiles({ env })) {
-          if (await nonEmptyFile(hostsFile)) return "signed-in";
-        }
-        return "signed-out";
+        if (readEnvCaseInsensitive(env, "COPILOT_PROVIDER_BASE_URL")?.trim()) return "signed-in";
+        if (options.copilotAuth) return options.copilotAuth.kind === "none" ? "signed-out" : "signed-in";
+        const { resolveCopilotSessionAuth } = await import("../ai/copilotAccountAuth");
+        const auth = await resolveCopilotSessionAuth({ env, forExistingChat: false });
+        return auth.kind === "none" ? "signed-out" : "signed-in";
       }
       case "qwen": {
         // On a DAEX Cloud computer OPENAI_API_KEY is the Codex key, not Qwen's.
@@ -157,7 +162,8 @@ export async function readCliLaunchSignIn(
       }
       case "antigravity": {
         const { inspectAntigravityCredentials } = await import("../ai/antigravityAuth");
-        return (await inspectAntigravityCredentials(env)).authenticated ? "signed-in" : "signed-out";
+        const auth = await inspectAntigravityCredentials(env);
+        return auth.authUnknown ? "unknown" : auth.authenticated ? "signed-in" : "signed-out";
       }
       case "cursor":
         return await readCursorCliSignIn(env);
@@ -284,6 +290,8 @@ export const SIGNED_OUT_SCREENS: Partial<Record<TerminalResumeProvider, readonly
 export function signedOutScreenIn(provider: TerminalResumeProvider, text: string): string | null {
   const screens = SIGNED_OUT_SCREENS[provider];
   if (!screens) return null;
+  // A mention of the heading alone in a prompt or reply is not a login.
+  if (provider === "claude") return claudeLoginMenuOnScreen(text) ? screens[0]! : null;
   const normalized = text.toLowerCase();
   return screens.find((screen) => normalized.includes(screen)) ?? null;
 }

@@ -68,6 +68,7 @@ type FakeA37State = {
   nextId: number;
   failTemplateCreateOnce?: string;
   failDeleteInstanceId?: string;
+  failDeleteStatus?: number;
   timeoutCreateOnce524?: boolean;
   timeoutForkOnceAndCreateStatus?: "provisioning" | "running";
   failAllForks?: boolean;
@@ -157,7 +158,7 @@ function installFakeAgent37Fetch(state: FakeA37State): void {
       }
       if (method === "DELETE" && !sub) {
         if (state.failDeleteInstanceId && state.failDeleteInstanceId === id) {
-          return jsonRes({ error: { code: "internal_error", message: "provider delete failed" } }, 500);
+          return jsonRes({ error: { code: "internal_error", message: "provider delete failed" } }, state.failDeleteStatus ?? 500);
         }
         state.deletedInstances.push(id);
         state.instances.delete(id);
@@ -736,6 +737,10 @@ describe("Agent37 per-repo cloud snapshots", () => {
       fs.mkdirSync(path.join(home, ".ade", "secrets"), { recursive: true });
       fs.mkdirSync(path.join(home, ".ssh"), { recursive: true });
       fs.mkdirSync(path.join(home, ".config", "gh"), { recursive: true });
+      const agy = path.join(home, ".gemini", "antigravity-cli");
+      fs.mkdirSync(agy, { recursive: true });
+      fs.writeFileSync(path.join(agy, "antigravity-oauth-token"), "private");
+      fs.writeFileSync(path.join(agy, "antigravity-oauth-token-unified"), "private");
       fs.mkdirSync(path.join(home, ".claude"), { recursive: true });
       fs.mkdirSync(path.join(home, ".npm", "_cacache", "content-v2"), { recursive: true });
 
@@ -817,12 +822,8 @@ describe("Agent37 per-repo cloud snapshots", () => {
 
       expect(fs.readdirSync(path.join(home, ".ade"))).toEqual([SNAPSHOT_HOLD_MARKER]);
       for (const secretPath of [
-        path.join(home, ".gitconfig"),
-        path.join(home, ".git-credentials"),
-        path.join(home, ".npmrc"),
-        path.join(home, ".ssh"),
-        path.join(home, ".config"),
-        path.join(home, ".claude"),
+        ...[".gitconfig", ".git-credentials", ".npmrc", ".ssh", ".config", ".gemini", ".claude"]
+          .map((file) => path.join(home, file)),
         path.join(repo, ".env"),
         path.join(repo, ".ade", "local.yaml"),
         path.join(repo, ".ade", "worktrees"),
@@ -1479,7 +1480,7 @@ describe("Agent37 per-repo cloud snapshots", () => {
 
     // 4. Failed launch retry preserves snapshot_info_json if delete fails, and clears it once released.
     h.exec("update cloud_launches set state = 'failed', error = 'setup failed' where launch_id = ?", warmLaunchId);
-    h.state.failDeleteInstanceId = warmInstId;
+    Object.assign(h.state, { failDeleteInstanceId: warmInstId, failDeleteStatus: 400 });
     const retryDeleteFailed = await reqWithWait(OWNER_B, "POST", CLOUD_PATHS.launches, h.launchBody(warmLaunchId, { retry: true }));
     expect(retryDeleteFailed.status).toBe(503);
     expect(h.rows("select state, snapshot_info_json from cloud_launches where launch_id = ?", warmLaunchId)[0]).toEqual({

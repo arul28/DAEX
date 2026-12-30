@@ -1,8 +1,10 @@
-import { adTimesOf, notMarkerSql, phoneAdTimesOf, type ProofTargets } from "./adPrice";
+import { AD_COPIES_SQL, adTimesOf, notMarkerSql, phoneAdTimesOf, type ProofTargets } from "./adPrice";
+import { PHONES_AND_BUILDS_SQL } from "./credits";
 import { ROUTED_KEY_PREFIX, SIDEBAR_KEY_PREFIX, TIMED_KEY_PREFIX, type CloudSponsoredCardRules, type CloudSponsoredSidebarContext } from "./contract";
 import type { GravityEnv } from "./gravity";
 import { isMeteredStatus } from "./plans";
 import { heldUnder, isCloudSettingValue, readCloudSettings, type CloudSettings } from "./settings";
+import { sidebarBorrowedRunnerAllowed } from "./runnerMembership";
 import { isTester } from "./sponsoredSwitch";
 import { TURN_TTL_MS } from "./sponsoredTurns";
 import { withBotLinks, type AccountRow, type ComputerRow } from "./store";
@@ -11,8 +13,9 @@ import { withBotLinks, type AccountRow, type ComputerRow } from "./store";
  * Timed and routed cards (`gravity.ts` `handleAd`, `phase: "timed" | "routed"`).
  * Account-wide, so the server decides them, each behind its own setting
  * (`gravity_timed_cards`, `gravity_routed_cards`: `off`, `testers`, `all`).
- * At `off` the account state leaves `sponsoredCards` out, the phases are
- * refused, and every other answer is today's.
+ * With both off the account state leaves `sponsoredCards` out. A Free Models
+ * turn can still request timed cards to renew its coverage. It uses the same
+ * server-side slots and limits, with price proofs only under Pricing v3.
  *
  * What the server bounds, and what is only the app's word: a chat id, a turn
  * id, a lane's parent (`madeBy` on a launch) and a computer's activity report
@@ -24,7 +27,7 @@ import { withBotLinks, type AccountRow, type ComputerRow } from "./store";
  *   per chat and one per computer (or phone) every `gravity_timed_minutes`.
  *   Only for a turn whose own card request this server kept (the ask sent
  *   with the turn's message: its mark or its turn row) in the last
- *   `TIMED_TURN_MS`, with no reply's-end proof yet; for only the targets that
+ *   `TIMED_TURN_MS`, before the reply ends; for only the targets that
  *   request named. It buys what a reply's-end request buys: its window, and
  *   the card request's backing of its own targets.
  * - Routed: a chat that made a lane (the launch the server kept names the
@@ -39,9 +42,9 @@ import { withBotLinks, type AccountRow, type ComputerRow } from "./store";
  *   statement with every spacing, so two screens asking at once get one.
  *
  * The keys this server makes (`timed:<ms>`, `routed:<ms>`) are never a client's
- * turn id: while either setting reaches the account, `handleAd` answers no
- * card for a turn id with these prefixes in any letter case (with both off it
- * answers as before them), and every read of the keys matches them
+ * turn id: for Free Models and while either setting reaches the account,
+ * `handleAd` answers no card for a turn id with these prefixes in any
+ * letter case, and every read of the keys matches them
  * case-exactly (`SERVER_KEYS`: SQLite's `like` ignores case), so a client's
  * turn id never counts as one, and one kind is never read as the other. A
  * client's turn id with a prefix of the rows this server writes itself
@@ -81,6 +84,17 @@ const cardsHardOff = (env: GravityEnv): boolean => {
   const ceiling = env.GRAVITY_CARDS?.trim().toLowerCase();
   return !ceiling || ceiling === "off" || !isCloudSettingValue("gravity_timed_cards", ceiling);
 };
+
+/**
+ * Whether the deployment-level `GRAVITY_CARDS` ceiling allows timed cards for `userId`
+ * (independent of the instant D1 `gravity_timed_cards` rollout switch): unset or `off`
+ * is always a hard stop, `testers` allows testers only, and `all` allows every account.
+ */
+export async function cardsAllowedByDeploy(env: GravityEnv, userId: string): Promise<boolean> {
+  const ceiling = env.GRAVITY_CARDS?.trim().toLowerCase();
+  if (!ceiling || ceiling === "off" || !isCloudSettingValue("gravity_timed_cards", ceiling)) return false;
+  return ceiling === "all" || (ceiling === "testers" && await isTester(env, userId));
+}
 
 /**
  * The two settings and their numbers for one account. One tester read at most, none while both are `off`.
@@ -128,11 +142,11 @@ export async function cardRulesAccountState(
 }
 
 /**
- * The launch rows a chat's own agent made: `madeBy` names a chat (`agent: "chat"`), never an automation
+ * The launch rows a chat's own agent made: `madeBy` names a chat or tracked CLI, never an automation
  * or an outside agent (DAEX MCP), whose work is the full price. `chat_id`: the chat it names (the app's word).
  */
 const madeByChatSql = (table: string): string => `case when json_valid(${table}.request_json)
-  and json_extract(${table}.request_json, '$.madeBy.kind') = 'agent' and json_extract(${table}.request_json, '$.madeBy.agent') = 'chat'
+  and json_extract(${table}.request_json, '$.madeBy.kind') = 'agent' and json_extract(${table}.request_json, '$.madeBy.agent') in ('chat', 'cli')
   then json_extract(${table}.request_json, '$.madeBy.chatSessionId') end`;
 
 /** The most chats `routedParentChats` names: the ones that made a lane most lately. */
@@ -162,10 +176,24 @@ const SERVER_KEYS = serverKeySql();
 /** A turn's own card request backs its timed cards this long after it was made. */
 export const TIMED_TURN_MS = 12 * 60 * 60_000;
 
+// A reply without a price proof still ends the turn. '#' is outside client
+// row ids. Copy the claim time so the marker expires with the turn and never
+// extends chat spacing. No ad, proof, target, or meter credit goes with it.
+const endKey = (turnId: string) => `#end:${turnId}`;
+
+export async function markTurnEnded(env: GravityEnv, userId: string, chatId: string, turnId: string): Promise<void> {
+  await env.DB.prepare(`
+    insert into cloud_sponsored_turns (user_id, chat_id, turn_id, created_at)
+    select user_id, chat_id, ?, created_at from cloud_sponsored_turns
+    where user_id = ? and chat_id = ? and turn_id = ?
+    on conflict (user_id, chat_id, turn_id) do nothing
+  `).bind(endKey(turnId), userId, chatId, turnId).run();
+}
+
 /**
  * The running turn `turnId` of this chat, as this server knows it: its own
  * card request (the ask sent with its message: its mark `ask:<turn>`, or its
- * turn row) in the last `TIMED_TURN_MS`, and no reply's-end proof of it yet.
+ * turn row) in the last `TIMED_TURN_MS`, and no reply proof or completion marker yet.
  * The targets that request named (its mark's; none when it left only a turn
  * row: a chat on the person's own machine). Null when there is no such turn
  * (an older app, the iPhone app or an agent's own continuation sends no ask
@@ -175,11 +203,12 @@ export async function timedTurnOf(env: GravityEnv, userId: string, chatId: strin
   const since = now - TIMED_TURN_MS;
   const row = await env.DB.prepare(`
     select
-      exists (select 1 from cloud_ad_proofs where user_id = ?1 and chat_id = ?2 and turn_id = ?3 and kind = 'reply') as ended,
+      exists (select 1 from cloud_ad_proofs where user_id = ?1 and chat_id = ?2 and turn_id = ?3 and kind = 'reply')
+        or exists (select 1 from cloud_sponsored_turns where user_id = ?1 and chat_id = ?2 and turn_id = ?6) as ended,
       exists (select 1 from cloud_sponsored_turns where user_id = ?1 and chat_id = ?2 and turn_id = ?3 and created_at >= ?5) as asked,
       (select json_group_array(json_object('instanceId', instance_id, 'phoneId', phone_id)) from cloud_ad_proofs
         where user_id = ?1 and chat_id = ?2 and turn_id = ?4 and kind = 'reply' and at >= ?5) as marks
-  `).bind(userId, chatId, turnId, `ask:${turnId}`, since).first<{ ended: number; asked: number; marks: string | null }>();
+  `).bind(userId, chatId, turnId, `ask:${turnId}`, since, endKey(turnId)).first<{ ended: number; asked: number; marks: string | null }>();
   if (!row || row.ended) return null;
   let named: ProofTargets[] = [];
   try {
@@ -223,7 +252,7 @@ export type CardSlot = {
 
 /**
  * SQL and binds (timed): the turn is still one `timedTurnOf` finds (its own
- * card request in the last `TIMED_TURN_MS`, no reply's-end proof yet), and
+ * card request in the last `TIMED_TURN_MS`, no proof or completion marker yet), and
  * the chat's minutes count from its send's mark too (`ask:<turn>`, kept when
  * the send's turn row was given back: the day's limit refused that request,
  * or the partner failed).
@@ -236,11 +265,13 @@ const turnSql = (slot: CardSlot, now: number): { sql: string; binds: unknown[] }
   return {
     sql: `
       and not exists (select 1 from cloud_ad_proofs where user_id = ? and chat_id = ? and turn_id = ? and kind = 'reply')
+      and not exists (select 1 from cloud_sponsored_turns where user_id = ? and chat_id = ? and turn_id = ?)
       and (exists (select 1 from cloud_sponsored_turns where user_id = ? and chat_id = ? and turn_id = ? and created_at >= ?)
         or exists (select 1 from cloud_ad_proofs where user_id = ? and chat_id = ? and turn_id = ? and kind = 'reply' and at >= ?))
       and not exists (select 1 from cloud_ad_proofs where user_id = ? and chat_id = ? and turn_id = ? and at > ?)`,
     binds: [
       userId, chatId, turnId,
+      userId, chatId, endKey(turnId),
       userId, chatId, turnId, now - TIMED_TURN_MS,
       userId, chatId, mark, now - TIMED_TURN_MS,
       userId, chatId, mark, now - slot.chatEveryMs,
@@ -347,19 +378,15 @@ const ROUTED_MAX_RETRY_MS = 15 * 60_000;
 
 export type OwedRouted = { instanceId: string; chatId: string; laneName: string | null };
 
-type LinkRow = { launch_id: string; instance_id: string; session_id: string; lane_name: string | null };
-
-/** SQL: a `cloud_chat_copies` row is a person's chat (root or standalone peer), never an inline/native subagent. */
-const NOT_SUBAGENT_COPY_SQL = (alias: string): string =>
-  `not (${alias}.parent_chat_id is not null and coalesce(${alias}.spawn_kind, 'subagent') <> 'peer')`;
+type LinkRow = { parent_kind: "chat" | "cli"; launch_id: string; instance_id: string; session_id: string; lane_name: string | null };
 
 /**
  * The one lane computer a routed card in `parentChatId` is for now, or the
  * time to ask again. Only a computer the server made for a launch whose
- * `madeBy` names this chat (`agent: "chat"`, the app's word; never an
+ * `madeBy` names this chat or CLI (the app's word; never an
  * automation's or an outside agent's), with its own chat (`session_id`), a
  * person's (no parent) that this very computer saved, still the account's own
- * and awake, with two prices, not held at the full price (a CLI session, an
+ * and awake, with two prices, not held at the full price (a raw shell agent, an
  * automation, an outside agent), its own chat not on a screen now, and its ad
  * time ended or ending within `leadMs`. Of those, the one whose ad time ends
  * first. Never `exceptInstanceId` (the parent chat's own computer), never a
@@ -373,18 +400,19 @@ export async function owedRoutedCard(
   exceptInstanceId: string | null,
   leadMs: number,
   now: number,
-): Promise<{ owed: OwedRouted } | { retryInMs: number }> {
+): Promise<{ cliParent: boolean; owed: OwedRouted } | { retryInMs: number }> {
   // The lane's own chat, saved by the lane's own computer, as a person's chat (root or standalone peer):
   // never the parent's own computer, and never a launch whose computer hasn't reported and saved its chat.
   const links = await env.DB.prepare(`
-    select l.launch_id, l.instance_id, l.session_id, coalesce(c.lane_name, l.lane_name) as lane_name
+    select l.launch_id, l.instance_id, l.session_id, coalesce(c.lane_name, l.lane_name) as lane_name,
+      json_extract(l.request_json, '$.madeBy.agent') as parent_kind
     from cloud_launches l
     join cloud_computers c on c.instance_id = l.instance_id and c.user_id = l.user_id and c.deleted_at is null
     where l.user_id = ?1 and l.instance_id is not null and l.state not in ('cancelled', 'retrying')
       and l.session_id is not null and l.session_id <> ?2 and l.launch_id <> ?2
       and ${madeByChatSql("l")} = ?2
-      and exists (select 1 from cloud_chat_copies k where k.user_id = l.user_id and k.chat_id = l.session_id and k.instance_id = l.instance_id and ${NOT_SUBAGENT_COPY_SQL("k")})
-      and not exists (select 1 from cloud_chat_copies p where p.user_id = l.user_id and p.chat_id = ?2 and p.instance_id = l.instance_id)
+      and exists (select 1 from ${AD_COPIES_SQL} k where k.user_id = l.user_id and k.chat_id = l.session_id and k.instance_id = l.instance_id and not k.child)
+      and not exists (select 1 from ${AD_COPIES_SQL} p where p.user_id = l.user_id and p.chat_id = ?2 and p.instance_id = l.instance_id)
     order by l.created_at desc limit 20
   `).bind(account.user_id, parentChatId).all<LinkRow>();
   const byInstance = new Map<string, LinkRow>();
@@ -407,7 +435,7 @@ export async function owedRoutedCard(
   if (first) {
     const link = byInstance.get(first.computer.instance_id)!;
     // The card is kept (and hidden) under the lane's own chat.
-    return { owed: { instanceId: first.computer.instance_id, chatId: link.session_id, laneName: link.lane_name } };
+    return { cliParent: link.parent_kind === "cli", owed: { instanceId: first.computer.instance_id, chatId: link.session_id, laneName: link.lane_name } };
   }
   const soonest = Math.min(...priced.map(({ until }) => (until ?? now) - leadMs - now));
   return { retryInMs: Number.isFinite(soonest) ? Math.min(ROUTED_MAX_RETRY_MS, Math.max(60_000, Math.ceil(soonest))) : ROUTED_IDLE_RETRY_MS };
@@ -430,12 +458,12 @@ export async function owedSidebarCard(
   exclude: { instanceId: string | null; phoneId: string | null },
   leadMs: number,
   now: number,
-): Promise<{ owed: CloudSponsoredSidebarContext } | { retryInMs: number }> {
+): Promise<{ cli?: boolean; owed: CloudSponsoredSidebarContext } | { retryInMs: number }> {
   const userId = account.user_id;
   const [computersRes, viewersRes, phonesRes] = await Promise.all([
     env.DB.prepare("select * from cloud_computers where user_id = ? and deleted_at is null and awake_since is not null").bind(userId).all<ComputerRow>(),
     env.DB.prepare("select instance_id from cloud_sponsored_viewers where user_id = ? and seen_at > ?").bind(userId, now - ROUTED_WATCHED_MS).all<{ instance_id: string }>(),
-    env.DB.prepare("select phone_id, rate_milli from cloud_phones where user_id = ? and state = 'live' and credits = 1 and ready_at is not null").bind(userId).all<{ phone_id: string; rate_milli: number | null }>(),
+    env.DB.prepare(`select phone_id, rate_milli, beside_phone_id from ${PHONES_AND_BUILDS_SQL} where user_id = ? and state = 'live' and credits = 1 and ready_at is not null`).bind(userId).all<{ phone_id: string; rate_milli: number | null; beside_phone_id: string | null }>(),
   ]);
   const watched = new Set((viewersRes.results ?? []).map((row) => row.instance_id));
   const hydratedComputers = await withBotLinks(env, computersRes.results ?? []);
@@ -449,15 +477,33 @@ export async function owedSidebarCard(
   ]);
   const eligibleComputers = pricedComputers.filter(({ decision, twoPrices }) =>
     twoPrices && decision.reason !== "cli_session" && decision.reason !== "automation" && decision.reason !== "outside_agent");
+  const allowedComputers = (await Promise.all(eligibleComputers.map(async (entry) => {
+    const computer = entry.computer;
+    if (!computer.runner_lane_id && !computer.runner_chat_id) return entry;
+    return await sidebarBorrowedRunnerAllowed(env, userId, computer, now) ? entry : null;
+  }))).filter((entry): entry is (typeof eligibleComputers)[number] => entry != null);
   const eligiblePhones = pricedPhones.filter(({ twoPrices }) => twoPrices);
   type DueCandidate = { kind: "computer"; computer: ComputerRow; until: number | null } | { kind: "phone"; phoneId: string; until: number | null };
   const dueCandidates: DueCandidate[] = [
-    ...eligibleComputers.filter(({ until }) => until == null || until - now <= leadMs).map(({ computer, until }) => ({ kind: "computer" as const, computer, until })),
+    ...allowedComputers.filter(({ until }) => until == null || until - now <= leadMs).map(({ computer, until }) => ({ kind: "computer" as const, computer, until })),
     ...eligiblePhones.filter(({ until }) => until == null || until - now <= leadMs).map(({ phoneId, until }) => ({ kind: "phone" as const, phoneId, until })),
   ].sort((a, b) => (a.until ?? -Infinity) - (b.until ?? -Infinity));
   const winner = dueCandidates[0];
   if (winner) {
     if (winner.kind === "computer") {
+      if (winner.computer.runner_lane_id) {
+        // Shared runner: never expose the internal original actor as the borrowed chat; the card is under its sidebar key.
+        return {
+          owed: {
+            kind: "computer",
+            instanceId: winner.computer.instance_id,
+            phoneId: null,
+            chatId: `sidebar:${winner.computer.instance_id}`,
+            laneName: null,
+            count: dueCandidates.length,
+          },
+        };
+      }
       if (winner.computer.runner_chat_id) {
         return {
           owed: {
@@ -472,11 +518,12 @@ export async function owedSidebarCard(
         };
       }
       const chatRow = await env.DB.prepare(`
-        select chat_id from cloud_chat_copies
-        where user_id = ? and instance_id = ? and ${NOT_SUBAGENT_COPY_SQL("cloud_chat_copies")}
+        select chat_id, kind from ${AD_COPIES_SQL}
+        where user_id = ? and instance_id = ? and not child
         order by updated_at desc limit 1
-      `).bind(userId, winner.computer.instance_id).first<{ chat_id: string }>();
+      `).bind(userId, winner.computer.instance_id).first<{ chat_id: string; kind: string }>();
       return {
+        cli: chatRow?.kind === "cli",
         owed: {
           kind: "computer",
           instanceId: winner.computer.instance_id,
@@ -501,7 +548,7 @@ export async function owedSidebarCard(
     };
   }
   const soonest = Math.min(
-    ...eligibleComputers.map(({ until }) => (until ?? now) - leadMs - now),
+    ...allowedComputers.map(({ until }) => (until ?? now) - leadMs - now),
     ...eligiblePhones.map(({ until }) => (until ?? now) - leadMs - now),
   );
   return { retryInMs: Number.isFinite(soonest) ? Math.min(ROUTED_MAX_RETRY_MS, Math.max(60_000, Math.ceil(soonest))) : ROUTED_IDLE_RETRY_MS };

@@ -3,13 +3,21 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+const captureError = vi.hoisted(() => vi.fn());
+vi.mock("../../../shared/sentry/capture", () => ({ captureError }));
 const runReapedCommand = vi.hoisted(() => vi.fn());
 vi.mock("../shared/runReapedCommand", () => ({ runReapedCommand }));
+vi.mock("../ai/providerCredentialSources", () => ({ probeMacosLoginKeychainUnlockState: async () => "unlocked" }));
+vi.mock("../ai/providerLoginChanged", () => ({ noteProviderIdentityChanged: vi.fn() }));
+vi.mock("../shared/offThreadSpawn", () => ({
+  execFileAuto: async () => ({ exitCode: process.platform === "darwin" ? 44 : 0, stdout: "([], [])", stderr: "" }),
+}));
 vi.mock("../ai/acpExecutables", () => ({
   resolveAcpExecutable: () => ({ path: "/pinned/agy", args: [], source: "pinned" }),
 }));
 
-import { hasWindowsCmdkeyTarget, invalidateAntigravityAuthCache, parseKeychainCreatedAtMs } from "../ai/antigravityAuth";
+import * as keyStore from "../ai/apiKeyStore";
+import { readAntigravityTokenFileEmail, hasWindowsCmdkeyTarget, invalidateAntigravityAuthCache, parseKeychainCreatedAtMs } from "../ai/antigravityAuth";
 import { createAntigravityQuotaReader, resolveAntigravityAccountEmail, type AntigravityEmailSources } from "./antigravityLiveQuota";
 
 const USAGE_STDOUT = JSON.stringify({
@@ -77,23 +85,34 @@ describe("Antigravity account email", () => {
     expect(await resolveAntigravityAccountEmail()).toBeNull();
   });
 
-  it("keeps the allowed keyring email across hourly token refreshes (mdat changes, cdat stays) and drops it on recreate (newer cdat)", async () => {
-    const allowedAt = Date.UTC(2026, 11, 1, 12, 0, 0);
-    const sources = (createdAtMs: number | null): AntigravityEmailSources => ({
+  it("rejects malformed claims and oversized unified tokens without falling back to a stale file", () => {
+    writeToken({ id_token_email: "old@example.com" });
+    const unified = path.join(cliDir(), "antigravity-oauth-token-unified");
+    for (const [value, expected] of [["new@example.com", "new@example.com"], ["<bad@example.com>", null], ["a".repeat(262144) + "@x.test", null]]) {
+      fs.writeFileSync(unified, JSON.stringify({ id_token: jwt({ email: value }) }));
+      fs.utimesSync(unified, Date.now() / 1000 + 5, Date.now() / 1000 + 5);
+      expect(readAntigravityTokenFileEmail()).toEqual({ exists: true, email: expected });
+    }
+  });
+
+  it("reads keyring email via agy status without vault allow and preserves cdat parsing across hourly refreshes", async () => {
+    const statusEmail = vi.fn(async () => "a@example.com");
+    const sources = (keyringItemExists: boolean): AntigravityEmailSources => ({
       method: () => null,
       tokenFile: () => ({ exists: false, email: null }),
-      keyringItemExists: async () => true,
-      keyringCreatedAtMs: () => createdAtMs,
-      allowedAccount: () => ({ email: "a@example.com", allowedAt }),
+      keyringItemExists: async () => keyringItemExists,
+      statusEmail,
     });
     // Hourly `security add-generic-password -U` updates mdat while preserving cdat.
     const refreshedStdout = `    "cdat"<timedate>=0x00 "20261201115900Z\\000"\n    "mdat"<timedate>=0x00 "20261201140000Z\\000"`;
-    expect(parseKeychainCreatedAtMs(refreshedStdout)).toBe(allowedAt - 60_000);
-    expect(await resolveAntigravityAccountEmail(sources(parseKeychainCreatedAtMs(refreshedStdout)))).toBe("a@example.com");
-    expect(await resolveAntigravityAccountEmail(sources(null))).toBe("a@example.com");
-    // Deleted and recreated after the Allow: cdat is newer, so the address is unknown.
-    expect(await resolveAntigravityAccountEmail(sources(allowedAt + 60_000))).toBeNull();
-    expect(await resolveAntigravityAccountEmail({ ...sources(null), keyringItemExists: async () => false })).toBeNull();
+    expect(parseKeychainCreatedAtMs(refreshedStdout)).toBe(Date.UTC(2026, 11, 1, 11, 59, 0));
+    expect(await resolveAntigravityAccountEmail(sources(true))).toBe("a@example.com");
+    expect(statusEmail).toHaveBeenCalledTimes(1);
+    expect(await resolveAntigravityAccountEmail(sources(false))).toBeNull();
+    expect(statusEmail).toHaveBeenCalledTimes(1);
+    expect(await resolveAntigravityAccountEmail({
+      ...sources(true), tokenFile: () => ({ exists: true, email: "stale@example.com" }),
+    })).toBe("a@example.com");
   });
 });
 
@@ -113,6 +132,33 @@ describe("Antigravity peer read request", () => {
     // The fresh reading stands for the 5 min cache.
     expect(reader.requestRead(Date.now() + 4 * 60_000)).toBe(false);
     expect(reader.requestRead(Date.now() + 5 * 60_000 + 1)).toBe(true);
+  });
+
+  it("reports a stalled quota read once at the shared deadline", async () => {
+    vi.useFakeTimers();
+    try {
+      writeToken({ id_token_email: "a@example.com" });
+      runReapedCommand.mockImplementationOnce((_cmd, _args, options) => new Promise(resolve => {
+        setTimeout(() => resolve({ exitCode: null, timedOut: true }), options.timeoutMs);
+      }));
+      const reading = createAntigravityQuotaReader().poll({ reason: "user" });
+      await vi.advanceTimersByTimeAsync(12_000);
+      await reading;
+      expect(captureError).toHaveBeenCalledWith(expect.any(Error), expect.objectContaining({
+        level: "warning", tags: expect.objectContaining({ step: "timeout" }),
+      }));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("skips Google quota for a saved Gemini fallback with no recorded method", async () => {
+    vi.spyOn(keyStore, "getApiCredentialKey").mockReturnValue("test-gemini-key");
+    const reader = createAntigravityQuotaReader();
+    expect(await resolveAntigravityAccountEmail()).toBeNull();
+    expect(await reader.poll({ reason: "user" })).toEqual({ windows: [], errors: [] });
+    expect(reader.requestRead(Date.now() + 10 * 60_000)).toBe(false);
+    expect(runReapedCommand).not.toHaveBeenCalled();
   });
 
   it("refuses when there is no account quota to read (a key method)", async () => {

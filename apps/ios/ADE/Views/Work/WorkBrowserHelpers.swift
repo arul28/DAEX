@@ -58,6 +58,7 @@ enum WorkBoardWaitingReason: Hashable {
   case scheduled
   case subagent
   case pendingSync
+  case unconfirmedCreation
 
   var chipText: String {
     switch self {
@@ -67,12 +68,14 @@ enum WorkBoardWaitingReason: Hashable {
     case .scheduled: return "Wake scheduled"
     case .subagent: return "Subagent working"
     case .pendingSync: return "Pending sync"
+    case .unconfirmedCreation: return "Delivery unconfirmed"
     }
   }
 
   var symbolName: String {
     switch self {
     case .pendingSync: return "icloud.and.arrow.up"
+    case .unconfirmedCreation: return "questionmark.circle"
     default: return "clock"
     }
   }
@@ -313,8 +316,8 @@ func workSessionShouldAppearInWorkList(
     .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
   if !parentId.isEmpty, parentId != session.id {
     // Chat-owned PTY row: it rides its parent chat's entry. An orphaned child
-    // (parent chat not listed) only surfaces while it is actually live.
-    if parentChatSessionIds.contains(parentId) { return true }
+    // (parent chat not listed) only surfaces while it is actually live or pinned.
+    if parentChatSessionIds.contains(parentId) || session.pinned { return true }
     if let ptyId = session.ptyId?.trimmingCharacters(in: .whitespacesAndNewlines),
        !ptyId.isEmpty {
       return true

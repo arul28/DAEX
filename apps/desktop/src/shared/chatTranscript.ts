@@ -237,11 +237,13 @@ export function isSettledSteerDeliveryState(
 ): boolean {
   switch (state) {
     case "queued":
+    case "submitted":
     case "accepted":
       return false;
     case "inline":
     case "delivered":
     case "processed":
+    case "unconfirmed":
     case "unprocessed":
     case "failed":
     case undefined:
@@ -265,7 +267,9 @@ export function isDroppedSteerDeliveryState(
     case "failed":
     case "unprocessed":
       return true;
+    case "unconfirmed":
     case "queued":
+    case "submitted":
     case "accepted":
     case "inline":
     case "delivered":
@@ -288,10 +292,12 @@ function steerLeftQueueDeliveryState(
   state: AgentChatUserMessageDeliveryState | undefined,
 ): boolean {
   switch (state) {
+    case "submitted":
     case "accepted":
     case "inline":
     case "delivered":
     case "processed":
+    case "unconfirmed":
     case "unprocessed":
       return true;
     case "queued":
@@ -361,9 +367,11 @@ function steerStayedInLiveTurn(
   state: AgentChatUserMessageDeliveryState | undefined,
 ): boolean {
   switch (state) {
+    case "submitted":
     case "accepted":
     case "inline":
     case "processed":
+    case "unconfirmed":
     case "unprocessed":
     case "failed":
       return true;
@@ -380,9 +388,10 @@ function steerStayedInLiveTurn(
 }
 
 /**
- * `system_notice.status` of "Getting <agent> ready": the turn waits for ADE to
+ * `system_notice.status` of "Initializing <agent>": the turn waits for ADE to
  * download the agent on this machine. The working line says that while it is
- * the newest thing the turn did (`deriveAgentSetupWait` in the renderer).
+ * the newest thing the turn did (`deriveAgentSetupWait` in the renderer). It is
+ * progress, not history: no client draws a transcript row for it.
  */
 export const AGENT_DOWNLOAD_NOTICE_STATUS = "agent_download";
 
@@ -441,14 +450,13 @@ export function userMessageOpensOwnTurn(
 }
 
 /**
- * True when a steer settled on a row the model read: settled, and not
- * dropped. An `accepted` row alone never counts — the live turn may still
+ * True when a steer settled on a row the model read: settled with positive evidence. An `accepted` row alone never counts — the live turn may still
  * refuse it.
  */
 export function steerReachedModel(
   state: AgentChatUserMessageDeliveryState | undefined,
 ): boolean {
-  return isSettledSteerDeliveryState(state) && !isDroppedSteerDeliveryState(state);
+  return state !== "unconfirmed" && isSettledSteerDeliveryState(state) && !isDroppedSteerDeliveryState(state);
 }
 
 export type UserMessageChatEvent = Extract<AgentChatEvent, { type: "user_message" }>;

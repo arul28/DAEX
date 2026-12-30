@@ -1,4 +1,4 @@
-import { captureWorkerFailure } from "../../sentry/workerFailures";
+import { trackWorkerExits } from "../../sentry/workerFailures";
 import type { ProviderCompactionSettings } from "../../../shared/compactionSettings";
 import type { ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -483,6 +483,7 @@ function createPiSdkConnection(args: AcquirePiSdkConnectionArgs): Promise<PiSdkP
     env: { ...buildPiWorkerEnvironment(args.baseEnv ?? process.env, args.agentDir, args.activityScope), ...pinnedToolSelfUpdateEnv("pi") },
   });
   const pending = new Map<string, PendingRpc>();
+  const exits = trackWorkerExits("pi");
   let disposeTimer: NodeJS.Timeout | null = null;
   let killTimer: NodeJS.Timeout | null = null;
   let disposing = false;
@@ -742,7 +743,7 @@ function createPiSdkConnection(args: AcquirePiSdkConnectionArgs): Promise<PiSdkP
     if (message.type === "log") {
       const level = message.level === "error" ? "warn" : message.level;
       args.logger?.[level]?.("agent_chat.pi_sdk_worker_log", { message: message.message, detail: message.detail });
-      captureWorkerFailure("pi", message);
+      exits.log(message);
     }
   });
   child.on("error", (error) => {
@@ -750,6 +751,7 @@ function createPiSdkConnection(args: AcquirePiSdkConnectionArgs): Promise<PiSdkP
     removeFromPools();
   });
   child.on("exit", (code, signal) => {
+    if (!disposing && !child.killed) exits.exit(code, signal, pending.size);
     stoppingWorkers.delete(worker);
     resolveExit();
     if (disposeTimer) clearTimeout(disposeTimer);
@@ -779,6 +781,7 @@ function createPiSdkConnection(args: AcquirePiSdkConnectionArgs): Promise<PiSdkP
     try {
       const result = await pooled.request("init", initPayload);
       applyReady(pooled, result);
+      exits.ready = true;
       const generation = ++generationCounter;
       pools.set(args.poolKey, {
         ref: 1,

@@ -5,22 +5,29 @@
  * real token, email or key.
  *
  * `?mockSignIns=on&mockWhere=1` turns it on (it builds on the sign-ins mock,
- * which gives the account's sign-ins, DAEX Cloud and its Claude passes).
+ * which gives the account's sign-ins, and DAEX Cloud).
  * Without `mockWhere` nothing here runs. `mockWhere=one` is an account with
  * this one computer (and DAEX Cloud).
  *
  * The computers: This computer (Mac Studio), MacBook (online), Work server
- * (online, Windows, its own work account for Codex, Cursor and Claude, and its
+ * (online, Windows, its own work accounts for Claude, Codex and Cursor, and its
  * own GitHub CLI login), Old PC (offline for 3 days, with an OpenCode sign-in
  * it saved to the account) and three more that are offline. They replace the
  * preview's other machines. The account also keeps sign-ins of computers that
  * are gone: a deleted DAEX Cloud one and a PC, known only by their host names.
- * Claude, Codex, Copilot, Cursor, Pi, Grok and Antigravity are signed in here,
- * with a few sample models.
+ * Claude, Codex and Antigravity (each per computer), Copilot, Cursor, Pi and Grok
+ * are signed in here, with a few sample models.
  */
-import type { ProviderInstance } from "../shared/types/providerInstances";
+import type { AuthTerminalCreateArgs, AuthTerminalRequest } from "../shared/types";
+import {
+  PROVIDER_ACCOUNT_NOT_SIGNED_IN,
+  type ProviderInstance,
+  type ProviderInstanceCreateArgs,
+  type ProviderInstanceRefreshArgs,
+  type ProviderLoginStatus as AccountLogin,
+} from "../shared/types/providerInstances";
 import type { WhereScope } from "../shared/whereScope";
-import { claudePassAccountId, isClaudePassKey, type ProviderLoginChange, type ProviderLoginLocalState, type ProviderLoginProvider, type ProviderLoginProviderStatus, type ProviderLoginSignIn, type ProviderLoginStatus } from "../shared/types/providerLogins";
+import { type ProviderLoginChange, type ProviderLoginLocalState, type ProviderLoginProvider, type ProviderLoginProviderStatus, type ProviderLoginSignIn, type ProviderLoginStatus } from "../shared/types/providerLogins";
 import type { PasswordItemSummary, PasswordsStatus } from "../shared/types/passwords";
 
 const DAY = 86_400_000;
@@ -48,7 +55,12 @@ const COMPUTERS: readonly MockComputer[] = [
   { id: "mock-build-box", name: "Build box", machineKey: "mk_build_box", deviceId: "dev_build_box", arch: "linux-x64", platform: "linux", online: false, lastSeenAt: Date.now() - 40 * DAY },
 ];
 
-const OTHERS = ONE ? [] : COMPUTERS;
+// mockWhere=claude&mockCloud=plus previews independent accounts on each computer.
+const CLAUDE = flagValue("mockWhere") === "claude";
+const OTHERS = ONE ? [] : CLAUDE ? [
+  { ...COMPUTERS[0]!, name: "Mac Studio", id: "mock-mac-studio" },
+  { ...COMPUTERS[1]!, name: "windows" },
+] : COMPUTERS;
 
 /** Not in the account's list any more; only the host name they saved under is left. */
 const GONE = [
@@ -68,12 +80,10 @@ function extraSignIns(): ProviderLoginSignIn[] {
   const old = COMPUTERS[2]!;
   const base = { class: "renewing" as const, capturedAt: iso(now - 9 * DAY), renewedAt: null, renewedBy: null, expiresAt: null, onForCloud: true, inUseOnCloud: false };
   return [
-    { ...base, key: "codex/work-server.default", provider: "codex", slot: "default", origin: origin(work), account: { email: "work@company.example", id: "ws-team" } },
     { ...base, key: "cursor/work-server.default", provider: "cursor", slot: "default", class: "fixed", origin: origin(work), account: { email: "work@company.example", id: null } },
     { ...base, key: "opencode/old-pc.default", provider: "opencode", slot: "default", origin: origin(old), account: { email: "ada@example.com", id: null } },
     // Gone computers: the same account as here, one no listed computer has, and some that name nobody.
     ...GONE.flatMap((gone) => [
-      { ...base, key: `codex/${gone.machineKey}.default`, provider: "codex" as const, slot: "default", origin: origin(gone), account: { email: "dev@example.com", id: null } },
       { ...base, key: `grok/${gone.machineKey}.default`, provider: "grok" as const, slot: "default", origin: origin(gone), account: { email: "old@example.com", id: null } },
       { ...base, key: `qwen/${gone.machineKey}.default`, provider: "qwen" as const, slot: "default", origin: origin(gone), account: null },
       { ...base, key: `droid/${gone.machineKey}.default`, provider: "droid" as const, slot: "default", origin: origin(gone), account: null },
@@ -85,10 +95,8 @@ function extraSignIns(): ProviderLoginSignIn[] {
 function accountSignIns(base: ProviderLoginSignIn[], viewerKey: string): ProviderLoginSignIn[] {
   return [...base, ...(ONE ? [] : extraSignIns())].map((signIn) => {
     const machineKey = signIn.origin.machineKey ?? ORIGIN_KEYS[signIn.origin.label] ?? undefined;
-    // The preview's own Codex account (its usage) is dev@example.com.
-    const account = signIn.provider === "codex" && machineKey === THIS_KEY ? { email: "dev@example.com", id: null } : signIn.account;
     const where = WHERES.get(signIn.key);
-    return { ...signIn, ...(where ? { where } : {}), account, origin: { ...signIn.origin, ...(machineKey ? { machineKey } : {}), thisComputer: machineKey === viewerKey } };
+    return { ...signIn, ...(where ? { where } : {}), origin: { ...signIn.origin, ...(machineKey ? { machineKey } : {}), thisComputer: machineKey === viewerKey } };
   }).filter((signIn) => !ONE || signIn.origin.thisComputer);
 }
 
@@ -98,7 +106,6 @@ const LOCALS: Record<string, Partial<Record<ProviderLoginProvider, Local>>> = {
   [THIS_KEY]: {
     cursor: { state: "from_account", key: "cursor/macbook.default" },
     opencode: { state: "from_account", key: "opencode/old-pc.default" },
-    antigravity: { state: "os_store", key: null },
     // Set up on other computers only, and Droid nowhere.
     kimi: { state: "not_signed_in", key: null },
     devin: { state: "not_signed_in", key: null },
@@ -112,14 +119,11 @@ const LOCALS: Record<string, Partial<Record<ProviderLoginProvider, Local>>> = {
     devin: { state: "captured", key: "devin/macbook.default" },
     qwen: { state: "captured", key: "qwen/macbook.default" },
     pi: { state: "captured", key: "pi/macbook.xai" },
-    codex: { state: "from_account", key: "codex/mac-studio.default" },
     opencode: { state: "from_account", key: "opencode/old-pc.default" },
     droid: { state: "not_signed_in", key: null },
     copilot: { state: "not_checked", key: null },
-    antigravity: { state: "not_signed_in", key: null },
   },
   mk_work_server: {
-    codex: { state: "captured", key: "codex/work-server.default" },
     cursor: { state: "captured", key: "cursor/work-server.default" },
     grok: { state: "from_account", key: "grok/mac-studio.default" },
     kimi: { state: "from_account", key: "kimi/macbook.default" },
@@ -129,27 +133,21 @@ const LOCALS: Record<string, Partial<Record<ProviderLoginProvider, Local>>> = {
     pi: { state: "not_signed_in", key: null },
     opencode: { state: "not_signed_in", key: null },
     copilot: { state: "not_checked", key: null },
-    antigravity: { state: "os_store", key: null },
   },
 };
 
 /** Where each sign-in may be, once the preview's person picked; by vault key. */
 const WHERES = new Map<string, WhereScope>();
-/** Codex accounts switched on or off on a computer: its machine key, then the email. */
-const CODEX_AT = new Map<string, string | null>();
 
 function rowsFor(base: ProviderLoginProviderStatus[], machineKey: string): ProviderLoginProviderStatus[] {
   const locals = LOCALS[machineKey] ?? {};
   return base.map((row) => {
-    // As the brain answers: a provider it never copies (Muse) is not looked at.
-    const saved: Local | undefined = row.carry === "carried" ? locals[row.provider] : { state: "not_checked", key: null };
+    // As the brain answers: a provider it never copies is not checked here.
+    const saved: Local | undefined = row.carry === "carried"
+      ? locals[row.provider]
+      : { state: "not_checked", key: null };
     const local: Local | undefined = ONE && saved?.state === "from_account" ? { state: "not_signed_in", key: null } : saved;
     const next: ProviderLoginProviderStatus = local ? { ...row, local: { ...local } } : row;
-    // `mockAgy=named`: agy names its OS-store sign-in (`agy login --status`), as a current DAEX does.
-    if (row.provider === "antigravity" && local?.state === "os_store" && flagValue("mockAgy") === "named") {
-      const account = machineKey === THIS_KEY ? "ada@example.com" : "jo.martin@example.com";
-      return { ...next, keychain: { store: "keychain", canAllow: true, allowedAt: null, message: "", ...next.keychain, account } };
-    }
     if (row.provider !== "copilot" || machineKey === THIS_KEY) return next;
     // MacBook has no GitHub CLI login; Work server has the same one as this computer.
     return machineKey === "mk_work_server"
@@ -161,7 +159,7 @@ function rowsFor(base: ProviderLoginProviderStatus[], machineKey: string): Provi
 function targetOf(pin: unknown): MockComputer | null {
   if (!pin || typeof pin !== "object") return null;
   const targetId = (pin as { kind?: string; targetId?: string }).kind === "remote" ? (pin as { targetId?: string }).targetId : null;
-  return COMPUTERS.find((computer) => computer.id === targetId) ?? null;
+  return OTHERS.find((computer) => computer.id === targetId) ?? null;
 }
 
 function target(computer: MockComputer) {
@@ -202,6 +200,7 @@ function accountOf(provider: "claude" | "codex", email: string, plan: string): P
 const SAMPLE_MODELS: Record<string, Array<{ id: string; label: string }>> = {
   claude: [["claude-opus-5-5", "Claude Opus 5.5"], ["claude-sonnet-5-5", "Claude Sonnet 5.5"], ["claude-haiku-5-5", "Claude Haiku 5.5"]].map(([id, label]) => ({ id: id!, label: label! })),
   codex: [["gpt-6.3-astra", "GPT-6.3 Astra"], ["gpt-6.2-sol", "GPT-6.2 Sol"], ["gpt-6.2-astra", "GPT-6.2 Astra"], ["gpt-6-luna", "GPT-6 Luna"]].map(([id, label]) => ({ id: id!, label: label! })),
+  antigravity: [["gemini-3.1-pro", "Gemini 3.1 Pro"], ["gemini-3.1-flash", "Gemini 3.1 Flash"]].map(([id, label]) => ({ id: id!, label: label! })),
   cursor: [["gpt-6.2-sol", "GPT-6.2 Sol"], ["composer-3", "Composer 3"]].map(([id, label]) => ({ id: id!, label: label! })),
   copilot: [["gpt-6.2-sol", "GPT-6.2 Sol"], ["claude-sonnet-5-5", "Claude Sonnet 5.5"]].map(([id, label]) => ({ id: id!, label: label! })),
 };
@@ -211,32 +210,24 @@ export function applyBrowserMockComputerSignIns(ade: any): void {
   if (flagValue("mockWhere") == null || !ade?.providerLogins?.status) return;
   const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-  const claudePassMachines = new Map<string, Set<string>>();
-  const withPassMachines = (passes: ProviderLoginStatus["claudePasses"], viewerKey: string): ProviderLoginStatus["claudePasses"] => passes?.map((entry) => {
-    if (entry.unreadable) return entry;
-    const onMachines = [...(claudePassMachines.get(entry.key) ?? [])].sort();
-    return { ...entry, appliedHere: onMachines.includes(viewerKey), ...(onMachines.length ? { onMachines } : {}) };
-  });
-
   const baseStatus = ade.providerLogins.status;
   ade.providerLogins.status = async (args: unknown, pin?: unknown): Promise<ProviderLoginStatus> => {
     const computer = targetOf(pin);
     const status: ProviderLoginStatus = await baseStatus(args, computer ? null : pin);
     if (status.thisComputer.cloudComputer) return status;
-    if (!computer) return { ...status, offHere: [], claudePasses: withPassMachines(status.claudePasses, THIS_KEY), signIns: accountSignIns(status.signIns, THIS_KEY), providers: rowsFor(status.providers, THIS_KEY) };
+    if (!computer) return { ...status, offHere: [], signIns: accountSignIns(status.signIns, THIS_KEY), providers: rowsFor(status.providers, THIS_KEY) };
     if (!computer.online) throw new Error(`${computer.name} is offline`);
     await wait(computer.id === "mock-work-server" ? 900 : 400);
     return {
       ...status,
       offHere: [],
       thisComputer: { ...status.thisComputer, label: computer.name },
-      claudePasses: withPassMachines(status.claudePasses, computer.machineKey),
       signIns: accountSignIns(status.signIns, computer.machineKey),
       providers: rowsFor(status.providers, computer.machineKey),
     };
   };
 
-  // Work server has two Codex chats open, and a Grok account of its own can be replaced there.
+  // Work server has a Cursor account of its own that can be replaced there.
   ade.providerLogins.setOnComputer = async (
     args: { provider: ProviderLoginProvider; key?: string | null; on: boolean; machineKey?: string | null; replace?: boolean; evenIfInUse?: boolean },
     pin?: unknown,
@@ -245,17 +236,6 @@ export function applyBrowserMockComputerSignIns(ade: any): void {
     const at = targetOf(pin)?.machineKey ?? THIS_KEY;
     const machineKey = args.machineKey ?? at;
     const answer = async (change: ProviderLoginChange) => ({ ...(await ade.providerLogins.status({}, pin)), change });
-    if (args.provider === "claude" && args.key && isClaudePassKey(args.key)) {
-      const machines = claudePassMachines.get(args.key) ?? new Set<string>();
-      if (args.on) machines.add(machineKey);
-      else machines.delete(machineKey);
-      claudePassMachines.set(args.key, machines);
-      return await answer({
-        result: args.machineKey ? "later_offline" : "done",
-        message: args.on ? "Using your Claude pass on this computer." : "Stopped using your Claude pass on this computer.",
-      });
-    }
-    if (!args.on && at === "mk_work_server" && args.provider === "codex" && !args.evenIfInUse) return await answer({ result: "in_use", chats: 2, message: "" });
     if (args.on && at === "mk_work_server" && args.provider === "cursor" && !args.replace) return await answer({ result: "other_account", otherAccount: "work@company.example", message: "" });
     if (args.on && at === "mk_macbook" && args.provider === "grok") return await answer({ result: "failed", message: "DAEX couldn't write the Grok login on this computer. Nothing changed." });
     if (args.machineKey) {
@@ -265,7 +245,6 @@ export function applyBrowserMockComputerSignIns(ade: any): void {
         : { mode: "except", machines: [...before, machineKey] });
       return await answer({ result: "later_offline", message: "" });
     }
-    if (args.provider === "codex") CODEX_AT.set(at, args.on ? "dev@example.com" : null);
     (LOCALS[at] ??= {})[args.provider] = args.on ? { state: "from_account", key: args.key ?? null } : { state: "not_signed_in", key: null };
     return await answer({ result: "done", message: "" });
   };
@@ -273,42 +252,17 @@ export function applyBrowserMockComputerSignIns(ade: any): void {
   ade.providerLogins.signOutEverywhere = async (_args: unknown, pin?: unknown) =>
     ({ ...(await ade.providerLogins.status({}, pin)), change: { result: "done", ended: true, message: "Signed out everywhere." } });
 
-  const passInstancesAt = (machineKey: string): ProviderInstance[] => {
-    const out: ProviderInstance[] = [];
-    for (const [key, machines] of claudePassMachines) {
-      if (!machines.has(machineKey)) continue;
-      const email = key === "claude-pass/a0a0a0a0a0a1" ? "ada@example.com" : "work@company.example";
-      out.push({
-        id: claudePassAccountId(key),
-        provider: "claude",
-        label: email,
-        configHome: `~/.ade/provider-homes/claude/${claudePassAccountId(key)}`,
-        isDefault: false,
-        createdAt: iso(Date.now() - 20 * DAY),
-        account: { email, plan: "max" },
-        signedIn: true,
-      });
-    }
-    return out;
-  };
-
   const instances = ade.providerInstances;
   if (instances?.list) {
     const baseList = instances.list;
     instances.list = async (args?: { provider?: string }, pin?: unknown) => {
       const computer = targetOf(pin);
-      if (!computer) {
-        const base = await baseList(args, pin);
-        const passes = (!args?.provider || args.provider === "claude") ? passInstancesAt(THIS_KEY) : [];
-        return [...base, ...passes];
-      }
+      if (!computer) return await baseList(args, pin);
       await wait(300);
-      const codex = CODEX_AT.get(computer.machineKey);
       const work = computer.id === "mock-work-server";
       return [
         accountOf("claude", work ? "work@company.example" : "ada@example.com", "max"),
-        ...passInstancesAt(computer.machineKey),
-        ...(codex === null ? [] : [accountOf("codex", codex ?? (work ? "work@company.example" : "dev@example.com"), "pro")]),
+        accountOf("codex", work ? "work@company.example" : "dev@example.com", "pro"),
       ].filter((account) => !args?.provider || account.provider === args.provider);
     };
   }
@@ -322,16 +276,18 @@ export function applyBrowserMockComputerSignIns(ade: any): void {
         ...status,
         availableProviders: {
           ...status.availableProviders,
-          claude: { ...status.availableProviders?.claude, auth: { ready: true, mode: "subscription", detail: "Claude Max" } },
+          claude: { ...status.availableProviders?.claude,
+            ...(CLAUDE ? { binary: { present: true, version: "2.1.174", path: "~/.ade/tools/claude/2.1.174/claude" } } : {}),
+            auth: { ready: true, mode: "subscription", detail: "Claude Max" } },
           codex: true,
           copilot: true,
           ...(ONE ? {} : { cursor: true, pi: true, grok: true, antigravity: true }),
         },
         providerConnections: {
           ...status.providerConnections,
-          codex: { ...status.providerConnections?.codex, ...signedIn, blocker: null },
-          claude: { ...status.providerConnections?.claude, ...signedIn, blocker: null },
-          copilot: { ...status.providerConnections?.copilot, ...signedIn, blocker: null },
+          codex: { ...status.providerConnections?.codex, provider: "codex", ...signedIn, blocker: null },
+          claude: { ...status.providerConnections?.claude, provider: "claude", ...signedIn, blocker: null },
+          copilot: { ...status.providerConnections?.copilot, provider: "copilot", ...signedIn, blocker: null },
           ...Object.fromEntries((ONE ? [] : ["cursor", "pi", "grok", "antigravity"]).map((id) =>
             [id, { ...status.providerConnections?.[id], provider: id, sources: [], ...signedIn, blocker: null }])),
         },
@@ -362,6 +318,158 @@ export function applyBrowserMockComputerSignIns(ade: any): void {
         ...snapshot,
         accounts: [...(snapshot?.accounts ?? []), ...elsewhere.map((entry) => entry.account)],
         windows: [...(snapshot?.windows ?? []), ...elsewhere.flatMap((entry) => entry.windows)],
+      };
+    };
+  }
+
+  if (CLAUDE) {
+    const connect = ade.machines.connect;
+    ade.machines.connect = async (machineKey: string, options?: { background?: boolean }) =>
+      machineKey === "mock-k3j9x0a1" && options?.background
+        ? { ok: true, address: { kind: "remote", targetId: "mock-cloud-checkout", machineKey, name: "checkout-redesign" } }
+        : connect(machineKey, options);
+
+    const computer = (email: string, second?: string, expired = false) => ({
+      logins: new Map<string, AccountLogin>(),
+      terminals: new Map<string, string>(),
+      accounts: [
+        accountOf("claude", email, "max"),
+        ...(second ? [{ ...accountOf("claude", second, "pro"), id: "claude-work", isDefault: false, signedIn: !expired, loginBroken: expired }] : []),
+      ],
+      settings: { smartBalance: false, autoStartWindows: false },
+    });
+    const computers: Record<string, ReturnType<typeof computer>> = {
+      local: computer("ada@example.com", "ada@studio.example"),
+      "mock-mac-studio": computer("jo.martin@example.com", "jo@studio.example", true),
+      "mock-work-server": computer("work@company.example"),
+      "mock-cloud-checkout": computer("build@studio.example", "dev@company.example"),
+    };
+    const at = (pin?: { targetId?: string } | null) => computers[pin?.targetId ?? "local"]!;
+    const original = { ...instances };
+    type Pin = Parameters<typeof at>[0];
+    for (const method of ["list", "refresh"]) {
+      instances[method] = async (args?: ProviderInstanceRefreshArgs, pin?: Pin) => {
+        if (args?.provider === "claude") return at(pin).accounts;
+        const base: ProviderInstance[] = await original[method](args, pin);
+        return args?.provider ? base : [...base.filter((row) => row.provider !== "claude"), ...at(pin).accounts];
+      };
+    }
+    let sequence = 0;
+    const loginCommand = (row: ProviderInstance) => ({
+      command: "claude", args: ["auth", "login"], env: { CLAUDE_CONFIG_DIR: row.configHome },
+    });
+    instances.create = async (args: ProviderInstanceCreateArgs, pin?: Pin) => {
+      if (args.provider !== "claude") return original.create(args, pin);
+      const state = at(pin);
+      const id = `claude-new-${++sequence}`;
+      const instance: ProviderInstance = {
+        id, provider: "claude", label: PROVIDER_ACCOUNT_NOT_SIGNED_IN, configHome: `~/.ade/provider-homes/claude/${id}`,
+        signedIn: false, isDefault: false, createdAt: iso(Date.now()),
+      };
+      state.accounts = [...state.accounts, instance];
+      return { instance, loginCommand: loginCommand(instance) };
+    };
+    instances.loginCommand = async (args: { id: string }, pin?: Pin) => {
+      const row = at(pin).accounts.find((entry) => entry.id === args.id);
+      return row ? loginCommand(row) : original.loginCommand(args, pin);
+    };
+    // The browser sheet and the remote terminal both finish on the initiating computer.
+    const finishLogin = (state: ReturnType<typeof computer>, id: string) => {
+      const row = state.accounts.find((entry) => entry.id === id);
+      if (!row) return null;
+      const email = row.account?.email ?? `${id}@example.com`;
+      const updated = { ...row, signedIn: true, label: email, account: { email, plan: row.account?.plan ?? "pro" } };
+      delete updated.loginBroken;
+      delete updated.previouslySignedIn;
+      state.accounts = state.accounts.map((entry) => entry === row ? updated : entry);
+      return email;
+    };
+    instances.loginStart = async (args: { id: string }, pin?: Pin) => {
+      const state = at(pin);
+      if (!state.accounts.some((entry) => entry.id === args.id)) return original.loginStart(args, pin);
+      const login: AccountLogin = {
+        loginId: `mock-claude-${++sequence}`, instanceId: args.id, provider: "claude", state: "running",
+        url: "https://claude.ai/oauth/authorize?code=true&client_id=mock&response_type=code",
+        awaitingCode: true, output: "Paste code here if prompted > ", startedAt: iso(Date.now()),
+      };
+      state.logins.set(login.loginId, login);
+      return login;
+    };
+    for (const method of ["loginStatus", "loginSubmitCode", "loginCancel"]) {
+      instances[method] = async (args: { loginId: string }, pin?: Pin) => {
+        const state = at(pin);
+        const login = state.logins.get(args.loginId);
+        if (!login) return original[method](args, pin);
+        if (method === "loginStatus" || login.state !== "running") return login;
+        const email = method === "loginSubmitCode" ? finishLogin(state, login.instanceId) : null;
+        const result: AccountLogin = {
+          ...login, awaitingCode: false, endedAt: iso(Date.now()),
+          state: email ? "succeeded" : method === "loginCancel" ? "cancelled" : "failed", email: email ?? undefined,
+        };
+        state.logins.set(login.loginId, result);
+        return result;
+      };
+    }
+    const { createAuthTerminal, authTerminal } = ade.pty;
+    ade.pty.createAuthTerminal = async (args: AuthTerminalCreateArgs, pin?: Pin) => {
+      const terminal = await createAuthTerminal(args, pin);
+      if (args.instanceId) at(pin).terminals.set(terminal.ptyId, args.instanceId);
+      return terminal;
+    };
+    ade.pty.authTerminal = async (args: AuthTerminalRequest, pin?: Pin) => {
+      const frame = await authTerminal(args, pin);
+      const state = at(pin);
+      const id = state?.terminals.get(args.ptyId);
+      if (!id) return frame;
+      if (args.dispose || frame.verified) state.terminals.delete(args.ptyId);
+      return frame.verified ? { ...frame, email: finishLogin(state, id) } : frame;
+    };
+    instances.getSettings = async (args: { provider: string }, pin?: Pin) =>
+      args.provider === "claude" ? at(pin).settings : original.getSettings(args, pin);
+    instances.setSettings = async (args: { provider: string; instanceId?: string; settings: object }, pin?: Pin) => {
+      if (args.provider !== "claude") return original.setSettings(args, pin);
+      const state = at(pin);
+      if (args.instanceId) state.accounts = state.accounts.map((row) => row.id === args.instanceId ? { ...row, ...args.settings } : row);
+      else state.settings = { ...state.settings, ...args.settings };
+      return state.settings;
+    };
+    instances.setDefault = async (args: { id: string }, pin?: Pin) => {
+      const state = at(pin);
+      if (!state.accounts.some((row) => row.id === args.id)) return original.setDefault(args, pin);
+      state.accounts = state.accounts.map((row) => ({ ...row, isDefault: row.id === args.id }));
+      return state.accounts.find((row) => row.isDefault);
+    };
+    for (const action of ["remove", "signOut"]) {
+      instances[action] = async (args: { id: string }, pin?: Pin) => {
+        const state = at(pin);
+        const account = state.accounts.find((row) => row.id === args.id);
+        if (!account) return original[action](args, pin);
+        if (action === "remove") {
+          state.accounts = state.accounts.filter((row) => row !== account);
+          return { removed: true, configHome: account.configHome };
+        }
+        const cleared: ProviderInstance = { ...account, label: PROVIDER_ACCOUNT_NOT_SIGNED_IN, signedIn: false, previouslySignedIn: true };
+        delete cleared.account;
+        delete cleared.nickname;
+        delete cleared.loginBroken;
+        state.accounts = state.accounts.map((row) => row === account ? cleared : row);
+        return cleared;
+      };
+    }
+    const snapshot = usage.getSnapshot;
+    usage.getSnapshot = async (pin?: Pin) => {
+      const base = await snapshot(pin);
+      const others = (row: { provider: string }) => row.provider !== "claude";
+      const accounts = at(pin).accounts.filter((row) => row.signedIn);
+      return {
+        ...base,
+        accounts: [...base.accounts.filter(others), ...accounts.map((row) => ({ ...row.account, provider: "claude", id: row.id, instanceId: row.id, machines: [] }))],
+        windows: [...base.windows.filter(others), ...accounts.flatMap((row, index) =>
+          ["five_hour", "weekly"].map((windowType, i) => {
+            const resetsInMs = (i ? 3 : 0.1) * DAY;
+            return { provider: "claude", windowType, percentUsed: Math.max(0, (i ? 64 : 32) - index * 16),
+              accountId: row.id, resetsAt: iso(Date.now() + resetsInMs), resetsInMs };
+          }))],
       };
     };
   }
@@ -433,7 +541,7 @@ export function applyBrowserMockComputerSignIns(ade: any): void {
   const remote = ade.remoteRuntime;
   if (remote) {
     const repo = { rootPath: "/home/ade/ADE", displayName: "ADE", gitOriginUrl: "git@github.com:acme-labs/acme-shop.git" };
-    const isCloud = (id: unknown) => typeof id === "string" && id.startsWith("mock-cloud");
+    const isCloud = (id: unknown) => !CLAUDE && typeof id === "string" && id.startsWith("mock-cloud");
     const baseTargets = remote.listTargets;
     remote.listTargets = async () => [
       ...OTHERS.map(target),

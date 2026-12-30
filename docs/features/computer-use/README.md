@@ -94,6 +94,14 @@ and stores a validated risk score per step.
   `drag`/`touchPath`/`swipe`, `scroll`, `wait`, `settle`, `clear`, returning
   `{ ok, outcome, completedCount, failedStep, observation }`. Compact `--diff`
   strips unchanged trees (98–99% smaller); `--full` opts out.
+  With `daex screen batch --window <id>` and `daex screen wait --window <id>`,
+  a text wait checks the selected window's accessibility observation. A title
+  wait checks the selected window itself. Mac text checks include attached
+  sheets and app-modal panels from the same process. Target a separate system
+  panel by its own window ID. On Linux, move the window fully on screen and
+  separate overlapping windows of the same app if a match is ambiguous.
+  A missing window, empty tree or reported partial read cannot confirm `--gone`.
+  This checks text exposed to accessibility. Verify saved data separately.
 - **Event-driven `settle` & fast mobile capture:** `built_in_browser.settle` and
   `app_control.settle` (also usable as `{"action":"settle"}` in `batch`) wait on
   DOM mutations, paint frames, and pending network; `apple snapshot --no-screenshot`,
@@ -374,6 +382,12 @@ Android emulator) from Work, Chats, a scout's Browser and Screen tabs, the web
 client or the phone, and an agent can hand one to them (`daex ui handoff <tool>
 --reason`, also `daex screen|apple|android handoff`).
 
+- **Offered only from someone.** An open tool has one row: its machine menu on
+  the left; on the right what the agent does and **Take over**, or the hold with
+  **Done** ("Return to agent" on the phone). With no agent on the device the
+  right side is empty (the person just uses it), and while the device is off or
+  boots there is nothing to take, so neither shows. `ToolHoldBar.tsx` and
+  `WorkToolPanelBar.tsx` (`deviceLive`), `WorkDeviceSourceBar` on the phone.
 - **One gate for every provider.** The brain keeps the holds
   (`apps/ade-cli/src/services/workTools/toolHolds.ts`, contract in
   `shared/types/toolHolds.ts`). `adeRpcServer.ts` refuses an agent's acting

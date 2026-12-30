@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { PassThrough } from "node:stream";
+import { PassThrough, Writable } from "node:stream";
 import { SHARE_ENV, Worker } from "node:worker_threads";
 import { windowsTaskkillCommand } from "./processExecution";
 
@@ -18,6 +18,8 @@ import { windowsTaskkillCommand } from "./processExecution";
  * Moving the `spawn` call to a worker takes `CreateProcess` off the event loop.
  * Measured on that PC, 60 `git status` calls at concurrency 6: the main loop's
  * longest block fell from 428-509 ms to 18-20 ms, and wall time did not grow.
+ * Linux callers opt in explicitly (the Git runner only) because `uv_spawn`
+ * forks on the calling thread there; macOS and non-opt-in callers stay direct.
  *
  * {@link spawnOffThread} returns a ChildProcess-shaped proxy so callers keep
  * their stream, timeout and cancel logic unchanged. It covers what capture-style
@@ -26,8 +28,8 @@ import { windowsTaskkillCommand } from "./processExecution";
  * and the `spawn` / `error` / `close` events.
  * {@link terminateOffThreadChildTree} replaces `terminateProcessTree` for it.
  *
- * The worker is one per process, created on first use and unref'd so it never
- * keeps a process alive. If it dies, every child it was running reports a spawn
+ * One worker per process, created on first use. Linux cancellations keep it
+ * referenced until exit is confirmed. If it dies, each child reports a spawn
  * error, which is what callers already handle; nothing is retried, because a
  * command that may have half-run (a commit) must not run twice.
  */
@@ -42,12 +44,13 @@ type SpawnRequest = {
   envPatch?: Record<string, string | undefined>;
   windowsVerbatimArguments?: boolean;
   detached?: boolean;
+  killFlags?: Int32Array;
   /** Text to write as the child starts, and whether stdin closes after it. */
   stdin: { text: string; end: boolean };
 };
 
 type WorkerMessage =
-  | { type: "spawned"; id: number; pid: number | null }
+  | { type: "spawned"; id: number; pid: number }
   | { type: "stdout" | "stderr"; id: number; chunk: Uint8Array }
   | { type: "error"; id: number; code: string | null; message: string }
   | { type: "exit"; id: number; code: number | null; signal: NodeJS.Signals | null }
@@ -85,10 +88,7 @@ export type OffThreadSpawnOptions = {
 
 class OffThreadStream extends PassThrough {}
 
-class OffThreadStdin extends EventEmitter {
-  private ended = false;
-  private isDestroyed = false;
-
+class OffThreadStdin extends Writable {
   constructor(
     private readonly send: (text: string, end: boolean) => void,
     private readonly isFinished: () => boolean,
@@ -96,34 +96,38 @@ class OffThreadStdin extends EventEmitter {
     super();
   }
 
-  get destroyed(): boolean {
-    return this.isDestroyed;
-  }
-
-  get writable(): boolean {
-    return !this.ended && !this.isDestroyed && !this.isFinished();
-  }
-
-  get writableEnded(): boolean {
-    return this.ended;
-  }
-
-  write(text: string): boolean {
+  override write(chunk: Buffer | string, callback?: (error: Error | null | undefined) => void): boolean;
+  override write(
+    chunk: Buffer | string,
+    encoding: BufferEncoding,
+    callback?: (error: Error | null | undefined) => void,
+  ): boolean;
+  override write(
+    chunk: Buffer | string,
+    encodingOrCallback?: BufferEncoding | ((error: Error | null | undefined) => void),
+    callback?: (error: Error | null | undefined) => void,
+  ): boolean {
+    // Preserve the old silent rejection instead of Node's async
+    // ERR_STREAM_WRITE_AFTER_END error for callers without an error listener.
     if (!this.writable) return false;
-    this.send(text, false);
-    return true;
+    if (typeof encodingOrCallback === "function") return super.write(chunk, encodingOrCallback);
+    return encodingOrCallback === undefined
+      ? super.write(chunk)
+      : super.write(chunk, encodingOrCallback, callback);
   }
 
-  end(text?: string): void {
-    if (this.ended || this.isDestroyed) return;
-    this.ended = true;
-    this.send(text ?? "", true);
+  override _write(
+    chunk: Buffer | string,
+    _encoding: BufferEncoding,
+    callback: (error?: Error | null) => void,
+  ): void {
+    if (!this.isFinished()) this.send(typeof chunk === "string" ? chunk : chunk.toString("utf8"), false);
+    callback();
   }
 
-  destroy(): this {
-    this.isDestroyed = true;
-    this.ended = true;
-    return this;
+  override _final(callback: (error?: Error | null) => void): void {
+    if (!this.isFinished()) this.send("", true);
+    callback();
   }
 }
 
@@ -138,6 +142,12 @@ export class OffThreadChild extends EventEmitter {
   private exited = false;
   /** Set once the worker has reported the process closed (or never started). */
   private finished = false;
+  /** Mirrors ChildProcess.killed: a kill signal was accepted. */
+  private killedFlag = false;
+
+  get killed(): boolean {
+    return this.killedFlag;
+  }
 
   constructor(
     private readonly killHandler: (signal: NodeJS.Signals, tree: boolean) => boolean,
@@ -150,14 +160,16 @@ export class OffThreadChild extends EventEmitter {
 
   kill(signal: NodeJS.Signals = "SIGTERM"): boolean {
     if (this.exited || this.finished) return false;
-    return this.killHandler(signal, false);
+    const killed = this.killHandler(signal, false);
+    if (killed) this.killedFlag = true;
+    return killed;
   }
 
   /** @internal */
   handle(message: WorkerMessage): void {
     switch (message.type) {
       case "spawned":
-        this.pid = message.pid ?? undefined;
+        this.pid = message.pid;
         this.emit("spawn");
         return;
       case "stdout":
@@ -175,6 +187,7 @@ export class OffThreadChild extends EventEmitter {
         this.finished = true;
         if (!this.stdout.destroyed && !this.stdout.writableEnded) this.stdout.end();
         if (!this.stderr.destroyed && !this.stderr.writableEnded) this.stderr.end();
+        this.stdin.destroy();
         const error = new Error(message.message) as NodeJS.ErrnoException;
         if (message.code) error.code = message.code;
         this.emit("error", error);
@@ -185,6 +198,7 @@ export class OffThreadChild extends EventEmitter {
         this.exited = true;
         this.exitCode = message.code;
         this.signalCode = message.signal;
+        this.stdin.destroy();
         this.emit("exit", message.code, message.signal);
         return;
       case "close":
@@ -193,6 +207,7 @@ export class OffThreadChild extends EventEmitter {
         if (this.signalCode === null) this.signalCode = message.signal;
         if (!this.stdout.destroyed && !this.stdout.writableEnded) this.stdout.end();
         if (!this.stderr.destroyed && !this.stderr.writableEnded) this.stderr.end();
+        this.stdin.destroy();
         if (!this.exited) {
           this.exited = true;
           this.emit("exit", message.code, message.signal);
@@ -205,7 +220,9 @@ export class OffThreadChild extends EventEmitter {
   /** @internal Tree kill, run in the worker against the live child. */
   killTree(signal: NodeJS.Signals): boolean {
     if (this.exited || this.finished) return false;
-    return this.killHandler(signal, true);
+    const killed = this.killHandler(signal, true);
+    if (killed) this.killedFlag = true;
+    return killed;
   }
 }
 
@@ -226,8 +243,8 @@ const WORKER_SOURCE = String.raw`
   const { parentPort, workerData } = require("node:worker_threads");
   const children = new Map();
   const toBytes = (data) => typeof data === "string" ? Buffer.from(data, "utf8") : data;
-  const post = (message) => {
-    try { parentPort.postMessage(message); } catch {}
+  const post = (message, transfer) => {
+    try { parentPort.postMessage(message, transfer); } catch {}
   };
   // Text after stdin has closed is dropped, as a closed pipe would drop it.
   const writeStdin = (child, text, end) => {
@@ -244,7 +261,11 @@ const WORKER_SOURCE = String.raw`
     // here; this is the worker's thread, not the caller's event loop.
     if (tree && process.platform === "win32" && typeof child.pid === "number") {
       try {
-        spawnSync(workerData.taskkill, ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
+        spawnSync(workerData.taskkill, ["/PID", String(child.pid), "/T", "/F"], {
+          windowsHide: true,
+          stdio: "ignore",
+          timeout: 15_000,
+        });
       } catch {}
     } else if (tree && isDetached && process.platform !== "win32" && typeof child.pid === "number" && child.pid >= 2) {
       try {
@@ -253,6 +274,14 @@ const WORKER_SOURCE = String.raw`
       } catch {}
     }
     try { child.kill(signal); } catch {}
+  };
+  // A kill posted during spawn cannot run until this handler returns.
+  // Check the shared request before sending any input (including EOF).
+  const killIfCancelled = (entry) => {
+    const flags = entry.killFlags ? Atomics.load(entry.killFlags, 0) : 0;
+    if (!flags) return false;
+    if (typeof entry.child.pid === "number") killChildTree(entry, "SIGKILL", (flags & 2) !== 0);
+    return true;
   };
   const cleanupAllChildren = () => {
     for (const entry of children.values()) {
@@ -265,6 +294,14 @@ const WORKER_SOURCE = String.raw`
   parentPort.on("message", (message) => {
     if (message.type === "spawn") {
       const detached = Boolean(message.detached && process.platform !== "win32");
+      // Do not strand a cancelled checkout behind another blocking fork.
+      if (process.platform === "linux") {
+        for (const entry of children.values()) killIfCancelled(entry);
+      }
+      if (message.killFlags && Atomics.load(message.killFlags, 0)) {
+        post({ type: "close", id: message.id, code: null, signal: "SIGKILL" });
+        return;
+      }
       let child;
       try {
         child = spawn(message.command, message.args, {
@@ -279,10 +316,12 @@ const WORKER_SOURCE = String.raw`
         post({ type: "error", id: message.id, code: error && error.code ? String(error.code) : null, message: String(error && error.message || error) });
         return;
       }
-      children.set(message.id, { child, detached });
-      post({ type: "spawned", id: message.id, pid: typeof child.pid === "number" ? child.pid : null });
+      const entry = { child, detached, killFlags: message.killFlags };
+      children.set(message.id, entry);
+      if (typeof child.pid === "number") {
+        post({ type: "spawned", id: message.id, pid: child.pid });
+      }
       child.stdin.on("error", () => {});
-      writeStdin(child, message.stdin.text, message.stdin.end);
       // Output is sent in batches, a few ms apart (or every 64 KB): Windows
       // console tools write in tiny pieces (tasklist: ~7,000 writes for
       // 18 KB), and one message per piece cost the caller's loop ~55 ms a run.
@@ -297,7 +336,10 @@ const WORKER_SOURCE = String.raw`
           const chunks = pending[stream];
           if (chunks.length === 0) continue;
           pending[stream] = [];
-          post({ type: stream, id: message.id, chunk: new Uint8Array(chunks.length === 1 ? chunks[0] : Buffer.concat(chunks)) });
+          // Copy into a fresh Uint8Array this worker owns before transferring
+          // its buffer: stream chunks can be views into a shared slab.
+          const chunk = new Uint8Array(chunks.length === 1 ? chunks[0] : Buffer.concat(chunks));
+          post({ type: stream, id: message.id, chunk }, [chunk.buffer]);
         }
       };
       const queue = (stream) => (data) => {
@@ -327,12 +369,13 @@ const WORKER_SOURCE = String.raw`
         flush();
         post({ type: "close", id: message.id, code, signal });
       });
+      if (!killIfCancelled(entry)) writeStdin(child, message.stdin.text, message.stdin.end);
       return;
     }
     const entry = children.get(message.id);
     if (!entry) return;
     if (message.type === "stdin") {
-      writeStdin(entry.child, message.text, message.end);
+      if (!killIfCancelled(entry)) writeStdin(entry.child, message.text, message.end);
       return;
     }
     if (message.type === "kill") {
@@ -351,6 +394,7 @@ class OffThreadSpawner {
   private idleShutdown: NodeJS.Timeout | null = null;
   private nextId = 1;
   private readonly children = new Map<number, OffThreadChild>();
+  private readonly pendingKills = new Set<number>();
 
   spawn(command: string, args: readonly string[], options: OffThreadSpawnOptions): OffThreadChild {
     this.cancelIdleShutdown();
@@ -360,6 +404,10 @@ class OffThreadSpawner {
     // working exactly as it does for a real ChildProcess.
     let pendingStdin = "";
     let pendingEnd = !options.keepStdinOpen;
+    // SIGKILL requests are visible even while the worker is in spawn.
+    // Bit 1 kills the child, bit 2 its group. Never downgrade a group kill.
+    const killFlags = options.detached && process.platform === "linux"
+      ? new Int32Array(new SharedArrayBuffer(4)) : undefined;
     let requested = false;
     let cancelledSignal: NodeJS.Signals | null = null;
     const child = new OffThreadChild(
@@ -367,6 +415,12 @@ class OffThreadSpawner {
         if (!requested) {
           cancelledSignal = signal;
           return true;
+        }
+        if (killFlags && signal === "SIGKILL") {
+          Atomics.or(killFlags, 0, tree ? 2 : 1);
+          // Git clears its last timeout while waiting for confirmation.
+          this.pendingKills.add(id);
+          this.worker?.ref();
         }
         return this.post({ type: "kill", id, signal, tree });
       },
@@ -388,6 +442,7 @@ class OffThreadSpawner {
       if (cancelledSignal !== null) {
         this.children.delete(id);
         child.handle({ type: "close", id, code: null, signal: cancelledSignal });
+        if (this.worker) this.scheduleIdleShutdown(this.worker);
         return;
       }
       const sent = this.post({
@@ -400,6 +455,7 @@ class OffThreadSpawner {
         envPatch: options.envPatch,
         windowsVerbatimArguments: options.windowsVerbatimArguments,
         detached: options.detached,
+        killFlags,
         stdin: { text: pendingStdin, end: pendingEnd },
       });
       if (!sent) this.fail(id, "The off-thread spawner is unavailable.");
@@ -437,6 +493,9 @@ class OffThreadSpawner {
     worker.on("message", (message: WorkerMessage) => {
       const child = this.children.get(message.id);
       if (!child) return;
+      if (message.type === "exit" || message.type === "error" || message.type === "close") {
+        if (this.pendingKills.delete(message.id) && !this.pendingKills.size) worker.unref();
+      }
       if (message.type === "error" || message.type === "close") this.children.delete(message.id);
       child.handle(message);
       if (message.type === "error" || message.type === "close") this.scheduleIdleShutdown(worker);
@@ -444,6 +503,7 @@ class OffThreadSpawner {
     const onGone = (reason: string) => {
       if (this.worker !== worker) return;
       this.worker = null;
+      this.pendingKills.clear();
       for (const id of [...this.children.keys()]) this.fail(id, reason);
     };
     worker.on("error", (error) => onGone(`The off-thread spawner failed: ${error.message}`));
@@ -483,9 +543,18 @@ class OffThreadSpawner {
 
 let spawner: OffThreadSpawner | null = null;
 
-/** Whether this process moves capture-style spawns off its event loop. */
-export function offThreadSpawnEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
-  return process.platform === "win32" && env.ADE_DISABLE_OFF_THREAD_SPAWN !== "1";
+/**
+ * Whether this process moves capture-style spawns off its event loop.
+ * Windows enables it by default; Linux callers must opt in explicitly so
+ * unrelated services keep their existing routing on Linux and macOS.
+ */
+export function offThreadSpawnEnabled(
+  env: NodeJS.ProcessEnv = process.env,
+  options?: { linux?: boolean },
+): boolean {
+  if (env.ADE_DISABLE_OFF_THREAD_SPAWN === "1") return false;
+  if (process.platform === "win32") return true;
+  return process.platform === "linux" && options?.linux === true;
 }
 
 export function spawnOffThread(
@@ -549,10 +618,15 @@ export function execFileOffThread(
     let failure: Error | null = null;
     let timedOut = false;
     let settled = false;
+    let giveUp: NodeJS.Timeout | null = null;
     const finish = (exitCode: number | null, error: Error | null) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (giveUp) {
+        clearTimeout(giveUp);
+        giveUp = null;
+      }
       signal?.removeEventListener("abort", onAbort);
       const out = Buffer.concat(stdout);
       resolve({
@@ -568,8 +642,10 @@ export function execFileOffThread(
       child.killTree("SIGTERM");
       // `close` waits for every holder of the output pipes, so a child that
       // ignores the kill or left a grandchild behind would hold this open.
-      const giveUp = setTimeout(() => finish(null, failure), KILLED_CHILD_CLOSE_GRACE_MS);
-      giveUp.unref?.();
+      if (!giveUp) {
+        giveUp = setTimeout(() => finish(null, failure), KILLED_CHILD_CLOSE_GRACE_MS);
+        giveUp.unref?.();
+      }
     };
     const onAbort = () => kill(new Error(`${command} was cancelled`));
     const timer = setTimeout(() => {

@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { providerKeyErrorName } from "../../../../desktop/src/shared/types/apiCredentials";
 
 import { createPasswordService, getSharedPasswordService, passwordsCloudSwitch, type PasswordService, type PasswordsRelay } from "../passwords/passwordService";
 import { isAdeCloudComputer } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
@@ -34,7 +35,11 @@ import {
 import type { AccountVaultItemKind } from "../push/accountRelayRows";
 import { createPushRegistrationStore } from "../push/pushRegistrationStore";
 import { createPushRelayClient } from "../push/pushRelayClient";
-import { purgeAccountApiKeys } from "../../../../desktop/src/main/services/ai/apiKeyStore";
+import { hydrateApiKeysFromVault, purgeAccountApiKeys } from "../../../../desktop/src/main/services/ai/apiKeyStore";
+import {
+  purgeOpenCodeApiConnections,
+  syncOpenCodeApiConnections,
+} from "../../../../desktop/src/main/services/opencode/openCodeApiConnections";
 import { clearRemovedAccountData } from "./removedAccountCleanup";
 
 const HEADLESS_ACCOUNT_VAULT_UNAVAILABLE_MESSAGE =
@@ -97,7 +102,11 @@ export function createHeadlessAccountVaultBridge(
           value: null,
           updatedAt: item.updatedAt,
           refreshOwner: item.refreshOwner,
+          readable: item.readable,
+          ...(item.withheld ? { withheld: true as const } : {}),
+          ...(item.where ? { where: item.where } : {}),
           ...(item.deleted === true ? { deleted: true } : {}),
+          ...(item.keyRevision ? { keyRevision: item.keyRevision } : {}),
           revision: item.revision,
         })),
       };
@@ -130,7 +139,7 @@ export function createHeadlessAccountVaultBridge(
       if (!store) return unavailable();
       return { ok: true, value: store.pendingKeys(scope, kind as AccountVaultItemKind) };
     },
-    async setWhere(items, change) {
+    async setWhere(items, change, options) {
       const store = getStore();
       if (!store) return unavailable();
       const mapped = items.map((item) => ({
@@ -138,7 +147,7 @@ export function createHeadlessAccountVaultBridge(
         kind: item.kind as AccountVaultItemKind,
         key: item.key,
       }));
-      return { ok: true, value: await store.setWhere(mapped, change) };
+      return { ok: true, value: await store.setWhere(mapped, change, options) };
     },
   };
 }
@@ -251,6 +260,7 @@ export function createAccountRuntimeLifecycle(options: AccountRuntimeLifecycleOp
     void passwordService?.purge().catch((error: unknown) => {
       options.logger.warn("passwords.purge_failed", { error: error instanceof Error ? error.name : "unknown" });
     });
+    purgeOpenCodeApiConnections(options.logger);
     purgeAccountOwnedCredentials();
   };
 
@@ -356,6 +366,12 @@ export function createAccountRuntimeLifecycle(options: AccountRuntimeLifecycleOp
           });
         }
       }
+      try {
+        await hydrateApiKeysFromVault();
+      } catch (error) {
+        options.logger.warn("account.vault_hydrate_failed", { source: "provider_api_keys",
+          reason: "store_error", name: providerKeyErrorName(error) });
+      }
     })().finally(() => {
       hydrationInFlight = null;
     });
@@ -367,6 +383,11 @@ export function createAccountRuntimeLifecycle(options: AccountRuntimeLifecycleOp
    */
   const onVaultReady = (): void => {
     pullAccountSecrets();
+    void syncOpenCodeApiConnections({ pullVault: false, logger: options.logger }).catch((error: unknown) => {
+      options.logger.warn("opencode.api_connections_sync_failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
     startAccountMigration();
   };
 

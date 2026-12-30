@@ -176,7 +176,7 @@ extension MachineConnection: TerminalStreamTransport {
 
   /// A message for a running agent CLI on this machine (`chat.typeIntoCli`).
   /// Never queued: a command for another machine must not replay later.
-  func typeIntoCli(sessionId: String, text: String, clientMessageId: String) async throws -> WorkCliTypeOutcome {
+  func typeIntoCli(sessionId: String, text: String, attachments: [AgentChatFileRef] = [], clientMessageId: String) async throws -> WorkCliTypeOutcome {
     guard supportsAction("chat.typeIntoCli") else {
       throw NSError(domain: "ADE", code: 15, userInfo: [
         NSLocalizedDescriptionKey: "Update \(Brand.name) on that computer to send messages to its CLI sessions.",
@@ -185,7 +185,7 @@ extension MachineConnection: TerminalStreamTransport {
     let scope = try terminalScopeOrThrow(sessionId)
     let raw = try await sendCommand(
       action: "chat.typeIntoCli",
-      args: workCliTypeArgs(sessionId: sessionId, text: text, clientMessageId: clientMessageId),
+      args: workCliTypeArgs(sessionId: sessionId, text: text, attachments: attachments, clientMessageId: clientMessageId),
       projectId: scope.projectId,
       projectRootPath: scope.rootPath.isEmpty ? nil : scope.rootPath
     )
@@ -235,23 +235,10 @@ extension MachineConnection: TerminalStreamTransport {
   // MARK: Terminal frames
 
   func handleTerminalData(_ payload: Any) {
-    guard let dict = payload as? [String: Any],
-          let sessionId = dict["sessionId"] as? String,
-          let chunk = dict["data"] as? String,
-          terminalStream.subscribed.contains(sessionId) else { return }
-    let endOffset = (dict["offset"] as? NSNumber)?.intValue
-    guard let deliverable = terminalStream.orderedChunk(
-      sessionId: sessionId,
-      chunk: chunk,
-      endOffset: endOffset
-    ), !deliverable.isEmpty else { return }
-    terminalStream.handlers[sessionId]?(.chunk(text: deliverable, endOffset: endOffset))
+    if let dict = payload as? [String: Any] { terminalStream.handleData(dict) }
   }
 
   func handleTerminalExit(_ payload: Any) {
-    guard let dict = payload as? [String: Any],
-          let sessionId = dict["sessionId"] as? String,
-          terminalStream.subscribed.contains(sessionId) else { return }
-    terminalStream.handlers[sessionId]?(.exit(code: (dict["exitCode"] as? NSNumber)?.intValue))
+    if let dict = payload as? [String: Any] { terminalStream.handleExit(dict) }
   }
 }

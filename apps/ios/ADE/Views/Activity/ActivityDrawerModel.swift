@@ -138,7 +138,7 @@ public final class ActivityDrawerModel: ObservableObject {
     /// the same instant this drawer showed only week-old idle rows.
     ///
     /// Scope: the rows of every computer the live snapshot speaks for (the
-    /// focused one and `otherMachines`) are replaced, so Activity counts what
+    /// workspace owner and `otherMachines`) are replaced, so Activity counts what
     /// the Hub and Work list. A computer the phone does not hold at all keeps
     /// its relay rows, so the feed stays account-wide.
     public func rebuild(

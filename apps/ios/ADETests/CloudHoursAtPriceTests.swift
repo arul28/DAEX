@@ -44,4 +44,57 @@ final class CloudHoursAtPriceTests: XCTestCase {
       XCTAssertEqual(item.shown, item.expected, item.name)
     }
   }
+
+  func testFreeModelAllowanceAndPlanFieldsPreserveRunnableCloudDefaults() throws {
+    let json = """
+      {
+        "modelIds": ["opencode/ade-free/deepseek-v4.1-flash-1214", "opencode/ade-free/glm-5.3-flash"],
+        "available": true, "throttle": "slowed", "throttleReason": "background",
+        "usage": { "leftPercent": 0, "resetsAt": 4102444800000 },
+        "noBarModelIds": ["opencode/ade-free/glm-5.3-flash"],
+        "upgradeModelIds": ["opencode/ade-free/particle-1"]
+      }
+      """
+    let free = try JSONDecoder().decode(CloudFreeModelsState.self, from: Data(json.utf8))
+    let glm = "opencode/ade-free/glm-5.3-flash"
+    let zen = workFreeModelFallbackDefaultId
+    XCTAssertEqual(free.throttleReason, "background")
+    XCTAssertEqual(free.noBarModelIds, [glm])
+    XCTAssertEqual(free.upgradeModelIds, ["opencode/ade-free/particle-1"])
+    XCTAssertFalse(free.offers("opencode/ade-free/particle-1"))
+    XCTAssertEqual(free.listed(onVersion: "1.2.154-beta.13", current: nil).upgradeModelIds, [])
+    XCTAssertEqual(workCloudFreeDefaultModelId(freeModels: free, listedModelIds: free.modelIds + [zen]), glm)
+    XCTAssertEqual(workCloudFreeDefaultModelId(freeModels: free, listedModelIds: ["opencode/ade-free/deepseek-v4.1-flash-1214", zen]), zen)
+
+    let legacy = #"{"available":true,"usage":{"leftPercent":0,"resetsAt":4102444800000}}"#
+    let old = try JSONDecoder().decode(CloudFreeModelsState.self, from: Data(legacy.utf8))
+    XCTAssertNil(old.throttleReason)
+    XCTAssertNil(old.upgradeModelIds)
+    XCTAssertNil(old.noBarModelIds)
+    XCTAssertEqual(workCloudFreeDefaultModelId(freeModels: old, listedModelIds: [glm, zen]), zen)
+  }
+
+  /// Consent: no message goes to the ad partner before a yes, a no is never asked over or sent
+  /// elsewhere, and nothing goes without Apple's tracking answer.
+  func testFreeModelSendWaitsForAdsAndTracking() {
+    let granted = CloudSponsoredState.granted, declined = CloudSponsoredState.declined
+    let authorized = CloudSponsoredTracking.authorized, unasked = CloudSponsoredTracking.notDetermined
+    let cases: [(name: String, consent: String?, tracking: String, turningOn: Bool, expected: WorkFreeModelsSendStep)] = [
+      ("starts on or agreed, tracking allowed", granted, authorized, false, .send),
+      ("starts on or agreed, Apple never asked", granted, unasked, false, .askTracking),
+      ("starts on or agreed, tracking refused", granted, "denied", false, .sheet),
+      ("never answered where a yes is needed", nil, authorized, false, .sheet),
+      ("said no", declined, authorized, false, .adsOff),
+      ("said no, tracking off", declined, "denied", false, .adsOff),
+      ("Turn ads on after a no asks again", declined, authorized, true, .sheet),
+    ]
+    for item in cases {
+      let free = CloudFreeModelsState(modelIds: ["opencode/ade-free/glm-5.3-flash"], available: true, consent: item.consent)
+      XCTAssertEqual(workFreeModelsSendStep(free, tracking: item.tracking, turningOn: item.turningOn), item.expected, item.name)
+    }
+    XCTAssertEqual(workAdeFreeHeldRefusal(message: "Turn on DAEX Free Models first.", detail: "free_models_consent"), .consent)
+    XCTAssertNil(workAdeFreeHeldRefusal(
+      message: "DAEX Free Models need tracking allowed for DAEX on the iPhone watching this chat.", detail: "free_models_consent"
+    ))
+  }
 }

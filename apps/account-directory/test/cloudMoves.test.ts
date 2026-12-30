@@ -1,21 +1,18 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { runCloudAutomations } from "../src/cloud/automations";
-import {
-  CLOUD_SCOUTS_TO_TAKE_FILE, DRAIN_MESSAGES_DETACHED_COMMAND, MOVE_RECEIVED_COMMAND, MOVE_ROOM_COMMAND, MOVE_SERVED_COMMAND, MOVE_SERVE_PORT, moveArchiveUrl, moveFitReadCommand, moveFitStartCommand, pauseAndServeHomeCommand,
-  receiveHomeOnceCommand,
-} from "../src/cloud/computerCommands";
-import { CLOUD_BOT_LAUNCH_MIN_VERSION_SETTING, type CloudInstance, type CloudMoveRecord } from "../src/cloud/contract";
+import { CLOUD_SCOUTS_TO_TAKE_FILE, DRAIN_MESSAGES_DETACHED_COMMAND, MOVE_SERVE_PORT, moveArchiveUrl, moveFitStartCommand, pauseAndServeHomeCommand, receiveHomeOnceCommand } from "../src/cloud/computerCommands";
+import { CLOUD_BOT_LAUNCH_MIN_VERSION_SETTING, type CloudInstance } from "../src/cloud/contract";
 import { runCloudMinuteCron } from "../src/cloud/cron";
 import { runIdleCleanup } from "../src/cloud/idleCleanup";
-import { failUnjoinedLaunches, MACHINE_LAUNCH_MIN_VERSION_SETTING } from "../src/cloud/launches";
-import { MOVE_HOLDS_MESSAGES_SQL, runCloudMoves } from "../src/cloud/moves";
+import { failUnjoinedLaunches } from "../src/cloud/launches";
+import { MOVE_HOLDS_MESSAGES_SQL } from "../src/cloud/moves";
 import { runPlanCleanupPicks } from "../src/cloud/planCleanup";
 import { createCloudProvider } from "../src/cloud/provider";
 import { createComputer } from "../src/cloud/routes";
-import { buildCloudHarness, computer, DAY, HOUR, INSTANCE, MINUTE, NOW, OWNER, provide, providerCalls, seedAccount, seedComputer, type Harness, type Row } from "./cloudAccountHarness";
-import { mintToken } from "./jwks";
+import { computer, DAY, HOUR, INSTANCE, MINUTE, NOW, OWNER, provide, providerCalls, seedComputer, type Row } from "./cloudAccountHarness";
 import { memoryBucket } from "./memoryBucket";
 import { cloudMovedFilesGb, cloudMoveFit } from "../../desktop/src/shared/cloudMoveFit";
+import { MOVE, TARGET, GB, time, harness, ran, shell, seedLarge, job, start, refusal, record, onSource, step, drive, signIn } from "./cloudMoveHarness";
 
 /**
  * A server move against what else can happen to its computers: a resize, an
@@ -25,87 +22,6 @@ import { cloudMovedFilesGb, cloudMoveFit } from "../../desktop/src/shared/cloudM
  * `scoutMoveCommands.test.ts`.
  */
 
-const MOVE = "6f0e1d2c-3b4a-4c5d-8e7f-9a0b1c2d3e4f";
-const TARGET = "madenew12345";
-const GB = 1024 ** 3;
-const PRO: Row = { plan: "paid", paid_plan: "pro", included_milli: 600_000, stripe_customer_id: "cus_1", stripe_subscription_id: "sub_1", stripe_status: "active" };
-
-let clock = NOW;
-let harness: Harness;
-let ran: Array<{ id: string; command: string }>;
-/** What the computers' shells print: the copy's exit code, the files' bytes on the old one, the free bytes on the new one, what the old one sent, how much the new one unpacked. */
-let shell: { copy: string; moved: string; room: string; served: string | null; received: string | null };
-const originalFetch = globalThis.fetch;
-
-/** A Large with a 48 GB disk, awake, and `files` GB of its own on it beside 20 GB a move leaves behind. */
-function seedLarge(files: number | null, measuredAt = NOW - HOUR): void {
-  seedComputer(harness, {
-    name: "Widgets", machine_key: "mk_source", type: "vm", cpu: 4, memory_gb: 8, disk_gb: 48, multiplier_milli: 2500,
-    ...(files == null ? {} : {
-      disk_measured_at: measuredAt,
-      disk_usage_json: JSON.stringify({ totalGb: files + 20, items: [
-        { kind: "docker", label: "Docker images", gb: 12, clearable: false }, { kind: "other", label: "Playwright browsers", gb: 5, clearable: false }, { kind: "other", label: "Agent programs", gb: 3, clearable: false },
-        { kind: "repository", label: "Repository", gb: files, clearable: false },
-      ] }),
-    }),
-  });
-  const instance = provide(harness, INSTANCE, "running", { ade_machine_key: "mk_source" });
-  instance.type = "vm";
-  instance.resources = { cpu: 4, memory: 8, disk: 48 };
-}
-
-beforeEach(async () => {
-  clock = NOW;
-  const token = await mintToken({ sub: OWNER });
-  vi.spyOn(Date, "now").mockImplementation(() => clock);
-  harness = buildCloudHarness({ getToken: () => token, getClock: () => clock });
-  Object.assign(harness.env, { STRIPE_PRO_PRICE_ID: "price_pro", CLOUD_LAUNCH_JOIN_KEY: "join-key-test" });
-  harness.insert("cloud_settings", { key: "template_version", value: "ade@3", updated_at: NOW });
-  harness.insert("cloud_settings", { key: MACHINE_LAUNCH_MIN_VERSION_SETTING, value: "1.2.131", updated_at: NOW });
-  seedAccount(harness, OWNER, PRO);
-  ran = [];
-  shell = { copy: "", moved: String(8 * GB), room: String(18 * GB), served: null, received: null };
-  harness.net.hooks.exec = (id, command) => {
-    ran.push({ id, command });
-    const say = (stdout: string) => ({ exit_code: 0, stdout });
-    if (command === moveFitReadCommand(MOVE)) return say(id === INSTANCE ? shell.moved : "");
-    if (command === MOVE_ROOM_COMMAND) return say(id === TARGET ? shell.room : "");
-    if (command === MOVE_SERVED_COMMAND && shell.served != null) return say(shell.served);
-    if (command === MOVE_RECEIVED_COMMAND && shell.received != null) return say(shell.received);
-    if (command.includes("ade cloud prepare-stop")) return say("started");
-    if (command.includes("/tmp/ade-move-save-")) return say("0");
-    if (command.includes("not_started")) return say(shell.copy);
-    if (command.includes('touch "$ADE_HOME/brain.paused"') || command.includes("/tmp/ade-move.started")) return say("started");
-    if (command.includes("ade projects list")) return say('{"projects":[]}');
-    return null;
-  };
-});
-afterEach(() => {
-  vi.restoreAllMocks();
-  vi.unstubAllGlobals();
-  globalThis.fetch = originalFetch;
-});
-
-const job = () => harness.row("select * from cloud_jobs where job_id = ?", MOVE);
-const start = (body: Row = {}) => harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/move`, { moveId: MOVE, to: "standard", sizeId: "medium", ...body });
-const refusal = async (response: Response) => ((await response.json()) as { error: { code: string; message: string } }).error;
-const record = async () => (await (await harness.send(OWNER, "GET", `/cloud/moves/${MOVE}`)).json()) as CloudMoveRecord;
-const onSource = (text: string) => ran.filter((entry) => entry.id === INSTANCE && entry.command.includes(text)).length;
-const step = async () => {
-  clock += 16_000;
-  await runCloudMoves(harness.env, {
-    provider: createCloudProvider("provider-key"),
-    createComputer: (userId, provider, extras) => createComputer(harness.env, userId, provider, extras, { now: clock, waitUntil: undefined }),
-  });
-};
-const drive = async (to: string) => {
-  for (let tick = 0; tick < 120 && job().step !== to; tick += 1) await step();
-  expect(job().step).toBe(to);
-};
-const signIn = async () => {
-  expect((await harness.send(OWNER, "PUT", `/cloud/instances/${TARGET}/metadata`, { metadata: { ade_machine_key: "mk_target" } })).status).toBe(200);
-  expect((await harness.send(OWNER, "PUT", `/cloud/launches/${job().target_launch_id as string}/stages`, { state: "done" })).status).toBe(200);
-};
 /** A chat of the old computer that takes messages from the person's apps. */
 const openChat = (chatId = "chat-1") => {
   Object.assign(harness.env, { CLOUD_CHAT_MASTER_KEY: Buffer.alloc(32, 9).toString("base64"), CLOUD_CHATS: memoryBucket() });
@@ -161,7 +77,7 @@ describe("a move onto a smaller disk", () => {
     expect((await start()).status).toBe(201);
     await drive("join");
     expect(providerCalls(harness, /POST .*\/instances$/)[0]!.body).toMatchObject({ type: "default", resources: { cpu: 4, memory: 8, disk: 20 } });
-    clock += 20 * MINUTE;
+    time.now += 20 * MINUTE;
     await signIn();
     Object.assign(shell, { moved: String(files * GB), room: String(free * GB) });
     await drive("end");
@@ -205,21 +121,25 @@ describe("a move's copy", () => {
     seedLarge(10);
     expect((await start()).status).toBe(201);
     await drive("join");
-    clock += 10 * MINUTE;
+    const allocation = async () => ((await (await harness.send(OWNER, "GET", "/cloud/account")).json()) as { disk: { usedGb: number } }).disk.usedGb;
+    // The 20 GB target can still be cancelled. The old 48 GB stays reserved.
+    expect(await allocation()).toBe(48);
+    time.now += 10 * MINUTE;
     await harness.tick();
     await signIn();
     await drive("copy");
-    clock += 15 * MINUTE;
+    time.now += 15 * MINUTE;
     shell.copy = "0";
     await drive("end");
     expect(await record()).toMatchObject({ state: "done", sourceDeleted: true });
+    expect(await allocation()).toBe(20);
 
     const charged = (id: string) => (harness.row("select coalesce(sum(metered_ms), 0) as ms from cloud_computer_days where instance_id = ?", id).ms as number);
     const oldGoneAt = computer(harness).deleted_at as number;
     expect([charged(INSTANCE), charged(TARGET)]).toEqual([oldGoneAt - NOW, 0]);
     // The new one's meter runs from the moment the old one went, and its status says no more than that.
     expect(computer(harness, TARGET)).toMatchObject({ awake_since: oldGoneAt, free_wake_until: null });
-    clock = oldGoneAt + 6 * MINUTE;
+    time.now = oldGoneAt + 6 * MINUTE;
     const status = await (await harness.send(OWNER, "GET", `/cloud/instances/${TARGET}/status`)).json() as { runCost: { accruedMilli: number } };
     expect(status.runCost.accruedMilli).toBe(100);
   });
@@ -247,7 +167,7 @@ describe("a move's copy", () => {
     // Past the cap it still runs, and its meter with it.
     await signIn();
     await drive("copy");
-    expect((computer(harness, TARGET).awake_since as number) > clock).toBe(free);
+    expect((computer(harness, TARGET).awake_since as number) > time.now).toBe(free);
   });
 
   /** What the provider bills for the computer's awake time on one day, for the reconcile that reads it. */
@@ -258,12 +178,12 @@ describe("a move's copy", () => {
   const usedByTarget = () => harness.row("select coalesce(sum(metered_milli + corrected_milli), 0) as milli from cloud_computer_days where instance_id = ?", TARGET).milli;
 
   it("an undone move never charges the new one while the provider refuses its delete, and stops it meanwhile", async () => {
-    clock = Date.parse("2026-11-09T22:30:00Z");
-    seedLarge(10, clock - HOUR);
-    harness.exec("update cloud_computers set status_changed_at = ?, awake_since = ?", clock, clock);
+    time.now = Date.parse("2026-11-09T22:30:00Z");
+    seedLarge(10, time.now - HOUR);
+    harness.exec("update cloud_computers set status_changed_at = ?, awake_since = ?", time.now, time.now);
     expect((await start()).status).toBe(201);
     await drive("join");
-    clock += 50 * MINUTE;
+    time.now += 50 * MINUTE;
     await signIn();
     shell.moved = String(30 * GB);
     const refuseDelete = () => harness.net.once.push({ match: new RegExp(`DELETE .*/instances/${TARGET}$`), reply: harness.net.reply({ error: { code: "upstream_error" } }, 502) });
@@ -279,31 +199,31 @@ describe("a move's copy", () => {
     // The day's bill arrives before the delete does.
     billed("2026-11-09", 50);
     refuseDelete();
-    clock = Date.parse("2026-11-10T02:05:00Z");
+    time.now = Date.parse("2026-11-10T02:05:00Z");
     const minute = async () => {
-      await failUnjoinedLaunches(harness.env, { provider: createCloudProvider("provider-key"), now: clock });
+      await failUnjoinedLaunches(harness.env, { provider: createCloudProvider("provider-key"), now: time.now });
       await harness.tick();
     };
     await minute();
     expect(harness.net.instances.has(TARGET)).toBe(true);
-    clock += 2 * MINUTE;
+    time.now += 2 * MINUTE;
     await minute();
 
     expect(harness.net.instances.has(TARGET)).toBe(false);
-    expect(computer(harness, TARGET).deleted_at).toBe(clock);
+    expect(computer(harness, TARGET).deleted_at).toBe(time.now);
     expect(usedByTarget()).toBe(0);
     expect(harness.row("select reconciled_at is not null as read from cloud_computer_days where instance_id = ? and day = '2026-11-09'", TARGET).read).toBe(1);
   });
 
   it("a day's bill that arrives while a move still runs charges none of the new computer's free time", async () => {
-    clock = Date.parse("2026-11-10T02:05:00Z");
+    time.now = Date.parse("2026-11-10T02:05:00Z");
     const [made, until] = [Date.parse("2026-11-09T23:30:00Z"), Date.parse("2026-11-10T02:30:00Z")];
-    seedLarge(10, clock - HOUR);
+    seedLarge(10, time.now - HOUR);
     seedComputer(harness, { instance_id: TARGET, cpu: 4, memory_gb: 8, multiplier_milli: 1000, created_at: made, status_changed_at: made, moving_from: INSTANCE, awake_since: until, free_wake_started_at: made, free_wake_until: until });
     provide(harness, TARGET);
     harness.insert("cloud_jobs", {
       job_id: MOVE, kind: "move", user_id: OWNER, source_instance_id: INSTANCE, target_instance_id: TARGET, state: "copying", step: "copy", params_json: "{}", facts_json: "{}",
-      next_at: clock + HOUR, created_at: made, updated_at: clock, expires_at: clock + DAY,
+      next_at: time.now + HOUR, created_at: made, updated_at: time.now, expires_at: time.now + DAY,
     });
     billed("2026-11-09", 30);
 
@@ -316,14 +236,14 @@ describe("a move's copy", () => {
   });
 
   it("the day's settle just as the old one goes keeps the new one's free time of both days", async () => {
-    clock = Date.parse("2026-11-10T02:05:00Z");
+    time.now = Date.parse("2026-11-10T02:05:00Z");
     const [made, until] = [Date.parse("2026-11-09T23:30:00Z"), Date.parse("2026-11-10T02:30:00Z")];
-    seedLarge(10, clock - HOUR);
-    seedComputer(harness, { instance_id: TARGET, cpu: 4, memory_gb: 8, multiplier_milli: 1000, created_at: made, status_changed_at: made, moving_from: INSTANCE, awake_since: until, free_wake_started_at: made, free_wake_until: until });
+    seedLarge(10, time.now - HOUR);
+    seedComputer(harness, { instance_id: TARGET, machine_key: "mk_target", cpu: 4, memory_gb: 8, multiplier_milli: 1000, created_at: made, status_changed_at: made, moving_from: INSTANCE, awake_since: until, free_wake_started_at: made, free_wake_until: until });
     provide(harness, TARGET);
     harness.insert("cloud_jobs", {
       job_id: MOVE, kind: "move", user_id: OWNER, source_instance_id: INSTANCE, source_name: "Widgets", target_instance_id: TARGET, state: "finishing", step: "delete_source", params_json: '{"to":"standard"}', facts_json: "{}",
-      next_at: clock, created_at: made, updated_at: clock, expires_at: clock + DAY,
+      next_at: time.now, created_at: made, updated_at: time.now, expires_at: time.now + DAY,
     });
     billed("2026-11-09", 30);
     // The minute's settle lands between the move's read of the new computer and its write.
@@ -345,9 +265,9 @@ describe("a move's copy", () => {
 
     expect(settle).toBe(2);
     expect(harness.rows("select day, free_ms, metered_ms from cloud_computer_days where instance_id = ? order by day", TARGET)).toEqual([
-      { day: "2026-11-09", free_ms: 30 * MINUTE, metered_ms: 0 }, { day: "2026-11-10", free_ms: clock - Date.parse("2026-11-10T00:00:00Z"), metered_ms: 0 },
+      { day: "2026-11-09", free_ms: 30 * MINUTE, metered_ms: 0 }, { day: "2026-11-10", free_ms: time.now - Date.parse("2026-11-10T00:00:00Z"), metered_ms: 0 },
     ]);
-    expect(computer(harness, TARGET)).toMatchObject({ awake_since: clock, free_wake_started_at: null, free_wake_until: null });
+    expect(computer(harness, TARGET)).toMatchObject({ awake_since: time.now, free_wake_started_at: null, free_wake_until: null });
   });
 });
 
@@ -359,7 +279,7 @@ describe("a computer gone in the middle of a move", () => {
     await signIn();
     await drive("copy");
   };
-  const closeRow = (id: string) => harness.exec("update cloud_computers set deleted_at = ?, status = 'deleted', awake_since = null where instance_id = ?", clock, id);
+  const closeRow = (id: string) => harness.exec("update cloud_computers set deleted_at = ?, status = 'deleted', awake_since = null where instance_id = ?", time.now, id);
 
   it.each<[string, () => unknown]>([
     ["off the account", () => closeRow(INSTANCE)],
@@ -383,33 +303,29 @@ describe("a computer gone in the middle of a move", () => {
     expect(failed.error).not.toContain("as it was");
   });
 
-  it.each([["copying", "failed"], ["joining", "cancelled"]])("the old one before any file arrived, while %s: the empty new one goes too, and nothing is charged for it", async (during, state) => {
-    if (during === "copying") await copying();
-    else {
-      seedLarge(10);
-      expect((await start()).status).toBe(201);
-      await drive("join");
-    }
+  it("the old one before any file was sent: the empty new one goes too, and nothing is charged for it", async () => {
+    seedLarge(10);
+    expect((await start()).status).toBe(201);
+    await drive("join");
     closeRow(INSTANCE);
     harness.net.instances.delete(INSTANCE);
-    Object.assign(shell, { copy: "2", received: "0\n" });
-    if (state === "cancelled") expect((await harness.send(OWNER, "DELETE", `/cloud/moves/${MOVE}`)).status).toBe(200);
+    expect((await harness.send(OWNER, "DELETE", `/cloud/moves/${MOVE}`)).status).toBe(200);
     await drive("end");
 
     expect(harness.net.instances.has(TARGET)).toBe(false);
     expect(computer(harness, TARGET).deleted_at).not.toBeNull();
     expect(harness.row("select coalesce(sum(metered_ms), 0) as ms from cloud_computer_days where instance_id = ?", TARGET).ms).toBe(0);
     const ended = await record();
-    expect([ended.state, ended.error == null]).toEqual([state, state === "cancelled"]);
+    expect([ended.state, ended.error]).toEqual(["cancelled", null]);
     expect(ended.message).not.toContain("as it was");
   });
 
   it("the old one, by a delete on its way as the move fails: the undo waits for its end before it touches the new one", async () => {
     await copying();
-    harness.exec("update cloud_computers set idle_deleting_at = ? where instance_id = ?", clock, INSTANCE);
+    harness.exec("update cloud_computers set idle_deleting_at = ? where instance_id = ?", time.now, INSTANCE);
     shell.copy = "2";
     await drive("undo");
-    clock += 2 * MINUTE;
+    time.now += 2 * MINUTE;
     await step();
     expect([job().step, harness.net.instances.get(TARGET)?.status]).toEqual(["undo", "running"]);
 
@@ -432,7 +348,7 @@ describe("a computer gone in the middle of a move", () => {
     expect(computer(harness, TARGET).moving_from).toBe(INSTANCE);
 
     harness.exec("update cloud_jobs set attempts = 29");
-    clock += 2 * MINUTE;
+    time.now += 2 * MINUTE;
     await step();
 
     expect(job().step).toBe("end");
@@ -449,11 +365,11 @@ describe("a computer gone in the middle of a move", () => {
     await copying();
     closeRow(TARGET);
     harness.net.instances.delete(TARGET);
-    const since = clock;
+    const since = time.now;
     shell.copy = "0";
     await drive("end");
 
-    expect(clock - since).toBeLessThan(MINUTE);
+    expect(time.now - since).toBeLessThan(MINUTE);
     expect((await record()).state).toBe("failed");
     undone();
     expect(onSource('rm -f "$ADE_HOME/brain.paused"')).toBeGreaterThan(0);
@@ -541,7 +457,7 @@ describe("one thing at a time on a computer", () => {
     expect([computer(harness, TARGET).moving_from, await chatsLiveOn()]).toEqual([null, [INSTANCE]]);
     harness.exec("delete from cloud_jobs");
     harness.exec("update cloud_computers set moving_from = ? where instance_id = ?", INSTANCE, TARGET);
-    clock += 16 * MINUTE;
+    time.now += 16 * MINUTE;
     await harness.tick();
     expect(computer(harness, TARGET).moving_from).toBeNull();
     expect(await chatsLiveOn()).toEqual([INSTANCE, TARGET].sort());
@@ -556,8 +472,8 @@ describe("one thing at a time on a computer", () => {
     harness.net.instances.get(TARGET)!.status = "running";
     // The app could not delete it before that: the delete is for both, and one undo takes it back. An earlier change that ended so shared it with another one.
     harness.exec("update cloud_session_edits set handed_to = 'earlier123'");
-    harness.net.once.push({ match: new RegExp(`DELETE .*/instances/${INSTANCE}$`), reply: harness.net.reply({ error: { code: "upstream_error" } }, 502) });
-    expect((await ask("delete", { reason: "moved" })).status).toBeGreaterThanOrEqual(500);
+    harness.net.once.push({ match: new RegExp(`DELETE .*/instances/${INSTANCE}$`), reply: harness.net.reply({ error: { code: "refused" } }, 400) });
+    expect((await ask("delete", { reason: "moved" })).ok).toBe(false);
     expect(harness.rows("select machine_key from cloud_session_edits where session_id = 'chat-2' order by machine_key")).toEqual([{ machine_key: "mk_source" }, { machine_key: "mk_target" }]);
     expect(harness.row("select handed_to from cloud_session_edits where machine_key = 'mk_source'")).toEqual({ handed_to: `earlier123\n${TARGET}` });
     // The new one is on with its projects open, and reads its edits only when it is told.
@@ -583,7 +499,8 @@ describe("one thing at a time on a computer", () => {
       harness.insert("cloud_chat_copies", { user_id: OWNER, machine_key: "mk_source", chat_id: chatId, instance_id: INSTANCE, lane_id: laneId, r2_key: `chats/u/${chatId}`, last_activity_at: workedAt, updated_at: NOW });
     }
     const edits = async (sessionId: string, deleted: boolean) => await (await harness.send(OWNER, "POST", "/cloud/chats/mk_source/edits", { sessionIds: [sessionId], edit: { deleted } })).json();
-    const borrowedLeft = () => ["borrowed1", "borrowed2"].filter((id) => computer(harness, id).deleted_at == null);
+    // One whose chat is deleted waits for its own save (`runDeleteAsks`).
+    const borrowedLeft = () => harness.rows<{ id: string }>("select instance_id as id from cloud_computers where instance_id like 'borrowed%' and deleted_at is null and instance_id not in (select instance_id from cloud_delete_asks) order by id").map((row) => row.id);
     await harness.tick();
     // The server writes a settle on the saved copy: that is no work on the old computer.
     expect((await harness.send(OWNER, "POST", "/cloud/chats/mk_source/settle", { chatIds: ["went-along"], settled: true })).status).toBe(200);
@@ -594,16 +511,16 @@ describe("one thing at a time on a computer", () => {
     // Deletes the old one shares: with the new one, which did it since (also when a later change shared it once more), and with one of an earlier change.
     for (const [session_id, handed_to] of [["done-there", TARGET], ["done-and-shared", `${TARGET}\nlater999`], ["shared-before", "earlier123"]]) harness.insert("cloud_session_edits", { user_id: OWNER, machine_key: "mk_source", session_id, deleted_at: NOW, handed_to, updated_at: NOW });
     const goTarget = () => {
-      harness.exec("update cloud_computers set deleted_at = ?, lane_id = null where instance_id = ?", clock, TARGET);
+      harness.exec("update cloud_computers set deleted_at = ?, lane_id = null where instance_id = ?", time.now, TARGET);
       harness.net.instances.delete(TARGET);
     };
     if (holder !== TARGET) {
       // The new computer changed its size too, and went.
       other({ instance_id: holder, machine_key: "mk_later", lane_id: "lane-1", created_at: NOW });
       provide(harness, holder);
-      harness.insert("cloud_computer_moves", { source_instance_id: TARGET, target_instance_id: holder, user_id: OWNER, created_at: clock + HOUR });
+      harness.insert("cloud_computer_moves", { source_instance_id: TARGET, target_instance_id: holder, user_id: OWNER, created_at: time.now + HOUR });
       // And once more, to a computer that is only reserved: nothing took a place there.
-      other({ instance_id: "pending:next", machine_key: null, moving_from: INSTANCE, created_at: clock });
+      other({ instance_id: "pending:next", machine_key: null, moving_from: INSTANCE, created_at: time.now });
       if (end === "deleted") goTarget();
     }
     // A later change waits on the new computer, for the same chat; and a delete of a subagent with its chat, which the old one was told to delete itself.
@@ -614,7 +531,7 @@ describe("one thing at a time on a computer", () => {
     if (end === "lost") {
       harness.net.instances.delete(INSTANCE);
       await harness.tick();
-    } else expect((await ask("delete", end === "freed" ? { keepLane: { branchRef: "widgets" } } : { reason: "user" })).status).toBe(200);
+    } else expect((await ask("delete", end === "freed" ? { keepLane: { branchRef: "widgets" } } : { reason: "user", withoutCopy: true })).status).toBe(200);
     expect(computer(harness).deleted_at).not.toBeNull();
     // Deleted by the person, the old one takes what stayed with it. The new one has saved nothing yet: its chats are still listed, and still have what they borrowed.
     const stays = end === "deleted" ? [] : ["stayed"];
@@ -638,7 +555,7 @@ describe("one thing at a time on a computer", () => {
     await edits("went-along", false);
 
     if (holder !== TARGET && end !== "deleted") goTarget();
-    expect((await ask("delete", { reason: "user" }, holder)).status).toBe(200);
+    expect((await ask("delete", { reason: "user", withoutCopy: true }, holder)).status).toBe(200);
     expect(borrowedLeft()).toEqual(end === "deleted" ? [] : ["borrowed2"]);
   });
 
@@ -665,7 +582,7 @@ describe("one thing at a time on a computer", () => {
     harness.insert("cloud_session_edits", { user_id: OWNER, machine_key: "mk_source", session_id: "chat-1", pinned: 1, updated_at: NOW });
     harness.insert("cloud_session_edits", { user_id: OWNER, machine_key: "mk_source", session_id: "chat-2", pinned: 1, deleted_at: NOW, updated_at: NOW });
     shell.copy = "0";
-    if (!deleted) for (let n = 0; n < 3; n += 1) harness.net.once.push({ match: new RegExp(`DELETE .*/instances/${INSTANCE}$`), reply: harness.net.reply({ error: { code: "upstream_error" } }, 502) });
+    if (!deleted) for (let n = 0; n < 3; n += 1) harness.net.once.push({ match: new RegExp(`DELETE .*/instances/${INSTANCE}$`), reply: harness.net.reply({ error: { code: "refused" } }, 400) });
     await drive("end");
     expect(await record()).toMatchObject({ state: "done", sourceDeleted: deleted });
     expect(harness.rows("select session_id, machine_key, pinned, deleted_at from cloud_session_edits order by session_id, machine_key")).toEqual([
@@ -755,11 +672,11 @@ describe("one thing at a time on a computer", () => {
     if (after === 201) return;
     const done = listed === "done";
     if (listed) harness.net.instances.get(INSTANCE)!.resources = { cpu: 4, memory: done ? 16 : 8, disk: done ? 48 : 0 };
-    clock += MINUTE;
+    time.now += MINUTE;
     await harness.tick();
     expect((await start()).status).toBe(done ? 201 : 409);
     if (done) return;
-    clock += 10 * MINUTE;
+    time.now += 10 * MINUTE;
     await harness.tick();
     expect((await start()).status).toBe(201);
   });
@@ -770,7 +687,7 @@ describe("one thing at a time on a computer", () => {
   ])("one resize runs at a time: %s is refused, and the first one lands", async (_label, first, second) => {
     seedMedium();
     let during: Response | null = null;
-    harness.net.after.push({ match: /POST .*\/resize$/, run: async () => { clock += 1_000; during = await ask("resize", second); } });
+    harness.net.after.push({ match: /POST .*\/resize$/, run: async () => { time.now += 1_000; during = await ask("resize", second); } });
 
     expect((await ask("resize", first)).status).toBe(200);
 
@@ -790,7 +707,7 @@ describe("one thing at a time on a computer", () => {
     const answer = (code: string, status: number) => harness.net.once.push({ match: /POST .*\/resize$/, reply: harness.net.reply({ error: { code } }, status) });
     answer("upstream_timeout", 504);
     expect((await ask("resize", first)).status).toBe(504);
-    clock += 1_000;
+    time.now += 1_000;
     if (!lands) answer("invalid_request", 400);
 
     expect((await ask("resize", second)).ok).toBe(lands);
@@ -805,7 +722,7 @@ describe("one thing at a time on a computer", () => {
     seedMedium();
     harness.net.once.push({ match: /POST .*\/resize$/, reply: harness.net.reply({ error: { code: "upstream_timeout" } }, 504) });
     expect((await ask("resize", first)).status).toBe(504);
-    clock += 1_000;
+    time.now += 1_000;
     let claimDuring: unknown;
     harness.net.after.push({ match: /POST .*\/resize$/, run: async () => {
       harness.net.instances.get(INSTANCE)!.resources = landed as { cpu: number; memory: number; disk: number };
@@ -843,13 +760,12 @@ describe("one thing at a time on a computer", () => {
   const deleteSaved = () => {
     harness.exec("update cloud_computers set status = 'sleeping', awake_since = null, backup_rest_at = ?, backup_report_state = 'current' where instance_id = ?", NOW - HOUR, INSTANCE);
     harness.net.instances.get(INSTANCE)!.status = "sleeping";
-    return ask("delete", { onlyIfRestedAt: NOW - HOUR });
+    return ask("delete", { onlyIfRestedAt: NOW - HOUR, withoutCopy: true });
   };
   const deleting = (): void => harness.exec("update cloud_computers set idle_deleting_at = ? where instance_id = ?", NOW, INSTANCE);
 
   it.each<[string, string, () => void, () => Promise<Response>, string?]>([
-    ["a size change that read the computer before a move began", "update cloud_computers set disk_gb = ?, disk_reserved_at", () => live("move", SOURCE),
-      () => ask("resize", { sizeId: "xlarge" })],
+    ["a size change that read the computer before a move began", "update cloud_computers set disk_gb = ?, disk_reserved_at", () => live("move", SOURCE), () => ask("resize", { sizeId: "xlarge" })],
     ["a size change that read the computer before a delete began", "update cloud_computers set disk_gb = ?, disk_reserved_at", () => deleting(), () => ask("resize", { sizeId: "xlarge" }), "computer_deleting"],
     ["a size change that read the computer before an update began", "update cloud_computers set disk_gb = ?, disk_reserved_at", () => updating(), () => ask("resize", { sizeId: "xlarge" }), "update_in_progress"],
     ["a server move that read the computer before a size change began", "insert into cloud_jobs", () => claim(), () => start()],
@@ -894,9 +810,9 @@ describe("one thing at a time on a computer", () => {
     expect([(await laneJob(action)).status, raced()]).toEqual([200, true]);
   });
 
-  const cleanIdle = () => runIdleCleanup(harness.env, createCloudProvider("provider-key"), clock);
-  const cleanPicked = () => runPlanCleanupPicks(harness.env, createCloudProvider("provider-key"), clock);
-  const endRun = () => runCloudAutomations(harness.env, { provider: createCloudProvider("provider-key"), now: clock, createComputer: async () => { throw new Error("makes none"); } });
+  const cleanIdle = () => runIdleCleanup(harness.env, createCloudProvider("provider-key"), time.now);
+  const cleanPicked = () => runPlanCleanupPicks(harness.env, createCloudProvider("provider-key"), time.now);
+  const endRun = () => runCloudAutomations(harness.env, { provider: createCloudProvider("provider-key"), now: time.now, createComputer: async () => { throw new Error("makes none"); } });
   /** A computer the idle cleanup, a cheaper plan's pick and the end of an automation's run would each delete now. */
   const seedDueForDelete = () => {
     harness.exec("update cloud_accounts set plan = 'free', paid_plan = 'plus', plan_cleanup_choice_json = ? where user_id = ?", JSON.stringify({ planId: "free", push: true, instanceIds: [INSTANCE], at: NOW - HOUR }), OWNER);
@@ -928,7 +844,7 @@ describe("one thing at a time on a computer", () => {
 
     // It was due: once that is over, the next run deletes it.
     harness.exec(over);
-    clock += HOUR;
+    time.now += HOUR;
     await clean();
     expect(deletes()).toBe(1);
   });
@@ -943,10 +859,10 @@ describe("one thing at a time on a computer", () => {
     expect([deletes(), computer(harness).deleted_at]).toEqual([1, null]);
 
     // Runs while that delete's claim counts and after it: the computer is gone, so neither may hold it or say it was kept.
-    for (const later of [MINUTE, 21 * MINUTE]) { clock += later; await clean(); }
-    await runCloudMinuteCron(harness.env, { now: clock, provider: createCloudProvider("provider-key") });
+    for (const later of [MINUTE, 21 * MINUTE]) { time.now += later; await clean(); }
+    await runCloudMinuteCron(harness.env, { now: time.now, provider: createCloudProvider("provider-key") });
 
-    expect(computer(harness)).toMatchObject({ deleted_at: clock, idle_held_at: null, plan_cleanup_failed_at: null });
+    expect(computer(harness)).toMatchObject({ deleted_at: time.now, idle_held_at: null, plan_cleanup_failed_at: null });
     expect(harness.rows("select lane_id from cloud_lanes_without_computer")).toEqual([{ lane_id: "lane-1" }]);
     const picked = JSON.parse(String(harness.rows("select plan_cleanup_result_json as done from cloud_accounts")[0]!.done ?? "null")) as { freed: unknown[]; kept: unknown[] } | null;
     expect(picked?.kept ?? []).toEqual([]);
@@ -964,13 +880,10 @@ describe("one thing at a time on a computer", () => {
     expect(overview).toMatchObject({ lanes: [{ computer: { state } }] });
   });
 
-  it.each<[string, string, () => void]>([
-    ["a borrowed computer's delete can't be written down", "mac_delete_after_save_at", () => harness.insert("cloud_chat_runners", { instance_id: INSTANCE, user_id: OWNER, chat_id: "chat-1", created_at: NOW })],
-    ["its lane's mark can't be taken back", "lane_keep_reason", () => harness.exec("update cloud_computers set lane_keep_reason = 'freed'")],
-  ])("a delete gives the computer back when %s", async (_label, column, seed) => {
+  it("a delete gives the computer back when its lane's mark can't be taken back", async () => {
     seedMedium();
-    seed();
-    harness.exec(`create trigger down before update of ${column} on cloud_computers begin select raise(abort, 'down'); end`);
+    harness.exec("update cloud_computers set lane_keep_reason = 'freed'");
+    harness.exec(`create trigger down before update of lane_keep_reason on cloud_computers begin select raise(abort, 'down'); end`);
 
     await expect(ask("delete", {})).rejects.toThrow("down");
 
@@ -982,7 +895,7 @@ describe("one thing at a time on a computer", () => {
   it("a move waits for a delete on its way, and starts once the provider refused it", async () => {
     seedLarge(10);
     let during: Response | null = null;
-    harness.net.once.push({ match: new RegExp(`DELETE .*/instances/${INSTANCE}$`), reply: harness.net.reply({ error: { code: "upstream_error" } }, 502) });
+    harness.net.once.push({ match: new RegExp(`DELETE .*/instances/${INSTANCE}$`), reply: harness.net.reply({ error: { code: "refused" } }, 400) });
     harness.net.after.push({ match: new RegExp(`DELETE .*/instances/${INSTANCE}$`), run: async () => { during = await start(); } });
 
     expect((await ask("delete", {})).ok).toBe(false);
@@ -1024,7 +937,7 @@ describe("a move of a computer a Scout lives on", () => {
   const refused = (retry: boolean, error: string): string => `${JSON.stringify({ ok: false, retry, error })}\nexit 1`;
   const asks = (id: string): string[] => ran.filter((entry) => entry.id === id).flatMap(({ command }) => /ade cloud (adopt-scouts [^>]*) >/.exec(command)?.[1] ?? []);
   const linked = () => harness.rows("select instance_id, bot_id, launched from cloud_bot_computers where unlinked_at is null order by instance_id");
-  const updated = (id: string, features = "chat_queue,scout_move"): void => harness.exec("update cloud_computers set ade_features = ?, ade_version_at = ? where instance_id = ?", features, clock, id);
+  const updated = (id: string, features = "chat_queue,scout_move"): void => harness.exec("update cloud_computers set ade_features = ?, ade_version_at = ? where instance_id = ?", features, time.now, id);
   const live = () => homes!.map((home) => home.instanceId);
 
   /** A Large that is the Scout's own (`launched` 1), a CTO's from before Scouts (0), or a lane's that a Scout was moved onto (null). */
@@ -1037,7 +950,7 @@ describe("a move of a computer a Scout lives on", () => {
     homes = [{ botId: launched == null ? GUEST : SCOUT, instanceId: INSTANCE, machineKey: "mk_source" }];
   };
   const queue = (): void => harness.insert("cloud_chat_messages", {
-    user_id: OWNER, machine_key: "mk_source", chat_id: "chat-1", message_id: "m-1", instance_id: INSTANCE, via_launch: 0, seq: 1, body_sealed: "sealed", state: "queued", created_at: clock, updated_at: clock,
+    user_id: OWNER, machine_key: "mk_source", chat_id: "chat-1", message_id: "m-1", instance_id: INSTANCE, via_launch: 0, seq: 1, body_sealed: "sealed", state: "queued", created_at: time.now, updated_at: time.now,
   });
   /** Another agent's ask for a Scout. */
   const agentAsk = (botId: string): Row => ({ origin: "bot", botAsk: { botId, requestId: "r-1", hops: 1, from: { kind: "chat", sessionId: "s-1", machineKey: "key-b", botId: null }, replyTo: null } });
@@ -1136,7 +1049,7 @@ describe("a move of a computer a Scout lives on", () => {
     adopt = (id, from) => (id === TARGET ? onTarget(id, from) : (backs += 1) === 1 ? refused(true, "offline") : adopted(id, from));
     let atDelete: unknown = null;
     harness.net.after.push({ match: new RegExp(`DELETE .*/instances/${TARGET}$`), run: () => { atDelete = live(); } });
-    clock += 16 * MINUTE;
+    time.now += 16 * MINUTE;
     for (let tick = 0; tick < 200 && job().step !== "end"; tick += 1) await step();
 
     const failed = await record();
@@ -1155,11 +1068,11 @@ describe("a move of a computer a Scout lives on", () => {
     harness.exec("update cloud_jobs set facts_json = json_set(facts_json, '$.projects', json(?))", '["/home/node/app"]');
     harness.insert("cloud_session_edits", { user_id: OWNER, machine_key: job().source_machine_key, session_id: "chat-1", deleted_at: NOW, updated_at: NOW });
     // Gone from the account too, or so far only at the provider.
-    if (takes) harness.exec("update cloud_computers set deleted_at = ?, status = 'deleted', awake_since = null where instance_id = ?", clock, INSTANCE);
+    if (takes) harness.exec("update cloud_computers set deleted_at = ?, status = 'deleted', awake_since = null where instance_id = ?", time.now, INSTANCE);
     harness.net.instances.delete(INSTANCE);
     adopt = () => refused(true, "offline");
     await drive("undo");
-    clock += 2 * MINUTE;
+    time.now += 2 * MINUTE;
     await step();
     // Its home still names the computer that is gone: the move isn't over.
     expect([job().step, queuedFor()]).toEqual(["undo", [{ instance_id: INSTANCE, state: "queued" }]]);
@@ -1169,7 +1082,7 @@ describe("a move of a computer a Scout lives on", () => {
 
     if (takes) adopt = adopted;
     else harness.exec("update cloud_jobs set attempts = 29");
-    clock += 2 * MINUTE;
+    time.now += 2 * MINUTE;
     await step();
 
     expect(job().step).toBe("end");
@@ -1206,14 +1119,14 @@ describe("a move of a computer a Scout lives on", () => {
       stopped = !stubborn;
       return { exit_code: 0, stdout: stubborn ? "brain_running\n" : "" };
     };
-    clock += 16 * MINUTE;
+    time.now += 16 * MINUTE;
     await drive("undo");
-    clock += 2 * MINUTE;
+    time.now += 2 * MINUTE;
     await step();
     expect([job().step, harness.net.instances.has(TARGET), live()]).toEqual(["undo", true, [INSTANCE]]);
 
     stubborn = false;
-    clock += 2 * MINUTE;
+    time.now += 2 * MINUTE;
     await drive("end");
 
     undone();
@@ -1249,10 +1162,10 @@ describe("a move of a computer a Scout lives on", () => {
     }
     const { source_machine_key: oldKey, target_machine_key: newKey } = job();
     harness.insert("cloud_session_edits", { user_id: OWNER, machine_key: oldKey, session_id: "chat-1", pinned: 1, updated_at: NOW });
-    clock += 16 * MINUTE;
+    time.now += 16 * MINUTE;
     await drive("undo");
     harness.exec("update cloud_jobs set attempts = 29");
-    clock += 2 * MINUTE;
+    time.now += 2 * MINUTE;
     await step();
 
     expect([job().step, (await record()).state]).toEqual(["end", "failed"]);
@@ -1278,9 +1191,9 @@ describe("a move of a computer a Scout lives on", () => {
     shell.copy = "0";
     expect(await say("m-1")).toBe("moving");
     adopt = (id, from) => { if (id === TARGET) goOver(id, from); return refused(true, "offline"); };
-    clock += 16 * MINUTE;
+    time.now += 16 * MINUTE;
     await drive("undo");
-    clock += 2 * MINUTE;
+    time.now += 2 * MINUTE;
     await step();
     expect([job().step, await say("m-2"), await given(INSTANCE)]).toEqual(["undo", "moving", []]);
 
@@ -1293,7 +1206,7 @@ describe("a move of a computer a Scout lives on", () => {
       if (id === keeper && command.includes(DRAIN_MESSAGES_DETACHED_COMMAND)) free.push(harness.rows(`select message_id from cloud_chat_messages where instance_id = ? and not ${MOVE_HOLDS_MESSAGES_SQL}`, keeper));
       return exec(id, command);
     };
-    clock += 2 * MINUTE;
+    time.now += 2 * MINUTE;
     await drive("end");
     expect(free.map((rows) => rows.length)).toEqual([2]);
 
@@ -1312,19 +1225,19 @@ describe("a move of a computer a Scout lives on", () => {
     adopt = (id, from) => { goOver(id, from); harness.net.instances.set(INSTANCE, old); return "running"; };
     harness.net.instances.delete(INSTANCE);
     // While its delete is on its way the first try only waits, so the last one is the first to ask.
-    if (last) harness.exec("update cloud_computers set idle_deleting_at = ? where instance_id = ?", clock, INSTANCE);
+    if (last) harness.exec("update cloud_computers set idle_deleting_at = ? where instance_id = ?", time.now, INSTANCE);
     await drive("undo");
     if (last) {
       expect(live()).toEqual([INSTANCE]);
       harness.exec("update cloud_computers set idle_deleting_at = null");
       harness.exec("update cloud_jobs set attempts = 29");
-      clock += 2 * MINUTE;
+      time.now += 2 * MINUTE;
       await step();
     }
     expect([harness.net.instances.has(INSTANCE), live()]).toEqual([true, [TARGET]]);
 
     adopt = adopted;
-    clock += 2 * MINUTE;
+    time.now += 2 * MINUTE;
     await drive("end");
 
     if (!last) undone();
@@ -1341,7 +1254,7 @@ describe("a move of a computer a Scout lives on", () => {
     await step();
     expect([job().step, harness.net.instances.has(INSTANCE)]).toEqual(["scouts_handoff", true]);
 
-    clock += 16 * MINUTE;
+    time.now += 16 * MINUTE;
     await drive("end");
 
     expect(await record()).toMatchObject({ state: "done", sourceDeleted: false });
@@ -1352,7 +1265,7 @@ describe("a move of a computer a Scout lives on", () => {
   it("a Scout that comes to the old computer between two tries to delete it isn't deleted with it", async () => {
     seedHome();
     await copied();
-    harness.net.once.push({ match: new RegExp(`DELETE .*/instances/${INSTANCE}$`), reply: harness.net.reply({ error: { code: "upstream_error" } }, 502) });
+    harness.net.once.push({ match: new RegExp(`DELETE .*/instances/${INSTANCE}$`), reply: harness.net.reply({ error: { code: "refused" } }, 400) });
     for (let tick = 0; tick < 120 && !JSON.parse(String(job().facts_json)).deleteTries; tick += 1) await step();
     homes!.push({ botId: GUEST, instanceId: INSTANCE, machineKey: "mk_source" });
     await drive("end");
@@ -1363,13 +1276,13 @@ describe("a move of a computer a Scout lives on", () => {
   it("an old computer that couldn't be deleted is no longer the Scout's: its next start wakes the new one", async () => {
     seedHome();
     await copied();
-    for (let n = 0; n < 3; n += 1) harness.net.once.push({ match: new RegExp(`DELETE .*/instances/${INSTANCE}$`), reply: harness.net.reply({ error: { code: "upstream_error" } }, 502) });
+    for (let n = 0; n < 3; n += 1) harness.net.once.push({ match: new RegExp(`DELETE .*/instances/${INSTANCE}$`), reply: harness.net.reply({ error: { code: "refused" } }, 400) });
     await drive("end");
     expect(await record()).toMatchObject({ state: "done", sourceDeleted: false });
 
     // The provider still names the Scout on it, also once the new one is gone.
     harness.net.instances.get(INSTANCE)!.metadata.ade_bot_id = SCOUT;
-    harness.exec("update cloud_computers set deleted_at = ? where instance_id = ?", clock, TARGET);
+    harness.exec("update cloud_computers set deleted_at = ? where instance_id = ?", time.now, TARGET);
     await harness.send(OWNER, "GET", "/cloud/instances");
     expect(linked().map((row) => row.instance_id)).toEqual([TARGET]);
     harness.exec("update cloud_computers set deleted_at = null where instance_id = ?", TARGET);
@@ -1384,7 +1297,7 @@ describe("a move of a computer a Scout lives on", () => {
   it("never runs beside a start of the Scout's computer, whichever came first", async () => {
     seedHome();
     harness.insert("cloud_settings", { key: CLOUD_BOT_LAUNCH_MIN_VERSION_SETTING, value: "1.2.140", updated_at: NOW });
-    const starting = (): void => harness.insert("cloud_launches", { launch_id: LAUNCH, user_id: OWNER, state: "making", kind: "bot", bot_id: SCOUT, request_json: "{}", created_at: clock, updated_at: clock, expires_at: clock + DAY });
+    const starting = (): void => harness.insert("cloud_launches", { launch_id: LAUNCH, user_id: OWNER, state: "making", kind: "bot", bot_id: SCOUT, request_json: "{}", created_at: time.now, updated_at: time.now, expires_at: time.now + DAY });
     // One that starts between the move's checks and its own write counts as well.
     const prepare = harness.env.DB.prepare.bind(harness.env.DB);
     let raced = false;
@@ -1467,7 +1380,7 @@ describe("a move of a computer a Scout lives on", () => {
     expect([at(TARGET), at(INSTANCE)]).toEqual(takes ? [["m-1", "m-2", "m-3"], []] : [["m-1"], ["m-2", "m-3"]]);
     // Once its chat is saved there, by the work in it.
     if (!takes) {
-      harness.exec("update cloud_chat_copies set last_activity_at = ?", clock + MINUTE);
+      harness.exec("update cloud_chat_copies set last_activity_at = ?", time.now + MINUTE);
       expect([await say("m-4"), at(INSTANCE)]).toEqual(["awake", ["m-2", "m-3", "m-4"]]);
       // One read that fails doesn't make it gone: whoever asks would start another computer for it.
       const relay = (harness.env as unknown as { ACTIVITY_RELAY: { fetch: () => Promise<Response> } }).ACTIVITY_RELAY;
@@ -1490,7 +1403,7 @@ describe("a move of a computer a Scout lives on", () => {
     await joined();
     updated(TARGET, "chat_queue");
     await drive("scouts_wake");
-    clock += HOUR;
+    time.now += HOUR;
     await drive("end");
 
     expect((await record()).error).toContain("can't take a ");

@@ -1,3 +1,6 @@
+import { isAtOwnPlace } from "../../../../desktop/src/shared/adeDirNames";
+import { isRetiredProxyAuth } from "../../../../desktop/src/shared/types/subscriptionProxy";
+import { reportBrainServiceProblem } from "../../sentry/brainServiceProblem";
 import { randomBytes } from "node:crypto";
 import { spawn as nodeSpawn, spawnSync as nodeSpawnSync, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
@@ -371,6 +374,7 @@ export class CliProxyApiSupervisor {
   private healthTimer: NodeJS.Timeout | null = null;
   private healthCheckPromise: Promise<void> | null = null;
   private restartAttempt = 0;
+  private failedRestarts = 0;
   private stopping = false;
   /** Counts the stops, so a start that waited can tell that one came in between. */
   private stops = 0;
@@ -489,6 +493,8 @@ export class CliProxyApiSupervisor {
       && !persistedHealthIsRecent
       && this.healthProbe(persisted?.port ?? 0);
     if (persisted && persistedPidIsLive && (persistedHealthIsRecent || persistedHealthIsLive)) {
+      const config = fs.existsSync(this.paths.configPath) ? configSummary(this.paths.configPath).config : null;
+      this.retireAuthFiles(ownedAuthDir(config?.["auth-dir"], this.paths.proxyDir, this.paths.authDir));
       this.managementKey = readPersistedManagementKey(this.paths.managementKeyPath);
       this.adoptedPid = persisted.pid;
       this.adoptedStartedAtMs = persisted.startedAt;
@@ -502,6 +508,7 @@ export class CliProxyApiSupervisor {
         clearTimeout(this.restartTimer);
         this.restartTimer = null;
       }
+      this.failedRestarts = 0;
       this.startHealthChecks();
       return this.getStatus();
     }
@@ -572,9 +579,34 @@ export class CliProxyApiSupervisor {
     });
   }
 
+  private retireAuthFiles(authDir: string): void {
+    // The proxy loads and may refresh auth files before management is ready.
+    // Retire legacy subscriptions before every spawn, including crash restarts.
+    if (!isAtOwnPlace(this.adeHome, authDir)) return;
+    for (const entry of fs.readdirSync(authDir, { withFileTypes: true })) {
+      if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
+      const file = path.join(authDir, entry.name);
+      if (/^ade-borrow-(codex|claude)-/.test(entry.name)) {
+        fs.rmSync(file, { force: true });
+        continue;
+      }
+      let auth;
+      try {
+        auth = JSON.parse(fs.readFileSync(file, "utf8"));
+      } catch (error) {
+        if (error instanceof SyntaxError || (error as NodeJS.ErrnoException).code === "ENOENT") continue;
+        throw error;
+      }
+      if (auth && isRetiredProxyAuth(auth) && auth.disabled !== true) {
+        writePrivateFile(file, JSON.stringify({ ...auth, disabled: true }), this.fileSecurity());
+      }
+    }
+  }
+
   private async startProcess(): Promise<void> {
     const binaryPath = await this.ensureInstalled();
     const summary = await this.ensureConfig();
+    this.retireAuthFiles(summary.config["auth-dir"]);
     const invocation = resolveCliSpawnInvocation(binaryPath, [], process.env, this.platform);
     let child: ChildProcess;
     try {
@@ -600,6 +632,7 @@ export class CliProxyApiSupervisor {
     try {
       await this.waitForProcessOrHealth(child, summary.port);
       this.markStateHealthy();
+      this.failedRestarts = 0;
       this.startHealthChecks();
       this.restartAttempt = 0;
     } catch (error) {
@@ -738,7 +771,13 @@ export class CliProxyApiSupervisor {
     );
     this.restartTimer = setTimeout(() => {
       this.restartTimer = null;
-      void this.ensureRunning().catch(() => this.scheduleRestart());
+      void this.ensureRunning().catch(() => {
+        // Count only failed automatic starts of an installed proxy. A download can wait for connectivity.
+        if (!this.stopping && fs.existsSync(this.paths.binaryPath) && ++this.failedRestarts === 3) {
+          reportBrainServiceProblem("proxy", "restart_loop");
+        }
+        this.scheduleRestart();
+      });
     }, delay);
     this.restartTimer.unref?.();
   }
@@ -767,6 +806,7 @@ export class CliProxyApiSupervisor {
 
   async stop(): Promise<void> {
     this.stopping = true;
+    this.failedRestarts = 0;
     this.stops += 1;
     this.stopHealthChecks();
     if (this.restartTimer) {

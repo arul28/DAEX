@@ -15,8 +15,8 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   app stack & capabilities, App Store Connect state, saved preferences,
   and physical iPhone availability. Plan always runs on this computer
   and lists remote targets. On preview and test plans, --target <machine|here>
-  (alias --machine) selects a free, ready Mac for this run. Other choices
-  require a card. The plan itself always runs here.
+  (alias --machine) checks a named Mac. The person's pick wins.
+  Only --ask can open a device picker. A paid run needs consent.
 
     $ daex apple plan preview --ask --text
     $ daex apple plan <preview|my-iphone|share|ship|test> [--ask] [--json|--text]
@@ -35,7 +35,7 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
 
   No answer within the wait prints "Waiting for the person's answer" and
   exits 3: nothing ran and the card stays open. Pick nothing, open no other
-  card, and end your turn with "Waiting for your answer below."
+  card, and do what the output says. End with "Waiting for your answer below."
   Their pick arrives in the chat as a message with the command to continue.
   With a remembered choice, the plan returns it without opening a card (a
   paid one only at the price the person agreed to; otherwise it asks again).
@@ -1557,7 +1557,8 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   First use requires Developer Mode, AppDrop's local VPN and a free Apple ID.
   Refresh every 7 days. Review warnings before publishing. Push, purchases,
   widgets, App Groups and iCloud can fail with free signing. --cloud sends
-  source to the unsigned build runner. --forget removes only the local link.
+  source to the unsigned build runner. On Free, install links and TestFlight
+  share a monthly cloud build limit. --forget removes only the local link.
 
     $ daex apple share --dry-run --text          What it would build and publish; does neither
     $ daex apple share --text                    Build and share the lane's app
@@ -1596,8 +1597,11 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   or apple stop to power off the device.
 
   Confirm app, team and upload first. A peer Mac syncs your checkout. Cloud
-  uploads source and requires the default ASC key on a paid plan. Cloud
-  accepts no --export-only. In cloud, --dry-run checks App Store Connect,
+  uploads your source and uses your default App Store Connect team. Allow
+  the key on ${BRAND.CLOUD_NAME} in Settings. You need an Apple Developer membership.
+  No Mac or credits needed. Free includes cloud builds for TestFlight and
+  install links under one monthly build limit. Cloud accepts no --export-only.
+  In cloud, --dry-run checks App Store Connect,
   the team, the app, its bundle ID and the build number here, and builds and
   sends nothing (a Mac dry run also reads the signing settings). On a Mac,
   --team selects an ASC issuer. In cloud, --team is an alias for the
@@ -1629,9 +1633,16 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   xcodebuild into the lane's cache, then launch against the same Metro.
   No Expo account is needed for either route.
 
-  Use daex expo preview --machine cloud to run Expo Go with Fast Refresh on
-  the DAEX Cloud iPhone. Install dependencies first. If the app needs its
-  own iOS build, run daex apple launch --machine cloud --configuration Release.
+  Use daex expo preview --machine cloud for Fast Refresh on the DAEX Cloud
+  iPhone. Install dependencies first. It opens Expo Go when the app runs there.
+  An app with its own native code is compiled once as a Debug build with a dev
+  client (the build uses the phone's credits a minute, on every plan). Later
+  previews use that build again until the native code changes, on every
+  computer of the account. DAEX adds expo-dev-client only on the build runner,
+  never in your project: an app with a committed ios/ folder must have it.
+  --build always opens the app's own build; --expo-go never compiles.
+  daex apple launch --machine cloud --configuration Release runs the Release
+  build with no dev server (--clean uses no earlier build).
   Use daex expo status --machine cloud to see the preview and its tunnel.
   Use daex expo stop --machine cloud to close Metro and the tunnel.
 

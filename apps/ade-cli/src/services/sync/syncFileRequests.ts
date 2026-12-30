@@ -32,6 +32,13 @@ export function isSyncFileWriteRequest(payload: SyncFileRequest): boolean {
   }
 }
 
+/** Proof-file reads (`readArtifact`, `readArtifactRange`), jailed to a project's artifacts folder. */
+export function isSyncArtifactReadRequest(
+  payload: Partial<SyncFileRequest> | null | undefined,
+): payload is Extract<SyncFileRequest, { action: "readArtifact" | "readArtifactRange" }> {
+  return payload?.action === "readArtifact" || payload?.action === "readArtifactRange";
+}
+
 export function syncFileRequestWorkspaceId(payload: SyncFileRequest): string | null {
   switch (payload.action) {
     case "listTree":
@@ -234,8 +241,8 @@ export function createSyncArtifactReads(deps: {
   function resolveArtifactPath(
     request: Extract<SyncFileRequest, { action: "readArtifact" | "readArtifactRange" }>["args"],
   ): string {
-    const artifactId = toOptionalString(request.artifactId);
-    const explicitUri = toOptionalString(request.uri) ?? toOptionalString(request.path);
+    const artifactId = toOptionalString(request?.artifactId);
+    const explicitUri = toOptionalString(request?.uri) ?? toOptionalString(request?.path);
     let candidate = explicitUri;
     if (artifactId) {
       candidate = deps.findArtifactUri(artifactId) ?? candidate;
@@ -307,7 +314,7 @@ export function createSyncArtifactReads(deps: {
     request: Extract<SyncFileRequest, { action: "readArtifactRange" }>["args"],
   ): Promise<SyncArtifactRange> {
     const artifactPath = resolveArtifactPath(request);
-    const range = await readArtifactByteRange(artifactPath, request.offset, request.length);
+    const range = await readArtifactByteRange(artifactPath, request?.offset, request?.length);
     return {
       path: normalizeRelative(path.relative(deps.projectRoot, artifactPath)),
       totalSize: range.totalSize,

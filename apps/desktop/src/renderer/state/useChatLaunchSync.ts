@@ -3,12 +3,14 @@ import { markFoundHere } from "../onboarding/foundFeatures";
 import type { ChatLaunchEvent, OpenProjectBinding } from "../../shared/types";
 import { isChatLaunchTerminal, laneSetupLaunchIdFromCardId } from "../../shared/chatLaunch";
 import { useAppStore } from "./appStore";
+import { accountReadStamp, isAccountReadCurrent, onAccountScopeChange, useAccountScope } from "./accountScopedStorage";
 import {
   applyChatLaunchEvent,
   chatLaunchAckMark,
   chatLaunchBindingKey,
   chatLaunchHostKey,
   chatLaunchStore,
+  clearAccountCloudLaunches,
   hydrateChatLaunches,
   refreshChatLaunch,
   retireChatLaunchBridgesForSession,
@@ -85,6 +87,8 @@ export function createChatLaunchEventCoalescer(
  * set of freshly created lanes changes — never on a stage tick.
  */
 export function useChatLaunchSync(): void {
+  const owner = useAccountScope();
+  useEffect(() => onAccountScopeChange(clearAccountCloudLaunches), []);
   const projectBinding = useAppStore((s) => s.projectBinding);
   const refreshLanes = useAppStore((s) => s.refreshLanes);
   const activeKey = chatLaunchBindingKey(projectBinding);
@@ -122,14 +126,17 @@ export function useChatLaunchSync(): void {
     }
     if (targets.length === 0) return undefined;
 
+    const stamp = accountReadStamp();
     let disposed = false;
+    const current = () => !disposed && isAccountReadCurrent(stamp);
     const coalescer = createChatLaunchEventCoalescer((binding, event) => {
-      if (!disposed) applyChatLaunchEvent(binding, event);
+      if (current()) applyChatLaunchEvent(binding, event);
     });
     // One list read per binding at a time; a resync that lands while one is
     // in flight re-reads once more when it returns, so the newest state wins.
     const hydrating = new Map<string, boolean>();
     const hydrate = (binding: OpenProjectBinding, pin: OpenProjectBinding) => {
+      if (!current()) return;
       const key = chatLaunchBindingKey(binding);
       if (hydrating.has(key)) {
         hydrating.set(key, true);
@@ -145,7 +152,7 @@ export function useChatLaunchSync(): void {
       }
       hydrating.set(key, false);
       void Promise.resolve(request).then((snapshots) => {
-        if (disposed || !Array.isArray(snapshots)) return;
+        if (!current() || !Array.isArray(snapshots)) return;
         // Apply buffered events first so the list lands on the newest state.
         coalescer.flush();
         hydrateChatLaunches(binding, snapshots, sentAtAckMark);
@@ -162,12 +169,13 @@ export function useChatLaunchSync(): void {
       try {
         unsubscribe = api.onEvent(
           (event) => {
+            if (!current()) return;
             // A DAEX Cloud lane launched from this app is run by the app's
             // main process, which has no found-features recorder: file it here.
             if (event.type === "launch-updated" && event.launch.cloud && event.launch.phase === "completed") {
               markFoundHere("ade-cloud");
             }
-            if (!disposed) coalescer.push(binding, event);
+            coalescer.push(binding, event);
           },
           pin,
           () => {
@@ -201,7 +209,7 @@ export function useChatLaunchSync(): void {
         }
       }
     };
-  }, [projectBindingKey, extraSignature]);
+  }, [projectBindingKey, extraSignature, owner]);
 
   // A deleted chat stops bridging in every window that hears the delete, even a
   // window whose roster never listed it. Window-wide (not Work-only) because the

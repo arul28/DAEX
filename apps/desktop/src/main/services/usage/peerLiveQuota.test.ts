@@ -80,6 +80,8 @@ describe("cross-machine Antigravity accounts", () => {
     }));
     const bounded = boundPeerQuota(wire);
     expect(bounded.pending).toEqual(["antigravity"]);
+    const workspace = { id: "codex:codex", provider: "codex", accountId: "work", machines: [] };
+    expect(boundPeerQuota({ accounts: [workspace] }).accounts).toEqual([workspace]);
     store.set({ machineKey: "studio", label: "studio", ...bounded }, Date.now());
 
     const local = {

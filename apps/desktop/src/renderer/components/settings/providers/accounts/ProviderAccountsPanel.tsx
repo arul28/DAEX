@@ -8,39 +8,44 @@
  * each has left, and how to add another without disturbing the ones already
  * signed in.
  *
- * Layout: one slim routing strip (smart balance, auto-start; on a provider's
+ * Layout: one slim routing strip (smart balance for Claude; on a provider's
  * page it is each computer's, in its Details), then one card per account in a
  * responsive grid, so a wide window shows accounts side by side
  * instead of stretching one row across it. Each card's usage IS the top-bar
  * popover's `UsageAccountRow` (email, pace pill, reset credit, meters), so the
  * two surfaces draw one account the same way.
  *
+ * On a provider's page each account, key and saved API connection has a switch
+ * for new chats. Off never moves the default: new chats stop until the person
+ * picks another one.
+ *
  * With `where` (the provider page), each card also names the computers its
  * account is on, and the accounts that are only on other computers follow.
  * "Add account" then asks which computer the sign-in runs on.
  *
- * The routing switches are gated on the fact that makes them meaningful —
- * smart balance on there being more than one account, auto-start on the
- * provider reporting a five-hour window — because an inert switch still reads
- * as a promise.
+ * The routing switch is gated on the fact that makes it meaningful — smart
+ * balance for Claude on there being more than one account — because an inert
+ * switch still reads as a promise.
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowsClockwise, EyeSlash } from "@phosphor-icons/react";
 import { COLORS, SANS_FONT } from "../../../lanes/laneDesignTokens";
 import { ProviderPanel } from "../../providerSectionPrimitives";
-import { confirmDialog } from "../../../ui/dialog";
+import { confirmDialog, promptDialog } from "../../../ui/dialog";
 import { Banner } from "../../../ui/notice/Banner";
 import { useUsageSnapshot } from "../../../usage/useUsageSnapshot";
 import { usePrefersReducedMotion } from "../../../../hooks/usePrefersReducedMotion";
 import {
   countProviderLogins,
   isBaseProviderInstance,
+  providerAccountDisplayName,
   providerAccountName,
   providerInstanceHasAccount,
   type ProviderInstance,
   type ProviderInstanceProvider,
+  type ProviderInstanceSettings,
 } from "../../../../../shared/types/providerInstances";
-import { accountLimitRow, accountSignedOut } from "./accountPresentation";
+import { accountLimitRow, accountSignedOut, providerInstanceUsesOutsideLogin } from "./accountPresentation";
 import { AccountCard, type CardState, type ClaudeAccountSettingPatch, type RowMenuAction } from "./AccountCard";
 import { useAccountSignInSheet } from "../AccountSignInSheet";
 import { announceProviderAccounts, pinnedProviderInstances, useProviderInstances } from "./useProviderInstances";
@@ -48,18 +53,26 @@ import { useProvidersPlace, useSettingsMachineScope } from "../../SettingsMachin
 import { checkProviderSignIn } from "../../../../lib/providerSignInCheck";
 import { providerActionMessage } from "../providerErrorMessage";
 import { CompactionSettings } from "../CompactionSettings";
-import { AdeCloudPassLink, LocalPassLine, passAccountLine, passAccountTitle, useComputerPassRows } from "../cloud/passAccounts";
-import { claudePassKeyOfAccountId, isClaudePassAccountId } from "../../../../../shared/types/providerLogins";
+import { isClaudePassAccountId } from "../../../../../shared/types/providerLogins";
 import { BRAND } from "../../../../../shared/brand";
 import { AccountPlaces, AccountRows, AskComputersButton, choosesComputers, type AccountsWhere } from "../computers/AccountPlaces";
 import { AddAccountMenu } from "../computers/ComputerMenus";
 import { picksComputers } from "../computers/AccountComputersMenu";
-import { answerChange, confirmStopClaudePass, STOP_CLAUDE_PASS_IN_USE_LABEL } from "../computers/useAccountComputers";
 import { ElsewhereAccountCard } from "./ElsewhereAccountCard";
 import { pageRemoveLoginTarget, removeLoginTargets, removeOwnLoginFlow, type RemoveLoginTarget } from "../computers/removeOwnLogin";
 import { accountOfInstance, countedAccounts, linkedAccountTarget, ownComputersOf, signsInOnEach, type AccountCardRef, type ProviderAccount, type SignInComputer } from "../computers/computerSignInsModel";
 import { useProviderComputers } from "../computers/providerComputers";
 import { RoutingSwitches, routingSwitchesShown } from "./routingSwitches";
+import { useAccountProviderKeys, useKeyPlace, type ProviderKeyState } from "../keys/useAccountProviderKeys";
+import type { MachineFirstSettingsProvider } from "../providerPageModel";
+import { signInMachineWords } from "../signInSheetParts";
+import { AddApiKeyButton, ApiKeyAccountCard, ApiKeySuggestionCard, EnvironmentKeyCard, ExtraKeyCards, useApiKeySheet, useKeySuggestion } from "./ApiKeyAccountCard";
+import { ACCOUNT_SOURCE, accountConnectionId, KEY_SOURCE_LABEL, keyConnectionId } from "./connectionChoices";
+import { ConnectionDefaults, ConnectionOffNote, ConnectionSwitch, type ConnectionSource } from "./connectionParts";
+import { ConnectionProblems, ConnectionRows, DefaultMismatch } from "./ConnectionRows";
+import { keyChoice, outsideLogins, SMART_BALANCE_BLOCKS_KEY } from "./keyChoice";
+import { useHarnessConnections } from "./useHarnessConnections";
+import type { ConnectionId, ConnectionSelection } from "../../../../../shared/connectionPreferences";
 
 /**
  * An account in a sentence: its email, or "this account" when it has none.
@@ -71,6 +84,11 @@ function accountPhrase(instance: ProviderInstance, startsSentence = false): stri
 
 const CARD_MIN_WIDTH = 290;
 const CARD_GAP = 10;
+
+/** Only an unused slot (for example, a cancelled add) can be reused for Add account. */
+function hasAccountCard(instance: ProviderInstance): boolean {
+  return providerInstanceHasAccount(instance) || instance.previouslySignedIn === true || Boolean(instance.nickname);
+}
 
 /**
  * How many card columns the grid uses. As many as fit, then evened out over
@@ -102,17 +120,24 @@ function useElementWidth(ref: React.RefObject<HTMLElement | null>): number {
   return width;
 }
 
-export function ProviderAccountsPanel({
-  provider,
-  providerLabel,
-  signIn = null,
-  signInAnchorRef = null,
-  where = null,
-  onAddOpened = null,
-  focusInstanceId = null,
-  onFocusHandled = null,
-  routing = true,
-}: {
+/** One read for the cards, the account chooser and the selected computer's status. */
+export function useMachineAccounts(provider: ProviderInstanceProvider, readSnapshot = true) {
+  const { pin } = useSettingsMachineScope();
+  const accounts = useProviderInstances(provider);
+  const { snapshot } = useUsageSnapshot({ pin, readSnapshot });
+  const instances = useMemo(() => provider === "claude"
+    ? accounts.instances.filter((entry) => !isClaudePassAccountId(entry.id))
+    : accounts.instances, [accounts.instances, provider]);
+  return { ...accounts, instances, snapshot };
+}
+
+/** The page's computer's API key for `provider`. This computer's is read through desktop IPC, so without a pin. */
+export function useMachineProviderKeys(provider: MachineFirstSettingsProvider, enabled = true): ProviderKeyState {
+  const { pin, isThisMachine } = useSettingsMachineScope();
+  return useAccountProviderKeys({ provider, pin: isThisMachine ? null : pin, place: useKeyPlace(), enabled });
+}
+
+type AccountsPanelProps = {
   provider: ProviderInstanceProvider;
   providerLabel: string;
   /** The provider's own sign-in on the page's machine. Never folded: it can hold an open sheet. */
@@ -129,17 +154,44 @@ export function ProviderAccountsPanel({
   onFocusHandled?: (() => void) | null;
   /** False: the routing switches are elsewhere (each computer's Details). */
   routing?: boolean;
+};
+
+export function ProviderAccountsPanel(props: AccountsPanelProps) {
+  const accounts = useMachineAccounts(props.provider);
+  return <ProviderAccountsView {...props} accounts={accounts} />;
+}
+
+/** A machine-first page: its accounts, and the computer's API key beside them. */
+export function MachineAccountsView(props: AccountsPanelProps & {
+  accounts: ReturnType<typeof useMachineAccounts>;
+  keys: ProviderKeyState;
+  onSignInChanged?: () => void;
 }) {
+  return <ProviderAccountsView {...props} machineKeys={props.keys} />;
+}
+
+function ProviderAccountsView({
+  accounts,
+  machineKeys = null,
+  onSignInChanged,
+  provider,
+  providerLabel,
+  signIn = null,
+  signInAnchorRef = null,
+  where = null,
+  onAddOpened = null,
+  focusInstanceId = null,
+  onFocusHandled = null,
+  routing = true,
+}: AccountsPanelProps & { accounts: ReturnType<typeof useMachineAccounts>; machineKeys?: ProviderKeyState | null; onSignInChanged?: () => void }) {
+  const machineFirst = machineKeys !== null;
+  const inCloudLane = machineKeys?.place.kind === "cloud-computer";
+  const { instances, settings, loading, bridgeMissing, error, reload, saveSettings, announce, snapshot } = accounts;
   // Accounts belong to the machine the Settings page is showing.
-  const { pin, isThisMachine, machineName } = useSettingsMachineScope();
-  // Callbacks read the pin through a ref: one rebuilt with the same key changes nothing.
+  const { pin, isThisMachine, machineName, machineId } = useSettingsMachineScope();
   const pinRef = useRef(pin);
   pinRef.current = pin;
   const place = useProvidersPlace();
-  const { instances, settings, loading, bridgeMissing, error, reload, saveSettings, announce } =
-    useProviderInstances(provider);
-  // The usage numbers come from the same machine as the accounts.
-  const { snapshot } = useUsageSnapshot({ pin });
   /** The computers an account can be put on, when there is more than one. */
   const choosing = choosesComputers(place, where);
   const signInSheet = useAccountSignInSheet({
@@ -150,6 +202,7 @@ export function ProviderAccountsPanel({
     useOn: choosing && isThisMachine && !signsInOnEach(provider) ? ownComputersOf(where.computers) : null,
     onChanged: (signedIn, at) => {
       void reload();
+      onSignInChanged?.();
       // Every other view of these accounts (this computer's Details) reads them again too.
       announce();
       where?.refresh();
@@ -180,20 +233,24 @@ export function ProviderAccountsPanel({
 
   // A copy of another account's login is a card, not an account: it adds no
   // quota, so it does not count in the header.
-  const loginCount = countProviderLogins(instances);
-  const shown = routingSwitchesShown(provider, instances, settings, snapshot);
+  const cards = machineFirst ? instances.filter(hasAccountCard) : instances;
+  const loginCount = countProviderLogins(machineFirst ? cards.filter(providerInstanceHasAccount) : cards);
+  const shown = routingSwitchesShown(provider, machineFirst ? cards.filter(providerInstanceHasAccount) : instances, settings);
+  const smartBalanceActive = provider !== "codex" && settings.smartBalance;
+  const connections = useHarnessConnections({
+    harness: provider, machineKey: machineKeys?.place.whereKey ?? null, placeName: signInMachineWords(isThisMachine, machineName),
+  });
+  // Set: new chats start on a saved API connection, whatever this computer's own registry says.
+  const apiDefault = machineFirst ? connections.apiDefault : null;
+  const savedDefault = machineFirst ? connections.savedDefault : null;
+  const choice = machineKeys ? keyChoice(provider, instances, settings, machineKeys) : null;
+  const keyInUse = choice?.inUse === true && !apiDefault;
+  const keyStopped = choice?.stopped === true && !apiDefault;
+  const cloudKeyStartsChats = inCloudLane && (keyInUse || apiDefault !== null);
+  const outside = machineFirst ? outsideLogins(instances).filter((instance) => !hasAccountCard(instance)) : [];
+  // The environment's keys by name; a login the registry found and the key list did not stands for itself.
+  const environmentKeys = machineKeys?.environment ?? [];
   const nextPickId = snapshot?.balanceNext?.find((entry) => entry.provider === provider)?.instanceId ?? null;
-  // A cloud computer holds each Claude pass as an account, and so does one of the person's own computers that
-  // chose to use a pass; their state comes from its own status, read only then.
-  const hasPassAccounts = provider === "claude" && instances.some((instance) => isClaudePassAccountId(instance.id));
-  const { rows: passRows, cloudComputer } = useComputerPassRows(hasPassAccounts, pin);
-  // The computers list only ever names the person's own computers as the page's.
-  const passMode: "local" | "cloud" | "loading" = where != null || cloudComputer === false
-    ? "local"
-    : cloudComputer === true
-      ? "cloud"
-      : "loading";
-
   /** A checked computer signs in right here when the login can't be copied to it. */
   const signInOn = (email: string | null) => (computers: readonly SignInComputer[]) => signInSheet.openEach(computers.flatMap((computer) => {
     const read = where?.signIns.reads.get(computer.id);
@@ -211,7 +268,7 @@ export function ProviderAccountsPanel({
   const addOn = (computerId: string | null) => {
     const computer = computerId && computerId !== where?.computerId ? where?.computers.find((entry) => entry.id === computerId) : null;
     if (computer) signInOn(null)([computer]);
-    else openSheet({ existing: null });
+    else openSheet({ existing: machineFirst ? instances.find((entry) => !hasAccountCard(entry)) ?? null : null });
   };
   const addOnRef = useRef(addOn);
   addOnRef.current = addOn;
@@ -220,10 +277,9 @@ export function ProviderAccountsPanel({
     // The link names the computer to add on (`on`, the Details'): another one's sign-in runs there.
     const linked = page && page.pickable.size > 0 ? page.pickedId : null;
     if (linked && !where) return;
-    if (linked && where && linked !== where.computerId) addOnRef.current(linked);
-    else openSheet({ existing: null });
+    addOnRef.current(linked && where && linked !== where.computerId ? linked : null);
     onAddOpened();
-  }, [bridgeMissing, loading, onAddOpened, openSheet, page, where]);
+  }, [bridgeMissing, loading, onAddOpened, page, where]);
 
   useEffect(() => {
     if (!focusInstanceId || loading || bridgeMissing) return;
@@ -264,16 +320,18 @@ export function ProviderAccountsPanel({
   }, [highlighted]);
 
   const run = useCallback(
-    async (work: () => Promise<unknown>) => {
+    async (work: () => Promise<unknown>): Promise<boolean> => {
       setActionError(null);
       try {
         await work();
         await reload();
         announce();
+        return true;
       } catch (err) {
         // The store is the authority on what is allowed, so its sentence is
         // shown verbatim rather than replaced with a guess about why.
         setActionError(providerActionMessage(err, "That account change did not go through."));
+        return false;
       }
     },
     [announce, reload],
@@ -341,6 +399,20 @@ export function ProviderAccountsPanel({
     [provider, run],
   );
 
+  const rename = async (instance: ProviderInstance) => {
+    const value = await promptDialog({
+      title: "Rename account",
+      message: `Choose a name for ${accountPhrase(instance)} on ${isThisMachine ? "this computer" : machineName}. Leave it blank to use the email.`,
+      defaultValue: instance.nickname ?? "",
+      placeholder: instance.account?.email,
+      confirmLabel: "Save",
+      allowEmpty: true,
+      validate: (text) => text.trim().length > 60 ? "Use up to 60 characters." : null,
+    });
+    if (value == null) return;
+    const nickname = value.trim().replace(/\s+/g, " ") || null;
+    if (nickname !== (instance.nickname ?? null)) setClaudeSetting(instance, { nickname });
+  };
 
   const signedOutById = useMemo(() => {
     const out = new Map<string, boolean>();
@@ -349,19 +421,61 @@ export function ProviderAccountsPanel({
   }, [instances, provider, snapshot]);
 
   /**
+   * The computer's registry has the default already, and an older DAEX reads
+   * only that. The account's choice follows, so every picker shows the same
+   * one. A cloud computer's accounts are its own: nothing to share.
+   */
+  const shareDefault = async (selection: ConnectionSelection) => {
+    if (!machineFirst || inCloudLane || !connections.signedIn) return;
+    if (connections.lockedReason || !(await connections.makeDefault(selection))) {
+      setActionError("The computer saved this default, but your DAEX account didn’t. Check the default before starting a new chat.");
+      connections.refresh();
+    }
+  };
+
+  /**
    * Picking an account means "use this one": it turns smart balance off when
    * it was on, then makes the account the one new chats start on.
    */
-  const selectAccount = useCallback(
-    async (instance: ProviderInstance) => {
-      const api = pinnedProviderInstances(pinRef.current);
-      if (!api) return;
-      if (!settings.smartBalance && instance.isDefault) return;
-      if (settings.smartBalance && !(await saveSettings({ smartBalance: false }))) return;
-      if (!instance.isDefault) await run(() => api.setDefault({ id: instance.id }));
-    },
-    [run, saveSettings, settings.smartBalance],
-  );
+  const selectAccount = async (instance: ProviderInstance) => {
+    const api = pinnedProviderInstances(pinRef.current);
+    if (!api) return;
+    // Choosing the default account again also turns off "use the API key".
+    const change = !instance.isDefault || settings.preferApiKey === true;
+    if (!smartBalanceActive && !change && (!savedDefault || savedDefault.id === accountConnectionId(instance.id))) return;
+    if (smartBalanceActive && !(await saveSettings({ smartBalance: false }))) return;
+    if (change && !(await run(() => api.setDefault({ id: instance.id })))) return;
+    await shareDefault({ source: ACCOUNT_SOURCE[provider].id, id: accountConnectionId(instance.id) });
+  };
+
+  /** Smart balance picks among the accounts, so no saved connection stays the default. */
+  const saveRouting = async (patch: Partial<ProviderInstanceSettings>): Promise<boolean> => {
+    const saved = await saveSettings(patch);
+    // Second, so a failure can't leave new chats on an account nobody chose.
+    if (saved && patch.smartBalance && savedDefault && !inCloudLane) await connections.clearDefault(savedDefault.source);
+    return saved;
+  };
+
+  const [choosingKey, setChoosingKey] = useState(false);
+  /** New chats use the API key. */
+  const selectKey = async () => {
+    const api = pinnedProviderInstances(pinRef.current);
+    if (!api) return;
+    // The version the person sees now: a key replaced while this saves is not the one they chose.
+    const keyVersion = machineKeys?.storedKeyVersion;
+    if (machineFirst && connections.signedIn && !keyVersion) {
+      setActionError("Update DAEX on this computer and save the key again to confirm its version.");
+      return;
+    }
+    setChoosingKey(true);
+    const saved = await run(async () => {
+      const next = await api.setSettings({ provider, settings: { preferApiKey: true } });
+      // An older host accepts a setting it does not know and saves nothing.
+      if (next.preferApiKey !== true) throw new Error(`Update ${BRAND.NAME} on ${isThisMachine ? "this computer" : machineName} to use an API key for new chats.`);
+    });
+    if (saved && machineKeys) await shareDefault({ source: machineKeys.spec.store, id: keyConnectionId(machineKeys.spec.store), ...(keyVersion ? { keyVersion } : {}) });
+    setChoosingKey(false);
+  };
 
   /**
    * Bring a replaced login back. A copy of THIS account is the natural slot:
@@ -375,7 +489,7 @@ export function ProviderAccountsPanel({
       const slot = instances.find((candidate) => (
         candidate.sameLoginAs === instance.id && !isBaseProviderInstance(candidate)
       ));
-      if (slot) openSheet({ existing: slot });
+      if (slot) openSheet({ existing: slot, email });
       else openSheet({ existing: null, email });
     },
     [instances, openSheet],
@@ -424,6 +538,9 @@ export function ProviderAccountsPanel({
     node.scrollIntoView({ block: "nearest" });
   }, [actionError, error]);
 
+  const suggestion = useKeySuggestion(machineKeys, provider, machineId);
+  const keySheet = useApiKeySheet(machineKeys, signInMachineWords(isThisMachine, machineName), () => onSignInChanged?.());
+
   // No bridge means no accounts to talk about. The page is still complete
   // without this panel, so it says nothing rather than apologising.
   if (bridgeMissing) {
@@ -439,10 +556,7 @@ export function ProviderAccountsPanel({
   const chooseFor = (account: ProviderAccount) => (choosing && picksComputers(provider, account)
     ? { where, account, onSignIn: signInOn(account.kind === "account" ? account.title : null) }
     : null);
-  /**
-   * The account of each card, as the computers list names it. A pass on a cloud computer is DAEX Cloud's, not a
-   * computer's login; on the person's own computer it is that account, used there through its pass.
-   */
+  // Match each account to its entry in the computers list.
   const whereOf = new Map(where
     ? instances.flatMap((instance) => {
         const account = accountOfInstance(where.accounts, instance, where.computerId);
@@ -457,59 +571,9 @@ export function ProviderAccountsPanel({
   // A card shows an account's usage; a saved key, a copy in the account alone and a sign-in that names nobody are slim rows.
   const elsewhereCards = elsewhere.filter((account) => account.kind === "account" && account.named && account.places.length > 0);
   const elsewhereRows = elsewhere.filter((account) => !elsewhereCards.includes(account));
-  const columns = balancedColumns(instances.length + elsewhereCards.length, gridWidth);
   const titles = where?.accounts.map((account) => account.title) ?? [];
   /** Usage is kept per email, so two accounts with one email have none to show apart. */
   const usageEmail = (title: string) => (title.includes("@") && titles.filter((entry) => entry === title).length === 1 ? title : null);
-
-  /** Stops the pass on the page's computer only: the pass stays in the account and on DAEX Cloud. */
-  const stopPassHere = (instance: ProviderInstance, passKey: string) => {
-    const bridge = window.ade?.providerLogins;
-    if (!bridge?.setOnComputer) return;
-    const there = isThisMachine ? "this computer" : machineName;
-    const who = accountPhrase(instance, true);
-    void confirmStopClaudePass({ who, where: there, isThisComputer: isThisMachine }).then((ok) => {
-      if (!ok) return;
-      void run(async () => {
-        const done = await answerChange(
-          {
-            title: `Stop using Claude pass on ${there}?`,
-            providerLabel,
-            where: there,
-            Who: who,
-            inUseConfirmLabel: STOP_CLAUDE_PASS_IN_USE_LABEL,
-          },
-          (more) => bridge.setOnComputer({ provider: "claude", key: passKey, on: false, machineKey: null, ...more }, pin),
-        );
-        if (done?.result === "failed" || done?.result === "in_use" || done?.result === "other_account") throw new Error(done.message);
-        where?.refresh();
-      });
-    });
-  };
-
-  /** A pass account's card: DAEX Cloud's on a cloud computer, the person's choice on their own one. */
-  const passCard = (instance: ProviderInstance) => {
-    const passKey = claudePassKeyOfAccountId(instance.id);
-    if (!passKey) return null;
-    const row = passRows.get(passKey);
-    const state = passAccountLine(row, nowMs);
-    if (passMode === "cloud") return { title: passAccountTitle(row, nowMs), line: <AdeCloudPassLink state={state} /> };
-    if (passMode === "loading") {
-      return {
-        title: passAccountTitle(row, nowMs),
-        line: <span style={{ fontSize: 11, fontFamily: SANS_FONT, color: COLORS.textDim }}>{state.text}</span>,
-      };
-    }
-    const email = instance.account?.email?.trim() || (row && !row.unreadable ? row.email : null);
-    const passPlace: "here" | "there" = isThisMachine ? "here" : "there";
-    // A real sign-in for the same account; the pass steps aside once it works.
-    const onSignInHere = () => openSheet({ existing: null, ...(email ? { email } : {}) });
-    return {
-      title: passAccountTitle(row, nowMs),
-      line: <LocalPassLine state={state} place={passPlace} onSignInHere={onSignInHere} />,
-      local: { place: passPlace, onSignInHere, onStopHere: () => stopPassHere(instance, passKey) },
-    };
-  };
 
   const runRemoveLogin = (email: string, targets: RemoveLoginTarget[]) => void removeOwnLoginFlow({
     provider,
@@ -550,16 +614,70 @@ export function ProviderAccountsPanel({
     });
   };
 
+  const keyHere = machineKeys?.saved?.here === true;
+  // Detection on a Cloud computer says nothing about billing consent.
+  const outsideInUse = (instance: ProviderInstance) =>
+    !(inCloudLane && instance.apiKeyLogin) && instance.isDefault && !keyInUse && !apiDefault && !keyStopped && !choice?.smartBalance;
+  const outsideCount = outside.length + (outside.some((instance) => instance.apiKeyLogin) ? Math.max(0, environmentKeys.length - 1) : environmentKeys.length);
+  const keyCount = !machineKeys ? 0
+    : outsideCount + machineKeys.extra.length + (keyHere ? 1 : 0);
+
+  // Accounts have quotas to compare side by side. Keys have none, so they are rows below the grid.
+  const columns = balancedColumns(cards.length + elsewhereCards.length, gridWidth);
+
   // An empty default account's card has its own Sign in, for the same
   // account: the page's sign-in row would only say it twice while it shows.
   const defaultCard = instances.find((instance) => instance.isDefault);
-  const cardSignsIn = Boolean(defaultCard && !providerInstanceHasAccount(defaultCard));
+  const cardSignsIn = Boolean(defaultCard && !providerInstanceHasAccount(defaultCard) && !providerInstanceUsesOutsideLogin(defaultCard));
+
+  // A copy of another account's login is not a choice of its own, and a signed-out one can't take a chat.
+  const choosable = cards.filter((instance) => !instance.sameLoginAs && signedOutById.get(instance.id) !== true);
+  const accountOptions = [...choosable, ...outside.filter((instance) => !(inCloudLane && instance.apiKeyLogin))].map((instance) => {
+    const id = accountConnectionId(instance.id);
+    return {
+      id, off: !connections.enabled(id),
+      label: instance.nickname ?? (providerInstanceHasAccount(instance) ? providerAccountDisplayName(instance)
+        : `${instance.apiKeyLogin ? "API key" : "Login token"} set outside ${BRAND.NAME}`),
+    };
+  });
+  const keyId = machineKeys ? keyConnectionId(machineKeys.spec.store) : null;
+  const storedVersion = machineKeys?.storedKeyVersion ? { keyVersion: machineKeys.storedKeyVersion } : {};
+  const sources: ConnectionSource[] = [{ ...ACCOUNT_SOURCE[provider], options: accountOptions }];
+  // Smart balance never picks a key, so a key is no choice while that is on (its card says so).
+  if (machineKeys && keyId && !inCloudLane && !smartBalanceActive) {
+    if (keyHere && choice?.usable) {
+      sources.push({ id: machineKeys.spec.store, label: KEY_SOURCE_LABEL[machineKeys.spec.store], options: [{ id: keyId, label: machineKeys.saved!.label, off: !connections.enabled(keyId), ...storedVersion }] });
+    }
+    for (const entry of connections.used) {
+      if (entry.problem) continue;
+      const option = { id: entry.id, label: entry.row.name, off: !connections.enabled(entry.id), ...(entry.row.revision ? { keyVersion: entry.row.revision } : {}) };
+      const source = sources.find((row) => row.id === entry.source);
+      if (source) source.options.push(option);
+      else sources.push({ id: entry.source, label: entry.sourceLabel, options: [option] });
+    }
+  }
+  const defaultAccount = accountOptions.find((option) => defaultCard && option.id === accountConnectionId(defaultCard.id));
+  /** What new chats start on. Null while Smart balance picks, or while nothing is chosen. */
+  const currentId: ConnectionId | null = apiDefault ? apiDefault.id
+    : keyInUse ? keyId : smartBalanceActive || keyStopped ? null : defaultAccount?.id ?? null;
+  const conflictingDefault = !inCloudLane && !!savedDefault && savedDefault.id !== currentId;
+  const currentLabel = sources.flatMap((source) => source.options).find((option) => option.id === currentId)?.label
+    ?? (keyInUse ? machineKeys?.saved?.label : null) ?? "The default connection";
+  const defaultOff = machineFirst && currentId !== null && !loading && !connections.enabled(currentId)
+    // The key's own row says so on the page of a cloud computer.
+    && !(inCloudLane && currentId === keyId);
+  const pickDefault = (selection: ConnectionSelection) => {
+    if (selection.id === keyId) return void selectKey();
+    const instance = instances.find((entry) => accountConnectionId(entry.id) === selection.id);
+    if (instance) void selectAccount(instance);
+    else void connections.makeDefault(selection);
+  };
 
   return (
     <>
       <ProviderPanel
         title="Accounts"
-        count={where ? countedAccounts(where.accounts).length : loginCount}
+        count={where ? countedAccounts(where.accounts).length : machineFirst ? loginCount || undefined : loginCount}
         bodyStyle={{ gap: 12 }}
         lead={signIn}
         hideLeadWhenOpen={cardSignsIn}
@@ -572,6 +690,8 @@ export function ProviderAccountsPanel({
               note="The sign-in runs on the computer you pick. To put an account on more computers, use its list of computers."
               onPick={addOn}
             />
+            {/* DAEX Cloud's key is managed at the top of its tab, for every cloud computer at once. */}
+            {machineKeys && !inCloudLane ? <AddApiKeyButton keys={machineKeys} offered={suggestion.shown} onOpen={keySheet.open} /> : null}
           </>
         }
       >
@@ -584,7 +704,23 @@ export function ProviderAccountsPanel({
           </div>
         ) : null}
 
-        {routing && (shown.smartBalance || shown.autoStart) ? (
+        {machineFirst ? <ConnectionProblems connections={connections} /> : null}
+        {machineFirst && !inCloudLane && !loading && !machineKeys?.loading && (currentId !== null || smartBalanceActive) ? (
+          <DefaultMismatch connections={connections} currentLabel={smartBalanceActive ? "Smart balance" : currentLabel}
+            current={currentId === null ? null : currentId === keyId ? { source: machineKeys!.spec.store, id: currentId, ...storedVersion } : { source: ACCOUNT_SOURCE[provider].id, id: currentId }}
+            savedLabel={sources.flatMap((source) => source.options).find((option) => option.id === connections.savedDefault?.id)?.label ?? null} />
+        ) : null}
+        {inCloudLane ? (
+          <span className="ade-pv-signcard-note">
+            {`On ${BRAND.CLOUD_NAME}, ${provider === "claude" ? "Claude" : "ChatGPT"} subscriptions run in the CLI only. Chats need an API key. A switch here applies to every cloud computer.`}
+          </span>
+        ) : null}
+        {machineFirst ? !cloudKeyStartsChats && !(loading && !instances.length) && (
+          <ConnectionDefaults connections={connections} sources={sources} current={conflictingDefault ? null : currentId} busy={choosingKey || connections.saving}
+            placeholder={smartBalanceActive ? "Smart balance picks" : "Choose a connection"} onPick={pickDefault}>
+            {shown.smartBalance ? <RoutingSwitches shown={shown} settings={settings} saveSettings={saveRouting} /> : null}
+          </ConnectionDefaults>
+        ) : routing && shown.smartBalance ? (
           <div
             style={{
               display: "flex",
@@ -603,10 +739,44 @@ export function ProviderAccountsPanel({
               <span style={{ marginLeft: "auto", fontSize: 11, fontFamily: SANS_FONT, color: COLORS.textDim }}>
                 {settings.smartBalance
                   ? "New chats go to the account furthest behind the pace needed to use its weekly room before it resets."
-                  : "New chats use the account marked New chats."}
+                  : "New chats use the default account."}
               </span>
             ) : null}
           </div>
+        ) : null}
+
+        {defaultOff ? (
+          <Banner layout="inline" model={{
+            id: "provider-default-off", tone: "warning",
+            title: <span data-ph-mask="">{currentLabel} is the default, and it is off for new chats.</span>,
+            ariaLabel: "The default connection is off for new chats",
+            detail: "New chats wait until you turn it on or choose another default.",
+            actions: connections.lockedReason ? [] : [{ label: "Turn it on", variant: "secondary", busy: connections.saving, onClick: () => void connections.setEnabled(currentId, true) }],
+          }} />
+        ) : null}
+        {machineFirst && smartBalanceActive && !apiDefault && choosable.length > 0 && choosable.every((instance) => !connections.enabled(accountConnectionId(instance.id))) ? (
+          <Banner layout="inline" model={{
+            id: "provider-balance-all-off", tone: "warning", title: "Smart balance has no account to pick.",
+            detail: "Every account here is off for new chats. Turn one on, or choose another default.",
+          }} />
+        ) : null}
+        {keyStopped ? (
+          <Banner layout="inline" model={{
+            id: "provider-chosen-key-missing",
+            tone: "warning",
+            title: choice?.rejected
+              ? "New chats are set to use an API key that was rejected."
+              : "New chats are set to use an API key that isn't on this computer.",
+            detail: choice?.rejected ? "Test or replace the key, or choose an account below." : "Choose an account below, or add the key.",
+          }} />
+        ) : null}
+        {machineKeys?.error ? (
+          <Banner layout="inline" model={{
+            id: "provider-key-read", tone: "warning", title: machineKeys.error,
+            actions: [machineKeys.cloudReplacementId || machineKeys.personalCloudAccess
+              ? { label: "Cloud key settings", variant: "secondary", onClick: keySheet.replace }
+              : { label: "Try again", variant: "secondary", onClick: () => void machineKeys.reload() }],
+          }} />
         ) : null}
 
         {loading && instances.length === 0 ? (
@@ -616,8 +786,12 @@ export function ProviderAccountsPanel({
           </div>
         ) : null}
 
+        {machineKeys && !cards.length && !keyCount && !loading && !machineKeys.loading && !machineKeys.error && !shownError && !settings.ownLoginRemoved ? (
+          <span className="text-xs text-muted-fg">Nothing signed in here yet. Add an account{inCloudLane ? "." : " or an API key."}</span>
+        ) : null}
         <div
           ref={gridRef}
+          className="ade-pv-acctgrid"
           style={{
             display: "grid",
             gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))`,
@@ -626,19 +800,22 @@ export function ProviderAccountsPanel({
             alignItems: "stretch",
           }}
         >
-          {instances.map((instance) => {
-            const signedOut = signedOutById.get(instance.id) === true;
+          {cards.map((instance) => {
+            const signedOut = signedOutById.get(instance.id) === true
+              && (!providerInstanceUsesOutsideLogin(instance) || (inCloudLane && instance.apiKeyLogin === true));
             const state: CardState = signedOut
               ? { kind: "signedOut" }
               : instance.sameLoginAs
                 ? { kind: "copy" }
                 : { kind: "ok" };
             const usable = state.kind === "ok";
-            const badge = !usable
+            const connectionId = accountConnectionId(instance.id);
+            const off = machineFirst && !connections.enabled(connectionId);
+            const badge = !usable || cloudKeyStartsChats || apiDefault || conflictingDefault
               ? null
               : settings.smartBalance && shown.smartBalance
-                ? (nextPickId === instance.id ? "Next chat" : null)
-                : instance.isDefault ? "New chats" : null;
+                ? (nextPickId === instance.id && !off ? "Next chat" : null)
+                : instance.isDefault && !keyInUse && !keyStopped ? (off ? "Default is off" : "Default") : null;
             const replaced = replacedNoticeIds.has(instance.id) ? instance.replacedAccount : undefined;
             const replacedNote = replaced ? (
               <Banner
@@ -667,13 +844,25 @@ export function ProviderAccountsPanel({
                   else if (!node && previous && signInAnchorRef.current === previous) signInAnchorRef.current = null;
                 }}
                 highlighted={highlighted?.kind === "instance" && highlighted.id === instance.id}
-                compactionControl={instances.length > 1 ? <CompactionSettings provider={provider} account value={instance.compaction} onChange={async (compaction) => { await window.ade.providerInstances.setSettings({ provider, instanceId: instance.id, settings: { compaction } }, pin); await reload(); }} /> : null}
+                machineFirst={machineFirst}
+                compactionControl={cards.length > 1 || Boolean(instance.compaction) ? (
+                  <CompactionSettings provider={provider} account value={instance.compaction} onChange={async (compaction) => {
+                    await window.ade.providerInstances.setSettings({ provider, instanceId: instance.id, settings: { compaction } }, pin);
+                    await reload();
+                  }} />
+                ) : null}
+                onRename={machineFirst && provider === "claude" ? () => void rename(instance) : undefined}
                 onSetClaudeSetting={provider === "claude" ? setClaudeSetting : undefined}
                 limitRow={accountLimitRow(snapshot, provider, instance, nowMs)}
                 pin={pin}
                 state={state}
                 badge={badge}
-                selectable={usable && !(!settings.smartBalance && instance.isDefault)}
+                badgeTone={off ? "warning" : "accent"}
+                off={off}
+                control={machineFirst && state.kind !== "copy" ? <ConnectionSwitch connections={connections} id={connectionId} name={instance.nickname ?? providerAccountName(instance)} /> : null}
+                offNote={off ? <ConnectionOffNote connections={connections} id={connectionId} /> : null}
+                selectable={usable && !cloudKeyStartsChats && (smartBalanceActive || conflictingDefault
+                  || !instance.isDefault || (machineFirst && !inCloudLane && (settings.preferApiKey === true || apiDefault !== null)))}
                 nowMs={nowMs}
                 reducedMotion={reducedMotion}
                 onSelect={() => void selectAccount(instance)}
@@ -683,7 +872,6 @@ export function ProviderAccountsPanel({
                 places={state.kind !== "copy" && whereOf.has(instance.id)
                   ? <AccountPlaces provider={provider} account={providerAccountName(instance)} places={whereOf.get(instance.id)!.places} choose={chooseFor(whereOf.get(instance.id)!)} />
                   : null}
-                pass={passCard(instance)}
               />
             );
           })}
@@ -705,16 +893,56 @@ export function ProviderAccountsPanel({
               highlighted={highlighted?.kind === "account" && highlighted.id === account.id}
             />
           ))}
-          {settings.ownLoginRemoved ? (
-            <div style={{ display: "flex", alignItems: "center", gap: 6, padding: "2px 4px", fontSize: 11, fontFamily: SANS_FONT, color: COLORS.textDim, whiteSpace: "nowrap" }}>
-              <EyeSlash size={12} aria-hidden />
-              <span>A removed login is hidden</span>
-              <button type="button" className="kit-btn kit-btn-ghost" data-size="xs" onClick={restoreOwnLogin}>
-                Use again
-              </button>
-            </div>
-          ) : null}
         </div>
+
+        {machineKeys && (keyCount || suggestion.shown) ? (
+          <div className="ade-pv-signcards">
+            <ApiKeyAccountCard keys={machineKeys} connections={connections} inUse={keyInUse} busy={choosingKey}
+              blockedReason={choice?.smartBalance ? SMART_BALANCE_BLOCKS_KEY : null}
+              onSelect={() => void selectKey()} onManage={keySheet.open} onReplace={keySheet.replace} />
+            {outside.map((instance) => {
+              const row = instance.apiKeyLogin ? environmentKeys[0] : undefined;
+              const inUse = !conflictingDefault && outsideInUse(instance);
+              const connectionId = accountConnectionId(instance.id);
+              const name = instance.environmentLogin ? `${providerLabel} login token` : machineKeys.spec.name;
+              return (
+                <EnvironmentKeyCard key={instance.id} inUse={inUse} detectedOnCloud={inCloudLane && instance.apiKeyLogin}
+                  off={!connections.enabled(connectionId)}
+                  control={<ConnectionSwitch connections={connections} id={connectionId} name={name} />}
+                  note={<ConnectionOffNote connections={connections} id={connectionId} />}
+                  name={name}
+                  envVar={instance.environmentLogin ? "CLAUDE_CODE_OAUTH_TOKEN" : row?.envVar ?? null}
+                  tail={row?.maskedTail ?? null}
+                  onSelect={instance.isDefault && !settings.preferApiKey && !choice?.smartBalance && !apiDefault ? null : () => void selectAccount(instance)}
+                  blockedReason={choice?.smartBalance ? "Turn off Smart balance to use this login for new chats." : null} />
+              );
+            })}
+            {environmentKeys.slice(outside.some((instance) => instance.apiKeyLogin) ? 1 : 0).map((row) => (
+              <EnvironmentKeyCard key={`${row.source}:${row.credentialId}:${row.envVar ?? ""}`} name={machineKeys.spec.name} envVar={row.envVar ?? null} tail={row.maskedTail ?? null} inUse={false} detectedOnCloud={inCloudLane} />
+            ))}
+            <ExtraKeyCards keys={machineKeys} connections={connections} placeName={signInMachineWords(isThisMachine, machineName)} onChanged={onSignInChanged} />
+            {suggestion.shown ? (
+              <ApiKeySuggestionCard keys={machineKeys} onDismiss={suggestion.dismiss} placeName={signInMachineWords(isThisMachine, machineName)}
+                onManage={keySheet.open} onAdded={onSignInChanged} />
+            ) : null}
+          </div>
+        ) : null}
+        {/* DAEX Cloud's saved connections are at the top of its tab, for every cloud computer at once. */}
+        {machineFirst && !inCloudLane ? (
+          <div className="ade-pv-signcards">
+            <ConnectionRows connections={connections}
+              defaultBlockedReason={smartBalanceActive ? "Turn off Smart balance to make this the default for new chats." : null} />
+          </div>
+        ) : null}
+        {settings.ownLoginRemoved ? (
+          <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11, fontFamily: SANS_FONT, color: COLORS.textDim, whiteSpace: "nowrap" }}>
+            <EyeSlash size={12} aria-hidden />
+            <span>A removed login is hidden</span>
+            <button type="button" className="kit-btn kit-btn-ghost" data-size="xs" onClick={restoreOwnLogin}>
+              Use again
+            </button>
+          </div>
+        ) : null}
 
         {where ? (
           <AccountRows
@@ -728,6 +956,7 @@ export function ProviderAccountsPanel({
 
       {/* Outside the panel: a folded panel must still open its own sheet. */}
       {signInSheet.element}
+      {keySheet.element}
     </>
   );
 }

@@ -1,14 +1,13 @@
 import Foundation
 import SwiftUI
 
-/// Free models: models a person can chat with without any paid plan, account
-/// or key. The picker's Free page lists them, a machine with nothing signed in
-/// starts new chats on one, and a new person's sign-in card offers them.
+/// Free models let a person chat without their own provider account or key.
+/// The picker, new chats and the sign-in card use this catalog.
 ///
 /// Mirrors `apps/desktop/src/shared/freeModels.ts` (the rule, badges, sources
 /// and `pickFreeDefaultModelId`) and `apps/desktop/src/shared/adeFreeModels.ts`
 /// (the ADE Free Models table); keep them together. Two sources: OpenCode Zen's
-/// free tier, served only to OpenCode, and ADE Free Models (Gravity's models,
+/// free tier, served only to OpenCode, and DAEX Free Models (models
 /// paid for by the sponsored cards in their chats, so they are ad-supported).
 /// Rows carry a source and a badge, so each source is a tab on the Free page.
 
@@ -58,7 +57,7 @@ func workFreeModelSourceLabel(_ source: String) -> String {
 /// Who made a DAEX Free Model (`AdeFreeModelMaker`): its name on the row, and
 /// the key its logo goes by in `providerAssetName`.
 enum WorkAdeFreeModelMaker: String, Equatable {
-  case deepseek, zai, openai, meta
+  case deepseek, zai, openai, meta, minimax, anthropic, particle
 
   var label: String {
     switch self {
@@ -66,23 +65,67 @@ enum WorkAdeFreeModelMaker: String, Equatable {
     case .zai: return "Z.ai"
     case .openai: return "OpenAI"
     case .meta: return "Meta"
+    case .minimax: return "MiniMax"
+    case .anthropic: return "Anthropic"
+    case .particle: return "Particle"
     }
   }
 
   /// `openai` folds to Codex's mark on this app's rows, so OpenAI's own has its own key.
-  var logoKey: String { self == .openai ? workOpenAIMakerLogoKey : rawValue }
+  var logoKey: String {
+    switch self {
+    case .openai: return workOpenAIMakerLogoKey
+    case .anthropic: return "maker-anthropic"
+    default: return rawValue
+    }
+  }
 }
 
-/// How fast a model uses the day's allowance (`AdeFreeModelCost`). Words, never prices.
+/// Relative use of the daily free limit. Both low-cost tiers share one bar.
 enum WorkAdeFreeModelCost: Equatable {
   case veryLow, low, medium, high
 
   var label: String {
     switch self {
-    case .veryLow: return "Very low cost"
-    case .low: return "Low cost"
-    case .medium: return "Medium cost"
-    case .high: return "High cost"
+    case .veryLow, .low: return "Low usage"
+    case .medium: return "Med usage"
+    case .high: return "High usage"
+    }
+  }
+
+  fileprivate var gauge: (bars: Int, tint: Color) {
+    switch self {
+    case .veryLow, .low: return (1, ADEColor.success)
+    case .medium: return (2, ADEColor.warning)
+    case .high: return (3, ADEColor.danger)
+    }
+  }
+}
+
+/// The same usage indicator on selectable, Plus and recovery rows.
+struct WorkFreeModelUsage: View {
+  let cost: WorkAdeFreeModelCost
+  let unlimited: Bool
+
+  var body: some View {
+    if unlimited {
+      ADEKitTag(text: "Unlimited", tone: .ok, keepsCase: true)
+    } else {
+      let gauge = cost.gauge
+      HStack(spacing: 4) {
+        HStack(alignment: .bottom, spacing: 2) {
+          ForEach(1...3, id: \.self) { bar in
+            RoundedRectangle(cornerRadius: 1)
+              .fill(bar <= gauge.bars ? gauge.tint : ADEColor.textMuted.opacity(0.28))
+              .frame(width: 3, height: CGFloat(2 + 3 * bar))
+          }
+        }
+        .accessibilityHidden(true)
+        Text(cost.label)
+          .font(.caption2.weight(.medium))
+          .foregroundStyle(ADEColor.textSecondary)
+      }
+      .fixedSize()
     }
   }
 }
@@ -95,6 +138,9 @@ struct WorkAdeFreeModel: Equatable {
   let cost: WorkAdeFreeModelCost
   /// Wears a "New" tag in the picker. Cleared a few weeks after its release.
   var isNew = false
+  var paidOnly: Bool = false
+  var contextWindow = 128_000
+  var maxOutputTokens = 32_000
   /// The alias of the model that took this one's place: the picker leaves this
   /// one out wherever the newer one runs.
   var replacedBy: String? = nil
@@ -114,6 +160,7 @@ let workAdeFreeOpenCodeProviderId = "ade-free"
 
 /// The last release without the models DAEX's own key runs (`BEFORE_OWN_KEY_MODELS`).
 private let workBeforeOwnKeyModels = "1.2.147-beta.1"
+private let workBeforeExpandedFreeModels = "1.2.154-beta.13"
 
 /// In the picker's order: the one that uses the day's allowance slowest first.
 /// What a new chat starts on is `workAdeFreeDefaultAliases`, never this order.
@@ -129,21 +176,41 @@ let workAdeFreeModels: [WorkAdeFreeModel] = [
   ),
   WorkAdeFreeModel(
     alias: "deepseek-v4.1-flash", displayName: "DeepSeek V4.1 Flash 1017", maker: .deepseek, cost: .veryLow,
-    replacedBy: "deepseek-v4.1-flash-1214",
     reasoningTiers: ["none", "low", "high", "max"], defaultReasoningEffort: "high"
   ),
   WorkAdeFreeModel(
-    alias: "muse-ember-1.1", displayName: "Muse Ember 1.1", maker: .meta, cost: .low, isNew: true,
+    alias: "muse-ember-1.1", displayName: "Muse Ember 1.1", maker: .meta, cost: .veryLow, isNew: true,
     reasoningTiers: ["minimal", "low", "medium", "high", "xhigh", "max"], defaultReasoningEffort: "high",
     afterRelease: workBeforeOwnKeyModels
   ),
   WorkAdeFreeModel(
-    alias: "gpt-6.1-terra", displayName: "GPT-6.1 Terra", maker: .openai, cost: .medium, isNew: true,
+    alias: "minimax-m3.1-flash", displayName: "MiniMax M3.1 Flash", maker: .minimax, cost: .veryLow, isNew: true,
+    reasoningTiers: ["low", "medium", "high"], defaultReasoningEffort: "medium",
+    afterRelease: workBeforeExpandedFreeModels
+  ),
+  WorkAdeFreeModel(
+    alias: "gpt-6-luna", displayName: "GPT-6 Luna", maker: .openai, cost: .veryLow, isNew: true,
+    reasoningTiers: ["low", "medium", "high", "xhigh", "max"], defaultReasoningEffort: "medium",
+    afterRelease: workBeforeExpandedFreeModels
+  ),
+  WorkAdeFreeModel(
+    alias: "claude-haiku-5-5", displayName: "Claude Haiku 5.5", maker: .anthropic, cost: .veryLow, isNew: true,
+    contextWindow: 80_000, maxOutputTokens: 16_000,
+    reasoningTiers: ["low", "medium", "high", "max"], defaultReasoningEffort: "medium",
+    afterRelease: workBeforeExpandedFreeModels
+  ),
+  WorkAdeFreeModel(
+    alias: "particle-1", displayName: "Particle-1", maker: .particle, cost: .low, isNew: true, paidOnly: true,
+    reasoningTiers: ["low", "medium", "high"], defaultReasoningEffort: "high",
+    afterRelease: workBeforeExpandedFreeModels
+  ),
+  WorkAdeFreeModel(
+    alias: "gpt-6.1-terra", displayName: "GPT-6.1 Terra", maker: .openai, cost: .medium, isNew: true, paidOnly: true,
     reasoningTiers: ["none", "low", "medium", "high", "xhigh", "max"], defaultReasoningEffort: "medium",
     afterRelease: workBeforeOwnKeyModels
   ),
   WorkAdeFreeModel(
-    alias: "gpt-6.2-sol", displayName: "GPT-6.2 Sol", maker: .openai, cost: .high, isNew: true,
+    alias: "gpt-6.2-sol", displayName: "GPT-6.2 Sol", maker: .openai, cost: .high, isNew: true, paidOnly: true,
     reasoningTiers: ["low", "medium", "high", "xhigh", "max"], defaultReasoningEffort: "low",
     afterRelease: workBeforeOwnKeyModels
   ),
@@ -212,19 +279,23 @@ func workAdeFreeDayIsUsed(_ message: String) -> Bool {
 }
 
 /// A refusal of one DAEX Free Model while others run (`adeFreeModelsRefusal.ts`),
-/// by the server's code: no ad could be served on this connection, an account
-/// without GitHub used its smaller day, or the model's day is over.
+/// by the server's code for ad delivery, verification, plan or usage limits.
 enum WorkAdeFreeHeldRefusal: String {
   case noAds = "free_models_no_ads"
   case connectGitHub = "free_models_connect_github"
   case modelDayOver = "free_models_limit"
+  case planRequired = "free_models_plan_required"
+  /// Ads are off for the account: a no, or no yes yet where one is needed first.
+  case consent = "free_models_consent"
 
   /// The card's title; the first two are the host's too (`adeFreeModelsHeldPresentation`).
   var title: String {
     switch self {
+    case .consent: return "Ads are off"
     case .noAds: return "This model needs ads"
-    case .connectGitHub: return "Connect GitHub to keep going"
-    case .modelDayOver: return "Today's free use is over"
+    case .connectGitHub: return "Free model limit reached"
+    case .planRequired: return "Included with \(Brand.name) Plus"
+    case .modelDayOver: return "Daily free limit reached"
     }
   }
 }
@@ -236,8 +307,20 @@ func workAdeFreeHeldRefusal(message: String, detail: String?) -> WorkAdeFreeHeld
   func carries(_ refusal: WorkAdeFreeHeldRefusal) -> Bool {
     message.contains(refusal.rawValue) || detail?.contains(refusal.rawValue) == true
   }
+  if workAdeFreeDayIsUsed(message) { return .modelDayOver }
+  if carries(.consent) {
+    // The same code also says that tracking is off on the watching iPhone, or that the
+    // account's email couldn't be read. Turning ads on fixes neither: the host's words stand.
+    let otherCause = [message, detail ?? ""].contains {
+      $0.localizedCaseInsensitiveContains("need tracking allowed") || $0.localizedCaseInsensitiveContains("couldn't read your account's email")
+    }
+    return otherCause ? nil : .consent
+  }
+  if carries(.planRequired) || message.contains("This free model is included with \(Brand.name) Plus") { return .planRequired }
   if carries(.noAds) { return .noAds }
   if carries(.connectGitHub) { return .connectGitHub }
+  if message.localizedCaseInsensitiveContains("used today's allowance for this model") { return .modelDayOver }
+  if carries(.modelDayOver), message.localizedCaseInsensitiveContains("daily free limit reached") { return .modelDayOver }
   let dayOver = message.range(of: "(comes back|resets) \(workAdeFreeResetWords)", options: [.regularExpression, .caseInsensitive]) != nil
   return carries(.modelDayOver) && dayOver ? .modelDayOver : nil
 }
@@ -311,17 +394,43 @@ func workPickFreeDefaultModelId(freeModelIds: [String], preferred: [String]) -> 
   return candidates.first
 }
 
+/// What a person's send on a DAEX Free Model does first (the desktop's
+/// `confirmFreeModelSend`, plus Apple's tracking question). Where the account
+/// needs no yes first, its state already says `granted`.
+enum WorkFreeModelsSendStep: Equatable {
+  /// It may go.
+  case send
+  /// Agreed, and Apple's question was never answered on this iPhone: ask it, then look again.
+  case askTracking
+  /// Ads are off: nothing is sent, and `WorkFreeModelsAdsOffCard` shows the ways on.
+  case adsOff
+  /// Only the person can go on: the gate sheet (the lock, the ads question, or tracking off).
+  case sheet
+}
+
+/// `turningOn`: the person tapped Turn ads on, so an earlier no is asked again.
+func workFreeModelsSendStep(_ free: CloudFreeModelsState, tracking: String, turningOn: Bool) -> WorkFreeModelsSendStep {
+  if free.locked != nil { return .sheet }
+  if free.granted {
+    switch tracking {
+    case CloudSponsoredTracking.authorized: return .send
+    case CloudSponsoredTracking.notDetermined: return .askTracking
+    default: return .sheet
+    }
+  }
+  return free.consent == CloudSponsoredState.declined && !turningOn ? .adsOff : .sheet
+}
+
 /// OpenCode Zen's free model a new chat starts on when nothing else is
 /// preferred (`FREE_MODEL_FALLBACK_DEFAULT_ID` in `shared/modelRegistry.ts`).
 let workFreeModelFallbackDefaultId = "opencode/opencode/big-pickle"
 
 /// What the account has to run a chat with on DAEX Cloud (`CloudSignInFacts`
 /// in `shared/freeModels.ts`): DAEX Cloud's sign-ins not all switched off, a
-/// saved DAEX Cloud key, a Claude pass, a carried sign-in that reaches DAEX Cloud.
+/// saved DAEX Cloud key, a carried sign-in that reaches DAEX Cloud.
 struct WorkCloudSignInFacts: Equatable {
   let signInsEnabled: Bool
   let savedKey: Bool
-  let claudePass: Bool
   let signInOn: Bool
 
   /// From `GET /cloud/sign-ins` (`cloudSignInFactsOfSignIns`). Nil when not
@@ -332,7 +441,6 @@ struct WorkCloudSignInFacts: Equatable {
     guard let signIns, !signIns.unknown, !signIns.carried.isEmpty else { return nil }
     signInsEnabled = signIns.carriedOn?.enabled ?? true
     savedKey = signIns.signIns.contains(where: { $0.saved })
-    claudePass = signIns.claudePasses > 0
     signInOn = (signIns.carriedOn?.providers ?? signIns.carried).values.contains(true)
   }
 }
@@ -343,22 +451,29 @@ struct WorkCloudSignInFacts: Equatable {
 /// DAEX Cloud chat on a free model.
 func workCloudNothingSignedIn(_ facts: WorkCloudSignInFacts?) -> Bool? {
   guard let facts, facts.signInsEnabled else { return nil }
-  return !facts.savedKey && !facts.claudePass && !facts.signInOn
+  return !facts.savedKey && !facts.signInOn
 }
 
-/// The free model a new DAEX Cloud chat starts on when the account has
-/// nothing to run one with there, or nil (`cloudChatFreeDefaultModelId` in
-/// `shared/freeModels.ts`): the first of `workAdeFreeDefaultAliases` DAEX Cloud
-/// lists while they run for this person, their day has room left and they have not
-/// said no (the first message asks, in `submitOnCloud`), else OpenCode Zen's
-/// (`workZenFreeDefaultModelId`).
+/// The server can exempt a hosted model from the bar while it has capacity.
+func workDaexFreeModelSkipsBar(_ modelId: String, free: CloudFreeModelsState?) -> Bool {
+  guard let id = workAdeFreeModel(modelId: modelId)?.id else { return false }
+  return free?.noBarModelIds?.contains(id) == true
+}
+
+/// Consent is checked separately because a new chat can ask on first send.
+func workDaexFreeModelsRunNow(_ free: CloudFreeModelsState, now: Date = Date()) -> Bool {
+  guard free.available, free.locked == nil, free.throttle != CloudFreeModelsState.paused else { return false }
+  return free.usage?.at(now).leftPercent != 0 || free.noBarModelIds?.isEmpty == false
+}
+
+/// Mirror cloudChatFreeDefaultModelId. At zero, skip any preference that would need the bar.
 func workCloudFreeDefaultModelId(freeModels: CloudFreeModelsState?, listedModelIds: [String]) -> String? {
-  if let freeModels, freeModels.available, freeModels.locked == nil,
-     freeModels.throttle != CloudFreeModelsState.paused,
-     freeModels.consent != CloudSponsoredState.declined,
-     freeModels.usage.map({ $0.at(Date()).leftPercent > 0 }) ?? true {
+  let now = Date()
+  if let freeModels, workDaexFreeModelsRunNow(freeModels, now: now), freeModels.consent != CloudSponsoredState.declined {
+    let empty = freeModels.usage?.at(now).leftPercent == 0
     for alias in workAdeFreeDefaultAliases {
-      if let id = listedModelIds.first(where: { workAdeFreeModel(modelId: $0)?.alias == alias }) { return id }
+      if let id = listedModelIds.first(where: { workAdeFreeModel(modelId: $0)?.alias == alias }),
+         !empty || workDaexFreeModelSkipsBar(id, free: freeModels) { return id }
     }
   }
   return workZenFreeDefaultModelId(listedModelIds: listedModelIds)
@@ -479,7 +594,7 @@ func workAdeFreeAccountModelOptions(_ state: CloudFreeModelsState) -> [WorkModel
       AgentChatModelInfo(
         id: model.id,
         displayName: model.displayName,
-        description: "Ad-supported, free on any plan",
+        description: model.paidOnly ? "Ad-supported on Plus, Pro and Max" : "Ad-supported on every plan",
         isDefault: false,
         reasoningEfforts: model.reasoningTiers.map { AgentChatModelReasoningEffort(effort: $0, description: "\($0) reasoning") },
         defaultReasoningEffort: model.defaultReasoningEffort,
@@ -576,11 +691,11 @@ final class WorkFreeModelsStatusStore: ObservableObject {
   #endif
 
   /// The machine behind a host: the connection object and the machine it
-  /// talks to (the primary connection can move to another machine).
+  /// talks to (the project connection can move to another machine).
   static func key(for host: ProviderAccountsHost) -> String {
     let machine: String
     if let sync = host as? SyncService {
-      machine = sync.focusedMachineKey ?? "focused"
+      machine = sync.workspaceMachineKey ?? "focused"
     } else if let connection = host as? MachineConnection {
       machine = connection.machineKey
     } else {
@@ -659,7 +774,7 @@ final class WorkFreeModelsStatusStore: ObservableObject {
 }
 
 /// The model catalog of the machine behind `host`, or nil when it cannot be
-/// read. The primary connection reads its project catalog; another machine
+/// read. The project connection reads its project catalog; another machine
 /// its machine-wide one. Free-model reads use this, so they go to the same
 /// machine as the free-models status and the OpenCode download.
 @MainActor
@@ -733,6 +848,28 @@ struct WorkPinnedToolStatus: Decodable, Equatable {
   var failureReason: String?
   var message: String?
   var fetchAllowed: Bool?
+
+  /// Percent of a download that reports its size, else nil.
+  var percent: Int? {
+    guard let receivedBytes, let totalBytes, totalBytes > 0 else { return nil }
+    return min(100, max(0, Int(receivedBytes / totalBytes * 100)))
+  }
+}
+
+/// Where a provider's agent stands on `host`, or nil when the machine is out of
+/// reach or too old to say. `picked`: the person just chose one of its models,
+/// so the machine starts to get a missing agent before the first message;
+/// `cli` when that choice is for a terminal session.
+@MainActor
+func workPinnedToolStatus(provider: String, host: ProviderAccountsHost, picked: Bool = false, cli: Bool = false) async -> WorkPinnedToolStatus? {
+  guard host.providerAccountsConnected, host.supportsProviderAccountsAction("ai.pinnedToolStatus") else { return nil }
+  var args: [String: Any] = ["provider": provider]
+  if picked { args["picked"] = true }
+  if cli { args["cli"] = true }
+  guard let raw = try? await host.runProviderAccountsCommand("ai.pinnedToolStatus", args: args),
+        let data = try? JSONSerialization.data(withJSONObject: raw)
+  else { return nil }
+  return try? JSONDecoder().decode(WorkPinnedToolStatus.self, from: data)
 }
 
 /// The Free page's setup when the chat's machine has no free models yet:
@@ -1058,15 +1195,14 @@ struct WorkFreeModelsSetupPane: View {
 /// The one-time sheet before a person's first ADE Free Model: they are free
 /// because each chat that uses one shows sponsored cards, and what Gravity
 /// receives. Agree saves the account's yes (`PUT /cloud/free-models/consent`),
-/// on every device at once; Not now picks nothing (and saves the no when
-/// `onDecline` is set: the first message of a DAEX Cloud chat).
+/// on every device at once; Disable ads saves the no and picks nothing.
+/// Swiping the sheet away answers nothing.
 struct WorkFreeModelsConsentSheet: View {
   let modelName: String
   /// Saves the yes: nil when it worked, else the sentence to show.
   let onAgree: @MainActor () async -> String?
-  let onNotNow: () -> Void
-  /// Saves the no instead of only closing: nil when it worked, else the sentence to show.
-  var onDecline: (@MainActor () async -> String?)? = nil
+  /// Saves the no: nil when it worked, else the sentence to show.
+  let onDecline: @MainActor () async -> String?
   @State private var busy = false
   @State private var error: String?
 
@@ -1084,16 +1220,18 @@ struct WorkFreeModelsConsentSheet: View {
             Text(CloudFreeModelsState.sheetTitle)
               .font(.system(size: 15, weight: .semibold))
               .foregroundStyle(ADEColor.textPrimary)
-            Text(modelName)
-              .font(.system(size: 12.5))
-              .foregroundStyle(ADEColor.textSecondary)
+            if !modelName.isEmpty {
+              Text(modelName)
+                .font(.system(size: 12.5))
+                .foregroundStyle(ADEColor.textSecondary)
+            }
           }
           .fixedSize(horizontal: false, vertical: true)
         }
         VStack(alignment: .leading, spacing: 8) {
           fact("gift", CloudFreeModelsState.sheetLead)
           fact("megaphone", CloudFreeModelsState.sheetAds)
-          fact("point.3.connected.trianglepath.dotted", CloudFreeModelsState.sheetGravity)
+          fact("point.3.connected.trianglepath.dotted", CloudFreeModelsState.sheetPartner)
           fact("lock.open", CloudFreeModelsState.sheetPrivate)
           fact("hand.raised", CloudFreeModelsState.sheetIPhoneTracking)
         }
@@ -1105,7 +1243,7 @@ struct WorkFreeModelsConsentSheet: View {
         HStack(spacing: 8) {
           WorkSponsoredCTA(title: "Agree", primary: true) { agree() }
             .disabled(busy)
-          WorkSponsoredCTA(title: "Not now") { notNow() }
+          WorkSponsoredCTA(title: "Disable ads") { disableAds() }
             .disabled(busy)
         }
       }
@@ -1139,6 +1277,7 @@ struct WorkFreeModelsConsentSheet: View {
     guard !busy else { return }
     busy = true
     error = nil
+    let generation = AccountCloudStore.shared.generation
     Task { @MainActor in
       // Apple's question first, while the line that explains it is still on screen (once;
       // nothing if already answered): if the user denies tracking, do NOT save consent
@@ -1148,13 +1287,18 @@ struct WorkFreeModelsConsentSheet: View {
         busy = false
         return
       }
+      // Another account signed in while Apple's question was up: its answer is its own.
+      guard generation == AccountCloudStore.shared.generation else {
+        error = "You signed in to another account. Try again."
+        busy = false
+        return
+      }
       error = await onAgree()
       busy = false
     }
   }
 
-  private func notNow() {
-    guard let onDecline else { return onNotNow() }
+  private func disableAds() {
     guard !busy else { return }
     busy = true
     error = nil
@@ -1179,11 +1323,13 @@ struct WorkFreeModelsGateSheet: View {
   /// Unlocked, and the person already agreed: pick the model.
   let onReady: () -> Void
   let onClose: () -> Void
-  /// Not now saves the no (`WorkFreeModelsConsentSheet.onDecline`); nil only closes.
-  var onDecline: (@MainActor () async -> String?)? = nil
-  /// Local-only switch to OpenCode Zen from the tracking-off recovery sheet.
-  /// Never revokes an already-granted account consent on the server.
+  /// After Disable ads saved the no; nil closes.
+  var onDeclined: (() -> Void)? = nil
+  /// Local-only switch to OpenCode Zen from the tracking-off recovery sheet; nil
+  /// leaves the choice out. Never revokes an already-granted account consent on the server.
   var onSwitchToOpenCodeZen: (@MainActor () async -> Void)? = nil
+  /// A send, not Turn ads on: an earlier no stands once the models unlock.
+  var keepsNo = false
   @ObservedObject private var accountStore = AccountCloudStore.shared
   @ObservedObject private var sponsoredStore = CloudSponsoredStore.shared
   @Environment(\.scenePhase) private var scenePhase
@@ -1192,6 +1338,7 @@ struct WorkFreeModelsGateSheet: View {
     case locked(CloudFreeModelsLock)
     case trackingOff
     case consent
+    case declined
     case ready
     case gone
 
@@ -1200,6 +1347,7 @@ struct WorkFreeModelsGateSheet: View {
       case .locked: return "locked"
       case .trackingOff: return "tracking_off"
       case .consent: return "consent"
+      case .declined: return "declined"
       case .ready: return "ready"
       case .gone: return "gone"
       }
@@ -1209,6 +1357,7 @@ struct WorkFreeModelsGateSheet: View {
   private var phase: Phase {
     guard let state = accountStore.account?.freeModels, state.lists(modelId) else { return .gone }
     if let lock = state.locked { return .locked(lock) }
+    if keepsNo, state.consent == CloudSponsoredState.declined { return .declined }
     let tracking = sponsoredStore.tracking
     if tracking != CloudSponsoredTracking.authorized && tracking != CloudSponsoredTracking.notDetermined {
       return .trackingOff
@@ -1226,18 +1375,14 @@ struct WorkFreeModelsGateSheet: View {
       case .locked(let lock):
         WorkFreeModelsLockSheet(lock: lock, modelName: modelName, onDone: onClose)
       case .trackingOff:
-        WorkTrackingOffRecoverySheet(
-          onSwitchToOpenCodeZen: {
-            if let onSwitchToOpenCodeZen {
-              await onSwitchToOpenCodeZen()
-            } else {
-              onClose()
-            }
-          }
-        )
+        WorkTrackingOffRecoverySheet(onSwitchToOpenCodeZen: onSwitchToOpenCodeZen)
       case .consent:
-        WorkFreeModelsConsentSheet(modelName: modelName, onAgree: onAgree, onNotNow: onClose, onDecline: onDecline)
-      case .ready, .gone:
+        WorkFreeModelsConsentSheet(modelName: modelName, onAgree: onAgree, onDecline: {
+          if let failure = await cloudSaveFreeModelsAnswer(CloudSponsoredState.declined) { return failure }
+          if let onDeclined { onDeclined() } else { onClose() }
+          return nil
+        })
+      case .declined, .ready, .gone:
         ProgressView()
           .controlSize(.small)
           .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1251,6 +1396,7 @@ struct WorkFreeModelsGateSheet: View {
     }
     .task(id: phase.key) {
       switch phase {
+      case .declined: (onDeclined ?? onClose)()
       case .ready: onReady()
       case .gone: onClose()
       default: break
@@ -1266,14 +1412,14 @@ struct WorkFreeModelsGateSheet: View {
 /// 2. Switch to OpenCode Zen (free, no ads or tracking, with OpenCode mark)
 /// 3. Use your own AI subscription (Claude, Codex, Copilot, Cursor…) right from iPhone
 struct WorkTrackingOffRecoverySheet: View {
-  let onSwitchToOpenCodeZen: @MainActor () async -> Void
-  /// Invoked when ATT tracking becomes authorized (prompt accepted or enabled in Settings).
-  /// Leave nil inside `WorkFreeModelsGateSheet` so its phase transition advances to `.ready` / `onReady()`.
-  var onAuthorized: (() -> Void)? = nil
+  /// Nil leaves the choice out, where there is no message to send on it. Tracking
+  /// becoming allowed is `WorkFreeModelsGateSheet`'s to act on.
+  let onSwitchToOpenCodeZen: (@MainActor () async -> Void)?
 
   @ObservedObject private var sponsoredStore = CloudSponsoredStore.shared
   @State private var switching = false
   @State private var providerSignInOpen = false
+  private var restricted: Bool { sponsoredStore.tracking == CloudSponsoredTracking.restricted }
 
   var body: some View {
     ScrollView {
@@ -1283,7 +1429,10 @@ struct WorkTrackingOffRecoverySheet: View {
             .font(.headline)
             .foregroundStyle(ADEColor.textPrimary)
             .fixedSize(horizontal: false, vertical: true)
-          Text("\(Brand.name) shows ads to pay for free models, and iPhone requires tracking permission to load them. Your message is kept.")
+          // Restricted (Screen Time, a managed iPhone): no switch in Settings to send the person to.
+          Text(restricted
+            ? "\(Brand.name) shows ads to pay for free models, and they need tracking, which is restricted on this iPhone. Your message is kept."
+            : "\(Brand.name) shows ads to pay for free models, and iPhone requires tracking permission to load them. Your message is kept.")
             .font(.subheadline)
             .foregroundStyle(ADEColor.textSecondary)
             .fixedSize(horizontal: false, vertical: true)
@@ -1291,60 +1440,59 @@ struct WorkTrackingOffRecoverySheet: View {
 
         // Option 1 (Primary filled): Allow tracking so ad-supported free models can run.
         let canPromptTracking = sponsoredStore.tracking == CloudSponsoredTracking.notDetermined
-        Button {
-          ProductAnalytics.shared.captureOnboardingAction(.freeModelsTrackingRecovery, outcome: ADEAnalyticsTrackingRecoveryOutcome.settings.rawValue)
-          if canPromptTracking {
-            Task { @MainActor in
-              await sponsoredStore.askTrackingOnce()
-              if sponsoredStore.tracking == CloudSponsoredTracking.authorized {
-                onAuthorized?()
+        if !restricted {
+          Button {
+            ProductAnalytics.shared.captureOnboardingAction(.freeModelsTrackingRecovery, outcome: ADEAnalyticsTrackingRecoveryOutcome.settings.rawValue)
+            if canPromptTracking {
+              Task { @MainActor in await sponsoredStore.askTrackingOnce() }
+            } else if let url = URL(string: UIApplication.openSettingsURLString) {
+              UIApplication.shared.open(url)
+            }
+          } label: {
+            HStack(spacing: 12) {
+              VStack(alignment: .leading, spacing: 2) {
+                Text(canPromptTracking ? "Allow tracking" : "Turn on tracking in Settings")
+                  .font(.subheadline.weight(.semibold))
+                  .foregroundStyle(.white)
+                Text("Loads ads so \(Brand.name) free models work")
+                  .font(.caption)
+                  .foregroundStyle(Color.white.opacity(0.84))
+                  .fixedSize(horizontal: false, vertical: true)
               }
-            }
-          } else if let url = URL(string: UIApplication.openSettingsURLString) {
-            UIApplication.shared.open(url)
-          }
-        } label: {
-          HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-              Text(canPromptTracking ? "Allow tracking" : "Turn on tracking in Settings")
-                .font(.subheadline.weight(.semibold))
+              Spacer(minLength: 8)
+              Text(canPromptTracking ? "Allow" : "Settings")
+                .font(.caption.weight(.semibold))
                 .foregroundStyle(.white)
-              Text("Loads ads so \(Brand.name) free models work")
-                .font(.caption)
-                .foregroundStyle(Color.white.opacity(0.84))
-                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 6)
+                .background(Color.white.opacity(0.22), in: Capsule())
             }
-            Spacer(minLength: 8)
-            Text(canPromptTracking ? "Allow" : "Settings")
-              .font(.caption.weight(.semibold))
-              .foregroundStyle(.white)
-              .padding(.horizontal, 11)
-              .padding(.vertical, 6)
-              .background(Color.white.opacity(0.22), in: Capsule())
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(ADEColor.accentDeep, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
           }
-          .padding(14)
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .background(ADEColor.accentDeep, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+          .buttonStyle(.plain)
+          .disabled(switching)
+          .accessibilityIdentifier("Work.TrackingOff.Settings")
         }
-        .buttonStyle(.plain)
-        .disabled(switching)
-        .accessibilityIdentifier("Work.TrackingOff.Settings")
 
         // Option 2 (Secondary with OpenCode logo): Switch to OpenCode Zen — free, no ads, no tracking.
-        secondaryOptionRow(
-          title: "OpenCode Zen",
-          subtitle: "Free · no ads or tracking",
-          cta: "Switch",
-          brand: ADEBrand.provider("opencode"),
-          busy: switching,
-          identifier: "Work.TrackingOff.SwitchOpenCodeZen"
-        ) {
-          guard !switching else { return }
-          switching = true
-          ProductAnalytics.shared.captureOnboardingAction(.freeModelsTrackingRecovery, outcome: ADEAnalyticsTrackingRecoveryOutcome.opencodeZen.rawValue)
-          Task { @MainActor in
-            await onSwitchToOpenCodeZen()
-            switching = false
+        if let onSwitchToOpenCodeZen {
+          secondaryOptionRow(
+            title: "OpenCode Zen",
+            subtitle: "Free · no ads or tracking",
+            cta: "Switch",
+            brand: ADEBrand.provider("opencode"),
+            busy: switching,
+            identifier: "Work.TrackingOff.SwitchOpenCodeZen"
+          ) {
+            guard !switching else { return }
+            switching = true
+            ProductAnalytics.shared.captureOnboardingAction(.freeModelsTrackingRecovery, outcome: ADEAnalyticsTrackingRecoveryOutcome.opencodeZen.rawValue)
+            Task { @MainActor in
+              await onSwitchToOpenCodeZen()
+              switching = false
+            }
           }
         }
 
@@ -1372,26 +1520,10 @@ struct WorkTrackingOffRecoverySheet: View {
     .onAppear {
       ProductAnalytics.shared.captureOnboardingAction(.freeModelsTrackingRecovery, outcome: ADEAnalyticsTrackingRecoveryOutcome.shown.rawValue)
     }
-    .onChange(of: sponsoredStore.tracking) { _, next in
-      if next == CloudSponsoredTracking.authorized {
-        onAuthorized?()
-      }
-    }
     .sheet(isPresented: $providerSignInOpen) {
       NavigationStack {
         let sync = SyncMenuSafePublisher.shared.service
-        if sync.presentedLink.showsLive {
-          SettingsProviderAccountsPage(syncService: sync)
-        } else {
-          ScrollView {
-            SettingsCloudAccountProviders(syncService: sync)
-              .padding(16)
-          }
-          .scrollIndicators(.hidden)
-          .adeScreenBackground()
-          .navigationTitle("Providers")
-          .navigationBarTitleDisplayMode(.inline)
-        }
+        SettingsProvidersPage(syncService: sync)
       }
     }
   }
@@ -1547,7 +1679,7 @@ struct WorkFreeModelsLockSheet: View {
     .accessibilityLabel("\(Brand.name) Free Models are locked")
     .sheet(isPresented: $providerSignInOpen) {
       NavigationStack {
-        SettingsProviderAccountsPage(syncService: SyncMenuSafePublisher.shared.service)
+        SettingsProvidersPage(syncService: SyncMenuSafePublisher.shared.service)
       }
     }
     // Read once on open (the copy may be old), then cheaply while it waits.
@@ -1618,7 +1750,10 @@ struct WorkFreeModelsChatNotice: View {
       }
     }
     if state.throttle == CloudFreeModelsState.paused { return ("pause.circle", CloudFreeModelsState.pausedLine, nil) }
-    if state.throttle != nil { return ("rectangle.on.rectangle", CloudFreeModelsState.throttleLine, nil) }
+    // A background report can linger briefly after this chat returns to the foreground.
+    if state.throttle == CloudFreeModelsState.slowed, state.throttleReason != "background" {
+      return ("rectangle.on.rectangle", CloudFreeModelsState.throttleLine, nil)
+    }
     return nil
   }
 
@@ -1683,30 +1818,91 @@ func workFreeModelsProgressText(received: Double?, total: Double?) -> String? {
   return "\(WorkFreeModelsMegabytes.bare.string(fromByteCount: Int64(received))) of \(WorkFreeModelsMegabytes.withUnit.string(fromByteCount: Int64(total)))"
 }
 
-/// The DAEX Free Models sheet a DAEX Cloud send opened (`submitOnCloud`),
-/// waiting for its answer: "granted" or "declined" once saved, nil when it
-/// closed with none. It answers once. Used on the main thread only.
+/// The recovery card for a send that stopped because ads are off, above the
+/// prompt box (desktop `FreeModelsAdsOffCard`): the thread's own failure card,
+/// since no turn ran. The message stays in the box.
+struct WorkFreeModelsAdsOffCard: View {
+  let modelId: String
+  var disabled = false
+  let onTurnAdsOn: () -> Void
+  /// Only switches the model; the person sends. Nil where Zen can't run.
+  let onUseZen: (() -> Void)?
+  let onOtherModels: (() -> Void)?
+
+  private var card: WorkEventCardModel {
+    var card = WorkEventCardModel(
+      id: "free-models-ads-off",
+      kind: "error",
+      title: WorkAdeFreeHeldRefusal.consent.title,
+      icon: "megaphone",
+      tint: .warning,
+      timestamp: "",
+      body: "Your message wasn't sent. \(Brand.name) Free Models need ads.",
+      bullets: [],
+      metadata: [],
+      technicalDetail: nil,
+      nextAction: nil
+    )
+    card.offersModelSwitch = true
+    card.freeModelRefusal = .consent
+    card.errorCategory = "configuration"
+    card.turnModelLabel = workAdeFreeModel(modelId: modelId)?.displayName
+    return card
+  }
+
+  /// Shown while the composer still has the model the send stopped on, and the
+  /// account's answer is still no (it can change on another device).
+  static func shows(stoppedOn stopped: String?, modelId: String?, freeModels: CloudFreeModelsState?) -> Bool {
+    stopped != nil && stopped == modelId && freeModels?.consent == CloudSponsoredState.declined
+  }
+
+  var body: some View {
+    WorkTurnErrorBlockView(
+      card: card,
+      retryDisabled: disabled,
+      onSwitchModel: onOtherModels,
+      onTurnAdsOn: onTurnAdsOn,
+      onUseZen: onUseZen
+    )
+    .accessibilityIdentifier("Work.FreeModels.AdsOff")
+  }
+}
+
+/// The DAEX Free Models sheet a send opened (`NewChatCloudPick.askFreeModelsIfNeeded`),
+/// waiting for its answer: nil when it closed with none. It answers once.
+/// Used on the main thread only.
 final class WorkCloudFreeModelsAsk: Identifiable {
+  enum Answer {
+    /// The yes is saved (or was already), and this iPhone allows tracking.
+    case granted
+    /// The no is saved: nothing is sent.
+    case declined
+    /// Tracking stays off here: this message goes on OpenCode Zen. Nothing is saved.
+    case openCodeZen
+  }
+
   let id = UUID()
   let modelId: String
   let modelName: String
-  private var resume: CheckedContinuation<String?, Never>?
+  let turningOn: Bool
+  private var resume: CheckedContinuation<Answer?, Never>?
 
-  init(modelId: String, modelName: String, resume: CheckedContinuation<String?, Never>) {
+  init(modelId: String, modelName: String, turningOn: Bool, resume: CheckedContinuation<Answer?, Never>) {
     self.modelId = modelId
     self.modelName = modelName
+    self.turningOn = turningOn
     self.resume = resume
   }
 
-  func answer(_ consent: String?) {
-    resume?.resume(returning: consent)
+  func answer(_ answer: Answer?) {
+    resume?.resume(returning: answer)
     resume = nil
   }
 }
 
-/// Opens the gate sheet for `ask` and answers it: Agree and Not now save the
-/// answer (`cloudSaveFreeModelsAnswer`), closing or swiping it away (or the
-/// page going) answers nil.
+/// Opens the gate sheet for `ask` and answers it: Agree and Disable ads save
+/// the answer (`cloudSaveFreeModelsAnswer`), closing or swiping it away (or
+/// the page going) answers nil.
 struct WorkCloudFreeModelsAskSheet: ViewModifier {
   @Binding var ask: WorkCloudFreeModelsAsk?
 
@@ -1716,35 +1912,22 @@ struct WorkCloudFreeModelsAskSheet: ViewModifier {
         modelId: ask.modelId,
         modelName: ask.modelName,
         onAgree: {
-          await answer(ask, CloudSponsoredState.granted)
+          if let failure = await cloudSaveFreeModelsAnswer(CloudSponsoredState.granted) { return failure }
+          finish(ask, .granted)
+          return nil
         },
-        onReady: {
-          finish(ask, CloudSponsoredState.granted)
-        },
-        onClose: {
-          finish(ask, nil)
-        },
-        onDecline: {
-          await answer(ask, CloudSponsoredState.declined)
-        },
-        onSwitchToOpenCodeZen: {
-          // Local switch for this draft only — do not overwrite an existing account-wide consent.
-          finish(ask, CloudSponsoredState.declined)
-        }
+        onReady: { finish(ask, .granted) },
+        onClose: { finish(ask, nil) },
+        onDeclined: { finish(ask, .declined) },
+        onSwitchToOpenCodeZen: { finish(ask, .openCodeZen) },
+        keepsNo: !ask.turningOn
       )
       .onDisappear { ask.answer(nil) }
     }
   }
 
-  @MainActor
-  private func answer(_ ask: WorkCloudFreeModelsAsk, _ consent: String) async -> String? {
-    if let failure = await cloudSaveFreeModelsAnswer(consent) { return failure }
-    finish(ask, consent)
-    return nil
-  }
-
-  private func finish(_ ask: WorkCloudFreeModelsAsk, _ consent: String?) {
-    ask.answer(consent)
+  private func finish(_ ask: WorkCloudFreeModelsAsk, _ answer: WorkCloudFreeModelsAsk.Answer?) {
+    ask.answer(answer)
     self.ask = nil
   }
 }
@@ -1759,8 +1942,8 @@ extension View {
 /// Asks for the DAEX Free Models yes through `ask` (the screen's
 /// `workCloudFreeModelsAsk` sheet) and waits for the answer.
 @MainActor
-func workAskCloudFreeModels(modelId: String, modelName: String, into ask: Binding<WorkCloudFreeModelsAsk?>) async -> String? {
-  await withCheckedContinuation { (resume: CheckedContinuation<String?, Never>) in
-    ask.wrappedValue = WorkCloudFreeModelsAsk(modelId: modelId, modelName: modelName, resume: resume)
+func workAskCloudFreeModels(modelId: String, modelName: String, turningOn: Bool, into ask: Binding<WorkCloudFreeModelsAsk?>) async -> WorkCloudFreeModelsAsk.Answer? {
+  await withCheckedContinuation { (resume: CheckedContinuation<WorkCloudFreeModelsAsk.Answer?, Never>) in
+    ask.wrappedValue = WorkCloudFreeModelsAsk(modelId: modelId, modelName: modelName, turningOn: turningOn, resume: resume)
   }
 }

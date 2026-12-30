@@ -8,7 +8,7 @@ enum WorkModelPickerScope: Equatable {
 /// Which machine the Free page asks about free models and downloads OpenCode
 /// on: the chat's own machine, never a default one.
 enum WorkFreeModelsMachine {
-  /// The machine the picker's catalog comes from: the primary connection, or
+  /// The machine the picker's catalog comes from: the project connection, or
   /// the personal chat's machine.
   case automatic
   case host(ProviderAccountsHost)
@@ -18,35 +18,35 @@ enum WorkFreeModelsMachine {
 }
 
 /// Resolves the explicit `SyncCatalogProject` for `chat.modelCatalog` when an
-/// in-chat model picker queries the focused computer (`ADE-IOS-45`). Returns
+/// in-chat model picker queries the workspace owner (`ADE-IOS-45`). Returns
 /// nil for personal chats, remote-machine chats (which query their own host via
-/// `catalogMachine`), and chats belonging to the focused computer's active open
+/// `catalogMachine`), and chats belonging to the workspace owner's active open
 /// project. Returns the chat's own project when an account project is focused
-/// or the chat belongs to another project/checkout on the focused computer.
+/// or the chat belongs to another project/checkout on the workspace owner.
 func workModelPickerCatalogProject(
   isPersonalChat: Bool,
-  isFocusedHost: Bool,
-  focusedMachineKey: String?,
+  isWorkspaceOwner: Bool,
+  workspaceMachineKey: String?,
   chatContext: WorkChatCrossProjectContext?,
   commandScope: (projectId: String?, rootPath: String?),
   isAccountProjectScope: Bool,
   isActiveProject: (String, String?) -> Bool
 ) -> SyncCatalogProject? {
-  guard !isPersonalChat, isFocusedHost else { return nil }
-  func focusedProject(_ rawId: String, rootPath: String?) -> (projectId: String, rootPath: String?)? {
+  guard !isPersonalChat, isWorkspaceOwner else { return nil }
+  func workspaceProject(_ rawId: String, rootPath: String?) -> (projectId: String, rootPath: String?)? {
     let parsed = syncFleetParseMarkedProjectId(rawId)
-    if let parsed, parsed.machineKey != focusedMachineKey { return nil }
+    if let parsed, parsed.machineKey != workspaceMachineKey { return nil }
     let plainId = (parsed?.projectId ?? rawId).trimmingCharacters(in: .whitespacesAndNewlines)
     return plainId.isEmpty ? nil : (plainId, rootPath)
   }
   let candidate: (projectId: String, rootPath: String?)? = {
     if let context = chatContext,
-       context.machineKey == nil || context.machineKey == focusedMachineKey,
-       let resolved = focusedProject(context.projectId, rootPath: context.projectRootPath) {
+       context.machineKey == nil || context.machineKey == workspaceMachineKey,
+       let resolved = workspaceProject(context.projectId, rootPath: context.projectRootPath) {
       return resolved
     }
     if let rawId = commandScope.projectId,
-       let resolved = focusedProject(rawId, rootPath: commandScope.rootPath) {
+       let resolved = workspaceProject(rawId, rootPath: commandScope.rootPath) {
       return resolved
     }
     return nil
@@ -58,7 +58,7 @@ func workModelPickerCatalogProject(
   return SyncCatalogProject(id: candidate.projectId, rootPath: candidate.rootPath)
 }
 
-/// Resolves the model picker's target machine and focused-computer project for
+/// Resolves the model picker's target machine and workspace project for
 /// a chat session opened from a sheet outside `WorkChatSessionView` (handoff
 /// sheets).
 @MainActor
@@ -74,8 +74,8 @@ func workChatModelPickerTarget(
   }
   let project = workModelPickerCatalogProject(
     isPersonalChat: false,
-    isFocusedHost: true,
-    focusedMachineKey: syncService.focusedMachineKey,
+    isWorkspaceOwner: true,
+    workspaceMachineKey: syncService.workspaceMachineKey,
     chatContext: nil,
     commandScope: syncService.chatCommandScope(for: sessionId),
     isAccountProjectScope: syncService.isAccountProjectScope,
@@ -98,31 +98,138 @@ func workModelPickerShouldStopRefresh(_ error: Error, taskCancelled: Bool = fals
 
 /// Whether the host serving `WorkModelPickerSheet`'s main catalog currently has
 /// a live link, checking remote `.personal` chats against their own machine's
-/// fleet connection instead of the focused computer.
+/// fleet connection instead of the workspace owner.
 @MainActor
 func workModelPickerCatalogHostConnected(
   commandScope: WorkModelPickerScope,
-  catalogOffPrimary: Bool,
+  catalogFromOtherLink: Bool,
   catalogMachine: WorkFreeModelsMachine,
   personalMachineKey: String?,
-  focusedMachineKey: String?,
-  focusedConnected: Bool,
+  workspaceMachineKey: String?,
+  workspaceConnected: Bool,
   fleetConnectionConnected: (String) -> Bool
 ) -> Bool {
   if commandScope == .personal {
     let key = personalMachineKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-    if !key.isEmpty && key != focusedMachineKey {
+    if !key.isEmpty && key != workspaceMachineKey {
       return fleetConnectionConnected(key)
     }
-    return focusedConnected
+    return workspaceConnected
   }
-  if catalogOffPrimary {
+  if catalogFromOtherLink {
     if case .host(let host) = catalogMachine {
       return host.providerAccountsConnected
     }
     return false
   }
-  return focusedConnected
+  return workspaceConnected
+}
+
+/// The account's live OpenCode registry lists models. Access still depends on the key.
+/// A Console key names the exact subset the person chose on each plan.
+/// Neither the machine's ambient models nor a sleeping chat's saved copy
+/// can fill holes in this list.
+struct WorkConsoleInventory {
+  private let listed: [String: CloudCatalogModel]
+  let hasListing: Bool
+
+  init(_ catalog: CloudModelCatalog?) {
+    let provider = catalog?.providers.first { $0.provider == "opencode" }
+    hasListing = provider != nil
+    var models: [String: CloudCatalogModel] = [:]
+    for model in provider?.models ?? [] {
+      guard model.free == nil, model.credentialId == nil, model.apiConnectionName == nil,
+            model.id.hasPrefix("opencode/opencode/") || model.id.hasPrefix("opencode/opencode-go/") else { continue }
+      models[model.id] = model
+    }
+    listed = models
+  }
+
+  /// Only Zen has a free tier. A Go model can also end in "-free".
+  static func requiresPayer(_ id: String) -> Bool {
+    id.hasPrefix("opencode/opencode-go/") || (id.hasPrefix("opencode/opencode/") && !workIsFreeModel(id))
+  }
+
+  /// WorkPayerModel observes this store for both local and Cloud destinations.
+  /// A failed refresh leaves the store's previous catalog on screen elsewhere.
+  @MainActor static var current: Self {
+    let store = AccountCloudLaunchStore.shared
+    return Self(store.catalogError == nil ? store.catalog : nil)
+  }
+
+  @MainActor static func needed(by payers: WorkPayerModel) -> Bool {
+    payers.listsPayers && ApiConnectionsStore.shared.loaded && ApiConnectionsStore.shared.connections.contains {
+      $0.openCodeConsole == true && $0.effectiveHarnesses.contains(.opencode)
+    }
+  }
+
+  private func consoleKey(_ payer: WorkPayerOption) -> ApiConnectionItem? {
+    guard payer.harness == .opencode, payer.kind == .api,
+          let item = payer.api, item.openCodeConsole == true, item.effectiveHarnesses.contains(.opencode),
+          payer.selection.matches(ConnectionSelection(
+            source: payer.selection.source, id: item.connectionId, keyVersion: item.revision
+          )) else { return nil }
+    return item
+  }
+
+  /// Checking a saved choice or a tap must recheck the exact key and model.
+  func row(_ id: String, for payer: WorkPayerOption) -> WorkModelOption? {
+    guard let key = consoleKey(payer), key.models.contains(id) else { return nil }
+    return listedRow(id, for: payer)
+  }
+
+  /// Iterate the key once. The same model on two keys means two distinct rows.
+  func rows(of payer: WorkPayerOption, cli: Bool) -> [WorkModelOption] {
+    guard payer.api?.openCodeConsole == true else { return WorkModelOption.rows(of: payer, cli: cli) }
+    guard !listed.isEmpty, let key = consoleKey(payer) else { return [] }
+    var seen = Set<String>()
+    return key.models.compactMap { id in
+      seen.insert(id).inserted ? listedRow(id, for: payer) : nil
+    }
+  }
+
+  private func listedRow(_ id: String, for payer: WorkPayerOption) -> WorkModelOption? {
+    guard let entry = listed[id], ApiConnectionValidation.openCodeConsoleModelSource(id) == payer.selection.source,
+          let parts = openCodeRegistryParts(id) else { return nil }
+    let title = nonEmptyTrimmed(entry.displayName).flatMap {
+      $0 == id || $0 == "\(parts.source)/\(parts.modelId)" ? nil : $0
+    }
+    var row = WorkModelOption(
+      id: id, displayName: title ?? parts.modelId, tier: .balanced, tagline: "", provider: "opencode",
+      reasoningEfforts: entry.reasoningTiers.map { AgentChatModelReasoningEffort(effort: $0, description: "") },
+      defaultReasoningEffort: entry.defaultReasoningEffort
+    )
+    row.payer = payer
+    return row
+  }
+
+  /// A paid registry row is never a bare, selectable model. Keep the current
+  /// chat readable even if its original key or model is no longer listed.
+  static func ambient(_ groups: [WorkModelCatalogGroup], current: String?) -> [WorkModelCatalogGroup] {
+    var result = groups.compactMap { group -> WorkModelCatalogGroup? in
+      guard group.key == "opencode" else { return group }
+      let providers = group.providers.compactMap { provider -> WorkModelProvider? in
+        let models = provider.models.filter { !requiresPayer($0.id) }
+        guard !models.isEmpty else { return nil }
+        return WorkModelProvider(key: provider.key, displayName: provider.displayName, models: models)
+      }
+      guard !providers.isEmpty else { return nil }
+      return WorkModelCatalogGroup(key: group.key, displayName: group.displayName, providers: providers)
+    }
+    if let current, requiresPayer(current), let parts = openCodeRegistryParts(current) {
+      let model = WorkModelOption(
+        id: current, displayName: parts.modelId, tier: .balanced, tagline: "", provider: "opencode", isAvailable: false
+      )
+      let tab = WorkModelProvider(key: "current:opencode", displayName: "Current", models: [model])
+      if let index = result.firstIndex(where: { $0.key == "opencode" }) {
+        let group = result[index]
+        result[index] = WorkModelCatalogGroup(key: group.key, displayName: group.displayName, providers: [tab] + group.providers)
+      } else {
+        result.append(WorkModelCatalogGroup(key: "opencode", displayName: "OpenCode", providers: [tab]))
+      }
+    }
+    return result
+  }
 }
 
 /// Mobile model picker — desktop-shaped Favorites / Recents / Providers layout.
@@ -142,6 +249,8 @@ struct WorkModelPickerSheet: View {
 
   let currentModelId: String
   let currentProvider: String
+  private let initialProvider: String?
+  private let preferNonFreeDefault: Bool
   let currentReasoningEffort: String
   let currentCodexFastMode: Bool
   /// False when the account forbids Fast. Rows then draw the bolt toggle
@@ -149,6 +258,7 @@ struct WorkModelPickerSheet: View {
   let fastModeAllowed: Bool
   let availableModelIds: [String]?
   let cursorAvailabilityMode: WorkCursorAvailabilityMode
+  let onSwitchToChat: (() -> Void)?
   let lanes: [LaneSummary]
   let isBusy: Bool
   let commandScope: WorkModelPickerScope
@@ -188,12 +298,18 @@ struct WorkModelPickerSheet: View {
   /// the picker prefers the models that computer saved before it rested
   /// (`workRestingCloudCatalog`). Reading them never wakes it.
   let restingCloudChatId: String?
+  let onWakeForPayerChange: (() -> Void)?
+  let existingCloudChat: Bool
+  let selectionFailure: String?
+  let retryLabel: String?
+  let retrySelection: (() -> Void)?
+  @State private var needsLivePayer = false
   let freeModelsMachine: WorkFreeModelsMachine
-  /// Where a `.project` catalog is read: `.automatic` is the primary
+  /// Where a `.project` catalog is read: `.automatic` is the workspace owner
   /// connection; another machine's host reads that machine's models (the
-  /// CTO's home); `.unreachable` lists none rather than the primary's.
+  /// CTO's home); `.unreachable` lists none rather than the workspace owner's.
   let catalogMachine: WorkFreeModelsMachine
-  /// The primary's project the models are read in; nil = the open project.
+  /// the workspace owner's project the models are read in; nil = the open project.
   let catalogProject: SyncCatalogProject?
   /// The chat reports to its parent (`workChatReportsToParent`), so it never
   /// runs an ADE Free Model: their rows stay listed, greyed with the lock and
@@ -203,16 +319,22 @@ struct WorkModelPickerSheet: View {
   /// by the caller for its chat's agent, effort and draft. Nil where there is
   /// no message to change (a handoff).
   let messageActions: AnyView?
+  /// The accounts and keys a new chat can start on, as tabs of each agent.
+  /// A tab only changes the list; a press on a model names the payer.
+  @ObservedObject private var payers: WorkPayerModel
 
   init(
     currentModelId: String,
     currentProvider: String,
+    initialProvider: String? = nil,
+    preferNonFreeDefault: Bool = false,
     messageActions: AnyView? = nil,
     currentReasoningEffort: String = "",
     currentCodexFastMode: Bool = false,
     fastModeAllowed: Bool = true,
     availableModelIds: [String]? = nil,
     cursorAvailabilityMode: WorkCursorAvailabilityMode = .chat,
+    onSwitchToChat: (() -> Void)? = nil,
     lanes: [LaneSummary] = [],
     commandScope: WorkModelPickerScope = .project,
     personalMachineKey: String? = nil,
@@ -229,25 +351,40 @@ struct WorkModelPickerSheet: View {
     onSelectCopilotTiers: ((String, String?) -> Void)? = nil,
     cloudCatalog: CloudModelCatalog? = nil,
     restingCloudChatId: String? = nil,
+    onWakeForPayerChange: (() -> Void)? = nil,
     freeModelsMachine: WorkFreeModelsMachine = .automatic,
     catalogMachine: WorkFreeModelsMachine = .automatic,
     adeFreeModelsBlockedInChat: Bool = false,
+    payers: WorkPayerModel? = nil,
+    existingCloudChat: Bool = false,
+    selectionFailure: String? = nil,
+    retryLabel: String? = nil,
+    retrySelection: (() -> Void)? = nil,
     onSelect: @escaping (WorkModelOption, String?, String, Bool) -> Void
   ) {
     self.messageActions = messageActions
+    _payers = ObservedObject(wrappedValue: payers ?? .inactive)
     self.cloudCatalog = cloudCatalog
     self.restingCloudChatId = restingCloudChatId
+    self.onWakeForPayerChange = onWakeForPayerChange
+    self.existingCloudChat = existingCloudChat
+    self.selectionFailure = selectionFailure
+    self.retryLabel = retryLabel
+    self.retrySelection = retrySelection
     self.freeModelsMachine = freeModelsMachine
     self.catalogMachine = catalogMachine
     self.catalogProject = catalogProject
     self.adeFreeModelsBlockedInChat = adeFreeModelsBlockedInChat
     self.currentModelId = currentModelId
     self.currentProvider = currentProvider
+    self.initialProvider = initialProvider
+    self.preferNonFreeDefault = preferNonFreeDefault
     self.currentReasoningEffort = currentReasoningEffort
     self.currentCodexFastMode = currentCodexFastMode
     self.fastModeAllowed = fastModeAllowed
     self.availableModelIds = availableModelIds
     self.cursorAvailabilityMode = cursorAvailabilityMode
+    self.onSwitchToChat = onSwitchToChat
     self.lanes = lanes
     self.commandScope = commandScope
     self.personalMachineKey = personalMachineKey
@@ -262,6 +399,11 @@ struct WorkModelPickerSheet: View {
     self.copilotAutoTierPending = copilotAutoTierPending
     self.onSelectCopilotTiers = onSelectCopilotTiers
     self.onSelect = onSelect
+    // A recovery shortcut is an explicit selection, even while the catalog is loading.
+    if let initialProvider {
+      _selection = State(initialValue: .providerGroup(key: initialProvider, label: workProviderSignInLabel(initialProvider)))
+      _userPickedRail = State(initialValue: true)
+    }
     _selectedModelId = State(initialValue: currentModelId)
     _selectedRuntimeProvider = State(initialValue: currentProvider)
     _selectedReasoningEffort = State(initialValue: currentReasoningEffort)
@@ -279,8 +421,10 @@ struct WorkModelPickerSheet: View {
   /// The ADE Free Model the person picked while it is locked or before
   /// agreeing to the sheet: the one sheet shows the lock, then the consent.
   @State private var consentModel: WorkModelOption?
+  @State private var pendingCloudKey: WorkModelOption?
   /// A tap on an ADE Free Model in a chat that reports to its parent: the reason, nothing picked.
   @State private var blockedFreeModelNotice = false
+  @State private var showsCloudPlans = false
   /// Incremented by the fleet observer only when the target remote host's
   /// connected boolean actually flips, so reconnect retries fire without
   /// re-rendering on unrelated fleet updates.
@@ -299,6 +443,8 @@ struct WorkModelPickerSheet: View {
   @State private var scoped = PickerCatalog(groups: [], freeGroups: [])
   @State private var isLoadingCatalog = false
   @State private var catalogRetryNonce = 0
+  @State private var loadedConsoleScope: [String]?
+  @State private var consoleRetryNonce = 0
   /// Why ADE Cloud's model list didn't load (the account server failed).
   @State private var cloudCatalogError: String?
   /// When a resting chat's picker stops waiting for the models its computer saved (`loadCloudCatalog`).
@@ -310,6 +456,9 @@ struct WorkModelPickerSheet: View {
   @State private var loadedCatalogMachineKey: String?
   @State private var didPickInitialSelection = false
   @State private var selectedProviderTabKey: String?
+  /// The account or key looked at in each source tab, by "agent|source".
+  /// Looking never bills: another computer or model list starts over.
+  @State private var shownPayers: [String: ConnectionSelection] = [:]
   @State private var selectedModelId: String
   @State private var selectedRuntimeProvider: String
   @State private var selectedReasoningEffort: String
@@ -317,8 +466,7 @@ struct WorkModelPickerSheet: View {
   @State private var selectedCopilotContextTier: String
   @State private var selectedCopilotAutoTier: String?
   @State private var fallbackLoginLanes: [LaneSummary] = []
-  @State private var claudeLoginBusy = false
-  @State private var claudeLoginError: String?
+  @State private var terminalLoginProvider: String? = nil
   @State private var piLoginBusy = false
   @State private var piLoginError: String?
   /// The chat machine's free-models answer; nil = someone is signed in there.
@@ -338,15 +486,20 @@ struct WorkModelPickerSheet: View {
   /// The main machine wins exact-ID duplicates from a separate Free machine.
   private struct PickerCatalog {
     let groups: [WorkModelCatalogGroup]
-    /// `groups` as the rail and its provider pages show them (`withoutAdeFreeModels`).
+    /// `groups` as the rail and its provider pages show them (`withoutAdeFreeModels`),
+    /// with the "API keys" page.
     let railGroups: [WorkModelCatalogGroup]
+    /// The same without that page, for a picker that lists each saved
+    /// connection under its agents.
+    let ownGroups: [WorkModelCatalogGroup]
     let freeGroups: [WorkFreeModelGroup]
     private(set) var models: [WorkModelOption] = []
     private var indices: [String: Int] = [:]
 
     init(groups: [WorkModelCatalogGroup], freeGroups: [WorkFreeModelGroup]) {
       self.groups = groups
-      railGroups = groups.compactMap(\.withoutAdeFreeModels)
+      ownGroups = groups.compactMap(\.withoutAdeFreeModels)
+      railGroups = workModelCatalogGroupsWithApiKeys(ownGroups)
       self.freeGroups = freeGroups
       for group in groups {
         for provider in group.providers { append(provider.models) }
@@ -367,7 +520,16 @@ struct WorkModelPickerSheet: View {
   }
 
   private var catalog: [WorkModelCatalogGroup] { scoped.groups }
-  private var railGroups: [WorkModelCatalogGroup] { scoped.railGroups }
+  private var railGroups: [WorkModelCatalogGroup] {
+    guard payers.listsPayers else { return scoped.railGroups }
+    // An agent with no models of its own here still opens for a saved connection.
+    let known = Set(scoped.ownGroups.map(\.key))
+    let added = ConnectionHarness.allCases.filter { harness in
+      !known.contains(harness.rawValue) && (runtimeProviderLock == nil || runtimeProviderLock == harness.rawValue)
+        && payerView(harness)?.sources.contains { $0.options.contains { $0.kind == .api } } == true
+    }
+    return scoped.ownGroups + added.map { WorkModelCatalogGroup(key: $0.rawValue, displayName: $0.label, providers: []) }
+  }
   private var scopedFreeGroups: [WorkFreeModelGroup] { scoped.freeGroups }
 
   /// The only writer of the catalog pair.
@@ -379,7 +541,7 @@ struct WorkModelPickerSheet: View {
   }
 
   /// Another machine's list: back to unloaded, so the new machine's loader
-  /// (the primary machine's cache too) starts from nothing, and none of the
+  /// (the workspace owner's cache too) starts from nothing, and none of the
   /// old machine's rows or sub-provider tab stays on screen meanwhile.
   @MainActor
   private func resetHostGroupsForNewMachine() {
@@ -395,7 +557,9 @@ struct WorkModelPickerSheet: View {
   /// Re-scope in place when a scoping input changes without the host catalog changing.
   @MainActor
   private func rescopeCatalog() {
-    let groups = rawCatalogGroups.map { scopedCatalog($0) } ?? []
+    let groups = scopedCatalog(WorkConsoleInventory.ambient(
+      rawCatalogGroups ?? [], current: currentProvider == "opencode" ? currentModelId : nil
+    ))
     scoped = PickerCatalog(groups: groups, freeGroups: freeGroups(scopedMain: groups))
   }
 
@@ -403,7 +567,7 @@ struct WorkModelPickerSheet: View {
   private var freeModelsHostVersion: String? {
     if let connection = freeModelsHost as? MachineConnection { return connection.hostAppVersion }
     guard freeModelsHost === syncService else { return nil }
-    return syncService.focusedMachineKey.flatMap { syncService.hostAppVersionByMachineKey[$0] }
+    return syncService.workspaceMachineKey.flatMap { syncService.hostAppVersionByMachineKey[$0] }
   }
 
   /// The account's DAEX Free Models, without one the chat's computer is too old
@@ -417,6 +581,13 @@ struct WorkModelPickerSheet: View {
     !isSearching && effectiveSelection == .free && activeFreeSource == workAdeFreeModelsSource
   }
 
+  /// Upgrade rows are informational. They never enter the selectable catalog or favorites.
+  private var plusModels: [WorkAdeFreeModel] {
+    guard showsAdeFreeTab, !adeFreeModelsBlockedInChat, modelFilter == nil, runtimeProviderLock == nil,
+          availableModelIds == nil, let free = offeredAdeFree, let upgrades = free.upgradeModelIds else { return [] }
+    return workAdeFreeModels.filter { $0.paidOnly && upgrades.contains($0.id) && !free.lists($0.id) }
+  }
+
   /// The Free page lists the free machine's models only. Until that machine
   /// answers, it lists none, never the main catalog's machine's.
   private func freeGroups(scopedMain: [WorkModelCatalogGroup]) -> [WorkFreeModelGroup] {
@@ -427,7 +598,7 @@ struct WorkModelPickerSheet: View {
     guard separateFreeModelsHost != nil else {
       return workFreeModelGroups(scopedMain, adeFree: adeFree, cloudFree: cloudFreeEntries, includeAdeFree: include, fillFromAccount: fill)
     }
-    return workFreeModelGroups(scopedCatalog(freeHostCatalogGroups ?? []), adeFree: adeFree, includeAdeFree: include, fillFromAccount: fill)
+    return workFreeModelGroups(scopedCatalog(WorkConsoleInventory.ambient(freeHostCatalogGroups ?? [], current: nil)), adeFree: adeFree, includeAdeFree: include, fillFromAccount: fill)
   }
 
   /// Drops the ADE Free Models the account doesn't list (or that can't run in
@@ -456,10 +627,10 @@ struct WorkModelPickerSheet: View {
     case .host(let host): return host
     case .unreachable: return nil
     case .automatic:
-      if commandScope == .personal, let personalMachineKey, personalMachineKey != syncService.focusedMachineKey {
+      if commandScope == .personal, let personalMachineKey, personalMachineKey != syncService.workspaceMachineKey {
         return syncService.machineFleet?.connection(for: personalMachineKey)
       }
-      if catalogOffPrimary {
+      if catalogFromOtherLink {
         if case .host(let host) = catalogMachine { return host }
         return nil
       }
@@ -467,9 +638,9 @@ struct WorkModelPickerSheet: View {
     }
   }
 
-  /// A `.project` catalog read from another machine than the primary
+  /// A `.project` catalog read from another machine than the workspace owner
   /// connection, or from none (`catalogMachine`).
-  private var catalogOffPrimary: Bool {
+  private var catalogFromOtherLink: Bool {
     guard commandScope == .project else { return false }
     switch catalogMachine {
     case .automatic: return false
@@ -479,14 +650,14 @@ struct WorkModelPickerSheet: View {
   }
 
   /// True when the active catalog target reads from a remote `MachineFleet`
-  /// connection rather than the focused primary `SyncService` link or a static
+  /// connection rather than the project link or a static
   /// saved cloud catalog.
   private var catalogObservesFleet: Bool {
     guard cloudCatalog == nil else { return false }
-    if catalogOffPrimary { return true }
+    if catalogFromOtherLink { return true }
     if commandScope == .personal {
       let key = personalMachineKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-      return !key.isEmpty && key != syncService.focusedMachineKey
+      return !key.isEmpty && key != syncService.workspaceMachineKey
     }
     return false
   }
@@ -502,11 +673,11 @@ struct WorkModelPickerSheet: View {
     let _ = fleetHostLinkTick
     return workModelPickerCatalogHostConnected(
       commandScope: commandScope,
-      catalogOffPrimary: catalogOffPrimary,
+      catalogFromOtherLink: catalogFromOtherLink,
       catalogMachine: catalogMachine,
       personalMachineKey: personalMachineKey,
-      focusedMachineKey: syncService.focusedMachineKey,
-      focusedConnected: syncService.connectionState == .connected,
+      workspaceMachineKey: syncService.workspaceMachineKey,
+      workspaceConnected: syncService.connectionState == .connected,
       fleetConnectionConnected: { key in
         syncService.machineFleet?.connection(for: key)?.providerAccountsConnected == true
       }
@@ -519,36 +690,36 @@ struct WorkModelPickerSheet: View {
     guard cloudCatalog == nil else { return "cloud" }
     let machine: String
     if commandScope == .personal {
-      machine = "personal:\(personalMachineKey ?? syncService.focusedMachineKey ?? "")"
+      machine = "personal:\(personalMachineKey ?? syncService.workspaceMachineKey ?? "")"
     } else {
       switch catalogMachine {
-      // The primary connection can move to another machine under the page.
-      case .automatic: machine = "auto:\(syncService.focusedMachineKey ?? "")"
+      // The project connection can move to another machine under the page.
+      case .automatic: machine = "auto:\(syncService.workspaceMachineKey ?? "")"
       case .unreachable: machine = "none"
       case .host(let host): machine = "host:\(WorkFreeModelsStatusStore.key(for: host))"
       }
     }
-    guard commandScope == .project, !catalogOffPrimary else { return machine }
+    guard commandScope == .project, !catalogFromOtherLink else { return machine }
     let project = catalogProject.map { [$0.id, $0.rootPath ?? ""] }
       ?? [syncService.activeProjectId ?? "", syncService.activeProjectRootPath ?? ""]
     return ([machine] + project).joined(separator: "|")
   }
 
   /// The free machine when the main catalog comes from another machine (New
-  /// Chat on a machine that is not the focused one, or a chat whose machine
+  /// Chat on a machine that is not the workspace owner, or a chat whose machine
   /// is not the tab's). Its free models are read from it, not from the main
   /// catalog.
   private var separateFreeModelsHost: ProviderAccountsHost? {
     guard cloudCatalog == nil, case .host(let host) = freeModelsMachine else { return nil }
     // The main list comes from another machine: one read serves both when it
     // is the same one.
-    if catalogOffPrimary {
+    if catalogFromOtherLink {
       if case .host(let main) = catalogMachine, main === host { return nil }
       return host
     }
-    let catalogMachineKey = commandScope == .personal ? (personalMachineKey ?? syncService.focusedMachineKey) : nil
+    let catalogMachineKey = commandScope == .personal ? (personalMachineKey ?? syncService.workspaceMachineKey) : nil
     if host === syncService {
-      let sameMachine = catalogMachineKey == nil || catalogMachineKey == syncService.focusedMachineKey
+      let sameMachine = catalogMachineKey == nil || catalogMachineKey == syncService.workspaceMachineKey
       return sameMachine ? nil : host
     }
     if let connection = host as? MachineConnection, let catalogMachineKey, connection.machineKey == catalogMachineKey {
@@ -563,8 +734,23 @@ struct WorkModelPickerSheet: View {
   /// The Free page works with no main catalog: it lists free models, or a
   /// reachable machine can list or set them up.
   private var showsFreeEntry: Bool {
-    if !scopedFreeGroups.isEmpty { return true }
+    if !scopedFreeGroups.isEmpty || canSwitchToChat { return true }
     return cloudCatalog == nil && modelFilter == nil && runtimeProviderLock == nil && availableModelIds == nil && freeModelsHost != nil
+  }
+
+  private var canSwitchToChat: Bool {
+    cursorAvailabilityMode == .cli && onSwitchToChat != nil
+  }
+
+  private var freeChatAction: (() -> Void)? {
+    guard canSwitchToChat, effectiveSelection == .free, !isSearching, let onSwitchToChat else { return nil }
+    return {
+      // Keep the picker open while the parent's mode change refreshes its catalog.
+      userPickedRail = true
+      selection = .free
+      selectedProviderTabKey = workAdeFreeModelsSource
+      onSwitchToChat()
+    }
   }
 
   /// The Free page's source tab: the one picked, else the one holding the
@@ -613,8 +799,25 @@ struct WorkModelPickerSheet: View {
     !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
   }
 
+  private var hasConsolePage: Bool {
+    (runtimeProviderLock == nil || runtimeProviderLock == "opencode") && WorkConsoleInventory.needed(by: payers)
+  }
+
+  // Local and Cloud both use the account registry. A previous destination's
+  // read, or a saved catalog from a sleeping machine, cannot unlock a plan.
+  private var consoleScope: [String]? {
+    guard hasConsolePage, !payers.reading, let user = AccountService.shared.identity?.userId,
+          let machine = payers.place?.machineKey else { return nil }
+    return [user, machine, payers.place?.fleetKey ?? "", String(consoleRetryNonce)]
+  }
+
+  private var consoleInventory: WorkConsoleInventory {
+    guard let scope = loadedConsoleScope, scope == consoleScope else { return WorkConsoleInventory(nil) }
+    return .current
+  }
+
   private var hasCatalog: Bool {
-    !catalog.isEmpty
+    !catalog.isEmpty || hasConsolePage
   }
 
   private var cursorCatalogSourceValue: String {
@@ -629,7 +832,7 @@ struct WorkModelPickerSheet: View {
     return cursorCatalogSourceValue
   }
 
-  private var claudeLoginLane: LaneSummary? {
+  private var piLoginLane: LaneSummary? {
     let candidateLanes = lanes.isEmpty ? fallbackLoginLanes : lanes
     let activeLanes = candidateLanes.filter { $0.archivedAt == nil }
     return activeLanes.first { $0.laneType == "primary" }
@@ -637,21 +840,27 @@ struct WorkModelPickerSheet: View {
       ?? candidateLanes.first
   }
 
-  private var piLoginLane: LaneSummary? {
-    claudeLoginLane
-  }
 
   var body: some View {
     NavigationStack {
       VStack(spacing: 0) {
         topControlBar
+        selectionStatus
+        if let onWakeForPayerChange {
+          Button("Wake computer to change account or key") {
+            dismiss()
+            onWakeForPayerChange()
+          }
+          .font(.footnote.weight(.semibold))
+          .frame(minHeight: 44)
+        }
         if isCatalogPending && !worksWithoutCatalog {
           loadingState
-        } else if let cloudCatalogError, catalog.isEmpty {
+        } else if let cloudCatalogError, !hasCatalog {
           cloudCatalogErrorState(cloudCatalogError)
         } else if let machineCatalogError, catalog.isEmpty, !worksWithoutCatalog {
           machineCatalogErrorState(machineCatalogError)
-        } else if catalog.isEmpty && !customHarnessesAvailable && !showsFreeEntry {
+        } else if !hasCatalog && !customHarnessesAvailable && !showsFreeEntry {
           catalogEmptyState
         } else {
           Divider().overlay(ADEKit.rule)
@@ -684,7 +893,7 @@ struct WorkModelPickerSheet: View {
                 searchText: searchText,
                 models: visibleModels,
                 providerTabs: providerTabs,
-                selectedProviderTabKey: selectedProviderTabKey,
+                selectedProviderTabKey: activePayerTab ?? selectedProviderTabKey,
                 selectedModelId: selectedModelId,
                 selectedReasoningEffort: selectedReasoningEffort,
                 selectedCodexFastMode: selectedCodexFastMode,
@@ -704,13 +913,14 @@ struct WorkModelPickerSheet: View {
                   guard commandScope == .project else { return }
                   picker.toggleFavorite(modelId, syncService: syncService)
                 },
-                // The login terminal opens on the primary machine, so not for another machine's models.
-                onClaudeLogin: commandScope == .project && !catalogOffPrimary ? { Task { await openClaudeLoginTerminal() } } : nil,
-                isClaudeLoginBusy: claudeLoginBusy,
-                claudeLoginError: claudeLoginError,
-                onPiLogin: commandScope == .project && !catalogOffPrimary ? { Task { await openPiLoginTerminal() } } : nil,
+                // Claude and Codex sign in on the catalog host. Pi requires the workspace connection.
+                onClaudeLogin: commandScope == .project && claudeLoginHost != nil ? { provider in terminalLoginProvider = provider } : nil,
+                isClaudeLoginBusy: terminalLoginProvider != nil,
+                claudeLoginError: nil,
+                onPiLogin: commandScope == .project && !catalogFromOtherLink ? { Task { await openPiLoginTerminal() } } : nil,
                 isPiLoginBusy: piLoginBusy,
                 piLoginError: piLoginError,
+                onSwitchToChat: freeChatAction,
                 freeSetupPhase: freeSetup.phase,
                 freeCatalogRefreshing: freeCatalogRefreshing,
                 onGetFreeModels: {
@@ -724,13 +934,22 @@ struct WorkModelPickerSheet: View {
                   return state.locked?.rowLine
                 },
                 freeModelsLockDimmed: adeFreeModelsBlockedInChat,
-                freeModelsUsage: showsAdeFreeTab ? accountStore.account?.freeModels?.usage : nil,
+                freeModels: accountStore.account?.freeModels,
+                plusModels: plusModels,
+                onShowPlans: { showsCloudPlans = true },
                 syncService: syncService,
-                cheapestFirst: showsAdeFreeTab
+                cheapestFirst: showsAdeFreeTab,
+                cloudChat: cloudCatalog != nil && cursorAvailabilityMode == .chat,
+                runtimeProvider: runtimeProvider(for:),
+                dimmedTabs: Set(payerPage?.sources.filter(\.isBlocked).map { Self.payerTab($0.id) } ?? []),
+                payerBar: payerPage == nil ? nil : AnyView(payerBar),
+                consoleEmpty: consoleEmpty,
+                isCurrent: isCurrentRow
               )
               .task(id: freeSetupTaskKey) { await checkFreeSetupIfNeeded() }
             }
           }
+          .disabled(isBusy)
           Divider().overlay(ADEKit.rule)
           currentModelBar
         }
@@ -747,12 +966,24 @@ struct WorkModelPickerSheet: View {
         picker.load(syncService: syncService)
       }
     }
+    .task {
+      await payers.refreshMachineMetadata(using: syncService, force: false)
+    }
+    .task(id: consoleScope) {
+      loadedConsoleScope = nil
+      guard let scope = consoleScope else { return }
+      await AccountCloudLaunchStore.shared.loadCatalogIfNeeded(using: syncService)
+      guard !Task.isCancelled, scope == consoleScope else { return }
+      loadedConsoleScope = scope
+      pickInitialSelectionIfNeeded()
+    }
     .task(id: "\(currentModelId)\u{0}\(currentProvider)\u{0}\(cloudCatalog.map { "\($0.version ?? "")/\($0.providers.count)" } ?? "")\u{0}\(catalogMachineKey)\u{0}\(catalogRetryNonce)") {
       // Another machine now (the CTO's home moved): its list replaces the old one's, never joins it.
       if loadedCatalogMachineKey != catalogMachineKey {
         if loadedCatalogMachineKey != nil { resetHostGroupsForNewMachine() }
         loadedCatalogMachineKey = catalogMachineKey
       }
+      rescopeCatalog()
       await loadAndRefreshCatalog()
     }
     // The computer is back: read its models without a tap on Retry.
@@ -783,10 +1014,48 @@ struct WorkModelPickerSheet: View {
     .onChange(of: cursorAvailabilityMode) { _, _ in rescopeCatalog() }
     // The account's ADE Free Models answer (a consent, a country) and the computer's version move their rows.
     .onChange(of: offeredAdeFree) { _, _ in rescopeCatalog() }
+    .onChange(of: AccountService.shared.identity?.userId) { _, _ in
+      shownPayers = [:]
+      needsLivePayer = false
+      pendingCloudKey = nil
+    }
+    .onChange(of: payers.place) { before, after in
+      if let before, let after, before.sameDestination(as: after) { return }
+      shownPayers = [:]
+      needsLivePayer = false
+    }
+    .onChange(of: selectionFailure) { _, failure in
+      if failure != nil { showCurrentSelection() }
+    }
+    .onChange(of: isBusy) { wasBusy, busy in
+      if wasBusy && !busy { showCurrentSelection() }
+    }
+    .alert("Use this API key?", isPresented: Binding(
+      get: { pendingCloudKey != nil },
+      set: { if !$0 { pendingCloudKey = nil } }
+    ), presenting: pendingCloudKey) { model in
+      Button("Use API key") { emitSelection(model, confirmedCloudKey: true) }
+      Button("Cancel", role: .cancel) { showCurrentSelection() }
+    } message: { model in
+      Text("New messages in this chat will be billed to \(model.payer?.label ?? "this key") on \(Brand.cloudName).")
+    }
     .alert("This model is not available in this chat", isPresented: $blockedFreeModelNotice) {
       Button("OK", role: .cancel) {}
     } message: {
       Text(workAdeFreeModelsReportingChatMessage)
+    }
+    .sheet(isPresented: Binding(
+      get: { terminalLoginProvider != nil },
+      set: { if !$0 { terminalLoginProvider = nil } }
+    )) {
+      if let loginProvider = terminalLoginProvider, let host = claudeLoginHost {
+        ClaudeTerminalSignInSheet(provider: loginProvider, host: host, machineName: (host as? MachineConnection)?.hostName ?? syncService.machineDisplayName) { _ in
+          Task { _ = await refreshCatalog(for: loginProvider) }
+        }
+      }
+    }
+    .sheet(isPresented: $showsCloudPlans) {
+      CloudPaneSheet(syncService: syncService)
     }
     .sheet(item: $consentModel) { model in
       WorkFreeModelsGateSheet(modelId: model.id, modelName: model.displayName) {
@@ -834,7 +1103,8 @@ struct WorkModelPickerSheet: View {
     case .custom:
       return customHarnessesAvailable ? selection : (firstProviderSelection() ?? .favorites)
     case .providerGroup(let key, _):
-      if railGroups.contains(where: { $0.key == key }) {
+      // Keep a requested provider's sign-in hint visible if it has no models yet.
+      if key == initialProvider || railGroups.contains(where: { $0.key == key }) {
         return selection
       }
       return firstProviderSelection() ?? .favorites
@@ -896,12 +1166,18 @@ struct WorkModelPickerSheet: View {
 
   /// The rail has a page of its own while the computer's list is missing.
   private var worksWithoutCatalog: Bool {
-    customHarnessesAvailable || !scopedFreeGroups.isEmpty
+    hasConsolePage || customHarnessesAvailable || !scopedFreeGroups.isEmpty
   }
 
   /// The page draws from the computer's list, so it is empty without one.
   private var listsMainCatalog: Bool {
+    if hasConsolePage {
+      if isSearching || effectiveSelection == .favorites || effectiveSelection == .recents { return false }
+      if case .providerGroup("opencode", _) = effectiveSelection { return false }
+    }
     if isSearching { return scoped.models.isEmpty }
+    // A saved connection lists its own models, with no list from the computer.
+    if shownPayer?.kind == .api { return false }
     return effectiveSelection != .free
   }
 
@@ -910,6 +1186,39 @@ struct WorkModelPickerSheet: View {
     didPickInitialSelection = true
     // A page picked while the list loaded stays.
     guard !userPickedRail else { return }
+    // "Change model" from an exhausted Free Model recovery card routes to
+    // Favorites -> Recents -> first signed-in provider instead of reopening Free,
+    // skipping collections that only contain exhausted Free Models.
+    if preferNonFreeDefault {
+      let hasUsableNonFree: ([String]) -> Bool = { ids in
+        ids.contains { id in
+          guard scoped[id] != nil else { return false }
+          return !workIsAdeFreeModel(id)
+        }
+      }
+      if hasUsableNonFree(picker.favorites) {
+        selection = .favorites
+        return
+      }
+      if hasUsableNonFree(picker.recents) {
+        selection = .recents
+        return
+      }
+      if let provider = firstProviderSelection() {
+        selection = provider
+        return
+      }
+      if showsFreeEntry {
+        selection = .free
+        return
+      }
+      selection = .favorites
+      return
+    }
+    if currentProvider == "opencode", WorkConsoleInventory.requiresPayer(currentModelId) {
+      selection = .providerGroup(key: "opencode", label: "OpenCode")
+      return
+    }
     // Favorites and Recents are empty for a person with nothing signed in.
     if freeStatus?.nothingSignedIn == true, showsFreeEntry {
       selection = .free
@@ -938,15 +1247,15 @@ struct WorkModelPickerSheet: View {
     let needle = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     let pool: [WorkModelOption]
     if !needle.isEmpty {
-      pool = scoped.models
+      pool = mixedPayerRows(scoped.models, search: true)
     } else {
       switch effectiveSelection {
       case .favorites:
-        let lookup = scoped
-        pool = picker.favorites.compactMap { lookup[$0] }
+        pool = savedRows(picker.favorites)
       case .recents:
-        let lookup = scoped
-        pool = picker.recents.compactMap { lookup[$0] }
+        pool = savedRows(picker.recents)
+      case .providerGroup(let key, _) where payerPage != nil:
+        pool = payerPageRows(key)
       case .providerGroup(let key, _):
         let group = railGroups.first(where: { $0.key == key })
         let providers = filteredProviders(for: group)
@@ -964,6 +1273,8 @@ struct WorkModelPickerSheet: View {
       model.displayName.lowercased().contains(needle) ||
         model.id.lowercased().contains(needle) ||
         model.tagline.lowercased().contains(needle) ||
+        (model.apiConnectionCaption ?? "").lowercased().contains(needle) ||
+        (model.payerLabel ?? "").lowercased().contains(needle) ||
         workFreeModelMatchesSearch(model.id, needle: needle)
     }
   }
@@ -976,7 +1287,368 @@ struct WorkModelPickerSheet: View {
       return scopedFreeGroups.map { WorkModelProvider(key: $0.source, displayName: $0.label, models: $0.models) }
     }
     guard case .providerGroup(let key, _) = effectiveSelection else { return [] }
+    if let page = payerPage {
+      return ownProviders(key).filter { _ in page.harness == .opencode }
+        + page.sources.map { WorkModelProvider(key: Self.payerTab($0.id), displayName: $0.label, models: []) }
+    }
     return railGroups.first(where: { $0.key == key })?.providers.filter { !$0.models.isEmpty } ?? []
+  }
+
+  // MARK: Accounts and keys
+
+  private static func payerTab(_ source: String) -> String { "payer:\(source)" }
+
+  private func payerView(_ harness: ConnectionHarness) -> WorkPayerHarness? {
+    guard payers.listsPayers else { return nil }
+    return payers.harness(harness, cli: cursorAvailabilityMode == .cli)
+  }
+
+  private var activePayer: WorkDraftPayer? {
+    payers.listsPayers && selectedPresetId == nil ? payers.payer : nil
+  }
+
+  private func activeSelection(_ harness: ConnectionHarness) -> ConnectionSelection? {
+    if let activePayer { return activePayer.harness == harness ? activePayer.selection : nil }
+    // A DAEX Cloud chat with no choice of its own starts on the key that
+    // Settings lets every Cloud chat use.
+    guard payers.listsPayers, payers.openChat == nil, payers.place?.isCloud == true, cursorAvailabilityMode == .chat, selectedPresetId == nil,
+          currentProvider == harness.rawValue else { return nil }
+    return payerView(harness)?.sources.first { $0.kind == .key }?.options
+      .first { $0.kind == .key && $0.block == nil && !$0.manualOnly }?.selection
+  }
+
+  /// The source tabs of the agent page on screen. Nil on every other page.
+  private var payerPage: WorkPayerHarness? {
+    guard payers.listsPayers, !isSearching, case .providerGroup(let key, _) = effectiveSelection,
+          let harness = ConnectionHarness(rawValue: key) else { return nil }
+    return payerView(harness)
+  }
+
+  /// An agent's own models by provider, without the ones a saved connection serves.
+  private func ownProviders(_ key: String) -> [WorkModelProvider] {
+    let providers = scoped.ownGroups.first { $0.key == key }?.providers ?? []
+    guard key == "opencode" else { return providers.filter { !$0.models.isEmpty } }
+    return providers.compactMap { provider in
+      if provider.key == "current:opencode", currentConsoleRow != nil { return nil }
+      let models = provider.models.filter {
+        openCodeRegistryParts($0.id)?.source.hasPrefix("daex-") != true && !payers.needsOpenCodeLogin($0.id)
+      }
+      return models.isEmpty ? nil : WorkModelProvider(key: provider.key, displayName: provider.displayName, models: models)
+    }
+  }
+
+  /// The tab an agent page shows: the one picked, this chat's own source, the
+  /// default for new chats, then the sign-in, also when it can't run. Never a
+  /// key nobody chose.
+  private var activePayerTab: String? {
+    guard let page = payerPage else { return nil }
+    let tabs = providerTabs.map(\.key)
+    if let selectedProviderTabKey, tabs.contains(selectedProviderTabKey) { return selectedProviderTabKey }
+    if page.harness == .opencode, tabs.contains("current:opencode") { return "current:opencode" }
+    let active = activeSelection(page.harness)
+    for source in [active?.source, active == nil && page.harness != .opencode ? page.defaultSelection?.source : nil] {
+      if let source, page.source(source) != nil { return Self.payerTab(source) }
+    }
+    if page.harness == .opencode {
+      if payers.needsOpenCodeLogin(selectedModelId), let parts = openCodeRegistryParts(selectedModelId),
+         page.source(parts.source)?.kind == .account { return Self.payerTab(parts.source) }
+      let own = ownProviders(page.harness.rawValue)
+      if let current = own.first(where: { provider in provider.models.contains { workModelIdsEquivalent($0.id, selectedModelId) } }) {
+        return current.key
+      }
+      if let source = page.defaultSelection?.source, page.source(source) != nil { return Self.payerTab(source) }
+      return own.first { $0.models.contains(where: \.isAvailable) }?.key ?? own.first?.key ?? tabs.first
+    }
+    return tabs.first
+  }
+
+  private var shownPayerSource: WorkPayerSource? {
+    guard let page = payerPage, let tab = activePayerTab else { return nil }
+    return page.sources.first { Self.payerTab($0.id) == tab }
+  }
+
+  private var shownPayer: WorkPayerOption? {
+    guard let page = payerPage, let source = shownPayerSource else { return nil }
+    let looked = shownPayers["\(page.harness.rawValue)|\(source.id)"]
+    let active = activeSelection(page.harness)
+    if page.harness == .opencode, source.options.contains(where: { $0.api?.openCodeConsole == true }) {
+      // A missing or replaced key must not silently open another payer's rows.
+      let current = active?.source == source.id ? active : nil
+      let saved = page.defaultSelection?.source == source.id ? page.defaultSelection : nil
+      if let choice = looked ?? current ?? page.preferred[source.id] ?? saved {
+        return source.options.first { choice.matches($0.selection) }
+          ?? source.options.first { $0.block?.kind == .missing && $0.selection.id == choice.id }
+      }
+      return source.options.count == 1 ? source.options.first : nil
+    }
+    if let looked {
+      if let match = source.options.first(where: { $0.selection.id == looked.id }) { return page.checked(looked, match) }
+      let optionKind: WorkPayerOption.Kind = looked.id.hasPrefix("account:") ? .account : looked.id.hasPrefix("api:") ? .api : .key
+      let noun = optionKind == .account ? "account" : "key"
+      return WorkPayerOption(
+        harness: page.harness, kind: optionKind, selection: looked, sourceLabel: source.label,
+        label: "Removed \(noun)",
+        block: WorkPayerBlock(
+          kind: .missing,
+          reason: "The \(noun) you chose for \(source.label) is no longer here. Choose another one."
+        )
+      )
+    }
+    return page.opening(source, active: active)
+  }
+
+  private func allowedConsoleModel(_ model: WorkModelOption) -> Bool {
+    (runtimeProviderLock == nil || runtimeProviderLock == "opencode")
+      && (modelFilter?(model) ?? true) && (availableModelIds?.contains(model.id) ?? true)
+  }
+
+  private var currentConsoleRow: WorkModelOption? {
+    guard selectedRuntimeProvider == "opencode", WorkConsoleInventory.requiresPayer(selectedModelId),
+          let active = activeSelection(.opencode), let option = payerView(.opencode)?.option(active),
+          active.matches(option.selection), let row = consoleInventory.row(selectedModelId, for: option),
+          allowedConsoleModel(row) else { return nil }
+    return row
+  }
+
+  private func apiRows(_ payer: WorkPayerOption) -> [WorkModelOption] {
+    let cli = cursorAvailabilityMode == .cli
+    guard payer.api?.openCodeConsole == true else { return WorkModelOption.rows(of: payer, cli: cli) }
+    return consoleInventory.rows(of: payer, cli: cli).filter(allowedConsoleModel)
+  }
+
+  private func payerPageRows(_ key: String) -> [WorkModelOption] {
+    guard let page = payerPage else { return [] }
+    let own = ownProviders(key)
+    guard shownPayerSource != nil else {
+      let tab = activePayerTab
+      return own.first { $0.key == tab }?.models ?? []
+    }
+    guard let payer = shownPayer else {
+      if shownPayerSource?.kind == .api || page.harness == .opencode { return [] }
+      // The accounts were not read. A pick then names none, as the computer's
+      // own default does; with another default saved, nothing can be picked.
+      return own.flatMap(\.models)
+    }
+    if payer.kind == .api { return apiRows(payer) }
+    if page.harness == .opencode {
+      let providers = scoped.ownGroups.first { $0.key == key }?.providers ?? []
+      return providers.flatMap(\.models).filter { payer.supports($0) }
+        .map { named($0, payer: payer, in: page, label: false) }
+    }
+    return own.flatMap(\.models).filter { payer.supports($0) }
+      .map { named($0, payer: payer, in: page, label: false) }
+  }
+
+  private func named(_ model: WorkModelOption, payer: WorkPayerOption, in view: WorkPayerHarness, label: Bool) -> WorkModelOption {
+    var row = model
+    row.payer = payer
+    row.payerLabel = label ? view.routeLabel(payer) : nil
+    // A usable key runs the agent's models without its sign-in.
+    if payer.kind == .key, payer.block == nil { row.isAvailable = true }
+    return row
+  }
+
+  /// A favorite saves only a registry ID. Expand it into explicitly labeled
+  /// choices instead of guessing which key owned it, even when it was recent.
+  private func savedRows(_ ids: [String]) -> [WorkModelOption] {
+    let lookup = scoped
+    let models = ids.compactMap { lookup[$0] }
+    guard payers.listsPayers, ids.contains(where: WorkConsoleInventory.requiresPayer) else {
+      return mixedPayerRows(models)
+    }
+    var rows = mixedPayerRows(models)
+    if let view = payerView(.opencode) {
+      for option in view.sources.flatMap(\.options) where option.api?.openCodeConsole == true {
+        rows += apiRows(option).filter { ids.contains($0.id) }.map { named($0, payer: option, in: view, label: true) }
+      }
+    }
+    let byId = Dictionary(grouping: rows, by: \.id)
+    return ids.flatMap { byId[$0] ?? [] }
+  }
+
+  /// Rows of a page that mixes agents, each with the payer a press uses.
+  private func mixedPayerRows(_ models: [WorkModelOption], search: Bool = false) -> [WorkModelOption] {
+    guard payers.listsPayers else { return models }
+    var views: [ConnectionHarness: WorkPayerHarness] = [:]
+    for harness in ConnectionHarness.allCases { views[harness] = payerView(harness) }
+    let payerOf = views.mapValues { $0.mixed(active: activeSelection($0.harness)) }
+    var connections: [String: (row: WorkModelOption, view: WorkPayerHarness)] = [:]
+    for source in views[.opencode]?.sources ?? [] {
+      for option in source.options where option.kind == .api && option.api?.openCodeConsole != true {
+        for row in apiRows(option) { connections[row.id] = views[.opencode].map { (row: row, view: $0) } }
+      }
+    }
+    var rows = models.compactMap { model -> WorkModelOption? in
+      guard !workIsAdeFreeModel(model.id), let harness = ConnectionHarness(rawValue: runtimeProvider(for: model)), let view = views[harness] else { return model }
+      if harness == .opencode {
+        guard !WorkConsoleInventory.requiresPayer(model.id) else { return nil }
+        if payers.needsOpenCodeLogin(model.id) {
+          guard let parts = openCodeRegistryParts(model.id), let source = view.source(parts.source),
+                let login = view.opening(source, active: activeSelection(.opencode)),
+                login.kind == .account, login.supports(model) else { return nil }
+          return named(model, payer: login, in: view, label: true)
+        }
+        guard openCodeRegistryParts(model.id)?.source.hasPrefix("daex-") == true else { return model }
+        guard !search, let connection = connections[model.id], let payer = connection.row.payer else { return nil }
+        return named(connection.row, payer: payer, in: connection.view, label: true)
+      }
+      guard let payer = payerOf[harness] ?? nil else { return model }
+      guard payer.supports(model) else { return nil }
+      return named(model, payer: payer, in: view, label: true)
+    }
+    guard search else { return rows }
+    for harness in ConnectionHarness.allCases where runtimeProviderLock == nil || runtimeProviderLock == harness.rawValue {
+      guard let view = views[harness] else { continue }
+      for source in view.sources {
+        for option in source.options where option.kind == .api {
+          rows += apiRows(option).map { (model: WorkModelOption) -> WorkModelOption in
+            var row = named(model, payer: option, in: view, label: true)
+            row.payerLabel = "\(harness.label) · \(view.routeLabel(option))"
+            return row
+          }
+        }
+      }
+    }
+    return rows
+  }
+
+  private func showCurrentSelection() {
+    selectedModelId = currentModelId
+    selectedRuntimeProvider = currentProvider
+    selectedReasoningEffort = currentReasoningEffort
+    selectedCodexFastMode = currentCodexFastMode
+    selectedCopilotContextTier = currentCopilotContextTier
+    selectedCopilotAutoTier = currentCopilotAutoTier
+  }
+
+  /// Whether a press on the row can name who pays. False opens the page that says why.
+  private func canPick(_ model: WorkModelOption) -> Bool {
+    needsLivePayer = false
+    if !model.isDirectConnectionModel, WorkConsoleInventory.requiresPayer(model.id) {
+      guard let payer = model.payer, allowedConsoleModel(model),
+            let live = payerView(.opencode)?.option(payer.selection),
+            live.selection.matches(payer.selection), consoleInventory.row(model.id, for: live) != nil else { return false }
+      if live.stop != nil { explain(live); return false }
+    }
+    if let payer = model.payer {
+      if payer.harness == .opencode, payer.kind == .account {
+        guard let current = payerView(.opencode)?.option(payer.selection),
+              current.selection == payer.selection, current.supports(model) else { return false }
+        if current.stop != nil { explain(current); return false }
+      }
+      guard payer.stop == nil, payer.supports(model) else {
+        explain(payer)
+        return false
+      }
+      return true
+    }
+    if payers.needsOpenCodeLogin(model.id) { return false }
+    // A sleeping Cloud chat can hold a model, but the next send cannot
+    // carry the key needed to move into a Claude or Codex chat.
+    let target = runtimeProvider(for: model)
+    if existingCloudChat, payers.place?.isCloud != true, target != currentProvider,
+       target == "claude" || target == "codex" {
+      needsLivePayer = true
+      return false
+    }
+    // An unread account list must not make a Cloud plan selectable from
+    // search or recents. Its page explains the CLI and offers the key tab.
+    if payers.openChat != nil, payers.place?.isCloud == true,
+       let harness = ConnectionHarness(rawValue: runtimeProvider(for: model)), harness == .claude || harness == .codex {
+      searchText = ""
+      userPickedRail = true
+      selection = .providerGroup(key: harness.rawValue, label: harness.label)
+      selectedProviderTabKey = Self.payerTab(harness.accountSource)
+      return false
+    }
+    // The sign-in page before its accounts are read, with a saved default: the
+    // default would take a pick made here.
+    if let source = shownPayerSource, source.options.isEmpty, let block = source.block { return block.kind == .mode }
+    return true
+  }
+
+  private func explain(_ payer: WorkPayerOption) {
+    ADEHaptics.light()
+    searchText = ""
+    userPickedRail = true
+    selection = .providerGroup(key: payer.harness.rawValue, label: payer.harness.label)
+    selectedProviderTabKey = Self.payerTab(payer.selection.source)
+    shownPayers["\(payer.harness.rawValue)|\(payer.selection.source)"] = payer.selection
+  }
+
+  private func isCurrentRow(_ model: WorkModelOption) -> Bool {
+    guard payers.listsPayers, let harness = ConnectionHarness(rawValue: runtimeProvider(for: model)) else {
+      return workModelIdsEquivalent(model.id, selectedModelId)
+    }
+    let active = activeSelection(harness)
+    guard let payer = model.payer else {
+      return activePayer?.isDirect != true && workModelIdsEquivalent(model.id, selectedModelId)
+    }
+    if payer.api?.openCodeConsole == true {
+      return model.id == selectedModelId && active?.matches(payer.selection) == true
+    }
+    if payer.kind == .api { return model.id == selectedModelId && active.map { runs($0, payer.selection) } == true }
+    guard activePayer?.isDirect != true, workModelIdsEquivalent(model.id, selectedModelId) else { return false }
+    guard let active else { return payer.kind == .account && payer.isDefaultAccount && selectedRuntimeProvider == harness.rawValue }
+    return runs(active, payer.selection)
+  }
+
+  /// An open chat's computer can leave its key's version out: the key still marks its row.
+  /// When a version is present, a rotated key must not read as the active one.
+  private func runs(_ active: ConnectionSelection, _ shown: ConnectionSelection) -> Bool {
+    if active.matches(shown) { return true }
+    return payers.openChat != nil && active.keyVersion == nil
+      && active.id == shown.id && active.source == shown.source
+  }
+
+  /// A missing listing is not a sign-in failure. Never suggest logging in
+  /// on the computer or silently replacing a previously selected key.
+  private var consoleEmpty: AnyView? {
+    guard let source = shownPayerSource, source.options.contains(where: { $0.api?.openCodeConsole == true }) else { return nil }
+    let checking = payers.reading || (consoleScope != nil && loadedConsoleScope != consoleScope)
+    let missing = shownPayer == nil || shownPayer?.block?.kind == .missing
+    let message: String
+    if missing { message = "Choose a key to see its models." }
+    else if checking { message = "Checking OpenCode models…" }
+    else if !consoleInventory.hasListing { message = "Couldn’t check OpenCode models." }
+    else { message = "No saved models listed for this plan." }
+    return AnyView(VStack(spacing: 8) {
+      Text(message).font(.callout).multilineTextAlignment(.center)
+      if !checking, !missing {
+        Button("Retry") { consoleRetryNonce &+= 1 }
+      }
+    }.padding().frame(maxWidth: .infinity, maxHeight: .infinity))
+  }
+
+  /// The account or key of the tab on screen, who it bills, and why it can't start a chat.
+  @ViewBuilder
+  private var payerBar: some View {
+    if let page = payerPage, let source = shownPayerSource {
+      WorkPayerBar(
+        source: source, shown: shownPayer,
+        onShow: { shownPayers["\(page.harness.rawValue)|\(source.id)"] = $0.selection },
+        onShowKey: page.sources.first { $0.kind == .key }.map { key in
+          (label: "Show \(key.label)", action: { selectedProviderTabKey = Self.payerTab(key.id) })
+        },
+        onRetryMachineMetadata: {
+          Task { await payers.refreshMachineMetadata(using: syncService, force: true) }
+        },
+        onSettings: {
+          let sync = syncService
+          dismiss()
+          // Settings can't open over a sheet that still closes.
+          DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { sync.settingsPresented = true }
+        }
+      )
+      .padding(.horizontal, 12)
+      .padding(.bottom, 8)
+    } else if activePayerTab == "current:opencode" {
+      Text("Current chat only. Access unverified.")
+        .font(.caption)
+        .foregroundStyle(ADEColor.textSecondary)
+        .padding(.horizontal, 12)
+        .padding(.bottom, 8)
+    }
   }
 
   private func filteredProviders(for group: WorkModelCatalogGroup?) -> [WorkModelProvider] {
@@ -992,6 +1664,11 @@ struct WorkModelPickerSheet: View {
   }
 
   private func catalogGroupContaining(modelId: String) -> String? {
+    if let activePayer, activePayer.isApi { return activePayer.harness.rawValue }
+    // An API connection's model is on two pages; its own one opens.
+    if !payers.listsPayers, scoped[modelId]?.apiKeyTested == true, railGroups.contains(where: { $0.key == workApiKeysGroupKey }) {
+      return workApiKeysGroupKey
+    }
     for group in railGroups {
       for provider in group.providers {
         if provider.models.contains(where: { workModelIdsEquivalent($0.id, modelId) }) {
@@ -1003,6 +1680,7 @@ struct WorkModelPickerSheet: View {
   }
 
   private func runtimeProvider(for model: WorkModelOption) -> String {
+    if let payer = model.payer { return payer.harness.rawValue }
     if workIsAdeFreeModel(model.id) {
       return "opencode"
     }
@@ -1025,6 +1703,43 @@ struct WorkModelPickerSheet: View {
   }
 
   // MARK: Subviews
+
+  @ViewBuilder
+  private var selectionStatus: some View {
+    if isBusy {
+      ProgressView("Applying change…")
+        .controlSize(.small)
+        .font(.footnote)
+        .frame(minHeight: 44)
+    } else if needsLivePayer {
+      Text("Reconnect to choose a key for this model.")
+        .font(.footnote)
+        .padding(.horizontal)
+    } else if let selectionFailure {
+      HStack(spacing: 12) {
+        VStack(alignment: .leading, spacing: 2) {
+          if let retryLabel {
+            Text(retryLabel)
+              .font(.footnote.weight(.semibold))
+              .lineLimit(1)
+              .truncationMode(.middle)
+          }
+          Text(selectionFailure)
+            .font(.footnote)
+            .lineLimit(3)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        if let retrySelection {
+          Button("Retry", action: retrySelection)
+            .font(.footnote.weight(.semibold))
+            .frame(minWidth: 44, minHeight: 44)
+            .layoutPriority(1)
+        }
+      }
+      .padding(.horizontal)
+      .frame(minHeight: 44)
+    }
+  }
 
   @ViewBuilder
   private var topControlBar: some View {
@@ -1213,6 +1928,15 @@ struct WorkModelPickerSheet: View {
   private var selectedModel: WorkModelOption? {
     let lookup = scoped
     let id = selectedModelId
+    if selectedRuntimeProvider == "opencode", WorkConsoleInventory.requiresPayer(id) {
+      return currentConsoleRow ?? lookup[id]
+    }
+    if selectedRuntimeProvider == "opencode", payers.needsOpenCodeLogin(id), let model = lookup[id] {
+      return mixedPayerRows([model]).first
+    }
+    if let activePayer, activePayer.isApi, let option = payerView(activePayer.harness)?.option(activePayer.selection) {
+      return apiRows(option).first { $0.id == id }
+    }
     return lookup[id] ?? lookup.models.first { workModelIdsEquivalent($0.id, id) }
   }
 
@@ -1263,7 +1987,7 @@ struct WorkModelPickerSheet: View {
     // nor ends the newer read's progress.
     defer { if loadedCatalogMachineKey == scope { isLoadingCatalog = false } }
 
-    if commandScope == .project, !catalogOffPrimary, rawCatalogGroups == nil, let cached = syncService.cachedChatModelCatalog(project: catalogProject) {
+    if commandScope == .project, !catalogFromOtherLink, rawCatalogGroups == nil, let cached = syncService.cachedChatModelCatalog(project: catalogProject) {
       apply(hostCatalog: cached)
     }
 
@@ -1402,7 +2126,7 @@ struct WorkModelPickerSheet: View {
       currentProvider: currentProvider
     )
     let groups = workModelCatalogGroups(cloudCatalog: list)
-    cloudFreeEntries = workCloudFreeEntries(list)
+    cloudFreeEntries = workCloudFreeEntries(list).filter { !WorkConsoleInventory.requiresPayer($0.key) }
     if rawCatalogGroups != groups { setHostGroups(groups) }
     pickInitialSelectionIfNeeded()
   }
@@ -1512,9 +2236,11 @@ struct WorkModelPickerSheet: View {
 
   @MainActor
   @discardableResult
-  private func refreshCatalog(for groupKey: String) async -> Bool {
-    guard cloudCatalog == nil, Self.refreshableGroupKeys.contains(groupKey) else { return true }
-    let refreshProvider = groupKey
+  private func refreshCatalog(for railKey: String) async -> Bool {
+    let groupKey = railKey == workApiKeysGroupKey ? "opencode" : railKey
+    guard cloudCatalog == nil, groupKey == "claude" || Self.refreshableGroupKeys.contains(groupKey) else { return true }
+    // Claude has no provider-scoped refresh. Read the full host list after login.
+    let refreshProvider = groupKey == "claude" ? nil : groupKey
     let scope = catalogMachineKey
     do {
       let hostCatalog = try await modelCatalog(mode: "refresh-stale", refreshProvider: refreshProvider)
@@ -1559,7 +2285,7 @@ struct WorkModelPickerSheet: View {
         machineKey: personalMachineKey
       )
     }
-    if catalogOffPrimary {
+    if catalogFromOtherLink {
       guard case .host(let host) = catalogMachine else {
         throw NSError(domain: "ADE", code: 14, userInfo: [NSLocalizedDescriptionKey: "That computer isn't connected. Connect it, then try again."])
       }
@@ -1577,32 +2303,15 @@ struct WorkModelPickerSheet: View {
       mode: mode,
       refreshProvider: refreshProvider,
       cursorSource: cursorSource,
-      project: catalogProject
+      project: catalogProject,
+      bypassCache: refreshProvider == nil && mode != "cached"
     )
   }
 
-  @MainActor
-  private func openClaudeLoginTerminal() async {
-    guard !claudeLoginBusy else { return }
-    claudeLoginBusy = true
-    claudeLoginError = nil
-    defer { claudeLoginBusy = false }
-
-    do {
-      if claudeLoginLane == nil {
-        fallbackLoginLanes = try await syncService.fetchLanes(includeArchived: false)
-      }
-      guard let lane = claudeLoginLane else {
-        claudeLoginError = "No active lane is available."
-        return
-      }
-      let result = try await syncService.startClaudeLoginTerminal(laneId: lane.id)
-      let sessionId = result.session?.id ?? result.sessionId
-      syncService.requestedWorkSessionNavigation = WorkSessionNavigationRequest(sessionId: sessionId)
-      dismiss()
-    } catch {
-      claudeLoginError = error.localizedDescription
-    }
+  private var claudeLoginHost: ProviderAccountsHost? {
+    guard cloudCatalog == nil else { return nil }
+    if case .host(let host) = catalogMachine { return host }
+    return catalogFromOtherLink ? nil : syncService
   }
 
   @MainActor
@@ -1652,10 +2361,10 @@ struct WorkModelPickerSheet: View {
   }
 
   private func select(model: WorkModelOption, consentConfirmed: Bool = false) {
-    guard model.isAvailable, !opensFreeModelsLock(model) else { return }
+    guard canPick(model), model.isAvailable, model.isDirectConnectionModel || !opensFreeModelsLock(model) else { return }
     // An ADE Free Model shows sponsored cards in its chats: the one-time sheet
     // comes first, and the model is not picked until the person agrees.
-    if workIsAdeFreeModel(model.id), !consentConfirmed, accountStore.account?.freeModels?.granted != true {
+    if !model.isDirectConnectionModel, workIsAdeFreeModel(model.id), !consentConfirmed, accountStore.account?.freeModels?.granted != true {
       consentModel = model
       return
     }
@@ -1663,12 +2372,12 @@ struct WorkModelPickerSheet: View {
     selectedModelId = model.id
     selectedRuntimeProvider = runtimeProvider(for: model)
 
-    if commandScope == .project { picker.pushRecent(model.id, syncService: syncService) }
+    if commandScope == .project, !model.isDirectConnectionModel { picker.pushRecent(model.id, syncService: syncService) }
     emitSelection(model)
   }
 
   private func select(reasoningEffort: String, for model: WorkModelOption) {
-    guard model.isAvailable, !opensFreeModelsLock(model) else { return }
+    guard canPick(model), model.isAvailable, !opensFreeModelsLock(model) else { return }
     if !workModelIdsEquivalent(model.id, selectedModelId) {
       selectedModelId = model.id
       selectedRuntimeProvider = runtimeProvider(for: model)
@@ -1679,7 +2388,7 @@ struct WorkModelPickerSheet: View {
   }
 
   private func select(fastMode enabled: Bool, for model: WorkModelOption) {
-    guard model.isAvailable, !opensFreeModelsLock(model) else { return }
+    guard canPick(model), model.isAvailable, !opensFreeModelsLock(model) else { return }
     if !workModelIdsEquivalent(model.id, selectedModelId) {
       selectedModelId = model.id
       selectedRuntimeProvider = runtimeProvider(for: model)
@@ -1690,7 +2399,7 @@ struct WorkModelPickerSheet: View {
   }
 
   private func select(copilotContextTier tier: String, for model: WorkModelOption) {
-    guard model.isAvailable else { return }
+    guard canPick(model), model.isAvailable else { return }
     if !workModelIdsEquivalent(model.id, selectedModelId) {
       selectedModelId = model.id
       selectedRuntimeProvider = runtimeProvider(for: model)
@@ -1700,7 +2409,7 @@ struct WorkModelPickerSheet: View {
   }
 
   private func select(copilotAutoTier tier: String, for model: WorkModelOption) {
-    guard model.isAvailable else { return }
+    guard canPick(model), model.isAvailable else { return }
     if !workModelIdsEquivalent(model.id, selectedModelId) {
       selectedModelId = model.id
       selectedRuntimeProvider = runtimeProvider(for: model)
@@ -1709,7 +2418,21 @@ struct WorkModelPickerSheet: View {
     emitSelection(model)
   }
 
-  private func emitSelection(_ model: WorkModelOption) {
+  private func emitSelection(_ model: WorkModelOption, confirmedCloudKey: Bool = false) {
+    if !confirmedCloudKey, payers.openChat != nil, payers.place?.isCloud == true,
+       model.payer?.kind == .key, case .connection? = payers.change(to: model.payer, modelId: model.id) {
+      pendingCloudKey = model
+      return
+    }
+    if payers.listsPayers {
+      // Before `onSelect`: the composer reads the payer with the model.
+      payers.pick(model.payer, modelId: model.id, from: (currentProvider, currentModelId))
+    }
+    if model.payer?.kind == .api {
+      let effort = model.reasoningEfforts.first { $0.effort == selectedReasoningEffort }?.effort
+      onSelect(model, effort, runtimeProvider(for: model), false)
+      return
+    }
     let normalizedEffort = selectedReasoningEffort
       .trimmingCharacters(in: .whitespacesAndNewlines)
       .lowercased()
@@ -1724,6 +2447,118 @@ struct WorkModelPickerSheet: View {
       runtimeProvider(for: model),
       selectedCodexFastMode
     )
+  }
+}
+
+// MARK: - Accounts and keys
+
+/// Under the source tabs: which account or key the rows start on, who it
+/// bills, and why it can't start a chat. Another row of its menu only changes
+/// what the list shows.
+private struct WorkPayerBar: View {
+  let source: WorkPayerSource
+  let shown: WorkPayerOption?
+  let onShow: (WorkPayerOption) -> Void
+  /// For a plan that needs a key in Cloud chat: opens the key's tab, and picks nothing.
+  let onShowKey: (label: String, action: () -> Void)?
+  var onRetryMachineMetadata: (() -> Void)? = nil
+  let onSettings: () -> Void
+
+  private var block: WorkPayerBlock? { shown?.block ?? (shown == nil ? source.block : nil) }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 6) {
+      if let shown, source.options.count > 1 || shown.kind != .account || shown.label != source.label {
+        HStack(spacing: 8) {
+          let canSwitch = source.options.count > 1
+            || (!source.options.isEmpty && !source.options.contains { $0.selection == shown.selection })
+          if canSwitch { menu(shown) } else { name(shown) }
+          Spacer(minLength: 4)
+          if shown.kind != .account, shown.block == nil {
+            Text(shown.api?.openCodeConsole == true ? "Access unverified" : "Billed to this key")
+              .font(.caption2.weight(.medium))
+              .foregroundStyle(ADEColor.textSecondary)
+          }
+        }
+      } else if shown == nil, source.options.contains(where: { $0.api?.openCodeConsole == true }) {
+        menu(nil)
+      }
+      if let block {
+        VStack(alignment: .leading, spacing: 4) {
+          Text(block.reason)
+            .font(.caption)
+            .foregroundStyle(ADEColor.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+          if block.kind == .mode || block.kind == .cliOnly, let onShowKey {
+            action(onShowKey.label, onShowKey.action)
+          } else if block.retriesMachineMetadata, let onRetryMachineMetadata {
+            action(block.actionLabel ?? "Try again", onRetryMachineMetadata)
+          } else if let label = block.actionLabel {
+            action(label, onSettings)
+          }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityIdentifier("ModelPicker.PayerNotice")
+      }
+    }
+  }
+
+  private func menu(_ shown: WorkPayerOption?) -> some View {
+    ADEMenu {
+      ForEach(source.options) { option in
+        Button {
+          onShow(option)
+        } label: {
+          Label {
+            Text(option.label)
+            if let line = option.block?.note ?? option.detail { Text(line) }
+          } icon: {
+            if option.selection == shown?.selection { Image(systemName: "checkmark") }
+          }
+        }
+      }
+    } label: {
+      HStack(spacing: 5) {
+        if let shown { name(shown) } else { Text("Choose key") }
+        Image(systemName: "chevron.up.chevron.down")
+          .font(.system(size: 9, weight: .semibold))
+          .foregroundStyle(ADEColor.textMuted)
+          .accessibilityHidden(true)
+      }
+      .frame(minHeight: 32)
+      .contentShape(Rectangle())
+    }
+    .accessibilityLabel(shown.map { "\($0.kind == .account ? "Account" : "Key"): \($0.label)" } ?? "Choose key")
+    .accessibilityHint("Changes the list. A model starts on it only when you pick one.")
+    .accessibilityIdentifier("ModelPicker.Payer")
+  }
+
+  private func name(_ option: WorkPayerOption) -> some View {
+    HStack(spacing: 6) {
+      Image(systemName: option.kind == .account ? "person.crop.circle" : "key")
+        .font(.caption)
+        .foregroundStyle(ADEColor.textSecondary)
+        .accessibilityHidden(true)
+      Text(option.label)
+        .font(.caption.weight(.semibold))
+        .foregroundStyle(ADEColor.textPrimary)
+        .lineLimit(1)
+        .truncationMode(.middle)
+      if let detail = option.detail {
+        Text(detail)
+          .font(.caption2)
+          .foregroundStyle(ADEColor.textMuted)
+          .lineLimit(1)
+      }
+    }
+  }
+
+  private func action(_ title: String, _ run: @escaping () -> Void) -> some View {
+    Button(title, action: run)
+      .font(.caption.weight(.semibold))
+      .foregroundStyle(ADEColor.accentText)
+      .buttonStyle(.plain)
+      .frame(minHeight: 32)
   }
 }
 
@@ -1951,12 +2786,13 @@ struct ModelPickerContentPane: View {
   let onSelectCopilotAutoTier: (WorkModelOption, String) -> Void
   let onSelectProviderTab: (String) -> Void
   let onToggleFavorite: (String) -> Void
-  let onClaudeLogin: (() -> Void)?
+  let onClaudeLogin: ((String) -> Void)?
   let isClaudeLoginBusy: Bool
   let claudeLoginError: String?
   let onPiLogin: (() -> Void)?
   let isPiLoginBusy: Bool
   let piLoginError: String?
+  var onSwitchToChat: (() -> Void)?
   /// The Free page's setup, shown while it lists nothing.
   var freeSetupPhase: WorkFreeModelsSetup.Phase = .idle
   var freeCatalogRefreshing = false
@@ -1966,11 +2802,20 @@ struct ModelPickerContentPane: View {
   var freeModelsLockLine: (WorkModelOption) -> String? = { _ in nil }
   /// Locked rows look unavailable (a chat that reports to its parent), not only locked.
   var freeModelsLockDimmed = false
-  /// What is left today of DAEX Free Models, drawn above their rows. Nil anywhere else.
-  var freeModelsUsage: CloudFreeModelsUsage? = nil
+  var freeModels: CloudFreeModelsState?
+  var plusModels: [WorkAdeFreeModel] = []
+  var onShowPlans: () -> Void = {}
   let syncService: SyncService
   /// The rows are DAEX Free Models, in that order.
   var cheapestFirst = false
+  var cloudChat = false
+  var runtimeProvider: (WorkModelOption) -> String = { $0.provider }
+  /// Source tabs that can't start a chat now. They still open, and say why.
+  var dimmedTabs: Set<String> = []
+  /// The account or key of the source tab (`WorkPayerBar`).
+  var payerBar: AnyView? = nil
+  var consoleEmpty: AnyView? = nil
+  var isCurrent: ((WorkModelOption) -> Bool)? = nil
 
   private var catalogGroupKey: String? {
     if case .providerGroup(let key, _) = selection { return key }
@@ -1989,17 +2834,22 @@ struct ModelPickerContentPane: View {
     }
   }
 
-  private var showsClaudeLoginAction: Bool {
-    guard onClaudeLogin != nil else { return false }
+  private var terminalLoginBannerProvider: String? {
+    // A key or another payer's page needs no sign-in.
+    guard onClaudeLogin != nil,
+          models.first?.payer.map({ $0.kind == .account && ($0.stop == nil || $0.block?.kind == .missing) }) ?? true else { return nil }
     if case .providerGroup(let key, _) = selection {
-      // The row's runtime group decides which sign-in fixes it. A Claude login
-      // cannot make an OpenCode-routed row available, even when the model's
-      // maker is Anthropic — and the brand rewrite made those rows report
-      // "claude" as their provider.
-      guard providerFamilyKey(key) == "claude" else { return false }
-      return models.contains { !$0.isAvailable }
+      let family = providerFamilyKey(key)
+      guard family == "claude" || family == "codex" else { return nil }
+      return models.contains { !$0.isAvailable } ? family : nil
     }
-    return models.contains { !$0.isAvailable && providerFamilyKey($0.provider) == "claude" }
+    if models.contains(where: { !$0.isAvailable && providerFamilyKey(runtimeProvider($0)) == "claude" }) { return "claude" }
+    if models.contains(where: { !$0.isAvailable && providerFamilyKey(runtimeProvider($0)) == "codex" }) { return "codex" }
+    return nil
+  }
+
+  private var showsClaudeLoginAction: Bool {
+    terminalLoginBannerProvider != nil
   }
 
   private var showsPiLoginAction: Bool {
@@ -2016,6 +2866,7 @@ struct ModelPickerContentPane: View {
     VStack(alignment: .leading, spacing: 0) {
       header
       providerTabStrip
+      payerBar
       if showsClaudeLoginAction {
         claudeLoginBanner
       }
@@ -2023,7 +2874,7 @@ struct ModelPickerContentPane: View {
         piLoginBanner
       }
       Divider().overlay(ADEKit.rule)
-      if models.isEmpty {
+      if models.isEmpty && onSwitchToChat == nil {
         emptyState
       } else {
         modelList
@@ -2035,24 +2886,56 @@ struct ModelPickerContentPane: View {
   private var modelList: some View {
     let favoriteIds = Set(favorites)
     return ScrollView {
-      if cheapestFirst {
-        VStack(alignment: .leading, spacing: 10) {
-          if let freeModelsUsage { WorkFreeModelsDayBar(usage: freeModelsUsage, syncService: syncService) }
-          Text("Cheapest first")
-            .font(.caption.weight(.medium))
-            .foregroundStyle(ADEColor.textSecondary)
+      if let onSwitchToChat {
+        VStack(alignment: .leading, spacing: 12) {
+          HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "bubble.left.and.bubble.right.fill")
+              .font(.system(size: 16, weight: .medium))
+              .foregroundStyle(ADEColor.accent)
+              .frame(width: 34, height: 34)
+              .background(ADEColor.accent.opacity(0.1), in: Circle())
+              .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+              Text("\(Brand.name) Free Models")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(ADEColor.textPrimary)
+              Text("Available in Chats only, not CLI")
+                .minimumScaleFactor(0.9)
+                .font(.footnote)
+                .foregroundStyle(ADEColor.textSecondary)
+            }
+            .lineLimit(1)
+          }
+          if let usage = freeModels?.usage {
+            WorkFreeModelsDayBar(
+              usage: usage, syncService: syncService,
+              hasNoBarModels: freeModels?.noBarModelIds?.isEmpty == false
+            )
+          }
+          Button("Switch to Chat", action: onSwitchToChat)
+            .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true, adaptive: true))
+            .disabled(isBusy)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 16)
-        .padding(.top, 14)
+        .adeKitCard(padding: 14)
+        .padding(.horizontal, 12)
+        .padding(.top, 12)
+      }
+      if cheapestFirst, let usage = freeModels?.usage {
+        WorkFreeModelsDayBar(usage: usage, syncService: syncService, hasNoBarModels: models.contains {
+          workDaexFreeModelSkipsBar($0.id, free: freeModels)
+        })
+        .adeKitCard(padding: 12)
+        .padding(.horizontal, 12)
+        .padding(.top, 12)
       }
       // Keep each row a direct lazy child, even for a full-catalog search.
-      ADEDividedLazyRows(items: models, id: \.id) { model in
+      ADEDividedLazyRows(items: models, id: \.rowId) { model in
         ModelPickerListRow(
           model: model,
           style: rowStyle,
           catalogGroupKey: catalogGroupKey,
-          isSelected: workModelIdsEquivalent(model.id, selectedModelId),
+          rowRuntimeProvider: runtimeProvider(model),
+          isSelected: isCurrent?(model) ?? workModelIdsEquivalent(model.id, selectedModelId),
           isFavorite: favoriteIds.contains(model.id),
           isBusy: isBusy,
           selectedReasoningEffort: selectedReasoningEffort,
@@ -2072,11 +2955,76 @@ struct ModelPickerContentPane: View {
           onPiLogin: onPiLogin,
           isPiLoginBusy: isPiLoginBusy,
           lockLine: freeModelsLockLine(model),
-          lockDimmed: freeModelsLockDimmed
+          lockDimmed: freeModelsLockDimmed,
+          skipsBar: workDaexFreeModelSkipsBar(model.id, free: freeModels),
+          barEmpty: freeModels?.usage?.at(Date()).leftPercent == 0,
+          suppressAdSupportedBadge: cheapestFirst,
+          cloudRouteBadge: {
+            if let payer = model.payer {
+              // Say it here only where no bar above the list does.
+              if let label = model.payerLabel { return [label, payer.block?.note].compactMap { $0 }.joined(separator: " · ") }
+              return payer.block?.kind == .mode ? payer.block?.note : nil
+            }
+            guard cloudChat else { return nil }
+            let runtime = providerFamilyKey(runtimeProvider(model))
+            let store = AccountCloudLaunchStore.shared
+            let route = WorkCloudChatRoute.resolve(
+              onCloud: true, provider: runtime, credentialId: model.credentialId,
+              keyState: store.hasCurrentAccountSignIns ? store.accountSignIns?.launchKeyState(runtime) ?? .unknown : .unknown
+            )
+            // A row the person picked to run on its API key says so: that is billed separately.
+            if route == .ready, model.credentialId == "default" { return "API key" }
+            return route.badge
+          }()
         )
       }
       .adeKitCard(padding: nil)
       .padding(12)
+      if !plusModels.isEmpty {
+        HStack(alignment: .center, spacing: 8) {
+          ADEEyebrow("Included with Plus")
+          Spacer(minLength: 4)
+          ADEKitTag(text: "2× daily limit", tone: .accent, keepsCase: true)
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 4)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isHeader)
+        ADEDividedLazyRows(items: plusModels, id: \.id) { model in
+          Button {
+            ADEHaptics.light()
+            onShowPlans()
+          } label: {
+            HStack(spacing: 9) {
+              let logo = model.maker.logoKey
+              WorkProviderBareLogo(provider: logo, fallbackSymbol: providerIcon(logo), tint: providerTint(logo), size: 20)
+              VStack(alignment: .leading, spacing: 3) {
+                Text(model.displayName)
+                  .font(.system(size: 14.5, weight: .medium))
+                  .foregroundStyle(ADEColor.textPrimary)
+                  .lineLimit(1)
+                HStack(spacing: 6) {
+                  Text(model.maker.label)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(ADEColor.textSecondary)
+                  WorkFreeModelUsage(cost: model.cost, unlimited: workDaexFreeModelSkipsBar(model.id, free: freeModels))
+                }
+              }
+              Spacer(minLength: 4)
+              ADEKitTag(text: "Plus", tone: .accent, keepsCase: true)
+              ADESettingsChevron()
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .contentShape(Rectangle())
+          }
+          .buttonStyle(ADEKitRowButtonStyle())
+          .accessibilityHint("View \(Brand.cloudName) plans")
+        }
+        .adeKitCard(padding: nil)
+        .padding(.horizontal, 12)
+        .padding(.bottom, 16)
+      }
     }
     .scrollIndicators(.hidden)
     .id(isSearching)
@@ -2096,6 +3044,7 @@ struct ModelPickerContentPane: View {
               Text(provider.displayName)
                 .font(.system(size: 12.5, weight: selected ? .semibold : .medium))
                 .foregroundStyle(selected ? ADEColor.textPrimary : ADEColor.textSecondary)
+                .opacity(dimmedTabs.contains(provider.key) ? 0.5 : 1)
                 .lineLimit(1)
                 .padding(.horizontal, 10)
                 .frame(minHeight: 32)
@@ -2108,6 +3057,7 @@ struct ModelPickerContentPane: View {
             }
             .buttonStyle(.plain)
             .accessibilityAddTraits(selected ? .isSelected : [])
+            .accessibilityHint(dimmedTabs.contains(provider.key) ? "Can’t start a chat now. Opens the reason." : "")
           }
         }
         .adeKitSegmentTrack()
@@ -2130,16 +3080,18 @@ struct ModelPickerContentPane: View {
 
   @ViewBuilder
   private var claudeLoginBanner: some View {
+    let loginProvider = terminalLoginBannerProvider ?? "claude"
+    let loginLabel = loginProvider == "codex" ? "Codex" : "Claude"
     VStack(alignment: .leading, spacing: 8) {
       HStack(alignment: .center, spacing: 10) {
         WorkProviderBareLogo(
-          provider: "claude",
-          fallbackSymbol: providerIcon("claude"),
-          tint: providerTint("claude"),
+          provider: loginProvider,
+          fallbackSymbol: providerIcon(loginProvider),
+          tint: providerTint(loginProvider),
           size: 18
         )
         VStack(alignment: .leading, spacing: 2) {
-          Text("Claude is signed out")
+          Text("\(loginLabel) is signed out")
             .font(.footnote.weight(.semibold))
             .foregroundStyle(ADEColor.textPrimary)
           Text("Finish sign-in in a terminal.")
@@ -2149,7 +3101,7 @@ struct ModelPickerContentPane: View {
         }
         Spacer(minLength: 8)
         Button {
-          onClaudeLogin?()
+          onClaudeLogin?(loginProvider)
         } label: {
           HStack(spacing: 6) {
             if isClaudeLoginBusy {
@@ -2160,14 +3112,14 @@ struct ModelPickerContentPane: View {
               Image(systemName: "arrow.right.circle.fill")
                 .font(.caption.weight(.bold))
             }
-            Text("Login to Claude")
+            Text("Login to \(loginLabel)")
               .font(.caption.weight(.bold))
               .lineLimit(1)
           }
         }
         .buttonStyle(ADEKitButtonStyle(prominent: true))
         .disabled(isClaudeLoginBusy)
-        .accessibilityLabel("Login to Claude")
+        .accessibilityLabel("Login to \(loginLabel)")
       }
       if let claudeLoginError, !claudeLoginError.isEmpty {
         Text(claudeLoginError)
@@ -2310,7 +3262,9 @@ struct ModelPickerContentPane: View {
 
   @ViewBuilder
   private var emptyState: some View {
-    if selection == .free && !isSearching {
+    if let consoleEmpty {
+      consoleEmpty
+    } else if selection == .free && !isSearching {
       WorkFreeModelsSetupPane(
         phase: freeSetupPhase,
         isRefreshingCatalog: freeCatalogRefreshing,
@@ -2425,6 +3379,7 @@ struct ModelPickerListRow: View {
   let model: WorkModelOption
   let style: ModelPickerRowStyle
   let catalogGroupKey: String?
+  var rowRuntimeProvider: String? = nil
   let isSelected: Bool
   let isFavorite: Bool
   let isBusy: Bool
@@ -2440,7 +3395,7 @@ struct ModelPickerListRow: View {
   var onToggleCopilotContext: (String) -> Void = { _ in }
   var onSelectCopilotAutoTier: (String) -> Void = { _ in }
   let onToggleFavorite: () -> Void
-  let onClaudeLogin: (() -> Void)?
+  let onClaudeLogin: ((String) -> Void)?
   let isClaudeLoginBusy: Bool
   let onPiLogin: (() -> Void)?
   let isPiLoginBusy: Bool
@@ -2450,11 +3405,19 @@ struct ModelPickerListRow: View {
   /// The locked row is not offered in this chat: greyed and read as
   /// unavailable, and still tappable so the tap can say why.
   var lockDimmed = false
+  var skipsBar = false
+  var barEmpty = false
+  /// True on the dedicated DAEX Free Models tab where the whole list is ad-supported,
+  /// preventing repetitive per-row `Ads` / `Ad-supported` pills from truncating model names.
+  var suppressAdSupportedBadge = false
+  var cloudRouteBadge: String? = nil
+
+  private var meteredOut: Bool { barEmpty && adeFree != nil && !skipsBar && lockLine == nil }
   @State private var rememberedLinearEffort: String? = nil
 
   /// Drawn and read as available: neither unavailable nor a dimmed lock.
   private var looksAvailable: Bool {
-    model.isAvailable && !(lockDimmed && lockLine != nil)
+    model.isAvailable && model.payer?.stop == nil && !meteredOut && !(lockDimmed && lockLine != nil)
   }
 
   private var isHighlighted: Bool {
@@ -2487,8 +3450,14 @@ struct ModelPickerListRow: View {
       && selectedReasoningEffort.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "persistent"
   }
 
+  private var rowTerminalLoginProvider: String? {
+    let family = providerFamilyKey(rowRuntimeProvider ?? model.provider)
+    guard model.payer.map({ $0.kind == .account && ($0.stop == nil || $0.block?.kind == .missing) }) ?? true else { return nil }
+    return !model.isAvailable && (family == "claude" || family == "codex") && onClaudeLogin != nil ? family : nil
+  }
+
   private var showsClaudeLoginAction: Bool {
-    !model.isAvailable && providerFamilyKey(model.provider) == "claude" && onClaudeLogin != nil
+    rowTerminalLoginProvider != nil
   }
 
   private var showsPiLoginAction: Bool {
@@ -2497,13 +3466,12 @@ struct ModelPickerListRow: View {
       && onPiLogin != nil
   }
 
-  private var adeFree: WorkAdeFreeModel? { workAdeFreeModel(modelId: model.id) }
+  private var adeFree: WorkAdeFreeModel? { workAdeFreeModel(modelId: model.factsId) }
 
   /// The caption under the name: a DAEX Free Model's maker and cost, a Pi
-  /// model's context, or Copilot's facts.
+  /// model's context, Copilot's facts, or what an API model's nickname stands for.
   private var modelCaption: String? {
-    if let adeFree { return "\(adeFree.maker.label) · \(adeFree.cost.label)" }
-    return workPiModelContextLabel(for: model) ?? model.copilotFacts
+    adeFree?.maker.label ?? workPiModelContextLabel(for: model) ?? model.copilotFacts ?? model.apiConnectionCaption
   }
 
   var body: some View {
@@ -2516,9 +3484,11 @@ struct ModelPickerListRow: View {
           .contentShape(Rectangle())
       }
       .buttonStyle(.plain)
-      .disabled(isBusy || !model.isAvailable)
+      // A blocked account or key says why when pressed.
+      .disabled(isBusy || (!model.isAvailable && model.payer?.stop == nil) || meteredOut)
+      .opacity(meteredOut ? 0.55 : 1)
 
-      if isHighlighted && shouldShowSelectedControls {
+      if isHighlighted && shouldShowSelectedControls && !meteredOut {
         VStack(alignment: .leading, spacing: 8) {
           if isCopilotAutoRow {
             copilotAutoProfilePills
@@ -2566,7 +3536,7 @@ struct ModelPickerListRow: View {
   }
 
   private var isCopilotAutoRow: Bool {
-    workCopilotIsAutoModel(modelId: model.id, provider: model.provider)
+    workCopilotIsAutoModel(modelId: model.factsId, provider: model.provider)
   }
 
   /// A Copilot model whose catalog lists the long tier gets the context toggle.
@@ -2578,8 +3548,9 @@ struct ModelPickerListRow: View {
   private var headerRow: some View {
     let compact = style == .compact
     let logo = rowLogoProvider
-    let badge = workFreeModelEntry(modelId: model.id)?.badge
-    let newer = workModelNewerVersionName(model.id)
+    let rawBadge = workFreeModelEntry(modelId: model.factsId)?.badge
+    let badge = suppressAdSupportedBadge && rawBadge == .adSupported ? nil : rawBadge
+    let newer = workModelNewerVersionName(model.factsId)
     let caption = modelCaption
     HStack(spacing: compact ? 8 : 9) {
       if compact { favoriteButton }
@@ -2602,11 +3573,23 @@ struct ModelPickerListRow: View {
               .accessibilityHidden(true)
           }
         }
-        if let caption {
-          Text(caption)
-            .font(.caption2.weight(.medium))
+        if let cloudRouteBadge {
+          Text(cloudRouteBadge)
+            .font(.system(size: 10, weight: .medium))
             .foregroundStyle(ADEColor.textSecondary)
-            .lineLimit(1)
+            .padding(.horizontal, 6).padding(.vertical, 2)
+            .background(ADEColor.textMuted.opacity(0.10), in: Capsule())
+        }
+        if let caption {
+          HStack(spacing: 6) {
+            Text(caption)
+              .font(.caption2.weight(.medium))
+              .foregroundStyle(ADEColor.textSecondary)
+              .lineLimit(1)
+            if let adeFree {
+              WorkFreeModelUsage(cost: adeFree.cost, unlimited: skipsBar)
+            }
+          }
         }
         if let lockLine { lockLineView(lockLine) }
       }
@@ -2640,10 +3623,12 @@ struct ModelPickerListRow: View {
   ) -> String {
     [
       model.displayName,
+      cloudRouteBadge,
       adeFree?.isNew == true ? "New" : nil,
       badge?.label,
       newerVersionName.map { "Previous version. \($0) is the newer version" },
       modelCaption,
+      skipsBar ? "Unlimited" : adeFree?.cost.label,
       lockLine,
       looksAvailable ? "Available" : "Unavailable",
       isSelected ? "Selected" : nil,
@@ -2654,8 +3639,10 @@ struct ModelPickerListRow: View {
 
   @ViewBuilder
   private var claudeLoginButton: some View {
+    let loginProvider = rowTerminalLoginProvider ?? "claude"
+    let loginLabel = loginProvider == "codex" ? "Codex" : "Claude"
     Button {
-      onClaudeLogin?()
+      onClaudeLogin?(loginProvider)
     } label: {
       HStack(spacing: 6) {
         if isClaudeLoginBusy {
@@ -2666,14 +3653,14 @@ struct ModelPickerListRow: View {
           Image(systemName: "terminal.fill")
             .font(.caption.weight(.semibold))
         }
-        Text("Login to Claude")
+        Text("Login to \(loginLabel)")
           .font(.caption.weight(.bold))
           .lineLimit(1)
       }
     }
     .buttonStyle(ADEKitButtonStyle())
     .disabled(isClaudeLoginBusy)
-    .accessibilityLabel("Login to Claude")
+    .accessibilityLabel("Login to \(loginLabel)")
   }
 
   @ViewBuilder
@@ -2702,6 +3689,15 @@ struct ModelPickerListRow: View {
 
   @ViewBuilder
   private var favoriteButton: some View {
+    // A connection's own model id says nothing on another payer's page.
+    if model.isDirectConnectionModel {
+      Color.clear.frame(width: style == .compact ? 30 : 0, height: 30)
+    } else {
+      favoriteStar
+    }
+  }
+
+  private var favoriteStar: some View {
     Button {
       onToggleFavorite()
     } label: {
@@ -2943,8 +3939,8 @@ struct ModelPickerCurrentModelBar: View {
   }
 
   private var info: some View {
-    let badge = model.flatMap { workFreeModelEntry(modelId: $0.id)?.badge }
-    let caption = model.flatMap { workPiModelContextLabel(for: $0) ?? $0.copilotFacts }
+    let badge = model.flatMap { workFreeModelEntry(modelId: $0.factsId)?.badge }
+    let caption = model.flatMap { workPiModelContextLabel(for: $0) ?? $0.copilotFacts ?? $0.apiConnectionCaption }
     let name = VStack(alignment: .leading, spacing: 3) {
       ADEEyebrow("Current model")
       modelPickerName(badge: badge) {

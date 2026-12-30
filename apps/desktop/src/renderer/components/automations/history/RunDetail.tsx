@@ -245,9 +245,9 @@ export function RunDetail({
 
         {detail.chatSession ? (
           <section className="kit-card">
-            <header className="kit-card-head">Automation thread</header>
+            <header className="kit-card-head">Automation chat</header>
             <div className="kit-card-body">
-              <div className="mb-3 text-xs text-[color:var(--kit-text-3)]">This thread lives in Automations history. It doesn't appear in the Work tab.</div>
+              <div className="mb-3 text-xs text-[color:var(--kit-text-3)]">This chat lives in Automations history. It doesn't appear in the Work tab.</div>
               <div className="h-[560px] overflow-hidden rounded-xl border border-fg/[0.06] bg-black/[0.18]">
                 <AgentChatPane
                   laneId={detail.chatSession.laneId}
@@ -259,9 +259,9 @@ export function RunDetail({
                   permissionModeLocked
                   presentation={{
                     mode: "standard",
-                    title: detail.chatSession.title ?? detail.rule?.name ?? "Automation thread",
+                    title: detail.chatSession.title ?? detail.rule?.name ?? "Automation chat",
                     assistantLabel: "Automation",
-                    messagePlaceholder: "Continue the automation thread…",
+                    messagePlaceholder: "Continue the automation chat…",
                   }}
                 />
               </div>

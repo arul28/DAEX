@@ -6,7 +6,7 @@ import type { TerminalSessionSummary } from "../../../shared/types";
 import type { OpenProjectBinding } from "../../../shared/types/core";
 import { navigateToAppTarget } from "../../lib/openExternal";
 import { useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
-import { rootAppStoreApi, useRootAppStore } from "../../state/appStore";
+import { useRootAppStore } from "../../state/appStore";
 import { useCloudAccount } from "../../state/cloudAccountStore";
 import { refreshCloudMachines } from "../remoteTargets/useCloudMachines";
 import { CloudTierChangeDialog, type CloudSizeDialogMode } from "./CloudTierChangeDialog";
@@ -64,6 +64,7 @@ export function CloudLaneComputerPanel({
   // A size change or move running for this lane: no Grow disk beside it (the server runs one change at a time).
   const jobs = useCloudLaneJobs(computer != null);
   const job = computer ? cloudLaneJobFor(jobs, { instanceId: computer.instanceId, laneId }) : null;
+  const jobLive = job != null && cloudLaneJobIsLive(job);
   if (!computer) {
     return <p className="adecl-muted">{BRAND.NAME} can&apos;t find this lane&apos;s computer right now. Open the {BRAND.CLOUD_NAME} page to see it.</p>;
   }
@@ -136,22 +137,22 @@ export function CloudLaneComputerPanel({
         ) : null}
         {(life || cloudLaneMovesAvailable()) && cloudMachineAllows(computer, "resize") ? (
           <ManageRow icon={<Cpu size={14} />} title="Size" hint="More CPU and memory use credits faster.">
-            <button type="button" className="kit-btn" data-size="sm" onClick={() => setSizing("size")}>Change size</button>
+            <button type="button" className="kit-btn" data-size="sm" disabled={jobLive} onClick={() => setSizing("size")}>Change size</button>
           </ManageRow>
         ) : null}
         {/* A Linux computer's disk grows at the size it has; a Mac's drive can't (the server refuses `disk_grow`). */}
-        {cloudLaneGrowDiskOffered({ machine: computer, mac, ready: power !== "trouble" && computer.state !== "deleting", changing: job != null && cloudLaneJobIsLive(job) }) ? (
+        {cloudLaneGrowDiskOffered({ machine: computer, mac, ready: power !== "trouble" && computer.state !== "deleting", changing: jobLive }) ? (
           <ManageRow icon={<ArrowsOutLineVertical size={14} />} title="Disk" hint="More room for its repo, dependencies and caches. A disk can't shrink.">
             <button type="button" className="kit-btn" data-size="sm" onClick={() => setSizing("disk")}>Grow disk</button>
           </ManageRow>
         ) : null}
         {mac ? (
           <ManageRow icon={<Moon size={14} />} title="Stops on its own" hint={cloudMacOfferOf(account)?.keeps ?? "A Mac stops a few minutes after work ends. Only its drive is kept."}>
-            {awake ? <button type="button" className="kit-btn" data-size="sm" onClick={() => void sleepLaneComputer(computer.instanceId, laneName, runningChats, "chats", true)}>Stop now</button> : <span />}
+            {awake ? <button type="button" className="kit-btn" data-size="sm" disabled={jobLive} onClick={() => void sleepLaneComputer(computer.instanceId, laneName, runningChats, "chats", true)}>Stop now</button> : <span />}
           </ManageRow>
         ) : awake ? (
           <ManageRow icon={<Moon size={14} />} title="Sleep" hint="A sleeping computer uses no credits. A message wakes it.">
-            <button type="button" className="kit-btn" data-size="sm" onClick={() => void sleepLaneComputer(computer.instanceId, laneName, runningChats)}>Put to sleep</button>
+            <button type="button" className="kit-btn" data-size="sm" disabled={jobLive} onClick={() => void sleepLaneComputer(computer.instanceId, laneName, runningChats)}>Put to sleep</button>
           </ManageRow>
         ) : null}
         {/* A Mac whose drive is lost can't be freed (nothing to push from): the server refuses it. */}
@@ -163,7 +164,7 @@ export function CloudLaneComputerPanel({
               ? `${BRAND.NAME} pushes the lane's work to GitHub, then deletes the Mac and its drive. Your next message starts a new Mac.`
               : `${BRAND.NAME} pushes its work, then removes the computer. Your next message makes a new one.`}
           >
-            <button type="button" className="kit-btn" data-size="sm" disabled={freeing} onClick={() => void free()}>
+            <button type="button" className="kit-btn" data-size="sm" disabled={freeing || jobLive} onClick={() => void free()}>
               {freeing ? "Freeing…" : mac ? "Delete the Mac" : "Free computer"}
             </button>
           </ManageRow>
@@ -182,23 +183,14 @@ export function CloudLaneComputerPanel({
           </button>
         </ManageRow>
         {life ? (
-          <ManageRow icon={<Trash size={14} />} title="Delete lane and computer" hint="Its chats go too, unless you keep them." tone="crit">
-            <button type="button" className="kit-btn" data-size="sm" data-tone="crit" onClick={onDelete}>Delete…</button>
+          <ManageRow icon={<Trash size={14} />} title="Delete lane" hint="Its chats go too, unless you keep them." tone="crit">
+            <button type="button" className="kit-btn" data-size="sm" data-tone="crit" disabled={jobLive} onClick={onDelete}>Delete…</button>
           </ManageRow>
         ) : null}
       </ul>
       {sizing ? <CloudTierChangeDialog instanceId={computer.instanceId} laneName={laneName} initialMode={sizing} onClose={() => setSizing(null)} /> : null}
     </div>
   );
-}
-
-/** How many of a lane's chats run a turn now, read once (a menu's Stop now asks first when any do). */
-export function laneRunningChatCountNow(laneId: string): number {
-  const state = rootAppStoreApi.getState();
-  return runningChatIds([
-    ...Object.values(state.sessionsCacheByProject).flat(),
-    ...Object.values(state.crossMachineLanesByMachineId).flatMap((entry) => entry.sessions),
-  ], laneId).split(" ").filter(Boolean).length;
 }
 
 /** The ids of a lane's chats whose turn runs, once each, as one string: a store read that only changes when they do. */

@@ -9,7 +9,7 @@
  */
 
 /** The providers ADE knows how to talk about here, carried or not. */
-import type { ClaudePassStatusEntry } from "../cloudSignIns";
+import type { AntigravityAuthMethod } from "./config";
 import type { WhereScope } from "../whereScope";
 import type { AgentChatProviderLoginNotice } from "./chat";
 
@@ -38,7 +38,7 @@ export function isProviderLoginProvider(value: unknown): value is ProviderLoginP
 
 /**
  * The `provider_logins` actions, one list for the IPC allow-list and the
- * action policy (`actionPolicy.ts`). The five account writes change which
+ * action policy (`actionPolicy.ts`). The account writes change which
  * sign-ins ADE Cloud uses; only the person makes them (`ADE_ACTION_USER_ONLY`):
  * outside apps and agents read the status and never change the sign-in in use,
  * switch one off, or remove one. A person's `ade` and an ADE MCP app with full
@@ -47,12 +47,12 @@ export function isProviderLoginProvider(value: unknown): value is ProviderLoginP
  * user-only action.
  */
 export const PROVIDER_LOGIN_ACCOUNT_WRITES = [
-  "use", "setCloud", "setCloudAll", "setCloudBalance", "remove",
+  "use", "setCloud", "setCloudAll", "remove",
   // Which computers have an account (`ProviderLoginChange`).
   "setOnComputer", "chooseComputers", "signOutEverywhere",
 ] as const;
-/** Every action but `status`: the person's (copy now, the OS keyring read, and the account writes). */
-export const PROVIDER_LOGIN_PERSON_ACTIONS = ["captureNow", "allowKeychain", ...PROVIDER_LOGIN_ACCOUNT_WRITES] as const;
+/** Every action but `status`: the person's (capture now and the account writes). */
+export const PROVIDER_LOGIN_PERSON_ACTIONS = ["captureNow", ...PROVIDER_LOGIN_ACCOUNT_WRITES] as const;
 export const PROVIDER_LOGIN_ACTIONS = ["status", ...PROVIDER_LOGIN_PERSON_ACTIONS] as const;
 export type ProviderLoginAction = (typeof PROVIDER_LOGIN_ACTIONS)[number];
 
@@ -67,7 +67,7 @@ export type ProviderLoginClass = "fixed" | "renewing";
  * How a provider reaches ADE Cloud:
  * - `carried`: ADE copies its sign-in into the account.
  * - `fallback`: sign in on the cloud computer, or use a key.
- * - `never`: ADE never copies it (Claude's own login; P6 handles the Claude pass).
+ * - `never`: ADE never copies it (Claude Code and Codex sign in on each computer).
  */
 export type ProviderLoginCarry = "carried" | "fallback" | "never";
 
@@ -186,20 +186,6 @@ export type ProviderLoginOffHere = {
 };
 
 /**
- * A Codex account a computer has besides its base login (Settings › Providers ›
- * Accounts). It is not in `signIns`: DAEX Cloud uses the base login.
- */
-export type ProviderLoginCodexAccount = {
-  /** For `setOnComputer` and `signOutEverywhere`. */
-  key: string;
-  account: { email: string | null; id: string | null } | null;
-  origin: { label: string; machineKey?: string };
-  where?: WhereScope;
-  /** The account's id on the computer that answers, or null when it is not there. */
-  instanceId: string | null;
-};
-
-/**
  * What `setOnComputer` and `signOutEverywhere` did (`ProviderLoginStatus.change`).
  * Only `done`, `later_offline` and `finishing` changed anything.
  * - `done`: it is so now.
@@ -260,41 +246,18 @@ export type ProviderLoginProviderStatus = {
      */
     writtenBack?: { at: string; renewedBy: string } | null;
   };
-  /**
-   * A sign-in ADE copies from this computer's OS keyring only when the person
-   * allows it (Antigravity's agy CLI login, on a person's own macOS, Windows or
-   * Linux desktop). Absent on a cloud computer and for other providers.
-   */
-  keychain?: {
-    /** Which OS store the read asks. Absent from an older ADE (say "the OS keyring"). */
-    store?: ProviderLoginKeyringStore;
-    /** True when an Allow can run now (capture is on). */
-    canAllow: boolean;
-    /**
-     * Whether the OS store holds the sign-in, from an attribute-only check;
-     * null while unknown. Absent from an older ADE.
-     */
-    present?: boolean | null;
-    /** The last Allow that put the sign-in in the account; null before the first. */
-    allowedAt: string | null;
-    /** Plain words for the tile, such as "Your DAEX account has a copy of this sign-in, made on Nov 10, 2026. …" */
-    message: string;
-    /**
-     * The Google address of the sign-in only the OS store has (`os_store`), as
-     * agy itself names it (`agy login --status`); absent when unknown.
-     */
-    account?: string;
-  };
   /** Copilot only: the account has a GitHub login (Settings › Integrations › GitHub) that Copilot uses on ADE Cloud. Absent from an older ADE. */
   gitHubLogin?: boolean;
   /** Copilot only, on a person's own computer: this computer's GitHub CLI login. Absent elsewhere. */
   ghCli?: ProviderLoginGhCliStatus;
-  /** Copilot and Muse, whose login stays on this computer: whether it has one. Copilot uses it before the GitHub CLI's. Absent from an older DAEX. */
-  ownLogin?: { signedIn: boolean; account: string | null };
+  /** Copilot, Muse and Antigravity on an own computer. Absent on older hosts. */
+  ownLogin?: {
+    signedIn: boolean;
+    account: string | null;
+    authUnknown?: boolean;
+    effectiveMethod?: AntigravityAuthMethod | null;
+  };
 };
-
-/** The OS store of a keyring Allow: the macOS Keychain, Windows Credential Manager, or a Linux Secret Service keyring. */
-export type ProviderLoginKeyringStore = "keychain" | "credential_manager" | "keyring";
 
 /**
  * This computer's GitHub CLI login for github.com, which Copilot signs in
@@ -399,21 +362,8 @@ export type ProviderLoginStatus = {
   cloud: {
     /** The one off switch for all of ADE Cloud's sign-ins. */
     enabled: boolean;
-    /**
-     * A copy of the account setting's picks: place ("codex", "pi:xai",
-     * "claude") → a sign-in's vault key, "key" for the saved ADE Cloud key, or
-     * a Claude pass key. A place with no entry uses the newest switched-on
-     * sign-in. Keys only, never a secret.
-     */
+    /** The selected sign-in per place, or "key" for a saved API key. Never a secret. */
     inUse: Record<string, string>;
-    claude: {
-      /**
-       * Claude's smart balance on ADE Cloud (`providerLogins.setCloudBalance`).
-       * One switch for ADE Cloud, off at the start; each own computer has its
-       * own switch, and nothing syncs between them.
-       */
-      smartBalance: boolean;
-    };
   };
   signIns: ProviderLoginSignIn[];
   providers: ProviderLoginProviderStatus[];
@@ -421,8 +371,6 @@ export type ProviderLoginStatus = {
   applied: ProviderLoginApplied[] | null;
   /** The accounts that are off on this computer. Absent from a DAEX that can't switch one off. */
   offHere?: ProviderLoginOffHere[];
-  /** The Codex accounts besides the base logins. */
-  codexAccounts?: ProviderLoginCodexAccount[];
   /**
    * Account-level GitHub credentials in the vault (`integration/github-cli`
    * and `integration/github`) that DAEX Cloud uses alongside the DAEX GitHub
@@ -431,11 +379,11 @@ export type ProviderLoginStatus = {
   gitHub?: { ghCli: boolean; pat: boolean };
   /** The answer of `setOnComputer` and `signOutEverywhere`. */
   change?: ProviderLoginChange;
-} & ProviderLoginStatusParts;
+};
 
 /**
- * What of the account's sign-ins a cloud computer applies: each sign-in and
- * pass by key with its switches and dates, and the account setting. A change
+ * What of the account's sign-ins a cloud computer applies: each sign-in
+ * by key with its switches and dates, and the account setting. A change
  * here is worth asking the cloud computer to pull; a fresh read with the same
  * sign-ins is not.
  */
@@ -444,34 +392,16 @@ export function providerLoginAccountSignInsPrint(status: ProviderLoginStatus): s
     status.cloud.enabled,
     Object.entries(status.cloud.inUse).sort(([a], [b]) => a.localeCompare(b)),
     status.signIns.map((signIn) => [signIn.key, signIn.onForCloud, signIn.inUseOnCloud, signIn.capturedAt, signIn.renewedAt]),
-    (status.claudePasses ?? []).map((pass) => (pass.unreadable ? [pass.key] : [pass.key, pass.on, pass.newChats, pass.upload, pass.state, pass.renewedAt])),
   ]);
 }
 
-/**
- * Fields another package adds to the status (`registerProviderLoginStatusPart`).
- * P6 fills `claudePasses` (claudePassSync.ts).
- */
-export type ProviderLoginStatusParts = {
-  claudePasses?: ClaudePassStatusEntry[];
-};
-
-/**
- * The vault kind `provider_login` also holds Claude passes (P6), under this
- * key prefix. They are never a carried sign-in: not listed, applied, removed
- * or pruned by the sign-in sync.
- *
- * The one definition of a pass's names: its vault key `claude-pass/<id>`, and
- * the Claude account a cloud computer makes for it, `pass-<id>`. The id is 12
- * hex characters, or `legacy` for the single item of older versions.
- */
+/** Retired vault and account identifiers. Keep filtering them on upgrades and older peers. */
 export const CLAUDE_PASS_KEY_PREFIX = "claude-pass/";
-export const CLAUDE_PASS_LEGACY_KEY = "claude-pass/legacy";
 const CLAUDE_PASS_ACCOUNT_ID_PREFIX = "pass-";
-export const CLAUDE_PASS_KEY_PATTERN = /^claude-pass\/(legacy|[0-9a-f]{12})$/;
-export const CLAUDE_PASS_ACCOUNT_ID_PATTERN = /^pass-(legacy|[0-9a-f]{12})$/;
+const CLAUDE_PASS_KEY_PATTERN = /^claude-pass\/(legacy|[0-9a-f]{12})$/;
+const CLAUDE_PASS_ACCOUNT_ID_PATTERN = /^pass-(legacy|[0-9a-f]{12})$/;
 
-/** A Claude pass's vault key (strict: the id ADE writes). On a string it does not narrow, so the other branch keeps the string. */
+/** A Claude pass's vault key (strict legacy format). On a string it does not narrow, so the other branch keeps the string. */
 export function isClaudePassKey(key: string): boolean;
 export function isClaudePassKey(key: unknown): key is string;
 export function isClaudePassKey(key: unknown): boolean {
@@ -486,10 +416,4 @@ export function isClaudePassAccountId(id: string | null | undefined): boolean {
 /** `claude-pass/<id>` → `pass-<id>`. Only for a key `isClaudePassKey` accepts. */
 export function claudePassAccountId(key: string): string {
   return `${CLAUDE_PASS_ACCOUNT_ID_PREFIX}${key.slice(CLAUDE_PASS_KEY_PREFIX.length)}`;
-}
-
-/** `pass-<id>` → `claude-pass/<id>`; null for any other account id. */
-export function claudePassKeyOfAccountId(id: string | null | undefined): string | null {
-  const match = CLAUDE_PASS_ACCOUNT_ID_PATTERN.exec(id?.trim() ?? "");
-  return match ? `${CLAUDE_PASS_KEY_PREFIX}${match[1]}` : null;
 }

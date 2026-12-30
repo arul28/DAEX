@@ -11,12 +11,12 @@ import { CLOUD_REFERRAL_FRIEND_REASON, CLOUD_REFERRAL_REFERRER_REASON } from "./
 import { deletedAccountKey } from "./deletedAccount";
 import { deleteScoutTexts } from "./scoutTexts";
 import {
-  deleteComputer,
   isPendingId,
   listComputers,
   type AccountRow,
   type CloudEnv,
 } from "./store";
+import { deleteThroughGate } from "./deleteGate";
 
 /**
  * Everything ADE Cloud holds for an account being deleted (Clerk `user.deleted`):
@@ -44,7 +44,8 @@ export async function deleteCloudAccount(
     const provider = createComputerProvider(env as CloudEnv);
     if (!provider) throw new Error("no_provider_key");
     for (const computer of real) {
-      await deleteComputer(env, provider, computer, { who: "system", reason: "account_deleted" }, now);
+      const gone = await deleteThroughGate(env as CloudEnv, provider, computer, { who: "system", reason: "account_deleted" }, { ask: { at: now, save: "none" } });
+      if (!gone.ok) throw new Error(gone.code);
     }
   }
   // Any Mac drive still kept under the account's label (a Mac closed earlier whose drive delete failed).
@@ -98,6 +99,7 @@ export async function deleteCloudAccount(
   ]);
   // Lane names, repository origins and branches of lanes whose computer is gone.
   await env.DB.prepare("delete from cloud_lanes_without_computer where user_id = ?").bind(userId).run();
+  await env.DB.batch(["cloud_lane_archives", "cloud_computer_saves", "cloud_delete_asks"].map((table) => env.DB.prepare(`delete from ${table} where user_id = ?`).bind(userId)));
   // Saved chats, their queued messages, CLI and shell copies, Git summaries and fork capsules, then the key.
   await deleteAllAccountChats(env, userId);
   // The account lane index: every machine's lane names, branches and PR numbers.
@@ -178,8 +180,9 @@ export async function deleteCloudAccount(
       on conflict (user_id, day) do update set cost_micros = max(cloud_revyl_days.cost_micros, excluded.cost_micros), read_at = excluded.read_at
     `).bind(gone, userId),
     env.DB.prepare("delete from cloud_revyl_days where user_id = ?").bind(userId),
-    // Its builds (the one-at-a-time claim and the Revyl limit): their charges are in `cloud_revyl_days` above, so they go.
+    // Its builds (settled in `deleteAccountPhone`): what they cost is in `cloud_revyl_days` above, so they go.
     env.DB.prepare("delete from cloud_phone_builds where user_id = ?").bind(userId),
+    env.DB.prepare("delete from cloud_phone_build_cache where user_id = ?").bind(userId),
     env.DB.prepare("delete from cloud_phone_app_uploads where user_id = ?").bind(userId),
     // Which chat drove which phone (`cloud_phone_chats`): the person's own, so it goes.
     env.DB.prepare("delete from cloud_phone_chats where user_id = ?").bind(userId),
@@ -213,7 +216,10 @@ export async function deleteCloudAccount(
     env.DB.prepare("update cloud_free_model_holds set user_id = ? where user_id = ?").bind(gone, userId),
     // Pricing v3 (`adPrice.ts`): the proofs and what decides each computer's and phone's price.
     env.DB.prepare("delete from cloud_ad_proofs where user_id = ?").bind(userId),
+    env.DB.prepare("delete from cloud_cli_activity where user_id = ?").bind(userId),
     env.DB.prepare("delete from cloud_ad_targets where user_id = ?").bind(userId),
+    // Shared-runner membership proofs (`runnerMembership.ts`).
+    env.DB.prepare("delete from cloud_runner_memberships where user_id = ?").bind(userId),
     // The owner's change log of the account test tool (`ownerAccounts.ts`).
     env.DB.prepare("delete from cloud_owner_log where user_id = ?").bind(userId),
     env.DB.prepare("update cloud_referrals set referrer_user_id = ? where referrer_user_id = ?").bind(gone, userId),
@@ -265,6 +271,7 @@ export async function forgetDeletedAccountComputers(env: Pick<CloudEnv, "DB">, u
     env.DB.prepare("delete from machines where user_id = ?").bind(userId),
     env.DB.prepare("delete from revoked_machines where user_id = ?").bind(userId),
     env.DB.prepare("delete from machine_wipes where user_id = ?").bind(userId),
+    env.DB.prepare("delete from cloud_runner_memberships where user_id = ?").bind(userId),
     env.DB.prepare("delete from machine_pairing_grants where user_id = ?").bind(userId),
     // Hidden machines, and the sign-in grants kept for Remove: Clerk ends every
     // grant of a user it deletes, so they go without a revoke call.
@@ -296,6 +303,8 @@ export async function forgetDeletedAccountComputers(env: Pick<CloudEnv, "DB">, u
     env.DB.prepare("delete from cloud_bot_computers where user_id = ? and instance_id not in (" + liveComputers + ")").bind(userId, userId),
     env.DB.prepare("delete from cloud_chat_runners where user_id = ? and instance_id not in (" + liveComputers + ")").bind(userId, userId),
     env.DB.prepare("delete from cloud_computer_sign_ins where user_id = ? and instance_id not in (" + liveComputers + ")").bind(userId, userId),
+    // A deleted Mac's row goes at its delete already; any left (a write that came with the delete) goes here.
+    env.DB.prepare("delete from cloud_macs where computer_id in (select instance_id from cloud_computers where user_id = ? and deleted_at is not null)").bind(userId),
     // Last: the day rows above tell the live computers by the account ID.
     env.DB.prepare(`
       update cloud_computers set user_id = ?, name = null, machine_key = null, request_id = null, moving_from = null,

@@ -401,10 +401,10 @@ final class ADETests: XCTestCase {
 
   @MainActor
   func testFleetProjectIdentityMergesOnlyTheSameRepositoryAcrossHubAndWork() {
-    let focused = MobileProjectSummary(
-      id: "focused-project",
+    let projectLink = MobileProjectSummary(
+      id: "open-project",
       displayName: "Repo",
-      rootPath: "/focused/Repo",
+      rootPath: "/projectLink/Repo",
       repoOwner: "Owner",
       repoName: "Repo",
       laneCount: 0,
@@ -494,8 +494,8 @@ final class ADETests: XCTestCase {
     // the same card, so its chats have no other list. The other repository is not one.
     XCTAssertEqual(workRepos.map(\.projectId), ["remote-same-repo", "remote-sandbox-clone"])
 
-    let hub = hubMergeFleetRosters(focused: [(project: focused, roster: nil)], machines: [machine])
-    XCTAssertEqual(hub.mergedRosters[focused.id]?.projectId, focused.id)
+    let hub = hubMergeFleetRosters(projectLink: [(project: projectLink, roster: nil)], machines: [machine])
+    XCTAssertEqual(hub.mergedRosters[projectLink.id]?.projectId, projectLink.id)
     XCTAssertEqual(hub.extraProjects.map(\.roster.projectId), ["fleet|machine-remote|remote-other-repo"])
   }
 
@@ -920,11 +920,11 @@ final class ADETests: XCTestCase {
         policy: SyncRemoteCommandPolicy(viewerAllowed: true, requiresApproval: nil, localOnly: nil, queueable: true)
       ),
     ]
-    UserDefaults.standard.set(try JSONEncoder().encode(descriptors), forKey: remoteCommandDescriptorsKey)
 
     let database = makeDatabase(baseURL: makeTemporaryDirectory())
     defer { database.close() }
     let service = SyncService(database: database)
+    service.setRemoteCommandDescriptorsForTesting(descriptors)
     service.setActiveProjectForTesting(projectId: "project-active", rootPath: "/tmp/project-active")
     service.disconnect()
 
@@ -965,11 +965,11 @@ final class ADETests: XCTestCase {
         policy: SyncRemoteCommandPolicy(viewerAllowed: true, requiresApproval: nil, localOnly: nil, queueable: true)
       ),
     ]
-    UserDefaults.standard.set(try JSONEncoder().encode(descriptors), forKey: remoteCommandDescriptorsKey)
 
     let database = makeDatabase(baseURL: makeTemporaryDirectory())
     defer { database.close() }
     let service = SyncService(database: database)
+    service.setRemoteCommandDescriptorsForTesting(descriptors)
     service.setActiveProjectForTesting(projectId: "project-active", rootPath: "/tmp/project-active")
     service.disconnect()
 
@@ -2127,10 +2127,6 @@ final class ADETests: XCTestCase {
     XCTAssertTrue(service.hasCredentialForTesting(windows))
   }
 
-  /// Disconnecting the primary machine means it stays off until the user
-  /// connects it again: Settings lists it as available (with Connect), not as
-  /// a primary that cannot be reached, and a machine the user connects next
-  /// becomes primary instead of a fleet machine beside nothing.
   /// Bonjour resolves the same machine with and without its IPv6 addresses
   /// from one browse to the next. A resolution that only drops addresses the
   /// profile holds keeps the fuller list (re-saving on every flip froze the
@@ -2242,7 +2238,7 @@ final class ADETests: XCTestCase {
   }
 
   @MainActor
-  func testUserDisconnectedPrimaryListsAsAvailable() throws {
+  func testDisconnectedWorkspaceOwnerListsAsAvailable() throws {
     let service = SyncService(database: makeDatabase(baseURL: makeTemporaryDirectory()))
     service.clearSavedProfilesForTesting()
     defer { service.clearSavedProfilesForTesting() }
@@ -2272,8 +2268,8 @@ final class ADETests: XCTestCase {
     ).first { $0.machineKey == "machine:studio-id" })
     XCTAssertEqual(row.link, .available)
     XCTAssertFalse(row.isConnectedSet)
-    XCTAssertFalse(service.primaryIsAttached)
-    XCTAssertEqual(service.focusedMachineKey, "machine:studio-id", "The pairing is kept; only the connection is off.")
+    XCTAssertFalse(service.connectionState == .connected || service.connectionState == .connecting)
+    XCTAssertEqual(service.workspaceMachineKey, "machine:studio-id", "The pairing is kept; only the connection is off.")
   }
 
   /// Privacy: the ADE Cloud computers, saved chats and wake messages of the
@@ -4696,7 +4692,7 @@ final class ADETests: XCTestCase {
   }
 
   /// Remove… sends each folder's removal on the link of the computer that
-  /// holds it, never on the focused machine's link. A removed folder's saved
+  /// holds it, never on the workspace owner's link. A removed folder's saved
   /// row stays off the phone's list (the machine never deletes it) until the
   /// machine lists the folder again.
   @MainActor
@@ -4739,17 +4735,17 @@ final class ADETests: XCTestCase {
       service.disconnect(clearCredentials: false, suspendAutoReconnect: true)
       database.close()
     }
-    let focused = try XCTUnwrap(service.focusedMachineKey)
+    let projectLink = try XCTUnwrap(service.workspaceMachineKey)
     func copy(on phoneKey: String?) -> HubRemovalCopy {
       HubRemovalCopy(computerKey: "mk-any", computerName: "A computer", phoneKey: phoneKey, projectId: "db-project", rootPath: "/tmp/project-one")
     }
 
     // Another computer with no live link, and a copy with no link at all:
-    // refused as unreachable, and nothing goes out on the focused link.
+    // refused as unreachable, and nothing goes out on the project link.
     for phoneKey in ["machine:mini-id", nil] as [String?] {
       do {
         try await hubRemoveCopy(copy(on: phoneKey), sync: service, fleet: MachineFleet())
-        XCTFail("A copy on \(phoneKey ?? "no link") must not be removed through the focused machine.")
+        XCTFail("A copy on \(phoneKey ?? "no link") must not be removed through the projectLink machine.")
       } catch {
         XCTAssertEqual((error as NSError).code, 14)
       }
@@ -4757,8 +4753,8 @@ final class ADETests: XCTestCase {
     XCTAssertEqual(service.capturedOutboundEnvelopeCountForTesting(type: "project_forget_request"), 0)
     XCTAssertTrue(service.projects.contains { $0.id == "db-project" })
 
-    // The focused computer's copy goes out on the focused link.
-    let removal = Task { try await hubRemoveCopy(copy(on: focused), sync: service, fleet: MachineFleet()) }
+    // The workspace owner's copy goes out on the project link.
+    let removal = Task { try await hubRemoveCopy(copy(on: projectLink), sync: service, fleet: MachineFleet()) }
     var requestId: String?
     for _ in 0..<1_000 where requestId == nil {
       await Task.yield()
@@ -5007,13 +5003,9 @@ final class ADETests: XCTestCase {
     XCTAssertEqual(service.connectionState, .connected)
   }
 
-  /// A launch's ADE Cloud computer is a fleet machine. With no primary
-  /// saved, `loadProfile` never promotes its pairing (the fleet would drop
-  /// its link and its chats would list only from an open project); a
-  /// computer of the person's own is still picked, even when the cloud
-  /// pairing is newer.
+  /// Reading pairing status must not move a connected machine into a project.
   @MainActor
-  func testLoadProfileNeverPromotesACloudPairingToPrimary() throws {
+  func testRestorationNeverSelectsAnUnrequestedPairing() throws {
     let profileKey = "ade.sync.hostProfile"
     let profilesKey = "ade.sync.hostProfiles"
     let seenKey = SyncService.seenCloudFleetKeysDefaultsKey
@@ -5052,9 +5044,6 @@ final class ADETests: XCTestCase {
     }
 
     service.configureReconnectProfileForTesting(cloud, token: "cloud-token")
-    // The fallback only picks a pairing whose token is stored. An unsigned
-    // build has no keychain: every pairing then looks token-less and the
-    // test would pass without proving anything.
     guard service.hasCredentialForTesting(cloud) else {
       throw XCTSkip("The keychain cannot store a token in this build (unsigned); run it on a signed build.")
     }
@@ -5063,7 +5052,9 @@ final class ADETests: XCTestCase {
 
     service.configureReconnectProfileForTesting(own, token: "own-token")
     UserDefaults.standard.removeObject(forKey: profileKey)
-    XCTAssertEqual(service.loadProfile()?.hostIdentity, "own-mac")
+    XCTAssertNil(service.loadProfile())
+    XCTAssertTrue(service.hasPairedHost)
+    XCTAssertNil(UserDefaults.standard.data(forKey: profileKey))
   }
 
   @MainActor
@@ -5275,11 +5266,10 @@ final class ADETests: XCTestCase {
     XCTAssertTrue(service.supportsRemoteAction("cto.clearLinearToken"))
   }
 
-  /// Current brains mark the Linear credential writes host-local
-  /// (`viewerAllowed: false`), so the mobile Linear screen must hide the API-key
-  /// and disconnect affordances even though the actions are advertised. An
-  /// older brain that still advertises them as viewer-allowed must keep them
-  /// available, so connecting to an old host does not regress.
+  /// Three ways that a computer lists a change to a connection. With only
+  /// `viewerAllowed: false`, no phone may make it, so the Linear page must not
+  /// offer it. With `controllerAllowed`, the owner's own phone may. An old
+  /// computer lists it as allowed for a viewer, and keeps it.
   @MainActor
   func testLinearCredentialWritesAreViewerGatedButLegacyHostsStayAllowed() throws {
     let remoteCommandDescriptorsKey = "ade.sync.remoteCommandDescriptors"
@@ -5303,11 +5293,13 @@ final class ADETests: XCTestCase {
             ["action": "cto.clearLinearToken", "policy": ["viewerAllowed": false]],
             ["action": "sync.getWebPairingInfo", "policy": ["viewerAllowed": false]],
             ["action": "cto.startLinearMobileOAuth", "policy": ["viewerAllowed": true]],
+            ["action": "jira.connect", "policy": ["viewerAllowed": false, "controllerAllowed": true]],
           ],
         ],
       ],
     ])
 
+    XCTAssertTrue(deniedService.supportsViewerRemoteAction("jira.connect"))
     XCTAssertTrue(deniedService.supportsRemoteAction("cto.setLinearToken"))
     XCTAssertFalse(deniedService.supportsViewerRemoteAction("cto.setLinearToken"))
     XCTAssertFalse(deniedService.supportsViewerRemoteAction("cto.clearLinearToken"))
@@ -9509,15 +9501,15 @@ final class ADETests: XCTestCase {
         policy: SyncRemoteCommandPolicy(viewerAllowed: true, requiresApproval: nil, localOnly: nil, queueable: false)
       ),
     ]
-    UserDefaults.standard.set(try JSONEncoder().encode(descriptors), forKey: "ade.sync.remoteCommandDescriptors")
     defer {
       UserDefaults.standard.removeObject(forKey: "ade.sync.remoteCommandDescriptors")
       database.close()
     }
 
     let service = SyncService(database: database)
+    service.setRemoteCommandDescriptorsForTesting(descriptors)
     service.setActiveProjectForTesting(projectId: "project-1", rootPath: "/tmp/project-one")
-    try await service.archiveLane("lane-child")
+    try await service.archiveLane("lane-child", at: service.place(ofLane: "lane-child"))
     XCTAssertEqual(service.pendingOperationCount, 1)
 
     do {
@@ -9545,11 +9537,11 @@ final class ADETests: XCTestCase {
         policy: SyncRemoteCommandPolicy(viewerAllowed: true, requiresApproval: nil, localOnly: nil, queueable: true)
       ),
     ]
-    UserDefaults.standard.set(try JSONEncoder().encode(descriptors), forKey: remoteCommandDescriptorsKey)
 
     let database = makeDatabase(baseURL: makeTemporaryDirectory())
     defer { database.close() }
     let service = SyncService(database: database)
+    service.setRemoteCommandDescriptorsForTesting(descriptors)
     service.disconnect()
 
     let delivery = try await service.sendChatMessage(sessionId: "chat-1", text: "keep this draft moving")
@@ -9580,11 +9572,11 @@ final class ADETests: XCTestCase {
         policy: SyncRemoteCommandPolicy(viewerAllowed: true, requiresApproval: nil, localOnly: nil, queueable: true)
       ),
     ]
-    UserDefaults.standard.set(try JSONEncoder().encode(descriptors), forKey: remoteCommandDescriptorsKey)
 
     let database = makeDatabase(baseURL: makeTemporaryDirectory())
     defer { database.close() }
     let service = SyncService(database: database)
+    service.setRemoteCommandDescriptorsForTesting(descriptors)
     service.setActiveProjectForTesting(projectId: "project-active", rootPath: "/tmp/project-active")
     service.setPersonalChatScope(sessionId: "personal-1")
     service.disconnect()
@@ -9618,11 +9610,11 @@ final class ADETests: XCTestCase {
         policy: SyncRemoteCommandPolicy(viewerAllowed: true, requiresApproval: nil, localOnly: nil, queueable: false)
       ),
     ]
-    UserDefaults.standard.set(try JSONEncoder().encode(descriptors), forKey: remoteCommandDescriptorsKey)
 
     let database = makeDatabase(baseURL: makeTemporaryDirectory())
     defer { database.close() }
     let service = SyncService(database: database)
+    service.setRemoteCommandDescriptorsForTesting(descriptors)
     service.disconnect()
 
     XCTAssertFalse(service.canInvokeRemoteAction("personalChats.create"))
@@ -9702,12 +9694,12 @@ final class ADETests: XCTestCase {
         policy: SyncRemoteCommandPolicy(viewerAllowed: true, requiresApproval: nil, localOnly: nil, queueable: false)
       ),
     ]
-    UserDefaults.standard.set(try JSONEncoder().encode(descriptors), forKey: remoteCommandDescriptorsKey)
     defer { UserDefaults.standard.removeObject(forKey: remoteCommandDescriptorsKey) }
 
     let database = makeDatabase(baseURL: makeTemporaryDirectory())
     defer { database.close() }
     let service = SyncService(database: database)
+    service.setRemoteCommandDescriptorsForTesting(descriptors)
     service.setPersonalChatScope(sessionId: "personal-history")
 
     XCTAssertTrue(service.supportsChatRemoteAction("chat.getTranscript", sessionId: "personal-history"))
@@ -9736,9 +9728,9 @@ final class ADETests: XCTestCase {
         policy: SyncRemoteCommandPolicy(viewerAllowed: true, requiresApproval: nil, localOnly: nil, queueable: true)
       ),
     ]
-    UserDefaults.standard.set(try JSONEncoder().encode(descriptors), forKey: remoteCommandDescriptorsKey)
 
     let service = SyncService(database: makeDatabase(baseURL: makeTemporaryDirectory()))
+    service.setRemoteCommandDescriptorsForTesting(descriptors)
     let delivery = await service.sendRemoteCommand(.approveSession, payload: [
       "sessionId": "session-1",
       "itemId": "approval-1",
@@ -9788,9 +9780,9 @@ final class ADETests: XCTestCase {
         policy: SyncRemoteCommandPolicy(viewerAllowed: false, requiresApproval: nil, localOnly: nil, queueable: true)
       ),
     ]
-    UserDefaults.standard.set(try JSONEncoder().encode(descriptors), forKey: remoteCommandDescriptorsKey)
 
     let service = SyncService(database: makeDatabase(baseURL: makeTemporaryDirectory()))
+    service.setRemoteCommandDescriptorsForTesting(descriptors)
     let delivery = await service.sendRemoteCommand(.approveSession, payload: [
       "sessionId": "session-1",
       "itemId": "approval-1",
@@ -14785,7 +14777,7 @@ final class HubChatActivationOutcomeTests: XCTestCase {
 /// owner saw when the keyboard came up.
 
 /// Runs once for the whole test bundle (`NSPrincipalClass`). Before each
-/// test it clears the saved choices that decide whether the focused computer's
+/// test it clears the saved choices that decide whether the workspace owner's
 /// work is listed. Many tests end with `disconnect()`, which saves a user
 /// pause; a later test in any order would then see an unlisted computer and
 /// no rows.

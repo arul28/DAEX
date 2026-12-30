@@ -1,3 +1,4 @@
+import { crashExit, reportChildExit } from "../../sentry/childExit";
 import { notCheckedEffect } from "../../../shared/agentObservation";
 import { findRemoteWorkCopyForLane, isRemoteWorkLaneId, onRemoteWorkCopyReleased, registerRemoteWorkDeviceCheck } from "../remoteWork/remoteWorkCopyService";
 import { parseForeignCallerSessionId } from "../../../shared/runtimeClientNames";
@@ -213,6 +214,7 @@ import { createXcodeDerivedData, type XcodeDerivedData } from "./xcodeDerivedDat
 import { looksLikeAdeDeviceName, readAppleDeviceMarker } from "./appleDeviceMarker";
 
 import { withDeadline } from "../shared/withTimeout";
+import { overflowMissingBuildData } from "./buildDataOverflow";
 import { appleAppOnDevice, appleLaneBuildDerivedDataPath, appleLaneDerivedDataPath, healMovedDerivedData } from "./laneDeviceRelease";
 import {
   CODESIGN_DETRITUS_NEXT_ACTION,
@@ -2666,7 +2668,8 @@ async function findAppBundles(root: string): Promise<string[]> {
         found.push(next);
         continue;
       }
-      if (entry.isDirectory()) {
+      // `Build` may be a link (`buildDataOverflow.ts`).
+      if (entry.isDirectory() || (depth === 0 && entry.name === "Build" && entry.isSymbolicLink())) {
         await walk(next, depth + 1);
       }
     }
@@ -3789,6 +3792,11 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     // renderer; with no capture behind it the mark describes nothing.
     localViewerLanes.clear();
     const endedRecordings = recordings.helperExited();
+    // The in-flight command's rejection already reaches RPC/IPC reporting.
+    if (event.hadPending === false && (stopped > 0 || endedRecordings.length > 0)) {
+      const reason = crashExit(event.code, event.signal);
+      if (reason) reportChildExit(`simulator_${reason}`);
+    }
     args.logger.warn("apple.sim_helper_exited", {
       pid: deadPid,
       code: event.code ?? null,
@@ -6144,6 +6152,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       // A DerivedData copied from another folder (an older project move)
       // names the old paths; drop that package state so the build resolves.
       healMovedDerivedData(derivedDataPath, projectRoot, args.logger);
+      overflowMissingBuildData(derivedDataPath, args.logger);
       const buildLogPath = xcodebuildLogPath(derivedDataPath);
       args.logger.info("ios_simulator.build.start", {
         projectRoot,
@@ -10672,6 +10681,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       args.logger.info("apple.tests.start", { laneId: runtime.key, udid: target.udid, projectPath, scheme, derivedDataPath });
       // Same guard as a launch build: package state that names another folder goes first.
       healMovedDerivedData(derivedDataPath, projectRoot, args.logger);
+      overflowMissingBuildData(derivedDataPath, args.logger);
       releaseGate = await sharedXcodeBuildGate.acquire({
         kind: "test",
         label,

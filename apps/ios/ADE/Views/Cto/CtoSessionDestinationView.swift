@@ -47,7 +47,7 @@ struct CtoSessionDestinationView: View {
   /// `ensureCtoSession` does that.
   private static func rememberedSession() -> AgentChatSessionSummary? {
     let sync = SyncMenuSafePublisher.shared.service
-    guard sync.ctoHomeMachineKey == nil || sync.ctoHomeMachineKey == sync.focusedMachineKey else { return nil }
+    guard sync.ctoHomeMachineKey == nil || sync.ctoHomeMachineKey == sync.workspaceMachineKey else { return nil }
     return ScreenMemory.shared.value("cto-session", scope: sync.ctoMemoryScope)
   }
 

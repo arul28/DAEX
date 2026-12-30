@@ -3,6 +3,7 @@ import {
   type ApnsEnvironment,
   type ApnsSendResult,
 } from "./apns";
+import { reportRelayFailure } from "./sentry";
 import { handleAccountSettingsRoute } from "./accountSettings";
 import { withCloudflareRetry } from "../../worker-common/src/cloudflareTransient";
 import { handleAccountVaultRoute } from "./accountVault";
@@ -1369,7 +1370,11 @@ async function deliverAttentionNotifications(
   sendPush: typeof sendApnsPush = sendApnsPush,
 ): Promise<void> {
   const config = apnsConfig(env);
-  if (!config || items.length === 0) return;
+  if (items.length === 0) return;
+  if (!config) {
+    reportRelayFailure("apns_not_configured", "attention_alert");
+    return;
+  }
   const nowMs = Date.now();
   // Filter alert-eligible items before querying D1: idle heartbeats carry
   // only idle/stale/aged items and should not incur D1 reads per 30s beat.
@@ -1591,6 +1596,7 @@ async function deliverAttentionNotifications(
       let result: ApnsSendResult;
       try {
         result = await sendPush(config, {
+          operation: "attention_alert",
           environment: device.aps_environment as ApnsEnvironment,
           deviceToken: apnsToken,
           topic: device.bundle_id || env.APNS_DEFAULT_TOPIC?.trim() || "",
@@ -1790,9 +1796,11 @@ function attentionAlertCopy(
 export function assertDirectoryProvenance(
   request: Request,
   env: AttentionRelayEnv,
+  purpose: "required" | "probe" = "required",
 ): { ok: true } | { response: Response } {
   const expected = env.DIRECTORY_AUTH_SECRET?.trim();
   if (!expected) {
+    if (purpose === "required") reportRelayFailure("directory_auth_not_configured", "directory");
     return {
       response: json({
         ok: false,
@@ -1819,9 +1827,11 @@ export function assertDirectoryProvenance(
 async function authorizedUser(
   request: Request,
   env: AttentionRelayEnv,
+  operation: "attention_publish" | "account" = "account",
 ): Promise<AttentionBearer | { response: Response }> {
   const configuration = inspectAttentionAuthConfiguration(env);
   if (!configuration.configured) {
+    reportRelayFailure("account_auth_not_configured", operation, configuration.errors[0]);
     return {
       response: json(
         {
@@ -1839,6 +1849,7 @@ async function authorizedUser(
     bearer = await verifyAttentionBearerToken(request, env);
   } catch (error) {
     if (error instanceof AttentionAuthVerificationUnavailableError) {
+      reportRelayFailure("verifier_unavailable", operation);
       return {
         response: json(
           {
@@ -3120,7 +3131,7 @@ export async function handleAttentionMachinePublish(
       code: "machine_key_unbound",
     }, { status: 403 });
   }
-  const account = await authorizedUser(request, env);
+  const account = await authorizedUser(request, env, "attention_publish");
   if ("response" in account) return account.response;
   // The machine key is taken from the request path and a removed machine keeps
   // a valid account token until it signs out, so membership has to be checked
@@ -4339,6 +4350,7 @@ async function handleCustomNotification(
   if ("error" in parsed) return json({ ok: false, error: parsed.error }, { status: 400 });
   const config = apnsConfig(env);
   if (!config) {
+    reportRelayFailure("apns_not_configured", "custom_notify");
     return json({ ok: false, error: "push notifications are not configured" }, { status: 503 });
   }
   // Counted before the fan-out, so a burst of parallel calls cannot all slip
@@ -4409,6 +4421,7 @@ async function handleCustomNotification(
     let result: ApnsSendResult;
     try {
       result = await sendPush(config, {
+        operation: "custom_notify",
         environment: device.aps_environment as ApnsEnvironment,
         deviceToken: device.apns_token,
         topic: device.bundle_id || env.APNS_DEFAULT_TOPIC?.trim() || "",
@@ -5390,7 +5403,7 @@ async function handleAuthorizedAttentionAccountRequest(
   // preferences, devices, and non-directory machine deletes). Only directory-
   // provenance-authenticated `/machines/*` calls (which manage revocations and
   // pairing restores themselves) are exempt.
-  const directoryMachineAction = route[0] === "machines" && "ok" in assertDirectoryProvenance(request, env);
+  const directoryMachineAction = route[0] === "machines" && "ok" in assertDirectoryProvenance(request, env, "probe");
   if (!directoryMachineAction) {
     const signedOut = await refuseSignedOutMachine(request, env, userId, tokenIssuedAtMs);
     if (signedOut) return signedOut;
@@ -5403,7 +5416,9 @@ async function handleAuthorizedAttentionAccountRequest(
   // The vault is a sibling, never a section of settings: it holds ciphertext
   // this Worker cannot read, and keeping the two routers apart is what keeps a
   // credential from ever being returned by a settings query.
-  const vault = await handleAccountVaultRoute(request, env, url, userId, route);
+  const connectionAdmin = route[0] === "vault" && route[1] === "api-connections"
+    && !request.headers.has("origin") && "ok" in assertDirectoryProvenance(request, env);
+  const vault = await handleAccountVaultRoute(request, env, url, userId, route, connectionAdmin);
   if (vault) return vault;
   // Passwords: sealed items and the wrapped vault key; also its own module,
   // for the same reason as the vault.

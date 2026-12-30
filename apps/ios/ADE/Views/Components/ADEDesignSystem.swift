@@ -938,7 +938,14 @@ enum ADEMotion {
 final class ADEImageCache {
   static let shared = ADEImageCache()
 
-  private let memoryCache = NSCache<NSString, NSData>()
+  // A long chat can load many full-size proofs. Keep compressed bytes on
+  // disk after eviction and account for them independently of decoded images.
+  private let memoryCache: NSCache<NSString, NSData> = {
+    let cache = NSCache<NSString, NSData>()
+    cache.countLimit = 256
+    cache.totalCostLimit = 32 * 1024 * 1024
+    return cache
+  }()
   private let decodedImageCache: NSCache<NSString, UIImage> = {
     let cache = NSCache<NSString, UIImage>()
     cache.countLimit = 128
@@ -968,6 +975,8 @@ final class ADEImageCache {
     NotificationCenter.default.addObserver(
       forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: nil
     ) { [weak self] _ in
+      self?.memoryCache.removeAllObjects()
+      self?.decodedImageCache.removeAllObjects()
       self?.faces.withLockUnchecked { $0.drop() }
     }
   }
@@ -979,7 +988,7 @@ final class ADEImageCache {
 
     let url = cacheDirectory.appendingPathComponent(diskFilename(for: key))
     guard let data = try? Data(contentsOf: url) else { return nil }
-    memoryCache.setObject(data as NSData, forKey: key as NSString)
+    memoryCache.setObject(data as NSData, forKey: key as NSString, cost: data.count)
     return data
   }
 
@@ -1043,17 +1052,34 @@ final class ADEImageCache {
   /// An account left this phone: the pictures its screens loaded (people and
   /// repositories of its pull requests) go from memory and disk.
   func removeAll() {
-    wipeCount.withLock { $0 += 1 }
-    memoryCache.removeAllObjects()
-    decodedImageCache.removeAllObjects()
+    wipeCount.withLockUnchecked { count in
+      count += 1
+      memoryCache.removeAllObjects()
+      decodedImageCache.removeAllObjects()
+      let files = (try? fileManager.contentsOfDirectory(at: cacheDirectory, includingPropertiesForKeys: nil)) ?? []
+      for file in files { try? fileManager.removeItem(at: file) }
+    }
+    // Outside that lock: `keepFace` takes the two in the other order.
     faces.withLockUnchecked { $0.drop() }
-    let files = (try? fileManager.contentsOfDirectory(at: cacheDirectory, includingPropertiesForKeys: nil)) ?? []
-    for file in files { try? fileManager.removeItem(at: file) }
+  }
+
+  /// Moves on each `removeAll`: a read that began before it must not store after it.
+  var wipes: Int { wipeCount.withLock { $0 } }
+
+  /// `wipesAtStart` is `wipes` from before the read: an account that leaves
+  /// meanwhile gets nothing kept here. False then. One lock with `removeAll`,
+  /// so a wipe comes before this write or after it, never during it.
+  func store(_ data: Data, for key: String, wipesAtStart: Int) -> Bool {
+    wipeCount.withLockUnchecked { count in
+      guard count == wipesAtStart else { return false }
+      store(data, for: key)
+      return true
+    }
   }
 
   func store(_ data: Data, for key: String) {
     let nsKey = key as NSString
-    memoryCache.setObject(data as NSData, forKey: nsKey)
+    memoryCache.setObject(data as NSData, forKey: nsKey, cost: data.count)
     // Whoever draws the new bytes decodes them: here it would be on the caller's thread.
     decodedImageCache.removeObject(forKey: nsKey)
     for size in boundedSizes.withLock({ $0 }) {
@@ -1853,12 +1879,6 @@ struct ADEComposerSendButton: View {
   var diameter: CGFloat = 28
   let action: () -> Void
 
-  /// The disc inverts the page: near-white with a dark glyph in dark mode (the
-  /// desktop composer's white disc), near-black with a light glyph in light
-  /// mode, where a white disc on a white composer disappeared.
-  private let discColor = ADEColor.textPrimary
-  private let glyphColor = ADEColor.surfaceBackground
-
   private var resolvedAccessibilityLabel: String {
     if sending { return "Sending message" }
     if !enabled, let disabledAccessibilityLabel { return disabledAccessibilityLabel }
@@ -1867,32 +1887,54 @@ struct ADEComposerSendButton: View {
 
   var body: some View {
     Button(action: action) {
-      ZStack {
-        if sending {
-          ProgressView()
-            .controlSize(.mini)
-            .tint(enabled ? glyphColor : ADEColor.textSecondary)
-        } else {
-          Image(systemName: systemImageName)
-            .font(.system(size: diameter * 0.5, weight: .bold))
-        }
-      }
-      .frame(width: diameter, height: diameter)
-      .foregroundStyle(enabled ? glyphColor : ADEColor.textSecondary.opacity(0.45))
-      .background(
-        Circle()
-          .fill(enabled ? discColor.opacity(0.92) : ADEColor.textPrimary.opacity(0.07))
+      ADEComposerSendLabel(
+        enabled: enabled, sending: sending, systemImageName: systemImageName,
+        minimumTapTargetSize: minimumTapTargetSize, diameter: diameter
       )
-      .shadow(color: Color.black.opacity(enabled ? 0.18 : 0), radius: 4, x: 0, y: 2)
-      .frame(
-        minWidth: minimumTapTargetSize,
-        minHeight: minimumTapTargetSize
-      )
-      .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
     .disabled(!enabled)
     .accessibilityLabel(resolvedAccessibilityLabel)
+  }
+}
+
+/// A menu can offer multiple send modes using the same disc as direct send.
+struct ADEComposerSendLabel: View {
+  let enabled: Bool
+  let sending: Bool
+  var systemImageName = "arrow.up"
+  var minimumTapTargetSize: CGFloat = 34
+  var diameter: CGFloat = 34
+
+  /// The disc inverts the page: near-white with a dark glyph in dark mode (the
+  /// desktop composer's white disc), near-black with a light glyph in light
+  /// mode, where a white disc on a white composer disappeared.
+  private let discColor = ADEColor.textPrimary
+  private let glyphColor = ADEColor.surfaceBackground
+
+  var body: some View {
+    ZStack {
+      if sending {
+        ProgressView()
+          .controlSize(.mini)
+          .tint(enabled ? glyphColor : ADEColor.textSecondary)
+      } else {
+        Image(systemName: systemImageName)
+          .font(.system(size: diameter * 0.5, weight: .bold))
+      }
+    }
+    .frame(width: diameter, height: diameter)
+    .foregroundStyle(enabled ? glyphColor : ADEColor.textSecondary.opacity(0.45))
+    .background(
+      Circle()
+        .fill(enabled ? discColor.opacity(0.92) : ADEColor.textPrimary.opacity(0.07))
+    )
+    .shadow(color: Color.black.opacity(enabled ? 0.18 : 0), radius: 4, x: 0, y: 2)
+    .frame(
+      minWidth: minimumTapTargetSize,
+      minHeight: minimumTapTargetSize
+    )
+    .contentShape(Rectangle())
   }
 }
 

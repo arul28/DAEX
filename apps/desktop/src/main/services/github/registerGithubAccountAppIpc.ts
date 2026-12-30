@@ -1,3 +1,4 @@
+import { reportDesktopFailure } from "../../../shared/desktopOperationFailure";
 import { ipcMain } from "electron";
 import { IPC } from "../../../shared/ipc";
 import type {
@@ -123,6 +124,7 @@ export function registerGithubAccountAppIpc(args: {
       authorizeHost = "";
     }
     if (authorizeHost !== "github.com") {
+      reportDesktopFailure(["github_login", "invalid_url"]);
       args.logger.warn("github.account_app_sign_in_bad_url", {});
       return { ok: false, error: "unavailable", message: null };
     }

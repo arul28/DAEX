@@ -1216,6 +1216,8 @@ export type AutomationRule = {
   scope?: AutomationRuleScope;
   /** The sentence that created this rule, kept verbatim for the rule's detail view. */
   originRequest?: string;
+  /** Creating Scout, when recorded. Display only. */
+  botId?: string;
   /**
    * Host-stamped authorship of the last save (`adeRpcServer.ts`). Only a rule
    * saved by the person (`"person"` or legacy absent) receives unattended cloud
@@ -1303,6 +1305,8 @@ export type ConfigAutomationRule = {
   origin?: AutomationRuleOrigin;
   scope?: AutomationRuleScope;
   originRequest?: string;
+  /** Creating Scout, when recorded. Display only. */
+  botId?: string;
   oneShot?: boolean;
   maxRuns?: number;
   mode?: AutomationMode;
@@ -1422,6 +1426,8 @@ export type AiProviderConnectionSource = {
 };
 
 export type AiProviderConnectionStatus = {
+  /** Observed authentication on this computer, independent of saved account keys. */
+  authMethod?: "subscription" | "api_key" | "custom" | "google" | "unknown";
   provider: "claude" | "codex" | "cursor" | "droid" | "pi" | "muse" | "qwen" | "kimi" | "grok" | "copilot" | "devin" | "antigravity";
   authAvailable: boolean;
   runtimeDetected: boolean;
@@ -1519,6 +1525,20 @@ export type AcpProviderDiagnostics = {
   checkedAt: string;
 };
 
+/** `ai.pinnedToolStatus`. A host ignores a field it does not know and answers the plain read. */
+/** How far a provider's first download is. Null sizes: not known yet. */
+export type ProviderInitializingProgress = { receivedBytes: number | null; totalBytes: number | null };
+
+export type PinnedToolStatusArgs = {
+  provider: string;
+  /** A model surface opened this provider's page: that machine starts a missing copy it shows signs of using. */
+  open?: boolean;
+  /** The person picked or @-mentioned one of its models: that machine starts a missing copy now. */
+  picked?: boolean;
+  /** With `picked`: the model is for a terminal, whose CLI can be another tool than the chat's (Cursor, Copilot). */
+  cli?: boolean;
+};
+
 /**
  * ADE's pinned copy of one provider's tool on one machine, as the
  * `ai.pinnedToolStatus` and `ai.pinnedToolDownload` actions report it. ADE
@@ -1587,9 +1607,11 @@ export function isAntigravitySignInRunning(state: { phase: AntigravitySignInPhas
  * One machine's Antigravity sign-in, as the `ai.antigravitySignIn*` actions
  * report it. The sign-in runs on the machine that owns the provider row; a
  * client elsewhere opens `authorizationUrl` in any browser and pastes the
- * 127.0.0.1 page it lands on back as `callbackUrl`.
+ * one-time code or the Antigravity callback address as `callbackUrl`.
  */
 export type AntigravitySignInState = {
+  /** Effective transport of the current or last Google account flow. Absent on older runtimes. */
+  transport?: "browser-loopback" | "paste";
   /** The owning machine's pin. Older runtimes offered all four methods. */
   supportedMethods?: readonly AntigravityAuthMethod[];
   /** Present while a flow runs or just finished; actions name it. */
@@ -1610,12 +1632,22 @@ export type AntigravitySignInState = {
   expiresAt: string | null;
   /** The method the agent recorded on that machine, null before any sign-in. */
   recordedMethod: AntigravityAuthMethod | null;
+  /** A Google login with no recorded method uses oauth-personal. Absent on older hosts. */
+  effectiveMethod?: AntigravityAuthMethod | null;
+  accountEmail?: string | null;
+  accountEmailPending?: boolean;
   /** Disk check: a sign-in for `recordedMethod` exists (not verified against Google). */
   signedIn: boolean;
+  /** The keyring did not answer. Do not infer a sign-out. */
+  authUnknown?: boolean;
   agentPlatform: AntigravityAgentPlatformConfig;
 };
 
 export type AntigravitySignInStartArgs = {
+  /** Google account only. Remote callers always use paste. */
+  transport?: "browser-loopback" | "paste";
+  /** Five minutes by default, bounded to one through fifteen minutes. */
+  timeoutMs?: number;
   method: AntigravityAuthMethod;
   /** Agent Platform only. Empty strings clear the saved value. */
   agentPlatform?: { project?: string | null; location?: string | null; apiKey?: string | null };
@@ -1989,7 +2021,7 @@ export type OpenCodeCloudLoginInfo = {
   /** The answers it was set up with (project, location, profile). Never secret. */
   details: Record<string, string>;
   readiness: OpenCodeCloudReadiness;
-  /** Saved to the ADE account, so every signed-in machine sets it up too. */
+  /** Older machines may have saved this reference to the account. New logins are local. */
   synced: boolean;
 };
 export type OpenCodeCloudReadiness =
@@ -1998,14 +2030,31 @@ export type OpenCodeCloudReadiness =
   | { state: "needs_login"; detail: string; command: string }
   /** ADE cannot check this kind of login. */
   | { state: "unknown" };
-export type OpenCodeAccountsResult = { accounts: OpenCodeAccount[] };
-export type OpenCodeAccountActionResult = { ok: boolean; error?: string };
-export type OpenCodeCloudConnectResult = { ok: boolean; accountId?: string; error?: string };
+/** DAEX session coordinates only. No provider session, command, output or credential. */
+export type OpenCodeAccountBlocker = {
+  providerId: string;
+  kind: "chat" | "cli";
+  sessionId: string;
+  label: string;
+  laneId?: string;
+  projectId?: string;
+};
+export type OpenCodeAccountsResult = {
+  accounts: OpenCodeAccount[];
+  blockers?: OpenCodeAccountBlocker[];
+  /** Old Console sign-ins are unusable. Only their provider names may be shown. */
+  legacyHouseOAuthProviderIds?: string[];
+};
+export type OpenCodeAccountActionResult = { ok: boolean; error?: string; blockers?: OpenCodeAccountBlocker[] };
+export type OpenCodeCloudConnectResult = OpenCodeAccountActionResult & { accountId?: string };
 export type OpenCodeProviderAuthMethods = Record<string, OpenCodeProviderAuthMethod[]>;
 export interface OpenCodeOAuthStartResult {
   url: string;
   method: "auto" | "code";
   instructions: string;
+  /** A refused start has no attempt, URL or instructions. */
+  error?: string;
+  blockers?: OpenCodeAccountBlocker[];
 }
 export interface OpenCodeOAuthStatusEvent {
   providerId: string;
@@ -2271,6 +2320,12 @@ export type AiSettingsStatus = {
   opencodeProviders?: OpenCodeProviderSummary[];
   /** True when opencodeProviders came from the persisted disk cache rather than a live/warm probe. */
   opencodeProvidersStale?: boolean;
+  /**
+   * Providers whose agent is being set up on this machine right now (its first
+   * download runs), by provider id. Read live, never from the status cache.
+   * Absent on older hosts and when none is.
+   */
+  initializingProviders?: Record<string, ProviderInitializingProgress>;
   customProviders?: AiCustomProviderConfig[];
   customModelSlugs?: string[];
   /** Epoch ms of the last successful models.dev fetch (or cache mtime on fallback); null if never fetched. */
@@ -2478,12 +2533,6 @@ export type AiChatConfig = {
    * takes over when its daily allowance is out. Lives in `local.yaml`.
    */
   smartDecisionsEnabled?: boolean;
-  /**
-   * Once OpenCode's free allowance is out, spend the user's own OpenCode Zen
-   * balance on Jev before the ADE bonus. Off unless set to true; needs a Zen
-   * sign-in on this machine.
-   */
-  jevZenCreditEnabled?: boolean;
   /**
    * The Smart decisions groups (`shared/jevSettings.ts`), each on unless set
    * to false and only asked while `smartDecisionsEnabled` is on: whether a

@@ -1,15 +1,20 @@
 import type { WebSocket } from "ws";
+import { reportBrainFailure } from "../../sentry/brainFailures";
 import type {
   SyncCommandAckPayload,
   SyncCommandPayload,
   SyncCommandResultPayload,
   SyncEnvelope,
+  SyncFileRequest,
+  SyncFileResponsePayload,
   SyncPeerMetadata,
   SyncRemoteCommandDescriptor,
 } from "../../../../desktop/src/shared/types";
 import type { SyncPairingRecord } from "./syncPairingStore";
+import { isSyncArtifactReadRequest } from "./syncFileRequests";
 import {
   commandErrorResult,
+  controllerCommandContext,
   evaluateRemoteCommandPolicy,
   isInteractiveControllerPeer,
   isLiveSessionCommand,
@@ -19,7 +24,7 @@ import {
 } from "./syncRemoteCommandService";
 import { ROSTER_DIRTYING_COMMAND_ACTIONS } from "./syncRosterFanout";
 import { invalidateLaneExistsCache } from "./rosterBuilder";
-import { persistedMobileCommandResult } from "./mobileCommandLedger";
+import { mobileCommandMayRunAgain, persistedMobileCommandResult } from "./mobileCommandLedger";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 import { safeJsonParse, writeTextAtomic } from "../../../../desktop/src/main/services/shared/utils";
 import type { Logger } from "../../../../desktop/src/main/services/logging/logger";
@@ -42,15 +47,27 @@ export type BrainProjectCommandRouter = {
   getDescriptor(projectId: string, action: string): Promise<SyncRemoteCommandDescriptor | null>;
   execute(
     payload: SyncCommandPayload & { projectId: string },
-    context: Pick<SyncRemoteCommandExecutionContext, "signal" | "controller" | "attachmentOwner" | "showSink">,
+    context: Pick<SyncRemoteCommandExecutionContext, "signal" | "controller" | "cliOrigin" | "attachmentOwner" | "showSink">,
+  ): Promise<unknown>;
+  /**
+   * Runs a jailed proof read (`readArtifact` / `readArtifactRange`) in the
+   * resolved registered project without opening it. Other file requests
+   * are never routed here.
+   */
+  executeArtifactFileRequest?(
+    projectId: string,
+    payload: Extract<SyncFileRequest, { action: "readArtifact" | "readArtifactRange" }>,
+    context: { isMobile: boolean },
   ): Promise<unknown>;
 };
 
 /** What routing needs from the handler's peer record. */
 export type BrainRoutedCommandPeer = {
   ws: WebSocket;
+  authKind?: "bootstrap" | "paired" | null;
   metadata: SyncPeerMetadata | null;
   pairingRecord: SyncPairingRecord | null;
+  laneShareGuest?: object | null;
 };
 
 type SendEnvelope = (
@@ -67,9 +84,21 @@ type SendEnvelope = (
 const UNROUTABLE_PROJECT_COMMAND_PREFIXES = ["macDesktop.", "machineDesktop.", "appControl.", "analytics."];
 const BRAIN_COMMAND_RESULT_CACHE_TTL_MS = 30 * 60 * 1000;
 const BRAIN_COMMAND_RESULT_CACHE_MAX_ENTRIES = 256;
+/** Same visibility policy as `computerUse.listArtifacts` (non-guest project reads). */
+const ARTIFACT_FILE_READ_DESCRIPTOR: Pick<SyncRemoteCommandDescriptor, "scope" | "policy"> = {
+  scope: "project",
+  policy: { viewerAllowed: true, controllerAllowed: true, readOnly: true },
+};
 
 function optionalString(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+function isMobileRoutedPeer(peer: BrainRoutedCommandPeer): boolean {
+  if (peer.authKind === "paired" || peer.pairingRecord != null) {
+    return peer.pairingRecord?.peerPlatform === "iOS" || peer.pairingRecord?.peerDeviceType === "phone";
+  }
+  return peer.metadata?.platform === "iOS" || peer.metadata?.deviceType === "phone";
 }
 
 /** Whether a command says which project it is for. */
@@ -251,9 +280,10 @@ export function createBrainRoutedCommandHandler<P extends BrainRoutedCommandPeer
       pruneRecords();
       const cacheKey = `${projectId}\u0000${peer.metadata?.deviceId ?? ""}\u0000${commandId}`;
       const argsFingerprint = remoteCommandArgsFingerprint(payload.args ?? {});
-      const live = isLiveSessionCommand(action);
-      const existing = live ? undefined : records.get(cacheKey);
-      if (existing) {
+      const live = isLiveSessionCommand(action, payload.args);
+      const answeredByFirst = (): boolean => {
+        const existing = live ? undefined : records.get(cacheKey);
+        if (!existing) return false;
         if (existing.action !== action || existing.argsFingerprint !== argsFingerprint) {
           reject("A command with this id already exists for a different action or payload.", "duplicate_command_mismatch");
           return true;
@@ -262,7 +292,8 @@ export function createBrainRoutedCommandHandler<P extends BrainRoutedCommandPeer
         if (existing.result) send(peer.ws, "command_result", existing.result, requestId);
         else existing.waiters.push({ peer, requestId });
         return true;
-      }
+      };
+      if (answeredByFirst()) return true;
       if (action === "lanes.presence.announce" || action === "lanes.presence.release") {
         reject("Lane presence is not available for a project that is not open in this phone sync host.", "project_not_open");
         return true;
@@ -297,6 +328,8 @@ export function createBrainRoutedCommandHandler<P extends BrainRoutedCommandPeer
         reject(rejection.message, rejection.code);
         return true;
       }
+      // A repeat can start while the project opens above, before this is recorded.
+      if (answeredByFirst()) return true;
       const record: BrainCommandRecord<P> = {
         action,
         argsFingerprint,
@@ -310,7 +343,8 @@ export function createBrainRoutedCommandHandler<P extends BrainRoutedCommandPeer
       let result: SyncCommandResultPayload;
       try {
         // The pairing decides, as the policy gate above did; never the wire.
-        const controller = isInteractiveControllerPeer(peer);
+        const context = controllerCommandContext(peer, action);
+        const { controller } = context;
         let connection = connections.get(peer);
         if (!connection && controller && action.startsWith("workTools.")) {
           connection = new ShowConnection();
@@ -319,7 +353,7 @@ export function createBrainRoutedCommandHandler<P extends BrainRoutedCommandPeer
         const created = await router.execute(
           { ...payload, action, projectId },
           {
-            ...(controller ? { controller: true } : {}),
+            ...context,
             attachmentOwner: JSON.stringify([projectId, peer.metadata?.deviceId, peer.pairingRecord?.accountOwnerUserId]),
             ...(controller && connection ? { showSink: {
               projectId, connection,
@@ -340,8 +374,98 @@ export function createBrainRoutedCommandHandler<P extends BrainRoutedCommandPeer
       for (const waiter of record.waiters.splice(0)) {
         send(waiter.peer.ws, "command_result", result, waiter.requestId);
       }
+      // Repeats that came while it ran got this answer above; a later one runs.
+      if (mobileCommandMayRunAgain(action, result) && records.get(cacheKey) === record) records.delete(cacheKey);
       if (persistedMobileCommandResult(action, result)) writeLedger();
       return true;
+    },
+
+    /**
+     * Runs a `file_request` on the brain's projectless ingress. Only jailed
+     * proof reads (`readArtifact` / `readArtifactRange`) that explicitly name
+     * a registered project are routed; arbitrary file requests and projectless
+     * requests are refused without booting anything.
+     */
+    async handleFileRequest(
+      peer: P,
+      requestId: string | null | undefined,
+      payload: Partial<SyncFileRequest> | null,
+      envelopeProjectId: string | null,
+      isCurrent: () => boolean,
+    ): Promise<void> {
+      const action = optionalString(payload?.action) ?? "unknown";
+      const respond = (response: SyncFileResponsePayload): void => {
+        if (!isCurrent()) return;
+        send(peer.ws, "file_response", response, requestId);
+      };
+      const reject = (code: string, message: string): void => {
+        respond({
+          ok: false,
+          action: action as SyncFileRequest["action"],
+          error: { code, message },
+        });
+      };
+
+      if (peer.laneShareGuest) {
+        reject("forbidden_command", "This is not available on a shared lane.");
+        return;
+      }
+
+      if (!isSyncArtifactReadRequest(payload)) {
+        reject("project_not_open", `This ${BRAND.NAME} machine does not have a project open for phone sync.`);
+        return;
+      }
+
+      const targetProjectId = optionalString(envelopeProjectId);
+      if (!targetProjectId) {
+        reject(
+          "missing_project",
+          `Artifact request ${payload.action} requires projectId. Select the project again and retry.`,
+        );
+        return;
+      }
+
+      if (!router?.executeArtifactFileRequest) {
+        reject("project_not_open", `This ${BRAND.NAME} machine does not have a project open for phone sync.`);
+        return;
+      }
+
+      const projectId = router.resolveProjectId({ projectId: targetProjectId });
+      if (!projectId) {
+        reject(
+          "project_not_open",
+          `This project is not on this ${BRAND.NAME} machine. Select the project again and retry.`,
+        );
+        return;
+      }
+
+      const rejection = evaluateRemoteCommandPolicy({
+        action: `files.${payload.action}`,
+        descriptor: ARTIFACT_FILE_READ_DESCRIPTOR,
+        peer,
+        requestedProjectId: targetProjectId,
+        hostProjectId: projectId,
+      });
+      if (rejection) {
+        reject(rejection.code, rejection.message);
+        return;
+      }
+
+      try {
+        const result = await router.executeArtifactFileRequest(projectId, payload, {
+          isMobile: isMobileRoutedPeer(peer),
+        });
+        respond({
+          ok: true,
+          action: payload.action,
+          result: result as SyncFileResponsePayload["result"],
+        });
+      } catch (error) {
+        reportBrainFailure("file_request", error);
+        const rawCode = error instanceof Error ? (error as { code?: unknown }).code : null;
+        const code = typeof rawCode === "string" && rawCode.length > 0 ? rawCode : "file_request_failed";
+        reject(code, error instanceof Error ? error.message : String(error));
+      }
     },
   };
 }

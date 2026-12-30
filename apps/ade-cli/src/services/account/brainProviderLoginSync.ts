@@ -1,4 +1,3 @@
-import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -20,25 +19,6 @@ const CLOUD_COMPUTER_READ_TIMEOUT_MS = 15_000;
 const DISPLAY_NAME_WAIT_MS = 3_000;
 
 /**
- * "Sign out everywhere" for Codex: its own logout, run on the full copy of the
- * login in a folder of its own, so no account home on this computer is touched.
- */
-async function endCodexLogin(authJson: Buffer, logger: Logger): Promise<boolean> {
-  const { runLogoutCommand } = await import("../../../../desktop/src/main/services/providerAccounts/signOutProviderAccount");
-  const home = await fs.promises.mkdtemp(path.join(os.tmpdir(), "daex-codex-sign-out-"));
-  try {
-    await fs.promises.writeFile(path.join(home, "auth.json"), authJson, { mode: 0o600 });
-    await runLogoutCommand({ command: "codex", args: ["logout"], env: { CODEX_HOME: home } });
-    return true;
-  } catch (error) {
-    logger.warn("provider_login.end_codex_failed", { name: error instanceof Error ? error.name : "unknown" });
-    return false;
-  } finally {
-    await fs.promises.rm(home, { recursive: true, force: true }).catch(() => undefined);
-  }
-}
-
-/**
  * Start the brain's one sign-in sync (P5). With `staticOff` set, no account
  * store is opened and nothing runs; `status` still says why.
  */
@@ -55,14 +35,11 @@ export async function installBrainProviderLoginSync(args: {
     { getOrCreateLocalAccountMachineIdentity },
     { isAdeCloudComputer },
     { BORROW_RENEW_AHEAD_MS, renewProviderLogin, withMachineRenewLock },
-    { codexConfigHome, grokConfigHome },
+    { grokConfigHome },
     { createCloudComputerCheck },
     { createHeadlessAccountVaultBridge },
-    { OPENCODE_RENEW_AHEAD_MS, createOpenCodeCarryWriter, renewOpenCodeLogin },
-    { endOpenCodeLogin },
-    { setOpenCodeCredentialWriter },
     { getMachineProviderInstanceStore: accountStore },
-    { isBaseProviderInstance, isProviderInstanceProvider },
+    { isProviderInstanceProvider },
   ] = await Promise.all([
     import("../../../../desktop/src/main/services/providerLogins/providerLoginSync"),
     import("../../../../desktop/src/main/services/adeCloud/cloudAccess"),
@@ -72,9 +49,6 @@ export async function installBrainProviderLoginSync(args: {
     import("../../../../desktop/src/main/services/shared/providerConfigHomes"),
     import("../../../../desktop/src/main/services/providerLogins/providerLoginCloudComputers"),
     import("./accountRuntimeLifecycle"),
-    import("../../../../desktop/src/main/services/opencode/openCodeCarryWriter"),
-    import("../../../../desktop/src/main/services/opencode/openCodeCredentials"),
-    import("../../../../desktop/src/main/services/providerLogins/providerLoginApply"),
     import("../providerInstances/providerInstanceStore"),
     import("../../../../desktop/src/shared/types/providerInstances"),
   ]);
@@ -145,8 +119,6 @@ export async function installBrainProviderLoginSync(args: {
     },
     logger: args.logger,
   });
-  // OpenCode's sign-in is a row of ADE's OpenCode store: apply writes it through OpenCode's own server.
-  if (!args.staticOff) setOpenCodeCredentialWriter(createOpenCodeCarryWriter(args.logger));
   installProviderLoginSync(createProviderLoginSync({
     adeDir: args.adeDir,
     staticOff: args.staticOff,
@@ -167,18 +139,15 @@ export async function installBrainProviderLoginSync(args: {
     logger: args.logger,
     // Renewal ahead on the owner computer (step 3a), and on a cloud computer
     // that took the renewal over (step 3b): the proxy's renew call,
-    // under the machine lock its own keeper takes. The base login of each
-    // provider is the one capture reads (`CODEX_HOME`, `GROK_HOME`, ADE's
-    // OpenCode store). OpenCode renews through ADE's own OpenCode server.
+    // under the machine lock its own keeper takes.
     renewer: {
-      aheadMs: { codex: BORROW_RENEW_AHEAD_MS.codex, grok: BORROW_RENEW_AHEAD_MS.grok, opencode: OPENCODE_RENEW_AHEAD_MS },
-      renew: async (provider, home) => {
-        if (provider === "opencode") return await withMachineRenewLock(renewLockDir, () => renewOpenCodeLogin(args.logger));
-        if (provider !== "codex" && provider !== "grok") return false;
-        const configHome = home ?? (provider === "codex" ? codexConfigHome({ env: process.env }) : grokConfigHome({ env: process.env }));
+      aheadMs: { grok: BORROW_RENEW_AHEAD_MS.grok },
+      renew: async (provider) => {
+        if (provider !== "grok") return false;
+        const configHome = grokConfigHome({ env: process.env });
         return await withMachineRenewLock(
           renewLockDir,
-          () => renewProviderLogin({ id: home ? path.basename(home) : provider, provider, configHome, isDefault: !home }, process.env),
+          () => renewProviderLogin({ id: provider, provider, configHome, isDefault: true }, process.env),
         );
       },
       // The write-back on the origin takes the same lock: never a write while ADE's keeper renews the file.
@@ -186,13 +155,8 @@ export async function installBrainProviderLoginSync(args: {
     },
     rotatingVault: () => rotatingVault,
     codexAccounts: {
-      list: () => accountStore().list("codex").filter((account) => !isBaseProviderInstance(account)).map(({ id, configHome }) => ({ id, configHome })),
-      create: () => {
-        const { instance } = accountStore().create({ provider: "codex" });
-        return { id: instance.id, configHome: instance.configHome };
-      },
-      remove: (id) => void accountStore().remove(id),
-      changed: () => void accountStore().refreshAccounts("codex").catch(() => undefined),
+      list: () => accountStore().conversationHomes("codex").filter((instance) => instance.id !== "codex"),
+      changed: () => { void accountStore().refreshAccounts("codex").catch(() => {}); },
     },
     ownLogins: {
       isRemoved: (provider, account) => isProviderInstanceProvider(provider) && accountStore().isOwnLoginRemoved(provider, account),
@@ -204,8 +168,6 @@ export async function installBrainProviderLoginSync(args: {
     },
     signOutOfOwnLogin: async (provider) =>
       await (await import("../../../../desktop/src/main/services/ai/providerOwnSignOut")).signOutOfOwnLogin(provider),
-    endCodexLogin: (authJson) => endCodexLogin(authJson, args.logger),
-    endOpenCodeLogin,
     ...(cloudComputers ? { cloudComputerExists: () => cloudComputers.exists() } : {}),
   }));
   if (args.staticOff) return;

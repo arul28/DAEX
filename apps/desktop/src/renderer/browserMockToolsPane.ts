@@ -11,6 +11,10 @@
  *    ios@"Studio Mac"`), booted there; the agent is tapping in it, a test
  *    run is going here, and the chat has a side chat (eleven tiles). The
  *    account also has "MacBook Pro (97)", online, to ask the agent to move to.
+ *  - `driving`: the chat runs on a Mac and its agent drives the simulator there
+ *    (`&mockIosLive=1` for a live picture).
+ *  - `cloud-phone`: the chat's iPhone is the account's cloud one
+ *    (`&mockPhoneBuilding=1`: it starts while an app builds).
  *  - `leftover`: as `idle`, and the chat left code and an emulator on
  *    build-box: one Clean up line.
  */
@@ -33,6 +37,39 @@ function isChatRow(row: any): boolean {
   return typeof row?.toolType === "string" && /chat|claude|codex|cursor|opencode|droid|pi|muse/.test(row.toolType) && !/^shell$/.test(row.toolType);
 }
 
+/** `driving` and `cloud-phone`: the device is this chat's own, on the preview's usual machines. */
+function applyOwnDevice(
+  api: AnyApi,
+  deps: { sessions: any[]; emitChatEvent: (sessionId: string, event: Record<string, unknown>) => void },
+  which: "driving" | "cloud-phone",
+): void {
+  if (which === "cloud-phone") {
+    const answer = (sessionId: string) => ({
+      sessionId,
+      sources: { ios: { kind: "cloud", chosenAt: new Date().toISOString() } },
+    });
+    api.agentChat = {
+      ...(api.agentChat ?? {}),
+      getDeviceSources: async (args: { sessionId: string }) => answer(args.sessionId),
+      setDeviceSource: async (args: { sessionId: string }) => answer(args.sessionId),
+    };
+    return;
+  }
+  const chats = deps.sessions.filter(isChatRow);
+  for (const row of chats) {
+    row.status = "running";
+    row.runtimeState = "running";
+    row.endedAt = null;
+  }
+  window.setInterval(() => {
+    for (const row of chats) {
+      deps.emitChatEvent(row.id, {
+        type: "command", command: "daex apple tap \"General\"", cwd: "/", output: "", itemId: `tap-${row.id}`, status: "running",
+      });
+    }
+  }, 3_000);
+}
+
 export function applyBrowserMockToolsPane(
   api: AnyApi,
   deps: {
@@ -42,6 +79,10 @@ export function applyBrowserMockToolsPane(
 ): void {
   const which = scenario();
   if (!which) return;
+  if (which === "driving" || which === "cloud-phone") {
+    applyOwnDevice(api, deps, which);
+    return;
+  }
   const live = which === "live";
   const leftover = which === "leftover";
   const sources = new Map<string, Record<string, unknown>>();

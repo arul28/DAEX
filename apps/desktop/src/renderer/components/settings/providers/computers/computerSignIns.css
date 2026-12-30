@@ -162,10 +162,6 @@ button.ade-onpc-chip:hover { background: var(--kit-hover); color: var(--color-fg
   .ade-onpc-account[data-row] .ade-onpc-line { flex-wrap: wrap; padding: 8px 0; row-gap: 2px; }
   .ade-onpc-account[data-row] .ade-onpc-title { flex: 1; }
   .ade-onpc-account[data-row] .ade-onpc-chips { order: 1; flex-basis: 100%; max-width: none; margin-left: -6px; justify-content: flex-start; }
-  /* A row with a button ("Show account"): the computer and the button share the line under the words. */
-  .ade-onpc-account[data-row] .ade-onpc-line:has(> .kit-btn) .ade-onpc-head { flex-basis: 100%; }
-  .ade-onpc-account[data-row] .ade-onpc-line:has(> .kit-btn) .ade-onpc-chips { flex: 1 1 auto; }
-  .ade-onpc-account[data-row] .ade-onpc-line > .kit-btn { order: 2; }
 }
 .ade-onpc-rest > .ade-onpc-account + .ade-onpc-account { border-top: 1px solid var(--kit-rule); }
 

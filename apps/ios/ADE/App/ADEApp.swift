@@ -45,7 +45,7 @@ struct ADEApp: App {
   // publish (a live machine publishes several times a second), which also
   // rebuilt any open menu under it. The screens observe what they read.
   @State private var syncService = AppServices.sync
-  /// Roster connections to every paired machine other than the focused one.
+  /// Roster connections to every paired machine other than the workspace owner.
   @State private var machineFleet = AppServices.fleet
   /// App-level dictation singleton. Owning the single `SpeechDictationService`
   /// here (rather than per-composer) lets recording survive navigation and
@@ -75,6 +75,10 @@ struct ADEApp: App {
     ProductAnalytics.shared.configure()
     // Then crash reporting, so a crash later in launch is still captured.
     CrashReporting.start()
+    // The first SwiftUI render can stall before the sync bootstrap task runs.
+    CrashReporting.watchPublishes(of: AppServices.sync.objectWillChange, source: "sync")
+    CrashReporting.watchPublishes(of: AppServices.fleet.objectWillChange, source: "fleet")
+    CrashReporting.watchPublishes(of: AccountService.shared.objectWillChange, source: "account")
     #if DEBUG
     MainStackMonitor.printPeakIfAsked()
     #endif
@@ -172,10 +176,7 @@ struct ADEApp: App {
           .task {
             guard !didBootstrapSync else { return }
             didBootstrapSync = true
-            // A hang report names what kept publishing (`ADEHangContext`).
-            CrashReporting.watchPublishes(of: syncService.objectWillChange, source: "sync")
-            CrashReporting.watchPublishes(of: machineFleet.objectWillChange, source: "fleet")
-            CrashReporting.watchPublishes(of: accountService.objectWillChange, source: "account")
+            ADEHangContext.shared.noteStage(.bootstrap)
             CrashReporting.breadcrumb("launch", message: "sync bootstrap started")
             // The first keychain read can take seconds; start it now, off the
             // main thread, so the first connection finds the key ready.
@@ -209,9 +210,11 @@ struct ADEApp: App {
           // .background: stamp leaving it, so a socket iOS suspended meanwhile
           // reads as suspended, not as a live drop.
           if oldPhase == .background, newPhase != .background {
+            ADEHangContext.shared.noteStage(.foreground)
             SyncLiveDropReport.noteAppBackgrounded()
           }
           if newPhase == .background {
+            ADEHangContext.shared.noteStage(.background)
             didEnterBackground = true
             // A voice call runs on with the app in the background, and talks to
             // its chat's computer all along: the connections stay up for it.
@@ -390,12 +393,12 @@ private final class ADESyncIntentBridge: ADEIntentCommandBridge {
       return
     }
     // An account push names the machine that asked. Approve or deny THAT
-    // machine's request, never whichever host happens to be focused: connect to
+    // machine's request, never the last open project: connect to
     // it first, and send nothing if it cannot be reached.
     let targetMachineKey = (payload["accountMachineKey"] as? String)?
       .trimmingCharacters(in: .whitespacesAndNewlines)
     if let machineKey = targetMachineKey, !machineKey.isEmpty {
-      // A machine that cannot be verified is never assumed to be the focused
+      // A machine that cannot be verified is never assumed to be the current
       // one: sending there could approve another machine's request.
       var reached = await Self.accountMachinesReady()
       if reached, !sync.accountMachineIsCurrent(machineKey) {

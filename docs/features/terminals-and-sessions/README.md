@@ -277,14 +277,14 @@ resolves its owner.
 <a id="opencode-cli-attach-to-ades-server"></a>
 ## OpenCode CLI: attach to DAEX's server
 
-A tracked OpenCode TUI does not run standalone. `attachOpenCodeTerminal`
-(`opencode/openCodeTerminal.ts`) intercepts a plain `opencode` launch (anything
-with shell operators is refused) and:
+A tracked OpenCode TUI attaches to a DAEX server. `attachOpenCodeTerminal`
+(`opencode/openCodeTerminal.ts`) accepts a plain `opencode` launch and refuses
+shell operators.
 
-1. acquires a lease on DAEX's shared OpenCode server (`acquireOpenCodeServer`);
-2. resolves the session (`--session <id>`, `--continue`, or a new session with the DAEX agent for the permission mode);
-3. writes DAEX's instructions onto the session and sets `session.environment` from the terminal's env (shell commands now run in the server);
-4. rewrites the launch to `opencode --server <lease url> --session <id>` with `OPENCODE_SERVER_PASSWORD`, stripping flags the 2.0 TUI rejects from old resume commands. On macOS and Linux the login-shell `-c` string is rewritten too.
+1. Resolve `--session <id>` or `--continue` before choosing a server. A chat session must resume in its original chat.
+2. Check the [OpenCode account or Console key](../chat/opencode-integration.md#accounts-and-cloud-logins) against the model and acquire the server lease. Resuming Go or paid Zen requires the original key selection. Zen Free drops any saved paid selection.
+3. Write DAEX's instructions onto the session and set `session.environment` from the terminal's environment. Shell commands run in the server.
+4. Rewrite the launch to `opencode --server <lease url> --session <id>` with `OPENCODE_SERVER_PASSWORD`, stripping flags the 2.0 TUI rejects from old resume commands. On macOS and Linux the login-shell `-c` string is rewritten too.
 
 The URL and password change per server start and are never persisted.
 `config-toml` means "use your own OpenCode configuration": DAEX sets no agent
@@ -304,6 +304,10 @@ Use `--machine <name> --project <project>` to target a specific remote checkout.
 ## Terminal watch (`daex terminal watch`)
 
 A chat can be woken when a terminal prints something new instead of polling.
+
+Run quick checks directly. For a remote job, start it once and watch its terminal ID on the target machine. Wrapping the remote launch in a local command watch creates a second shell.
+
+DAEX archives an agent's `terminal watch --command` shell ten minutes after it ends, once all watches finish. The terminal ID, exit status and log remain available in Archive. This only applies to new shells started by an agent's watch. Pinned shells and shells you typed in stay out of automatic archiving. The machine-local `watched_command_cleanup` table records new launches separately from App Control's deletion policy.
 
 - `pty/terminalWatchService.ts`, `terminalWatchOutput.ts`, `shared/terminalWatch.ts`; wired in the brain's `bootstrap.ts` and desktop `main.ts`.
 - One `onData` subscription while any watch exists; per chunk it only appends.

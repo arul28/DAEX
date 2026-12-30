@@ -13,6 +13,7 @@ import type {
 } from "../../shared/types";
 import { chatLaunchErrorMessage, chatLaunchStatusLine, createChatLaunchSnapshot, isChatLaunchPending, isChatLaunchSucceeded, mergeChatLaunchSnapshot } from "../../shared/chatLaunch";
 import type { SessionWorkGroup } from "../../shared/workGroups";
+import { unwrapParentSessionId } from "../../shared/sessionSpawnNesting";
 import { summarizeBackgroundSetup } from "../../shared/laneSetupBackground";
 import type { DraftLaunchSnapshot, NewDraftRequestMark } from "../lib/draftLaunchJobs";
 import type { WorkPtyLaunchArgs } from "../components/terminals/cliLaunch";
@@ -23,6 +24,7 @@ import { rootAppStoreApi, selectActiveProjectRoot } from "./appStore";
 import { announceChatLaunchClosed } from "../components/chat/launch/chatLaunchDraftRestore";
 import { isHeldAttachmentPath, releaseHeldAttachments } from "../components/chat/heldChatAttachments";
 import { dismissToast, showToast, updateToast } from "../components/app/toast/toastStore";
+import { accountReadStamp, isAccountReadCurrent } from "./accountScopedStorage";
 
 /**
  * Renderer mirror of the brain's new-lane launches (`shared/types/chatLaunch.ts`).
@@ -86,8 +88,8 @@ export type ChatLaunchEntry = {
   waitingForWake?: string | null;
 };
 
-/** Who hid a launch from the slide-out: the person, or the slide-out itself. */
-export type ChatLaunchDismissal = "person" | "automatic";
+/** "notice" closes only the slide-out. "person" also dismisses the setup row in Work. */
+export type ChatLaunchDismissal = "person" | "notice" | "automatic";
 
 type ChatLaunchState = {
   entries: Record<string, ChatLaunchEntry>;
@@ -429,6 +431,7 @@ const leftNotices = new Map<string, "shown" | "closed">();
 const leftNoticeId = (launchId: string) => `cloud-computer-left:${launchId}`;
 
 async function deleteLeftComputerNow(binding: OpenProjectBinding | null, launchId: string): Promise<void> {
+  const stamp = accountReadStamp();
   const id = leftNoticeId(launchId);
   // The launch's own machine, as the card's Cancel sends it (`requireChatPin`).
   if (!binding) {
@@ -438,6 +441,7 @@ async function deleteLeftComputerNow(binding: OpenProjectBinding | null, launchI
   updateToast(id, { message: "Deleting…" });
   try {
     const result = await window.ade.chatLaunch.cancel({ launchId }, binding);
+    if (!isAccountReadCurrent(stamp)) return;
     if (result?.cloud?.computerLeft) updateToast(id, { message: result.error ?? "It isn't deleted yet." });
     if (result) applyChatLaunchSnapshot(binding, result);
   } catch (error) {
@@ -1081,6 +1085,7 @@ export function refreshChatLaunch(launchId: string | null | undefined): void {
   const pin = entry.binding;
   if (!pin) return;
   const id = entry.launchId;
+  const stamp = accountReadStamp();
   refreshingLaunchIds.add(id);
   let request: Promise<ChatLaunchSnapshot | null>;
   try {
@@ -1090,6 +1095,7 @@ export function refreshChatLaunch(launchId: string | null | undefined): void {
     return;
   }
   void Promise.resolve(request).then((snapshot) => {
+    if ((entry.snapshot.cloud || snapshot?.cloud) && !isAccountReadCurrent(stamp)) return;
     const current = chatLaunchStore.getState().entries[id];
     if (!current) return;
     if (snapshot) applyChatLaunchSnapshot(current.binding, snapshot);
@@ -1126,6 +1132,7 @@ export function hydrateChatLaunchFromHost(launchId: string | null | undefined, b
   const last = hydrateAttemptedAt.get(launchId);
   if (last != null && Date.now() - last < CHAT_LAUNCH_HYDRATE_RETRY_MS) return;
   hydratingLaunchIds.add(launchId);
+  const stamp = accountReadStamp();
   hydrateAttemptedAt.set(launchId, Date.now());
   let request: Promise<ChatLaunchSnapshot | null>;
   try {
@@ -1135,6 +1142,7 @@ export function hydrateChatLaunchFromHost(launchId: string | null | undefined, b
     return;
   }
   void Promise.resolve(request).then((snapshot) => {
+    if (snapshot?.cloud && !isAccountReadCurrent(stamp)) return;
     // A concurrent snapshot may have landed first; `applyChatLaunchSnapshot`
     // merges, so the host's copy still wins when it is newer.
     if (snapshot) applyChatLaunchSnapshot(binding, snapshot);
@@ -1153,7 +1161,7 @@ export function dismissChatLaunches(launchIds: readonly string[], by: ChatLaunch
     const next = { ...state.dismissed };
     let changed = false;
     for (const id of launchIds) {
-      if (next[id] === "person" || next[id] === by) continue;
+      if (next[id] === "person" || next[id] === by || (next[id] === "notice" && by === "automatic")) continue;
       next[id] = by;
       changed = true;
     }
@@ -1238,6 +1246,8 @@ export function chatLaunchAwaitsHostRow(
     && snapshot.kind === "chat"
     && Boolean(snapshot.sessionId)
     && snapshot.sessionCreated
+    // No host lists the chat of a deleted lane any more.
+    && !snapshot.cloud?.computerGone
     && isChatLaunchSucceeded(snapshot);
 }
 
@@ -1336,6 +1346,40 @@ export function isChatLaunchLane(laneId: string | null | undefined): boolean {
     if (entry.snapshot.laneId === laneId) return true;
   }
   return false;
+}
+
+/** Drop the departing account's in-memory copies. Its machine and its pending work stay untouched. */
+export function clearAccountCloudLaunches(): void {
+  const ids = new Set<string>(leftNotices.keys());
+  for (const { launchId, snapshot } of Object.values(chatLaunchStore.getState().entries)) {
+    if (snapshot.cloud) ids.add(launchId);
+  }
+  for (const [id, record] of localRecords) if (record.args.cloud) ids.add(id);
+  if (!ids.size) return;
+  for (const id of ids) {
+    if (leftNotices.delete(id)) dismissToast(leftNoticeId(id));
+    localRecords.delete(id);
+    workGroupFlushes.delete(id);
+    launchOwnedHeldPaths.delete(id);
+    launchPromptRestored.delete(id);
+    cancellingHere.delete(id);
+    unsentQueuedMessages.delete(id);
+    refreshingLaunchIds.delete(id);
+    hydratingLaunchIds.delete(id);
+    hydrateAttemptedAt.delete(id);
+  }
+  chatLaunchStore.setState((state) => {
+    const entries = { ...state.entries };
+    const watched = { ...state.watched };
+    const dismissed = { ...state.dismissed };
+    for (const id of ids) {
+      delete entries[id];
+      delete watched[id];
+      delete dismissed[id];
+    }
+    return { entries, watched, dismissed, bridgeRetired: retiredWithin(state.bridgeRetired, entries),
+      pendingWorkGroups: pendingWorkGroupsWithin(state.pendingWorkGroups, entries) };
+  });
 }
 
 export function resetChatLaunchStoreForTests(): void {
@@ -1496,6 +1540,10 @@ function rowSignature(source: ChatLaunchRowSource): string {
     s.modelId ?? "",
     wg ? `${wg.id}\u0002${wg.name}\u0002${wg.icon ?? ""}\u0002${wg.color ?? ""}` : "",
     source.pendingWorkGroup ? "pending-wg" : "",
+    s.lead ? JSON.stringify(s.lead) : "",
+    s.orchestrationParentSessionId ?? "",
+    s.spawnKind ?? "",
+    s.orchestrationParentSessionId && (s.cloud?.signIn || s.cloud?.approvalUrl) ? "asks" : "",
     s.startedAt,
     // What decides whether the roster lists a stand-in row (`shouldListChatLaunchRow`,
     // `chatLaunchAwaitsHostRow`) and its failed vs running status.
@@ -1503,12 +1551,15 @@ function rowSignature(source: ChatLaunchRowSource): string {
     s.sessionCreated ? "created" : "reserved",
     isChatLaunchPending(s) ? "pending" : "started",
     isChatLaunchSucceeded(s) ? "succeeded" : "unsucceeded",
+    s.cloud?.computerGone ? "gone" : "",
     source.pendingEndedAtMs ?? "",
     source.bridgeRetired ? "retired" : "",
     source.bindingKey,
     source.binding?.key ?? "",
   ].join("\u0001");
 }
+
+const NO_ROW_SOURCES: ChatLaunchRowSource[] = [];
 
 function sameRowSources(a: ChatLaunchRowSource[], b: ChatLaunchRowSource[]): boolean {
   if (a.length !== b.length) return false;
@@ -1521,6 +1572,23 @@ function sameRowSources(a: ChatLaunchRowSource[], b: ChatLaunchRowSource[]): boo
 /** Launches as the Work roster needs them: identity, lane, title — not stage ticks. */
 export function useChatLaunchRowSources(): ChatLaunchRowSource[] {
   return useChatLaunchSelector((state) => chatLaunchRowSourcesNow(state), sameRowSources);
+}
+
+/**
+ * Launches a chat may show as its own threads in setup, as
+ * {@link useChatLaunchRowSources} gives them: the ones that report to it, or
+ * for a Lead every one an agent started (`crewOf` picks its crew from them).
+ */
+export function useManagedChatLaunchSources(sessionId: string | null | undefined, isLead: boolean): ChatLaunchRowSource[] {
+  return useChatLaunchSelector((state) => {
+    const mayShow = ({ snapshot }: { snapshot: ChatLaunchSnapshot }) => {
+      const parentId = unwrapParentSessionId(snapshot.orchestrationParentSessionId);
+      return isLead ? parentId != null : parentId === sessionId && snapshot.spawnKind === "subagent";
+    };
+    // Every open chat asks: most have no such launch, and build no rows.
+    if (!sessionId || !Object.values(state.entries).some(mayShow)) return NO_ROW_SOURCES;
+    return chatLaunchRowSourcesNow(state).filter(mayShow);
+  }, sameRowSources);
 }
 
 function samePaneSnapshot(a: ChatLaunchSnapshot | null, b: ChatLaunchSnapshot | null): boolean {
@@ -1538,6 +1606,7 @@ function samePaneSnapshot(a: ChatLaunchSnapshot | null, b: ChatLaunchSnapshot | 
     && a.laneId === b.laneId
     && a.laneName === b.laneName
     && (a.cloud != null) === (b.cloud != null)
+    && a.cloud?.computerGone === b.cloud?.computerGone
     && (a.cloud?.binding?.key ?? null) === (b.cloud?.binding?.key ?? null)
     && (aAgent?.endedAt ?? aAgent?.startedAt ?? null) === (bAgent?.endedAt ?? bAgent?.startedAt ?? null)
     && a.prompt.text === b.prompt.text

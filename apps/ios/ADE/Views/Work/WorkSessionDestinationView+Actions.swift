@@ -117,26 +117,14 @@ extension WorkSessionDestinationContent {
     // the message from the comments alone.
     guard !text.isEmpty || includeThreadComments else { return false }
     guard canSendChatMessages else { return false }
-    // Hard block: never send on an ad-supported DAEX Free Model while ATT tracking is off.
-    // Suspend inside `sendMessage` while the recovery sheet is open so switching to
-    // OpenCode Zen or turning on tracking completes the send in-place and clears the composer draft.
-    if sponsoredFreeModelsForOutgoingSend(useSteer: useSteer) != nil,
-       CloudSponsoredStore.shared.tracking != CloudSponsoredTracking.authorized {
-      finishTrackingOffRecovery(shouldSend: false)
-      let shouldSend = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
-        trackingOffRecoveryContinuation = continuation
-        trackingOffRecoveryPresented = true
-      }
-      guard shouldSend else { return false }
-      // Refresh steer/send preconditions after suspending across the recovery sheet.
+    // Never send on a DAEX Free Model before its ads are agreed to and this iPhone
+    // allows tracking. Waits here for the answer, so a yes completes the send in
+    // place and clears the draft; a no keeps the message and shows the ads-off card.
+    if let heldModel = freeModelHoldingSend(useSteer: useSteer) {
+      guard await askFreeModels(heldModel) else { return false }
+      // Refresh steer/send preconditions after the wait, and the model it runs on now.
       useSteer = shouldSteerActiveTurn
-      guard !sending || useSteer, canSendChatMessages else { return false }
-      // Re-verify after recovery: if the outgoing send is still on an ad-supported
-      // model without tracking authorized, refuse to send.
-      if sponsoredFreeModelsForOutgoingSend(useSteer: useSteer) != nil,
-         CloudSponsoredStore.shared.tracking != CloudSponsoredTracking.authorized {
-        return false
-      }
+      guard !sending || useSteer, canSendChatMessages, freeModelHoldingSend(useSteer: useSteer) == nil else { return false }
     }
     if workChatBlocksManualCompactSend(
       text: text,
@@ -211,6 +199,10 @@ extension WorkSessionDestinationContent {
     // with the held message (the computer has no live link to upload to).
     var cloudFiles: [CloudQueuedFile] = []
     let sendsThroughCloudAccount = !useSteer && syncService.chatSendsThroughCloudAccount(sessionId: sessionId)
+    // Pin the model at Send. A wake or a new pick during file upload must
+    // never deliver this message on the route that just failed.
+    let carriedPick = sendsThroughCloudAccount ? heldModelPick(for: sessionId) : nil
+    let cloudPicks = carriedPick.map { cloudPicksForSend($0) }
     let computerWasLive = showsHostLive
     do {
       if sendsThroughCloudAccount {
@@ -298,7 +290,6 @@ extension WorkSessionDestinationContent {
         }
       } else {
         do {
-          let carriedPick = sendsThroughCloudAccount ? heldModelPick(for: sessionId) : nil
           delivery = try await syncService.sendChatMessage(
             sessionId: sessionId,
             text: text,
@@ -306,11 +297,9 @@ extension WorkSessionDestinationContent {
             sendingThreadComments: sendingCommentsToken,
             compactFirst: compactFirst,
             cloudFiles: cloudFiles,
-            cloudPicks: carriedPick.map { cloudPicksForSend($0) },
+            cloudPicks: cloudPicks,
             clientSendId: echoId
           )
-          // The queue (or the woken computer) took the picks with the message.
-          if let carriedPick, heldModelPick == carriedPick { heldModelPick = nil }
         } catch is CloudChatFilesNeedLiveLink {
           // A sleeping ADE Cloud chat with files whose computer runs an older
           // ADE with no queue: it was just woken. Upload the files over its
@@ -330,7 +319,7 @@ extension WorkSessionDestinationContent {
               compactFirst: compactFirst,
               clientSendId: echoId
             )
-          } catch where workChatErrorIndicatesActiveTurn(error) {
+          } catch where cloudPicks?.modelId == nil && workChatErrorIndicatesActiveTurn(error) {
             // The woken computer is mid-turn: steer, as below.
             if atomicDispatchMode == nil {
               updateLocalEchoDeliveryState(echoId: echoId, deliveryState: "queued")
@@ -343,7 +332,7 @@ extension WorkSessionDestinationContent {
               sendingThreadComments: sendingCommentsToken
             )
           }
-        } catch where workChatErrorIndicatesActiveTurn(error) {
+        } catch where cloudPicks?.modelId == nil && workChatErrorIndicatesActiveTurn(error) {
           if workChatIsManualCompactCommand(text) {
             ADEHaptics.error()
             localEchoMessages.removeAll { $0.id == echoId }
@@ -457,6 +446,8 @@ extension WorkSessionDestinationContent {
         // sent message with the working line: one copy, so no echo as well.
         localEchoMessages.removeAll { $0.id == echoId }
       }
+      // Only clear a pick taken by the host or queue, and preserve any newer pick.
+      if let carriedPick, heldModelPick == carriedPick { heldModelPick = nil }
       if case .heldByServer = delivery {
         // Server queue holds text only; leave any hidden comments to restore.
       } else if let token = sendingCommentsToken {
@@ -514,11 +505,13 @@ extension WorkSessionDestinationContent {
   }
 
   /// Pricing v3: a person sent this message from the chat's composer, so the
-  /// chat's DAEX Cloud computer (or the cloud iPhone it holds) is in use. The
-  /// computer is this chat's own machine, never the tab's (`sessionCloudMachineKey`).
+  /// chat's DAEX Cloud computer, one active borrowed runner it may share, or
+  /// the cloud iPhone it holds is in use. A cloud chat covers its own machine,
+  /// never a borrowed runner; a local lane chooses one active runner.
   /// Only the composer calls it: never a CLI session, an automation or an outside agent.
   func noteAdProofSent(_ messageId: String) {
-    let instanceId = personalChat ? nil : syncService.cloudServerInstance(fleetKey: sessionCloudMachineKey)?.id
+    let ownInstanceId = personalChat ? nil : syncService.cloudServerInstance(fleetKey: sessionCloudMachineKey)?.id
+    let instanceId = ownInstanceId ?? borrowedRunnerInstanceId
     cloudNoteMessageSent(instanceId: instanceId, sessionId: sessionId, messageId: messageId)
   }
 
@@ -656,9 +649,9 @@ extension WorkSessionDestinationContent {
   }
 
   /// The machine this chat lives on: a roster machine for a chat on another
-  /// machine, else the focused one.
+  /// machine, else the workspace owner.
   var chatMachineKey: String {
-    syncService.routedRemoteMachineChat(sessionId)?.machineKey ?? syncService.focusedMachineKey ?? "focused"
+    syncService.routedRemoteMachineChat(sessionId)?.machineKey ?? syncService.workspaceMachineKey ?? "focused"
   }
 
   /// The sign-in card may run here.
@@ -669,12 +662,12 @@ extension WorkSessionDestinationContent {
   /// never sign in this one instead.
   var providerSignInHost: ProviderAccountsHost? {
     // Resting DAEX Cloud chats read at rest and must never probe live provider
-    // auth on a sleeping cloud computer (or on another focused machine).
+    // auth on a sleeping cloud computer (or on another workspace owner).
     if savedCloudCopyAccountKey != nil { return nil }
-    // A chat opened on a machine that is no longer focused must resolve through
+    // A chat opened on a machine that is no longer workspace must resolve through
     // the fleet connection for its own machine, never falling back to `syncService`.
     if let contextMachineKey = personalChat ? personalChatMachineKey : chatContext?.machineKey,
-       contextMachineKey != syncService.focusedMachineKey {
+       contextMachineKey != syncService.workspaceMachineKey {
       return syncService.machineFleet?.connection(for: contextMachineKey)
     }
     let remote = syncService.remoteChatConnection(for: sessionId)
@@ -688,16 +681,11 @@ extension WorkSessionDestinationContent {
     syncService.isCloudFleetKey(sessionCloudMachineKey)
   }
 
-  /// Where the chat reads the account's sign-ins: the chat machine's live
-  /// connection, then the machine the phone drives. Account-wide, so either
-  /// answers the same; a read only uses a connection that is already up, so
-  /// it never wakes a cloud computer.
-  var adeCloudSignInReadHosts: [ProviderAccountsHost] {
-    guard providerSignInIsAdeCloud else { return [] }
-    var hosts: [ProviderAccountsHost] = []
-    if let remote = syncService.remoteChatConnection(for: sessionId) { hosts.append(remote) }
-    hosts.append(syncService)
-    return hosts
+  /// That computer's id while the account still lists it, for the card's Wake.
+  var providerSignInCloudInstanceId: String? {
+    guard providerSignInIsAdeCloud,
+          let instance = syncService.cloudServerInstance(fleetKey: sessionCloudMachineKey), !instance.isGone else { return nil }
+    return instance.id
   }
 
   /// The chat's machine, by name, for the sign-in card.
@@ -1037,7 +1025,7 @@ extension WorkSessionDestinationContent {
   /// True when the chat now runs on the model, or holds it for the next send.
   @MainActor
   @discardableResult
-  func selectModel(_ modelId: String, provider pickedProvider: String? = nil) async -> Bool {
+  func selectModel(_ modelId: String, provider pickedProvider: String? = nil, payer picked: WorkPayerChange = .model) async -> Bool {
     // A chat that reports to its parent never runs an ADE Free Model (the
     // brain refuses the switch too): say why instead of holding a dead pick.
     if workIsAdeFreeModel(modelId),
@@ -1048,6 +1036,19 @@ extension WorkSessionDestinationContent {
       return false
     }
     let pickedProvider = pickedProvider.flatMap { nonEmptyTrimmed($0) }
+    // A saved API connection runs only its own models: a model from anywhere
+    // else (a free one, say) leaves it, and the computer must hear that.
+    let current = composerChatSummary
+    let payer: WorkPayerChange = picked == .model && ConnectionRoute.isConnectionRoute(current?.presetId)
+      && modelId != (current?.modelId ?? current?.model) ? .leavesPreset : picked
+    if payer != .model, holdsModelPicks {
+      // Who pays is confirmed by the computer before a message goes. It never waits on the phone.
+      ADEHaptics.error()
+      errorMessage = picksRideCloudSend
+        ? "Wake this chat’s computer before you change its account or key."
+        : "Wait for this turn to finish before you change the account or key."
+      return false
+    }
     if holdsModelPicks {
       let current = composerChatSummary.map { $0.modelId ?? $0.model }
       if workModelIdsEquivalent(modelId, current) {
@@ -1079,7 +1080,32 @@ extension WorkSessionDestinationContent {
     // A pick made while no turn runs replaces any held one.
     heldModelPick = nil
     do {
-      _ = try await syncService.updateChatSession(sessionId: sessionId, modelId: modelId)
+      switch payer {
+      case .model:
+        _ = try await syncService.updateChatSession(sessionId: sessionId, modelId: modelId)
+      case .preset(let presetId):
+        _ = try await syncService.updateChatSession(sessionId: sessionId, modelId: modelId, presetId: .some(presetId))
+      case .openCodeKey(let version):
+        _ = try await syncService.updateChatSession(sessionId: sessionId, modelId: modelId, connectionKeyVersion: version)
+      case .openCodeSelection(let selection):
+        guard pickedProvider == "opencode", selection.acceptsOpenCodeModel(modelId) else {
+          errorMessage = "Choose the OpenCode model and its account or key together."
+          return false
+        }
+        _ = try await syncService.updateChatSession(
+          sessionId: sessionId, modelId: modelId, openCodeSelection: selection, connectionKeyVersion: selection.keyVersion
+        )
+      case .leavesPreset:
+        _ = try await syncService.updateChatSession(sessionId: sessionId, modelId: modelId, presetId: .some(nil))
+      case .connection(let connection, let target):
+        guard pickedProvider == target.rawValue else {
+          errorMessage = "Choose the model and its account or key together."
+          return false
+        }
+        _ = try await syncService.updateChatSession(
+          sessionId: sessionId, modelId: modelId, connection: connection, connectionTarget: target
+        )
+      }
       await refreshChatStateAfterAction(forceRemote: true)
       errorMessage = nil
       // Persist as the app-wide "last used" model so the next New Chat opens on
@@ -1088,7 +1114,8 @@ extension WorkSessionDestinationContent {
       // than persisting the chat's old provider — otherwise restore would seed a
       // mismatched provider/model pair the New Chat init does not reconcile.
       // Keep the independent composer settings when the model changes provider.
-      if let summary = chatSummary {
+      // A saved API connection's model means nothing to a new chat without its key.
+      if !payer.usesSavedAPI, let summary = chatSummary {
         let resolvedProvider = pickedProvider ?? workComposerRuntimeProvider(forModelId: modelId, currentProvider: summary.provider)
         WorkComposerPreferences.save(
           provider: resolvedProvider,
@@ -1419,6 +1446,11 @@ extension WorkSessionDestinationContent {
     }
   }
 
+  @MainActor
+  private func maxConcurrentProofMediaDownloads() -> Int {
+    syncService.prefersReducedSyncLoad ? 1 : 2
+  }
+
   /// Loads one artifact's preview. A stored video larger than
   /// `workArtifactEagerVideoMaxBytes` is only sized on `.preview` (rows and
   /// cards show a play placeholder) and downloads on `.play`.
@@ -1438,41 +1470,54 @@ extension WorkSessionDestinationContent {
         removeArtifactContent(for: artifact.id)
       }
     }
-    guard isCurrentArtifact(artifact, registerLookup: true) else { return }
+    guard !Task.isCancelled, isCurrentArtifact(artifact, registerLookup: true) else { return }
     invalidateIfStaleURI()
     guard needsLoad() else { return }
     let scope = artifactLoadScope
-    // If a prior load is already running (or unwinding from cancellation),
-    // supersede it on URI change, or wait for it to finish and re-check so a
-    // reappearing LazyVStack tile never drops its load and strands on a spinner.
+    let expectedOwnerKey = currentProofOwnerKey
+    // Coalesce per (owner, artifactId, uri): individual views cancel only their
+    // own wait so scrolling one row off-screen never aborts a sibling's load.
     while let existing = artifactContentLoadTasks[artifact.id] {
-      if existing.uri != artifact.uri {
-        existing.task.cancel()
+      if existing.isCancelled || existing.uri != artifact.uri || existing.ownerKey != expectedOwnerKey {
+        existing.cancel()
         artifactContentLoadTasks.removeValue(forKey: artifact.id)
         break
       }
-      await existing.task.value
-      guard scope.isActive, !Task.isCancelled, isCurrentArtifact(artifact, registerLookup: true) else { return }
+      await existing.wait()
+      // Stopped for a copy on another computer: its own card reads that one.
+      guard scope.isActive, !Task.isCancelled, !existing.isCancelled,
+            currentProofOwnerKey == expectedOwnerKey,
+            isCurrentArtifact(artifact, registerLookup: true)
+      else { return }
       invalidateIfStaleURI()
       guard needsLoad() else { return }
     }
-    let token = UUID()
+    guard scope.isActive, !Task.isCancelled else { return }
+    let handle = WorkArtifactInFlightLoad(
+      uri: artifact.uri,
+      ownerKey: expectedOwnerKey,
+      intent: intent
+    )
     let loadTask = Task { @MainActor in
       defer {
-        // Clean up inside the load task before it completes so any waiter
-        // resuming from `await existing.task.value` sees cleared bookkeeping.
-        if scope.isActive, artifactContentLoadTasks[artifact.id]?.token == token {
+        // Clear bookkeeping before waking waiters so resuming callers re-check
+        // fresh state without re-entering this completed handle.
+        if scope.isActive, artifactContentLoadTasks[artifact.id]?.token == handle.token {
           artifactContentLoadTasks.removeValue(forKey: artifact.id)
         }
+        handle.finish()
       }
-      await runArtifactContentLoad(artifact, intent, scope: scope, token: token)
+      await runArtifactContentLoad(
+        artifact,
+        intent,
+        scope: scope,
+        handle: handle,
+        expectedOwnerKey: expectedOwnerKey
+      )
     }
-    artifactContentLoadTasks[artifact.id] = (token, artifact.uri, loadTask)
-    await withTaskCancellationHandler {
-      await loadTask.value
-    } onCancel: {
-      loadTask.cancel()
-    }
+    handle.attach(loadTask)
+    artifactContentLoadTasks[artifact.id] = handle
+    await handle.wait()
   }
 
   @MainActor
@@ -1481,46 +1526,32 @@ extension WorkSessionDestinationContent {
     registerLookup: Bool = false
   ) -> Bool {
     if let owned = artifacts.first(where: { $0.id == artifact.id }) {
-      return owned.uri == artifact.uri
+      let same = owned.uri == artifact.uri && owned.createdAt == artifact.createdAt
+      // Without its file here, another computer's copy can be the one on screen.
+      if same || owned.fileIsGone != true { return same }
     }
-    let usesRemoteProofHost = readsProofFromScoutHome
-      || isCrossProject
-      || isRemoteOnlyChat
-      || isRemoteMachineChat
-      || registeredRemoteMachineKey != nil
-    if !usesRemoteProofHost {
-      if let local = syncService.fetchComputerUseArtifact(id: artifact.id) {
-        guard local.uri == artifact.uri else {
-          if citedProofArtifacts[artifact.id] != nil {
-            citedProofArtifacts[artifact.id] = local
-            localReplicaCitedProofIds.insert(artifact.id)
-          }
-          return false
-        }
-        if registerLookup {
-          // Register accepted DB-only citations so periodic `refreshArtifacts`
-          // does not prune or cancel their in-flight preview loads.
-          if citedProofArtifacts[artifact.id] != local {
-            citedProofArtifacts[artifact.id] = local
-          }
-          localReplicaCitedProofIds.insert(artifact.id)
-        } else if citedProofArtifacts[artifact.id] != nil {
-          // Record replica provenance even during `publish()` so a host-fetched
-          // citation that synced mid-load will be evicted if later deleted.
-          localReplicaCitedProofIds.insert(artifact.id)
-        }
-        return true
-      }
-      if localReplicaCitedProofIds.contains(artifact.id) {
-        // Previously replica-backed and now deleted from the local DB.
-        localReplicaCitedProofIds.remove(artifact.id)
-        citedProofArtifacts.removeValue(forKey: artifact.id)
-        return false
-      }
-      // Preserve host-fetched citations whose replica row has not synced yet.
-      return citedProofArtifacts[artifact.id]?.uri == artifact.uri
+    if let cited = citedProofArtifacts[artifact.id] {
+      return cited.uri == artifact.uri && cited.createdAt == artifact.createdAt
     }
-    return citedProofArtifacts[artifact.id]?.uri == artifact.uri
+    if let ownerCached = syncService.cachedOwnerProofArtifact(sessionId: sessionId, artifactId: artifact.id) {
+      guard ownerCached.uri == artifact.uri, ownerCached.createdAt == artifact.createdAt else { return false }
+      if registerLookup {
+        // Register owner-scoped cross-chat citations so subsequent list
+        // refreshes preserve their loaded previews and in-flight downloads.
+        citedProofArtifacts[artifact.id] = ownerCached
+        if let ownerKey = currentProofOwnerKey {
+          WorkChatProofMetadataCache.shared.storeCitedArtifact(ownerCached, for: ownerKey)
+        }
+      }
+      return true
+    }
+    // Never in the chat's own metadata cache: that one names the chat's copy.
+    if let elsewhere = syncService.proofOwnerElsewhere(sessionId: sessionId, artifactId: artifact.id)?.artifact {
+      guard elsewhere.uri == artifact.uri, elsewhere.createdAt == artifact.createdAt else { return false }
+      if registerLookup { citedProofArtifacts[artifact.id] = elsewhere }
+      return true
+    }
+    return false
   }
 
   @MainActor
@@ -1528,11 +1559,14 @@ extension WorkSessionDestinationContent {
     _ artifact: ComputerUseArtifactSummary,
     _ intent: WorkArtifactLoadIntent,
     scope: WorkArtifactLoadScope,
-    token: UUID
+    handle: WorkArtifactInFlightLoad,
+    expectedOwnerKey: WorkChatProofOwnerKey?
   ) async {
     func publish(_ content: WorkLoadedArtifactContent) {
       guard scope.isActive,
-            artifactContentLoadTasks[artifact.id]?.token == token,
+            !Task.isCancelled,
+            currentProofOwnerKey == expectedOwnerKey,
+            artifactContentLoadTasks[artifact.id]?.token == handle.token,
             isCurrentArtifact(artifact)
       else {
         workRemoveLoadedArtifactTempFile(content)
@@ -1541,9 +1575,13 @@ extension WorkSessionDestinationContent {
       setArtifactContent(content, for: artifact.id, uri: artifact.uri)
     }
 
-    let cacheKey = workProofImageCacheKey(artifact)
+    let cacheKey = workProofImageCacheKey(artifact, ownerKey: expectedOwnerKey)
     let isVideo = workArtifactIsVideo(artifact)
+    // From before the download: an account that leaves during it gets nothing saved.
+    let imageWipes = ADEImageCache.shared.wipes
+    let videoWipes = WorkProofMediaCache.wipes
 
+    // Cache hits bypass the remote download concurrency gate completely.
     if !isVideo, let cachedImage = await workSavedProofImage(cacheKey) {
       publish(.image(cachedImage))
       return
@@ -1552,22 +1590,32 @@ extension WorkSessionDestinationContent {
     if let directURL = URL(string: artifact.uri), directURL.scheme?.hasPrefix("http") == true {
       if isVideo {
         // Saved to Photos once: play and share the downloaded copy.
-        if let cached = WorkProofMediaCache.cachedRemoteVideo(directURL, artifactId: artifact.id) {
+        if let cached = WorkProofMediaCache.cachedRemoteVideo(
+          directURL,
+          artifactId: artifact.id,
+          ownerKey: expectedOwnerKey
+        ) {
           publish(.video(cached))
         } else {
           publish(.remoteURL(directURL))
         }
       } else {
         do {
-          let image = try await ADEImageCache.shared.loadRemoteImage(from: directURL, cacheKey: cacheKey)
-          // Decoded here, off the main thread, not at its first draw.
-          publish(.image(await workSavedProofImage(cacheKey) ?? image))
+          let image = try await scope.withNetworkDownloadSlot(
+            maxConcurrent: { maxConcurrentProofMediaDownloads() }
+          ) {
+            guard scope.isActive, !Task.isCancelled else { throw CancellationError() }
+            let fetched = try await ADEImageCache.shared.loadRemoteImage(from: directURL, cacheKey: cacheKey)
+            // Decoded here, off the main thread, not at its first draw.
+            return await workSavedProofImage(cacheKey) ?? fetched
+          }
+          publish(.image(image))
         } catch is CancellationError {
           // Scrolling a LazyVStack tile off screen cancels its preview task;
           // leave content unset so scrolling back starts a fresh load cleanly.
           return
         } catch {
-          guard !Task.isCancelled else { return }
+          guard scope.isActive, !Task.isCancelled else { return }
           if let urlError = error as? URLError, urlError.code == .cancelled { return }
           publish(.error("The machine returned an unreadable image preview."))
         }
@@ -1579,13 +1627,15 @@ extension WorkSessionDestinationContent {
     let videoURL = workArtifactVideoTempURL(artifactId: artifact.id, fileExtension: videoExtension)
     /// A finished download goes into the proof media cache, so the next open
     /// of this chat (and Save and Share) does not fetch it again.
-    let videoRevision = WorkProofMediaCache.revision(of: artifact)
+    let videoRevision = WorkProofMediaCache.revision(of: artifact, ownerKey: expectedOwnerKey)
     func cachedVideo(_ downloaded: URL) -> URL {
-      WorkProofMediaCache.store(downloaded, artifactId: artifact.id, revision: videoRevision, fileExtension: videoExtension)
+      WorkProofMediaCache.store(
+        downloaded, artifactId: artifact.id, revision: videoRevision, fileExtension: videoExtension, wipesAtStart: videoWipes
+      )
     }
 
     // Already downloaded once: shown at once, even a video over the eager
-    // size a row would otherwise wait on Play for.
+    // size a row would otherwise wait on Play for (skips network gate).
     if isVideo, let cached = WorkProofMediaCache.cachedFile(
       artifactId: artifact.id,
       revision: videoRevision,
@@ -1595,71 +1645,90 @@ extension WorkSessionDestinationContent {
       return
     }
 
-    if isVideo {
-      // Pulled in slices: a long recording is larger than the whole-file read
-      // allows. A host on an older build does not know the slice read, so that
-      // one case falls through to the whole-file read below, which the host
-      // caps at 8 MiB.
-      do {
-        if intent == .preview {
-          let size = try await syncService.artifactSize(artifactId: artifact.id, uri: artifact.uri)
-          if workArtifactVideoWaitsForPlay(intent: intent, sizeBytes: size) {
-            publish(.videoOnDemand(sizeBytes: size))
+    do {
+      try await scope.withNetworkDownloadSlot(
+        maxConcurrent: { maxConcurrentProofMediaDownloads() }
+      ) {
+        guard scope.isActive, !Task.isCancelled else { return }
+
+        if isVideo {
+          // Pulled in slices: a long recording is larger than the whole-file read
+          // allows. A host on an older build does not know the slice read, so that
+          // one case falls through to the whole-file read below, which the host
+          // caps at 8 MiB.
+          do {
+            if intent == .preview {
+              let size = try await syncService.artifactSize(artifactId: artifact.id, uri: artifact.uri)
+              if workArtifactVideoWaitsForPlay(intent: intent, sizeBytes: size) {
+                publish(.videoOnDemand(sizeBytes: size))
+                return
+              }
+            }
+            try await syncService.downloadArtifact(
+              artifactId: artifact.id,
+              uri: artifact.uri,
+              to: videoURL,
+              shouldContinue: { scope.isActive && !Task.isCancelled }
+            )
+            publish(.video(cachedVideo(videoURL)))
             return
+          } catch {
+            guard scope.isActive, !Task.isCancelled else { return }
+            switch workArtifactVideoLoadFailure(error) {
+            case .retryLater:
+              return
+            case .useWholeFileRead:
+              break
+            case .show:
+              publish(.error(artifactLoadErrorMessage(error)))
+              return
+            }
           }
         }
-        try await syncService.downloadArtifact(
-          artifactId: artifact.id,
-          uri: artifact.uri,
-          to: videoURL,
-          shouldContinue: { scope.isActive }
-        )
-        publish(.video(cachedVideo(videoURL)))
-        return
-      } catch {
-        switch workArtifactVideoLoadFailure(error) {
-        case .retryLater:
+
+        do {
+          let blob = try await syncService.readArtifact(artifactId: artifact.id, uri: artifact.uri)
+          guard scope.isActive, !Task.isCancelled else { return }
+          // Up to 8 MiB of base64: not on the main thread.
+          let data = await Task.detached(priority: .userInitiated) { () -> Data? in
+            blob.isBinary ? Data(base64Encoded: blob.content) : blob.content.data(using: .utf8)
+          }.value
+          guard scope.isActive, !Task.isCancelled else { return }
+
+          guard let data else {
+            publish(.error("The machine returned an artifact payload that could not be decoded."))
+            return
+          }
+
+          if isVideo {
+            try data.write(to: videoURL, options: .atomic)
+            publish(.video(cachedVideo(videoURL)))
+          } else if let image = await workStoredProofImage(data, cacheKey: cacheKey, wipesAtStart: imageWipes) {
+            publish(.image(image))
+          } else if ADEImageCache.shared.wipes == imageWipes {
+            publish(.text(blob.content))
+          }
+        } catch is CancellationError {
           return
-        case .useWholeFileRead:
-          break
-        case .show:
+        } catch where workArtifactIsImage(artifact) && workArtifactHostRefusedWholeFileRead(error) {
+          guard scope.isActive, !Task.isCancelled else { return }
+          do {
+            publish(.image(try await loadLargeProofImage(artifact, cacheKey: cacheKey, wipesAtStart: imageWipes, scope: scope)))
+          } catch is CancellationError {
+            return
+          } catch {
+            guard scope.isActive, !Task.isCancelled else { return }
+            publish(.error(artifactLoadErrorMessage(error)))
+          }
+        } catch {
+          guard scope.isActive, !Task.isCancelled else { return }
           publish(.error(artifactLoadErrorMessage(error)))
-          return
         }
-      }
-    }
-
-    do {
-      let blob = try await syncService.readArtifact(artifactId: artifact.id, uri: artifact.uri)
-      // Up to 8 MiB of base64: not on the main thread.
-      let data = await Task.detached(priority: .userInitiated) { () -> Data? in
-        blob.isBinary ? Data(base64Encoded: blob.content) : blob.content.data(using: .utf8)
-      }.value
-
-      guard let data else {
-        publish(.error("The machine returned an artifact payload that could not be decoded."))
-        return
-      }
-
-      if isVideo {
-        try data.write(to: videoURL, options: .atomic)
-        publish(.video(cachedVideo(videoURL)))
-      } else if let image = await workStoredProofImage(data, cacheKey: cacheKey) {
-        publish(.image(image))
-      } else {
-        publish(.text(blob.content))
       }
     } catch is CancellationError {
       return
-    } catch where workArtifactIsImage(artifact) && workArtifactHostRefusedWholeFileRead(error) {
-      do {
-        publish(.image(try await loadLargeProofImage(artifact, cacheKey: cacheKey, scope: scope)))
-      } catch is CancellationError {
-        return
-      } catch {
-        publish(.error(artifactLoadErrorMessage(error)))
-      }
     } catch {
+      guard scope.isActive, !Task.isCancelled else { return }
       publish(.error(artifactLoadErrorMessage(error)))
     }
   }
@@ -1671,6 +1740,7 @@ extension WorkSessionDestinationContent {
   private func loadLargeProofImage(
     _ artifact: ComputerUseArtifactSummary,
     cacheKey: String,
+    wipesAtStart: Int,
     scope: WorkArtifactLoadScope
   ) async throws -> UIImage {
     let file = FileManager.default.temporaryDirectory
@@ -1680,10 +1750,10 @@ extension WorkSessionDestinationContent {
       artifactId: artifact.id,
       uri: artifact.uri,
       to: file,
-      shouldContinue: { scope.isActive }
+      shouldContinue: { scope.isActive && !Task.isCancelled }
     )
     let data = try await Task.detached(priority: .userInitiated) { try Data(contentsOf: file) }.value
-    guard let image = await workStoredProofImage(data, cacheKey: cacheKey) else {
+    guard let image = await workStoredProofImage(data, cacheKey: cacheKey, wipesAtStart: wipesAtStart) else {
       throw NSError(domain: "ADE", code: 8, userInfo: [NSLocalizedDescriptionKey: "The machine returned an unreadable image preview."])
     }
     return image
@@ -1701,7 +1771,8 @@ extension WorkSessionDestinationContent {
       return "This recording is too large for the machine's \(Brand.name) version. Update \(Brand.name) there to play it."
     }
     let nsError = error as NSError
-    if nsError.domain == "ADE", nsError.code == SyncService.fileRequestOfflineErrorCode {
+    // 14: the route to another computer of the fleet, which is not connected.
+    if nsError.domain == "ADE", [14, SyncService.fileRequestOfflineErrorCode].contains(nsError.code) {
       return "The machine that holds this proof is offline."
     }
     return "Preview unavailable."
@@ -1714,7 +1785,7 @@ extension WorkSessionDestinationContent {
       return
     }
     guard !isRemoteMachineChat else {
-      // The Files tab shows the focused machine only.
+      // The Files tab shows the workspace owner only.
       let machine = syncService.chatMachineName(sessionId: sessionId) ?? "that machine"
       errorMessage = "Open \(machine)'s projects from the Hub to browse its files."
       return
@@ -1858,63 +1929,10 @@ extension WorkSessionDestinationContent {
   /// Unwraps `remote:<deviceId>:<chatId>` for cross-machine children and routes
   /// to the parent's own machine/lane instead of the child's lane.
   func openParentSession() {
-    // A chat the CTO or a scout started reports to that page, not to another
-    // chat in Work: the same page desktop's link opens. The project CTO has no
-    // `parentBotId` (only scouts do), so its own id comes from the project.
-    if let row = session ?? initialSession, row.isCtoChild {
-      // A chat view can stay open from another project without switching the
-      // active one. Its project CTO is not this project's CTO, so the link
-      // opens the Hub's Scout list instead of naming the wrong CTO.
-      let activeProjectId = syncService.activeProjectId
-      let inActiveProject = syncService.relatedChatLocation(row.id, of: row.id)
-        .map { syncService.isActiveProject(id: $0.projectId, rootPath: $0.rootPath) } ?? true
-      let sameProject = activeProjectId != nil && inActiveProject
-      // A project page needs an open project: with none, the link goes to the
-      // Hub's Scouts list (as `daex://bot/<id>` does) instead of a page the
-      // root cannot open.
-      let scoutInProject = row.parentBotId != nil || sameProject
-      let target: BotsStore.OpenTarget = activeProjectId != nil && scoutInProject ? .projectTab : .hub
-      let botId = row.parentBotId ?? (sameProject ? syncService.activeProjectCtoBotId : nil)
-      BotsStore.shared.requestOpen(botId: botId, target: target)
-      return
-    }
-    guard let rawParentId = composerChatSummary?.orchestrationParentSessionId?
-      .trimmingCharacters(in: .whitespacesAndNewlines),
-      !rawParentId.isEmpty,
-      let parentId = workParentChatRowId(rawParentId)
-    else { return }
-    let foreignParent = workParseForeignCallerSessionId(rawParentId)
-    let laneId: String?
-    // A plain parent id is a chat of this chat's own copy of the project;
-    // `remote:<device>:<chat>` names the parent's machine.
-    let parentLocation = foreignParent.map {
-      syncService.fleetChatLocation(
-        sessionId: parentId,
-        preferredMachineKey: HiddenMachineStore.fleetKey(deviceId: $0.peerDeviceId)
-      )
-    } ?? syncService.relatedChatLocation(parentId, of: sessionId)
-    if let location = parentLocation {
-      laneId = syncService.navigationLaneId(of: location)
-    } else if let remote = syncService.remoteMachineChat(sessionId: parentId),
-              let rosterChat = syncService.remoteMachineRosterChat(sessionId: parentId) {
-      laneId = syncService.laneId(
-        workRemoteLaneId(machineKey: remote.machineKey, laneId: rosterChat.laneId), ofChat: parentId
-      )
-    } else if foreignParent != nil {
-      // Parent lives on another machine not currently in the fleet roster: let
-      // external owner resolution locate its machine rather than opening on the
-      // child's lane.
-      syncService.requestedWorkSessionNavigation = WorkSessionNavigationRequest(
-        sessionId: parentId,
-        origin: .external
-      )
-      return
-    } else {
-      laneId = (session ?? initialSession)?.laneId
-    }
-    syncService.requestedWorkSessionNavigation = WorkSessionNavigationRequest(
-      sessionId: parentId,
-      laneId: laneId
+    syncService.openParentChat(
+      of: session ?? initialSession,
+      sessionId: sessionId,
+      reportingTo: composerChatSummary?.orchestrationParentSessionId
     )
   }
 
@@ -1962,11 +1980,13 @@ extension WorkSessionDestinationContent {
           title: trimmedTitle,
           manuallyNamed: true
         )
-        _ = try? await syncService.updateChatSession(
-          sessionId: sessionId,
-          title: trimmedTitle,
-          manuallyNamed: true
-        )
+        if !isTerminalSession {
+          _ = try? await syncService.updateChatSession(
+            sessionId: sessionId,
+            title: trimmedTitle,
+            manuallyNamed: true
+          )
+        }
       }
       if var currentSession = session {
         currentSession.title = trimmedTitle
@@ -2005,19 +2025,23 @@ extension WorkSessionDestinationContent {
     return row
   }
 
+  private var leadTarget: WorkSessionTarget? {
+    leadRow.map { WorkSessionTarget(session: $0, place: syncService.place(ofSession: sessionId)) }
+  }
+
   /// The header's Lead avatar opens its editor, where the computer takes changes.
   /// Nil at rest too: only the chat's own computer changes its Lead role, as in the list's menu.
   var customizeLeadAction: (() -> Void)? {
     guard chatLead != nil, syncService.cloudSessionRest(sessionId) == nil else { return nil }
     let toolType = (session ?? initialSession)?.toolType
     guard syncService.supportsLeadActions(sessionId: sessionId, knownToolType: toolType) else { return nil }
-    return { customizeLeadTarget = leadRow }
+    return { customizeLeadTarget = leadTarget }
   }
 
   var makeScoutAction: (() -> Void)? {
     if personalChat { return { makeScoutPresented = true } }
     guard chatLead != nil, syncService.canSaveLeadAsScout(sessionId: sessionId) else { return nil }
-    return { scoutLeadTarget = leadRow }
+    return { scoutLeadTarget = leadTarget }
   }
 
   var leadPresentations: WorkLeadPresentations {
@@ -2027,7 +2051,7 @@ extension WorkSessionDestinationContent {
       deleting: $leadDeletePlan,
       errorMessage: $leadErrorMessage,
       onChanged: { _ in await refreshChatStateAfterAction(forceRemote: false) },
-      onDelete: { plan, keepsThreads in await deleteCurrentLead(plan, keepsThreads: keepsThreads) },
+      onDeleted: { _ in leaveDeletedChat() },
       // The Lead's chat is gone: leave it.
       onMadeScout: leaveDeletedChat
     )
@@ -2066,17 +2090,6 @@ extension WorkSessionDestinationContent {
     return lane?.displayName ?? laneShareDisplayLaneName(thread.laneName)
   }
 
-  @MainActor
-  private func deleteCurrentLead(_ plan: WorkLeadDeletePlan, keepsThreads: Bool) async {
-    do {
-      try await syncService.deleteLead(plan, keepsThreads: keepsThreads)
-      leaveDeletedChat()
-    } catch {
-      ADEHaptics.error()
-      leadErrorMessage = error.localizedDescription
-    }
-  }
-
   /// A column chat has nothing to dismiss: hand the empty column back to the
   /// wide layout, which is what Back does.
   @MainActor
@@ -2088,14 +2101,12 @@ extension WorkSessionDestinationContent {
     }
   }
 
+  /// `place` is where the chat was as the menu or the question opened.
   @MainActor
-  func deleteCurrentChatSession(confirmed: Bool = false) async {
+  func deleteCurrentChatSession(at place: SyncPlace, confirmed: Bool = false) async {
     let isDeletedCopy = syncService.cloudSessionRest(sessionId) == .deleted
-    // A Lead's delete is also about its threads: evaluate the Lead delete plan
-    // BEFORE the saved-copy shortcut so deleting a Lead from Hub, notifications,
-    // or deep links always surfaces the thread-cascade & permanent-loss warning
-    // (and any borrowed computers) across local, hub-roster, fleet, and resting
-    // Cloud threads.
+    // A Lead's delete is also about its lanes and chats: its sheet asks which
+    // of them go, also for a Lead opened from the Hub or a notification.
     if !confirmed, let lead = leadRow, lead.isLead {
       let listed = (try? await syncService.fetchSessions()) ?? []
       let candidates = syncService.leadDeleteCandidateSessions(
@@ -2105,6 +2116,7 @@ extension WorkSessionDestinationContent {
       let summaries = syncService.chatSummaryCache.merging(effectiveChatChildRoster.summaries) { _, roster in roster }
       if let plan = syncService.leadDeletePlan(
         for: lead,
+        at: place,
         sessions: candidates,
         chatSummaries: summaries,
         listedCount: lead.settledSubagentCount ?? 0
@@ -2116,11 +2128,16 @@ extension WorkSessionDestinationContent {
     // Ask first when its computer was deleted (no Recently deleted) or when deleting
     // this chat also deletes a borrowed DAEX Cloud computer.
     if !confirmed, isDeletedCopy || !syncService.cloudBorrowedInstances(deletingChats: [sessionId]).isEmpty {
+      savedCopyDeletePlace = place
       savedCopyDeleteConfirmPresented = true
       return
     }
     do {
-      try await syncService.deleteChatSession(sessionId: sessionId, permanent: confirmed && isDeletedCopy)
+      if isTerminalSession {
+        try await syncService.deleteWorkSession(sessionId: sessionId, at: place, permanent: confirmed && isDeletedCopy)
+      } else {
+        try await syncService.deleteChatSession(sessionId: sessionId, at: place, permanent: confirmed && isDeletedCopy)
+      }
       if personalChat {
         syncService.removePersonalChatFromCache(sessionId: sessionId)
       }
@@ -2207,7 +2224,7 @@ extension WorkSessionDestinationContent {
         currentSession.pinned = nextPinned
         session = currentSession
       }
-      await refreshSessionRowFromLocalStore()
+      if !isRemoteOnlyChat { await refreshSessionRowFromLocalStore() }
       errorMessage = nil
     } catch {
       ADEHaptics.error()
@@ -2658,6 +2675,12 @@ extension WorkSessionDestinationContent {
   func restartAgentSession(stopFirst: Bool) async {
     do {
       _ = try await syncService.restartChatSession(sessionId: sessionId, stopFirst: stopFirst)
+      if isTerminalSession {
+        terminalHeader.relaunchRevision += 1
+        errorMessage = nil
+        ADEHaptics.success()
+        return
+      }
       ADEHaptics.success()
       errorMessage = nil
       await refreshChatStateAfterAction(forceRemote: true)
@@ -2813,8 +2836,8 @@ extension WorkSessionDestinationContent {
     }
 
     // Remote-machine chats carry a PR row UUID from that remote machine, which
-    // does not exist in the focused machine's local SQLite table. Never send it
-    // to `refreshPullRequestSnapshots(prId:)` (which targets the focused project
+    // does not exist in the workspace owner's local SQLite table. Never send it
+    // to `refreshPullRequestSnapshots(prId:)` (which targets the open project
     // and would fail and poison `.prs`); `resolveLaneOpenPr` already queried the
     // remote machine and `PrDetailView` loads live detail via GitHub coordinates.
     let isLocalProjectRow = sharesActiveProjectRepo
@@ -2977,8 +3000,8 @@ func workTurnRecoveryFeedback(status: String) -> String {
   switch status {
   case "waiting": return "Waiting for runtime output…"
   case "nudged": return "Status nudge sent."
-  case "retrying": return "Retry started in this thread."
-  case "resumed": return "Runtime restarted and the thread resumed."
+  case "retrying": return "Retry started in this chat."
+  case "resumed": return "Runtime restarted and the chat resumed."
   default: return "Recovery action sent."
   }
 }
@@ -3254,6 +3277,83 @@ extension WorkSessionDestinationContent {
         syncService.openCrossMachineHandoffDestination(record)
       }
     )
+  }
+
+  /// The key choice of a chat on paid OpenCode Zen or Go. The computer refuses a
+  /// new key for a quick chat, a side chat, a scout and unattended work.
+  var openCodeKeyActions: WorkOpenCodeKeyActions? {
+    guard let summary = composerChatSummary, let recovery = summary.openCodeRecovery,
+          summary.sideChatParentSessionId?.isEmpty != false, summary.identityKey != "cto",
+          summary.surface != "personal", summary.surface != "automation", summary.inheritedUnattended != true,
+          summary.automationId?.isEmpty != false, summary.automationRunId?.isEmpty != false,
+          !personalChat, !isReadOnlyQuickLook, syncService.botChatId(for: sessionId) == nil else { return nil }
+    let modelId = recovery.modelId
+    return WorkOpenCodeKeyActions(
+      syncService: syncService,
+      read: {
+        guard let machine = await openCodeKeyMachine() else { return .noMachine }
+        guard let choices = await OpenCodeKeyChoices.read(syncService, on: machine, modelId: modelId) else { return .failed }
+        return .ready(choices)
+      },
+      confirm: { fork, choice in await confirmOpenCodeKey(choice, modelId: modelId, fork: fork) },
+      open: { chatId in
+        guard chatDestinationVisible else { return }
+        syncService.requestedWorkSessionNavigation = WorkSessionNavigationRequest(
+          sessionId: chatId, laneId: (session ?? initialSession)?.laneId
+        )
+      }
+    )
+  }
+
+  /// The chat's computer as the account names it: that is what a key's scope lists.
+  @MainActor
+  private func openCodeKeyMachine() async -> IntegrationMachineOption? {
+    let account = AccountService.shared
+    func listed() -> IntegrationMachineOption? {
+      let options = integrationMachineOptions(account: account, syncService: syncService)
+      if providerSignInIsAdeCloud || savedCloudCopyAccountKey != nil { return options.first(where: \.isCloud) }
+      guard let key = account.accountMachineKey(forFleetKey: sessionCloudMachineKey) else { return nil }
+      return options.first { $0.key == key }
+    }
+    if let machine = listed() { return machine }
+    await account.loadMachines()
+    return listed()
+  }
+
+  /// Both ways send only the confirmed key. The computer's answer decides, and
+  /// nothing runs again by itself.
+  @MainActor
+  private func confirmOpenCodeKey(
+    _ choice: AgentChatOpenCodeReconnect, modelId: String, fork: Bool
+  ) async -> WorkOpenCodeKeyAnswer {
+    do {
+      let answer = try await syncService.confirmOpenCodeKey(sessionId: sessionId, modelId: modelId, choice: choice, fork: fork)
+      if fork {
+        guard let chatId = answer.chatId, choice.isConfirmed(by: answer.recovery) else {
+          return .failed("The new chat was made without this key. Look for it in your chats, and choose a key there.")
+        }
+        return .forked(chatId)
+      }
+      if let recovery = answer.recovery, var summary = composerChatSummary {
+        summary.openCodeRecovery = recovery
+        chatSummary = summary
+        syncService.cacheChatSummary(summary)
+      }
+      if answer.recovery?.state == "fork" { return .fork }
+      guard choice.isConfirmed(by: answer.recovery) else {
+        return .failed("The chat's computer didn't confirm this key. Nothing was sent. Try again.")
+      }
+      return .done
+    } catch {
+      // A computer that lost its session or its key reports the new state.
+      Task { @MainActor in await refreshChatStateAfterAction(forceRemote: true) }
+      guard isSyncRequestTimeoutError(error) || isRetryableChatDeleteTransportError(error) else {
+        return .failed(error.localizedDescription)
+      }
+      return .failed(fork
+        ? "The answer didn't arrive, so the new chat may still appear. Look in your chats before you fork again."
+        : "The answer didn't arrive, so the key may already be in use. Check this chat, then try again.")
+    }
   }
 
   /// The batch approval is sourced from this caller chat's summary and routed

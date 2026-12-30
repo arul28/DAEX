@@ -1,4 +1,5 @@
 import path from "node:path";
+import { markCloudLanePhase } from "../../sentry/ipcCallScope";
 import { app, ipcMain } from "electron";
 import type { CloudLaneChangeTierArgs, CloudLaneLifeCallRequest } from "../../../shared/cloudLaneLife";
 import { IPC } from "../../../shared/ipc";
@@ -72,7 +73,12 @@ export function registerCloudLaneLifeIpc(args: {
   const life = createCloudLaneLife({
     recordsDir: path.join(app.getPath("userData"), "cloud-lane-jobs"),
     machines: args.machines,
-    client: args.client,
+    client: async () => {
+      markCloudLanePhase("access");
+      const client = await args.client();
+      markCloudLanePhase("provider");
+      return client;
+    },
     copyDeps: args.copyDeps,
     forgetMachineConnections: args.forgetMachineConnections,
     connectMachine,
@@ -122,7 +128,7 @@ export function registerCloudLaneLifeIpc(args: {
         const keepLane = callArgs.keepLane === true;
         const onlyIfRestedAt = typeof callArgs.onlyIfRestedAt === "number" && Number.isFinite(callArgs.onlyIfRestedAt) ? callArgs.onlyIfRestedAt : undefined;
         const onlyBefore = typeof callArgs.onlyBefore === "number" && Number.isFinite(callArgs.onlyBefore) ? callArgs.onlyBefore : undefined;
-        const deleted = await life.deleteLane({ instanceId: textArg(callArgs, "instanceId"), skipCheck: callArgs.skipCheck === true, keepChats, onlyChats, keepLane, onlyIfRestedAt, onlyBefore }).catch((error: unknown) => {
+        const deleted = await life.deleteLane({ instanceId: textArg(callArgs, "instanceId"), skipCheck: callArgs.skipCheck === true, keepChats, onlyChats, keepLane, onlyIfRestedAt, onlyBefore, withoutCopy: callArgs.withoutCopy === true }).catch((error: unknown) => {
           captureCloudLaneAnalytics(args.analytics, "desktop", "cloud_lane_deleted", "failed");
           throw error;
         });
@@ -142,6 +148,14 @@ export function registerCloudLaneLifeIpc(args: {
         return await life.lanesWithoutComputer();
       case "forgetLaneWithoutComputer":
         return await life.forgetLaneWithoutComputer({ laneId: textArg(callArgs, "laneId") });
+      case "archiveLane":
+        return await life.archiveLane({ laneId: textArg(callArgs, "laneId"), archived: callArgs.archived !== false });
+      case "deletedLanes":
+        return await life.deletedLanes();
+      case "restoreDeletedLane":
+        return await life.restoreDeletedLane({ laneId: textArg(callArgs, "laneId") });
+      case "removeDeletedLane":
+        return await life.removeDeletedLane({ laneId: textArg(callArgs, "laneId") });
       case "changeTier":
         return await life.changeTier(callArgs as CloudLaneChangeTierArgs);
       case "listJobs":

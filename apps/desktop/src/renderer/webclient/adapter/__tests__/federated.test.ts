@@ -2,9 +2,10 @@
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { OpenProjectBinding } from "../../../../shared/types";
+import { AdeExpectedError } from "../../../../shared/expectedError";
 import type { BrowserAccountClient } from "../../account/client";
 import type { AdeSyncClient } from "../../sync";
-import type { WebMachineSessionManager } from "../../workspace/WebMachineSessionManager";
+import type { WebMachineEnvironmentInvalidation, WebMachineSessionManager } from "../../workspace/WebMachineSessionManager";
 import { createFederatedWebAdapter } from "../federated";
 import { getWebHostCapabilities } from "../hostCapabilities";
 import { createReconnectHold } from "../reconnectHold";
@@ -145,10 +146,8 @@ function managerFixture() {
     activeProjectId: `project-${targetId}`,
   }));
   const listeners = new Set<(snapshot: { sessions: typeof sessions }) => void>();
-  const invalidationListeners = new Set<(event: {
-    targetId: string;
-    reason: "auth_failed";
-  }) => void | Promise<void>>();
+  const invalidationListeners = new Set<(event: WebMachineEnvironmentInvalidation) => void | Promise<void>>();
+  const environments: Array<{ envId: string; hostDeviceId?: string; disconnected?: boolean }> = [];
   const manager = {
     subscribe: vi.fn((listener: (snapshot: { sessions: typeof sessions }) => void) => {
       listeners.add(listener);
@@ -156,7 +155,10 @@ function managerFixture() {
       return () => listeners.delete(listener);
     }),
     getConnectionSnapshot: vi.fn(() => ({
-      connections: [],
+      connections: environments.map(({ envId, disconnected }) => ({
+        target: { id: envId }, state: clients.has(envId) ? "connected" : "offline",
+        reconnectBlocked: disconnected ? "disconnected" : null,
+      })),
       connectedCount: 0,
       updatedAt: 0,
     })),
@@ -179,20 +181,25 @@ function managerFixture() {
       for (const listener of listeners) listener({ sessions });
       return { session, project };
     }),
+    activateLiveSession: vi.fn((targetId: string) => clients.has(targetId)), endChoice() {},
     park: vi.fn(async () => undefined),
+    disconnectByUser: async (targetId: string) => {
+      environments.find((entry) => entry.envId === targetId)!.disconnected = true;
+    },
     forgetEnvironment: vi.fn(async () => undefined),
     setProtectedTargetId: vi.fn(),
-    subscribeEnvironmentInvalidation: vi.fn((listener: (event: {
-      targetId: string;
-      reason: "auth_failed";
-    }) => void | Promise<void>) => {
+    forgetInvalidatedEnvironment: vi.fn(async () => true),
+    subscribeEnvironmentInvalidation: vi.fn((listener: (event: WebMachineEnvironmentInvalidation) => void | Promise<void>) => {
       invalidationListeners.add(listener);
       return () => invalidationListeners.delete(listener);
     }),
-    listEnvironments: vi.fn(() => []),
+    listEnvironments: vi.fn(() => environments),
   } as unknown as WebMachineSessionManager;
   return {
     manager,
+    createAdapter: (accountKey: string, client = accountClient) =>
+      createFederatedWebAdapter({ manager, accountClient: client, accountKey, fallbackClient }),
+    environments,
     fallbackClient,
     fallback,
     clientA,
@@ -208,8 +215,8 @@ function managerFixture() {
      * every adapter built on the old one is stale. Returns the fresh machine's
      * fake adapter so a test can assert what re-attached to it.
      */
-    reconnect(targetId: string) {
-      const client = {} as AdeSyncClient;
+    reconnect(targetId: string, clientProps: Partial<AdeSyncClient> = {}) {
+      const client = { ...clientProps } as AdeSyncClient;
       const replacement = fakeAdapter(`${targetId}-reconnected`);
       adapters.set(client, replacement.adapter);
       clients.set(targetId, client);
@@ -225,6 +232,7 @@ function managerFixture() {
       await Promise.all([...invalidationListeners].map((listener) => listener({
         targetId,
         reason: "auth_failed",
+        pairing: { hostDeviceId: "host", pairedDeviceId: "browser", accountOwnerUserId: null },
       })));
     },
   };
@@ -235,6 +243,7 @@ const accountClient = { getSnapshot: () => ({ machines: [] }), onMachinesChanged
 
 afterEach(() => {
   localStorage.clear();
+  sessionStorage.clear();
   adapters.clear();
 });
 
@@ -427,12 +436,7 @@ describe("createFederatedWebAdapter", () => {
 
   it("forwards navigation only from the displayed adapter across surface switches", async () => {
     const fixture = managerFixture();
-    const federated = createFederatedWebAdapter({
-      manager: fixture.manager,
-      accountClient,
-      accountKey: "active-navigation",
-      fallbackClient: fixture.fallbackClient,
-    });
+    const federated = fixture.createAdapter("active-navigation");
     const listener = vi.fn();
     const dispose = federated.ade.app.onNavigate!(listener);
 
@@ -460,12 +464,7 @@ describe("createFederatedWebAdapter", () => {
 
   it("reports lifecycle ownership from the displayed project or Chats adapter", async () => {
     const fixture = managerFixture();
-    const federated = createFederatedWebAdapter({
-      manager: fixture.manager,
-      accountClient,
-      accountKey: "displayed-target",
-      fallbackClient: fixture.fallbackClient,
-    });
+    const federated = fixture.createAdapter("displayed-target");
 
     expect(federated.getDisplayedTargetId()).toBeNull();
     await federated.openProject("machine-a", "project-machine-a");
@@ -478,58 +477,124 @@ describe("createFederatedWebAdapter", () => {
 
   it("restores machine-scoped Chats without reopening the previous project", async () => {
     const fixture = managerFixture();
-    const first = createFederatedWebAdapter({
-      manager: fixture.manager,
-      accountClient,
-      accountKey: "chats-restore",
-      fallbackClient: fixture.fallbackClient,
-    });
+    const first = fixture.createAdapter("chats-restore");
     await first.openProject("machine-a", "project-machine-a");
     await first.activateChats("machine-b");
     first.dispose();
 
-    const restored = createFederatedWebAdapter({
-      manager: fixture.manager,
-      accountClient,
-      accountKey: "chats-restore",
-      fallbackClient: fixture.fallbackClient,
-    });
+    const restored = fixture.createAdapter("chats-restore");
 
     await expect(restored.restore()).resolves.toBe("chats");
     expect(fixture.targetB.adapter.bindProject).toHaveBeenLastCalledWith(null);
     expect(restored.getActiveBinding()).toBeNull();
   });
 
-  it("keeps the Hub as the foreground surface across reloads", async () => {
+  it.each(["Home", "Disconnect"])("does not redial the previous project on reload after %s", async (action) => {
     const fixture = managerFixture();
-    const first = createFederatedWebAdapter({
-      manager: fixture.manager,
-      accountClient,
-      accountKey: "hub-restore",
-      fallbackClient: fixture.fallbackClient,
-    });
+    fixture.environments.push({ envId: "machine-a" });
+    const first = fixture.createAdapter("hub-restore");
     await first.openProject("machine-a", "project-machine-a");
-    first.activateHub();
+    if (action === "Disconnect") await first.ade.remoteRuntime.disconnect("machine-a");
+    else first.activateHub();
     first.dispose();
 
-    const restored = createFederatedWebAdapter({
-      manager: fixture.manager,
-      accountClient,
-      accountKey: "hub-restore",
-      fallbackClient: fixture.fallbackClient,
-    });
+    const restored = fixture.createAdapter("hub-restore");
 
     await expect(restored.restore()).resolves.toBeNull();
+    expect(fixture.manager.openProject).toHaveBeenCalledOnce();
+    restored.dispose();
   });
+
+  it.each([
+    ["project", "recovers"], ["chats", "recovers"], ["project", "fails again"], ["chats", "disconnected"],
+    ["project", "another route"],
+  ])("allows at most one reload retry for lost %s (%s)", async (surface, outcome) => {
+    const fixture = managerFixture();
+    const { manager } = fixture;
+    const environment = { envId: "machine-a", disconnected: false };
+    fixture.environments.push(environment);
+    const reload = () => fixture.createAdapter("restore");
+    const first = reload();
+    if (surface === "project") await first.openProject("machine-a", "project-machine-a");
+    else await first.activateChats("machine-a");
+    first.dispose();
+
+    const dial = vi.mocked(surface === "project" ? manager.openProject : manager.connectEnvironment);
+    const offline = new AdeExpectedError("offline", "network");
+    dial.mockClear().mockRejectedValueOnce(offline);
+    const failed = reload();
+    expect(await failed.restore()).toBeNull();
+    failed.activateHub({ passive: true });
+    await failed.ade.app.setWindowProjectBindings!(failed.getOpenBindings());
+    fixture.emitSnapshot();
+    expect(failed.getDisplayedTargetId()).toBeNull();
+    failed.dispose();
+
+    environment.disconnected = outcome === "disconnected";
+    if (outcome === "fails again") dial.mockRejectedValueOnce(offline);
+    const next = reload();
+    expect(await next.restore(outcome === "another route" ? "none" : "home")).toBe(outcome === "recovers" ? surface : null);
+    expect(next.getDisplayedTargetId()).toBe(outcome === "recovers" ? "machine-a" : null);
+    next.dispose();
+    if (outcome !== "recovers") {
+      environment.disconnected = false;
+      const last = reload();
+      expect(await last.restore()).toBeNull();
+      last.dispose();
+    }
+    expect(dial).toHaveBeenCalledTimes(outcome === "disconnected" || outcome === "another route" ? 1 : 2);
+  });
+
+  it.each(["close", "Home", "Cancel", "account clear", "Disconnect", "close during tab switch"])(
+    "a late cloud status cannot dial or switch the host after %s", async (action) => {
+      const fixture = managerFixture();
+      const first = fixture.createAdapter("delayed");
+      await first.openProject("machine-a", "project-machine-a");
+      first.dispose();
+      const machine = { deviceId: "dev-cloud", machineKey: "cloud-1" };
+      noteCloudLaneMachines([{ instanceId: "box-1", machineKey: machine.machineKey } as CloudMachine]);
+      const environment = { envId: "machine-a", hostDeviceId: machine.deviceId, disconnected: false };
+      fixture.environments.push(environment);
+      fixture.sessions[0]!.state = "idle" as "live";
+      fixture.disconnect("machine-a");
+      const status = Promise.withResolvers<unknown[]>();
+      const listComputers = vi.fn(() => status.promise);
+      let clear!: () => void;
+      const adapter = fixture.createAdapter("delayed", {
+        ...accountClient, getSnapshot: () => ({ machines: [machine] }), cloudApi: () => ({ listComputers }),
+        onSessionCleared: (listener: () => void) => { clear = listener; return () => {}; },
+      } as unknown as BrowserAccountClient);
+      vi.mocked(fixture.manager.openProject).mockClear();
+      const switching = action === "close during tab switch";
+      const open = switching ? adapter.openProject("machine-a", "project-machine-a") : adapter.restore();
+      const current = adapter.captureNavigation();
+      expect(current()).toBe(true);
+      expect(listComputers).toHaveBeenCalledOnce();
+      if (action === "Home") adapter.activateHub();
+      else if (action === "Cancel") adapter.ade.remoteRuntime.cancelOpen!();
+      else if (action === "account clear") clear();
+      else if (action === "Disconnect") await adapter.ade.remoteRuntime.disconnect("machine-a");
+      else await adapter.ade.app.setWindowProjectBindings!([]);
+      expect(current()).toBe(false);
+      status.resolve([{ id: "box-1", status: "running", metadata: { ade_machine_key: machine.machineKey } }]);
+      if (switching) await expect(open).rejects.toMatchObject({ adeExpected: "user" });
+      else await expect(open).resolves.toBeNull();
+      fixture.reconnect("machine-a");
+      expect(fixture.manager.openProject).not.toHaveBeenCalled();
+      expect(adapter.getDisplayedTargetId()).toBeNull();
+      expect(adapter.getActiveBinding()).toBeNull();
+      expect(adapter.takeRestoreFailure()).toBeNull();
+      adapter.dispose();
+      const next = fixture.createAdapter("delayed");
+      expect(await next.restore()).toBeNull();
+      expect(fixture.manager.openProject).not.toHaveBeenCalled();
+      next.dispose();
+    },
+  );
 
   it("rebinds the active surface when its host changes project", async () => {
     const fixture = managerFixture();
-    const federated = createFederatedWebAdapter({
-      manager: fixture.manager,
-      accountClient,
-      accountKey: "host-boundary",
-      fallbackClient: fixture.fallbackClient,
-    });
+    const federated = fixture.createAdapter("host-boundary");
     await federated.openProject("machine-a", "project-machine-a");
     const session = fixture.sessions[0];
     session.projects.push({
@@ -556,12 +621,7 @@ describe("createFederatedWebAdapter", () => {
   it("uses a stable remote identity when a project has no root path", async () => {
     const fixture = managerFixture();
     fixture.sessions[0].projects[0].rootPath = null;
-    const federated = createFederatedWebAdapter({
-      manager: fixture.manager,
-      accountClient,
-      accountKey: "rootless-project",
-      fallbackClient: fixture.fallbackClient,
-    });
+    const federated = fixture.createAdapter("rootless-project");
 
     const opened = await federated.openProject("machine-a", "project-machine-a");
 
@@ -578,12 +638,7 @@ describe("createFederatedWebAdapter", () => {
 
   it("disposes project adapters after their persisted binding closes", async () => {
     const fixture = managerFixture();
-    const federated = createFederatedWebAdapter({
-      manager: fixture.manager,
-      accountClient,
-      accountKey: "closed-binding-disposal",
-      fallbackClient: fixture.fallbackClient,
-    });
+    const federated = fixture.createAdapter("closed-binding-disposal");
     await federated.openProject("machine-a", "project-machine-a");
     const bindingB = await federated.openProject("machine-b", "project-machine-b");
 
@@ -600,12 +655,7 @@ describe("createFederatedWebAdapter", () => {
 
   it("forgets machine bindings and persists the Hub as the active surface", async () => {
     const fixture = managerFixture();
-    const federated = createFederatedWebAdapter({
-      manager: fixture.manager,
-      accountClient,
-      accountKey: "forgotten-machine",
-      fallbackClient: fixture.fallbackClient,
-    });
+    const federated = fixture.createAdapter("forgotten-machine");
     await federated.openProject("machine-a", "project-machine-a");
     federated.setSelectedHubTargetId("machine-a");
     const bindingListener = vi.fn();
@@ -631,42 +681,48 @@ describe("createFederatedWebAdapter", () => {
     });
 
     federated.dispose();
-    const restored = createFederatedWebAdapter({
-      manager: fixture.manager,
-      accountClient,
-      accountKey: "forgotten-machine",
-      fallbackClient: fixture.fallbackClient,
-    });
+    const restored = fixture.createAdapter("forgotten-machine");
     await expect(restored.restore()).resolves.toBeNull();
     expect(restored.getOpenBindings()).toEqual([]);
   });
 
   it("routes authentication invalidation through federated binding cleanup", async () => {
     const fixture = managerFixture();
-    const federated = createFederatedWebAdapter({
-      manager: fixture.manager,
-      accountClient,
-      accountKey: "auth-invalidated-machine",
-      fallbackClient: fixture.fallbackClient,
-    });
+    const federated = fixture.createAdapter("auth-invalidated-machine");
     await federated.openProject("machine-a", "project-machine-a");
 
     await fixture.emitInvalidation("machine-a");
 
-    expect(fixture.manager.forgetEnvironment).toHaveBeenCalledWith("machine-a");
+    expect(fixture.manager.forgetInvalidatedEnvironment).toHaveBeenCalledWith({
+      targetId: "machine-a", reason: "auth_failed",
+      pairing: { hostDeviceId: "host", pairedDeviceId: "browser", accountOwnerUserId: null },
+    });
+    expect(fixture.manager.forgetEnvironment).not.toHaveBeenCalled();
     expect(federated.getOpenBindings()).toEqual([]);
     expect(federated.getActiveBinding()).toBeNull();
     expect(fixture.targetA.adapter.dispose).toHaveBeenCalledOnce();
   });
 
+  it.each(["stale", "replaced"])("preserves the active tab when automatic cleanup is %s", async (state) => {
+    const fixture = managerFixture();
+    const federated = fixture.createAdapter("retained-binding");
+    const binding = await federated.openProject("machine-a", "project-machine-a");
+    vi.mocked(fixture.manager.forgetInvalidatedEnvironment).mockImplementationOnce(async () => {
+      if (state === "stale") return false;
+      fixture.environments.push({ envId: "machine-a" });
+      return true;
+    });
+    await fixture.emitInvalidation("machine-a");
+    expect(fixture.manager.forgetEnvironment).not.toHaveBeenCalled();
+    expect(federated.getOpenBindings()).toEqual([binding]);
+    expect(federated.getActiveBinding()).toEqual(binding);
+    expect(fixture.targetA.adapter.dispose).not.toHaveBeenCalled();
+    federated.dispose();
+  });
+
   it("leaves the other tab's machine binding untouched when a tab is activated", async () => {
     const fixture = managerFixture();
-    const federated = createFederatedWebAdapter({
-      manager: fixture.manager,
-      accountClient,
-      accountKey: "cross-tab-binding",
-      fallbackClient: fixture.fallbackClient,
-    });
+    const federated = fixture.createAdapter("cross-tab-binding");
     const bindingA = await federated.openProject("machine-a", "project-machine-a");
     const bindingB = await federated.openProject("machine-b", "project-machine-b");
     fixture.emitSnapshot();
@@ -697,12 +753,7 @@ describe("createFederatedWebAdapter", () => {
       rootPath: "/repos/machine-a",
     });
     fixture.sessions.reverse();
-    const federated = createFederatedWebAdapter({
-      manager: fixture.manager,
-      accountClient,
-      accountKey: "path-machine-pinning",
-      fallbackClient: fixture.fallbackClient,
-    });
+    const federated = fixture.createAdapter("path-machine-pinning");
     const bindingA = await federated.openProject("machine-a", "project-machine-a");
     await federated.openProject("machine-b", "project-machine-b");
 
@@ -710,19 +761,14 @@ describe("createFederatedWebAdapter", () => {
 
     expect(fixture.manager.openProject).toHaveBeenLastCalledWith(
       "machine-a",
-      "project-machine-a",
+      "project-machine-a", expect.anything(),
     );
     expect(federated.getActiveBinding()).toEqual(bindingA);
   });
 
   it("ignores a host project report that lands while another tab is activating", async () => {
     const fixture = managerFixture();
-    const federated = createFederatedWebAdapter({
-      manager: fixture.manager,
-      accountClient,
-      accountKey: "activation-race",
-      fallbackClient: fixture.fallbackClient,
-    });
+    const federated = fixture.createAdapter("activation-race");
     await federated.openProject("machine-a", "project-machine-a");
     // Machine A's host moves on to another project just as the user activates
     // the tab living on machine B.
@@ -759,12 +805,7 @@ describe("createFederatedWebAdapter", () => {
     (fixture.fallback.adapter.ade.project as Record<string, unknown>).openRepo = fallbackOpenRepo;
     (fixture.targetA.adapter.ade.project as Record<string, unknown>).openRepo = openRepoA;
     (fixture.targetB.adapter.ade.project as Record<string, unknown>).openRepo = openRepoB;
-    const federated = createFederatedWebAdapter({
-      manager: fixture.manager,
-      accountClient,
-      accountKey: "namespace-routing",
-      fallbackClient: fixture.fallbackClient,
-    });
+    const federated = fixture.createAdapter("namespace-routing");
 
     await federated.openProject("machine-a", "project-machine-a");
     await federated.openProject("machine-b", "project-machine-b");
@@ -781,12 +822,7 @@ describe("createFederatedWebAdapter", () => {
 
   it("sends no command to the machine being left when another tab is activated", async () => {
     const fixture = managerFixture();
-    const federated = createFederatedWebAdapter({
-      manager: fixture.manager,
-      accountClient,
-      accountKey: "no-departing-command",
-      fallbackClient: fixture.fallbackClient,
-    });
+    const federated = fixture.createAdapter("no-departing-command");
     const bindingA = await federated.openProject("machine-a", "project-machine-a");
     (fixture.manager.openProject as unknown as { mockClear: () => void }).mockClear();
 
@@ -796,7 +832,7 @@ describe("createFederatedWebAdapter", () => {
     expect(fixture.manager.openProject).toHaveBeenCalledOnce();
     expect(fixture.manager.openProject).toHaveBeenCalledWith(
       "machine-b",
-      "project-machine-b",
+      "project-machine-b", expect.anything(),
     );
     expect(fixture.sessions[0].activeProjectId).toBe("project-machine-a");
     expect(
@@ -806,12 +842,7 @@ describe("createFederatedWebAdapter", () => {
 
   it("moves an unpinned subscription to the newly displayed adapter on a tab switch", async () => {
     const fixture = managerFixture();
-    const federated = createFederatedWebAdapter({
-      manager: fixture.manager,
-      accountClient,
-      accountKey: "durable-subscriptions",
-      fallbackClient: fixture.fallbackClient,
-    });
+    const federated = fixture.createAdapter("durable-subscriptions");
     await federated.openProject("machine-a", "project-machine-a");
     const events: string[] = [];
     const unsubscribe = (federated.ade as unknown as {
@@ -837,12 +868,7 @@ describe("createFederatedWebAdapter", () => {
 
   it("re-attaches the displayed project to its own machine after that machine reconnects", async () => {
     const fixture = managerFixture();
-    const federated = createFederatedWebAdapter({
-      manager: fixture.manager,
-      accountClient,
-      accountKey: "reconnect-restore",
-      fallbackClient: fixture.fallbackClient,
-    });
+    const federated = fixture.createAdapter("reconnect-restore");
     await federated.openProject("machine-a", "project-machine-a");
     const events: string[] = [];
     (federated.ade as unknown as {
@@ -1043,6 +1069,7 @@ describe("createFederatedWebAdapter", () => {
       };
       const cloudAccount = {
         getSnapshot: () => ({ machines: [machine] }),
+        readAccountProjects: async () => ({ state: "ready", projects: [] }),
         loadMachines: async () => ({ machines: [machine] }),
         onMachinesChanged: () => () => {},
         cloudApi: () => cloudApi,
@@ -1323,11 +1350,15 @@ describe("createFederatedWebAdapter", () => {
     const fixture = managerFixture();
     Object.assign(fixture.manager.getClient("machine-a")!, {
       getStatus: () => ({ state: "connected", readiness: "ready", hostName: "Old MacBook" }),
-      getCommandDescriptors: () => [{ action: "chat.send" }],
+      // It keeps the Linear key for itself: listed, but not for a browser.
+      getCommandDescriptors: () => [{ action: "chat.send", policy: { viewerAllowed: true } }, { action: "cto.setLinearToken", policy: { viewerAllowed: false } }],
     });
     Object.assign(fixture.manager.getClient("machine-b")!, {
       getStatus: () => ({ state: "connected", readiness: "ready", hostName: "New Mac Studio" }),
-      getCommandDescriptors: () => [{ action: "chat.send" }, { action: "ai.pinnedToolDownload" }],
+      getCommandDescriptors: () => [
+        { action: "chat.send", policy: { viewerAllowed: true } },
+        ...["ai.pinnedToolDownload", "cto.setLinearToken"].map((action) => ({ action, policy: { viewerAllowed: false, controllerAllowed: true } })),
+      ],
     });
     const federated = createFederatedWebAdapter({
       manager: fixture.manager,
@@ -1360,18 +1391,55 @@ describe("createFederatedWebAdapter", () => {
       runtimeName: "Sleeping Box",
     };
 
-    expect(capabilities!.checkAction("ai.pinnedToolDownload", oldPin)).toEqual({
-      supported: false,
-      machineName: "Old MacBook",
-    });
-    expect(capabilities!.checkAction("ai.pinnedToolDownload", newPin)).toEqual({
-      supported: true,
-      machineName: "New Mac Studio",
-    });
+    for (const action of ["ai.pinnedToolDownload", "cto.setLinearToken"]) {
+      expect(capabilities!.checkAction(action, oldPin)).toEqual({ supported: false, machineName: "Old MacBook" });
+      expect(capabilities!.checkAction(action, newPin)).toEqual({ supported: true, machineName: "New Mac Studio" });
+    }
     expect(capabilities!.checkAction("ai.pinnedToolDownload", offlinePin)).toEqual({
       supported: null,
       machineName: "Sleeping Box",
     });
+    federated.dispose();
+  });
+
+  it("invokes onResync when a pinned agentChat.onEvent subscription re-attaches to a new ready client after reconnect", async () => {
+    const fixture = managerFixture();
+    const federated = createFederatedWebAdapter({
+      manager: fixture.manager,
+      accountClient,
+      accountKey: "pinned-resync",
+      fallbackClient: fixture.fallbackClient,
+    });
+    const bindingA = await federated.openProject("machine-a", "project-machine-a");
+
+    const onResync = vi.fn();
+    const off = (federated.ade.agentChat.onEvent as unknown as (
+      listener: () => void,
+      binding: typeof bindingA,
+      options: { onResync: () => void },
+    ) => () => void)(() => {}, bindingA, { onResync });
+    expect(onResync).toHaveBeenCalledTimes(0);
+
+    // Machine disconnects (client drops) then reconnects with a brand-new already-ready client.
+    fixture.disconnect("machine-a");
+    const readyReplacement = fixture.reconnect("machine-a", {
+      getStatus: () => ({
+        state: "connected",
+        readiness: "ready",
+        selectedEnvId: "machine-a",
+        activeProjectId: "project-machine-a",
+        endpoint: "wss://relay.example",
+        envId: "machine-a",
+        hostDeviceId: "dev-a",
+        hostName: "Machine A",
+        connectedAt: null,
+        lastSeenAt: null,
+        error: null,
+      }),
+    });
+    expect(readyReplacement.onAgentChatEvent).toHaveBeenCalledOnce();
+    expect(onResync).toHaveBeenCalledTimes(1);
+    off();
     federated.dispose();
   });
 });

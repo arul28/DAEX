@@ -35,12 +35,12 @@ Unqualified files are in `apps/desktop/src/renderer/components/chat/`.
 | `components/shared/ModelPicker/`, `components/shared/PermissionModePicker.tsx`, `components/shared/BlockedAction.tsx` | Model picker, permission pill, blocked-action reasons. |
 | `shared/composerMessageActions.ts`, `components/shared/ModelPicker/MessageActionChips.tsx`, `apps/desktop/scripts/generate-ios-message-actions.mjs` | Message actions under the effort levels (Swarm, Workflow, Review, Goal…) and the iPhone's generated copy. |
 | `AskQuestionComposer.tsx`, `QuestionReceipts.tsx`, `PendingInputStack.tsx`, `ApprovalText.tsx`, `shared/approvalText.ts`, `shared/pendingInputAnswers.ts`, `pendingInput.ts` | Pending input and visible hidden-Unicode rendering on approval cards. `pendingInput.ts` is the **only** pending-input derivation. |
-| `ChatSubagentsPanel.tsx`, `ChatActionsDrawerPanel.tsx`, `ChatSourcesPanel.tsx`, `ChatTaskListCard.tsx`, `shared/chatScheduledWork.ts` | Chat Info, actions drawer, sources, task list, schedules. |
+| `ChatSubagentsPanel.tsx`, `ChatActionsDrawerPanel.tsx`, `chatActionsCloudState.ts`, `ChatSourcesPanel.tsx`, `ChatTaskListCard.tsx`, `shared/chatScheduledWork.ts` | Chat Info, actions drawer (including last-known saved state, paused-on-sleep display, per-child cross-machine liveness, and wake-on-action coordination), sources, task list, schedules. |
 | `ChatFileChangesPanel.tsx`, `RewindFilesConfirmDialog.tsx`, `rewindFilesPreview.ts` | File changes and rewind. |
 | `ChatTerminalDrawer.tsx`, `ChatCodeBlockRun.tsx`, `ChatGitToolbar.tsx`, `ChatPrPane.tsx`, `ChatPrInlineCreator.tsx` | Terminal drawer, run-code-block, git strip, PR tool. |
 | `ChatComputerUsePanel.tsx`, `ChatAppControlPanel.tsx`, `ChatIosSimulatorPanel.tsx`, `ChatBuiltInBrowserPanel.tsx` | Proof drawer and Work tool panels; every call uses the chat's `runtimePin`. |
 | `chatSessionRetention.ts`, `chatCompanionUiState.ts`, `chatPromptHistory.ts`, `ChatUserMinimap.tsx` | Retained subscriptions, per-chat pane state, prompt history, minimap. |
-| `chatMarkdownBlock.tsx`, `chatMarkdown.tsx`, `MarkdownTable.tsx`, `tableClipboard.ts`, `tablePng.ts`, `threadEntities.tsx`, `AssistantTextBody.tsx`, `textReveal.ts`, `useRevealedText.ts`, `chatWorkspacePaths.tsx`, `ChatRenderBoundary.tsx` | Markdown rendering (including settled `markdown`/`md` fence Code/Preview toggle, depth-1 cap), hover/focus table copy (GFM Markdown, aligned text, PNG), thread entities, paced reveal, workspace paths, render-error containment. |
+| `chatMarkdownBlock.tsx`, `chatMarkdown.tsx`, `chatImageDimensions.ts`, `ChatInlineMedia.tsx`, `MarkdownTable.tsx`, `tableClipboard.ts`, `tablePng.ts`, `threadEntities.tsx`, `AssistantTextBody.tsx`, `textReveal.ts`, `useRevealedText.ts`, `chatWorkspacePaths.tsx`, `ChatRenderBoundary.tsx` | Markdown rendering (including settled `markdown`/`md` fence Code/Preview toggle, depth-1 cap), inline media and remembered image aspect-ratio reservation, hover/focus table copy (GFM Markdown, aligned text, PNG), thread entities, paced reveal, workspace paths, render-error containment. |
 | `CodexVoice.tsx`, `voiceCallConnection.ts`, `VoiceCallBar.tsx`, `geminiVoiceTransport.ts`, `VoiceSessionCard.tsx`, `main/services/voice/daexVoiceMainService.ts`, `main/services/chat/codexVoice*.ts`, `main/services/chat/geminiVoice*.ts`, `main/services/chat/voiceLiveTrace.ts`, `shared/codexVoice.ts`, `shared/daexVoiceProtocol.ts` | Live voice conversations (DAEX Voice via Gemini Live 1 and Codex Voice). |
 | `VoiceDictationButton.tsx`, `renderer/services/globalVoiceRecorder.ts`, `main/services/transcription/*` | Dictation (local Parakeet model). |
 | `chatSurfaceTheme.ts` | `chatAccentForRenderedChat`. |
@@ -156,9 +156,14 @@ Wordmark, composer, a **launch shelf** (`DraftMachinePicker`, a compact
 - **Loading hold:** a machine with no lane read yet shows `Loading lanes for
   <machine>…` and blocks send until the read lands, fails, or 12 s pass
   (`LANE_CATALOG_HOLD_MS`).
-- A machine switch inside one draft copies local images and keeps image URLs;
-  other files and machine-bound context are removed with a notice. A pending or
-  failed transfer blocks send.
+- On a machine switch, the draft keeps URLs, project-relative references and
+  device-held files. It copies images and other files it can stage again.
+  Returning to a project in the same draft reuses a staged copy when its
+  machine, project and immutable source still match. Editing an attachment
+  or restoring a draft starts a fresh copy history.
+- Only attachments still moving after 500 ms show a spinner in the tray.
+  A pending or failed transfer blocks Send. A notice identifies files and
+  machine-specific selections left behind.
 - **Configure a new lane** opens the New lane dialog in `configure-for-chat`
   mode (`CreateLaneDialogHost`): nothing is created; its recipe rides the
   launch as `ChatLaunchLaneConfig`, including `branchVars` (values for the
@@ -187,11 +192,22 @@ Wordmark, composer, a **launch shelf** (`DraftMachinePicker`, a compact
 ### Retained chat subscriptions
 
 `chatSessionRetention.ts` keeps a hidden chat's `agentChat.onEvent`
-subscription for 5 min (`CHAT_SESSION_RETENTION_TTL_MS`, at most 2), so a
+subscription for 5 min (`CHAT_SESSION_RETENTION_TTL_MS`, at most 4), so a
 returning tab is current. It lives in the renderer on purpose: preload's remote
 event pump polls only while a renderer callback exists. The visible pane owns
 the only subscription and hands it over on hide (`retainChatSession`) and back
-on return (`adoptRetainedSession`). Events batch every 16 ms.
+on return (`adoptRetainedSession`). Events batch every 250 ms.
+
+A remote chat opened again within 5 s on the same connection reuses the summary
+and thread comments of its last `chat.openBundle` (`remoteChatOpenBundle.ts`).
+A reconnect, a write, a change to the chat or a newer bundle drops them, and so
+does a hidden chat's subscription that ends (the cap or the 5 minutes), fails to
+start or starts late: a chat nothing followed is read again. A pane that shows a
+chat reuses them only if such a subscription followed that copy without a break,
+so what a hidden preload read is asked for again. A change to the comments alone keeps the
+summary. It carries the computer's whole list, so that list, even an empty one,
+replaces the kept one and any read already out. A missing summary is never
+reused, so its retry asks the computer.
 
 ### New-lane launches
 
@@ -236,7 +252,7 @@ until it says something else, or until what it said ended and happens again
 
 | Chip | X |
 |---|---|
-| Settled, Snoozed; Reconnects on send; New integration added / Integration changed; an effort or fast-mode change that waits (`PendingSettingsChips.tsx`); Setup failed | Hidden for this chat |
+| Settled, Snoozed; Reconnects on send; New integration added / Integration changed / Integration removed; an effort or fast-mode change that waits (`PendingSettingsChips.tsx`); Setup failed | Hidden for this chat |
 | Lines changed (`+12 -3`) | Hidden for this chat for good: the count moves with every edit |
 | `<server> needs sign-in` | Hidden for that server in every chat, until it is signed in and needs a sign-in again |
 | Plugin didn't load | Hidden in every chat on that computer, per plugin and reason |
@@ -336,10 +352,25 @@ The iPhone draws the waiting effort / fast-mode change with the same X
   this device under `ade-held:<id>/<name>` (`heldChatAttachments.ts`, ≤ 64 MB in
   memory). The send copies them first (`prepareDeviceHeldForSend`); a failed
   copy sends nothing and restores text and files. A send with files always goes
-  direct, never through the account queue. On desktop, held files persist in
-  IndexedDB so a reload keeps them; an account change clears them
-  (`registerAccountOwnedCache`). The hosted web client keeps them in memory
-  only.
+  direct, never through the account queue. Held files also go to IndexedDB, so
+  a reload keeps them; an account change clears them
+  (`registerAccountOwnedCache`). On DAEX Web each stored file names its
+  account, and only that account reads it back. A check that can't wait calls
+  `hydrateHeldAttachments` first.
+- **A draft's pictures outlive the page and the link (DAEX Web).** A browser
+  discards idle tabs, and a deploy reloads them. Home keeps its unsent draft in
+  the tab's session storage on `pagehide` (`homeLayout.ts`, 7 days, this
+  account only), with its project and computer: a destination that is gone is
+  picked again, never replaced. A sent prompt no chat took in 60 s goes back to
+  Home the same way (`homePromptHandoff.ts`). A picture this window attached is drawn from the window's own
+  bytes before the machine is asked (`attachmentImage.ts`), and a preview that
+  failed on the link reads again (`useImagePreviewRetry.ts`). A machine binding
+  that goes away for a moment is a dropped link, not a move: the upload stays,
+  or fails with Retry. An upload still running at a reload is lost.
+- **The toolbar stays on screen.** The prompt box grows to 200 px, or to
+  `--composer-editor-cap` when that is lower, then its text scrolls. A new chat
+  sets the cap from the room its other rows leave (`DraftComposerFit.tsx`; the
+  logo goes first), Home sets it in `ProjectWelcomePage.css`.
 - **A send stays with its chat.** One pane shows many chats, and a send that
   wakes a cloud computer can take minutes. `submit` reads the chat's machine,
   model picks and ad target at Enter and uses them to the end; never read an
@@ -376,13 +407,18 @@ The iPhone draws the waiting effort / fast-mode change with the same X
 
 ### Attachment handling
 
-- If an upload loses its connection, the desktop and web composer wait one
-  second and retry that file once. The draft stays unsent. Removing the image,
-  changing chats or switching the destination cancels the pending retry.
-  A second failure leaves the usual manual retry. The composer never repeats a
-  clipboard read, a conversion or a send. If a chunk is interrupted, a browser
-  upload starts over. If only the final reply is missing, the browser asks for
-  the same result without uploading the file again.
+- If an upload loses its connection, the composer retries that file once. The
+  desktop waits one second. DAEX Web waits at least one second, then up to 15
+  seconds for its own link to be back. The draft stays unsent. Removing the
+  image, changing chats, switching the destination or, on the web,
+  disconnecting cancels the pending retry. A second failure leaves the usual
+  manual retry, which is a new upload. The composer never repeats a clipboard
+  read, a conversion or a send.
+- The web project uploader retries a small image with the same command ID so
+  the host can return its existing copy. An interrupted chunk restarts the
+  upload. A lost final reply only requires another finish request. A host
+  restart clears these records. Cancelling leaves any stored file in place.
+  See [Chunked staging](../sync-and-multi-device/README.md#chunked-staging-for-file-shaped-attachments).
 - Tray (`ChatAttachmentTray`) for composer and sent messages; preview modal uses
   the Files viewers on the chat's machine.
 - Prompt grammar (`shared/attachmentLabels.ts`): the k-th image is `[Image #k]`,
@@ -396,8 +432,11 @@ The iPhone draws the waiting effort / fast-mode change with the same X
 - **Remote hosts** with `features.attachmentUploadV1` take a streamed upload
   (single-use ticket from `chat.createAttachmentUpload`, POST to
   `/ade-attachments/upload`); others use `chat.saveTempAttachment` (10 MB).
-  iOS documents and videos use the chunked `chat.beginTempFileAttachment`
-  contract (50 MB).
+  iOS documents and videos and DAEX Web project uploads use the chunked
+  `chat.beginTempFileAttachment` contract (50 MiB) on compatible hosts.
+  The web project uploader can send images up to 512 KiB in one
+  `chat.savePrivateTempAttachment` request when the host lists the action
+  and the image bytes match the filename extension.
 - Writes to `<projectRoot>/.ade/attachments` follow
   `shared/chatAttachmentStagingFs.ts` (UUID name, checked extension,
   containment).
@@ -748,16 +787,23 @@ it.
   Australia they are not listed.
   - **Consent.** The first pick opens `AdeFreeModelsConsentDialog.tsx`
     (an ad after each reply, powered partly by Gravity, best for work that
-    isn't private). The answer is per account (`PUT /cloud/free-models/consent`).
+    isn't private): **Agree** or **Disable ads**. The answer is per account
+    (`PUT /cloud/free-models/consent`). In the US outside California nobody is
+    asked. After a no, a send stops with **Turn ads on** or another model
+    ([DAEX Cloud](../ade-cloud/README.md#daex-free-models-starting-on)).
   - **Ads.** `SponsoredReplySlot` with `freeModelChat` shows an ad per
     finished reply once the answer is `granted`, with no DAEX Cloud computer
     (`instanceId: null`). Never in a subagent view.
   - **Watched only.** `useFreeModelViewer` reports the open chat
     (`POST /cloud/free-models/seen`) at once and every 4 minutes while
     visible; a send reports first when the last report is over 8 minutes old.
-  - **Locked (GitHub rule).** While `freeModels.locked` is set (no GitHub,
-    too new, already used, or checking; a card saved with no charge or a
-    paid plan unlocks them), the rows stay listed with a lock. A pick opens
+  - **Locked (GitHub rule).** While `free_github_gate` is `open`, Free accounts
+    with no GitHub or a GitHub account under 30 days old are not locked (they
+    run with the smaller daily limit on DAEX's own key, lifted by connecting an
+    older GitHub account or adding a card with no charge). When
+    `freeModels.locked` is set (a real hold: `used`, `checking`, or `no_github`
+    / `too_new` while the safety switch is closed; a card saved with no charge
+    or a paid plan unlocks them), the rows stay listed with a lock. A pick opens
     `AdeFreeModelsUnlockDialog.tsx` (the shared `CloudFreeGithubHold`):
     **Add a card (no charge)**, **Connect GitHub** when none is connected,
     **Not now**; `checking` offers only **Check again**. It waits for the
@@ -768,9 +814,9 @@ it.
     (`free_models_locked`, `free_models_no_cards`, `adeFreeModelsRefusal.ts`)
     reads plainly in the transcript, and a reply refused for no ads still
     asks for its ad so the chat can run again (`lastFinishedTurn`).
-    `free_models_no_ads` (Terra and Sol on a connection that gets no ads) has
+    `free_models_no_ads` (own-key Free Models on a connection that gets no ads) has
     a **Switch model** button on its row, and `free_models_connect_github`
-    (the smaller day without GitHub) **Connect GitHub** and **Switch model**
+    (the smaller daily limit on an unverified Free account) **Connect GitHub** and **Switch model**
     (`failureActions` in `AgentChatMessageList.tsx`). The
     brain keeps the server's refusal (`adeFreeModelsRefusalOfError` in
     `classifyOpenCodeError`): its sentence is the error event's message and
@@ -780,10 +826,10 @@ it.
   - **Turning them off.** Settings > DAEX Cloud has a **DAEX Free Models**
     switch beside the add-ons (`CloudPlans.tsx`; iOS `CloudFreeModelsCard` on
     the cloud dashboard). Off saves the consent's no on the account, which
-    stops them on every device and deletes the viewer records; on (desktop and
-    web) opens the consent sheet. The phone turns them on from the picker only.
-    With the answer `declined`, the desktop and web picker lists no DAEX
-    Free Models rows; a chat already on one gets the server's sentence.
+    stops them on every device and deletes the viewer records; on opens the
+    consent sheet. With the answer `declined`, no picker lists the DAEX Free
+    Models rows; a send in a chat already on one stops with **Turn ads on** or
+    another model.
   - **Account level.** Consent, the viewer report and ad requests take no
     pin; only the chat's launch and turns go to its machine.
 - **DAEX Cloud drafts.** A new chat on DAEX Cloud lists
@@ -798,7 +844,7 @@ it.
   check never asks for a key for a free model. With nothing on the account
   to run a chat there, a fresh draft starts on a free model chosen from the
   account, not a machine; a DAEX Free Model with no yes yet, while they run
-  for the person, asks for it with the consent sheet at Send, and a no sends the same message on Zen
+  for the person, asks for it with the consent sheet at Send, and a no keeps the message in the box with **Turn ads on** or another model
   ([DAEX Cloud › A new chat with nothing signed in](../ade-cloud/README.md#a-new-chat-with-nothing-signed-in)).
 - **A held free plan on DAEX Cloud.** When `freePlan.github` holds a free
   account (why its hours are 0), the label above the box and a resting lane
@@ -1077,14 +1123,24 @@ Schedule in one scroller.
   `filedSubagentsOf` (`chatSubagentRoster.ts`) adds chats filed under this one;
   a waiting child reads **needs you**.
 - Schedule rows from `deriveScheduledWorkSnapshots()`; pause/play calls
-  `agentChat.setScheduledWorkPaused`. A parent turn ending never marks a
-  background row stopped.
+  `agentChat.setScheduledWorkPaused`. The chat's event waits
+  (`useChatEventWaits`, `ChatEventWaitRow.tsx`) are rows of the same section,
+  which shows for waits alone too; a pause holds their
+  wakes too, so Resume shows while paused. A failed wait
+  stays for a day (on an older host, a day past its deadline). A parent turn
+  ending never marks a background row stopped.
 - Caps: Subagents 12 active, Background 8, Schedule 10, with **Show all** and a
   `Completed (N)` fold.
 - Claude Workflow runs show a **Workflow activity** card; Codex parallel agents
   map their statuses into completed/failed/stopped.
 - The actions badge shows proof count, else running subagents, else task
-  progress; the drawer opens once per chat when content first appears.
+  progress. The drawer opens by itself once per chat, and only for a first
+  action that started while the chat was on screen in a visible window
+  (`chatActionsAutoOpen.ts`): past work read from history never opens it. It
+  waits until the chat's history is read, then takes the first event held of an
+  action as its start (a schedule: its start in the chat's own list). For a chat on another
+  computer the times are compared on that computer's clock (`hostClock.ts`).
+  Closing the drawer by hand also spends the one auto-open.
 
 ## Chat Actions and Sources
 
@@ -1245,7 +1301,9 @@ computer then reads the account again for up to 10 s before it answers. Local
 asc login only when the chat runs on the computer in front of the person. Keys are verified
 with the provider first (`integrationConnectAdapters.ts`) and saved in
 `beforeAccept` (`requestIntegrationConnect`). User-only. `daex integrations
-status` lists connections, never credentials.
+status` lists connections, never credentials. The iPhone shows the reason and the
+key form for every provider, and for Linear also **Sign in with Linear**
+(`WorkLinearConnectCard`) when the chat's computer can take a phone sign-in.
 
 ### Approval vs question
 
@@ -1265,7 +1323,14 @@ chat, with the parent's pin. DAEX child chats keep their own cards.
   Droid and ACP carry no matchable id, so their cards stay unnamed.
 - `PendingInputStack` lists several open cards; Chat Info marks the subagent
   **needs you**.
-- **Accept all covers the chat.** For Codex and OpenCode DAEX remembers exact
+- In iPhone Work, **Accept all** approves each eligible pending request once.
+  It appears on the first request when that request and at least one other
+  offer a plain one-time Allow. Links, person-only requests, mirrored child
+  cards and requests with only special or lasting choices stay separate.
+  New arrivals stay out of the batch. DAEX skips changed, answered or expired
+  requests and stops on an answer error.
+- **Lasting permission is a separate choice on an individual card.**
+  For Codex and OpenCode DAEX remembers exact
   grants per chat (`sessionApprovalGrants.ts`) and answers matches itself.
   Claude, Cursor and Pi remember a shell call by its exact command and any
   other tool by name (`toolSessionApprovalKey`); their button says so ("Allow

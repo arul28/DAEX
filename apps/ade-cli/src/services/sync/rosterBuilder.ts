@@ -2,6 +2,7 @@ import fs from "node:fs";
 import { promises as fsp } from "node:fs";
 import path from "node:path";
 import type { DatabaseSync as DatabaseSyncType } from "node:sqlite";
+import { runWithConcurrency } from "../../../../desktop/src/shared/concurrency";
 import { resolveAdeLayout } from "../../../../desktop/src/shared/adeLayout";
 import { publicAccountProjectFields } from "../projects/publicProjectRecord";
 import { normalizeGitRemoteIdentity } from "../../../../desktop/src/shared/crossMachineHandoff";
@@ -11,6 +12,7 @@ import { parseSessionWorkGroupJson } from "../../../../desktop/src/shared/workGr
 import { parseSessionLeadConfigJson } from "../../../../desktop/src/shared/lead";
 import { normalizeSessionActivityReport } from "../../../../desktop/src/shared/sessionActivity";
 import {
+  backgroundWorkFromSummary,
   isPersistedTurnFailureCurrent,
   isSessionSnoozed,
   lanePrWaitingReason,
@@ -26,6 +28,7 @@ import type { Logger } from "../../../../desktop/src/main/services/logging/logge
 import type { AgentChatSpawnKind } from "../../../../desktop/src/shared/types/chat";
 import type { SessionActivePrWatch } from "../../../../desktop/src/shared/prWatch";
 import type { SessionToolUse } from "../../../../desktop/src/shared/sessionToolUse";
+import { spawnTakeoverMark } from "../../../../desktop/src/shared/sessionSpawnNesting";
 import {
   isTrackedAgentCliToolType,
   type TerminalRuntimeState,
@@ -94,6 +97,8 @@ export type RosterLiveSession = {
   /** That side chat is answering now. */
   sideChatAnswering?: boolean;
   awaitingInput?: boolean;
+  openCodeRecovery?: SyncRosterChat["openCodeRecovery"];
+  inheritedUnattended?: true;
   provider?: string | null;
   model?: string | null;
   lastActivityAt?: string | null;
@@ -104,8 +109,12 @@ export type RosterLiveSession = {
    * so a chat whose subagents are still working is not reported as idle.
    */
   activeBackgroundTaskCount?: number | null;
+  backgroundWork?: SyncRosterChat["backgroundWork"];
+  backgroundWorkSince?: string | null;
   /** The chat's next scheduled wake, if one is parked. */
   nextWakeAt?: string | null;
+  /** Human-readable purpose of that next scheduled wake, if known. */
+  nextWakePurpose?: string | null;
   /** Live Jev coordinator verdict when waiting on own launched work. */
   awaitingOwnWorkAt?: string | null;
   /** The tools the chat uses now (`AgentChatSessionSummary.toolUse`) and its running turn's start. */
@@ -115,6 +124,7 @@ export type RosterLiveSession = {
   turnOpenWorkCount?: number | null;
   /** The chat's live PR watches: it reads running between wakes, like the Work row. */
   activePrWatch?: SessionActivePrWatch | null;
+  usageLimitResume?: SyncRosterChat["usageLimitResume"] | null;
   /**
    * Set on CTO/identity chats. Identity sessions are deliberately omitted from
    * the normal project roster, but this marker remains available as a
@@ -125,6 +135,7 @@ export type RosterLiveSession = {
   spawnKind?: AgentChatSpawnKind | null;
   orchestrationParentSessionId?: string | null;
   launchedBySessionId?: string | null;
+  reportingTakenOver?: boolean;
   /** Inline chatLogV2 freshness so the roster skips per-row `getChatLogState` calls. */
   chatLogState?: AgentChatLogState | null;
   /** True when the live service already resolved every sidecar field for this row. */
@@ -146,6 +157,7 @@ export type RosterAgentChatService = {
 };
 
 export type RosterPtyService = {
+  getSignInNeed?(sessionId: string): { since: string } | null;
   hasLivePty(sessionId: string): boolean;
   /**
    * The live turn of a tracked agent CLI. With an exact source (the CLI's own
@@ -404,23 +416,23 @@ function desktopVisibleRosterRows(rows: TerminalSessionRow[], visibleLaneIds: Se
     // roster entry whether it is live or ended — the hub must list every CLI
     // session, not just agent chats.
     return true;
-  });
+  }).map((row) => (
+    // A Lead is never settled or snoozed. Its own computer clears an older row
+    // at startup (`reopenSettledLeads`); one it has not opened yet still says so.
+    row.lead_json && (row.settled_at || row.snoozed_until) && parseSessionLeadConfigJson(row.lead_json)
+      ? { ...row, settled_at: null, snoozed_until: null, snoozed_at: null }
+      : row
+  ));
 }
 
 /** A project with nothing to show; a fresh object each call. */
 const emptyDiskProject = (): DiskProjectData => ({ lanes: [], chats: [], prWaitingReasonByLaneId: new Map() });
 
-/**
- * Last successful disk read per project database, keyed by the database and
- * WAL file identities plus SQLite's header change-counter/schema-cookie and
- * WAL salt/tail bytes. Every SQLite write changes one of them (WAL append,
- * WAL reset from offset 0, checkpoint, or a rollback-journal write to the main
- * file), so an unchanged signature means the rows are unchanged. The roster is
- * rebuilt every few seconds while agents work; without this every recent
- * project paid a fresh connection and a full schema parse (~450 tables) each
- * time, blocking the brain's event loop, even when nothing in it had moved.
- */
-const diskProjectCache = new Map<string, { signature: string; at: number; expiresAt: number; data: DiskProjectData }>();
+// Checkpointing a WAL can change rows without changing the database header
+// or size. Two checkpoints within a filesystem tick can even share a stamp.
+// Keep a recent read only for SQLITE_BUSY fallback until a settled scan succeeds.
+const DISK_DB_SETTLE_MS = 2_000;
+const diskProjectCache = new Map<string, { signature: string | null; at: number; expiresAt: number; data: DiskProjectData }>();
 /**
  * Upper bound on trusting a freshness signature alone (5 minutes), plus up to
  * 60 s of deterministic per-project jitter so N unbooted projects never expire
@@ -438,25 +450,24 @@ function diskProjectCacheTtlMs(dbPath: string): number {
   return DISK_PROJECT_CACHE_MAX_AGE_MS + ((hash >>> 0) % DISK_PROJECT_CACHE_JITTER_MS);
 }
 
-/**
- * Cheap async SQLite DB + WAL freshness signature without opening `DatabaseSync`:
- * combines `ino:size:mtimeMs` with SQLite's 4-byte file-change counter (offset
- * 24) & schema cookie (offset 40) from the DB header, plus WAL header (salt-1,
- * salt-2, checksum) & tail bytes so even a same-size WAL rewrite inside one
- * coarse mtime tick invalidates immediately. File handles close in `finally`
- * so Windows file delete/move is never blocked.
- */
-async function readSqliteFreshnessSignature(dbPath: string): Promise<{ dbInode: string; signature: string } | null> {
-  let dbStat: fs.Stats;
+// Sample before the read so a concurrent write cannot label older rows with
+// a newer signature. A null signature never becomes reusable just by aging.
+async function readSqliteFreshnessSignature(
+  dbPath: string,
+  scanStartedAt: number,
+): Promise<{ dbInode: string; signature: string | null } | null> {
+  let dbStat: fs.BigIntStats;
   try {
-    dbStat = await fsp.stat(dbPath);
+    dbStat = await fsp.stat(dbPath, { bigint: true });
   } catch {
     return null;
   }
   const dbInode = String(dbStat.ino);
-  const dbIdentity = `${dbStat.ino}:${dbStat.size}:${dbStat.mtimeMs}`;
+  const settledBefore = scanStartedAt - DISK_DB_SETTLE_MS;
+  if (!statHasInode(dbStat.ino) || Number(dbStat.mtimeMs) > settledBefore) return { dbInode, signature: null };
+  const dbIdentity = `${dbInode}:${dbStat.size}:${dbStat.mtimeNs}:${dbStat.ctimeNs}`;
   let dbHeaderSig = "0:0";
-  if (dbStat.size >= 44) {
+  if (dbStat.size >= 44n) {
     let fh: fsp.FileHandle | null = null;
     try {
       fh = await fsp.open(dbPath, "r");
@@ -475,35 +486,36 @@ async function readSqliteFreshnessSignature(dbPath: string): Promise<{ dbInode: 
   const walPath = `${dbPath}-wal`;
   let walSig = "-";
   try {
-    const walStat = await fsp.stat(walPath);
+    const walStat = await fsp.stat(walPath, { bigint: true });
     // A 0-byte WAL carries no frames and can be created by a read-only open of
     // a cleanly-checkpointed WAL database; treat it identically to absent WAL
     // so the very next scan hits the freshness cache.
-    if (walStat.size > 0) {
-      const walIdentity = `${walStat.ino}:${walStat.size}:${walStat.mtimeMs}`;
+    if (walStat.size > 0n) {
+      if (!statHasInode(walStat.ino) || Number(walStat.mtimeMs) > settledBefore || walStat.size < 32n) {
+        return { dbInode, signature: null };
+      }
+      const walIdentity = `${walStat.ino}:${walStat.size}:${walStat.mtimeNs}:${walStat.ctimeNs}`;
       let walBytesSig = "";
-      if (walStat.size >= 32) {
-        let walFh: fsp.FileHandle | null = null;
-        try {
-          walFh = await fsp.open(walPath, "r");
-          const walHeader = Buffer.allocUnsafe(32);
-          const { bytesRead } = await walFh.read(walHeader, 0, 32, 0);
-          if (bytesRead >= 32) {
-            // Bytes 16..31 contain salt-1, salt-2, and header checksum.
-            walBytesSig = walHeader.subarray(16, 32).toString("hex");
-          }
-          if (walStat.size > 32) {
-            const tail = Buffer.allocUnsafe(8);
-            const tailRead = await walFh.read(tail, 0, 8, walStat.size - 8);
-            if (tailRead.bytesRead > 0) {
-              walBytesSig += `:${tail.subarray(0, tailRead.bytesRead).toString("hex")}`;
-            }
-          }
-        } catch {
-          // Best-effort WAL header/tail read.
-        } finally {
-          await walFh?.close().catch(() => undefined);
+      let walFh: fsp.FileHandle | null = null;
+      try {
+        walFh = await fsp.open(walPath, "r");
+        const walHeader = Buffer.allocUnsafe(32);
+        const { bytesRead } = await walFh.read(walHeader, 0, 32, 0);
+        if (bytesRead >= 32) {
+          // Bytes 16..31 contain salt-1, salt-2, and header checksum.
+          walBytesSig = walHeader.subarray(16, 32).toString("hex");
         }
+        if (walStat.size > 32n) {
+          const tail = Buffer.allocUnsafe(8);
+          const tailRead = await walFh.read(tail, 0, 8, Number(walStat.size - 8n));
+          if (tailRead.bytesRead > 0) {
+            walBytesSig += `:${tail.subarray(0, tailRead.bytesRead).toString("hex")}`;
+          }
+        }
+      } catch {
+        // Best-effort WAL header/tail read.
+      } finally {
+        await walFh?.close().catch(() => undefined);
       }
       walSig = walBytesSig ? `${walIdentity}:${walBytesSig}` : walIdentity;
     }
@@ -531,12 +543,24 @@ type DiskProjectReadResult =
   | { kind: "busy" }
   | { kind: "error" };
 
+// A signature probe or worker read can outlive the entry. Another scan can
+// also replace or evict it while we wait, so look it up at the point of use.
+function unexpiredDiskProject(dbPath: string) {
+  const cached = diskProjectCache.get(dbPath);
+  const now = Date.now();
+  return cached && now >= cached.at && now < cached.expiresAt ? cached : undefined;
+}
+
 /**
  * Read a project's lanes + chat sessions straight off disk (read-only). Never
  * throws: a missing, locked, or schema-shifted DB yields empty lanes/chats so
  * the project still appears in the roster (just without rows).
  */
-async function readProjectFromDisk(projectRoot: string, logger?: Pick<Logger, "warn"> | null): Promise<DiskProjectData> {
+async function readProjectFromDisk(
+  projectRoot: string,
+  current: () => boolean,
+  logger?: Pick<Logger, "warn"> | null,
+): Promise<DiskProjectData> {
   const dbPath = resolveAdeLayout(projectRoot).dbPath;
   // Check unanswering storage roots BEFORE any async `fsp.stat`/`fsp.open`
   // (which bypass the Brain's `statSync` wrapper) so a hung drive never stalls
@@ -544,41 +568,49 @@ async function readProjectFromDisk(projectRoot: string, logger?: Pick<Logger, "w
   try {
     assertStorageAnswering(dbPath);
   } catch (error) {
-    diskProjectCache.delete(dbPath);
-    diskDbSchemaCache.delete(dbPath);
+    if (current()) {
+      diskProjectCache.delete(dbPath);
+      diskDbSchemaCache.delete(dbPath);
+    }
     logger?.warn?.("sync_host.roster_project_read_failed", {
       projectRoot,
       error: error instanceof Error ? error.message : String(error),
     });
     return emptyDiskProject();
   }
-  const freshness = await readSqliteFreshnessSignature(dbPath);
+  const scanStartedAt = Date.now();
+  const freshness = await readSqliteFreshnessSignature(dbPath, scanStartedAt);
   if (freshness === null) {
-    diskProjectCache.delete(dbPath);
-    diskDbSchemaCache.delete(dbPath);
+    if (current()) {
+      diskProjectCache.delete(dbPath);
+      diskDbSchemaCache.delete(dbPath);
+    }
     return emptyDiskProject();
   }
   const { dbInode, signature } = freshness;
-  const now = Date.now();
-  const cached = diskProjectCache.get(dbPath);
-  if (cached && cached.signature === signature && now < cached.expiresAt) return cached.data;
+  const cached = unexpiredDiskProject(dbPath);
+  if (signature !== null && cached?.signature === signature) return cached.data;
   const readResult = await readProjectFromDiskUncached(dbPath, dbInode, projectRoot, logger);
   if (readResult.kind === "ok") {
+    if (!current()) return readResult.data;
     diskProjectCache.set(dbPath, {
       signature,
-      at: now,
-      expiresAt: now + diskProjectCacheTtlMs(dbPath),
+      at: scanStartedAt,
+      expiresAt: scanStartedAt + diskProjectCacheTtlMs(dbPath),
       data: readResult.data,
     });
     return readResult.data;
   }
   // Only preserve a non-expired cached snapshot on transient SQLITE_BUSY /
   // SQLITE_LOCKED contention; corrupt or unreadable DBs must evict stale rows.
-  if (readResult.kind === "busy" && cached && now < cached.expiresAt) {
-    return cached.data;
+  if (readResult.kind === "busy") {
+    const fallback = unexpiredDiskProject(dbPath);
+    if (fallback) return fallback.data;
   }
-  diskProjectCache.delete(dbPath);
-  if (readResult.kind === "error") diskDbSchemaCache.delete(dbPath);
+  if (current()) {
+    diskProjectCache.delete(dbPath);
+    if (readResult.kind === "error") diskDbSchemaCache.delete(dbPath);
+  }
   return emptyDiskProject();
 }
 
@@ -863,6 +895,7 @@ type Sidecar = {
   spawnKind?: AgentChatSpawnKind | null;
   orchestrationParentSessionId?: string | null;
   launchedBySessionId?: string | null;
+  reportingTakenOver?: boolean;
 };
 
 function rosterSpawnKind(value: unknown): AgentChatSpawnKind | null {
@@ -935,6 +968,7 @@ const positiveInteger = (value: unknown): number | null =>
  * before the read is kept, so two writes in one timestamp tick cannot share a
  * stamp. A wall clock stepped back drops every entry.
  */
+const SIDECAR_READ_CONCURRENCY = 8;
 const SIDECAR_SETTLE_MS = 2_000;
 const SIDECAR_DIR_SETTLE_MS = 500;
 const SIDECAR_CACHE_MAX = 5_000;
@@ -944,8 +978,8 @@ const sidecarCache = new Map<string, { stamp: string; sidecar: Sidecar }>();
 /**
  * Per-project sidecar map keyed by `chatSessionsDir` stat identity
  * (`ino:size:mtimeMs:ctimeMs`). When the directory has settled and its stat
- * identity is unchanged, a booted project rebuild pays 1 `statSync` on the
- * folder instead of 500–1,000 per-session `statSync` calls.
+ * identity is unchanged, a booted project rebuild pays one stat on the
+ * folder instead of 500–1,000 per-session stats.
  */
 const sidecarDirCache = new Map<string, {
   identity: string;
@@ -954,13 +988,31 @@ const sidecarDirCache = new Map<string, {
 }>();
 let sidecarClockLead: number | null = null;
 
-function syncSidecarClock(wallNow: number): void {
-  const clockLead = wallNow - performance.now();
+// Concurrent snapshots still answer their own callers. Only the newest build
+// for both this project and this folder can publish shared cache entries.
+const activeScans = new Map<string, symbol>();
+
+function beginRosterScan(record: RosterProjectRecord) {
+  const clockLead = Date.now() - performance.now();
   if (sidecarClockLead !== null && clockLead < sidecarClockLead - 500) {
+    diskProjectCache.clear();
     sidecarCache.clear();
     sidecarDirCache.clear();
+    unbootedProjectMemo.clear();
+    activeScans.clear();
   }
   sidecarClockLead = clockLead;
+  const keys = [`project:${record.projectId}`, `root:${pathKey(record.rootPath)}`];
+  const token = Symbol();
+  for (const key of keys) activeScans.set(key, token);
+  return {
+    current: () => keys.every((key) => activeScans.get(key) === token),
+    finish() {
+      for (const key of keys) {
+        if (activeScans.get(key) === token) activeScans.delete(key);
+      }
+    },
+  };
 }
 
 type SidecarFolderStat = {
@@ -988,83 +1040,88 @@ function statTimingParts(stat: fs.Stats | fs.BigIntStats): {
   };
 }
 
-function readSidecarFolderStat(chatSessionsDir: string, wallNow: number): SidecarFolderStat | null {
+async function readSidecarFolderStat(chatSessionsDir: string): Promise<SidecarFolderStat | null> {
   try {
     // `{ bigint: true }` preserves full 64-bit NTFS file index values on Windows
     // instead of losing precision above MAX_SAFE_INTEGER or returning 0.
-    const stat = fs.statSync(chatSessionsDir, { bigint: true });
+    assertStorageAnswering(chatSessionsDir);
+    const stat = await fsp.stat(chatSessionsDir, { bigint: true });
     const { mtimeKey, ctimeKey, mtimeMs, ctimeMs } = statTimingParts(stat);
     const identity = `${stat.ino}:${stat.size}:${mtimeKey}:${ctimeKey}`;
-    const settled = statHasInode(stat.ino) && Math.max(mtimeMs, ctimeMs) <= wallNow - SIDECAR_DIR_SETTLE_MS;
+    const settled = statHasInode(stat.ino) && Math.max(mtimeMs, ctimeMs) <= Date.now() - SIDECAR_DIR_SETTLE_MS;
     return { identity, settled };
   } catch {
     return null;
   }
 }
 
-// Best-effort read of a chat's persisted sidecar for provider/model/awaiting.
-// A missing or unparsable sidecar leaves those fields null — never throws.
-function readChatSidecar(chatSessionsDir: string, sessionId: string, wallNow: number): Sidecar | null {
-  const filePath = path.join(chatSessionsDir, `${sessionId}.json`);
-  let stat: fs.BigIntStats | fs.Stats | null = null;
-  try {
-    stat = fs.statSync(filePath, { bigint: true });
-  } catch {
-    sidecarCache.delete(filePath);
-    return null;
-  }
+async function sidecarStamp(filePath: string): Promise<string | null> {
+  assertStorageAnswering(filePath);
+  const stat = await fsp.stat(filePath, { bigint: true });
   const { mtimeKey, ctimeKey, mtimeMs, ctimeMs } = statTimingParts(stat);
-  const stamp = statHasInode(stat.ino) ? `${stat.ino}:${stat.size}:${mtimeKey}:${ctimeKey}` : null;
-  const cached = sidecarCache.get(filePath);
-  if (stamp !== null && cached?.stamp === stamp) return { ...cached.sidecar };
-  sidecarCache.delete(filePath);
-  const sidecar = parseChatSidecar(filePath);
-  if (sidecar && stamp !== null && Math.max(mtimeMs, ctimeMs) <= wallNow - SIDECAR_SETTLE_MS) {
-    sidecarCache.set(filePath, { stamp, sidecar: { ...sidecar } });
-    if (sidecarCache.size > SIDECAR_CACHE_MAX) {
-      const oldest = sidecarCache.keys().next().value;
-      if (oldest !== undefined) sidecarCache.delete(oldest);
-    }
-  }
-  return sidecar;
+  if (!statHasInode(stat.ino) || Math.max(mtimeMs, ctimeMs) > Date.now() - SIDECAR_SETTLE_MS) return null;
+  return `${stat.ino}:${stat.size}:${mtimeKey}:${ctimeKey}`;
 }
 
-function readProjectSidecars(
+// Missing or unreadable metadata leaves the optional fields empty.
+async function readChatSidecar(filePath: string, current: () => boolean): Promise<Sidecar | null> {
+  try {
+    const stamp = await sidecarStamp(filePath);
+    const cached = sidecarCache.get(filePath);
+    if (stamp !== null && cached?.stamp === stamp) return { ...cached.sidecar };
+    if (current()) sidecarCache.delete(filePath);
+    assertStorageAnswering(filePath);
+    const sidecar = parseChatSidecar(await fsp.readFile(filePath, "utf8"));
+    // An atomic replacement can land between stat and read. Cache only a
+    // stable result, without dropping a successful read if the file moved.
+    if (!sidecar || !stamp || !current()) return sidecar;
+    const after = await sidecarStamp(filePath).catch(() => null);
+    if (after === stamp && current()) {
+      sidecarCache.set(filePath, { stamp, sidecar: { ...sidecar } });
+      if (sidecarCache.size > SIDECAR_CACHE_MAX) {
+        const oldest = sidecarCache.keys().next().value;
+        if (oldest !== undefined) sidecarCache.delete(oldest);
+      }
+    }
+    return sidecar;
+  } catch {
+    if (current()) sidecarCache.delete(filePath);
+    return null;
+  }
+}
+
+async function readProjectSidecars(
   chatSessionsDir: string,
   folderStat: SidecarFolderStat | null,
   rows: readonly TerminalSessionRow[],
-  wallNow: number,
-): Map<string, Sidecar | null> {
-  syncSidecarClock(wallNow);
+  current: () => boolean,
+): Promise<Map<string, Sidecar | null>> {
   if (!folderStat) {
-    sidecarDirCache.delete(chatSessionsDir);
+    if (current()) sidecarDirCache.delete(chatSessionsDir);
     return new Map();
   }
+  const now = Date.now();
   const cached = sidecarDirCache.get(chatSessionsDir);
-  if (
-    cached
-    && cached.identity === folderStat.identity
-    && wallNow - cached.at < SIDECAR_DIR_CACHE_MAX_AGE_MS
-  ) {
-    // Only stat any newly-appearing session id not yet recorded in the cached map.
-    for (const row of rows) {
-      if (!cached.bySessionId.has(row.id)) {
-        cached.bySessionId.set(row.id, readChatSidecar(chatSessionsDir, row.id, wallNow));
-      }
-    }
-    return cached.bySessionId;
-  }
-  const bySessionId = new Map<string, Sidecar | null>();
+  const reuse = cached && cached.identity === folderStat.identity
+    && now >= cached.at && now - cached.at < SIDECAR_DIR_CACHE_MAX_AGE_MS;
+  const previous = reuse ? cached.bySessionId : undefined;
+  const missing = new Set<string>();
   for (const row of rows) {
-    bySessionId.set(row.id, readChatSidecar(chatSessionsDir, row.id, wallNow));
+    if (!previous?.has(row.id)) missing.add(row.id);
   }
-  if (folderStat.settled) {
+  if (previous && !missing.size) return previous;
+
+  // Never expose a partially extended map to another snapshot.
+  const bySessionId = new Map(previous);
+  await runWithConcurrency([...missing], SIDECAR_READ_CONCURRENCY, async (id) => {
+    bySessionId.set(id, await readChatSidecar(path.join(chatSessionsDir, `${id}.json`), current));
+  });
+  if (!current()) return bySessionId;
+  if (reuse) {
+    if (sidecarDirCache.get(chatSessionsDir) === cached) cached.bySessionId = bySessionId;
+  } else if (folderStat.settled) {
     sidecarDirCache.delete(chatSessionsDir);
-    sidecarDirCache.set(chatSessionsDir, {
-      identity: folderStat.identity,
-      at: wallNow,
-      bySessionId,
-    });
+    sidecarDirCache.set(chatSessionsDir, { identity: folderStat.identity, at: now, bySessionId });
     if (sidecarDirCache.size > SIDECAR_DIR_CACHE_MAX) {
       const oldest = sidecarDirCache.keys().next().value;
       if (oldest !== undefined) sidecarDirCache.delete(oldest);
@@ -1075,9 +1132,8 @@ function readProjectSidecars(
   return bySessionId;
 }
 
-function parseChatSidecar(filePath: string): Sidecar | null {
+function parseChatSidecar(raw: string): Sidecar | null {
   try {
-    const raw = fs.readFileSync(filePath, "utf8");
     const parsed = JSON.parse(raw) as Record<string, unknown>;
     return {
       provider: typeof parsed.provider === "string" ? parsed.provider : null,
@@ -1092,6 +1148,12 @@ function parseChatSidecar(filePath: string): Sidecar | null {
       spawnKind: rosterSpawnKind(parsed.spawnKind),
       orchestrationParentSessionId: rosterParentId(parsed.orchestrationParentSessionId),
       launchedBySessionId: rosterParentId(parsed.launchedBySessionId),
+      ...spawnTakeoverMark({
+        spawnKind: rosterSpawnKind(parsed.spawnKind),
+        reportingTakenOver: typeof parsed.reportingTakenOver === "boolean" ? parsed.reportingTakenOver : null,
+        subagentTakeoverPromptShownAt: trimmedNonEmptyString(parsed.subagentTakeoverPromptShownAt),
+        takeoverUnknown: parsed.takeoverUnknown === true,
+      }),
     };
   } catch {
     return null;
@@ -1324,6 +1386,7 @@ function withoutNullFields<T extends object>(row: T): T {
 
 async function buildRosterProject(
   record: RosterProjectRecord,
+  current: () => boolean,
   scopeRegistry: RosterScopeRegistry,
   logger?: Pick<Logger, "warn"> | null,
   account: RosterAccountFields = {},
@@ -1353,12 +1416,12 @@ async function buildRosterProject(
   const liveDb = refused ? null : scope?.runtime.db ?? null;
   const disk = refused
     ? emptyDiskProject()
-    : (liveDb ? readProjectFromLiveDb(liveDb, logger) : null) ?? await readProjectFromDisk(record.rootPath, logger);
+    : (liveDb ? readProjectFromLiveDb(liveDb, logger) : null) ?? await readProjectFromDisk(record.rootPath, current, logger);
   const chatSessionsDir = resolveAdeLayout(record.rootPath).chatSessionsDir;
   // The link is part of the key: a sign-out must drop it from a memoized row.
   const recordKey = rosterRecordKey(record, account);
+  const sidecarFolderStat = refused ? null : await readSidecarFolderStat(chatSessionsDir);
   const nowMs = Date.now();
-  const sidecarFolderStat = refused ? null : readSidecarFolderStat(chatSessionsDir, nowMs);
   const sidecarFolderIdentity = sidecarFolderStat?.identity ?? null;
   const memo = unbootedProjectMemo.get(record.projectId);
   if (
@@ -1409,7 +1472,7 @@ async function buildRosterProject(
   // stubs without `sidecarResolved` still read their sidecars identically.
   const rowsNeedingSidecars = visibleRows.filter((row) => liveBySessionId.get(row.id)?.sidecarResolved !== true);
   const sidecarBySessionId = rowsNeedingSidecars.length > 0
-    ? readProjectSidecars(chatSessionsDir, sidecarFolderStat, rowsNeedingSidecars, nowMs)
+    ? await readProjectSidecars(chatSessionsDir, sidecarFolderStat, rowsNeedingSidecars, current)
     : new Map<string, Sidecar | null>();
   const identitySessionIds = new Set<string>();
   for (const row of visibleRows) {
@@ -1455,6 +1518,7 @@ async function buildRosterProject(
     // CLI (terminal) sessions never appear in agentChatService; on a booted
     // scope their liveness comes from the PTY table instead.
     const hasLivePty = livePtyService?.hasLivePty(row.id) === true;
+    const signIn = !live && hasLivePty ? livePtyService?.getSignInNeed?.(row.id) : null;
     const cliTurn = !live && hasLivePty ? livePtyService?.getTrackedCliTurn?.(row.id) ?? null : null;
     const exactCliPhase = cliTurn && cliTurn.source !== "heuristic" ? cliTurn.phase : null;
     // A quiet shell at its prompt reads idle here as on this machine's own
@@ -1482,7 +1546,7 @@ async function buildRosterProject(
     const liveTurnRunning = live
       ? live.status === "active" && live.awaitingInput !== true
       : hasLivePty && !plainShellIdle && (exactCliPhase == null || exactCliPhase === "working");
-    const status: SyncRosterChatStatus = row.attention_requested_at
+    const status: SyncRosterChatStatus = signIn || row.attention_requested_at
       ? "awaiting"
       // Settled is checked against a RUNNING row first, exactly as before:
       // background work keeps a settled chat's published status "running".
@@ -1569,6 +1633,10 @@ async function buildRosterProject(
       ?? sidecar?.launchedBySessionId
       ?? cliLineage?.launchedBySessionId
       ?? null;
+    // A tracked CLI peer has no takeover of its own (`sessionService`).
+    const reportingTakenOver = spawnKind === "peer"
+      ? live?.reportingTakenOver ?? sidecar?.reportingTakenOver ?? (cliLineage ? false : undefined)
+      : undefined;
     const startedAt = trimmedNonEmptyString(row.started_at) ?? trimmedNonEmptyString(live?.startedAt) ?? null;
     const awaitingOwnWorkAt = status === "idle"
       ? trimmedNonEmptyString(live?.awaitingOwnWorkAt)
@@ -1576,6 +1644,9 @@ async function buildRosterProject(
     const turnOpenWorkCount = status === "running" && liveTurnRunning
       ? nonNegativeInteger(live?.turnOpenWorkCount)
       : null;
+    // The roster's running bit alone cannot distinguish a watch from a turn.
+    const restingPrWatch = status === "running" && !liveTurnRunning ? live?.activePrWatch : null;
+    const limit = (restingPrWatch || (status === "failed" && live?.activePrWatch)) ? live?.usageLimitResume : null;
     const workGroup = parseSessionWorkGroupJson(row.work_group_json);
     const lead = parseSessionLeadConfigJson(row.lead_json);
     chats.push(withoutNullFields({
@@ -1585,7 +1656,10 @@ async function buildRosterProject(
       ...(spawnKind ? { spawnKind } : {}),
       ...(orchestrationParentSessionId ? { orchestrationParentSessionId } : {}),
       ...(launchedBySessionId ? { launchedBySessionId } : {}),
+      ...(reportingTakenOver === undefined ? {} : { reportingTakenOver }),
       title: row.title,
+      ...(live?.openCodeRecovery ? { openCodeRecovery: live.openCodeRecovery } : {}),
+      ...(live?.inheritedUnattended ? { inheritedUnattended: true as const } : {}),
       provider: live?.provider ?? sidecar?.provider ?? null,
       model: live?.model ?? sidecar?.model ?? null,
       toolType: row.tool_type,
@@ -1606,19 +1680,29 @@ async function buildRosterProject(
       ...(workGroup ? { workGroup } : {}),
       ...(lead ? { lead } : {}),
       activityStatus,
-      attentionRequestedAt: row.attention_requested_at,
-      attentionMessage: row.attention_message,
+      attentionRequestedAt: row.attention_requested_at ?? signIn?.since ?? null,
+      attentionMessage: signIn ? "Sign in needed" : row.attention_message,
       lastTurnFailedAt: row.last_turn_failed_at,
       exitCode: row.exit_code,
       snoozedUntil: row.snoozed_until,
       snoozedAt: row.snoozed_at,
       ...(live?.nextWakeAt ? { nextWakeAt: live.nextWakeAt } : {}),
+      ...(live?.nextWakePurpose ? { nextWakePurpose: live.nextWakePurpose } : {}),
       ...(awaitingOwnWorkAt ? { awaitingOwnWorkAt } : {}),
       // Sent even when empty: an empty list is how a client drops a mark.
       ...(Array.isArray(live?.toolUse) ? { toolUse: live.toolUse } : {}),
       ...(live?.currentTurnStartedAt ? { currentTurnStartedAt: live.currentTurnStartedAt } : {}),
       // Sent even when 0: 0 is what enables 5m silent-turn stall detection.
       ...(turnOpenWorkCount !== null ? { turnOpenWorkCount } : {}),
+      ...(restingPrWatch && live ? {
+        restingPrWatch,
+        backgroundWork: backgroundWorkFromSummary(live) ?? undefined,
+        backgroundWorkSince: live.backgroundWorkSince ?? undefined,
+      } : {}),
+      ...(limit ? { usageLimitResume: {
+        state: limit.state, provider: limit.provider, fireAt: limit.fireAt, resetAt: limit.resetAt,
+        attempts: limit.attempts, updatedAt: limit.updatedAt,
+      } } : {}),
       ...(chatLog
         ? { maxSequence: chatLog.maxSequence, historyGeneration: chatLog.historyGeneration }
         : {}),
@@ -1640,6 +1724,7 @@ async function buildRosterProject(
     lanes: visibleLanes.map((lane) => mapLane(lane, disk.prWaitingReasonByLaneId)),
     chats,
   };
+  if (!current()) return project;
   if (booted) {
     unbootedProjectMemo.delete(record.projectId);
     return reuseUnchangedBootedProject(record.projectId, project);
@@ -1765,7 +1850,9 @@ export async function buildRosterSnapshot(args: BuildRosterSnapshotArgs): Promis
     if (index > 0) await new Promise<void>((resolve) => setImmediate(resolve));
     const record = records[index]!;
     const account = publicAccountProjectFields(record, readAccountUserId);
-    const project = await buildRosterProject(record, args.scopeRegistry, args.logger, account).catch((error) => {
+    const scan = beginRosterScan(record);
+    const building = buildRosterProject(record, scan.current, args.scopeRegistry, args.logger, account);
+    const project = await building.finally(scan.finish).catch((error) => {
       args.logger?.warn?.("sync_host.roster_project_build_failed", {
         projectId: record.projectId,
         error: error instanceof Error ? error.message : String(error),

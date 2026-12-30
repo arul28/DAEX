@@ -13,20 +13,18 @@ import {
   type ProviderInstanceLoginCommand,
   type ProviderInstanceRemoveResult,
 } from "../../../shared/types/providerInstances";
-import { invalidateCachedClaudeCredentials } from "../ai/providerCredentialSources";
+import { clearKeptKeychainAnswers } from "../ai/providerCredentialSources";
 import { noteProviderLoginChanged } from "../ai/providerLoginChanged";
 import { userProcessEnv } from "../shared/hostRuntimeEnv";
 import { killWindowsProcessTreeAsync, resolveCliSpawnInvocation } from "../shared/processExecution";
-import { signOutOfSharedLogin } from "../providerLogins/providerLoginHooks";
 import { refreshProviderAccounts } from "./refreshProviderAccounts";
 
 const SIGN_OUT_TIMEOUT_MS = 30_000;
 
 type UsageRefresher = { forceRefresh: () => Promise<unknown> } | null | undefined;
 
-/** Signs one account out: the provider CLI's logout, or only this computer's copy of a login that others share; rejects with a short sentence. */
-async function runLogout(id: string, provider: string | undefined): Promise<void> {
-  if (provider === "codex" && await signOutOfSharedLogin(id)) return;
+/** Signs one account out using the provider CLI's logout; rejects with a short sentence. */
+async function runLogout(id: string): Promise<void> {
   await getMachineProviderInstanceStore().whileSigningOut(id, runLogoutCommand);
 }
 
@@ -70,7 +68,7 @@ export async function runLogoutCommand(command: ProviderInstanceLoginCommand): P
 
 function forgetCachedLogin(instance: ProviderInstance | null): void {
   if (instance?.provider !== "claude") return;
-  invalidateCachedClaudeCredentials(isBaseProviderInstance(instance) ? undefined : instance.configHome);
+  clearKeptKeychainAnswers();
 }
 
 /**
@@ -89,7 +87,7 @@ export async function signOutProviderAccount(idOrEmail: string, usage: UsageRefr
   if (instance?.ownLoginRemoved) throw new Error(`That login was removed from ${BRAND.NAME} here. Use again in Settings › Providers first.`);
   // An account may be named by its email; everything below keys on its id.
   const id = instance?.id ?? idOrEmail;
-  await runLogout(id, instance?.provider);
+  await runLogout(id);
   forgetCachedLogin(instance);
   if (instance?.provider) noteProviderLoginChanged(instance.provider, { restart: { instanceIds: [id] } });
   await refreshProviderAccounts({ provider: instance?.provider, instanceId: id }, usage);
@@ -114,7 +112,7 @@ export async function removeProviderAccount(idOrEmail: string): Promise<Provider
   // signed out on the way to that refusal.
   if (instance && !instance.isDefault && !isBaseProviderInstance(instance) && (instance.signedIn || instance.loginBroken)) {
     try {
-      await runLogout(id, instance.provider);
+      await runLogout(id);
       forgetCachedLogin(instance);
       noteProviderLoginChanged(instance.provider, { restart: { instanceIds: [id] } });
     } catch (error) {

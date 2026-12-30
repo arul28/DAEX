@@ -1,5 +1,6 @@
 import type {
   SyncBrainStatusPayload,
+  SyncFeatureFlags,
   SyncHostHealth,
   SyncChangesetBatchPayload,
   SyncEnvelope,
@@ -12,16 +13,20 @@ import type {
   SyncPeerMetadata,
   SyncProjectCatalogChunkPayload,
   SyncProjectCatalogPayload,
+  SyncProjectHostChangedPayload,
   SyncRelayAuthorizationLease,
   SyncRelayReauthorizePayload,
   SyncRelayReauthorizeResultPayload,
+  SyncRemoteCommandDescriptor,
 } from "../../../shared/types/sync";
 import {
   SYNC_CHUNKED_ENVELOPES_CAPABILITY,
+  SYNC_COMMAND_ROUTING_GROUPS_CAPABILITY,
   SYNC_COMPACT_INVALIDATION_V1_CAPABILITY,
   SYNC_INVALIDATION_BATCH_MAX_TABLES,
   SYNC_INVALIDATION_TABLE_MAX_BYTES,
   SYNC_INVALIDATION_ONLY_V1_CAPABILITY,
+  SYNC_PROJECT_SWITCH_IN_PLACE_CAPABILITY,
   SYNC_RELAY_REAUTHORIZE_V1_CAPABILITY,
 } from "../../../shared/types/sync";
 import { resolveAccountHelloPairing } from "../../../shared/accountDirectory";
@@ -31,7 +36,7 @@ import {
   browserDialCandidateRouteKind,
   type BrowserDialCandidate,
 } from "./endpoints";
-import type { WebClientEnvironmentRecord } from "./envStore";
+import { environmentPairing, type WebClientEnvironmentRecord, type WebClientPairing } from "./envStore";
 import { signDpopProof, signRelayReauthorizationProof } from "./dpop";
 import { randomHex } from "./ids";
 import {
@@ -79,17 +84,30 @@ const DEFAULT_HEARTBEAT_INTERVAL_MS = 60_000;
 const INBOUND_STALE_MS = 75_000;
 const INBOUND_STALE_CHECK_INTERVAL_MS = 15_000;
 /**
- * The page came back in front: a link with nothing heard for this long is
- * tested. After a shorter absence, a computer that is away keeps its backoff.
+ * The page came back in front: an offline computer keeps its backoff after a
+ * shorter absence than this so rapid tab glances never stampede dead dials.
  */
 const RETURN_QUIET_MS = 10_000;
-/** How long a tested link has to answer. A computer answers a ping ahead of its other work. */
-const RETURN_PING_TIMEOUT_MS = 10_000;
+/**
+ * A live socket that has been quiet for at least this long when the tab returns
+ * to the foreground is probed immediately so dead TCP links recover in seconds.
+ */
+const RETURN_CONNECTED_PROBE_QUIET_MS = 3_000;
+/**
+ * How long a tested link has to answer after returning to the foreground. A
+ * live computer answers a ping ahead of its other work (typically < 300 ms).
+ */
+const RETURN_PING_TIMEOUT_MS = 3_500;
+/** Minimum hidden duration before a live socket triggers foreground resync. */
+const FOREGROUND_RESYNC_MIN_HIDDEN_MS = 3_000;
+/** Coalesce back-to-back visibilitychange + focus + pageshow browser events. */
+const RETURN_EVENT_COALESCE_MS = 250;
 const BACKOFF_MIN_MS = 1_000;
 const BACKOFF_MAX_MS = 30_000;
 export const BACKOFF_STABLE_CONNECTED_MS = 10_000;
 const MAX_CONSECUTIVE_AUTH_FAILURES = 5;
 const VISIBILITY_RECONNECT_DEBOUNCE_MS = 1_000;
+const BACKGROUND_VISIBILITY_STAGGER_MAX_MS = 120;
 const RELAY_REAUTH_RESULT_TIMEOUT_MS = 4_000;
 const RELAY_REAUTH_RETRY_DELAYS_MS = [1_000, 2_000, 4_000, 8_000] as const;
 const RELAY_REAUTH_MIN_SUCCESS_INTERVAL_MS = 30_000;
@@ -184,14 +202,61 @@ export type SyncConnectionEvents = {
   envelope: SyncEnvelope;
   helloOk: SyncHelloOkPayload;
   authFailed: { payload: SyncHelloErrorPayload; attributedToPairing: boolean };
-  pairingRejected: { envId: string; hostDeviceId: string };
+  pairingRejected: { envId: string } & WebClientPairing;
   tablesChanged: Set<string>;
   projectCatalog: SyncProjectCatalogPayload;
+  projectHostChanged: { payload: SyncProjectHostChangedPayload; requestId: string | null };
+  foregroundResumed: { hiddenMs: number; online: boolean };
   brainStatus: SyncBrainStatusPayload;
   hostHealth: SyncHostHealth;
   close: { code: number; reason: string };
   error: Error;
 };
+
+/**
+ * Normalize `features.commandRouting` across legacy flat `actions`, compact
+ * `actionGroups` (`commandRoutingGroupsV1`), and `actionsUnchanged` on in-place
+ * project switches so downstream callers always see populated `actions`.
+ */
+export function normalizeCommandRoutingFeatures(
+  features: SyncFeatureFlags,
+  previousActions?: readonly SyncRemoteCommandDescriptor[],
+): SyncFeatureFlags {
+  const routing = features.commandRouting;
+  if (!routing) return features;
+  if (routing.actionsUnchanged === true && previousActions && previousActions.length > 0) {
+    return {
+      ...features,
+      commandRouting: {
+        ...routing,
+        actions: [...previousActions],
+        supportedActions: routing.supportedActions?.length
+          ? routing.supportedActions
+          : previousActions.map((entry) => entry.action),
+      },
+    };
+  }
+  if (Array.isArray(routing.actionGroups) && routing.actionGroups.length > 0 && (!routing.actions || routing.actions.length === 0)) {
+    const expanded: SyncRemoteCommandDescriptor[] = [];
+    for (const group of routing.actionGroups) {
+      if (!group || !Array.isArray(group.actions)) continue;
+      const scope = group.scope ?? "project";
+      for (const action of group.actions) {
+        if (typeof action !== "string" || !action) continue;
+        expanded.push({ action, scope, policy: group.policy });
+      }
+    }
+    return {
+      ...features,
+      commandRouting: {
+        ...routing,
+        actions: expanded,
+        supportedActions: expanded.map((entry) => entry.action),
+      },
+    };
+  }
+  return features;
+}
 
 type PreparedPairedHelloAuth = Promise<{
   dpop: SyncDpopProof | null;
@@ -429,6 +494,10 @@ export class SyncConnection {
   private returnPing: { heardAtMs: number; timer: ReturnType<typeof setTimeout> } | null = null;
   private networkChangedWhileHidden = false;
   private hiddenAtMs = 0;
+  private lastReturnHandledAtMs = 0;
+  private pendingForegroundResync: { hiddenMs: number; online: boolean } | null = null;
+  /** Retained per-host command descriptors so `actionsUnchanged: true` never loses them across reconnects. */
+  private lastKnownCommandActions: { hostDeviceId: string; actions: SyncRemoteCommandDescriptor[] } | null = null;
   private heartbeatIntervalMs = DEFAULT_HEARTBEAT_INTERVAL_MS;
   private backoffMs = BACKOFF_MIN_MS;
   private backoffResetTimer: ReturnType<typeof setTimeout> | null = null;
@@ -464,6 +533,8 @@ export class SyncConnection {
     pairingRejected: new Set(),
     tablesChanged: new Set(),
     projectCatalog: new Set(),
+    projectHostChanged: new Set(),
+    foregroundResumed: new Set(),
     brainStatus: new Set(),
     hostHealth: new Set(),
     close: new Set(),
@@ -511,6 +582,9 @@ export class SyncConnection {
     this.documentRef?.addEventListener("visibilitychange", this.handleVisibilityChange);
     this.networkRef = options.network ?? (typeof window === "undefined" ? null : window);
     this.networkRef?.addEventListener?.("online", this.handleOnline);
+    this.networkRef?.addEventListener?.("focus", this.handleWindowFocus);
+    this.networkRef?.addEventListener?.("pageshow", this.handlePageShow);
+    this.networkRef?.addEventListener?.("pagehide", this.handlePageHide);
   }
 
   on<K extends keyof SyncConnectionEvents>(event: K, listener: (payload: SyncConnectionEvents[K]) => void): () => void {
@@ -546,6 +620,11 @@ export class SyncConnection {
   /** False once a refusal or a disconnect stopped the dialing. */
   willReconnect(): boolean {
     return this.shouldReconnect;
+  }
+
+  /** Moves on every `disconnect()`, which `connect()` also runs. A dropped link that dials again keeps it. */
+  getOperationGeneration(): number {
+    return this.operationGeneration;
   }
 
   getHelloOk(): SyncHelloOkPayload | null {
@@ -726,7 +805,22 @@ export class SyncConnection {
     this.disconnect({ reconnect: false, code: 1000, reason: "Disposed" });
     this.documentRef?.removeEventListener("visibilitychange", this.handleVisibilityChange);
     this.networkRef?.removeEventListener?.("online", this.handleOnline);
+    this.networkRef?.removeEventListener?.("focus", this.handleWindowFocus);
+    this.networkRef?.removeEventListener?.("pageshow", this.handlePageShow);
+    this.networkRef?.removeEventListener?.("pagehide", this.handlePageHide);
     for (const listeners of Object.values(this.listeners)) listeners.clear();
+  }
+
+  /**
+   * Immediately verify a connected socket (sending a fast heartbeat ping if
+   * quiet) or reconnect a disconnected/backing-off socket without waiting out
+   * background timers.
+   */
+  probeOrReconnectNow(options: { forceProbe?: boolean } = {}): void {
+    this.handleReturn(options.forceProbe ? 0 : RETURN_CONNECTED_PROBE_QUIET_MS, {
+      online: options.forceProbe === true,
+      skipCoalesce: true,
+    });
   }
 
   private async connectWithCandidates(environment: WebClientEnvironmentRecord, endpoints: BrowserDialCandidate[]): Promise<void> {
@@ -1188,10 +1282,7 @@ export class SyncConnection {
           });
           failAttempt(error, "Authentication rejected");
           if (error.code === "attributed_auth_failed") {
-            this.emit("pairingRejected", {
-              envId: environment.envId,
-              hostDeviceId: environment.hostDeviceId,
-            });
+            this.emit("pairingRejected", { envId: environment.envId, ...environmentPairing(environment) });
           }
         }
       };
@@ -1248,7 +1339,7 @@ export class SyncConnection {
 
       socket.onerror = () => {
         if (won || attemptSettled || cancelled) return;
-        failAttempt(new Error(`WebSocket failed for ${endpoint}.`), "WebSocket error");
+        failAttempt(markExpected(new Error(`WebSocket failed for ${endpoint}.`), "network"), "WebSocket error");
       };
 
       socket.onclose = (event) => {
@@ -1332,12 +1423,16 @@ export class SyncConnection {
                   && capability !== SYNC_INVALIDATION_ONLY_V1_CAPABILITY
                   && capability !== SYNC_COMPACT_INVALIDATION_V1_CAPABILITY
                   && capability !== SYNC_CHUNKED_ENVELOPES_CAPABILITY
+                  && capability !== SYNC_PROJECT_SWITCH_IN_PLACE_CAPABILITY
+                  && capability !== SYNC_COMMAND_ROUTING_GROUPS_CAPABILITY
                 ),
               ),
               SYNC_RELAY_REAUTHORIZE_V1_CAPABILITY,
               SYNC_INVALIDATION_ONLY_V1_CAPABILITY,
               SYNC_COMPACT_INVALIDATION_V1_CAPABILITY,
               SYNC_CHUNKED_ENVELOPES_CAPABILITY,
+              SYNC_PROJECT_SWITCH_IN_PLACE_CAPABILITY,
+              SYNC_COMMAND_ROUTING_GROUPS_CAPABILITY,
             ],
           },
           compression: availableBrowserSyncApplicationCompressionCodecs(),
@@ -1523,6 +1618,8 @@ export class SyncConnection {
           SYNC_INVALIDATION_ONLY_V1_CAPABILITY,
           SYNC_COMPACT_INVALIDATION_V1_CAPABILITY,
           SYNC_CHUNKED_ENVELOPES_CAPABILITY,
+          SYNC_PROJECT_SWITCH_IN_PLACE_CAPABILITY,
+          SYNC_COMMAND_ROUTING_GROUPS_CAPABILITY,
         ],
       },
       compression: availableBrowserSyncApplicationCompressionCodecs(),
@@ -1559,6 +1656,12 @@ export class SyncConnection {
     // and federated snapshot rebuilds at 60-200 Hz). `getStatus()` derives
     // `lastSeenAt` lazily from `lastInboundAtMs`.
     this.lastInboundAtMs = Date.now();
+    if (this.pendingForegroundResync && this.isConnected() && visible(this.documentRef)) {
+      const pending = this.pendingForegroundResync;
+      this.pendingForegroundResync = null;
+      this.emit("foregroundResumed", pending);
+      if (!this.isCurrentSocket(socket, generation)) return;
+    }
     if (envelope.type === "envelope_chunk") {
       return reassembleEnvelopeChunk(envelope, this.envelopeChunks, (inner) => {
         if (!this.isCurrentSocket(socket, generation)) return;
@@ -1636,6 +1739,14 @@ export class SyncConnection {
         if (catalog) this.emit("projectCatalog", catalog);
         break;
       }
+      case "project_host_changed": {
+        const payload = envelope.payload as SyncProjectHostChangedPayload;
+        this.emit("projectHostChanged", {
+          payload,
+          requestId: envelope.requestId ?? null,
+        });
+        break;
+      }
       case "relay_reauthorize_result":
         this.handleRelayReauthorizeResult(
           envelope.payload as SyncRelayReauthorizeResultPayload,
@@ -1682,7 +1793,23 @@ export class SyncConnection {
         })
         .map(({ candidate }) => candidate);
     }
-    this.latestHello = helloOk;
+    const priorActions = this.latestHello?.features?.commandRouting?.actions?.length
+      ? this.latestHello.features.commandRouting.actions
+      : this.lastKnownCommandActions?.hostDeviceId === environment.hostDeviceId
+        ? this.lastKnownCommandActions.actions
+        : undefined;
+    const normalizedHelloOk: SyncHelloOkPayload = {
+      ...helloOk,
+      features: normalizeCommandRoutingFeatures(helloOk.features, priorActions),
+    };
+    const resolvedActions = normalizedHelloOk.features?.commandRouting?.actions ?? [];
+    if (resolvedActions.length > 0 && environment.hostDeviceId) {
+      this.lastKnownCommandActions = {
+        hostDeviceId: environment.hostDeviceId,
+        actions: resolvedActions,
+      };
+    }
+    this.latestHello = normalizedHelloOk;
     this.consecutiveAuthFailures = 0;
     this.relayAuthorizationTerminalError = null;
     this.setStatus({
@@ -1695,16 +1822,16 @@ export class SyncConnection {
       error: null,
     });
     if (!this.isCurrentSocket(socket, generation)) return false;
-    this.startHeartbeat(helloOk.heartbeatIntervalMs);
+    this.startHeartbeat(normalizedHelloOk.heartbeatIntervalMs);
     this.startInboundStaleWatchdog();
     this.scheduleStableBackoffReset(generation);
-    this.scheduleRelayAuthorizationRefresh(generation, helloOk.relayAuthorization ?? null, true);
-    this.emit("helloOk", helloOk);
+    this.scheduleRelayAuthorizationRefresh(generation, normalizedHelloOk.relayAuthorization ?? null, true);
+    this.emit("helloOk", normalizedHelloOk);
     if (!this.isCurrentSocket(socket, generation)) return false;
     this.emit("tablesChanged", new Set(FULL_INVALIDATION_TABLES));
     if (!this.isCurrentSocket(socket, generation)) return false;
-    if (helloOk.projects) {
-      this.emit("projectCatalog", { projects: helloOk.projects });
+    if (normalizedHelloOk.projects) {
+      this.emit("projectCatalog", { projects: normalizedHelloOk.projects });
       if (!this.isCurrentSocket(socket, generation)) return false;
     }
     return true;
@@ -2091,8 +2218,12 @@ export class SyncConnection {
     this.sendPing();
     const timer = setTimeout(() => {
       this.returnPing = null;
-      // Hidden again: a throttled page proves nothing. The next return asks again.
-      if (!this.isConnected() || !visible(this.documentRef) || this.lastInboundAtMs !== heardAtMs) return;
+      // Hidden again: a throttled page proves nothing. Clear any pending resync
+      // so an unrelated frame while hidden cannot trigger foreground catch-up.
+      if (!this.isConnected() || !visible(this.documentRef) || this.lastInboundAtMs !== heardAtMs) {
+        if (!visible(this.documentRef)) this.pendingForegroundResync = null;
+        return;
+      }
       this.closeStaleSocket(true);
     }, RETURN_PING_TIMEOUT_MS);
     this.returnPing = { heardAtMs, timer };
@@ -2206,7 +2337,7 @@ export class SyncConnection {
     const socket = this.ws;
     const jitter = Math.floor(Math.random() * 350);
     const visibilityStagger = bypassBackoff && this.backgroundReconnect
-      ? Math.floor(Math.random() * 250)
+      ? Math.floor(Math.random() * BACKGROUND_VISIBILITY_STAGGER_MAX_MS)
       : 0;
     const delay = bypassBackoff
       ? minimumDelayMs + visibilityStagger
@@ -2252,34 +2383,97 @@ export class SyncConnection {
   }
 
   private readonly handleVisibilityChange = () => {
-    if (!visible(this.documentRef)) this.hiddenAtMs = Date.now();
-    else this.handleReturn(this.networkChangedWhileHidden ? 0 : RETURN_QUIET_MS);
+    if (!visible(this.documentRef)) {
+      this.pendingForegroundResync = null;
+      if (this.hiddenAtMs === 0) this.hiddenAtMs = Date.now();
+    } else {
+      const online = this.networkChangedWhileHidden;
+      this.handleReturn(online ? 0 : RETURN_QUIET_MS, { online, skipCoalesce: online });
+    }
   };
 
   /** The network changed under the socket, so a link that spoke a second ago is tested too. */
   private readonly handleOnline = () => {
     this.networkChangedWhileHidden = !visible(this.documentRef);
-    this.handleReturn(0);
+    this.handleReturn(0, { online: true, skipCoalesce: true });
+  };
+
+  /**
+   * Window focus probes quiet connected sockets without treating blur as a
+   * hidden tab. A laptop can sleep with the page visible, so a longer silence
+   * also reads the open chats again once the link answers.
+   */
+  private readonly handleWindowFocus = () => {
+    if (!visible(this.documentRef)) return;
+    if (this.isConnected()) {
+      if (this.closeIfInboundStale(true)) return;
+      const quietDurationMs = this.lastInboundAtMs !== null
+        ? Date.now() - this.lastInboundAtMs
+        : Number.POSITIVE_INFINITY;
+      if (quietDurationMs >= RETURN_CONNECTED_PROBE_QUIET_MS) {
+        if (quietDurationMs >= RETURN_QUIET_MS) {
+          this.pendingForegroundResync ??= { hiddenMs: quietDurationMs, online: false };
+        }
+        this.testQuietLink(RETURN_CONNECTED_PROBE_QUIET_MS);
+      }
+    }
+  };
+
+  private readonly handlePageShow = (event: Event) => {
+    if (!visible(this.documentRef)) return;
+    const persisted = Boolean((event as PageTransitionEvent | undefined)?.persisted);
+    this.handleReturn(persisted ? 0 : RETURN_QUIET_MS, { online: persisted, skipCoalesce: persisted });
+  };
+
+  private readonly handlePageHide = () => {
+    this.pendingForegroundResync = null;
+    if (this.hiddenAtMs === 0) this.hiddenAtMs = Date.now();
   };
 
   /** The page is in front again, or the network is back: connect now, not when the backoff ends. */
-  private handleReturn(quietMs: number): void {
+  private handleReturn(
+    quietMs: number,
+    options: { online?: boolean; skipCoalesce?: boolean } = {},
+  ): void {
     if (!visible(this.documentRef)) return;
+    const now = Date.now();
+    // Only a live socket: one that closed while the page was hidden has no dial
+    // of its own, so this event can be the only one that starts it.
+    if (!options.skipCoalesce && this.isConnected() && now - this.lastReturnHandledAtMs < RETURN_EVENT_COALESCE_MS) {
+      return;
+    }
+    this.lastReturnHandledAtMs = now;
+    const hiddenMs = this.hiddenAtMs > 0 ? Math.max(0, now - this.hiddenAtMs) : 0;
+    this.hiddenAtMs = 0;
+    const online = options.online === true || this.networkChangedWhileHidden;
     this.networkChangedWhileHidden = false;
-    // A look at another tab for a moment changes no wait. Otherwise the waits so far were for a computer nobody could
-    // reach from here: start over, also for the wait after an attempt that runs now, or a link that drops now.
-    // A new network (no quiet time) is never brief, also when the clock of the computer went back.
-    const brief = quietMs > 0 && Date.now() - this.hiddenAtMs < quietMs;
+    // A look at another tab for a moment changes no offline backoff wait.
+    // Otherwise the waits so far were for a computer nobody could reach from
+    // here: start over, also for the wait after an attempt that runs now, or a
+    // link that drops now. A new network (no quiet time) is never brief.
+    const brief = !online && quietMs > 0 && hiddenMs < quietMs;
     if (!brief) this.backoffMs = BACKOFF_MIN_MS;
     if (this.isConnected()) {
       if (this.closeIfInboundStale(true)) return;
-      this.testQuietLink(quietMs);
+      const shouldResyncForeground = online || hiddenMs >= FOREGROUND_RESYNC_MIN_HIDDEN_MS;
+      const probeThresholdMs = online ? 0 : Math.min(quietMs, RETURN_CONNECTED_PROBE_QUIET_MS);
+      const quietDurationMs = this.lastInboundAtMs !== null ? now - this.lastInboundAtMs : Number.POSITIVE_INFINITY;
+      if (quietDurationMs >= probeThresholdMs) {
+        this.pendingForegroundResync = shouldResyncForeground ? { hiddenMs, online } : null;
+        this.testQuietLink(probeThresholdMs);
+      } else if (shouldResyncForeground) {
+        this.pendingForegroundResync = null;
+        this.emit("foregroundResumed", { hiddenMs, online });
+      } else {
+        this.pendingForegroundResync = null;
+      }
       const lease = this.latestHello?.relayAuthorization ?? null;
       if (lease) {
         this.beginRelayAuthorizationRefreshIfDue(this.connectionGeneration);
       }
       return;
     }
+    this.pendingForegroundResync = null;
     if (!this.environment || !this.shouldReconnect) return;
     if (this.pendingAttemptCancel !== null || this.status.state === "connecting") return;
     // No timer: the wait ended while the page was hidden, so the dial is due.
@@ -2322,6 +2516,7 @@ export class SyncConnection {
       clearTimeout(this.returnPing.timer);
       this.returnPing = null;
     }
+    this.pendingForegroundResync = null;
     if (this.backoffResetTimer) {
       clearTimeout(this.backoffResetTimer);
       this.backoffResetTimer = null;

@@ -4,7 +4,7 @@ description: "Chat with coding models for free on any plan, with no sign-in to a
 icon: "gift"
 ---
 
-DAEX has free models you can use right after you sign in to DAEX. There are two kinds. **OpenCode Zen** models need no account or key. **DAEX Free Models** are paid for by ads in their chats, and they share one daily allowance.
+DAEX has free models you can use right after you sign in to DAEX. **OpenCode Zen Free** needs no OpenCode account or key. [Go and paid Zen](/agents/pick-an-agent#opencode) require a Console key. **DAEX Free Models** are paid for by ads in their chats, and the model picker shows how each one uses your daily allowance.
 
 ## Use a free model
 
@@ -16,7 +16,7 @@ DAEX has free models you can use right after you sign in to DAEX. There are two 
     Click the **FREE** badge at the top of the left rail. Each row shows a **Free** or **Ads** tag.
   </Step>
   <Step title="Pick a model">
-    The first time you pick an ad-supported model, DAEX asks **Use DAEX Free Models?** Choose **Agree**. **Not now** keeps them off and asks again on your next pick.
+    In the United States outside California, when Global Privacy Control is off, DAEX Free Models start on without asking first. In California, Canada, the UK and Australia, or when Global Privacy Control is on, DAEX asks **Use DAEX Free Models?** first: choose **Agree** to start, or **Disable ads** to keep them off while keeping your typed message so you can turn ads on later, use Zen Free or pick another model.
   </Step>
 </Steps>
 
@@ -26,21 +26,13 @@ Your choice holds on every device you are signed in to.
 
 ## Models you can pick
 
-The picker lists these cheapest first. A cost label on each row says how fast the model uses your daily allowance.
-
-| Model | Made by | Uses your day |
-|---|---|---|
-| GLM 5.3 Flash | Z.ai | Very low |
-| DeepSeek V4.1 Flash 1214 | DeepSeek | Very low |
-| Muse Ember 1.1 | Meta | Low |
-| GPT-6.1 Terra | OpenAI | Medium |
-| GPT-6.2 Sol | OpenAI | High |
+Check the picker for the current list — currently 7 models on every plan (3 unlimited hosted models plus 4 daily-allowance models) and 3 additional models on Plus and above. Models marked **Unlimited** normally leave your daily allowance untouched. Heavy use can still draw on it. Other models share the daily allowance, and each row shows how quickly it uses that allowance.
 
 The picker shows the ones your account is offered, and the list can change. A newer version of a model replaces the older one in the list. Chats you started on the older one keep working.
 
 ## See what is left today
 
-You get one daily allowance for all DAEX Free Models, the same on every plan. It shows as **% left today** with a reset time in your own time zone, for example **Resets 7:00 PM**. The allowance resets at midnight UTC.
+On Free without a verified GitHub account or a saved card, some models have a smaller daily limit. It shows as **% left today** with a reset time in your own time zone, for example **Resets 7:00 PM**. The allowance resets at midnight UTC.
 
 You can read it in three places:
 
@@ -48,11 +40,11 @@ You can read it in three places:
 - In **Settings > DAEX Cloud**, under **DAEX Free Models**.
 - In the usage popup in the top bar.
 
-When it reaches 0%, DAEX says "You've used today's DAEX Free Models. They come back at midnight UTC." Pick another model, or wait for the reset. A heavier model empties the bar faster than a light one.
+At 0%, check the picker for models that are still available or wait for the reset.
 
 ## How ads pay for it
 
-Each chat on a DAEX Free Model shows a sponsored card after a reply. That is what pays for the model.
+When you send a message to a DAEX Free Model, DAEX can show a sponsored card while you wait for the reply. That is what pays for the model.
 
 - The card is made from your request and the agent's reply. Our ad partner, Gravity, may collect that chat information to improve its ads.
 - Because of this, use these models for work that is not private. Pick a model from your own plan for private code.
@@ -62,21 +54,23 @@ Ads here do not change the price of a cloud computer. The Ads switch in **Settin
 
 ## Where they work
 
-- **Chats only.** Terminal and CLI sessions can't show an ad, so they can't use these models.
+- **Chats only.** DAEX Free Models run only in chats, not in terminal or CLI sessions.
 - **US, Canada, the UK and Australia,** for now. DAEX checks where you are when you use a model.
 - **Any plan and any computer.** They work on your computer, on DAEX Cloud, on the web app and on the iPhone app. The iPhone needs tracking allowed for DAEX in iOS Settings > Privacy > Tracking.
 - **Chat open on screen.** They run only while you have the chat open in DAEX. Automations and chats nobody is watching get nothing.
 - **Chats of their own.** A chat that reports to another chat can't use them. Choose **Stop reports** on it, or start a new chat.
 
-## Unlock them
+## Raise your daily limit
 
-A Free-plan account with no card may see the models locked. Picking one opens **Unlock DAEX Free Models**.
+You do not need GitHub or a card to start using DAEX Free Models. On Free, some models have a smaller daily limit until you verify your account. Connecting a GitHub account under 30 days old never takes away access, and it counts as verified on its own once it turns 30 days old.
 
-1. Click **Connect GitHub** and approve. The GitHub account must be at least 30 days old, and not used by another DAEX account.
-2. Or click **Add a card (no charge)**. DAEX does not charge the card.
-3. Click **Check again** if the sheet does not update. Your pick goes through once the account unlocks.
+To get the full daily allowance:
 
-A paid plan unlocks them too.
+1. Connect an unused GitHub account that is at least 30 days old in **Settings > Integrations > GitHub**.
+2. Or add a payment card (no charge) in **Settings > DAEX Cloud**. DAEX does not charge the card.
+3. Or move to a paid plan.
+
+One free plan is allowed per GitHub account. If a GitHub account already gave its free plan to another DAEX account, switch to an unused GitHub account, add a card (no charge), or pick a paid plan.
 
 ## Turn them off
 

@@ -178,7 +178,7 @@ Under `apps/desktop/src/renderer/webclient/` unless noted.
 - `apps/desktop/src/shared/adeCloud/accountReader.ts`
   (`createAdeCloudAccountReader`): reads from the account and Git host.
 - `renderer/state/adeCloudTabs.ts`, `cloudSavedChats.ts`,
-  `cloudSavedChatsSync.ts`, `cloudSavedTerminals.ts`, `adeCloudChatQueue.ts`,
+  `cloudSavedChatsSync.ts`, `savedChatHelpers.ts`, `cloudSavedTerminals.ts`, `adeCloudChatQueue.ts`,
   `adeCloudLaneWake.ts`, `ownComputers.ts`, `renderer/lib/cloudMachineWake.ts`,
   `renderer/components/app/useWebTabsFollowComputers.ts`.
 
@@ -213,9 +213,12 @@ Under `apps/desktop/src/renderer/webclient/` unless noted.
 - `webclient/public/_headers` (CSP, caching), `_redirects` (SPA fallback),
   `_worker.js` + `_routes.json` (a removed chunk 404s with `no-store`, and
   `lib/staleChunkReload.ts` performs one immediate reload plus one bounded
-  25 s delayed edge-propagation retry from full-screen recovery boundaries,
-  while `withOptionalChunkImport` suppresses `vite:preloadError` reloads for
-  optional background chunks).
+  25 s delayed edge-propagation retry from explicit foreground recovery
+  boundaries—`WebClientBoot`, `WebClientRoot`, `RendererErrorBoundary`, active
+  `PageErrorBoundary`, `ContainedRenderBoundary`—never from global
+  `vite:preloadError` or `unhandledrejection`, while `SilentErrorBoundary`
+  isolates ambient/post-boot idle overlays so background chunks after a deploy
+  cannot reset an active workspace).
 - `apps/desktop/src/renderer/public/scene-frame.html`: the page chat scenes load
   in.
 
@@ -342,12 +345,20 @@ does not answer v2 in time gets a fresh legacy socket.
 
 ## Data strategy: no local DB
 
-Project reads are live round-trips to the binding's machine.
+Project reads are live round-trips to the binding's machine. A saved copy may
+show first, but the machine is always asked behind it.
 
 - **Caches are hints**: reads and file lists use a 3 s coalescing cache; PRs
   read one `prs.getMobileSnapshot`. A write clears its namespace.
+- **Session lists** (`adapter/sessionsPty.ts`, `infra/sessionListAnswer.ts`) send
+  the signature of the list the page holds. The computer answers "unchanged", the
+  changed rows, or the full list; an older one sends the full list. While the
+  link is down the held list answers, until a write or an invalidation.
 - **Invalidation**: `infra/invalidation.ts` maps tables to domains; the debounce
-  starts at the first hint, so steady activity cannot postpone a refresh.
+  starts at the first hint, so steady activity cannot postpone a refresh. A
+  project switch on the same socket refreshes only the project it opens, once
+  and before the switch resolves; the other projects' adapters stay quiet. Real
+  hints and reconnects still reach every adapter.
 - **Chats**: a chat opens on a 128 KiB tail; older pages load on demand. At most
   eight chat streams. The host holds live events while it captures a
   `chat_subscribe` snapshot, so none arrive early or get lost.
@@ -363,14 +374,38 @@ Project reads are live round-trips to the binding's machine.
   can touch git, `gh` and the Keychain).
 - **Browser storage** holds only UI state, pairings and the catalog paint cache
   (8 machines, 24 projects each, pruned by owner at boot), plus browser-only
-  preferences (`adapter/infra/localState.ts`).
-- **No saved lane lists.** A browser can be shared, so the web client saves no
+  preferences (`adapter/infra/localState.ts`), saved chat rows
+  (`state/cloudTranscriptDiskCache.ts`, secrets removed) and the saved lists
+  below.
+- **Saved lists, one account at a time** (`sync/domainCache.ts`, IndexedDB).
+  The Work and lane rosters, the PR list and chat summaries show from the last
+  visit, then the machine's answer replaces them. A browser can be shared, so
+  each row names its account: a sign-out clears the store in every open tab,
+  another account's rows are deleted at boot, and nothing is saved while
+  signed out. Rows expire after seven days; 200 rows or 12 MB at most, per tab
+  until the next load. Only the machine's own answer is saved, never an
+  "unavailable" fallback. A dialog that reads a list once waits for the machine
+  (`adapter/infra/domainReads.ts`, `SavedListOptions`).
+- **No other saved lane lists.** The desktop's lane copies stay off here: no
   tab's lane list (`state/persistedLaneCache.ts`) and no copy of other
-  machines' lanes (`state/crossMachineLaneMemory.ts`), and drops any an older
-  build left. Account copies made through `accountScopedCopy` live in memory
+  machines' lanes (`state/crossMachineLaneMemory.ts`); any an older build left
+  are dropped. Account copies made through `accountScopedCopy` live in memory
   only here. On a sign-out or a change of account the in-memory caches of
   other machines' data are dropped as on the desktop
   (`state/accountOwnedCaches.ts`).
+- **Unchanged lists are not sent again.** `lanes.list` and `prs.list` take
+  `conditional` and `ifNoneMatch`; the machine answers `notModified` when its
+  signature is the same. An older machine ignores both and sends the full list.
+- **A switch keeps the socket** when the machine has
+  `features.projectSwitchInPlaceV1`: the client waits for
+  `project_host_changed`, then moves. Without the feature, or with no answer in
+  time, it dials again. A `project_host_changed` with no request id means the
+  socket moved to another project's host: requests in flight fail at once, and
+  chats of other projects (Scout chats too) subscribe again.
+- **Back in front**, a quiet link is tested first. After three seconds hidden
+  the page reads its open chats again from their last row (`onResync`). A
+  machine with no connection is dialed after ten seconds hidden, or at once
+  when the network returns.
 - **A project switch shows only the front project.** The desktop keeps parked
   project surfaces and their Lanes and PRs pages mounted; the web client
   renders only the project in front (`App.tsx`), so a switch back mounts the
@@ -380,6 +415,26 @@ Project reads are live round-trips to the binding's machine.
 - Sub-protocols: `command`, `file_request`, `chat_subscribe`,
   `terminal_subscribe`, `project_catalog` / `project_switch_request`, and
   personal chats with `chatScope: "personal"`.
+
+## API keys on Home and in projects
+
+For account-wide Cloud key reads, `accountKeyHosts.ts` uses an existing
+connection. It keeps the computer that answered when possible, trying
+personal computers before awake Cloud computers on a fresh read. With
+no connected computer it asks the person to connect one. Reading settings
+never wakes a sleeping computer.
+
+The key editor binds changes to the account and computer that opened it.
+An account change hides the old key details. A change of computer can
+require reopening the sheet. A save already sent may finish on its original
+computer, but its completion cannot start sign-in for another account.
+Project-specific commands keep their project even when an account read
+can use another available project on the same computer.
+
+A failed sign-in refresh can leave computer names on screen. The picker
+waits for a confirmed directory read before offering keys that depend on
+a computer's sharing settings. A late reply from an earlier session or
+an older request cannot replace a newer result.
 
 <a id="ade-cloud-reads"></a>
 
@@ -493,6 +548,45 @@ npm --prefix apps/desktop run dev:webclient    # Vite on port 5174
   `/open?type=lane&id=<uuid>` parses; `/pair` and `/hub` land on Home;
   `/linear-return` says "Nothing to finish here".
 
+### Recovery after a web deployment
+
+A tab can still request a previous build's assets after a deploy. The worker
+returns a 404 for those missing files. An optional feature such as a survey
+can fail to load without interrupting the workspace. Global import errors no
+longer reload the page.
+
+Required routes and startup code still use bounded reloads. The boot code
+records stylesheet preload failures because Vite can treat a failed download
+as already loaded. For actions such as Rename that load code on click, the app
+offers a Reload button. An offline user gets a prompt to reconnect.
+
+The hosted app also preloads the launch gate and publishes the current account
+before rendering the workspace. Desktop keeps the same gate mounted when the
+first project opens.
+
+Run the following commands with Node 24+ and Chrome or Chromium installed.
+Set `CHROME_PATH` if the browser is in a custom location.
+
+```bash
+npm --prefix apps/desktop run build:webclient
+node scripts/perf/web/post-deploy-reset.mjs --assert
+```
+
+The harness uses a temporary browser profile, a synthetic account and a local
+server. It checks that background failures leave the workspace mounted, that
+a missing route or stylesheet can recover, and that signing out removes the
+workspace. Its timings include simulated network delays.
+
+### Reopening a workspace
+
+When a network outage interrupts startup, the web client remembers the
+project or Chats destination in the current tab for one more load. A different
+route on that load takes precedence and consumes the retry. Closing the tab,
+disconnecting the machine or signing out cancels it. A link that identifies
+only an account project waits for the directory to identify a specific copy.
+If opening that copy fails, opening the same checkout manually can still
+complete the link. A different machine or account cannot consume it.
+
 ## Known limitations
 
 - No OS notifications, web push, external editors, Finder reveal, native
@@ -506,16 +600,16 @@ npm --prefix apps/desktop run dev:webclient    # Vite on port 5174
   | Service | A computer online | No computer online |
   |---|---|---|
   | GitHub | the account's GitHub App; a token only in the desktop app | the same |
-  | Linear | browser sign-in and Disconnect; a pasted key only in the desktop app | status and reads |
-  | Jira | connect and disconnect | status and reads |
+  | Linear | browser sign-in, an API key and Disconnect | status and reads |
+  | Jira | connect and disconnect; create, edit, comment on and move issues | status and reads |
   | App Store Connect | connect, check and disconnect, through any connected computer | says that it needs one |
   | OpenCode, MCP servers | only in the desktop app | the same |
 
   A Linear or Jira change goes to the computer that Settings shows, or to another
   online computer with the project (`adapter/connectionWrites.ts`). A computer
   whose own command policy does not let a browser do it is an older DAEX: the page
-  says to update it, and the key is not sent. After a lost answer the page reads
-  the connection again.
+  dims the control and says to update it (`lib/changeBlocked.ts`), and nothing is
+  sent. After a lost answer the page reads the connection again.
 
   An agent's connect card in a chat takes a Linear, Jira or GitHub key here too:
   the chat's computer checks and saves it.

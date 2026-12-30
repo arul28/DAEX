@@ -578,9 +578,10 @@ this desktop's DAEX browser through the tunnel; nothing opens by itself.
 Many browser sign-ins send the browser back to `http://localhost:<port>`, and
 the program that waits there runs on the project's machine. The desktop app
 listens on that port here and passes the one callback through a port forward.
-Linear (the person's own and the agent install) and every OpenCode sign-in use
-it. The pages call the same runtime actions for every machine; main sees the
-start in `remoteRuntimeCallAction`.
+Linear (the person's own and the agent install) and OpenCode integrations
+with a localhost callback use it. Other OpenCode methods, such as device
+codes, need no port forward. The pages call the same runtime actions for
+every machine. Main sees the start in `remoteRuntimeCallAction`.
 
 - **The address comes from the sign-in link in the machine's own answer** (one
   `redirect_uri` on `localhost`, `127.0.0.1` or `[::1]` with a port, and one

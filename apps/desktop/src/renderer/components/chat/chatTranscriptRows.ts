@@ -1,4 +1,5 @@
 import { samePhasedTextItem } from "../../../shared/chatSnapshotBoundary";
+import { isQueuedSteer } from "../../../shared/chatUserMessageStatus";
 import { isRestartResumeScheduleId } from "../../../shared/chatAutoResume";
 import { isQuietAgentLedgerCommand, isQuietAgentLedgerToolCall } from "../../../shared/agentLedger";
 import {
@@ -56,7 +57,7 @@ import {
   type HostSleepNoticeShape,
 } from "../../../shared/hostSleepNotice";
 import { isLegacyProviderRetryNotice } from "../../../shared/providerRetryPresentation";
-import { recoveryHealthKey, turnHealthKey, isParentVisibleTranscriptEnvelope, isDroppedSteerDeliveryState, isSettledSteerDeliveryState, isSteerDeliveringNotice } from "../../../shared/chatTranscript";
+import { AGENT_DOWNLOAD_NOTICE_STATUS, recoveryHealthKey, turnHealthKey, isParentVisibleTranscriptEnvelope, isDroppedSteerDeliveryState, isSettledSteerDeliveryState, isSteerDeliveringNotice } from "../../../shared/chatTranscript";
 import {
   dropRedundantSpawnWakeDividers,
   foldSpawnWakeDividers,
@@ -118,6 +119,8 @@ export type ChatWorkLogEntry = {
   mcp?: NonNullable<Extract<AgentChatEvent, { type: "tool_call" }>["mcp"]>;
   args?: unknown;
   result?: unknown;
+  /** What a tool last said about how far it is. Shown only while it runs. */
+  progress?: string;
   output?: string;
   /** Characters cut from the front of a long live `output` (`LIVE_WORK_LOG_OUTPUT_MAX_CHARS`). */
   outputOmittedChars?: number;
@@ -1054,11 +1057,8 @@ type CollapseTranscriptContext = {
    */
   workLogRowIndexByCollapseKey: Map<string, number>;
   /**
-   * Text rows that a later fragment of the same message joined across a tool
-   * (or other) row because the row stopped inside open code or a provider item (see
-   * `continuedTextRowIndex`), keyed by row key, with the row count at that
-   * join. Once the code closed, the rest of the message keeps joining the row
-   * only while no row was added after it; a new tool row ends that.
+   * Text row key → newest visible row crossed by a continuation. Keep joining
+   * later fragments only until another visible row arrives.
    */
   continuedTextRowWatermarks: Map<string, string>;
   /**
@@ -1067,6 +1067,13 @@ type CollapseTranscriptContext = {
    * not exist; a context made for rows it did not build keeps the full scan.
    */
   rowIndexesComplete: boolean;
+  /**
+   * True when the passed events are a partial tail window (older pages exist
+   * before `events[0]`). Used to keep in-place steer lifecycle transitions
+   * (`processed` / `unprocessed`) whose original `accepted` row sits above the
+   * window from materializing as ghost bubbles at the bottom of the thread.
+   */
+  hasOlderHistory: boolean;
   /**
    * The two most recent {@link CollapseCheckpoint}s, oldest first. See
    * {@link collapseChatTranscriptEventsIncrementalWithContext}.
@@ -1152,7 +1159,7 @@ class RowKeyOrdinals {
 const COLLAPSE_CHECKPOINT_INTERVAL = 128;
 
 export function createCollapseTranscriptContext(
-  { rowIndexesComplete = false }: { rowIndexesComplete?: boolean } = {},
+  { rowIndexesComplete = false, hasOlderHistory = false }: { rowIndexesComplete?: boolean; hasOlderHistory?: boolean } = {},
 ): CollapseTranscriptContext {
   return {
     latestTodoItemsByTurn: new Map(),
@@ -1178,6 +1185,7 @@ export function createCollapseTranscriptContext(
     workLogRowIndexByCollapseKey: new Map(),
     continuedTextRowWatermarks: new Map(),
     rowIndexesComplete,
+    hasOlderHistory,
     checkpoints: [],
   };
 }
@@ -1224,6 +1232,7 @@ function cloneCollapseTranscriptContext(context: CollapseTranscriptContext): Col
     workLogRowIndexByCollapseKey: new Map(context.workLogRowIndexByCollapseKey),
     continuedTextRowWatermarks: new Map(context.continuedTextRowWatermarks),
     rowIndexesComplete: context.rowIndexesComplete,
+    hasOlderHistory: context.hasOlderHistory,
     checkpoints: [],
   };
 }
@@ -2193,6 +2202,7 @@ function isNonBlockingInterveningRow(row: ChatTranscriptRenderEnvelope): boolean
     type === "subagent_spawn_anchor"
     || type === "subagent_result_card"
     || type === "background_job_line"
+    || type === "scheduled_work_update"
     || type === "approval_request"
     || type === "system_notice"
     || type === "team_start"
@@ -2203,18 +2213,13 @@ function isNonBlockingInterveningRow(row: ChatTranscriptRenderEnvelope): boolean
   return isLeakedChildWorkLogRow(row);
 }
 
-/** True when two fragments under one `messageId` broke straight mid-word (e.g. `**ro` + `uted**`). */
-function isMidWordContinuation(previousText: string, nextText: string): boolean {
-  return /\p{L}$/u.test(previousText) && /^(?:\n\n)?\p{Ll}/u.test(nextText);
-}
+const BOLD_IDENTIFIER_END = /^[\p{L}\p{N}_]*\*\*/u;
 
-/** Key of the newest blocking (non-async) row at or before the end of `rows`, for continuation watermarks. */
-function lastBlockingRowKey(rows: readonly ChatTranscriptRenderEnvelope[]): string {
-  for (let i = rows.length - 1; i >= 0; i -= 1) {
-    const row = rows[i]!;
-    if (!isNonBlockingInterveningRow(row)) return row.key;
-  }
-  return "";
+/** A capital after a visible card may start a new sentence. Only join it
+ * when the two fragments complete a bold identifier, e.g. **Type + Script**. */
+function isMidSentenceContinuation(previousText: string, nextText: string): boolean {
+  return (/[\p{L}\p{N},] ?$/u.test(previousText) && /^ ?\p{Ll}/u.test(nextText))
+    || (/(?:^|[^\p{L}\p{N}_*])\*\*[\p{L}\p{N}_]+$/u.test(previousText) && BOLD_IDENTIFIER_END.test(nextText));
 }
 
 function stitchContinuedText(
@@ -2283,74 +2288,77 @@ function endedTurnTextRowIndex(
 }
 
 /**
- * The text row a fragment continues across the non-text rows after it (a
- * tool row that opened mid-reply, a reasoning row): the nearest earlier text
- * row of the same turn, when it continues the same phased provider item,
- * or the same message stopped inside an
- * open code span or fence, or a fragment continued it and no row was added
- * since. Splitting there leaves `` `0 `` in one bubble and `` 640` `` in the
- * next, and every code span after it inverted. A reply that ended cleanly
- * before the tool, or that goes on after a later tool row, starts a new row
- * after it. -1 otherwise.
+ * Try to join a fragment to the nearest earlier text row of the same turn.
+ * When retrying a split identifier, exclude the partial text row at the end.
+ * Keep the earlier row in place so indexes for intervening cards stay valid.
  */
-function continuedTextRowIndex(
-  rows: readonly ChatTranscriptRenderEnvelope[],
+function appendContinuedText(
+  rows: ChatTranscriptRenderEnvelope[],
   event: Extract<AgentChatEvent, { type: "text" }>,
   context: CollapseTranscriptContext | undefined,
-): number {
-  if (!getTextIdentity(event)) return -1;
+  end = rows.length,
+): boolean {
+  if (!getTextIdentity(event)) return false;
   let allInterveningNonBlocking = true;
   let hasLeakedChildIntervening = false;
   let interveningCount = 0;
+  let lastVisibleKey: string | undefined;
   let blockingRowsScanned = 0;
   let totalScanned = 0;
-  for (let index = rows.length - 1; index >= 0 && totalScanned < CONTINUED_TEXT_MAX_SCAN_ROWS; index -= 1) {
+  for (let index = end - 1; index >= 0 && totalScanned < CONTINUED_TEXT_MAX_SCAN_ROWS; index -= 1) {
     totalScanned += 1;
     const row = rows[index]!;
     const candidate = row.event;
-    if (candidate.type === "user_message" || candidate.type === "done") return -1;
+    if (candidate.type === "user_message" || candidate.type === "done") return false;
     if (candidate.type !== "text") {
+      // Automatic usage samples draw nothing. Preserve the same message
+      // across them even when the next delta begins a new paragraph.
+      const visible = rowDrawsVisibleItem(row);
+      if (candidate.type === "context_usage" && !visible) continue;
       interveningCount += 1;
+      if (visible) lastVisibleKey ??= row.key;
       if (isLeakedChildWorkLogRow(row)) {
         hasLeakedChildIntervening = true;
       }
       if (!isNonBlockingInterveningRow(row)) {
         allInterveningNonBlocking = false;
         blockingRowsScanned += 1;
-        if (blockingRowsScanned > ENDED_TURN_REPLY_SCAN_ROWS) return -1;
+        if (blockingRowsScanned > ENDED_TURN_REPLY_SCAN_ROWS) return false;
       }
       continue;
     }
-    if ((candidate.turnId ?? null) !== (event.turnId ?? null) || !shouldMergeTextRows(candidate, event)) return -1;
+    if ((candidate.turnId ?? null) !== (event.turnId ?? null) || !shouldMergeTextRows(candidate, event)) return false;
     // OpenCode multi-part messages share a `messageId` with distinct `itemId`s
     // (`msg:0`, `msg:2`) across real parent tool calls; keep those distinct.
     if (candidate.itemId && event.itemId && candidate.itemId !== event.itemId && !samePhasedTextItem(candidate, event)) {
-      return -1;
+      return false;
     }
     // Never cross a real parent tool row except for phased items, open code
     // spans, or an already-watermarked continuation. Across non-blocking rows:
     // - Leaked Antigravity `<uuid>:<callId>` child rows always stitch their
     //   interrupted `step-N` fragments back together.
     // - Other async rows (e.g. `subagent_spawn_anchor`, `approval_request`)
-    //   only stitch genuine mid-word continuations without a leading `\n\n`,
+    //   only stitch a word or a sentence they cut, without a leading `\n\n`,
     //   so post-anchor/post-approval paragraphs stay below those rows.
-    const stitchedAcrossLeakedChild = interveningCount > 0 && allInterveningNonBlocking && hasLeakedChildIntervening;
-    const midWordAcrossAsync =
-      interveningCount > 0
-      && allInterveningNonBlocking
-      && !/^\n\n/.test(event.text)
-      && isMidWordContinuation(candidate.text, event.text);
-    if (
-      samePhasedTextItem(candidate, event)
+    const continues = interveningCount === 0
+      || (allInterveningNonBlocking && (hasLeakedChildIntervening || isMidSentenceContinuation(candidate.text, event.text)))
+      || samePhasedTextItem(candidate, event)
       || markdownEndsInsideCode(candidate.text)
-      || stitchedAcrossLeakedChild
-      || midWordAcrossAsync
-    ) {
-      return index;
-    }
-    return context?.continuedTextRowWatermarks.get(row.key) === lastBlockingRowKey(rows) ? index : -1;
+      || (lastVisibleKey !== undefined && context?.continuedTextRowWatermarks.get(row.key) === lastVisibleKey);
+    if (!continues) return false;
+    if (lastVisibleKey !== undefined) context?.continuedTextRowWatermarks.set(row.key, lastVisibleKey);
+    rows[index] = {
+      ...row,
+      event: {
+        ...candidate,
+        text: stitchContinuedText(candidate.text, event.text, rows.slice(index + 1, end)),
+        ...(event.phase && !candidate.phase ? { phase: event.phase } : {}),
+        ...(event.replyTo && !candidate.replyTo ? { replyTo: event.replyTo } : {}),
+      },
+    };
+    return true;
   }
-  return -1;
+  return false;
 }
 
 function buildCollapseKey(
@@ -2429,7 +2437,9 @@ function buildToolWorkLogEvent(
         ? { detail: connectorAction }
         : titleFallback && titleFallback !== resolvedToolName ? { detail: titleFallback } : {}),
       ...(event.type === "tool_call" ? { args: event.args } : {}),
-      ...(event.type === "tool_result" ? { result: event.result } : {}),
+      ...(event.type === "tool_result"
+        ? event.progress ? { progress: String(event.result ?? "") } : { result: event.result }
+        : {}),
       // Provider web tools (Cursor, OpenCode, Claude WebSearch, …) carry their
       // hits as `sources`; the row lists them like a native web search.
       ...toolResultWebResults(event),
@@ -2649,6 +2659,8 @@ function mergeFileChanges(
 }
 
 function mergeWorkLogEntries(previous: ChatWorkLogEntry, next: ChatWorkLogEntry): ChatWorkLogEntry {
+  // Progress that comes after the end must not make the row run again.
+  if (next.progress !== undefined && previous.status !== "running") return previous;
   const merged = typeof previous.output !== "string" && typeof next.output !== "string"
     ? undefined
     : mergeWorkLogOutput(previous, next.output ?? "", next.outputMode);
@@ -3872,6 +3884,21 @@ export function appendCollapsedChatTranscriptEvent(
       }
       return;
     }
+    // A Codex steer's `processed` / `unprocessed` event is an in-place status
+    // transition appended at turn end (or on restart) for an earlier `accepted`
+    // bubble. When viewing a partial tail window (`hasOlderHistory`), the
+    // original `accepted` row lives above the window: appending this transition
+    // here would materialize an earlier user message at the bottom of the
+    // thread and then vanish it when the user scrolls up to load older history.
+    if (
+      context?.hasOlderHistory
+      && steerId
+      && existingIndex == null
+      && isQueuedSteer(event)
+      && (event.deliveryState === "unprocessed" || event.deliveryState === "unconfirmed" || event.deliveryState === "processed")
+    ) {
+      return;
+    }
     const wake = event.metadata?.scheduledWake;
     if (
       wake
@@ -4280,7 +4307,7 @@ export function appendCollapsedChatTranscriptEvent(
     if (previous?.event.type === "text" && shouldMergeTextRows(previous.event, event)) {
       const nextTurn = event.turnId ?? null;
       const nextItem = event.itemId ?? null;
-      rows[rows.length - 1] = {
+      const merged = {
         ...previous,
         timestamp: envelope.timestamp,
         // The merged row now carries this envelope's time, so its synthetic
@@ -4302,28 +4329,18 @@ export function appendCollapsedChatTranscriptEvent(
           ...(event.replyTo && !previous.event.replyTo ? { replyTo: event.replyTo } : {}),
         },
       };
+      // A flush may split "Script" from "**". Retry the interrupted word
+      // only when its closing delimiter arrives, using the same card rules.
+      const closing = event.text.includes("*") && BOLD_IDENTIFIER_END.exec(merged.event.text);
+      if (closing && closing[0].length > previous.event.text.length
+        && appendContinuedText(rows, merged.event, context, rows.length - 1)) {
+        rows.pop();
+      } else {
+        rows[rows.length - 1] = merged;
+      }
       return;
     }
-    // A provider item or open code span interrupted by a tool row
-    // joins its row in place, so no index moves.
-    const continuedIndex = previous ? continuedTextRowIndex(rows, event, context) : -1;
-    if (continuedIndex >= 0) {
-      const target = rows[continuedIndex]!;
-      if (target.event.type === "text") {
-        context?.continuedTextRowWatermarks.set(target.key, lastBlockingRowKey(rows));
-        const interveningRows = rows.slice(continuedIndex + 1);
-        rows[continuedIndex] = {
-          ...target,
-          event: {
-            ...target.event,
-            text: stitchContinuedText(target.event.text, event.text, interveningRows),
-            ...(event.phase && !target.event.phase ? { phase: event.phase } : {}),
-            ...(event.replyTo && !target.event.replyTo ? { replyTo: event.replyTo } : {}),
-          },
-        };
-        return;
-      }
-    }
+    if (previous && appendContinuedText(rows, event, context)) return;
     // The last words of a reply that a Stop cut: the turn's `done` went out
     // at once, and the provider flushed the rest of its stream after it
     // (live pass 15: Claude's "ander in l" showed as a turn of its own). They
@@ -4345,6 +4362,8 @@ export function appendCollapsedChatTranscriptEvent(
   }
 
   if (event.type === "system_notice") {
+    // "Initializing Codex…" is the live turn's working line, never a row.
+    if (event.status === AGENT_DOWNLOAD_NOTICE_STATUS) return;
     // Per-TURN, not per-previous-row: rows pushed between two copies of the same
     // notice (background job lines, work-log rows) used to break the adjacency
     // check and let the notice repeat. Replayed history self-heals — there is no
@@ -4934,9 +4953,13 @@ function appendCollapsedEventWithStamp(
 
 export function collapseChatTranscriptEventsWithContext(
   events: AgentChatEventEnvelope[],
+  options?: { hasOlderHistory?: boolean },
 ): CollapseTranscriptResult {
   const rows: ChatTranscriptRenderEnvelope[] = [];
-  const context = createCollapseTranscriptContext({ rowIndexesComplete: true });
+  const context = createCollapseTranscriptContext({
+    rowIndexesComplete: true,
+    hasOlderHistory: options?.hasOlderHistory === true,
+  });
   // Leave the pass with checkpoints one and two intervals behind the end, so
   // the first resend after opening a long chat replays a tail, not the chat.
   const olderCheckpointAt = events.length - 2 * COLLAPSE_CHECKPOINT_INTERVAL;
@@ -4950,8 +4973,11 @@ export function collapseChatTranscriptEventsWithContext(
   return { rows, context };
 }
 
-export function collapseChatTranscriptEvents(events: AgentChatEventEnvelope[]): ChatTranscriptRenderEnvelope[] {
-  return collapseChatTranscriptEventsWithContext(events).rows;
+export function collapseChatTranscriptEvents(
+  events: AgentChatEventEnvelope[],
+  options?: { hasOlderHistory?: boolean },
+): ChatTranscriptRenderEnvelope[] {
+  return collapseChatTranscriptEventsWithContext(events, options).rows;
 }
 
 /**
@@ -4967,12 +4993,23 @@ export function collapseChatTranscriptEventsIncrementalWithContext(
   previousEvents: AgentChatEventEnvelope[],
   previousRows: ChatTranscriptRenderEnvelope[],
   previousContext: CollapseTranscriptContext | null,
+  options?: { hasOlderHistory?: boolean },
 ): CollapseTranscriptResult {
-  if (events === previousEvents && previousContext) {
+  const hasOlderHistory = options?.hasOlderHistory === true;
+  if (
+    events === previousEvents
+    && previousContext
+    && previousContext.hasOlderHistory === hasOlderHistory
+  ) {
     return { rows: previousRows, context: previousContext };
   }
-  if (!previousEvents.length || events.length < previousEvents.length || !previousContext) {
-    return collapseChatTranscriptEventsWithContext(events);
+  if (
+    !previousEvents.length
+    || events.length < previousEvents.length
+    || !previousContext
+    || previousContext.hasOlderHistory !== hasOlderHistory
+  ) {
+    return collapseChatTranscriptEventsWithContext(events, { hasOlderHistory });
   }
 
   // History is not strictly append-only: a provider can resend a tool call
@@ -5012,7 +5049,7 @@ export function collapseChatTranscriptEventsIncrementalWithContext(
       }
       return { rows, context };
     }
-    return collapseChatTranscriptEventsWithContext(events);
+    return collapseChatTranscriptEventsWithContext(events, { hasOlderHistory });
   }
 
   const rows = previousRows.slice();

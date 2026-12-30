@@ -4,11 +4,17 @@ import SwiftUI
 
 /// Where new chats go, as one account's badge (desktop `ProviderAccountsPanel`):
 /// "Next chat" on smart balance's next pick, "New chats" on the default when
-/// smart balance is off. Nil for every other account, and for one that cannot
-/// take chats (signed out, broken, or a copy of another login).
-func providerAccountRoutingBadge(_ account: ProviderAccount, smartBalance: Bool, isNext: Bool) -> String? {
+/// smart balance and API-key preference are off. Nil for every other account,
+/// and for one that cannot take chats (signed out, broken, or a copy of another login).
+func providerAccountRoutingBadge(
+  _ account: ProviderAccount,
+  smartBalance: Bool,
+  preferApiKey: Bool = false,
+  isNext: Bool
+) -> String? {
   guard account.canTakeChats else { return nil }
   if smartBalance { return isNext ? "Next chat" : nil }
+  if preferApiKey { return nil }
   return account.isDefault ? "New chats" : nil
 }
 
@@ -19,17 +25,8 @@ func providerAccountRoutingBadge(_ account: ProviderAccount, smartBalance: Bool,
 /// a section hint, which wraps as far as it needs.
 enum ProviderAccountRoutingCopy {
   static let smartBalanceOn = "New chats go to the account with the most weekly room to use before it resets. A chat at a limit moves to one with room."
-  static let autoStart = "When a window ends, one tiny request on the cheapest model starts the next. \(Brand.name) logs each one with its cost."
   /// One line, for a row beside a switch.
   static let smartBalanceOnShort = "Chats go to the account with the most room left."
-  /// One line, for a row beside a switch.
-  static let autoStartShort = "One tiny request starts the next window when one ends."
-}
-
-/// The provider has a 5-hour window on this machine, so auto-start means
-/// something (desktop `providerOffersAutoStart`).
-func providerAccountOffersAutoStart(_ provider: ProviderAccountProvider, snapshot: MobileUsageQuotaSnapshot?) -> Bool {
-  (snapshot?.windows ?? []).contains { $0.provider == provider.rawValue && $0.windowType == "five_hour" }
 }
 
 // MARK: - Account settings
@@ -194,7 +191,7 @@ struct ProviderAccountCompactionPage: View {
               autoKey: \.subagentAtTokensAuto,
               title: "Subagents compact at",
               hint: subagentHint(custom),
-              autoLabel: "Same as the main chat"
+              autoLabel: "Same as main"
             )
           } else {
             ADESettingsRow(title: "Compact at", hint: "Token count, capped at the model's window. Empty is Auto.") {
@@ -232,7 +229,7 @@ struct ProviderAccountCompactionPage: View {
     autoLabel: String
   ) -> some View {
     let value = custom[keyPath: key]
-    return ADESettingsRow(title: title, hint: hint) {
+    return ADESettingsRow(title: title, hint: hint, hintLineLimit: nil) {
       ADEMenu {
         // Auto is sent as null, so it overrides a token limit set on the provider.
         Button { var next = custom; next[keyPath: key] = nil; next[keyPath: autoKey] = true; save(account, next) } label: {
@@ -263,7 +260,8 @@ struct ProviderAccountCompactionPage: View {
       title: "After the cache expires",
       hint: isClaude
         ? "After an hour idle, or 5 minutes on the 5-minute cache. In Always, \(Brand.name) also compacts a large chat 54 minutes in, while the cache is still warm."
-        : "OpenAI's prompt cache lasts 30 minutes, so the pill offers to compact a large chat once it is idle that long. Nothing runs on its own."
+        : "OpenAI's prompt cache lasts 30 minutes, so the pill offers to compact a large chat once it is idle that long. Nothing runs on its own.",
+      hintLineLimit: nil
     ) {
       ADEMenu {
         ForEach(choices, id: \.value) { choice in
@@ -313,6 +311,268 @@ struct ProviderAccountCompactionPage: View {
 }
 
 
+// MARK: - The default and the switches of one computer
+
+/// What new chats on one computer start on, from the computer's own registry
+/// and the account's saved choices. Both account pages use it.
+struct ProviderAccountChoices {
+  let connections: SettingsAgentConnections
+  let provider: ProviderAccountProvider
+  let accounts: [ProviderAccount]
+  let settings: ProviderAccountSettings?
+  let loaded: Bool
+  let choice: ProviderApiKeyChoice
+  /// The provider's own key, only while it is on this computer.
+  let key: AccountProviderKeySummary?
+
+  var smart: Bool { provider != .codex && settings?.smartBalance == true }
+  /// New chats are set to use a key that can't start one.
+  private var stopped: Bool { choice.missing || (choice.rejected && settings?.prefersApiKey == true) }
+
+  func selection(_ account: ProviderAccount) -> ConnectionSelection {
+    .account(connections.agent, instanceId: account.id)
+  }
+
+  /// The exact key this computer uses. A different key of its own has its own
+  /// version, and none when the computer doesn't report it.
+  var keySelection: ConnectionSelection? {
+    key.map { .key(provider.nativeApiKeyProvider, keyVersion: $0.keyVersion) }
+  }
+
+  func isOn(_ account: ProviderAccount) -> Bool { connections.isOn(selection(account).id) }
+
+  /// What the computer itself starts new chats on. Nil while Smart switching
+  /// picks, or while nothing can start.
+  private var registryDefault: ConnectionSelection? {
+    if choice.inUse { return keySelection }
+    if smart || stopped { return nil }
+    return accounts.first(where: \.isDefault).map(selection)
+  }
+
+  var current: ConnectionSelection? { connections.apiDefault ?? registryDefault }
+
+  func role(_ selection: ConnectionSelection) -> SettingsConnectionStrip.Role {
+    guard current?.id == selection.id else { return .none }
+    // The key was replaced after the person made it the default.
+    if let saved = connections.savedDefault, saved.id == selection.id, selection.keyVersion != nil, !saved.matches(selection) {
+      return .confirm
+    }
+    return .isDefault
+  }
+
+  /// The tag on a login's row. "Default" once the account keeps the choice.
+  func badge(_ routingBadge: String?, for account: ProviderAccount) -> String? {
+    guard connections.offered, routingBadge != nil else { return routingBadge }
+    guard connections.apiDefault == nil, isOn(account) else { return nil }
+    return smart ? routingBadge : "Default"
+  }
+
+  func name(_ id: String?, masked: Bool) -> String? {
+    guard let id else { return nil }
+    if id == keySelection?.id { return key?.label }
+    if let row = connections.used.first(where: { $0.connectionId == id }) { return row.item.name }
+    return accounts.first { selection($0).id == id }?.displayName(masked: masked)
+  }
+
+  /// The source tabs of the logins and the provider's own key.
+  func sources(masked: Bool) -> [SettingsConnectionSource] {
+    var sources = [SettingsConnectionSource(
+      id: connections.agent.accountSource,
+      label: provider == .claude ? "Claude subscriptions" : "ChatGPT subscriptions",
+      options: accounts.filter { $0.sameLoginAs == nil && $0.canTakeChats }.map {
+        .init(selection: selection($0), label: $0.displayName(masked: masked), off: !isOn($0))
+      }
+    )]
+    if let keySelection, let key, choice.usable {
+      sources.append(SettingsConnectionSource(
+        id: keySelection.source, label: provider == .claude ? "Anthropic API" : "OpenAI API",
+        options: [.init(selection: keySelection, label: key.label, off: !connections.isOn(keySelection.id))]
+      ))
+    }
+    return sources
+  }
+}
+
+/// What is wrong with the default of one computer, and the one press that
+/// settles it. Nothing here picks another account or key by itself.
+struct ProviderAccountDefaultNotices: View {
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
+  let choices: ProviderAccountChoices
+  @ObservedObject var writer: SettingsConnectionWriter
+  let placeName: String
+
+  var body: some View {
+    let connections = choices.connections
+    if let error = writer.error {
+      ADESettingsNotice(message: error, tone: .crit, dismiss: { writer.error = nil })
+    }
+    if connections.offered, choices.loaded {
+      if connections.onCloud {
+        ADESettingsNotice(
+          message: "On \(Brand.cloudName), \(choices.provider == .claude ? "Claude" : "ChatGPT") subscriptions run in the CLI only. Chats need an API key. A switch here applies to every cloud computer.",
+          tone: .neutral
+        )
+      }
+      let current = choices.current
+      if let current, !connections.isOn(current.id), !(connections.onCloud && current.id == choices.keySelection?.id) {
+        ADESettingsNotice(
+          message: "\(choices.name(current.id, masked: streamerMode) ?? "The default") is the default, and it is off for new chats. New chats wait until you turn it on or choose another default.",
+          tone: .warn,
+          actionTitle: connections.lockedReason == nil ? "Turn it on" : nil,
+          action: connections.lockedReason == nil ? { turnOn(current.id) } : nil
+        )
+      }
+      let pickable = choices.accounts.filter { $0.sameLoginAs == nil && $0.canTakeChats }
+      if choices.smart, connections.apiDefault == nil, !pickable.isEmpty, !pickable.contains(where: choices.isOn) {
+        ADESettingsNotice(
+          message: "Smart switching has no account to pick. Every account here is off for new chats. Turn one on, or choose another default.",
+          tone: .warn
+        )
+      }
+      if !connections.onCloud, connections.lockedReason == nil, let saved = connections.savedDefault,
+         connections.apiDefault == nil, saved.id != current?.id {
+        let used = choices.smart ? "Smart switching" : choices.name(current?.id, masked: streamerMode) ?? "no account"
+        ADESettingsNotice(
+          message: "The default on \(placeName) doesn't match the one saved in your account. It uses \(used). Your account has \(choices.name(saved.id, masked: streamerMode) ?? "another connection"). New chats wait until you confirm one.",
+          tone: .warn,
+          actionTitle: current == nil && !choices.smart ? "Clear saved default" : "Use \(used)",
+          action: {
+            Task {
+              if let current { await writer.shareDefault(current, connections, using: SyncService.shared) }
+              else { await writer.clearSharedDefault(connections, using: SyncService.shared) }
+            }
+          }
+        )
+      }
+    }
+  }
+
+  private func turnOn(_ id: String) {
+    guard let target = choices.connections.target, let syncService = SyncService.shared else { return }
+    Task { await writer.save(.enabled(target: target, id: id, enabled: true), using: syncService) }
+  }
+}
+
+/// The switch line under one login. A copy of another login is no choice of
+/// its own, and a signed-out one can't take a chat.
+struct ProviderAccountStrip: View {
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
+  let account: ProviderAccount
+  let choices: ProviderAccountChoices
+  @ObservedObject var writer: SettingsConnectionWriter
+  var busy = false
+  /// Nil: this login can't become the default here.
+  let onMakeDefault: (() -> Void)?
+
+  static func shows(_ account: ProviderAccount, _ choices: ProviderAccountChoices) -> Bool {
+    choices.connections.offered && account.sameLoginAs == nil && (account.canTakeChats || !choices.isOn(account))
+  }
+
+  var body: some View {
+    if Self.shows(account, choices), let syncService = SyncService.shared {
+      let selection = choices.selection(account)
+      SettingsConnectionStrip(
+        connections: choices.connections,
+        writer: writer,
+        syncService: syncService,
+        id: selection.id,
+        name: account.displayName(masked: streamerMode),
+        role: choices.role(selection),
+        taggedAbove: true,
+        busy: busy,
+        onMakeDefault: onMakeDefault
+      )
+    }
+  }
+}
+
+/// The switch line under the provider's own key.
+struct ProviderAccountKeyStrip: View {
+  let summary: AccountProviderKeySummary
+  let choices: ProviderAccountChoices
+  @ObservedObject var writer: SettingsConnectionWriter
+  var busy = false
+  let onMakeDefault: (() -> Void)?
+
+  var body: some View {
+    if choices.connections.offered, let selection = choices.keySelection, let syncService = SyncService.shared {
+      SettingsConnectionStrip(
+        connections: choices.connections,
+        writer: writer,
+        syncService: syncService,
+        id: selection.id,
+        name: summary.label,
+        role: choices.role(selection),
+        taggedAbove: true,
+        defaultBlocked: summary.isRejected ? summary.rejectionText
+          : choices.choice.smartBalance ? "Turn off Smart switching to use this API key for new chats." : nil,
+        busy: busy,
+        onMakeDefault: onMakeDefault
+      )
+    }
+  }
+}
+
+/// The saved API keys of Claude Code or Codex on one computer, beside its
+/// logins. They belong to the account, so they work while the computer is away.
+struct ProviderAccountSavedKeys: View {
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
+  let syncService: SyncService
+  let provider: ProviderAccountProvider
+  @ObservedObject var store: ProviderAccountsStore
+  /// The computer that can say which key it uses. Nil while it is away.
+  let host: ProviderAccountsHost?
+  /// Goes up when a key changed on the page.
+  var keysEpoch = 0
+  let machineKey: String?
+  let placeName: String
+  let machines: [IntegrationMachineOption]
+  var onToast: ((ADEToastMessage) -> Void)?
+  @ObservedObject private var saved = ApiConnectionsStore.shared
+  @StateObject private var apiKeys = AccountProviderKeysStore()
+
+  private var keysToken: String {
+    let link = host.map { "\(ObjectIdentifier($0))|\($0.providerAccountsConnected)" } ?? "none"
+    return "\(AccountService.shared.identity?.userId ?? "-")|\(link)|\(keysEpoch)"
+  }
+
+  var body: some View {
+    let agent: ConnectionHarness = provider == .claude ? .claude : .codex
+    let summary = apiKeys.summary(for: provider.nativeApiKeyProvider)?.keyInUse(isCloud: false)
+    let keySummary = summary?.availableHere == true ? summary : nil
+    let choices = ProviderAccountChoices(
+      connections: SettingsAgentConnections(agent: agent, machineKey: machineKey, placeName: placeName, machines: machines),
+      provider: provider,
+      accounts: store.accounts,
+      settings: store.settings,
+      loaded: store.loaded,
+      choice: providerApiKeyChoice(
+        provider: provider,
+        accounts: store.accounts,
+        settings: store.settings,
+        keyAvailableHere: keySummary != nil,
+        keysLoading: apiKeys.loading || !apiKeys.loaded,
+        keysError: apiKeys.keyReadError(for: provider.nativeApiKeyProvider),
+        useWhenSignedOut: keySummary?.useWhenSignedOut ?? true,
+        isRejected: keySummary?.isRejected == true
+      ),
+      key: keySummary
+    )
+    SettingsAgentKeysSection(
+      syncService: syncService,
+      agent: agent,
+      machineKey: machineKey,
+      placeName: placeName,
+      machines: machines,
+      ownSources: store.loaded ? choices.sources(masked: streamerMode) : [],
+      ownDefaultId: choices.current?.id,
+      defaultBlocked: choices.smart ? "Turn off Smart switching to make this the default for new chats." : nil,
+      onToast: onToast
+    )
+    .task(id: keysToken) { await apiKeys.load(using: host) }
+  }
+}
+
 // MARK: - Every login on one computer
 
 /// Every login of one provider on one computer, inside that provider's own
@@ -328,21 +588,137 @@ struct ProviderAccountsInlineSection: View {
   @ObservedObject var machine: ProviderAccountsMachine
   @ObservedObject var store: ProviderAccountsStore
   let machineName: String
+  /// Account machine key (or `IntegrationWhereScope.cloudKey` on Cloud) for 1-click "Use here".
+  var machineKey: String? = nil
+  var isCloudComputer = false
+  /// Options for the computer scope picker in the unified API key sheet.
+  var machineOptions: [IntegrationMachineOption] = []
+  /// The computer menu's line while nobody is signed in here and a key decides
+  /// it; nil when the accounts do.
+  var onSummaryChange: ((String?) -> Void)? = nil
+  /// A key was saved, removed, tested or given to another computer here.
+  var onKeysChanged: (() -> Void)? = nil
   /// The phone may change these on that computer right now.
   var canChange = true
+  @StateObject private var apiKeys = AccountProviderKeysStore()
+  @ObservedObject private var savedKeys = ApiConnectionsStore.shared
+  @StateObject private var writer = SettingsConnectionWriter()
   @State private var adding = false
   @State private var signIn: ProviderAccountSignInRoute?
   @State private var removing: ProviderAccount?
   @State private var signingOut: ProviderAccount?
+  @State private var keySheetMode: KeySheetMode?
   @State private var toast: ADEToastMessage?
 
+  private enum KeySheetMode: Identifiable {
+    case add
+    case manage(AccountProviderKeySummary)
+    var id: String {
+      switch self {
+      case .add: return "add"
+      case .manage(let summary): return "manage:\(summary.id)"
+      }
+    }
+  }
+
+  private var nativeKeyProvider: NativeApiKeyProvider { provider.nativeApiKeyProvider }
+  /// The key this place starts chats on.
+  private var keySummary: AccountProviderKeySummary? {
+    apiKeys.summary(for: nativeKeyProvider)?.keyInUse(isCloud: isCloudComputer)
+  }
+  private var targetScopeKey: String? { isCloudComputer ? IntegrationWhereScope.cloudKey : machineKey }
+  private var dismissTargetId: String { targetScopeKey ?? machineName }
+  private var keyAvailableHere: Bool {
+    guard let keySummary else { return false }
+    return isCloudComputer ? keySummary.availableOnCloud : keySummary.availableHere
+  }
+  /// The key has its own row here, with Manage or Use here on it, so the bar
+  /// above doesn't offer the same key a second time.
+  private var keyRowShown: Bool {
+    keySummary != nil && (keyAvailableHere || mutedKeyShown)
+  }
+  /// The cloud's key is managed at the top of its tab, for every cloud
+  /// computer at once, so one cloud computer never offers it.
+  private var mutedKeyShown: Bool {
+    !isCloudComputer && !apiKeys.isMutedDismissed(provider: nativeKeyProvider, targetId: dismissTargetId)
+  }
+  /// New chats are set to use a key that the provider refused, so they stop.
+  private func stoppedOnRejectedKey(_ choice: ProviderApiKeyChoice) -> Bool {
+    !isCloudComputer && choice.rejected && store.settings?.prefersApiKey == true
+  }
+  /// Opens on the account's key when there is one.
+  private func openKeySheet() {
+    if let existing = apiKeys.summary(for: nativeKeyProvider) {
+      keySheetMode = .manage(existing)
+    } else if apiKeys.canAddKey(nativeKeyProvider, using: machine.host) {
+      keySheetMode = .add
+    }
+  }
+  private var keyChoice: ProviderApiKeyChoice {
+    providerApiKeyChoice(
+      provider: provider,
+      accounts: store.accounts,
+      settings: store.settings,
+      keyAvailableHere: keyAvailableHere,
+      keysLoading: apiKeys.loading,
+      keysError: apiKeys.keyReadError(for: nativeKeyProvider),
+      useWhenSignedOut: keySummary?.useWhenSignedOut ?? true,
+      isRejected: keySummary?.isRejected == true,
+      isCloudComputer: isCloudComputer,
+      useForCloudChats: keySummary?.cloudChatsSettingOn == true
+    )
+  }
+  /// The account's choices beside this computer's own.
+  private var choices: ProviderAccountChoices {
+    ProviderAccountChoices(
+      connections: SettingsAgentConnections(
+        agent: provider == .claude ? .claude : .codex, machineKey: targetScopeKey, placeName: machineName, machines: machineOptions
+      ),
+      provider: provider,
+      accounts: store.accounts,
+      settings: store.settings,
+      loaded: store.loaded,
+      choice: keyChoice,
+      key: keyAvailableHere ? keySummary : nil
+    )
+  }
+  private var cloudKeyStartsChats: Bool { isCloudComputer && (keyChoice.inUse || choices.connections.apiDefault != nil) }
+  private var smartBalanceOn: Bool { keyChoice.smartBalance }
+  private var keySummaryLine: String? {
+    guard store.loaded, let keySummary, keyAvailableHere,
+          !store.accounts.contains(where: { $0.signedIn || $0.loginBroken == true }) else { return nil }
+    if keyChoice.inUse { return "API key" }
+    if keySummary.isRejected { return "Key rejected" }
+    return keySummary.useWhenSignedOut ? "API key" : nil
+  }
+  private var apiKeySelectedForNewChats: Bool { keyChoice.inUse }
+  private var hostTaskToken: String {
+    guard let host = machine.host else { return "nil" }
+    return "\(AccountService.shared.identity?.userId ?? "-")|\(ObjectIdentifier(host))|\(host.providerAccountsConnected)"
+  }
+
   var body: some View {
+    let choice = keyChoice
+    let choices = self.choices
+    let connections = choices.connections
     ADESettingsSection(
       store.accounts.isEmpty ? "Accounts" : "Accounts · \(providerAccountLoginCount(store.accounts))",
       hint: "Logins live on \(machineName). A running chat keeps the account it started on.",
       symbol: "person.2",
       tint: .violet
     ) {
+      if canChange, store.loaded {
+        ProviderAccountsActionBar(
+          addAccountTitle: "Add account",
+          addAccountBusy: adding,
+          addApiKeyTitle: keySummary == nil ? "Add API key" : "Manage API key",
+          addApiKeyDisabled: apiKeys.busy || machine.host == nil,
+          headerPlacement: true,
+          onAddAccount: { addAccount() },
+          onAddApiKey: isCloudComputer || keyRowShown
+            || (keySummary == nil && !apiKeys.canAddKey(nativeKeyProvider, using: machine.host)) ? nil : { openKeySheet() }
+        )
+      }
       if let error = store.errorMessage {
         ADESettingsNotice(
           message: error,
@@ -351,12 +727,74 @@ struct ProviderAccountsInlineSection: View {
           action: { Task { await store.load(refresh: true) } }
         )
       }
+      if choice.missing {
+        ADESettingsNotice(
+          message: "New chats are set to use an API key that isn't on this computer. Choose an account below, or add the key.",
+          tone: .warn
+        )
+      }
+      if stoppedOnRejectedKey(choice) {
+        ADESettingsNotice(
+          message: "New chats are set to use an API key that was rejected. Test or replace the key, or choose an account below.",
+          tone: .warn
+        )
+      }
+      if let keyError = apiKeys.keyReadError(for: nativeKeyProvider) {
+        ProviderKeyReadNotice(store: apiKeys, provider: nativeKeyProvider, host: machine.host, message: keyError)
+      }
+      ProviderAccountDefaultNotices(choices: choices, writer: writer, placeName: machineName)
       ADESettingsRows {
         if !store.loaded {
           ADESettingsLoadingRow(title: "Reading the logins on \(machineName)…")
         }
         ForEach(store.accounts) { account in
           accountRow(account)
+        }
+        if let keySummary {
+          let whereLabel = keySummary.whereScope.providerKeyWhereSummary(machines: machineOptions)
+          if keyAvailableHere {
+            VStack(alignment: .leading, spacing: 0) {
+              AccountProviderApiKeyCard(
+                summary: keySummary,
+                whereLabel: whereLabel,
+                activeBadge: !choice.inUse || connections.apiDefault != nil ? nil
+                  : !connections.offered ? "New chats"
+                  : choices.keySelection.map { connections.isOn($0.id) } == true ? (isCloudComputer ? "New Cloud chats" : "Default") : nil,
+                smartBalanceBlocksSelection: !isCloudComputer && choice.smartBalance,
+                // With the account's choices, "Make default" is on the line below.
+                canSelect: !isCloudComputer && canChange && !connections.offered
+                  && !choice.smartBalance && !choice.inUse && !choice.rejected,
+                busy: apiKeys.busy || store.loading,
+                canManage: canChange,
+                showsManualOnly: !isCloudComputer,
+                onSelect: { selectApiKeyForNewChats(keySummary) },
+                onTestConnection: machine.host?.supportsProviderAccountsAction("ai.testProviderApiKey") == true ? {
+                  testApiKey()
+                } : nil,
+                onManage: { openKeySheet() }
+              )
+              // The cloud's key has its switch at the top of its tab.
+              if !isCloudComputer {
+                ProviderAccountKeyStrip(
+                  summary: keySummary, choices: choices, writer: writer, busy: apiKeys.busy || store.loading || !canChange,
+                  onMakeDefault: { selectApiKeyForNewChats(keySummary) }
+                )
+              }
+            }
+          } else if mutedKeyShown {
+            AccountProviderApiKeyMutedCard(
+              summary: keySummary,
+              whereLabel: whereLabel,
+              placeName: machineName,
+              needsExplicitName: keySummary.whereScope.needsExplicitName(for: targetScopeKey, in: machineOptions),
+              busy: apiKeys.busy,
+              canUseHere: canChange && targetScopeKey != nil && machine.host != nil,
+              canManage: canChange && machine.host != nil,
+              onUseHere: { useApiKeyHere(keySummary) },
+              onManage: { openKeySheet() },
+              onDismiss: { apiKeys.dismissMuted(provider: nativeKeyProvider, targetId: dismissTargetId) }
+            )
+          }
         }
         if showsSmartBalance {
           switchRow(
@@ -365,23 +803,15 @@ struct ProviderAccountsInlineSection: View {
             tint: .teal,
             hint: smartBalanceHint,
             isOn: store.settings?.smartBalance ?? false
-          ) { value in Task { await store.setSmartBalance(value) } }
-        }
-        if providerAccountOffersAutoStart(provider, snapshot: machine.quota) {
-          switchRow(
-            "Auto-start 5-hour windows",
-            symbol: "timer",
-            tint: .amber,
-            hint: ProviderAccountRoutingCopy.autoStartShort,
-            isOn: store.settings?.autoStartWindows ?? false
-          ) { value in Task { await store.setAutoStartWindows(value) } }
+          ) { value in setSmartBalance(value) }
         }
         if store.settings?.ownLoginRemoved == true {
           ADESettingsRow(
             title: "Removed login hidden",
             hint: "Your original login on \(machineName) is hidden from \(Brand.name).",
             symbol: "eye.slash",
-            tint: .slate
+            tint: .slate,
+            symbolSize: 32
           ) {
             if canChange {
               Button("Use again") {
@@ -396,28 +826,57 @@ struct ProviderAccountsInlineSection: View {
             }
           }
         }
-        if canChange, store.loaded {
-          // No name to type: the account shows as the email it signs in with.
-          ADESettingsActionRow(
-            title: "Add a \(provider.title) account",
-            symbol: "plus",
-            disabled: adding,
-            action: { addAccount() }
-          )
-        }
       }
     }
-    .task {
-      if !store.loaded { await store.load() }
+    .task(id: "\(provider.rawValue):\(ObjectIdentifier(store)):\(hostTaskToken)") {
+      if !store.loaded && !store.loading { await store.load() }
       if machine.quota == nil { await machine.loadQuota() }
+      await apiKeys.load(using: machine.host)
+      if let syncService = SyncService.shared { await ApiConnectionsStore.shared.load(using: syncService) }
     }
+    .onAppear { onSummaryChange?(keySummaryLine) }
+    .onChange(of: keySummaryLine) { _, line in onSummaryChange?(line) }
+    .onDisappear { onSummaryChange?(nil) }
     .adeToast($toast)
-    .sheet(item: $signIn) { route in
-      ProviderAccountSignInSheet(account: route.account, host: machine.host) { email in
-        signIn = nil
-        toast = ADEToastMessage(text: streamerMode ? "Signed in" : email.map { "Signed in as \($0)" } ?? "Signed in")
-        Task { await store.refreshAfterSignIn(id: route.account.id) }
+    .sheet(item: $keySheetMode) { mode in
+      if let host = machine.host {
+        AccountProviderApiKeySheet(
+          provider: nativeKeyProvider,
+          host: host,
+          place: .init(name: machineName, scopeKey: targetScopeKey, isCloud: isCloudComputer),
+          machineOptions: machineOptions,
+          store: apiKeys,
+          existing: {
+            if case .manage(let summary) = mode { return summary }
+            return nil
+          }(),
+          onSaved: { _ in
+            toast = ADEToastMessage(text: "API key saved")
+            Task { await refreshAfterKeyChange() }
+          },
+          onRemoved: {
+            toast = ADEToastMessage(text: "API key removed")
+            Task { await refreshAfterKeyChange() }
+          }
+        )
       }
+    }
+    .sheet(item: $signIn, onDismiss: { Task { await store.load(refresh: true) } }) { route in
+      ProviderAccountSignInSheet(
+        account: route.account,
+        host: machine.host,
+        expectedEmail: route.expectedEmail,
+        onKeySaved: {
+          signIn = nil
+          toast = ADEToastMessage(text: "API key saved")
+          Task { await refreshAfterKeyChange() }
+        },
+        onDone: { email in
+          signIn = nil
+          toast = ADEToastMessage(text: streamerMode ? "Signed in" : email.map { "Signed in as \($0)" } ?? "Signed in")
+          Task { await store.refreshAfterSignIn(id: route.account.id) }
+        }
+      )
       .presentationDetents([.large])
     }
     .alert(
@@ -459,34 +918,56 @@ struct ProviderAccountsInlineSection: View {
   // MARK: Rows
 
   private func accountRow(_ account: ProviderAccount) -> some View {
-    NavigationLink {
-      ProviderAccountDetailPage(
-        machine: machine,
-        store: store,
-        accountId: account.id,
-        canChange: canChange,
-        routingBadge: routingBadge(account),
-        onSignIn: { signIn = ProviderAccountSignInRoute(account: $0) },
-        onRestoreReplaced: { restoreReplaced(account) }
+    let choices = self.choices
+    return VStack(alignment: .leading, spacing: 0) {
+      accountLine(account)
+        .padding(.bottom, ProviderAccountStrip.shows(account, choices) ? 8 : 12)
+      ProviderAccountStrip(
+        account: account, choices: choices, writer: writer, busy: store.busyAccountId != nil || !canChange,
+        onMakeDefault: canMakeDefault(account) ? { useForNewChats(account) } : nil
       )
-    } label: {
-      HStack(spacing: 10) {
-        ProviderAccountRow(
-          account: account,
-          ownerLabel: ownerLabel(account),
-          windows: providerAccountWindows(account, snapshot: machine.quota),
-          routingBadge: routingBadge(account),
-          busy: store.busyAccountId == account.id
-        )
-        .layoutPriority(1)
-        ADESettingsChevron()
-      }
-      .padding(.horizontal, ADEKit.inset)
-      .padding(.vertical, 12)
-      .frame(maxWidth: .infinity, alignment: .leading)
     }
-    .buttonStyle(ADEKitRowButtonStyle())
     .adeContextMenu { contextMenu(account) }
+  }
+
+  private func accountLine(_ account: ProviderAccount) -> some View {
+    HStack(spacing: 8) {
+      NavigationLink {
+        ProviderAccountDetailPage(
+          machine: machine,
+          store: store,
+          accountId: account.id,
+          canChange: canChange,
+          canChooseForNewChats: canUse(account),
+          routingBadge: routingBadge(account),
+          onMakeDefault: { useForNewChats(account) },
+          onSignIn: { signIn = ProviderAccountSignInRoute(account: $0) },
+          onRestoreReplaced: { restoreReplaced(account) }
+        )
+      } label: {
+        HStack(spacing: 10) {
+          ProviderAccountRow(
+            account: account,
+            ownerLabel: ownerLabel(account),
+            windows: providerAccountWindows(account, snapshot: machine.quota),
+            routingBadge: routingBadge(account),
+            busy: store.busyAccountId == account.id
+          )
+          .layoutPriority(1)
+          ADESettingsChevron()
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+      }
+      .buttonStyle(ADEKitRowButtonStyle())
+
+      if !isCloudComputer, !choices.connections.offered, apiKeySelectedForNewChats, canChange, account.canTakeChats {
+        Button("Use") { useForNewChats(account) }
+          .buttonStyle(ADEKitButtonStyle())
+          .disabled(store.busyAccountId == account.id)
+      }
+    }
+    .padding(.horizontal, ADEKit.inset)
+    .padding(.top, 12)
   }
 
   /// One switch for every login of this provider on this computer: what it
@@ -500,7 +981,7 @@ struct ProviderAccountsInlineSection: View {
     isOn: Bool,
     set: @escaping (Bool) -> Void
   ) -> some View {
-    ADESettingsRow(title: title, hint: hint, symbol: symbol, tint: tint) {
+    ADESettingsRow(title: title, hint: hint, symbol: symbol, tint: tint, symbolSize: 32) {
       Toggle(title, isOn: Binding(get: { isOn }, set: set))
         .labelsHidden()
         .tint(ADEColor.accent)
@@ -512,31 +993,32 @@ struct ProviderAccountsInlineSection: View {
 
   // MARK: State
 
-  /// Smart switching means something with two logins to spread chats over. It
-  /// stays while on, so it can be turned off (desktop `showSmartBalance`).
+  /// Smart switching means something for Claude with two logins to spread chats over.
+  /// Disabled for Codex (OpenAI Terms §3.1).
   private var showsSmartBalance: Bool {
-    providerAccountLoginCount(store.accounts) >= 2 || store.settings?.smartBalance == true
+    !cloudKeyStartsChats && provider != .codex && (providerAccountLoginCount(store.accounts) >= 2 || store.settings?.smartBalance == true)
   }
 
   private var smartBalanceHint: String {
     guard store.settings?.smartBalance == true else {
-      let fallback = store.accounts.first(where: \.isDefault)?.displayName(masked: streamerMode) ?? "the account marked New chats"
+      if apiKeySelectedForNewChats {
+        return "New chats use \(keySummary?.label ?? "your API key")."
+      }
+      let fallback = store.accounts.first(where: \.isDefault)?.displayName(masked: streamerMode) ?? "the default account"
       return "New chats use \(fallback)."
     }
     if store.accounts.filter(\.canTakeChats).count < 2 {
       return "Sign in a second account to spread chats across them."
     }
-    guard let next = store.accounts.first(where: isBalanceNext) else {
-      return ProviderAccountRoutingCopy.smartBalanceOnShort
-    }
-    return "\(ProviderAccountRoutingCopy.smartBalanceOnShort) Next: \(next.displayName(masked: streamerMode))."
+    // The account that is next carries the "Next chat" tag.
+    return ProviderAccountRoutingCopy.smartBalanceOnShort
   }
 
   @ViewBuilder
   private func contextMenu(_ account: ProviderAccount) -> some View {
     if canChange {
       if canUse(account) {
-        Button { useForNewChats(account) } label: { Label("Use for new chats", systemImage: "checkmark.circle") }
+        Button { useForNewChats(account) } label: { Label("Make default", systemImage: "checkmark.circle") }
       }
       Button { signIn = ProviderAccountSignInRoute(account: account) } label: {
         Label(account.hasLogin ? "Sign in again" : "Sign in", systemImage: "person.badge.key")
@@ -556,47 +1038,119 @@ struct ProviderAccountsInlineSection: View {
     }
   }
 
-  private func addAccount() {
+  private func addAccount(expectedEmail: String? = nil) {
     guard !adding else { return }
     adding = true
     Task {
       let created = await store.create()
       adding = false
-      if let created { signIn = ProviderAccountSignInRoute(account: created) }
+      if let created { signIn = ProviderAccountSignInRoute(account: created, expectedEmail: expectedEmail) }
     }
   }
 
   /// The account can become where new chats go, and is not already.
   private func canUse(_ account: ProviderAccount) -> Bool {
-    account.canTakeChats && (store.settings?.smartBalance == true || !account.isDefault)
+    choices.isOn(account) && canMakeDefault(account)
+  }
+
+  private func canMakeDefault(_ account: ProviderAccount) -> Bool {
+    !cloudKeyStartsChats && account.canTakeChats && (
+      (provider != .codex && store.settings?.smartBalance == true)
+      || (!isCloudComputer && choices.connections.apiDefault != nil)
+      || (!isCloudComputer && store.settings?.prefersApiKey == true)
+      || !account.isDefault
+    )
   }
 
   private func useForNewChats(_ account: ProviderAccount) {
     Task {
       if await store.useForNewChats(id: account.id) {
+        guard await writer.shareDefault(choices.selection(account), choices.connections, using: SyncService.shared) else { return }
         ADEHaptics.success()
         toast = ADEToastMessage(text: "New chats use \(account.displayName(masked: streamerMode))")
       }
     }
   }
 
+  private func selectApiKeyForNewChats(_ summary: AccountProviderKeySummary) {
+    guard !smartBalanceOn else { return }
+    Task {
+      if await store.setPreferApiKey(true, machineName: machineName) {
+        if let selection = choices.keySelection {
+          guard await writer.shareDefault(selection, choices.connections, using: SyncService.shared) else { return }
+        }
+        ADEHaptics.success()
+        toast = ADEToastMessage(text: "New chats use \(summary.label)")
+      }
+    }
+  }
+
+  private func useApiKeyHere(_ summary: AccountProviderKeySummary) {
+    guard let host = machine.host, let key = targetScopeKey else { return }
+    Task {
+      let nextWhere = summary.whereScope.addingMachine(key)
+      if await apiKeys.setWhere(provider: nativeKeyProvider, whereScope: nextWhere, using: host) != nil {
+        ADEHaptics.success()
+        toast = ADEToastMessage(text: "\(summary.label) enabled on \(machineName)")
+        await refreshAfterKeyChange()
+      }
+    }
+  }
+
+  private func testApiKey() {
+    guard let host = machine.host else { return }
+    Task {
+      if let result = await apiKeys.testProviderApiKey(provider: nativeKeyProvider, using: host) {
+        toast = ADEToastMessage(text: result.displayMessage)
+        if result.kind == .ok {
+          ADEHaptics.success()
+          await store.load(refresh: true)
+        }
+        onKeysChanged?()
+      }
+    }
+  }
+
+  private func refreshAfterKeyChange() async {
+    await store.load(refresh: true)
+    await apiKeys.load(using: machine.host)
+    onKeysChanged?()
+  }
+
   private func routingBadge(_ account: ProviderAccount) -> String? {
-    providerAccountRoutingBadge(account, smartBalance: store.settings?.smartBalance == true, isNext: isBalanceNext(account))
+    guard !cloudKeyStartsChats else { return nil }
+    return choices.badge(providerAccountRoutingBadge(
+      account,
+      smartBalance: provider != .codex && store.settings?.smartBalance == true,
+      preferApiKey: !isCloudComputer && (keyChoice.inUse || store.settings?.prefersApiKey == true),
+      isNext: isBalanceNext(account)
+    ), for: account)
+  }
+
+  /// Smart switching picks among the logins, so the saved default steps back.
+  /// Second, so a failure can't leave new chats on a login nobody chose.
+  private func setSmartBalance(_ on: Bool) {
+    Task {
+      await store.setSmartBalance(on)
+      guard on, !isCloudComputer, store.errorMessage == nil, store.settings?.smartBalance == true else { return }
+      await writer.clearSharedDefault(choices.connections, using: SyncService.shared)
+    }
   }
 
   /// Brings a replaced login back (desktop `restoreReplaced`). A copy of this
   /// account is the natural slot: signing it in to the replaced email makes
   /// two accounts again. Without one, a new account is added for it.
   private func restoreReplaced(_ account: ProviderAccount) {
+    let replacedEmail = account.replacedAccount?.email
     if let slot = store.accounts.first(where: { $0.sameLoginAs == account.id && !$0.isMachineLogin }) {
-      signIn = ProviderAccountSignInRoute(account: slot)
+      signIn = ProviderAccountSignInRoute(account: slot, expectedEmail: replacedEmail)
     } else {
-      addAccount()
+      addAccount(expectedEmail: replacedEmail)
     }
   }
 
   private func isBalanceNext(_ account: ProviderAccount) -> Bool {
-    guard store.settings?.smartBalance == true else { return false }
+    guard provider != .codex, store.settings?.smartBalance == true else { return false }
     return machine.quota?.balanceNext?.contains { $0.provider == account.provider && $0.instanceId == account.id } == true
   }
 

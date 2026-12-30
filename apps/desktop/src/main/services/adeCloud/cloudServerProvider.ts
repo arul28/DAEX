@@ -18,9 +18,11 @@ import {
   CLOUD_COMPUTER_PLATFORM_HEADER,
   CLOUD_PATHS,
   CLOUD_PHONE_PROVIDERS,
+  CLOUD_SAVE_FIRST_TIMEOUT_MS,
   cloudInstanceMacViewPath,
   type CloudCheckoutResult,
   type CloudInviteRedeemResult,
+  type CloudDeletedLane,
   type CloudLaneWithoutComputer,
   type CloudMacViewLink,
   type CloudCopyRecord,
@@ -50,10 +52,12 @@ import {
   type CloudSurveyRewardStatus,
   type CloudComputerSignInAnswer,
 } from "../../../../../account-directory/src/cloud/contract";
+import type { CloudLaneArchiveAnswer } from "../../../shared/cloudLaneLife";
 import type { CloudSignInAsk } from "../../../shared/cloudMachineActions";
 import {
   CLOUD_ACCESS_REFUSED,
   CloudProviderError,
+  type CloudRunnerLaneState,
   type CloudCreateInstanceInput,
   type CloudExecResult,
   type CloudInstance,
@@ -106,6 +110,7 @@ export type CloudServerProviderDeps = {
   logger?: { warn(event: string, meta?: Record<string, unknown>): void };
   /** The account this client is made for (`CloudProvider.account`, `cloudAccessKey`). */
   account: string;
+  wakeScope?: string;
   /** The account signed in now (`cloudAccessKey`): every call checks its token is still `account`'s. */
   signedInAccount?: () => string;
 };
@@ -119,6 +124,8 @@ export type CloudDeleteContext = {
   keepChats?: boolean;
   /** Delete only while the computer still rests from this rest (`backups.restedAt`); else 409 and nothing goes. */
   onlyIfRestedAt?: number;
+  /** With no new copy of the lane's work. Without it a person's delete saves it first; else 409 `work_not_saved` and nothing goes. */
+  withoutCopy?: boolean;
 };
 
 const BAD_RESPONSE = `${BRAND.CLOUD_NAME} answered with something ${BRAND.NAME} could not read.`;
@@ -221,6 +228,8 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
   }
 
   type RequestInitOptions = {
+    /** Check after authentication. Once sent, keep the reply for any late-start cleanup. */
+    beforeSend?: () => void;
     body?: unknown;
     timeoutMs?: number;
     signal?: AbortSignal;
@@ -255,6 +264,7 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
       // check, which every signed-in account polls: the id goes only to an
       // account ADE Cloud lets in.
       const computer = path === CLOUD_PATHS.access ? null : await deps.computer?.().catch(() => null) ?? null;
+      init.beforeSend?.();
       const controller = new AbortController();
       const timedOut = () => init.signal?.aborted
         ? new CloudProviderError("Cancelled.", "cancelled", 0)
@@ -365,6 +375,7 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
 
   return {
     account: deps.account,
+    wakeScope: deps.wakeScope,
 
     async accessEnabled(): Promise<boolean> {
       return record(await request("GET", "/cloud/access"))?.enabled === true;
@@ -454,14 +465,19 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
     },
 
     async deleteInstance(id: string, context?: CloudDeleteContext): Promise<void> {
+      const reason = context?.reason ?? "user";
+      const saves = reason !== "moved" && !context?.withoutCopy;
       await request("DELETE", instancePath(id), {
         body: {
           who: context?.who ?? deps.deviceName?.() ?? null,
-          reason: context?.reason ?? "user",
+          reason,
           ...(context?.keepLane ? { keepLane: { branchRef: context.keepLane.branchRef } } : {}),
           ...(context?.keepChats ? { keepChats: true } : {}),
           ...(typeof context?.onlyIfRestedAt === "number" ? { onlyIfRestedAt: context.onlyIfRestedAt } : {}),
+          // `saveFirst`: this app asks the person itself when the server couldn't save the lane's work.
+          ...(saves ? { saveFirst: true } : context?.withoutCopy ? { withoutCopy: true } : {}),
         },
+        ...(saves ? { timeoutMs: CLOUD_SAVE_FIRST_TIMEOUT_MS } : {}),
       });
     },
 
@@ -469,6 +485,20 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
       const moved = record(await request("POST", CLOUD_PATHS.runnerChat, { body: ask }))?.moved;
       if (typeof moved !== "number") throw new CloudProviderError(BAD_RESPONSE, "bad_response", 200);
       return { ok: true, moved };
+    },
+
+    async runnerChatsArchived(chatIds: readonly string[], archived: boolean): Promise<void> {
+      try {
+        await request("POST", CLOUD_PATHS.runnerChatsArchived, { body: { chatIds, archived } });
+      } catch (error) {
+        if (error instanceof CloudProviderError && error.status === 404) return;
+        throw error;
+      }
+    },
+
+    async runnerLane(laneId: string, state: CloudRunnerLaneState): Promise<void> {
+      // A temporary server rollback must not acknowledge a pending deletion.
+      await request("POST", CLOUD_PATHS.runnerLane, { body: { laneId, state } });
     },
 
     async listLanesWithoutComputer(): Promise<CloudLaneWithoutComputer[]> {
@@ -488,8 +518,37 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
       return body?.forgotten === true;
     },
 
-    async sleepInstance(id: string): Promise<string> {
-      return statusOf(await request("POST", instancePath(id, "sleep"), { body: {}, timeoutMs: LIFECYCLE_TIMEOUT_MS }), "sleeping");
+    async archiveLane(laneId: string, archived: boolean): Promise<CloudLaneArchiveAnswer> {
+      try {
+        await request("POST", `${CLOUD_PATHS.laneArchive}/${encodeURIComponent(laneId)}`, { body: { archived }, timeoutMs: LIFECYCLE_TIMEOUT_MS });
+        return "ok";
+      } catch (error) {
+        if (error instanceof CloudProviderError && error.status === 404) return "unsupported";
+        if (error instanceof CloudProviderError && error.code === "computer_awake") return "awake";
+        throw error;
+      }
+    },
+
+    async listDeletedLanes(): Promise<CloudDeletedLane[] | null> {
+      try {
+        const lanes = record(await request("GET", CLOUD_PATHS.deletedLanes))?.lanes;
+        return Array.isArray(lanes) ? lanes as CloudDeletedLane[] : [];
+      } catch (error) {
+        if (error instanceof CloudProviderError && error.status === 404) return null;
+        throw error;
+      }
+    },
+
+    async restoreDeletedLane(laneId: string): Promise<void> {
+      await request("POST", `${CLOUD_PATHS.deletedLanes}/${encodeURIComponent(laneId)}/restore`, { body: {} });
+    },
+
+    async removeDeletedLane(laneId: string): Promise<void> {
+      await request("DELETE", `${CLOUD_PATHS.deletedLanes}/${encodeURIComponent(laneId)}`);
+    },
+
+    async sleepInstance(id: string, beforeSend?: () => void): Promise<string> {
+      return statusOf(await request("POST", instancePath(id, "sleep"), { body: {}, timeoutMs: LIFECYCLE_TIMEOUT_MS, beforeSend }), "unknown");
     },
 
     async keepIdleComputer(id: string): Promise<void> {
@@ -518,7 +577,7 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
         ...(options?.origin === "mcp" ? { origin: "mcp" } : options?.adProof ? { adProof: options.adProof } : {}),
         ...(options?.cause ? { cause: options.cause } : {}),
       };
-      return statusOf(await request("POST", instancePath(id, "start"), { body, timeoutMs: LIFECYCLE_TIMEOUT_MS }), "running");
+      return statusOf(await request("POST", instancePath(id, "start"), { body, timeoutMs: LIFECYCLE_TIMEOUT_MS, beforeSend: options?.beforeSend }), "running");
     },
 
     async signInInstance(id: string, ask: CloudSignInAsk): Promise<CloudComputerSignInAnswer> {
@@ -860,25 +919,26 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
       await request("POST", CLOUD_PATHS.phoneChat, { body: { phoneId: input.phoneId, chatId: input.chatId } });
     },
 
-    async phoneStart(input): Promise<CloudPhoneStart> {
+    async phoneStart(input, beforeSend): Promise<CloudPhoneStart> {
       // `providers`: the phones this brain can drive; a server picks Revyl only for a brain that names it.
       // `launchValues`: this brain passes launch arguments and env values to every provider's launch.
       return await request("POST", CLOUD_PATHS.phone, {
         // Provider device boot (especially Revyl cold start + build metadata check) can exceed 20s;
         // match the Worker's start budget so desktop never times out while a billable phone is starting.
         timeoutMs: 135_000,
+        beforeSend,
         body: {
           ...(input.device ? { device: input.device } : {}),
           ...(input.attach ? { attach: true } : {}),
           ...(input.needs?.length ? { needs: input.needs } : {}),
           ...(input.builds?.length ? { builds: input.builds } : {}),
-          ...(input.missing ? { missing: input.missing } : {}),
           ...(input.slot && input.slot !== "default" ? { slot: input.slot } : {}),
           ...(input.strictProvider === true ? { strictProvider: true } : {}),
           ...(typeof input.maxMinutes === "number" && Number.isFinite(input.maxMinutes) && input.maxMinutes >= 1 ? { maxMinutes: Math.floor(input.maxMinutes) } : {}),
           ...(typeof input.dailyCapMinutes === "number" && Number.isFinite(input.dailyCapMinutes) && input.dailyCapMinutes >= 1 ? { dailyCapMinutes: Math.floor(input.dailyCapMinutes) } : {}),
           ...(input.appPackage ? { appPackage: input.appPackage } : {}),
           ...(input.buildVersion ? { buildVersion: input.buildVersion } : {}),
+          ...(input.artifact ? { artifact: input.artifact } : {}),
           providers: CLOUD_PHONE_PROVIDERS,
           launchValues: true,
         },

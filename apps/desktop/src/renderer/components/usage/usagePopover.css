@@ -464,16 +464,19 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  flex: none;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
   font-weight: 600;
   white-space: nowrap;
 }
 
 .usage-bento-pill[data-tone="hot"] { color: var(--kit-crit); }
-/* Some accounts out, others with room: amber, not the all-out red. */
+/* Some accounts or model pools out, others with room: amber, not the all-out red. */
 .usage-bento-pill[data-tone="warn"] { color: var(--kit-warn); }
 .usage-bento-pill[data-tone="hot"] > i,
 .usage-bento-pill[data-tone="warn"] > i {
+  flex: none;
   width: 5px;
   height: 5px;
   border-radius: 999px;

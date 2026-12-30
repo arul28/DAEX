@@ -22,6 +22,7 @@ import {
   type AccountActionPool,
 } from "./accountActionBridge";
 import { BRAND } from "../../../shared/brand";
+import { normalizeWhereScope } from "../../../shared/whereScope";
 import { isRecord } from "../../../shared/guards";
 
 export const ACCOUNT_VAULT_UNAVAILABLE_MESSAGE =
@@ -41,10 +42,12 @@ export type AccountVaultBridgeOptions = {
   getRootPath: () => string | null;
   /**
    * With no booted project, ask the brain's `accountVault.call` instead of
-   * answering unavailable. It opens the ADE Cloud and MCP registry items
-   * through a local desktop connection.
+   * answering unavailable. It opens only the items Settings uses, through a
+   * local desktop connection (`desktopMachineVaultService`).
    */
   machineFallback?: boolean;
+  /** What `list` asks `accountVault.call` for, when not the caller's scope. */
+  machineListScope?: string;
   logger?: { debug?(message: string, meta?: Record<string, unknown>): void };
 };
 
@@ -76,6 +79,10 @@ function toItem(value: unknown): AccountVaultItem | null {
     updatedAt,
     ...(refreshOwner !== undefined ? { refreshOwner } : {}),
     ...(value.deleted === true ? { deleted: true } : {}),
+    ...(typeof value.readable === "boolean" ? { readable: value.readable } : {}),
+    ...(value.withheld === true ? { withheld: true } : {}),
+    ...(value.where === null ? { where: null } : isRecord(value.where) ? { where: normalizeWhereScope(value.where) } : {}),
+    ...(typeof value.keyRevision === "string" && value.keyRevision ? { keyRevision: value.keyRevision } : {}),
     ...(typeof value.revision === "string" && value.revision ? { revision: value.revision } : {}),
   };
 }
@@ -100,6 +107,7 @@ export function createAccountVaultBridge(options: AccountVaultBridgeOptions) {
     getPool: options.getPool,
     getRootPath: options.getRootPath,
     ...(options.machineFallback ? { machineMethod: "accountVault.call" } : {}),
+    ...(options.machineListScope ? { machineListScope: options.machineListScope } : {}),
     logger: options.logger,
     decodeRow: toItem,
     rejectedMessage: ACCOUNT_VAULT_REJECTED_MESSAGE,
@@ -170,11 +178,13 @@ export function createAccountVaultBridge(options: AccountVaultBridgeOptions) {
     async setWhere(
       items: ReadonlyArray<AccountVaultWhereItemRef>,
       change: AccountVaultWhereChange,
+      options?: Pick<AccountVaultWriteOptions, "expectedAccountUserId">,
     ): Promise<AccountVaultResult<AccountVaultWhereAnswer>> {
       return await bridge.call(
         "setWhere",
         [items, change],
         (raw) => (raw === "ok" || raw === "unsupported" || raw === "stale" || raw === "unavailable" ? raw : "unavailable"),
+        options,
       );
     },
   };

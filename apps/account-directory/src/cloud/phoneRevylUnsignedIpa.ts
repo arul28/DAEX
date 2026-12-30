@@ -13,21 +13,25 @@
  */
 
 import { fail, json } from "./http";
+import { buildBundleId, buildDownloadLink } from "./phoneArtifacts";
 import {
   SCRIPT_START,
   buildCaches,
   buildRunning,
   claimBuild,
+  isSourceOf,
   parseSourceBuild,
   projectSteps,
   revylBuildWorkspace,
   startOnRunner,
   unclaimBuild,
+  REVYL_BUILD_MAX_SECONDS,
   xcodebuildWithMetalSteps,
+  type DeviceBuildGrant,
   type RevylBuildEnd,
   type RevylBuildInput,
 } from "./phoneRevylBuild";
-import { UUID, callParts, knownWorkspace, stringArg, workspaceApp, workspaceJson } from "./phoneRevylWorkspace";
+import { UUID, callParts, knownWorkspace, stringArg, workspaceApp, workspaceJson, type WorkspaceRow } from "./phoneRevylWorkspace";
 import { logCloud, type CloudEnv } from "./store";
 
 /** Revyl's longest step command (`RecipeStep.command` in its API). */
@@ -107,28 +111,17 @@ export async function routeRevylUnsignedIpa(
   userId: string,
   body: Record<string, unknown>,
   now: number,
-  { allowance, refusal, maxSeconds, onEnded }: {
-    allowance?: () => Promise<{ refusal: Response; maxSeconds?: undefined } | { refusal: null; maxSeconds: number }>;
-    refusal?: () => Promise<Response | null>;
-    maxSeconds?: () => Promise<number | undefined>;
+  { timeoutSeconds, mayBuild, onEnded }: {
+    timeoutSeconds?: number;
+    mayBuild?: () => Promise<DeviceBuildGrant>;
     onEnded: (end: RevylBuildEnd, job: string) => Promise<void>;
   },
 ): Promise<Response> {
   const { args } = callParts(body);
-  let timeoutSeconds: number | undefined;
-  if (allowance) {
-    const decision = await allowance();
-    if (decision.refusal) return decision.refusal;
-    timeoutSeconds = decision.maxSeconds;
-  } else {
-    const refused = refusal ? await refusal() : null;
-    if (refused) return refused;
-    timeoutSeconds = maxSeconds ? await maxSeconds() : undefined;
-  }
-  const place = await revylBuildWorkspace(env, userId, now);
-  if (place instanceof Response) return place;
-  const { workspace, app } = place;
-  const build = await parseSourceBuild(env, app, args);
+  // Validate source and build arguments before free-plan settlement or unverified network counting.
+  const known = await knownWorkspace(env, userId);
+  const knownApp = known?.app_id ?? null;
+  const build = await parseSourceBuild(env, knownApp, args);
   if (build instanceof Response) return build;
   if (build.prebuilt) {
     return fail("bad_request", "Unsigned .ipa builds compile from project source; omit prebuilt.", 400);
@@ -140,11 +133,33 @@ export async function routeRevylUnsignedIpa(
   if (new TextEncoder().encode(unsignedIpaCommand(input)).length > REVYL_STEP_COMMAND_MAX) {
     return fail("bad_request", "The folder or scheme path is too long for a cloud unsigned .ipa build.", 400);
   }
-  const claim = await claimBuild(env, workspace, null, now, onEnded, timeoutSeconds);
-  if (!claim) return buildRunning();
+  let resolvedTimeout = timeoutSeconds;
+  let free = false;
+  if (mayBuild) {
+    const allowed = await mayBuild();
+    if (allowed.refusal) return allowed.refusal;
+    resolvedTimeout = allowed.maxSeconds;
+    free = allowed.free;
+  }
+  let workspace: WorkspaceRow;
+  let app: string;
+  if (known && knownApp) {
+    workspace = known;
+    app = knownApp;
+  } else {
+    const place = await revylBuildWorkspace(env, userId, now);
+    if (place instanceof Response) return place;
+    ({ workspace, app } = place);
+    if (!isSourceOf(build.sourceKey, app)) {
+      return fail("bad_request", "source_key is the key build.upload_url answered.", 400);
+    }
+  }
+  const claimed = await claimBuild(env, workspace, { kind: "unsigned_ipa", reservedSeconds: resolvedTimeout ?? REVYL_BUILD_MAX_SECONDS, free }, now, onEnded);
+  if (typeof claimed === "string") return buildRunning();
+  const claim = claimed.id;
   const started = await startOnRunner(env, workspace, claim, revylUnsignedIpaRecipe(app, input), build.sourceKey, {
     clean: build.clean,
-    ...(timeoutSeconds !== undefined ? { timeoutSeconds } : {}),
+    timeoutSeconds: resolvedTimeout,
   });
   if (started.refused) await unclaimBuild(env, claim);
   const { answer } = started;
@@ -181,15 +196,11 @@ export async function routeRevylBuildDownloadUrl(
   if (build.status !== 200 || build.body?.app_id !== app) {
     return fail("build_not_found", "That build isn't one of this account's.", 404);
   }
-  const downloadUrl = typeof build.body?.download_url === "string" && build.body.download_url.startsWith("https://")
-    ? build.body.download_url
-    : null;
+  const downloadUrl = buildDownloadLink(build.body);
   if (!downloadUrl) {
     return fail("phone_unavailable", "The finished build has no downloadable .ipa artifact.", 502);
   }
-  const bundleId = typeof (build.body?.metadata as { bundle_id?: unknown } | undefined)?.bundle_id === "string"
-    ? (build.body!.metadata as { bundle_id: string }).bundle_id
-    : typeof build.body?.package_id === "string" ? build.body.package_id : null;
+  const bundleId = buildBundleId(build.body);
   return json({
     version_id: version,
     download_url: downloadUrl,

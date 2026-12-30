@@ -299,7 +299,7 @@ export function sessionAutoContinueAtUsageLimit(
  * cost of getting it wrong is an armed row that survives real user activity and
  * later fires an unattended prompt into the chat.
  */
-export const HOST_ONLY_CHAT_METADATA_KEYS = ["scheduledWake", "usageLimitResume"] as const;
+export const HOST_ONLY_CHAT_METADATA_KEYS = ["scheduledWake", "queuedWake", "usageLimitResume"] as const;
 
 /**
  * Resume after an ADE update restart.
@@ -697,10 +697,15 @@ export function restartInterruptedNotice(args: {
   announceThisTurn: boolean;
   hold: Exclude<RestartResumeHold, "awaiting_user"> | null;
   cancelledLine: string;
+  /** The continue is armed but waits: scheduled work is paused. */
+  paused?: boolean;
 }): string {
   const { hold, cancelledLine } = args;
   if (args.announceThisTurn) {
     return `${BRAND.NAME} restarted while this response was running. The interrupted turn was closed; the agent is told on this turn.${cancelledLine}`;
+  }
+  if (hold === null && args.paused) {
+    return `${BRAND.NAME} restarted while this response was running. Scheduled work is paused, so the agent waits. Resume scheduled work or send a message to continue.${cancelledLine}`;
   }
   if (hold === null) {
     return `${BRAND.NAME} restarted while this response was running. The agent picks up where it stopped.${cancelledLine}`;
@@ -893,9 +898,9 @@ export function isAwaitedCancelledWork(work: RestartCancelledWork): boolean {
 export const BACKGROUND_WORK_LOST_RESUME_PROMPT =
   `Background work you were waiting on was cut off before it reported back (${BRAND.NAME}'s notice above lists it). Re-run what you still need, then carry on; do not redo work that already finished.`;
 
-/** Starts a turn for a card the person answered after its agent moved on; the answer is the note before it. */
+/** A late card answer or availability update is in the note. The wake itself grants no permission. */
 export const CARD_ANSWER_WAKE_PROMPT =
-  "The person answered your question; the answer is in the note above. Continue with it.";
+  "Read the update in the note above and continue the pending work if it still applies.";
 
 /**
  * Sent as the turn that starts when a person hands a tool back to a scout that

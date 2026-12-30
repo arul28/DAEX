@@ -1,0 +1,42 @@
+---
+title: "v1.2.157"
+description: "Release notes for DAEX v1.2.157, December 28, 2026"
+---
+
+DAEX 1.2.157 lets you connect custom OpenAI-compatible and API key providers from desktop, Web and iPhone, name individual models and pick tested keys directly in chat.
+
+## New
+
+- Open Settings, Providers and API keys to add an OpenAI-compatible endpoint, Anthropic, Gemini, Azure OpenAI, Ollama or LM Studio and choose which computers can use it (#4197).
+- Give individual models optional nicknames, test public endpoints before starting a computer and find tested models in the API keys category below GitHub Copilot in the model picker (#4197).
+- Sign in to Claude Code in a private terminal on the computer where the chat runs (#4170).
+- Start CLI sessions on DAEX Cloud and return to the terminal even while the computer sleeps (#4162).
+
+## Improved
+
+- Choose a computer in Claude Code settings to see its accounts and sign-in options (#4188).
+- Chat and CLI sessions share a prompt box, tools, Work Tools pane and approval cards (#4159, #4160).
+- You can see which chats a lane or Lead deletion will affect before confirming, and Lead activity stays calmer across phases (#4157, #4164).
+- Claude Code and Codex read live usage and rate limits directly from their own tools for the selected account (#4152, #4166, #4176).
+- Chat Actions shows the next pending wake for the conversation (#4184).
+- When your chosen Mac is busy, DAEX waits and resumes without asking you to pick it again (#4197).
+
+## Fixed
+
+- Closing the device picker keeps your previous selection, and choosing No stops pending work until you retry or pick another device (#4189, #4197).
+- Checking a remote computer's status no longer adds an extra device icon to the chat header (#4197).
+- Codex keeps accounts from different workspaces separate when they share an email address (#4186).
+- Scheduled CLI work follows the session when you move it to another computer (#4177).
+- A declined side question goes back into the original empty composer (#4187).
+- Long chats stay responsive when cached history or a download fails, and OpenCode drops obsolete rewind points without losing earlier turns (#4165, #4185).
+- DAEX Cloud retries iPhone packing when a source file disappears mid-archive (#4200).
+
+## iOS
+
+- Manage API keys from Settings and pick tested models under API keys right below GitHub Copilot, even when your computers are offline (#4197).
+- Lead chats keep related workers grouped and show fewer routine updates (#4168, #4189).
+- Chat history and proof stay available across computers on slow connections, and launch uses less main-thread stack (#4163, #4172).
+
+## Linux
+
+- Git process creation runs off the Brain event loop so Linux workspaces stay responsive (#4201).

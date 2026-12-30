@@ -1,29 +1,33 @@
 /**
  * The sync's status (`provider_logins.status`): this computer's capture,
  * the account's sign-ins, each provider's state here, and on a cloud
- * computer what apply wrote. Reads only memory, the vault cache and the
- * marks file. Never a token, a key, a file's content or a hash.
+ * computer what apply wrote. Also checks the local Copilot and
+ * Muse logins, including the GitHub CLI status for Copilot.
+ * Returns no token, key, file content or hash.
  */
 
+import { inspectAntigravityCredentials } from "../ai/antigravityAuth";
+import { antigravityAccountLabel } from "../ai/antigravityStatusEmail";
 import { readAgentCliSavedLogin } from "../ai/authDetector";
-import { antigravityKeyringReadsQuietly } from "../ai/antigravityAuth";
-import { antigravityStatusEmail } from "../ai/antigravityStatusEmail";
 import {
   isProviderLoginProvider,
   type ProviderLoginApplied,
   type ProviderLoginLocalState,
   type ProviderLoginProvider,
+  type ProviderLoginProviderStatus,
   type ProviderLoginStatus,
 } from "../../../shared/types/providerLogins";
 import { PROVIDER_LOGIN_CARRY } from "./providerLoginCarry";
-import { readProviderLoginStatusParts } from "./providerLoginHooks";
+import { createGhCliStatus } from "./providerLoginGhCli";
 import { originId } from "./providerLoginPayload";
-import { APPLY_MESSAGES, accountGithubLogin, accountGithubVaultSummary, LOCAL_MESSAGES, LOCAL_STATE_RANK, OFF_MESSAGES, type SyncShared } from "./providerLoginSyncShared";
+import { APPLY_MESSAGES, accountGithubVaultSummary, isSavedKeySource, LOCAL_MESSAGES, LOCAL_STATE_RANK, OFF_MESSAGES, type SyncShared } from "./providerLoginSyncShared";
 import { BRAND } from "../../../shared/brand";
 
 export function createStatus(s: SyncShared) {
   const { deps, ctx, localStates, applyStates, ownerOff, jobs } = s;
   const { cloudSetting, captureOffReason, loadState, signInsFromVault } = s;
+
+  const ghCliStatus = createGhCliStatus(s);
 
   async function status(provider?: ProviderLoginProvider | null): Promise<ProviderLoginStatus> {
     const off = await captureOffReason();
@@ -35,22 +39,21 @@ export function createStatus(s: SyncShared) {
       .filter((signIn) => !provider || signIn.provider === provider);
     const accountUserId = deps.staticOff ? null : deps.accountUserId();
     const writtenBack = accountUserId ? loadState(accountUserId).writtenBack ?? {} : {};
-    const ghCli = !provider || provider === "copilot" ? await jobs.ghCliStatus() : null;
-    const ownLogins = new Map(await Promise.all((["copilot", "muse"] as const)
+    const ghCli = !provider || provider === "copilot" ? await ghCliStatus() : null;
+    const ownLogins = new Map<ProviderLoginProvider, NonNullable<ProviderLoginProviderStatus["ownLogin"]>>(await Promise.all((["copilot", "muse"] as const)
       .filter((own) => !deps.cloudComputer && (!provider || provider === own))
       .map(async (own) => {
         const { signedIn, account } = await readAgentCliSavedLogin(own, ctx.env);
         return [own as ProviderLoginProvider, { signedIn, account: account ?? null }] as const;
       })));
-    // Antigravity's sign-in only the OS store has: agy names it (no secret read
-    // here, and only where the store opens without asking the person: never a
-    // locked Linux keyring). Cached; a first read waits at most 3 s.
-    const agyAsked = (!provider || provider === "antigravity") && !deps.cloudComputer && !deps.staticOff;
-    const agyQuiet = agyAsked && await antigravityKeyringReadsQuietly().catch((error: unknown) => {
-      deps.logger.warn("provider_login.keyring_probe_failed", { provider: "antigravity", name: error instanceof Error ? error.name : "unknown" });
-      return false;
-    });
-    const agyEmail = agyQuiet ? await antigravityStatusEmail() : null;
+    if (!deps.cloudComputer && (!provider || provider === "antigravity")) {
+      const disk = await inspectAntigravityCredentials(ctx.env, { cachedKeysOnly: true, homeDir: ctx.homeDir, platform: ctx.platform });
+      const { accountEmail } = antigravityAccountLabel(disk.authenticated, disk.effectiveMethod, false, ctx.homeDir);
+      ownLogins.set("antigravity", {
+        signedIn: disk.authenticated, account: accountEmail,
+        authUnknown: disk.authUnknown ?? false, effectiveMethod: disk.effectiveMethod,
+      });
+    }
     const providers = PROVIDER_LOGIN_CARRY
       .filter((row) => !provider || row.provider === provider)
       .map((row) => {
@@ -64,11 +67,6 @@ export function createStatus(s: SyncShared) {
         let message = row.carry === "carried" && best.state !== "not_checked" ? LOCAL_MESSAGES[best.state] : row.message;
         const back = best.state === "written_back" && best.key ? writtenBack[best.key] ?? null : null;
         if (back) message = `Renewed by ${back.renewedBy}. ${BRAND.NAME} wrote the newer copy into the login file here.`;
-        const keychain = jobs.keychainStatus(row.provider, off, vault);
-        if (keychain?.key && !off) {
-          best = { state: "captured", key: keychain.key };
-          message = keychain.part.message;
-        }
         return {
           provider: row.provider,
           carry: row.carry,
@@ -78,10 +76,9 @@ export function createStatus(s: SyncShared) {
             key: best.key,
             ...(back ? { writtenBack: { at: new Date(back.at).toISOString(), renewedBy: back.renewedBy } } : {}),
           },
-          ...(keychain ? { keychain: best.state === "os_store" && agyEmail ? { ...keychain.part, account: agyEmail } : keychain.part } : {}),
           ...(row.provider === "copilot" && ghCli ? { ghCli } : {}),
           ...(ownLogins.has(row.provider) ? { ownLogin: ownLogins.get(row.provider) } : {}),
-          ...(row.provider === "copilot" ? { gitHubLogin: Boolean(vault && accountUserId && accountGithubLogin(vault)) } : {}),
+          ...(row.provider === "copilot" ? { gitHubLogin: false } : {}),
         };
       });
     return {
@@ -93,21 +90,20 @@ export function createStatus(s: SyncShared) {
         cloudComputer: deps.cloudComputer,
         lastPassAt: s.lastPassAt ? new Date(s.lastPassAt).toISOString() : null,
       },
-      cloud: { enabled: setting.enabled, inUse: { ...setting.inUse }, claude: { smartBalance: setting.smartBalance } },
+      cloud: { enabled: setting.enabled, inUse: { ...setting.inUse } },
       signIns,
       providers,
       offHere: jobs.offHereStatus(accountUserId, vault).filter((entry) => !provider || entry.provider === provider),
-      ...(!provider || provider === "codex" ? { codexAccounts: jobs.codexAccounts?.status(accountUserId, vault) ?? [] } : {}),
       ...(!provider ? { gitHub: vault && accountUserId ? accountGithubVaultSummary(vault) : { ghCli: false, pat: false } } : {}),
       applied: deps.cloudComputer && !deps.staticOff ? appliedStatus(provider ?? null) : null,
-      // Fields other packages add (P6: `claudePasses`), never the sync's own.
-      ...(deps.staticOff ? {} : await readProviderLoginStatusParts(provider ?? null)),
     };
   }
 
   function appliedStatus(provider: ProviderLoginProvider | null): ProviderLoginApplied[] {
     const entries = s.appliedCache?.applied ?? {};
-    const places = [...new Set([...applyStates.keys(), ...Object.keys(entries)])].sort();
+    const places = [...new Set([...applyStates.keys(), ...Object.keys(entries)])]
+      .filter((place) => entries[place]?.provider !== "opencode" || isSavedKeySource(entries[place]?.source))
+      .sort();
     return places
       .map((place): ProviderLoginApplied => {
         const placeProvider = place.startsWith("pi:") ? "pi" : place;

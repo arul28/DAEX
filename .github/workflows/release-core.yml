@@ -330,18 +330,64 @@ jobs:
           compression-level: 0
           retention-days: 7
 
-      # Once for every platform: the JS is the same bytes everywhere, and
-      # Sentry and PostHog pair frames with maps by debug ID. Never fails the
-      # job; both scripts skip without their token.
-      - name: Upload source maps to Sentry
+      # Uploaded as a short-lived artifact so `upload-js-sourcemaps` can run
+      # Sentry and PostHog uploads in parallel with platform packaging instead
+      # of holding up macOS/Windows/Linux builds on the critical path.
+      - name: Upload JS source maps for async upload
         if: ${{ !inputs.windows_proof }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: ade-js-sourcemaps-${{ inputs.release_tag }}
+          path: |
+            apps/desktop/dist/**/*.map
+            apps/ade-cli/dist/*.map
+            apps/desktop/package.json
+            apps/ade-cli/package.json
+          if-no-files-found: warn
+          retention-days: 1
+
+  # Once for every platform: the JS is the same bytes everywhere, and Sentry
+  # and PostHog pair frames with maps by debug ID. Runs in parallel with
+  # platform packaging so the ~1m10s upload stays off the critical path. Never
+  # fails the release; both scripts skip without their token.
+  upload-js-sourcemaps:
+    needs:
+      - build-js-layers
+    if: ${{ !inputs.windows_proof }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.target_ref }}
+          fetch-depth: 1
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Download the built JS
+        uses: actions/download-artifact@v8
+        with:
+          name: ade-js-build-${{ inputs.release_tag }}
+          path: .
+
+      - name: Download the JS source maps and stamped package metadata
+        uses: actions/download-artifact@v8
+        with:
+          name: ade-js-sourcemaps-${{ inputs.release_tag }}
+          path: apps
+
+      - name: Upload source maps to Sentry
         continue-on-error: true
         env:
           SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
           RELEASE_TAG: ${{ inputs.release_tag }}
         run: node scripts/sentry/sentry-release.mjs upload --version "$RELEASE_TAG" --dist shared
+
       - name: Upload source maps to PostHog
-        if: ${{ !inputs.windows_proof }}
         continue-on-error: true
         env:
           POSTHOG_PERSONAL_API_KEY: ${{ secrets.POSTHOG_PERSONAL_API_KEY }}

@@ -17,6 +17,7 @@
  * card keeps it through that sleep: the person answers it after the wake.
  */
 
+import { isLocalServiceDefect, reportBrainServiceProblem } from "../../sentry/brainServiceProblem";
 import type { CloudBackupSaveSummary } from "../../../../account-directory/src/cloud/contract";
 import type { AdeRuntime } from "../../bootstrap";
 import { noteCloudChatStoppedForRest, uploadPendingCloudChats } from "../cloudChats/cloudChatUploader";
@@ -170,6 +171,7 @@ async function prepare(args: Parameters<typeof prepareCloudComputerToStop>[0]): 
   const restMs = deadline - Date.now();
   const rest: { sessions: number; git: number; backups?: CloudBackupSaveSummary | null } = args.saveForRest && restMs > 3_000
     ? await args.saveForRest(restMs - 1_000).catch((error: unknown) => {
+        if (isLocalServiceDefect(error)) reportBrainServiceProblem("cloud_save", "pre_stop_defect");
         args.logger?.warn("cloud.prepare_stop_rest_save_failed", { error: error instanceof Error ? error.message : String(error) });
         return { sessions: 0, git: 0, backups: null };
       })

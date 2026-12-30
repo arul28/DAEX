@@ -347,7 +347,7 @@ func makeWorkChatEvent(from event: AgentChatEvent) -> WorkChatEvent {
   // link row needs cross-session navigation plumbing (resolve child in roster,
   // thread selection up from the transcript), which is out of scope here.
   case .systemNotice(let noticeKind, let message, let detail, let turnId, let steerId):
-    return .systemNotice(kind: noticeKind.rawValue, message: message, detail: prettyPrintedRemoteJSONValue(detail), turnId: turnId, steerId: steerId)
+    return workProviderNotice(kind: noticeKind.rawValue, message: message, detail: prettyPrintedRemoteJSONValue(detail), turnId: turnId, steerId: steerId)
   case .error(let message, let detail, let turnId, _, let errorInfo):
     let presented = workPresentedChatFailure(message: message, detail: detail, errorInfo: errorInfo)
     return .error(
@@ -617,7 +617,7 @@ func makeWorkChatEvent(from event: AgentChatEvent) -> WorkChatEvent {
     let duration = durationMs.map { $0 < 1000 ? "\($0)ms" : "\(($0 + 500) / 1000)s" }
     return .codexState(title: "Wait", message: duration.map { "Sleeping \($0)" } ?? "Sleeping", icon: "hourglass", turnId: turnId)
   case .codexThreadDeleted(_, let turnId):
-    return .codexState(title: "Thread", message: "Deleted upstream. Next message starts fresh.", icon: "exclamationmark.triangle", turnId: turnId)
+    return .codexState(title: "Codex chat", message: "Deleted upstream. Next message starts fresh.", icon: "exclamationmark.triangle", turnId: turnId)
   case .codexTurnStalled(
     let turnId,
     _,
@@ -709,7 +709,7 @@ func makeWorkChatEvent(from event: AgentChatEvent) -> WorkChatEvent {
   case .toolUseSummary(let summary, _, let turnId):
     return .toolUseSummary(text: summary, turnId: turnId)
   case .status(let turnStatus, let turnId, let message):
-    return .status(turnStatus: turnStatus.rawValue, message: message, turnId: turnId)
+    return .status(turnStatus: turnStatus.rawValue, message: workProviderStatus(message), turnId: turnId)
   case .reasoning(let text, let turnId, let itemId, let summaryIndex):
     return .reasoning(text: text, turnId: turnId, itemId: itemId, summaryIndex: summaryIndex)
   case .completionReport(let report, let turnId):
@@ -989,9 +989,49 @@ func workUnfinishedTurnBody(provider: String?) -> String {
   return "\(provider) stopped this turn before it could finish."
 }
 
+// Older Cloud hosts mislabeled a rejected API key as a signed-out CLI. The
+// warning, failure detail and structured payload can each echo part of a key.
+// Handle saved and live events before building any card or sign-in action.
+enum WorkBillingFailure: String {
+  case rejectedKey = "invalid_api_key"
+  case missingKey = "cloud_key_unavailable"
+  case subscription = "subscription_cli_only"
+
+  static func rejected(_ text: String) -> Bool {
+    let lower = text.lowercased()
+    return lower.contains("invalid_api_key") || lower.contains("incorrect api key provided")
+      || lower.contains("invalid x-api-key") || lower.contains("api_key_invalid")
+      || lower.contains("api key not valid") || lower.contains("rejected the api key")
+  }
+
+  static func read(message: String, detail: String?, info: RemoteJSONValue?) -> Self? {
+    if case .object(let fields)? = info, case .string("invalid_api_key")? = fields["credentialFailure"] {
+      return .rejectedKey
+    }
+    let text = message + " " + (detail ?? "")
+    if rejected(text) { return .rejectedKey }
+    if text.localizedCaseInsensitiveContains("subscriptions on DAEX Cloud can only run in a CLI session")
+      || text.localizedCaseInsensitiveContains("subscriptions on ADE Cloud can only run in a CLI session") { return .subscription }
+    return nil
+  }
+}
+
+func workProviderStatus(_ message: String?) -> String? {
+  guard let message, WorkBillingFailure.rejected(message) else { return message }
+  return "The provider rejected the API key."
+}
+
+func workProviderNotice(kind: String, message: String, detail: String?, turnId: String?, steerId: String?) -> WorkChatEvent {
+  if WorkBillingFailure.rejected(message) {
+    return .systemNotice(kind: kind, message: "The provider rejected the API key.", detail: nil, turnId: turnId, steerId: steerId)
+  }
+  return .systemNotice(kind: kind, message: message, detail: detail, turnId: turnId, steerId: steerId)
+}
+
 /// The agent an error says is signed out: `errorInfo.agentCli` with category
 /// `unauthenticated` (the host's classification, the same the desktop reads).
-func workSignedOutAgent(_ errorInfo: RemoteJSONValue?) -> String? {
+func workSignedOutAgent(_ errorInfo: RemoteJSONValue?, event: WorkChatEvent) -> String? {
+  if case .error(_, _, let category, _, _, _) = event, WorkBillingFailure(rawValue: category) != nil { return nil }
   guard case .object(let fields)? = errorInfo,
         case .object(let cli)? = fields["agentCli"],
         case .string(let category)? = cli["category"], category == "unauthenticated",
@@ -1034,6 +1074,15 @@ func workPresentedChatFailure(
   detail: String?,
   errorInfo: RemoteJSONValue?
 ) -> WorkPresentedChatFailure {
+  if let failure = WorkBillingFailure.read(message: message, detail: detail, info: errorInfo) {
+    let rejected = failure == .rejectedKey
+    return WorkPresentedChatFailure(
+      title: rejected ? "API key rejected" : "This subscription needs a CLI session",
+      body: rejected ? "Test or replace the key in Provider settings, or switch models."
+        : "Start a CLI session on \(Brand.cloudName) or switch this chat to another model.",
+      category: failure.rawValue, nextAction: "", technicalDetail: nil
+    )
+  }
   let category = workStructuredErrorCategory(from: errorInfo)
     ?? workErrorCategory(message: message, detail: detail)
   let isDiskFull: Bool = {

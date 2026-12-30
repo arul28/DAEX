@@ -30,6 +30,12 @@ enum BotsPreviewData {
   static let cloudResting = BotHomeView(kind: .cloud, label: Brand.cloudName, fleetKey: nil, live: false, offline: false, resting: true, accountMachineKey: nil)
   static let cloudLive = BotHomeView(kind: .cloud, label: Brand.cloudName, fleetKey: "fleet-cloud", live: true, offline: false, resting: false, accountMachineKey: "cloud-1")
 
+  /// `-scoutKey <eligible|on|missing|rejected|unknown>`: a DAEX Cloud scout on a
+  /// Claude model, with that answer for the account's key (`BotCloudKeys`).
+  static var keyBrain: BotBrain? {
+    BotCloudKeys.fixtureName.map { BotBrain(modelId: "anthropic/claude-opus-5-6", reasoningEffort: "high", useApiKey: $0 == "on" ? true : nil) }
+  }
+
   private struct Spec {
     var id: String
     var kind: String
@@ -75,6 +81,7 @@ enum BotsPreviewData {
         "createdBy": ["kind": "person"],
       ] as [String: Any])
       row("home", spec.home)
+      if spec.id == releaseId, let keyBrain { row("brain", keyBrain.json) }
       if let project = spec.project {
         row("project", ["origin": "https://github.com/arul/ade", "name": project])
       }
@@ -281,7 +288,7 @@ enum BotsPreviewData {
 struct BotsListPreviewScreen: View {
   @EnvironmentObject private var machineFleet: MachineFleet
   var empty = false
-  /// One computer of the person's own, focused, that is off.
+  /// One personal computer with an open checkout that is off.
   var ownComputerOff = false
   @StateObject private var live = BotScreenPreviewScreen.liveModel()
 
@@ -323,7 +330,8 @@ struct NewBotPreviewScreen: View {
   var body: some View {
     NewBotSheet(store: BotsStore.shared, onMade: { _ in }, fixtureHomes: BotsPreviewData.homeChoices, fixtureProjects: BotsPreviewData.projectChoices, fixtureLookOpen: lookOpen,
                 // `-scoutHomeCloud`: opens with DAEX Cloud picked, so its size row shows.
-                fixtureWhereId: ProcessInfo.processInfo.arguments.contains("-scoutHomeCloud") ? "cloud" : nil)
+                fixtureWhereId: ProcessInfo.processInfo.arguments.contains("-scoutHomeCloud") ? "cloud" : nil,
+                fixtureBrain: BotsPreviewData.keyBrain)
       .onAppear { BotsPreviewData.loadStore() }
   }
 }

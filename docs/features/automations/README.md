@@ -5,6 +5,12 @@ execution surface (an agent chat or a built-in action chain), an optional tool
 palette and output contract, and guardrails. They sit between the CTO
 (stateful, chat-driven) and raw cron (deterministic, no AI).
 
+Standalone unattended Automations, and their descendants, cannot use a Claude or
+ChatGPT/Codex subscription, on any computer. Choose an Anthropic or OpenAI API
+key, Bedrock, Vertex AI, a custom provider or another model provider. A Scout on
+the person's own computer follows Chat; a [Cloud Scout](../bots/README.md) needs
+the same kind of non-subscription route.
+
 There is no autonomous Linear intake: rules can react to Linear events or write
 to Linear as an action, but nothing auto-routes issues to agents.
 
@@ -196,6 +202,11 @@ new turn in an existing chat (default: the chat the rule came from). Runs queue
 per chat; a busy chat retries every 5 s for up to 30 minutes. A deleted chat
 fails the run.
 
+A webhook bound to a tracked CLI needs a free prompt. If the CLI is busy,
+the delivery fails before typing so it cannot count a previous turn as
+its own. A sign-in hold ends the wait with instructions to sign in on the
+machine running the CLI.
+
 ### built-in
 
 Steps (`AutomationActionType`): `create-lane`, `delete-lane`, `run-command`,
@@ -217,7 +228,7 @@ editor.
 `lane.merged` fires when a PR transitions to merged, carrying lane and PR
 context, deduped across restarts by a kv marker. `delete-lane` resolves only an
 explicit target, a lane made by this run, or the trigger lane, and fails rather
-than guessing. With `afterMinutes > 0` it writes an
+than guessing. It fails and keeps a lane with an open Lead. With `afterMinutes > 0` it writes an
 `automation_scheduled_cleanups` row; the sweeper (startup, then every 60 s)
 appends the result to the originating run. A lane already gone is a no-op
 success.

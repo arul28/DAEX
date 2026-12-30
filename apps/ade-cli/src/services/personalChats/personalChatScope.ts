@@ -18,6 +18,7 @@ import type { CloudBusyFacts } from "../power/cloudKeepAwake";
 import { USER_ONLY_CONSENT_CARD_REFUSAL } from "../../../../desktop/src/shared/types/macDesktop";
 import { resolveAdeLayout } from "../../../../desktop/src/shared/adeLayout";
 import { resolveReadableHistoryPath } from "../../../../desktop/src/main/services/storage/historyCompression";
+import { readScheduledWorkIdentity } from "../../../../desktop/src/shared/chatActionsGuard";
 import { stripHostOnlyChatMetadata } from "../../../../desktop/src/shared/chatAutoResume";
 import { stripHostAuthoredMessageProvenance } from "../../../../desktop/src/main/services/chat/spawnMissionOwnership";
 import { isPersonalLaneOnlySkillCommand } from "../../../../desktop/src/main/services/chat/personalSession";
@@ -27,6 +28,7 @@ import {
 } from "../../../../desktop/src/main/services/chat/personalHostPaths";
 import type { AdeRuntime } from "../../bootstrap";
 import type { AccountSettingsStore } from "../account/accountSettingsStore";
+import type { AccountVaultStore } from "../account/accountVaultStore";
 import type { BufferedEvent, EventBufferDrainResult } from "../../eventBuffer";
 import { resolveMachineAdeLayout, resolvePersonalChatsStateRoot } from "../projects/machineLayout";
 import { asObject, requiredString, type ObjectArgs } from "./rpcArgs";
@@ -94,6 +96,8 @@ type PersonalChatScopeOptions = {
   runtimeProfile?: "chat" | "embedded";
   /** The account settings store, or null on a brain that does not sync. */
   computerSettings?: () => AccountSettingsStore | null;
+  /** The account vault for the process's API key store, or null on a brain that does not sync. */
+  computerKeyVault?: () => AccountVaultStore | null;
 };
 
 
@@ -331,6 +335,11 @@ export class PersonalChatScope {
     const callerSessionId = signalOrOptions && !("aborted" in signalOrOptions) ? signalOrOptions.callerSessionId : null;
     const action = actionValue;
     const args = asObject(argsValue);
+    // Personal RPC calls do not pass through the project controller's
+    // confirmation and replay checks. Refuse before loading any credentials.
+    if (Object.hasOwn(args, "openCodeReconnect")) {
+      throw new Error("OpenCode reconnect is available for project chats only.");
+    }
     const runtime = await this.getRuntime();
     const service = runtime.agentChatService;
     if (!service) throw new Error("Personal chat service is not available.");
@@ -670,6 +679,7 @@ export class PersonalChatScope {
         result = await service.cancelScheduledWork({
           sessionId,
           scheduleId: requiredString(args.scheduleId, "scheduleId"),
+          ifUnchanged: readScheduledWorkIdentity(args.ifUnchanged),
         });
         break;
       }
@@ -1097,6 +1107,7 @@ export class PersonalChatScope {
       publishPushEvents: false,
       syncRuntime: { enabled: false },
       ...(this.options.computerSettings ? { computerSettings: this.options.computerSettings } : {}),
+      ...(this.options.computerKeyVault ? { computerKeyVault: this.options.computerKeyVault } : {}),
     });
   }
 

@@ -308,6 +308,14 @@ export function createOpenCodeTurnMapper(args: {
       case "session.tool.called": {
         const data = event.data;
         toolInputs.set(data.id, data.input);
+        if (toolNames.get(data.id) === "subagent") {
+          const childId = (data.input as { sessionID?: unknown } | null | undefined)?.sessionID;
+          if (typeof childId === "string" && childId.trim()) {
+            const trimmed = childId.trim();
+            childByCall.set(data.id, trimmed);
+            callByChild.set(trimmed, data.id);
+          }
+        }
         if (isOpenCodeQuestionTool(toolNames.get(data.id))) return [];
         return [toolCall(data.id)];
       }
@@ -330,7 +338,7 @@ export function createOpenCodeTurnMapper(args: {
           return [];
         }
         const output = textFromContent(data.content);
-        const sources = openCodeWebToolSourceRefs(tool, toolInputs.get(data.id), output, null);
+        const sources = openCodeWebToolSourceRefs(tool, toolInputs.get(data.id), output, null, data.metadata);
         const images: OpenCodeMappedEvent[] = openCodeToolImageEvents({
           tool,
           toolPartId: data.id,
@@ -566,6 +574,9 @@ export function mapOpenCodeMessagesToTranscript(
         push(`${part.id}:call`, "assistant", { type: "tool_call", tool: part.name, args: input, ...(mcp ? { mcp } : {}), itemId: part.id }, undefined, part.time.created);
         if (part.state.status === "completed" || part.state.status === "error") {
           const output = textFromContent(part.state.content ?? []);
+          const sources = part.state.status === "completed"
+            ? openCodeWebToolSourceRefs(part.name, input, output, null, part.state.metadata)
+            : [];
           openCodeToolImageEvents({
             tool: part.name,
             toolPartId: part.id,
@@ -580,6 +591,7 @@ export function mapOpenCodeMessagesToTranscript(
             tool: part.name,
             result: part.state.status === "error" ? { error: part.state.error.message, output } : { output },
             ...(mcp ? { mcp } : {}),
+            ...(sources.length ? { sources } : {}),
             itemId: part.id,
             status: historyToolStatus(part.state),
           }, undefined, part.time.completed ?? part.time.created);

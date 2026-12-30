@@ -21,6 +21,7 @@ import { cloudCatalog, cloudMacOffer, isMeteredStatus, nextPlanOffer } from "./p
 import { macIdleStopMinutes, macReaches } from "./macSwitch";
 import { upstreamAccountState } from "./upstream";
 import { readSummaryRow, referralSummary } from "./referrals";
+import { periodBuildPhones } from "./phoneBuildMeter";
 import { periodPhones, phoneAccess, phoneAccessConfigured, phoneAccountStateFrom, type PhoneRow } from "./phones";
 import {
   cloudOffers,
@@ -146,8 +147,8 @@ export async function buildAccountState(
   const rules = shownRulesOf(account);
   const shownPlan = shownPlanIdOf(account);
   const included = includedMilliOf(account);
-  // The same total the wake rule and the limits use: a move's source stays out while the move runs.
-  const diskUsed = countedDiskGb(computers);
+  // Match the allocation check in planDiskSql, including a move onto a smaller disk.
+  const diskUsed = countedDiskGb(computers, { eitherEnd: true });
   const offers = cloudOffers(env);
   // The idle cleanup's warnings, and computers it kept because their work couldn't be saved. A warned computer a timer
   // woke since keeps its warning on Free (`timerIdle.ts`). A read that fails never costs the account read.
@@ -193,7 +194,7 @@ export async function buildAccountState(
           return false;
         }),
     phonesConfigured && phoneAccessRead?.access === "on"
-      ? periodPhones(env, account.user_id, account.period_start).catch((error: unknown) => {
+      ? Promise.all([periodPhones(env, account.user_id, account.period_start), periodBuildPhones(env, account.user_id, account.period_start, now)]).then((rows) => rows.flat()).catch((error: unknown) => {
           reportCloudFailure("cloud.phone_account_state_failed", { userId, message: error instanceof Error ? error.message : "unknown" });
           return null;
         })

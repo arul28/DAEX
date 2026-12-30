@@ -32,6 +32,7 @@ import { markExpected } from "../../../shared/expectedError";
 import type { OpenProjectBinding } from "../../../shared/types";
 import { BRAND } from "../../../shared/brand";
 import { personActiveWithin } from "../../state/sponsoredPresence";
+import { clearAdBlockDetected, noteSponsoredBeaconDelivered, reportPotentialAdBlock } from "../../state/sponsoredAdBlocker";
 
 /** Keep-awake interaction cutoff (2.5 min), matching desktop `CloudToolGate` for both window and framed streams. */
 const PERSON_ACTIVE_MS = 150_000;
@@ -97,8 +98,8 @@ function personIsHere(): boolean {
  * the web starts and follows it (`cloudMoves.ts`).
  *
  * What only the desktop app can do stays out, so each caller's own guard
- * hides it: saving a key or a Claude pass. The account's cloud sign-ins
- * (saved keys, passes) are read, never written.
+ * hides it: saving a key. The account's cloud sign-ins
+ * (saved keys) are read, never written.
  */
 
 function isMachinesResult(value: unknown): value is CloudMachinesResult {
@@ -232,7 +233,7 @@ async function webMachineAction(api: CloudApiClient, args: CloudMachineActionArg
   try {
     const result = await runCloudMachineLifecycleAction({
       computer: (id) => api.computer(id),
-      sleep: (id) => api.sleep(id),
+      sleep: async (id) => (await api.sleep(id)).status,
       wake: async (id, origin) => (await api.wake(id, origin)).status,
       resize: async (id, resources, computerIdle, origin) => (await api.resize(id, { ...resources, ...(computerIdle ? { computerIdle: true } : {}), ...(origin ? { origin } : {}) })).status,
       backup: (id) => api.backup(id),
@@ -283,6 +284,16 @@ export function createWebCloudNamespace(
   const { client, commands } = infra;
   const billing = createWebCloudBilling(accountClient);
   const cloudApi = () => webAccountCloudApi(accountClient);
+  const verifyCloudApiReachable = async (): Promise<boolean> => {
+    const api = webAccountCloudApi(accountClient);
+    if (!api) return false;
+    return api.access().then(() => true, () => false);
+  };
+  const isBlockedNetworkError = (error: unknown): boolean => {
+    if (error instanceof Error && error.name === "AbortError") return false;
+    if (error instanceof CloudApiError) return error.code === "network";
+    return error instanceof TypeError;
+  };
   // One change at a time per computer: a size change in place (this tab's) or a move (ADE's server's).
   // A delete or free waits for it; the resizes and the moves each refuse a
   // second change or a Retry, by their own state and the other's.
@@ -459,7 +470,9 @@ export function createWebCloudNamespace(
    * `sponsoredCards`, `freeModels`, or `upstream` altogether. Always read the
    * browser's own `/cloud/account` so they stay fresh and accurate.
    * A failed read shows no ads: no `sponsored`, no `sponsoredCards`, and the
-   * computer's prices with ads not offered.
+   * computer's prices with ads not offered. DAEX Free Models stay listed, but
+   * a yes that may hold only where the computer is never counts here: the
+   * person is asked at Send.
    */
   const withOwnAds = async (
     result: CloudMachinesResult,
@@ -478,7 +491,9 @@ export function createWebCloudNamespace(
         sponsored: own?.sponsored,
         pricing,
         sponsoredCards: own?.sponsoredCards,
-        freeModels: own?.freeModels ?? account.freeModels,
+        freeModels: own
+          ? own.freeModels
+          : account.freeModels && { ...account.freeModels, consent: account.freeModels.consent === "declined" ? "declined" : null },
         upstream: own ? own.upstream : account.upstream,
       },
     };
@@ -554,7 +569,7 @@ export function createWebCloudNamespace(
       const instanceId = typeof args?.instanceId === "string" ? args.instanceId.trim() : "";
       if (!api) return { ok: false, blocker: null, message: `Sign in to your ${BRAND.NAME} account here to change this computer.` };
       if (!isCloudInstanceId(instanceId)) return { ok: false, blocker: null, message: `${BRAND.NAME} doesn't know that computer.` };
-      return await life.deleteComputer(instanceId);
+      return await life.deleteComputer(instanceId, args.withoutCopy === true);
     }
     if (!api) {
       if (args.action !== "sleep" && args.action !== "wake") {
@@ -628,15 +643,15 @@ export function createWebCloudNamespace(
       return await api.sendSignInCode(instanceId, jobId, code);
     },
     // "Start with a free model instead" on a waiting launch: an account call by the launch id.
-    launchFreeModel: async ({ launchId }) => {
+    launchFreeModel: async ({ launchId, modelId }) => {
       const api = webAccountCloudApi(accountClient);
       if (!api) throw new Error("Account sign-in isn't configured for this web client.");
-      return await launchFreeModelVia(api, launchId);
+      return await launchFreeModelVia(api, launchId, modelId);
     },
-    launchSwitchModel: async ({ launchId, provider, modelId }) => {
+    launchSwitchModel: async (args) => {
       const api = webAccountCloudApi(accountClient);
       if (!api) throw new Error("Account sign-in isn't configured for this web client.");
-      return await launchSwitchModelVia(api, { launchId, provider, modelId });
+      return await launchSwitchModelVia(api, args);
     },
     // A lane's computer, all through the account server (no computer of the person's needed).
     laneLife: (async ({ method, args }: { method: string; args?: unknown }) => {
@@ -658,6 +673,7 @@ export function createWebCloudNamespace(
             skipCheck: record.skipCheck === true,
             keepChats: record.keepChats === true,
             keepLane: record.keepLane === true,
+            withoutCopy: record.withoutCopy === true,
             ...(Array.isArray(record.onlyChats) ? { onlyChats: record.onlyChats.filter((id): id is string => typeof id === "string") } : {}),
             ...(typeof record.onlyIfRestedAt === "number" && Number.isFinite(record.onlyIfRestedAt) ? { onlyIfRestedAt: record.onlyIfRestedAt } : {}),
             ...(typeof record.onlyBefore === "number" && Number.isFinite(record.onlyBefore) ? { onlyBefore: record.onlyBefore } : {}),
@@ -670,6 +686,17 @@ export function createWebCloudNamespace(
           const laneId = args && typeof args === "object" ? (args as { laneId?: unknown }).laneId : null;
           if (typeof laneId !== "string" || !laneId.trim()) throw new Error(`${BRAND.NAME} doesn't know that lane.`);
           return { forgotten: (await api.forgetLaneWithoutComputer(laneId.trim())).forgotten === true };
+        }
+        case "deletedLanes":
+          return await api.deletedLanes();
+        case "archiveLane":
+        case "restoreDeletedLane":
+        case "removeDeletedLane": {
+          const { laneId, archived } = (args ?? {}) as { laneId?: unknown; archived?: unknown };
+          if (typeof laneId !== "string" || !laneId.trim()) throw new Error("laneId is required.");
+          if (method === "archiveLane") return { answer: await api.archiveLane(laneId.trim(), archived !== false) };
+          await (method === "restoreDeletedLane" ? api.restoreDeletedLane(laneId.trim()) : api.removeDeletedLane(laneId.trim()));
+          return { ok: true };
         }
         // A move to the other kind runs on ADE's server (`cloudMoves.ts`); one of the same kind runs here.
         case "changeTier":
@@ -801,8 +828,10 @@ export function createWebCloudNamespace(
       },
       // Straight from the account with the person's token: a picture is no read for a connected machine to relay.
       readProof: async ({ machineKey, chatId, artifactId }) => {
+        const api = webAccountCloudApi(accountClient);
+        if (!api) throw new Error(`Sign in to ${BRAND.NAME} to read saved proof.`);
         // A failed read throws (the caller remembers only "none saved"); a 404 is null.
-        const proof = await webAccountCloudApi(accountClient)?.savedChatProof(machineKey, chatId, artifactId);
+        const proof = await api.savedChatProof(machineKey, chatId, artifactId);
         return proof ? savedChatProofResultOf(proof) : null;
       },
     },
@@ -834,7 +863,7 @@ export function createWebCloudNamespace(
       if (!answer.ok) throw new Error(answer.message);
       return (answer.result as CloudAlwaysAllowState | null)?.limits ?? null;
     },
-    // The saved ADE Cloud keys and Claude passes, as names and states only (no key). An older brain has no
+    // The saved ADE Cloud keys, as names and states only (no key). An older brain has no
     // such read: then the sign-ins card shows the account's sign-ins without them.
     cloudSignInStatus: async () => {
       if (!(await access())) return null;
@@ -896,28 +925,48 @@ export function createWebCloudNamespace(
       const api = webAccountCloudApi(accountClient);
       if (!api) return { ad: null, reason: "unavailable" };
       // This browser is the web surface: its own Gravity placements.
-      return api.sponsoredAd({ ...input, surface: "web" }).catch((error: unknown) => {
-        if (!(error instanceof Error && error.name === "AbortError")) {
-          forwardSignalToSentry("web.cloud_sponsored_ad_failed", {
-            phase: input.phase ?? "reply",
-            message: error instanceof Error ? error.message : String(error),
-          });
-        }
-        return { ad: null, reason: "unavailable" as const };
-      });
+      return api.sponsoredAd({ ...input, surface: "web" })
+        .then((answer) => {
+          if (input.turnId !== "probe:adblock") clearAdBlockDetected();
+          return answer;
+        })
+        .catch((error: unknown) => {
+          if (isBlockedNetworkError(error)) {
+            void reportPotentialAdBlock(verifyCloudApiReachable, { source: "ad" });
+          }
+          if (!(error instanceof Error && error.name === "AbortError")) {
+            forwardSignalToSentry("web.cloud_sponsored_ad_failed", {
+              phase: input.phase ?? "reply",
+              message: error instanceof Error ? error.message : String(error),
+            });
+          }
+          return { ad: null, reason: "unavailable" as const };
+        });
     },
     // This page may reach Gravity itself (`_headers`: `connect-src https:`).
     sponsoredViewed: async (impUrl) => {
       if (!isGravityUrl(impUrl)) return false;
       // An opaque answer is all a page gets; only a network failure is worth sending again.
-      return fetch(impUrl, { mode: "no-cors", credentials: "omit", keepalive: true }).then(() => true, () => false);
+      return fetch(impUrl, { mode: "no-cors", credentials: "omit", keepalive: true }).then(
+        () => {
+          noteSponsoredBeaconDelivered();
+          return true;
+        },
+        (error: unknown) => {
+          if (error instanceof Error && error.name === "AbortError") return false;
+          if (typeof navigator === "undefined" || navigator.onLine !== false) {
+            void reportPotentialAdBlock(verifyCloudApiReachable, { source: "beacon", beaconUrl: impUrl });
+          }
+          return false;
+        },
+      );
     },
     // ADE Free Models: account level, no pin, straight to the account server like the cards.
     setFreeModelsConsent: async (consent, termsVersion) => (await webAccountCloudApi(accountClient)?.freeModelsConsent(consent, termsVersion)) ?? null,
     freeModelsSeen: async (input) => {
       const api = webAccountCloudApi(accountClient);
       if (!api) return false;
-      return api.freeModelsSeen(input).then(() => true, () => false);
+      return api.freeModelsSeen(input).then((answer) => answer.ok === true, () => false);
     },
     setPhoneProvider: (provider) => billing.setPhoneProvider(provider),
     pickPlanCleanup: (input) => billing.pickPlanCleanup(input),
@@ -948,5 +997,7 @@ export function createWebCloudLaunchesNamespace(accountClient: WebCloudApiHost):
     saveSignIn: (signInId, key) => api().saveAccountSignIn(signInId, key),
     removeSignIn: (signInId) => api().removeAccountSignIn(signInId),
     models: () => api().modelCatalog(),
+    startSignIn: (instanceId, provider) => api().startSignIn(instanceId, provider),
+    signInStatus: (instanceId, jobId) => api().signInStatus(instanceId, jobId),
   };
 }

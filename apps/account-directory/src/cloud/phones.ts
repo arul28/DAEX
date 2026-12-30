@@ -1,4 +1,4 @@
-import { isUnverifiedFreeAccount, settleFreePlanGithub } from "./freePlanGithub";
+import { freePlanGithubOf, isUnverifiedFreeAccount, settleFreePlanGithub } from "./freePlanGithub";
 import { readCloudSettings } from "./settings";
 import { spendStatements, evaluateUnverifiedSpendBackstop, unverifiedLimit } from "./unverifiedBackstop";
 /**
@@ -42,16 +42,17 @@ import { spendStatements, evaluateUnverifiedSpendBackstop, unverifiedLimit } fro
 
 import { handleMacWebhook } from "./macProvider";
 import { isCloudBlocked, sendOwnerAlert } from "./blocks";
-import { PHONE_CREDIT_MILLI_PER_MINUTE, accountWithUnsettledPhones, phoneBilledSecondsSql, phoneChargeSql, phoneCreditMilliOf, phoneSeconds, shownPhoneMinutes, unsettledPhoneMilli, wholePhoneMinutes } from "./credits";
+import { PHONE_CREDIT_MILLI_PER_MINUTE, accountWithUnsettledPhones, phoneBilledSecondsSql, phoneChargeSql, phoneCreditMilliOf, phoneRateOf, phoneSeconds, shownPhoneMinutes, unsettledPhoneMilli, wholePhoneMinutes } from "./credits";
 import { PHONE_MILLI_PER_MINUTE_V3 } from "./plans";
 import { settlePhoneAtEnd } from "./adPrice";
 import type { GravityEnv } from "./gravity";
 import { pricingV3Mode, pricingV3Reaches } from "./sponsoredSwitch";
-import { captureCloudPhone, type CloudWaitUntil } from "./analytics";
+import { captureBuildAllowanceHit, captureCloudPhone, type CloudWaitUntil } from "./analytics";
 import { freeCapRefuses } from "./costReport";
 import { readComputerSignal, settleFreePlanComputer } from "./freePlan";
 import { payPromoQuietly } from "./promoCodes";
 import {
+  CLOUD_NO_FREE_PLAN_WAY_OUT,
   CLOUD_PATHS,
   CLOUD_PHONE_BUILD_NEEDS,
   CLOUD_PHONE_DEFAULT_SLOT,
@@ -64,7 +65,6 @@ import {
   cloudPhoneAbilitiesOf,
   cloudPhoneBuildNeedsOf,
   cloudPhoneLacks,
-  isCloudPhoneBuildNeed,
   isCloudPhoneDevice,
   isCloudPhoneProvider,
   normalizeCloudPhoneSlot,
@@ -88,14 +88,19 @@ import {
 import { readBoundedBody } from "../sinkUtils";
 import { ACCOUNT_DELETED_MESSAGE, deletedAccountKey, deletionRecorded, isDeletedAccountKey } from "./deletedAccount";
 import { CLOUD_PLANS } from "./plans";
+import { installAnswer, isArtifactAction, parseArtifact, resolveArtifact, routeArtifactInstall } from "./phoneArtifacts";
+import { pruneBuildCache, recordBuild, unrecordedBuilds } from "./phoneBuildCache";
+import { resolveExpoGo } from "./phoneExpoGo";
 import { forgetNomacLabelDetailed, isHashedPhoneLabel, nomac, nomacSignatureValid, nomacTunnel, parsePhoneLabel, phoneLabelFor, resolvedPhoneLabelFor, sessionOf, webhookEndReason, webhookQueueExpiresAt } from "./phoneNomac";
 import { LIVE_STATES, isoMs, sentryCode, type PhoneRead, type PhoneSession, type PhoneWhere } from "./phoneProvider";
 import { findUntrackedRevylSession, forgetRevylAccount, readRevylPhoneDetailed, revylCreateRelay, revylHeartbeatRelay, revylRevokeRelay } from "./phoneRevyl";
-import { isRevylBuildAction, reconcileActiveRevylBuild, routeRevylBuild, type RevylBuildEnd } from "./phoneRevylBuild";
+import { REVYL_BUILD_MAX_SECONDS, buildRunning, dropEndedReleaseSecrets, isRevylBuildAction, reconcileActiveRevylBuild, reconcileBuild, routeBuildLookup, routeRevylBuild, type DeviceBuildGrant, type RevylBuildEnd, type SimulatorBuildGrant } from "./phoneRevylBuild";
+import { BUILD_MIN_SECONDS, buildAsPhone, buildHoldMilli, openBuildsRead, settleBuildAtEnd, simulatorBuildsRead, standaloneAllowance, type PhoneBuildKind, type PhoneBuildRow } from "./phoneBuildMeter";
+import { UUID, callParts, knownWorkspace, workspaceJson } from "./phoneRevylWorkspace";
 import { routeRevylRelease } from "./phoneRevylRelease";
 import { routeRevylBuildDownloadUrl, routeRevylUnsignedIpa } from "./phoneRevylUnsignedIpa";
 import type { RelayEnv } from "./accountVault";
-import { PHONE_PROVIDERS, UNSURE_START_MS, abilitiesByRequest, abilityWords, buildGaps, clientDrives, definitelyRefused, encodeUnsureStart, heldToUnsureStart, nextAbilities, phoneBusy, pickedProviderOf, recordBuildGap, revylLimitEndsAt, revylLimitMicros, revylMinutesLeft, revylSpentMicros, routeForBuilds, routeForNeeds, routeOf, startOnRoute, unsureStartOf, type PhoneRoute, type StartReservationRow } from "./phoneRoute";
+import { PHONE_PROVIDERS, UNSURE_START_MS, abilitiesByRequest, abilityWords, buildGaps, clientDrives, definitelyRefused, deviceBuildLimitMicros, encodeUnsureStart, heldToUnsureStart, nextAbilities, phoneBusy, pickedProviderOf, routeForBuilds, routeForNeeds, routeOf, startOnRoute, unsureStartOf, type PhoneRoute, type StartReservationRow } from "./phoneRoute";
 import { phoneViewerPage } from "./phoneViewerPage";
 import { CLOUD_PHONE_EXTENDED_MAX_MINUTES, CLOUD_PHONE_EXTEND_INCREMENT_MAX_MINUTES, CLOUD_PHONE_MAX_MINUTES, CLOUD_PHONE_PROVIDER_IDLE_SECONDS } from "../../../desktop/src/shared/cloudPhone";
 import { warnHours } from "./hoursWarnings";
@@ -146,6 +151,7 @@ export type PhoneRow = {
   free: number;
   /** When the account stops paying for this live phone (ms), or null: its NoMac limits are the stop. */
   stop_at: number | null;
+  stopping_at?: number | null;
   updated_at: number;
   /** Who runs it (migration 0057): `nomac` for every phone before then. Text in D1: read it through `whereOfRow`. */
   provider: string;
@@ -176,6 +182,8 @@ export type PhoneRow = {
   max_end_at?: number | null;
   /** Timestamp of the last successful provider observation (migration 0119; never bumped by stop_at tightening). */
   provider_seen_at?: number | null;
+  /** Only on a simulator build read as a phone (`buildAsPhone`): the most seconds it may count. */
+  max_seconds?: number | null;
   /** Per-phone extension claim timestamp in ms (migration 0119). */
   extend_claim?: number | null;
   /** Monotonic version incremented on committed extensions (migration 0119). */
@@ -200,7 +208,7 @@ const endReasonOf = (session: PhoneSession): string | null => session.ended?.rea
 
 /** Where a phone runs, from its row (none: NoMac's). */
 const whereOfRow = (row: Pick<PhoneRow, "provider" | "provider_ref" | "device"> | null): PhoneWhere =>
-  ({ provider: row?.provider === "revyl" ? "revyl" : "nomac", ref: row?.provider_ref ?? null, device: row?.device ?? null });
+  ({ provider: isCloudPhoneProvider(row?.provider) ? row.provider : "nomac", ref: row?.provider_ref ?? null, device: row?.device ?? null });
 
 /** One phone as its provider answers it now, or null when it can't be read. */
 const readPhone = (env: CloudEnv, userId: string, phoneId: string, where: PhoneWhere): Promise<PhoneRead | null> =>
@@ -305,6 +313,7 @@ async function savePhone(
     initialStopAt = null,
     initialMaxEndAt = null,
     alongside = [],
+    onSavedRow,
   }: {
     free?: boolean;
     onlyLiveAccount?: boolean;
@@ -314,6 +323,7 @@ async function savePhone(
     initialStopAt?: number | null;
     initialMaxEndAt?: number | null;
     alongside?: readonly D1PreparedStatement[];
+    onSavedRow?: (row: PhoneRow | null) => void;
   } = {},
 ): Promise<boolean> {
   const facts = phoneFacts(session, now);
@@ -328,7 +338,7 @@ async function savePhone(
   // row says whose it is: a deletion can have moved it to the hash meanwhile.
   const spend = [...new Set([userId, await deletedAccountKey(userId)])].flatMap((id) => spendStatements(env, id, session.provider ?? "nomac", facts.costMicros, now, session.id,
     { sql: "exists (select 1 from cloud_phones where user_id = ? and phone_id = ?)", binds: [id, session.id] }));
-  const [saved, charge] = await env.DB.batch([
+  const batchResults = await env.DB.batch([
     env.DB.prepare(`
       insert into cloud_phones (phone_id, user_id, device, state, created_at, ready_at, ended_at, billed_seconds, cost_micros, end_reason, free, stop_at, updated_at, provider, provider_ref, credits, rate_milli, slot, max_end_at, provider_seen_at)
       select ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?
@@ -352,7 +362,12 @@ async function savePhone(
       ? [env.DB.prepare("update cloud_accounts set phone_allowance_gen = phone_allowance_gen + 1 where user_id = ? and exists (select 1 from cloud_phones where phone_id = ? and user_id = ?)").bind(userId, session.id, userId)]
       : []),
     ...alongside,
+    ...(onSavedRow ? [env.DB.prepare("select * from cloud_phones where phone_id = ?").bind(session.id)] : []),
   ]);
+  const [saved, charge] = batchResults;
+  if (onSavedRow) {
+    onSavedRow((batchResults.at(-1)?.results?.[0] as PhoneRow | undefined) ?? null);
+  }
   if (spend.length && charge.meta.changes) await evaluateUnverifiedSpendBackstop(env, now);
   return (saved?.meta.changes ?? 0) > 0;
 }
@@ -443,14 +458,15 @@ export async function periodPhones(env: Pick<CloudEnv, "DB">, userId: string, si
 
 
 /**
- * What the period's phones that one chat drove used (`CloudPhoneState.chatUse`):
- * every one, not only the newest shown in `recent`, by the account's links.
+ * What the period's phones and simulator builds that one chat drove used
+ * (`CloudPhoneState.chatUse`): every one, not only the newest shown in
+ * `recent`, by the account's links. `phones` counts the phones alone.
  */
-async function chatUseOf(env: Pick<CloudEnv, "DB">, userId: string, chatId: string, rows: readonly PhoneRow[], now: number): Promise<CloudPhoneChatUse> {
+async function chatUseOf(env: Pick<CloudEnv, "DB">, userId: string, chatId: string, rows: readonly PhoneRow[], builds: readonly PhoneRow[], now: number): Promise<CloudPhoneChatUse> {
   const linked = await env.DB.prepare("select phone_id from cloud_phone_chats where user_id = ? and chat_id = ?").bind(userId, chatId).all<{ phone_id: string }>();
   const ids = new Set((linked.results ?? []).map((row) => row.phone_id));
   const used = rows.filter((row) => ids.has(row.phone_id));
-  const seconds = used.reduce((sum, row) => sum + phoneSeconds(row, now), 0);
+  const seconds = [...used, ...builds.filter((row) => ids.has(row.phone_id))].reduce((sum, row) => sum + phoneSeconds(row, now), 0);
   return { minutes: shownPhoneMinutes(seconds), seconds, phones: used.length };
 }
 
@@ -820,10 +836,14 @@ type PhoneContext = {
   liveRowId: string | null;
   /** This period's phone rows, newest first. */
   rows: PhoneRow[];
+  /** This period's simulator builds, as phones (`buildAsPhone`): they use the same credits. */
+  builds: PhoneRow[];
   /** New-phone start rate already resolved for this account (`phoneStartRate`). */
   startRateMilli: number | null;
   /** Account's live credit usage in milli-credits at `now`, for exact multi-rate division. */
   liveUsedMilli: number;
+  /** Credits an open build may still use of its granted time (`buildHoldMilli`): not free for a phone. Never shown as used. */
+  buildHoldMilli: number;
   /** Authoritative total Cloud iPhone usage today (UTC) across all account sessions + committed live/reserved time. */
   usageTodayUtc: { seconds: number; minutes: number; committedSeconds: number; slotRemainingSeconds: number };
 };
@@ -845,8 +865,8 @@ async function phoneContext(
     new Date(now).getUTCDate(),
   );
   // Batch period phones, any cross-period live phone for this slot, newest phone id, live computers, UTC-day usage rows,
-  // and active start reservations in ONE D1 round trip while resolving the account's phone start rate in parallel.
-  const [[periodRes, liveRes, newestRes, computersRes, todayRes, reservationsRes], startRateMilli] = await Promise.all([
+  // active start reservations and simulator builds in ONE D1 round trip while resolving the account's phone start rate in parallel.
+  const [[periodRes, liveRes, newestRes, computersRes, todayRes, reservationsRes, buildsRes], startRateMilli] = await Promise.all([
     env.DB.batch([
       env.DB.prepare("select * from cloud_phones where user_id = ? and created_at >= ? order by created_at desc")
         .bind(userId, account.period_start),
@@ -860,6 +880,8 @@ async function phoneContext(
         .bind(userId, startOfUtcDayMs, startOfUtcDayMs),
       env.DB.prepare("select slot, requested_minutes, updated_at from cloud_phone_start_reservations where user_id = ? and deleted_tombstone = 0 and updated_at > ?")
         .bind(userId, now - UNSURE_START_MS),
+      // A build that began before the UTC day can run into it (its claim holds two hours at most).
+      simulatorBuildsRead(env.DB, userId, Math.min(account.period_start, startOfUtcDayMs - 3 * 60 * 60_000)),
     ]),
     phoneStartRate(env, userId),
   ]);
@@ -869,6 +891,9 @@ async function phoneContext(
   for (const row of (todayRes?.results ?? []) as PhoneRow[]) {
     todayRowsById.set(row.phone_id, row);
   }
+  const buildRows = (buildsRes?.results ?? []) as PhoneBuildRow[];
+  const allBuilds = buildRows.map((row) => buildAsPhone(row, now));
+  const builds = allBuilds.filter((row) => row.created_at >= account.period_start);
   let live: PhoneContext["live"] = null;
   // The live phone for this slot may be from an earlier period (it ran across the turn).
   const liveRow = rows.find((row) => row.state === "live" && (row.slot ?? CLOUD_PHONE_DEFAULT_SLOT) === slot)
@@ -879,30 +904,37 @@ async function phoneContext(
     const read = await readPhone(env, userId, liveRow.phone_id, where);
     if (!read) unreadLiveRowId = liveRow.phone_id;
     if (read) {
-      await savePhone(env, userId, read.session, now, { slot });
-      rows = await periodPhones(env, userId, account.period_start);
+      let saved: PhoneRow | null = null;
+      await savePhone(env, userId, read.session, now, { slot, onSavedRow: (row) => { saved = row; } });
       // A stop saved `ended` while this read was in flight: the row's state wins over the older answer.
-      const saved = rows.find((row) => row.phone_id === liveRow.phone_id)
-        ?? await env.DB.prepare("select * from cloud_phones where phone_id = ?").bind(liveRow.phone_id).first<PhoneRow>();
       if (saved) {
-        todayRowsById.set(liveRow.phone_id, saved);
-      }
-      if (LIVE_STATES.has(read.session.state) && saved?.state === "live") {
-        live = {
-          ...read,
-          createdAt: liveRow.created_at,
-          stopAt: saved.stop_at ?? liveRow.stop_at ?? null,
-          maxEndAt: saved.max_end_at ?? liveRow.max_end_at ?? null,
-          where: { ...where, ref: read.session.ref ?? where.ref },
-          personAt: liveRow.person_at ?? null,
-        };
+        const savedRow: PhoneRow = saved;
+        const idx = rows.findIndex((row) => row.phone_id === savedRow.phone_id);
+        if (idx >= 0) {
+          rows = rows.slice();
+          rows[idx] = savedRow;
+        } else if (savedRow.created_at >= account.period_start) {
+          rows = [savedRow, ...rows].sort((a, b) => b.created_at - a.created_at);
+        }
+        todayRowsById.set(liveRow.phone_id, savedRow);
+        if (LIVE_STATES.has(read.session.state) && savedRow.state === "live") {
+          live = {
+            ...read,
+            createdAt: liveRow.created_at,
+            stopAt: savedRow.stop_at ?? liveRow.stop_at ?? null,
+            maxEndAt: savedRow.max_end_at ?? liveRow.max_end_at ?? null,
+            where: { ...where, ref: read.session.ref ?? where.ref },
+            personAt: liveRow.person_at ?? null,
+          };
+        }
       }
     }
   }
   const newestId = rows[0]?.phone_id ?? (newestRes?.results?.[0] as { phone_id: string } | undefined)?.phone_id ?? null;
-  // When no phone is live in this slot and none across the account, use the batched computer list directly.
-  const anyLiveInPeriod = rows.some((row) => row.state === "live");
-  const credits: PhoneCredits = liveRow || anyLiveInPeriod
+  // When no phone is live in this slot and no phone or build across the account, use the batched computer list directly.
+  // A build may run on from the period before (a phone stops at the turn): its time since then is unsettled too.
+  const anyLive = rows.some((row) => row.state === "live") || allBuilds.some((row) => row.state === "live");
+  const credits: PhoneCredits = liveRow || anyLive
     ? await phoneCreditsFor(env, account, now, {
         reload: true,
         ...(liveRow && (live || unreadLiveRowId) ? { live: { rateMilli: liveRow.rate_milli ?? null } } : {}),
@@ -915,15 +947,17 @@ async function phoneContext(
     account,
     slot,
     label,
-    usage: phoneUsageOf(account, rows, now, credits),
+    usage: phoneUsageOf(account, [...rows, ...builds], now, credits),
     credits,
     live,
     lastPhoneId: newestId,
     liveRowId: unreadLiveRowId,
     rows,
+    builds,
     startRateMilli,
     liveUsedMilli: credits.liveUsedMilli,
-    usageTodayUtc: usageTodayUtcOf([...todayRowsById.values()], now, activeReservations, slot),
+    buildHoldMilli: buildHoldMilli(buildRows, now),
+    usageTodayUtc: usageTodayUtcOf([...todayRowsById.values(), ...allBuilds], now, activeReservations, slot),
   };
 }
 
@@ -966,11 +1000,11 @@ export async function enforcePhoneAllowance(env: CloudEnv, userId: string, now: 
         continue;
       }
       await savePhone(env, userId, read.session, now, { slot: row.slot ?? CLOUD_PHONE_DEFAULT_SLOT });
-      const saved = await env.DB.prepare("select state, stop_at, max_end_at from cloud_phones where phone_id = ?")
-        .bind(row.phone_id).first<Pick<PhoneRow, "state" | "stop_at" | "max_end_at">>();
+      const saved = await env.DB.prepare("select state, stop_at, max_end_at, requested_stop_at, pending_extend_target_stop from cloud_phones where phone_id = ?")
+        .bind(row.phone_id).first<Pick<PhoneRow, "state" | "stop_at" | "max_end_at" | "requested_stop_at" | "pending_extend_target_stop">>();
       if (LIVE_STATES.has(read.session.state) && saved?.state === "live") {
         alive.push({
-          row: { ...row, stop_at: saved.stop_at ?? row.stop_at, max_end_at: saved.max_end_at ?? row.max_end_at },
+          row: { ...row, stop_at: saved.stop_at ?? row.stop_at, max_end_at: saved.max_end_at ?? row.max_end_at, requested_stop_at: saved.requested_stop_at, pending_extend_target_stop: saved.pending_extend_target_stop },
           session: read.session,
           where: { ...where, ref: read.session.ref ?? where.ref },
         });
@@ -1015,6 +1049,8 @@ export async function enforcePhoneAllowance(env: CloudEnv, userId: string, now: 
       if (row.created_at < account.period_start) return "period_changed";
       if (isUnreadable && stopAt != null && stopAt <= now) return "stop_at";
       if (now >= hardMax) return "time_limit";
+      // The end the person asked for, or the phone's part of their daily cap; an extension on its way still counts.
+      if (row.requested_stop_at != null && row.requested_stop_at <= now && (row.pending_extend_target_stop ?? 0) <= now) return "time_limit";
       if (accessResult.access !== "on") return "access_removed";
       if (blocked) return "account_blocked";
       return null;
@@ -1042,7 +1078,7 @@ export async function enforcePhoneAllowance(env: CloudEnv, userId: string, now: 
     const stoppedIds = new Set<string>();
 
     // Stop mandatory-stop and excess phones FIRST so only phones whose stops SUCCEED drop out of the
-    // credit/Revyl split; any phone whose stop fails stays counted in the denominator (#9).
+    // credit split; any phone whose stop fails stays counted in the denominator (#9).
     const preStopTargets: Array<{ row: PhoneRow; why: string; isUnreadable: boolean }> = [
       ...liveUnreadable
         .filter((row) => mandatoryReasons.has(row.phone_id) || excessPhoneIds.has(row.phone_id))
@@ -1074,9 +1110,10 @@ export async function enforcePhoneAllowance(env: CloudEnv, userId: string, now: 
     // Re-read the confirmed live set and generation atomically AFTER pre-stops so:
     // 1. Any stop that returned 200 with `after: null` (still `state = 'live'`) remains in the billing denominator (#9),
     // 2. Any concurrent start/change is detected immediately and retried instead of relying on arithmetic gen guesses.
-    const [freshLiveRes, freshGenRes] = await env.DB.batch([
+    const [freshLiveRes, freshGenRes, openBuildsRes] = await env.DB.batch([
       env.DB.prepare("select * from cloud_phones where user_id = ? and state = 'live' order by created_at asc, phone_id asc").bind(userId),
       env.DB.prepare("select coalesce(phone_allowance_gen, 0) as gen from cloud_accounts where user_id = ?").bind(userId),
+      openBuildsRead(env.DB, userId),
     ]);
     const freshLiveRows = (freshLiveRes?.results ?? []) as PhoneRow[];
     const preWriteGen = Number((freshGenRes?.results?.[0] as { gen?: number } | undefined)?.gen ?? 0);
@@ -1102,21 +1139,11 @@ export async function enforcePhoneAllowance(env: CloudEnv, userId: string, now: 
     const liveRates = billingPool.map((row) => row.rate_milli);
     const minLiveRate = Math.min(...liveRates.map((rate) => rate ?? PHONE_CREDIT_MILLI_PER_MINUTE));
     const credits = await phoneCreditsFor(env, account, now, { reload: true, live: { rateMilli: minLiveRate } });
-    const leftMilli = Math.max(0, includedMilliOf(account) - credits.liveUsedMilli) + Math.max(0, earnedLeftForLimits(account, credits.liveUsedMilli));
+    // What an open build may still use is its own: the phones share the rest.
+    const committedMilli = credits.liveUsedMilli + buildHoldMilli((openBuildsRes?.results ?? []) as PhoneBuildRow[], now);
+    const leftMilli = Math.max(0, includedMilliOf(account) - committedMilli) + Math.max(0, earnedLeftForLimits(account, committedMilli));
     const extraOn = extraActiveForLimits(account);
-    const perPhoneMinutes = sharedAllowedMinutes(account, credits.liveUsedMilli, liveRates);
-
-    // Revyl period limit (paid plans without a tester override): reserve remaining granted
-    // runner time for any active Revyl build, then divide remaining ms across ALL still-live Revyl phones.
-    const revylLiveCount = billingPool.filter((row) => whereOfRow(row).provider === "revyl").length;
-    let revylPerPhoneEnd: number | null = null;
-    if (revylLiveCount > 0 && accountRules(account) !== "free" && !accessResult.choice?.picked) {
-      const reservedBuildMs = (await reservedRevylBuildMinutes(env, userId, now)) * 60_000;
-      const limit = revylLimitMicros(CLOUD_PLANS[planIdOf(account)].priceUsd);
-      const totalEnd = revylLimitEndsAt(limit, await revylSpentMicros(env, userId, account.period_start, now), now);
-      const remainingMs = Math.max(0, totalEnd - now - reservedBuildMs);
-      revylPerPhoneEnd = now + Math.floor(remainingMs / revylLiveCount);
-    }
+    const perPhoneMinutes = sharedAllowedMinutes(account, committedMilli, liveRates);
 
     const canWiden = !newLiveAppeared;
 
@@ -1128,7 +1155,7 @@ export async function enforcePhoneAllowance(env: CloudEnv, userId: string, now: 
       .reduce((sum, row) => sum + (row.rate_milli ?? PHONE_CREDIT_MILLI_PER_MINUTE), 0);
     let staleWrite = !canWiden;
 
-    // Enforce credits / Revyl limit on remaining unreadable rows (excluding ones already failed-to-stop above).
+    // Enforce credits on remaining unreadable rows (excluding ones already failed-to-stop above).
     for (const row of remainingUnreadable) {
       if (mandatoryReasons.has(row.phone_id) || excessPhoneIds.has(row.phone_id)) continue;
       const meta = unreadableFresh.get(row.phone_id);
@@ -1136,10 +1163,9 @@ export async function enforcePhoneAllowance(env: CloudEnv, userId: string, now: 
       const maxEndAt = row.max_end_at ?? meta?.maxEndAt ?? null;
       const requestedCap = row.requested_stop_at ?? Number.POSITIVE_INFINITY;
       const hardMax = phoneHardMaxAt(row.created_at, maxEndAt);
-      const revylEnd = whereOfRow(row).provider === "revyl" ? revylPerPhoneEnd : null;
       const entryRate = row.rate_milli ?? PHONE_CREDIT_MILLI_PER_MINUTE;
       const creditsOut = !extraOn && (leftMilli < entryRate || (perPhoneMinutes <= 0 && survivingRateMilli + entryRate > leftMilli));
-      const why = creditsOut ? "minutes_used" : revylEnd != null && revylEnd <= now ? "time_limit" : null;
+      const why = creditsOut ? "minutes_used" : null;
       if (why) {
         if (stopAt == null || stopAt > now) {
           await env.DB.prepare("update cloud_phones set stop_at = ? where phone_id = ? and state = 'live'")
@@ -1152,7 +1178,7 @@ export async function enforcePhoneAllowance(env: CloudEnv, userId: string, now: 
         survivingCount += 1;
         survivingRateMilli += entryRate;
         const shareMinutes = Math.max(1, perPhoneMinutes);
-        const nextStopAt = Math.min(stopAt ?? Number.POSITIVE_INFINITY, requestedCap, now + shareMinutes * 60_000, hardMax, revylEnd ?? Number.POSITIVE_INFINITY);
+        const nextStopAt = Math.min(stopAt ?? Number.POSITIVE_INFINITY, requestedCap, now + shareMinutes * 60_000, hardMax);
         if (canWiden && Number.isFinite(nextStopAt) && (stopAt == null || nextStopAt < stopAt)) {
           const updated = await env.DB.prepare(`
             update cloud_phones set stop_at = ?
@@ -1168,10 +1194,9 @@ export async function enforcePhoneAllowance(env: CloudEnv, userId: string, now: 
       if (mandatoryReasons.has(entry.row.phone_id) || excessPhoneIds.has(entry.row.phone_id)) continue;
       const hardMax = phoneHardMaxAt(entry.row.created_at, entry.row.max_end_at);
       const requestedCap = entry.row.requested_stop_at ?? Number.POSITIVE_INFINITY;
-      const revylEnd = entry.where.provider === "revyl" ? revylPerPhoneEnd : null;
       const entryRate = entry.row.rate_milli ?? PHONE_CREDIT_MILLI_PER_MINUTE;
       const creditsOut = !extraOn && (leftMilli < entryRate || (perPhoneMinutes <= 0 && survivingRateMilli + entryRate > leftMilli));
-      const why = creditsOut ? "minutes_used" : revylEnd != null && revylEnd <= now ? "time_limit" : null;
+      const why = creditsOut ? "minutes_used" : null;
 
       if (why) {
         await env.DB.prepare("update cloud_phones set stop_at = ?, updated_at = ? where phone_id = ? and state = 'live'")
@@ -1185,7 +1210,7 @@ export async function enforcePhoneAllowance(env: CloudEnv, userId: string, now: 
       survivingCount += 1;
       survivingRateMilli += entryRate;
       const shareMinutes = Math.max(1, perPhoneMinutes);
-      const nextStopAt = Math.min(now + shareMinutes * 60_000, hardMax, requestedCap, revylEnd ?? Number.POSITIVE_INFINITY);
+      const nextStopAt = Math.min(now + shareMinutes * 60_000, hardMax, requestedCap);
       if (canWiden) {
         const updated = await env.DB.prepare(`
           update cloud_phones set stop_at = ?, updated_at = ?
@@ -1279,8 +1304,8 @@ export async function stopPhonesDue(env: CloudEnv, now: number): Promise<void> {
 /**
  * Free rules for where a phone may start: the real plan's, or a Free test
  * plan's (the account test tool), so an owner acting as Free sees Free's
- * routes. A test only ever makes it stricter: a paid test plan never opens
- * Revyl to a free account, and billing and the Revyl limit keep the real plan.
+ * routes. A test only ever makes it stricter: a paid test plan never gives a
+ * free account the paid plans' fallback, and billing keeps the real plan.
  */
 const routesAsFree = (account: AccountRow): boolean => accountRules(account) === "free" || testPlanOf(account) === "free";
 
@@ -1294,16 +1319,31 @@ function readDevice(value: unknown): CloudPhoneDevice | null | undefined {
 const formatDay = (ms: number): string => new Date(ms).toLocaleDateString("en-US", { month: "long", day: "numeric", timeZone: "UTC" });
 
 /** Why a new phone may not start, as the person reads it, or null when it may. */
-function startRefusal(context: PhoneContext): { code: string; message: string } | null {
-  const { usage, account } = context;
-  if (allowedMinutes(usage) > 0) return null;
+const startRefusal = (context: PhoneContext): { code: string; message: string } | null =>
+  allowedMinutes(context.usage) > 0 ? null : creditsOut(context.account, "Your DAEX Cloud credits are used up, so the iPhone can't start.");
+
+/** No credits for `what`, with what to do next. */
+function creditsOut(account: AccountRow, what: string): { code: string; message: string } {
   const next = accountRules(account) === "free"
     ? "Pick a plan in Settings › DAEX Cloud for more"
     : stripeRules(account) === "paid"
       ? "Turn on extra credits in Settings › DAEX Cloud to keep going"
       : "Pick a plan in Settings › DAEX Cloud to add extra credits";
   // No rate in the words: it is a credit a minute before Pricing v3, and 5 shown credits (half an old one) under it.
-  return { code: "phone_credits_out", message: `Your DAEX Cloud credits are used up, so the iPhone can't start. ${next}, or wait until ${formatDay(account.period_end)}.` };
+  return { code: "phone_credits_out", message: `${what} ${next}, or wait until ${formatDay(account.period_end)}.` };
+}
+
+/** A phone or device build start settles both claims before checking the account's limits. */
+async function settleStartAccount(env: CloudEnv, account: AccountRow, request: Request, now: number, waitUntil?: CloudWaitUntil): Promise<AccountRow> {
+  const [computerChanged, githubChanged] = await Promise.all([
+    settleFreePlanComputer(env, account, readComputerSignal(request), "use", { now, waitUntil }),
+    settleFreePlanGithub(env, account, { now, waitUntil }),
+  ]);
+  return computerChanged || githubChanged ? loadAccount(env, account.user_id, now) : account;
+}
+
+async function freeGateClosed(env: CloudEnv, account: AccountRow): Promise<boolean> {
+  return await isUnverifiedFreeAccount(env, account) && (await readCloudSettings(env)).free_github_gate !== "open";
 }
 
 /**
@@ -1314,7 +1354,7 @@ function startRefusal(context: PhoneContext): { code: string; message: string } 
  */
 async function newPhoneRefusal(env: CloudEnv, context: PhoneContext, now: number, { freeCap, waitUntil }: { freeCap: boolean; waitUntil?: CloudWaitUntil }): Promise<{ reason: string; answer: Response } | null> {
   if (env.CLOUD_PHONES_PAUSED?.trim() === "1") return { reason: "paused", answer: fail("phone_paused", "New DAEX Cloud iPhones are paused for a moment. Try again soon.", 503) };
-  if (await isUnverifiedFreeAccount(env, context.account) && (await readCloudSettings(env)).free_github_gate !== "open") {
+  if (await freeGateClosed(env, context.account)) {
     return { reason: "github_required", answer: fail("github_required", "Connect GitHub or add a card to start a cloud iPhone.", 403) };
   }
   if (freeCap && await freeCapRefuses(env, context.account, now, waitUntil)) {
@@ -1363,10 +1403,11 @@ export async function routePhone(request: Request, path: string, env: RelayEnv, 
       ...(context.liveRowId ? { unreadable: true } : {}),
       recent: recentPhonesOf(context.rows, now, choice !== null),
       abilities: context.live ? [...CLOUD_PHONE_PROVIDER_ABILITIES[context.live.where.provider]] : nextAbilities(env, picked),
-      ...(context.live ? {} : abilitiesByRequest(env, picked, routesAsFree(context.account))),
-      toolchains: await toolchainsOf(env, context, picked, now),
+      ...(context.live ? {} : abilitiesByRequest(env, picked)),
+      toolchains: toolchainsOf(env, context, picked),
       usageTodayUtc: context.usageTodayUtc,
-      ...(chat && CLOUD_PHONE_CHAT_ID_PATTERN.test(chat) ? { chatUse: await chatUseOf(env, userId, chat, context.rows, now) } : {}),
+      ...(PHONE_PROVIDERS.revyl.canStart(env) ? { freeSignedRelease: true as const, installsByArtifact: true as const } : {}),
+      ...(chat && CLOUD_PHONE_CHAT_ID_PATTERN.test(chat) ? { chatUse: await chatUseOf(env, userId, chat, context.rows, context.builds, now) } : {}),
     } satisfies CloudPhoneState);
   }
 
@@ -1442,49 +1483,66 @@ export async function routePhone(request: Request, path: string, env: RelayEnv, 
     if (request.method !== "POST") return fail("not_found", "DAEX Cloud has no such route.", 404);
     return extendPhone(request, env, userId, now);
   }
-  const starting = path === CLOUD_PATHS.phone && request.method === "POST";
+  if (path === CLOUD_PATHS.phoneView) {
+    if (request.method !== "POST") return fail("not_found", "DAEX Cloud has no such route.", 404);
+    const body = await readJson(request);
+    if (!body) return fail("bad_request", "That request could not be read.", 400);
+    const slot = normalizeCloudPhoneSlot(body.slot);
+    if (!slot) return fail("bad_request", "slot must be 1 to 16 lowercase letters, digits, _ or -.", 400);
+    const requestedPhoneId = typeof body.phoneId === "string" && body.phoneId ? body.phoneId : null;
+    const row = requestedPhoneId
+      ? await env.DB.prepare("select * from cloud_phones where user_id = ? and phone_id = ? and state = 'live'")
+          .bind(userId, requestedPhoneId).first<PhoneRow>()
+      : await env.DB.prepare("select * from cloud_phones where user_id = ? and slot = ? and state = 'live' order by created_at desc limit 1")
+          .bind(userId, slot).first<PhoneRow>();
+    const notRunning = () => fail("phone_not_running", requestedPhoneId ? "The cloud iPhone this command was using has stopped." : "Your DAEX Cloud iPhone isn't running. Start it first.", 409);
+    if (!row || (body.slot !== undefined && (row.slot ?? CLOUD_PHONE_DEFAULT_SLOT) !== slot)) return notRunning();
+    if (await phoneExpired(env, userId, row, now, waitUntil)) return notRunning();
+    const where = whereOfRow(row);
+    const read = await readPhone(env, userId, row.phone_id, where);
+    if (!read || read.session.id !== row.phone_id) {
+      if (await PHONE_PROVIDERS[where.provider].gone(env, userId, row.phone_id, where)) return notRunning();
+      return fail("phone_unavailable", "Your DAEX Cloud iPhone isn't answering right now. Try again in a moment.", 502);
+    }
+    // A concurrent stop wins even if the provider answered this read before the stop.
+    let saved: PhoneRow | null = null;
+    await savePhone(env, userId, read.session, now, { slot: row.slot ?? slot, onSavedRow: (current) => { saved = current; } });
+    const current = saved as PhoneRow | null;
+    if (!current || current.user_id !== userId || current.state !== "live" || await phoneExpired(env, userId, current, Date.now(), waitUntil)) return notRunning();
+    const ref = read.session.ref ?? where.ref;
+    const label = where.provider === "nomac" ? await resolvedPhoneLabelFor(userId, row.slot ?? slot) : null;
+    // The view: a control link by default (the person uses the phone in the pane).
+    const view = await PHONE_PROVIDERS[where.provider].view(env, {
+      userId,
+      phone: { id: row.phone_id, ref },
+      label,
+      control: body.control !== false,
+      origin: new URL(request.url).origin,
+      now,
+    });
+    if (view instanceof Response) return view;
+    // A person at its controls, through whichever computer: every brain's after-turn stop leaves this phone alone.
+    const viewedAt = Date.now();
+    const valid = "user_id = ? and phone_id = ? and state = 'live' and stopping_at is null and (stop_at is null or stop_at > ?) and (max_end_at is null or max_end_at > ?)";
+    const binds = [userId, row.phone_id, viewedAt, viewedAt];
+    const stillLive = body.control !== false
+      ? (await env.DB.prepare(`update cloud_phones set person_at = ? where ${valid}`).bind(viewedAt, ...binds).run()).meta.changes === 1
+      : await env.DB.prepare(`select 1 from cloud_phones where ${valid}`).bind(...binds).first();
+    if (!stillLive) return notRunning();
+    return json(view satisfies CloudPhoneView);
+  }
+  if (path !== CLOUD_PATHS.phone || request.method !== "POST") return fail("not_found", "DAEX Cloud has no such route.", 404);
   const body = await readJson(request);
   if (!body) return fail("bad_request", "That request could not be read.", 400);
   const slot = normalizeCloudPhoneSlot(body.slot);
   if (!slot) return fail("bad_request", "slot must be 1 to 16 lowercase letters, digits, _ or -.", 400);
   // A start is use of the free plan: one free plan per computer and per GitHub account, as a computer's start
   // settles them (`routes.ts`), only once the account may use the phone at all.
-  let preloadedAccount: AccountRow | undefined;
-  if (starting) {
-    const account = await loadAccount(env, userId, now);
-    const [computerChanged, githubChanged] = await Promise.all([
-      settleFreePlanComputer(env, account, readComputerSignal(request), "use", { now, waitUntil }),
-      settleFreePlanGithub(env, account, { now, waitUntil }),
-    ]);
-    if (!computerChanged && !githubChanged) preloadedAccount = account;
-  }
+  const account = await loadAccount(env, userId, now);
+  const preloadedAccount = await settleStartAccount(env, account, request, now, waitUntil);
   const context = await phoneContext(env, userId, now, { account: preloadedAccount, slot });
   if (context instanceof Response) return context;
-  if (starting) return startPhone(request, body, env, userId, now, context, picked, maxPhones, waitUntil);
-  if (request.method !== "POST") return fail("not_found", "DAEX Cloud has no such route.", 404);
-
-  const live = context.live;
-  if (!live) return fail("phone_not_running", "Your DAEX Cloud iPhone isn't running. Start it first.", 409);
-  if (typeof body.phoneId === "string" && body.phoneId && body.phoneId !== live.session.id) {
-    return fail("phone_not_running", "The cloud iPhone this command was using has stopped.", 409);
-  }
-  // The view: a control link by default (the person uses the phone in the pane).
-  const view = await PHONE_PROVIDERS[live.where.provider].view(env, {
-    userId,
-    phone: { id: live.session.id, ref: live.where.ref },
-    label: context.label,
-    control: body.control !== false,
-    origin: new URL(request.url).origin,
-    now,
-  });
-  if (view instanceof Response) return view;
-  // A person at its controls, through whichever computer: every brain's after-turn stop leaves this phone alone.
-  if (body.control !== false) {
-    await env.DB.prepare("update cloud_phones set person_at = ? where user_id = ? and phone_id = ?")
-      .bind(now, userId, live.session.id).run()
-      .catch((error: unknown) => logCloud("cloud.phone_person_mark_failed", { userId, error: error instanceof Error ? error.message : String(error) }));
-  }
-  return json(view satisfies CloudPhoneView);
+  return startPhone(request, body, env, userId, now, context, picked, maxPhones, waitUntil);
 }
 
 /** Per-phone extension claim TTL: prevents concurrent extend calls from racing provider mutations. */
@@ -1498,7 +1556,7 @@ const PHONE_EXTEND_CLAIM_MS = 60_000;
  * Serialized per phone (`extend_claim`) with optimistic `extend_version` and
  * account-generation checks so concurrent extensions never lose updates or
  * diverge from NoMac, and extension responses never promise time past the
- * account's effective credit/Revyl ceiling.
+ * account's effective credit ceiling.
  */
 async function extendPhone(request: Request, env: CloudEnv, userId: string, now: number): Promise<Response> {
   const body = await readJson(request);
@@ -1558,7 +1616,7 @@ async function extendPhone(request: Request, env: CloudEnv, userId: string, now:
     }
   }
   try {
-    const [[rowRes, genRes, liveRowsRes], accessResult] = await Promise.all([
+    const [[rowRes, genRes, liveRowsRes, openBuildsRes], accessResult] = await Promise.all([
       env.DB.batch([
         env.DB.prepare(`
           select state, created_at, stop_at, max_end_at, stopping_at,
@@ -1571,6 +1629,7 @@ async function extendPhone(request: Request, env: CloudEnv, userId: string, now:
           .bind(userId),
         env.DB.prepare("select phone_id, provider, rate_milli, created_at from cloud_phones where user_id = ? and state = 'live' order by created_at asc, phone_id asc")
           .bind(userId),
+        openBuildsRead(env.DB, userId),
       ]),
       phoneAccess(env, userId),
     ]);
@@ -1615,31 +1674,16 @@ async function extendPhone(request: Request, env: CloudEnv, userId: string, now:
     }
 
     const liveRates = liveRows.length ? liveRows.map((row) => row.rate_milli) : [context.startRateMilli];
-    const perPhoneAllowed = sharedAllowedMinutes(context.account, context.liveUsedMilli, liveRates);
+    const perPhoneAllowed = sharedAllowedMinutes(context.account, context.liveUsedMilli + buildHoldMilli((openBuildsRes?.results ?? []) as PhoneBuildRow[], now), liveRates);
     const extraOn = extraActiveForLimits(context.account);
     if (perPhoneAllowed <= 0) {
       const refusal = startRefusal(context);
       return fail(refusal?.code ?? "phone_credits_out", refusal?.message ?? "Your DAEX Cloud credits are used up, so the iPhone can't be extended.", 402);
     }
-    let revylPerPhoneEnd: number | null = null;
-    if (live.where.provider === "revyl" && accountRules(context.account) !== "free" && !accessResult.choice?.picked) {
-      const reservedBuildMs = (await reservedRevylBuildMinutes(env, userId, now)) * 60_000;
-      const revylLiveCount = Math.max(1, liveRows.filter((row) => row.provider === "revyl").length);
-      const limit = revylLimitMicros(CLOUD_PLANS[planIdOf(context.account)].priceUsd);
-      const totalEnd = revylLimitEndsAt(limit, await revylSpentMicros(env, userId, context.account.period_start, now), now);
-      const remainingMs = Math.max(0, totalEnd - now - reservedBuildMs);
-      revylPerPhoneEnd = now + Math.floor(remainingMs / revylLiveCount);
-      if (revylPerPhoneEnd <= now) {
-        return fail("phone_at_longest", "This DAEX Cloud iPhone has reached its session allowance.", 409);
-      }
-    }
 
-    const absoluteMax = Math.min(
-      phoneRow.created_at + CLOUD_PHONE_EXTENDED_MAX_MINUTES * 60_000,
-      revylPerPhoneEnd ?? Number.POSITIVE_INFINITY,
-    );
+    const absoluteMax = phoneRow.created_at + CLOUD_PHONE_EXTENDED_MAX_MINUTES * 60_000;
     const creditCeilingAt = extraOn ? absoluteMax : now + perPhoneAllowed * 60_000;
-    const effectiveCeilingAt = Math.min(absoluteMax, creditCeilingAt, revylPerPhoneEnd ?? Number.POSITIVE_INFINITY);
+    const effectiveCeilingAt = Math.min(absoluteMax, creditCeilingAt);
     const currentMax = phoneHardMaxAt(phoneRow.created_at, phoneRow.max_end_at);
     const currentEffectiveEnd = Math.min(currentMax, phoneRow.stop_at ?? currentMax);
     const baselineEnd = Math.max(now, currentEffectiveEnd);
@@ -1660,14 +1704,15 @@ async function extendPhone(request: Request, env: CloudEnv, userId: string, now:
           new Date(now).getUTCMonth(),
           new Date(now).getUTCDate(),
         );
-        const [todayRowsRes, reservationsRes] = await env.DB.batch([
+        const [todayRowsRes, reservationsRes, todayBuildsRes] = await env.DB.batch([
           env.DB.prepare("select * from cloud_phones where user_id = ? and (created_at >= ? or ended_at >= ? or state = 'live')")
             .bind(userId, startOfUtcDayMs, startOfUtcDayMs),
           env.DB.prepare("select slot, requested_minutes from cloud_phone_start_reservations where user_id = ? and deleted_tombstone = 0 and updated_at > ?")
             .bind(userId, now - UNSURE_START_MS),
+          simulatorBuildsRead(env.DB, userId, startOfUtcDayMs - 3 * 60 * 60_000),
         ]);
         const freshToday = usageTodayUtcOf(
-          (todayRowsRes?.results ?? []) as PhoneRow[],
+          [...(todayRowsRes?.results ?? []) as PhoneRow[], ...((todayBuildsRes?.results ?? []) as PhoneBuildRow[]).map((row) => buildAsPhone(row, now))],
           now,
           (reservationsRes?.results ?? []) as Array<Pick<StartReservationRow, "slot" | "requested_minutes">>,
           slot,
@@ -1792,11 +1837,17 @@ async function extendPhone(request: Request, env: CloudEnv, userId: string, now:
       if (extended.session) await savePhone(env, userId, extended.session, now, { slot });
     }
 
+    // A build claimed meanwhile may have held this phone to its part of the daily cap (`claimBuild`): that end stays.
     const [commitRes] = await env.DB.batch([
       env.DB.prepare(`
         update cloud_phones
         set max_end_at = ?,
-            requested_stop_at = ?,
+            requested_stop_at = case
+              when exists (select 1 from cloud_accounts where user_id = ? and coalesce(phone_allowance_gen, 0) = ?)
+                or not exists (select 1 from cloud_phone_builds where user_id = ? and ended_at is null and credits = 1)
+                then ?
+              else min(coalesce(requested_stop_at, ?), ?)
+            end,
             stop_at = case
               when exists (select 1 from cloud_accounts where user_id = ? and coalesce(phone_allowance_gen, 0) = ?)
                 then ?
@@ -1811,7 +1862,7 @@ async function extendPhone(request: Request, env: CloudEnv, userId: string, now:
             updated_at = ?
         where phone_id = ? and user_id = ? and state = 'live' and stopping_at is null
           and extend_claim = ? and coalesce(extend_version, 0) = ?
-      `).bind(nextMaxEndAt, nextStopAt, userId, snapshotGen, nextStopAt, nextStopAt, nextStopAt, now, live.session.id, userId, now, phoneRow.extend_version),
+      `).bind(nextMaxEndAt, userId, snapshotGen, userId, nextStopAt, nextStopAt, nextStopAt, userId, snapshotGen, nextStopAt, nextStopAt, nextStopAt, now, live.session.id, userId, now, phoneRow.extend_version),
       env.DB.prepare("update cloud_accounts set phone_allowance_gen = phone_allowance_gen + 1 where user_id = ?").bind(userId),
     ]);
     if ((commitRes?.meta?.changes ?? 0) !== 1) {
@@ -1854,47 +1905,24 @@ async function extendPhone(request: Request, env: CloudEnv, userId: string, now:
 const refusalCode = async (answer: Response): Promise<string> =>
   (await answer.clone().json().catch(() => null) as { error?: { code?: string } } | null)?.error?.code ?? "refused";
 
-/**
- * The route a new phone of the account's would take now, and the minutes a
- * paid plan's Revyl use has left this period (`revylLimitMicros`, never told
- * to the person; null when that limit doesn't hold: Free, a tester's pick).
- */
-const REVYL_BUILD_MAX_SECONDS = 1800;
-
-/** Remaining runner minutes reserved by active Revyl builds (honoring each build's granted deadline). */
-async function reservedRevylBuildMinutes(env: CloudEnv, userId: string, now: number): Promise<number> {
-  const rows = await env.DB.prepare(
-    "select started_at, seconds from cloud_phone_builds where user_id = ? and provider = 'revyl' and ended_at is null",
-  ).bind(userId).all<{ started_at: number; seconds: number | null }>().catch(() => ({ results: [] as Array<{ started_at: number; seconds: number | null }> }));
-  let totalReservedSeconds = 0;
-  for (const row of rows.results ?? []) {
-    const grantedSeconds = Number(row.seconds ?? 0) > 0
-      ? Math.min(REVYL_BUILD_MAX_SECONDS, Math.floor(Number(row.seconds)))
-      : REVYL_BUILD_MAX_SECONDS;
-    const elapsedSeconds = Math.max(0, Math.floor((now - Number(row.started_at ?? now)) / 1000));
-    totalReservedSeconds += Math.max(0, grantedSeconds - elapsedSeconds);
-  }
-  return Math.ceil(totalReservedSeconds / 60);
+/** Serialize phone and runner admission across workers through the durable reservation write. */
+async function claimPhoneStart(env: CloudEnv, userId: string, now: number): Promise<boolean> {
+  const claimed = await env.DB.prepare("update cloud_accounts set phone_start_claim = ?1 where user_id = ?2 and deleted_at is null and not exists (select 1 from account_erasures where user_id = ?2) and (phone_start_claim is null or phone_start_claim < ?3)")
+    .bind(now, userId, now - PHONE_START_CLAIM_MS).run();
+  return claimed.meta.changes === 1;
 }
 
-async function routeOfStart(
-  env: CloudEnv, userId: string, context: PhoneContext, plan: ReturnType<typeof planIdOf>, picked: CloudPhoneProvider | null, free: boolean,
-  drives: (provider: CloudPhoneProvider) => boolean, now: number,
+async function releasePhoneStart(env: CloudEnv, userId: string, now: number): Promise<void> {
+  await env.DB.prepare("update cloud_accounts set phone_start_claim = null where user_id = ? and phone_start_claim = ?").bind(userId, now).run();
+}
+
+/** Where a new phone may start: the plan's order, then what the start needs (`routeForNeeds`). */
+function routeOfStart(
+  env: CloudEnv, picked: CloudPhoneProvider | null, free: boolean, drives: (provider: CloudPhoneProvider) => boolean,
   wanted: { needs: readonly CloudPhoneAbility[]; device?: CloudPhoneDevice; strict?: boolean } = { needs: [] },
-): Promise<{ route: PhoneRoute; revylLeft: number | null } | Response> {
-  const rawRevylLeft = free || picked ? null : revylMinutesLeft(
-    revylLimitMicros(CLOUD_PLANS[plan].priceUsd),
-    await revylSpentMicros(env, userId, context.account.period_start, now),
-  );
-  const revylLeft = rawRevylLeft == null
-    ? null
-    : Math.max(0, rawRevylLeft - (await reservedRevylBuildMinutes(env, userId, now)));
-  if (revylLeft === 0) logCloud("cloud.phone_revyl_limit", { userId, plan });
-  const route = routeOf(env, { picked, free, revylOpen: revylLeft !== 0 }, drives);
-  if (route instanceof Response) return route;
-  // What the start needs picks among the providers that can do it (`routeForNeeds`).
-  const needed = routeForNeeds(env, route, { ...wanted, free, revylOpen: revylLeft !== 0, drives });
-  return needed instanceof Response ? needed : { route: needed, revylLeft };
+): PhoneRoute | Response {
+  const route = routeOf(env, { picked, free }, drives);
+  return route instanceof Response ? route : routeForNeeds(env, route, { ...wanted, free, drives });
 }
 
 /**
@@ -1946,6 +1974,18 @@ async function startPhone(
     }
     buildVersion = body.buildVersion.trim();
   }
+  let initialLocale: string | undefined;
+  const rawLocale = body.initialLocale ?? body.initial_locale;
+  if (rawLocale !== undefined) {
+    if (typeof rawLocale !== "string" || !/^[A-Za-z]{2,3}(?:[-_][A-Za-z0-9]{2,8}){0,3}$/.test(rawLocale.trim())) {
+      return fail("bad_request", "initialLocale must be a valid locale identifier (e.g. en_US or ja-JP).", 400);
+    }
+    initialLocale = rawLocale.trim();
+  }
+  // An app to put on the phone, by its identity alone: the server finds the link (`phoneArtifacts.ts`).
+  const artifact = body.artifact === undefined ? null : parseArtifact(body.artifact);
+  if (artifact instanceof Response) return artifact;
+  if (artifact?.kind === "simulator") buildVersion ??= artifact.versionId;
   let device = readDevice(body.device);
   if (device === null) return fail("bad_request", `device is one of ${CLOUD_PHONE_DEVICES.join(", ")}.`, 400);
   const needs = cloudPhoneAbilitiesOf(body.needs);
@@ -1955,14 +1995,11 @@ async function startPhone(
   const drives = needs.includes("launchEnv") && body.launchValues !== true
     ? (provider: CloudPhoneProvider) => provider !== "revyl" && drivesAny(provider)
     : drivesAny;
-  const builds = cloudPhoneBuildNeedsOf(body.builds);
-  const missing = body.missing && typeof body.missing === "object" && !Array.isArray(body.missing) ? body.missing as { phoneId?: unknown; need?: unknown } : null;
-  if (missing && typeof missing.phoneId === "string" && missing.phoneId.length <= 200 && isCloudPhoneBuildNeed(missing.need) && body.attach !== true) {
-    await recordBuildGap(env, userId, missing.phoneId, missing.need, now);
-    if (!builds.includes(missing.need)) builds.push(missing.need);
-  }
+  // An app that is built already needs no phone that can build it.
+  const builds = artifact ? [] : cloudPhoneBuildNeedsOf(body.builds);
+  // `missing` (an older brain's report that NoMac lacked the Metal toolchain) is read no more: NoMac has it.
   const free = routesAsFree(context.account);
-  const gapped = await buildGaps(env, builds, now, free ? userId : null);
+  const gapped = buildGaps(builds);
   // A phone from an earlier period ran under that period's terms: it ends, and a new one starts on this period's.
   // Not for `attach` (Keep on): the allowance check ends that phone on its own schedule.
   if (context.live && startedBeforePeriod(context) && body.attach !== true) {
@@ -1990,84 +2027,152 @@ async function startPhone(
   // A running phone keeps its provider: one that can't do what this start needs is never swapped quietly.
   const lacked = session && body.attach !== true ? cloudPhoneLacks(provider, needs) : [];
   if (lacked.length) {
-    // Whether a new phone could: Free's paid-only need says so now, not after a stop.
-    const next = await routeOfStart(env, userId, context, plan, picked, free, drives, now, { needs, strict });
+    // Whether a new phone could: said now, not after a stop.
+    const next = routeOfStart(env, picked, free, drives, { needs, strict });
     if (next instanceof Response) return next;
+    if (!next.order.length) return phoneBusy();
     return fail("phone_lacks", `Your running DAEX Cloud iPhone can't ${abilityWords(lacked)}. Stop it (daex apple stop), then run the command again: a new one that can starts.`, 409);
   }
   if (session && device && session.device && session.device !== device) {
     return fail("phone_running", `Your DAEX Cloud iPhone is already running as ${session.device}. Stop it first (daex apple stop) to start an ${device}.`, 409);
   }
   // The live phone's provider can't build what this start needs (a tester's strict pick stays theirs): swapped for one that
-  // can, but only once a start may go there; a refusal leaves the live phone as it is.
+  // can, but only once a start may go there; a refusal leaves the live phone as it is and burns no unverified quota.
   const swapping = session && body.attach !== true && builds.length && gapped.has(provider) && (!picked || !strict);
-  if (!session || swapping) {
-    const network = await unverifiedLimit(env, request, context.account, "cloud_create", now, waitUntil);
-    if (network.refusal) return network.refusal;
-  }
-  if (session && swapping) {
-    const refused = (answer: Response, reason: string): Response => {
-      logCloud("cloud.phone_start_refused", { userId, code: reason, builds, provider });
-      captureCloudPhone(env, waitUntil, userId, { step: "refused", plan, ...(isCompAccount(context.account) ? { comp: true } : {}), reason }, reason, now);
-      return answer;
-    };
-    const held = await newPhoneRefusal(env, context, now, { freeCap: false });
-    if (held) return refused(held.answer, held.reason);
-    const swap = await routeOfStart(env, userId, context, plan, picked, free, drives, now, { needs: [], strict });
-    const usable = swap instanceof Response ? swap : routeForBuilds(env, swap.route, { builds, gapped, needs, free, drives, strict });
-    if (usable instanceof Response) return refused(usable, await refusalCode(usable));
-    if (!(await stopPhone(env, userId, session.id, now, "build_tool"))) {
-      return fail("phone_unavailable", "Your DAEX Cloud iPhone couldn't be swapped for one that can build this app yet. Try again in a moment.", 503);
+  let unverifiedChecked = false;
+  let install: CloudPhoneStart["artifact"];
+  let claimHeld = false;
+  const startingElsewhere = (): Response => fail("phone_starting", "Your DAEX Cloud iPhone is starting. Try again in a moment.", 409);
+  try {
+    if (session && swapping) {
+      const refused = (answer: Response, reason: string): Response => {
+        logCloud("cloud.phone_start_refused", { userId, code: reason, builds, provider });
+        captureCloudPhone(env, waitUntil, userId, { step: "refused", plan, ...(isCompAccount(context.account) ? { comp: true } : {}), reason }, reason, now);
+        return answer;
+      };
+      const held = await newPhoneRefusal(env, context, now, { freeCap: true, waitUntil });
+      if (held) return refused(held.answer, held.reason);
+      // The new phone is the same model as the one it replaces (a launch names none).
+      const swapDevice = device ?? (isCloudPhoneDevice(session.device) ? session.device : undefined);
+      const swap = routeOfStart(env, picked, free, drives, { needs, ...(swapDevice ? { device: swapDevice } : {}), strict });
+      const usable = swap instanceof Response
+        ? swap
+        : routeForBuilds(env, swap, { builds, gapped, needs, ...(swapDevice ? { device: swapDevice } : {}), free, drives, strict });
+      if (usable instanceof Response) return refused(usable, await refusalCode(usable));
+      // Acquire the shared account start claim BEFORE destructive swap work (`stopPhone`) and hold it through
+      // replacement admission so a concurrent build or start never causes us to lose a working phone.
+      if (!(await claimPhoneStart(env, userId, now))) {
+        return await deletionRecorded(env, userId) ? fail("not_found", ACCOUNT_DELETED_MESSAGE, 404) : startingElsewhere();
+      }
+      claimHeld = true;
+      // Verify unsure-start / active-reservation holds, concurrency limits, and shared multi-slot credits BEFORE
+      // burning unverified quota or stopping the live phone.
+      const [heldRes, reservationsRes, liveRowsRes, openBuildsRes] = await env.DB.batch([
+        env.DB.prepare("select phone_start_unsure, phone_start_unsure_at from cloud_accounts where user_id = ? and deleted_at is null").bind(userId),
+        env.DB.prepare("select slot, provider, updated_at from cloud_phone_start_reservations where user_id = ? and deleted_tombstone = 0 and updated_at > ?").bind(userId, now - UNSURE_START_MS),
+        env.DB.prepare("select slot, rate_milli from cloud_phones where user_id = ? and state = 'live'").bind(userId),
+        openBuildsRead(env.DB, userId),
+      ]);
+      const heldAccount = (heldRes?.results?.[0] as Pick<AccountRow, "phone_start_unsure" | "phone_start_unsure_at"> | undefined) ?? null;
+      if (!heldAccount) return fail("not_found", ACCOUNT_DELETED_MESSAGE, 404);
+      const activeReservations = (reservationsRes?.results ?? []) as Array<Pick<StartReservationRow, "slot" | "provider" | "updated_at">>;
+      const liveRows = (liveRowsRes?.results ?? []) as Array<{ slot: string | null; rate_milli: number | null }>;
+      const liveSlots = new Set(liveRows.map((row) => row.slot ?? CLOUD_PHONE_DEFAULT_SLOT));
+      const slotReservation = activeReservations.find((r) => r.slot === slot) ?? null;
+      const effectiveHeld = !heldAccount.phone_start_unsure && slotReservation && isCloudPhoneProvider(slotReservation.provider)
+        ? { phone_start_unsure: encodeUnsureStart(slotReservation.provider, slot), phone_start_unsure_at: slotReservation.updated_at }
+        : heldAccount;
+      const heldRoute = heldToUnsureStart(usable, effectiveHeld, now, slot);
+      if (heldRoute instanceof Response) return refused(heldRoute, "phone_start_unsure");
+      if (!heldRoute.order.some((p) => cloudPhoneLacks(p, needs).length === 0)) {
+        return refused(fail("phone_unavailable", "Your last DAEX Cloud iPhone start didn't finish answering, and that phone may still be coming up. Try again in a few minutes.", 503), "phone_start_unsure");
+      }
+      const unsure = unsureStartOf(effectiveHeld, now);
+      const otherSlotReservation = activeReservations.find((r) => r.slot !== slot && !liveSlots.has(r.slot));
+      if ((unsure && unsure.slot !== slot && !liveSlots.has(unsure.slot)) || otherSlotReservation) {
+        return refused(fail("phone_unavailable", "Your last DAEX Cloud iPhone start didn't finish answering, and that phone may still be coming up. Try again in a few minutes.", 503), "phone_start_unsure");
+      }
+      const siblingRates: Array<number | null> = liveRows
+        .filter((row) => (row.slot ?? CLOUD_PHONE_DEFAULT_SLOT) !== slot)
+        .map((row) => row.rate_milli);
+      if (siblingRates.length >= maxPhones) {
+        return refused(
+          fail("phone_limit_reached", `You already have ${siblingRates.length} cloud iPhone${siblingRates.length === 1 ? "" : "s"} running (limit ${maxPhones}). Stop one first (daex apple stop).`, 409),
+          "phone_limit_reached",
+        );
+      }
+      if (sharedAllowedMinutes(context.account, context.liveUsedMilli + buildHoldMilli((openBuildsRes?.results ?? []) as PhoneBuildRow[], now), [...siblingRates, context.startRateMilli]) <= 0) {
+        return refused(
+          fail("phone_credits_out", "Your remaining DAEX Cloud credits aren't enough to run another concurrent cloud iPhone right now.", 402, { minutes: minutesOf(context.usage) }),
+          "phone_credits_out",
+        );
+      }
+      if (dailyCapMinutes !== null) {
+        const otherCommittedSeconds = Math.max(context.usageTodayUtc.seconds, context.usageTodayUtc.committedSeconds - context.usageTodayUtc.slotRemainingSeconds);
+        if (dailyCapMinutes * 60 - otherCommittedSeconds < 60) {
+          return refused(fail("spend_cap_reached", `Today's DAEX Cloud iPhone daily spend cap (${dailyCapMinutes} min/day) has been reached.`, 402), "spend_cap_reached");
+        }
+      }
+      const network = await unverifiedLimit(env, request, context.account, "cloud_create", now, waitUntil);
+      if (network.refusal) return network.refusal;
+      unverifiedChecked = true;
+      if (!(await stopPhone(env, userId, session.id, now, "build_tool"))) {
+        return fail("phone_unavailable", "Your DAEX Cloud iPhone couldn't be swapped for one that can build this app yet. Try again in a moment.", 503);
+      }
+      logCloud("cloud.phone_build_swap", { userId, phoneId: session.id, from: provider, builds });
+      device = swapDevice;
+      const fresh = await phoneContext(env, userId, now, { slot });
+      if (fresh instanceof Response) return fresh;
+      context = { ...fresh, live: null };
+      session = null;
+      reused = false;
     }
-    logCloud("cloud.phone_build_swap", { userId, phoneId: session.id, from: provider, builds });
-    // The new phone is the same model as the one it replaces (a launch names none).
-    device ??= isCloudPhoneDevice(session.device) ? session.device : undefined;
-    const fresh = await phoneContext(env, userId, now, { slot });
-    if (fresh instanceof Response) return fresh;
-    context = { ...fresh, live: null };
-    session = null;
-    reused = false;
-  }
-  if (!session) {
-    const refusal = await newPhoneRefusal(env, context, now, { freeCap: true, waitUntil });
-    if (refusal) {
-      logCloud("cloud.phone_start_refused", { userId, code: refusal.reason, left: context.usage.left, used: context.usage.used });
-      captureCloudPhone(env, waitUntil, userId, { step: "refused", plan, ...(isCompAccount(context.account) ? { comp: true } : {}), reason: refusal.reason }, refusal.reason, now);
-      return refusal.answer;
+    if (!session && !unverifiedChecked) {
+      const network = await unverifiedLimit(env, request, context.account, "cloud_create", now, waitUntil);
+      if (network.refusal) return network.refusal;
     }
-    // A live phone in this slot whose provider couldn't answer for now may still be running: ask again, or stop it.
-    if (context.liveRowId) {
-      logCloud("cloud.phone_start_refused", { userId, code: "phone_unreadable", phoneId: context.liveRowId });
-      return fail("phone_unavailable", "Your DAEX Cloud iPhone isn't answering right now. Try again in a moment, or stop it first.", 503);
-    }
-    const planned = await routeOfStart(env, userId, context, plan, picked, free, drives, now, { needs, ...(device ? { device } : {}), strict });
-    if (planned instanceof Response) {
-      const code = await refusalCode(planned);
-      logCloud("cloud.phone_start_refused", { userId, code, ...(needs.length ? { needs } : {}), ...(device ? { device } : {}) });
-      captureCloudPhone(env, waitUntil, userId, { step: "refused", plan, ...(isCompAccount(context.account) ? { comp: true } : {}), reason: code }, code, now);
-      return planned;
-    }
-    const { revylLeft } = planned;
-    // A project's build tool one provider lacks: the route goes where it builds, or the person is told why not.
-    const routed = routeForBuilds(env, planned.route, { builds, gapped, needs, free, drives, strict });
-    if (routed instanceof Response) {
-      const code = await refusalCode(routed);
-      logCloud("cloud.phone_start_refused", { userId, code, builds });
-      captureCloudPhone(env, waitUntil, userId, { step: "refused", plan, ...(isCompAccount(context.account) ? { comp: true } : {}), reason: code }, code, now);
-      return routed;
-    }
-    // One start per account at a time, across providers and machines: enforces `count(live) < max_phones` atomically
-    // and fences starts against account deletion, recorded or run.
-    const startingElsewhere = (): Response => fail("phone_starting", "Your DAEX Cloud iPhone is starting. Try again in a moment.", 409);
-    const claimed = await env.DB.prepare("update cloud_accounts set phone_start_claim = ?1 where user_id = ?2 and deleted_at is null and not exists (select 1 from account_erasures where user_id = ?2) and (phone_start_claim is null or phone_start_claim < ?3)")
-      .bind(now, userId, now - PHONE_START_CLAIM_MS).run();
-    if ((claimed.meta?.changes ?? 0) !== 1) {
-      return await deletionRecorded(env, userId) ? fail("not_found", ACCOUNT_DELETED_MESSAGE, 404) : startingElsewhere();
-    }
-    let begun: Awaited<ReturnType<typeof startOnRoute>>;
-    let priorLiveCount = 0;
-    let minutes = Math.min(requestedMaxMinutes, allowedMinutes(context.usage));
-    try {
+    if (!session) {
+      const refusal = await newPhoneRefusal(env, context, now, { freeCap: true, waitUntil });
+      if (refusal) {
+        logCloud("cloud.phone_start_refused", { userId, code: refusal.reason, left: context.usage.left, used: context.usage.used });
+        captureCloudPhone(env, waitUntil, userId, { step: "refused", plan, ...(isCompAccount(context.account) ? { comp: true } : {}), reason: refusal.reason }, refusal.reason, now);
+        return refusal.answer;
+      }
+      // A live phone in this slot whose provider couldn't answer for now may still be running: ask again, or stop it.
+      if (context.liveRowId) {
+        logCloud("cloud.phone_start_refused", { userId, code: "phone_unreadable", phoneId: context.liveRowId });
+        return fail("phone_unavailable", "Your DAEX Cloud iPhone isn't answering right now. Try again in a moment, or stop it first.", 503);
+      }
+      // Before any phone starts: an app that isn't this account's, or has no link, starts none.
+      const app = artifact ? await resolveArtifact(env, userId, artifact, new URL(request.url).origin, now) : null;
+      if (app instanceof Response) return app;
+      if (app?.bundleId) appPackage ??= app.bundleId;
+      // One start per account at a time, across providers and machines: enforces `count(live) < max_phones` atomically
+      // and fences starts against account deletion, recorded or run.
+      if (!claimHeld) {
+        if (!(await claimPhoneStart(env, userId, now))) {
+          return await deletionRecorded(env, userId) ? fail("not_found", ACCOUNT_DELETED_MESSAGE, 404) : startingElsewhere();
+        }
+        claimHeld = true;
+      }
+      let begun: Awaited<ReturnType<typeof startOnRoute>>;
+      let priorLiveCount = 0;
+      let minutes = Math.min(requestedMaxMinutes, allowedMinutes(context.usage));
+      const planned = routeOfStart(env, picked, free, drives, { needs, ...(device ? { device } : {}), strict });
+      if (planned instanceof Response) {
+        const code = await refusalCode(planned);
+        logCloud("cloud.phone_start_refused", { userId, code, ...(needs.length ? { needs } : {}), ...(device ? { device } : {}) });
+        captureCloudPhone(env, waitUntil, userId, { step: "refused", plan, ...(isCompAccount(context.account) ? { comp: true } : {}), reason: code }, code, now);
+        return planned;
+      }
+      // A project's build tool one provider lacks: the route goes where it builds, or the person is told why not.
+      const routed = routeForBuilds(env, planned, { builds, gapped, needs, ...(device ? { device } : {}), free, drives, strict });
+      if (routed instanceof Response) {
+        const code = await refusalCode(routed);
+        logCloud("cloud.phone_start_refused", { userId, code, builds });
+        captureCloudPhone(env, waitUntil, userId, { step: "refused", plan, ...(isCompAccount(context.account) ? { comp: true } : {}), reason: code }, code, now);
+        return routed;
+      }
       const startOfUtcDayMs = Date.UTC(
         new Date(now).getUTCFullYear(),
         new Date(now).getUTCMonth(),
@@ -2075,13 +2180,15 @@ async function startPhone(
       );
       // Read unsure-start state, durable start reservations, any racing live phone in this slot, live phones' slots/rates,
       // and today's UTC usage rows atomically after claiming `phone_start_claim` (serializing across all machines).
-      const [heldRes, slotLiveRes, liveRowsRes, reservationsRes, todayRowsRes] = await env.DB.batch([
+      const [heldRes, slotLiveRes, liveRowsRes, reservationsRes, todayRowsRes, buildsRes] = await env.DB.batch([
         env.DB.prepare("select phone_start_unsure, phone_start_unsure_at from cloud_accounts where user_id = ? and deleted_at is null").bind(userId),
         env.DB.prepare("select 1 from cloud_phones where user_id = ? and slot = ? and state = 'live' limit 1").bind(userId, slot),
         env.DB.prepare("select slot, rate_milli from cloud_phones where user_id = ? and state = 'live'").bind(userId),
         env.DB.prepare("select * from cloud_phone_start_reservations where user_id = ? and deleted_tombstone = 0").bind(userId),
         env.DB.prepare("select * from cloud_phones where user_id = ? and (created_at >= ? or ended_at >= ? or state = 'live')").bind(userId, startOfUtcDayMs, startOfUtcDayMs),
+        simulatorBuildsRead(env.DB, userId, startOfUtcDayMs - 3 * 60 * 60_000),
       ]);
+      const buildsNow = (buildsRes?.results ?? []) as PhoneBuildRow[];
       const held = (heldRes?.results?.[0] as Pick<AccountRow, "phone_start_unsure" | "phone_start_unsure_at"> | undefined) ?? null;
       if (!held) return fail("not_found", ACCOUNT_DELETED_MESSAGE, 404);
       const allReservations = (reservationsRes?.results ?? []) as StartReservationRow[];
@@ -2119,7 +2226,8 @@ async function startPhone(
       }
       // Divide remaining allowed minutes safely using exact per-phone rates across all concurrent live phones.
       const combinedRates: Array<number | null> = [...activeLiveRows.map((row) => row.rate_milli), context.startRateMilli];
-      const dividedAllowed = sharedAllowedMinutes(context.account, context.liveUsedMilli, combinedRates);
+      // An open build keeps the credits it was granted: a phone that comes up beside it shares what is left.
+      const dividedAllowed = sharedAllowedMinutes(context.account, context.liveUsedMilli + buildHoldMilli(buildsNow, now), combinedRates);
       if (dividedAllowed <= 0) {
         return fail("phone_credits_out", "Your remaining DAEX Cloud credits aren't enough to run another concurrent cloud iPhone right now.", 402, { minutes: minutesOf(context.usage) });
       }
@@ -2129,7 +2237,7 @@ async function startPhone(
       // Exclude THIS slot's own pending reservation so retrying an uncertain start recovers cleanly instead of self-blocking.
       if (dailyCapMinutes !== null) {
         const otherSlotReservations = activeReservations.filter((r) => r.slot !== slot);
-        const freshToday = usageTodayUtcOf((todayRowsRes?.results ?? []) as PhoneRow[], now, otherSlotReservations, slot);
+        const freshToday = usageTodayUtcOf([...(todayRowsRes?.results ?? []) as PhoneRow[], ...buildsNow.map((row) => buildAsPhone(row, now))], now, otherSlotReservations, slot);
         const otherCommittedSeconds = Math.max(freshToday.seconds, freshToday.committedSeconds - freshToday.slotRemainingSeconds);
         const remainingDailySeconds = Math.max(0, dailyCapMinutes * 60 - otherCommittedSeconds);
         if (remainingDailySeconds < 60) {
@@ -2169,6 +2277,8 @@ async function startPhone(
           rateMilli: context.startRateMilli,
           ...(appPackage ? { appPackage } : {}),
           ...(buildVersion ? { buildVersion } : {}),
+          ...(initialLocale ? { initialLocale } : {}),
+          ...(app ? { app } : {}),
         },
         { priorUnsure: unsure, existingReservation: slotReservation },
       );
@@ -2209,12 +2319,9 @@ async function startPhone(
       const rateMilli = res.rate_milli ?? context.startRateMilli;
       const phoneCreatedMs = isoMs(begun.started.session.created_at) ?? (begun.started.reused ? res.created_at : now);
       // Bound `max_end_at` by `effectiveMinutes` too so allowance reconciliation or reservation replay can never widen a capped session.
-      const initialMaxEndAt = phoneCreatedMs + effectiveMinutes * 60_000;
-      const revylInitialLimit = begun.provider === "revyl" && revylLeft != null
-        ? Math.min(effectiveMinutes, Math.floor(revylLeft / (priorLiveCount + 1)))
-        : effectiveMinutes;
+      const initialMaxEndAt = begun.started.rejection ? now : phoneCreatedMs + effectiveMinutes * 60_000;
       const initialStopAt = !PHONE_PROVIDERS[begun.provider].ownsTimeLimit
-        ? Math.min(phoneCreatedMs + revylInitialLimit * 60_000, now + effectiveMinutes * 60_000)
+        ? Math.min(initialMaxEndAt, now + effectiveMinutes * 60_000)
         : (priorLiveCount > 0 || effectiveMinutes < providerMinutes || requestedMaxMinutes < CLOUD_PHONE_MAX_MINUTES)
           ? Math.min(initialMaxEndAt, now + effectiveMinutes * 60_000)
           : null;
@@ -2240,10 +2347,10 @@ async function startPhone(
         // Tighten sibling live phones' stop_at without modifying `updated_at` or `provider_seen_at` (preserving stale-phone recovery).
         ...(priorLiveCount > 0 && !startedEnded
           ? [env.DB.prepare(`
-              update cloud_phones set stop_at = ?
-              where user_id = ? and state = 'live' and phone_id != ? and (stop_at is null or stop_at > ?)
-                and exists (select 1 from cloud_phones where phone_id = ? and user_id = ?)
-            `).bind(shareStop, userId, savedPhoneId, shareStop, savedPhoneId, userId)]
+              update cloud_phones set stop_at = ?1
+              where user_id = ?2 and state = 'live' and phone_id != ?3 and (stop_at is null or stop_at > ?1)
+                and exists (select 1 from cloud_phones where phone_id = ?3 and user_id = ?2)
+            `).bind(shareStop, userId, savedPhoneId)]
           : []),
       ];
       const committed = await savePhone(env, userId, begun.started.session, now, {
@@ -2335,40 +2442,44 @@ async function startPhone(
         await env.DB.batch(cleanupStmts);
         return fail("not_found", ACCOUNT_DELETED_MESSAGE, 404);
       }
-    } finally {
-      await env.DB.prepare("update cloud_accounts set phone_start_claim = null where user_id = ? and phone_start_claim = ?").bind(userId, now).run();
+      await releasePhoneStart(env, userId, now);
+      claimHeld = false;
+      const { started, reason } = begun;
+      if (started.rejection) return started.rejection;
+      provider = begun.provider;
+      ({ session, reused } = started);
+      if (started.install && !reused && app) install = installAnswer(started.install, 1, app);
+      // If reservation recovery resolved a previously started session that has already ended, `savePhone` has now
+      // settled its billing row and cleared the reservation; return retryable 409 so the caller starts a fresh phone.
+      if (phoneFacts(session, now).ended) {
+        logCloud("cloud.phone_start_settled_ended", { userId, phoneId: session.id, provider, route: reason, slot });
+        return fail("phone_starting", "Your previous DAEX Cloud iPhone ended and was settled. Retrying will start a fresh one.", 409);
+      }
+      // If orphan recovery adopted a live session with a different device model than requested, save succeeded (billed accurately)
+      // and now report the device mismatch instead of returning the wrong device mislabeled.
+      if (reused && device && session.device && session.device !== device) {
+        return fail("phone_running", `Your DAEX Cloud iPhone is already running as ${session.device}. Stop it first (daex apple stop) to start an ${device}.`, 409);
+      }
+      logCloud("cloud.phone_started", { userId, phoneId: session.id, reused, device: session.device ?? "iphone", minutes, extra: context.usage.left === 0, provider, route: reason, slot, ...(needs.length ? { needs } : {}), ...(builds.length ? { builds } : {}) });
+      if (!reused) {
+        captureCloudPhone(env, waitUntil, userId, {
+          step: "started",
+          plan,
+          ...(isCompAccount(context.account) ? { comp: true } : {}),
+          device: session.device ?? "iphone",
+          minutesLeft: context.usage.left,
+          extra: context.usage.left === 0,
+          provider,
+          route: reason,
+        }, session.id, now);
+      }
     }
-    const { started, reason } = begun;
-    provider = begun.provider;
-    ({ session, reused } = started);
-    // If reservation recovery resolved a previously started session that has already ended, `savePhone` has now
-    // settled its billing row and cleared the reservation; return retryable 409 so the caller starts a fresh phone.
-    if (phoneFacts(session, now).ended) {
-      logCloud("cloud.phone_start_settled_ended", { userId, phoneId: session.id, provider, route: reason, slot });
-      return fail("phone_starting", "Your previous DAEX Cloud iPhone ended and was settled. Retrying will start a fresh one.", 409);
-    }
-    // If orphan recovery adopted a live session with a different device model than requested, save succeeded (billed accurately)
-    // and now report the device mismatch instead of returning the wrong device mislabeled.
-    if (reused && device && session.device && session.device !== device) {
-      return fail("phone_running", `Your DAEX Cloud iPhone is already running as ${session.device}. Stop it first (daex apple stop) to start an ${device}.`, 409);
-    }
-    logCloud("cloud.phone_started", { userId, phoneId: session.id, reused, device: session.device ?? "iphone", minutes, extra: context.usage.left === 0, provider, route: reason, slot, ...(needs.length ? { needs } : {}), ...(builds.length ? { builds } : {}) });
-    if (!reused) {
-      captureCloudPhone(env, waitUntil, userId, {
-        step: "started",
-        plan,
-        ...(isCompAccount(context.account) ? { comp: true } : {}),
-        device: session.device ?? "iphone",
-        minutesLeft: context.usage.left,
-        extra: context.usage.left === 0,
-        provider,
-        route: reason,
-      }, session.id, now);
-    }
+  } finally {
+    if (claimHeld) await releasePhoneStart(env, userId, now);
   }
   // An iPhone is a first DAEX Cloud use too: an accepted promo code's credits land now.
   const usage = (await payPromoQuietly(env, userId, { now, waitUntil })) === "paid"
-    ? phoneUsageOf(await loadAccount(env, userId, now), context.rows, now, context.credits)
+    ? phoneUsageOf(await loadAccount(env, userId, now), [...context.rows, ...context.builds], now, context.credits)
     : context.usage;
   // If reusing an already-running session under a spend cap, tighten ONLY when its remaining time exceeds the
   // allowed daily budget (never double-counting or shortening an already-capped live session on reattach).
@@ -2399,7 +2510,32 @@ async function startPhone(
   }
   const drive = await PHONE_PROVIDERS[provider].startAnswer(env, session, userId, now);
   if (drive instanceof Response) return drive;
-  return json({ phone: summaryOfSession(session, null, null, slot), reused, token: drive.token, minutes: minutesOf(usage), apiBase: drive.apiBase, provider } satisfies CloudPhoneStart);
+  return json({ phone: summaryOfSession(session, null, null, slot), reused, token: drive.token, minutes: minutesOf(usage), apiBase: drive.apiBase, provider, ...(install ? { artifact: install } : {}) } satisfies CloudPhoneStart);
+}
+
+/** Calls and view links share the same deadline fence. A committed extension wins the race with a stale read. */
+async function phoneExpired(
+  env: CloudEnv, userId: string, row: Pick<PhoneRow, "phone_id" | "stop_at" | "max_end_at" | "stopping_at">,
+  now: number, waitUntil?: CloudWaitUntil,
+): Promise<boolean> {
+  if (row.stopping_at != null) return true;
+  if ((row.stop_at == null || row.stop_at > now) && (row.max_end_at == null || row.max_end_at > now)) return false;
+  const claimed = await env.DB.prepare(`
+    update cloud_phones set stopping_at = ?
+    where phone_id = ? and user_id = ? and state = 'live' and stopping_at is null
+      and (stop_at <= ? or max_end_at <= ?)
+      and (pending_extend_target_stop is null or pending_extend_target_stop <= ?)
+  `).bind(now, row.phone_id, userId, now, now, now).run();
+  if (claimed.meta.changes === 1) {
+    const stopWork = stopPhone(env, userId, row.phone_id, now, "time_limit").catch(() => false);
+    if (waitUntil) waitUntil(stopWork);
+    else await stopWork;
+    return true;
+  }
+  return !(await env.DB.prepare(`
+    select 1 from cloud_phones where phone_id = ? and user_id = ? and state = 'live' and stopping_at is null
+      and (stop_at is null or stop_at > ?) and (max_end_at is null or max_end_at > ?)
+  `).bind(row.phone_id, userId, now, now).first());
 }
 
 /**
@@ -2408,7 +2544,7 @@ async function startPhone(
  * call reads the live row alone: no account load, no provider read, no write.
  * A build's own calls (`isRevylBuildAction`) belong to the account, not to a
  * phone: they run with or without one up (`routeRevylBuild`), and all but
- * following a started build (`build.status`, `build.logs`) are held to what a
+ * following a started build (`build.status`, `build.logs`, `build.cancel`) are held to what a
  * start is held to (`buildRefusal`).
  */
 async function routePhoneCall(request: Request, env: RelayEnv, userId: string, picked: CloudPhoneProvider | null, now: number, waitUntil?: CloudWaitUntil): Promise<Response> {
@@ -2416,28 +2552,83 @@ async function routePhoneCall(request: Request, env: RelayEnv, userId: string, p
   if (!body) return fail("bad_request", "That request could not be read.", 400);
   const slot = normalizeCloudPhoneSlot(body.slot);
   if (!slot) return fail("bad_request", "slot must be 1 to 16 lowercase letters, digits, _ or -.", 400);
-  // Look up by explicit phoneId when provided (so multi-slot callers always hit their exact phone), else by slot.
-  const row = typeof body.phoneId === "string" && body.phoneId
-    ? await env.DB.prepare("select phone_id, provider, provider_ref, device, ready_at, slot, stop_at from cloud_phones where user_id = ? and phone_id = ? and state = 'live'")
-        .bind(userId, body.phoneId).first<Pick<PhoneRow, "phone_id" | "provider" | "provider_ref" | "device" | "ready_at" | "slot" | "stop_at">>()
-    : await env.DB.prepare("select phone_id, provider, provider_ref, device, ready_at, slot, stop_at from cloud_phones where user_id = ? and slot = ? and state = 'live' order by created_at desc limit 1")
-        .bind(userId, slot).first<Pick<PhoneRow, "phone_id" | "provider" | "provider_ref" | "device" | "ready_at" | "slot" | "stop_at">>();
-  const onEnded = (end: RevylBuildEnd, job: string) => captureBuildEnd(env, userId, end, job, now, waitUntil);
-  // A signed release runs on Revyl's runners alone, with or without a phone up, held to a release's checks.
-  if (body.action === "build.release") {
-    return routeRevylRelease(env, userId, body, now, { refusal: () => releaseRefusal(env, userId, now), authorization: request.headers.get("authorization"), onEnded });
+  const startRunner = body.action === "build.start" || body.action === "build.release" || body.action === "build.unsigned_ipa";
+  if (!startRunner) return dispatchPhoneCall(request, env, userId, picked, now, body, slot, waitUntil);
+  if (!(await claimPhoneStart(env, userId, now))) {
+    if (await deletionRecorded(env, userId)) return fail("not_found", ACCOUNT_DELETED_MESSAGE, 404);
+    // A first-ever device build may arrive before the account has been created.
+    const existing = await env.DB.prepare("select 1 from cloud_accounts where user_id = ?").bind(userId).first();
+    if (existing) return buildRunning();
+    await loadAccount(env, userId, now);
+    if (!(await claimPhoneStart(env, userId, now))) return buildRunning();
   }
-  // An unsigned ARM64 .ipa build runs on Revyl's runners with zero Apple Developer account and zero Cloud iPhone minutes.
-  if (body.action === "build.unsigned_ipa") {
-    return routeRevylUnsignedIpa(env, userId, body, now, {
-      allowance: () => unsignedIpaAllowance(env, userId, now, waitUntil, onEnded),
-      onEnded,
-    });
+  try {
+    // A lost phone start may already use credits before it has a row in cloud_phones: a build that uses them too waits
+    // for it, whichever provider it went to. The install link and TestFlight builds use none.
+    const pending = body.action === "build.start" ? await env.DB.prepare(`
+      select 1 from cloud_phone_start_reservations where user_id = ?
+        and deleted_tombstone = 0 and (provider_phone_id is not null or updated_at > ?) limit 1
+    `).bind(userId, now - UNSURE_START_MS).first() : null;
+    if (pending) return fail("phone_starting", "Your DAEX Cloud iPhone is starting. Try again in a moment.", 409);
+    return await dispatchPhoneCall(request, env, userId, picked, now, body, slot, waitUntil);
+  } finally {
+    await releasePhoneStart(env, userId, now);
+  }
+}
+
+async function dispatchPhoneCall(
+  request: Request, env: RelayEnv, userId: string, picked: CloudPhoneProvider | null, now: number,
+  body: Record<string, unknown>, slot: string, waitUntil?: CloudWaitUntil,
+): Promise<Response> {
+  // These two need no phone and spend nothing.
+  if (body.action === "build.lookup") return routeBuildLookup(env, userId, callParts(body).args, now);
+  if (body.action === "expo_go.resolve") {
+    const found = await resolveExpoGo(env, callParts(body).args);
+    return found instanceof Response ? found : json(found);
+  }
+  // Look up by explicit phoneId when provided (so multi-slot callers always hit their exact phone), else by slot.
+  // LEFT JOIN `cloud_phone_revyl` + include `recording_ref` in the same query to save 1-2 serial D1 round-trips per Revyl call.
+  type CallPhoneRow = Pick<PhoneRow, "phone_id" | "provider" | "provider_ref" | "device" | "ready_at" | "slot" | "stop_at" | "max_end_at" | "stopping_at"> & {
+    recording_ref: string | null;
+    revyl_external_id: string | null;
+    revyl_app_id: string | null;
+  };
+  const row = typeof body.phoneId === "string" && body.phoneId
+    ? await env.DB.prepare(`
+        select p.phone_id, p.provider, p.provider_ref, p.device, p.ready_at, p.slot, p.stop_at, p.max_end_at, p.stopping_at, p.recording_ref,
+               r.external_id as revyl_external_id, r.app_id as revyl_app_id
+        from cloud_phones p
+        left join cloud_phone_revyl r on r.user_id = p.user_id
+        where p.user_id = ? and p.phone_id = ? and p.state = 'live'
+      `).bind(userId, body.phoneId).first<CallPhoneRow>()
+    : await env.DB.prepare(`
+        select p.phone_id, p.provider, p.provider_ref, p.device, p.ready_at, p.slot, p.stop_at, p.max_end_at, p.stopping_at, p.recording_ref,
+               r.external_id as revyl_external_id, r.app_id as revyl_app_id
+        from cloud_phones p
+        left join cloud_phone_revyl r on r.user_id = p.user_id
+        where p.user_id = ? and p.slot = ? and p.state = 'live'
+        order by p.created_at desc limit 1
+      `).bind(userId, slot).first<CallPhoneRow>();
+  const onEnded = (end: RevylBuildEnd, job: string) => buildEndedFor(env, userId, end, job, now, waitUntil);
+  // Install links and signed releases run without a phone or credits. Validate arguments before settlement
+  // and unverified network counting so malformed requests never consume network quota.
+  if (body.action === "build.release" || body.action === "build.unsigned_ipa") {
+    const preflight = await deviceBuildPreflight(env, userId, now, waitUntil);
+    if (preflight) return preflight;
+    const kind = body.action === "build.release" ? "release" as const : "unsigned_ipa" as const;
+    const mayBuild = () => deviceBuildAllowance(env, userId, now, kind, onEnded, waitUntil, request);
+    return body.action === "build.release"
+      ? routeRevylRelease(env, userId, body, now, { mayBuild, onEnded, authorization: request.headers.get("authorization") })
+      : routeRevylUnsignedIpa(env, userId, body, now, { mayBuild, onEnded });
   }
   if (body.action === "build.download_url") {
     return routeRevylBuildDownloadUrl(env, userId, body, now);
   }
   if (isRevylBuildAction(body.action)) {
+    // A brain from before builds used credits starts one without asking its person: refused before anything is spent.
+    if (body.action === "build.start" && body.buildCredits !== true) {
+      return fail("phone_needs_update", "Update DAEX to build on the cloud iPhone: a build now uses credits, and this version can't ask you first.", 409);
+    }
     // Reject explicit identity mismatch if `phoneId` points to a live phone on a DIFFERENT slot.
     if (row && body.slot !== undefined && (row.slot ?? CLOUD_PHONE_DEFAULT_SLOT) !== slot) {
       return fail("phone_not_running", "The cloud iPhone this command was using belongs to a different slot.", 409);
@@ -2450,43 +2641,55 @@ async function routePhoneCall(request: Request, env: RelayEnv, userId: string, p
         : null);
     const revylPhone = slotRow && whereOfRow(slotRow).provider === "revyl" ? slotRow.phone_id : null;
     return routeRevylBuild(env, userId, body, now, {
-      phoneId: revylPhone,
-      mayBuild: revylPhone ? async () => null : () => buildRefusal(env, userId, body, picked, now, slot, waitUntil),
-      mayRelease: () => releaseRefusal(env, userId, now),
-      mayUnsignedIpa: () => unsignedIpaRefusal(env, userId, now, waitUntil, onEnded),
+      // The phone it runs beside, whoever runs that one: the build follows its ad price too.
+      phoneId: slotRow?.phone_id ?? null,
+      slot,
+      mayBuild: (again) => buildAllowance(env, userId, body, picked, now, slot, onEnded, {
+        hasLiveRevylPhone: revylPhone != null,
+        startRequest: body.action === "build.start" ? request : undefined,
+        again,
+        waitUntil,
+      }),
+      mayUploadDeviceBuild: async (kind) => (await deviceBuildAllowance(env, userId, now, kind, onEnded, waitUntil)).refusal,
       onEnded,
+      onUnused: () => giveBackPhoneTime(env, userId, now, waitUntil),
     });
   }
   if (!row || (body.slot !== undefined && (row.slot ?? CLOUD_PHONE_DEFAULT_SLOT) !== slot)) {
     return fail("phone_not_running", typeof body.phoneId === "string" && body.phoneId ? "The cloud iPhone this command was using has stopped." : "Your DAEX Cloud iPhone isn't running. Start it first.", 409);
   }
-  // Enforce hard session deadlines immediately on proxied calls (e.g. Revyl) without waiting for the 1-minute tick.
-  // Atomically claim `stopping_at` ONLY while persisted `stop_at` is still expired (and no unexpired pending extend exists)
-  // so a concurrent extension wins cleanly.
-  if (row.stop_at != null && now >= row.stop_at) {
-    const expiredClaim = await env.DB.prepare(`
-      update cloud_phones set stopping_at = coalesce(stopping_at, ?)
-      where phone_id = ? and user_id = ? and state = 'live'
-        and stop_at is not null and stop_at <= ?
-        and (pending_extend_target_stop is null or pending_extend_target_stop <= ?)
-    `).bind(now, row.phone_id, userId, now, now).run();
-    if ((expiredClaim.meta?.changes ?? 0) === 1) {
-      const stopWork = stopPhone(env, userId, row.phone_id, now, "time_limit").catch(() => false);
-      if (waitUntil) waitUntil(stopWork);
-      else await stopWork;
-      return fail("phone_not_running", "Your DAEX Cloud iPhone reached its session time limit and has stopped.", 409);
-    }
-    const recheck = await env.DB.prepare("select state, stop_at from cloud_phones where phone_id = ? and user_id = ?")
-      .bind(row.phone_id, userId).first<{ state: string; stop_at: number | null }>();
-    if (!recheck || recheck.state !== "live" || (recheck.stop_at != null && now >= recheck.stop_at)) {
-      return fail("phone_not_running", "Your DAEX Cloud iPhone reached its session time limit and has stopped.", 409);
-    }
+  if (await phoneExpired(env, userId, row, now, waitUntil)) {
+    return fail("phone_not_running", "Your DAEX Cloud iPhone reached its session time limit and has stopped.", 409);
   }
   const where = whereOfRow(row);
+  const workspace = row.revyl_external_id
+    ? { user_id: userId, external_id: row.revyl_external_id, app_id: row.revyl_app_id ?? null }
+    : null;
+  // An app by its identity goes on any provider's phone (`phoneArtifacts.ts`). A phone that still starts says so itself.
+  if (isArtifactAction(body.action)) {
+    return routeArtifactInstall(env, userId, PHONE_PROVIDERS[where.provider], { id: row.phone_id, ref: where.ref, workspace }, body, new URL(request.url).origin, now);
+  }
   const call = PHONE_PROVIDERS[where.provider].call;
   if (!call) return fail("bad_request", "This phone takes its calls directly.", 400);
   if (row.ready_at == null) return fail("phone_starting", "Your DAEX Cloud iPhone is still starting. Try again in a moment.", 409);
-  return call(env, userId, { id: row.phone_id, ref: where.ref }, body, now);
+  return call(env, userId, { id: row.phone_id, ref: where.ref, workspace, recordingRef: row.recording_ref ?? null }, body, now);
+}
+
+/** After a build ended: its analytics, and its unused time back to the phones beside it. */
+async function buildEndedFor(env: CloudEnv, userId: string, end: RevylBuildEnd, job: string, now: number, waitUntil?: CloudWaitUntil): Promise<void> {
+  await captureBuildEnd(env, userId, end, job, now, waitUntil);
+  await giveBackPhoneTime(env, userId, now, waitUntil);
+}
+
+/** A build held time from the live phones: their ends are counted again now, not at the ten-minute check. A failure waits for that check. */
+async function giveBackPhoneTime(env: CloudEnv, userId: string, now: number, waitUntil?: CloudWaitUntil): Promise<void> {
+  const live = await env.DB.prepare("select 1 from cloud_phones where user_id = ? and state = 'live' and credits = 1 limit 1").bind(userId).first();
+  if (!live) return;
+  const work = enforcePhoneAllowance(env, userId, now).then(() => undefined, (error: unknown) => {
+    reportCloudFailure("cloud.phone_allowance_check_failed", { userId, message: error instanceof Error ? error.message : "unknown" });
+  });
+  if (waitUntil) waitUntil(work);
+  else await work;
 }
 
 /**
@@ -2516,142 +2719,194 @@ async function captureBuildEnd(env: CloudEnv, userId: string, end: RevylBuildEnd
 }
 
 /**
- * Why a build with no Revyl phone up may not run now, or null when it may.
- * Held to what a new phone's start is held to (the pause, the credits, the
- * free-use cap, the route with the project's build tools), and run only where
- * the account's next phone would build before it starts: a route whose first
- * stop is Revyl's runners. Anywhere else (NoMac) the build runs on the phone
- * itself, so it is told `phone_builds_on_phone` and the brain starts the phone
- * to build. A failed build here costs no phone minutes and no credits; its
- * runner time counts in the paid plan's Revyl limit (`revylSpentMicros`).
+ * Whether a simulator build may run on a runner now, and the time it is
+ * granted: what the account's credits still pay for, shared with the phones
+ * that are up (`phoneStopAt` and, for the cap, `phoneCap` hold them to their part), within the daily cap
+ * the brain sent and never past a build's longest. Always checks the pause,
+ * the free plan's gates, the credits and, once per start, the network's
+ * unverified limit. `again`: the account changed since, so its time is counted
+ * from fresh reads; the start is not counted twice.
  */
-async function buildRefusal(env: CloudEnv, userId: string, body: Record<string, unknown>, picked: CloudPhoneProvider | null, now: number, slot: string = CLOUD_PHONE_DEFAULT_SLOT, waitUntil?: CloudWaitUntil): Promise<Response | null> {
-  const context = await phoneContext(env, userId, now, { slot });
-  if (context instanceof Response) return context;
-  // If this target slot ALREADY has a live Revyl phone, runner builds are allowed for it regardless of default next-phone routing (#22).
-  if (context.live?.where.provider === "revyl") return null;
-  const refusal = await newPhoneRefusal(env, context, now, { freeCap: true, waitUntil });
-  if (refusal) return refusal.answer;
-  const free = routesAsFree(context.account);
-  const drives = clientDrives(body.providers);
-  const builds = cloudPhoneBuildNeedsOf(body.builds);
-  const planned = await routeOfStart(env, userId, context, planIdOf(context.account), picked, free, drives, now);
-  if (planned instanceof Response) return planned;
-  const routed = routeForBuilds(env, planned.route, { builds, gapped: await buildGaps(env, builds, now, free ? userId : null), needs: [], free, drives });
-  if (routed instanceof Response) return routed;
-  if (routed.order[0] !== "revyl") return fail("phone_builds_on_phone", "This account's cloud iPhone builds on the phone itself, so a build starts the phone.", 409);
-  return null;
-}
-
-/** Said to a Free account that asks for a signed release. */
-const RELEASE_NEEDS_PAID = "Signed App Store builds in DAEX Cloud come with the paid plans. Pick a plan in Settings › DAEX Cloud, or release from a Mac on the account (daex machines list --projects --text lists them).";
-
-/**
- * Why a signed release (`build.release`, and its upload) may not run now, or
- * null when it may. A release runs on Revyl's runners alone and starts no
- * phone, so it spends no credits: it is held to the pause, a paid plan (Free
- * is told so, 402 `phone_needs_paid`), and the paid plan's Revyl limit, which
- * its runner time counts in like any build's (`revylSpentMicros`; never named
- * to the person). One account read and one spend read.
- */
-async function releaseRefusal(env: CloudEnv, userId: string, now: number): Promise<Response | null> {
-  if (env.CLOUD_PHONES_PAUSED?.trim() === "1") return fail("phone_paused", "New DAEX Cloud builds are paused for a moment. Try again soon.", 503);
-  if (!PHONE_PROVIDERS.revyl.canStart(env)) return fail("phone_unavailable", "Signed App Store builds aren't available in DAEX Cloud right now. Release from a Mac on the account, or try again later.", 503);
-  const account = await loadAccount(env, userId, now);
-  if (routesAsFree(account)) return fail("phone_needs_paid", RELEASE_NEEDS_PAID, 402);
-  const plan = planIdOf(account);
-  if (revylMinutesLeft(revylLimitMicros(CLOUD_PLANS[plan].priceUsd), await revylSpentMicros(env, userId, account.period_start, now)) === 0) {
-    logCloud("cloud.phone_revyl_limit", { userId, plan, release: true });
-    return phoneBusy("paid");
+async function buildAllowance(
+  env: CloudEnv,
+  userId: string,
+  body: Record<string, unknown>,
+  picked: CloudPhoneProvider | null,
+  now: number,
+  slot: string,
+  onEnded: (end: RevylBuildEnd, job: string) => Promise<void>,
+  { hasLiveRevylPhone, startRequest, again = false, waitUntil }: { hasLiveRevylPhone: boolean; startRequest?: Request; again?: boolean; waitUntil?: CloudWaitUntil },
+): Promise<SimulatorBuildGrant> {
+  let dailyCapMinutes: number | null = null;
+  if (body.dailyCapMinutes !== undefined) {
+    if (typeof body.dailyCapMinutes !== "number" || !Number.isInteger(body.dailyCapMinutes) || body.dailyCapMinutes < 1 || body.dailyCapMinutes > 24 * 60) {
+      return { refusal: fail("bad_request", "dailyCapMinutes must be a whole number from 1 to 1440.", 400) };
+    }
+    dailyCapMinutes = body.dailyCapMinutes;
   }
-  return null;
+  let preloadedAccount: AccountRow | undefined;
+  if (startRequest) {
+    // A build that ended with nobody following it still holds its granted time: settled first.
+    await reconcileActiveRevylBuild(env, userId, now, onEnded).catch(() => false);
+    if (!again) preloadedAccount = await settleStartAccount(env, await loadAccount(env, userId, now), startRequest, now, waitUntil);
+  }
+  // Before the reads it guards: a phone that starts or gets more time after this makes the claim count again.
+  const gen = startRequest ? await env.DB.prepare("select coalesce(phone_allowance_gen, 0) as gen from cloud_accounts where user_id = ?").bind(userId).first<{ gen: number }>() : null;
+  const context = await phoneContext(env, userId, now, { account: preloadedAccount, slot });
+  if (context instanceof Response) return { refusal: context };
+  const { account } = context;
+  const refusal = await newPhoneRefusal(env, context, now, { freeCap: true, waitUntil });
+  if (refusal) return { refusal: refusal.reason === "phone_credits_out" ? buildCreditsOut(context) : refusal.answer };
+  if (!hasLiveRevylPhone && context.live?.where.provider !== "revyl") {
+    const drives = clientDrives(body.providers);
+    const builds = cloudPhoneBuildNeedsOf(body.builds);
+    const device = isCloudPhoneDevice(body.device) ? body.device : undefined;
+    const free = routesAsFree(account);
+    const planned = routeOfStart(env, picked, free, drives, { needs: [], ...(device ? { device } : {}) });
+    if (planned instanceof Response) return { refusal: planned };
+    const routed = routeForBuilds(env, planned, { builds, gapped: buildGaps(builds), needs: [], ...(device ? { device } : {}), free, drives });
+    if (routed instanceof Response) return { refusal: routed };
+    if (routed.order[0] !== "revyl") return { refusal: fail("phone_builds_on_phone", "This account's cloud iPhone builds on the phone itself, so a build starts the phone.", 409) };
+  }
+  const grant = { refusal: null, maxSeconds: REVYL_BUILD_MAX_SECONDS, rateMilli: context.startRateMilli, allowanceGen: gen?.gen ?? 0, free: accountRules(account) === "free" };
+  if (!startRequest) return grant;
+  if (context.builds.some((row) => row.state === "live")) return { refusal: buildRunning() };
+  const phones = (await env.DB.prepare("select rate_milli from cloud_phones where user_id = ? and state = 'live' and credits = 1").bind(userId).all<{ rate_milli: number | null }>()).results ?? [];
+  const phoneMilli = phones.reduce((sum, row) => sum + phoneRateOf(row), 0);
+  const buildMilli = phoneRateOf({ rate_milli: context.startRateMilli });
+  let phoneStopAt = Infinity;
+  let phoneCap: { at: number; phones: number } | undefined;
+  if (!extraActiveForLimits(account)) {
+    const leftMilli = Math.max(0, includedMilliOf(account) - context.liveUsedMilli) + Math.max(0, earnedLeftForLimits(account, context.liveUsedMilli));
+    grant.maxSeconds = Math.min(grant.maxSeconds, Math.floor((leftMilli * 60) / (phoneMilli + buildMilli)));
+    if (grant.maxSeconds < BUILD_MIN_SECONDS) return { refusal: buildCreditsOut(context) };
+  }
+  if (dailyCapMinutes !== null) {
+    // The phones' own part of the day is counted as used so far, then shared: a phone started under the cap holds all of it.
+    const leftSeconds = Math.max(0, dailyCapMinutes * 60 - context.usageTodayUtc.seconds);
+    grant.maxSeconds = Math.min(grant.maxSeconds, Math.floor(leftSeconds / (phones.length + 1)));
+    if (grant.maxSeconds < BUILD_MIN_SECONDS) {
+      return { refusal: fail("spend_cap_reached", `Today's DAEX Cloud iPhone daily spend cap (${dailyCapMinutes} min/day) has been reached.`, 402) };
+    }
+    if (phones.length) {
+      phoneStopAt = now + Math.floor((leftSeconds - grant.maxSeconds) / phones.length) * 1000;
+      phoneCap = { at: phoneStopAt, phones: phones.length };
+    }
+  }
+  if (phones.length && !extraActiveForLimits(account)) {
+    const leftMilli = Math.max(0, includedMilliOf(account) - context.liveUsedMilli) + Math.max(0, earnedLeftForLimits(account, context.liveUsedMilli));
+    phoneStopAt = Math.min(phoneStopAt, now + Math.floor(((leftMilli - (grant.maxSeconds * buildMilli) / 60) * 60) / phoneMilli) * 1000);
+  }
+  if (!again) {
+    const network = await unverifiedLimit(env, startRequest, account, "cloud_create", now, waitUntil);
+    if (network.refusal) return { refusal: network.refusal };
+  }
+  return { ...grant, ...(Number.isFinite(phoneStopAt) ? { phoneStopAt } : {}), ...(phoneCap ? { phoneCap } : {}) };
 }
 
-/**
- * Why an unsigned ARM64 `.ipa` build (`build.unsigned_ipa`, and its upload)
- * may not run now, or null when it may. Spends zero Cloud iPhone minutes and
- * requires no Apple Developer account; still held to the pause, Revyl runner
- * availability, and the account's runner spend limit.
- */
-async function unsignedIpaAllowance(
+/** A build with less than a minute of credits left. */
+function buildCreditsOut(context: PhoneContext): Response {
+  const { code, message } = creditsOut(context.account, "Your DAEX Cloud credits are used up, so the build can't start.");
+  return fail(code, message, 402, { minutes: minutesOf(context.usage) });
+}
+
+/** Read-only availability & monthly free-cap preflight for device builds, before argument validation or network accounting. */
+async function deviceBuildPreflight(
   env: CloudEnv,
   userId: string,
   now: number,
   waitUntil?: CloudWaitUntil,
-  onEnded?: (end: RevylBuildEnd, job: string) => Promise<void>,
-): Promise<{ refusal: Response; maxSeconds?: undefined } | { refusal: null; maxSeconds: number }> {
+): Promise<Response | null> {
+  if (env.CLOUD_PHONES_PAUSED?.trim() === "1") {
+    return fail("phone_paused", "New DAEX Cloud builds are paused for a moment. Try again soon.", 503);
+  }
+  const unavailable = () => fail("phone_unavailable", "DAEX Cloud can't build this app right now. Build on a Mac or try again later.", 503);
+  if (!PHONE_PROVIDERS.revyl.canStart(env)) return unavailable();
+  const account = await loadAccount(env, userId, now);
+  if (await freeCapRefuses(env, account, now, waitUntil)) return unavailable();
+  return null;
+}
+
+/**
+ * Install links and TestFlight builds share one monthly runner allowance
+ * (`standaloneAllowance`), an open one's granted time included. Phones and
+ * simulator builds use credits and never touch it.
+ */
+async function deviceBuildAllowance(
+  env: CloudEnv,
+  userId: string,
+  now: number,
+  kind: Exclude<PhoneBuildKind, "simulator">,
+  onEnded: (end: RevylBuildEnd, job: string) => Promise<void>,
+  waitUntil?: CloudWaitUntil,
+  startRequest?: Request,
+): Promise<DeviceBuildGrant> {
   if (env.CLOUD_PHONES_PAUSED?.trim() === "1") {
     return { refusal: fail("phone_paused", "New DAEX Cloud builds are paused for a moment. Try again soon.", 503) };
   }
-  if (!PHONE_PROVIDERS.revyl.canStart(env)) {
-    return { refusal: fail("phone_unavailable", "Cloud unsigned .ipa builds aren't available right now. Build on a Mac or try again later.", 503) };
-  }
+  const unavailable = () => fail("phone_unavailable", "DAEX Cloud can't build this app right now. Build on a Mac or try again later.", 503);
+  if (!PHONE_PROVIDERS.revyl.canStart(env)) return { refusal: unavailable() };
   let account = await loadAccount(env, userId, now);
-  if (await freeCapRefuses(env, account, now, waitUntil)) {
-    return { refusal: fail("phone_unavailable", "Cloud unsigned .ipa builds aren't available right now. Build on a Mac or try again later.", 503) };
+  if (startRequest) {
+    account = await settleStartAccount(env, account, startRequest, now, waitUntil);
+    const network = await unverifiedLimit(env, startRequest, account, "cloud_create", now, waitUntil);
+    if (network.refusal) return { refusal: network.refusal };
+  } else if (await settleFreePlanGithub(env, account, { now, waitUntil })) {
+    account = await loadAccount(env, userId, now);
   }
-  if (routesAsFree(account)) {
-    if (await settleFreePlanGithub(env, account, { now, waitUntil })) account = await loadAccount(env, userId, now);
-    if (account.free_refused_at != null || account.free_github_hold != null || await isUnverifiedFreeAccount(env, account)) {
-      return { refusal: fail("phone_needs_verification", "Cloud iOS builds need a GitHub account at least 30 days old, a payment card, or a paid plan. Connect GitHub or add a card in Settings.", 403) };
+  if (await freeCapRefuses(env, account, now, waitUntil)) return { refusal: unavailable() };
+  const plan = routesAsFree(account) ? "free" : planIdOf(account);
+  if (plan === "free") {
+    if (account.free_refused_at != null) {
+      return { refusal: fail("free_plan_refused", CLOUD_NO_FREE_PLAN_WAY_OUT.trim(), 403) };
+    }
+    if (account.free_github_hold != null) {
+      const hold = await freePlanGithubOf(env, account);
+      return { refusal: fail("free_github_hold", hold.sentence ?? "This account's free plan is on hold.", 403) };
+    }
+    if (await freeGateClosed(env, account)) {
+      return { refusal: fail("github_required", "Connect GitHub or add a card to start a cloud build.", 403) };
     }
   }
-  const plan = planIdOf(account);
-  const limitMicros = routesAsFree(account)
-    ? revylLimitMicros(10)
-    : revylLimitMicros(CLOUD_PLANS[plan].priceUsd);
-  const computeBudget = async () => {
-    const [spent, livePhonesRow, reservedBuildMins] = await Promise.all([
-      revylSpentMicros(env, userId, account.period_start, now),
-      env.DB.prepare(
-        "select count(*) as active from cloud_phones where user_id = ? and provider = 'revyl' and state = 'live'",
-      ).bind(userId).first<{ active: number }>(),
-      reservedRevylBuildMinutes(env, userId, now),
-    ]);
-    const concurrentConsumers = 1 + Math.max(0, Number(livePhonesRow?.active ?? 0) || 0);
-    const minutesLeft = Math.max(0, revylMinutesLeft(limitMicros, spent) - reservedBuildMins);
-    const perConsumerSeconds = Math.floor((minutesLeft * 60) / concurrentConsumers);
-    return { concurrentConsumers, reservedBuildMins, perConsumerSeconds };
-  };
-  let budget = await computeBudget();
-  // Only on the refusal path when an active build row is reserving budget: reconcile the
-  // held job once with Revyl so a finished build whose final poll was lost frees its budget.
-  if (budget.perConsumerSeconds < 60 && budget.reservedBuildMins > 0 && onEnded) {
-    const freed = await reconcileActiveRevylBuild(env, userId, now, onEnded).catch(() => false);
-    if (freed) budget = await computeBudget();
+  const limitMicros = deviceBuildLimitMicros(CLOUD_PLANS[plan].priceUsd);
+  // A build that ended with nobody following it still holds all it was granted: settled first, so the next one gets
+  // its full time. One database read when no build is open.
+  await reconcileActiveRevylBuild(env, userId, now, onEnded).catch(() => false);
+  const budget = await standaloneAllowance(env, userId, account.period_start, now, limitMicros);
+  if (budget.seconds < BUILD_MIN_SECONDS) {
+    // An open build holds the rest: wait for it, the allowance isn't used up.
+    if (budget.reservedMicros > 0) return { refusal: buildRunning() };
+    const hit = {
+      plan,
+      kind,
+      free: accountRules(account) === "free",
+      stage: startRequest ? "start" as const : "upload" as const,
+      allowance_micros: limitMicros,
+      spent_micros: budget.spentMicros,
+      reserved_micros: budget.reservedMicros,
+    };
+    reportCloudFailure("cloud_build_allowance_hit", { userId }, "cloud-builds", hit);
+    captureBuildAllowanceHit(env, waitUntil, userId, hit, now);
+    return { refusal: fail("phone_busy", BUILD_ALLOWANCE_USED, 503, { reason: "cloud_build_allowance" }) };
   }
-  if (budget.perConsumerSeconds < 60) {
-    logCloud("cloud.phone_revyl_limit", { userId, plan: routesAsFree(account) ? "free" : plan, unsignedIpa: true, concurrentConsumers: budget.concurrentConsumers });
-    return { refusal: phoneBusy(routesAsFree(account) ? "free" : "paid") };
-  }
-  return { refusal: null, maxSeconds: Math.min(REVYL_BUILD_MAX_SECONDS, budget.perConsumerSeconds) };
+  return { refusal: null, maxSeconds: Math.min(REVYL_BUILD_MAX_SECONDS, budget.seconds), free: accountRules(account) === "free" };
 }
 
-async function unsignedIpaRefusal(
-  env: CloudEnv,
-  userId: string,
-  now: number,
-  waitUntil?: CloudWaitUntil,
-  onEnded?: (end: RevylBuildEnd, job: string) => Promise<void>,
-): Promise<Response | null> {
-  return (await unsignedIpaAllowance(env, userId, now, waitUntil, onEnded)).refusal;
-}
+/** Said when the month's install link and TestFlight builds are used up. The limit itself is DAEX's own and is never named. */
+const BUILD_ALLOWANCE_USED = "DAEX Cloud is seeing heavy usage right now, so cloud install-link and TestFlight builds are temporarily unavailable. Try again later, or build on a Mac. Your Cloud iPhone and chats still work.";
 
 /**
  * What the account's builds use (`CloudPhoneState.toolchains`): the live
- * phone's, or along the route a new phone would take, so an agent picks
- * before it spends a minute. `lacks`: build tools the provider's hosts were
- * found without in the last day (a free plan reads only its own reports).
- * Never names a provider.
+ * phone's, or each place a new phone or build may go, the same on every plan,
+ * so an agent picks before it spends a minute. `lacks`: build tools the
+ * provider's builds never have. Never names a provider.
  */
-async function toolchainsOf(env: CloudEnv, context: PhoneContext, picked: CloudPhoneProvider | null, now: number): Promise<CloudPhoneToolchain[]> {
-  const free = routesAsFree(context.account);
-  const route = context.live ? { order: [context.live.where.provider] } : routeOf(env, { picked, free }, () => true);
+function toolchainsOf(env: CloudEnv, context: PhoneContext, picked: CloudPhoneProvider | null): CloudPhoneToolchain[] {
+  const route = context.live ? { order: [context.live.where.provider] } : routeOf(env, { picked, free: false }, () => true);
   if (route instanceof Response) return [];
-  const gaps = await Promise.all(CLOUD_PHONE_BUILD_NEEDS.map(async (need) => ({ need, gapped: await buildGaps(env, [need], now, free ? context.account.user_id : null) })));
   return route.order.map((provider) => ({
     ...PHONE_PROVIDERS[provider].toolchain(env),
-    lacks: gaps.filter(({ gapped }) => gapped.has(provider)).map(({ need }) => need),
+    lacks: CLOUD_PHONE_BUILD_NEEDS.filter((need) => buildGaps([need]).has(provider)),
   }));
 }
 
@@ -2666,7 +2921,8 @@ export const isNomacWebhookRequest = (path: string, method: string): boolean => 
 /**
  * `POST /cloud/nomac/webhook`: NoMac's signed deliveries. A phone's ready and
  * end settle its row (an end with its billed minutes and cost), for phones
- * this Worker started only; low credit alerts the owner. A delivery id is
+ * this Worker started only; low credit, and an auto top-up that stopped, alert
+ * the owner (`alertNomacCredit`). A delivery id is
  * counted once its work is done, so a retry of one that failed or was cut
  * does the work, and one after a success does nothing. Answers within NoMac's
  * 5 s (no slow provider call first): NoMac retries anything else.
@@ -2745,15 +3001,8 @@ export async function handleNomacWebhook(request: Request, env: CloudEnv, now: n
       // The DAEX Cloud Mac (`macProvider.ts`): an unknown or stale session is nothing; the tick is the backstop.
       const data = event.data && typeof event.data === "object" ? event.data as Record<string, unknown> : null;
       await handleMacWebhook(env, type, data, now, waitUntil);
-    } else if (type === "credit.low") {
-      const day = new Date(now).toISOString().slice(0, 10);
-      await sendOwnerAlert(env, {
-        key: `nomac_credit_low:${day}`,
-        kind: "nomac_credit_low",
-        userId: null,
-        subject: "DAEX Cloud: NoMac credit is low",
-        reason: "NoMac's prepaid credit covers less than an hour of the phones running now. Add credit at nomac.app before every DAEX Cloud iPhone stops.",
-      }, now, waitUntil);
+    } else if (type === "credit.low" || type === "credit.auto_top_up") {
+      await alertNomacCredit(env, type, event.data ?? {}, now, waitUntil);
     }
   } catch (error) {
     // Not counted, so NoMac's retry of this delivery is done rather than taken as a repeat.
@@ -2762,6 +3011,54 @@ export async function handleNomacWebhook(request: Request, env: CloudEnv, now: n
   }
   await env.DB.prepare("insert or ignore into cloud_nomac_deliveries (id, received_at) values (?, ?)").bind(id, now).run();
   return json({ ok: true });
+}
+
+/**
+ * NoMac's prepaid credit, which Macs and iPhones share. `credit.low` alerts unless auto top-up is on (credit comes by
+ * itself; a charge that then fails has its own delivery). `credit.auto_top_up` alerts when no more credit comes: a
+ * charge failed, it paused, or it reached its monthly limit. A charge that added credit is only logged.
+ */
+async function alertNomacCredit(env: CloudEnv, type: "credit.low" | "credit.auto_top_up", data: Record<string, unknown>, now: number, waitUntil?: CloudWaitUntil): Promise<void> {
+  const day = new Date(now).toISOString().slice(0, 10);
+  const word = (value: unknown): string | null => (typeof value === "string" && /^[a-z_]{1,40}$/.test(value) ? value : null);
+  // After the answer when it can: the email's own send can outlast the 5 s NoMac waits. It never throws.
+  const alertOwner = async (alert: Parameters<typeof sendOwnerAlert>[1]): Promise<void> => {
+    const sent = sendOwnerAlert(env, alert, now, waitUntil);
+    if (waitUntil) waitUntil(sent);
+    else await sent;
+  };
+  const topUp = data.auto_top_up && typeof data.auto_top_up === "object" ? data.auto_top_up as Record<string, unknown> : null;
+  if (type === "credit.low") {
+    if (topUp?.state === "on") {
+      logCloud("cloud.nomac_credit_low_topping_up", {});
+      return;
+    }
+    await alertOwner({
+      key: `nomac_credit_low:${day}`,
+      kind: "nomac_credit_low",
+      userId: null,
+      subject: "DAEX Cloud: NoMac credit is low",
+      reason: `NoMac's prepaid credit covers less than an hour of the Macs and iPhones running now${topUp?.state === "paused" ? ", and its auto top-up is paused" : ""}. Add credit at nomac.app before every DAEX Cloud Mac and iPhone stops.`,
+    });
+    return;
+  }
+  const action = word(data.action);
+  const what = action === "failed" ? "couldn't charge the card and is paused"
+    : action === "paused" ? "is paused"
+    : action === "limit_reached" ? "reached its monthly limit"
+    : null;
+  if (!action || !what) {
+    logCloud("cloud.nomac_auto_top_up", { action });
+    return;
+  }
+  const why = word(data.reason);
+  await alertOwner({
+    key: `nomac_auto_top_up:${action}:${day}`,
+    kind: "nomac_auto_top_up",
+    userId: null,
+    subject: "DAEX Cloud: NoMac auto top-up stopped",
+    reason: `NoMac's auto top-up ${what}${why ? ` (${why.replaceAll("_", " ")})` : ""}, so no more credit comes by itself. Fix it or add credit at nomac.app before every DAEX Cloud Mac and iPhone stops.`,
+  });
 }
 
 /* ---- The ten-minute check (`cron.ts`) ---- */
@@ -3090,6 +3387,61 @@ async function reconcileStartReservations(env: CloudEnv, now: number): Promise<v
   }
 }
 
+/** Open builds asked about in one minute tick, and how many at once. */
+const BUILDS_PER_TICK = 50;
+const BUILDS_AT_ONCE = 5;
+
+/**
+ * The minute tick's open builds, of every kind: Revyl is asked how each is
+ * doing, so one that nobody follows (DAEX closed, a status read lost) still
+ * charges what it ran, ends, and counts on the unverified total as it runs.
+ * Picked at random, so one that keeps failing never holds up the rest.
+ */
+export async function reconcileOpenBuilds(env: CloudEnv, now: number, waitUntil?: CloudWaitUntil): Promise<void> {
+  const rows = (await env.DB.prepare("select * from cloud_phone_builds where ended_at is null order by random() limit ?").bind(BUILDS_PER_TICK).all<PhoneBuildRow>()).results ?? [];
+  for (let at = 0; at < rows.length; at += BUILDS_AT_ONCE) {
+    await Promise.all(rows.slice(at, at + BUILDS_AT_ONCE).map((row) =>
+      reconcileBuild(env, row, now, (end, job) => buildEndedFor(env, row.user_id, end, job, now, waitUntil)).catch((error: unknown) => {
+        reportCloudFailure("cloud.phone_build_check_failed", { userId: row.user_id, message: error instanceof Error ? error.message : "unknown" }, "cloud-builds");
+      })));
+  }
+}
+
+/**
+ * TestFlight builds whose App Store Connect key is still at Revyl: normally
+ * it goes as the build ends (`endBuild`); here a delete that failed is tried
+ * again. A few accounts a run, picked at random so one that keeps failing
+ * never holds up the rest.
+ */
+async function endUnfollowedReleases(env: CloudEnv, now: number): Promise<void> {
+  const rows = await env.DB.prepare("select user_id from cloud_phone_builds where secret_ref is not null group by user_id order by random() limit 20").all<{ user_id: string }>();
+  for (const { user_id: userId } of rows.results ?? []) {
+    if (isDeletedAccountKey(userId)) continue;
+    try {
+      await reconcileActiveRevylBuild(env, userId, now, (end, job) => buildEndedFor(env, userId, end, job, now));
+      const workspace = await knownWorkspace(env, userId);
+      if (workspace) await dropEndedReleaseSecrets(env, workspace);
+    } catch (error) {
+      reportCloudFailure("cloud.phone_release_check_failed", { userId, message: error instanceof Error ? error.message : "unknown" });
+    }
+  }
+}
+
+/** Finished builds that aren't on record for reuse yet (Revyl couldn't confirm the app then) are read once more, and old records go. */
+async function recordFinishedBuilds(env: CloudEnv, now: number): Promise<void> {
+  try {
+    for (const row of await unrecordedBuilds(env, now, 10)) {
+      const workspace = row.job && UUID.test(row.job) && !isDeletedAccountKey(row.user_id) ? await knownWorkspace(env, row.user_id) : null;
+      if (!workspace) continue;
+      const status = await workspaceJson(env, workspace, "GET", `/apps/remote/${encodeURIComponent(row.job!)}/status`);
+      if (status.status === 200) await recordBuild(env, workspace, row, status.body, now);
+    }
+    await pruneBuildCache(env, now);
+  } catch (error) {
+    reportCloudFailure("cloud.phone_build_cache_check_failed", { message: error instanceof Error ? error.message : "unknown" }, "cloud-builds");
+  }
+}
+
 export async function runPhoneChecks(env: CloudEnv, now: number): Promise<void> {
   if (!anyProviderKey(env)) return;
   await reconcileStartReservations(env, now);
@@ -3147,8 +3499,24 @@ export async function runPhoneChecks(env: CloudEnv, now: number): Promise<void> 
     }
   }
 
+  await endUnfollowedReleases(env, now);
+  await recordFinishedBuilds(env, now);
   await drainPendingLabelDeletes(env, now);
   await env.DB.prepare("delete from cloud_nomac_deliveries where received_at < ?").bind(now - DELIVERY_KEEP_MS).run();
+}
+
+/** A deleted account's open builds end now with the time Revyl confirms, or the time they were seen to run. Never fails the deletion. */
+async function settleBuildsOfDeleted(env: CloudEnv, userId: string, now: number): Promise<void> {
+  try {
+    await reconcileActiveRevylBuild(env, userId, now, async () => undefined);
+    const open = (await env.DB.prepare("select * from cloud_phone_builds where user_id = ? and ended_at is null").bind(userId).all<PhoneBuildRow>()).results ?? [];
+    for (const row of open) {
+      const ran = row.run_started_at != null ? Math.ceil((now - row.run_started_at) / 1000) : 0;
+      await settleBuildAtEnd(env, row, null, { outcome: "account_deleted", costSeconds: Math.min(REVYL_BUILD_MAX_SECONDS, Math.max(row.metered_seconds, ran)) }, now);
+    }
+  } catch (error) {
+    reportCloudFailure("cloud.phone_build_settle_failed", { message: error instanceof Error ? error.message : "unknown" }, "cloud-builds");
+  }
 }
 
 /**
@@ -3161,6 +3529,8 @@ export async function runPhoneChecks(env: CloudEnv, now: number): Promise<void> 
  */
 export async function deleteAccountPhone(env: Pick<CloudEnv, "DB" | "NOMAC_API_KEY" | "REVYL_PARTNER_API_KEY" | "CLOUD_PHONE_ACCESS">, userId: string): Promise<void> {
   const now = Date.now();
+  // Its open builds first, while Revyl can still say what they ran: each charges and counts its time, then ends here.
+  await settleBuildsOfDeleted(env as CloudEnv, userId, now);
   // Revyl first: disconnecting the workspace stops its phones and revokes its credentials. Its failure
   // never blocks NoMac's cleanup; it is thrown after, so the deletion is retried.
   let revylFailure: unknown = null;

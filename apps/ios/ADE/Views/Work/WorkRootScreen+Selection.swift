@@ -1,9 +1,20 @@
 import SwiftUI
 import UIKit
 
+/// The host accepts chat.archive, chat.unarchive and chat.delete for these rows.
+func isWorkAgentSession(_ session: TerminalSessionSummary) -> Bool {
+  isChatSession(session) || terminalIsAgentCli(session)
+}
+
 extension WorkRootListScreen {
   var bulkSelectedSessions: [TerminalSessionSummary] {
     mergedSessions.filter { selectedSessionIds.contains($0.id) }
+  }
+
+  /// The selected agent sessions, each with where it is as the person asks.
+  func bulkTargets(where matches: (TerminalSessionSummary) -> Bool = { _ in true }) -> [WorkSessionTarget] {
+    bulkSelectedSessions.filter { isWorkAgentSession($0) && matches($0) }
+      .map { WorkSessionTarget(session: $0, place: syncService.place(ofRow: $0)) }
   }
 
   var bulkSelectedRunningCount: Int {
@@ -12,30 +23,39 @@ extension WorkRootListScreen {
     }.count
   }
 
-  /// Deleting a Lead takes its threads along, so the question says so.
+  func confirmBulkDelete() {
+    let targets = bulkTargets()
+    bulkDeleteTargets = targets
+    // If a computer disappears after the question opens, the account must
+    // refuse to delete its last copy until the person confirms again.
+    bulkPermanentDeleteIds = Set(targets.compactMap {
+      syncService.cloudSessionRest(for: $0.session) == .deleted ? $0.id : nil
+    })
+    bulkDeleteConfirmPresented = true
+  }
+
   var bulkDeleteMessage: String {
-    let base = "This permanently removes the saved chat history from \(Brand.name)."
-    let threads = bulkSelectedSessions.compactMap { leadDeletePlan(for: $0)?.threadCount }.reduce(0, +)
+    var base = "This removes the saved session history from \(Brand.name)."
+    if !bulkPermanentDeleteIds.isEmpty {
+      base += " For sessions whose cloud computer was deleted, this permanently deletes the only saved copy. This can’t be undone."
+    }
+    let threads = bulkDeleteTargets.compactMap { leadDeletePlan(for: $0.session, at: $0.place)?.threadCount }.reduce(0, +)
     guard threads > 0 else { return base }
-    return "\(base) The \(threads) thread\(threads == 1 ? "" : "s") your selected Leads manage go too."
+    return "\(base) The \(threads) chat\(threads == 1 ? "" : "s") your selected Leads manage go too."
   }
 
   var bulkSelectedDeletableCount: Int {
-    bulkSelectedSessions.filter { session in
-      isChatSession(session)
-    }.count
+    bulkSelectedSessions.filter(isWorkAgentSession).count
   }
 
   var bulkSelectedArchivableCount: Int {
-    bulkSelectedSessions.filter { session in
-      isChatSession(session) && !archivedSessionIds.contains(session.id)
-    }.count
+    let archived = archivedSessionIds
+    return bulkSelectedSessions.filter { isWorkAgentSession($0) && !archived.contains($0.id) }.count
   }
 
   var bulkSelectedRestorableCount: Int {
-    bulkSelectedSessions.filter { session in
-      isChatSession(session) && archivedSessionIds.contains(session.id)
-    }.count
+    let archived = archivedSessionIds
+    return bulkSelectedSessions.filter { isWorkAgentSession($0) && archived.contains($0.id) }.count
   }
 
   func startSelection(_ session: TerminalSessionSummary) {
@@ -59,22 +79,30 @@ extension WorkRootListScreen {
     }
   }
 
-  @MainActor
-  func applyArchivedSessionOverride(sessionIds: Set<String>, archived: Bool) {
-    guard !sessionIds.isEmpty else { return }
-    var localIds = Set(archivedSessionIdsStorage.split(separator: "\n").map(String.init))
-    if archived {
-      localIds.formUnion(sessionIds)
-    } else {
-      localIds.subtract(sessionIds)
+  func setArchiveMarks(_ targets: [WorkSessionTarget], archived: Bool) {
+    var marks = WorkArchiveMark.marks(in: archivedSessionIdsStorage)
+    for target in targets {
+      if archived {
+        marks.insert(WorkArchiveMark(sessionId: target.id, place: target.place))
+      } else {
+        marks = marks.filter { !$0.isFor(target.id, at: target.place) }
+      }
     }
-    archivedSessionIdsStorage = localIds.sorted().joined(separator: "\n")
+    archivedSessionIdsStorage = WorkArchiveMark.storage(marks)
+  }
+
+  @MainActor
+  func applyArchivedSessionOverride(_ targets: [WorkSessionTarget], archived: Bool) {
+    guard !targets.isEmpty else { return }
+    setArchiveMarks(targets, archived: archived)
 
     let archivedAt = archived ? workDateFormatter.string(from: Date()) : nil
-    for sessionId in sessionIds {
-      guard var summary = chatSummaries[sessionId] else { continue }
+    // The summaries are the open project's.
+    let openPlace = syncService.openProjectPlace
+    for target in targets where target.place.isSame(as: openPlace) {
+      guard var summary = chatSummaries[target.id] else { continue }
       summary.archivedAt = archivedAt
-      chatSummaries[sessionId] = summary
+      chatSummaries[target.id] = summary
     }
     syncService.cacheChatSummaries(chatSummaries)
   }
@@ -119,20 +147,21 @@ extension WorkRootListScreen {
 
   @MainActor
   func performBulkArchive() async {
-    let targets = bulkSelectedSessions.filter { isChatSession($0) && !archivedSessionIds.contains($0.id) }
+    let archived = archivedSessionIds
+    let targets = bulkTargets { !archived.contains($0.id) }
     guard !targets.isEmpty else { return }
     bulkBusy = true
     defer { bulkBusy = false }
     var failed = 0
     var succeededIds = Set<String>()
     await withTaskGroup(of: (String, Bool).self) { group in
-      for session in targets {
+      for target in targets {
         group.addTask {
           do {
-            try await syncService.archiveChatSession(sessionId: session.id)
-            return (session.id, true)
+            try await syncService.archiveChatSession(sessionId: target.id, at: target.place)
+            return (target.id, true)
           } catch {
-            return (session.id, false)
+            return (target.id, false)
           }
         }
       }
@@ -145,33 +174,32 @@ extension WorkRootListScreen {
       }
     }
     if !succeededIds.isEmpty {
-      applyArchivedSessionOverride(sessionIds: succeededIds, archived: true)
+      applyArchivedSessionOverride(targets.filter { succeededIds.contains($0.id) }, archived: true)
     }
     await reload(refreshRemote: true)
     if failed > 0 {
-      actionErrorMessage = "Archive failed for \(failed) chat\(failed == 1 ? "" : "s")."
+      actionErrorMessage = "Archive failed for \(failed) session\(failed == 1 ? "" : "s")."
     }
     exitSelectionMode()
   }
 
   @MainActor
   func performBulkRestore() async {
-    let targets = bulkSelectedSessions.filter { isChatSession($0) && archivedSessionIds.contains($0.id) }
+    let archived = archivedSessionIds
+    let targets = bulkTargets { archived.contains($0.id) }
     guard !targets.isEmpty else { return }
     bulkBusy = true
     defer { bulkBusy = false }
     var failed = 0
     var succeededIds = Set<String>()
     await withTaskGroup(of: (String, Bool).self) { group in
-      for session in targets {
+      for target in targets {
         group.addTask {
           do {
-            if isChatSession(session) {
-              try await syncService.unarchiveChatSession(sessionId: session.id)
-            }
-            return (session.id, true)
+            try await syncService.unarchiveChatSession(sessionId: target.id, at: target.place)
+            return (target.id, true)
           } catch {
-            return (session.id, false)
+            return (target.id, false)
           }
         }
       }
@@ -184,34 +212,34 @@ extension WorkRootListScreen {
       }
     }
     if !succeededIds.isEmpty {
-      applyArchivedSessionOverride(sessionIds: succeededIds, archived: false)
+      applyArchivedSessionOverride(targets.filter { succeededIds.contains($0.id) }, archived: false)
     }
     await reload(refreshRemote: true)
     if failed > 0 {
-      actionErrorMessage = "Restore failed for \(failed) chat\(failed == 1 ? "" : "s")."
+      actionErrorMessage = "Restore failed for \(failed) session\(failed == 1 ? "" : "s")."
     }
     exitSelectionMode()
   }
 
   @MainActor
   func performBulkDelete() async {
-    let targets = bulkSelectedSessions.filter { session in
-      isChatSession(session)
-    }
+    let targets = bulkDeleteTargets
+    let permanentIds = bulkPermanentDeleteIds
+    bulkDeleteTargets = []
+    bulkPermanentDeleteIds = []
     guard !targets.isEmpty else { return }
     bulkBusy = true
     defer { bulkBusy = false }
     var failed = 0
     var succeededIds = Set<String>()
     await withTaskGroup(of: (String, Bool).self) { group in
-      for session in targets {
+      for target in targets {
         group.addTask {
           do {
-            // The question before this said it is permanent.
-            try await syncService.deleteChatSession(sessionId: session.id, permanent: true)
-            return (session.id, true)
+            try await syncService.deleteChatSession(sessionId: target.id, at: target.place, permanent: permanentIds.contains(target.id))
+            return (target.id, true)
           } catch {
-            return (session.id, false)
+            return (target.id, false)
           }
         }
       }
@@ -224,11 +252,11 @@ extension WorkRootListScreen {
       }
     }
     if !succeededIds.isEmpty {
-      applyArchivedSessionOverride(sessionIds: succeededIds, archived: false)
+      applyArchivedSessionOverride(targets.filter { succeededIds.contains($0.id) }, archived: false)
     }
     await reload(refreshRemote: true)
     if failed > 0 {
-      actionErrorMessage = "Delete failed for \(failed) chat\(failed == 1 ? "" : "s")."
+      actionErrorMessage = "Delete failed for \(failed) session\(failed == 1 ? "" : "s")."
     }
     exitSelectionMode()
   }

@@ -11,6 +11,10 @@ Paths are under `apps/desktop/src/`.
 |---|---|
 | `shared/modelRegistry.ts` | `MODEL_REGISTRY` (`ModelDescriptor` rows), aliases, defaults, resolution helpers, `selectSupportedReasoningEffort`, `shorthandModelNameRefusal`. The model tables live here, not in docs. |
 | `shared/model-manifest.json`, `shared/modelManifest.ts`, `main/services/ai/modelManifestService.ts` | Model changes without a release. |
+| `shared/connectionCompatibility.ts`, `connectionPreferences.ts`, `connectionRoute.ts` | Endpoint formats, preferences and exact connection IDs. |
+| `renderer/components/shared/ModelPicker/pickerConnections.ts`, `renderer/lib/connectionLaunch.ts` | Sources, accounts, keys and the draft’s launch fields. |
+| `main/services/chat/sessionConnectionAdmission.ts`, `trackedCliSelection.ts` | Validate new sessions and recheck pinned routes. |
+| `main/services/opencode/openCodeApiConnections.ts`, `nativeKeyLinks.ts` | Resolve scoped vault entries and linked native keys on the destination. |
 | `shared/chatModelSwitching.ts` | Mid-session model list rules. |
 | `shared/permissionLadder.ts` | The four autonomy levels mapped onto every family. |
 | `main/services/chat/permissionMapping.ts` | Abstract `AgentChatPermissionMode` → native fields (one way only). |
@@ -157,6 +161,58 @@ running installs within minutes.
 - The account vault is not a provider config home: env vars, provider CLI stores
   and Pi's `auth.json` stay local.
 
+### API connections
+
+[Settings](../onboarding-and-settings/README.md#account-api-connections) chooses
+the allowed agents. `directConnectionReason` checks the endpoint, mode and
+saved model independently of those permissions.
+
+| Agent | Accepted format for an account connection | Mode |
+| --- | --- | --- |
+| Claude Code | Anthropic Messages with a normalized base ending in `/v1` | Chat and CLI |
+| Codex | OpenAI Responses | Chat and CLI |
+| Copilot | Chat Completions, Responses, Messages, Azure OpenAI Chat or Responses at `https://<resource>.openai.azure.com/openai/v1`, keyed Ollama or LM Studio | Chat only |
+| OpenCode | All generic formats, including Gemini and Azure OpenAI | Chat and CLI |
+| Antigravity | Native Gemini key only, configured on the agent page | No generic connection |
+
+Only the exact normalized OpenRouter base `https://openrouter.ai/api/v1`
+supports all three direct protocols through one connection. Only OpenCode
+handles custom headers or a keyless local server. Its generic connections
+use a `daex-<uuid>` provider in the registry model plus `connectionKeyVersion`.
+A native OpenCode account uses `openCodeSelection` to bind the active login
+on that computer. Zen and Go require an explicit Console key, its revision
+and a model listed under the selected plan. A matching URL or model never
+authorizes a plan. Zen Free uses the public configuration without a key.
+
+Claude Code, Codex and Copilot use a reserved `connection.` value in
+`presetId`. It binds the agent, connection UUID, vault revision and exact
+model ID. The model can be absent from the registry or collide with an alias.
+Resolve it for the session only. Reject malformed IDs, a conflicting model,
+an account, another credential or a preset snapshot on the same request.
+
+The destination checks account ownership, scope, agent, model and revision,
+including on warm starts. A new session also checks the target’s switches.
+Continuing the same session skips only that preference check. Changing a
+connection or replacing its underlying key can therefore block the next
+turn even if the process is still running. Never retry on a different key or
+an ambient sign-in.
+
+For a signed-in personal computer the picker needs confirmed machine
+settings before it can offer a key shared everywhere or by exclusion.
+On iPhone, when a draft outlasts the 15-second cache, its next update
+rechecks the computer without resetting the chosen model or account.
+A failed refresh leaves the last list usable for display. An explicit list
+of allowed computers uses the named identities directly. DAEX Cloud checks
+its own scope without looking up a personal computer.
+
+A Copilot chat or CLI with a saved GitHub account keeps it across model
+changes and restarts. Turning the account off for new chats still allows
+continuation. A fork or side chat checks new-session availability first.
+OpenCode forks on the same generic connection carry its key revision.
+A move with a pinned key revision or GitHub account requires the destination
+to confirm that exact choice before the lane advances. Upgrade an older
+destination that cannot confirm the choice.
+
 ### Pi sign-in
 
 `piAuthService.ts` drives Pi's `ModelRuntime.login` on an inventory-only worker;
@@ -201,7 +257,7 @@ A substituted default is a real value that wins. The rule lives in
 | Codex | `thread/start` + `turn/start` args | `config.toml` | `null` reports `"default"`, a downgrade |
 | Droid | `createSession` / `updateSettings` | `~/.factory/settings.json` | `null` wedges Droid RPC for 30 s; never send |
 | Cursor | `local.sandboxOptions` | `~/.cursor/sandbox.json` | DAEX always sends `false` |
-| OpenCode | `OPENCODE_CONFIG` (generated) | user's `opencode.json` | a project `opencode.json` can override |
+| OpenCode | `OPENCODE_CONFIG` (generated) | user's `opencode.json` outside isolated profiles | isolated profiles for a selected account or Console key disable project config |
 
 ### Provider config homes
 
@@ -251,8 +307,14 @@ each chat keeps its own `CodexRuntime`. Costs:
 - The pool routes by `threadId`; lines for a new thread wait up to 10 s for its
   owner. Process-wide notices go to every chat; startup warnings replay to late
   joiners.
-- Leaving: interrupt, `thread/unsubscribe`, wait for `thread/closed`
-  (`thread_unload_delay_secs=0`). The last chat stops the process.
+- When a chat leaves a shared process, interrupt its turn and unload its
+  thread and subagent threads in parallel. `thread/unsubscribe` requests
+  release. `thread/closed` confirms the writer lock is free
+  (`thread_unload_delay_secs=0`). A timeout retires that process from
+  sharing. Its other chats keep running until the last one leaves.
+- A resume blocked by a writer can ask DAEX’s live processes, including
+  retired ones, to release a departed chat’s thread. A thread another
+  chat still owns and external Codex processes are left alone.
 - A crash hits every chat; each resumes on a new process with its next message.
 - Off switch: `ADE_CODEX_SHARED_APP_SERVER=0`. One-off processes are never
   shared.
@@ -441,9 +503,10 @@ Ultrafast where offered. CLI: `-c service_tier="ultrafast"` with
 Agents `ade-plan`, `ade-edit`, `ade-full-auto` and the one-shot `ade-helper`
 (`openCodeConfig.ts`); see
 [OpenCode integration › Permissions and questions](./opencode-integration.md#permissions-and-questions).
-Telemetry: step sums from `step-finish` parts (`openCodeTurnUsage.ts`), cost from
-the provider, `servedModel` when the fast sibling served, account upstream from
-DAEX's `opencode.db`.
+`openCodeTurnUsage.ts` sums `step-finish` parts, records the provider's cost
+and sets `servedModel` when the fast sibling served. For Zen and Go, the
+served provider and model determine [billing](../onboarding-and-settings/usage-tracking.md#live-limits-beyond-claude-and-codex).
+Only third-party providers use account details from DAEX's `opencode.db`.
 
 ### Pi
 
@@ -564,8 +627,8 @@ With `mcp` on, the worker adds `createMcpExtension()`,
 ### Muse
 
 Muse approval modes map from the ladder (`MUSE_BY_LEVEL`): plan →
-`denyUnmatched` (plus DAEX plan guidance), ask → `promptUnmatched`, auto-edit
-and auto → `onRequest`, full-auto → `allowAll`.
+`denyUnmatched` (plus DAEX plan guidance and no write or shell tools), ask →
+`promptUnmatched`, auto-edit and auto → `onRequest`, full-auto → `allowAll`.
 
 Plan mode for Droid and Muse is read from the provider's own fields, not from
 the generic `permissionMode` beside them (`droidSessionInPlanMode`,
@@ -606,8 +669,43 @@ create.
   `git checkout`/`git switch`, `git push --mirror`/`--prune`, and commands that
   print a credential. The reviewer allows, refuses or asks. No Muse setting
   turns these checks off one by one. Full access never asks. Muse's "Always
-  allow in this workspace: git checkout ..." choice, DAEX's "Allow bash for
-  this chat" button, saves a rule that covers the forced form too.
+  allow in this workspace: git checkout ..." choice saves a rule that covers
+  the forced form too.
+- For a shell command that choice is the only lasting one, so the card's second
+  button sends it and says "Always allow git checkout in this project"
+  (`savesProjectRule` in `buildMuseApprovalCard`, read by
+  `sessionAllowButtonLabel`; "Always allow this in this project" when Muse's
+  preview names no command). MCP tools and network hosts also offer a choice for
+  the session: the button sends that one and keeps "for this chat". A command
+  Muse will not remember (a loop, `python3 -c`) gets no second button.
+
+#### Muse in Plan and Read-only (1.5.5)
+
+- `denyUnmatched` holds back only shell commands. `write_file`, `edit_file`, a
+  project memory note and a workflow helper's writes run in every approval mode
+  with no question, and a saved "always allow" rule lets a shell write through.
+  Muse has no way to ask for its file tools, so DAEX takes the tools away: the
+  chat host starts with `--disable-write --disable-shell`
+  (`museAccessServeArgs`). Reading and searching files need no question.
+- Muse cannot tell an always-allowed read (`git status`) from an always-allowed
+  write, so neither runs. An always-allowed MCP tool still runs.
+- The flags are part of the host's reuse key. Leaving Plan starts a new host at
+  the next turn, which resumes the same session and can write again. A mode
+  change during a turn sends the approval mode at once; the flags wait for the
+  next turn, so the running turn keeps its file tools and the chat says so.
+  Queued messages move to the new host. A message sent into that running turn
+  waits for the next one instead of joining it (`museHostKeepsTools`). What Muse
+  does by itself (a goal's turn, a background subagent or task) is stopped and
+  its host replaced at once, or when that turn ends (`endMuseOwnWorkWithTools`).
+- The chat's model wins over the one a resumed session last ran.
+- Each turn tells the agent that the tools are off (`museReadOnlyDirective`).
+- `--disable-shell` also refuses the person's own `!command`, so that command
+  gets a host with only `--disable-write`; the next message takes the shell
+  away again, and ends a `!command` that still runs.
+- A Muse terminal starts with `--permission-profile :read-only` instead: file
+  tools are refused and a shell command asks. A project memory note still runs
+  there. It keeps the profile because the mode can be changed inside Muse, and
+  the flags cannot.
 
 #### Muse rewind (1.4.25, 1.4.28 and 1.5.5)
 
@@ -976,6 +1074,12 @@ through `forkFromSdkSessionId`) or **brief** (any other pair:
 `buildDeterministicHandoffBrief()`).
 
 ### Switching a chat's model in place
+
+For an ordinary idle chat, the composer keeps a new account or key choice
+in the draft until send. Before dispatch it applies the change and checks
+the host’s reply against the selection. A host that cannot confirm the
+chosen key or account gets no message. A Cloud queue entry cannot change
+the saved direct route.
 
 `updateSession` with a model of another provider keeps the same chat (the
 picker, `daex chat update --model`, a fallback chain move):

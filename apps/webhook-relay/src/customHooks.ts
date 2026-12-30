@@ -11,6 +11,7 @@
 //   * A hibernating topic object sends a wake-up hint per delivery; D1 stays
 //     the durable stream.
 
+import { deliveryFailed } from "./deliveryIssues";
 import * as Sentry from "@sentry/cloudflare";
 import { authenticateAccount } from "./auth";
 import { subscribeLinearTopic } from "./linearAgent";
@@ -141,10 +142,13 @@ async function refusalCode(response: Response): Promise<string | null> {
  * brain points the hook again or the hold ends, and the next one goes on), or
  * `later` (5xx, 429, a stale signature, the network).
  */
-async function forwardOne(env: RelayEnv, hook: Required<Pick<CustomHookRow, "hook_id" | "forward_url" | "forward_secret">>, row: CustomHookEventRow): Promise<"sent" | "gone" | "dropped" | "skipped" | "later"> {
+async function forwardOne(env: RelayEnv, hook: Required<Pick<CustomHookRow, "hook_id" | "forward_url" | "forward_secret">>, row: CustomHookEventRow, retry: boolean): Promise<"sent" | "gone" | "dropped" | "skipped" | "later"> {
   const body = JSON.stringify(hookRowToEvent(row));
   const timestamp = String(Date.now());
+  let productionRetry = false;
+  let accepted = false;
   try {
+    productionRetry = retry && HOOK_FORWARD_DIRECTORIES[new URL(hook.forward_url!).origin] === "ACCOUNT_DIRECTORY_PRODUCTION";
     const send = forwardSender(env, hook.forward_url!);
     const response = await send(hook.forward_url!, {
       method: "POST",
@@ -158,6 +162,7 @@ async function forwardOne(env: RelayEnv, hook: Required<Pick<CustomHookRow, "hoo
       redirect: "manual",
       signal: AbortSignal.timeout(HOOK_FORWARD_TIMEOUT_MS),
     });
+    accepted = response.ok || response.status === 400 || response.status === 413;
     const code = response.status === 401 ? await refusalCode(response) : null;
     await response.body?.cancel().catch(() => {});
     if (response.status >= 200 && response.status < 300) {
@@ -170,6 +175,7 @@ async function forwardOne(env: RelayEnv, hook: Required<Pick<CustomHookRow, "hoo
       // rotated, or the rule was registered again): kept, so it lands once the
       // brain points the hook again, until the hold ends. Later ones go on.
       console.warn(JSON.stringify({ kind: "hook_forward_key_refused", status: response.status }));
+      if (productionRetry) deliveryFailed("hook_forward", "deliver", "signature_refused", "held");
       return "skipped";
     }
     if (response.status === 400 || response.status === 413) {
@@ -180,16 +186,21 @@ async function forwardOne(env: RelayEnv, hook: Required<Pick<CustomHookRow, "hoo
       Sentry.captureMessage("hook_forward_dropped", { level: "warning", extra: fields });
       return "dropped";
     }
+    if (productionRetry && response.status === 503) {
+      const transient = response.headers.has("retry-after");
+      deliveryFailed("hook_forward", "deliver", transient ? "unavailable" : "unconfigured", "held", transient);
+    }
     console.warn(JSON.stringify({ kind: "hook_forward_refused", status: response.status, code }));
     return "later";
   } catch (error) {
+    if (productionRetry) deliveryFailed("hook_forward", accepted ? "cleanup" : "deliver", accepted ? "database" : "transport", "held", true);
     console.warn(JSON.stringify({ kind: "hook_forward_failed", error: error instanceof Error ? error.name : "unknown" }));
     return "later";
   }
 }
 
 /** Forwards a hook's held deliveries, oldest first, until one isn't taken. */
-async function forwardHeld(env: RelayEnv, hook: CustomHookRow): Promise<void> {
+async function forwardHeld(env: RelayEnv, hook: CustomHookRow, retry = false): Promise<void> {
   if (!hook.forward_url || !hook.forward_secret) return;
   const rows = (await env.DB
     .prepare(`
@@ -199,7 +210,7 @@ async function forwardHeld(env: RelayEnv, hook: CustomHookRow): Promise<void> {
     .bind(hook.hook_id, retentionCutoff(env, "custom_hook_events"), HOOK_FORWARDS_PER_PASS)
     .all<CustomHookEventRow>()).results ?? [];
   for (const row of rows) {
-    const outcome = await forwardOne(env, { hook_id: hook.hook_id, forward_url: hook.forward_url, forward_secret: hook.forward_secret }, row);
+    const outcome = await forwardOne(env, { hook_id: hook.hook_id, forward_url: hook.forward_url, forward_secret: hook.forward_secret }, row, retry);
     if (outcome === "later") return;
     if (outcome === "gone") {
       // The rule left ADE Cloud: its computer drains what is held, from now on.
@@ -225,7 +236,7 @@ export async function retryHookForwards(env: RelayEnv): Promise<void> {
     `)
     .bind(HOOK_FORWARD_RETRY_HOOKS)
     .all<CustomHookRow>()).results ?? [];
-  for (const hook of hooks) await forwardHeld(env, hook);
+  for (const hook of hooks) await forwardHeld(env, hook, true);
 }
 
 /**

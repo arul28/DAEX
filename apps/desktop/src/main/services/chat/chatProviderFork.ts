@@ -113,7 +113,10 @@ export type ChatProviderForkDeps<
   /** The chat's live Pi runtime, started when there is none. */
   pi: { runtimeOf: (managed: TManaged) => Promise<{ sdk: PiSdkPooled }> };
   /** ACP providers that support standard `session/fork` (`kimi`, `antigravity`). */
-  acp: { ensureRuntime: (managed: TManaged) => Promise<{ busy: boolean; session: AcpSession }> };
+  acp: {
+    ensureRuntime: (managed: TManaged) => Promise<{ busy: boolean; session: AcpSession }>;
+    copyAntigravityHistory: (source: TManaged, created: TManaged, forkId: string) => Promise<void>;
+  };
 };
 
 export function createChatProviderFork<
@@ -387,6 +390,7 @@ export function createChatProviderFork<
         // request away first.
         const forkedId = await forkAcpSession(source, provider === "kimi" ? "kimi" : "antigravity", options);
         pointer = async (created) => {
+          if (provider === "antigravity") await deps.acp.copyAntigravityHistory(source, created, forkedId);
           deps.seedForkedProviderPointer(created, { acpSessionId: forkedId });
         };
         break;

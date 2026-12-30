@@ -19,9 +19,13 @@
 import fs from "node:fs";
 
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
+import { isRetiredOpenCodeSignIn } from "../../../shared/cloudSignIns";
 import { PROVIDER_LOGINS_CLOUD_SETTING, cloudChoiceKey, readCloudSetting } from "../../../shared/providerLoginsCloudSetting";
 import { isRecord } from "../shared/utils";
-import { accountIdentityOf, type ProviderLoginLocalState, type ProviderLoginProvider } from "../../../shared/types/providerLogins";
+import { readAppliedState, removeApplied, removeWholeLogin } from "./providerLoginApply";
+import { retireLegacyLoginRows } from "./providerLoginWhere";
+import { retireCodexCopies } from "./providerLoginCodexAccounts";
+import type { ProviderLoginLocalState, ProviderLoginProvider } from "../../../shared/types/providerLogins";
 import {
   PROVIDER_LOGIN_CARRY,
   carryRow,
@@ -134,11 +138,6 @@ export function createCapture(s: SyncShared) {
   /** A file's mark; "unreadable" when the stat itself failed for another reason than "not there" (a lock, a permission). */
   async function statFile(spec: CarryFileSpec): Promise<FileMark | "unreadable"> {
     const { abs, rel } = spec;
-    if (spec.store) {
-      // A login in a database: the store's own mark, never a stat of the whole file.
-      const mark = spec.store.mark(abs);
-      return mark === "unreadable" ? "unreadable" : mark ? { rel, ...mark } : { rel, missing: true };
-    }
     try {
       const stat = await fs.promises.stat(abs);
       if (!stat.isFile()) return { rel, missing: true };
@@ -166,14 +165,6 @@ export function createCapture(s: SyncShared) {
     const contents = new Map<string, Buffer>();
     for (const [index, spec] of bundle.files.entries()) {
       if ("missing" in marks[index]!) continue;
-      if (spec.store) {
-        const bytes = spec.store.read(spec.abs);
-        // Gone under the read: not stable yet.
-        if (bytes === null) return null;
-        if (bytes === "unreadable") return "unreadable";
-        contents.set(spec.rel, bytes);
-        continue;
-      }
       try {
         contents.set(spec.rel, await fs.promises.readFile(spec.abs));
       } catch (error) {
@@ -393,7 +384,54 @@ export function createCapture(s: SyncShared) {
   }
 
   async function runPass(providers: Set<ProviderLoginProvider> | null): Promise<void> {
+    retireCodexCopies(s);
     const off = await captureOffReason();
+    // Local migration needs neither a vault nor a machine identity. Leave saved API keys alone.
+    if (off) {
+      if (off === "no_ade_cloud" || off === "all_off") {
+        const vault = deps.vault();
+        if (vault && deps.accountUserId()) retireLegacyLoginRows(vault);
+      }
+      const state = s.appliedCache ?? readAppliedState(deps.adeDir);
+      if (state?.applied.antigravity && !isSavedKeySource(state.applied.antigravity.source)) {
+        try {
+          const { kept } = await removeApplied(state.applied.antigravity, ctx.homeDir);
+          if (kept > 0) deps.logger.info("provider_login.retired_copy_kept", { provider: "antigravity", place: "antigravity", kept });
+          delete state.applied.antigravity;
+          if (state.chosen) delete state.chosen.antigravity;
+          s.saveApplied(state);
+        } catch (error) {
+          // Retain the mark for retry if the CLI has the file locked.
+          deps.logger.warn("provider_login.remove_failed", { provider: "antigravity", code: (error as NodeJS.ErrnoException).code });
+        }
+      }
+      const legacy = state?.applied.codex;
+      if (state && legacy && !isSavedKeySource(legacy.source)) {
+        try {
+          const { kept, unreadable } = await removeWholeLogin(legacy);
+          if (!unreadable) {
+            if (kept > 0) deps.logger.info("provider_login.retired_copy_kept", { provider: "codex", place: "codex", kept });
+            delete state.applied.codex;
+            s.saveApplied(state);
+          }
+        } catch (error) {
+          // Retain the mark for retry if the CLI has the file locked, without blocking proxy cleanup.
+          deps.logger.warn("provider_login.remove_failed", { provider: "codex", code: (error as NodeJS.ErrnoException)?.code ?? null });
+        }
+      }
+      if (state?.applied.proxy && !isSavedKeySource(state.applied.proxy.source)) {
+        try {
+          const { kept } = await removeApplied(state.applied.proxy, ctx.homeDir, deps.adeDir);
+          if (kept > 0) deps.logger.info("provider_login.retired_copy_kept", { provider: "proxy", place: "proxy", kept });
+          delete state.applied.proxy;
+          if (state.chosen) delete state.chosen.proxy;
+          s.saveApplied(state);
+        } catch (error) {
+          // Retain the mark for retry if the proxy has the file locked.
+          deps.logger.warn("provider_login.remove_failed", { provider: "proxy", code: (error as NodeJS.ErrnoException)?.code ?? null });
+        }
+      }
+    }
     s.lastPassAt = now();
     // Capture off for any reason: no renewal ahead, and no timer for one.
     if (off) jobs.cancelRenewalPlan();
@@ -406,7 +444,6 @@ export function createCapture(s: SyncShared) {
       const machine = deps.machine();
       const accountUserId = deps.accountUserId();
       if (vault && machine && accountUserId) {
-        // All off: an own computer's sync down leaves what it wrote as it is.
         if (deps.cloudComputer) {
           await jobs.runApply(vault, accountUserId, originId(machine.machineKey), machine.deviceId, providers, false);
           jobs.checkArmed();
@@ -423,13 +460,12 @@ export function createCapture(s: SyncShared) {
     const origin12 = originId(machine.machineKey);
     // What apply wrote here (a cloud computer's apply, an own computer's sync down) is known before capture looks.
     await jobs.loadApplied(accountUserId);
-    await jobs.codexAccounts?.forgetOthers(accountUserId);
     const state = loadState(accountUserId);
     const before = JSON.stringify(state);
     let accountChanged = false;
     const rows = new Map<string, VaultRow>();
     for (const row of vault.list(ACCOUNT_SCOPE_ALL)) {
-      if (row.kind === PROVIDER_LOGIN_VAULT_KIND) rows.set(row.key, row);
+      if (row.kind === PROVIDER_LOGIN_VAULT_KIND && !isRetiredOpenCodeSignIn(row.kind, row.key)) rows.set(row.key, row);
     }
     const parked = new Set(vault.parkedKeys?.(ACCOUNT_SCOPE_ALL, PROVIDER_LOGIN_VAULT_KIND) ?? []);
     const pendingKeys = new Set(vault.pendingKeys?.(ACCOUNT_SCOPE_ALL, PROVIDER_LOGIN_VAULT_KIND) ?? []);
@@ -444,8 +480,7 @@ export function createCapture(s: SyncShared) {
       localStates.set(row.provider, new Map());
       syncOwnLoginCodes(row.provider);
       const bundles = row.locate(ctx);
-      // Not looked at here (Antigravity on a Mac, read only on the person's
-      // Allow): its sign-in is not "gone from this computer".
+      // No observation is not evidence of a sign-out.
       if (!bundles.length) uncertain.add(row.provider);
       for (const bundle of bundles) {
         let observation = await observeLogins(row, bundle, state, origin12, false, vault, rows);
@@ -570,7 +605,6 @@ export function createCapture(s: SyncShared) {
       pushed.absentPasses += 1;
       if (pushed.absentPasses < 2 || now() - pushed.absentSince < ABSENT_REMOVE_MS) continue;
       const row = rows.get(key);
-      if (row && parsedKey.provider === "codex") jobs.codexAccounts?.keepOut(state, accountIdentityOf("codex", metaFor(vault, row)?.account ?? null));
       if (row && !row.deleted) {
         movePickOffLeavingCopy(vault, row, parsedKey.provider, parsedKey.slot);
         if (vault.remove(ACCOUNT_SCOPE_ALL, PROVIDER_LOGIN_VAULT_KIND, key)) {
@@ -618,7 +652,6 @@ export function createCapture(s: SyncShared) {
     // A cloud computer applies the account's picks; an own computer takes them down where it has no sign-in.
     await jobs.runApply(vault, accountUserId, origin12, machine.deviceId, providers, true);
     jobs.checkArmed();
-    if (!providers || providers.has("codex")) await jobs.codexAccounts?.pass(vault, state, machine);
     await jobs.planRenewals(vault, machine, origin12, state);
     notifyProviderLoginPass({
       accountUserId,

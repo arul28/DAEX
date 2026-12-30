@@ -1,9 +1,7 @@
 import SwiftUI
 
-/// One machine the New Chat page can start a chat on: the primary machine,
-/// another machine with a checkout of the focused repository, or ADE Cloud.
+/// A destination in New Chat. A nil routing key denotes the open checkout.
 struct WorkNewChatMachineOption: Identifiable, Equatable {
-  /// Nil for the primary (focused) machine; `ADECloudMachine.id` for ADE Cloud.
   let machineKey: String?
   let name: String
   let symbol: String
@@ -14,9 +12,8 @@ struct WorkNewChatMachineOption: Identifiable, Equatable {
   /// True when the refusal is specifically the free-plan GitHub hold: tapping
   /// the row connects GitHub directly instead of leaving a dead-end disabled row.
   var needsGitHubForFreeCredits: Bool = false
-  var isPrimary: Bool { machineKey == nil }
   var isCloud: Bool { machineKey == ADECloudMachine.id }
-  var id: String { machineKey ?? "primary" }
+  var id: String { machineKey ?? workOpenCheckoutFilterId }
 }
 
 /// Why DAEX Cloud is off for a project that is only a folder on a computer:
@@ -66,28 +63,25 @@ func workNewChatCloudOption(
 func workNewChatPrefersCloud(syncService: SyncService) -> Bool {
   if workNewChatProjectCloudRefusal(syncService: syncService) != nil { return false }
   if syncService.isAccountProjectScope { return true }
-  if syncService.isCloudFleetKey(syncService.focusedMachineKey) { return true }
+  if syncService.isCloudFleetKey(syncService.workspaceMachineKey) { return true }
   return syncService.cloudServerReadFinished && !syncService.accountHasOwnComputer(AccountService.shared.machines)
     && syncService.activeProject != nil && !syncService.presentedLink.showsLive
 }
 
-/// The options: the primary machine first (when a computer's project is
-/// open), then connected machines, then the ones that are not connected (a
-/// pick reconnects them), then ADE Cloud, always. Each cloud lane's own
-/// computer is never an option of its own: ADE Cloud is one machine.
+/// List live computers first, then saved destinations, with DAEX Cloud grouped.
 @MainActor
 func workNewChatMachineOptions(syncService: SyncService, fleet: MachineFleet) -> [WorkNewChatMachineOption] {
-  let primaryName = syncService.focusedMachineDisplayName
+  let workspaceOwnerName = syncService.workspaceMachineDisplayName
   var options: [WorkNewChatMachineOption] = []
-  // An account project with no computer's copy: the focused computer does
+  // An account project with no computer's copy: the workspace owner does
   // not hold it, so it is no option.
-  // No computer known or connected: no phantom "This machine" to pick.
-  if !syncService.isAccountProjectScope, !syncService.isCloudFleetKey(syncService.focusedMachineKey),
-     syncService.focusedMachineKey != nil || syncService.presentedLink.showsLive {
+  // No computer known or connected: no phantom "This computer" to pick.
+  if !syncService.isAccountProjectScope, !syncService.isCloudFleetKey(syncService.workspaceMachineKey),
+     syncService.workspaceMachineKey != nil || syncService.presentedLink.showsLive {
     options.append(WorkNewChatMachineOption(
       machineKey: nil,
-      name: primaryName,
-      symbol: machineSymbol(machineKey: syncService.focusedMachineKey, name: primaryName),
+      name: workspaceOwnerName,
+      symbol: machineSymbol(machineKey: syncService.workspaceMachineKey, name: workspaceOwnerName),
       isLive: syncService.presentedLink.showsLive
     ))
   }
@@ -103,9 +97,14 @@ func workNewChatMachineOptions(syncService: SyncService, fleet: MachineFleet) ->
       isLive: fleet.isLive(repo.machineKey)
     )
   }
-  options += others.filter(\.isLive) + others.filter { !$0.isLive }
+  options += others
+  options.sort {
+    if $0.isLive != $1.isLive { return $0.isLive }
+    let order = $0.name.localizedCaseInsensitiveCompare($1.name)
+    return order == .orderedSame ? $0.id < $1.id : order == .orderedAscending
+  }
   let names = distinctMachineNames(options.map { option in
-    (id: option.id, tagSource: option.machineKey ?? syncService.focusedMachineKey ?? option.id, name: option.name)
+    (id: option.id, tagSource: option.machineKey ?? syncService.workspaceMachineKey ?? option.id, name: option.name)
   })
   let named = options.map { option in
     guard let name = names[option.id], name != option.name else { return option }
@@ -179,17 +178,17 @@ extension View {
 }
 
 /// The lanes the DAEX Cloud option lists: each cloud computer's that
-/// the fleet lists, then the focused cloud computer's own. The fleet never
-/// lists the focused machine, so without them its lanes left the picker (and
+/// the fleet lists, then the workspace cloud computer's own. The fleet never
+/// lists the workspace owner, so without them its lanes left the picker (and
 /// a lane vanished once its computer slept). Each id names its computer.
-func workNewChatCloudLanes(listed: [LaneSummary], focusedCloudKey: String?, focusedLanes: [LaneSummary]) -> [LaneSummary] {
-  guard let focusedCloudKey else { return listed }
+func workNewChatCloudLanes(listed: [LaneSummary], workspaceCloudKey: String?, workspaceLanes: [LaneSummary]) -> [LaneSummary] {
+  guard let workspaceCloudKey else { return listed }
   var out = listed
   var seen = Set(listed.map { workParseRemoteLaneId($0.id)?.laneId ?? $0.id })
-  for lane in focusedLanes where lane.laneType != "primary" {
+  for lane in workspaceLanes where lane.laneType != "primary" {
     guard seen.insert(lane.id).inserted else { continue }
     var summary = lane
-    summary.id = workRemoteLaneId(machineKey: focusedCloudKey, laneId: lane.id)
+    summary.id = workRemoteLaneId(machineKey: workspaceCloudKey, laneId: lane.id)
     out.append(summary)
   }
   return out
@@ -298,7 +297,7 @@ struct WorkNewChatMachineDropdown: View {
           .accessibilityValue(selected.name)
       } else {
         ADEMenu {
-          let connected = options.filter { !$0.isCloud && ($0.isPrimary || $0.isLive) }
+          let connected = options.filter { !$0.isCloud && $0.isLive }
           if !connected.isEmpty {
             Section("Connected") {
               ForEach(connected) { option in
@@ -347,7 +346,7 @@ struct WorkNewChatMachineDropdown: View {
               }
             }
           }
-          let notLive = options.filter { !$0.isPrimary && !$0.isLive && !$0.isCloud }
+          let notLive = options.filter { !$0.isLive && !$0.isCloud }
           if !notLive.isEmpty {
             Section("Not connected · tap to reconnect") {
               ForEach(notLive) { option in
@@ -380,7 +379,7 @@ struct WorkNewChatMachineDropdown: View {
         .foregroundStyle(selected.isLive ? ADEColor.textSecondary : ADEColor.textMuted)
       Text(selected.name)
         .font(.system(size: textSize, weight: .semibold))
-        // As wide as the name, up to 140: the pill hugs "This machine"
+        // As wide as the name, up to 140: the pill hugs "This computer"
         // instead of stretching, so the lane pill sits right beside it.
         .frame(maxWidth: 140 * scale, alignment: .leading)
         .fixedSize(horizontal: true, vertical: false)
@@ -619,34 +618,86 @@ struct WorkRunOnRow: Identifiable, Equatable {
   var staysOpen = false
 }
 
-/// Where the chat runs: DAEX Cloud, with the new computer's size inside its
-/// row, then every computer, one under the other with a check on the one in
-/// use. The arrow after the sizes opens the full list (Linux or Mac, X-Large).
+/// Offloading inserts a mention and leaves the selected computer alone.
+struct WorkOffloadTarget: Identifiable {
+  let name: String
+  let token: String
+  var symbol: String = "desktopcomputer"
+  var id: String { token }
+}
+
+/// The same choices back Run on, the editable tag and the label saved in a message.
+enum WorkCloudOffload {
+  static func parts(_ id: String) -> [String] {
+    if id == "mac" { return [Brand.cloudName, "Mac"] }
+    let base = [Brand.cloudName, "Linux"]
+    guard id.hasPrefix("linux?size=") else { return base }
+    let key = String(id.dropFirst("linux?size=".count))
+    guard let shape = cloudShape(ofKey: key), let kind = shape.kind else { return base }
+    let name = cloudPhoneTierLabel(id: key) ?? "\(shape.cpu) CPU · \(cloudGbText(shape.memoryGb)) GB"
+    return base + [kind.label, name]
+  }
+
+  static func linux(size: String) -> WorkOffloadTarget {
+    let id = "linux?size=\(size)"
+    return WorkOffloadTarget(name: parts(id).joined(separator: " · "), token: "@cloud:" + id)
+  }
+
+  /// Keep typed @ suggestions local, including while the chat's computer is asleep.
+  @MainActor static func suggestions(query: String, account: CloudPhoneAccount?) -> [WorkComposerSuggestion] {
+    guard let account else { return [] }
+    let words = query.lowercased().split { $0.isWhitespace || $0 == ":" }
+    var rows: [WorkComposerSuggestion] = []
+    func add(_ title: String, _ subtitle: String, _ token: String) {
+      let search = "\(title) \(subtitle)".lowercased()
+      guard words.allSatisfy({ search.contains($0) }) else { return }
+      rows.append(WorkComposerSuggestion(id: "mention:\(token)", kind: .at, title: title,
+        subtitle: subtitle, insertText: token, mentionKind: .cloud))
+    }
+    if let mac = account.macOffer {
+      let price = CloudAdPriceWords(account)?.compactRate(CloudMacWords.ratePair(mac), unit: .minute)
+        ?? CloudStartWords.macPrice(mac, words: CloudBalanceWords(account), ad: nil)
+      add("\(Brand.cloudName) · Mac", "\(CloudMacWords.shapeText(mac)) · \(price)", "@cloud:mac")
+    }
+    for tier in cloudPhoneTiers(account.catalog) {
+      add("\(Brand.cloudName) · Linux · \(tier.kind.label)",
+          "\(tier.shortLabel) · \(detail(tier, account: account))", linux(size: tier.id).token)
+    }
+    return rows
+  }
+
+  @MainActor static func detail(_ tier: CloudPhoneTier, account: CloudPhoneAccount?) -> String {
+    let rate = CloudAdPriceWords(account)?.compactRate(tier.ratePair) ?? CloudBalanceWords(account).uses(tier)
+    return tier.isTier ? "\(tier.cpu) CPU · \(cloudGbText(tier.memoryGb)) GB · \(rate)" : rate
+  }
+}
+
 struct WorkRunOnSheet: View {
   let rows: [WorkRunOnRow]
   /// The computer a new DAEX Cloud lane starts; nil unless that is picked.
   let computer: CloudComputerChoice?
   let onPick: (WorkRunOnRow) -> Void
+  var offloadTargets: [WorkOffloadTarget] = []
+  var onOffload: (WorkOffloadTarget) -> Void = { _ in }
 
   @Environment(\.dismiss) private var dismiss
+  @Environment(\.colorScheme) private var colorScheme
   @State private var contentHeight: CGFloat = 320
   @State private var showsAllSizes = false
+  @ObservedObject private var cloud = AccountCloudStore.shared
 
   var body: some View {
     NavigationStack {
       ScrollView {
-        ADESettingsRows {
-          ForEach(rows) { row in
-            VStack(alignment: .leading, spacing: 0) {
-              rowButton(row)
-              if row.isCloud, row.isSelected, let computer {
-                CloudSizeChips(choice: computer, onShowAll: { showsAllSizes = true })
-                  .padding(.leading, ADEKit.inset + 36)
-                  .padding(.trailing, ADEKit.inset)
-                  .padding(.bottom, 12)
-              }
+        VStack(spacing: 10) {
+          if offloadTargets.isEmpty {
+            ADESettingsRows { ForEach(rows) { machineRow($0) } }
+          } else {
+            let computers = rows.filter { !$0.isCloud }
+            if !computers.isEmpty {
+              ADESettingsRows { ForEach(computers) { machineRow($0) } }
             }
-            .background(row.isSelected ? ADEColor.accent.opacity(0.10) : Color.clear)
+            cloudSection
           }
         }
         .padding(.horizontal, 16)
@@ -682,6 +733,101 @@ struct WorkRunOnSheet: View {
     .adeInspectable("Work.RunOn")
   }
 
+  private func machineRow(_ row: WorkRunOnRow) -> some View {
+    VStack(alignment: .leading, spacing: 0) {
+      rowButton(row)
+      if row.isCloud, row.isSelected, let computer {
+        CloudSizeChips(choice: computer, onShowAll: { showsAllSizes = true })
+          .padding(.leading, ADEKit.inset + 36)
+          .padding(.trailing, ADEKit.inset)
+          .padding(.bottom, 12)
+      }
+    }
+    .background(row.isSelected ? ADEColor.accent.opacity(0.10) : Color.clear)
+  }
+
+  private func pickOffload(_ target: WorkOffloadTarget) {
+    onOffload(target)
+    dismiss()
+  }
+
+  private var cloudSection: some View {
+    VStack(spacing: 0) {
+      if let cloud = rows.first(where: \.isCloud) {
+        machineRow(cloud)
+        ADESettingsHairline()
+      }
+      Menu {
+        Section("Let agents offload tasks to Cloud or your computers") {
+          ForEach(offloadTargets) { target in
+            if target.token == "@cloud:linux" {
+              Menu {
+                let tiers = cloudPhoneTiers(cloud.account?.catalog)
+                ForEach(CloudSizeKind.allCases, id: \.rawValue) { kind in
+                  let sizes = tiers.filter { $0.kind == kind }
+                  if !sizes.isEmpty {
+                    Section(kind.label) {
+                      ForEach(sizes) { tier in
+                        Button {
+                          pickOffload(WorkCloudOffload.linux(size: tier.id))
+                        } label: {
+                          Label(tier.shortLabel, systemImage: tier.symbol)
+                          Text(WorkCloudOffload.detail(tier, account: cloud.account))
+                        }
+                      }
+                    }
+                  }
+                }
+              } label: { Label(target.name, systemImage: "cloud.fill") }
+              .disabled(cloudPhoneTiers(cloud.account?.catalog).isEmpty)
+            } else {
+              Button { pickOffload(target) } label: {
+                Label(target.name, systemImage: target.token == "@cloud:mac" ? "apple.logo" : target.symbol)
+                if target.token.hasPrefix("@mac:") { Text("Online") }
+                if target.token == "@cloud:mac", let offer = cloud.account?.macOffer {
+                  Text(CloudStartWords.mac(offer, words: CloudBalanceWords(cloud.account), ad: CloudAdPriceWords(cloud.account)))
+                }
+              }
+            }
+          }
+        }
+      } label: {
+        HStack(spacing: 12) {
+          Image(systemName: "icloud.and.arrow.up")
+            .font(.system(size: 17))
+            .foregroundStyle(ADEColor.accentText)
+            .frame(width: 24)
+          VStack(alignment: .leading, spacing: 2) {
+            Text("Offload work to…").font(.body.weight(.medium)).foregroundStyle(ADEColor.textPrimary)
+            Text("Cloud or your computers").font(.footnote).foregroundStyle(ADEColor.textSecondary)
+          }
+          .frame(maxWidth: .infinity, alignment: .leading)
+          Image(systemName: "chevron.right")
+            .font(.footnote.weight(.semibold))
+            .foregroundStyle(ADEColor.textSecondary)
+        }
+        .padding(.horizontal, ADEKit.inset)
+        .padding(.vertical, 10)
+        .frame(minHeight: 54)
+        .contentShape(Rectangle())
+      }
+      .buttonStyle(ADEKitRowButtonStyle())
+    }
+    .background {
+      TextingSky(image: "TextingSkyStrip")
+        .overlay {
+          LinearGradient(
+            colors: colorScheme == .dark
+              ? [settingsProviderHexColor(0x100E1C).opacity(0.68), settingsProviderHexColor(0x131022).opacity(0.84)]
+              : [Color.white.opacity(0.80), Color.white.opacity(0.90)],
+            startPoint: .topLeading, endPoint: .bottomTrailing
+          )
+        }
+        .allowsHitTesting(false)
+    }
+    .adeKitCard(padding: nil)
+  }
+
   private func rowButton(_ row: WorkRunOnRow) -> some View {
     Button {
       onPick(row)
@@ -694,7 +840,7 @@ struct WorkRunOnSheet: View {
           .frame(width: 24)
         VStack(alignment: .leading, spacing: 2) {
           Text(row.name)
-            .font(.body.weight(row.isSelected ? .semibold : .regular))
+            .font(.body.weight(row.isSelected ? .semibold : row.isCloud ? .medium : .regular))
             .foregroundStyle(ADEColor.textPrimary)
             .lineLimit(1)
           if let computer, row.isCloud, row.isSelected, row.detail == nil {
@@ -732,10 +878,12 @@ extension View {
     computer: CloudComputerChoice?,
     onDismiss: @escaping () -> Void = {},
     rows: @escaping () -> [WorkRunOnRow],
-    onPick: @escaping (WorkRunOnRow) -> Void
+    onPick: @escaping (WorkRunOnRow) -> Void,
+    offloadTargets: [WorkOffloadTarget] = [],
+    onOffload: @escaping (WorkOffloadTarget) -> Void = { _ in }
   ) -> some View {
     sheet(isPresented: isPresented, onDismiss: onDismiss) {
-      WorkRunOnSheet(rows: rows(), computer: computer, onPick: onPick)
+      WorkRunOnSheet(rows: rows(), computer: computer, onPick: onPick, offloadTargets: offloadTargets, onOffload: onOffload)
     }
   }
 }

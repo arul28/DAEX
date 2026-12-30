@@ -20,6 +20,7 @@
  *   starts a fresh CLI there with the same launch settings and the handoff
  *   brief as its first prompt, and the result says so.
  */
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -43,6 +44,7 @@ import {
 } from "./crossMachineForkTransport";
 import { CLI_CARRIED_CONVERSATION_PROVIDERS } from "../../../shared/crossMachineHandoff";
 import { BRAND } from "../../../shared/brand";
+import type { CliSessionRoute } from "../../../shared/cliSessionRoute";
 
 
 const PROVIDER_NAME: Record<string, string> = {
@@ -91,13 +93,20 @@ export function cliMovePermissionLevel(mode: AgentChatPermissionMode): Permissio
   }
 }
 
-/**
- * The launch settings that travel. The machine-local ones stay: the account
- * id (it travels as its email), a stored API key, Codex's config file choice.
- */
-export function cliMoveLaunch(metadata: TerminalResumeMetadata | null | undefined): AgentChatCrossMachineCliMove["launch"] {
+// The v1 CLI move protocol cannot promise a particular billing route or
+// automation guard. A Cloud rest save is read locally by the restore path.
+export function cliMoveRefusal(route: CliSessionRoute): string | null {
+  if (route.disableAutomaticApiKey) return "This move can’t preserve the selected sign-in. Start a new CLI with that account on the other computer.";
+  if (route.inheritedUnattended) return "This automated CLI session must stay on this computer. Moving it could use a personal subscription.";
+  if (route.credentialId || route.presetId || route.requiresLocalKey || route.connectionKeyVersion || route.openCodeSelection) {
+    return "This CLI session uses a key or preset that a move cannot preserve. Keep it here or start a new CLI with that sign-in on the other computer.";
+  }
+  return null;
+}
+
+/** The launch settings that travel. Never pack a device-local credential or config path. */
+export function cliMoveLaunch(metadata: TerminalResumeMetadata | null | undefined, route: CliSessionRoute): AgentChatCrossMachineCliMove["launch"] {
   const launch = metadata?.launch ?? {};
-  const presetId = text(metadata?.presetId) ?? text(launch.presetId);
   return {
     permissionMode: cliMovePermissionMode(metadata),
     ...(text(launch.model) ? { model: text(launch.model) } : {}),
@@ -110,7 +119,11 @@ export function cliMoveLaunch(metadata: TerminalResumeMetadata | null | undefine
     ...(launch.droidPermissionMode ? { droidPermissionMode: launch.droidPermissionMode } : {}),
     ...(launch.musePermissionMode ? { musePermissionMode: launch.musePermissionMode } : {}),
     ...(launch.devinPermissionMode ? { devinPermissionMode: launch.devinPermissionMode } : {}),
-    ...(presetId ? { presetId } : {}),
+    ...(route.presetId ? { presetId: route.presetId } : {}),
+    ...(route.credentialId ? { credentialId: route.credentialId } : {}),
+    ...(route.githubUserId ? { githubUserId: route.githubUserId } : {}),
+    ...(route.nativeKeyVersion ? { nativeKeyVersion: route.nativeKeyVersion } : {}),
+    ...(route.requiresLocalKey ? { requiresLocalKey: true } : {}),
   };
 }
 
@@ -217,13 +230,61 @@ export function rewriteCodexRolloutCwd(content: Buffer, targetCwd: string): Buff
   return Buffer.from(`${rewritten.join("\n")}${hadTrailingNewline ? "\n" : ""}`, "utf8");
 }
 
-async function writeFileReplacing(targetPath: string, content: Buffer): Promise<void> {
+/** A rollout's lines with its trailing newline dropped and each cwd set to `targetCwd`, so the compare ignores where it ran. */
+function rolloutLines(content: Buffer, targetCwd: string): string[] {
+  const lines = rewriteCodexRolloutCwd(content, targetCwd).toString("utf8").split(/\r?\n/);
+  if (lines[lines.length - 1] === "") lines.pop();
+  return lines;
+}
+
+/**
+ * Whether a moved Codex rollout may replace the copy already on this machine
+ * for the same thread. Codex resumes that file, so turns recorded only there
+ * must never be lost:
+ * - "write": the local copy is an older prefix of the moved one (the normal
+ *   move back), so the moved copy replaces it.
+ * - "keep-local": the local copy already holds every line of the moved one
+ *   (identical, or newer by extra turns), so it stays as it is.
+ * - throws: the local copy has turns the moved one lacks and they diverged, or
+ *   it is compressed or too large to compare. Nothing is written; the caller
+ *   starts the CLI fresh with a brief instead.
+ */
+async function codexRolloutPlacement(existingPath: string, before: fs.Stats, moved: Buffer, targetCwd: string): Promise<"write" | "keep-local"> {
+  if (existingPath.endsWith(".zst")) {
+    throw new Error("this thread's copy here is stored compressed, and it is kept as it is");
+  }
+  if (!before.isFile() || before.size > CROSS_MACHINE_FORK_MAIN_MAX_UNCOMPRESSED) {
+    throw new Error("this thread's copy here is too large to compare, and it is kept as it is");
+  }
+  const local = rolloutLines(await fs.promises.readFile(existingPath), targetCwd);
+  const incoming = moved.toString("utf8").trimEnd().split(/\r?\n/);
+  const common = Math.min(local.length, incoming.length);
+  for (let index = 0; index < common; index += 1) {
+    if (local[index] !== incoming[index]) {
+      throw new Error("this thread has turns here that the moved copy doesn't have, and it is kept as it is");
+    }
+  }
+  return local.length >= incoming.length ? "keep-local" : "write";
+}
+
+async function placeRollout(targetPath: string, content: Buffer, before: fs.Stats | null): Promise<void> {
   await fs.promises.mkdir(path.dirname(targetPath), { recursive: true });
   // A sibling first, then rename: a CLI that starts meanwhile never reads half a file.
-  const staging = `${targetPath}.ade-move-${process.pid}-${Date.now()}`;
+  const staging = `${targetPath}.ade-move-${randomUUID()}`;
   try {
-    await fs.promises.writeFile(staging, content);
-    await fs.promises.rename(staging, targetPath);
+    await fs.promises.writeFile(staging, content, { flag: "wx", mode: 0o600 });
+    if (!before) {
+      // Publish without replacing a file another process created while we staged.
+      await fs.promises.link(staging, targetPath);
+      return;
+    }
+    // Another move or the provider may have appended while we compared and
+    // staged the incoming history. Do not yield between this check and rename.
+    const now = fs.lstatSync(targetPath);
+    if (now.ino !== before.ino || now.dev !== before.dev || now.size !== before.size || now.ctimeMs !== before.ctimeMs) {
+      throw new Error("the local conversation changed during the move and was kept as it is");
+    }
+    fs.renameSync(staging, targetPath);
   } finally {
     await fs.promises.rm(staging, { force: true });
   }
@@ -262,8 +323,13 @@ export async function placeCliConversation(args: {
     const threadId = conversation.nativeSessionId;
     const content = rewriteCodexRolloutCwd(args.mainContent, args.targetCwd);
     // A thread that was here before (moved away and back) is replaced where it
-    // is: Codex resumes the first file named for the id, and this one is newer.
+    // is, because Codex resumes the first file named for the id. That is only
+    // safe when the moved copy holds everything this one has (see below).
     const existing = findCodexRolloutPathBySessionId(threadId, { env: { CODEX_HOME: args.configHome } });
+    const before = existing ? await fs.promises.lstat(existing) : null;
+    if (existing && before && await codexRolloutPlacement(existing, before, content, args.targetCwd) === "keep-local") {
+      return { conversationId: threadId, targetPath: existing };
+    }
     const day = args.now ?? new Date();
     const targetPath = existing ?? path.join(
       args.configHome,
@@ -273,7 +339,7 @@ export async function placeCliConversation(args: {
       String(day.getDate()).padStart(2, "0"),
       conversation.mainFile.name,
     );
-    await writeFileReplacing(targetPath, content);
+    await placeRollout(targetPath, content, before);
     return { conversationId: threadId, targetPath };
   }
   throw new Error(`${cliProviderName(conversation.provider)} conversations can't be carried between machines.`);

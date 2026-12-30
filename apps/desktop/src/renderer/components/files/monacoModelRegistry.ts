@@ -8,10 +8,33 @@ type Entry = {
   baseVersionId: number | null;
   /** Disk text, including its original line endings, for a disconnected save. */
   baseText: string;
+  // The same tab and model can survive a switch to another machine.
+  localBase: boolean;
+  localDraft?: boolean;
+  localVersions: { first: number; last: number }[];
   /** Stopping automatic retries must not turn the next Save into a blind write. */
   pending?: { text: string; order: EditorSaveOrder };
   refreshing?: boolean;
 };
+
+// Monaco gives new edits increasing IDs and restores the original ID on
+// undo/redo. Compress typing runs and forget old ranges conservatively.
+const MAX_LOCAL_RANGES = 256;
+
+function isLocalVersion(entry: Entry, version: number): boolean {
+  return entry.localVersions.some(({ first, last }) => first <= version && version <= last);
+}
+
+function rememberLocalVersion(entry: Entry, version: number): void {
+  const ranges = entry.localVersions;
+  const tail = ranges.at(-1);
+  if (tail && version === tail.last + 1) {
+    tail.last = version;
+  } else if (!isLocalVersion(entry, version)) {
+    ranges.push({ first: version, last: version });
+    if (ranges.length > MAX_LOCAL_RANGES) ranges.shift();
+  }
+}
 
 /**
  * Per-workbench cache of Monaco text models keyed by tab model id
@@ -94,6 +117,7 @@ export function createMonacoModelRegistry(options?: { maxCleanModels?: number })
       modelKey: string,
       content: string,
       languageId: string,
+      owner?: "local" | "remote",
     ): Monaco.editor.ITextModel {
       const existing = models.get(modelKey);
       if (existing && !existing.model.isDisposed()) {
@@ -102,7 +126,10 @@ export function createMonacoModelRegistry(options?: { maxCleanModels?: number })
         return existing.model;
       }
       const model = monaco.editor.createModel(content, languageId);
-      models.set(modelKey, { model, languageId, baseVersionId: model.getAlternativeVersionId(), baseText: content });
+      const version = model.getAlternativeVersionId();
+      const entry: Entry = { model, languageId, baseVersionId: version, baseText: content, localBase: owner === "local", localVersions: [] };
+      if (entry.localBase) rememberLocalVersion(entry, version);
+      models.set(modelKey, entry);
       evictOverflowCleanModels(modelKey);
       return model;
     },
@@ -116,6 +143,7 @@ export function createMonacoModelRegistry(options?: { maxCleanModels?: number })
       modelKey: string,
       content: string,
       languageId: string,
+      owner?: "local" | "remote",
     ): boolean {
       const entry = models.get(modelKey);
       if (!entry || entry.model.isDisposed()) return false;
@@ -126,13 +154,38 @@ export function createMonacoModelRegistry(options?: { maxCleanModels?: number })
         entry.refreshing = true;
         try {
           entry.model.setValue(content);
+          entry.localVersions.length = 0;
           entry.baseVersionId = entry.model.getAlternativeVersionId();
         } finally {
           entry.refreshing = false;
         }
       }
       entry.baseText = content;
+      entry.localBase = owner === "local";
+      if (entry.localBase) rememberLocalVersion(entry, entry.model.getAlternativeVersionId());
+      entry.localDraft = undefined;
       return true;
+    },
+
+    /** Capture the edit before a debounce, rebind or tab remap can change its owner. */
+    noteEdit(modelKey: string, owner: "local" | "remote", fromHistory = false): void {
+      const entry = models.get(modelKey);
+      if (!entry) return;
+      // Undo/redo can bring back remote edits even after a clean local reload
+      // when the two copies had identical text and Monaco kept the undo stack.
+      if (!isEntryDirty(entry)) {
+        entry.localDraft = undefined;
+        return;
+      }
+      const version = entry.model.getAlternativeVersionId();
+      entry.localDraft = entry.localBase && owner === "local"
+        && (fromHistory ? isLocalVersion(entry, version) : entry.localDraft !== false);
+      if (entry.localDraft && !fromHistory) rememberLocalVersion(entry, version);
+    },
+
+    localDraftText(modelKey: string): string | null {
+      const entry = models.get(modelKey);
+      return entry?.localBase && entry.localDraft && isEntryDirty(entry) ? entry.model.getValue() : null;
     },
 
     /** The exact model matters: closing and reopening a tab reuses its key. */
@@ -151,12 +204,16 @@ export function createMonacoModelRegistry(options?: { maxCleanModels?: number })
     },
 
     /** Only the version actually sent is clean. Typing during a write stays dirty. */
-    markSaved(modelKey: string, version: number, text: string): void {
+    markSaved(modelKey: string, version: number, text: string, owner?: "local" | "remote"): void {
       const entry = models.get(modelKey);
       if (entry && !entry.model.isDisposed()) {
         entry.pending = undefined;
         entry.baseVersionId = version;
         entry.baseText = text;
+        entry.localBase = owner === "local";
+        if (entry.localBase) rememberLocalVersion(entry, version);
+        if (!isEntryDirty(entry)) entry.localDraft = undefined;
+        else if (!entry.localBase) entry.localDraft = false;
       }
     },
 

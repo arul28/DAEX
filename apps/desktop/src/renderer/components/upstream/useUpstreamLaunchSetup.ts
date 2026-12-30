@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { isFreeModel, isFreeModelId } from "../../../shared/freeModels";
 import { harnessEffortTiers } from "../../../shared/harnessPresets";
 import { decodeOpenCodeRegistryId } from "../../../shared/modelRegistry";
-import { isOpenCodeHouseProvider } from "../../../shared/opencodeProviders";
 import type { AgentChatLaunchDefaults } from "../../../shared/types";
 import { useFastModeEnabled } from "../../lib/fastModePolicy";
 import { defaultNativeControls } from "../../lib/nativeLaunchControls";
@@ -18,7 +17,7 @@ import { useRuntimeCatalogVersion } from "../shared/ModelPicker/useRuntimeCatalo
 import { useModelRecents } from "../shared/ModelPicker/useModelRecents";
 import type { familiesFromStatus } from "../shared/ModelPicker/useProviderAuthStatus";
 import { useReasoningByFamily } from "../shared/ModelPicker/useReasoningByFamily";
-import type { SessionLaunchModelConfig } from "../shared/SessionLaunchModelControls";
+import { useSessionLaunchConnections, type SessionLaunchModelConfig } from "../shared/SessionLaunchModelControls";
 
 /**
  * The model, the thinking level and the permissions an Upstream chat starts
@@ -31,11 +30,8 @@ export function useUpstreamLaunchSetup() {
   const runtimeCatalogVersion = useRuntimeCatalogVersion(DEFAULT_RUNTIME_CATALOG_SCOPE);
   const models = useMemo(() => {
     const cloudIds = resolveAdeCloudDraftModelIds(catalog).filter((id) => !isFreeModelId(id));
-    // Include non-free OpenCode models from the desktop runtime catalog ONLY for
-    // OpenCode providers whose sign-ins actually carry to DAEX Cloud (OpenCode Go,
-    // paid OpenCode Zen via opencode.ai, and OpenRouter via account sign-in).
-    // Desktop-only providers (Ollama, LM Studio, local endpoints, or Anthropic/OpenAI
-    // inside OpenCode) never leak into DAEX Cloud launches.
+    // Only the shared OpenRouter connection can supplement the Cloud catalog.
+    // A local login or cached model list cannot authorize paid Zen or Go.
     const runtimeCatalog = getSharedRuntimeCatalog(DEFAULT_RUNTIME_CATALOG_SCOPE);
     const localOpenCodeIds = runtimeCatalog
       ? descriptorsFromAgentChatModelCatalog(runtimeCatalog, undefined, DEFAULT_RUNTIME_CATALOG_SCOPE).models
@@ -43,7 +39,7 @@ export function useUpstreamLaunchSetup() {
             if (model.providerRoute !== "opencode" || model.deprecated || isFreeModel(model)) return false;
             const decoded = decodeOpenCodeRegistryId(model.id);
             const providerId = decoded?.openCodeProviderId.toLowerCase();
-            return Boolean(providerId && (isOpenCodeHouseProvider(providerId) || providerId === "openrouter"));
+            return providerId === "openrouter";
           })
           .map((model) => model.id)
       : [];
@@ -72,10 +68,15 @@ export function useUpstreamLaunchSetup() {
   }, []);
 
   const fallback = defaultCloudModel(catalog)?.modelId;
-  const modelId = picked.modelId
+  const baseModelId = picked.modelId
     ?? [defaults?.modelId, ...recents].find((id): id is string => Boolean(id && models.includes(id)))
     ?? (fallback && models.includes(fallback) ? fallback : models[0] ?? "");
-  const presetId = picked.presetId ?? null;
+  const selection = useSessionLaunchConnections({ pin: null, cloud: true });
+  const launch = selection({
+    modelId: baseModelId, presetId: picked.presetId ?? null, payer: picked.payer, nativeControls,
+    fastMode: fastAllowed && Boolean(picked.fastMode), reasoningEffort: null, sessionType: "chat",
+  });
+  const { modelId, presetId } = launch.config;
   const preset = useMemo(
     () => resolveHarnessLaunchTarget(presetId, harnessPresets, DEFAULT_RUNTIME_CATALOG_SCOPE),
     [harnessPresets, presetId],
@@ -87,7 +88,6 @@ export function useUpstreamLaunchSetup() {
     rememberedForFamily: reasoningDescriptor ? getReasoningForFamily(reasoningDescriptor.family) ?? null : null,
     modelDefault: reasoningDescriptor?.defaultReasoningEffort ?? null,
   });
-  const fastMode = fastAllowed && Boolean(picked.fastMode);
 
   const onChange = useCallback((patch: Partial<SessionLaunchModelConfig>) => {
     if (patch.nativeControls) setNativeControls(patch.nativeControls);
@@ -118,6 +118,6 @@ export function useUpstreamLaunchSetup() {
     emptyLabel: catalog ? "Select model" : catalogError ? "No models" : "Loading models…",
   }), [catalog, catalogError, models, providerAuthStatus]);
 
-  const config: SessionLaunchModelConfig = { modelId, presetId, reasoningEffort, fastMode, nativeControls, sessionType: "chat" };
-  return { config, onChange, pickerProps, recordRecent, modelsFailed: !catalog && catalogError ? retryCatalog : null };
+  const config: SessionLaunchModelConfig = { ...launch.config, reasoningEffort };
+  return { ...launch, config, onChange, pickerProps, recordRecent, modelsFailed: !catalog && catalogError ? retryCatalog : null };
 }

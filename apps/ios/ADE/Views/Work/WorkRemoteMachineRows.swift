@@ -1,14 +1,14 @@
 import Foundation
 
 // The Work tab's cross-machine rows: the
-// focused project plus the SAME repository's chats in every other checkout, on
+// open project plus the SAME repository's chats in every other checkout, on
 // this and every other paired machine, the way the desktop Work board unions machines
 // (`crossMachineLanes.ts`). Checkouts match by `fleetProjectsMatch`, the
 // same rule as the Hub.
 
-/// One other checkout of the focused repository, as its machine's roster
-/// reports it. Another folder on the focused machine is one too, under that
-/// machine's own key (`SyncService.focusedMachineOtherCheckouts`).
+/// One other checkout of the open repository, as its machine's roster
+/// reports it. Another folder on the workspace owner is one too, under that
+/// machine's own key (`SyncService.workspaceMachineOtherCheckouts`).
 struct WorkRemoteMachineRepo: Equatable, Identifiable {
   let machineKey: String
   let machineName: String
@@ -30,22 +30,48 @@ struct WorkRemoteMachineRepo: Equatable, Identifiable {
 /// `https://github.com/Owner/Repo.git`, `git@github.com:Owner/Repo.git`,
 /// `ssh://git@host/owner/repo`. Nil when the URL has no owner and name.
 func workRepoIdentity(originUrl: String?) -> String? {
-  guard var value = originUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else {
-    return nil
+  guard let raw = originUrl, !raw.isEmpty else { return nil }
+  var value: Substring = (raw.first?.isWhitespace == true || raw.last?.isWhitespace == true)
+    ? Substring(raw.trimmingCharacters(in: .whitespacesAndNewlines))
+    : raw[...]
+  guard !value.isEmpty else { return nil }
+  if value.last == "/" { value = value.dropLast() }
+  if value.count >= 4 {
+    let suffixStart = value.index(value.endIndex, offsetBy: -4)
+    if value[suffixStart...].caseInsensitiveCompare(".git") == .orderedSame {
+      value = value[..<suffixStart]
+    }
   }
-  if value.hasSuffix("/") { value.removeLast() }
-  if value.lowercased().hasSuffix(".git") { value.removeLast(4) }
-  // scp-like `user@host:owner/repo`
-  if !value.contains("://"), let colon = value.firstIndex(of: ":") {
-    value = String(value[value.index(after: colon)...])
-  } else if let schemeEnd = value.range(of: "://") {
+  if let schemeEnd = value.range(of: "://") {
     let rest = value[schemeEnd.upperBound...]
     guard let slash = rest.firstIndex(of: "/") else { return nil }
-    value = String(rest[rest.index(after: slash)...])
+    value = rest[rest.index(after: slash)...]
+  } else if let colon = value.firstIndex(of: ":") {
+    // scp-like `user@host:owner/repo`
+    value = value[value.index(after: colon)...]
   }
-  let parts = value.split(separator: "/").map(String.init).filter { !$0.isEmpty }
-  guard parts.count >= 2 else { return nil }
-  return "\(parts[parts.count - 2])/\(parts[parts.count - 1])".lowercased()
+  var end = value.endIndex
+  var second: Substring?
+  var first: Substring?
+  while end > value.startIndex {
+    while end > value.startIndex && value[value.index(before: end)] == "/" {
+      end = value.index(before: end)
+    }
+    guard end > value.startIndex else { break }
+    var start = end
+    while start > value.startIndex && value[value.index(before: start)] != "/" {
+      start = value.index(before: start)
+    }
+    if second == nil {
+      second = value[start..<end]
+    } else {
+      first = value[start..<end]
+      break
+    }
+    end = start
+  }
+  guard let owner = first, let repo = second else { return nil }
+  return "\(owner)/\(repo)".lowercased()
 }
 
 func workRepoIdentity(owner: String?, name: String?) -> String? {
@@ -71,7 +97,7 @@ func fleetProjectsMatch(
 }
 
 /// Lane ids of another machine live in the list under a namespaced id, so a
-/// lane never merges with a focused-machine lane (or another machine's).
+/// lane never merges with an open-checkout lane (or another machine's).
 /// `checkoutProjectId` names the lane's checkout too, for a lane id that two
 /// copies of the project on that machine have (`SyncCopyLaneIds`).
 func workRemoteLaneId(machineKey: String, laneId: String, checkoutProjectId: String? = nil) -> String {
@@ -96,7 +122,7 @@ struct WorkRemoteLaneRef: Equatable {
   var checkoutProjectId: String?
 }
 
-/// The parts of a namespaced lane id, or nil for a focused-machine lane id.
+/// The parts of a namespaced lane id, or nil for an open-checkout lane id.
 func workParseRemoteLaneId(_ laneId: String) -> WorkRemoteLaneRef? {
   guard laneId.hasPrefix(workRemoteLaneIdPrefix) else { return nil }
   let rest = laneId.dropFirst(workRemoteLaneIdPrefix.count)
@@ -111,7 +137,7 @@ func workParseRemoteLaneId(_ laneId: String) -> WorkRemoteLaneRef? {
 }
 
 /// The machine name of another machine's namespaced lane id, for a picker
-/// entry ("main — Studio"). Nil for a focused-machine lane or an unknown
+/// entry ("main — Studio"). Nil for an open-checkout lane or an unknown
 /// machine.
 func workRemoteLaneMachineName(_ laneId: String, options: [WorkMachineFilterOption]) -> String? {
   guard let machineKey = workParseRemoteLaneId(laneId)?.machineKey else { return nil }
@@ -123,7 +149,7 @@ func workRemoteLaneMachineName(_ laneId: String, options: [WorkMachineFilterOpti
 func workSessionMachineName(laneId: String, options: [WorkMachineFilterOption]) -> String? {
   if let remote = workRemoteLaneMachineName(laneId, options: options) { return remote }
   guard workParseRemoteLaneId(laneId) == nil else { return nil }
-  return options.first { $0.id == workPrimaryMachineFilterId || $0.machineKeys.contains(workPrimaryMachineFilterId) }?.name
+  return options.first { $0.id == workOpenCheckoutFilterId || $0.machineKeys.contains(workOpenCheckoutFilterId) }?.name
 }
 
 /// The Work row of a chat on another machine: its lane's own name, as desktop
@@ -147,7 +173,7 @@ func workRemoteChatRow(
 /// The copy of a project a Work row is in. A chat id says it alone only while
 /// no folder was copied with its `.ade`.
 struct WorkSessionCopy: Equatable {
-  /// Nil while no computer is focused.
+  /// Nil while no computer is workspace.
   var machineKey: String?
   /// The open project, whose rows have plain lane ids.
   var isOpenProject: Bool
@@ -162,9 +188,9 @@ struct WorkSessionCopy: Equatable {
   }
 }
 
-func workSessionCopy(_ session: TerminalSessionSummary, focusedMachineKey: String?) -> WorkSessionCopy {
+func workSessionCopy(_ session: TerminalSessionSummary, workspaceMachineKey: String?) -> WorkSessionCopy {
   guard let lane = workParseRemoteLaneId(session.laneId) else {
-    return WorkSessionCopy(machineKey: focusedMachineKey, isOpenProject: true)
+    return WorkSessionCopy(machineKey: workspaceMachineKey, isOpenProject: true)
   }
   return WorkSessionCopy(
     machineKey: lane.machineKey,
@@ -204,6 +230,7 @@ func workRemoteMachineRepos(
 ) -> [WorkRemoteMachineRepo] {
   guard identity != nil || folderKey != nil || account != nil else { return [] }
   var repos: [WorkRemoteMachineRepo] = []
+  repos.reserveCapacity(machines.count)
   for machine in machines {
     let copies = account?.onMachine(machine.machineKey) ?? (ids: [], main: nil)
     let needsSavedProjectsCompare = machine.usesSavedProjects || machine.rosterRevision == 0
@@ -229,25 +256,38 @@ func workRemoteMachineRepos(
       // Keep checkout selection memoized on the structural key so a
       // `liveMetaRevision` advance only refreshes the matched projects' chats
       // without matching every project on the machine again.
-      let projectIds = workRemoteCheckoutMemo.value(id: machine.machineKey, key: memoKey) {
-        workMatchedCheckouts(
+      let matchedRefs = workRemoteCheckoutMemo.value(id: machine.machineKey, key: memoKey) {
+        let matched = workMatchedCheckouts(
           machine.projects,
           identity: identity,
           folderKey: folderKey,
           account: account,
           copies: copies
-        ).map(\.projectId)
+        )
+        return matched.map { project in
+          let idx = machine.projects.firstIndex { $0.projectId == project.projectId } ?? 0
+          return WorkRemoteCheckoutRef(projectId: project.projectId, indexHint: idx)
+        }
+      }
+      var built: [WorkRemoteMachineRepo] = []
+      built.reserveCapacity(matchedRefs.count)
+      for ref in matchedRefs {
+        let project: RemoteRosterProject?
+        if ref.indexHint < machine.projects.count, machine.projects[ref.indexHint].projectId == ref.projectId {
+          project = machine.projects[ref.indexHint]
+        } else {
+          project = machine.projects.first { $0.projectId == ref.projectId }
+        }
+        if let project {
+          built.append(workRemoteMachineRepo(project, machineKey: machine.machineKey, machineName: machine.name))
+        }
       }
       return WorkRemoteRepoMemoEntry(
         liveMetaRevision: machine.liveMetaRevision,
-        repos: projectIds.compactMap { projectId in
-          machine.projects.first { $0.projectId == projectId }.map {
-            workRemoteMachineRepo($0, machineKey: machine.machineKey, machineName: machine.name)
-          }
-        }
+        repos: built
       )
     }
-    repos += entry.repos
+    repos.append(contentsOf: entry.repos)
   }
   return repos
 }
@@ -258,13 +298,33 @@ func workRemoteMachineRepo(
   machineKey: String,
   machineName: String
 ) -> WorkRemoteMachineRepo {
-  WorkRemoteMachineRepo(
+  var needsFilter = false
+  for index in project.chats.indices {
+    if project.chats[index].archived == true || project.chats[index].isIdentityChat {
+      needsFilter = true
+      break
+    }
+  }
+  let chats: [RemoteRosterChat]
+  if needsFilter {
+    var filtered: [RemoteRosterChat] = []
+    filtered.reserveCapacity(project.chats.count)
+    for index in project.chats.indices {
+      if project.chats[index].archived != true && !project.chats[index].isIdentityChat {
+        filtered.append(project.chats[index])
+      }
+    }
+    chats = filtered
+  } else {
+    chats = project.chats
+  }
+  return WorkRemoteMachineRepo(
     machineKey: machineKey,
     machineName: machineName,
     projectId: project.projectId,
     rootPath: project.rootPath,
     lanes: project.lanes,
-    chats: project.chats.filter { $0.archived != true && !$0.isIdentityChat }
+    chats: chats
   )
 }
 
@@ -287,6 +347,13 @@ func workMatchedCheckouts(
     }
     let otherIdentity = workRepoIdentity(originUrl: project.repoOriginUrl)
     if let account, let otherIdentity {
+      // A project DAEX hosts, or hosted before it went to GitHub: its address
+      // names that one project on any host.
+      if let hosted = hostedRepoIdentity(originUrl: project.repoOriginUrl), !account.identities.isEmpty {
+        guard account.identities.contains(hosted) else { return false }
+        known.insert(project.projectId)
+        return true
+      }
       if workRepoHost(originUrl: project.repoOriginUrl) != account.host { return false }
       if account.identities.contains(otherIdentity) {
         known.insert(project.projectId)
@@ -339,6 +406,11 @@ private struct WorkRemoteRepoMemoKey: Equatable {
   let mainCopy: String?
 }
 
+private struct WorkRemoteCheckoutRef {
+  let projectId: String
+  let indexHint: Int
+}
+
 private struct WorkRemoteRepoMemoEntry {
   let liveMetaRevision: Int
   let repos: [WorkRemoteMachineRepo]
@@ -346,22 +418,29 @@ private struct WorkRemoteRepoMemoEntry {
 
 /// Structural checkout-selection memo per machine (survives `liveMetaRevision`
 /// updates so only the matched projects' chats refresh on live metadata changes).
-private let workRemoteCheckoutMemo = WorkKeyedLastValueMemo<WorkRemoteRepoMemoKey, [String]>(capacity: 16)
+private let workRemoteCheckoutMemo = WorkKeyedLastValueMemo<WorkRemoteRepoMemoKey, [WorkRemoteCheckoutRef]>(capacity: 16)
 
 /// The last built repos per machine: `WorkRootSyncInputs` asks on every
 /// SyncService publish.
 private let workRemoteRepoMemo = WorkKeyedLastValueMemo<WorkRemoteRepoMemoKey, WorkRemoteRepoMemoEntry>(capacity: 16)
 
-func resetWorkRemoteRepoMemoForTesting() {
+/// Drops cached per-machine remote checkout and repo memos on sign-out or memory warning.
+func clearWorkRemoteRepoMemos() {
   workRemoteCheckoutMemo.removeAll()
   workRemoteRepoMemo.removeAll()
 }
 
-/// The account project of the focused folder, for `workRemoteMachineRepos`.
+func resetWorkRemoteRepoMemoForTesting() {
+  clearWorkRemoteRepoMemos()
+}
+
+/// The account project of the open folder, for `workRemoteMachineRepos`.
 struct WorkAccountCopies {
-  /// The project's GitHub host (`github.com`, or a GitHub Enterprise host).
+  /// The host of the project's Git address (`github.com`, a GitHub Enterprise
+  /// host, or `git.ade-app.dev` for a project DAEX hosts).
   let host: String
-  /// Every `owner/name` (lowercased) this repository answers to across renames.
+  /// Every address this repository answers to across renames
+  /// (`accountProjectIdentities`).
   let identities: Set<String>
   /// Fleet key -> the registry ids of the account's copies on that computer,
   /// and the main one.
@@ -375,6 +454,14 @@ struct WorkAccountCopies {
     self.host = host
     self.identities = identities
     self.onMachine = onMachine
+  }
+
+  init(project: AccountProject, onMachine: @escaping (String) -> (ids: Set<String>, main: String?)) {
+    self.init(
+      host: workRepoHost(originUrl: project.canonicalCloudOrigin) ?? project.host,
+      identities: Set(accountProjectIdentities(project)),
+      onMachine: onMachine
+    )
   }
 }
 
@@ -400,6 +487,9 @@ struct WorkRemoteMachineMerge {
   var lanes: [LaneSummary]
   /// Session id -> where the session lives, for routing and navigation.
   var remoteChats: [String: SyncRemoteMachineChat]
+  /// Listed chats whose id a second project or computer has too: a parent id
+  /// that names the computer cannot say which of them it means.
+  var sharedChatIds: Set<String> = []
 }
 
 /// Qualifies remote `fetchRemoteLaneSnapshots` rows with their checkout id (so
@@ -441,18 +531,18 @@ func workResolveManageLaneSnapshots(
   return (snapshots, target)
 }
 
-/// Add the other machines' sessions and lanes to the focused project's rows:
+/// Add the other machines' sessions and lanes to the open project's rows:
 /// chats, CLI sessions and shells. The Work filters then decide which rows
-/// show, by the same rules as focused-machine rows.
+/// show, by the same rules as open-checkout rows.
 ///
-/// Who owns a session decides which row shows. A session the focused
-/// machine's live roster lists (by id, or by one of its lanes) is the focused
+/// Who owns a session decides which row shows. A session the workspace
+/// machine's live roster lists (by id, or by one of its lanes) is the workspace
 /// machine's: its row wins, as in the desktop union. Any other row in
 /// `sessions` is a copy the phone keeps from another computer, for example
-/// from an earlier primary. While that computer is live, its own roster row
+/// from a previously open checkout. While that computer is live, its own roster row
 /// replaces the copy, and a copy its roster no longer lists is dropped. While
 /// it is not live (its reconnect window), the copy stays as the fallback.
-/// `focused` is nil while the focused roster has not loaded: then no copy is
+/// `workspace` is nil while the workspace roster has not loaded: then no copy is
 /// dropped, and only an id that a live remote roster lists is replaced.
 /// `archivedLanes` are the open project's, which its roster does not list: a
 /// lane of another checkout with one of those ids has to name its checkout.
@@ -461,55 +551,89 @@ func workMergeRemoteMachineRows(
   lanes: [LaneSummary],
   archivedLanes: [LaneSummary] = [],
   remote: [WorkRemoteMachineRepo],
-  focused: RemoteRosterProject? = nil,
-  focusedMachineKey: String? = nil
+  projectLink: RemoteRosterProject? = nil,
+  workspaceMachineKey: String? = nil
 ) -> WorkRemoteMachineMerge {
   guard !remote.isEmpty else {
     return WorkRemoteMachineMerge(sessions: sessions, lanes: lanes, remoteChats: [:])
   }
-  let focusedSessionIds = Set(focused?.chats.map(\.id) ?? [])
-  let focusedLaneIds = Set(focused?.lanes.map(\.id) ?? [])
+  var workspaceSessionIds = Set<String>()
+  if let workspaceChats = projectLink?.chats {
+    workspaceSessionIds.reserveCapacity(workspaceChats.count)
+    for index in workspaceChats.indices { workspaceSessionIds.insert(workspaceChats[index].id) }
+  }
+  var workspaceLaneIds = Set<String>()
+  if let workspaceLanes = projectLink?.lanes {
+    workspaceLaneIds.reserveCapacity(workspaceLanes.count)
+    for index in workspaceLanes.indices { workspaceLaneIds.insert(workspaceLanes[index].id) }
+  }
   func ownedByFocused(_ session: TerminalSessionSummary) -> Bool {
-    focusedSessionIds.contains(session.id) || focusedLaneIds.contains(session.laneId)
+    workspaceSessionIds.contains(session.id) || workspaceLaneIds.contains(session.laneId)
   }
   // Raw lane id -> the live computer whose roster lists that lane.
   var remoteLaneOwner: [String: Int] = [:]
+  var totalRemoteChats = 0
   for (index, repo) in remote.enumerated() {
+    totalRemoteChats += repo.chats.count
     for lane in repo.lanes where remoteLaneOwner[lane.id] == nil { remoteLaneOwner[lane.id] = index }
   }
-  let remoteSessionIds = Set(remote.flatMap { $0.chats.map(\.id) })
+  var remoteSessionIds = Set<String>()
+  remoteSessionIds.reserveCapacity(totalRemoteChats)
+  for repo in remote {
+    for index in repo.chats.indices { remoteSessionIds.insert(repo.chats[index].id) }
+  }
   var mergedSessions = sessions.filter { session in
     if ownedByFocused(session) { return true }
     // Replaced below by its owner's live roster row.
     if remoteSessionIds.contains(session.id) { return false }
     // A copy from a live computer whose roster no longer lists it.
-    if focused != nil, remoteLaneOwner[session.laneId] != nil { return false }
+    if projectLink != nil, remoteLaneOwner[session.laneId] != nil { return false }
     return true
   }
-  var seenSessionIds = Set(mergedSessions.map(\.id))
+  mergedSessions.reserveCapacity(mergedSessions.count + totalRemoteChats)
+  var seenSessionIds = Set<String>()
+  seenSessionIds.reserveCapacity(mergedSessions.count + totalRemoteChats)
+  for index in mergedSessions.indices { seenSessionIds.insert(mergedSessions[index].id) }
   // A lane copy of a live computer: that computer's roster lanes list it
   // (namespaced below) when one of its rows uses it.
-  var mergedLanes = focused == nil ? lanes : lanes.filter { lane in
-    focusedLaneIds.contains(lane.id) || remoteLaneOwner[lane.id] == nil
+  var mergedLanes = projectLink == nil ? lanes : lanes.filter { lane in
+    workspaceLaneIds.contains(lane.id) || remoteLaneOwner[lane.id] == nil
   }
-  var openLaneIds = Set(focused?.lanes.map(\.id) ?? [])
-  openLaneIds.formUnion(focused?.chats.map(\.laneId) ?? [])
-  openLaneIds.formUnion((lanes + archivedLanes).map(\.id))
-  openLaneIds.formUnion(mergedSessions.map(\.laneId))
+  var openLaneIds = workspaceLaneIds
+  if let workspaceChats = projectLink?.chats {
+    for index in workspaceChats.indices { openLaneIds.insert(workspaceChats[index].laneId) }
+  }
+  for index in lanes.indices { openLaneIds.insert(lanes[index].id) }
+  for index in archivedLanes.indices { openLaneIds.insert(archivedLanes[index].id) }
+  for index in mergedSessions.indices { openLaneIds.insert(mergedSessions[index].laneId) }
   let copyLaneIds = SyncCopyLaneIds(ofCopies: Dictionary(grouping: remote, by: \.machineKey).mapValues { copies in
-    copies.map(workKnownLaneIds) + (copies[0].machineKey == focusedMachineKey ? [openLaneIds] : [])
+    copies.map(workKnownLaneIds) + (copies[0].machineKey == workspaceMachineKey ? [openLaneIds] : [])
   })
-  var seenLaneIds = Set(lanes.map(\.id))
+  var seenLaneIds = Set<String>()
+  seenLaneIds.reserveCapacity(lanes.count + remoteLaneOwner.count)
+  for index in lanes.indices { seenLaneIds.insert(lanes[index].id) }
   var remoteChats: [String: SyncRemoteMachineChat] = [:]
+  remoteChats.reserveCapacity(totalRemoteChats)
+  var sharedChatIds = Set<String>()
   for repo in remote {
-    let laneById = Dictionary(repo.lanes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    var laneById: [String: RemoteRosterLane] = [:]
+    laneById.reserveCapacity(repo.lanes.count)
+    for lane in repo.lanes where laneById[lane.id] == nil { laneById[lane.id] = lane }
     var usedLaneIds: [String] = []
     var usedLaneIdSet = Set<String>()
-    for chat in repo.chats {
-      guard seenSessionIds.insert(chat.id).inserted else { continue }
+    for index in repo.chats.indices {
+      let chatId = repo.chats[index].id
+      guard seenSessionIds.insert(chatId).inserted else {
+        // The same chat id on this computer or another one is ambiguous for a
+        // parent reference such as `remote:<device>:<chat>`. Never let a foreign
+        // fallback match the surviving row to a different computer's Lead.
+        sharedChatIds.insert(chatId)
+        continue
+      }
+      let chat = repo.chats[index]
       mergedSessions.append(workRemoteChatRow(chat, in: repo, laneById: laneById, copyLaneIds: copyLaneIds))
       if usedLaneIdSet.insert(chat.laneId).inserted { usedLaneIds.append(chat.laneId) }
-      remoteChats[chat.id] = SyncRemoteMachineChat(
+      remoteChats[chatId] = SyncRemoteMachineChat(
         machineKey: repo.machineKey,
         projectId: repo.projectId,
         rootPath: repo.rootPath ?? ""
@@ -521,12 +645,14 @@ func workMergeRemoteMachineRows(
       guard seenLaneIds.insert(namespaced).inserted else { continue }
       var summary = (laneById[laneId] ?? RemoteRosterLane(id: laneId, name: "Lane", color: nil, icon: nil, laneType: nil, branchRef: nil)).asLaneSummary()
       summary.id = namespaced
-      // Never the focused project's primary lane.
+      // Never the open project's primary lane.
       if summary.laneType == "primary" { summary.laneType = "worktree" }
       mergedLanes.append(summary)
     }
   }
-  return WorkRemoteMachineMerge(sessions: mergedSessions, lanes: mergedLanes, remoteChats: remoteChats)
+  return WorkRemoteMachineMerge(
+    sessions: mergedSessions, lanes: mergedLanes, remoteChats: remoteChats, sharedChatIds: sharedChatIds
+  )
 }
 
 // MARK: - Computers that are away
@@ -562,16 +688,18 @@ struct WorkAwayMachine: Equatable {
     case .connected, .holding: return nil
     case .redialing: return "Reconnecting to \(name)…"
     case .updating: return updatingLine ?? "Updating \(name)…"
-    case .off: return "\(name) is offline"
+    case .cached, .off: return "\(name) is offline"
     }
   }
 
   var note: WorkComputerNote {
-    state == .updating ? .updating : .reconnecting(updatedAt: lastUpdateAt)
+    if state == .cached { return .offline }
+    return state == .updating ? .updating : .reconnecting(updatedAt: lastUpdateAt)
   }
 
   /// The desktop's hover text.
   var hint: String {
+    if state == .cached { return "\(name) is offline. Showing saved chats." }
     guard state == .updating else {
       return "Reconnecting to \(name). These are the chats it last sent. Actions work again when it is back."
     }
@@ -584,6 +712,7 @@ struct WorkAwayMachine: Equatable {
 enum WorkComputerNote: Equatable {
   /// Once per computer, on the first place that shows it.
   case reconnecting(updatedAt: Date?)
+  case offline
   case updating
   /// The server's reason and time (ms), when it knows them.
   case computerDeleted(reason: String?, at: Double?)
@@ -595,6 +724,7 @@ enum WorkComputerNote: Equatable {
     case .reconnecting(let updatedAt):
       guard let updatedAt else { return "Reconnecting… · not updated yet" }
       return "Reconnecting… · updated \(cloudAgo(updatedAt.timeIntervalSince1970 * 1000, now: now))"
+    case .offline: return "Offline"
     case .updating: return "Updating"
     case .computerDeleted: return "Computer deleted"
     case .deletingSoon: return "Deleting soon"
@@ -604,7 +734,7 @@ enum WorkComputerNote: Equatable {
   /// About the link, and not about the lane's computer itself.
   var isAboutLink: Bool {
     switch self {
-    case .reconnecting, .updating: return true
+    case .offline, .reconnecting, .updating: return true
     case .computerDeleted, .deletingSoon: return false
     }
   }
@@ -612,7 +742,7 @@ enum WorkComputerNote: Equatable {
   /// With the reason, which the desktop shows on hover.
   func spoken(now: Date) -> String {
     switch self {
-    case .reconnecting, .updating:
+    case .offline, .reconnecting, .updating:
       return text(now: now)
     case .computerDeleted(let reason, let at):
       let why = cloudComputerFateSentence(cloudComputerFate(serverReason: reason), deletedAt: at)
@@ -679,8 +809,8 @@ func workCloudRowFacts(repos: [WorkRemoteMachineRepo], sync: SyncService, fleet:
     }
   }
 
-  if let focused = sync.focusedMachineKey, sync.isCloudFleetKey(focused) {
-    read(focused, isLive: sync.presentedLink.showsLive, as: workPrimaryMachineFilterId)
+  if let projectLink = sync.workspaceMachineKey, sync.isCloudFleetKey(projectLink) {
+    read(projectLink, isLive: sync.presentedLink.showsLive, as: workOpenCheckoutFilterId)
   }
   var savedRepos: [WorkRemoteMachineRepo] = []
   for repo in repos where sync.isCloudFleetKey(repo.machineKey) {
@@ -720,9 +850,9 @@ func workCloudRowFacts(repos: [WorkRemoteMachineRepo], sync: SyncService, fleet:
 
 // MARK: - Machine filter
 
-/// The Machine filter's id for the focused machine. Other machines use their
+/// The Machine filter's id for the workspace owner. Other machines use their
 /// fleet `machineKey`.
-let workPrimaryMachineFilterId = "primary"
+let workOpenCheckoutFilterId = "open-checkout"
 
 /// One choice in the Work filter panel's Machine row.
 struct WorkMachineFilterOption: Identifiable, Equatable {
@@ -734,37 +864,33 @@ struct WorkMachineFilterOption: Identifiable, Equatable {
   var machineKeys: Set<String> = []
 }
 
-/// The focused machine first, then every other machine with a checkout of the
-/// focused repository: live ones before the ones that are not connected. One
-/// choice per machine, however many checkouts it has: `primaryMachineKey`'s
-/// other checkouts belong to the focused machine's own choice.
+/// One choice per owner, stable as the person moves between checkouts.
 func workMachineFilterOptions(
-  primaryName: String,
-  primaryIsLive: Bool,
+  workspaceOwnerName: String,
+  workspaceIsLive: Bool,
   remote: [WorkRemoteMachineRepo],
   isLive: (String) -> Bool,
   /// Whether a machine is an ADE Cloud computer (`SyncService.isCloudFleetKey`).
   isCloud: (String) -> Bool = { _ in false },
-  /// True when the focused machine itself is a DAEX Cloud computer: fold it
+  /// True when the workspace owner itself is a DAEX Cloud computer: fold it
   /// into the single "DAEX Cloud" choice so DAEX Cloud never shows twice.
-  primaryIsCloud: Bool = false,
-  primaryMachineKey: String? = nil,
+  workspaceIsCloud: Bool = false,
+  workspaceMachineKey: String? = nil,
   /// False in account-only project scope (no own computer's copy).
-  includePrimary: Bool = true
+  includeWorkspaceOwner: Bool = true
 ) -> [WorkMachineFilterOption] {
-  var seen: Set<String> = [workPrimaryMachineFilterId]
+  var seen: Set<String> = [workOpenCheckoutFilterId]
   var others: [WorkMachineFilterOption] = []
   // ADE Cloud is one machine to the person: every cloud lane's computer is the
   // one "ADE Cloud" choice (the Lane filter tells its lanes apart). It is never
   // listed as offline: a sleeping computer wakes on a send.
   var cloudKeys: Set<String> = []
-  if includePrimary && primaryIsCloud {
-    cloudKeys.insert(workPrimaryMachineFilterId)
+  if includeWorkspaceOwner && workspaceIsCloud {
+    cloudKeys.insert(workOpenCheckoutFilterId)
   }
-  var primaryKeys: Set<String> = []
+  let workspaceRowKeys: Set<String> = [workOpenCheckoutFilterId]
   for repo in remote where seen.insert(repo.machineKey).inserted {
-    if includePrimary, !primaryIsCloud, repo.machineKey == primaryMachineKey {
-      primaryKeys.insert(repo.machineKey)
+    if includeWorkspaceOwner, !workspaceIsCloud, repo.machineKey == workspaceMachineKey {
       continue
     }
     if isCloud(repo.machineKey) {
@@ -776,26 +902,27 @@ func workMachineFilterOptions(
   if !cloudKeys.isEmpty {
     others.append(WorkMachineFilterOption(id: ADECloudMachine.id, name: ADECloudMachine.name, isLive: true, machineKeys: cloudKeys))
   }
+  if includeWorkspaceOwner && !workspaceIsCloud {
+    others.append(WorkMachineFilterOption(
+      id: workspaceMachineKey ?? workOpenCheckoutFilterId,
+      name: workspaceOwnerName,
+      isLive: workspaceIsLive,
+      machineKeys: workspaceRowKeys
+    ))
+  }
   others.sort { lhs, rhs in
     if lhs.isLive != rhs.isLive { return lhs.isLive }
-    return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
-  }
-  if includePrimary && !primaryIsCloud {
-    return [WorkMachineFilterOption(
-      id: workPrimaryMachineFilterId,
-      name: primaryName,
-      isLive: primaryIsLive,
-      machineKeys: primaryKeys
-    )] + others
+    let order = lhs.name.localizedCaseInsensitiveCompare(rhs.name)
+    return order == .orderedSame ? lhs.id < rhs.id : order == .orderedAscending
   }
   return others
 }
 
 /// The Machine filter id of the machine that owns a row in the merged list.
 /// Another machine's rows carry a namespaced lane id; every other row is the
-/// focused machine's.
+/// workspace owner's.
 func workMachineFilterId(laneId: String) -> String {
-  workParseRemoteLaneId(laneId)?.machineKey ?? workPrimaryMachineFilterId
+  workParseRemoteLaneId(laneId)?.machineKey ?? workOpenCheckoutFilterId
 }
 
 /// Maps saved individual DAEX Cloud computer keys (from before cloud computers
@@ -828,7 +955,11 @@ func workExpandMachineFilter(_ ids: Set<String>, options: [WorkMachineFilterOpti
 /// Newline-separated, because a fleet machine key is not guaranteed free of
 /// commas.
 func workParseMachineFilter(_ raw: String) -> Set<String> {
-  Set(raw.split(separator: "\n").map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
+  Set(raw.split(separator: "\n").compactMap {
+    let key = String($0).trimmingCharacters(in: .whitespacesAndNewlines)
+    // Migrate filters saved by versions that stored a relative machine id.
+    return key.isEmpty ? nil : (key == "primary" ? workOpenCheckoutFilterId : key)
+  })
 }
 
 func workSerializeMachineFilter(_ ids: Set<String>) -> String {
@@ -837,19 +968,25 @@ func workSerializeMachineFilter(_ ids: Set<String>) -> String {
 
 /// Whether a merged row is another machine's CLI or shell session. Its
 /// terminal streams over that machine's light link when the link can stream
-/// terminals. Otherwise the row opens after its machine becomes the focused one.
+/// terminals. Otherwise the row opens after its machine becomes the workspace owner.
 func workIsRemoteMachineTerminalRow(_ session: TerminalSessionSummary) -> Bool {
   isWorkRemoteLaneId(session.laneId) && !isChatSession(session)
 }
 
 /// A CLI or shell session of another machine that streams over that machine's
-/// light link. The phone's focused machine and project stay as they are.
+/// light link. The phone's workspace owner and project stay as they are.
 struct WorkRemoteTerminalContext: Hashable {
   let machineKey: String
   /// The session's project, as that machine names it.
   let projectId: String
   let rootPath: String
   let session: TerminalSessionSummary
+
+  var commandContext: WorkChatCrossProjectContext {
+    WorkChatCrossProjectContext(
+      projectId: projectId, projectRootPath: rootPath, displayName: "", machineKey: machineKey
+    )
+  }
 
   func hash(into hasher: inout Hasher) {
     hasher.combine(machineKey)
@@ -859,7 +996,7 @@ struct WorkRemoteTerminalContext: Hashable {
 }
 
 /// The light-link context of another machine's CLI or shell session. Nil when
-/// the terminal needs that machine focused: its link is down, its ADE is
+/// the terminal needs that machine workspace: its link is down, its ADE is
 /// older, or its roster does not list the session in an open project.
 @MainActor
 func workRemoteTerminalContext(
@@ -890,4 +1027,20 @@ func workRemoteMachineRosterChat(sessionId: String, in repos: [WorkRemoteMachine
     if let chat = repo.chats.first(where: { $0.id == sessionId }) { return chat }
   }
   return nil
+}
+
+extension SyncService {
+  /// The lane as Manage lane needs it, from its own computer. Nil: the lane is gone.
+  func manageLaneSnapshots(of laneId: String) async throws -> (snapshots: [LaneListSnapshot], target: LaneListSnapshot)? {
+    if let repo = try laneRepo(laneId: laneId) {
+      let raw = try await fetchRemoteLaneSnapshots(repo: repo, timeoutNanoseconds: 8_000_000_000)
+      let copyIds = copyLaneIds(of: checkoutsOfActiveProject(on: repo.machineKey)) { copy in
+        copy.id == repo.id ? raw.compactMap { workParseRemoteLaneId($0.lane.id)?.laneId } : []
+      }
+      return workResolveManageLaneSnapshots(raw, targetLaneId: laneId, repo: repo, copyIds: copyIds)
+    } else {
+      let snapshots = try await fetchLaneListSnapshots(includeArchived: true)
+      return workResolveManageLaneSnapshots(snapshots, targetLaneId: laneId, repo: nil, copyIds: nil)
+    }
+  }
 }

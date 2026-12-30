@@ -96,6 +96,25 @@ export function routeConfigHome(adeHome: string, routeHomeId: string): string {
   return ownedConfigHome(adeHome, "route", routeHomeId);
 }
 
+// Claude and Codex can leave importable transcripts in the same private
+// home from Chat or CLI. Without a launch record, an importer must still
+// distinguish these from legacy homes that allow a native sign-in.
+export const CLI_CONNECTION_MARKER = ".daex-cli-connection";
+
+/** Only mark the home. Its contents cannot authorize a billing source. */
+export function markCliConnectionHome(home: string): void {
+  const marker = path.join(home, CLI_CONNECTION_MARKER);
+  try {
+    fs.writeFileSync(marker, "", { flag: "wx", mode: 0o600 });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    const existing = fs.lstatSync(marker);
+    if (!existing.isFile() || existing.size !== 0) {
+      throw new Error("The API connection marker in this session’s private home is invalid.");
+    }
+  }
+}
+
 /** Ad-hoc route homes nobody launched in this long are removed. */
 export const ROUTE_CONFIG_HOME_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 

@@ -359,12 +359,23 @@ with `open: true` (the picker's provider page, the provider's Settings page).
 That provider's missing tool starts at once, under every `ADE_TOOLS_PREFETCH`
 policy, when the machine shows a sign of using it (its sign-in landed there,
 its key, its CLI on the PATH). So on a DAEX Cloud computer only the provider the
-person opened downloads, and the page says "Getting <Agent> on <machine>…" and
+person opened downloads, and the page says "Initializing <Agent> on <machine>…" and
 re-reads its models when the download lands. Without a sign nothing downloads
 and the page offers Download; an ask never restarts a failed download (the page
 shows the failure and its Retry), and finding no sign is not checked again for
 30 s. A sign-in that lands alone on a `used` computer still waits for the ask
 or the first use.
+
+A model the person chooses is the last moment. A pick in a composer or an
+`@model:` mention sends `ai.pinnedToolStatus` with `picked: true` to the machine
+the chat runs on (desktop and web `useAgentToolPrefetch`, iPhone
+`workPinnedToolStatus`), and a chat moved to another model asks in its own
+brain (`applySessionUpdate`). The choice is the sign, so no other sign is
+needed. The machine starts the tool in the background (`prefetchPinnedTool`), or
+joins the download that runs. Only a controller can ask; a viewer's read stays a
+read. The client does not ask a computer that rests, is offline or does not
+exist yet (`cloudBootLaunch.ts` starts the tools of a new DAEX Cloud lane). A
+failed ask is silent: Send tries again, without the two-minute backoff.
 
 ### Downloading on demand
 
@@ -376,7 +387,8 @@ or the first use.
   minutes ago). `retryPinnedToolDownload` is the user's Retry and ignores the
   backoff. One download per tool per process; the lock serializes processes.
   Both resolve and never reject.
-- Who waits: chat runtime starts (the chat shows "Getting <Agent> ready"), one-
+- Who waits: chat runtime starts (the chat shows "Initializing <Agent>…" with the percentage when the size is
+  known), one-
   shots, automation planning, OpenCode sessions and terminals, provider
   terminals (`pty/pinnedProviderCli.ts` prints that it is downloading and types
   the launch when it lands), `daex harness env`.
@@ -390,6 +402,9 @@ or the first use.
   downloads. Otherwise a DAEX Cloud computer with every sign-in copied would
   fetch every agent on every wake.
 - Saving an API key (other than Cursor's) starts OpenCode's download.
+- `daex providers status` shows "initializing 42%" while a first download runs.
+  `ai.getStatus` carries it as `initializingProviders`, read live and not from
+  the status cache.
 - A landed download bumps `pinnedToolInstallGeneration()`, voiding cached
   status.
 - Every download runs in the process that owns the chat, lane or status, on

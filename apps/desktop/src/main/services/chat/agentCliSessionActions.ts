@@ -1,4 +1,11 @@
+import { AdeExpectedError } from "../../../shared/expectedError";
+import { resolveModelDescriptorForProvider, resolveProviderGroupForModel } from "../../../shared/modelRegistry";
 import { randomUUID } from "node:crypto";
+import { cliPromptWithFiles } from "../../../shared/cliPrompt";
+import { MAX_CHAT_ATTACHMENT_BYTES } from "../../../shared/chatAttachmentLimits";
+import { projectAttachmentsDir, safeAttachmentExtension, stagedAttachmentDestPath } from "../../../shared/chatAttachmentStagingFs";
+import { readFileWithinRootSecure, resolvePathWithinRoot, secureWriteFileWithinRoot } from "../shared/utils";
+import type { ResolvedAgentChatFileRef } from "./queuedSteer";
 import type { Logger } from "../logging/logger";
 import type { createPtyService } from "../pty/ptyService";
 import type { createSessionService } from "../sessions/sessionService";
@@ -7,6 +14,7 @@ import { DEFAULT_AGENT_CHAT_STOP_MODE, parseAgentChatStopMode, stopModeClearsQue
 import { isChatToolType } from "../../../shared/sessionSpawnNesting";
 import {
   isTrackedAgentCliToolType,
+  type AgentChatFileRef,
   type AgentChatInterruptArgs,
   type AgentChatInterruptResult,
   type AgentChatMessageSessionArgs,
@@ -70,17 +78,35 @@ const CLI_APPROVAL_KEYS: Partial<Record<TerminalResumeProvider, { accept: string
 
 const PENDING_INPUT_SOURCES: ReadonlySet<string> = new Set(["claude", "codex", "cursor", "droid", "opencode", "pi", "muse", "copilot"]);
 
+/** A lane sandbox can read its own files directly. Copy project uploads
+ * under that lane, keeping both sides of the operation inside checked roots.
+ * Reference-only files must never be read, including cloud placeholders. */
+export function cliAttachmentPath(lane: string, file: ResolvedAgentChatFileRef): string {
+  if (file.type === "image-url" || file.hydrate === false) return file._resolvedPath;
+  const source = resolvePathWithinRoot(file._rootPath, file._resolvedPath);
+  try {
+    return resolvePathWithinRoot(lane, source);
+  } catch {
+    const destination = stagedAttachmentDestPath(projectAttachmentsDir(lane), safeAttachmentExtension(source));
+    const bytes = readFileWithinRootSecure(file._rootPath, source, { maxBytes: MAX_CHAT_ATTACHMENT_BYTES });
+    return secureWriteFileWithinRoot(lane, destination, bytes, { mode: 0o600 });
+  }
+}
+
 export type AgentCliSessionActionDeps = {
   logger: Logger;
+  resolveAttachment: (row: TerminalSessionSummary, attachment: AgentChatFileRef) => string;
+  expandMentions: (args: AgentChatMessageSessionArgs | AgentChatSteerArgs) => Promise<{ text: string }>;
   sessionService: Pick<ReturnType<typeof createSessionService>, "get" | "updateMeta">;
   ptyService:
     | (Pick<PtyService, "canAcceptScheduledTurn" | "canTakeTypedMessage" | "sendToSession">
-      & Partial<Pick<PtyService, "hasLivePty" | "getRuntimeState" | "getCliPromptKind" | "interruptAgentCli" | "restartAgentCli" | "regenerateAgentCliTitle" | "writeBySessionId">>)
+      & Partial<Pick<PtyService, "hasLivePty" | "getSignInNeed" | "getRuntimeState" | "getCliPromptKind" | "interruptAgentCli" | "restartAgentCli" | "regenerateAgentCliTitle" | "writeBySessionId">>)
     | null;
   isTrackedAgentCliSession: (sessionId: string) => boolean;
+  hasBlockingCliCard: (sessionId: string) => boolean;
   agentCliOwnedByAnotherRuntime: (sessionId: string) => boolean;
   /** Types the text at the CLI's prompt, or answers "deferred" while it cannot take it (`agentCliWakes.ts`). */
-  deliverWakeToSession: (args: AgentChatMessageSessionArgs) => Promise<"delivered" | "deferred">;
+  deliverWakeToSession: (args: AgentChatMessageSessionArgs, options?: { beforeTyping?: () => void }) => Promise<"delivered" | "deferred">;
   /** A durable wait on the CLI itself that types the text once it is idle (`chatWaitRegistry`). Returns its id. */
   armQueuedSend: (args: { sessionId: string; text: string; metadata?: Record<string, unknown> | null }) => Promise<{ id: string }>;
   /** Whether durable sends are already queued for this CLI: a new one goes behind them. */
@@ -120,6 +146,14 @@ export function createAgentCliSessionActions(deps: AgentCliSessionActionDeps) {
   const providerName = (row: TerminalSessionSummary): string => {
     const provider = providerOf(row);
     return provider ? `${provider.charAt(0).toUpperCase()}${provider.slice(1)}` : "The CLI";
+  };
+
+  const usesCustomRoute = (row: TerminalSessionSummary): boolean => {
+    const launch = row.resumeMetadata?.launch;
+    return Boolean(
+      launch?.presetId?.trim() || launch?.credentialId?.trim() || launch?.routeHomeId?.trim()
+      || row.resumeMetadata?.presetId?.trim()
+    );
   };
 
   /**
@@ -163,22 +197,26 @@ export function createAgentCliSessionActions(deps: AgentCliSessionActionDeps) {
   const statusOf = (row: TerminalSessionSummary): AgentChatSessionStatus =>
     !isLive(row) ? "ended" : isBusy(row) ? "active" : "idle";
 
+  const waitingForSignIn = (row: TerminalSessionSummary): boolean =>
+    Boolean(row.signInNeeded || row.attentionSource === "sign_in" || deps.ptyService?.getSignInNeed?.(row.id));
+
   /** Waiting on its own prompt (a permission question): ADE saw the prompt, or the CLI said so. */
   const awaitingPrompt = (row: TerminalSessionSummary): boolean => {
-    if (!isLive(row)) return false;
-    const runtimeState = deps.ptyService?.getRuntimeState?.(row.id, row.status) ?? row.runtimeState;
-    if (runtimeState === "waiting-input") return true;
-    return Boolean(row.attentionRequestedAt)
-      && (row.attentionSource === "cli_prompt" || row.attentionSource === "provider_structured");
+    if (!isLive(row) || waitingForSignIn(row)) return false;
+    if (row.attentionSource === "cli_prompt" && row.attentionRequestedAt) return true;
+    // A DAEX card marks the session row only. The live PTY can independently
+    // report a prompt alongside the card. An enriched row alone cannot prove it.
+    const liveState = deps.ptyService?.getRuntimeState?.(row.id, row.status);
+    return liveState === "waiting-input" || (!liveState && !row.attentionSource && row.runtimeState === "waiting-input");
   };
 
-  const refuseAttachments = (args: { attachments?: unknown[]; contextAttachments?: unknown[] }): void => {
-    if ((args.attachments?.length ?? 0) > 0 || (args.contextAttachments?.length ?? 0) > 0) {
-      throw new Error(
-        "A CLI session takes text only: images and attachments cannot be typed into a terminal. "
-          + "Put the file's path in the message instead, or send it to a chat.",
-      );
-    }
+  // Files are staged on this machine by the chat upload API. Resolve project
+  // and lane paths under the same roots as chat, before queueing a durable send.
+  const promptText = async (row: TerminalSessionSummary, args: AgentChatMessageSessionArgs | AgentChatSteerArgs) => {
+    if (args.contextAttachments?.length) throw new Error("Use @ mentions for CLI context.");
+    const paths = (args.attachments ?? []).map((file) => deps.resolveAttachment(row, file));
+    const { text } = await deps.expandMentions(args);
+    return cliPromptWithFiles(text, paths);
   };
 
   const pendingPromptError = (sessionId: string): Error =>
@@ -222,31 +260,40 @@ export function createAgentCliSessionActions(deps: AgentCliSessionActionDeps) {
   const messageSession = async (
     row: TerminalSessionSummary,
     args: AgentChatMessageSessionArgs,
+    beforeTyping?: () => void,
   ): Promise<AgentChatMessageSessionResult> => {
     const sessionId = row.id;
-    refuseAttachments(args);
     assertRunsHere(sessionId, "message");
     const kind: AgentChatMessageSessionKind = args.kind ?? "auto";
     const statusBefore = statusOf(row);
-    const awaitingInputBefore = awaitingPrompt(row);
-    if (awaitingInputBefore && kind !== "queue" && kind !== "wake") throw pendingPromptError(sessionId);
+    const terminalPrompt = awaitingPrompt(row);
+    const awaitingInputBefore = terminalPrompt || deps.hasBlockingCliCard(sessionId);
+    if (awaitingInputBefore && kind !== "queue" && kind !== "wake") {
+      if (terminalPrompt) throw pendingPromptError(sessionId);
+      throw new AdeExpectedError("Respond to the pending card or use --queue to send after it closes.", "user");
+    }
+    const text = await promptText(row, args);
     const base = { sessionId, kind, statusBefore, awaitingInputBefore };
     const queue = async (): Promise<AgentChatMessageSessionResult> => {
-      const queued = await deps.armQueuedSend({ sessionId, text: args.text, metadata: args.metadata as Record<string, unknown> | null | undefined });
+      // A blocking automation must observe its own turn, never the one
+      // ahead of it or a queued send that could outlive the run.
+      if (beforeTyping) throw new AdeExpectedError("The CLI is busy or waiting for input. Retry when it is ready.", "user");
+      const queued = await deps.armQueuedSend({ sessionId, text, metadata: args.metadata as Record<string, unknown> | null | undefined });
       logger.info("agent_chat.cli_message_queued", { sessionId, waiterId: queued.id });
       return { ...base, routedAction: "steer", delivery: "queued", queued: true, steerId: queued.id };
     };
+    if (waitingForSignIn(sessionService.get(sessionId) ?? row)) return await queue();
     if (kind === "interrupt-replace" && isBusy(row)) {
       const stopped = await requirePty().interruptAgentCli?.(sessionId);
       if (!stopped) throw new Error(`This ${BRAND.NAME} runtime cannot interrupt a CLI session.`);
       if (!(await waitUntilReady(sessionId, CLI_INTERRUPT_SEND_READY_WAIT_MS))) return await queue();
-      const delivered = await deps.deliverWakeToSession({ sessionId, text: args.text, kind: "auto" });
+      const delivered = await deps.deliverWakeToSession({ sessionId, text, kind: "auto", metadata: args.metadata }, { beforeTyping });
       if (delivered === "deferred") return await queue();
       return { ...base, routedAction: "interrupt-replace", delivery: "sent" };
     }
     // Texts already queued for this CLI go first: a new send waits behind them.
     if (isTypingBusy(row) || awaitingInputBefore || await deps.hasQueuedSends(sessionId)) return await queue();
-    const delivered = await deps.deliverWakeToSession({ sessionId, text: args.text, kind: "auto" });
+    const delivered = await deps.deliverWakeToSession({ sessionId, text, kind: "auto", metadata: args.metadata }, { beforeTyping });
     if (delivered === "deferred") return await queue();
     return { ...base, routedAction: "sendMessage", delivery: "sent" };
   };
@@ -258,14 +305,22 @@ export function createAgentCliSessionActions(deps: AgentCliSessionActionDeps) {
    */
   const steer = async (row: TerminalSessionSummary, args: AgentChatSteerArgs): Promise<AgentChatSteerResult> => {
     const sessionId = row.id;
-    refuseAttachments(args);
     assertRunsHere(sessionId, "steer");
-    if (awaitingPrompt(row)) throw pendingPromptError(sessionId);
+    const checkPrompt = () => {
+      const current = sessionService.get(sessionId) ?? row;
+      if (waitingForSignIn(current)) throw new AdeExpectedError("Sign in to the CLI before steering.", "user");
+      if (awaitingPrompt(current)) throw pendingPromptError(sessionId);
+      if (deps.hasBlockingCliCard(sessionId)) throw new AdeExpectedError("Respond to the pending card before steering.", "user");
+    };
+    checkPrompt();
+    const text = await promptText(row, args);
+    checkPrompt();
     if (args.dispatchMode === "interrupt" && isBusy(row)) {
       await requirePty().interruptAgentCli?.(sessionId);
       await waitUntilReady(sessionId, CLI_INTERRUPT_SEND_READY_WAIT_MS);
+      checkPrompt();
     }
-    const sent = await requirePty().sendToSession({ sessionId, text: args.text });
+    const sent = await requirePty().sendToSession({ sessionId, text });
     notifyResumed(sent.sessionId, sent.resumed);
     return { steerId: randomUUID(), queued: false };
   };
@@ -375,6 +430,16 @@ export function createAgentCliSessionActions(deps: AgentCliSessionActionDeps) {
       );
     }
     const model = (typeof args.model === "string" && args.model.trim()) || (typeof args.modelId === "string" && args.modelId.trim()) || undefined;
+    if (model && !usesCustomRoute(row)) {
+      const provider = providerOf(row);
+      // Prefer a provider-local alias. Unknown native IDs can be newer than the catalog.
+      const descriptor = provider && (resolveModelDescriptorForProvider(model, provider) ?? resolveModelDescriptorForProvider(model));
+      // OpenCode takes provider/model directly, including other providers' catalog IDs.
+      const nativeRoute = provider === "opencode" && /^[^/\s]+\/\S+$/.test(model);
+      if (!provider || (!nativeRoute && descriptor && resolveProviderGroupForModel(descriptor) !== provider)) {
+        throw new AdeExpectedError(`${providerName(row)} requires a compatible model. Check available models with daex chat models.`, "user");
+      }
+    }
     const fastMode = args.fastMode ?? args.codexFastMode;
     const launch = {
       ...(model ? { model } : {}),
@@ -417,10 +482,7 @@ export function createAgentCliSessionActions(deps: AgentCliSessionActionDeps) {
       return { ok: false, reason: "failed", message: `${providerName(row)} CLI sessions do not run on a provider account ${BRAND.NAME} can switch.` };
     }
     const launch = row.resumeMetadata?.launch;
-    if (
-      launch?.presetId?.trim() || launch?.credentialId?.trim() || launch?.routeHomeId?.trim()
-      || row.resumeMetadata?.presetId?.trim()
-    ) {
+    if (usesCustomRoute(row)) {
       return { ok: false, reason: "failed", message: "This CLI session runs on a saved key or custom provider, not an account." };
     }
     if (isBusy(row)) return { ok: false, reason: "busy", message: "Wait for this turn to finish." };
@@ -524,6 +586,8 @@ export function createAgentCliSessionActions(deps: AgentCliSessionActionDeps) {
   const respondToInput = async (row: TerminalSessionSummary, args: AgentChatRespondToInputArgs): Promise<void> => {
     const sessionId = row.id;
     assertRunsHere(sessionId, "answer");
+    // A stale DAEX card must never answer an unrelated terminal permission prompt.
+    if (args.itemId && args.itemId !== CLI_PROMPT_ITEM_ID) throw new Error("This card was already answered or closed.");
     if (!awaitingPrompt(row)) {
       throw new Error(`The CLI in '${sessionId}' is not waiting on a prompt DAEX can see. Look at its terminal, or read it with \`daex terminal read ${sessionId}\`.`);
     }
@@ -544,7 +608,7 @@ export function createAgentCliSessionActions(deps: AgentCliSessionActionDeps) {
       throw new Error(`${providerName(row)} has no "allow for this session" answer DAEX can press. Use --approve or --deny.`);
     }
     const pty = requirePty();
-    if (!pty.writeBySessionId?.(sessionId, key)) {
+    if (!pty.writeBySessionId?.(sessionId, key, "host")) {
       throw new Error(`Terminal session '${sessionId}' is not running, so its prompt cannot be answered.`);
     }
     logger.info("agent_chat.cli_prompt_answered", { sessionId, provider, decision });
@@ -557,6 +621,7 @@ export function createAgentCliSessionActions(deps: AgentCliSessionActionDeps) {
 
   return {
     target,
+    promptText,
     messageSession,
     steer,
     interrupt,

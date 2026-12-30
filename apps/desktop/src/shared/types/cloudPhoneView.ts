@@ -1,30 +1,37 @@
 /**
- * The ADE Cloud iPhone's live view, as it crosses the three processes.
+ * The DAEX Cloud iPhone's page view, as it crosses the three processes.
  *
- * NoMac (the service that runs the cloud iOS Simulator) gives a control-view
- * link whose page paints the phone into one canvas. Main renders that page in
- * an offscreen window and streams the cropped canvas here as JPEG; the 3D
- * device view draws it and sends taps back in device points.
+ * A phone streamed over WebRTC never comes here: the tools pane plays it
+ * itself (`cloudPhoneRevylStream.ts`). A phone that only has a page (NoMac's
+ * control page) is shown by the main process, one of two ways:
  *
- * No pin anywhere: the view is a window on this desktop, tied to the renderer
- * that opened it, not to a lane on another machine.
+ * - `native`: the page itself, a view placed over the pane's flat screen. The
+ *   person touches it directly.
+ * - `texture`: the page painted offscreen on the GPU. Each painted frame is
+ *   handed to the pane as a `VideoFrame` on the same GPU texture (never copied
+ *   to memory, never encoded), for the 3D body's screen. Touches come back in
+ *   the phone's points.
+ *
+ * No pin anywhere: the view belongs to this desktop and to the renderer that
+ * opened it, not to a lane on another machine.
  */
 
 /** Which device the control page is showing, for input mapping and window size. */
 export type CloudPhoneViewDeviceFamily = "iphone" | "ipad";
 
+export type CloudPhoneViewSurface = "native" | "texture";
+
 export type CloudPhoneViewOpenArgs = {
-  /** The control-view link (NoMac's page or ADE's viewer page). It carries a viewer token, so never log it. */
+  /** The control-view link (NoMac's page or DAEX's viewer page). It carries a viewer token, so never log it. */
   url: string;
+  surface: CloudPhoneViewSurface;
   deviceFamily: CloudPhoneViewDeviceFamily;
   /** The phone's screen in points (`CLOUD_PHONE_MODELS[device].points`): what input coordinates are in. Left out: the family's default. */
   pointSize?: { width: number; height: number };
 };
 
-export type CloudPhoneViewOpenResult = {
-  /** The offscreen view's id, for every later call about it. */
-  viewId: string;
-};
+/** `viewId` null: this computer has no GPU frames to give, so only `native` can show the phone. */
+export type CloudPhoneViewOpenResult = { viewId: string | null };
 
 export type CloudPhoneViewCloseArgs = { viewId: string };
 
@@ -60,17 +67,33 @@ export type CloudPhoneViewSetHiddenArgs = {
   hidden: boolean;
 };
 
-/** One painted phone frame, cropped to the page's canvas. */
-export type CloudPhoneViewFrame = {
-  viewId: string;
-  /** JPEG bytes of the cropped canvas. */
-  jpeg: Uint8Array;
-  /** The crop's size in PIXELS, which is also the canvas's own size. */
+/** Where a `native` view goes, in the window's own pixels (the page zoom already applied). */
+export type CloudPhoneViewBounds = {
+  x: number;
+  y: number;
   width: number;
   height: number;
+  /** False: something must paint over the screen, or it is off screen. */
+  visible: boolean;
 };
 
-export type CloudPhoneViewState = "loading" | "live" | "ended" | "error";
+export type CloudPhoneViewSetBoundsArgs = { viewId: string; bounds: CloudPhoneViewBounds };
+
+/** The part of a frame that is the phone's screen, as 0..1 fractions from the top left. */
+export type CloudPhoneFrameCrop = { x: number; y: number; width: number; height: number };
+
+/**
+ * One painted frame of a `texture` view. The receiver owns `frame` and must
+ * close it: the GPU has only a few textures to paint into.
+ */
+export type CloudPhoneViewFrame = {
+  viewId: string;
+  frame: VideoFrame;
+  crop: CloudPhoneFrameCrop;
+};
+
+/** `no_gpu_frames`: a `texture` view lost its GPU frames for good; only `native` can show the phone. */
+export type CloudPhoneViewState = "loading" | "live" | "ended" | "error" | "no_gpu_frames";
 
 export type CloudPhoneViewStateEvent = {
   viewId: string;
@@ -83,13 +106,22 @@ export type CloudPhoneViewStateEvent = {
 export type CloudPhoneViewPreloadApi = {
   open: (args: CloudPhoneViewOpenArgs) => Promise<CloudPhoneViewOpenResult>;
   close: (args: CloudPhoneViewCloseArgs) => Promise<void>;
-  input: (args: CloudPhoneViewInputArgs) => Promise<void>;
-  scroll: (args: CloudPhoneViewScrollArgs) => Promise<void>;
-  key: (args: CloudPhoneViewKeyArgs) => Promise<void>;
+  /** High-frequency input is fire-and-forget: no round trip, no await. */
+  input: (args: CloudPhoneViewInputArgs) => void;
+  scroll: (args: CloudPhoneViewScrollArgs) => void;
+  key: (args: CloudPhoneViewKeyArgs) => void;
   home: (args: CloudPhoneViewHomeArgs) => Promise<void>;
   setHidden: (args: CloudPhoneViewSetHiddenArgs) => Promise<void>;
-  /** Each new frame this desktop paints, in any view. Returns its unsubscribe. */
+  setBounds: (args: CloudPhoneViewSetBoundsArgs) => Promise<void>;
+  /**
+   * One still of a `native` view as a PNG data URL, for the moment a menu
+   * covers the screen or the pane turns to 3D. Null when the page has none.
+   */
+  still: (args: { viewId: string }) => Promise<string | null>;
+  /** Each frame of every `texture` view of this window. Returns its unsubscribe. */
   onFrame: (listener: (frame: CloudPhoneViewFrame) => void) => () => void;
   /** Each view's lifecycle; returns the unsubscribe. */
   onState: (listener: (event: CloudPhoneViewStateEvent) => void) => () => void;
+  /** The person touched or typed in a `native` view (at most once a second). */
+  onActivity: (listener: (event: { viewId: string }) => void) => () => void;
 };

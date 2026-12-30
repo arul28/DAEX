@@ -1,3 +1,4 @@
+import { QUESTION_SKIPPED_FOR_REPLY_ANSWER as skipped } from "../../../../../shared/pendingInputAnswers";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -33,6 +34,36 @@ describe("Grok's ask_user_question on the shared answer card", () => {
       outcome: "accepted",
       answers: { "Which color: red or blue?": "Blue", "Which sizes?": ["S", "L", "XL please"] },
     });
+  });
+
+  it("shows the same top-level anyOf choices that accept a folded Other reply", () => {
+    const schema = {
+      required: ["q1"], properties: {
+        q1: { type: "string", anyOf: [{ const: "Red", title: "Warm" }, { const: "Blue", title: "Cool" }] },
+        q1_other: { type: "string" },
+      },
+    };
+    const options = { foldOtherFields: true };
+    expect(mcpElicitationQuestions(schema, options)).toMatchObject([{
+      id: "q1", allowsFreeform: true, options: [{ value: "Red", label: "Warm" }, { value: "Blue", label: "Cool" }],
+    }]);
+    const content = mcpElicitationContent(schema, { q1: ["Blue", "teal"] }, null, options);
+    expect(elicitationToGrokAnswer({ questions: request.questions.slice(0, 1) }, { action: "accept", content }))
+      .toEqual({ outcome: "accepted", answers: { "Which color: red or blue?": "Blue, teal" } });
+  });
+
+  it("requires a pick or an explicit Other answer and keeps single-question multi-select arrays", () => {
+    const one = { ...request, questions: request.questions.slice(1) };
+    const schema = grokQuestionsToElicitation(one)!.requestedSchema;
+    const respond = (answers: Record<string, string> | undefined, note: string | null = null) =>
+      mcpElicitationContent(schema, answers, note, { foldOtherFields: true });
+    expect(() => respond({ q1: skipped, q1_other: skipped })).toThrow();
+    expect(respond(undefined, "S")).toEqual({ q1: ["S"] });
+    expect(respond({ q1: "S" }, "custom")).toEqual({ q1: ["S"], q1_other: "custom" });
+    for (const content of [respond({ q1_other: "custom" }), respond({ q1: "custom" })]) {
+      expect(elicitationToGrokAnswer(one, { action: "accept", content }))
+        .toEqual({ outcome: "accepted", answers: { "Which sizes?": ["custom"] } });
+    }
   });
 
   it("tells Grok the person skipped, for a decline or a cancel", () => {

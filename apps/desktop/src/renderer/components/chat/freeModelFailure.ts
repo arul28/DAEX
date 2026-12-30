@@ -31,8 +31,8 @@ export function isFreeModelErrorDetail(detail: string | null | undefined): boole
  * friendly inline recovery card ("Try another free model" + quick provider
  * sign-in links) instead of a stark single-line error.
  *
- * Leaves every DAEX Free Models refusal but `"used_up"` (the server's sentence
- * and its own way out: `TurnFailureCard`) as well as disk-full / budget / auth
+ * Leaves the DAEX Free Models refusals with one way out of their own (the
+ * server's sentence: `TurnFailureCard`) as well as disk-full / budget / auth
  * errors on their dedicated flows.
  */
 export function isFreeModelFailureEvent(
@@ -40,11 +40,15 @@ export function isFreeModelFailureEvent(
   turnModelId?: string | null,
   freeModelsRefusal?: AdeFreeModelsRefusal | null,
 ): boolean {
-  if (freeModelsRefusal && freeModelsRefusal !== "used_up") return false;
+  const recoverableHere = freeModelsRefusal === "consent"
+    || freeModelsRefusal === "used_up"
+    || freeModelsRefusal === "metered_day_used"
+    || freeModelsRefusal === "plan_required";
+  if (freeModelsRefusal && !recoverableHere) return false;
   const errorInfo = typeof event.errorInfo === "object" ? event.errorInfo : undefined;
   if (errorInfo?.code === "disk_full") return false;
   if (isFreeModelErrorDetail(event.detail)) return true;
-  if (freeModelsRefusal === "used_up") return true;
+  if (recoverableHere) return true;
   const errorCategory = errorInfo?.category;
   if (errorCategory === "budget" || errorCategory === "auth") return false;
   return isFreeModelId(turnModelId);

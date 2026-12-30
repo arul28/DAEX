@@ -12,12 +12,18 @@ struct DuoChatRailModel {
   var menu: WorkChatHeaderMenuModel
   /// The session the chat actions act on.
   var session: TerminalSessionSummary?
-  /// A chat (not a CLI session): Chat Info and the chat's actions exist.
+  /// Chat sessions use a provider logo, terminals use the live PTY dot.
   var isChat: Bool
   /// The chat's PR, for the header label when the chat has the room.
   var prBadge: WorkChatPrBadgeModel? = nil
   /// The chat's lane is shared: its share mark (nil while it is not).
   var laneShare: LaneShareHeaderState? = nil
+  var terminalHeader: TerminalHeaderState? = nil
+  var terminalMachineKey: String? = nil
+  var terminalMachineName: String? = nil
+  /// The session's real lane for shared lane-owned runners; nil for personal chats.
+  var chatLaneId: String? = nil
+  var personalChat = false
 }
 
 /// What the wide chat's buttons fire.
@@ -231,6 +237,21 @@ struct DuoChatRail: ViewModifier {
   /// beside Chat Info; Chat Info · Tools beside a tool or the PR.
   @ViewBuilder
   private var chatButtons: some View {
+    if let header = model.terminalHeader, let session = model.session {
+      CloudLaneHeaderStateButton(
+        fleetKey: model.terminalMachineKey,
+        inToolbar: true,
+        inTerminal: true,
+        trackedCli: terminalIsAgentCli(session),
+        chatId: session.id,
+        chatLaneId: model.personalChat ? nil : (model.chatLaneId ?? session.laneId),
+        personalChat: model.personalChat
+      )
+      MachineMemoryStressHeaderButton(fleetKey: model.terminalMachineKey, machineName: model.terminalMachineName, inToolbar: true)
+      if terminalIsAgentCli(session) {
+        TerminalMessageToggle(header: header, inToolbar: true)
+      }
+    }
     // The lane is shared: who has access, filled while a guest is here now.
     if !paneBesideChat, let laneShare = model.laneShare {
       LaneShareHeaderButton(state: laneShare, inToolbar: true)
@@ -238,9 +259,9 @@ struct DuoChatRail: ViewModifier {
     // Chat Info stays in its slot while it is the pane (tinted, a second tap
     // puts it away), so the group keeps one shape whatever the pane shows.
     chatInfoButton
-      .disabled(!model.isChat)
+      .disabled(model.session == nil)
     toolsMenu
-    if !paneBesideChat && model.isChat {
+    if !paneBesideChat && model.session != nil {
       actionsMenu
     }
   }
@@ -342,6 +363,13 @@ struct DuoChatRail: ViewModifier {
   /// ⋯: the chat's actions, exactly the Work list row's menu (Select aside).
   private var actionsMenu: some View {
     ADEMenu {
+      if !model.isChat {
+        if model.menu.hasPullRequest {
+          Button("Pull Request", systemImage: DuoToolTab.pr.symbolName) { actions.onOpenTool(.pr) }
+        } else if model.menu.canCreatePullRequest {
+          Button("Create Pull Request", systemImage: "plus", action: actions.onCreatePullRequest)
+        }
+      }
       WorkChatRailActionsItems(model: model.menu, session: model.session, actions: actions)
         .equatable()
     } label: {
@@ -575,12 +603,16 @@ struct DuoChatTitleBlock: View {
 
   var body: some View {
     HStack(spacing: 10) {
-      WorkProviderBareLogo(
-        provider: model.provider,
-        fallbackSymbol: "bubble.left.and.text.bubble.right",
-        tint: providerTint(model.provider),
-        size: 22
-      )
+      if let header = model.terminalHeader {
+        TerminalStatusDot(header: header)
+      } else {
+        WorkProviderBareLogo(
+          provider: model.provider,
+          fallbackSymbol: "bubble.left.and.text.bubble.right",
+          tint: providerTint(model.provider),
+          size: 22
+        )
+      }
       VStack(alignment: .leading, spacing: 0) {
         Text(model.title)
           .font(.subheadline.weight(.semibold))

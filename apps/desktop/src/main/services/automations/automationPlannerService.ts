@@ -38,7 +38,12 @@ import { resolveAdeLayout } from "../../../shared/adeLayout";
 import { codexConfigApprovalPolicy } from "../../../shared/codexApprovalPolicy";
 import type { AgentChatCodexApprovalPolicy } from "../../../shared/types/chat";
 import { codexReasoningEffortFlags, resolveCodexCliModelForLaunch } from "../../../shared/cliLaunch";
-import { getModelById } from "../../../shared/modelRegistry";
+import { getModelById, resolveProviderGroupForModel } from "../../../shared/modelRegistry";
+import { usesClaudeCode, usesCodex } from "../../../shared/unattendedModel";
+import { harnessPreflightEnv } from "../chat/harnessPresetLaunch";
+import { unattendedSubscriptionTurnRefusal } from "../bots/unattendedClaude";
+import { automationChatAction, resolveAutomationModelRoute, resolveCloudAutomationModelRoute, type AutomationSourceLookup } from "./automationModelRoute";
+import type { CloudAccountSignIn } from "../../../../../account-directory/src/cloud/contract";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import {
   normalizeAutomationAgentLimits,
@@ -55,7 +60,6 @@ import type { createProjectConfigService } from "../config/projectConfigService"
 import type { createLaneService } from "../lanes/laneService";
 import { resolveCliSpawnInvocation } from "../shared/processExecution";
 import { userProcessEnv } from "../shared/hostRuntimeEnv";
-import { withClaudePassEnv } from "../claudePass/claudePassLaunch";
 import { getErrorMessage, quoteIfNeeded, resolvePathWithinRoot, terminateChildProcessTree } from "../shared/utils";
 import { normalizeWebhookTriggerConfig } from "../../../shared/automationWebhooks";
 import { customNotificationProblem } from "../../../shared/types/attention";
@@ -648,13 +652,12 @@ async function runClaudeHeadless(args: {
   const claudeExecutable = (await requirePinnedProviderExecutable("claude", () => resolveClaudeCodeExecutable())).path;
   const commandPreview = [quoteIfNeeded(claudeExecutable), ...cliArgs.map(quoteIfNeeded)].join(" ");
 
-  // No account named: on a cloud computer, the "New chats" Claude pass.
-  const env = withClaudePassEnv({
+  const env = {
     ...userProcessEnv(),
     ...providerSelfUpdateEnv("claude"),
     NO_COLOR: "1",
     TERM: "dumb"
-  });
+  };
   const invocation = resolveCliSpawnInvocation(claudeExecutable, cliArgs, env);
   const PLANNER_HEADLESS_TIMEOUT_MS = 10 * 60_000;
   const child = spawn(invocation.command, invocation.args, {
@@ -731,19 +734,25 @@ async function runClaudeHeadless(args: {
   return { jsonText: direct, commandPreview };
 }
 
-function normalizeDraft(args: {
+type CloudKeyStatus = Pick<CloudAccountSignIn, "id" | "saved" | "method" | "eligibleForExplicitUse" | "rejectedAt">;
+type ReadCloudKeys = () => Promise<{ unknown: boolean; signIns: CloudKeyStatus[] } | null>;
+
+async function normalizeDraft(args: {
   draft: AutomationRuleDraft;
+  cloudHome?: boolean;
+  readCloudKeys?: ReadCloudKeys;
   suites: TestSuiteDefinition[];
   projectRoot: string;
   laneService: ReturnType<typeof createLaneService>;
+  automationSource?: AutomationSourceLookup;
   /** Why this machine cannot run an `ade-action` step, or null. */
   adeActionStepProblem?: ((domain: string, action: string) => string | null) | null;
-}): {
+}): Promise<{
   normalized: AutomationRuleDraftNormalized | null;
   issues: AutomationDraftIssue[];
   ambiguities: AutomationDraftAmbiguity[];
   resolutions: AutomationDraftResolution[];
-} {
+}> {
   const issues: AutomationDraftIssue[] = [];
   const ambiguities: AutomationDraftAmbiguity[] = [];
   const resolutions: AutomationDraftResolution[] = [];
@@ -1148,6 +1157,78 @@ function normalizeDraft(args: {
     });
   }
 
+  // Reject before saving, including agent steps that inherit the rule's model.
+  // A bound session keeps its own login. The executing computer checks again
+  // at turn start because its credentials can differ or change after save.
+  const checkModel = async (config: AutomationRuleDraft["modelConfig"], path: string, laneId?: string | null, provider?: string, instanceId?: string, cliProvider?: string) => {
+    if (!config || (!config.modelId && !provider)) return;
+    try {
+      const route = resolveAutomationModelRoute(config, cliProvider);
+      const targetProvider = cliProvider || (route
+        ? resolveProviderGroupForModel(route.descriptor)
+        : usesClaudeCode(config.modelId)
+          ? "claude"
+          : usesCodex(config.modelId)
+            ? "codex"
+            : provider);
+      if (targetProvider !== "claude" && targetProvider !== "codex") return;
+      const targetLane = laneId || execution.targetLaneId;
+      // Trigger values are available only at dispatch.
+      const root = targetLane && /\{\{[\s\S]*?\}\}/.test(targetLane)
+        ? args.projectRoot
+        : resolveAutomationCwdBase(args.projectRoot, args.laneService, targetLane);
+      const message = await unattendedSubscriptionTurnRefusal(
+        targetProvider,
+        harnessPreflightEnv(targetProvider, route?.env, instanceId),
+        root,
+        { codexConfigToml: route?.codexConfigToml },
+      );
+      if (message) issues.push({ level: "error", path, code: "subscription_not_allowed", message });
+    } catch (error) {
+      issues.push({ level: "error", path, message: getErrorMessage(error) });
+    }
+  };
+  let cloudKeys: ReturnType<ReadCloudKeys> | undefined;
+  const checkCloudModel = async (config: AutomationRuleDraft["modelConfig"], path: string, destination: "home" | "lane", launchProvider?: string) => {
+    try {
+      const provider = resolveCloudAutomationModelRoute(config, destination, launchProvider)?.keyProvider;
+      // A missing key must not stop someone pausing a rule.
+      if (!provider || args.draft.enabled === false) return;
+      cloudKeys ??= args.readCloudKeys?.().catch(() => null);
+      const answer = await cloudKeys;
+      if (!answer || answer.unknown !== false || !Array.isArray(answer.signIns)) {
+        throw new AdeExpectedError("Couldn't confirm the API key on DAEX Cloud. Try again.", "network");
+      }
+      const matches = answer.signIns.filter(entry => entry?.id === provider);
+      const key = matches.length === 1 ? matches[0] : null;
+      if (key?.method !== "key" || key.saved !== true || key.rejectedAt || key.eligibleForExplicitUse !== true) {
+        const vendor = provider === "claude" ? "Anthropic" : provider === "codex" ? "OpenAI" : "Gemini";
+        throw new AdeExpectedError(`This automation needs an available ${vendor} API key on DAEX Cloud. Check the key in Providers or choose another model.`, "user");
+      }
+    } catch (error) {
+      issues.push({ level: "error", path, message: getErrorMessage(error) });
+    }
+  };
+  if (execution.kind === "agent-session") {
+    if (!execution.session?.chatSessionId) {
+      if (args.cloudHome || requestedCloud) await checkCloudModel(args.draft.modelConfig, "modelConfig.modelId", args.cloudHome ? "home" : "lane");
+      else await checkModel(args.draft.modelConfig, "modelConfig.modelId");
+    }
+  } else {
+    for (const [index, action] of normalizedActions.entries()) {
+      if (action.type === "agent-session") {
+        await checkModel(action.modelConfig ?? args.draft.modelConfig, `actions[${index}].modelConfig.modelId`, action.targetLaneId);
+      } else if (action.type === "ade-action" && action.adeAction) {
+        const { domain, action: name, args: payload } = action.adeAction;
+        const chat = automationChatAction(domain, name, payload, args.automationSource);
+        if (chat?.cloud) await checkCloudModel(chat.config, `actions[${index}].adeAction.args`, "lane", chat.provider);
+        else if (chat && !chat.fork) await checkModel(chat.config, `actions[${index}].adeAction.args`, chat.laneId, chat.provider, chat.instanceId, chat.cliProvider);
+      } else if (action.type === "handoff" && action.targetModelId && action.handoffMode !== "fork") {
+        await checkModel({ modelId: action.targetModelId }, `actions[${index}].targetModelId`, action.targetLaneId);
+      }
+    }
+  }
+
   const cloudProblem = automationCloudProblem(execution as AutomationRule["execution"]);
   if (cloudProblem) {
     issues.push({ level: "error", path: "execution.cloud", message: cloudProblem });
@@ -1324,10 +1405,12 @@ export function createAutomationPlannerService({
   projectRoot,
   projectConfigService,
   laneService,
+  readCloudKeys,
   automationService
 }: {
   logger: Logger;
   projectRoot: string;
+  readCloudKeys?: ReadCloudKeys;
   projectConfigService: ReturnType<typeof createProjectConfigService>;
   laneService: ReturnType<typeof createLaneService>;
   automationService: {
@@ -1335,9 +1418,15 @@ export function createAutomationPlannerService({
     syncFromConfig: () => void;
     assertWebhookGatewayReadyForRule?: (rule: Pick<AutomationRule, "name" | "triggers" | "trigger">) => void;
     noteRunOnChanged?: () => void;
+    automationSource?: AutomationSourceLookup;
     adeActionStepProblem?: (domain: string, action: string) => string | null;
   };
 }) {
+  const cloudHomeFor = (draft: AutomationRuleDraft) => {
+    const id = safeTrim(draft?.id);
+    if (draft?.home || !id) return isAdeCloudHome(draft?.home);
+    return isAdeCloudHome(projectConfigService.get().effective.automations?.find(rule => rule.id === id)?.home);
+  };
   const readSuites = (): TestSuiteDefinition[] => {
     try {
       return projectConfigService.get().effective.testSuites ?? [];
@@ -1507,7 +1596,11 @@ export function createAutomationPlannerService({
         ? { kind: "built-in", builtIn: { actions: [] } }
         : { kind: "agent-session", session: {} };
 
-      const normalizedRes = normalizeDraft({ draft, suites, projectRoot, laneService, adeActionStepProblem: automationService.adeActionStepProblem ?? null });
+      const normalizedRes = await normalizeDraft({
+        draft, suites, projectRoot, laneService, readCloudKeys,
+        automationSource: automationService.automationSource,
+        adeActionStepProblem: automationService.adeActionStepProblem ?? null,
+      });
       const confidence = clampNumber(1 - normalizedRes.ambiguities.length * 0.18 - normalizedRes.issues.filter((i) => i.level === "warning").length * 0.08, 0, 1);
 
       return {
@@ -1521,13 +1614,16 @@ export function createAutomationPlannerService({
       };
     },
 
-    validateDraft(req: AutomationValidateDraftRequest): AutomationValidateDraftResult {
+    async validateDraft(req: AutomationValidateDraftRequest): Promise<AutomationValidateDraftResult> {
       const suites = readSuites();
-      const { normalized, issues } = normalizeDraft({
+      const { normalized, issues } = await normalizeDraft({
         draft: req?.draft,
+        cloudHome: cloudHomeFor(req?.draft),
+        readCloudKeys,
         suites,
         projectRoot,
         laneService,
+        automationSource: automationService.automationSource,
         adeActionStepProblem: automationService.adeActionStepProblem ?? null,
       });
       const required = normalized ? requiredConfirmationsForDraft(normalized) : [];
@@ -1548,7 +1644,7 @@ export function createAutomationPlannerService({
       };
     },
 
-    saveDraft(req: AutomationSaveDraftRequest): AutomationSaveDraftResult {
+    async saveDraft(req: AutomationSaveDraftRequest, creatorBotId?: string): Promise<AutomationSaveDraftResult> {
       const draftHome = req?.draft?.home;
       const draftId = safeTrim(req?.draft?.id);
       const savedRule = draftId
@@ -1560,7 +1656,7 @@ export function createAutomationPlannerService({
       ) {
         throw new AdeExpectedError(AGENT_CLOUD_HOME_FORBIDDEN, "user");
       }
-      const validation = this.validateDraft({ draft: req?.draft, confirmations: req?.confirmations });
+      const validation = await this.validateDraft({ draft: req?.draft, confirmations: req?.confirmations });
       if (!validation.ok || !validation.normalized) {
         const first = validation.issues.find((i) => i.level === "error");
         // The draft and its confirmations are the caller's (a person's form or an
@@ -1599,6 +1695,7 @@ export function createAutomationPlannerService({
         }
       }
 
+      const botId = savedRule ? savedRule.botId : creatorBotId;
       const nextRule = {
         id,
         name: normalized.name,
@@ -1607,6 +1704,7 @@ export function createAutomationPlannerService({
         // Provenance travels with the rule. `origin: "user"` is the default and
         // is written explicitly so an edited rule never loses its authorship.
         origin: normalized.origin,
+        ...(botId ? { botId } : {}),
         ...(normalized.scope ? { scope: normalized.scope } : {}),
         ...(safeTrim(normalized.originRequest) ? { originRequest: safeTrim(normalized.originRequest) } : {}),
         ...(req.savedBy === "person" || req.savedBy === "agent" ? { savedBy: req.savedBy } : {}),
@@ -1653,9 +1751,12 @@ export function createAutomationPlannerService({
       };
     },
 
-    simulate(req: AutomationSimulateRequest): AutomationSimulateResult {
+    async simulate(req: AutomationSimulateRequest): Promise<AutomationSimulateResult> {
       const suites = readSuites();
-      const { normalized, issues } = normalizeDraft({ draft: req?.draft, suites, projectRoot, laneService });
+      const { normalized, issues } = await normalizeDraft({
+        draft: req?.draft, suites, projectRoot, laneService, automationSource: automationService.automationSource,
+        cloudHome: cloudHomeFor(req?.draft), readCloudKeys,
+      });
       if (!normalized) {
         return { normalized: null, actions: [], notes: [], issues };
       }
@@ -1712,7 +1813,7 @@ export function createAutomationPlannerService({
         actions.unshift({
           index: -1,
           type: "agent-session",
-          summary: "Send the prompt to an automation-only agent thread",
+          summary: "Send the prompt to an automation-only agent chat",
           warnings: [],
         });
       }
@@ -1731,7 +1832,7 @@ export function createAutomationPlannerService({
         notes.push("Run output stays in Automations history and does not appear in Work chat.");
       }
       if (execution.kind === "built-in") {
-        notes.push("Built-in tasks run directly without launching a chat thread.");
+        notes.push("Built-in tasks run directly without launching a chat.");
       }
       if (execution.laneMode === "require-on-trigger") {
         notes.push("Lane resolution: trigger caller must supply a lane.");

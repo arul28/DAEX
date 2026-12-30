@@ -261,6 +261,11 @@ enum AccountMachineInstallChannel: String, Codable, Equatable, Hashable, Sendabl
 /// The longest ADE home a row shows, as `MAX_ADE_HOME_DISPLAY_CHARS`.
 let accountMachineMaxAdeHomeChars = 120
 
+struct AccountMachineCloud: Codable, Equatable, Hashable {
+  let state: String?
+  let stateAt: Double?
+}
+
 /// One machine returned by `GET /account/machines`. Field names and types track
 /// the Worker's `MachineRecord` plus the computed `online` flag it appends to
 /// the list response. Timestamps are epoch-milliseconds (the Worker stores
@@ -297,6 +302,11 @@ struct AccountMachine: Codable, Equatable, Identifiable, Hashable {
   /// Epoch-milliseconds at which the server stamped `updateState`.
   let updateStateAt: Double?
   let inventory: AccountMachineInventorySummary?
+  /// Authoritative DAEX Cloud marker returned by `/account/machines` and `/cloud/bootstrap`.
+  let cloud: AccountMachineCloud?
+  /// The person keeps this computer separate: only a scope that names it
+  /// reaches it. Absent from an older directory.
+  let keptSeparate: Bool?
   let lastSeenAt: Double?
   let createdAt: Double?
   let online: Bool
@@ -333,6 +343,8 @@ struct AccountMachine: Codable, Equatable, Identifiable, Hashable {
       .flatMap(nonEmptyTrimmed)
     updateStateAt = (try? container.decodeIfPresent(Double.self, forKey: .updateStateAt)) ?? nil
     inventory = (try? container.decodeIfPresent(AccountMachineInventorySummary.self, forKey: .inventory)) ?? nil
+    cloud = (try? container.decodeIfPresent(AccountMachineCloud.self, forKey: .cloud)) ?? nil
+    keptSeparate = (try? container.decodeIfPresent(Bool.self, forKey: .keptSeparate)) ?? nil
     lastSeenAt = try container.decodeIfPresent(Double.self, forKey: .lastSeenAt)
     createdAt = try container.decodeIfPresent(Double.self, forKey: .createdAt)
     online = try container.decodeIfPresent(Bool.self, forKey: .online) ?? false
@@ -341,7 +353,7 @@ struct AccountMachine: Codable, Equatable, Identifiable, Hashable {
   private enum CodingKeys: String, CodingKey {
     case machineKey, deviceId, name, customName, channel, adeHome, platform, deviceType, pubkey, reachableEndpoints
     case power, sleepState, sleepStateAt, updateState, updateTargetVersion, updateStateAt
-    case inventory, lastSeenAt, createdAt, online
+    case inventory, cloud, keptSeparate, lastSeenAt, createdAt, online
   }
 
   /// Human display name — falls back to the platform or a generic label so a
@@ -1213,6 +1225,7 @@ struct AccountAttentionRelayClient {
     components?.queryItems = queryItems
     guard let url = components?.url else { throw RelayError.invalidSnapshot }
     let data = try await perform(
+      operation: .snapshot,
       url: url,
       method: "GET",
       token: token,
@@ -1277,6 +1290,7 @@ struct AccountAttentionRelayClient {
     }
     let body = try JSONSerialization.data(withJSONObject: payload)
     let data = try await perform(
+      operation: .acknowledge,
       url: endpoint(baseURL, "ack"),
       method: "POST",
       token: token,
@@ -1323,6 +1337,7 @@ struct AccountAttentionRelayClient {
     ]
     let body = try JSONSerialization.data(withJSONObject: payload)
     _ = try await perform(
+      operation: .presence,
       url: endpoint(baseURL, "presence"),
       method: "POST",
       token: token,
@@ -1347,6 +1362,7 @@ struct AccountAttentionRelayClient {
       .appendingPathComponent("devices")
       .appendingPathComponent(deviceId)
     _ = try await perform(
+      operation: .device_preferences,
       url: url,
       method: "PATCH",
       token: token,
@@ -1363,6 +1379,7 @@ struct AccountAttentionRelayClient {
     refreshToken: (() async -> String?)? = nil
   ) async throws -> AccountAttentionDeliveryPreferences {
     let data = try await perform(
+      operation: .fetch_preferences,
       url: endpoint(baseURL, "preferences"),
       method: "GET",
       token: token,
@@ -1385,6 +1402,7 @@ struct AccountAttentionRelayClient {
     refreshToken: (() async -> String?)? = nil
   ) async throws -> AccountAttentionDeliveryPreferences {
     let currentData = try await perform(
+      operation: .read_before_update,
       url: endpoint(baseURL, "preferences"),
       method: "GET",
       token: token,
@@ -1437,6 +1455,7 @@ struct AccountAttentionRelayClient {
     }
     let body = try JSONSerialization.data(withJSONObject: preferences)
     let savedData = try await perform(
+      operation: .save_preferences,
       url: endpoint(baseURL, "preferences"),
       method: "PUT",
       token: token,
@@ -1503,6 +1522,7 @@ struct AccountAttentionRelayClient {
       .appendingPathComponent("sessions")
       .appendingPathComponent(normalized)
     let data = try await perform(
+      operation: .session_mute,
       url: url,
       method: "PATCH",
       token: token,
@@ -1573,6 +1593,7 @@ struct AccountAttentionRelayClient {
     if let deviceKey, !deviceKey.isEmpty { payload["deviceKey"] = deviceKey }
     let body = try JSONSerialization.data(withJSONObject: payload)
     let data = try await perform(
+      operation: .register_device,
       url: endpoint(baseURL, "devices").appendingPathComponent(deviceId),
       method: "PUT",
       token: token,
@@ -1604,6 +1625,7 @@ struct AccountAttentionRelayClient {
     if let deviceKey, !deviceKey.isEmpty { payload["deviceKey"] = deviceKey }
     let body = try JSONSerialization.data(withJSONObject: payload)
     _ = try await perform(
+      operation: .unregister_device,
       url: endpoint(baseURL, "devices").appendingPathComponent(normalizedDeviceId),
       method: "DELETE",
       token: token,
@@ -1635,6 +1657,7 @@ struct AccountAttentionRelayClient {
       ? nil
       : try JSONSerialization.data(withJSONObject: ["token": normalized])
     _ = try await perform(
+      operation: .activity,
       url: url,
       method: normalized.isEmpty ? "DELETE" : "PUT",
       token: accessToken,
@@ -1661,7 +1684,13 @@ struct AccountAttentionRelayClient {
       .appendingPathComponent(leaf)
   }
 
+  private enum RelayOperation: String {
+    case snapshot, acknowledge, presence, device_preferences, fetch_preferences
+    case read_before_update, save_preferences, session_mute, register_device, unregister_device, activity
+  }
+
   private func perform(
+    operation: RelayOperation,
     url: URL,
     method: String,
     token: String,
@@ -1670,7 +1699,7 @@ struct AccountAttentionRelayClient {
     timeoutInterval: TimeInterval = 12,
     conditional: Bool = false
   ) async throws -> Data {
-    func request(using accessToken: String) async throws -> (
+    func request(using accessToken: String, retry: Bool) async throws -> (
       data: Data,
       response: HTTPURLResponse,
       conditionalLookup: AccountConditionalETagCache.ConditionalLookup?
@@ -1700,17 +1729,30 @@ struct AccountAttentionRelayClient {
       } catch let error as RelayError {
         throw error
       } catch {
-        CrashReporting.capture(error, context: ["area": "attention.relay"])
+        // URLSession threw before returning an HTTP response. Never infer a
+        // status from a parse failure or forward the failing URL in userInfo.
+        let nsError = error as NSError
+        let urlCode = nsError.domain == NSURLErrorDomain ? nsError.code : nil
+        CrashReporting.capture(error, context: [
+          "area": "attention.relay",
+          "operation": operation.rawValue,
+          "method": ["GET", "POST", "PATCH", "PUT", "DELETE"].contains(method) ? method : "other",
+          "phase": urlCode == URLError.cannotParseResponse.rawValue ? "response_parse" : "transport",
+          "status": "no_http_response",
+          "code": urlCode.map(String.init) ?? "other",
+          "retry": retry ? "after_401" : "initial",
+          "conditional": conditional ? (request.value(forHTTPHeaderField: "If-None-Match") == nil ? "miss" : "sent") : "off",
+        ], withText: false)
         throw RelayError.transport
       }
     }
 
-    var attempt = try await request(using: token)
+    var attempt = try await request(using: token, retry: false)
     if attempt.response.statusCode == 401,
        let refreshToken,
        let refreshed = await refreshToken()?.trimmingCharacters(in: .whitespacesAndNewlines),
        !refreshed.isEmpty {
-      attempt = try await request(using: refreshed)
+      attempt = try await request(using: refreshed, retry: true)
     }
     switch attempt.response.statusCode {
     case 304:

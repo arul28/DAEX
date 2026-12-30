@@ -19,6 +19,8 @@ import { providerFromTool } from "../../utils/terminalSessionSignals";
 import { lastMeaningfulTerminalLines } from "./cliChildSessions";
 import type { DeletedCliSnapshot, RecordDeletedCliInput } from "./deletedChats";
 import { BRAND } from "../../../shared/brand";
+import { isConnectionRoute } from "../../../shared/connectionRoute";
+import { trackedCliResumeSelection } from "./trackedCliSelection";
 
 /**
  * Delete, archive and Recently deleted for tracked agent CLI terminals
@@ -59,11 +61,11 @@ type SessionServiceLike = {
 };
 
 type PtyServiceLike = {
-  create: (args: PtyCreateArgs) => Promise<PtyCreateResult>;
+  create: (args: PtyCreateArgs, internal?: { beforeLaunch?: () => void; restoringCli?: boolean }) => Promise<PtyCreateResult>;
   enrichSessions: (rows: TerminalSessionSummary[]) => TerminalSessionSummary[];
   dispose?: (args: { ptyId: string; sessionId?: string }) => PtyDisposeResult;
   isSessionOwnedByLivePeerRuntime?: (session: { ownerPid?: number | null; ownerProcessStartedAt?: string | null }) => boolean;
-  resumeSession?: (args: PtyResumeSessionArgs) => Promise<PtyResumeSessionResult>;
+  resumeSession?: (args: PtyResumeSessionArgs, internal?: { requireResume?: boolean }) => Promise<PtyResumeSessionResult>;
   waitForResumeTargetBackfill?: (sessionId: string) => Promise<void>;
   ensureResumeTargets?: (sessionIds: string[]) => Promise<void>;
   hasLivePty?: (sessionId: string) => boolean;
@@ -98,6 +100,8 @@ export type CliHandoffContext = {
   entries: AgentChatTranscriptEntry[];
   truncated: boolean;
   source: "provider_transcript" | "terminal_output";
+  /** Local only. Verify the file used for a brief against the CLI's account. */
+  sourcePath?: string | null;
 };
 
 /** How long a delete waits for the CLI's conversation id to be read off its output. */
@@ -173,6 +177,42 @@ function text(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 
+/** A bulk lane delete and a single delete must reopen the same CLI. */
+export function deletedCliInput(
+  row: Pick<TerminalSessionSummary, "id" | "laneId" | "toolType" | "title" | "goal" | "resumeCommand" | "resumeMetadata"
+    | "transcriptPath" | "startedAt" | "lastActivityAt" | "endedAt" | "orchestrationParentSessionId">,
+  laneName: string | null,
+  cwd: string | null,
+): RecordDeletedCliInput | null {
+  const provider = row.resumeMetadata?.provider ?? providerFromTool(row.toolType);
+  // A local Devin CLI has no provider history to import, but can relaunch fresh.
+  if (provider !== "devin" && !isExternalSessionProvider(provider)) return null;
+  const launch = row.resumeMetadata?.launch;
+  return {
+    id: row.id,
+    laneId: row.laneId,
+    laneName,
+    title: text(row.goal) ?? agentCliRowTitle(row.title, row.toolType),
+    provider,
+    externalId: text(row.resumeMetadata?.targetId),
+    modelId: text(launch?.model),
+    instanceId: text(row.resumeMetadata?.instanceId) ?? text(launch?.instanceId),
+    cwd,
+    createdAt: row.startedAt ?? null,
+    lastActiveAt: row.lastActivityAt ?? row.endedAt ?? null,
+    snapshot: {
+      toolType: row.toolType ?? "shell",
+      title: text(row.title),
+      goal: text(row.goal),
+      resumeCommand: text(row.resumeCommand),
+      resumeMetadata: row.resumeMetadata ?? null,
+      transcriptPath: text(row.transcriptPath),
+    },
+    // A spawned worker belongs to its parent and is not listed separately.
+    hidden: Boolean(row.orchestrationParentSessionId ?? row.resumeMetadata?.orchestrationParentSessionId),
+  };
+}
+
 export function createCliSessionLifecycle(deps: CliSessionLifecycleDeps) {
   const { sessionService, logger } = deps;
 
@@ -206,31 +246,26 @@ export function createCliSessionLifecycle(deps: CliSessionLifecycleDeps) {
     deps.ptyService.dispose({ ptyId, sessionId: row.id });
   };
 
-  /**
-   * The conversation id a stopped CLI left behind. Some CLIs (Codex, Droid,
-   * OpenCode) only name it in their output, which ADE reads as the process
-   * ends; this waits a moment for that read instead of losing the resume.
-   */
-  const settleResumeTarget = async (sessionId: string): Promise<TerminalSessionSummary | null> => {
+  // Codex, Droid and OpenCode may first name their conversation on exit.
+  // A whole lane shares one deadline and one batch of provider lookups.
+  const settleCliResumeTargets = async (sessionIds: string[]): Promise<void> => {
     const pty = deps.ptyService;
-    if (pty?.waitForResumeTargetBackfill || pty?.ensureResumeTargets) {
-      await withTimeout((async () => {
-        await pty.waitForResumeTargetBackfill?.(sessionId);
-        const row = sessionService.get(sessionId);
-        if (row && !row.resumeMetadata?.targetId) await pty.ensureResumeTargets?.([sessionId]);
-      })(), RESUME_TARGET_WAIT_MS);
-    }
-    return sessionService.get(sessionId);
+    if (!sessionIds.length || !pty) return;
+    await withTimeout((async () => {
+      await Promise.allSettled(sessionIds.map((id) => pty.waitForResumeTargetBackfill?.(id)));
+      if (!pty.ensureResumeTargets) return;
+      const missing = sessionIds.filter((id) => {
+        const row = sessionService.get(id);
+        return row && !row.resumeMetadata?.targetId;
+      });
+      if (missing.length) await pty.ensureResumeTargets(missing);
+    })(), RESUME_TARGET_WAIT_MS);
   };
 
-  const snapshotOf = (row: TerminalSessionSummary): DeletedCliSnapshot => ({
-    toolType: row.toolType ?? "shell",
-    title: text(row.title),
-    goal: text(row.goal),
-    resumeCommand: text(row.resumeCommand),
-    resumeMetadata: row.resumeMetadata ?? null,
-    transcriptPath: text(row.transcriptPath),
-  });
+  const settleResumeTarget = async (sessionId: string): Promise<TerminalSessionSummary | null> => {
+    await settleCliResumeTargets([sessionId]);
+    return sessionService.get(sessionId);
+  };
 
   /**
    * Deletes a tracked agent CLI: stops it, notes it in Recently deleted (when
@@ -248,30 +283,9 @@ export function createCliSessionLifecycle(deps: CliSessionLifecycleDeps) {
     if (stillLive || peerOwned(settled)) {
       throw new Error("Running terminal sessions must be closed before they can be deleted.");
     }
-    const provider = settled.resumeMetadata?.provider ?? providerFromTool(settled.toolType ?? null);
-    let recoverable = false;
-    if (provider && isExternalSessionProvider(provider)) {
-      const lane = deps.getLane(settled.laneId);
-      const launch = settled.resumeMetadata?.launch ?? null;
-      const targetId = settled.resumeMetadata?.provider === provider ? text(settled.resumeMetadata?.targetId) : null;
-      recoverable = deps.rememberCli({
-        id: settled.id,
-        laneId: settled.laneId,
-        laneName: lane?.name ?? settled.laneName ?? null,
-        title: text(settled.goal) ?? agentCliRowTitle(settled.title, settled.toolType),
-        provider,
-        externalId: targetId,
-        modelId: text(launch?.model),
-        instanceId: text(settled.resumeMetadata?.instanceId) ?? text(launch?.instanceId),
-        cwd: lane?.worktreePath ?? null,
-        createdAt: settled.startedAt ?? null,
-        lastActiveAt: settled.lastActivityAt ?? settled.endedAt ?? null,
-        snapshot: snapshotOf(settled),
-        // Spawned by a chat as its worker: that chat owns it, so it is not listed.
-        hidden: !options.remember
-          || Boolean(settled.orchestrationParentSessionId ?? settled.resumeMetadata?.orchestrationParentSessionId),
-      });
-    }
+    const lane = deps.getLane(settled.laneId);
+    const input = deletedCliInput(settled, lane?.name ?? settled.laneName ?? null, lane?.worktreePath ?? null);
+    const recoverable = input ? deps.rememberCli({ ...input, hidden: !options.remember || input.hidden }) : false;
     sessionService.deleteSession(settled.id);
     return { recoverable };
   };
@@ -352,9 +366,12 @@ export function createCliSessionLifecycle(deps: CliSessionLifecycleDeps) {
     laneId: string;
     title: string;
     snapshot: DeletedCliSnapshot;
+    /** Only for a local Recently Deleted snapshot, never an incoming move. */
+    localReopen?: boolean;
     /** Typed as the new CLI's first prompt (a moved CLI's brief). */
     initialPrompt?: string | null;
     spawnLineage?: PtyCreateArgs["spawnLineage"];
+    beforeLaunch?: () => void;
   }): Promise<void> => {
     const provider = launchProviderOf(args.snapshot);
     if (!provider) throw new Error(`${BRAND.NAME} doesn't know which agent this CLI ran, so it can't start it again.`);
@@ -371,9 +388,18 @@ export function createCliSessionLifecycle(deps: CliSessionLifecycleDeps) {
     const permissionMode = deferredToConfig
       ? savedMode
       : (clampGenericPermissionMode(savedMode, effectiveLevel) ?? savedMode) as AgentChatPermissionMode;
-    const instanceId = text(metadata?.instanceId) ?? text(launch.instanceId);
-    const presetId = text(metadata?.presetId) ?? text(launch.presetId);
-    const credentialId = text(metadata?.credentialId) ?? text(launch.credentialId);
+    // A fallback launch must validate the same original IDs as a resume.
+    // Normalizing them first could turn an invalid route into a valid one.
+    const { instanceId, presetId, credentialId, model, openCodeSelection, connectionKeyVersion } =
+      trackedCliResumeSelection(provider, metadata);
+    // A bare relaunch would consult today's default. Give it the normal
+    // new-session checks. A pinned local restore still checks key access
+    // and revision in the PTY immediately before spawning.
+    const restoringCli = args.localReopen && metadata?.provider === provider && Boolean(
+      isConnectionRoute(presetId) || openCodeSelection || connectionKeyVersion
+      || (instanceId && !presetId && !credentialId)
+      || launch.githubUserId,
+    );
     const toolType = (isTrackedAgentCliToolType(args.snapshot.toolType as TerminalToolType)
       ? args.snapshot.toolType
       : null) as TerminalToolType | null;
@@ -390,18 +416,26 @@ export function createCliSessionLifecycle(deps: CliSessionLifecycleDeps) {
       runtimeCliLaunch: {
         provider,
         permissionMode,
+        ...(metadata?.inheritedUnattended ? { inheritedUnattended: true } : {}),
         ...(args.initialPrompt?.trim() ? { initialPrompt: args.initialPrompt.trim() } : {}),
         ...(launch.fastMode === true && launch.fastTier === "ultrafast" ? { fastTier: "ultrafast" as const } : {}),
         ...(launch.droidPermissionMode ? { droidPermissionMode: launch.droidPermissionMode } : {}),
         ...(launch.musePermissionMode ? { musePermissionMode: launch.musePermissionMode } : {}),
         ...(launch.devinPermissionMode ? { devinPermissionMode: launch.devinPermissionMode } : {}),
-        ...(text(launch.model) ? { model: text(launch.model) } : {}),
+        ...(model ? { model } : {}),
         ...(text(launch.reasoningEffort) ? { reasoningEffort: text(launch.reasoningEffort) } : {}),
         ...(typeof launch.fastMode === "boolean" ? { fastMode: launch.fastMode } : {}),
         ...(instanceId ? { instanceId } : {}),
+        ...(launch.disableAutomaticApiKey ? { disableAutomaticApiKey: true } : {}),
+        ...(provider === "copilot" && launch.githubUserId !== undefined ? { githubUserId: launch.githubUserId } : {}),
+        ...(openCodeSelection ? { openCodeSelection } : {}),
+        ...(connectionKeyVersion ? { connectionKeyVersion } : {}),
         ...(presetId ? { presetId } : credentialId ? { credentialId } : {}),
       },
-    });
+    }, restoringCli || args.beforeLaunch ? {
+      ...(restoringCli ? { restoringCli: true } : {}),
+      ...(args.beforeLaunch ? { beforeLaunch: args.beforeLaunch } : {}),
+    } : undefined);
   };
 
   /**
@@ -413,18 +447,34 @@ export function createCliSessionLifecycle(deps: CliSessionLifecycleDeps) {
     row: Omit<Parameters<typeof sessionService.create>[0], "ptyId" | "tracked" | "startedAt">;
     provider: string;
     failureEvent: string;
+    requireResume?: boolean;
+    beforeLaunch?: () => void;
     fresh: () => Promise<void>;
   }): Promise<{ resumed: true } | { resumed: false; reason: string }> => {
+    const metadata = args.row.resumeMetadata;
+    const exactRoute = isConnectionRoute(metadata?.presetId) || isConnectionRoute(metadata?.launch?.presetId)
+      || metadata?.openCodeSelection !== undefined || metadata?.launch?.openCodeSelection !== undefined
+      || metadata?.connectionKeyVersion !== undefined || metadata?.launch?.connectionKeyVersion !== undefined;
+    if (exactRoute) trackedCliResumeSelection(args.provider, metadata);
     const now = new Date().toISOString();
     sessionService.create({ ...args.row, ptyId: null, tracked: true, startedAt: now });
     sessionService.end({ sessionId: args.row.sessionId, endedAt: now, exitCode: null, status: "disposed" });
     try {
-      await deps.ptyService!.resumeSession!({ sessionId: args.row.sessionId, cols: DEFAULT_COLS, rows: DEFAULT_ROWS });
+      args.beforeLaunch?.();
+    } catch (error) {
+      sessionService.deleteSession(args.row.sessionId);
+      throw error;
+    }
+    try {
+      const target = { sessionId: args.row.sessionId, cols: DEFAULT_COLS, rows: DEFAULT_ROWS };
+      if (args.requireResume || exactRoute) await deps.ptyService!.resumeSession!(target, { requireResume: true });
+      else await deps.ptyService!.resumeSession!(target);
       return { resumed: true };
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       logger.warn(args.failureEvent, { sessionId: args.row.sessionId, provider: args.provider, error: reason });
       sessionService.deleteSession(args.row.sessionId);
+      if (exactRoute) throw error;
       await args.fresh();
       return { resumed: false, reason };
     }
@@ -433,7 +483,8 @@ export function createCliSessionLifecycle(deps: CliSessionLifecycleDeps) {
   /**
    * Recently deleted › Reopen for a CLI. Same lane with a known conversation:
    * the row comes back under its id and the CLI resumes its own conversation.
-   * Otherwise (or when that resume fails) a fresh CLI starts under the same id.
+   * A failed resume with a pinned route stops here. Other sessions can
+   * start a fresh CLI under the same id.
    */
   const reopenCli = async (args: {
     id: string;
@@ -466,13 +517,13 @@ export function createCliSessionLifecycle(deps: CliSessionLifecycleDeps) {
         },
         provider: args.provider,
         failureEvent: "agent_cli.reopen_resume_failed",
-        fresh: () => freshLaunch({ id: args.id, laneId: args.laneId, title, snapshot: args.snapshot }),
+        fresh: () => freshLaunch({ id: args.id, laneId: args.laneId, title, snapshot: args.snapshot, localReopen: true }),
       });
       return result.resumed
         ? { sessionId: args.id, mode: "continue", notice: null }
         : { sessionId: args.id, mode: "fresh", notice: `Started a new CLI: resuming its conversation failed (${result.reason}).` };
     }
-    await freshLaunch({ id: args.id, laneId: args.laneId, title, snapshot: args.snapshot });
+    await freshLaunch({ id: args.id, laneId: args.laneId, title, snapshot: args.snapshot, localReopen: true });
     return { sessionId: args.id, mode: "fresh", notice: null };
   };
 
@@ -534,7 +585,10 @@ export function createCliSessionLifecycle(deps: CliSessionLifecycleDeps) {
             });
           }
           if (remaining <= 0 && entries.length < windowed.length) truncated = true;
-          return { provider, conversationId, model: model ?? text(detail.model), entries, truncated, source: "provider_transcript" };
+          return {
+            provider, conversationId, model: model ?? text(detail.model), entries, truncated,
+            source: "provider_transcript", sourcePath: detail.sourcePath,
+          };
         }
       } catch (error) {
         logger.warn("agent_cli.handoff_transcript_read_failed", {
@@ -606,16 +660,20 @@ export function createCliSessionLifecycle(deps: CliSessionLifecycleDeps) {
     provider: AgentChatCliLaunchProvider;
     resumeMetadata: TerminalResumeMetadata;
     resumeTargetId: string | null;
+    /** A queued Cloud continuation must never run without its saved conversation. */
+    requireResume?: boolean;
     brief: string;
+    beforeLaunch?: () => void;
     goal: string | null;
-    parent: { sessionId: string; spawnKind: NonNullable<TerminalResumeMetadata["spawnKind"]> } | null;
+    /** No `spawnKind`: a child of an older DAEX, which reports nothing. */
+    parent: { sessionId: string; spawnKind: TerminalResumeMetadata["spawnKind"] | null } | null;
   }): Promise<{ mode: "resume" | "fresh"; notice: string | null }> => {
     if (!deps.ptyService) throw new Error("Terminals aren't available on this machine, so the CLI can't start here.");
     const metadata: TerminalResumeMetadata = {
       ...args.resumeMetadata,
       targetId: args.resumeTargetId,
       ...(args.parent
-        ? { orchestrationParentSessionId: args.parent.sessionId, spawnKind: args.parent.spawnKind }
+        ? { orchestrationParentSessionId: args.parent.sessionId, ...(args.parent.spawnKind ? { spawnKind: args.parent.spawnKind } : {}) }
         : {}),
     };
     const snapshot: DeletedCliSnapshot = {
@@ -627,13 +685,17 @@ export function createCliSessionLifecycle(deps: CliSessionLifecycleDeps) {
       transcriptPath: null,
     };
     const fresh = async (): Promise<void> => {
+      if (args.requireResume) {
+        throw new Error("The saved CLI conversation could not resume. Nothing was sent. Retry the restore or start a separate CLI.");
+      }
       await freshLaunch({
         id: args.id,
         laneId: args.laneId,
         title: args.title,
         snapshot,
         initialPrompt: args.brief,
-        ...(args.parent ? { spawnLineage: { parentChatSessionId: args.parent.sessionId, spawnKind: args.parent.spawnKind } } : {}),
+        beforeLaunch: args.beforeLaunch,
+        ...(args.parent ? { spawnLineage: { parentChatSessionId: args.parent.sessionId, spawnKind: args.parent.spawnKind ?? null } } : {}),
       });
     };
     if (args.resumeTargetId && deps.ptyService.resumeSession) {
@@ -650,6 +712,8 @@ export function createCliSessionLifecycle(deps: CliSessionLifecycleDeps) {
         },
         provider: args.provider,
         failureEvent: "agent_cli.moved_resume_failed",
+        requireResume: args.requireResume,
+        beforeLaunch: args.beforeLaunch,
         fresh,
       });
       return result.resumed
@@ -660,7 +724,7 @@ export function createCliSessionLifecycle(deps: CliSessionLifecycleDeps) {
     return { mode: "fresh", notice: null };
   };
 
-  return { deleteCli, archiveCli, stopArchivedAfterTurn, unarchiveCli, reopenCli, readTerminalTail, withResumeTarget, handoffContext, stopForMove, launchMovedCli };
+  return { deleteCli, settleCliResumeTargets, archiveCli, stopArchivedAfterTurn, unarchiveCli, reopenCli, readTerminalTail, withResumeTarget, handoffContext, stopForMove, launchMovedCli };
 }
 
 export type CliSessionLifecycle = ReturnType<typeof createCliSessionLifecycle>;

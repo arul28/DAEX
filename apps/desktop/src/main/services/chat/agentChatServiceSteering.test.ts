@@ -27,7 +27,7 @@ import {
   writePersistedChatState,
 } from "./agentChatService.testHarness";
 import { installProviderLoginGate } from "../providerLogins/providerLoginHooks";
-import { describe, expect, it, test, vi } from "vitest";
+import { afterEach, describe, expect, it, test, vi } from "vitest";
 
 describe("createAgentChatService", () => {
   // --------------------------------------------------------------------------
@@ -898,6 +898,16 @@ describe("createAgentChatService", () => {
   // --------------------------------------------------------------------------
 
   describe("steer", () => {
+    // Interrupt can leave a warm Claude query open. Release each held stream
+    // on close or teardown, without polling on the next test's clock.
+    const releaseStreams: Array<() => void> = [];
+    afterEach(() => { for (const release of releaseStreams.splice(0)) release(); });
+    function holdClaudeStream() {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      releaseStreams.push(resolve);
+      return { closed: promise, close: vi.fn(() => resolve()) };
+    }
+
     it("routes a send during an active Claude turn through the queued steer path", async () => {
       const events: AgentChatEventEnvelope[] = [];
       const send = vi.fn().mockResolvedValue(undefined);
@@ -1487,47 +1497,40 @@ describe("createAgentChatService", () => {
     });
 
     it("never queues a scheduled wake on the CTO thread — its steer queue cap is zero", async () => {
-      const { service } = createService({ onEvent: () => {} });
-      const cto = await service.createSession({
-        laneId: "lane-1",
-        provider: "codex",
-        model: "gpt-5.4-codex",
-        identityKey: "cto",
-      });
-      await service.sendMessage({
-        sessionId: cto.id,
-        text: "Finish the foreground work.",
-      }, { awaitDispatch: true });
+      vi.stubEnv("CODEX_HOME", path.join(tmpRoot, ".codex"));
+      vi.stubEnv("OPENAI_API_KEY", "test-cto-key");
+      try {
+        const { service } = createService({ onEvent: () => {} });
+        const cto = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4-codex", identityKey: "cto" });
+        await service.sendMessage({ sessionId: cto.id, text: "Finish the foreground work." }, { awaitDispatch: true });
 
-      // The same wake on any other chat stages for the turn boundary. On the
-      // CTO it is redirected into the live turn, because a coordinator that
-      // parks its inputs stops coordinating until the turn ends.
-      const result = await service.messageSession({
-        sessionId: cto.id,
-        text: "Check PR CI after the current turn.",
-        kind: "wake",
-        metadata: {
-          scheduledWake: {
-            scheduleId: "cto-wake-1",
-            kind: "wakeup",
-            firedAt: "2026-07-09T09:00:00.000Z",
-            reason: "Check PR CI",
+        // The same wake on any other chat stages for the turn boundary. On the
+        // CTO it is redirected into the live turn, because a coordinator that
+        // parks its inputs stops coordinating until the turn ends.
+        const result = await service.messageSession({
+          sessionId: cto.id,
+          text: "Check PR CI after the current turn.",
+          kind: "wake",
+          metadata: {
+            scheduledWake: { scheduleId: "cto-wake-1", kind: "wakeup", firedAt: "2026-07-09T09:00:00.000Z", reason: "Check PR CI" },
           },
-        },
-      });
+        });
 
-      expect(result).toMatchObject({ routedAction: "steer", delivery: "delivered", queued: false });
-      expect(mockState.codexRequestPayloads).toEqual(expect.arrayContaining([
-        expect.objectContaining({
-          method: "turn/steer",
-          params: expect.objectContaining({
-            input: expect.arrayContaining([
-              expect.objectContaining({ text: expect.stringContaining("Check PR CI after the current turn.") }),
-            ]),
+        expect(result).toMatchObject({ routedAction: "steer", delivery: "delivered", queued: false });
+        expect(mockState.codexRequestPayloads).toEqual(expect.arrayContaining([
+          expect.objectContaining({
+            method: "turn/steer",
+            params: expect.objectContaining({
+              input: expect.arrayContaining([
+                expect.objectContaining({ text: expect.stringContaining("Check PR CI after the current turn.") }),
+              ]),
+            }),
           }),
-        }),
-      ]));
-      expect(mockState.codexRequestPayloads.filter((payload) => payload.method === "turn/start")).toHaveLength(1);
+        ]));
+        expect(mockState.codexRequestPayloads.filter((payload) => payload.method === "turn/start")).toHaveLength(1);
+      } finally {
+        vi.unstubAllEnvs();
+      }
     });
 
     it("defers scheduled Codex wakes but steers subagent completions into the active turn", async () => {
@@ -1847,7 +1850,7 @@ describe("createAgentChatService", () => {
       const send = vi.fn().mockResolvedValue(undefined);
       const setPermissionMode = vi.fn().mockResolvedValue(undefined);
       let streamCall = 0;
-      let interruptedTurnClosed = false;
+      const turn = holdClaudeStream();
 
       const stream = vi.fn(() => (async function* () {
         streamCall += 1;
@@ -1873,9 +1876,7 @@ describe("createAgentChatService", () => {
               usage: { input_tokens: 1, output_tokens: 1 },
             },
           };
-          while (!interruptedTurnClosed) {
-            await new Promise((resolve) => setTimeout(resolve, 0));
-          }
+          await turn.closed;
           return;
         }
 
@@ -1896,9 +1897,7 @@ describe("createAgentChatService", () => {
       const mockSession = {
         send,
         stream,
-        close: vi.fn(() => {
-          interruptedTurnClosed = true;
-        }),
+        close: turn.close,
         sessionId: "sdk-session-1",
         setPermissionMode,
       };
@@ -1978,7 +1977,7 @@ describe("createAgentChatService", () => {
       const events: AgentChatEventEnvelope[] = [];
       const send = vi.fn().mockResolvedValue(undefined);
       const setPermissionMode = vi.fn().mockResolvedValue(undefined);
-      let interruptedTurnClosed = false;
+      const turn = holdClaudeStream();
       let releaseWarmup!: () => void;
       const warmupGate = new Promise<void>((resolve) => {
         releaseWarmup = resolve;
@@ -1989,15 +1988,13 @@ describe("createAgentChatService", () => {
           type: "assistant",
           message: { content: [{ type: "text", text: "Working..." }], usage: { input_tokens: 1, output_tokens: 1 } },
         };
-        while (!interruptedTurnClosed) {
-          await new Promise((resolve) => setTimeout(resolve, 0));
-        }
+        await turn.closed;
       })());
 
       const mockSession = {
         send,
         stream,
-        close: vi.fn(() => { interruptedTurnClosed = true; }),
+        close: turn.close,
         sessionId: "sdk-session-1",
         setPermissionMode,
       };
@@ -2341,7 +2338,7 @@ describe("createAgentChatService", () => {
       const setPermissionMode = vi.fn().mockResolvedValue(undefined);
       const queryInterrupt = vi.fn().mockResolvedValue(undefined);
       let streamCall = 0;
-      let interruptedTurnClosed = false;
+      const turn = holdClaudeStream();
 
       const stream = vi.fn(() => (async function* () {
         streamCall += 1;
@@ -2355,9 +2352,7 @@ describe("createAgentChatService", () => {
             type: "assistant",
             message: { content: [{ type: "text", text: "Working..." }], usage: { input_tokens: 1, output_tokens: 1 } },
           };
-          while (!interruptedTurnClosed) {
-            await new Promise((resolve) => setTimeout(resolve, 0));
-          }
+          await turn.closed;
           return;
         }
         yield { type: "result", usage: { input_tokens: 1, output_tokens: 1 } };
@@ -2366,7 +2361,7 @@ describe("createAgentChatService", () => {
       const mockSession = {
         send,
         stream,
-        close: vi.fn(() => { interruptedTurnClosed = true; }),
+        close: turn.close,
         sessionId: "sdk-session-1",
         setPermissionMode,
         query: { interrupt: queryInterrupt },
@@ -2425,7 +2420,7 @@ describe("createAgentChatService", () => {
       });
       const stopTask = vi.fn().mockResolvedValue(undefined);
       let streamCall = 0;
-      let turnClosed = false;
+      const turn = holdClaudeStream();
       let taskAnnounced = false;
       const stream = vi.fn(() => (async function* () {
         streamCall += 1;
@@ -2444,12 +2439,12 @@ describe("createAgentChatService", () => {
         await moveStarted;
         yield { type: "system", subtype: "task_started", task_id: "bg-1", tool_use_id: "bash-1", task_type: "local_bash", description: "npm test" };
         taskAnnounced = true;
-        while (!turnClosed) await new Promise((resolve) => setTimeout(resolve, 0));
+        await turn.closed;
       })());
       const mockSession = {
         send,
         stream,
-        close: vi.fn(() => { turnClosed = true; }),
+        close: turn.close,
         sessionId: "sdk-bash-move",
         setPermissionMode: vi.fn().mockResolvedValue(undefined),
         interrupt: vi.fn().mockResolvedValue(undefined),
@@ -2919,7 +2914,7 @@ describe("createAgentChatService", () => {
       const setPermissionMode = vi.fn().mockResolvedValue(undefined);
       const cancelAsyncMessage = vi.fn().mockResolvedValue(true);
       let streamCall = 0;
-      let interruptedTurnClosed = false;
+      const turn = holdClaudeStream();
 
       const stream = vi.fn(() => (async function* () {
         streamCall += 1;
@@ -2933,9 +2928,7 @@ describe("createAgentChatService", () => {
             type: "assistant",
             message: { content: [{ type: "text", text: "Working..." }], usage: { input_tokens: 1, output_tokens: 1 } },
           };
-          while (!interruptedTurnClosed) {
-            await new Promise((resolve) => setTimeout(resolve, 0));
-          }
+          await turn.closed;
           return;
         }
         yield { type: "result", usage: { input_tokens: 1, output_tokens: 1 } };
@@ -2944,7 +2937,7 @@ describe("createAgentChatService", () => {
       const mockSession = {
         send,
         stream,
-        close: vi.fn(() => { interruptedTurnClosed = true; }),
+        close: turn.close,
         sessionId: "sdk-session-1",
         setPermissionMode,
         query: { cancelAsyncMessage },

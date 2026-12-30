@@ -10,6 +10,7 @@ import { codedError } from "../../shared/codedError";
 import { SAVED_CHATS_MACHINE_PREFIX } from "../../shared/cloudSavedChats";
 import { CLOUD_SEND_ANSWER_WAIT_MS, chatSendReach, clearQueuedChatPicks, isCloudPin, noteQueuedChatPicksSent, peekQueuedChatPicks, queuedSendSettings, replaceCloudConnectionTargets, replaceSavedChatLocations, savedChatSession, savedChatSnapshot, withSavedChatReads } from "./cloudSavedChats";
 import { peekCloudTranscriptDiskCache, resetCloudTranscriptDiskCacheForTests } from "./cloudTranscriptDiskCache";
+import { remapTerminalTabs, savedTerminalSession, terminalTabSwaps, type TerminalRoster } from "./cloudSavedTerminals";
 
 const PIN = {
   kind: "remote",
@@ -97,6 +98,22 @@ describe("a send to a chat on an ADE Cloud computer that may have just gone to s
     expect(send).toHaveBeenCalledTimes(1);
   });
 
+  it.each([false, true])("does not wake or retry a bound mention the queue cannot take (online: %s)", async online => {
+    const send = vi.fn(directSend("reconnecting"));
+    const pinFor = vi.fn(async () => PIN);
+    const wakeForSend = vi.fn(async () => PIN);
+    const queueSend = vi.fn(async () => "unsupported" as const);
+    const api = withSavedChatReads({ send } as unknown as AgentChatApi, {} as never, () => online,
+      { pinFor, wakeForSend, queueSend, reached: () => {} });
+    // Even a damaged or future connection token must not turn into a plain send.
+    const args = { ...ARGS, text: "Use @model:pick.v2.unknown.end" };
+    await expect(api.send(args, PIN)).rejects.toThrow();
+    expect(queueSend).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledTimes(online ? 1 : 0);
+    expect(pinFor).not.toHaveBeenCalled();
+    expect(wakeForSend).not.toHaveBeenCalled();
+  });
+
   it("keeps the direct answer when the queue refuses while the direct call is still out", async () => {
     let answer: () => void = () => {};
     const send = vi.fn(() => new Promise<void>((resolve) => { answer = resolve; }));
@@ -108,6 +125,47 @@ describe("a send to a chat on an ADE Cloud computer that may have just gone to s
     answer();
     expect(await result).toBe("resolves");
   });
+});
+
+it("keeps a foreign CLI open, active, selected and in its grid through sleep and wake on the same computer", () => {
+  const copy = (machineKey: string) => savedTerminalSession({
+    machineKey, sessionId: "cli", kind: "cli", toolType: "codex", status: "running", title: null,
+    laneId: "lane", laneName: null, projectKey: null, projectId: null, parentChatId: null,
+    instanceId: null, lastActivityAt: null, lineCount: 0, bytes: 0, updatedAt: 1,
+  });
+  const saved = copy("key-a");
+  const other = copy("key-b");
+  const live = { ...saved, id: "cli", cloudSavedCopy: false };
+  const awake = {
+    sessionsById: new Map([[live.id, live]]), boundRemoteTargetId: null,
+    slices: [{ machineId: "target-a", accountMachineKey: "KEY-A", online: true, sessions: [live] }],
+  };
+  const asleep = { sessionsById: new Map([[saved.id, saved], [other.id, other]]), boundRemoteTargetId: null, slices: [] };
+  const tabs = (id: string) => ({
+    openItemIds: ["chat", id], activeItemId: id, selectedItemId: id,
+    gridSets: [{ id: "grid", layoutId: "layout", sessionIds: [id, "chat"] }],
+  });
+  const missingOwners = new Map<string, string>();
+  const swap = (view: ReturnType<typeof tabs>, previous: TerminalRoster, current: TerminalRoster) =>
+    remapTerminalTabs(view, terminalTabSwaps(new Set(view.openItemIds), current, previous,
+      (target) => target === "target-a" ? "key-a" : null, () => false, missingOwners));
+  const sleeping = swap(tabs(live.id), awake, asleep);
+  expect(sleeping).toEqual(tabs(saved.id));
+  expect(swap(sleeping, asleep, awake)).toEqual(tabs(live.id));
+
+  // The bound computer's pin expires before its saved overview answers.
+  const bound = { ...awake, boundRemoteTargetId: "target-a", slices: [] };
+  const empty = { ...bound, sessionsById: new Map() };
+  const unrelated = { ...empty, sessionsById: new Map([[other.id, other]]) };
+  const waiting = swap(tabs(live.id), bound, empty);
+  const stillWaiting = swap(waiting, empty, unrelated);
+  expect(stillWaiting).toEqual(tabs(live.id));
+  expect(swap(stillWaiting, unrelated, asleep)).toEqual(tabs(saved.id));
+
+  // Closing it during the gap must forget that owner, even if the id is reused.
+  swap(tabs(live.id), bound, empty);
+  swap(tabs("another"), empty, empty);
+  expect(swap(tabs(live.id), empty, asleep)).toEqual(tabs(live.id));
 });
 
 describe("a chat's older history while its ADE Cloud computer sleeps and wakes", () => {
@@ -734,5 +792,78 @@ describe("a model change for a chat whose ADE Cloud computer is asleep", () => {
       clearAccountModelDescriptors();
       runtimeCatalogScopeDescriptors(scopeKey).clear();
     }
+  });
+});
+
+describe("sleeping saved-chat page caching", () => {
+  it("caches sleeping saved-chat pages for unchanged (lastSeq, updatedAt) and refreshes when they advance or send invalidates", async () => {
+    const turn = (seq: number): AgentChatEventEnvelope[] => [
+      { sessionId: "chat-cache", sequence: seq * 2 - 1, timestamp: `2026-06-01T00:0${seq}:00.000Z`, event: { type: "user_message", text: `ask ${seq}` } },
+      { sessionId: "chat-cache", sequence: seq * 2, timestamp: `2026-06-01T00:0${seq}:05.000Z`, event: { type: "text", text: `answer ${seq}` } },
+    ];
+    let currentRow = { chatId: "chat-cache", machineKey: "mk-cache", lastSeq: 4, updatedAt: 1_000 } as CloudSavedChatRow;
+    let releasePendingRead: (() => void) | undefined;
+    const read = vi.fn(async ({ before }: { before?: number | null }): Promise<CloudSavedChatPage> => {
+      if (!releasePendingRead && read.mock.calls.length === 4) {
+        await new Promise<void>((resolve) => {
+          releasePendingRead = resolve;
+        });
+      }
+      const seq = before ? before - 1 : currentRow.lastSeq;
+      return {
+        chat: currentRow,
+        parts: [{ seq, text: `${turn(seq).map((event) => JSON.stringify(event)).join("\n")}\n` }],
+        hasMore: seq > 1,
+        nextBefore: seq > 1 ? seq : null,
+      };
+    });
+    const setLocation = (row: CloudSavedChatRow) => {
+      currentRow = row;
+      replaceSavedChatLocations([{
+        pinKey: PIN.key,
+        location: { machineKey: "mk-cache", readMachineKey: "mk-cache", chatId: "chat-cache", machineId: "env-cloud", computerGone: false, row },
+      }]);
+    };
+    setLocation(currentRow);
+    const queueSend = vi.fn(async () => "sent" as const);
+    const api = withSavedChatReads({} as unknown as AgentChatApi, { read } as never, () => false, {
+      pinFor: async () => null,
+      reached: () => {},
+      queueSend,
+    });
+
+    const first = await api.getEventHistory({ sessionId: "chat-cache" }, PIN);
+    const second = await api.getEventHistory({ sessionId: "chat-cache" }, PIN);
+    expect(first.events.length).toBe(2);
+    expect(second.events.length).toBe(2);
+    expect(read).toHaveBeenCalledTimes(1);
+
+    // Newer saved upload changes (lastSeq, updatedAt) -> bypasses stale cache entry.
+    setLocation({ ...currentRow, lastSeq: 5, updatedAt: 2_000 });
+    const updated = await api.getEventHistory({ sessionId: "chat-cache" }, PIN);
+    expect((updated.events[0]?.event as { text: string }).text).toBe("ask 5");
+    expect(read).toHaveBeenCalledTimes(2);
+
+    // Sending invalidates the cached pages for that chat.
+    await api.send({ sessionId: "chat-cache", text: "wake up" }, PIN);
+    await api.getEventHistory({ sessionId: "chat-cache" }, PIN);
+    expect(read).toHaveBeenCalledTimes(3);
+
+    // A send that lands while a read is in flight invalidates that read so it
+    // cannot repopulate the cache with stale pre-send bytes.
+    await api.send({ sessionId: "chat-cache", text: "clear first" }, PIN);
+    const inFlightRead = api.getEventHistory({ sessionId: "chat-cache" }, PIN);
+    await api.send({ sessionId: "chat-cache", text: "during read" }, PIN);
+    (releasePendingRead as (() => void) | undefined)?.();
+    await inFlightRead;
+    await api.getEventHistory({ sessionId: "chat-cache" }, PIN);
+    expect(read).toHaveBeenCalledTimes(5);
+
+    // If the chat drops out of the live sidebar location index and falls back
+    // to `answeredSavedCopies`, latest-page reads must revalidate instead of
+    // serving a frozen cached page indefinitely.
+    replaceSavedChatLocations([]);
+    await api.getEventHistory({ sessionId: "chat-cache" }, PIN);
+    expect(read).toHaveBeenCalledTimes(6);
   });
 });

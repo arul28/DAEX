@@ -172,7 +172,7 @@ export const EXPECTED_OUTCOME_PATTERNS: readonly RegExp[] = [
   // Answers to a caller (often an agent) that fixes its input and retries.
   new RegExp(`^${escapeRegExp(SECRET_NAME_RULE)}$`),
   /^(?:Path|Attachment source) is not a file\.$/,
-  /^This Codex chat does not have a thread to rewind yet\.$/,
+  /^This Codex chat does not have (?:any history|a thread) to rewind yet\.$/,
   new RegExp(`^${escapeRegExp(STEER_NO_LONGER_QUEUED_MESSAGE)}$`),
   // A Linear call on a machine where Linear is not connected; the UI sends the
   // user to Linear settings.
@@ -407,6 +407,7 @@ const EXPECTED_OUTCOME_CODES: ReadonlySet<string> = new Set([
   "free_models_not_watched",
   "free_models_no_cards",
   "free_models_no_ads",
+  "free_models_plan_required",
   "free_models_connect_github",
   "free_models_limit",
   "free_models_off",

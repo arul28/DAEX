@@ -102,8 +102,8 @@ import { getErrorMessage, isRecord, toOptionalString } from "../shared/utils";
 import { withDeadline } from "../shared/withTimeout";
 import { classifyProviderAccountRefusal } from "../../../shared/providerAccountRefusal";
 import { parseStructuredOutput } from "./utils";
+import { deleteProviderApiKey } from "../opencode/openCodeAccountGuard";
 import {
-  deleteApiKey as deleteStoredApiKey,
   getAllApiKeys,
   getApiCredentialSummary,
   getApiKey as getStoredApiKey,
@@ -174,6 +174,10 @@ import {
   requestSavedKeyAgentTool,
 } from "../tools/agentToolSignInFetch";
 import { AdeExpectedError, markExpected } from "../../../shared/expectedError";
+import { captureProblem, isSentryActive, wasReportedToSentry } from "../../../shared/sentry/capture";
+import { isExpectedOutcome } from "../../../shared/sentry/expectedFailure";
+import { createEventLimiter } from "../../../shared/sentry/guardrails";
+import type { ISOLATED_FAILURES } from "../../../shared/sentry/isolatedFailures";
 import { isSecureStorageCheckPending } from "../shared/secureStorage";
 import {
   openCursorCloudCredentialStore,
@@ -1017,6 +1021,67 @@ let copilotModelsLogin: string | null | undefined;
 /** Monotonic sequence for async `copilotLoginKey` reads so a stale read cannot overwrite a newer login. */
 let copilotLoginReadSeq = 0;
 
+type CopilotDiscoveryDefect = typeof ISOLATED_FAILURES.desktop_failure.copilot_model_discovery[number];
+let previousCopilotDefect: CopilotDiscoveryDefect | null = null;
+let copilotDiscoveryAttempt: { managed: boolean } | null = null;
+const copilotDiscoveryLimiter = createEventLimiter({ perFingerprintPerHour: 1, totalPerHour: 4, perFingerprintPerDay: 1 });
+
+// The pool wraps failed worker replies as plain Errors. Recognize only the
+// SDK handshake, the two RPCs discovery uses and the pool's final retry exit.
+// Worker crashes have their own reporter. Provider replies stay warnings.
+function copilotDiscoveryDefect(message: string): CopilotDiscoveryDefect | null {
+  if (/^Copilot SDK init failed: SDK protocol version mismatch: SDK supports versions \d+-\d+, but server (?:reports version \d+|does not report a protocol version)\./.test(message)) {
+    return "protocol_mismatch";
+  }
+  if (/^Copilot SDK init failed: (?:Unhandled method |Method not found: )status\.get$/.test(message)
+    || message === "Copilot SDK init failed: Unsupported Copilot SDK worker request: init") return "init_rpc_missing";
+  if (/^Copilot SDK models failed: (?:Unhandled method |Method not found: )models\.list$/.test(message)
+    || message === "Copilot SDK models failed: Unsupported Copilot SDK worker request: models"
+    || message === "Copilot SDK models failed: client.rpc.models.list is not a function") return "models_rpc_missing";
+  if (message === "Copilot SDK worker initialization did not settle after retries.") return "init_retries_exhausted";
+  return null;
+}
+
+function noteCopilotDiscoveryFailure(logger: Logger, error: unknown, current: boolean, managed: boolean): void {
+  const message = error instanceof Error ? error.message : "";
+  const reason = copilotDiscoveryDefect(message);
+  const operation = message.startsWith("Copilot SDK models ") ? "models_list"
+    : reason || message.startsWith("Copilot SDK init ") ? "initialize" : "refresh";
+  const kind = current && managed && reason && !isExpectedOutcome(error) && !wasReportedToSentry(error) && isSentryActive()
+    ? reason : null;
+  const repeated = kind !== null && previousCopilotDefect === kind;
+  if (current) previousCopilotDefect = kind;
+  logger.warn("ai.copilot_sdk_model_discovery_failed", {
+    stage: "copilot_model_discovery", operation, reason: reason ?? copilotDiscoveryWarning(message),
+    outcome: !current ? "stale" : copilotModelsCache ? "retained_cache" : "failed",
+    retry: !current ? "none" : repeated ? "repeated_backoff" : "backoff",
+    runtime: managed ? "managed" : "override",
+  });
+  // A negotiated version mismatch is definitive. Other faults must recur
+  // across the existing 15-minute backoff, never just on another status poll.
+  if (!kind || (!repeated && kind !== "protocol_mismatch")) return;
+  try {
+    if (!copilotDiscoveryLimiter.admit(kind)) return;
+    const stage = "copilot_model_discovery";
+    captureProblem("DAEX operation failed", {
+      tags: { daex_isolated: "desktop_failure", area: "desktop", stage, failure_kind: kind },
+      fingerprint: ["desktop", stage, kind],
+    });
+  } catch {
+    // A reporting failure must not reject the detached discovery handler.
+  }
+}
+
+function copilotDiscoveryWarning(message: string) {
+  if (/timed? out|timeout|did not (?:answer|start) in/i.test(message)) return "timeout";
+  if (/sign[ -]?in|authenticat|unauthorized|forbidden|\b40[13]\b/i.test(message)) return "auth";
+  if (/ENOENT|not installed|CLI not found/i.test(message)) return "not_installed";
+  if (/network|fetch failed|ECONN|ENOTFOUND/i.test(message)) return "network";
+  if (/\b(?:429|5\d\d)\b|quota|rate limit/i.test(message)) return "provider";
+  if (/^Copilot SDK worker (?:exited|disposed|IPC channel is closed)/.test(message)) return "worker_closed";
+  return "other";
+}
+
 type AiStatusPhaseTiming = {
   name: string;
   durationMs: number;
@@ -1271,6 +1336,7 @@ export function createAiIntegrationService(args: {
     const loginGenChanged = copilotModelsLoginGeneration !== providerLoginGeneration("copilot");
     const terminalLoginChanged = isLatestLoginRead && copilotModelsLogin !== undefined && copilotModelsLogin !== observedCopilotLogin;
     if (loginGenChanged || terminalLoginChanged) {
+      previousCopilotDefect = null;
       copilotModelsLoginGeneration = providerLoginGeneration("copilot");
       copilotModelsFailedAt = 0;
       copilotModelsRequest = null;
@@ -1291,6 +1357,7 @@ export function createAiIntegrationService(args: {
       && isNewerCopilotModelCatalogCache(latestCopilotCache, copilotModelsCache)
     ) {
       copilotModelsCache = latestCopilotCache;
+      previousCopilotDefect = null;
     }
     // A list read under another login is that account's: never serve it, not
     // even while the new read runs or after it fails.
@@ -1303,11 +1370,20 @@ export function createAiIntegrationService(args: {
       replaceDynamicCopilotModelDescriptors([]);
     }
     let available = getAvailableModels(auth);
+    const discoverCopilot = copilotExecutable.source !== "fallback-command" && mayDiscover("copilot");
+    const managed = copilotExecutable.source === "bundled" || copilotExecutable.source === "tools-cache";
+    if (!discoverCopilot || copilotDiscoveryAttempt?.managed !== managed) {
+      previousCopilotDefect = null;
+      copilotDiscoveryAttempt = null;
+    }
     if (copilotExecutable.source !== "fallback-command") {
-      if (mayDiscover("copilot") && !isCopilotModelCatalogCacheFresh(copilotModelsCache, COPILOT_MODELS_TTL_MS)) {
+      if (discoverCopilot && !isCopilotModelCatalogCacheFresh(copilotModelsCache, COPILOT_MODELS_TTL_MS)) {
         if (!copilotModelsRequest && Date.now() - copilotModelsFailedAt >= COPILOT_MODELS_FAILURE_BACKOFF_MS) {
           const genAtStart = copilotModelsLoginGeneration;
           const loginAtStart = copilotLogin;
+          const cacheAtStart = copilotModelsCache;
+          const attempt = { managed };
+          copilotDiscoveryAttempt = attempt;
           const request = (async () => {
             const baseEnv = { ...process.env };
             const refreshed = await refreshCopilotModelCatalog({
@@ -1323,6 +1399,7 @@ export function createAiIntegrationService(args: {
               && isCopilotModelCatalogCacheFresh(refreshed, COPILOT_MODELS_TTL_MS)
             ) {
               copilotModelsCache = refreshed;
+              previousCopilotDefect = null;
               replaceDynamicCopilotModelDescriptors(refreshed.descriptors);
             }
             return refreshed.descriptors;
@@ -1331,10 +1408,13 @@ export function createAiIntegrationService(args: {
           });
           copilotModelsRequest = request;
           void request.catch((error) => {
-            if (copilotModelsLoginGeneration === genAtStart && copilotModelsLogin === loginAtStart) {
+            const sameLogin = copilotModelsLoginGeneration === genAtStart && copilotModelsLogin === loginAtStart;
+            if (sameLogin) {
               copilotModelsFailedAt = Date.now();
             }
-            logger.warn("ai.copilot_sdk_model_discovery_failed", { error: error instanceof Error ? error.message : String(error) });
+            const current = sameLogin && providerLoginGeneration("copilot") === genAtStart
+              && copilotModelsCache === cacheAtStart && copilotDiscoveryAttempt === attempt;
+            noteCopilotDiscoveryFailure(logger, error, current, managed);
           });
         }
       }
@@ -2884,7 +2964,7 @@ export function createAiIntegrationService(args: {
       invalidateProviderReadinessCaches();
     },
     deleteApiKey(provider: string): void {
-      deleteStoredApiKey(provider);
+      deleteProviderApiKey(provider);
       if (provider.trim().toLowerCase() === "cursor") clearCursorCliModelsCache();
       invalidateProviderReadinessCaches();
     },

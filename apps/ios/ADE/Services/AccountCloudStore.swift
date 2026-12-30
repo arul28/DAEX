@@ -165,6 +165,10 @@ final class AccountCloudStore: ObservableObject {
   private var savedProofReads: [String: Task<(proof: CloudSavedChatProof?, answered: Bool), Never>] = [:]
   private static let savedProofKeptBytes = 24 * 1024 * 1024
   private static let savedProofNoneKept: TimeInterval = 300
+  /// The account's saved chats, read to find a chat's helpers (`helperSavedProof`).
+  private var helperChatsRead: (at: Date, read: Task<[CloudSavedChatRow]?, Never>)?
+  private static let helperChatsKept: TimeInterval = 60
+  private static let helpersAsked = 12
 
   /// Where a saved chat's scroll-back stands.
   private struct TranscriptPaging {
@@ -437,12 +441,12 @@ final class AccountCloudStore: ObservableObject {
   }
 
   /// "Delete anyway" for a computer the idle cleanup kept after a failed save:
-  /// deleted (its lane kept when it has one), then the computer lists read
-  /// again. Nil when it worked, else the sentence to show.
+  /// deleted, then the computer lists read again. Its lane stays, or with no
+  /// lane its saved chats do. Nil when it worked, else the sentence to show.
   func deleteHeld(instanceId: String, keepLane: Bool, using sync: SyncService) async -> String? {
     guard let client = await sync.cloudServerClient() else { return sync.cloudSignInProblem("delete this computer") }
     do {
-      guard try await client.deleteInstanceConfirmed(instanceId, keepLane: keepLane) else { return "Try again in a moment." }
+      guard try await client.deleteInstanceConfirmed(instanceId, keepLane: keepLane, keepChats: !keepLane) else { return "Try again in a moment." }
       accountCloudLog.notice("cloud_store delete_held=done")
       CloudLaneActions.shared.deleted(instanceId: instanceId)
       await sync.refreshCloudServerInstances()
@@ -676,6 +680,8 @@ final class AccountCloudStore: ObservableObject {
   /// Reads one chat's held messages from the server.
   func reconcile(machineKey: String, chatId: String, using sync: SyncService) async {
     let generation = accountGeneration
+    let key = Self.chatKey(machineKey: machineKey, chatId: chatId)
+    let before = queued[key]
     guard let client = await sync.cloudServerClient() else { return }
     let messages: [CloudChatQueuedMessage]
     do {
@@ -688,7 +694,8 @@ final class AccountCloudStore: ObservableObject {
       accountCloudLog.notice("cloud_store read=queued_messages failed error=\(CrashReporting.redactedErrorDescription(error), privacy: .public)")
       return
     }
-    guard generation == accountGeneration else { return }
+    // A send or cancellation that landed during this read takes precedence.
+    guard generation == accountGeneration, queued[key] == before else { return }
     applyQueuedRead(messages, machineKey: machineKey, chatId: chatId)
   }
 
@@ -802,7 +809,7 @@ final class AccountCloudStore: ObservableObject {
     } else {
       list.append(message)
     }
-    queued[key] = list
+    queued[key] = list.sorted { ($0.seq ?? 0) < ($1.seq ?? 0) }
   }
 
   // MARK: Saved proof
@@ -842,6 +849,37 @@ final class AccountCloudStore: ObservableObject {
     // Only an answer is kept ("none saved" included); a failed read is asked again next time.
     if result.answered { keepSavedProof(id: id, proof: result.proof) }
     return result.proof
+  }
+
+  /// A proof the chat's own places don't have, from the copy one of its
+  /// helpers saved: a chat it started, or one of theirs, on any DAEX Cloud
+  /// computer. Account reads only, so no computer wakes. `fresh` as in `savedProof`.
+  func helperSavedProof(chatId: String, artifactId: String, fresh: Bool = false, using sync: SyncService) async -> CloudSavedChatProof? {
+    let generation = accountGeneration
+    let read: Task<[CloudSavedChatRow]?, Never>
+    if let kept = helperChatsRead, Date().timeIntervalSince(kept.at) < Self.helperChatsKept {
+      read = kept.read
+    } else {
+      read = Task { @MainActor [weak sync] in
+        guard let client = await sync?.cloudServerClient() else { return nil }
+        return try? await client.savedChats(maxPages: 10)
+      }
+      helperChatsRead = (Date(), read)
+    }
+    let chats = await read.value
+    guard generation == accountGeneration else { return nil }
+    guard let chats else {
+      // No answer: the next citation asks again.
+      if helperChatsRead?.read == read { helperChatsRead = nil }
+      return nil
+    }
+    for row in cloudSavedHelperCopies(chatId, chats: chats).prefix(Self.helpersAsked) {
+      if let proof = await savedProof(accountMachineKey: row.machineKey, chatId: row.chatId, artifactId: artifactId, fresh: fresh, using: sync) {
+        return proof
+      }
+      guard generation == accountGeneration, !Task.isCancelled else { return nil }
+    }
+    return nil
   }
 
   private func keepSavedProof(id: String, proof: CloudSavedChatProof?) {
@@ -1123,6 +1161,8 @@ final class AccountCloudStore: ObservableObject {
     savedProofOrder = []
     for task in savedProofReads.values { task.cancel() }
     savedProofReads = [:]
+    helperChatsRead?.read.cancel()
+    helperChatsRead = nil
     CloudSponsoredStore.shared.reset()
   }
 

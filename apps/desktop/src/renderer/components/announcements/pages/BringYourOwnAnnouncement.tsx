@@ -17,7 +17,7 @@ export default function BringYourOwnAnnouncement({ close }: AnnouncementPageProp
       headline="Bring *your own subscriptions*."
       sentence="13 coding agents on the plans you already pay for. Add every account you have, and see which one is signed in on each computer."
       action={{ tipId: "another-account", label: "Manage accounts" }}
-      picture={{ src: picture, alt: "Settings, Providers: Claude Code, Codex, Cursor, Copilot and more, each with its accounts and the computers they are signed in on" }}
+      picture={{ src: picture, width: 1124, height: 880, alt: "Settings, Providers: Claude Code, Codex, Cursor, Copilot and more, each with its accounts and the computers they are signed in on" }}
       scout={koala}
       callouts={[
         { spot: "top-right", icon: <ArrowsLeftRight weight="bold" />, tint: TINT.sky, title: "Any model, any agent", detail: "GPT in Claude Code, Claude in Codex" },

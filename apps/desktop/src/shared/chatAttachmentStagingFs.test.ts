@@ -195,6 +195,46 @@ describe("stageAttachmentBytes", () => {
       expect(path.basename(result.path)).not.toBe(filename);
     }
   });
+
+  it("rejects empty image payloads while allowing ordinary 0-byte non-image files", async () => {
+    await expect(stageAttachmentBytes({
+      content: Buffer.alloc(0),
+      filename: "empty.png",
+      attachmentsDir,
+    })).rejects.toThrow(/empty/i);
+    await expect(stageAttachmentBytes({
+      content: Buffer.alloc(0),
+      filename: "clipboard",
+      attachmentsDir,
+    })).rejects.toThrow(/empty/i);
+    expect(fs.existsSync(attachmentsDir)).toBe(false);
+
+    for (const filename of ["empty.txt", ".gitkeep", "README"]) {
+      const staged = await stageAttachmentBytes({ content: Buffer.alloc(0), filename, attachmentsDir });
+      expect(path.extname(staged.path)).toBe(path.extname(filename));
+      expect(fs.statSync(staged.path).size).toBe(0);
+    }
+  });
+
+  it("aligns staged image extensions to sniffed bytes without rewriting non-image extensions", async () => {
+    const jpeg = Buffer.from([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46]);
+    const png = Buffer.from([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+    const svgText = Buffer.from("<svg xmlns='http://www.w3.org/2000/svg'></svg>");
+
+    const fromTiff = await stageAttachmentBytes({ content: jpeg, filename: "converted.tiff", attachmentsDir });
+    const fromHeic = await stageAttachmentBytes({ content: jpeg, filename: "photo.heic", attachmentsDir });
+    const fromNoExt = await stageAttachmentBytes({ content: jpeg, filename: "clipboard", attachmentsDir });
+    const keepJpeg = await stageAttachmentBytes({ content: jpeg, filename: "photo.jpeg", attachmentsDir });
+    const pngAsJpg = await stageAttachmentBytes({ content: png, filename: "wrong.jpg", attachmentsDir });
+    const svgInTxt = await stageAttachmentBytes({ content: svgText, filename: "snippet.txt", attachmentsDir });
+
+    expect(path.extname(fromTiff.path)).toBe(".jpg");
+    expect(path.extname(fromHeic.path)).toBe(".jpg");
+    expect(path.extname(fromNoExt.path)).toBe(".jpg");
+    expect(path.extname(keepJpeg.path)).toBe(".jpeg");
+    expect(path.extname(pngAsJpg.path)).toBe(".png");
+    expect(path.extname(svgInTxt.path)).toBe(".txt");
+  });
 });
 
 describe("stageAttachmentCopy", () => {
@@ -241,6 +281,19 @@ describe("stageAttachmentCopy", () => {
     const projectRoot = path.dirname(path.dirname(attachmentsDir));
     expect(fs.existsSync(path.join(projectRoot, "evil.sh"))).toBe(false);
     expect(fs.existsSync(path.join(projectRoot, ".daex", "evil.sh"))).toBe(false);
+  });
+
+  it("refuses an empty image before copying but keeps empty non-image files", async () => {
+    const sourcePath = path.join(sourceDir, "empty.PNG");
+    await fs.promises.writeFile(sourcePath, "");
+    await expect(stageAttachmentCopy({ sourcePath, attachmentsDir })).rejects.toThrow(/empty/i);
+    const placeholder = path.join(sourceDir, ".gitkeep");
+    await fs.promises.writeFile(placeholder, "");
+    await expect(stageAttachmentCopy({ sourcePath: placeholder, filename: "picture.jpeg", attachmentsDir }))
+      .rejects.toThrow(/empty/i);
+    expect(fs.existsSync(attachmentsDir)).toBe(false);
+    const copy = await stageAttachmentCopy({ sourcePath: placeholder, attachmentsDir });
+    expect(fs.statSync(copy.path).size).toBe(0);
   });
 
   it("rejects a source above the file attachment ceiling before copying a byte", async () => {

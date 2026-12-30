@@ -1,0 +1,81 @@
+/* ── Lead thread status tint & helper dots ───────────────────────────────────
+ * Lead own-turn activity uses DAEX's shared ThinkingIndicator glyph tinted in
+ * the Lead's contrast-safe color. Zero custom icon morph, zero outline tracing,
+ * zero sweeping highlight, zero rAF.
+ */
+
+.ade-lead-activity-tint {
+  --ade-lead-emblem-fg: color-mix(in srgb, var(--ade-lead-color) 92%, white);
+  contain: layout style;
+}
+
+.ade-lead-activity-tint[data-lead-contrast="dark"] {
+  --ade-lead-emblem-fg: color-mix(in srgb, var(--ade-lead-color) 52%, white);
+}
+
+/* Light theme contrast preservation for every palette color, including Mint, Sky, Amber, Yellow, and Snow. */
+[data-theme="light"] .ade-lead-activity-tint {
+  --ade-lead-emblem-fg: color-mix(in srgb, var(--ade-lead-color) 72%, var(--color-fg));
+}
+
+[data-theme="light"] .ade-lead-activity-tint[data-lead-contrast="bright"] {
+  --ade-lead-emblem-fg: color-mix(in srgb, var(--ade-lead-color) 52%, var(--color-fg));
+}
+
+[data-theme="light"] .ade-lead-activity-tint[data-lead-contrast="pale"] {
+  --ade-lead-emblem-fg: color-mix(in srgb, var(--ade-lead-color) 20%, var(--color-fg));
+}
+
+/* Tint only the shared DAEX æ glyph in the Lead's color — matching normal threads,
+   where the glyph carries the accent and the label/sheen stay crisp neutral fg. */
+.ade-lead-activity-tint .ade-activity-glyph {
+  color: var(--ade-lead-emblem-fg);
+}
+
+/* Reduced motion: keep the resting frame, stop the loop and label glide. */
+.ade-lead-activity-tint[data-reduced-motion="true"] .ade-thinking-glyph-strip,
+.ade-lead-activity-tint[data-reduced-motion="true"] .ade-thinking-label,
+.ade-lead-activity-tint[data-reduced-motion="true"] .ade-thinking-sheen-window,
+.ade-lead-activity-tint[data-reduced-motion="true"] .ade-thinking-sheen-window::before {
+  animation: none;
+}
+
+.ade-lead-activity-tint[data-reduced-motion="true"] .ade-thinking-label-box {
+  transition: none;
+}
+
+/* The dots after a Lead's helpers-working line. Only `opacity` moves, stepped
+   to keep compositor cost minimal. */
+.ade-lead-dots {
+  display: inline-flex;
+  flex-shrink: 0;
+  margin-left: 1px;
+}
+
+.ade-lead-dots > span {
+  opacity: 0.25;
+  animation: ade-lead-dot 1.4s step-end infinite;
+}
+
+.ade-lead-dots > span:nth-child(2) {
+  animation-delay: 0.2s;
+}
+
+.ade-lead-dots > span:nth-child(3) {
+  animation-delay: 0.4s;
+}
+
+@keyframes ade-lead-dot {
+  0% { opacity: 0.25; }
+  10% { opacity: 0.5; }
+  20% { opacity: 0.8; }
+  30% { opacity: 1; }
+  40% { opacity: 0.8; }
+  50% { opacity: 0.5; }
+  60%, 100% { opacity: 0.25; }
+}
+
+.ade-lead-dots[data-still] > span {
+  animation: none;
+  opacity: 0.7;
+}

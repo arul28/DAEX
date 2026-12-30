@@ -1,12 +1,5 @@
-import type { Icon } from "@phosphor-icons/react";
-import { DeviceLoadingCard } from "../device/DeviceLoadingCard";
-import {
-  AppleDeviceIPadGlyph,
-  AppleDeviceIPhoneGlyph,
-  AppleDeviceTvGlyph,
-  AppleDeviceVisionGlyph,
-  AppleDeviceWatchGlyph,
-} from "../ui/appleIcons";
+import { AppleLogo } from "@phosphor-icons/react";
+import { DeviceLoadingCard, type DeviceBuildProgress, type DeviceShape } from "../device/DeviceLoadingCard";
 import { describeAppleError } from "./appleErrors";
 import type { AppleDeviceFamilyId } from "./appleDeviceFamily";
 
@@ -35,19 +28,19 @@ export function appleLoadingSubtitle(
     .join(" · ");
 }
 
-const FAMILY_GLYPH: Record<AppleDeviceFamilyId, Icon> = {
-  iphone: AppleDeviceIPhoneGlyph,
-  ipad: AppleDeviceIPadGlyph,
-  watch: AppleDeviceWatchGlyph,
-  tv: AppleDeviceTvGlyph,
-  vision: AppleDeviceVisionGlyph,
-  other: AppleDeviceIPhoneGlyph,
+const FAMILY_SHAPE: Record<AppleDeviceFamilyId, DeviceShape> = {
+  iphone: "phone",
+  ipad: "tablet",
+  watch: "watch",
+  tv: "tv",
+  vision: "headset",
+  other: "phone",
 };
 
 /**
  * The one screen between pressing Start and seeing the device (§B5): the
- * shared `DeviceLoadingCard` with the device's family glyph, and the copy of
- * round 2, unchanged.
+ * shared `DeviceLoadingCard` with the outline of the device's family, and the
+ * copy of round 2, unchanged.
  */
 export function AppleDeviceLoadingCard({
   name,
@@ -56,6 +49,7 @@ export function AppleDeviceLoadingCard({
   family,
   isNew = false,
   stage,
+  build,
   error,
   onRetry,
 }: {
@@ -67,6 +61,8 @@ export function AppleDeviceLoadingCard({
   model?: string | null;
   family: AppleDeviceFamilyId;
   stage: AppleLoadingStage;
+  /** An app that builds for the device meanwhile. */
+  build?: DeviceBuildProgress | null;
   /** Non-null turns the card into the failure state. */
   error?: unknown;
   onRetry: () => void;
@@ -74,13 +70,15 @@ export function AppleDeviceLoadingCard({
   return (
     <DeviceLoadingCard
       tool="apple"
-      glyph={FAMILY_GLYPH[family] ?? AppleDeviceIPhoneGlyph}
+      shape={FAMILY_SHAPE[family] ?? "phone"}
+      mark={AppleLogo}
       name={name}
       subtitle={appleLoadingSubtitle(model, runtime, isNew)}
       step={stage === "starting" ? "booting" : "streaming"}
       dataState={stage}
       slowAfterMs={APPLE_LOADING_SLOW_AFTER_MS}
       slowSentence={APPLE_LOADING_SLOW_SENTENCE}
+      build={build}
       failure={error != null ? { sentence: describeAppleError(error).sentence, onRetry } : null}
     />
   );

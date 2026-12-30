@@ -1,5 +1,6 @@
 import type { CancelEventWaitArgs, ChatEventWait, CreatedEventWait, CreateEventWaitArgs, ListEventWaitsArgs } from "../../../shared/chatEventWait";
 import { browserAttachmentUploader, supportsChunkedUploads } from "./attachmentUpload";
+import { readStagedImageInChunks } from "./attachmentDownload";
 import type { DeletedChatListResult, DeletedChatRemoveResult, DeletedChatReopenResult } from "../../../shared/types/deletedChats";
 import type { AgentCliTypeArgs, AgentCliTypeResult, ExternalSessionDetail, ResolveLaneBranchVarsResult } from "../../../shared/types";
 import type { ChatMentionSuggestResult } from "../../../shared/types/chatMentions";
@@ -50,6 +51,7 @@ import type {
   DraftCreateArgs,
   DraftDeleteArgs,
   DraftEntry,
+  DraftSendNowArgs,
   DraftUpdateArgs,
 } from "../../../shared/types/chat";
 import { deriveSmartLinkPreview } from "../../../shared/smartLinks";
@@ -63,8 +65,8 @@ import type {
 import { NO_SUBAGENT_CAPABILITY } from "../../../shared/subagentCapabilities";
 import type { AdapterInfra, AdeNamespace } from "./types";
 import { UnsupportedRemoteCommandError, type CommandCallOptions } from "./infra/commandCaller";
+import { openDomainScope, type DomainScope } from "./infra/domainReads";
 import { requestFileBlob } from "./infra/fileBlob";
-import { noteChatHistorySettled, noteChatHistoryStarted } from "./infra/bootPriority";
 import { chatEventDedupKey } from "./infra/chatEventDedup";
 import { chatSessionFromRemoteSummary } from "./infra/chatSessionShape";
 import { whenReconnected } from "./infra/reconnect";
@@ -94,14 +96,56 @@ const WEB_CHAT_PROJECT_SUBSCRIPTION_LIMIT = 8;
 /** An opened chat: the first row of its small snapshot, and the last row that its history read brought. */
 type ChatOpening = { snapshotStart: number | null; historyEnd: number | null };
 
+/**
+ * Chat writes that leave the session list as it is. Any other write can change
+ * a row (its title, state, markers or place), so a list read before is old.
+ */
+const WRITES_WITHOUT_ROW: ReadonlySet<string> = new Set([
+  "chat.warmupModel",
+  "chat.saveTempAttachment",
+  "chat.generateAutoLaneIdentity",
+  "chat.setParallelLaunchState",
+  "chat.setDeviceSource",
+  "chat.setDevicePick",
+  "chat.createDraft",
+  "chat.updateDraft",
+  "chat.deleteDraft",
+  "chat.claimDraft",
+  "chat.createThreadComment",
+  "chat.updateThreadComment",
+  "chat.deleteThreadComment",
+  "chat.reactToMessage",
+  "chat.syncGeminiVoiceState",
+  // Reads that go out as writes, so a refusal reaches the caller.
+  "chat.getFallbackChain",
+  "chat.resolveBranchVars",
+  "chat.validateCrossMachineSource",
+]);
+
 export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"agentChat"> {
-  const { client, commands, events, terminalRegistry } = infra;
+  const { client, commands, events, state, terminalRegistry } = infra;
   const chatSubscriptions = new Map<string, () => void>();
   // Insertion-ordered Set gives O(1) dedupe + O(1) FIFO eviction at 500 keys.
   const deliveredEventSet = new Set<string>();
   let visibleSessionId: string | null = null;
+  let disposed = false;
   // Follows that asked for a small first snapshot, named by their unsubscribe function.
   const smallFollows = new WeakMap<() => void, ChatOpening>();
+
+  /**
+   * Keeps a chat's title, model and lane for the first frame after a load. Its
+   * rows are not kept here: `cloudTranscriptDiskCache` saves them, scrubbed.
+   */
+  function saveChatSummary(scope: DomainScope | null, summary: AgentChatSessionSummary | null | undefined): void {
+    if (!disposed && summary?.sessionId) scope?.put("chatSummary", summary.sessionId, summary);
+  }
+
+  /** The host says that the chat is gone: its saved title must not come back after a load. */
+  function dropMissingChat(scope: DomainScope | null, args: Record<string, unknown>, history: unknown): void {
+    const answer = asRecord(history);
+    const sessionId = stringField(args, "sessionId");
+    if (sessionId && answer.sessionFound === false && answer.unavailable !== true) scope?.drop("chatSummary", sessionId);
+  }
 
   function emitChatEvent(payload: SyncChatEventPayload): void {
     const key = chatEventDedupKey(payload);
@@ -111,6 +155,13 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
       const oldest = deliveredEventSet.values().next().value;
       if (oldest === undefined) break;
       deliveredEventSet.delete(oldest);
+    }
+    // A listener reads again on these. That read must not join one sent
+    // before the change: its answer is the old one.
+    const { event } = payload;
+    if (event.type === "session_meta_updated") {
+      if (event.eventWaitsChanged) infra.commands.invalidateCache(["chat.listEventWaits"]);
+      if (event.reasoningEffort !== undefined || event.openCodeRecovery !== undefined) infra.commands.invalidateCache(["chat.getSummary", "chat.listSessions"]);
     }
     events.emit("agentChatEvent", payload);
   }
@@ -123,11 +174,16 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
     if (options.visible) visibleSessionId = sessionId;
     const existingUnsubscribe = chatSubscriptions.get(sessionId);
     if (existingUnsubscribe) {
-      // Map insertion order is the LRU order. A selected/reused chat should
-      // survive ahead of background chats visited earlier in this tab.
+      if (typeof client.hasChatSubscription !== "function" || client.hasChatSubscription(sessionId)) {
+        // Map insertion order is the LRU order. A selected/reused chat should
+        // survive ahead of background chats visited earlier in this tab.
+        chatSubscriptions.delete(sessionId);
+        chatSubscriptions.set(sessionId, existingUnsubscribe);
+        return;
+      }
+      // Client retired this stream during an in-place project switch; drop the
+      // stale entry so we re-subscribe when returning to the project.
       chatSubscriptions.delete(sessionId);
-      chatSubscriptions.set(sessionId, existingUnsubscribe);
-      return;
     }
     followChat(sessionId, options.historyFollows ? { firstMaxBytes: WEB_CHAT_OPENING_SNAPSHOT_MAX_BYTES } : {});
   }
@@ -145,9 +201,18 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
       oldest[1]();
     }
     const opening: ChatOpening | null = first.firstMaxBytes ? { snapshotStart: null, historyEnd: null } : null;
+    const boundProjectId = state.getProjectId();
+    const activeProjectId = client.getStatus().activeProjectId;
+    const explicitProjectId = boundProjectId && activeProjectId && boundProjectId !== activeProjectId
+      ? boundProjectId
+      : undefined;
     const unsubscribe = client.subscribeChat(
       sessionId,
-      { maxBytes: WEB_CHAT_INITIAL_SNAPSHOT_MAX_BYTES, ...first },
+      {
+        maxBytes: WEB_CHAT_INITIAL_SNAPSHOT_MAX_BYTES,
+        ...(explicitProjectId ? { projectId: explicitProjectId } : {}),
+        ...first,
+      },
       {
         // A non-resumed reconnect snapshot is the only payload carrying events
         // missed while the host was unavailable or its replay ring overflowed.
@@ -243,7 +308,19 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
     emitChatEvent(payload);
   }));
 
+  if (typeof client.onActiveProjectChanged === "function") {
+    infra.addDispose(client.onActiveProjectChanged(() => {
+      if (typeof client.hasChatSubscription !== "function") return;
+      for (const sessionId of [...chatSubscriptions.keys()]) {
+        if (!client.hasChatSubscription(sessionId)) {
+          chatSubscriptions.delete(sessionId);
+        }
+      }
+    }));
+  }
+
   infra.addDispose(() => {
+    disposed = true;
     for (const unsubscribe of chatSubscriptions.values()) unsubscribe();
     chatSubscriptions.clear();
   });
@@ -255,13 +332,25 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
     deliveredEventSet.clear();
   }));
 
+  // Only the capabilities read keeps its answer. Dropping every `chat.` read
+  // here would also drop the last answers that stand in while the link is down.
+  infra.addDispose(events.on("chatsInvalidated", () => {
+    commands.invalidateCache(["chat.getSessionCapabilities"]);
+  }));
+
   // A read carries a fallback; a mutation has none — its fallback could never
   // be resolved — so the two shapes stay disjoint at the wrapper too.
   const mutation = { idempotent: false } as const;
-  function call<T>(action: string, args: unknown, fallback: T, idempotent = true): Promise<T> {
+  const CAPABILITIES_READ_CACHE_TTL_MS = 15_000;
+  async function write<T>(action: string, args: unknown): Promise<T> {
+    const answer = await commands.call<T>(action, asRecord(args), mutation);
+    if (!WRITES_WITHOUT_ROW.has(action)) events.emit("chatRowWritten", null);
+    return answer;
+  }
+  function call<T>(action: string, args: unknown, fallback: T, idempotent = true, cacheTtlMs?: number): Promise<T> {
     return idempotent
-      ? commands.call<T>(action, asRecord(args), { fallback })
-      : commands.call<T>(action, asRecord(args), mutation);
+      ? commands.call<T>(action, asRecord(args), cacheTtlMs ? { fallback, cacheTtlMs } : { fallback })
+      : write<T>(action, args);
   }
 
   function callRequired<T>(
@@ -270,7 +359,7 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
     capability: "Scheduled work" | "Chat history" | "Chat" | "Usage limit" | "Usage",
     idempotent: boolean,
   ): Promise<T> {
-    if (!idempotent) return commands.call<T>(action, asRecord(args), mutation);
+    if (!idempotent) return write<T>(action, args);
     return commands.call<T>(action, asRecord(args), {
       fallback: () => {
         throw new Error(`${capability} action '${action}' is unavailable on the connected ${BRAND.NAME} host.`);
@@ -283,8 +372,13 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
   }
 
   /** A large one-off read: not kept as the reconnect fallback (see `retainLastRead`). */
-  function callLargeRead<T>(action: string, args: unknown, fallback: CommandCallOptions<T>["fallback"]): Promise<T> {
-    return commands.call<T>(action, asRecord(args), { fallback, retainLastRead: false });
+  function callLargeRead<T>(
+    action: string,
+    args: unknown,
+    fallback: CommandCallOptions<T>["fallback"],
+    joinInFlight?: false,
+  ): Promise<T> {
+    return commands.call<T>(action, asRecord(args), { fallback, retainLastRead: false, joinInFlight });
   }
 
   function callRequiredMutation<T>(action: string, args: unknown): Promise<T> {
@@ -330,19 +424,28 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
   };
   function voiceCommand<T>(key: keyof typeof voiceActions, args: unknown, pin: RuntimePinArg): Promise<T> {
     guardPin(key, pin);
-    return commands.call<T>(voiceActions[key], asRecord(args), mutation);
+    return write<T>(voiceActions[key], args);
   }
   const agentChat: AdeNamespace<"agentChat"> = {
     list: async (args?) => {
       // Session lists drive UI metadata only. Subscribing every result eagerly
       // replays each transcript tail and can block the selected chat's
       // hydration behind background sessions.
-      return await call<AgentChatSessionSummary[]>("chat.listSessions", args, []);
+      const scope = openDomainScope(infra);
+      const rows = await call<AgentChatSessionSummary[]>("chat.listSessions", args, []);
+      if (Array.isArray(rows)) {
+        for (const row of rows.slice(0, 24)) saveChatSummary(scope, row);
+      }
+      return rows;
     },
     getSummary: async (args, pin) => {
       guardPin("getSummary", pin);
-      const result = await call<AgentChatSessionSummary | null>("chat.getSummary", args, null);
+      const scope = openDomainScope(infra);
+      // No last good answer when the host is away: the pane holds its own, and
+      // takes this one for what the chat's computer says now.
+      const result = await commands.call<AgentChatSessionSummary | null>("chat.getSummary", asRecord(args), { fallback: null, retainLastRead: false, joinInFlight: false });
       ensureFromResult(result);
+      saveChatSummary(scope, result);
       return result;
     },
     // Both answer with an AgentChatSessionSummary; every caller consumes an
@@ -359,7 +462,8 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
       ensureFromResult(result);
       return chatSessionFromRemoteSummary(result);
     },
-    launchCli: async (args) => {
+    launchCli: async (args, pin) => {
+      guardPin("launchCli", pin);
       const result = await callRequiredMutation<AgentChatLaunchCliResult>("chat.launchCli", args);
       ensureFromResult(result);
       // The launch answers with ids, not a session summary; bind the pty so
@@ -437,8 +541,12 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
     drafts: {
       list: async (pin?: RuntimePinArg) => {
         guardPin("drafts.list", pin);
-        const result = await call<unknown>("chat.listDrafts", {}, []);
-        return Array.isArray(result) ? result as DraftEntry[] : [];
+        // Only a host response can confirm a draft is missing.
+        const result = await commands.call<unknown>("chat.listDrafts", {}, {
+          fallback: [], authoritative: true, retainLastRead: false,
+        });
+        if (!Array.isArray(result)) throw new Error("Invalid draft list.");
+        return result as DraftEntry[];
       },
       create: async (args: DraftCreateArgs, pin?: RuntimePinArg) => {
         guardPin("drafts.create", pin);
@@ -450,15 +558,15 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
       },
       update: async (args: DraftUpdateArgs, pin?: RuntimePinArg) => {
         guardPin("drafts.update", pin);
-        const result = await call<unknown>("chat.updateDraft", args, null);
+        const result = await callRequiredMutation<DraftEntry | null>("chat.updateDraft", args);
         return (result ?? null) as DraftEntry | null;
       },
       claim: async (args: DraftClaimArgs, pin?: RuntimePinArg) => {
         guardPin("drafts.claim", pin);
-        const result = await call<unknown>("chat.claimDraft", args, null);
+        const result = await callRequiredMutation<DraftEntry | null>("chat.claimDraft", args);
         return (result ?? null) as DraftEntry | null;
       },
-      sendNow: async (args: DraftDeleteArgs, pin?: RuntimePinArg) => {
+      sendNow: async (args: DraftSendNowArgs, pin?: RuntimePinArg) => {
         guardPin("drafts.sendNow", pin);
         return await callRequiredMutation<{ ok: boolean; error?: string }>("chat.sendDraftNow", args);
       },
@@ -606,6 +714,7 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
       const result = await callRequiredMutation<{ outcome?: AgentCliTypeResult["outcome"]; typedAtOnce?: boolean }>("chat.typeIntoCli", {
         sessionId: args.sessionId,
         text: args.text,
+        ...(args.attachments?.length ? { attachments: args.attachments } : {}),
         holdUntilFree: args.holdUntilFree === true,
         ...(args.clientMessageId ? { clientMessageId: args.clientMessageId } : {}),
       });
@@ -783,7 +892,10 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
     },
     delete: async (args: unknown, pin?: RuntimePinArg) => {
       guardPin("delete", pin);
+      const scope = openDomainScope(infra);
       const result = await call<{ recoverable?: unknown } | null | undefined>("chat.delete", args, undefined, false);
+      const deletedId = stringField(asRecord(args), "sessionId");
+      if (deletedId) scope?.drop("chatSummary", deletedId);
       // An older machine sends no `recoverable`: the caller keeps its Undo.
       return typeof result?.recoverable === "boolean" ? { recoverable: result.recoverable } : null;
     },
@@ -891,9 +1003,15 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
       guardPin("onEvent", pin);
       const removeEvents = events.on("agentChatEvent", listener as never);
       if (!options?.onResync) return removeEvents;
-      // The snapshot a reconnect brings is bounded, so it can miss part of a long gap.
+      // The snapshot a reconnect brings is bounded, so it can miss part of a
+      // long gap; returning from a hibernated background tab can also miss
+      // events if the socket stayed technically open while throttled.
       const removeReconnect = whenReconnected(client, options.onResync);
+      const removeForeground = typeof client.onForegroundResumed === "function"
+        ? client.onForegroundResumed(() => options.onResync?.())
+        : () => {};
       return () => {
+        removeForeground();
         removeReconnect();
         removeEvents();
       };
@@ -950,8 +1068,13 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
     },
     fileSearch: async (args: unknown, pin?: RuntimePinArg) => {
       guardPin("fileSearch", pin);
+      const record = asRecord(args);
+      // Empty-query fileSearch is only a desktop quick-open index warm ping.
+      // Over the web relay it would transfer a full file-request round-trip on
+      // every thread switch and compete with chat history hydration.
+      if (typeof record.query !== "string" || !record.query.trim()) return [];
       try {
-        const blob = await requestFileBlob(client, infra.state, "quickOpen", asRecord(args));
+        const blob = await requestFileBlob(client, infra.state, "quickOpen", record);
         return JSON.parse(blob.content);
       } catch {
         return [];
@@ -971,12 +1094,20 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
     },
     getSessionCapabilities: async (args, pin) => {
       guardPin("getSessionCapabilities", pin);
+      // A CLI handoff must ask the pinned host again at confirmation. Consume
+      // this renderer-only option here, keeping the existing wire contract.
+      if ("authoritative" in args && args.authoritative === true) {
+        return commands.call<AgentChatSessionCapabilities>("chat.getSessionCapabilities", { sessionId: args.sessionId }, {
+          authoritative: true, joinInFlight: false, retainLastRead: false,
+          fallback: () => { throw new Error("Couldn’t verify handoff support on this computer."); },
+        });
+      }
       return await call<AgentChatSessionCapabilities>("chat.getSessionCapabilities", args, {
         supportsSubagentInspection: false,
         supportsSubagentControl: false,
         supportsReviewMode: false,
         subagent: NO_SUBAGENT_CAPABILITY,
-      });
+      }, true, CAPABILITIES_READ_CACHE_TTL_MS);
     },
     saveTempAttachment: async (args: unknown, pin?: RuntimePinArg) => {
       guardPin("saveTempAttachment", pin);
@@ -996,11 +1127,24 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
       guardPin("getImageDataUrl", pin);
       // Chat attachments live in `.ade/attachments`, outside the artifact
       // file-request jail. Use the chat command that owns those paths instead.
-      return await callLargeRead<{ dataUrl: string }>("chat.getImageDataUrl", { path }, () => {
-        // Reject, never `{ dataUrl: "" }`: the attachment reader caches a
-        // resolved answer, so an empty one would outlive the reconnect.
-        throw new Error(`Image previews are unavailable on the connected ${BRAND.NAME} host.`);
-      });
+      const project = state.getProjectId();
+      const environment = client.getStatus().selectedEnvId;
+      const epoch = client.getLinkEpoch();
+      try {
+        return await callLargeRead<{ dataUrl: string }>("chat.getImageDataUrl", { path }, () => {
+          // Reject, never `{ dataUrl: "" }`: the attachment reader caches a
+          // resolved answer, so an empty one would outlive the reconnect.
+          throw new Error(`Image previews are unavailable on the connected ${BRAND.NAME} host.`);
+        });
+      } catch (error) {
+        if (!(error instanceof Error) || !("code" in error) || error.code !== "result_too_large"
+          || !commands.hasAction("chat.getAttachmentChunk")) throw error;
+        return readStagedImageInChunks(commands, path, () => {
+          guardPin("getImageDataUrl", pin);
+          if (!project || project !== state.getProjectId() || epoch !== client.getLinkEpoch()
+            || environment !== client.getStatus().selectedEnvId) throw new Error("Image download interrupted.");
+        });
+      }
     },
     resolveSmartLinkPreview: (args: unknown) => {
       const record = asRecord(args);
@@ -1021,8 +1165,8 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
         throw new UnsupportedRemoteCommandError("chat.openBundle");
       }
       const record = asRecord(args);
-      noteChatHistoryStarted();
-      return await followAndRead(stringField(record, "sessionId"), () => commands.call<AgentChatOpenBundleResult | null>(
+      const scope = openDomainScope(infra);
+      const bundle = await followAndRead(stringField(record, "sessionId"), () => commands.call<AgentChatOpenBundleResult | null>(
         "chat.openBundle",
         {
           ...record,
@@ -1035,19 +1179,21 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
             WEB_CHAT_INITIAL_HISTORY_MAX_BYTES,
           ),
         },
-        { fallback: null, retainLastRead: false },
-      ), (bundle) => bundle?.history).finally(noteChatHistorySettled);
+        // Its caller times the answer against its own send, so it takes no earlier one's.
+        { fallback: null, retainLastRead: false, joinInFlight: false },
+      ), (result) => result?.history);
+      saveChatSummary(scope, bundle?.summary);
+      dropMissingChat(scope, record, bundle?.history);
+      return bundle;
     },
     getEventHistory: async (args: unknown, pin?: RuntimePinArg) => {
       guardPin("getEventHistory", pin);
       const record = asRecord(args);
-      // AgentChatPane requests history when a session becomes visible. Metadata
-      // reads such as list/getSummary are also used for background rows, so this
-      // is the adapter's authoritative selected-session signal.
-      // The heavy startup reads wait for this read, and go once its answer
-      // has painted (bootPriority.ts).
-      noteChatHistoryStarted();
-      return await followAndRead(stringField(record, "sessionId"), () => callLargeRead(
+      // Foreground chat opens own the boot-priority gate as one logical open
+      // in AgentChatPane, so stale fallbacks and background maintenance reads
+      // never take priority from the active chat.
+      const scope = openDomainScope(infra);
+      const answer = await followAndRead(stringField(record, "sessionId"), () => callLargeRead(
         "chat.getChatEventHistory",
         {
           ...record,
@@ -1071,8 +1217,11 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
           truncated: false,
           sessionFound: false,
           unavailable: true,
-        }
-      ), (history) => history).finally(noteChatHistorySettled);
+        },
+        false,
+      ), (history) => history);
+      dropMissingChat(scope, record, answer);
+      return answer;
     },
     getEventHistoryPage: async (args: unknown, pin?: RuntimePinArg) => {
       guardPin("getEventHistoryPage", pin);

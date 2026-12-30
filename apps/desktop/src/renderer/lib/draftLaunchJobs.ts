@@ -75,6 +75,8 @@ export type NativeControlState = {
 };
 
 export type DraftLaunchSnapshot = {
+  /** Non-secret references as selected at Send, before any lane or file work. */
+  payer?: import("./connectionLaunch").DraftPayer;
   text: string;
   draft: string;
   modelId: string;

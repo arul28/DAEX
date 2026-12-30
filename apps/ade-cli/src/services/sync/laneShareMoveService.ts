@@ -1,3 +1,4 @@
+import { isLocalServiceDefect, reportBrainServiceProblem } from "../../sentry/brainServiceProblem";
 import { LaneShareError } from "./laneShareError";
 import { LANE_SHARE_GRANT_ID_PATTERN as GRANT_ID } from "../../../../desktop/src/shared/laneShareDirectory";
 import { cleanGitBranchName } from "../../../../desktop/src/shared/laneBranchName";
@@ -273,6 +274,14 @@ export function createLaneShareMoveService(options: {
     announce(record);
   };
 
+  // Only the detached local jobs swallow defects. Peer failures and command rejections have other owners.
+  const failLocalJob = (record: MoveRecord, step: "pack" | "land", error: unknown): void => {
+    if (!record.cancelled && !LANE_SHARE_MOVE_FINAL_STAGES.has(record.stage) && isLocalServiceDefect(error)) {
+      reportBrainServiceProblem("lane_share_move", `${step}_defect`);
+    }
+    end(record, "failed", errorText(error));
+  };
+
   const sweep = (): void => {
     const at = now();
     for (const record of [...moves.values()]) {
@@ -358,7 +367,7 @@ export function createLaneShareMoveService(options: {
       record.stage = "ready";
       announce(record);
     } catch (error) {
-      end(record, "failed", errorText(error));
+      failLocalJob(record, "pack", error);
     }
   };
 
@@ -494,7 +503,7 @@ export function createLaneShareMoveService(options: {
       record.result = { laneName: landed.laneName, shareBackGrantId: shareBack.grantId, note: joinNotes(landed.note, shareBack.note) };
       end(record, "done");
     } catch (error) {
-      end(record, "failed", errorText(error));
+      failLocalJob(record, "land", error);
     } finally {
       incoming?.dispose();
     }
@@ -625,7 +634,7 @@ export function createLaneShareMoveService(options: {
       record.result = { laneName: landed.laneName, shareBackGrantId: made.grantId, note: joinNotes(landed.note, made.note) };
       end(record, "done");
     } catch (error) {
-      end(record, "failed", errorText(error));
+      failLocalJob(record, "land", error);
     } finally {
       incoming?.dispose();
     }
@@ -1026,7 +1035,7 @@ export function createLaneShareMoveService(options: {
           record.branchName = prepared.payload.branchName;
           record.stage = "ready";
         } catch (error) {
-          end(record, "failed", errorText(error));
+          failLocalJob(record, "pack", error);
         }
       })();
       return { stage: record.stage, laneName: null, branchName: null, chatTitle: record.chatTitle, repoKey: record.repoKey };

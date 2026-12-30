@@ -17,6 +17,7 @@ import {
 } from "./agentChatService.testHarness";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createDynamicAcpModelDescriptor, getDefaultModelDescriptor, replaceDynamicAcpModelDescriptors } from "../../../shared/modelRegistry";
+import { createDefaultLeadConfig } from "../../../shared/lead";
 import { encodeRoutePresetId } from "../../../shared/harnessRoutes";
 import { acpCallNamesMcpTool, acpOwnToolReads, acpSessionGrantFor, acpToolCallOnlyReads } from "./acpHost/acpToolApproval";
 import * as acpModelDiscovery from "./acpHost/acpModelDiscovery";
@@ -287,28 +288,37 @@ describe("Antigravity chats", () => {
   };
 
   function open(onPrompt: (agent: MockAcpAgent, sessionId: string) => Promise<void> = async () => {}) {
-    const agent = createMockAcpAgent({ agentCapabilities: { loadSession: true } });
-    for (const method of ["session/new", "session/load", "session/resume"]) {
-      agent.on(method, () => ({ result: { sessionId: "agy-1", configOptions: [modelOption] } }));
-    }
-    for (const method of ["session/close", "session/set_config_option", "session/set_mode", "session/cancel"]) {
-      agent.on(method, () => ({ result: {} }));
-    }
-    agent.on("session/prompt", async (params) => {
-      await onPrompt(agent, (params as { sessionId: string }).sessionId);
-      return { result: { stopReason: "end_turn" } };
-    });
+    const makeAgent = () => {
+      const agent = createMockAcpAgent({ agentCapabilities: { loadSession: true, sessionCapabilities: { fork: {} } } });
+      for (const method of ["session/new", "session/load", "session/resume"]) {
+        agent.on(method, () => ({ result: { sessionId: "agy-1", configOptions: [modelOption] } }));
+      }
+      for (const method of ["session/close", "session/set_config_option", "session/set_mode", "session/cancel"]) {
+        agent.on(method, () => ({ result: {} }));
+      }
+      agent.on("session/prompt", async (params) => {
+        await onPrompt(agent, (params as { sessionId: string }).sessionId);
+        return { result: { stopReason: "end_turn" } };
+      });
+      return agent;
+    };
+    const agent = makeAgent();
+    const agents: MockAcpAgent[] = [];
     const pool = createAcpSessionPool();
     teardown.push(() => pool.disposeAll("test teardown"));
     const events: AgentChatEventEnvelope[] = [];
     const { service } = createService({
       onEvent: (event: AgentChatEventEnvelope) => events.push(event),
-      acpSpawnOverride: () => agent.child,
+      acpSpawnOverride: () => {
+        const next = agents.length ? makeAgent() : agent;
+        agents.push(next);
+        return next.child;
+      },
       acpSessionPool: pool,
     });
     teardown.push(() => { void service.disposeAll(); });
     const ofType = (type: string) => events.map(({ event }) => event as Record<string, any>).filter((event) => event.type === type);
-    const prompts = (): string[] => agent.received
+    const prompts = (): string[] => agents.flatMap((process) => process.received)
       .filter((entry) => entry.method === "session/prompt")
       .map((entry) => (entry.params as { prompt: Array<{ type: string; text?: string }> }).prompt
         .map((block) => block.text ?? "").join(""));
@@ -318,11 +328,216 @@ describe("Antigravity chats", () => {
       await vi.waitFor(() => expect(ofType("done").length).toBe(before + 1), { timeout: 10_000 });
       return ofType("done").at(-1)!;
     };
-    return { service, ofType, prompts, turn };
+    return { agent, service, ofType, prompts, turn };
   }
+
+  it("recovers interrupted private home setup without claiming unknown history or links", async () => {
+    const { antigravityChatCliDir, prepareAntigravityChatHome } = await import("./antigravityChatHome");
+    const machine = path.join(tmpRoot, "interrupted");
+    const home = path.dirname(antigravityChatCliDir(machine, "session", "project-1", "default")!);
+    const prepare = () => prepareAntigravityChatHome(machine, "session", "project-1");
+    const failure = Object.assign(new Error("marker write failed"), { code: "EACCES" });
+    const write = vi.spyOn(fs, "writeFileSync").mockImplementationOnce(() => { throw failure; });
+    try {
+      expect(prepare).toThrow(failure);
+      expect(fs.existsSync(home)).toBe(false);
+    } finally {
+      write.mockRestore();
+    }
+
+    const other = fs.mkdtempSync(path.join(machine, "other-"));
+    fs.symlinkSync(other, home, process.platform === "win32" ? "junction" : "dir");
+    expect(prepare).toThrow();
+    expect(fs.readdirSync(other)).toEqual([]);
+    fs.unlinkSync(home);
+    fs.mkdirSync(home);
+    const history = path.join(home, "unknown");
+    fs.writeFileSync(history, "keep");
+    expect(prepare).toThrow();
+    expect(fs.readFileSync(history, "utf8")).toBe("keep");
+    fs.unlinkSync(history);
+    expect(prepare()).toBe(home);
+    expect(fs.readdirSync(home)).toHaveLength(1);
+    expect(prepare()).toBe(home);
+  });
+
+  it("sweeps only stale private Antigravity homes owned by this project and missing their session", async () => {
+    const { prepareAntigravityChatHome, removeAntigravityChatHome, sweepAntigravityChatHomes } = await import("./antigravityChatHome");
+    const machine = path.join(tmpRoot, "sweep");
+    const oldHome = (id: string, project = "project-1") => {
+      const home = prepareAntigravityChatHome(machine, id, project);
+      for (const marker of fs.readdirSync(home)) fs.utimesSync(path.join(home, marker), 1, 1);
+      return home;
+    };
+    const stale = oldHome("stale");
+    const active = oldHome("active");
+    const other = oldHome("stale", "project-2");
+    expect(other).not.toBe(stale);
+    const shared = oldHome("shared");
+    fs.writeFileSync(path.join(shared, ".daex-project-other"), "");
+    await removeAntigravityChatHome(machine, "shared", "project-1");
+    await removeAntigravityChatHome(machine, "stale", "unrelated");
+    expect(fs.existsSync(stale)).toBe(true);
+    const recent = prepareAntigravityChatHome(machine, "recent", "project-1");
+    const linked = oldHome("linked");
+    fs.symlinkSync(active, path.join(linked, "antigravity-cli"), process.platform === "win32" ? "junction" : "dir");
+    await sweepAntigravityChatHomes(machine, "project-1", () => ["active"]);
+    expect(fs.existsSync(stale)).toBe(false);
+    expect([active, other, recent, linked, shared].every(dir => fs.existsSync(dir))).toBe(true);
+  });
+
+  it("keeps the project marker through a locked Antigravity delete and retries without blocking other orphans", async () => {
+    const { prepareAntigravityChatHome, removeAntigravityChatHome, sweepAntigravityChatHomes } = await import("./antigravityChatHome");
+    const { getMachineMainLogger } = await import("../logging/machineLogger");
+    const machine = path.join(tmpRoot, "locked-homes");
+    const homes = ["first", "second"].map(id => {
+      const home = prepareAntigravityChatHome(machine, id, "project-1");
+      const marker = path.join(home, fs.readdirSync(home)[0]!);
+      fs.utimesSync(marker, 1, 1);
+      fs.mkdirSync(path.join(home, "antigravity-cli"));
+      return { home, marker };
+    });
+    const warn = vi.spyOn(getMachineMainLogger(), "warn").mockImplementation(() => {});
+    const rm = fs.promises.rm;
+    // Fail the direct delete and the first sweep candidate, in either directory order.
+    let failures = 2;
+    const remove = vi.spyOn(fs.promises, "rm").mockImplementation(async (file, options) => {
+      if (failures && homes.some(({ home }) => file === path.join(home, "antigravity-cli"))) {
+        failures--;
+        throw Object.assign(new Error("private path"), { code: "EACCES" });
+      }
+      return rm(file, options);
+    });
+    try {
+      await expect(removeAntigravityChatHome(machine, "first", "project-1")).rejects.toMatchObject({ code: "EACCES" });
+      expect(fs.existsSync(homes[0]!.marker)).toBe(true);
+      await sweepAntigravityChatHomes(machine, "project-1", () => []);
+      expect(warn).toHaveBeenCalledWith("agent_chat.antigravity_home_sweep_entry_failed", { reason: "EACCES" });
+      expect(homes.filter(({ marker }) => fs.existsSync(marker))).toHaveLength(1);
+      await sweepAntigravityChatHomes(machine, "project-1", () => []);
+      expect(homes.some(({ home }) => fs.existsSync(home))).toBe(false);
+    } finally {
+      remove.mockRestore();
+      warn.mockRestore();
+    }
+  });
+
+  it("never starts an unbound Cloud chat or resume on a legacy machine Gemini key selection", async () => {
+    vi.stubEnv("DAEX_CLOUD_INSTANCE_ID", "cloudbox01");
+    teardown.push(() => vi.unstubAllEnvs());
+    const keys = await import("../ai/apiKeyStore");
+    const key = {
+      provider: "antigravity-gemini", credentialId: "default", label: "Gemini", source: "store" as const,
+      createdAt: "", updatedAt: "", useForCloudChats: false,
+    };
+    const summary = vi.spyOn(keys, "getApiCredentialSummary").mockReturnValue(key);
+    vi.spyOn(keys, "getApiCredentialKey").mockReturnValue("fixture");
+    const dir = path.join(path.dirname(tmpRoot), ".gemini", "antigravity-cli");
+    fs.mkdirSync(dir, { recursive: true });
+    const { service, agent, turn } = open();
+    const args = { laneId: "lane-1", provider: "antigravity", model: "gemini-4-neon", modelId: "antigravity/gemini-4-neon" } as const;
+    const session = await service.createSession(args);
+    fs.writeFileSync(path.join(dir, "settings.json"), JSON.stringify({ auth: { type: "gemini-api-key" } }));
+    await expect(service.createSession(args)).rejects.toThrow(/Gemini API key/);
+    expect((await turn(session.id, "first")).status).toBe("failed");
+    summary.mockReturnValue({ ...key, rejectedAt: new Date().toISOString() });
+    await expect(service.resumeSession({ sessionId: session.id })).rejects.toThrow(/Gemini API key/);
+    summary.mockReturnValue({ ...key, useForCloudChats: true });
+    await expect(service.createSession({ ...args, disableAutomaticApiKey: true })).rejects.toThrow(/Gemini API key/);
+    expect(agent.received).toEqual([]);
+    summary.mockReturnValue({ ...key, keyVersion: "a".repeat(32) });
+    await expect(service.createSession({ ...args, credentialId: "default", cloudKeyVersion: "b".repeat(32) })).rejects.toThrow(/key changed/);
+    const bound = await service.createSession({ ...args, credentialId: "default", cloudKeyVersion: "a".repeat(32) });
+    expect((await turn(bound.id, "explicit key")).status).toBe("completed");
+    // The harness reuses session ids. Finish closing every row before the next fixture.
+    await service.disposeAll();
+  });
+
+  it("reports a rejected Cloud Gemini key against the version that sent the prompt and stops a rejected warm chat", async () => {
+    vi.stubEnv("DAEX_CLOUD_INSTANCE_ID", "cloudbox01");
+    teardown.push(() => vi.unstubAllEnvs());
+    const keys = await import("../ai/apiKeyStore");
+    const key = {
+      provider: "antigravity-gemini", credentialId: "default", label: "Gemini", source: "store" as const,
+      createdAt: "", updatedAt: "", keyVersion: "a".repeat(32), useForCloudChats: false,
+    };
+    const summary = vi.spyOn(keys, "getApiCredentialSummary").mockReturnValue(key);
+    vi.spyOn(keys, "getApiCredentialKey").mockReturnValue("fixture");
+    const reject = vi.spyOn(await import("../ai/accountProviderKeys"), "markProviderApiKeyRejected").mockResolvedValue(false);
+    const { service, agent, turn, ofType, prompts } = open();
+    agent.on("session/prompt", () => {
+      summary.mockReturnValue({ ...key, keyVersion: "b".repeat(32) });
+      return { error: { code: -32000, message: "API key not valid. API_KEY_INVALID (private detail)" } };
+    });
+    const chat = await service.createSession({
+      laneId: "lane-1", provider: "antigravity", model: "gemini-4-neon", modelId: "antigravity/gemini-4-neon",
+      credentialId: "default", cloudKeyVersion: key.keyVersion,
+    });
+    expect((await turn(chat.id, "on the first key")).status).toBe("failed");
+    expect(reject).toHaveBeenCalledWith({
+      provider: key.provider, credentialId: key.credentialId, expectedKeyVersion: key.keyVersion, reason: "invalid_api_key",
+    });
+    expect(ofType("error").at(-1)?.errorInfo?.credentialFailure).toBe("invalid_api_key");
+    expect(JSON.stringify(ofType("error"))).not.toContain("private detail");
+    summary.mockReturnValue({ ...key, rejectedAt: new Date().toISOString() });
+    expect((await turn(chat.id, "blocked")).status).toBe("failed");
+    expect(prompts()).toHaveLength(1);
+    await service.disposeAll();
+  });
+
+  it.each([false, true])("preserves a private Gemini fork and waits for exit before deleting the parent (stale Cloud environment %s)", async dedicated => {
+    const keys = await import("../ai/apiKeyStore");
+    const summary = vi.spyOn(keys, "getApiCredentialSummary").mockReturnValue({
+      provider: "antigravity-gemini", credentialId: "default", label: "Gemini", source: "store", createdAt: "", updatedAt: "",
+      ...(dedicated ? { useForCloudChats: false, useWhenSignedOut: false } : {}),
+    });
+    if (dedicated) {
+      vi.stubEnv("DAEX_CLOUD_INSTANCE_ID", "cloudbox01");
+      vi.stubEnv("GEMINI_API_KEY", "different-cloud-key");
+    }
+    const secret = vi.spyOn(keys, "getApiCredentialKey").mockReturnValue("test-gemini");
+    teardown.push(() => summary.mockRestore(), () => secret.mockRestore());
+    const { antigravityChatCliDir } = await import("./antigravityChatHome");
+    const machineDir = path.join(tmpRoot, "private-agy-test");
+    vi.stubEnv("ADE_HOME", machineDir);
+    teardown.push(() => vi.unstubAllEnvs());
+    const { loadNodeSqlite } = await import("../projects/readOnlySqlite");
+    const { DatabaseSync } = loadNodeSqlite();
+    const { service, agent, turn } = open();
+    const modelId = "antigravity/gemini-4-neon";
+    const source = await service.createSession({
+      laneId: "lane-1", provider: "antigravity", model: "gemini-4-neon", modelId, credentialId: "default",
+    });
+    const parent = antigravityChatCliDir(machineDir, source.id, "project-1", source.credentialId)!;
+    const forkId = "8d0c5a1e-0000-4000-8000-000000000003";
+    agent.on("session/fork", () => {
+      fs.mkdirSync(path.join(parent, "conversations"), { recursive: true });
+      const log = new DatabaseSync(path.join(parent, "conversations", forkId + ".db"));
+      log.exec("CREATE TABLE history(text TEXT); INSERT INTO history VALUES ('before fork')");
+      log.close();
+      return { result: { sessionId: forkId } };
+    });
+    await turn(source.id, "start");
+    const { session } = await service.handoffSession({ sourceSessionId: source.id, mode: "fork", targetModelId: modelId });
+    const fork = antigravityChatCliDir(machineDir, session.id, "project-1", session.credentialId)!;
+    let parentPresentAtExit = false;
+    agent.child.once("exit", () => { parentPresentAtExit = fs.existsSync(parent); });
+    await service.deleteSession({ sessionId: source.id });
+    expect(parentPresentAtExit).toBe(true);
+    expect(fs.existsSync(parent)).toBe(false);
+    const copy = new DatabaseSync(path.join(fork, "conversations", forkId + ".db"), { readOnly: true });
+    try {
+      expect(copy.prepare("SELECT text FROM history").get()?.text).toBe("before fork");
+    } finally {
+      copy.close();
+    }
+    await service.deleteSession({ sessionId: session.id });
+    expect(fs.existsSync(fork)).toBe(false);
+  });
 
   it("runs a call allowed for the chat without a card, and asks for every other call", async () => {
     const calls = [
+      { CommandLine: "npm test", toolSummary: "Allow just this call" },
       { CommandLine: "npm test", toolSummary: "Run the tests" },
       { CommandLine: "npm test", toolSummary: "Run them again" },
       { CommandLine: "npm test && git push" },
@@ -346,14 +561,140 @@ describe("Antigravity chats", () => {
       await vi.waitFor(() => expect(ofType("approval_request")).toHaveLength(card));
       await service.respondToInput({ sessionId, itemId: ofType("approval_request")[card - 1]!.itemId, decision });
     };
-    await answer(1, "accept_for_session");
-    // The second call is the one the person allowed: the next card is the third call's.
-    await answer(2, "decline");
+    await vi.waitFor(() => expect(ofType("approval_request")).toHaveLength(1));
+    await service.respondToInput({
+      sessionId, itemId: "call-0", decision: "accept_for_session", answers: { decision: "allow" },
+    });
+    // An explicit once wins. Only the next generic session button covers a repeat.
+    await answer(2, "accept_for_session");
     await answer(3, "decline");
+    await vi.waitFor(() => expect(ofType("approval_request")).toHaveLength(4));
+    await service.respondToInput({ sessionId, itemId: "call-4", decision: "accept", responseText: "deny" });
     await vi.waitFor(() => expect(ofType("done")).toHaveLength(1));
     await send;
-    expect(ofType("approval_request").map((event) => event.itemId)).toEqual(["call-0", "call-2", "call-3"]);
-    expect(answers).toEqual(["allow", "allow", "deny", "deny"].map((optionId) => ({ outcome: { outcome: "selected", optionId } })));
+    expect(ofType("approval_request").map((event) => event.itemId)).toEqual(["call-0", "call-1", "call-3", "call-4"]);
+    expect(ofType("pending_input_resolved")).toContainEqual(expect.objectContaining({ itemId: "call-4", resolution: "declined" }));
+    expect(answers).toEqual(["allow", "allow", "allow", "deny", "deny"].map((optionId) => ({ outcome: { outcome: "selected", optionId } })));
+  });
+
+  it("keeps an ACP remembered-only approval pending until a real option is chosen", async () => {
+    const answers: unknown[] = [];
+    const { service, ofType } = open(async (agent, sessionId) => {
+      answers.push(await agent.callClient("session/request_permission", {
+        sessionId, toolCall: { toolCallId: "remember", title: "run_command", kind: "execute", rawInput: { CommandLine: "npm test" } },
+        options: [{ optionId: "save-rule", name: "Always allow", kind: "allow_always" },
+          { optionId: "deny", name: "Deny", kind: "reject_once" }],
+      }));
+    });
+    const { id: sessionId } = await service.createSession({
+      laneId: "lane-1", provider: "antigravity", model: "gemini-4-neon", modelId: "antigravity/gemini-4-neon", acpPermissionMode: "default",
+    });
+    const send = service.sendMessage({ sessionId, text: "test it" });
+    await vi.waitFor(() => expect(ofType("approval_request")).toHaveLength(1));
+    const reply = { sessionId, itemId: "remember", decision: "accept" } as const;
+    await expect(service.respondToInput({ ...reply, responseText: "save-rule" })).rejects.toMatchObject({ adeExpected: "user" });
+    expect(service.listPendingInputs({ sessionId }).requests).toContainEqual(expect.objectContaining({ itemId: reply.itemId }));
+    expect(ofType("pending_input_resolved")).toHaveLength(0);
+    expect(answers).toHaveLength(0);
+    await service.respondToInput({ ...reply, answers: { decision: "save-rule" } });
+    await send;
+    await vi.waitFor(() => expect(answers).toEqual([{ outcome: { outcome: "selected", optionId: "save-rule" } }]));
+    expect(ofType("pending_input_resolved").map((event) => event.resolution)).toEqual(["accepted"]);
+  });
+
+  // agy stops waiting on a subagent's question after a minute, sends no cancel, and ignores a later answer.
+  it("closes a subagent's question that agy stopped waiting on, and lets a late answer send and save nothing", async () => {
+    const childCall = "0f3c2a1b-1111-4222-8333-444455556666:call-1";
+    const rawInput = { CommandLine: "npm test" };
+    const options = [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }];
+    const answered: string[] = [];
+    let timeOut = () => {};
+    let goOn = () => {};
+    const { service, ofType } = open(async (agent, sessionId) => {
+      const ask = (toolCallId: string) => agent.callClient("session/request_permission", {
+        sessionId, toolCall: { toolCallId, title: "run_command", kind: "execute", rawInput }, options,
+      }).then(() => { answered.push(toolCallId); });
+      timeOut = () => {
+        agent.emitUpdate(sessionId, { sessionUpdate: "tool_call_update", toolCallId: childCall, status: "in_progress" });
+        agent.emitUpdate(sessionId, {
+          sessionUpdate: "tool_call_update", toolCallId: childCall, status: "failed",
+          content: [{ type: "content", content: { type: "text", text: "Permission prompt timed out waiting for user response after 60s" } }],
+        });
+      };
+      goOn = () => {
+        for (let index = 0; index < 600; index += 1) {
+          agent.emitUpdate(sessionId, { sessionUpdate: "tool_call", toolCallId: `later-${index}`, title: "view_file", kind: "read", status: "completed" });
+        }
+      };
+      void ask(childCall);
+      // The same command, asked by the main agent: "Allow for this chat" on the late card must not cover it.
+      await vi.waitFor(() => expect(ofType("pending_input_resolved")).toHaveLength(1));
+      await ask("main-call");
+    });
+    const { id: sessionId } = await service.createSession({
+      laneId: "lane-1", provider: "antigravity", model: "gemini-4-neon", modelId: "antigravity/gemini-4-neon", acpPermissionMode: "default",
+    });
+    const send = service.sendMessage({ sessionId, text: "test it" });
+    await vi.waitFor(() => expect(ofType("approval_request")).toHaveLength(1));
+    timeOut();
+    await vi.waitFor(() => expect(ofType("approval_request")).toHaveLength(2));
+    const [child, main] = ofType("approval_request").map((event) => event.detail.request);
+    expect(child).toMatchObject({ subagent: { key: childCall.split(":")[0] }, providerMetadata: { timeLimit: { waitsMs: 60_000 } } });
+    expect([main.subagent, main.providerMetadata?.timeLimit]).toEqual([undefined, undefined]);
+    // The late answer also finds the receipt once newer work has pushed it out of the short history window.
+    goOn();
+    await vi.waitFor(() => expect(ofType("tool_result").length).toBeGreaterThanOrEqual(600));
+
+    await expect(service.respondToInput({ sessionId, itemId: childCall, decision: "accept_for_session" })).rejects.toThrow("timed out");
+    await service.respondToInput({ sessionId, itemId: "main-call", decision: "decline" });
+    await vi.waitFor(() => expect(ofType("done")).toHaveLength(1));
+    await send;
+    expect(ofType("pending_input_resolved").filter((event) => event.itemId === childCall))
+      .toEqual([expect.objectContaining({ resolution: "cancelled", answers: { __closed: "timed_out" } })]);
+    expect(answered).toEqual(["main-call"]);
+  });
+
+  // The start that heard the question is replaced, so nothing hears agy stop waiting on it.
+  it("refuses a late answer on a question that a replaced start passed on, and saves no grant", async () => {
+    const childCall = "0f3c2a1b-1111-4222-8333-444455556666:call-1";
+    const ask = {
+      sessionId: "agy-1",
+      toolCall: { toolCallId: childCall, title: "run_command", kind: "execute", rawInput: { CommandLine: "npm test" } },
+      options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }],
+    };
+    const { agent, service, ofType, turn } = open();
+    const { id: sessionId } = await service.createSession({
+      laneId: "lane-1", provider: "antigravity", model: "gemini-4-neon", modelId: "antigravity/gemini-4-neon", acpPermissionMode: "default",
+    });
+    await turn(sessionId, "one");
+    const reopened: Array<() => void> = [];
+    const answer = { result: { sessionId: "agy-1", configOptions: [modelOption] } };
+    for (const method of ["session/load", "session/resume"]) {
+      agent.on(method, () => new Promise((resolve) => { reopened.push(() => resolve(answer)); }));
+    }
+    await service.updateSession({ sessionId, acpPermissionMode: "auto-edit" });
+    const first = service.sendMessage({ sessionId, text: "two" }).catch(() => undefined);
+    await vi.waitFor(() => expect(reopened).toHaveLength(1));
+    let answered: unknown = null;
+    void agent.callClient("session/request_permission", ask).then((value) => { answered = value; });
+    await service.restartSession({ sessionId, stopFirst: true });
+    reopened[0]!();
+    await first;
+    // The next start gets the question. The message itself waits behind the card.
+    void service.sendMessage({ sessionId, text: "three" }).catch(() => undefined);
+    await vi.waitFor(() => expect(reopened).toHaveLength(2));
+    reopened[1]!();
+    await vi.waitFor(() => expect(ofType("approval_request")).toHaveLength(1));
+    const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 61_000);
+    try {
+      await expect(service.respondToInput({ sessionId, itemId: childCall, decision: "accept_for_session" })).rejects.toThrow("timed out");
+    } finally { now.mockRestore(); }
+    expect(ofType("pending_input_resolved").map((event) => event.answers)).toEqual([{ __closed: "timed_out" }]);
+    await vi.waitFor(() => expect(answered).toEqual({ outcome: { outcome: "cancelled" } }));
+    // The same command asks again: no grant was saved.
+    void agent.callClient("session/request_permission", { ...ask, toolCall: { ...ask.toolCall, toolCallId: "main-call" } });
+    await vi.waitFor(() => expect(ofType("approval_request")).toHaveLength(2));
+    await service.respondToInput({ sessionId, itemId: "main-call", decision: "decline" });
   });
 
   it("runs a read in plan mode without a card, except when the host's policy asks", async () => {
@@ -473,6 +814,68 @@ describe("Antigravity chats", () => {
     await turn(session.id, "and now?");
     expect(prompts().at(-1)).toContain("OLD-START");
     expect(readPersistedChatState(session.id).pendingTranscriptReplay ?? null).toBeNull();
+  });
+
+  it("gives an Antigravity Lead its missed reports only in bytes that the message leaves free, once", async () => {
+    let started = false;
+    let hold: Promise<void> | null = null;
+    const { agent, service, ofType, prompts, turn } = open(async () => { await hold; });
+    agent.on("session/new", () => started
+      ? { result: { sessionId: "agy-1", configOptions: [modelOption] } }
+      : { error: { code: -32603, message: "The agent did not start." } });
+    const lead = await service.createSession({
+      laneId: "lane-1", provider: "antigravity", model: "gemini-4-neon", modelId: "antigravity/gemini-4-neon",
+      lead: createDefaultLeadConfig({ seed: "missed" }),
+    });
+    const report = async (child: string, summary: string) => {
+      const before = ofType("done").length;
+      await service.deliverExternalChildCompletion({
+        parentSessionId: lead.id, childSessionId: child, childTitle: child, childProvider: "claude",
+        spawnKind: "subagent", resultStatus: "completed", summary, wakeText: summary,
+        spawnCompletion: { childSessionId: child, childTitle: child, childTurnId: `turn-${child}`, spawnKind: "subagent", status: "completed", summary },
+      });
+      await vi.waitFor(() => expect(ofType("done")).toHaveLength(before + 1), { timeout: 10_000 });
+      expect(ofType("done").at(-1)!.status).toBe("failed");
+    };
+    // More bytes than characters: a room counted in characters would take this one.
+    const large = `RESULT large ${"é".repeat(1_400)}`;
+    await report("large", large);
+    await report("small", "RESULT small");
+    expect(prompts()).toEqual([]);
+    started = true;
+
+    // A command stays first in its prompt. A message queued behind it starts the next turn.
+    let release = () => {};
+    hold = new Promise<void>((resolve) => { release = resolve; });
+    await service.sendMessage({ sessionId: lead.id, text: "/status" });
+    await vi.waitFor(() => expect(prompts()).toHaveLength(1), { timeout: 10_000 });
+    const notes = path.join(tmpRoot, "notes.txt");
+    const file = `FILE ${"ñ".repeat(500)} END`;
+    fs.writeFileSync(notes, file);
+    // Leaves about 2,000 bytes: room for the small report only.
+    const message = `START ${"ü".repeat(94_250)} END`;
+    expect(await service.steer({ sessionId: lead.id, text: message, attachments: [{ path: notes, type: "file" }] }))
+      .toMatchObject({ queued: true });
+    release();
+    await vi.waitFor(() => expect(prompts()).toHaveLength(2), { timeout: 10_000 });
+    await vi.waitFor(() => expect(ofType("done").at(-1)!.status).toBe("completed"));
+    await turn(lead.id, "short");
+    await turn(lead.id, "again");
+
+    const [command, queued, short, again] = prompts();
+    expect(command).toContain("/status");
+    expect(command).not.toContain("RESULT");
+    expect(queued!.match(/RESULT \w+/g)).toEqual(["RESULT small"]);
+    expect(queued).toContain(message);
+    expect(queued).toContain(file);
+    expect(Buffer.byteLength(queued!, "utf8")).toBeLessThanOrEqual(ANTIGRAVITY_PROMPT_MAX_BYTES);
+    expect(short!.match(/RESULT \w+/g)).toEqual(["RESULT large"]);
+    expect(short).toContain(large);
+    expect(again).not.toContain("RESULT");
+    // The reports added no rows: each has its own, and the message reads as sent.
+    const rows = ofType("user_message").map((event) => event.text);
+    for (const text of [large, "RESULT small"]) expect(rows.filter((row) => row.includes(text))).toHaveLength(1);
+    expect(rows).toContain(message);
   });
 
   it("refuses a model the account does not have, at creation and before a turn, and runs the default and listed ones", async () => {

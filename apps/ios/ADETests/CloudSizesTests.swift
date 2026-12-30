@@ -290,6 +290,51 @@ final class CloudSizesTests: XCTestCase {
 
   /// The end of a move is told to the asking chat on the new computer: the old one is deleted, so an
   /// answer sent there never arrives and the agent waits for it.
+  func testSessionActionsSurviveParentTurnWithoutBecomingAnswerableQuestions() {
+    func request(_ id: String, _ metadata: String, _ sequence: Int) -> WorkChatEnvelope {
+      let detail = #"{"request":{"kind":"structured_question","blocking":true,"questions":[],"providerMetadata":\#(metadata)}}"#
+      return WorkChatEnvelope(
+        sessionId: "parent", timestamp: "", sequence: sequence,
+        event: .approvalRequest(description: id, detail: detail, itemId: id, turnId: "t")
+      )
+    }
+    let events = [
+      request("open", #"{"cliWaitSessionId":"child"}"#, 1),
+      request("launch", #"{"cliWaitSessionId":"launch","cloudLaunchSignIn":{"launchId":"launch","instanceId":"box","machineKey":null,"laneName":null,"signIn":{"provider":"codex","kind":"device","jobId":"job"}}}"#, 2),
+      request("hold", #"{"cliCard":{"cardId":"handoff","variant":"tool_handoff","toolHold":{"kind":"ios","holdId":"h","phase":"waiting"}}}"#, 3),
+      request("size", #"{"cliCard":{"cardId":"cloud-tier-request:r","variant":"cloud_tier_request","rows":[{"key":"tier_request_size","text":"Large","detail":"large"},{"key":"tier_request_computer","text":"Computer","detail":"box"}]}}"#, 4),
+      WorkChatEnvelope(
+        sessionId: "parent", timestamp: "", sequence: 5,
+        event: .done(status: "completed", summary: "", usage: nil, turnId: "t", model: nil, modelId: nil)
+      ),
+    ]
+    let items = derivePendingWorkInputs(from: events)
+    guard items.count == 4,
+          case .sessionCard(_, _, .openSession("child")) = items[0],
+          case .sessionCard(_, _, .signIn(let launch)) = items[1],
+          case .sessionCard(_, _, .display(let hold)) = items[2],
+          case .sessionCard(_, _, .display(let size)) = items[3] else {
+      return XCTFail("Session actions must keep their own destination and never submit a generic answer")
+    }
+    XCTAssertEqual(launch.instanceId, "box")
+    XCTAssertEqual(launch.signIn.jobId, "job")
+    XCTAssertEqual(hold.toolHold?.holdId, "h")
+    XCTAssertEqual(WorkCloudTierRequestFacts(size)?.requestId, "r")
+    XCTAssertFalse(workChatComposerBlocksFreeformInput(items))
+    let next = derivePendingWorkInputs(from: events + [
+      WorkChatEnvelope(
+        sessionId: "parent", timestamp: "", sequence: 6,
+        event: .pendingInputResolved(itemId: "open", resolution: "accepted", turnId: "t")
+      ),
+      WorkChatEnvelope(
+        sessionId: "parent", timestamp: "", sequence: 7,
+        event: .approvalRequest(description: "Proceed?", detail: nil, itemId: "approval", turnId: "next")
+      ),
+    ])
+    XCTAssertEqual(next.map(\.itemId), ["launch", "hold", "size", "approval"])
+    XCTAssertTrue(workChatComposerBlocksFreeformInput(next))
+  }
+
   func testTheAskingChatIsToldOnTheComputerItMovedTo() throws {
     func chat(_ key: String, project: String = "p1") -> CloudTierRequestChat {
       CloudTierRequestChat(machineKey: key, projectId: project, rootPath: project.isEmpty ? "" : "/home/daex/repo", pin: nil)
@@ -406,5 +451,179 @@ final class CloudSizesTests: XCTestCase {
     XCTAssertEqual(grouped.workGroup?.id, "g1")
     XCTAssertEqual(grouped.workGroup?.name, "Sizes")
     XCTAssertNil(try session("").workGroup)
+  }
+
+  @MainActor
+  func testCloudCLISwitchUsesTheServerSelectionWhileSignInCatchesUp() throws {
+    var entry = AccountCloudLaunchStore.Entry(launchId: "l1", prompt: "", provider: "claude", modelId: "claude-sonnet-5")
+    XCTAssertEqual(entry.shownModelId, "claude-sonnet-5")
+    let json = """
+    {"launchId":"l1","kind":"lane","state":"waiting_for_sign_in",
+     "signIn":{"kind":"terminal","provider":"claude","label":"Claude","needsPastedCode":false},
+     "request":{"cli":{"provider":"codex","modelId":"gpt-5"}}}
+    """
+    let record = try JSONDecoder().decode(CloudLaunchRecord.self, from: Data(json.utf8))
+    AccountCloudLaunchStore.take(record, into: &entry)
+    XCTAssertEqual(entry.kind, "cli")
+    XCTAssertEqual(entry.shownProvider, "codex")
+    XCTAssertEqual(entry.shownModelId, "gpt-5")
+    XCTAssertEqual(workCloudLaunchProviderLabel(entry, catalog: nil), "Codex")
+    let pending = AccountCloudLaunchStore.PendingSwitch(label: "Codex")
+    entry.pendingSwitch = pending
+    AccountCloudLaunchStore.expirePendingSwitch(in: &entry, now: pending.startedAt.addingTimeInterval(59))
+    XCTAssertNotNil(entry.pendingSwitch)
+    AccountCloudLaunchStore.expirePendingSwitch(in: &entry, now: pending.startedAt.addingTimeInterval(60))
+    XCTAssertNil(entry.pendingSwitch)
+    XCTAssertEqual(entry.record, record)
+  }
+
+  /// A launch whose computer went away: a deleted lane leaves the lists and is no failure; a computer that
+  /// nobody deleted stays there as one, with its Retry.
+  @MainActor
+  func testALaunchOfADeletedLaneLeavesTheLists() throws {
+    let store = AccountCloudLaunchStore()
+    let cases: [(state: String, gone: Bool, listed: Bool)] = [
+      ("cancelled", true, false), ("failed", true, true), ("running", false, true),
+    ]
+    for c in cases {
+      let json = #"{"launchId":"l1","state":"\#(c.state)","sessionId":"l1","projectOrigin":"github.com/acme/app","computerDeleted":\#(c.gone)}"#
+      let record = try JSONDecoder().decode(CloudLaunchRecord.self, from: Data(json.utf8))
+      for kind in ["chat", "lane"] {
+        store.seedPreview(catalog: nil, catalogError: nil, entries: [
+          AccountCloudLaunchStore.Entry(launchId: "l1", origin: "github.com/acme/app", prompt: "Fix it", record: record, kind: kind, laneId: "l1"),
+        ])
+        XCTAssertEqual(store.entries(forOrigin: "github.com/acme/app").count, c.listed ? 1 : 0, "\(kind) \(c.state)")
+        XCTAssertEqual(store.openLaneLaunches(origin: nil).count, c.listed && kind == "lane" ? 1 : 0, "\(kind) \(c.state)")
+      }
+      XCTAssertEqual(record.laneDeleted, !c.listed, c.state)
+    }
+  }
+
+  /// A retained launch created before a repository rename remains listed under the renamed origin.
+  @MainActor
+  func testEntriesMatchRenamedRepositoryAliasAndResolvedOrigin() throws {
+    let store = AccountCloudLaunchStore()
+    let summaryJson = #"{"launchId":"l-rename","state":"failed","projectOrigin":"github.com/team/old"}"#
+    let summary = try JSONDecoder().decode(CloudLaunchRecord.self, from: Data(summaryJson.utf8))
+    var entry = AccountCloudLaunchStore.Entry(
+      launchId: "l-rename",
+      origin: "github.com/team/old",
+      prompt: "Resume",
+      record: summary,
+      kind: "lane",
+      laneId: "l-rename"
+    )
+    store.seedPreview(catalog: nil, catalogError: nil, entries: [entry])
+    let renamed = AccountProject(
+      id: "proj-1",
+      host: "github.com",
+      repoId: 42,
+      repoKey: "repo:github.com/team/new",
+      owner: "team",
+      name: "new",
+      defaultBranch: "main",
+      addedAt: 1,
+      removedAt: nil,
+      mergedInto: nil,
+      aliases: ["repo:github.com/team/old"],
+      copies: []
+    )
+    XCTAssertEqual(store.entries(forOrigin: "github.com/team/new", projects: [renamed]).map(\.launchId), ["l-rename"])
+    XCTAssertEqual(store.entries(forOrigin: "github.com/team/other", projects: [renamed]).count, 0)
+
+    let resolvedJson = #"{"launchId":"l-rename","state":"failed","projectOrigin":"github.com/team/new"}"#
+    let resolved = try JSONDecoder().decode(CloudLaunchRecord.self, from: Data(resolvedJson.utf8))
+    AccountCloudLaunchStore.take(resolved, into: &entry)
+    XCTAssertEqual(entry.origin, "github.com/team/new")
+    store.seedPreview(catalog: nil, catalogError: nil, entries: [entry])
+    XCTAssertEqual(store.entries(forOrigin: "github.com/team/new", projects: []).map(\.launchId), ["l-rename"])
+  }
+
+  /// The server's answer decides a Retry, as on the desktop (`cloudLaunchRetryRoute`): no prompt runs twice.
+  @MainActor func testARetryAsksTheServerWhereItGoes() throws {
+    func record(_ state: String, instance: String? = "box-1", agent: String = "pending", gone: String? = nil, ended: Bool = true) throws -> CloudLaunchRecord {
+      var fields: [String: Any] = ["launchId": "l1", "state": state, "stages": [["id": "agent", "label": "Start", "status": agent]]]
+      fields["instanceId"] = instance
+      if let gone { fields["computerDeletedBy"] = gone; if ended { fields["computerDeleted"] = true } }
+      return try JSONDecoder().decode(CloudLaunchRecord.self, from: JSONSerialization.data(withJSONObject: fields))
+    }
+    let held = try record("failed")
+    let cases: [(CloudLaunchRecord?, CloudLaunchRetryRoute, String)] = [
+      (nil, .refused, "expired: a start would run the prompt again"),
+      (try record("failed", gone: "other"), .server, "lost before the agent"),
+      (try record("failed", agent: "running", gone: "other"), .refused, "lost while the agent started"),
+      (try record("cancelled", agent: "done", gone: "person"), .follow, "its lane was deleted"),
+      (try record("cancelled", gone: "person"), .follow, "its lane was deleted before the agent"),
+      (try record("running", instance: "box-2"), .follow, "retried on another device"),
+      (try record("failed", instance: "box-2"), .follow, "retried on another device, and failed there"),
+      (try record("failed", agent: "failed"), .refused, "its agent began, on a computer that is there"),
+      (try record("running", agent: "running"), .follow, "another device resumed it on the same computer"),
+      (try record("done", agent: "done"), .follow, "it is done there by now"),
+      (try record("failed"), .server, "failed before the agent"),
+    ]
+    for (server, route, why) in cases { XCTAssertEqual(cloudLaunchRetryRoute(held: held, server: server), route, why) }
+    XCTAssertEqual(cloudLaunchRetryRoute(held: try record("draft", instance: nil), server: nil), .server)
+    XCTAssertFalse(try record("cancelled", gone: "person", ended: false).laneDeleted, "a plain Cancel deletes its computer too")
+    XCTAssertTrue(try record("failed", agent: "failed").retryRefused, "no Retry on a computer that is there either")
+
+    // The Retry of another device failed the same way, on its own computer: nothing of the first failure stays.
+    var entry = AccountCloudLaunchStore.Entry(launchId: "l1", prompt: "", record: try record("failed", gone: "other"))
+    entry.startError = "The first computer was lost."
+    entry.expired = true
+    AccountCloudLaunchStore.take(try record("failed", instance: "box-2"), into: &entry)
+    XCTAssertEqual(entry.record?.instanceId, "box-2")
+    XCTAssertNil(entry.startError)
+    XCTAssertFalse(entry.expired || entry.record?.computerGone == true)
+  }
+
+  /// Contract: lane-owned runners carry runnerLaneId/runnerGeneration and never
+  /// a chat owner; they isolate from personal chats sharing the hidden primary
+  /// lane, keep one active generation per owner and OS, and Pricing v3 picks
+  /// one active runner preferring the session's most recent use.
+  func testLaneRunnerDecodingOwnershipGenerationAndAdSelection() throws {
+    func instance(_ json: String) throws -> CloudServerInstance {
+      try JSONDecoder().decode(CloudServerInstance.self, from: Data(json.utf8))
+    }
+    let laneBorrowed = try instance(#"{"id":"inst-lane-runner","name":"DAEX Cloud","status":"running","pastDue":false,"metadata":{"ade_machine_key":"mk-lane"},"type":"vm","resources":{"cpu":4,"memory":8,"disk":20},"runnerLaneId":"lane-1","runnerChatId":"stale-chat","runnerGeneration":2,"runnerProjectOrigin":"github.com/Acme/App"}"#)
+    XCTAssertEqual(laneBorrowed.runnerLaneId, "lane-1")
+    XCTAssertNil(laneBorrowed.runnerChatId, "a lane-owned runner is never exposed as a chat's property")
+    XCTAssertEqual(laneBorrowed.runnerGeneration, 2)
+    XCTAssertTrue(laneBorrowed.isBorrowed && laneBorrowed.isLaneBorrowed)
+    let laneMachine = try XCTUnwrap(cloudPhoneMachine(from: laneBorrowed))
+    XCTAssertNil(laneMachine.runnerChatId)
+    XCTAssertEqual(laneMachine.runnerLaneId, "lane-1")
+    XCTAssertEqual(laneMachine.runnerGeneration, 2)
+    XCTAssertFalse(laneMachine.noLane, "a lane-owned borrowed computer is not a legacy no-lane computer")
+    let decodedMachine = try JSONDecoder().decode(CloudPhoneMachine.self, from: Data(#"{"instanceId":"inst-direct","state":"running","runnerLaneId":"lane-direct","runnerGeneration":3}"#.utf8))
+    XCTAssertEqual(decodedMachine.runnerLaneId, "lane-direct")
+    XCTAssertNil(decodedMachine.runnerChatId)
+    XCTAssertEqual(decodedMachine.runnerGeneration, 3)
+
+    let laneOld = try instance(#"{"id":"lane-old","name":"DAEX Cloud","status":"running","pastDue":false,"metadata":{"ade_machine_key":"mk-lane-old"},"runnerLaneId":"lane-1","runnerGeneration":1}"#)
+    let laneNew = try instance(#"{"id":"lane-new","name":"DAEX Cloud","status":"running","pastDue":false,"metadata":{"ade_machine_key":"mk-lane-new"},"runnerLaneId":"lane-1","runnerGeneration":2}"#)
+    let laneMac = try instance(#"{"id":"lane-mac","name":"DAEX Cloud Mac","status":"running","pastDue":false,"metadata":{"ade_machine_key":"mk-lane-mac"},"os":"mac","runnerLaneId":"lane-1","runnerGeneration":2}"#)
+    let legacyChat = try instance(#"{"id":"legacy","name":"DAEX Cloud","status":"running","pastDue":false,"metadata":{"ade_machine_key":"mk-legacy"},"runnerChatId":"chat-personal"}"#)
+    let sleeping = try instance(#"{"id":"sleeping","name":"DAEX Cloud","status":"sleeping","pastDue":false,"metadata":{},"runnerLaneId":"lane-1","runnerGeneration":2}"#)
+
+    XCTAssertEqual(Set(cloudCurrentRunnerInstances([laneOld, laneNew, laneMac, legacyChat]).map(\.id)), ["lane-new", "lane-mac", "legacy"])
+    XCTAssertFalse(cloudRunnerIsOwned(by: laneNew, chatId: "chat-personal", laneId: "lane-1", personalChat: true))
+    XCTAssertTrue(cloudRunnerIsOwned(by: laneNew, chatId: "chat-other", laneId: "lane-1", personalChat: false))
+    XCTAssertFalse(cloudRunnerIsOwned(by: laneNew, chatId: "lane-1", laneId: nil, personalChat: false), "lane rows are never inferred from a chat id")
+    XCTAssertTrue(cloudRunnerIsOwned(by: legacyChat, chatId: "chat-personal", laneId: nil, personalChat: true))
+
+    func active(_ instances: [CloudServerInstance], chat: String, lane: String?, personal: Bool = false, uses: [AgentChatRemoteWorkUse] = [], own: String? = nil) -> String? {
+      cloudActiveRunnerForSession(
+        instances: instances, chatId: chat, laneId: lane, personalChat: personal,
+        recentWork: uses, ownCloudInstanceId: own
+      )?.id
+    }
+    XCTAssertEqual(active([laneOld, laneNew, laneMac, legacyChat], chat: "chat-a", lane: "lane-1"), "lane-new")
+    let usedMac = AgentChatRemoteWorkUse(machineKey: "MK-LANE-MAC", machineName: "Mac", lastStartedAt: "2026-12-28T10:00:00Z")
+    XCTAssertEqual(active([laneNew, laneMac, legacyChat], chat: "chat-a", lane: "lane-1", uses: [usedMac]), "lane-mac")
+    XCTAssertEqual(active([laneNew, legacyChat], chat: "chat-personal", lane: "lane-1", personal: true), "legacy")
+    XCTAssertNil(active([laneNew], chat: "chat-personal", lane: "lane-1", personal: true))
+    XCTAssertNil(active([laneOld, sleeping], chat: "chat-a", lane: "lane-1"))
+    XCTAssertNil(active([laneNew], chat: "chat-a", lane: "lane-1", own: "inst-own"))
+    XCTAssertNil(active([laneNew], chat: "chat-b", lane: "lane-2"))
   }
 }

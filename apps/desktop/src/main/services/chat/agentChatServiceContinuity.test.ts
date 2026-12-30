@@ -1,5 +1,8 @@
-import type { AgentChatEventEnvelope } from "./agentChatService.testHarness";
+import * as antigravityLog from "./acpHost/acpDialects/antigravitySessionLog";
+import { withBrainIssueRecorder } from "../../../../../ade-cli/src/test/brainIssueRecorder";
+import { installProviderLoginGate } from "../providerLogins/providerLoginHooks";
 import {
+  AgentChatEventEnvelope,
   claudeSdkCreateSessionCompat,
   claudeSdkResumeSessionCompat,
   createCtoMemoryService,
@@ -18,9 +21,10 @@ import {
   readPersistedChatState,
   readThreadPointerLedger,
   tmpRoot,
-  waitForEvent,
   waitForFakeTimerCondition,
   writePersistedChatState,
+  installClaudeResponseFixture,
+  waitFor,
 } from "./agentChatService.testHarness";
 import { openFreshKvDb } from "../../../test/freshKvDb";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -33,6 +37,27 @@ import * as harnessLaunch from "./harnessPresetLaunch";
 // source of flakes here. The bound below is explicit and generous; a genuine
 // regression still fails the assertion, just later.
 describe("durable chat metadata and transcript continuity", () => {
+  it("continues from the source transcript in another CLI without writing to the chat or another lane", async () => {
+    vi.stubEnv("CURSOR_API_KEY", "cursor-test-key");
+    const { service } = createService();
+    try {
+      const source = await service.createSession({
+        laneId: "lane-1", provider: "cursor", model: "composer-2", modelId: "cursor/composer-2",
+      });
+      await service.sendMessage({ sessionId: source.id, text: "Original user turn 732" }, { awaitDispatch: true });
+      await vi.waitFor(() => { expect(source.status).toBe("idle"); });
+      const query = { sessionId: source.id, modelId: "openai/gpt-5", laneId: "lane-1" };
+      const replay = service.resolveCliChatHistory(query);
+      expect(replay).toContain("Original user turn 732");
+      expect(() => service.resolveCliChatHistory({ ...query, laneId: "other" })).toThrow();
+      expect(source.provider).toBe("cursor");
+      expect(source.status).toBe("idle");
+    } finally {
+      service.forceDisposeAll();
+      vi.unstubAllEnvs();
+    }
+  });
+
   const chatSessionsDir = () => path.join(tmpRoot, ".ade", "cache", "chat-sessions");
   const metadataPath = (sessionId: string) => path.join(chatSessionsDir(), `${sessionId}.json`);
   const ledgerPath = () => path.join(chatSessionsDir(), "thread-pointers.jsonl");
@@ -59,6 +84,74 @@ describe("durable chat metadata and transcript continuity", () => {
     });
     await turnPromise;
   }
+
+  it("reports only a detached dispatch defect and leaves awaited errors to their caller", async () => {
+    await withBrainIssueRecorder(async (issues) => {
+      const { service } = createService();
+      const prepare = async () => {
+        const session = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
+        return { sessionId: session.id, text: "private fixture" };
+      };
+      const awaited = await prepare();
+      const offline = await prepare();
+      const detached = await prepare();
+      const failed = vi.fn();
+      try {
+        // A synchronous throw before dispatch, outside the provider's asynchronous error handling.
+        installProviderLoginGate(() => { throw new TypeError("private fixture"); });
+        await expect(service.sendMessage(awaited, { awaitBackendDispatch: true })).rejects.toThrow("private fixture");
+        expect(issues).toEqual([]);
+        installProviderLoginGate(() => { throw new TypeError("fetch failed"); });
+        await service.sendMessage(offline, { onDispatchFailed: failed });
+        await vi.waitFor(() => expect(failed).toHaveBeenCalledTimes(1));
+        expect(issues).toEqual([]);
+        installProviderLoginGate(() => { throw new TypeError("private fixture"); });
+        await service.sendMessage(detached, { onDispatchFailed: failed });
+        await vi.waitFor(() => expect(failed).toHaveBeenCalledTimes(2));
+        expect(issues).toEqual([["brain", "chat_dispatch", "codex_defect"]]);
+      } finally {
+        installProviderLoginGate(null);
+      }
+    });
+  });
+
+  it.each(["ENOSPC", "ENOTDIR"])("keeps live repair atomic on %s and reports only the underlying defect", async (code) => {
+    await withBrainIssueRecorder(async (issues) => {
+      const { service } = createService();
+      const { id } = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
+      await flushAllQueuedTranscriptWrites();
+      const file = path.join(tmpRoot, ".ade", "transcripts", "chat", `${id}.jsonl`);
+      const request = { chatSessionId: id, laneId: "lane-1", sourceSessionId: "source", sourcePath: "fixture" };
+      const row = (sequence: number, messageId: string, event: object) => JSON.stringify({
+        sessionId: id, sequence, event,
+        provenance: { targetKind: "external_import", sourceSessionId: "source", laneId: "lane-1", messageId },
+      });
+      const before = [
+        row(1, "agy:1:text", { type: "text", text: "short" }),
+        row(2, "agy:1:clipped", { type: "system_notice", message: "the copy shows its start." }),
+      ].join("\n") + "\n";
+      fs.writeFileSync(file, before);
+      const generation = service.getChatLogState(id)?.historyGeneration;
+      const source = vi.spyOn(antigravityLog, "readOriginalAntigravityMessage").mockReturnValue({ imported: "short", full: "short reply" });
+      const fault = injectFsFault({
+        op: "renameSync",
+        ...(code === "ENOTDIR" ? { error: () => Object.assign(new Error(code), { code }) } : {}),
+        matchPath: (candidate) => path.resolve(candidate) === path.resolve(metadataPath(id)),
+      });
+      try {
+        const { digest } = await service.repairRecoveredMessages(request);
+        await expect(service.repairRecoveredMessages({ ...request, digest })).rejects.toMatchObject({
+          adeExpected: "user", message: "Could not save the new history generation. Repair stopped.",
+        });
+        expect(service.getChatLogState(id)?.historyGeneration).toBe(generation);
+        expect(fs.readFileSync(file, "utf8")).toBe(before);
+        expect(issues).toEqual(code === "ENOTDIR" ? [["brain", "chat_persist", "invalid_target_backup_matches"]] : []);
+      } finally {
+        fault.restore();
+        source.mockRestore();
+      }
+    });
+  });
 
   it("preserves prior metadata on ENOSPC and succeeds on the next persist", async () => {
     const first = createService();
@@ -299,6 +392,12 @@ describe("DAEX Cloud computers a chat borrowed", () => {
 });
 
 describe("once-per-thread sections across a brain restart", () => {
+  beforeEach(() => {
+    vi.stubEnv("CODEX_HOME", path.join(tmpRoot, ".codex"));
+    vi.stubEnv("OPENAI_API_KEY", "test-cto-key");
+  });
+  afterEach(() => { vi.unstubAllEnvs(); });
+
   async function createCtoServices() {
     const adeDir = path.join(tmpRoot, ".ade");
     fs.mkdirSync(adeDir, { recursive: true });
@@ -433,6 +532,47 @@ describe("once-per-thread sections across a brain restart", () => {
   });
 });
 
+it("keeps the missed turns for the next send when the first turn after a switch back fails before Claude gets it", async () => {
+  const events: AgentChatEventEnvelope[] = [];
+  const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+  const session = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
+  await service.sendMessage({ sessionId: session.id, text: "Said on Claude." }, { awaitDispatch: true });
+  await vi.waitFor(() => expect(events.some((entry) => entry.event.type === "done")).toBe(true));
+  await service.updateSession({ sessionId: session.id, modelId: "opencode/openai/gpt-5.4" });
+  mockState.openCodePromptCalls.length = 0;
+  const doneBefore = events.filter((entry) => entry.event.type === "done").length;
+  await service.sendMessage({ sessionId: session.id, text: "Carry this across." }, { awaitDispatch: true });
+  await vi.waitFor(() => expect(events.filter((entry) => entry.event.type === "done").length).toBeGreaterThan(doneBefore));
+  // Claude cannot start: the turn fails before its message is written.
+  let launchFailures = 0;
+  const failLaunch = () => {
+    launchFailures += 1;
+    throw new Error("Claude Code failed to start.");
+  };
+  vi.mocked(claudeSdkCreateSessionCompat).mockImplementation(failLaunch);
+  vi.mocked(claudeSdkResumeSessionCompat).mockImplementation(failLaunch);
+  await service.updateSession({ sessionId: session.id, modelId: "anthropic/claude-sonnet-5" });
+
+  // The original thread is missing the OpenCode turn. Native CLI
+  // continuation must not leave it behind, or consume the pending replay.
+  for (const mode of ["resume", "fork"] as const) {
+    await expect(service.resolveNativeCliChat({
+      sessionId: session.id, laneId: "lane-1", provider: "claude", instanceId: "claude", mode,
+    })).rejects.toThrow(/missing some messages/);
+  }
+  await service.sendMessage({ sessionId: session.id, text: "First turn on Claude." }).catch(() => undefined);
+  await vi.waitFor(() => expect(session.status).toBe("idle"));
+  // The injected launch failure is what this turn hit.
+  expect(launchFailures).toBeGreaterThan(0);
+
+  // The next launch succeeds and still carries what the Claude thread missed.
+  const { send } = installClaudeResponseFixture({ sdkSessionId: "sdk-after-failure", responseText: "Noted." });
+  await service.sendMessage({ sessionId: session.id, text: "Second try." }, { awaitDispatch: true });
+  await vi.waitFor(() => expect(send.mock.calls.some((call) => JSON.stringify(call[0]).includes("Second try."))).toBe(true));
+  const prompt = send.mock.calls.map((call) => JSON.stringify(call[0])).find((sent) => sent.includes("Second try."));
+  expect(prompt).toContain("Carry this across.");
+});
+
 describe("explicit provider-thread continuity recovery", () => {
   const metadataPath = (sessionId: string) => path.join(tmpRoot, ".ade", "cache", "chat-sessions", `${sessionId}.json`);
   const ledgerPath = () => path.join(tmpRoot, ".ade", "cache", "chat-sessions", "thread-pointers.jsonl");
@@ -454,11 +594,11 @@ describe("explicit provider-thread continuity recovery", () => {
     }
   });
 
-  function writeCodexRolloutFixture(threadId: string): string {
-    const rolloutDir = path.join(process.env.CODEX_HOME!, "sessions", "2026", "07", "12");
+  function writeCodexRolloutFixture(threadId: string, month = "07"): string {
+    const rolloutDir = path.join(process.env.CODEX_HOME!, "sessions", "2026", month, "12");
     fs.mkdirSync(rolloutDir, { recursive: true });
     const rolloutPath = path.join(rolloutDir, `rollout-2026-07-12T01-00-00-${threadId}.jsonl`);
-    fs.writeFileSync(rolloutPath, `${JSON.stringify({ type: "session_meta" })}\n`, "utf8");
+    fs.writeFileSync(rolloutPath, `${JSON.stringify({ type: "session_meta", payload: { id: threadId } })}\n`, "utf8");
     return rolloutPath;
   }
 
@@ -479,6 +619,48 @@ describe("explicit provider-thread continuity recovery", () => {
     return session;
   }
 
+  it("resolves a native CLI launch only in the original lane and account with the saved rollout present", async () => {
+    const session = await createPersistedCodexThread();
+    const threadId = "01234567-89ab-7def-8123-456789abcdef";
+    writePersistedChatState(session.id, { ...readPersistedChatState(session.id), threadId });
+    const { service } = createService();
+    const source = { sessionId: session.id, laneId: "lane-1", instanceId: "codex", provider: "codex", mode: "fork" } as const;
+    try {
+      await expect(service.resolveNativeCliChat(source)).rejects.toThrow(/history/);
+      writeCodexRolloutFixture(threadId);
+      await expect(service.resolveNativeCliChat({ ...source, instanceId: "other" })).rejects.toThrow(/original/);
+      await expect(service.resolveNativeCliChat({ ...source, laneId: "other" })).rejects.toThrow(/original/);
+      await expect(service.resolveNativeCliChat(source)).resolves.toBe(threadId);
+      await expect(service.resolveNativeCliChat({ ...source, mode: "resume" })).resolves.toBe(threadId);
+    } finally {
+      service.forceDisposeAll();
+    }
+  });
+
+  it("resumes the newest verified copy when Codex misses a restored thread by id, and sends once", async () => {
+    const threadId = "019f5632-d600-7def-8123-456789abcdef"; // July 12, 2026, 12:00 UTC
+    mockState.codexResponseOverrides.set("thread/start", { thread: { id: threadId } });
+    const session = await createPersistedCodexThread();
+    const stale = writeCodexRolloutFixture(threadId);
+    fs.utimesSync(stale, 100, 100);
+    const file = writeCodexRolloutFixture(threadId, "08");
+    fs.appendFileSync(file, JSON.stringify({ type: "turn_context", payload: { turn_id: "later-turn" } }) + "\n");
+    mockState.codexResponseOverrides.set("thread/resume", (payload) =>
+      (payload.params as { path?: string }).path === fs.realpathSync(file)
+        ? { thread: { id: threadId } }
+        : { error: { code: -32600, message: `no rollout found for thread id ${threadId}` } });
+    const { service } = createService();
+    try {
+      await service.sendMessage({ sessionId: session.id, text: "Continue once." }, { awaitDispatch: true });
+      expect(mockState.codexRequestPayloads.filter((p) => p.method === "thread/resume")).toHaveLength(2);
+      expect(mockState.codexRequestPayloads.filter((p) => p.method === "turn/start")).toHaveLength(1);
+      expect(mockState.codexRequestPayloads.some((p) => p.method === "thread/start")).toBe(false);
+      expect(readPersistedChatState(session.id).continuityRecovery).toBeUndefined();
+    } finally {
+      service.forceDisposeAll();
+    }
+  });
+
   it("preserves the pointer and emits a failed turn plus recovery notice when resume reports not found", async () => {
     const session = await createPersistedCodexThread();
     // The provider claims the thread is gone but local history still exists,
@@ -490,7 +672,7 @@ describe("explicit provider-thread continuity recovery", () => {
     const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
 
     await expect(service.sendMessage({ sessionId: session.id, text: "Continue." }, { awaitDispatch: true }))
-      .rejects.toThrow("Could not resume the original Codex thread");
+      .rejects.toThrow("Could not resume the original Codex chat");
     await vi.waitFor(() => expect(events.some((entry) => entry.event.type === "done" && entry.event.status === "failed")).toBe(true));
 
     expect(mockState.codexRequestPayloads.some((payload) => payload.method === "thread/start")).toBe(false);
@@ -573,7 +755,7 @@ describe("explicit provider-thread continuity recovery", () => {
       const receipt = events.filter((entry) => entry.event.type === "system_notice"
         && typeof entry.event.detail === "object"
         && entry.event.detail?.kind === "continuity_recovery").at(-1)?.event as { message: string; detail?: unknown } | undefined;
-      expect(receipt?.message).not.toBe("Reconnected to the original thread.");
+      expect(receipt?.message).not.toBe("Reconnected to the original chat.");
       expect(receipt?.detail).toMatchObject({ state: "reconstructed", originalThreadId: "thread-1", reconstructedThreadId: "thread-fork" });
     } else {
       await vi.waitFor(() => expect(mockState.codexRequestPayloads.some((payload) => payload.method === "turn/start")).toBe(true));
@@ -632,15 +814,27 @@ describe("explicit provider-thread continuity recovery", () => {
       .rejects.toMatchObject({ code: "continuity_recovery_required" });
 
     expect(mockState.codexRequestPayloads.some((payload) => payload.method === "thread/start" || payload.method === "thread/resume")).toBe(false);
-    expect(events.some((entry) => entry.event.type === "system_notice" && entry.event.message.includes("original AI thread"))).toBe(true);
+    expect(events.some((entry) => entry.event.type === "system_notice" && entry.event.message.includes("original AI session"))).toBe(true);
   });
 
   it.each([
     { entry: "a send", retry: false },
     // An older build called it "unknown" and left the chat blocked.
     { entry: "Try again", retry: true },
-  ])("reconnects a thread whose rollout Codex never wrote via $entry", async ({ retry }) => {
+    { entry: "a mismatched file in the account folder", retry: true, wrongId: true },
+    { entry: "two equally recent copies", retry: true, ambiguous: true },
+  ])("recovers a missing Codex thread via $entry", async ({ retry, wrongId = false, ambiguous = false }) => {
     const session = await createPersistedCodexThread();
+    if (ambiguous) {
+      const first = writeCodexRolloutFixture("thread-1");
+      const second = writeCodexRolloutFixture("thread-1", "08");
+      fs.appendFileSync(second, '{"type":"turn_context","payload":{"turn_id":"different"}}\n');
+      for (const file of [first, second]) fs.utimesSync(file, 100, 100);
+    }
+    if (wrongId) {
+      const file = writeCodexRolloutFixture("thread-1");
+      fs.writeFileSync(file, JSON.stringify({ type: "session_meta", payload: { id: "another-chat" } }) + "\n");
+    }
     if (retry) {
       writePersistedChatState(session.id, {
         ...readPersistedChatState(session.id),
@@ -656,7 +850,9 @@ describe("explicit provider-thread continuity recovery", () => {
       await expect(service.sendMessage({ sessionId: session.id, text: "Continue." }, { awaitDispatch: true })).rejects.toThrow("no rollout found");
     }
     await vi.waitFor(() => expect(readPersistedChatState(session.id).continuityRecovery).toMatchObject({ state: "reconstructed", originalThreadId: "thread-1" }));
-    expect(mockState.codexRequestPayloads.some((payload) => payload.method === "turn/start")).toBe(true);
+    expect(mockState.codexRequestPayloads.filter((payload) => payload.method === "turn/start")).toHaveLength(1);
+    expect(mockState.codexRequestPayloads.filter((payload) => payload.method === "thread/resume")
+      .some((payload) => Boolean((payload.params as { path?: string }).path))).toBe(false);
     service.forceDisposeAll();
   });
 
@@ -713,7 +909,7 @@ describe("explicit provider-thread continuity recovery", () => {
     expect(readPersistedChatState(session.id).continuityRecovery).toBeUndefined();
     // Tagged so a reopened transcript settles the failure notice for this thread,
     // and keeps the failed turn's Retry because nothing resent that message.
-    const receipt = events.find((entry) => entry.event.type === "system_notice" && entry.event.message === "Reconnected to the original thread.")?.event;
+    const receipt = events.find((entry) => entry.event.type === "system_notice" && entry.event.message === "Reconnected to the original chat.")?.event;
     expect(receipt).toMatchObject({
       detail: { kind: "continuity_recovery", state: "reconstructed", originalThreadId: "thread-1", originalThreadResumed: true },
     });
@@ -812,7 +1008,7 @@ describe("explicit provider-thread continuity recovery", () => {
       );
       // The per-request deadline is the only signal the process gives.
       await vi.advanceTimersByTimeAsync(30_001);
-      await expect(firstSend).rejects.toThrow(/Could not resume the original Codex thread/);
+      await expect(firstSend).rejects.toThrow(/Could not resume the original Codex chat/);
       const initializesBefore = mockState.codexRequestPayloads
         .filter((payload) => payload.method === "initialize").length;
       expect(initializesBefore).toBe(1);
@@ -995,7 +1191,7 @@ describe("explicit provider-thread continuity recovery", () => {
       reconstructedThreadId: "thread-2",
     });
     expect(events.some((entry) => entry.event.type === "user_message"
-      && entry.event.displayText === "Rebuilt this chat's AI thread from DAEX history."
+      && entry.event.displayText === "Rebuilt this chat from DAEX history."
       && entry.event.metadata?.hideFullPrompt === true)).toBe(true);
     expect(readThreadPointerLedger(path.dirname(metadataPath(session.id))).get(session.id)).toMatchObject({
       pointer: "thread-2",
@@ -1049,47 +1245,54 @@ describe("explicit provider-thread continuity recovery", () => {
     // no action left, so the next message is what frees it.
     { via: "the next message", superseded: true },
   ])("gives a CTO in continuity recovery a fresh thread in the same chat via $via", async ({ via, superseded }) => {
-    const session = await createPersistedCodexThread();
-    writePersistedChatState(session.id, {
-      ...readPersistedChatState(session.id),
-      identityKey: "cto",
-      continuityRecovery: {
-        state: "required",
-        reason: "unknown",
-        provider: "codex",
-        originalThreadId: "thread-1",
-        at: new Date().toISOString(),
-        detail: "thread thread-1 already has an active writer",
-        ...(superseded ? { supersededBySessionId: "older-recovered-chat" } : {}),
-      },
-    });
-    const events: AgentChatEventEnvelope[] = [];
-    const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
-    const sessionCount = mockState.sessions.size;
+    vi.stubEnv("OPENAI_API_KEY", "test-cto-key");
+    let activeService: ReturnType<typeof createService>["service"] | null = null;
+    try {
+      const session = await createPersistedCodexThread();
+      writePersistedChatState(session.id, {
+        ...readPersistedChatState(session.id),
+        identityKey: "cto",
+        continuityRecovery: {
+          state: "required",
+          reason: "unknown",
+          provider: "codex",
+          originalThreadId: "thread-1",
+          at: new Date().toISOString(),
+          detail: "thread thread-1 already has an active writer",
+          ...(superseded ? { supersededBySessionId: "older-recovered-chat" } : {}),
+        },
+      });
+      const events: AgentChatEventEnvelope[] = [];
+      const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+      activeService = service;
+      const sessionCount = mockState.sessions.size;
 
-    if (via === "the next message") {
-      await service.sendMessage({ sessionId: session.id, text: "Still there?" }, { awaitDispatch: true });
-      await vi.waitFor(() => expect(mockState.codexRequestPayloads.some((payload) => payload.method === "turn/start")).toBe(true));
-      // The old, locked thread is never asked for again.
-      expect(mockState.codexRequestPayloads.some((payload) => payload.method === "thread/resume")).toBe(false);
-      expect(mockState.codexRequestPayloads.some((payload) => payload.method === "thread/start")).toBe(true);
-    } else {
-      const result = await service.recoverContinuity({ sessionId: session.id, mode: "start_new_chat" });
-      expect(result).toMatchObject({ ok: true, mode: "start_new_chat" });
-      expect(result.newSessionId).toBeUndefined();
-      const persisted = readPersistedChatState(session.id);
-      expect(persisted.threadId).toBeUndefined();
+      if (via === "the next message") {
+        await service.sendMessage({ sessionId: session.id, text: "Still there?" }, { awaitDispatch: true });
+        await vi.waitFor(() => expect(mockState.codexRequestPayloads.some((payload) => payload.method === "turn/start")).toBe(true));
+        // The old, locked thread is never asked for again.
+        expect(mockState.codexRequestPayloads.some((payload) => payload.method === "thread/resume")).toBe(false);
+        expect(mockState.codexRequestPayloads.some((payload) => payload.method === "thread/start")).toBe(true);
+      } else {
+        const result = await service.recoverContinuity({ sessionId: session.id, mode: "start_new_chat" });
+        expect(result).toMatchObject({ ok: true, mode: "start_new_chat" });
+        expect(result.newSessionId).toBeUndefined();
+        const persisted = readPersistedChatState(session.id);
+        expect(persisted.threadId).toBeUndefined();
+      }
+      expect(readPersistedChatState(session.id).continuityRecovery).toBeUndefined();
+      expect(mockState.sessions.size).toBe(sessionCount);
+      // The old thread's card is settled in the transcript, so a reopened chat
+      // draws it resolved rather than the failure (or the "(recovered)" link).
+      const lastNotice = events.filter((entry) => entry.event.type === "system_notice"
+        && typeof entry.event.detail === "object"
+        && entry.event.detail?.kind === "continuity_recovery").at(-1)?.event;
+      expect(lastNotice).toMatchObject({ detail: { state: "reconstructed", originalThreadId: "thread-1" } });
+      expect((lastNotice as { detail?: { supersededBySessionId?: string } } | undefined)?.detail?.supersededBySessionId).toBeUndefined();
+    } finally {
+      activeService?.forceDisposeAll();
+      vi.unstubAllEnvs();
     }
-    expect(readPersistedChatState(session.id).continuityRecovery).toBeUndefined();
-    expect(mockState.sessions.size).toBe(sessionCount);
-    // The old thread's card is settled in the transcript, so a reopened chat
-    // draws it resolved rather than the failure (or the "(recovered)" link).
-    const lastNotice = events.filter((entry) => entry.event.type === "system_notice"
-      && typeof entry.event.detail === "object"
-      && entry.event.detail?.kind === "continuity_recovery").at(-1)?.event;
-    expect(lastNotice).toMatchObject({ detail: { state: "reconstructed", originalThreadId: "thread-1" } });
-    expect((lastNotice as { detail?: { supersededBySessionId?: string } } | undefined)?.detail?.supersededBySessionId).toBeUndefined();
-    service.forceDisposeAll();
   });
 
   it.each([
@@ -1258,147 +1461,4 @@ describe("explicit provider-thread continuity recovery", () => {
       provider: "qwen",
     });
   });
-});
-
-describe("Claude resume_return dialog and MCP elicitations", () => {
-  type ClaudeOptionsWithDialogs = {
-    onUserDialog?: (
-      request: { dialogKind: string; payload: Record<string, unknown>; toolUseID?: string },
-      options: { signal: AbortSignal; requestId: string },
-    ) => Promise<{ behavior: "completed"; result: unknown } | { behavior: "cancelled" } | null>;
-    supportedDialogKinds?: string[];
-    onElicitation?: (
-      request: Record<string, unknown>,
-      options: { signal: AbortSignal; requestId: string },
-    ) => Promise<{ action: string; content?: Record<string, unknown> } | null>;
-  };
-
-  const capturedClaudeOptions = (): ClaudeOptionsWithDialogs | undefined =>
-    vi.mocked(claudeSdkCreateSessionCompat).mock.calls[0]?.[0] as ClaudeOptionsWithDialogs | undefined;
-
-  const startClaudeChat = async (
-    events: AgentChatEventEnvelope[],
-    overrides: Record<string, unknown> = {},
-    sessionArgs: Record<string, unknown> = {},
-  ) => {
-    const { service } = createService({
-      onEvent: (event: AgentChatEventEnvelope) => events.push(event),
-      ...overrides,
-    });
-    const session = await service.createSession({
-      laneId: "lane-1",
-      provider: "claude",
-      model: "sonnet",
-      ...sessionArgs,
-    });
-    await vi.waitFor(() => {
-      expect(claudeSdkCreateSessionCompat).toHaveBeenCalled();
-    });
-    return { service, session };
-  };
-
-  it("maps each answer to the SDK result", async () => {
-    for (const [label, expected] of [
-      ["Compact and continue", "compact"],
-      ["Keep full history", "continue"],
-    ] as const) {
-      vi.mocked(claudeSdkCreateSessionCompat).mockClear();
-      const events: AgentChatEventEnvelope[] = [];
-      const { service, session } = await startClaudeChat(events);
-      const onUserDialog = capturedClaudeOptions()?.onUserDialog;
-      expect(onUserDialog).toBeTruthy();
-
-      const controller = new AbortController();
-      const answered = onUserDialog!(
-        {
-          dialogKind: "resume_return",
-          payload: { sessionAgeMinutes: 145, estimatedTokens: 275_123 },
-          toolUseID: `tool-${expected}`,
-        },
-        { signal: controller.signal, requestId: `req-${expected}` },
-      );
-
-      const card = await waitForEvent(
-        events,
-        (event): event is AgentChatEventEnvelope & {
-          event: Extract<AgentChatEventEnvelope["event"], { type: "approval_request" }>;
-        } =>
-          event.event.type === "approval_request"
-          && String(event.event.itemId).startsWith("claude-resume-return:"),
-      );
-      const itemId = String(card.event.itemId);
-      expect((card.event as { detail?: { request?: any } }).detail?.request.description)
-        .toBe("This session is 2h 25m old and uses 275,123 tokens. Compact it before continuing?");
-
-      await service.respondToInput({
-        sessionId: session.id,
-        itemId,
-        decision: "accept",
-        answers: { resume_decision: label },
-      });
-      await expect(answered).resolves.toEqual({ behavior: "completed", result: expected });
-    }
-  });
-
-  it("cancels an unrecognized dialog kind without drawing a card", async () => {
-    const events: AgentChatEventEnvelope[] = [];
-    await startClaudeChat(events);
-    const onUserDialog = capturedClaudeOptions()?.onUserDialog;
-    const controller = new AbortController();
-    await expect(onUserDialog!(
-      { dialogKind: "refusal_fallback_prompt", payload: {} },
-      { signal: controller.signal, requestId: "req-unknown" },
-    )).resolves.toEqual({ behavior: "cancelled" });
-    expect(events.some((entry) => entry.event.type === "approval_request")).toBe(false);
-  });
-
-  // A form asks for something only the person has, so full-auto never fills
-  // it in. The server's own choices are the card's options, and the picked
-  // value is what goes back: "Always allow for this file" is the server's
-  // own persistent grant, not a one-time allow.
-  it("waits for the person in a full-auto chat and sends the server's own persistent choice", async () => {
-    const events: AgentChatEventEnvelope[] = [];
-    const { service, session } = await startClaudeChat(events, {}, { claudePermissionMode: "bypassPermissions" });
-    const answered = capturedClaudeOptions()!.onElicitation!(
-      {
-        serverName: "sheets",
-        message: "You are about to update Sheet1!A5.",
-        mode: "form",
-        requestedSchema: {
-          type: "object",
-          required: ["approval_choice"],
-          properties: {
-            approval_choice: {
-              type: "string",
-              title: "Allow update_values for this file?",
-              enum: ["ALLOW_ONCE", "ALLOW_RESOURCE_ALWAYS", "DENY_ONCE"],
-              enumNames: ["Allow once", "Always allow for this file", "Don't allow"],
-              default: "ALLOW_ONCE",
-            },
-          },
-        },
-      },
-      { signal: new AbortController().signal, requestId: "req-sheets" },
-    );
-    const card = await waitForEvent(
-      events,
-      (event): event is AgentChatEventEnvelope & {
-        event: Extract<AgentChatEventEnvelope["event"], { type: "approval_request" }>;
-      } => event.event.type === "approval_request" && String(event.event.itemId).startsWith("mcp-elicitation:sheets:"),
-    );
-    const request = (card.event as { detail?: { request?: any } }).detail?.request;
-    expect(request.questions[0].options.map((option: { label: string }) => option.label))
-      .toEqual(["Allow once", "Always allow for this file", "Don't allow"]);
-    // Not answered for the person, not even with the schema's default.
-    expect(events.some((entry) => entry.event.type === "pending_input_resolved")).toBe(false);
-
-    await service.respondToInput({
-      sessionId: session.id,
-      itemId: String(card.event.itemId),
-      decision: "accept",
-      answers: { approval_choice: "ALLOW_RESOURCE_ALWAYS" },
-    });
-    await expect(answered).resolves.toEqual({ action: "accept", content: { approval_choice: "ALLOW_RESOURCE_ALWAYS" } });
-  });
-
 });

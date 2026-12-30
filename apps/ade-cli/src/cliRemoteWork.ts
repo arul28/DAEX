@@ -11,7 +11,7 @@ import {
   REMOTE_WORK_FILE_CHUNK_BYTES,
   REMOTE_WORK_FILE_MAX_BYTES,
   REMOTE_WORK_HEAD_GIT_ARGS,
-  REMOTE_WORK_MAX_PATCH_BYTES,
+  REMOTE_WORK_MAX_SYNC_BYTES,
   REMOTE_WORK_STATUS_GIT_ARGS,
   remoteWorkFileTooLargeMessage,
   type RemoteWorkCopyHead,
@@ -58,39 +58,115 @@ const APPLE_MACHINE_ACTIONS: ReadonlySet<string> = new Set([
 ]);
 
 /**
+ * Apple non-build actions that are device controls, simulator state or evidence
+ * and need no checkout or repository at all. Other non-build actions (plans,
+ * launch targets, previews, workspace reads) keep the legacy head-only request.
+ */
+const APPLE_DEVICE_ONLY_ACTIONS: ReadonlySet<string> = new Set([
+  "claim", "attachToChatSession",
+  "deviceList", "deviceCreate", "deviceAttach", "deviceStart", "deviceStop", "deviceDetach",
+  "devicePromote", "deviceDelete", "deviceCleanup", "deviceLease", "deviceLeaseRelease", "deviceLeaseStatus",
+  "getAutoRecord", "setAutoRecord", "runtimeList", "runtimeInstall", "runtimeInstallCancel",
+  "setPosture", "getPosture", "getDuoModel", "duoAppStoreScreenshots",
+  "startStream", "stopStream", "getStreamStatus", "frame", "settle", "watchFrame",
+  "relaunchApp", "terminateApp", "uninstallApp", "getAppState", "getForegroundApp", "openUrl",
+  "tap", "longPress", "typeText", "pressKey", "drag", "swipe", "scroll", "touch", "touchPath",
+  "pressButton", "rotate", "selectPoint", "windowLayout",
+  "getScreenSnapshot", "getInspectorSnapshot", "inspectPoint", "findElement", "tapElement",
+  "fillElement", "scrollToElement", "waitForElement", "assertVisible",
+  "getDeviceSettings", "setAppearance", "setContentSize", "setAccessibilityOption", "setLocation",
+  "clearLocation", "setPermission", "sendPushNotification", "setStatusBar", "clearStatusBar",
+  "startEventLog", "stopEventLog", "getEventLog",
+  "screenshot", "captureProofBundle", "recordStart", "recordStop", "recordList", "recordDelete", "recordingsTotalBytes",
+  "shutdown", "openDevice", "closeDevice", "getDeviceSession",
+  "listPhysicalDevices", "expoTunnelStop", "shareCrashes", "shareCrashesDownload", "shareRevoke",
+]);
+
+/** `remoteWork` for a screen or device action that needs no checkout or repository at all. */
+function deviceOnlyRemoteWork(): JsonObject {
+  return { deviceOnly: true, sync: "none" };
+}
+
+/**
+ * This checkout's head, branch and fetchRef for the source brain's workspace
+ * binding. `allowNonGit` lets a shell in a local-only folder omit them: the
+ * source then binds it as a folder workspace.
+ */
+export function readWorkspaceHead(cwd: string, options: { allowNonGit?: boolean } = {}): JsonObject {
+  try {
+    return readLocalHead(cwd);
+  } catch (error) {
+    if (options.allowNonGit === true && error instanceof CliUsageError && /is not a Git checkout/.test(error.message)) {
+      return {};
+    }
+    throw error;
+  }
+}
+
+/**
+ * The payload for a call whose code the source brain syncs live
+ * (`workspaceSync: true`) instead of packing a patch or bundle here. The
+ * source brain compares `sourceRootDigest` with its lane's real path and
+ * refuses a call from a different folder; only the digest travels, never the
+ * raw source path. `sync: "none"` is explicit reuse (`--code as-is`,
+ * reporting the copy's head); `sync: "discard"` is the gated fresh reset the
+ * source brain decides on.
+ */
+function workspaceSyncPayload(cwd: string, sync: MachineWorkCopySync = null, options: { allowNonGit?: boolean } = {}): JsonObject {
+  const head = readWorkspaceHead(cwd, options);
+  return {
+    workspaceSync: true,
+    sourceRootDigest: createHash("sha256").update(fs.realpathSync.native(cwd)).digest("hex"),
+    ...head,
+    ...(sync ? { sync } : {}),
+    ...(sync === "none" ? { reportHead: true } : {}),
+  };
+}
+
+/**
  * A shell or terminal call bound for another machine. A chat id from here
  * means nothing there (the other machine knows this chat by the identity the
  * bridge carries), so it is dropped. A new shell that runs in the work copy
  * (`sync` set by `cliMachineTargeting`, no `--lane`) loses the lane the plan
- * defaulted to and carries the work source instead. `windowsArgv`: the words
- * after `--` of a shell in a lane there, when that machine runs Windows (the
- * plan quoted them before it knew). A work copy's shell sends its argv as is.
+ * defaulted to and carries either the source-owned live workspace marker
+ * (`workspaceSync: true`, with head/branch/fetchRef when git) or, on an older
+ * source brain, the legacy work source. `windowsArgv`: the words after `--` of
+ * a shell in a lane there, when that machine runs Windows (the plan quoted
+ * them before it knew). A work copy's shell sends its argv as is.
  */
 export function withRemoteShellArgs(
   params: JsonObject,
   cwd: string,
   workCopy: MachineWorkCopy | null,
   windowsArgv: readonly string[] | null = null,
+  options: { allowBundle?: boolean; workspaceSync?: boolean } = {},
 ): JsonObject {
   const toolArgs = isRecord(params.arguments) ? params.arguments : {};
   const { chatSessionId: _chatSessionId, ...args } = isRecord(toolArgs.args) ? toolArgs.args : {};
   let nextArgs: JsonObject = args;
   if (workCopy && toolArgs.domain === "pty" && toolArgs.action === "create") {
     const { laneId: _defaultLane, ...rest } = args;
+    const argvFields: JsonObject = {
+      ...(workCopy.argv?.length ? { argv: workCopy.argv } : {}),
+      // A command there ends its shell, so the next command can sync.
+      ...(asString(args.startupCommand) ? { exitWhenDone: true } : {}),
+    };
     nextArgs = {
       ...rest,
       remoteWork: workCopy.scratch
         // No commit, no patch, no git at all: the command needs no code.
-        ? {
-          scratch: true,
-          ...(workCopy.argv?.length ? { argv: workCopy.argv } : {}),
-          ...(asString(args.startupCommand) ? { exitWhenDone: true } : {}),
-        }
+        ? { scratch: true, ...argvFields }
         : {
-          ...remoteWorkPayload(workCopy.sync === "none" ? "head" : "build", cwd, workCopy.sync, { allowNoCode: true }),
-          ...(workCopy.argv?.length ? { argv: workCopy.argv } : {}),
-          // A command there ends its shell, so the next command can sync.
-          ...(asString(args.startupCommand) ? { exitWhenDone: true } : {}),
+          ...(options.workspaceSync
+            // The source brain owns the live workspace and setup; no path or
+            // patch is packed here. A non-Git shell falls back to a folder workspace.
+            ? workspaceSyncPayload(cwd, workCopy.sync, { allowNonGit: true })
+            // Older source brain: the legacy one-way patch/bundle path.
+            : remoteWorkPayload(workCopy.sync === "none" ? "head" : "build", cwd, workCopy.sync, {
+              allowNoCode: true,
+              allowBundle: options.allowBundle,
+            })),
+          ...argvFields,
         },
     };
   } else if (
@@ -105,21 +181,43 @@ export function withRemoteShellArgs(
 
 /**
  * `ade apple … --machine` with no `--lane`: the simulator there works for
- * this chat's work copy. A build syncs it to this checkout; any other verb
- * uses it as it is (and makes it at this commit when it does not exist yet).
+ * this chat's work copy. A build emits the source-brain live workspace request
+ * (or the legacy patch/bundle on an older brain); non-build device actions in
+ * the new path are device-only, while workspace reads keep the head-only copy.
  */
-export function withRemoteAppleArgs(params: JsonObject, cwd: string, workCopy: MachineWorkCopy | null): JsonObject {
+export function withRemoteAppleArgs(
+  params: JsonObject,
+  cwd: string,
+  workCopy: MachineWorkCopy | null,
+  options: { allowBundle?: boolean; workspaceSync?: boolean } = {},
+): JsonObject {
   const toolArgs = isRecord(params.arguments) ? params.arguments : {};
   if (!isRecord(toolArgs.args) || asString(toolArgs.args.laneId)) return params;
   const action = asString(toolArgs.action) ?? "";
   if (APPLE_MACHINE_ACTIONS.has(action)) return params;
   const sync = workCopy?.sync ?? null;
   const { chatSessionId: _chatSessionId, ...args } = toolArgs.args;
-  // Only a build verb (launch, install, test) gets `workCopy` from cliMachineTargeting.
-  const builds = workCopy != null && sync !== "none";
+  let remoteWork: JsonObject;
+  if (options.workspaceSync) {
+    remoteWork = workCopy != null
+      // Normal build verb: live two-way sync + setup selected by the source brain.
+      ? workspaceSyncPayload(cwd, sync)
+      // Device controls and evidence skip checkout/setup and git entirely;
+      // other non-build actions that read the lane keep the head-only copy.
+      : APPLE_DEVICE_ONLY_ACTIONS.has(action)
+        ? deviceOnlyRemoteWork()
+        : remoteWorkPayload("head", cwd, sync, { allowBundle: options.allowBundle });
+  } else {
+    // Older source brain: the legacy one-way path (patch/bundle or head-only).
+    const builds = workCopy != null && sync !== "none";
+    remoteWork = remoteWorkPayload(builds ? "build" : "head", cwd, sync, { allowBundle: options.allowBundle });
+  }
   return {
     ...params,
-    arguments: { ...toolArgs, args: { ...args, remoteWork: remoteWorkPayload(builds ? "build" : "head", cwd, sync) } },
+    arguments: {
+      ...toolArgs,
+      args: { ...args, remoteWork },
+    },
   };
 }
 
@@ -136,10 +234,14 @@ function remoteWorkPayload(
   kind: "machine" | "build" | "head",
   cwd: string,
   sync: MachineWorkCopySync = null,
-  options: { allowNoCode?: boolean } = {},
+  options: { allowNoCode?: boolean; allowBundle?: boolean } = {},
 ): JsonObject {
   if (kind === "machine") return { sync: "none" };
   if (kind === "build") return { ...readLocalWorkSource(cwd, options), ...(sync ? { sync } : {}) };
+  // Head-only calls (taps, screenshots, status, `--code as-is`) send only the
+  // commit id without eagerly packing a bundle: if the remote copy already exists,
+  // zero git bundling happens. If the remote copy doesn't exist yet and the commit
+  // isn't on origin (and not `--code as-is`), `cliMachineTargeting` lazily packs once.
   return { ...readLocalHead(cwd), sync: "none", ...(sync === "none" ? { reportHead: true } : {}) };
 }
 
@@ -243,14 +345,16 @@ const APP_CONTROL_CODE_SYNC: ReadonlySet<string> = new Set(APP_CONTROL_CODE_SYNC
 
 /**
  * `ade screen … --machine` (Mac, Windows or Linux Desktop there): the screen
- * there is this chat's work copy's, which stands in for a lane. A status or
- * window list sends no commit and makes no copy; every other verb sends this
- * commit, so a `start` or `open` can make the copy at it (the screen needs no
- * code, so the copy is never synced for it). The chat id is the other
- * machine's to set, from the caller's identity; a `--lane` is passed on, and
- * the other machine refuses a lane that is not the copy's.
+ * never needs the caller's repository. On a source brain with workspace sync
+ * it is device-only (`deviceOnly: true`, `sync: "none"`); an older brain keeps
+ * the legacy head-only/sync-none request. The chat id is the other machine's
+ * to set, from the caller's identity; a `--lane` is passed on.
  */
-export function withRemoteScreenArgs(params: JsonObject, cwd: string): JsonObject {
+export function withRemoteScreenArgs(
+  params: JsonObject,
+  cwd: string,
+  options: { allowBundle?: boolean; workspaceSync?: boolean } = {},
+): JsonObject {
   const toolArgs = isRecord(params.arguments) ? params.arguments : {};
   if (!isRecord(toolArgs.args)) return params;
   const action = asString(toolArgs.action) ?? "";
@@ -261,7 +365,10 @@ export function withRemoteScreenArgs(params: JsonObject, cwd: string): JsonObjec
       ...toolArgs,
       args: {
         ...args,
-        remoteWork: remoteWorkPayload(SCREEN_MACHINE_ACTIONS.has(action) ? "machine" : "head", cwd),
+        // Pure screen work never needs the caller's repository.
+        remoteWork: options.workspaceSync
+          ? deviceOnlyRemoteWork()
+          : remoteWorkPayload(SCREEN_MACHINE_ACTIONS.has(action) ? "machine" : "head", cwd, null, { allowBundle: options.allowBundle }),
       },
     },
   };
@@ -269,13 +376,18 @@ export function withRemoteScreenArgs(params: JsonObject, cwd: string): JsonObjec
 
 /**
  * `ade app-control … --machine`: the App Control session there is this
- * chat's work copy's. A launch syncs the copy to this checkout first (the app
- * there is this code, uncommitted changes included) unless `--code as-is`, and
- * its `--cwd`, which must be inside this checkout, becomes the same folder in
- * the copy. A status or driver list sends no commit and makes no copy; every
- * other verb uses the copy as it is.
+ * chat's work copy's. A launch asks the source brain to sync live (or, with
+ * `--code as-is`, to reuse the copy) and its `--cwd`, which must be inside
+ * this checkout, becomes the same folder in the copy. A status or driver list
+ * makes no copy; other verbs are device-only on a workspace-sync brain and
+ * use the copy as it is on an older one.
  */
-export function withRemoteAppControlArgs(params: JsonObject, cwd: string, workCopy: MachineWorkCopy | null): JsonObject {
+export function withRemoteAppControlArgs(
+  params: JsonObject,
+  cwd: string,
+  workCopy: MachineWorkCopy | null,
+  options: { allowBundle?: boolean; workspaceSync?: boolean } = {},
+): JsonObject {
   const toolArgs = isRecord(params.arguments) ? params.arguments : {};
   if (!isRecord(toolArgs.args)) return params;
   const action = asString(toolArgs.action) ?? "";
@@ -283,6 +395,24 @@ export function withRemoteAppControlArgs(params: JsonObject, cwd: string, workCo
   const runsCode = APP_CONTROL_CODE_SYNC.has(action);
   const sync = workCopy?.sync ?? null;
   const launchCwd = runsCode ? asString(args.cwd) : null;
+  let remoteWork: JsonObject;
+  if (options.workspaceSync) {
+    remoteWork = APP_CONTROL_MACHINE_ACTIONS.has(action)
+      ? remoteWorkPayload("machine", cwd, sync, { allowBundle: options.allowBundle })
+      : runsCode
+        // launch/open/start: live two-way sync (or explicit as-is reuse).
+        ? workspaceSyncPayload(cwd, sync)
+        // Observing/clicking/capturing a running app needs no repository checkout.
+        : deviceOnlyRemoteWork();
+  } else {
+    // Older source brain: the legacy one-way path.
+    remoteWork = remoteWorkPayload(
+      APP_CONTROL_MACHINE_ACTIONS.has(action) ? "machine" : runsCode && sync !== "none" ? "build" : "head",
+      cwd,
+      sync,
+      { allowBundle: options.allowBundle },
+    );
+  }
   return {
     ...params,
     arguments: {
@@ -290,11 +420,7 @@ export function withRemoteAppControlArgs(params: JsonObject, cwd: string, workCo
       args: {
         ...args,
         ...(launchCwd ? { cwd: checkoutRelativePath(launchCwd, cwd, "--cwd") } : {}),
-        remoteWork: remoteWorkPayload(
-          APP_CONTROL_MACHINE_ACTIONS.has(action) ? "machine" : runsCode && sync !== "none" ? "build" : "head",
-          cwd,
-          sync,
-        ),
+        remoteWork,
       },
     },
   };
@@ -358,13 +484,17 @@ const ANDROID_CODE_SYNC: ReadonlySet<string> = new Set(ANDROID_CODE_SYNC_ACTIONS
  * `ade android … --machine` with no `--lane`: the emulator there works for
  * this chat's work copy. An install or launch that builds (`--gradle`) or
  * reads an APK (`--apk`, a path inside this checkout), a test run and a
- * Compose preview sync the copy to this checkout first, as an Apple build
- * does; every other verb uses the copy as it is, and makes it at this commit
- * when it does not exist yet. A status or
- * device list sends no commit and makes no copy. The chat id is the other
- * machine's to set, from the caller's identity.
+ * Compose preview ask the source brain to sync live (or the legacy patch on an
+ * older brain); other actions are device-only on a workspace-sync brain and
+ * use the copy as it is on an older one. A status or device list makes no
+ * copy. The chat id is the other machine's to set, from the caller's identity.
  */
-export function withRemoteAndroidArgs(params: JsonObject, cwd: string, workCopy: MachineWorkCopy | null = null): JsonObject {
+export function withRemoteAndroidArgs(
+  params: JsonObject,
+  cwd: string,
+  workCopy: MachineWorkCopy | null = null,
+  options: { allowBundle?: boolean; workspaceSync?: boolean } = {},
+): JsonObject {
   const toolArgs = isRecord(params.arguments) ? params.arguments : {};
   if (!isRecord(toolArgs.args) || asString(toolArgs.args.laneId)) return params;
   const action = asString(toolArgs.action) ?? "";
@@ -377,6 +507,20 @@ export function withRemoteAndroidArgs(params: JsonObject, cwd: string, workCopy:
   const sync = buildVerb ? workCopy?.sync ?? null : null;
   const builds = buildVerb && sync !== "none";
   const apkPath = buildVerb ? asString(args.apkPath) : null;
+  let remoteWork: JsonObject;
+  if (options.workspaceSync) {
+    remoteWork = ANDROID_MACHINE_ACTIONS.has(action)
+      ? remoteWorkPayload("machine", cwd, sync, { allowBundle: options.allowBundle })
+      : buildVerb
+        // A build/install/test/preview: live two-way sync (or explicit as-is reuse).
+        ? workspaceSyncPayload(cwd, sync)
+        // Reusing an installed app, device controls, emulator input and
+        // screenshots need no repository checkout.
+        : deviceOnlyRemoteWork();
+  } else {
+    // Older source brain: the legacy one-way path.
+    remoteWork = remoteWorkPayload(ANDROID_MACHINE_ACTIONS.has(action) ? "machine" : builds ? "build" : "head", cwd, sync, { allowBundle: options.allowBundle });
+  }
   // `--code as-is` sends no patch: the APK is the one in the copy there
   // (a build made only there), so it need not exist here; that machine
   // checks it exists.
@@ -387,7 +531,7 @@ export function withRemoteAndroidArgs(params: JsonObject, cwd: string, workCopy:
       args: {
         ...args,
         ...(apkPath ? { apkPath: builds ? remoteApkPath(apkPath, cwd) : checkoutRelativePath(apkPath, cwd, "--apk", { mayBeMissingHere: true }) } : {}),
-        remoteWork: remoteWorkPayload(ANDROID_MACHINE_ACTIONS.has(action) ? "machine" : builds ? "build" : "head", cwd, sync),
+        remoteWork,
       },
     },
   };
@@ -412,12 +556,16 @@ function remoteApkPath(apkPath: string, cwd: string): string {
   return relative.split(path.sep).join("/");
 }
 
-function patchTooLargeError(allowNoCode = false): CliUsageError {
+function combinedSyncTooLargeError(allowNoCode = false, hasBundle = false): CliUsageError {
+  const capMiB = REMOTE_WORK_MAX_SYNC_BYTES / (1024 * 1024);
   const hint = allowNoCode
     ? "Pass --no-code if the command does not need repo files, or --code as-is to reuse the remote copy without syncing."
     : "Pass --code as-is to reuse the remote copy without syncing.";
   return new CliUsageError(
-    `The uncommitted changes are over ${REMOTE_WORK_MAX_PATCH_BYTES / (1024 * 1024)} MiB. Commit and push them, then run the command again. ${hint} `
+    (hasBundle
+      ? `Your unpushed commits and uncommitted changes together are over ${capMiB} MiB. Push your branch (` + "`git push -u origin HEAD`" + `), then run the command again. `
+      : `The uncommitted changes are over ${capMiB} MiB. Commit and push them, then run the command again. `)
+    + `${hint} `
     + "Or carry them over yourself: check out the same commit there, tar the changed files, copy the bundle with daex files push --machine <name> (up to 256 MiB per file), then unpack it and delete the files you deleted, with --code as-is.",
   );
 }
@@ -425,12 +573,12 @@ function patchTooLargeError(allowNoCode = false): CliUsageError {
 function gitHere(cwd: string, args: string[], env?: NodeJS.ProcessEnv, allowNoCode = false): Buffer {
   const result = spawnSync("git", args, {
     cwd,
-    maxBuffer: REMOTE_WORK_MAX_PATCH_BYTES * 2,
+    maxBuffer: REMOTE_WORK_MAX_SYNC_BYTES * 2,
     env: { ...process.env, GIT_OPTIONAL_LOCKS: "0", ...(env ?? {}) },
     windowsHide: true,
   });
   if ((result.error as NodeJS.ErrnoException | undefined)?.code === "ENOBUFS") {
-    throw patchTooLargeError(allowNoCode);
+    throw combinedSyncTooLargeError(allowNoCode, false);
   }
   if (result.error || result.status !== 0) {
     const detail = (result.stderr?.toString("utf8") || result.error?.message || "").trim().split("\n").slice(-2).join(" ");
@@ -464,29 +612,183 @@ function localCheckout(cwd: string): { top: string; head: string; branch: string
   return { top, head: gitText(top, ["rev-parse", "HEAD"]), branch: branch === "HEAD" ? null : branch };
 }
 
-/** The commit and branch of this checkout: enough to make a missing copy there. No index read, no diff. */
+const GITLINK_MODE = "160000";
+
+function originRefsContaining(top: string, head: string): string[] {
+  return gitText(top, ["branch", "-r", "--contains", head, "--format=%(refname:short)"])
+    .split("\n").map((line) => line.trim()).filter((line) => line.startsWith("origin/") && line !== "origin/HEAD");
+}
+
+function listOriginRemoteRefs(top: string): string[] {
+  return gitText(top, ["for-each-ref", "--format=%(refname)", "refs/remotes/origin/"])
+    .split("\n").map((line) => line.trim()).filter((ref) => ref.length > 0 && ref !== "refs/remotes/origin/HEAD");
+}
+
+function defaultOriginRef(top: string, originRefs: readonly string[]): string {
+  const sym = spawnSync("git", ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"], {
+    cwd: top,
+    windowsHide: true,
+    timeout: 5_000,
+    env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
+  });
+  const target = sym.status === 0 ? sym.stdout.toString("utf8").trim() : "";
+  if (target && originRefs.includes(target)) return target;
+  for (const preferred of ["refs/remotes/origin/main", "refs/remotes/origin/master"]) {
+    if (originRefs.includes(preferred)) return preferred;
+  }
+  return originRefs[0]!;
+}
+
+/** Refuse submodule gitlinks and Git LFS files in unpushed commits before packing a bundle. */
+function refuseUnportableUnpushedCommits(top: string, head: string): void {
+  const raw = gitHere(top, ["log", "--raw", "-z", "--no-renames", "--format=", head, "--not", "--remotes=origin"]).toString("utf8");
+  const fields = raw.split("\0");
+  const paths: string[] = [];
+  for (let index = 0; index < fields.length; index += 1) {
+    const meta = fields[index]!;
+    if (!meta.startsWith(":")) continue;
+    const relative = fields[index + 1];
+    index += 1;
+    if (!relative) continue;
+    const [oldMode, newMode] = meta.slice(1).split(" ");
+    if (oldMode === GITLINK_MODE || newMode === GITLINK_MODE) {
+      throw new CliUsageError("Submodule changes in your unpushed commits can't travel in a bundle; push them first.");
+    }
+    paths.push(relative);
+  }
+  if (paths.length === 0) return;
+  const tempIndex = path.join(os.tmpdir(), `ade-work-lfs-${randomUUID()}`);
+  try {
+    const env = { ...process.env, GIT_OPTIONAL_LOCKS: "0", GIT_INDEX_FILE: tempIndex };
+    const readTree = spawnSync("git", ["read-tree", head], { cwd: top, env, windowsHide: true, timeout: 30_000 });
+    if (readTree.status !== 0) return;
+    const checked = spawnSync("git", ["check-attr", "--cached", "-z", "--stdin", "filter"], {
+      cwd: top,
+      env,
+      windowsHide: true,
+      timeout: 30_000,
+      input: `${[...new Set(paths)].join("\0")}\0`,
+    });
+    if (checked.status !== 0) return;
+    const parts = checked.stdout.toString("utf8").split("\0");
+    for (let index = 0; index + 2 < parts.length; index += 3) {
+      if (parts[index + 2] === "lfs") {
+        throw new CliUsageError("Git LFS files in your unpushed commits can't travel in a bundle; push them first.");
+      }
+    }
+  } finally {
+    fs.rmSync(tempIndex, { force: true });
+  }
+}
+
+/**
+ * Pack unpushed commits ending at `head` into a single-head git bundle against
+ * `origin`'s default branch (retrying once with `--not --remotes=origin` if over
+ * the remaining byte budget). Enforces the shared 16 MiB raw cap with `patchBytes`.
+ */
+function packUnpushedGitBundle(
+  top: string,
+  head: string,
+  patchBytes: number,
+  options: { allowNoCode?: boolean } = {},
+): Buffer {
+  const allowNoCode = options.allowNoCode === true;
+  if (gitText(top, ["rev-parse", "--is-shallow-repository"]) === "true") {
+    throw new CliUsageError(
+      `Commit ${head.slice(0, 12)} is not on origin, and this checkout is a shallow clone so it can't bundle unpushed commits. `
+      + "Run `git push -u origin HEAD` (or `git fetch --unshallow`), then run the same command again.",
+    );
+  }
+  const originRefs = listOriginRemoteRefs(top);
+  if (originRefs.length === 0) {
+    throw new CliUsageError(
+      `Commit ${head.slice(0, 12)} is not on origin, and this checkout has no origin/* refs to base a bundle on. `
+      + "Run `git fetch origin` or `git push -u origin HEAD`, then run the same command again.",
+    );
+  }
+  refuseUnportableUnpushedCommits(top, head);
+  const currentHead = gitText(top, ["rev-parse", "HEAD"]);
+  if (currentHead.toLowerCase() !== head.toLowerCase()) {
+    throw new CliUsageError("HEAD moved while preparing your unpushed commits; run the command again.");
+  }
+  const budget = REMOTE_WORK_MAX_SYNC_BYTES - patchBytes;
+  if (budget <= 0) throw combinedSyncTooLargeError(allowNoCode, true);
+
+  const tryPack = (excludeArgs: readonly string[]): { ok: true; bytes: Buffer } | { ok: false; tooLarge: boolean; detail: string } => {
+    const result = spawnSync("git", ["bundle", "create", "-q", "-", "HEAD", "--not", ...excludeArgs], {
+      cwd: top,
+      maxBuffer: budget + 64 * 1024,
+      timeout: 60_000,
+      env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
+      windowsHide: true,
+    });
+    if ((result.error as NodeJS.ErrnoException | undefined)?.code === "ENOBUFS") {
+      return { ok: false, tooLarge: true, detail: "exceeds size budget" };
+    }
+    if (result.error || result.status !== 0) {
+      const detail = (result.stderr?.toString("utf8") || result.error?.message || "").trim().split("\n").slice(-2).join(" ");
+      return { ok: false, tooLarge: false, detail };
+    }
+    if (result.stdout.length === 0) return { ok: false, tooLarge: false, detail: "empty bundle" };
+    if (result.stdout.length > budget) return { ok: false, tooLarge: true, detail: "exceeds size budget" };
+    return { ok: true, bytes: result.stdout };
+  };
+
+  const baseRef = defaultOriginRef(top, originRefs);
+  let packed = tryPack([baseRef]);
+  if (!packed.ok && packed.tooLarge) {
+    // Stacked / feature branch whose base is another pushed `origin/*` branch:
+    // retry once excluding all `origin/*` refs so only unpushed commits travel.
+    packed = tryPack(["--remotes=origin"]);
+  }
+  if (!packed.ok) {
+    if (packed.tooLarge) throw combinedSyncTooLargeError(allowNoCode, true);
+    throw new CliUsageError(
+      `Could not pack unpushed commit ${head.slice(0, 12)} into a git bundle${packed.detail ? `: ${packed.detail}` : ""}. `
+      + "Run `git push -u origin HEAD`, then run the same command again.",
+    );
+  }
+  return packed.bytes;
+}
+
+/** The commit and branch of this checkout: enough to identify the head cheaply. No index read, no diff, no bundle. */
 export function readLocalHead(cwd: string): JsonObject {
   const { head, branch } = localCheckout(cwd);
   return { head, fetchRef: branch, branch };
 }
 
 /**
- * What the other machine needs to reproduce this checkout: the commit (which
- * must be on origin), the remote branch that holds it, and every uncommitted
- * change as one binary patch, untracked files included, as bytes (base64).
+ * Lazily packs an unpushed single-head git bundle when a lightweight head-only
+ * call (device tap/screenshot/status or first `files push`) hears `commit_not_on_origin`
+ * from a peer that doesn't have the copy or commit yet.
+ */
+export function packUnpushedHeadBundle(cwd: string, expectedHead?: string | null): string | null {
+  const { top, head } = localCheckout(cwd);
+  if (expectedHead && head.toLowerCase() !== expectedHead.toLowerCase()) return null;
+  const remoteRefs = originRefsContaining(top, head);
+  if (remoteRefs.length > 0) return null;
+  const bundle = packUnpushedGitBundle(top, head, 0);
+  return bundle.toString("base64");
+}
+
+/**
+ * What the other machine needs to reproduce this checkout: the commit (already
+ * on origin for the zero-overhead fast path, or packed as a single-head git
+ * bundle when unpushed and within the shared 16 MiB cap), the remote branch
+ * that holds it, and every uncommitted change as one binary patch, untracked
+ * files included, as bytes (base64).
  * The checkout's own index is never touched: the patch is staged in a copy of
  * it, and the diff ignores the user's diff settings so it always applies.
  */
-function readLocalWorkSource(cwd: string, options: { allowNoCode?: boolean } = {}): JsonObject {
+function readLocalWorkSource(cwd: string, options: { allowNoCode?: boolean; allowBundle?: boolean } = {}): JsonObject {
   const allowNoCode = options.allowNoCode === true;
+  const allowBundle = options.allowBundle !== false;
   const { top, head, branch } = localCheckout(cwd);
   // `head` read once, not `HEAD` again: the patch and its declared base stay one commit.
-  const originRefsWithHead = (): string[] => gitText(top, ["branch", "-r", "--contains", head, "--format=%(refname:short)"])
-    .split("\n").map((line) => line.trim()).filter((line) => line.startsWith("origin/") && line !== "origin/HEAD");
-  let remoteRefs = originRefsWithHead();
+  let remoteRefs = originRefsContaining(top, head);
   if (!remoteRefs.length) {
     // Pushed from another checkout, or this one has not fetched since: ask
-    // origin once before refusing (the branch, or every branch when detached).
+    // origin once before bundling or refusing (the branch, or every branch when detached).
     // Never a prompt: a fetch that needs a password fails at once instead of
     // waiting on a dialog or the terminal the agent cannot answer.
     const fetched = spawnSync("git", ["fetch", "--quiet", "origin", ...(branch ? [branch] : [])], {
@@ -506,16 +808,15 @@ function readLocalWorkSource(cwd: string, options: { allowNoCode?: boolean } = {
         ...(hasOwnSshSetup(top) ? {} : { GIT_SSH_COMMAND: "ssh -o BatchMode=yes" }),
       },
     });
-    if (fetched.status === 0) remoteRefs = originRefsWithHead();
+    if (fetched.status === 0) remoteRefs = originRefsContaining(top, head);
   }
-  if (!remoteRefs.length) {
+  if (!remoteRefs.length && !allowBundle) {
     throw new CliUsageError(
       `Commit ${head.slice(0, 12)} is not on origin as far as this checkout knows, so the other machine cannot check it out. `
       + "Shells, devices and builds there belong to a copy of your code at that commit. "
       + `Run git push ${branch ? "-u origin HEAD" : "origin HEAD:refs/heads/<new-branch>"} (or git fetch origin if it was pushed from elsewhere), then run the same command again; uncommitted changes travel by themselves.`,
     );
   }
-  const fetchRef = (remoteRefs.find((ref) => ref === `origin/${branch}`) ?? remoteRefs[0]!).slice("origin/".length);
   const indexPath = gitText(top, ["rev-parse", "--path-format=absolute", "--git-path", "index"]);
   const tempIndex = path.join(os.tmpdir(), `ade-work-patch-${randomUUID()}`);
   let patch: Buffer;
@@ -534,10 +835,21 @@ function readLocalWorkSource(cwd: string, options: { allowNoCode?: boolean } = {
   } finally {
     fs.rmSync(tempIndex, { force: true });
   }
-  if (patch.length > REMOTE_WORK_MAX_PATCH_BYTES) {
-    throw patchTooLargeError(allowNoCode);
+  if (patch.length > REMOTE_WORK_MAX_SYNC_BYTES) {
+    throw combinedSyncTooLargeError(allowNoCode, false);
   }
-  return { head, fetchRef, branch, ...(patch.length ? { patchBase64: patch.toString("base64") } : {}) };
+  if (remoteRefs.length > 0) {
+    const fetchRef = (remoteRefs.find((ref) => ref === `origin/${branch}`) ?? remoteRefs[0]!).slice("origin/".length);
+    return { head, fetchRef, branch, ...(patch.length ? { patchBase64: patch.toString("base64") } : {}) };
+  }
+  const bundle = packUnpushedGitBundle(top, head, patch.length, { allowNoCode });
+  return {
+    head,
+    fetchRef: null,
+    branch,
+    bundleBase64: bundle.toString("base64"),
+    ...(patch.length ? { patchBase64: patch.toString("base64") } : {}),
+  };
 }
 
 /* ──────────────────────────────────────────────────────────────────────────
@@ -601,8 +913,9 @@ export async function pushFileToWorkCopy(
     REMOTE_WORK_FILE_CHUNK_BYTES,
     typeof begun.chunkBytes === "number" && begun.chunkBytes > 0 ? begun.chunkBytes : REMOTE_WORK_FILE_CHUNK_BYTES,
   );
-  const fd = fs.openSync(localPath, "r");
+  let fd: number | undefined;
   try {
+    fd = fs.openSync(localPath, "r");
     const buffer = Buffer.alloc(chunkBytes);
     let offset = 0;
     while (offset < stat.size) {
@@ -626,7 +939,7 @@ export async function pushFileToWorkCopy(
     await call({ op: "push_abort", ...folder, transferId }).catch(() => undefined);
     throw error;
   } finally {
-    fs.closeSync(fd);
+    if (fd !== undefined) fs.closeSync(fd);
   }
 }
 

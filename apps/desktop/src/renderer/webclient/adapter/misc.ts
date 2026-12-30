@@ -1,3 +1,15 @@
+import type {
+  CopilotAccountsRemoveArgs,
+  CopilotAccountsSetDefaultArgs,
+  CopilotAccountsSetWhereArgs,
+  CopilotAccountsSignInReadArgs,
+  CopilotAccountsSignInStartArgs,
+  CopilotGithubAccountsResponse,
+  CopilotGithubSignInReadResponse,
+  CopilotGithubSignInStartResponse,
+  CopilotMachineAccountsSnapshot,
+} from "../../../shared/types/copilotAccounts";
+import type { BrowserAccountClient } from "../account/client";
 import type { WorkToolShowAck, WorkToolShowRequest } from "../../../shared/types/workToolShow";
 import { markExpected } from "../../../shared/expectedError";
 import { WEB_PASSWORDS_SENTENCE } from "../../../shared/adeCloud/accountCalls";
@@ -35,6 +47,8 @@ import {
   type CtoArchiveQuery,
   type CtoArchivePage,
   type CtoRecallArchivedArgs,
+  type CtoGetLinearIssuePickerDataResult,
+  type NormalizedLinearIssue,
   type CursorAgentUsage,
   type CursorCloudAgentSummary,
   type CursorCloudArtifactDownload,
@@ -73,12 +87,17 @@ import { createAndroidDeviceNamespace } from "./androidDevice";
 import { createSurfaceStreamMembers } from "./surfaceStream";
 import { createComputerUseNamespace } from "./computerUse";
 import { createGithubNamespace, githubUnknownStatus } from "./githubStub";
-import { createLinearSignInMembers, disconnectLinear } from "./linearSignIn";
+import { createLinearSignInMembers, disconnectLinear, saveLinearKey } from "./linearSignIn";
 import { createProviderAccountsNamespace } from "./providerAccounts";
 import { scoutAwareToolCommands } from "./scoutToolCommands";
 import type { AdapterInfra, AdeNamespace, MiscCall } from "./types";
 import { assertProjectCtoScout } from "../../../main/services/bots/botRegistryWrites";
-import { assertWebRuntimePinRoutable, guardPinnedMembers, type RuntimePinArg, type RuntimePinScope } from "./runtimePinGuard";
+import { codedError, parseCodedErrorMessage } from "../../../shared/codedError";
+import { UnsupportedRemoteCommandError } from "./infra/commandCaller";
+import { DEFAULT_API_CREDENTIAL_ID, isAntigravityKeyProvider, type AccountProviderKeySummary, type ApiCredentialRemoveResult, type ApiCredentialStoreArgs, type ApiCredentialSummary } from "../../../shared/types/apiCredentials";
+import { isAdeCloudTargetId } from "../../../shared/adeCloud/binding";
+import { savedChatsMachineKey } from "../../../shared/cloudSavedChats";
+import { assertWebMachinePinRoutable, assertWebRuntimePinRoutable, guardPinnedMembers, resolveWebPinScope, type RuntimePinArg, type RuntimePinScope } from "./runtimePinGuard";
 import type { ExportHistoryArgs, ExportHistoryResult, ListOperationsArgs, OperationRecord } from "../../../shared/types/git";
 import { buildHistoryExport } from "../../../shared/historyExport";
 import { triggerBrowserDownload } from "../../lib/transcriptExport";
@@ -89,6 +108,7 @@ export type MiscNamespaces = {
   onboarding: AdeNamespace<"onboarding">;
   modelPicker: AdeNamespace<"modelPicker">;
   ai: AdeNamespace<"ai">;
+  apiCredentials: Window["ade"]["apiCredentials"];
   github: AdeNamespace<"github">;
   projectConfig: AdeNamespace<"projectConfig">;
   zoom: AdeNamespace<"zoom">;
@@ -131,6 +151,7 @@ import type {
   AdeUsageStats,
   UsageSnapshot,
   PinnedProviderToolStatus,
+  PinnedToolStatusArgs,
   AntigravitySignInCancelArgs,
   AntigravitySignInCompleteArgs,
   AntigravitySignInStartArgs,
@@ -153,7 +174,10 @@ const MUSE_BINARY_STATUS_UNAVAILABLE: MuseBinaryStatus = {
   error: null,
 };
 
-export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
+export function createMiscNamespaces(
+  infra: AdapterInfra,
+  accountClient?: Pick<BrowserAccountClient, "copilotGithubRequest" | "getSnapshot">,
+): MiscNamespaces {
   const { client, commands, events, localState, state } = infra;
 
   // A read carries a fallback; a mutation has none — its fallback could never
@@ -172,6 +196,84 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
       ? commands.call<T>(action, asRecord(args), { fallback })
       : commands.call<T>(action, asRecord(args), mutation);
   }
+
+  // A populated command catalog can establish version skew. Before the
+  // handshake, or after a null reply, the computer simply hasn't answered.
+  async function providerRead<T>(action: string, args: unknown): Promise<T> {
+    const unanswered = (): never => { throw codedError("The computer did not answer.", "host_unavailable"); };
+    if (!commands.hasAction(action) && !commands.knowsActions()) return unanswered();
+    try {
+      const result = await commands.call<T>(action, asRecord(args), { authoritative: true, retainLastRead: false, fallback: unanswered });
+      return result ?? unanswered();
+    } catch (error) {
+      if (action === "ai.listProviderApiKeys" && /^Choose Anthropic or OpenAI\.?$/.test(parseCodedErrorMessage(error).message)) {
+        throw new UnsupportedRemoteCommandError(action);
+      }
+      throw error;
+    }
+  }
+
+  async function saveProviderKey(args: ApiCredentialStoreArgs, pin?: RuntimePinArg): Promise<string | null> {
+    assertWebMachinePinRoutable("ai.addProviderApiKey", pin, client);
+    // Earlier hosts accepted a replacement but ignored its id and wrote an
+    // unused second key. The remove action shipped with id-aware writes.
+    if (!commands.hasAction("ai.removeProviderApiKey")) {
+      const provider = args.provider;
+      if (args.credentialId && args.credentialId !== DEFAULT_API_CREDENTIAL_ID) {
+        throw codedError("Update DAEX on that computer to replace a saved key.", "unsupported_action");
+      }
+      if (provider === "anthropic" || provider === "openai") {
+        const rows = await providerRead<ApiCredentialSummary[]>("ai.listProviderApiKeys", { provider });
+        if (rows.some(row => row.source === "store" && row.credentialId === DEFAULT_API_CREDENTIAL_ID)) {
+          throw codedError("Update DAEX on that computer to replace a saved key.", "unsupported_action");
+        }
+      }
+    }
+    const result = await commands.call<{ saved: boolean; credentialId?: string }>("ai.addProviderApiKey", asRecord(args), mutation);
+    if (!result?.saved) throw new Error("The computer couldn’t save this key.");
+    return result.credentialId ?? null;
+  }
+
+  const apiCredentials: Window["ade"]["apiCredentials"] = {
+    async testConnection(args, pin) {
+      assertWebMachinePinRoutable("ai.testProviderApiKey", pin, client);
+      return commands.call("ai.testProviderApiKey", asRecord(args), mutation);
+    },
+    async setWhere(args, pin) {
+      assertWebMachinePinRoutable("ai.setProviderApiKeyWhere", pin, client);
+      return commands.call<AccountProviderKeySummary>("ai.setProviderApiKeyWhere", asRecord(args), mutation);
+    },
+    async saveAccount(args, pin) {
+      assertWebMachinePinRoutable("ai.saveAccountProviderApiKey", pin, client);
+      return commands.call<AccountProviderKeySummary>("ai.saveAccountProviderApiKey", asRecord(args), mutation);
+    },
+    async listAccount(pin) {
+      assertWebMachinePinRoutable("ai.listAccountProviderApiKeys", pin, client);
+      return providerRead<AccountProviderKeySummary[]>("ai.listAccountProviderApiKeys", {});
+    },
+    async list(args = {}, pin) {
+      assertWebMachinePinRoutable("ai.listProviderApiKeys", pin, client);
+      return providerRead<ApiCredentialSummary[]>("ai.listProviderApiKeys", args);
+    },
+    async get({ provider, credentialId = DEFAULT_API_CREDENTIAL_ID }, pin) {
+      const rows = await apiCredentials.list({ provider }, pin);
+      return rows.find(row => row.provider === provider && row.credentialId === credentialId) ?? null;
+    },
+    async store(args, pin) {
+      const credentialId = await saveProviderKey(args, pin);
+      // Legacy hosts can save a single Antigravity key but cannot list it.
+      if (isAntigravityKeyProvider(args.provider) && !commands.hasAction("ai.removeProviderApiKey")) return null;
+      if (!credentialId) throw new Error("Update DAEX on that computer to confirm which key was saved.");
+      return apiCredentials.get({ provider: args.provider, credentialId }, pin);
+    },
+    async remove({ provider, credentialId = DEFAULT_API_CREDENTIAL_ID, accountOnly }, pin) {
+      assertWebMachinePinRoutable("ai.removeProviderApiKey", pin, client);
+      const result = await commands.call<ApiCredentialRemoveResult>("ai.removeProviderApiKey", {
+        provider, credentialId, ...(accountOnly !== undefined ? { accountOnly } : {}),
+      }, mutation);
+      return { removed: result?.removed === true, credentialId };
+    },
+  };
 
   function syncSnapshot(): SyncRoleSnapshot {
     const status = client.getStatus();
@@ -427,13 +529,13 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
     },
   };
 
-  // Desktop delivers ai.opencodeOAuthStatus and ai.piAuthStatus over IPC. The web
+  // Desktop delivers ai.piAuthStatus over IPC. The web
   // sync protocol has no push channel for runtime-buffered events, but sign-in
   // status transitions land in the shared runtime event buffer, which we can pull
   // (unfiltered and non-destructively — the cursor is client-driven, so this never
   // starves the personal-chats drain) via personalChats.streamEvents. Drain it only
   // while a sign-in is active and re-emit each payload onto the adapter bus, so the
-  // onOpencodeOAuthStatus/onPiAuthStatus subscriptions become live instead of
+  // onPiAuthStatus subscription becomes live instead of
   // inert. Scoped to active flows to avoid a perpetual background poll.
   const OAUTH_STATUS_POLL_MS = 1_000;
   // A flow with no status for a minute is most likely waiting on the user, so
@@ -445,7 +547,6 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
   // "Waiting for Pi…" while prompts and the completion event were still coming.
   const OAUTH_STATUS_MAX_MS = 21 * 60_000;
   const AUTH_TERMINAL_STATES: Record<string, Set<string>> = {
-    opencodeOAuthStatus: new Set(["connected", "failed", "cancelled", "timeout"]),
     piAuthStatus: new Set(["success", "error"]),
     cursorAuthStatus: new Set(["success", "error", "cancelled", "logged-out"]),
   };
@@ -527,7 +628,7 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
       const kind = typeof payload?.kind === "string" ? payload.kind : "";
       const terminalStates = AUTH_TERMINAL_STATES[kind];
       if (!terminalStates || !payload.event || typeof payload.event !== "object") continue;
-      const statusEvent = payload.event as OpenCodeOAuthStatusEvent | PiAuthStatusEvent | CursorSdkAuthEvent;
+      const statusEvent = payload.event as PiAuthStatusEvent | CursorSdkAuthEvent;
       oauthLastStatusAt = Date.now();
       events.emit(kind as never, statusEvent as never);
       if (typeof statusEvent.providerId === "string" && terminalStates.has(statusEvent.state)) {
@@ -582,6 +683,55 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
   };
 
   infra.addDispose(stopOAuthDrain);
+
+  // An OpenCode sign-in belongs to the controller that started it. The host puts
+  // its state in no event feed, so this page asks for it until the sign-in ends.
+  type OpenCodeSignInWatch = { deadline: number; lost: number };
+  const openCodeSignIns = new Map<string, OpenCodeSignInWatch>();
+  const OPENCODE_SIGN_IN_LOST_AFTER = 3;
+
+  const readOpenCodeSignIn = async (providerId: string, watch: OpenCodeSignInWatch): Promise<void> => {
+    // Null is an answer here: the computer knows no sign-in of this controller.
+    const status = await commands.call<OpenCodeOAuthStatusEvent | null>("ai.opencodeOAuthStatus", { providerId }, {
+      authoritative: true,
+      retainLastRead: false,
+      fallback: unavailableOnHost("The computer did not answer."),
+    });
+    // Another sign-in for this provider started during the read.
+    if (openCodeSignIns.get(providerId) !== watch) return;
+    let ended: OpenCodeOAuthStatusEvent | null = status && status.state !== "pending" ? status : null;
+    watch.lost = status ? 0 : watch.lost + 1;
+    if (watch.lost >= OPENCODE_SIGN_IN_LOST_AFTER) {
+      // The computer restarted, so it does not know this sign-in any more.
+      ended = { providerId, state: "failed", error: `${BRAND.NAME} lost track of this sign-in. Look at the accounts, then try again.` };
+    }
+    if (!ended) return;
+    openCodeSignIns.delete(providerId);
+    events.emit("opencodeOAuthStatus" as never, ended as never);
+  };
+
+  const openCodeSignInPoller = createBackoffPoller({
+    baseMs: 2_000,
+    maxMs: 4_000,
+    isActive: () => openCodeSignIns.size > 0,
+    read: async () => {
+      for (const [providerId, watch] of [...openCodeSignIns]) {
+        if (Date.now() > watch.deadline) {
+          openCodeSignIns.delete(providerId);
+          events.emit("opencodeOAuthStatus" as never, { providerId, state: "timeout" } as never);
+          continue;
+        }
+        // One read that fails must not hold back the others. The next pass asks again.
+        await readOpenCodeSignIn(providerId, watch).catch(() => undefined);
+      }
+      if (openCodeSignIns.size === 0) openCodeSignInPoller.stop();
+      return false;
+    },
+  });
+  infra.addDispose(() => {
+    openCodeSignIns.clear();
+    openCodeSignInPoller.stop();
+  });
 
   // The desktop receives Cursor's fleet event directly from the ingress
   // service. Hosted clients only have the sync command channel, so keep the
@@ -663,7 +813,7 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
     // answered it, so a pin naming another machine cannot be served from this
     // adapter's single connection.
     getStatus: async (args?: unknown, pin?: RuntimePinArg) => {
-      assertWebRuntimePinRoutable("ai.getStatus", pin, infra);
+      const scope = resolveWebPinScope("ai.getStatus", pin, infra);
       // The host reads only these two flags. `undefined`, `{}` and the
       // all-false form are one request, so the readers that start together
       // (the AI cache, Cloud agents, the model options) share one answer of
@@ -673,7 +823,7 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
       const force = record.force === true;
       const refreshOpenCodeInventory = record.refreshOpenCodeInventory === true;
       return await commands.call(
-        "ai.getStatus",
+        scope === "machine" ? "ai.getMachineStatus" : "ai.getStatus",
         {
           ...(force ? { force: true } : {}),
           ...(refreshOpenCodeInventory ? { refreshOpenCodeInventory: true } : {}),
@@ -720,39 +870,196 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
     // The brain this client is connected to owns the chat, so a provider's
     // pinned tool status and its Download/Retry go there. Offline there is
     // nothing to report, so the card shows no download line.
-    pinnedToolStatus: async (args: { provider: string; open?: boolean }, pin?: RuntimePinArg) => {
-      assertWebRuntimePinRoutable("ai.pinnedToolStatus", pin, infra);
+    pinnedToolStatus: async (args: PinnedToolStatusArgs, pin?: RuntimePinArg) => {
+      resolveWebPinScope("ai.pinnedToolStatus", pin, infra);
       return await call<PinnedProviderToolStatus | null>("ai.pinnedToolStatus", args, null);
     },
     // A provider page's Initial context window, built by the connected brain
     // on its own machine. There is no "Show in Finder" here: the files are on
     // that machine, not in this browser.
     getProviderContextInventory: async (args: GetProviderContextInventoryArgs, pin?: RuntimePinArg) => {
-      assertWebRuntimePinRoutable("ai.getProviderContextInventory", pin, infra);
-      return await call<ProviderContextInventory | null>("ai.getProviderContextInventory", args, null);
+      // A machine-only binding has no project folder to inventory.
+      if (resolveWebPinScope("ai.getProviderContextInventory", pin, infra) === "machine") {
+        throw new UnsupportedRemoteCommandError("ai.getProviderContextInventory");
+      }
+      return providerRead<ProviderContextInventory>("ai.getProviderContextInventory", args);
     },
     pinnedToolDownload: async (args: { provider: string }, pin?: RuntimePinArg) => {
-      assertWebRuntimePinRoutable("ai.pinnedToolDownload", pin, infra);
+      resolveWebPinScope("ai.pinnedToolDownload", pin, infra);
       return await call<PinnedProviderToolStatus | null>("ai.pinnedToolDownload", args, null, false);
     },
     // Antigravity sign-in runs on the connected brain's machine; the web
     // client is always "another computer", so it shows the URL and the
     // paste field.
     antigravitySignInStatus: async (pin?: RuntimePinArg) => {
-      assertWebRuntimePinRoutable("ai.antigravitySignInStatus", pin, infra);
-      return await call<AntigravitySignInState | null>("ai.antigravitySignInStatus", {}, null);
+      resolveWebPinScope("ai.antigravitySignInStatus", pin, infra);
+      return providerRead<AntigravitySignInState>("ai.antigravitySignInStatus", {});
     },
     antigravitySignInStart: async (args: AntigravitySignInStartArgs, pin?: RuntimePinArg) => {
-      assertWebRuntimePinRoutable("ai.antigravitySignInStart", pin, infra);
-      return await call<AntigravitySignInState | null>("ai.antigravitySignInStart", args, null, false);
+      resolveWebPinScope("ai.antigravitySignInStart", pin, infra);
+      return await call<AntigravitySignInState | null>("ai.antigravitySignInStart", { ...args, transport: "paste" }, null, false);
     },
     antigravitySignInComplete: async (args: AntigravitySignInCompleteArgs, pin?: RuntimePinArg) => {
-      assertWebRuntimePinRoutable("ai.antigravitySignInComplete", pin, infra);
+      resolveWebPinScope("ai.antigravitySignInComplete", pin, infra);
       return await call<AntigravitySignInState | null>("ai.antigravitySignInComplete", args, null, false);
     },
     antigravitySignInCancel: async (args: AntigravitySignInCancelArgs, pin?: RuntimePinArg) => {
-      assertWebRuntimePinRoutable("ai.antigravitySignInCancel", pin, infra);
+      resolveWebPinScope("ai.antigravitySignInCancel", pin, infra);
       return await call<AntigravitySignInState | null>("ai.antigravitySignInCancel", args, null, false);
+    },
+    copilotAccountsList: async (args?: { force?: boolean }, pin?: RuntimePinArg): Promise<CopilotMachineAccountsSnapshot> => {
+      // If pinned to an online machine that exposes `ai.copilotAccountsList`,
+      // ask it so we also get its local `copilot login` & default selection.
+      if (pin && commands.hasAction("ai.copilotAccountsList")) {
+        try {
+          resolveWebPinScope("ai.copilotAccountsList", pin, infra);
+          return await providerRead<CopilotMachineAccountsSnapshot>("ai.copilotAccountsList", args ?? {});
+        } catch {
+          // Fall through to direct account-directory read (zero-wake safe).
+        }
+      }
+      if (!accountClient) {
+        return {
+          accounts: [],
+          reusableGithubApp: null,
+          copilotAppConfigured: false,
+          defaultCloudGithubUserId: null,
+          defaultGithubUserId: null,
+          localCopilotLogin: null,
+          localGhLogin: null,
+          accountReachable: false,
+        };
+      }
+      let query = "?isCloud=1";
+      if (pin) {
+        // A web target normally names a saved environment, not its directory key.
+        const status = client.getStatus();
+        const target = pin.kind === "remote" ? pin.targetId : status.selectedEnvId;
+        const savedKey = target && savedChatsMachineKey(target);
+        let deviceId = target === status.selectedEnvId ? status.hostDeviceId : null;
+        if (target && !isAdeCloudTargetId(target) && !savedKey && !deviceId) {
+          const environments = await client.listEnvironments();
+          deviceId = environments.find(entry => entry.envId === target)?.hostDeviceId ?? null;
+        }
+        const machine = accountClient.getSnapshot().machines.find(entry =>
+          savedKey ? entry.machineKey === savedKey : deviceId && entry.deviceId === deviceId);
+        const cloud = isAdeCloudTargetId(target) || machine?.cloud != null
+          || (machine && "isCloud" in machine && machine.isCloud === true);
+        if (!cloud) {
+          const machineKey = savedKey || machine?.machineKey;
+          if (!machineKey) throw codedError("Could not identify the selected computer.", "host_unavailable");
+          query = "?machineKey=" + encodeURIComponent(machineKey);
+        }
+      }
+      const response = await accountClient.copilotGithubRequest({
+        method: "GET",
+        path: `/github/copilot/accounts${query}`,
+      });
+      if (response.status < 200 || response.status >= 300 || !response.body || typeof response.body !== "object") {
+        const msg = (response.body as { error?: { message?: string } } | null)?.error?.message ?? "Couldn't load Copilot accounts.";
+        return {
+          accounts: [],
+          reusableGithubApp: null,
+          copilotAppConfigured: false,
+          defaultCloudGithubUserId: null,
+          defaultGithubUserId: null,
+          localCopilotLogin: null,
+          localGhLogin: null,
+          accountReachable: false,
+          error: msg,
+        };
+      }
+      const data = response.body as CopilotGithubAccountsResponse;
+      return {
+        ...data,
+        defaultGithubUserId: null,
+        localCopilotLogin: null,
+        localGhLogin: null,
+        accountReachable: true,
+      };
+    },
+    copilotAccountsReuseGithub: async (): Promise<CopilotGithubAccountsResponse> => {
+      if (!accountClient) throw new Error("Sign in to DAEX first.");
+      const response = await accountClient.copilotGithubRequest({
+        method: "POST",
+        path: "/github/copilot/accounts/reuse-github",
+      });
+      if (response.status < 200 || response.status >= 300) {
+        throw new Error((response.body as { error?: { message?: string } } | null)?.error?.message ?? "Could not enable connected GitHub account.");
+      }
+      return response.body as CopilotGithubAccountsResponse;
+    },
+    copilotAccountsSignInStart: async (args?: CopilotAccountsSignInStartArgs): Promise<CopilotGithubSignInStartResponse> => {
+      if (!accountClient) throw new Error("Sign in to DAEX first.");
+      const returnTo = args?.returnTo ?? (typeof window !== "undefined" ? window.location.href : undefined);
+      const response = await accountClient.copilotGithubRequest({
+        method: "POST",
+        path: "/github/copilot/sign-in",
+        body: { client: args?.client ?? "web", ...(returnTo ? { returnTo } : {}) },
+      });
+      if (response.status < 200 || response.status >= 300) {
+        throw new Error((response.body as { error?: { message?: string } } | null)?.error?.message ?? "Could not start GitHub Copilot sign-in.");
+      }
+      return response.body as CopilotGithubSignInStartResponse;
+    },
+    copilotAccountsSignInRead: async (args: CopilotAccountsSignInReadArgs): Promise<CopilotGithubSignInReadResponse> => {
+      if (!accountClient) throw new Error("Sign in to DAEX first.");
+      const response = await accountClient.copilotGithubRequest({
+        method: "GET",
+        path: `/github/copilot/sign-in/${encodeURIComponent(args.signInId)}`,
+      });
+      if (response.status < 200 || response.status >= 300) {
+        throw new Error((response.body as { error?: { message?: string } } | null)?.error?.message ?? "Could not read GitHub Copilot sign-in status.");
+      }
+      return response.body as CopilotGithubSignInReadResponse;
+    },
+    copilotAccountsSetWhere: async (args: CopilotAccountsSetWhereArgs): Promise<CopilotGithubAccountsResponse> => {
+      if (!accountClient) throw new Error("Sign in to DAEX first.");
+      const response = await accountClient.copilotGithubRequest({
+        method: "PUT",
+        path: `/github/copilot/accounts/${args.githubUserId}/where`,
+        body: "where" in args ? { where: args.where }
+          : { targetKey: args.targetKey, enabled: args.enabled, knownMachineKeys: args.knownMachineKeys },
+      });
+      if (response.status < 200 || response.status >= 300) {
+        throw new Error((response.body as { error?: { message?: string } } | null)?.error?.message ?? "Could not update Copilot account scope.");
+      }
+      return response.body as CopilotGithubAccountsResponse;
+    },
+    copilotAccountsRemove: async (args: CopilotAccountsRemoveArgs): Promise<CopilotGithubAccountsResponse & { revokedAtGitHub?: boolean }> => {
+      if (!accountClient) throw new Error("Sign in to DAEX first.");
+      const response = await accountClient.copilotGithubRequest({
+        method: "DELETE",
+        path: `/github/copilot/accounts/${args.githubUserId}`,
+      });
+      if (response.status < 200 || response.status >= 300) {
+        throw new Error((response.body as { error?: { message?: string } } | null)?.error?.message ?? "Could not disconnect Copilot account.");
+      }
+      return response.body as CopilotGithubAccountsResponse & { revokedAtGitHub?: boolean };
+    },
+    copilotAccountsSetDefault: async (args: CopilotAccountsSetDefaultArgs, pin?: RuntimePinArg): Promise<CopilotMachineAccountsSnapshot> => {
+      if (args.isCloud === true) {
+        if (!accountClient) throw new Error("Sign in to DAEX first.");
+        const response = await accountClient.copilotGithubRequest({
+          method: "PUT",
+          path: "/github/copilot/default-cloud",
+          body: { githubUserId: args.githubUserId },
+        });
+        if (response.status < 200 || response.status >= 300) {
+          throw new Error((response.body as { error?: { message?: string } } | null)?.error?.message ?? "Could not update the default Copilot account on DAEX Cloud.");
+        }
+        return {
+          ...response.body as CopilotGithubAccountsResponse,
+          defaultGithubUserId: null,
+          localCopilotLogin: null,
+          localGhLogin: null,
+          accountReachable: true,
+        };
+      }
+      resolveWebPinScope("ai.copilotAccountsSetDefault", pin, infra);
+      return await call<CopilotMachineAccountsSnapshot>("ai.copilotAccountsSetDefault", args, () => {
+        throw new Error("Could not update the default Copilot account on that computer.");
+      }, false);
     },
     // An agent CLI's sign-in runs on the connected brain's machine; the web
     // client shows its link, code and paste field. A status read has no
@@ -799,9 +1106,23 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
     getToolsCache: async () => EMPTY_AGENT_TOOLS_CACHE_SNAPSHOT,
     ensureToolsCache: async () => EMPTY_AGENT_TOOLS_CACHE_SNAPSHOT,
     onToolsCacheEvent: () => () => {},
-    // A secret never leaves the browser, and the host does not serve
-    // `ai.storeApiKey` (see syncRemoteCommandService): say so instead of
-    // sending a placeholder that a future handler would save as the key.
+    getProviderMachineSettings: async (pin?: RuntimePinArg) => {
+      assertWebMachinePinRoutable("ai.getProviderMachineSettings", pin, client);
+      return commands.call("ai.getProviderMachineSettings", {}, { fallback: () => { throw new Error("Machine settings unavailable."); } });
+    },
+    setProviderMachineSettings: async (args: unknown, pin?: RuntimePinArg) => {
+      assertWebMachinePinRoutable("ai.setProviderMachineSettings", pin, client);
+      return commands.call("ai.setProviderMachineSettings", asRecord(args), mutation);
+    },
+    listClaudeApiKeys: async (pin?: RuntimePinArg) => {
+      assertWebMachinePinRoutable("ai.listClaudeApiKeys", pin, client);
+      return commands.call("ai.listClaudeApiKeys", {}, { fallback: () => { throw new Error("Key summaries unavailable."); } });
+    },
+    listProviderApiKeys: (provider: string, pin?: RuntimePinArg) => apiCredentials.list({ provider }, pin),
+    addProviderApiKey: async (args: ApiCredentialStoreArgs, pin?: RuntimePinArg) => {
+      await saveProviderKey(args, pin);
+    },
+    // The legacy single-key replacement is desktop-only.
     storeApiKey: async () => {
       throw new Error(`Saving this API key is only available in the ${BRAND.NAME} desktop app on that machine.`);
     },
@@ -810,46 +1131,46 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
     },
     listApiKeys: async () => [],
     verifyApiKey: async () => ({ ok: false, error: "unsupported" }),
-    // The host does not serve this check to the web client; the tile keeps
-    // what the status read said.
-    verifyProviderSignIn: async (args: { provider: string }) => ({
-      provider: args.provider,
-      state: "unknown" as const,
-      reason: `Checking a sign-in needs the ${BRAND.NAME} desktop app.`,
-      account: null,
-      checkedAt: new Date().toISOString(),
-    }),
+    verifyProviderSignIn: async (args: { provider: string }, pin?: RuntimePinArg) => {
+      assertWebMachinePinRoutable("ai.verifyProviderSignIn", pin, client);
+      return commands.call("ai.verifyProviderSignIn", args, mutation);
+    },
     updateConfig: async (config: Partial<AiConfig>) => {
       await call("ai.updateConfig", config, undefined, false);
     },
+    // The host's own answer, or an error: an empty list from a computer that
+    // can't answer reads as "no way to sign in" and "no accounts".
     opencodeAuthMethods: () =>
-      call<{ methods: OpenCodeProviderAuthMethods }>("ai.opencodeAuthMethods", undefined, { methods: {} }),
+      providerRead<{ methods: OpenCodeProviderAuthMethods }>("ai.opencodeAuthMethods", undefined),
     // Starting an OAuth flow has no meaningful offline fallback shape, so let it
     // reject when the host is unreachable rather than resolving to a fake result.
-    // Begin draining the runtime buffer for status transitions before issuing the
-    // start so the flow's own events aren't missed.
     opencodeOAuthStart: async (args: unknown) => {
       const providerId = oauthProviderId(args);
-      await startOAuthDrain("opencodeOAuthStatus", providerId);
-      try {
-        return await call<OpenCodeOAuthStartResult>(
-          "ai.opencodeOAuthStart",
-          args,
-          unavailableOnHost("OpenCode sign-in is unavailable in the web client while offline"),
-          false,
-        );
-      } catch (error) {
-        if (providerId) oauthActiveProviders.delete(oauthFlowKey("opencodeOAuthStatus", providerId));
-        if (oauthActiveProviders.size === 0) stopOAuthDrain();
-        throw error;
+      const started = await call<OpenCodeOAuthStartResult>(
+        "ai.opencodeOAuthStart",
+        args,
+        unavailableOnHost("OpenCode sign-in is unavailable in the web client while offline"),
+        false,
+      );
+      // A refused start has no sign-in to watch.
+      if (providerId && !started.error && !started.blockers?.length) {
+        openCodeSignIns.set(providerId, { deadline: Date.now() + OAUTH_STATUS_MAX_MS, lost: 0 });
+        openCodeSignInPoller.start();
+        openCodeSignInPoller.resetBackoff();
       }
+      return started;
     },
-    opencodeOAuthCancel: (args: unknown) =>
-      endOAuthFlowAfterCancel(
-        "opencodeOAuthStatus",
-        oauthProviderId(args),
-        call<void>("ai.opencodeOAuthCancel", args, undefined, false),
-      ),
+    opencodeOAuthCancel: async (args: unknown) => {
+      const providerId = oauthProviderId(args);
+      // A cancel that fails leaves the sign-in open on the host, so the poll goes on.
+      await call<void>("ai.opencodeOAuthCancel", args, undefined, false);
+      const watch = openCodeSignIns.get(providerId);
+      if (!watch) return;
+      // The approval can be faster than the cancel: the last state tells which one won.
+      await readOpenCodeSignIn(providerId, watch).catch(() => undefined);
+      if (openCodeSignIns.get(providerId) === watch) openCodeSignIns.delete(providerId);
+      if (openCodeSignIns.size === 0) openCodeSignInPoller.stop();
+    },
     setOpencodeProviderKey: (args: unknown) =>
       call<{ ok: boolean; error?: string }>(
         "ai.setOpencodeProviderKey",
@@ -864,8 +1185,10 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
         { ok: false, error: "OpenCode provider keys are unavailable in the web client while offline" },
         false,
       ),
-    opencodeAccounts: (args: unknown) =>
-      call<OpenCodeAccountsResult>("ai.opencodeAccounts", args, { accounts: [] }),
+    opencodeAccounts: async (args: unknown, pin?: RuntimePinArg) => {
+      assertWebMachinePinRoutable("ai.opencodeAccounts", pin, client);
+      return providerRead<OpenCodeAccountsResult>("ai.opencodeAccounts", args);
+    },
     opencodeAccountActivate: (args: unknown) =>
       call<OpenCodeAccountActionResult>(
         "ai.opencodeAccountActivate",
@@ -1118,6 +1441,7 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
     onboarding: onboarding as AdeNamespace<"onboarding">,
     modelPicker: modelPicker as AdeNamespace<"modelPicker">,
     ai: ai as AdeNamespace<"ai">,
+    apiCredentials,
     github: guardPinnedMembers(createGithubNamespace({
       call,
       onStatusChanged: (listener) => events.on("githubStatusChanged", listener as never),
@@ -1182,7 +1506,7 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
       // caller that needs it feature-detects instead of getting a fake.
     } as unknown as AdeNamespace<"builtInBrowser">,
     usage: createUsageStubs(call, infra),
-    providerInstances: createProviderAccountsNamespace(call),
+    providerInstances: createProviderAccountsNamespace(call, pin => assertWebMachinePinRoutable("providerInstances.list", pin, client)),
     automations: createAutomationStubs(call, infra) as AdeNamespace<"automations">,
   };
 }
@@ -1314,12 +1638,11 @@ function createLocalPersistenceNamespaces(localState: AdapterInfra["localState"]
 }
 
 
-// Wired method-by-method on purpose. `cto.setLinearToken` takes any secret, so
-// the host refuses it from every paired device and it stays with the fallback
-// proxy here. The browser sign-in (`linearSignIn.ts`) is open to one: Linear
-// mints that token for a session the host made. The person's own browser may
-// also disconnect. The agent and issue-tracker actions below use their scoped
-// action domains, whose policy explicitly controls their reads and writes.
+// Wired method-by-method on purpose. The browser may sign in to Linear, save a
+// key and disconnect (`linearSignIn.ts`); the host takes the last two only from
+// the person's own phone or browser. The agent and issue-tracker actions below
+// use their scoped action domains, whose policy explicitly controls their reads
+// and writes.
 // The CTO page passes its home machine's pin (preload/global.d.ts `cto`): a
 // pin naming another machine must refuse, not read or create a CTO session on
 // this one. Values are the pin's argument position.
@@ -1505,6 +1828,7 @@ function createCtoNamespace(
       checkedAt: new Date().toISOString(),
     }),
     ...createLinearSignInMembers({ commands }),
+    setLinearToken: (args: { token: string }, pin?: RuntimePinArg) => saveLinearKey(commands, args, pin),
     clearLinearToken: (pin?: RuntimePinArg) => disconnectLinear(commands, pin),
     getLinearProjects: () => call("cto.getLinearProjects", {}, []),
     getLinearQuickView: () => call("cto.getLinearQuickView", {}, null),
@@ -1518,12 +1842,18 @@ function createCtoNamespace(
     listLinearProjectMilestones: (args?: unknown) => call("cto.listLinearProjectMilestones", args, []),
     uploadLinearFile: (args?: unknown) => call("cto.uploadLinearFile", args, null, false),
     updateLinearIssue: (args?: unknown) => call("cto.updateLinearIssue", args, null),
-    cancelLinearIssue: (issueId: string) => call(
-      "linear_issue_tracker.cancelIssue",
-      { argsList: [issueId] },
-      unavailableOnHost(`Linear issue cancellation is unavailable on the connected ${BRAND.NAME} host.`),
-      false,
-    ),
+    // No computer takes a cancel by name, so this is an edit to the team's Canceled state.
+    cancelLinearIssue: async (issueId: string) => {
+      const unavailable = unavailableOnHost(`Linear issue cancellation is unavailable on the connected ${BRAND.NAME} host.`);
+      const issue = await call<NormalizedLinearIssue | null>("cto.getLinearIssue", { issueId }, unavailable);
+      if (!issue) throw new Error("Linear did not return that issue.");
+      if (issue.stateType === "completed" || issue.stateType === "canceled") return { canceled: false, issue };
+      const { states } = await call<CtoGetLinearIssuePickerDataResult>("cto.getLinearIssuePickerData", {}, unavailable);
+      const canceled = states.find((state) => state.type === "canceled" && state.teamKey === issue.teamKey);
+      if (!canceled) throw new Error(`Team ${issue.teamKey} has no Canceled state.`);
+      const updated = await call<NormalizedLinearIssue | null>("cto.updateLinearIssue", { issueId: issue.id, stateId: canceled.id }, unavailable, false);
+      return { canceled: true, issue: updated };
+    },
     countLinearIssues: (args?: unknown) => call("cto.countLinearIssues", args, { counts: {} }),
     getLinearCustomViews: () => call("cto.getLinearCustomViews", {}, []),
     // An older host without these commands: preferences reject (the list uses

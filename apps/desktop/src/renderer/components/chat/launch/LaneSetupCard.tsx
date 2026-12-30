@@ -36,6 +36,7 @@ import type {
 } from "../../../../shared/types";
 import {
   CHAT_LAUNCH_CANCELLED_TITLE,
+  CHAT_LAUNCH_LANE_DELETED_TITLE,
   CHAT_LAUNCH_REFUSED_TITLE,
   CLOUD_LAUNCH_IN_USE_CANCEL_NOTE,
   LANE_SETUP_CARD_TEMPLATE_METRIC,
@@ -46,6 +47,7 @@ import {
   chatLaunchStartedAt,
   chatLaunchStageLabel,
   formatChatLaunchDuration,
+  isChatLaunchLaneDeleted,
   isChatLaunchRefused,
 } from "../../../../shared/chatLaunch";
 import {
@@ -87,7 +89,7 @@ import {
 } from "./stepCardParts";
 import { CLOUD_COMPUTER_LIMIT_CODE } from "../../../../shared/adeCloud";
 import { openCloudComputerLimitCard } from "../../cloudLane/CloudComputerLimitCard";
-import { CloudSignInStep } from "./CloudSignInStep";
+import { ClaudeSignInReceipt, CloudSignInStep } from "./CloudSignInStep";
 import { BRAND } from "../../../../shared/brand";
 
 /** A launch's own error text without Electron's wrapper; the raw text when the wrapper was all there was. */
@@ -175,6 +177,7 @@ function launchDurationMs(snapshot: ChatLaunchSnapshot, nowMs: number): number |
 /* ── Copy ──────────────────────────────────────────────────────────────── */
 
 export function laneSetupTitle(snapshot: ChatLaunchSnapshot, nowMs = Date.now()): string {
+  if (isChatLaunchLaneDeleted(snapshot)) return CHAT_LAUNCH_LANE_DELETED_TITLE;
   switch (snapshot.phase) {
     case "failed":
       if (snapshot.stages.some((stage) => stage.error?.includes("Needs you")) || snapshot.error?.includes("Needs you")) return "Needs you";
@@ -190,6 +193,7 @@ export function laneSetupTitle(snapshot: ChatLaunchSnapshot, nowMs = Date.now())
     case "awaiting-client":
       return "Starting CLI session…";
     default:
+      if (snapshot.cloud?.checking) return "Checking the lane…";
       return "Setting up lane…";
   }
 }
@@ -223,8 +227,8 @@ export function laneSetupActions(snapshot: ChatLaunchSnapshot): LaneSetupActions
   return {
     cancel: running && !snapshot.agentStarted,
     startNow: running && !snapshot.agentStarted && environment?.status === "running",
-    retry: failed,
-    startAnyway: failed && snapshot.laneCreated && failedStage?.id === "environment",
+    retry: failed && !snapshot.cloud?.retryRefused && !snapshot.cloud?.retainedCliSignIn,
+    startAnyway: failed && !snapshot.cloud?.computerGone && snapshot.laneCreated && failedStage?.id === "environment",
     delete: failed,
   };
 }
@@ -532,7 +536,7 @@ export function LaneSetupCard({
   // A refusal with a page that fixes it (GitHub has no access to the repository): that page, beside Retry.
   const failureFix = failed ? snapshot.cloud?.fix ?? null : null;
   // The new computer waits for the chat's provider sign-in (the server launcher's `waiting_for_sign_in`).
-  const signIn = snapshot.phase === "running" ? snapshot.cloud?.signIn ?? null : null;
+  const signIn = !failed && snapshot.phase !== "cancelled" ? snapshot.cloud?.signIn ?? null : null;
   const textSize = compact ? "text-[11.5px]" : "text-[length:calc(var(--chat-font-size)*12/14)]";
   const metaSize = compact ? "text-[10.5px]" : "text-[length:calc(var(--chat-font-size)*11/14)]";
   // In compact failure panels (the corner slide-out), collapse untouched trailing
@@ -626,7 +630,7 @@ export function LaneSetupCard({
         </div>
       ) : null}
 
-      {snapshot.phase === "cancelled" && snapshot.cloud?.endNote ? (
+      {(snapshot.phase === "cancelled" || isChatLaunchLaneDeleted(snapshot)) && snapshot.cloud?.endNote ? (
         <p data-testid="lane-setup-end-note" className={cn("mt-1.5 text-muted-fg", metaSize)}>{snapshot.cloud.endNote}</p>
       ) : null}
 
@@ -638,17 +642,22 @@ export function LaneSetupCard({
             className="kit-btn"
             data-size="sm"
             data-testid="lane-setup-computer-limit"
-            onClick={() => openCloudComputerLimitCard(snapshot.cloud?.refusal?.computerLimit ?? null)}
+            onClick={() => openCloudComputerLimitCard(snapshot.cloud?.refusal?.computerLimit ?? null, snapshot.laneId)}
           >
             See your options
           </button>
         </div>
       ) : null}
 
-      {signIn ? (
+      {snapshot.phase === "running" && (snapshot.cloud?.signedInProvider || snapshot.cloud?.claudeSignedIn) && !signIn && (
+        <ClaudeSignInReceipt provider={snapshot.cloud.signedInProvider ?? "claude"} />
+      )}
+      {signIn && (variant !== "thread" || (signIn.provider !== "claude" && signIn.provider !== "codex" && signIn.kind !== "terminal")) ? (
         <CloudSignInStep
           signIn={signIn}
+          cli={snapshot.kind === "cli"}
           instanceId={snapshot.cloud?.instanceId ?? null}
+          machineKey={snapshot.cloud?.machineKey}
           launchId={snapshot.launchId}
           currentModelId={snapshot.modelId ?? null}
           cloudOs={snapshot.cloud?.os ?? null}

@@ -6,7 +6,7 @@ import { isUnsupportedAdeActionError } from "../../../shared/codedError";
 import { isAdeAvailable } from "../../lib/adeAvailability";
 import { keepEmptyArray, reuseStructurallyEqualArray } from "../../lib/stableIdentity";
 import { showToast } from "../app/toast/toastStore";
-import { chatComputerAwayFailure, chatReadFailure, requireChatPin, withChatPin, type ChatComputerAway, type ChatReadFailure } from "./chatMachinePin";
+import { chatReadFailure, requireChatPin, withChatPin, type ChatComputerAway, type ChatReadFailure } from "./chatMachinePin";
 import { useReadRetryOnReconnect } from "../../state/projectMachines";
 import { plainErrorText } from "../../lib/plainError";
 import { BRAND } from "../../../shared/brand";
@@ -53,7 +53,6 @@ export function useChatTerminalWatches(
     // A host without terminal watches (the web client) shows none.
     if (!chatId || !isAdeAvailable(list)) return undefined;
     if (away) {
-      setLoadFailure(chatComputerAwayFailure(away));
       return undefined;
     }
     let cancelled = false;

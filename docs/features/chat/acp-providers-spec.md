@@ -479,8 +479,11 @@ Checks:
   (`_meta["cognition.ai/force"]`; 3000.11.3 answered `-32601`): one process
   holds several sessions, closing one leaves the others working, and
   `session/load` reopens it. So the dialect closes with `session/close`
-  (`closeStyle: "close_request"`) and chats in one lane share a process
-  (`oneProcessPerSession: false`). 3000.15.14 also advertises many
+  (`closeStyle: "close_request"`). Devin supports pooling (`oneProcessPerSession: false`).
+  ACP shells inherit the process environment, so DAEX scopes a process carrying
+  `ADE_CHAT_SESSION_ID` or `DAEX_CHAT_SESSION_ID` to one chat, even within a lane.
+  Only that chat can reconnect to its warm process. Private launches use a
+  separate key and end on last release. 3000.15.14 also advertises many
   `cognition.ai/*` `_meta` capabilities. DAEX uses `midTurnPrompts`: an
   inline steer is a concurrent `session/prompt` that Devin folds into the
   running turn and answers with it (`midTurnMessage`, as Devin's SDK
@@ -686,7 +689,7 @@ the user's install.
   command). `AcpExecutableResolution` carries `args` and `files`; callers pass
   `binaryArgs` to the dialect (Qwen uses them).
 - **Download before use.** Chat start, auth probe and diagnostics await the
-  download and report its state ("DAEX is downloading <Tool>…", "Couldn't
+  download and report its state ("DAEX is initializing <Tool>…", "Couldn't
   download…", "not available on this machine"). Settings and the chat card use
   `ai.pinnedToolStatus` / `ai.pinnedToolDownload` against the row's or chat's
   machine. Sign-in is read from disk even before the download.

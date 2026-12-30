@@ -226,8 +226,10 @@ struct CloudLaneOverview: Decodable, Equatable {
   let prState: String?
   /// The lane's pull requests; nil from an older server, which does not list them.
   let prs: [CloudLanePr]?
+  /// When the lane was archived (ms), said only while its computer is not up. Nil: active, or an older server.
+  let archivedAt: Double?
 
-  private enum CodingKeys: String, CodingKey { case laneId, laneName, laneColor, branch, machineKey, computer, withoutComputer, prState, prs }
+  private enum CodingKeys: String, CodingKey { case laneId, laneName, laneColor, branch, machineKey, computer, withoutComputer, prState, prs, archivedAt }
   private struct Without: Decodable { let reason: String? }
 
   init(from decoder: Decoder) throws {
@@ -241,6 +243,7 @@ struct CloudLaneOverview: Decodable, Equatable {
     withoutComputerReason = c.lenient(Without.self, forKey: .withoutComputer).map { $0.reason ?? "other" }
     prState = c.lenient(String.self, forKey: .prState)
     prs = c.lenient(ADELossyArray<CloudLanePr>.self, forKey: .prs)?.wrappedValue
+    archivedAt = c.lenient(Double.self, forKey: .archivedAt)
   }
 }
 
@@ -681,7 +684,7 @@ struct CloudSavedModelsCompact: Codable, Equatable {
   /// else `[id, name, efforts]`, the efforts joined with commas. How the
   /// computer runs the model can follow (`CloudSavedModelRoute`).
   struct Entry: Codable, Equatable {
-    private struct Route: Decodable {
+    private struct Route: Codable {
       /// The key saved in DAEX that the model runs with.
       let c: String?
     }
@@ -689,11 +692,13 @@ struct CloudSavedModelsCompact: Codable, Equatable {
     let id: String
     let displayName: String?
     let efforts: String
+    let credentialId: String?
 
-    init(id: String, displayName: String?, efforts: String) {
+    init(id: String, displayName: String?, efforts: String, credentialId: String? = nil) {
       self.id = id
       self.displayName = displayName
       self.efforts = efforts
+      self.credentialId = credentialId
     }
 
     init(from decoder: Decoder) throws {
@@ -705,22 +710,19 @@ struct CloudSavedModelsCompact: Codable, Equatable {
       let id = try row.decode(String.self)
       let name = try? row.decode(String.self)
       let efforts = (try? row.decode(String.self)) ?? ""
-      // The phone sends a model change with no key, and the computer refuses
-      // such a model without its key: the list drops this row alone.
-      if (try? row.decode(Route.self))?.c != nil {
-        throw DecodingError.dataCorruptedError(in: row, debugDescription: "runs on a saved key")
-      }
-      self.init(id: id, displayName: name.flatMap { nonEmptyTrimmed($0) }, efforts: efforts)
+      let route = try? row.decode(Route.self)
+      self.init(id: id, displayName: name.flatMap { nonEmptyTrimmed($0) }, efforts: efforts, credentialId: nonEmptyTrimmed(route?.c))
     }
 
     func encode(to encoder: Encoder) throws {
-      guard let displayName else {
+      guard displayName != nil || credentialId != nil else {
         var only = encoder.singleValueContainer()
         try only.encode(id)
         return
       }
       var row = encoder.unkeyedContainer()
-      try row.encode(contentsOf: [id, displayName, efforts])
+      try row.encode(contentsOf: [id, displayName ?? "", efforts])
+      if let credentialId { try row.encode(Route(c: credentialId)) }
     }
   }
 
@@ -734,6 +736,7 @@ struct CloudSavedModelsCompact: Codable, Equatable {
     /// The name and efforts; nil when the wire named only the id.
     let displayName: String?
     let reasoningTiers: [String]?
+    var credentialId: String? = nil
   }
 
   /// When the computer saved the list, by its own clock (ms). 0: not known.
@@ -780,12 +783,12 @@ struct CloudSavedModelsCompact: Codable, Equatable {
     var seen = Set<String>()
     for group in groups {
       for model in group.providers.flatMap(\.subsections).flatMap(\.models) {
-        // A chat can't run a model that only Cursor's CLI has, and the phone can't pick one that runs on a saved key (`Entry`).
-        guard model.cursorAvailability?.sdk != false, model.credentialId == nil, seen.insert(model.id).inserted else { continue }
+        // A chat can't run a model that only Cursor's CLI has.
+        guard model.cursorAvailability?.sdk != false, seen.insert(model.id).inserted else { continue }
         let own = group.key == "opencode" ? openCodeRegistryParts(model.id) : nil
         let efforts = (model.reasoningEfforts ?? []).map(\.effort).joined(separator: ",")
         providers[group.key, default: [:]][own?.source ?? "", default: []]
-          .append(Entry(id: own?.modelId ?? model.id, displayName: model.displayName, efforts: efforts))
+          .append(Entry(id: own?.modelId ?? model.id, displayName: model.displayName, efforts: efforts, credentialId: model.credentialId))
       }
     }
     self.savedAt = savedAt
@@ -814,7 +817,8 @@ struct CloudSavedModelsCompact: Codable, Equatable {
             provider: provider,
             source: source.isEmpty ? nil : source,
             displayName: entry.displayName,
-            reasoningTiers: entry.displayName == nil ? nil : entry.efforts.split(separator: ",").map(String.init)
+            reasoningTiers: entry.displayName == nil ? nil : entry.efforts.split(separator: ",").map(String.init),
+            credentialId: entry.credentialId
           ))
         }
       }
@@ -1037,6 +1041,15 @@ extension CloudServerClient {
     let object = try jsonObject(try await send("POST", "cloud/integrations/linear/query", body: body, timeout: 20))
     guard let data = object["data"] as? [String: Any] else { throw Failure.unreadable }
     return CloudLinearAnswer(data: data, authMode: object["authMode"] as? String)
+  }
+
+  /// The site of the project's Jira connection, from a search for one issue.
+  /// Jira refuses a search with no restriction (desktop `buildJiraIssueJql`).
+  func jiraSiteUrl(origin: String) async throws -> String? {
+    let body = try JSONSerialization.data(withJSONObject: [
+      "origin": origin, "jql": "project IS NOT EMPTY ORDER BY updated DESC", "maxResults": 1, "fields": ["summary"],
+    ])
+    return try jsonObject(try await send("POST", "cloud/integrations/jira/search", body: body, timeout: 20))["siteUrl"] as? String
   }
 }
 
@@ -1353,9 +1366,11 @@ final class CloudAtRestStore: ObservableObject {
 
   /// Reads one project's overview, unless it was read in the last 15 s. A
   /// 404 (an older server) keeps the last answer and today's reads.
-  func refreshOverview(origin: String, client: CloudServerClient, force: Bool = false) async {
+  /// True when this call put a new answer in place.
+  @discardableResult
+  func refreshOverview(origin: String, client: CloudServerClient, force: Bool = false) async -> Bool {
     let origin = origin.lowercased()
-    if !force, let at = overviewReadAt[origin], Date().timeIntervalSince(at) < Self.overviewFloor { return }
+    if !force, let at = overviewReadAt[origin], Date().timeIntervalSince(at) < Self.overviewFloor { return false }
     overviewReadAt[origin] = Date()
     let started = generation
     do {
@@ -1366,23 +1381,25 @@ final class CloudAtRestStore: ObservableObject {
         edits = sessionEdits
         overview = try await client.projectOverview(origin: origin)
       }
-      guard started == generation else { return }
+      guard started == generation else { return false }
       guard edits == sessionEdits else {
         overviewReadAt.removeValue(forKey: origin)
-        return
+        return false
       }
       overviews[origin] = overview
       overviewFailures.removeValue(forKey: origin)
+      return true
     } catch CloudServerClient.Failure.noAccess {
-      guard started == generation else { return }
+      guard started == generation else { return false }
       overviewFailures.removeValue(forKey: origin)
       // An older server: nothing new to show, and nothing taken away.
     } catch {
-      guard started == generation else { return }
+      guard started == generation else { return false }
       overviewReadAt.removeValue(forKey: origin)
       overviewFailures[origin] = cloudServerFailureMessage(error)
       cloudAtRestLog.error("cloud_at_rest read=overview failed error=\(String(describing: error), privacy: .public)")
     }
+    return false
   }
 
   /// One lane's Git summary, read at most every 15 s.

@@ -10,7 +10,9 @@ import { ContextMenu, type ContextMenuEntry, type ContextMenuState } from "../ui
 import { Banner } from "../ui/notice";
 import { noticeKindModel } from "../ui/notice/noticeKind";
 import { settingsRouteFor } from "../settings/settingsManifest";
+import { NoProjectCopyNotice } from "../settings/ProjectComputersNotice";
 import { BranchIcon } from "../ui/vcsIcons";
+import { NEEDS_ONLINE_COMPUTER } from "../../lib/changeBlocked";
 import { BRAND } from "../../../shared/brand";
 
 /**
@@ -196,13 +198,40 @@ export function IssueNoMachineNotice({ url, openLabel, onLeave }: { url?: string
           title: "No computer is online",
           detail: `${BRAND.NAME} reads issues through a computer that has this project. Open ${BRAND.NAME} on one, or connect it.`,
           actions: [
-            { label: "Your computers", onClick: () => { onLeave?.(); window.location.hash = `#${settingsRouteFor("machines.list")}`; } },
+            { label: "Your computers", onClick: () => openComputers(onLeave) },
             ...(url ? [{ label: openLabel ?? "Open on the web", href: url }] : []),
           ],
         }}
       />
     </div>
   );
+}
+
+/** The issue can be read but not changed now, and no tracker said so. `reason` is from `issueChangeBlocked`. */
+export function IssueChangeBlockedNotice({ reason, what = "Changes to this issue", onLeave }: {
+  reason: string;
+  /** What needs the computer; starts the sentence. */
+  what?: string;
+  onLeave?: () => void;
+}) {
+  if (reason === NEEDS_ONLINE_COMPUTER) return <NoProjectCopyNotice what={what} onLeave={onLeave} />;
+  return (
+    <Banner
+      layout="inline"
+      model={{
+        id: "issue-change-blocked",
+        tone: "neutral",
+        title: `${what} need a newer ${BRAND.NAME}`,
+        detail: reason,
+        actions: [{ label: "Your computers", onClick: () => openComputers(onLeave) }],
+      }}
+    />
+  );
+}
+
+function openComputers(onLeave?: () => void): void {
+  onLeave?.();
+  window.location.hash = `#${settingsRouteFor("machines.list")}`;
 }
 
 /** A re-read failed; the issue on screen is the last copy ADE read. */

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useReducer, useState } from "react";
-import { CaretRight, Check, Circle, CircleNotch, Stop, TreeStructure, X } from "@phosphor-icons/react";
+import { CaretRight, Check, Circle, CircleNotch, Pause, Stop, TreeStructure, X } from "@phosphor-icons/react";
 import type { AgentChatWorkflowAgent, AgentChatWorkflowProgress } from "../../../shared/types";
 import type { ChatWorkflowScriptPlan } from "../../../shared/chatWorkflowScript";
 import { pluralCount } from "../../../shared/formatting";
@@ -8,6 +8,10 @@ import { formatDurationMs, formatSubagentDurationMs } from "../../lib/format";
 import { useDocumentVisible } from "../../lib/useDocumentVisible";
 import { formatContextTokens } from "./usage/contextUsageModel";
 import type { ChatSubagentSnapshot } from "./chatExecutionSummary";
+import {
+  useChatActionsAvailabilityContext,
+  type ChatMachineReachState,
+} from "./chatActionsCloudState";
 
 export type ChatWorkflowRun = {
   id: string;
@@ -17,7 +21,14 @@ export type ChatWorkflowRun = {
   members: ChatSubagentSnapshot[];
 };
 
-type WorkflowStatus = ChatSubagentSnapshot["status"];
+type WorkflowStatus = ChatSubagentSnapshot["status"] | "paused" | "last_seen_running";
+
+function awayWorkflowStatus(reachState: ChatMachineReachState): WorkflowStatus {
+  if (reachState === "asleep") return "paused";
+  if (reachState === "disconnected") return "last_seen_running";
+  if (reachState === "deleted") return "stopped";
+  return "running";
+}
 
 function workflowName(snapshot: ChatSubagentSnapshot): string {
   return snapshot.workflowName?.trim() || snapshot.description?.trim() || "Dynamic workflow";
@@ -169,6 +180,8 @@ function statusLabel(status: WorkflowStatus): string {
     case "completed": return "Complete";
     case "failed": return "Failed";
     case "stopped": return "Stopped";
+    case "paused": return "Paused";
+    case "last_seen_running": return "Last seen running";
     default: return "Active";
   }
 }
@@ -178,14 +191,16 @@ function statusTone(status: WorkflowStatus): string {
     case "completed": return "text-emerald-200/85";
     case "failed": return "text-rose-200/90";
     case "stopped": return "text-amber-200/80";
+    case "paused": return "text-amber-200/75";
+    case "last_seen_running": return "text-fg/55";
     default: return "text-violet-200/95";
   }
 }
 
-function workflowDuration(run: ChatWorkflowRun, nowMs: number): number | null {
+function workflowDuration(run: ChatWorkflowRun, nowMs: number, pausedBySleep = false): number | null {
   const reported = run.parent.usage?.durationMs;
   const started = Date.parse(run.parent.startedAt);
-  if (run.parent.status === "running") {
+  if (run.parent.status === "running" && !pausedBySleep) {
     if (Number.isFinite(started)) return Math.max(0, nowMs - started);
     return typeof reported === "number" && reported > 0 ? reported : null;
   }
@@ -216,7 +231,7 @@ function agentMember(run: ChatWorkflowRun, agent: AgentChatWorkflowAgent): ChatS
   ));
 }
 
-type WorkflowAgentDisplayStatus = AgentChatWorkflowAgent["status"];
+type WorkflowAgentDisplayStatus = AgentChatWorkflowAgent["status"] | "paused" | "last_seen_running";
 
 type WorkflowAgentView = {
   agent: AgentChatWorkflowAgent;
@@ -225,10 +240,10 @@ type WorkflowAgentView = {
   summary: string;
 };
 
-function workflowAgentViews(run: ChatWorkflowRun): WorkflowAgentView[] {
+function workflowAgentViews(run: ChatWorkflowRun, reachState: ChatMachineReachState = "awake"): WorkflowAgentView[] {
   return run.progress.agents.map((agent) => {
     const member = agentMember(run, agent);
-    const status: WorkflowAgentDisplayStatus = member?.status === "failed"
+    const rawStatus: AgentChatWorkflowAgent["status"] = member?.status === "failed"
       ? "failed"
       : member?.status === "stopped"
         ? "stopped"
@@ -237,6 +252,9 @@ function workflowAgentViews(run: ChatWorkflowRun): WorkflowAgentView[] {
           : run.parent.status !== "running" && agent.status === "running"
             ? "stopped"
             : agent.status;
+    const status: WorkflowAgentDisplayStatus = rawStatus === "running" && reachState !== "awake"
+      ? awayWorkflowStatus(reachState)
+      : rawStatus;
     return {
       agent,
       member,
@@ -252,12 +270,16 @@ function workflowAgentCounts(views: WorkflowAgentView[]): {
   completed: number;
   failed: number;
   running: number;
+  paused: number;
+  lastSeenRunning: number;
   stopped: number;
 } {
   return {
     completed: views.filter((view) => view.status === "completed").length,
     failed: views.filter((view) => view.status === "failed").length,
     running: views.filter((view) => view.status === "running").length,
+    paused: views.filter((view) => view.status === "paused").length,
+    lastSeenRunning: views.filter((view) => view.status === "last_seen_running").length,
     stopped: views.filter((view) => view.status === "stopped").length,
   };
 }
@@ -318,8 +340,8 @@ function workflowPhaseBlocks(
 }
 
 function phaseDefaultExpanded(runStatus: WorkflowStatus, rows: readonly WorkflowAgentView[]): boolean {
-  return runStatus === "running"
-    ? rows.some((view) => view.status === "running" || view.status === "failed")
+  return runStatus === "running" || runStatus === "paused" || runStatus === "last_seen_running"
+    ? rows.some((view) => view.status === "running" || view.status === "paused" || view.status === "last_seen_running" || view.status === "failed")
     : rows.some((view) => view.status === "failed" || view.status === "stopped");
 }
 
@@ -327,6 +349,8 @@ function WorkflowStatusIcon({ status }: { status: WorkflowStatus | WorkflowAgent
   if (status === "completed") return <Check aria-hidden size={12} weight="bold" className="text-emerald-300/85" />;
   if (status === "failed") return <X aria-hidden size={12} weight="bold" className="text-rose-300/85" />;
   if (status === "stopped") return <Stop aria-hidden size={11} weight="fill" className="text-amber-300/80" />;
+  if (status === "paused") return <Pause aria-hidden size={11} weight="fill" className="text-amber-300/75" />;
+  if (status === "last_seen_running") return <Circle aria-hidden size={11} className="text-fg/45" />;
   return <CircleNotch aria-hidden size={12} className="motion-safe:animate-spin text-[color:var(--color-accent-bright,#C4B5FD)]/90 [animation-duration:1.25s]" />;
 }
 
@@ -342,9 +366,12 @@ export function ChatWorkflowActiveCard({
   onSelectSubagent?: (snapshot: ChatSubagentSnapshot) => void;
   onStopWorkflow?: (snapshot: ChatSubagentSnapshot) => void;
 }) {
+  const availability = useChatActionsAvailabilityContext();
+  const reachState = availability.reachState;
+  const computerAway = availability.away;
   const runs = useMemo(() => deriveChatWorkflowRuns(snapshots), [snapshots]);
   const [, refreshRelativeTimes] = useReducer((revision: number) => revision + 1, 0);
-  const hasTimedRunningActivity = runs.some((run) => (
+  const hasTimedRunningActivity = !computerAway && runs.some((run) => (
     run.parent.status === "running"
       && run.progress.agents.some((agent) => Boolean(agent.lastActivityAt))
   ));
@@ -382,6 +409,7 @@ export function ChatWorkflowActiveCard({
             run={run}
             plan={plans?.get(run.parent.taskId) ?? null}
             nowMs={nowMs}
+            reachState={reachState}
             onSelectSubagent={onSelectSubagent}
             onStopWorkflow={onStopWorkflow}
           />
@@ -399,22 +427,28 @@ function WorkflowRunBlock({
   run,
   plan,
   nowMs,
+  reachState,
   onSelectSubagent,
   onStopWorkflow,
 }: {
   run: ChatWorkflowRun;
   plan: ChatWorkflowScriptPlan | null;
   nowMs: number;
+  reachState: ChatMachineReachState;
   onSelectSubagent?: (snapshot: ChatSubagentSnapshot) => void;
   onStopWorkflow?: (snapshot: ChatSubagentSnapshot) => void;
 }) {
   const progress = run.progress;
-  const views = useMemo(() => workflowAgentViews(run), [run]);
+  const computerAway = reachState !== "awake";
+  const views = useMemo(() => workflowAgentViews(run, reachState), [reachState, run]);
   const counts = workflowAgentCounts(views);
   const totals = workflowTotals(run);
   const total = views.length + progress.queuedCount;
-  const durationMs = workflowDuration(run, nowMs);
-  const running = run.parent.status === "running";
+  const durationMs = workflowDuration(run, nowMs, computerAway);
+  const displayRunStatus: WorkflowStatus = run.parent.status === "running" && computerAway
+    ? awayWorkflowStatus(reachState)
+    : run.parent.status;
+  const running = displayRunStatus === "running";
   const { phases, other } = useMemo(
     () => workflowPhaseBlocks(progress.phases, plan?.phases, views),
     [progress.phases, plan?.phases, views],
@@ -447,10 +481,12 @@ function WorkflowRunBlock({
         ) : null}
       </div>
       <div className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-0.5 font-sans text-[10.5px] tabular-nums text-fg/40">
-        <span className={cn("whitespace-nowrap", statusTone(run.parent.status))}>{statusLabel(run.parent.status)}</span>
+        <span className={cn("whitespace-nowrap", statusTone(displayRunStatus))}>{statusLabel(displayRunStatus)}</span>
         {durationMs !== null ? <span className="whitespace-nowrap">{formatDurationMs(durationMs)}</span> : null}
         {total > 0 ? <span className="whitespace-nowrap">{counts.completed}/{total} agents</span> : null}
         {counts.running > 0 ? <span className="whitespace-nowrap text-violet-200/70">{counts.running} running</span> : null}
+        {counts.paused > 0 ? <span className="whitespace-nowrap text-amber-200/75">{counts.paused} paused</span> : null}
+        {counts.lastSeenRunning > 0 ? <span className="whitespace-nowrap text-fg/50">{counts.lastSeenRunning} last seen running</span> : null}
         {counts.failed > 0 ? <span className="whitespace-nowrap text-rose-300/80">{counts.failed} failed</span> : null}
         {counts.stopped > 0 ? <span className="whitespace-nowrap">{counts.stopped} stopped</span> : null}
         {progress.queuedCount > 0 ? <span className="whitespace-nowrap">{progress.queuedCount} queued</span> : null}
@@ -461,7 +497,13 @@ function WorkflowRunBlock({
       {plannedOnly ? (
         <div className="mt-1 min-w-0" data-testid="chat-workflow-planned-phases">
           <div className="truncate whitespace-nowrap pl-0.5 font-sans text-[10.5px] text-fg/35">
-            {running ? "Waiting for agent status…" : "No agent status was recorded"}
+            {running
+              ? "Waiting for agent status…"
+              : displayRunStatus === "paused"
+                ? "Paused while computer is asleep"
+                : displayRunStatus === "last_seen_running"
+                  ? "Last seen running while computer is offline"
+                  : "No agent status was recorded"}
           </div>
           <div className="mt-0.5 space-y-0.5">
             {phaseGroups.map((phase) => (
@@ -481,7 +523,7 @@ function WorkflowRunBlock({
         <div className="mt-1 space-y-0.5">
           {phaseGroups.map((phase) => {
             const isPending = phase.rows.length === 0;
-            const defaultExpanded = phaseDefaultExpanded(run.parent.status, phase.rows);
+            const defaultExpanded = phaseDefaultExpanded(displayRunStatus, phase.rows);
             const expanded = expandedPhases[phase.title] ?? defaultExpanded;
             return (
               <PhaseRow
@@ -619,19 +661,24 @@ function WorkflowAgentRow({
   );
 }
 
-function phaseStateOfViews(views: readonly WorkflowAgentView[]): "pending" | "running" | "done" | "failed" | "stopped" {
+function phaseStateOfViews(views: readonly WorkflowAgentView[]): "pending" | "running" | "paused" | "last_seen_running" | "done" | "failed" | "stopped" {
   if (views.length === 0) return "pending";
   if (views.some((view) => view.status === "failed")) return "failed";
   if (views.some((view) => view.status === "stopped")) return "stopped";
   if (views.some((view) => view.status === "running")) return "running";
+  if (views.some((view) => view.status === "paused")) return "paused";
+  if (views.some((view) => view.status === "last_seen_running")) return "last_seen_running";
   return "done";
 }
 
-function PhaseStateIcon({ state }: { state: "pending" | "running" | "done" | "failed" | "stopped" }) {
+function PhaseStateIcon({ state }: { state: "pending" | "running" | "paused" | "last_seen_running" | "done" | "failed" | "stopped" }) {
   if (state === "done") return <Check aria-hidden size={11} weight="bold" className="shrink-0 text-emerald-300/85" />;
   if (state === "failed") return <X aria-hidden size={11} weight="bold" className="shrink-0 text-rose-300/85" />;
-  if (state === "stopped") {
+  if (state === "stopped" || state === "paused") {
     return <span aria-hidden className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-300/70" />;
+  }
+  if (state === "last_seen_running") {
+    return <span aria-hidden className="h-1.5 w-1.5 shrink-0 rounded-full bg-fg/45" />;
   }
   if (state === "running") {
     return <span aria-hidden className="h-1.5 w-1.5 shrink-0 rounded-full bg-[color:var(--color-accent-bright,#C4B5FD)]" />;

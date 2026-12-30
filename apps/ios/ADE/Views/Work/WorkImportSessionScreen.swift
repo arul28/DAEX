@@ -45,13 +45,13 @@ struct WorkImportSource: Equatable {
   var markedProjectId: String?
   var rootPath: String?
 
-  static let primary = WorkImportSource(machineKey: nil, markedProjectId: nil, rootPath: nil)
+  static let openCheckout = WorkImportSource(machineKey: nil, markedProjectId: nil, rootPath: nil)
 }
 
 extension SyncService {
   /// Whether `source` can send a whole external conversation.
   func workImportSupportsDetail(_ source: WorkImportSource) -> Bool {
-    guard let key = source.machineKey, key != focusedMachineKey else { return supportsExternalSessionDetail }
+    guard let key = source.machineKey, key != workspaceMachineKey else { return supportsExternalSessionDetail }
     return machineFleet?.connection(for: key)?.commandDescriptors
       .contains { $0.action == "work.getExternalSessionDetail" } == true
   }
@@ -77,6 +77,96 @@ extension SyncService {
       as: ExternalSessionDetail.self
     )
   }
+
+  /// `work.listExternalSessions` scoped directly to an explicit peer checkout
+  /// via its fleet-marked project id and a plain lane id (never through
+  /// `remoteReposForActiveProject()`). Returned home lane ids are normalized
+  /// to the checkout's tagged lane identity so buckets and pickers match.
+  func workImportListExternalSessions(
+    providers: [String],
+    laneId: String,
+    scope: String,
+    limit: Int,
+    checkout: WorkRemoteMachineRepo
+  ) async throws -> [ExternalSessionSummary] {
+    let plainLaneId = workParseRemoteLaneId(laneId)?.laneId ?? laneId
+    var args: [String: Any] = ["scope": scope]
+    if !providers.isEmpty { args["providers"] = providers }
+    if !plainLaneId.isEmpty { args["laneId"] = plainLaneId }
+    if limit > 0 { args["limit"] = limit }
+    let result = try await sendDecodableCommand(
+      action: "work.listExternalSessions",
+      args: args,
+      targetProjectId: workImportMarkedProjectId(for: checkout),
+      targetProjectRootPath: checkout.rootPath,
+      fallbackToActiveProjectScope: false,
+      queueWhenOffline: false,
+      as: ExternalSessionListResult.self
+    )
+    return result.sessions.map { workImportTagSessionHome($0, in: checkout) }
+  }
+
+  /// `work.importExternalSession` scoped directly to an explicit peer checkout
+  /// via its fleet-marked project id and a plain lane id.
+  func workImportExternalSession(
+    provider: String,
+    sessionId: String,
+    laneId: String,
+    target: String,
+    mode: String,
+    checkout: WorkRemoteMachineRepo
+  ) async throws -> ExternalSessionImportResult {
+    let plainLaneId = workParseRemoteLaneId(laneId)?.laneId ?? laneId
+    let args: [String: Any] = [
+      "provider": provider,
+      "sessionId": sessionId,
+      "laneId": plainLaneId,
+      "target": target,
+      "mode": mode,
+    ]
+    return try await sendDecodableCommand(
+      action: "work.importExternalSession",
+      args: args,
+      targetProjectId: workImportMarkedProjectId(for: checkout),
+      targetProjectRootPath: checkout.rootPath,
+      fallbackToActiveProjectScope: false,
+      as: ExternalSessionImportResult.self
+    )
+  }
+}
+
+private func workImportPlainProjectId(_ projectId: String) -> String {
+  syncFleetParseMarkedProjectId(projectId)?.projectId ?? projectId
+}
+
+private func workImportMarkedProjectId(for repo: WorkRemoteMachineRepo) -> String {
+  syncFleetMarkedProjectId(machineKey: repo.machineKey, projectId: workImportPlainProjectId(repo.projectId))
+}
+
+private func workImportTagLaneId(_ laneId: String, in repo: WorkRemoteMachineRepo) -> String {
+  let plain = workParseRemoteLaneId(laneId)?.laneId ?? laneId
+  guard !plain.isEmpty else { return laneId }
+  return workRemoteLaneId(
+    machineKey: repo.machineKey,
+    laneId: plain,
+    checkoutProjectId: workImportPlainProjectId(repo.projectId)
+  )
+}
+
+private func workImportTaggedLane(_ lane: LaneSummary, in repo: WorkRemoteMachineRepo) -> LaneSummary {
+  var copy = lane
+  copy.id = workImportTagLaneId(lane.id, in: repo)
+  return copy
+}
+
+private func workImportTagSessionHome(_ session: ExternalSessionSummary, in repo: WorkRemoteMachineRepo) -> ExternalSessionSummary {
+  guard var home = session.home, home.kind == "lane", let laneId = home.laneId, !laneId.isEmpty else {
+    return session
+  }
+  home.laneId = workImportTagLaneId(laneId, in: repo)
+  var copy = session
+  copy.home = home
+  return copy
 }
 
 // MARK: - Screen
@@ -94,10 +184,14 @@ struct WorkImportSessionScreen: View {
 
   /// The lane the prompt box is set to. The list opens on its sessions.
   let lane: LaneSummary
-  /// The focused machine's lanes.
+  /// The workspace owner's lanes.
   let lanes: [LaneSummary]
-  /// The machine `lane` is on. Nil: the focused one.
+  /// The machine `lane` is on. Nil: the workspace owner.
   let machineKey: String?
+  /// Explicit peer checkout target (used by the Hub composer so importing from
+  /// a peer project never needs to switch the workspace owner or active
+  /// project). Nil for plain local / active-project Work imports.
+  let peerCheckout: WorkRemoteMachineRepo?
   let onCliImported: @MainActor (TerminalSessionSummary) async -> Void
   let onChatImported: @MainActor (AgentChatSessionSummary) async -> Void
 
@@ -142,32 +236,61 @@ struct WorkImportSessionScreen: View {
     lanes: [LaneSummary],
     machineKey: String? = nil,
     machineLanes: [LaneSummary] = [],
+    peerCheckout: WorkRemoteMachineRepo? = nil,
     onCliImported: @escaping @MainActor (TerminalSessionSummary) async -> Void,
     onChatImported: @escaping @MainActor (AgentChatSessionSummary) async -> Void
   ) {
-    self.lane = lane
+    let resolvedMachineKey = peerCheckout?.machineKey ?? machineKey
+    let normalizedLane: LaneSummary
+    let normalizedRemoteLanes: [LaneSummary]
+    if let peerCheckout {
+      normalizedLane = workImportTaggedLane(lane, in: peerCheckout)
+      let sourceLanes = machineLanes.isEmpty ? lanes : machineLanes
+      normalizedRemoteLanes = sourceLanes.map { workImportTaggedLane($0, in: peerCheckout) }
+    } else {
+      normalizedLane = lane
+      normalizedRemoteLanes = resolvedMachineKey == nil ? [] : machineLanes
+    }
+    self.lane = normalizedLane
     self.lanes = lanes
-    self.machineKey = machineKey
-    _sourceKey = State(initialValue: machineKey)
-    _remoteLanes = State(initialValue: machineKey == nil ? [] : machineLanes)
+    self.machineKey = resolvedMachineKey
+    self.peerCheckout = peerCheckout
+    _sourceKey = State(initialValue: resolvedMachineKey)
+    _remoteLanes = State(initialValue: normalizedRemoteLanes)
+    _remoteLanesRepo = State(initialValue: peerCheckout)
     self.onCliImported = onCliImported
     self.onChatImported = onChatImported
   }
 
   // MARK: - Machine
 
+  private var activePeerCheckout: WorkRemoteMachineRepo? {
+    guard let peerCheckout, sourceKey == peerCheckout.machineKey else { return nil }
+    return remoteLanesRepo ?? peerCheckout
+  }
+
   private var machineOptions: [WorkNewChatMachineOption] {
+    if let peerCheckout {
+      let isLive = syncService.machineFleet?.connection(for: peerCheckout.machineKey)?.presentedLink.showsLive == true
+        || syncService.machineFleet?.isLive(peerCheckout.machineKey) == true
+      return [WorkNewChatMachineOption(
+        machineKey: peerCheckout.machineKey,
+        name: peerCheckout.machineName,
+        symbol: machineSymbol(machineKey: peerCheckout.machineKey, name: peerCheckout.machineName),
+        isLive: isLive
+      )]
+    }
     // A CLI session to import lives on a computer: ADE Cloud's chats are
     // chats already, so ADE Cloud is no import source.
     if let fleet = syncService.machineFleet {
       let options = workNewChatMachineOptions(syncService: syncService, fleet: fleet).filter { !$0.isCloud }
       if !options.isEmpty { return options }
     }
-    let name = syncService.focusedMachineDisplayName
+    let name = syncService.workspaceMachineDisplayName
     return [WorkNewChatMachineOption(
       machineKey: nil,
       name: name,
-      symbol: machineSymbol(machineKey: syncService.focusedMachineKey, name: name),
+      symbol: machineSymbol(machineKey: syncService.workspaceMachineKey, name: name),
       isLive: syncService.presentedLink.showsLive
     )]
   }
@@ -177,23 +300,33 @@ struct WorkImportSessionScreen: View {
     return options.first { $0.machineKey == sourceKey } ?? options[0]
   }
 
-  /// The checkout the scan reads: the one whose lanes are listed, else the one
-  /// with the lane it is asked about, and the machine's main one until a lane is
-  /// known. Nil for the open project, also when the machine being browsed became
-  /// the focused one.
+  /// The checkout the scan reads: the explicit peer checkout when opened for
+  /// one, else the one whose lanes are listed, else the one with the lane it is
+  /// asked about, and the machine's main one until a lane is known. Nil for the
+  /// open project, also when the machine being browsed became the workspace owner.
   private func scannedRepo() throws -> WorkRemoteMachineRepo? {
+    if let explicit = activePeerCheckout { return explicit }
     guard let sourceKey else { return nil }
     if let remoteLanesRepo { return remoteLanesRepo }
     if let originLaneId { return try syncService.laneRepo(laneId: originLaneId) }
-    return sourceKey == syncService.focusedMachineKey ? nil : try syncService.requireRemoteLaneRepo(machineKey: sourceKey)
+    return sourceKey == syncService.workspaceMachineKey ? nil : try syncService.requireRemoteLaneRepo(machineKey: sourceKey)
   }
 
   private var source: WorkImportSource {
-    guard let sourceKey, let repo = try? scannedRepo() else { return .primary }
-    return WorkImportSource(machineKey: sourceKey, markedProjectId: repo.markedProjectId, rootPath: repo.rootPath)
+    guard let repo = try? scannedRepo() else { return .openCheckout }
+    return WorkImportSource(
+      machineKey: repo.machineKey,
+      markedProjectId: workImportMarkedProjectId(for: repo),
+      rootPath: repo.rootPath
+    )
   }
 
-  private var isRemoteSource: Bool { sourceKey != nil }
+  private var isRemoteSource: Bool {
+    if let explicit = activePeerCheckout {
+      return explicit.machineKey != syncService.workspaceMachineKey
+    }
+    return sourceKey != nil
+  }
 
   /// The lanes of the machine being browsed.
   private var activeLanes: [LaneSummary] {
@@ -522,7 +655,7 @@ struct WorkImportSessionScreen: View {
     let selected = selectedMachine
     return ADEMenu {
       Section("Connected") {
-        ForEach(options.filter { $0.isPrimary || $0.isLive }) { option in
+        ForEach(options.filter { $0.isLive }) { option in
           Button {
             selectMachine(option)
           } label: {
@@ -530,7 +663,7 @@ struct WorkImportSessionScreen: View {
           }
         }
       }
-      let notLive = options.filter { !$0.isPrimary && !$0.isLive }
+      let notLive = options.filter { !$0.isLive }
       if !notLive.isEmpty {
         Section("Not connected · tap to reconnect") {
           ForEach(notLive) { option in
@@ -853,7 +986,7 @@ struct WorkImportSessionScreen: View {
         plan.surface = nil
         plan.primary = nil
         plan.secondary = nil
-        plan.note = "This session opens only as a CLI, and the phone runs CLI sessions on \(syncService.focusedMachineDisplayName) only."
+        plan.note = "This session opens only as a CLI, and the phone runs CLI sessions on \(syncService.workspaceMachineDisplayName) only."
       }
     }
     return plan
@@ -887,7 +1020,11 @@ struct WorkImportSessionScreen: View {
   // MARK: - Machine switching
 
   private func selectMachine(_ option: WorkNewChatMachineOption) {
-    guard option.machineKey != sourceKey, importingSessionId == nil else { return }
+    if option.machineKey == sourceKey {
+      if peerCheckout != nil, !option.isLive, importingSessionId == nil { retrySource() }
+      return
+    }
+    guard importingSessionId == nil else { return }
     sourceKey = option.machineKey
     loadSeq += 1
     sessions = []
@@ -925,9 +1062,10 @@ struct WorkImportSessionScreen: View {
     defer { if sourceKey == machineKey { remoteLanesLoading = false } }
     let live = await syncService.machineFleet?.connect(machineKey: machineKey, wake: false) ?? false
     guard sourceKey == machineKey else { return }
+    let explicit = peerCheckout?.machineKey == machineKey ? peerCheckout : nil
     // Back on the prompt box's machine: its lane's own checkout.
-    let openedRepo = machineKey == self.machineKey ? syncService.remoteLaneRepo(laneId: lane.id) : nil
-    guard let repo = openedRepo ?? syncService.remoteLaneRepo(machineKey: machineKey) else {
+    let openedRepo = explicit == nil && machineKey == self.machineKey ? syncService.remoteLaneRepo(laneId: lane.id) : nil
+    guard let repo = explicit ?? openedRepo ?? syncService.remoteLaneRepo(machineKey: machineKey) else {
       sourceError = "That machine has no checkout of this project."
       return
     }
@@ -942,7 +1080,13 @@ struct WorkImportSessionScreen: View {
       )
       guard sourceKey == machineKey else { return }
       remoteLanesRepo = repo
-      remoteLanes = syncService.pickerLanes(snapshots.map(\.lane), in: repo)
+      if explicit != nil {
+        remoteLanes = snapshots.map(\.lane)
+          .filter { $0.archivedAt == nil }
+          .map { workImportTaggedLane($0, in: repo) }
+      } else {
+        remoteLanes = syncService.pickerLanes(snapshots.map(\.lane), in: repo)
+      }
       if remoteLanes.isEmpty { sourceError = "\(repo.machineName) has no lanes in this project." }
     } catch {
       guard sourceKey == machineKey else { return }
@@ -966,6 +1110,7 @@ struct WorkImportSessionScreen: View {
     }
     // Another machine's lanes are still loading (or failed): nothing to scan yet.
     guard let scanLaneId = originLaneId else { return }
+    let explicitCheckout = activePeerCheckout
     let providers = scanProviders
     loadError = nil
     failedProviders = []
@@ -987,14 +1132,25 @@ struct WorkImportSessionScreen: View {
         for provider in left {
           group.addTask {
             do {
-              // A lane of another machine carries its machine in its id, so
-              // this scan goes to that machine.
-              let rows = try await syncService.listExternalSessions(
-                providers: [provider],
-                laneId: scanLaneId,
-                scope: requestedScope,
-                limit: workImportBrowseLimitPerProvider
-              )
+              let rows: [ExternalSessionSummary]
+              if let explicitCheckout {
+                rows = try await syncService.workImportListExternalSessions(
+                  providers: [provider],
+                  laneId: scanLaneId,
+                  scope: requestedScope,
+                  limit: workImportBrowseLimitPerProvider,
+                  checkout: explicitCheckout
+                )
+              } else {
+                // A lane of another machine carries its machine in its id, so
+                // this scan goes to that machine.
+                rows = try await syncService.listExternalSessions(
+                  providers: [provider],
+                  laneId: scanLaneId,
+                  scope: requestedScope,
+                  limit: workImportBrowseLimitPerProvider
+                )
+              }
               return (provider, rows, nil)
             } catch {
               return (provider, nil, error)
@@ -1044,7 +1200,7 @@ struct WorkImportSessionScreen: View {
     syncService.setRemoteMachineChatScope(
       sessionId: sessionId,
       machineKey: repo.machineKey,
-      projectId: repo.projectId,
+      projectId: workImportPlainProjectId(repo.projectId),
       projectRootPath: repo.rootPath
     )
   }
@@ -1053,23 +1209,38 @@ struct WorkImportSessionScreen: View {
   private func importSession(_ session: ExternalSessionSummary, action: WorkImportPlanAction, laneId: String) async {
     guard importingSessionId == nil else { return }
     if isRemoteSource && action.target != "chat" {
-      importError = "The phone runs CLI sessions on \(syncService.focusedMachineDisplayName) only."
+      importError = "The phone runs CLI sessions on \(syncService.workspaceMachineDisplayName) only."
       return
     }
     importingSessionId = session.importIdentity
     importError = nil
     defer { importingSessionId = nil }
     do {
+      let explicitCheckout = activePeerCheckout
       // The checkout the import goes to, which holds the lane. A lane two
       // copies list is refused here, before anything is sent.
-      let repo = try syncService.laneRepo(laneId: laneId)
-      let result = try await syncService.importExternalSession(
-        provider: session.provider,
-        sessionId: session.id,
-        laneId: laneId,
-        target: action.target,
-        mode: action.mode
-      )
+      let repo: WorkRemoteMachineRepo?
+      let result: ExternalSessionImportResult
+      if let explicitCheckout {
+        repo = explicitCheckout
+        result = try await syncService.workImportExternalSession(
+          provider: session.provider,
+          sessionId: session.id,
+          laneId: laneId,
+          target: action.target,
+          mode: action.mode,
+          checkout: explicitCheckout
+        )
+      } else {
+        repo = try syncService.laneRepo(laneId: laneId)
+        result = try await syncService.importExternalSession(
+          provider: session.provider,
+          sessionId: session.id,
+          laneId: laneId,
+          target: action.target,
+          mode: action.mode
+        )
+      }
       if result.kind == "chat", let chatSessionId = result.chatSessionId {
         if let repo { adoptChatScope(sessionId: chatSessionId, in: repo) }
         let chatSummary: AgentChatSessionSummary
@@ -1083,7 +1254,8 @@ struct WorkImportSessionScreen: View {
         await onChatImported(chatSummary)
       } else if result.kind == "cli", let sessionId = result.sessionId {
         ADEHaptics.medium()
-        let resultLaneId = result.laneId ?? laneId
+        let rawResultLaneId = result.laneId ?? laneId
+        let resultLaneId = explicitCheckout.map { workImportTagLaneId(rawResultLaneId, in: $0) } ?? rawResultLaneId
         await onCliImported(result.session ?? makeTerminalSessionSummary(
           sessionId: sessionId,
           ptyId: result.ptyId,

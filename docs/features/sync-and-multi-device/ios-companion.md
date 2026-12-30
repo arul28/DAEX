@@ -3,9 +3,13 @@
 The DAEX iOS app (`apps/ios/`) is a native SwiftUI client. The phone never runs
 agents. It works two ways, with the same tabs:
 
-- **With a computer**: a controller for a `daex serve` brain on one of the
-  person's computers. It reads synced state from a local SQLite replica and
-  sends commands over the sync WebSocket.
+- **With your computers**: a controller for one signed-in account's `daex serve`
+  brains. The phone routes each project request to a specific
+  machine and project checkout. The app renders local-first from on-disk caches
+  with conditional reads, streams live rosters, chats and terminals across
+  connected computers, and negotiates opt-in `mobileCacheV1` invalidation hints
+  with current project hosts (falling back to the local SQLite CRR replica only
+  for older hosts).
 - **With no computer**: DAEX Cloud. Saved chats, copies, Git summaries, files
   and history come from the account server and GitHub; a cloud computer wakes
   only to do work (see [DAEX Cloud on the phone](#daex-cloud-on-the-phone)).
@@ -35,9 +39,11 @@ Deployment target iOS 26+. iPhone, iPad and iPhone Duo share one design.
 - `ADE/Services/SyncConnectionRace.swift`, `SyncRecoveryPolicy.swift` — the
   route race, route memory, reconnect, roam and foreground policy.
 - `ADE/Services/MachineFleet.swift`, `MachineConnection.swift`,
-  `MachineConnection+Terminal.swift`, `TerminalStreamClient.swift` — several
-  machines at once.
-- `ADE/Services/Database.swift` — SQLite, pure-SQL CRR, offline caches.
+  `MachineConnection+Terminal.swift`, `TerminalStreamClient.swift` — equal live
+  machine connections and roster streaming across the account's computers.
+- `ADE/Services/Database.swift` — SQLite local-first caches (including
+  per-owner `machine_lane_details` across computers and checkouts) plus
+  pure-SQL CRR emulation for legacy hosts.
 - `ADE/Services/KeychainService.swift`, `DpopKeyService.swift`,
   `MobileTrustResetPolicy.swift`, `PairingQrPayload.swift`, `SSH*.swift` — trust
   and pairing.
@@ -105,6 +111,13 @@ measures the largest fixture screens and stops both TestFlight scripts when one
 needs more than 640 KB, and a phone that needs more than 800 KB
 (`MainStackMonitor.nearLimitBytes`) reports `MainStackNearLimitError` to Sentry
 once per launch.
+
+When iOS source changes, the desktop beta workflow starts the simulator
+check in parallel. TestFlight reuses a pass only for the same workflow run,
+commit and Xcode build. A reported peak above 640 KB for this run and commit
+stops the iPhone beta. If no usable result arrives, TestFlight runs the full
+check before archiving. Look in the `ios-stack` job or the TestFlight build
+log for screen readings. Stable iPhone releases keep their separate check.
 
 ## Connect your phone
 
@@ -230,11 +243,23 @@ The phone sends `mobileChatSlimV1`; the host applies
   machine with nothing signed in starts new chats on the free default. With
   DAEX Cloud picked, the account answers instead of a machine
   (`workCloudFreeDefaultModelId`, from `GET /cloud/sign-ins` and the account
-  state's `freeModels`). Its first message on a DAEX Free Model with no yes
-  yet, while they run for the person, opens the gate sheet
-  (`workCloudFreeModelsAsk`) from `submitOnCloud`: Agree sends,
-  Not now saves the no (`onDecline`) and sends on Zen, closing keeps the
-  draft.
+  state's `freeModels`).
+- **A send on a DAEX Free Model** (New Chat, the Hub, an open chat; on DAEX
+  Cloud or a computer) goes through `NewChatCloudPick.askFreeModelsIfNeeded`,
+  which `workFreeModelsSendStep` decides:
+  - Agreed, or in a place where nobody is asked: it goes. Gravity needs the
+    hashed email, which Apple lets the app send only with tracking allowed, so
+    the first such send shows Apple's own prompt, with no DAEX sheet before it.
+    A cloud launch that moves to one from its sign-in step asks the same way.
+    With tracking off, `WorkTrackingOffRecoverySheet` offers Settings, OpenCode
+    Zen for this message, or the person's own plan.
+  - A yes is needed: the gate sheet (`workCloudFreeModelsAsk`). **Agree** saves
+    the yes and sends. **Disable ads** saves the no and sends nothing.
+  - Ads are off: nothing is sent or switched, and the message stays in the box
+    under `WorkFreeModelsAdsOffCard`: **Turn ads on** (the sheet, then the
+    message goes), **Use OpenCode Zen** and **Other models**. A turn refused
+    with `free_models_consent` shows the same buttons in the thread
+    (`WorkTurnErrorBlockView`).
 - `WorkModelPickerSheet` merges providers per group (`workMergedProvidersByKey`,
   because SwiftUI traps on duplicate `ForEach` ids) and is a `LazyVStack`
   (one provider can list hundreds of models). `ModelPickerListRow` is
@@ -409,7 +434,8 @@ chats, and provider accounts omit individual cloud computers.
   (`POST /cloud/launches/:launch/messages`) and swaps to the chat once it runs.
 - **Saved chats** read from the account (`CloudServerClient.savedChats`, pages of
   200) and page older parts with `before`. A saved proof shows the picture the
-  computer saved (`savedChatProof`).
+  computer saved (`savedChatProof`). Those of a deleted cloud computer find their
+  project by address, on GitHub or DAEX-hosted (`accountProjectIdentities`).
 - **The queue.** A send with no live link goes to
   `POST /cloud/chats/:machine/:chat/messages` with `clientSendId` as the message
   id. A live send to a cloud chat waits 10 s for an answer, then the same id goes
@@ -425,7 +451,12 @@ chats, and provider accounts omit individual cloud computers.
   never a destination.
 - **CTO, Linear, Settings.** The CTO account copy (`GET /cloud/cto`); Linear via
   `POST /cloud/integrations/linear/query` (2 pages per load, more only to read
-  a longer list again; writes need a computer); Settings › DAEX Cloud reads `/cloud/account`, `/cloud/instances`,
+  a longer list again; writes need a computer); Settings › Integrations shows the
+  open project's Linear and Jira the same way (`accountJiraStatus`), read-only.
+  With a computer online, `SettingsJiraConnectionPage` connects Jira through it
+  (`jira.connect`, `jira.disconnect`: live only, `controllerAllowed`). The Jira
+  projects of a repository are chosen on a computer;
+  Settings › DAEX Cloud reads `/cloud/account`, `/cloud/instances`,
   `/cloud/limits` and `/cloud/sign-ins` (status only); Settings › Machines shows
   one DAEX Cloud row.
 - **Linear issue list** (`Views/Linear/LinearIssueListScreen.swift`,
@@ -437,19 +468,38 @@ chats, and provider accounts omit individual cloud computers.
   is Todo and In Progress; Backlog is its own tab.
 - An old server (404) keeps today's behavior; a failed read keeps the last answer.
 
-## Database: native SQLite + pure-SQL CRR
+## Database: local-first caches and legacy SQLite CRR
 
-`Database.swift` uses system SQLite with cr-sqlite emulated in SQL triggers (see
-[crdt-model.md](crdt-model.md)). First launch creates
-`Application Support/ADE/ade.db`, loads `DatabaseBootstrap.sql`, registers
-`ade_next_db_version`, `ade_local_site_id` and `ade_capture_local_changes`,
-enables CRR triggers per table, and saves a stable site id.
+`Database.swift` uses system SQLite (`Application Support/ADE/ade.db`,
+bootstrapped from `DatabaseBootstrap.sql`). It serves two roles:
 
-**Every column the desktop can write must exist here.** An unknown column fails
-the batch and stops sync until an app update, so each replicated column is
-mirrored with `ensureColumn` (nullable, no unique index). An unknown table's
-rows are skipped. `adeDatabaseDidChange` carries the touched tables so only the
-affected projection revision bumps.
+- **Local-first scoped caches (current `mobileCacheV1` hosts and all
+  owners).** Local-only tables (`localOnlyCacheTables`, never registered as
+  CRRs) store host-backed projections so screens render on frame 0 and
+  revalidate conditionally:
+  - `machine_lane_details` caches lane details across **every** computer and
+    checkout, keyed by `LaneDetailAddress` (length-prefixed
+    `(machine, project, plainId)`) and bounded to the 128 most recently updated
+    entries so one project refresh never prunes another computer's entries.
+    Reading a saved entry across a routing display-id change rebases nested
+    lane references automatically. Entries clear on account reset and per
+    machine on forget (`removeLaneDetails(machine:)`).
+  - `lane_list_snapshots`, `lane_detail_snapshots` and PR projection tables
+    keep local read snapshots; `Caches/ade-conditional-reads/` stores
+    per-host/project Work session lists (`work-*.json`) and compact open-PR
+    GitHub snapshots (`gh-prs-*.json`) keyed with their conditional-read
+    signatures.
+- **Pure-SQL CRR emulation (legacy hosts).** Because iOS cannot load
+  cr-sqlite, `Database.swift` still registers `ade_next_db_version`,
+  `ade_local_site_id` and `ade_capture_local_changes`, installs CRR triggers
+  per replicated table, and keeps a stable site id for older hosts that do not
+  negotiate `mobileCacheV1` (see [crdt-model.md](crdt-model.md)).
+
+**Every replicated column the desktop can write must still exist here** for
+legacy-host compatibility: each replicated column is mirrored with
+`ensureColumn` (nullable, no unique index). An unknown table's rows are
+skipped. `adeDatabaseDidChange` carries the touched tables so only the affected
+projection revision bumps.
 
 ## Sync service
 
@@ -466,23 +516,60 @@ affected projection revision bumps.
    `ready=2` (2 s for `accepted`, 10 s for `ready` — tolerant of two-bar 5G/LTE).
    Socket open uses 10 s on cellular/expensive links (5 s on Wi-Fi). A
    single-flight registry refuses a second `/connect` for one machine.
-3. **Wire options**: `chunkedEnvelopes`, `binaryEnvelopes` (because
-   `URLSessionWebSocketTask` has no permessage-deflate), `foldedReplay`,
-   `deflate`, 32 MiB frames.
+3. **Wire options and `mobileCacheV1` negotiation**: `chunkedEnvelopes`,
+   `binaryEnvelopes` (because `URLSessionWebSocketTask` has no
+   permessage-deflate), `foldedReplay`, `deflate`, 32 MiB frames, and opt-in
+   `mobileCacheV1`. Phones also advertise `changesetAck` and
+   `changesetAckWindowV1` for older hosts. Negotiated `mobileCacheV1` takes
+   precedence on current hosts.
+   - **Negotiated `mobileCacheV1` route (current project hosts)**: the host
+     confirms `hello_ok.features.mobileCacheV1` (and on `project_host_changed`),
+     starts the peer at the host's current `db_version` with **no changeset
+     replay**, skips `sync_peer_changeset_watermarks`, sends compact
+     `invalidation_batch` envelopes (changed table names within 16 KB, or
+     `fullRefresh: true` when past bounds or on an oversized version group),
+     and drops any inbound `changeset_batch` unapplied. The phone binds no
+     remote DB cursor, runs no outbound changeset relay loop, ignores
+     `changeset_batch`, and handles each `invalidation_batch` by bumping
+     affected projection revisions (proof artifacts, files, lane detail) and
+     independently revalidating affected Work, Lanes and PRs lists via
+     conditional reads (`250 ms` leading debounce, one trailing read at `1.5 s`,
+     or `5 s` under reduced sync load, if more hints arrive mid-flight).
+     While the Hub is visible the phone records dirty lists and revalidates them
+     on return to the same checkout. Active PRs and history have independent
+     signatures. On a metered link the full list waits for a visit to PRs.
+   - **Legacy compatibility**: older hosts ignore `mobileCacheV1` and omit
+     `features.mobileCacheV1` from `hello_ok`. On those links the phone keeps
+     `usesMobileCache = false`, binds its per-site remote DB cursor, applies
+     incoming `changeset_batch` envelopes, and runs the legacy outbound
+     changeset relay. Older phones that omit `mobileCacheV1` stay on full
+     CRDT replica sync on current hosts.
 4. **Pairing rejection.** The phone drops a pairing only when the rejecting host
    names itself and matches, or when a finished race got only rejections from
    one host. Account and host-update codes never drop it.
-5. **Hydrate.** Lanes and Work in parallel gate the first screen; PRs alongside.
-   Every request is scoped to its connection and project and re-checks before it
-   writes. PR hydration uses `prs.list`, then bounded `prs.refresh` batches of 25
-   for open PRs and live lanes. Opening a PR detail fetches the full payload via
-   `prs.getMobileGithubDetail` (falling back to row-based endpoints on legacy
-   hosts) and caches the merged snapshot locally without emitting CRR changes,
-   showing explicit loading or unavailable states instead of "No description."
-   when detail has not arrived.
+5. **Local-first conditional reads and hydration.** Screens paint immediately
+   from local caches, then revalidate Lanes and Work in parallel (PRs
+   alongside) scoped to the exact connection and checkout (`targetProjectId`,
+   re-checked before writes):
+   - Work (`work.listSessions`) sends `ifNoneMatch`, `acceptDelta`,
+     `omitNullFields`, and `headRows: 20` on cold loads against the saved list
+     in `Caches/ade-conditional-reads/`.
+   - Lanes (`lanes.getDetail` and lane list snapshots) send `ifNoneMatch`
+     against `machine_lane_details` (for any computer/checkout) or
+     `lane_list_snapshots`; a `notModified` reply reuses the pre-read cached
+     payload directly.
+   - PR hydration uses `prs.list`, then bounded `prs.refresh` batches of 25
+     for open PRs and live lanes. Opening a PR detail fetches the full payload
+     via `prs.getMobileGithubDetail` (falling back to row-based endpoints on
+     legacy hosts) and caches the merged snapshot locally without emitting CRR
+     changes, showing explicit loading or unavailable states instead of "No
+     description." when detail has not arrived.
 6. **Steady state.** Inbound decoding and apply run off the main actor, in order.
-   Phone changesets are one durable pending batch; the cursor moves only on ack;
-   retries shrink windows (64 rows / 64 KB down to 1 row / 4 KB).
+   On negotiated `mobileCacheV1` links, steady-state updates arrive via compact
+   `invalidation_batch` hints plus live roster, chat and terminal streams (no
+   changeset replay or outbound changeset batching). On legacy CRDT links,
+   phone changesets remain one durable pending batch whose cursor moves only on
+   ack, with retries shrinking windows (64 rows / 64 KB down to 1 row / 4 KB).
 7. **Disconnect.** Seven fast attempts (1 → 16 s), then `unreachable` with a
    quiet 30–40 s retry. `SyncReconnectFlapTracker` backs off when a host keeps
    closing right after hello. A project open when the app was last left, up to
@@ -640,8 +727,13 @@ host was reached.
   session, 8 s wait and retries; the host dedupes. Phone resizes are not
   authoritative. `features.rosterTerminal` serves terminals on a roster
   connection for any open project on that machine.
-- **Chats.** `chat_subscribe` with `sinceSeq`; first tail 256 KiB; `chat_history`
-  pages 256 KiB. Project chat subscriptions stay warm 120 s (max four). Frames
+- **Chats.** `chat_subscribe` with `sinceSeq` normally requests the latest 256 KiB.
+  The phone requests up to 600,000 bytes per older `chat_history` page. When a
+  conversation has a few visible rows, the phone tries up to three disk-first
+  reads to fill the screen. Leads also prefetch up to about a screen and a half
+  of scrollback because worker activity can occupy most of a page. Pulling down
+  can request older messages even when the whole conversation fits on screen.
+  Project chat subscriptions stay warm 120 s (max four). Frames
   decode off the main actor into `ChatThreadRegistry`, at most one frame per
   display frame. `chatLogV2` hosts get `sinceSequence` + `generation` resume; a
   different generation drops the chat's cache. When the brain moved to another
@@ -658,18 +750,39 @@ host was reached.
   attention transitions for Activity and widgets; returning to the Hub clears
   `focusProjectId` with `sinceSeq` to catch up in one delta. It is also left out
   while the computer has another checkout of the open repository, whose rows the
-  Work and Lanes tabs list too. Fleet sockets
-  declare `commandRoutingGroupsV1`, send `commandRoutingDigest`, pipeline
-  `roster_subscribe`, and cap concurrent cellular dials (2 concurrent, across
-  initial connects and retries) so foreground resume does not starve the focused
-  link.
+  Work and Lanes tabs list too. Every machine link advertises the **same**
+  streaming, paging and command capabilities (`syncRole: "roster"` is a
+  subscription scope that never opens a database stream, not a reduced-capability
+  tier). Roster links send `commandRoutingDigest`, pipeline `roster_subscribe`,
+  and cap concurrent cellular dials (2 concurrent, across initial connects and
+  retries) so foreground resume does not starve the active checkout's link.
 
 ### Offline behavior
 
-Synced state reads offline. Commands queue with their project scope and replay
-with the same `commandId` (the runtime dedupes). **A live `chat.send` with an
-unknown outcome is never replayed**: the draft is restored. `host_unavailable`
-is retryable. Offline `chat.create` shows a `pending-create:<commandId>` row.
+Saved rows remain readable offline. Both connections save command policies by
+machine along with the matching server digest. Queueable commands keep their
+owner, checkout and `commandId` across retries. A transport failure defers
+that owner's queue while reachable owners can continue. An offline
+`chat.create` displays a `pending-create:<commandId>` row.
+
+- A queued message requiring connection support waits for an updated host.
+  Later queueable messages and settings for the same chat wait behind it.
+  Other chats can proceed. A CLI host that cannot persist a held message
+  returns `cli_queue_unavailable` before typing. The phone retries the
+  queued message with its original ID.
+- When a project connection retires after a queued send (error 26), the
+  phone keeps the unconfirmed operation locally and does not replay it.
+  Work labels affected new chats **Delivery unconfirmed**. In an existing chat
+  or CLI session, **Review** lets the sender copy the message text on this
+  phone or discard the local copy. Attachments are excluded from the copy.
+  The account, computer, project and session must match the queued message.
+  Older entries without an account ID stay hidden.
+  Check the destination before manually sending again. A live `chat.send`
+  with an unknown outcome restores the draft for review.
+- The host records delivered and held CLI outcomes for up to 30 minutes.
+  A different host or a crash before the record is saved can still leave
+  the outcome uncertain. The local queue is separate from the Cloud message
+  queue described above.
 
 ### Timeouts
 
@@ -716,7 +829,7 @@ the last 12 s; otherwise the phone probes liveness (ping, then 5–12 s by path)
   [push-notifications.md](push-notifications.md#ios-activity-drawer)): one drawer
   for the account; Sessions by the four columns and an Inbox. Live paired-host
   rows are merged over relay rows. Approve and Deny connect to the payload's
-  `accountMachineKey` first and never use the focused machine instead; a tap that
+  `accountMachineKey` first and never fall back to another connected computer; a tap that
   cannot open lands on the Hub with a notice. `ActivityBoardColumn` is pinned to
   `activityBoardColumn.cases.json`.
 
@@ -732,57 +845,87 @@ tabs or a tab gets new content.
 
 ### Hub and machines
 
-- `HubScreen` lists projects across machines (merged by origin), each opening
-  immediately into its project tabs on cached, roster, account, or GitHub data
-  while focus switching and desktop project handoff complete in the background
-  (never blocking project open behind a "Connecting to <machine>…" screen).
-- **Fleet.** The focused machine has the full connection; up to seven more keep
-  light roster connections (`MachineFleet.liveMachineLimit` = 8). Opening a
-  project connects every machine with a copy, including awake DAEX Cloud lane
-  computers for the repository's `owner/name` on the same Git host (the account
-  project's host, else the open checkout's origin host, so the same names on
-  another host never match; this works even before the repo is added to the
-  account project list). Sleeping or deleted cloud computers stay listed
-  from their saved copies and do not consume live fleet slots. Pulling to
-  refresh on Work or Lanes refreshes machines, cloud instances, and account
-  project copies together. A machine the user disconnected stays off
-  (`ade.fleet.userDisconnectedMachineKeys.v1`).
+- `HubScreen` lists projects across one account's machines (merged by origin),
+  each opening immediately into its project tabs on cached, roster, account, or
+  GitHub data while the checkout's project-host connection and scope complete in
+  the background (never blocking project open behind a "Connecting to
+  <machine>…" screen).
+- **Equal connections and roster streaming.** Under one signed-in account,
+  up to eight computers keep live connections at once
+  (`MachineFleet.liveMachineLimit` = 8), advertising the same streaming, paging
+  and command capabilities on every link. The open checkout's computer holds a
+  project-host connection (negotiating `mobileCacheV1` `invalidation_batch`
+  hints on current hosts, or legacy CRDT sync on older hosts); other connected
+  machines keep `syncRole: "roster"` connections (a subscription scope with no
+  database stream) that stream machine-wide rosters, live chats, and
+  `rosterTerminal` terminals directly. Opening a project connects every machine
+  with a copy, including awake DAEX Cloud lane computers for the repository's
+  `owner/name` on the same Git host (the account project's host, else the open
+  checkout's origin host, so the same names on another host never match; this
+  works even before the repo is added to the account project list). Sleeping or
+  deleted cloud computers stay listed from their saved copies and do not consume
+  live fleet slots. Pulling to refresh on Work or Lanes refreshes machines,
+  cloud instances, and account project copies together. A machine the user
+  disconnected stays off (`ade.fleet.userDisconnectedMachineKeys.v1`).
 - **Slow writes.** The host advertises `policy.readOnly` on command descriptors
   (older hosts fall back to the prefix + allowlist rule). When a non-queueable
   write (other than `chat.send`) hits the phone's client timeout while the link
   stays open on either `SyncService` or `MachineConnection`, the phone keeps a
   late-result waiter on that request id, surfaces `"Still running on <machine>…"`
   instead of `"Try again"`, and refreshes the affected domain when the real
-  `command_result` arrives (a fleet link refreshes that machine's roster; the
-  focused link refreshes the affected tabs) or drops the waiter on socket
-  teardown. A `bots.call` decides from its inner `method`.
-- **One list.** Lanes, Work and the Hub list every machine's rows together. A
-  dropped machine's rows follow `MachineRowState`, desktop's steps: nothing for
-  20 s, dimmed and open until 40 s, dimmed and blocked until 180 s from the drop
-  (or while it installs an update), then not listed. The open project's own
-  machine stays listed up to 600 s, not dimmed, under one line that says so; when
-  it is off for good and no other machine has the project,
-  `FocusedProjectOfflineGate` covers its tabs. A Hub folder that only a machine
-  that is off has stays dimmed with Reconnect, and a tap connects before it opens.
-  PRs and the Files picker keep an off machine's items for a day, not to be
-  acted on. Activity, widgets and automatic failover keep the 20 s window (45 s on
-  cellular/expensive links). DAEX Cloud rows always list and never wake. Older remote roster chats load on demand when
-  searching or filtering instead of downloading all historical chats on open.
-- **Several checkouts on one machine.** A second clone of the open repository
-  is one Hub card with the first, so Work, Lanes, Files and PRs list it too:
-  `workRemoteMachineRepos` returns every checkout of each other machine, and
-  `focusedMachineOtherCheckouts()` the focused machine's (matched by account
-  copy or Git origin, never by folder name). Their lane ids carry the machine
-  (`fleet|<machineKey>|<laneId>`, the focused one's key too).
+  `command_result` arrives (a roster link refreshes that machine's roster; the
+  open checkout's project-host link refreshes the affected tabs) or drops the
+  waiter on socket teardown. A `bots.call` decides from its inner `method`.
+- **One list, equal reconnect expiry (40/180 s), and no silent failover.**
+  Lanes, Work and the Hub list every machine's rows together. Every computer —
+  including the open checkout's computer — uses the **same** `MachineRowState`
+  lifecycle with no special extended window: `SyncLinkHold` keeps the link
+  looking live for 20 s (6 s for cloud), `.holding` keeps rows dimmed and open
+  until **40 s** from the drop, `.redialing` (or `.updating` while installing an
+  update) keeps rows dimmed and blocked until **180 s** from the drop, and past
+  180 s (or once dialing stops) the machine transitions to `.cached` when saved
+  rows exist (readable offline under `"<name> is offline"`) or `.off` (not
+  listed) when none exist. When the open checkout's computer settles to `.off`
+  with no cached rows, no Git/cloud copy, and no other computer holding the
+  project, the offline gate (`WorkspaceProjectOfflineGate`) covers its tabs. There
+  is **no silent same-repo failover**: a selected checkout belongs to one
+  specific computer (another clone of the repository can have different files,
+  local commits and running jobs), so switching to another computer's copy
+  always requires an explicit navigation action. A Hub folder that only an
+  offline machine has stays dimmed with Reconnect, and a tap connects before it
+  opens. PRs and the Files picker keep an off machine's items for a day, not to
+  be acted on. First-dial listing (a computer that has not answered since
+  launch), Activity and widgets use the 20 s window (45 s on cellular/expensive
+  links). DAEX Cloud rows always list and never wake. Older remote roster chats
+  load on demand when searching or filtering instead of downloading all
+  historical chats on open.
+- **Machine- and project-scoped routes across checkouts.** Every command,
+  chat, file read and lane detail targets a specific `(machine, project)`
+  checkout. A second clone of the open repository is one Hub card with the
+  first, so Work, Lanes, Files and PRs list it too: `workRemoteMachineRepos`
+  returns every checkout of each other machine, and
+  `workspaceMachineOtherCheckouts()` returns extra checkouts on the open
+  checkout's computer (matched by account copy or Git origin, never by folder
+  name). Their lane ids carry the machine (`fleet|<machineKey>|<laneId>`).
   `remoteLaneRepo(laneId:)` finds the checkout that holds a lane, and every
   command, file read and chat route uses that checkout's project id and root.
+  Lane details cache on disk in `machine_lane_details` for **every** owner and
+  checkout under `LaneDetailAddress` (`(machine, project, plainId)`), so opening
+  a lane or its Files changes from any computer renders on frame 0 and
+  revalidates with `ifNoneMatch`.
   A lane id that two copies on one machine have (a folder copied with its
   `.ade`), also when one has it archived (`workKnownLaneIds`), is refused,
   unless the caller names the project or the id names it. A named copy is never
   changed for another one. Chat ids repeat in such a folder too: a Lead's
-  delete takes only the threads of its own copy (`workLeadThreads`), and a chat
-  asked for in one copy is there or nowhere (`fleetChatLocation`). A lane or
-  file that a launch reopens under the focused computer's name keeps that id
+  delete takes only the chats of its own copy (`workLeadThreads`), and a chat
+  asked for in one copy is there or nowhere (`fleetChatLocation`). Each menu,
+  sheet and question for a delete, an archive or a Lead change takes a
+  `SyncPlace` (computer and project) when it opens. `commandTarget(…, at:)`
+  compares it at each send: when the id leads somewhere else by then, nothing
+  is sent and the person reads why. The phone's own archive marks
+  (`WorkArchiveMark`) name the place too; a mark of an older version is the id
+  alone and counts for each copy. A lane or
+  file that a launch reopens under the open checkout's computer keeps that id
   until the computer says which copies it has (`ownLaneId`).
   Lists that show both copies (Lanes, Files, the PR links and lane picker) add
   the copy's project id to just those ids, after a U+0001 character:
@@ -795,12 +938,12 @@ tabs or a tab gets new content.
   pin never names the copy, as Work's rows do not: it counts in both. Files and
   the PR picker add the folder to a machine's second copy.
   `remoteLaneRepo(machineKey:)`, the main copy, is only for new work. The
-  Machine filter shows a machine once. A CLI or shell row of the focused
-  machine's second checkout opens that project first.
-- **Safety.** Chat commands go to the chat's machine and fail while it is
-  offline; they never queue or fall back to the focused machine. Profiles never
-  merge across device identities. Bonjour matches a saved machine by device id
-  first.
+  Machine filter shows a machine once. A CLI or shell row on a second checkout
+  of the open checkout's computer opens that project first.
+- **Command routing.** Each command stays with its owning computer and project.
+  Only host-approved, queueable actions can wait offline for that owner.
+  Profiles never merge across device identities. Bonjour matches a saved machine
+  by device id first.
 - **Personal chats** (Hub card → `PersonalChatsScreen`) merge every live
   machine that advertises `personalChats.list`; every action goes to the chat's
   machine.
@@ -808,19 +951,23 @@ tabs or a tab gets new content.
   250 ms while agents run. Hub rebuilds driven by the roster revision or the
   fleet's machines run at most once per 250 ms (`HubRosterRebuildThrottle`:
   the first runs at once, later ones fold into one trailing rebuild);
-  project, launch, connection and focus changes rebuild at once. A rebuild reuses each machine project's merge slice, each card's
-  merged roster and each card (`buildHubProjectPresentation`, minute-keyed
-  like its labels) while their inputs are unchanged and no snooze end or
-  scheduled wake in them has passed (`HubClockBoundValue`). The Work list's
-  other-machine repos are memoized
-  per machine. `ADETests/HeavyLoadBenchTests` times these paths (opt-in,
+  project, launch, connection and checkout-selection changes rebuild at once. A
+  rebuild reuses each machine project's merge slice, each card's merged roster
+  and each card (`buildHubProjectPresentation`, minute-keyed like its labels)
+  while their inputs are unchanged and no snooze end or scheduled wake in them
+  has passed (`HubClockBoundValue`). `RosterProjectIndexCache` keeps a
+  CoW-buffer-keyed per-project timestamp index for O(1) unchanged-project
+  lookups and binary-search order checks during streaming deltas. The Work
+  list's other-machine repos are memoized per machine.
+  `ADETests/HeavyLoadBenchTests` times these paths (opt-in,
   `TEST_RUNNER_ADE_PERF_BENCH=1`).
 - **Roster over the local cache.** Local rows win by id, except turn liveness:
   `RemoteRosterChatStatus.applyingTurnState(to:)` lays the roster's
   running/waiting/idle over the local row.
 - **Terminals on another machine** open over that machine's roster connection
-  when it advertises `rosterTerminal`; otherwise the tap focuses the machine
-  first. The CLI message bar sends `chat.typeIntoCli` to the session's computer.
+  when it advertises `rosterTerminal`; otherwise the tap switches the
+  project-host connection to that machine first. The CLI message bar sends
+  `chat.typeIntoCli` to the session's computer.
 
 ### New chats and starts
 
@@ -833,8 +980,8 @@ chat or terminal in place.
   the account server (`AccountCloudLaunches`). A cloud lane that has a computer
   is a machine like any other (`SyncService+CloudLaneRoute.swift`), woken as
   the start's first step when it sleeps.
-- **The machine owns it**: a plain chat in a new lane on the focused machine,
-  with no picked issues, uses `chat.startLaunch` when
+- **The machine owns it**: a plain chat in a new lane on the open checkout's
+  computer, with no picked issues, uses `chat.startLaunch` when
   `SyncService.canStartChatLaunch` holds.
 - **The phone runs it** (`WorkPhoneLaunchRun`): every other start on a live
   machine (an existing lane, a CLI, picked issues, another machine, a cloud
@@ -881,6 +1028,10 @@ launches (connect, foreground, every 3 s on the Hub). See
 
 - Swipe down folds it and lowers the keyboard; no fold path scrolls the
   transcript (`workComposerFoldTransition`, `workComposerFoldGesture`).
+- Swiping within `@` results keeps the draft and keyboard open. The composer
+  loads the chat computer's model catalog on focus. Tapping within an unfinished
+  mention searches the whole word. A query such as `@neon high` filters the
+  models by the requested reasoning level and sets it on selection.
 - Send lowers the keyboard. Composer text views never change first responder
   inside `updateUIView`.
 - **Access picker** (`WorkRuntimeModes.swift`, one owner for Work's new chat,
@@ -895,6 +1046,8 @@ launches (connect, foreground, every 3 s on the Hub). See
   (`workChatFileAttachmentMaxBytes` mirrors `MAX_CHAT_ATTACHMENT_BYTES`; change
   both). Personal chats are images-only. **Take Photo** (only where there is a
   camera) attaches a camera photo with the same downscale and JPEG steps.
+  When starting a chat on another computer, both the attachment picker and
+  Send check that computer's capabilities and connection.
 - **Dictation** (`Services/Dictation/`) transcribes on the phone with
   `SpeechTranscriber` in the phone's first supported preferred language, or the
   one picked in Settings › Voice › Dictation (`DictationLanguage`, saved on the
@@ -907,7 +1060,9 @@ launches (connect, foreground, every 3 s on the Hub). See
   An interrupted recording keeps the words already recognized. If the microphone
   stops during startup, the app cancels that start and asks you to try again.
 - **Drafts and scheduled sends** (`WorkDraftScheduleSheet`) need the
-  `chat.*Draft` actions; attaching a draft claims it first.
+  `chat.*Draft` actions; opening a draft reads its images, then claims its
+  exact version. An unreadable image leaves the draft in the list with a
+  **Copy text** option when it has text.
 - **Chips** (`WorkComposerTypedTriggers.swift`, `WorkThreadEntityRules.swift`)
   port the desktop chip and thread-entity rules.
   `apps/desktop/src/shared/__fixtures__/chipCases.json` is shared by
@@ -943,6 +1098,65 @@ drift).
   (`Database.updateSessionSnoozeOverlay`), never a phase.
 - **Add each new `terminal_sessions` column to both** `DatabaseBootstrap.sql`
   and the `ensureColumn` migrations.
+- **A Lead never settles or snoozes.** The phone offers neither action for it
+  and ignores a settle or snooze that an older host sent (`snoozeState`,
+  `workIsActiveEffectiveLead`): only the archive takes a Lead off its shelf. At
+  rest its line follows `shared/leadRestLine.ts` (`workLeadLineAtRest`). A
+  settle or snooze that waits in the queue goes out only after the computer's
+  first list on that connection, and is dropped when the chat is a Lead by then.
+  It waits only for a computer that has a list to send (`features.roster`), and
+  for a minute at most.
+- **A Lead keeps its crew** at any depth, in any lane and on any computer
+  (`WorkSessionParents.crewLeadId`, the copy of `crewLeadIdOf`). A peer leaves
+  when the host says `reportingTakenOver: true`. A host that does not send the
+  field leaves its peers as rows of their own. Roster pages include the parent
+  chain. While the phone loads local rows, the roster can fill missing parent
+  links. A saved CLI copy can still connect a worker to its Lead. If a lane
+  filter hides the Lead, a visible helper still groups its own workers.
+  Search lists matching chats individually, even when the Lead also matches.
+- **Lead conversations** keep replies, milestones, proof, questions, approvals
+  and problems visible. Routine checks, crew reports and the starts of scheduled
+  tasks stay out of the conversation. A short last reply appears when the turn
+  ends or the host goes idle. **Show every step** restores the full timeline.
+- **One parent rule** (`WorkSessionParents`) for the Work list and Chat Info: a
+  parent is one chat of one project on one computer. When the listed chat with
+  that id is another copy's, or two projects on the named computer have the id,
+  the child keeps a row of its own. A Lead's delete plan follows the same rule
+  (`workLeadThreads`, `remoteParentIs`): a chat whose parent names a computer that the phone
+  does not know is never in it. A foreign parent reference also stays unplaced
+  when the same chat id appears on another computer.
+- **Chat Info → Shells** lists the chat’s attached commands, newest first, including
+  commands from Leads. Tap a command to open its terminal. Pinned shells and shells
+  awaiting input also keep their own Work row. Standalone terminals remain in Work.
+  While the owner is missing from a roster page, live shells remain reachable and
+  finished commands stay out of the list.
+- **Takeover prompt:** the composer prompt is hidden when
+  `orchestrationParentReachable == false` (a deleted or missing parent), and
+  shown as before when an older host omits the field.
+- **Delete Lead is a sheet** (`WorkLeadDeleteSheet.swift`, state and commands in
+  `WorkLeadDeleteModel.swift`), the phone's `DeleteLeadDialog`: the groups
+  "Lead’s lane" and "Its agents’ lanes", one row for each lane with its icon,
+  its computer and every chat that goes, by name, and the lane choices of Manage
+  lane (`LaneDeleteChecklist`). The crew is every subagent at each depth; a
+  chat that the person took over, and what it started, is "Not from this Lead".
+  When the sheet opens it reads each copy of the repository on a computer that is
+  on, once, so settled and archived chats show too. The red button reads the
+  lanes that go once more: when a chat that would go was not on screen, or a
+  computer does not answer, nothing goes and the sheet says why. An earlier lane
+  can take minutes, so each lane's owner is asked again directly before that lane
+  goes (`leadOwnerAnswer`): a new chat, no answer or another computer keeps that
+  lane and the Lead. For a cloud lane the account answers first. One that sleeps
+  goes only as the same computer in the same rest, with no wake. Force goes only
+  to a lane whose check showed work that would be lost. A lane on a computer
+  that is off never goes, and one that comes back is not ticked. A press fixes
+  the ticks before anything is read again, so this try and a later one add
+  nothing. The one tick of a group changes only its lanes that can still go,
+  never a chat on the main checkout; its remote branch choice changes only the
+  ticked lanes whose computer found that branch. A computer that sleeps is not
+  woken for the list: the sheet shows the known chats. When the account says that
+  a selected lane's computer sleeps, the lane says that its delete also takes any
+  chats missing from the list. A computer that only gave no answer gets "Couldn’t
+  check for other chats".
 - `hubChatBoardState` is the Swift copy of the brain's `rosterBoardColumn`.
 
 ### Work session list rows
@@ -1023,10 +1237,21 @@ input only after Take control. See
 
 `WorkProofSheet.swift` groups proof like the desktop drawer
 (`WorkProofDrawerModel.swift` mirrors `shared/proofDrawerModel.ts`). Inline
-`![caption](ade-proof://<id>)` lines become citations; another machine's chat
-reads its proof from that host. `WorkProofViewer` pages items; videos read in
-2 MiB slices (`readArtifactRange`), auto-downloading up to 8 MiB. A downloaded
-video is kept in `WorkProofMediaCache` (Caches, keyed by artifact id and `uri`,
+`![caption](ade-proof://<id>)` lines become citations. Each chat shares one
+metadata request across citations, Chat Info and the Proof button. The cache
+key includes the computer, project or bot, and session. Reads go to that
+computer even when a local project has no artifact records. Concurrent retries
+share a single follow-up request. An unresolved citation keeps its caption and
+a manual retry. Chat Info and the Proof button remain available while
+citations are loading. Both the project host and a computer with no project
+open can route proof requests by registered project ID.
+
+Cards that show the same media share one download. Scrolling one card away
+leaves the other card's request running. A chat allows one network download
+at a time in reduced-load mode and two otherwise. Cache hits skip that queue.
+`WorkProofViewer` pages items. Videos read in 2 MiB slices (`readArtifactRange`),
+auto-downloading up to 8 MiB. A downloaded video is kept in
+`WorkProofMediaCache` (Caches, keyed by owner, artifact ID and revision,
 400 MB least recently used), so reopening a chat, Share and **Save to Photos**
 (add-only Photos access) do not download it again.
 
@@ -1050,8 +1275,9 @@ device. Sections receive plain snapshots from
 - **AI accounts** are per machine (`ProviderAccountsMachinePicker`, each machine
   with its own stores and quota snapshot). `providerAccounts.list`, `getSettings`
   and `refresh` are viewer-allowed; changes and sign-in are controller-only.
-  Sign-in runs the host's login; the phone relays a pasted code or shows a
-  device code.
+  Claude and Codex sign in through the private terminal sheet
+  (`ClaudeTerminalSignInSheet` over `pty.authTerminal`) with an optional API-key
+  save path; other providers use the host's login relay / device-code flow.
 - **Signed-out agent in a chat** (`WorkProviderSignInCard`) signs in on the
   chat's machine and resends the last message. Before a send,
   `workProviderSignedOutBeforeSend` applies the desktop's test.
@@ -1111,11 +1337,15 @@ Collapse markers persist per phone (`ade.lanes.collapsedStateGroups`).
 List rows have render signatures. Detail is full-screen with collapsible
 sections and a full Git pane (`LaneDetailGitActionsPane`: commit, pull, push,
 stash, history, rebase/merge continue and abort). `LaneManageSheet` mirrors the
-desktop dialog. Archived also lists each live machine's recently deleted lanes
+desktop dialog. The lane menus of Lanes and Work share their questions and
+commands (`Views/Work/WorkMenuQuestions.swift`: emoji, branch name, copy, web). Archived also lists each live machine's recently deleted lanes
 (`LaneRecentlyDeleted.swift`). The lane snapshot must keep sending
 `adoptableAttached` (shipped builds decode it as a required `Bool`; see
-[Lanes › Gotchas](../lanes/README.md#gotchas-and-fragile-areas)). Lane detail
-uses `signature` / `ifNoneMatch`.
+[Lanes › Gotchas](../lanes/README.md#gotchas-and-fragile-areas)). Lane details
+for every owner and checkout cache on disk in `machine_lane_details` (keyed by
+`LaneDetailAddress` `(machine, project, plainId)`, bounded to 128 entries) for
+frame-0 reads in Lanes and Files, and revalidate conditionally with
+`signature` / `ifNoneMatch`.
 
 ### The CTO tab
 
@@ -1129,10 +1359,13 @@ opens the account copy.
 ## Data projections
 
 - **Project switch.** Projections read `Database.currentProjectId()`. A switch
-  activates the project and the phone reconnects on the same port. Cursors are
-  per host DB site. Before the old connection goes, chat and terminal
-  subscriptions reset so the phone never resubscribes to the old project's ids.
-  `hello_ok` is the barrier; later work runs in `schedulePostHelloWork`.
+  activates the project and the phone stays on the same port (or reconnects on
+  older hosts). On negotiated `mobileCacheV1` links, switching cancels pending
+  cache revalidation tasks and binds no remote DB cursor; on legacy CRDT links,
+  cursors remain per host DB site. Before the old connection goes, chat and
+  terminal subscriptions reset so the phone never resubscribes to the old
+  project's ids. `hello_ok` (or `project_host_changed`) is the barrier; later
+  work runs in `schedulePostHelloWork`.
 - **Revisions.** Screens reload on their own projection revision
   (`lanesProjectionRevision`, `workProjectionRevision`, `prsProjectionRevision`,
   `prsRemoteRevision`, …). `LanesTabShell` and `PRsTabShell` narrow
@@ -1205,14 +1438,21 @@ dropped in `WorkTimelineHelpers.swift`).
   it, `List` builds every element on every update to count its rows (1,000 chats
   to show 13). `ListCell` (`Views/Components/ListCell.swift`) is always one row.
   `LazyVStack` does not need it.
+- **One `adeContextMenu` for each `List` row.** A row with several targets (the
+  Leads shelf, the open-lane chips) opens the first menu in it, whichever target
+  the person pressed: give each target an `ADEMenu(content:label:primaryAction:)`.
 - **Every menu is an `ADEMenu`.** A screen also re-renders for its other stores
   (the machine fleet, the cloud stores), and each re-render rebuilt an open
   menu: it flickered and a scrolled one snapped to its top. `ADEMenu`,
   `.adeContextMenu` and `.adeMenuHold()` (`Views/Components/ADEMenu.swift`)
   skip updates while a native menu is open and take the newest values once it
   closes. The iOS CI job fails on a plain `Menu` or `.contextMenu`.
-- **The local DB is the read source.** Fix stale reads on the runtime push side.
-  Personal chats are the exception.
+- **Local caches are the frame-0 read source.** Screens read local caches
+  (SQLite projections, `machine_lane_details`, `Caches/ade-conditional-reads/`,
+  `RosterCacheStore`, `ChatLogStore`) first. On `mobileCacheV1` hosts, live
+  changes arrive as compact `invalidation_batch` hints that trigger scoped
+  conditional reads; on legacy hosts they still arrive as CRDT changesets.
+  Personal chats are read directly from their owning machine.
 - **Regenerate `DatabaseBootstrap.sql`** when `kvDb.ts` changes, and add each new
   replicated column to `Database.swift`.
 - **Model catalog size.** `chat.modelCatalog` sends only connected OpenCode
@@ -1270,6 +1510,8 @@ dropped in `WorkTimelineHelpers.swift`).
   `apps/desktop/src/shared/cliLaunch.ts`). `workResolveCliProvider` mirrors
   `resolveCliProviderForModel`; a new provider needs both.
 - An ended agent CLI continues through `work.sendToSession`.
+- A live snapshot or ordered output from a replacement terminal restores the
+  composer. `TerminalStreamClient` ignores late exits from retired processes.
 
 ### Activity and DAEX Cloud
 

@@ -1,3 +1,5 @@
+import { isTrackedAgentCliToolType } from "../../../../shared/types/sessions";
+import type { ChatTurnStatusSnapshot } from "../../../../shared/chatTurnStatus";
 import { launchModelRequiredMessage } from "../../../../shared/launchModelRule";
 import { randomUUID } from "node:crypto";
 import os from "node:os";
@@ -115,7 +117,8 @@ import {
   type BotsCallRequest,
   type BotSummary,
 } from "../../../../shared/types/bots";
-import { defaultBotLookFor, firstFreeBotSkin, newBotId, normalizeBotName } from "../../../../shared/botRegistry";
+import { DEFAULT_API_CREDENTIAL_ID } from "../../../../shared/types/apiCredentials";
+import { keepBotApiKey, defaultBotLookFor, firstFreeBotSkin, newBotId, normalizeBotName } from "../../../../shared/botRegistry";
 import { BRAND } from "../../../../shared/brand";
 import { accountRepoScopeKey } from "../../../../shared/accountSettingsScope";
 import { settleAbortMessage } from "../../sessions/settleTerminalSession";
@@ -276,6 +279,7 @@ export interface CtoOperatorToolDeps {
   followChats?: CtoFollowChatsDeps | null;
   listChats: (laneId?: string, options?: { includeIdentity?: boolean; includeAutomation?: boolean; includeArchived?: boolean }) => Promise<AgentChatSessionSummary[]>;
   getChatStatus: (sessionId: string) => Promise<AgentChatSessionSummary | null>;
+  getTurnStatus?: (sessionId: string) => Promise<ChatTurnStatusSnapshot | null>;
   eventWaitService?: EventWaitApi;
   /** Durable wait: wake this thread when other chats reach a state. */
   armChatWait?: (args: ArmChatWaitArgs) => Promise<ChatWaiter>;
@@ -359,7 +363,7 @@ export interface CtoOperatorToolDeps {
   automationPlannerService?: {
     parseNaturalLanguage: (req: any) => Promise<any>;
     validateDraft: (req: any) => any;
-    saveDraft: (req: any) => any;
+    saveDraft: (req: any, creatorBotId?: BotId) => any;
     simulate: (req: any) => any;
   } | null;
   /** Automation rule lifecycle beyond the read/trigger pair `automationService` already carries. */
@@ -1200,15 +1204,17 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
   /**
    * True when `sessionId` is a local background helper chat spawned by this
    * scout inside the bots scope (`hasRuntimeProject === false`). Reads
-   * `orchestrationParentSessionId` from `getChatStatus` (managed/persisted chat
-   * summary — native session rows do not store spawn lineage), keeping scouts
+   * the parent from the chat summary or a tracked CLI's session row, keeping scouts
    * in the shared bots scope isolated from one another's chats.
    */
   const isOwnLocalBotHelper = async (sessionId: string): Promise<boolean> => {
     const currentId = deps.currentSessionId?.trim();
     if (deps.hasRuntimeProject !== false || !currentId) return false;
     const summary = await deps.getChatStatus(sessionId);
-    return summary?.orchestrationParentSessionId?.trim() === currentId;
+    if (summary) return summary.orchestrationParentSessionId?.trim() === currentId;
+    const row = deps.sessionService?.get?.(sessionId);
+    if (!row?.tracked || !isTrackedAgentCliToolType(row.toolType)) return false;
+    return (row.orchestrationParentSessionId ?? row.resumeMetadata?.orchestrationParentSessionId)?.trim() === currentId;
   };
 
   /**
@@ -1773,6 +1779,7 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
                   ...(droidPermissionMode !== undefined ? { droidPermissionMode } : {}),
                   ...(title?.trim() ? { title: title.trim() } : {}),
                   surface: "work",
+                  inheritedUnattended: true,
                   sessionProfile: "workflow",
                 },
                 message: { text: prompt },
@@ -1988,6 +1995,10 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
             domain: "chat",
             action: "getSessionSummary",
             args: { sessionId },
+          })) ?? asRemoteChat(await runRemote(target, {
+            domain: "chat",
+            action: "getTurnStatus",
+            args: { sessionId },
           }));
           if (!session) return { success: false, error: `Chat not found on ${target.name}: ${sessionId}` };
           return { success: true, ...onMachine(target), session };
@@ -1995,7 +2006,7 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
       } catch (error) {
         return { success: false, error: getErrorMessage(error) };
       }
-      const session = await deps.getChatStatus(sessionId);
+      const session = await deps.getChatStatus(sessionId) ?? await deps.getTurnStatus?.(sessionId);
       if (!session) return { success: false, error: `Chat not found: ${sessionId}` };
       return { success: true, session, lifecycle: readSessionLifecycle(deps, sessionId) };
     },
@@ -4055,7 +4066,7 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
         const writes: BotRegistryWrite[] = [];
         const applied: Array<Record<string, unknown>> = [];
         const refused: Array<{ botId: string; error: string; validModelIds?: string[] }> = [];
-        const brainMoves: Array<{ botId: BotId; modelId: string; reasoningEffort: string | null }> = [];
+        const brainMoves: Array<{ useApiKey: boolean; botId: BotId; modelId: string; reasoningEffort: string | null }> = [];
         for (const change of changes) {
           const bot = live.find((entry) => entry.id === change.botId) ?? null;
           if (!isBotId(change.botId) || !bot) {
@@ -4097,8 +4108,9 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
               refused.push({ botId: bot.id, error: `${wanted} takes effort ${levels.join(", ")}, not ${effort}.` });
               continue;
             }
-            own.push({ part: "brain", botId: bot.id, value: { modelId: wanted, reasoningEffort: effort } });
-            brainMoves.push({ botId: bot.id, modelId: wanted, reasoningEffort: effort });
+            const useApiKey = keepBotApiKey(bot.brain, wanted);
+            own.push({ part: "brain", botId: bot.id, value: { modelId: wanted, reasoningEffort: effort, ...(useApiKey ? { useApiKey: true } : {}) } });
+            brainMoves.push({ botId: bot.id, modelId: wanted, reasoningEffort: effort, useApiKey });
             done.modelId = wanted;
             done.reasoningEffort = effort;
           }
@@ -4130,7 +4142,12 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
         for (const move of brainMoves) {
           if (!scouts.call) break;
           try {
-            await scouts.call({ botId: move.botId, method: "updateIdentity", args: { patch: { modelPreferences: { modelId: move.modelId, reasoningEffort: move.reasoningEffort } } } });
+            const modelPreferences = { modelId: move.modelId, reasoningEffort: move.reasoningEffort, ...(move.useApiKey ? { credentialId: DEFAULT_API_CREDENTIAL_ID } : {}) };
+            await scouts.call({ botId: move.botId, method: "updateIdentity", args: { patch: { modelPreferences } } });
+            if (move.useApiKey) {
+              await scouts.call({ botId: move.botId, method: "ensureSession", args: {} });
+              continue;
+            }
             await scouts.call({ botId: move.botId, method: "chat.updateSession", args: { modelId: move.modelId, reasoningEffort: move.reasoningEffort } }).catch(() => undefined);
           } catch {
             notApplied.push(move.botId);
@@ -5218,7 +5235,7 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
         draft: cleanDraft,
         savedBy: "agent",
         ...(confirmations?.length ? { confirmations } : {}),
-      }));
+      }, deps.bots?.selfBotId() ?? undefined));
     },
   }));
 
@@ -5254,7 +5271,7 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
 
   defineLazyTool(tools, "handoffChatToModel", () => core({
     description:
-      "Hand a chat to a different model or lane. `brief` writes a summary and starts a fresh thread; "
+      "Hand a chat to a different model or lane. `brief` writes a summary and starts a fresh chat; "
       + "`fork` carries the full transcript (the provider's native fork on the same provider and lane, "
       + "transcript replay when switching provider or lane). Both accept targetLaneId (any active lane in the project) "
       + "and throughTurnId (cut off later turns). "

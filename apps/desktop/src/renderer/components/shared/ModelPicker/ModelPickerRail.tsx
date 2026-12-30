@@ -1,5 +1,5 @@
 import { memo, useCallback, useRef } from "react";
-import { Star, Clock } from "@phosphor-icons/react";
+import { Star, Clock, Key } from "@phosphor-icons/react";
 import type { ProviderFamily } from "../../../../shared/modelRegistry";
 import { ProviderLogo } from "../ProviderLogos";
 import { providerLabel } from "./modelFacts";
@@ -16,11 +16,17 @@ export type RailEntry =
   | { kind: "recents" }
   // Every model you can use with no plan, account or key (`shared/freeModels.ts`).
   | { kind: "free" }
+  | { kind: "apiKeys" }
   | { kind: "provider"; family: ProviderFamily; label: string };
 
 export type AuthStatus = "ok" | "unauthed" | "limited";
 
-export type RailSelection = "harnesses" | "favorites" | "recents" | "free" | `provider:${ProviderFamily}`;
+export type RailSelection = Exclude<RailEntry["kind"], "provider"> | `provider:${ProviderFamily}`;
+
+/** Programmatic rail target when another surface opens the Model Picker directly. */
+export type ModelPickerOpenTarget =
+  | { kind: "provider"; rail: ProviderFamily }
+  | { kind: "smart" };
 
 export type ModelPickerRailProps = {
   entries: readonly RailEntry[];
@@ -46,6 +52,7 @@ const RAIL_FIXED_LABELS: Record<Exclude<RailSelection, ProviderRailSelection>, s
   favorites: "Favorites",
   recents: "Recents",
   free: "Free models",
+  apiKeys: "API keys",
 };
 
 /** A rail page's name: the provider's or the fixed page's. */
@@ -57,14 +64,11 @@ export function railSelectionLabel(selection: RailSelection): string {
 
 /** The provider whose catalog a rail page shows: the Free page shows OpenCode's. */
 export function railSelectionCatalogFamily(selection: RailSelection): ProviderFamily | null {
-  return selection === "free" ? "opencode" : railSelectionFamily(selection);
+  return selection === "free" || selection === "apiKeys" ? "opencode" : railSelectionFamily(selection);
 }
 
 function entryKey(entry: RailEntry): RailSelection {
-  if (entry.kind === "harnesses") return "harnesses";
-  if (entry.kind === "favorites") return "favorites";
-  if (entry.kind === "recents") return "recents";
-  if (entry.kind === "free") return "free";
+  if (entry.kind !== "provider") return entry.kind;
   return `provider:${entry.family}`;
 }
 
@@ -102,7 +106,7 @@ export const ModelPickerRail = memo(function ModelPickerRail({
           index > 0 &&
           (entry.kind === "provider") &&
           entries[index - 1] &&
-          entries[index - 1]!.kind !== "provider";
+          entries[index - 1]!.kind !== "provider" && entries[index - 1]!.kind !== "apiKeys";
         return (
           <RailButton
             key={key}
@@ -196,6 +200,8 @@ const RailButton = memo(function RailButton({
       <Clock size={16} weight={isSelected ? "fill" : "regular"} className="text-fg/80" />
     ) : entry.kind === "free" ? (
       <FreeSeal filled={isSelected} />
+    ) : entry.kind === "apiKeys" ? (
+      <Key size={20} weight={isSelected ? "fill" : "bold"} className="text-amber-400" />
     ) : (
       <ProviderLogo family={entry.family} size={18} />
     );

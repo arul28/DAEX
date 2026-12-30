@@ -13,13 +13,14 @@ import { BRAND } from "../../../shared/brand";
 import {
   isValidMcpRegistryName,
   mcpOAuthTokenRenewable,
+  mcpOAuthTokenState,
   mcpOAuthVaultKey,
   mcpOwnAuthHeaderHeld,
   mcpRegistryState,
   mcpRegistryToCallerServers,
   parseMcpOAuthToken,
-  type McpLaunchScope,
   type McpRegistryWithheld,
+  type McpRegistryServer,
   sameMcpServerTarget,
   type McpServerTarget,
 } from "../../../shared/mcpRegistry";
@@ -27,7 +28,8 @@ import { isRecord } from "../../../shared/guards";
 import { mcpServerDefinitionFromConfig, type McpServerDefinition } from "../../../shared/mcpServerImport";
 import type { BotId } from "../../../shared/types/bots";
 import type { AgentChatProvider } from "../../../shared/types/chat";
-import { readCachedMcpRegistry, readScoutProjectScope } from "../mcp/mcpRegistryCache";
+import { readScopedMcpRegistry } from "../mcp/mcpRegistryScope";
+import type { McpLaunchBinding } from "../mcp/mcpLaunchRecord";
 import { hasActiveComposioApps } from "../composio/composioAppsCache";
 import { isPathInside, pathsEqual } from "../shared/pathCompare";
 import { shouldUseWindowsCmdWrapper } from "../shared/processExecution";
@@ -43,6 +45,7 @@ export const NON_SECRET_MCP_BRIDGE_ENV_KEYS: ReadonlySet<string> = new Set([
   "DAEX_MCP_BRIDGE_PROJECT_ROOT",
   "ADE_MCP_BRIDGE_PROJECT_ROOT",
   "DAEX_MCP_BRIDGE_PERSONAL_CHAT",
+  "DAEX_MCP_BRIDGE_SCOUT_BOT_ID",
   "ADE_MCP_BRIDGE_PERSONAL_CHAT",
   "ELECTRON_RUN_AS_NODE",
 ]);
@@ -109,6 +112,7 @@ export function buildRegistryBridgeContextEnv(args?: {
   adeHome?: string | null;
   projectRoot?: string | null;
   isPersonalChat?: boolean;
+  scoutBotId?: BotId | null;
 }): Record<string, string> {
   const env: Record<string, string> = {};
   const adeHome = args?.adeHome?.trim() || process.env.ADE_HOME?.trim() || process.env.DAEX_HOME?.trim() || "";
@@ -118,6 +122,7 @@ export function buildRegistryBridgeContextEnv(args?: {
   const projectRoot = args?.projectRoot?.trim() || "";
   if (projectRoot) env.DAEX_MCP_BRIDGE_PROJECT_ROOT = projectRoot;
   if (args?.isPersonalChat) env.DAEX_MCP_BRIDGE_PERSONAL_CHAT = "1";
+  else if (args?.scoutBotId) env.DAEX_MCP_BRIDGE_SCOUT_BOT_ID = args.scoutBotId;
   return env;
 }
 
@@ -126,6 +131,7 @@ export type RegistryBridgeLaunchOptions = {
   adeHome?: string | null;
   projectRoot?: string | null;
   isPersonalChat?: boolean;
+  scoutBotId?: BotId | null;
   /** Optional extra non-secret env merged alongside the bridge context env. */
   env?: Record<string, string>;
 };
@@ -152,6 +158,7 @@ export function registryBridgeLaunch(
       adeHome: options?.adeHome,
       projectRoot: options?.projectRoot,
       isPersonalChat: options?.isPersonalChat,
+      scoutBotId: options?.scoutBotId,
     }),
     ...(options?.env ?? {}),
     ...(spawn.extraEnv ?? {}),
@@ -308,6 +315,8 @@ export function daexAppsBridgeServer(
 }
 
 export type McpRegistryLaunch = {
+  /** Kept by the running chat so a reused name never redirects a late auth request. */
+  bindings?: ReadonlyMap<string, McpLaunchBinding>;
   /** The registry servers this provider can be handed here, or null when there are none. */
   servers: CallerMcpServers | null;
   /** `server: FIELD` for each secret value this machine does not hold. */
@@ -325,29 +334,33 @@ export type McpRegistryLaunch = {
    * here): a refusal there is a wrong key, not a sign-in DAEX can do.
    */
   ownKeyed: string[];
+  /**
+   * False when the registry cache could not be read (a transient settings
+   * blip): a chat then must not mistake an omitted server for a removed one
+   * or a previously-blocked native server for a newly-enabled one.
+   */
+  registryReadable: boolean;
 };
 
-const NONE: McpRegistryLaunch = { servers: null, missing: [], unsupported: [], withheld: [], ownKeyed: [] };
+const NONE: McpRegistryLaunch = { servers: null, missing: [], unsupported: [], withheld: [], ownKeyed: [], registryReadable: false };
 
-function readScopedMcpRegistry(args: {
-  adeHome: string;
-  projectRoot: string | null;
-  isPersonalChat?: boolean;
-  scoutBotId?: BotId | null;
-}) {
-  const scoutScope = args.scoutBotId ? readScoutProjectScope(args.adeHome, args.scoutBotId) : null;
-  const context = readCachedMcpRegistry(args.adeHome, scoutScope ? null : args.projectRoot);
-  const { cached } = context;
-  const launchScope: McpLaunchScope = {
-    machineKey: context.machineKey ?? null,
-    isCloud: context.isCloud === true,
-    projectKeys: scoutScope ? scoutScope.projectKeys : (context.projectKeys ?? []),
-    isPersonalChat: scoutScope ? scoutScope.isPersonalChat : args.isPersonalChat === true,
-  };
-  const off = cached
-    ? (scoutScope ? { machine: cached.off.machine, project: scoutScope.projectOff } : cached.off)
-    : null;
-  return { cached, launchScope, off };
+/**
+ * The stable identity of the OAuth sign-in `mcpRegistryToCallerServers` injects
+ * as an `Authorization` header, or undefined when ADE injected none (a command
+ * server, an absent or expired token, or a hand-set Authorization header that
+ * wins over the browser sign-in). A token renewal keeps this identity; a new
+ * sign-in changes it.
+ */
+function oauthInjectedSignInKey(
+  server: McpRegistryServer,
+  readSecret: (vaultKey: string) => string | null,
+  now: number,
+): string | undefined {
+  if (server.transport === "stdio" || !server.url) return undefined;
+  if (server.headerNames.some((name) => name.trim().toLowerCase() === "authorization")) return undefined;
+  const token = parseMcpOAuthToken(readSecret(mcpOAuthVaultKey(server)));
+  if (!token || mcpOAuthTokenState(token, server, now) !== "valid") return undefined;
+  return token.signedInAt ?? token.clientId;
 }
 
 export function resolveMcpRegistryForLaunch(args: {
@@ -367,7 +380,7 @@ export function resolveMcpRegistryForLaunch(args: {
   // A provider with no MCP surface gets nothing, silently: the registry is
   // "every agent that can", not a reason to refuse a chat.
   if (!support) return NONE;
-  const { cached, launchScope, off } = readScopedMcpRegistry(args);
+  const { cached, launchScope, off, accountUserId } = readScopedMcpRegistry(args);
   const includeDaexApps =
     hasActiveComposioApps(args.adeHome, launchScope) && !support.unsupportedTransports.includes("stdio");
   const bridgeScope = {
@@ -375,26 +388,41 @@ export function resolveMcpRegistryForLaunch(args: {
     isPersonalChat: launchScope.isPersonalChat,
     adeHome: args.adeHome,
   };
+  const registryReadable = Boolean(cached && off);
   if (!cached?.servers.length || !off) {
-    if (!includeDaexApps) return NONE;
+    if (!includeDaexApps) return { ...NONE, registryReadable };
     return {
       servers: { [DAEX_APPS_MCP_SERVER_NAME]: daexAppsBridgeServer(args.cliCommand, bridgeScope) },
       missing: [],
       unsupported: [],
       withheld: [],
       ownKeyed: [],
+      registryReadable,
     };
   }
   const { servers: all } = cached;
   const blockedTransports: readonly string[] = support.unsupportedTransports;
-  const unsupported = all.filter((server) => blockedTransports.includes(server.transport)).map((server) => server.name);
-  const deliverable = all.filter((server) => !blockedTransports.includes(server.transport));
-  const resolved = mcpRegistryToCallerServers(deliverable, off, args.readSecret, Date.now(), launchScope);
+  const active = all.filter((server) => mcpRegistryState(server, off, launchScope) === "on");
+  const unsupported = active.filter((server) => blockedTransports.includes(server.transport)).map((server) => server.name);
+  const deliverable = active.filter((server) => !blockedTransports.includes(server.transport));
+  const now = Date.now();
+  const resolved = mcpRegistryToCallerServers(deliverable, off, args.readSecret, now, launchScope);
   const servers: CallerMcpServers | null = includeDaexApps
     ? { ...(resolved.servers ?? {}), [DAEX_APPS_MCP_SERVER_NAME]: daexAppsBridgeServer(args.cliCommand, bridgeScope) }
     : resolved.servers;
   const ownKeyed = deliverable.filter((server) => mcpOwnAuthHeaderHeld(server, args.readSecret)).map((server) => server.name);
-  return { servers, missing: resolved.missing, unsupported, withheld: resolved.withheld, ownKeyed };
+  const bindings = new Map<string, McpLaunchBinding>();
+  for (const server of deliverable) {
+    if (resolved.servers && Object.hasOwn(resolved.servers, server.name)) {
+      const signInKey = oauthInjectedSignInKey(server, args.readSecret, now);
+      bindings.set(server.name, {
+        accountUserId,
+        connectionId: server.connectionId,
+        ...(signInKey !== undefined ? { signInKey } : {}),
+      });
+    }
+  }
+  return { servers, bindings, missing: resolved.missing, unsupported, withheld: resolved.withheld, ownKeyed, registryReadable };
 }
 
 /**
@@ -424,9 +452,9 @@ function bringsOwnValues(entry: unknown, own: McpServerDefinition): boolean {
  * switched-off one's own name and the copy brings no values of its own: with
  * `github-work` off, a `github-personal` with its own token is another account.
  *
- * A server that is on here, or that the caller passed, keeps its name and its
- * target: with `sentry-work` off and `sentry-personal` on at one URL, only a
- * copy named `sentry-work` is blocked. Null when nothing is off here.
+ * Caller-owned names remain independent. A selected account takes precedence
+ * over unkeyed provider copies. A matching server missing its credentials
+ * cannot fall back to the provider's saved sign-in.
  */
 export function resolveNativeMcpBlock(args: {
   adeHome: string;
@@ -434,34 +462,54 @@ export function resolveNativeMcpBlock(args: {
   projectRoot: string | null;
   isPersonalChat?: boolean;
   scoutBotId?: BotId | null;
+  readSecret?: (vaultKey: string) => string | null;
   /** The servers the chat's caller passed (`session.mcpServers`). */
   callerServers?: Readonly<Record<string, unknown>> | null;
 }): NativeMcpBlock | null {
   const { cached, launchScope, off } = readScopedMcpRegistry(args);
   if (!cached || !off) return null;
-  const blocked: Array<McpServerTarget & { name: string }> = [];
-  const kept: Array<McpServerTarget & { name: string }> = Object.entries(args.callerServers ?? {})
+  const blocked: McpRegistryServer[] = [];
+  const kept = new Map<string, McpRegistryServer>();
+  const callers: McpServerTarget[] = Object.entries(args.callerServers ?? {})
     .flatMap(([name, entry]) => mcpServerDefinitionFromConfig(name, entry) ?? []);
   for (const server of cached.servers) {
     const state = mcpRegistryState(server, off, launchScope);
-    // With no project known, "only these projects" reads as off for all of
-    // them. That is right for handing a server over, and no reason to take
-    // away the copy the person set up. A personal chat is not unknown: it has
-    // no project, and `personalChats` says whether the server is on in it.
+    // No known project is no reason to remove a user's independently
+    // configured server. A projectless personal chat has distinct rules.
     const projectUnknown = state === "off-project" && !launchScope.isPersonalChat
       && !launchScope.projectKeys?.length && !off.project.includes(server.name);
-    (state === "on" || projectUnknown ? kept : blocked).push(server);
+    if (state === "on") kept.set(server.name, server);
+    else if (projectUnknown) callers.push(server);
+    else blocked.push(server);
   }
-  if (!blocked.length) return null;
-  const keptNames = new Set([...Object.keys(args.callerServers ?? {}), ...kept.map((server) => server.name)]);
+  if (!blocked.length && (!kept.size || (
+    !args.readSecret && !launchScope.projectAccess && ![...kept.values()].some((server) => server.connectionId)
+  ))) return null;
   const blockedNames = new Set(blocked.map((server) => server.name));
+  // Check readiness only for a matching provider config. Most chats have no
+  // collisions and should not pay for a second read of every credential.
+  const unavailable = new Map<string, boolean>();
+  function missing(server: McpRegistryServer): boolean {
+    if (!args.readSecret || args.isPersonalChat) return false;
+    if (!unavailable.has(server.name)) {
+      const result = mcpRegistryToCallerServers([server], { machine: [], project: [] }, args.readSecret);
+      unavailable.set(server.name, !result.servers?.[server.name]);
+    }
+    return unavailable.get(server.name)!;
+  }
   return (name, entry, configNames) => {
-    if (keptNames.has(name)) return false;
+    if (args.callerServers && Object.hasOwn(args.callerServers, name)) return false;
+    const exact = kept.get(name);
+    if (exact) return missing(exact);
     if (blockedNames.has(name)) return true;
     const own = mcpServerDefinitionFromConfig(name, entry);
-    if (!own || bringsOwnValues(entry, own)) return false;
-    return blocked.some((server) => !configNames.has(server.name) && sameMcpServerTarget(own, server))
-      && !kept.some((server) => sameMcpServerTarget(own, server));
+    if (!own || bringsOwnValues(entry, own) || callers.some((s) => sameMcpServerTarget(own, s))) return false;
+    for (const active of kept.values()) {
+      if (!sameMcpServerTarget(own, active)) continue;
+      if (missing(active) || launchScope.projectAccess || active.connectionId) return true;
+      return false;
+    }
+    return blocked.some((server) => !configNames.has(server.name) && sameMcpServerTarget(own, server));
   };
 }
 
@@ -472,7 +520,7 @@ export function resolveNativeMcpBlock(args: {
 export function mcpRegistryLaunchNotices(registry: McpRegistryLaunch): string[] {
   return [
     ...(registry.missing.length
-      ? [`These MCP servers started without a secret value this computer does not have (add it in Settings > Integrations > MCP servers): ${registry.missing.join(", ")}.`]
+      ? [`Servers with missing MCP values are unavailable on this computer. Add them in Settings > Integrations > MCP servers. ${registry.missing.join(", ")}.`]
       : []),
     ...(registry.unsupported.length
       ? [`This provider cannot connect to these MCP servers, so they were left out: ${registry.unsupported.join(", ")}.`]
@@ -507,7 +555,7 @@ export function findRenewableExpiredMcpServers(args: {
     if (support.unsupportedTransports.includes(server.transport)) continue;
     if (mcpRegistryState(server, off, launchScope) !== "on") continue;
     if (mcpOwnAuthHeaderHeld(server, args.readSecret)) continue;
-    const token = parseMcpOAuthToken(args.readSecret(mcpOAuthVaultKey(server.name)));
+    const token = parseMcpOAuthToken(args.readSecret(mcpOAuthVaultKey(server)));
     if (mcpOAuthTokenRenewable(token, server, now)) {
       out.push({ name: server.name, url: server.url });
     }
@@ -521,7 +569,7 @@ const MCP_RENEWAL_WAIT_MS = 10_000;
 const MCP_RENEWAL_PAUSE_MS = 5 * 60_000;
 /** A renewal that fails sooner held nobody up (the network was away for a moment): the next start waits for it again. */
 const MCP_RENEWAL_SLOW_MS = 2_000;
-/** By server URL. */
+/** Backoff belongs to one connection. Accounts may share an endpoint. */
 const mcpRenewalPausedUntil = new Map<string, number>();
 
 /**
@@ -535,12 +583,13 @@ export async function renewMcpSignInsForLaunch(
 ): Promise<void> {
   await Promise.all(servers.map((server) => {
     const from = Date.now();
-    const paused = from < (mcpRenewalPausedUntil.get(server.url) ?? 0);
+    const key = JSON.stringify([server.name, server.url]);
+    const paused = from < (mcpRenewalPausedUntil.get(key) ?? 0);
     const pause = () => {
-      if (Date.now() - from >= MCP_RENEWAL_SLOW_MS) mcpRenewalPausedUntil.set(server.url, Date.now() + MCP_RENEWAL_PAUSE_MS);
+      if (Date.now() - from >= MCP_RENEWAL_SLOW_MS) mcpRenewalPausedUntil.set(key, Date.now() + MCP_RENEWAL_PAUSE_MS);
     };
     const renewal = renew(server).then((answer) => {
-      if (answer.accessToken) mcpRenewalPausedUntil.delete(server.url);
+      if (answer.accessToken) mcpRenewalPausedUntil.delete(key);
       else pause();
     }, pause);
     if (paused) return undefined;

@@ -9,12 +9,13 @@ import { adPriceReport, syncAccountPrices } from "./adPrice";
 import { smallUsesNoHours, syncAllSmallRates, syncSmallRates } from "./sponsoredSmall";
 import { pricingV3Mode, pricingV3Reaches, gravitySwitches, inferenceSwitch } from "./sponsoredSwitch";
 import { freeModelsHoldOf } from "./freePlanGithub";
-import { PAUSE_AFTER_CALLS, SLOW_AFTER_CALLS, readFreeModelMeter, throttleOf } from "./freeModelsMeter";
+import { NO_CARD_PAUSE_CALLS, NO_CARD_TASTE_CALLS, readFreeModelMeter, throttleOf } from "./freeModelsMeter";
 import { fallbackCeilingLabel, fallbackMode } from "./freeModelsFallback";
 import { fail, json } from "./http";
 import { CLOUD_OWNER_BONUS_REASON, CLOUD_SPONSORED_FORMATS, type CloudSponsoredFormat } from "./contract";
 import { accountWithUnsettledPhones } from "./credits";
 import { clerkUserIdsFor, handleOwnerPhoneBeta } from "./phoneBeta";
+import { periodBuildPhones } from "./phoneBuildMeter";
 import { enforcePhoneAllowance, periodPhones, phoneAccess, phoneCreditsFor, phoneUsageOf } from "./phones";
 import { CLOUD_PLANS, CREDIT_SCALE, isPaidPlanId, type CloudPaidPlanId } from "./plans";
 import {
@@ -216,7 +217,7 @@ async function describeAccount(env: CloudEnv, account: AccountRow, email: string
     env.DB.prepare("select at, action, detail from cloud_owner_log where user_id = ? order by at desc, id desc limit ?")
       .bind(account.user_id, LOG_ROWS).all<{ at: number; action: string; detail: string }>(),
     env.DB.prepare("select provider from cloud_phone_beta where user_id = ?").bind(account.user_id).first<{ provider: string | null }>(),
-    periodPhones(env, account.user_id, account.period_start),
+    Promise.all([periodPhones(env, account.user_id, account.period_start), periodBuildPhones(env, account.user_id, account.period_start, now)]).then((rows) => rows.flat()),
     phoneAccess(env, account.user_id),
     env.DB.prepare("select format, source from cloud_sponsored_formats where user_id = ?").bind(account.user_id).first<{ format: string; source: string }>(),
     readFreeModelMeter(env, account.user_id),
@@ -379,6 +380,7 @@ async function resetAdsChoice(env: CloudEnv, userId: string, freeModels: boolean
       ? [
           env.DB.prepare("delete from cloud_free_model_consent where user_id = ?").bind(userId),
           env.DB.prepare("delete from cloud_ad_proofs where user_id = ?").bind(userId),
+          env.DB.prepare("delete from cloud_cli_activity where user_id = ?").bind(userId),
         ]
       : []),
     ownerLogStatement(env, now, "ads_reset", userId, { freeModels }),
@@ -519,7 +521,7 @@ export async function handleOwnerAccount(env: CloudEnv, body: Record<string, unk
   }
   if (adFormat === null) statements.push(env.DB.prepare("delete from cloud_sponsored_formats where user_id = ? and source = 'owner'").bind(who.userId));
   if (meterChoice) {
-    const calls = meterChoice === "paused" ? PAUSE_AFTER_CALLS : meterChoice === "slowed" ? SLOW_AFTER_CALLS : 0;
+    const calls = meterChoice === "paused" ? NO_CARD_PAUSE_CALLS : meterChoice === "slowed" ? NO_CARD_TASTE_CALLS : 0;
     statements.push(env.DB.prepare(`insert into cloud_free_model_meters (user_id, calls, input_tokens, since_at, updated_at) values (?, ?, 0, ?, ?)
       on conflict (user_id) do update set calls = excluded.calls, input_tokens = 0, own_key_micros = 0, no_fill_streak = 0, card_at = null, since_at = excluded.since_at, slowed_at = null, paused_at = null, updated_at = excluded.updated_at`)
       .bind(who.userId, calls, now, now));

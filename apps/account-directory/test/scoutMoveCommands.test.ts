@@ -67,7 +67,22 @@ describe.runIf(process.platform === "linux")("a Scout's data on a move", () => {
 
   const bots = ".ade/bots";
   const lanes = ".ade/linux-desktop/lanes";
+  const folder = ".ade/remote-work/folders/" + "b".repeat(24);
+  const target = ".ade/remote-work/targets/" + "c".repeat(64);
   const GOES = {
+    [`${folder}/files/generated.ts`]: "still awaiting sync",
+    [`${folder}/folder.json`]: "{}",
+    [`${target}/workspace.json`]: "{}",
+    [`${target}/state/workspace-apply/journal.ndjson`]: "pending",
+    ".claude/projects/-repo-credentials/session.jsonl": "resume",
+    ".ade/provider-homes/claude/work/projects/-repo/session.jsonl": "resume",
+    ".gemini/antigravity-cli/settings.json": "{}",
+    ".codex/config.toml": "config",
+    ".codex/sessions/2026/auth-flow/rollout-1.jsonl": "resume",
+    ".daex/provider-homes/codex/work/session_index.jsonl": "index",
+    ".ade/provider-homes/codex/work/workspaces.json": "workspaces",
+    ".codex/archived_sessions/rollout-2.jsonl": "resume",
+    ".ade/provider-homes/codex/work/sessions/rollout-3.jsonl": "resume",
     "app/src/main.ts": "code",
     [`${bots}/state/.ade/ade.db`]: "being written",
     [`${bots}/state/.ade/ade.db-wal`]: "",
@@ -85,6 +100,24 @@ describe.runIf(process.platform === "linux")("a Scout's data on a move", () => {
     [`${lanes}/${SCOUT}/profiles/chromium/Default/Extensions/x/cache2/x.js`]: "an extension",
   };
   const STAYS = {
+    [`${folder}/incoming/upload.part`]: "incomplete",
+    [`${target}/state/workspace-relay/stage/transfer.part`]: "incomplete",
+    ".ade/remote-work/sources/local/base.json": "another source",
+    ".claude.json": JSON.stringify({ oauthAccount: { emailAddress: "old@example.test" } }),
+    ".claude/.credentials.json": "private",
+    ".claude/.credentials.json.bak": "private",
+    ".claude/oauth.json": "private",
+    ".ade/provider-homes/claude/work/.credentials.json": "private",
+    ".daex/provider-homes/claude/work/.credentials.json": "private",
+    ".gemini/antigravity-cli/antigravity-oauth-token": "private",
+    ".gemini/antigravity-cli/antigravity-oauth-token-unified": "private",
+    ".codex/auth.json": "private",
+    ".codex/auth.json.bak": "private",
+    ".codex/credentials.json": "private",
+    ".ade/provider-homes/codex/work/session-state/run/auth.json": "private",
+    ".ade/provider-homes/codex/work/projects/repo/chat.jsonl": "unrelated",
+    ".ade/provider-homes/codex/work/auth.json": "private",
+    ".daex/provider-homes/codex/work/auth.json": "private",
     [`${bots}/cloud-home-${SCOUT}.json`]: "the old computer's claim",
     [`${bots}/state/.ade/secrets/sync-site-id`]: "old",
     [`${bots}/state/.ade/sock/x`]: "",
@@ -104,7 +137,7 @@ describe.runIf(process.platform === "linux")("a Scout's data on a move", () => {
     write("old", { ...GOES, ...STAYS });
     // What the new computer's own first start left: a journal that would be played into the database that arrives.
     write("new", { [`${bots}/state/.ade/ade.db-wal`]: "stale", [`${bots}/state/.ade/stale`]: "stale", ".ade/secrets/account.json": "the new computer's sign-in" });
-    const measured = (options: { scouts?: boolean }) => {
+    const measured = (options: { scouts?: boolean; runner?: boolean }) => {
       on("old", moveFitStartCommand(JOB, options));
       let bytes = "";
       for (let n = 0; n < 100 && !/\d/.test(bytes); n += 1) bytes = on("old", `sleep 0.1; ${moveFitReadCommand(JOB)}`);
@@ -112,10 +145,13 @@ describe.runIf(process.platform === "linux")("a Scout's data on a move", () => {
       return Number(bytes);
     };
     const withoutScouts = measured({});
-    const scoutsTake = measured({ scouts: true }) - withoutScouts;
+    const runnerBytes = measured({ runner: true }) - withoutScouts;
+    const scoutsTake = measured({ scouts: true, runner: true }) - withoutScouts - runnerBytes;
+    expect(runnerBytes).toBe(taken(path.join(root, "old", folder, "files")) + 4096
+      + taken(path.join(root, "old", target, "state/workspace-apply")) + 4096);
 
     const port = await freePort();
-    expect(on("old", pauseAndServeHomeCommand(port, { scouts: true }))).toMatch(/^started$/m);
+    expect(on("old", pauseAndServeHomeCommand(port, { scouts: true, runner: true }))).toMatch(/^started$/m);
     expect(on("new", receiveHomeOnceCommand(`http://127.0.0.1:${port}/home.tar.gz?token=t`, { scouts: true }))).toMatch(/^started$/m);
     let exit = "";
     for (let n = 0; n < 100 && !exit.trim(); n += 1) exit = on("new", `sleep 0.1; ${MOVE_EXIT_COMMAND} || true`);

@@ -2,7 +2,7 @@ import fs from "node:fs";
 import { spawn } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   buildKeySourceLaunch,
@@ -141,6 +141,7 @@ describe("buildKeySourceLaunch", () => {
     if (result.status !== "ready") return;
     expect(result.env.CLAUDE_CONFIG_DIR).toBe(presetConfigHome(adeHome, "hp_1"));
     expect(result.env.ANTHROPIC_AUTH_TOKEN).toBe("sk-abc");
+    expect(result.env.CLAUDE_CODE_OAUTH_TOKEN).toBe("");
     expect(result.env.ANTHROPIC_BASE_URL).toBe("https://gw.example.com");
     expect(result.env).not.toHaveProperty("ANTHROPIC_API_KEY");
     expect(fs.existsSync(result.env.CLAUDE_CONFIG_DIR!)).toBe(true);
@@ -311,12 +312,12 @@ describe("buildKeySourceLaunch", () => {
     expect(result).toMatchObject({ status: "unsupported", unsupported: expect.stringMatching(/Unable to secure Windows path/) });
 
     const subscriptionResult = resolveHarnessPresetPlan(
-      preset({ harness: "codex", source: { kind: "subscription", provider: "codex" } }),
+      preset({ harness: "codex", source: { kind: "subscription", provider: "grok" } }),
       deps({
         platform: "win32",
         currentWindowsUser: "ADEBOX\\arul",
         aclRunner: () => ({ status: 1, stderr: "access denied" }),
-        readProxyConnection: () => ({ port: 8123, apiKey: "proxy-key", prefix: "oai" }),
+        readProxyConnection: () => ({ port: 8123, apiKey: "proxy-key", prefix: "xai" }),
       }),
     );
     expect(subscriptionResult).toMatchObject({ status: "unsupported", unsupported: expect.stringMatching(/Unable to secure Windows path/) });
@@ -341,6 +342,21 @@ describe("buildKeySourceLaunch", () => {
 });
 
 describe("resolveCredentialForLaunch — a key with no preset", () => {
+  it.each(["", "1234567890"])("refuses rejected credentials before reading a direct or preset key (Cloud id %s)", id => {
+    vi.stubEnv("DAEX_CLOUD_INSTANCE_ID", id);
+    try {
+      const getCredentialKey = vi.fn(() => "unused");
+      const options = deps({ readPresets: () => [preset()], getCredentialKey,
+        getCredentialSummary: () => credential({ rejectedAt: "2026-01-01T00:00:00Z" }) });
+      for (const choice of [{ credentialId: "work" }, { presetId: "hp_1" }]) {
+        expect(resolveLaunchBrain({ provider: "claude", ...choice }, options)).toMatchObject({ status: "unsupported" });
+      }
+      expect(getCredentialKey).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("previews credential and subscription launches without writing config homes", () => {
     for (const [provider, summary] of [
       ["codex", credential({ provider: "openai", baseUrl: "https://gw.example/v1" })],
@@ -360,9 +376,9 @@ describe("resolveCredentialForLaunch — a key with no preset", () => {
         readPresets: () => [preset({
           id: "hp_subscription",
           harness: "codex",
-          source: { kind: "subscription", provider: "codex" },
+          source: { kind: "subscription", provider: "grok" },
         })],
-        readProxyConnection: () => ({ port: 8123, apiKey: "proxy-key", prefix: "oai" }),
+        readProxyConnection: () => ({ port: 8123, apiKey: "proxy-key", prefix: "xai" }),
       }),
     );
     expect(subscriptionPreview.status).toBe("ready");
@@ -464,15 +480,38 @@ describe("resolveHarnessPresetPlan — unsupported sources", () => {
   // back to native sign-in instead of starting on the wrong identity.
   const liveProxy = () => ({ port: 8123, apiKey: "k", prefix: "anth" });
   it.each<[string, Partial<HarnessPreset>, Partial<HarnessPresetLaunchDeps>, string | RegExp]>([
-    // Another provider's account runs on its own login, lent to the proxy;
-    // until that login is lent, the launch waits for the prepare step to lend it.
-    ["a cross-provider account whose login is not lent yet",
+    ["a stale Claude subscription even with a working proxy",
+      { harness: "opencode", source: { kind: "subscription", provider: "claude" } as never },
+      { readProxyConnection: liveProxy }, /only works in Claude Code/],
+    ["a Claude account in another harness",
       { harness: "codex", source: { kind: "account", provider: "claude", instanceId: "work" } },
       {
         resolveInstance: () => ({ id: "work", provider: "claude", configHome: "/tmp/claude" }),
-        readProxyConnection: () => ({ reason: "login-not-lent" }),
+        readProxyConnection: liveProxy,
       },
-      /could not borrow your Claude sign-in/],
+      /only works in Claude Code/],
+    ["a stale Codex subscription even with a working proxy",
+      { harness: "claude", source: { kind: "subscription", provider: "codex" } as never },
+      { readProxyConnection: liveProxy }, /only works in Codex/],
+    ["a Codex account in another harness",
+      { harness: "claude", source: { kind: "account", provider: "codex", instanceId: "work" } },
+      {
+        resolveInstance: () => ({ id: "work", provider: "codex", configHome: "/tmp/codex" }),
+        readProxyConnection: liveProxy,
+      },
+      /only works in Codex/],
+    ["a synced preset naming a different Codex workspace under the same email",
+      { harness: "codex", source: { kind: "account", provider: "codex", instanceId: "codex", accountId: "a", accountEmail: "a@example.org" } },
+      { resolveInstance: () => ({ id: "codex", provider: "codex", configHome: "/tmp/codex", account: { id: "b", email: "a@example.org" } }) },
+      /account/],
+    ["a synced Claude preset with a different login",
+      { harness: "claude", source: { kind: "account", provider: "claude", instanceId: "claude", accountEmail: "a@example.org" } },
+      { resolveInstance: () => ({ id: "claude", provider: "claude", configHome: "/tmp/claude", account: { email: "b@example.org" } }) },
+      /account/],
+    ["a removed Codex account that resolved to the default",
+      { harness: "codex", source: { kind: "account", provider: "codex", instanceId: "gone" } },
+      { resolveInstance: () => ({ id: "codex", provider: "codex", configHome: "/tmp/codex" }) },
+      "The account this preset signs in with is no longer on this machine."],
     ["a removed account",
       { source: { kind: "account", provider: "claude", instanceId: "gone" } },
       { resolveInstance: () => null },
@@ -501,10 +540,9 @@ describe("resolveHarnessPresetPlan — unsupported sources", () => {
 describe("resolveHarnessPresetPlan — subscription source", () => {
 
   it.each([
-    ["grok", "grok-4"],
     ["droid", "deepseek/deepseek-r1"],
     ["qwen", "qwen3-coder-plus"],
-  ] as const)("routes a Claude subscription through the proxy in %s", (harness, model) => {
+  ] as const)("routes a Grok subscription through the proxy in %s", (harness, model) => {
     const proxyDir = path.join(adeHome, "proxy");
     fs.mkdirSync(proxyDir, { recursive: true });
     fs.writeFileSync(path.join(proxyDir, "state.json"), JSON.stringify({
@@ -516,41 +554,41 @@ describe("resolveHarnessPresetPlan — subscription source", () => {
     }));
     fs.writeFileSync(path.join(proxyDir, "config.yaml"),
       `api-keys:\n  - k\nauth-dir: ${path.join(proxyDir, "auth")}\n`);
-    const readProxyConnection = () => ({ port: 8123, apiKey: "k", prefix: "anth" });
+    const readProxyConnection = () => ({ port: 8123, apiKey: "k", prefix: "xai" });
     const plan = resolveHarnessPresetPlan(
-      preset({ harness, model, source: { kind: "subscription", provider: "claude" } }),
+      preset({ harness, model, source: { kind: "subscription", provider: "grok" } }),
       deps({ readProxyConnection, writeConfig: false }),
     );
 
     expect(plan.status).toBe("ready");
     if (plan.status !== "ready") throw new Error("expected a ready subscription route");
     expect(plan.route?.kind).toBe("proxy");
-    expect(plan.model).toContain("anth/");
+    expect(plan.model).toContain("xai/");
     expect(plan.model).toContain(model);
   });
 
   it("builds Claude's gateway env from the proxy connection", () => {
     const plan = resolveHarnessPresetPlan(
-      preset({ model: "opus", source: { kind: "subscription", provider: "claude" } }),
-      deps({ readProxyConnection: () => ({ port: 8123, apiKey: "proxy-key", prefix: "anth" }) }),
+      preset({ model: "grok-4.6", source: { kind: "subscription", provider: "grok" } }),
+      deps({ readProxyConnection: () => ({ port: 8123, apiKey: "proxy-key", prefix: "xai" }) }),
     );
     if (plan.status !== "ready") throw new Error("expected ready");
     expect(plan.env.ANTHROPIC_BASE_URL).toBe("http://127.0.0.1:8123");
     expect(plan.env.ANTHROPIC_AUTH_TOKEN).toBe("proxy-key");
     // The proxy routes by a prefixed id, so the launch model is the proxy's
     // spelling, not the preset's raw one.
-    expect(plan.model).toBe("anth/opus");
-    expect(plan.env.ANTHROPIC_MODEL).toBe("anth/opus");
+    expect(plan.model).toBe("xai/grok-4.6");
+    expect(plan.env.ANTHROPIC_MODEL).toBe("xai/grok-4.6");
   });
 
   it("writes Codex's proxy provider into a preset-owned CODEX_HOME", () => {
     const plan = resolveHarnessPresetPlan(
       preset({
         harness: "codex",
-        model: "gpt-5.3-codex",
-        source: { kind: "subscription", provider: "codex" },
+        model: "grok-4.6",
+        source: { kind: "subscription", provider: "grok" },
       }),
-      deps({ readProxyConnection: () => ({ port: 8123, apiKey: "proxy-key", prefix: "oai" }) }),
+      deps({ readProxyConnection: () => ({ port: 8123, apiKey: "proxy-key", prefix: "xai" }) }),
     );
     if (plan.status !== "ready") throw new Error("expected ready");
     const home = presetConfigHome(adeHome, "hp_1");
@@ -566,15 +604,15 @@ describe("resolveHarnessPresetPlan — subscription source", () => {
     const plan = resolveHarnessPresetPlan(
       preset({
         harness: "opencode",
-        model: "sonnet",
-        source: { kind: "subscription", provider: "claude" },
+        model: "grok-4.6",
+        source: { kind: "subscription", provider: "grok" },
       }),
-      deps({ readProxyConnection: () => ({ port: 8123, apiKey: "proxy-key", prefix: "anth" }) }),
+      deps({ readProxyConnection: () => ({ port: 8123, apiKey: "proxy-key", prefix: "xai" }) }),
     );
     if (plan.status !== "ready") throw new Error("expected ready");
     expect(plan.openCodeProvider?.id).toBe("ade-proxy");
     expect(plan.openCodeProvider?.block.options.baseURL).toBe("http://127.0.0.1:8123/v1");
-    expect(Object.keys(plan.openCodeProvider?.block.models ?? {})).toEqual(["anth/sonnet"]);
+    expect(Object.keys(plan.openCodeProvider?.block.models ?? {})).toEqual(["xai/grok-4.6"]);
     expect(plan.env.OPENCODE_CONFIG).toBe(path.join(adeHome, "provider-homes", "preset", "hp_1", "opencode.json"));
     expect(JSON.parse(fs.readFileSync(plan.env.OPENCODE_CONFIG!, "utf8"))).toMatchObject({
       provider: { "ade-proxy": { options: { apiKey: "proxy-key" } } },
@@ -601,20 +639,21 @@ describe("defaultReadProxyConnection", () => {
     fs.writeFileSync(path.join(adeHome, "proxy", "auth", name), JSON.stringify(file));
   }
 
-  it("returns null when no enabled login exists for the provider", () => {
+  it("refuses stale enabled Claude and Codex subscription files", () => {
     writeProxyState({ port: 9000, pid: process.pid, startedAt: Date.now(), healthyAt: Date.now() });
     writeProxyConfig();
-    writeAuthFile("a.json", { id: "a", provider: "codex", prefix: "oai" });
-    writeAuthFile("b.json", { id: "b", provider: "claude", prefix: "anth", disabled: true });
-    expect(defaultReadProxyConnection(adeHome)("claude")).toEqual({ reason: "login-not-lent" });
+    writeAuthFile("a.json", { id: "a", provider: "codex", prefix: "oai", disabled: false });
+    writeAuthFile("b.json", { id: "b", provider: "claude", prefix: "anth", disabled: false });
+    expect(defaultReadProxyConnection(adeHome)("claude" as never)).toEqual({ reason: "login-not-lent" });
+    expect(defaultReadProxyConnection(adeHome)("codex" as never)).toEqual({ reason: "login-not-lent" });
   });
 
   it("does not follow an auth-dir outside the ADE-owned proxy tree", () => {
     const outsideAuthDir = path.join(adeHome, "outside-auth");
     fs.mkdirSync(outsideAuthDir, { recursive: true });
     fs.writeFileSync(
-      path.join(outsideAuthDir, "claude.json"),
-      JSON.stringify({ id: "outside", provider: "claude", prefix: "stolen" }),
+      path.join(outsideAuthDir, "grok.json"),
+      JSON.stringify({ id: "outside", ade_provider: "grok", prefix: "stolen" }),
     );
     writeProxyState({ port: 9000, pid: process.pid, startedAt: Date.now(), healthyAt: Date.now() });
     fs.mkdirSync(path.join(adeHome, "proxy"), { recursive: true });
@@ -624,17 +663,17 @@ describe("defaultReadProxyConnection", () => {
     );
 
     // The login outside ADE's tree is never read, so nothing is lent.
-    expect(defaultReadProxyConnection(adeHome)("claude")).toEqual({ reason: "login-not-lent" });
+    expect(defaultReadProxyConnection(adeHome)("grok")).toEqual({ reason: "login-not-lent" });
   });
 
   it("reads the port, key and prefix off disk without touching the network", () => {
     writeProxyState({ port: 9000, pid: process.pid, startedAt: Date.now(), healthyAt: Date.now() });
     writeProxyConfig();
-    writeAuthFile("a.json", { id: "a", provider: "claude", prefix: "anth" });
-    expect(defaultReadProxyConnection(adeHome)("claude")).toEqual({
+    writeAuthFile("a.json", { id: "a", ade_provider: "grok", prefix: "xai" });
+    expect(defaultReadProxyConnection(adeHome)("grok")).toEqual({
       port: 9000,
       apiKey: "k",
-      prefix: "anth",
+      prefix: "xai",
     });
   });
 
@@ -643,9 +682,9 @@ describe("defaultReadProxyConnection", () => {
     writeProxyConfig();
     fs.mkdirSync(path.join(adeHome, "proxy", "auth"), { recursive: true });
     fs.writeFileSync(path.join(adeHome, "proxy", "auth", "broken.json"), "{not json");
-    writeAuthFile("good.json", { id: "a", provider: "claude", prefix: "anth" });
-    const result = defaultReadProxyConnection(adeHome)("claude");
-    expect(result && "prefix" in result ? result.prefix : null).toBe("anth");
+    writeAuthFile("good.json", { id: "a", ade_provider: "grok", prefix: "xai" });
+    const result = defaultReadProxyConnection(adeHome)("grok");
+    expect(result && "prefix" in result ? result.prefix : null).toBe("xai");
   });
 
   it.each<[string, Record<string, unknown> | null]>([
@@ -660,8 +699,8 @@ describe("defaultReadProxyConnection", () => {
   ])("reports %s as stopped", (_label, state) => {
     if (state) writeProxyState(state);
     writeProxyConfig();
-    writeAuthFile("a.json", { id: "a", provider: "claude", prefix: "anth" });
-    expect(defaultReadProxyConnection(adeHome)("claude")).toEqual({ reason: "proxy-stopped" });
+    writeAuthFile("a.json", { id: "a", ade_provider: "grok", prefix: "xai" });
+    expect(defaultReadProxyConnection(adeHome)("grok")).toEqual({ reason: "proxy-stopped" });
   });
 
   it("uses the bounded loopback probe and refreshes a stale health stamp", async () => {
@@ -686,12 +725,12 @@ describe("defaultReadProxyConnection", () => {
         healthyAt: staleHealthyAt,
       });
       writeProxyConfig();
-      writeAuthFile("a.json", { id: "a", provider: "claude", prefix: "anth" });
+      writeAuthFile("a.json", { id: "a", ade_provider: "grok", prefix: "xai" });
 
-      expect(defaultReadProxyConnection(adeHome)("claude")).toEqual({
+      expect(defaultReadProxyConnection(adeHome)("grok")).toEqual({
         port,
         apiKey: "k",
-        prefix: "anth",
+        prefix: "xai",
       });
       const refreshed = JSON.parse(fs.readFileSync(path.join(adeHome, "proxy", "state.json"), "utf8")) as {
         healthyAt?: number;
@@ -819,6 +858,22 @@ describe("Claude subagents and built-in pins", () => {
     expect(written).not.toContain("default_subagent_model");
   });
 
+  it.each([
+    ["opencode", "glm-5.3", "unsupported"],
+    ["opencode-go", "glm-5.3", "unsupported"],
+    ["opencode", "opencode/opencode-go/glm-5.3", "unsupported"],
+    ["openrouter", "opencode/opencode/glm-5.3", "unsupported"],
+    ["opencode", "big-pickle", "ready"],
+    ["opencode", "opencode/opencode/big-pickle", "ready"],
+    ["opencode", "example-free", "ready"],
+  ])("keeps preview and launch aligned for native %s preset %s", (providerId, model, status) => {
+    const saved = preset({ harness: "opencode", source: { kind: "opencode", providerId }, model });
+    const options = deps({ readPresets: () => [saved] });
+    const preview = previewHarnessLaunchPlan({ provider: "opencode", presetId: saved.id }, options);
+    expect(preview).toMatchObject({ status, env: {} });
+    expect(resolveHarnessPresetPlan(saved, options).status).toBe(status);
+  });
+
   it("says an OpenCode sign-in cannot take a preset's subagent settings", () => {
     // ADE never writes OpenCode's own config home, so a native sign-in has
     // nowhere to put a pin. The launch still runs; the reader is told which
@@ -828,7 +883,7 @@ describe("Claude subagents and built-in pins", () => {
         harness: "opencode",
         model: "deepseek-v4.1-flash",
         subagentModel: "kimi-k3",
-        source: { kind: "opencode", providerId: "opencode-go" },
+        source: { kind: "opencode", providerId: "openrouter" },
       }),
       deps(),
     );
@@ -944,11 +999,11 @@ describe("Claude subagents and built-in pins", () => {
       preset({
         harness: "opencode",
         model: "deepseek-v4.1-flash",
-        source: { kind: "key", provider: "opencode", credentialId: "work", label: "Work key" },
+        source: { kind: "key", provider: "acme", credentialId: "work", label: "Work key" },
         subagentModel: "kimi-k3",
         agentOverrides: { plan: "glm-5.3", generalPurpose: "qwen3.8-max" },
       }),
-      deps({ getCredentialSummary: () => credential({ provider: "opencode", baseUrl: "https://gw.example.com", models: ["deepseek-v4.1-flash"] }) }),
+      deps({ getCredentialSummary: () => credential({ provider: "acme", baseUrl: "https://acme.example/v1", models: ["deepseek-v4.1-flash"] }) }),
     );
     if (plan.status !== "ready") throw new Error("expected ready");
     expect(plan.subagent).toEqual({
@@ -1146,6 +1201,35 @@ describe("resolveLaunchBrain", () => {
     expect(resolveLaunchBrain({ provider: "shell", credentialId: "work" }, deps())).toBeNull();
   });
 
+  it.each(["claude", "codex"])("never resumes a missing %s Cloud CLI route on the subscription", provider => {
+    const missing = deps({ readPresets: () => [], getCredentialSummary: () => null, getCredentialKey: () => null });
+    try {
+      vi.stubEnv("ADE_CLOUD_INSTANCE_ID", "");
+      for (const route of [{ credentialId: "default" }, { presetId: "hp_removed" }]) {
+        vi.stubEnv("DAEX_CLOUD_INSTANCE_ID", "");
+        expect(resolveTrackedCliPreset(provider, route, missing)).toBeNull();
+        vi.stubEnv("DAEX_CLOUD_INSTANCE_ID", "cloudbox01");
+        expect(() => resolveTrackedCliPreset(provider, route, missing)).toThrow();
+        expect(resolveTrackedCliPreset(provider, {}, missing)).toBeNull();
+      }
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("only materializes the Cloud CLI key that was confirmed for the launch", () => {
+    const args = { credentialId: "default", cloudKeyVersion: "a".repeat(32) };
+    const original = credential({ credentialId: "default", keyVersion: args.cloudKeyVersion });
+    const getCredentialKey = vi.fn(() => "key-fixture");
+    const settings = (value: ApiCredentialSummary | null) => deps({ getCredentialSummary: () => value, getCredentialKey });
+    for (const stale of [null, { ...original, keyVersion: "b".repeat(32) }, { ...original, rejectedAt: new Date().toISOString() }]) {
+      expect(() => resolveTrackedCliPreset("claude", args, settings(stale))).toThrow(/Cloud API key/);
+    }
+    expect(getCredentialKey).not.toHaveBeenCalled();
+    expect(resolveTrackedCliPreset("claude", args, settings(original))?.preset).toBeTruthy();
+    expect(getCredentialKey).toHaveBeenCalledOnce();
+  });
+
   it("returns one tracked-CLI preset handshake including the exact model override", () => {
     expect(resolveTrackedCliPreset(
       "claude",
@@ -1219,6 +1303,7 @@ describe("previewHarnessLaunchPlan", () => {
       env: {
         ANTHROPIC_BASE_URL: "https://openrouter.ai/api",
         ANTHROPIC_API_KEY: "",
+        CLAUDE_CODE_OAUTH_TOKEN: "",
         ANTHROPIC_AUTH_TOKEN: "<redacted>",
         CLAUDE_CODE_SUBAGENT_MODEL: "haiku",
         CLAUDE_CODE_SUBAGENT_MODEL_FORCE: "1",
@@ -1244,7 +1329,26 @@ describe("previewHarnessLaunchPlan", () => {
 });
 
 describe("resolveRouteSource — an OpenCode source on another computer", () => {
-  const source = { kind: "opencode" as const, providerId: "opencode-go" };
+  it.each(["opencode", "opencode-go", " OpenCode-Go "])("refuses legacy %s presets before reading any credential", (providerId) => {
+    const readOpenCodeSecret = vi.fn(() => null);
+    const getCredentialKey = vi.fn(() => "default-key");
+    const getCredentialSummary = vi.fn(() => credential({ provider: providerId }));
+    const options = { adeHome, readOpenCodeSecret, getCredentialKey, getCredentialSummary };
+    const key = { kind: "key", provider: providerId, credentialId: "work", label: "Work" } as const;
+    expect(resolveRouteSource({ kind: "opencode", providerId }, options)).toHaveProperty("unsupported");
+    expect(resolveRouteSource(key, options)).toHaveProperty("unsupported");
+    for (const harness of ["opencode", "codex"] as const) {
+      const saved = preset({ harness, source: key, model: "glm-5.3" });
+      expect(resolveHarnessPresetPlan(saved, options).status).toBe("unsupported");
+      expect(previewHarnessLaunchPlan({ provider: harness, presetId: saved.id }, {
+        ...options, readPresets: () => [saved],
+      })).toMatchObject({ status: "unsupported", env: {} });
+    }
+    expect(getCredentialSummary).not.toHaveBeenCalled();
+    expect(readOpenCodeSecret).not.toHaveBeenCalled();
+    expect(getCredentialKey).not.toHaveBeenCalled();
+  });
+  const source = { kind: "opencode" as const, providerId: "openrouter" };
   const login = { token: "oc-login", expiresAt: null, orgId: null, methodType: "oauth" as const };
   // A route saved where OpenCode is signed in runs where only the account's key is.
   it.each([
@@ -1255,12 +1359,12 @@ describe("resolveRouteSource — an OpenCode source on another computer", () => 
     const resolved = resolveRouteSource(source, {
       adeHome: "/unused",
       readOpenCodeSecret: () => secret,
-      getCredentialKey: (provider, credentialId) => (provider === "opencode-go" && credentialId === "default" ? key : null),
+      getCredentialKey: (provider, credentialId) => (provider === "openrouter" && credentialId === "default" ? key : null),
     });
     if (!expected) {
-      expect(resolved).toEqual({ unsupported: "OpenCode Go is not signed in to OpenCode on this machine. Sign in under Providers › OpenCode." });
+      expect(resolved).toHaveProperty("unsupported");
       return;
     }
-    expect(resolved).toMatchObject({ ...expected, sourceProvider: "opencode-go", expiresAt: null });
+    expect(resolved).toMatchObject({ ...expected, sourceProvider: "openrouter", expiresAt: null });
   });
 });

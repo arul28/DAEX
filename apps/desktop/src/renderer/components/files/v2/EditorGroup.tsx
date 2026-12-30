@@ -38,7 +38,8 @@ export type EditorGroupProps = {
   explorerLaneId: string | null;
   lanes: LaneSummary[];
   tabScope: FilesTabScope;
-  resolveTabContext: (tab: EditorTab) => TabWorkspaceContext;
+  folderMessage: string;
+  resolveTabContext: (tab: EditorTab) => TabWorkspaceContext | null;
   theme: EditorThemeMode;
   registry: MonacoModelRegistry;
   dirtyTabIds: ReadonlySet<string>;
@@ -159,6 +160,7 @@ export function EditorGroup(props: EditorGroupProps) {
     const tab = group.tabs.find((t) => t.id === tabId);
     if (!tab) return [];
     const ctx = resolveTabContext(tab);
+    if (!ctx) return [{ type: "item", label: "Close", icon: <X size={13} />, onClick: () => props.onCloseTab(group.id, tabId) }];
     const pinned = tab.pinned;
     const name = tab.path.split("/").filter(Boolean).pop() ?? tab.path;
     return [
@@ -337,7 +339,14 @@ export function EditorGroup(props: EditorGroupProps) {
       ) : null}
 
       <div className="relative min-h-0 min-w-0 flex-1">
-        {activeTab && activeContext && activeInDiff && activeContext.laneId ? (
+        {activeTab && !activeContext ? (
+          <div className="flex h-full flex-col gap-2 p-3 text-sm">
+            <p role="status">{props.folderMessage}</p>
+            {registry.isDirty(activeTab.id) && (
+              <textarea readOnly aria-label="Unsaved changes" className="min-h-0 flex-1 bg-transparent font-mono" value={registry.getValue(activeTab.id) ?? ""} />
+            )}
+          </div>
+        ) : activeTab && activeContext && activeInDiff && activeContext.laneId ? (
           <DiffViewer laneId={activeContext.laneId} path={activeTab.path} theme={props.theme} pin={props.files.pin} />
         ) : activeTab && activeContext ? (
           <ViewerHost

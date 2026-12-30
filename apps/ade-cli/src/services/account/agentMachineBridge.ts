@@ -67,6 +67,42 @@ import { isRuntimeTransportTimeoutError } from "../../../../desktop/src/shared/r
 import { remoteActionResult } from "./agentRemoteRpc";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 import {
+  buildUsableMachineHealthSnapshot,
+  isMachineHealthSnapshot,
+  type MachineHealthSnapshot,
+  type PeerHealthProbeResult,
+} from "../../../../desktop/src/shared/machineChecksTrust";
+
+/**
+ * Shared local live health snapshot reader for both the `machine.health` RPC
+ * handler and the local roster. Returns null if essential memory or CPU probes
+ * failed so a broken probe can NEVER masquerade as a healthy computer.
+ */
+export async function readLocalMachineHealthSnapshot(
+  logger?: MachineBridgeLogger | null,
+): Promise<MachineHealthSnapshot | null> {
+  try {
+    const [{ machineStatsReader }, { memoryPressureReader }] = await Promise.all([
+      import("../../../../desktop/src/main/services/machineStats/machineStatsService"),
+      import("../../../../desktop/src/main/services/machineStats/memoryPressure"),
+    ]);
+    const [stats, pressure] = await Promise.all([
+      machineStatsReader({}).get().catch((error: unknown) => {
+        logger?.warn("machine_health.stats_probe_failed", { error: errorMessage(error) });
+        return null;
+      }),
+      memoryPressureReader().get().catch((error: unknown) => {
+        logger?.warn("machine_health.memory_pressure_probe_failed", { error: errorMessage(error) });
+        return null;
+      }),
+    ]);
+    return buildUsableMachineHealthSnapshot({ stats, pressure });
+  } catch (error) {
+    logger?.warn("machine_health.local_read_failed", { error: errorMessage(error) });
+    return null;
+  }
+}
+import {
   CLOUD_FREEZE_LINUX_CALL_WAIT_MS,
   CLOUD_FREEZE_MAC_CALL_WAIT_MS,
   CLOUD_FREEZE_RETRY_MS,
@@ -98,6 +134,8 @@ const FORWARDABLE_METHODS: ReadonlySet<string> = new Set([
   "bots.call",
   // Which brain answers there and since when (`daex cloud health`): no paths, no project.
   "machine.bootIdentity",
+  // Privacy-safe live resource headroom (CPU, memory stress, disk, battery, active builds).
+  "machine.health",
 ]);
 
 /** Methods that run in a project on the target and need one resolved. */
@@ -125,6 +163,10 @@ export type MachineCallRequest = {
   method: string;
   params?: Record<string, unknown>;
   caller: RemoteCallerClaim;
+  /** Canonical id from the verified local lane, never a caller-supplied id. */
+  workspaceId?: string;
+  /** A local hook, after authorization and target selection, before forwarding any command. */
+  prepareWorkspace?: (target: { machineKey: string; projectId: string; runner: boolean }) => Promise<Record<string, unknown>>;
   /**
    * The chat that owns the work now, when the target knows it by another id: a
    * terminal watch a Lead armed keeps the Lead's id there after the Lead
@@ -150,8 +192,17 @@ export type MachineCallRequest = {
    * May the caller use this machine for what it asks? Read once the machine is
    * known and before anything of it is started; a throw is the call's answer.
    * `ownRunner`: the caller chat's own borrowed cloud computer.
+   * `verifiedOwn`: true ONLY when Cloud verification succeeded and proved the
+   * target is a non-Cloud local computer owned by the signed-in account.
    */
-  authorize?: (machine: { machineKey: string; onMac: boolean; ownRunner: boolean }) => Promise<void>;
+  authorize?: (machine: {
+    machineKey: string;
+    machineName: string;
+    onMac: boolean;
+    ownRunner: boolean;
+    isCloud: boolean;
+    verifiedOwn: boolean;
+  }) => Promise<void>;
   /** Told while a start this call made waits for the computer (`MachineWakeProgress`). */
   onWakeProgress?: (progress: MachineWakeProgress) => void;
   /**
@@ -195,6 +246,12 @@ export type AgentMachineRosterEntry = {
   }>;
   /** Why `projects` is missing, when it was requested. */
   note?: string | null;
+  /** Compact live load snapshot when requested (`includeHealth`) and the computer answered. */
+  health?: MachineHealthSnapshot | null;
+  /** Discriminated live health probe outcome (`available` | `unsupported` | `unavailable`). */
+  healthStatus?: PeerHealthProbeResult["status"];
+  /** True when the account directory marks this computer as a DAEX Cloud computer. */
+  cloud?: boolean;
 };
 
 export type AgentMachineRoster =
@@ -332,7 +389,7 @@ export type AgentMachineBridgeOptions = {
   checkRemoteWorkTarget?: (
     machine: AdeAccountMachine,
     callerChatSessionId: string | null,
-  ) => Promise<{ allowAutoClone?: boolean; forbidWake?: boolean } | void>;
+  ) => Promise<{ allowAutoClone?: boolean; forbidWake?: boolean; verifiedOwn?: boolean } | void>;
   /**
    * The account project an id names, as this machine last read the account's
    * list: its ids after merges and its repository addresses. With it, an id
@@ -744,6 +801,7 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
     origin: string | null,
     caller: RemoteCallerClaim,
     aliases: boolean,
+    workspaceId?: string,
   ): Promise<RemoteProjectRecord> => {
     const chat = caller.chatSessionId;
     if (!origin || !chat) return picked;
@@ -751,7 +809,7 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
     const candidates = records.filter((record) =>
       record.exists !== false && !isLinkedWorktree(record) && holdsRepositoryVia(record, origin, aliases));
     if (candidates.length < 2) return picked;
-    const key = `${machine.machineKey}\u0000${origin}\u0000${chat}`;
+    const key = `${machine.machineKey}\u0000${origin}\u0000${workspaceId ? "workspace:" + workspaceId : chat}`;
     const kept = candidates.find((record) => record.projectId === checkoutPicks.get(key));
     if (kept) {
       rememberCheckoutPick(key, kept.projectId);
@@ -761,7 +819,7 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
     try {
       const answer = await pool.request(machine, entry, "find_remote_work_copy", "ade/actions/call", {
         name: "find_remote_work_copy",
-        arguments: {},
+        arguments: workspaceId ? { workspaceId } : {},
         projectId: picked.projectId,
         [REMOTE_CALLER_PARAM]: caller,
       }, 8_000);
@@ -864,14 +922,23 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
     if (pool.isThisMachine(selected)) throw new MachineIsLocalError(machineName(selected));
     let allowAutoClone = false;
     let forbidWake = false;
+    let verifiedOwn = false;
     if (options.checkRemoteWorkTarget && isRemoteWorkTargetCall(method, params)) {
       const checked = await options.checkRemoteWorkTarget(selected, input.ownerChatSessionId?.trim() || input.caller?.chatSessionId?.trim() || null);
       allowAutoClone = checked?.allowAutoClone === true && !isTerminalWatchCall(method, params);
       forbidWake = checked?.forbidWake === true;
+      verifiedOwn = checked?.verifiedOwn === true && selected.cloud == null;
     }
     // Once per call: a replay goes to the machine the first try was allowed on.
     if (!input.authorized) {
-      await input.authorize?.({ machineKey: selected.machineKey, onMac: containmentPlatformOf(selected.platform ?? null) === "darwin", ownRunner: forbidWake });
+      await input.authorize?.({
+        machineKey: selected.machineKey,
+        machineName: machineName(selected),
+        onMac: containmentPlatformOf(selected.platform ?? null) === "darwin",
+        ownRunner: forbidWake,
+        isCloud: selected.cloud != null,
+        verifiedOwn,
+      });
       markAuthorized?.();
     }
     // Only work asked of it starts a sleeping cloud computer; a read says it is asleep.
@@ -899,6 +966,25 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
       && entry.capabilities?.remoteTerminalWatch !== true
     ) {
       throw new Error(`Update ${BRAND.NAME} on ${machineName(machine)} to watch its terminals from another computer.`);
+    }
+    const outgoingRemoteWork = method === "ade/actions/call" && isRecord(params.arguments)
+      ? (params.name === "run_ade_action" && isRecord(params.arguments.args) && isRecord(params.arguments.args.remoteWork)
+        ? params.arguments.args.remoteWork
+        : params.name === "work_copy_file" && isRecord(params.arguments.remoteWork)
+          ? params.arguments.remoteWork
+          : null)
+      : null;
+    if (outgoingRemoteWork?.deviceOnly === true) allowAutoClone = false;
+    if (
+      outgoingRemoteWork
+      && typeof outgoingRemoteWork.bundleBase64 === "string"
+      && outgoingRemoteWork.bundleBase64.length > 0
+      && entry.capabilities?.remoteWorkGitBundle !== true
+    ) {
+      throw new Error(
+        `Update ${BRAND.NAME} on ${machineName(machine)} to sync unpushed commits automatically, `
+        + "or push your branch first (`git push -u origin HEAD`).",
+      );
     }
     const setUpThere = async (url: string, cloneDir?: string, name?: string) => {
       const origin = peerGitRemoteIdentity(url);
@@ -996,14 +1082,28 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
       machineKey: local?.machineKey ?? localListed?.machineKey ?? null,
       machineName: localListed ? machineName(localListed) : os.hostname(),
       permissionLevel: input.caller.permissionLevel ?? null,
+      ...(input.caller.inheritedUnattended ? { inheritedUnattended: true as const } : {}),
       ...(input.caller.childReportMode ? { childReportMode: input.caller.childReportMode } : {}),
       ...(input.caller.turnId ? { turnId: input.caller.turnId } : {}),
     } satisfies RemoteCallerClaim;
     // `anyProject` too: a call on a terminal goes where the chat's work copy, and so its shell, is.
     const callerOrigin = scope.kind === "repo" || scope.kind === "anyProject" ? scope.originUrl : null;
     const callerIdentity = callerOrigin ? peerGitRemoteIdentity(callerOrigin) : null;
-    if (project && callerIdentity) {
-      project = await preferCheckoutWithCopy(machine, entry, records, project, callerIdentity, callerClaim, aliases);
+    const workspaceTransfer = params.name === "work_copy_file" && isRecord(params.arguments) && params.arguments.op === "workspace";
+    if ((workspaceTransfer || input.prepareWorkspace || outgoingRemoteWork?.deviceOnly === true) && entry.capabilities?.workspaceSync !== 1) {
+      throw new Error("Update DAEX on the other computer to use two-way workspace sync.");
+    }
+    if (project && callerIdentity && !workspaceTransfer) {
+      project = await preferCheckoutWithCopy(machine, entry, records, project, callerIdentity, callerClaim, aliases,
+        entry.capabilities?.workspaceSync === 1 ? input.workspaceId : undefined);
+    }
+    if (input.prepareWorkspace) {
+      if (!project || !outgoingRemoteWork || !isRecord(params.arguments) || !isRecord(params.arguments.args)) {
+        throw new Error("A workspace needs a verified target project.");
+      }
+      const workspace = await input.prepareWorkspace({ machineKey: machine.machineKey, projectId: project.projectId, runner: forbidWake });
+      const { workspaceSync: _sync, ...remoteWork } = outgoingRemoteWork;
+      params.arguments = { ...params.arguments, args: { ...params.arguments.args, remoteWork: { ...remoteWork, workspace } } };
     }
     if (project) params.projectId = project.projectId;
     else delete params.projectId;
@@ -1059,14 +1159,73 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
   };
 
   /**
+   * Read an online, non-Cloud peer's live health snapshot (`machine.health`)
+   * under a single end-to-end deadline. Never wakes a sleeping machine and
+   * distinguishes genuine older peers (`unsupported`) from failed/timed-out
+   * probes on modern peers (`unavailable`).
+   */
+  const readMachineHealth = async (machineKey: string, timeoutMs = 2_500): Promise<PeerHealthProbeResult> => {
+    const deadline = Date.now() + Math.max(250, timeoutMs);
+    const remainingMs = () => Math.max(100, deadline - Date.now());
+    try {
+      const machines = await withTimeout(
+        pool.listAccountMachines(),
+        remainingMs(),
+        "Account machine list did not answer in time for health probe.",
+      );
+      const machine = machines.find((candidate) => candidate.machineKey === machineKey);
+      if (!machine) return { status: "unavailable", reason: "machine_not_found" };
+      if (pool.isThisMachine(machine)) {
+        const local = await withTimeout(
+          readLocalMachineHealthSnapshot(options.logger),
+          remainingMs(),
+          "Local health probe did not answer in time.",
+        );
+        return local ? { status: "available", health: local } : { status: "unavailable", reason: "local_probe_failed" };
+      }
+      if (!machine.online) return { status: "unavailable", reason: "offline" };
+      if (machine.cloud != null) return { status: "unavailable", reason: "cloud_computer" };
+      if (Date.now() >= deadline) return { status: "unavailable", reason: "timeout" };
+      const entry = await withTimeout(
+        pool.acquire(machine),
+        remainingMs(),
+        `${machineName(machine)} did not answer health probe in time.`,
+      );
+      if (entry.capabilities?.machineHealth !== true) return { status: "unsupported" };
+      if (Date.now() >= deadline) return { status: "unavailable", reason: "timeout" };
+      // Bound the entire RPC + any internal `dropIfDead()` socket cleanup to the
+      // caller's remaining deadline so a silent peer never stretches health reads by 15s.
+      const healthReq = pool.request(machine, entry, "machine.health", "machine.health", {}, remainingMs());
+      healthReq.catch(() => undefined);
+      const raw = await withTimeout(
+        healthReq,
+        remainingMs(),
+        `${machineName(machine)} did not answer health probe in time.`,
+      );
+      return isMachineHealthSnapshot(raw)
+        ? { status: "available", health: raw }
+        : { status: "unavailable", reason: "invalid_snapshot" };
+    } catch (error) {
+      const msg = errorMessage(error);
+      options.logger?.warn("machine_health.peer_probe_failed", { machineKey, error: msg });
+      return { status: "unavailable", reason: msg };
+    }
+  };
+
+  /**
    * `projectsBudgetMs` shortens how long one machine gets to list its
    * projects (never past the default): `ade devices` lists an asleep machine
    * the account still shows online as "did not answer" instead of waiting.
    */
-  const listMachines = async (listOptions: { includeProjects?: boolean; projectsBudgetMs?: number } = {}): Promise<AgentMachineRoster> => {
+  const listMachines = async (listOptions: {
+    includeProjects?: boolean;
+    includeHealth?: boolean;
+    projectsBudgetMs?: number;
+  } = {}): Promise<AgentMachineRoster> => {
     const projectsBudgetMs = typeof listOptions.projectsBudgetMs === "number" && listOptions.projectsBudgetMs > 0
       ? Math.min(listOptions.projectsBudgetMs, LIST_PER_MACHINE_BUDGET_MS)
       : LIST_PER_MACHINE_BUDGET_MS;
+    const healthBudgetMs = Math.min(2_500, projectsBudgetMs);
     let machines: AdeAccountMachine[];
     try {
       machines = await pool.listAccountMachines(true);
@@ -1079,6 +1238,7 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
     }
     const rows = await Promise.all(machines.map(async (machine): Promise<AgentMachineRosterEntry> => {
       const local = pool.isThisMachine(machine);
+      const isCloud = machine.cloud != null;
       const base: AgentMachineRosterEntry = {
         machineKey: machine.machineKey,
         name: machineName(machine),
@@ -1087,33 +1247,97 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
         presence: local ? "online" : accountMachinePresence(machine),
         platform: machine.platform ?? null,
         lastSeenAt: lastSeen(machine),
+        ...(isCloud ? { cloud: true } : {}),
       };
-      if (!listOptions.includeProjects || local) return base;
-      if (!machine.online) return { ...base, note: "Offline; projects not checked." };
+      if (local) {
+        if (listOptions.includeHealth) {
+          const localHealth = await withTimeout(
+            readLocalMachineHealthSnapshot(options.logger),
+            healthBudgetMs,
+            "Local health probe did not answer in time.",
+          ).catch((error: unknown) => {
+            options.logger?.warn("machine_health.local_roster_probe_failed", { error: errorMessage(error) });
+            return null;
+          });
+          return {
+            ...base,
+            health: localHealth,
+            healthStatus: localHealth ? "available" : "unavailable",
+          };
+        }
+        return base;
+      }
+      if (!machine.online) {
+        return listOptions.includeProjects ? { ...base, note: "Offline; projects not checked." } : base;
+      }
+      if (!listOptions.includeProjects && !(listOptions.includeHealth && !isCloud)) return base;
+      const opDeadline = Date.now() + (listOptions.includeProjects ? projectsBudgetMs : healthBudgetMs);
+      const remaining = (capMs: number) => Math.max(100, Math.min(capMs, opDeadline - Date.now()));
       try {
-        const records = await withTimeout(
-          pool.acquire(machine).then((entry) => pool.listProjects(entry)),
-          projectsBudgetMs,
+        const entry = await withTimeout(
+          pool.acquire(machine),
+          remaining(listOptions.includeProjects ? projectsBudgetMs : healthBudgetMs),
           `${machineName(machine)} did not answer in time.`,
         );
+        const [projectsResult, healthProbe] = await Promise.all([
+          listOptions.includeProjects
+            ? withTimeout(
+                pool.listProjects(entry),
+                remaining(projectsBudgetMs),
+                `${machineName(machine)} did not answer in time.`,
+              )
+            : Promise.resolve(null),
+          listOptions.includeHealth && !isCloud
+            ? entry.capabilities?.machineHealth === true
+              ? (() => {
+                  const budget = remaining(healthBudgetMs);
+                  const req = pool.request(machine, entry, "machine.health", "machine.health", {}, budget);
+                  req.catch(() => undefined);
+                  return withTimeout(
+                    req,
+                    budget,
+                    `${machineName(machine)} did not answer health probe in time.`,
+                  )
+                    .then((raw): PeerHealthProbeResult => isMachineHealthSnapshot(raw)
+                      ? { status: "available", health: raw }
+                      : { status: "unavailable", reason: "invalid_snapshot" })
+                    .catch((error: unknown): PeerHealthProbeResult => {
+                      options.logger?.warn("machine_health.roster_probe_failed", { machineKey: machine.machineKey, error: errorMessage(error) });
+                      return { status: "unavailable", reason: errorMessage(error) };
+                    });
+                })()
+              : Promise.resolve<PeerHealthProbeResult>({ status: "unsupported" })
+            : Promise.resolve<PeerHealthProbeResult | null>(null),
+        ]);
         return {
           ...base,
-          projects: records.map((record) => ({
-            ...projectSummary(record),
-            // The identity the routing matches (`holdsRepositoryVia`), so a
-            // caller naming the project a call went to finds the same one:
-            // an ssh-over-443 origin is GitHub here too.
-            origin: peerGitRemoteIdentity(record.gitOriginUrl),
-            lastOpenedAt: record.lastOpenedAt,
-            ...(record.catalogVisibility ? { catalogVisibility: record.catalogVisibility } : {}),
-            ...folderPresenceOf(record),
-            ...(record.isMain ? { isMain: true } : {}),
-            ...(record.isWorktree !== undefined ? { isWorktree: record.isWorktree } : {}),
-            ...(record.accountProjectId ? { accountProjectId: record.accountProjectId } : {}),
-          })),
+          ...(projectsResult
+            ? {
+                projects: projectsResult.map((record) => ({
+                  ...projectSummary(record),
+                  origin: peerGitRemoteIdentity(record.gitOriginUrl),
+                  lastOpenedAt: record.lastOpenedAt,
+                  ...(record.catalogVisibility ? { catalogVisibility: record.catalogVisibility } : {}),
+                  ...folderPresenceOf(record),
+                  ...(record.isMain ? { isMain: true } : {}),
+                  ...(record.isWorktree !== undefined ? { isWorktree: record.isWorktree } : {}),
+                  ...(record.accountProjectId ? { accountProjectId: record.accountProjectId } : {}),
+                })),
+              }
+            : {}),
+          ...(healthProbe
+            ? {
+                health: healthProbe.status === "available" ? healthProbe.health : null,
+                healthStatus: healthProbe.status,
+              }
+            : {}),
         };
       } catch (error) {
-        return { ...base, note: errorMessage(error) };
+        return {
+          ...base,
+          ...(listOptions.includeProjects ? { note: errorMessage(error) } : {}),
+          ...(listOptions.includeHealth && !isCloud ? { health: null, healthStatus: "unavailable" as const } : {}),
+        };
       }
     }));
     return { state: "ok", machines: rows };
@@ -1276,6 +1500,7 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
   return {
     call,
     listMachines,
+    readMachineHealth,
     deliverWake,
     locateChat,
     /** One machine's usage rollup or live quota, over an already-open connection only. */

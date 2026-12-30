@@ -309,6 +309,13 @@ function resolvedEntryStatus(entry: ChatWorkLogEntry, live: boolean): EntryStatu
   return entry.status;
 }
 
+/** What a tool that still runs last said about how far it is, on one short line. */
+export function runningToolProgress(entry: ChatWorkLogEntry | undefined): string | null {
+  if (entry?.status !== "running" || !entry.progress) return null;
+  const line = entry.progress.trim().split("\n").at(-1)!.trim();
+  return line.length > 60 ? `${line.slice(0, 59)}…` : line || null;
+}
+
 function workLogStatusGlyph(entry: ChatWorkLogEntry, live: boolean) {
   const status = resolvedEntryStatus(entry, live);
   if (status === "completed") {
@@ -586,6 +593,7 @@ function ToolCallRow({
     ? computerUseActionText(computerUse)
     : replaceInternalToolNames(entryArgText(entry));
   const kindTone = workLogEntryKindToneClass(entry, live);
+  const progress = live ? runningToolProgress(entry) : null;
   const searchResults = webSearchResults(entry);
   const resultCount = webResultCount(entry);
   // Structured results are the richer, deduped surface; fall back to raw action
@@ -635,6 +643,9 @@ function ToolCallRow({
           >
             {failureText}
           </span>
+        ) : null}
+        {progress ? (
+          <span className="ml-auto min-w-0 max-w-[50%] shrink truncate font-sans text-[length:calc(var(--chat-font-size)*11/14)] text-fg/50">{progress}</span>
         ) : null}
         {resultCount !== null ? (
           <span
@@ -1129,9 +1140,7 @@ export const ChatTurnFilesChangedSummary = React.memo(function ChatTurnFilesChan
   );
 });
 
-function TurnTokenBlurb({ usage }: { usage: TurnTokenUsage | null | undefined }) {
-  const parts = formatTurnTokenParts(usage);
-  if (!parts) return null;
+function TurnTokenBlurb({ parts }: { parts: NonNullable<ReturnType<typeof formatTurnTokenParts>> }) {
   return (
     <span className="inline-flex shrink-0 items-center gap-1 font-mono tabular-nums">
       {parts.input ? (
@@ -1221,7 +1230,9 @@ export function ChatTurnWorkSummary({
         deletions: files.reduce((sum, file) => sum + file.deletions, 0),
       }
     : null);
-  const tokens = <TurnTokenBlurb usage={tokenUsage} />;
+  const tokenParts = formatTurnTokenParts(tokenUsage);
+  // Null, not an empty element: a separator is drawn only beside text.
+  const tokens = tokenParts ? <TurnTokenBlurb parts={tokenParts} /> : null;
   if (!leading && !tokens && !trailing && tools.length === 0 && !fileStat) return null;
 
   const toggle = (which: "tools" | "files") => {

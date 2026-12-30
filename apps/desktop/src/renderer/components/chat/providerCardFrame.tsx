@@ -4,8 +4,7 @@ import { SignInBrandLogo } from "../settings/providers/signInSheetParts";
 import "./integrationConnectCard.css";
 
 /**
- * A provider's card above the prompt box (the sign-in card, the Claude pass
- * card, the account-switch card): the provider's banner with its art, its
+ * A provider's card above the prompt box (sign-in or account switch): the provider's banner with its art, its
  * logo (`turn` spins it once, the success moment), the heading and the
  * banner's tools, then the body.
  */
@@ -30,7 +29,7 @@ export function ProviderCardFrame({
   art?: boolean;
   /** The banner's right end: chips, then the buttons. */
   tools: ReactNode;
-  onKeyDown: (event: KeyboardEvent<HTMLDivElement>) => void;
+  onKeyDown?: (event: KeyboardEvent<HTMLDivElement>) => void;
   testId: string;
   /** `data-provider`, when the card is about one provider's sign-in. */
   provider?: string;

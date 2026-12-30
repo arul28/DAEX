@@ -9,6 +9,9 @@ import {
 } from "../../../shared/github/githubAppGrant";
 
 import { createGithubAccountAppCredential } from "./githubAccountAppCredential";
+import { configureCopilotAccountAuth, invalidateCopilotAccountAuthCache } from "../ai/copilotAccountConfig";
+import { isCloudComputerRuntime } from "./accountGithubTokenItem";
+import { readLocalAdeDir, readLocalMachineKey } from "../account/localMachineIdentity";
 import { GITHUB_CLI_SIGN_IN_REQUIRED, githubCliCredentialInventory } from "./githubConnectMode";
 import { createGithubSessionEnv, readOwnEnvironmentGithubToken } from "./githubSessionEnv";
 import type { createGithubOriginReader } from "./gitConfigOrigin";
@@ -743,9 +746,20 @@ export function createGithubService(host: GithubServiceHost) {
       const previous = lastAccountAppToken;
       lastAccountAppToken = accountApp.lastToken();
       credentialsChanged("app", [previous, lastAccountAppToken]);
+      invalidateCopilotAccountAuthCache();
       notifyAppUserAuthChanged();
     },
   });
+  if (getAccountAccessToken && getAccountDirectoryBaseUrl && getAccountUserId) {
+    configureCopilotAccountAuth({
+      getAccountUserId,
+      getBaseUrl: getAccountDirectoryBaseUrl,
+      getBearerToken: getAccountAccessToken,
+      getMachineKey: () => readLocalMachineKey(),
+      isCloud: () => isCloudComputerRuntime(),
+      getAdeDir: () => readLocalAdeDir(),
+    });
+  }
   // --- end account_app
 
   /** Tells the owner the App credential changed, without letting it fail a call. */
@@ -1270,6 +1284,12 @@ export function createGithubService(host: GithubServiceHost) {
      * GraphQL `mergeStateStatus` field). Ignored when blank.
      */
     accept?: string;
+    /**
+     * Extra HTTP status codes that should fail over to the next credential in
+     * the chain (e.g. `[405]` on PR merge when a GitHub App installation lacks
+     * ruleset bypass permission while the user's `gh` / PAT login has it).
+     */
+    retryOnStatuses?: readonly number[];
   }): Promise<{ data: T; response: Response | null; linkHeader?: string | null }> => {
     const capability = args.capability ?? (args.method === "GET" ? "read" : "write");
     const cliCredentialsOnly = cliOnly();
@@ -1324,6 +1344,7 @@ export function createGithubService(host: GithubServiceHost) {
       rateLimit: GitHubRateLimitState | null;
     } | null = null;
     let lastAttemptError: GithubCredentialAttemptError | null = null;
+    let firstRetriedStatusError: GithubCredentialAttemptError | null = null;
     let firstRateLimitError: GithubCredentialAttemptError | null = null;
     // The user whose quota GitHub reported spent. Another credential of the
     // same user would only be refused again, so only one known to be someone
@@ -1529,12 +1550,17 @@ export function createGithubService(host: GithubServiceHost) {
             candidates.splice(candidateIndex + 1, 0, { ...candidate, token: replacement });
           }
         }
+        const retriedByStatus = Boolean(args.retryOnStatuses?.includes(response.status));
+        if (retriedByStatus) {
+          firstRetriedStatusError ??= attemptError;
+        }
         const canTryNext = !args.token
           && (
             response.status === 401
             || response.status === 403
             || response.status === 429
             || ambiguousRepositoryNotFound
+            || retriedByStatus
           );
         if (canTryNext) {
           continue;
@@ -1620,6 +1646,7 @@ export function createGithubService(host: GithubServiceHost) {
       : null;
     const exhausted = firstRateLimitError
       ?? (unavailableError?.authFailure.kind === "rate_limited" ? unavailableError : null)
+      ?? firstRetriedStatusError
       ?? lastAttemptError
       ?? unavailableError;
     if (exhausted?.authFailure.kind === "rate_limited") {
@@ -2738,8 +2765,8 @@ export function createGithubService(host: GithubServiceHost) {
       return token;
     },
 
-    async getTokenOrThrowAsync(): Promise<string> {
-      const token = (await readAuthToken("write")).token;
+    async getTokenOrThrowAsync(owner: string | null = null): Promise<string> {
+      const token = (await readAuthToken("write", owner)).token;
       if (!token) throw new Error(cliOnly() ? GITHUB_CLI_SIGN_IN_REQUIRED : host.messages.writeAuthMissing);
       return token;
     },

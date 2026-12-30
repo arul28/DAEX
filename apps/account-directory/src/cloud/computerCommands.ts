@@ -271,20 +271,26 @@ def conversations():
         for home in homes:
             if not real_dir(home):
                 continue
-            for transcript in glob.glob(os.path.join(home, "projects", "*", "*.jsonl")):
-                if not real_file(transcript):
-                    continue
-                paths, size = [transcript], os.path.getsize(transcript)
-                beside = transcript[:-len(".jsonl")]
-                if real_dir(beside):
-                    more, more_size = tree(beside)
-                    paths += more
-                    size += more_size
-                found.append((os.path.getmtime(transcript), size, home, paths))
-            for transcript in glob.glob(os.path.join(home, "projects", "*", "chats", "*.jsonl")):
-                if real_file(transcript):
-                    found.append((os.path.getmtime(transcript), os.path.getsize(transcript), home, [transcript]))
-            for folder in ("sessions", "archived_sessions", os.path.join(".factory", "sessions")):
+            # Codex has no Claude projects or agent session-state trees.
+            codex = os.path.basename(os.path.dirname(home)) == "codex"
+            if not codex:
+                for transcript in glob.glob(os.path.join(home, "projects", "*", "*.jsonl")):
+                    if not real_file(transcript):
+                        continue
+                    paths, size = [transcript], os.path.getsize(transcript)
+                    beside = transcript[:-len(".jsonl")]
+                    if real_dir(beside):
+                        more, more_size = tree(beside)
+                        paths += more
+                        size += more_size
+                    found.append((os.path.getmtime(transcript), size, home, paths))
+                for transcript in glob.glob(os.path.join(home, "projects", "*", "chats", "*.jsonl")):
+                    if real_file(transcript):
+                        found.append((os.path.getmtime(transcript), os.path.getsize(transcript), home, [transcript]))
+            folders = ("sessions", "archived_sessions")
+            if not codex:
+                folders += (os.path.join(".factory", "sessions"),)
+            for folder in folders:
                 folder_root = os.path.join(home, folder)
                 if not real_dir(folder_root):
                     continue
@@ -298,6 +304,8 @@ def conversations():
                 index_path = os.path.join(home, index_name)
                 if real_file(index_path):
                     found.append((os.path.getmtime(index_path), os.path.getsize(index_path), home, [index_path]))
+            if codex:
+                continue
             for state_entry in glob.glob(os.path.join(home, "session-state", "*")):
                 if real_dir(state_entry):
                     paths, size = tree(state_entry)
@@ -328,7 +336,35 @@ def newest_conversations():
 `;
 
 /** `scouts`: the move takes along the DAEX Scouts that live on the computer (`MOVE_SCOUTS_PY`). An app's own move never asks for it. */
-export type MoveCommandOptions = { scouts?: boolean };
+export type MoveCommandOptions = { scouts?: boolean; runner?: boolean };
+
+/**
+ * Managed folder contents live outside ~/Projects. Bring the copy records and
+ * pending apply journals too. The caller retains the acknowledged base. Omit
+ * account data, incoming uploads, relay staging and the rebuildable index.
+ */
+const MOVE_RUNNER_PY = `
+def runner_parts():
+    for home in (".ade", ".daex"):
+        root = os.path.join(HOME, home, "remote-work")
+        if not real_dir(os.path.join(HOME, home)) or not real_dir(root):
+            continue
+        for family, key_length in (("folders", 24), ("targets", 64)):
+            parent = os.path.join(root, family)
+            if not real_dir(parent):
+                continue
+            for key in os.listdir(parent):
+                item = os.path.join(parent, key)
+                if len(key) != key_length or not re.fullmatch("[0-9a-f]+", key) or not real_dir(item):
+                    continue
+                parts = ["folder.json", "files"] if family == "folders" else ["workspace.json", "setup"]
+                if real_dir(os.path.join(item, "state")):
+                    parts.append("state/workspace-apply")
+                for part in parts:
+                    name = os.path.join(item, part)
+                    if real_dir(name) or real_file(name):
+                        yield "./" + os.path.relpath(name, HOME)
+`;
 
 /**
  * The Scouts' part of DAEX's own data, for a move of a computer that is home
@@ -388,7 +424,7 @@ def scout_archives():
  * old computer goes (`moveCopyProblem`).
  *
  * `~/.ade` stays behind: it holds ADE's identity and every sign-in. But a chat
- * on one of ADE's own accounts (a Claude pass, an added account, a preset or
+ * on one of ADE's own accounts (a retired Claude account, an added account, a preset or
  * route) keeps its agent's conversation in that account's home under
  * `~/.ade/provider-homes`, and without it the agent can't resume its own
  * session on the new machine. So a second archive follows the first inside
@@ -415,7 +451,7 @@ SERVED = "${MOVE_SERVED_FILE}"
 if os.path.exists(SERVED):
     os.unlink(SERVED)
 
-${MOVE_HISTORY_PY}${options.scouts ? MOVE_SCOUTS_PY : ""}
+${MOVE_HISTORY_PY}${options.scouts ? MOVE_SCOUTS_PY : ""}${options.runner ? MOVE_RUNNER_PY : ""}
 def pack_history():
     """A gzipped archive of the newest conversations that fit and its entries, or (None, 0)."""
     archive = None
@@ -489,11 +525,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
             names.join()
             code = proc.wait()
             served["code"] = max(served["code"], code if code >= 0 else 128 - code)
-        send_tar(EXCLUDE, ["."])
+        # Claude, Codex and Antigravity sign in per computer. Limit these globs
+        # to their config roots so projects/-repo-credentials and .codex/sessions/
+        # (and archived_sessions/) keep their history. The root .claude.json can
+        # advertise an oauthAccount without credentials. Managed provider homes
+        # go only through pack_history's explicit list.
+        send_tar(EXCLUDE, ["."], [
+            "--anchored", "--no-wildcards-match-slash",
+            "--exclude=./.claude.json", "--exclude=./.claude/.credentials.json", "--exclude=./.claude/*credentials*", "--exclude=./.claude/*oauth*",
+            "--exclude=./.gemini/antigravity-cli/antigravity-oauth-token*",
+            "--exclude=./.codex/auth.json", "--exclude=./.codex/*auth*", "--exclude=./.codex/*credentials*",
+            "--no-anchored", "--wildcards-match-slash",
+        ])
         for data in ("./.ade/project-data", "./.daex/project-data"):
             if real_dir(os.path.join(HOME, data)):
                 send_tar([data + "/project_*", data + "/.lock*"], [data])
-${options.scouts ? `        for left, paths in scout_archives():
+${options.runner ? `        parts = list(runner_parts())
+        if parts:
+            send_tar([], parts)
+` : ""}${options.scouts ? `        for left, paths in scout_archives():
             send_tar(left, paths, WHOLE_PATH)
 ` : ""}        if history:
             try:
@@ -568,7 +618,7 @@ export function moveFitStartCommand(jobId: string, options: MoveCommandOptions =
   const script = `
 import glob, os, re, stat, subprocess
 HOME = "/home/node"
-${MOVE_HISTORY_PY}${options.scouts ? MOVE_SCOUTS_PY : ""}
+${MOVE_HISTORY_PY}${options.scouts ? MOVE_SCOUTS_PY : ""}${options.runner ? MOVE_RUNNER_PY : ""}
 SKIP = {os.path.join(HOME, name) for name in ${JSON.stringify(MOVE_LEFT_BEHIND)}}
 
 def measure(root):
@@ -618,7 +668,10 @@ ${options.scouts ? `def measure_listed(exclude, paths):
 ` : ""}total = measure(HOME)
 for data in (".ade", ".daex"):
     total += measure(os.path.join(HOME, data, "project-data"))
-${options.scouts ? `for left, paths in scout_archives():
+${options.runner ? `for part in runner_parts():
+    item = os.path.join(HOME, part)
+    total += measure(item) + 4096 if real_dir(item) else -(-os.path.getsize(item) // 4096) * 4096
+` : ""}${options.scouts ? `for left, paths in scout_archives():
     total += measure_listed(left, paths)
 ` : ""}try:
     for path in {path for _home, paths in newest_conversations() for path in paths}:
@@ -719,6 +772,27 @@ export function moveCopyStateOf(stdout: string): MoveCopyState {
 
 /** On the old computer: what the serve sent, once it sent all of it. */
 export const MOVE_SERVED_COMMAND = `cat ${MOVE_SERVED_FILE} 2>/dev/null`;
+/**
+ * On the old computer, before its delete: what it sent (`MOVE_SERVED_FILE`),
+ * but only while its DAEX is still held from before the copy and has not run
+ * since, so nothing it did is missing on the new one. Else nothing. A second
+ * copy that is still being sent has removed the file, and a restart of the
+ * computer has emptied /tmp.
+ */
+export const MOVE_STILL_HELD_COMMAND = [
+  'held="$ADE_HOME/brain.paused"',
+  `if [ -f "$held" ] && [ -f ${MOVE_SERVED_FILE} ] && [ ! ${MOVE_SERVED_FILE} -ot "$held" ] && ! pgrep -f "[s]erve --socket $ADE_HOME/sock/ade.sock" >/dev/null 2>&1; then cat ${MOVE_SERVED_FILE}; fi`,
+].join("\n");
+/** Whether `MOVE_STILL_HELD_COMMAND` says that the old computer is still held, and that it could send every file. */
+export function moveStillHeld(stdout: string): boolean {
+  try {
+    const served = JSON.parse(stdout) as { entries?: unknown; code?: unknown } | null;
+    // tar's 1 is "a file changed while it was read"; 2 and more left files out (`moveCopyProblem`).
+    return typeof served?.entries === "number" && typeof served.code === "number" && served.code <= 1;
+  } catch {
+    return false;
+  }
+}
 /** On the new computer: how many entries it unpacked. */
 export const MOVE_RECEIVED_COMMAND = `cat ${MOVE_RECEIVED_FILE} 2>/dev/null`;
 
@@ -986,6 +1060,10 @@ export function pushWorkCommand(check: boolean, options: { afterPush?: boolean }
 
 /** One lane as `ade cloud push-work` left it (`CloudPushWorkLane` in the CLI). */
 export type PushWorkLane = {
+  /** What the line is, the project of several it is in, and its count of changed files. An older DAEX leaves them out. */
+  kind?: string;
+  projectName?: string;
+  files?: number;
   laneId: string;
   laneName: string;
   branchRef: string;
@@ -1014,6 +1092,9 @@ export function readPushWorkTally(stdout: string): { pushed: number; failed: num
         const lane = entry as Record<string, unknown>;
         if (typeof lane.laneId !== "string") return [];
         return [{
+          ...(typeof lane.kind === "string" ? { kind: lane.kind } : {}),
+          ...(typeof lane.projectName === "string" ? { projectName: lane.projectName } : {}),
+          ...(typeof lane.files === "number" ? { files: lane.files } : {}),
           laneId: lane.laneId,
           laneName: typeof lane.laneName === "string" ? lane.laneName : "",
           branchRef: typeof lane.branchRef === "string" ? lane.branchRef : "",
@@ -1133,4 +1214,23 @@ export function handCopyJoinCommand(launchId: string, joinCode: string, signInOf
     'find "$ADE_HOME/secrets" -maxdepth 1 -name credentials.json.enc.lock -mmin +1 -delete 2>/dev/null || true',
     "echo handed",
   ].join("\n");
+}
+
+/** `$ADE_HOME/bin` holds the newer ADE; ADE on the computer answers a few seconds after a start. Shared by every server-run command on a computer. */
+export const commandWith = (...lines: string[]) => [
+  'export PATH="$ADE_HOME/bin:$PATH"',
+  'i=0; until ade projects list --json >/dev/null 2>&1 || [ "$i" -ge 25 ]; do sleep 1; i=$((i+1)); done',
+  ...lines,
+].join("\n");
+
+/** The JSON a `--json` command printed: its `result`, or the object itself. Null when unreadable. */
+export function readResult(stdout: string): Record<string, unknown> | null {
+  try {
+    const parsed = JSON.parse(stdout.trim()) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const record = parsed as Record<string, unknown>;
+    return (record.result && typeof record.result === "object" && !Array.isArray(record.result) ? record.result : record) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
 }

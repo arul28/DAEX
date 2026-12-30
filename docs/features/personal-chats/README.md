@@ -42,6 +42,7 @@ connected computer; a person with no computer online sees none.
 | `…/personalChats/personalAgentChatApi.ts` | Re-points the pane's `agentChat` API at `personalChats.*`; unsupported actions refuse instead of reaching a project runtime. |
 | `…/personalChats/ProjectlessSidebar.tsx`, `railModel.ts`, `RailRows.tsx`, `railMenu.ts`, `useRailActions.ts`, `rail.css`, `sessionHelpers.ts` | The conversation rail ([its sections](../bots/README.md)): Pinned, groups, ungrouped scouts and chats; search; multi-select and batch menus; rename, pin, mute, move to group, archive, delete. And its helpers. |
 | `apps/desktop/src/renderer/components/chat/agentChatApi.tsx` | `ChatPaneScope` / `useAgentChatApi`; no scope means project chat. |
+| `apps/desktop/src/renderer/components/chat/personalDraftIsolation.ts` | Account-owner key partitioning, read/write guards, delayed-save flush policy, cross-window event guards, and first-send retirement for unsent personal New Chat (`personal:draft`) and Browser dock (`personal:browser-dock-draft`) drafts. |
 | `apps/desktop/src/renderer/components/chat/chatSurfaceTheme.ts` | Provider accent (`effectiveChatAccent`, `chatAccentContrast`). |
 | `apps/desktop/src/renderer/components/app/` | `/chats` route and the machine-level Chats tab (`personalChatsTabOpen` in `state/appStore.ts`, rendered by `ShellNavTab.tsx`). |
 | `apps/desktop/src/renderer/state/lastOpenChat.ts` | The last open chat per machine. |
@@ -183,6 +184,84 @@ row's id is machine + session id, and every row action names its machine in
 a **new** chat runs; nothing on the page moves the window's project tab. The
 Browser tab's docked chat runs on the window's machine, so "Open in the
 Browser tab" is offered only for that machine's chats.
+
+On web, `activateChats` records each selection at the click. Only the newest
+choice can activate a machine, even if the connections finish out of order.
+A live machine can become active while its project catalog is still loading.
+While a new connection is pending, Send is disabled for the draft. An open
+chat keeps its own destination. Opening Home or a project, cancelling or
+signing out supersedes the pending choice. A project switch already sent
+to the host may finish, but it cannot take focus after a newer choice.
+
+Desktop keeps the selected computer through a disconnect or a restart.
+Until it reconnects, the draft keeps its attachments and selections. The
+picker lets the user explicitly choose another computer. A personal draft
+saved by an older version may name only the window's project as the file
+owner. Keep those files visible by name and require reattachment before
+previewing or sending them. A project pin cannot identify their computer.
+
+An unsent draft stays mounted across machine changes. The file owner in
+`ChatPaneScope.attachmentBinding` identifies the computer that holds the
+files. Use this binding only for files. `useDraftAttachmentTransfer` copies
+them to the new machine and blocks Send until they arrive. Pending uploads
+can finish on the original machine and transfer from there. If the new
+destination already owns other files in the draft, retry the late upload
+on that destination. Finish moving all files before saving or reverting an
+image edit. Capture a new screenshot if the machine changes during a capture
+or crop.
+
+Once a first message is sending, its destination stays fixed. Switching
+computers opens a separate pane. The first chat joins the list when ready
+without taking focus. Once the computer accepts the message, the new pane
+clears the original prompt only if it is still unchanged. A transfer can
+change a file's path without changing the draft. Editing a file or typing
+a new prompt keeps the draft. Switching accounts cancels pending delivery
+before dispatch, including messages waiting behind a send in an existing
+chat. Pending personal messages leave the queue display when the account
+changes. A delayed save from the previous account cannot overwrite a new
+edit. A request already sent can still finish. When the first message is
+accepted, windows on the same account clear matching text, attachments and
+context, even if a second window reopened the draft. Identical text retyped
+in a different window can still match. Owner-scoped personal drafts use a single
+`work-start` key (no compatibility mirror keys). After an account change,
+cleanup requires the exact saved record tracked by the submitting window and
+leaves the current account's composer alone.
+
+Unsent personal New Chat (`personal:draft`) and Browser dock
+(`personal:browser-dock-draft`) drafts, along with desktop's remembered
+new-chat machine (`ade.chats.draftMachine.v1:<owner>`), are isolated per
+account owner in renderer `localStorage` (`personalDraftIsolation.ts`):
+
+- **Signed-in accounts** store under `personal:account:<encodedUserId>`
+  using a single `work-start` key (no `:chat` or `:cli` mirror keys) and stamp
+  `draftOwner` on the payload. Same-owner switching, restarts, and A → B → A
+  switches preserve drafts, attachments, file-owner bindings, and machine
+  selections for each account independently.
+- **Signed-out** desktop sessions use an isolated `personal:signed-out`
+  bucket; signed-out web sessions keep no persistent storage key.
+- **Unknown or loading** identities (`accountScope() === undefined`) never
+  read from or write to storage and cannot adopt another owner's or unowned
+  legacy data. Edits, attachments, and early machine picks made before the
+  first identity resolves stay in window-local memory only (surviving leaving
+  and returning to Chats while still unknown). When the first identity
+  resolves, window-local input merges with that first owner's stored draft via
+  unsent-merge semantics (`draftWithUnsent`) and never merges across different
+  known accounts. Keyless first sends started while unknown stay out of
+  first-identity hydration and clear window-local memory once released; on ACK
+  they never claim or retire a `localStorage` key (protecting preexisting or
+  other-window identical text), and on rejection they restore once at the right
+  destination without replaying sends or crossing accounts.
+- **Unowned legacy keys** (`personal` root with `personal:draft` or
+  `personal:browser-dock-draft` across `work-start`, `chat`, and `cli`, plus
+  unscoped `ade.chats.draftMachine.v1`) remain intact in `localStorage` and
+  are never read, overwritten, deleted, auto-assigned, or seeded into session
+  draft presence.
+- **Sign-out and account switches** cancel pending debounce timers, flush an
+  unsaved edit only to the outgoing owner's own key, clear live composer state
+  and in-memory draft caches synchronously, remount the personal composer input
+  so native undo (`Ctrl+Z`) cannot resurrect the previous account's text, and
+  ignore cross-account `storage` and unsent-restore events. Saved Work drafts
+  (`prompt_stashes`) and host storage are unchanged.
 
 The Chats tab is machine-level: `personalChatsTabOpen` (session-only) holds its
 existence, the route its active state. The page reopens the last open chat per

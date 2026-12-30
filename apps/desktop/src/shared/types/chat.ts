@@ -17,9 +17,14 @@ export type AcpToolKind =
 
 import type { CodexAccessProgram, CodexDaybreakAvailability } from "../codexDaybreak";
 import type { HarnessPreset } from "../harnessPresets";
+import { parseConnectionChange, type ConnectionHarness, type ConnectionId, type ConnectionSelection } from "../connectionPreferences";
+import { decodeConnectionRoute } from "../connectionRoute";
+import { isUuid } from "../uuid";
+import { nativeKeyProvider } from "./apiCredentials";
 import type { CodexVoicePreferences } from "../codexVoice";
 import type { ModelManifest } from "../modelManifest";
 import type { OpenCodeFastRoutes } from "../modelRegistry";
+import type { OpenCodeHouseProviderId } from "../opencodeProviders";
 import type { T3Model } from "../t3Model";
 import type { AdeCardPayload } from "../adeCard";
 import type { ChatErrorPresentation } from "../chatErrorPresentation";
@@ -28,14 +33,14 @@ import type { ClaudePromptCache } from "../claudePromptCache";
 import type { ClaudePluginLoadError } from "../claudeAgentSdkFields";
 import type { ClaudePluginUiSnapshot } from "../claudePluginUi";
 import type { CopilotShellAuthPrompt } from "../copilotShellAuth";
-import type { PrWatchArmedBy, PrWatchMode, PrWatchState, SessionActivePrWatch } from "../prWatch";
+import type { PrWatchArmedBy, PrWatchChange, PrWatchMode, PrWatchState, PrWatchStopReason, SessionActivePrWatch } from "../prWatch";
 import type { SessionWorkGroup } from "../workGroups";
 import type { SessionLeadConfig } from "../lead";
 import type { AgentChatFallbackChain, AgentChatFallbackChainState, AgentChatPortableFallbackPlace } from "../chatFallbackChain";
 import type { ModelId, UpdateChatContinueHold } from "./core";
 import type { CtoCapabilityMode, CtoTidySummary } from "./cto";
 import type { FileDiff } from "./git";
-import type { LaneGitHubIssue, LaneLinearIssue, SessionLinearIssueLink } from "./lanes";
+import type { LaneGitHubIssue, LaneLinearIssue, SessionLinearIssueLink, SessionGitHubIssueLink, SessionJiraIssueLink } from "./lanes";
 import type { LaneJiraIssue } from "./jira";
 import type { AdeRecoveryErrorCode } from "./recovery";
 import type { SessionBackgroundWork } from "../sessionCanonicalState";
@@ -616,8 +621,10 @@ export type AgentChatSpawnKind = (typeof AGENT_CHAT_SPAWN_KIND_VALUES)[number];
  * detail — one shape both producer and every renderer consumer narrow off.
  */
 export type AgentChatSpawnCompletion = {
-  /** A child explicitly left routine progress in a chat parent's transcript. */
+  /** A child left routine progress in a chat parent's transcript without waking it. */
   quietProgress?: true;
+  /** Set only when `quietProgress` was chosen automatically for an `on_milestone` Lead (never for explicit `--quiet-report`, Stop, or `peer`). Receivers re-evaluate against the parent's current Lead mode. */
+  milestoneQuiet?: true;
   /** The child asked to wake its Lead now (`daex chat note --alert-parent`), so this is never folded as routine progress. */
   alertParent?: boolean;
   childSessionId: string;
@@ -626,6 +633,8 @@ export type AgentChatSpawnCompletion = {
   /** Child turn whose completion produced this delivery. Enables durable dedupe. */
   childTurnId?: string;
   status: "completed" | "failed" | "stopped";
+  /** A restart cut the turn off. Such stops come in a wave, so a Lead gets them as one wake. */
+  restartCut?: true;
   summary?: string;
   /**
    * Closed failure kind when `status === "failed"` (e.g. `"usage_limit"`,
@@ -864,7 +873,7 @@ export const HOST_CONTINUATION_REASON_LABEL: Readonly<Record<AgentChatHostContin
   cto_follow: "News from chats it follows",
   cto_reaction_action: "Acted on your reaction",
   cto_reaction_wake: "Noted your reaction",
-  continuity_recovery: `Rebuilt this chat's thread from ${BRAND.NAME} history`,
+  continuity_recovery: `Rebuilt this chat from ${BRAND.NAME} history`,
   plan_followup: "Sent your plan decision",
   background_work_ended: "A background job it was waiting on finished",
   background_work_lost: "Background work it was waiting on was lost",
@@ -1773,6 +1782,8 @@ export type AgentChatEventMetadata = Record<string, unknown> & {
   botReply?: AgentChatBotReplyMetadata;
   /** Marks a synthetic unattended turn started by ADE's durable scheduler. */
   scheduledWake?: AgentChatScheduledWakeMetadata;
+  /** Set only by the host on the queued row of a scheduled wake, which has not started its turn yet (`scheduledWake` marks the turn). */
+  queuedWake?: true;
   /** Rides a `subagent` completion delivery so the renderer can render its
    * typed completion divider whether it steers an active turn or wakes an idle chat. */
   spawnCompletion?: AgentChatSpawnCompletion;
@@ -1865,7 +1876,15 @@ export type AgentChatPrWatchWakeMetadata = {
   watchId: string;
   prId: string;
   githubPrNumber: number;
+  repoOwner?: string;
+  repoName?: string;
   mode: "watch" | "ship";
+  /** Set by PR Watch only when this wake delivers a `checks_passed` change. */
+  checksPassed?: true;
+  /** Structured change kinds delivered in this wake (e.g. `["remarks"]`, `["checks_passed"]`). */
+  changeKinds?: PrWatchChange["kind"][];
+  /** Set by PR Watch when this wake stops the watch (e.g. `"exhausted"`, `"merged"`, `"closed"`, `"unreadable"`). */
+  stopReason?: PrWatchStopReason;
   card: AdeCardPayload;
 };
 
@@ -1960,20 +1979,23 @@ export type AgentChatWorkflowProgress = {
  *
  * - `queued`: staged, or put back on the queue.
  * - Codex: `accepted` = the server took it into the live turn, then
- *   `processed` (the model read it) or `unprocessed` (the turn ended first).
+ *   `processed` (the model read it) or `unprocessed` (interrupted before receipt).
+ *   `unconfirmed` means the turn ended without a read receipt. Never auto-replay it.
  * - Cursor local, OpenCode, Pi: `accepted` = offered to the running turn
  *   ("Steering…"), then `inline` (the turn took it), `queued` (refused and
  *   staged), `delivered` (sent as its own turn), or `failed` (went nowhere).
  * - Claude: `inline` only.
  *
- * `queued` and `accepted` are the only unsettled states; see
+ * `queued`, `submitted` and `accepted` are the only unsettled states; see
  * `isSettledSteerDeliveryState` in `shared/chatTranscript.ts`.
  */
 export type AgentChatUserMessageDeliveryState =
   | "queued"
+  | "submitted" // Request sent, RPC acceptance unknown.
   | "accepted"
   | "processed"
   | "unprocessed"
+  | "unconfirmed"
   | "delivered"
   | "inline"
   | "failed";
@@ -2007,6 +2029,8 @@ export type AgentChatEvent =
       turnId?: string;
       steerId?: string;
       deliveryState?: AgentChatUserMessageDeliveryState;
+      /** Host receipt: this queued message opened its own Codex turn. */
+      codexQueuedOpening?: true;
       processed?: boolean;
       runtime?: AgentChatRuntime;
       /**
@@ -2152,6 +2176,11 @@ export type AgentChatEvent =
       parentItemId?: string;
       turnId?: string;
       status?: "running" | "completed" | "failed" | "interrupted";
+      /**
+       * `result` says how far a tool that still runs is ("Exported 120 of
+       * 400"); it is not the tool's result. Sent live only, never stored.
+       */
+      progress?: true;
       structured?: unknown;
       toolResultMeta?: unknown;
       /** Web results/pages this tool returned (provider web tools). Bounded by the adapter. */
@@ -2315,6 +2344,10 @@ export type AgentChatEvent =
       errorInfo?: string | {
         category: "auth" | "rate_limit" | "budget" | "network" | "busy" | "unknown" | "agent_cli_missing" | "agent_cli_auth";
         code?: AdeRecoveryErrorCode;
+        /** The provider rejected a key. An OAuth retry cannot fix this. */
+        credentialFailure?: "invalid_api_key";
+        /** The routine owns the retry. Never replay this as a user message. */
+        scheduledRoutineId?: string;
         provider?: string;
         model?: string;
         presentation?: ChatErrorPresentation;
@@ -2863,6 +2896,8 @@ export type AgentChatEvent =
         text: string;
         attachments?: AgentChatFileRef[];
         contextAttachments?: AgentChatContextAttachment[];
+        /** DAEX or another agent wrote it, not the person. */
+        automatic?: true;
       }>;
       turnId?: string;
     }
@@ -3254,6 +3289,8 @@ export type AgentChatEvent =
       reasoningEffort?: string | null;
       /** Sent with the five above (`AgentChatSession.fellBackToModelId`); null when none. */
       fellBackToModelId?: string | null;
+      /** Null clears the previous route's recovery state. Omitted means unchanged. */
+      openCodeRecovery?: OpenCodeRecovery | null;
       // Permission/interaction mode fields — emitted when a client (e.g. iOS)
       // changes the mode via updateSession so other renderers patch their
       // composer state without waiting for a turn-lifecycle event. All optional
@@ -3484,6 +3521,11 @@ export type AgentChatEventHistorySnapshot = {
    */
   unavailable?: boolean;
   /**
+   * The host's clock when it read this. A client whose clock differs counts a
+   * card's time limit against it (`hostClock.ts`). Older hosts omit it.
+   */
+  capturedAt?: string;
+  /**
    * Byte offset in the transcript file where the hydrated tail window began.
    * Pass it as `beforeOffset` to `getChatEventHistoryPage` to page older
    * history. Null/undefined when the session had no transcript file or the
@@ -3546,8 +3588,8 @@ export type AgentChatEventHistoryPage = {
   /**
    * The chat's `historyGeneration` when this page was read. A page whose
    * generation differs from the client's cached one belongs to a rewritten
-   * history. Omitted by hosts that predate it and for scopes that do not track
-   * one (personal and cross-project quick looks).
+   * history. Omitted by hosts that predate it, and by the quick look at another
+   * project's chat.
    */
   historyGeneration?: number;
   /**
@@ -3687,6 +3729,8 @@ export type SpawnLineageSessionFields = {
   subagentTakeoverPromptShownAt?: string | null;
   /** True only for an explicit takeover. Older peers lack this distinction. */
   reportingTakenOver?: boolean;
+  /** Restored from a copy that didn't say whether the person took it over; `reportingTakenOver` ends it. */
+  takeoverUnknown?: boolean;
   /**
    * False when the parent is gone, or is neither a chat nor a tracked agent
    * CLI (a CLI parent is woken at its prompt). Renderers hide
@@ -3922,6 +3966,24 @@ export type PersonalAttachmentRootsField = {
   attachmentRoots?: string[];
 };
 
+/** Host-reported recovery options for a paid native OpenCode chat. No key material. */
+export type OpenCodeRecovery = {
+  state: "reconnect" | "connected" | "fork";
+  source: OpenCodeHouseProviderId;
+  modelId: string;
+  selectionId?: string;
+  keyVersion?: string;
+  /** Earlier failed turns belong to the previous connection. */
+  reconnectedAt?: string;
+};
+
+/** A person's explicit Console key choice. Null means the chat had no prior revision. */
+export type OpenCodeReconnect = {
+  openCodeSelection: { source: OpenCodeHouseProviderId; id: `api:${string}`; keyVersion: string };
+  connectionKeyVersion: string;
+  previousKeyVersion: string | null;
+};
+
 export type AgentChatSession = PersonalAttachmentRootsField & {
   id: string;
   laneId: string;
@@ -3929,6 +3991,7 @@ export type AgentChatSession = PersonalAttachmentRootsField & {
   /** Runtime-facing model token (CLI shortId or direct API model id), persisted as a plain string for compatibility. */
   model: string;
   modelId?: ModelId;
+  openCodeRecovery?: OpenCodeRecovery;
   /** Completed model/provider transitions, oldest first. */
   modelHandoffHistory?: AgentChatModelHandoff[];
   /**
@@ -4002,6 +4065,12 @@ export type AgentChatSession = PersonalAttachmentRootsField & {
    * `presetId` in practice; both are ids into stores, never the secret.
    */
   credentialId?: string;
+  /** An explicit Google sign-in cannot resume on Agent Platform. */
+  antigravityGoogle?: true;
+  /** Revision confirmed for this session's native key or OpenCode provider. */
+  connectionKeyVersion?: string;
+  /** Explicit OpenCode login or Console plan. Generic providers use the model ID. */
+  openCodeSelection?: import("../connectionPreferences").ConnectionSelection;
   piProfileId?: string | null;
   piProviderId?: string | null;
   piModelId?: string | null;
@@ -4011,6 +4080,8 @@ export type AgentChatSession = PersonalAttachmentRootsField & {
   /** Muse Code MSP session id (UUIDv7) used for `session/resume` and CLI handoff. */
   museSessionId?: string | null;
   droidPermissionMode?: AgentChatDroidPermissionMode;
+  /** Copilot GitHub OAuth account for this chat. Use credentialId for a PAT instead. */
+  githubUserId?: number;
   copilotPermissionMode?: AgentChatCopilotPermissionMode;
   copilotContextTier?: AgentChatCopilotContextTier;
   copilotAutoTier?: AgentChatCopilotAutoTier | null;
@@ -4074,6 +4145,8 @@ export type AgentChatSession = PersonalAttachmentRootsField & {
   botId?: string;
   surface?: AgentChatSurface;
   personalProfile?: AgentChatPersonalProfile;
+  /** A child or handoff of an unattended session, even after the parent is gone. */
+  inheritedUnattended?: true;
   automationId?: string | null;
   automationRunId?: string | null;
   capabilityMode?: CtoCapabilityMode;
@@ -4210,6 +4283,7 @@ export type AgentChatSessionSummary = PersonalAttachmentRootsField & {
   provider: AgentChatProvider;
   model: string;
   modelId?: ModelId;
+  openCodeRecovery?: OpenCodeRecovery;
   /** Completed model/provider transitions, oldest first. */
   modelHandoffHistory?: AgentChatModelHandoff[];
   /**
@@ -4281,6 +4355,8 @@ export type AgentChatSessionSummary = PersonalAttachmentRootsField & {
   presetId?: string;
   /** API credential this row's session launched under, when there is one. */
   credentialId?: string;
+  connectionKeyVersion?: string;
+  openCodeSelection?: import("../connectionPreferences").ConnectionSelection;
   piProfileId?: string | null;
   piProviderId?: string | null;
   piModelId?: string | null;
@@ -4289,6 +4365,8 @@ export type AgentChatSessionSummary = PersonalAttachmentRootsField & {
   /** Muse Code MSP session id (UUIDv7) used for `session/resume` and CLI handoff. */
   museSessionId?: string | null;
   droidPermissionMode?: AgentChatDroidPermissionMode;
+  /** Copilot GitHub OAuth account for this chat. Use credentialId for a PAT instead. */
+  githubUserId?: number;
   copilotPermissionMode?: AgentChatCopilotPermissionMode;
   copilotContextTier?: AgentChatCopilotContextTier;
   copilotAutoTier?: AgentChatCopilotAutoTier | null;
@@ -4352,6 +4430,7 @@ export type AgentChatSessionSummary = PersonalAttachmentRootsField & {
   parentIdentityKey?: string | null;
   surface?: AgentChatSurface;
   personalProfile?: AgentChatPersonalProfile;
+  inheritedUnattended?: true;
   automationId?: string | null;
   automationRunId?: string | null;
   capabilityMode?: CtoCapabilityMode;
@@ -4430,6 +4509,8 @@ export type AgentChatSessionSummary = PersonalAttachmentRootsField & {
   sideChatAsksMain?: boolean;
   /** Earliest armed, unpaused schedule for this chat. */
   nextWakeAt: string | null;
+  /** Short human-readable purpose of the earliest armed, unpaused schedule, when known. */
+  nextWakePurpose?: string | null;
   /**
    * The chat's live PR watches, from the machine that runs them. Absent when no
    * watch is live, or from an older host; such a row reads as it did before.
@@ -4518,6 +4599,20 @@ export type AgentChatSessionSummary = PersonalAttachmentRootsField & {
   scheduledWorkPaused?: boolean;
   /** KV-backed durable schedules. This is the management source of truth. */
   scheduledWork?: AgentChatScheduledWorkItem[];
+  /** Device time when a local schedule change was acknowledged, until a live read replaces it. */
+  scheduledWorkConfirmedAtMs?: number;
+  /** Read with scheduledWork. Only scheduler-created actions are guaranteed
+   * to be present before their transcript announcement. */
+  scheduledWorkCoverage?: {
+    /** Omitted while unloaded, when the persisted transcript cursor can lag. */
+    throughSequence?: number;
+    /** False when the device cache had to omit active timers. */
+    complete: boolean;
+    /** Host clock at scheduler startup or the latest transition in this chat. */
+    changedAt: number;
+    /** Host time in milliseconds, keyed by timer ID, from retained scheduler history. */
+    endedAt: Record<string, number>;
+  };
   threadId?: string;
   continuityRecovery?: AgentChatContinuityRecovery;
   recoveredFromSessionId?: string;
@@ -4712,6 +4807,8 @@ export type AgentChatKillDroidWorkerArgs = {
 };
 
 export type AgentChatSessionCapabilities = {
+  /** Only a host that can bind a CLI handoff to the exact payer may advertise this. */
+  handoffConnectionSupport?: 1;
   supportsSubagentInspection: boolean;
   supportsSubagentControl: boolean;
   supportsReviewMode: boolean;
@@ -4971,7 +5068,7 @@ export type AgentChatMainTranscriptArgs = {
  */
 export type AgentChatSubagentTranscriptMessage = AgentChatClaudeSessionMessage;
 
-export type AgentChatModelInfo = {
+export type AgentChatModelInfo = import("../apiConnections").ApiModelMetadata & {
   id: string;
   displayName: string;
   description?: string | null;
@@ -5342,6 +5439,14 @@ export type AgentChatPermissionPolicy = {
 };
 
 export type AgentChatCreateArgs = PersonalAttachmentRootsField & {
+  /** Retry, restore, or unattended work must keep the original billing route. */
+  disableAutomaticApiKey?: boolean;
+  /** Revision picked for a native key here or an OpenCode API connection. */
+  connectionKeyVersion?: string;
+  /** Native OpenCode account or paid Console plan chosen for this launch. */
+  openCodeSelection?: import("../connectionPreferences").ConnectionSelection;
+  /** Revision selected by a Cloud launch. Never substitute a replacement while setting up the chat. */
+  cloudKeyVersion?: string;
   /** Who made the call; see `AgentChatRuntimeActor`. Absent means a person. */
   runtimeActor?: AgentChatRuntimeActor;
   /**
@@ -5410,6 +5515,8 @@ export type AgentChatCreateArgs = PersonalAttachmentRootsField & {
   /** Muse Code MSP session id (UUIDv7) used for `session/resume` and CLI handoff. */
   museSessionId?: string | null;
   droidPermissionMode?: AgentChatDroidPermissionMode;
+  /** Copilot GitHub OAuth account for this chat. Use credentialId for a PAT instead. */
+  githubUserId?: number;
   copilotPermissionMode?: AgentChatCopilotPermissionMode;
   copilotContextTier?: AgentChatCopilotContextTier;
   copilotAutoTier?: AgentChatCopilotAutoTier | null;
@@ -5428,6 +5535,7 @@ export type AgentChatCreateArgs = PersonalAttachmentRootsField & {
   botId?: string;
   surface?: AgentChatSurface;
   personalProfile?: AgentChatPersonalProfile;
+  inheritedUnattended?: true;
   automationId?: string | null;
   automationRunId?: string | null;
   openInUi?: boolean;
@@ -5554,7 +5662,7 @@ export type AgentChatPrewarmDraftResult = {
     | "provider_not_supported";
 };
 
-export type AgentChatImportExternalSessionArgs = {
+export type AgentChatImportExternalSessionArgs = Pick<AgentChatCreateArgs, "automationId" | "automationRunId" | "surface"> & {
   provider: AgentChatImportProvider;
   externalSessionId: string;
   laneId: string;
@@ -5646,7 +5754,10 @@ export type AgentChatCliLaunchProvider =
  * issue through `ade linear`. The kickoff prompt is submitted to the agent on
  * launch. Provider/model/permission build the startup command server-side.
  */
-export type AgentChatLaunchCliArgs = {
+export type AgentChatLaunchCliArgs = Pick<AgentChatCreateArgs,
+  "automationId" | "automationRunId" | "surface" | "connectionKeyVersion" | "openCodeSelection" | "cloudKeyVersion" | "disableAutomaticApiKey"
+> & {
+  inheritedUnattended?: true;
   /** Codex only: "ultrafast" asks for Ultrafast when Fast is on. */
   fastTier?: "ultrafast" | null;
   laneId: string;
@@ -5665,6 +5776,12 @@ export type AgentChatLaunchCliArgs = {
   musePermissionMode?: AgentChatMusePermissionMode | null;
   /** Devin's own terminal mode; wins over `permissionMode` (the word cannot carry Ask). */
   devinPermissionMode?: AgentChatDevinPermissionMode | null;
+  /** Native history is resolved on the owning computer. No prompt is sent. */
+  nativeChat?: { sessionId: string; mode: "resume" | "fork" };
+  /** Start an independent CLI with the owning computer's compact transcript and this first message. */
+  transcriptChat?: { sessionId: string; message: string };
+  /** A retry of one confirmed continuation should open the same terminal. */
+  continuationRequestId?: string;
   /** Prompt submitted to the CLI agent once it starts. */
   kickoffPrompt: string;
   /** Linear issues to attach to the new session before spawn. */
@@ -5760,10 +5877,21 @@ export function providerSupportsCrossMachineHandoffFork(provider: string | null 
     && (CROSS_MACHINE_HANDOFF_FORK_PROVIDERS as readonly string[]).includes(provider);
 }
 
-export type AgentChatHandoffArgs = {
+/** A chat exists even though the host could not confirm the first dispatch. */
+export const CLI_HANDOFF_CREATED_WARNING = "The handoff created a chat. Check it in Work before sending again.";
+
+export type AgentChatHandoffArgs = Pick<AgentChatCreateArgs, "automationId" | "automationRunId" | "surface" | "githubUserId"> & {
   sourceSessionId: string;
   targetModelId: ModelId;
+  /** A person's explicit choice for this CLI handoff. Free models carry no payer. */
+  targetConnection?: ConnectionSelection & { harness: ConnectionHarness };
+  /** Reuse this UUID when retrying the same CLI handoff, including a free model. */
+  handoffRequestId?: string;
+  /** Only a direct route matching targetConnection and the unmodified raw targetModelId. */
+  targetPresetId?: string;
   mode?: "brief" | "fork";
+  /** Only for an explicit fork to the selected paid OpenCode model. */
+  openCodeReconnect?: OpenCodeReconnect;
   /**
    * Lane for the new chat. Both brief and fork handoffs may target any active
    * lane in the same project (the renderer creates a new lane first when the
@@ -5816,6 +5944,47 @@ export type AgentChatHandoffArgs = {
   acpPermissionMode?: AgentChatAcpPermissionMode;
   acpConfigSnapshot?: AgentChatAcpConfigSnapshot | null;
 };
+
+/** Validate before either transport can trim a model or drop a second payer.
+ * The destination still checks the session, machine, sign-in and live revision. */
+export function parseHandoffConnection(value: Record<string, unknown>): AgentChatHandoffArgs["targetConnection"] {
+  const { targetConnection, targetPresetId, targetModelId, sourceSessionId, handoffRequestId } = value;
+  if (targetConnection === undefined && targetPresetId === undefined && handoffRequestId === undefined) return undefined;
+  const invalid = () => new Error("Choose one account or key and its exact model for this CLI handoff.");
+  if (!isUuid(handoffRequestId) || handoffRequestId !== handoffRequestId.toLowerCase() || handoffRequestId[14] !== "4"
+    || typeof sourceSessionId !== "string" || !sourceSessionId || sourceSessionId.trim() !== sourceSessionId
+    || typeof targetModelId !== "string" || !targetModelId || targetModelId.trim() !== targetModelId
+    || (value.mode !== "brief" && value.mode !== "fork")
+    || (value.surface !== undefined && value.surface !== "work")
+    || Object.keys(value).some(key => value[key] !== undefined && ![
+      "sourceSessionId", "targetModelId", "targetConnection", "targetPresetId", "mode", "surface", "handoffRequestId",
+      "handoffNote", "reasoningEffort", "fastMode", "codexFastMode", "permissionMode", "targetLaneId",
+    ].includes(key))) throw invalid();
+  // The destination verifies a payer-free choice against its own free catalog.
+  if (targetConnection === undefined && targetPresetId === undefined) return undefined;
+  if (!targetConnection || typeof targetConnection !== "object" || Array.isArray(targetConnection)) throw invalid();
+  const choice = targetConnection as Record<string, unknown>;
+  if (Object.keys(choice).some(key => !["harness", "source", "id", "keyVersion"].includes(key))) throw invalid();
+  const parsed = parseConnectionChange({
+    kind: "default", machineKey: "__ade_cloud__", harness: choice.harness, selection: choice, forNewChats: false,
+  });
+  if (parsed?.kind !== "default") throw invalid();
+  const { harness, selection } = parsed;
+  const { id, keyVersion } = selection;
+  if (id.startsWith("api:")) {
+    const route = typeof targetPresetId === "string" && decodeConnectionRoute(targetPresetId);
+    if (!route || route.harness !== harness || `api:${route.id}` !== id
+      || route.revision !== keyVersion || route.model !== targetModelId) throw invalid();
+  } else {
+    if (targetPresetId !== undefined) throw invalid();
+    if (id.startsWith("key:")) {
+      const vendor = nativeKeyProvider(harness);
+      if (!vendor || id !== `key:${vendor}:default` || !keyVersion) throw invalid();
+    } else if (keyVersion !== undefined || !((harness === "antigravity" && id === "account:google")
+      || (harness === "copilot" && id === "account:github"))) throw invalid();
+  }
+  return { harness, ...selection };
+}
 
 export type AgentChatHandoffResult = {
   session: AgentChatSession;
@@ -5949,6 +6118,8 @@ export type AgentChatCrossMachineHandoffCapsule = {
   createdAt: string;
   source: {
     machineName: string;
+    /** Keep the unattended billing restriction even when the parent stays behind. */
+    inheritedUnattended?: true;
     /** Machine identity stamped by the source brain for return validation. */
     machineKey?: string;
     sessionId: string;
@@ -5991,6 +6162,8 @@ export type AgentChatCrossMachineHandoffCapsule = {
     reason?: string;
     runAt?: string;
     cron?: string;
+    /** Explicit IANA zone for a cron. Without one the destination uses its local clock. */
+    timeZone?: string;
     expiresAt?: string;
     paused?: boolean;
   }>;
@@ -6025,6 +6198,12 @@ export type AgentChatCrossMachineHandoffCapsule = {
     fileChanges: string[];
     commands: string[];
     errors: string[];
+  };
+  /** Full session links for destination launches. Older hosts carry only the brief below. */
+  issueLinks?: {
+    linear: SessionLinearIssueLink[];
+    jira: SessionJiraIssueLink[];
+    github: SessionGitHubIssueLink[];
   };
   linearIssues: Array<{
     identifier: string;
@@ -6118,10 +6297,17 @@ export type AgentChatCrossMachineCliMove = {
     droidPermissionMode?: AgentChatDroidPermissionMode | null;
     musePermissionMode?: AgentChatMusePermissionMode | null;
     devinPermissionMode?: AgentChatDevinPermissionMode | null;
-    /** A saved harness preset (synced with the account; a missing one falls back to the CLI's own sign-in). */
+    /** A saved harness preset. A restore must resolve it before launching. */
     presetId?: string | null;
+    /** Cloud rest saves carry the account slot and revision, never the key. */
+    credentialId?: "default";
+    nativeKeyVersion?: string;
+    /** The GitHub account of a Copilot CLI. The destination uses it or stops. */
+    githubUserId?: number;
+    requiresLocalKey?: true;
   };
-  /** The CLI's account, by its signed-in email (account ids are per machine). */
+  /** The signed-in workspace id, independent of the local instance id. */
+  accountId?: string | null;
   accountEmail?: string | null;
   /** The source row's goal (its first prompt), kept on the destination row. */
   goal?: string | null;
@@ -6149,12 +6335,17 @@ export type AgentChatCrossMachineRoute = {
   /** The source machine's copy of a saved preset, for a list not synced there yet. */
   presetSnapshot?: HarnessPreset;
   credentialId?: string;
+  /** Exact key revision: with `credentialId` for a native key, alone for the OpenCode key its model names. */
+  connectionKeyVersion?: string;
+  /** A Copilot chat's GitHub account. GitHub's own ID, the same on every computer. */
+  githubUserId?: number;
   /**
    * A Claude or Codex account. Account ids are per machine ("claude-2" can be
-   * another login elsewhere), so it travels as its signed-in email; null when
-   * the source never read it.
+   * another login elsewhere), so it travels as its signed-in email plus
+   * provider-level workspace/account id (when available) so two workspaces
+   * sharing one email never collide; null when the source never read it.
    */
-  account?: { email: string | null };
+  account?: { email: string | null; accountId?: string | null };
 };
 
 /** What a batch item's capsule says about its batch (`capsule.batchMove`). */
@@ -6204,6 +6395,8 @@ export type AgentChatCrossMachineArrival = {
   originSessionId: string;
   /** Local sequence before destination work starts, used to package only its transcript suffix. */
   localSequenceAtArrival: number;
+  /** Links carried from the origin. A return sends only additions made here. */
+  importedIssueKeys?: string[];
 };
 
 /** How the agent that asked for a move is related to the chat being moved. */
@@ -6428,6 +6621,15 @@ export type AgentChatValidateCrossMachineSourceArgs = {
 };
 
 export type AgentChatCrossMachineDestinationPreflightArgs = {
+  /** Route ids only. The destination checks its own stores, including on accept. */
+  targetPresetId?: string;
+  targetCredentialId?: string;
+  /** Exact revision of a native or OpenCode key. The destination must confirm it. */
+  targetConnectionKeyVersion?: string;
+  /** GitHub account of a Copilot chat or CLI. The destination must confirm it. */
+  targetGithubUserId?: number;
+  targetAccount?: boolean;
+  inheritedUnattended?: true;
   targetModelId: ModelId;
   sourceBranchRef: string;
   sourceHeadSha: string;
@@ -6453,6 +6655,12 @@ export type AgentChatCrossMachineDestinationPreflightArgs = {
 };
 
 export type AgentChatCrossMachineDestinationPreflightResult = {
+  /** Exact direct API choice verified here, including its key revision and raw model. */
+  connectionPresetId?: string;
+  /** Exact native or OpenCode key revision verified here. Absent on hosts that cannot verify it. */
+  connectionKeyVersion?: string;
+  /** Exact GitHub account verified here for Copilot. Absent on hosts that would use their default account. */
+  githubUserId?: number;
   providerAuthorized: boolean;
   modelAvailable: boolean;
   remoteBranchHeadSha: string | null;
@@ -6491,6 +6699,8 @@ export type AgentChatCrossMachineDestinationPreflightResult = {
    * source refuses a CLI move unless this is 1.
    */
   cliMoveSupport?: 1;
+  /** Imports structured issue links and PR settings before launch. */
+  issueLinkSupport?: 1;
   /**
    * This destination queues `capsule.heldMessages` on the moved chat. Absent
    * on older destinations, which would drop them, so the source refuses a
@@ -6882,6 +7092,10 @@ export type AgentChatCloudOverrides = {
 };
 
 export type AgentChatSendArgs = {
+  /** A Cloud launch retries its opener only on the selected key revision. */
+  cloudKeyVersion?: string;
+  /** Set by the host for calls made by an agent. */
+  runtimeActor?: AgentChatRuntimeActor;
   /** Compact as a separate turn before this message; false overrides Always for this send. */
   compactFirst?: boolean;
   sessionId: string;
@@ -7211,6 +7425,13 @@ export const CTO_CONTEXT_REFRESHED_STATUS = "cto_context_refreshed";
  */
 export const CLAUDE_ROOT_FULL_ACCESS_NOTICE_STATUS = "claude_root_full_access";
 
+/**
+ * `system_notice.status` of the line that says a Muse chat's switch to Plan or
+ * Read-only waits for the next message. It stays out of the turn's work log,
+ * because the person can still stop the running turn.
+ */
+export const MUSE_ACCESS_NEXT_TURN_NOTICE_STATUS = "muse_access_next_turn";
+
 /** Whether Claude can run with Full access as root on a machine (`chat.getRootFullAccess`). */
 export type AgentChatRootFullAccessState = {
   /** ADE runs as root there, outside a sandbox, so Claude needs the opt-in. */
@@ -7478,6 +7699,8 @@ export function ctoMayRunOn(provider: string): boolean {
 }
 
 export type AgentChatSteerArgs = {
+  /** Host-set origin of agent calls. */
+  runtimeActor?: AgentChatRuntimeActor;
   sessionId: string;
   /**
    * The turn this message may go into: a turn id (that turn must be the one
@@ -7639,6 +7862,10 @@ export type AgentChatScheduledWorkState = {
 };
 
 export type AgentChatScheduledWorkItem = {
+  /** Device cache only. Distinguishes long prompts with identical saved prefixes. */
+  savedPromptHash?: string;
+  /** A held row omitted from a clipped device copy still has its own read position. */
+  heldPosition?: { throughSequence?: number; changedAt: number };
   id: string;
   sessionId: string;
   kind: "wakeup" | "cron" | "loop";
@@ -7768,9 +7995,14 @@ export type AgentChatArmUpdateResumeResult = {
   settled?: Array<{ sessionId: string; reason: AgentChatUpdateResumeSettledReason }>;
 };
 
+/** What tells one schedule from another that has the same id. */
+export type AgentChatScheduledWorkIdentity = Pick<AgentChatScheduledWorkItem, "kind" | "createdAt" | "cron" | "nextRunAt">;
+
 export type AgentChatCancelScheduledWorkArgs = {
   sessionId: string;
   scheduleId: string;
+  /** The schedule as the person saw it: the cancel is refused when the current one is another. Older hosts ignore it. */
+  ifUnchanged?: AgentChatScheduledWorkIdentity;
 };
 
 export type AgentChatResumeUsageLimitNowArgs = {
@@ -7925,6 +8157,11 @@ export type AgentChatMoveSteerArgs = {
   steerId: string;
   /** Destination position in the queue, 0 = delivered next. Clamped to the queue. */
   toIndex: number;
+  /**
+   * The queued message whose place it takes. It wins over `toIndex` when the
+   * queue has it: a client may not show, or know, every message in the queue.
+   */
+  inPlaceOfSteerId?: string;
 };
 
 export type AgentChatDispatchSteerArgs = {
@@ -8600,6 +8837,8 @@ export type AgentChatArchiveArgs = {
 
 export type AgentChatSetSpawnKindArgs = {
   sessionId: string;
+  /** Refuse a stale reporting change if the displayed parent has changed. */
+  expectedParentSessionId?: string;
   spawnKind: AgentChatSpawnKind;
   /**
    * The CTO or scout that started the chat, stopping its reports itself: set
@@ -8653,6 +8892,22 @@ export type AgentChatRuntimeActor =
   | { kind: "cto" };
 
 export type AgentChatUpdateSessionArgs = {
+  /**
+   * The account or saved key a person picked for this chat's destination agent.
+   * A host that cannot use exactly this one refuses the update. It never picks
+   * another payer. `keyVersion` is the key's version the person saw.
+   * A saved API connection travels as `presetId` or as an OpenCode `modelId`.
+   */
+  connection?: { id: ConnectionId; keyVersion?: string };
+  /** Explicit OpenCode account or Console plan for the full registry modelId.
+   * Console keys require the same revision here and in connectionKeyVersion. */
+  openCodeSelection?: import("../connectionPreferences").ConnectionSelection;
+  /** Revision of a saved OpenCode provider or explicitly selected Console key. */
+  connectionKeyVersion?: string;
+  /** Explicit human choice of this provider's shared default API key on DAEX Cloud. */
+  cloudApiKey?: "claude" | "codex";
+  /** Reject a model switch if the selected Cloud key has since been replaced. */
+  cloudKeyVersion?: string;
   sessionId: string;
   /** Who made the call; see `AgentChatRuntimeActor`. Absent means a person. */
   runtimeActor?: AgentChatRuntimeActor;
@@ -8663,6 +8918,8 @@ export type AgentChatUpdateSessionArgs = {
   /** Persist that the takeover banner was shown and answered or dismissed. */
   subagentTakeoverPromptShown?: boolean;
   modelId?: ModelId;
+  /** Requires the paid OpenCode modelId that the person confirmed. */
+  openCodeReconnect?: OpenCodeReconnect;
   /**
    * Move the chat onto a saved preset (its harness and its model; `modelId` is
    * then ignored), or `null` to leave the one it runs on. A `modelId` alone
@@ -8941,7 +9198,16 @@ export type DraftDeleteArgs = DraftIdArgs;
  * and only the caller that wins the claim is allowed to fill its composer, so
  * two machines can never both hold the same text.
  */
-export type DraftClaimArgs = DraftIdArgs;
+export type DraftClaimArgs = DraftIdArgs & {
+  /** Optional optimistic guard for clients that read attachments before claiming. */
+  expectedUpdatedAt?: string;
+};
+
+/** Deliver a draft immediately, optionally guarded on the version the caller saw. */
+export type DraftSendNowArgs = DraftIdArgs & {
+  expectedUpdatedAt?: string;
+  expectedStatus?: DraftStatus;
+};
 
 /** Update a draft in place: edit its text, or retime/reconfigure a schedule. */
 export type DraftUpdateArgs = {
@@ -8950,6 +9216,16 @@ export type DraftUpdateArgs = {
   schedule?: DraftScheduleInput | null;
   /** Drop an armed schedule, returning the row to a plain draft. */
   unschedule?: boolean;
+  /**
+   * Optimistic concurrency guard: the `updatedAt` the caller observed when
+   * opening the draft. Rejected if the row changed in the meantime.
+   */
+  expectedUpdatedAt?: string;
+  /**
+   * Optimistic state guard: the `status` the caller observed when opening the
+   * draft. Rejected if the row moved to another state (e.g. `scheduled` -> `sent`).
+   */
+  expectedStatus?: DraftStatus;
 };
 
 export type TurnDiffFile = {

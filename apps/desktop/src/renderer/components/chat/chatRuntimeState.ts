@@ -11,6 +11,7 @@ import type {
 import { foldedOverAppends } from "../../../shared/chatHistoryMerge";
 import { isSettledSteerDeliveryState } from "../../../shared/chatTranscript";
 import { applySteerOrder, steerNoticeMovesSteer, steerNoticeResolvesSteer } from "../../../shared/steerOrder";
+import { isPersonAuthoredUserMessage } from "../../../shared/chatMessageAuthorship";
 import { derivePendingInputRequests, type DerivedPendingInput } from "./pendingInput";
 import { parseThreadReviewBlock, threadReviewCountLabel } from "../../../shared/threadComments";
 
@@ -19,6 +20,12 @@ export type PendingSteerEntry = {
   text: string;
   attachments: AgentChatFileRef[];
   contextAttachments: AgentChatContextAttachment[];
+  /**
+   * DAEX or another agent wrote it (a pull request update, a crew report, a
+   * wake). It waits in the same queue, but it is not the person's message: the
+   * composer does not list it.
+   */
+  automatic?: true;
 };
 
 export function userMessageVisibleText(event: Extract<AgentChatEventEnvelope["event"], { type: "user_message" }>): string {
@@ -68,14 +75,16 @@ function eventAffectsRuntimeState(event: AgentChatEvent, before: DerivedRuntimeS
     case "pending_input_resolved":
       return true;
     case "user_message":
+      // The person's next message also takes a timed-out card away.
+      return Boolean(event.steerId) || before.pendingInputs.some((entry) => entry.timedOut);
     case "system_notice":
     case "command_lifecycle":
       return Boolean(event.steerId);
-    // A tool settling only moots an approval that is still listed.
+    // A tool settling only moots an approval that is still open.
     case "tool_result":
     case "command":
     case "file_change":
-      return before.pendingInputs.length > 0;
+      return before.pendingInputs.some((entry) => !entry.timedOut);
     default:
       return false;
   }
@@ -123,6 +132,7 @@ function foldRuntimeState(events: AgentChatEventEnvelope[]): DerivedRuntimeState
             text: userMessageVisibleText(event),
             attachments: event.attachments ?? previous?.attachments ?? [],
             contextAttachments: event.contextAttachments ?? previous?.contextAttachments ?? [],
+            ...(!isPersonAuthoredUserMessage(event.metadata) ? { automatic: true as const } : {}),
           });
         }
       } else {
@@ -158,6 +168,7 @@ function foldRuntimeState(events: AgentChatEventEnvelope[]): DerivedRuntimeState
           text: steer.text,
           attachments: steer.attachments ?? [],
           contextAttachments: steer.contextAttachments ?? [],
+          ...(steer.automatic ? { automatic: true as const } : {}),
         });
       }
     }

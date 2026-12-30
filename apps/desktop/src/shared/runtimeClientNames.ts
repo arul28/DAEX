@@ -107,7 +107,12 @@ export const REMOTE_CALLER_PARAM = "remoteCaller";
  */
 export const EXPECTED_REPOSITORY_PARAM = "expectedRepository";
 
+/** Only on a refused project list retry to a host advertising expectedCheckoutCheck. */
+export const EXPECTED_CHECKOUT_PARAM = "expectedCheckout";
+
 export type RemoteCallerClaim = {
+  /** Stamped by the caller's brain, independent of any child reporting relationship. */
+  inheritedUnattended?: true;
   /** The calling chat on the calling machine; null for a person's terminal. */
   chatSessionId: string | null;
   /**

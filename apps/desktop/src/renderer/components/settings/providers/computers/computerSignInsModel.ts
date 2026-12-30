@@ -5,7 +5,7 @@
  * The sources, and nothing else:
  *  - a computer's own `provider_logins.status` (its local state, through its
  *    pin), and for Claude and Codex its accounts (`provider_instances.list`);
- *  - the account's sign-ins and DAEX Cloud's picks and passes, from the
+ *  - the account's sign-ins and DAEX Cloud's picks, from the
  *    account read this computer makes. DAEX Cloud is never asked: a read must
  *    not wake a cloud computer.
  * A computer that can't be asked (offline, unreachable, no answer) shows only
@@ -22,7 +22,6 @@
 import { isProviderInstanceProvider, PROVIDER_ACCOUNT_SIGNED_IN_NO_EMAIL, type ProviderInstance } from "../../../../../shared/types/providerInstances";
 import {
   accountIdentityOf,
-  claudePassKeyOfAccountId,
   isClaudePassAccountId,
   isClaudePassKey,
   type ProviderLoginProvider,
@@ -34,7 +33,7 @@ import { formatPiProviderLabel } from "../../../../../shared/modelRegistry";
 import { WHERE_AS_BEFORE_KEY, whereAllowsMachine } from "../../../../../shared/whereScope";
 import { BRAND } from "../../../../../shared/brand";
 import { agoText } from "../cloud/adeCloudTime";
-import { GONE_COMPUTER_NAME, keyringWords, signInOriginName } from "../cloud/adeCloudSignInModel";
+import { GONE_COMPUTER_NAME, signInOriginName } from "../cloud/adeCloudSignInModel";
 import type { ProviderStatusView } from "../types";
 
 export type SignInComputer = {
@@ -62,7 +61,7 @@ export type ComputerRead =
   | { state: "unreachable" };
 
 /** `login`: a Claude or Codex login with no email (an API key), an account of its own. */
-type AccountKind = "account" | "login" | "github" | "key" | "pass";
+type AccountKind = "account" | "login" | "github" | "key";
 
 /** One account as one computer has it. */
 export type HeldAccount = {
@@ -115,13 +114,9 @@ export type ProviderAccount = {
   places: AccountPlace[];
 };
 
-export type ClaudePassLine = { key: string; title: string; detail: string | null };
 
 export type ProviderAccounts = {
   accounts: ProviderAccount[];
-  passes: ClaudePassLine[];
-  /** Where the Claude passes are in use (DAEX Cloud, or nowhere). */
-  passPlaces: AccountPlace[];
   /** One per label, with each computer's own detail. */
   gaps: Array<Omit<ComputerGap, "detail"> & { computers: Array<{ computer: SignInComputer; detail: string | null }> }>;
 };
@@ -175,7 +170,7 @@ export function computerWords(computer: SignInComputer): string {
 
 /** These sign in once on each computer: their login can't be copied. */
 export function signsInOnEach(provider: ProviderLoginProvider): boolean {
-  return provider === "claude" || provider === "copilot" || provider === "muse";
+  return provider === "claude" || provider === "codex" || provider === "antigravity" || provider === "opencode" || provider === "copilot" || provider === "muse";
 }
 
 /** More names than this read as a count. */
@@ -212,18 +207,9 @@ function signInId(signIn: ProviderLoginSignIn): string {
   return accountIdIn(signIn.provider, signIn.slot, signIn.account);
 }
 
-/** A computer's Codex accounts besides its main one, as the sign-ins they are. DAEX Cloud never uses them. */
-function extraCodexSignIns(status: ProviderLoginStatus): ProviderLoginSignIn[] {
-  return (status.codexAccounts ?? []).map(({ key, account, origin, where }) => ({
-    key, account, where, provider: "codex", slot: "extra", class: "renewing",
-    origin: { platform: "", thisComputer: false, ...origin },
-    capturedAt: null, renewedAt: null, renewedBy: null, expiresAt: null, onForCloud: false, inUseOnCloud: false,
-  }));
-}
-
 export function signInsOf(status: ProviderLoginStatus | null, provider: ProviderLoginProvider): ProviderLoginSignIn[] {
-  if (!status) return [];
-  return [...status.signIns, ...(provider === "codex" ? extraCodexSignIns(status) : [])].filter((signIn) =>
+  if (!status || provider === "codex" || provider === "antigravity") return [];
+  return status.signIns.filter((signIn) =>
     signIn.provider === provider
     && !isClaudePassKey(signIn.key)
     && !(provider === "pi" && signIn.slot === "anthropic"));
@@ -332,9 +318,13 @@ function unaskedRow(
 function cloudRow(provider: ProviderLoginProvider, computer: SignInComputer, account: ProviderLoginStatus | null, names: Names): ComputerRow {
   const row = (held: HeldAccount[], why: ComputerGap | null): ComputerRow => ({ computer, held, gap: why, lastKnown: false });
   if (!account) return row([], gap("checking", "Checking"));
+  if (provider === "claude" || provider === "antigravity") return row([], gap("none", "Sign in on each Cloud computer"));
+  if (provider === "codex") {
+    const savedKey = Object.entries(account.cloud.inUse).some(([place, key]) =>
+      key === "key" && (place === provider || place.startsWith(`${provider}:`)));
+    return savedKey ? row([SAVED_KEY], null) : row([], gap("none", "Sign in on each Cloud computer"));
+  }
   if (!account.cloud.enabled) return row([], gap("none", "Sign-ins turned off"));
-  // Claude's passes are their own row (`providerAccounts`).
-  if (provider === "claude") return row([], activePasses(account).length ? null : gap("none", "No Claude pass"));
   const savedKey = Object.entries(account.cloud.inUse).some(([place, key]) =>
     key === "key" && (place === provider || place.startsWith(`${provider}:`)));
   const held = signInsOf(account, provider)
@@ -348,17 +338,12 @@ function cloudRow(provider: ProviderLoginProvider, computer: SignInComputer, acc
   return row([], provider === "muse" ? gap("unsure", "Signs in separately") : gap("none", "Not signed in"));
 }
 
-/** How a computer has an account whose Claude pass it uses (`pass-<id>`), on this computer and on another alike. */
-export const CLAUDE_PASS_HOW = "Using Claude pass";
-
-/** Claude and Codex: that computer's working accounts, and how its own login got there. */
+/** Claude and Codex: that computer's working accounts (each computer signs in locally). */
 function instanceRow(
   provider: ProviderLoginProvider,
   computer: SignInComputer,
   instances: ProviderInstance[],
   base: HeldAccount | null,
-  status: ProviderLoginStatus,
-  names: Names,
 ): ComputerRow {
   const held = new Map<string, HeldAccount>();
   let anyBroken = false;
@@ -373,31 +358,19 @@ function instanceRow(
     const read = instanceAccountId(instance);
     const own = base != null && sameAccountId(base.id, read) ? base : null;
     const email = instance.account?.email?.trim() || null;
-    // A Claude pass carried to this computer: the account's own pass, not a sign-in made there.
-    const passKey = provider === "claude" && isClaudePassAccountId(instance.id) ? claudePassKeyOfAccountId(instance.id) : null;
+    if (provider === "claude" && isClaudePassAccountId(instance.id)) continue;
     // The longer of the two names the workspace too.
     let id = own && own.id.length > read.length ? own.id : read;
     // Two logins with no email are two accounts.
     for (let count = 2; !email && held.has(id); count += 1) id = `${read}:${count}`;
-    if (passKey) {
-      // A sign-in of the same account there counts over its pass.
-      if (!held.has(id)) held.set(id, { id, kind: email ? "account" : "login", name: email ?? PROVIDER_ACCOUNT_SIGNED_IN_NO_EMAIL, group: null, keys: [passKey], how: CLAUDE_PASS_HOW, own: false, note: null });
-      continue;
-    }
-    const passHeld = held.get(id);
-    if (passHeld && passHeld.how === CLAUDE_PASS_HOW) held.delete(id);
     if (held.has(id)) continue;
-    const extra = provider === "codex" ? status.codexAccounts?.find((entry) => entry.instanceId === instance.id) : undefined;
-    const copied = extra?.origin.machineKey && computer.machineKey && extra.origin.machineKey !== computer.machineKey
-      ? `Copied from ${inSentence(names({ origin: { platform: "", thisComputer: false, ...extra.origin } }))}`
-      : null;
     held.set(id, {
       id,
       kind: email ? "account" : "login",
       name: email ?? PROVIDER_ACCOUNT_SIGNED_IN_NO_EMAIL,
       group: null,
-      keys: own?.keys ?? (extra ? [extra.key] : []),
-      ...(own ? { how: own.how, own: own.own } : cameBy(copied)),
+      keys: own?.keys ?? [],
+      ...(own ? { how: own.how, own: own.own } : cameBy(null)),
       note: own?.note ?? null,
     });
   }
@@ -462,23 +435,7 @@ function askedRow(
     return row([found ? heldSignIn(found, `Copied from ${inSentence(names(found))}`) : unnamed("Copied from your account", null)], null);
   }
   if (state === "os_store") {
-    const here = computerWords(computer);
-    const isThis = computer.kind === "this";
-    // agy keeps its login, email included, in the OS store, which DAEX reads only on a click there (macOS asks first).
-    const store = entry.keychain?.store ?? null;
-    // agy named it (`agy login --status`): the account, by its address, the same row as its copies elsewhere.
-    const named = entry.keychain?.account?.trim() || null;
-    if (named) {
-      return row([{
-        id: accountIdIn(provider, "", { email: named, id: null }), kind: "account", name: named, group: null, keys: [], ...cameBy(null),
-        note: `Kept in ${isThis ? keyringWords(store).where : `${here}'s ${keyringWords(store).name}`}.`,
-      }], null);
-    }
-    return row([unnamed(null, provider === "antigravity"
-      ? (isThis
-          ? `Kept in ${keyringWords(store).where}, which ${BRAND.NAME} opens only when you ask.`
-          : `Kept in ${here}'s ${keyringWords(store).name}, which ${BRAND.NAME} opens only when you ask. To see the account, choose Show account in ${BRAND.NAME} on ${here}.`)
-      : `Only on ${here}.`)], null);
+    return row([unnamed(null, `Only on ${computerWords(computer)}.`)], null);
   }
   if (state === "from_saved_key") {
     return row([SAVED_KEY], null);
@@ -541,25 +498,11 @@ function readRow(
   if (computer.kind === "cloud") return cloudRow(provider, computer, account, names);
   if (read.state !== "ok") return unaskedRow(provider, computer, read, account, now);
   if (!isProviderInstanceProvider(provider)) return askedRow(provider, computer, read.status, account, names);
-  const own = provider === "codex" ? askedRow(provider, computer, read.status, account, names) : null;
-  if (read.instances) return instanceRow(provider, computer, read.instances, own?.held[0] ?? null, read.status, names);
-  return own ?? { computer, held: [], gap: gap("unsure", "Not checked"), lastKnown: false };
+  if (read.instances) return instanceRow(provider, computer, read.instances, null);
+  return { computer, held: [], gap: gap("unsure", "Not checked"), lastKnown: false };
 }
 
 // ── Every computer, by account ───────────────────────────────────────────
-
-function activePasses(account: ProviderLoginStatus) {
-  return (account.claudePasses ?? []).flatMap((pass) => (!pass.unreadable && pass.on && pass.state !== "ended" ? [pass] : []));
-}
-
-/**
- * The passes a person's own computer can use: readable, not ended, and checked
- * to be the account they name. `on` is DAEX Cloud's switch, not theirs.
- */
-function usableVerifiedClaudePasses(account: ProviderLoginStatus | null) {
-  return (account?.claudePasses ?? []).flatMap((pass) => (
-    !pass.unreadable && pass.state !== "ended" && pass.check === "match" && pass.email?.trim() ? [{ key: pass.key, email: pass.email.trim() }] : []));
-}
 
 /** A login a computer has that names nobody and is in no account: only that computer can use it. */
 export const UNKNOWN_ACCOUNT = "Signed in, account unknown";
@@ -640,23 +583,6 @@ export function providerAccounts({
   }
   // Every copy in the account, from a listed computer or not, is one of these accounts.
   for (const signIn of signInsOf(account, provider)) add(heldSignIn(signIn, null), null);
-  // A Claude account with a verified pass can use it on any of the person's
-  // computers — even before any listed computer has a native login for it.
-  if (provider === "claude") {
-    for (const pass of usableVerifiedClaudePasses(account)) {
-      add({
-        id: accountIdIn(provider, "", { email: pass.email, id: null }),
-        kind: "account",
-        name: pass.email,
-        group: null,
-        keys: [pass.key],
-        how: "Uses your Claude pass",
-        own: false,
-        note: null,
-      }, null);
-    }
-  }
-
   const gaps = new Map<string, ProviderAccounts["gaps"][number]>();
   for (const { computer, gap: why } of rows) {
     if (!why) continue;
@@ -666,20 +592,8 @@ export function providerAccounts({
     else gaps.set(why.label, { ...rest, computers: [{ computer, detail }] });
   }
 
-  const passes = provider === "claude" && account
-    ? (account.claudePasses ?? []).flatMap((pass): ClaudePassLine[] => (pass.unreadable || pass.state === "ended" ? [] : [{
-        key: pass.key,
-        title: pass.email ?? pass.label ?? "Claude pass",
-        detail: [pass.madeOnLabel ? `Approved on ${inSentence(pass.madeOnLabel)}` : null, pass.on ? null : "off"].filter(Boolean).join(", ") || null,
-      }]))
-    : [];
-  const cloud = computers.find((computer) => computer.kind === "cloud") ?? null;
   return {
     accounts: [...accounts.values()],
-    passes,
-    passPlaces: provider === "claude" && cloud && account?.cloud.enabled && activePasses(account).length
-      ? [{ computer: cloud, how: "Uses these passes", note: null, lastKnown: false }]
-      : [],
     gaps: [...gaps.values()],
   };
 }
@@ -706,9 +620,9 @@ export function countedAccounts(accounts: readonly ProviderAccount[]): ProviderA
   return held.filter((account) => account.named || !held.some((other) => other.named && other.group === account.group));
 }
 
-export function providerWhere({ accounts, passPlaces, gaps }: ProviderAccounts, listed: readonly SignInComputer[]): ProviderWhere {
+export function providerWhere({ accounts, gaps }: ProviderAccounts, listed: readonly SignInComputer[]): ProviderWhere {
   const found = new Map<string, SignInComputer>();
-  for (const { computer } of [...accounts.flatMap((account) => account.places), ...passPlaces]) found.set(computer.id, computer);
+  for (const { computer } of accounts.flatMap((account) => account.places)) found.set(computer.id, computer);
   const hasWorkingOn = new Set(found.keys());
   return {
     accounts: countedAccounts(accounts).length,

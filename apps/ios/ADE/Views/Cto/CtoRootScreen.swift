@@ -321,7 +321,7 @@ struct CtoRootScreen: View {
 
   @MainActor
   private func loadSnapshot() async {
-    // No home yet: the chooser asks; nothing may be sent to the primary machine.
+    // No home yet: the chooser asks; nothing may be sent to the workspace owner.
     guard !syncService.ctoHomeNeedsChoice else { return }
     if isLoadingSnapshot { return }
     isLoadingSnapshot = true

@@ -201,10 +201,12 @@ the change.
 - `Services/SyncConnectionRace.swift`, `SyncRecoveryPolicy.swift` — the route
   race, route memory, reconnect and roam policy.
 - `Services/MachineFleet.swift`, `MachineConnection.swift`,
-  `MachineConnection+Terminal.swift`, `TerminalStreamClient.swift` — connected
-  machines and their roster sockets (eight-machine limit).
+  `MachineConnection+Terminal.swift`, `TerminalStreamClient.swift` — equal live
+  machine connections (eight-machine limit) and roster streaming sharing the
+  same streaming, paging and command capabilities across links.
 - `Services/Database.swift`, `Resources/DatabaseBootstrap.sql` — native SQLite
-  with pure-SQL CRR emulation.
+  with local-first scoped caches (including per-owner `machine_lane_details`)
+  plus pure-SQL CRR emulation for legacy hosts.
 - `Services/KeychainService.swift`, `SyncMachineWake.swift` — secrets and
   presence (must match `machinePresence.ts`).
 - `Services/AccountDirectory.swift`, `AccountService.swift`,
@@ -370,7 +372,12 @@ transfer readiness need a project. Lane presence waits for the host.
 - **Machine runtime** — per-channel, per-machine `daex serve`. Owns agents,
   PTYs, worktrees and the sync server; several projects behind one listener.
 - **Desktop renderer** — client of the local or a remote runtime.
-- **iOS app** — always a client.
+- **iOS app** — always a client (`device_type: "phone"`). Connects equally to
+  the account's computers under one account with machine- and project-scoped
+  routes and roster streaming across machines. Negotiates opt-in
+  `mobileCacheV1` with current project hosts for compact `invalidation_batch`
+  hints and local-first conditional reads (no changeset replay), falling back
+  to its local SQLite CRR replica for older hosts.
 - **Web client** — always a client (`device_type: "browser"`). Adopts a
   same-account machine through the directory and Relay, then uses a per-device
   secret and WebCrypto DPoP. No SQLite replica: changesets are invalidation
@@ -413,11 +420,11 @@ together.
 
 | Data | Mechanism | Who |
 |---|---|---|
-| Replicated tables in `.ade/ade.db` | cr-sqlite over WebSocket | All connected devices |
+| Replicated tables in `.ade/ade.db` | cr-sqlite over WebSocket (desktops and legacy phones); compact `invalidation_batch` hints + scoped conditional reads (`mobileCacheV1` phones and browsers) | Connected devices |
 | Source code | Git | Desktop peers |
 | Shared scaffold (`.ade/.gitignore`, templates, `.ade/workflows/linear/**`) | Git | Desktop peers |
 | Account settings (launch defaults, quick slots, new-lane defaults, lane templates, lane rules, CTO home, automation rules) | Account settings store via the push relay, last writer wins per key; lane templates of two computers are joined by template (`laneTemplateRow.ts`), and those that don't fit in 16,000 characters stay on their computer with a notice | Every signed-in client |
-| Passwords and provider API keys | Account vault via the push relay; never readable from a browser | Every computer; iPhone through its own routes |
+| Passwords and provider API keys | Account vault via the push relay; never readable from a browser | Passwords on every computer; a provider API key only where its route allows (no machine-wide projection); iPhone through its own routes |
 | Cloud lanes' chats, CLI copies, Git summaries | Account server | Every client, no computer awake |
 | `local.yaml`, `local.secret.yaml` (in DAEX's home) | Never as files; most keys of `local.yaml` are account settings | — |
 | Worktrees, PTYs, caches, transcripts, artifacts, sockets, machine secrets | Never | — |
@@ -453,7 +460,9 @@ host-local `sync_peer_changeset_watermarks` table and
 `resolveInitialPeerCursor` (`syncPeerCursorResolution.ts`) seeds the cursor as
 `min(claimed, watermark)`, or `0` when there is no watermark (one full,
 idempotent replay). A rewind logs `sync_host.peer_cursor_rewound`. iOS advances
-its cursor only from a batch's `toDbVersion`.
+its cursor only from a batch's `toDbVersion`. Invalidation-only peers (browsers
+with `invalidationOnlyV1`, and non-roster phones that negotiate `mobileCacheV1`) skip this table entirely and start at the host's
+current `db_version`.
 
 ## DAEX Cloud and the account server
 
@@ -542,15 +551,19 @@ A project host on the shared listener advertises
 `features.projectSwitchInPlaceV1`. The projectless brain does not: it hands no
 sockets over. Rules of the contract:
 
-- Every outbound `changeset_batch` names its database in `serverDbSiteId`. The
-  phone drops a batch from another database than the one its socket is bound to:
-  no cursor moves and no ack goes out.
+- Every outbound `changeset_batch` names its database in `serverDbSiteId`. A
+  CRDT-replica phone drops a batch from another database than the one its
+  socket is bound to: no cursor moves and no ack goes out. On a negotiated
+  `mobileCacheV1` route, the host sends compact `invalidation_batch` hints
+  instead of changeset rows, preserves only the deposited cursor boundary on
+  same-DB seamless adoption, and ignores `dbVersionBySite` and inbound
+  `changeset_batch` envelopes.
 - `project_switch_request.dbVersionBySite` carries the phone's whole cursor map,
   which replaces the one from its hello. The host's delivery watermark still
   caps it.
 - `project_host_changed` without a request id means the socket moved, whichever
   device asked. The previous host dropped its requests in flight, so the phone
-  fails them. With a request id, the host that took the switch request is still
+  and the web client fail them. With a request id, the host that took the switch request is still
   serving the socket.
 - When another device moved the machine, the phone rebinds its cursor and keeps
   its own project. It holds its outbound changes until that project is served
@@ -990,7 +1003,14 @@ Each is gated so old and new sides keep the old behavior:
 - `commandRoutingDigest` / `projectCatalogDigest` skip unchanged lists.
 - Roster head rows and `roster_chats_request` pages (`rosterChatPagesV1`);
   roster resume by `sinceSeq`.
-- Changeset ack window (`changesetAckWindowV1`, up to 8 batches / 1 MiB).
+- Changeset ack window (`changesetAckWindowV1`, up to 8 batches / 1 MiB) for
+  legacy CRDT-replicated phones.
+- Opt-in scoped mobile cache (`mobileCacheV1`
+  and confirmed via `hello_ok.features.mobileCacheV1`): starts at the host's
+  current `db_version` with no changeset replay or delivery watermarks, sends
+  compact `invalidation_batch` hints instead of changeset batches, and ignores
+  inbound `changeset_batch` envelopes. Older hosts omit the feature and fall
+  back to legacy CRDT sync; older phones keep full CRDT sync unchanged.
 - Conditional read arguments (`ifNoneMatch`, `acceptDelta`, `headRows`, …) that
   old hosts ignore.
 
@@ -1044,6 +1064,54 @@ a 5-minute idle TTL, and `begin` sweeps orphaned `.part` files.
 `chat.getAttachmentChunk` reads back for previews; it does not sniff MIME, so
 callers must keep the path inside the project.
 
+The DAEX Web project uploader (`webclient/adapter/attachmentUpload.ts`) can
+send images up to 512 KiB in one `chat.savePrivateTempAttachment` request
+when their bytes match the filename extension. Hosts that list this action
+return the stored `byteLength` and set file mode `0600` on POSIX. Older
+hosts and files named with only an extension (`.png`) keep the chunked route.
+
+Hosts that advertise `maxInFlightChunks: 2` in the begin response check each
+chunk's byte offset before writing. The host admits at most two outstanding
+appends per upload and decodes one at a time. For a file over 512 KiB the browser
+sends two 256 KiB chunks before waiting for an acknowledgement. A mismatch
+discards the partial file and the browser restarts once in order. That restart,
+and every upload to an older host, sends one 512 KiB chunk at a time.
+
+An upload never has more than 512 KiB (before base64) in flight. Every command
+shares one socket and its reply timer starts when it is sent, so a diff save or
+`chat.interrupt` waits behind those bytes. With two 512 KiB chunks queued at
+12 KiB/s, a save reported a timeout and the host applied it afterwards. Raise the
+window or the chunk size only together with that bound.
+
+Both web routes can retry once after a lost connection or reply.
+
+- The retry waits at least one second, then up to 15 seconds for the client to
+  be `ready` again. It never dials, and gives up early when the client has
+  stopped dialing. It checks the pin, computer, project and cancel again, and
+  asks `canRetry` once the link is back. A disconnect or a new `connect` on that
+  client ends it, even when the same computer is back in time (`getLinkEpoch`).
+- The single save sends the image again under the same command id. The host
+  answers from its command cache ("Command dedupe" below). If it no longer has
+  the answer, it gives the same file: `uploadId`, the owner and the bytes name
+  it. A save writes its own `.part` and renames it, so a repeat that fails or
+  races never damages a stored image.
+- The chunked route repeats only `finish`, with the same upload id, once every
+  chunk was confirmed. Otherwise it starts over. The lost try is
+  aborted; when the link is down for that, its `.part` goes when an upload begins
+  on that host five minutes or more later.
+- Both answers live in the host process's memory. After a host restart the
+  single save still gives the same file, but a repeated `finish` fails with "This
+  attachment upload expired". The save is left out of the persisted journal on
+  purpose.
+- A cancel, or a retry that never happens, does not take back a file the host
+  has already stored: it stays in the attachments folder, on no draft. The
+  desktop app clears attachments older than seven days when it opens the
+  project; a headless host has no such sweep.
+
+Measure with `scripts/perf/web/web-attachment-upload.bench.mts`; `--faults`
+checks these cases, and `--compete` checks saves and interrupts sent behind an
+upload on a slow or stalled uplink.
+
 ### Transport readiness and path truth
 
 - **Relay readiness.** Controllers open `/connect/<machineKey>?ready=2`; the
@@ -1069,14 +1137,17 @@ callers must keep the path inside the project.
   (≤10,000 rows / 4 MiB). Once a project's state is over that, the host sends
   normal batches at once and tries no compact batch again until it restarts.
 - **Command dedupe.** Phone commands are cached by `commandId` (30 min, 512
-  entries, plus a persisted journal) so a retry after reconnect does not run
-  twice.
+  entries on a project's host, 256 on the brain's own route) so a retry after
+  reconnect does not run twice. Only the actions in
+  `PERSISTED_MOBILE_COMMAND_ACTIONS` (`mobileCommandLedger.ts`) are also in a
+  persisted journal and so hold across a host restart.
 
 ### Sub-protocols at a glance
 
 | Sub-protocol | Notes |
 |---|---|
-| Changesets | 250-row / 256 KB batches; compact reseed for far-behind phones. A step (one `db_version`) over 1 MB goes out in 1 MB parts of whole rows, one at a time; only the last part moves the receiver's cursor (`LargeChangesetStep`). |
+| Changesets | 250-row / 256 KB batches for CRDT peers (desktops and legacy phones); compact reseed for far-behind legacy phones. A step (one `db_version`) over 1 MB goes out in 1 MB parts of whole rows, one at a time; only the last part moves the receiver's cursor (`LargeChangesetStep`). |
+| Invalidation hints | Compact `invalidation_batch` envelopes (changed table names within 16 KB, or `fullRefresh: true` when past bounds or on an oversized version group) for browsers (`invalidationOnlyV1` + `compactInvalidationV1`) and opt-in phones (`mobileCacheV1`); no changeset replay, delivery watermark, ack state, or inbound changesets on the negotiated route. |
 | Files | On-demand reads, listings, writes. Desktop-local `external` workspaces are never exposed to phones. |
 | Terminals | Offset-stamped snapshot plus live output behind a snapshot barrier; `sinceOffset` resume; acked, deduped input (`inputId`); the desktop size returns after the last phone leaves. |
 | Chat stream | Per-session `seq` with a 500-event / 2 MB replay buffer; `sinceSeq` replay or snapshot; byte-capped tail snapshot clamped to the client's `maxBytes`; `turnActive` in the ack; `chat_history` paging only for a subscribed session. |
@@ -1089,17 +1160,18 @@ callers must keep the path inside the project.
 
 ## Command routing and execution isolation
 
-Controllers never run agents. State-only writes replicate as changesets;
-execution (worktrees, terminals, PRs, chat sends) goes as a `command` the
-runtime runs. Each action has a `SyncRemoteCommandPolicy` (`viewerAllowed`,
+Controllers never run agents. State-only writes replicate as changesets on CRDT
+peers (desktops and legacy phones); `mobileCacheV1` phones and browsers receive
+`invalidation_batch` hints and revalidate via conditional reads. Execution
+(worktrees, terminals, PRs, chat sends) goes as a `command` the runtime runs. Each action has a `SyncRemoteCommandPolicy` (`viewerAllowed`,
 `controllerAllowed`, `runtimeHostOnly`, `requiresApproval`, `localOnly`,
 `queueable`) and a scope; clients read the runtime's descriptors and gate on
 them.
 
 `viewerAllowed: false` covers anything that hands out, mints or ends a credential
 (`sync.getWebPairingInfo`, `sync.getDesktopPairingInfo`, `cto.setLinearToken`).
-The person's own phone or browser may end a project's Linear connection and
-change its Jira one ([connection writes](remote-commands.md)).
+The person's own phone or browser may change a project's Linear and Jira
+connection, and its Jira issues ([connection writes](remote-commands.md)).
 `projectConfig.get` / `.save` stay viewer-allowed but drop `ai.apiKeys` and `providers` on read and keep the
 on-disk values on write. Full list: [remote-commands.md](remote-commands.md).
 

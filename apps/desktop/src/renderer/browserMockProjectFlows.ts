@@ -25,7 +25,13 @@
  *    approves the permission there.
  *  - `?mockOpenLink=<ade:// link>`: the app opens this link a few seconds after
  *    the load, as a link in a chat does.
- *  - `?mockWeb=1`: the app as DAEX Web lays it out.
+ *  - `?mockWeb=1`: the app as DAEX Web lays it out. With `&mockNoProjects=1`,
+ *    the account's own provider list answers (Settings › Providers).
+ *  - `?mockApiConnections=routing`: two OpenRouter keys with different
+ *    defaults on Mac Studio and MacBook, both off for new Codex Cloud chats.
+ *    Also includes a linked Pi key, a replaced key and unlinked saved keys.
+ *    Add `&mockConsole=1` for a Console key with paid Zen and Go models.
+ *    Add `&mockCloudCodexKey=manual` (or `rejected`) for a Cloud Chat switch.
  */
 import type { AccountProjectPublishAnswer } from "../shared/accountProjectPublish";
 import type { PublishProjectInput } from "../shared/types";
@@ -33,16 +39,27 @@ import {
   PROJECT_PUBLISH_METADATA_KEY,
   type PublishToGithubRequestCard,
 } from "../shared/publishToGithubRequest";
+import { listModelDescriptorsForProvider, type ModelProviderGroup } from "../shared/modelRegistry";
+import { CLOUD_REMOTE_SIGN_IN, type CloudAccountSignIns, type CloudModelCatalog } from "../../../account-directory/src/cloud/contract";
+import { OPEN_CODE_CONSOLE_BASE_URL, type ApiConnection, type ApiConnectionOperation } from "../shared/apiConnections";
+import { isOpenRouterApi } from "../shared/connectionCompatibility";
+import { nativeKeyEndpoint, sameNativeKey, type NativeKeySource } from "../shared/nativeKeyLink";
+import { applyConnectionChange, emptyConnectionPreferences } from "../shared/connectionPreferences";
+import { DAEX_CLOUD_WHERE_KEY } from "../shared/whereScope";
 
 const SLOW_COPY_MS = 60_000;
 
 // Read once at load: the first navigation drops the query.
 const params = new URLSearchParams(typeof window === "undefined" ? "" : window.location.search);
+const consoleModels = [
+  { id: "opencode/opencode/claude-opus-4-6", displayName: "Claude Opus 4.6" },
+  { id: "opencode/opencode-go/glm-5", displayName: "GLM-5" },
+];
 const copyCase = params.get("mockProjectCopy");
 
 if (typeof window !== "undefined" && params.has("mockWeb")) window.__adeWebClient = true;
 
-function accountProject(id: string, over: Record<string, unknown>) {
+export function accountProject(id: string, over: Record<string, unknown>) {
   const name = String(over.name);
   const repoKey = over.storageKind === "daex"
     ? `repo:git.ade-app.dev/p/${id.padEnd(24, "0")}`
@@ -241,6 +258,82 @@ function mockPublishCard(deps: { sessions: any[]; emitChatEvent: (sessionId: str
   }, 3_000);
 }
 
+/** `window.ade.cloudLaunches` for a new account: every provider, and no key saved. `?mockCloudSignIn=wait|fail|asleep` holds or fails a sign-in, or puts every computer to sleep on a size that uses credits. `?mockOpenRouter=1`: an OpenRouter key is saved. */
+function mockCloudLaunches() {
+  const catalog: CloudModelCatalog = {
+    version: "preview",
+    providers: CLOUD_REMOTE_SIGN_IN.map((row) => {
+      const models = listModelDescriptorsForProvider(row.provider as ModelProviderGroup).filter((model) => !model.deprecated).map((model) => ({
+        id: model.id,
+        displayName: model.displayName,
+        reasoningTiers: model.reasoningTiers ?? [],
+        defaultReasoningEffort: model.defaultReasoningEffort ?? null,
+        fast: false,
+      }));
+      if (row.provider === "opencode" && params.get("mockApiConnections") === "routing") {
+        for (const model of consoleModels) {
+          if (!models.some(item => item.id === model.id)) {
+            models.push({ ...model, reasoningTiers: [], defaultReasoningEffort: null, fast: false });
+          }
+        }
+      }
+      return { provider: row.provider, label: row.label, remoteSignIn: row.remoteSignIn, defaultModelId: models[0]?.id ?? null, models };
+    }),
+  };
+  const key = (id: "antigravity" | "cursor" | "openrouter" | "qwen", label: string, providers: string[], keyName: string, keyUrl: string | null = null): CloudAccountSignIns["signIns"][number] =>
+    ({ id, label, providers, method: "key", keyName, keyUrl, saved: false, savedAt: null });
+  let signIns: CloudAccountSignIns = {
+    signIns: [
+      key("antigravity", "Antigravity", ["antigravity"], "Gemini API key", "https://aistudio.google.com/apikey"),
+      key("cursor", "Cursor", ["cursor"], "Cursor API key"),
+      { ...key("openrouter", "OpenRouter", ["opencode", "pi"], "OpenRouter API key"), saved: params.has("mockOpenRouter") },
+      key("qwen", "Qwen Code", ["qwen"], "DashScope API key"),
+    ],
+    unknown: false,
+  };
+  // A sign-in on a cloud computer: a link after a moment, a code to paste for Claude, Devin and Antigravity, and done a few reads later.
+  let reads = 0;
+  const jobOf = (provider: string) => {
+    const paste = provider === "claude" || provider === "devin" || provider === "antigravity";
+    const jobId = provider === "antigravity" ? "a_preview-antigravity" : `preview-${provider}`;
+    return { jobId, url: `https://example.com/${provider}/device`, userCode: paste ? null : "WXYZ-1234", needsPastedCode: paste };
+  };
+  return {
+    signIns: async () => signIns,
+    saveSignIn: async (id: string) => {
+      signIns = {
+        ...signIns,
+        signIns: signIns.signIns.map((entry) => entry.id === id ? { ...entry, saved: true, savedAt: Date.now() } : entry),
+      };
+      return signIns;
+    },
+    removeSignIn: async (id: string) => {
+      signIns = {
+        ...signIns,
+        signIns: signIns.signIns.map((entry) => entry.id === id ? { ...entry, saved: false, savedAt: null } : entry),
+      };
+      return signIns;
+    },
+    models: async () => catalog,
+    startSignIn: async (_instanceId: string, provider: string) => {
+      reads = 0;
+      await new Promise((resolve) => window.setTimeout(resolve, 1_500));
+      if (params.get("mockCloudSignIn") === "fail") throw new Error("DAEX on the computer didn't answer the sign-in. Try again in a moment.");
+      return jobOf(provider);
+    },
+    signInStatus: async (_instanceId: string, jobId: string) => {
+      reads += 1;
+      const provider = jobId.replace(/^a_/, "").replace("preview-", "");
+      const hold = params.get("mockCloudSignIn") === "wait";
+      const state = hold ? "pending" as const
+        : reads > 5 ? "done" as const
+        : reads >= 4 && provider === "antigravity" ? "verifying" as const
+        : "pending" as const;
+      return { ...jobOf(provider), state, reason: null };
+    },
+  };
+}
+
 export function applyBrowserMockProjectFlows(
   ade: any,
   deps: {
@@ -250,6 +343,167 @@ export function applyBrowserMockProjectFlows(
     emitChatEvent: (sessionId: string, event: Record<string, unknown>) => void;
   },
 ): void {
+  // Exercise the same account-only setup as the iPhone preview. Only
+  // redacted summaries live in this tab, never key or header values.
+  if (params.has("mockApiConnections")) {
+    const previous = ade.adeCloud?.accountCall;
+    let preferences = emptyConnectionPreferences();
+    let preferencesRevision = "absent";
+    const nativeKeys: NativeKeySource[] = [];
+    const codex = ["openai/gpt-5.2", "openai/gpt-5.2-codex"];
+    const claude = ["anthropic/claude-sonnet-4.5"];
+    let updatedAt = Date.now();
+    const revision = () => new Date(++updatedAt).toISOString();
+    let connections: ApiConnection[] = params.get("mockApiConnections") === "sample" ? [{
+      id: "b937acd7-824e-4ace-9594-699ffd36e529", name: "Local Ollama", format: "ollama",
+      baseUrl: "http://localhost:11434/v1", where: { mode: "only", machines: ["mk_macbook"] },
+      models: ["llama3.2"], headerNames: [], revision: new Date().toISOString(),
+    }] : [];
+    if (params.get("mockApiConnections") === "routing") {
+      const work: ApiConnection = {
+        id: "690da158-a1ce-4388-bb94-e14fb48d7354", name: "Work", format: "chat",
+        baseUrl: "https://openrouter.ai/api/v1", where: { mode: "everywhere", machines: [] },
+        harnesses: ["claude", "codex", "opencode", "copilot"], models: [...codex, ...claude],
+        modelsByHarness: { codex, claude }, headerNames: [], revision: revision(), keyTail: "4816",
+      };
+      const personal: ApiConnection = {
+        ...work, id: "ebff4161-675b-48b6-8431-1831c50873cf", name: "Personal", revision: revision(),
+        harnesses: ["codex"], models: codex, modelsByHarness: { codex }, keyTail: "2754",
+      };
+      const pi: NativeKeySource = {
+        nativeKeyRef: { provider: "openrouter", credentialId: "studio", revision: "a".repeat(64) },
+        where: { mode: "only", machines: ["mk_studio"] },
+      };
+      nativeKeys.push(pi,
+        { nativeKeyRef: { provider: "openrouter", credentialId: "default", revision: "b".repeat(64) }, where: work.where },
+        { nativeKeyRef: { provider: "openrouter", credentialId: "team", revision: "c".repeat(64) }, where: work.where },
+        { nativeKeyRef: { provider: "openai", credentialId: "default", revision: "d".repeat(64) }, where: work.where },
+      );
+      const linked: ApiConnection = {
+        id: "845dc6b4-1931-42c0-bea4-2ddf293b11df", name: "Pi Studio", ...nativeKeyEndpoint("openrouter"),
+        ...pi, harnesses: ["opencode"], models: [...codex, ...claude], headerNames: [], keyTail: "••••", revision: revision(),
+      };
+      const stale: ApiConnection = {
+        id: "9bab7ae3-625a-4c73-b853-9fb4f3973fb9", name: "Previous Claude key", ...nativeKeyEndpoint("anthropic"),
+        nativeKeyRef: { provider: "anthropic", credentialId: "default", revision: "e".repeat(64) },
+        where: { mode: "only", machines: [] }, harnesses: ["copilot"], models: ["claude-sonnet-4-5"],
+        headerNames: [], keyTail: "••••", revision: revision(),
+      };
+      connections = [work, personal, linked, stale];
+      // Providers and the key editor share a single Cloud bridge. The
+      // Providers overview also needs its sign-in and account methods.
+      const cloud = mockCloudLaunches();
+      ade.cloudLaunches = { ...cloud, ...ade.cloudLaunches, models: cloud.models };
+      const codexKey = params.get("mockCloudCodexKey");
+      if (codexKey === "manual" || codexKey === "rejected") {
+        const rejected = codexKey === "rejected";
+        const row: CloudAccountSignIns["signIns"][number] = {
+          id: "codex", label: "Codex", providers: ["codex"], method: "key",
+          keyName: "OpenAI API key", keyUrl: null, saved: true, savedAt: Date.now(),
+          keyVersion: "b".repeat(32), rejectedAt: rejected ? new Date().toISOString() : null,
+          eligibleForExplicitUse: !rejected, eligibleForAutomaticUse: false, useForCloudChats: false,
+        };
+        const signIns = async () => {
+          const snapshot = await cloud.signIns();
+          return { ...snapshot, signIns: [...snapshot.signIns.filter(item => item.id !== row.id), row] };
+        };
+        ade.cloudLaunches.signIns = signIns;
+        ade.cloud.providerKeys = async () => (await signIns()).signIns;
+      }
+      if (params.has("mockManyKeys")) {
+        connections.unshift({ ...work, id: "9b68e8c4-c4ef-4ab6-a2e0-411302073c18",
+          name: "Product engineering · production inference · North America", revision: revision() });
+        for (let i = 1; i <= 12; i++) {
+          connections.push({ ...personal, id: `66066add-f2b0-4c6a-a37b-${String(i).padStart(12, "0")}`,
+            name: `Research team ${i}`, revision: revision() });
+        }
+      }
+      if (params.get("mockConsole") === "1") {
+        connections.push({
+          id: "9e643f62-2f98-4b04-ab5e-2351afdba268", name: "Console", format: "chat",
+          baseUrl: OPEN_CODE_CONSOLE_BASE_URL, where: work.where, harnesses: ["opencode"],
+          openCodeConsole: true, models: consoleModels.map(model => model.id),
+          headerNames: [], revision: revision(), keyTail: "7261",
+        });
+      }
+      for (const [machineKey, row] of [["mk_studio", work], ["mk_macbook", personal]] as const) {
+        preferences = applyConnectionChange(preferences, {
+          machineKey, harness: "codex", kind: "default", forNewChats: true,
+          selection: { source: "openrouter", id: `api:${row.id}`, keyVersion: row.revision },
+        });
+        preferences = applyConnectionChange(preferences, {
+          machineKey: DAEX_CLOUD_WHERE_KEY, harness: "codex", kind: "enabled", id: `api:${row.id}`, enabled: false,
+        });
+      }
+      preferencesRevision = revision();
+    }
+    ade.adeCloud = { ...ade.adeCloud, accountCall: async (call: { call: string; operation: ApiConnectionOperation }) => {
+      if (call.call !== "apiConnections") return previous?.(call);
+      if (params.get("mockApiConnections") === "offline") return { ok: false, message: "Couldn’t reach your account vault." };
+      const op = call.operation;
+      if (op.action === "preferences" || op.action === "changePreference") {
+        if (op.action === "changePreference") {
+          if (op.revision !== preferencesRevision) return { ok: false, message: "Settings changed. Refresh and try again." };
+          preferences = applyConnectionChange(preferences, op.change);
+          preferencesRevision = revision();
+        }
+        return { ok: true, result: { preferences, preferencesRevision } };
+      }
+      if (op.action === "list") return { ok: true, result: { connections, nativeKeys } };
+      if ((op.action === "models" || op.action === "test") && op.draft.nativeKeyRef) {
+        return { ok: false, message: "Check this saved key on its provider page." };
+      }
+      if (op.action === "models") {
+        if (!isOpenRouterApi(op.draft.baseUrl, op.draft.format)) {
+          return { ok: true, result: { models: ["example-chat", "example-reasoning"] } };
+        }
+        const agents = op.draft.harnesses ?? ["opencode"];
+        if (!agents.length) return { ok: false, message: "Choose an agent before listing models." };
+        const modelsByHarness = {
+          ...(agents.includes("claude") ? { claude } : {}),
+          ...(agents.includes("codex") ? { codex } : {}),
+        };
+        const models = agents.includes("opencode") || agents.includes("copilot")
+          ? [...codex, ...claude] : Object.values(modelsByHarness).flat();
+        return { ok: true, result: { models, modelsByHarness } };
+      }
+      if (op.action === "save") {
+        const { id = crypto.randomUUID(), name, baseUrl, format, where, headers, harnesses, nativeKeyRef } = op.draft;
+        const existing = connections.find(row => row.id === id);
+        if ((existing && (existing.revision !== op.revision || !sameNativeKey(existing.nativeKeyRef, nativeKeyRef)))
+          || (nativeKeyRef && !nativeKeys.some(source => sameNativeKey(source.nativeKeyRef, nativeKeyRef)))) {
+          return { ok: false, message: "This key changed. Refresh and try again." };
+        }
+        const connection: ApiConnection = {
+          id, name, baseUrl, format, where, models: op.models, modelNicknames: op.modelNicknames, testedModel: op.testedModel,
+          harnesses: harnesses ?? existing?.harnesses, nativeKeyRef, modelsByHarness: op.modelsByHarness,
+          ...(op.draft.openCodeConsole ? { openCodeConsole: true } : {}),
+          keyTail: op.draft.key || nativeKeyRef ? "••••" : existing?.keyTail,
+          headerNames: headers.map(h => h.name), revision: revision(),
+        };
+        connections = [connection, ...connections.filter(item => item.id !== id)];
+        return { ok: true, result: { connection } };
+      }
+      if (op.action === "remove") connections = connections.filter(item => item.id !== op.id);
+      return { ok: true, result: { ok: true } };
+    } };
+  }
+  if (params.has("mockWeb") && params.has("mockNoProjects")) {
+    ade.cloudLaunches = mockCloudLaunches();
+    if (ade.cloud && !ade.cloud.sendLaunchSignInCode) {
+      ade.cloud.sendLaunchSignInCode = async ({ jobId }: { instanceId: string; jobId: string; code: string }) => {
+        const provider = jobId.replace("preview-", "");
+        return { jobId, url: `https://example.com/${provider}/device`, userCode: null, needsPastedCode: true, state: "pending" as const, reason: null, verdict: "accepted" as const };
+      };
+    }
+  }
+  if (params.get("mockCloudSignIn") === "asleep" && ade.cloud?.listMachines) {
+    const list = ade.cloud.listMachines;
+    ade.cloud.listMachines = async () => {
+      const result = await list();
+      return { ...result, machines: result.machines.map((machine: object) => ({ ...machine, state: "asleep", status: "sleeping", hoursRate: 1 })) };
+    };
+  }
   if (params.has("mockNoProjects")) {
     ade.project.accountList = async () => ({ state: "ready", projects: [] });
     // The first prompt creates a project, and Work opens on that one.
@@ -261,7 +515,7 @@ export function applyBrowserMockProjectFlows(
     const readStats = ade.usage.getAdeStats;
     ade.usage.getAdeStats = async (args: any) => {
       const stats = await readStats(args);
-      return { ...stats, daily: [], summary: { ...stats.summary, chatSessions: 0 } };
+      return { ...stats, daily: [], summary: { ...stats.summary, chatSessions: 0, totalTokens: 0 } };
     };
   }
   if (params.get("mockAccountProjects") === "here") mockAccountProjectsHere(ade, deps.recents);

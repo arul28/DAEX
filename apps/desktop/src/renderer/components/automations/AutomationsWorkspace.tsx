@@ -4,7 +4,7 @@ import { useSearchParams } from "react-router-dom";
 import { ClockCounterClockwise, CloudArrowDown, PencilSimple, Play, Trash } from "@phosphor-icons/react";
 import { isUnsupportedAdeActionError } from "../../../shared/codedError";
 import { laneDisplayName } from "../../../shared/laneDisplayName";
-import { getAppDefaultModelDescriptor, getDefaultModelDescriptor } from "../../../shared/modelRegistry";
+import { defaultUnattendedModelId as defaultModelId } from "../../../shared/unattendedModel";
 import type {
   AiSettingsStatus,
   AutomationDraftConfirmationRequirement,
@@ -25,7 +25,7 @@ import { cn } from "../ui/cn";
 import { extractError } from "./shared";
 import { inputCls } from "./designTokens";
 import { buildRuleSentence } from "./automationCopy";
-import { actionToDraftAction } from "./builder/draftBridge";
+import { actionToDraftAction, clearAutomationKey } from "./builder/draftBridge";
 import { RuleList } from "./list/RuleList";
 import { ProjectSidebarSlot, useHasProjectSidebar } from "../app/projectSidebar/ProjectSidebarSlot";
 import { useGatedReadEffect } from "../app/pageReadGate";
@@ -104,12 +104,6 @@ function writeAutomationsWarmCache(copyKey: string, snapshot: AutomationsWarmSna
 const CHOOSE_MACHINE_HINT = "Choose the machine this automation runs on.";
 /** Zero machines: no computer with this project is online, so nothing is read or sent. */
 const NO_COMPUTER_ONLINE = "No computer with this project is online.";
-
-/** Read on use: the app-wide default can move with model-manifest.json. */
-const defaultModelId = (): string =>
-  getAppDefaultModelDescriptor()?.id
-  ?? getDefaultModelDescriptor("opencode")?.id
-  ?? "anthropic/claude-sonnet-5";
 
 function createBlankDraft(): AutomationRuleDraft {
   return {
@@ -831,7 +825,7 @@ export function AutomationsWorkspace({
       setSaving(true);
       setError(null);
       try {
-        const validation = await validateDraft(ruleDraft);
+        const validation = await validateDraft({ ...ruleDraft, home: "this-computer" });
         if (!validation.ok) return;
         // Saved through the new home as "this computer", so it names its own
         // checkout; the new home waits past the old home's lease
@@ -977,7 +971,7 @@ export function AutomationsWorkspace({
       setSaving(true);
       setError(null);
       try {
-        const validation = await validateDraft(draft);
+        const validation = await validateDraft({ ...draft, home: "ade-cloud" });
         if (!validation.ok) return;
         const target = draftTarget;
         if (!draftPin) throw new Error(NO_COMPUTER_ONLINE);
@@ -1439,6 +1433,7 @@ export function AutomationsWorkspace({
               <AutomationFeatureGateContext.Provider value={featureGate}>
               <RuleBuilder
                 draft={draft}
+                cloudHome={ruleRunsOnAdeCloud}
                 setDraft={setDraft}
                 lanes={builderLanes.map((l) => ({ id: l.id, name: l.name }))}
                 suites={builderSuites}
@@ -1490,6 +1485,7 @@ export function AutomationsWorkspace({
                       problem: automationCloudHomeProblem({ scope: draft.scope, triggers: draft.triggers, execution: draft.execution, prompt: draft.prompt, oneShot: draft.oneShot, maxRuns: draft.maxRuns }),
                       state: draftCloudChosen ? null : selectedRule?.cloud ?? null,
                       onChoose: () => {
+                        if (!ruleRunsOnAdeCloud && !draft.execution?.cloud) setDraft(clearAutomationKey(draft));
                         setDraftCloudChosen(!isAdeCloudHome(selectedRule?.home) || draftRehomeChosen);
                         setDraftRehomeChosen(false);
                         setDraftMachineChosen(true);
@@ -1503,6 +1499,9 @@ export function AutomationsWorkspace({
                     onChange={(machineId) => {
                       const next = machines.find((machine) => machine.machineId === machineId);
                       if (!next) return;
+                      if (!draft.execution?.cloud && (ruleRunsOnAdeCloud || ruleMachine?.machineId !== machineId)) {
+                        setDraft(clearAutomationKey(draft));
+                      }
                       if (selectedRule && followsAccount(selectedRule) && selectedRule.runsHere === false) setDraftRehomeChosen(true);
                       setDraftCloudChosen(false);
                       setDraftTarget(next.isActiveBinding ? null : next);

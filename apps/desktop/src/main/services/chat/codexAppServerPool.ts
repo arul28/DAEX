@@ -93,7 +93,8 @@ export type CodexAppServerHost = {
    * Unloads `threadId` here when a chat that left still has it loaded, so its
    * writer lock is free for that chat's own process. Never touches a thread a
    * chat on this process still owns. `not_here`: this process does not hold it
-   * for a departed chat; `timeout`: it did not unload in time.
+   * for a departed chat; `timeout`: it did not unload in time and the host
+   * was retired from sharing. Its other chats keep running.
    */
   unloadReleasedThread(threadId: string, timeoutMs: number): Promise<"unloaded" | "not_here" | "owned" | "timeout">;
   /** True once the process has exited or failed to start. */
@@ -479,7 +480,8 @@ export function createCodexAppServerPool(args: {
           return;
         }
         const timer = setTimeout(() => {
-          closeWaiters.get(threadId)?.delete(finish);
+          waiters.delete(finish);
+          if (!waiters.size && closeWaiters.get(threadId) === waiters) closeWaiters.delete(threadId);
           resolve(false);
         }, timeoutMs);
         timer.unref?.();
@@ -523,10 +525,12 @@ export function createCodexAppServerPool(args: {
         const threadId = thread?.id;
         if (typeof threadId !== "string" || !threadId || clients.length === 0 || ownerOf(threadId)) return;
         releasedThreadIds.add(threadId);
-        request("thread/unsubscribe", { threadId }, ORPHANED_THREAD_UNSUBSCRIBE_TIMEOUT_MS).catch((error: unknown) => {
+        void host.unloadReleasedThread(threadId, ORPHANED_THREAD_UNSUBSCRIBE_TIMEOUT_MS).then((outcome) => {
+          if (outcome !== "timeout") return;
           args.logger?.warn("agent_chat.codex_shared_orphan_unsubscribe_failed", {
             threadId,
-            error: error instanceof Error ? error.message : String(error),
+            pid: proc.pid ?? null,
+            error: `Codex did not unload the thread within ${ORPHANED_THREAD_UNSUBSCRIBE_TIMEOUT_MS}ms.`,
           });
         });
       },
@@ -550,7 +554,11 @@ export function createCodexAppServerPool(args: {
         // "unsubscribed" unloads it now; "notSubscribed" means an earlier
         // unsubscribe is still unloading it. Either way Codex says
         // `thread/closed` once the writer lock is free.
-        return (await closed) ? "unloaded" : "timeout";
+        if (await closed) return "unloaded";
+        // A delayed thread close says nothing about the health of other
+        // threads. Keep serving them, with no new arrivals, until last detach.
+        host.poison();
+        return "timeout";
       },
       isGone: () => gone,
       stderrTail: () => stderrTail,

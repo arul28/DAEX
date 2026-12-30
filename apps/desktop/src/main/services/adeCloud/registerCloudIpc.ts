@@ -19,7 +19,7 @@ import {
   type CloudStatus,
   type CloudInviteRedeemOutcome,
 } from "../../../shared/adeCloud";
-import { type CloudSignInStatus } from "../../../shared/cloudSignIns";
+import { type CloudProviderKeySummary, type CloudSignInStatus } from "../../../shared/cloudSignIns";
 import type { CloudGitPreflight } from "../../../shared/cloudGitCredential";
 import { IPC } from "../../../shared/ipc";
 import {
@@ -54,6 +54,7 @@ import { EncryptedFileCredentialStore } from "../../../../../ade-cli/src/service
 import { resolveMachineAdeLayout } from "../../../../../ade-cli/src/services/projects/machineLayout";
 import { isTrustedAdeRendererSenderOrWarn } from "../ipc/trustedRendererSender";
 import { captureError } from "../../../shared/sentry/capture";
+import { failureReason } from "../../sentry/desktopFailure";
 import {
   cloudAccessDepsFor,
   cloudAccessEnabled,
@@ -76,6 +77,7 @@ import { registerCloudLaneBackupIpc } from "./cloudLaneBackupIpc";
 import type { CloudProvider } from "./cloudProvider";
 import { setCloudAsleepCheck, setCloudRestChanged, setCloudUpdateBlocker, setCloudWakeForUse } from "./cloudWakeHook";
 import { startCloudSleepWatch } from "./cloudSleepWatch";
+import { withPendingWake } from "./cloudPendingWakes";
 import { setCloudDesktopActions } from "./cloudDesktopActions";
 import { effectiveAppVersion } from "../updates/effectiveAppVersion";
 import type { CloudCopyDeps } from "./cloudMachineCopy";
@@ -87,6 +89,7 @@ import {
 } from "./cloudSleep";
 import { openExternalUrl } from "../shared/externalLinks";
 import { getErrorMessage, isRecord } from "../shared/utils";
+import { setCloudPhoneUserFocused, watchCloudPhoneStatus } from "../adeActions/cloudChatHooks";
 import { normalizeAppPackageChannel } from "../../../shared/packageChannel";
 import { createCloudPendingCreateStore, sweepCloudPendingCreates } from "./cloudPendingCreates";
 import { createLaneFollower } from "./cloudLaneFollow";
@@ -133,6 +136,8 @@ export function cloudAccountChanged(): void {
 export function registerCloudIpc(args: {
   /** `list` reads the account's pass store for the end warning (`cloudSignInEndWarning.ts`). */
   vaultBridge: Parameters<typeof cloudVaultFromBridge>[0] & { list?: CloudSignInEndList };
+  /** The projectless machine vault does not expose GitHub sign-ins. */
+  gitVaultBridge: Parameters<typeof cloudVaultFromBridge>[0];
   /** The account setting `providerLogins.cloud`, for the end warning's keys (only keys on for ADE Cloud). */
   readCloudSignInSetting?: CloudSignInSettingRead;
   listAccountMachines: () => Promise<AdeAccountMachinesResult>;
@@ -223,6 +228,15 @@ export function registerCloudIpc(args: {
   };
   recheckCloudAccess = () => void readAccess();
   watchCloudAccessForSkills(credentials);
+  watchCloudPhoneStatus((slot) => sendToAllWindows(IPC.cloudPhoneStatusChanged, { slot }));
+  const syncCloudPhoneFocus = () => setCloudPhoneUserFocused(
+    typeof BrowserWindow?.getFocusedWindow === "function" ? BrowserWindow.getFocusedWindow() !== null : false,
+  );
+  syncCloudPhoneFocus();
+  if (typeof app?.on === "function") {
+    app.on("browser-window-focus", syncCloudPhoneFocus);
+    app.on("browser-window-blur", syncCloudPhoneFocus);
+  }
 
   const pendingCreates = createCloudPendingCreateStore(getMachineStore, logger);
   // Read now, before any create of this session can add to it.
@@ -240,6 +254,17 @@ export function registerCloudIpc(args: {
   }, STARTUP_CHECK_DELAY_MS);
   startupTimer.unref?.();
 
+  // Only the local brain can attest to lane membership. A missing attestation
+  // leaves the account service to decide eligibility from its existing records.
+  const registerProofChat = async (chatId: string): Promise<void> => {
+    if (!credentials.signedIn()) return;
+    try {
+      await args.brainAction("runner_membership_register", { chatId });
+    } catch (error) {
+      logger.info("cloud.runner_membership_register_failed", { error: getErrorMessage(error) });
+    }
+  };
+
   // Sign-ins for cloud machines (cloudSignInActions.ts): kept in the
   // account vault, which each cloud computer's brain reads, and run on this
   // computer's brain. Account-wide, so no pin: the brain here is the one with this browser.
@@ -252,18 +277,11 @@ export function registerCloudIpc(args: {
     }
     return status;
   };
-  const shortString = (value: unknown): string | null =>
-    (typeof value === "string" && value.length <= 320 ? value : null);
   const cloudSignInHandlers: Array<[string, string, (arg: Record<string, unknown> | undefined) => Record<string, unknown> | undefined]> = [
     [IPC.cloudSignInStatus, "cloud_sign_in_status", () => undefined],
-    // Only short strings pass; the action checks the email shape and that a
-    // Renew names a pass of this account.
-    [IPC.cloudSignInClaudeStart, "cloud_sign_in_start", (arg) => ({
-      forEmail: shortString(arg?.forEmail),
-      renewKey: shortString(arg?.renewKey),
-      labelEmail: shortString(arg?.labelEmail),
-    })],
-    [IPC.cloudSignInClaudeCode, "cloud_sign_in_code", (arg) => ({ code: typeof arg?.code === "string" ? arg.code : "" })],
+    // Older clients get the same refusal without forwarding their login details.
+    [IPC.cloudSignInClaudeStart, "cloud_sign_in_start", () => undefined],
+    [IPC.cloudSignInClaudeCode, "cloud_sign_in_code", () => undefined],
     [IPC.cloudSignInClaudeKeep, "cloud_sign_in_keep", () => undefined],
     [IPC.cloudSignInClaudeCancel, "cloud_sign_in_cancel", () => undefined],
     [IPC.cloudSignInSaveKey, "cloud_sign_in_save_key", (arg) => ({ id: arg?.id, key: arg?.key })],
@@ -273,7 +291,7 @@ export function registerCloudIpc(args: {
   const gitPreflight = (originUrl: string | null, options: { publicWithApp?: boolean } = {}): Promise<CloudGitPreflight> =>
     cloudGitPreflight({
       ...options,
-      vault: (key) => (credentials.signedIn() ? cloudVaultFromBridge(args.vaultBridge, key) : null),
+      vault: (key) => (credentials.signedIn() ? cloudVaultFromBridge(args.gitVaultBridge, key) : null),
       // The account's GitHub App sign-in also lets the new computer's git clone.
       accountApp: () => accountAppConnection({
         baseUrl: directoryBaseUrl() || null,
@@ -306,15 +324,16 @@ export function registerCloudIpc(args: {
   // "Start with a free model instead" on a launch waiting in its sign-in step:
   // the account server moves the chat to DAEX Free Models and the launch's
   // computer starts it. Account level, by the launch id: no pin.
-  ipcMain.handle(IPC.cloudLaunchFreeModel, async (event, arg?: { launchId?: unknown }): Promise<CloudLaunchFreeModelResult> => {
+  ipcMain.handle(IPC.cloudLaunchFreeModel, async (event, arg?: { launchId?: unknown; modelId?: unknown }): Promise<CloudLaunchFreeModelResult> => {
     if (!isTrustedAdeRendererSenderOrWarn(event, logger, IPC.cloudLaunchFreeModel)) throw new Error(`${BRAND.NAME} can't do that from here.`);
     const launchId = typeof arg?.launchId === "string" ? arg.launchId.trim() : "";
     if (!launchId || launchId.length > 80) throw new Error(`${BRAND.NAME} doesn't know that start.`);
     const baseUrl = directoryBaseUrl();
     if (!baseUrl) throw new Error(`${BRAND.NAME}'s account service isn't set up on this computer.`);
-    return await launchFreeModelVia(createCloudApiClient({ baseUrl, accessToken: getAccountToken }), launchId);
+    const modelId = typeof arg?.modelId === "string" ? arg.modelId.trim().slice(0, 200) : "";
+    return await launchFreeModelVia(createCloudApiClient({ baseUrl, accessToken: getAccountToken }), launchId, modelId || undefined);
   });
-  ipcMain.handle(IPC.cloudLaunchSwitchModel, async (event, arg?: { launchId?: unknown; provider?: unknown; modelId?: unknown }): Promise<CloudLaunchSwitchModelResult> => {
+  ipcMain.handle(IPC.cloudLaunchSwitchModel, async (event, arg?: { launchId?: unknown; provider?: unknown; modelId?: unknown; credentialId?: unknown; preferApiKey?: unknown; expectedCloudKeyVersion?: unknown }): Promise<CloudLaunchSwitchModelResult> => {
     if (!isTrustedAdeRendererSenderOrWarn(event, logger, IPC.cloudLaunchSwitchModel)) throw new Error(`${BRAND.NAME} can't do that from here.`);
     const launchId = typeof arg?.launchId === "string" ? arg.launchId.trim() : "";
     const provider = typeof arg?.provider === "string" ? arg.provider.trim() : "";
@@ -324,7 +343,12 @@ export function registerCloudIpc(args: {
     }
     const baseUrl = directoryBaseUrl();
     if (!baseUrl) throw new Error(`${BRAND.NAME}'s account service isn't set up on this computer.`);
-    return await launchSwitchModelVia(createCloudApiClient({ baseUrl, accessToken: getAccountToken }), { launchId, provider, modelId });
+    const expectedCloudKeyVersion = arg?.expectedCloudKeyVersion;
+    if (expectedCloudKeyVersion !== undefined && typeof expectedCloudKeyVersion !== "string") {
+      throw new Error("Select the API key again.");
+    }
+    return await launchSwitchModelVia(createCloudApiClient({ baseUrl, accessToken: getAccountToken }), { launchId, provider, modelId, expectedCloudKeyVersion,
+      credentialId: arg?.credentialId === "default" || arg?.preferApiKey === true ? "default" : undefined });
   });
   // A message for an existing ADE Cloud chat whose computer is asleep or gone:
   // the account server queues it, wakes the computer (or starts a launch that
@@ -376,6 +400,7 @@ export function registerCloudIpc(args: {
     const phoneId = typeof arg?.phoneId === "string" && arg.phoneId.length <= 128 ? arg.phoneId : undefined;
     const answer = await accountApi().phoneStop(phoneId);
     logger.info("cloud.phone_account_stop", { stopped: answer.stopped });
+    if (answer.stopped) sendToAllWindows(IPC.cloudPhoneStatusChanged, {});
     return answer;
   });
   // A hidden card, for the formats' A/B test: an account call, no machine pin.
@@ -424,8 +449,20 @@ export function registerCloudIpc(args: {
   ipcMain.handle(IPC.cloudSponsoredStarted, async (event, arg: CloudAdStartedRequest | undefined): Promise<CloudAdProofAnswer> => {
     if (!isTrustedAdeRendererSenderOrWarn(event, logger, IPC.cloudSponsoredStarted)) return { counted: false };
     if (!arg || typeof arg.instanceId !== "string" || !arg.instanceId || typeof arg.startId !== "string" || !arg.startId) return { counted: false };
+    let chatId: string | undefined;
+    if (arg.chatId !== undefined) {
+      if (typeof arg.chatId !== "string") return { counted: false };
+      const trimmed = arg.chatId.trim();
+      if (!trimmed || trimmed.length > 160 || !/^[A-Za-z0-9._:-]+$/.test(trimmed)) return { counted: false };
+      chatId = trimmed;
+      await registerProofChat(chatId);
+    }
     try {
-      return await accountApi().sponsoredStarted({ instanceId: arg.instanceId, startId: arg.startId });
+      return await accountApi().sponsoredStarted({
+        instanceId: arg.instanceId,
+        startId: arg.startId,
+        ...(chatId ? { chatId } : {}),
+      });
     } catch (error) {
       // A lost proof prices the start without ads until the first message: a warn, so Sentry sees it.
       logger.warn("cloud.sponsored_started_failed", { error: getErrorMessage(error) });
@@ -444,8 +481,10 @@ export function registerCloudIpc(args: {
     ) {
       return { counted: false };
     }
+    if (arg.instanceId) await registerProofChat(arg.chatId);
     try {
       return await accountApi().sponsoredSent({
+        ...(arg.cli === true ? { cli: true } : {}),
         instanceId: arg.instanceId,
         ...(arg.phoneId ? { phoneId: arg.phoneId } : {}),
         chatId: arg.chatId,
@@ -475,8 +514,8 @@ export function registerCloudIpc(args: {
     if (!isTrustedAdeRendererSenderOrWarn(event, logger, IPC.cloudFreeModelsSeen)) return false;
     if (!arg || typeof arg.chatId !== "string" || !arg.chatId.trim() || !arg.device || typeof arg.device !== "object") return false;
     try {
-      await accountApi().freeModelsSeen({ chatId: arg.chatId, device: arg.device });
-      return true;
+      const answer = await accountApi().freeModelsSeen({ chatId: arg.chatId, device: arg.device });
+      return answer.ok === true;
     } catch (error) {
       logger.info("cloud.free_models_seen_failed", { error: getErrorMessage(error) });
       return false;
@@ -580,6 +619,21 @@ export function registerCloudIpc(args: {
     });
     return answer?.carried ?? null;
   });
+  // The account server resolves dedicated Cloud keys, exclusions and legacy
+  // records by the same rules it uses to admit a launch. Never wake a lane.
+  ipcMain.handle(IPC.cloudProviderKeys, async (event): Promise<CloudProviderKeySummary[] | null> => {
+    if (!isTrustedAdeRendererSenderOrWarn(event, logger, IPC.cloudProviderKeys)) return null;
+    const owner = account().getStatus().userId;
+    if (!owner) return null;
+    const answer = await accountApi().accountSignIns().catch((error: unknown) => {
+      logger.warn("cloud.provider_keys_read_failed", { reason: failureReason(error) });
+      return null;
+    });
+    if (!answer || answer.unknown || account().getStatus().userId !== owner) return null;
+    return answer.signIns.filter(row => row.id === "claude" || row.id === "codex" || row.id === "antigravity")
+      .map(({ id, saved, keyVersion, rejectedAt, useForCloudChats, eligibleForExplicitUse, eligibleForAutomaticUse }) =>
+        ({ id, saved, keyVersion, rejectedAt, useForCloudChats, eligibleForExplicitUse, eligibleForAutomaticUse }));
+  });
   // The models a chat on ADE Cloud can run, for the composer's picker while
   // ADE Cloud is the destination: no computer of the person's own needs to be
   // online. The same list for every account, so no pin.
@@ -676,13 +730,14 @@ export function registerCloudIpc(args: {
   // Remote connections wake a sleeping box the person is about to use. Only a
   // machine known as a cloud box is looked up (`knowsBox`: at most one bounded
   // read for an unknown one), so a Connect to a laptop barely waits.
-  setCloudWakeForUse(async (target, use) => {
+  setCloudWakeForUse((target, use) => withPendingWake(credentials.accountId()?.trim() || machines.run, async (beforeWake) => {
     const machineKey = target.pairedMachine?.machineKey?.trim();
     if (!machineKey || !(await machines.knowsBox(machineKey))) return false;
     const client = await savedClient().catch(() => null);
     if (!client) return false;
     // The start's cause is log truth only (the power log): who may wake and the price stay as they are.
     const result = await wakeCloudMachineForUse(client, { machineKey, hostname: target.hostname }, {
+      beforeWake,
       logger,
       reason: use.reason,
       adProof: use.adProof ?? null,
@@ -706,7 +761,7 @@ export function registerCloudIpc(args: {
     sendToAllWindows(IPC.cloudStatusChanged);
     // A Mac's start takes minutes: the connect waits that long for it.
     return isCloudMacId(result.instanceId) ? { mac: true } : true;
-  });
+  }));
 
   // A call to a sleeping computer times out on a relay tunnel that still looks
   // open. One bounded, coalesced read of the account's computers says whether
@@ -1023,7 +1078,7 @@ export function registerCloudIpc(args: {
       statusReadFailures += 1;
       if (statusReadFailures === 10 ** Math.round(Math.log10(statusReadFailures))) {
         captureError(error, {
-          tags: { area: "ade-cloud", step: "computer_status" },
+          tags: { area: "ade-cloud", step: "computer_status", outcome: "returned_null", reason: failureReason(error) },
           extra: { failuresThisRun: statusReadFailures },
           fingerprint: ["ade-cloud", "computer-status-read"],
           level: "warning",
@@ -1144,7 +1199,7 @@ export function registerCloudIpc(args: {
 
   // The ADE Cloud lane launch makes its computer with these same pieces.
   /** Contract C2's wake before a pairing: a sleeping cloud computer of this account, by machine key. */
-  const wakeForPair = async (machineKey: string): Promise<MachineWakeResult> => {
+  const wakeForPair = (machineKey: string): Promise<MachineWakeResult> => withPendingWake(credentials.accountId()?.trim() || machines.run, async (beforeWake) => {
     // Not `knowsBox`: it answers no until this app has read ADE Cloud access,
     // and a pairing is rare and started by a person. One bounded list read.
     const client = await savedClient().catch((error: unknown) => {
@@ -1152,10 +1207,10 @@ export function registerCloudIpc(args: {
       return null;
     });
     if (!client) return { state: "not_cloud" };
-    const result = await wakeCloudMachineForUse(client, { machineKey }, { logger, reason: "user_command", notConnected: true });
+    const result = await wakeCloudMachineForUse(client, { machineKey }, { logger, reason: "user_command", notConnected: true, beforeWake });
     if (result.state === "woken") sendToAllWindows(IPC.cloudStatusChanged);
     return result.state === "refused" ? { state: "refused", message: result.message } : { state: result.state };
-  };
+  });
   return {
     machineCreatorDeps,
     machines,

@@ -1,14 +1,9 @@
 import {
   AgentChatEventEnvelope,
   acquireCursorSdkConnection,
-  claudeSdkCreateSessionCompat,
-  claudeSdkSession,
   clearCursorCliModelsCache,
   codexAppServerSpawns,
-  createAcpRuntime,
-  createAcpSessionPool,
   createDynamicPiModelDescriptor,
-  createMockAcpAgent,
   createService,
   cursorModelsListMock,
   expectProcessTreeSignalled,
@@ -18,19 +13,18 @@ import {
   parkCursorSend,
   path,
   probeCursorSdkModelDiscovery,
-  query,
   readPersistedChatState,
   releaseCursorSdkConnection,
   replaceDynamicPiModelDescriptors,
-  respondWithSession,
   spawn,
-  startup,
   tmpRoot,
   waitFor,
   waitForEvent,
 } from "./agentChatService.testHarness";
 import { afterEach, beforeEach, describe, expect, it, test, vi } from "vitest";
 import { createDynamicAcpModelDescriptor, replaceDynamicAcpModelDescriptors } from "../../../shared/modelRegistry";
+import { encodeMentionConnection } from "../../../shared/mentionConnection";
+import { encodeConnectionRoute } from "../../../shared/connectionRoute";
 import { encodeRoutePresetId } from "../../../shared/harnessRoutes";
 import * as acpModelDiscovery from "./acpHost/acpModelDiscovery";
 import * as harnessLaunchPrepare from "./harnessLaunchPrepare";
@@ -279,6 +273,42 @@ describe("Cursor runs what the user picked", () => {
     await waitForEvent(events, doneFor(session.id));
     const created = mockState.cursorSdkCloudRequests.find((request) => request.type === "cloud.send.stream");
     expect(created?.payload.modelParams).toEqual([{ id: "verbosity", value: "terse" }]);
+  });
+
+  it("carries an SDK-only model choice through a delegation and into Cursor's model params", async () => {
+    const model = "gemini-4-neon";
+    const modelId = `cursor/${model}`;
+    cursorModelsListMock.mockResolvedValue([{ ...composer2, id: model, displayName: "Gemini Neon" }]);
+    await probeCursorSdkModelDiscovery("cursor-test-key");
+    const { service } = createService();
+    const session = await service.createSession({ laneId: "lane-1", provider: "cursor", model, modelId, reasoningEffort: "high" });
+    await service.sendMessage({
+      sessionId: session.id, text: `Review with @model:${modelId}?effort=high&perm=full-auto`,
+    }, { awaitDispatch: true });
+    const send = mockState.cursorSdkSendCalls.at(-1);
+    expect(send?.modelParams).toEqual([{ id: "reasoning_effort", value: "high" }]);
+    expect(JSON.stringify(send)).toContain(`--model ${modelId} --reasoning-effort high --permissions full-auto`);
+  });
+
+  it("delegates a direct model only with its original connection on the selected computer", async () => {
+    const { service } = createService({ accountMachineMentions: { getLocalMachineKey: () => "work" } });
+    const session = await service.createSession({
+      laneId: "lane-1", provider: "cursor", model: "composer-2", modelId: "cursor/composer-2",
+    });
+    const id = "0b7c2f4e-9a51-4d0e-8c1a-3f6b2d9e7a10";
+    const model = "vendor/model-v2";
+    const chip = (machineKey: string, keyVersion: string) => encodeMentionConnection({
+      harness: "codex", machineKey, source: "openrouter", id: `api:${id}`, keyVersion, modelId: model,
+    });
+    await service.sendMessage({
+      sessionId: session.id, text: `Review with @model:${chip("work", "r1")} and @model:${chip("other", "r2")}.`,
+    }, { awaitDispatch: true });
+    const prompt = JSON.stringify(mockState.cursorSdkSendCalls.at(-1));
+    const route = (revision: string) => encodeConnectionRoute({ harness: "codex", id, revision, model });
+    expect(prompt).toContain(route("r1"));
+    expect(prompt).not.toContain(route("r2"));
+    expect(prompt).not.toContain("chat handoff");
+    expect(prompt.match(/--model vendor\/model-v2/g)).toHaveLength(1);
   });
 
   it("shows a model option the chat never set as Cursor's default, not as an explicit value", async () => {
@@ -1245,6 +1275,72 @@ describe("a new chat's warm start", () => {
     } finally {
       service.forceDisposeAll();
       download.mockRestore();
+    }
+  });
+
+  it("ends a stopped Claude turn at once while DAEX still downloads Claude Code", async () => {
+    const download = vi.spyOn(onDemandTools, "pinnedToolDownload").mockReturnValue(new Promise(() => undefined));
+    const events: AgentChatEventEnvelope[] = [];
+    const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+    try {
+      const session = await service.createSession({ laneId: "lane-1", provider: "claude", model: "claude-opus-5-5", modelId: "anthropic/claude-opus-5-5" });
+      // The second turn has no warm-up to wait on: the Stop ended it.
+      for (const turn of [1, 2]) {
+        void service.sendMessage({ sessionId: session.id, text: "hi" }).catch(() => undefined);
+        await vi.waitFor(() => expect(events.filter(({ event }) => event.type === "system_notice" && event.status === "agent_download")).toHaveLength(turn));
+        // A setting that resets the warm-up must not end the wait's Stop.
+        if (turn === 1) await service.updateSession({ sessionId: session.id, fastMode: true });
+        await service.interrupt({ sessionId: session.id });
+        await vi.waitFor(async () => expect((await service.getSessionSummary(session.id))?.status).toBe("idle"));
+      }
+    } finally {
+      service.forceDisposeAll();
+      download.mockRestore();
+    }
+  });
+});
+
+describe("cloudSubscriptionRefusal for Codex on DAEX Cloud", () => {
+  it("refuses non-base default codex-2 even with ambient OPENAI_API_KEY, and allows auto/keyring apiKey routes", async () => {
+    const adeHome = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cloud-codex-refusal-"));
+    const baseCodex = path.join(adeHome, ".codex");
+    fs.mkdirSync(baseCodex, { recursive: true });
+    vi.stubEnv("ADE_HOME", adeHome);
+    vi.stubEnv("CODEX_HOME", baseCodex);
+    vi.stubEnv("DAEX_CLOUD_INSTANCE_ID", "cloudbox01");
+    vi.stubEnv("OPENAI_API_KEY", "sk-ambient-base-key");
+    const { getMachineProviderInstanceStore, resetSharedProviderInstanceStoresForTests } = await import(
+      "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore"
+    );
+    const providerIdentity = await import("../usage/providerAccountIdentity");
+    resetSharedProviderInstanceStoresForTests();
+    const readNative = vi.spyOn(providerIdentity, "readNativeCodexAccount");
+    const { service } = createService();
+    try {
+      const store = getMachineProviderInstanceStore();
+      const { instance: secondary } = store.create({ provider: "codex", label: "Work" });
+      store.setDefault(secondary.id);
+      fs.mkdirSync(secondary.configHome, { recursive: true });
+      fs.writeFileSync(path.join(secondary.configHome, "auth.json"), JSON.stringify({ tokens: { refresh_token: "sub-tok" } }), "utf8");
+      // Default is secondary (codex-2): ambient OPENAI_API_KEY must NOT satisfy secondary subscription account.
+      await expect(service.createSession({
+        laneId: "lane-1", provider: "codex", model: "gpt-5.4", modelId: "openai/gpt-5.4",
+      })).rejects.toThrow(/CLI session/i);
+
+      // Base codex configured with auto/keyring whose native account is apiKey must be allowed!
+      store.setDefault("codex");
+      fs.writeFileSync(path.join(baseCodex, "config.toml"), 'cli_auth_credentials_store = "auto"\n', "utf8");
+      readNative.mockResolvedValueOnce({ type: "apiKey" });
+      const created = await service.createSession({
+        laneId: "lane-1", provider: "codex", model: "gpt-5.4", modelId: "openai/gpt-5.4",
+      });
+      expect(created.provider).toBe("codex");
+    } finally {
+      service.forceDisposeAll();
+      readNative.mockRestore();
+      resetSharedProviderInstanceStoresForTests();
+      vi.unstubAllEnvs();
+      fs.rmSync(adeHome, { recursive: true, force: true });
     }
   });
 });

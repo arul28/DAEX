@@ -24,6 +24,9 @@ extension ChatThreadEngine {
     var appended: [AgentChatEventEnvelope] = []
     let decoder = JSONDecoder()
     for stored in events {
+      // The full disk read overlaps the first paint and may overlap a
+      // live snapshot too. Existing sequences win, so skip decoding them.
+      guard !hasSequencedRow(at: stored.sequence) else { continue }
       guard let envelope = try? decoder.decode(AgentChatEventEnvelope.self, from: stored.payload) else { continue }
       let entry = LogEntry(envelope: envelope, raw: stored.payload, sequence: stored.sequence)
       // Disk never overrides what the host already delivered.
@@ -376,6 +379,7 @@ extension ChatThreadEngine {
       omittedRowNotices.append(LogEntry(envelope: envelope, raw: event.raw, sequence: nil))
       outcomes.append(.rewritten)
     }
+    let previousHasOlderHistory = hasOlderHistory
     hasOlderHistory = page.hasMore
     if !hostSupportsChatLogV2 {
       olderByteCursor = page.hasMore ? page.startOffset : 0
@@ -394,7 +398,10 @@ extension ChatThreadEngine {
     prunePinnedCoveredBySequenced()
     if !outcomes.isEmpty { outcomes.append(.rewritten) }
     noteLogChange(outcomes: outcomes, appended: appended)
-    pendingTimeline = max(pendingTimeline, .presentationOnly)
+    pendingTimeline = max(
+      pendingTimeline,
+      previousHasOlderHistory != hasOlderHistory ? .rebuild : .presentationOnly
+    )
     if wasAwaitingBoundary { pendingUrgent = true }
   }
 

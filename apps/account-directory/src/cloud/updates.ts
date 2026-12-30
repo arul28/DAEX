@@ -1,7 +1,8 @@
 import { LEGACY_DB_COMPAT_LEVEL } from "../../../desktop/src/shared/releaseCompat";
 import { compareUpdateVersions } from "../../../desktop/src/shared/updateVersions";
-import { daexLegacyHeartbeatTrack } from "../daexUpdatesHost";
-import { resolveEffectiveAccountTrack } from "../updates/rolloutRings";
+import { daexLegacyHeartbeatTrack, daexLegacyHeartbeatTracks } from "../daexUpdatesHost";
+import { resolveEffectiveAccountTrack, resolveEffectiveAccountTracks } from "../updates/rolloutRings";
+import type { EffectiveAccountTrack } from "../updates/types";
 import { captureUpdateControl, type CloudWaitUntil } from "./analytics";
 import type { CloudInstance, CloudRollbackOutcome, CloudUpdateChannel, CloudUpdateCheck, CloudUpdateReason, CloudUpdateState } from "./contract";
 export type { CloudRollbackOutcome };
@@ -140,7 +141,10 @@ export type CloudUpdateTargets = {
   /** Optional DB_COMPAT_LEVEL supported by the Stable/Beta Cloud template (`cloud_settings`). */
   stableDbCompat?: number | null;
   betaDbCompat?: number | null;
-  /** DAEX release version a Stable Cloud Mac starts on (`mac_min_version_stable`). */
+  /**
+   * The DAEX release Stable Cloud Macs get: `mac_release_version_stable`, written by each promotion, or the floor the
+   * owner set (`mac_min_version_stable`) when that is newer.
+   */
   macStableVersion?: string | null;
   /** Optional DB_COMPAT_LEVEL supported by Stable Cloud Macs (`mac_db_compat_stable`, separate from Linux templates). */
   macStableDbCompat?: number | null;
@@ -156,6 +160,7 @@ const TARGET_KEYS = [
   "template_ade_version_beta",
   "template_db_compat_stable",
   "template_db_compat_beta",
+  "mac_release_version_stable",
   "mac_min_version_stable",
   "mac_db_compat_stable",
 ];
@@ -167,6 +172,9 @@ function parsePositiveIntSetting(raw: string | null | undefined): number | null 
   const parsed = Number(trimmed);
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
 }
+
+const newerVersion = (a: string | null | undefined, b: string | null | undefined): string | null =>
+  a && b ? (compareUpdateVersions(a, b) < 0 ? b : a) : a || b || null;
 
 export async function readUpdateTargets(env: Pick<CloudEnv, "DB">): Promise<CloudUpdateTargets> {
   const rows = await env.DB.prepare("select key, value from cloud_settings where key in (select value from json_each(?))")
@@ -182,7 +190,7 @@ export async function readUpdateTargets(env: Pick<CloudEnv, "DB">): Promise<Clou
     betaAdeVersion: value.get("template_ade_version_beta") ?? null,
     stableDbCompat: parsePositiveIntSetting(value.get("template_db_compat_stable")),
     betaDbCompat: parsePositiveIntSetting(value.get("template_db_compat_beta")),
-    macStableVersion: value.get("mac_min_version_stable") ?? null,
+    macStableVersion: newerVersion(value.get("mac_release_version_stable"), value.get("mac_min_version_stable")),
     macStableDbCompat: parsePositiveIntSetting(value.get("mac_db_compat_stable")),
   };
 }
@@ -260,7 +268,7 @@ export type SafeReturnToStableEvaluation = {
  *   2. Stable's `DB_COMPAT_LEVEL` (`template_db_compat_stable`, default 1) must
  *      be >= the computer's persistent-disk `db_compat_level`.
  *   3. Stable's matching artifact version must have caught up to or passed the
- *      Beta build on disk (`mac_min_version_stable` for Cloud Macs;
+ *      Beta build on disk (`mac_release_version_stable` for Cloud Macs;
  *      `template_ade_version_stable` for Linux templates, with template build
  *      comparison only when neither semver is recorded).
  */
@@ -287,7 +295,7 @@ export async function evaluateSafeReturnToStable(
   }
 
   if (isMac) {
-    // Cloud Macs boot strictly from `mac_min_version_stable` — never trust
+    // Cloud Macs have release settings of their own (`macStableVersion`) — never trust
     // Linux template settings or desktop rollout rings as proof for a Mac drive.
     const stableVersion = targets.macStableVersion ?? null;
     if (!stableVersion || !computer.ade_version) {
@@ -327,6 +335,10 @@ export async function evaluateSafeReturnToStable(
   return { safe: false, reason: "stable_catchup_unproven", diskDbCompat, stableDbCompat };
 }
 
+export function resolveCloudAccountTracks(env: Pick<CloudEnv, "DB">, userIds: readonly string[], now: number) {
+  return resolveEffectiveAccountTracks(env.DB, userIds, (missing) => daexLegacyHeartbeatTracks(env.DB, missing, now));
+}
+
 /**
  * Keeps a Cloud computer's channel aligned with its account's canonical update
  * track (`account_update_tracks`, falling back to legacy machine heartbeats):
@@ -339,9 +351,9 @@ export async function followAccountTrack(
   env: CloudEnv,
   computer: ComputerRow,
   now: number,
-  options?: { targets?: CloudUpdateTargets; waitUntil?: CloudWaitUntil },
+  options?: { targets?: CloudUpdateTargets; waitUntil?: CloudWaitUntil; tracks?: ReadonlyMap<string, EffectiveAccountTrack> },
 ): Promise<void> {
-  const effective = await resolveEffectiveAccountTrack(env.DB, computer.user_id, {
+  const effective = options?.tracks?.get(computer.user_id) ?? await resolveEffectiveAccountTrack(env.DB, computer.user_id, {
     fallbackTrack: () => daexLegacyHeartbeatTrack(env.DB, computer.user_id, now),
   });
   const current = channelOfComputer(computer);

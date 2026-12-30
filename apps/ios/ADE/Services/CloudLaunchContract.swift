@@ -58,6 +58,7 @@ struct CloudLaunchMessage: Decodable, Equatable, Identifiable {
 
 /// What a launch waiting on a provider sign-in shows (`waiting_for_sign_in`).
 struct CloudLaunchSignIn: Decodable, Equatable {
+  let providerInstanceId: String?
   let provider: String
   let label: String
   /// `device`, `url_paste`, `api_key` or `desktop`.
@@ -65,6 +66,8 @@ struct CloudLaunchSignIn: Decodable, Equatable {
   let jobId: String?
   let url: String?
   let userCode: String?
+  /// The sign-in takes a pasted code now. False while the page is not ready, and
+  /// once a code is in. A server that doesn't say: true for `url_paste`.
   let needsPastedCode: Bool
   let signInId: String?
   /// One sentence from the computer: also why the link or the code changed.
@@ -78,6 +81,12 @@ struct CloudLaunchSignIn: Decodable, Equatable {
   let ownComputer: Bool
   /// The server's line about what the wait costs. Nil, or a nil sentence, shows nothing.
   let charge: Charge?
+
+  // Charge and explanatory copy can change during the same sign-in, and so can
+  // `needsPastedCode`: a code that goes in must not clear its own answer.
+  var attemptIdentity: [String?] {
+    [provider, providerInstanceId, kind, signInId, jobId, url, userCode, expiresAt.map { String($0) }]
+  }
 
   struct FreeModel: Decodable, Equatable {
     let modelId: String
@@ -98,18 +107,19 @@ struct CloudLaunchSignIn: Decodable, Equatable {
   }
 
   private enum CodingKeys: String, CodingKey {
-    case provider, label, kind, jobId, url, userCode, needsPastedCode, signInId, reason, expiresAt, freeModel, ownComputer, charge
+    case providerInstanceId, provider, label, kind, jobId, url, userCode, needsPastedCode, signInId, reason, expiresAt, freeModel, ownComputer, charge
   }
 
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
+    providerInstanceId = c.lenient(String.self, forKey: .providerInstanceId).flatMap { nonEmptyTrimmed($0) }
     provider = c.lenient(String.self, forKey: .provider) ?? ""
     label = c.lenient(String.self, forKey: .label) ?? ""
     kind = c.lenient(String.self, forKey: .kind) ?? "device"
     jobId = c.lenient(String.self, forKey: .jobId)
     url = c.lenient(String.self, forKey: .url)
     userCode = c.lenient(String.self, forKey: .userCode)
-    needsPastedCode = c.lenient(Bool.self, forKey: .needsPastedCode) ?? false
+    needsPastedCode = c.lenient(Bool.self, forKey: .needsPastedCode) ?? (kind == "url_paste")
     signInId = c.lenient(String.self, forKey: .signInId)
     reason = c.lenient(String.self, forKey: .reason).flatMap { nonEmptyTrimmed($0) }
     expiresAt = c.lenient(Double.self, forKey: .expiresAt)
@@ -119,6 +129,23 @@ struct CloudLaunchSignIn: Decodable, Equatable {
     ownComputer = c.lenient(Bool.self, forKey: .ownComputer) ?? false
     charge = c.lenient(Charge.self, forKey: .charge)
   }
+}
+
+/// Only the account server can offer continuation of this unstarted CLI.
+/// Keep the plan, lane, machine and provider login fixed across sign-in.
+struct CloudCliRecovery: Hashable {
+  struct Login: Decodable, Hashable {
+    let provider: String
+    let providerInstanceId: String?
+  }
+  let launchId: String
+  let instanceId: String
+  let laneId: String
+  let machineKey: String
+  let origin: String
+  let modelId: String?
+  let login: Login
+  static let action = "chat.resumeCloudCliSignIn"
 }
 
 /// One launch (`CloudLaunchRecord`, or the summary `GET /cloud/launches?active=1` lists).
@@ -137,6 +164,8 @@ struct CloudLaunchRecord: Decodable, Equatable {
   let sessionId: String?
   let error: String?
   let signIn: CloudLaunchSignIn?
+  let machineKey: String?
+  let retainedCliSignIn: CloudCliRecovery.Login?
   /// The chat's provider and model: on a summary, or in the record's request.
   let provider: String?
   let modelId: String?
@@ -163,6 +192,13 @@ struct CloudLaunchRecord: Decodable, Equatable {
   /// A cancel kept the computer because someone used it (`error` says so);
   /// nil when it was deleted, and from an older server.
   let keptComputerId: String?
+  /// It ended because its computer went away: `failed` when nobody deleted it
+  /// (Retry makes a new one), else its lane was deleted (`laneDeleted`). Nil
+  /// from an older server.
+  let computerDeleted: Bool?
+  /// The computer its lane was on last is deleted, by the `person` or by something `other`. Only on a launch read by
+  /// its id, after it ended. Nil while that computer is there.
+  let computerDeletedBy: String?
   /// The size its computer is now (`small`, `medium`, ...): a Medium once the
   /// server started a default Small bigger (`autoSize`). Nil from an older server.
   let sizeId: String?
@@ -176,8 +212,8 @@ struct CloudLaunchRecord: Decodable, Equatable {
   let snapshot: CloudLaunchSnapshotInfo?
 
   private enum CodingKeys: String, CodingKey {
-    case launchId, state, kind, bot, projectOrigin, laneId, laneName, instanceId, stages, sessionId, error, signIn, provider, modelId, request, approval, createdAt, endNote, computerInUse, keptComputerId
-    case os, mac, sizeId, shapeId, autoSize, autoSizeShape, snapshot
+    case launchId, state, kind, bot, projectOrigin, laneId, laneName, instanceId, stages, sessionId, error, signIn, provider, modelId, request, approval, createdAt, endNote, computerInUse, keptComputerId, computerDeleted, computerDeletedBy
+    case os, mac, sizeId, shapeId, autoSize, autoSizeShape, snapshot, machineKey, retainedCliSignIn
   }
   private struct BotRef: Decodable { let botId: String? }
   private struct Approval: Decodable { let url: String? }
@@ -190,13 +226,20 @@ struct CloudLaunchRecord: Decodable, Equatable {
       let attachments: [File]?
     }
     let chat: Chat?
+    let cli: Chat?
   }
 
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     launchId = try c.decode(String.self, forKey: .launchId)
     state = c.lenient(String.self, forKey: .state) ?? "making"
-    kind = c.lenient(String.self, forKey: .kind)
+    let launch = c.lenient(Request.self, forKey: .request)
+    let wireKind = c.lenient(String.self, forKey: .kind)
+    let summaryProvider = c.lenient(String.self, forKey: .provider)
+    machineKey = nonEmptyTrimmed(c.lenient(String.self, forKey: .machineKey))
+    retainedCliSignIn = wireKind == "lane" && launch?.chat == nil
+      ? c.lenient(CloudCliRecovery.Login.self, forKey: .retainedCliSignIn) : nil
+    kind = launch?.cli != nil || (wireKind == "lane" && (summaryProvider != nil || retainedCliSignIn != nil)) ? "cli" : wireKind
     botId = c.lenient(BotRef.self, forKey: .bot)?.botId.flatMap { nonEmptyTrimmed($0) }
     projectOrigin = c.lenient(String.self, forKey: .projectOrigin)
     laneId = c.lenient(String.self, forKey: .laneId)
@@ -207,11 +250,11 @@ struct CloudLaunchRecord: Decodable, Equatable {
     error = c.lenient(String.self, forKey: .error)
     signIn = c.lenient(CloudLaunchSignIn.self, forKey: .signIn)
     // `request` twice: its chat fields for the row, and all of it, as sent, for a Retry.
-    let chatRequest = c.lenient(Request.self, forKey: .request)
-    provider = c.lenient(String.self, forKey: .provider) ?? chatRequest?.chat?.provider
-    modelId = c.lenient(String.self, forKey: .modelId) ?? chatRequest?.chat?.modelId
-    prompt = chatRequest?.chat?.prompt
-    requestFiles = (chatRequest?.chat?.attachments ?? []).compactMap { file in
+    let opening = launch?.chat ?? launch?.cli
+    provider = summaryProvider ?? opening?.provider
+    modelId = c.lenient(String.self, forKey: .modelId) ?? opening?.modelId
+    prompt = opening?.prompt
+    requestFiles = (opening?.attachments ?? []).compactMap { file in
       file.name.flatMap { nonEmptyTrimmed($0) }.map { AgentChatFileRef(path: $0, type: "file") }
     }
     request = c.lenient(RemoteJSONValue.self, forKey: .request)
@@ -220,6 +263,8 @@ struct CloudLaunchRecord: Decodable, Equatable {
     endNote = c.lenient(String.self, forKey: .endNote).flatMap { nonEmptyTrimmed($0) }
     computerInUse = c.lenient(Bool.self, forKey: .computerInUse)
     keptComputerId = c.lenient(String.self, forKey: .keptComputerId).flatMap { nonEmptyTrimmed($0) }
+    computerDeleted = c.lenient(Bool.self, forKey: .computerDeleted)
+    computerDeletedBy = c.lenient(String.self, forKey: .computerDeletedBy)
     os = c.lenient(String.self, forKey: .os)
     mac = os == "mac" ? c.lenient(CloudMacState.self, forKey: .mac) : nil
     sizeId = c.lenient(String.self, forKey: .sizeId).flatMap { nonEmptyTrimmed($0) }
@@ -234,6 +279,18 @@ struct CloudLaunchRecord: Decodable, Equatable {
   /// Why the computer is bigger than the size asked for, in the server's words; nil when it isn't.
   var autoSizeNote: String? { autoSizeShape.flatMap { nonEmptyTrimmed($0.note) } ?? autoSize?.sentence }
 
+  var cliRecovery: CloudCliRecovery? {
+    guard let login = retainedCliSignIn, kind == "cli", state == "failed", os != "mac",
+          computerInUse == true, !computerGone, !agentBegan, sessionId == nil,
+          login.provider == provider, ["claude", "codex"].contains(login.provider),
+          login.providerInstanceId == nil || nonEmptyTrimmed(login.providerInstanceId) != nil,
+          let instanceId = nonEmptyTrimmed(instanceId), let laneId = nonEmptyTrimmed(laneId),
+          let machineKey, let projectOrigin = nonEmptyTrimmed(projectOrigin) else { return nil }
+    return CloudCliRecovery(launchId: launchId, instanceId: instanceId, laneId: laneId,
+      machineKey: machineKey.lowercased(), origin: AccountProject.normalizeCloudOrigin(projectOrigin),
+      modelId: modelId, login: login)
+  }
+
   /// Still on its way to a running chat.
   var inProgress: Bool {
     ["draft", "making", "joining", "needs_approval", "joined", "waiting_for_sign_in"].contains(state)
@@ -241,6 +298,17 @@ struct CloudLaunchRecord: Decodable, Equatable {
   /// Failed, or cancelled from some device.
   var failed: Bool { state == "failed" || state == "cancelled" }
   var cancelled: Bool { state == "cancelled" }
+  /// Desktop `cloudLaunchComputerGone`: the server says so. A list that leaves the computer out proves nothing. A launch
+  /// that the person cancelled is only cancelled, although its computer went with it.
+  var computerGone: Bool { computerDeleted == true || (computerDeletedBy != nil && (state != "cancelled" || agentStarted)) }
+  /// Its lane was deleted, before or after the agent started: nothing failed, and nothing is left to open.
+  var laneDeleted: Bool { computerGone && (state != "failed" || agentStarted) }
+  /// Desktop `cloudLaunchAgentStarted`: the agent took its first message.
+  var agentStarted: Bool { state == "done" || stages.contains { $0.id == "agent" && ($0.status == "done" || $0.status == "warning") } }
+  /// Its agent had begun, on a computer that is gone or still there: no prompt runs twice, so it has no Retry.
+  var retryRefused: Bool { state == "failed" && (agentBegan || retainedCliSignIn != nil) }
+  /// Desktop `cloudLaunchAgentBegan`: the prompt may have reached the agent.
+  var agentBegan: Bool { stages.contains { $0.id == "agent" && $0.status != "pending" && $0.status != "skipped" } }
   /// The computer runs it: a chat launch's chat, a lane launch's lane.
   var reachedRunning: Bool { state == "running" || state == "done" }
   /// Waits for the person: the computer's sign-in to confirm, or the provider's.
@@ -251,6 +319,33 @@ struct CloudLaunchRecord: Decodable, Equatable {
     sessionId == nil && !["draft", "done", "failed", "cancelled", "retrying"].contains(state)
   }
 }
+
+/// Where the Retry of a failed launch goes, by the server's answer to it (desktop `cloudLaunchRetryRoute`). Every app
+/// reads the launch first: only the server knows if the prompt went out, and if another device was first.
+enum CloudLaunchRetryRoute: Equatable {
+  /// It goes on (another device was first), or it ended: the card takes that answer, and nothing starts.
+  case follow
+  /// Its agent may have taken the prompt, or the server has no such launch any more.
+  case refused
+  /// The server makes a new computer, or starts what it only has as a draft.
+  case server
+}
+
+/// `held`: the launch as this phone has it. `server`: as the server has it now; nil when it has none.
+func cloudLaunchRetryRoute(held: CloudLaunchRecord, server: CloudLaunchRecord?) -> CloudLaunchRetryRoute {
+  // A start that made no computer can have no launch there.
+  guard let server else { return held.instanceId == nil ? .server : .refused }
+  if server.state == "draft" { return .server }
+  if server.laneDeleted || server.state != "failed" { return .follow }
+  if let before = held.instanceId, let now = server.instanceId, before != now { return .follow }
+  return server.retryRefused ? .refused : .server
+}
+
+/// For all that a launch had to send when it ended with its computer (`LAUNCH_CHECK_THE_CHAT` on the desktop). It never
+/// says that nothing was sent: an answer from there can be lost.
+let cloudLaunchCheckTheChat = "Check the chat, and send it again if it isn't there."
+/// Desktop `CLOUD_LAUNCH_UNKNOWN_SENTENCE`, word for word.
+let cloudLaunchUnknownSentence = "\(Brand.cloudName) no longer has this launch. Check the chat, and send the prompt in a new chat if it isn't there."
 
 /// Per-repo warm snapshot metadata on a cloud launch (`CloudLaunchSnapshotInfo` in contract.ts).
 struct CloudLaunchSnapshotInfo: Decodable, Equatable {
@@ -325,15 +420,26 @@ struct CloudCatalogModel: Decodable, Equatable, Hashable {
   /// A free model's Free page group and tag (`CloudCatalogModel.free`); nil when the model is not free.
   let free: CloudCatalogFree?
 
-  private enum CodingKeys: String, CodingKey { case id, displayName, reasoningTiers, defaultReasoningEffort, fast, free }
+  var credentialId: String? = nil
+  /// The saved API connection that serves the model; `displayName` may be a nickname.
+  var apiConnectionName: String? = nil
+  /// That connection's key passed its test.
+  var apiKeyTested = false
 
-  init(id: String, displayName: String, reasoningTiers: [String], defaultReasoningEffort: String?, fast: Bool, free: CloudCatalogFree?) {
+  private enum CodingKeys: String, CodingKey {
+    case id, displayName, reasoningTiers, defaultReasoningEffort, fast, free, credentialId, apiConnectionName, apiKeyTested
+  }
+
+  init(id: String, displayName: String, reasoningTiers: [String], defaultReasoningEffort: String?, fast: Bool, free: CloudCatalogFree?, credentialId: String? = nil, apiConnectionName: String? = nil, apiKeyTested: Bool = false) {
     self.id = id
     self.displayName = displayName
     self.reasoningTiers = reasoningTiers
     self.defaultReasoningEffort = defaultReasoningEffort
     self.fast = fast
     self.free = free
+    self.credentialId = credentialId
+    self.apiConnectionName = apiConnectionName
+    self.apiKeyTested = apiKeyTested
   }
 
   init(from decoder: Decoder) throws {
@@ -344,6 +450,9 @@ struct CloudCatalogModel: Decodable, Equatable, Hashable {
     defaultReasoningEffort = c.lenient(String.self, forKey: .defaultReasoningEffort)
     fast = c.lenient(Bool.self, forKey: .fast) ?? false
     free = c.lenient(CloudCatalogFree.self, forKey: .free)
+    credentialId = nonEmptyTrimmed(c.lenient(String.self, forKey: .credentialId))
+    apiConnectionName = nonEmptyTrimmed(c.lenient(String.self, forKey: .apiConnectionName))
+    apiKeyTested = c.lenient(Bool.self, forKey: .apiKeyTested) ?? false
   }
 }
 
@@ -361,7 +470,7 @@ struct CloudCatalogFree: Decodable, Equatable, Hashable {
 struct CloudCatalogProvider: Decodable, Equatable {
   let provider: String
   let label: String
-  /// `device`, `url_paste`, `api_key` or `desktop`.
+  /// `device`, `url_paste`, `terminal`, `api_key` or `desktop`.
   let remoteSignIn: String
   let defaultModelId: String?
   let models: [CloudCatalogModel]
@@ -405,8 +514,30 @@ struct CloudAccountSignIn: Decodable, Equatable, Identifiable {
   let saved: Bool
   /// When the account saved it (ms); nil when it has none, or the server doesn't know.
   let savedAt: Double?
+  /// A selection expires when the key is replaced, even when its eligibility stays the same.
+  let keyVersion: String?
+  /// Separate opt-in for new interactive Cloud chats. Nil from an older server.
+  let useForCloudChats: Bool?
+  /// When the provider refused the key. Verification or replacement clears it. Nil from an older server.
+  let rejectedAt: String?
+  /// The server's verdict: a chat with no picked key may run on it. Nil from an older server.
+  let eligibleForAutomaticUse: Bool?
+  /// The server's verdict: a chat that picks this key may run on it. Nil from an older server.
+  let eligibleForExplicitUse: Bool?
 
-  private enum CodingKeys: String, CodingKey { case id, label, providers, keyName, keyUrl, saved, savedAt }
+  /// What this key can do for a new chat (see `keyState`).
+  var keyState: CloudSignInKeyState {
+    guard saved else { return .absent }
+    if rejectedAt != nil { return .rejected }
+    if eligibleForExplicitUse == false { return .unknown }
+    // A legacy signed-out preference never grants Cloud billing.
+    if useForCloudChats == true && eligibleForAutomaticUse != false { return .automatic }
+    return .explicit
+  }
+
+  private enum CodingKeys: String, CodingKey {
+    case id, label, providers, keyName, keyUrl, saved, savedAt, keyVersion, useForCloudChats, rejectedAt, eligibleForAutomaticUse, eligibleForExplicitUse
+  }
 
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -417,6 +548,70 @@ struct CloudAccountSignIn: Decodable, Equatable, Identifiable {
     keyUrl = c.lenient(String.self, forKey: .keyUrl)
     saved = c.lenient(Bool.self, forKey: .saved) ?? false
     savedAt = c.lenient(Double.self, forKey: .savedAt)
+    keyVersion = c.lenient(String.self, forKey: .keyVersion)
+    useForCloudChats = c.lenient(Bool.self, forKey: .useForCloudChats)
+    rejectedAt = c.lenient(String.self, forKey: .rejectedAt).flatMap { nonEmptyTrimmed($0) }
+    eligibleForAutomaticUse = c.lenient(Bool.self, forKey: .eligibleForAutomaticUse)
+    eligibleForExplicitUse = c.lenient(Bool.self, forKey: .eligibleForExplicitUse)
+  }
+}
+
+/// What a saved DAEX Cloud key can do for a new chat (desktop `readCloudKeys`'s status, the server's `eligibleFor…` verdicts).
+enum CloudSignInKeyState: Equatable {
+  /// Saved, and a chat that picks no key may run on it.
+  case automatic
+  /// Saved, for a chat that picks it only ("manual only").
+  case explicit
+  /// The provider refused it: no chat runs on it.
+  case rejected
+  /// Not saved.
+  case absent
+  /// The account's sign-ins weren't read (or the vault didn't answer): nothing is known.
+  case unknown
+}
+
+/// Opaque vault revision only. Matches the account server's isCloudKeyVersion.
+struct CloudKeyVersion: Equatable, Sendable {
+  let value: String
+  /// A revision alone asks Cloud to recheck automatic billing. Only an
+  /// explicit choice authorizes this one start or model switch.
+  func launchFields(explicit: Bool) -> [String: String] {
+    var fields = ["expectedCloudKeyVersion": value]
+    if explicit { fields["credentialId"] = "default" }
+    return fields
+  }
+  init?(_ raw: String?) {
+    guard let raw, [32, 36, 70].contains(raw.utf8.count),
+          raw.range(of: #"\A(?:[a-f0-9]{32}|[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}|vault:[a-f0-9]{64})\z"#,
+                    options: .regularExpression) != nil else { return nil }
+    value = raw
+  }
+}
+
+extension CloudAccountSignIns {
+  /// A fresh explicit choice must name exactly one usable credential revision.
+  func launchKeyVersion(_ id: String) -> CloudKeyVersion? {
+    guard !unknown, ["claude", "codex", "antigravity"].contains(id) else { return nil }
+    let rows = signIns.filter { $0.id == id }
+    guard rows.count == 1, let row = rows.first, row.saved, row.rejectedAt == nil,
+          row.eligibleForExplicitUse == true else { return nil }
+    return CloudKeyVersion(row.keyVersion)
+  }
+
+  func launchKeyState(_ id: String) -> CloudSignInKeyState {
+    let state = keyState(id)
+    guard state == .automatic || state == .explicit else { return state }
+    guard launchKeyVersion(id) != nil else { return .unknown }
+    if state == .automatic, signIns.first(where: { $0.id == id })?.eligibleForAutomaticUse != true {
+      return .explicit
+    }
+    return state
+  }
+
+  /// The key state of the sign-in `id` (`codex`, `claude`, ...). `.unknown` while the vault didn't answer.
+  func keyState(_ id: String) -> CloudSignInKeyState {
+    guard !unknown else { return .unknown }
+    return signIns.first { $0.id == id }?.keyState ?? .absent
   }
 }
 
@@ -424,23 +619,20 @@ struct CloudAccountSignIns: Decodable, Equatable {
   let signIns: [CloudAccountSignIn]
   /// The vault didn't answer: `saved` may be wrong.
   let unknown: Bool
-  /// Provider sign-ins carried from ADE desktop to ADE Cloud, by provider
-  /// (`carried.antigravity`). Empty when the server left it out.
+  /// Eligible sign-ins shared with DAEX Cloud, by provider. Antigravity stays
+  /// false for older clients. Empty when the server left the field out.
   let carried: [String: Bool]
-  /// How many Claude passes the account keeps.
-  let claudePasses: Int
   /// Of `carried`, what reaches DAEX Cloud (`CloudCarriedSignInsOn`): nil from
   /// a server that leaves it out, which reads every carried sign-in as on.
   let carriedOn: CloudCarriedSignInsOn?
 
-  private enum CodingKeys: String, CodingKey { case signIns, unknown, carried, claudePasses, carriedOn }
+  private enum CodingKeys: String, CodingKey { case signIns, unknown, carried, carriedOn }
 
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     signIns = c.lenient([CloudAccountSignIn].self, forKey: .signIns) ?? []
     unknown = c.lenient(Bool.self, forKey: .unknown) ?? false
     carried = c.lenient([String: Bool].self, forKey: .carried) ?? [:]
-    claudePasses = c.lenient(Int.self, forKey: .claudePasses) ?? 0
     carriedOn = c.lenient(CloudCarriedSignInsOn.self, forKey: .carriedOn)
   }
 }
@@ -487,6 +679,18 @@ extension CloudServerClient {
 
   /// The query field `CLOUD_LAUNCH_ZEN_QUERY` in the server's contract.
   static let cloudLaunchZenQuery = "zenFreeModel"
+  /// The query field `CLOUD_LAUNCH_CODEX_TERMINAL_QUERY` in the server's contract.
+  static let cloudLaunchCodexTerminalQuery = "codexTerminal"
+  /// The query field `CLOUD_LAUNCH_ANTIGRAVITY_REMOTE_QUERY` in the server's contract.
+  static let cloudLaunchAntigravityRemoteQuery = "antigravityRemote"
+  /// The sign-in steps this app can show: Codex's private terminal and
+  /// Antigravity's Google page with a pasted code. Without a field, the server
+  /// sends that step as one for the desktop. Chat message calls send them too:
+  /// a queued message can wait on a launch's sign-in step.
+  static let signInStepQuery = [
+    URLQueryItem(name: cloudLaunchCodexTerminalQuery, value: "1"),
+    URLQueryItem(name: cloudLaunchAntigravityRemoteQuery, value: "1"),
+  ]
 
   /// The query field `CLOUD_KNOWN_FREE_MODELS_QUERY` in the server's contract:
   /// the DAEX Free Models this app knows. The server leaves any other out.
@@ -494,11 +698,14 @@ extension CloudServerClient {
     URLQueryItem(name: "knownFreeModels", value: workAdeFreeModels.map(\.alias).joined(separator: ","))
   }
 
-  /// A launch call's query: every launch call says this app knows OpenCode
-  /// Zen's free model at the sign-in step (`cloudLaunchZenQuery`), so the
-  /// server may offer it there, and names the DAEX Free Models it knows.
+  /// Launch records and queued messages can carry a pinned connection. The
+  /// worker requires CLOUD_CONNECTION_FEATURE on both reads and claims.
   private static func launchQuery(_ extra: URLQueryItem...) -> [URLQueryItem] {
-    extra + [URLQueryItem(name: cloudLaunchZenQuery, value: "1"), knownFreeModels]
+    extra + [
+      URLQueryItem(name: "direct_connections", value: "1"),
+      URLQueryItem(name: cloudLaunchZenQuery, value: "1"),
+      knownFreeModels,
+    ] + signInStepQuery
   }
 
   func modelCatalog() async throws -> CloudModelCatalog {
@@ -537,13 +744,23 @@ extension CloudServerClient {
   }
 
   func launch(_ launchId: String) async throws -> CloudLaunchRecord {
-    try decode(CloudLaunchRecord.self, from: try await send("GET", "cloud/launches/\(launchId)", query: Self.launchQuery()))
+    try decode(CloudLaunchRecord.self, from: try await send("GET", "cloud/launches/\(segment(launchId))", query: Self.launchQuery()))
   }
 
   /// A chat launch's messages, in order (row 1 is the first message).
   func launchMessages(_ launchId: String) async throws -> [CloudLaunchMessage] {
     struct List: Decodable { let messages: [CloudLaunchMessage] }
-    return try decode(List.self, from: try await send("GET", "cloud/launches/\(segment(launchId))/messages")).messages
+    return try decode(List.self, from: try await send("GET", "cloud/launches/\(segment(launchId))/messages", query: Self.launchQuery())).messages
+  }
+
+  /// Only the computer delivering a queued message claims it. Reading a
+  /// launch on the phone must leave its messages untouched.
+  func claimLaunchMessage(_ launchId: String, messageId: String, claimId: String) async throws -> CloudLaunchMessage {
+    let data = try JSONEncoder().encode(["claimId": claimId])
+    return try decode(CloudLaunchMessage.self, from: try await send(
+      "POST", "cloud/launches/\(segment(launchId))/messages/\(segment(messageId))/claim",
+      query: Self.launchQuery(), body: data
+    ))
   }
 
   /// A message for a chat launch whose chat doesn't run yet. The same
@@ -607,8 +824,16 @@ extension CloudServerClient {
   /// Zen's), on the same computer (`POST /cloud/launches/:id/free-model`).
   /// An account call, with no pin.
   /// Refusals: `launch_not_waiting`, `free_models_unavailable`, `free_models_consent`.
-  func startLaunchOnFreeModel(_ launchId: String) async throws -> CloudLaunchRecord {
-    try decode(CloudLaunchRecord.self, from: try await send("POST", "cloud/launches/\(segment(launchId))/free-model", query: Self.launchQuery(), body: Data("{}".utf8)))
+  func switchLaunchModel(_ launchId: String, provider: String, modelId: String, expectedCloudKeyVersion: CloudKeyVersion? = nil) async throws -> CloudLaunchRecord {
+    var fields = ["provider": provider, "modelId": modelId]
+    for (key, value) in expectedCloudKeyVersion?.launchFields(explicit: true) ?? [:] { fields[key] = value }
+    let body = try JSONEncoder().encode(fields)
+    return try decode(CloudLaunchRecord.self, from: try await send("POST", "cloud/launches/\(segment(launchId))/model", query: Self.launchQuery(), body: body))
+  }
+
+  /// `modelId`: the free model the button named, so no other one starts.
+  func startLaunchOnFreeModel(_ launchId: String, modelId: String) async throws -> CloudLaunchRecord {
+    try decode(CloudLaunchRecord.self, from: try await send("POST", "cloud/launches/\(segment(launchId))/free-model", query: Self.launchQuery(), body: try JSONEncoder().encode(["modelId": modelId])))
   }
 
 }

@@ -66,7 +66,8 @@ export const PROVIDER_REMEDIATION = {
   },
   opencode: {
     displayName: "OpenCode",
-    loginCommand: "opencode auth login",
+    // Zen Free needs no sign-in. Paid plans use a Console key in Settings.
+    loginCommand: null,
     docsUrl: "https://opencode.ai/",
   },
   pi: {

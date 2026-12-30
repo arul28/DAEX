@@ -1,10 +1,6 @@
 /**
- * OpenCode's own services, as ADE names and connects them.
- *
- * OpenCode 2.0 calls its model service "OpenCode Console"; users know it as
- * Zen, and the Console is only the account behind it. OpenCode Go has no
- * sign-in of its own: it comes with the opencode.ai account sign-in on the
- * `opencode` provider (`opencode auth login opencode`).
+ * Zen Free needs no credentials. Paid Zen and Go have separate models and
+ * billing, and can use the same explicitly selected Console key.
  */
 
 export const OPENCODE_HOUSE_PROVIDER_IDS = ["opencode", "opencode-go"] as const;
@@ -38,4 +34,48 @@ export function openCodeHouseProviderName(providerId: string): string | null {
 /** The provider to sign in through, or null when a provider signs in itself. */
 export function openCodeSignInViaProvider(providerId: string): OpenCodeHouseProviderId | null {
   return OPENCODE_SIGN_IN_VIA[providerId] ?? null;
+}
+
+/** Stable ADE id for an OpenCode-backed model: `opencode/<providerId>/<encodeURIComponent(modelId)>`. */
+export function encodeOpenCodeRegistryId(openCodeProviderId: string, openCodeModelId: string): string {
+  const p = openCodeProviderId.trim();
+  const m = openCodeModelId.trim();
+  return `opencode/${p}/${encodeURIComponent(m)}`;
+}
+
+export function decodeOpenCodeRegistryId(id: string): { openCodeProviderId: string; openCodeModelId: string } | null {
+  const trimmed = id.trim();
+  const prefix = "opencode/";
+  if (!trimmed.toLowerCase().startsWith(prefix)) return null;
+  const rest = trimmed.slice(prefix.length);
+  const slash = rest.indexOf("/");
+  if (slash <= 0 || slash >= rest.length - 1) return null;
+  const providerId = rest.slice(0, slash);
+  const encodedModel = rest.slice(slash + 1);
+  try {
+    const modelId = decodeURIComponent(encodedModel);
+    if (!providerId.trim().length || !modelId.trim().length) return null;
+    return { openCodeProviderId: providerId, openCodeModelId: modelId };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Models a source only serves to one harness.
+ *
+ * OpenCode Zen's free tier answers "can only be used from within OpenCode" to
+ * every other client, so offering it in Claude Code would be a combo that is
+ * guaranteed to fail.
+ *
+ * A free-tier model usually spells `-free`, but not always: `big-pickle` was
+ * measured (2026-10-15) with a one-token request on every protocol, and the
+ * gateway answered the same "free tier can only be used from within OpenCode"
+ * on all three. The measured ids below carry no suffix, so they are listed.
+ */
+const OPENCODE_ZEN_FREE_TIER_IDS: ReadonlySet<string> = new Set(["big-pickle"]);
+
+export function isOpenCodeZenFreeModel(modelId: string): boolean {
+  const id = modelId.trim().toLowerCase();
+  return /-free$/.test(id) || OPENCODE_ZEN_FREE_TIER_IDS.has(id);
 }

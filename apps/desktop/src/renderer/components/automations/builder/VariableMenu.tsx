@@ -88,6 +88,7 @@ function insertAtCursor(
 }
 
 export function VariableInput({
+  id,
   value,
   onChange,
   triggerType,
@@ -95,6 +96,8 @@ export function VariableInput({
   className,
   showVariables = true,
 }: {
+  /** For a visible `<label htmlFor>`. */
+  id?: string;
   value: string;
   onChange: (next: string) => void;
   triggerType: string;
@@ -106,6 +109,7 @@ export function VariableInput({
   return (
     <div className="relative">
       <input
+        id={id}
         ref={ref}
         value={value}
         onChange={(e) => onChange(e.target.value)}
@@ -134,6 +138,7 @@ export function VariableInput({
 }
 
 export function VariableTextarea({
+  id,
   value,
   onChange,
   triggerType,
@@ -141,6 +146,8 @@ export function VariableTextarea({
   className,
   rows,
 }: {
+  /** For a visible `<label htmlFor>`. */
+  id?: string;
   value: string;
   onChange: (next: string) => void;
   triggerType: string;
@@ -152,6 +159,7 @@ export function VariableTextarea({
   return (
     <div className="rounded-md border border-fg/[0.08] bg-fg/[0.03] transition-colors focus-within:border-accent/45 focus-within:ring-1 focus-within:ring-accent/20">
       <textarea
+        id={id}
         ref={ref}
         value={value}
         onChange={(e) => onChange(e.target.value)}

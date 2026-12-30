@@ -1432,7 +1432,7 @@ export function createBotAgentChatApi(botId: BotId, home: BotChatHome): MachineB
     // A resting cloud home takes no live change (none exists before its first
     // computer, and a call would wake it): the composer's pick-sync before a
     // send is a no-op, and the home applies the scout's brain when the send
-    // lands. The model is changed in the scout's settings (Brain).
+    // lands. The model is changed in the scout's settings (General).
     // It answers the chat as it stands (nothing changed).
     updateSession: (args: unknown) => (home.resting
       ? Promise.resolve((home.restingSummary ?? {}) as unknown as AgentChatSession)
@@ -1440,9 +1440,9 @@ export function createBotAgentChatApi(botId: BotId, home: BotChatHome): MachineB
     archive: boundChatRefusal("Archiving", where()),
     unarchive: boundChatRefusal("Unarchiving", where()),
     delete: boundChatRefusal(`Deleting a ${BRAND.BOT_NOUN}'s chat (delete the ${BRAND.BOT_NOUN} in its settings)`, where()),
-    listEventWaits: () => home.resting
+    listEventWaits: (args?: { includeHistory?: boolean }) => home.resting
       ? Promise.resolve([])
-      : call<ChatEventWait[]>("listEventWaits", {}),
+      : call<ChatEventWait[]>("listEventWaits", args?.includeHistory ? { includeHistory: true } : {}),
     cancelEventWait: ({ id }: { id: string }) =>
       call<ChatEventWait>("cancelEventWait", { id }),
     listScheduledWork: (args?: AgentChatListScheduledWorkArgs) => (home.resting

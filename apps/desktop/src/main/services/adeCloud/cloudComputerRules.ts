@@ -8,7 +8,7 @@
  *
  * - One lane per cloud computer, across every project on it: people manage
  *   lanes, not computers, so a new lane gets its own computer. An archived
- *   lane still holds its computer. The check runs where a lane row comes to
+ *   lane holds its computer until that is freed (`laneArchive.ts`). The check runs where a lane row comes to
  *   exist (`laneService.ts`), with the computer-wide count in
  *   `cloudComputerLaneHold.ts`. Every sentence it can give is in this file.
  * - Codex runs with full access there: the computer itself is the sandbox
@@ -32,7 +32,10 @@ const cloudInstanceIdOf = (env: NodeJS.ProcessEnv): string => (env.DAEX_CLOUD_IN
 /** Whether this ADE runs on an ADE Cloud computer (the machine template sets the variable): a Linux one or a Mac. */
 export function isAdeCloudComputer(env: NodeJS.ProcessEnv = process.env): boolean {
   const id = cloudInstanceIdOf(env);
-  return /^[a-z0-9]{10}$/.test(id) || isCloudMacInstanceId(id);
+  // On older images the host marker can arrive before the instance marker.
+  // A Cloud start must never be classified as a personal machine in between.
+  return /^[a-z0-9]{10}$/.test(id) || isCloudMacInstanceId(id)
+    || /^cloud:[^\s:]+$/.test(env.ADE_HOST_INSTANCE_ID?.trim() ?? "");
 }
 
 /** Whether this ADE runs on a DAEX Cloud Mac (its drive's `boot.sh` sets the id). */
@@ -82,7 +85,7 @@ export function describeAdeCloudComputer(): string | null {
   const memoryGb = Math.round(os.totalmem() / 2 ** 30);
   if (isAdeCloudMac()) {
     // A Mac has one size, its own simulator and its own screen: no resize, and `daex apple` and `daex screen` run here.
-    return `**DAEX Cloud:** you run on this lane's own DAEX Cloud Mac (macOS, Apple silicon, ${memoryGb} GB memory, Xcode). A stop keeps only \`~/drive\`, a fixed ${CLOUD_MAC_SHAPE.driveGb} GB that can't grow: the repository, its dependencies, build output, caches and DAEX's data all share it; \`/\` (\`$TMPDIR\`, \`/tmp\`) has ~60 GB of ephemeral scratch space erased at stop (use it for large temporary downloads or throwaway builds), and Simulator devices live on \`/\` so they do not survive a stop. Check \`~/drive\` with \`df -h ~/drive\`, keep build output and caches small, and clean up before it fills (new agent work pauses when it is nearly full): package download caches, Xcode's DerivedData and build output that git ignores are safe to delete; never delete \`.git\`, \`~/drive/.ade\` or \`~/drive/.daex\`. When only 15% is free, DAEX removes package download caches and old Xcode/iOS Simulator build data by itself, skipping a tool that is running when it checks; at 10% it also removes active Xcode/iOS Simulator build data when no Xcode tool runs (the next build is a full one), and a chat in use hears when it does. You get a note before your next turn as the drive passes 20%, 12% and 7% free. It stops after a few idle minutes; a running build or test counts as work. \`daex apple\` uses this Mac's own simulator, and \`daex screen\` drives this Mac's own screen (including \`--real\` and \`daex screen hover\` with no user approval card); it is the Mac's primary display, the same screen the person watches in the live viewer. Before you launch an app you built here that needs camera, microphone or other macOS privacy access, run \`nomac-permit <bundleId> camera microphone\` (or \`nomac-permit <bundleId> all\`) so macOS grants it without a prompt nobody can answer. Device signing and notarization need the person's own Apple account and aren't set up here. A Mac has one fixed size: if a command runs out of memory, use less memory and tell the person. Details: **daex-cloud**.`;
+    return `**DAEX Cloud:** you run on this lane's own DAEX Cloud Mac (macOS, Apple silicon, ${memoryGb} GB memory, Xcode). A stop keeps only \`~/drive\`, a fixed ${CLOUD_MAC_SHAPE.driveGb} GB that can't grow: the repository, its dependencies, build output, caches and DAEX's data all share it; \`/\` (\`$TMPDIR\`, \`/tmp\`) has ~60 GB of ephemeral scratch space erased at stop (use it for large temporary downloads or throwaway builds), and Simulator devices live on \`/\` so they do not survive a stop. Check \`~/drive\` with \`df -h ~/drive\`, keep build output and caches small, and clean up before it fills (new agent work pauses when it is nearly full): package download caches, Xcode's DerivedData and build output that git ignores are safe to delete; never delete \`.git\`, \`~/drive/.ade\` or \`~/drive/.daex\`. When less than 20% is free, DAEX removes old Xcode/iOS Simulator build data by itself, and if that is not enough puts new build data on \`/\` until the Mac stops; at 15% it removes package download caches, skipping a tool that is running when it checks; at 10% it also removes active Xcode/iOS Simulator build data when no Xcode tool runs (the next build is a full one), and a chat in use hears when it does. You get a note before your next turn as the drive passes 20%, 12% and 7% free. It stops after a few idle minutes; a running build or test counts as work. \`daex apple\` uses this Mac's own simulator, and \`daex screen\` drives this Mac's own screen (including \`--real\` and \`daex screen hover\` with no user approval card); it is the Mac's primary display, the same screen the person watches in the live viewer. Before you launch an app you built here that needs camera, microphone or other macOS privacy access, run \`nomac-permit <bundleId> camera microphone\` (or \`nomac-permit <bundleId> all\`) so macOS grants it without a prompt nobody can answer. Device signing and notarization need the person's own Apple account and aren't set up here. A Mac has one fixed size: if a command runs out of memory, use less memory and tell the person. Details: **daex-cloud**.`;
   }
   // A full computer (Large, X-Large) has KVM: say what it can do, so an agent offers it, and that the person decides.
   const isFull = isFullCloudComputer();
@@ -117,7 +120,7 @@ export function laneWriteScopeSentence(elsewhere: string): string {
 
 /** What a person or an agent reads when a cloud computer refuses a second lane. Stable: the UI and the CLI show it as is. */
 const CLOUD_COMPUTER_ONE_LANE_MESSAGE =
-  `This ${BRAND.CLOUD_NAME} computer already holds a lane, and each cloud computer holds one. Start a new lane on ${BRAND.CLOUD_NAME} instead: it gets its own computer.`;
+  `This ${BRAND.CLOUD_NAME} computer already holds a lane, and each cloud computer holds one. Work in that lane, or start the new one on one of your own computers, or on ${BRAND.CLOUD_NAME}, where it gets its own computer.`;
 
 /** What a person or an agent reads when two processes make a lane on one cloud computer and the check waited too long. */
 export const CLOUD_COMPUTER_LANE_CHECK_BUSY_MESSAGE =
@@ -125,13 +128,13 @@ export const CLOUD_COMPUTER_LANE_CHECK_BUSY_MESSAGE =
 
 /**
  * What a person or an agent reads when the lane a cloud computer holds is
- * archived. An archived lane keeps its computer (one-click restore), so the
+ * archived. It keeps its computer until that rests with its work saved, so the
  * computer is still taken.
  */
 function cloudComputerArchivedLaneMessage(laneName: string): string {
   const name = laneName.trim() || "that lane";
   return `This ${BRAND.CLOUD_NAME} computer belongs to the archived lane "${name}". `
-    + `Restore that lane to use this computer again, or start a new lane on ${BRAND.CLOUD_NAME}: it gets its own computer.`;
+    + `Restore that lane to use this computer again, or start a new lane on one of your own computers, or on ${BRAND.CLOUD_NAME}, where it gets its own computer.`;
 }
 
 /**

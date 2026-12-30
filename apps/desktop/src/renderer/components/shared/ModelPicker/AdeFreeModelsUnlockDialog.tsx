@@ -1,3 +1,4 @@
+import { freeModelsSheet } from "./freeModelsSheet";
 import { BRAND } from "../../../../shared/brand";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { CreditCard, GithubLogo, LockSimple } from "@phosphor-icons/react";
@@ -7,7 +8,7 @@ import { CloudFreeGithubHold, freeModelsLockHold, useCloudFreeUnlock } from "../
 import { connectGithubForCloud, restartGithubConnectAsSignIn } from "../../../lib/githubConnect";
 import { cancelGithubAccountAppSignIn, useGithubAccountApp } from "../../../lib/useGithubAccountApp";
 import { Banner } from "../../ui/notice";
-import { Dialog, openDialog, type DialogAction } from "../../ui/dialog";
+import { Dialog, type DialogAction } from "../../ui/dialog";
 
 /**
  * The one sheet for a locked ADE Free Model (`CloudFreeModelsState.locked`):
@@ -146,7 +147,6 @@ function AdeFreeModelsUnlockDialog({ onDone }: { onDone: (state: CloudFreeModels
       size="md"
       icon={<LockSimple size={16} weight="duotone" />}
       title={`Unlock ${BRAND.NAME} Free Models`}
-      description={`They're free to use. ${BRAND.NAME} asks for GitHub or a payment card so each person gets one free account.`}
       onOpenChange={(open) => {
         if (!open) finish(null);
       }}
@@ -195,25 +195,12 @@ function AdeFreeModelsUnlockDialog({ onDone }: { onDone: (state: CloudFreeModels
   );
 }
 
-let asking: Promise<CloudFreeModelsState | null> | null = null;
-
 /**
  * Opens the sheet; resolves the account's unlocked ADE Free Models state once
  * a card or GitHub unlocked them, or null when the person stopped (Not now,
  * closed, or went to connect GitHub). One sheet at a time.
  */
-export function askAdeFreeModelsUnlock(): Promise<CloudFreeModelsState | null> {
-  if (asking) return asking;
-  asking = new Promise<CloudFreeModelsState | null>((resolve) => {
-    openDialog((close) => (
-      <AdeFreeModelsUnlockDialog
-        onDone={(state) => {
-          asking = null;
-          resolve(state);
-          close();
-        }}
-      />
-    ), { key: "ade-free-models-unlock" });
-  });
-  return asking;
-}
+export const askAdeFreeModelsUnlock = freeModelsSheet<CloudFreeModelsState>(
+  "ade-free-models-unlock",
+  (onDone) => <AdeFreeModelsUnlockDialog onDone={onDone} />,
+);

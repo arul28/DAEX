@@ -8,9 +8,10 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import { CodexAppServerExitError, runCodexAppServerJsonRpc } from "./codexAppServerRpc";
 import os from "node:os";
-import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
+import { NOOP_LOGGER } from "../logging/machineLogger";
 import type { Logger } from "../logging/logger";
 import type { AdeDb } from "../state/kvDb";
 import type {
@@ -74,17 +75,21 @@ import {
 } from "../../../shared/modelRegistry";
 import {
   readClaudeAccount,
-  readCodexAccount,
+  formatCodexPlan,
+  codexWorkspaceId,
+  normalizeEmail,
   resolveProviderAccounts,
   type ProviderAccountIdentity,
 } from "./providerAccountIdentity";
+import { shouldIsolateEmbeddedProviderLogins } from "../../../shared/providerLoginIsolation";
 import {
+  baseClaudeLoginHome,
   claudeConfigHome,
   codexConfigHome,
   factoryConfigHome,
 } from "../shared/providerConfigHomes";
 import {
-  PROVIDER_INSTANCE_ENV_KEY,
+  providerLoginKey,
   PROVIDER_INSTANCE_PROVIDERS,
   defaultProviderInstanceId,
   isBaseProviderInstance,
@@ -93,13 +98,7 @@ import {
   type ProviderInstanceProvider,
 } from "../../../shared/types/providerInstances";
 import { getMachineProviderInstanceStore, sameLoginOwner } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
-import { claudePassKeyOfAccountId } from "../../../shared/types/providerLogins";
-import {
-  claudePassUsageWindows,
-  claudePassUseOf,
-  claudePassVerifiedEmail,
-} from "../claudePass/claudePassUse";
-import type { ClaudePassCheck } from "../../../shared/cloudSignIns";
+import { isClaudePassAccountId } from "../../../shared/types/providerLogins";
 import { machineProviderUsageHomes } from "./providerUsageHomes";
 import {
   accountBalanceModelWeight,
@@ -111,27 +110,11 @@ import {
   type AccountBalanceResult,
   type ProviderAccountChatLoad,
 } from "./accountBalance";
-import { createWindowAutoStartScheduler } from "./windowAutoStart";
-import {
-  invalidateCachedClaudeCredentials,
-  isClaudeTokenExpiredOrExpiring,
-  isCodexTokenStale,
-  probeClaudeCredentialsFile,
-  probeClaudeKeychainSecret,
-  type ClaudeCredentialsFileProbe,
-  type ClaudeKeychainSecretProbe,
-  readClaudeLogin,
-  readCodexCredentials,
-  type ClaudeLoginRead,
-} from "../ai/providerCredentialSources";
+import { normalizeResetsAtMs } from "../../../shared/claudeSessionQuota";
+import { probeClaudeSdkUsage } from "./claudeSdkUsageProbe";
 import { listLinkedLaneWorktreeRoots } from "../projects/worktreeParent";
 import { isClaudeRuntimeAuthError } from "../ai/claudeRuntimeProbe";
-import { captureClaudeCliUsage, parseClaudeCliUsage, resetClaudeCliUsageProbesForTest } from "./claudeCliUsageProbe";
-import { resolveCodexExecutable } from "../ai/codexExecutable";
-import { requireInstalledPinnedProviderExecutable } from "../ai/pinnedProviderTools";
-import { CODEX_APP_SERVER_STARTUP_ARGS } from "../../../shared/pinnedToolSpawnEnv";
-import { resolveCliSpawnInvocation, terminateProcessTree } from "../shared/processExecution";
-import { offThreadSpawnEnabled, OffThreadChild, spawnOffThread, terminateOffThreadChildTree } from "../shared/offThreadSpawn";
+import { resetClaudeCliProbeBackoff, captureClaudeCliUsage, parseClaudeCliUsage, resetClaudeCliUsageProbesForTest } from "./claudeCliUsageProbe";
 import {
   dynamicTokenPricingUpdatedAt,
   isZeroTokenPrice,
@@ -189,7 +172,6 @@ import { buildCostBreakdown } from "./usageCostBreakdown";
 import type { ProductAnalyticsCapture } from "../../../shared/types/productAnalytics";
 import {
   resetCreditOutcomeKey,
-  resetKindName,
   resetKindOf,
   resetKindSpoken,
   type ResetCreditOutcomeKey,
@@ -209,16 +191,19 @@ import {
 } from "./accountUsageRollupStore";
 import {
   collectAdeDatabaseUsageStats,
+  collectAdeDatabaseUsageStatsAsync,
   collectDatabaseActivityDays,
   readActivityDatabaseId,
   type AdeDatabaseUsageStats,
 } from "./usageStatsStore";
+import type { DailyUsageDatabase } from "./usageStatsDbWorker";
 import {
   scanUsageLedgersInWorker,
   type UsageLedgerScanResult,
 } from "./usageLedgerWorkerClient";
 import type {
   FreshUsageProviderPollResult,
+  NativeUsageReading,
   UsageProviderPollContext,
   UsageProviderPollResult,
   UsageProviderStrategy,
@@ -257,18 +242,12 @@ import {
 } from "./githubActivityStats";
 import {
   computeResetsInMs,
-  parseClaudeWindows,
+  invalidCodexReset,
   parseCodexRateLimitSnapshot,
   parseCodexRateLimitWindows,
   parseCodexResetCredits,
-  type ClaudeUsageResponse,
   type CodexResetCredits,
 } from "./providerQuotaParsers";
-import {
-  consumeClaudeResetCredit,
-  readClaudeResetCredits,
-  type ClaudeResetCredits,
-} from "./claudeResetCredits";
 import { BRAND } from "../../../shared/brand";
 import { ADE_DIR_NAMES, resolveDefaultAdeHome } from "../../../shared/adeDirNames";
 import { createPerKeyThrottle } from "../device/deviceMaintenance";
@@ -308,11 +287,9 @@ const FIRST_AUTOMATIC_POLL_DELAY_MS = 20_000;
 const COST_CACHE_TTL_MS = 60 * 60_000;        // 1 hour; history scans are intentionally low priority
 const COST_REFRESH_RETRY_BASE_MS = 60_000;
 const COST_REFRESH_RETRY_MAX_MS = 15 * 60_000;
-const CODEX_CLI_RPC_TIMEOUT_MS = 10_000;
 const QUOTA_REFRESH_RESPONSE_TIMEOUT_MS = 20_000;
 /**
- * A spend sent to the machine that holds the credit: the claim (up to 25 s for
- * Claude) plus that machine's quota re-read (up to 20 s), with room for the hop.
+ * A peer spend includes the claim and the quota re-read, with room for the hop.
  */
 const PEER_RESET_CREDIT_TIMEOUT_MS = 60_000;
 /**
@@ -356,12 +333,6 @@ const GITHUB_STATS_CACHE_TTL_MS = 10 * 60_000;
 const GITHUB_STATS_FAST_RESPONSE_TIMEOUT_MS = 2_500;
 let usageSnapshotCacheWriteTail: Promise<void> = Promise.resolve();
 let usageSnapshotCacheWriteSequence = 0;
-
-function isBenignStdinCloseError(error: unknown): boolean {
-  if (!error || typeof error !== "object") return false;
-  const code = (error as { code?: unknown }).code;
-  return code === "EPIPE" || code === "ERR_STREAM_DESTROYED";
-}
 
 function shouldUseSnapshotCache(): boolean {
   return process.env.VITEST !== "true" && process.env.NODE_ENV !== "test";
@@ -418,6 +389,17 @@ function readStaleProviderStamps(logger: Logger): Partial<Record<UsageProvider, 
   }
 }
 
+/** Older cached snapshots and peers can still advertise the retired Claude claim. */
+function withoutClaudeResetCredits(snapshot: UsageSnapshot): UsageSnapshot {
+  if (!snapshot.accounts?.some((account) => account.provider === "claude" && account.resetCredits)) return snapshot;
+  const accounts = snapshot.accounts.map((account) => {
+    if (account.provider !== "claude") return account;
+    const { resetCredits: _credits, resetCreditsOn: _on, ...rest } = account;
+    return rest;
+  });
+  return { ...snapshot, accounts };
+}
+
 function readCachedUsageSnapshot(logger: Logger): UsageSnapshot | null {
   if (!shouldUseSnapshotCache()) return null;
   try {
@@ -426,7 +408,7 @@ function readCachedUsageSnapshot(logger: Logger): UsageSnapshot | null {
     if (!isRecord(parsed) || parsed.version !== USAGE_SNAPSHOT_CACHE_VERSION || !isUsageSnapshot(parsed.snapshot)) return null;
     const generatedAt = Date.parse(parsed.snapshot.lastPolledAt);
     if (!Number.isFinite(generatedAt) || Date.now() - generatedAt > USAGE_SNAPSHOT_CACHE_TTL_MS) return null;
-    return parsed.snapshot;
+    return withoutClaudeResetCredits(parsed.snapshot);
   } catch (error) {
     if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
       logger.debug("usage.snapshot_cache_read_failed", { error: getErrorMessage(error) });
@@ -464,127 +446,6 @@ async function writeCachedUsageSnapshot(snapshot: UsageSnapshot, logger: Logger)
   });
   usageSnapshotCacheWriteTail = write;
   await write;
-}
-
-const CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage";
-const CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage";
-
-// ── HTTP Helper ──────────────────────────────────────────────────
-
-async function fetchJson(
-  url: string,
-  headers: Record<string, string>,
-  timeoutMs = 15_000,
-  init?: { method?: string; body?: string },
-): Promise<{ ok: boolean; status: number; data: unknown; retryAfterMs?: number }> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const resp = await fetch(url, {
-      method: init?.method ?? "GET",
-      headers,
-      ...(init?.body != null ? { body: init.body } : {}),
-      signal: controller.signal,
-    });
-    let data: unknown = null;
-    try {
-      data = await resp.json();
-    } catch {
-      data = null;
-    }
-    const retryAfterHeader = resp.headers?.get?.("retry-after")?.trim();
-    let retryAfterMs: number | undefined;
-    if (retryAfterHeader) {
-      const seconds = Number(retryAfterHeader);
-      if (Number.isFinite(seconds) && seconds >= 0) {
-        retryAfterMs = Math.round(seconds * 1000);
-      } else {
-        const retryAt = Date.parse(retryAfterHeader);
-        if (Number.isFinite(retryAt)) retryAfterMs = Math.max(0, retryAt - Date.now());
-      }
-    }
-    return {
-      ok: resp.ok,
-      status: resp.status,
-      data,
-      ...(retryAfterMs != null ? { retryAfterMs } : {}),
-    };
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
-
-// Only genuine *server*/transport faults are retried. We deliberately do NOT
-// retry any 4xx — a 429 means "back off, you're rate-limited", so retrying it
-// amplifies load and sustains the throttle (CodexBar and the pre-retry code
-// issue one request per poll and stay under the limit). 401 keeps its dedicated
-// token-refresh path; 409/429/etc. return immediately and rely on carry-forward.
-const RETRYABLE_STATUS = new Set([500, 502, 503, 504]);
-
-type RetryOptions = {
-  attempts?: number;
-  perAttemptTimeoutMs?: number;
-  /** Base backoff; attempt N waits backoffMs * 3^(N-1). Set 0 to disable (tests). */
-  backoffMs?: number;
-  init?: { method?: string; body?: string };
-};
-
-/**
- * fetchJson with a single bounded retry for transient server / network faults
- * (5xx, plus network/timeout aborts). Any 4xx — including 429 (rate-limit) and
- * 409 — returns on the first try so we never hammer a throttled endpoint; a
- * thrown error on the final attempt propagates to the caller.
- */
-async function fetchJsonWithRetry(
-  url: string,
-  headers: Record<string, string>,
-  opts: RetryOptions = {},
-): Promise<{ ok: boolean; status: number; data: unknown; retryAfterMs?: number }> {
-  const attempts = Math.max(1, opts.attempts ?? 2);
-  const timeoutMs = opts.perAttemptTimeoutMs ?? 8_000;
-  const backoffMs = opts.backoffMs ?? 400;
-  let last: { ok: boolean; status: number; data: unknown; retryAfterMs?: number } | null = null;
-  for (let attempt = 0; attempt < attempts; attempt++) {
-    if (attempt > 0 && backoffMs > 0) {
-      await delay(backoffMs * 3 ** (attempt - 1));
-    }
-    try {
-      const result = await fetchJson(url, headers, timeoutMs, opts.init);
-      last = result;
-      if (result.ok || !RETRYABLE_STATUS.has(result.status)) return result;
-    } catch (err) {
-      if (attempt === attempts - 1) throw err;
-    }
-  }
-  return last ?? { ok: false, status: 0, data: null };
-}
-
-function errorKindForHttpStatus(status: number): UsageProviderErrorKind {
-  if (status === 401) return "auth";
-  if (status === 403) return "forbidden";
-  if (status === 409) return "conflict";
-  if (status === 429) return "rate_limited";
-  if (status === 0) return "network";
-  return "unknown";
-}
-
-/**
- * Whether the Claude CLI fallback can help after a non-OK usage response.
- *
- * A 429 or 403 is the provider answering about the ACCOUNT: `claude /usage`
- * reads the same endpoint with the same token, so spawning it adds a second
- * request to an account that just asked us to back off — the exact way a
- * transient throttle becomes a sustained one. Every other status is worth the
- * bounded pty attempt the fallback exists for (401 repairs, 5xx/network are
- * transport, an unrecognized body is a schema question). Codex refuses its CLI
- * fallback for 403/409/429; Claude's usage endpoint has no 409 path, so this
- * covers its two.
- */
-function claudeCliFallbackFitsStatus(status: number): boolean {
-  const kind = errorKindForHttpStatus(status);
-  return kind !== "rate_limited" && kind !== "forbidden";
 }
 
 function errorKindForThrown(error: unknown): UsageProviderErrorKind {
@@ -627,9 +488,10 @@ async function measureUsagePhase<T>(
 async function pollClaudeViaCli(
   logger: Logger,
   configHome?: string,
+  bypassBackoff = false,
 ): Promise<FreshUsageProviderPollResult> {
   try {
-    const output = await captureClaudeCliUsage(logger, configHome);
+    const output = await captureClaudeCliUsage(logger, configHome, bypassBackoff);
     const windows = parseClaudeCliUsage(output);
     if (windows.length === 0) {
       return {
@@ -728,59 +590,17 @@ function listQuotaInstances(provider: QuotaInstanceProvider): QuotaInstance[] {
   }
 }
 
-/**
- * The config home to pass to a per-account reader, or `undefined` for the
- * base identity.
- *
- * `undefined` is load-bearing rather than lazy: the credential readers treat an
- * absent home as "this machine's default account" and run exactly the code path
- * they ran before accounts existed — the fixed `~/.claude/.credentials.json`
- * and, on macOS, the bare `Claude Code-credentials` Keychain item. Passing the
- * default account's resolved home instead would quietly change both (a scoped
- * home reads its own credentials file and its own suffixed Keychain item). The
- * selected/default flag is mutable: a secondary account can be promoted to
- * default, but it must still read its own home.
- */
+/** Promoting a secondary changes the default pointer, never the location of its login. */
 function scopedConfigHome(
   provider: QuotaInstanceProvider,
   instance: QuotaInstance,
 ): string | undefined {
-  return isBaseProviderInstance({ id: instance.id, provider }) ? undefined : instance.configHome;
+  if (!isBaseProviderInstance({ id: instance.id, provider })) return instance.configHome;
+  // The ordinary base probe inherits the host's environment. Only isolation
+  // needs an override to keep the SDK and CLI out of the host's login.
+  return provider === "claude" && shouldIsolateEmbeddedProviderLogins(process.env.ADE_RUNTIME_PROFILE)
+    ? baseClaudeLoginHome(process.env) : undefined;
 }
-
-/**
- * Whether this Claude poll may open the macOS Keychain.
- *
- * The default account's background polls stay on the credentials file and the
- * in-memory cache: that Keychain lookup is what used to prompt and stall
- * unattended refreshes. A scoped account often has no credentials file at
- * all — Claude Code files its login under a namespaced Keychain item — so a
- * background poll that refuses the Keychain can never see it. The read is
- * cached per account, so the Keychain is opened once per process, then the
- * cache serves every later poll.
- *
- * The cache holds a token for about eight hours. Without another Keychain
- * read, the default account's background polls then stop, and its meters
- * freeze until the user refreshes. So once a poll in this process has read
- * the default login from the Keychain (`defaultKeychainRead`), background
- * polls may read it again: the user has already allowed that lookup.
- */
-export function claudePollAllowsKeychain(
-  reason: UsageProviderPollContext["reason"],
-  configHome: string | undefined,
-  defaultKeychainRead = defaultClaudeKeychainRead,
-): boolean {
-  if (configHome?.trim()) return true;
-  return reason === "user" || defaultKeychainRead;
-}
-
-/**
- * True after a poll in this process opened the Keychain for the default
- * Claude account and found its login there. False again after a read that
- * the Keychain refused. Process-local: a new brain waits for the next user
- * poll before it reads that Keychain item in the background.
- */
-let defaultClaudeKeychainRead = false;
 
 /**
  * Per-account rate-limit memory for multi-account providers.
@@ -820,46 +640,19 @@ function accountRateLimitNextAttemptAtMs(accountId: string, nowMs: number = Date
   return entry.nextAttemptAtMs;
 }
 
-const CLAUDE_BACKGROUND_REFRESH_INTERVAL_MS = 30 * 60_000;
-
-/**
- * When each account last had its stale Claude login refreshed by a background
- * poll, by usage account id.
- *
- * ADE never refreshes a Claude token itself (see `readClaudeLogin`), and smart
- * balance does not send a chat to an account it has no reading for, so an
- * idle account's login has no chat coming to refresh it. A background poll
- * runs the Claude CLI for it instead, which refreshes and saves its own token,
- * at most once per {@link CLAUDE_BACKGROUND_REFRESH_INTERVAL_MS} per account so
- * a CLI that keeps failing is not spawned on every cadence tick.
- */
-const claudeBackgroundRefreshAt = new Map<string, number>();
-
-/**
- * The access token the usage API last rejected with a 401, by usage account id.
- * Re-reading the login returns that same token until the CLI replaces it, so a
- * background poll answers the 401 again without sending the token; the
- * refresh allowance decides when the CLI tries again.
- */
-const rejectedClaudeTokens = new Map<string, string>();
-
-function claimClaudeBackgroundRefresh(accountId: string, nowMs: number = Date.now()): boolean {
-  const last = claudeBackgroundRefreshAt.get(accountId);
-  if (last !== undefined && nowMs - last < CLAUDE_BACKGROUND_REFRESH_INTERVAL_MS) return false;
-  claudeBackgroundRefreshAt.set(accountId, nowMs);
-  return true;
-}
-
 /** Drops the per-account cooldowns so a test starts from a clean cadence. */
 function resetAccountRateLimitsForTest(): void {
   accountRateLimits.clear();
   accountLogins.clear();
-  runtimeAuthFailedTokens.clear();
-  runtimeAuthFailureGenerations.clear();
-  accountRecoveryRevisions.clear();
-  lastSeenClaudeTokens.clear();
-  claudeBackgroundRefreshAt.clear();
-  rejectedClaudeTokens.clear();
+  accountAuthRevision.clear();
+  for (const probe of codexProbes.values()) probe.controller.abort();
+  codexProbes.clear();
+  codexMetadata.clear();
+  recentAfterLoginReads.clear();
+  quotaReads.clear();
+  quotaInFlight.clear();
+  liveQuotaWindows.clear();
+  quotaBackoff.clear();
   resetClaudeCliUsageProbesForTest();
 }
 
@@ -871,37 +664,20 @@ function resetAccountRateLimitsForTest(): void {
  * windows must not make it look like the account with the most room.
  */
 const accountLogins = new Map<string, UsageAccountLogin>();
-/**
- * Accounts whose real chat/prewarm failed authentication on this computer,
- * mapped to the access token that was present when auth failed (`null` if no
- * token was cached/observed yet). Until a live request succeeds (chat, prewarm,
- * or usage API/CLI returning windows) or a fresh sign-in replaces the token,
- * an unverified local Keychain read (`ok`/`expired`) or a 401 must not clear
- * the confirmed `signed_out` mark.
- */
-const runtimeAuthFailedTokens = new Map<string, string | null>();
-/**
- * Monotonic per-account generation bumped on each confirmed auth failure
- * (real chat/prewarm or confirmed CLI sign-out) so an in-flight usage request
- * that started before the failure can never clear or overwrite it later.
- */
-const runtimeAuthFailureGenerations = new Map<string, number>();
-/**
- * Monotonic per-account revision bumped on every confirmed live recovery
- * (chat/prewarm turn success or live usage/CLI windows), even when the account
- * is already `ok`. Kept separate from `runtimeAuthFailureGenerations` so late
- * credential reads, stale 401s, or CLI auth probes that started before the
- * recovery never overwrite the newer working state.
- */
-const accountRecoveryRevisions = new Map<string, number>();
-/** Last access token observed per account so `reportProviderAccountAuthFailure` can bind it synchronously. */
-const lastSeenClaudeTokens = new Map<string, string>();
-const accountLoginListeners = new Set<() => void>();
+// Never let a delayed probe overrule a newer turn or sign-in on this machine.
+const accountAuthRevision = new Map<string, number>();
+function advanceAuthRevision(accountId: string): void {
+  recentAfterLoginReads.delete(accountId);
+  codexProbes.get(accountId)?.controller.abort();
+  codexMetadata.delete(accountId);
+  accountAuthRevision.set(accountId, (accountAuthRevision.get(accountId) ?? 0) + 1);
+}
+const accountLoginListeners = new Set<(accountId: string) => void>();
 
-function notifyAccountLoginListeners(): void {
+function notifyAccountLoginListeners(accountId: string): void {
   for (const listener of accountLoginListeners) {
     try {
-      listener();
+      listener(accountId);
     } catch {
       // One listener failing must not block other services from updating.
     }
@@ -919,7 +695,7 @@ function noteAccountLogin(accountId: string, instanceId: string, login: UsageAcc
   } catch {
     // An unreadable registry already degrades every reader to its defaults.
   }
-  if (previous !== login) notifyAccountLoginListeners();
+  if (previous !== login) notifyAccountLoginListeners(accountId);
 }
 
 /**
@@ -935,18 +711,9 @@ export function reportProviderAccountAuthFailure(
   const trimmedId = instanceId.trim();
   if (!trimmedId) return;
   const accountId = usageAccountId({ provider, instanceId: trimmedId });
-  if (provider === "claude") {
-    try {
-      const store = getMachineProviderInstanceStore();
-      const instance = store.get(trimmedId);
-      const configHome = instance && !isBaseProviderInstance(instance) ? instance.configHome : undefined;
-      invalidateCachedClaudeCredentials(configHome);
-    } catch {
-      invalidateCachedClaudeCredentials();
-    }
-  }
-  runtimeAuthFailureGenerations.set(accountId, (runtimeAuthFailureGenerations.get(accountId) ?? 0) + 1);
-  runtimeAuthFailedTokens.set(accountId, lastSeenClaudeTokens.get(accountId) ?? null);
+  advanceAuthRevision(accountId);
+  quotaReads.delete(accountId);
+  liveQuotaWindows.delete(accountId);
   noteAccountLogin(accountId, trimmedId, "signed_out");
 }
 
@@ -961,12 +728,6 @@ export function reportProviderAccountAuthRestored(
   const trimmedId = instanceId.trim();
   if (!trimmedId) return;
   const accountId = usageAccountId({ provider, instanceId: trimmedId });
-  // Advance recovery revision unconditionally (even when already `ok`) so any
-  // in-flight credential read or CLI auth probe that started before this live
-  // turn succeeded cannot overwrite the recovered state when it settles later.
-  accountRecoveryRevisions.set(accountId, (accountRecoveryRevisions.get(accountId) ?? 0) + 1);
-  runtimeAuthFailedTokens.delete(accountId);
-  rejectedClaudeTokens.delete(accountId);
   let brokenInStore = false;
   try {
     brokenInStore = getMachineProviderInstanceStore().get(trimmedId)?.loginBroken === true;
@@ -975,75 +736,44 @@ export function reportProviderAccountAuthRestored(
   }
   const currentLogin = accountLogins.get(accountId);
   if (currentLogin !== "signed_out" && currentLogin !== "expired" && !brokenInStore) return;
+  advanceAuthRevision(accountId);
+  accountRateLimits.delete(accountId);
+  quotaBackoff.delete(accountId);
   noteAccountLogin(accountId, trimmedId, "ok");
 }
 
-/**
- * Reads the saved login of Claude accounts marked signed out, now, for a
- * refresh the user asked for. Returns the ids whose login works again.
- *
- * Only a usage poll clears the signed-out mark, and a background poll serves
- * the credential miss cache, so a fresh sign-in stayed "signed out" for one
- * idle poll cycle (up to five minutes). The add-account sheet refreshes once
- * when its login shell exits, so it reported a successful sign-in as failed.
- * `instanceId` re-reads that one account even when it is not marked.
- */
+/** Verify a completed sign-in with the provider CLI, sharing concurrent quota checks. */
 export async function recheckSignedOutLogins(
   args: { provider?: ProviderInstanceProvider; instanceId?: string; afterLogin?: boolean } = {},
 ): Promise<string[]> {
-  if (args.provider && args.provider !== "claude") return [];
   const wanted = args.instanceId?.trim();
   const store = getMachineProviderInstanceStore();
-  // A Claude pass account has no login file to read (its token joins at the spawn).
-  const targets = store.list("claude").filter((instance) => (
-    (wanted ? instance.id === wanted : instance.loginBroken === true) && !store.cloudPassOf(instance.id)
+  const targets = store.list(args.provider).filter((instance) => (
+    (wanted ? instance.id === wanted : instance.loginBroken === true) && !isClaudePassAccountId(instance.id)
   ));
   const restored: string[] = [];
   await Promise.all(targets.map(async (instance) => {
-    const accountId = usageAccountId({ provider: "claude", instanceId: instance.id });
-    const authGen = runtimeAuthFailureGenerations.get(accountId) ?? 0;
-    const recoveryRev = accountRecoveryRevisions.get(accountId) ?? 0;
-    const configHome = isBaseProviderInstance(instance) ? undefined : instance.configHome;
-    invalidateCachedClaudeCredentials(configHome);
-    const login = await readClaudeLogin({
-      allowKeychain: true,
-      skipMissCache: true,
-      ...(configHome ? { configHome } : {}),
-    }).catch((): ClaudeLoginRead => ({ state: "unreadable" }));
-    if (login.state === "unreadable") return;
-    // An inconclusive file fallback after a Keychain read failure must never
-    // clear a confirmed sign-out or publish `ok` without a conclusive read.
-    if ((login.state === "ok" || login.state === "expired") && login.keychainFailed === true) return;
-    if ((runtimeAuthFailureGenerations.get(accountId) ?? 0) !== authGen) return;
-    if ((accountRecoveryRevisions.get(accountId) ?? 0) !== recoveryRev) return;
-    if (login.state === "ok") lastSeenClaudeTokens.set(accountId, login.credentials.accessToken);
-    let confirmedRecovery = false;
-    if (runtimeAuthFailedTokens.has(accountId)) {
-      const rejectedToken = runtimeAuthFailedTokens.get(accountId) ?? null;
-      // Keep confirmed runtime auth failure unless a genuinely new token
-      // replaced it (or an interactive login flow just completed with no prior
-      // token baseline).
-      const replaced = login.state === "ok"
-        && (rejectedToken !== null ? login.credentials.accessToken !== rejectedToken : args.afterLogin === true);
-      if (!replaced) {
-        if (login.state === "ok" && rejectedToken === null) {
-          runtimeAuthFailedTokens.set(accountId, login.credentials.accessToken);
-        }
-        return;
-      }
-      confirmedRecovery = true;
-    } else if (login.state === "ok" && (accountLogins.get(accountId) === "signed_out" || instance.loginBroken === true)) {
-      confirmedRecovery = true;
+    const { provider } = instance;
+    const id = usageAccountId({ provider, instanceId: instance.id });
+    if (args.afterLogin || provider === "claude") {
+      if (!wanted && !args.afterLogin && (accountRateLimitNextAttemptAtMs(id) || (quotaBackoff.get(id)?.nextAttemptAtMs ?? 0) > Date.now())) return;
+      // The process already running may still be signed in as the previous user.
+      advanceAuthRevision(id);
+      quotaReads.delete(id);
+      liveQuotaWindows.delete(id);
+      accountRateLimits.delete(id);
+      quotaBackoff.delete(id);
+      const revision = accountAuthRevision.get(id);
+      const pending = quotaInFlight.get(id);
+      if (pending) await pending;
+      if (accountAuthRevision.get(id) !== revision) return;
+      if (provider === "claude") resetClaudeCliProbeBackoff(scopedConfigHome(provider, instance));
     }
-    if (confirmedRecovery) {
-      // Advance recovery revision BEFORE clearing failure and publishing `ok`
-      // so any pending CLI auth probe that started earlier cannot stamp
-      // `signed_out` over this verified replacement.
-      accountRecoveryRevisions.set(accountId, (accountRecoveryRevisions.get(accountId) ?? 0) + 1);
-      runtimeAuthFailedTokens.delete(accountId);
-    }
-    noteAccountLogin(accountId, instance.id, login.state);
-    if (login.state !== "signed_out" && instance.loginBroken === true) restored.push(instance.id);
+    if (accountRateLimitNextAttemptAtMs(id)) return;
+    if (!wanted && !args.afterLogin && (quotaBackoff.get(id)?.nextAttemptAtMs ?? 0) > Date.now()) return;
+    const reading = await readNativeQuota(provider, instance);
+    if (args.afterLogin && reading?.login === "ok") recentAfterLoginReads.set(id, { reading, until: Date.now() + 60_000 });
+    if (reading?.login === "ok" && instance.loginBroken) restored.push(instance.id);
   }));
   return restored;
 }
@@ -1051,9 +781,7 @@ export async function recheckSignedOutLogins(
 /**
  * Each account's login state on this machine. A poll's reading wins. With
  * none, an account the registry counts as signed in here (its email is known
- * and no poll found the login broken) is `ok`: Codex polls never record a
- * state, and a Codex login kept in the keyring has no file to read, so its row
- * said "Unknown" while Settings said "Signed in" for the same account.
+ * and no poll found the login broken) is `ok`.
  */
 function attachAccountLogins(
   accounts: UsageAccount[],
@@ -1131,6 +859,20 @@ function noteAccountPollOutcome(
   accountRateLimits.set(accountId, { nextAttemptAtMs: nowMs + cooldownMs, failureCount });
 }
 
+// A registry row can outlive a replacement login in the very same config home.
+async function currentClaudeEmail(instance?: QuotaInstance): Promise<string | undefined> {
+  if (!instance) return undefined;
+  return (await readClaudeAccount(os.homedir(), scopedConfigHome("claude", instance)).catch(() => null))?.email ?? undefined;
+}
+
+function sameClaudeDefault(previous: UsageSnapshot | undefined, instance?: QuotaInstance, currentEmail?: string | null): boolean {
+  if (!previous || !instance?.isDefault) return false;
+  const id = usageAccountId({ provider: "claude", instanceId: instance.id });
+  if (previous.claudeDefaultAccountId && previous.claudeDefaultAccountId !== id) return false;
+  const email = previous.providerStatus?.claude?.accountEmail ?? previous.accounts?.find(account => account.id === id)?.email;
+  return (email ?? "").trim().toLowerCase() === (currentEmail ?? "").trim().toLowerCase();
+}
+
 /**
  * Fold one provider's per-account results into the single result the scheduler
  * consumes.
@@ -1139,10 +881,8 @@ function noteAccountPollOutcome(
  * login, or a poll skipped inside the account's own rate-limit cooldown (see
  * `pollQuotaInstances`). It contributes no windows and no error, because a
  * second account the user has not signed into yet must not raise a failure a
- * single-account machine would never have seen. It is not a sign-out, though — a scoped macOS login can
- * live only in the Keychain, and a miss still happens — so the account's last
- * windows are carried forward (bounded by their own reset times) instead of
- * vanishing on every restart.
+ * single-account machine would never have seen. Keep the last unexpired
+ * windows until the account can be checked again.
  *
  * Windows are stamped with their own account here, which is the only place that
  * knows which home produced them. Provider-level facts that cannot be plural
@@ -1154,9 +894,11 @@ function mergeInstancePollResults(
   provider: QuotaInstanceProvider,
   entries: ReadonlyArray<{ instance: QuotaInstance; result: UsageProviderPollResult | null }>,
   previousSnapshot?: UsageSnapshot,
+  diskEmail?: string,
 ): UsageProviderPollResult {
   const fresh: Array<{ instance: QuotaInstance; result: FreshUsageProviderPollResult }> = [];
   const unreadableAccounts: QuotaInstance[] = [];
+  const absentAccounts: Array<{ accountId: string; isDefault: boolean }> = [];
   let preservedSource: UsageProviderSource | undefined;
   let preservedDefaultSource: UsageProviderSource | undefined;
   let preservedDefault: QuotaInstance | undefined;
@@ -1172,6 +914,7 @@ function mergeInstancePollResults(
     }
     if (entry.result.disposition === "preserve_previous") {
       preserved = true;
+      if (!entry.instance.isDefault) unreadableAccounts.push(entry.instance);
       if (entry.instance.isDefault) {
         preservedDefault = entry.instance;
         preservedDefaultSource = entry.result.source;
@@ -1179,19 +922,32 @@ function mergeInstancePollResults(
       preservedSource = preservedSource ?? entry.result.source;
       continue;
     }
-    if (entry.result.disposition === "not_signed_in") continue;
+    if (entry.result.disposition === "not_signed_in") {
+      absentAccounts.push({
+        accountId: usageAccountId({ provider, instanceId: entry.instance.id }),
+        isDefault: entry.instance.isDefault,
+      });
+      continue;
+    }
     fresh.push({ instance: entry.instance, result: entry.result });
   }
+  const exclusions = absentAccounts.length ? { absentAccounts } : {};
   if (fresh.length === 0) {
-    // Nothing was authoritatively checked. Preserving is the whole-provider
-    // answer, which is what it was when a provider had one account.
-    if (preserved && preservedSource) {
-      return { disposition: "preserve_previous", windows: [], errors: [], source: preservedSource };
+    if (entries.length && absentAccounts.length === entries.length) {
+      return { disposition: "not_signed_in", windows: [], errors: [] };
     }
-    if (preserved) return { disposition: "preserve_previous", windows: [], errors: [] };
+    // A skipped account can still have a useful reading, even when every
+    // account that answered this poll has no meter.
+    if (preserved || absentAccounts.length) {
+      return {
+        disposition: "preserve_previous", windows: [], errors: [], ...exclusions,
+        ...(preservedSource ? { source: preservedSource } : {}),
+      };
+    }
     return { windows: [], errors: [] };
   }
-  const base = (fresh.find((entry) => entry.instance.isDefault) ?? fresh[0]!).result;
+  const defaultResult = fresh.find((entry) => entry.instance.isDefault)?.result;
+  const base = defaultResult ?? fresh[0]!.result;
   const previousDefaultStatus = preservedDefault
     ? previousSnapshot?.providerStatus?.[provider]
     : undefined;
@@ -1212,7 +968,7 @@ function mergeInstancePollResults(
   for (const { instance, result } of fresh) {
     const accountId = usageAccountId({ provider, instanceId: instance.id });
     if (result.windows.length > 0) {
-      for (const window of result.windows) windows.push({ ...window, accountId, readAt: polledAt });
+      for (const window of result.windows) windows.push({ ...window, accountId, readAt: window.readAt ?? polledAt });
     } else {
       // An account that answered with no windows must not erase its last usable
       // reading while the provider is transiently unavailable. That applies to
@@ -1234,15 +990,9 @@ function mergeInstancePollResults(
     }
     errors.push(...result.errors);
   }
-  const freshWindowCount = fresh.reduce((sum, entry) => sum + entry.result.windows.length, 0);
+  const freshWindowCount = fresh.reduce((sum, entry) => sum + (entry.result.freshWindowCount ?? entry.result.windows.length), 0);
   if (freshWindowCount > 0) {
     for (const instance of unreadableAccounts) {
-      // No login was readable for this account this pass. Keep its last reading
-      // (until its own reset) rather than erasing a signed-in account's quota
-      // because the only copy of its token is a Keychain item a background poll
-      // may not open. A genuinely signed-out account has no previous windows to
-      // carry, and a removed one is no longer in `entries` at all.
-      //
       // Only when something was actually read elsewhere: with zero fresh
       // windows the whole-provider reconciliation in `buildProviderWindows`
       // already carries every previous window and marks the provider stale.
@@ -1255,7 +1005,9 @@ function mergeInstancePollResults(
       ));
     }
   }
-  const previousExtraUsage = preservedDefault
+  const previousExtraUsage = provider === "claude" && !defaultResult?.extraUsage
+    && sameClaudeDefault(previousSnapshot, entries.find(entry => entry.instance.isDefault)?.instance, defaultResult?.accountEmail ?? diskEmail)
+    && (preservedDefault || unreadableAccounts.some((instance) => instance.isDefault) || defaultResult?.errorKind)
     ? previousSnapshot?.extraUsage.find((extra) => extra.provider === provider)
     : undefined;
   const previousDailyUsage7d = preservedDefault
@@ -1264,7 +1016,7 @@ function mergeInstancePollResults(
   const previousProviderMessages = preservedDefault
     ? previousSnapshot?.providerMessages?.filter((message) => message.provider === provider)
     : undefined;
-  const previousSpendControlReached = preservedDefault
+  const previousSpendControlReached = preservedDefault || defaultResult?.errorKind || unreadableAccounts.some((entry) => entry.isDefault)
     ? previousSnapshot?.spendControlReached
     : undefined;
   const source = previousDefaultStatus?.source
@@ -1273,16 +1025,19 @@ function mergeInstancePollResults(
   return {
     windows,
     errors,
+    ...exclusions,
     // How many of `windows` a live read produced this pass. `windows` also
     // carries previous readings for accounts that failed or could not be read,
     // so it is not a success signal on its own.
     freshWindowCount,
     ...(source ? { source } : {}),
+    ...(defaultResult?.accountEmail ? { accountEmail: defaultResult.accountEmail } : {}),
+    ...(defaultResult?.accountPlan ? { accountPlan: defaultResult.accountPlan } : {}),
     ...(base.errorKind ? { errorKind: base.errorKind } : {}),
     ...(base.retryAfterMs != null ? { retryAfterMs: base.retryAfterMs } : {}),
     ...(previousExtraUsage !== undefined
       ? { extraUsage: previousExtraUsage }
-      : (base.extraUsage !== undefined ? { extraUsage: base.extraUsage } : {})),
+      : (defaultResult?.extraUsage !== undefined ? { extraUsage: defaultResult.extraUsage } : {})),
     ...(previousDailyUsage7d !== undefined
       ? { dailyUsage7d: previousDailyUsage7d }
       : (base.dailyUsage7d ? { dailyUsage7d: base.dailyUsage7d } : {})),
@@ -1291,8 +1046,8 @@ function mergeInstancePollResults(
       : (base.providerMessages ? { providerMessages: base.providerMessages } : {})),
     ...(typeof previousSpendControlReached === "boolean"
       ? { spendControlReached: previousSpendControlReached }
-      : (typeof base.spendControlReached === "boolean"
-        ? { spendControlReached: base.spendControlReached }
+      : (typeof defaultResult?.spendControlReached === "boolean"
+        ? { spendControlReached: defaultResult.spendControlReached }
         : {})),
   };
 }
@@ -1309,231 +1064,50 @@ function mergeInstancePollResults(
  * reports a preserved state rather than a fresh empty one, so the scheduler's
  * failure count does not grow over attempts deliberately not taken.
  */
+function isExplicitRefresh(context: UsageProviderPollContext): boolean {
+  return context.reason === "user" || context.explicitRefresh === true;
+}
+
+function hasActiveAccountRateLimit(provider: QuotaInstanceProvider, nowMs = Date.now()): boolean {
+  const prefix = `${provider}:`;
+  for (const id of accountRateLimits.keys()) {
+    if (id.startsWith(prefix) && accountRateLimitNextAttemptAtMs(id, nowMs) > 0) return true;
+  }
+  for (const [id, entry] of quotaBackoff) {
+    if (id.startsWith(prefix) && entry.rateLimited && entry.nextAttemptAtMs > nowMs) return true;
+  }
+  return false;
+}
+
 async function pollQuotaInstances(
   logger: Logger,
   provider: QuotaInstanceProvider,
   context: UsageProviderPollContext,
   instances: readonly QuotaInstance[],
-  preservedSource: UsageProviderSource,
-  pollInstance: (
-    logger: Logger,
-    context: UsageProviderPollContext,
-    instance: QuotaInstance,
-  ) => Promise<UsageProviderPollResult | null>,
 ): Promise<UsageProviderPollResult> {
+  const explicitRefresh = isExplicitRefresh(context);
   let skippedForRateLimit = 0;
+  let retryAt = Infinity;
   const entries = await Promise.all(instances.map(async (instance) => {
     const accountId = usageAccountId({ provider, instanceId: instance.id });
-    if (accountRateLimitNextAttemptAtMs(accountId) > 0) {
+    const deadline = accountRateLimitNextAttemptAtMs(accountId);
+    if (deadline > 0) retryAt = Math.min(retryAt, deadline);
+    if (deadline > 0
+      || (!explicitRefresh && (quotaBackoff.get(accountId)?.nextAttemptAtMs ?? 0) > Date.now())) {
       skippedForRateLimit += 1;
       return { instance, result: null };
     }
-    const result = await pollInstance(logger, context, instance);
-    noteAccountPollOutcome(accountId, result);
+    const result = await pollNativeInstance(provider, logger, context, instance);
     return { instance, result };
   }));
   if (skippedForRateLimit > 0 && entries.every((entry) => entry.result === null)) {
-    return { disposition: "preserve_previous", windows: [], errors: [], source: preservedSource };
+    return { disposition: "preserve_previous", windows: [], errors: [], source: "cli",
+      ...(explicitRefresh && Number.isFinite(retryAt) ? { accountRetryAtMs: retryAt } : {}) };
   }
-  return mergeInstancePollResults(provider, entries, context.previousSnapshot);
-}
-
-type ClaudeCliAuthFailureOutcome =
-  | "confirmed_signed_out"
-  | "store_unreadable"
-  | "superseded_by_recovery"
-  | "credential_changed";
-
-/**
- * Only records `signed_out` from a Claude CLI auth error when:
- * 1. A current secret-read result succeeded or confirmed the item is missing
- *    (an unlocked Keychain whose `-w` secret read fails or an unresolvable
- *    overflow pointer stays inconclusive and never marks `signed_out`).
- * 2. No live recovery or verified replacement landed since the CLI attempt started.
- * 3. The stored credential did not change relative to `tokenBeforeCli` during
- *    the attempt (otherwise the CLI failure cannot be safely attributed to the
- *    current store credential, so the result stays inconclusive).
- *
- * When confirmed, records the failure in `runtimeAuthFailedTokens` bound to the
- * actually observed post-CLI store credential (never an unverified earlier HTTP
- * token) and bumps `runtimeAuthFailureGenerations` so subsequent unverified
- * credential reads preserve `loginBroken` until recovery is verified.
- */
-async function noteClaudeCliAuthFailure(
-  accountId: string,
-  instanceId: string,
-  configHome: string | undefined,
-  keychainFailed: boolean,
-  authGenBeforeAttempt: number,
-  recoveryRevBeforeAttempt: number,
-  tokenBeforeCli?: string,
-  logger?: Logger,
-): Promise<ClaudeCliAuthFailureOutcome> {
-  if (keychainFailed) return "store_unreadable";
-  const secretProbe = await probeClaudeKeychainSecret(configHome)
-    .catch((): ClaudeKeychainSecretProbe => ({ state: "unreadable" }));
-  if (secretProbe.state === "unreadable") return "store_unreadable";
-  let observedToken: string | null;
-  if (secretProbe.state === "readable" && secretProbe.accessToken) {
-    observedToken = secretProbe.accessToken;
-  } else {
-    const fileProbe = await probeClaudeCredentialsFile(configHome)
-      .catch((): ClaudeCredentialsFileProbe => ({ state: "unreadable", errorCode: "READ_ERROR" }));
-    if (fileProbe.state === "unreadable") {
-      logger?.warn("usage.poll.claude_credentials_file_unreadable", {
-        operation: "probe_claude_credentials_file",
-        errorCode: fileProbe.errorCode,
-      });
-      return "store_unreadable";
-    }
-    observedToken = fileProbe.state === "readable" ? (fileProbe.accessToken ?? null) : null;
-  }
-  if ((accountRecoveryRevisions.get(accountId) ?? 0) !== recoveryRevBeforeAttempt) {
-    return "superseded_by_recovery";
-  }
-  if (tokenBeforeCli !== undefined) {
-    if (observedToken !== null && observedToken !== tokenBeforeCli) {
-      // Store credential changed between the pre-CLI read and the post-CLI probe;
-      // leave inconclusive rather than attributing the CLI failure to the wrong token.
-      return "credential_changed";
-    }
-  } else if (observedToken !== null) {
-    // No pre-attempt baseline: we cannot prove the CLI rejected `observedToken`
-    // rather than an earlier credential that was replaced mid-attempt. Preserve
-    // any earlier binding and stay inconclusive so a fresh sign-in is never
-    // bound as failed.
-    return "credential_changed";
-  }
-  // If a newer failure already landed while this CLI attempt/probe was in flight,
-  // leave that newer failure's bound token and generation untouched.
-  if ((runtimeAuthFailureGenerations.get(accountId) ?? 0) !== authGenBeforeAttempt) {
-    return "confirmed_signed_out";
-  }
-  // Both failure generation and recovery revision are still current, so bind
-  // this confirmed failure to the verified rejected credential (`observedToken`,
-  // updating e.g. from an earlier token A failure to a newer verified token B failure).
-  runtimeAuthFailureGenerations.set(accountId, authGenBeforeAttempt + 1);
-  if (tokenBeforeCli !== undefined || !runtimeAuthFailedTokens.has(accountId)) {
-    runtimeAuthFailedTokens.set(accountId, observedToken);
-  }
-  noteAccountLogin(accountId, instanceId, "signed_out");
-  return "confirmed_signed_out";
-}
-
-/**
- * Has the Claude CLI refresh an account's stale login from a background poll,
- * and returns its reading; `null` when the poll may not or the CLI did not
- * produce one.
- *
- * The next background poll reads the refreshed login: a scoped account's own
- * Keychain item, or the credentials file the CLI rewrites off macOS. The base
- * account on macOS is left out until a poll has read its Keychain item: before
- * that its background poll skips the Keychain, so a refresh there would
- * respawn the CLI on every allowance without being read.
- */
-async function refreshClaudeLoginInBackground(
-  logger: Logger,
-  context: UsageProviderPollContext,
-  instanceId: string,
-  accountId: string,
-  configHome: string | undefined,
-  keychainFailed = false,
-  failedToken?: string,
-): Promise<UsageProviderPollResult | null> {
-  if (context.reason === "user") return null;
-  if (configHome === undefined && process.platform === "darwin" && !defaultClaudeKeychainRead) return null;
-  if (!claimClaudeBackgroundRefresh(accountId)) return null;
-  const authGen = runtimeAuthFailureGenerations.get(accountId) ?? 0;
-  const recoveryRev = accountRecoveryRevisions.get(accountId) ?? 0;
-  const refreshed = await measureUsagePhase(
-    logger,
-    { provider: "claude", phase: "cli_fallback", reason: context.reason },
-    () => pollClaudeViaCli(logger, configHome),
-  );
-  if (refreshed.windows.length === 0) {
-    if (refreshed.errorKind === "auth") {
-      const outcome = await noteClaudeCliAuthFailure(
-        accountId,
-        instanceId,
-        configHome,
-        keychainFailed,
-        authGen,
-        recoveryRev,
-        failedToken,
-        logger,
-      );
-      if (
-        (accountRecoveryRevisions.get(accountId) ?? 0) !== recoveryRev
-        || outcome === "superseded_by_recovery"
-        || outcome === "credential_changed"
-      ) {
-        return {
-          disposition: "preserve_previous",
-          windows: [],
-          errors: [],
-          source: "cli",
-        };
-      }
-      if (outcome === "store_unreadable") {
-        return {
-          windows: [],
-          source: "cli",
-          extraUsage: null,
-          errors: [process.platform === "darwin" ? "claude: Keychain could not be read" : "claude: credentials file could not be read"],
-          errorKind: "unavailable",
-        };
-      }
-      if (outcome === "confirmed_signed_out") {
-        logger.warn("usage.poll.claude_background_refresh_failed", {
-          instanceId,
-          errorKind: refreshed.errorKind ?? null,
-        });
-        return refreshed;
-      }
-    }
-    if ((accountRecoveryRevisions.get(accountId) ?? 0) !== recoveryRev) {
-      return {
-        disposition: "preserve_previous",
-        windows: [],
-        errors: [],
-        source: "cli",
-      };
-    }
-    logger.warn("usage.poll.claude_background_refresh_failed", {
-      instanceId,
-      errorKind: refreshed.errorKind ?? null,
-    });
-    return null;
-  }
-  if ((runtimeAuthFailureGenerations.get(accountId) ?? 0) === authGen) {
-    accountRecoveryRevisions.set(accountId, (accountRecoveryRevisions.get(accountId) ?? 0) + 1);
-    rejectedClaudeTokens.delete(accountId);
-    runtimeAuthFailedTokens.delete(accountId);
-    noteAccountLogin(accountId, instanceId, "ok");
-  }
-  return refreshed;
-}
-
-function claudePassOfInstance(instanceId: string): { key: string; email: string | null; check: ClaudePassCheck } | null {
-  try {
-    return getMachineProviderInstanceStore().cloudPassOf(instanceId);
-  } catch {
-    return null;
-  }
-}
-
-function isClaudePassAccount(instanceId: string): boolean {
-  return claudePassOfInstance(instanceId) !== null;
-}
-
-function claudePassUsageIdentity(pass: { email: string | null; check: ClaudePassCheck }): ProviderAccountIdentity {
-  const email = claudePassVerifiedEmail(pass);
-  return email ? { email } : {};
-}
-
-function claudePassMachines(pass: { key: string }, machineLabel: string): UsageAccount["machines"] {
-  const use = claudePassUseOf(pass.key);
-  return [{ label: machineLabel, ...(use.state === "seen" ? { checkedAt: new Date(use.lastSeenAt).toISOString() } : {}) }];
+  const primary = entries.find(entry => entry.instance.isDefault);
+  const diskEmail = provider === "claude" && context.previousSnapshot?.extraUsage.some(extra => extra.provider === "claude")
+    && !primary?.result?.accountEmail ? await currentClaudeEmail(primary?.instance) : undefined;
+  return mergeInstancePollResults(provider, entries, context.previousSnapshot, diskEmail);
 }
 
 function withoutEmail(account: UsageAccount): UsageAccount {
@@ -1541,412 +1115,398 @@ function withoutEmail(account: UsageAccount): UsageAccount {
   return rest;
 }
 
-/**
- * Quota for ONE Claude account. `null` = this account's config home holds no
- * login, so it has nothing to report.
- */
-async function pollClaudeInstance(
+// Shared by the machine tracker, Settings sign-in verification and concurrent
+// callers. Only native readings live here, never login material.
+type CodexProbe = { controller: AbortController; callers: number };
+const codexProbes = new Map<string, CodexProbe>();
+type CodexMetadata = {
+  // A chat can send both windows indefinitely without reporting banked resets.
+  firstSeenAt: number;
+  creditRead?: { at: number; summary?: CodexResetCredits };
+  spendControlReached?: boolean;
+  /** A full read can establish that a plan exposes just one limit. */
+  singleWindow?: UsageWindow["windowType"] | null;
+};
+const codexMetadata = new Map<string, CodexMetadata>();
+const recentAfterLoginReads = new Map<string, { reading: NativeUsageReading; until: number }>();
+
+export function clearAfterLoginRead(provider: ProviderInstanceProvider, instanceId: string): void {
+  recentAfterLoginReads.delete(usageAccountId({ provider, instanceId }));
+}
+type QuotaBackoffEntry = AccountRateLimitEntry & { rateLimited?: boolean };
+const quotaInFlight = new Map<string, Promise<NativeUsageReading | null>>();
+const quotaReads = new Map<string, { at: number; reading: NativeUsageReading }>();
+const quotaBackoff = new Map<string, QuotaBackoffEntry>();
+// A model update has a delivery time of its own. It does not refresh the weekly total.
+const received = Symbol("receivedAt");
+type LiveWindow = UsageWindow & { [received]?: number };
+const liveQuotaWindows = new Map<string, LiveWindow[]>();
+const receivedAt = (window: LiveWindow) => window[received] ?? Date.parse(window.readAt ?? "");
+const liveQuotaListeners = new Set<(accountId: string) => void>();
+
+/** A turn can name just one window. Keep the sibling's real read time. */
+function mergeQuotaWindows(previous: UsageWindow[], updates: UsageWindow[]): UsageWindow[] {
+  const windows = new Map(previous.map((window) => [window.windowType, window]));
+  for (const update of updates) {
+    const old = windows.get(update.windowType);
+    const compatible = old && !(invalidCodexReset in update) && (!update.windowDurationMs || !old.windowDurationMs || old.windowDurationMs === update.windowDurationMs);
+    const resetsAt = update.resetsAt || (compatible && Date.parse(old.resetsAt) > Date.now() ? old.resetsAt : "");
+    const samePeriod = compatible && Date.parse(old.resetsAt) === Date.parse(resetsAt);
+    const { [invalidCodexReset]: _invalidReset, ...cleanUpdate } = update as UsageWindow & { [invalidCodexReset]?: true };
+    windows.set(update.windowType, {
+      ...cleanUpdate,
+      resetsAt, resetsInMs: computeResetsInMs(resetsAt),
+      ...(samePeriod && old.modelBreakdown
+        ? { modelBreakdown: { ...old.modelBreakdown, ...update.modelBreakdown } } : {}),
+    });
+  }
+  return filterUnexpiredCarriedWindows([...windows.values()], nowIso());
+}
+
+/** Feed a native turn's SDKRateLimitInfo here with the instance the turn used. */
+export function noteLiveClaudeRateLimit(instanceId: string | null | undefined, info: unknown): boolean {
+  const id = instanceId?.trim();
+  if (!id || isClaudePassAccountId(id) || !isRecord(info)) return false;
+  const type = info.rateLimitType;
+  if (type !== "five_hour" && type !== "seven_day" && type !== "seven_day_opus"
+    && type !== "seven_day_sonnet" && type !== "seven_day_overage_included" && type !== "overage") return false;
+  const now = Date.now();
+  const resetsAt = type === "overage" ? info.overageResetsAt ?? info.resetsAt : info.resetsAt;
+  const reset = normalizeResetsAtMs(resetsAt);
+  if (resetsAt != null && (reset === null || reset <= now)) return false;
+  const fraction = info.status === "rejected" ? 1 : finiteNumberOrNull(info.utilization);
+  if (fraction === null || fraction < 0 || fraction > 1) return false;
+  const percentUsed = Math.round(fraction * 100_000) / 1_000;
+  const accountId = usageAccountId({ provider: "claude", instanceId: id });
+  const windowType = type === "five_hour" ? "five_hour" : type === "overage" ? "monthly" : "weekly";
+  const previous = liveQuotaWindows.get(accountId) ?? [];
+  const baseline = quotaReads.get(accountId)?.reading.windows ?? [];
+  const current = mergeQuotaWindows(baseline, previous).find((window) => window.windowType === windowType);
+  let update: LiveWindow;
+  if (type === "five_hour" || type === "seven_day" || type === "overage") {
+    update = {
+      provider: "claude", accountId, windowType, percentUsed, readAt: new Date(now).toISOString(),
+      resetsAt: reset ? new Date(reset).toISOString() : current?.resetsAt ?? "",
+      resetsInMs: reset ? reset - now : current?.resetsInMs ?? 0,
+      ...(type === "overage"
+        ? { label: "Extra usage", windowDurationMs: current?.windowDurationMs }
+        : { windowDurationMs: (windowType === "five_hour" ? 5 : 7 * 24) * 3_600_000 }),
+    };
+  } else {
+    // Model utilization is never the account's weekly utilization. Only
+    // associate an unnamed included model when the SDK named exactly one.
+    const names = Object.keys(current?.modelBreakdown ?? {}).filter((name) => !/^(sonnet|opus)$/i.test(name));
+    const model = type === "seven_day_overage_included" ? (names.length === 1 ? names[0] : null) : type.slice("seven_day_".length);
+    if (!current || !model) return false;
+    update = { ...current, [received]: now, modelBreakdown: { ...current.modelBreakdown, [model]: percentUsed } };
+  }
+  return recordLiveQuota(accountId, id, [update]);
+}
+
+/** A notification is sparse. Never refresh a sibling window's timestamp or
+ * clear credit/spend information just because the turn omitted it. */
+export function noteLiveCodexRateLimit(instanceId: string | null | undefined, payload: unknown): boolean {
+  const id = instanceId?.trim();
+  if (!id || !isRecord(payload)) return false;
+  const accountId = usageAccountId({ provider: "codex", instanceId: id });
+  const { windows, spendControlReached } = parseCodexRateLimitSnapshot(payload);
+  const readAt = nowIso();
+  const updates = filterUnexpiredCarriedWindows(windows, readAt).map((window) => ({ ...window, accountId, readAt }));
+  const resetCredits = parseCodexResetCredits(payload);
+  if (!updates.length && !resetCredits && spendControlReached === undefined) return false;
+  const hasInventory = "rateLimitResetCredits" in payload || "rate_limit_reset_credits" in payload;
+  const fullRead = hasInventory || "rateLimitsByLimitId" in payload || "rate_limits_by_limit_id" in payload;
+  const at = Date.now();
+  codexMetadata.set(accountId, {
+    firstSeenAt: at,
+    ...codexMetadata.get(accountId),
+    ...(fullRead && windows.length ? { singleWindow: windows.length === 1 ? windows[0]!.windowType : null } : {}),
+    ...(hasInventory ? { creditRead: { at, summary: resetCredits ?? undefined } } : {}),
+    ...(spendControlReached !== undefined ? { spendControlReached } : {}),
+  });
+  if (!updates.length) {
+    notifyLiveQuota(accountId);
+    return true;
+  }
+  return recordLiveQuota(accountId, id, updates);
+}
+
+function recordLiveQuota(accountId: string, id: string, updates: UsageWindow[]): boolean {
+  if (!quotaReads.get(accountId)?.reading.windows.length) quotaReads.delete(accountId);
+  liveQuotaWindows.set(accountId, mergeQuotaWindows(liveQuotaWindows.get(accountId) ?? [], updates));
+  // Live chat pushes never prove a 429 cooldown has lifted; keep active
+  // rate-limit deadlines intact so subsequent refreshes do not hammer the RPC.
+  const backoff = quotaBackoff.get(accountId);
+  if (backoff && !(backoff.rateLimited && backoff.nextAttemptAtMs > Date.now()) && accountRateLimitNextAttemptAtMs(accountId) === 0) {
+    quotaBackoff.delete(accountId);
+  }
+  if (accountLogins.get(accountId) !== "ok") noteAccountLogin(accountId, id, "ok");
+  notifyLiveQuota(accountId);
+  return true;
+}
+
+function notifyLiveQuota(accountId: string): void {
+  for (const listener of liveQuotaListeners) {
+    try { listener(accountId); } catch { /* A subscriber must never disrupt the turn. */ }
+  }
+}
+
+/** A synthesized default account on a new machine has no login to lose. */
+function hadLogin(instance: QuotaInstance, previous: UsageWindow[] = []): boolean {
+  return Boolean(instance.signedIn || instance.account || instance.loginBroken || previous.length);
+}
+
+/** Disposing one tracker must not kill another tracker's shared child. */
+function joinQuotaProbe(
+  id: string,
+  task: Promise<NativeUsageReading | null>,
+  signal?: AbortSignal,
+): Promise<NativeUsageReading | null> {
+  const probe = codexProbes.get(id);
+  if (!probe) return task;
+  probe.callers++;
+  if (!signal) return task;
+  return new Promise((resolve, reject) => {
+    let done = false;
+    const onAbort = () => {
+      if (done) return;
+      done = true;
+      if (--probe.callers === 0) probe.controller.abort();
+      resolve(null);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    task.then(
+      (value) => {
+        if (done) return;
+        done = true;
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error) => {
+        if (done) return;
+        done = true;
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
+function readNativeQuota(
+  provider: QuotaInstanceProvider,
+  instance: QuotaInstance,
+  logger: Logger = NOOP_LOGGER,
+  knownLogin = hadLogin(instance),
+  signal?: AbortSignal,
+  bypassBackoff = false,
+): Promise<NativeUsageReading | null> {
+  if (signal?.aborted) return Promise.resolve(null);
+  const id = usageAccountId({ provider, instanceId: instance.id });
+  const pending = quotaInFlight.get(id);
+  if (pending) return joinQuotaProbe(id, pending, signal);
+  const revision = accountAuthRevision.get(id);
+  const liveBefore = liveQuotaWindows.get(id);
+  const configHome = scopedConfigHome(provider, instance);
+  const controller = provider === "codex" ? new AbortController() : undefined;
+  if (controller) codexProbes.set(id, { controller, callers: 0 });
+  const metadataBefore = codexMetadata.get(id);
+  const task: Promise<NativeUsageReading | null> = (async () => {
+    let result: NativeUsageReading | null = controller
+      ? await pollCodexViaCliRpc(logger, configHome, controller.signal)
+      : await probeClaudeSdkUsage(configHome);
+    if (result === null) {
+      if (provider !== "claude") return null;
+      if (accountAuthRevision.get(id) !== revision || liveQuotaWindows.get(id) !== liveBefore) return null;
+      const fallback = await pollClaudeViaCli(logger, configHome, bypassBackoff);
+      result = {
+        ...fallback,
+        login: fallback.windows.length ? "ok" : fallback.errorKind === "auth" ? "signed_out" : undefined,
+      };
+    }
+    if (controller?.signal.aborted || accountAuthRevision.get(id) !== revision) return null;
+    const live = liveQuotaWindows.get(id);
+    const liveDuring = live !== liveBefore;
+    if (liveDuring && (result.login !== "ok" || result.noPlan)) return null;
+    if (result.login === "ok" || (result.login === "signed_out" && knownLogin)) {
+      noteAccountLogin(id, instance.id, result.login);
+    }
+    const at = Date.now();
+    // One outcome per actual process, regardless of how many polls awaited it.
+    noteAccountPollOutcome(id, result, at);
+    if (provider === "codex") {
+      if (result.noPlan || result.login === "signed_out") codexMetadata.delete(id);
+      else if (result.windows.length || result.resetCredits || result.spendControlReached !== undefined) {
+        const current = codexMetadata.get(id);
+        const metadata: CodexMetadata = { firstSeenAt: at, ...current };
+        // A full read replaces even a missing inventory unless a newer read
+        // arrived during the probe. Sparse pushes keep the same creditRead.
+        if ((result.windows.length || result.resetCredits) && current?.creditRead === metadataBefore?.creditRead) {
+          metadata.creditRead = { at, summary: result.resetCredits };
+        }
+        if (result.windows.length) {
+          if (current?.singleWindow === metadataBefore?.singleWindow) {
+            metadata.singleWindow = result.windows.length === 1 ? result.windows[0]!.windowType : null;
+          }
+          if (current?.spendControlReached === metadataBefore?.spendControlReached) {
+            metadata.spendControlReached = result.spendControlReached;
+          }
+        } else {
+          if (result.spendControlReached !== undefined && current?.spendControlReached === metadataBefore?.spendControlReached) {
+            metadata.spendControlReached = result.spendControlReached;
+          }
+        }
+        codexMetadata.set(id, metadata);
+        result.spendControlReached = metadata.spendControlReached;
+      }
+    }
+    if (result.login === "ok" || (provider === "codex" && result.login === "signed_out" && !knownLogin)) {
+      quotaBackoff.delete(id);
+      if (live) {
+        // Reconcile each bucket independently. An in-flight five-hour update
+        // must not bring an older weekly reading back over a fresh probe.
+        const remaining: LiveWindow[] = [];
+        for (const update of live) {
+          const prior = liveBefore?.find(old => old.windowType === update.windowType);
+          const full = result.windows.find(window => window.windowType === update.windowType);
+          if (!full) {
+            if (provider === "claude" || (liveDuring && prior?.readAt !== update.readAt)) remaining.push(update);
+            continue;
+          }
+          if (update[received] != null) {
+            if (full.resetsAt && update.resetsAt && Date.parse(full.resetsAt) !== Date.parse(update.resetsAt)) continue;
+            // A model-only push copies an older weekly total. Preserve only
+            // the new model readings when the full probe supplies a new total.
+            const changed = Object.entries(update.modelBreakdown ?? {}).filter(([key, value]) =>
+              liveDuring && prior?.modelBreakdown?.[key] !== value);
+            full.modelBreakdown = { ...update.modelBreakdown, ...full.modelBreakdown, ...Object.fromEntries(changed) };
+            if (!liveDuring || !changed.length) continue;
+            const baseline = prior ?? quotaReads.get(id)?.reading.windows.find(window => window.windowType === update.windowType);
+            if (baseline && baseline.readAt === update.readAt && baseline.percentUsed === update.percentUsed) {
+              remaining.push({ ...full, accountId: id, readAt: new Date(at).toISOString(), [received]: update[received] });
+              continue;
+            }
+          }
+          if (liveDuring && (prior?.readAt !== update.readAt || prior?.percentUsed !== update.percentUsed
+            || prior?.resetsAt !== update.resetsAt)) remaining.push(update);
+        }
+        if (!result.noPlan && remaining.length) liveQuotaWindows.set(id, remaining);
+        else liveQuotaWindows.delete(id);
+      }
+      result.windows = result.windows.map((window) => ({ ...window, accountId: id, readAt: new Date(at).toISOString() }));
+      quotaReads.set(id, { at, reading: result });
+    } else {
+      if (result.login === "signed_out") {
+        liveQuotaWindows.delete(id);
+        quotaReads.delete(id);
+      }
+      const failureCount = (quotaBackoff.get(id)?.failureCount ?? 0) + 1;
+      quotaBackoff.set(id, {
+        failureCount,
+        nextAttemptAtMs: at + providerBackoffMs(result, failureCount),
+        ...(result.errorKind === "rate_limited" ? { rateLimited: true } : {}),
+      });
+    }
+    return result;
+  })().finally(() => {
+    if (quotaInFlight.get(id) === task) {
+      quotaInFlight.delete(id);
+      codexProbes.delete(id);
+    }
+  });
+  quotaInFlight.set(id, task);
+  return joinQuotaProbe(id, task, signal);
+}
+
+async function pollNativeInstance(
+  provider: QuotaInstanceProvider,
   logger: Logger,
   context: UsageProviderPollContext,
   instance: QuotaInstance,
 ): Promise<UsageProviderPollResult | null> {
-  // A Claude pass account (cloud computer) has no login file or Keychain item
-  // to read, so a read would mark it signed out. Its limits come from its own
-  // turns (`rate_limit_event`, claudePassUse.ts): memory only, no read, no
-  // network. Nothing seen yet → null, which shows no number, never 0 %.
-  if (isClaudePassAccount(instance.id)) {
-    const windows = claudePassUsageWindows(instance.id);
-    return windows.length > 0 ? { windows, extraUsage: null, errors: [] } : null;
+  if (provider === "claude" && isClaudePassAccountId(instance.id)) return null;
+  const id = usageAccountId({ provider, instanceId: instance.id });
+  const previous = context.previousSnapshot?.windows.filter((window) => window.provider === provider
+    && (window.accountId ? window.accountId === id : instance.isDefault)) ?? [];
+  const cached = quotaReads.get(id);
+  const knownLogin = hadLogin(instance, previous)
+    || (provider === "codex" && Boolean(cached?.reading.windows.length || liveQuotaWindows.get(id)?.length));
+  const explicitRefresh = isExplicitRefresh(context);
+  const now = Date.now();
+  if (cached?.reading.noPlan || (cached?.reading.login === "signed_out" && !knownLogin)) {
+    if (!explicitRefresh && now - cached.at < MAX_POLL_INTERVAL_MS) {
+      return { disposition: "not_signed_in", windows: [], errors: [] };
+    }
+    quotaReads.delete(id);
   }
-  // The CLI probe is for a user who just asked — background polls must not
-  // spawn Claude. The Keychain is narrower: the default account still skips
-  // it on background polls (that lookup can prompt), but a scoped account's
-  // only login is its namespaced Keychain item, so those polls may open it.
-  // A successful read is cached per account, and later polls reuse the cache.
-  const allowInteractiveSources = context.reason === "user";
-  const configHome = scopedConfigHome("claude", instance);
-  const accountId = usageAccountId({ provider: "claude", instanceId: instance.id });
-  const allowKeychain = claudePollAllowsKeychain(context.reason, configHome);
-  const readAuthGen = runtimeAuthFailureGenerations.get(accountId) ?? 0;
-  const readRecoveryRev = accountRecoveryRevisions.get(accountId) ?? 0;
-  const login = await measureUsagePhase(
-    logger,
-    { provider: "claude", phase: "credentials", reason: context.reason },
-    () => readClaudeLogin({
-      allowKeychain,
-      // A scoped background poll may open the Keychain once, then has to
-      // honor the miss cache. Treating allowKeychain as "user initiated"
-      // made every automatic poll of a missing login run `security` again.
-      skipMissCache: context.reason === "user",
-      includeExpiredAccessToken: true,
-      ...(configHome ? { configHome } : {}),
-    }),
-  );
-  if (!configHome && allowKeychain) {
-    // Only a login that came out of the Keychain counts. A file login, or a
-    // file found after the Keychain timed out or the prompt was cancelled,
-    // says nothing about whether a background read would prompt.
-    const source = login.state === "ok" ? login.credentials.source : login.state === "expired" ? login.source : undefined;
-    if (source === "macos-keychain") defaultClaudeKeychainRead = true;
-    else if (login.state === "unreadable") defaultClaudeKeychainRead = false;
-  }
-  const readStateStillCurrent = (runtimeAuthFailureGenerations.get(accountId) ?? 0) === readAuthGen
-    && (accountRecoveryRevisions.get(accountId) ?? 0) === readRecoveryRev;
-  if (login.state === "ok" && readStateStillCurrent) {
-    lastSeenClaudeTokens.set(accountId, login.credentials.accessToken);
-    // Keep an unbound (`null`) runtime auth failure record unbound on a mere
-    // read: only an actual rejection (HTTP 401 / confirmed CLI auth error) or
-    // non-afterLogin recheck may bind it, so a background poll that reads a
-    // freshly signed-in token before hitting 429/5xx never blocks `afterLogin`.
-  }
-  const hasRuntimeAuthFailure = runtimeAuthFailedTokens.has(accountId);
-  // On macOS the login lives in the Keychain. A read that skipped it saw only
-  // the credentials file, so its miss says nothing about the account. When a
-  // real chat/prewarm or confirmed CLI auth failure already marked the account
-  // signed out, keep `signed_out` across unverified reads until a live request
-  // succeeds (or a fresh sign-in proves recovery).
-  if (
-    readStateStillCurrent
-    && login.state !== "unreadable"
-    && (allowKeychain || process.platform !== "darwin" || login.state === "ok")
-    && (!hasRuntimeAuthFailure || login.state === "signed_out")
-  ) {
-    noteAccountLogin(accountId, instance.id, login.state);
-  }
-  const keychainFailed = login.state === "unreadable"
-    || ((login.state === "ok" || login.state === "expired") && login.keychainFailed === true);
-  // When the macOS Keychain could not be read, never forward raw `401` or CLI
-  // `authentication error` text into `buildProviderWindows`, which would
-  // otherwise upgrade the inconclusive store error to a false `unauthed` prompt.
-  const inconclusiveKeychainError = (
-    source: "oauth" | "cli",
-    retryAfterMs?: number,
-  ): FreshUsageProviderPollResult => ({
-    windows: [],
-    source,
-    extraUsage: null,
-    errors: [process.platform === "darwin" ? "claude: Keychain could not be read" : "claude: credentials file could not be read"],
-    errorKind: "unavailable",
-    ...(retryAfterMs != null ? { retryAfterMs } : {}),
-  });
-  const preserveAfterRecovery = (source: "oauth" | "cli"): UsageProviderPollResult => ({
-    disposition: "preserve_previous",
-    windows: [],
-    errors: [],
-    source,
-  });
-  const markLiveLoginWorked = (requestAuthGen: number): void => {
-    // Never let an in-flight usage response that started before a confirmed
-    // runtime auth failure erase that newer signed-out mark.
-    if ((runtimeAuthFailureGenerations.get(accountId) ?? 0) !== requestAuthGen) return;
-    accountRecoveryRevisions.set(accountId, (accountRecoveryRevisions.get(accountId) ?? 0) + 1);
-    rejectedClaudeTokens.delete(accountId);
-    runtimeAuthFailedTokens.delete(accountId);
-    noteAccountLogin(accountId, instance.id, "ok");
+  const since = now - (context.pollIntervalMs ?? ACTIVE_POLL_INTERVAL_MS);
+  const isFresh = (window: UsageWindow) =>
+    Date.parse(window.readAt ?? "") > since && !(Date.parse(window.resetsAt) <= Date.now());
+  const freshLive = () => (liveQuotaWindows.get(id) ?? []).filter(window => receivedAt(window) > since && !(Date.parse(window.resetsAt) <= Date.now()));
+  const prior = provider === "claude" && instance.isDefault
+    ? context.previousSnapshot?.extraUsage.find(extra => extra.provider === "claude") : undefined;
+  const revision = accountAuthRevision.get(id);
+  // A native probe can replace a cached reading with an email-less CLI
+  // fallback. Check the reading being merged on each side of that probe.
+  const needsDiskEmail = () => prior && !quotaReads.get(id)?.reading.accountEmail?.trim();
+  const liveResult = (updates: UsageWindow[], diskEmail?: string): FreshUsageProviderPollResult => {
+    const reading = quotaReads.get(id)?.reading;
+    const windows = mergeQuotaWindows(reading?.windows ?? previous, liveQuotaWindows.get(id) ?? updates);
+    if (provider === "codex") {
+      return {
+        source: "cli", errors: [], windows, freshWindowCount: windows.filter(isFresh).length,
+        accountEmail: reading?.accountEmail, accountPlan: reading?.accountPlan,
+        spendControlReached: codexMetadata.get(id)?.spendControlReached,
+      };
+    }
+    const accountEmail = reading?.accountEmail?.trim() || diskEmail;
+    const extraUsage = reading?.extraUsage ?? (sameClaudeDefault(context.previousSnapshot, instance, accountEmail) ? prior : undefined);
+    const overage = windows.find((window) => window.windowType === "monthly");
+    return {
+      source: "cli", errors: [], windows, freshWindowCount: updates.length,
+      accountEmail,
+      extraUsage: overage && extraUsage ? { ...extraUsage, utilization: overage.percentUsed } : extraUsage,
+    };
   };
-  if (login.state === "expired") {
-    // The CLI refreshes and saves its own token. A user poll runs it every
-    // time; a background poll on a per-account allowance.
-    if (allowInteractiveSources) {
-      const cliAuthGen = runtimeAuthFailureGenerations.get(accountId) ?? 0;
-      const cliRecoveryRev = accountRecoveryRevisions.get(accountId) ?? 0;
-      const cliResult = await measureUsagePhase(
-        logger,
-        { provider: "claude", phase: "cli_fallback", reason: context.reason },
-        () => pollClaudeViaCli(logger, configHome),
-      );
-      if (cliResult.windows.length > 0) {
-        markLiveLoginWorked(cliAuthGen);
-      } else if (cliResult.errorKind === "auth") {
-        const outcome = await noteClaudeCliAuthFailure(
-          accountId,
-          instance.id,
-          configHome,
-          keychainFailed,
-          cliAuthGen,
-          cliRecoveryRev,
-          login.accessToken,
-          logger,
-        );
-        if (
-          (accountRecoveryRevisions.get(accountId) ?? 0) !== cliRecoveryRev
-          || outcome === "superseded_by_recovery"
-          || outcome === "credential_changed"
-        ) {
-          return preserveAfterRecovery("cli");
+  if (!explicitRefresh) {
+    // A busy chat may report only one limit forever. Both Smart Balance
+    // windows must have been measured within this account's poll interval.
+    const live = freshLive();
+    const diskEmail = live.length && needsDiskEmail() ? await currentClaudeEmail(instance) : undefined;
+    if (revision !== accountAuthRevision.get(id)) return null;
+    const candidate = live.length ? liveResult(live, diskEmail) : cached?.reading;
+    // A full Codex read may advertise just one window. A sparse push by
+    // itself cannot establish that the other window is unavailable.
+    if (candidate?.windows.length) {
+      const { windows } = candidate;
+      const bothFresh = windows.some((window) => window.windowType === "five_hour" && isFresh(window))
+        && windows.some((window) => window.windowType === "weekly" && isFresh(window));
+      if (provider === "codex") {
+        const metadata = codexMetadata.get(id);
+        const onlyWindow = windows.length === 1 && metadata?.singleWindow === windows[0]?.windowType;
+        // Give a push that beats the initial read one bounded grace period.
+        // Subsequent window updates cannot extend the credit refresh deadline.
+        const creditBaseline = metadata?.creditRead?.at ?? metadata?.firstSeenAt;
+        if (creditBaseline !== undefined && now - creditBaseline < MAX_POLL_INTERVAL_MS
+          && (bothFresh || onlyWindow) && windows.every(isFresh)) {
+          return { ...candidate, spendControlReached: metadata?.spendControlReached };
         }
-        if (outcome === "store_unreadable") return inconclusiveKeychainError("cli");
-      }
-      return cliResult;
+      } else if (bothFresh && windows.every((window) => Date.parse(window.readAt ?? "") > now - MAX_POLL_INTERVAL_MS
+        && !(Date.parse(window.resetsAt) <= now))) return candidate;
     }
-    const refreshed = await refreshClaudeLoginInBackground(
-      logger,
-      context,
-      instance.id,
-      accountId,
-      configHome,
-      keychainFailed,
-      login.accessToken,
-    );
-    if (refreshed) return refreshed;
-    if (!instance.isDefault) return null;
-    return {
-      disposition: "preserve_previous",
-      windows: [],
-      errors: [],
-      source: "oauth",
-    };
   }
-  if (login.state === "signed_out" || login.state === "unreadable") {
-    // A secondary account with no credentials file is simply unsigned-in.
-    // Spawning the Claude CLI for it holds a pty until the sign-in timeout.
-    if (allowInteractiveSources && instance.isDefault) {
-      const cliAuthGen = runtimeAuthFailureGenerations.get(accountId) ?? 0;
-      const cliRecoveryRev = accountRecoveryRevisions.get(accountId) ?? 0;
-      const cliResult = await measureUsagePhase(
-        logger,
-        { provider: "claude", phase: "cli_fallback", reason: context.reason },
-        () => pollClaudeViaCli(logger, configHome),
-      );
-      if (cliResult.windows.length > 0) {
-        markLiveLoginWorked(cliAuthGen);
-      } else if (cliResult.errorKind === "auth") {
-        if ((accountRecoveryRevisions.get(accountId) ?? 0) !== cliRecoveryRev) {
-          return preserveAfterRecovery("cli");
-        }
-        if (keychainFailed) {
-          // Keep an unreadable Keychain inconclusive instead of publishing `unauthed`.
-          return inconclusiveKeychainError("cli");
-        }
-      }
-      return cliResult;
-    }
-    if (!instance.isDefault) return null;
-    return {
-      disposition: "preserve_previous",
-      windows: [],
-      errors: [],
-      source: "oauth",
-    };
+  const result = await measureUsagePhase(logger, {
+    provider, phase: provider === "codex" ? "account/rateLimits/read" : "get_usage", reason: context.reason,
+  }, () => readNativeQuota(provider, instance, logger, knownLogin, context.signal, explicitRefresh));
+  const newer = freshLive();
+  if (newer.length && (!result || result.login === "ok")) {
+    const diskEmail = needsDiskEmail() ? await currentClaudeEmail(instance) : undefined;
+    return revision === accountAuthRevision.get(id) ? liveResult(newer, diskEmail) : null;
   }
-  const creds = login.credentials;
-  const rejected = (): FreshUsageProviderPollResult => ({
-    windows: [],
-    source: "oauth",
-    extraUsage: null,
-    errors: ["claude: API returned 401"],
-    errorKind: errorKindForHttpStatus(401),
-  });
-  if (!allowInteractiveSources && rejectedClaudeTokens.get(accountId) === creds.accessToken) {
-    // Not cached either, so the next poll re-reads the login and sees the
-    // token the CLI writes when it replaces this one.
-    invalidateCachedClaudeCredentials(configHome);
-    return await refreshClaudeLoginInBackground(
-      logger,
-      context,
-      instance.id,
-      accountId,
-      configHome,
-      keychainFailed,
-      creds.accessToken,
-    ) ?? (keychainFailed ? inconclusiveKeychainError("oauth") : rejected());
+  if (!result) return { disposition: "preserve_previous", windows: [], errors: [], source: "cli" };
+  if (result.noPlan || (result.login === "signed_out" && !knownLogin)) {
+    return { disposition: "not_signed_in", windows: [], errors: [] };
   }
-
-  try {
-    // Reuse the auth/recovery snapshot captured BEFORE `readClaudeLogin` so a
-    // failure or recovery that landed while credentials were being read cannot
-    // be overwritten by a stale HTTP 200 or 401 for those earlier credentials.
-    const httpAuthGen = readAuthGen;
-    const httpRecoveryRev = readRecoveryRev;
-    const result = await measureUsagePhase(
-      logger,
-      { provider: "claude", phase: "oauth_http", reason: context.reason },
-      () => fetchJsonWithRetry(CLAUDE_USAGE_URL, {
-        Authorization: `Bearer ${creds.accessToken}`,
-        "anthropic-beta": "oauth-2025-04-20",
-      }),
-    );
-
-    if (!result.ok) {
-      if (result.status === 401) {
-        // The token was rejected before its expiry. ADE does not spend the
-        // refresh token (see `readClaudeLogin`); the CLI fallback below, or the
-        // next chat on this account, refreshes it. Never let an older HTTP 401
-        // overwrite a newer confirmed failure's bound token or a live recovery.
-        invalidateCachedClaudeCredentials(configHome);
-        const sameAuthGen = (runtimeAuthFailureGenerations.get(accountId) ?? 0) === httpAuthGen;
-        const sameRecoveryRev = (accountRecoveryRevisions.get(accountId) ?? 0) === httpRecoveryRev;
-        if (!sameRecoveryRev) {
-          return preserveAfterRecovery("oauth");
-        }
-        if (sameAuthGen) {
-          if (runtimeAuthFailedTokens.has(accountId)) {
-            if (runtimeAuthFailedTokens.get(accountId) === null) {
-              runtimeAuthFailedTokens.set(accountId, creds.accessToken);
-            }
-          } else {
-            noteAccountLogin(accountId, instance.id, "expired");
-          }
-          rejectedClaudeTokens.set(accountId, creds.accessToken);
-        }
-      }
-
-      // A throttled or forbidden endpoint is the one status the CLI cannot fix:
-      // `claude /usage` reads the same endpoint with the same account, so
-      // spawning it doubles the pressure on a token that just asked us to back
-      // off — which is exactly how a transient 429 becomes a sustained one.
-      // Codex already refuses its CLI fallback for 403/409/429; same rule here.
-      const httpErrorKind = errorKindForHttpStatus(result.status);
-      if (allowInteractiveSources && claudeCliFallbackFitsStatus(result.status)) {
-        const cliAuthGen = runtimeAuthFailureGenerations.get(accountId) ?? 0;
-        const cliRecoveryRev = accountRecoveryRevisions.get(accountId) ?? 0;
-        const fallback = await measureUsagePhase(
-          logger,
-          { provider: "claude", phase: "cli_fallback", reason: context.reason },
-          () => pollClaudeViaCli(logger, configHome),
-        );
-        if (fallback.windows.length > 0) {
-          markLiveLoginWorked(cliAuthGen);
-          return fallback;
-        }
-        if (fallback.errorKind === "auth") {
-          const outcome = await noteClaudeCliAuthFailure(
-            accountId,
-            instance.id,
-            configHome,
-            keychainFailed,
-            cliAuthGen,
-            cliRecoveryRev,
-            creds.accessToken,
-            logger,
-          );
-          if (
-            (accountRecoveryRevisions.get(accountId) ?? 0) !== cliRecoveryRev
-            || outcome === "superseded_by_recovery"
-            || outcome === "credential_changed"
-          ) {
-            return preserveAfterRecovery("cli");
-          }
-          if (outcome === "store_unreadable") return inconclusiveKeychainError("cli");
-        }
-      } else if (result.status === 401) {
-        // Re-reading the login returns the same rejected token, so it never
-        // reaches the `expired` branch; the CLI has to refresh it.
-        const refreshed = await refreshClaudeLoginInBackground(
-          logger,
-          context,
-          instance.id,
-          accountId,
-          configHome,
-          keychainFailed,
-          creds.accessToken,
-        );
-        if (refreshed) return refreshed;
-      }
-      if (result.status === 401 && keychainFailed) {
-        return inconclusiveKeychainError("oauth", result.retryAfterMs);
-      }
-      return {
-        windows: [],
-        source: "oauth",
-        extraUsage: null,
-        errors: [`claude: API returned ${result.status}`],
-        errorKind: httpErrorKind,
-        ...(result.retryAfterMs != null ? { retryAfterMs: result.retryAfterMs } : {}),
-      };
-    }
-
-    const parsed = parseClaudeWindows(result.data as ClaudeUsageResponse);
-    if (parsed.windows.length === 0) {
-      logger.warn("usage.poll.claude_unrecognized_shape", {
-        keys: isRecord(result.data) ? Object.keys(result.data).slice(0, 12) : [],
-      });
-      if (allowInteractiveSources) {
-        const cliAuthGen = runtimeAuthFailureGenerations.get(accountId) ?? 0;
-        const cliRecoveryRev = accountRecoveryRevisions.get(accountId) ?? 0;
-        const fallback = await measureUsagePhase(
-          logger,
-          { provider: "claude", phase: "cli_fallback", reason: context.reason },
-          () => pollClaudeViaCli(logger, configHome),
-        );
-        if (fallback.windows.length > 0) {
-          markLiveLoginWorked(cliAuthGen);
-          return fallback;
-        }
-        if (fallback.errorKind === "auth") {
-          const outcome = await noteClaudeCliAuthFailure(
-            accountId,
-            instance.id,
-            configHome,
-            keychainFailed,
-            cliAuthGen,
-            cliRecoveryRev,
-            creds.accessToken,
-            logger,
-          );
-          if (
-            (accountRecoveryRevisions.get(accountId) ?? 0) !== cliRecoveryRev
-            || outcome === "superseded_by_recovery"
-            || outcome === "credential_changed"
-          ) {
-            return preserveAfterRecovery("cli");
-          }
-          if (outcome === "store_unreadable") return inconclusiveKeychainError("cli");
-          return fallback;
-        }
-      }
-      return {
-        windows: [],
-        source: "oauth",
-        extraUsage: null,
-        errors: ["claude: usage response contained no recognized windows"],
-        errorKind: "invalid_response",
-      };
-    }
-    markLiveLoginWorked(httpAuthGen);
-    return { windows: parsed.windows, source: "oauth", extraUsage: parsed.extraUsage, errors: [] };
-  } catch (error) {
-    if (allowInteractiveSources) {
-      const cliAuthGen = runtimeAuthFailureGenerations.get(accountId) ?? 0;
-      const cliRecoveryRev = accountRecoveryRevisions.get(accountId) ?? 0;
-      const fallback = await measureUsagePhase(
-        logger,
-        { provider: "claude", phase: "cli_fallback", reason: context.reason },
-        () => pollClaudeViaCli(logger, configHome),
-      );
-      if (fallback.windows.length > 0) {
-        markLiveLoginWorked(cliAuthGen);
-        return fallback;
-      }
-      if (fallback.errorKind === "auth") {
-        const outcome = await noteClaudeCliAuthFailure(
-          accountId,
-          instance.id,
-          configHome,
-          keychainFailed,
-          cliAuthGen,
-          cliRecoveryRev,
-          creds.accessToken,
-          logger,
-        );
-        if (
-          (accountRecoveryRevisions.get(accountId) ?? 0) !== cliRecoveryRev
-          || outcome === "superseded_by_recovery"
-          || outcome === "credential_changed"
-        ) {
-          return preserveAfterRecovery("cli");
-        }
-        if (outcome === "store_unreadable") return inconclusiveKeychainError("cli");
-      }
-    }
-    return {
-      windows: [],
-      source: "oauth",
-      extraUsage: null,
-      errors: [`claude: ${getErrorMessage(error)}`],
-      errorKind: errorKindForThrown(error),
-    };
-  }
+  return result;
 }
 
 /** Claude quota for every local account, merged into one provider result. */
@@ -1955,112 +1515,10 @@ async function pollClaudeUsage(
   context: UsageProviderPollContext = { reason: "user" },
   instances: readonly QuotaInstance[] = listQuotaInstances("claude"),
 ): Promise<UsageProviderPollResult> {
-  return await pollQuotaInstances(logger, "claude", context, instances, "oauth", pollClaudeInstance);
+  return await pollQuotaInstances(logger, "claude", context, instances);
 }
 
 // ── Codex Usage Polling ──────────────────────────────────────────
-
-/**
- * Quota for ONE Codex account. `null` = this account's config home holds no
- * login, which only a non-default account can be: the default account keeps
- * reporting "no credentials found" exactly as it always has.
- */
-async function pollCodexInstance(
-  logger: Logger,
-  context: UsageProviderPollContext,
-  instance: QuotaInstance,
-): Promise<FreshUsageProviderPollResult | null> {
-  const configHome = scopedConfigHome("codex", instance);
-  const codexAccountId = usageAccountId({ provider: "codex", instanceId: instance.id });
-  const codexAuthGen = runtimeAuthFailureGenerations.get(codexAccountId) ?? 0;
-  // Windows read with this account's own login prove the login works. A miss
-  // proves nothing: a login kept in the keyring has no auth.json to read.
-  const loginWorked = (): void => {
-    if ((runtimeAuthFailureGenerations.get(codexAccountId) ?? 0) !== codexAuthGen) return;
-    runtimeAuthFailedTokens.delete(codexAccountId);
-    noteAccountLogin(codexAccountId, instance.id, "ok");
-  };
-  const creds = await measureUsagePhase(
-    logger,
-    { provider: "codex", phase: "credentials", reason: context.reason },
-    () => readCodexCredentials(configHome),
-  );
-  if (!creds) {
-    if (!instance.isDefault) return null;
-    return {
-      windows: [],
-      source: "http",
-      errors: ["codex: no credentials found"],
-      errorKind: "auth",
-    };
-  }
-
-  try {
-    const result = await measureUsagePhase(
-      logger,
-      { provider: "codex", phase: "quota_http", reason: context.reason },
-      () => fetchJsonWithRetry(CODEX_USAGE_URL, {
-        Authorization: `Bearer ${creds.accessToken}`,
-      }),
-    );
-
-    if (result.ok && isRecord(result.data)) {
-      const snapshot = parseCodexRateLimitSnapshot(result.data);
-      if (snapshot.windows.length > 0) {
-        loginWorked();
-        return { ...snapshot, source: "http", errors: [] };
-      }
-      const fallback = await measureUsagePhase(
-        logger,
-        { provider: "codex", phase: "cli_rpc_fallback", reason: context.reason },
-        () => pollCodexViaCliRpc(logger, configHome),
-      );
-      if (fallback.windows.length > 0) loginWorked();
-      return fallback.windows.length > 0
-        ? { ...fallback, source: "cli", errors: [] }
-        : {
-            ...fallback,
-            source: "cli",
-            errorKind: fallback.errorKind ?? "invalid_response",
-          };
-    }
-
-    if (!result.ok && (result.status === 401 || RETRYABLE_STATUS.has(result.status))) {
-      const fallback = await measureUsagePhase(
-        logger,
-        { provider: "codex", phase: "cli_rpc_fallback", reason: context.reason },
-        () => pollCodexViaCliRpc(logger, configHome),
-      );
-      if (fallback.windows.length > 0) {
-        loginWorked();
-        return { ...fallback, source: "cli", errors: [] };
-      }
-      return {
-        ...fallback,
-        source: "cli",
-        errors: [`codex: API returned ${result.status}`, ...fallback.errors],
-        // Preserve confirmed HTTP 401 auth rejection even when the CLI RPC fallback is unavailable/times out.
-        errorKind: result.status === 401 ? "auth" : (fallback.errorKind ?? errorKindForHttpStatus(result.status)),
-        ...(result.retryAfterMs != null ? { retryAfterMs: result.retryAfterMs } : {}),
-      };
-    }
-
-    return {
-      windows: [],
-      source: "http",
-      errors: [`codex: API returned ${result.status}`],
-      errorKind: errorKindForHttpStatus(result.status),
-      ...(result.retryAfterMs != null ? { retryAfterMs: result.retryAfterMs } : {}),
-    };
-  } catch (error) {
-    return {
-      windows: [],
-      source: "http",
-      errors: [`codex: ${getErrorMessage(error)}`],
-      errorKind: errorKindForThrown(error),
-    };
-  }
-}
 
 /** Codex quota for every local account, merged into one provider result. */
 async function pollCodexUsage(
@@ -2068,407 +1526,85 @@ async function pollCodexUsage(
   context: UsageProviderPollContext = { reason: "user" },
   instances: readonly QuotaInstance[] = listQuotaInstances("codex"),
 ): Promise<UsageProviderPollResult> {
-  return await pollQuotaInstances(logger, "codex", context, instances, "http", pollCodexInstance);
+  return await pollQuotaInstances(logger, "codex", context, instances);
 }
 
-/**
- * `configHome` points the spawned `codex app-server` at ONE account via a
- * per-call env object. `process.env` is never mutated: the poller runs inside
- * the same process as every chat and PTY launch, and a mutation there would
- * move their config home too.
- */
-/**
- * The app-server started and then exited non-zero.
- *
- * Distinguished from a spawn failure or a timeout because the quota poll
- * reports it with its own sentence — the CLI ran and refused, which is a
- * different fact for the user than "Codex could not be reached".
- */
-class CodexAppServerExitError extends Error {
-  constructor(readonly exitCode: number | null) {
-    super("codex CLI RPC exited with non-zero code");
-    this.name = "CodexAppServerExitError";
+/** Classify native refusals without forwarding raw errors or command lines. */
+function codexQuotaFailure(error: unknown): NativeUsageReading {
+  const detail = isRecord(error) ? error : {};
+  const data = isRecord(detail.data) ? detail.data : null;
+  const message = typeof detail.message === "string" ? detail.message : typeof error === "string" ? error : "";
+  const status = Number(detail.status ?? detail.statusCode ?? data?.status ?? data?.statusCode ?? data?.httpStatusCode ?? detail.code);
+  const failure = (errorKind: UsageProviderErrorKind, reason: string): NativeUsageReading => ({
+    source: "cli", windows: [], errors: [`codex: ${reason}`], errorKind,
+    ...(errorKind === "auth" ? { login: "signed_out" } : {}),
+  });
+  if (status === 429 || /\b429\b|too many requests|rate[ _-]limit(?:ed| exceeded| reached)/i.test(message)) {
+    const retryAfterMs = finiteNumberOrNull(detail.retryAfterMs ?? detail.retry_after_ms ?? data?.retryAfterMs ?? data?.retry_after_ms);
+    return {
+      ...failure("rate_limited", "Usage check rate limited"),
+      ...(retryAfterMs !== null && retryAfterMs > 0 ? { retryAfterMs } : {}),
+    };
   }
+  if (status === 401 || /\b401\b|unauthorized|authentication required|not logged in|refresh token (?:was revoked|has expired|has already been used)/i.test(message)) {
+    return failure("auth", "Sign in to Codex");
+  }
+  if (status === 403 || /\b403\b/.test(message)) return failure("forbidden", "Plan limits unavailable");
+  if (/timed? ?out|abort/i.test(message)) return failure("timeout", "Usage check timed out");
+  if (error instanceof CodexAppServerExitError) return failure("unavailable", "CLI RPC exited with non-zero code");
+  return failure("unavailable", "Codex usage unavailable");
 }
 
-type CodexAppServerRpcRequest = {
-  id: number;
-  method: string;
-  params?: unknown;
-};
-
-/**
- * Run one short-lived `codex app-server` and collect the JSON-RPC results.
- *
- * Every Codex app-server read outside a chat goes through here — the quota
- * fallback, the reset-credit probe, and spending a credit — so the spawn
- * shape is stated once: read-only sandbox, never-ask approvals (Codex 0.153 dropped `untrusted`), a per-call env
- * pointing `CODEX_HOME` at ONE account, and a hard timeout that kills the
- * process tree. `process.env` is never mutated; this poller shares a process
- * with every chat and PTY launch, and a mutation here would move their config
- * home too.
- *
- * Throws on a missing binary, a spawn failure, a non-zero exit, or the timeout.
- * Callers decide what an unavailable app-server means for them — a poll
- * degrades, a credit spend fails loudly.
- *
- * stdin stays open until every requested response id has arrived (or the
- * timeout kills the tree). The app-server aborts an in-flight request the
- * instant it sees stdin EOF, and a rate-limit read is a network round-trip —
- * closing stdin right after the write returned only the `initialize` reply and
- * silently dropped the read.
- */
-/** What runCodexAppServerJsonRpc needs from a child; ChildProcess and OffThreadChild both fit. */
-type CodexRpcChild = {
-  stdout: { on(event: "data", listener: (chunk: Buffer) => void): unknown } | null;
-  stderr: { on(event: "data", listener: (chunk: Buffer) => void): unknown } | null;
-  stdin: {
-    on(event: "error", listener: (error: Error) => void): unknown;
-    write(text: string): boolean;
-    end(): unknown;
-  } | null;
-  on(event: "error", listener: (error: Error) => void): unknown;
-  on(event: "close", listener: (code: number | null) => void): unknown;
-};
-
-async function runCodexAppServerJsonRpc(args: {
-  logger: Logger;
-  configHome?: string;
-  requests: readonly CodexAppServerRpcRequest[];
-  timeoutMs?: number;
-}): Promise<Map<number, Record<string, unknown>>> {
-  const { logger, configHome, requests } = args;
-  const timeoutMs = args.timeoutMs ?? CODEX_CLI_RPC_TIMEOUT_MS;
-  // ADE's pinned Codex when it is here. A usage read never downloads it.
-  const codexPath = requireInstalledPinnedProviderExecutable("codex", () => resolveCodexExecutable()).path;
-  const lines = [
-    JSON.stringify({
-      jsonrpc: "2.0",
-      id: 0,
-      method: "initialize",
-      params: {
-        protocolVersion: "2025-06-18",
-        capabilities: { elicitation: {} },
-        clientInfo: {
-          name: "ade-codex-rpc-client",
-          title: "Codex",
-          version: "0.47.0",
-        },
-      },
-    }),
-    JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized", params: {} }),
-    ...requests.map((request) => JSON.stringify({
-      jsonrpc: "2.0",
-      id: request.id,
-      method: request.method,
-      params: request.params ?? {},
-    })),
-  ];
-  const combined = `${lines.join("\n")}\n`;
-
-  const env = {
-    ...process.env,
-    ...(configHome ? { [PROVIDER_INSTANCE_ENV_KEY.codex]: configHome } : {}),
-  };
-  const invocation = resolveCliSpawnInvocation(
-    codexPath,
-    [...CODEX_APP_SERVER_STARTUP_ARGS, "-s", "read-only", "-a", "never", "app-server"],
-    env,
-  );
-
-  const result = await new Promise<{ stdout: string; stderr: string; exitCode: number | null }>(
-    (resolve, reject) => {
-      let settled = false;
-      let timer: ReturnType<typeof setTimeout> | null = null;
-      const finish = (callback: () => void) => {
-        if (settled) return;
-        settled = true;
-        if (timer) {
-          clearTimeout(timer);
-          timer = null;
-        }
-        callback();
-      };
-      // On Windows a process start runs on the calling thread, and this one
-      // (often during a project open) held the brain ~500 ms there, so both
-      // native codex.exe and .cmd shims start on the off-thread spawner.
-      const child: CodexRpcChild = offThreadSpawnEnabled()
-        ? spawnOffThread(invocation.command, invocation.args, {
-          envPatch: configHome ? { [PROVIDER_INSTANCE_ENV_KEY.codex]: configHome } : undefined,
-          windowsVerbatimArguments: invocation.windowsVerbatimArguments,
-          keepStdinOpen: true,
-        })
-        : spawn(invocation.command, invocation.args, {
-          stdio: ["pipe", "pipe", "pipe"],
-          env,
-          windowsVerbatimArguments: invocation.windowsVerbatimArguments,
-          windowsHide: true,
-        });
-
-      let stdout = "";
-      let stderr = "";
-      const maxStdout = 50_000;
-      const maxStderr = 10_000;
-
-      // Every requested response id must arrive before stdin closes. The
-      // app-server interleaves notifications (configWarning,
-      // remoteControl/status/changed, account/updated) between replies; they
-      // carry no numeric id and are ignored here. The result parse after close
-      // still filters to lines that carry a `result`.
-      const pendingResponseIds = new Set<number>(requests.map((request) => request.id));
-      let stdinClosed = false;
-      let stdoutCarry = "";
-      const closeStdinOnceRepliesArrive = () => {
-        if (stdinClosed || pendingResponseIds.size > 0) return;
-        stdinClosed = true;
-        try {
-          child.stdin?.end();
-        } catch (err) {
-          if (isBenignStdinCloseError(err)) return;
-          logger.warn("usage.poll.codex_cli_rpc_stdin_failed", {
-            error: getErrorMessage(err),
-          });
-        }
-      };
-      child.stdout?.on("data", (chunk: Buffer) => {
-        if (stdout.length >= maxStdout) return;
-        const s = chunk.toString("utf8");
-        stdout += s.slice(0, maxStdout - stdout.length);
-        stdoutCarry += s;
-        const lines = stdoutCarry.split("\n");
-        stdoutCarry = lines.pop() ?? "";
-        for (const line of lines) {
-          const trimmed = line.trim();
-          if (!trimmed.length) continue;
-          const parsed = safeJsonParse<Record<string, unknown>>(trimmed, {});
-          if (typeof parsed.id === "number") pendingResponseIds.delete(parsed.id);
-        }
-        closeStdinOnceRepliesArrive();
-      });
-      child.stderr?.on("data", (chunk: Buffer) => {
-        if (stderr.length >= maxStderr) return;
-        const s = chunk.toString("utf8");
-        stderr += s.slice(0, maxStderr - stderr.length);
-      });
-
-      timer = setTimeout(() => {
-        if (child instanceof OffThreadChild) terminateOffThreadChildTree(child, "SIGKILL");
-        else terminateProcessTree(child as ChildProcess, "SIGKILL", (detail) => {
-          logger.warn("usage.poll.codex_cli_rpc_taskkill_failed", {
-            ...detail,
-            error: detail.error ? getErrorMessage(detail.error) : null,
-          });
-        });
-        logger.warn("usage.poll.codex_cli_rpc_timeout", { timeoutMs });
-        finish(() => reject(new Error(`codex CLI RPC timed out after ${timeoutMs}ms`)));
-      }, timeoutMs);
-
-      child.on("error", (error) => {
-        logger.warn("usage.poll.codex_cli_rpc_spawn_failed", {
-          error: getErrorMessage(error),
-        });
-        finish(() => reject(error));
-      });
-      child.on("close", (code) => {
-        finish(() => resolve({ stdout, stderr, exitCode: code }));
-      });
-      child.stdin?.on("error", (error) => {
-        if (isBenignStdinCloseError(error)) return;
-        logger.warn("usage.poll.codex_cli_rpc_stdin_failed", {
-          error: getErrorMessage(error),
-        });
-        finish(() => reject(error));
-      });
-
-      try {
-        child.stdin?.write(combined);
-      } catch (err) {
-        if (isBenignStdinCloseError(err)) return;
-        logger.warn("usage.poll.codex_cli_rpc_stdin_failed", {
-          error: getErrorMessage(err),
-        });
-        finish(() => reject(err));
-        return;
-      }
-      // With no requests there is nothing to wait for; otherwise the stdout
-      // handler closes stdin once every reply is in.
-      closeStdinOnceRepliesArrive();
-    },
-  );
-
-  if (result.exitCode !== 0) {
-    logger.warn("usage.poll.codex_cli_rpc_non_zero_exit", {
-      exitCode: result.exitCode,
-      stderr: result.stderr,
-    });
-    throw new CodexAppServerExitError(result.exitCode);
-  }
-
-  const responses = new Map<number, Record<string, unknown>>();
-  for (const line of result.stdout.split("\n").filter((entry: string) => entry.trim())) {
-    const parsed = safeJsonParse<Record<string, unknown>>(line, {});
-    if (!parsed.result || typeof parsed.result !== "object") continue;
-    if (typeof parsed.id !== "number") continue;
-    responses.set(parsed.id, parsed.result as Record<string, unknown>);
-  }
-  return responses;
-}
-
-/**
- * `configHome` points the spawned `codex app-server` at ONE account via a
- * per-call env object.
- */
+/** Both requests use the same app-server, so even a keyring-only login is
+ * attributed by Codex itself. No model turns or forced token refreshes. */
 async function pollCodexViaCliRpc(
   logger: Logger,
   configHome?: string,
-): Promise<FreshUsageProviderPollResult> {
-  const windows: UsageWindow[] = [];
-  const errors: string[] = [];
-  let spendControlReached: boolean | undefined;
-
-  let responses: Map<number, Record<string, unknown>>;
+  signal?: AbortSignal,
+): Promise<NativeUsageReading> {
   try {
-    responses = await runCodexAppServerJsonRpc({
-      logger,
-      ...(configHome ? { configHome } : {}),
-      requests: [{ id: 1, method: "account/rateLimits/read" }],
+    const responses = await runCodexAppServerJsonRpc({
+      logger, configHome, signal,
+      requests: [
+        { id: 2, method: "account/read", params: { refreshToken: false } },
+        { id: 1, method: "account/rateLimits/read" },
+      ],
     });
-  } catch (err) {
-    if (err instanceof CodexAppServerExitError) {
-      errors.push("codex: CLI RPC exited with non-zero code");
-      return { windows, errors };
+    const profile = responses.get(2)?.result;
+    const account = isRecord(profile?.account) ? profile.account : null;
+    if (account?.type === "apiKey" || account?.type === "amazonBedrock"
+      || account?.type === "bedrockApiKey" || account?.type === "bedrockAccessKeys" || account?.type === "gcp"
+      || (profile?.account === null && profile.requiresOpenaiAuth === false)) {
+      return { source: "cli", login: "ok", noPlan: true, windows: [], errors: [] };
     }
-    errors.push(`codex: CLI RPC error: ${getErrorMessage(err)}`);
+    if (profile?.account === null) return codexQuotaFailure({ status: 401 });
+    const reply = responses.get(1);
+    const data = reply?.result;
+    if (!data || data.error) return codexQuotaFailure(reply?.error ?? data?.error ?? responses.get(2)?.error);
+    const snapshot = parseCodexRateLimitSnapshot(data);
+    const credits = parseCodexResetCredits(data);
+    const email = normalizeEmail(account?.email);
+    const byId = isRecord(data.rateLimitsByLimitId) ? data.rateLimitsByLimitId : null;
+    const limits = (isRecord(byId?.codex) ? byId.codex : null) ?? (isRecord(data.rateLimits) ? data.rateLimits : null);
+    const plan = formatCodexPlan(account?.planType ?? limits?.planType ?? limits?.plan_type);
     return {
-      windows,
-      source: "cli",
-      errors,
-      errorKind: errorKindForThrown(err) === "timeout" ? "timeout" : "unavailable",
+      ...snapshot, source: "cli", workspaceId: codexWorkspaceId(account, profile?.workspaceRouting),
+      ...(email ? { accountEmail: email } : {}),
+      ...(plan ? { accountPlan: plan } : {}),
+      ...(credits ? { resetCredits: credits } : {}),
+      ...(snapshot.windows.length
+        ? { login: "ok", errors: [] }
+        : { errorKind: "invalid_response", errors: ["codex: No recognized rate limits"] }),
     };
+  } catch (error) {
+    return codexQuotaFailure(error);
   }
-
-  const rateLimitsResult = responses.get(1);
-  if (rateLimitsResult) {
-    const snapshot = parseCodexRateLimitSnapshot(rateLimitsResult);
-    if (snapshot.windows.length > 0) windows.push(...snapshot.windows);
-    if (typeof snapshot.spendControlReached === "boolean") {
-      spendControlReached = snapshot.spendControlReached;
-    }
-    // The credits ride on the same response the quota poll already pays for, so
-    // a poll that falls back to the CLI refreshes them for free. The HTTP path
-    // cannot see them at all, which is what the standalone probe is for.
-    rememberCodexResetCredits(configHome, parseCodexResetCredits(rateLimitsResult));
-  }
-
-  if (windows.length === 0 && errors.length === 0) {
-    errors.push("codex: CLI RPC returned no recognized rate limits");
-  }
-  return {
-    windows,
-    ...(typeof spendControlReached === "boolean" ? { spendControlReached } : {}),
-    source: "cli",
-    errors,
-    ...(windows.length === 0 ? { errorKind: "invalid_response" as const } : {}),
-  };
 }
 
 // ── Codex reset credits ──────────────────────────────────────────────────
-//
-// A reset credit is a single-use token that clears an account's rate-limit
-// windows. Only the app-server reports them, so the HTTP quota poll — the fast
-// path this service prefers — can never see one. That is why there is a
-// separate, bounded probe rather than a field on the poll result.
 
-/** At most one probe per account per this interval; explicit refresh bypasses it. */
-const CODEX_RESET_CREDIT_PROBE_INTERVAL_MS = 15 * 60_000;
 const CODEX_RESET_CREDIT_CONSUME_TIMEOUT_MS = 20_000;
 
-type CodexResetCreditCacheEntry = {
-  /** Null until a read succeeds: a failed first read is not a count of zero. */
-  credits: CodexResetCredits | null;
-  readAt: number;
-};
-
-/** Keyed by config home; `""` is the machine default account. */
-const codexResetCreditCache = new Map<string, CodexResetCreditCacheEntry>();
-/** Probes in flight, so a burst of snapshot reads spawns one app-server. */
-const codexResetCreditProbesInFlight = new Map<string, Promise<void>>();
-
-function codexResetCreditCacheKey(configHome: string | undefined): string {
-  return configHome?.trim() ?? "";
-}
-
-function rememberCodexResetCredits(
-  configHome: string | undefined,
-  credits: CodexResetCredits | null,
-): void {
-  if (!credits) return;
-  codexResetCreditCache.set(codexResetCreditCacheKey(configHome), {
-    credits,
-    readAt: Date.now(),
-  });
-}
-
-function readCachedCodexResetCredits(
-  configHome: string | undefined,
-): CodexResetCredits | null {
-  return codexResetCreditCache.get(codexResetCreditCacheKey(configHome))?.credits ?? null;
-}
-
-/**
- * Read one account's banked credits, at most once per
- * {@link CODEX_RESET_CREDIT_PROBE_INTERVAL_MS} unless `force` is set.
- *
- * Never throws: a machine with no Codex binary, a signed-out account, or an
- * app-server that does not know the method all mean "no credits to offer",
- * which is what the absent field already means to every client.
- */
-async function probeCodexResetCredits(args: {
-  logger: Logger;
-  configHome?: string;
-  force?: boolean;
-}): Promise<void> {
-  const key = codexResetCreditCacheKey(args.configHome);
-  const cached = codexResetCreditCache.get(key);
-  if (!args.force && cached && Date.now() - cached.readAt < CODEX_RESET_CREDIT_PROBE_INTERVAL_MS) {
-    return;
-  }
-  const inFlight = codexResetCreditProbesInFlight.get(key);
-  if (inFlight) return inFlight;
-  const probe = (async () => {
-    try {
-      const responses = await runCodexAppServerJsonRpc({
-        logger: args.logger,
-        ...(args.configHome ? { configHome: args.configHome } : {}),
-        requests: [{ id: 1, method: "account/rateLimits/read" }],
-      });
-      const result = responses.get(1);
-      // A response with no credit container is a real answer: this account has
-      // none. Cached as zero so the probe does not re-run every snapshot.
-      codexResetCreditCache.set(key, {
-        credits: (result ? parseCodexResetCredits(result) : null) ?? { availableCount: 0 },
-        readAt: Date.now(),
-      });
-    } catch (error) {
-      args.logger.warn("usage.codex_reset_credit_probe_failed", {
-        error: getErrorMessage(error),
-      });
-      // Remembered as a failed attempt so a machine without Codex does not
-      // spawn a process on every snapshot. The previous reading is kept when
-      // there was one; only the clock moves.
-      codexResetCreditCache.set(key, {
-        credits: cached?.credits ?? null,
-        readAt: Date.now(),
-      });
-    } finally {
-      codexResetCreditProbesInFlight.delete(key);
-    }
-  })();
-  codexResetCreditProbesInFlight.set(key, probe);
-  return probe;
-}
-
-/** Spends in flight, keyed by config home — one per account at a time. */
 const codexResetCreditConsumeInFlight = new Map<string, Promise<UsageResetCreditResult>>();
 /**
  * The idempotency key held for an account until an outcome comes back.
@@ -2512,7 +1648,7 @@ async function consumeCodexResetCredit(args: {
   logger: Logger;
   configHome?: string;
 }): Promise<UsageResetCreditResult> {
-  const key = codexResetCreditCacheKey(args.configHome);
+  const key = args.configHome?.trim() ?? "";
   const inFlight = codexResetCreditConsumeInFlight.get(key);
   if (inFlight) return inFlight;
   const idempotencyKey = codexResetCreditIdempotencyKeys.get(key) ?? randomUUID();
@@ -2528,7 +1664,7 @@ async function consumeCodexResetCredit(args: {
         requests: [{ id: 1, method: "account/rateLimitResetCredit/consume", params: { idempotencyKey } }],
         timeoutMs: CODEX_RESET_CREDIT_CONSUME_TIMEOUT_MS,
       });
-      const outcome = codexResetCreditOutcomeStatus(responses.get(1)?.outcome);
+      const outcome = codexResetCreditOutcomeStatus(responses.get(1)?.result?.outcome);
       if (!outcome) {
         // The call came back but said nothing ADE understands. Reporting
         // success here would tell the user their windows cleared when nothing
@@ -2577,288 +1713,6 @@ const CODEX_RESET_CREDIT_OUTCOME_MESSAGE: Record<
   noCredit: "No reset credit is banked on this account.",
   alreadyRedeemed: "That reset credit was already redeemed.",
 };
-
-// ── Claude reset credits ─────────────────────────────────────────────────
-//
-// Claude Code's `cedar_ember` program grants banked resets the way Codex does:
-// the CLI reads the grants from its OAuth usage endpoint and claims one against
-// the account's organization. ADE reads the same endpoint with the token the
-// quota poll just used (its in-memory login cache), falling back to the CLI's
-// on-disk token off macOS. The probe itself never opens the Keychain: on macOS
-// it rides the poll's cached read, so an account whose poll could not read its
-// login keeps its last answer. The read is the fast HTTP path — no subprocess.
-
-/** At most one read per account per this interval; explicit refresh bypasses it. */
-const CLAUDE_RESET_CREDIT_PROBE_INTERVAL_MS = 15 * 60_000;
-
-type ClaudeResetCreditCacheEntry = {
-  /** Null until a read succeeds: a failed first read is not a count of zero. */
-  credits: ClaudeResetCredits | null;
-  readAt: number;
-};
-
-/** Keyed by config home; `""` is the machine default account. */
-const claudeResetCreditCache = new Map<string, ClaudeResetCreditCacheEntry>();
-/** Reads in flight, so a burst of snapshot reads sends one request. */
-const claudeResetCreditProbesInFlight = new Map<string, Promise<void>>();
-
-function claudeResetCreditCacheKey(configHome: string | undefined): string {
-  return configHome?.trim() ?? "";
-}
-
-function readCachedClaudeResetCredits(configHome: string | undefined): ClaudeResetCredits | null {
-  return claudeResetCreditCache.get(claudeResetCreditCacheKey(configHome))?.credits ?? null;
-}
-
-/**
- * The client-facing shape. `creditIdsByKind` and `nextCreditId` are redemption
- * handles, not facts a client needs, so they stay in the main process; the rest
- * (the count, the kinds and why one cannot be spent) is what the reset controls
- * read.
- */
-function claudeResetCreditsContract(
-  credits: ClaudeResetCredits | null,
-): UsageAccount["resetCredits"] | null {
-  if (!credits) return null;
-  const { nextCreditId: _handle, creditIdsByKind: _handles, ...contract } = credits;
-  return contract;
-}
-
-/**
- * Read one account's banked credits, at most once per
- * {@link CLAUDE_RESET_CREDIT_PROBE_INTERVAL_MS} unless `force` is set.
- *
- * Never throws. On a real read failure (including macOS with no cached login
- * to borrow) the previous reading is kept
- * — a transient outage must not blank a live control — and only a confirmed
- * response can replace it, with zero when the account has no redeemable grant.
- * The token comes from the credential path's cache when it has one (possibly
- * refreshed), falling back to the file.
- */
-async function probeClaudeResetCredits(args: {
-  logger: Logger;
-  configHome?: string;
-  force?: boolean;
-}): Promise<void> {
-  const key = claudeResetCreditCacheKey(args.configHome);
-  const cached = claudeResetCreditCache.get(key);
-  if (!args.force && cached && Date.now() - cached.readAt < CLAUDE_RESET_CREDIT_PROBE_INTERVAL_MS) {
-    return;
-  }
-  const inFlight = claudeResetCreditProbesInFlight.get(key);
-  if (inFlight) return inFlight;
-  const probe = (async () => {
-    try {
-      const accessToken = await readClaudeCredentialAccessToken(args.logger, args.configHome);
-      const read = await readClaudeResetCredits({
-        ...(args.configHome ? { configHome: args.configHome } : {}),
-        ...(accessToken ? { accessToken } : {}),
-      });
-      claudeResetCreditCache.set(key, {
-        credits: read.status === "ok"
-          ? read.credits ?? { availableCount: 0 }
-          : cached?.credits ?? null,
-        readAt: Date.now(),
-      });
-    } catch (error) {
-      args.logger.warn("usage.claude_reset_credit_probe_failed", {
-        error: getErrorMessage(error),
-      });
-      // Remembered as a failed attempt so a machine without Claude does not
-      // re-send on every snapshot. The previous reading is kept when there was
-      // one; only the clock moves.
-      claudeResetCreditCache.set(key, {
-        credits: cached?.credits ?? null,
-        readAt: Date.now(),
-      });
-    } finally {
-      claudeResetCreditProbesInFlight.delete(key);
-    }
-  })();
-  claudeResetCreditProbesInFlight.set(key, probe);
-  return probe;
-}
-
-/**
- * The cached access token for one Claude account, or null when it expired.
- *
- * The background probe passes no `allowKeychain`, so it never opens the macOS
- * Keychain; the quota poll that runs earlier in the same pass has usually
- * already warmed this cache. A spend is a user's click, the same standing a
- * user-initiated poll has, so it may read the Keychain when the cache is cold.
- */
-async function readClaudeCredentialAccessToken(
-  logger: Logger,
-  configHome: string | undefined,
-  options: { allowKeychain?: boolean } = {},
-): Promise<string | null> {
-  const login = await readClaudeLogin({
-    allowKeychain: options.allowKeychain === true,
-    ...(configHome ? { configHome } : {}),
-  });
-  return login.state === "ok" ? login.credentials.accessToken : null;
-}
-
-/** Spends in flight, keyed by config home — one per account at a time. */
-const claudeResetCreditConsumeInFlight = new Map<string, {
-  promise: Promise<UsageResetCreditResult>;
-  kind: UsageResetCreditKind | undefined;
-}>();
-/**
- * The request id held for an account and kind until an outcome comes back.
- *
- * Held rather than minted per attempt: a claim that timed out or that Claude
- * could not confirm may already have been applied, and a retry with a fresh id
- * would ask Claude to treat it as a second claim. Keyed by account + kind so a
- * retry for that kind repeats its exact grant and request id, while confirming
- * a different kind never sends another kind's held grant.
- */
-const claudeResetCreditRequestIds = new Map<string, {
-  requestId: string;
-  grantId: string;
-  kind?: UsageResetCreditKind;
-  /** True when an older client without `kind` started this unconfirmed claim. */
-  fromOmittedKind?: boolean;
-}>();
-
-function claudeResetRequestKey(
-  configHomeKey: string,
-  kind: UsageResetCreditKind | undefined,
-): string {
-  return `${configHomeKey}::${kind ?? ""}`;
-}
-
-/** Find an unconfirmed claim started without `kind` for this config home. */
-function findHeldOmittedClaudeResetClaim(configHomeKey: string): {
-  requestKey: string;
-  claim: { requestId: string; grantId: string; kind?: UsageResetCreditKind; fromOmittedKind?: boolean };
-} | null {
-  const prefix = `${configHomeKey}::`;
-  for (const [requestKey, claim] of claudeResetCreditRequestIds.entries()) {
-    if (requestKey.startsWith(prefix) && claim.fromOmittedKind) {
-      return { requestKey, claim };
-    }
-  }
-  return null;
-}
-
-/** Resolve the kind of `nextCreditId` from a cached Claude reset snapshot. */
-function cachedNextClaudeResetKind(cached: ClaudeResetCredits | null): UsageResetCreditKind | undefined {
-  const fromGroup = cached?.groups?.find((group) => group.next)?.kind;
-  if (fromGroup) return fromGroup;
-  if (!cached?.nextCreditId || !cached.creditIdsByKind) return undefined;
-  for (const [kind, id] of Object.entries(cached.creditIdsByKind)) {
-    if (id === cached.nextCreditId) return kind as UsageResetCreditKind;
-  }
-  return undefined;
-}
-
-/**
- * Spend one banked Claude reset credit for `configHome`.
- *
- * Single-flight per account, with the pending claim — its grant id and request
- * id together — held per kind across an unconfirmed claim, so a retry repeats
- * the exact request that may already have applied instead of spending a second
- * credit on whatever grant a later probe selected. When `expectedKind` is set,
- * only that kind's grant may be claimed — never another kind. The windows are
- * re-read afterwards by the caller because the outcome alone is not the
- * user-visible fact.
- */
-async function spendClaudeResetCredit(args: {
-  logger: Logger;
-  configHome?: string;
-  /**
-   * The kind the person confirmed. When set, only a grant of that exact kind
-   * is claimed; if that kind is no longer spendable, nothing is spent.
-   */
-  expectedKind?: UsageResetCreditKind;
-}): Promise<UsageResetCreditResult> {
-  const key = claudeResetCreditCacheKey(args.configHome);
-  const heldOmitted = args.expectedKind === undefined ? findHeldOmittedClaudeResetClaim(key) : null;
-  const cachedForInFlight = args.expectedKind === undefined && !heldOmitted
-    ? readCachedClaudeResetCredits(args.configHome)
-    : null;
-  const resolvedKind = args.expectedKind ?? heldOmitted?.claim.kind ?? cachedNextClaudeResetKind(cachedForInFlight);
-  const inFlight = claudeResetCreditConsumeInFlight.get(key);
-  if (inFlight) {
-    if (inFlight.kind === resolvedKind) return inFlight.promise;
-    return {
-      ok: false,
-      status: "failure",
-      message: "Another reset is already in progress for this account.",
-    };
-  }
-  // Started on the next tick: an attempt that answers before its first await
-  // must not run its `finally` before it is in the map, or the map would keep
-  // the finished attempt and hand its answer to every later spend.
-  const attempt = Promise.resolve().then(async (): Promise<UsageResetCreditResult> => {
-    try {
-      const requestKey = heldOmitted?.requestKey ?? claudeResetRequestKey(key, resolvedKind);
-      const held = heldOmitted?.claim ?? claudeResetCreditRequestIds.get(requestKey);
-      // A held claim is retried exactly, even when a newer probe selected a
-      // different grant; only a fresh claim reads the cache.
-      const cached = held ? null : (cachedForInFlight ?? readCachedClaudeResetCredits(args.configHome));
-      const grantId = held?.grantId ?? (args.expectedKind
-        ? cached?.creditIdsByKind?.[args.expectedKind]
-        : cached?.nextCreditId);
-      if (!grantId) {
-        // Nothing was sent, so no request id is minted or held.
-        if (args.expectedKind && cached && cached.availableCount > 0) {
-          args.logger.info("usage.claude_reset_credit_kind_unavailable", { expected: args.expectedKind });
-          return {
-            ok: false,
-            status: "failure",
-            message: `Nothing was used. ${resetKindName(args.expectedKind)} is not available right now. Check your resets, then try again.`,
-          };
-        }
-        return {
-          ok: false,
-          status: "noCredit",
-          message: "No reset credit is banked on this account.",
-        };
-      }
-      const requestId = held?.requestId ?? randomUUID();
-      const spentKind = held?.kind ?? resolvedKind;
-      const accessToken = await readClaudeCredentialAccessToken(args.logger, args.configHome, { allowKeychain: true });
-      // Hold the pending claim right before sending so a local credential read
-      // failure does not pin an unsent grant across later attempts. Stored
-      // under the resolved kind so an older client's omitted-kind claim and a
-      // newer client's explicit-kind retry share the same idempotency entry.
-      claudeResetCreditRequestIds.set(requestKey, {
-        requestId,
-        grantId,
-        ...(spentKind ? { kind: spentKind } : {}),
-        ...(held?.fromOmittedKind || args.expectedKind === undefined ? { fromOmittedKind: true } : {}),
-      });
-      const { result, retrySameClaim } = await consumeClaudeResetCredit({
-        ...(args.configHome ? { configHome: args.configHome } : {}),
-        ...(accessToken ? { accessToken } : {}),
-        grantId,
-        requestId,
-      });
-      if (!retrySameClaim) claudeResetCreditRequestIds.delete(requestKey);
-      if (result.status === "failure") {
-        args.logger.warn("usage.claude_reset_credit_consume_failed", {
-          error: result.message,
-        });
-      }
-      return result;
-    } catch (error) {
-      args.logger.warn("usage.claude_reset_credit_consume_failed", {
-        error: getErrorMessage(error),
-      });
-      return {
-        ok: false,
-        status: "failure",
-        message: `Could not reach Claude to spend the reset: ${getErrorMessage(error)}`,
-      };
-    } finally {
-      claudeResetCreditConsumeInFlight.delete(key);
-    }
-  });
-  claudeResetCreditConsumeInFlight.set(key, { promise: attempt, kind: resolvedKind });
-  return attempt;
-}
 
 // ── Local Cost Scanning ──────────────────────────────────────────
 
@@ -3988,8 +2842,32 @@ function defaultWindowDurationMs(windowType: UsageWindow["windowType"]): number 
 }
 
 function selectPacingWindow(windows: UsageWindow[]): UsageWindow | null {
+  const weeklies = windows.filter((w) => w.windowType === "weekly");
+  if (weeklies.length > 1) {
+    // Independent split pools (Antigravity Gemini vs Claude & GPT): any pool
+    // whose 5-hour or weekly window hit 100% is exhausted; prefer a usable
+    // pool's weekly window so one exhausted pool does not mask another.
+    const poolOf = (label?: string | null): string | null => {
+      const trimmed = label?.trim();
+      if (!trimmed) return null;
+      const sep = trimmed.indexOf(" · ");
+      return sep >= 0 ? (trimmed.slice(sep + 3).trim() || null) : null;
+    };
+    const exhaustedAccountPools = new Set<string>();
+    for (const w of windows) {
+      const pool = poolOf(w.label);
+      if (pool && w.percentUsed >= 100) exhaustedAccountPools.add(`${w.accountId ?? ""}\0${pool}`);
+    }
+    const usable = weeklies.filter((w) => {
+      if (w.percentUsed >= 100) return false;
+      const pool = poolOf(w.label);
+      return !pool || !exhaustedAccountPools.has(`${w.accountId ?? ""}\0${pool}`);
+    });
+    const candidates = usable.length > 0 ? usable : weeklies;
+    return candidates.reduce((tightest, w) => (w.percentUsed > tightest.percentUsed ? w : tightest));
+  }
   return (
-    windows.find((w) => w.windowType === "weekly") ??
+    weeklies[0] ??
     windows.find((w) => w.windowType === "monthly") ??
     windows.find((w) => w.windowType === "five_hour") ??
     windows.find((w) => w.resetsInMs > 0) ??
@@ -4128,37 +3006,12 @@ function filterUnexpiredCarriedWindows(prevWindows: UsageWindow[], polledAt: str
     });
 }
 
-/**
- * Reconcile a provider's freshly-polled windows against the last snapshot so a
- * transient failure never blanks good data. When the poll yields nothing, we
- * carry forward the previous windows and mark the provider `stale` (or
- * `unauthed`/`error` when there is no fallback). Returns the windows to render
- * plus the per-provider status and the timestamp of the last real success.
- */
-/**
- * Who a NON-default account is signed in as.
- *
- * Read straight from that account's config home, uncached: the shared TTL cache
- * in `providerAccountIdentity` is keyed by provider, which is exactly right for
- * the one identity a provider had before accounts and exactly wrong for a
- * second. The files are two small JSON reads and the poll interval is a minute
- * at its fastest, so re-reading them is cheaper than a second cache that can
- * hand one account another's email.
- *
- * Never throws: an unreadable home falls back to whatever the registry last
- * recorded, and then to nothing.
- */
-async function readInstanceAccountIdentity(
-  provider: QuotaInstanceProvider,
-  instance: QuotaInstance,
-): Promise<ProviderAccountIdentity> {
+/** Only Claude needs a per-home profile fallback. Codex supplies identity
+ * over account/read, with the instance registry as a fallback. */
+async function readScopedClaudeIdentity(instance: QuotaInstance): Promise<ProviderAccountIdentity> {
   try {
-    return provider === "claude"
-      ? await readClaudeAccount(os.homedir(), instance.configHome)
-      : await readCodexAccount(os.homedir(), instance.configHome);
+    return await readClaudeAccount(os.homedir(), instance.configHome);
   } catch {
-    // An unreadable home is not a sign-out, so the row keeps whatever the
-    // account registry last recorded rather than blanking.
     return instance.account ?? {};
   }
 }
@@ -4171,9 +3024,8 @@ async function readInstanceAccountIdentity(
  *
  *  - `providerStatus[provider].accountEmail` is the DEFAULT account's email. It
  *    is the one-line "who is this" on a provider, so it stays singular and it
- *    keeps coming from `resolveProviderAccounts`, which owns the carry rule (a
- *    transiently unreadable config keeps the last identity it read; a config
- *    that is simply gone means the user signed out and reports nothing).
+ *    comes from the native reading, with local identity as a fallback.
+ *    Codex never needs the profile file for a quota poll.
  *  - `accounts` is one entry per local login, because a machine with two Claude
  *    accounts has two quotas and a window has to say which one it describes.
  *
@@ -4203,7 +3055,7 @@ async function stampProviderAccounts(
   duplicateAccountIds: Set<string>;
 }> {
   // `resolveProviderAccounts` never rejects — it is total by construction.
-  const { identities } = await resolveProviderAccounts();
+  const { identities } = await resolveProviderAccounts(Date.now(), { includeCodex: false });
   const accounts: UsageAccount[] = [];
   const duplicateAccountIds = new Set<string>();
   const defaultAccountIdByProvider = new Map<UsageProvider, string>();
@@ -4233,7 +3085,7 @@ async function stampProviderAccounts(
     if (!isQuotaInstanceProvider(key)) {
       // One login per machine. The poller may already have learned the email
       // from the quota response; the shared identity reader only covers
-      // Claude and Codex.
+      // the local Claude profile.
       const identity = baseIdentity.email || baseIdentity.plan
         ? baseIdentity
         : {
@@ -4260,52 +3112,44 @@ async function stampProviderAccounts(
     for (const instance of listInstances(key)) {
       const id = usageAccountId({ provider: key, instanceId: instance.id });
       if (instance.isDefault) defaultAccountIdByProvider.set(key, id);
-      // Per ACCOUNT, never per default: the base row is the machine identity
-      // (its `.claude.json` sits beside the home directory, so reading it with
-      // a scoped home reports a signed-in machine as signed out), and every
-      // other row is read from its own home (stamping the base email on a
-      // promoted secondary shows one account under another's address).
-      // A Claude pass has no account file: its identity is the email Claude
-      // named at the check, never a typed one, so peers' readings of that
-      // account pool onto it (smart balance before its first turn).
-      const pass = key === "claude" ? claudePassOfInstance(instance.id) : null;
-      const diskIdentity = pass
-        ? claudePassUsageIdentity(pass)
-        : isBaseProviderInstance({ id: instance.id, provider: key })
-          ? baseIdentity
-          : await readInstanceAccountIdentity(key, instance);
+      // Promotion changes the default pointer, never the account's home.
+      // The base Claude profile sits beside the home directory.
+      if (key === "claude" && isClaudePassAccountId(instance.id)) continue;
+      const diskIdentity = key === "codex" ? instance.account ?? {}
+        : isBaseProviderInstance({ id: instance.id, provider: key }) ? baseIdentity
+        : await readScopedClaudeIdentity(instance);
       // When a local login broke (for example Claude CLI cleared its own
       // oauthAccount after an expired token), keep the registry's last known
       // email so peer quota pooling and the signed-out banner still know which
       // account broke instead of splitting it into a duplicate row.
-      const identity = !diskIdentity.email && instance.loginBroken && instance.account?.email
+      const localIdentity = !diskIdentity.email && instance.loginBroken && instance.account?.email
         ? { ...instance.account, ...diskIdentity }
         : diskIdentity;
+      const native = quotaReads.get(id)?.reading;
+      if (key === "codex" && (native?.noPlan || native?.login === "signed_out")) continue;
+      const identity = native?.accountEmail || native?.accountPlan
+        ? { email: native.accountEmail ?? localIdentity.email, plan: native.accountPlan ?? localIdentity.plan }
+        : localIdentity;
+      const workspace = native?.workspaceId ?? localIdentity.id;
       if (instance.isDefault) defaultIdentity = identity;
-      if (identity.email && instance.account?.email
+      if (key === "claude" && identity.email && instance.account?.email
         && identity.email.trim().toLowerCase() !== instance.account.email.trim().toLowerCase()) {
         registryStale = true;
       }
-      const known = Boolean(identity.email || identity.plan);
+      const known = Boolean(identity.email || identity.plan || (key === "codex" && workspace));
       const signedIn = instance.signedIn === true;
       if (!instance.isDefault && !known && !signedIn && !activeAccountIds.has(id)) continue;
-      // Claude and Codex both grant banked resets; every other provider leaves
-      // the field absent, which every client reads as "nothing to spend".
-      const resetCredits = key === "codex"
-        ? readCachedCodexResetCredits(scopedConfigHome(key, instance))
-        : key === "claude"
-          ? claudeResetCreditsContract(readCachedClaudeResetCredits(scopedConfigHome(key, instance)))
-          : null;
+      const resetCredits = codexMetadata.get(id)?.creditRead?.summary;
       accounts.push({
         id,
         provider: key,
         ...(identity.email ? { email: identity.email } : {}),
         ...(identity.plan ? { plan: identity.plan } : {}),
+        ...(key === "codex" && workspace ? { accountId: workspace } : {}),
         instanceId: instance.id,
         label: instance.label,
         ...(instance.accentColor ? { accentColor: instance.accentColor } : {}),
-        // A pass's reading is as old as its last turn, not as the poll that copied it.
-        machines: pass ? claudePassMachines(pass, machineLabel) : machines,
+        machines,
         ...(url ? { url } : {}),
         ...(resetCredits ? { resetCredits } : {}),
       });
@@ -4372,17 +3216,17 @@ function stampAccountReadTimes(accounts: UsageAccount[], windows: readonly Usage
  * browser is still on the first account's claude.ai session does exactly that.
  * They are one quota, so the snapshot shows the login once and balance never
  * counts it twice. The owner is the registry's (`sameLoginOwner`), read
- * against the emails this pass actually read.
+ * against the workspace ids and emails this pass actually read.
  */
 function sameLoginDuplicates(accounts: readonly UsageAccount[], defaultAccountId: string): string[] {
-  const holdersByEmail = new Map<string, UsageAccount[]>();
+  const holdersByLogin = new Map<string, UsageAccount[]>();
   for (const account of accounts) {
-    const email = account.email?.trim().toLowerCase();
-    if (!email || !account.instanceId) continue;
-    holdersByEmail.set(email, [...(holdersByEmail.get(email) ?? []), account]);
+    const login = providerLoginKey(account.provider, { email: account.email, id: account.accountId });
+    if (!login || !account.instanceId) continue;
+    holdersByLogin.set(login, [...(holdersByLogin.get(login) ?? []), account]);
   }
   const duplicates: string[] = [];
-  for (const holders of holdersByEmail.values()) {
+  for (const holders of holdersByLogin.values()) {
     const owner = sameLoginOwner(holders, defaultAccountId, (id) => accountLogins.get(id) === "signed_out");
     for (const holder of holders) if (holder !== owner) duplicates.push(holder.id);
   }
@@ -4554,10 +3398,12 @@ export type UsageTrackingProjectScopeInput = {
   key: string;
   projectRoot?: string | null;
   db?: AdeDb | null;
+  /** Host-owned location and identity. Never accepted from usage requests. */
+  dailyDatabase?: DailyUsageDatabase;
   logger?: Logger;
   captureAnalytics?: (input: ProductAnalyticsCapture) => void;
   /** Receives every snapshot the shared tracker publishes. */
-  onUpdate?: (snapshot: UsageSnapshot) => void;
+  onUpdate?: (snapshot: UsageSnapshot, serializeSnapshot?: () => string) => void;
   /** The providers this project has switched off in Settings, read at each poll. */
   disabledProviders?: () => ReadonlySet<string>;
 };
@@ -4622,7 +3468,7 @@ type UsageTrackingDependencies = UsageLedgerScannerOverrides & {
    * registry; injected by tests so they never read the developer's own logins.
    */
   listProviderInstances?: (provider: QuotaInstanceProvider) => QuotaInstance[];
-  /** Provider account/settings seam used by chat balancing and auto-start. */
+  /** Provider accounts and settings used by chat balancing. */
   providerInstanceStore?: Pick<
     ReturnType<typeof getMachineProviderInstanceStore>,
     "list" | "getProviderSettings"
@@ -5096,7 +3942,7 @@ export function createUsageTrackingService({
   const collectDatabaseStatsForRange = dependencies?.collectDatabaseStats
     ?? ((range: ResolvedAdeUsageRange, scopeDb?: AdeDb | null) =>
       collectAdeDatabaseUsageStats(scopeDb ?? null, range, logger));
-  const ledgerAbortController = new AbortController();
+  const serviceAbortController = new AbortController();
   let disposed = false;
 
   // ── Project scopes ─────────────────────────────────────────────
@@ -5106,9 +3952,10 @@ export function createUsageTrackingService({
     db: AdeDb | null;
     logger: Logger;
     captureAnalytics?: (input: ProductAnalyticsCapture) => void;
-    onUpdate?: (snapshot: UsageSnapshot) => void;
+    onUpdate?: UsageTrackingProjectScopeInput["onUpdate"];
     disabledProviders?: () => ReadonlySet<string>;
     rollupStore: AccountUsageRollupStore;
+    databaseReads: AbortController;
   };
 
   const makeScope = (input: UsageTrackingProjectScopeInput): AttachedScope => {
@@ -5116,6 +3963,7 @@ export function createUsageTrackingService({
     const scopeDb = input.db ?? null;
     return {
       key: input.key,
+      databaseReads: new AbortController(),
       projectRoot: input.projectRoot ?? null,
       db: scopeDb,
       logger: scopeLogger,
@@ -5192,10 +4040,10 @@ export function createUsageTrackingService({
       }
       return changed;
     },
-    readAll: () => {
+    readAll: (excludeMachineKey) => {
       const byMachine = new Map<string, AdeUsageRollup>();
       for (const scope of allScopes()) {
-        for (const rollup of scope.rollupStore.readAll()) {
+        for (const rollup of scope.rollupStore.readAll(excludeMachineKey)) {
           const existing = byMachine.get(rollup.machineKey);
           if (existing && Date.parse(existing.capturedAt) >= Date.parse(rollup.capturedAt)) continue;
           byMachine.set(rollup.machineKey, rollup);
@@ -5251,7 +4099,7 @@ export function createUsageTrackingService({
 
   /** That, plus logins only another machine holds. What every screen shows. */
   function quotaForDisplay(snapshot: UsageSnapshot): UsageSnapshot {
-    return peerQuota.views(snapshot).forDisplay;
+    return withoutClaudeResetCredits(peerQuota.views(snapshot).forDisplay);
   }
 
   /**
@@ -5601,7 +4449,9 @@ export function createUsageTrackingService({
       liveAccounts: lastSnapshot.accounts ?? [],
     }];
     const seen = new Set<string>([localKey]);
-    for (const rollup of accountRollupStore.readAll()) {
+    // Skip loading this computer's stored history from every project replica.
+    // The first activity read still needs its own stored metadata after a restart.
+    for (const rollup of accountRollupStore.readAll(localKey)) {
       if (rollup.machineKey === localKey) continue;
       seen.add(rollup.machineKey);
       const live = peerQuota.get(rollup.machineKey);
@@ -5650,24 +4500,21 @@ export function createUsageTrackingService({
   function emitUpdate(snapshot: UsageSnapshot): void {
     if (disposed) return;
     const view = quotaForDisplay(snapshot);
+    // Each project publishes the same view in its own event envelope. Share
+    // the encoding only within this dispatch, including during nested updates.
+    let json: string | undefined;
+    const serializeSnapshot = () => (json ??= JSON.stringify(view));
     // Constructor `onUpdate` lives on `defaultScope`. Attached project scopes
     // add their own. One loop, so a host cannot observe a snapshot the others
     // did not receive.
     for (const scope of allScopes()) {
       try {
-        scope.onUpdate?.(view);
+        scope.onUpdate?.(view, serializeSnapshot);
       } catch {
         // Never crash on callback error
       }
     }
   }
-
-  const autoStartScheduler = createWindowAutoStartScheduler({
-    logger,
-    listInstances: (provider) => providerInstanceStore.list(provider),
-    getProviderSettings: (provider) => providerInstanceStore.getProviderSettings(provider),
-    requestQuotaRefresh: () => forceRefresh({ allowInteractiveAuth: false }),
-  });
 
   /**
    * The one way a new snapshot becomes visible: stamp it, store it, emit it,
@@ -5719,8 +4566,10 @@ export function createUsageTrackingService({
     provider: string,
     accountId: string,
     windowType: "weekly" | "five_hour",
+    label?: string | null,
   ): string {
-    return `${provider}|${accountId}|${windowType}`;
+    const trimmed = label?.trim();
+    return trimmed ? `${provider}|${accountId}|${windowType}|${trimmed}` : `${provider}|${accountId}|${windowType}`;
   }
 
   /**
@@ -5734,7 +4583,7 @@ export function createUsageTrackingService({
     for (const window of snapshot.windows) {
       if (!window.accountId) continue;
       if (window.windowType !== "weekly" && window.windowType !== "five_hour") continue;
-      const key = burnKey(window.provider, window.accountId, window.windowType);
+      const key = burnKey(window.provider, window.accountId, window.windowType, window.label);
       const previous = burnReadings.get(key);
       if (!previous || !sameBurnWindow(previous, window) || window.percentUsed < previous.percentUsed) {
         burnReadings.set(key, {
@@ -6039,6 +4888,107 @@ export function createUsageTrackingService({
     };
   }
 
+  // A turn may arrive while another provider or the ledger is still polling.
+  // Apply it again just before publication so a delayed snapshot cannot undo it.
+  function withLiveTurn(snapshot: UsageSnapshot, id: string, since: number, diskEmail?: string | null): UsageSnapshot {
+    const provider = id.startsWith("codex:") ? "codex" : "claude";
+    const instance = readQuotaInstances(provider).find((candidate) => usageAccountId({ provider, instanceId: candidate.id }) === id);
+    if (!instance) return snapshot;
+    const metadata = codexMetadata.get(id);
+    const spend = instance.isDefault && metadata?.spendControlReached !== undefined
+      ? { spendControlReached: metadata.spendControlReached } : {};
+    const updates = liveQuotaWindows.get(id)?.filter((window) => receivedAt(window) >= since);
+    let accounts = snapshot.accounts ?? [];
+    if (!updates?.length) {
+      if (!metadata || !accounts.some((entry) => entry.id === id)) return snapshot;
+      return {
+        ...snapshot, ...spend,
+        accounts: accounts.map((entry) => entry.id === id && metadata.creditRead
+          ? { ...entry, resetCredits: metadata.creditRead.summary } : entry),
+      };
+    }
+    let account = accounts.find((candidate) => candidate.id === id);
+    if (!account) {
+      // A turn can beat the very first poll. Only the local registry can
+      // introduce an account, and never resurrect a removed or duplicate row.
+      const login = providerLoginKey(provider, instance.account);
+      if (login && accounts.some((other) => other.provider === provider
+        && providerLoginKey(provider, { id: other.accountId, email: other.email }) === login)) return snapshot;
+      account = {
+        id, instanceId: instance.id, provider, label: instance.label,
+        ...(provider === "codex" && instance.account?.id ? { accountId: instance.account.id } : {}),
+        email: instance.account?.email, plan: instance.account?.plan, login: "ok",
+        machines: [{ label: readLocalMachineIdentity()?.label ?? localMachineLabel() }],
+      };
+      accounts = [...accounts, account];
+    }
+    const own = snapshot.windows.filter((window) => window.accountId === id);
+    const merged = mergeQuotaWindows(own, updates).map((window) => ({ ...window, pacing: calculatePacingForWindow(window) }));
+    const windows = snapshot.windows.filter((window) => window.accountId !== id);
+    const at = snapshot.windows.findIndex((window) => window.accountId === id);
+    windows.splice(at === -1 ? windows.length : at, 0, ...merged);
+    const { notice: _notice, ...refreshed } = account;
+    if (metadata?.creditRead) refreshed.resetCredits = metadata.creditRead.summary;
+    accounts = accounts.map((entry) => entry === account ? refreshed : entry);
+    stampAccountReadTimes(accounts, merged);
+    // A turn reports utilization, but only get_usage supplies monetary amounts.
+    // Keep the provider-wide card tied to the default account.
+    const overage = updates.find((window) => window.windowType === "monthly");
+    let extraUsage = snapshot.extraUsage;
+    if (provider === "claude" && instance.isDefault && overage) {
+      const email = quotaReads.get(id)?.reading.accountEmail?.trim() || diskEmail;
+      extraUsage = sameClaudeDefault(snapshot, instance, email)
+        ? extraUsage.map(extra => extra.provider === "claude" ? { ...extra, utilization: overage.percentUsed } : extra)
+        : extraUsage.filter(extra => extra.provider !== "claude");
+    }
+    const previous = snapshot.providerStatus?.[provider];
+    const updatedAt = nowIso();
+    providerLastSuccess[provider] = updatedAt;
+    providerLastReading[provider] = updatedAt;
+    return {
+      ...snapshot, ...spend, windows, accounts, extraUsage, pacing: calculatePacing(windows), pacingByProvider: calculatePacingByProvider(windows),
+      providerStatus: {
+        ...snapshot.providerStatus,
+        [provider]: {
+          state: "ok", source: "cli", lastSuccessAt: updatedAt, updatedAt, lastReadingAt: updatedAt,
+          accountEmail: previous?.accountEmail, accountPlan: previous?.accountPlan, accountUrl: previous?.accountUrl,
+        },
+      },
+    };
+  }
+
+  const onLiveQuota = (id: string) => {
+    const provider = id.startsWith("codex:") ? "codex" : "claude";
+    if (disposed || providersOff().has(provider)) return;
+    const rateLimited = hasActiveAccountRateLimit(provider)
+      || (lastSnapshot.providerStatus?.[provider]?.errorKind === "rate_limited"
+        && (providerNextRetryAtMs[provider] ?? 0) > Date.now());
+    if (!rateLimited) {
+      providerFailureCount[provider] = 0;
+      providerNextRetryAtMs[provider] = 0;
+    }
+    const apply = (email?: string) => {
+      const updated = withLiveTurn(lastSnapshot, id, Date.now() - nextPollDelayMs(), email);
+      if (updated !== lastSnapshot) publishSnapshot(updated);
+    };
+    // A live turn can beat the first native read after restart. Only the
+    // default account's monetary card needs an identity check on disk.
+    const live = liveQuotaWindows.get(id);
+    if (provider === "claude" && !quotaReads.get(id)?.reading.accountEmail?.trim()
+      && live?.some(window => window.windowType === "monthly")
+      && lastSnapshot.extraUsage.some(extra => extra.provider === "claude")) {
+      const primary = readQuotaInstances("claude").find(instance => instance.isDefault);
+      if (primary && usageAccountId({ provider, instanceId: primary.id }) === id) {
+        void currentClaudeEmail(primary).then(email => {
+          if (!disposed && liveQuotaWindows.get(id) === live && !providersOff().has(provider)) apply(email);
+        });
+        return;
+      }
+    }
+    apply();
+  };
+  liveQuotaListeners.add(onLiveQuota);
+
   // Cached `balanceNext` was computed by a previous process. Refresh it before
   // this service can return its initial snapshot: measured burn and pending
   // assignments start empty, so the marker must be recomputed from today's data.
@@ -6052,7 +5002,6 @@ export function createUsageTrackingService({
     const published = stampRevision(withBalanceIssues(snapshot));
     lastSnapshot = published;
     emitUpdate(published);
-    autoStartScheduler.onSnapshot(published);
     dependencies?.turnUsageLedger?.observeQuotaSnapshot(published);
     return published;
   }
@@ -6304,7 +5253,7 @@ export function createUsageTrackingService({
       const roots = scopeProjectRoots();
       scanResult = await (dependencies?.scanUsageLedgers ?? ((root, signal, allRoots) => (
         scanUsageLedgersInWorker(root, { signal, additionalProjectRoots: allRoots, extraProviderHomes: machineProviderUsageHomes() })
-      )))(projectRoot ?? null, ledgerAbortController.signal, roots);
+      )))(projectRoot ?? null, serviceAbortController.signal, roots);
     } else {
       // Recorded, not merely logged: a provider whose scan failed produced no
       // rows, and a peer sharing this home must be able to tell that from a
@@ -6499,7 +5448,7 @@ export function createUsageTrackingService({
     const reason = options.reason ?? "automatic";
     const personAsked = options.personAsked === true;
     while (inFlightPoll) {
-      if (reason === "automatic" || (inFlightPollReason === "user" && (inFlightPersonAsked || !personAsked))) {
+      if (reason === "automatic" || ((inFlightPollReason === "user" || inFlightPollReason === reason) && (inFlightPersonAsked || !personAsked))) {
         return await inFlightPoll;
       }
       await inFlightPoll.catch(() => null);
@@ -6548,8 +5497,13 @@ export function createUsageTrackingService({
           }
           try {
             const result = await strategy.poll({
-              reason,
+              // A sign-in recheck already read quota. Reuse it when its
+              // unattended refresh immediately follows.
+              reason: isQuotaInstanceProvider(strategy.provider) && reason === "user" && options.personAsked === false ? "automatic" : reason,
+              ...(personAsked ? { explicitRefresh: true } : {}),
               previousSnapshot: lastSnapshot,
+              pollIntervalMs: nextPollDelayMs(),
+              ...(strategy.provider === "codex" ? { signal: serviceAbortController.signal } : {}),
               onScreen,
               ...(strategy.provider === "grok" && grokLocalOnly ? { localOnly: true } : {}),
             });
@@ -6561,7 +5515,7 @@ export function createUsageTrackingService({
               return {
                 provider: strategy.provider,
                 skipped: true as const,
-                backoffSkipped: false,
+                backoffSkipped: result.disposition === "preserve_previous" && !!result.accountRetryAtMs,
                 absent: result.disposition === "not_signed_in",
                 result,
               };
@@ -6620,7 +5574,6 @@ export function createUsageTrackingService({
         // Reconcile each provider against the last snapshot so a transient
         // failure (409/timeout) carries forward good data instead of wiping it.
         const polledAt = nowIso();
-        const prevWindows = lastSnapshot.windows;
         const providerStatus: UsageProviderStatusMap = {};
         const mergedRaw: UsageWindow[] = [];
         for (const entry of providerResults) {
@@ -6629,39 +5582,12 @@ export function createUsageTrackingService({
           // Signed out, or never signed in. Drop any previous windows so the
           // chip leaves with the credential instead of lingering as stale.
           if (entry.absent) continue;
+          const { absentAccounts }: UsageProviderPollResult = result;
+          const prevWindows = lastSnapshot.windows.filter((window) => window.provider === provider
+            && !absentAccounts?.some((account) => window.accountId
+              ? account.accountId === window.accountId : account.isDefault));
           if (skipped) {
-            /*
-             * A user asked for this refresh and the provider was skipped because
-             * its own `Retry-After` has not elapsed.
-             *
-             * The backoff is honoured rather than bypassed: the only reason we
-             * are here is that the provider told us to wait, and hammering a
-             * 429 lengthens the lockout for the surface the user is trying to
-             * unblock. But "skipped" must not look like "nothing happened" — the
-             * status used to be carried forward byte-identically, so the Retry
-             * button produced an identical snapshot and the UI could not move.
-             * Recording the attempt (and republishing the deadline) is what lets
-             * it say "tried, still blocked" and count down honestly.
-             */
-            if (backoffSkipped && previousStatus) {
-              const retryAtMs = providerNextRetryAtMs[provider] ?? 0;
-              providerStatus[provider] = {
-                ...previousStatus,
-                lastAttemptAt: polledAt,
-                ...(retryAtMs > Date.now()
-                  ? { nextRetryAt: new Date(retryAtMs).toISOString() }
-                  : {}),
-              };
-              mergedRaw.push(...filterUnexpiredCarriedWindows(
-                prevWindows.filter((window) => window.provider === provider),
-                polledAt,
-              ));
-              continue;
-            }
-            const carriedWindows = filterUnexpiredCarriedWindows(
-              prevWindows.filter((window) => window.provider === provider),
-              polledAt,
-            );
+            const carriedWindows = filterUnexpiredCarriedWindows(prevWindows, polledAt);
             mergedRaw.push(...carriedWindows);
             const hasLegacyNonInteractiveCredentialError = provider === "claude"
               && lastSnapshot.errors.includes("claude: no non-interactive credentials found");
@@ -6671,7 +5597,7 @@ export function createUsageTrackingService({
               && (previousStatus.state !== "ok" || carriedWindows.length > 0)
             ) {
               providerStatus[provider] = previousStatus;
-            } else if (previousStatus?.lastSuccessAt) {
+            } else if (previousStatus && (previousStatus.lastSuccessAt || backoffSkipped)) {
               providerStatus[provider] = {
                 state: "stale",
                 lastSuccessAt: previousStatus.lastSuccessAt,
@@ -6682,6 +5608,18 @@ export function createUsageTrackingService({
                   : {}),
               };
             }
+            // Stamp a skipped explicit retry after expiring carried windows, so a
+            // cooldown cannot keep an empty reading in the "ok" state.
+            if (backoffSkipped && previousStatus) {
+              const retryAtMs = "accountRetryAtMs" in result && result.accountRetryAtMs
+                ? result.accountRetryAtMs : providerNextRetryAtMs[provider] ?? 0;
+              providerStatus[provider] = {
+                ...previousStatus,
+                ...providerStatus[provider],
+                lastAttemptAt: polledAt,
+                ...(retryAtMs > Date.now() ? { nextRetryAt: new Date(retryAtMs).toISOString() } : {}),
+              };
+            }
             continue;
           }
           const nextRetryMs = providerNextRetryAtMs[provider] ?? 0;
@@ -6689,7 +5627,7 @@ export function createUsageTrackingService({
             provider,
             result.windows,
             result.errors,
-            prevWindows.filter((w) => w.provider === provider),
+            prevWindows,
             previousStatus ?? (providerLastSuccess[provider] || providerLastReading[provider]
               ? {
                 state: "stale",
@@ -6731,13 +5669,19 @@ export function createUsageTrackingService({
         const pacing = calculatePacing(allWindows);
         const pacingByProvider = calculatePacingByProvider(allWindows);
         const extraUsage: ExtraUsage[] = [];
+        const claudePoll: UsageProviderPollResult | undefined = claudePollEntry?.result;
+        let claudeEmail = claudeResult.accountEmail?.trim();
         if (claudeResult.extraUsage) extraUsage.push(claudeResult.extraUsage);
         else if (
-          !off.has("claude")
+          !claudePollEntry?.absent && !claudePoll?.absentAccounts?.some((account) => account.isDefault)
           && (claudePollEntry?.skipped || providerStatus.claude?.state === "stale" || providerStatus.claude?.state === "unauthed")
         ) {
           const previousClaudeExtra = lastSnapshot.extraUsage.find((extra) => extra.provider === "claude");
-          if (previousClaudeExtra) extraUsage.push(previousClaudeExtra);
+          if (previousClaudeExtra) {
+            const primary = readQuotaInstances("claude").find(instance => instance.isDefault);
+            claudeEmail ||= await currentClaudeEmail(primary);
+            if (sameClaudeDefault(lastSnapshot, primary, claudeEmail)) extraUsage.push(previousClaudeExtra);
+          }
         }
         const costsLastPolledAt = lastSnapshot.costsLastPolledAt;
         const dailyUsage7d: Partial<Record<UsageProvider, number[]>> = { ...cachedDaily7d };
@@ -6759,7 +5703,10 @@ export function createUsageTrackingService({
           ...(antigravityResult?.providerMessages ?? []),
         ];
         let spendControlReached = codexResult.spendControlReached;
-        if (typeof spendControlReached !== "boolean" && !off.has("codex") && (codexPollEntry?.skipped || codexResult.windows.length === 0)) {
+        const codexPoll: UsageProviderPollResult | undefined = codexPollEntry?.result;
+        if (typeof spendControlReached !== "boolean" && !off.has("codex") && !codexPollEntry?.absent
+          && !codexPoll?.absentAccounts?.some((account) => account.isDefault)
+          && (codexPollEntry?.skipped || codexResult.windows.length === 0)) {
           // Codex wasn't polled this round — retain the last known spend-control state.
           spendControlReached = lastSnapshot.spendControlReached;
         }
@@ -6774,31 +5721,6 @@ export function createUsageTrackingService({
         // arrived without one (a carried-forward window from a host that
         // predates accounts, or an injected poller in a test), and the honest
         // answer there is the provider's default account.
-        // Reset credits are read here rather than inside the provider poll: the
-        // Codex credits live only on the app-server the HTTP quota path never
-        // touches, and the Claude credits come from a separate usage-endpoint
-        // read with `cedar_ember` params. Both stay bounded — one short-lived
-        // app-server per Codex account, one HTTP read per Claude account, at
-        // most once per 15 minutes; an explicit user refresh bypasses that,
-        // because a Refresh that does not refresh is a lie. Neither throws: a
-        // machine without Codex or without a readable Claude login has none.
-        await Promise.all([
-          ...(off.has("codex") ? [] : readQuotaInstances("codex")).map((instance) => probeCodexResetCredits({
-            logger,
-            ...(scopedConfigHome("codex", instance) ? { configHome: scopedConfigHome("codex", instance)! } : {}),
-            force: reason === "user",
-          })),
-          ...(off.has("claude") ? [] : readQuotaInstances("claude"))
-            .filter((instance) => {
-              const id = usageAccountId({ provider: "claude", instanceId: instance.id });
-              return !rejectedClaudeTokens.has(id) && accountLogins.get(id) !== "signed_out";
-            })
-            .map((instance) => probeClaudeResetCredits({
-              logger,
-              ...(scopedConfigHome("claude", instance) ? { configHome: scopedConfigHome("claude", instance)! } : {}),
-              force: reason === "user",
-            })),
-        ]);
         const { accounts, defaultAccountIdByProvider, singleLoginAccountIdByProvider, duplicateAccountIds } = await stampProviderAccounts(
           providerStatus,
           readLocalMachineIdentity()?.label ?? localMachineLabel(),
@@ -6821,6 +5743,7 @@ export function createUsageTrackingService({
         attachAccountLogins(accounts, readQuotaInstances);
 
         const snapshot: UsageSnapshot = {
+          claudeDefaultAccountId: defaultAccountIdByProvider.get("claude"),
           windows: allWindows,
           ...(accounts.length ? { accounts } : {}),
           ...(typeof spendControlReached === "boolean" ? { spendControlReached } : {}),
@@ -6837,7 +5760,17 @@ export function createUsageTrackingService({
           errors,
         };
 
-        const published = publishSnapshot(snapshot);
+        const defaultId = snapshot.claudeDefaultAccountId;
+        if (!claudeEmail && defaultId && extraUsage.some(extra => extra.provider === "claude")
+          && liveQuotaWindows.get(defaultId)?.some(window => window.windowType === "monthly" && receivedAt(window) >= refreshStartedAt)) {
+          claudeEmail = await currentClaudeEmail(readQuotaInstances("claude").find(instance => instance.isDefault));
+        }
+        let latest = snapshot;
+        for (const id of liveQuotaWindows.keys()) {
+          if (!off.has(id.startsWith("codex:") ? "codex" : "claude")) latest = withLiveTurn(latest, id, refreshStartedAt, claudeEmail);
+        }
+        if (disposed) return lastSnapshot;
+        const published = publishSnapshot(latest);
         hasCompletedPoll = true;
         void writeCachedUsageSnapshot(published, logger);
 
@@ -6862,6 +5795,7 @@ export function createUsageTrackingService({
         // `lastPolledAt` than the one every other window holds, so handing it
         // to this one caller alone is how a second window fell behind and
         // stayed behind until its own poll landed.
+        if (disposed) return lastSnapshot;
         return publishSnapshot({ ...lastSnapshot, errors, lastPolledAt: nowIso() });
       } finally {
         if (inFlightPoll === currentPoll) {
@@ -6901,13 +5835,46 @@ export function createUsageTrackingService({
     if (pollingEnabled) return;
     pollingEnabled = true;
     unsubscribeLoginChanged?.();
-    unsubscribeLoginChanged = onProviderLoginChanged((provider) => {
+    unsubscribeLoginChanged = onProviderLoginChanged((provider, instanceIds) => {
+      if (provider === "claude" || provider === "codex") {
+        providerFailureCount[provider] = 0;
+        providerNextRetryAtMs[provider] = 0;
+        const changed = instanceIds
+          ? new Set(instanceIds.map((instanceId) => usageAccountId({ provider, instanceId }))) : null;
+        for (const map of [quotaBackoff, accountRateLimits]) {
+          for (const id of map.keys()) if (changed ? changed.has(id) : id.startsWith(`${provider}:`)) map.delete(id);
+        }
+        const instances = new Map(readQuotaInstances(provider).map(instance =>
+          [usageAccountId({ provider, instanceId: instance.id }), instance]));
+        // The store can already have removed an account before its last probe resolves.
+        const targets = changed ?? new Set([...instances.keys(), ...quotaReads.keys(), ...quotaInFlight.keys(), ...liveQuotaWindows.keys()]);
+        for (const id of targets) {
+          if (!id.startsWith(provider + ":")) continue;
+          const instance = instances.get(id);
+          const reading = quotaReads.get(id)?.reading;
+          const recent = recentAfterLoginReads.get(id);
+          const justRechecked = recent && recent.until > Date.now() && recent.reading === reading;
+          recentAfterLoginReads.delete(id);
+          if (provider === "codex" && justRechecked) continue;
+          if (provider === "claude") {
+            if (instance) resetClaudeCliProbeBackoff(scopedConfigHome(provider, instance));
+            quotaInFlight.delete(id);
+          }
+          quotaReads.delete(id);
+          liveQuotaWindows.delete(id);
+          advanceAuthRevision(id);
+        }
+      }
       if (provider === "antigravity") {
         antigravityQuota.invalidate();
       }
       if (!pollingEnabled || extraPollsDisabled()) return;
       peerQuota.refresh({ force: true });
-      void poll({ reason: "automatic" }).catch((error: unknown) => {
+      void (async () => {
+        if (inFlightPoll) await inFlightPoll.catch(() => null);
+        if (!pollingEnabled || disposed || extraPollsDisabled()) return;
+        await poll({ reason: "automatic" });
+      })().catch((error: unknown) => {
         logger?.warn?.("usage.login_change_poll_failed", {
           provider,
           message: error instanceof Error ? error.message : String(error),
@@ -7005,10 +5972,10 @@ export function createUsageTrackingService({
       // ran before `requestRead()`), follow it with one automatic poll if
       // Antigravity still wants its read.
       void task.finally(() => {
-        if (!antigravityPollsDisabled() && !antigravityQuota.isReading?.() && antigravityQuota.wantsRead()) {
+        if (!disposed && !antigravityPollsDisabled() && !antigravityQuota.isReading?.() && antigravityQuota.wantsRead()) {
           void poll({ reason: "automatic" }).catch(() => {});
         }
-      });
+      }).catch(() => {});
     } else {
       void task.catch(() => {});
     }
@@ -7057,8 +6024,7 @@ export function createUsageTrackingService({
    * The cross-machine quota surface that both the machine-level service and
    * each project scope expose, as one object so the two can never route it
    * differently. The reads return the account-wide display view
-   * (`quotaForDisplay`); internal callers — the auto-start scheduler, the poll
-   * loop — use the bare functions and this machine's own reading.
+   * (`quotaForDisplay`). The poll loop uses this machine's own reading.
    * `getOwnLiveQuota` is the one read that stays this machine's own: it is
    * what peers pool. `setAccountLiveQuotaFetcher` wires the peer pull.
    */
@@ -7164,6 +6130,15 @@ export function createUsageTrackingService({
     return { ok: true, kind };
   }
 
+  function claudeResetUnavailable(): UsageResetCreditResult {
+    const failure: UsageResetCreditResult = {
+      ok: false, status: "failure",
+      message: `Claude Code does not expose reset credits to ${BRAND.NAME}. Use Claude Code to manage resets. Nothing was spent.`,
+    };
+    captureResetCreditOutcome(failure, "claude");
+    return failure;
+  }
+
   async function consumeResetCredit(
     args: { accountId: string; kind?: UsageResetCreditKind },
   ): Promise<UsageResetCreditResult> {
@@ -7171,6 +6146,7 @@ export function createUsageTrackingService({
     // caller sent — a missing one must answer like every other bad account id
     // rather than throwing a TypeError out of the RPC.
     const accountId = typeof args?.accountId === "string" ? args.accountId.trim() : "";
+    if (resetCreditProviderForAccountId(accountId) === "claude") return claudeResetUnavailable();
     const parsedKind = parseRequestedResetKind(args?.kind, resetCreditProviderForAccountId(accountId) ?? undefined);
     if (!parsedKind.ok) return parsedKind.failure;
     const { kind } = parsedKind;
@@ -7234,8 +6210,9 @@ export function createUsageTrackingService({
     // The account id is `<provider>:<instanceId>` (see `usageAccountId`), so the
     // provider prefix names which reset path to use before any registry read.
     const provider = resetCreditProviderForAccountId(accountId);
+    if (provider === "claude") return claudeResetUnavailable();
     // Use the injected account registry too, so reset spending targets the same
-    // selected account that polling and credit probing use.
+    // selected account that polling uses.
     const instance = provider
       ? readQuotaInstances(provider)
         .find((entry) => usageAccountId({ provider, instanceId: entry.id }) === accountId)
@@ -7268,7 +6245,7 @@ export function createUsageTrackingService({
     const parsedKind = parseRequestedResetKind(args?.kind, provider);
     if (!parsedKind.ok) return parsedKind.failure;
     const { kind } = parsedKind;
-    if (provider === "codex" && kind && kind !== "full") {
+    if (kind && kind !== "full") {
       const failure: UsageResetCreditResult = {
         ok: false,
         status: "failure",
@@ -7278,41 +6255,14 @@ export function createUsageTrackingService({
       return failure;
     }
     const configHome = scopedConfigHome(provider, instance);
-    const claudeKey = provider === "claude" ? claudeResetCreditCacheKey(configHome) : "";
-    const claudeKindBeforeSpend = provider === "claude"
-      ? (kind
-        ?? findHeldOmittedClaudeResetClaim(claudeKey)?.claim.kind
-        ?? cachedNextClaudeResetKind(readCachedClaudeResetCredits(configHome)))
-      : undefined;
-    const result = provider === "codex"
-      ? await consumeCodexResetCredit({
-        logger,
-        ...(configHome ? { configHome } : {}),
-      })
-      : await spendClaudeResetCredit({
-        logger,
-        ...(configHome ? { configHome } : {}),
-        ...(kind ? { expectedKind: kind } : {}),
-      });
-    // Only a reset that clears the five-hour window (Codex, session, or full)
-    // ends it; Fable and weekly resets leave the five-hour window untouched.
-    const clearsFiveHour = provider === "codex"
-      || (claudeKindBeforeSpend !== "fable" && claudeKindBeforeSpend !== "weekly");
-    if (result.status === "reset" && clearsFiveHour) autoStartScheduler.onWindowReset(accountId);
-    // Re-read regardless of outcome: `nothingToReset` and `alreadyRedeemed`
-    // both mean the displayed numbers may be stale too.
-    if (provider === "codex") {
-      await probeCodexResetCredits({
-        logger,
-        ...(configHome ? { configHome } : {}),
-        force: true,
-      });
-    } else {
-      await probeClaudeResetCredits({
-        logger,
-        ...(configHome ? { configHome } : {}),
-        force: true,
-      });
+    const result = await consumeCodexResetCredit({ logger, configHome });
+    // Never reuse a pre-spend read for the post-spend refresh. An
+    // inconclusive spend keeps the previous inventory until a read succeeds.
+    if (result.status !== "failure") {
+      advanceAuthRevision(accountId);
+      quotaReads.delete(accountId);
+      liveQuotaWindows.delete(accountId);
+      await quotaInFlight.get(accountId);
     }
     try {
       await forceRefresh({ allowInteractiveAuth: false });
@@ -7496,13 +6446,14 @@ export function createUsageTrackingService({
   async function getAdeUsageStats(
     args: GetAdeUsageStatsArgs = {},
     forScope: AttachedScope = defaultScope,
+    readDatabase?: (range: ResolvedAdeUsageRange, key: string) => Promise<AdeDatabaseUsageStats | null>,
   ): Promise<AdeUsageStats> {
     const nowMs = Date.now();
     const scope = normalizeScope(args.scope);
     captureScopeAnalytics(scope, forScope);
     const range = resolveAdeUsageRange(args, nowMs);
     const exactRange = Boolean(args.since || args.until);
-    const cacheKey = githubStatsCacheKey(range, exactRange, forScope);
+    const cacheKey = statsRangeKey(range, exactRange, forScope);
     const githubCached = githubStatsCache.get(cacheKey)?.stats ?? null;
     const machineSnapshot = lastSnapshot;
     const scopeProjectCosts = cachedProjectCostsByRoot.get(scopeRootKey(forScope.projectRoot)) ?? [];
@@ -7526,10 +6477,17 @@ export function createUsageTrackingService({
     if (providerNeedsRefresh || githubNeedsRefresh) {
       refreshStatsInBackground(range, { provider: providerNeedsRefresh, github: githubNeedsRefresh }, exactRange, forScope);
     }
+    const databaseStats = readDatabase
+      ? await readDatabase(range, cacheKey)
+      : collectDatabaseStatsForRange(range, forScope.db);
+    if (readDatabase) {
+      serviceAbortController.signal.throwIfAborted();
+      forScope.databaseReads.signal.throwIfAborted();
+    }
     const stats = collectAdeUsageStats({
       snapshot,
       githubStats: githubCached,
-      databaseStats: collectDatabaseStatsForRange(range, forScope.db),
+      databaseStats,
       args,
       nowMs,
     });
@@ -7593,10 +6551,9 @@ export function createUsageTrackingService({
     const pending = options.triggerDemand ? noteRemoteQuotaDemand() : [];
     return {
       windows: lastSnapshot.windows.slice(0, MAX_LIVE_QUOTA_WINDOWS),
-      // A Claude pass gives peers no email, as before: its own numbers reach
-      // the person's computers through its status, named as the pass's.
+      // Keep emails from retired accounts out of peer snapshots.
       accounts: (lastSnapshot.accounts ?? []).slice(0, MAX_LIVE_QUOTA_ACCOUNTS)
-        .map((account) => (account.email && claudePassKeyOfAccountId(account.instanceId) ? withoutEmail(account) : account)),
+        .map((account) => (account.email && isClaudePassAccountId(account.instanceId?.trim()) ? withoutEmail(account) : account)),
       ...(pending.length ? { pending } : {}),
     };
   }
@@ -7633,7 +6590,11 @@ export function createUsageTrackingService({
     return true;
   }
 
-  const onAccountLoginChanged = () => {
+  const onAccountLoginChanged = (accountId: string) => {
+    if (accountId.startsWith("codex:") && accountLogins.get(accountId) === "ok" && !hasActiveAccountRateLimit("codex")) {
+      providerFailureCount.codex = 0;
+      providerNextRetryAtMs.codex = 0;
+    }
     publishBalanceIndicators();
   };
   accountLoginListeners.add(onAccountLoginChanged);
@@ -7725,7 +6686,7 @@ export function createUsageTrackingService({
     exactRange = false,
     forScope: AttachedScope = defaultScope,
   ): void {
-    const key = `${githubStatsCacheKey(range, exactRange, forScope)}:${requested.provider ? "provider" : ""}:${requested.github ? "github" : ""}`;
+    const key = `${statsRangeKey(range, exactRange, forScope)}:${requested.provider ? "provider" : ""}:${requested.github ? "github" : ""}`;
     if (statsRefreshInFlight.has(key)) return;
     const task = (async () => {
       const work: Promise<unknown>[] = [];
@@ -7741,7 +6702,7 @@ export function createUsageTrackingService({
     statsRefreshInFlight.set(key, task);
   }
 
-  function githubStatsCacheKey(
+  function statsRangeKey(
     range: ResolvedAdeUsageRange,
     exactRange = false,
     forScope: AttachedScope = defaultScope,
@@ -7768,7 +6729,7 @@ export function createUsageTrackingService({
     waitForComplete = false,
     forScope: AttachedScope = defaultScope,
   ): Promise<GitHubActivityStats> {
-    const cacheKey = githubStatsCacheKey(range, exactRange, forScope);
+    const cacheKey = statsRangeKey(range, exactRange, forScope);
     const cached = githubStatsCache.get(cacheKey);
     if (cached && Date.now() - cached.fetchedAtMs < GITHUB_STATS_CACHE_TTL_MS) {
       return cached.stats;
@@ -7812,7 +6773,31 @@ export function createUsageTrackingService({
 
   function attachProjectScope(input: UsageTrackingProjectScopeInput) {
     const scope = makeScope(input);
+    attachedScopes.get(scope.key)?.databaseReads.abort();
     attachedScopes.set(scope.key, scope);
+    const readSignal = AbortSignal.any([serviceAbortController.signal, scope.databaseReads.signal]);
+    const { dailyDatabase } = input;
+    const { db } = scope;
+    const readStats = db && dailyDatabase
+      ? (range: ResolvedAdeUsageRange, interactive: boolean) => collectAdeDatabaseUsageStatsAsync(db, range, {
+        ...dailyDatabase, signal: readSignal, logger: scope.logger, interactive,
+      })
+      : undefined;
+
+    // Share only the SQL snapshot. Provider costs, GitHub and account rollups
+    // still belong to each request. Daily reporting always gets a cold read.
+    const pending = new Map<string, Promise<AdeDatabaseUsageStats | null>>();
+    const readInteractive = readStats && !dependencies?.collectDatabaseStats
+      ? (range: ResolvedAdeUsageRange, key: string) => {
+        // Same-day preset refreshes share the first in-flight snapshot. The
+        // range key keeps explicit bounds distinct, even on the same day.
+        const existing = pending.get(key);
+        if (existing) return existing;
+        const read = readStats(range, true).finally(() => pending.delete(key));
+        pending.set(key, read);
+        return read;
+      }
+      : undefined;
     let detached = false;
 
     const scopeStop = (): void => {
@@ -7831,7 +6816,17 @@ export function createUsageTrackingService({
       noteQuotaDemand,
       consumeResetCredit,
       consumeOwnResetCredit,
-      getAdeUsageStats: (args: GetAdeUsageStatsArgs = {}) => getAdeUsageStats(args, scope),
+      getAdeUsageStats: (args: GetAdeUsageStatsArgs = {}) => getAdeUsageStats(args, scope, readInteractive),
+      getDailyProjectUsageStats: async (until: string) => {
+        readSignal.throwIfAborted();
+        const stats = await getAdeUsageStats(
+          { preset: "today", until, scope: "project" },
+          scope,
+          readStats ? (range) => readStats(range, false) : undefined,
+        );
+        readSignal.throwIfAborted();
+        return stats;
+      },
       getTurnUsageSummary: (args: GetTurnUsageSummaryArgs = {}) => getTurnUsageSummary(args, scope),
       getCostBreakdown: (args: GetAdeUsageCostBreakdownArgs) => getCostBreakdown(args, scope),
       getModelDetail: (args: GetAdeUsageModelDetailArgs) => getModelDetail(args, scope),
@@ -7849,7 +6844,6 @@ export function createUsageTrackingService({
       releaseBalancedInstance,
       peekBalancedInstance,
       getAccountBalanceLoad,
-      getAutoStartState: autoStartScheduler.getAutoStartState,
       setAccountRollupFetcher,
       applyAccountRollups,
       /**
@@ -7859,6 +6853,7 @@ export function createUsageTrackingService({
       dispose: (): void => {
         if (detached) return;
         detached = true;
+        scope.databaseReads.abort();
         scopeStop();
         if (attachedScopes.get(scope.key) === scope) attachedScopes.delete(scope.key);
         const rootKey = scopeRootKey(scope.projectRoot);
@@ -7877,7 +6872,7 @@ export function createUsageTrackingService({
     noteQuotaDemand,
     consumeResetCredit,
     consumeOwnResetCredit,
-    getAdeUsageStats,
+    getAdeUsageStats: (args: GetAdeUsageStatsArgs = {}) => getAdeUsageStats(args),
     getTurnUsageSummary: (args: GetTurnUsageSummaryArgs = {}) => getTurnUsageSummary(args),
     getCostBreakdown: (args: GetAdeUsageCostBreakdownArgs) => getCostBreakdown(args),
     getModelDetail: (args: GetAdeUsageModelDetailArgs) => getModelDetail(args),
@@ -7895,7 +6890,6 @@ export function createUsageTrackingService({
     releaseBalancedInstance,
     peekBalancedInstance,
     getAccountBalanceLoad,
-    getAutoStartState: autoStartScheduler.getAutoStartState,
     setAccountRollupFetcher,
     applyAccountRollups,
     attachProjectScope,
@@ -7904,9 +6898,9 @@ export function createUsageTrackingService({
     dispose: () => {
       disposed = true;
       accountLoginListeners.delete(onAccountLoginChanged);
+      liveQuotaListeners.delete(onLiveQuota);
       stopAccountPrices();
-      ledgerAbortController.abort();
-      autoStartScheduler.dispose();
+      serviceAbortController.abort();
       peerQuota.dispose();
       stop();
     },
@@ -7928,11 +6922,6 @@ export const _testing = {
   MIN_POLL_INTERVAL_MS,
   USAGE_SNAPSHOT_CACHE_VERSION,
   MAX_POLL_INTERVAL_MS,
-  readCodexCredentials,
-  isCodexTokenStale,
-  isTokenExpiredOrExpiring: isClaudeTokenExpiredOrExpiring,
-  isClaudeTokenExpiredOrExpiring,
-  parseClaudeWindows,
   parseClaudeCliUsage,
   parseCodexRateLimitSnapshot,
   parseCodexRateLimitWindows,
@@ -7942,13 +6931,7 @@ export const _testing = {
   resetAccountRateLimitsForTest,
   accountRateLimitNextAttemptAtMs,
   noteAccountPollOutcome,
-  claudeCliFallbackFitsStatus,
   consumeCodexResetCredit,
-  probeCodexResetCredits,
-  readCachedCodexResetCredits,
-  spendClaudeResetCredit,
-  probeClaudeResetCredits,
-  readCachedClaudeResetCredits,
   listQuotaInstances,
   mergeInstancePollResults,
   defaultTranscriptRoots,
@@ -7977,8 +6960,6 @@ export const _testing = {
   calculatePacingByProvider,
   calculatePacingForWindow,
   buildProviderWindows,
-  fetchJson,
-  fetchJsonWithRetry,
   findRecentFiles,
   findJsonlFiles,
   resolveTokenPrice,
@@ -7987,7 +6968,6 @@ export const _testing = {
   setDynamicTokenPricingForTest,
   pollCodexViaCliRpc,
   pollClaudeViaCli,
-  noteClaudeCliAuthFailure,
 };
 
 export {

@@ -86,7 +86,7 @@ struct WorkListMemory {
   }
 }
 
-/// Another computer's chat left open in Work. The focused computer's open chat
+/// Another computer's chat left open in Work. The workspace owner's open chat
 /// is saved with the project (`SyncService.persistOpenWorkSessionRoute`).
 struct WorkSavedRemoteChat: Codable, Equatable {
   let sessionId: String
@@ -295,29 +295,14 @@ struct WorkListChoices: Equatable {
   let archived: String
 }
 
-/// One cell of a group: a chat's row, or the shells filed under it. One view
-/// each, so the List can count a group's cells without building them.
-enum WorkListCell: Identifiable {
-  case row(TerminalSessionSummary)
-  case shells(WorkShellDrawer, under: String)
-
-  var id: String {
-    switch self {
-    case .row(let session): return session.id
-    case .shells(_, let parentId): return "shells:\(parentId)"
-    }
-  }
-}
-
 /// The same for a Workstream Group, whose cells also know their neighbours.
 struct WorkStreamListCell: Identifiable {
   let item: WorkStreamGroupItem
-  let shells: WorkShellDrawer?
   let isFirst: Bool
   let isLast: Bool
   let nextIsRow: Bool
 
-  var id: String { shells == nil ? item.id : "shells:\(item.id)" }
+  var id: String { item.id }
 }
 
 /// What a chat's computer offers for it, as the row menu shows it.
@@ -332,6 +317,7 @@ struct WorkRowCapabilities {
   let tag: Bool
   let autoHandoff: Bool
   let workGroups: Bool
+  let fallbackChain: Bool
   let crossMachineHandoff: Bool
   let crossMachineCancel: Bool
   let crossMachineRetry: Bool
@@ -352,6 +338,7 @@ struct WorkRowCapabilities {
     tag = live && sync.canInvokeChatRemoteAction("chat.updateSession", sessionId: sessionId)
     autoHandoff = live && sync.autoHandoffRulesAvailable(sessionId: sessionId)
     workGroups = !live || sync.supportsChatRemoteAction("session.setWorkGroup", sessionId: sessionId)
+    fallbackChain = live && sync.canInvokeChatRemoteAction("chat.setFallbackChain", sessionId: sessionId)
     crossMachineHandoff = sync.crossMachineHandoffAvailable(sessionId: sessionId)
     crossMachineCancel = sync.crossMachineHandoffActionAvailable("chat.cancelCrossMachineHandoff", sessionId: sessionId)
     crossMachineRetry = sync.crossMachineHandoffActionAvailable("chat.retryCrossMachineHandoff", sessionId: sessionId)

@@ -1,8 +1,12 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import fs from "node:fs";
+import path from "node:path";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { handleAccountVaultRoute, handleDirectoryLinearLeasePublish, MAX_ITEMS_PER_READ } from "../src/accountVault";
 import { assertDirectoryProvenance } from "../src/attention";
 import { WHERE_AS_BEFORE_KEY } from "../../account-directory/src/whereScope";
+import { parseStoredApiConnection } from "../../desktop/src/shared/apiConnections";
 import type { AttentionRelayEnv } from "../src/attentionShared";
+import { d1Over, migratedDb, migrationFiles } from "../../worker-common/test/sqliteD1";
 import { sqliteD1 } from "./sqliteD1";
 
 /**
@@ -58,6 +62,289 @@ describe("account vault", () => {
     key: "anthropic",
     value: "sk-live-abc123",
     ...over,
+  });
+
+  it("keeps connection preferences account-wide and only syncs validated selection metadata", async () => {
+    const ref = { scope: "all", kind: "integration", key: "connection-preferences-v1" };
+    const target = { machineKey: "laptop", harness: "codex", disabled: ["key:openai:default"], preferred: [] };
+    const preferences = { version: 1, targets: [target] };
+    const value = JSON.stringify(preferences);
+    for (const invalid of [
+      { scope: "repo:example/project" }, { where: { mode: "only", machines: ["laptop"] } }, { where: null }, { ifRevision: undefined },
+      { value: "bad json" }, { value: JSON.stringify({ version: 2, targets: [] }) },
+      { value: JSON.stringify({ version: 1, targets: [target, target] }) },
+    ]) {
+      expect((await put([{ ...ref, value, ifRevision: "absent", ...invalid }])).status).toBe(400);
+    }
+    expect((await put([{ ...ref, ifRevision: "absent", value: JSON.stringify({ ...preferences, key: "discard-me" }) }])).body.written).toBe(1);
+    for (const change of [{ machine: "laptop", on: false }, { where: { mode: "only", machines: [] } }]) {
+      expect((await call("PUT", "/attention/account/vault/where", { items: [ref], ...change })).status).toBe(400);
+    }
+    const read = await call("GET", "/attention/account/vault?scope=all", undefined, USER, {
+      "x-ade-machine-key": "laptop", "x-ade-machine-kept-separate": "1", "x-ade-vault-where": "1",
+    });
+    expect(read.body.items).toMatchObject([ref]);
+    const [item] = read.body.items as { value: string }[];
+    expect(JSON.parse(item!.value)).toEqual(preferences);
+  });
+
+  it("seals scoped drafts in a versioned envelope, retaining editor, scope and revision contracts", async () => {
+    const base = "/attention/account/vault";
+    const where = { mode: "only", machines: ["mac"] };
+    const record = {
+      id: crypto.randomUUID(), name: "Work", baseUrl: "https://api.openai.com/v1", format: "responses",
+      harnesses: ["codex"], headers: [], key: "synthetic-scoped-key", models: ["test-model"], where,
+    };
+    const ref = { scope: "all", kind: "integration", key: "api-connection/" + record.id };
+    const save = (value: unknown, ifRevision: unknown = "absent") => put([{ ...ref, where, ifRevision, value: JSON.stringify(value) }]);
+    const read = async (machine: string) => (await call("GET", base + "/item?" + new URLSearchParams(ref), undefined, USER, {
+      "x-ade-machine-key": machine, "x-ade-vault-where": "1",
+    })).body.item as { value: string | null; updatedAt: string };
+    const admin = async (query = "") => {
+      const url = new URL("https://relay.test" + base + "/api-connections" + query);
+      const response = await handleAccountVaultRoute(new Request(url), env, url, USER, ["vault", "api-connections"], true);
+      expect(response?.status).toBe(200);
+      return response!.json();
+    };
+    const sealedRow = () => raw.prepare("select ciphertext, updated_at, where_scope from account_vault_items where item_key = ?")
+      .get(ref.key) as { ciphertext: string; updated_at: string; where_scope: string };
+
+    // A flat write from an earlier directory must be wrapped before encryption,
+    // independently of the compatibility projection used by the sync endpoint.
+    expect((await save(record)).body.written).toBe(1);
+    const sealed = sealedRow();
+    const key = await crypto.subtle.importKey("raw", Uint8Array.from(atob(TEST_KEY), c => c.charCodeAt(0)),
+      "AES-GCM", false, ["encrypt", "decrypt"]);
+    const bytes = new TextEncoder();
+    const additionalData = bytes.encode(["ade.account.vault.v2", USER, ref.scope, ref.kind, ref.key].join("\n"));
+    const [, nonce, ciphertext] = sealed.ciphertext.split(".");
+    const opened = await crypto.subtle.decrypt({
+      name: "AES-GCM", iv: Uint8Array.from(atob(nonce!), c => c.charCodeAt(0)), additionalData,
+    }, key, Uint8Array.from(atob(ciphertext!), c => c.charCodeAt(0)));
+    const value = new TextDecoder().decode(opened);
+    expect(JSON.parse(value)).toEqual({ version: 2, connection: record });
+    expect(parseStoredApiConnection(value)).toEqual(record);
+    expect(await read("mac")).toMatchObject({ value, where, updatedAt: sealed.updated_at });
+    expect(await read("pc")).toMatchObject({ value: null, withheld: true });
+    const list = await admin();
+    expect(list).toMatchObject({ connections: [{ id: record.id, harnesses: record.harnesses, where, revision: sealed.updated_at }] });
+    expect(JSON.stringify(list)).not.toContain(record.key);
+    expect(await admin("?id=" + record.id)).toEqual({ record, revision: sealed.updated_at });
+    expect(await admin("?cloud=1")).toEqual({ connections: [] });
+    expect(sealedRow()).toEqual(sealed);
+
+    // Simulate an already-saved flat scoped row. Fresh sync protects older
+    // parsers without rewriting that row or revoking its pinned revision.
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const flat = await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData }, key, bytes.encode(JSON.stringify(record)));
+    const original = "v2." + btoa(String.fromCharCode(...iv)) + "." + btoa(String.fromCharCode(...new Uint8Array(flat)));
+    raw.prepare("update account_vault_items set ciphertext = ? where item_key = ?").run(original, ref.key);
+    expect(await read("mac")).toMatchObject({ value, updatedAt: sealed.updated_at });
+    expect(await admin("?id=" + record.id)).toEqual({ record, revision: sealed.updated_at });
+    expect(sealedRow()).toEqual({ ...sealed, ciphertext: original });
+
+    const renamed = { ...record, name: "Renamed" };
+    expect((await save({ version: 2, connection: renamed }, sealed.updated_at)).body.written).toBe(1);
+    const updated = await read("mac");
+    expect(updated.updatedAt).not.toBe(sealed.updated_at);
+    expect(parseStoredApiConnection(updated.value!)).toEqual(renamed);
+    expect(await admin("?id=" + record.id)).toEqual({ record: renamed, revision: updated.updatedAt });
+    expect((await save(record, sealed.updated_at)).body).toMatchObject({ written: 0, results: [{ status: "stale" }] });
+    expect(await read("mac")).toEqual(updated);
+  });
+
+  it("rejects unknown, incomplete and mixed connection envelopes and preserves unscoped payload bytes", async () => {
+    const where = { mode: "everywhere", machines: [] };
+    const legacy = {
+      id: crypto.randomUUID(), name: "Legacy", baseUrl: "https://api.example.com/v1", format: "chat",
+      headers: [], key: "synthetic-open-code-key", models: ["model"], where,
+    };
+    const ref = { scope: "all", kind: "integration", key: "api-connection/" + legacy.id, ifRevision: "absent", where };
+    const connection = { ...legacy, harnesses: [] };
+    for (const invalid of [
+      { version: 3, connection }, { version: "2", connection }, { version: 2, connection: null }, { connection },
+      { version: 2, connection: legacy }, { version: 2, connection: { ...connection, version: 3 } },
+      { version: 2, connection: { ...connection, harnesses: ["pi"] } },
+      { ...legacy, version: 2, connection }, { ...legacy, version: 99 }, { ...legacy, connection },
+    ]) {
+      const value = JSON.stringify(invalid);
+      expect(parseStoredApiConnection(value)).toBeNull();
+      expect((await put([{ ...ref, value }])).status).toBe(400);
+    }
+    const value = JSON.stringify(legacy, null, 2);
+    expect((await put([{ ...ref, value }])).body.written).toBe(1);
+    expect((await call("GET", "/attention/account/vault?scope=all")).body.items).toMatchObject([{ value }]);
+    expect(parseStoredApiConnection(value)).toEqual(legacy);
+  });
+
+  it("keeps Console keys and ordinary keys distinct across direct vault writes", async () => {
+    const where = { mode: "everywhere", machines: [] };
+    const record = {
+      id: crypto.randomUUID(), name: "Console", baseUrl: "https://opencode.ai/inference/openai/v1",
+      format: "chat", openCodeConsole: true, harnesses: ["opencode"], headers: [], key: "synthetic-console-key",
+      models: ["opencode/opencode/paid-model"], where,
+    };
+    const save = (patch: object, ifRevision: unknown = "absent", id = record.id) => put([{
+      scope: "all", kind: "integration", key: "api-connection/" + id, where, ifRevision,
+      value: JSON.stringify({ ...record, id, ...patch }),
+    }]);
+    for (const invalid of [
+      { key: "" }, { headers: [{ name: "x-tenant", value: "extra" }] }, { harnesses: undefined },
+      { harnesses: ["opencode", "codex"] }, { models: ["opencode/opencode/big-pickle"] },
+      { nativeKeyRef: { provider: "openai", credentialId: "default", revision: "a".repeat(64) } },
+    ]) expect((await save(invalid)).status).toBe(400);
+    const saved = await save({});
+    expect(saved.body.written).toBe(1);
+    expect((await save({ openCodeConsole: undefined }, saved.body.updatedAt)).status).toBe(409);
+    const genericId = crypto.randomUUID();
+    const generic = await save({ openCodeConsole: undefined }, "absent", genericId);
+    expect(generic.body.written).toBe(1);
+    expect((await save({ openCodeConsole: undefined }, null, genericId)).status).toBe(400);
+    expect((await save({ openCodeConsole: undefined, harnesses: undefined }, generic.body.updatedAt, genericId)).status).toBe(409);
+    expect((await save({}, generic.body.updatedAt, genericId)).status).toBe(409);
+    expect((await save({ key: "replacement" }, saved.body.updatedAt)).body.written).toBe(1);
+    expect((await save({ key: "stale" }, saved.body.updatedAt)).status).toBe(409);
+  });
+
+  it("checks direct Console preferences against the selected plan, scope and current key, including promotion from a tab", async () => {
+    const where = { mode: "only", machines: ["mac"] };
+    const id = crypto.randomUUID();
+    const connection = (id: string, marked: boolean, ifRevision: unknown = "absent") => put([{
+      scope: "all", kind: "integration", key: "api-connection/" + id, where, ifRevision,
+      value: JSON.stringify({
+        id, name: "Work", format: "chat", baseUrl: "https://opencode.ai/inference/openai/v1", where,
+        openCodeConsole: marked || undefined, key: "synthetic-key", headers: [], harnesses: ["opencode"],
+        models: ["opencode/opencode-go/vendor%2Fpaid-model"],
+      }),
+    }]);
+    const saved = await connection(id, true);
+    const genericId = crypto.randomUUID();
+    const generic = await connection(genericId, false);
+    const choice = { id: "api:" + id, source: "opencode-go", keyVersion: saved.body.updatedAt };
+    const target = { machineKey: "mac", harness: "opencode", disabled: [], preferred: [choice] };
+    const preferences = (patch: object, ifRevision: unknown = "absent") => put([{
+      scope: "all", kind: "integration", key: "connection-preferences-v1", ifRevision,
+      value: JSON.stringify({ version: 1, targets: [{ ...target, ...patch }] }),
+    }]);
+    for (const invalid of [
+      { preferred: [{ ...choice, source: "opencode" }] },
+      { preferred: [{ ...choice, source: "custom:" + id }] },
+      { preferred: [{ ...choice, id: "api:" + genericId, keyVersion: generic.body.updatedAt }] },
+      { defaultSelection: { ...choice, keyVersion: "old" } },
+      { defaultSelection: choice, machineKey: "__ade_cloud__" },
+      { defaultSelection: choice, disabled: [choice.id] },
+    ]) expect((await preferences(invalid)).body).toMatchObject({ written: 0, results: [{ status: "stale" }] });
+
+    const tab = await preferences({});
+    expect(tab.body.written).toBe(1);
+    expect((await connection(id, true, choice.keyVersion)).body.written).toBe(1);
+    expect((await preferences({ defaultSelection: choice }, tab.body.updatedAt)).body.written).toBe(0);
+    // An unchanged stale tab must not block disabling its key or clearing it later.
+    expect((await preferences({ disabled: [choice.id] }, tab.body.updatedAt)).body.written).toBe(1);
+    expect((await preferences({ preferred: [] }, tab.body.updatedAt)).body.written).toBe(0);
+  });
+
+  it.each(["anthropic", "openai", "antigravity-gemini", "copilot"])("withholds %s on separate machines and advances the revision only on replacement", async provider => {
+    const key = sealed({ key: provider, kind: "provider_api_key", where: { mode: "everywhere", machines: [] } });
+    expect((await put([key])).status).toBe(200);
+    const read = async (separate: boolean) => (await call("GET", "/attention/account/vault/item?scope=all&kind=provider_api_key&key=" + provider,
+      undefined, USER, { "x-ade-machine-key": "laptop", "x-ade-vault-where": "1", "x-ade-machine-kept-separate": separate ? "1" : "0" })).body.item;
+    const first = await read(false) as { keyRevision: string };
+    expect(first).toMatchObject({ value: key.value, keyRevision: expect.any(String) });
+    expect(await read(true)).toMatchObject({ value: null, withheld: true, keyRevision: first.keyRevision });
+    const targeted = await call("PUT", "/attention/account/vault/where", {
+      items: [{ scope: key.scope, kind: "provider_api_key", key: key.key }],
+      where: { mode: "only", machines: ["laptop"] },
+    });
+    expect(targeted.status).toBe(200);
+    expect(await read(true)).toMatchObject({ value: key.value, keyRevision: first.keyRevision });
+    await put([{ ...key, value: "new-key" }]);
+    expect(await read(false)).not.toMatchObject({ keyRevision: first.keyRevision });
+  });
+
+  it("limits legacy Copilot slots to Cloud and respects narrower scopes", async () => {
+    const integration = sealed({ kind: "integration", key: "cloud-key-copilot", value: JSON.stringify({ v: 1, token: "cloud-pat" }) });
+    const dedicated = sealed({ kind: "provider_api_key", key: "copilot#ade-cloud" });
+    const shared = sealed({ kind: "provider_api_key", key: "copilot", value: "new-pat" });
+    expect((await put([integration, dedicated, shared])).status).toBe(200);
+    const read = async (cloud: boolean) => (await call("GET", "/attention/account/vault", undefined, USER, {
+      "x-ade-machine-key": "laptop", "x-ade-vault-where": "1", "x-ade-machine-kind": cloud ? "cloud" : "personal",
+    })).body.items;
+    const hidden = { value: null, withheld: true, where: { mode: "only", machines: ["__ade_cloud__"] } };
+    expect(await read(false)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ key: integration.key, ...hidden }),
+      expect.objectContaining({ key: dedicated.key, ...hidden }),
+      expect.objectContaining(shared),
+    ]));
+    expect(await read(true)).toEqual(expect.arrayContaining([integration, dedicated, shared].map(row => expect.objectContaining(row))));
+    await put([{ ...shared, value: "cloud-pat" }]);
+    expect(await read(false)).toContainEqual(expect.objectContaining({ key: shared.key, ...hidden }));
+    await put([{ ...shared, value: "cloud-pat", where: { mode: "everywhere", machines: [] } }]);
+    expect(await read(false)).toContainEqual(expect.objectContaining({ key: shared.key, value: "cloud-pat" }));
+    await put([{ ...dedicated, where: { mode: "only", machines: [] } }]);
+    expect(await read(true)).toContainEqual(expect.objectContaining({ key: dedicated.key, withheld: true, value: null }));
+  });
+
+  it.each(["where", "put"])("publishes an inherited Copilot scope change to incremental readers via %s", async mode => {
+    const legacy = sealed({ kind: "integration", key: "cloud-key-copilot", value: JSON.stringify({ v: 1, token: "cloud-pat" }) });
+    const primary = sealed({ kind: "provider_api_key", key: "copilot", value: "cloud-pat" });
+    await put([legacy, primary]);
+    // A previous Worker stamped the Cloud row ahead of the primary.
+    raw.exec(`update account_vault_items set updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', updated_at, '+1 second')
+      where item_key = 'cloud-key-copilot'`);
+    const read = async (cursor?: unknown) => (await call("GET",
+      "/attention/account/vault" + (cursor ? "?since=" + encodeURIComponent(String(cursor)) : ""), undefined, USER,
+      { "x-ade-vault-where": "1", "x-ade-machine-kind": "cloud" })).body;
+    const initial = await read();
+    expect(initial.items).toContainEqual(expect.objectContaining(primary));
+    expect(initial.cursor).toBeTruthy();
+    const where = { mode: "only", machines: [] };
+    const edit = mode === "where"
+      ? await call("PUT", "/attention/account/vault/where", { items: [legacy], machine: "__ade_cloud__", on: false })
+      : await put([{ ...legacy, where }]);
+    expect(edit.status).toBe(200);
+    const delta = await read(initial.cursor);
+    expect(delta.items).toContainEqual(expect.objectContaining({ key: primary.key, where, value: null, withheld: true }));
+    expect(delta.items).toEqual((await read()).items);
+    await call("PUT", "/attention/account/vault/where", { items: [legacy], machine: "__ade_cloud__", on: true });
+    expect((await read(delta.cursor)).items).toContainEqual(expect.objectContaining(primary));
+  });
+
+  it.each(["mirror", "distinct", "scoped"])("retires only a proven Copilot mirror on rotation and deletion (%s)", async kind => {
+    const legacy = sealed({ kind: "integration", key: "cloud-key-copilot", value: JSON.stringify({ v: 1, token: "old-pat" }) });
+    const primary = sealed({ kind: "provider_api_key", key: "copilot", value: kind === "distinct" ? "personal" : "old-pat",
+      ...(kind === "scoped" ? { where: { mode: "everywhere", machines: [] } } : {}) });
+    expect((await put([legacy, primary])).status).toBe(200);
+    const replacement = { ...legacy, value: JSON.stringify({ v: 1, token: "new-pat" }) };
+    const cloud = { "x-ade-vault-where": "1", "x-ade-machine-kind": "cloud" };
+    const read = async () => (await call("GET", "/attention/account/vault", undefined, USER, cloud)).body.items;
+    await call("PUT", "/attention/account/vault", {
+      deviceId: "other", items: [{ ...replacement, ifRevision: "2020-01-01T00:00:00.000Z" }],
+    });
+    expect(await read()).toContainEqual(expect.objectContaining(primary));
+    expect((await put([replacement])).status).toBe(200);
+    expect(await read()).toContainEqual(expect.objectContaining(replacement));
+    const expected = expect.objectContaining(kind === "mirror" ? { key: primary.key, deleted: true, value: null } : primary);
+    expect(await read()).toContainEqual(expected);
+    expect((await call("DELETE", "/attention/account/vault/all/integration/cloud-key-copilot")).body.deleted).toBe(true);
+    expect(await read()).toContainEqual(expected);
+  });
+
+  it.each(["mirror", "distinct", "scoped"])("removes only the legacy unscoped Copilot mirror on Cloud deletion (%s)", async kind => {
+    const legacy = sealed({ kind: "integration", key: "cloud-key-copilot", value: JSON.stringify({ v: 1, token: "cloud-pat" }) });
+    const primary = sealed({ kind: "provider_api_key", key: "copilot", value: kind === "distinct" ? "personal" : "cloud-pat",
+      ...(kind === "scoped" ? { where: { mode: "everywhere", machines: [] } } : {}) });
+    expect((await put([legacy, primary])).status).toBe(200);
+    const remove = "/attention/account/vault/all/integration/cloud-key-copilot";
+    const cloud = { "x-ade-vault-where": "1", "x-ade-machine-kind": "cloud" };
+    const read = async () => (await call("GET", "/attention/account/vault", undefined, USER, cloud)).body.items;
+    expect((await call("DELETE", remove + "?ifRevision=2020-01-01T00:00:00.000Z")).status).toBe(409);
+    expect(await read()).toContainEqual(expect.objectContaining(primary));
+    expect((await call("DELETE", remove)).body.deleted).toBe(true);
+    expect((await call("DELETE", remove)).status).toBe(200);
+    expect(await read()).toContainEqual(expect.objectContaining({ key: legacy.key, deleted: true, value: null }));
+    expect(await read()).toContainEqual(expect.objectContaining(kind === "mirror"
+      ? { key: primary.key, deleted: true, value: null } : primary));
   });
 
   it("round-trips a credential", async () => {
@@ -242,6 +529,45 @@ describe("account vault", () => {
   // item no longer holds back the rest, and it learns which one and why. A
   // write older than the stored row (an eight-day-old queued Linear token
   // after another machine rotated it) comes back with that row to adopt.
+  it("permanently rejects uploads of retired sign-ins from older clients while allowing Codex API keys", async () => {
+    const items = [
+      sealed({ kind: "provider_login", key: "claude-pass/0123456789ab" }),
+      sealed({ kind: "provider_login", key: "claude/0123456789ab.default" }),
+      sealed({ kind: "integration", key: "cloud-claude-token" }),
+      sealed({ kind: "integration", key: "claude" }),
+      sealed({ kind: "provider_login", key: "antigravity/0123456789ab.personal" }),
+      sealed({ kind: "provider_login", key: "codex/0123456789ab.base" }),
+      sealed({ kind: "provider_login", key: "codex/0123456789ab/x.work" }),
+      sealed({ kind: "provider_login", key: "proxy/0123456789ab.base" }),
+      sealed({ kind: "provider_login", key: "opencode/0123456789ab.base", refreshOwner: "dev-1" }),
+    ];
+    expect((await put(items)).status).toBe(400);
+    const response = await call("PUT", "/attention/account/vault", { items, itemResults: true, sentAt: new Date().toISOString() });
+    expect(response.body).toMatchObject({
+      written: 0,
+      results: [
+        { status: "rejected", reason: expect.stringContaining("retired") },
+        { status: "rejected", reason: expect.stringContaining("retired") },
+        { status: "rejected", reason: expect.stringContaining("retired") },
+        { status: "rejected", reason: expect.stringContaining("retired") },
+        { status: "rejected", reason: expect.stringContaining("Antigravity") },
+        { status: "rejected", reason: expect.stringContaining("no longer shared") },
+        { status: "rejected", reason: expect.stringContaining("no longer shared") },
+        { status: "rejected", reason: expect.stringContaining("retired") },
+        { status: "rejected", reason: expect.stringContaining("OpenCode") },
+      ],
+    });
+    expect((await call("GET", "/attention/account/vault")).body.items).toEqual([]);
+    // Saved OpenAI API keys for Codex remain accepted.
+    const apiKeyItem = sealed({ kind: "integration", key: "cloud-key-codex", value: JSON.stringify({ v: 1, token: "sk-live-test", savedAt: 1 }) });
+    expect((await put([
+      apiKeyItem,
+      sealed({ kind: "provider_api_key", key: "opencode" }),
+      sealed({ kind: "integration", key: "opencode/0123456789ab.base" }),
+      sealed({ kind: "provider_login", key: "pi/0123456789ab.opencode" }),
+    ])).status).toBe(200);
+  });
+
   it("answers each item on its own when asked, writing the good ones", async () => {
     await put([sealed({ kind: "linear_refresh_token", key: "default", value: "rotated", refreshOwner: "device-1" })]);
     const eightDaysAgo = new Date(Date.now() - 8 * 24 * 60 * 60_000).toISOString();
@@ -394,7 +720,7 @@ describe("account vault", () => {
   it("lists keys without values, and reads one named item", async () => {
     await put([
       sealed(),
-      sealed({ kind: "provider_login", key: "antigravity/default", value: "login-blob" }),
+      sealed({ kind: "provider_login", key: "grok/a", value: "login-blob" }),
       sealed({ key: "openai", value: "sk-gone" }),
       sealed({ scope: "repo:github.com/o/r", key: "repo-only", value: "sk-repo" }),
     ]);
@@ -404,16 +730,67 @@ describe("account vault", () => {
     const keys = await call("GET", "/attention/account/vault/keys?scope=all");
     expect(keys.body.items).toEqual([
       { scope: "all", kind: "provider_key", key: "anthropic", updatedAt: expect.any(String) },
-      { scope: "all", kind: "provider_login", key: "antigravity/default", updatedAt: expect.any(String) },
+      { scope: "all", kind: "provider_login", key: "grok/a", updatedAt: expect.any(String) },
     ]);
     expect(JSON.stringify(keys.body)).not.toMatch(/sk-|login-blob/);
     const logins = await call("GET", "/attention/account/vault/keys?scope=all&kind=provider_login");
-    expect(logins.body.items).toEqual([expect.objectContaining({ key: "antigravity/default" })]);
+    expect(logins.body.items).toEqual([expect.objectContaining({ key: "grok/a" })]);
 
     const one = await call("GET", "/attention/account/vault/item?scope=all&kind=provider_key&key=anthropic");
     expect(one.body.item).toMatchObject({ key: "anthropic", value: "sk-live-abc123" });
     const missing = await call("GET", "/attention/account/vault/item?scope=all&kind=provider_key&key=other-account");
     expect(missing).toEqual({ status: 200, body: { ok: true, item: null } });
+  });
+
+  it("hides old OpenCode login copies from status and refuses to move or end them", async () => {
+    const key = "opencode/0123456789ab.base";
+    const ref = { scope: "all", kind: "provider_login", key };
+    // An existing row predates the write guard. Reads must never open it.
+    const prior = migratedDb(migrationFiles(path.join(__dirname, "../migrations")))();
+    env = { ...env, DB: d1Over(prior).DB } as never;
+    prior.prepare(`
+      insert into account_vault_items(user_id, scope_key, item_kind, item_key, ciphertext, updated_at, deleted)
+      values (?, 'all', 'provider_login', ?, 'v2.AAAA.BBBB', ?, 0)
+    `).run(USER, key, new Date().toISOString());
+    const decrypt = vi.spyOn(crypto.subtle, "decrypt");
+    try {
+      for (const change of [{ machine: "cloud", on: true }, { end: true }]) {
+        expect((await call("PUT", "/attention/account/vault/where", { items: [ref], ...change })).status).toBe(400);
+      }
+      expect((await call("GET", "/attention/account/vault/keys?scope=all")).body.items).toEqual([]);
+      const named = await call("GET", `/attention/account/vault/item?scope=all&kind=provider_login&key=${encodeURIComponent(key)}`);
+      expect(named.body.item).toMatchObject({ key, value: null });
+      const { items } = (await call("GET", "/attention/account/vault")).body;
+      expect(items).toMatchObject([{ key, value: null }]);
+      expect(items).not.toHaveProperty("0.deleted");
+      expect(items).not.toHaveProperty("0.withheld");
+      expect(decrypt).not.toHaveBeenCalled();
+    } finally {
+      decrypt.mockRestore();
+      prior.close();
+    }
+  });
+
+  it.each(["antigravity", "codex"])("redacts retired %s logins without telling released desktops to sign out", async (provider) => {
+    const key = `${provider}/0123456789ab.base`;
+    const ref = { scope: "all", kind: "provider_login", key };
+    // Simulate a post-0019 row (live tombstone-safe record with empty ciphertext).
+    raw.prepare(`
+      insert into account_vault_items(
+        user_id, scope_key, item_kind, item_key, ciphertext, updated_at, writer_device_id, refresh_owner, deleted
+      ) values (?, 'all', 'provider_login', ?, '', ?, 'dev-1', null, 0)
+    `).run(USER, key, new Date().toISOString());
+    const read = async (machine: string) => (await call("GET", "/attention/account/vault", undefined, USER,
+      { "x-ade-machine-key": machine, "x-ade-vault-where": "1" })).body.items;
+    const named = await call("GET", `/attention/account/vault/item?scope=all&kind=provider_login&key=${encodeURIComponent(key)}`);
+    expect(named.body.item).toMatchObject({ key, value: null });
+    expect(named.body.item).not.toHaveProperty("withheld");
+    expect((await call("PUT", "/attention/account/vault/where", { items: [ref], machine: "laptop", on: false })).status).toBe(200);
+    expect(await read("laptop")).toMatchObject([{ key, value: null, withheld: true }]);
+    const allowed = await read("desktop");
+    expect(allowed).toMatchObject([{ key, value: null }]);
+    expect(allowed).not.toHaveProperty("0.withheld");
+    expect((await call("DELETE", `/attention/account/vault/all/provider_login/${encodeURIComponent(key)}`)).status).toBe(200);
   });
 
   // The account directory's cron publishes a Linear grant it renewed, with the
@@ -476,7 +853,7 @@ describe("account vault", () => {
   });
 
   it("hands a sign-in's value only to the computers it is for, on every route that answers a value", async () => {
-    const login = { scope: "all", kind: "provider_login", key: "codex/aaaaaaaaaaaa.base", value: "login-UNIQUEMARKER" };
+    const login = { scope: "all", kind: "provider_login", key: "cursor/aaaaaaaaaaaa.base", value: "login-UNIQUEMARKER" };
     const ref = { scope: login.scope, kind: login.kind, key: login.key };
     const from = (machine: string, headers: Record<string, string> = {}) => ({ "x-ade-machine-key": machine, "x-ade-vault-where": "1", ...headers });
     const path = `/attention/account/vault/all/provider_login/${encodeURIComponent(login.key)}`;
@@ -531,14 +908,14 @@ describe("account vault", () => {
   });
 
   it("changes every copy of an account together, or none while another writer keeps winning one of them", async () => {
-    const copies = ["aaaaaaaaaaaa", "bbbbbbbbbbbb"].map((origin) => ({ scope: "all", kind: "provider_login", key: `codex/${origin}.base`, value: origin }));
+    const copies = ["aaaaaaaaaaaa", "bbbbbbbbbbbb"].map((origin) => ({ scope: "all", kind: "provider_login", key: `cursor/${origin}.base`, value: origin }));
     await put(copies);
     const real = env.DB;
     const turnOff = async (races: number) => {
       env.DB = {
         prepare: (sql: string) => {
           if (sql.includes("set where_scope") && races-- > 0) {
-            raw.prepare("update account_vault_items set updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', updated_at, '+0.001 seconds') where item_key = 'codex/bbbbbbbbbbbb.base'").run();
+            raw.prepare("update account_vault_items set updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', updated_at, '+0.001 seconds') where item_key = 'cursor/bbbbbbbbbbbb.base'").run();
           }
           return real.prepare(sql);
         },
@@ -596,6 +973,24 @@ describe("account vault", () => {
       { key: "mcp/HIGGSFIELD/oauth/token", value: null, withheld: true, refreshOwner: "released", where: { mode: "only", machines: ["mac-pro"] } },
     ]);
 
+    // A new account with the same service has its own immutable slot. It
+    // starts on Cloud and can be narrowed without changing the older login.
+    const personal = { ...header, key: "mcp/_c585a3a5-01c1-4598-877d-6dc5accaccec/header/X-Key", value: "SECOND" };
+    await put([personal]);
+    const cloud = from("cloud-1", { "x-ade-machine-kind": "cloud" });
+    const readCloud = async () => (await call("GET", "/attention/account/vault", undefined, USER, cloud)).body.items;
+    expect(await readCloud()).toEqual(expect.arrayContaining([
+      expect.objectContaining({ key: personal.key, value: "SECOND" }),
+      expect.objectContaining({ key: header.key, value: null, withheld: true }),
+    ]));
+    expect((await call("PUT", "/attention/account/vault/where", {
+      items: [{ scope: personal.scope, kind: personal.kind, key: personal.key }],
+      where: { mode: "except", machines: ["__ade_cloud__"] },
+    })).status).toBe(200);
+    expect(await readCloud()).toEqual(expect.arrayContaining([
+      expect.objectContaining({ key: personal.key, value: null, withheld: true }),
+    ]));
+
     // Non-MCP secrets and `end: true` on MCP/integration rows are rejected; integration rows accept `where`.
     expect((await call("PUT", "/attention/account/vault/where", {
       items: [{ scope: "all", kind: "secret", key: "other/secret" }],
@@ -636,6 +1031,122 @@ describe("account vault", () => {
       await hasSecret(from("mac-air")),
       await hasSecret(from("cloud-1", { "x-ade-machine-kind": "cloud" })),
     ]).toEqual([true, true]);
+  });
+
+  it("migration 0019 purges retired OAuth ciphertext while keeping active keys/logins and avoiding Codex/Antigravity sign-out tombstones", async () => {
+    const migrationsDir = path.join(__dirname, "../migrations");
+    const allMigrations = migrationFiles(migrationsDir);
+    const purgeSqlPath = allMigrations.find((file) => file.endsWith("0019_purge_retired_provider_logins.sql"));
+    expect(purgeSqlPath).toBeTruthy();
+    const pre0019Db = migratedDb(allMigrations.filter((file) => file !== purgeSqlPath))();
+    const priorStamp = "2026-10-01T00:00:00.000Z";
+    const insertRow = pre0019Db.prepare(`
+      insert into account_vault_items(
+        user_id, scope_key, item_kind, item_key, ciphertext, updated_at,
+        writer_device_id, refresh_owner, deleted, where_scope, where_at
+      ) values (?, 'all', ?, ?, ?, ?, 'dev-1', ?, 0, ?, ?)
+    `);
+    const retiredTombstoned: Array<[string, string]> = [
+      ["provider_login", "claude/0123456789ab.default"],
+      ["provider_login", "claude-pass/0123456789ab"],
+      ["provider_login", "cloud-claude-token"],
+      ["provider_login", "claude"],
+      ["provider_login", "proxy/0123456789ab.base"],
+      ["integration", "claude-pass/0123456789ab"],
+      ["integration", "cloud-claude-token"],
+      ["integration", "claude"],
+    ];
+    const retiredRedactedInPlace: Array<[string, string]> = [
+      ["provider_login", "codex/0123456789ab.base"],
+      ["provider_login", "codex/0123456789ab/x.work"],
+      ["provider_login", "antigravity/0123456789ab.personal"],
+    ];
+    const preserved: Array<[string, string]> = [
+      ["provider_api_key", "openai"],
+      ["provider_api_key", "anthropic"],
+      // OpenCode retirement must not purge or tombstone the legacy record.
+      ["provider_login", "opencode/0123456789ab.base"],
+      ["integration", "cloud-key-codex"],
+      ["integration", "api-connection/conn_1"],
+      ["integration", "linear"],
+      ["provider_login", "cursor/0123456789ab.base"],
+      ["provider_login", "grok/0123456789ab.base"],
+    ];
+    for (const [kind, key] of [...retiredTombstoned, ...retiredRedactedInPlace, ...preserved]) {
+      insertRow.run(USER, kind, key, `v2.sealed.${key}`, priorStamp, "dev-1", '{"mode":"only","machines":["mac-1"]}', priorStamp);
+    }
+
+    // Even before 0019 runs, the new Worker must redact unpurged retired rows without decrypting ciphertext.
+    const unpurgedEnv = { DB: d1Over(pre0019Db).DB, VAULT_ENCRYPTION_KEY: TEST_KEY } as never;
+    for (const key of ["proxy/0123456789ab.base", "claude-pass/0123456789ab", "codex/0123456789ab.base", "antigravity/0123456789ab.personal"]) {
+      const preUrl = new URL(`https://relay.test/attention/account/vault/item?scope=all&kind=provider_login&key=${encodeURIComponent(key)}`);
+      const preRes = await handleAccountVaultRoute(new Request(preUrl), unpurgedEnv, preUrl, USER, ["vault", "item"]);
+      expect(preRes?.status).toBe(200);
+      expect(await preRes?.json()).toMatchObject({ ok: true, item: { key, value: null } });
+    }
+
+    pre0019Db.exec(fs.readFileSync(purgeSqlPath!, "utf8"));
+
+    // Simulate an old Worker writing a fresh proxy row in the rollout gap between 0019 and trigger install.
+    insertRow.run(USER, "provider_login", "proxy/gap999999999.base", "v2.sealed.gap", "2026-10-02T00:00:00.000Z", "dev-1", null, null);
+    const triggersPath = path.join(__dirname, "../schema/attention_triggers.sql");
+    pre0019Db.exec(fs.readFileSync(triggersPath, "utf8"));
+
+    const selectRow = pre0019Db.prepare(
+      "select ciphertext, deleted, refresh_owner, where_scope, where_at, updated_at from account_vault_items where user_id = ? and item_kind = ? and item_key = ?",
+    );
+    expect(selectRow.get(USER, "provider_login", "proxy/gap999999999.base")).toMatchObject({
+      deleted: 1,
+      ciphertext: "",
+      refresh_owner: null,
+    });
+    // Once triggers are installed, neither an old Worker INSERT nor a same-device UPDATE can restore retired ciphertext.
+    expect(() =>
+      insertRow.run(USER, "provider_login", "proxy/post-trigger.base", "v2.sealed.late", "2026-10-03T00:00:00.000Z", "dev-1", null, null),
+    ).toThrow(/retired provider login rejected/);
+    expect(() =>
+      pre0019Db
+        .prepare("update account_vault_items set deleted = 0, ciphertext = 'v2.sealed.revived' where user_id = ? and item_key = ?")
+        .run(USER, "proxy/0123456789ab.base"),
+    ).toThrow(/retired provider login rejected/);
+    for (const [kind, key] of retiredTombstoned) {
+      const row = selectRow.get(USER, kind, key) as Record<string, unknown>;
+      expect(row).toMatchObject({ deleted: 1, ciphertext: "", refresh_owner: null, where_scope: null, where_at: null });
+      expect(String(row.updated_at) > priorStamp).toBe(true);
+    }
+    for (const [kind, key] of retiredRedactedInPlace) {
+      const row = selectRow.get(USER, kind, key) as Record<string, unknown>;
+      expect(row).toMatchObject({
+        deleted: 0,
+        ciphertext: "",
+        refresh_owner: null,
+        where_scope: '{"mode":"only","machines":["mac-1"]}',
+        updated_at: priorStamp,
+      });
+    }
+    for (const [kind, key] of preserved) {
+      const row = selectRow.get(USER, kind, key) as Record<string, unknown>;
+      expect(row).toMatchObject({
+        deleted: 0,
+        ciphertext: `v2.sealed.${key}`,
+        refresh_owner: "dev-1",
+        where_scope: '{"mode":"only","machines":["mac-1"]}',
+        updated_at: priorStamp,
+      });
+    }
+
+    // Reading the migrated DB over the vault route must succeed with value: null on wiped rows without trying to decrypt empty ciphertext.
+    const migratedEnv = { DB: d1Over(pre0019Db).DB, VAULT_ENCRYPTION_KEY: TEST_KEY } as never;
+    const itemUrl = new URL(`https://relay.test/attention/account/vault/item?scope=all&kind=provider_login&key=${encodeURIComponent("codex/0123456789ab.base")}`);
+    const itemRes = await handleAccountVaultRoute(
+      new Request(itemUrl, { headers: { "x-ade-machine-key": "mac-1", "x-ade-vault-where": "1" } }),
+      migratedEnv,
+      itemUrl,
+      USER,
+      ["vault", "item"],
+    );
+    expect(itemRes?.status).toBe(200);
+    expect(await itemRes?.json()).toMatchObject({ ok: true, item: { key: "codex/0123456789ab.base", value: null } });
   });
 
   it("does not answer routes that are not its own", async () => {

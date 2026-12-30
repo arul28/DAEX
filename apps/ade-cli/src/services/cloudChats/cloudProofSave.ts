@@ -1,10 +1,14 @@
 /**
- * The proof a saved chat cites, saved with the chat's copy before an ADE
- * Cloud computer rests (`cloudRestSave.ts`), so a client shows it while the
- * computer sleeps or after it is deleted, with no wake.
+ * The proof a saved chat cites or posted to a pull request, saved with the
+ * chat's copy before an ADE Cloud computer rests (`cloudRestSave.ts`), so a
+ * client shows it while the computer sleeps or after it is deleted, with no
+ * wake. A chat that cites its helper's proof reads the helper's copy
+ * (`savedChatHelpers.ts` in the renderer).
  *
  * - Which proof: every `![…](ade-proof://<id>)` and ```proof-compare id in
- *   the chat's answers (`citedProofArtifactIds`), read from its transcript.
+ *   the chat's answers (`citedProofArtifactIds`), read from its transcript;
+ *   then what the chat filed and posted to a pull request, at most
+ *   `PUBLISHED_PER_CHAT`, so posts never take the room of cited proof.
  * - A picture goes up as WebP, its longest side at most 2000 px, quality 80,
  *   so text in a screenshot stays readable. Without a WebP encoder it goes as
  *   JPEG; without ffmpeg, as the original when it is a PNG, JPEG, WebP or GIF
@@ -60,7 +64,7 @@ const ORIGINAL_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
  * message's text is joined before it is read. Null when the transcript
  * can't be read just now: it is read again at the next save.
  */
-async function chatCitedProofIds(transcriptPath: string, maxBytes: number = SCAN_BYTES): Promise<string[] | null> {
+export async function chatCitedProofIds(transcriptPath: string, maxBytes: number = SCAN_BYTES): Promise<string[] | null> {
   const text = await readTranscriptEnd(transcriptPath, maxBytes);
   if (text == null) return null;
   const messages = new Map<string, string>();
@@ -146,11 +150,12 @@ async function looksLikeProofMedia(filePath: string, source: CloudChatProofSourc
 }
 
 /** A transcript's size and time, which change with every new line; null when it is missing. */
-function transcriptMark(transcriptPath: string): string | null {
+export function transcriptStamp(transcriptPath: string): { mark: string; modifiedAt: number } | null {
   for (const file of [transcriptPath, `${transcriptPath}.gz`]) {
     try {
       const stat = fs.statSync(file);
-      return `${stat.size}|${Math.floor(stat.mtimeMs)}`;
+      const modifiedAt = Math.floor(stat.mtimeMs);
+      return { mark: `${stat.size}|${modifiedAt}`, modifiedAt };
     } catch {
       // Try the packed one.
     }
@@ -159,7 +164,7 @@ function transcriptMark(transcriptPath: string): string | null {
 }
 
 /** Whether a proof file is a picture or a video, by its record and its name; null for anything else (text, a trace). */
-function proofSourceOf(artifact: { kind?: string | null; mimeType?: string | null }, filePath: string): CloudChatProofSource | null {
+export function proofSourceOf(artifact: { kind?: string | null; mimeType?: string | null }, filePath: string): CloudChatProofSource | null {
   const extension = path.extname(filePath).toLowerCase();
   const mime = artifact.mimeType?.toLowerCase() ?? "";
   if (artifact.kind === "video_recording" || mime.startsWith("video/") || isProofVideoPath(filePath)) return "video";
@@ -262,6 +267,8 @@ export async function proofPictureFor(input: { filePath: string; source: CloudCh
 
 /** Leads every proof mark: a change to how proof is made sends each file again once. */
 const PROOF_MARK_VERSION = "webp2000q80-1";
+/** Of a chat's `CLOUD_CHAT_PROOF_MAX_PER_CHAT`, the most that only a pull request shows. */
+const PUBLISHED_PER_CHAT = 20;
 /** Proof files one save tries at most (each a conversion and an upload); the rest wait for the next save. */
 const PROOF_TRIES_PER_SAVE = 40;
 /** A conversion starts only with this much of the save's time left. */
@@ -286,10 +293,23 @@ export type ChatProofTasks = {
 };
 
 /**
- * The rest save's tasks that save the proof each saved chat cites: once per
+ * What to save of the proof a chat only posted to pull requests: what is
+ * saved already, then the newest of the rest, in `PUBLISHED_PER_CHAT`. The
+ * server never drops a saved picture, so the choice must not move on.
+ */
+function publishedToSave(published: readonly string[], cited: readonly string[], sent: Readonly<Record<string, string>>): string[] {
+  const only = published.filter((id) => !cited.includes(id));
+  const kept = only.filter((id) => sent[id]);
+  const room = PUBLISHED_PER_CHAT - kept.length;
+  return [...kept, ...(room > 0 ? only.filter((id) => !sent[id]).slice(-room) : [])];
+}
+
+/**
+ * The rest save's tasks that save the proof each saved chat cites or posted
+ * to a pull request: once per
  * file (by `state.proofs` marks), at most `PROOF_TRIES_PER_SAVE` files a
  * save, and none past the save's `deadline`. A chat's citations are read
- * again only when its transcript changed or one before was not settled (a
+ * again only when its transcript or its posts changed or one before was not settled (a
  * file missing or pending, a transcript read that failed; `state.proofScans`).
  * An `account_full` refusal stops the rest of this save's proof. No saved
  * chats, no tasks.
@@ -308,6 +328,8 @@ export function buildChatProofTasks(input: {
   logger: { warn: (event: string, meta?: Record<string, unknown>) => void };
   /** Only these chats (a save right after an answer cited proof); every saved chat when left out. */
   onlyChats?: ReadonlySet<string>;
+  /** A project's sessions to save; the ones in use when left out. */
+  sessions?: (runtime: AdeRuntime, limit: number) => TerminalSessionSummary[];
 }): ChatProofTasks {
   const { runtimes, savedChats, state, api, machineKey, instanceId, deadline, idle, logger, onlyChats } = input;
   const result: ChatProofTasks = { tasks: [], counts: { sent: 0 } };
@@ -321,7 +343,7 @@ export function buildChatProofTasks(input: {
   const tools = () => (ffmpeg ??= input.findFfmpeg().catch(() => null));
 
   type Broker = NonNullable<AdeRuntime["computerUseArtifactBrokerService"]>;
-  /** One chat's cited proof; true when every citation is settled. */
+  /** One chat's cited and posted proof; true when every one is settled. */
   const saveChat = async (broker: Broker, chatId: string, generation: number, cited: string[], sent: Record<string, string>): Promise<boolean> => {
     let complete = true;
     for (const artifactId of cited) {
@@ -392,9 +414,15 @@ export function buildChatProofTasks(input: {
     if (!broker) continue;
     let rows: TerminalSessionSummary[] = [];
     try {
-      rows = runtime.sessionService.list({ limit: 200, includeArchived: false });
+      rows = input.sessions?.(runtime, 200) ?? runtime.sessionService.list({ limit: 200, includeArchived: false });
     } catch (error) {
       logger.warn("cloud.rest_save_sessions_read_failed", { error: getErrorMessage(error) });
+    }
+    let publishedByChat = new Map<string, string[]>();
+    try {
+      publishedByChat = broker.publishedArtifactIdsByChat();
+    } catch (error) {
+      logger.warn("cloud.rest_save_published_proof_read_failed", { error: getErrorMessage(error) });
     }
     for (const row of rows) {
       const generation = savedChats.get(row.id);
@@ -404,15 +432,16 @@ export function buildChatProofTasks(input: {
         if (!idle() || accountFull) return;
         try {
           const transcriptPath = path.join(runtime.paths.chatTranscriptsDir, `${row.id}.jsonl`);
-          const transcript = transcriptMark(transcriptPath);
+        const transcript = transcriptStamp(transcriptPath)?.mark;
           // A new saved copy is read again even with no new line: its proof went with the old copy.
-          const scanMark = transcript ? `g${generation}|${transcript}` : null;
+          const published = publishedByChat.get(row.id) ?? [];
+          const scanMark = transcript ? `g${generation}|${transcript}${published.length ? `|p${published.length}:${published.at(-1)}` : ""}` : null;
           if (!scanMark || proofScans[row.id] === scanMark) return;
           const sent = (proofs[row.id] ??= {});
           const cited = await chatCitedProofIds(transcriptPath);
           // Unreadable just now: no scan mark, so the next save reads it again.
           if (!cited) return;
-          if (await saveChat(broker, row.id, generation, cited, sent)) proofScans[row.id] = scanMark;
+          if (await saveChat(broker, row.id, generation, [...cited, ...publishedToSave(published, cited, sent)], sent)) proofScans[row.id] = scanMark;
         } catch (error) {
           logger.warn("cloud.rest_save_proof_failed", { sessionId: row.id, error: getErrorMessage(error) });
         }

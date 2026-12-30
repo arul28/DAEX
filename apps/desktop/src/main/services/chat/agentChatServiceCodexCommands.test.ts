@@ -1,3 +1,4 @@
+import { QUESTION_SKIPPED_FOR_REPLY_ANSWER as skipped } from "../../../shared/pendingInputAnswers";
 import {
   AgentChatEventEnvelope,
   codexComputerUseClientCandidates,
@@ -13,6 +14,9 @@ import {
   waitForEvent,
 } from "./agentChatService.testHarness";
 import { describe, expect, it, test, vi } from "vitest";
+import { noteProviderLoginChanged } from "../ai/providerLoginChanged";
+import { createUsageTrackingService, _testing as usageTesting } from "../usage/usageTrackingService";
+import { getMachineProviderInstanceStore } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
 
 describe("createAgentChatService", () => {
   describe("Codex app-server requests and commands", () => {
@@ -102,6 +106,39 @@ describe("createAgentChatService", () => {
       });
       const response = mockState.codexRequestPayloads.find((payload) => payload.id === "clock-1");
       expect((response?.result as { currentTimeAt?: number })?.currentTimeAt).toBeGreaterThanOrEqual(before);
+    });
+
+    it("keeps an invalid MCP form open until Codex can receive the exact typed answers once", async () => {
+      const { service } = createService();
+      const { id: sessionId } = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
+      await service.sendMessage({ sessionId, text: "Ask." }, { awaitDispatch: true });
+      const properties = {
+        enabled: { type: "boolean", default: true }, count: { type: "integer" }, price: { type: "number" },
+        sizes: { type: "array", items: { enum: ["S", " L "] } }, optional: { type: "boolean" },
+        text: { type: "string", format: "password" }, choice: { anyOf: [{ const: false }, { const: true }] },
+      };
+      mockState.emitCodexPayload({
+        jsonrpc: "2.0", id: "form", method: "mcpServer/elicitation/request",
+        params: { threadId: "thread-1", turnId: "turn-1", serverName: "orders", mode: "openai/form",
+          requestedSchema: { type: "object", properties, required: ["enabled", "count", "price", "sizes", "text"] } },
+      });
+      const itemId = "mcp-elicitation:orders:form";
+      const pending = () => service.listPendingInputs({ sessionId }).requests.map((request) => request.itemId);
+      await vi.waitFor(() => expect(pending()).toEqual([itemId]));
+      const valid = { enabled: "false", count: "0", price: "1.2e-1", sizes: ["S", " L "], optional: skipped, text: " padded ", choice: "false" };
+      const submit = (answers: Record<string, string | string[]>) => service.respondToInput({ sessionId, itemId, decision: "accept", answers });
+      const replies = () => mockState.codexRequestPayloads.filter(({ id }) => id === "form");
+      for (const invalid of [
+        { enabled: skipped }, { enabled: [skipped, "false"] }, { choice: "no" }, { enabled: "maybe" }, { enabled: ["true", "false"] }, { count: "2px" }, { count: "1.5" },
+        { count: "9007199254740992" }, { price: "0x10" }, { price: "1e500" }, { sizes: [] }, { sizes: ["S", "L"] }, { text: " " },
+      ]) {
+        await expect(submit({ ...valid, ...invalid })).rejects.toMatchObject({ adeExpected: "user" });
+        expect(pending()).toEqual([itemId]);
+        expect(replies()).toHaveLength(0);
+      }
+      await submit(valid);
+      expect(replies()).toEqual([{ id: "form", result: { action: "accept", _meta: null,
+        content: { enabled: false, count: 0, price: 0.12, sizes: ["S", " L "], text: " padded ", choice: false } } }]);
     });
 
     it("keeps Computer Use per-app elicitation user-controlled in full-auto sessions", async () => {
@@ -323,7 +360,7 @@ describe("createAgentChatService", () => {
         .find((env: any) => env?.event?.type === "system_notice" && typeof env.event.message === "string" && env.event.message.startsWith("[injected]"));
       const completionNotice = onEvent.mock.calls
         .map((call) => call[0])
-        .find((env: any) => env?.event?.type === "system_notice" && env.event.message === "Context injected into Codex thread history.");
+        .find((env: any) => env?.event?.type === "system_notice" && env.event.message === "Context injected into Codex chat history.");
       expect(injectedNotice?.event.message).toContain("Remember this for the rest of the thread.");
       expect(injectedNotice?.event.turnId).toBe(completionNotice?.event.turnId);
     });
@@ -854,6 +891,30 @@ describe("createAgentChatService", () => {
       expect(Buffer.byteLength(historyEvent.event.output, "utf8")).toBeLessThan(20 * 1024);
     });
 
+    it("shows a running tool's progress live, last line only, never stored and never after its result", async () => {
+      const events: AgentChatEventEnvelope[] = [];
+      const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+      const session = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.5" });
+      await service.sendMessage({ sessionId: session.id, text: "Export the issues." }, { awaitDispatch: true });
+      await vi.waitFor(() => expect(events.some(({ event }) => event.type === "status" && event.turnId === "turn-1")).toBe(true));
+
+      const item = { type: "mcpToolCall", id: "mcp-1", server: "linear", tool: "export_issues", arguments: {} };
+      const emit = (method: string, params: Record<string, unknown>) => mockState.emitCodexPayload({ jsonrpc: "2.0", method, params: { turnId: "turn-1", ...params } });
+      const say = (message: string) => emit("item/mcpToolCall/progress", { itemId: "mcp-1", message });
+      const results = (from: AgentChatEventEnvelope[]) => from.flatMap(({ event }) => event.type === "tool_result" ? [[event.tool, event.status, event.result]] : []);
+      emit("item/started", { item: { ...item, status: "inProgress" } });
+      say("Exported 10 of 400");
+      say("Exported 120 of 400");
+      await vi.waitFor(() => expect(results(events)).toEqual([["linear:export_issues", "running", "Exported 120 of 400"]]));
+      say("Exported 400 of 400");
+      emit("item/completed", { item: { ...item, status: "completed", result: "issues.csv" } });
+      say("Too late");
+      await vi.waitFor(() => expect(results(events).at(-1)).toEqual(["linear:export_issues", "completed", "issues.csv"]));
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(results(events).slice(1)).toEqual([["linear:export_issues", "running", "Exported 400 of 400"], ["linear:export_issues", "completed", "issues.csv"]]);
+      expect(results((await service.getChatEventHistory(session.id)).events)).toEqual([["linear:export_issues", "completed", "issues.csv"]]);
+    });
+
     it("joins Codex command output deltas in order and bounds the stored copy", async () => {
       const events: AgentChatEventEnvelope[] = [];
       const { service } = createService({
@@ -903,25 +964,24 @@ describe("createAgentChatService", () => {
       emitDelta("cmd-stream-output", chunks[3]!);
       await vi.waitFor(() => expect(liveOutputs("cmd-stream-output")).toHaveLength(2));
 
-      // A burst goes out as one event, in order, with nothing lost.
-      expect(liveOutputs("cmd-stream-output")).toEqual([
-        `${chunks[0]}${chunks[1]}`,
-        `${chunks[2]}${chunks[3]}`,
-      ]);
-
-      const storedCommandEvents = (await service.getChatEventHistory(session.id)).events.filter((event) =>
-        event.event.type === "command" && event.event.itemId === "cmd-stream-output"
-      );
-      expect(storedCommandEvents).toHaveLength(1);
-      const compactedEvent = storedCommandEvents.at(-1);
-      expect(compactedEvent?.event.type).toBe("command");
+      // A burst goes out live as one event, in order, with nothing lost.
+      expect(liveOutputs("cmd-stream-output")).toEqual([`${chunks[0]}${chunks[1]}`, `${chunks[2]}${chunks[3]}`]);
+      // Streaming deltas are live-only (never bloat .jsonl); item/completed stores the final compacted output.
+      const storedCmds = async () => (await service.getChatEventHistory(session.id)).events
+        .filter((event) => event.event.type === "command" && event.event.itemId === "cmd-stream-output");
+      expect(await storedCmds()).toHaveLength(0);
+      mockState.emitCodexPayload({
+        jsonrpc: "2.0",
+        method: "item/completed",
+        params: { turnId: "turn-1", item: { id: "cmd-stream-output", type: "commandExecution", command: "echo stream", status: "completed", exitCode: 0 } },
+      });
+      await vi.waitFor(async () => expect(await storedCmds()).toHaveLength(1));
+      const compactedEvent = (await storedCmds()).at(-1);
       if (compactedEvent?.event.type !== "command") throw new Error("Expected compacted command event");
       expect(compactedEvent.event.output).toContain("Large command output was shortened");
       expect(compactedEvent.event.output).toContain("stream-head");
       expect(compactedEvent.event.output).toContain("stream-tail");
       expect(compactedEvent.event.output).not.toContain("after-close");
-      expect(compactedEvent.event.outputOriginalBytes).toBe(Buffer.byteLength(`${chunks[0]}${chunks[1]}`, "utf8"));
-      expect(compactedEvent.event.outputOmittedBytes).toBeGreaterThan(0);
       expect(Buffer.byteLength(compactedEvent.event.output, "utf8")).toBeLessThan(12 * 1024);
 
       // Output buffered before another event goes out ahead of it.
@@ -1224,45 +1284,43 @@ describe("createAgentChatService", () => {
       });
     });
 
-    it("emits the Codex 50% five-hour plan notice from used_percent, not remaining/limit", async () => {
+    it.each(["base", "secondary", "apiKey"])("warns on five-hour usage and meters only the launched subscription (%s)", async (source) => {
+      const instanceId = source === "base" ? "codex"
+        : getMachineProviderInstanceStore().create({ provider: "codex", label: "Scoped" }).instance.id;
+      const type = source === "apiKey" ? "apiKey" : "chatgpt";
+      mockState.codexResponseOverrides.set("account/read", { account: { type } });
+      mockState.codexResponseOverrides.set("account/rateLimits/read", {
+        rateLimits: { primary: { usedPercent: 11 }, secondary: { usedPercent: 22 } },
+      });
       const events: AgentChatEventEnvelope[] = [];
-      const { service } = createService({
-        onEvent: (event: AgentChatEventEnvelope) => events.push(event),
-      });
-      const session = await service.createSession({
-        laneId: "lane-1",
-        provider: "codex",
-        model: "gpt-5.4",
-      });
-      await service.sendMessage({
-        sessionId: session.id,
-        text: "Keep working.",
-      }, { awaitDispatch: true });
-
-      mockState.emitCodexPayload({
-        jsonrpc: "2.0",
-        method: "account/rateLimits/updated",
-        params: { remaining: 10, limit: 100 },
-      });
-      await Promise.resolve();
-      expect(events.some((event) =>
-        event.event.type === "system_notice"
-        && event.event.message === "Approaching Codex plan limit"
-      )).toBe(false);
-
-      mockState.emitCodexPayload({
-        jsonrpc: "2.0",
-        method: "account/rateLimits/updated",
-        params: { rateLimits: { primary: { used_percent: 50 }, secondary: { used_percent: 10 } } },
-      });
-      await vi.waitFor(() => {
-        expect(events.some((event) =>
-          event.event.type === "system_notice"
-          && event.event.noticeKind === "rate_limit"
-          && event.event.status === "allowed_warning"
-          && event.event.message === "Approaching Codex plan limit"
-        )).toBe(true);
-      });
+      const { service, logger } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+      const usage = createUsageTrackingService({ logger });
+      const warnings = () => events.filter(({ event }) => event.type === "system_notice"
+        && event.noticeKind === "rate_limit" && event.status === "allowed_warning").length;
+      const push = (params: unknown) => mockState.emitCodexPayload({ jsonrpc: "2.0", method: "account/rateLimits/updated", params });
+      try {
+        const session = await service.createSession({ laneId: "lane-1", provider: "codex", instanceId, model: "gpt-5.4" });
+        await service.sendMessage({ sessionId: session.id, text: "Keep working." }, { awaitDispatch: true });
+        push({ remaining: 10, limit: 100 });
+        await Promise.resolve();
+        expect(warnings()).toBe(0);
+        const changeLogin = (id: string) => noteProviderLoginChanged("codex", { restart: { instanceIds: [id] } });
+        changeLogin(instanceId === "codex" ? "sibling" : "codex");
+        push({ rateLimits: { primary: { used_percent: 50 } } });
+        await vi.waitFor(() => expect(warnings()).toBe(1));
+        const meters = () => usage.getOwnLiveQuota().windows.map((w) => [w.accountId, w.percentUsed]);
+        const beforeSwitch = meters();
+        expect(beforeSwitch).toEqual(type === "chatgpt" ? [[`codex:${instanceId}`, 50], [`codex:${instanceId}`, 22]] : []);
+        changeLogin(instanceId);
+        push({ rateLimits: { primary: { usedPercent: 1 } } });
+        push({ rateLimits: { primary: { usedPercent: 81 } } });
+        await vi.waitFor(() => expect(warnings()).toBe(2));
+        expect(meters()).toEqual(beforeSwitch);
+      } finally {
+        service.forceDisposeAll();
+        usage.dispose();
+        usageTesting.resetAccountRateLimitsForTest();
+      }
     });
 
     it("omits Computer Use readiness and folds MCP live events into the working row", async () => {

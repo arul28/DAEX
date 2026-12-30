@@ -135,6 +135,8 @@ import { isAdeAvailable } from "../lib/adeAvailability";
 import { BindingKeyMap, localPathKey, sameBindingKey, sameLocalPath } from "../lib/pathUtils";
 import { resetThisComputerCatalogForTest, useLiveThisComputerCatalog, withCatalogFolders } from "./thisComputerCatalog";
 import { isWebClientMode } from "../lib/webClientMode";
+import { classifyFirstLoadError } from "../lib/firstLoadRetry";
+import { isWebRuntimePinUnroutableError } from "../webclient/adapter/runtimePinGuard";
 import { subscribeAdeCloudAccess } from "./cloudAccess";
 import { useMachinesWithoutUpstream, useSlicesWithoutUpstream } from "./upstreamLanes";
 import { claimSessionsLiveFirst, machineIsCloudResting, rowShowsConnected } from "./cloudRestingRows";
@@ -149,7 +151,7 @@ import { isAdeCloudBinding } from "../../shared/adeCloud/binding";
 import { cloudMachineResting } from "../../shared/adeCloud";
 import { cloudBoxForMachine } from "../components/remoteTargets/cloudMachineModel";
 import { readWebAccountMachineKeys } from "./webAccountMachineKeys";
-import { cloudMachineKeyAtRest, dropWaitingCloudSavedChatsRead, isDeletedCloudTarget, noteCloudConnectionStates, scheduleCloudSavedChatsRefresh, type SavedChatsContext } from "./cloudSavedChatsSync";
+import { cloudMachineKeyAtRest, dropWaitingCloudSavedChatsRead, holdSliceUntilSavedRead, isDeletedCloudTarget, noteCloudConnectionStates, noteLiveMachineRead, scheduleCloudSavedChatsRefresh, type SavedChatsContext } from "./cloudSavedChatsSync";
 import { withoutDeletesWaiting } from "./cloudSavedSessionEdits";
 import { adeCloudLaneComputersNow, isAdeCloudLaneComputerMachine, isForgottenAdeCloudComputer, machineLabelForMachine, subscribeAdeCloudLaneComputers, useAdeCloudLaneComputers, type AdeCloudLaneComputer } from "./adeCloudLaneIndex";
 
@@ -274,6 +276,7 @@ const FOREIGN_SESSION_LIST_ARGS: ListSessionsArgs = {
   settledLimit: FOREIGN_SETTLED_SESSION_LIMIT,
   includeArchived: false,
   excludeSettledSubagents: true,
+  rollUpFinishedSubagents: true,
 };
 /**
  * The page a brain gets once it has shown it ignores `settledLimit` (more
@@ -304,6 +307,18 @@ const hydratedForeignSessionsByBinding = new BindingKeyMap<Map<string, TerminalS
  * so periodic background refreshes never re-fetch historical pages.
  */
 const olderSettledForeignSessionsByBinding = new BindingKeyMap<Map<string, TerminalSessionSummary>>();
+const MAX_MISSING_RETAINED_FOREIGN_VERIFY = 6;
+const URGENT_RETAINED_FOREIGN_VERIFY_COOLDOWN_MS = 30_000;
+const SETTLED_RETAINED_FOREIGN_VERIFY_COOLDOWN_MS = 60_000;
+const retainedForeignVerifyAtMs = new Map<string, number>();
+const inFlightRetainedForeignVerifyKeys = new Set<string>();
+const retainedForeignVerifyKey = (bindingKey: string, sessionId: string) => `${bindingKey}\u0000${sessionId}`;
+const isUrgentMissingRetainedRow = (session: TerminalSessionSummary): boolean =>
+  session.lead != null
+  || session.runtimeState === "running"
+  || session.runtimeState === "waiting-input"
+  || Boolean(session.pendingInputItemId)
+  || !session.settledAt;
 type ForeignSettledPagingEntry = {
   machineId: string;
   machineName: string;
@@ -421,6 +436,8 @@ export function useForeignSettledPagingState(): { hasMore: boolean; loading: boo
 registerAccountOwnedCache("crossMachineLanes: hydrated foreign sessions", () => {
   hydratedForeignSessionsByBinding.clear();
   pendingForeignWorkGroupsByBinding.clear();
+  retainedForeignVerifyAtMs.clear();
+  inFlightRetainedForeignVerifyKeys.clear();
   clearForeignSettledPagingState();
 });
 
@@ -1332,6 +1349,11 @@ function evictCrossMachineHydratedSessions(
   sessionIds: readonly string[],
 ): void {
   noteForeignSessionDroppedDuringPaging(binding.key, sessionIds);
+  const pending = pendingForeignOptimisticSessionsByBinding.get(binding.key);
+  if (pending?.size) {
+    for (const sessionId of sessionIds) pending.delete(sessionId);
+    if (pending.size === 0) pendingForeignOptimisticSessionsByBinding.delete(binding.key);
+  }
   const bucket = hydratedForeignSessionsByBinding.get(binding.key);
   if (bucket?.size) {
     for (const sessionId of sessionIds) bucket.delete(sessionId);
@@ -1342,6 +1364,164 @@ function evictCrossMachineHydratedSessions(
     for (const sessionId of sessionIds) older.delete(sessionId);
     if (older.size === 0) olderSettledForeignSessionsByBinding.delete(binding.key);
   }
+  for (const sessionId of sessionIds) {
+    retainedForeignVerifyAtMs.delete(retainedForeignVerifyKey(binding.key, sessionId));
+  }
+}
+
+/**
+ * Revalidates hydrated / older-paged foreign rows that disappeared from a full
+ * first-page `sessions.list` response. If a remote delete event was missed
+ * (coalesced, hidden window, reconnect, or unnamed web invalidation), this
+ * verifies missing Leads / live / unsettled rows and hydrated rows via
+ * `sessions.get` and evicts confirmed-gone rows instead of resurrecting stale
+ * snapshots indefinitely.
+ */
+function revalidateMissingRetainedForeignSessions(
+  machineId: string,
+  binding: OpenProjectBinding,
+  listed: readonly TerminalSessionSummary[],
+  generation: number,
+): void {
+  const getSession = window.ade?.sessions?.get;
+  if (!isAdeAvailable(getSession)) return;
+  const hydrated = hydratedForeignSessionsByBinding.get(binding.key);
+  const older = olderSettledForeignSessionsByBinding.get(binding.key);
+  if (!hydrated?.size && !older?.size) return;
+
+  const rowVerifyStamp = (session: TerminalSessionSummary | undefined): string => (
+    session
+      ? [
+          session.status ?? "",
+          session.runtimeState ?? "",
+          session.lastActivityAt ?? "",
+          session.endedAt ?? "",
+          session.settledAt ?? "",
+          session.archivedAt ?? "",
+          session.pendingInputItemId ?? "",
+          session.title ?? "",
+          session.laneId ?? "",
+          session.pinned ? "1" : "0",
+        ].join("\u001f")
+      : ""
+  );
+
+  const listedIds = new Set(listed.map((session) => session.id));
+  const nowMs = Date.now();
+  const candidates = new Map<string, { id: string; urgent: boolean; verifiedAtMs: number; stamp: string }>();
+  const consider = (session: TerminalSessionSummary, includeSettled: boolean) => {
+    if (listedIds.has(session.id)) {
+      retainedForeignVerifyAtMs.delete(retainedForeignVerifyKey(binding.key, session.id));
+      return;
+    }
+    const urgent = isUrgentMissingRetainedRow(session);
+    if (!urgent && !includeSettled) return;
+    const key = retainedForeignVerifyKey(binding.key, session.id);
+    if (inFlightRetainedForeignVerifyKeys.has(key)) return;
+    const verifiedAtMs = retainedForeignVerifyAtMs.get(key) ?? 0;
+    const cooldownMs = urgent ? URGENT_RETAINED_FOREIGN_VERIFY_COOLDOWN_MS : SETTLED_RETAINED_FOREIGN_VERIFY_COOLDOWN_MS;
+    if (verifiedAtMs > 0 && nowMs - verifiedAtMs < cooldownMs) return;
+    const existing = candidates.get(session.id);
+    if (!existing || (urgent && !existing.urgent)) {
+      candidates.set(session.id, { id: session.id, urgent, verifiedAtMs, stamp: rowVerifyStamp(session) });
+    }
+  };
+  if (hydrated) for (const entry of hydrated.values()) consider(entry, true);
+  if (older) for (const entry of older.values()) consider(entry, false);
+  if (candidates.size === 0) return;
+
+  // Fair-share selection: reserve up to 2 slots for non-urgent settled rows when
+  // present so 6+ live urgent rows can never permanently starve deleted settled chats.
+  const urgentCandidates = [...candidates.values()]
+    .filter((item) => item.urgent)
+    .sort((a, b) => a.verifiedAtMs - b.verifiedAtMs);
+  const settledCandidates = [...candidates.values()]
+    .filter((item) => !item.urgent)
+    .sort((a, b) => a.verifiedAtMs - b.verifiedAtMs);
+  const settledReserve = settledCandidates.length > 0 ? Math.min(2, settledCandidates.length) : 0;
+  const urgentTake = Math.min(urgentCandidates.length, MAX_MISSING_RETAINED_FOREIGN_VERIFY - settledReserve);
+  const settledTake = Math.min(settledCandidates.length, MAX_MISSING_RETAINED_FOREIGN_VERIFY - urgentTake);
+  const pickedItems = [
+    ...urgentCandidates.slice(0, urgentTake),
+    ...settledCandidates.slice(0, settledTake),
+  ];
+  const initialStampById = new Map(pickedItems.map((item) => [item.id, item.stamp] as const));
+  const picked = pickedItems.map((item) => item.id);
+  for (const id of picked) inFlightRetainedForeignVerifyKeys.add(retainedForeignVerifyKey(binding.key, id));
+
+  const timeoutMs = binding.kind === "remote" ? machineReadTimeoutMs(binding.targetId) : MACHINE_READ_TIMEOUT_MS;
+  void Promise.all(
+    picked.map((id) =>
+      withTimeout(getSession(id, binding, { authoritative: true }), timeoutMs, "sessions.get")
+        .then((row) => ({ id, row: (row ?? null) as TerminalSessionSummary | null, ok: true as const }))
+        .catch(() => ({ id, row: null, ok: false as const }))
+        .finally(() => {
+          inFlightRetainedForeignVerifyKeys.delete(retainedForeignVerifyKey(binding.key, id));
+        }),
+    ),
+  ).then((results) => {
+    const doneMs = Date.now();
+    if (retainedForeignVerifyAtMs.size > 1_000) retainedForeignVerifyAtMs.clear();
+    if (generation !== runtime.generation) return;
+    const latestStore = rootAppStoreApi.getState();
+    const latestEntry = latestStore.crossMachineLanesByMachineId[machineId];
+    if (!latestEntry || (latestEntry.binding && !sameBindingKey(latestEntry.binding.key, binding.key))) return;
+
+    const droppedIds: string[] = [];
+    const refreshedById = new Map<string, TerminalSessionSummary>();
+    const currentHydrated = hydratedForeignSessionsByBinding.get(binding.key);
+    const currentOlder = olderSettledForeignSessionsByBinding.get(binding.key);
+    const currentSessionsById = new Map(latestEntry.sessions.map((session) => [session.id, session] as const));
+    for (const item of results) {
+      const key = retainedForeignVerifyKey(binding.key, item.id);
+      if (!item.ok) {
+        retainedForeignVerifyAtMs.set(key, doneMs);
+        continue;
+      }
+      // Reject stale verification replies when a targeted refresh or work-group
+      // update already replaced the row while this read was in flight.
+      const expectedStamp = initialStampById.get(item.id) ?? "";
+      const currentRow = currentSessionsById.get(item.id) ?? currentHydrated?.get(item.id) ?? currentOlder?.get(item.id);
+      if (currentRow && rowVerifyStamp(currentRow) !== expectedStamp) {
+        continue;
+      }
+      const hidden = item.row != null && isHiddenFromWork(item.row) && isChatToolType(item.row.toolType);
+      const liveRow = item.row && !item.row.archivedAt && !hidden ? item.row : null;
+      if (!liveRow) {
+        droppedIds.push(item.id);
+        continue;
+      }
+      retainedForeignVerifyAtMs.set(key, doneMs);
+      if (currentHydrated?.has(liveRow.id)) currentHydrated.set(liveRow.id, liveRow);
+      if (currentOlder?.has(liveRow.id)) currentOlder.set(liveRow.id, liveRow);
+      refreshedById.set(liveRow.id, liveRow);
+    }
+
+    if (droppedIds.length > 0) evictCrossMachineHydratedSessions(binding, droppedIds);
+    if (droppedIds.length === 0 && refreshedById.size === 0) return;
+    const droppedSet = new Set(droppedIds);
+    let changed = false;
+    const nextSessions: TerminalSessionSummary[] = [];
+    for (const session of latestEntry.sessions) {
+      if (droppedSet.has(session.id)) {
+        changed = true;
+        continue;
+      }
+      const fresh = refreshedById.get(session.id);
+      if (fresh) {
+        nextSessions.push(fresh);
+        changed = true;
+      } else {
+        nextSessions.push(session);
+      }
+    }
+    if (!changed) return;
+    latestStore.mergeCrossMachineLanes({
+      machineId: latestEntry.machineId,
+      machineName: latestEntry.machineName,
+      sessions: applyPendingForeignMetadata(binding, nextSessions, doneMs),
+    });
+  });
 }
 
 /**
@@ -2335,6 +2515,8 @@ onKeptSlicesForgotten(() => {
   publishCloudConnectionStates();
   clearRetainedSlots();
   hydratedForeignSessionsByBinding.clear();
+  retainedForeignVerifyAtMs.clear();
+  inFlightRetainedForeignVerifyKeys.clear();
   clearForeignSettledPagingState();
   sessionFeeds.forgetUnlistedChats();
   runtime.laneReadAtMsByMachineId.clear();
@@ -2762,6 +2944,7 @@ export async function loadMoreForeignSettledSessions(): Promise<void> {
                   settledLimit: FOREIGN_SETTLED_SESSION_LIMIT,
                   includeArchived: false,
                   excludeSettledSubagents: true,
+                  rollUpFinishedSubagents: true,
                   settledOnly: true,
                   settledBefore: requestedCursor,
                 },
@@ -2805,9 +2988,11 @@ export async function loadMoreForeignSettledSessions(): Promise<void> {
   );
 }
 
+class MachineReadTimeout extends Error {}
+
 function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+    const timer = setTimeout(() => reject(new MachineReadTimeout(`${label} timed out after ${ms}ms`)), ms);
     promise.then(
       (value) => {
         clearTimeout(timer);
@@ -2972,6 +3157,9 @@ async function resolveLaneCadence(
   return lanes;
 }
 
+/** This store reads each machine again on its events and on its cadence. */
+const SAVED_ROWS_FIRST = { allowSaved: true } as const;
+
 async function readMachine(
   machineId: string,
   machineName: string,
@@ -2999,10 +3187,11 @@ async function readMachine(
   if (machineCallsInFlight.has(machineId)) return;
   const lightReadTimeoutMs = machineReadTimeoutMs(targetId, "light");
   const heavyReadTimeoutMs = machineReadTimeoutMs(targetId, "heavy");
+  const read = machineReadProgress();
   const track = <T,>(promise: Promise<T>): Promise<T> => trackMachineCall(machineId, promise);
   const readLanes = (includeStatus: boolean) =>
     withTimeout(
-      track(listLanes({ includeArchived: false, includeStatus }, binding)),
+      track(listLanes({ includeArchived: false, includeStatus }, binding, SAVED_ROWS_FIRST)),
       includeStatus ? heavyReadTimeoutMs : lightReadTimeoutMs,
       `lane.list on ${machineName}`,
     );
@@ -3036,7 +3225,7 @@ async function readMachine(
     if (!isAdeAvailable(listPrs)) return null;
     try {
       const response = await withTimeout(
-        track(listPrs(binding)),
+        track(listPrs(binding, SAVED_ROWS_FIRST)),
         heavyReadTimeoutMs,
         `pr.listAll on ${machineName}`,
       );
@@ -3052,7 +3241,7 @@ async function readMachine(
     const statusDue = shouldReadLaneStatus(machineId, depth);
     const lanesDue = statusDue || shouldReadLanes(machineId);
     const readSessionList = () => withTimeout(
-      track(listSessions(foreignSessionListArgs(machineId), binding)),
+      track(listSessions(foreignSessionListArgs(machineId), binding, SAVED_ROWS_FIRST)),
       lightReadTimeoutMs,
       `session.list on ${machineName}`,
     );
@@ -3069,8 +3258,8 @@ async function readMachine(
       return { result: await readSessionList(), full: true };
     };
     const [laneResult, sessionsAnswer, duePrs] = await Promise.all([
-      lanesDue ? readLanes(statusDue) : null,
-      readSessions(),
+      lanesDue ? read.watch(statusDue ? "lanes_status" : "lanes_list", () => readLanes(statusDue)) : null,
+      read.watch("sessions_list", readSessions),
       lanesDue ? readPrs() : null,
     ]);
     // Cancellation: a scope change or a newer snapshot bumped the generation
@@ -3089,7 +3278,7 @@ async function readMachine(
       laneResult ? decodeLanes(laneResult, statusDue) : null,
       sessions,
       generation,
-      async () => decodeLanes(await readLanes(false), false),
+      async () => decodeLanes(await read.watch("lanes_catchup", () => readLanes(false)), false),
       statusDue,
     );
     if (generation !== runtime.generation) return;
@@ -3133,12 +3322,14 @@ async function readMachine(
       }),
       error: null,
     });
+    if (isMachineEligibleNow(machineId)) noteLiveMachineRead(machineId, accountMachineKey);
     // Only a full page can say a launched chat is absent from it, and paging
     // availability must publish AFTER the online slice commits to the store.
     if (sessionsAnswer.full) {
       // The page as it was read: one hidden delete must not make a full page look like the last one.
       noteForeignSessionPage(machineId, listed, binding, machineName);
       noteChatLaunchSourceRead(chatLaunchBindingKey(binding), readStartedAtMs, new Set(sessions.map((session) => session.id)));
+      revalidateMissingRetainedForeignSessions(machineId, binding, listed, generation);
     }
   } catch (error) {
     if (generation !== runtime.generation) return;
@@ -3164,7 +3355,7 @@ async function readMachine(
       ...(isMachineEligibleNow(machineId) ? { online: true } : {}),
       error: message,
     });
-    reportPersistentMachineReadFailure(machineId, message);
+    reportPersistentMachineReadFailure(machineId, error, read.operation, "remote", sessionRead);
   }
 }
 
@@ -3194,12 +3385,57 @@ function reportMissingMachineReadBridge(
   forwardSignalToSentry("work.machine_read_bridge_missing", { error: message });
 }
 
+type MachineReadOperation = "lanes_status" | "lanes_list" | "sessions_list" | "lanes_catchup";
+
+/** Observe the first rejecting branch without changing Promise.all or the error it returns. */
+function machineReadProgress() {
+  let failed: MachineReadOperation | undefined;
+  return {
+    watch<T>(operation: MachineReadOperation, start: () => Promise<T>): Promise<T> {
+      try {
+        const promise = start();
+        void promise.catch(() => { failed ??= operation; });
+        return promise;
+      } catch (error) {
+        failed = operation;
+        throw error;
+      }
+    },
+    get operation(): MachineReadOperation | "apply_rows" { return failed ?? "apply_rows"; },
+  };
+}
+
+function machineReadReason(error: unknown) {
+  if (error instanceof MachineReadTimeout) return "renderer_timeout";
+  if (isWebRuntimePinUnroutableError(error)) return "stale_pin";
+  switch (isRecord(error) ? error.code : null) {
+    case "project_changed": return "project_changed";
+    case "missing_project":
+    case "project_not_open": return "project_not_open";
+    case "unsupported_action": return "unsupported";
+    case "host_unavailable": return "host_unavailable";
+    case "timeout": return "transport_timeout";
+    case "connection_lost_outcome_unknown":
+    case "not_connected":
+    case "disconnected": return "disconnected";
+    default: return classifyFirstLoadError(error);
+  }
+}
+
 /** Sends a machine's read failure to Sentry once, when Work starts showing it. */
-function reportPersistentMachineReadFailure(machineId: string, message: string): void {
+function reportPersistentMachineReadFailure(
+  machineId: string, error: unknown, operation: MachineReadOperation | "apply_rows",
+  scope: "remote" | "local", cadence: SessionReadKind,
+): void {
   const entry = rootAppStoreApi.getState().crossMachineLanesByMachineId[machineId];
   if (entry?.failedReads !== MACHINE_READ_FAILURE_NOTICE_THRESHOLD) return;
+  const reason = machineReadReason(error);
+  const stale = reason === "stale_pin" || reason === "project_changed";
   forwardSignalToSentry("work.machine_read_failed", {
-    error: message,
+    stage: operation === "lanes_catchup" ? "catch_up" : operation === "apply_rows" ? "apply" : "list",
+    operation, reason, scope, cadence,
+    outcome: stale ? "stale" : !entry.online ? "offline" : reason === "unsupported" ? "unsupported" : "sustained",
+    retry: !entry.online ? "await_connection" : machineCallsInFlight.has(machineId) ? "pending_call" : "next_refresh",
     failedReads: entry.failedReads,
     online: entry.online,
     hasRetainedSessions: entry.sessions.length > 0,
@@ -3213,6 +3449,7 @@ async function readThisMachine(
   slotId: string = THIS_MACHINE_ID,
 ): Promise<void> {
   const store = rootAppStoreApi.getState();
+  const read = machineReadProgress();
   const readLanes = async (includeStatus: boolean) => {
     const lanes = await withTimeout(
       window.ade.lanes.list(
@@ -3246,15 +3483,15 @@ async function readThisMachine(
     const statusDue = shouldReadLaneStatus(slotId, depth);
     const lanesDue = statusDue || shouldReadLanes(slotId);
     const [laneResult, sessions, duePrs] = await Promise.all([
-      lanesDue ? readLanes(statusDue) : null,
-      withTimeout(
+      lanesDue ? read.watch(statusDue ? "lanes_status" : "lanes_list", () => readLanes(statusDue)) : null,
+      read.watch("sessions_list", () => withTimeout(
         window.ade.sessions.list(
           foreignSessionListArgs(slotId),
           binding,
         ),
         MACHINE_READ_TIMEOUT_MS,
         "session.list on This computer",
-      ),
+      )),
       lanesDue ? readPrs() : null,
     ]);
     if (generation !== runtime.generation) return;
@@ -3264,7 +3501,7 @@ async function readThisMachine(
       laneResult,
       sessions,
       generation,
-      () => readLanes(false),
+      () => read.watch("lanes_catchup", () => readLanes(false)),
       statusDue,
     );
     if (generation !== runtime.generation) return;
@@ -3291,6 +3528,7 @@ async function readThisMachine(
     });
     noteForeignSessionPage(slotId, sessions, binding, THIS_MACHINE_NAME);
     noteChatLaunchSourceRead(chatLaunchBindingKey(binding), readStartedAtMs, new Set(sessions.map((session) => session.id)));
+    revalidateMissingRetainedForeignSessions(slotId, binding, sessions, generation);
   } catch (error) {
     if (generation !== runtime.generation) return;
     const message = error instanceof Error ? error.message : String(error);
@@ -3307,7 +3545,7 @@ async function readThisMachine(
       online: true,
       error: message,
     });
-    reportPersistentMachineReadFailure(slotId, message);
+    reportPersistentMachineReadFailure(slotId, error, read.operation, "local", "full");
   }
 }
 
@@ -3901,6 +4139,8 @@ function applyReachability(): void {
       }
     }
   }
+  /** Forgotten like the others, but listed until the saved chats read. */
+  const heldForSavedRead = new Set<string>();
   const scopedMachineIds = new Set([
     ...Object.keys(store.crossMachineLanesByMachineId),
     ...(store.crossMachineLaneIntendedMachineIds ?? []),
@@ -3938,7 +4178,11 @@ function applyReachability(): void {
 
     if (!machine) {
       // Its saved chats list with no connection from here on, once they are read again.
-      if (entry && (isCloudConnectionTarget(slotMachineId) || isDeletedCloudTarget(slotMachineId))) readSavedChats = true;
+      if (entry && (isCloudConnectionTarget(slotMachineId) || isDeletedCloudTarget(slotMachineId))) {
+        readSavedChats = true;
+        // Until then its rows stay, as at rest: dropped now, they would leave the list and come back.
+        if (entry.sessions.length > 0 && holdSliceUntilSavedRead(machineId)) heldForSavedRead.add(machineId);
+      }
       forgotten.push(machineId);
       continue;
     }
@@ -4026,7 +4270,7 @@ function applyReachability(): void {
         foreignSettledPagingByMachineId.delete(machineId);
       }
     }
-    store.dropCrossMachineLanes(forgotten);
+    store.dropCrossMachineLanes(forgotten.filter((machineId) => !heldForSavedRead.has(machineId)));
   }
   const reachableIds = new Set(reachable);
   const dimmed = Object.entries(store.crossMachineLanesByMachineId).some(([machineId, entry]) =>
@@ -4681,6 +4925,8 @@ function resetMachineTracking(options: { preserveSessionHistory?: boolean; prese
     hydratedForeignSessionsByBinding.clear();
     clearForeignSettledPagingState();
   }
+  retainedForeignVerifyAtMs.clear();
+  inFlightRetainedForeignVerifyKeys.clear();
   runtime.connectionsReadSignature = null;
 }
 
@@ -4735,6 +4981,9 @@ function savedChatsContext(): SavedChatsContext {
     projectKey,
     machineKey,
     projectId,
+    get boundTargetId() {
+      return runtime.scope.boundTargetId;
+    },
     // Before the first snapshot of an attach the connections are old ones.
     isActive: () => runtime.refCount > 0
       && connectionSnapshotSeen
@@ -5079,6 +5328,7 @@ export function refreshCrossMachineSessionsForBinding(
         machineId: latestEntry.machineId,
       }),
     });
+    revalidateMissingRetainedForeignSessions(latestEntry.machineId, binding, listed, generation);
   }).catch(() => {
     // Periodic sync retains optimistic rows and reconciles on the next tick.
   });
@@ -5248,6 +5498,8 @@ export function resetCrossMachineLaneSyncForTest(): void {
   noteCloudConnectionStates(null);
   pendingForeignOptimisticSessionsByBinding.clear();
   hydratedForeignSessionsByBinding.clear();
+  retainedForeignVerifyAtMs.clear();
+  inFlightRetainedForeignVerifyKeys.clear();
   inFlightForeignPagingDropsByToken.clear();
   clearForeignSettledPagingState();
   pendingForeignPinsByBinding.clear();

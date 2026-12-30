@@ -14,6 +14,7 @@
  */
 
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
+import { isRetiredOpenCodeSignIn } from "../../../shared/cloudSignIns";
 import { cloudChoiceKey } from "../../../shared/providerLoginsCloudSetting";
 import type { ProviderLoginProvider } from "../../../shared/types/providerLogins";
 import {
@@ -24,6 +25,7 @@ import {
   type RotatingRenewalVerdict,
 } from "../account/rotatingCredentialOwner";
 import { noteProviderLoginChanged } from "../ai/providerLoginChanged";
+import { carryRow } from "./providerLoginCarry";
 import { appliedEntryState, hasAppliedTargets, writeBackSignIn, type AppliedEntry } from "./providerLoginApply";
 import {
   PROVIDER_LOGIN_VAULT_KIND,
@@ -78,6 +80,7 @@ export function createTakeover(s: SyncShared) {
 
   /** The applied copy of this provider that renews elsewhere and has less than 60 s left, if any. */
   function expiringCopy(provider: string): { place: string; entry: AppliedEntry } | null {
+    if (provider === "opencode") return null;
     for (const [place, entry] of Object.entries(s.appliedCache?.applied ?? {})) {
       if (entry.provider !== provider || !entry.accessOnly || entry.expiresAt == null) continue;
       if (entry.expiresAt - now() >= SHORT_WAIT_LEFT_MS) continue;
@@ -116,15 +119,9 @@ export function createTakeover(s: SyncShared) {
   const rowOf = (vault: ProviderLoginVault | null, key: string): VaultRow | undefined =>
     vault?.list(ACCOUNT_SCOPE_ALL).find((entry) => entry.kind === PROVIDER_LOGIN_VAULT_KIND && entry.key === key && !entry.deleted);
 
-  /**
-   * How this computer takes the renewal of `key` over. OpenCode's only after
-   * its owner gave it up: an owner that comes back could not take the newer
-   * copy into its store (`WRITE_BACK_FILES`).
-   */
   function takeoverHow(provider: ProviderLoginProvider, key: string): "renew" | "cli" | null {
-    const how = TAKEOVER_HOW[provider];
-    if (how) return how;
-    return provider === "opencode" && rowOf(deps.vault(), key)?.refreshOwner === ROTATING_OWNER_RELEASED ? "renew" : null;
+    if (isRetiredOpenCodeSignIn(PROVIDER_LOGIN_VAULT_KIND, key)) return null;
+    return TAKEOVER_HOW[provider] ?? null;
   }
 
   /**
@@ -185,7 +182,7 @@ export function createTakeover(s: SyncShared) {
   /**
    * Claim the renewal of one sign-in with the 60 s grace, wait the 30 s claim
    * settle, check again, then get the full copy here (apply sees the new
-   * owner) and renew it: ADE's renew call for Codex and Grok (one CLI
+   * owner) and renew it: DAEX's renew call for Grok (one CLI
    * process), the CLI itself on start for Kimi and Pi. Capture then pushes
    * the renewed copy into the same key, with this computer as the owner.
    * "No renewals for nobody": only a sign-in that is on and in use for ADE
@@ -201,6 +198,7 @@ export function createTakeover(s: SyncShared) {
       deps.logger.info("provider_login.takeover", { provider, step, result, ms: now() - started });
       return result;
     };
+    if (carryRow(provider).carry !== "carried") return finish("none", "unsupported");
     if (!vault || !machine || !rotating || !how) return finish("none", "unsupported");
     if (how === "renew" && !deps.renewer?.aheadMs[provider]) return finish("none", "unsupported");
     const signIn = signInsFromVault(vault, originId(machine.machineKey), cloudSetting(), machine.deviceId).find((entry) => entry.key === key);
@@ -236,6 +234,7 @@ export function createTakeover(s: SyncShared) {
 
   /** Claim the renewal of one sign-in, wait the claim settle, and check again. Null: the account holds no copy to claim. */
   async function claimRenewal(provider: ProviderLoginProvider, key: string): Promise<{ verdict: RotatingRenewalVerdict; claimed: boolean } | null> {
+    if (!takeoverHow(provider, key)) return null;
     const vault = deps.vault();
     const machine = deps.machine();
     const rotating = deps.rotatingVault?.() ?? null;
@@ -309,6 +308,7 @@ export function createTakeover(s: SyncShared) {
       return false;
     };
     if (deps.cloudComputer || !row || !payload || !parsedKey) return refused("no_item");
+    if (carryRow(provider).carry !== "carried") return refused("not_carried");
     if (!isOriginOf(parsedKey.origin12, originId(machine.machineKey)) || payload.origin.deviceId !== machine.deviceId) return refused("not_origin");
     if (payload.provider !== provider || payload.slot !== memo.slot || payload.class !== "renewing" || memo.class !== "renewing") return refused("not_renewing");
     if (provider === "pi" && memo.slot === "anthropic") return refused("not_carried");
@@ -402,6 +402,7 @@ export function createTakeover(s: SyncShared) {
     const pending = new Set(vault.pendingKeys?.(ACCOUNT_SCOPE_ALL, PROVIDER_LOGIN_VAULT_KIND) ?? []);
     const targets: OwnerRenewTarget[] = [];
     for (const signIn of signInsFromVault(vault, origin12, cloudSetting(), machine.deviceId)) {
+      if (carryRow(signIn.provider).carry !== "carried") continue;
       if (signIn.class !== "renewing" || !signIn.onForCloud || !signIn.inUseOnCloud) continue;
       const row = rows.get(signIn.key);
       if (!row || pending.has(signIn.key)) continue;

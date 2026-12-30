@@ -30,9 +30,9 @@
   <img src="assets/readme/hero.png" alt="DAEX on a Mac, a server, and a phone" width="900" />
 </p>
 
-DAEX (formerly ADE) puts 13 coding agents — including Claude Code, Codex, Cursor, Factory Droid, OpenCode, and Antigravity — in one app. You use the plans you already pay for.
+DAEX (formerly ADE) puts 13 coding agents — including Claude Code, Codex, Cursor, Factory Droid, OpenCode, and Antigravity — in one app. Start with [DAEX Free Models](https://daex.dev/free) or use the plans you already pay for.
 
-You don't need a computer of your own. Every DAEX account has **DAEX Cloud**, a machine that is always there, in every "Run on" menu on the web, the iPhone and the desktop. Sign in at [app.ade-app.dev](https://app.ade-app.dev) or on your phone, connect GitHub, pick a repo, and work. Each cloud lane gets its own computer that sleeps when idle and wakes when you send it work.
+You don't need a computer of your own. Every DAEX account has **DAEX Cloud**, a machine that is always there, in every "Run on" menu on the web, the iPhone and the desktop. Sign in at [app.ade-app.dev](https://app.ade-app.dev) or on your phone, start a project (or connect GitHub to open a repo), and work. Each cloud lane gets its own computer that sleeps when idle and wakes when you send it work.
 
 Your own machines sit next to DAEX Cloud. Sign in on each one, and you can reach all of them from the desktop app, the terminal, the web, or your phone. Every chat and terminal session stays in sync. I start a task on my desktop at home, check on it from my phone at the gym, and finish it in a browser on a friend's laptop.
 
@@ -95,16 +95,15 @@ You can skip the account. DAEX still works on that one machine, but you can't re
 
 ## Set up your models
 
-Go to **Settings → AI Providers**.
+Open **Settings → Providers**. DAEX downloads each agent the first time a computer needs it.
 
-- **Use a subscription you already have.** Sign in to Claude, ChatGPT, Cursor, or Factory. If you're already signed in to that tool's own CLI, DAEX uses it.
-- **Or paste an API key.** Anthropic, OpenAI, Google, DeepSeek, xAI, Mistral, Groq, OpenRouter, and others. OpenCode reaches 160+ more.
-- **Click Verify, then pick a default model.** You can switch models in any chat.
-- **Mix them.** Under **Advanced**, add any OpenAI- or Anthropic-compatible provider, so you can run, say, DeepSeek inside Claude Code.
+- Pick a [DAEX Free Model](https://daex.dev/free) or a free OpenCode Zen model without an AI account.
+- Sign in to your agent on the computer that will run it. Claude Code, Codex and Antigravity sign in separately on each computer. On DAEX Cloud, Claude and ChatGPT subscriptions work in CLI sessions only.
+- Choose **API keys → Add API key**, then select the provider, key, agents and models. In a new chat, open the model picker to choose an account or key. Your API provider bills usage separately from DAEX Cloud computer time.
 
-You don't need to install the agents. DAEX downloads them the first time a machine needs one. Model calls go straight from the machine that runs the agent to the provider, not through DAEX. Your keys, sign-ins and Passwords follow your account to every machine, DAEX Cloud too.
+New hosted keys normally include your computers and DAEX Cloud. Saving a key alone does not make it the Cloud default. See [Pick an agent](https://daex.dev/docs/agents/pick-an-agent) for supported APIs, computer access and Cloud billing.
 
-More: [AI providers](https://daex.dev/docs/configuration/ai-providers).
+When you use your own plan or key, the agent’s computer sends model requests to the provider. DAEX Free Models route through DAEX’s server. See the [Privacy Policy](https://daex.dev/privacy#sponsored).
 
 ## Where it runs
 
@@ -115,7 +114,7 @@ More: [AI providers](https://daex.dev/docs/configuration/ai-providers).
 | Web | Any browser, at [app.ade-app.dev](https://app.ade-app.dev) |
 | Phone | iPhone, on the [App Store](https://daex.dev/ios). Android coming soon. |
 | Brain only | Linux (x64, arm64), plus everything above |
-| DAEX Cloud | Every account. One Linux computer per cloud lane, run by DAEX |
+| DAEX Cloud | Every account. Linux computers, Cloud Macs, Cloud iPhone simulators, and TestFlight builds, run by DAEX |
 
 A Linux server can run just the Brain, and you can use it from any client. A few Mac features aren't on [Windows](https://daex.dev/docs/getting-started/windows) or [Linux](https://daex.dev/docs/getting-started/linux) yet.
 

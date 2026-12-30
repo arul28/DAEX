@@ -1,3 +1,4 @@
+import { isLocalMachineKeptSeparate } from "../../../../desktop/src/main/services/account/localMachineIdentity";
 import { recordAccountChangeMarks } from "../account/accountChangeMarks";
 import {
   accountMachineKeyHeaders,
@@ -548,6 +549,7 @@ export function createPushRelayClient(args: {
         // The vault answers by computer: it knows this app reads "not for this computer", and a DAEX Cloud computer.
         if (pathSuffix.startsWith("/attention/account/vault")) {
           headers["x-ade-vault-where"] = "1";
+          if (isLocalMachineKeptSeparate()) headers["x-ade-machine-kept-separate"] = "1";
           if (isAdeCloudComputer()) headers["x-ade-machine-kind"] = "cloud";
         }
       }

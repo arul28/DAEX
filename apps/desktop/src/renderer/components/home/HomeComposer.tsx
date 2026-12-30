@@ -1,7 +1,17 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps } from "react";
 import { CaretDown, Check, DownloadSimple, GitBranch, GitFork, Terminal } from "@phosphor-icons/react";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import { useNavigate } from "react-router-dom";
+import { DAEX_CLOUD_WHERE_KEY } from "../../../shared/whereScope";
+import { isConnectionRoute } from "../../../shared/connectionRoute";
+import { isConnectionHarness } from "../../../shared/connectionPreferences";
+import { EMPTY_PAYER, workDraftDefault, workPayerProblem } from "../chat/workDraftConnections";
+import { useLaunchConnections } from "../../hooks/useLaunchConnections";
+import { pickerConnectionRetryKeptSeparate } from "../shared/ModelPicker/pickerConnections";
+import { useCloudLaunchKeys } from "../../hooks/useCloudLaunchKeys";
+import { connectionProblem, readConnectionId } from "../../lib/connectionLaunch";
+import { useLocalMachineKey } from "../../lib/remoteWorkPins";
+import { useAccountScope } from "../../state/accountScopedStorage";
 import { machineIdForBinding } from "../../../shared/machineIdentity";
 import { CLOUD_LAUNCH_MAX_FILE_BYTES } from "../../../../../account-directory/src/cloud/contract";
 import { BRAND } from "../../../shared/brand";
@@ -17,10 +27,12 @@ import {
   pickOpenCodeZenFallbackModelId,
   zenFreeDefaultModelId,
 } from "../../../shared/freeModels";
-import { getAppDefaultModelDescriptor, resolveProviderGroupForModel, type FastTier } from "../../../shared/modelRegistry";
+import { decodeOpenCodeRegistryId, getAppDefaultModelDescriptor, resolveProviderGroupForModel, type FastTier } from "../../../shared/modelRegistry";
+import { isOpenCodeApiConnectionProviderId } from "../../../shared/apiConnections";
 import type { AgentChatFileRef, AgentChatLaunchDefaults, AiSettingsStatus, LaneSummary } from "../../../shared/types";
 import { captureError } from "../../../shared/sentry/capture";
 import { getAiStatusCached } from "../../lib/aiDiscoveryCache";
+import { runActionChunkImport } from "../../lib/actionChunkImport";
 import { arePathsEqual } from "../../lib/pathUtils";
 import { listLanesCoalesced } from "../../lib/laneReadCache";
 import type { NativeControlState } from "../../lib/draftLaunchJobs";
@@ -39,11 +51,12 @@ import {
 } from "../../lib/nativeLaunchControls";
 import { navigateToAppTarget } from "../../lib/openExternal";
 import { useAppStore, useRootAppStore } from "../../state/appStore";
-import { useRemoteTargetVersion } from "../../state/projectMachines";
+import { remoteTargetMachineKeyNow, useRemoteTargetVersion } from "../../state/projectMachines";
 import { useCloudAccount } from "../../state/cloudAccountStore";
 import { defaultCloudModel, resolveAdeCloudDraftModelIds, useCloudModelCatalog } from "../../state/cloudModelCatalog";
-import { localBindingFromRecent } from "../app/projectTabGrouping";
-import { AgentChatComposer } from "../chat/AgentChatComposer";
+import { ACCOUNT_MACHINE_TARGET_PREFIX, localBindingFromRecent } from "../app/projectTabGrouping";
+import { AgentChatComposer, LiveDraftComposer } from "../chat/AgentChatComposer";
+import type { ComposerDraftStore } from "../chat/chatLiveEvents";
 import { adeCloudAccountBlock, runAdeCloudTrayAction, type AdeCloudTrayAction } from "../chat/useAdeCloudDraft";
 import type { CloudGitPreflight } from "../../../shared/cloudGitCredential";
 import { askToPublishToGitHub } from "../projects/accountProjectCopies";
@@ -86,6 +99,7 @@ import {
   captureHomePromptSent,
   coarseHomeModelFamily,
 } from "./homeAnalytics";
+import { useHomeComposerDraftStore } from "./homeLayout";
 import type { HomePromptDestination } from "../../../shared/types/productAnalytics";
 import { HOME_SHELF_TRIGGER_CLASS } from "./homeShelfStyles";
 import { showToast } from "../app/toast/toastStore";
@@ -116,12 +130,15 @@ export type HomeComposerSubmitPayload = {
 };
 
 const NO_ATTACHMENTS: AgentChatFileRef[] = [];
+/** Deferred clear so leaving Home drops an unused Settings › Providers model ask without tripping StrictMode's dev remount. */
+let clearRequestedModelTimer: number | null = null;
 /** A failed model status read is tried this many times, this far apart (times the try). */
 const AI_STATUS_READ_ATTEMPTS = 3;
 const AI_STATUS_RETRY_MS = 1_500;
 /** Run on's one row for a projectless chat: it runs on the person's own computer. */
 const HOME_PERSONAL_OPTION_ID = "home-personal";
 const NO_LANES: LaneSummary[] = [];
+const NOOP_DRAFT_SUBSCRIBE = () => () => {};
 const noop = () => {};
 const searchNothing = async () => [];
 
@@ -394,6 +411,7 @@ export default function HomeComposer({
   onProjectAction,
   onSubmit,
   draft: controlledDraft,
+  draftStore,
   onDraftChange,
   attachments: controlledAttachments,
   onAttachmentsChange,
@@ -405,7 +423,6 @@ export default function HomeComposer({
   onSendRequestTaken,
   autoFocus = false,
   firstPrompt = false,
-  onReady,
   className,
 }: {
   projectItems: readonly HomePickerProjectItem[];
@@ -425,6 +442,7 @@ export default function HomeComposer({
   onProjectAction: (intent: HomeProjectAction) => void;
   onSubmit: (payload: HomeComposerSubmitPayload) => Promise<boolean> | boolean;
   draft?: string;
+  draftStore?: Pick<ComposerDraftStore, "get" | "subscribe">;
   onDraftChange?: (next: string) => void;
   attachments?: AgentChatFileRef[];
   onAttachmentsChange?: (updater: AgentChatFileRef[] | ((current: AgentChatFileRef[]) => AgentChatFileRef[])) => void;
@@ -437,7 +455,6 @@ export default function HomeComposer({
   onSendRequestTaken?: () => void;
   autoFocus?: boolean;
   firstPrompt?: boolean;
-  onReady?: (ready: boolean) => void;
   className?: string;
 }) {
   const navigate = useNavigate();
@@ -452,7 +469,18 @@ export default function HomeComposer({
 
   const [uncontrolledDraft, setUncontrolledDraft] = useState("");
   const [uncontrolledAttachments, setUncontrolledAttachments] = useState<AgentChatFileRef[]>(NO_ATTACHMENTS);
+  const useLiveDraftStore = controlledDraft === undefined && draftStore != null;
   const draft = controlledDraft ?? uncontrolledDraft;
+  const getLiveDraft = useCallback(
+    () => (useLiveDraftStore ? draftStore.get() : draft),
+    [draft, draftStore, useLiveDraftStore],
+  );
+  const storeDraftHasText = useSyncExternalStore(
+    useLiveDraftStore ? draftStore.subscribe : NOOP_DRAFT_SUBSCRIBE,
+    () => (useLiveDraftStore ? draftStore.get().trim().length > 0 : false),
+    () => false,
+  );
+  const draftHasText = useLiveDraftStore ? storeDraftHasText : draft.trim().length > 0;
   const attachments = controlledAttachments ?? uncontrolledAttachments;
   const setDraft = useCallback((next: string) => {
     if (onDraftChange) onDraftChange(next);
@@ -467,10 +495,6 @@ export default function HomeComposer({
   // Send pressed with nowhere to send: one line above the box, gone once a destination is picked.
   const [sendHint, setSendHint] = useState<string | null>(null);
   const [queuedSendWhileHydrating, setQueuedSendWhileHydrating] = useState(false);
-  useEffect(() => {
-    onReady?.(true);
-    return () => onReady?.(false);
-  }, [onReady]);
 
   const [focusRequest, setFocusRequest] = useState(() => (autoFocus ? 1 : 0));
   const [aiStatusEntry, setAiStatusEntry] = useState<{ scopeKey: string; status: AiSettingsStatus } | null>(null);
@@ -480,7 +504,7 @@ export default function HomeComposer({
   const [laneChoice, setLaneChoice] = useState<HomeLaneChoice>(() => (selected?.kind === "new" ? "primary" : "new-lane"));
   const [pickedCloudTierId, setCloudTierId] = useState<CloudSizeId>("small");
   const [cloudOs, setCloudOs] = useState<CloudComputerOs>("linux");
-  const [modelChoice, setModelChoice] = useState<{
+  const [localChoice, setModelChoice] = useState<{
     id: string;
     options: ModelPickerSelection;
     fastTier?: FastTier | null;
@@ -542,14 +566,67 @@ export default function HomeComposer({
     retryAccountAdd,
   } = useHomeCloudTarget({ webMode, selected, picks, machine, setMachine });
   const personal = selected?.kind === "personal";
+  // A connection has an explicit destination. Never redirect an unavailable
+  // project copy to Cloud or silently substitute the destination's default.
+  const requestedModelId = useHomeComposerDraftStore((state) => state.requestedModelId);
+  const requestedMachine = useHomeComposerDraftStore((state) => state.requestedMachine);
+  const requestedPayer = useHomeComposerDraftStore(state => state.requestedPayer);
+  const payer = requestedPayer === "invalid" ? null : requestedPayer;
+  // The store is authoritative for a paid selection. A local picker option
+  // cannot bring it back after the draft owner changes or the draft is cleared.
+  const modelChoice = localChoice?.options.connection && localChoice.options.connection !== payer?.connection
+    ? null : localChoice;
+  const requestedConnection = !!requestedModelId && (!!requestedPayer || isOpenCodeApiConnectionProviderId(
+    decodeOpenCodeRegistryId(requestedModelId)?.openCodeProviderId));
+  const requestedPick = requestedMachine && picks.find(candidate =>
+    candidate.kind === "local" ? requestedMachine === "local" :
+      candidate.kind === "remote" && (candidate.targetId === ACCOUNT_MACHINE_TARGET_PREFIX + requestedMachine
+        || remoteTargetMachineKeyNow(candidate.targetId) === requestedMachine));
+  const requestedKey = !requestedMachine ? (cloudPickOfProject ? homePickKey(cloudPickOfProject) : HOME_CLOUD_OPTION_ID)
+    : requestedPick ? homePickKey(requestedPick)
+      : isNewProject && !webMode && requestedMachine === "local" ? HOME_NEW_LOCAL_OPTION_ID : null;
+  useEffect(() => {
+    if (clearRequestedModelTimer != null) {
+      window.clearTimeout(clearRequestedModelTimer);
+      clearRequestedModelTimer = null;
+    }
+    return () => {
+      clearRequestedModelTimer = window.setTimeout(() => {
+        clearRequestedModelTimer = null;
+        const store = useHomeComposerDraftStore.getState();
+        if (!store.requestedPayer) store.requestModel(null);
+      }, 0);
+    };
+  }, []);
+  useEffect(() => {
+    if (!requestedModelId || !selected || personal || !requestedKey) return;
+    setMachine(prev => prev?.project === selected.id && prev.key === requestedKey
+      ? prev : { project: selected.id, key: requestedKey });
+    setModelChoice(prev => prev?.id === requestedModelId && prev.options.connection === payer?.connection ? prev : null);
+  }, [payer, personal, requestedKey, requestedModelId, selected?.id]);
   const executionDestination: "local" | "cloud" = isCloudTarget ? "cloud" : "local";
   const pickKey = pick ? homePickKey(pick) : null;
+  // A draft kept for a reload keeps where it was going. Its computer comes back
+  // as a choice, so one that left the project is picked again, never replaced.
+  const restoredMachine = useHomeComposerDraftStore((state) => state.restoredDestination?.machine ?? null);
+  useEffect(() => {
+    if (restoredMachine) setMachine(restoredMachine);
+  }, [restoredMachine]);
+  useEffect(() => {
+    if (!selected) return;
+    const chosen = machine?.project === selected.id ? machine : null;
+    useHomeComposerDraftStore.getState().noteDestination({
+      target: selected.kind === "project" ? { kind: "project", id: selected.id } : selected,
+      machine: chosen ?? (pickKey ? { project: selected.id, key: pickKey } : null),
+    });
+  }, [machine, pickKey, selected]);
   useEffect(() => {
     if (selected) setSendHint(null);
   }, [selected, pickKey]);
   const github = useGithubAccountApp();
   const githubCliOnly = useGithubConnectMode().mode === "cli_only";
-  const cloudCatalog = useCloudModelCatalog(isCloudTarget).catalog;
+  const cloudModelRead = useCloudModelCatalog(isCloudTarget);
+  const cloudCatalog = cloudModelRead.catalog;
   const cloudModels = useMemo(() => (isCloudTarget ? resolveAdeCloudDraftModelIds(cloudCatalog) : []), [cloudCatalog, isCloudTarget]);
   const destinationBinding = pick?.binding ?? null;
   const destinationScopeKey = destinationBinding?.key ?? DEFAULT_RUNTIME_CATALOG_SCOPE;
@@ -677,15 +754,98 @@ export default function HomeComposer({
     cloudModelIds: cloudModels,
     computerVersion,
   }), [aiStatus, cloudAccount?.freeModels, cloudModels, computerVersion, isCloudTarget, isNewProject, launchDefaults?.modelId, recents, webMode]);
-  const effectiveModelId = modelChoice?.id ?? (isCloudTarget && !cloudModels.includes(defaultModelId)
+  const account = useAccountScope();
+  const localKey = useLocalMachineKey(!webMode && !personal && !isCloudTarget && pick?.kind !== "remote");
+  const machineKey = personal ? null : isCloudTarget ? DAEX_CLOUD_WHERE_KEY
+    : pick?.kind === "remote" ? (pick.targetId.startsWith(ACCOUNT_MACHINE_TARGET_PREFIX)
+      ? pick.targetId.slice(ACCOUNT_MACHINE_TARGET_PREFIX.length) : remoteTargetMachineKeyNow(pick.targetId))
+    : webMode || (!pick && !isNewProject) ? null : localKey;
+  const { keys: cloudKeys, automaticKey } = useCloudLaunchKeys(account && isCloudTarget ? "home" : null);
+  const launch = useLaunchConnections({
+    enabled: Boolean(account && selected && !personal),
+    machineKey: machineKey || null,
+    pin: destinationBinding,
+    mode: "chat",
+    active: payer?.connection ?? null,
+    readsMachine: !isCloudTarget && (pick?.kind !== "remote" || Boolean(destinationBinding && !pick.needsConnection)),
+    cloudKeys: isCloudTarget ? cloudKeys : undefined,
+  });
+  const wrongDestination = requestedConnection && selected && (personal || !requestedKey ||
+    (requestedMachine ? isCloudTarget || (!isNewProject && pick !== requestedPick) : !isCloudTarget));
+  let connectionBlock: string | null = null;
+  let retryConnection: (() => void) | undefined;
+  if (requestedPayer === "invalid" || (payer && (!payer.machineKey || !requestedModelId))) {
+    connectionBlock = "Choose the account or key again in the model picker.";
+  } else if (wrongDestination || (payer && machineKey && payer.machineKey !== machineKey)) {
+    connectionBlock = "Choose a project available on the computer you selected for this connection.";
+  } else if (payer?.connection) {
+    connectionBlock = !launch.picker ? "Choose a computer to check this account or key."
+      : connectionProblem({ connection: payer.connection, picker: launch.picker,
+        presetId: payer.presetId, modelId: requestedModelId, reading: launch.reading });
+    if (connectionBlock && launch.picker) {
+      retryConnection = connectionBlock === launch.picker.error
+        ? launch.refresh
+        : pickerConnectionRetryKeptSeparate(launch.picker, payer.connection, connectionBlock);
+    }
+  } else if (requestedConnection && selected && isCloudTarget) {
+    if (cloudModelRead.loading || (!cloudCatalog && cloudModelRead.error == null)) {
+      connectionBlock = "Checking DAEX Cloud models…";
+    } else if (cloudModelRead.error != null || !cloudModels.includes(requestedModelId)) {
+      connectionBlock = cloudModelRead.error != null
+        ? "Couldn’t check DAEX Cloud models."
+        : "This model is unavailable on DAEX Cloud. Check the connection’s access or select another model.";
+      retryConnection = cloudModelRead.retry;
+    }
+  }
+  const askedModelId = requestedConnection || (isCloudTarget && requestedModelId && cloudModels.includes(requestedModelId)) ? requestedModelId : null;
+  const pickedKey = payer?.connection ? readConnectionId(payer.connection.id) : null;
+  const baseOptions: ModelPickerSelection = payer?.connection ? {
+    ...(modelChoice?.id === requestedModelId ? modelChoice.options : { fastMode: false }),
+    connection: payer.connection,
+    presetId: payer.presetId,
+    credentialId: pickedKey?.kind === "key" ? pickedKey.credentialId : undefined,
+  } : modelChoice?.options ?? { fastMode: false };
+  const baseModelId = (requestedPayer ? askedModelId : modelChoice?.id) ?? askedModelId ?? (isCloudTarget && !cloudModels.includes(defaultModelId)
     ? defaultCloudModel(cloudCatalog)?.modelId ?? defaultModelId
     : defaultModelId);
-  const descriptor = resolveScopedModelDescriptor(effectiveModelId, destinationScopeKey, isCloudTarget);
+  // Preview the same default Work will recheck. A preferred tab alone cannot
+  // authorize a key, and an explicit choice always stays on its own route.
+  const baseDescriptor = resolveScopedModelDescriptor(baseModelId, destinationScopeKey, isCloudTarget);
+  const baseProvider = baseDescriptor && resolveProviderGroupForModel(baseDescriptor);
+  const useSettings = !requestedConnection && !requestedPayer && !baseOptions.presetId && !baseOptions.credentialId
+    && !baseOptions.connection && !isFreeModelId(baseModelId) && isConnectionHarness(baseProvider);
+  const settings = useSettings && baseProvider
+    ? workDraftDefault(launch.picker, baseProvider, baseModelId, EMPTY_PAYER) : null;
+  const automatic = useSettings && !settings && isCloudTarget && selected && !personal && baseProvider
+    ? automaticKey(launch.picker, baseProvider, baseModelId) : null;
+  const start = settings ?? automatic?.start;
+  const defaultChoice = start?.payer.chosen;
+  const effectiveModelId = start?.modelId ?? baseModelId;
+  const chosenOptions: ModelPickerSelection = defaultChoice?.connection && start
+    ? { ...baseOptions, ...start.payer.brain, connection: defaultChoice.connection }
+    : baseOptions;
+  if (isCloudTarget && !baseOptions.connection && baseOptions.credentialId === "default" && !connectionBlock) {
+    connectionBlock = "Choose the API key again in the model picker to verify its version.";
+  }
+  if (useSettings && (launch.picker || automatic) && !connectionBlock) {
+    if (launch.picker?.loading || launch.reading) connectionBlock = "Checking accounts and keys…";
+    else if (launch.picker?.error) connectionBlock = launch.picker.error;
+    else if (automatic?.problem) connectionBlock = automatic.problem;
+    else if (start && baseProvider) {
+      connectionBlock = workPayerProblem(start.payer, effectiveModelId, baseProvider, launch.picker, launch.reading);
+    }
+    if (connectionBlock) retryConnection = () => {
+      launch.refresh();
+      if (isCloudTarget) cloudKeys.refresh();
+    };
+  }
+  const descriptor = effectiveModelId === baseModelId ? baseDescriptor
+    : resolveScopedModelDescriptor(effectiveModelId, destinationScopeKey, isCloudTarget);
   const preset = useMemo(
-    () => resolveHarnessLaunchTarget(modelChoice?.options.presetId, harnessPresets, destinationScopeKey),
-    [modelChoice?.options.presetId, harnessPresets, destinationScopeKey],
+    () => resolveHarnessLaunchTarget(chosenOptions.presetId, harnessPresets, destinationScopeKey),
+    [chosenOptions.presetId, harnessPresets, destinationScopeKey],
   );
-  const provider = preset?.harness ?? (descriptor ? resolveProviderGroupForModel(descriptor) : "opencode");
+  const provider = chosenOptions.connection?.harness ?? preset?.harness ?? (descriptor ? resolveProviderGroupForModel(descriptor) : "opencode");
   // The level the effort control shows, resolved as Work resolves it, so the
   // launch Work checks before sending is the same one Home sent.
   const reasoningDescriptor = resolveScopedModelDescriptor(
@@ -707,7 +867,7 @@ export default function HomeComposer({
     rememberedForFamily: reasoningDescriptor ? getReasoningForFamily(reasoningDescriptor.family) ?? null : null,
     modelDefault: reasoningDescriptor?.defaultReasoningEffort ?? null,
   });
-  const fastMode = fastAllowed && Boolean(modelChoice?.options.fastMode);
+  const fastMode = fastAllowed && Boolean(chosenOptions.fastMode);
   const chosenLane = typeof laneChoice === "object" && !isCloudTarget
     ? destinationLanes.find((lane) => lane.id === laneChoice.laneId) ?? null
     : null;
@@ -781,8 +941,8 @@ export default function HomeComposer({
   const promptModelFamily = coarseHomeModelFamily(effectiveModelId, descriptor?.family ?? null);
 
   const triggerSend = async () => {
-    if (sendInFlightRef.current || locked) return;
-    const text = draft;
+    if (sendInFlightRef.current || locked || connectionBlock) return;
+    const text = getLiveDraft();
     if (!text.trim() && attachments.length === 0) return;
     // Account projects still hydrating: queue one pending submission instead of blocking with "Pick a project first."
     if (!selected && destinationsLoading) {
@@ -822,7 +982,8 @@ export default function HomeComposer({
       // that is connected, as it saves files Home kept on this device.
       // A destination whose catalog Home has not read (this computer too)
       // picks its own default in Work: nothing unread is sent as a choice.
-      const submittedModelId = modelChoice?.id
+      const submittedModelId = (defaultChoice ? effectiveModelId : requestedPayer ? requestedModelId : modelChoice?.id)
+        ?? (requestedConnection ? requestedModelId : null)
         ?? (aiStatus != null || cloudModels.includes(effectiveModelId) ? (effectiveModelId || null) : null);
       const accountUserId = accountProjectListUserId();
       const prompt = text.trim();
@@ -850,7 +1011,7 @@ export default function HomeComposer({
         });
         // Only a model that can run becomes a recent: an unauthenticated
         // default must never follow the account to the next device.
-        if (submittedModelId && !modelChoice && modelRunnable(submittedModelId)) recordRecent(submittedModelId);
+        if (submittedModelId && !defaultChoice && !requestedPayer && !modelChoice && modelRunnable(submittedModelId)) recordRecent(submittedModelId);
         setDraft("");
         setAttachments([]);
       };
@@ -869,7 +1030,10 @@ export default function HomeComposer({
         attachments,
         target: selected,
         launch: {
-          ...(modelChoice?.options ?? { fastMode: false }),
+          ...chosenOptions,
+          ...(defaultChoice?.machineKey ? { connectionMachineKey: defaultChoice.machineKey, connectionDefaultModelId: baseModelId } : {}),
+          ...(automatic?.start ? { connectionAutomaticKey: true as const } : {}),
+          ...(payer?.machineKey ? { connectionMachineKey: payer.machineKey } : {}),
           pick: pick ?? null,
           laneMode,
           operationId,
@@ -885,13 +1049,18 @@ export default function HomeComposer({
           reasoningEffort,
           fastMode,
           fastTier: fastMode ? modelChoice?.fastTier ?? null : null,
-          serviceTier: fastAllowed ? modelChoice?.options.serviceTier ?? (fastMode ? "fast" : null) : null,
+          serviceTier: fastAllowed ? chosenOptions.serviceTier ?? (fastMode ? "fast" : null) : null,
         },
         laneId: chosenLane?.id ?? null,
         onLaunchAccepted,
         onLaunchRejected,
       });
-      if (!ok) {
+      if (ok) {
+        if (useHomeComposerDraftStore.getState().requestedModelId) {
+          useHomeComposerDraftStore.getState().requestModel(null);
+          setMachine(null);
+        }
+      } else {
         captureHomePromptFunnel({
           stage: "blocked",
           ...about,
@@ -1104,7 +1273,7 @@ export default function HomeComposer({
       : null;
   const blockedReportedRef = useRef<string | null>(null);
   useEffect(() => {
-    const hasDraft = draft.trim().length > 0 || attachments.length > 0;
+    const hasDraft = draftHasText || attachments.length > 0;
     if (!hasDraft || !blockedReasonKind) {
       blockedReportedRef.current = null;
       return;
@@ -1119,7 +1288,148 @@ export default function HomeComposer({
       modelFamily: promptModelFamily,
       reason: blockedReasonKind,
     });
-  }, [attachments.length, blockedReasonKind, draft, promptCheckoutMode, promptDestination, promptModelFamily]);
+  }, [attachments.length, blockedReasonKind, draftHasText, promptCheckoutMode, promptDestination, promptModelFamily]);
+
+  const sharedComposerProps = {
+    focusRequest,
+    shouldAutofocus: autoFocus,
+    modelId: effectiveModelId,
+    modelEmptyLabel,
+    availableModelIds: isCloudTarget ? cloudModels : aiStatus?.availableModelIds,
+    constrainModelSelection: isCloudTarget && cloudModels.length > 0,
+    skipRuntimeCatalogFilter: isCloudTarget,
+    modelsFromAccount: isCloudTarget,
+    offersAdeFreeModels: true,
+    providerAuthStatus,
+    providerRuntimeMissing,
+    modelRuntimePin: destinationBinding,
+    catalogScopeKey: destinationScopeKey,
+    ...(launch.picker ? { connections: defaultChoice?.connection
+      ? { ...launch.picker, active: defaultChoice.connection } : launch.picker } : {}),
+    activeHarnessPresetId: preset?.presetId ?? null,
+    onOpenHarnessSettings: () => navigate(settingsRouteFor("agents.harnesses")),
+    onOpenAiSettings: (family: Parameters<NonNullable<ComponentProps<typeof AgentChatComposer>["onOpenAiSettings"]>>[0]) => {
+      if (!family) {
+        navigate(settingsRouteFor("agents.harnesses"));
+        return;
+      }
+      void runActionChunkImport(
+        () => import("../chat/ProviderSignInCard"),
+        ({ providerSettingsEntryId }) => navigateToAppTarget({
+          kind: "settings",
+          entryId: providerSettingsEntryId(family),
+          machineId: machineIdForBinding(destinationBinding),
+        }),
+      );
+    },
+    reasoningEffort,
+    fastMode,
+    fastTier: fastMode ? modelChoice?.fastTier ?? null : null,
+    fastModeAllowed: fastAllowed,
+    onFastModeLocked: () => navigate(settingsRouteFor("chat.fast-mode")),
+    attachments,
+    composerMachineBinding: attachmentBinding,
+    holdFilesOnDevice,
+    holdFilesMaxBytes: isCloudTarget ? CLOUD_LAUNCH_MAX_FILE_BYTES : undefined,
+    attachmentPersistenceUnavailableReason: attachmentUnavailable,
+    allowAttachmentOnlySubmit: true,
+    pendingInput: null,
+    turnActive: false,
+    sendOnEnter: HOME_SEND_ON_ENTER,
+    busy: false,
+    inputLockMessage: submitting
+      ? "Opening your chat..."
+      : queuedSendWhileHydrating
+        ? "Getting your projects ready..."
+        : null,
+    modelSelectionLocked: locked,
+    effortSelectionLocked: locked,
+    permissionModeLocked: locked,
+    sendBlockedReason: connectionBlock ?? cloudGate?.blocked ?? (effectiveCloudNotice?.tone === "blocked" ? effectiveCloudNotice.message : null),
+    aboveComposerSlot: (
+      <HomeCloudSlot
+        gate={cloudGate}
+        accountNotice={effectiveCloudNotice}
+        sendHint={connectionBlock ?? sendHint}
+        onRetryHint={connectionBlock ? retryConnection :
+          sendHint != null && sendHint === destinationsError ? onRetryDestinations : undefined}
+        onAction={onCloudTrayAction}
+      />
+    ),
+    sessionProvider: provider,
+    interactionMode: controls.interactionMode,
+    claudePermissionMode: controls.claudePermissionMode,
+    codexApprovalPolicy: controls.codexApprovalPolicy,
+    codexSandbox: controls.codexSandbox,
+    codexConfigSource: controls.codexConfigSource,
+    opencodePermissionMode: controls.opencodePermissionMode,
+    droidPermissionMode: controls.droidPermissionMode,
+    copilotPermissionMode: controls.copilotPermissionMode,
+    musePermissionMode: controls.musePermissionMode,
+    devinPermissionMode: controls.devinPermissionMode,
+    messagePlaceholder: placeholder,
+    onModelChange: (id: string, options?: ModelPickerSelection) => {
+      const store = useHomeComposerDraftStore.getState();
+      if (options?.connection) {
+        if (!machineKey || !launch.picker) return false;
+        const problem = connectionProblem({ connection: options.connection, picker: launch.picker,
+          presetId: options.presetId, modelId: id, reading: launch.reading });
+        if (problem) { setSendHint(problem); return false; }
+        store.requestModel(id, isCloudTarget ? null : pick?.kind === "remote" ? machineKey : "local", {
+          by: "person", machineKey, connection: options.connection,
+          ...(options.presetId ? { presetId: options.presetId } : {}),
+        });
+      } else {
+        if (isConnectionRoute(options?.presetId)) return false;
+        store.requestModel(null);
+        recordRecent(id);
+      }
+      const choice = useHomeComposerDraftStore.getState().requestedPayer;
+      if (choice === "invalid") return false;
+      setModelChoice({ id, options: choice?.connection
+        ? { fastMode: false, ...options, connection: choice.connection }
+        : options ?? { fastMode: false }, fastTier: modelChoice?.fastTier ?? null });
+      return true;
+    },
+    onReasoningEffortChange: (effort: string | null) => setEffortChoice({ modelId: effectiveModelId, effort }),
+    onFastModeChange: (enabled: boolean, tier?: FastTier | null) => setModelChoice({
+      // Keep Settings in charge of the payer. Changing speed is not a model pick.
+      id: baseModelId,
+      options: { ...baseOptions, fastMode: enabled },
+      fastTier: tier ?? null,
+    }),
+    onDraftChange: (value: string) => setDraft(value),
+    onClearDraft: () => {
+      // Clearing the box gives up the send it was for.
+      clearPendingHomeOperation(accountProjectListUserId());
+      useHomeComposerDraftStore.getState().requestModel(null);
+      setModelChoice(null);
+      setDraft("");
+    },
+    onSubmit: () => void triggerSend(),
+    onInterrupt: noop,
+    onApproval: noop,
+    onAddAttachment: (attachment: AgentChatFileRef) => setAttachments((current) => (
+      current.some((entry) => entry.path === attachment.path) ? current : [...current, attachment]
+    )),
+    onRemoveAttachment: (path: string) => setAttachments((current) => current.filter((entry) => entry.path !== path)),
+    onSearchAttachments: searchNothing,
+    onInteractionModeChange: (interactionMode: NativeControlState["interactionMode"]) => updateControls({ interactionMode }),
+    onClaudeModeChange: (mode: NativeControlState["claudePermissionMode"]) => updateControls({
+      interactionMode: mode === "plan" ? "plan" : "default",
+      claudePermissionMode: mode,
+    }),
+    onCodexPresetChange: (next: Partial<NativeControlState>) => updateControls(next),
+    onOpenCodePermissionModeChange: (opencodePermissionMode: NativeControlState["opencodePermissionMode"]) => updateControls({ opencodePermissionMode }),
+    onDroidPermissionModeChange: (droidPermissionMode: NativeControlState["droidPermissionMode"]) => updateControls({ droidPermissionMode }),
+    onCopilotPermissionModeChange: (copilotPermissionMode: NonNullable<NativeControlState["copilotPermissionMode"]>) => updateControls({ copilotPermissionMode }),
+    onMusePermissionModeChange: (musePermissionMode: NativeControlState["musePermissionMode"], interactionMode: NativeControlState["interactionMode"]) => updateControls({ musePermissionMode, interactionMode }),
+    onDevinPermissionModeChange: (devinPermissionMode: NonNullable<NativeControlState["devinPermissionMode"]>) => updateControls({
+      devinPermissionMode,
+      opencodePermissionMode: openCodePermissionModeForDevin(devinPermissionMode),
+    }),
+    onCursorModeChange: (cursorModeId: NativeControlState["cursorModeId"]) => updateControls({ cursorModeId }),
+  };
 
   return (
     <ChatChromeTintContext.Provider value={chatChromeTint}>
@@ -1132,114 +1442,11 @@ export default function HomeComposer({
     >
       <ChatRuntimeScopeProvider pin={attachmentBinding} binding={attachmentBinding} laneId={null} sessionId={null}>
         <div data-chat-composer-wrapper data-chat-appearance-root style={appearanceStyle} className="relative z-10 w-full shrink-0">
-          <AgentChatComposer
-            focusRequest={focusRequest}
-            shouldAutofocus={autoFocus}
-            modelId={effectiveModelId}
-            modelEmptyLabel={modelEmptyLabel}
-            availableModelIds={isCloudTarget ? cloudModels : aiStatus?.availableModelIds}
-            constrainModelSelection={isCloudTarget && cloudModels.length > 0}
-            skipRuntimeCatalogFilter={isCloudTarget}
-            modelsFromAccount={isCloudTarget}
-            offersAdeFreeModels
-            providerAuthStatus={providerAuthStatus}
-            providerRuntimeMissing={providerRuntimeMissing}
-            modelRuntimePin={destinationBinding}
-            catalogScopeKey={destinationScopeKey}
-            activeHarnessPresetId={preset?.presetId ?? null}
-            onOpenHarnessSettings={() => navigate(settingsRouteFor("agents.harnesses"))}
-            onOpenAiSettings={(family) => {
-              if (!family) {
-                navigate(settingsRouteFor("agents.harnesses"));
-                return;
-              }
-              void import("../chat/ProviderSignInCard").then(({ providerSettingsEntryId }) => navigateToAppTarget({
-                kind: "settings",
-                entryId: providerSettingsEntryId(family),
-                machineId: machineIdForBinding(destinationBinding),
-              }));
-            }}
-            reasoningEffort={reasoningEffort}
-            fastMode={fastMode}
-            fastTier={fastMode ? modelChoice?.fastTier ?? null : null}
-            fastModeAllowed={fastAllowed}
-            onFastModeLocked={() => navigate(settingsRouteFor("chat.fast-mode"))}
-            draft={draft}
-            attachments={attachments}
-            composerMachineBinding={attachmentBinding}
-            holdFilesOnDevice={holdFilesOnDevice}
-            holdFilesMaxBytes={isCloudTarget ? CLOUD_LAUNCH_MAX_FILE_BYTES : undefined}
-            attachmentPersistenceUnavailableReason={attachmentUnavailable}
-            allowAttachmentOnlySubmit
-            pendingInput={null}
-            turnActive={false}
-            sendOnEnter={HOME_SEND_ON_ENTER}
-            busy={false}
-            inputLockMessage={submitting
-              ? "Opening your chat..."
-              : queuedSendWhileHydrating
-                ? "Getting your projects ready..."
-                : null}
-            modelSelectionLocked={locked}
-            effortSelectionLocked={locked}
-            permissionModeLocked={locked}
-            sendBlockedReason={cloudGate?.blocked ?? (effectiveCloudNotice?.tone === "blocked" ? effectiveCloudNotice.message : null)}
-            aboveComposerSlot={(
-              <HomeCloudSlot gate={cloudGate} accountNotice={effectiveCloudNotice} sendHint={sendHint} sendHintRetries={sendHint != null && sendHint === destinationsError && onRetryDestinations != null} onAction={onCloudTrayAction} />
-            )}
-            sessionProvider={provider}
-            interactionMode={controls.interactionMode}
-            claudePermissionMode={controls.claudePermissionMode}
-            codexApprovalPolicy={controls.codexApprovalPolicy}
-            codexSandbox={controls.codexSandbox}
-            codexConfigSource={controls.codexConfigSource}
-            opencodePermissionMode={controls.opencodePermissionMode}
-            droidPermissionMode={controls.droidPermissionMode}
-            copilotPermissionMode={controls.copilotPermissionMode}
-            musePermissionMode={controls.musePermissionMode}
-            devinPermissionMode={controls.devinPermissionMode}
-            messagePlaceholder={placeholder}
-            onModelChange={(id, options) => {
-              setModelChoice({ id, options: options ?? { fastMode: false }, fastTier: modelChoice?.fastTier ?? null });
-              recordRecent(id);
-              return true;
-            }}
-            onReasoningEffortChange={(effort) => setEffortChoice({ modelId: effectiveModelId, effort })}
-            onFastModeChange={(enabled, tier) => setModelChoice({
-              id: effectiveModelId,
-              options: { ...(modelChoice?.options ?? { fastMode: false }), fastMode: enabled },
-              fastTier: tier ?? null,
-            })}
-            onDraftChange={(value) => setDraft(value)}
-            onClearDraft={() => {
-              // Clearing the box gives up the send it was for.
-              clearPendingHomeOperation(accountProjectListUserId());
-              setDraft("");
-            }}
-            onSubmit={() => void triggerSend()}
-            onInterrupt={noop}
-            onApproval={noop}
-            onAddAttachment={(attachment) => setAttachments((current) => (
-              current.some((entry) => entry.path === attachment.path) ? current : [...current, attachment]
-            ))}
-            onRemoveAttachment={(path) => setAttachments((current) => current.filter((entry) => entry.path !== path))}
-            onSearchAttachments={searchNothing}
-            onInteractionModeChange={(interactionMode) => updateControls({ interactionMode })}
-            onClaudeModeChange={(mode) => updateControls({
-              interactionMode: mode === "plan" ? "plan" : "default",
-              claudePermissionMode: mode,
-            })}
-            onCodexPresetChange={(next) => updateControls(next)}
-            onOpenCodePermissionModeChange={(opencodePermissionMode) => updateControls({ opencodePermissionMode })}
-            onDroidPermissionModeChange={(droidPermissionMode) => updateControls({ droidPermissionMode })}
-            onCopilotPermissionModeChange={(copilotPermissionMode) => updateControls({ copilotPermissionMode })}
-            onMusePermissionModeChange={(musePermissionMode, interactionMode) => updateControls({ musePermissionMode, interactionMode })}
-            onDevinPermissionModeChange={(devinPermissionMode) => updateControls({
-              devinPermissionMode,
-              opencodePermissionMode: openCodePermissionModeForDevin(devinPermissionMode),
-            })}
-            onCursorModeChange={(cursorModeId) => updateControls({ cursorModeId })}
-          />
+          {useLiveDraftStore ? (
+            <LiveDraftComposer {...sharedComposerProps} draftStore={draftStore} />
+          ) : (
+            <AgentChatComposer {...sharedComposerProps} draft={draft} />
+          )}
         </div>
       </ChatRuntimeScopeProvider>
 
@@ -1254,6 +1461,7 @@ export default function HomeComposer({
             selected={selected}
             disabled={locked}
             onSelect={(target) => {
+              if (target.kind === "personal") useHomeComposerDraftStore.getState().requestModel(null);
               if (target.kind !== "new" || selected?.kind !== "new") {
                 setMachine(null);
                 setLaneChoice(target.kind === "new" ? "primary" : "new-lane");
@@ -1283,12 +1491,14 @@ export default function HomeComposer({
               onChange={setLaneChoice}
             />
           ) : null}
-          {selected && (personal || pick || syntheticCloudChosen || isNewProject) ? (
+          {selected && (personal || pick || syntheticCloudChosen || isNewProject || picks.length > 0) ? (
             <DraftMachinePicker
               machines={machineOptions}
               selectedMachineId={selectedMachineOptionId}
               onChange={(key) => {
                 if (personal || key === HOME_PERSONAL_OPTION_ID) return;
+                if (!requestedPayer) useHomeComposerDraftStore.getState().requestModel(null);
+                useHomeComposerDraftStore.getState().dropRestoredDestination();
                 setMachine({ project: selected.id, key });
                 // Lanes belong to one computer's copy.
                 if (typeof laneChoice === "object") setLaneChoice(isNewProject ? "primary" : "new-lane");
@@ -1296,7 +1506,8 @@ export default function HomeComposer({
               disabled={locked}
               side="bottom"
               menuLabel="Run on"
-              showWhenSingle={isNewProject || isCloudTarget}
+              // No pick: the computer a kept draft named is gone, and this is where another is chosen.
+              showWhenSingle={isNewProject || isCloudTarget || (!personal && !pick)}
             />
           ) : null}
           {selected && isCloudTarget && availableCloudTiers.length > 0 ? (

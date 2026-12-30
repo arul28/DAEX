@@ -107,29 +107,13 @@ struct ProviderLoginsPhoneStatus: Decodable, Equatable {
     let pat: Bool
   }
 
-  /// A Claude pass for ADE Cloud, by name and state only.
-  struct Pass: Decodable, Equatable {
-    let key: String
-    let unreadable: Bool?
-    let email: String?
-    let label: String?
-    let on: Bool?
-    let newChats: Bool?
-    let endsInDays: Double?
-    /// `active`, `ending_soon`, `estimate_passed` or `ended`. Nil from an older brain.
-    let state: String?
-    /// When Claude ended it, in ms since 1970; nil while it works.
-    let endedAt: Double?
-  }
-
   let thisComputer: ThisComputer
   let cloud: Cloud
   let signIns: [SignIn]
   let providers: [Provider]
   let gitHub: GitHub?
-  let claudePasses: [Pass]?
 
-  private enum CodingKeys: String, CodingKey { case thisComputer, cloud, signIns, providers, gitHub, claudePasses }
+  private enum CodingKeys: String, CodingKey { case thisComputer, cloud, signIns, providers, gitHub }
 
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -139,7 +123,6 @@ struct ProviderLoginsPhoneStatus: Decodable, Equatable {
     signIns = (try? c.decode(ADELossyArray<SignIn>.self, forKey: .signIns))?.wrappedValue ?? []
     providers = (try? c.decode(ADELossyArray<Provider>.self, forKey: .providers))?.wrappedValue ?? []
     gitHub = try? c.decodeIfPresent(GitHub.self, forKey: .gitHub)
-    claudePasses = (try? c.decodeIfPresent(ADELossyArray<Pass>.self, forKey: .claudePasses))?.wrappedValue
   }
 
   func provider(_ id: String) -> Provider? { providers.first { $0.provider == id } }

@@ -8,6 +8,7 @@ import type {
 } from "../../../shared/types";
 import { hiddenChatMarker, isTerminalSessionDone, isTrackedAgentCliToolType, type HiddenChatMarker } from "../../../shared/types/sessions";
 import { isLeadSession } from "../../../shared/lead";
+import { spawnTakeoverMark } from "../../../shared/sessionSpawnNesting";
 import { parseForeignCallerSessionId } from "../../../shared/runtimeClientNames";
 import { chatGoalFromSnapshot } from "../../../shared/chatGoals";
 import { sanitizeResumeTargetId } from "../../utils/terminalSessionSignals";
@@ -26,7 +27,7 @@ import {
 type ChatProjectionServices = {
   sessionService: {
     list(args?: ListSessionsArgs): TerminalSessionSummary[];
-    get(sessionId: string): TerminalSessionSummary | null;
+    get(sessionId: string, options?: { rollUpFinishedSubagents: boolean }): TerminalSessionSummary | null;
     listMissingSpawnLineageSessionIds?(options?: { includeArchived?: boolean }): string[];
     listHiddenChatIds?(): string[];
     upsertSpawnLineage?(entries: ReadonlyArray<{
@@ -49,6 +50,7 @@ type ChatProjectionServices = {
     getSessionSummary(sessionId: string): Promise<AgentChatSessionSummary | null>;
     /** Whose chat this is when it is never a Work row; null for a Work chat. */
     getHiddenChatMarker(sessionId: string): Promise<HiddenChatMarker | null>;
+    scoutIdOfSession?(marker: HiddenChatMarker): string | null;
     listArchivedWorkingChats?(laneId: string): TerminalSessionSummary[];
     /** Each tracked agent CLI row's latest move to another machine (a chat's rides its summary). */
     getCliCrossMachineMoves?(sessionIds: readonly string[]): Map<string, AgentChatCrossMachineHandoffRecord>;
@@ -194,17 +196,54 @@ export async function readHiddenChatMarker(
   }
 }
 
-/**
- * The marker of the hidden chat that opened this terminal, so a list built from
- * by-id reads leaves the terminal out with its chat. Null for any other one.
- */
+function cliParentId(row: TerminalSessionSummary): string | undefined {
+  return row.tracked && isTrackedAgentCliToolType(row.toolType ?? null)
+    ? row.orchestrationParentSessionId?.trim() || undefined
+    : undefined;
+}
+
+/** CLI-only pages and additional live PTYs may have no chat summaries. Read each missing parent once. */
+export async function withCliParentIdentity(
+  { agentChatService, logger }: Pick<ChatProjectionServices, "agentChatService" | "logger">,
+  rows: TerminalSessionSummary[],
+): Promise<TerminalSessionSummary[]> {
+  if (!agentChatService) return rows;
+  const parents = new Map<string, ReturnType<typeof parentFields>>();
+  for (const row of rows) {
+    const id = cliParentId(row);
+    if (!id || (row.parentIdentityKey && row.parentBotId) || parents.has(id)) continue;
+    const marker = await readHiddenChatMarker(agentChatService, id, logger);
+    parents.set(id, parentFields(marker, agentChatService));
+  }
+  if (!parents.size) return rows;
+  return rows.map((row) => {
+    const id = cliParentId(row);
+    const fields = id ? parents.get(id) : undefined;
+    return fields?.parentIdentityKey || fields?.parentBotId ? { ...row, ...fields } : row;
+  });
+}
+
+function parentFields(parent: HiddenChatMarker | null, service?: ChatProjectionServices["agentChatService"]) {
+  // A project CTO keeps its botless identity marker. Only its children name the registered Scout.
+  const parentBotId = parent && (service?.scoutIdOfSession?.(parent) ?? parent.botId);
+  return {
+    ...(parent?.identityKey ? { parentIdentityKey: parent.identityKey } : {}),
+    ...(parentBotId ? { parentBotId } : {}),
+  };
+}
+
+/** Detail reads (including sync) distinguish a hidden shell owner from a visible CLI's spawn parent. */
 export async function hiddenOwnerMarker(
   agentChatService: ChatProjectionServices["agentChatService"],
-  terminal: Pick<TerminalSessionSummary, "chatSessionId">,
+  terminal: TerminalSessionSummary,
   logger: ChatProjectionServices["logger"],
-): Promise<HiddenChatMarker | null> {
+) {
   const ownerId = terminal.chatSessionId?.trim();
-  return ownerId ? readHiddenChatMarker(agentChatService, ownerId, logger) : null;
+  const parentId = cliParentId(terminal);
+  const owner = ownerId ? await readHiddenChatMarker(agentChatService, ownerId, logger) : null;
+  if (!parentId) return owner;
+  const parent = parentId === ownerId ? owner : await readHiddenChatMarker(agentChatService, parentId, logger);
+  return { ...owner, ...parentFields(parent, agentChatService) };
 }
 
 /**
@@ -234,6 +273,7 @@ export function projectChatOntoSession(
     ...session,
     currentTurnStartedAt: chat.currentTurnStartedAt ?? null,
     nextWakeAt: chat.nextWakeAt,
+    ...(chat.nextWakePurpose ? { nextWakePurpose: chat.nextWakePurpose } : {}),
     ...(chat.activePrWatch ? { activePrWatch: chat.activePrWatch } : {}),
     ...(chat.awaitingOwnWorkAt ? { awaitingOwnWorkAt: chat.awaitingOwnWorkAt } : {}),
     usageLimitParkedUntil: chat.usageLimitParkedUntil ?? null,
@@ -256,6 +296,9 @@ export function projectChatOntoSession(
     // be the same value here rather than an empty string the UI has to re-test.
     ...(chat.model?.trim() ? { model: chat.model.trim() } : {}),
     ...(chat.modelId?.trim() ? { modelId: chat.modelId.trim() } : {}),
+    // Null is an answer here (the chat has no level of its own); an undefined
+    // one is not, and stays absent.
+    ...(chat.reasoningEffort !== undefined ? { reasoningEffort: chat.reasoningEffort?.trim() || null } : {}),
     ...(chat.claudeTag !== undefined ? { claudeTag: chat.claudeTag } : {}),
     // Absent stays absent: a chat on the provider's default account has no id
     // to report, and writing an explicit null would make every row carry the
@@ -285,6 +328,7 @@ export function projectChatOntoSession(
       : {}),
     ...hiddenChatMarker(chat),
     ...(chat.spawnKind ? { spawnKind: chat.spawnKind } : {}),
+    ...spawnTakeoverMark(chat),
     ...(chat.sideChatSessionId ? { sideChatSessionId: chat.sideChatSessionId } : {}),
     ...(chat.sideChatSessionId && chat.sideChatTurnsBehind ? { sideChatTurnsBehind: chat.sideChatTurnsBehind } : {}),
     ...(chat.sideChatSessionId && chat.sideChatAnswering ? { sideChatAnswering: true } : {}),
@@ -338,7 +382,11 @@ export function projectChatSummariesOntoSessions(
   return sessions
     .filter((session) => !hiddenSessionIds.has(session.id))
     .map((session) => {
-      if (!isChatToolType(session.toolType)) return session;
+      if (!isChatToolType(session.toolType)) {
+        const parentId = cliParentId(session);
+        const parent = parentId && identityBySessionId.get(parentId);
+        return parent ? { ...session, ...parentFields(parent) } : session;
+      }
       const chat = chatSummaryBySessionId.get(session.id);
       if (!chat) return fallbackUnprojectedChatSession(session);
       const parent = chat.orchestrationParentSessionId
@@ -401,7 +449,7 @@ export async function rescueTruncatedSubagentParents(
     || args.status
     || args.chatSessionId?.trim()
     || args.settledOnly
-    || args.workPage
+    || (args.workPage && args.workPage.rescueParents !== true)
     || Boolean(args.settledBefore)
     || sessions.length === 0
   ) {
@@ -469,7 +517,7 @@ export async function rescueTruncatedSubagentParents(
     : effectiveLimit !== null
       ? Math.max(0, effectiveLimit - unsettledCount)
       : null;
-  const maxRescueCount = effectiveLimit === null
+  const maxRescueCount = args.workPage || effectiveLimit === null
     ? MAX_SUBAGENT_PARENT_RESCUE_COUNT
     : Math.min(MAX_SUBAGENT_PARENT_RESCUE_COUNT, Math.max(1, effectiveLimit));
 
@@ -482,7 +530,9 @@ export async function rescueTruncatedSubagentParents(
     for (const [parentId, expectedLaneIds] of frontier) {
       if (visitedParentIds.has(parentId) || sessionById.has(parentId)) continue;
       if (rescuedVisible.length + rawCandidates.length >= maxRescueCount) break;
-      const persisted = services.sessionService.get(parentId);
+      const persisted = services.sessionService.get(parentId, {
+        rollUpFinishedSubagents: args.excludeSettledSubagents === true && args.rollUpFinishedSubagents === true && !laneId,
+      });
       if (!persisted) {
         visitedParentIds.add(parentId);
         continue;
@@ -495,7 +545,7 @@ export async function rescueTruncatedSubagentParents(
       // would only evict a visible row and leave its subagents unnested.
       if (persisted.archivedAt) continue;
       if (allowedToolTypes && (!persisted.toolType || !allowedToolTypes.has(persisted.toolType))) continue;
-      if (persisted.settledAt && maxSettledRescues !== null && rescuedSettledCount >= maxSettledRescues) continue;
+      if (!args.workPage && persisted.settledAt && maxSettledRescues !== null && rescuedSettledCount >= maxSettledRescues) continue;
       if (await agentChatService.getHiddenChatMarker(parentId)) continue;
       rawCandidates.push(persisted);
       if (persisted.settledAt) rescuedSettledCount += 1;
@@ -546,6 +596,9 @@ export async function rescueTruncatedSubagentParents(
   }
 
   if (rescuedVisible.length === 0) return { sessions, allChats };
+
+  // History cursors require the entire creation-ordered prefix, including ties.
+  if (args.workPage) return { sessions: [...sessions, ...rescuedVisible], allChats };
 
   let nextSessions = [...sessions, ...rescuedVisible];
   const protectedIds = new Set<string>(rescuedIds);
@@ -799,7 +852,9 @@ async function projectSessionList(
     }
   }
   const projected = projectChatSummariesOntoSessions(sessions, allChats, args.openOnly);
-  if (!args.openOnly) return withSessionToolUse(services, withCliCrossMachineMoves(services, projected));
+  const finish = async (rows: TerminalSessionSummary[]) =>
+    withSessionToolUse(services, withCliCrossMachineMoves(services, await withCliParentIdentity(services, rows)));
+  if (!args.openOnly) return finish(projected);
   const matches = (row: TerminalSessionSummary) =>
     (!args.status || row.status === args.status)
     && (!args.toolTypes?.length || (row.toolType != null && args.toolTypes.includes(row.toolType)))
@@ -808,16 +863,13 @@ async function projectSessionList(
     ...(services.ptyService?.listAdditionalLiveSessionsForLane?.(laneId) ?? []),
     ...(services.agentChatService?.listArchivedWorkingChats?.(laneId) ?? []),
   ] : [];
-  if (!live.length && !filterLiveStatus) return withSessionToolUse(services, projected);
+  if (!live.length && !filterLiveStatus) return finish(projected);
   // A chat may be archived or a PTY detached while the roster is being projected.
   const liveIds = new Set(live.map((session) => session.id));
   const combined = [...projected.filter((session) => !liveIds.has(session.id)), ...live].filter(matches);
   const limit = args.limit === null ? -1 : args.limit ?? 200;
-  if (limit < 0) return withSessionToolUse(services, combined);
-  return withSessionToolUse(
-    services,
-    combined.sort((left, right) => Date.parse(right.startedAt) - Date.parse(left.startedAt)).slice(0, limit),
-  );
+  if (limit < 0) return finish(combined);
+  return finish(combined.sort((left, right) => Date.parse(right.startedAt) - Date.parse(left.startedAt)).slice(0, limit));
 }
 
 /**
@@ -825,7 +877,7 @@ async function projectSessionList(
  * a chat's row does (`crossMachineHandoff`): the Work menu, the row's chip
  * and its moved-away state read it.
  */
-function withCliCrossMachineMoves(
+export function withCliCrossMachineMoves(
   services: ChatProjectionServices,
   sessions: TerminalSessionSummary[],
 ): TerminalSessionSummary[] {

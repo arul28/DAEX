@@ -122,12 +122,6 @@ vi.mock("../ai/tools/systemPrompt", () => ({
   composeSystemPrompt: vi.fn(() => "system prompt"),
 }));
 vi.mock("../ai/claudeModelUtils", () => ({ resolveClaudeCliModel: vi.fn((model: string) => model) }));
-vi.mock("../ai/providerRuntimeHealth", () => ({
-  getProviderRuntimeHealth: vi.fn(() => null),
-  reportProviderRuntimeAuthFailure: vi.fn(),
-  reportProviderRuntimeFailure: vi.fn(),
-  reportProviderRuntimeReady: vi.fn(),
-}));
 vi.mock("../ai/claudeRuntimeProbe", () => ({
   CLAUDE_RUNTIME_AUTH_ERROR: "Claude authentication failed",
   isClaudeRuntimeAuthError: vi.fn(() => false),
@@ -148,7 +142,10 @@ vi.mock("../../../shared/chatTranscript", async (importOriginal) => ({
 }));
 
 import * as claudeAgentSdk from "@anthropic-ai/claude-agent-sdk";
+import * as sentry from "../../../shared/sentry/capture";
+import { getProviderRuntimeHealth, resetProviderRuntimeHealth } from "../ai/providerRuntimeHealth";
 import { registerComposioAppsWarm } from "../composio/composioAppsCache";
+import { mcpOAuthVaultKey, mcpSecretVaultKey, type McpRegistryServer } from "../../../shared/mcpRegistry";
 import { createAgentChatService } from "./agentChatService";
 import type { ClaudeSubprocessReaper } from "./claudeSubprocessReaper";
 import type { AgentChatStopMode } from "../../../shared/chatStopModes";
@@ -173,7 +170,11 @@ function createReaperSpy(): ClaudeSubprocessReaper {
   };
 }
 
-function createHarness(messages: Array<Record<string, unknown>>, machineAdeHome?: string) {
+function createHarness(
+  messages: Array<Record<string, unknown>>,
+  machineAdeHome?: string,
+  readAccountSecret?: (vaultKey: string) => string | null,
+) {
   claudeSdk.messages = [
     { type: "system", subtype: "init", session_id: "sdk-query-lifecycle", slash_commands: [] },
     ...messages,
@@ -247,6 +248,7 @@ function createHarness(messages: Array<Record<string, unknown>>, machineAdeHome?
     getAccountUsage: () => null,
     projectRoot: tempRoot,
     machineAdeHome,
+    readAccountSecret: readAccountSecret ?? null,
     transcriptsDir,
     laneService: laneService as any,
     sessionService: sessionService as any,
@@ -325,12 +327,57 @@ beforeEach(() => {
 
 afterEach(async () => {
   await Promise.all(activeServices.splice(0).map((service) => service.disposeAll()));
+  resetProviderRuntimeHealth("claude");
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
   fs.rmSync(tempRoot, { recursive: true, force: true });
 });
 
 describe("Claude query lifecycle", () => {
+  it("keeps a missing warmup conversation local to the chat and resumes the same thread on send", async () => {
+    const { service, session, logger } = await createDrivenSession([]);
+    await resetReasoningEffort(service, session.id);
+    const health = getProviderRuntimeHealth("claude");
+    expect(health?.state).toBe("ready");
+    const capture = vi.spyOn(sentry, "captureProblem");
+    const startup = vi.mocked(claudeAgentSdk.startup).mockClear();
+    const query = vi.mocked(claudeAgentSdk.query).mockClear();
+    const warm = async (message: string) => {
+      logger.info.mockClear();
+      startup.mockRejectedValueOnce(new Error(message));
+      await service.warmupModel({ sessionId: session.id, modelId: "anthropic/claude-sonnet-5" });
+      await vi.waitFor(() => expect(logger.info).toHaveBeenCalledWith("agent_chat.claude_prewarm_settled", expect.anything()));
+    };
+
+    const missing = "No conversation found with session ID: sdk-query-lifecycle /private/fixture sample-prompt";
+    await warm("Claude Code returned an error result: " + missing);
+    await warm(missing);
+    expect(startup.mock.calls.map(([call]) => call?.options?.resume)).toEqual(["sdk-query-lifecycle", "sdk-query-lifecycle"]);
+    expect(query).not.toHaveBeenCalled();
+    expect(getProviderRuntimeHealth("claude")).toBe(health);
+    expect(capture).toHaveBeenCalledTimes(1);
+    expect(capture.mock.calls[0]?.[1]).toMatchObject({
+      level: "warning",
+      tags: { provider: "claude", scope: "session" },
+      fingerprint: ["chat", "claude", "prewarm", "session-missing"],
+    });
+    const warnings = logger.warn.mock.calls.filter(([event]) => event === "agent_chat.claude_prewarm_failed");
+    expect(warnings).toHaveLength(2);
+    const reported = JSON.stringify([capture.mock.calls, warnings]);
+    for (const value of [session.id, "sdk-query-lifecycle", "/private/fixture", "sample-prompt"]) {
+      expect(reported).not.toContain(value);
+    }
+
+    await warm("failed to spawn Claude");
+    expect(getProviderRuntimeHealth("claude")?.state).toBe("runtime-failed");
+    expect(capture).toHaveBeenCalledTimes(2);
+    expect(capture.mock.calls[1]?.[1]?.fingerprint).toEqual(["provider", "claude", "runtime-failed", "spawn-failed"]);
+    expect(startup).toHaveBeenCalledTimes(3);
+    expect(query).not.toHaveBeenCalled();
+    await service.runSessionTurn({ sessionId: session.id, text: "Continue." });
+    expect(query.mock.calls.map(([call]) => call.options?.resume)).toEqual(["sdk-query-lifecycle"]);
+  });
+
   it("reaps the session subprocesses when a reasoning change resets the query", async () => {
     const { service, reaper, session } = await createDrivenSession([]);
 
@@ -646,6 +693,91 @@ describe("Claude query lifecycle", () => {
 
     const off = [{ serverName: "scoped" }];
     expect(denied).toEqual([off, "same process", "none", off]);
+  });
+
+  it("keeps a chat's MCP status quiet across OAuth token renewal and expiry, and reports a new sign-in", async () => {
+    const machineAdeHome = path.join(tempRoot, "machine");
+    const url = "https://docs.example/mcp";
+    const docs: McpRegistryServer = {
+      name: "docs", connectionId: "conn_docs", transport: "http", url, envNames: [], headerNames: [], enabled: true,
+    };
+    const keyed: McpRegistryServer = {
+      name: "keyed", connectionId: "conn_keyed", transport: "http", url: "https://keyed.example/mcp", envNames: [], headerNames: ["X-API-Key"], enabled: true,
+    };
+    const blockedNative: McpRegistryServer = {
+      name: "scoped", transport: "http", url: "https://scoped.example/mcp", envNames: [], headerNames: [], enabled: true,
+      projects: { mode: "only", projects: ["repo:github.com/acme/other"], personalChats: false },
+    };
+    fs.mkdirSync(machineAdeHome, { recursive: true });
+    vi.stubEnv("CLAUDE_CONFIG_DIR", path.join(tempRoot, "login-oauth"));
+    fs.mkdirSync(path.join(tempRoot, "login-oauth"), { recursive: true });
+    fs.writeFileSync(
+      path.join(tempRoot, "login-oauth", ".claude.json"),
+      JSON.stringify({ mcpServers: { scoped: { type: "http", url: "https://scoped.example/mcp" } } }),
+    );
+    fs.writeFileSync(path.join(machineAdeHome, "account-settings.json"), JSON.stringify({
+      accountUserId: "user_a",
+      settings: { "all\u0000mcp.servers": { value: [docs, keyed, blockedNative] } },
+    }));
+    const vault = new Map<string, string>();
+    const token = (accessToken: string, signedInAt: string, expiresAt = "2099-01-01T00:00:00.000Z") => JSON.stringify({
+      v: 1, connectionId: "conn_docs", url, accessToken, refreshToken: "r1", expiresAt,
+      scope: null, clientId: "cid", clientSecret: null, tokenEndpoint: "https://auth.example/token",
+      resource: url, signedInAt,
+    });
+    const tokenKey = mcpOAuthVaultKey(docs);
+    const apiKeyVault = mcpSecretVaultKey(keyed, "header", "X-API-Key");
+    vault.set(tokenKey, token("access-1", "2026-12-01T00:00:00.000Z"));
+    vault.set(apiKeyVault, "secret-1");
+    const startCount = () => vi.mocked(claudeAgentSdk.query).mock.calls.length + vi.mocked(claudeAgentSdk.startup).mock.calls.length;
+    // The process stays open between turns, as a live one does.
+    claudeSdk.holdOpen = true;
+    claudeSdk.received = [];
+    const { service } = createHarness([], machineAdeHome, (key) => vault.get(key) ?? null);
+    const { id } = await service.createSession({
+      laneId: "lane-1",
+      provider: "claude",
+      model: "claude-sonnet-5",
+      modelId: "anthropic/claude-sonnet-5",
+    });
+    await service.runSessionTurn({ sessionId: id, text: "Check the integrations." });
+    const startsAfterFirstTurn = startCount();
+    const quiet = { missing: [], changed: [], removed: [], needsSignIn: [] };
+    expect(service.mcpRegistryChatStatus(id)).toMatchObject(quiet);
+
+    // A background token renewal keeps the same sign-in identity: no chip,
+    // while the next idle turn silently refreshes the process with the new token.
+    vault.set(tokenKey, token("access-2", "2026-12-01T00:00:00.000Z"));
+    expect(service.mcpRegistryChatStatus(id)).toMatchObject(quiet);
+    await service.runSessionTurn({ sessionId: id, text: "Use the renewed token." });
+    expect(startCount()).toBeGreaterThan(startsAfterFirstTurn);
+    expect(service.mcpRegistryChatStatus(id)).toMatchObject(quiet);
+
+    // A transient unreadable settings cache reports neither removals nor
+    // false "new integration" additions for previously-blocked native servers.
+    const settingsFile = path.join(machineAdeHome, "account-settings.json");
+    const savedSettings = fs.readFileSync(settingsFile, "utf8");
+    fs.writeFileSync(settingsFile, "{ not json");
+    expect(service.mcpRegistryChatStatus(id)).toMatchObject(quiet);
+    fs.writeFileSync(settingsFile, savedSettings);
+
+    // An expired sign-in withholds the server and surfaces it for sign-in,
+    // but is never mistaken for a removed integration.
+    vault.set(tokenKey, token("access-2", "2026-12-01T00:00:00.000Z", "2000-01-01T00:00:00.000Z"));
+    expect(service.mcpRegistryChatStatus(id)).toMatchObject({ ...quiet, needsSignIn: ["docs"] });
+
+    // A fresh sign-in changes the sign-in identity, so the running agent needs a refresh.
+    vault.set(tokenKey, token("access-3", "2026-12-02T00:00:00.000Z"));
+    expect(service.mcpRegistryChatStatus(id)).toMatchObject({
+      missing: ["docs"], changed: ["docs"], removed: [], needsSignIn: [],
+    });
+
+    // Deleting a server's required secret genuinely removes it from the chat
+    // so the refresh chip and pre-turn restart revoke the old credential.
+    vault.delete(apiKeyVault);
+    expect(service.mcpRegistryChatStatus(id)).toMatchObject({
+      missing: ["docs"], changed: ["docs"], removed: ["keyed"], needsSignIn: [],
+    });
   });
 
   it("does not emit an orphan notice when reset has no open background task", async () => {

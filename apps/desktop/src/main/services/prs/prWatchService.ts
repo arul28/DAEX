@@ -568,19 +568,32 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
     const waitedOut = waitedOutAt(mem, nowMs);
     await readThreadStates(record, pr.id, remarks, ignored, waitedOut, nowMs);
     const botSummaryDigests: Record<string, string> = {};
+    const botSummaryUpdatedAt: Record<string, string> = {};
+    let remarkIds = record.state.remarkIds;
     if (headSha && comments !== null) {
       for (const remark of remarks ?? []) {
         if (remark.kind !== "comment" || !remark.body || !isAgentReviewer(remark)) continue;
         const digest = createHash("sha256").update(remark.author).update("\0").update(remark.body).digest("hex");
         botSummaryDigests[remark.id] = digest;
-        if (headSha === record.state.headSha && record.state.botSummaryDigests?.[remark.id] === digest) {
-          ignored.add(remark.id);
+        const updatedAt = remark.editedAt ?? remark.createdAt;
+        if (updatedAt) botSummaryUpdatedAt[remark.id] = updatedAt;
+        const prior = record.state.botSummaryDigests?.[remark.id];
+        if (prior === digest) {
+          // A timestamp-only edit we ignored before a push is still old.
+          // A new edit first seen on a new head can be a new verdict.
+          if (headSha === record.state.headSha || (updatedAt && record.state.botSummaryUpdatedAt?.[remark.id] === updatedAt)) {
+            ignored.add(remark.id);
+          }
+        } else if (prior) {
+          // GitHub rounds timestamps to seconds. The same summary can gain
+          // a finding in the second we delivered its earlier version.
+          remarkIds = remarkIds.filter(id => id !== remark.id);
         }
       }
     }
     const evaluated = evaluatePrWatch({
       mode: record.mode,
-      state: record.state,
+      state: remarkIds === record.state.remarkIds ? record.state : { ...record.state, remarkIds },
       pr: current,
       checks,
       checksComplete: headChecks?.complete,
@@ -599,6 +612,9 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
     evaluated.next.botSummaryDigests = comments !== null && headSha
       ? botSummaryDigests
       : evaluated.next.headSha === record.state.headSha ? record.state.botSummaryDigests : undefined;
+    evaluated.next.botSummaryUpdatedAt = comments !== null && headSha
+      ? botSummaryUpdatedAt
+      : evaluated.next.headSha === record.state.headSha ? record.state.botSummaryUpdatedAt : undefined;
 
     // A chat in the middle of a turn cannot take this yet. Handed over anyway,
     // the wake waits in the queue beside every other update and each one runs
@@ -629,6 +645,8 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
         checks,
       };
       const summary = summarizePrWatchChanges(evaluation.changes);
+      const changeKinds = [...new Set(evaluation.changes.map((change) => change.kind))];
+      const checksPassed = changeKinds.includes("checks_passed");
       try {
         await deps.messageSession({
           sessionId: record.sessionId,
@@ -639,7 +657,12 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
               watchId: record.id,
               prId: pr.id,
               githubPrNumber: pr.githubPrNumber,
+              ...(pr.repoOwner ? { repoOwner: pr.repoOwner } : {}),
+              ...(pr.repoName ? { repoName: pr.repoName } : {}),
               mode: record.mode,
+              ...(checksPassed ? { checksPassed: true as const } : {}),
+              changeKinds,
+              ...(evaluation.stop ? { stopReason: evaluation.stop } : {}),
               card: {
                 ...buildPrWatchWakeCard({ ...ctx, watchId: record.id, deliveredAt }),
                 navTarget: {

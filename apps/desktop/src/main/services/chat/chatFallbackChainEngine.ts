@@ -81,7 +81,7 @@ export type PendingUsageLimitMove = {
   fallbackTimer: ReturnType<typeof setTimeout> | null;
 } & (
   | { kind: "account"; alternate: AgentChatUsageLimitAlternateAccount }
-  | { kind: "chain"; limitedModelKey: string; failure?: FallbackFailure }
+  | { kind: "chain"; limitedModelKey: string; failure?: FallbackFailure; routineOwnsRetry?: boolean }
 );
 
 /** A trigger other than a usage limit: no reset is published, so it counts for `FALLBACK_CHAIN_RETRY_MS`. */
@@ -161,6 +161,7 @@ export type ChatFallbackChainDeps<M extends ChatFallbackChainSession> = {
   assertChatRuntimeOwnedHere: (sessionId: string, action: string) => void;
   /** The service's session update, with the chain's policy. */
   applySessionUpdate: (args: AgentChatUpdateSessionArgs, policy: SessionUpdatePolicy) => Promise<unknown>;
+  unattendedTargetRefusal?: (managed: M, target: FallbackTarget) => Promise<string | null>;
   /** Every check a model switch makes before it commits (the same gate `updateSession` runs). Throws when refused. */
   assertModelSwitchAllowed: (managed: M, modelId: string) => Promise<void>;
   /** The permission ceiling `updateSession` applies to an agent's model change. Throws its refusal. */
@@ -211,7 +212,8 @@ export type ChatFallbackChainDeps<M extends ChatFallbackChainSession> = {
    */
   restartHoldFor: (managed: M, since: string) => string | null;
   providerAccountEmail: (provider: string, instanceId: string | null | undefined) => string | null;
-  localProviderAccountByEmail: (provider: string, email: string) => string | null;
+  providerAccountIdentity: (provider: string, instanceId: string | null | undefined) => { email: string | null; accountId: string | null };
+  localProviderAccountByEmail: (provider: string, email: string | null, accountId?: string | null) => string | null;
   currentDefaultInstanceId: (provider: string) => string | undefined;
   requestedAccountId: (provider: string, requested: string | null | undefined) => string | undefined;
   validateReasoningEffort: (args: { provider: string; effort: string; descriptor: ModelDescriptor }) => string | null;
@@ -352,7 +354,11 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
    * Queues the move for when the limited turn ends, the way the account move
    * waits: the runtime it stops must not still be writing the thread.
    */
-  const queueMove = (managed: M, turnId: string | null, failure: FallbackFailure | null = null): void => {
+  const queueMove = (
+    managed: M,
+    turnId: string | null,
+    options: { failure?: FallbackFailure; routineOwnsRetry?: boolean },
+  ): void => {
     const turnActive = managed.session.status === "active";
     const fallbackTimer = turnActive
       ? setTimeout(() => deps.runPendingUsageLimitMove(managed), deps.usageLimitMoveWaitMs)
@@ -361,14 +367,14 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
     // The move sends the queue on the next model (`releaseUsageLimitQueue`).
     managed.usageLimitQueueHold = true;
     const limitedModelKey = sessionModelKey(managed);
-    pendingUsageLimitMoves.set(managed.session.id, {
-      kind: "chain",
+    const move = {
       turnId,
-      fallbackTimer,
       limitedModelKey,
-      ...(failure ? { failure } : {}),
-    });
-    setPendingMove(managed, { turnId, since: nowIso(), limitedModelKey, ...(failure ? { failure } : {}) });
+      ...(options.failure ? { failure: options.failure } : {}),
+      ...(options.routineOwnsRetry ? { routineOwnsRetry: true } : {}),
+    };
+    pendingUsageLimitMoves.set(managed.session.id, { kind: "chain", fallbackTimer, ...move });
+    setPendingMove(managed, { ...move, since: nowIso() });
     if (!turnActive) deps.runPendingUsageLimitMove(managed);
   };
 
@@ -394,11 +400,11 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
     if (deps.hasCrossMachineMoveLock(sessionId)) return false;
     if (turnId && (endAnsweredTurn(turnId) || deps.usageLimitMovedTurnIds.has(turnId))) return false;
     logger.info("agent_chat.fallback_chain_failure", { sessionId, failure });
-    queueMove(managed, turnId, failure);
+    queueMove(managed, turnId, { failure });
     return true;
   };
 
-  /** Lets the held queue go after a failure (not a limit) the chain did not move on. */
+  /** Lets the held queue go when the chain has no chat continuation to arm. */
   const releaseAfterFailure = async (managed: M): Promise<void> => {
     await releaseHoldWithoutContinue(managed).catch((error) => {
       logger.warn("agent_chat.fallback_chain_release_failed", { sessionId: managed.session.id, error: getErrorMessage(error) });
@@ -439,8 +445,7 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
       // Nothing continues the failed turn: a report held for the parent goes
       // out before the limit (or a pause) takes over.
       deps.onChainMoveSettled(managed, { continued: false });
-      // A failure that is not a limit leaves nothing to pause at.
-      if (pending.failure) {
+      if (pending.failure || pending.routineOwnsRetry) {
         void releaseAfterFailure(managed);
         return;
       }
@@ -456,6 +461,7 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
       fallbackTimer: null,
       limitedModelKey: pending.limitedModelKey,
       ...(pending.failure ? { failure: pending.failure } : {}),
+      ...(pending.routineOwnsRetry ? { routineOwnsRetry: true } : {}),
     });
     deps.runPendingUsageLimitMove(managed);
   };
@@ -478,7 +484,7 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
     // The chat moved away mid-move: it re-queues here, so the move is not
     // settled (a held report waits for the copy that runs it).
     let retrying = false;
-    void moveDown(managed, turnId, pending.limitedModelKey, failure ? { failure } : {}, progress).catch(async (error) => {
+    void moveDown(managed, turnId, pending.limitedModelKey, pending, progress).catch(async (error) => {
       if (isMovedAwayChatError(error)) {
         retrying = true;
         const retry = { ...pending, fallbackTimer: setTimeout(() => deps.runPendingUsageLimitMove(managed), 0) };
@@ -492,7 +498,7 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
       // The chat already runs on the next model: the limit no longer holds
       // it, so the queue is let go rather than armed to resume the old one.
       // A failure that is not a limit has no limit to arm a resume for either.
-      if (progress.switched || failure) {
+      if (progress.switched || failure || pending.routineOwnsRetry) {
         await releaseAfterFailure(managed);
         return;
       }
@@ -574,13 +580,19 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
       const live = (id: string) => !fallbackRunSkip({
         provider, instanceId: id, modelKey, limitedKey, limitedModelKey, limited: state.limited, nowMs, failure,
       });
+      const current = sessionRun(managed);
+      const priorCodex = provider === "codex"
+        ? (current.provider === "codex" ? current
+          : state.origin?.provider === "codex" ? state.origin
+          : state.limited.find((run) => run.provider === "codex"))
+        : undefined;
       if (step.account?.kind === "account") {
         const instance = readInstance(step.account.instanceId);
         if (!instance || instance.provider !== provider || !instance.signedIn) {
           return skip("account_signed_out", "that account is signed out or not on this machine");
         }
         instanceId = instance.id;
-      } else if (step.account?.kind === "most_room") {
+      } else if (step.account?.kind === "most_room" && provider !== "codex") {
         const signedIn = store.list(provider).filter((instance) => instance.signedIn && !instance.sameLoginAs && live(instance.id));
         let picked: string | null = null;
         const usage = deps.getAccountUsage();
@@ -608,10 +620,15 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
         if (!picked) return skip("no_account_with_room", `no other ${usageLimitResumeProviderLabel(provider)} account has room`);
         instanceId = picked;
       } else {
-        const defaultId = deps.currentDefaultInstanceId(provider) ?? null;
-        const instance = defaultId ? readInstance(defaultId) : null;
+        // Codex never rotates across accounts automatically: keep the chat's
+        // existing Codex workspace (if any) instead of jumping to the default.
+        const targetId = priorCodex?.instanceId ?? deps.currentDefaultInstanceId(provider) ?? null;
+        const instance = targetId ? readInstance(targetId) : null;
         if (!instance?.signedIn) return skip("account_signed_out", `${usageLimitResumeProviderLabel(provider)} is not signed in on this machine`);
         instanceId = instance.id;
+      }
+      if (priorCodex && priorCodex.instanceId !== instanceId) {
+        return skip("unavailable", "DAEX does not switch Codex accounts automatically");
       }
     }
     const blocked = fallbackRunSkip({ provider, instanceId, modelKey, limitedKey, limitedModelKey, limited: state.limited, nowMs, failure });
@@ -639,6 +656,10 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
    */
   const applyTarget = async (managed: M, target: FallbackTarget, chain: AgentChatFallbackChain): Promise<void> => {
     const sessionId = managed.session.id;
+    // Check the destination before mutating the session. A refusal skips to the next step.
+    const refusal = await deps.unattendedTargetRefusal?.(managed, target);
+    if (refusal) throw new AdeExpectedError(refusal, "user");
+    if (managed.session.fallbackChain !== chain) throw new FallbackChainMoveSupersededError();
     const sameProvider = managed.session.provider === target.provider;
     const movesAccount = sameProvider && Boolean(target.instanceId) && resolveSessionInstance(managed)?.id !== target.instanceId;
     if (movesAccount) {
@@ -724,7 +745,7 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
     managed: M,
     turnId: string | null,
     limitedModelKey: string | null,
-    options: { trigger?: "limit" | "chain_set"; failure?: FallbackFailure | null } = {},
+    options: { trigger?: "limit" | "chain_set"; failure?: FallbackFailure | null; routineOwnsRetry?: boolean } = {},
     progress: { switched: boolean; continued?: boolean } = { switched: false },
   ): Promise<void> => {
     const sessionId = managed.session.id;
@@ -749,7 +770,7 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
     // move waited: a limit waits as usual; another failure lets the chat go.
     if (!chain?.steps.length || !applies(managed) || (failure && !fallbackChainTriggers(chain).includes(failure))) {
       settlePending();
-      if (failure) {
+      if (failure || options.routineOwnsRetry) {
         if (!onChainSet) await releaseAfterFailure(managed);
         return;
       }
@@ -938,6 +959,11 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
       lastMove: { at: nowIso(), outcome, from: from.label, toStepIndex: null, to: null, skipped },
     });
     logger.info("agent_chat.fallback_chain_ended", { sessionId, end, skipped: skipped.length, ...(failure ? { failure } : {}) });
+    // Try eligible steps as usual, but leave the next scheduled run to the routine.
+    if (options.routineOwnsRetry) {
+      await releaseAfterFailure(managed);
+      return;
+    }
     if (failure) {
       // No limit to wait at: `stop` lets the chat go as a failed turn does
       // with no chain; `wait` tries this model again once, after
@@ -1184,7 +1210,9 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
       if (step.account?.kind !== "account") return step;
       const email = portableAccountEmail(step);
       const { accountLabel: _label, ...rest } = step;
-      return email ? { ...rest, accountLabel: email } : rest;
+      const accountId = step.provider === "codex"
+        ? deps.providerAccountIdentity(step.provider, step.account.instanceId).accountId ?? step.accountId : null;
+      return { ...rest, ...(email ? { accountLabel: email } : {}), ...(accountId ? { accountId } : {}) };
     }),
   });
 
@@ -1197,20 +1225,24 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
 
   /**
    * The chat's chain as a caller would set it on another machine (a CTO home
-   * move): a named account by its email (with none known, the step runs on
-   * that machine's default account), most room as `auto`. No steps when the
-   * chat has no chain.
+   * move). A named Codex step must match its workspace on arrival. Keep a
+   * missing marker even if the original account is no longer on this machine.
    */
   const portableInput = (managed: M): AgentChatFallbackChainInput => {
     const chain = managed.session.fallbackChain;
     if (!chain?.steps.length) return { steps: [] };
     return {
-      steps: chain.steps.map((step) => {
-        const account = step.account?.kind === "most_room" ? "auto" : portableAccountEmail(step);
+      steps: portableChain(chain).steps.map((step) => {
+        const named = step.account?.kind === "account";
+        const namedCodex = named && step.provider === "codex";
+        const accountId = namedCodex ? step.accountId : null;
+        const account = step.account?.kind === "most_room" ? "auto"
+          : named ? step.accountLabel ?? (namedCodex ? accountId ?? "missing:codex" : null) : null;
         return {
           modelId: step.modelId,
           ...(step.reasoningEffort ? { reasoningEffort: step.reasoningEffort } : {}),
           ...(account ? { account } : {}),
+          ...(accountId ? { accountId } : {}),
         };
       }),
       end: chain.end,
@@ -1230,7 +1262,11 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
     const { instanceId, ...origin } = state.origin;
     return {
       stepIndex: state.stepIndex,
-      origin: { ...origin, accountEmail: deps.providerAccountEmail(origin.provider, instanceId) },
+      origin: {
+        ...origin,
+        accountEmail: deps.providerAccountEmail(origin.provider, instanceId),
+        ...(origin.provider === "codex" ? { accountId: deps.providerAccountIdentity(origin.provider, instanceId).accountId } : {}),
+      },
       returnAt: state.returnAt,
     };
   };
@@ -1260,7 +1296,7 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
       steps: chain.steps.map((step) => {
         if (step.account?.kind !== "account") return step;
         const email = step.accountLabel?.includes("@") ? step.accountLabel : null;
-        const local = email ? deps.localProviderAccountByEmail(step.provider, email) : null;
+        const local = email || step.accountId ? deps.localProviderAccountByEmail(step.provider, email, step.accountId) : null;
         const localLabel = local ? accountLabel(step.provider, local) : null;
         return {
           ...step,
@@ -1280,8 +1316,9 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
   const arrivedState = (raw: unknown, chain: AgentChatFallbackChain): AgentChatFallbackChainState | null => {
     const place = parsePortableFallbackPlace(raw, chain);
     if (!place) return null;
-    const { accountEmail, presetId, credentialId, ...origin } = place.origin;
-    const instanceId = accountEmail ? deps.localProviderAccountByEmail(origin.provider, accountEmail) : null;
+    const { accountEmail, accountId, presetId, credentialId, ...origin } = place.origin;
+    const instanceId = accountEmail || accountId ? deps.localProviderAccountByEmail(origin.provider, accountEmail, accountId) : null;
+    if (origin.provider === "codex" && (accountId || accountEmail) && !instanceId) return null;
     // A Custom provider or a stored key is this machine's own: kept only when it is here too.
     const keptPreset = presetId && deps.launchRouteUsableHere(origin.provider, { presetId }) ? presetId : null;
     const keptCredential = !keptPreset && credentialId && deps.launchRouteUsableHere(origin.provider, { credentialId })
@@ -1416,8 +1453,10 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
       topInstanceId: top.instanceId,
       defaultInstanceId: (provider) => deps.currentDefaultInstanceId(provider) ?? null,
       validateEffort: (provider, effort, descriptor) => deps.validateReasoningEffort({ provider, effort, descriptor }),
-      resolveAccount: (provider, value) => {
-        const id = deps.requestedAccountId(provider, value);
+      resolveAccount: (provider, value, accountId) => {
+        const id = provider === "codex" && (options.carry || accountId)
+          ? deps.localProviderAccountByEmail(provider, value.includes("@") ? value : null, accountId)
+          : deps.requestedAccountId(provider, value);
         const instance = id ? readInstance(id) : null;
         return instance && instance.provider === provider
           ? { instanceId: instance.id, label: providerAccountDisplayName(instance) }

@@ -18,7 +18,9 @@ import {
 
 export type OpenCodeSubagent = {
   description: string;
-  turnId: string;
+  turnId?: string;
+  /** We restored this session without seeing the current run's start. */
+  awaitingFirstExecution?: boolean;
   model: string | null;
   settled: boolean;
   /** Which run of the child this is: it can be continued after its end. */
@@ -42,6 +44,8 @@ export type OpenCodeChildSessions = {
   pendingSubagentCalls: OpenCodeSubagentCall[];
   /** The parent's `subagent` tool call that launched a child, when the turn saw it. */
   callForChild(childId: string): string | null;
+  /** The parent's currently active turn id, used to attribute resumed child runs. */
+  activeTurnId?: string | null;
 };
 
 type SubagentStatus = "completed" | "failed" | "stopped";
@@ -91,11 +95,32 @@ export function forgetOpenCodeSubagentCall(state: OpenCodeChildSessions, callId:
   if (index >= 0) state.pendingSubagentCalls.splice(index, 1);
 }
 
+/** A previous run is already billed. Restore its identity without emitting
+ * a start or consuming the next new child's pending tool call. */
+export function hydrateOpenCodeChild(
+  state: OpenCodeChildSessions,
+  child: { id: string; parentID?: string; title?: string; agent?: string; model?: { providerID: string; id: string } },
+): void {
+  if (!child.parentID || (child.parentID !== state.parentSessionId && !state.subagents.has(child.parentID))) return;
+  if (!child.id || child.id === state.parentSessionId || state.subagents.has(child.id)) return;
+  state.subagents.set(child.id, {
+    description: child.title?.trim() || (child.agent ? `${child.agent} subagent` : "Subagent"),
+    awaitingFirstExecution: true,
+    model: child.model ? `${child.model.providerID}/${child.model.id}` : null,
+    settled: true,
+    run: 1,
+    usage: createOpenCodeTurnUsage(),
+    billedCostUsd: 0,
+    toolInputs: new Map(),
+    lastText: null,
+  });
+}
+
 /** Track a new child session. Null when it is already tracked. */
 export function openCodeChildStarted(
   state: OpenCodeChildSessions,
   child: { sessionID: string; parentID?: string | null; agent?: string; model?: { providerID?: string; id?: string } | null },
-  turnId: string,
+  turnId?: string,
 ): Extract<AgentChatEvent, { type: "subagent_started" }> | null {
   if (state.subagents.has(child.sessionID)) return null;
   const knownCallId = state.callForChild(child.sessionID);
@@ -131,6 +156,29 @@ export function openCodeChildStarted(
     description,
     turnId,
     ...(model ? { model } : {}),
+  };
+}
+
+/** Resume a tracked settled child (on `session.execution.started` or reconcile). */
+export function openCodeChildResumed(
+  state: OpenCodeChildSessions,
+  childId: string,
+): Extract<AgentChatEvent, { type: "subagent_started" }> | null {
+  const child = state.subagents.get(childId);
+  if (!child || !child.settled) return null;
+  child.settled = false;
+  child.run += 1;
+  child.lastText = null;
+  child.awaitingFirstExecution = false;
+  child.turnId = state.activeTurnId ?? undefined;
+  return {
+    type: "subagent_started",
+    resumed: true,
+    taskId: childId,
+    parentToolUseId: state.callForChild(childId),
+    description: child.description,
+    turnId: child.turnId,
+    ...(child.model ? { model: child.model } : {}),
   };
 }
 
@@ -186,6 +234,13 @@ export function mapOpenCodeChildEvent(
   event: OpenCodeEvent,
 ): AgentChatEvent[] {
   const settle = (status: SubagentStatus, summary: string): AgentChatEvent[] => {
+    // A live end can beat the initial active() snapshot. Consume it once,
+    // invalidate a stale running snapshot and never replay a historical delete.
+    if (child.awaitingFirstExecution && event.type !== "session.deleted") {
+      child.awaitingFirstExecution = false;
+      child.run += 1;
+      child.settled = false;
+    }
     const settled = openCodeChildSettled(state, childId, status, summary);
     return settled ? [settled] : [];
   };
@@ -211,21 +266,11 @@ export function mapOpenCodeChildEvent(
         ...usageFields(child),
         turnId: child.turnId,
       }];
-    case "session.execution.started":
+    case "session.execution.started": {
       // A finished child continued by id is running again.
-      if (!child.settled) return [];
-      child.settled = false;
-      child.run += 1;
-      child.lastText = null;
-      return [{
-        type: "subagent_started",
-        resumed: true,
-        taskId: childId,
-        parentToolUseId: state.callForChild(childId),
-        description: child.description,
-        turnId: child.turnId,
-        ...(child.model ? { model: child.model } : {}),
-      }];
+      const resumed = openCodeChildResumed(state, childId);
+      return resumed ? [resumed] : [];
+    }
     case "session.execution.succeeded":
       return settle("completed", child.lastText?.trim() || child.description);
     case "session.execution.failed":

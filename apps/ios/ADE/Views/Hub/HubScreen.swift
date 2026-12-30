@@ -73,7 +73,6 @@ struct HubRootView: View, Equatable {
   // Whether the bottom composer is expanded (keyboard/session controls up).
   // Owned here so taps on the list behind it collapse it, and so a fold keeps it.
   @State var composerExpanded = false
-  @State private var composerSwitchingMachine = false
   @State var projectOpenFailureToast: ADEToastMessage?
   @State private var locationTarget: HubAccountHomeTarget?
   /// The project the "Publish to GitHub" sheet is open for.
@@ -131,12 +130,8 @@ struct HubRootView: View, Equatable {
   var gitHubIdentityByCard: [String: String] { model.identities }
 
   private var isNoMachineBlankState: Bool {
-    // A send switching machines keeps the hub (and its composer) up through
-    // the reconnect, so its draft and any error stay on screen.
-    // Saved projects never hide behind it: the account's list, or a machine's
-    // cached projects, keep the grid up.
-    !composerSwitchingMachine
-      && inputs.isUnreachable
+    inputs.isUnreachable
+      && !machineFleet.machines.contains { $0.state == .live }
       && hubProjectPresentations.isEmpty
       && !inputs.status.governedByAccount
       && !inputs.hasProjects
@@ -153,7 +148,7 @@ struct HubRootView: View, Equatable {
       && (syncService.connectionState == .disconnected || syncService.connectionState == .error)
       && !syncService.canReconnectToSavedHost
       && !syncService.hasPairedHost
-      && !syncService.primaryDisconnectedByUser
+      && !syncService.workspaceDisconnectedByUser
       && machineFleet.machines.isEmpty
   }
 
@@ -191,11 +186,12 @@ struct HubRootView: View, Equatable {
     for _ in 0..<7 where AccountCloudStore.shared.account == nil && !syncService.cloudServerReadFinished {
       try? await Task.sleep(for: .seconds(1))
     }
+    // Only a page still to come is worth a call to the server.
+    if WhatsNewSeen.hasChance(WhatsNewPage.textYourScoutId) { await WhatsNewOffers.shared.read() }
     guard !Task.isCancelled, whatsNewCanOpen else { return }
     let due = WhatsNewSeen.due()
     guard !due.isEmpty else { return }
-    WhatsNewSeen.markOpened()
-    whatsNew = WhatsNewShowing(pages: due)
+    whatsNew = WhatsNewShowing(pages: due, undecided: WhatsNewSeen.undecided())
   }
 
   // MARK: - Body
@@ -268,7 +264,7 @@ struct HubRootView: View, Equatable {
       .fullScreenCover(isPresented: machinesPresentation(when: machinesAsCover)) {
         HubMachinesSheet(syncService: syncService)
       }
-      .sheet(item: $whatsNew) { WhatsNewSheet(pages: $0.pages) }
+      .fullScreenCover(item: $whatsNew) { WhatsNewLiveSheet(showing: $0) }
       .activeSceneTask(id: whatsNewCanOpen) { await openWhatsNewIfDue() }
       .hubAccountProjectSheets(location: $locationTarget, publish: $publishTarget)
       .sheet(item: $removalTarget) { target in
@@ -591,19 +587,71 @@ struct HubRootView: View, Equatable {
 
   private func openCreated(_ created: HubCreatedChat) {
     dismissToast()
+    pendingHubChatOpen = nil
     let chat = RemoteRosterChat(
-      id: created.sessionId, laneId: "", chatSessionId: nil, title: nil, provider: created.provider, model: nil,
+      id: created.sessionId, laneId: created.laneId ?? "", chatSessionId: nil, title: nil, provider: created.provider, model: nil,
       toolType: created.stubToolType,
       status: .running, awaitingInput: nil, pinned: nil, archived: nil, lastActivityAt: nil, preview: nil
     )
-    // A chat on another machine (a cloud lane's computer) opens through that machine.
-    if let machineKey = created.machineKey {
-      guard let project = machineFleet.machine(for: machineKey)?.projects.first(where: { $0.projectId == created.projectId }) else { return }
-      presence.openChat = HubChatTarget(project: project.asRemoteMachineProjectSummary, lane: nil, chat: chat, machineKey: machineKey)
+    let targetRoot = syncNormalizedProjectRootScope(created.projectRootPath)
+    // A session on another machine opens through that machine. If that machine
+    // became the workspace owner before the toast was tapped, open it through
+    // the workspace owner's catalog instead of missing in `machineFleet`.
+    if let machineKey = created.machineKey, machineKey != syncService.workspaceMachineKey {
+      guard let remoteProject = machineFleet.machine(for: machineKey)?.projects.first(where: { candidate in
+        candidate.projectId == created.projectId
+          || (targetRoot != nil && syncNormalizedProjectRootScope(candidate.rootPath) == targetRoot)
+      }) else { return }
+      let projectSummary = remoteProject.asRemoteMachineProjectSummary
+      // An older live peer that cannot stream terminals falls back to opening
+      // that checkout as workspace owner, matching Work's `openRemoteMachineTerminal`.
+      if created.isCli, !created.opensLaunchPage,
+         let connection = machineFleet.connection(for: machineKey),
+         connection.presentedLink.showsLive,
+         !connection.canStreamTerminals {
+        let sessionId = created.sessionId
+        let laneId = created.laneId
+        let request = UUID()
+        pendingHubChatOpen = request
+        Task { @MainActor in
+          let ready = await syncService.openProjectAndWait(projectSummary, onMachine: machineKey)
+          guard pendingHubChatOpen == request, syncService.shouldShowProjectHub, !personalChatsPresented else { return }
+          pendingHubChatOpen = nil
+          guard ready else {
+            projectOpenFailureToast = ADEToastMessage(
+              text: "Couldn\u{2019}t open \(projectSummary.displayName)",
+              kind: .failure,
+              detail: syncService.lastError ?? "Can\u{2019}t reach that computer right now."
+            )
+            return
+          }
+          syncService.closeProjectHub()
+          syncService.requestedWorkSessionNavigation = WorkSessionNavigationRequest(
+            sessionId: sessionId,
+            laneId: laneId
+          )
+        }
+        return
+      }
+      let lane = created.laneId.flatMap { id in remoteProject.lanes.first { $0.id == id } }
+        ?? created.laneId.map { RemoteRosterLane(id: $0, name: created.laneName, color: nil, icon: nil, laneType: nil, branchRef: nil) }
+      presence.openChat = HubChatTarget(
+        project: projectSummary,
+        lane: lane,
+        chat: chat,
+        machineKey: machineKey,
+        terminalSession: created.terminalSession,
+        allowsImmediateRemoteTerminal: created.isCli && !created.opensLaunchPage
+      )
       return
     }
-    guard let project = syncService.projects.first(where: { $0.id == created.projectId }) else { return }
-    presence.openChat = HubChatTarget(project: project, lane: nil, chat: chat)
+    guard let project = syncService.projects.first(where: { candidate in
+      candidate.id == created.projectId
+        || (targetRoot != nil && syncNormalizedProjectRootScope(candidate.rootPath) == targetRoot)
+    }) else { return }
+    let lane = created.laneId.flatMap { id in syncService.rosterProject(for: project)?.lanes.first { $0.id == id } }
+      ?? created.laneId.map { RemoteRosterLane(id: $0, name: created.laneName, color: nil, icon: nil, laneType: nil, branchRef: nil) }
+    presence.openChat = HubChatTarget(project: project, lane: lane, chat: chat)
   }
 
   @MainActor
@@ -722,7 +770,7 @@ struct HubRootView: View, Equatable {
   }
 
   private var computerIsConnecting: Bool {
-    inputs.status.focusedState == .connecting || inputs.status.anyFleetMachineConnecting
+    inputs.status.workspaceLinkState == .connecting || inputs.status.anyFleetMachineConnecting
   }
 
   private var phoneHub: some View {
@@ -748,18 +796,13 @@ struct HubRootView: View, Equatable {
 
   @ViewBuilder
   private var composerBar: some View {
-    // Kept while a send switches machines: the primary is reconnecting, and the
-    // draft and any error belong to this composer.
-    // Select mode puts its own bar under the list instead.
-    // Signed in, it stays while the primary is unreachable: ADE Cloud and the
-    // other machines still take a chat.
-    if (inputs.showsLive || composerSwitchingMachine || inputs.isSignedIn) && !selecting {
+    // A signed-in account or any live computer can accept a new chat.
+    if !selecting && (inputs.showsLive || inputs.isSignedIn || machineFleet.machines.contains { $0.state == .live }) {
       // The list ends above it: the composer is the screen's footer, never a
       // layer over the last rows.
       HubInlineComposer(
         expanded: $composerExpanded,
-        onCreated: handleCreated,
-        onMachineSwitch: { composerSwitchingMachine = $0 }
+        onCreated: handleCreated
       )
     }
   }
@@ -1002,14 +1045,14 @@ struct HubRootView: View, Equatable {
     switch model.folderWaits[id] {
     case nil: return nil
     case .other: return .reconnecting
-    case .focused:
+    case .projectLink:
       // Also while a project switch dials it again.
-      if inputs.status.focusedState == .connected { return nil }
-      if inputs.status.focusedDisconnectedByUser { return .resume }
+      if inputs.status.workspaceLinkState == .connected { return nil }
+      if inputs.status.workspaceOwnerDisconnected { return .resume }
       // Its row state is steady between two dials.
-      let isDialed = switch inputs.focusedRowState {
-      case .holding, .redialing, .updating: inputs.status.focusedState != .error
-      case .connected, .off: inputs.status.focusedState == .connecting
+      let isDialed = switch inputs.workspaceRowState {
+      case .holding, .redialing, .updating: inputs.status.workspaceLinkState != .error
+      case .connected, .cached, .off: inputs.status.workspaceLinkState == .connecting
       }
       return isDialed ? .reconnecting : .reconnect
     }
@@ -1111,8 +1154,8 @@ struct HubRootView: View, Equatable {
   }
 
   private func connectComputer(ofFolder id: String) async -> Bool {
-    if model.folderWaits[id] == .focused, await syncService.reconnectForTap() { return true }
-    for copy in fleetMerge.projectLocations[id] ?? [] where copy.machineKey != syncService.focusedMachineKey {
+    if model.folderWaits[id] == .projectLink, await syncService.reconnectForTap() { return true }
+    for copy in fleetMerge.projectLocations[id] ?? [] where copy.machineKey != syncService.workspaceMachineKey {
       // One that is off is not dialed, and one the person disconnected stays so.
       guard let machine = machineFleet.machine(for: copy.machineKey), machine.rowState != .off else { continue }
       if await machineFleet.connect(machineKey: copy.machineKey, timeout: .seconds(8)) { return true }
@@ -1138,11 +1181,11 @@ struct HubRootView: View, Equatable {
     // must not move the phone to that machine later.
     pendingHubChatOpen = nil
     guard let owner = preferredFleetOwner(project.id) else {
-      if focusedMachineLeftAccount(cardId: project.id) {
+      if workspaceMachineLeftAccount(cardId: project.id) {
         // Its machine left the account (a deleted ADE Cloud lane): open a
         // connected computer's copy, else the project's account view, else
         // any other copy; never the gone machine ("ADE Cloud is offline").
-        let others = (fleetMerge.projectLocations[project.id] ?? []).filter { $0.machineKey != syncService.focusedMachineKey }
+        let others = (fleetMerge.projectLocations[project.id] ?? []).filter { $0.machineKey != syncService.workspaceMachineKey }
         if let live = others.first(where: { machineFleet.machine(for: $0.machineKey)?.state == .live }) {
           openFleetCopy(live.project, onMachine: live.machineKey, cardId: project.id)
           return
@@ -1160,9 +1203,9 @@ struct HubRootView: View, Equatable {
           return
         }
       }
-      if let live = hubFocusedCardLiveFailoverCopy(
-        focusedConnected: syncService.presentedLink.showsLive,
-        focusedMachineKey: syncService.focusedMachineKey,
+      if let live = hubWorkspaceCardLiveFailoverCopy(
+        workspaceConnected: syncService.presentedLink.showsLive,
+        workspaceMachineKey: syncService.workspaceMachineKey,
         locations: fleetMerge.projectLocations[project.id] ?? [],
         isLive: { machineFleet.machine(for: $0)?.state == .live },
         isCloud: { syncService.isCloudFleetKey($0) }
@@ -1228,9 +1271,10 @@ struct HubRootView: View, Equatable {
       .repoOriginUrl
     let identity = gitHubIdentityByCard[project.id]
       ?? workRepoIdentity(owner: project.repoOwner, name: project.repoName)
+      ?? hostedRepoIdentity(originUrl: ownerOrigin)
       ?? workRepoIdentity(originUrl: ownerOrigin)
     if let identity,
-       let matched = AccountProjectStore.shared.liveProjects.first(where: { accountProjectGitHubIdentities($0).contains(identity) }) {
+       let matched = AccountProjectStore.shared.liveProjects.first(where: { accountProjectIdentities($0).contains(identity) }) {
       syncService.openAccountProjectScope(matched.id)
       return
     }
@@ -1260,24 +1304,24 @@ struct HubRootView: View, Equatable {
     return syncService.cloudComputerLeftAccount(fleetKey: machineKey)
   }
 
-  /// The copy a card opens on when the focused computer has none: a
+  /// The copy a card opens on when the workspace owner has none: a
   /// connected computer first, then one that is connecting, then an ADE
   /// Cloud computer (opening it wakes it, which costs money, so only when no
   /// connected copy can serve), then the rest. Ties keep the card's own order.
-  /// A card on the focused machine, when the account no longer has that
+  /// A card on the workspace owner, when the account no longer has that
   /// machine (an ADE Cloud lane deleted with its computer): an unconnected
   /// focus the phone can't reach again.
-  private func focusedMachineLeftAccount(cardId: String) -> Bool {
+  private func workspaceMachineLeftAccount(cardId: String) -> Bool {
     let account = AccountService.shared
     guard fleetMerge.projectOwners[cardId] == nil,
           !syncService.presentedLink.showsLive,
-          let focusedKey = syncService.focusedMachineKey
+          let workspaceLinkKey = syncService.workspaceMachineKey
     else { return false }
     // An ADE Cloud computer: the server's word decides (a sleeping one is
     // still the account's), even while the account's machine list still
     // names a deleted one.
-    if syncService.isCloudFleetKey(focusedKey) { return syncService.cloudComputerLeftAccount(fleetKey: focusedKey) }
-    return account.machinesState == .loaded && account.machine(forFleetKey: focusedKey) == nil
+    if syncService.isCloudFleetKey(workspaceLinkKey) { return syncService.cloudComputerLeftAccount(fleetKey: workspaceLinkKey) }
+    return account.machinesState == .loaded && account.machine(forFleetKey: workspaceLinkKey) == nil
   }
 
   private func preferredFleetOwner(_ cardId: String) -> HubRemoteOwner? {
@@ -1315,7 +1359,7 @@ struct HubRootView: View, Equatable {
     guard !owner.reachable,
           let holder = reachableHolders(project.id).first,
           let machineKey = holder.phoneKey,
-          machineKey != syncService.focusedMachineKey
+          machineKey != syncService.workspaceMachineKey
     else {
       openHubProject(project)
       return
@@ -1347,29 +1391,13 @@ struct HubRootView: View, Equatable {
     // deleted: it reads its saved copy, and reading never wakes the computer.
     let isCloud = syncService.isCloudFleetKey(owner.machineKey)
       || syncService.cloudServerInstance(fleetKey: owner.machineKey) != nil
-    // Its row says that the computer is being dialed or updates, as in Work.
-    if !isCloud, machine?.rowState == .redialing || machine?.rowState == .updating { return }
-    if isCloud || state == .live || state == .connecting || machine?.rowState == .holding {
-      presence.openChat = HubChatTarget(project: owner.project, lane: owner.lane, chat: ownChat, machineKey: owner.machineKey)
-      return
-    }
-    // No live roster connection to that machine (paused, or past the limit of
-    // live ones): connect it next to the others and open the chat there. Only
-    // when that fails (an older ADE there, or it stays unreachable) does the
-    // phone make it the home machine, keeping the previous one connected.
-    let request = UUID()
-    pendingHubChatOpen = request
+    // Reading is independent of dialing. The thread opens against its saved
+    // owner immediately. A pending connection fills gaps on the same thread.
+    presence.openChat = HubChatTarget(project: owner.project, lane: owner.lane, chat: ownChat, machineKey: owner.machineKey)
+    guard !isCloud, state != .live, state != .connecting, state != .needsUpdate,
+          machine?.isDisconnectedByUser != true, machine?.rowState != .updating else { return }
     Task { @MainActor in
-      if state != .needsUpdate, await machineFleet.connect(machineKey: owner.machineKey, timeout: .seconds(8)) {
-        guard pendingHubChatOpen == request else { return }
-        presence.openChat = HubChatTarget(project: owner.project, lane: owner.lane, chat: ownChat, machineKey: owner.machineKey)
-        return
-      }
-      guard pendingHubChatOpen == request,
-            await syncService.switchFocusKeepingPrevious(toMachineKey: owner.machineKey),
-            pendingHubChatOpen == request
-      else { return }
-      presence.openChat = HubChatTarget(project: owner.project, lane: owner.lane, chat: ownChat)
+      _ = await machineFleet.connect(machineKey: owner.machineKey, timeout: .seconds(8))
     }
   }
 
@@ -1387,7 +1415,7 @@ struct HubRootView: View, Equatable {
         )
       }
       if syncService.isActiveProject(item.project) { return syncService.chatThreadKey(for: id) }
-      guard let machineKey = syncService.focusedMachineKey else { return nil }
+      guard let machineKey = syncService.workspaceMachineKey else { return nil }
       return ChatThreadKey(
         machineKey: machineKey, sessionId: id,
         scope: .crossProject(projectId: item.project.id, rootPath: item.project.rootPath ?? "")
@@ -1413,7 +1441,7 @@ struct HubRootView: View, Equatable {
 
   /// Change icon… shows when a machine the project is on can store one.
   private func hubCanChangeIcon(for project: MobileProjectSummary) -> Bool {
-    if fleetMerge.projectOwners[project.id] == nil, inputs.focusedCanStoreIcon { return true }
+    if fleetMerge.projectOwners[project.id] == nil, inputs.workspaceCanStoreIcon { return true }
     return hubProjectLocations(project).contains { inputs.iconMachineKeys.contains($0.machineKey) }
   }
 

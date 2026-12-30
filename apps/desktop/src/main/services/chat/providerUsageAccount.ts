@@ -118,10 +118,16 @@ export function codexAuthModeFromAccountRead(response: unknown): { authMode: str
   switch (record.type) {
     case "apiKey":
       return { authMode: "apikey", planType: null };
+    case "chatgptAuthTokens":
+      return { authMode: "chatgptAuthTokens", planType };
     case "chatgpt":
       return { authMode: "chatgpt", planType };
     case "amazonBedrock":
       return { authMode: "amazonBedrock", planType: null };
+    case "bedrockApiKey":
+      return { authMode: "bedrockApiKey", planType: null };
+    case "bedrockAccessKeys":
+      return { authMode: "bedrockAccessKeys", planType: null };
     case "gcp":
       return { authMode: "gcp", planType: null };
     default:
@@ -245,14 +251,9 @@ export function createTurnUsageAccountResolvers<Session>(deps: {
       return buildInstanceUsageAccount({ provider: "codex", kind, instance, routedAway, plan: planType });
     },
 
-    /**
-     * OpenCode account for the upstream provider that served the turn. The
-     * shared lookup order leads with ADE's owned store and keeps the user's
-     * behind it for a legacy session re-opened on its original home, so one
-     * reader covers both.
-     */
-    openCode(_session: Session, providerID: string): AgentChatUsageAccount {
-      return resolveOpenCode({ providerID });
+    /** Console billing follows the served model, other sign-ins use DAEX's owned store. */
+    openCode(_session: Session, providerID: string, modelID?: string | null): AgentChatUsageAccount {
+      return resolveOpenCode({ providerID, modelID });
     },
   };
 }

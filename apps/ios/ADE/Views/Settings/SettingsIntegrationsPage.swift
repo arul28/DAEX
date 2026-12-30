@@ -6,8 +6,9 @@ import UniformTypeIdentifiers
 private let settingsIntegrationsLog = Logger(subsystem: "com.ade.ios", category: "SettingsIntegrations")
 
 /// Settings › Integrations: account-wide connected apps (Composio — works even
-/// with no computer awake) plus what the connected machine is connected to:
-/// GitHub, Linear, Jira, App Store Connect, and Webhooks.
+/// with no computer awake), the open project's Linear and Jira (from the
+/// account server while no computer answers), and what the connected machine is
+/// connected to: GitHub, App Store Connect, and Webhooks.
 struct SettingsIntegrationsPage: View {
   let syncService: SyncService
   @Environment(\.openURL) private var openURL
@@ -17,18 +18,23 @@ struct SettingsIntegrationsPage: View {
   @ObservedObject private var accountProjects = AccountProjectStore.shared
   @ObservedObject private var cloudStore = AccountCloudStore.shared
   @StateObject private var composioStore: ComposioAppsStore
-  @StateObject private var mcpStore: McpRegistryStore
+  private let providedMcpStore: McpRegistryStore?
   @State private var localRequestedAnchor: String?
+  /// Fixture answers for `-adePreviewScreen settings-integrations-offline`
+  /// (DEBUG): the account server's Linear and Jira, with no computer.
+  private let previewConnections: (linear: LinearConnectionStatus, jira: SettingsJiraStatus)?
 
   init(
     syncService: SyncService,
     composioStore: ComposioAppsStore? = nil,
     mcpStore: McpRegistryStore? = nil,
-    initialAnchor: String? = nil
+    initialAnchor: String? = nil,
+    previewConnections: (linear: LinearConnectionStatus, jira: SettingsJiraStatus)? = nil
   ) {
     self.syncService = syncService
+    self.previewConnections = previewConnections
     _composioStore = StateObject(wrappedValue: composioStore ?? Self.accountStore("settings-connected-apps") { ComposioAppsStore() })
-    _mcpStore = StateObject(wrappedValue: mcpStore ?? Self.accountStore("settings-mcp-servers") { McpRegistryStore() })
+    providedMcpStore = mcpStore
     _localRequestedAnchor = State(initialValue: initialAnchor)
     let scope = syncService.settingsScope
     let known = Self.known(scope)
@@ -38,8 +44,8 @@ struct SettingsIntegrationsPage: View {
     _githubAccountCredentials = State(initialValue: known.githubAccountCredentials)
     _githubAuthSource = State(initialValue: known.githubAuthSource)
     _repoDiagnostics = State(initialValue: known.repoDiagnostics)
-    _jira = State(initialValue: known.jira)
-    _linearChecked = State(initialValue: known.linearChecked || syncService.linearConnected)
+    _jira = State(initialValue: previewConnections.map { IntegrationSummary(jira: $0.jira) } ?? known.jira)
+    _linearChecked = State(initialValue: previewConnections != nil || known.linearChecked || syncService.linearConnected)
   }
 
   /// The account's connected apps and MCP servers, kept while the app runs:
@@ -78,6 +84,7 @@ struct SettingsIntegrationsPage: View {
     githubAccountCredentials = known.githubAccountCredentials
     githubAuthSource = known.githubAuthSource
     jira = known.jira
+    jiraStatus = nil
     linearChecked = known.linearChecked || syncService.linearConnected
   }
 
@@ -116,6 +123,8 @@ struct SettingsIntegrationsPage: View {
   @State private var githubDisconnecting = false
   @State private var githubRevokeURL: URL?
   @State private var jira: IntegrationSummary = .checking
+  /// The last answer itself, for the Jira page to open on.
+  @State private var jiraStatus: SettingsJiraStatus?
   /// Linear's own status lives on `SyncService` (the Work pane reads it too),
   /// so a connect or disconnect on the pushed screen shows here on return.
   @State private var linearChecked = false
@@ -133,11 +142,24 @@ struct SettingsIntegrationsPage: View {
   private var readKey: String? {
     syncService.connectionState == .connected ? syncService.settingsScope : nil
   }
+  /// Linear and Jira belong to the project, so they are read with no computer too.
+  private var connectionsReadKey: String? {
+    guard previewConnections == nil else { return nil }
+    return readsThroughAccount ? "account|\(syncService.settingsScope)" : readKey
+  }
   private var machine: String { syncService.machineDisplayName }
   private var hasProject: Bool { syncService.activeProjectId != nil }
+  /// The open project has a Linear and a Jira status that somebody can read.
+  private var hasConnections: Bool { hasProject || readsThroughAccount }
+  /// No computer answers for the open project: the account server says what the
+  /// project is connected to. Changing it still needs a computer.
+  private var readsThroughAccount: Bool {
+    previewConnections != nil || (!syncService.computerCanChangeConnections && syncService.linearReadsThroughAccount)
+  }
 
   private var availableAnchors: Set<String> {
-    connected ? ["mcp", "github", "linear", "jira", "appstore"] : ["mcp", "github", "appstore"]
+    connected || readsThroughAccount
+      ? ["mcp", "github", "linear", "jira", "appstore"] : ["mcp", "github", "appstore"]
   }
 
   private var activeScrollAnchor: String? {
@@ -164,25 +186,31 @@ struct SettingsIntegrationsPage: View {
       }
     ) {
       githubSection.id("github")
-      SettingsMcpServersSection(syncService: syncService, store: mcpStore).id("mcp")
+      AccountMcpServersSection(syncService: syncService, store: providedMcpStore).id("mcp")
       composioAppsSection
       SettingsAppStoreConnectCard(syncService: syncService)
         // Tear down team status, pending confirmations and key material together.
         .id(connected ? syncService.activeHostProfile?.machineIdentity ?? syncService.machineDisplayName : "offline")
         .id("appstore")
-      if !connected && !(keepMachineSectionsMounted && syncService.hasPairedHost) {
+      let showsMachineSections = connected || (keepMachineSectionsMounted && syncService.hasPairedHost)
+      if !showsMachineSections && !readsThroughAccount {
         ADESettingsNotice(message: SettingsPageCopy.connectMachine)
       } else {
-        if !connected {
+        if readsThroughAccount {
+          ADESettingsNotice(
+            message: "Linear and Jira belong to this project, on all your computers. To change them, open it on a computer that is online.",
+            tone: .neutral
+          )
+        } else if !connected {
           ADESettingsNotice(message: "Reconnecting to \(machine)…", tone: .neutral)
-        } else if !hasProject {
+        } else if !hasConnections {
           // Said once here; the project cards below then show only a
           // quiet status row, not the same warning three times.
           ADESettingsNotice(message: "Linear and Jira follow the open project. Open a project to see them.", tone: .neutral)
         }
         linearSection.id("linear")
         jiraSection.id("jira")
-        webhooksSection
+        if showsMachineSections { webhooksSection }
       }
     }
     .onAppear {
@@ -227,13 +255,12 @@ struct SettingsIntegrationsPage: View {
     }
     // One read per card, side by side: a slow GitHub check never holds up Jira.
     .task { await composioStore.load(sync: false) }
-    .task { await mcpStore.load() }
     .onChange(of: syncService.settingsScope) { _, scope in showKnown(scope) }
     .task(id: readKey) { if readKey != nil { await loadGitHub() } }
     .task { await accountGitHub.refreshStatus() }
     .task(id: repoDiagnosticsTaskKey) { await loadRepoDiagnostics(force: false) }
-    .task(id: readKey) { if readKey != nil { await loadLinear() } }
-    .task(id: readKey) { if readKey != nil { await loadJira() } }
+    .task(id: connectionsReadKey) { if connectionsReadKey != nil { await loadLinear() } }
+    .task(id: connectionsReadKey) { if connectionsReadKey != nil { await loadJira() } }
   }
 
   // MARK: - Connected apps (account-wide, works with no computer awake)
@@ -712,10 +739,11 @@ struct SettingsIntegrationsPage: View {
 
   // MARK: - Linear
 
-  private var linearStatus: LinearConnectionStatus? { syncService.linearConnectionStatus }
+  private var linearStatus: LinearConnectionStatus? { previewConnections?.linear ?? syncService.linearConnectionStatus }
 
   private var linear: IntegrationSummary {
     guard linearChecked else { return .checking }
+    if linearStatus?.checkFailed == true { return .couldNotCheck }
     guard let status = linearStatus, status.connected else { return .notConnected }
     let workspace = [status.organizationName, status.organizationUrlKey]
       .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -739,15 +767,24 @@ struct SettingsIntegrationsPage: View {
       ADEBrandTile(brand: .linear, size: 36)
     } rows: {
       updateNotice(readBy: "cto.getLinearConnectionStatus")
+      if hasConnections, linear == .couldNotCheck {
+        SettingsInlineNotice(message: linearStatus?.message ?? "Couldn't check Linear.", actionTitle: "Retry", action: {
+          linearChecked = false
+          Task { await loadLinear() }
+        })
+      } else if readsThroughAccount, linearChecked, linearStatus?.connected == true, let message = linearStatus?.message {
+        // The sign-in needs a computer: the account server's own sentence.
+        SettingsInlineNotice(message: message)
+      }
       if hasProject, linearChecked {
         if canManageLinear {
-          let title = linearStatus?.connected == true ? "Manage Linear" : "Connect Linear"
+          let title = linear == .notConnected ? "Connect Linear" : "Manage Linear"
           ADESettingsPageLink(title: title) {
             SettingsLinearConnectionPage(syncService: syncService)
           } label: { _, _ in
             SettingsIconRow(title: title, symbol: "link", tint: .violet) { ADESettingsChevron() }
           }
-        } else if linearStatus?.connected != true {
+        } else if linear == .notConnected {
           SettingsIconRow("Connect on your computer", hint: "Settings › Integrations › Linear", symbol: "desktopcomputer")
         }
       }
@@ -765,14 +802,23 @@ struct SettingsIntegrationsPage: View {
       ADEBrandTile(brand: .jira, size: 36)
     } rows: {
       updateNotice(readBy: "jira.getConnectionStatus")
-      if hasProject, jira == .couldNotCheck, syncService.supportsRemoteAction("jira.getConnectionStatus") {
-        SettingsInlineNotice(message: "Couldn't check Jira on \(machine).", actionTitle: "Retry", action: {
+      if hasConnections, jira == .couldNotCheck, readsThroughAccount || syncService.supportsRemoteAction("jira.getConnectionStatus") {
+        SettingsInlineNotice(message: "Couldn't check Jira.", actionTitle: "Retry", action: {
           jira = .checking
           Task { await loadJira() }
         })
       }
-      if hasProject, jira == .notConnected {
-        SettingsIconRow("Connect on your computer", hint: "Settings › Integrations › Jira", symbol: "desktopcomputer")
+      if hasProject, jira != .checking {
+        if syncService.supportsViewerRemoteAction("jira.connect") {
+          let title = jira == .notConnected ? "Connect Jira" : "Manage Jira"
+          ADESettingsPageLink(title: title) {
+            SettingsJiraConnectionPage(status: jiraStatus, onStatus: showJira)
+          } label: { _, _ in
+            SettingsIconRow(title: title, symbol: "link", tint: .blue) { ADESettingsChevron() }
+          }
+        } else if jira == .notConnected {
+          SettingsIconRow("Connect on your computer", hint: "Settings › Integrations › Jira", symbol: "desktopcomputer")
+        }
       }
     }
   }
@@ -801,15 +847,15 @@ struct SettingsIntegrationsPage: View {
   /// the machine is too old to say (the card shows `updateNotice` instead),
   /// "No project open" when there is none (the page says why once, above).
   private func projectStatus(_ summary: IntegrationSummary, readBy action: String) -> IntegrationSummary? {
-    guard syncService.supportsRemoteAction(action) else { return nil }
-    return hasProject ? summary : IntegrationSummary(label: "No project open", tone: .neutral)
+    guard readsThroughAccount || syncService.supportsRemoteAction(action) else { return nil }
+    return hasConnections ? summary : IntegrationSummary(label: "No project open", tone: .neutral)
   }
 
   /// "Update ADE" on a card whose status the machine is too old to read. A
   /// row of that card, not a notice card drawn inside it.
   @ViewBuilder
   private func updateNotice(readBy action: String) -> some View {
-    if !syncService.supportsRemoteAction(action) {
+    if !readsThroughAccount, !syncService.supportsRemoteAction(action) {
       SettingsInlineNotice(message: SettingsPageCopy.updateADE(on: machine))
     }
   }
@@ -900,25 +946,30 @@ struct SettingsIntegrationsPage: View {
   }
 
   private func loadLinear() async {
-    guard hasProject, syncService.supportsRemoteAction("cto.getLinearConnectionStatus") else { return }
+    guard hasConnections, readsThroughAccount || syncService.supportsRemoteAction("cto.getLinearConnectionStatus") else { return }
     await syncService.refreshLinearConnection()
     linearChecked = true
     remember()
   }
 
   private func loadJira() async {
-    guard hasProject, syncService.supportsRemoteAction("jira.getConnectionStatus") else { return }
+    guard hasConnections, readsThroughAccount || syncService.supportsRemoteAction("jira.getConnectionStatus") else { return }
     let scope = syncService.settingsScope
     do {
-      let status = try await syncService.fetchJiraSettingsStatus()
+      let status = try await syncService.jiraStatusOfOpenProject()
       guard syncService.settingsScope == scope else { return }
-      jira = IntegrationSummary(jira: status)
-      remember()
+      showJira(status)
     } catch {
       settingsIntegrationsLog.warning("Jira status read failed: \(error.localizedDescription, privacy: .public)")
       guard syncService.settingsScope == scope else { return }
       if jira == .checking { jira = .couldNotCheck }
     }
+  }
+
+  private func showJira(_ status: SettingsJiraStatus) {
+    jiraStatus = status
+    jira = IntegrationSummary(jira: status)
+    remember()
   }
 }
 
@@ -1078,7 +1129,7 @@ struct IntegrationSummary: Equatable {
     }
   }
 
-  /// Team name / "2 teams" / "Key 9A8B7C6D5E", "Off on this computer", or not connected (mirrors desktop `appStoreConnectSummary`).
+  /// Team name / "2 teams" / "Key 9A8B7C6D5E", "Off" (its row names the computer), or not connected (mirrors desktop `appStoreConnectSummary`).
   init(appStore status: SettingsAppStoreConnectStatus) {
     if status.connected {
       let teamCount = status.teams?.count ?? 0
@@ -1090,7 +1141,7 @@ struct IntegrationSummary: Equatable {
         self.init(label: status.keyId.map { "Key \($0)" } ?? "Connected", tone: .ok)
       }
     } else if status.offHere == true {
-      self.init(label: "Off on this computer", tone: .neutral)
+      self.init(label: "Off", tone: .neutral)
     } else {
       self = .notConnected
     }
@@ -1101,11 +1152,7 @@ struct IntegrationSummary: Equatable {
     if status.error != nil {
       self = .needsAttention
     } else if status.connected {
-      let site = (status.siteUrl ?? "")
-        .replacingOccurrences(of: "https://", with: "")
-        .replacingOccurrences(of: "http://", with: "")
-        .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-      self.init(label: site.isEmpty ? "Connected" : "Connected to \(site)", tone: .ok)
+      self.init(label: status.siteHost.map { "Connected to \($0)" } ?? "Connected", tone: .ok)
     } else {
       self = .notConnected
     }

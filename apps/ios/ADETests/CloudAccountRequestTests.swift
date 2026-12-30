@@ -1,47 +1,40 @@
 import XCTest
 @testable import ADE
 
-/// Account server request bodies the phone must get exactly right, through
-/// the public client calls:
-/// - Pricing v3's proofs (`CloudAdSentRequest`, `CloudSponsoredAdRequest` in
-///   the account server's `contract.ts`). Both apps ignore the answer, so a
-///   body the server can't read fails with nothing on screen and the computer
-///   or the cloud iPhone stays at the full price.
-/// - The first provider sign-in of a cloud start: the code and "Start with …
-///   instead" are account calls by the launch's ids, with no pin, so they
-///   reach the launch whichever machine the phone is bound to. A refused code
-///   must read as refused, never "Code sent".
-/// - The setup steps of a launch that ended: a cancelled one shows no failed step.
-/// - "Delete anyway" on a computer the idle cleanup kept (ADE-223): it must
-///   keep the lane (the server takes its branch from its own row), or the
-///   lane and its chats are lost with the computer.
-/// - The computer's status read and the cloud iPhone's status from an older
-///   server still decode (the new meters, run cost and phone fields are nil),
-///   and one bad field or history entry never drops the whole answer.
-/// - A start at 0 credits: the phone must send it while a Small still runs
-///   free (Pricing v3), and refuse it before any call otherwise, so a refusal
-///   never hides a free Small and a paid size never starts against no credits.
-/// - The cloud iPhone a chat holds: its proof names the live phone from the
-///   chat's own phone status, also when the account read predates the phone,
-///   or the phone stays at the full price with ads on.
-/// - A live cloud iPhone whose computer doesn't answer: the sheet reads it and
-///   stops it by its id on the account server, or it bills with no Stop.
-/// - The computer list: one list that leaves a computer out never forgets it
-///   (the server's list can answer empty for a few seconds); only its own read
-///   answering 404 or deleted does, or the phone drops its pairing and lanes.
-/// - The models of a resting computer: the compact answer and an older server's
-///   whole copy read the same, and the merge with DAEX Cloud's list never hides
-///   a model the person pays for or drops the chat's own. The phone's copy goes
-///   with the account.
-/// - The pull request of a lane whose computer sleeps: the overview lists it
-///   (an older server does not, and still reads), the chat links and the lane's
-///   branch decide which chat shows it, also over another one that used the same
-///   branch name, and GitHub's newer answer is not put back by the saved one.
-/// - GitHub's reads for that pull request: a busy sync asks at each change, and
-///   a read at each would use up the person's GitHub limit.
-/// - A CI card that its computer left "running": it must not run forever, and
-///   the cached row and the card must both see the change, or it never redraws.
+/// Account API contracts through the phone's public client. In particular, silent proof
+/// requests must name the right targets, and older server responses must remain usable.
 final class CloudAccountRequestTests: XCTestCase {
+  func testConnectionSaveAndDeletePreserveTheComputerScopeAndRevision() async throws {
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [CloudAccountStubProtocol.self]
+    let client = CloudServerClient(baseURL: URL(string: "https://account.test")!, token: "account",
+                                   session: URLSession(configuration: config))
+    defer { CloudAccountStubProtocol.reset() }
+    let draft = ApiConnectionDraft(id: "e1dd4b91-8008-4c13-8da6-e26d290bb427", name: "Test", format: "chat", baseUrl: "https://gateway.example.com/v1",
+      whereScope: .init(whereMode: .only, machines: ["mac"]), key: "fixture-secret", headers: [])
+    CloudAccountStubProtocol.answer = Data("""
+      {"connection":{"id":"e1dd4b91-8008-4c13-8da6-e26d290bb427","name":"Test","format":"chat",
+       "baseUrl":"https://gateway.example.com/v1","where":{"mode":"only","machines":["mac"]},
+       "models":["org/example"],"modelNicknames":{"org/example":"Fast one"},"keyTail":"cret","headerNames":[],"revision":"2026-12-28T08:00:00.000Z"}}
+      """.utf8)
+    let saved = try await client.saveApiConnection(draft: draft, models: ["org/example", "org/blank"],
+      modelNicknames: ["org/example": "  Fast one ", "org/blank": " ", "org/removed": "Old"], testedModel: nil, revision: "absent")
+    XCTAssertEqual(CloudAccountStubProtocol.request?.url?.absoluteString, "https://account.test/cloud/api-connections")
+    XCTAssertEqual(CloudAccountStubProtocol.bearers, ["Bearer account"])
+    let body = try JSONSerialization.jsonObject(with: XCTUnwrap(CloudAccountStubProtocol.body)) as? [String: Any]
+    let sent = try XCTUnwrap(body?["draft"] as? [String: Any])
+    XCTAssertEqual(sent["id"] as? String, saved.id)
+    XCTAssertEqual(body?["revision"] as? String, "absent")
+    XCTAssertEqual(body?["modelNicknames"] as? [String: String], ["org/example": "Fast one"])
+    XCTAssertEqual(saved.modelNicknames, ["org/example": "Fast one"])
+    XCTAssertEqual(sent["where"] as? NSDictionary, ["mode": "only", "machines": ["mac"]] as NSDictionary)
+    XCTAssertEqual(sent["key"] as? String, draft.key)
+    XCTAssertFalse(saved.whereScope.allowsCloud)
+    CloudAccountStubProtocol.answer = Data(#"{"ok":true}"#.utf8)
+    try await client.deleteApiConnection(id: saved.id, revision: saved.revision)
+    XCTAssertEqual(CloudAccountStubProtocol.deleteRequest?.value(forHTTPHeaderField: "If-Match"), saved.revision)
+  }
+
   private struct Case {
     let name: String
     let path: String
@@ -62,6 +55,28 @@ final class CloudAccountRequestTests: XCTestCase {
 
   func testAccountCallBodiesMatchTheServerContract() async throws {
     let cases: [Case] = [
+      Case(
+        name: "a successful HTTP response can still refuse a Free Models viewer",
+        path: "/cloud/free-models/seen",
+        answer: #"{"ok":false}"#,
+        call: {
+          let accepted = try await $0.freeModelsSeen(chatId: "chat-1", device: Self.device)
+          XCTAssertFalse(accepted)
+        },
+        expected: ["chatId": "chat-1"],
+        absent: ["messages"]
+      ),
+      Case(
+        name: "an accepted Free Models viewer can be remembered",
+        path: "/cloud/free-models/seen",
+        answer: #"{"ok":true}"#,
+        call: {
+          let accepted = try await $0.freeModelsSeen(chatId: "chat-1", device: Self.device)
+          XCTAssertTrue(accepted)
+        },
+        expected: ["chatId": "chat-1"],
+        absent: ["messages"]
+      ),
       Case(
         name: "sent: a chat on a cloud computer",
         path: "/cloud/sponsored/sent",
@@ -87,7 +102,18 @@ final class CloudAccountRequestTests: XCTestCase {
           "instanceId": NSNull(), "phoneId": "phone-1", "chatId": "chat-2", "turnId": "turn-1", "format": "below_reply",
           "messages": [["role": "user", "content": "fix the build"], ["role": "assistant", "content": "done"]],
         ],
-        absent: []
+        absent: ["displayNow"]
+      ),
+      Case(
+        name: "ad: a visible dock claims the card at send", path: "/cloud/sponsored/ad",
+        answer: #"{"ad":null,"reason":"no_fill"}"#,
+        call: {
+          _ = try await $0.sponsoredAd(
+            instanceId: nil, chatId: "chat-3", turnId: "turn-1", phase: "send", displayNow: true,
+            messages: [Self.turn.messages[0]], device: Self.device, format: .abovePrompt
+          )
+        },
+        expected: ["phase": "send", "format": "above_prompt", "displayNow": true], absent: ["phoneId", "stopped"]
       ),
       Case(
         name: "sign-in: a code for the launch's computer and job, refused",
@@ -101,11 +127,23 @@ final class CloudAccountRequestTests: XCTestCase {
         absent: []
       ),
       Case(
+        name: "sign-in: the selected Cloud key travels with its exact revision",
+        path: "/cloud/launches/launch-3/model",
+        answer: #"{"launchId":"launch-3","state":"waiting_for_sign_in"}"#,
+        call: {
+          _ = try await $0.switchLaunchModel("launch-3", provider: "codex", modelId: "openai/gpt-6-luna",
+            expectedCloudKeyVersion: CloudKeyVersion("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+        },
+        expected: ["provider": "codex", "modelId": "openai/gpt-6-luna", "credentialId": "default",
+                   "expectedCloudKeyVersion": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+        absent: ["apiKey", "token"]
+      ),
+      Case(
         name: "sign-in: start with the free model instead",
         path: "/cloud/launches/launch-3/free-model",
         answer: #"{"launchId":"launch-3","state":"waiting_for_sign_in"}"#,
-        call: { _ = try await $0.startLaunchOnFreeModel("launch-3") },
-        expected: [:],
+        call: { _ = try await $0.startLaunchOnFreeModel("launch-3", modelId: "opencode/ade-free/deepseek-v4.1-flash") },
+        expected: ["modelId": "opencode/ade-free/deepseek-v4.1-flash"],
         absent: ["pin", "machineKey"]
       ),
       Case(
@@ -233,7 +271,7 @@ extension CloudAccountRequestTests {
   /// The launch gate: "ready" only with a saved pairing, a pin, a live link
   /// that reaches the launch's own computer and the chat listed in the tabs'
   /// project; each other end is a named outcome. A computer the person
-  /// focused rides its own link: no pairing or pin, the same outcomes.
+  /// workspace rides its own link: no pairing or pin, the same outcomes.
   func testTheLaunchGateOpensOnlyAListedChatOnItsOwnComputer() {
     let project = CloudLaunchProjectRef(accountProjectId: "proj-1", name: "web")
     func look(_ change: (inout CloudLaunchGateLook) -> Void) -> CloudLaunchGateLook {
@@ -262,15 +300,15 @@ extension CloudAccountRequestTests {
        .done(.otherProject(project))),
       ("the chat's project is unknown: wait", look { $0.chatListed = false; $0.tabsShowLaunchProject = nil }, false, false, .waitForList),
       ("focused: no pairing or pin, wait for its own link",
-       look { $0.focused = true; $0.paired = false; $0.pinned = false; $0.live = false; $0.reachesAccountKey = false }, false, false, .waitForLink),
+       look { $0.projectLink = true; $0.paired = false; $0.pinned = false; $0.live = false; $0.reachesAccountKey = false }, false, false, .waitForLink),
       ("focused: its own link not live in time",
-       look { $0.focused = true; $0.paired = false; $0.pinned = false; $0.live = false; $0.reachesAccountKey = false }, true, false,
+       look { $0.projectLink = true; $0.paired = false; $0.pinned = false; $0.live = false; $0.reachesAccountKey = false }, true, false,
        .done(.notAnswering)),
-      ("focused: listed in its open project", look { $0.focused = true; $0.paired = false; $0.pinned = false }, false, false, .done(.ready)),
-      ("focused: its link reached another computer", look { $0.focused = true; $0.reachesAccountKey = false }, false, false,
+      ("focused: listed in its open project", look { $0.projectLink = true; $0.paired = false; $0.pinned = false }, false, false, .done(.ready)),
+      ("focused: its link reached another computer", look { $0.projectLink = true; $0.reachesAccountKey = false }, false, false,
        .done(.answersAsAnother)),
       ("focused: its open project is another one, never a silent switch",
-       look { $0.focused = true; $0.chatListed = false; $0.tabsShowLaunchProject = false }, false, false, .done(.otherProject(project))),
+       look { $0.projectLink = true; $0.chatListed = false; $0.tabsShowLaunchProject = false }, false, false, .done(.otherProject(project))),
     ]
     for c in cases {
       XCTAssertEqual(CloudLaunchGate.next(c.look, connectTimedOut: c.connectTimedOut, listTimedOut: c.listTimedOut), c.expected, c.name)
@@ -421,73 +459,10 @@ extension CloudAccountRequestTests {
   }
 }
 
-/// Records the one request and answers 200 with the case's body.
-private final class CloudAccountStubProtocol: URLProtocol {
-  nonisolated(unsafe) static var request: URLRequest?
-  nonisolated(unsafe) static var body: Data?
-  nonisolated(unsafe) static var answer = Data("{}".utf8)
-  /// A GET answers 404 (a deleted computer); the DELETE before it is kept apart.
-  nonisolated(unsafe) static var goneOnRead = false
-  nonisolated(unsafe) static var deleteRequest: URLRequest?
-  nonisolated(unsafe) static var deleteBody: Data?
-  /// A request with this bearer answers 401 (an expired sign-in token).
-  nonisolated(unsafe) static var expiredBearer: String?
-  /// Every request's Authorization header, in order.
-  nonisolated(unsafe) static var bearers: [String] = []
-
-  static func reset() {
-    expiredBearer = nil
-    bearers = []
-    request = nil
-    body = nil
-    answer = Data("{}".utf8)
-    goneOnRead = false
-    deleteRequest = nil
-    deleteBody = nil
-  }
-
-  override class func canInit(with request: URLRequest) -> Bool { true }
-  override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
-
-  override func startLoading() {
-    let body = request.httpBody ?? request.httpBodyStream.map(Self.read)
-    if request.httpMethod == "DELETE" {
-      Self.deleteRequest = request
-      Self.deleteBody = body
-    } else {
-      Self.request = request
-      Self.body = body
-    }
-    let bearer = request.value(forHTTPHeaderField: "Authorization") ?? ""
-    Self.bearers.append(bearer)
-    let expired = Self.expiredBearer.map { bearer == "Bearer \($0)" } ?? false
-    let status = expired ? 401 : Self.goneOnRead && request.httpMethod == "GET" ? 404 : 200
-    let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
-    client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-    client?.urlProtocol(self, didLoad: Self.answer)
-    client?.urlProtocolDidFinishLoading(self)
-  }
-
-  override func stopLoading() {}
-
-  private static func read(_ stream: InputStream) -> Data {
-    stream.open()
-    defer { stream.close() }
-    var data = Data()
-    var buffer = [UInt8](repeating: 0, count: 4096)
-    while stream.hasBytesAvailable {
-      let count = stream.read(&buffer, maxLength: buffer.count)
-      guard count > 0 else { break }
-      data.append(buffer, count: count)
-    }
-    return data
-  }
-}
-
 extension CloudAccountRequestTests {
   /// The lane list after a lane's computer changes: a lane a new computer
   /// took is not "Computer deleted", and the DAEX Cloud picker keeps the
-  /// focused cloud computer's lanes when it sleeps.
+  /// workspace cloud computer's lanes when it sleeps.
   func testTheLaneListFollowsTheComputerThatHoldsTheLane() throws {
     let saved = ADECloudMachine.savedFleetKeyPrefix + "old-key"
     func box(laneId: String) -> CloudServerInstance {
@@ -564,18 +539,18 @@ extension CloudAccountRequestTests {
       RemoteRosterLane(id: id, name: id, color: nil, icon: nil, laneType: type, branchRef: "ade/\(id)").asLaneSummary()
     }
     let listed = [lane(workRemoteLaneId(machineKey: "machine:other", laneId: "a"))]
-    let focusedLanes = [lane("main", "primary"), lane("say-one-word"), lane("a")]
-    let pickerCases: [(name: String, focusedCloudKey: String?, expected: [String])] = [
-      ("focused machine is not a cloud computer: the fleet's lanes only", nil, listed.map(\.id)),
+    let workspaceLanes = [lane("main", "primary"), lane("say-one-word"), lane("a")]
+    let pickerCases: [(name: String, workspaceCloudKey: String?, expected: [String])] = [
+      ("workspace on a personal computer: the fleet's lanes only", nil, listed.map(\.id)),
       (
         "focused cloud computer: its lanes join, no main checkout, no lane twice",
-        "machine:focused",
-        listed.map(\.id) + [workRemoteLaneId(machineKey: "machine:focused", laneId: "say-one-word")]
+        "machine:projectLink",
+        listed.map(\.id) + [workRemoteLaneId(machineKey: "machine:projectLink", laneId: "say-one-word")]
       ),
     ]
     for c in pickerCases {
       XCTAssertEqual(
-        workNewChatCloudLanes(listed: listed, focusedCloudKey: c.focusedCloudKey, focusedLanes: focusedLanes).map(\.id),
+        workNewChatCloudLanes(listed: listed, workspaceCloudKey: c.workspaceCloudKey, workspaceLanes: workspaceLanes).map(\.id),
         c.expected,
         c.name
       )
@@ -608,8 +583,20 @@ extension CloudAccountRequestTests {
       // The confirm is the request's `deleteComputer`: there only with the person's yes (other items may ride along).
       let items = URLComponents(url: try XCTUnwrap(request.url), resolvingAgainstBaseURL: false)?.queryItems ?? []
       XCTAssertEqual(items.filter { $0.name == "deleteComputer" }.map(\.value), c.confirm ? ["1"] : [], c.name)
+      // Without these two the server sends a Codex or Antigravity sign-in step as one for the desktop.
+      XCTAssertTrue(items.contains(URLQueryItem(name: "codexTerminal", value: "1")), c.name)
+      XCTAssertTrue(items.contains(URLQueryItem(name: "antigravityRemote", value: "1")), c.name)
       XCTAssertEqual(record.keptComputerId, c.keptId, c.name)
     }
+
+    // A held message's step comes from the chat calls.
+    CloudAccountStubProtocol.reset()
+    CloudAccountStubProtocol.answer = Data(#"{"messages":[]}"#.utf8)
+    _ = try await client.queuedMessages(machineKey: "m-1", chatId: "c-1")
+    let held = try XCTUnwrap(CloudAccountStubProtocol.request?.url)
+    XCTAssertEqual(URLComponents(url: held, resolvingAgainstBaseURL: false)?.queryItems, [
+      URLQueryItem(name: "codexTerminal", value: "1"), URLQueryItem(name: "antigravityRemote", value: "1"),
+    ])
   }
 }
 
@@ -976,6 +963,11 @@ extension CloudAccountRequestTests {
       XCTAssertNil(row.lead)
       XCTAssertEqual(row.saysLead, says, field)
     }
+    // An older server sends none of the crew's facts; a newer one sends them all.
+    XCTAssertTrue(saved.reportingTakenOver == nil && saved.restLine == nil)
+    let crew = try JSONDecoder().decode(CloudSavedChatRow.self, from: Data(#"{"machineKey":"mk","chatId":"c","updatedAt":1,"startedAt":"2026-12-25T09:00:00.000Z","statusNote":"Fixes the login","restLine":"Waiting for PR #7","spawnKind":"peer","parentChatId":"chat-1","reportingTakenOver":false}"#.utf8))
+    XCTAssertEqual([crew.startedAt, crew.statusNote, crew.restLine], ["2026-12-25T09:00:00.000Z", "Fixes the login", "Waiting for PR #7"])
+    XCTAssertEqual(crew.reportingTakenOver, false)
     let lookup = CloudSavedChatLookup(copy: saved, computerDeleted: false, failed: false)
     XCTAssertEqual(
       ownedLinkSavedChatAnswer(lookup, copyLaneId: "lane-1", stage: .notConnected, computerResting: true),
@@ -1176,11 +1168,13 @@ extension CloudAccountRequestTests {
     XCTAssertEqual(compact.savedAt, Self.modelsSavedAt)
     XCTAssertEqual(compact.asked, ["claude", "cursor", "opencode"])
     XCTAssertEqual(compact.models, [
+      .init(id: Self.ownClaudeKey, provider: "claude", source: nil, displayName: "Work key Opus", reasoningTiers: ["low"], credentialId: "cred-2"),
       .init(id: Self.opus, provider: "claude", source: nil, displayName: nil, reasoningTiers: nil),
       .init(id: "cursor/auto", provider: "cursor", source: nil, displayName: "Auto", reasoningTiers: []),
+      .init(id: Self.ownKey, provider: "opencode", source: nil, displayName: "my-gpt", reasoningTiers: [], credentialId: "cred-1"),
       .init(id: Self.goGlm, provider: "opencode", source: "opencode-go", displayName: "GLM-5.4", reasoningTiers: ["low", "max"]),
       .init(id: Self.router, provider: "opencode", source: "openrouter", displayName: "Qwen4 Max", reasoningTiers: []),
-    ], "only the rows of a saved key are left out, not their list")
+    ])
 
     func row(_ id: String, _ name: String, _ extra: String = "") -> String {
       #"{"id":"\#(id)","displayName":"\#(name)","runtimeModelId":"r","provider":"p","providerKey":"p","groupKey":"p","isDefault":false,"isAvailable":true\#(extra)}"#
@@ -1189,7 +1183,7 @@ extension CloudAccountRequestTests {
       #"{"key":"\#(key)","displayName":"","providers":[{"key":"p","displayName":"","badgeColor":"","modelCount":1,"subsections":[{"key":"all","label":"","models":[\#(rows.joined(separator: ","))]}]}]}"#
     }
     let groups = [
-      group("claude", row(Self.opus, "Claude Opus 5.6")),
+      group("claude", row(Self.ownClaudeKey, "Work key Opus", #","credentialId":"cred-2""#), row(Self.opus, "Claude Opus 5.6")),
       group("cursor", row("cursor/auto", "Auto"), row("cursor/cli-only", "CLI only", #","cursorAvailability":{"cli":true,"sdk":false}"#)),
       group("opencode", row(Self.goGlm, "GLM-5.4", #","reasoningEfforts":[{"effort":"low","description":""},{"effort":"max","description":""}]"#), row(Self.router, "Qwen4 Max"), row(Self.ownKey, "my-gpt", #","credentialId":"cred-1""#)),
     ].joined(separator: ",")
@@ -1199,7 +1193,7 @@ extension CloudAccountRequestTests {
     let whole = try XCTUnwrap(wholeAnswer.models, "a server from before part=models")
     XCTAssertEqual(whole.savedAt, compact.savedAt)
     XCTAssertEqual(whole.asked, compact.asked)
-    XCTAssertEqual(whole.models.map(\.id), compact.models.map(\.id), "a model that only Cursor's CLI has is left out, and one of a saved key")
+    XCTAssertEqual(whole.models.map(\.id), compact.models.map(\.id), "a model that only Cursor's CLI has is left out")
     XCTAssertEqual(whole.models.filter { $0.provider == "opencode" }, compact.models.filter { $0.provider == "opencode" })
 
     let unchanged = try await read(#"{"unchanged":true,"savedAt":\#(Int(Self.modelsSavedAt))}"#, since: Self.modelsSavedAt)
@@ -1248,7 +1242,8 @@ extension CloudAccountRequestTests {
       XCTAssertEqual(picker.sorted(), c.expected.sorted(), "\(c.name): the picker lists each one")
     }
 
-    let models = workRestingCloudCatalog(saved: try saved(), cloud: cloud, signIns: [], currentModelId: "", currentProvider: "").providers.flatMap(\.models)
+    let models = workRestingCloudCatalog(saved: try saved(), cloud: cloud, signIns: [], currentModelId: Self.ownClaudeKey, currentProvider: "claude").providers.flatMap(\.models)
+    XCTAssertEqual(models.first { $0.id == Self.ownClaudeKey }?.credentialId, "cred-2")
     let opus = try XCTUnwrap(models.first { $0.id == Self.opus })
     XCTAssertEqual(opus.displayName, "cloud \(Self.opus)", "only an id on the wire: DAEX Cloud's own row describes it")
     XCTAssertEqual(opus.reasoningTiers, ["low", "high"])

@@ -20,6 +20,8 @@ import { runGit } from "../git/git";
 import { createAccountSettingsStore } from "../../../../../ade-cli/src/services/account/accountSettingsStore";
 import { createAccountVaultStore } from "../../../../../ade-cli/src/services/account/accountVaultStore";
 import { symlinksSupported } from "../../../test/symlinks";
+import { openFreshKvDb } from "../../../test/freshKvDb";
+import { projectAttachmentsDir } from "../../../shared/chatAttachmentStagingFs";
 
 describe("work_tools runtime action domain", () => {
 
@@ -113,7 +115,7 @@ describe("runtime domain services behind the allowlist", () => {
     }
   });
 
-  it("reads and writes scout groups as account data, and keeps deleting a scout off registryWrite", () => {
+  it("reads and writes scout groups as account data, and keeps deleting a scout off registryWrite", async () => {
     const adeDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-bots-groups-"));
     try {
       const account = { adeDir, relay: null, getAccountUserId: () => "user_owner", getDeviceId: () => "this-machine" };
@@ -122,14 +124,14 @@ describe("runtime domain services behind the allowlist", () => {
       const bots = services.bots as Record<string, (...args: unknown[]) => unknown>;
       const botId = "bot_aaaaaaaaaaaaaaaaaaaaaaaaaa";
       const createdAt = "2026-12-15T00:00:00.000Z";
-      expect(bots.registryWrite!({ write: {
+      expect(await bots.registryWrite!({ write: {
         part: "bot",
         botId,
         value: { v: 1, id: botId, kind: "bot", name: "Release", look: { animal: "fox", color: "orange" }, createdAt, createdBy: { kind: "person" } },
       } })).toEqual({ saved: true });
       const groups = { v: 1, groups: [{ id: "grp_release01", name: "Release", members: [botId] }] };
 
-      expect(bots.registryWrite!({ write: { part: "groups", value: groups } })).toEqual({ saved: true });
+      expect(await bots.registryWrite!({ write: { part: "groups", value: groups } })).toEqual({ saved: true });
       expect((bots.list!() as { groups: unknown }).groups).toEqual(groups.groups);
       expect(settings.get("all", "bots.groups")).toEqual(groups);
 
@@ -296,6 +298,43 @@ describe("runtime domain services behind the allowlist", () => {
       }
     } finally {
       vi.restoreAllMocks();
+      await fs.promises.rm(base, { recursive: true, force: true });
+    }
+  });
+
+  it("stages CLI draft image bytes in the target project and cleans up a rejected draft", async () => {
+    const scratch = path.join(process.cwd(), ".cache");
+    await fs.promises.mkdir(scratch, { recursive: true });
+    const base = await fs.promises.mkdtemp(path.join(scratch, "ade-cli-draft-image-"));
+    const projectRoot = path.join(base, "project", "subfolder");
+    const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=", "base64");
+    const outside = path.join(base, "outside.png");
+    await fs.promises.mkdir(projectRoot, { recursive: true });
+    await fs.promises.writeFile(outside, png);
+    const db = await openFreshKvDb(path.join(base, "drafts.db"), {
+      debug() {}, info() {}, warn() {}, error() {},
+    } as never);
+    try {
+      const chat = getAdeActionDomainServices({ projectRoot, db, agentChatService: {} } as never).chat as {
+        createDraftWithImages: (args: { text: string; images: Array<{ data: string; filename: string }> }) => Promise<{ attachments?: Array<{ path: string }> }>;
+        getImageDataUrl: (args: { path: string }) => Promise<{ dataUrl: string }>;
+      };
+      const images = [{ data: png.toString("base64"), filename: "outside.png" }];
+      const created = await chat.createDraftWithImages({ text: "look", images });
+      const saved = created.attachments?.[0]?.path ?? "";
+      expect(saved.startsWith(projectAttachmentsDir(projectRoot) + path.sep)).toBe(true);
+      await expect(chat.getImageDataUrl({ path: saved })).resolves.toMatchObject({
+        dataUrl: expect.stringMatching(/^data:image\/png;base64,/),
+      });
+      const before = await fs.promises.readdir(projectAttachmentsDir(projectRoot));
+      await expect(chat.createDraftWithImages({ text: "too many", images: Array(11).fill(images[0]) }))
+        .rejects.toThrow(/1 to 10 images/);
+      expect(await fs.promises.readdir(projectAttachmentsDir(projectRoot))).toEqual(before);
+      await expect(chat.createDraftWithImages({ text: "x".repeat(200_001), images })).rejects.toThrow(/too large/i);
+      expect(await fs.promises.readdir(projectAttachmentsDir(projectRoot))).toEqual(before);
+      expect(await fs.promises.readFile(outside)).toEqual(png);
+    } finally {
+      db.close();
       await fs.promises.rm(base, { recursive: true, force: true });
     }
   });

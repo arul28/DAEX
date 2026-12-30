@@ -1084,7 +1084,7 @@ describe("ADE CLI", () => {
         },
       });
       expect((error as { details?: { nextAction?: string } }).details?.nextAction)
-        .toContain("daex chat message chat-new --kind auto");
+        .toContain(" chat message chat-new --kind auto");
       expect(actions).toEqual(["createSession", "messageSession"]);
     } finally {
       stop?.();

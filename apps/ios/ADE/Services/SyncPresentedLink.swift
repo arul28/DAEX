@@ -77,7 +77,7 @@ final class SyncResumingWaiters {
 }
 
 extension SyncService {
-  /// Whether something tapped may be sent to the focused computer: its link is
+  /// Whether something tapped may be sent to the workspace owner: its link is
   /// up, or is being dialed again after a return to the app, and then the
   /// request waits for that dial (`waitForResumingLink`). A gate in front of a
   /// tap asks this. `canSendLiveRequests()` is the socket this instant, false
@@ -108,10 +108,12 @@ extension SyncService {
     fileprivate let id: String?
     fileprivate let rootPath: String?
     fileprivate let computer: String?
+    fileprivate let origin: String?
   }
 
   var openProject: OpenProject {
-    OpenProject(scope: screenScope, id: activeProjectId, rootPath: activeProjectRootPath, computer: openProjectComputer)
+    OpenProject(scope: screenScope, id: activeProjectId, rootPath: activeProjectRootPath, computer: openProjectComputer,
+      origin: cloudProjectOrigin)
   }
 
   /// Also when it only got its computer's own id since.
@@ -124,5 +126,13 @@ extension SyncService {
       previousHost: project.computer,
       nextHost: openProjectComputer
     )
+  }
+
+  /// `isStillOpen`, or the same project of the account while another computer
+  /// answers for it, or none. A Linear or Jira connection is the same there
+  /// only when the account keeps it (`shared`, `connectionIsShared`): one that
+  /// a computer keeps for itself is another one on the next computer.
+  func isSameProject(_ project: OpenProject, shared: Bool) -> Bool {
+    isStillOpen(project) || (shared && project.origin != nil && project.origin == cloudProjectOrigin)
   }
 }

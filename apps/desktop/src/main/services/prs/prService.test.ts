@@ -5,6 +5,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createPrChatWatchStore } from "./prChatWatchStore";
 import { createPrWatchService } from "./prWatchService";
+import { buildPrWatchWakeText, evaluatePrWatch, initialPrWatchState, isReviewQuotaOrSkippedNotice, type PrWatchRemark } from "../../../shared/prWatch";
 import { openFreshKvDb } from "../../../test/freshKvDb";
 
 // ---------------------------------------------------------------------------
@@ -5782,34 +5783,17 @@ describe("reconcile sweep delta pagination", () => {
 
 });
 
-/**
- * The destructive paths a PR with no local row can now reach.
- *
- * Removing the lane-mapping gate meant `land` and `cleanupBranch` started
- * accepting a synthetic `gh:owner/repo#n` id. That id can name ANY repository
- * and any head, while the local half of a cleanup still runs `git` inside this
- * project and against its `origin` — keyed only on a branch NAME. These pin the
- * two guards that stand between that and deleting the wrong branch, plus the
- * opt-in that was silently dropped for exactly these PRs.
- */
+// A synthetic gh:owner/repo#n id can name any repo. Keep the watch on this
+// project's repo and preserve its state when the PR gets a local lane.
 describe("prService.setChatWatch on a PR whose lane is on another machine", () => {
   it("watches it by its gh: id, refuses another repository, and hands the watch to the row once the PR gets a lane here", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-pr-gh-watch-"));
     const db = await openFreshKvDb(path.join(tmpDir, "ade.db"), makeLogger() as never);
     try {
       const now = "2026-12-06T00:00:00Z";
-      db.run(
-        "insert into projects(id, root_path, display_name, default_base_ref, created_at, last_opened_at) values (?, ?, ?, 'main', ?, ?)",
-        ["proj-1", tmpDir, "widgets", now, now],
-      );
-      db.run(
-        "insert into lanes(id, project_id, name, base_ref, branch_ref, worktree_path, status, created_at) values ('lane-1', 'proj-1', 'lane-1', 'main', 'feat/77', ?, 'active', ?)",
-        [path.join(tmpDir, "lane-1"), now],
-      );
-      db.run(
-        "insert into terminal_sessions(id, lane_id, title, started_at, transcript_path, status, tool_type) values ('chat-1', 'lane-1', 'watcher', ?, '', 'running', 'claude-chat')",
-        [now],
-      );
+      db.run("insert into projects(id, root_path, display_name, default_base_ref, created_at, last_opened_at) values (?, ?, ?, 'main', ?, ?)", ["proj-1", tmpDir, "widgets", now, now]);
+      db.run("insert into lanes(id, project_id, name, base_ref, branch_ref, worktree_path, status, created_at) values ('lane-1', 'proj-1', 'lane-1', 'main', 'feat/77', ?, 'active', ?)", [path.join(tmpDir, "lane-1"), now]);
+      db.run("insert into terminal_sessions(id, lane_id, title, started_at, transcript_path, status, tool_type) values ('chat-1', 'lane-1', 'watcher', ?, '', 'running', 'claude-chat')", [now]);
       const githubService = makeGithubService({
         apiRequest: vi.fn(async (args: { method: string; path: string }) => {
           if (args.method === "GET" && args.path === `/repos/${REPO.owner}/${REPO.name}/pulls/77`) {
@@ -5834,42 +5818,25 @@ describe("prService.setChatWatch on a PR whose lane is on another machine", () =
 
       // What the gh: watch already told the chat.
       const told = service.chatWatchStore.getForPair(ghId, "chat-1")!;
-      db.run(
-        "update pull_request_chat_watches set state_json = ?, started_at = ?, last_told_at = ?, last_told_summary = ? where id = ?",
-        [JSON.stringify({ ...told.state, remarksThrough: "2026-12-06T00:02:00Z", passed: true, failedChecks: ["lint"] }), "2026-12-06T00:00:30.000Z", "2026-12-06T00:02:00.000Z", "checks passed", told.id],
-      );
+      db.run("update pull_request_chat_watches set state_json = ?, started_at = ?, last_told_at = ?, last_told_summary = ? where id = ?", [JSON.stringify({ ...told.state, remarksThrough: "2026-12-06T00:02:00Z", passed: true, failedChecks: ["lint"] }), "2026-12-06T00:00:30.000Z", "2026-12-06T00:02:00.000Z", "checks passed", told.id]);
 
       // The PR gets a lane here: re-arming by number moves the watch to the row, never a second one.
-      db.run(
-        "insert into pull_requests(id, project_id, lane_id, repo_owner, repo_name, github_pr_number, github_url, state, base_branch, head_branch, created_at, updated_at) values ('pr-77', 'proj-1', 'lane-1', ?, ?, 77, ?, 'open', 'main', 'feat/77', ?, ?)",
-        [REPO.owner, REPO.name, `https://github.com/${REPO.owner}/${REPO.name}/pull/77`, now, now],
-      );
+      db.run("insert into pull_requests(id, project_id, lane_id, repo_owner, repo_name, github_pr_number, github_url, state, base_branch, head_branch, created_at, updated_at) values ('pr-77', 'proj-1', 'lane-1', ?, ?, 77, ?, 'open', 'main', 'feat/77', ?, ?)", [REPO.owner, REPO.name, `https://github.com/${REPO.owner}/${REPO.name}/pull/77`, now, now]);
       const moved = await service.setChatWatch({ prId: "77", sessionId: "chat-1", mode: "watch" });
       expect(moved).toMatchObject({ prId: "pr-77", status: "active" });
       expect((await service.getChatWatches({ sessionId: "chat-1" })).map((watch) => watch.prId)).toEqual(["pr-77"]);
       // DAEX's comment from before the move is still its own under the row.
       expect(service.chatWatchStore.adeCommentIds("pr-77").has("5501")).toBe(true);
       // ...and the row watch starts from what the gh: watch had told, so nothing is news twice.
-      expect(service.chatWatchStore.getForPair("pr-77", "chat-1")).toMatchObject({
-        startedAt: "2026-12-06T00:00:30.000Z",
-        lastToldAt: "2026-12-06T00:02:00.000Z",
-        lastToldSummary: "checks passed",
-        state: { passed: true, failedChecks: ["lint"] },
-      });
+      expect(service.chatWatchStore.getForPair("pr-77", "chat-1")).toMatchObject({ startedAt: "2026-12-06T00:00:30.000Z", lastToldAt: "2026-12-06T00:02:00.000Z", lastToldSummary: "checks passed", state: { passed: true, failedChecks: ["lint"] } });
 
-      // Repeated ticks after the move must not spend a turn on an empty
-      // review from our reply or a timestamp-only edit to a bot summary.
+      // Our empty reply and timestamp-only edits must not wake the chat after the move.
       const pr = { ...service.listAll().find(row => row.id === "pr-77")!, headSha: "head-77", checksStatus: "pending" as const };
       const posted = "2026-12-06T00:03:00Z";
-      const comment = {
-        id: "issue:bot", author: "coderabbitai", authorIsBot: true, authorAvatarUrl: null,
-        source: "issue" as const, body: "Review in progress", createdAt: posted, updatedAt: posted,
-        path: null, line: null, url: null,
-      };
+      const comment = { id: "issue:bot", author: "coderabbitai", authorIsBot: true, authorAvatarUrl: null, source: "issue" as const, body: "Review in progress", createdAt: posted, updatedAt: posted, path: null, line: null, url: null };
       const inline = { ...comment, id: "review:bot", source: "review" as const, body: "Inline finding" };
       const delayed = Promise.withResolvers<typeof pr[]>();
       const refreshing = Promise.withResolvers<void>();
-      let first = true;
       service.chatWatchStore.recordAdeComment("pr-77", `reply-review:${posted}:daex`);
       const messageSession = vi.fn(async () => {});
       const watchLogger = makeLogger();
@@ -5880,12 +5847,7 @@ describe("prService.setChatWatch on a PR whose lane is on another machine", () =
         sessionService: { get: () => ({ toolType: "claude-chat" }) },
         prService: {
           chatWatchStore: service.chatWatchStore, listAll: () => [pr],
-          refresh: async () => {
-            if (!first) return [pr];
-            first = false;
-            refreshing.resolve();
-            return delayed.promise;
-          },
+          refresh: vi.fn(async () => [pr]).mockImplementationOnce(() => { refreshing.resolve(); return delayed.promise; }),
           getHeadChecks: async () => ({ headSha: null, checks: [], complete: true, source: "rest", mergeConflicts: null }), readComments: async () => ({ comments: [comment, inline], complete: true }),
           getReviewThreadStates: async () => [],
           getReviews: async () => [{ reviewer: "daex", reviewerAvatarUrl: null, state: "commented", body: null, submittedAt: posted }],
@@ -5893,8 +5855,7 @@ describe("prService.setChatWatch on a PR whose lane is on another machine", () =
         messageSession, emitPrEvent: () => {},
       });
       try {
-        // Both batches captured the upgraded watch. The slower refresh must
-        // see the faster batch's committed cursor when it enters the worker.
+        // The slower refresh must see the faster batch's committed cursor.
         const stale = service.chatWatchStore.getForPair("pr-77", "chat-1")!;
         const slow = watcher.evaluate();
         await refreshing.promise;
@@ -5907,24 +5868,28 @@ describe("prService.setChatWatch on a PR whose lane is on another machine", () =
         })).toBe(false);
         expect(watchLogger.warn).not.toHaveBeenCalled();
         expect(service.chatWatchStore.getForPair("pr-77", "chat-1")).toMatchObject({
-          stoppedAt: null, state: { headSha: "head-77", remarkIds: ["issue:bot", "review:bot"] },
+          stoppedAt: null, state: { headSha: "head-77", remarkIds: ["review:bot"] },
         });
         expect(messageSession).toHaveBeenCalledTimes(1);
-        comment.updatedAt = new Date(Date.parse(posted) + 1000).toISOString();
-        await watcher.evaluate({ force: true });
-        expect(messageSession).toHaveBeenCalledTimes(1);
-        comment.body = "New issue with the cache";
-        comment.updatedAt = new Date(Date.parse(posted) + 2000).toISOString();
-        await watcher.evaluate({ force: true });
-        expect(messageSession).toHaveBeenCalledTimes(2);
+        const limit = "<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->\n> ## Review limit reached\n<!-- end of auto-generated comment: rate limited by coderabbit.ai -->";
+        let edited = Date.parse(posted);
+        async function edit(item: typeof comment | typeof inline, body: string, expected: number, advance = 1000) {
+          item.body = body;
+          item.updatedAt = new Date(edited += advance).toISOString();
+          await watcher.evaluate({ force: true });
+          expect(messageSession).toHaveBeenCalledTimes(expected);
+        }
+        await edit(comment, "CodeRabbit is reviewing your changes", 1);
+        await edit(comment, limit, 1, 0);
+        await edit(comment, limit + "\nNew issue with the cache", 2, 0);
+        await edit(comment, comment.body, 2);
         pr.headSha = "next-head";
-        inline.updatedAt = new Date(Date.parse(posted) + 3000).toISOString();
-        await watcher.evaluate({ force: true });
-        expect(messageSession).toHaveBeenCalledTimes(2);
-        inline.body = "Updated finding";
-        inline.updatedAt = new Date(Date.parse(posted) + 4000).toISOString();
-        await watcher.evaluate({ force: true });
-        expect(messageSession).toHaveBeenCalledTimes(3);
+        await edit(inline, inline.body, 2);
+        await edit(inline, "Updated finding", 3);
+        // A fresh edit first seen on another commit can repeat the same verdict.
+        pr.headSha = "third-head";
+        await edit(comment, comment.body, 4);
+        await edit(comment, comment.body, 4);
       } finally {
         watcher.dispose();
         expect(onPresence).toHaveBeenLastCalledWith(false);
@@ -5946,34 +5911,29 @@ describe("PR Watch news that waited for a busy chat", () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-pr-held-news-"));
     const db = await openFreshKvDb(path.join(tmpDir, "ade.db"), makeLogger() as never);
     try {
-      db.run(
-        "insert into projects(id, root_path, display_name, default_base_ref, created_at, last_opened_at) values ('proj-1', ?, 'widgets', 'main', '2026-12-20T00:00:00Z', '2026-12-20T00:00:00Z')",
-        [tmpDir],
-      );
+      db.run("insert into projects(id, root_path, display_name, default_base_ref, created_at, last_opened_at) values ('proj-1', ?, 'widgets', 'main', '2026-12-20T00:00:00Z', '2026-12-20T00:00:00Z')", [tmpDir]);
       const store = createPrChatWatchStore({ db, projectId: "proj-1", logger: makeLogger() as never });
-      let now = Date.parse(store.arm({ prId: "pr-9", sessionId: "chat-1", mode, armedBy: "agent", headSha: "head-1" }).startedAt);
+      // Switching orders must preserve a quiet report armed against the same watch.
+      const watch = { prId: "pr-9", sessionId: "chat-1", armedBy: "agent", headSha: "head-1" } as const;
+      store.arm({ ...watch, mode: mode === "ship" ? "watch" : "ship" });
+      const before = store.activeBySession().get(watch.sessionId)!;
+      let now = Date.parse(store.arm({ ...watch, mode }).startedAt);
+      expect(store.activeBySession().get(watch.sessionId)).toMatchObject({
+        count: 1, shipCount: mode === "ship" ? 1 : 0, fingerprint: before.fingerprint, watches: before.watches,
+      });
 
-      const pr: Record<string, unknown> = {
-        id: "pr-9", githubPrNumber: 9, githubUrl: "https://github.com/acme/widgets/pull/9", title: "Widgets", laneId: "lane-1",
-        repoOwner: "acme", repoName: "widgets", state: "open", baseBranch: "main", headBranch: "feat", headSha: "head-1", checksStatus: "failing", mergeConflicts: true,
-      };
+      const pr: Record<string, unknown> = { id: "pr-9", githubPrNumber: 9, githubUrl: "https://github.com/acme/widgets/pull/9", title: "Widgets", laneId: "lane-1", repoOwner: "acme", repoName: "widgets", state: "open", baseBranch: "main", headBranch: "feat", headSha: "head-1", checksStatus: "failing", mergeConflicts: true };
       const check = (name: string, conclusion: string) => ({ name, status: "completed", conclusion, detailsUrl: null, startedAt: null, completedAt: null, appSlug: "github-actions" });
       let checks = [check("unit", "failure"), check("lint", "failure")];
-      const inline = (id: string, author: string, authorIsBot: boolean) => ({
-        id: `review:${id}`, author, authorIsBot, authorAvatarUrl: null, source: "review", body: `Finding ${id}`,
-        createdAt: new Date(now + 1000).toISOString(), updatedAt: new Date(now + 1000).toISOString(), path: "a.ts", line: 1, url: null,
-      });
-      let comments = [
-        inline("open", "coderabbitai", true), inline("resolved", "coderabbitai", true), inline("moved", "coderabbitai", true),
-        inline("handled", "coderabbitai", true), inline("deleted", "coderabbitai", true), inline("person-moved", "teammate", false),
-      ];
+      const inline = (id: string, author: string, authorIsBot: boolean) => ({ id: `review:${id}`, author, authorIsBot, authorAvatarUrl: null, source: "review", body: `Finding ${id}`, createdAt: new Date(now + 1000).toISOString(), updatedAt: new Date(now + 1000).toISOString(), path: "a.ts", line: 1, url: null });
+      let comments = [inline("open", "coderabbitai", true), inline("resolved", "coderabbitai", true), inline("moved", "coderabbitai", true), inline("handled", "coderabbitai", true), inline("deleted", "coderabbitai", true), inline("person-moved", "teammate", false)];
       let threads: Array<{ isResolved: boolean; isOutdated: boolean; commentNodeIds: string[] }> = [];
       let checksHead = "head-1";
       let githubDown = false;
       let commentsDown = false;
       let busy = true;
       // Each wake's rows, as the chat's card shows them.
-      const told: string[][] = [];
+      const told: string[][] = [], toldMeta: Array<{ checksPassed?: boolean; changeKinds?: string[]; repoOwner?: string; repoName?: string; stopReason?: string }> = [];
       const watcher = createPrWatchService({
         logger: makeLogger() as never,
         sessionService: { get: () => ({ toolType: "claude-chat" }) },
@@ -5982,24 +5942,15 @@ describe("PR Watch news that waited for a busy chat", () => {
           chatWatchStore: store,
           listAll: () => [{ ...pr }] as never,
           refresh: async () => [{ ...pr }] as never,
-          getHeadChecks: async () => {
-            if (githubDown) throw new Error("GitHub is down");
-            return { headSha: checksHead, checks: checks as never, complete: true, source: "rest", mergeConflicts: null };
-          },
-          readComments: async () => {
-            if (githubDown || commentsDown) throw new Error("GitHub is down");
-            return { comments: comments as never, complete: true };
-          },
+          getHeadChecks: async () => { if (githubDown) throw new Error("GitHub is down"); return { headSha: checksHead, checks: checks as never, complete: true, source: "rest", mergeConflicts: null }; },
+          readComments: async () => { if (githubDown || commentsDown) throw new Error("GitHub is down"); return { comments: comments as never, complete: true }; },
           getReviews: async () => [],
           getReviewThreadStates: async () => threads,
-          getMergeQueueRemoval: async () => {
-            if (githubDown) throw new Error("GitHub is down");
-            return { id: "q1", createdAt: new Date(now).toISOString(), reason: "manual" };
-          },
+          getMergeQueueRemoval: async () => { if (githubDown) throw new Error("GitHub is down"); return { id: "q1", createdAt: new Date(now).toISOString(), reason: "manual" }; },
         },
         messageSession: async (args) => {
-          const { card } = args.metadata!.prWatchWake as { card: { rows: Array<{ text: string; detail?: string | null }> } };
-          told.push(card.rows.map((row) => row.detail ?? row.text).sort());
+          const wake = args.metadata!.prWatchWake as { checksPassed?: boolean; changeKinds?: string[]; repoOwner?: string; repoName?: string; stopReason?: string; card: { rows: Array<{ text: string; detail?: string | null }> } };
+          told.push(wake.card.rows.map((row) => row.detail ?? row.text).sort()); toldMeta.push({ checksPassed: wake.checksPassed, changeKinds: wake.changeKinds, repoOwner: wake.repoOwner, repoName: wake.repoName, stopReason: wake.stopReason });
         },
         emitPrEvent: () => {},
         now: () => now,
@@ -6015,11 +5966,7 @@ describe("PR Watch news that waited for a busy chat", () => {
         comments = comments.filter((comment) => comment.id !== "review:deleted").map((comment) => comment.id === "review:handled"
           ? { ...comment, body: `${comment.body}\n\n✅ Addressed in commit abc1234`, updatedAt: new Date(now + 1000).toISOString() }
           : comment);
-        threads = [
-          { isResolved: true, isOutdated: false, commentNodeIds: ["resolved"] },
-          { isResolved: false, isOutdated: true, commentNodeIds: ["moved"] },
-          { isResolved: false, isOutdated: true, commentNodeIds: ["person-moved"] },
-        ];
+        threads = [{ isResolved: true, isOutdated: false, commentNodeIds: ["resolved"] }, { isResolved: false, isOutdated: true, commentNodeIds: ["moved"] }, { isResolved: false, isOutdated: true, commentNodeIds: ["person-moved"] }];
         busy = false;
         githubDown = true;
         await pass();
@@ -6062,6 +6009,7 @@ describe("PR Watch news that waited for a busy chat", () => {
         commentsDown = false;
         await pass();
         expect(told.slice(3).flat().sort()).toEqual(["All required checks passed", "Finding late"]);
+        expect(toldMeta.map((m) => m.checksPassed)).toEqual(mode === "watch" ? [undefined, undefined, undefined, true, undefined] : [undefined, undefined, undefined, true]); expect(toldMeta.at(-1)).toMatchObject({ changeKinds: mode === "watch" ? ["remarks"] : ["checks_passed", "remarks"], repoOwner: "acme", repoName: "widgets" });
       } finally {
         watcher.dispose();
       }
@@ -6072,6 +6020,56 @@ describe("PR Watch news that waited for a busy chat", () => {
   });
 });
 
+describe("PR Watch review-bot quota, processing, and skipped notices", () => {
+  const T0 = "2026-12-28T00:00:00.000Z";
+  const BADGE = "<!-- review_stack_entry_start -->\n<a href=\"https://coderabbit.ai\"><img src=\"https://img.shields.io/badge/x\"></a>\n<!-- review_stack_entry_end -->\n";
+  const LIMIT = `${BADGE}<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->\n> [!WARNING]\n> ## Review limit reached\n> You've used all free OSS reviews for now. Next included review available in 33 minutes.`;
+  const PROCESSING = `${BADGE}<!-- This is an auto-generated comment: review in progress by coderabbit.ai -->\n> [!NOTE]\n> ## Currently processing new changes in this PR.`;
+  const skipped = "> [!NOTE]\n> ## Review skipped\n> Draft detected.";
+  const at = (iso: string) => Date.parse(iso);
+  const pr = (headSha: string, checksStatus: "pending" | "passing" = "pending") => ({ githubPrNumber: 1, githubUrl: "https://github.com/acme/widgets/pull/1", baseBranch: "main", state: "open" as const, headSha, checksStatus });
+  const ci = (done: boolean) => ({ name: "ci", status: done ? "completed" as const : "in_progress" as const, conclusion: done ? "success" as const : null, detailsUrl: null, startedAt: null, completedAt: null, appSlug: "github-actions" });
+  const remark = (body: string, createdAt: string): PrWatchRemark => ({ id: "issue:coderabbit", author: "coderabbitai", authorIsBot: true, body, createdAt, editedAt: createdAt, kind: "comment" });
+
+  it("defers processing and suppresses badge-prefixed quota/skipped notices, while stripping HTML in wake previews", () => {
+    const proc = remark(PROCESSING, "2026-12-28T00:00:30.000Z");
+    const procRes = evaluatePrWatch({ mode: "watch", state: initialPrWatchState(T0, "head-1"), pr: pr("head-1"), checks: [ci(false)], remarks: [proc], nowMs: at("2026-12-28T00:00:40.000Z") });
+    expect(procRes.changes).toEqual([]); expect(procRes.next.remarksThrough).toBe(T0);
+    const quota = remark(LIMIT, "2026-12-28T00:01:00.000Z");
+    const result = evaluatePrWatch({ mode: "watch", state: procRes.next, pr: pr("head-1"), checks: [ci(false)], remarks: [quota], nowMs: at("2026-12-28T00:01:30.000Z") });
+    expect(result.changes).toEqual([]); expect(result.next).toMatchObject({ remarksThrough: quota.createdAt, remarkIds: [quota.id], held: [] });
+    expect(isReviewQuotaOrSkippedNotice(remark(skipped, "2026-12-28T00:02:00.000Z"))).toBe(true);
+    const wakeText = buildPrWatchWakeText({ mode: "watch", pr: pr("head-1"), stop: null, changes: [{ kind: "remarks", remarks: [remark(`${BADGE}<p>Merge Risk: <b>Low</b> on Map<string, number> when a < b</p>`, "2026-12-28T00:02:00.000Z")] }] });
+    expect(wakeText).toContain("Merge Risk: Low on Map<string, number> when a < b"); expect(wakeText).not.toContain("<img");
+  });
+
+  it("keeps ship mode waiting during processing/quota notices, then attaches the quota notice when checks_passed releases", () => {
+    const seen = evaluatePrWatch({ mode: "ship", state: initialPrWatchState(T0, "head-1"), pr: pr("head-2"), checks: [ci(false)], remarks: [], nowMs: at("2026-12-28T00:01:00.000Z") });
+    const procPass = evaluatePrWatch({ mode: "ship", state: seen.next, pr: pr("head-2", "passing"), checks: [ci(true)], remarks: [remark(PROCESSING, "2026-12-28T00:01:20.000Z")], nowMs: at("2026-12-28T00:01:40.000Z") });
+    expect(procPass.changes).toEqual([]); expect(procPass.next.botsHeard).toBeUndefined();
+    const quota = remark(LIMIT, "2026-12-28T00:02:00.000Z");
+    const heard = evaluatePrWatch({ mode: "ship", state: procPass.next, pr: pr("head-2", "passing"), checks: [ci(true)], remarks: [quota], nowMs: at("2026-12-28T00:03:00.000Z") });
+    expect(heard.changes).toEqual([]); expect(heard.next.botsHeard).toBeUndefined();
+    const released = evaluatePrWatch({ mode: "ship", state: heard.next, pr: pr("head-2", "passing"), checks: [ci(true)], remarks: [quota], nowMs: at("2026-12-28T00:15:00.000Z") });
+    expect(released.changes.map((c) => c.kind)).toEqual(["checks_passed", "remarks"]);
+  });
+
+  it.each<[string, Partial<PrWatchRemark>]>([
+    ["bot quota summary with plain-prose finding mentioning rate limit", { body: `${LIMIT}\n\nFix rate limit handling before merging.` }],
+    ["bot quota summary with non-metadata details finding", { body: `${LIMIT}\n<details><summary>Findings</summary>Token is logged.</details>` }],
+    ["bot quota summary with actionable comments", { body: `${LIMIT}\n\nActionable comments posted: 2` }],
+    ["bot review discussing rate-limit code", { body: "Rate limit exceeded handling in src/api.ts:42 misses retry." }],
+    ["human comment saying Review limit reached", { author: "alice", authorIsBot: false, body: "Review limit reached" }],
+    ["bot changes_requested review saying Review skipped", { kind: "review", reviewState: "changes_requested", body: skipped }],
+  ])("still wakes immediately for a %s", (_label, override) => {
+    const notice: PrWatchRemark = { ...remark(LIMIT, "2026-12-28T00:01:00.000Z"), ...override };
+    const result = evaluatePrWatch({ mode: "watch", state: initialPrWatchState(T0, "head-1"), pr: pr("head-1"), checks: [ci(false)], remarks: [notice], nowMs: at("2026-12-28T00:01:30.000Z") });
+    expect(result.changes).toHaveLength(1);
+    expect(result.changes[0]?.kind).toBe("remarks");
+  });
+});
+
+// A synthetic id can point anywhere, but local cleanup deletes by branch name on this project's origin.
 describe("prService destructive paths on a PR with no local row", () => {
   const SYNTHETIC = `gh:${REPO.owner}/${REPO.name}#404`;
 

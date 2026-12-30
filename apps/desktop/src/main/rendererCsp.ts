@@ -1,4 +1,5 @@
 import { NOMAC_VIEW_ORIGIN } from "../shared/cloudMac";
+import { CLOUD_PHONE_CONNECT_SOURCES } from "../shared/cloudPhoneViewer";
 
 type RendererCspResponseDetails = {
   url: string;
@@ -224,7 +225,11 @@ export function buildRendererCspPolicy(
   // from that sandbox attribute is what would make this line dangerous, which
   // is why SceneFrame.test.tsx asserts the pair can never appear together.
   const cspFrameSources = `${cspSources}${cspLocalSources} ${FRAME_SRC_EXTRA_SCHEMES.join(" ")} ${FRAME_SRC_REMOTE_ORIGINS.join(" ")}`;
-  const cspScriptSources = isDevMode ? `${cspSources} 'unsafe-inline'` : cspSources;
+  // `'wasm-unsafe-eval'` allows WebAssembly compilation (e.g. `@pierre/patches`
+  // diffing) without allowing JS `eval`/`new Function`, matching Hosted Web.
+  const cspScriptSources = isDevMode
+    ? `${cspSources} 'unsafe-inline' 'wasm-unsafe-eval'`
+    : `${cspSources} 'wasm-unsafe-eval'`;
   const cspReplaySources = (options.replayConnectSources ?? [])
     .filter((source) => /^https?:\/\/[a-z0-9.-]+(:\d+)?$/i.test(source))
     .map((source) => ` ${source}`)
@@ -233,6 +238,10 @@ export function buildRendererCspPolicy(
     .filter((source) => /^wss:\/\/[a-z0-9.-]+(:\d+)?$/i.test(source))
     .map((source) => ` ${source}`)
     .join("");
+  // The DAEX Cloud iPhone's picture and touches (`cloudPhoneRevylStream.ts`,
+  // `cloudPhoneRevylInput.ts`): the stream provider's hosts, fetched and
+  // dialed but never framed, scripted or loaded from.
+  const cspCloudPhoneSources = CLOUD_PHONE_CONNECT_SOURCES.map((source) => ` ${source}`).join("");
   return [
     `default-src ${cspSources}`,
     `base-uri 'self'`,
@@ -244,7 +253,7 @@ export function buildRendererCspPolicy(
     `img-src ${cspImageSources} ade-artifact: data: blob:`,
     `media-src ${cspSources}${cspLocalSources} ${GITHUB_ATTACHMENT_MEDIA_SOURCES.join(" ")} ade-artifact: blob: data:`,
     `font-src ${cspSources} data:`,
-    `connect-src ${cspSources}${cspConnectLocalSources}${cspWsSources}${cspReplaySources}${cspRelaySources}`,
+    `connect-src ${cspSources}${cspConnectLocalSources}${cspWsSources}${cspReplaySources}${cspRelaySources}${cspCloudPhoneSources}`,
     `worker-src 'self' blob:`,
   ].join("; ");
 }

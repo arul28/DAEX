@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ADE_CLOUD_MACHINE_ID } from "../../../../shared/adeCloudMachine";
+import { machineScopePin } from "../../../../shared/machineScope";
 import type { OpenProjectBinding } from "../../../../shared/types";
 import type { BrowserAccountClient, BrowserAccountSnapshot } from "../../account/client";
 import type { AdeSyncClient } from "../../sync";
@@ -8,15 +9,18 @@ import { CommandCaller } from "../infra/commandCaller";
 import { EventBus } from "../infra/eventBus";
 import { TerminalRegistry } from "../infra/registries";
 import type { AdapterEvents, AdapterInfra } from "../types";
-import { assertWebRuntimePinRoutable } from "../runtimePinGuard";
+import { assertWebRuntimePinRoutable, WebRuntimePinUnroutableError } from "../runtimePinGuard";
 import { createGitNamespaces } from "../git";
 import { createJiraNamespace } from "../jira";
 import { createLanesNamespace } from "../lanes";
-import { cancelLinearSignIn, createLinearSignInMembers, disconnectLinear, openLinearSignInPage } from "../linearSignIn";
+import { cancelLinearSignIn, createLinearSignInMembers, disconnectLinear, openLinearSignInPage, saveLinearKey } from "../linearSignIn";
 import { createMacDesktopNamespace } from "../macDesktop";
 import { createSessionsPtyNamespaces } from "../sessionsPty";
 import { createComputerUseNamespace } from "../computerUse";
 import { createMachineStatsNamespace } from "../machineStats";
+import { createMiscNamespaces } from "../misc";
+import { guardPreloadPassPinnedMembers } from "../preloadPassPins";
+import { createWebProviderLoginsNamespace } from "../providerLogins";
 
 const OWN_ENV = "env-1";
 const OWN_PROJECT = "project-1";
@@ -43,6 +47,8 @@ function namespaceFixture(envId: string | null = OWN_ENV, projectId: string | nu
   const infra = {
     client: {
       getStatus: () => ({ selectedEnvId: envId, state: "connected" }),
+      subscribe: () => () => {},
+      onBrainStatus: () => () => {},
       subscribeTerminal: () => () => {},
       subscribeChat: () => () => {},
       onChatEvent: () => () => {},
@@ -127,6 +133,172 @@ describe("machineStats namespace pin guard", () => {
     await expect(machineStats.listMemoryHogs({ limit: 6 }, remotePin("env-2", "project-2")))
       .rejects.toThrow(/machineStats\.listMemoryHogs.*remote:env-2:project-2/s);
     expect(call).not.toHaveBeenCalled();
+  });
+});
+
+describe("provider settings pin routing", () => {
+  const machine = machineScopePin({ kind: "remote", targetId: OWN_ENV, name: "Studio" });
+  const update = { patch: { claudeKeepChatHistory: true } };
+  const claude = { provider: "claude" } as const;
+
+  it("uses Cloud scope for Cloud hosts and refuses an unresolved environment without querying the directory", async () => {
+    const { infra } = namespaceFixture();
+    Object.assign(infra.client, { listEnvironments: async () => [{ envId: "cloud-env", hostDeviceId: "device-2" }] });
+    const copilotGithubRequest = vi.fn(async () => ({ status: 200, body: { accounts: [] } }));
+    const { ai } = createMiscNamespaces(infra, {
+      copilotGithubRequest,
+      getSnapshot: () => ({ machines: [
+        { deviceId: "device-2", machineKey: "active", isCloud: true },
+        { machineKey: "resting", cloud: { state: "sleeping", stateAt: 1 } },
+      ] } as never),
+    });
+    for (const target of ["cloud-env", "cloud-saved:resting", ADE_CLOUD_MACHINE_ID]) {
+      await ai.copilotAccountsList!({}, remotePin(target, OWN_PROJECT));
+    }
+    await expect(ai.copilotAccountsList!({}, remotePin("unknown", OWN_PROJECT))).rejects.toMatchObject({ code: "host_unavailable" });
+    expect(copilotGithubRequest.mock.calls).toEqual(Array(3).fill([{ method: "GET", path: "/github/copilot/accounts?isCloud=1" }]));
+  });
+
+  it("sends a single Copilot switch edit without replacing the whole scope", async () => {
+    const { infra } = namespaceFixture();
+    const copilotGithubRequest = vi.fn(async () => ({ status: 200, body: { accounts: [] } }));
+    const { ai } = createMiscNamespaces(infra, { copilotGithubRequest, getSnapshot: () => ({ machines: [] } as never) });
+    const change = { targetKey: "laptop", enabled: false, knownMachineKeys: ["laptop", "studio"] };
+    await ai.copilotAccountsSetWhere!({ githubUserId: 7, ...change });
+    expect(copilotGithubRequest).toHaveBeenCalledWith({ method: "PUT", path: "/github/copilot/accounts/7/where", body: change });
+  });
+
+  it("scopes Copilot fallback reads to the pinned directory key even when its runtime is unavailable", async () => {
+    const { infra } = namespaceFixture();
+    Object.assign(infra.client, { listEnvironments: async () => [{ envId: OWN_ENV, hostDeviceId: "device-1" }] });
+    const copilotGithubRequest = vi.fn(async () => ({ status: 200, body: { accounts: [] } }));
+    const { ai } = createMiscNamespaces(infra, {
+      copilotGithubRequest,
+      getSnapshot: () => ({ machines: [{ deviceId: "device-1", machineKey: "work/one+two" }] } as never),
+    });
+    await ai.copilotAccountsList!({}, machine);
+    await ai.copilotAccountsList!({}, remotePin("cloud-saved:resting/three", OWN_PROJECT));
+    await ai.copilotAccountsList!({}, null);
+    expect(copilotGithubRequest.mock.calls).toEqual([
+      [{ method: "GET", path: "/github/copilot/accounts?machineKey=work%2Fone%2Btwo" }],
+      [{ method: "GET", path: "/github/copilot/accounts?machineKey=resting%2Fthree" }],
+      [{ method: "GET", path: "/github/copilot/accounts?isCloud=1" }],
+    ]);
+  });
+
+  it.each([OWN_PROJECT, null])("reads and updates the selected computer with project %s bound", async (projectId) => {
+    const { infra, call } = namespaceFixture(OWN_ENV, projectId);
+    const { ai } = createMiscNamespaces(infra);
+    await createWebProviderLoginsNamespace(infra).status({}, machine);
+    await ai.getStatus!({ force: true }, machine);
+    await ai.getProviderMachineSettings!(machine);
+    await ai.setProviderMachineSettings!(update, machine);
+    await ai.listClaudeApiKeys!(machine);
+    await ai.verifyProviderSignIn!(claude, machine);
+    await ai.pinnedToolStatus!(claude, machine);
+    await ai.pinnedToolDownload!(claude, machine);
+    await expect(ai.getProviderContextInventory!(claude, machine)).rejects.toMatchObject({ code: "unsupported_action" });
+    expect(call.mock.calls.map(([action, args]) => [action, args])).toEqual([
+      ["providerLogins.status", {}],
+      ["ai.getMachineStatus", { force: true }],
+      ["ai.getProviderMachineSettings", {}],
+      ["ai.setProviderMachineSettings", update],
+      ["ai.listClaudeApiKeys", {}],
+      ["ai.verifyProviderSignIn", claude],
+      ["ai.pinnedToolStatus", claude],
+      ["ai.pinnedToolDownload", claude],
+    ]);
+  });
+
+  it("writes and subscribes through an awake Cloud VM's machine pin", async () => {
+    const targetId = "awake-cloud-vm";
+    const pin = machineScopePin({ kind: "remote", targetId, name: "DAEX Cloud" });
+    const { infra, call } = namespaceFixture(targetId, "cloud-project");
+    const off = vi.fn();
+    const changed = vi.fn();
+    const onProviderLoginsChanged = vi.fn(() => off);
+    Object.assign(infra.client, { subscribe: () => vi.fn(), onProviderLoginsChanged });
+    const surface = { providerLogins: createWebProviderLoginsNamespace(infra) };
+    guardPreloadPassPinnedMembers(surface, infra);
+    const unsubscribe = surface.providerLogins.onChanged(changed, pin);
+    expect(onProviderLoginsChanged).toHaveBeenCalledWith(changed);
+    const args = { provider: "codex" as const, on: true };
+    await surface.providerLogins.setOnComputer(args, pin);
+    expect(call).toHaveBeenCalledWith("providerLogins.setOnComputer", args, { idempotent: false });
+    unsubscribe();
+    expect(off).toHaveBeenCalledOnce();
+    expect(() => surface.providerLogins.onChanged(changed, machine)).toThrow(WebRuntimePinUnroutableError);
+    await expect(surface.providerLogins.setOnComputer(args, machine)).rejects.toThrow(WebRuntimePinUnroutableError);
+    expect(call).toHaveBeenCalledOnce();
+  });
+
+  it("saves an Antigravity key on a legacy host without listing it", async () => {
+    const { infra } = namespaceFixture();
+    const sendCommand = vi.fn(async (action: string) => {
+      if (action === "ai.listProviderApiKeys") throw new Error("Choose Anthropic or OpenAI.");
+      return { saved: true };
+    });
+    const client = {
+      getCommandDescriptors: () => ["ai.addProviderApiKey", "ai.listProviderApiKeys"].map(action => ({ action, scope: "runtime" })),
+      sendCommand,
+    } as unknown as AdeSyncClient;
+    const { apiCredentials } = createMiscNamespaces({ ...infra, commands: new CommandCaller(client, infra.state) });
+    const provider = "antigravity-gemini";
+    await expect(apiCredentials.store({ provider, label: "Key", credentialId: "default", key: "example" }, machine)).resolves.toBeNull();
+    expect(sendCommand.mock.calls.map(([action]) => action)).toEqual(["ai.addProviderApiKey"]);
+    await expect(apiCredentials.list({ provider }, machine)).rejects.toMatchObject({ code: "unsupported_action" });
+  });
+
+  it("routes key changes to the selected machine only and distinguishes missing actions from empty replies", async () => {
+    const { infra, call } = namespaceFixture();
+    const { apiCredentials, ai } = createMiscNamespaces(infra);
+    const foreign = remotePin("other", OWN_PROJECT);
+    const args = { provider: "antigravity-gemini", credentialId: "default" };
+    const change = { provider: "anthropic" as const, where: { mode: "only" as const, machines: ["__ade_cloud__"] } };
+    await expect(apiCredentials.testConnection({ provider: "anthropic" }, foreign)).rejects.toThrow(WebRuntimePinUnroutableError);
+    await expect(apiCredentials.listAccount(foreign)).rejects.toThrow(WebRuntimePinUnroutableError);
+    await expect(apiCredentials.saveAccount({ ...change, key: "test-key" }, foreign)).rejects.toThrow(WebRuntimePinUnroutableError);
+    await expect(apiCredentials.setWhere(change, foreign)).rejects.toThrow(WebRuntimePinUnroutableError);
+    await expect(apiCredentials.remove(args, foreign)).rejects.toThrow(WebRuntimePinUnroutableError);
+    await expect(apiCredentials.store({ ...args, label: "Key", key: "test" }, foreign)).rejects.toThrow(WebRuntimePinUnroutableError);
+    expect(call).not.toHaveBeenCalled();
+    await apiCredentials.remove({ ...args, accountOnly: true }, machine);
+    expect(call).toHaveBeenCalledWith("ai.removeProviderApiKey", { ...args, accountOnly: true }, expect.anything());
+    await expect(ai.antigravitySignInStatus!(machine)).rejects.toMatchObject({ code: "host_unavailable" });
+    const sendCommand = vi.fn(async (action: string) => {
+      if (action === "ai.listProviderApiKeys") return [{ ...args, source: "store" }];
+      throw new Error("Unexpected write");
+    });
+    const client = { getCommandDescriptors: () => [{ action: "ai.listProviderApiKeys", scope: "runtime" }], sendCommand } as unknown as AdeSyncClient;
+    const older = createMiscNamespaces({ ...infra, commands: new CommandCaller(client, infra.state) });
+    await expect(older.ai.antigravitySignInStatus!(machine)).rejects.toMatchObject({ code: "unsupported_action" });
+    await expect(older.apiCredentials.testConnection({ provider: "openai" }, machine)).rejects.toMatchObject({ code: "unsupported_action" });
+    await expect(older.apiCredentials.saveAccount({ ...change, key: "test-key" }, machine)).rejects.toMatchObject({ code: "unsupported_action" });
+    await expect(older.apiCredentials.setWhere(change, machine)).rejects.toMatchObject({ code: "unsupported_action" });
+    await expect(older.apiCredentials.remove(args, machine)).rejects.toMatchObject({ code: "unsupported_action" });
+    await expect(older.apiCredentials.store({ ...args, provider: "openai", label: "Key", key: "test" }, machine)).rejects.toMatchObject({ code: "unsupported_action" });
+    expect(sendCommand.mock.calls.map(([action]) => action)).toEqual(["ai.listProviderApiKeys"]);
+  });
+
+  it("rejects unreachable computers and mismatched project reads before dispatch", async () => {
+    const { infra, call } = namespaceFixture();
+    const { ai, providerInstances } = createMiscNamespaces(infra);
+    for (const pin of [machineScopePin({ kind: "this", name: "Local" }), machineScopePin({ kind: "remote", targetId: "env-2", name: "Other" })]) {
+      await expect(providerInstances.list!(claude, pin)).rejects.toThrow(WebRuntimePinUnroutableError);
+      await expect(ai.getStatus!({}, pin)).rejects.toThrow(WebRuntimePinUnroutableError);
+      await expect(ai.getProviderMachineSettings!(pin)).rejects.toThrow(WebRuntimePinUnroutableError);
+      await expect(ai.setProviderMachineSettings!(update, pin)).rejects.toThrow(WebRuntimePinUnroutableError);
+      await expect(ai.getProviderContextInventory!(claude, pin)).rejects.toThrow(WebRuntimePinUnroutableError);
+    }
+    const other = remotePin(OWN_ENV, "other");
+    await expect(ai.getStatus!({}, other)).rejects.toThrow(WebRuntimePinUnroutableError);
+    await expect(ai.getProviderContextInventory!(claude, other)).rejects.toThrow(WebRuntimePinUnroutableError);
+    expect(call).not.toHaveBeenCalled();
+
+    const project = remotePin(OWN_ENV, OWN_PROJECT);
+    await ai.getStatus!({}, project);
+    await expect(ai.getProviderContextInventory!(claude, project)).rejects.toMatchObject({ code: "host_unavailable" });
+    expect(call.mock.calls.map(([action]) => action)).toEqual(["ai.getStatus", "ai.getProviderContextInventory"]);
   });
 });
 
@@ -305,6 +477,34 @@ describe("lanes namespace pin guard", () => {
       "lanes.getDeleteRisk",
     ]);
   });
+
+  it("binds checkedLeadLaneId deletes to an explicit owning pin and rejects malformed payloads", async () => {
+    const { infra, call } = namespaceFixture();
+    const lanes = createLanesNamespace(infra);
+    const seen: unknown[] = [];
+    infra.events.on("lanesLifecycle", (event) => seen.push(event));
+    const ownPin = remotePin(OWN_ENV, OWN_PROJECT);
+    const valid = {
+      checkedLeadLaneId: "lane-lead",
+      expectedBranchRef: "feat/lead",
+      expectedSessionIds: ["s-1", "s-2"],
+      keepChats: true,
+    };
+
+    await expect(lanes.delete!(valid, undefined as never)).rejects.toThrow(/explicit runtime binding/);
+    await expect(lanes.delete!(valid, localPin())).rejects.toThrow(/can't reach directly/);
+    await expect(lanes.delete!(valid, remotePin("env-2", OWN_PROJECT))).rejects.toThrow(/lanes\.delete/);
+    await expect(lanes.delete!(valid, remotePin(OWN_ENV, "project-other"))).rejects.toThrow(/lanes\.delete/);
+    await expect(lanes.delete!({ ...valid, laneId: "lane-lead" } as never, ownPin)).rejects.toThrow(/one laneId/);
+    await expect(lanes.delete!({ checkedLeadLaneId: "lane-lead", expectedBranchRef: "feat/lead" } as never, ownPin))
+      .rejects.toThrow(/confirmed session list/);
+    expect(call).not.toHaveBeenCalled();
+    expect(seen).toEqual([]);
+
+    await lanes.delete!(valid, ownPin);
+    expect(call).toHaveBeenCalledWith("lanes.delete", valid, { idempotent: false });
+    expect(seen).toEqual([expect.objectContaining({ type: "lane-deleted", laneId: "lane-lead" })]);
+  });
 });
 
 describe("computerUse namespace pin guard", () => {
@@ -482,13 +682,17 @@ describe("Linear sign-in", () => {
     returned.close();
   });
 
-  it("changes a connection only where the computer's own policy lets a browser, and never shows an old status after it", async () => {
+  it("changes a connection or a Jira issue only where the computer's own policy lets a browser, and never shows an old status after it", async () => {
     let policy: object = { viewerAllowed: false };
+    let machine = OWN_ENV;
     const sendCommand = vi.fn(async (_action: string, _args: unknown): Promise<unknown> => ({ connected: true }));
     const client = {
-      getStatus: () => ({ selectedEnvId: OWN_ENV }),
-      getCommandDescriptors: () => ["cto.clearLinearToken", "jira.connect", "jira.disconnect", "cto.getLinearConnectionStatus", "jira.getConnectionStatus"]
-        .map((action) => ({ action, scope: "project", policy: action.includes("get") ? { viewerAllowed: true } : policy })),
+      getStatus: () => ({ selectedEnvId: machine }),
+      getCommandDescriptors: () => [
+        "cto.setLinearToken", "cto.clearLinearToken", "jira.connect", "jira.disconnect",
+        "jira.addComment", "jira.updateIssue", "jira.transitionIssue", "jira.createIssue",
+        "cto.getLinearConnectionStatus", "jira.getConnectionStatus",
+      ].map((action) => ({ action, scope: "project", policy: action.includes(".get") ? { viewerAllowed: true } : policy })),
       sendCommand,
     } as unknown as AdeSyncClient;
     const state = { getProjectId: () => OWN_PROJECT } as unknown as AdapterInfra["state"];
@@ -497,18 +701,27 @@ describe("Linear sign-in", () => {
     const pin = { ...remotePin(OWN_ENV, OWN_PROJECT), runtimeName: "Mac Studio" } as OpenProjectBinding;
     const key = { siteUrl: "https://a.atlassian.net", email: "a@example.test", apiToken: "secret-key" };
     const changes = [
-      () => disconnectLinear(commands, pin),
-      () => jira.connect!(key, pin),
-      () => jira.disconnect!(pin),
+      (to: OpenProjectBinding) => saveLinearKey(commands, { token: "secret-key" }, to),
+      (to: OpenProjectBinding) => disconnectLinear(commands, to),
+      (to: OpenProjectBinding) => jira.connect!(key, to),
+      (to: OpenProjectBinding) => jira.disconnect!(to),
+      (to: OpenProjectBinding) => jira.addComment!({ key: "A-1", body: "Hello" }, to),
+      (to: OpenProjectBinding) => jira.updateIssue!({ key: "A-1", title: "New" }, to),
+      (to: OpenProjectBinding) => jira.transitionIssue!({ key: "A-1", transitionId: "1" }, to),
+      (to: OpenProjectBinding) => jira.createIssue!({ projectKey: "A", issueTypeId: "1", title: "New" }, to),
     ];
 
     // An older computer lists the command for itself only. Nothing goes there, the key least of all.
-    for (const change of changes) await expect(change()).rejects.toThrow("Update DAEX on Mac Studio");
+    for (const change of changes) await expect(change(pin)).rejects.toThrow("Update DAEX on Mac Studio");
     expect(sendCommand).not.toHaveBeenCalled();
     policy = { viewerAllowed: false, controllerAllowed: true, queueable: false };
-    for (const change of changes) await expect(change()).resolves.toEqual({ connected: true });
+    for (const change of changes) await expect(change(pin)).resolves.toEqual({ connected: true });
     // With no computer online the account answers for the project, and it only reads.
-    await expect(disconnectLinear(commands, remotePin(ADE_CLOUD_MACHINE_ID, OWN_PROJECT))).rejects.toThrow("needs a computer with this project online");
+    sendCommand.mockClear();
+    machine = ADE_CLOUD_MACHINE_ID;
+    for (const change of changes) await expect(change(remotePin(machine, OWN_PROJECT))).rejects.toThrow("needs a computer with this project online");
+    expect(sendCommand).not.toHaveBeenCalled();
+    machine = OWN_ENV;
 
     const read = () => commands.call("jira.getConnectionStatus", {}, { fallback: { connected: false } });
     await expect(read()).resolves.toEqual({ connected: true });

@@ -1,6 +1,7 @@
 import type { AdeCardDevicePick } from "../shared/adeCard";
 import type { DevicePickKind, DevicePickPlace, DevicePickScope } from "../shared/devicePicks";
-import type { AgentChatEventEnvelope } from "../shared/types";
+import type { AgentChatEventEnvelope, PendingInputRequest } from "../shared/types";
+import { isTrackedAgentCliToolType } from "../shared/types/sessions";
 import { BRAND } from "../shared/brand";
 import { emptyAppStoreConnectStatus } from "../shared/appStoreConnect";
 import { APPLE_PLAN_PREF_SLOTS } from "../shared/applePlan";
@@ -20,6 +21,7 @@ import {
   type AttentionScopePatch,
 } from "../shared/types/attention";
 import { applyAttentionScopePatchLocally } from "../shared/attention/attentionScope";
+import { browserMockAgentSetupStatus, browserMockAwaitAgentSetup } from "./browserMockAgentSetup";
 import { playDemoReply, startManualDemoClock, type DemoChildChat } from "./browserMockDemoReplies";
 import { getAppearanceState } from "./state/appearanceStore";
 import { ADE_NAVIGATE_TARGET_EVENT } from "./lib/openExternal";
@@ -106,7 +108,7 @@ import {
   type ChatThreadCommentCreateArgs,
   type ChatThreadCommentUpdateArgs,
 } from "../shared/threadComments";
-import { chatLaunchAlreadyStartedMessage, createChatLaunchSnapshot, toQueuedMessage } from "../shared/chatLaunch";
+import { buildLaneSetupCard, chatLaunchAlreadyStartedMessage, createChatLaunchSnapshot, toQueuedMessage } from "../shared/chatLaunch";
 // The fixture must demo the link the product actually opens, so it reads the
 // same source the host stamps onto every snapshot.
 import { usageProviderAccountUrl } from "../shared/types/usage";
@@ -159,6 +161,7 @@ import {
   type AgentChatMoveSteerArgs,
   MAX_DRAFTS,
   type DraftCreateArgs,
+  type DraftSendNowArgs,
   type DraftUpdateArgs,
   type DraftEntry,
   type RemoteRuntimeActionRequest,
@@ -166,14 +169,14 @@ import {
 } from "../shared/types";
 import { installTimingFromPatch, switchesFromInstallTiming } from "../shared/updateInstallTiming";
 import type { ChatLaunchEvent, ChatLaunchSnapshot } from "../shared/types/chatLaunch";
-import type { AiProviderModelListArgs, AiProviderModelListResult, LaneEnvInitStep } from "../shared/types/config";
+import type { AiProviderModelListArgs, AiProviderModelListResult, LaneEnvInitStep, PinnedToolStatusArgs } from "../shared/types/config";
 import type { AccountSettingRow } from "../shared/types/accountSettings";
 import { THIS_MACHINE_NAME } from "../shared/machineIdentity";
 import { BOT_GROUPS_SETTING_KEY, BOT_PINS_SETTING_KEY, BOT_SETTING_SCOPE, botSettingKey, ctoBotIdFor, ctoBotScopeFor, parseBotRows, type BotRegistryRowInput } from "../shared/botRegistry";
 import { popoutKey, readPopoutTarget, type PopoutSize, type PopoutTarget, type PopoutWindowState } from "../shared/popout";
 import { POPOUT_ROUTE_HASH } from "../shared/popoutRoute";
 import { SCREEN_CONTROL_MODES, readScreenControlState, type ScreenControlMode } from "../shared/types/screenControl";
-import type { BotEvent, BotId, BotLook, BotMachineTarget, BotRegistryChange, BotStatus, BotsCallRequest } from "../shared/types/bots";
+import type { BotEvent, BotId, BotLook, BotMachineTarget, BotRegistryRequest, BotStatus, BotsCallRequest } from "../shared/types/bots";
 import type {
   RemoteMcpAction,
   RemoteMcpActivityEntry,
@@ -207,6 +210,8 @@ import {
 import { createMockExternalSessionsApi } from "./browserMockExternalSessions";
 import { applyBrowserMockToolsPane } from "./browserMockToolsPane";
 import { applyBrowserMockToolUse } from "./browserMockToolUse";
+import { applyBrowserMockDeleteUx } from "./browserMockDeleteUx";
+import { applyBrowserMockLeadFooter, browserMockLeadFooterEvents } from "./browserMockLeadFooter";
 import { attachBrowserRuntimeBridge } from "./browserRuntimeBridge";
 import { rendererPlatformAttribute } from "./lib/platform";
 import { applyHostedWebZoom } from "./lib/webZoom";
@@ -230,6 +235,7 @@ import { markPrivacyPolicyNoticeSeen } from "./lib/privacyPolicyNotice";
 import { markUnaskedShown } from "./onboarding/unaskedBudget";
 import { MOCK_STREAM_URL, createMockAndroidEmulator } from "./browserMockAndroid";
 import { createMockMacScreen } from "./browserMockMacScreen";
+import { mockClaudeAuthTerminals, mockClaudeChatId, mockClaudeLaunch, mockClaudeLaunchSnapshot, mockClaudePreview } from "./browserMockClaudeAuth";
 import { MOCK_PROMO_MILLI, applyBrowserMockCloud } from "./browserMockCloud";
 import { applyBrowserMockGithubConnect } from "./browserMockGithubConnect";
 import { applyBrowserMockProjectFlows } from "./browserMockProjectFlows";
@@ -238,7 +244,7 @@ import { applyBrowserMockProviderLogins } from "./browserMockProviderLogins";
 import { applyBrowserMockComputerSignIns } from "./browserMockComputerSignIns";
 import { applyBrowserMockAntigravitySignIn } from "./browserMockAntigravitySignIn";
 import { applyBrowserMockConnectCard } from "./browserMockConnectCard";
-import { applyBrowserMockOpenCodeSignIn } from "./browserMockOpenCodeSignIn";
+import { applyBrowserMockOpenCodeRecovery, applyBrowserMockOpenCodeSignIn, browserMockOpenCodeRecoveryEvents } from "./browserMockOpenCodeSignIn";
 import { applyBrowserMockTrackers } from "./browserMockTrackers";
 import { browserMockCtoSpawnEvents } from "./browserMockCtoSpawns";
 import { installBrowserMockScoutTexts } from "./browserMockScoutTexts";
@@ -246,6 +252,7 @@ import { browserMockScoutChatPolishEvents, browserMockScoutNotesEvents, browserM
 import { browserMockTeamBoard, browserMockTeamStartEvents } from "./browserMockTeamBoard";
 import { applyBrowserMockUpstream, browserMockUpstreamActivity } from "./browserMockUpstream";
 import { browserMockLaneShareEnabled, createBrowserMockLaneShare } from "./browserMockLaneShare";
+import { browserMockDraftsDelayMs, browserMockDraftsEditFails, browserMockDraftsListFails, browserMockDraftsTakeEditConflict, browserMockDraftsSaveFails, browserMockSeedDrafts, scheduleBrowserMockAccountSwitch, scheduleBrowserMockDraftsRemoteChange } from "./browserMockDrafts";
 import type { TeamBoardArgs } from "../shared/types/teamBoard";
 
 import type { AdeAccountMachine, AdeAccountMachineWipe } from "../shared/types/account";
@@ -1404,7 +1411,7 @@ const adeDbSnapshotByPath = import.meta.glob<any>(
 
 const ADE_DB_SNAPSHOT =
   adeDbSnapshotByPath["./browser-mock-ade-snapshot.generated.json"] ?? null;
-const USE_ADE_DB_SNAPSHOT = Boolean(ADE_DB_SNAPSHOT?.project);
+const USE_ADE_DB_SNAPSHOT = !mockClaudePreview && Boolean(ADE_DB_SNAPSHOT?.project);
 /**
  * The public demo (`scripts/demo/build-demo-snapshot.mjs`) marks its snapshot
  * `demo: true`. The preview then starts like a real, settled install: no
@@ -2038,6 +2045,7 @@ const MOCK_ASC_APPS = [
 
 const MOCK_APP_STORE_MULTI_TEAM = browserMockFlag("mockAppStoreMultiTeam");
 let mockAppStoreCardResolved = false;
+const answeredCliCards = new Set<string>();
 
 /**
  * `?mockCopilotModels`: a Copilot model list with Copilot's own GPT-5.5,
@@ -2343,6 +2351,10 @@ async function browserMockConnectMachine(machineKey: string): Promise<any> {
   }
   if (machineKey === BROWSER_MOCK_REMOTE_WORK_MACHINE_KEY) {
     return { ok: true, address: { kind: "remote", machineKey, targetId: BROWSER_MOCK_REMOTE_WORK_TARGET_ID, name: "MacBook Pro (97)" } };
+  }
+  const lane = mockCloudLaneTargets().find(target => target.pairedMachine.machineKey === machineKey);
+  if (lane) {
+    return { ok: true, address: { kind: "remote", machineKey, targetId: lane.id, name: BRAND.CLOUD_NAME, hostname: lane.hostname } };
   }
   if (machineKey === "mk_studio_mac") {
     return { ok: true, address: { kind: "remote", machineKey, targetId: "mock-remote", name: "Studio Mac" } };
@@ -4065,6 +4077,14 @@ const MOCK_SESSIONS: any[] = (browserMockFlag("mockNoChats") ? [] : [
   .map((session) => (browserMockFlag("mockNeedsYou") && session.id === "mock-session-claude-1"
     ? { ...session, attentionRequestedAt: new Date().toISOString() }
     : session));
+if (mockClaudePreview && !MOCK_SESSIONS.some(session => session.id === mockClaudeChatId)) {
+  const template = BUILTIN_MOCK_SESSIONS[0];
+  MOCK_SESSIONS.unshift({
+    ...template, id: mockClaudeChatId, startedAt: new Date().toISOString(),
+    title: "Claude · Checkout redesign", goal: "Review the checkout flow on mobile.",
+    resumeMetadata: { ...template.resumeMetadata, targetId: mockClaudeChatId },
+  });
+}
 const ADE_DB_CHAT_TRANSCRIPTS: Record<
   string,
   { events?: any[]; path?: string | null }
@@ -4281,6 +4301,11 @@ function getBrowserMockReadFilePayload(
   };
 }
 
+function mockTrackedCliSession(sessionId: string) {
+  const session = MOCK_SESSIONS.find((row) => row.id === sessionId);
+  return session?.tracked && isTrackedAgentCliToolType(session.toolType) ? session : null;
+}
+
 function isMockChatToolType(toolType: unknown): boolean {
   const normalized = String(toolType ?? "")
     .trim()
@@ -4299,11 +4324,12 @@ function isMockChatToolType(toolType: unknown): boolean {
 
 function inferMockChatProvider(
   session: any,
-): "claude" | "codex" | "copilot" | "cursor" | "droid" | "muse" | "opencode" {
+): "antigravity" | "claude" | "codex" | "copilot" | "cursor" | "droid" | "muse" | "opencode" {
   const metadataProvider = String(session?.resumeMetadata?.provider ?? "")
     .trim()
     .toLowerCase();
   if (
+    metadataProvider === "antigravity" ||
     metadataProvider === "claude" ||
     metadataProvider === "codex" ||
     metadataProvider === "copilot" ||
@@ -4317,6 +4343,7 @@ function inferMockChatProvider(
   const toolType = String(session?.toolType ?? "")
     .trim()
     .toLowerCase();
+  if (toolType.startsWith("antigravity")) return "antigravity";
   if (toolType.startsWith("claude")) return "claude";
   if (toolType.startsWith("codex")) return "codex";
   if (toolType === "cursor" || toolType.startsWith("cursor")) return "cursor";
@@ -4668,7 +4695,7 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
         "needs": [
           "Needs a paid Apple account.",
           "Yours is connected.",
-          "Apple checks each build: 15–30 min."
+          "Apple checks each build in about 5–30 min."
         ],
         "eta": "15–30 min",
         "costKind": "free",
@@ -4723,7 +4750,7 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
         "needs": [
           "Needs a paid Apple account.",
           "Yours is connected.",
-          "Apple checks each build: 15–30 min."
+          "Apple checks each build in about 5–30 min."
         ],
         "eta": "15–30 min",
         "costKind": "free",
@@ -4744,7 +4771,7 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
     "planId": "ap_1af12ba826542da5",
     "intent": "ship",
     "question": "Send your app to TestFlight",
-    "explainer": "TestFlight: Apple’s app for test builds.",
+    "explainer": "TestFlight is Apple’s app for test builds.",
     "checklist": [
       {
         "label": "Apple account connected",
@@ -4765,6 +4792,22 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
     ],
     "options": [
       {
+        "id": "release-cloud",
+        "label": "DAEX builds it for you",
+        "subtitle": "No Mac needed.",
+        "needs": [
+          "Uses your default App Store Connect team.",
+          "Shares the monthly build limit with install links.",
+          "Then Apple checks it."
+        ],
+        "eta": "Under 30 min",
+        "costKind": "free",
+        "costBadge": "No credits",
+        "recommended": true,
+        "requiresSpendConsent": false,
+        "publishes": true
+      },
+      {
         "id": "release-local-mac",
         "label": "On your Mac Studio",
         "subtitle": "Builds and uploads. Keep it on.",
@@ -4775,7 +4818,7 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
         "eta": "15–30 min",
         "costKind": "free",
         "costBadge": "Free",
-        "recommended": true,
+        "recommended": false,
         "requiresSpendConsent": false,
         "machineKey": "mock-mac-studio",
         "publishes": true
@@ -4816,20 +4859,6 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
           "Then ask me again."
         ],
         "machineKey": "mock-mac-mini",
-        "publishes": true
-      },
-      {
-        "id": "release-cloud",
-        "label": "In DAEX Cloud",
-        "subtitle": "Builds in the cloud.",
-        "needs": [
-          "Included in your plan."
-        ],
-        "eta": "20–40 min",
-        "costKind": "free",
-        "costBadge": "Included",
-        "recommended": false,
-        "requiresSpendConsent": false,
         "publishes": true
       },
       {
@@ -4862,7 +4891,7 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
     "planId": "ap_a9f09d8e64cefec6",
     "intent": "ship",
     "question": "Send your app to TestFlight",
-    "explainer": "TestFlight: Apple’s app for test builds.",
+    "explainer": "TestFlight is Apple’s app for test builds.",
     "checklist": [
       {
         "label": "Apple account connected",
@@ -4879,6 +4908,22 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
     ],
     "options": [
       {
+        "id": "release-cloud",
+        "label": "DAEX builds it for you",
+        "subtitle": "No Mac needed.",
+        "needs": [
+          "Uses your default App Store Connect team.",
+          "Shares the monthly build limit with install links.",
+          "Then Apple checks it."
+        ],
+        "eta": "Under 30 min",
+        "costKind": "free",
+        "costBadge": "No credits",
+        "recommended": true,
+        "requiresSpendConsent": false,
+        "publishes": true
+      },
+      {
         "id": "release-local-mac",
         "label": "On your Mac Studio",
         "subtitle": "Builds and uploads. Keep it on.",
@@ -4889,7 +4934,7 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
         "eta": "15–30 min",
         "costKind": "free",
         "costBadge": "Free",
-        "recommended": true,
+        "recommended": false,
         "requiresSpendConsent": false,
         "machineKey": "mock-mac-studio",
         "publishes": true
@@ -4931,20 +4976,6 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
         ],
         "machineKey": "mock-mac-mini",
         "publishes": true
-      },
-      {
-        "id": "release-cloud",
-        "label": "In DAEX Cloud",
-        "subtitle": "Builds in the cloud.",
-        "needs": [
-          "Included in your plan."
-        ],
-        "eta": "20–40 min",
-        "costKind": "free",
-        "costBadge": "Included",
-        "recommended": false,
-        "requiresSpendConsent": false,
-        "publishes": true
       }
     ],
     "canRemember": true,
@@ -4956,7 +4987,7 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
     "planId": "ap_77903e5aeacb9b73",
     "intent": "ship",
     "question": "Send your app to TestFlight",
-    "explainer": "TestFlight: Apple’s app for test builds.",
+    "explainer": "TestFlight is Apple’s app for test builds.",
     "checklist": [
       {
         "label": "Apple account connected",
@@ -4973,6 +5004,26 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
     ],
     "options": [
       {
+        "id": "release-cloud:team:TEAM1",
+        "label": "DAEX builds it for you",
+        "subtitle": "No Mac needed.",
+        "needs": [
+          "Uses your default App Store Connect team.",
+          "Shares the monthly build limit with install links.",
+          "Then Apple checks it."
+        ],
+        "eta": "Under 30 min",
+        "costKind": "free",
+        "costBadge": "No credits",
+        "team": {
+          "id": "TEAM1",
+          "label": "Acme Inc"
+        },
+        "recommended": false,
+        "requiresSpendConsent": false,
+        "publishes": true
+      },
+      {
         "id": "release-local-mac:team:TEAM1",
         "label": "On your Mac Studio",
         "subtitle": "Builds and uploads. Keep it on.",
@@ -4987,7 +5038,7 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
           "id": "TEAM1",
           "label": "Acme Inc"
         },
-        "recommended": true,
+        "recommended": false,
         "requiresSpendConsent": false,
         "machineKey": "mock-mac-studio",
         "publishes": true
@@ -5039,21 +5090,30 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
         "publishes": true
       },
       {
-        "id": "release-cloud:team:TEAM1",
-        "label": "In DAEX Cloud",
-        "subtitle": "Builds in the cloud.",
+        "id": "release-cloud:team:TEAM2",
+        "label": "DAEX builds it for you",
+        "subtitle": "No Mac needed.",
         "needs": [
-          "Included in your plan."
+          "Uses your default App Store Connect team.",
+          "Shares the monthly build limit with install links.",
+          "Then Apple checks it."
         ],
-        "eta": "20–40 min",
+        "eta": "Under 30 min",
         "costKind": "free",
-        "costBadge": "Included",
+        "costBadge": "No credits",
         "team": {
-          "id": "TEAM1",
-          "label": "Acme Inc"
+          "id": "TEAM2",
+          "label": "Side Projects"
         },
         "recommended": false,
         "requiresSpendConsent": false,
+        "unavailable": "Default team only",
+        "setup": [
+          "DAEX Cloud uses your default team.",
+          "Open Settings › Integrations.",
+          "Make Side Projects the default.",
+          "Then ask me again."
+        ],
         "publishes": true
       },
       {
@@ -5120,31 +5180,6 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
           "Then ask me again."
         ],
         "machineKey": "mock-mac-mini",
-        "publishes": true
-      },
-      {
-        "id": "release-cloud:team:TEAM2",
-        "label": "In DAEX Cloud",
-        "subtitle": "Builds in the cloud.",
-        "needs": [
-          "Included in your plan."
-        ],
-        "eta": "20–40 min",
-        "costKind": "free",
-        "costBadge": "Included",
-        "team": {
-          "id": "TEAM2",
-          "label": "Side Projects"
-        },
-        "recommended": false,
-        "requiresSpendConsent": false,
-        "unavailable": "Default team only",
-        "setup": [
-          "DAEX Cloud uses your default team.",
-          "Open Settings › Integrations.",
-          "Make Side Projects the default.",
-          "Then ask me again."
-        ],
         "publishes": true
       }
     ],
@@ -5327,12 +5362,12 @@ function browserMockDevicePickEvents(sessionId: string, at: string, variant: str
   }
   const itemId = "mock-where-card";
   const helper = variant === "where-helper";
-  const scopes = ["chat", "lane", "project", "everywhere"] as const;
+  const scopes = ["chat"] as const;
   const card = {
     v: 1, planId: "where:mock", intent: "preview", question: BROWSER_MOCK_DEVICE_QUESTION[kind], options: BROWSER_MOCK_DEVICE_PLACES[kind],
     canRemember: true, rememberScopeLabel: "Use this next time", defaultSpendCapMinutes: 30,
     where: {
-      kind, scopes: [...scopes], defaultScope: kind === "mac" ? "chat" : "lane",
+      kind, scopes: [...scopes], defaultScope: "chat",
       reason: helper ? "Check the new sign-in screen on an iPhone" : "Open the Habit Tracker app",
       ...(helper ? { helper: true, askerName: "Sign-in tests", notice: `The price of ${BRAND.CLOUD_NAME} iPhone changed.` } : {}),
     },
@@ -5427,7 +5462,7 @@ function browserMockApplePlanCardEvents(sessionId: string, at: string): any[] | 
           kind: "structured_question",
           title: card.receipt ?? card.question,
           description: card.receipt ?? card.question,
-          blocking: variant !== "receipt",
+          blocking: key !== "preview" && variant !== "receipt",
           allowsFreeform: false,
           canProceedWithoutAnswer: variant === "receipt",
           turnId: "mock-question-turn",
@@ -5667,6 +5702,7 @@ function getMockChatTranscriptEvents(sessionId: string): any[] {
     ...browserMockAppStoreCardEvents(sessionId),
     ...browserMockCodexStallEvents(sessionId),
     ...browserMockResetNoticeEvents(sessionId),
+    ...browserMockOpenCodeRecoveryEvents(sessionId),
     ...browserMockSponsoredTurnEvents(sessionId),
     ...browserMockCtoSpawnEvents(sessionId, BROWSER_MOCK_CTO_SPAWNS),
     ...browserMockScoutChatPolishEvents(sessionId, BROWSER_MOCK_SCOUT_CHAT_POLISH),
@@ -5677,6 +5713,7 @@ function getMockChatTranscriptEvents(sessionId: string): any[] {
     ...browserMockScoutPrLinkEvents(sessionId),
     ...browserMockScoutChildEvents(sessionId),
     ...browserMockTeamStartEvents(sessionId, base.at(-1)?.timestamp ?? null),
+    ...browserMockLeadFooterEvents(sessionId),
     ...(browserMockSentEvents.get(sessionId) ?? []),
   ];
 }
@@ -6081,7 +6118,7 @@ function setBrowserMockDemoChatRunning(sessionId: string, running: boolean): voi
  * surfaces that list machines can show "ADE Cloud" instead.
  */
 // Read once: the app routes away from the first URL and drops its query.
-const BROWSER_MOCK_CLOUD_LANE_MACHINE = browserMockFlag("mockCloudLaneMachine");
+const BROWSER_MOCK_CLOUD_LANE_MACHINE = mockClaudePreview || browserMockFlag("mockCloudLaneMachine");
 const MOCK_CLOUD_LANE_ORIGIN = "git@github.com:acme-labs/browser-preview.git";
 
 /** The lane and chat the cloud computer of `?mockCloudLaneMachine=1` reports. */
@@ -6092,6 +6129,12 @@ function mockCloudLaneRows(): { lanes: any[]; sessions: any[] } {
   const session = template
     ? { ...template, id: "cloud-chat-1", chatSessionId: "cloud-chat-1", laneId: lane.id, laneName: lane.name, title: "Checkout redesign", status: "running", runtimeState: "idle", endedAt: null, currentTurnStartedAt: null }
     : null;
+  // With mockCloudLaneMachine, exercise switching from Google sign-in to
+  // a Codex key or CLI on an already running Cloud computer.
+  if (session && browserMockFlag("mockCloudGemini")) {
+    session.toolType = "antigravity-chat";
+    session.resumeMetadata = { provider: "antigravity", model: "gemini-4-neon", modelId: "antigravity/gemini-4-neon", acpPermissionMode: "yolo", permissionMode: "full-auto" };
+  }
   return { lanes: [lane], sessions: session ? [session] : [] };
 }
 
@@ -6233,8 +6276,9 @@ function latestMockDoneEvent(events: any[]): any | null {
 }
 
 function fallbackMockModelForProvider(
-  provider: "claude" | "codex" | "copilot" | "cursor" | "droid" | "muse" | "opencode",
+  provider: ReturnType<typeof inferMockChatProvider>,
 ): string {
+  if (provider === "antigravity") return "gemini-4-neon";
   if (provider === "claude") return "sonnet";
   if (provider === "copilot") return "auto";
   if (provider === "codex") return DEFAULT_BROWSER_MOCK_CODEX_MODEL;
@@ -6245,8 +6289,9 @@ function fallbackMockModelForProvider(
 }
 
 function fallbackMockModelIdForProvider(
-  provider: "claude" | "codex" | "copilot" | "cursor" | "droid" | "muse" | "opencode",
+  provider: ReturnType<typeof inferMockChatProvider>,
 ): string {
+  if (provider === "antigravity") return "antigravity/gemini-4-neon";
   if (provider === "claude") return DEFAULT_BROWSER_MOCK_CLAUDE_MODEL;
   if (provider === "copilot") return "github-copilot/auto";
   if (provider === "codex") return DEFAULT_BROWSER_MOCK_CODEX_MODEL;
@@ -6432,6 +6477,7 @@ function mockAgentChatSummaryFromSession(session: any): any | null {
     fastMode: (session.resumeMetadata?.fastMode ?? session.resumeMetadata?.codexFastMode) === true,
     executionMode: session.resumeMetadata?.executionMode ?? null,
     permissionMode: session.resumeMetadata?.permissionMode ?? null,
+    acpPermissionMode: session.resumeMetadata?.acpPermissionMode ?? undefined,
     interactionMode: session.resumeMetadata?.interactionMode ?? null,
     claudePermissionMode:
       session.resumeMetadata?.claudePermissionMode ?? undefined,
@@ -6450,6 +6496,7 @@ function mockAgentChatSummaryFromSession(session: any): any | null {
     instanceId: session.resumeMetadata?.instanceId ?? undefined,
     presetId: session.resumeMetadata?.presetId ?? undefined,
     credentialId: session.resumeMetadata?.credentialId ?? undefined,
+    openCodeRecovery: session.resumeMetadata?.openCodeRecovery ?? undefined,
     cursorModeSnapshot: session.resumeMetadata?.cursorModeSnapshot ?? undefined,
     cursorModeId: session.resumeMetadata?.cursorModeId ?? null,
     cursorConfigValues: session.resumeMetadata?.cursorConfigValues ?? null,
@@ -6482,8 +6529,10 @@ function mockAgentChatSummaryFromSession(session: any): any | null {
   };
 }
 
-function listMockAgentChatSummaries(args: any = {}): any[] {
-  let rows = MOCK_SESSIONS.map(mockAgentChatSummaryFromSession).filter(
+function listMockAgentChatSummaries(args: any = {}, binding?: any): any[] {
+  const sessions = isMockCloudLaneBinding(binding) || (BROWSER_MOCK_CLOUD_LANE_MACHINE && args.laneId === "cloud-lane-checkout")
+    ? mockCloudLaneRows().sessions : MOCK_SESSIONS;
+  let rows = sessions.map(mockAgentChatSummaryFromSession).filter(
     (session): session is any => Boolean(session),
   );
   if (typeof args?.laneId === "string" && args.laneId.trim()) {
@@ -6519,12 +6568,12 @@ let MOCK_DELETED_CHATS: Array<{
   // These two went with the deleted "Thread Sharing Links" lane.
   {
     id: "deleted-chat-tsl-links",
-    title: "Share a thread as a link",
+    title: "Share a chat as a link",
     provider: "claude",
     sourceProvider: "claude",
     modelId: DEFAULT_BROWSER_MOCK_CLAUDE_MODEL,
     laneId: "lane-tsl",
-    laneName: "Thread Sharing Links",
+    laneName: "Chat Sharing Links",
     laneColor: "#a78bfa",
     laneExists: false,
     createdAt: mockDeletedChatHoursAgo(6),
@@ -6539,7 +6588,7 @@ let MOCK_DELETED_CHATS: Array<{
     sourceProvider: "codex",
     modelId: DEFAULT_BROWSER_MOCK_CODEX_MODEL,
     laneId: "lane-tsl",
-    laneName: "Thread Sharing Links",
+    laneName: "Chat Sharing Links",
     laneColor: "#a78bfa",
     laneExists: false,
     createdAt: mockDeletedChatHoursAgo(5),
@@ -8349,15 +8398,17 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         machines: [{ machineKey: "studio", label: "studio-mbp", checkedAt: now }],
         url: usageProviderAccountUrl("antigravity"),
       },
-      {
-        id: "antigravity:elsewhere:jo.martin@example.com",
-        provider: "antigravity",
-        email: "jo.martin@example.com",
-        machines: [{ machineKey: "win-desktop", label: "windows", checkedAt: new Date(Date.now() - 22 * 60_000).toISOString() }],
-        readingFrom: { machineKey: "win-desktop", label: "windows", checkedAt: new Date(Date.now() - 22 * 60_000).toISOString() },
-        notSignedInHere: true,
-        url: usageProviderAccountUrl("antigravity"),
-      },
+      ...(browserMockFlag("mockAntigravityPartialLimit")
+        ? []
+        : [{
+          id: "antigravity:elsewhere:jo.martin@example.com",
+          provider: "antigravity" as const,
+          email: "jo.martin@example.com",
+          machines: [{ machineKey: "win-desktop", label: "windows", checkedAt: new Date(Date.now() - 22 * 60_000).toISOString() }],
+          readingFrom: { machineKey: "win-desktop", label: "windows", checkedAt: new Date(Date.now() - 22 * 60_000).toISOString() },
+          notSignedInHere: true,
+          url: usageProviderAccountUrl("antigravity"),
+        }]),
       {
         id: "codex:dev@example.com",
         instanceId: "codex",
@@ -8456,14 +8507,25 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       { provider: "opencode", windowType: "weekly", accountId: "opencode:dev@example.com", percentUsed: 12, resetsAt: browserMockResetAt(4 * 86_400_000), resetsInMs: 4 * 86_400_000 },
       // Antigravity meters Gemini and Claude/GPT separately: four windows per
       // account, matching the real reader's `antigravity:<email>` attribution.
-      { provider: "antigravity", windowType: "weekly", label: "Weekly · Gemini", accountId: "antigravity:ada.lovelace@example.com", percentUsed: 21, resetsAt: browserMockResetAt(6 * 86_400_000 + 4 * 3_600_000), resetsInMs: 6 * 86_400_000 + 4 * 3_600_000, pacing: browserMockPacing(21, 18, 148) },
-      { provider: "antigravity", windowType: "five_hour", label: "5-hour · Gemini", accountId: "antigravity:ada.lovelace@example.com", percentUsed: 6, resetsAt: browserMockResetAt(3 * 3_600_000 + 30 * 60_000), resetsInMs: 3 * 3_600_000 + 30 * 60_000, pacing: browserMockPacing(6, 30, 3.5) },
-      { provider: "antigravity", windowType: "weekly", label: "Weekly · Claude & GPT", accountId: "antigravity:ada.lovelace@example.com", percentUsed: 0, resetsAt: browserMockResetAt(7 * 86_400_000), resetsInMs: 7 * 86_400_000, pacing: browserMockPacing(0, 5, 168) },
-      { provider: "antigravity", windowType: "five_hour", label: "5-hour · Claude & GPT", accountId: "antigravity:ada.lovelace@example.com", percentUsed: 0, resetsAt: browserMockResetAt(5 * 3_600_000), resetsInMs: 5 * 3_600_000, pacing: browserMockPacing(0, 5, 5) },
-      { provider: "antigravity", windowType: "weekly", label: "Weekly · Gemini", accountId: "antigravity:elsewhere:jo.martin@example.com", percentUsed: 91, resetsAt: browserMockResetAt(5 * 3_600_000 + 43 * 60_000), resetsInMs: 5 * 3_600_000 + 43 * 60_000, pacing: browserMockPacing(91, 95, 5.7) },
-      { provider: "antigravity", windowType: "five_hour", label: "5-hour · Gemini", accountId: "antigravity:elsewhere:jo.martin@example.com", percentUsed: 0, resetsAt: browserMockResetAt(4 * 3_600_000 + 54 * 60_000), resetsInMs: 4 * 3_600_000 + 54 * 60_000, pacing: browserMockPacing(0, 2, 4.9) },
-      { provider: "antigravity", windowType: "weekly", label: "Weekly · Claude & GPT", accountId: "antigravity:elsewhere:jo.martin@example.com", percentUsed: 100, resetsAt: browserMockResetAt(5 * 86_400_000 + 15 * 3_600_000), resetsInMs: 5 * 86_400_000 + 15 * 3_600_000, pacing: browserMockPacing(100, 22, 135) },
-      { provider: "antigravity", windowType: "five_hour", label: "5-hour · Claude & GPT", accountId: "antigravity:elsewhere:jo.martin@example.com", percentUsed: 100, resetsAt: browserMockResetAt(5 * 86_400_000 + 15 * 3_600_000), resetsInMs: 5 * 86_400_000 + 15 * 3_600_000, pacing: browserMockPacing(100, 22, 135) },
+      // `?mockAntigravityPartialLimit`: single account with Gemini headroom left
+      // while Claude & GPT hit 0%, exercising the partial-pool summary state.
+      ...(browserMockFlag("mockAntigravityPartialLimit")
+        ? [
+          { provider: "antigravity" as const, windowType: "weekly" as const, label: "Weekly · Gemini", accountId: "antigravity:ada.lovelace@example.com", percentUsed: 2, resetsAt: browserMockResetAt(3 * 86_400_000 + 18 * 3_600_000), resetsInMs: 3 * 86_400_000 + 18 * 3_600_000, pacing: browserMockPacing(2, 18, 90) },
+          { provider: "antigravity" as const, windowType: "five_hour" as const, label: "5-hour · Gemini", accountId: "antigravity:ada.lovelace@example.com", percentUsed: 15, resetsAt: browserMockResetAt(1 * 3_600_000 + 3 * 60_000), resetsInMs: 1 * 3_600_000 + 3 * 60_000, pacing: browserMockPacing(15, 79, 1.05) },
+          { provider: "antigravity" as const, windowType: "weekly" as const, label: "Weekly · Claude & GPT", accountId: "antigravity:ada.lovelace@example.com", percentUsed: 100, resetsAt: browserMockResetAt(2 * 86_400_000 + 22 * 3_600_000), resetsInMs: 2 * 86_400_000 + 22 * 3_600_000, pacing: browserMockPacing(100, 58, 70) },
+          { provider: "antigravity" as const, windowType: "five_hour" as const, label: "5-hour · Claude & GPT", accountId: "antigravity:ada.lovelace@example.com", percentUsed: 100, resetsAt: browserMockResetAt(2 * 86_400_000 + 22 * 3_600_000), resetsInMs: 2 * 86_400_000 + 22 * 3_600_000, pacing: browserMockPacing(100, 58, 70) },
+        ]
+        : [
+          { provider: "antigravity" as const, windowType: "weekly" as const, label: "Weekly · Gemini", accountId: "antigravity:ada.lovelace@example.com", percentUsed: 21, resetsAt: browserMockResetAt(6 * 86_400_000 + 4 * 3_600_000), resetsInMs: 6 * 86_400_000 + 4 * 3_600_000, pacing: browserMockPacing(21, 18, 148) },
+          { provider: "antigravity" as const, windowType: "five_hour" as const, label: "5-hour · Gemini", accountId: "antigravity:ada.lovelace@example.com", percentUsed: 6, resetsAt: browserMockResetAt(3 * 3_600_000 + 30 * 60_000), resetsInMs: 3 * 3_600_000 + 30 * 60_000, pacing: browserMockPacing(6, 30, 3.5) },
+          { provider: "antigravity" as const, windowType: "weekly" as const, label: "Weekly · Claude & GPT", accountId: "antigravity:ada.lovelace@example.com", percentUsed: 0, resetsAt: browserMockResetAt(7 * 86_400_000), resetsInMs: 7 * 86_400_000, pacing: browserMockPacing(0, 5, 168) },
+          { provider: "antigravity" as const, windowType: "five_hour" as const, label: "5-hour · Claude & GPT", accountId: "antigravity:ada.lovelace@example.com", percentUsed: 0, resetsAt: browserMockResetAt(5 * 3_600_000), resetsInMs: 5 * 3_600_000, pacing: browserMockPacing(0, 5, 5) },
+          { provider: "antigravity" as const, windowType: "weekly" as const, label: "Weekly · Gemini", accountId: "antigravity:elsewhere:jo.martin@example.com", percentUsed: 91, resetsAt: browserMockResetAt(5 * 3_600_000 + 43 * 60_000), resetsInMs: 5 * 3_600_000 + 43 * 60_000, pacing: browserMockPacing(91, 95, 5.7) },
+          { provider: "antigravity" as const, windowType: "five_hour" as const, label: "5-hour · Gemini", accountId: "antigravity:elsewhere:jo.martin@example.com", percentUsed: 0, resetsAt: browserMockResetAt(4 * 3_600_000 + 54 * 60_000), resetsInMs: 4 * 3_600_000 + 54 * 60_000, pacing: browserMockPacing(0, 2, 4.9) },
+          { provider: "antigravity" as const, windowType: "weekly" as const, label: "Weekly · Claude & GPT", accountId: "antigravity:elsewhere:jo.martin@example.com", percentUsed: 100, resetsAt: browserMockResetAt(5 * 86_400_000 + 15 * 3_600_000), resetsInMs: 5 * 86_400_000 + 15 * 3_600_000, pacing: browserMockPacing(100, 22, 135) },
+          { provider: "antigravity" as const, windowType: "five_hour" as const, label: "5-hour · Claude & GPT", accountId: "antigravity:elsewhere:jo.martin@example.com", percentUsed: 100, resetsAt: browserMockResetAt(5 * 86_400_000 + 15 * 3_600_000), resetsInMs: 5 * 86_400_000 + 15 * 3_600_000, pacing: browserMockPacing(100, 22, 135) },
+        ]),
     ],
     pacing: browserMockPacing(48, 42, 151),
     providerStatus: {
@@ -8868,7 +8930,10 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
   };
 
   const browserMockPersonalChats: any[] = browserMockSeedPersonalChats();
-  const browserMockDrafts: DraftEntry[] = [];
+  const browserMockDrafts: DraftEntry[] = browserMockSeedDrafts();
+  scheduleBrowserMockDraftsRemoteChange(browserMockDrafts);
+  scheduleBrowserMockAccountSwitch();
+  const browserMockDraftsWait = () => new Promise<void>((resolve) => { window.setTimeout(resolve, browserMockDraftsDelayMs()); });
 
   /**
    * Hold plain drafts at the same cap the runtime does, and never drop an
@@ -9359,8 +9424,12 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       const signedIn = new Map<string, string>(
         showcase ? [["HIGGSFIELD", new Date(Date.now() + 9 * 60 * 60 * 1000).toISOString()]] : [],
       );
-      const secretKey = (ref: { server: string; field: string; name: string }) =>
-        mcpSecretVaultKey(ref.server, ref.field === "header" ? "header" : "env", ref.name);
+      const owners = new Map<string, { name: string; connectionId?: string }>();
+      const secretKey = (ref: { server: string; connectionId?: string; field: string; name: string }) => {
+        const owner = { name: ref.server, connectionId: ref.connectionId };
+        owners.set(ref.server, owner);
+        return mcpSecretVaultKey(owner, ref.field === "header" ? "header" : "env", ref.name);
+      };
       const found = showcase
         ? [
             { name: "context7", transport: "stdio" as const, command: "npx", args: ["-y", "@upstash/context7-mcp@latest"], envNames: [], headerNames: [], providers: ["claude" as const, "antigravity" as const] },
@@ -9432,8 +9501,9 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
               if (showcase && name === "ProductHunt" && !signedIn.has(name)) {
                 return { server: name, state: "connected" as const, transport: "http" as const, toolCount: 34, signInOffered: true, toolsNeedingSignIn: 25, turnedAway: false, checkedAt: new Date().toISOString() };
               }
+              const headerPrefix = `${mcpSecretVaultKeyPrefix(owners.get(name) ?? name)}header/`;
               return signedIn.has(name) || [...held].some((key) =>
-                key.startsWith(`${mcpSecretVaultKeyPrefix(name)}header/`) && isMcpAuthHeaderName(key.slice(`${mcpSecretVaultKeyPrefix(name)}header/`.length)))
+                key.startsWith(headerPrefix) && isMcpAuthHeaderName(key.slice(headerPrefix.length)))
                 ? { server: name, state: "connected" as const, transport: "http" as const, toolCount: name === "InternalDocs" ? 18 : 12, signInOffered: false, toolsNeedingSignIn: null, turnedAway: false, checkedAt: new Date().toISOString() }
                 : { server: name, state: "needs-sign-in" as const, transport: "http" as const, checkedAt: new Date().toISOString() };
             }),
@@ -9458,13 +9528,13 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           return { ok: true as const, value: null };
         },
         syncWhere: async () => ({ ok: true as const, value: null }),
-        pruneSecrets: async (args: { server: string; keep: { envNames: string[]; headerNames: string[] } | null }) => {
+        pruneSecrets: async (args: { server: string; connectionId?: string; keep: { envNames: string[]; headerNames: string[] } | null }) => {
           const keep = new Set([
-            ...(args.keep?.envNames ?? []).map((name) => secretKey({ server: args.server, field: "env", name })),
-            ...(args.keep?.headerNames ?? []).map((name) => secretKey({ server: args.server, field: "header", name })),
+            ...(args.keep?.envNames ?? []).map((name) => secretKey({ server: args.server, connectionId: args.connectionId, field: "env", name })),
+            ...(args.keep?.headerNames ?? []).map((name) => secretKey({ server: args.server, connectionId: args.connectionId, field: "header", name })),
           ]);
           for (const key of [...held]) {
-            if (key.startsWith(mcpSecretVaultKeyPrefix(args.server)) && !keep.has(key)) held.delete(key);
+            if (key.startsWith(mcpSecretVaultKeyPrefix({ name: args.server, connectionId: args.connectionId })) && !keep.has(key)) held.delete(key);
           }
           return { ok: true as const, value: null };
         },
@@ -9779,8 +9849,8 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         if (BROWSER_MOCK_DEMO && !browserMockFirstRun()) return { ...state, completedAt: state.completedAt ?? new Date().toISOString() };
         // `?mockFirstRun` previews first-run setup on top of the gate.
         if (browserMockFirstRun()) return { ...state, completedAt: null, dismissedAt: null };
-        // The gate's previews and the ADE Cloud dashboard preview (`?mockCloud=`) skip the welcome.
-        return (browserMockGateState() || browserMockFlag("mockCloud")) && !state.completedAt && !state.dismissedAt
+        // The gate's previews and preview scenarios (`?mockCloud=`, `?mockDeleteUx=`) skip the welcome.
+        return (browserMockGateState() || browserMockFlag("mockCloud") || browserMockFlag("mockDeleteUx")) && !state.completedAt && !state.dismissedAt
           ? { ...state, dismissedAt: new Date().toISOString() }
           : state;
       },
@@ -10305,7 +10375,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           connectedAt: Date.now(),
           // The Studio froze just before this reconnect (from its hello).
           // `?mockHealthyMachines` leaves the freeze out.
-          ...(browserMockFlag("mockHealthyMachines")
+          ...(mockClaudePreview || browserMockFlag("mockHealthyMachines")
             ? {}
             : { hostStall: { durationMs: 12_400, endedAt: Date.now() - 2 * 60_000, loadAverage1m: 21.3, cpuCount: 8 } }),
           // ?mockStorageWait: a project folder there waits on a macOS permission prompt.
@@ -10669,6 +10739,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       },
     },
     ai: {
+      pinnedToolStatus: async (args: PinnedToolStatusArgs) => browserMockAgentSetupStatus(args),
       getProviderMachineSettings: async () => browserMockProviderMachineSettings,
       setProviderMachineSettings: async ({ patch }: ProviderMachineSettingsUpdate) => {
         browserMockProviderMachineSettings = {
@@ -11052,16 +11123,16 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           : [
               {
                 id: "auto-session-review",
-                name: "PR follow-up thread",
+                name: "PR follow-up chat",
                 description:
-                  "When a pull request changes, send a focused follow-up prompt to an automation-owned chat thread.",
+                  "When a pull request changes, send a focused follow-up prompt to an automation-owned chat.",
                 enabled: true,
                 mode: "review",
                 triggers: [{ type: "git.pr_updated", branch: "main" }],
                 trigger: { type: "git.pr_updated", branch: "main" },
                 execution: {
                   kind: "agent-session",
-                  session: { title: "PR follow-up thread" },
+                  session: { title: "PR follow-up chat" },
                 },
                 executor: { mode: "automation-bot" },
                 modelConfig: {
@@ -11270,7 +11341,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           provider: "claude",
           model: "Claude Sonnet 5",
           modelId: "anthropic/claude-sonnet-5",
-          title: "PR follow-up thread",
+          title: "PR follow-up chat",
           surface: "automation",
           automationId: "auto-session-review",
           automationRunId: "run-1",
@@ -11280,7 +11351,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           lastActivityAt: now,
           lastOutputPreview:
             "Summarized the latest PR update and suggested next review points.",
-          summary: "Automation-owned chat thread for PR follow-up work.",
+          summary: "Automation-owned chat for PR follow-up work.",
         },
         actions: [],
         ingressEvent: {
@@ -11452,10 +11523,11 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       listDeleted: async () => {
         const iso = (days: number) => new Date(Date.now() - days * 86_400_000).toISOString();
         return [
-          { id: "1794120000000-lane-tsl", laneId: "lane-tsl", laneName: "Thread Sharing Links", branchName: "ade/thread-sharing-links", commit: "c0ffee1", baseCommit: "decade1", uncommitted: true, kind: "deleted" as const, deletedAt: iso(0.01), expiresAt: iso(-29.99) },
+          { id: "1794120000000-lane-tsl", laneId: "lane-tsl", laneName: "Chat Sharing Links", branchName: "ade/thread-sharing-links", commit: "c0ffee1", baseCommit: "decade1", uncommitted: true, kind: "deleted" as const, deletedAt: iso(0.01), expiresAt: iso(-29.99) },
           { id: "1794000000000-lane-docs", laneId: "lane-docs", laneName: "docs refresh", branchName: "ade/docs-refresh-91aa", commit: "c0ffee2", baseCommit: "decade2", uncommitted: true, kind: "freed" as const, deletedAt: iso(9), expiresAt: iso(-21) },
         ];
       },
+      deleteGithubBranch: resolvedArg({ deleted: true }),
       // A restore brings the lane back with the chats that went with it.
       restoreDeleted: async (args: { id?: string } = {}) => {
         const laneId = String(args?.id ?? "").replace(/^\d+-/, "");
@@ -11524,19 +11596,23 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           generatedDataRemoved: true,
           warnings: [],
         },
-        unarchive: { lane: MOCK_LANES[0], worktreeRecreated: false }, delete: undefined, listDeleteProgress: [],
+        unarchive: { lane: MOCK_LANES[0], worktreeRecreated: false }, delete: { leftoverWorktree: null }, listDeleteProgress: [],
         cancelDelete: { cancelled: false, reason: "no active delete" }, cancelGitWrite: { cancelled: false },
         getDeleteRisk: {
           laneId: "mock",
           branchRef: null,
-          dirty: false,
+          dirty: true,
+          changedFileCount: 2,
           hasUnpushedCommits: false,
           unpushedCommitCount: 0,
-          remoteBranchExists: false,
-          activeChatCount: 0,
+          remoteBranchExists: true,
+          activeChatCount: 1,
           activePtyCount: 0,
           activeWatcherCount: 0,
           envInitialized: false,
+          canKeepChats: true,
+          canBindBranch: true,
+          canBindSessions: true,
         },
         openFolder: undefined, revealWorktree: undefined, revealLeftoverWorktree: undefined,
         deleteLeftoverWorktree: { removed: false },
@@ -11784,10 +11860,11 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       },
       readTranscriptTail: async (args: any = {}) => {
         const sessionId = String(args?.sessionId ?? "").trim();
-        const lines = getMockChatTranscriptEvents(sessionId).map((entry) =>
-          JSON.stringify(entry),
-        );
-        const raw = lines.join("\n");
+        // xterm hydrates from this tail. CLI cards arrive separately via listPendingInputs.
+        const cli = mockTrackedCliSession(sessionId);
+        const raw = cli
+          ? (cli.lastOutputPreview ?? "")
+          : getMockChatTranscriptEvents(sessionId).map((entry) => JSON.stringify(entry)).join("\n");
         const maxBytes = Number.isFinite(args?.maxBytes)
           ? Math.max(0, Math.floor(args.maxBytes))
           : raw.length;
@@ -11881,11 +11958,20 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           emit({ kind: "registry" });
           return { botId: id, sessionId: args.sessionId };
         },
-        registryWrite: async (write: BotRegistryChange) => {
+        registryWrite: async (write: BotRegistryRequest) => {
           const updatedAt = new Date().toISOString();
           const put = (key: string, value: unknown) => {
             rows = [...rows.filter((row) => row.key !== key), { scope: BOT_SETTING_SCOPE, key, value, updatedAt }];
           };
+          if (write.part === "create") {
+            const { record, home, brain, project } = write.value;
+            put(botSettingKey("home", write.botId), home);
+            if (project !== undefined) put(botSettingKey("project", write.botId), project);
+            if (brain) put(botSettingKey("brain", write.botId), brain);
+            put(botSettingKey("bot", write.botId), record);
+            emit({ kind: "registry" });
+            return { ok: true as const, value: true as const };
+          }
           if (write.part === "pins") {
             put(BOT_PINS_SETTING_KEY, write.value);
             emit({ kind: "registry" });
@@ -12299,7 +12385,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
     },
     agentChat: {
       codex: { listVoices: async () => ({ voices: ["cove", "juniper", "maple"], selected: null }) },
-      list: async (args: any = {}) => listMockAgentChatSummaries(args),
+      list: async (args: any = {}, binding?: any) => listMockAgentChatSummaries(args, binding),
       listDeleted: async (args: any = {}) => listMockDeletedChats(args),
       getDeletedDetail: async (args: any) => mockDeletedChatDetail(args),
       reopenDeleted: async (args: any) => reopenMockDeletedChat(args),
@@ -12324,8 +12410,18 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
             lastOutputPreview: null,
           };
         }
-        const session = MOCK_SESSIONS.find((row) => row.id === sessionId);
+        const session = BROWSER_MOCK_CLOUD_LANE_MACHINE && sessionId === "cloud-chat-1"
+          ? mockCloudLaneRows().sessions[0] : MOCK_SESSIONS.find((row) => row.id === sessionId);
         return mockAgentChatSummaryFromSession(session) ?? null;
+      },
+      listPendingInputs: async ({ sessionId }: { sessionId: string }) => {
+        if (!mockTrackedCliSession(sessionId)) return { requests: [] };
+        const pending = new Map<string, PendingInputRequest>();
+        for (const { event } of browserMockApplePlanCardEvents(sessionId, now) ?? []) {
+          if (event.type === "approval_request" && event.detail?.request) pending.set(event.itemId, event.detail.request);
+          if (event.type === "pending_input_resolved") pending.delete(event.itemId);
+        }
+        return { requests: [...pending.values()].filter((request) => !answeredCliCards.has(`${sessionId}:${request.itemId}`)) };
       },
       getFallbackChain: async (args: any = {}) => mockFallbackChainView(String(args?.sessionId ?? "")),
       setFallbackChain: async (args: any = {}) => setMockFallbackChain(args),
@@ -12357,7 +12453,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         setClaudeOutputStyle: { id: "mock", provider: "claude", claudeOutputStyle: "Default" }, listClaudeSessions: [],
         getClaudeSessionInfo: null, getClaudeSessionMessages: [], getMainTranscript: null, getSubagentTranscript: null,
         getContextUsage: null, rewindFiles: { canRewind: false, filesChanged: [], insertions: 0, deletions: 0, dryRun: true },
-        fileSearch: [], getTurnFileDiff: null, listSubagents: [], listPendingInputs: { requests: [] }, killDroidWorker: undefined,
+        fileSearch: [], getTurnFileDiff: null, listSubagents: [], killDroidWorker: undefined,
         getSessionCapabilities: {
           supportsSubagentInspection: false,
           supportsSubagentControl: false,
@@ -12438,11 +12534,17 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         },
       },
       drafts: {
-        list: async (_pin?: OpenProjectBinding | null) => browserMockDrafts.map((entry) => ({
-          ...entry,
-          attachments: entry.attachments?.map((attachment) => ({ ...attachment })),
-        })),
+        list: async (_pin?: OpenProjectBinding | null) => {
+          await browserMockDraftsWait();
+          if (browserMockDraftsListFails()) throw new Error("Could not reach this project's runtime.");
+          return browserMockDrafts.map((entry) => ({
+            ...entry,
+            attachments: entry.attachments?.map((attachment) => ({ ...attachment })),
+          }));
+        },
         create: async (args: DraftCreateArgs, _pin?: OpenProjectBinding | null) => {
+          await browserMockDraftsWait();
+          if (browserMockDraftsSaveFails()) throw new Error("The runtime did not answer. Your text is still in the composer.");
           const attachments = (args.attachments ?? []).map((attachment) => ({ ...attachment }));
           const entry: DraftEntry = {
             id: globalThis.crypto.randomUUID(),
@@ -12475,13 +12577,47 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           args: DraftUpdateArgs,
           _pin?: OpenProjectBinding | null,
         ): Promise<DraftEntry | null> => {
+          await browserMockDraftsWait();
+          if (browserMockDraftsEditFails()) throw new Error("The runtime did not answer. Your edit is still here.");
           const index = browserMockDrafts.findIndex((entry) => entry.id === args.id);
           if (index < 0) return null;
+          if (browserMockDraftsTakeEditConflict()) {
+            const raced = browserMockDrafts[index]!;
+            browserMockDrafts[index] = {
+              ...raced,
+              text: `${raced.text} (edited on the iPad)`,
+              updatedAt: new Date().toISOString(),
+            };
+            throw new Error("This draft changed on another device. Nothing was saved.");
+          }
           const current = browserMockDrafts[index]!;
+          const currentStatus = current.status ?? (current.kind === "scheduled" ? "scheduled" : "draft");
+          const currentUpdatedAt = current.updatedAt ?? current.createdAt;
+          if (currentStatus === "sending") {
+            throw new Error("This draft is currently being sent and cannot be changed right now.");
+          }
+          if (args.unschedule && currentStatus === "sent") {
+            throw new Error("This draft was already sent and cannot be unscheduled.");
+          }
+          if (!args.unschedule && args.schedule && currentStatus === "sent" && !(args.expectedStatus === "sent" && args.expectedUpdatedAt)) {
+            throw new Error("This draft was already sent. Refresh drafts before scheduling it again.");
+          }
+          if (args.expectedStatus && currentStatus !== args.expectedStatus) {
+            throw new Error(currentStatus === "sent"
+              ? "This draft was already sent and was not updated."
+              : `This draft changed while you were editing it (status is now ${currentStatus}). Refresh drafts and try again.`);
+          }
+          if (args.expectedUpdatedAt && currentUpdatedAt !== args.expectedUpdatedAt) {
+            throw new Error(currentStatus === "sent"
+              ? "This draft was already sent and was not updated."
+              : "This draft was updated elsewhere while you were editing it. Refresh drafts and try again.");
+          }
+          const prevMs = Date.parse(currentUpdatedAt);
+          const nextUpdatedAt = new Date(Math.max(Date.now(), Number.isFinite(prevMs) ? prevMs + 1 : 0)).toISOString();
           const next: DraftEntry = {
             ...current,
             ...(args.text === undefined ? {} : { text: args.text }),
-            updatedAt: new Date().toISOString(),
+            updatedAt: nextUpdatedAt,
             ...(args.unschedule
               ? { kind: "draft" as const, status: "draft" as const, scheduledAt: null }
               : args.schedule
@@ -12500,20 +12636,60 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           browserMockDrafts[index] = next;
           return next;
         },
-        sendNow: async ({ id }: { id: string }, _pin?: OpenProjectBinding | null) => {
-          const index = browserMockDrafts.findIndex((entry) => entry.id === id);
+        sendNow: async (args: DraftSendNowArgs, _pin?: OpenProjectBinding | null) => {
+          await browserMockDraftsWait();
+          const index = browserMockDrafts.findIndex((entry) => entry.id === args.id);
           if (index < 0) return { ok: false, error: "That draft is gone." };
+          const current = browserMockDrafts[index]!;
+          const currentStatus = current.status ?? (current.kind === "scheduled" ? "scheduled" : "draft");
+          const currentUpdatedAt = current.updatedAt ?? current.createdAt;
+          if (currentStatus === "sending") {
+            return { ok: false, error: "This send is already going out." };
+          }
+          if (currentStatus === "sent" && !(args.expectedStatus === "sent" && args.expectedUpdatedAt)) {
+            return { ok: false, error: "This draft was already sent." };
+          }
+          if (args.expectedStatus && currentStatus !== args.expectedStatus) {
+            return {
+              ok: false,
+              error: `This draft changed while you were viewing it (status is now ${currentStatus}). Refresh drafts and try again.`,
+            };
+          }
+          if (args.expectedUpdatedAt && currentUpdatedAt !== args.expectedUpdatedAt) {
+            return {
+              ok: false,
+              error: currentStatus === "sent"
+                ? "This draft was already sent."
+                : "This draft was updated elsewhere while you were viewing it. Refresh drafts and try again.",
+            };
+          }
+          const prevMs = Date.parse(currentUpdatedAt);
+          const nowIso = new Date(Math.max(Date.now(), Number.isFinite(prevMs) ? prevMs + 1 : 0)).toISOString();
+          browserMockDrafts[index] = {
+            ...current,
+            status: "sent",
+            firedAt: nowIso,
+            lastError: null,
+            updatedAt: nowIso,
+          };
           return { ok: true };
         },
         // Claim-first: the row is consumed and handed back, and a second claim
         // finds nothing — the same shape the real runtime returns.
         claim: async ({ id }: { id: string }, _pin?: OpenProjectBinding | null) => {
+          await browserMockDraftsWait();
           const index = browserMockDrafts.findIndex((entry) => entry.id === id);
           if (index < 0) return null;
+          const candidate = browserMockDrafts[index]!;
+          // Same refusal as `claimDraft`: an armed send is not an attachable draft.
+          if (candidate.kind === "scheduled" && candidate.status !== "sent" && candidate.status !== "cancelled") {
+            throw new Error("This is a scheduled send. Cancel its schedule before attaching it.");
+          }
           const [claimed] = browserMockDrafts.splice(index, 1);
           return claimed ? { ...claimed } : null;
         },
         delete: async ({ id }: { id: string }, _pin?: OpenProjectBinding | null) => {
+          await browserMockDraftsWait();
           const index = browserMockDrafts.findIndex((entry) => entry.id === id);
           if (index < 0) return false;
           browserMockDrafts.splice(index, 1);
@@ -12717,7 +12893,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         if (BROWSER_MOCK_DEMO) {
           titleBrowserMockDemoChat(args.sessionId, text);
           setBrowserMockDemoChatRunning(args.sessionId, true);
-          playDemoReply(args.sessionId, text, {
+          const reply = () => playDemoReply(args.sessionId, text, {
             emit: (sessionId, event) => {
               // A finished turn leaves the chat idle, as the host reports it.
               if (event.type === "done") setBrowserMockDemoChatRunning(sessionId, false);
@@ -12726,6 +12902,9 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
             startChild: startBrowserMockDemoChild,
             finishChild: finishBrowserMockDemoChild,
           });
+          // `?mockAgentSetup=1`: the turn first waits for the machine to get the agent.
+          const provider = String(MOCK_SESSIONS.find((row) => row.id === args.sessionId)?.toolType ?? "codex").replace(/-chat$/, "");
+          if (!browserMockAwaitAgentSetup(provider, (event) => emitBrowserMockChatEvent(args.sessionId, event, true), reply)) reply();
         }
       },
       // No live CLI here, so the Work input box always reaches a free prompt.
@@ -12827,13 +13006,16 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         browserMockDevicePick = { place, label: chosen?.label ?? place, scope };
         return { sessionId, kind, question: BROWSER_MOCK_DEVICE_QUESTION[kind], current: browserMockDevicePick, places: BROWSER_MOCK_DEVICE_PLACES[kind], scopes: ["chat", "lane", "project", "everywhere"], defaultScope: scope };
       },
-      respondToInput: async (args?: { requestId?: string }) => {
+      respondToInput: async (args?: { requestId?: string; sessionId?: string; itemId?: string }) => {
         const mode = browserMockPendingInputMode();
         if (mode === "slow") {
           await new Promise((resolve) => window.setTimeout(resolve, 4_000));
         } else if (mode === "fail") {
           await new Promise((resolve) => window.setTimeout(resolve, 600));
           throw new Error("Cloud computer failed to wake: connection timed out.");
+        }
+        if (args?.sessionId && args.itemId && mockTrackedCliSession(args.sessionId)) {
+          answeredCliCards.add(`${args.sessionId}:${args.itemId}`);
         }
         if (args?.requestId === "mock-asc-connect-card") {
           mockAppStoreCardResolved = true;
@@ -13203,6 +13385,8 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           capturedAt: now,
         },
       }),
+      // `?mockIosBooting`: a start never finishes, so the boot screen stays up.
+      ...(browserMockFlag("mockIosBooting") ? { deviceStart: () => new Promise<never>(() => {}) } : {}),
       runtimeList: resolved({
         runtimes: [
           {
@@ -13265,9 +13449,9 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       }),
       derivedDataList: async (args?: { measure?: boolean | null }) => browserMockDerivedDataList(args),
       derivedDataDelete: async (args: { paths: string[]; confirmedByUser: true }) => browserMockDerivedDataDelete(args),
-      // A running Expo preview, so the Apple pane's "Send to my iPhone" shows in the preview.
+      // A running Expo preview, so the Apple pane's "Send to my iPhone" shows in the preview (`?mockNoExpo`: none).
       expoPreviewStatus: resolvedArg({
-        servers: [{ laneId: "lane-1", projectDir: "/Users/demo/projects/daily-planner", port: 8081, pid: 4242, url: "http://127.0.0.1:8081", startedAt: new Date().toISOString() }],
+        servers: browserMockFlag("mockNoExpo") ? [] : [{ laneId: "lane-1", projectDir: "/Users/demo/projects/daily-planner", port: 8081, pid: 4242, url: "http://127.0.0.1:8081", startedAt: new Date().toISOString() }],
       }),
       expoSendToPhone: async () => {
         await new Promise((resolve) => setTimeout(resolve, 600));
@@ -13960,9 +14144,6 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           else delete account.onExtraUsage;
         }
         if (typeof args.settings?.smartBalance === "boolean") current.smartBalance = args.settings.smartBalance;
-        if (typeof args.settings?.autoStartWindows === "boolean") {
-          current.autoStartWindows = args.settings.autoStartWindows;
-        }
         return { ...current };
       },
       loginCommand: async (args: { id: string }) =>
@@ -13985,6 +14166,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         setDataSubscriptions: undefined,
       }),
       ...stubEvents<Ade["pty"]>("onData", "onExit"),
+      ...mockClaudeAuthTerminals(),
       getShellSettings: async () => ({ ...MOCK_TERMINAL_SHELL_SETTINGS }),
       setDefaultShell: async (args: { shellId?: string | null } | null | undefined) => {
         MOCK_TERMINAL_SHELL_SETTINGS.defaultShellId = args?.shellId ?? null;
@@ -15257,10 +15439,26 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
   applyBrowserMockProviderLogins(w.ade); // `?mockSignIns=`: ADE Cloud sign-ins
   applyBrowserMockComputerSignIns(w.ade); // `?mockWhere=`: sign-ins on each computer
   applyBrowserMockOpenCodeSignIn(w.ade); // `?mockOpenCode=1`: the providers inside OpenCode and their sign-ins
+  applyBrowserMockOpenCodeRecovery(w.ade, MOCK_SESSIONS); // `&mockOpenCodeRecovery=`: a chat that needs an OpenCode key
   applyBrowserMockConnectCard(w.ade); // `?mockConnect=`: how connecting from the chat card goes
   applyBrowserMockAntigravitySignIn(w.ade); // `?mockAntigravitySignIn=`: the Antigravity sign-in states
   applyBrowserMockTrackers(w.ade); // `?mockTracker=`: states of the Linear and Jira pages
-  applyBrowserMockCloud(w.ade); // `?mockCloud=`: the ADE Cloud dashboard
+  if (mockClaudePreview) {
+    const url = new URL(window.location.href);
+    if (mockClaudeLaunch) {
+      const launch = mockClaudeLaunchSnapshot();
+      browserMockChatLaunches.set(launch.launchId, launch);
+      // CLI launches have no synthetic chat row. Show the same lane setup
+      // event a parent chat gets, backed by the live launch in chatLaunch.list.
+      browserMockSentEvents.set(mockClaudeChatId, [{
+        sessionId: mockClaudeChatId, timestamp: launch.startedAt,
+        event: { type: "ade_card", ...buildLaneSetupCard(launch, Date.now()) },
+      }]);
+    }
+    url.searchParams.set("sessionId", mockClaudeChatId);
+    window.history.replaceState(window.history.state, "", url);
+  }
+  applyBrowserMockCloud(w.ade, MOCK_SESSIONS); // `?mockCloud=`: the ADE Cloud dashboard
   applyBrowserMockUpstream(w.ade); // `&mockUpstream=`: DAEX Upstream
   applyBrowserMockGithubConnect(w.ade); // `?mockGithubConnect=`: Connect GitHub and its repositories
   applyBrowserMockRestingScoutChat(w.ade);
@@ -15271,6 +15469,8 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
   applyBrowserMockToolsPane(w.ade, { sessions: MOCK_SESSIONS, emitChatEvent: emitBrowserMockChatEvent });
   // `?mockToolUse=`: the tools each session uses now (row, chat and CLI header marks).
   applyBrowserMockToolUse(w.ade, { sessions: MOCK_SESSIONS });
+  applyBrowserMockDeleteUx(w.ade, { lanes: MOCK_LANES, sessions: MOCK_SESSIONS }); // `?mockDeleteUx=1`: synthetic delete/manage UX fixture
+  applyBrowserMockLeadFooter({ sessions: MOCK_SESSIONS }); // `?mockLeadFooter=`: a Lead's working line
   void attachBrowserRuntimeBridge();
   if (browserMockBrainDownScenario() === "updating") {
     // After the mock project has opened; that open clears transition errors.

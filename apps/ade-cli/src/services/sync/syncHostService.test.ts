@@ -118,6 +118,14 @@ vi.mock("node:child_process", async (importOriginal) => {
   };
 });
 
+function resetSyncHostMocks() {
+  publishMock.mockReset();
+  spawnMock.mockReset();
+  bonjourDestroyMock.mockReset();
+  bonjourConstructorMock.mockReset();
+  spawnMock.mockImplementation(() => ({ kill: vi.fn(), once: vi.fn(), unref: vi.fn() }));
+}
+
 describe("resolveSyncHostInboundProjectScope", () => {
   it("keeps runtime-scoped envelopes projectless", () => {
     expect(resolveSyncHostInboundProjectScope("hello", "project-1", "project-1")).toEqual({
@@ -2707,6 +2715,7 @@ describe("sync host account authentication", () => {
     let releaseCatalog!: () => void;
     const catalogStarted = new Promise<void>((resolve) => { markCatalogStarted = resolve; });
     const catalogReleased = new Promise<void>((resolve) => { releaseCatalog = resolve; });
+    const project = createDiscoveryProject({ iconDataUrl: "data:image/png;base64,AA==" });
     const baseArgs = createHostArgs(projectRoot, []);
     const listener = createSharedSyncListener({ bindHost: "127.0.0.1" });
     const host = createSyncHostService({
@@ -2717,12 +2726,12 @@ describe("sync host account authentication", () => {
       sharedListener: listener,
       discoveryEnabled: false,
       projectCatalogProvider: {
-        listProjects: vi.fn(async () => {
+        listProjects: vi.fn(async (options?: { includeIcons?: boolean }) => {
           if (blockCatalog) {
             markCatalogStarted();
             await catalogReleased;
           }
-          return { projects: [] };
+          return { projects: [options?.includeIcons === false ? { ...project, iconDataUrl: null } : project] };
         }),
         prepareProjectConnection: vi.fn(),
       },
@@ -2750,6 +2759,7 @@ describe("sync host account authentication", () => {
         () => client?.envelopes.find((envelope) => envelope.type === "hello_ok"),
         "refreshable Relay hello_ok",
       );
+      expect(hello.payload).toMatchObject({ projects: [project] });
       const lease = (hello.payload as {
         relayAuthorization?: { challenge: string };
       }).relayAuthorization;
@@ -2784,7 +2794,8 @@ describe("sync host account authentication", () => {
       )).resolves.toMatchObject({ payload: { ok: true } });
       expect(client.envelopes.some((envelope) => envelope.requestId === "slow-catalog")).toBe(false);
       releaseCatalog();
-      await waitForEnvelope(client.envelopes, "project_catalog", "slow-catalog");
+      await expect(waitForEnvelope(client.envelopes, "project_catalog", "slow-catalog"))
+        .resolves.toMatchObject({ payload: { projects: [project] } });
     } finally {
       releaseCatalog();
       client?.ws.close();
@@ -4456,6 +4467,43 @@ describe("sync host account authentication", () => {
         }
       });
 
+      it("never lets a lane-share guest escalate to readArtifact or readArtifactRange on hosted or unbooted other projects", async () => {
+        const directory = fakeDirectory(grantsBody([grant()]));
+        const rights = laneSharePresetRights("collaborate");
+        rights.tools.file = true;
+        const executeFileRequest = vi.fn(async () => ({ ok: true }));
+        const env = await startGuestHost(directory, {
+          rights,
+          projectScopes: { getIfBooted: () => null },
+          executeFileRequest,
+        });
+        let guest: Awaited<ReturnType<typeof connectGuest>> | null = null;
+        try {
+          guest = await connectGuest(env.port, env.proof, directory);
+          expect(guest.first.type).toBe("hello_ok");
+          guest.client.ws.send(encodeSyncEnvelope({
+            type: "file_request",
+            requestId: "guest-hosted-artifact",
+            projectId: "project-1",
+            payload: { action: "readArtifact", args: { artifactId: "proof-1" } },
+          }));
+          guest.client.ws.send(encodeSyncEnvelope({
+            type: "file_request",
+            requestId: "guest-other-artifact",
+            projectId: "project-unbooted",
+            payload: { action: "readArtifactRange", args: { artifactId: "proof-2", offset: 0, length: 4 } },
+          }));
+          // Barrier command proves both file_request envelopes were processed and dropped without escalation.
+          expect(await runCommand(guest.client, "guest-barrier", "chat.getSummary", { sessionId: "session-shared" })).toMatchObject({
+            ok: true,
+          });
+          expect(guest.client.envelopes.some((entry) => entry.type === "file_response")).toBe(false);
+          expect(executeFileRequest).not.toHaveBeenCalled();
+        } finally {
+          await env.close([guest?.client ?? null]);
+        }
+      });
+
       it("counts the draft cap in one step: two drafts at once at the last free place make one", async () => {
         const directory = fakeDirectory(grantsBody([grant()]));
         const env = await startGuestHost(directory, { rights: laneSharePresetRights("suggest") });
@@ -5576,7 +5624,9 @@ describe("sync host account authentication", () => {
       action: "respondToInput" as const,
       result: { ok: true },
     }));
+    const onRemoteUse = vi.fn();
     const handler = createBrainProjectActionsSyncHandler({
+      onRemoteUse,
       logger: createDiscoveryLogger(),
       projectCatalogProvider: {
         listProjects: vi.fn(async () => ({ projects: [] })),
@@ -5592,7 +5642,7 @@ describe("sync host account authentication", () => {
       personalChatScope: {
         capabilities: vi.fn(() => ({
           version: 1 as const,
-          actions: ["createScheduledWork" as const, "respondToInput" as const],
+          actions: ["createScheduledWork" as const, "respondToInput" as const, "updateSession" as const],
           pushEvents: true,
         })),
         call: personalCall, answerCloudTierRequest: vi.fn(),
@@ -5627,54 +5677,35 @@ describe("sync host account authentication", () => {
         return client;
       };
 
+      const command = (client: Awaited<ReturnType<typeof connectPaired>>, payload: SyncCommandPayload) => {
+        client.ws.send(encodeSyncEnvelope({ type: "command", requestId: payload.commandId, payload }));
+        return waitForEnvelope(client.envelopes, "command_result", payload.commandId);
+      };
       const viewer = await connectPaired(viewerPeer, viewerSecret, "viewer-hello");
-      viewer.ws.send(encodeSyncEnvelope({
-        type: "command",
-        requestId: "viewer-scheduled",
-        payload: {
-          commandId: "viewer-scheduled",
-          action: "personalChats.createScheduledWork",
-          args: { sessionId: "p-1", prompt: "run" },
-        } satisfies SyncCommandPayload,
-      }));
-      await expect(waitForEnvelope(viewer.envelopes, "command_result", "viewer-scheduled"))
-        .resolves.toMatchObject({ payload: { ok: false, error: { code: "forbidden_command" } } });
-      expect(personalCall).not.toHaveBeenCalled();
-
-      viewer.ws.send(encodeSyncEnvelope({
-        type: "command",
-        requestId: "viewer-respond",
-        payload: {
-          commandId: "viewer-respond",
-          action: "personalChats.respondToInput",
-          args: { sessionId: "p-1", itemId: "item-1", answer: "1" },
-        } satisfies SyncCommandPayload,
-      }));
-      await expect(waitForEnvelope(viewer.envelopes, "command_result", "viewer-respond"))
-        .resolves.toMatchObject({ payload: { ok: true, result: { ok: true } } });
-      expect(personalCall).toHaveBeenLastCalledWith(
-        "respondToInput",
-        { sessionId: "p-1", itemId: "item-1", answer: "1" },
-        undefined,
-      );
-
       const controller = await connectPaired(controllerPeer, controllerSecret, "controller-hello");
-      controller.ws.send(encodeSyncEnvelope({
-        type: "command",
-        requestId: "controller-respond",
-        payload: {
-          commandId: "controller-respond",
-          action: "personalChats.respondToInput",
-          args: { sessionId: "p-1", itemId: "item-1", answer: "1" },
-        } satisfies SyncCommandPayload,
-      }));
-      await expect(waitForEnvelope(controller.envelopes, "command_result", "controller-respond"))
-        .resolves.toMatchObject({ payload: { ok: true, result: { ok: true } } });
-      expect(personalCall).toHaveBeenLastCalledWith(
-        "respondToInput",
-        { sessionId: "p-1", itemId: "item-1", answer: "1" },
-        { userClient: true },
-      );
+      const denied = { payload: { ok: false, error: { code: "forbidden_command" } } };
+      await expect(command(viewer, {
+        commandId: "viewer-scheduled", action: "personalChats.createScheduledWork",
+        args: { sessionId: "p-1", prompt: "run" },
+      })).resolves.toMatchObject(denied);
+      for (const client of [viewer, controller]) {
+        await expect(command(client, {
+          commandId: "reconnect", action: "personalChats.updateSession",
+          args: { sessionId: "p-1", modelId: "opencode/opencode/model", openCodeReconnect: {} },
+        })).resolves.toMatchObject(denied);
+      }
+      expect(personalCall).not.toHaveBeenCalled();
+      expect(onRemoteUse).not.toHaveBeenCalled();
+
+      const answer = { sessionId: "p-1", itemId: "item-1", answer: "1" };
+      for (const client of [viewer, controller]) {
+        await expect(command(client, {
+          commandId: "respond", action: "personalChats.respondToInput", args: answer,
+        })).resolves.toMatchObject({ payload: { ok: true, result: { ok: true } } });
+        expect(personalCall).toHaveBeenLastCalledWith(
+          "respondToInput", answer, client === controller ? { userClient: true } : undefined,
+        );
+      }
     } finally {
       for (const client of clients) client.close();
       await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -5953,17 +5984,10 @@ describe("createSyncHostService LAN discovery", () => {
   it("retries LAN announcement with a default-export Bonjour constructor after an invalid export without module reset", async () => {
     const { projectRoot, cleanup } = createTempProjectRoot();
     const defaultPublish = vi.fn(() => ({ on: vi.fn(), stop: vi.fn() }));
-    const defaultDestroy = vi.fn();
     const defaultCtor = vi.fn(function () {
-      return {
-        publish: defaultPublish,
-        destroy: defaultDestroy,
-      };
+      return { publish: defaultPublish, destroy: vi.fn() };
     });
-    const bonjourModuleState: { Bonjour?: unknown; default?: unknown } = {
-      Bonjour: undefined,
-      default: undefined,
-    };
+    const bonjourModuleState: { Bonjour?: unknown; default?: unknown } = {};
     const previousBindHost = process.env.ADE_SYNC_BIND_HOST;
     let host: ReturnType<typeof createSyncHostService> | null = null;
 
@@ -5973,16 +5997,15 @@ describe("createSyncHostService LAN discovery", () => {
       process.env.ADE_SYNC_BIND_HOST = "0.0.0.0";
       vi.resetModules();
       vi.doMock("bonjour-service", () => ({
-        get Bonjour() {
-          return bonjourModuleState.Bonjour;
-        },
-        get default() {
-          return bonjourModuleState.default;
-        },
+        get Bonjour() { return bonjourModuleState.Bonjour; },
+        get default() { return bonjourModuleState.default; },
       }));
 
       const { createSyncHostService: createFreshSyncHostService } = await import("./syncHostService");
-      const hostArgs = createHostArgs(projectRoot, [createDiscoveryProject({ id: "project-1" })]);
+      const hostArgs = createHostArgs(projectRoot, [
+        createDiscoveryProject({ id: "project-2", displayName: "Shared, name" }),
+        createDiscoveryProject({ id: "project-1", displayName: "Local" }),
+      ]);
       host = createFreshSyncHostService({
         ...hostArgs,
         port: 0,
@@ -6018,9 +6041,13 @@ describe("createSyncHostService LAN discovery", () => {
           type: "ade-sync",
           protocol: "tcp",
           port,
+          txt: expect.objectContaining({ projects: "project-2,project-1", projectNames: "Shared name,Local", projectCount: "2" }),
         }));
       });
       expect(defaultCtor).toHaveBeenCalledTimes(1);
+      expect(hostArgs.projectCatalogProvider.listProjects).toHaveBeenCalledWith({ includeIcons: false });
+      await host.broadcastProjectCatalog();
+      expect(hostArgs.projectCatalogProvider.listProjects).toHaveBeenLastCalledWith();
     } finally {
       if (host) {
         await host.dispose();
@@ -6229,13 +6256,7 @@ async function openPeerHello(
 }
 
 describe("connection-attempt arbitration", () => {
-  beforeEach(() => {
-    publishMock.mockReset();
-    spawnMock.mockReset();
-    bonjourDestroyMock.mockReset();
-    bonjourConstructorMock.mockReset();
-    spawnMock.mockImplementation(() => ({ kill: vi.fn(), once: vi.fn(), unref: vi.fn() }));
-  });
+  beforeEach(resetSyncHostMocks);
 
   function createAttemptHost(projectRoot: string) {
     const base = createHostArgs(projectRoot, []);
@@ -6428,13 +6449,7 @@ describe("connection-attempt arbitration", () => {
 });
 
 describe("CTO-gated Linear sync commands", () => {
-  beforeEach(() => {
-    publishMock.mockReset();
-    spawnMock.mockReset();
-    bonjourDestroyMock.mockReset();
-    bonjourConstructorMock.mockReset();
-    spawnMock.mockImplementation(() => ({ kill: vi.fn(), once: vi.fn(), unref: vi.fn() }));
-  });
+  beforeEach(resetSyncHostMocks);
 
   it("advertises them as optional capabilities and forbids the connection writes to a viewer", async () => {
     const { projectRoot, cleanup } = createTempProjectRoot();
@@ -6536,11 +6551,14 @@ describe("CTO-gated Linear sync commands", () => {
         features?: { commandRouting?: { actions?: SyncRemoteCommandDescriptor[] } };
       })?.features?.commandRouting?.actions ?? [];
 
-      // A pasted Linear token is host-local (C12-sec); a disconnect is a
-      // controller's. Both stay advertised: clients hide what the policy refuses.
+      // A change of a Linear or Jira connection, or of a Jira issue, is a
+      // controller's. All stay advertised: clients hide what the policy refuses.
+      const TRACKER_PERSON_WRITES = [
+        "cto.setLinearToken", "cto.clearLinearToken", "jira.connect", "jira.disconnect",
+        "jira.addComment", "jira.updateIssue", "jira.transitionIssue", "jira.createIssue",
+      ];
       const viewerBlockedActions = new Set<string>([
-        "cto.setLinearToken",
-        "cto.clearLinearToken", "jira.connect", "jira.disconnect",
+        ...TRACKER_PERSON_WRITES,
         // Creating or destroying the lane's display is a host mutation, and
         // takeover posts real CGEvents there: a read-only viewer never gets to
         // make either. A record-backed browser/phone controller may, which is
@@ -6663,7 +6681,7 @@ describe("CTO-gated Linear sync commands", () => {
         "appStoreConnect.setProjectTeam",
       ]);
       const controllerAllowedActions = new Set<string>([
-        "cto.clearLinearToken", "jira.connect", "jira.disconnect",
+        ...TRACKER_PERSON_WRITES,
         "appStoreConnect.connect",
         "appStoreConnect.verify",
         "appStoreConnect.disconnect",
@@ -6775,15 +6793,18 @@ describe("CTO-gated Linear sync commands", () => {
       // Every command goes out before any result is awaited: one at a time,
       // each round trip paid a poll interval, seconds across the whole list.
       const sent: Array<{ requestId: string; viewerBlocked: boolean }> = [];
-      for (const action of [...MOBILE_SYNC_OPTIONAL_REMOTE_COMMAND_ACTIONS, "jira.connect", "jira.disconnect"]) {
+      for (const action of new Set([...MOBILE_SYNC_OPTIONAL_REMOTE_COMMAND_ACTIONS, ...TRACKER_PERSON_WRITES])) {
         // `apple.*` is registered only by a runtime that built a simulator
         // service — which this fixture does not, and a Windows brain never
         // will. `android.*` is the same: only a runtime with an emulator
         // service registers it. Their absence is exactly what feature
         // detection is for, so asserting them here would be asserting the fixture.
         if (action.startsWith("apple.") || action.startsWith("android.")) continue;
-        const viewerBlocked = viewerBlockedActions.has(action);
-        const controllerAllowed = controllerAllowedActions.has(action);
+        // Account lists and sign-in status can expose private identities.
+        const privateAccount = action.startsWith("ai.copilotAccounts") || action.startsWith("ai.opencode")
+          || action === "ai.setOpencodeProviderKey" || action === "ai.clearOpencodeProviderKey";
+        const viewerBlocked = privateAccount || viewerBlockedActions.has(action);
+        const controllerAllowed = privateAccount || controllerAllowedActions.has(action);
         // Optional actions answered by the runtime's own stores rather than a
         // project service are registered at runtime scope; the phone sees the
         // scope in the descriptor either way.
@@ -6794,11 +6815,8 @@ describe("CTO-gated Linear sync commands", () => {
           "cloud.read",
           "cloud.write",
           "cloud.respondExternalApproval",
-          // An agent's sign-in lands in the machine's home, never a project.
-          "ai.cliLoginStart",
-          "ai.cliLoginStatus",
-          "ai.cliLoginSubmitCode",
-          "ai.cliLoginCancel",
+          // Agent and OpenCode sign-ins are machine-local.
+          "ai.cliLoginStart", "ai.cliLoginStatus", "ai.cliLoginSubmitCode", "ai.cliLoginCancel",
           "ai.antigravitySignInStart",
           "ai.antigravitySignInStatus",
           "ai.antigravitySignInComplete",
@@ -6810,7 +6828,7 @@ describe("CTO-gated Linear sync commands", () => {
         // Provider accounts are machine-wide config homes, never a project's;
         // an update is the machine's.
         // The App Store Connect key is the account's too.
-        const scope = RUNTIME_SCOPED_OPTIONAL_ACTIONS.has(action) || action.startsWith("providerAccounts.") || action.startsWith("providerLogins.") || action.startsWith("machine.") || action.startsWith("appStoreConnect.")
+        const scope = privateAccount || RUNTIME_SCOPED_OPTIONAL_ACTIONS.has(action) || action.startsWith("providerAccounts.") || action.startsWith("providerLogins.") || action.startsWith("machine.") || action.startsWith("appStoreConnect.")
           ? "runtime"
           : "project";
         // Policy shape varies (lifecycle mutations are additionally queueable);
@@ -7001,13 +7019,7 @@ describe("initial hydration priority", () => {
 });
 
 describe("outbound changeset ack retries", () => {
-  beforeEach(() => {
-    publishMock.mockReset();
-    spawnMock.mockReset();
-    bonjourDestroyMock.mockReset();
-    bonjourConstructorMock.mockReset();
-    spawnMock.mockImplementation(() => ({ kill: vi.fn(), once: vi.fn(), unref: vi.fn() }));
-  });
+  beforeEach(resetSyncHostMocks);
 
   function createControlledChangesetHost(
     projectRoot: string,
@@ -7425,13 +7437,7 @@ describe("outbound changeset ack retries", () => {
 });
 
 describe("mobile command result ledger", () => {
-  beforeEach(() => {
-    publishMock.mockReset();
-    spawnMock.mockReset();
-    bonjourDestroyMock.mockReset();
-    bonjourConstructorMock.mockReset();
-    spawnMock.mockImplementation(() => ({ kill: vi.fn(), once: vi.fn(), unref: vi.fn() }));
-  });
+  beforeEach(resetSyncHostMocks);
 
   it("persists chat.send results so restart replays do not duplicate messages", async () => {
     const { projectRoot, cleanup } = createTempProjectRoot();
@@ -7520,13 +7526,7 @@ describe("mobile command result ledger", () => {
 });
 
 describe("paired-client product analytics consent", () => {
-  beforeEach(() => {
-    publishMock.mockReset();
-    spawnMock.mockReset();
-    bonjourDestroyMock.mockReset();
-    bonjourConstructorMock.mockReset();
-    spawnMock.mockImplementation(() => ({ kill: vi.fn(), once: vi.fn(), unref: vi.fn() }));
-  });
+  beforeEach(resetSyncHostMocks);
 
   it("binds analytics identity to the peer and permanently suppresses opted-out usage rows from export", async () => {
     const { projectRoot, cleanup } = createTempProjectRoot();
@@ -7757,13 +7757,7 @@ describe("paired-client product analytics consent", () => {
 });
 
 describe("inbound changeset_batch guards", () => {
-  beforeEach(() => {
-    publishMock.mockReset();
-    spawnMock.mockReset();
-    bonjourDestroyMock.mockReset();
-    bonjourConstructorMock.mockReset();
-    spawnMock.mockImplementation(() => ({ kill: vi.fn(), once: vi.fn(), unref: vi.fn() }));
-  });
+  beforeEach(resetSyncHostMocks);
 
   function makePeerChange(table: string, dbVersion: number, seq: number, val = `value-${seq}`): CrsqlChangeRow {
     return {
@@ -8108,13 +8102,7 @@ describe("inbound changeset_batch guards", () => {
 });
 
 describe("sync host handoff over a shared listener", () => {
-  beforeEach(() => {
-    publishMock.mockReset();
-    spawnMock.mockReset();
-    bonjourDestroyMock.mockReset();
-    bonjourConstructorMock.mockReset();
-    spawnMock.mockImplementation(() => ({ kill: vi.fn(), once: vi.fn(), unref: vi.fn() }));
-  });
+  beforeEach(resetSyncHostMocks);
 
   function makeHostChange(dbVersion: number, seq: number): CrsqlChangeRow {
     return {
@@ -9157,13 +9145,7 @@ describe("shared listener waitUntilListening loopback verdict", () => {
 });
 
 describe("sync host reliability guards", () => {
-  beforeEach(() => {
-    publishMock.mockReset();
-    spawnMock.mockReset();
-    bonjourDestroyMock.mockReset();
-    bonjourConstructorMock.mockReset();
-    spawnMock.mockImplementation(() => ({ kill: vi.fn(), once: vi.fn(), unref: vi.fn() }));
-  });
+  beforeEach(resetSyncHostMocks);
 
   function createReliabilityHost(
     projectRoot: string,
@@ -9991,13 +9973,7 @@ describe("sync host reliability guards", () => {
 });
 
 describe("chat_subscribe snapshots", () => {
-  beforeEach(() => {
-    publishMock.mockReset();
-    spawnMock.mockReset();
-    bonjourDestroyMock.mockReset();
-    bonjourConstructorMock.mockReset();
-    spawnMock.mockImplementation(() => ({ kill: vi.fn(), once: vi.fn(), unref: vi.fn() }));
-  });
+  beforeEach(resetSyncHostMocks);
 
   it("holds live pumping behind a slow snapshot and replays only concurrent appends after the ack", async () => {
     const { projectRoot, cleanup } = createTempProjectRoot();
@@ -10538,13 +10514,7 @@ describe("terminal byte-offset streaming, history paging, and resize ownership",
   const TRANSCRIPT_CONTENT = "0123456789".repeat(500);
   const SCREEN_CSI = "\x1b[?1049h\x1b[Hhello";
 
-  beforeEach(() => {
-    publishMock.mockReset();
-    spawnMock.mockReset();
-    bonjourDestroyMock.mockReset();
-    bonjourConstructorMock.mockReset();
-    spawnMock.mockImplementation(() => ({ kill: vi.fn(), once: vi.fn(), unref: vi.fn() }));
-  });
+  beforeEach(resetSyncHostMocks);
 
   function createTerminalHost(
     projectRoot: string,
@@ -10623,6 +10593,7 @@ describe("terminal byte-offset streaming, history paging, and resize ownership",
         resizeBySessionId,
         restoreDesktopSizeBySessionId,
         hasLivePty,
+        getLivePtyId: () => "pty-1",
         readScreenSnapshot,
         enrichSessions: (rows: unknown[]) => rows,
       },
@@ -10827,7 +10798,7 @@ describe("terminal byte-offset streaming, history paging, and resize ownership",
       resolveSnapshot({ data: `${TRANSCRIPT_CONTENT}!`, startOffset: 0, endOffset: 5_001 });
 
       const snapshot = await nextResponse(client.envelopes, "terminal_snapshot", "covered-subscribe");
-      expect(snapshot.payload).toMatchObject({ transcript: `${TRANSCRIPT_CONTENT}!`, endOffset: 5_001 });
+      expect(snapshot.payload).toMatchObject({ ptyId: "pty-1", transcript: `${TRANSCRIPT_CONTENT}!`, endOffset: 5_001 });
       await new Promise((resolve) => setTimeout(resolve, 25));
       expect(client.envelopes.filter((envelope) => envelope.type === "terminal_data")).toEqual([]);
     } finally {

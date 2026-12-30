@@ -22,7 +22,7 @@ export type CloudSignInStepWords = {
   instruction: string | null;
   /** What changed or failed, from the computer; shown whenever set. */
   reason: string | null;
-  /** "You have 30 minutes.", from `expiresAt`, rounded down; null without one or once it passed. */
+  /** "You have 15 minutes.", from `expiresAt`, rounded down; null without one or once it passed. */
   timeLeft: string | null;
   /** The server's cost line, as sent. */
   charge: string | null;
@@ -41,6 +41,11 @@ export const CLOUD_SIGN_IN_FREE_MODEL_NOTE = "The model is free with ads. The co
 /** The same note for OpenCode Zen's free model, which the step offers when DAEX Free Models can't take the chat: no ads. */
 export const CLOUD_SIGN_IN_ZEN_MODEL_NOTE = "The model is free. The computer is charged as usual, from when this wait started.";
 
+function terminalCountdown(expiresAt: number, now: number): string {
+  const left = Math.max(0, Math.ceil((expiresAt - now) / 1000));
+  return Math.floor(left / 60) + ":" + String(left % 60).padStart(2, "0") + " left";
+}
+
 function timeLeftOf(expiresAt: number | null | undefined, now: number): string | null {
   if (expiresAt == null || !Number.isFinite(expiresAt)) return null;
   const minutes = Math.floor((expiresAt - now) / 60_000);
@@ -58,14 +63,17 @@ export function cloudSignInStepWords(signIn: CloudSignInStepFacts, now: number, 
   // The banner can repeat a device code separately from the copy button.
   const codeHidden = hideDeviceCode && Boolean(signIn.userCode);
   const pastes = signIn.needsPastedCode === true && Boolean(signIn.jobId);
-  const instruction = signIn.userCode
+  const terminal = signIn.kind === "terminal" || signIn.provider === "claude" || signIn.provider === "codex";
+  const instruction = terminal
+    ? signIn.provider === "codex"
+      ? "Use your ChatGPT or Codex subscription on this computer."
+      : "Use your Claude subscription on this computer."
+    : signIn.userCode
     ? codeHidden ? "Copy the code and enter it on the sign-in page." : `Open the page and type this code: ${signIn.userCode}`
     : pastes
-      ? signIn.provider === "claude"
-        ? "Open sign-in, then paste the code it shows here. It needs a Claude subscription."
-        : "Open sign-in, then paste the code it shows here."
+      ? "Open sign-in, then paste the code it shows here."
       : null;
-  const rawReason = signIn.reason?.trim() || null;
+  const rawReason = terminal ? null : signIn.reason?.trim() || null;
   // Keep fixed recovery instructions. Other provider output can repeat
   // a previous or reformatted code, even with no separate userCode.
   const instructionOnly = !signIn.userCode && (signIn.kind === "api_key" || signIn.kind === "desktop");
@@ -76,14 +84,16 @@ export function cloudSignInStepWords(signIn: CloudSignInStepFacts, now: number, 
     title: `Sign in to ${signIn.label} to start the chat`,
     instruction,
     reason,
-    detail: reason && signIn.userCode && !codeHidden ? `${reason} The new code: ${signIn.userCode}` : [reason, instruction].filter(Boolean).join(" ") || null,
-    timeLeft: timeLeftOf(signIn.expiresAt, now),
+    detail: !terminal && reason && signIn.userCode && !codeHidden ? `${reason} The new code: ${signIn.userCode}` : [reason, instruction].filter(Boolean).join(" ") || null,
+    timeLeft: terminal && signIn.expiresAt != null
+      ? terminalCountdown(signIn.expiresAt, now)
+      : timeLeftOf(signIn.expiresAt, now),
     charge: signIn.charge?.sentence?.trim() || null,
     freeModelButton: signIn.freeModel ? `Start with ${signIn.freeModel.label} instead` : null,
     freeModelNote: signIn.freeModel
       ? isAdeFreeModelId(signIn.freeModel.modelId) ? CLOUD_SIGN_IN_FREE_MODEL_NOTE : CLOUD_SIGN_IN_ZEN_MODEL_NOTE
       : null,
-    ownComputer: signIn.ownComputer
+    ownComputer: !terminal && signIn.ownComputer && signIn.provider !== "antigravity"
       ? `Signed in on your own computer? Turn on Share my sign-ins in Settings › ${BRAND.CLOUD_NAME}, and this step goes away.`
       : null,
   };

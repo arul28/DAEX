@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import type { OpenCodeCloudReadiness } from "../../../shared/types/config";
 import { claudeCredentialsFileHasLogin } from "../ai/providerCredentialSources";
-import { claudeConfigHome } from "../shared/providerConfigHomes";
+import { baseClaudeLoginHome, claudeConfigHome } from "../shared/providerConfigHomes";
 import { claudeAccountCandidatePaths } from "../usage/providerAccountIdentity";
 
 /**
@@ -90,21 +90,20 @@ function awsProfileReadiness(profile: string | undefined): OpenCodeCloudReadines
   return {
     state: "needs_login",
     detail: `AWS profile ${name} is not set up on this computer.`,
-    command: `aws configure sso --profile ${name}`,
+    command: /^[\w.@+=,-]+$/.test(name) ? `aws configure sso --profile ${name}` : "aws configure sso",
   };
 }
 
 /**
  * OpenCode's Claude Agent runs Claude Code with this machine's own Claude
- * login: a key or token in the environment, the credentials file `claude auth
+ * login: the credentials file `claude auth
  * login` writes (Linux, Windows), or, on macOS where the token is in the
  * Keychain, the signed-in account Claude records in `.claude.json`.
  */
 function claudeLoginReadiness(): OpenCodeCloudReadiness {
-  if (process.env.ANTHROPIC_API_KEY?.trim() || process.env.CLAUDE_CODE_OAUTH_TOKEN?.trim()) {
-    return { state: "ready", detail: "Using the Claude key in this computer's environment." };
-  }
-  if (claudeCredentialsFileHasLogin(path.join(claudeConfigHome(), ".credentials.json"))) {
+  // A DAEX key or an injected token is not evidence of a native Claude login.
+  const home = baseClaudeLoginHome() ?? claudeConfigHome();
+  if (claudeCredentialsFileHasLogin(path.join(home, ".credentials.json"))) {
     return { state: "ready", detail: "Signed in with claude auth login on this computer." };
   }
   for (const candidate of claudeAccountCandidatePaths()) {

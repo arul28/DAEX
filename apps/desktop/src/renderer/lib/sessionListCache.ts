@@ -1,4 +1,4 @@
-import type { ListSessionsArgs, OpenProjectBinding, TerminalSessionSummary } from "../../shared/types";
+import type { ListSessionsArgs, OpenProjectBinding, SavedListOptions, TerminalSessionSummary } from "../../shared/types";
 import type { SessionWorkGroup } from "../../shared/workGroups";
 import { normalizeSettledCursor } from "../../shared/sessionPagination";
 import { isChatToolType } from "../../shared/sessionSpawnNesting";
@@ -8,6 +8,7 @@ import {
   selectActiveProjectStateKey,
   useAppStore,
 } from "../state/appStore";
+import { isWebClientMode } from "./webClientMode";
 import { deleteAccountOwnedKeys, registerAccountOwnedCache } from "../state/accountOwnedCaches";
 
 type SessionToolType = NonNullable<ListSessionsArgs["toolTypes"]>[number];
@@ -30,8 +31,10 @@ export const WORK_SESSION_LIST_QUERY: Readonly<ListSessionsArgs> = Object.freeze
   settledLimit: 60,
   includeArchived: false,
   excludeSettledSubagents: true,
+  rollUpFinishedSubagents: true,
 });
 const cache = new Map<string, CacheEntry>();
+const savedRowsTried = new Set<string>();
 const inFlightSessionGet = new Map<string, Promise<TerminalSessionSummary | null>>();
 type SessionListCacheScope = {
   projectRoot?: string | null;
@@ -56,6 +59,7 @@ function normalizeArgs(args?: ListSessionsArgs): ListSessionsArgs {
   }
   if (args.includeArchived === false) normalized.includeArchived = false;
   if (args.openOnly === true) normalized.openOnly = true;
+  if (args.rollUpFinishedSubagents === true) normalized.rollUpFinishedSubagents = true;
   if (args.excludeSettledSubagents === true) normalized.excludeSettledSubagents = true;
   if (args.settledOnly === true) normalized.settledOnly = true;
   const normalizedCursor = normalizeSettledCursor(args.settledBefore);
@@ -87,6 +91,7 @@ function cacheKey(args: ListSessionsArgs | undefined, pin: OpenProjectBinding): 
     includeArchived: normalized.includeArchived ?? null,
     openOnly: normalized.openOnly ?? null,
     settledLimit: normalized.settledLimit ?? null,
+    rollUpFinishedSubagents: normalized.rollUpFinishedSubagents ?? null,
     excludeSettledSubagents: normalized.excludeSettledSubagents ?? null,
     settledOnly: normalized.settledOnly ?? null,
     settledBefore: normalized.settledBefore ?? null,
@@ -124,7 +129,7 @@ function sliceRows(rows: TerminalSessionSummary[], limit: number | null): Termin
 /** `pin`: the machine whose sessions to list. Null: none is online, so the list is empty. */
 export async function listSessionsCached(
   args: ListSessionsArgs | undefined,
-  options: { force?: boolean; ttlMs?: number } | undefined,
+  options: ({ force?: boolean; ttlMs?: number } & SavedListOptions) | undefined,
   pin: OpenProjectBinding | null,
 ): Promise<TerminalSessionSummary[]> {
   if (!pin) return [];
@@ -132,6 +137,16 @@ export async function listSessionsCached(
   // under the head key or retain a second copy of every page in this cache.
   if (args?.workPage) return window.ade.sessions.list(args, pin, { authoritative: true });
   const key = cacheKey(args, pin);
+  // Only the web client saves rows, and only a list's first read shows them.
+  // That one answer goes to its caller alone: a read that needs the host's
+  // rows must not take it from this cache.
+  if (options?.allowSaved && isWebClientMode() && !savedRowsTried.has(key)) {
+    savedRowsTried.add(key);
+    return sliceRows(
+      await window.ade.sessions.list(normalizeArgs(args), pin, { allowSaved: true }),
+      requestedLimit(args),
+    );
+  }
   const ttlMs = options?.ttlMs ?? DEFAULT_SESSION_LIST_TTL_MS;
   const limit = requestedLimit(args);
   const now = Date.now();
@@ -297,6 +312,7 @@ export function patchSessionListCacheRow(
       openOnly?: boolean | null;
       settledLimit?: number | null;
       excludeSettledSubagents?: boolean | null;
+      rollUpFinishedSubagents?: boolean | null;
       settledOnly?: boolean | null;
       toolTypes?: string[] | null;
     };
@@ -333,7 +349,8 @@ export function patchSessionListCacheRow(
         parsed.excludeSettledSubagents === true
         && parsed.laneId == null
         && parsed.chatSessionId == null
-        && isSettledNestedSubagentSession(session)
+        && (isSettledNestedSubagentSession(session)
+          || (parsed.rollUpFinishedSubagents === true && session.rolledUpSubagent))
       )
       || (
         Array.isArray(parsed.toolTypes)

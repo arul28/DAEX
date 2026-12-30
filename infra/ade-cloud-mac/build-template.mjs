@@ -76,7 +76,7 @@ async function stop(why) {
     log(`stopping the Mac ${sessionId} (${why})`);
     for (let attempt = 0; attempt < 5; attempt += 1) {
       const answer = await call("DELETE", `/mac/sessions/${encodeURIComponent(sessionId)}?confirm=true`).catch(() => ({ status: 0 }));
-      if (answer.status < 300 || answer.status === 404 || answer.status === 410) break;
+      if ((answer.status >= 200 && answer.status < 300) || answer.status === 404 || answer.status === 410) break;
       await new Promise((resolve) => setTimeout(resolve, 3_000));
     }
     // NoMac saves the drive after the Mac reads `stopped` (minutes for a full template): wait for the session's
@@ -84,15 +84,20 @@ async function stop(why) {
     for (let waited = 0; waited < 20 * 60_000; waited += 10_000) {
       const answer = await call("GET", `/mac/sessions/${encodeURIComponent(sessionId)}`).catch(() => ({ status: 0 }));
       const session = answer.body?.session;
-      const stopped = session && !["queued", "provisioning", "starting", "ready", "stopping"].includes(session.state);
+      if (answer.status === 404 || answer.status === 410) {
+        log("the Mac session disappeared before the drive save was confirmed");
+        return false;
+      }
+      const stopped = session?.state === "ended" || session?.state === "stopped";
       const saved = session?.drive?.state === "saved" && session.drive.saved_version != null;
-      if (answer.status === 404 || (stopped && saved)) {
+      if (answer.status >= 200 && answer.status < 300 && stopped && saved) {
         log(`the Mac stopped and its drive is saved (${session?.state ?? "gone"}; drive version ${session?.drive?.saved_version ?? "?"}; ready ${session?.ready_at ?? "never"}, shut down ${session?.shutdown_at ?? "?"}, cost ${JSON.stringify(session?.cost ?? null)})`);
-        return;
+        return true;
       }
       await new Promise((resolve) => setTimeout(resolve, 10_000));
     }
     log("the drive did not report saved within 20 minutes: check it at nomac.app before pointing a setting at it");
+    return false;
   })();
   return stopping;
 }
@@ -183,7 +188,9 @@ rm -rf "$HOME/drive/.daex/ade.previous"
 if [ -d "$HOME/drive/.daex/ade" ]; then mv "$HOME/drive/.daex/ade" "$HOME/drive/.daex/ade.previous"; fi
 mv "$ade_dir" "$HOME/drive/.daex/ade" || { [ -d "$HOME/drive/.daex/ade.previous" ] && mv "$HOME/drive/.daex/ade.previous" "$HOME/drive/.daex/ade"; exit 1; }
 rm -rf "$HOME/drive/.daex/ade.previous" "$stage"
+# Picking the DAEX also writes its bin/.version (env.sh), so no copy of this drive starts DAEX just to ask its version.
 . "$HOME/drive/.daex/env.sh"
+[ -s "$HOME/drive/.daex/ade/bin/.version" ] || { echo "FAIL: env.sh kept no version of the release on the drive." >&2; exit 1; }
 DO_NOT_TRACK=1 ADE_SENTRY_DISABLED=1 ADE_TEMPLATE_CHECK=1 "$daex_bin" --version
 `;
 // The branch's runtime in place of the release's, laid out as install.sh lays a release out.
@@ -260,7 +267,7 @@ try {
   log("the Mac is ready");
   // Each script is parsed on the Mac's own bash before it goes on the drive: one that doesn't parse starts no brain.
   // A brain of a later release brings an existing drive's scripts to its own (cloudMacDriveScripts.ts).
-  const scripts = ["env.sh", "boot.sh", "supervise.sh", "update.sh", "screen.sh"];
+  const scripts = ["env.sh", "boot.sh", "supervise.sh", "layout.sh", "update.sh", "screen.sh"];
   await run("put the scripts", [
     "mkdir -p \"$HOME/drive/.daex/bin\"",
     ...[...scripts, "bin/timeout"].map(putFile),
@@ -272,7 +279,7 @@ try {
   if (source) await run(`build DAEX from ${source}`, fromSource, 3000);
   if (tools.trim()) await run("bake the agents", bake, 1800);
   await run("clean the drive", clean, 120);
-  await stop("built");
+  if (!await stop("built")) throw new Error("Mac template drive save was not confirmed");
   log(`built ${drive}. Point the channel's setting at it: mac_template_drive_${drive.split(":").pop()} = ${drive}`);
 } catch (error) {
   log(`build-template: ${error instanceof Error ? error.message : String(error)}`);

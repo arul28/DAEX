@@ -10,7 +10,7 @@
  *    id when it is free here, and its saved work (the newest lane backup from
  *    another machine key) is applied when the lane lacks it. Nothing is
  *    pushed, and newer local work is never overwritten
- *    (`restoreLaneBackupIfNeeded`): a lane with other work keeps it, and the
+ *    (`restoreLaneBackupWithRetention`): a lane with other work keeps it, and the
  *    backup then stays on the server for the person.
  * 2. **Chats.** Each saved chat and CLI of the lane whose copy is on a
  *    deleted computer comes back with its own id (`restoreCloudChat`): a
@@ -19,13 +19,16 @@
  *    transcripts of a chat's subagents move with it and never become chats.
  * 3. **Cleanup.** Only when 1 and 2 worked for every chat, the kept-lane
  *    record is forgotten (`POST …/without-computer/:lane/moved`), which keeps
- *    everything that moved to this machine's key.
+ *    everything that moved to this machine's key. Only the Git version
+ *    verified in step 1 may be removed.
  *
  * A lane whose computer is asleep (`fromComputer`) first goes through step 0:
  *
  * 0. **Release.** The computer is deleted and its lane kept
  *    (`DELETE /cloud/instances/:id { keepLane: { onlyIfSaved } }`), with no
- *    wake, and only while it rests with every lane's work saved. The server
+ *    wake, and only while it rests with every lane's work saved and no chat of
+ *    the lane sits on another computer of the person's (checked before any
+ *    delete). The server
  *    checks that again right before the delete. A refusal deletes nothing:
  *    the record fails with `wakeInstead`, and the person moves it live. Then
  *    steps 1 to 3 run on the kept lane. This order is safe because the saved
@@ -43,6 +46,7 @@
  * after a restart the kept lane still shows and a new start goes on.
  */
 
+import { isLocalServiceDefect, reportBrainServiceProblem } from "../../sentry/brainServiceProblem";
 import { accountRepoScopeKey } from "../../../../desktop/src/shared/accountSettingsScope";
 import { randomUUID } from "node:crypto";
 import type {
@@ -50,11 +54,13 @@ import type {
   CloudIgnoredFiles,
   CloudInstance,
   CloudLaneWithoutComputer,
+  CloudLaneMovedRequest,
   CloudSessionRow,
 } from "../../../../account-directory/src/cloud/contract";
 import { CLOUD_BACKUP_NEVER_SAVED_SENTENCE, CLOUD_BACKUP_NOT_SAVED_SENTENCE } from "../../../../account-directory/src/cloud/contract";
 import { CloudApiError, type CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
 import { isNativeSubagentCopy } from "../../../../desktop/src/shared/cloudSavedChats";
+import { isConnectionRoute, isOpenCodeConnectionModel, savedOpenCodeConnection } from "../../../../desktop/src/shared/connectionRoute";
 import { CLOUD_LANE_BRANCH_METADATA, cloudMachineLaneFactsOf } from "../../../../desktop/src/shared/cloudLaneLaunch";
 import { CLOUD_MACHINE_KEY_METADATA } from "../../../../desktop/src/shared/cloudMachineOfInstance";
 import { isRestingStatus } from "../../../../account-directory/src/cloud/plans";
@@ -71,8 +77,8 @@ import { normalizeGitRemoteIdentity } from "../../../../desktop/src/shared/cross
 import { AdeExpectedError } from "../../../../desktop/src/shared/expectedError";
 import { runWithConcurrency } from "../../../../desktop/src/shared/concurrency";
 import { runGitWithGithubAuthFallback } from "../../../../desktop/src/main/services/git/gitTransportAuth";
-import { firstWithParents, parentsFirst, restoreCloudChat, type CloudChatRestoreDeps, type CloudChatRestoreResult } from "./cloudChatRestore";
-import { prepareLaneBranchFromBackup, restoreLaneBackupIfNeeded, restoreUnownedBranches } from "./cloudLaneBackup";
+import { assertCliHistoryCurrent, firstWithParents, modelProvider, parentsFirst, readCapsule, requireConsolePreflight, requireSavedChatPreflight, restoreCloudChat, type CloudChatRestoreDeps, type CloudChatRestoreResult, type SavedChatRoute } from "./cloudChatRestore";
+import { prepareLaneBranchFromBackup, restoreLaneBackupWithRetention, restoreUnownedBranches, savedWorkLeftSentence } from "./cloudLaneBackup";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 
 type Logger = {
@@ -118,11 +124,16 @@ export type KeptLaneRestoreProject = {
   /** Step 1: the lane's branch and saved work here (`restoreKeptLaneBranch`). */
   restoreLane: (args: { api: CloudApiClient; machineKey: string; kept: CloudLaneWithoutComputer; branchRef: string }) => Promise<{
     localLaneId: string;
-    /** The lane here has other work than its backup, so the backup stays on the server. */
+    /** At least one saved copy could not be matched or verified here. */
     keepBackups: boolean;
+    verifiedGit?: CloudLaneMovedRequest["verifiedGit"];
+    /** Saved work that didn't come back, as a sentence: the kept lane stays, with its copies. */
+    notBack?: string | null;
   }>;
   /** Whether a chat or CLI with this id exists on this machine. */
   hasSession: (sessionId: string) => Promise<boolean>;
+  preflightChat: NonNullable<CloudChatRestoreDeps["preflightChat"]>;
+  preflightCli: NonNullable<CloudChatRestoreDeps["preflightCli"]>;
   restore: CloudChatRestoreDeps["restore"];
   restoreCli: NonNullable<CloudChatRestoreDeps["restoreCli"]>;
   adopt: CloudChatRestoreDeps["adopt"];
@@ -162,6 +173,9 @@ export type KeptLaneRestores = {
  * it can't come here, and the forget would delete it, so it keeps the lane.
  */
 type LaneRow = {
+  cli?: CloudSessionRow;
+  model?: string | null;
+  settings?: CloudChatRow["settings"];
   chatId: string;
   title: string | null;
   provider: string | null;
@@ -244,6 +258,7 @@ async function laneRows(
     const own = sameKey(row.machineKey, machineKey);
     rows.push({
       chatId: row.chatId, title: row.title ?? null, provider: row.provider ?? null, kind: "chat",
+      model: row.model, settings: row.settings,
       fromMachineKey: row.machineKey, here: own && await hasSession(row.chatId),
       elsewhere: !own && !fromSource(row.machineKey, row.computer?.state === "deleted"), parentChatId: row.parentChatId ?? null, updatedAt: row.updatedAt,
     });
@@ -277,7 +292,7 @@ async function laneRows(
     const own = sameKey(row.machineKey, machineKey);
     const gone = !own && (goneKeys.has(row.machineKey.toLowerCase()) || await computerGone(row.instanceId));
     rows.push({
-      chatId: row.sessionId, title: row.title ?? null, provider: row.toolType ?? null, kind: "cli",
+      chatId: row.sessionId, title: row.title ?? null, provider: row.toolType ?? null, kind: "cli", cli: row,
       fromMachineKey: row.machineKey, here: own && await hasSession(row.sessionId),
       elsewhere: !own && !gone, updatedAt: row.updatedAt,
     });
@@ -368,6 +383,13 @@ async function asleepSource(api: CloudApiClient, laneId: string, from: CloudKept
   };
 }
 
+function reportKeptFailure(step: "kept_lane" | "kept_chat" | "kept_cleanup", error: unknown): void {
+  if (isLocalServiceDefect(error)) reportBrainServiceProblem("cloud_restore", `${step}_defect`);
+  else if (error instanceof CloudApiError && error.status === 400 && error.code === "bad_request") {
+    reportBrainServiceProblem("cloud_restore", `${step}_bad_request`);
+  }
+}
+
 /** A release the server refused, with nothing deleted: the person wakes the computer and moves the lane live. */
 class ReleaseRefusedError extends Error {}
 
@@ -437,6 +459,7 @@ export function createKeptLaneRestores(deps: KeptLaneRestoresDeps): KeptLaneRest
       const kept = (await api.lanesWithoutComputer()).find((lane) => lane.laneId === source.laneId);
       if (kept) return kept;
       if (Date.now() >= deadline) {
+        reportBrainServiceProblem("cloud_restore", "released_lane_missing");
         throw new Error(`${BRAND.CLOUD_NAME} deleted the computer but doesn't list the lane yet. Open the lane again to move it from its saved copy.`);
       }
       await new Promise((resolve) => setTimeout(resolve, RELEASE_LIST_POLL_MS));
@@ -481,11 +504,14 @@ export function createKeptLaneRestores(deps: KeptLaneRestoresDeps): KeptLaneRest
           continue;
         }
         try {
+          const route = row.kind === "cli" ? row.cli?.cliRoute : row.settings;
           const result = await restoreCloudChat({
             api,
             instanceId: null,
             machineKey,
             logger,
+            preflightChat: project.preflightChat,
+            preflightCli: project.preflightCli,
             restore: project.restore,
             restoreCli: project.restoreCli,
             adopt: project.adopt,
@@ -493,9 +519,13 @@ export function createKeptLaneRestores(deps: KeptLaneRestoresDeps): KeptLaneRest
             release: project.release,
           }, {
             fromMachineKey: row.fromMachineKey,
+            ...(isConnectionRoute(route?.presetId) ? { connectionPresetId: route?.presetId ?? undefined } : {}),
+            ...(route?.openCodeSelection ? { openCodeSelection: route.openCodeSelection } : {}),
+            ...(route?.connectionKeyVersion ? { connectionKeyVersion: route.connectionKeyVersion } : {}),
             chatId: row.chatId,
             laneId: lane.localLaneId,
-            modelId: null,
+            modelId: row.kind === "cli" ? row.cli?.cliRoute?.model ?? null
+              : row.settings?.connectionKeyVersion ? row.settings.modelId ?? row.model ?? null : null,
             // No message: the chat or CLI comes back and waits for the person.
             prompt: "",
             clientMessageId: `kept-lane-${row.chatId}`.slice(0, 128),
@@ -510,6 +540,7 @@ export function createKeptLaneRestores(deps: KeptLaneRestoresDeps): KeptLaneRest
         } catch (error) {
           entry.state = "failed";
           entry.error = errorText(error);
+          reportKeptFailure("kept_chat", error);
           logger.warn("cloud.kept_lane_chat_restore_failed", { restoreId: record.restoreId, kind: row.kind, error: errorText(error) });
         }
         touch();
@@ -529,6 +560,13 @@ export function createKeptLaneRestores(deps: KeptLaneRestoresDeps): KeptLaneRest
         logger.warn("cloud.kept_lane_rows_left", { restoreId: record.restoreId, chats: record.chats.length });
         return;
       }
+      // The forget deletes the copies too: not one with work that isn't here.
+      if (lane.notBack) {
+        record.state = "failed";
+        record.error = `${lane.notBack} The lane stays on ${BRAND.CLOUD_NAME} too: try again to go on, or delete it there.`;
+        logger.warn("cloud.kept_lane_work_left", { restoreId: record.restoreId });
+        return;
+      }
       // The chats' subagents' transcripts, before the forget deletes what stayed under an old key: an older
       // server leaves them there, a newer one moved them with their chat and answers "moved already".
       await runWithConcurrency(subagentCopies, 4, async (sub) => {
@@ -538,6 +576,7 @@ export function createKeptLaneRestores(deps: KeptLaneRestoresDeps): KeptLaneRest
           logger.warn("cloud.kept_lane_subagent_move_failed", { restoreId: record.restoreId, error: errorText(error) });
           // Refused: it is gone, saved here already, or on a computer that still has it. A retry would hear the same.
           if (error instanceof CloudApiError && (error.status === 404 || error.status === 409)) return;
+          reportKeptFailure("kept_chat", error);
           throw new Error(`${BRAND.NAME} couldn't move a subagent's saved transcript to this computer. The lane stays on ${BRAND.CLOUD_NAME} too: try again to go on.`);
         }
       });
@@ -545,7 +584,7 @@ export function createKeptLaneRestores(deps: KeptLaneRestoresDeps): KeptLaneRest
       record.step = "cleanup";
       touch();
       try {
-        await api.forgetMovedLaneWithoutComputer(kept.laneId, { toMachineKey: machineKey, keepBackups: lane.keepBackups });
+        await api.forgetMovedLaneWithoutComputer(kept.laneId, { toMachineKey: machineKey, keepBackups: lane.keepBackups, verifiedGit: lane.verifiedGit });
       } catch (error) {
         if (error instanceof CloudApiError && error.status === 404) {
           throw new Error(`${BRAND.CLOUD_NAME} can't finish this move yet: the lane came back here, and it still shows on ${BRAND.CLOUD_NAME}. Try again later.`);
@@ -562,6 +601,7 @@ export function createKeptLaneRestores(deps: KeptLaneRestoresDeps): KeptLaneRest
         record.wakeInstead = true;
         logger.info("cloud.kept_lane_release_refused", { restoreId: record.restoreId });
       } else {
+        reportKeptFailure(record.step === "cleanup" ? "kept_cleanup" : record.step === "chats" ? "kept_chat" : "kept_lane", error);
         logger.warn("cloud.kept_lane_restore_failed", { restoreId: record.restoreId, step: record.step, error: errorText(error) });
       }
     } finally {
@@ -637,6 +677,62 @@ export function createKeptLaneRestores(deps: KeptLaneRestoresDeps): KeptLaneRest
         if (!kept.branchRef || !BRANCH.test(branchNameOf(kept.branchRef))) {
           throw new AdeExpectedError(`${BRAND.CLOUD_NAME} doesn't know this lane's branch, so ${BRAND.NAME} can't bring it here.`, "user");
         }
+        // Before an asleep computer is deleted: a chat whose copy is on another computer of the person's can't come
+        // here, so the move would keep the lane anyway. Reads only; a failed read stops here too, deleting nothing.
+        if (asleep) {
+          const listed = await laneRows(api, machineKey, kept, project.hasSession, logger);
+          const elsewhere = listed.rows.filter((row) => row.elsewhere).length;
+          if (elsewhere > 0) {
+            throw new AdeExpectedError(
+              `${elsewhere === 1 ? "A chat of this lane is" : `${elsewhere} chats of this lane are`} on another computer of yours now. Finish ${elsewhere === 1 ? "its" : "their"} move there, then try again. Nothing was deleted.`,
+              "user",
+            );
+          }
+          // A kept copy is a recovery path, not permission to release a
+          // computer before checking that its chats can run here.
+          if (!listed.complete) throw new AdeExpectedError("Couldn't check every chat in this lane. Nothing was deleted.", "user");
+          for (const row of listed.rows) {
+            if (row.here) continue;
+            if (row.kind === "cli") {
+              const saved = await readCapsule(api, row.fromMachineKey, row.chatId, logger, "cli");
+              assertCliHistoryCurrent(row.cli, saved);
+              const tool = row.cli?.toolType ?? saved?.capsule.cli?.toolType;
+              if (!tool) throw new AdeExpectedError("Couldn't check a saved CLI in this lane. Nothing was deleted.", "user");
+              const route = row.cli?.cliRoute;
+              requireConsolePreflight(route, route?.model, await project.preflightCli(tool, route, saved?.capsule ?? null));
+              continue;
+            }
+            // Older writers kept their launch choice only in the capsule.
+            const settings = row.settings;
+            if (!settings?.openCodeSelection && !isConnectionRoute(settings?.presetId)
+              && (settings?.connectionKeyVersion !== undefined || isOpenCodeConnectionModel(row.model) || isOpenCodeConnectionModel(settings?.modelId))
+              && (row.provider !== "opencode" || !savedOpenCodeConnection(settings?.modelId, settings?.connectionKeyVersion, row.model))) {
+              throw new AdeExpectedError("Couldn't verify this chat’s original OpenCode key and model. Nothing was deleted.", "user");
+            }
+            const hasRoute = settings && ("credentialId" in settings || "presetId" in settings || settings.requiresLocalKey
+              || settings.openCodeSelection || settings.connectionKeyVersion !== undefined);
+            const legacy = hasRoute ? null : (await readCapsule(api, row.fromMachineKey, row.chatId, logger))?.capsule;
+            const presetId = settings?.presetId ?? legacy?.route?.presetId;
+            const source = row.provider || modelProvider(settings?.modelId || row.model, presetId) || legacy?.source.provider;
+            const original = legacy?.source.provider === source ? legacy : null;
+            const portable = original?.route?.dropped ? null : original?.route;
+            const model = settings?.modelId || original?.target?.targetModelId || row.model;
+            if (!model) throw new AdeExpectedError("Couldn't check a saved model in this lane. Nothing was deleted.", "user");
+            const destination = settings?.connectionKeyVersion ? "opencode" : modelProvider(model, presetId);
+            if (source && destination && source !== destination) {
+              throw new AdeExpectedError("The saved chat's provider changed. Nothing was deleted.", "user");
+            }
+            const route: SavedChatRoute = {
+              ...(settings?.openCodeSelection ? { openCodeSelection: settings.openCodeSelection } : {}),
+              ...(settings?.connectionKeyVersion ? { connectionKeyVersion: settings.connectionKeyVersion } : {}),
+              presetId: settings?.presetId ?? portable?.presetId ?? undefined,
+              credentialId: settings?.credentialId ?? portable?.credentialId ?? undefined,
+              requiresLocalKey: settings?.requiresLocalKey,
+              inheritedUnattended: settings?.inheritedUnattended || legacy?.source.inheritedUnattended,
+            };
+            requireSavedChatPreflight(route, model, await project.preflightChat(model, route));
+          }
+        }
         const at = now();
         const record: CloudKeptLaneRestoreRecord = {
           restoreId: randomUUID(),
@@ -704,7 +800,7 @@ export async function restoreKeptLaneBranch(args: {
   projectRoot: string;
   lanes: KeptLaneLanes;
   logger: Logger;
-}): Promise<{ localLaneId: string; keepBackups: boolean }> {
+}): Promise<{ localLaneId: string; notBack: string | null } & Omit<CloudLaneMovedRequest, "toMachineKey">> {
   const { api, kept, projectRoot, logger } = args;
   const branch = branchNameOf(args.branchRef);
   if (!BRANCH.test(branch)) throw new AdeExpectedError(`${BRAND.CLOUD_NAME} doesn't know this lane's branch, so ${BRAND.NAME} can't bring it here.`, "user");
@@ -730,7 +826,8 @@ export async function restoreKeptLaneBranch(args: {
     );
   }
   // The backups are filed under the kept lane's id, whatever this lane's id is.
-  const outcome = await restoreLaneBackupIfNeeded({
+  let notBack: string | null = null;
+  const { outcome, ...copies } = await restoreLaneBackupWithRetention({
     api,
     instanceId: null,
     machineKey: args.machineKey,
@@ -738,11 +835,15 @@ export async function restoreKeptLaneBranch(args: {
     worktreePath: lane.worktreePath,
     projectRoot,
     logger,
-  }).finally(() =>
+  }).finally(async () => {
     // After it, also when it throws: in a project with no commit yet, another branch would hide that from it.
-    restoreUnownedBranches({ api, instanceId: null, machineKey: args.machineKey, laneId: kept.laneId, formerMachineKey: kept.formerMachineKey, projectRoot, logger }));
+    notBack = savedWorkLeftSentence(await restoreUnownedBranches({
+      api, instanceId: null, machineKey: args.machineKey, laneId: kept.laneId, worktreePath: lane.worktreePath, projectRoot, logger,
+      formerMachineKey: kept.formerMachineKey, keptBranch: branch, keptProject: kept.projectOrigin,
+    }));
+  });
   if (outcome === "failed") throw new Error(`${BRAND.NAME} couldn't read the lane's branch on this computer.`);
-  return { localLaneId: lane.id, keepBackups: outcome === "kept_newer_local_work" || outcome === "kept_branch_differs" };
+  return { localLaneId: lane.id, ...copies, notBack };
 }
 
 let installed: KeptLaneRestores | null = null;

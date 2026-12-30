@@ -722,6 +722,8 @@ export type AutomationDraftAmbiguity = {
 export type AutomationDraftIssue = {
   level: "error" | "warning";
   path: string;
+  /** Only present when the host established that this route would use a subscription. */
+  code?: "subscription_not_allowed";
   message: string;
 };
 

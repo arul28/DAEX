@@ -3,6 +3,7 @@
 // ---------------------------------------------------------------------------
 
 import type {
+  AgentChatFileRef,
   AgentChatPermissionMode,
   AgentChatClaudePermissionMode,
   AgentChatCodexApprovalPolicy,
@@ -157,6 +158,9 @@ export type TrackedAgentCliToolType =
   | "claude-orchestrated"
   | "codex-orchestrated"
   | "opencode-orchestrated";
+
+/** No input reached the terminal or its durable queue. The same command can be retried. */
+export const CLI_QUEUE_UNAVAILABLE = "cli_queue_unavailable" as const;
 
 export const PTY_SEND_PRE_DELIVERY_ERROR_CODE = "pty_send_pre_delivery" as const;
 
@@ -315,6 +319,18 @@ export type TerminalResumeLaunchConfig = {
   presetId?: string | null;
   /** Stored API credential this tracked CLI launched under, when no preset. */
   credentialId?: string | null;
+  /** Keep an explicit Google or GitHub sign-in through restart. */
+  disableAutomaticApiKey?: boolean;
+  /**
+   * Copilot only: the GitHub account that DAEX used for this CLI. A resume uses
+   * this account or stops. Zero means a damaged ID, which must never read as
+   * "no account". Absent on a local login, a token, or an older session.
+   */
+  githubUserId?: number;
+  /** The OpenCode integration and local credential or Console plan. Null means a damaged selection. */
+  openCodeSelection?: import("../connectionPreferences").ConnectionSelection | null;
+  /** OpenCode opening revision. Never a key value or Cloud billing grant. */
+  connectionKeyVersion?: string;
   /**
    * ADE route home (`provider-homes/route/<id>`) to resume in, when Import
    * found the session there but could not name the route again. Set only
@@ -340,8 +356,13 @@ export type TerminalResumeMetadata = {
    */
   presetId?: string | null;
   credentialId?: string | null;
+  /** Mirrors the non-secret OpenCode identity stored in launch. */
+  openCodeSelection?: import("../connectionPreferences").ConnectionSelection | null;
+  connectionKeyVersion?: string;
   /** Chat that spawned this tracked CLI session, independent of terminal ownership. */
   orchestrationParentSessionId?: string;
+  /** Automation ancestry survives a restart or a detached reporting link. */
+  inheritedUnattended?: true;
   /**
    * Agent chat that launched this CLI session when there is no orchestration
    * parent. Passive fact only: it does not nest, wake, or cap permissions.
@@ -373,6 +394,8 @@ export type SessionActiveGoal = {
 };
 
 export type TerminalSessionSummary = {
+  /** Private provider login terminal. Never expose to agents or saved screens. */
+  authOnly?: boolean;
   id: string;
   /** A row built from an ADE Cloud computer's saved chats, because the computer isn't connected. */
   cloudSavedCopy?: boolean;
@@ -409,6 +432,12 @@ export type TerminalSessionSummary = {
    */
   model?: string | null;
   modelId?: ModelId;
+  /**
+   * The chat's own thinking level, so opening the chat shows it before the
+   * summary is read. Null: the chat has none and runs on the model's default.
+   * Absent: not known (a CLI row, or a brain that does not send it).
+   */
+  reasoningEffort?: string | null;
   title: string;
   status: TerminalSessionStatus;
   startedAt: string;
@@ -458,6 +487,15 @@ export type TerminalSessionSummary = {
    * process ends with the brain).
    */
   lastTurnInterrupted?: boolean;
+  /** Live only. A confirmed human CLI turn, without any input or output. Times in epoch ms. */
+  cliAdTurn?: {
+    turnId: string;
+    submittedAt: number;
+    active: boolean;
+    endedAt?: number;
+    stopped?: boolean;
+    origin: "desktop" | "mobile" | "cloud";
+  };
   /**
    * Settled-lifecycle columns (terminal_sessions.settled_at / status_note /
    * attention_requested_at / attention_message / last_turn_failed_at). All
@@ -526,6 +564,8 @@ export type TerminalSessionSummary = {
   chatPromptCache?: ClaudePromptCache | null;
   /** Earliest armed, unpaused scheduled wake for chat-backed sessions. */
   nextWakeAt?: string | null;
+  /** Short human-readable purpose of the earliest armed, unpaused wake, when known. */
+  nextWakePurpose?: string | null;
   /** The chat's live PR watches, projected from the chat summary. Absent when none. */
   activePrWatch?: SessionActivePrWatch;
   /** The chat's `awaitingOwnWorkAt`: its last reply said it waits on its own work. */
@@ -591,20 +631,32 @@ export type TerminalSessionSummary = {
    */
   launchedBySessionId?: string;
   spawnKind?: AgentChatSpawnKind;
+  inheritedUnattended?: true;
+  /**
+   * For a `peer` only: true when a person took it over or moved it out, false
+   * when it was started that way. Absent from an older host (`spawnTakeoverMark`).
+   */
+  reportingTakenOver?: boolean;
   /**
    * Host-computed count of settled same-lane nested subagents (including
    * grandchildren flattened to this root parent, stopping below any non-root
-   * DAEX Lead) when a compact session list omits settled nested subagents
+   * DAEX Lead) when a compact session list omits these nested subagents
    * (`excludeSettledSubagents: true`). Absent on older hosts or when 0.
    */
   settledSubagentCount?: number;
+  /** Quietly finished, unsettled children omitted from the Work roster. */
+  rolledUpSubagentCount?: number;
+  /** Detail reads retain the legacy settled count for clients without finished roll-up. */
+  compactSettledSubagentCount?: number;
   /**
-   * True when this settled parent row was pulled into a capped Work page only
+   * True when this parent row was pulled into a capped Work page only
    * to keep an active/in-page subagent nested (`rescueTruncatedSubagentParents`).
    * Excluded from keyset cursor calculation so "Show older settled" resumes
    * from the true page boundary rather than skipping intermediate history.
    */
   rescuedSubagentParent?: boolean;
+  /** Finished child included in the host badge even when rescued for its own children. */
+  rolledUpSubagent?: boolean;
   /** The chat's side chat (`shared/sideChat.ts`), while it has one. Drives the session card's side-chat mark. */
   sideChatSessionId?: string;
   /** How far that side chat is behind the chat (`AgentChatSessionSummary.sideChatTurnsBehind`). */
@@ -665,7 +717,7 @@ export type TerminalSessionSummary = {
  * `cli_prompt`: Jev identified a high-confidence input prompt in an idle CLI
  * terminal screen.
  */
-export type SessionAttentionSource = "agent_explicit" | "provider_structured" | "user" | "linear" | "turn_end_question" | "cli_prompt";
+export type SessionAttentionSource = "agent_explicit" | "provider_structured" | "user" | "linear" | "turn_end_question" | "cli_prompt" | "sign_in";
 
 /**
  * Result of a Work-board drag.
@@ -747,6 +799,12 @@ export function hiddenChatMarker(chat: HiddenChatMarker): HiddenChatMarker | nul
   return chat.sideChatParentSessionId ? { sideChatParentSessionId: chat.sideChatParentSessionId } : null;
 }
 
+/** Match Work's compact list when applying an individual terminal update. */
+export function isDisposedWorkShell(row: TerminalSessionSummary): boolean {
+  return row.toolType === "shell" && row.status === "disposed" && Boolean(row.chatSessionId?.trim())
+    && !row.pinned && row.attentionRequestedAt == null && row.attentionSource !== "provider_structured";
+}
+
 /**
  * A chat with a place of its own, never a Work row: a CTO's or scout's chat
  * (its own page) or a side chat (inside its main chat). Also a terminal one of
@@ -807,7 +865,46 @@ export type WindowsShellKind = "powershell" | "cmd" | "git-bash";
 /** The chat that started an agent CLI, and how it reports back to that chat. */
 export type AgentSpawnLineage = { parentChatSessionId: string; spawnKind: AgentChatSpawnKind | null };
 
-export type PtyCreateArgs = {
+export type AuthTerminalProvider = "claude" | "codex";
+
+export type AuthTerminalCreateArgs = {
+  provider: AuthTerminalProvider;
+  authProvider?: AuthTerminalProvider;
+  instanceId?: string | null;
+  cols: number;
+  rows: number;
+};
+
+/** Live, controller-only traffic. Never queue, persist or replay a write. */
+export type AuthTerminalRequest = {
+  /** Monotonic per terminal. A repeated batch only reads the current frame. */
+  inputSeq?: number;
+  ptyId: string;
+  offset?: number;
+  data?: string;
+  cols?: number;
+  rows?: number;
+  verify?: boolean;
+  dispose?: boolean;
+};
+
+export type AuthTerminalFrame = {
+  output: string;
+  offset: number;
+  exitCode: number | null;
+  verified?: boolean;
+  email?: string | null;
+};
+
+type PtyAutomationOrigin = {
+  inheritedUnattended?: true;
+  automationId?: string;
+  automationRunId?: string;
+  surface?: "automation";
+};
+
+export type PtyCreateArgs = PtyAutomationOrigin & {
+  authProvider?: AuthTerminalProvider;
   sessionId?: string;
   /** Allow callers to pre-assign a new session id instead of only resuming an existing tracked session. */
   allowNewSessionId?: boolean;
@@ -836,6 +933,8 @@ export type PtyCreateArgs = {
   freshRun?: boolean;
   /** Parent chat lineage to export to a spawned agent CLI process. */
   spawnLineage?: AgentSpawnLineage | null;
+  /** Initial group of a newly tracked CLI. A resume keeps the existing group. */
+  workGroup?: SessionWorkGroup | null;
   laneId: string;
   cwd?: string;
   cols: number;
@@ -866,6 +965,20 @@ export type PtyCreateArgs = {
    * path-list delimiters native to a pinned remote host.
    */
   runtimeCliLaunch?: {
+    inheritedUnattended?: true;
+    /** Google or GitHub sign-in was explicitly selected for this terminal. */
+    disableAutomaticApiKey?: boolean;
+    /** Copilot only: start on exactly this GitHub account. */
+    githubUserId?: number;
+    /** The key revision shown in the local picker, only for new sessions. */
+    connectionKeyVersion?: string;
+    /** Native OpenCode account or paid Console plan chosen for this launch. */
+    openCodeSelection?: import("../connectionPreferences").ConnectionSelection;
+    /** Only for the opening launch on an explicitly chosen Cloud API key. */
+    cloudKeyVersion?: string;
+    automationId?: string;
+    automationRunId?: string;
+    surface?: "automation";
     provider: AgentChatCliLaunchProvider;
     permissionMode: AgentChatPermissionMode;
     droidPermissionMode?: AgentChatDroidPermissionMode | null;
@@ -994,13 +1107,14 @@ export type PtyDisposeResult = {
  * typed at its prompt only while the prompt is free: never over a turn that is
  * still running, and never into a CLI whose process has ended.
  */
-export type AgentCliTypeArgs = {
+export type AgentCliTypeArgs = PtyAutomationOrigin & {
   sessionId: string;
+  attachments?: AgentChatFileRef[];
   text: string;
   /**
    * When the CLI is mid-turn, the host keeps the text in its saved send queue
    * and types it once the prompt is free, instead of answering `deferred`.
-   * For callers that keep no queue of their own (the phone, the web).
+   * For callers that keep no queue of their own, such as the phone.
    */
   holdUntilFree?: boolean;
   /**
@@ -1023,10 +1137,11 @@ export type AgentCliTypeArgs = {
 /**
  * `delivered`: typed and submitted. `deferred`: nothing typed, the CLI is
  * mid-turn (or run by another ADE runtime); try again later. `held`: nothing
- * typed yet, the host types it when the prompt is free. `ended`: the CLI's
+ * typed yet, the host types it when the prompt is free. `held_for_sign_in`:
+ * the PTY has the prompt in memory only, keep its Cloud claim. `ended`: the CLI's
  * process is gone, so nothing was typed (continue the session instead).
  */
-export type AgentCliTypeOutcome = "delivered" | "deferred" | "held" | "ended";
+export type AgentCliTypeOutcome = "delivered" | "deferred" | "held" | "held_for_sign_in" | "ended";
 
 export type AgentCliTypeResult = {
   outcome: AgentCliTypeOutcome;
@@ -1038,7 +1153,10 @@ export type AgentCliTypeResult = {
   typedAtOnce?: true;
 };
 
-export type PtySendToSessionArgs = {
+export type PtySendToSessionArgs = PtyAutomationOrigin & {
+  /** The Work continuation composer inserts chat mention tokens. Raw PTY sends stay literal. */
+  expandMentions?: boolean;
+  attachments?: AgentChatFileRef[];
   sessionId: string;
   text: string;
   cols?: number | null;
@@ -1052,9 +1170,11 @@ export type PtySendToSessionArgs = {
   codexConfigSource?: AgentChatCodexConfigSource | null;
 };
 
-export type PtyResumeSessionArgs = Omit<PtySendToSessionArgs, "text">;
+export type PtyResumeSessionArgs = Omit<PtySendToSessionArgs, "text" | "expandMentions" | "attachments">;
 
 export type PtySendToSessionResult = PtyCreateResult & {
+  /** No delivery receipt yet. The PTY owns a volatile sign-in hold. */
+  outcome?: "held_for_sign_in";
   session: TerminalSessionSummary | null;
   resumed: boolean;
   reusedExistingRuntime: boolean;
@@ -1109,6 +1229,8 @@ export type PtyDataEvent = {
 };
 
 export type PtyExitEvent = {
+  /** The process ended to relaunch the same tracked CLI session. */
+  relaunching?: boolean;
   ptyId: string;
   sessionId: string;
   projectRoot?: string;
@@ -1167,7 +1289,7 @@ export type ChatTerminalReadResult = {
   exitCode?: number | null;
 };
 
-export type ChatTerminalWriteArgs = {
+export type ChatTerminalWriteArgs = PtyAutomationOrigin & {
   terminalId?: string | null;
   ptyId?: string | null;
   chatSessionId?: string | null;
@@ -1337,12 +1459,14 @@ export type ListSessionsArgs = {
    */
   settledLimit?: number;
   /**
-   * Exclude settled same-lane nested subagents of non-archived parent chats
-   * from the settled slice (stamping `settledSubagentCount` on each returned
-   * root parent instead). Ignored when `laneId` or `chatSessionId` is set, and
-   * ignored by older brains.
+   * Exclude settled
+   * same-lane subagents of non-archived parent chats. The host reports
+   * `settledSubagentCount` on each returned root parent. Ignored when
+   * `laneId` or `chatSessionId` is set, and ignored by older brains.
    */
   excludeSettledSubagents?: boolean;
+  /** Also omit quiet finished children and disposed attached shells on compact Work lists. */
+  rollUpFinishedSubagents?: boolean;
   /**
    * Return only settled rows (used for progressive "Load older settled" paging
    * without re-reading unsettled rows).
@@ -1354,9 +1478,19 @@ export type ListSessionsArgs = {
    */
   settledBefore?: SettledSessionCursor;
   /** Browse the whole Work roster independently of the activity-ranked first
-   * page. An empty object starts at the newest creation. The last wire row
+   * page. An empty object starts at the newest creation. The last non-rescued row
    * supplies the exclusive cursor, even if the client already has that row. */
-  workPage?: { before?: { startedAt: string; id: string } };
+  workPage?: { before?: { startedAt: string; id: string }; rescueParents?: boolean };
+};
+
+/**
+ * `allowSaved`: the web client may answer its first read after a load from the
+ * rows it saved in this browser, and asks the host behind them. Only for a list
+ * that reads again when its rows change. A dialog that reads once would keep
+ * the old rows. The desktop bridge ignores it.
+ */
+export type SavedListOptions = {
+  allowSaved?: boolean;
 };
 
 /**
@@ -1364,7 +1498,7 @@ export type ListSessionsArgs = {
  * unanswered list to `[]` by default. `authoritative` rejects instead, and never
  * answers from an earlier list, so a caller can tell "no rows" from "no answer".
  */
-export type ListSessionsOptions = {
+export type ListSessionsOptions = SavedListOptions & {
   authoritative?: boolean;
 };
 

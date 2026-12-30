@@ -8,8 +8,7 @@
 // This component closes that gap using the shared chip model, so the composer,
 // the transcript and iOS all read one description of what a chip is.
 // The raw text is never destroyed — it is still `event.text`, the copy button
-// still yields canonical tokens, and a chip's `title` shows the token it stands
-// for.
+// still yields canonical tokens. Machine and payer pins stay out of titles.
 //
 // Two things a sent pill does that its composer twin already did:
 //
@@ -36,13 +35,16 @@ import {
 
 import { resolveAttachmentToken } from "../../../shared/attachmentLabels";
 import { getModelById } from "../../../shared/modelRegistry";
+import { isMentionConnection } from "../../../shared/mentionConnection";
+import { modelMentionChipLabel, modelMentionHarnessLabel } from "../../../shared/modelMentions";
+import { connectionMentionDisplay } from "../../lib/connectionMentionDisplay";
 import { chipDisplayLabel, chipGlyph, splitTextIntoChipParts, type Chip, type ChipTextPart } from "../../../shared/chips";
 import type { AgentChatFileRef } from "../../../shared/types";
 import { basenameCrossPlatform } from "../../../shared/pathDisplay";
 import { deriveSmartLinkPreview, type SmartLinkProvider } from "../../../shared/smartLinks";
 import { permissionModePresentation, permissionToneTextClass } from "../shared/permissionModePickerOptions";
 import { PermissionModeGlyph } from "../shared/PermissionModePicker";
-import { ModelRowLogo } from "../shared/ProviderLogos";
+import { ModelRowLogo, ProviderLogo } from "../shared/ProviderLogos";
 import { useChipHoverCard, useChipScopeSources, type ChipScopeSources } from "./ChipHoverCard";
 import { chipPreviewUrl, useChipPreview } from "./chipPreviewStore";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
@@ -58,7 +60,7 @@ import { chipMenuExtras, isChipActionable, openChipTarget, type ChipActionContex
 import { useScoutTranscriptLinks } from "./chatPrProjectOpen";
 import { useChatMachineWake } from "./useChatMachineWake";
 import { useMachineFacts } from "./useMachineFacts";
-import { isComputerSettingsEntry, settingsEntryById, settingsEntryLabelPath, settingUnavailableReason } from "../settings/settingsManifest";
+import { isComputerSettingsEntry, resolveSettingsLink, settingsEntryLabelPath, settingsLinkLabelPath, settingsLinkUnavailableReason } from "../settings/settingsManifest";
 import { settingIsProtected } from "../../../shared/settingsAgentAccess";
 import { laneDisplayName } from "../../../shared/laneDisplayName";
 import { useCrossMachineSessionById } from "../../state/crossMachineLanes";
@@ -80,15 +82,17 @@ type SettingChipFacts = {
  */
 function settingChipFacts(chip: Chip, machineName: string): SettingChipFacts | null {
   if (chip.kind !== "setting" || chip.source.origin !== "deeplink" || chip.source.target.kind !== "settings") return null;
-  const entry = settingsEntryById(chip.source.target.entryId);
-  if (!entry) return null;
+  const link = resolveSettingsLink(chip.source.target.entryId);
+  if (!link) return null;
+  if (link.kind === "page") return { parts: settingsLinkLabelPath(link), locked: false, unavailable: settingsLinkUnavailableReason(link) };
+  const { entry } = link;
   // A link that names its own machine opens that one, so the chat machine's
   // name would be wrong; leave the machine out of the path.
   const named = isComputerSettingsEntry(entry) && !chip.source.target.machineId;
   return {
     parts: settingsEntryLabelPath(entry, named ? machineName : null),
     locked: settingIsProtected(entry.id),
-    unavailable: settingUnavailableReason(entry),
+    unavailable: settingsLinkUnavailableReason(link),
   };
 }
 
@@ -114,6 +118,7 @@ import { cn } from "../ui/cn";
 
 /** The hover title: the token, or for an attached tab the tab itself (its token is the agent's instruction block). */
 function chipTokenTitle(chip: Chip, label: string): string {
+  if (chip.source.origin === "model" && isMentionConnection(chip.source.mention.modelId)) return label;
   if (chip.kind === "browser_tab") return [label, chip.detail].filter(Boolean).join(" — ");
   return chip.detail ? `${chip.token} — ${chip.detail}` : chip.token;
 }
@@ -292,6 +297,8 @@ export function TranscriptChip({ chip }: { chip: Chip }) {
   const previewUrl = useMemo(() => chipPreviewUrl(chip), [chip]);
   const markSvg = useMemo(() => chipProviderMarkSvg(chip), [chip]);
   const preview = useChipPreview(previewUrl);
+  const picked = useMemo(() => chip.source.origin === "model"
+    ? connectionMentionDisplay(chip.source.mention.modelId) : null, [chip]);
 
   const scoped = useChipScopeSources();
   const chatScope = useChatRuntimeScope();
@@ -313,7 +320,9 @@ export function TranscriptChip({ chip }: { chip: Chip }) {
     ? scoped.sessions?.find((session) => session.id.toLowerCase() === terminalId)?.title?.trim() || null
     : null;
   const setting = useMemo(() => settingChipFacts(chip, chatScope.machineName), [chip, chatScope.machineName]);
-  const label = setting
+  const label = picked && chip.source.origin === "model"
+    ? modelMentionChipLabel(chip.source.mention, picked.name, picked.provider)
+    : setting
     ? setting.parts.join(" › ")
     : terminalLabel ?? facts.label ?? mention.label ?? chipDisplayLabel(preview?.title ? { ...chip, title: preview.title } : chip);
   const actionContext: ChipActionContext = {
@@ -341,7 +350,9 @@ export function TranscriptChip({ chip }: { chip: Chip }) {
   const hoverCard = useChipHoverCard(chip, preview?.title ?? null, scoped, preview?.imageUrl ?? null, menuEntries);
   const openMenuRef = useRef(hoverCard.openMenu);
   openMenuRef.current = hoverCard.openMenu;
-  const tokenTitle = machineFacts
+  const tokenTitle = picked
+    ? [label, modelMentionHarnessLabel(picked.provider), picked.route].join(" · ")
+    : machineFacts
     ? [machineFacts.name, machineFacts.route, machineFacts.latency].filter(Boolean).join(" · ")
     : chipTokenTitle(chip, label);
 
@@ -374,6 +385,8 @@ export function TranscriptChip({ chip }: { chip: Chip }) {
           <span aria-label="Only you can change this" className={`${ICON_MARK_CLASS} text-amber-200`}>
             <Lock size={12} weight="bold" />
           </span>
+        ) : picked ? (
+          <span aria-hidden className={ICON_MARK_CLASS}><ProviderLogo family={picked.provider} size={12} /></span>
         ) : (
           <ChipIcon chip={chip} markSvg={markSvg} iconDataUrl={preview?.iconDataUrl ?? null} />
         )}

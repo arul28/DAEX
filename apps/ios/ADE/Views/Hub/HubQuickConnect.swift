@@ -8,7 +8,7 @@ func hubSavedMachineIsRecentlyReachable(
 }
 
 // One-tap connect cards shown on the hub's no-machine home. Split out of
-// HubComponents.swift so that large file stays focused on the project/lane/chat
+// HubComponents.swift so that large file stays workspace on the project/lane/chat
 // list rendering.
 
 // MARK: - Quick-connect (no-machine home)

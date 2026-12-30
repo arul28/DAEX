@@ -7,9 +7,9 @@
  *
  * Sign-in belongs to the CLI and is the user's own `agy` login: the default
  * `~/.gemini/antigravity-cli` folder and the OS keyring (Credential Manager,
- * Keychain, Secret Service; a file where none works). ADE never passes
- * `--gemini-dir`, so a sign-in in the user's terminal and in ADE is one login.
- * The Google-account sign-in is `agy acp --login` (`ai/antigravitySignIn.ts`).
+ * Keychain, Secret Service; a file where none works). Only a chat bound to
+ * its own Gemini key uses a separate `--gemini-dir` for its selector.
+ * Google sign-in uses agy login locally and agy acp --login remotely.
  *
  * ## Spawn
  *
@@ -66,7 +66,7 @@
  *    on a `localhost` listener without printing the link, so ADE does not use
  *    it for the Google account.
  * 2. `sessionCapabilities`: resume, close, load, list, additionalDirectories,
- *    fork (1.5.23+). With `session/close`, chats in one lane share one process.
+ *    fork (1.5.23+). With `session/close`, sharing is possible only without chat-scoped env.
  * 3. `mcpCapabilities`: `{ http: true }` (1.5.26+ in default single-process
  *    mode, with per-session header isolation; SSE still bridges over stdio via
  *    `daex mcp stdio-bridge`). Client MCP servers load tools lazily through
@@ -116,6 +116,7 @@
  *     the logs (`antigravityChildWork.ts`, `antigravitySubagentTranscript.ts`).
  */
 
+import fs from "node:fs";
 import path from "node:path";
 import {
   capability,
@@ -143,9 +144,11 @@ import { allocateAcpScratchDir } from "../acpScratchDirs";
 import { ANTIGRAVITY_PROMPT_MAX_BYTES } from "../../crossProviderReplayFork";
 import { watchAntigravityTurnOutcome } from "./antigravityTurnOutcome";
 import { normalizeAntigravitySessionUpdate } from "./antigravitySessionUpdates";
+import { antigravityChildQuestions } from "../antigravityChildToolFilter";
 import { createAntigravityBackgroundWork } from "./antigravityChildWork";
 import { antigravityStoredSubagentTranscript } from "./antigravitySubagentTranscript";
-import { antigravityCredentialEnv, readAntigravitySettings } from "../../../ai/antigravityAuth";
+import { ensurePrivateDirectory } from "../../../shared/trustedWindowsTools";
+import { antigravityCredentialEnv, antigravityMachineLaunchMethod, readAntigravitySettings } from "../../../ai/antigravityAuth";
 import type { AntigravityAuthMethod } from "../../../../../shared/types/config";
 import { gitCommonDirOf } from "../../../projects/worktreeParent";
 import { pathsEqual } from "../../../shared/pathCompare";
@@ -322,7 +325,15 @@ export function antigravityNoopBrowser(platform: NodeJS.Platform = process.platf
   return "/usr/bin/true";
 }
 
-/** The agent's own environment for one launch. Exported for the sign-in runner. */
+/** Local Google sign-in lets agy open the user's browser and own the callback. */
+export function antigravityLoopbackEnv(baseEnv: NodeJS.ProcessEnv, scratchDir: string): NodeJS.ProcessEnv {
+  const env = antigravityCredentialEnv(baseEnv, "oauth-personal");
+  for (const key of Object.keys(env)) {
+    if (/^(ANTIGRAVITY_HARNESS_PATH|TMPDIR|TEMP|TMP)$/i.test(key)) delete env[key];
+  }
+  return { ...env, TMPDIR: scratchDir, TEMP: scratchDir, TMP: scratchDir };
+}
+
 export function antigravitySpawnEnv(args: {
   baseEnv: NodeJS.ProcessEnv;
   scratchDir: string;
@@ -352,11 +363,25 @@ export function antigravitySpawnEnv(args: {
  */
 export function buildAntigravitySpawnPlan(
   context: AcpSpawnContext,
-  method: AntigravityAuthMethod | null = readAntigravitySettings(context.baseEnv).method,
+  method?: AntigravityAuthMethod | null,
   extraArgs: readonly string[] = [],
 ): AcpSpawnPlan {
+  // Keep the selector stable for resume, separate from Google, probes and unattended sessions.
+  if (context.geminiKeyDir) {
+    method = "gemini-api-key";
+    const dir = path.join(context.geminiKeyDir, "antigravity-cli");
+    ensurePrivateDirectory(context.geminiKeyDir);
+    ensurePrivateDirectory(dir);
+    const settings = fs.lstatSync(path.join(dir, "settings.json"), { throwIfNoEntry: false });
+    if (settings && (!settings.isFile() || settings.nlink !== 1)) throw new Error("Unsafe Antigravity settings file.");
+    fs.writeFileSync(path.join(dir, "settings.json"), JSON.stringify({ auth: { type: method } }), { mode: 0o600 });
+    extraArgs = [...extraArgs, "--gemini-dir", context.geminiKeyDir];
+  } else if (method === undefined) {
+    method = antigravityMachineLaunchMethod(context.baseEnv, context.antigravityGoogle ? "google" : "machine");
+  }
   const scratchDir = allocateAcpScratchDir("antigravity");
   return {
+    ...(context.geminiKeyDir ? { cliDir: path.join(context.geminiKeyDir, "antigravity-cli") } : {}),
     command: context.binaryPath,
     args: [...(context.binaryArgs ?? []), ...ANTIGRAVITY_ACP_ARGS, ...extraArgs],
     cwd: context.cwd,
@@ -369,7 +394,6 @@ function buildSpawnPlan(context: AcpSpawnContext): AcpSpawnPlan {
   return buildAntigravitySpawnPlan(context);
 }
 
-/** Who pays, from the recorded method only (no token read, no network). */
 /**
  * The account tier `session/new` names in `_meta.antigravity.tier`
  * (`{ name, id, upgradeUri }`, e.g. "Antigravity Starter Quota" on a Google
@@ -387,7 +411,7 @@ function antigravityTierName(sessionMeta: Readonly<Record<string, unknown>> | nu
 const readAntigravityAccount: AcpAccountReader = ({ env, sessionMeta }) => {
   const method = readAntigravitySettings(env).method;
   const plan = antigravityTierName(sessionMeta);
-  if (method === "gemini-api-key" || method === "agent-platform") return { provider: "antigravity", kind: "api_key" };
+  if (env.GEMINI_API_KEY || method === "gemini-api-key" || method === "agent-platform") return { provider: "antigravity", kind: "api_key" };
   if (method === "oauth-personal" || method === "oauth-business" || plan) {
     return { provider: "antigravity", kind: "subscription", ...(plan ? { plan } : {}) };
   }
@@ -506,7 +530,7 @@ export const antigravityDialect = defineAcpDialect({
   // when `auto` or `accept-edits` mode escalates a tool call to the user.
   permissionDecisionReason: extractAntigravityPermissionDecisionReason,
   // A quota or API error arrives as `end_turn`; the session log says it failed.
-  turnOutcome: watchAntigravityTurnOutcome,
+  turnOutcome: (args) => watchAntigravityTurnOutcome(args, args.cliDir),
   // Edit paths, a new file's text and command output (antigravitySessionUpdates.ts).
   normalizeSessionUpdate: normalizeAntigravitySessionUpdate,
   // 1.5.27 added media prompts and advertises `promptCapabilities.audio`; it
@@ -528,6 +552,8 @@ export const antigravityDialect = defineAcpDialect({
   asyncQuestions: antigravityAskQuestions,
   // Subagent cards, read from agy's session logs (antigravityChildWork.ts).
   backgroundWork: createAntigravityBackgroundWork,
+  // agy stops waiting on a subagent's permission question after 60 s (antigravityChildToolFilter.ts).
+  childQuestions: antigravityChildQuestions,
   // A child's thinking, replies and tools, from its own log (antigravitySubagentTranscript.ts).
   storedSubagentTranscript: antigravityStoredSubagentTranscript,
   // A message typed during a turn steers it: agy's 1.5.0 release added

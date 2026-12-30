@@ -63,6 +63,8 @@ struct LinearLaunchScreen: View {
   @State private var kickoff: String
   @State private var selectedModelOption: WorkModelOption?
   @State private var modelPickerPresented = false
+  /// The accounts and keys the agent can start on, and the one it does.
+  @StateObject private var payers = WorkPayerModel()
   @State private var busy = false
   @State private var errorMessage: String?
 
@@ -102,7 +104,41 @@ struct LinearLaunchScreen: View {
   private var canLaunch: Bool {
     guard !busy else { return false }
     if sessionType == .laneOnly { return true }
-    return !modelId.isEmpty && !kickoff.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    return !modelId.isEmpty && payerProblem(for: launchPayer) == nil && !kickoff.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+  }
+
+  private var payerPlace: WorkPayerPlace {
+    .current(fleetKey: syncService.workspaceMachineKey, newCloudComputer: false,
+             name: syncService.workspaceMachineDisplayName, sync: syncService)
+  }
+
+  private var launchPayer: WorkPayerFields {
+    payers.fields(provider: provider, modelId: modelId, cli: sessionType == .cli, option: selectedModelOption)
+  }
+
+  private func payerProblem(for payer: WorkPayerFields) -> WorkPayerProblem? {
+    let cli = sessionType == .cli
+    let automaticKey = payer.credentialId == nil && payer.connectionChoice?.selection.id.hasPrefix("key:") == true
+    if let problem = payers.problem(provider: provider, modelId: modelId, cli: cli, automaticKey: automaticKey) {
+      return problem
+    }
+    // Refuse an invalid Cloud route before Linear creates the lane.
+    guard payerPlace.isCloud, !modelId.isEmpty else { return nil }
+    let launch = NewChatConnectionLaunch(
+      provider: provider, modelId: modelId, cli: cli, presetId: payer.presetId, instanceId: payer.instanceId,
+      credentialId: payer.credentialId, cloudKeyVersion: payer.cloudKeyVersion?.value,
+      disableAutomaticApiKey: payer.disableAutomaticApiKey, choice: payer.connectionChoice
+    )
+    return AccountCloudLaunchStore.shared.connectionIssue(launch).map { WorkPayerProblem(message: $0, fix: .pick) }
+  }
+
+  private func showModel(provider next: String, modelId nextModel: String) {
+    provider = next
+    modelId = nextModel
+    modelName = linearPrettyModelName(nextModel)
+    selectedModelOption = nil
+    reasoningEffort = ""
+    codexFastMode = false
   }
 
   var body: some View {
@@ -112,6 +148,19 @@ struct LinearLaunchScreen: View {
         if !laneOnly { sessionTypePicker }
         if sessionType.needsAgentConfig {
           agentConfig
+          if let problem = payerProblem(for: launchPayer) {
+            WorkPayerNote(
+              problem: problem,
+              onPick: { modelPickerPresented = true },
+              onRetry: { Task { await payers.refresh(payerPlace, host: syncService, using: syncService, force: true) } },
+              onSettings: {
+                // Settings can't open over this sheet.
+                let sync = syncService
+                sync.linearPanePresented = false
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { sync.settingsPresented = true }
+              }
+            )
+          }
           kickoffEditor
         } else {
           laneOnlyNote
@@ -132,6 +181,12 @@ struct LinearLaunchScreen: View {
         fastModeAllowed = defaults.fastModeAllowed ?? true
       }
     }
+    .modifier(WorkPayerSync(
+      payers: payers, place: payerPlace, host: syncService, sync: syncService,
+      provider: provider, modelId: modelId, cli: sessionType == .cli, projectId: syncService.activeProjectId,
+      holds: busy || !sessionType.needsAgentConfig,
+      onModel: showModel(provider:modelId:), onDefaultsKnown: {}
+    ))
     .navigationTitle(laneOnly ? "New lane · \(issue.identifier)" : "Launch \(issue.identifier)")
     .navigationBarTitleDisplayMode(.inline)
     .toolbar {
@@ -154,12 +209,14 @@ struct LinearLaunchScreen: View {
         currentCodexFastMode: codexFastMode,
         fastModeAllowed: fastModeAllowed,
         cursorAvailabilityMode: sessionType == .cli ? .cli : .chat,
+        onSwitchToChat: { sessionType = .chat },
         isBusy: false,
+        payers: payers,
         onSelect: { option, pickedReasoning, runtimeProvider, pickedFastMode in
           selectedModelOption = option
           modelId = option.id
           modelName = option.displayName
-          provider = sessionType == .cli
+          provider = sessionType == .cli && !option.isDirectConnectionModel
             ? workResolveCliProvider(for: option.id, provider: runtimeProvider) ?? runtimeProvider
             : runtimeProvider
           let nextReasoning = pickedReasoning ?? ""
@@ -192,6 +249,15 @@ struct LinearLaunchScreen: View {
         ForEach([LinearLaunchSessionType.chat, .cli]) { type in
           let isSelected = sessionType == type
           Button {
+            if type == .cli && workIsAdeFreeModel(modelId) {
+              let pick = workDefaultModelIdForAvailabilityMode(preferredProvider: provider, mode: .cli)
+              modelId = pick?.modelId ?? ""
+              provider = pick?.provider ?? provider
+              modelName = linearPrettyModelName(modelId)
+              selectedModelOption = nil
+              reasoningEffort = ""
+              codexFastMode = false
+            }
             withAnimation(.snappy(duration: 0.16)) { sessionType = type }
           } label: {
             HStack(spacing: 6) {
@@ -216,6 +282,12 @@ struct LinearLaunchScreen: View {
         LinearConfigRow(label: "Model", value: modelName.isEmpty ? "Choose model" : modelName)
       }
       .buttonStyle(.plain)
+
+      if let payer = payers.shown(provider: provider, modelId: modelId, cli: sessionType == .cli) {
+        Divider().overlay(ADEKit.edge.opacity(0.5))
+        Button { modelPickerPresented = true } label: { LinearConfigRow(label: "Runs on", value: payer.label) }
+          .buttonStyle(.plain)
+      }
 
       Divider().overlay(ADEKit.edge.opacity(0.5))
 
@@ -270,9 +342,16 @@ struct LinearLaunchScreen: View {
 
   private func performLaunch() async {
     guard !busy else { return }
+    let onApiConnection = payers.current(provider: provider, modelId: modelId)?.isApi == true
+    // Fixed here: a later change of a key or a switch never moves this start.
+    let payer = launchPayer
     if sessionType.needsAgentConfig {
+      if let problem = payerProblem(for: payer) {
+        errorMessage = problem.message
+        return
+      }
       let availabilityMode: WorkCursorAvailabilityMode = sessionType == .cli ? .cli : .chat
-      guard workModelAllowedForAvailabilityMode(modelId: modelId, provider: provider, mode: availabilityMode) else {
+      guard onApiConnection || workModelAllowedForAvailabilityMode(modelId: modelId, provider: provider, mode: availabilityMode) else {
         errorMessage = sessionType == .cli
           ? "This model is available for chat only. Choose a CLI-capable model."
           : "This model is available for CLI only. Choose a chat-capable model."
@@ -322,12 +401,20 @@ struct LinearLaunchScreen: View {
           copilotAutoTier: wire.copilotAutoTier,
           devinPermissionMode: wire.devinPermissionMode,
           cursorModeId: wire.cursorModeId,
-          pendingDisplayName: cfg.kickoff
+          pendingDisplayName: cfg.kickoff,
+          presetId: payer.presetId,
+          instanceId: payer.instanceId,
+          credentialId: payer.credentialId,
+          cloudKeyVersion: payer.cloudKeyVersion,
+          disableAutomaticApiKey: payer.disableAutomaticApiKey,
+          connectionChoice: payer.connectionChoice
         )
         return summary.sessionId
       },
       launchCli: { laneId, cfg in
-        let cliProvider = try workCliProviderForStart(modelId: cfg.modelId, provider: cfg.provider)
+        // A saved API connection names its agent; its model id says nothing about one.
+        let cliProvider = onApiConnection ? cfg.provider
+          : try workCliProviderForStart(modelId: cfg.modelId, provider: cfg.provider)
         let wire = workRuntimeWireFields(provider: cliProvider, mode: cfg.runtimeMode)
         let result = try await sync.startCliSession(
           laneId: laneId,
@@ -341,6 +428,11 @@ struct LinearLaunchScreen: View {
           modelId: cfg.modelId,
           reasoningEffort: cfg.reasoningEffort.isEmpty ? nil : cfg.reasoningEffort,
           fastMode: fastSupported && fastModeAllowed ? cfg.codexFastMode : nil,
+          presetId: payer.presetId,
+          instanceId: payer.instanceId,
+          credentialId: payer.credentialId,
+          cloudKeyVersion: payer.cloudKeyVersion,
+          connectionChoice: payer.connectionChoice,
           cols: 48,
           rows: 24
         )
@@ -356,13 +448,15 @@ struct LinearLaunchScreen: View {
       ADEHaptics.success()
       switch outcome {
       case let .session(_, sessionId):
-        WorkComposerPreferences.save(
-          provider: provider,
-          modelId: modelId,
-          runtimeMode: runtimeMode,
-          reasoningEffort: reasoningEffort,
-          codexFastMode: codexFastMode
-        )
+        if !onApiConnection {
+          WorkComposerPreferences.save(
+            provider: provider,
+            modelId: modelId,
+            runtimeMode: runtimeMode,
+            reasoningEffort: reasoningEffort,
+            codexFastMode: codexFastMode
+          )
+        }
         syncService.requestedWorkSessionNavigation = WorkSessionNavigationRequest(sessionId: sessionId)
       case let .laneOnly(laneId):
         syncService.requestedLaneNavigation = LaneNavigationRequest(laneId: laneId)

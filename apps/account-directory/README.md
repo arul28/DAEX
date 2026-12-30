@@ -741,9 +741,12 @@ account bearer. The plan rules, hours, disk and cleanups are in
 | `POST /cloud/billing/{checkout,portal,extra-hours,plan-cleanup,free-unlock}` | [Payments](#payments) |
 | `GET /cloud/referrals`, `POST /cloud/referrals/redeem` | Referral summary and code redeem: a friend's invite or a promo code, one per account (entering the code the account already has answers `accepted` and writes nothing) |
 | `GET /cloud/lanes/without-computer`, `POST /cloud/projects/computers/delete`, `/cloud/automations…` | Kept lanes, a project's computers (with `dryRun`), automations whose home is ADE Cloud |
+| `POST /cloud/lanes/archived/:lane`, `POST /cloud/runner-chat/archived` (`laneArchive.ts`), `GET /cloud/lanes/deleted`, `POST …/:lane/restore`, `DELETE …/:lane` (`deletedLanes.ts`) | Archive a lane whose computer rests (409 `computer_awake` else) and what its chats borrowed; the 30-day undo of deleted lanes |
 
 - `cloud_computers` records each computer's owner. A call for another
-  account's or an unknown instance id is 404.
+  account's or an unknown instance id is 404. D1 allows 100 columns in a table
+  and it has 99, so a new fact about a DAEX Cloud Mac goes in `cloud_macs`
+  (one row for each Mac, `computer_id` = `instance_id`, deleted with it).
 - Every wake, start, send and create refusal is `{ code, message }` from
   `CLOUD_REFUSAL_CODES`. Clients show `message`. `computer_limit` adds
   `CloudComputerLimitDetail` (`planId`, `limit`, `total`, `lanes`,
@@ -903,13 +906,10 @@ start's `needs`; a failed start moves on). Revyl starts phones only with the
 owner's switch `CLOUD_PHONE_REVYL=on`. Each phone row keeps the provider it
 started on, and a Revyl phone is still read and stopped with the switch off.
 No answer names a provider; what differs is `abilities`. Without a tester's
-pick, a free plan's phone is NoMac's alone (a refusal answers 503 `phone_busy`
-with the paid plans' line) and a paid plan's falls back to Revyl, up to what
-the plan itself costs each period at Revyl's rate (`revylLimitMicros`: about
-80 minutes on Plus, 330 on Pro, 830 on Max; the phone's `stop_at` stops at
-it). Past that, a paid plan's phone is NoMac's alone and a refusal is the same
-`phone_busy` without the upgrade line. The limit is internal: no answer names
-it. The daily cost report lists paid iPhone minutes and Revyl's share. Who may use it is the
+pick, a start that needs what only Revyl does goes to Revyl on every plan.
+When NoMac has no phone free, a paid plan's start falls back to Revyl and a
+free plan's answers 503 `phone_busy` with the paid plans' line. Only credits
+bound the phones: no plan has a limit of its own on Revyl. The daily cost report lists paid iPhone minutes and Revyl's share. Who may use it is the
 var `CLOUD_PHONE_ACCESS`: `beta` (the default: only accounts the owner adds;
 everyone else reads `off`, and a start answers 403 `phone_not_on_account`),
 `all`, or `off`. `CLOUD_PHONES_PAUSED=1` refuses
@@ -939,7 +939,7 @@ new phones (503 `phone_paused`) while running ones finish. The feature doc is
 - `POST /cloud/phone/call` `{ action, body?, query? }` (Revyl phones only, which
   have no per-phone token): one call to the account's live phone, Revyl's answer
   passed back as it is. `proxy.<name>` is an allowlisted device call;
-  `build.upload_url|start|status|logs|install` build the brain's packed source
+  `build.upload_url|start|status|logs|cancel|install` build the brain's packed source
   (an Xcode project or an Expo app, `expo: true`; or a prebuilt `.app`) on
   Revyl's runners into the workspace's app; `build.app_version|app_upload|app_register`
   register a prebuilt `.app` by its content digest with no runner. A new
@@ -947,6 +947,24 @@ new phones (503 `phone_paused`) while running ones finish. The feature doc is
   (`cloud_phone_app_uploads`, 429 `app_upload_limit`); the same app again
   that day counts once (up to 3 upload sessions), a session registers only
   its own digest, and a digest lookup never counts.
+- Four actions of `POST /cloud/phone/call` are not for Revyl phones only.
+  `build.lookup` finds a finished simulator build of the account
+  (`cloud_phone_build_cache`, `src/cloud/phoneBuildCache.ts`) before anything is
+  uploaded or charged. `app.install_artifact` and `app.install_status` put a
+  build or Expo Go on the live phone, whoever runs it (`src/cloud/phoneArtifacts.ts`).
+  `expo_go.resolve` says whether the server has an SDK's Expo Go. The client names
+  only `{ kind: "simulator", versionId }` or `{ kind: "expo_go", sdkMajor,
+  clientVersion }`, also as `artifact` on `POST /cloud/phone`. The Worker makes the
+  download link and never answers, logs or keeps it. Deploy migration
+  `0171_cloud_phone_build_cache.sql` before the Worker.
+- A simulator build on Revyl's runners (`build.start`) uses credits at the
+  phone's price, by the second it ran (`src/cloud/phoneBuildMeter.ts`,
+  migration `0170_cloud_phone_build_metering.sql`). Deploy the migration before the
+  Worker. The start needs `buildCredits: true`, else 409 `phone_needs_update`.
+  Install links and TestFlight builds (`build.unsigned_ipa`, `build.release`)
+  use no credits. They have a monthly allowance of their own
+  (`deviceBuildLimitMicros`); past it, 503 `phone_busy` with `reason:
+  "cloud_build_allowance"` and one `cloud_build_allowance_hit` in Sentry and PostHog.
 - The phone draws from the account's credits at one a minute (`credits.ts`):
   the plan's, then earned ones, then any minute while extra credits (the
   extra-hours switch) are on. Each phone is a `cloud_phones` row (label
@@ -984,8 +1002,14 @@ new phones (503 `phone_paused`) while running ones finish. The feature doc is
   `npx wrangler secret put AGENT37_WEBHOOK_SECRET [--env production]`.
 - `POST /cloud/nomac/webhook`: NoMac's deliveries, checked against
   `NOMAC_WEBHOOK_SECRET` (`nomac-signature`, refused past 5 minutes), each id
-  taken once. `phone.*` settle a phone; `credit.low` emails the owner.
-  Make the webhook at NoMac with `phone.ready`, `phone.ended` and `credit.low`.
+  taken once. `phone.*` settle a phone, `mac.*` and `drive.*` move a DAEX
+  Cloud Mac (`docs/features/ade-cloud/README.md`), and the credit events email
+  the owner. Make the webhook at NoMac with `phone.ready`, `phone.ended`,
+  `mac.ready`, `mac.ended`, `mac.ending_soon`, `drive.saved`, `drive.deleted`,
+  `credit.low` and `credit.auto_top_up`. An event it isn't subscribed to is
+  missed, not refused. The minute tick still starts, extends and ends Macs
+  without them, only later. Nothing else brings the spend-cap and credit
+  warnings, why a Mac's session ended, or what a drive's save cost.
 - Secrets: `NOMAC_API_KEY` (`nmk_…`), `NOMAC_WEBHOOK_SECRET`, and optional
   `NOMAC_EMBED_SECRET` (`nme_…`) for NoMac; `REVYL_PARTNER_API_KEY` for Revyl,
   which makes one workspace per account (`ade-<userId>`, a synthetic
@@ -997,6 +1021,35 @@ new phones (503 `phone_paused`) while running ones finish. The feature doc is
   `0047_cloud_phone_beta.sql`, `0048_cloud_phone_usage.sql` and
   `0057_cloud_phone_provider.sql` before the Worker that reads them deploys.
 - The owner adds accounts with `POST /cloud/owner/phone-beta`, below.
+
+#### Expo Go for cloud iPhones
+
+A cloud iPhone can get Expo Go from DAEX's own R2 bucket (`ade-expo-go-production`,
+and `ade-expo-go` for development), so no person uploads its 400 MB or more. The
+bucket holds only Expo's official Simulator app: no account data is in it, and an
+account's deletion never touches it. For any SDK with no manifest yet, the server
+answers `available: false` and DAEX falls back to its own copy.
+
+Updates run automatically every day via `.github/workflows/sync-expo-go-r2.yml`
+(`node scripts/publish-expo-go.mjs --sync-latest 5 --bucket ade-expo-go-production --if-missing`).
+To publish an SDK manually on a Mac or Linux with `tar` and `zip`:
+
+```bash
+cd apps/account-directory
+node scripts/publish-expo-go.mjs --sdk 59 --bucket ade-expo-go-production --if-missing
+# Or dry-run without uploading:
+node scripts/publish-expo-go.mjs --sdk 59 --dry-run
+```
+
+An object's name has the SHA-256 of its content and is never overwritten; the
+manifest is written last after read-back verification. Run one publish of a given
+SDK at a time.
+
+An R2 binding can't sign links, so the phone downloads through this Worker
+(`GET /cloud/phone/expo-go/…`) with an HMAC-signed link that lives 30 minutes.
+DAEX's own code never logs it. Cloudflare's sampled invocation logs
+(`observability`) keep request URLs, so a link can be in them for those 30 minutes.
+It opens only the public Expo Go file.
 
 ### Payments
 
@@ -1033,8 +1086,17 @@ new phones (503 `phone_paused`) while running ones finish. The feature doc is
 
 Anti-spam and fast owner alerts, not usage limits (`src/cloud/blocks.ts`,
 `src/cloud/safety.ts`, migration `0037_cloud_safety.sql`). The free plan is
-50 hours (Medium-hours; Small is unlimited) and 2 computers with the GitHub rules (`freePlanGithub.ts`: a GitHub account at
-least 30 days old, one free plan per GitHub account).
+50 Medium-hours and 2 computers. With `free_github_gate=open`, a DAEX account
+is enough. No GitHub account, a GitHub account younger than 30 days and a
+Clerk profile GitHub can't find all get the same limits. An eligible GitHub
+account is claimed at the first check once it reaches 30 days. One free plan
+per GitHub account and per computer still applies. Blocks still apply.
+
+The owner can close admission (`free_github_gate=on`). The spending backstop
+also closes it at the rolling 24-hour cap. Closing keeps existing admissions
+and their credits. New accounts then need a connected GitHub account for
+free credits. If it's younger than 30 days, a card can lift the wait.
+Reopening clears missing and young GitHub holds on the next check.
 
 - **Kill switch.** `CLOUD_CREATES_PAUSED=1` refuses every new computer, copy
   and launch start with 503 `creates_paused`. Existing computers keep working.
@@ -1091,7 +1153,11 @@ least 30 days old, one free plan per GitHub account).
   (`pending`). `"provider": "nomac" | "revyl" | null` with an add sets that
   tester's provider (null: the server's). See "The ADE Cloud iPhone".
 - **One card, one free unlock** (`cloud_free_card_claims`, unique on the
-  fingerprint). The free-unlock Checkout takes cards only, asks for 3D Secure
+  fingerprint). An unverified Free account can add a card at no charge even
+  without a hold. This raises the daily model limit and lifts network limits
+  specific to unverified accounts. If GitHub verifies the account before
+  completion, Stripe keeps the saved card and DAEX leaves its unlock unused.
+  The free-unlock Checkout takes cards only, asks for 3D Secure
   (`request_three_d_secure=any`), and the webhook reads the fingerprint from
   the SetupIntent. A used or blocked card is refused, detached from the
   customer, and alerts the owner. Paid plans take any card. A completion that
@@ -1169,6 +1235,31 @@ least 30 days old, one free plan per GitHub account).
   refresh's too); a revision with no size yet is counted apart, never priced at
   0. Snapshots are in the report only, not in the month's estimate or the cap.
 
+## Account API connections
+
+`src/cloud/apiConnections.ts` serves the signed-in account on desktop, web
+and iPhone without starting a computer. Only the Worker can use the relay’s
+connection administration route to read a saved connection for editing.
+
+| Route under `/cloud/api-connections` | Behavior |
+| --- | --- |
+| `GET` | Masked summaries and eligible native key references. |
+| `PUT` | Save the draft and models. Supply the revision read, or `absent` for a new client-generated ID. |
+| `DELETE /:id` | Remove at the revision supplied in `If-Match` or the `revision` query parameter. |
+| `POST /models`, `POST /test` | Probe a public endpoint. Linked keys and OpenCode Console plans cannot use this probe. |
+| `GET /preferences`, `PUT /preferences` | Read preferences and their revision, or apply one change at that revision. |
+
+A stale edit returns 409. Refresh before trying again. A default referencing
+an API connection also needs its own current revision and eligibility on the
+chosen computer. The native key’s `useForCloudChats` switch remains separate.
+
+**Rollout.** Deploy the [push relay](../push-relay/README.md#api-connections)
+before the account directory, as in `.github/workflows/deploy-web.yml`.
+The relay enforces revisions, scopes and the versioned record format.
+Hosts advertise `direct_connections` and the launch client sends
+`direct_connections=1`. A host that cannot verify a pinned direct route
+must update before taking the work. See [Cloud routing](../../docs/features/ade-cloud/README.md#api-connections-on-daex-cloud).
+
 ## Launches from the web and the phone
 
 A person with no computer of their own starts a chat on ADE Cloud straight
@@ -1187,8 +1278,8 @@ headers `authorization, content-type`.
 | `POST /cloud/launches/:id/messages/:msg/claim` | the computer | Takes one queued message to send (`{ claimId }`). 409 `message_taken` otherwise. |
 | `PUT /cloud/launches/:id/messages/:msg` | the computer | Says the claimed message was sent, or not. |
 | `GET /cloud/sign-ins` | web | What the account vault holds for ADE Cloud: saved or not, never a value. |
-| `PUT /cloud/sign-ins/:id` | web | Saves a key (`{ key }`) to the account vault; for `claude`, a Claude pass (`sk-ant-oat…`). |
-| `DELETE /cloud/sign-ins/:id` | web | Removes it (for `claude`, every pass). |
+| `PUT /cloud/sign-ins/:id` | web | Saves a supported API key (`{ key }`) to the account vault. For `claude` the server returns 410. |
+| `DELETE /cloud/sign-ins/:id` | web | Removes the key. For `claude` this purges legacy entries. |
 | `GET /cloud/models` | web, phone | Models per provider with a default, for a picker before any computer exists. OpenCode's are the live ones of the newest [model registry](#model-registry) snapshot (`listings`). |
 | `PUT /cloud/launches/:id/files/:file` | web, phone, desktop | A file for a launch or a queued message (`src/cloud/launchFiles.ts`, at most 10 of 25 MB per draft). An account holds at most 300 open drafts and 2 GB in them; the upload reserves its size before its body is read (migration 0068). 429 `uploads_full` past either, 410 `files_expired` for an expired draft. |
 
@@ -1201,9 +1292,10 @@ The server's own rules:
 | --- | --- |
 | Queued launch messages | The first message (`chat.prompt`, id `chat.messageId` or the launch id) is row 1, stored with the launch. Later sends are rows 2 and on, at most 20 before the chat starts. The text is plain in D1, like `request_json`. A claim is one conditional write, written before the send; only its claim id finishes it. A send the computer can't confirm is reported failed, never sent twice. |
 | Continue launches | `continueChat { machineKey, chatId, kind?: "chat" \| "cli" }`. One active launch per lane and chat (`cloud_launches_continue`); a second start answers the running one. For a CLI the agent comes from the tool type and `modelId` is "". The end of a launch fails its queued messages, but `delivered` stays (`chatMessagesDeliveredStatement`). A Retry answers 409 `computer_busy` while a newer launch continues the chat. |
-| Sign-in on the computer | `waiting_for_sign_in` with `signIn` (`CloudLaunchSignIn`): a device code, `url_paste` (to `POST /cloud/instances/:id/sign-ins/:job/code`), `api_key` (`PUT /cloud/sign-ins/:id`) or `desktop`. Claude is `url_paste` (`claude setup-token`; the pass goes to the vault). Cursor, OpenCode and Pi read account keys; Antigravity and Qwen sign in only on the desktop (`CLOUD_REMOTE_SIGN_IN`). The computer waits 30 minutes; the cron ends the launch at 45 and deletes its computer. |
+| Sign-in on the computer | `waiting_for_sign_in` with `signIn` (`CloudLaunchSignIn`) supports a device code, `url_paste`, `api_key`, `desktop` or `terminal`. Claude and ChatGPT/Codex subscriptions run in the CLI only. The person completes `claude auth login` or `codex login --device-auth` in a private terminal on that computer. The login stays there (Codex also supports an optional saved `OPENAI_API_KEY`). See `CLOUD_REMOTE_SIGN_IN`. |
+| Sign-in wait | Setup and sign-in can overlap. Linux waits 15 minutes and Mac waits 10. Cron allows 45 minutes for a silent computer. On credit-based sizes, only uncharged waits count toward the three per account per UTC day. A successful launch charges the full wait. Other work during the wait starts charges from that point (`signInWait.ts`). |
 | Clone check | Before a create: a vault Git credential or the GitHub App sign-in (one `GET /repos/{owner}/{repo}`). App connected but not installed for a private repository: 403 `github_app_not_installed` with `installUrl`. A public repository goes on. |
-| The sign-ins route | The web's path to the vault on the push relay, through the `ACTIVITY_RELAY` binding with the caller's own bearer, so it reaches only the caller's vault (`integration/cloud-key-<id>`, `provider_login/claude-pass/<hex>`). A value passes through memory only. |
+| The sign-ins route | The web's path to the vault on the push relay, through the `ACTIVITY_RELAY` binding with the caller's own bearer, so it reaches only the caller's vault (`integration/cloud-key-<id>`). A value passes through memory only. |
 
 ## Saved chats and other saved copies
 
@@ -1225,7 +1317,7 @@ under the prefixes `chats/`, `sessions/`, `capsules/` and `backups/`.
 | --- | --- | --- |
 | `GET/PUT/DELETE /cloud/chats[/:m/:c]` (`chats.ts`) | Saved chats, one R2 object per part. Parts append by sequence and every upload can be replayed: the same part answers 200, the newest part may be resent with more text, anything else is `409 sequence_conflict` and the computer starts that chat over. Each part carries the chat's row; its `settings` (model, preset, thinking level, Fast, access modes; `cloudChatRowSettingsOf` keeps only known fields) are sealed in the summary and come back on the row, so a client shows them while the computer rests. So is the chat's Workstream Group (below). | 8 MiB a part; 2 GiB an account (`cloud.chat_account_full`) |
 | `POST /cloud/chats/:m/:c/move` (`chats.ts`) | From the new computer after a continue: the D1 row takes the new machine key and keeps its R2 key, so old parts stay readable. It records `forked_from_*`, deletes the old capsule, and moves the queued messages. A GET of the old key finds the moved row; a PUT to it answers 409. The same move again answers `moved: false`. | |
-| `POST /cloud/chats/:m/settle` (`chats.ts`) | Settles or unsettles saved chats with `{ chatIds, settled }` (at most 200 ids) without dialing or waking a computer. Sets `settled_at` on the rows under `:m` only, so a chat a move re-keyed to another computer is never changed through its old address, and answers the ids it changed so a client files only what the server took. | |
+| `POST /cloud/chats/:m/settle` (`chats.ts`) | Settles or unsettles saved chats with `{ chatIds, settled }` (at most 200 ids) without dialing or waking a computer. Sets `settled_at` on the rows under `:m` only, so a chat a move re-keyed to another computer is never changed through its old address, and answers the ids it changed so a client files only what the server took. A Lead is never settled: whether it is one, the copy of the computer that the change goes to says, else that of the one it took the place of, unless the chat was worked on or made a Lead there after the move. Between copies, the one its computer saved last decides (`savedAt`, sealed in the summary), never one that a client's edit touched. It is left out, and a request with nothing else gets 403 `lead_stays_open`; `/edits` does the same for a settle or a snooze. | |
 | `GET/PUT/DELETE /cloud/sessions[/:m/:s]` (`sessionCopies.ts`) | CLI and shell copies, one sealed object each. A shell keeps its last 5,000 lines. | 2 MiB a copy; 512 MiB an account; 50 copies a computer |
 | `GET/PUT /cloud/git/:m/:lane` (`gitSummaries.ts`) | One sealed Git summary per lane, with the lane's pull requests (`prs`: number, title, state, branches and chat links). A PUT with an older `checkedAt` answers `kept: false`. A PUT with no `prs` (an older computer, or a failed read) keeps the saved list; an empty list removes it. | 500 changed files; 10 pull requests |
 | `GET/PUT /cloud/mentions/:m` (`mentionSnapshots.ts`) | The `@` menu a computer saves when it rests, one per computer and project (`?project=`): its rows but machines, each lane's file and folder names, and the models it can run. Gzipped, then sealed. Only the computer whose machine key is `:m` writes (a browser `Origin` is refused), filed under its own key; `:m` matches in any case. A PUT whose `savedAt` is not newer, or a `partial: true` one (a roster the computer failed to read) where a copy exists, answers `kept: true` and changes nothing; one more than 10 minutes past the server's clock is refused (400). A computer keeps its newest 8 projects. A GET with `since` equal to the saved time answers `{ unchanged: true }`; `lane` keeps one lane's files; `part=models` answers only the models, compact (`{ savedAt, models }`, `shared/cloudSavedModels.ts`: about 9 KB for 184 models). A deleted saved chat leaves the copies that list it (their saved time moves on 1 ms); deleted with the lane's saved chats, with a computer deleted without `keepLane`, and with the account. A blocked account still reads it. | 900 KB a copy (413 `snapshot_too_large`) |
@@ -1250,8 +1342,9 @@ copy says nothing of one either, as its computer.
 
 Deleting a computer keeps its copies. Deleting a chat removes its parts,
 messages and capsule. Deleting a lane removes its sessions, capsules, Git
-summaries and its computer's saved `@` menu, and its backups (`DELETE /cloud/instances/:id` with no `keepLane`,
-or `DELETE /cloud/lanes/without-computer/:lane`). A computer deletes the
+summaries and its computer's saved `@` menu (`DELETE /cloud/instances/:id` with no `keepLane`,
+or `DELETE /cloud/lanes/without-computer/:lane`); its backups stay 30 days for the undo, with
+the files git ignored. A computer deletes the
 backup of a lane whose work is all on GitHub, with every backup of that lane
 it restored. Deleting the account (Clerk `user.deleted`) removes the R2
 prefixes, the rows and the user key.
@@ -1349,7 +1442,7 @@ online.
 | `GET /cloud/account-secrets?kind=&origin=` (`accountSecrets.ts`) | Saved secret names and times, never a value. Only the kinds `secret`, `provider_api_key`, `provider_key`, `integration` and `project_secret`. | |
 | `GET /cloud/cto?origin=` (`ctoCopy.ts`) | The CTO account copy (at most 1 MB decoded, notes 20,000 characters, 50 routines). | `cloud.cto_copy_unreadable` in the log |
 | `POST /cloud/integrations/linear/query` (`integrations.ts`) | Fixed Linear documents only, with the account's Linear sign-in. The server renews a sign-in made with ADE's own Linear app (`linearRenewal.ts`, migration `0041`, off with `CLOUD_LINEAR_RENEWAL=0`). | 409 `linear_renewing`, `linear_needs_renewal`, `linear_not_connected` |
-| `POST /cloud/integrations/jira/search`, `.../jira/issue` | Jira through the account's Jira sign-in. Only `https://<label>.atlassian.net`, no redirects, answers capped at 4 MB. | `jira_not_connected`, `jira_site_unsupported`, `integration_failed` |
+| `POST /cloud/integrations/jira/search`, `.../jira/issue` | Jira through the account's Jira sign-in. Only `https://<label>.atlassian.net`, no redirects, answers capped at 4 MB. | `jira_not_connected`, `jira_refused`, `jira_site_unsupported`, `integration_failed` |
 
 The three integration routes share 30 requests a minute per account
 (`cloud_request_windows`, 429 `rate_limited`). Tokens stay in memory, and the
@@ -1379,31 +1472,39 @@ every rule: `docs/features/ade-cloud/README.md` (DAEX Free Models).
 | `GET /cloud/free-models/v1/models` | The aliases, in OpenAI's list shape. |
 | `POST /cloud/free-models/v1/chat/completions` | One model call, chat in `X-ADE-Chat-Id`; refusals are OpenAI errors with a `CloudFreeModelsErrorCode`. |
 
-Minute budgets (`takeRequest`): `free_models` 50 per account,
-`free_models_all` 550 for every account together, `free_models_seen` 60 for
-`consent` and `seen`. A UTC day: one bar per account in dollars of model cost
-(`src/cloud/freeModelsBar.ts`, migration `0123`), the same on every plan and
-for every model. 100% is `free_models_fallback_account_daily_usd` (default
-$3); a call on DAEX's own key takes its real cost, a call on Gravity
-`free_models_gravity_weight_pct` (default 10) percent of what its tokens would
-have cost. Clients get `usage` (`leftPercent`, `resetsAt`), never money.
-Past 2,900 calls at Gravity (`fm_gravity` in `cloud_sponsored_days`, under
-Gravity's own 3,000) the account's calls go to DAEX's key.
+The server allows 100 model calls per account per minute, 550 hosted calls
+across all accounts and 60 requests for consent and viewer updates per account.
+After 15 minutes away, a running turn can continue at two calls per minute for
+up to three hours since the last look. A gap over ten minutes ends that grace
+period. The card meter counts uncached input. Before the first card request it
+slows at 15 calls or $0.10 and pauses at 40 calls or $0.20. A card request
+covers 45 minutes of spend. Active Free Models turns can request timed cards
+even when the general timed rollout is off.
+
+Each UTC day the bar starts at $3 on Free (`free_models_fallback_account_daily_usd`)
+or $6 on Plus, Pro and Max (`free_models_paid_account_daily_usd`). Restricted
+Free accounts get $0.50. Calls on DAEX's key use their actual cost. Gravity
+calls use `free_models_gravity_weight_pct` of their estimated cost, initially
+0%. At zero weight they can continue on Gravity with an empty bar, up to
+2,900 calls per account per day. Clients receive `usage` as a percentage and
+reset time, `noBarModelIds` for these models and `upgradeModelIds` for models
+that require a paid plan. The OpenAI model list includes only eligible models.
 
 Configuration: the secret `GRAVITY_INFERENCE_KEY` (Gravity's `gr_inf_` key,
 `wrangler secret put GRAVITY_INFERENCE_KEY [--env production]`; also needs
 `GRAVITY_API_KEY` for the ads), the var `GRAVITY_INFERENCE` (the highest
 the instant `gravity_inference` setting may go: unset or `off` is a hard
-off, `testers`, `all`), `GRAVITY_INFERENCE_COUNTRIES` (default `US,CA`) and
+off, `testers`, `all`), `GRAVITY_INFERENCE_COUNTRIES` (default `US,CA,GB,AU`) and
 `GRAVITY_INFERENCE_BASE` (default `https://inference.trygravity.ai/v1`).
 Missing any key, the account state leaves `freeModels` out and the routes
 answer `free_models_off`.
 
 DAEX's own key (`src/cloud/freeModelsFallback.ts`, migration `0090`) runs
-GPT-6.1 Terra and GPT-6.2 Sol, which Gravity doesn't host, for the accounts
-the instant `free_models_own_key` setting reaches (`off`, `testers`, `all`),
-and directly serves all offered OpenRouter-backed models for viewers in
-`GRAVITY_COUNTRIES` outside `GRAVITY_INFERENCE_COUNTRIES` (default `GB,AU`)
+Muse Ember 1.1, MiniMax M3.1 Flash, GPT-6 Luna and Claude Haiku 5.5
+(80K estimated input limit), plus Particle-1, GPT-6.1 Terra and GPT-6.2 Sol on
+paid plans. The setting `free_models_own_key` controls this rollout (`off`,
+`testers`, `all`). If a deployment narrows the inference list, DAEX's key
+directly serves viewers in `GRAVITY_COUNTRIES` outside `GRAVITY_INFERENCE_COUNTRIES`
 without calling Gravity Inference (still enforcing consent v2+, the GitHub
 lock, Gravity ads meter, and the daily bar).
 It is also the paid fallback of the models Gravity hosts: only for an account whose yes is to
@@ -1412,9 +1513,11 @@ call Gravity refuses under an older yes gets the
 answer it gets without it. Tried first (`only`, or a chat inside its
 stretch), any refusal there sends the call on to Gravity; after Gravity
 couldn't answer the call (its capacity, a call still uncovered after the
-server's card request, unreachable or no stream within 60 s, a 5xx, a limit
+server's card request, unreachable or no stream within 190 s, a 5xx, a limit
 of its own, DAEX's key refused, or a model it dropped), only a refusal of the request
-itself (400, 413, 422) reaches the person. A call it never answered counts nowhere. Configuration: the
+itself (400, 413, 422) reaches the person. A user slowdown returns a 429 with a bounded
+`Retry-After`. User suspensions and policy refusals stop the call. None of
+these three outcomes triggers fallback or a shared outage alert. Configuration: the
 secret `OPENROUTER_FREE_MODELS_KEY` (`wrangler secret put
 OPENROUTER_FREE_MODELS_KEY [--env production]`) and the var
 `FREE_MODELS_FALLBACK` (the highest the instant `free_models_fallback`
@@ -1426,8 +1529,8 @@ account's bar, kept in `cloud_free_model_spend` with running calls held in
 owner email when it stops a call; until its real cost is in, a call counts at
 what no bill for it can pass: `estimateMicros` in `freeModelsFallback.ts`). Past `free_models_fallback_daily_usd`
 (default $20) the owner gets one email and nothing stops. It is part of the
-month's cost estimate, and the daily report has its own line. An account with
-neither GitHub nor a card may use $0.50 a day of it (a call goes only when a
+month's cost estimate, and the daily report has its own line. An unverified
+Free account has a smaller daily limit (a call goes only when a
 usual answer still fits, so one very long answer can end past it), and ten ad
 requests in a row with no ad to show, a long turn's timed ones too, pause these
 calls for the account until one comes (migration `0156`). Before a rollback to a Worker from before 0156, set

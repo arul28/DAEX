@@ -94,6 +94,7 @@ export type CliAuthStatus = {
    * its first turn downloads it, as a status read never does.
    */
   pinnedDownloadPending?: boolean;
+  authUnknown?: boolean;
   authenticated: boolean;
   verified: boolean;
   /** Optional Cursor CLI diagnostic only — not used for Cursor SDK auth. */
@@ -171,7 +172,7 @@ const CLI_AUTH_PROBES: Record<CliName, string[][]> = {
  */
 async function inspectAcpCliCredentials(
   cli: AcpCliName,
-): Promise<{ authenticated: boolean; verified: false }> {
+): Promise<{ authenticated: boolean; verified: false; authUnknown?: boolean }> {
   const home = homedir();
   const env = process.env;
   const dir = (override: string | undefined, fallback: string): string => {
@@ -239,7 +240,7 @@ async function inspectAcpCliCredentials(
   if (cli === "antigravity") {
     const { inspectAntigravityCredentials } = await import("./antigravityAuth");
     const state = await inspectAntigravityCredentials(env);
-    return { authenticated: state.authenticated, verified: false };
+    return { authenticated: state.authenticated, verified: false, authUnknown: state.authUnknown };
   }
 
   return { authenticated: false, verified: false };
@@ -251,7 +252,17 @@ async function inspectAcpCliCredentials(
  * token in the environment, a `copilot login` recorded in `config.json`, and a
  * `gh auth login`. Keychain-only logins are invisible here; the SDK sees them.
  */
-async function inspectCopilotCliCredentials(): Promise<{ authenticated: boolean; verified: false }> {
+async function inspectCopilotCliCredentials(): Promise<{ authenticated: boolean; verified: boolean }> {
+  // Check DAEX's managed Copilot OAuth accounts and eligible Fine-Grained PAT first.
+  try {
+    const { resolveCopilotSessionAuth } = await import("./copilotAccountAuth");
+    const managed = await resolveCopilotSessionAuth({ env: process.env });
+    if (managed.kind === "oauth" || managed.kind === "pat") {
+      return { authenticated: true, verified: true };
+    }
+  } catch {
+    // Fall back to local disk/env detection.
+  }
   // On a cloud computer the account's Copilot token is not in process.env; the launch helper gives it to Copilot.
   const env = withCopilotCarriedEnv(process.env);
   if (COPILOT_TOKEN_ENV_KEYS.some((key) => env[key]?.trim())) {
@@ -1486,8 +1497,7 @@ export async function detectCliAuthStatuses(options?: { force?: boolean; skipAut
       }
       if (isAcpCliName(cli)) {
         // Disk-only, so there is nothing for `skipAuthProbe` to skip.
-        const auth = await inspectAcpCliCredentials(cli);
-        return { ...base, authenticated: auth.authenticated, verified: auth.verified };
+        return { ...base, ...await inspectAcpCliCredentials(cli) };
       }
       // Droid's sign-in is on disk too: signed in before ADE's copy lands, it
       // reads "downloading", and its Sign in would only open a normal session.

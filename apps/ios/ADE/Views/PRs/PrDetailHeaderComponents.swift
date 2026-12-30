@@ -520,6 +520,8 @@ struct PrDuoMergeCard: View {
   var cleanupLabel = "Delete lane and branch…"
   /// Why no merge can start: the merge buttons stay and are off.
   var mergeBlockedReason: String? = nil
+  /// Repository-allowed merge methods so the picker and Merge button never offer a disallowed method.
+  var allowedMethods: [PrMergeMethodOption] = PrMergeMethodOption.allCases
 
   private var isBusy: Bool { busyLabel != nil }
   private var isMergeOff: Bool { isBusy || mergeBlockedReason != nil }
@@ -570,7 +572,7 @@ struct PrDuoMergeCard: View {
               .foregroundStyle(ADEColor.textSecondary)
               .fixedSize(horizontal: false, vertical: true)
           } else if mergeStatus == .unavailable {
-            Text("Pull down on the thread to check again.")
+            Text("Pull down to check again.")
               .font(.footnote)
               .foregroundStyle(ADEColor.textSecondary)
           }
@@ -632,9 +634,11 @@ struct PrDuoMergeCard: View {
     let primary = step.primary.flatMap { isAvailable($0) ? $0 : nil }
     let secondary = step.secondary.flatMap { isAvailable($0) ? $0 : nil }
     let anyway = step.mergeAnyway
-    if primary == .merge || (anyway.visible && !anyway.blocked && canMergeAnyway) {
+    let methods = allowedMethods.isEmpty ? PrMergeMethodOption.allCases : allowedMethods
+    let effectiveMethod = methods.contains(method) ? method : (methods.first ?? method)
+    if (primary == .merge || (anyway.visible && !anyway.blocked && canMergeAnyway)), methods.count > 1 {
       Picker("Merge method", selection: $method) {
-        ForEach(PrMergeMethodOption.allCases) { option in
+        ForEach(methods) { option in
           Text(option.shortTitle).tag(option)
         }
       }
@@ -645,7 +649,7 @@ struct PrDuoMergeCard: View {
         ADEHaptics.light()
         primary == .merge ? onMerge() : onRun(primary)
       } label: {
-        Label(primary == .merge ? "Merge · \(method.shortTitle)" : label(primary), systemImage: primary == .merge ? "arrow.triangle.merge" : "arrow.right.circle")
+        Label(primary == .merge ? "Merge · \(effectiveMethod.shortTitle)" : label(primary), systemImage: primary == .merge ? "arrow.triangle.merge" : "arrow.right.circle")
           .frame(maxWidth: .infinity)
       }
       .buttonStyle(.borderedProminent)

@@ -1,3 +1,4 @@
+import { withBrainIssueRecorder } from "../../test/brainIssueRecorder";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -64,6 +65,49 @@ describe("account settings store", () => {
       getDeviceId: () => "this-machine",
       ...override,
     });
+
+  it("counts stalled settings pulls once per pass and forgets failures after recovery or an owner change", async () => {
+    vi.useFakeTimers();
+    try {
+      await withBrainIssueRecorder(async (issues) => {
+        const store = makeStore();
+        const fail = async (status: number) => {
+          vi.setSystemTime(Date.now() + 180_000);
+          relay.getAccountSettings.mockRejectedValueOnce(new PushRelayRequestError("getAccountSettings", status, "private-detail"));
+          expect(await Promise.all([store.sync(), store.sync()])).toEqual(["failed", "failed"]);
+        };
+        for (const status of [429, 429, 429, 503, 503]) await fail(status);
+        expect(await store.sync()).toBe("ready");
+        await fail(503);
+        await fail(503);
+        accountUserId = "new-owner";
+        await fail(503);
+        await fail(503);
+        expect(issues).toEqual([]);
+        await fail(503);
+        await fail(503);
+        expect(issues).toEqual([["brain", "settings_sync", "pull_stalled_http_503"]]);
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("refuses a stale registry or project selection without overwriting a newer edit", () => {
+    const store = makeStore();
+    const scope = "repo:github.com/acme/project";
+    const original = { version: 1, mode: "all", selections: {} };
+    const pinned = { ...original, selections: { "vendor.sentry": ["work"] } };
+    expect(store.set(scope, "mcp.access", original, { expectedValue: null })).toBe(true);
+    expect(store.set(scope, "mcp.access", pinned, { expectedValue: { ...original } })).toBe(true);
+    expect(store.set(scope, "mcp.access", original, { expectedValue: null })).toBe(false);
+    expect(store.set(scope, "mcp.access", original, { expectedValue: original })).toBe(false);
+    // Rollback of an interrupted registration can only remove its own write.
+    expect(store.remove(scope, "mcp.access", { expectedValue: original })).toBe(false);
+    expect(store.get(scope, "mcp.access")).toEqual(pinned);
+    expect(store.remove(scope, "mcp.access", { expectedValue: pinned })).toBe(true);
+    expect(store.get(scope, "mcp.access")).toBeUndefined();
+  });
 
   it("drops a new scout the account's cap refused, with its row here, and parks any other refusal", async () => {
     const store = makeStore();
@@ -698,6 +742,43 @@ describe("account settings store", () => {
       await vi.advanceTimersByTimeAsync(0);
 
       expect(store.get("all", "chat.font-size")).toBe(16);
+      expect(onRemoteRowsApplied).toHaveBeenCalledTimes(1);
+      stop();
+    });
+
+    it("does not emit a remote-rows change on a no-op sync tick, only when remote rows actually apply", async () => {
+      const store = makeStore();
+      const onRemoteRowsApplied = vi.fn();
+      const stop = store.startPeriodicSync(TICK, onRemoteRowsApplied);
+      const mark = { settings: "2026-10-07T12:00:00.000Z", vault: null };
+      relay.getAccountSettings.mockResolvedValueOnce({ settings: [], cursor: mark.settings, truncated: false });
+      recordAccountChangeMarks(user, mark);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(relay.getAccountSettings).toHaveBeenCalledTimes(1);
+      expect(onRemoteRowsApplied).not.toHaveBeenCalled();
+
+      // Same mark while it is fresh: no pull, and no account_settings_changed event.
+      for (let beat = 0; beat < 3; beat += 1) {
+        recordAccountChangeMarks(user, mark);
+        await vi.advanceTimersByTimeAsync(TICK);
+      }
+      expect(relay.getAccountSettings).toHaveBeenCalledTimes(1);
+      expect(onRemoteRowsApplied).not.toHaveBeenCalled();
+
+      // Stale marks poll again: an empty pull still changes no remote rows.
+      await vi.advanceTimersByTimeAsync(4 * TICK);
+      expect(relay.getAccountSettings.mock.calls.length).toBeGreaterThan(1);
+      expect(onRemoteRowsApplied).not.toHaveBeenCalled();
+
+      // Only applying a pulled row reaches the listener that pushes account_settings_changed.
+      relay.getAccountSettings.mockResolvedValueOnce({
+        settings: [record("all", "mcp.servers", ["docs"], "2026-10-07T12:05:00.000Z")],
+        cursor: "2026-10-07T12:05:00.000Z",
+        truncated: false,
+      });
+      recordAccountChangeMarks(user, { settings: "2026-10-07T12:05:00.000Z", vault: null });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(store.get("all", "mcp.servers")).toEqual(["docs"]);
       expect(onRemoteRowsApplied).toHaveBeenCalledTimes(1);
       stop();
     });

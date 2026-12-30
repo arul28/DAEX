@@ -1,3 +1,4 @@
+import { mockClaudeCard, mockClaudeChatId, mockClaudePreview, mockClaudeQuestion } from "./browserMockClaudeAuth";
 import { ADE_CLOUD_APPROVAL_METADATA_KEY } from "../shared/adeCloud";
 import { AGENT_CARD_METADATA_KEY, attachAgentCard, buildToolApprovalAgentCard, type AgentCardV1 } from "../shared/agentCard";
 import { CLOUD_LANE_APPROVAL_METADATA_KEY } from "../shared/cloudLaneApprovalCard";
@@ -82,6 +83,12 @@ const PLAN = `## Ship the new checkout
 3. Run the payment tests, then turn it on for 10% of people.
 
 It touches **6 files** and changes no saved data.`;
+
+/** An approval as its provider sends it: its title and drawing come from the same reading as a real one. */
+const approval = (source: string, title: string | null, metadata: Record<string, unknown>, description: string | null = null) => ({
+  request: { kind: "approval", source, title, description, questions: [], allowsFreeform: true },
+  metadata,
+});
 
 const LONG_COMMAND_TEXT = "rm -rf dist coverage .turbo && npm ci --prefer-offline --no-audit && NODE_ENV=production npm run build -- --mode staging && find dist -name '*.map' -delete && aws s3 sync dist s3://acme-staging-web --delete --cache-control 'public,max-age=31536000' && aws cloudfront create-invalidation --distribution-id E2EXAMPLE --paths '/index.html' '/sw.js'";
 const LONG_COMMAND_ASK = `Allow Copilot to run:\n${LONG_COMMAND_TEXT}`;
@@ -216,6 +223,8 @@ const CARDS: Record<string, { metadata?: Record<string, unknown>; questions?: Mo
   "question-multi": { questions: [{ id: "pick", question: "Which checks should I run before I merge?", multiSelect: true, options: [
     option("Unit tests", "unit"), option("Browser tests", "browser", { description: "About 6 minutes." }), option("Type check", "types"),
   ] }] },
+  "claude-cloud-sign-in": mockClaudeQuestion(true),
+  "claude-expired": mockClaudeQuestion(false),
   "cloud-delete": cloudDelete("Checkout version check", "1 saved chat"),
   "cloud-delete-2": cloudDelete("Beta 9 version check", "2 saved chats"),
   "cloud-delete-3": cloudDelete("Search experiment", "4 saved chats", "Not on GitHub, lost if you delete:\n• search-experiment: 3 commits not pushed"),
@@ -248,10 +257,18 @@ const CARDS: Record<string, { metadata?: Record<string, unknown>; questions?: Mo
     source: "imported", providers: ["claude", "cursor"],
     secrets: [{ field: "env", name: "WAREHOUSE_TOKEN", questionId: "mcp_secret_0", copied: false }, { field: "env", name: "WAREHOUSE_URL", questionId: "mcp_secret_1", copied: true }],
   }),
-  command: agentCard("approval", {
-    headline: "Allow this command?",
-    body: { kind: "approve", subject: { label: "command", verbatim: "npm run db:migrate -- --env staging && npm run test:payments" }, allowForChat: { label: "Allow this command for this chat", scope: "command" }, choices: [], denyNote: true },
-  }, "Run the staging migration, then the payment tests."),
+  command: approval("codex", null, { command: "npm run db:migrate -- --env staging && npm run test:payments", reason: null }, "Run the staging migration, then the payment tests."),
+  "approve-short": approval("copilot", "Copilot shell permission", { input: { command: "npm test" } }),
+  "approve-delete": approval("claude", "Allow Bash?", { tool: "Bash", input: { command: "rm -rf ~/Projects/shop/uploads", description: "Clear the uploads folder" } }),
+  "approve-delete-file": approval("cursor", "Cursor SDK permission required", { toolName: "Delete", risk: "write", toolInput: { file_path: "src/checkout/old-cart.ts" } }),
+  "approve-edit": approval("cursor", "Cursor SDK permission required", { toolName: "Write", risk: "write", toolInput: { file_path: "src/checkout/cart.ts" } }, "Move the price rules into their own file."),
+  "approve-read": approval("copilot", "Copilot read permission", { request: { kind: "read", path: "/Users/sam/notes.md" }, input: { file_path: "/Users/sam/notes.md" } }, "Read the launch notes."),
+  "approve-folder": approval("opencode", null, { type: "external_directory", resources: ["/Users/sam/Designs/*"] }, "external_directory: /Users/sam/Designs/*"),
+  "approve-web": approval("claude", "Allow WebFetch?", { tool: "WebFetch", input: { url: "https://docs.stripe.com/payments/checkout" } }, "Read https://docs.stripe.com/payments/checkout"),
+  "approve-app": approval("claude", "Allow mcp__linear__create_issue?", { tool: "mcp__linear__create_issue", input: { title: "Checkout fails on Safari" } }, "Use tool: mcp__linear__create_issue"),
+  "approve-app-custom": approval("cursor", "Cursor SDK permission required", { toolName: "MCP:run_query", raw: { mcp_server_name: "warehouse" } }, "Run a query in warehouse."),
+  "approve-screen": approval("codex", null, { mcpElicitation: true, serverName: "computer_use", toolName: "click" }, "Click Save in Figma."),
+  "approve-other": approval("acp", "Devin needs permission", { toolKind: "other" }, "Restart the preview server"),
   "cursor-command": cursorAsks("Cursor asks before running this command", "Not in allowlist: docker compose", { toolName: "Shell", input: { command: "docker compose down --volumes" } }),
   "cursor-file": cursorAsks("Cursor asks before changing this file", "Protected config file: settings.json", {
     toolName: "Write", input: { file_path: "/repo/acme/.vscode/settings.json" },
@@ -340,9 +357,9 @@ const ADDRESS = typeof window === "undefined" ? new URLSearchParams() : new URLS
 
 /** `?mockCard=<kind>[&mockCardChat=<sessionId>]`: raises that card by itself, so a capture tool needs no console. */
 function raiseCardFromAddress(): void {
-  const kind = ADDRESS.get("mockCard");
+  const kind = mockClaudeCard;
   if (!kind) return;
-  const sessionId = ADDRESS.get("mockCardChat") ?? undefined;
+  const sessionId = mockClaudePreview ? mockClaudeChatId : ADDRESS.get("mockCardChat") ?? undefined;
   window.setTimeout(() => {
     (window as unknown as { adeMockCard?: (kind: string, at?: { sessionId?: string }) => string[] }).adeMockCard?.(kind, { sessionId });
   }, 2_500);

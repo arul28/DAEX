@@ -13,7 +13,7 @@ type CloudPhoneBridge = Window["ade"]["cloudPhone"];
  * driven through the connected machine's `cloudPhone.*` commands — the same
  * `cloud_phone` action domain the desktop reaches through its runtime pin.
  *
- * There is no `cloudPhoneView` here: the offscreen page that paints the phone
+ * There is no `cloudPhoneView` here: the provider's page behind the phone
  * lives in the desktop main process, so the pane shows NoMac's flat view in an
  * iframe instead. A pin this adapter cannot route is refused by the pin guard,
  * so a chat on another machine never has its phone answered by the wrong brain.

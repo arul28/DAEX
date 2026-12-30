@@ -7,11 +7,13 @@ import {
 } from "react";
 import { CheckCircle } from "@phosphor-icons/react";
 import { COLORS, LABEL_STYLE, MONO_FONT, SANS_FONT, primaryButton } from "../lanes/laneDesignTokens";
+import { isDegradedSyncSnapshot, readLocalSyncStatus } from "../../lib/localSyncStatusReader";
 import { extractError } from "../../lib/format";
 import { stripElectronErrorWrapper } from "../../../shared/codedError";
 import { useAsyncAction } from "../../hooks/useAsyncAction";
 import type { RemoteRuntimeParsedPairingInput } from "../../../shared/types";
 import { BRAND } from "../../../shared/brand";
+import { captureError, markReportedToSentry, wasReportedToSentry } from "../../../shared/sentry/capture";
 
 const fieldStyle: CSSProperties = {
   width: "100%",
@@ -38,7 +40,6 @@ function friendlyPairError(error: unknown): string {
 }
 
 type PairMachineFormProps = {
-  defaultDeviceName: string;
   /** The canonical pairing URL synthesized from the discovered nearby machine. */
   initialInput: string | null;
   /** The machine turned away this computer's saved pairing; this replaces it. */
@@ -55,7 +56,6 @@ type PairMachineFormProps = {
  * or address entry — nearby discovery is the only entry point.
  */
 export function PairMachineForm({
-  defaultDeviceName,
   initialInput,
   pairingAgain = false,
   busy = false,
@@ -66,7 +66,31 @@ export function PairMachineForm({
   const [parsing, setParsing] = useState(false);
   const [pin, setPin] = useState("");
   const [error, setError] = useState<string | null>(null);
-  const deviceName = defaultDeviceName.trim() || "This computer";
+  const [deviceName, setDeviceName] = useState<string | null>(null);
+
+  useEffect(() => {
+    // We only need this computer's name. Requesting pairing info would start
+    // a sync host and issue a grant for pairing in the opposite direction.
+    let cancelled = false;
+    void readLocalSyncStatus().then((status) => {
+      if (cancelled) return;
+      const name = isDegradedSyncSnapshot(status) ? "" : status.localDevice.name.trim();
+      setDeviceName(name || "This computer");
+    }).catch((error: unknown) => {
+      if (cancelled) return;
+      // The shared reader can replay the same rejection during backoff.
+      if (!wasReportedToSentry(error)) {
+        const eventId = captureError(error instanceof Error ? error : new Error("Pairing name lookup failed"), {
+          fingerprint: ["connections", "pairing_name"],
+          level: "warning",
+          handled: true,
+        });
+        if (eventId) markReportedToSentry(error);
+      }
+      setDeviceName("This computer");
+    });
+    return () => { cancelled = true; };
+  }, []);
 
   const trimmedInput = initialInput?.trim() ?? "";
 
@@ -105,6 +129,7 @@ export function PairMachineForm({
 
   const { run: submitPairing, pending: submitting } = useAsyncAction({
     action: async () => {
+      if (deviceName === null) return;
       setError(null);
       const { targetId } = await window.ade.remoteRuntime.pairWithMachine({
         input: trimmedInput,
@@ -117,8 +142,8 @@ export function PairMachineForm({
   });
 
   const canSubmit = useMemo(
-    () => Boolean(parsed) && pinValid && !busy && !submitting,
-    [parsed, pinValid, busy, submitting],
+    () => Boolean(parsed) && deviceName !== null && pinValid && !busy && !submitting,
+    [parsed, deviceName, pinValid, busy, submitting],
   );
 
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
@@ -136,7 +161,7 @@ export function PairMachineForm({
       </div>
       <div style={{ display: "grid", gap: 6 }}>
         <span style={LABEL_STYLE}>Nearby computer</span>
-        {parsing ? (
+        {parsing || (parsed && deviceName === null) ? (
           <span style={{ color: COLORS.textMuted, fontFamily: SANS_FONT, fontSize: 11.5 }}>
             Checking…
           </span>

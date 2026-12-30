@@ -11,6 +11,9 @@ import { MemoryStorage } from "../sync/envStore";
 import { BrowserAccountClient, readBrowserAccountConfig } from "./client";
 import { webAccountCloudApi } from "./cloudApi";
 import { BrowserAccountSessionStore } from "./sessionStore";
+import { parseOpenTarget } from "../shell/webRoutes";
+import { resolveWebAccountProjectLink } from "../shell/ownedLinkResolution";
+import { ACCOUNT_PROJECT_PATHS } from "../../../shared/accountProject";
 import { CLOUD_PATHS, CLOUD_PRICING_HEADER, CLOUD_PRICING_VERSION } from "../../../../../account-directory/src/cloud/contract";
 
 class MemorySessionStorage {
@@ -461,8 +464,13 @@ describe("BrowserAccountClient", () => {
     expect(client.isSessionLeaseCurrent(initialLease!)).toBe(false);
 
     now += 1_000;
-    await expect(client.getAccessToken()).rejects.toThrow("temporary network failure");
+    const refresh = client.getAccessToken();
+    const machines = client.loadMachines();
+    await expect(refresh).rejects.toThrow("temporary network failure");
+    // The session survives, but the old computer list cannot authorize a shared key.
+    await expect(machines).resolves.toMatchObject({ state: "signed_in", machinesUnconfirmed: true });
     expect(client.getSnapshot().state).toBe("signed_in");
+    expect(client.getSnapshot()).not.toHaveProperty("machinesUnconfirmed");
     await expect(client.getAccessToken()).resolves.toBe(refreshedToken);
     expect(refreshAttempts).toBe(3);
   });
@@ -921,6 +929,42 @@ describe("BrowserAccountClient", () => {
       `GET ${CLOUD_PATHS.bootstrap}`, `GET ${CLOUD_PATHS.account}`, `GET ${CLOUD_PATHS.access}`, `POST ${CLOUD_PATHS.billingPortal}`, `GET ${CLOUD_PATHS.account}`,
     ]);
     for (const headers of sent.values()) expect(headers.get(CLOUD_PRICING_HEADER)).toBe(CLOUD_PRICING_VERSION);
+  });
+
+  it("keeps an account-only link retryable through a directory outage while an explicit owner can still open", async () => {
+    const assigned: string[] = [];
+    const location = browserLocation(assigned);
+    const id = `ap_${"1".repeat(32)}`;
+    const copy = { machineKey: "machine-a", checkoutId: "checkout-a", projectId: id, rootPath: "/demo" };
+    let offline = true;
+    const client = new BrowserAccountClient({
+      config: { issuer: "https://clerk.example", clientId: "client_ade", directoryBaseUrl: "https://directory.example", relayBaseUrls: [] },
+      location, history: { replaceState: () => {} }, storage: new MemorySessionStorage(),
+      sessionStore: new BrowserAccountSessionStore(new MemoryStorage()),
+      fetchImpl: async (input) => {
+        const path = new URL(String(input)).pathname;
+        if (path === "/oauth/token") return Response.json({ access_token: accessToken(), refresh_token: "fake", expires_in: 3600 });
+        if (path !== ACCOUNT_PROJECT_PATHS.root) return Response.json({ machines: [{ machineKey: "machine-a", online: true }] });
+        if (offline) return new Response(null, { status: 503 });
+        return Response.json({ cursor: 1, projects: [
+          { id, host: "github", owner: "acme", name: "demo", repoKey: "github.com/acme/demo", copies: [copy] },
+        ] });
+      },
+    });
+    await completeSignIn(client, location, assigned);
+    const url = `?type=pr&number=12&accountProjectId=${id}`;
+    const link = parseOpenTarget(url)!;
+    const explicit = parseOpenTarget(`${url}&accountMachineKey=machine-b&projectId=checkout-b`)!;
+    expect(await resolveWebAccountProjectLink(link, client)).toMatchObject({
+      kind: "stop", failure: { kind: "directory-unavailable", retryable: true },
+    });
+    expect(await resolveWebAccountProjectLink(explicit, client)).toEqual({ kind: "go", target: explicit });
+    offline = false;
+    expect(await resolveWebAccountProjectLink(link, client)).toMatchObject({
+      kind: "go", target: { ownership: { accountMachineKey: "machine-a", projectId: "checkout-a" } },
+    });
+    offline = true;
+    expect(await resolveWebAccountProjectLink(link, client)).toMatchObject({ kind: "stop", failure: { retryable: true } });
   });
 
   it("ignores stale applyBootstrapMachines payloads after sign-out or newer directory updates", async () => {

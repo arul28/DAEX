@@ -1,4 +1,5 @@
-export type SubscriptionProxyProvider = "claude" | "codex";
+/** Direct proxy sign-in is retired for Claude and Codex; kept as string for legacy wire compatibility. */
+export type SubscriptionProxyProvider = string;
 
 export type SubscriptionProxyLogin = {
   loginId: string;
@@ -45,3 +46,9 @@ export type SubscriptionProxyMutationResult = {
   ok: true;
   login?: SubscriptionProxyLogin;
 };
+
+/** Provider fields used by different generations of CLIProxyAPI auth files. */
+export function isRetiredProxyAuth(file: { type?: unknown; provider?: unknown; ade_provider?: unknown }): boolean {
+  return [file.type, file.provider, file.ade_provider].some((value) =>
+    typeof value === "string" && /^(claude|codex)$/i.test(value.trim()));
+}

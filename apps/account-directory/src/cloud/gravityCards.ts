@@ -15,7 +15,7 @@ import { json, knowsPricingV3, shortString } from "./http";
 import { readCloudSettings, type CloudSettings } from "./settings";
 import { readConsent, requestNetwork, sponsoredRequester, yesHolds, type ConsentRow, type SponsoredRequester } from "./sponsoredConsent";
 import { gravitySwitches, type Switches } from "./sponsoredSwitch";
-import { adsOnHere, adsOnOf, cloudNetworkOf, countAdProof, nextProofDayAt, noteCloudNetworkProof, noteUnverified, type ProofAnswer } from "./adPrice";
+import { adCopyPlace, adsOnHere, adsOnOf, cloudNetworkOf, countAdProof, nextProofDayAt, noteCloudNetworkProof, noteUnverified, type ProofAnswer } from "./adPrice";
 import { ROUTED_AFTER_NO_CARD_MS, claimCardSlot, owedRoutedCard, owedSidebarCard, releaseCardSlot, slotRetryInMs, slotWaitMs, type CardRules, type CardSlot } from "./sponsoredCards";
 import { saveTurn } from "./sponsoredTurns";
 import { loadAccount, reportCloudFailure, type AccountRow, type ComputerRow } from "./store";
@@ -68,13 +68,15 @@ export async function writeCardProof(env: GravityEnv, userId: string, chatId: st
 
 export type BackgroundCardDeps = {
   abovePromptSlug: string;
+  cliTopSlug: string;
+  cliWorkspaceMessages: () => CloudSponsoredMessage[];
   askCostMs: number;
   answerByMs: number;
   v3For: (env: GravityEnv, userId: string, settings?: CloudSettings) => Promise<boolean>;
   blockedReason: (env: GravityEnv, account: AccountRow, country: string | null, switches: Switches, v3: boolean) => Promise<CloudSponsoredNoAdReason | null>;
   honorGpc: (env: GravityEnv, account: AccountRow, consent: ConsentRow | null, who: SponsoredRequester, now: number) => Promise<ConsentRow | null>;
   ownCloudComputer: (env: GravityEnv, userId: string, instanceId: unknown) => Promise<ComputerRow | null>;
-  chatRunsOn: (env: GravityEnv, userId: string, chatId: string, instanceId: string, opts?: { newChat?: boolean; now?: number }) => Promise<boolean>;
+  chatRunsOn: (env: GravityEnv, userId: string, chatId: string, instanceId: string, now: number) => ReturnType<typeof adCopyPlace>;
   surfaceOf: (value: unknown, device: CloudSponsoredDevice) => CloudSponsoredSurface;
   readMessages: (value: unknown, keep: number) => CloudSponsoredMessage[];
   routedRequests: (settings: CloudSettings) => { kind: string; limit: number };
@@ -84,6 +86,8 @@ export type BackgroundCardDeps = {
 };
 
 type ResolvedBackgroundTarget = {
+  cliParent?: boolean;
+  cliSidebar?: boolean;
   slotChatId: string;
   keyPrefix: string;
   meta: Pick<CloudSponsoredAdAnswer, "routed" | "sidebar">;
@@ -126,7 +130,7 @@ async function serveBackgroundCard(
   const resolved = await resolveTarget(account);
   if (resolved instanceof Response) return resolved;
 
-  const placementId = `ade-${deps.surfaceOf(body.surface, device)}-${deps.abovePromptSlug}`;
+  const placementId = `ade-${deps.surfaceOf(body.surface, device)}-${resolved.cliParent ? deps.cliTopSlug : deps.abovePromptSlug}`;
   const key = `${resolved.keyPrefix}${now}`;
   const slot: CardSlot = {
     userId,
@@ -141,7 +145,10 @@ async function serveBackgroundCard(
   };
 
   // Owed: only now does the chat's text come (an ask with none asks nothing, and writes nothing).
-  const messages = deps.readMessages(body.messages, 2);
+  // Preserve the empty routed probe until the client has secured the dock.
+  const messages = resolved.cliParent
+    ? (body.format === "cli_top" ? deps.cliWorkspaceMessages() : [])
+    : deps.readMessages(body.messages, 2);
   if (!messages.length) {
     const wait = await slotWaitMs(env, slot, now);
     if (wait > 0) return none("too_soon", { retryInMs: Math.max(1_000, Math.ceil(wait)) });
@@ -182,7 +189,7 @@ async function serveBackgroundCard(
     sessionChatId: chatId,
     device,
     emailHash: consent?.email_hash ?? null,
-    messages,
+    messages: resolved.cliSidebar ? deps.cliWorkspaceMessages() : messages,
     format: "above_prompt",
     placementId,
     renderer,
@@ -218,17 +225,24 @@ export function handleRoutedAd(
     json({ ad: null, reason, ...more } satisfies CloudSponsoredAdAnswer);
   return serveBackgroundCard(request, env, userId, body, ctx, rules, now, deps, async (account) => {
     let own: string | null = null;
+    let cliParent = false;
     if (body.instanceId != null) {
       const computer = await deps.ownCloudComputer(env, userId, body.instanceId);
-      if (!computer || !(await deps.chatRunsOn(env, userId, ctx.chatId, computer.instance_id, { now }))) return none("not_cloud");
+      if (!computer) return none("not_cloud");
+      const parent = await deps.chatRunsOn(env, userId, ctx.chatId, computer.instance_id, now);
+      if (parent.place !== "here") return none("not_cloud");
+      cliParent = parent.cli;
       own = computer.instance_id;
-    } else if (await env.DB.prepare("select 1 as hit from cloud_chat_copies where user_id = ? and chat_id = ? limit 1").bind(userId, ctx.chatId).first<{ hit: number }>()) {
+    } else if ((await adCopyPlace(env, userId, ctx.chatId, null)).place !== "unsaved") {
       return none("not_cloud");
     }
     const found = await owedRoutedCard(env, account, ctx.chatId, own, rules.gapMs, now);
     if ("retryInMs" in found) return none("none_owed", { retryInMs: found.retryInMs });
     const routed = found.owed;
+    if (!own) cliParent = found.cliParent;
+    if (body.format === "cli_top" && !cliParent) return none("not_cloud");
     return {
+      cliParent,
       slotChatId: routed.chatId,
       keyPrefix: ROUTED_KEY_PREFIX,
       meta: { routed },
@@ -273,6 +287,7 @@ export function handleSidebarAd(
       writeProof = (key: string) => countAdProof(env, account, { chatId: sidebar.chatId, turnId: key, kind: "reply", freeModel: false, instanceId: null, phoneId: targetPhoneId, ownTurn: true }, now);
     }
     return {
+      cliSidebar: found.cli,
       slotChatId: sidebar.chatId,
       keyPrefix: SIDEBAR_KEY_PREFIX,
       meta: { sidebar },

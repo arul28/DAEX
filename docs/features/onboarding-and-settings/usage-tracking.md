@@ -14,11 +14,12 @@ Under `apps/desktop/src/main/services/usage/` unless noted.
   per-provider quota polls. `providerQuotaParsers.ts`: payload normalization.
   `extraProviderQuota.ts`, `museLiveQuota.ts`, `antigravityLiveQuota.ts`:
   Cursor, Copilot, Grok, OpenCode, Kimi, Muse and Antigravity.
-- `claudeCliUsageProbe.ts`: the Claude CLI `/usage` fallback (see **Claude
-  CLI `/usage` probe** below).
+- `claudeSdkUsageProbe.ts` asks Claude Code for plan limits.
+  `claudeStatusLineUsage.ts` is a legacy parser used only by tests.
+  `claudeCliUsageProbe.ts` handles older builds without the control request.
 - `sharedUsageTracking.ts`: one tracker per DAEX home. `bootedUsageScope.ts`:
   unbound windows borrow a booted brain scope.
-- `accountBalance.ts`: smart balance. `windowAutoStart.ts`: auto-start windows.
+- `accountBalance.ts` selects Claude accounts for Smart balance.
 - `providerAccountIdentity.ts`: which account the numbers belong to (local
   files only, no Keychain, no token stored). `usageAccountId.ts`: the one
   account-id rule.
@@ -38,7 +39,7 @@ Under `apps/desktop/src/main/services/usage/` unless noted.
   report; contract `shared/usageResearch.ts`.
 - `usageStatsStore.ts`: project-DB aggregates and `usage_events`. `localDay.ts`:
   day keys in the user's timezone.
-- `claudeResetCredits.ts`, `shared/usageResetCredit.ts`: banked resets.
+- `shared/usageResetCredit.ts` describes banked resets.
 - `main/services/router/`: the model router (shadow).
 - `shared/types/usage.ts`, `shared/types/turnUsage.ts`,
   `shared/turnUsagePresentation.ts`, `shared/usageLiveQuota.ts`,
@@ -78,13 +79,12 @@ in `preload.ts`). A window with no local project borrows a booted brain scope
   `updatedAt`, `lastAttemptAt`, error kind and next retry. Errors are classified
   (auth, forbidden, conflict, rate limit, timeout, network, invalid response,
   unavailable); `Retry-After` and backoff apply per account.
-- **Claude**: background polls never prompt the Keychain (see
-  [Claude credential hygiene](#claude-credential-hygiene)); an explicit refresh
-  may run a bounded CLI fallback, except after a 403/429.
-- **Codex**: HTTP success returns at once; app-server RPC runs only for 401
-  recovery or an unrecognized schema. Windows are classified by their advertised
-  duration, position only as a fallback. `spendControlReached` is carried
-  forward and shown as "Codex spending cap reached".
+- **Claude** uses [Claude Code control requests](#claude-credential-hygiene)
+  and recent readings from the account's own turns.
+- **Codex** uses [native app-server RPC](#codex-native-quota) and recent
+  readings from the account's own chats. Windows are classified by their
+  advertised duration, with position as a fallback. The default account's
+  `spendControlReached` drives "Codex spending cap reached".
 - Only provider-authoritative data may create a live limit; local token
   estimates stay history.
 - `usage.refresh.phase` log entries time each phase without credentials or
@@ -92,49 +92,49 @@ in `preload.ts`). A window with no local project borrows a booted brain scope
 
 ## Live limits beyond Claude and Codex
 
-Cursor, Copilot, Grok, OpenCode and Kimi join the header as soon as a local
-credential exists; no credential means no row, not an error. Each HTTP call is
-bounded to 4 s; a failed refresh keeps unexpired windows as stale. They are one
-login per machine.
+Cursor, Copilot, Grok and Kimi join the header when a credential
+is available. Without one, the header omits the row. Each quota HTTP call
+has a 4 s limit. A failed refresh keeps unexpired windows as stale. The
+Copilot meter shows one account at a time, even when several are connected.
 
 | Provider | Credential | Request |
 |---|---|---|
 | Cursor | `cursorAuth/accessToken` in Cursor's `state.vscdb` (not refreshed) | `cursor.com/api/usage-summary` with the `WorkosCursorSessionToken` cookie |
-| Copilot | `COPILOT_GITHUB_TOKEN` / `GH_TOKEN` / `GITHUB_TOKEN`, Copilot `hosts.json`, else `gh auth token` (at most every 15 min) | `api.github.com/copilot_internal/user`; the SDK's account quota as fallback |
+| Copilot | The active GitHub OAuth account selected for this computer or DAEX Cloud, or an eligible stored fine-grained PAT. Local credentials can also supply the meter. | OAuth and PAT use `api.github.com/copilot_internal/user`. For local sign-ins the meter checks the SDK account quota, then tries GitHub credentials from the environment, Copilot `hosts.json` or `gh auth token`. |
 | Grok | bearer in `~/.grok/auth.json` (`GROK_HOME`) or `GROK_OAUTH_TOKEN` | `cli-chat-proxy.grok.com/v1/billing?format=credits` |
-| OpenCode | `OPENCODE_API_KEY` or an OpenCode/Zen key in `auth.json`; else the login in `opencode.db`, from OpenCode 2.0's `credential` table (where ADE's own panel signs in) or the 1.x `account` table; a pasted Zen key there reads Zen, not the Go plan | `opencode.ai/zen/go/v1/usage`, or the console status with `x-org-id`; an expired console access token is renewed through OpenCode's own device-token endpoint and the rotated pair is written back (see below) |
 | Kimi | Kimi Code's own token file, found as Kimi does (`shared/kimiCodeLogin.ts`); keyring logins not read | `{base}/usages` and `{base}/me` |
 | Muse | none; readings arrive over MSP from a running Muse chat (`usage/read`, `usage/changed`) | none (in-process only) |
 | Antigravity | none read by DAEX; agy uses its own sign-in (`antigravityLiveQuota.ts`) | `agy -p /usage` then `agy -p /credits` (`--output-format json`), headless from the pinned copy, 20 s each with a tree kill |
 
-**OpenCode's console login.** OpenCode 2.0 keeps the opencode.ai login in its
-`credential` table (`integration_id = 'opencode'`, an oauth `access`/`refresh`
-pair with the workspace in `metadata.orgID`) and can leave the 1.x `account`
-table without a session token, so a sign-in made from DAEX's own Providers
-panel is only visible through that row. DAEX reads both: a working `credential`
-login wins, `account` answers older stores, and a pasted Zen key in
-`credential` is used only when the store has no working console login, because
-it reads different meters.
-
-The Go console access token expires every three days. DAEX renews it with
-OpenCode's own device-token endpoint
-(`opencode.ai/console/auth/device/token`, `client_id=opencode-cli`) and writes
-the rotated access and refresh tokens back to the row it read them from — the
-`account` columns, or the `credential` row's JSON `value` — the same refresh
-the CLI runs on its next start. The write is conditional on the row still
-holding the refresh token it used, so a CLI login that refreshed first is
-never overwritten. A refresh that fails shows OpenCode with "console session
-expired; run `opencode` once to renew it" instead of hiding the provider.
+**OpenCode** has no live plan meter. The quota tracker has no selected
+[Console key](../chat/opencode-integration.md#accounts-and-cloud-logins).
+Even on manual refresh, `pollOpenCodeQuota` returns `not_signed_in` without
+reading local credentials, renewing a login or contacting OpenCode.
+Turn history still records costs. `openCodeTurnUsage.ts` classifies Go as a
+subscription and paid Zen as API key usage. Zen Free carries its own plan
+label. None of these turns inherits an email from an old Console sign-in.
 
 Antigravity is read on demand only: a read starts agy twice, so it runs while
 a usage surface is on screen (the poll context's `onScreen`, from the demand
 lease) or on a Refresh, at most once per 5 min (1 min for a Refresh), one at a
 time, and never on the timer or at launch. Other polls keep the snapshot's
-reading and its age. With no reading the popover shows a line and links to
+reading and its age. For Google logins, DAEX uses the local token file's email
+when the file exists. For a keyring login it asks `agy login --status`
+without reading the keyring secret. Only a Google or Gemini Enterprise login
+whose email is unknown falls back to `antigravity:local`. Gemini API key
+(`gemini-api-key`) and Agent Platform (`agent-platform`) sign-ins return no
+quota reading. With no reading the popover shows a line and links to
 Google's page (`USAGE_READ_ELSEWHERE`), never an error. agy meters model
 families separately: "Gemini Models" and "Claude and GPT models" each report
 their own weekly and 5-hour buckets, so each becomes its own labelled window
-("Weekly · Gemini", "5-hour · Claude & GPT") rather than one merged bar.
+("Weekly · Gemini", "5-hour · Claude & GPT") rather than one merged bar. When
+only one model family reaches 0% while another family still has headroom,
+summary tiles, header rings (with sibling-pool tooltip details), Home limits,
+and burn-rate pacing stay anchored on the available family rather than painting
+the whole provider red at `0%` / `Limit hit`; the provider tile and account
+headers (Desktop, Web, and iOS) also show an amber `<Pool> at limit` status
+pill; spend-cap checks match an Antigravity chat or automation's model to its
+own family bucket.
 
 Grok is read in the background only when this computer uses it: a chat, a
 terminal, a one-shot task or a sign-in made in DAEX, or another agent launched
@@ -160,7 +160,7 @@ history scan does not read billed rows.
 
 ## Smart balance and auto-start windows
 
-Smart balance (Claude and Codex, per provider, `accountBalance.ts`):
+Smart balance applies to Claude accounts only.
 
 - Candidates are signed-in accounts on this machine, each judged on its
   freshest reading from any machine
@@ -181,14 +181,9 @@ Smart balance (Claude and Codex, per provider, `accountBalance.ts`):
   there, once. If the thread cannot move, a new chat on the other account takes
   the task. With balance off, the limit pill offers the move.
 
-Auto-start windows (off by default, `windowAutoStart.ts`): five seconds after a
-Claude or Codex five-hour reset, one small request through the account's own
-home (Haiku 5.5 / GPT-6 Luna, low effort), recording no response text. Early
-window ends (a random Codex reset, a spent credit) start the next window, at
-most once per account per 15 minutes. No timer state is persisted.
-`AUTOSTART_WINDOW_TYPE` (`shared/types/providerInstances.ts`) gates providers;
-other providers' windows are rolling or calendar periods with no first-request
-start.
+Codex stays on the selected account at a usage limit. There is no automatic
+account choice or alternate account offer. Auto-start is retired for all
+providers. Existing Auto-start switches are ignored.
 
 ## History scans
 
@@ -330,10 +325,11 @@ number is never echoed back as this machine's.
 
 ## Claude CLI `/usage` probe
 
-When the OAuth usage endpoint cannot answer (an expired or unreadable login, an
-unrecognized payload, a network error) the poller starts `claude` in a PTY in
-`<adeHome>/cache/claude-usage-probe` and reads its `/usage` panel
-(`claudeCliUsageProbe.ts`).
+Only a missing SDK method or an unsupported `get_usage` request triggers
+the compatibility fallback. The poller starts `claude` in a PTY in
+`<adeHome>/cache/claude-usage-probe` and reads its `/usage` panel.
+Timeouts, transport failures, sign-outs and throttling never start a second
+process.
 
 - **Never on the brain's thread.** The PTY spawns through the machine's
   supervised PTY host process (`pty/backgroundPty.ts`), the same host terminals
@@ -357,49 +353,88 @@ unrecognized payload, a network error) the poller starts `claude` in a PTY in
 
 ## Claude credential hygiene
 
-Anthropic rotates the refresh token on every refresh and the Claude CLI keeps
-the only copy, so **DAEX never spends a Claude refresh token**: it reads logins
-(`readClaudeLogin`: `ok`, `expired`, `signed_out`, `unreadable`) and lets the CLI
-renew.
+Claude Code owns authentication. DAEX usage tracking never reads Claude's
+Keychain items or credentials file and never calls the OAuth usage endpoint.
+The pinned Agent SDK starts the pinned Claude Code executable with an open
+prompt stream that sends no messages. It requests `initializationResult()`
+and `get_usage` with `skipBehaviors: true`. The probe has a ten-second
+deadline, disables session persistence, tools and MCP, and closes the query
+and its process tree on every exit.
 
-- Background polls do not touch the default login's Keychain item until a poll
-  in this process has read it. A scoped account (`CLAUDE_CONFIG_DIR`) reads its
-  own namespaced item (`Claude Code-credentials` plus the first 8 hex of the
-  directory's SHA-256), never the default's token.
-- An expired token is reported, not refreshed. A background poll may run the
-  CLI fallback at most every 30 minutes per account
-  (`refreshClaudeLoginInBackground`) so idle accounts stay readable; on macOS
-  the base account is left out until its Keychain item was read.
-- A 401 drops only the cached access token
-  (`invalidateCachedClaudeCredentials`).
-- When a Claude turn, prewarm, or CLI poll fails authentication on this
-  computer (`reportProviderAccountAuthFailure`), DAEX immediately marks that
-  account `signed_out` locally — even when another computer supplies live
-  peer readings (`readingFrom`). The top-bar chip names the signed-out
-  account and jumps straight to its Settings card (`Sign in`), the computer
-  list omits this computer as signed in, and `daex usage` keeps
-  `state: "signed_out"`. A subsequent successful turn or prewarm clears the
-  mark (`reportProviderAccountAuthRestored`).
-- "Couldn't refresh Claude — showing last reading" means a fresh poll returned
-  no windows while unexpired windows exist (a transient 5xx, timeout or 429); it
-  self-heals.
+The base login honors a custom `CLAUDE_CONFIG_DIR` from the user's shell.
+DAEX drops account homes inherited from an agent shell. Each additional
+login uses its own config home, even after promotion to default. The SDK supplies
+email and plan. Non-secret account metadata in `.claude.json` remains a
+fallback. A confirmed sign-out marks a previously used login broken on this
+computer. An unused account stays absent. A working API key or external
+backend has no plan meter. DAEX remembers this for up to 15 minutes and
+rechecks on a login change or explicit Refresh. An inconclusive
+check keeps the last unexpired windows. A newer turn or completed login wins
+over an older check.
+
+Concurrent callers share one probe per account. Automatic checks reuse
+readings when both the five-hour and weekly limits are unexpired and
+fresh within the current poll interval. A model update leaves the weekly
+read time unchanged. Refresh bypasses cached readings while respecting
+rate limits. A failed account backs off independently of healthy siblings.
+Peers exchange dated windows through
+the existing live quota read, which does not start sleeping computers.
+
+- Live Claude chats forward the SDK's `rate_limit_event` to
+  `noteLiveClaudeRateLimit(instanceId, info)` with the session's resolved
+  account and `rate_limit_info`. The event uses a fraction. `get_usage`
+  reports percentages.
+- DAEX does not install or read a Claude Code status line hook. The status
+  line parser is currently exercised only by tests.
+- Model-specific limits appear in the weekly breakdown. When a monthly
+  extra-usage percentage is available, its account window travels to peers.
+  The SDK supplies no monthly reset instant, so DAEX estimates it as the next
+  UTC month boundary. The spending detail card describes the default account.
+
+## Codex native quota
+
+Codex owns authentication, including keyring access. The meter sends
+`account/read` with `refreshToken: false` and `account/rateLimits/read` to one
+short-lived `codex app-server`. It reads no OAuth tokens and makes no direct
+ChatGPT usage requests. The base login honors a custom shell `CODEX_HOME`.
+Additional logins use their own homes, even when promoted to default, without
+inheriting the base API key. The probe sends no model turn and has a
+ten-second deadline.
+
+The profile supplies email, plan and login type. API keys and cloud providers
+have no subscription meter. An unused login stays absent. A confirmed loss of
+a known login marks that account signed out. A transient failure preserves
+its unexpired readings. Concurrent checks share one probe per account.
+Rate-limited accounts back off independently. Sign-in and auth recovery
+clear the affected throttle.
+
+ChatGPT sessions forward the initial read and sparse
+`account/rateLimits/updated` notifications to `noteLiveCodexRateLimit` for
+the account selected at launch. A keyed preset cannot update a local meter.
+Switching one login stops its old chats from updating that meter. Chats on
+other logins keep reporting. A missing or invalid reset time leaves the
+reported percentage visible without a countdown.
+
+Each window keeps its own read time. Automatic polls reuse unexpired windows
+within the active, normal or idle poll interval. A sparse update alone cannot
+establish a single-window plan. Refresh requests a new reading while honoring
+rate-limit cooldowns.
 
 ## Banked resets
 
-Codex and Claude report banked reset credits (`parseCodexResetCredits`,
-`parseClaudeResetCredits`) onto `UsageAccount.resetCredits`. `availableCount`
-gates the spend (`ade.usage.consumeResetCredit`); `groups` says what each kind
-does.
+The pinned Claude Code SDK has no reset-credit inventory or claim operation.
+DAEX omits Claude credits, including old cached offers, and refuses local and
+forwarded claims. Manage Claude resets in Claude Code.
 
-- **Kinds**: `fable` (gives back what Fable used this week, not the whole
-  week), `session` (5-hour), `weekly`, `full`. Claude's rule decides the kind:
-  `gives_back_weekly` first, then `type`, then `clears`. A Codex credit is
-  `full` (and its expiry accepts Unix seconds or ISO timestamps). Every kind
-  with a live `usable_now` grant is spendable and carries its own grant id in
-  the main process; `next` stays on one spendable group for older clients that
-  still gate on `next`. Fable's `percent_used` is Fable's own scoped cap rather
-  than a share of the weekly limit, so no weekly percentage or before/after
-  weekly bar is shown for Fable.
+Codex reports full resets in `rateLimitResetCredits` on the same native read.
+`parseCodexResetCredits` uses the summary count because detail rows can be
+capped or omitted. A sparse notification leaves that inventory intact.
+Once the inventory is 15 minutes old, the next eligible automatic or remote
+poll requests a full read even if a busy chat keeps every window fresh.
+`UsageAccount.resetCredits.availableCount` gates spending. The expiry
+accepts Unix seconds or ISO timestamps. The shared contract retains other
+reset kinds for compatibility with older clients.
+
 - **Blocked**: a reset that cannot be spent now stays listed with `blocked`
   (`needs_limit`, `cooldown`, `blocked_five_hour` and so on). The client shows
   it greyed with the reason. Spent (`resets_left: 0`) and expired grants drop.
@@ -422,20 +457,12 @@ does.
   account row (`useResetSpend`), so the result still shows after the last
   reset is used and the panel closes. The chat's "a reset credit is banked"
   notice asks first too.
-- **The spend names the kind** the person confirmed (`kind` on
-  `consumeResetCredit`, through IPC, the runtime action, the peer call and the
-  phone). Claude claims that kind's own grant id and refuses if that kind is no
-  longer available or unrecognized — it never spends another kind. An older host
-  that only spent `next` refuses a mismatched `kind`, and an older client that
-  only enables `next` still spends that exact kind safely.
-
+- The spend names the kind the person confirmed. Codex accepts only a full reset.
 - The spend goes to the machine that produced the row. When this machine cannot
   read a login's credits, the freshest peer's count is shown
   (`UsageAccount.resetCreditsOn`) and the spend runs on that peer
   (`consumeOwnResetCredit`), carrying the email so a re-signed folder refuses.
   A peer that holds only waiting resets lends them too, so the person sees them.
-- A Claude spend holds its pending claim (grant id and request id) until Claude
-  answers, so a retry repeats the exact request.
 - A failed read is not a confirmed zero; last known credits stay.
 - **Codex app-server reads hold stdin open** until every response id arrives
   (`runCodexAppServerJsonRpc`); closing it early aborts the request and once
@@ -573,7 +600,7 @@ account server's `/account/spend`
 | Codex | estimate (tokens × list price) | 5-hour, weekly | plan % only |
 | Cursor | no (always the Cursor plan) | monthly | plan % only |
 | Droid | estimate (BYOK custom models) | no | nothing |
-| OpenCode | provider bill | 5-hour, weekly, monthly (Go) | plan % only |
+| OpenCode | provider bill for pay-as-you-go turns | no | nothing |
 | Pi | provider bill or estimate | no | nothing |
 | Muse | no (plan only) | 5-hour, weekly (from a running chat) | nothing |
 | Qwen | estimate | no | nothing |

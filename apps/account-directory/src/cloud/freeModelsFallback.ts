@@ -47,8 +47,7 @@ import { BYTES_PER_TOKEN, estimatedInputTokens, imagesOnly, maxInputTokens, text
  * ceiling also sets the call's worst case, and prices a call whose answer
  * carries no cost. An alias that isn't listed never comes here: a model
  * Gravity hosts gets the answer it gets without it, and one Gravity doesn't
- * host either is offered to nobody (Muse Ember 1.1, until OpenRouter lists a
- * paid version: its row here is all it takes, no app release).
+ * host either is offered to nobody.
  *
  * `hosts` go first, in order; the rest follow by `FALLBACK_ROUTING`. That
  * sorts by list price alone, and an agent's steps are mostly cached input:
@@ -57,18 +56,25 @@ import { BYTES_PER_TOKEN, estimatedInputTokens, imagesOnly, maxInputTokens, text
  * by list price, $0.0015 to $0.0020 on these; 1214 $0.0062 and $0.0018. GLM's
  * lowest list price was also its cheapest turn.
  */
-type FallbackPrices = { model: string; prompt: number; completion: number; hosts?: readonly string[]; extra?: typeof OPENAI_EXTRA };
+type FallbackPrices = { model: string; prompt: number; completion: number; maxInputTokens?: number; hosts?: readonly string[]; extra?: typeof OPENAI_EXTRA };
 /**
  * What OpenAI's models can cost over their list price, as OpenRouter lists it (2026-12-25): input written to the
  * cache, and a call with more input than `longOver` tokens, all of it. `max_price` isn't documented to count either.
  */
 const OPENAI_EXTRA = { cacheWrite: 1.25, longOver: 272_000, longPrompt: 2, longCompletion: 1.5 };
+const HAIKU_EXTRA = { cacheWrite: 1.25, longOver: 100_000, longPrompt: 5, longCompletion: 5 };
 /** The longest input any of these models takes: the upstream refuses more. */
 const MAX_CONTEXT_TOKENS = 1_050_000;
 const FALLBACK_MODELS: Record<string, FallbackPrices> = {
   "deepseek-v4.1-flash-1214": { model: "deepseek/deepseek-v4.1-flash-1214", prompt: 0.15, completion: 0.6, hosts: ["pearl-research/fp4", "wafer/us", "inferact-vllm"] },
   "deepseek-v4.1-flash": { model: "deepseek/deepseek-v4.1-flash-1017", prompt: 0.15, completion: 0.6, hosts: ["cohere/fp8", "modelrun/fp4", "tenstorrent/fp8", "sail-research/fp4", "pearl-research/fp4"] },
   "glm-5.3-flash": { model: "z-ai/glm-5.3-flash", prompt: 0.15, completion: 0.5 },
+  "muse-ember-1.1": { model: "meta/muse-ember-1.1", prompt: 0.08, completion: 0.40 },
+  // Cover peak prices (01:00–15:00 UTC). :floor still picks the cheaper off-peak rates when available.
+  "minimax-m3.1-flash": { model: "minimax/minimax-m3.1-flash", prompt: 0.16, completion: 0.65 },
+  "gpt-6-luna": { model: "openai/gpt-6-luna", prompt: 0.12, completion: 0.55, extra: OPENAI_EXTRA },
+  "claude-haiku-5-5": { model: "anthropic/claude-haiku-5.5", prompt: 0.12, completion: 0.55, maxInputTokens: 80_000, extra: HAIKU_EXTRA },
+  "particle-1": { model: "particle-ai/particle-1", prompt: 0.08, completion: 0.55 },
   "gpt-6.1-terra": { model: "openai/gpt-6.1-terra", prompt: 1, completion: 5, extra: OPENAI_EXTRA },
   "gpt-6.2-sol": { model: "openai/gpt-6.2-sol", prompt: 2, completion: 10, extra: OPENAI_EXTRA },
 };
@@ -190,6 +196,7 @@ function estimateMicros(prices: FallbackPrices, sent: { inputTokens: number; max
   return {
     usual: withAnswer(Math.min(sent.maxTokens, USUAL_ANSWER_TOKENS)),
     most: withAnswer(sent.maxTokens),
+    // Compaction checks the estimate. The fleet must cover input that tokenizes above it.
     ceiling: highestMicros(prices, Math.min(sent.maxInputTokens, MAX_CONTEXT_TOKENS), sent.maxTokens),
   };
 }
@@ -276,12 +283,27 @@ async function alertHardCap(env: GravityEnv, settings: CloudSettings, now: numbe
     kind: "free_models_fallback_hard_cap",
     userId: null,
     subject: `DAEX Free Models: DAEX's own key reached its ${dollars(cap)} limit for today`,
-    reason: "What is left of `free_models_fallback_hard_daily_usd` today can't cover the most the next call could cost. Until midnight UTC a call goes on DAEX's own key only if it is short enough to fit: GPT-6.2 Sol and GPT-6.1 Terra (and every model for a viewer in the UK or Australia) are refused with a sentence, and Gravity's models go on at Gravity.",
+    reason: "What is left of `free_models_fallback_hard_daily_usd` today can't cover the most the next call could cost. Until midnight UTC a call goes on DAEX's own key only if it is short enough to fit: models that require this key are refused with a sentence, and Gravity's models go on at Gravity.",
     counts: {
       Day: day,
       Limit: dollars(cap),
       ...(higher.length ? { "Raise it": `node apps/account-directory/scripts/cloud-owner.mjs settings free_models_fallback_hard_daily_usd <${higher.join("|")}>` } : {}),
     },
+  }, now, waitUntil);
+}
+
+async function alertFallbackRefused(env: GravityEnv, status: number, code: string, now: number, waitUntil: CloudWaitUntil, paused: boolean): Promise<void> {
+  await sendOwnerAlert(env, {
+    key: `free_models_fallback_key:${utcDay(now)}:${status}`,
+    kind: "free_models_fallback_key",
+    userId: null,
+    subject: status === 402
+      ? "DAEX Free Models: the paid fallback is out of credit"
+      : "DAEX Free Models: the paid fallback's key was refused",
+    reason: paused
+      ? `OpenRouter answered ${status}${code ? ` (${code})` : ""} to DAEX's key. Calls Gravity can't answer get Gravity's answer again, and the models only this key runs don't answer; the key is tried again after ${KEY_REFUSED_PAUSE_MS / 60_000} minutes.`
+      : `OpenRouter answered ${status}${code ? ` (${code})` : ""} with a Retry-After header to DAEX's key. Check the OpenRouter credit balance and daily key budget immediately.`,
+    counts: { Status: status },
   }, now, waitUntil);
 }
 
@@ -292,16 +314,7 @@ async function alertHardCap(env: GravityEnv, settings: CloudSettings, now: numbe
 async function noteFallbackRefused(env: GravityEnv, status: number, code: string, now: number, waitUntil: CloudWaitUntil): Promise<void> {
   reportCloudFailure("cloud.free_models.fallback_refused", { status, code: code || `http_${status}` });
   await writeSetting(env, KEY_REFUSED_AT, String(now), now);
-  await sendOwnerAlert(env, {
-    key: `free_models_fallback_key:${utcDay(now)}:${status}`,
-    kind: "free_models_fallback_key",
-    userId: null,
-    subject: status === 402
-      ? "DAEX Free Models: the paid fallback is out of credit"
-      : "DAEX Free Models: the paid fallback's key was refused",
-    reason: `OpenRouter answered ${status}${code ? ` (${code})` : ""} to DAEX's key. Calls Gravity can't answer get Gravity's answer again, and the models only this key runs don't answer; the key is tried again after ${KEY_REFUSED_PAUSE_MS / 60_000} minutes.`,
-    counts: { Status: status },
-  }, now, waitUntil);
+  await alertFallbackRefused(env, status, code, now, waitUntil, true);
 }
 
 /**
@@ -436,12 +449,16 @@ export type FallbackCall = {
   gravity: "untried" | "busy" | "failed" | "never";
   /** The chat's scrambled id (`gravitySessionId`). */
   sessionId: string;
+  /** Asked right before the call goes: the refusal when the person's yes ended meanwhile, else null. */
+  stopped: () => Promise<Response | null>;
   /** Counts the call (meter, days, the chat's row), once the fallback answered; a no-op when Gravity counted it. */
   count: () => Promise<void>;
   /** The call's tokens, counted as any call's. */
   recordTokens: (usage: Record<string, unknown>) => Promise<void>;
   /** Work after the answer (give-backs, the settle, owner alerts): `waitUntil`, or awaited with none. */
   keep: (work: Promise<unknown>) => Promise<unknown>;
+  /** Refreshes chat-scoped liveness while a long stream stays open. */
+  onActivity?: () => void;
 };
 
 /**
@@ -454,6 +471,7 @@ export type FallbackCall = {
  */
 export type FallbackResult =
   | { kind: "answer"; response: Response }
+  | { kind: "context_exceeded" }
   | { kind: "cancelled" }
   | { kind: "unavailable" }
   | { kind: "refused"; refusal: UpstreamRefusal }
@@ -484,11 +502,18 @@ export async function callFallback(call: FallbackCall): Promise<FallbackResult> 
     ? fallbackRequest(call.body, model, prices, { only, attachmentsAsNotes: only || call.gravity === "failed", images: only && model.capabilities.vision, sessionId: call.sessionId })
     : null;
   if (!prices || !sent) return null;
+  // Ask OpenCode to compact before reserving funds or contacting the host.
+  if (prices.maxInputTokens != null && sent.inputTokens > prices.maxInputTokens) return { kind: "context_exceeded" };
   const hold = await holdAllowance(env, call.userId, estimateMicros(prices, sent), call.settings, now);
   if (!isHold(hold)) {
     logFallback("no_room", { limit: hold.limit, spent: hold.spent });
     if (hold.limit === "fleet" && hold.spent) await call.keep(alertHardCap(env, call.settings, now, defer));
     return { kind: "no_room", refusal: hold };
+  }
+  const stopped = await call.stopped();
+  if (stopped) {
+    await call.keep(releaseHold(env, hold));
+    return { kind: "answer", response: stopped };
   }
   let answer: Response;
   try {
@@ -510,6 +535,11 @@ export async function callFallback(call: FallbackCall): Promise<FallbackResult> 
     if (keyRefused(refused.status, answer.headers)) {
       await call.keep(noteFallbackRefused(env, refused.status, refused.code, now, defer));
       return null;
+    }
+    // Even when OpenRouter attaches Retry-After to a 402 (e.g. partial credit exhaustion on a large
+    // max_tokens reservation), still send the once-per-day owner credit alert email.
+    if (refused.status === 402) {
+      await call.keep(alertFallbackRefused(env, refused.status, refused.code, now, defer, false));
     }
     if (only) return { kind: "refused", refusal: refused };
     if (call.gravity !== "untried" && (refused.status === 400 || refused.status === 413 || refused.status === 422)) return { kind: "refused", refusal: refused };
@@ -547,7 +577,7 @@ export async function callFallback(call: FallbackCall): Promise<FallbackResult> 
     if (usage) await call.recordTokens(usage);
   })());
   const { headers, streams } = relayHeaders(answer);
-  if (streams) return { kind: "answer", response: new Response(watchedStream(answer.body!, fallbackAnswerReader(), (read) => ended(read.usage, read.textBytes)), { status: answer.status, headers }) };
+  if (streams) return { kind: "answer", response: new Response(watchedStream(answer.body!, fallbackAnswerReader(), (read) => ended(read.usage, read.textBytes), call.onActivity), { status: answer.status, headers }) };
   let text: string;
   try {
     text = await answer.text();

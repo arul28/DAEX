@@ -16,7 +16,8 @@ story so far and the newest messages. Project status is never sent; the CTO
 looks it up with `getProjectStatus`. The page is built for one daily chat (the new-chat
 page's start switch, a profile panel that opens over the page, quiet chips
 instead of tool rows) with a settings page of
-five sections: Look, Brain, Memory, Routines, Instructions.
+four sections: General (model, look and how it talks), Instructions, Memory and
+Routines.
 
 The start switch opens the CTO conversation inside Work. The session list stays
 available for filters, dragging, and chat menus. Selecting another chat opens
@@ -288,9 +289,10 @@ the transcript's end returns nothing.
 
 `getChatTranscript` pages a chat back to its first message: each answer carries
 `nextBefore` (a byte cursor; null at the start), passed back as `before`. A
-child's report cut at 3,500 characters names the read that returns its whole
-final turn (`daex chat read <id> --limit 10 --max-chars 120000`, or
-`getChatTranscript` with limit 10 and maxChars 120000).
+child's report cut at 3,500 characters preserves extracted key facts (PR refs,
+labeled SHAs, asks/blockers, errors) from the omitted start and names a bounded
+read (`daex chat read <id> --limit 20 --max-chars 24000`, or `getChatTranscript`
+with limit 20 and maxChars 24000).
 
 `watchPullRequest` takes any open PR of this project's repository by number or
 URL, including one whose lane is on another machine; that watch reads GitHub by
@@ -327,7 +329,7 @@ are 1.4 s blips), and motion modes `static`, `lazy` (default), `live`.
 
 A CTO carried over to a scout has an animal look (`BotLook` in its registry
 record, read through `window.ade.bots`). Then every CTO surface (pill, side
-panel, calm-chat working line, sidebar entry, Settings › Look, welcome, home
+panel, calm-chat working line, sidebar entry, Settings › General, welcome, home
 chooser) draws the scout's `BotAvatar` (`components/bots/avatar/`) instead of
 the kit; the kit stays only for a stored look with no animal, or a build with
 no `bots` preload. `CtoAvatar` dispatches on the look
@@ -336,7 +338,7 @@ the signature move, happy done, error failed; idle and asleep are the still.
 Asleep shows the dimmed offline still only for a machine home that cannot be
 reached, never for a home on DAEX Cloud. The page provides the look and the
 home through `CtoLookProvider` (`botLook`, `cloudHome`, `homeOffline`), so the
-working line needs no props of its own. With an animal look, Settings › Look
+working line needs no props of its own. With an animal look, Settings › General
 offers Animal and Colour (written to the registry with `writeBotLook`); Shape,
 Eyes and Energy go. The iPhone draws the same avatar with
 `Views/Bots/BotAvatarView.swift`.
@@ -344,12 +346,13 @@ Eyes and Energy go. The iPhone draws the same avatar with
 ### Fallback chain
 
 The CTO's backups are its chat's fallback chain, the same engine and editor as
-any chat (`docs/features/chat/README.md`, Fallback chain). CTO settings › Brain ›
-Fallback chain opens `FallbackChainEditor` on the CTO chat with the home's pin;
+any chat (`docs/features/chat/README.md`, Fallback chain). CTO settings › General ›
+Advanced › Fallback chain opens `FallbackChainEditor` on the CTO chat with the home's pin;
 the CTO chat shows `FallbackChainMark` beside the composer (the pane hides model
-controls but not the mark). At a usage limit Smart Balance moves accounts first;
-when it can't, the chain moves down (`runPendingUsageLimitMove`, and the pill's
-Continue on <account>). The CTO is never handed off as a new chat
+controls but not the mark). At a usage limit, Smart Balance moves Claude
+accounts first (Codex stays on its selected account and moves directly to the
+chain); when it can't, the chain moves down (`runPendingUsageLimitMove`, and the
+pill's Continue on <account>). The CTO is never handed off as a new chat
 (`handOffUsageLimitChat` refuses `cto`); with no chain it waits for the reset.
 
 - **What the scout knows:** each provider thread carries a fallback line
@@ -759,17 +762,16 @@ section rail (`ScoutSettingsRail.tsx`) takes over the sidebar through the
 overlay slot (`ProjectSidebarSlot` with `overlay`; the Work list and the
 footer promos hide while it is open), and the page is one centred 760 px
 column. The rail starts with Back to chat and the identity card, then the
-groups: Identity (Look, Instructions), Intelligence (Brain, Memory,
-Routines), Workspace (Computer, Project, Notifications, when the CTO has a
-scout record) and Delete.
+entries: General, Instructions, Memory and Routines, then the Workspace group
+(Computer, Project, Notifications, when the CTO has a scout record) and Delete.
 
-Look (`CtoLookPane.tsx`: the scout's animal and colour, or the drawn shape,
-colour, eyes and energy; name; personality; autosaved via `cto.updateIdentity`
-with the pin, and name and personality to the scout record too), Brain (main
-model, effort, Fast, context window, Fusion profile, backups, Refresh context,
-cross-machine switch), Memory (rules, skills, notes with byte meters, about
-you, open work, archive), Routines, Instructions (standing instructions and
-the folded assembled prompt). The home machine moves from Computer › Move.
+General holds the model (main model, effort, Fast, context window, Fusion
+profile, Advanced: backups, Refresh context, cross-machine switch) and the look
+(`CtoLookPane.tsx`: the scout's animal and colour, or the drawn shape, colour,
+eyes and energy; name; personality; autosaved via `cto.updateIdentity` with the
+pin, and name and personality to the scout record too). Memory (rules, skills,
+notes with byte meters, about you, open work, archive), Routines, Instructions
+(standing instructions and the folded assembled prompt). The home machine moves from Computer › Move.
 
 The iPhone (`CtoSettingsScreen.swift`) shows the same sections on
 `ADEKitSettings`. The cross-machine switch is desktop-only: the host drops

@@ -502,7 +502,7 @@ it("a deleted account's sign-in that still works never writes its ID by a networ
   crowd(1);
   expect(await use("user_plain")).toEqual({ refusal: null, soft: true });
   // Its day on DAEX Free Models is held by that network too.
-  expect(await freeAccountLimits(env, "user_plain", now)).toEqual({ unverified: true, tight: true });
+  expect(await freeAccountLimits(env, "user_plain", now)).toEqual({ paid: false, unverified: true, tight: true });
   crowd(17);
   expect((await use("user_plain")).refusal?.status).toBe(429);
   // The deletion removed the launches the hourly limit counts, so it starts nothing at all: from the moment it is recorded, and after the list forgets it.
@@ -566,6 +566,8 @@ async function deletionCosts() {
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     if (providers.broken?.test(`${init?.method} ${url}`)) return Response.json({}, { status: 500 });
+    const instance = init?.method === "DELETE" ? null : /agent37.*\/instances\/([^/?]+)$/.exec(url);
+    if (instance) return Response.json({ id: instance[1], status: "running" });
     // Seconds of iPhone builds a day, at $0.001.
     return Response.json({ meters: [{ meter: "ios_build_seconds", unit_price_usd: 0.001 }], usage: [{ feature: "ios_build_seconds", seconds: providers.buildSeconds }] });
   });

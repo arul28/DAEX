@@ -956,16 +956,20 @@ struct WorkQueuedSteerStrip: View {
   /// reordered. Offered as a long-press menu and as VoiceOver actions.
   var onMove: (@MainActor (String, Int) async -> Void)? = nil
 
+  /// Non-nil for a saved CLI. Claimed messages are already on their way.
+  var cloudSendingIDs: Set<String>? = nil
+
   // Cancel haptic token: bumped each time a row's cancel lands so the
   // whole strip can drive a single sensoryFeedback modifier.
   @State private var cancelHapticToken: Int = 0
 
   var body: some View {
+    let next = steers.first { cloudSendingIDs?.contains($0.id) != true }?.id
     // No frame or header around the rows: each queued message is its own glass
     // row, the same quiet list desktop draws above its composer.
     VStack(alignment: .leading, spacing: 4) {
       ForEach(Array(steers.enumerated()), id: \.element.id) { index, steer in
-        queuedRow(steer, statusLabel: index == 0 ? "Sends next" : "Queued")
+        queuedRow(steer, statusLabel: steer.id == next ? "Sends next" : "Queued")
           .modifier(WorkQueuedSteerReorderModifier(
             index: index,
             count: steers.count,
@@ -989,6 +993,7 @@ struct WorkQueuedSteerStrip: View {
   }
 
   private var queueLimitNote: String? {
+    guard cloudSendingIDs == nil else { return nil }
     if capability.modes.allSatisfy({ $0 == .queue }) {
       return "\(capability.agentLabel) cannot take a message mid-turn, so \(steers.count == 1 ? "it sends" : "they send") when the turn ends."
     }
@@ -1001,7 +1006,7 @@ struct WorkQueuedSteerStrip: View {
   private func queuedRow(_ steer: WorkPendingSteerModel, statusLabel: String) -> some View {
         WorkQueuedSteerRow(
           steer: steer,
-          statusLabel: statusLabel,
+          statusLabel: cloudSendingIDs?.contains(steer.id) == true ? "Sending…" : statusLabel,
           capability: capability,
           draft: Binding(
             get: { drafts[steer.id] ?? steer.typedText },
@@ -1027,7 +1032,8 @@ struct WorkQueuedSteerStrip: View {
           },
           onDispatchInterrupt: onDispatchInterrupt.map { dispatch in
             { await dispatch(steer.id) }
-          }
+          },
+          cloudSending: cloudSendingIDs?.contains(steer.id)
         )
   }
 
@@ -1110,6 +1116,8 @@ struct WorkQueuedSteerRow: View {
   let onDispatchInline: (@MainActor () async -> Void)?
   let onDispatchInterrupt: (@MainActor () async -> Void)?
 
+  var cloudSending: Bool? = nil
+
   @StateObject private var dictationCoordinator = DictationInsertionCoordinator()
   @EnvironmentObject private var dictationController: DictationController
   private var isDictating: Bool {
@@ -1122,7 +1130,7 @@ struct WorkQueuedSteerRow: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
-      if isEditing {
+      if isEditing && cloudSending != true {
         TextField("Queued message", text: $draft, axis: .vertical)
           .lineLimit(1...5)
           .adePromptInputTraits()
@@ -1245,6 +1253,7 @@ struct WorkQueuedSteerRow: View {
               await onCancel()
             }
           }
+          .disabled(cloudSending == true)
         }
       }
     }
@@ -1263,7 +1272,8 @@ struct WorkQueuedSteerRow: View {
         onDispatchInline: onDispatchInline,
         onDispatchInterrupt: onDispatchInterrupt,
         onBeginEdit: onBeginEdit,
-        onCancel: onCancel
+        onCancel: onCancel,
+        cloudSending: cloudSending
       )
     }
   }
@@ -1271,7 +1281,8 @@ struct WorkQueuedSteerRow: View {
   /// Says what happens next, not when it was typed: a queued message's
   /// timestamp is always "a moment ago" and carried no information.
   private var dispositionText: String {
-    workQueuedSteerDisposition(
+    if cloudSending != nil { return statusLabel }
+    return workQueuedSteerDisposition(
       capability: capability,
       turnActive: turnActive,
       inlineBlockedReason: capability.inlineAttachmentBlockReason(
@@ -1351,8 +1362,8 @@ private struct WorkPendingCardContentHeightKey: PreferenceKey {
 ///
 /// Short cards are unaffected: the content is measured and the frame follows it
 /// exactly, so there is no dead space and no scroll indicator until the cap is
-/// actually hit. `WorkStructuredQuestionCard` does its own budgeting (it needs
-/// to keep its footer pinned outside the scroll region) and is not wrapped.
+/// actually hit. Standard questions scroll their options first, keeping the
+/// footer pinned until the banner and controls themselves run out of room.
 struct WorkPendingInputHeightBoundedCard<Content: View>: View {
   /// Placeholder height for the frames before the content reports its own.
   ///
@@ -1403,6 +1414,8 @@ struct WorkPendingInputHeightBoundedCard<Content: View>: View {
 
 struct WorkStructuredQuestionCard: View {
   let question: WorkPendingQuestionModel
+  var occurrenceKey: String? = nil
+  var draft: WorkPendingDrafts.Draft? = nil
   let busy: Bool
   /// Tap-to-submit is only used for single-question single-select with options
   /// (`sendsOnTap`). Multi-question cards
@@ -1453,7 +1466,20 @@ struct WorkStructuredQuestionCard: View {
   var onRefreshApplePlan: (@MainActor (WorkApplePlanCardModel) async -> Bool)? = nil
   /// Closes a "where should it run" card with no answer, which is not a No.
   var onCloseApplePlan: (@MainActor () async -> Bool)? = nil
+  /// The chat whose project a Linear connect card connects. Nil: no sign-in.
+  var linearSignInChatId: String? = nil
+  /// Why the last try did not work, over the choices.
+  var problem: String? = nil
+  /// Goes back to the choices before this question.
+  var onBack: (() -> Void)? = nil
+  /// A tapped choice that was not taken is no longer marked.
+  var clearsRefusedPick = false
 
+  @State private var signInHost: ProviderAccountsHost?
+  @State private var showClaudeLogin = false
+  @State private var connectingClaude = false
+  @State private var claudeConnectionFailed = false
+  @State private var verifiedClaudeLaunch: String?
   @State private var showingAlwaysAllowed = false
 
   /// In a scout's chat the card is the scout's: its face and its name.
@@ -1466,7 +1492,7 @@ struct WorkStructuredQuestionCard: View {
   /// Resolved asking provider: the parsed question source, else the session
   /// fallback. Drives the header verb, logo, and per-provider accent.
   private var resolvedProvider: String? {
-    workCardAskerProvider(source: question.source, fallbackProvider: fallbackProvider)
+    workCardAskerProvider(source: question.askerSource, fallbackProvider: fallbackProvider)
   }
 
   /// The asking agent's color, or a scout's. The card is dark in either theme.
@@ -1477,7 +1503,6 @@ struct WorkStructuredQuestionCard: View {
   @Environment(\.colorScheme) private var colorScheme
 
   @State private var currentPage: Int = 0
-  @State private var singleQuestionFreeformText: String = ""
   @State private var selections: [String: Set<String>] = [:]
   @State private var freeformByQuestion: [String: String] = [:]
   /// The choice whose picture is open up close.
@@ -1520,11 +1545,8 @@ struct WorkStructuredQuestionCard: View {
   private var bodyMaxHeight: CGFloat {
     let budget = maxCardHeight > 0 ? maxCardHeight : 320
     let chrome = topChromeHeight + bottomChromeHeight + Self.cardFixedInsets
-    // Floor at 64pt — roughly one option row. On a small phone with the keyboard
-    // up the fixed chrome alone can exceed the budget; collapsing the option
-    // list to nothing would be worse than overflowing slightly, and the overflow
-    // is absorbed by the transcript rather than by the footer (see
-    // `pendingInputMaxHeight`).
+    // Keep one option row usable. The outer scroll view handles any overflow
+    // when the banner and controls leave less room than that.
     return max(64, budget - chrome)
   }
 
@@ -1565,7 +1587,57 @@ struct WorkStructuredQuestionCard: View {
 
   var body: some View {
     Group {
-      if let cloudCard = question.cloudLaneApproval {
+      if let metadata = question.claudeCloudSignIn, let instanceId = metadata["instanceId"] {
+        let signInProvider = metadata["provider"] == "codex" ? "codex" : "claude"
+        let signInLabel = signInProvider == "codex" ? "Codex" : "Claude"
+        if let launchId = metadata["launchId"], launchId == verifiedClaudeLaunch {
+          Label("Signed in to \(signInLabel) · Waiting for setup…", systemImage: "checkmark.circle.fill")
+            .font(.footnote).foregroundStyle(.green)
+        } else {
+          ClaudeSignInCard(provider: signInProvider, machineName: metadata["machineName"] ?? Brand.cloudName) {
+            let needsWake = metadata["launchId"] == nil
+            Button(connectingClaude ? (needsWake ? "Waking \(Brand.cloudName)…" : "Connecting…") : "Sign in to \(signInLabel)") {
+              claudeConnectionFailed = false
+              connectingClaude = true
+              Task {
+                signInHost = await SyncMenuSafePublisher.shared.service.claudeAuthHost(instanceId: instanceId, wake: needsWake)
+                connectingClaude = false
+                claudeConnectionFailed = signInHost == nil
+                showClaudeLogin = signInHost != nil
+              }
+            }
+            .buttonStyle(ADEKitButtonStyle(prominent: true))
+            .disabled(connectingClaude)
+            if claudeConnectionFailed {
+              Text("Couldn’t connect. Try again.")
+                .font(.footnote).foregroundStyle(ADEColor.danger)
+            }
+          }
+          .sheet(isPresented: $showClaudeLogin) {
+            if let signInHost {
+              ClaudeTerminalSignInSheet(
+                provider: signInProvider,
+                host: signInHost,
+                machineName: metadata["machineName"] ?? Brand.cloudName,
+                instanceId: metadata["accountId"],
+                expectedEmail: metadata["expectedEmail"],
+                allowApiKey: metadata["launchId"] != nil && (metadata["accountId"] == nil || metadata["accountId"] == signInProvider),
+                onKeySaved: {
+                  if let launchId = metadata["launchId"] {
+                    Task { await AccountCloudLaunchStore.shared.refresh(launchId, using: SyncMenuSafePublisher.shared.service) }
+                  }
+                }
+              ) { _ in
+                if let launchId = metadata["launchId"] {
+                  verifiedClaudeLaunch = launchId
+                } else if let option = activeQuestion.options.first {
+                  Task { _ = await onSelectOption(option, nil) }
+                }
+              }
+            }
+          }
+        }
+      } else if let cloudCard = question.cloudLaneApproval {
         WorkCloudLaneApprovalCard(
           card: cloudCard,
           askerLine: askerLine,
@@ -1585,6 +1657,7 @@ struct WorkStructuredQuestionCard: View {
       } else if let planCard = question.applePlanCard {
         WorkApplePlanCard(
           card: planCard,
+          provider: resolvedProvider,
           busy: busy,
           maxCardHeight: maxCardHeight,
           onAnswer: { answers in await onSubmitAll(answers, nil) },
@@ -1597,8 +1670,14 @@ struct WorkStructuredQuestionCard: View {
         )
       } else if let textingCard = question.scoutTextingCard {
         WorkScoutTextingCard(card: textingCard, busy: busy, onDecline: { _ = await onDecline() })
+      } else if question.connectCard?.offersLinearSignIn == true, let linearSignInChatId {
+        WorkLinearConnectCard(card: self, chatId: linearSignInChatId)
       } else {
-        standardQuestionBody
+        // Keep the field in the same view hierarchy as the keyboard changes
+        // the budget. Even text-only pages can outgrow it without an option list.
+        WorkPendingInputHeightBoundedCard(maxHeight: maxCardHeight) {
+          standardQuestionBody
+        }
       }
     }
     .sheet(isPresented: $showingAlwaysAllowed) {
@@ -1675,8 +1754,12 @@ struct WorkStructuredQuestionCard: View {
     .onChange(of: freeformFocused) { _, focused in
       onFreeformFocusChange?(focused)
     }
-    .task(id: question.id) {
+    .task(id: occurrenceKey ?? question.id) {
       restoreDrafts()
+    }
+    .onChange(of: question.questions) { previous, _ in
+      lookingAt = nil
+      reconcileDrafts(selections, freeformByQuestion, previous: previous)
     }
     .task(id: draftSignature) {
       // Keystroke debounce: each edit cancels the pending sleep and restarts it,
@@ -1687,7 +1770,7 @@ struct WorkStructuredQuestionCard: View {
       persistDrafts()
     }
     .onDisappear {
-      // Navigating away is exactly the case the debounce would miss.
+      // Save before the debounce can be cancelled by switching cards.
       guard didRestoreDrafts else { return }
       persistDrafts()
     }
@@ -1696,10 +1779,10 @@ struct WorkStructuredQuestionCard: View {
     .sheet(item: $lookingAt) { option in
       WorkQuestionPictureSheet(
         question: activeQuestion,
-        picks: selections[activeQuestion.questionId] ?? [],
+        picks: validSelections(for: activeQuestion),
         accent: WorkPromptCard.mainInk(colorScheme, agent: askerColor),
         onPick: { picked in
-          if selections[activeQuestion.questionId]?.contains(picked.value) != true { tapOption(picked, in: activeQuestion) }
+          if !validSelections(for: activeQuestion).contains(picked.value) { tapOption(picked, in: activeQuestion) }
         },
         shown: option
       )
@@ -1716,7 +1799,6 @@ struct WorkStructuredQuestionCard: View {
     var hasher = Hasher()
     hasher.combine(question.id)
     hasher.combine(currentPage)
-    hasher.combine(singleQuestionFreeformText)
     for key in selections.keys.sorted() {
       hasher.combine(key)
       hasher.combine(selections[key]?.sorted() ?? [])
@@ -1731,42 +1813,53 @@ struct WorkStructuredQuestionCard: View {
   @MainActor
   private func restoreDrafts() {
     defer { didRestoreDrafts = true }
-    guard let stored = WorkQuestionDraftStore.load(question.id) else { return }
+    let stored = WorkQuestionDraftStore.load(question.id, occurrence: occurrenceKey) ?? .init()
     // Only restore into an untouched card — a card already mid-edit (the same
     // request re-rendering) must win over what's on disk.
-    guard selections.isEmpty, freeformByQuestion.isEmpty, singleQuestionFreeformText.isEmpty else { return }
-    selections = stored.selections
-    freeformByQuestion = stored.freeform
-    singleQuestionFreeformText = stored.sharedFreeform
+    guard selections.isEmpty, freeformByQuestion.isEmpty else { return }
+    var text = stored.freeform
+    // Older single-question drafts used the unkeyed responseText slot.
+    if !isPaged, text[question.questionId] == nil, !stored.sharedFreeform.isEmpty {
+      text[question.questionId] = stored.sharedFreeform
+    }
+    reconcileDrafts(stored.selections, text, previous: nil, memory: draft)
     if stored.page > 0, stored.page < question.questions.count {
       currentPage = stored.page
     }
   }
 
-  /// Questions whose freeform answer is a secret (rendered in a `SecureField`).
-  /// Their text is never written to disk — the resolved card already refuses to
-  /// echo it back, and UserDefaults is an App Group store shared with the widget
-  /// extension, so persisting it would put a credential in plaintext.
-  private var secretQuestionIds: Set<String> {
-    Set(question.questions.filter(\.isSecret).map(\.questionId))
+  /// Keep only answers that still belong to this form. Secret answers can
+  /// survive a live refresh of the same secret field, never a disk restore.
+  private func reconcileDrafts(
+    _ picks: [String: Set<String>], _ text: [String: String], previous: [WorkPendingQuestion]?,
+    memory: WorkPendingDrafts.Draft? = nil
+  ) {
+    var keptPicks: [String: Set<String>] = [:]
+    var keptText: [String: String] = [:]
+    for q in question.questions {
+      let id = q.questionId
+      if let previous, previous.first(where: { $0.questionId == id })?.isSecret != q.isSecret { continue }
+      // On remount read secret fields exclusively from the occurrence's RAM draft.
+      let fromMemory = previous == nil && q.isSecret
+      let choices = fromMemory ? memory?.secretSelections[id] : picks[id]
+      let valid = q.validSelections(choices ?? [])
+      if !valid.isEmpty { keptPicks[id] = valid }
+      if q.acceptsText { keptText[id] = fromMemory ? memory?.secretText[id] : text[id] }
+    }
+    selections = keptPicks
+    freeformByQuestion = keptText
+    currentPage = min(currentPage, max(0, question.questions.count - 1))
   }
 
   private func persistDrafts() {
-    let secretIds = secretQuestionIds
+    // Persist single-question text under its question ID too. Only the wire
+    // format uses responseText. Neither secret picks nor secret notes go to disk.
     WorkQuestionDraftStore.save(
-      WorkQuestionDraftStore.Snapshot(
-        // Selections are excluded for a secret question too, not just freeform:
-        // when such a question carries options, the chosen option value IS the
-        // secret answer, and persisting it would leak exactly what the
-        // SecureField exists to protect.
-        selections: selections.filter { !secretIds.contains($0.key) },
-        freeform: freeformByQuestion.filter { !secretIds.contains($0.key) },
-        // The shared freeform belongs to the single-question card's only
-        // question, so it inherits that question's secrecy.
-        sharedFreeform: question.primary.isSecret ? "" : singleQuestionFreeformText,
-        page: currentPage
+      WorkPendingDrafts.publicSnapshot(
+        questions: question.questions, selections: selections, text: freeformByQuestion,
+        page: currentPage, keepingSecretsIn: draft
       ),
-      for: question.id
+      for: question.id, occurrence: occurrenceKey
     )
   }
 
@@ -1815,13 +1908,14 @@ struct WorkStructuredQuestionCard: View {
           .frame(maxWidth: .infinity, alignment: .leading)
       }
       if !factsOnBanner { ForEach(facts, id: \.self) { WorkQuestionFact(text: $0) } }
+      if let problem { WorkQuestionFact(text: problem, isProblem: true) }
       questionPage(activeQuestion)
     }
   }
 
   private var hasScrollableBody: Bool {
     let q = activeQuestion
-    return !asksOnBanner || !q.options.isEmpty || (!factsOnBanner && !facts.isEmpty)
+    return !asksOnBanner || !q.options.isEmpty || problem != nil || (!factsOnBanner && !facts.isEmpty)
   }
 
   /// The request's own words, what a yes does or where it runs, and what
@@ -1837,13 +1931,20 @@ struct WorkStructuredQuestionCard: View {
     said.insert(normalizedText(question.title ?? ""))
     said.insert(normalizedText(askerLine))
     said.formUnion(question.questions.compactMap(\.impact).map(normalizedText))
-    return [scoutAvatar == nil ? question.cardHeadline : nil, isPaged ? nil : question.body].compactMap { words in
+    // Why an integration is needed is what the person decides on: a card with
+    // pages says it on the first one.
+    let body: String? = if let connect = question.connectCard {
+      currentPage == 0 ? connect.reason : nil
+    } else {
+      isPaged ? nil : question.body
+    }
+    return [scoutAvatar == nil ? question.cardHeadline : nil, body].compactMap { words in
       guard let words, !words.isEmpty, !Self.saysOnlyThatItAsks(words), said.insert(normalizedText(words)).inserted else { return nil }
       return words
     }
   }
 
-  /// Pinned below the scroll region so Send/Decline are always reachable.
+  /// Stays below the independently scrolling options.
   @ViewBuilder
   private var bottomChrome: some View {
     if repliesOnOneRow {
@@ -1855,7 +1956,7 @@ struct WorkStructuredQuestionCard: View {
       .animation(.smooth(duration: 0.18), value: freeformFocused)
     } else {
       VStack(alignment: .leading, spacing: 10) {
-        if activeQuestion.allowsFreeform {
+        if activeQuestion.acceptsText {
           freeformRow(for: activeQuestion)
         }
         footerRow
@@ -1897,7 +1998,7 @@ struct WorkStructuredQuestionCard: View {
       } else if !q.options.isEmpty {
         WorkQuestionAnswers(
           options: q.options,
-          picks: selections[q.questionId] ?? [],
+          picks: validSelections(for: q),
           multiSelect: q.multiSelect,
           asker: scoutAvatar == nil && resolvedProvider == nil ? nil : workCardAskerName(scoutAvatar, provider: resolvedProvider),
           accent: WorkPromptCard.mainInk(.dark, agent: askerColor),
@@ -1962,7 +2063,7 @@ struct WorkStructuredQuestionCard: View {
   private func questionTabChip(index: Int, question q: WorkPendingQuestion) -> some View {
     let isSelected = index == currentPage
     let answered = isQuestionAnswered(q)
-    let name = q.tabName(index: index, picks: selections[q.questionId] ?? [], note: freeformByQuestion[q.questionId] ?? "")
+    let name = q.tabName(index: index, picks: validSelections(for: q), note: freeformByQuestion[q.questionId] ?? "")
     Button {
       show(index)
     } label: {
@@ -1988,10 +2089,14 @@ struct WorkStructuredQuestionCard: View {
     .accessibilityLabel("\(name), question \(index + 1) of \(question.questions.count)\(answered ? ", answered" : "")")
   }
 
+  private func validSelections(for q: WorkPendingQuestion) -> Set<String> {
+    q.validSelections(selections[q.questionId] ?? [])
+  }
+
   private func isQuestionAnswered(_ q: WorkPendingQuestion) -> Bool {
-    if !(selections[q.questionId] ?? []).isEmpty { return true }
+    if !validSelections(for: q).isEmpty { return true }
     let freeform = (freeformByQuestion[q.questionId] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-    return !freeform.isEmpty
+    return q.acceptsText && !freeform.isEmpty
   }
 
   /// The first question without an answer, once the person is on the last one.
@@ -2008,7 +2113,7 @@ struct WorkStructuredQuestionCard: View {
   @ViewBuilder
   private func freeformRow(for q: WorkPendingQuestion) -> some View {
     let binding = freeformBinding(for: q)
-    let hasPick = !(selections[q.questionId] ?? []).isEmpty
+    let hasPick = !validSelections(for: q).isEmpty
     // Next to both buttons there is room for two words.
     let placeholder = q.notePlaceholder(hasPick: hasPick, isNarrow: repliesOnOneRow && !sendsOnTap(q))
     let prompt = Text(placeholder).foregroundStyle(ADEColor.textSecondary)
@@ -2061,8 +2166,21 @@ struct WorkStructuredQuestionCard: View {
     ViewThatFits(in: .horizontal) {
       HStack(spacing: 10) {
         footerSideButtons
+          .fixedSize(horizontal: true, vertical: false)
         Spacer(minLength: 0)
         submitButton(wide: false)
+          .fixedSize(horizontal: true, vertical: false)
+      }
+      if isTight {
+        // Done stays on the keyboard toolbar. Keep the other actions on one
+        // line if the full Back label and duplicate dismissal control don't fit.
+        HStack(spacing: 8) {
+          notNowButton
+            .fixedSize(horizontal: true, vertical: false)
+          Spacer(minLength: 0)
+          submitButton(wide: false, compactBack: true)
+            .fixedSize(horizontal: true, vertical: false)
+        }
       }
       VStack(spacing: 8) {
         submitButton(wide: true)
@@ -2078,17 +2196,17 @@ struct WorkStructuredQuestionCard: View {
   /// Back, and Next until the last question, where it sends. Next never needs
   /// an answer: a skipped question is asked for at the end.
   @ViewBuilder
-  private func submitButton(wide: Bool) -> some View {
+  private func submitButton(wide: Bool, compactBack: Bool = false) -> some View {
     HStack(spacing: 8) {
-      if isPaged {
-        Button { show(currentPage - 1) } label: {
+      if isPaged || onBack != nil {
+        Button { if let onBack { onBack() } else { show(currentPage - 1) } } label: {
           HStack(spacing: 5) {
             Image(systemName: "chevron.left").font(.footnote.weight(.bold))
-            Text("Back")
+            if !compactBack { Text("Back") }
           }
         }
         .buttonStyle(WorkPromptButtonStyle())
-        .disabled(busy || currentPage == 0)
+        .disabled(busy || (onBack == nil && currentPage == 0))
         .accessibilityLabel("Previous question")
       }
       if isPaged, currentPage < question.questions.count - 1 {
@@ -2135,8 +2253,7 @@ struct WorkStructuredQuestionCard: View {
 
   @ViewBuilder
   private var footerSideButtons: some View {
-    // Second, always-visible way down from the keyboard — the footer is now
-    // pinned, so this stays reachable even with a long answer typed.
+    // Extra dismissal control when the footer has room for it.
     if freeformFocused {
       Button {
         freeformFocused = false
@@ -2155,42 +2272,28 @@ struct WorkStructuredQuestionCard: View {
     notNowButton
   }
 
-  private var canSubmit: Bool {
-    if !isPaged {
-      let selected = selections[activeQuestion.questionId] ?? []
-      let freeform = singleQuestionFreeformText.trimmingCharacters(in: .whitespacesAndNewlines)
-      if activeQuestion.options.isEmpty {
-        return !freeform.isEmpty
-      }
-      return !selected.isEmpty || (activeQuestion.allowsFreeform && !freeform.isEmpty)
-    }
+  private var canSubmit: Bool { submission != nil }
 
-    // Multi-question card: require at least one answer (selection OR freeform)
-    // per question that has options. Questions that are freeform-only need
-    // non-empty text before Send unlocks.
-    for q in question.questions {
-      let selected = selections[q.questionId] ?? []
-      let freeform = (freeformByQuestion[q.questionId] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-      if q.options.isEmpty {
-        if freeform.isEmpty { return false }
-      } else if q.multiSelect {
-        if selected.isEmpty && (!q.allowsFreeform || freeform.isEmpty) { return false }
-      } else {
-        if selected.isEmpty && (!q.allowsFreeform || freeform.isEmpty) { return false }
-      }
-    }
-    return true
+  /// Gate both Send and dispatch on the answers that will actually go over
+  /// the wire. A stale pick, missing page or duplicate ID cannot fill a page.
+  private var submission: WorkQuestionAnswerPayload? {
+    let questions = question.questions
+    guard !questions.isEmpty,
+          questions.allSatisfy({ !$0.questionId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else { return nil }
+    let payload = WorkQuestionAnswerBuilder.build(
+      questions: questions,
+      selections: selections,
+      freeformByQuestion: isPaged ? freeformByQuestion : [:],
+      sharedFreeform: isPaged ? "" : (freeformByQuestion[question.questionId] ?? ""),
+      isPaged: isPaged
+    )
+    guard payload.answers.count == questions.count || (!isPaged && payload.sharedFreeform != nil) else { return nil }
+    return payload
   }
 
   @MainActor
   private func submitAll() async {
-    let payload = WorkQuestionAnswerBuilder.build(
-      questions: question.questions,
-      selections: selections,
-      freeformByQuestion: freeformByQuestion,
-      sharedFreeform: singleQuestionFreeformText,
-      isPaged: isPaged
-    )
+    guard !busy, let payload = submission else { return }
     // Only discard the answers once the host has accepted them. A failed send
     // restores the card; it must come back with the user's work intact.
     if await onSubmitAll(payload.answers, payload.sharedFreeform) {
@@ -2217,10 +2320,9 @@ struct WorkStructuredQuestionCard: View {
   private func clearQuestionDrafts() {
     // Drop the persisted copy first: the request is answered, so a later
     // debounce tick must not be able to write it back.
-    WorkQuestionDraftStore.clear(question.id)
-    if !singleQuestionFreeformText.isEmpty {
-      singleQuestionFreeformText = ""
-    }
+    draft?.secretSelections = [:]
+    draft?.secretText = [:]
+    WorkQuestionDraftStore.clear(question.id, occurrence: occurrenceKey)
     if !selections.isEmpty {
       selections.removeAll()
     }
@@ -2233,9 +2335,6 @@ struct WorkStructuredQuestionCard: View {
   }
 
   private func freeformBinding(for q: WorkPendingQuestion) -> Binding<String> {
-    if !isPaged {
-      return $singleQuestionFreeformText
-    }
     return Binding(
       get: { freeformByQuestion[q.questionId] ?? "" },
       set: { newValue in
@@ -2254,7 +2353,10 @@ struct WorkStructuredQuestionCard: View {
   }
 
   private func tapOption(_ option: WorkPendingQuestionOption, in q: WorkPendingQuestion) {
-    var current = selections[q.questionId] ?? []
+    guard !busy, q == activeQuestion, q.options.contains(option),
+          !q.questionId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+          !option.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+    var current = validSelections(for: q)
     if sendsOnTap(q) {
       current = [option.value]
     } else if current.contains(option.value) {
@@ -2265,10 +2367,12 @@ struct WorkStructuredQuestionCard: View {
     ADEHaptics.light()
     selections[q.questionId] = current
     if sendsOnTap(q) {
-      let freeform = singleQuestionFreeformText.trimmingCharacters(in: .whitespacesAndNewlines)
+      let freeform = (freeformByQuestion[q.questionId] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
       Task { @MainActor in
-        if await onSelectOption(option, freeform.isEmpty ? nil : freeform) {
+        if await onSelectOption(option, q.acceptsText && !freeform.isEmpty ? freeform : nil) {
           clearQuestionDrafts()
+        } else if clearsRefusedPick {
+          selections[q.questionId] = nil
         }
       }
     }
@@ -2277,6 +2381,7 @@ struct WorkStructuredQuestionCard: View {
 
 struct WorkModelSelectionPendingCard: View {
   let request: WorkPendingModelSelectionModel
+  let draft: WorkPendingDrafts.Draft?
   let busy: Bool
   let fastModeAllowed: Bool
   let commandScope: WorkModelPickerScope
@@ -2297,6 +2402,7 @@ struct WorkModelSelectionPendingCard: View {
 
   init(
     request: WorkPendingModelSelectionModel,
+    draft: WorkPendingDrafts.Draft? = nil,
     busy: Bool,
     fastModeAllowed: Bool = true,
     commandScope: WorkModelPickerScope = .project,
@@ -2309,6 +2415,7 @@ struct WorkModelSelectionPendingCard: View {
     onCancel: @escaping @MainActor () async -> Void
   ) {
     self.request = request
+    self.draft = draft
     self.busy = busy
     self.fastModeAllowed = fastModeAllowed
     self.commandScope = commandScope
@@ -2319,14 +2426,16 @@ struct WorkModelSelectionPendingCard: View {
     self.restingCloudChatId = restingCloudChatId
     self.onConfirm = onConfirm
     self.onCancel = onCancel
-    _selectedModelId = State(initialValue: "")
-    _selectedProvider = State(initialValue: "claude")
-    _selectedReasoningEffort = State(initialValue: "")
-    _selectedCodexFastMode = State(initialValue: false)
-    _selectedModel = State(initialValue: nil)
+    let saved = draft?.model?.request == request ? draft?.model : nil
+    _selectedModelId = State(initialValue: saved?.option.id ?? "")
+    _selectedProvider = State(initialValue: saved?.provider ?? "claude")
+    _selectedReasoningEffort = State(initialValue: saved?.effort ?? "")
+    _selectedCodexFastMode = State(initialValue: fastModeAllowed && (saved?.fast ?? false))
+    _selectedModel = State(initialValue: saved?.option)
   }
 
   private func resetSelectionState() {
+    draft?.model = nil
     selectedModelId = ""
     selectedProvider = "claude"
     selectedReasoningEffort = ""
@@ -2359,6 +2468,7 @@ struct WorkModelSelectionPendingCard: View {
         freeModelsMachine: catalogMachine,
         catalogMachine: catalogMachine,
         onSelect: { option, pickedReasoning, provider, pickedFastMode in
+          draft?.model = (request, option, provider, pickedReasoning ?? "", pickedFastMode)
           selectedModel = option
           selectedModelId = option.id
           selectedProvider = provider

@@ -552,7 +552,7 @@ const SERVICE_SIGN_IN_ACTIONS: ReadonlyMap<string, ReadonlySet<string> | true> =
   // Installing the ADE agent in Linear runs an OAuth consent and stores its token.
   ["linear_agent", new Set(["startInstall", "uninstall"])],
   ["ai", new Set([
-    "storeApiCredential", "removeApiCredential", "storeApiKey", "deleteApiKey",
+    "listAccountProviderApiKeys", "saveAccountProviderApiKey", "setProviderApiKeyWhere", "testProviderApiKey", "storeApiCredential", "removeApiCredential", "storeApiKey", "deleteApiKey",
     "setOpencodeProviderKey", "clearOpencodeProviderKey", "opencodeOAuthStart", "opencodeCloudConnect",
     "opencodeAccountRemove", "piLoginStart", "piLoginSubmit", "cursorAuthLogin", "cursorAuthLogout",
     "antigravitySignInStart", "antigravitySignInComplete", "cliLoginStart", "cliLoginSubmitCode",

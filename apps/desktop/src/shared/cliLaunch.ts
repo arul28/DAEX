@@ -46,6 +46,8 @@ import {
 import { isProviderSlashCommandInput } from "./chatSlashCommands";
 import { PI_READ_ONLY_TOOLS, PI_SEARCH_TOOLS } from "./piTools";
 import { resolveClaudeCliModelAlias } from "./claudeCliModels";
+import { decodeConnectionRoute, isConnectionRoute } from "./connectionRoute";
+import { parseOpenCodeSelection, type ConnectionSelection } from "./connectionPreferences";
 import { grokSupervisionEnv } from "./grokSupervision";
 import { decodeOpenCodeRegistryId, decodePiRegistryId, getModelById, resolveAcpModelDescriptor } from "./modelRegistry";
 import { devinPermissionModeFromLegacyPermissionMode, musePermissionModeFromLegacyPermissionMode } from "./modelPermissions";
@@ -124,6 +126,8 @@ export type TrackedCliUserMcp = {
   codex?: Record<string, Record<string, unknown>> | null;
   /** A private ADE-owned file holding Claude's servers, for `--mcp-config <path>`. */
   claudeConfigPath?: string | null;
+  /** Keep Claude's own configuration from re-enabling withheld project connections. */
+  claudeDeniedMcpServers?: readonly string[] | null;
   /** A private ADE-owned file holding Copilot's servers, for `--additional-mcp-config @<path>`. */
   copilotConfigPath?: string | null;
   /** A private ADE-owned file holding the registry's servers for Qwen, for `--mcp-config <path>`. */
@@ -266,21 +270,38 @@ export type CliIdentityResumeMetadataArgs = {
   instanceId?: string | null;
   presetId?: string | null;
   credentialId?: string | null;
+  disableAutomaticApiKey?: boolean;
+  openCodeSelection?: ConnectionSelection;
+  connectionKeyVersion?: string;
 };
 
 /** Build the durable identity metadata shared by local and sync CLI launches. */
 export function buildCliIdentityResumeMetadata(
   args: CliIdentityResumeMetadataArgs,
 ): TerminalResumeMetadata | null {
+  const direct = decodeConnectionRoute(args.presetId);
+  if (isConnectionRoute(args.presetId) && (!direct || direct.harness === "copilot" || direct.harness !== args.provider
+    || args.instanceId != null || args.credentialId != null || args.connectionKeyVersion !== undefined
+    || (args.model != null && args.model !== direct.model))) {
+    throw new Error("Choose the CLI connection and model together.");
+  }
   const instanceId = args.instanceId?.trim() || null;
   const presetId = args.presetId?.trim() || null;
   const credentialId = args.credentialId?.trim() || null;
+  const openCodeSelection = parseOpenCodeSelection(args.openCodeSelection);
+  if (args.openCodeSelection !== undefined && (!openCodeSelection || args.provider !== "opencode"
+    || instanceId || presetId || credentialId || openCodeSelection.keyVersion !== args.connectionKeyVersion)) {
+    throw new Error("Choose the OpenCode connection and model together.");
+  }
   const identity = {
+    ...(openCodeSelection ? { openCodeSelection } : {}),
+    ...(args.provider === "opencode" && args.connectionKeyVersion ? { connectionKeyVersion: args.connectionKeyVersion } : {}),
     ...(instanceId ? { instanceId } : {}),
     ...(presetId ? { presetId } : {}),
     ...(credentialId ? { credentialId } : {}),
   };
-  if (Object.keys(identity).length === 0) return null;
+  const explicitLogin = (args.provider === "antigravity" || args.provider === "copilot") && args.disableAutomaticApiKey === true;
+  if (!explicitLogin && Object.keys(identity).length === 0) return null;
 
   return {
     provider: args.provider,
@@ -291,7 +312,8 @@ export function buildCliIdentityResumeMetadata(
       ...(args.droidPermissionMode !== undefined ? { droidPermissionMode: args.droidPermissionMode } : {}),
       ...(args.musePermissionMode !== undefined ? { musePermissionMode: args.musePermissionMode } : {}),
       ...(args.devinPermissionMode !== undefined ? { devinPermissionMode: args.devinPermissionMode } : {}),
-      model: args.model,
+      ...(explicitLogin ? { disableAutomaticApiKey: true } : {}),
+      model: direct?.model ?? args.model,
       reasoningEffort: args.reasoningEffort,
       fastMode: args.fastMode,
       ...(args.fastMode === true && args.fastTier === "ultrafast" ? { fastTier: "ultrafast" as const } : {}),
@@ -1401,6 +1423,7 @@ export function buildTrackedCliLaunchCommand(args: {
    * that spawns the CLI (`cloudMacCliGuidance` on a DAEX Cloud Mac); null elsewhere.
    */
   machineGuidance?: string | null;
+  codeHostKind?: import("./codeHost").CodeHostKind;
 }): TrackedCliLaunchCommand {
   const permissionMode = clampLaunchProfilePermissionMode(args.provider, args.permissionMode ?? "default");
   validateLaunchProfilePermissionMode(args.provider, permissionMode);
@@ -1408,11 +1431,11 @@ export function buildTrackedCliLaunchCommand(args: {
   const skillRoots = args.laneWorktreePath
     ? filterAdeAgentSkillRoots(getAgentSkillRootCandidates({ cwd: args.laneWorktreePath }))
     : getAdeAgentSkillRootsForPrompt();
-  const sessionGuidance = buildAdeCliSessionGuidance(skillRoots, args.spawnLineage, args.machineGuidance);
+  const sessionGuidance = buildAdeCliSessionGuidance(skillRoots, args.spawnLineage, args.machineGuidance, args.codeHostKind);
   // The preset lands LAST so it outranks the account env: a preset that names
   // its own config home must win over the instance patch, or a key-sourced
   // preset would run inside the user's own signed-in directory.
-  const agentSkillEnv = mergeLaunchEnv(
+  let agentSkillEnv = mergeLaunchEnv(
     mergeLaunchEnv(
       adeAgentSkillEnv(skillRoots),
       providerInstanceLaunchEnv(args.provider, args.instance),
@@ -1431,6 +1454,14 @@ export function buildTrackedCliLaunchCommand(args: {
     sessionActivityReportingEnabled: args.sessionActivityReportingEnabled,
   });
 
+  // These TUIs take instructions in the first message. An empty launch
+  // must stay idle until a person or parent actually sends a task.
+  if (!initialPrompt && ["cursor", "muse", "kimi", "devin", "antigravity"].includes(args.provider)) {
+    agentSkillEnv = mergeLaunchEnv(agentSkillEnv, {
+      DAEX_CLI_GUIDANCE: cliSystemGuidanceBlock(sessionGuidance, activityGuidance),
+    });
+  }
+
   if (args.provider === "claude") {
     const commandArgs: string[] = [];
     const assignedSessionId = args.sessionId?.trim() || null;
@@ -1444,7 +1475,7 @@ export function buildTrackedCliLaunchCommand(args: {
       commandArgs.push("--model", model);
     }
     commandArgs.push(...claudeRuntimeEffortFlags(args.reasoningEffort));
-    commandArgs.push(...claudeSessionSettingsFlags(args.fastMode, args.reasoningEffort, permissionMode));
+    commandArgs.push(...claudeSessionSettingsFlags(args.fastMode, args.reasoningEffort, permissionMode, args.userMcp?.claudeDeniedMcpServers));
     // `--mcp-config` takes several values, so a flag must follow it, never the prompt.
     commandArgs.push(...trackedCliUserMcpFlags("claude", args.userMcp));
     const guidance = [sessionGuidance, activityGuidance]
@@ -2358,8 +2389,10 @@ function claudeSessionSettingsFlags(
   fastMode: boolean | null | undefined,
   reasoningEffort: string | null | undefined,
   permissionMode?: AgentChatPermissionMode | null,
+  deniedServers?: readonly string[] | null,
 ): string[] {
   const settings: Record<string, unknown> = {};
+  if (deniedServers?.length) settings.deniedMcpServers = deniedServers.map((serverName) => ({ serverName }));
   if (fastMode === true) settings.fastMode = true;
   if (fastMode === false) settings.fastMode = false;
   if (normalizeCliFlagValue(reasoningEffort) === "ultracode") settings.ultracode = true;
@@ -3183,8 +3216,8 @@ export type TrackedCliResumeOverrides = {
   /**
    * The target names a conversation the CLI never wrote (it got no prompt
    * before it ended), so a resume would fail ("No conversation found with
-   * session ID"). Claude and Grok start a new conversation under the same id
-   * instead (`--session-id` / `-s`). Other providers ignore it.
+   * session ID"). Claude, Qwen and Grok can start a new conversation under
+   * the same id (`--session-id` / `-s`). Other providers ignore it.
    */
   freshSession?: boolean;
 };
@@ -3240,7 +3273,7 @@ export function trackedCliResumeRouteHomeId(
 
 type ResumeLaunchOptions = {
   platform?: NodeJS.Platform;
-  /** Droid and Pi only: start a copy of the session (`--fork <id>`) with the settings a resume has. */
+  /** Codex, Droid and Pi: start a copy of the session (`--fork <id>`) with the settings a resume has. */
   fork?: boolean;
 };
 
@@ -3329,7 +3362,10 @@ function buildProviderResumeLaunchCommand(
     : hasPermissionModeOverride
       ? null
       : metadata.launch.codexConfigSource;
-  const model = overrides.model !== undefined ? overrides.model : metadata.launch.model;
+  // Session storage also renders a resume command without the resolved env.
+  // Keep the connection's raw id there, even for names that look like aliases.
+  const connection = decodeConnectionRoute(trackedCliResumePresetId(metadata));
+  const model = overrides.model !== undefined ? overrides.model : metadata.launch.model ?? connection?.model;
   const reasoningEffort = overrides.reasoningEffort !== undefined
     ? overrides.reasoningEffort
     : metadata.launch.reasoningEffort;
@@ -3349,7 +3385,7 @@ function buildProviderResumeLaunchCommand(
     ? null
     : metadata.launch.musePermissionMode ?? null;
   const prompt = normalizeCliFlagValue(overrides.prompt);
-  const passthroughModelId = overrides.preset?.passthroughModelId === true;
+  const passthroughModelId = !!connection || overrides.preset?.passthroughModelId === true;
   const modelForLaunch = passthroughModelId
     ? normalizeCliFlagValue(model)
     : model;
@@ -3363,7 +3399,7 @@ function buildProviderResumeLaunchCommand(
       : resolveClaudeCliModelForLaunch(model);
     if (claudeModel) parts.push("--model", claudeModel);
     parts.push(...claudeRuntimeEffortFlags(reasoningEffort));
-    parts.push(...claudeSessionSettingsFlags(fastMode, reasoningEffort, permissionMode));
+    parts.push(...claudeSessionSettingsFlags(fastMode, reasoningEffort, permissionMode, overrides.userMcp?.claudeDeniedMcpServers));
     parts.push(...trackedCliUserMcpFlags("claude", overrides.userMcp));
     if (overrides.freshSession && targetId) parts.push("--session-id", targetId);
     else {
@@ -3397,7 +3433,7 @@ function buildProviderResumeLaunchCommand(
         configSource: codexConfigSource,
       }),
     ];
-    parts.push("resume");
+    parts.push(options.fork ? "fork" : "resume");
     if (targetId) parts.push(targetId);
     if (prompt) parts.push(prompt);
     return {
@@ -3546,9 +3582,8 @@ function buildProviderResumeLaunchCommand(
       ...permissionModeToQwenFlags(permissionMode),
       ...trackedCliUserMcpFlags("qwen", overrides.userMcp),
     ];
-    // `--session-id` is never emitted here: it starts a new conversation and is
-    // mutually exclusive with the resume selector, exactly as with Claude.
-    if (targetId) parts.push("--resume", targetId);
+    if (overrides.freshSession && targetId) parts.push(...preassignedSessionIdArgs("qwen", targetId));
+    else if (targetId) parts.push("--resume", targetId);
     else parts.push("--continue");
     const promptRidesInArgv = Boolean(prompt) && (options.platform ?? process.platform) !== "win32";
     if (prompt && promptRidesInArgv) parts.push("-i", prompt);

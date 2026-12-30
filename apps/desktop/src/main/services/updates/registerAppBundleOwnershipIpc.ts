@@ -1,3 +1,4 @@
+import { reportDesktopFailure } from "../../../shared/desktopOperationFailure";
 import { app, ipcMain } from "electron";
 import { IPC } from "../../../shared/ipc";
 import type { AppBundleOwnershipStatus } from "../../../shared/types/appBundleOwnership";
@@ -73,6 +74,11 @@ export function registerAppBundleOwnershipIpc(
     };
     if (result.outcome === "failed") logger.warn("app_bundle_ownership.fix", meta);
     else args.logger?.info("app_bundle_ownership.fix", meta);
+    // An unsuccessful administrator prompt can be a refusal. Only report an
+    // internal preflight failure or a command that ran without fixing the bundle.
+    if (result.outcome === "still_root_owned" || (result.outcome === "failed" && !("detail" in result))) {
+      reportDesktopFailure(["ownership", "fix_failed"]);
+    }
     if (result.outcome !== "not_applicable") {
       const outcome = FIX_ANALYTICS_OUTCOME[result.outcome];
       // One press of a rare button; the dedupe holds a retry loop to one an hour per outcome.

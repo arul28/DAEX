@@ -344,7 +344,7 @@ export function buildSnapshotScrubScript(options: ScrubCommandOptions = {}): str
     'left=$(ls -A "$A" 2>/dev/null | tr \'\\n\' \' \' | sed \'s/ *$//\' || true)',
     ...(skipSystem ? ['procs=""'] : ['procs=$(pgrep -fa -- \'[-]-role cto serve\' 2>/dev/null | tr \'\\n\' \' \' | sed \'s/ *$//\' || true)']),
     "leak=''",
-    'for f in .gitconfig .git-credentials .npmrc .ssh .config .claude .codex .opencode .aws .netrc .env; do',
+    'for f in .gitconfig .git-credentials .npmrc .ssh .config .claude .codex .gemini .opencode .aws .netrc .env; do',
     '  [ -e "$H/$f" ] && leak="${leak}home/$f "',
     "done",
     ...(skipSystem

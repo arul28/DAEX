@@ -161,6 +161,8 @@ struct LaneDeleteSelection: Equatable {
 
 enum ManageLaneTab: String, CaseIterable, Identifiable {
   case delete
+  /// Only for a lane on DAEX Cloud.
+  case computer
   case appearance
   case archive
 
@@ -169,6 +171,7 @@ enum ManageLaneTab: String, CaseIterable, Identifiable {
   var title: String {
     switch self {
     case .delete: return "Delete"
+    case .computer: return "\(Brand.cloudName) computer"
     case .appearance: return "Appearance"
     case .archive: return "Archive"
     }
@@ -177,6 +180,7 @@ enum ManageLaneTab: String, CaseIterable, Identifiable {
   var symbol: String {
     switch self {
     case .delete: return "trash"
+    case .computer: return ADECloudMachine.symbol
     case .appearance: return "paintbrush"
     case .archive: return "archivebox"
     }
@@ -216,12 +220,6 @@ enum LaneDeleteMode: String, CaseIterable, Identifiable {
 }
 
 // MARK: - Model structs
-
-struct LaneDetailSheetTarget: Identifiable {
-  var id: String { laneId }
-  let laneId: String
-  let snapshot: LaneListSnapshot
-}
 
 struct LaneDiffRequest: Identifiable, Hashable, Codable {
   var id: String { "\(laneId):\(mode):\(path ?? "none"):\(compareRef ?? "none"):\(compareTo ?? "none")" }

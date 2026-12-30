@@ -8,6 +8,7 @@ import {
   UNKNOWN_SYSTEM_ERRNO_PATTERN,
 } from "../../desktop/src/shared/codedError";
 import { carryExpected, expectedErrorKind, type ExpectedErrorKind } from "../../desktop/src/shared/expectedError";
+import { markReportedToSentry, wasReportedToSentry } from "../../desktop/src/shared/sentry/capture";
 import { brainStackFrames } from "../../desktop/src/shared/runtimeActionReplyError";
 import {
   readRequestStatusIds,
@@ -255,6 +256,7 @@ function annotateFailingPath(error: unknown): { error: unknown; path?: string } 
   if (typeof failingPath !== "string" || !failingPath.trim()) return { error };
   const annotated = new Error(`${error.message} (path ${failingPath})`);
   annotated.name = error.name;
+  if (wasReportedToSentry(error)) markReportedToSentry(annotated);
   const frames = (error.stack ?? "").split("\n").filter((line) => /^\s+at\s/.test(line));
   annotated.stack = [`${annotated.name}: ${annotated.message}`, ...frames].join("\n");
   const source = error as Error & { code?: unknown; errno?: unknown; syscall?: unknown };
@@ -839,7 +841,7 @@ async function dispatchPayload(args: {
   });
 }
 
-const MAX_BUFFER_BYTES = 64 * 1024 * 1024; // 64 MB
+export const MAX_BUFFER_BYTES = 64 * 1024 * 1024; // 64 MB
 const MAX_BATCH_SIZE = 100;
 
 export type JsonRpcServerHandle = (() => void) & {

@@ -24,7 +24,7 @@ export type ComposioConnectionsState = {
   disconnect: (connectionId: string) => Promise<boolean>;
 };
 
-export function useComposioConnections(): ComposioConnectionsState {
+export function useComposioConnections(enabled = true): ComposioConnectionsState {
   const api = window.ade?.composioApps;
   const [phase, setPhase] = useState<"loading" | "ready" | "error">("loading");
   const [configured, setConfigured] = useState(true);
@@ -53,6 +53,7 @@ export function useComposioConnections(): ComposioConnectionsState {
   const lastAccountKeyRef = useRef<string | null | undefined>(undefined);
 
   useEffect(() => {
+    if (!enabled) return;
     let active = true;
     const loadSupporting = () => {
       void reload(true);
@@ -89,7 +90,7 @@ export function useComposioConnections(): ComposioConnectionsState {
       active = false;
       unsub();
     };
-  }, [api, reload]);
+  }, [api, enabled, reload]);
 
   const connect = useCallback(async (args: ComposioConnectInput) => {
     if (!api) return null;

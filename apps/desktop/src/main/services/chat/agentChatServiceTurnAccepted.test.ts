@@ -6,9 +6,11 @@ import {
   createAcpSessionPool,
   createMockAcpAgent,
   createService,
+  flushAllQueuedTranscriptWrites,
   installRealTranscriptParser,
   mockState,
   respondWithSession,
+  readPersistedChatState,
   tmpRoot,
 } from "./agentChatService.testHarness";
 import { createStorageSendHold, HELD_SEND_LIMIT_MS } from "./chatStorageWait";
@@ -59,11 +61,40 @@ async function sendWhoseStartNeverAnswers(service: ChatService, sessionId: strin
   });
   await service.sendMessage({ sessionId, text: "Start the work." });
   expect((await service.getSessionSummary(sessionId))?.turnAcceptedAt).toBeTruthy();
+  expect(readPersistedChatState(sessionId).turnState).toBe("running");
+  expect(service.listLiveWorkChatIds()).toContain(sessionId);
   return { release: gate.release, failSetup };
 }
 
 const isSessionMetaUpdated = (envelope: AgentChatEventEnvelope): boolean =>
   envelope.event.type === "session_meta_updated";
+
+it.each(["claude", "codex"] as const)("keeps automation forks, headless turns and steers off %s Scout subscriptions", async provider => {
+  const { service } = createService();
+  const home = fs.mkdtempSync(path.join(tmpRoot, "scout-automation-"));
+  for (const name of ["ADE_HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR"]) vi.stubEnv(name, home);
+  vi.stubEnv("CLAUDE_CODE_OAUTH_TOKEN", "fixture");
+  fs.writeFileSync(path.join(home, "auth.json"), JSON.stringify({ auth_mode: "chatgpt", tokens: { access_token: "fixture" } }));
+  const model = provider === "claude" ? "sonnet" : "gpt-5.5";
+  const args = { laneId: "lane-1", provider, model };
+  try {
+    const source = await service.createSession(args);
+    await expect(service.handoffSession({ sourceSessionId: source.id, mode: "fork", targetModelId: source.modelId!,
+      automationId: "rule", automationRunId: "run",
+    })).rejects.toThrow(/subscription/i);
+    const scout = await service.createSession({ ...args, identityKey: "cto" });
+    const send = { sessionId: scout.id, text: "Review", metadata: { automationRun: { name: "Review", automationId: "rule", runId: "run" } } };
+    const dispatched = vi.fn();
+    await expect(service.runSessionTurn({ ...send, onDispatched: dispatched, timeoutMs: 3000 })).rejects.toThrow(/subscription/i);
+    await expect(service.steer(send)).rejects.toThrow(/subscription/i);
+    await expect(service.messageSession({ ...send, kind: "queue" })).rejects.toThrow(/subscription/i);
+    expect(dispatched).not.toHaveBeenCalled();
+    expect((await service.getSessionSummary(scout.id))?.status).not.toBe("active");
+  } finally {
+    service.forceDisposeAll();
+    vi.unstubAllEnvs();
+  }
+});
 
 describe("a remote terminal watch's wake that may already be in the chat", () => {
   it.each([
@@ -719,6 +750,151 @@ describe("a project drive that does not answer", () => {
       }
     },
   );
+});
+
+describe("Codex receipt recovery for opening and queued messages", () => {
+  // Stop can end a Codex turn before Codex records the message that opened
+  // it. Only an item, output or request of the turn proves it was read;
+  // without one the bubble comes back unprocessed, on the turn's own id.
+  it.each([
+    ...["empty", "history", "late", "restart-empty", "restart-history", "unavailable", "nested"].map((verify) => ({
+      name: `a Stop before the first live item (${verify})`, verify, stop: true, frames: [], end: "interrupted", restored: verify !== "nested",
+    })),
+    { name: "an abort before Codex read the message", stop: true, frames: [], end: "aborted", restored: true },
+    {
+      name: "a Stop after Codex read the message (its item lands after the Stop)",
+      stop: true,
+      frames: [{ method: "item/started", params: { item: { id: "opening-user", type: "userMessage", content: [{ type: "text", text: "Open the turn." }] } } }],
+      end: "interrupted",
+      restored: false,
+    },
+    {
+      name: "a Stop after output",
+      stop: false,
+      frames: [{ method: "item/agentMessage/delta", params: { itemId: "reply-1", delta: "Looking" } }],
+      end: "interrupted",
+      restored: false,
+    },
+    { name: "a completed turn with no items", stop: false, frames: [], end: "completed", restored: false },
+    { name: "a failed turn with no items", stop: false, frames: [], end: "failed", restored: false },
+  ])("gives the opening message back only after $name", async (scenario) => {
+    installRealTranscriptParser();
+    const { stop, frames, end, restored } = scenario;
+    const verify = "verify" in scenario ? scenario.verify : undefined;
+    const item = { id: "opening", type: "userMessage", content: [{ type: "text", text: "Open the turn." }] };
+    const events: AgentChatEventEnvelope[] = [];
+    const onEvent = (event: AgentChatEventEnvelope) => events.push(event);
+    let { service } = createService({ onEvent });
+    const session = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.5" });
+    await service.sendMessage({ sessionId: session.id, text: "Open the turn." }, { awaitDispatch: true });
+    await vi.waitFor(() => {
+      expect(events.some((event) => event.event.type === "status" && event.event.turnId === "turn-1")).toBe(true);
+    });
+
+    expect(readPersistedChatState(session.id).turnState).toBe("running");
+    expect(readPersistedChatState(session.id).openTurn).toBeUndefined();
+    if (stop) await service.interrupt({ sessionId: session.id });
+    for (const frame of frames) {
+      mockState.emitCodexPayload({ method: frame.method, params: { ...frame.params, turnId: "turn-1" } });
+    }
+    mockState.emitCodexPayload(end === "aborted"
+      ? { method: "turn/aborted", params: { turnId: "turn-1" } }
+      : { method: "turn/completed", params: { turn: { id: "turn-1", status: end, items: verify === "nested" ? [item] : [] } } });
+    await vi.waitFor(() => {
+      expect(events.some((event) => event.event.type === "done" && event.event.turnId === "turn-1")).toBe(true);
+    });
+
+    if (!stop && end === "completed") expect(readPersistedChatState(session.id).turnState).toBe("resting");
+    const restoredMessages = events.filter((event) =>
+      event.event.type === "user_message" && event.event.deliveryState === "unprocessed");
+    if (!restored) {
+      expect(restoredMessages).toEqual([]);
+      return;
+    }
+    expect(restoredMessages.map((event) => event.event)).toEqual([expect.objectContaining({
+      type: "user_message",
+      text: "Open the turn.",
+      turnId: "turn-1",
+      steerId: "turn-1",
+      deliveryState: "unprocessed",
+    })]);
+    // It comes back before the turn's end, so it shows with that turn.
+    const restoredIndex = events.indexOf(restoredMessages[0]!);
+    const doneIndex = events.findIndex((event) => event.event.type === "done" && event.event.turnId === "turn-1");
+    expect(restoredIndex).toBeLessThan(doneIndex);
+    if (!verify) return;
+    const args = { sessionId: session.id, steerId: "turn-1", action: "run_next" as const };
+    const items = verify.endsWith("history") ? [item] : [];
+    mockState.codexResponseOverrides.set("thread/turns/list", {
+      data: verify === "unavailable" ? [] : [{ id: "turn-1", status: "interrupted", items }],
+    });
+    if (verify.startsWith("restart")) {
+      service.forceDisposeAll();
+      await flushAllQueuedTranscriptWrites();
+      service = createService({ onEvent }).service;
+      await service.resumeSession({ sessionId: session.id });
+    }
+    if (verify === "late") {
+      mockState.emitCodexPayload({ method: "item/completed", params: { turnId: "turn-1", item } });
+    }
+    if (verify.endsWith("empty")) {
+      await expect(service.resolveUnprocessedMessage(args)).resolves.toMatchObject({ status: "completed" });
+      await expect(service.resolveUnprocessedMessage(args)).resolves.toMatchObject({ status: "already_completed" });
+    } else {
+      await expect(service.resolveUnprocessedMessage(args)).rejects.toThrow(/verify|no longer/);
+      expect(events.filter(({ event }) => event.type === "user_message" && event.steerId === "turn-1").at(-1)?.event)
+        .toMatchObject({ deliveryState: verify === "unavailable" ? "unconfirmed" : "processed" });
+    }
+    expect(mockState.codexRequestPayloads.filter((p) => p.method === "turn/start")).toHaveLength(verify.endsWith("empty") ? 2 : 1);
+  });
+
+  it.each(["listed", "unknown", "restart", "refused"])("protects a queue add with a lost answer (%s)", async (mode) => {
+    installRealTranscriptParser();
+    mockState.codexResponseOverrides.set("initialize", { userAgent: "codex/0.149.1" });
+    const events: AgentChatEventEnvelope[] = [];
+    const { service } = createService({ onEvent: (e: AgentChatEventEnvelope) => events.push(e) });
+    const session = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.5" });
+    await service.sendMessage({ sessionId: session.id, text: "Keep this turn active." }, { awaitDispatch: true });
+    const args = { sessionId: session.id, text: "check in", clientSendId: "one-check-in" };
+    const adds = () => mockState.codexRequestPayloads.filter((p) => p.method === "thread/queue/add");
+    mockState.codexResponseOverrides.set("thread/queue/add", (payload) => {
+      const { clientUserMessageId } = payload.params as { clientUserMessageId: string };
+      mockState.codexResponseOverrides.set("thread/queue/list", {
+        data: mode === "listed" ? [{ id: "found", clientUserMessageId }] : [],
+      });
+      return { error: { code: -32000, message: mode === "refused" ? "Queue refused" : "Codex request 'thread/queue/add' timed out after 5000ms." } };
+    });
+    if (mode === "refused") {
+      await expect(service.steer(args)).rejects.toThrow(/Queue refused/);
+      mockState.codexResponseOverrides.set("thread/queue/add", { queuedSubmission: { id: "retry" } });
+      await expect(service.steer(args)).resolves.toMatchObject({ queued: true });
+      expect(adds()).toHaveLength(2);
+      return;
+    }
+    const { steerId, queued } = await service.steer(args);
+    expect(queued).toBe(mode === "listed");
+    const rows = () => events.flatMap(({ event }) => event.type === "user_message" && event.steerId === steerId ? [event] : []);
+    expect(rows()[0]).toMatchObject({ clientSendId: args.clientSendId, text: args.text });
+    expect(rows().at(-1)?.deliveryState).toBe(queued ? "queued" : "unconfirmed");
+    let retry = service;
+    if (mode === "restart") {
+      service.forceDisposeAll();
+      await flushAllQueuedTranscriptWrites();
+      retry = createService({ onEvent: (e: AgentChatEventEnvelope) => events.push(e) }).service;
+      await retry.resumeSession({ sessionId: session.id });
+    }
+    await retry.steer(args);
+    expect(adds()).toHaveLength(1);
+    expect(mockState.codexRequestPayloads.filter((p) => p.method === "turn/start")).toHaveLength(1);
+    const turnId = mode === "restart" ? "queue-turn-2" : "turn-1";
+    if (mode === "restart") {
+      mockState.emitCodexPayload({ method: "turn/started", params: { turn: { id: turnId, status: "inProgress", items: [] } } });
+    }
+    mockState.emitCodexPayload({ method: "item/started", params: {
+      turnId, item: { id: "queued", type: "userMessage", clientId: steerId },
+    } });
+    await vi.waitFor(() => expect(rows().at(-1)?.deliveryState).toBe("delivered"));
+  });
 });
 
 describe("Codex still starts the first message", () => {

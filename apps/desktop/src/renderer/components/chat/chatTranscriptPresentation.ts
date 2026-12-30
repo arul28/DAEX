@@ -179,18 +179,19 @@ export function deriveTranscriptToolActivity(rows: readonly ChatTranscriptGroupe
 }
 
 /**
- * "Getting Claude Code ready…" while that notice (`AGENT_DOWNLOAD_NOTICE_STATUS`)
+ * "Initializing Claude Code…" while that notice (`AGENT_DOWNLOAD_NOTICE_STATUS`)
  * is the newest thing in the chat: the turn waits for ADE to download the
  * agent on its machine, which the working line says instead of "Thinking".
  * Only the person's messages may come after it; anything else (the agent's
- * first event or notice, the turn's end) means the wait is over.
+ * first event or notice, the turn's end) means the wait is over. A machine on
+ * an older version still writes "Getting Claude Code ready"; it reads the same.
  */
 export function deriveAgentSetupWait(events: readonly AgentChatEventEnvelope[]): string | null {
   for (let i = events.length - 1; i >= 0; i--) {
     const evt = events[i]!.event;
     if (evt.type === "user_message") continue;
     if (evt.type !== "system_notice" || evt.status !== AGENT_DOWNLOAD_NOTICE_STATUS) return null;
-    const message = evt.message.trim();
+    const message = evt.message.trim().replace(/^Getting (.+) ready$/, "Initializing $1");
     return message ? `${message}…` : null;
   }
   return null;

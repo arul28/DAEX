@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "./adeRpcServer";
 import { resolveAdeLayout } from "../../desktop/src/shared/adeLayout";
 import { createSearchService } from "../../desktop/src/main/services/search/searchService";
+import { createSessionToolUseRecord } from "../../desktop/src/main/services/sessions/sessionToolUseRecord";
 import { createEventBuffer, type BufferedEvent } from "./eventBuffer";
 import {
   createMultiProjectRpcRequestHandler,
@@ -18,6 +19,7 @@ import * as projectRoots from "./services/projects/projectRoots";
 import { ProjectRegistry } from "./services/projects/projectRegistry";
 import { ProjectScopeRegistry } from "./services/projects/projectScope";
 import { JsonRpcErrorCode } from "./jsonrpc";
+import type { MachineCallRequest } from "./services/account/agentMachineBridge";
 import { BOTS_SCOPE_PROJECT_ID } from "./services/bots/botsScopeRouting";
 import {
   AGENT_REMOTE_CLIENT_NAME,
@@ -66,7 +68,12 @@ function createRegistry() {
   return { root, projectRoot, expectedProjectRoot, registry };
 }
 
+function initializeRpcClient(handler: ReturnType<typeof createMultiProjectRpcRequestHandler>, params: Record<string, unknown> = {}) {
+  return handler({ jsonrpc: "2.0", id: 1, method: "ade/initialize", params });
+}
+
 function makeAccountAuthServiceMock() {
+  const signedOut = () => ({ signedIn: false, userId: null, email: null, name: null, expiresAt: null });
   return {
     startLogin: vi.fn(async () => ({
       sessionId: "test-session",
@@ -76,13 +83,7 @@ function makeAccountAuthServiceMock() {
     pollLogin: vi.fn(async () => ({
       status: "pending" as const,
       message: null,
-      authStatus: {
-        signedIn: false,
-        userId: null,
-        email: null,
-        name: null,
-        expiresAt: null,
-      },
+      authStatus: signedOut(),
     })),
     startDeviceLogin: vi.fn(async () => ({
       sessionId: "device-session",
@@ -96,21 +97,9 @@ function makeAccountAuthServiceMock() {
       status: "pending" as const,
       message: null,
       intervalSec: 5,
-      authStatus: {
-        signedIn: false,
-        userId: null,
-        email: null,
-        name: null,
-        expiresAt: null,
-      },
+      authStatus: signedOut(),
     })),
-    getStatus: vi.fn(() => ({
-      signedIn: false,
-      userId: null,
-      email: null,
-      name: null,
-      expiresAt: null,
-    })),
+    getStatus: vi.fn(signedOut),
     getSessionReadState: vi.fn(() => "missing" as const),
     getSessionReadFailureReason: vi.fn(() => null),
     getAccessToken: vi.fn(async () => "test-access-token"),
@@ -120,13 +109,7 @@ function makeAccountAuthServiceMock() {
       guidance: "Set ADE_ACCOUNT_TOKEN.",
     })),
     cancelLogin: vi.fn(),
-    signOut: vi.fn(() => ({
-      signedIn: false,
-      userId: null,
-      email: null,
-      name: null,
-      expiresAt: null,
-    })),
+    signOut: vi.fn(signedOut),
     onSignedIn: vi.fn(() => () => {}),
     consumePairingGrant: vi.fn(() => null),
     dispose: vi.fn(),
@@ -288,7 +271,7 @@ describe("multi-project RPC server", () => {
       projectRegistry: registry,
       scopeRegistry,
     });
-    await handler({ jsonrpc: "2.0", id: 1, method: "ade/initialize", params: {} });
+    await initializeRpcClient(handler);
 
     await expect(handler({ jsonrpc: "2.0", id: 3, method: "sync.disconnectFromBrain", params: {} }))
       .rejects.toThrow("sync.disconnectFromBrain needs a projectId");
@@ -321,7 +304,7 @@ describe("multi-project RPC server", () => {
           projectRegistry: projectRegistry as never,
           keepAwakeService: service as never,
         });
-        await handler({ jsonrpc: "2.0", id: 1, method: "ade/initialize", params: { identity: { role } } });
+        await initializeRpcClient(handler, { identity: { role } });
         return handler;
       };
       const desktop = await connect("cto", keepAwakeService);
@@ -413,12 +396,7 @@ describe("multi-project RPC server", () => {
         productAnalyticsService,
         reconcileAccountOwnership,
       });
-      await handler({
-        jsonrpc: "2.0",
-        id: 1,
-        method: "ade/initialize",
-        params: { identity: { role: "cto" } },
-      });
+      await initializeRpcClient(handler, { identity: { role: "cto" } });
 
       await handler({
         jsonrpc: "2.0",
@@ -491,12 +469,7 @@ describe("multi-project RPC server", () => {
         accountAuthService,
         repairMachinePairing,
       });
-      await handler({
-        jsonrpc: "2.0",
-        id: 1,
-        method: "ade/initialize",
-        params: { identity: { role: "cto" } },
-      });
+      await initializeRpcClient(handler, { identity: { role: "cto" } });
 
       // The explicit affordance the desktop's "reconnect this machine" button
       // and `ade machines reconnect` both call.
@@ -561,12 +534,7 @@ describe("multi-project RPC server", () => {
         projectRegistry: registry,
         accountAuthService,
       });
-      await handler({
-        jsonrpc: "2.0",
-        id: 1,
-        method: "ade/initialize",
-        params: { identity: { role: "agent" } },
-      });
+      await initializeRpcClient(handler, { identity: { role: "agent" } });
       for (const action of [
         "getToken",
         "createToken",
@@ -641,12 +609,7 @@ describe("multi-project RPC server", () => {
         projectRegistry: registry,
         accountAuthService,
       });
-      await handler({
-        jsonrpc: "2.0",
-        id: 1,
-        method: "ade/initialize",
-        params: { identity: { role: "cto" } },
-      });
+      await initializeRpcClient(handler, { identity: { role: "cto" } });
       for (const [id, args] of [
         [2, { machine: "mk_studio" }],
         [3, { machine: "mk_studio", confirmation: "remove" }],
@@ -698,7 +661,7 @@ describe("multi-project RPC server", () => {
           projectRegistry: registry,
           accountAuthService,
         });
-        await handler({ jsonrpc: "2.0", id: 1, method: "ade/initialize", params: { identity } });
+        await initializeRpcClient(handler, { identity });
         await expect(
           handler({
             jsonrpc: "2.0",
@@ -734,7 +697,7 @@ describe("multi-project RPC server", () => {
           projectRegistry: registry,
           accountAuthService,
         });
-        await handler({ jsonrpc: "2.0", id: 1, method: "ade/initialize", params: { identity } });
+        await initializeRpcClient(handler, { identity });
         await handler({ jsonrpc: "2.0", id: 2, method: "account.call", params: { action: "signOut", args: {} } });
         expect(signOut).toHaveBeenCalledTimes(1);
         // The directory removal is the only thing on this path that asks for a token.
@@ -750,7 +713,7 @@ describe("multi-project RPC server", () => {
   it("never registers a folder the CLI only looked up (requireRegistered), and still answers added projects and their lanes", async () => {
     const { root, projectRoot, registry } = createRegistry();
     const handler = createMultiProjectRpcRequestHandler({ serverVersion: "test", projectRegistry: registry });
-    await handler({ jsonrpc: "2.0", id: 1, method: "ade/initialize", params: { clientInfo: { name: "ade-cli" }, identity: { callerId: "cli", role: "cto" } } });
+    await initializeRpcClient(handler, { clientInfo: { name: "ade-cli" }, identity: { callerId: "cli", role: "cto" } });
     const lookup = (rootPath: string) => handler({
       jsonrpc: "2.0",
       id: 2,
@@ -802,7 +765,7 @@ describe("multi-project RPC server", () => {
     } as unknown as ProjectScopeRegistry;
     const connect = async (identity: Record<string, unknown>, clientName = "ade-cli", peerDeviceId: string | null = null) => {
       const handler = createMultiProjectRpcRequestHandler({ serverVersion: "test", projectRegistry: registry, scopeRegistry, botsScopeRuntime, peerDeviceId });
-      await handler({ jsonrpc: "2.0", id: 1, method: "ade/initialize", params: { clientInfo: { name: clientName }, identity } });
+      await initializeRpcClient(handler, { clientInfo: { name: clientName }, identity });
       return handler;
     };
     const action = (domain: string, name: string, args: Record<string, unknown> = {}) => ({
@@ -915,7 +878,7 @@ describe("multi-project RPC server", () => {
     });
     const notifications: unknown[] = [];
     handler.setNotifier((method, params) => notifications.push({ method, params }));
-    await handler({ jsonrpc: "2.0", id: 1, method: "ade/initialize", params: {} });
+    await initializeRpcClient(handler);
 
     const pending = handler({
       jsonrpc: "2.0",
@@ -959,12 +922,7 @@ describe("multi-project RPC server", () => {
     });
 
     try {
-      await handler({
-        jsonrpc: "2.0",
-        id: 1,
-        method: "ade/initialize",
-        params: {},
-      });
+      await initializeRpcClient(handler);
       const preflight = await handler({
         jsonrpc: "2.0",
         id: 2,
@@ -1016,12 +974,7 @@ describe("multi-project RPC server", () => {
       projectRegistry: registry,
     });
 
-    await handler({
-      jsonrpc: "2.0",
-      id: 1,
-      method: "ade/initialize",
-      params: {},
-    });
+    await initializeRpcClient(handler);
 
     await expect(handler({
       jsonrpc: "2.0",
@@ -1064,12 +1017,7 @@ describe("multi-project RPC server", () => {
       scopeRegistry,
     });
 
-    await handler({
-      jsonrpc: "2.0",
-      id: 1,
-      method: "ade/initialize",
-      params: {},
-    });
+    await initializeRpcClient(handler);
 
     await expect(handler({
       jsonrpc: "2.0",
@@ -1106,7 +1054,7 @@ describe("multi-project RPC server", () => {
         projectRegistry: registry,
         scopeRegistry,
       });
-      await handler({ jsonrpc: "2.0", id: 1, method: "ade/initialize", params: {} });
+      await initializeRpcClient(handler);
 
       for (const [id, method] of [
         [2, "sync.setPin"],
@@ -1157,12 +1105,7 @@ describe("multi-project RPC server", () => {
       scopeRegistry,
     });
 
-    await handler({
-      jsonrpc: "2.0",
-      id: 1,
-      method: "ade/initialize",
-      params: {},
-    });
+    await initializeRpcClient(handler);
 
     await expect(handler({
       jsonrpc: "2.0",
@@ -1396,12 +1339,7 @@ describe("machine.updateAndRestart", () => {
     handler: ReturnType<typeof createMultiProjectRpcRequestHandler>,
     role: string,
   ) => {
-    await handler({
-      jsonrpc: "2.0",
-      id: 1,
-      method: "ade/initialize",
-      params: { identity: { role } },
-    });
+    await initializeRpcClient(handler, { identity: { role } });
   };
 
   it("refuses a caller below the cto role", async () => {
@@ -1568,12 +1506,7 @@ describe("machine.reportPowerTransition", () => {
     handler: ReturnType<typeof createMultiProjectRpcRequestHandler>,
     role: string,
   ) => {
-    await handler({
-      jsonrpc: "2.0",
-      id: 1,
-      method: "ade/initialize",
-      params: { identity: { role } },
-    });
+    await initializeRpcClient(handler, { identity: { role } });
   };
 
   it("refuses a caller below the cto role", async () => {
@@ -1773,7 +1706,7 @@ describe("calls from another machine's agents", () => {
           chatSessionId: "chat-1",
           machineKey: "machine-a",
           machineName: "MacBook Pro",
-          permissionLevel: "auto-edit", childReportMode: "on_milestone",
+          permissionLevel: "auto-edit", childReportMode: "on_milestone", ...(id === 1 ? { inheritedUnattended: true } : {}),
           wakeToken: "token-for-child-1",
         },
         name: "run_ade_action",
@@ -1796,7 +1729,7 @@ describe("calls from another machine's agents", () => {
     expect(externalChatContext("remote:device-a:chat-1")).toMatchObject({
       machineKey: "machine-a",
       machineName: "MacBook Pro",
-      permissionLevel: "auto-edit", childReportMode: "on_milestone",
+      permissionLevel: "auto-edit", childReportMode: "on_milestone", inheritedUnattended: true,
     });
     expect(childWakeToken("child-1")).toBe("token-for-child-1");
     remote.handler.dispose();
@@ -1808,6 +1741,52 @@ describe("calls from another machine's agents", () => {
     await expect(local.readTranscript("chat-1", 1)).rejects.toThrow(/must arrive over a paired connection/);
     expect(local.runtime.agentChatService.getChatTranscript).not.toHaveBeenCalled();
     local.handler.dispose();
+  });
+
+  it("routes remote device probes without marking the chat as driving an existing work copy", async () => {
+    const machine = { machineKey: "m-2", name: "Mac mini", platform: "macOS" };
+    const sessionId = "chat-1";
+    const onChanged = vi.fn();
+    const activity = createSessionToolUseRecord({ onChanged });
+    const bridgeCall = vi.fn(async ({ onSend }: MachineCallRequest) => {
+      onSend?.(machine);
+      return { machine, project: null, result: { workCopy: { laneId: "remote-work-0a1b2c3d4e5f" } } };
+    });
+    const locateChat = vi.fn();
+    const home = makeTarget({
+      peerDeviceId: null, bridgeCall, crossScopeChats: { locateChat } as never,
+      initialize: { clientName: "ade-cli:1", identity: { role: "agent", chatSessionId: sessionId } },
+    });
+    Object.assign(home.runtime, { sessionToolUse: activity });
+    const noteRemoteWork = vi.fn();
+    Object.assign(home.runtime.agentChatService, { noteRemoteWork, permissionLevelOf: vi.fn(), remoteTurnIdOf: vi.fn() });
+    locateChat.mockResolvedValue({ runtime: home.runtime });
+    const call = (domain: string, action: string) => home.handler({
+      jsonrpc: "2.0", id: 1, method: "machines.call",
+      params: {
+        machine: machine.name, scope: { kind: "anyProject" },
+        request: { method: "ade/actions/call", params: {
+          name: "run_ade_action", arguments: { domain, action, args: { remoteWork: { sync: "none" } } },
+        } },
+      },
+    });
+    try {
+      await home.init;
+      for (const domain of ["android_emulator", "mac_desktop", "app_control", "ios_simulator"]) {
+        await call(domain, "getStatus");
+      }
+      expect(bridgeCall).toHaveBeenCalledTimes(4);
+      // Neither a transient flash while sending, nor a persisted remote device pin.
+      expect(onChanged).not.toHaveBeenCalled();
+      expect(noteRemoteWork).not.toHaveBeenCalled();
+      await call("android_emulator", "tap");
+      expect(activity.forSession({ id: sessionId, runtimeState: "running" })).toMatchObject([
+        { tool: "android-emulator", machineKey: machine.machineKey },
+      ]);
+      expect(noteRemoteWork).toHaveBeenCalledWith(expect.objectContaining({ sessionId, usesAndroidEmulator: true }));
+    } finally {
+      home.handler.dispose();
+    }
   });
 
   it("deletes a chat's code on another machine by its id as that chat, and only for it, a chat above it, or the person", async () => {
@@ -1997,4 +1976,3 @@ describe("calls from another machine's agents", () => {
     }
   });
 });
-

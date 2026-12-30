@@ -1,7 +1,9 @@
+import { withBrainIssueRecorder } from "../../test/brainIssueRecorder";
 import { createRequire } from "node:module";
 import { describe, expect, it, vi } from "vitest";
 import { createLaneShareRightsStore, ensureLaneShareRightsSchema } from "../../../../desktop/src/main/services/lanes/laneShareRightsStore";
 import { laneSharePresetRights, type LaneShareRights } from "../../../../desktop/src/shared/laneShareRights";
+import { chosenDecision, claudeProviderOptions, pickedOptionCandidates } from "../../../../desktop/src/shared/providerOptionChooser";
 import { createLaneShareAgentRate, createLaneShareHostService, type LaneShareAgentRate } from "./laneShareHostService";
 import { createLaneShareMoveService } from "./laneShareMoveService";
 import { filterLaneShareHistory } from "./laneShareGuestScrub";
@@ -515,6 +517,25 @@ describe("lane share move consent", () => {
     moves.dispose();
   });
 
+  it("reports only a local landing defect when a shared move fails after acceptance", async () => {
+    await withBrainIssueRecorder(async (issues) => {
+      const { moves, landed, ended } = makeMoves();
+      try {
+        for (const [n, error] of [["a", new Error("Repository unavailable")], ["b", new TypeError("private branch")]] as const) {
+          landed.mockRejectedValueOnce(error);
+          await offer(moves, n);
+          moves.respond({ moveId: moveId(n), accept: true });
+          await moves.guestCommand(guest(), { op: "begin", moveId: moveId(n), payload: payload(moveId(n)) });
+          await moves.guestCommand(guest(), { op: "finish", moveId: moveId(n) });
+          expect(await ended(moveId(n))).toBe("failed");
+          expect(issues).toEqual(n === "a" ? [] : [["brain", "lane_share_move", "land_defect"]]);
+        }
+      } finally {
+        moves.dispose();
+      }
+    });
+  });
+
   it("never lands a bundle whose checksum does not match", async () => {
     const { moves, landed, ended } = makeMoves();
     const data = Buffer.from("not really a bundle");
@@ -637,6 +658,87 @@ describe("lane share move consent", () => {
     }, cutoff) as { hasOlderHistory: boolean; threadComments: Array<{ id: string }> };
     expect(filtered.threadComments.map((c) => c.id)).toEqual(["after"]);
     expect(filtered.hasOlderHistory).toBe(true);
+  });
+
+  it("refuses the entire guest edit when a model change includes a reconnect", () => {
+    const role: LaneShareGuestRole = {
+      ...guest(), guest: true, clientDeviceId: "device", dpopPublicKey: "key",
+      grants: [{ grantId, laneId, endsAtMs: null, sharedAtMs: 1, receiverName: "Guest" }],
+      historyFallbackMs: 1, sessionLanes: new Map(), rate: { windowStartMs: Date.now(), count: 0 },
+    };
+    const resolveSession = () => ({ laneId, kind: "chat" as const, startedAtMs: Date.now() });
+    const update = { action: "chat.updateSession", role, resolveSession };
+    const args = { sessionId: "s", modelId: "opencode/opencode/model" };
+    expect(evaluateLaneShareGuestCommand({ ...update, args }).ok).toBe(true);
+    expect(evaluateLaneShareGuestCommand({ ...update, args: { ...args, openCodeReconnect: null } }).ok).toBe(false);
+  });
+
+  it("keeps remembered grants owner-only across provider cards without treating questions as approvals", async () => {
+    const rights = collaborate();
+    rights.decide.approvals = true;
+    rights.decide.questions = true;
+    const role: LaneShareGuestRole = {
+      ...guest(rights), guest: true, clientDeviceId: "device", dpopPublicKey: "key",
+      grants: [{ grantId, laneId, endsAtMs: null, sharedAtMs: 1, receiverName: "Guest" }],
+      historyFallbackMs: 1, sessionLanes: new Map(), rate: { windowStartMs: Date.now(), count: 0 },
+    };
+    const options = claudeProviderOptions(["allow", "allow_session", "deny"]);
+    const values = (...ids: string[]) => ids.map((value) => ({ label: value, value }));
+    const nested = (...ids: string[]) => [{ id: "decision", question: "Choose", options: values(...ids) }];
+    const providerMetadata = { optionKinds: [
+      { optionId: "vendor-scope", kind: "allow_always" }, { optionId: "deny", kind: "reject_once" },
+    ] };
+    const cards = [
+      { itemId: "claude", source: "claude", kind: "approval", questions: nested("allow", "allow_session", "deny") },
+      { itemId: "cursor", source: "cursor", kind: "permissions", questions: [], options: values("allow_once", "allow_always") },
+      { itemId: "muse", source: "muse", kind: "permissions", questions: [], options: values("vendor-scope", "deny"), providerMetadata },
+      { itemId: "acp", source: "acp", kind: "approval", questions: nested("vendor-scope", "deny"), providerMetadata },
+      { itemId: "droid", source: "droid", kind: "permissions", questions: [], options: values("proceed_once", "proceed_auto_run") },
+      { itemId: "legacy", source: "copilot", kind: "approval", questions: nested("yes_always") },
+      { itemId: "opencode", source: "opencode", kind: "approval", questions: [], providerMetadata: { persistenceSupported: true } },
+      { itemId: "pi", source: "pi", kind: "approval", questions: [{ id: "answer", question: "Allow?" }] },
+      { itemId: "opencode-question", source: "opencode", kind: "question", questions: [{ id: "answer", question: "When?" }] },
+      { itemId: "pi-question", source: "pi", kind: "question", questions: [{ id: "answer", question: "When?" }] },
+      { itemId: "question", source: "acp", kind: "question", questions: nested("vendor-scope"), providerMetadata },
+    ];
+    const resolveSession = () => ({ laneId, kind: "chat" as const, startedAtMs: Date.now() });
+    const { prepareLaneShareGuestCommand } = createLaneShareGuestCommandPrep({
+      chat: () => ({ listPendingInputs: () => ({ requests: cards }) }) as never,
+      cliTyping: { available: true, reason: null }, laneShareRights: null, logger: { warn: vi.fn() },
+      runningTurns: new Map(), turnOwners: new Map(), resolveSession, laneState: () => "active",
+      projectRoot: () => null, laneWorktreePath: () => null, historyCutoff: () => null,
+    });
+    const answer = async (itemId: string, reply: Record<string, unknown>) => {
+      const action = "chat.respondToInput";
+      const gate = evaluateLaneShareGuestCommand({ action, args: { sessionId: "s", itemId, decision: "accept", ...reply }, role, resolveSession });
+      if (!gate.ok) throw new Error(gate.refusal.message);
+      return prepareLaneShareGuestCommand(action, gate.args, role, {}, vi.fn());
+    };
+    const ownerOnly = { ok: false, refusal: { code: "lane_share_owner_only" } };
+    await expect(answer("claude", { decision: "accept_for_session" })).resolves.toMatchObject(ownerOnly);
+    for (const [itemId, value] of [
+      ["claude", "allow_session"], ["cursor", "allow_always"], ["muse", "vendor-scope"],
+      ["acp", "vendor-scope"], ["droid", "proceed_auto_run"], ["legacy", "yes_always"],
+    ] as const) {
+      await expect(answer(itemId, { answers: { decision: [value] } })).resolves.toMatchObject(ownerOnly);
+    }
+    for (const [itemId, key, once, saved] of [
+      ["opencode", "decision", "once", "always"], ["pi", "answer", "allow", "allow_session"],
+    ] as const) {
+      await expect(answer(itemId, { answers: { [key]: saved } })).resolves.toMatchObject(ownerOnly);
+      await expect(answer(itemId, { answers: { [key]: once } })).resolves.toMatchObject({ ok: true });
+      await expect(answer(itemId, { decision: "decline" })).resolves.toMatchObject({ ok: true });
+      await expect(answer(`${itemId}-question`, { answers: { answer: saved } })).resolves.toMatchObject({ ok: true });
+    }
+    await expect(answer("muse", {})).resolves.toMatchObject(ownerOnly);
+    await expect(answer("acp", { responseText: "deny" })).resolves.toMatchObject({ ok: true });
+    await expect(answer("cursor", { answers: { decision: "allow_once" } })).resolves.toMatchObject({ ok: true });
+    await expect(answer("question", { answers: { decision: "vendor-scope" } })).resolves.toMatchObject({ ok: true });
+    const once = await answer("claude", { responseText: "allow_session" });
+    if (!once.ok) throw new Error(once.refusal.message);
+    const { decision, responseText } = once.args;
+    if (decision !== "accept" || responseText !== "allow_session") throw new Error("The guest's answer changed in transit");
+    expect(chosenDecision(options, decision, pickedOptionCandidates({ responseText }, options))).toBe("accept");
   });
 
   it("preserves guest clientId on chat.createThreadComment and allows idempotent retries at the comment cap", async () => {

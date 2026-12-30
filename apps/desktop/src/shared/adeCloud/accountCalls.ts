@@ -58,7 +58,11 @@ import { parseCloudAlwaysAllowRulesStrict } from "../adeCloud";
 import { BRAND } from "../brand";
 import { isBotId } from "../types/bots";
 
+import { apiDefaultMissingRevision, type ApiConnectionOperation, type ApiConnectionResult } from "../apiConnections";
+import { parseConnectionChange } from "../connectionPreferences";
+
 export type AdeCloudAccountCall =
+  | { call: "apiConnections"; operation: ApiConnectionOperation; expectedUserId?: string }
   | { call: "account" }
   | { call: "signIns" }
   | { call: "automations"; origin?: string | null }
@@ -119,6 +123,7 @@ export type AdeCloudAccountCall =
 /** What each call answers. Null: an older server without the route (keep today's behavior). */
 export type AdeCloudAccountResults = {
   account: CloudAccountState;
+  apiConnections: ApiConnectionResult;
   signIns: CloudAccountSignInsWithCarried;
   automations: CloudAutomationSummary[];
   automationRuns: CloudAutomationRun[];
@@ -285,6 +290,18 @@ async function dispatch(api: CloudApiClient, call: Record<string, unknown>): Pro
       return await api.upstreamGithubDisconnect();
     case "upstreamStart":
       return await api.upstreamStart({ ...upstreamIssueOf(call), launchId: id(call.launchId, "launch") });
+    case "apiConnections": {
+      const operation = record(call.operation);
+      const owner = call.expectedUserId === undefined ? undefined : required(call.expectedUserId, 256, "account");
+      if (operation.action === "preferences") return await api.apiConnections({ action: "preferences" }, owner);
+      if (operation.action === "changePreference") {
+        if (apiDefaultMissingRevision(operation.change)) throw new CloudApiError("Refresh the saved API key before choosing it.", "stale", 409);
+        const change = parseConnectionChange(operation.change);
+        if (!change) throw new InvalidCall("Check the connection and computer selection.");
+        return await api.apiConnections({ action: "changePreference", change, revision: required(operation.revision, 40, "revision") }, owner);
+      }
+      return await api.apiConnections(operation as ApiConnectionOperation, owner);
+    }
     case "signIns":
       return await api.accountSignIns();
     case "automations":

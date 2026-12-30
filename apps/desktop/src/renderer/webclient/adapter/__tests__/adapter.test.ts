@@ -60,6 +60,20 @@ function transcriptChatEvent(sessionId: string, sequence: number, marker: string
   };
 }
 
+function signedInSnapshot(userId = "account-a"): BrowserAccountSnapshot {
+  return {
+    state: "signed_in",
+    userId,
+    email: "owner@example.test",
+    name: "Owner",
+    imageUrl: null,
+    expiresAt: "2026-07-30T00:00:00.000Z",
+    machines: [],
+    relayBaseUrls: ["wss://relay.example"],
+    message: null,
+  };
+}
+
 describe("createAdeWebAdapter", () => {
   let fake: FakeAdeSyncClient;
 
@@ -224,17 +238,7 @@ describe("createAdeWebAdapter", () => {
   });
 
   it("reads account Activity directly and refreshes one rejected browser token", async () => {
-    const snapshot: BrowserAccountSnapshot = {
-      state: "signed_in",
-      userId: "account-a",
-      email: "owner@example.test",
-      name: "Owner",
-      imageUrl: null,
-      expiresAt: "2026-07-30T00:00:00.000Z",
-      machines: [],
-      relayBaseUrls: ["wss://relay.example"],
-      message: null,
-    };
+    const snapshot = signedInSnapshot();
     let currentSnapshot: BrowserAccountSnapshot = snapshot;
     const getAccessToken = vi.fn(async (options?: { forceRefresh?: boolean }) =>
       options?.forceRefresh ? "fresh-token" : "cached-token");
@@ -289,17 +293,7 @@ describe("createAdeWebAdapter", () => {
     // a large inbox dismissed NOTHING and surfaced a generic invalid-
     // acknowledgment error.
     const itemIds = Array.from({ length: 65 }, (_, index) => `item-${index}`);
-    const snapshot: BrowserAccountSnapshot = {
-      state: "signed_in",
-      userId: "account-a",
-      email: "owner@example.test",
-      name: "Owner",
-      imageUrl: null,
-      expiresAt: "2026-07-30T00:00:00.000Z",
-      machines: [],
-      relayBaseUrls: ["wss://relay.example"],
-      message: null,
-    };
+    const snapshot = signedInSnapshot();
     const accountClient = {
       getSnapshot: () => snapshot,
       captureSessionLease: () => ({ userId: "account-a", generation: 1 }),
@@ -363,17 +357,7 @@ describe("createAdeWebAdapter", () => {
     // A distinct account identity per test: the relay push backoff is module
     // state keyed by `userId:generation`, so a shared key would carry this
     // test's deliberate transport failure into the next one.
-    const snapshot: BrowserAccountSnapshot = {
-      state: "signed_in",
-      userId: "account-chunked",
-      email: "owner@example.test",
-      name: "Owner",
-      imageUrl: null,
-      expiresAt: "2026-07-30T00:00:00.000Z",
-      machines: [],
-      relayBaseUrls: ["wss://relay.example"],
-      message: null,
-    };
+    const snapshot = signedInSnapshot("account-chunked");
     const accountClient = {
       getSnapshot: () => snapshot,
       captureSessionLease: () => ({ userId: "account-chunked", generation: 1 }),
@@ -438,17 +422,7 @@ describe("createAdeWebAdapter", () => {
   });
 
   it("rejects malformed account Activity responses at the relay boundary", async () => {
-    const snapshot: BrowserAccountSnapshot = {
-      state: "signed_in",
-      userId: "account-a",
-      email: "owner@example.test",
-      name: "Owner",
-      imageUrl: null,
-      expiresAt: "2026-07-30T00:00:00.000Z",
-      machines: [],
-      relayBaseUrls: ["wss://relay.example"],
-      message: null,
-    };
+    const snapshot = signedInSnapshot();
     let currentSnapshot: BrowserAccountSnapshot = snapshot;
     const accountClient = {
       getSnapshot: () => currentSnapshot,
@@ -473,17 +447,7 @@ describe("createAdeWebAdapter", () => {
   });
 
   it("validates account Activity preferences before exposing them to the renderer", async () => {
-    const snapshot: BrowserAccountSnapshot = {
-      state: "signed_in",
-      userId: "account-a",
-      email: "owner@example.test",
-      name: "Owner",
-      imageUrl: null,
-      expiresAt: "2026-07-30T00:00:00.000Z",
-      machines: [],
-      relayBaseUrls: ["wss://relay.example"],
-      message: null,
-    };
+    const snapshot = signedInSnapshot();
     let currentSnapshot: BrowserAccountSnapshot = snapshot;
     const accountClient = {
       getSnapshot: () => currentSnapshot,
@@ -530,17 +494,7 @@ describe("createAdeWebAdapter", () => {
   });
 
   it("strips device, machine and project overrides from account preference saves", async () => {
-    const snapshot: BrowserAccountSnapshot = {
-      state: "signed_in",
-      userId: "account-a",
-      email: "owner@example.test",
-      name: "Owner",
-      imageUrl: null,
-      expiresAt: "2026-07-30T00:00:00.000Z",
-      machines: [],
-      relayBaseUrls: ["wss://relay.example"],
-      message: null,
-    };
+    const snapshot = signedInSnapshot();
     const accountClient = {
       getSnapshot: () => snapshot,
       captureSessionLease: () => ({ userId: "account-a", generation: 1 }),
@@ -570,17 +524,7 @@ describe("createAdeWebAdapter", () => {
   });
 
   it("patches one machine's notification mute without rewriting the account document", async () => {
-    const snapshot: BrowserAccountSnapshot = {
-      state: "signed_in",
-      userId: "account-a",
-      email: "owner@example.test",
-      name: "Owner",
-      imageUrl: null,
-      expiresAt: "2026-07-30T00:00:00.000Z",
-      machines: [],
-      relayBaseUrls: ["wss://relay.example"],
-      message: null,
-    };
+    const snapshot = signedInSnapshot();
     const accountClient = {
       getSnapshot: () => snapshot,
       captureSessionLease: () => ({ userId: "account-a", generation: 1 }),
@@ -1530,16 +1474,6 @@ describe("createAdeWebAdapter", () => {
     });
     const adapter = createAdeWebAdapter(fake.asClient());
     adapter.bindProject(project, "project-1");
-    // targetId IS the environment id the client is connected to.
-    const selfPin = {
-      kind: "remote",
-      key: "remote:env-1:project-1",
-      targetId: "env-1",
-      runtimeName: "This machine",
-      projectId: "project-1",
-      rootPath: "/repo",
-      displayName: "Repo",
-    } as const;
 
     await expect(adapter.ade.pty.create({
       laneId: "lane-1",
@@ -1547,7 +1481,7 @@ describe("createAdeWebAdapter", () => {
       title: "Pinned shell",
       cols: 80,
       rows: 24,
-    }, selfPin)).resolves.toMatchObject({ sessionId: "session-1", ptyId: "pty-1" });
+    }, TEST_PIN)).resolves.toMatchObject({ sessionId: "session-1", ptyId: "pty-1" });
     expect(fake.commandCalls).toContainEqual(expect.objectContaining({
       action: "work.startCliSession",
       opts: { projectId: "project-1" },
@@ -1556,11 +1490,24 @@ describe("createAdeWebAdapter", () => {
     adapter.dispose();
   });
 
-  /**
-   * The account id travels; the config path never does. The host that owns the
-   * lane resolves the id against its own machine registry, so a web client's
-   * filesystem cannot name a provider config home on someone else's machine.
-   */
+  it("keeps the paid CLI plan and key revision together across the web transport", async () => {
+    fake.descriptors = descriptors(["work.startCliSession"]);
+    fake.commandResults.set("work.startCliSession", { sessionId: "cli", ptyId: "pty" });
+    const adapter = createAdeWebAdapter(fake.asClient());
+    adapter.bindProject(project, "project-1");
+    const openCodeSelection = {
+      source: "opencode-go", id: "api:11111111-1111-4111-8111-111111111111", keyVersion: "v1",
+    } as const;
+    const launch = (connectionKeyVersion: string) => adapter.ade.pty.create({
+      laneId: "lane-1", title: "Go", toolType: "opencode", cols: 80, rows: 24,
+      runtimeCliLaunch: { provider: "opencode", permissionMode: "edit", model: "opencode/opencode-go/glm-5", openCodeSelection, connectionKeyVersion },
+    }, TEST_PIN);
+    await expect(launch("v2")).rejects.toThrow();
+    await launch("v1");
+    expect(fake.commandCalls).toHaveLength(1);
+    expect(fake.commandCalls[0].args).toMatchObject({ openCodeSelection, connectionKeyVersion: "v1", model: "opencode/opencode-go/glm-5" });
+    adapter.dispose();
+  });
 
   it("runs a chat code block through work.runShellBlock with its argv intact, and refuses on a host without it", async () => {
     const script = "cat <<'EOF'\nkeep $HOME\nEOF";
@@ -1643,6 +1590,57 @@ describe("createAdeWebAdapter", () => {
       rows: 24,
     }, otherProjectPin)).rejects.toThrow(/to another machine.s connection; it was not run/);
     expect(fake.commandCalls).toHaveLength(0);
+
+    adapter.dispose();
+  });
+
+  it("rebuilds the session list from signed, unchanged and delta answers, and never answers a deleted row while offline", async () => {
+    fake.descriptors = descriptors(["work.listSessions", "chat.delete"]);
+    const adapter = createAdeWebAdapter(fake.asClient());
+    adapter.bindProject(project, "project-1");
+    const row = (id: string, title = id) => ({ id, ptyId: null, title });
+    const list = async () => (await adapter.ade.sessions.list({ limit: 200 }, TEST_PIN)).map((entry) => `${entry.id}:${entry.title}`);
+    const asked = () => {
+      const { ifNoneMatch, acceptDelta } = fake.commandCalls.at(-1)!.args;
+      return { ifNoneMatch, acceptDelta };
+    };
+
+    fake.commandResults.set("work.listSessions", { sessions: [row("a"), row("b"), row("c")], signature: "s1", notModified: false });
+    await expect(list()).resolves.toEqual(["a:a", "b:b", "c:c"]);
+    expect(asked()).toEqual({ ifNoneMatch: undefined, acceptDelta: undefined });
+
+    fake.commandResults.set("work.listSessions", { signature: "s1", notModified: true });
+    await expect(list()).resolves.toEqual(["a:a", "b:b", "c:c"]);
+    expect(asked()).toEqual({ ifNoneMatch: "s1", acceptDelta: true });
+
+    fake.commandResults.set("work.listSessions", {
+      signature: "s2",
+      notModified: false,
+      delta: { baseSignature: "s1", upserted: [row("c", "renamed"), row("d")], removedIds: ["a"], order: ["d", "b", "c"] },
+    });
+    await expect(list()).resolves.toEqual(["d:d", "b:b", "c:renamed"]);
+
+    // A delta on a list this client does not hold: it asks once more for the full one.
+    const callsBefore = fake.commandCalls.length;
+    vi.spyOn(fake, "sendCommand").mockImplementationOnce(async () => ({
+      signature: "s4",
+      notModified: false,
+      delta: { baseSignature: "s3", upserted: [], removedIds: [] },
+    }));
+    fake.commandResults.set("work.listSessions", { sessions: [row("b"), row("d")], signature: "s4", notModified: false });
+    await expect(list()).resolves.toEqual(["b:b", "d:d"]);
+    expect(fake.commandCalls).toHaveLength(callsBefore + 1);
+    expect(asked()).toEqual({ ifNoneMatch: undefined, acceptDelta: undefined });
+
+    // The link drops: the last list stands in, until a delete made it wrong.
+    const offline = Object.assign(new Error("Connection lost."), { code: "disconnected" });
+    fake.commandErrors.set("work.listSessions", offline);
+    await expect(list()).resolves.toEqual(["b:b", "d:d"]);
+    fake.commandResults.set("chat.delete", { recoverable: true });
+    await adapter.ade.agentChat.delete({ sessionId: "b" }, TEST_PIN);
+    await expect(list()).rejects.toThrow("Connection lost.");
+    fake.commandErrors.set("work.listSessions", Object.assign(new Error("Not open."), { code: "project_not_open" }));
+    await expect(list()).rejects.toThrow("could not list");
 
     adapter.dispose();
   });
@@ -1736,14 +1734,14 @@ class FakeAdeSyncClient {
   descriptors: SyncRemoteCommandDescriptor[] = [];
   commandResults = new Map<string, unknown>();
   commandErrors = new Map<string, Error>();
-  // The real sync client resolves requestFile() with the host's structured
-  // `result` — a SyncFileBlob only for readFile/readArtifact, but an array/object
-  // for listWorkspaces/listTree/etc. Model that faithfully (unknown), not "always
-  // a blob", so adapter mis-parsing is caught.
+  // The real requestFile() resolves the host's structured `result`: a SyncFileBlob
+  // only for readFile/readArtifact, an array/object for listWorkspaces/listTree/etc.
+  // Kept unknown, not "always a blob", so adapter mis-parsing is caught.
   fileResults = new Map<string, unknown>();
   fileErrors = new Map<string, Error>();
   commandCalls: CommandCall[] = [];
   disconnectCalls = 0;
+  getLinkEpoch = () => this.disconnectCalls;
   accountPairCalls: Array<Record<string, unknown>> = [];
   hostDeviceId = "host-1";
   fileCalls: Array<{ action: string; args: Record<string, unknown>; opts: { projectId?: string | null; timeoutMs?: number } }> = [];

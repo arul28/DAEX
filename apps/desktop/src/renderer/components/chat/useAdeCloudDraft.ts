@@ -265,7 +265,6 @@ export function useAdeCloudDraft({
   enabled,
   originUrl,
   savedOs = true,
-  fullPrice = false,
 }: {
   /** The draft's launch controls show. */
   enabled: boolean;
@@ -277,11 +276,6 @@ export function useAdeCloudDraft({
    * person picks a Mac there.
    */
   savedOs?: boolean;
-  /**
-   * The start pays the full price whatever the ads (a CLI session): the Run on
-   * line counts time at it. A chat's start gets the price with ads while ads are on.
-   */
-  fullPrice?: boolean;
 }) {
   const cloudEnabled = useAdeCloudEnabled();
   const access = useAdeCloudAccess();
@@ -350,7 +344,7 @@ export function useAdeCloudDraft({
   // Pricing v3: the size menu shows each size's two prices (the account's ads decide which leads).
   const priced = useMemo(() => (cloudPricingOf(account) ? { view: cloudAdsViewOf(account) } : null), [account]);
   // The ads that price this start: none for a start that pays the full price.
-  const startView = fullPrice ? null : priced?.view ?? null;
+  const startView = priced?.view ?? null;
   const runOnLine = useMemo(() => {
     if (os === "mac" && macOffer && account) {
       if (cloudOutOfHours(account) && hoursLeftMilli === 0) return `Mac · no ${words.noun} left`;
@@ -440,100 +434,108 @@ export type AdeCloudSend = {
 };
 
 /**
- * The composer's ADE Cloud pick, derived each render from the draft's Run on
- * state: the lane list, the picked lane, the label above the box (why Send
- * can't go), what Send needs (`sendRef`), and where the label's actions open.
+ * DAEX Web reads the account's sign-ins once per fresh draft to choose
+ * its free default. Codex also checks for a saved key when the person
+ * returns from Settings. Discard answers from an earlier draft or account.
  */
-/**
- * Antigravity on ADE Cloud uses the Google sign-in ADE carries from a
- * person's own computer. Without it a computer would wait for a browser
- * sign-in it can't do.
- */
-export const ANTIGRAVITY_NOT_CARRIED_SENTENCE =
-  `Sign in to Antigravity in ${BRAND.NAME} on your computer once (Allow the Keychain or Credential Manager if asked). ${BRAND.CLOUD_NAME} then uses that sign-in.`;
-
-/**
- * Whether the account carries an Antigravity sign-in to ADE Cloud: true,
- * false, or null while unknown (no answer yet, or a server that doesn't say).
- * Read once when Antigravity is picked with ADE Cloud, and again on window
- * focus (a sign-in on the computer, then back here). No timer. Account level,
- * so no pin.
- *
- * On ADE Web the same read (`GET /cloud/sign-ins`) also answers whether the
- * account has nothing to run a chat with on DAEX Cloud
- * (`cloudNothingSignedIn`), for a fresh draft's free default: one read per
- * fresh draft (`freeDefaultDraftKey`), not again on a model change. The
- * answer belongs to the account and to that draft: the read is keyed on both,
- * a read that started under another account is not kept, and the answer is
- * dropped when the draft stops being fresh, so the next fresh draft reads
- * again. Never stored; a failed read is "not known" (null), which keeps
- * today's default.
- */
-function useAntigravityCarried(wanted: boolean, freeDefaultDraftKey: string | null): {
-  carried: boolean | null;
-  /** The first read hasn't answered or failed yet. */
-  checking: boolean;
+function useCloudDraftSignIns(
+  freeDefaultDraftKey: string | null,
+  codexKeyWanted: boolean,
+  visible: boolean,
+): {
   nothingSignedIn: boolean | null;
+  codexSavedKeyStatus: "loading" | "saved" | "absent" | "unknown";
 } {
-  const [answer, setAnswer] = useState<{ key: string; carried: boolean | null; nothingSignedIn: boolean | null } | null>(null);
+  const [answer, setAnswer] = useState<{
+    key: string;
+    nothingSignedIn: boolean | null;
+    codexSavedKey: boolean | null;
+  } | null>(null);
   const scope = useAccountScope();
-  // A fresh web draft keys the read on the draft, so Antigravity coming and
-  // going reads nothing more. Both keys name the account: another account reads again.
-  const base = freeDefaultDraftKey != null ? `draft:${freeDefaultDraftKey}` : wanted ? "antigravity" : null;
-  const readKey = base && scope !== undefined ? `${base}@${scope ?? "signed-out"}` : null;
-  const read = useCallback((key: string, isCancelled: () => boolean) => {
+  const readSeqRef = useRef(0);
+  const base = freeDefaultDraftKey != null ? `draft:${freeDefaultDraftKey}` : codexKeyWanted ? "codex-key" : null;
+  const readKey = isWebClientMode() && base && scope !== undefined ? `${base}@${scope ?? "signed-out"}` : null;
+  const read = useCallback((key: string) => {
+    const seq = ++readSeqRef.current;
     const stamp = accountReadStamp();
-    // ADE Web reads the account's sign-ins (`GET /cloud/sign-ins`), whose
-    // `carried` answers Antigravity and whose facts answer the free default.
-    // Its `cloud.carriedSignIns` reads the same route for `carried` alone, so
-    // web takes this one. The desktop has no `cloudLaunches`: it asks main.
-    const webRead = isWebClientMode() ? window.ade?.cloudLaunches?.signIns : undefined;
-    const desktopRead = window.ade?.cloud?.carriedSignIns;
-    const reply: Promise<{ carried: boolean | null; nothingSignedIn: boolean | null }> = webRead
+    const webRead = window.ade?.cloudLaunches?.signIns;
+    const reply: Promise<{ nothingSignedIn: boolean | null; codexSavedKey: boolean | null }> = webRead
       // With no account client the web's read throws at once: a failed read like any other, never a throw here.
       ? Promise.resolve().then(webRead).then((signIns) => ({
-        carried: typeof signIns.carried?.antigravity === "boolean" ? signIns.carried.antigravity : null,
         nothingSignedIn: cloudNothingSignedIn(cloudSignInFactsOfSignIns(signIns)),
+        codexSavedKey: signIns.unknown
+          ? null
+          : signIns.signIns?.some((entry) => entry.id === "codex" && entry.saved) === true,
       }))
-      : desktopRead
-        ? desktopRead().then((value) => ({ carried: typeof value?.antigravity === "boolean" ? value.antigravity : null, nothingSignedIn: null }))
-        : Promise.resolve({ carried: null, nothingSignedIn: null });
+      : Promise.resolve({ nothingSignedIn: null, codexSavedKey: null });
     void reply.then(
       (value) => {
-        if (!isCancelled() && isAccountReadCurrent(stamp)) setAnswer({ key, ...value });
+        if (seq === readSeqRef.current && isAccountReadCurrent(stamp)) {
+          setAnswer((last) => ({
+            key,
+            ...value,
+            // Preserve the last confirmed Codex key status for this key when a refresh comes back unknown.
+            codexSavedKey: value.codexSavedKey ?? (last?.key === key ? last.codexSavedKey : null),
+          }));
+        }
       },
-      // Unknown stays unknown; the next focus reads again (Antigravity only).
+      // Unknown stays unknown; the next focus or visibility return reads again.
       (error: unknown) => {
-        if (!isCancelled()) setAnswer((last) => last?.key === key ? last : { key, carried: null, nothingSignedIn: null });
-        captureError(error, { level: "warning", handled: true, fingerprint: ["ade-cloud", "carried-sign-ins-read"] });
+        if (seq === readSeqRef.current) {
+          setAnswer((last) => last?.key === key ? last : { key, nothingSignedIn: null, codexSavedKey: null });
+        }
+        captureError(error, { level: "warning", handled: true, fingerprint: ["ade-cloud", "web-sign-ins-read"] });
       },
     );
   }, []);
   useEffect(() => {
     // The last draft's or account's answer is not this one's (the next fresh draft reads again).
+    readSeqRef.current += 1;
     setAnswer(null);
     if (!readKey) return undefined;
-    let cancelled = false;
-    read(readKey, () => cancelled);
+    read(readKey);
     return () => {
-      cancelled = true;
+      readSeqRef.current += 1;
     };
   }, [read, readKey]);
-  // Only while Antigravity is picked: a sign-in on the computer, then back here.
+  // Refresh the Codex key when the person returns from Settings.
   useEffect(() => {
-    if (!wanted || !readKey) return undefined;
-    let cancelled = false;
-    const onFocus = () => read(readKey, () => cancelled);
+    if (!codexKeyWanted || !readKey) return undefined;
+    const onFocus = () => read(readKey);
     window.addEventListener("focus", onFocus);
     return () => {
-      cancelled = true;
       window.removeEventListener("focus", onFocus);
     };
-  }, [read, readKey, wanted]);
+  }, [codexKeyWanted, read, readKey]);
+  // Back from Settings in the same tab is a route change (no window focus): re-read when the tile returns.
+  const wasVisible = useRef(visible);
+  useEffect(() => {
+    const cameBack = visible && !wasVisible.current;
+    wasVisible.current = visible;
+    if (!cameBack || !codexKeyWanted || !readKey) return;
+    read(readKey);
+  }, [codexKeyWanted, read, readKey, visible]);
   const current = answer && answer.key === readKey ? answer : null;
-  return { carried: wanted ? current?.carried ?? null : null, checking: wanted && !current, nothingSignedIn: freeDefaultDraftKey != null ? current?.nothingSignedIn ?? null : null };
+  const codexSavedKeyStatus: "loading" | "saved" | "absent" | "unknown" = !isWebClientMode() || !codexKeyWanted
+    ? "absent"
+    : !current
+      ? "loading"
+      : current.codexSavedKey === true
+        ? "saved"
+        : current.codexSavedKey === false
+          ? "absent"
+          : "unknown";
+  return {
+    nothingSignedIn: freeDefaultDraftKey != null ? current?.nothingSignedIn ?? null : null,
+    codexSavedKeyStatus,
+  };
 }
 
+/**
+ * The composer's ADE Cloud pick, derived each render from the draft's Run on
+ * state: the lane list, the picked lane, the label above the box (why Send
+ * can't go), what Send needs (`sendRef`), and where the label's actions open.
+ */
 export function useAdeCloudComposer(input: {
   draft: ReturnType<typeof useAdeCloudDraft>;
   mode: boolean;
@@ -659,13 +661,16 @@ export function useAdeCloudComposer(input: {
    * a fact of the account (out of hours, all computers in use, disk full) or
    * a start refusal the composer can already see (a local file, an
    * "uncommitted" start, no GitHub origin, parallel models). A CLI draft
-   * runs there: its lane is set up, then this window starts the CLI session
-   * on the new computer.
+   * starts on the new computer once its setup and provider sign-in finish.
    * The same sentences main would refuse with, so none appears after Send.
    */
-  const { carried: antigravityCarried, checking: antigravityChecking, nothingSignedIn: accountNothingSignedIn } = useAntigravityCarried(
-    Boolean(mode && input.showControls && !input.isCliDraft && input.provider === "antigravity"),
+  const {
+    nothingSignedIn: accountNothingSignedIn,
+    codexSavedKeyStatus,
+  } = useCloudDraftSignIns(
     mode && input.showControls && !input.isCliDraft ? input.freeDefaultDraftKey ?? null : null,
+    Boolean(isWebClientMode() && mode && input.showControls && input.provider === "codex"),
+    visible,
   );
   const notice = useMemo<AdeCloudTrayNotice | null>(() => {
     if (!mode || !input.showControls) return null;
@@ -685,41 +690,16 @@ export function useAdeCloudComposer(input: {
       return { tone: "blocked", message: draft.doBlock, short: `${BRAND.CLOUD_NAME} can't start work now.`, actions: [] };
     }
     // A new lane's size decides whether hours matter (Small never uses them).
-    // A chat draft's send is the person's first message (Pricing v3: Free's Small starts free with ads); a CLI's is not.
     const mac = newLane && draft.os === "mac";
-    const accountBlock = adeCloudAccountBlock(draft.account, { newLane, sizeId: newLane ? draft.tierId : null, personMessage: !input.isCliDraft, os: mac ? "mac" : null });
+    const accountBlock = adeCloudAccountBlock(draft.account, { newLane, sizeId: newLane ? draft.tierId : null, personMessage: true, os: mac ? "mac" : null });
     if (accountBlock) return accountBlock;
     // A provider the server says can't run on a Mac, before the person starts.
     const macRefusal = mac ? cloudMacProviderRefusal(draft.macOffer, input.provider, input.isCliDraft ? "cli" : "chat", input.providerLabel) : null;
     if (macRefusal) return { tone: "notice", message: macRefusal, short: "This one can't run on a Mac.", actions: [] };
-    // Antigravity runs on the sign-in the account carries from a computer of
-    // the person's own. Known not carried, say how; on the web, also while
-    // unknown (it can't carry one itself).
-    if (!input.isCliDraft && input.provider === "antigravity" && (antigravityCarried === false || (antigravityCarried == null && isWebClientMode()))) {
-      return {
-        tone: "notice",
-        message: ANTIGRAVITY_NOT_CARRIED_SENTENCE,
-        short: "Sign in to Antigravity on your computer first.",
-        actions: [],
-        checking: antigravityChecking,
-      };
-    }
+    // Existing lanes check the sign-in on their own computer.
     if (!newLane) return null;
-    // ADE Web starts a new lane through the account server, which takes a
-    // chat, its message, and its uploaded files. A CLI session needs a terminal
-    // on the new computer.
-    if (isWebClientMode() && input.isCliDraft) {
-      return {
-        tone: "notice",
-        message: `A CLI session on ${BRAND.CLOUD_NAME} starts from the ${BRAND.NAME} desktop app. Send a chat here, or pick one of your computers.`,
-        short: `CLI on ${BRAND.CLOUD_NAME}: desktop app only.`,
-        actions: [],
-      };
-    }
-    // The account server can't finish a sign-in that runs only on the desktop:
-    // the computer would wait on it until it gives up. Antigravity has its own
-    // rule above (the carried sign-in).
-    const remoteSignIn = isWebClientMode() && !input.isCliDraft && input.provider !== "antigravity" ? cloudRemoteSignInOf(input.provider) : null;
+    // The account server can't finish a desktop-only sign-in on a fresh computer.
+    const remoteSignIn = isWebClientMode() && !input.isCliDraft ? cloudRemoteSignInOf(input.provider) : null;
     if (remoteSignIn?.remoteSignIn === "desktop") {
       return {
         tone: "notice",
@@ -758,8 +738,6 @@ export function useAdeCloudComposer(input: {
     if (!isDaexOrigin && githubAccessBlock) return cloudGithubAccessNotice(githubAccessBlock);
     return null;
   }, [
-    antigravityCarried,
-    antigravityChecking,
     draft.account,
     draft.doBlock,
     gitRefusal,
@@ -800,5 +778,5 @@ export function useAdeCloudComposer(input: {
     if (refusedNow) recheckGitPreflight();
   }, [recheckGitPreflight, refusedNow]);
 
-  return { shelfLanes, selectedLane, newLane, notice, openSettings, recheckSendBlock, accountNothingSignedIn };
+  return { shelfLanes, selectedLane, newLane, notice, openSettings, recheckSendBlock, accountNothingSignedIn, codexSavedKeyStatus };
 }

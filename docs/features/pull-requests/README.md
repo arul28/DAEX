@@ -136,7 +136,7 @@ A lane's PR row lives in the `.ade` database of the lane's machine, so a PR
 read names a machine.
 
 - Every `pr` read in preload takes an optional trailing `OpenProjectBinding` pin and routes through `callPinnedOrBoundRuntimeActionOr`. `prs.onEvent(cb, pin)` subscribes to that machine's events.
-- Lane mutations go to the lane's owner. Creating a lane from a PR asks for a machine when several qualify. Merge is unavailable while the owner is offline. The GitHub inventory is repository-wide.
+- Lane mutations go to the lane's owner. Creating a lane from a PR asks for a machine when several qualify. Merging and other GitHub PR mutations run through the online repository reader (or directly via GitHub when no machine is online) even while the lane's owner is asleep or offline; that machine reconciles its lane bookkeeping when it wakes. The GitHub inventory is repository-wide.
 - `openLanePr` is shared by every Work surface. A foreign PR opens on GitHub (a PR id resolves only on its machine).
 - Cross-machine rows come through the Work union (`renderer/state/crossMachineLanes.ts`): each machine slice carries `prs`, read with `pr.listAll` in parallel with lanes and sessions. The read is best-effort; a machine that fails it keeps its last rows. `decodeForeignPrs` drops rows missing a badge field.
 - Lane ids are not unique across machines, so `useLanePrs` keys its map three ways: `bound:<laneId>` (`boundMachineLanePrs`), `<machineId>:<laneId>` (`lanePrsForMachine`), `any:<laneId>` (`laneHasAnyPr`, the Has PR filter only).
@@ -150,7 +150,7 @@ read names a machine.
 | Reader | When | Shows |
 |---|---|---|
 | `machine` | An online copy of the repository | The full tab, pinned to that copy. |
-| `direct` | No machine online, a github.com repo, `window.ade.githubDirect` | `DirectPrsList`: open PRs, read-only, via the account's GitHub sign-in. |
+| `direct` | No machine online, a github.com repo, `window.ade.githubDirect` | `DirectPrsList` + `DirectPrDetailPane`: open PRs, inline detail, merge/bypass, update branch, comment, review, close/reopen via the account's GitHub sign-in (with desktop `gh`/PAT fallback). |
 | `none` | Neither | "No computer is online"; no call. |
 
 A DAEX Cloud tab never pins a PR read to DAEX Cloud.
@@ -186,9 +186,12 @@ shows the last answer.
   a minute and only while the header is on screen (`restingPr` puts the answer
   on top).
 - `ChatPrPane` uses its resting view for an asleep computer and for every
-  account-answered pin (a deleted computer too). A PR known by number wins over
-  a branch match, and it asks an online machine for its list only when GitHub
-  gives no answer. Only a lane with no known number lists pull requests by branch
+  account-answered pin (a deleted computer too): in the Work tools PR pane it
+  renders the full PR detail view through an online repository reader (or
+  `DirectPrDetailPane` when no machine is online) without waking the sleeping
+  computer. A PR known by number wins over a branch match, and it asks an
+  online machine for its list only when GitHub gives no answer. Only a lane
+  with no known number lists pull requests by branch
   (`useWindowMachineGithubPrs`): through the `machine` reader, else one direct
   page, without those whose head repository GitHub no longer names, and without
   those this chat unlinked or another chat claimed. "No pull request found"
@@ -603,10 +606,14 @@ deletes only a same-repo head; a 404 counts as success.
 
 ### Admin bypass and auto-merge
 
-When the merge box is `blocked` or `behind` and `canBypass`
-(`viewerPermission === "ADMIN"`), "Merge anyway" becomes "Bypass & merge":
-`bypassRules = true` retries with `gh pr merge --admin` after REST refuses.
-GitHub still decides.
+When the merge box is not clean and `canBypass` (`viewerCanMergeAsAdmin`,
+falling back to `viewerPermission === "ADMIN"`, and tri-state so unknown
+GraphQL responses do not lock out the UI), "Merge anyway" becomes "Bypass &
+merge": `bypassRules = true` retries via direct GitHub GraphQL
+`mergePullRequest` (with `gh pr merge --admin` as a secondary fallback) after
+REST refuses. Repository-allowed merge methods (`squashMergeAllowed`,
+`mergeCommitAllowed`, `rebaseMergeAllowed`) are queried in the same GraphQL
+request and filter the merge dialog options. GitHub still decides.
 
 `setAutoMerge` and `setDraft` use GraphQL mutations. "Enable auto-merge" shows
 only when the repo allows it; a refusal reads through `describeAutoMergeFailure`.
@@ -671,7 +678,7 @@ changes. Sources: `shared/prWatch.ts`, `prChatWatchStore.ts`,
 - **Duplicate updates** spend no wake when a review bot changes only the timestamp on its top-level summary for the same commit. A new body, inline finding or changed commit remains eligible. For a DAEX thread reply, the watcher also ignores the matching empty review wrapper if GitHub supplies its author and submission time.
 - **Ship** holds news until every check on the head is terminal and an agent reviewer has spoken or 12 minutes passed (`PR_SHIP_REVIEW_BOT_GRACE_MS`); a conflict releases at once. Its wake text carries standing orders (fix CI and review in one push, answer threads, merge when green).
 - **Delivery**: the reactor ticks every minute and on poller changes; checks and comments are re-read when the row changed, at least every 3 minutes. The wake is a normal message with `kind: "wake"`, shown as one `pr_watch_wake` divider, never a user bubble.
-- **Work row**: `activePrWatch` on the session summary makes a resting watched chat read as running with liveness `pr_watch` (blue **Shipping**). Needs-you, live turns, failures and limits outrank it. iOS mirrors it in `WorkSessionCanonicalState.swift`.
+- **Work row** — Between turns, a passive PR watch shows **Watching** with an eye. Only explicit Ship orders show **Shipping**, with a rocket on desktop and web or a paper plane on iPhone. A mixed row shows both counts, for example **Ship 1 · Watch 2**. The timer starts with the oldest active watch. Questions, live turns, failures, active background jobs and provider limits take priority. A watch summary without `shipCount` defaults to **Watching**. An older host that reports only a running session on the iPhone roster cannot distinguish a watch from a live turn.
 - **Stops** on merge/close (one last wake), turn-off, archive/delete, or GitHub confirming the PR or access is gone. Transient failures leave it armed.
 - **Machine-local**: both tables are excluded from CRR sync, so only the machine running the watch wakes the chat.
 - **DAEX Cloud sleep/wake**: before a DAEX Cloud computer (Linux or Mac) sleeps, its brain sends live watches to `PUT /cloud/instances/:id/pr-wakes` so the account server polls GitHub with ETags and wakes the computer on news (or the computer arms a timed fallback wake when server watching is unavailable); on wake, `prWatchService.evaluate({ force: true })` reads every watched PR at once, and `prWatchService.nextDeadlineAt()` keeps timed wakes armed for Ship's 12-minute grace, the 10-minute no-CI warning, undelivered terminal wakes, and, for up to 10 minutes, passes GitHub did not answer in full. See [DAEX Cloud → Timed wakes and event wakes](../ade-cloud/README.md#timed-wakes-and-event-wakes).

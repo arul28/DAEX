@@ -1,16 +1,14 @@
 /**
  * The sign-in sync's shared parts: its limits, words and types, and the one
  * state object every job of the sync reads (`createSyncShared`). Each job
- * (capture, apply, the gate, the takeover, the person's writes, the
- * OS keyring and GitHub CLI reads, the ticks) is its own file and takes this
- * object; `providerLoginSync.ts` builds them and returns the service.
+ * (capture, apply, the gate, the takeover, the person's writes, status
+ * and the ticks) takes this object. `providerLoginSync.ts` builds the service.
  *
  * Never logs a value, a hash or a file's content: events carry the provider,
  * the slot, sizes and reason codes.
  */
 
 import type { ProviderOwnSignOut } from "../ai/providerOwnSignOut";
-import { peekAntigravityKeyringPresent } from "../ai/antigravityAuth";
 import os from "node:os";
 
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
@@ -18,16 +16,14 @@ import {
   accountIdentityOf,
   type ProviderLoginApplyState,
   type ProviderLoginCaptureOffReason,
-  type ProviderLoginGhCliStatus,
   type ProviderLoginLocalState,
   type ProviderLoginOffHere,
   type ProviderLoginProvider,
-  type ProviderLoginProviderStatus,
   type ProviderLoginOrigin,
   type ProviderLoginSignIn,
   type ProviderLoginStatus,
 } from "../../../shared/types/providerLogins";
-import { CLOUD_SIGN_INS, cloudKeyApiStoreRows } from "../../../shared/cloudSignIns";
+import { CLOUD_SIGN_INS, cloudKeyApiStoreRows, isRetiredOpenCodeSignIn } from "../../../shared/cloudSignIns";
 import {
   PROVIDER_LOGINS_CLOUD_SETTING,
   cloudChoiceKey,
@@ -38,7 +34,6 @@ import { isRecord } from "../shared/utils";
 import { ACCOUNT_GITHUB_VAULT_KIND, GITHUB_CLI_VAULT_KEY, GITHUB_PAT_VAULT_KEY, decodeAccountGithubToken } from "../github/accountGithubTokenItem";
 import { ROTATING_OWNER_RELEASED, type RotatingCredentialVault, type RotatingRenewalVerdict } from "../account/rotatingCredentialOwner";
 import { WHERE_AS_BEFORE_KEY, whereAllowsMachine, type WhereScope } from "../../../shared/whereScope";
-import type { CodexAccountJobs, CodexAccountStore } from "./providerLoginCodexAccounts";
 import { carryRow, type CarryBundle, type CarryContext, type ParsedLogin } from "./providerLoginCarry";
 import type { ProviderLoginRenewer } from "./providerLoginRenew";
 import { writeAppliedState, type AppliedEntry, type AppliedStateFile } from "./providerLoginApply";
@@ -98,7 +93,6 @@ export const TAKEOVER_GRACE_MS = 60_000;
  * Anthropic login is never carried. Every other carried provider is Fixed.
  */
 export const TAKEOVER_HOW: Partial<Record<ProviderLoginProvider, "renew" | "cli">> = {
-  codex: "renew",
   grok: "renew",
   kimi: "cli",
   pi: "cli",
@@ -115,7 +109,7 @@ export const PROVIDER_NAMES: Partial<Record<ProviderLoginProvider, string>> = {
 
 /**
  * The saved ADE Cloud keys (`integration/cloud-key-<id>`) by the provider they
- * sign in. Claude's token is P6's and is not here. A key several providers
+ * sign in. Claude signs in separately. A key several providers
  * share (OpenRouter: OpenCode and Pi) has no one place: it is always in its
  * env variable when saved. A single provider's key is there only when ADE
  * Cloud uses the key for it.
@@ -132,7 +126,6 @@ export const SAVED_KEYS: ReadonlyArray<{
   provider: ProviderLoginProvider | null;
   providers: readonly ProviderLoginProvider[];
 }> = CLOUD_SIGN_INS
-  .filter((spec) => spec.method === "key")
   .map((spec) => ({
     id: spec.id,
     env: spec.env,
@@ -180,13 +173,12 @@ export function savedKeyTokenOf(raw: string | null | undefined): string | null {
   }
 }
 
-/** Which saved key Copilot's GitHub login is, as a want: the login from Settings › Integrations › GitHub. */
+/** Legacy identifier for the GitHub CLI integration in saved choices. */
 export const GITHUB_LOGIN_KEY_ID = "github-login";
 
 /**
- * The GitHub CLI login the account keeps (Settings › Integrations › GitHub),
- * which signs Copilot in on ADE Cloud. Null when there is none, or it is a
- * classic token, which Copilot does not take.
+ * Read the GitHub CLI integration, excluding classic tokens. Copilot OAuth
+ * accounts are managed separately by the account directory.
  */
 export function accountGithubLogin(vault: Pick<ProviderLoginVault, "get">): string | null {
   const token = decodeAccountGithubToken(vault.get(ACCOUNT_SCOPE_ALL, ACCOUNT_GITHUB_VAULT_KIND, GITHUB_CLI_VAULT_KEY));
@@ -294,12 +286,10 @@ export type CloudPlacePick<R> = { provider: ProviderLoginProvider } & ({ savedKe
  *
  * A place's candidates are its carried `provider_login` sign-ins that are
  * usable, not deleted, not switched off and have readable meta; none while
- * ADE Cloud's sign-ins are off. The saved key wins when the person picked it,
- * or for Copilot with no pick (a saved key goes before a carried GitHub CLI
- * login, G1 Q2), if one is saved. Otherwise the picked sign-in (the
- * freshest usable copy of the picked account, when the same account came
- * from several computers), else the most recently signed-in account
- * (`capturedAt`, then that account's freshest copy).
+ * ADE Cloud's sign-ins are off. A selected saved key wins if available.
+ * Otherwise use the freshest usable copy of the picked account, or the
+ * most recently signed-in account (`capturedAt`, then its freshest copy).
+ * Copilot OAuth is resolved separately at launch.
  * A copy that stops being usable drops out, so the next copy takes over.
  */
 export function cloudPlacePicks<R extends { kind: string; key: string; deleted?: boolean }>(
@@ -372,6 +362,7 @@ export type VaultRow = {
   account?: ParsedLogin["account"];
   /** The computers it is for. Absent: the rule from before a person could choose. */
   where?: WhereScope;
+  keyRevision?: string;
   whereAt?: string;
 };
 
@@ -468,8 +459,8 @@ export type ProviderLoginSyncDeps = {
    * takeover on a cloud computer and no claim back on the origin (step 3b).
    */
   rotatingVault?: () => RotatingCredentialVault | null;
-  /** This computer's Codex accounts besides its base login. Absent: only the base login is copied. */
-  codexAccounts?: CodexAccountStore;
+  /** Migration only. Never create accounts or copy sign-ins. */
+  codexAccounts?: { list(): Array<{ id: string; configHome: string }>; changed?(): void };
   /**
    * "Remove login" in this computer's account registry (`removedOwnLogins.ts`).
    * Absent: no login is removed here.
@@ -483,10 +474,6 @@ export type ProviderLoginSyncDeps = {
     restoredCodes(provider: ProviderLoginProvider): readonly string[];
     forgetRestored(provider: ProviderLoginProvider, codes: readonly string[]): void;
   };
-  /** End one Codex login at OpenAI ("Sign out everywhere"), from its `auth.json`. False when that failed. */
-  endCodexLogin?: (authJson: Buffer) => Promise<boolean>;
-  /** End one opencode.ai login at OpenCode's server, from its credential value. False when that failed. */
-  endOpenCodeLogin?: (value: Record<string, unknown>) => Promise<boolean>;
   /** Sign out here of a login DAEX doesn't copy (`providerOwnSignOut.ts`). */
   signOutOfOwnLogin?: (provider: ProviderLoginProvider) => Promise<ProviderOwnSignOut>;
 };
@@ -526,7 +513,6 @@ export const LOCAL_STATE_RANK: ProviderLoginLocalState[] = [
   "from_account", "from_saved_key", "os_store", "not_signed_in", "not_checked",
 ];
 
-/** `smartBalance` is read only for the status; its writes go through `setCloudBalance` (P6 reads it too). */
 export type CloudSetting = ProviderLoginsCloudSetting;
 
 export type LoginMemo = {
@@ -605,7 +591,7 @@ export type SyncJobs = {
   ofSameSignIn(meta: { familyHash: string; lineage: string[]; takenFrom: string | null }, login: LoginMemo, state: ProviderLoginStateFile): boolean;
   // status and the person's writes (providerLoginStatus.ts, providerLoginWrites.ts)
   status(provider?: ProviderLoginProvider | null): Promise<ProviderLoginStatus>;
-  saveSetting(next: CloudSetting, dropKey?: string | null, claude?: Record<string, unknown> | null): Promise<ProviderLoginStatus>;
+  saveSetting(next: CloudSetting): Promise<ProviderLoginStatus>;
   // apply on a cloud computer, the sync down on an own computer (providerLoginApplyPass.ts)
   runApply(
     vault: ProviderLoginVault,
@@ -649,13 +635,6 @@ export type SyncJobs = {
   armTakeover(provider: ProviderLoginProvider, place: string, key: string): void;
   claimAt(key: string): number | null;
   ownerLabelOf(key: string): string;
-  // the OS keyring and GitHub CLI parts of the status (providerLoginAllow.ts)
-  keychainStatus(
-    provider: ProviderLoginProvider,
-    off: ProviderLoginCaptureOffReason | null,
-    vault: ProviderLoginVault | null,
-  ): { part: NonNullable<ProviderLoginProviderStatus["keychain"]>; key: string | null } | null;
-  ghCliStatus(): Promise<ProviderLoginGhCliStatus | null>;
   // which computers have an account (providerLoginWhere.ts)
   matchCloudSwitch(key: string, where: WhereScope): void;
   whereForPush(provider: ProviderLoginProvider, memo: LoginMemo, vault: ProviderLoginVault, rows: Map<string, VaultRow>, state: ProviderLoginStateFile, machine: ProviderLoginMachine): WhereScope | null | undefined;
@@ -671,10 +650,6 @@ export type SyncJobs = {
   noteOffHere(state: ProviderLoginStateFile, key: string, login: Omit<OffHereMark, "at">): void;
   settleWhere(vault: ProviderLoginVault, accountUserId: string, machine: ProviderLoginMachine): Promise<void>;
   offHereStatus(accountUserId: string | null, vault: ProviderLoginVault | null): ProviderLoginOffHere[];
-  /** The vault keys of the base Codex login that is here now. */
-  baseCodexKeys(state: ProviderLoginStateFile): string[];
-  // the extra Codex accounts (providerLoginCodexAccounts.ts)
-  codexAccounts: CodexAccountJobs | null;
   // the ticks (providerLoginAccess.ts)
   leaveTicks(): void;
   refreshAccess(options?: { failureTtlMs?: number }): Promise<CloudAccessState | null>;
@@ -709,11 +684,6 @@ export type SyncShared = {
   /** The marks file, read once per account and written only when it changed. */
   stateCache: ProviderLoginStateFile | null;
   inFlight: Promise<void> | null;
-  /**
-   * Copilot's GitHub CLI login (G1): the last read by the marks of hosts.yml
-   * (memory only; it holds the token so a forced re-read never runs gh
-   * again), and the person's click that forces the next read.
-   */
   /** What apply wrote here, for this account (cloud computers). */
   appliedCache: AppliedStateFile | null;
   appliedLoginHashes: Set<string>;
@@ -741,7 +711,6 @@ export type SyncShared = {
   signInsFromVault(vault: ProviderLoginVault | null, origin12: string | null, setting: CloudSetting, deviceId?: string | null, withOffHere?: boolean): ProviderLoginSignIn[];
   originOf(row: VaultRow, origin12: string | null): ProviderLoginOrigin;
   liveSignInKeys(vault: ProviderLoginVault): Set<string>;
-  clearMirroredKeyring(provider: ProviderLoginProvider, place?: string): Promise<boolean>;
 };
 
 export function createSyncShared(deps: ProviderLoginSyncDeps): SyncShared {
@@ -753,7 +722,14 @@ export function createSyncShared(deps: ProviderLoginSyncDeps): SyncShared {
   const metaMemo: SyncShared["metaMemo"] = new Map();
   const localStates: SyncShared["localStates"] = new Map();
 
-  const cloudSetting = (): CloudSetting => readCloudSetting(deps.settings()?.get(ACCOUNT_SCOPE_ALL, PROVIDER_LOGINS_CLOUD_SETTING));
+  const cloudSetting = (): CloudSetting => {
+    const setting = readCloudSetting(deps.settings()?.get(ACCOUNT_SCOPE_ALL, PROVIDER_LOGINS_CLOUD_SETTING));
+    delete setting.inUse.antigravity;
+    for (const [place, key] of Object.entries(setting.inUse)) {
+      if (isRetiredOpenCodeSignIn(PROVIDER_LOGIN_VAULT_KIND, key)) delete setting.inUse[place];
+    }
+    return setting;
+  };
 
   async function captureOffReason(): Promise<ProviderLoginCaptureOffReason | null> {
     if (deps.staticOff) return deps.staticOff;
@@ -790,6 +766,7 @@ export function createSyncShared(deps: ProviderLoginSyncDeps): SyncShared {
   }
 
   function metaFor(vault: ProviderLoginVault, row: VaultRow): ReturnType<typeof readProviderLoginMeta> {
+    if (isRetiredOpenCodeSignIn(row.kind, row.key)) return null;
     let cached = metaMemo.get(row.key);
     if (!cached || cached.updatedAt !== row.updatedAt) {
       cached = { updatedAt: row.updatedAt, meta: readProviderLoginMeta(vault.get(ACCOUNT_SCOPE_ALL, PROVIDER_LOGIN_VAULT_KIND, row.key)) };
@@ -816,7 +793,7 @@ export function createSyncShared(deps: ProviderLoginSyncDeps): SyncShared {
     for (const row of vault.list(ACCOUNT_SCOPE_ALL)) {
       if (row.kind !== PROVIDER_LOGIN_VAULT_KIND || row.deleted || !(row.readable || row.withheld)) continue;
       const parsedKey = parseProviderLoginKey(row.key);
-      if (!parsedKey) continue;
+      if (!parsedKey || carryRow(parsedKey.provider).carry === "never") continue;
       const onForCloud = !setting.off.includes(row.key) && (!row.where || whereAllowsMachine(row.where, null, true));
       if (row.withheld) {
         if (!withOffHere) continue;
@@ -862,7 +839,7 @@ export function createSyncShared(deps: ProviderLoginSyncDeps): SyncShared {
       });
     }
     // In use on ADE Cloud: the person's choice, else the newest switched-on sign-in.
-    // Copilot with no pick and a saved key uses the key (G1 Q2), as apply does.
+    // A legacy Copilot key suppresses any retired login copies in this view.
     const savedCopilotKey = vault.list(ACCOUNT_SCOPE_ALL).some((row) => row.kind === "integration" && row.key === "cloud-key-copilot" && !row.deleted);
     const byProvider = new Map<string, ProviderLoginSignIn[]>();
     for (const signIn of signIns) {
@@ -907,7 +884,7 @@ export function createSyncShared(deps: ProviderLoginSyncDeps): SyncShared {
 
   function liveSignInKeys(vault: ProviderLoginVault): Set<string> {
     return new Set(vault.list(ACCOUNT_SCOPE_ALL)
-      .filter((row) => row.kind === PROVIDER_LOGIN_VAULT_KIND && !row.deleted)
+      .filter((row) => row.kind === PROVIDER_LOGIN_VAULT_KIND && !row.deleted && !isRetiredOpenCodeSignIn(row.kind, row.key))
       .map((row) => row.key));
   }
 
@@ -948,7 +925,7 @@ export function createSyncShared(deps: ProviderLoginSyncDeps): SyncShared {
       while ((active = s.inFlight) != null) await active.catch(() => undefined);
     },
     saveApplied(state: AppliedStateFile) {
-      s.appliedLoginHashes = new Set(Object.values(state.applied).flatMap((entry) => entry.loginHashes ?? []));
+      s.appliedLoginHashes = new Set(Object.values(state.applied).flatMap((entry) => entry.provider === "opencode" ? [] : entry.loginHashes ?? []));
       try {
         writeAppliedState(deps.adeDir, state);
       } catch (error) {
@@ -959,52 +936,13 @@ export function createSyncShared(deps: ProviderLoginSyncDeps): SyncShared {
     signInsFromVault,
     originOf,
     liveSignInKeys,
-    async clearMirroredKeyring(provider, place) {
-      // Antigravity's CLI reads the OS keyring before its token file and mirrors
-      // file tokens into the keyring on refresh. Remove any mirrored item on own
-      // computers so sign-out, account switch, or token refresh takes effect.
-      if (provider !== "antigravity" || deps.cloudComputer || !deps.signOutOfOwnLogin) return true;
-      try {
-        const removed = await deps.signOutOfOwnLogin("antigravity");
-        // Only drop the Allow record once removal or absence is confirmed; keep
-        // it when the keyring probe was inconclusive (timeout/error) so leaveKeyring retries.
-        if (removed != null || peekAntigravityKeyringPresent() === false) {
-          const accountUserId = deps.accountUserId();
-          if (accountUserId) {
-            const state = s.loadState(accountUserId);
-            if (state.keychain?.antigravity) {
-              delete state.keychain.antigravity;
-              saveState(state);
-            }
-          }
-        }
-        return true;
-      } catch (error: unknown) {
-        deps.logger.warn("provider_login.remove_failed", {
-          provider,
-          ...(place ? { place } : {}),
-          code: (error as NodeJS.ErrnoException)?.code ?? null,
-        });
-        return false;
-      }
-    },
   };
   return s;
 }
 
-/**
- * True when an applied file entry on an own computer is shadowed by an active
- * OS-keyring login (e.g. Kimi switched to keyring, or Antigravity with another
- * allowed keyring account taking precedence over the token file).
- */
-export function isAppliedShadowedByOsStore(
-  entry: AppliedEntry,
-  state: ProviderLoginStateFile,
-  ctx: CarryContext,
-): boolean {
-  if (ctx.cloudComputer || !carryRow(entry.provider).osStore?.(ctx)) return false;
-  if (entry.provider !== "antigravity") return true;
-  return Boolean(state.keychain?.antigravity?.key && state.keychain.antigravity.key !== entry.source);
+/** An OS-store login takes precedence over an applied file on an own computer. */
+export function isAppliedShadowedByOsStore(entry: AppliedEntry, ctx: CarryContext): boolean {
+  return !ctx.cloudComputer && Boolean(carryRow(entry.provider).osStore?.(ctx));
 }
 
 /**

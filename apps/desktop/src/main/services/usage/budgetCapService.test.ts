@@ -291,6 +291,26 @@ describe("checkSpendCap", () => {
     expect((await env.service.checkSpendCap({ surface: "chat", provider: "claude", billing: "plan" })).action).toBe("allow");
   });
 
+  it("matches Antigravity spend caps to the model's quota pool so an exhausted Claude & GPT pool does not block Gemini", async () => {
+    const resetsAt = new Date(NOW + 86_400_000).toISOString();
+    const env = setup({
+      windows: [
+        { provider: "antigravity", windowType: "weekly", label: "Weekly · Gemini", accountId: "antigravity:a@example.com", percentUsed: 2, resetsAt, resetsInMs: 86_400_000 },
+        { provider: "antigravity", windowType: "weekly", label: "Weekly · Claude & GPT", accountId: "antigravity:a@example.com", percentUsed: 100, resetsAt, resetsInMs: 86_400_000 },
+        { provider: "antigravity", windowType: "five_hour", label: "5-hour · Claude & GPT", accountId: "antigravity:a@example.com", percentUsed: 100, resetsAt, resetsInMs: 18_000_000 },
+      ],
+    });
+    env.setCaps([rule({ kind: "weekly-percent", provider: "antigravity", limit: 80 })]);
+    expect((await env.service.checkSpendCap({ surface: "chat", provider: "antigravity", modelId: "antigravity/gemini-4-neon-high", billing: "plan" })).action).toBe("allow");
+    expect((await env.service.checkSpendCap({ surface: "chat", provider: "antigravity", modelId: "antigravity/claude-opus-5-5-high", billing: "plan" })).action).toBe("block");
+    expect((await env.service.checkSpendCap({ surface: "chat", provider: "antigravity", billing: "plan" })).action).toBe("block");
+    // When Gemini omits a 5h bucket while Claude & GPT's 5h bucket is at 100%,
+    // a 5h cap still must not fall back onto Claude & GPT and block Gemini.
+    env.setCaps([rule({ kind: "five-hour-percent", provider: "antigravity", limit: 80 })]);
+    expect((await env.service.checkSpendCap({ surface: "chat", provider: "antigravity", modelId: "antigravity/gemini-4-neon-high", billing: "plan" })).action).toBe("allow");
+    expect((await env.service.checkSpendCap({ surface: "chat", provider: "antigravity", modelId: "antigravity/claude-opus-5-5-high", billing: "plan" })).action).toBe("block");
+  });
+
   it("counts every project for an all-projects cap, and only this computer's cap when signed out", async () => {
     const env = setup({
       local: { spendCap: { v: 1, caps: [rule({ limit: 5 })] } },

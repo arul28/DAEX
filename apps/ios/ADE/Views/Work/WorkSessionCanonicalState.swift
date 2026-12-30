@@ -100,9 +100,11 @@ struct SessionBadge: Equatable {
 /// copy riding along on the state value where it could drift.
 struct CanonicalSessionState: Equatable {
   let phase: CanonicalSessionPhase
-  /// `running` only because a PR watch is live between turns (desktop's
-  /// `liveness == "pr_watch"`). The turn is over, so such a row can be settled.
-  var restingOnPrWatch: Bool = false
+  /// A watch keeps a chat running between turns. A real job alongside it
+  /// takes priority, but either way the person can still settle the row.
+  enum RestingWork: Equatable { case prWatch, background(Int) }
+  var restingWork: RestingWork? = nil
+  var restingOnPrWatch: Bool { restingWork == .prWatch }
 }
 
 /// A session still marked running that has produced no output for this long is
@@ -113,18 +115,60 @@ struct CanonicalSessionState: Equatable {
 /// (e.g. the 7-day chat reclassification in `normalizedWorkChatSessionStatus`).
 let sessionStaleAfterSeconds: TimeInterval = 3 * 60 * 60
 
+private func workIsPersistedTurnFailureCurrent(
+  lastTurnFailedAt: String?,
+  lastActivityAt: String?
+) -> Bool {
+  guard let failedAt = workParsedDate(lastTurnFailedAt) else { return false }
+  guard let activityAt = workParsedDate(lastActivityAt) else { return true }
+  return failedAt >= activityAt
+}
+
 private func isSilentPast(_ lastActivityAt: String?, now: Date, thresholdSeconds: TimeInterval) -> Bool {
   guard let at = workParsedDate(lastActivityAt) else { return false }
   return now.timeIntervalSince(at) >= thresholdSeconds
+}
+
+@inline(__always)
+private func workHasNonWhitespace(_ value: String?) -> Bool {
+  guard let value, !value.isEmpty else { return false }
+  for byte in value.utf8 {
+    if byte >= 128 {
+      return !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+    if byte != 32 && !(byte >= 9 && byte <= 13) {
+      return true
+    }
+  }
+  return false
+}
+
+@inline(__always)
+private func workNormalizedLowercasedToken(_ value: String) -> String {
+  guard !value.isEmpty else { return "" }
+  var isCleanLowerASCII = true
+  for byte in value.utf8 {
+    if byte < 33 || byte > 126 || (byte >= 65 && byte <= 90) {
+      isCleanLowerASCII = false
+      break
+    }
+  }
+  if isCleanLowerASCII { return value }
+  return value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 }
 
 /// Whether a tool type is a chat provider (vs a raw terminal/CLI session).
 /// Mirrors desktop `isChatToolType` — explicit chat tools plus `*-chat`
 /// providers. `isChatSession(_:)` delegates here so both agree.
 func isWorkChatToolType(_ toolType: String?) -> Bool {
-  let raw = toolType?
-    .trimmingCharacters(in: .whitespacesAndNewlines)
-    .lowercased() ?? ""
+  guard let toolType, !toolType.isEmpty else { return false }
+  if toolType == "claude-chat" || toolType == "codex-chat" || toolType == "opencode-chat" || toolType == "cursor" {
+    return true
+  }
+  if toolType == "claude" || toolType == "codex" || toolType == "shell" || toolType == "terminal" {
+    return false
+  }
+  let raw = workNormalizedLowercasedToken(toolType)
   guard !raw.isEmpty else { return false }
   if raw == "codex-chat" || raw == "claude-chat" || raw == "opencode-chat" || raw == "cursor" {
     return true
@@ -136,9 +180,8 @@ func isWorkChatToolType(_ toolType: String?) -> Bool {
 /// desktop `isChatToolType || isTrackedAgentCliToolType`.
 func isWorkAgentToolType(_ toolType: String?) -> Bool {
   if isWorkChatToolType(toolType) { return true }
-  let raw = toolType?
-    .trimmingCharacters(in: .whitespacesAndNewlines)
-    .lowercased() ?? ""
+  guard let toolType, !toolType.isEmpty else { return false }
+  let raw = workNormalizedLowercasedToken(toolType)
   return workTrackedAgentCliToolTypes.contains(raw)
 }
 
@@ -160,7 +203,10 @@ enum SessionSettleOverride: String, Equatable {
   /// Tolerant parse of the persisted column — unknown/blank values mean "no
   /// override" rather than crashing or inventing a state.
   init?(persisted: String?) {
-    let raw = persisted?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+    guard let persisted, !persisted.isEmpty else { return nil }
+    if persisted == "settled" { self = .settled; return }
+    if persisted == "active" { self = .active; return }
+    let raw = workNormalizedLowercasedToken(persisted)
     guard !raw.isEmpty, let parsed = SessionSettleOverride(rawValue: raw) else { return nil }
     self = parsed
   }
@@ -190,6 +236,7 @@ func workCanonicalSessionState(
   providerStructuredInput: Bool = false,
   lastOutputPreview: String? = nil,
   lastActivityAt: String? = nil,
+  idleSinceAt: String? = nil,
   exitCode: Int? = nil,
   settledAt: String? = nil,
   settleOverride: String? = nil,
@@ -202,12 +249,12 @@ func workCanonicalSessionState(
   isChatTool: (String?) -> Bool = isWorkChatToolType
 ) -> CanonicalSessionState {
   let chat = isChatTool(toolType)
-  let statusLower = status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-  let runtimeLower = runtimeState?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-  let pending = pendingInputItemId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-  let attentionRequested = attentionRequestedAt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-  let settled = settledAt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-  let lastTurnFailed = lastTurnFailedAt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+  let statusLower = workNormalizedLowercasedToken(status)
+  let runtimeLower = runtimeState.map(workNormalizedLowercasedToken)
+  let hasPending = workHasNonWhitespace(pendingInputItemId)
+  let hasAttentionRequested = workHasNonWhitespace(attentionRequestedAt)
+  let hasSettled = workHasNonWhitespace(settledAt)
+  let hasLastTurnFailed = workHasNonWhitespace(lastTurnFailedAt)
   let override = SessionSettleOverride(persisted: settleOverride)
   // A chat whose runtime reports a live turn is WORKING, whatever verdict a
   // previous turn left on the row. Chats persist `status: "running"` between
@@ -219,11 +266,13 @@ func workCanonicalSessionState(
   // stale `detached` status (mirrors desktop `canonicalSessionState`'s
   // `chatTurnLive`).
   let chatTurnLive = chat && runtimeLower == "running"
+  let watchWork: CanonicalSessionState.RestingWork = (backgroundWorkingCount ?? backgroundTaskCount) > 0
+    ? .background(backgroundTaskCount) : .prWatch
 
   // 1. Deterministic attention beats everything — including the failure and
   // stale checks below (an agent explicitly asking is actionable regardless).
   // An escalated ask outranks BOTH override values.
-  if !pending.isEmpty || providerStructuredInput || !attentionRequested.isEmpty {
+  if hasPending || providerStructuredInput || hasAttentionRequested {
     return CanonicalSessionState(phase: .needsYou)
   }
 
@@ -235,7 +284,7 @@ func workCanonicalSessionState(
   // An "active" override suppresses a stale declared settle.
   let pinnedActive = override == .active
   let atRest = statusLower != "running" || runtimeLower == "idle"
-  if !pinnedActive && atRest && (override == .settled || !settled.isEmpty) {
+  if !pinnedActive && atRest && (override == .settled || hasSettled) {
     return CanonicalSessionState(phase: .settled)
   }
 
@@ -265,7 +314,9 @@ func workCanonicalSessionState(
     // Chats rest between turns unless their last turn failed or their backing
     // runtime detached, which is genuinely ended.
     if chat {
-      if !lastTurnFailed.isEmpty && !chatTurnLive {
+      if hasLastTurnFailed
+        && !chatTurnLive
+        && workIsPersistedTurnFailureCurrent(lastTurnFailedAt: lastTurnFailedAt, lastActivityAt: idleSinceAt) {
         return CanonicalSessionState(phase: .failed)
       }
       // A brain restart detaches a resting chat, but its PR watch survives
@@ -274,7 +325,7 @@ func workCanonicalSessionState(
         return CanonicalSessionState(phase: .ended)
       }
       return prWatchActive
-        ? CanonicalSessionState(phase: .running, restingOnPrWatch: true)
+        ? CanonicalSessionState(phase: .running, restingWork: watchWork)
         : CanonicalSessionState(phase: .ready)
     }
 
@@ -285,18 +336,19 @@ func workCanonicalSessionState(
   // Running chats keep status "running" when a turn dies, so carry the
   // persisted failure marker ahead of calm running/ready states. A live turn is
   // exempt: the marker describes the turn that ENDED, and this one has not.
-  if chat && !lastTurnFailed.isEmpty && !chatTurnLive {
+  if chat
+    && hasLastTurnFailed
+    && !chatTurnLive
+    && workIsPersistedTurnFailureCurrent(lastTurnFailedAt: lastTurnFailedAt, lastActivityAt: idleSinceAt) {
     return CanonicalSessionState(phase: .failed)
   }
   // A live agent CLI whose own turn signal said the turn ended on an error
   // (Pi's or agy's OSC 7501 `error`, OpenCode's `session.execution.failed`,
   // Claude's StopFailure): failed at its prompt, not done. The brain sets the
   // marker at that end and clears it when the next turn starts. Mirrors desktop.
-  if !chat && !lastTurnFailed.isEmpty && runtimeLower == "idle" {
+  if !chat && hasLastTurnFailed && runtimeLower == "idle" {
     return CanonicalSessionState(phase: .failed)
   }
-
-  let silentPastStale = isSilentPast(lastActivityAt, now: now, thresholdSeconds: sessionStaleAfterSeconds)
 
   // Idle chats between turns are ready (calm); idle agent CLIs stay calm here —
   // there is no deterministic ask. A resting session is stale only when it
@@ -308,11 +360,13 @@ func workCanonicalSessionState(
   // go stale. An older host sends no split, so its count is read as real jobs.
   if runtimeLower == "idle" {
     let onlyMonitorsBesideWatch = prWatchActive && backgroundWorkingCount == 0
-    if backgroundTaskCount > 0 && silentPastStale && !onlyMonitorsBesideWatch {
+    if backgroundTaskCount > 0 && !onlyMonitorsBesideWatch
+      && isSilentPast(lastActivityAt, now: now, thresholdSeconds: sessionStaleAfterSeconds)
+    {
       return CanonicalSessionState(phase: .stale)
     }
     if chat && prWatchActive {
-      return CanonicalSessionState(phase: .running, restingOnPrWatch: true)
+      return CanonicalSessionState(phase: .running, restingWork: watchWork)
     }
     return chat
       ? CanonicalSessionState(phase: .ready)
@@ -320,7 +374,7 @@ func workCanonicalSessionState(
   }
 
   // 6. Stale: a live run silent past the threshold.
-  if silentPastStale {
+  if isSilentPast(lastActivityAt, now: now, thresholdSeconds: sessionStaleAfterSeconds) {
     return CanonicalSessionState(phase: .stale)
   }
 
@@ -483,6 +537,8 @@ struct WorkSessionRowPresentation: Equatable {
   /// The row's ONE status slot. See `workSessionStatusSlot` for the overlay
   /// precedence this answers, and why settled resolves to nil.
   let status: WorkSessionStatusPresentation?
+  /// `running` only because a PR watch is live between turns.
+  var restingOnPrWatch = false
 }
 
 /// The one derivation behind every Work row — the phase, the capsule, the dot
@@ -500,7 +556,7 @@ func workSessionRowPresentation(
       badge: nil,
       tone: .neutral,
       status: WorkSessionStatusPresentation(
-        label: "Pending sync",
+        label: workPendingChatCreationLabel(session),
         tone: .neutral,
         glyph: .parked,
         showsElapsed: false,
@@ -513,7 +569,7 @@ func workSessionRowPresentation(
   let phase = state.phase
   let resolved = workSessionPhasePresentation(
     phase: phase,
-    isPlanning: workSessionIsPlanning(summary: summary)
+    isPlanning: state.restingWork == nil && workSessionIsPlanning(summary: summary)
   )
 
   let badge = resolved.kind.map { kind in
@@ -549,7 +605,8 @@ func workSessionRowPresentation(
     waitingOnSubagent: waitingOnSubagent,
     usageLimitStatus: usageLimitStatus,
     currentTurnStartedAt: summary?.currentTurnStartedAt ?? session.currentTurnStartedAt,
-    restingPrWatch: state.restingOnPrWatch ? summary?.activePrWatch : nil,
+    restingWork: state.restingWork,
+    summary: summary,
     restingWord: restingWord
   )
   // Whether the usage-limit overlay actually took the slot is the slot
@@ -568,7 +625,8 @@ func workSessionRowPresentation(
     tone: usageLimitOwnsSlot
       ? (usageLimitStatus?.tone ?? .neutral)
       : (restingWordOwnsSlot ? .neutral : resolved.presentation.tone),
-    status: slot.presentation
+    status: slot.presentation,
+    restingOnPrWatch: state.restingOnPrWatch
   )
 }
 
@@ -658,7 +716,8 @@ private func workSessionStatusSlot(
   waitingOnSubagent: Bool,
   usageLimitStatus: WorkUsageLimitRowStatus?,
   currentTurnStartedAt: String?,
-  restingPrWatch: SessionActivePrWatch?,
+  restingWork: CanonicalSessionState.RestingWork?,
+  summary: AgentChatSessionSummary?,
   restingWord: WorkSessionStatusPresentation? = nil
 ) -> (presentation: WorkSessionStatusPresentation?, ownedByUsageLimit: Bool) {
   // needsYou skips the overlay gate entirely and falls straight through to the
@@ -706,6 +765,19 @@ private func workSessionStatusSlot(
     }
   }
 
+  if case .background(let count) = restingWork {
+    return (WorkSessionStatusPresentation(
+      label: count > 1 ? "Background work ×\(count)" : "Background work",
+      tone: .blue,
+      glyph: .working,
+      showsElapsed: true,
+      prominent: false,
+      kind: nil,
+      activityReportUpdatedAt: summary?.backgroundWorkSince ?? summary?.lastActivityAt
+    ), false)
+  }
+  let restingPrWatch = restingWork == .prWatch ? summary?.activePrWatch : nil
+
   // Above the phase table on purpose: the turn that hit the limit usually
   // settles as `failed`, and "Failed" is exactly the wrong word for a chat that
   // is going to pick itself back up at 7:31 PM.
@@ -738,7 +810,8 @@ private func workSessionStatusSlot(
   let detectedExplorationDuringPlanning = resolved.kind == .planning
     && session.activityStatus?.source == "detected"
     && session.activityStatus?.value == "exploring"
-  if !detectedExplorationDuringPlanning, let activityPresentation = workSessionActivityDetailPresentation(
+  if restingPrWatch == nil || session.activityStatus?.value == "compaction_failed",
+     !detectedExplorationDuringPlanning, let activityPresentation = workSessionActivityDetailPresentation(
     session: session,
     phase: phase,
     currentTurnStartedAt: currentTurnStartedAt
@@ -746,13 +819,20 @@ private func workSessionStatusSlot(
     return (activityPresentation, false)
   }
 
-  // The turn is over but ADE is still watching the chat's PR and will wake it.
+  // The turn is over but DAEX is still watching the chat's PR and will wake it.
   // Mirrors desktop's `pr_watch` branch; the elapsed counts from the watch.
   if let restingPrWatch {
+    let total = restingPrWatch.count
+    let ships = restingPrWatch.shipCount ?? 0
+    let shipping = ships > 0 && ships <= total
+    let verb = shipping ? "Shipping" : "Watching"
+    let label = shipping && ships < total
+      ? "Ship \(ships) · Watch \(total - ships)"
+      : (total > 1 ? "\(verb) ×\(total)" : verb)
     return (WorkSessionStatusPresentation(
-      label: restingPrWatch.count > 1 ? "Shipping ×\(restingPrWatch.count)" : "Shipping",
+      label: label,
       tone: .blue,
-      glyph: .shipping,
+      glyph: shipping ? .shipping : .monitoring,
       showsElapsed: true,
       prominent: false,
       kind: nil,
@@ -822,12 +902,15 @@ func workCanonicalSessionState(
     providerStructuredInput: summary?.awaitingInput == true || session.attentionSource == "provider_structured",
     lastOutputPreview: session.lastOutputPreview,
     lastActivityAt: workSessionStaleActivityTimestamp(session: session, summary: summary),
+    idleSinceAt: summary?.idleSinceAt ?? session.chatIdleSinceAt,
     exitCode: session.exitCode,
-    settledAt: session.settledAt,
-    settleOverride: session.settleOverride,
+    // A Lead stays open: an older host can still send a settle for one.
+    settledAt: session.isLead ? nil : session.settledAt,
+    settleOverride: session.isLead ? nil : session.settleOverride,
     attentionRequestedAt: session.attentionRequestedAt,
     lastTurnFailedAt: session.lastTurnFailedAt,
-    backgroundTaskCount: summary?.activeBackgroundTaskCount ?? 0,
+    backgroundTaskCount: summary?.backgroundWork.map { $0.workingCount + $0.monitoringCount }
+      ?? summary?.activeBackgroundTaskCount ?? 0,
     backgroundWorkingCount: summary?.backgroundWork?.workingCount,
     prWatchActive: summary?.activePrWatch != nil,
     now: now
@@ -980,7 +1063,7 @@ func nextSessionSnoozeDeadline(
 ) -> Date? {
   var soonest: Date?
   for session in sessions {
-    guard let until = sessionSnoozeParsedDate(session.snoozedUntil), until > now else { continue }
+    guard let until = sessionSnoozeParsedDate(session.snoozeState.snoozedUntil), until > now else { continue }
     if let current = soonest, current <= until { continue }
     soonest = until
   }
@@ -1152,9 +1235,10 @@ func workSnoozeOptions(
 }
 
 extension TerminalSessionSummary {
-  /// The row's snooze columns as the shared derivation input.
+  /// The row's snooze columns as the shared derivation input. A Lead is never
+  /// snoozed, whatever an older host sends.
   var snoozeState: SessionSnoozeState {
-    SessionSnoozeState(snoozedUntil: snoozedUntil, snoozedAt: snoozedAt)
+    isLead ? SessionSnoozeState() : SessionSnoozeState(snoozedUntil: snoozedUntil, snoozedAt: snoozedAt)
   }
 
   /// True while the snooze window is still open. Purely derived from the clock.
@@ -1178,6 +1262,7 @@ extension TerminalSessionSummary {
   /// backend ever wrote a marker) falls back to the shared resolver so timer
   /// wakes still explain themselves. Mirrors the desktop `sessionWokeMarker`.
   func wokeMarker(now: Date = Date()) -> SessionWakeReason? {
+    if isLead { return nil }
     if sessionSnoozeParsedDate(wokeAt) != nil {
       let raw = wokeReason?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
       // An empty persisted reason means "the snooze lapsed"; an unrecognized

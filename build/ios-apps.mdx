@@ -67,9 +67,9 @@ A cloud iPhone stops by itself after about 2 minutes with no commands or taps, a
 | **Expo Go** | An Expo app, the free Expo Go app on your phone, and the same Expo account on both. Your computer stays on while you use it. | About 1 minute |
 | **Stream to DAEX Mobile** | A Mac. Your phone shows the Mac's simulator live and you can tap it. Nothing installs. | About 1 minute |
 | **Plug in your iPhone** | A cable to a Mac with Xcode, Developer Mode on, and a trusted, unlocked phone. A free Apple ID lasts 7 days. | 2 to 4 minutes |
-| **TestFlight** | A paid Apple developer account (step 5) | 15 to 30 minutes |
+| **TestFlight** | A paid Apple developer account (step 5) | Usually under 30 minutes, plus Apple processing |
 
-**Install link** works with no Mac. DAEX builds the app in the cloud and uses no cloud iPhone time. Open the link in Safari on your phone. Anyone with the link can install the app, so share it only with people you trust.
+**Install link** works with no Mac, on Free and paid plans, under a monthly build limit. DAEX builds the app in the cloud and uses no cloud iPhone time. Open the link in Safari on your phone. Anyone with the link can install the app, so share it only with people you trust.
 
 For Expo Go and Stream, a card lands in your chat. Open the DAEX app on your iPhone and tap **Open on this iPhone** or **Watch on this iPhone**. Expo Go links last 4 hours. Get the phone app at [daex.dev/ios](https://daex.dev/ios).
 
@@ -77,13 +77,16 @@ For Expo Go and Stream, a card lands in your chat. Open the DAEX app on your iPh
 
 ## 5. Push a build to TestFlight
 
-TestFlight is Apple's app for test builds. It needs the paid Apple developer account.
+TestFlight is Apple's app for test builds. It needs Apple's paid developer account ($99 a year, paid to Apple).
 
 1. Write "send this to TestFlight".
 2. The card **Send your app to TestFlight** shows **Before you can send it**, a checklist. Each open line has a button.
 3. Click **Connect** on the first line. Sign in with your Apple ID and confirm your team. DAEX makes its own key and never saves your password.
 4. Click the other buttons as they appear: **Fix it for me** (your app's own ID), **Set it up for me** (the app in App Store Connect), **Answer it for me** (Apple's encryption question), **Make one for me** (the app icon).
-5. Under **Where should I build it?**, pick **On your Mac** (15 to 30 minutes, free) or **In DAEX Cloud** (20 to 40 minutes, needs a paid plan).
+5. Under **Where should I build it?**, pick one of three options:
+   - **DAEX builds it for you** (cloud, no Mac needed). Works on Free and paid plans with no credits spent, under a monthly build limit. Builds usually finish in under 30 minutes.
+   - **On your Mac.** Builds and uploads from a Mac signed in to your account. Free, with no build limit.
+   - **On a Cloud Mac.** Builds on a DAEX Cloud Mac using your monthly credits.
 6. Click **Send to TestFlight**.
 
 ![The Send your app to TestFlight card with its checklist and build choices](/media/current/ios-testflight-card.jpg)
@@ -104,8 +107,8 @@ Apple reviews the app, often in about a day. You can ask the agent for the statu
 
 ## Details
 
-- **Free plan limits.** The Free plan runs ordinary SwiftUI apps, tests, and Expo Go. Native Expo builds (custom native code) and cloud TestFlight builds need a paid plan. On your own Mac, nothing needs a plan.
-- **Your files.** A cloud install link or cloud build sends your app's source to DAEX's build service. The agent shows you its warnings before it uploads anything.
+- **Free plan limits.** The Free plan needs no GitHub and no card. On the Cloud iPhone, it does everything the paid plans do: SwiftUI and Metal apps, tests, Expo Go, and Expo apps with custom native code. Only your credits limit it. Cloud install links and cloud TestFlight builds both work on Free with no credits spent, sharing one monthly build limit (TestFlight still needs Apple's $99 a year developer account). At the monthly limit, wait for the reset, build on a Mac, or move to Pro or Max. On your own Mac, nothing needs a plan.
+- **Your files.** A cloud install link sends your app's source to DAEX's build service (Revyl). A cloud TestFlight build sends your app's source plus a temporary copy of your App Store Connect key, which is deleted when the build ends. The agent shows you its warnings before it uploads anything.
 - **Android too?** See [Android apps](/build/android-apps).
 
 <CardGroup cols={2}>

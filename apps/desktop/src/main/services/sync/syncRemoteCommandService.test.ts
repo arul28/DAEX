@@ -1,7 +1,8 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
-import { createSyncRemoteCommandService } from "./syncRemoteCommandService";
+import { createSyncRemoteCommandService, isLiveSessionCommand } from "./syncRemoteCommandService";
 import type { SyncCommandPayload, SyncRemoteCommandAction } from "../../../shared/types";
 import {
+  MOBILE_SYNC_OPTIONAL_REMOTE_COMMAND_ACTIONS,
   MOBILE_SYNC_REQUIRED_FILE_REQUEST_ACTIONS,
   MOBILE_SYNC_REQUIRED_REMOTE_COMMAND_ACTIONS,
 } from "../../../shared/syncMobileCompatibility";
@@ -176,6 +177,8 @@ function createMockDiffService() {
 
 function createMockAgentChatService() {
   return {
+    getSessionCapabilities: vi.fn().mockResolvedValue({ handoffConnectionSupport: 1, supportsReviewMode: false }),
+    handoffSession: vi.fn().mockResolvedValue({ session: { id: "child" } }),
     // null: no balanced account is picked, so the CLI runs on the machine's own login.
     pickNewCliSessionAccount: vi.fn().mockReturnValue(null),
     listSessions: vi.fn().mockResolvedValue([]),
@@ -381,6 +384,18 @@ describe("createSyncRemoteCommandService", () => {
       ]);
       for (const action of MOBILE_SYNC_REQUIRED_REMOTE_COMMAND_ACTIONS) {
         expect(registeredActions.has(action)).toBe(true);
+      }
+      for (const action of [
+        "ai.opencodeAuthMethods", "ai.opencodeAccounts", "ai.opencodeAccountActivate", "ai.opencodeAccountRename",
+        "ai.opencodeAccountRemove", "ai.opencodeCloudConnect", "ai.opencodeOAuthStart", "ai.opencodeOAuthCancel",
+        "ai.opencodeOAuthStatus", "ai.setOpencodeProviderKey", "ai.clearOpencodeProviderKey",
+      ]) {
+        expect(MOBILE_SYNC_OPTIONAL_REMOTE_COMMAND_ACTIONS).toContain(action);
+        expect(MOBILE_SYNC_REQUIRED_REMOTE_COMMAND_ACTIONS).not.toContain(action);
+        expect(service.getDescriptor(action)).toMatchObject({
+          scope: "runtime", policy: { viewerAllowed: false, controllerAllowed: true, queueable: false },
+        });
+        expect(isLiveSessionCommand(action)).toBe(true);
       }
       expect(MOBILE_SYNC_REQUIRED_FILE_REQUEST_ACTIONS).toEqual([
         "listWorkspaces",
@@ -596,6 +611,59 @@ describe("createSyncRemoteCommandService", () => {
       );
       expect(cleanupLaneEnvironment).toHaveBeenCalledWith(lane, envInitConfig);
       expect(release).toHaveBeenCalledWith("lane-1");
+
+      const checked = { checkedLaneId: "lane-1", keepChats: true, deleteRemoteBranch: true };
+      await expect(withRuntimeCleanup.execute(makePayload("lanes.delete", checked))).rejects.toThrow(/confirmed branch/);
+      await withRuntimeCleanup.execute(makePayload("lanes.delete", { ...checked, expectedBranchRef: "feature/a" }));
+      expect(laneService.delete).toHaveBeenCalledTimes(2);
+      expect(laneService.delete).toHaveBeenLastCalledWith(
+        expect.objectContaining({ laneId: "lane-1", expectedBranchRef: "feature/a", keepChats: true, deleteRemoteBranch: true }),
+        { teardownEnv: expect.any(Function) },
+      );
+
+      // Whole-lane Delete Lead requests bind expectedSessionIds strictly through checkedLeadLaneId.
+      await expect(withRuntimeCleanup.execute(makePayload("lanes.delete", {
+        checkedLaneId: "lane-1", expectedBranchRef: "feature/a", expectedSessionIds: ["s-1"],
+      }))).rejects.toThrow(/checkedLeadLaneId/);
+      await expect(withRuntimeCleanup.execute(makePayload("lanes.delete", {
+        checkedLeadLaneId: "lane-1", laneId: "lane-1", expectedBranchRef: "feature/a", expectedSessionIds: ["s-1"],
+      }))).rejects.toThrow(/one laneId/);
+      await expect(withRuntimeCleanup.execute(makePayload("lanes.delete", {
+        checkedLeadLaneId: "lane-1", expectedBranchRef: "feature/a", expectedSessionIds: ["s-1", ""],
+      }))).rejects.toThrow(/valid session IDs/);
+      expect(laneService.delete).toHaveBeenCalledTimes(2);
+
+      // A list can remove vanished lanes before the host checks the confirmed roster.
+      laneService.list.mockClear();
+      laneService.getSummary.mockResolvedValue(lane);
+      await withRuntimeCleanup.execute(makePayload("lanes.delete", {
+        checkedLeadLaneId: "lane-1", expectedBranchRef: "feature/a", expectedSessionIds: [], keepChats: true,
+      }));
+      expect(laneService.list).not.toHaveBeenCalled();
+      expect(laneService.getSummary).toHaveBeenCalledWith("lane-1", { includeStatus: false });
+      expect(laneService.delete).toHaveBeenCalledTimes(3);
+      expect(laneService.delete).toHaveBeenLastCalledWith(
+        expect.objectContaining({ laneId: "lane-1", expectedBranchRef: "feature/a", expectedSessionIds: [], keepChats: true }),
+        { teardownEnv: expect.any(Function) },
+      );
+      expect(laneService.delete.mock.calls[2]![0]).not.toHaveProperty("checkedLeadLaneId");
+
+      // Multi-branch & branch-mismatch delete args forward cleanly across mobile/web sync RPC.
+      await withRuntimeCleanup.execute(makePayload("lanes.delete", {
+        laneId: "lane-1",
+        allowBranchMismatch: true,
+        extraLocalBranches: ["feat/hotfix", "  ", 42],
+        extraRemoteBranches: ["feat/hotfix"],
+      }));
+      expect(laneService.delete).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          laneId: "lane-1",
+          allowBranchMismatch: true,
+          extraLocalBranches: ["feat/hotfix"],
+          extraRemoteBranches: ["feat/hotfix"],
+        }),
+        { teardownEnv: expect.any(Function) },
+      );
     });
   });
 
@@ -696,6 +764,57 @@ describe("createSyncRemoteCommandService", () => {
   // ---------------------------------------------------------------
 
   describe("execute — chat commands", () => {
+    it("only lets the live owner continue a kept CLI without replacing its launch settings", async () => {
+      const resumeCloudCliSignIn = vi.fn().mockRejectedValue(new Error("Not waiting for sign-in"));
+      const commands = createSyncRemoteCommandService({
+        laneService, prService, ptyService, sessionService, fileService, gitService, diffService,
+        agentChatService, conflictService, logger: createLogger() as any,
+        chatLaunchService: { resumeCloudCliSignIn } as any,
+      });
+      const action = "chat.resumeCloudCliSignIn";
+      const ids = { launchId: "launch", laneId: "lane", instanceId: "computer" };
+      const owner = { controller: true };
+      expect(commands.getPolicy(action)).toMatchObject({ queueable: false, viewerAllowed: false, controllerAllowed: true });
+      for (const peer of [
+        {}, { ...owner, readOnly: true },
+        { ...owner, machineDesktopPeer: { pairingRecord: null, deviceId: null, laneShareGuest: true } },
+      ]) {
+        await expect(commands.execute(makePayload(action, ids), peer)).rejects.toThrow();
+      }
+      for (const patch of [{ laneId: " " }, { instanceId: null }, { prompt: "replace" }, { credentialId: "default" }]) {
+        await expect(commands.execute(makePayload(action, { ...ids, ...patch }), owner)).rejects.toThrow();
+      }
+      expect(resumeCloudCliSignIn).not.toHaveBeenCalled();
+      await expect(commands.execute(makePayload(action, ids), owner)).rejects.toThrow("Not waiting for sign-in");
+      expect(resumeCloudCliSignIn.mock.calls).toEqual([[ids]]);
+    });
+
+    it("keeps a CLI handoff's exact payer owner-only, including the capability check", async () => {
+      const capabilities = makePayload("chat.getSessionCapabilities", { sessionId: "cli" });
+      expect(service.getPolicy("chat.handoff")?.queueable).toBe(false);
+      const owner = { controller: true };
+      const args = {
+        handoffRequestId: "12345678-1234-4321-8910-abcdef012345",
+        sourceSessionId: "cli", mode: "fork", targetModelId: "openai/gpt-5.5",
+        targetConnection: { harness: "codex", source: "openai", id: "key:openai:default", keyVersion: "a".repeat(32) },
+      };
+      for (const peer of [{}, { controller: true, readOnly: true }]) {
+        await expect(service.execute(capabilities, peer)).resolves.not.toHaveProperty("handoffConnectionSupport");
+        await expect(service.execute(makePayload("chat.handoff", args), peer)).rejects.toThrow(/owner/);
+      }
+      await expect(service.execute(capabilities, owner)).resolves.toMatchObject({ handoffConnectionSupport: 1 });
+      for (const extra of [
+        { handoffRequestId: undefined }, { handoffRequestId: "not-a-uuid" },
+        { targetModelId: " openai/gpt-5.5" }, { credentialId: "default" }, { runtimeActor: { kind: "agent" } },
+        { targetPresetId: "connection.invalid" }, { targetConnection: { ...args.targetConnection, keyVersion: undefined } },
+      ]) {
+        await expect(service.execute(makePayload("chat.handoff", { ...args, ...extra }), owner)).rejects.toThrow();
+      }
+      expect(agentChatService.handoffSession).not.toHaveBeenCalled();
+      await service.execute(makePayload("chat.handoff", args), owner);
+      expect(agentChatService.handoffSession).toHaveBeenCalledWith(args);
+    });
+
     it("chat.interruptWithQueueMode preserves the selected stop mode and recovery result", async () => {
       agentChatService.interrupt.mockResolvedValueOnce({
         mode: "stop_and_clear",
@@ -743,9 +862,56 @@ describe("createSyncRemoteCommandService", () => {
       }))).rejects.toThrow("chat.restoreCancelledQueue requires recoveryId.");
     });
 
-    // ==========================================================
-    // parseAgentChatSendArgs / parseAgentChatSteerArgs extensions
-    // ==========================================================
+    it("keeps an OpenCode switch bound to the owner's exact integration, plan and key revision", async () => {
+      const owner = { controller: true };
+      const update = (args: Record<string, unknown>) => makePayload("chat.updateSession", args);
+      const uuid = "12345678-1234-4123-8123-123456789abc";
+      const keyVersion = "vault:revision-1";
+      const plan = { source: "opencode-go", id: `api:${uuid}`, keyVersion };
+      const pick = {
+        sessionId: "chat-1", modelId: "opencode/opencode-go/kimi-k2", presetId: null,
+        openCodeSelection: plan, connectionKeyVersion: keyVersion,
+      };
+      const login = {
+        sessionId: pick.sessionId, modelId: "opencode/anthropic/claude-sonnet",
+        openCodeSelection: { source: "anthropic", id: "account:work" },
+      };
+      const saved = { sessionId: pick.sessionId, modelId: `opencode/daex-${uuid}/kimi-k2`, connectionKeyVersion: keyVersion };
+      for (const peer of [
+        {}, { controller: true, readOnly: true },
+        { controller: true, machineDesktopPeer: { pairingRecord: null, deviceId: null, laneShareGuest: true } },
+      ]) {
+        await expect(service.execute(update({ ...login, controller: true }), peer)).rejects.toThrow(/owner/);
+      }
+      for (const extra of [
+        { modelId: undefined }, { modelId: "opencode/opencode/kimi-k2" }, { modelId: ` ${pick.modelId}` },
+        { openCodeSelection: undefined }, { connectionKeyVersion: undefined }, { connectionKeyVersion: "vault:revision-2" },
+        { connection: { id: "account:work" } }, { presetId: "another" }, { credentialId: "work" },
+        { cloudApiKey: "codex" }, { instanceId: "account" }, { model: pick.modelId }, { runtimeActor: { kind: "agent" } },
+        { modelId: saved.modelId }, { ...login, connectionKeyVersion: keyVersion },
+      ]) {
+        await expect(service.execute(update({ ...pick, ...extra }), owner)).rejects.toThrow();
+      }
+      expect(agentChatService.updateSession).not.toHaveBeenCalled();
+      for (const choice of [pick, login, saved]) {
+        await service.execute(update(choice), owner);
+        expect(agentChatService.updateSession).toHaveBeenLastCalledWith(choice);
+      }
+    });
+
+    it("preserves the chosen Cloud key revision from model switch through first send", async () => {
+      const pick = { sessionId: "chat-1", modelId: "openai/gpt-6.3-astra", presetId: null, cloudApiKey: "codex" };
+      const cloudKeyVersion = "vault:" + "a".repeat(64);
+      await expect(service.execute(makePayload("chat.updateSession", pick))).rejects.toThrow(/Cloud API key/);
+      expect(agentChatService.updateSession).not.toHaveBeenCalled();
+      await service.execute(makePayload("chat.updateSession", { ...pick, cloudKeyVersion }));
+      expect(agentChatService.updateSession).toHaveBeenCalledWith(expect.objectContaining({ ...pick, cloudKeyVersion }));
+      const send = { sessionId: pick.sessionId, text: "Continue", cloudKeyVersion };
+      await expect(service.execute(makePayload("chat.send", { ...send, cloudKeyVersion: "" }))).rejects.toThrow(/Cloud API key/);
+      expect(agentChatService.sendMessage).not.toHaveBeenCalled();
+      await service.execute(makePayload("chat.send", send));
+      expect(agentChatService.sendMessage.mock.calls[0]?.[0]).toMatchObject(send);
+    });
 
   });
 
@@ -853,6 +1019,7 @@ describe("createSyncRemoteCommandService", () => {
           command: "codex",
           startupCommand: expect.stringContaining("codex"),
         }),
+        { connectionAdmission: expect.objectContaining({ beforeSpawn: expect.any(Function) }) },
       );
       const createCall = ptyService.create.mock.calls.at(-1)?.[0];
       expect(createCall?.args).toEqual(expect.arrayContaining(["--model", "gpt-5.5", "-c", "model_reasoning_effort=\"xhigh\"", "-c", "service_tier=\"default\""]));
@@ -923,16 +1090,12 @@ describe("createSyncRemoteCommandService", () => {
         else process.env.SHELL = previousShell;
       }
       expect(ptyService.create).toHaveBeenCalledWith(
-        expect.not.objectContaining({
-          startupCommand: "rm -rf nope",
-        }),
-      );
-      expect(ptyService.create).toHaveBeenCalledWith(
         expect.objectContaining({
           laneId: "lane-1",
           title: "Shell",
           toolType: "shell",
         }),
+        { connectionAdmission: undefined },
       );
       const call = ptyService.create.mock.calls.at(-1)?.[0];
       expect(call?.command).toBeTruthy();

@@ -22,7 +22,7 @@ import type {
   CloneProjectInput,
   WebCreateGithubRepoInput,
 } from "../../../shared/types";
-import { markExpected } from "../../../shared/expectedError";
+import { expectedErrorKind, markExpected } from "../../../shared/expectedError";
 import { parseRuntimeUpdateImpact, UNKNOWN_UPDATE_IMPACT } from "../../../shared/updateImpact";
 import {
   sameMachineKey,
@@ -34,7 +34,7 @@ import { isWebRuntimePinUnroutableError } from "./runtimePinGuard";
 import { browserAccountIsSignedIn, type BrowserAccountClient } from "../account/client";
 import { webAccountCloudApi } from "../account/cloudApi";
 import { AdeSyncError, type AdeSyncClient } from "../sync";
-import { WebMachineConnectSkipped, type WebMachineSessionManager } from "../workspace/WebMachineSessionManager";
+import { WebMachineConnectSkipped, type WebMachineChoice, type WebMachineSessionManager } from "../workspace/WebMachineSessionManager";
 import { createAdeWebAdapter, type AdeWebAdapter } from "./index";
 import { createReconnectHold } from "./reconnectHold";
 import { resolveMachinePresence } from "../../../shared/types/power";
@@ -67,6 +67,7 @@ import { THIS_MACHINE_ID } from "../../../shared/machineIdentity";
 import {
   getWebHostCapabilities,
   remotePinMachineName,
+  takenFromBrowser,
   WEB_HOST_CAPABILITIES,
   type WebHostCapabilities,
 } from "./hostCapabilities";
@@ -131,6 +132,27 @@ type WebWorkspaceState = {
 };
 
 const WORKSPACE_STORAGE_PREFIX = "ade-web:workspace:v1:";
+
+// Only this tab may retry, once, on its next load. A different route on
+// that load discards the retry. Background reconnects leave Home alone.
+const RESTORE_RETRY_KEY = "ade-web:restore-retry:v1";
+type RestoreRetry = { targetId: string; bindingKey: string | null };
+type PendingOpen = RestoreRetry & { seq: number; restoring: boolean };
+export type RestoreRetryPolicy = "home" | "chats" | "none";
+
+function takeRestoreRetry(accountKey: string): RestoreRetry | null {
+  try {
+    const raw = sessionStorage.getItem(RESTORE_RETRY_KEY);
+    if (!raw) return null;
+    sessionStorage.removeItem(RESTORE_RETRY_KEY);
+    const retry = JSON.parse(raw);
+    if (retry?.accountKey === accountKey && typeof retry.targetId === "string"
+      && (retry.bindingKey === null || typeof retry.bindingKey === "string")) return retry;
+  } catch {
+    // Storage is optional.
+  }
+  return null;
+}
 
 function projectInfo(project: {
   id: string;
@@ -237,13 +259,23 @@ export type FederatedWebAdapter = {
   getDisplayedTargetId(): string | null;
   getSelectedHubTargetId(): string | null;
   setSelectedHubTargetId(targetId: string | null): void;
-  activateHub(): void;
+  activateHub(options?: { passive?: boolean }): void;
+  /** Check whether another open, cancellation or account change took over while awaiting a machine. */
+  captureNavigation(): () => boolean;
   getSelectedChatsTargetId(): string | null;
   /** `adeCloud`: the binding of a tab bound to ADE Cloud, for `targetId` = `ADE_CLOUD_MACHINE_ID`. */
   openProject(targetId: string, projectId: string, adeCloud?: OpenProjectBinding | null): Promise<RemoteBinding>;
-  activateChats(targetId: string): Promise<void>;
+  /**
+   * Point the Chats surface at a machine: its target id, or the connect that
+   * resolves it. Give that connect `choice`: it then moves nothing by itself,
+   * so a replaced choice never becomes the active or remembered machine. The
+   * choice counts from this call, so a newer one (another machine, a project,
+   * Home) wins however late this machine answers. False when a newer choice or
+   * a sign-out replaced this one; rejects only when this one failed.
+   */
+  activateChats(target: string | ((choice: WebMachineChoice) => Promise<string>)): Promise<boolean>;
   forgetEnvironment(targetId: string): Promise<void>;
-  restore(): Promise<"project" | "chats" | null>;
+  restore(retryPolicy?: RestoreRetryPolicy): Promise<"project" | "chats" | null>;
   /** Why the last restore could not reopen its project, once; null when it did or there was none. */
   takeRestoreFailure(): { projectName: string; message: string } | null;
   subscribeActiveAdapter(listener: () => void): () => void;
@@ -265,6 +297,17 @@ export function createFederatedWebAdapter({
   openOwnedDeeplink?: (url: string) => Promise<boolean>;
 }): FederatedWebAdapter {
   let workspace = readWorkspaceState(accountKey);
+  let retry = takeRestoreRetry(accountKey);
+  const setRestoreRetry = (next: RestoreRetry | null) => {
+    if (retry === next) return;
+    retry = next;
+    try {
+      if (next) sessionStorage.setItem(RESTORE_RETRY_KEY, JSON.stringify({ accountKey, ...next }));
+      else sessionStorage.removeItem(RESTORE_RETRY_KEY);
+    } catch {
+      // A private browser may not keep anything across reloads.
+    }
+  };
   const fallbackAdapter = createAdeWebAdapter(fallbackClient, [], accountClient);
   const adaptersByBinding = new Map<string, {
     kind: "project" | "chats";
@@ -286,6 +329,7 @@ export function createFederatedWebAdapter({
   const activeAdapterListeners = new Set<() => void>();
 
   const persist = () => {
+    if (workspace.activeSurface !== "hub") setRestoreRetry(null);
     try {
       localStorage.setItem(`${WORKSPACE_STORAGE_PREFIX}${accountKey}`, JSON.stringify(workspace));
     } catch {
@@ -388,6 +432,8 @@ export function createFederatedWebAdapter({
     detach: (() => void) | null;
     /** The adapter it is attached to now. */
     adapter: AdeWebAdapter | null;
+    /** True once this subscription was detached or swapped off a previous adapter. */
+    needsResyncOnAttach?: boolean;
   };
   const durableSubscriptions = new Set<DurableSubscription>();
 
@@ -414,8 +460,53 @@ export function createFederatedWebAdapter({
     } catch {
       // A disposed adapter can throw on detach; the attachment dies with it.
     }
+    if (entry.adapter !== null) entry.needsResyncOnAttach = true;
     entry.detach = null;
     entry.adapter = null;
+  };
+
+  /** Extract `onResync` callback strictly from `agentChat.onEvent`, `chatLaunch.onEvent`, or `files.onChange` args. */
+  const resyncCallbackFromArgs = (path: PropertyKey[], args: readonly unknown[]): (() => void) | null => {
+    const ns = String(path[0] ?? "");
+    const member = String(path[path.length - 1] ?? "");
+    if (ns === "files" && member === "onChange") {
+      const listener = args[0];
+      if (typeof listener === "function") {
+        return () => {
+          (listener as (event: { workspaceId: string; type: "modified"; path: string; ts: string }) => void)({
+            workspaceId: "*",
+            type: "modified",
+            path: "",
+            ts: new Date().toISOString(),
+          });
+        };
+      }
+      return null;
+    }
+    if (member !== "onEvent") return null;
+    if (ns === "agentChat") {
+      const options = args[2];
+      if (options && typeof options === "object" && "onResync" in options) {
+        const cb = (options as { onResync?: unknown }).onResync;
+        if (typeof cb === "function") return cb as () => void;
+      }
+      return null;
+    }
+    if (ns === "chatLaunch") {
+      const candidate = args[2];
+      if (typeof candidate === "function") return candidate as () => void;
+      if (candidate && typeof candidate === "object" && "onResync" in candidate) {
+        const cb = (candidate as { onResync?: unknown }).onResync;
+        if (typeof cb === "function") return cb as () => void;
+      }
+    }
+    return null;
+  };
+
+  const clientIsReady = (client: AdeSyncClient | null): boolean => {
+    if (!client || typeof client.getStatus !== "function") return false;
+    const status = client.getStatus();
+    return status.state === "connected" && status.readiness === "ready";
   };
 
   /**
@@ -427,9 +518,26 @@ export function createFederatedWebAdapter({
   const reattachDurableSubscription = (entry: DurableSubscription): void => {
     const adapter = adapterForUnpinnedCall(entry.path);
     if (entry.detach && entry.adapter === adapter) return;
+    const shouldResync = entry.needsResyncOnAttach === true
+      || (entry.adapter !== null && entry.adapter !== adapter);
     detachDurableSubscription(entry);
     entry.detach = attachDurableSubscription(adapter, entry);
     entry.adapter = entry.detach ? adapter : null;
+    if (!entry.detach) {
+      entry.needsResyncOnAttach = true;
+      return;
+    }
+    entry.needsResyncOnAttach = false;
+    // When moving back onto a real adapter after a reconnect/fallback park, the
+    // new client may already be ready (so `whenReconnected` never sees a false->true
+    // edge). Trigger `onResync` once so mounted threads catch up immediately.
+    if (shouldResync && adapter !== fallbackAdapter) {
+      const targetId = [...adaptersByBinding.values()].find((item) => item.adapter === adapter)?.targetId ?? null;
+      const client = targetId ? manager.getClient(targetId) : null;
+      if (clientIsReady(client)) {
+        resyncCallbackFromArgs(entry.path, entry.args)?.();
+      }
+    }
   };
 
   /** Record a subscription and hand the caller an unsubscribe that outlives swaps. */
@@ -456,6 +564,10 @@ export function createFederatedWebAdapter({
     detach: (() => void) | null;
     /** The client it is attached through now. */
     client: unknown;
+    /** The adapter instance it is attached through now. */
+    adapter?: AdeWebAdapter | null;
+    /** True once this subscription was ever detached or waited for a missing client. */
+    needsResyncOnAttach?: boolean;
   };
   const pinnedSubscriptions = new Set<PinnedSubscription>();
 
@@ -465,23 +577,48 @@ export function createFederatedWebAdapter({
     } catch {
       // A disposed adapter can throw on detach; the attachment dies with it.
     }
+    if (entry.client !== null) entry.needsResyncOnAttach = true;
     entry.detach = null;
     entry.client = null;
+    entry.adapter = null;
   };
 
   const followPinnedSubscription = (entry: PinnedSubscription): void => {
     const client = manager.getClient(entry.binding.targetId) ?? null;
-    if (entry.detach && entry.client === client) return;
+    const currentAdapterForKey = adaptersByBinding.get(entry.binding.key)?.adapter ?? null;
+    if (
+      entry.detach
+      && entry.client === client
+      && (!currentAdapterForKey || entry.adapter === currentAdapterForKey)
+    ) {
+      return;
+    }
     detachPinnedSubscription(entry);
-    if (!client) return;
+    if (!client) {
+      entry.needsResyncOnAttach = true;
+      return;
+    }
     let adapter: AdeWebAdapter;
     try {
       adapter = adapterForBinding(entry.binding);
     } catch {
+      entry.needsResyncOnAttach = true;
       return;
     }
+    const shouldResync = entry.needsResyncOnAttach === true;
     entry.detach = attachDurableSubscription(adapter, entry);
     entry.client = entry.detach ? client : null;
+    entry.adapter = entry.detach ? adapter : null;
+    if (entry.detach) {
+      entry.needsResyncOnAttach = false;
+      // A re-attached pinned subscription on a freshly reconnected client that is
+      // ALREADY ready will not trigger `whenReconnected`'s false->true edge.
+      // Fire `onResync` immediately so the open thread re-subscribes and catches
+      // up instead of staying stuck until a full tab reload!
+      if (shouldResync && clientIsReady(client)) {
+        resyncCallbackFromArgs(entry.path, entry.args)?.();
+      }
+    }
   };
 
   const registerPinnedSubscription = (entry: PinnedSubscription): (() => void) => {
@@ -730,8 +867,31 @@ export function createFederatedWebAdapter({
   let activationsInFlight = 0;
   /** Every open takes the next number; only the latest binds the window. */
   let openSeq = 0;
+  /** Counts the ends of the account's session: a choice made before one never binds after it. */
+  let accountSessions = 0;
+  /** A press that opens something: it counts until a newer one, a Cancel or the end of the account's session. */
+  const newChoice = (seq = ++openSeq): WebMachineChoice => {
+    const session = accountSessions;
+    return { isCurrent: () => seq === openSeq && session === accountSessions };
+  };
   /** Why the last `restore` could not reopen its project (taken once by the shell). */
   let restoreFailure: { projectName: string; message: string } | null = null;
+  let pendingOpen: PendingOpen | null = null;
+  const endRestoreAtHome = () => {
+    activeBinding = null;
+    workspace = { ...workspace, activeBindingKey: null, activeSurface: "hub", selectedChatsTargetId: null };
+    setCurrentAdapter(fallbackAdapter);
+    manager.setProtectedTargetId(null);
+    persist();
+  };
+  const cancelPendingOpen = (targetId?: string) => {
+    if (!targetId || retry?.targetId === targetId) setRestoreRetry(null);
+    const current = pendingOpen?.seq === openSeq ? pendingOpen : null;
+    if (targetId && current?.targetId !== targetId) return;
+    ++openSeq;
+    // Otherwise a later manager snapshot can rebind the saved foreground.
+    if (current?.restoring) endRestoreAtHome();
+  };
 
   /**
    * The machine key and server-known name when this target is an ADE Cloud
@@ -800,7 +960,6 @@ export function createFederatedWebAdapter({
 
   /** Commits an account-answered resting binding (repository tab or machine-scoped resting folder) with no dial or wake. */
   const commitRestingBinding = (binding: RemoteBinding): RemoteBinding => {
-    ++openSeq;
     setCurrentAdapter(accountAnsweredAdapterFor(binding, { inheritActiveOrigin: false }));
     rememberBinding(binding);
     for (const listener of bindingListeners) listener(binding);
@@ -874,13 +1033,16 @@ export function createFederatedWebAdapter({
     targetId: string,
     projectId: string,
     adeCloud?: OpenProjectBinding | null,
+    restoreAttempt?: PendingOpen,
   ): Promise<RemoteBinding> => {
+    const attempt = restoreAttempt ?? { targetId, bindingKey: bindingKey(targetId, projectId), seq: ++openSeq, restoring: false };
+    const { seq } = attempt;
     if (isAdeCloudTargetId(targetId)) return openAdeCloudProject(projectId, adeCloud);
     if (savedChatsMachineKey(targetId) != null) return openRestingSavedMachineProject(targetId, projectId, adeCloud);
-    // A press during an open to a stalled machine replaces it: only the
-    // latest open binds the window, and a replaced one's late answer is
-    // handed back without binding anything.
-    const seq = ++openSeq;
+    // A switch to an existing tab can be cancelled by closing it, just like
+    // a restore. A new project won't be in the strip until its first open.
+    pendingOpen = attempt;
+    const choice = newChoice(seq);
     activationsInFlight += 1;
     try {
       // Opening a project on a resting DAEX Cloud computer NEVER wakes it: open
@@ -888,10 +1050,13 @@ export function createFederatedWebAdapter({
       // machine-scoped tab (`cloud-saved:<machineKey>`) that preserves computer
       // and project identity so saved chats and Wake actions still work.
       const sleeping = await sleepingCloudTarget(targetId);
+      // The manager would both dial and switch the host's active project.
+      // A check only after openProject returns is too late to prevent either.
+      if (seq !== openSeq) throw new AdeExpectedError("Project open cancelled.", "user");
       if (sleeping) {
         const resting = await restingCopyAdeCloudTab(targetId, projectId, adeCloud);
         if (resting) {
-          if (seq !== openSeq) return resting;
+          if (!choice.isCurrent()) return resting;
           return openAdeCloudProject(resting.projectId, resting);
         }
         const knownProject = manager.getSession(targetId)?.projects.find((entry) => entry.id === projectId);
@@ -911,13 +1076,13 @@ export function createFederatedWebAdapter({
           gitOriginUrl: (adeCloud?.kind === "remote" ? adeCloud.gitOriginUrl : null) ?? (knownProject ? gitOriginUrl(knownProject) : null),
           iconDataUrl: (adeCloud?.kind === "remote" ? adeCloud.iconDataUrl : null) ?? knownProject?.iconDataUrl ?? null,
         };
-        if (seq !== openSeq) return fallback;
+        if (!choice.isCurrent()) return fallback;
         return commitRestingBinding(fallback);
       }
-      const { project } = await manager.openProject(targetId, projectId);
+      const { project } = await manager.openProject(targetId, projectId, { choice });
       const info = projectInfo(project);
       const binding = bindingOfProject(targetId, project);
-      if (seq !== openSeq) return binding;
+      if (!choice.isCurrent()) return binding;
       // The guard has to span the commit, not just the await: binding the new
       // adapter can drive the client and the manager synchronously, and until
       // `rememberBinding` runs `activeBinding` still names the tab being left.
@@ -927,7 +1092,9 @@ export function createFederatedWebAdapter({
       for (const listener of projectListeners) listener(info);
       return binding;
     } finally {
+      if (!restoreAttempt && pendingOpen === attempt) pendingOpen = null;
       activationsInFlight -= 1;
+      manager.endChoice(choice);
     }
   };
 
@@ -1007,6 +1174,9 @@ export function createFederatedWebAdapter({
     },
     async setWindowProjectBindings(bindings: OpenProjectBinding[]) {
       const remoteBindings = bindings.filter((entry): entry is RemoteBinding => entry.kind === "remote");
+      const openingKey = pendingOpen?.bindingKey ?? retry?.bindingKey;
+      if (openingKey && workspace.openBindings.some((entry) => entry.key === openingKey)
+        && !remoteBindings.some((entry) => entry.key === openingKey)) cancelPendingOpen();
       workspace = {
         ...workspace,
         openBindings: remoteBindings,
@@ -1087,6 +1257,11 @@ export function createFederatedWebAdapter({
 
   const forgetEnvironment = async (targetId: string): Promise<void> => {
     await manager.forgetEnvironment(targetId);
+    forgetBindings(targetId);
+  };
+
+  const forgetBindings = (targetId: string): void => {
+    cancelPendingOpen(targetId);
     const removesActiveBinding =
       activeBinding?.targetId === targetId
       || workspace.openBindings.some(
@@ -1120,7 +1295,7 @@ export function createFederatedWebAdapter({
   const remoteRuntimeOverrides = {
     // The cover's Cancel: the open on its way binds nothing when it lands.
     cancelOpen() {
-      ++openSeq;
+      cancelPendingOpen();
     },
     async listTargets() {
       return getConnectionSnapshot().connections.map((entry) => entry.target);
@@ -1254,6 +1429,7 @@ export function createFederatedWebAdapter({
     openProject,
     async disconnect(targetId: string) {
       // The person's Disconnect: a repository tab that opens later leaves it off.
+      cancelPendingOpen(targetId);
       await manager.disconnectByUser(targetId);
       return { disconnected: true };
     },
@@ -1417,7 +1593,11 @@ export function createFederatedWebAdapter({
     async connect(machineKey: string, options?: MachineConnectOptions): Promise<MachineConnectResult> {
       const key = typeof machineKey === "string" ? machineKey.trim() : "";
       if (!key) return { ok: false, reason: "invalid", machineKey: "", message: `${BRAND.NAME} needs to know which computer to reach.` };
-      const listed = accountMachineFor(key);
+      let listed = accountMachineFor(key);
+      if (!listed) {
+        await accountClient.loadMachines().catch(() => undefined);
+        listed = accountMachineFor(key);
+      }
       if (!listed) {
         return { ok: false, reason: "not_in_account", machineKey: key, message: `That computer is no longer on your ${BRAND.NAME} account.` };
       }
@@ -1683,6 +1863,7 @@ export function createFederatedWebAdapter({
   };
   const webBots = createWebBots(
     {
+      accountClient,
       settings: createAccountSettingsNamespace(undefined, accountClient),
       signedIn: () => browserAccountIsSignedIn(accountClient.getSnapshot().state),
     },
@@ -1772,7 +1953,7 @@ export function createFederatedWebAdapter({
       }
       return null;
     },
-    projectOn: async (targetId, projectOrigin) => {
+    projectOn: async (targetId, projectOrigin, projectId) => {
       const accountProjects = readAccountProjectList().projects;
       const accountProjectMatchesOrigin = (accountProjectId: string | null | undefined): boolean => {
         if (!accountProjectId) return false;
@@ -1781,9 +1962,10 @@ export function createFederatedWebAdapter({
       };
       const find = (projects: readonly SyncMobileProjectSummary[] | undefined) => {
         const available = (projects ?? []).filter((project) => project.isAvailable);
-        const byOrigin = available.find((project) =>
-          sameRepositoryNow(normalizeGitRemoteIdentity(gitOriginUrl(project)), projectOrigin));
-        if (byOrigin) return byOrigin;
+        const byOrigin = available.find((project) => (!projectId || project.id === projectId)
+          && sameRepositoryNow(normalizeGitRemoteIdentity(gitOriginUrl(project)), projectOrigin));
+        // A named checkout is that one or none: the fallbacks below could give another.
+        if (byOrigin || projectId) return byOrigin;
         const byAccountProject = available.find((project) => accountProjectMatchesOrigin(project.accountProjectId));
         if (byAccountProject) return byAccountProject;
         // Dedicated cloud computer with a single hosted/unindexed checkout:
@@ -1819,10 +2001,16 @@ export function createFederatedWebAdapter({
     onChatOpened: captureCloudChatAutoOpened,
     onComputersChanged: () => {
       invalidateServerComputers();
-      void import("../../components/remoteTargets/useCloudMachines").then((module) => module.refreshCloudMachines());
+      void import("../../components/remoteTargets/useCloudMachines")
+        .then((module) => module.refreshCloudMachines())
+        .catch(() => undefined);
     },
   });
-  const cloudLaunchesAccountDispose = accountClient.onSessionCleared?.(() => cloudChatLaunches.reset());
+  const sessionClearDispose = accountClient.onSessionCleared?.(() => {
+    cancelPendingOpen();
+    ++accountSessions;
+    cloudChatLaunches.reset();
+  });
 
   const OVERRIDES: Readonly<Record<string, Readonly<Record<string, unknown>>>> = {
     chatLaunch: cloudChatLaunches.chatLaunch as unknown as Readonly<Record<string, unknown>>,
@@ -2016,7 +2204,7 @@ export function createFederatedWebAdapter({
         if (!client) return { supported: null, machineName };
         const descriptors = client.getCommandDescriptors();
         if (descriptors.length === 0) return { supported: null, machineName };
-        return { supported: descriptors.some((descriptor) => descriptor.action === action), machineName };
+        return { supported: takenFromBrowser(descriptors.find((descriptor) => descriptor.action === action)), machineName };
       }
       const activeCapabilities = getWebHostCapabilities(currentAdapter.ade);
       return activeCapabilities
@@ -2060,8 +2248,12 @@ export function createFederatedWebAdapter({
 
   manager.setProtectedTargetId(activeBinding?.targetId ?? null);
   const invalidationDispose = manager.subscribeEnvironmentInvalidation(
-    async ({ targetId }) => {
-      await forgetEnvironment(targetId);
+    async (invalidation) => {
+      if (!(await manager.forgetInvalidatedEnvironment(invalidation))) return;
+      // A new pairing can arrive between manager cleanup and this continuation.
+      const { targetId } = invalidation;
+      if (manager.listEnvironments().some((entry) => entry.envId === targetId)) return;
+      forgetBindings(targetId);
     },
   );
   managerDispose = manager.subscribe((snapshot) => {
@@ -2120,79 +2312,135 @@ export function createFederatedWebAdapter({
     for (const listener of projectListeners) listener(info);
   });
 
+  const getDisplayedTargetId = (): string | null => {
+    if (workspace.activeSurface === "hub") return null;
+    for (const entry of adaptersByBinding.values()) {
+      if (entry.adapter === currentAdapter) return entry.targetId;
+    }
+    return null;
+  };
+
   return {
     ade: surface,
     getOpenBindings: () => workspace.openBindings.slice(),
     getActiveBinding: () => activeBinding,
-    getDisplayedTargetId: () => {
-      if (workspace.activeSurface === "hub") return null;
-      for (const entry of adaptersByBinding.values()) {
-        if (entry.adapter === currentAdapter) return entry.targetId;
-      }
-      return null;
-    },
+    getDisplayedTargetId,
     getSelectedHubTargetId: () => workspace.selectedHubTargetId,
     setSelectedHubTargetId(targetId) {
       workspace = { ...workspace, selectedHubTargetId: targetId };
       persist();
     },
-    activateHub() {
+    activateHub(options) {
+      // Welcome also synchronizes on every machine snapshot while already home.
+      if (options?.passive && workspace.activeSurface === "hub") return;
       // The hub replaces an open still on its way, as a press of a tab does.
-      ++openSeq;
+      cancelPendingOpen();
+      if (workspace.activeSurface === "hub") return;
       setCurrentAdapter(fallbackAdapter);
       workspace = { ...workspace, activeSurface: "hub" };
       persist();
     },
     getSelectedChatsTargetId: () => workspace.selectedChatsTargetId,
+    captureNavigation() {
+      const seq = openSeq;
+      return () => openSeq === seq;
+    },
     async openProject(targetId, projectId, adeCloud) {
       return await openProject(targetId, projectId, adeCloud);
     },
-    async activateChats(targetId) {
-      ++openSeq;
-      await manager.connectEnvironment(targetId);
-      setCurrentAdapter(adapterForChats(targetId));
-      workspace = {
-        ...workspace,
-        selectedChatsTargetId: targetId,
-        activeBindingKey: null,
-        activeSurface: "chats",
-      };
-      manager.setProtectedTargetId(targetId);
-      persist();
-      activeBinding = null;
-      for (const listener of bindingListeners) listener(null);
-      for (const listener of projectListeners) listener(null);
+    async activateChats(target) {
+      const choice = newChoice();
+      activationsInFlight += 1;
+      try {
+        const targetId = typeof target === "string" ? target : await target(choice);
+        if (!choice.isCurrent()) return false;
+        if (!manager.activateLiveSession(targetId)) {
+          await manager.connectEnvironment(targetId, { choice });
+          if (!choice.isCurrent()) return false;
+          manager.activateLiveSession(targetId);
+        }
+        setCurrentAdapter(adapterForChats(targetId));
+        workspace = {
+          ...workspace,
+          selectedChatsTargetId: targetId,
+          activeBindingKey: null,
+          activeSurface: "chats",
+        };
+        manager.setProtectedTargetId(targetId);
+        persist();
+        activeBinding = null;
+        for (const listener of bindingListeners) listener(null);
+        for (const listener of projectListeners) listener(null);
+        return true;
+      } catch (error) {
+        // The person has moved on: a replaced choice has no failure to show.
+        if (!choice.isCurrent()) return false;
+        throw error;
+      } finally {
+        activationsInFlight -= 1;
+        manager.endChoice(choice);
+      }
     },
     forgetEnvironment,
-    async restore() {
+    async restore(retryPolicy = "home") {
       restoreFailure = null;
-      if (workspace.activeSurface === "chats" && workspace.selectedChatsTargetId) {
-        try {
-          await manager.connectEnvironment(workspace.selectedChatsTargetId);
-          setCurrentAdapter(adapterForChats(workspace.selectedChatsTargetId));
-          activeBinding = null;
-          return "chats";
-        } catch {
-          workspace = { ...workspace, activeSurface: "hub", selectedChatsTargetId: null };
-          manager.setProtectedTargetId(activeBinding?.targetId ?? null);
-          persist();
-          return null;
+      const pending = workspace.activeSurface === "hub" ? retry : null;
+      setRestoreRetry(null);
+      let binding = workspace.activeSurface === "project" ? activeBinding : null;
+      let targetId = workspace.activeSurface === "chats" ? workspace.selectedChatsTargetId : binding?.targetId;
+      if (pending) {
+        if (retryPolicy === "none" || (retryPolicy === "chats" && pending.bindingKey !== null)) return null;
+        targetId = pending.targetId;
+        if (pending.bindingKey !== null) {
+          binding = workspace.openBindings.find((entry) => entry.key === pending.bindingKey && entry.targetId === targetId) ?? null;
+          if (!binding) return null;
         }
       }
-      if (workspace.activeSurface !== "project") return null;
-      const binding = activeBinding;
-      if (!binding) return null;
-      try {
-        await openProject(binding.targetId, binding.projectId, binding);
-        return "project";
-      } catch (error) {
-        // The tab falls back to the welcome page; the shell says why.
-        restoreFailure = { projectName: binding.displayName, message: error instanceof Error ? error.message : String(error) };
-        activeBinding = null;
-        manager.setProtectedTargetId(null);
-        workspace = { ...workspace, activeBindingKey: null, activeSurface: "hub" };
-        persist();
+      if (!targetId) return null;
+      // A foreground connect clears Disconnect. Neither a reload nor its
+      // one retry is permission to do that.
+      const connection = manager.getConnectionSnapshot().connections.find((entry) => entry.target.id === targetId);
+      if (pending && !connection) return null;
+      if (connection?.reconnectBlocked === "disconnected") {
+        endRestoreAtHome();
         return null;
+      }
+      const attempt = { targetId, bindingKey: binding?.key ?? null, seq: ++openSeq, restoring: true };
+      pendingOpen = attempt;
+      try {
+        if (binding) {
+          await openProject(targetId, binding.projectId, binding, attempt);
+          return attempt.seq === openSeq ? "project" : null;
+        }
+        const choice = newChoice(attempt.seq);
+        try {
+          await manager.connectEnvironment(targetId, { choice });
+          if (!choice.isCurrent()) return null;
+          manager.activateLiveSession(targetId);
+        } finally {
+          manager.endChoice(choice);
+        }
+        setCurrentAdapter(adapterForChats(targetId));
+        activeBinding = null;
+        workspace = { ...workspace, activeSurface: "chats", selectedChatsTargetId: targetId, activeBindingKey: null };
+        manager.setProtectedTargetId(targetId);
+        persist();
+        return "chats";
+      } catch (error) {
+        if (attempt.seq !== openSeq) return null;
+        if (binding) {
+          restoreFailure = { projectName: binding.displayName, message: error instanceof Error ? error.message : String(error) };
+        }
+        const transient = expectedErrorKind(error) === "network"
+          || (error instanceof AdeSyncError && error.code === "timeout" && error.details === undefined);
+        if (!pending && transient && accountKey !== "signed-out"
+          && manager.listEnvironments().some((entry) => entry.envId === targetId)) {
+          setRestoreRetry({ targetId, bindingKey: attempt.bindingKey });
+        }
+        endRestoreAtHome();
+        return null;
+      } finally {
+        if (pendingOpen === attempt) pendingOpen = null;
       }
     },
     takeRestoreFailure() {
@@ -2205,9 +2453,11 @@ export function createFederatedWebAdapter({
       return () => activeAdapterListeners.delete(listener);
     },
     dispose() {
+      // A connect still on its way belongs to the account that is leaving.
+      ++openSeq;
       stopFollowingPublishedOrigins();
       webBots.dispose();
-      cloudLaunchesAccountDispose?.();
+      sessionClearDispose?.();
       cloudChatLaunches.dispose();
       invalidationDispose();
       managerDispose();

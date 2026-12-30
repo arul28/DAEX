@@ -85,9 +85,14 @@ import {
   type CloudLaneApprovalCardMetadata,
 } from "../../../shared/cloudLaneApprovalCard";
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
-import { permissionFieldsForLevel, SESSION_PERMISSION_FIELDS, type PermissionLevel } from "../../../shared/permissionLadder";
+import {
+  clampCliNativePermissionModes, clampGenericPermissionMode, permissionCeilingClamp,
+  permissionFieldsForLevel, SESSION_PERMISSION_FIELDS, type PermissionLevel,
+} from "../../../shared/permissionLadder";
+import { clampLaunchProfilePermissionMode, isLaunchProfile } from "../../../shared/cliLaunch";
+import { unattendedCloudCliRefusal } from "../../../shared/cloudSignIns";
 import { readRequestedWorkGroup, type SessionWorkGroup } from "../../../shared/workGroups";
-import { withoutLeadConfig } from "../../../shared/lead";
+import { withAgentMadeLead, withoutLeadConfig } from "../../../shared/lead";
 import { getErrorMessage } from "../shared/utils";
 import type { CloudLogger, CloudProvider } from "./cloudProvider";
 import type { CloudApiClient } from "../../../shared/cloudApiClient";
@@ -97,6 +102,8 @@ import { withBorrowedLead } from "../../../shared/cloudRunnerDeleteWords";
 import { clipReason, readApproval, record, text } from "./cloudActionArgs";
 import { buildCloudTierRequestActions } from "./cloudTierRequestActions";
 import { buildCloudRunnerActions } from "./cloudRunnerActions";
+import { moveCloudMachineOnServer } from "./cloudMachineCopy";
+import type { CloudRunnerLaneResolver } from "./cloudRunnerOwner";
 import type { CloudLaneLaunchBrainHost } from "./cloudLaneLaunchBrainHost";
 import type { CloudDiskGrowAnswer, CloudDiskGrowHost } from "./cloudDiskGrowHost";
 import { cloudKnownSize, cloudMemoryDownText, cloudNearestTier, cloudOfferedSize, cloudOlderShapeId, cloudSizeFields, cloudSizeIdOf, cloudSizeNoun, cloudSizeOfFields, cloudSizeOfWord, cloudTierRateLabel, isCloudTierId, type CloudSizeId, type CloudTier } from "../../../shared/cloudTiers";
@@ -112,6 +119,7 @@ import { buildSponsoredPickCard } from "../../../shared/sponsoredPick";
 import { buildCloudAccountStatus, type CloudAccountStatus } from "./cloudAccountStatus";
 import { captureCloudLaneAnalytics, type CloudLaneAnalyticsCapture } from "./cloudLaneAnalytics";
 import type { createCloudMachines } from "./cloudMachines";
+import { cancelPendingWakes, withPendingWake } from "./cloudPendingWakes";
 import { CLOUD_PHONE_MODELS, cloudPhoneDeviceOf, isCloudPhoneProviderChoice, type CloudPhoneDevice, type CloudPhoneProviderChoiceAnswer, CLOUD_PHONE_IDLE_MINUTES } from "../../../shared/cloudPhone";
 import type { CloudAlwaysAllowStore } from "./cloudAlwaysAllow";
 import type { CloudExternalApprovalRequester } from "./cloudExternalApprovalBroker";
@@ -188,7 +196,14 @@ export type CloudChatApprovals = {
    * the chat service can't tell (falls back to `{ kind: "chat", id: chatSessionId }`).
    */
   callerIdentity?: (chatSessionId: string) => Promise<CloudCallerIdentity | null>;
+  /** An automation that the person saved runs the chat, so it may spend without a card. */
   isAutomationRun(chatSessionId: string): Promise<boolean>;
+  /** Verified by the runtime holding the caller, never by a launch argument. */
+  isTrackedCli?(sessionId: string): Promise<boolean>;
+  /** Any automation runs the chat, also one that an agent saved, or the chat can't be read. */
+  runsInAutomation(chatSessionId: string): Promise<boolean>;
+  /** Includes descendants with no automation of their own. Never grants spending authority. */
+  unattendedCaller?(chatSessionId: string): Promise<boolean>;
   /** The chat is a subagent's (ADE started it under another chat). Unset where the chat service can't tell. */
   isSubagentChat?: (chatSessionId: string) => Promise<boolean>;
   /**
@@ -275,6 +290,14 @@ export type CloudAgentActionDeps = {
   } | null;
   /** True when a chat has been deleted while its borrowed runner is still starting (`cloudRunnerActions.ts`). */
   chatEnded?: ((chatSessionId: string) => boolean) | null;
+  /**
+   * Trusted host resolver from a requesting chat to its lane; null for a
+   * confirmed personal/non-lane chat, throws when unknown. Never taken from
+   * action arguments; used only to scope runner ownership, never permissions.
+   */
+  resolveRunnerLaneId?: CloudRunnerLaneResolver | null;
+  runnerSetupKey?: (laneId: string) => string;
+  registerRunnerMembership?: (chatId: string, laneId: string) => Promise<void>;
   /** The title of a chat or CLI session of any open project on this machine; null for one it doesn't hold. Opens no project. */
   chatTitle?: ((chatSessionId: string) => Promise<string | null>) | null;
   logger?: CloudLogger;
@@ -336,19 +359,41 @@ function withCallerAccess(
   create: ChatLaunchChatArgs["create"],
   callerLevel: PermissionLevel | null,
 ): ChatLaunchChatArgs["create"] {
-  if (callerLevel !== "full-auto" && callerLevel !== "auto") return create;
-  if (SESSION_PERMISSION_FIELDS.some((field) => create[field] != null) || create.cursorConfigValues != null) return create;
-  return { ...create, permissionMode: callerLevel, ...permissionFieldsForLevel(create.provider, callerLevel) };
+  if (!callerLevel) return create;
+  const named = SESSION_PERMISSION_FIELDS.some((field) => create[field] != null) || create.cursorConfigValues != null;
+  if (!named && (callerLevel === "full-auto" || callerLevel === "auto")) {
+    return { ...create, permissionMode: callerLevel, ...permissionFieldsForLevel(create.provider, callerLevel) };
+  }
+  // A detached helper has no parent grant on the new computer. Apply the same
+  // ceiling here, including the native fields that override the generic mode.
+  const clamp = permissionCeilingClamp(create, callerLevel);
+  const mode = clampGenericPermissionMode(create.permissionMode, callerLevel);
+  return { ...create, ...(mode ? { permissionMode: mode } : {}), ...clamp?.patch };
+}
+
+function withCallerCliAccess(
+  provider: ChatLaunchArgs["provider"],
+  cli: NonNullable<ChatLaunchArgs["cli"]>,
+  level: PermissionLevel | null,
+  caller: string | null,
+): NonNullable<ChatLaunchArgs["cli"]> {
+  if (!level || !isLaunchProfile(provider) || provider === "shell") return cli;
+  const child = caller && !cli.noParent && cli.orchestrationParentSessionId === caller && cli.spawnKind !== "peer";
+  const inherited = child && (level === "auto" || level === "full-auto")
+    && !cli.droidPermissionMode && !cli.musePermissionMode && !cli.devinPermissionMode ? level : "default";
+  const mode = clampGenericPermissionMode(cli.permissionMode ?? inherited, level) ?? "default";
+  return { ...cli, permissionMode: clampLaunchProfilePermissionMode(provider, mode), ...clampCliNativePermissionModes(cli, level) };
 }
 
 /**
  * Normalizes any explicit `workGroup`, strips CLI lineage control flags
- * (`noParent`), and strips `lead` for non-person callers from a cloud launch's
- * `chat.create` payload before storage.
+ * (`noParent`), and holds `lead` to what its caller may ask for (an agent's
+ * plain one, none from an automation) in a cloud launch's `chat.create`
+ * payload before storage.
  */
 function readCloudLaunchCreateWorkGroup(
   rawCreate: ChatLaunchChatArgs["create"],
-  options: { allowLead: boolean },
+  options: { leadBy: "person" | "agent" | "automation" },
 ): {
   create: ChatLaunchChatArgs["create"];
   noParent: boolean;
@@ -361,7 +406,9 @@ function readCloudLaunchCreateWorkGroup(
     ...rest
   } = rawCreate as ChatLaunchChatArgs["create"] & { noParent?: unknown };
   const requestedWorkGroup = readRequestedWorkGroup(rawWorkGroup);
-  const baseCreate: ChatLaunchChatArgs["create"] = options.allowLead ? rest : withoutLeadConfig(rest);
+  const baseCreate: ChatLaunchChatArgs["create"] = options.leadBy === "person"
+    ? rest
+    : options.leadBy === "agent" ? withAgentMadeLead(rest) : withoutLeadConfig(rest);
   return {
     create: {
       ...baseCreate,
@@ -455,17 +502,17 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
    * composer show. An account it couldn't read goes on: the server decides,
    * and an unattended agent is still refused for unknown hours in `approve()`.
    */
-  const newComputerCheck = async (sizeId: string | null = null, os: "mac" | null = null): Promise<CloudAccountState | null> => {
+  const newComputerCheck = async (sizeId: string | null = null, os: "mac" | null = null, personMessage = false): Promise<CloudAccountState | null> => {
     const account = await readAccount();
-    const block = cloudLaneStartBlock(account, { newLane: true, sizeId, os });
+    const block = cloudLaneStartBlock(account, { newLane: true, sizeId, os, personMessage });
     if (block) throw new AdeExpectedError(block.message, "user");
     return account;
   };
 
   /** A retry's account check: the hours only, as its replacement's disk is checked by the server once the failed computer is gone. */
-  const retryCheck = async (sizeId: string | null = null, os: "mac" | null = null): Promise<CloudAccountState | null> => {
+  const retryCheck = async (sizeId: string | null = null, os: "mac" | null = null, personMessage = false): Promise<CloudAccountState | null> => {
     const account = await readAccount();
-    const block = cloudLaneStartBlock(account, { newLane: false, sizeId, os });
+    const block = cloudLaneStartBlock(account, { newLane: false, sizeId, os, personMessage });
     if (block) throw new AdeExpectedError(block.message, "user");
     return account;
   };
@@ -566,12 +613,15 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       /** The computer runs already, with the person's yes to it: only where `deviceWork` runs is still theirs to say. */
       running?: boolean;
     },
+    stillWanted?: () => void,
   ): Promise<{ maker: CloudAgentMaker | null; choice: "confirm" | "alternative" }> => {
+    stillWanted?.();
     const noChatToAsk = () => new CloudDeclined(`${card.title} uses credits or deletes something, so it needs your yes, and ${BRAND.NAME} has no chat to ask you in. ${card.personPlace ?? "Run it from a DAEX chat, or do it in DAEX: Settings › DAEX Cloud, the lane's row."}`);
     const saveAlwaysAllowRule = async (rule: CloudAgentAlwaysAllowRule): Promise<"saved" | "full" | "failed"> => {
       const attempt = async (): Promise<"saved" | "full"> => {
         let full = false;
         await deps.alwaysAllow.update((current) => {
+          stillWanted?.();
           // Never overwrite the account's rules from this computer's own old copy.
           if (current.fallback === true) throw new Error("Could not read the always-allow rules from your account.");
           const existing = normalizeCloudAlwaysAllowRules(current.alwaysAllow);
@@ -583,11 +633,13 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       try {
         return await attempt();
       } catch (error) {
+        stillWanted?.();
         const code = (error as { code?: unknown } | null)?.code;
         if (code === "limits_changed") {
           try {
             return await attempt();
           } catch (retryError) {
+            stillWanted?.();
             logger.warn?.("cloud.always_allow_save_retry_failed", { error: getErrorMessage(retryError) });
             return "failed";
           }
@@ -615,6 +667,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     }
     const approvals = deps.approvals;
     const notice = (message: string) => {
+      stillWanted?.();
       if (chatSessionId && approvals) approvals.notice(chatSessionId, message);
       else logger.info?.("cloud.unattended_answer", { message });
     };
@@ -626,15 +679,23 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
         })
       : false);
     // Written on a new machine: who made it, so its chat may delete it later.
-    const maker: CloudAgentMaker = viaAdeMcp ? "mcp" : automation ? "automation" : "chat";
+    const maker: CloudAgentMaker = viaAdeMcp ? "mcp" : automation ? "automation"
+      : chatSessionId && await approvals?.isTrackedCli?.(chatSessionId) ? "cli" : "chat";
     if (level === "plan") {
       notice(`${BRAND.NAME} said no to "${card.title}" for this chat: plan mode changes nothing.`);
       throw new CloudDeclined(`${card.title}: declined, because this chat is in plan mode.`);
     }
     const work = card.deviceWork ?? null;
     const picks = work && chatSessionId && approvals && !externalCaller && !automation ? await deps.devicePicks?.(chatSessionId) ?? null : null;
-    // A running computer on their pick needs no look at the account.
+    // Already running means no new price, but a saved pick may be
+    // suspended by a later refusal. Check it before reusing this runner.
     if (card.running && (!work || !picks || picks.resolve({ kind: work.kind, chatSessionId, laneId: null })?.place === work.place)) {
+      if (work && picks) {
+        stillWanted?.();
+        await pauseAdeToolDeadline(() => picks.authorize({
+          kind: work.kind, chatSessionId, laneId: null, target: work.place, why: work.why ?? null, paid: false,
+        }));
+      }
       return { maker, choice: "confirm" };
     }
     const laneStart = card.laneStart ?? null;
@@ -667,6 +728,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
         })
       : null;
     if (work && picks) {
+      stillWanted?.();
       await pauseAdeToolDeadline(() => picks.authorize({
         kind: work.kind,
         chatSessionId,
@@ -745,6 +807,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       throw noChatToAsk();
     }
     const body = typeof card.body === "function" ? await card.body() : card.body;
+    stillWanted?.();
     const question = card.question?.trim() || `${card.title}?`;
     const projectLabel = shortCloudProjectLabel(normalizedProjectOrigin);
     const alwaysAllowOptions: CloudLaneApprovalAlwaysOption[] = laneStart && canUseAlwaysAllow && !matchedAlwaysAllow
@@ -868,10 +931,11 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
         throw new CloudDeclined(`${card.title}: ${BRAND.NAME} couldn't open the approval card (${getErrorMessage(error)}), so nothing was done.`);
       }
     }
+    // A late answer must not grant future starts after this one was stopped.
+    stillWanted?.();
     const answer = response.answers.decision?.[0] ?? "";
-    const approvedMaker: CloudAgentMaker = viaAdeMcp ? "mcp" : "chat";
     // The person said yes to an agent's ask: still an agent's new machine.
-    if (response.decision === "accept" && answer === "yes") return { maker: approvedMaker, choice: "confirm" };
+    if (response.decision === "accept" && answer === "yes") return { maker, choice: "confirm" };
     if (response.decision === "accept" && laneStart && isCloudLaneApprovalAlwaysValue(answer)) {
       if (response.byPerson !== true) {
         throw new CloudDeclined(`${card.title}: only your own click in ${BRAND.NAME} can save an always-allow rule, so nothing was saved or started.`);
@@ -920,9 +984,9 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
           notice(`Starting this lane once, but ${BRAND.NAME} couldn't save your always-allow choice to your account right now. Check Settings › ${BRAND.CLOUD_NAME}.`);
         }
       }
-      return { maker: approvedMaker, choice: "confirm" };
+      return { maker, choice: "confirm" };
     }
-    if (response.decision === "accept" && answer === "alternative" && card.alternative) return { maker: approvedMaker, choice: "alternative" };
+    if (response.decision === "accept" && answer === "alternative" && card.alternative) return { maker, choice: "alternative" };
     if (response.timedOut) throw new CloudDeclined(`${card.title}: nobody answered in 5 minutes, so nothing was done.`);
     // Closed with no answer: the chat's turn ended, or its computer stopped
     // or moved (a size change saves the work and stops the turns first). The
@@ -957,43 +1021,102 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     externalLaunchStarters.set(key, starter);
   };
 
-  const runAction = async (box: CloudMachine, action: Parameters<typeof deps.machines.run>[0]): Promise<CloudMachineActionResult> => {
-    const result = await deps.machines.run(action);
+  const wakeScope = () => deps.accountScope?.()?.trim() || deps.machines.run;
+  const runAction = async (box: CloudMachine, action: Parameters<typeof deps.machines.run>[0], beforeWake?: () => void): Promise<CloudMachineActionResult> => {
+    if (action.action === "sleep" || action.action === "delete") cancelPendingWakes(wakeScope(), box.instanceId, action.action);
+    const result = await deps.machines.run(action, { beforeWake });
+    beforeWake?.();
     if (!result.ok) throw new Error(result.message);
     return result;
   };
 
-  const summary = (box: CloudMachine, catalog: CloudCatalog) => ({
-    instanceId: box.instanceId,
-    name: box.name,
-    machineKey: box.machineKey,
-    os: box.os ?? "linux",
-    state: box.state,
-    ...(box.signedOut ? { signedOut: true as const } : {}),
-    type: box.type,
-    size: describeCloudMachineSize(box, catalog),
-    shape: box.shapeId,
-    hoursRate: box.hoursRate,
-    sleep: box.sleep,
-    pastDue: box.pastDue,
-    ...(box.runnerChatId ? { runnerChatId: box.runnerChatId } : {}),
-  });
+  const summary = (box: CloudMachine, catalog: CloudCatalog) => {
+    const runnerLaneId = typeof box.runnerLaneId === "string" && box.runnerLaneId.trim() ? box.runnerLaneId.trim() : null;
+    return {
+      instanceId: box.instanceId,
+      name: box.name,
+      machineKey: box.machineKey,
+      os: box.os ?? "linux",
+      state: box.state,
+      ...(box.signedOut ? { signedOut: true as const } : {}),
+      type: box.type,
+      size: describeCloudMachineSize(box, catalog),
+      shape: box.shapeId,
+      hoursRate: box.hoursRate,
+      sleep: box.sleep,
+      pastDue: box.pastDue,
+      // A lane-owned runner never exposes a chat owner; legacy rows stay per chat.
+      ...(runnerLaneId ? { runnerLaneId } : box.runnerChatId ? { runnerChatId: box.runnerChatId } : {}),
+      ...(typeof box.runnerGeneration === "number" ? { runnerGeneration: box.runnerGeneration } : {}),
+    };
+  };
+
+  const isBorrowedRunner = (box: CloudMachine): boolean => Boolean(
+    (typeof box.runnerChatId === "string" && box.runnerChatId.trim())
+    || (typeof box.runnerLaneId === "string" && box.runnerLaneId.trim()),
+  );
 
   /**
    * The size a resize names: `size`, a `cloudSizeWordOf` word, or `shape`, the
    * older way (`cloudOlderShapeId`: `4x8` or `large` of the computer's own
    * kind; a size's own id too). A resize keeps the kind, so the other kind's
-   * sizes are refused with where that change is made.
+   * sizes are refused with where that change is made, except a borrowed
+   * runner's explicit cross-kind resize, which routes through its move/request.
    */
-  const resizeTarget = (args: Record<string, unknown>, box: CloudMachine, catalog: CloudCatalog): CloudTier => {
+  const resizeTarget = (
+    args: Record<string, unknown>,
+    box: CloudMachine,
+    catalog: CloudCatalog,
+    options: { allowKindChange?: boolean } = {},
+  ): CloudTier => {
     const type = cloudInstanceType(cloudMachineKindOf(box.type));
     const shape = text(args, "shape");
     const word = text(args, "size") ?? cloudOlderShapeId(shape, type) ?? shape;
     if (!word) throw new AdeExpectedError("Pass the new size (--size medium, or --memory 16).", "user");
     const asked = cloudSizeOfWord(catalog, word, { type, cpu: box.resources?.cpu, memoryGb: box.resources?.memoryGb });
     if (!asked.size) throw new AdeExpectedError(asked.error, "user");
-    if (asked.size.type === type) return asked.size;
+    if (asked.size.type === type || options.allowKindChange) return asked.size;
     throw new AdeExpectedError(`${asked.size.label} is a ${cloudKindLabel(asked.size.type === "vm" ? "vm" : "box")} and this is a ${cloudKindLabel(cloudMachineKindOf(box.type))}. The lane moves to a new computer to change that: pick the size on it in Settings › ${BRAND.CLOUD_NAME}, or an agent asks with --request.`, "user");
+  };
+
+  /** A borrowed runner changing kinds runs ADE's existing server move when the provider offers it. */
+  const moveBorrowedRunner = async (
+    box: CloudMachine,
+    target: CloudTier,
+    shape: CloudShapeId,
+    lessMemory: string | null,
+  ): Promise<CloudMachineActionResult> => {
+    const lanes = deps.lanes;
+    if (!lanes) {
+      throw new AdeExpectedError(`${BRAND.NAME} can't reach your ${BRAND.NAME} account's lanes to move this runner. Sign in to ${BRAND.NAME}, then try again.`, "user");
+    }
+    const moved = await moveCloudMachineOnServer(
+      { client: () => lanes.client(), logger },
+      {
+        instanceId: box.instanceId,
+        machineKey: box.machineKey,
+        to: target.type === "vm" ? "vm" : "box",
+        shape,
+      },
+      () => {},
+    ).catch((error: unknown) => {
+      logger.warn?.("cloud.runner_move_failed", { instanceId: box.instanceId, error: getErrorMessage(error) });
+      throw new AdeExpectedError(`${BRAND.NAME} couldn't move "${box.name ?? box.instanceId}": ${getErrorMessage(error).replace(/\.$/, "")}.`, "user", { cause: error });
+    });
+    if (!moved) {
+      throw new AdeExpectedError(
+        `${BRAND.NAME} can't move a borrowed runner between Standard and Full on this ${BRAND.CLOUD_NAME} server right now. Use the ${BRAND.NAME} app to move it, or update ${BRAND.NAME} and try again.`,
+        "user",
+      );
+    }
+    const name = moved.name || box.name || box.instanceId;
+    const left = moved.sourceDeleted ? "" : ` The old computer is still there; delete it from Settings › ${BRAND.CLOUD_NAME}.`;
+    logger.info?.("cloud.runner_moved", { instanceId: box.instanceId, targetInstanceId: moved.instanceId, to: target.type, sourceDeleted: moved.sourceDeleted });
+    return {
+      ok: true,
+      blocker: null,
+      message: `${lessMemory ? `${lessMemory} ` : ""}Moved "${name}" to ${target.label}.${left}`,
+    };
   };
 
   const noLanes = (): never => {
@@ -1023,7 +1146,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     logger,
   });
 
-  // Borrowed DAEX Cloud runners scoped to the calling chat (`cloudRunnerActions.ts`).
+  // Borrowed DAEX Cloud runners scoped to the calling chat, or its resolved lane (`cloudRunnerActions.ts`).
   const runnerActions = buildCloudRunnerActions({
     accountScope: deps.accountScope,
     machines: deps.machines,
@@ -1038,6 +1161,11 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     declineError: (message) => new CloudDeclined(message),
     projectOriginUrl: deps.projectOriginUrl,
     chatEnded: deps.chatEnded,
+    resolveRunnerLaneId: deps.resolveRunnerLaneId ?? null,
+    runnerSetupKey: deps.runnerSetupKey,
+    registerRunnerMembership: deps.registerRunnerMembership,
+    requestSizeChange: async ({ approval, machine, size, reason }) =>
+      await tierRequests.actions.tier_request({ approval, machine, size, reason }),
     logger,
   });
 
@@ -1128,11 +1256,13 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
      * always-allow rules first. A computer already running or starting
      * skips the card (plan mode is still declined).
      */
-    async wake(rawArgs?: unknown) {
+    wake: (rawArgs?: unknown) => withPendingWake(wakeScope(), async (check) => {
       const args = record(rawArgs);
       const { box, all } = await resolveMachine(text(args, "machine"));
       const approval = readApproval(args);
       await outsideAgentCheck(approval, all.account);
+      const beforeWake = () => check(box.instanceId);
+      beforeWake();
       const name = box.name ?? box.instanceId;
       if (box.state === "running" || box.state === "starting") {
         if (approval.by === "agent" && !approval.viaAdeMcp && approval.chatSessionId && deps.approvals) {
@@ -1191,12 +1321,13 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
                 },
               }
             : {}),
-        });
+        }, beforeWake);
       }
       // An outside agent's wake says so, and the server refuses it on the free plan.
       const viaAdeMcp = approval.by === "agent" && approval.viaAdeMcp === true;
-      return await runAction(box, { instanceId: box.instanceId, action: "wake", ...(viaAdeMcp ? { origin: "mcp" as const } : {}) });
-    },
+      beforeWake();
+      return await runAction(box, { instanceId: box.instanceId, action: "wake", ...(viaAdeMcp ? { origin: "mcp" as const } : {}) }, beforeWake);
+    }),
 
     /**
      * `daex cloud sign-in <machine>`: a computer that lost its DAEX sign-in
@@ -1237,13 +1368,55 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       const { box } = await resolveMachine(text(args, "machine"));
       const refusal = cloudResizeRefusal(box);
       if (refusal) throw new AdeExpectedError(refusal, "user");
-      const target = resizeTarget(args, box, cloudCatalogOf(await readAccount()));
+      if (box.runnerBusy) throw new AdeExpectedError("This runner is changing size. Try again when it finishes.", "user");
+      const borrowedRunner = isBorrowedRunner(box);
+      const catalog = cloudCatalogOf(await readAccount());
+      const target = resizeTarget(args, box, catalog, { allowKindChange: borrowedRunner });
       const shape = cloudShapeFor(target);
       if (!shape) throw new AdeExpectedError(`${BRAND.NAME} can't make that size.`, "user");
-      if (target.cpu === box.resources?.cpu && target.memoryGb === box.resources.memoryGb) throw new AdeExpectedError(`It's already ${target.label}.`, "user");
+      const currentType = cloudInstanceType(cloudMachineKindOf(box.type));
+      const crossKind = target.type !== currentType;
+      if (!crossKind && target.cpu === box.resources?.cpu && target.memoryGb === box.resources.memoryGb) {
+        throw new AdeExpectedError(`It's already ${target.label}.`, "user");
+      }
       const lessMemory = cloudMemoryDownText(box.resources?.memoryGb, target);
-      const account = await hoursCheck({ kind: cloudMachineKindOf(box.type), shape: shape.id });
+      const targetKind: CloudMachineKind = target.type === "vm" ? "vm" : "box";
+      const account = await hoursCheck({ kind: targetKind, shape: shape.id });
       const approval = readApproval(args);
+      if (crossKind && borrowedRunner) {
+        if (approval.by === "person") return await moveBorrowedRunner(box, target, shape.id, lessMemory);
+        const approvals = deps.approvals;
+        const chatSessionId = approval.chatSessionId;
+        const automation = approval.automation === true
+          || (Boolean(chatSessionId && approvals) && await approvals!.isAutomationRun(chatSessionId!).catch((error: unknown) => {
+            logger.warn?.("cloud.automation_run_read_failed", { chatSessionId, error: getErrorMessage(error) });
+            return false;
+          }));
+        const chatCard = !automation && !approval.viaAdeMcp && !approval.viaCli
+          && Boolean(chatSessionId && approvals && typeof approvals.postCard === "function");
+        if (chatCard) {
+          const title = `Move "${box.name ?? box.instanceId}" to ${target.label}`;
+          if ((await approvals!.permissionLevel(chatSessionId!)) === "plan") {
+            approvals!.notice(chatSessionId!, `${BRAND.NAME} said no to "${title}" for this chat: plan mode changes nothing.`);
+            throw new CloudDeclined(`${title}: declined, because this chat is in plan mode.`);
+          }
+          return await tierRequests.actions.tier_request({
+            approval,
+            machine: box.instanceId,
+            size: target.id,
+            reason: text(args, "reason") ?? `The agent asked to move it to ${target.label} with cloud.resize.`,
+          });
+        }
+        // An outside caller without a chat keeps its native approval card gate; an automation or unattended agent is still refused.
+        await approve(approval, {
+          action: "spend",
+          title: `Move "${box.name ?? box.instanceId}" to ${target.label}`,
+          body: `${lessMemory ? `${lessMemory} ` : ""}It moves to a new computer: files and saved chats come along, running chats, terminals and processes stop, and the old computer is deleted once its files are there. ${describeCloudHoursUse(targetKind, shape.id, cloudCatalogOf(account), cloudUnitWords(account))}`,
+          confirm: "Move it",
+          tierChange: true,
+        });
+        return await moveBorrowedRunner(box, target, shape.id, lessMemory);
+      }
       await approve(approval, {
         action: "spend",
         title: `Resize "${box.name ?? box.instanceId}" to ${target.label}`,
@@ -1273,11 +1446,6 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       const requestedAt = Date.now();
       const args = record(rawArgs);
       const asked = record(args.launch) as unknown as ChatLaunchArgs;
-      // A CLI session needs a window to start its terminal in, which a brain
-      // doesn't have: it starts from the ADE app.
-      if (asked.kind === "cli") {
-        throw new AdeExpectedError(`A CLI session on ${BRAND.CLOUD_NAME} starts from the ${BRAND.NAME} app. Here, start a chat (daex chat create --machine cloud) or the lane alone (daex lanes create --machine cloud).`, "user");
-      }
       // No size asked for: the size the person saved for new lanes, then Small.
       // That is ADE's default for this launch, so ADE may move it up when its
       // setup needs more memory (`CLOUD_AUTO_SIZE_STEPS`); a size asked for stays.
@@ -1300,12 +1468,29 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       const approval = readApproval(args);
       const chatSessionId = approval.by === "agent" ? approval.chatSessionId : null;
       const callerLevel = chatSessionId ? (await deps.approvals?.permissionLevel(chatSessionId)) ?? null : null;
-      const createWorkGroup = asked.chat?.create
-        ? readCloudLaunchCreateWorkGroup(asked.chat.create, { allowLead: approval.by === "person" })
+      // A chat's own command does not say that an automation runs it.
+      const byAutomation = approval.by === "agent" && (approval.automation
+        || (chatSessionId != null && asked.kind !== "lane" && deps.approvals != null
+          && await deps.approvals.runsInAutomation(chatSessionId)));
+      const unattended = byAutomation || Boolean(chatSessionId && asked.kind !== "lane" && await deps.approvals?.unattendedCaller?.(chatSessionId));
+      const cli = asked.kind === "cli" ? asked.cli ?? { permissionMode: "default" as const } : undefined;
+      const cliGroup = cli ? readRequestedWorkGroup(cli.workGroup) : undefined;
+      const createWorkGroup = !cli && asked.chat?.create
+        ? readCloudLaunchCreateWorkGroup(asked.chat.create, {
+          leadBy: approval.by === "person" ? "person" : byAutomation ? "automation" : "agent",
+        })
         : null;
       const launch: ChatLaunchArgs = {
         ...asked,
-        ...(asked.chat && createWorkGroup ? { chat: { ...asked.chat, create: withCallerAccess(createWorkGroup.create, callerLevel) } } : {}),
+        ...(cli ? { cli: {
+          ...withCallerCliAccess(asked.provider, cli, callerLevel, chatSessionId),
+          workGroup: cliGroup,
+          ...(unattended ? { inheritedUnattended: true as const } : {}),
+        } } : {}),
+        ...(asked.chat && createWorkGroup ? { chat: { ...asked.chat, create: {
+          ...withCallerAccess(createWorkGroup.create, callerLevel),
+          ...(unattended ? { inheritedUnattended: true as const } : {}),
+        } } } : {}),
         cloud: { ...cloudSizeFields(size), sizeChoice: sizeDefaulted ? "default" : "picked", ...(mac ? { os: "mac" as const } : {}) },
         // Who makes the lane, from the runtime's word on the caller, never the
         // caller's own; the cloud computer's brain records it on the lane.
@@ -1359,7 +1544,12 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       }
       const problem = saved ? null : cloudLaneLaunchStartRefusal({ args: launch, originUrl: startArgs.originUrl })?.message ?? null;
       if (problem) throw new AdeExpectedError(problem, "user");
-      const account = saved ? await retryCheck(startSize, startsMac ? "mac" : null) : await newComputerCheck(startSize, startsMac ? "mac" : null);
+      if (!saved && unattended && launch.kind === "cli") {
+        const refusal = unattendedCloudCliRefusal(launch.provider, launch.cli);
+        if (refusal) throw new AdeExpectedError(refusal, "user");
+      }
+      const personMessage = approval.by === "person" && !startsLaneOnly && Boolean(saved?.prompt?.text?.trim() || launch.prompt?.trim() || launch.attachments?.length);
+      const account = await (saved ? retryCheck : newComputerCheck)(startSize, startsMac ? "mac" : null, personMessage);
       await outsideAgentCheck(approval, account);
       const repoLabel = startArgs.originUrl ? shortCloudProjectLabel(startArgs.originUrl) : null;
       const laneLabel = typeof launch.laneName === "string" && launch.laneName.trim() ? launch.laneName.trim() : null;
@@ -1376,18 +1566,18 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       const startCloudLaunch = async (madeByAgent: CloudAgentMaker | null) => {
         const canInheritWorkGroup = !existing
           && !laneOnly
-          && Boolean(launch.chat?.create)
+          && Boolean(launch.kind === "cli" ? launch.cli : launch.chat?.create)
           && approval.by === "agent"
           && Boolean(chatSessionId)
           && !approval.automation
           && !approval.viaAdeMcp
-          && !createWorkGroup?.noParent
-          && createWorkGroup?.requestedWorkGroup === undefined
+          && !(cli ? cli.noParent : createWorkGroup?.noParent)
+          && (cli ? cliGroup : createWorkGroup?.requestedWorkGroup) === undefined
           && typeof deps.approvals?.planWorkGroup === "function";
         const runStart = async () => {
           let launchForStart = launch;
           let plannedWorkGroup: { group: SessionWorkGroup; createdForParent: boolean } | null = null;
-          if (canInheritWorkGroup && chatSessionId && launch.chat?.create) {
+          if (canInheritWorkGroup && chatSessionId) {
             const isAutomation = await deps.approvals!.isAutomationRun(chatSessionId).catch((error: unknown) => {
               logger.warn?.("cloud.lane_launch_automation_check_failed", { chatSessionId, error: getErrorMessage(error) });
               return true;
@@ -1397,7 +1587,9 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
                 logger.warn?.("cloud.lane_launch_work_group_plan_failed", { chatSessionId, error: getErrorMessage(error) });
                 return null;
               });
-              if (plannedWorkGroup?.group) {
+              if (plannedWorkGroup?.group && launch.kind === "cli" && launch.cli) {
+                launchForStart = { ...launch, cli: { ...launch.cli, workGroup: plannedWorkGroup.group } };
+              } else if (plannedWorkGroup?.group && launch.chat?.create) {
                 launchForStart = {
                   ...launch,
                   chat: {
@@ -1437,8 +1629,8 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
         const offer = cloudMacOfferOf(account);
         if (!offer) throw new AdeExpectedError(`${BRAND.CLOUD_NAME} doesn't offer a Mac on this account. Start the lane on Linux.`, "user");
         // A provider the server lists as not running on a Mac is refused before the question, in its words.
-        const macProvider = startsLaneOnly ? null : launch.chat?.create?.provider ?? null;
-        const providerRefusal = cloudMacProviderRefusal(offer, macProvider, "chat");
+        const macProvider = startsLaneOnly ? null : launch.chat?.create?.provider ?? launch.provider ?? null;
+        const providerRefusal = cloudMacProviderRefusal(offer, macProvider, launch.kind === "cli" ? "cli" : "chat");
         if (providerRefusal) throw new AdeExpectedError(providerRefusal, "user");
         const macRate = cloudMacRateText(offer, cloudUnitWords(account), cloudAdsViewOf(account));
         const macSpecsLine = `${offer.cpu} CPU, ${offer.memoryGb} GB, ${offer.driveGb} GB drive · ${macRate}`;
@@ -1784,24 +1976,32 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
             return null;
           })
         : null;
+      const laneOwnedRunner = Boolean(box.runnerLaneId?.trim());
       await approve(approval, {
         action: "delete",
         title: `Delete "${box.name ?? box.instanceId}"`,
         body: async () => withBorrowedLead(
-          box.runnerChatId ? null : await laneVerbs.borrowedLeadOfComputer("computer", { instanceId: box.instanceId, machineKey: box.machineKey, laneId: (box as CloudLaneMachine).lane?.laneId ?? null }),
-          `${BRAND.NAME} deletes it on ${BRAND.CLOUD_NAME} and removes it from your computers. Everything on its disk is gone for good: repos, lanes, and any work not pushed.`,
+          box.runnerChatId || box.runnerLaneId ? null : await laneVerbs.borrowedLeadOfComputer("computer", { instanceId: box.instanceId, machineKey: box.machineKey, laneId: (box as CloudLaneMachine).lane?.laneId ?? null }),
+          laneOwnedRunner
+            ? `${BRAND.NAME} deletes the ${BRAND.CLOUD_NAME} computer this lane shares and removes it from your computers. Every chat and agent in the lane loses it. Everything on its disk is gone for good: repos, lanes, work not pushed, and anything they saved only there.`
+            : `${BRAND.NAME} deletes it on ${BRAND.CLOUD_NAME} and removes it from your computers. Everything on its disk is gone for good: repos, lanes, and any work not pushed.`,
         ),
         confirm: "Delete it",
-        madeByThisChat: approval.by === "agent" && approval.chatSessionId != null
+        // A lane-owned runner belongs to the whole lane, not one chat: only the person approves deleting it.
+        madeByThisChat: !laneOwnedRunner && approval.by === "agent" && approval.chatSessionId != null
           // Or it borrowed it: a chat that moved has a new id, which only the link knows.
           && (instance?.[CLOUD_MADE_BY_CHAT_METADATA] === approval.chatSessionId || box.runnerChatId === approval.chatSessionId),
       });
-      return await runAction(box, {
+      cancelPendingWakes(wakeScope(), box.instanceId, "delete");
+      const result = await deps.machines.run({
         instanceId: box.instanceId,
         action: "delete",
         machineKey: box.machineKey,
-        who: approval.by === "agent" && approval.chatSessionId ? `chat ${approval.chatSessionId}` : null,
+        who: laneOwnedRunner ? null : (approval.by === "agent" && approval.chatSessionId ? `chat ${approval.chatSessionId}` : null),
       });
+      if (result.ok) return result;
+      const laneId = result.notSaved ? (box as CloudLaneMachine).lane?.laneId : null;
+      throw new Error(laneId ? `${result.message} Nothing was deleted. To delete the lane without a copy: daex cloud lanes delete ${laneId} --without-copy` : result.message);
     },
 
     /** Moves the computer to ADE's current image: it restarts, running work stops. */
@@ -1888,8 +2088,11 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     },
   };
   const approvePhoneStart = async (args: {
+    check?: () => void;
     approval: CloudApproval;
     device?: CloudPhoneDevice | null;
+    /** A Simulator build on a cloud Mac: it uses credits of its own, also beside a phone that runs. */
+    build?: boolean;
     projectOrigin?: string | null;
     why?: string | null;
   }): Promise<void> => {
@@ -1905,9 +2108,9 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     const projectOrigin = args.projectOrigin ?? deps.projectOriginUrl?.() ?? null;
     await approve(args.approval, {
       action: "spend",
-      title: `Start the ${BRAND.CLOUD_NAME} iPhone`,
-      body: `${BRAND.NAME} starts a ${BRAND.CLOUD_NAME} iPhone (${model.label}). It uses ${rateText}, billed by the second, and stops by itself after ${CLOUD_PHONE_IDLE_MINUTES} minutes with no input (5 on some phones); those minutes count.`,
-      confirm: "Start the iPhone",
+      title: args.build ? `Build on ${BRAND.CLOUD_NAME}` : `Start the ${BRAND.CLOUD_NAME} iPhone`,
+      body: args.build ? `${BRAND.NAME} builds the app on a cloud Mac, then starts a ${BRAND.CLOUD_NAME} iPhone (${model.label}) if this command needs one. The build and the iPhone each use ${rateText}, billed by the second.` : `${BRAND.NAME} starts a ${BRAND.CLOUD_NAME} iPhone (${model.label}). It uses ${rateText}, billed by the second, and stops by itself after ${CLOUD_PHONE_IDLE_MINUTES} minutes with no input (5 on some phones); those minutes count. If the app builds on a cloud Mac first, the build uses the same price.`,
+      confirm: args.build ? "Build the app" : "Start the iPhone",
       newMachine: true,
       phoneStart: true,
       deviceWork: { kind: "ios", place: DEVICE_PLACE_CLOUD_IPHONE, why: args.why ?? null },
@@ -1919,7 +2122,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
         detailLine: null,
         macOffered: false,
       },
-    });
+    }, args.check);
   };
 
   return { actions, approvePhoneStart };

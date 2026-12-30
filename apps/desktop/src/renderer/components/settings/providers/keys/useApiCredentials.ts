@@ -18,6 +18,7 @@ import type {
 import { providerActionMessage } from "../providerErrorMessage";
 import type { OpenProjectBinding } from "../../../../../shared/types";
 import { useSettingsMachineScope } from "../../SettingsMachineScope";
+import { isWebClientMode } from "../../../../lib/webClientMode";
 import { isAdeAvailable } from "../../../../lib/adeAvailability";
 
 function bridge() {
@@ -71,15 +72,24 @@ export function useApiCredentials(providers: readonly string[]): ApiCredentialsS
     };
   }, []);
 
+  // Web may add, but never overwrite a stored key. Claude and Codex expose summaries.
+  const webProviderKey = isWebClientMode() && (key === "anthropic" || key === "openai") ? key : null;
   const reload = useCallback(async () => {
     const api = bridge();
-    if (!api) {
+    const list = webProviderKey === "anthropic"
+      ? window.ade.ai.listClaudeApiKeys
+      : webProviderKey === "openai"
+        ? (window.ade.ai.listProviderApiKeys
+            ? (target: OpenProjectBinding | null) => window.ade.ai.listProviderApiKeys!("openai", target)
+            : undefined)
+        : api ? (target: OpenProjectBinding | null) => api.list({}, target) : undefined;
+    if (!list) {
       setBridgeMissing(true);
       setLoading(false);
       return;
     }
     try {
-      const rows = await api.list({}, pinRef.current);
+      const rows = await list(pinRef.current);
       if (!aliveRef.current) return;
       setCredentials(rows.filter((row) => wanted.has(row.provider)));
       setError(null);
@@ -89,7 +99,7 @@ export function useApiCredentials(providers: readonly string[]): ApiCredentialsS
     } finally {
       if (aliveRef.current) setLoading(false);
     }
-  }, [pinKey, wanted]);
+  }, [pinKey, wanted, webProviderKey]);
 
   useEffect(() => {
     setLoading(true);
@@ -98,10 +108,11 @@ export function useApiCredentials(providers: readonly string[]): ApiCredentialsS
 
   const store = useCallback(async (args: ApiCredentialStoreArgs) => {
     const api = bridge();
-    if (!api) throw new Error("This window cannot save API keys.");
-    await api.store(args, pin);
+    if (webProviderKey && window.ade.ai.addProviderApiKey) await window.ade.ai.addProviderApiKey(args, pin);
+    else if (api) await api.store(args, pin);
+    else throw new Error("This window cannot save API keys.");
     await reload();
-  }, [pin, reload]);
+  }, [pin, reload, webProviderKey]);
 
   const remove = useCallback(async (provider: string, credentialId: string) => {
     const api = bridge();

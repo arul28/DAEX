@@ -504,6 +504,9 @@ function(inputArg) {
   ].join(",");
   const normalizeText = (value) => String(value || "").replace(/\s+/g, " ").trim();
   const lowerText = (value) => normalizeText(value).toLowerCase();
+  // Empty rendered text can mean all descendants are hidden. Only fall back
+  // to textContent for elements without innerText (for example, SVG).
+  const renderedText = (node) => node.innerText ?? node.textContent;
   const arrayEquals = (left, right) => {
     if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
     return left.every((entry, index) => entry === right[index]);
@@ -618,16 +621,34 @@ function(inputArg) {
     }
     return false;
   };
-  const isVisuallyHiddenNode = (node, ctx) => {
-    if (!node || node.nodeType !== Node.ELEMENT_NODE) return false;
+  const hidesText = (node, ctx) => {
     const style = computedStyleFor(node, ctx);
-    if (!style || style.display === "none" || style.visibility === "hidden" || Number(style.opacity || "1") <= 0.01) return true;
-    const rect = rectFor(node, ctx);
-    if (!rect || rect.width <= 0 || rect.height <= 0) return true;
-    if (rect.width <= 1.5 && rect.height <= 1.5 && style.overflow === "hidden") return true;
+    return !style || style.display === "none" || style.visibility === "hidden" || Number(style.opacity || "1") <= 0.01;
+  };
+  const clipsText = (node, ctx) => {
+    const style = computedStyleFor(node, ctx);
     if (style.clip === "rect(0px, 0px, 0px, 0px)") return true;
     if (typeof style.clipPath === "string" && /inset\(\s*50%/i.test(style.clipPath)) return true;
+    if (style.overflow !== "hidden") return false;
+    const rect = rectFor(node, ctx);
+    return rect && rect.width <= 1.5 && rect.height <= 1.5;
+  };
+  // A zero-size ancestor can still have visible children, but a clipped
+  // ancestor hides them even when they have their own full-size boxes.
+  const inHiddenSubtree = (node, ctx, allowClipped = false) => {
+    for (let el = node; el; el = el.parentElement) {
+      if (el.hasAttribute("inert") || hidesText(el, ctx) || (!allowClipped && clipsText(el, ctx))) return true;
+    }
     return false;
+  };
+  const isVisuallyHiddenNode = (node, ctx) => {
+    if (!node || node.nodeType !== Node.ELEMENT_NODE) return false;
+    if (hidesText(node, ctx)) return true;
+    const style = computedStyleFor(node, ctx);
+    // Neither display:contents nor a line break needs a box to affect text.
+    if (style.display === "contents" || node.tagName === "BR") return false;
+    const rect = rectFor(node, ctx);
+    return !rect || rect.width <= 0 || rect.height <= 0 || clipsText(node, ctx);
   };
   const pseudoContentFor = (node, ctx) => {
     if (!node || node.nodeType !== Node.ELEMENT_NODE) return "";
@@ -645,7 +666,7 @@ function(inputArg) {
   };
   const walkVisibleText = (node, opts) => {
     const doc = node.ownerDocument || document;
-    const { ctx, exclude, skipHidden } = opts;
+    const { ctx, exclude, isHidden } = opts;
     const view = ctx ? null : (doc && doc.defaultView ? doc.defaultView : window);
     const parts = [];
     const visit = (current, depth) => {
@@ -657,7 +678,7 @@ function(inputArg) {
       if (current.nodeType !== Node.ELEMENT_NODE) return;
       if (depth > 0) {
         if (current.hasAttribute("inert")) return;
-        if (skipHidden && isVisuallyHiddenNode(current, ctx)) return;
+        if (isHidden?.(current, ctx)) return;
       }
       if (current.tagName === "BR") {
         parts.push(" ");
@@ -679,7 +700,7 @@ function(inputArg) {
   };
   const visibleOwnText = (node, ctx) => {
     if (!node || node.nodeType !== Node.ELEMENT_NODE) return "";
-    const text = normalizeText(walkVisibleText(node, { ctx, exclude: null, skipHidden: true }));
+    const text = normalizeText(walkVisibleText(node, { ctx, isHidden: isVisuallyHiddenNode }));
     if (text) return text;
     return pseudoContentFor(node, ctx);
   };
@@ -831,18 +852,28 @@ function(inputArg) {
       .filter(Boolean)
       .join(" ");
   };
+  const labelContext = (node) => ({ win: node.ownerDocument?.defaultView || window, offsetX: 0, offsetY: 0 });
+  // Native labels can contain a hidden status or an editor's current value.
+  // An explicit aria-labelledby reference is a separate accessible name.
+  const nativeLabelText = (label, exclude = null) => {
+    if (!label) return "";
+    const ctx = labelContext(label);
+    // A clipped screen-reader label still names its field.
+    if (inHiddenSubtree(label, ctx, true)) return "";
+    return normalizeText(walkVisibleText(label, { ctx, exclude, isHidden: hidesText }));
+  };
   const wordsDisjoint = (a, b) => {
     const wa = new Set(lowerText(a).match(/[a-z0-9]{2,}/g) || []);
     const wb = lowerText(b).match(/[a-z0-9]{2,}/g) || [];
     if (!wa.size || !wb.length) return false;
     return !wb.some((w) => wa.has(w));
   };
-  const labelFor = (node, ctx, precomputedOwnText) => {
+  const labelFor = (node, { ctx, precomputedOwnText, inferFromSiblings = true } = {}) => {
     const id = node.getAttribute("id");
-    const explicitLabel = id ? normalizeText(findLabelForId(node, id)?.textContent) : "";
+    const explicitLabel = id ? nativeLabelText(findLabelForId(node, id)) : "";
     const label = node.closest("label");
     const textEditor = node.localName === "textarea" || isContentEditableNode(node);
-    const implicitLabel = normalizeText(textEditor && label ? textOutsideInert(label, node) : label?.textContent);
+    const implicitLabel = nativeLabelText(label, textEditor ? node : null);
     const ariaLabel = normalizeText(node.getAttribute("aria-label"));
     const tag = node.tagName ? node.tagName.toLowerCase() : "";
     const role = String(node.getAttribute("role") || "").toLowerCase();
@@ -863,18 +894,19 @@ function(inputArg) {
     // (or when the bare input has no accessible name at all).
     const labelledBy = labelledByText(node);
     const isFieldControl = tag === "input" || tag === "textarea" || tag === "select";
+    const fieldCtx = ctx || (isFieldControl ? labelContext(node) : null);
     const isVisibleSibling = (el) => Boolean(
       el
       && el.nodeType === Node.ELEMENT_NODE
       && !el.hasAttribute("inert")
-      && (!ctx || !isVisuallyHiddenNode(el, ctx)),
+      && !isVisuallyHiddenNode(el, fieldCtx),
     );
-    if (isFieldControl && !explicitLabel && !implicitLabel && !labelledBy && node.parentElement) {
+    if (inferFromSiblings && isFieldControl && !explicitLabel && !implicitLabel && !labelledBy && node.parentElement) {
       const parent = node.parentElement;
       if (parent.children && parent.children.length === 2) {
         const sibling = parent.children[0] === node ? parent.children[1] : parent.children[0];
         if (isVisibleSibling(sibling) && !/^(input|textarea|select|button)$/i.test(sibling.tagName || "")) {
-          const sibText = ctx ? visibleOwnText(sibling, ctx) : normalizeText(sibling.innerText || sibling.textContent);
+          const sibText = visibleOwnText(sibling, fieldCtx);
           const candidateAttr = ariaLabel || normalizeText(node.getAttribute("placeholder"));
           if (sibText && sibText.length <= 60 && (!candidateAttr || wordsDisjoint(candidateAttr, sibText))) {
             return sibText.slice(0, 300);
@@ -889,7 +921,7 @@ function(inputArg) {
         && !/^(input|textarea|select|button|a|form|table|ul|ol)$/i.test(prev.tagName || "")
         && (prev.childElementCount ?? 0) <= 1
       ) {
-        const prevText = ctx ? visibleOwnText(prev, ctx) : normalizeText(prev.innerText || prev.textContent);
+        const prevText = visibleOwnText(prev, fieldCtx);
         if (prevText && prevText.length <= 60) {
           return prevText.slice(0, 300);
         }
@@ -904,7 +936,7 @@ function(inputArg) {
       || node.getAttribute("title")
       || node.getAttribute("alt")
       || node.getAttribute("name")
-      || (textEditor ? "" : visibleText || node.innerText || node.textContent)
+      || (textEditor ? "" : visibleText || renderedText(node))
     ).slice(0, 300) || null;
   };
   const testIdFor = (node) => node.getAttribute("data-testid")
@@ -927,7 +959,7 @@ function(inputArg) {
   // innerText and textContent both include inert text, so a container holding
   // a hidden panel would otherwise "contain" that panel's labels.
   const hasInertInside = (node) => typeof node.querySelector === "function" && Boolean(node.querySelector("[inert]"));
-  const textOutsideInert = (node, exclude) => walkVisibleText(node, { ctx: null, exclude, skipHidden: false });
+  const textOutsideInert = (node, exclude) => walkVisibleText(node, { ctx: null, exclude });
   const PRIMARY_CONTEXT_SELECTOR = "[role='row'],tr,li,[role='listitem'],[role='dialog'],[role='alertdialog'],dialog";
   const FALLBACK_CONTEXT_SELECTOR = "article,section";
   const extractContainerContext = (container, isSectionLike, editor) => {
@@ -943,12 +975,12 @@ function(inputArg) {
       if (aria) return aria.slice(0, 140);
       if (typeof container.querySelector === "function") {
         const heading = container.querySelector("h1,h2,h3,h4,h5,h6,[role='heading']");
-        const headingText = heading ? normalizeText(heading.innerText || heading.textContent) : "";
+        const headingText = heading ? normalizeText(renderedText(heading)) : "";
         if (headingText) return headingText.slice(0, 140);
       }
     }
     const raw = editor || hasInertInside(container)
-      ? textOutsideInert(container, editor) : (container.innerText || container.textContent);
+      ? textOutsideInert(container, editor) : renderedText(container);
     return normalizeText(raw).slice(0, 140);
   };
   const contextFor = (node, label, text, ctx) => {
@@ -976,7 +1008,7 @@ function(inputArg) {
       for (const child of Array.from(parent.children)) {
         if (child === node || child.contains(node)) continue;
         if (child.hasAttribute("inert") || (ctx && isVisuallyHiddenNode(child, ctx))) continue;
-        const t = ctx ? visibleOwnText(child, ctx) : normalizeText(child.innerText || child.textContent);
+        const t = ctx ? visibleOwnText(child, ctx) : normalizeText(renderedText(child));
         if (t && t.length <= 80) siblingTexts.push(t);
       }
       const joined = normalizeText(siblingTexts.join(" ")).slice(0, 140);
@@ -989,8 +1021,8 @@ function(inputArg) {
     const rect = rectFor(node, ctx);
     if (!rect || rect.width <= 0 || rect.height <= 0) return null;
     const ownText = visibleOwnText(node, ctx);
-    const text = (ownText || normalizeText(node.innerText || node.textContent)).slice(0, 300) || null;
-    const label = labelFor(node, ctx, ownText);
+    const text = (ownText || normalizeText(renderedText(node))).slice(0, 300) || null;
+    const label = labelFor(node, { ctx, precomputedOwnText: ownText });
     const context = contextFor(node, label, text, ctx);
     const tagName = node.tagName ? node.tagName.toLowerCase() : null;
     const ariaChecked = node.getAttribute("aria-checked");
@@ -1215,7 +1247,10 @@ function(inputArg) {
         if (includePageGuard && isTopDocumentRoot) {
           pageGuardShadowRoots.push(element.shadowRoot);
         }
-        collectContexts(element.shadowRoot, element.ownerDocument || doc, win, offsetX, offsetY, framePath, shadowPath.concat(selectorFor(element)), depth + 1, host);
+        // Inside a shadow root, parentElement can no longer reach the host.
+        if (!inHiddenSubtree(element, ctx)) {
+          collectContexts(element.shadowRoot, element.ownerDocument || doc, win, offsetX, offsetY, framePath, shadowPath.concat(selectorFor(element)), depth + 1, host);
+        }
       }
       if (includePageGuard && isTopDocumentRoot && !pageGuardOverflow && element.matches(dialogSelector)) {
         if (element.getClientRects().length && (getComputedStyle(element).visibility !== "hidden")) {
@@ -1418,7 +1453,12 @@ function(inputArg) {
       && arrayEquals(expectedTarget.framePath || [], candidate.framePath || [])
       && arrayEquals(expectedTarget.shadowPath || [], candidate.shadowPath || []);
   };
-  const findBySelector = (selector) => {
+  const matchingNodes = (root, selector, within) => {
+    const matches = root.querySelectorAll(selector);
+    if (!within) return matches;
+    return Array.from(matches).filter(node => within.some(scope => scope.node.contains(node)));
+  };
+  const findBySelector = (selector, within) => {
     const seen = new Set();
     let firstVisible = null;
     let firstAny = null;
@@ -1432,7 +1472,7 @@ function(inputArg) {
       if (!contextMatches(ctx)) continue;
       let nodes;
       try {
-        nodes = ctx.root.querySelectorAll(selector);
+        nodes = matchingNodes(ctx.root, selector, within);
       } catch {
         return { error: "Invalid element selector: " + String(selector) };
       }
@@ -1480,9 +1520,9 @@ function(inputArg) {
     if (hiddenMatch || (firstAny && hiddenReasons.length > 0)) return { error: formatHiddenSummary(hiddenReasons) };
     return null;
   };
-  const findByTestId = (testId) => {
+  const selectorForTestId = (testId) => {
     const quoted = quoteAttr(testId);
-    return findBySelector("[data-testid=\"" + quoted + "\"],[data-test-id=\"" + quoted + "\"],[data-cy=\"" + quoted + "\"]");
+    return "[data-testid=\"" + quoted + "\"],[data-test-id=\"" + quoted + "\"],[data-cy=\"" + quoted + "\"]";
   };
   // What a control declares as its name, not the text of what it contains.
   const declaredText = (node) => {
@@ -1490,8 +1530,8 @@ function(inputArg) {
     return lowerText([
       node.getAttribute("aria-label"),
       labelledByText(node),
-      id ? findLabelForId(node, id)?.textContent : null,
-      node.closest("label")?.textContent,
+      id ? nativeLabelText(findLabelForId(node, id)) : null,
+      nativeLabelText(node.closest("label"), node),
       node.getAttribute("placeholder"),
       node.getAttribute("title"),
       node.getAttribute("alt"),
@@ -1499,34 +1539,36 @@ function(inputArg) {
       valueFor(node)
     ].filter(Boolean).join(" "));
   };
-  const searchableText = (node) => lowerText([
-    labelFor(node),
+  const searchableText = (node, label) => lowerText([
+    label,
     node.getAttribute("placeholder"),
     node.getAttribute("title"),
     node.getAttribute("alt"),
     node.getAttribute("name"),
-    node.innerText,
-    node.textContent,
+    renderedText(node),
     valueFor(node)
   ].filter(Boolean).join(" "));
-  // Text matched by the cheap read above, confirmed without inert content.
-  // Checked only after a match, so a wait loop's scan stays one pass.
-  // Same shape as searchableText (name, then the text twice), so an exact
-  // match means the same thing on both paths.
-  const searchableTextShown = (node) => {
-    if (!hasInertInside(node)) return searchableText(node);
-    const shown = textOutsideInert(node);
-    return lowerText([declaredText(node) || shown, shown, shown].join(" "));
-  };
   // Interactive controls plus the clickable roles a text match must reach when
   // the text sits inside a row rather than a form control. A listbox option is
   // clickable but is not in interactiveSelector (its tabindex is -1), so
   // without these a --text-match "lane name" resolved to the list container
   // whose combined text merely included the string, and the click landed on
   // whatever row sat under the container's center.
-    const clickableSelector = interactiveSelector;
-  const ownText = (node) => lowerText(node.innerText || node.textContent || "");
-  const ownTextShown = (node) => hasInertInside(node) ? lowerText(textOutsideInert(node)) : ownText(node);
+  const clickableSelector = interactiveSelector;
+  const ownText = (node) => lowerText(renderedText(node));
+  // Native selects paint their options without ordinary child boxes. Keep
+  // their field labels and option text searchable like other form controls.
+  const needsVisibleTextWalk = (node) => node.childElementCount > 0 && node.localName !== "select";
+  const ownTextShown = (node, ctx) => {
+    const shown = needsVisibleTextWalk(node) ? visibleOwnText(node, ctx) : renderedText(node);
+    if (!node.shadowRoot) return lowerText(shown);
+    // Bare text in a shadow root has no child element to locate. Its host
+    // supplies the box. Elements inside the root have their own context.
+    const direct = Array.from(node.shadowRoot.childNodes)
+      .filter(child => child.nodeType === Node.TEXT_NODE)
+      .map(child => child.textContent);
+    return lowerText([shown, ...direct].join(" "));
+  };
   const elementDepth = (node) => {
     let depth = 0;
     let current = node;
@@ -1552,7 +1594,7 @@ function(inputArg) {
       if (current.matches(clickableSelector)) return current;
       const style = (ctx.win || window).getComputedStyle(current);
       if (style && style.cursor === "pointer") cursorMatch = current;
-      if (current === ctx.root || current === document.body || current === document.documentElement) break;
+      if (current === ctx.root || current === ctx.doc.body || current === ctx.doc.documentElement) break;
       current = current.parentElement;
     }
     return cursorMatch;
@@ -1567,13 +1609,20 @@ function(inputArg) {
   };
   // Every element a selector matches, as the scope a text match searches
   // inside (a selector and a text given together).
-  const findScopes = (selector) => {
+  const findScopes = (selector, within) => {
     const scopes = [];
     let invalidSelector = false;
     for (const ctx of contexts) {
       if (!contextMatches(ctx)) continue;
+      // Contexts are collected parent first. A selector includes open shadow
+      // roots under its matches, without reaching a sibling component.
+      const host = ctx.root.nodeType === Node.DOCUMENT_FRAGMENT_NODE ? ctx.root.host : null;
+      if (host && scopes.some(scope => scope.node.contains(host))) {
+        scopes.push({ node: ctx.root, ctx });
+        continue;
+      }
       try {
-        for (const node of Array.from(ctx.root.querySelectorAll(selector))) scopes.push({ node, ctx });
+        for (const node of matchingNodes(ctx.root, selector, within)) scopes.push({ node, ctx });
       } catch (error) {
         invalidSelector = true;
       }
@@ -1584,16 +1633,18 @@ function(inputArg) {
   const findByText = (text, scopes) => {
     const needle = lowerText(text);
     if (!needle) return null;
+    const scopeRoots = scopes && new Set(scopes.map(scope => scope.node));
+    const canMatchText = (node, ctx) => isLocateMatchVisible(node, ctx) && !inHiddenSubtree(node, ctx);
     const candidates = [];
     const seen = new Set();
     const addCandidate = (raw, ctx) => {
-      if (!raw || seen.has(raw) || !isLocateMatchVisible(raw, ctx)) return;
+      if (!raw || seen.has(raw)) return;
       seen.add(raw);
       candidates.push({ node: raw, ctx });
     };
     if (scopes) {
       for (const scope of scopes) {
-        if (scope.node.matches(clickableSelector)) addCandidate(scope.node, scope.ctx);
+        if (scope.node.matches?.(clickableSelector)) addCandidate(scope.node, scope.ctx);
         for (const raw of Array.from(scope.node.querySelectorAll(clickableSelector))) addCandidate(raw, scope.ctx);
       }
     } else {
@@ -1610,8 +1661,9 @@ function(inputArg) {
       const items = matches.slice(0, 4).map((m, idx) => {
         const tag = m.node.tagName ? m.node.tagName.toLowerCase() : "element";
         const role = typeof m.node.getAttribute === "function" ? m.node.getAttribute("role") : null;
-        const lbl = labelFor(m.node) || ownTextShown(m.node);
-        const ctxText = contextFor(m.node, lbl, ownTextShown(m.node));
+        const shown = ownTextShown(m.node, m.ctx);
+        const lbl = labelFor(m.node) || shown;
+        const ctxText = contextFor(m.node, lbl, shown);
         const sel = selectorFor(m.node);
         return (idx + 1) + ") " + (role || tag)
           + (lbl ? " " + JSON.stringify(lbl.slice(0, 40)) : "")
@@ -1630,12 +1682,17 @@ function(inputArg) {
     const exactMatches = [];
     let includesBest = null;
     for (const entry of candidates) {
-      if (!searchableText(entry.node).includes(needle)) continue;
-      const hay = searchableTextShown(entry.node);
-      if (!hay.includes(needle)) continue;
-      const exactLabel = lowerText(labelFor(entry.node)) === needle;
-      const exactOwn = ownTextShown(entry.node) === needle;
-      const exactDeclared = declaredText(entry.node) === needle;
+      // A field's sibling is outside that field's own scope. Keep explicit
+      // labels and values, and still infer field names inside a wider form.
+      const label = labelFor(entry.node, { inferFromSiblings: !scopeRoots?.has(entry.node) });
+      const hay = searchableText(entry.node, label);
+      if (!hay.includes(needle) || !canMatchText(entry.node, entry.ctx)) continue;
+      const shown = ownTextShown(entry.node, entry.ctx);
+      const declared = declaredText(entry.node);
+      if (needsVisibleTextWalk(entry.node) && !shown.includes(needle) && !declared.includes(needle)) continue;
+      const exactLabel = lowerText(label) === needle;
+      const exactOwn = shown === needle;
+      const exactDeclared = declared === needle;
       const isExact = hay === needle || exactLabel || exactOwn || exactDeclared;
       const score = {
         exact: isExact,
@@ -1667,14 +1724,15 @@ function(inputArg) {
       let best = null;
       let exactTies = [];
       for (const root of roots) {
-        const scoped = root.node instanceof Document
+        // An iframe's nodes have their own Document and Element constructors.
+        const scoped = root.node.nodeType === Node.DOCUMENT_NODE
           ? root.node.querySelectorAll("body *")
           : root.node.querySelectorAll("*");
         const nodes = [root.node, ...Array.from(scoped)];
         for (const node of nodes) {
-          if (!(node instanceof Element) || !isLocateMatchVisible(node, root.ctx)) continue;
-          if (!ownText(node).includes(needle)) continue;
-          const value = ownTextShown(node);
+          if (node.nodeType !== Node.ELEMENT_NODE || (!node.shadowRoot && !ownText(node).includes(needle))) continue;
+          if (!canMatchText(node, root.ctx)) continue;
+          const value = ownTextShown(node, root.ctx);
           if (!value.includes(needle)) continue;
           const depth = elementDepth(node);
           if (value === needle) exactTies.push({ node, ctx: root.ctx });
@@ -1728,15 +1786,20 @@ function(inputArg) {
   };
   const targetFromLocate = () => {
     if (!locate) return null;
-    // Both: the text is searched for inside the selector's matches only, never elsewhere on the page.
-    if (typeof locate.selector === "string" && locate.selector.trim() && typeof locate.text === "string" && locate.text.trim()) {
-      const scopes = findScopes(locate.selector.trim());
+    const testId = normStr(locate.testId);
+    const css = normStr(locate.selector);
+    const selector = testId ? selectorForTestId(testId) : css;
+    const within = testId && css ? findScopes(css) : null;
+    if (within && !Array.isArray(within)) return within;
+    const text = normStr(locate.text);
+    // A selector or test ID scopes the text match. Its mere presence cannot satisfy a wait.
+    if (selector && text) {
+      const scopes = findScopes(selector, within);
       if (!Array.isArray(scopes)) return scopes;
-      return scopes.length ? findByText(locate.text.trim(), scopes) : null;
+      return scopes.length ? findByText(text, scopes) : null;
     }
-    if (typeof locate.selector === "string" && locate.selector.trim()) return findBySelector(locate.selector.trim());
-    if (typeof locate.testId === "string" && locate.testId.trim()) return findByTestId(locate.testId.trim());
-    if (typeof locate.text === "string" && locate.text.trim()) return findByText(locate.text.trim());
+    if (selector) return findBySelector(selector, within);
+    if (text) return findByText(text);
     if (Number.isFinite(Number(locate.elementIndex))) {
       const index = Math.max(1, Math.floor(Number(locate.elementIndex)));
       const entry = numbered[index - 1];

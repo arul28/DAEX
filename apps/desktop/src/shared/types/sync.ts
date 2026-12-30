@@ -1,11 +1,10 @@
 import type { SessionToolUse } from "../sessionToolUse";
+import type { SessionActivePrWatch } from "../prWatch";
+import type { SessionBackgroundWork } from "../sessionCanonicalState";
 import type { ChatThreadComment } from "../threadComments";
 import type { SessionWorkGroup } from "../workGroups";
 import type { SessionLeadConfig } from "../lead";
 import type {
-  AgentChatCodexApprovalPolicy,
-  AgentChatCodexConfigSource,
-  AgentChatCodexSandbox,
   AgentChatDevinPermissionMode,
   AgentChatDroidPermissionMode,
   AgentChatEventEnvelope,
@@ -13,6 +12,7 @@ import type {
   AgentChatMusePermissionMode,
   AgentChatPermissionMode,
   AgentChatSpawnKind,
+  AgentChatUsageLimitResume,
 } from "./chat";
 import type { FileTextDecoding, FilesReadFileArgs, FilesWriteTextArgs } from "./files";
 import type { MachineTailnetHttpsRoute } from "./account";
@@ -36,7 +36,7 @@ import type {
   ExternalSessionSummary,
 } from "./externalSessions";
 import type { ExternalSessionDetail, ExternalSessionDetailArgs } from "./externalSessionDetail";
-import type { PtySendToSessionResult, SessionActivityReport, TerminalSessionSummary } from "./sessions";
+import type { PtySendToSessionArgs, PtySendToSessionResult, SessionActivityReport, TerminalSessionSummary } from "./sessions";
 import type { PairedRuntimeSyncEnvelope } from "./pairedRuntime";
 import type { LaneLinearIssue } from "./lanes";
 import type {
@@ -98,6 +98,16 @@ export const SYNC_RELAY_REAUTHORIZE_V1_CAPABILITY = "relayReauthorizeV1" as cons
 export const SYNC_INVALIDATION_ONLY_V1_CAPABILITY = "invalidationOnlyV1" as const;
 /** Browser can consume compact `invalidation_batch` envelopes. */
 export const SYNC_COMPACT_INVALIDATION_V1_CAPABILITY = "compactInvalidationV1" as const;
+/**
+ * Additive hello capability for phones using scoped host-backed caches instead
+ * of a full CRDT replica. A phone may keep declaring legacy `changesetAck` and
+ * `changesetAckWindowV1` alongside this capability for compatibility with
+ * older hosts; a host that honors `mobileCacheV1` gives it precedence over all
+ * changeset-ack and replica semantics, starts at the host's current
+ * db_version, sends compact `invalidation_batch` hints instead of replay or
+ * changesets, stores no delivery watermark, and ignores inbound changesets.
+ */
+export const SYNC_MOBILE_CACHE_V1_CAPABILITY = "mobileCacheV1" as const;
 
 /** Hard bounds for compact browser invalidation hints. */
 export const SYNC_INVALIDATION_BATCH_MAX_ENVELOPE_BYTES = 16 * 1024;
@@ -1148,6 +1158,22 @@ export type SyncFeatureFlags = {
     enabled: true;
   };
   /**
+   * Scoped mobile cache sync contract. The host includes this only when the
+   * concrete hello came from a non-roster phone declaring `mobileCacheV1`.
+   * When present, `mobileCacheV1` wins over any legacy `changesetAck` /
+   * `changesetAckWindowV1` capabilities declared for older-host compatibility:
+   * the host starts at its current db_version, sends compact
+   * `invalidation_batch` hints instead of CRDT replay/changesets, suppresses
+   * changeset ack/window/reseed state, stores no delivery watermark, and
+   * ignores inbound `changeset_batch` envelopes.
+   *
+   * Older hosts omit this additive feature; legacy phones keep full CRDT
+   * replica sync unchanged.
+   */
+  mobileCacheV1?: {
+    enabled: true;
+  };
+  /**
    * Cross-project chat "quick look": when enabled, the host honors a
    * `projectId`/`projectRootPath` override on `chat_subscribe` and streams a
    * foreign (non-active) project's chat transcript + live events read-only,
@@ -1176,6 +1202,9 @@ export type SyncFeatureFlags = {
   chatHistoryPageBySequence?: {
     enabled: true;
   };
+  /** The host validates direct routes and explicit account and key revisions
+   * on chat and CLI launches. Older hosts may drop these fields. */
+  connectionRoutes?: { enabled: true };
   /**
    * Durable chat log protocol: `chat_subscribe` accepts `sinceSequence` +
    * `generation` (durable resume) and `chatLogV2` (turn-aligned snapshot with
@@ -1461,6 +1490,12 @@ export type SyncRosterChat = {
   spawnKind?: AgentChatSpawnKind | null;
   orchestrationParentSessionId?: string | null;
   /**
+   * A peer only: whether a person took it out from its parent (`spawnTakeoverMark`),
+   * so a client keeps a Lead's crew under the Lead. Optional: older hosts omit it,
+   * and such a peer stays a row of its own.
+   */
+  reportingTakenOver?: boolean;
+  /**
    * Identity-session marker used to reject stale/legacy roster rows on clients.
    * Current hosts omit identity sessions from the normal roster entirely.
    */
@@ -1472,6 +1507,8 @@ export type SyncRosterChat = {
   /** That side chat is answering now. Omitted otherwise. */
   sideChatAnswering?: boolean | null;
   title?: string | null;
+  openCodeRecovery?: import("./chat").OpenCodeRecovery;
+  inheritedUnattended?: true;
   provider?: string | null;
   model?: string | null;
   toolType?: string | null; // distinguishes chat vs CLI rows
@@ -1512,6 +1549,8 @@ export type SyncRosterChat = {
    * Optional: older hosts omit it.
    */
   nextWakeAt?: string | null;
+  /** Short human-readable purpose of the next scheduled wake, when known. Optional: older hosts omit it. */
+  nextWakePurpose?: string | null;
   /**
    * Agent chats only (`chatLogV2` hosts): the chat's durable envelope
    * `sequence` high-water and `historyGeneration`, so a client can tell which
@@ -1551,6 +1590,13 @@ export type SyncRosterChat = {
    * Absent when not in a live turn or on older hosts.
    */
   turnOpenWorkCount?: number | null;
+  /** A chat kept running by a watch between turns. Never sent during a live turn. */
+  restingPrWatch?: SessionActivePrWatch;
+  /** A parked watch cannot wake. Never include account details or provider text in the roster. */
+  usageLimitResume?: Pick<AgentChatUsageLimitResume, "state" | "provider" | "fireAt" | "resetAt" | "attempts" | "updatedAt">;
+  /** Work beside that watch. Jobs take priority over the watch, passive monitors do not. */
+  backgroundWork?: SessionBackgroundWork;
+  backgroundWorkSince?: string;
 };
 
 export type SyncRosterLane = {
@@ -1654,7 +1700,12 @@ export const SYNC_ROSTER_CHAT_PAGE_MAX = 500;
 export type SyncRosterChatsRequestPayload = {
   projectId: string;
   before?: { lastActivityAt: string | null; id: string } | null;
+  /** Up to SYNC_ROSTER_CHAT_PAGE_MAX named chats. Exact matches only by default. */
   ids?: string[];
+  /** For an ids lookup, append up to SYNC_ROSTER_CHAT_PAGE_MAX distinct
+   * ancestor summaries from the same project. Best effort, no cursor.
+   * Older hosts may return just the requested chats. */
+  includeAncestors?: boolean;
   limit?: number;
 };
 
@@ -2370,10 +2421,12 @@ export type SyncChangesetBatchPayload = {
 export const CRSQL_EXPORT_VERSION_GROUP_TOO_LARGE_CODE = "crsql_export_version_group_too_large";
 
 /**
- * Compact live-change hint for an invalidation-only browser. The browser has
- * no CRR replica and therefore needs table names, never row values. When a
- * table list cannot be represented inside the hard protocol bounds, the host
- * sends `fullRefresh: true` and the browser invalidates every owned domain.
+ * Compact live-change hint for an invalidation-only peer (browser with
+ * `compactInvalidationV1` or phone with `mobileCacheV1`). Such peers keep no
+ * CRR replica and therefore need table names, never row values. When a table
+ * list cannot be represented inside the hard protocol bounds (or a single
+ * commit exceeds the bounded export limit), the host sends `fullRefresh: true`
+ * and the client invalidates every owned domain.
  */
 export type SyncInvalidationBatchPayload = {
   fromDbVersion: number;
@@ -2506,6 +2559,10 @@ export type SyncTerminalScreenSnapshot = {
 };
 
 export type SyncTerminalSnapshotPayload = {
+  /** Live PTY at the barrier, even when no new output followed a relaunch. */
+  ptyId?: string | null;
+  /** Authoritative at the snapshot barrier, including a finished turn or no turn. */
+  cliAdTurn?: (NonNullable<TerminalSessionSummary["cliAdTurn"]> & { submit: false }) | null;
   sessionId: string;
   transcript: string;
   status: string | null;
@@ -2550,6 +2607,8 @@ export type SyncTerminalSubscribeError = {
 };
 
 export type SyncTerminalDataPayload = {
+  /** Live-only metadata on an empty chunk. No transcript bytes or offsets. */
+  cliAdTurn?: TerminalSessionSummary["cliAdTurn"] & { submit: boolean };
   sessionId: string;
   ptyId: string;
   data: string;
@@ -3335,8 +3394,15 @@ export type SyncCliLaunchProvider =
   | "shell";
 
 export type SyncStartCliSessionArgs = {
+  disableAutomaticApiKey?: boolean;
   laneId: string;
   provider: SyncCliLaunchProvider;
+  /** Opening revision of the explicitly selected native Cloud key. */
+  cloudKeyVersion?: string;
+  /** Revision of the native key or OpenCode API connection the person picked. */
+  connectionKeyVersion?: string;
+  /** Native OpenCode account or paid Console plan chosen for this launch. */
+  openCodeSelection?: import("../connectionPreferences").ConnectionSelection;
   /** Shell only: the chat that owns the terminal, as `pty.create` takes it. Kept when that chat is in the lane. */
   chatSessionId?: string | null;
   permissionMode?: AgentChatPermissionMode | null;
@@ -3406,19 +3472,7 @@ export type SyncGetExternalSessionDetailResult = ExternalSessionDetail;
 export type SyncImportExternalSessionArgs = ExternalSessionImportArgs;
 export type SyncImportExternalSessionResult = ExternalSessionImportResult;
 
-export type SyncSendToSessionArgs = {
-  sessionId: string;
-  text: string;
-  cols?: number | null;
-  rows?: number | null;
-  model?: string | null;
-  reasoningEffort?: string | null;
-  fastMode?: boolean | null;
-  permissionMode?: AgentChatPermissionMode | null;
-  codexApprovalPolicy?: AgentChatCodexApprovalPolicy | null;
-  codexSandbox?: AgentChatCodexSandbox | null;
-  codexConfigSource?: AgentChatCodexConfigSource | null;
-};
+export type SyncSendToSessionArgs = PtySendToSessionArgs;
 
 export type SyncSendToSessionResult = PtySendToSessionResult;
 
@@ -3554,6 +3608,7 @@ export type SyncRemoteCommandAction =
   | "lanes.deleteIfUnused"
   | "lanes.listDeleted"
   | "lanes.restoreDeleted"
+  | "lanes.deleteGithubBranch"
   | "lanes.removeDeleted"
   | "lanes.cancelDelete"
   | "lanes.cancelGitWrite"
@@ -3611,8 +3666,11 @@ export type SyncRemoteCommandAction =
   | "session.undoBoardMove"
   | "session.clearWokeMarker"
   | "work.runQuickCommand"
+  | "pty.createAuthTerminal"
+  | "pty.authTerminal"
   | "work.runShellBlock"
   | "work.startCliSession"
+  | "work.releaseSignInHold"
   | "work.resumeCliSession"
   | "work.listExternalSessions"
   | "work.getExternalSessionDetail"
@@ -3672,6 +3730,13 @@ export type SyncRemoteCommandAction =
   | "chat.getCodexRealtimeState"
   | "chat.stopCodexRealtime"
   | "chat.saveTempAttachment"
+  /**
+   * `chat.saveTempAttachment` with two promises an older host does not keep
+   * under that name: the file is private to the host's user, and the answer
+   * carries the stored `byteLength`. A host that lists it keeps both. With an
+   * `uploadId`, a repeat of the same upload gives the same file.
+   */
+  | "chat.savePrivateTempAttachment"
   | "chat.createAttachmentUpload"
   | "chat.beginTempFileAttachment"
   | "chat.appendTempFileAttachmentChunk"
@@ -3683,6 +3748,7 @@ export type SyncRemoteCommandAction =
   | "chat.deleteDraft"
   | "chat.updateDraft"
   | "chat.claimDraft"
+  | "chat.claimDraftGuarded"
   | "chat.sendDraftNow"
   | "chat.listThreadComments"
   | "chat.createThreadComment"
@@ -3694,6 +3760,7 @@ export type SyncRemoteCommandAction =
   | "chat.getLaunch"
   | "chat.listLaunches"
   | "chat.cancelLaunch"
+  | "chat.resumeCloudCliSignIn"
   | "chat.retryLaunch"
   | "chat.startLaunchNow"
   | "chat.queueLaunchMessage"
@@ -3941,6 +4008,19 @@ export type SyncRemoteCommandAction =
   | "ai.jevStatus"
   | "ai.updateConfig"
   | "ai.deleteApiKey"
+  | "ai.getMachineStatus"
+  | "ai.getProviderMachineSettings"
+  | "ai.setProviderMachineSettings"
+  | "ai.verifyProviderSignIn"
+  | "ai.getProviderContextInventory"
+  | "ai.listClaudeApiKeys"
+  | "ai.listAccountProviderApiKeys"
+  | "ai.saveAccountProviderApiKey"
+  | "ai.setProviderApiKeyWhere"
+  | "ai.testProviderApiKey"
+  | "ai.listProviderApiKeys"
+  | "ai.addProviderApiKey"
+  | "ai.removeProviderApiKey"
   | "ai.cliLoginStart"
   | "ai.cliLoginStatus"
   | "ai.cliLoginSubmitCode"
@@ -3949,6 +4029,24 @@ export type SyncRemoteCommandAction =
   | "ai.antigravitySignInStart"
   | "ai.antigravitySignInComplete"
   | "ai.antigravitySignInCancel"
+  | "ai.opencodeAuthMethods"
+  | "ai.opencodeAccounts"
+  | "ai.opencodeAccountActivate"
+  | "ai.opencodeAccountRename"
+  | "ai.opencodeAccountRemove"
+  | "ai.opencodeCloudConnect"
+  | "ai.opencodeOAuthStart"
+  | "ai.opencodeOAuthStatus"
+  | "ai.opencodeOAuthCancel"
+  | "ai.setOpencodeProviderKey"
+  | "ai.clearOpencodeProviderKey"
+  | "ai.copilotAccountsList"
+  | "ai.copilotAccountsReuseGithub"
+  | "ai.copilotAccountsSignInStart"
+  | "ai.copilotAccountsSignInRead"
+  | "ai.copilotAccountsSetWhere"
+  | "ai.copilotAccountsRemove"
+  | "ai.copilotAccountsSetDefault"
   | "ai.pinnedToolStatus"
   | "ai.pinnedToolDownload"
   | "ai.listCursorCloudRepositories"
@@ -4007,7 +4105,6 @@ export type SyncRemoteCommandAction =
   | "providerLogins.use"
   | "providerLogins.setCloud"
   | "providerLogins.setCloudAll"
-  | "providerLogins.setCloudBalance"
   | "providerLogins.remove"
   | "providerLogins.setOnComputer"
   | "providerLogins.chooseComputers"

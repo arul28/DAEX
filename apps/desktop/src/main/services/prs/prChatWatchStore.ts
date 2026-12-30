@@ -95,7 +95,27 @@ function rowToRecord(row: WatchRow): PrChatWatchRecord {
   };
 }
 
-export type ActiveChatWatch = SessionActivePrWatch & { fingerprint?: string };
+/**
+ * Non-enumerable marker attached to the map returned by `activeBySession()`
+ * when the underlying SQLite read threw, so callers that distinguish "no
+ * watches armed" from "watch state unknown" fail open instead of treating a
+ * recovered read as newly armed watches.
+ */
+export const ACTIVE_PR_WATCHES_READ_FAILED = Symbol.for("daex.prChatWatchStore.readFailed");
+
+export type ActiveChatWatchEntry = {
+  watchId: string;
+  prId: string;
+  githubPrNumber: number | null;
+  repoOwner?: string | null;
+  repoName?: string | null;
+  startedAt: string;
+};
+
+export type ActiveChatWatch = SessionActivePrWatch & {
+  fingerprint?: string;
+  watches?: ActiveChatWatchEntry[];
+};
 
 export function prChatWatchSummary(
   record: PrChatWatchRecord,
@@ -181,10 +201,20 @@ export function createPrChatWatchStore(args: { db: AdeDb; projectId: string; log
    */
   const activeBySession = (): Map<string, ActiveChatWatch> => {
     const bySession = new Map<string, ActiveChatWatch>();
-    let rows: Array<{ session_id: string; pr_id: string; started_at: string; github_pr_number: number | null }> = [];
+    let rows: Array<{
+      id: string;
+      session_id: string;
+      pr_id: string;
+      mode: string;
+      started_at: string;
+      github_pr_number: number | null;
+      repo_owner: string | null;
+      repo_name: string | null;
+    }> = [];
     try {
       rows = db.all(
-        `select w.session_id, w.pr_id, w.started_at, p.github_pr_number
+        `select w.id, w.session_id, w.pr_id, w.mode, w.started_at,
+                p.github_pr_number, p.repo_owner, p.repo_name
            from pull_request_chat_watches w
            left join pull_requests p on p.id = w.pr_id
           where w.project_id = ? and w.stopped_at is null
@@ -193,18 +223,33 @@ export function createPrChatWatchStore(args: { db: AdeDb; projectId: string; log
       );
     } catch (error) {
       logger.warn("prs.chat_watch_read_failed", { error: getErrorMessage(error) });
+      Object.defineProperty(bySession, ACTIVE_PR_WATCHES_READ_FAILED, { value: true });
     }
     for (const row of rows) {
       const existing = bySession.get(row.session_id);
-      // A watch on a PR with no row here (`gh:owner/repo#n`) carries its number in the id.
-      const githubPrNumber = row.github_pr_number ?? parseSyntheticGithubPrId(row.pr_id)?.githubPrNumber ?? null;
-      // Replacing even a non-oldest watch invalidates a quiet report.
+      // A watch on a PR with no row here (`gh:owner/repo#n`) carries its repo + number in the id.
+      const synthetic = parseSyntheticGithubPrId(row.pr_id);
+      const githubPrNumber = row.github_pr_number ?? synthetic?.githubPrNumber ?? null;
+      const repoOwner = row.repo_owner ?? synthetic?.repoOwner ?? null;
+      const repoName = row.repo_name ?? synthetic?.repoName ?? null;
+      // Replacing even a non-oldest watch invalidates a quiet report. Changing mode does not.
+      const shipCount = row.mode === "ship" ? 1 : 0;
       const key = JSON.stringify([row.pr_id, row.started_at]);
+      const entry: ActiveChatWatchEntry = {
+        watchId: row.id,
+        prId: row.pr_id,
+        githubPrNumber,
+        ...(repoOwner ? { repoOwner } : {}),
+        ...(repoName ? { repoName } : {}),
+        startedAt: row.started_at,
+      };
       if (existing) {
         existing.count += 1;
+        existing.shipCount = (existing.shipCount ?? 0) + shipCount;
         existing.fingerprint += key;
+        existing.watches?.push(entry);
       } else {
-        bySession.set(row.session_id, { startedAt: row.started_at, githubPrNumber, count: 1, fingerprint: key });
+        bySession.set(row.session_id, { startedAt: row.started_at, githubPrNumber, count: 1, shipCount, fingerprint: key, watches: [entry] });
       }
     }
     return bySession;

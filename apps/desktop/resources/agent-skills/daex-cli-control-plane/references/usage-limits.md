@@ -51,7 +51,7 @@ Each row is one window of one account: `account` is the id
 `daex chat create --instance` takes (Claude and Codex, the providers with several
 logins), then `left`, `resets`, and `pace` (`lasts to reset` or
 `runs out in 3h`). `(this chat)` marks your own account and `(next chat)` the
-account smart balance would start a new chat on; with smart balance on, a chat
+Claude account Smart balance would start a new chat on. With it on, a chat
 started without `--instance` goes there by itself. A `note` says when a row can't
 be trusted or used: `signed out` (can't take a chat), `login expired` (renews on
 its next chat), a failed check showing the last numbers, or a reading more than
@@ -68,22 +68,34 @@ between steps rather than in a loop. Common requests:
   `daex chat create --lane <lane> --provider claude --instance <account> --model <id> --prompt "…"`.
 - **Use another machine's accounts.** Read them with `--machine <name>`, then
   start the chat there: `daex chat create --machine <name> --lane <lane there> --provider claude --instance <account> --model <id> …`.
-  An offline machine answers with an error and can't take chats either.
+  For a Claude or ChatGPT/Codex subscription, choose one of the person's own
+  computers signed in to that provider. On DAEX Cloud a Claude or ChatGPT/Codex
+  subscription runs only in a CLI session (DAEX's rule, not the provider's);
+  a Codex SDK chat there needs a saved OpenAI API key or custom route. An
+  offline machine can't take chats.
 
 The same login on two machines is one quota; `--all-machines` says so under the
 table. Providers without a limits source (Droid, Qwen, Pi, Devin, generic ACP)
 are not listed. Antigravity is listed once the machine has a reading: its quota
-is read only while a usage surface is on screen or during its turns.
+is read only while a usage surface is on screen or during its turns. DAEX
+uses the email from the local Google login file or `agy login --status`
+for a keyring login. Only Google or Gemini Enterprise logins with no known
+email fall back to `antigravity:local`. Gemini API key and Agent Platform
+sign-ins return no quota reading.
 
 ## Continuing on another account
 
 When the user asks to keep going now on another account, move the same chat
-(same thread, nothing restarted) instead of starting a new one:
+(same conversation, nothing restarted) instead of starting a new one:
 
 ```bash
-daex chat continue-on-account <session>                 # an account that still has room; exit 1 when none has
+daex chat continue-on-account <session>                 # Claude only: an account that still has room; exit 1 when none has
 daex chat switch-account <session> --account <email>    # a specific Claude or Codex account
 ```
+
+On DAEX Cloud the same CLI-only rule applies: a cloud chat moves onto a
+subscription account only as a CLI session. For an SDK chat there, use an API
+key route or another model.
 
 ## Fallback chain: other models at a limit
 
@@ -101,6 +113,9 @@ daex chat fallback set --step openai/gpt-6.2-sol --on overloaded,model_unavailab
 daex chat fallback clear --text
 ```
 
+- On DAEX Cloud, a Chat fallback step cannot switch to a Claude or ChatGPT
+  subscription. Use an eligible model on the existing billing route or an
+  explicitly configured API key. A subscription CLI session is separate.
 - `--on <trigger,...>` (comma list or repeated; `all` for every one) picks
   which failures move the chat besides a usage limit (always on):
   `overloaded`, `model_unavailable`, `budget`, `access` (signed out, or the
@@ -113,13 +128,13 @@ daex chat fallback clear --text
 
 - `--step "<model>[:effort][@account|@auto]"`, repeated in order, at most 6.
   Model ids come from `daex chat models --text`. `@account` (an email or id)
-  and `@auto` (most room left) work only on Claude and Codex steps; with no
-  `@` the step runs on that provider's default account.
+  works on Claude and Codex steps. Only Claude supports `@auto` (most room
+  left). Omit `@` for the default account. Codex never rotates accounts.
 - `--end wait` (default) waits for the reset and auto-resumes when no step is
   left; `--end stop` shows the limit and waits for the user.
 - `--return-when-reset` goes back to the model the chain left once its limit
   resets (between turns; after 30 minutes when no reset time is known).
-- Smart balance, when on, moves accounts first and keeps the model.
+- Smart balance (Claude only), when on, moves accounts first and keeps the model.
 - A step is skipped (the chat's notice says why) when its provider is not
   signed in here, the switch is refused (MCP servers it cannot honour), it is
   the same model on the account that just hit the limit, or this chat left it
@@ -139,7 +154,7 @@ daex chat fallback clear --text
 | Provider | Can fall from | Can fall to | Account rule |
 |---|---|---|---|
 | Claude | yes | yes | account or `@auto` |
-| Codex | yes | yes | account or `@auto` |
+| Codex | yes | yes | named account only |
 | Cursor | yes | yes | no |
 | OpenCode | yes | yes | no |
 | Copilot | yes | yes | no |

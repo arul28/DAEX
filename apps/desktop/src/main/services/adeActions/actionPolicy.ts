@@ -19,6 +19,7 @@ import { splitAccountDeviceSettingKey } from "../../../shared/accountSettingsSco
 import { LANE_SHARE_DEFAULT_RIGHTS_KEY, LANE_SHARE_PERSON_ONLY_MESSAGE } from "../../../shared/laneShareRights";
 import { PASSWORDS_CLOUD_SETTING_KEY } from "../../../shared/types/passwords";
 import { DEVICE_PICK_KINDS, devicePickSettingKey } from "../../../shared/devicePicks";
+import { MACHINE_CHECKS_PERSON_ONLY_MESSAGE, MACHINE_CHECKS_SETTING_PREFIX } from "../../../shared/machineChecksTrust";
 import { AGENT_CLOUD_HOME_FORBIDDEN, AUTOMATION_ACCOUNT_SETTING_PREFIXES } from "../../../shared/automationHome";
 import type { AdeActionDomain } from "./domains";
 import { BRAND } from "../../../shared/brand";
@@ -86,7 +87,14 @@ const USER_SETTING_WRITES = {
   budget: { actions: ["updateConfig"], entryId: "agents.budget" },
   // An agent CLI's sign-in (Grok, Devin, Muse, Copilot, Droid, Kimi) is the
   // person's, from that provider's Settings page; no agent starts one.
-  ai: { actions: ["cliLoginStart", "cliLoginSubmitCode", "cliLoginCancel"], entryId: "agents.providers" },
+  ai: {
+    actions: [
+      "cliLoginStart", "cliLoginSubmitCode", "cliLoginCancel",
+      "copilotAccountsReuseGithub", "copilotAccountsSignInStart", "copilotAccountsSetWhere",
+      "copilotAccountsRemove", "copilotAccountsSetDefault",
+    ],
+    entryId: "agents.providers",
+  },
   analytics: { actions: ["setEnabled"], entryId: null },
   // A provider sign-in kept for new cloud machines is the person's; no agent
   // saves a key or signs a provider in for them.
@@ -154,7 +162,7 @@ export const ADE_ACTION_CTO_ONLY: Partial<Record<AdeActionDomain, CtoOnlyRule>> 
   keep_awake: { only: ["getSnapshot", ...USER_SETTING_WRITES.keep_awake.actions] },
   // The machine's default shell for the user's own terminals is the user's
   // choice. Agents can read it; only user clients change it.
-  pty: { only: [...USER_SETTING_WRITES.pty.actions] },
+  pty: { only: ["createAuthTerminal", "authTerminal", "releaseSignInHold", ...USER_SETTING_WRITES.pty.actions] },
   // A provider sign-in kept for new cloud machines is the person's; agents
   // read which are kept (never a value) and change none.
   cloud: { only: [...USER_SETTING_WRITES.cloud.actions] },
@@ -215,7 +223,7 @@ export const ADE_ACTION_CTO_ONLY: Partial<Record<AdeActionDomain, CtoOnlyRule>> 
   // `museSettings`
   // opens a Muse host on the user's credential to read or change Muse's own
   // settings, the same tier.
-  ai: { only: ["setContinueAfterRestart", "setProviderMachineSettings", "harnessLaunchEnv", "testHarnessRoute", "loadProviderModels", "acpProviderDiagnostics", "runAcpProviderDoctor", "verifyProviderSignIn", "museSettings", "museSettingsClose", "storeApiCredential", "removeApiCredential", "updateConfig", "storeApiKey", "deleteApiKey", "opencodeOAuthStart", "opencodeOAuthCancel", "setOpencodeProviderKey", "clearOpencodeProviderKey", "opencodeAccountActivate", "opencodeAccountRename", "opencodeAccountRemove", "opencodeCloudConnect", "refreshModelsDev", "piLoginStart", "piLoginSubmit", "piLoginCancel", "cursorAuthLogin", "cursorAuthLogout", "cursorAuthCancel", "antigravitySignInStart", "antigravitySignInComplete", "antigravitySignInCancel", ...USER_SETTING_WRITES.ai.actions] },
+  ai: { only: ["setContinueAfterRestart", "setProviderMachineSettings", "harnessLaunchEnv", "testHarnessRoute", "loadProviderModels", "acpProviderDiagnostics", "runAcpProviderDoctor", "verifyProviderSignIn", "museSettings", "museSettingsClose", "saveAccountProviderApiKey", "setProviderApiKeyWhere", "testProviderApiKey", "storeApiCredential", "removeApiCredential", "updateConfig", "storeApiKey", "deleteApiKey", "opencodeOAuthStart", "opencodeOAuthCancel", "setOpencodeProviderKey", "clearOpencodeProviderKey", "opencodeAccountActivate", "opencodeAccountRename", "opencodeAccountRemove", "opencodeCloudConnect", "refreshModelsDev", "piLoginStart", "piLoginSubmit", "piLoginCancel", "cursorAuthLogin", "cursorAuthLogout", "cursorAuthCancel", "antigravitySignInStart", "antigravitySignInComplete", "antigravitySignInCancel", ...USER_SETTING_WRITES.ai.actions] },
   budget: { only: USER_SETTING_WRITES.budget.actions },
   // `applyAccountRollups` writes another machine's history into a
   // CRR-replicated table, and `applyPeerLiveQuota` other machines' live quota
@@ -426,6 +434,7 @@ const ROLE_ORDER: Record<AdeActionRole, number> = {
  * call them; refused to agent callers by the RPC server and to automations.
  */
 export const ADE_ACTION_USER_ONLY: Partial<Record<AdeActionDomain, readonly string[]>> = {
+  pty: ["createAuthTerminal", "authTerminal", "releaseSignInHold"],
   ios_simulator: APPLE_USER_ONLY_ACTIONS,
   // The view link drives the phone from a window.
   cloud_phone: CLOUD_PHONE_USER_ONLY_ACTIONS,
@@ -437,8 +446,8 @@ export const ADE_ACTION_USER_ONLY: Partial<Record<AdeActionDomain, readonly stri
   // Closing an app on a machine is the person's call, made after a confirm;
   // no agent or automation closes the person's apps.
   machine_stats: ["stopProcessGroup"],
-  // Which sign-ins ADE Cloud uses, removing one from the account, and the one OS keyring read on the person's desktop (P5).
-  provider_logins: [...PROVIDER_LOGIN_ACCOUNT_WRITES, "allowKeychain"],
+  // Which sign-ins DAEX Cloud uses and which computers have them.
+  provider_logins: [...PROVIDER_LOGIN_ACCOUNT_WRITES],
   // What the person chose to stop seeing in Settings. An agent that hid a
   // warning would hide it from the person it is working for.
   project_health: ["ignore", "unignore"],
@@ -456,9 +465,9 @@ export const ADE_ACTION_USER_ONLY: Partial<Record<AdeActionDomain, readonly stri
   cto_memory: ["undoLearned", "updateNotes", "writeSkill", "deleteSkill", "recallArchived", "tidy"],
   // Deleting a scout is final for every client (a tombstone), so only the person does it.
   bots: ["deleteBot"],
-  // Promoting/demoting a DAEX Lead and drawing its avatar are the person's
-  // calls: an agent must not turn a chat into a Lead or spend helper turns
-  // generating avatars.
+  // Changing or ending a DAEX Lead and drawing its avatar are the person's
+  // calls. An agent may only make its own chat a Lead, which the action server
+  // allows by itself (`agentSetLeadArgs`), but not for an automation's own chat.
   session: ["setLead", "generateLeadAvatar"],
   // Dropping a deleted lane's saved work means it can no longer be restored.
   lane: ["removeDeletedLane"],
@@ -494,10 +503,11 @@ export const ADE_ACTION_USER_ONLY: Partial<Record<AdeActionDomain, readonly stri
   // Moving a kept ADE Cloud lane to this machine brings its branch and every chat here and
   // then forgets the lane on ADE Cloud: the person's call, as a batch move of chats is.
   // Answering an agent's size request or out-of-chat approval card is the person's: an agent never answers its own card.
-  cloud: [...CLOUD_SIGN_IN_WRITES, "invite_redeem", "kept_lane_move", "tier_request_answer", "pending_approvals", "respond_approval"],
+  cloud: [...CLOUD_SIGN_IN_WRITES, "invite_redeem", "kept_lane_move", "tier_request_answer", "pending_approvals", "respond_approval", "runner_membership_register"],
   // An agent asking to move a chat or batch must not approve its own request.
   // Only a person's client hosts an MCP App, so only it may pass an app's call on.
   chat: [
+    "resumeCloudCliSignIn",
     "resolveCrossMachineHandoffApproval",
     "resolveCrossMachineBatchMoveApproval",
     "mcpAppRequest",
@@ -507,6 +517,11 @@ export const ADE_ACTION_USER_ONLY: Partial<Record<AdeActionDomain, readonly stri
     // A person's composer only. An agent makes a chat with `createSession`,
     // whose actor cap and message provenance the runtime applies per action.
     "createSessionAndSend",
+    // Starting the person's CTO thread runs its opening turn on the person's
+    // sign-in. An agent, an automation step or a hosted MCP connection would
+    // otherwise make a chat with no unattended lineage, which the local-Scout
+    // sign-in exemption (`chatSpendCapGate.ts`) would let spend a subscription.
+    "ensureCtoSession",
     // Letting agents run with Full access as root covers the whole machine;
     // an agent must not grant it to itself.
     "setRootFullAccess",
@@ -590,8 +605,14 @@ export function personOnlyAccountSettingRefusal(
   }
   // One computer's own copy of a setting is guarded like the setting.
   const plainKey = splitAccountDeviceSettingKey(key.trim())?.key ?? key.trim();
+  if (plainKey === "mcp.access" || plainKey.startsWith("mcp.access.") || plainKey === "mcp.off" || plainKey === "mcp.servers") {
+    return { kind: "policy", message: "Use the MCP connection card or let the person manage connections in Settings." };
+  }
   if (PERSON_ONLY_ACCOUNT_SETTINGS.has(plainKey)) {
     return { kind: "policy", message: LANE_SHARE_PERSON_ONLY_MESSAGE };
+  }
+  if (plainKey.startsWith(MACHINE_CHECKS_SETTING_PREFIX)) {
+    return { kind: "policy", message: MACHINE_CHECKS_PERSON_ONLY_MESSAGE };
   }
   if (AUTOMATION_ACCOUNT_SETTING_PREFIXES.some((prefix) => plainKey.startsWith(prefix))) {
     return { kind: "policy", message: AGENT_CLOUD_HOME_FORBIDDEN };
@@ -619,7 +640,7 @@ export const ADE_ACTION_MACHINE_SCOPED = {
     "access", "status", "list", "hours", "limits", "sleep", "wake", "computer_sign_in", "health", "referral", "invite_redeem", "phone_provider", "cloud_sign_in_status", "saved_chat_machine", ...CLOUD_SIGN_IN_WRITES,
     "lanes", "lane_show", "lane_git", "lane_keep", "saved_chats_list", "saved_chats_read", "sessions_list", "session_read", "backups_list", "snapshots_list", "jobs_list", "project_overview",
     "pending_approvals", "respond_approval",
-    "runner_status", "runner_ensure", "runner_stop",
+    "runner_status", "runner_ensure", "runner_stop", "runner_membership_register",
   ],
   account_vault: ["get", "set", "remove", "list", "sync", "setWhere"],
   // The account's settings (the MCP servers, presets, notifications), from a
@@ -1025,6 +1046,7 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "refreshSnapshots",
     "removeDeletedLane",
     "restoreDeletedLane",
+    "deleteGithubBranch",
     "rebaseAbort",
     "rebasePush",
     "rebaseRollback",
@@ -1313,6 +1335,7 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "listLaunches",
     "cancelLaunch",
     "retryLaunch",
+    "resumeCloudCliSignIn",
     "startLaunchNow",
     "queueLaunchMessage",
     "completeLaunchClient",
@@ -1337,6 +1360,7 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "listDrafts",
     "getDraft",
     "createDraft",
+    "createDraftWithImages",
     "updateDraft",
     "deleteDraft",
     "claimDraft",
@@ -1465,6 +1489,13 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "antigravitySignInStart",
     "antigravitySignInComplete",
     "antigravitySignInCancel",
+    "copilotAccountsList",
+    "copilotAccountsReuseGithub",
+    "copilotAccountsSignInStart",
+    "copilotAccountsSignInRead",
+    "copilotAccountsSetWhere",
+    "copilotAccountsRemove",
+    "copilotAccountsSetDefault",
     "cliLoginStart",
     "cliLoginStatus",
     "cliLoginSubmitCode",
@@ -1473,6 +1504,9 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "museSettingsClose",
     "acpProviderDiagnostics",
     "runAcpProviderDoctor",
+    "listAccountProviderApiKeys",
+    "saveAccountProviderApiKey",
+    "setProviderApiKeyWhere", "testProviderApiKey",
     "listApiCredentials",
     "getApiCredential",
     "storeApiCredential",
@@ -1654,7 +1688,7 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     // The person's client answers it on the chat's machine (user-only, above), and the agent is told.
     "tier_request", "tier_request_answer", "pending_approvals", "respond_approval",
     // Borrowed DAEX Cloud runners for offloading heavy tools from a local chat.
-    "runner_status", "runner_ensure", "runner_stop",
+    "runner_status", "runner_ensure", "runner_stop", "runner_membership_register",
     // An agent's Index search on ADE Cloud Free: a Sponsored card in its chat; it installs nothing.
     "recommend",
     // Clear a cloud computer's caches: the person from the dashboard; an agent asks the person with a card.
@@ -1867,6 +1901,7 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "writeWorkspaceText",
   ],
   pty: [
+    "createAuthTerminal", "authTerminal",
     "create",
     "dispose",
     "getShellSettings",
@@ -2141,7 +2176,7 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
   /*
    * The sign-ins the account keeps for ADE Cloud (P5). `status` returns no
    * token, key, file content or hash, so agents and other machines may read
-   * it. `captureNow` and `allowKeychain` are the person's.
+   * it. All writes are the person's.
    */
   provider_logins: [...PROVIDER_LOGIN_ACTIONS],
 };
@@ -2234,8 +2269,17 @@ export function isAutomationAllowedAdeAction(
     // The co-pilot acts on the screen of a person who sits there. An
     // automation step has no person, and could name any chat.
     && domain !== "copilot"
+    // A side chat can continue a person's existing fork. A durable wait
+    // can send another prompt or wake a chat after the rule has finished.
+    // Neither carries the rule's identity into that turn's billing check.
+    && !(domain === "chat" && (action === "startSideChat" || action === "armWait"))
     // A config save writes the whole file, owner-only keys included. The RPC
     // server checks an agent's save key by key; an automation step skips that
     // check, so it may not save the config at all.
     && !(domain === "project_config" && action === "save");
 }
+
+/** Actions that create an unattended agent session, including a new lane's agent stage. */
+export const AUTOMATION_AGENT_LAUNCHES = new Set([
+  "chat.createSession", "chat.createSessionAndSend", "chat.launchHeadless", "chat.launchCli", "chat.startLaunch", "chat.handoffSession", "cloud.lane_launch",
+]);

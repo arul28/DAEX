@@ -44,7 +44,7 @@ import type {
   NormalizedLinearIssue,
 } from "../types";
 import type { IntegrationCredentialStorage } from "../types/integrationCredentialStorage";
-import type { JiraConnectionStatus, JiraIssueDetail, JiraIssuePage, JiraListIssuesArgs } from "../types/jira";
+import type { JiraConnectionStatus, JiraErrorReason, JiraIssueDetail, JiraIssuePage, JiraListIssuesArgs } from "../types/jira";
 import type { CloudLinearOp } from "../../../../account-directory/src/cloud/contract";
 import type { AdeCloudAccountCallFn } from "./accountCalls";
 import { BRAND } from "../brand";
@@ -82,7 +82,9 @@ export type AdeCloudIntegrationError = Error & { code: string; status: number };
 
 /** Codes that mean "not connected" for a connection status, not a failure. */
 const LINEAR_NOT_CONNECTED = new Set(["linear_not_connected", "linear_needs_renewal", "linear_renewing"]);
-const JIRA_NOT_CONNECTED = new Set(["jira_not_connected", "jira_site_unsupported"]);
+const JIRA_NOT_CONNECTED = new Set(["jira_not_connected", "jira_refused", "jira_site_unsupported"]);
+/** Of these, the ones with a saved connection that does not work here, so the status says why. */
+const JIRA_PROBLEM: Readonly<Record<string, JiraErrorReason>> = { jira_refused: "unauthenticated", jira_site_unsupported: "invalid" };
 
 /** The server has no integration routes (an older server): keep today's behavior. */
 class NoRoute extends Error {}
@@ -381,7 +383,7 @@ export function createAdeCloudIntegrationReads(accountCall: () => AdeCloudAccoun
     const checkedAt = new Date().toISOString();
     try {
       // One small search: it proves the project's Jira sign-in works and names the site.
-      const page = await jiraSearch(origin, { jql: "ORDER BY updated DESC", maxResults: 1, fields: ["summary"] });
+      const page = await jiraSearch(origin, { jql: buildJiraIssueJql({ state: "all" }), maxResults: 1, fields: ["summary"] });
       return { connected: true, siteUrl: page.siteUrl, email: null, account: null, error: null, checkedAt, credentialStorage: IN_ACCOUNT };
     } catch (error) {
       const code = (error as Partial<AdeCloudIntegrationError>).code;
@@ -391,7 +393,7 @@ export function createAdeCloudIntegrationReads(accountCall: () => AdeCloudAccoun
         siteUrl: null,
         email: null,
         account: null,
-        error: code === "jira_site_unsupported" ? { reason: "invalid", message: (error as Error).message } : null,
+        error: JIRA_PROBLEM[code] ? { reason: JIRA_PROBLEM[code], message: (error as Error).message } : null,
         checkedAt,
       };
     }

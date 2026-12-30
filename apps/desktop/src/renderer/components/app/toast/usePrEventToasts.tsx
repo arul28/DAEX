@@ -225,7 +225,9 @@ export function usePrEventToasts(navigate: NavigateFunction): void {
           tone: "success",
         });
         if (notchWatching()) {
-          void import("../../notch/notchEvents").then((notch) => notch.reportMergeToNotch(event, findLane(event.laneId), pin));
+          void import("../../notch/notchEvents")
+            .then((notch) => notch.reportMergeToNotch(event, findLane(event.laneId), pin))
+            .catch(() => undefined);
         }
         return;
       }

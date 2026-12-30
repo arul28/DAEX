@@ -6,7 +6,7 @@
  * `?mockSignIns=<scenario>` turns it on. Without the flag nothing here runs
  * and every other preview is unchanged.
  *  - `on` (default): sign-ins from Mac Studio and MacBook, both cloud
- *    computers awake (T3–T7, T9, T11, T12, F2, F3, C8).
+ *    computers awake (T3–T7, T9, T10, T12, F2, F3, C8).
  *  - `none`: no cloud computer yet (F4).
  *  - `asleep`: cloud computers exist, none is awake (F5).
  *  - `noanswer`: cloud-a never answers; the page says so after 8 s (F5).
@@ -17,37 +17,20 @@
  *  - `elsewhere`: both cloud computers are awake, but neither has this
  *    project's repo, so the page can't reach one from here.
  *  - `showcase`: as `on`, but every carried sign-in is healthy and in use
- *    (Codex and Droid come from MacBook, Cursor does not end soon), for
- *    screenshots.
- *  - Claude passes: `ending`, `estimate`, `ended` (C3 / C4 / C5, P6–P8),
- *    `upload` (C9, P14, P15), `limits` (P11–P13), `nopass` (C1).
+ *    (Droid comes from MacBook, Cursor does not end soon), for screenshots.
  *
- * `&mockApprove=<end>` decides how a Claude pass approve ends: `match`
- * (default), `unchecked`, `mismatch`, `saved_here` or `failed`. The approve
- * runs on timers in the preview only (no real sign-in): the page link, then
- * the code box, then the check.
- *
- * On a cloud computer's own page (picked as a machine), its Claude accounts
- * include one pass account per pass (`pass-<id>`).
- *
- * `&mockGhCli=<state>` stages Mac Studio's GitHub CLI login for Copilot:
- * `on` (default: in the account, in use), `off`, `classic` (a classic
- * token), `timeout` (gh did not answer) or `absent` (gh not signed in).
- * `&mockGhCliOn=<end>` decides how a press on ON ends: `ok` (default),
- * `classic` or `timeout`, after a 2.5 s wait (the keychain prompt).
- *
- * `&mockSignInRow=<row>` stages one row: T1–T12 on the Grok tile, F1–F5 on
+ * `&mockSignInRow=<row>` stages one row: T1–T10 or T12 on the Grok tile, F1–F5 on
  * the Muse tile (T1, T2, F4 and F5 switch the scenario they need).
  *
  * The writes change the in-memory state and fire `providerLogins.onChanged`,
- * so the switch, Turn on, Allow on this Mac, Use on ADE Cloud, Remove and
+ * so the switch, Turn on, Use on ADE Cloud, Remove and
  * the saved key can be pressed. Each write logs one `[browser mock]` line.
  *
  * The Grok sign-in from MacBook was last renewed by cloud-a, which renews it
  * while MacBook is off (the takeover).
  */
 import { BRAND } from "../shared/brand";
-import type { ClaudePassUseView, CloudClaudeSignInState, CloudSignInEnd, CloudSignInId, CloudSignInStatus } from "../shared/cloudSignIns";
+import type { CloudSignInId, CloudSignInStatus } from "../shared/cloudSignIns";
 import type {
   ProviderLoginApplied,
   ProviderLoginProvider,
@@ -55,19 +38,15 @@ import type {
   ProviderLoginSignIn,
   ProviderLoginStatus,
 } from "../shared/types/providerLogins";
-import { claudePassAccountId } from "../shared/types/providerLogins";
 
 type Scenario =
   | "on" | "none" | "asleep" | "noanswer" | "off" | "unreadable" | "one" | "copilot-fallback" | "elsewhere"
-  | "ending" | "estimate" | "ended" | "upload" | "limits" | "nopass" | "showcase";
+  | "showcase";
 
 const SCENARIOS: readonly Scenario[] = [
   "on", "none", "asleep", "noanswer", "off", "unreadable", "one", "copilot-fallback", "elsewhere",
-  "ending", "estimate", "ended", "upload", "limits", "nopass", "showcase",
+  "showcase",
 ];
-
-type ApproveEnd = "match" | "unchecked" | "mismatch" | "saved_here" | "failed";
-const APPROVE_ENDS: readonly ApproveEnd[] = ["match", "unchecked", "mismatch", "saved_here", "failed"];
 
 function param(name: string): string | null {
   try {
@@ -120,149 +99,9 @@ type MockState = {
   row: string | null;
   enabled: boolean;
   signIns: ProviderLoginSignIn[];
-  antigravityAllowedAt: string | null;
   saved: Set<CloudSignInId>;
   /** The account's picks (place → key, or "key"), as `cloud.inUse` carries them. */
   inUse: Record<string, string>;
-  /** Claude's smart balance on ADE Cloud (`setCloudBalance`), off at the start. */
-  smartBalance: boolean;
-  passes: MockPass[];
-  /** Passes switched off for ADE Cloud. */
-  passOff: Set<string>;
-  approveEnd: ApproveEnd;
-  /** The Claude approve on this computer's service. */
-  claude: NonNullable<CloudSignInStatus["claude"]>;
-};
-
-type MockPass =
-  | { key: string; unreadable: true; createdAt: number }
-  | {
-    key: string;
-    unreadable: false;
-    email: string | null;
-    check: "match" | "kept_other" | "unchecked";
-    madeOnLabel: string | null;
-    createdAt: number;
-    renewedAt: number | null;
-    expiresAt: number;
-    expiresAtSource: "estimate" | "claude";
-    state: "active" | "ending_soon" | "estimate_passed" | "ended";
-    endedAt: number | null;
-    upload: "account" | "pending" | "refused";
-    /** What a cloud computer saw on the pass's own turns. */
-    cloudUse: ClaudePassUseView;
-    /** The same Claude account's numbers on one of the person's computers. */
-    accountUse: ClaudePassUseView;
-  };
-
-const NONE_SEEN: ClaudePassUseView = { state: "none_seen" };
-
-function seenUse(
-  kind: "pass_turn" | "account_here",
-  label: string | null,
-  seenAgoMs: number,
-  windows: { fiveHour?: Partial<{ usedPct: number | null; resetsInMs: number; status: "allowed" | "rejected" | null; resetSinceSeen: boolean }>; weekly?: Partial<{ usedPct: number | null; resetsInMs: number; status: "allowed" | "rejected" | null; resetSinceSeen: boolean }> },
-): ClaudePassUseView {
-  const now = Date.now();
-  const seenAt = now - seenAgoMs;
-  const from = { kind, label };
-  const window = (fields: NonNullable<typeof windows.fiveHour> | undefined, resetsInMs: number) => (fields
-    ? {
-      usedPct: fields.usedPct === undefined ? null : fields.usedPct,
-      resetsAt: now + (fields.resetsInMs ?? resetsInMs),
-      status: kind === "pass_turn" ? (fields.status ?? "allowed") : null,
-      seenAt,
-      resetSinceSeen: fields.resetSinceSeen ?? false,
-      from,
-    }
-    : null);
-  return {
-    state: "seen",
-    lastSeenAt: seenAt,
-    fiveHour: window(windows.fiveHour, 2 * HOUR),
-    weekly: window(windows.weekly, 4 * DAY),
-    models: {},
-    from: { ...from, seenAt },
-  };
-}
-
-function initialPasses(scenario: Scenario, now: number): MockPass[] {
-  if (scenario === "nopass") return [];
-  const a: Extract<MockPass, { unreadable: false }> = {
-    key: "claude-pass/a0a0a0a0a0a1",
-    unreadable: false,
-    email: "ada@example.com",
-    check: "match",
-    madeOnLabel: "Mac Studio",
-    createdAt: now - 165 * DAY,
-    renewedAt: null,
-    expiresAt: now + 200 * DAY,
-    expiresAtSource: "estimate",
-    state: "active",
-    endedAt: null,
-    upload: "account",
-    cloudUse: seenUse("pass_turn", null, 20 * 60_000, { fiveHour: { usedPct: 42 }, weekly: { usedPct: 18 } }),
-    accountUse: NONE_SEEN,
-  };
-  const b: Extract<MockPass, { unreadable: false }> = {
-    ...a,
-    key: "claude-pass/b0b0b0b0b0b2",
-    email: null,
-    check: "unchecked",
-    createdAt: Date.UTC(new Date(now).getUTCFullYear(), 2, 2),
-    expiresAt: now + 110 * DAY,
-    cloudUse: NONE_SEEN,
-  };
-  const d: Extract<MockPass, { unreadable: false }> = {
-    ...a,
-    key: "claude-pass/d0d0d0d0d0d4",
-    email: "ada@home.example",
-    madeOnLabel: "MacBook",
-    createdAt: now - 40 * DAY,
-    renewedAt: now - 3 * DAY,
-    expiresAt: now + 362 * DAY,
-    cloudUse: NONE_SEEN,
-    accountUse: seenUse("account_here", "MacBook", 2 * HOUR, { fiveHour: { usedPct: 12 }, weekly: { usedPct: 61 } }),
-  };
-  switch (scenario) {
-    case "ending":
-      Object.assign(a, { state: "ending_soon", expiresAt: now + 5 * DAY });
-      break;
-    case "estimate":
-      Object.assign(a, { state: "estimate_passed", expiresAt: now - 3 * DAY });
-      break;
-    case "ended":
-      for (const pass of [a, b, d]) Object.assign(pass, { state: "ended", endedAt: now - 2 * DAY });
-      break;
-    case "upload":
-      a.upload = "pending";
-      d.upload = "refused";
-      break;
-    case "limits":
-      a.cloudUse = seenUse("pass_turn", null, 10 * 60_000, { fiveHour: { usedPct: 100, status: "rejected", resetsInMs: 50 * 60_000 }, weekly: { usedPct: null } });
-      d.accountUse = seenUse("account_here", "MacBook", 6 * HOUR, { fiveHour: { usedPct: 30 }, weekly: { usedPct: 70, resetSinceSeen: true } });
-      break;
-    default:
-      break;
-  }
-  return [d, a, b, { key: "claude-pass/c0c0c0c0c0c3", unreadable: true, createdAt: 0 }];
-}
-
-function endsInDays(expiresAt: number): number {
-  return Math.max(0, Math.round((expiresAt - Date.now()) / DAY));
-}
-
-const IDLE_CLAUDE: NonNullable<CloudSignInStatus["claude"]> = {
-  state: "cancelled",
-  url: null,
-  awaitingCode: false,
-  message: null,
-  forEmail: null,
-  foundEmail: null,
-  check: null,
-  renewKey: null,
-  savedKey: null,
-  upload: null,
 };
 
 function initialState(): MockState {
@@ -290,7 +129,6 @@ function initialState(): MockState {
     }),
     signIn("cursor", MACBOOK, { class: "fixed", expiresAt: iso(now + 2 * DAY), inUseOnCloud: true }),
     signIn("droid", MAC_STUDIO, { onForCloud: false }),
-    signIn("codex", MAC_STUDIO, { account: { email: "ada@example.com", id: null } }),
     signIn("kimi", MACBOOK, { inUseOnCloud: true }),
     signIn("devin", MACBOOK, { inUseOnCloud: true }),
     signIn("qwen", MACBOOK, { inUseOnCloud: true }),
@@ -301,31 +139,21 @@ function initialState(): MockState {
     signIn("pi", MAC_STUDIO, { slot: "anthropic", key: "pi/mac-studio.anthropic", onForCloud: false }),
   ];
   const saved = new Set<CloudSignInId>(["codex", "openrouter"]);
-  const approve = param("mockApprove") as ApproveEnd | null;
   const state: MockState = {
     scenario,
     row,
     enabled: scenario !== "off",
     signIns,
-    antigravityAllowedAt: null,
     saved,
-    inUse: scenario === "nopass" ? { codex: "key" } : { codex: "key", claude: "claude-pass/a0a0a0a0a0a1" },
-    smartBalance: false,
-    passes: initialPasses(scenario, now),
-    passOff: new Set(),
-    approveEnd: approve && APPROVE_ENDS.includes(approve) ? approve : "match",
-    claude: { ...IDLE_CLAUDE },
+    inUse: { codex: "key" },
   };
   if (scenario === "showcase") {
     state.signIns = state.signIns
-      .filter((entry) => entry.provider !== "codex" && entry.provider !== "droid" && entry.provider !== "cursor")
+      .filter((entry) => entry.provider !== "droid" && entry.provider !== "cursor")
       .concat([
-        signIn("codex", MACBOOK, { account: { email: "ada@example.com", id: null }, inUseOnCloud: true }),
         signIn("cursor", MACBOOK, { inUseOnCloud: true }),
         signIn("droid", MACBOOK, { inUseOnCloud: true }),
       ]);
-    saved.delete("codex");
-    delete state.inUse.codex;
   }
   applyGrokRow(state, now);
   if (row === "F3") saved.add("muse");
@@ -349,7 +177,6 @@ function applyGrokRow(state: MockState, now: number): void {
       }
       break;
     case "T10":
-    case "T11":
       state.signIns = state.signIns.filter((entry) => entry.provider !== "grok");
       break;
     case "T12":
@@ -368,7 +195,7 @@ function applyGrokRow(state: MockState, now: number): void {
 
 function providerRows(state: MockState, own = true): ProviderLoginProviderStatus[] {
   const carry = (provider: ProviderLoginProvider): ProviderLoginProviderStatus["carry"] => {
-    if (provider === "claude") return "never";
+    if (provider === "claude" || provider === "codex" || provider === "antigravity") return "never";
     if (provider === "muse") return "fallback";
     if (provider === "copilot" && state.scenario === "copilot-fallback") return "fallback";
     return "carried";
@@ -384,102 +211,18 @@ function providerRows(state: MockState, own = true): ProviderLoginProviderStatus
       state: state.signIns.some((entry) => entry.provider === provider && entry.origin.thisComputer) ? "captured" : "not_signed_in",
       key: state.signIns.find((entry) => entry.provider === provider && entry.origin.thisComputer)?.key ?? null,
     },
-    ...(provider === "antigravity"
-      ? {
-        keychain: {
-          store: "keychain",
-          canAllow: true,
-          allowedAt: state.antigravityAllowedAt,
-          message: state.antigravityAllowedAt
-            ? `Your ${BRAND.NAME} account has a copy of this sign-in. Copy it again only after you sign in to Antigravity again on this computer.`
-            : `Antigravity keeps this sign-in in this Mac's Keychain. To use it on ${BRAND.CLOUD_NAME}, let ${BRAND.NAME} copy it into your ${BRAND.NAME} account; macOS may ask you first.`,
-        },
-      }
-      : {}),
     ...(provider === "copilot" ? { gitHubLogin: param("mockGitHub") !== "none", ...(own ? { ghCli: { present: true, user: "ada-gh" } } : {}) } : {}),
   }));
-}
-
-type MockPasses = NonNullable<ProviderLoginStatus["claudePasses"]>;
-
-/** The pass new chats use: the account's pick, else the newest one on that has not ended. */
-function newChatsKey(state: MockState): string | null {
-  const readable = state.passes.filter((pass): pass is Extract<MockPass, { unreadable: false }> => !pass.unreadable);
-  const usable = readable.filter((pass) => state.enabled && !state.passOff.has(pass.key) && pass.state !== "ended");
-  const picked = state.inUse.claude;
-  if (picked && usable.some((pass) => pass.key === picked)) return picked;
-  return usable[0]?.key ?? null;
-}
-
-/** `claudePasses` as a brain sends it: `withUse` on a cloud computer (the pass's own turns). */
-function claudePasses(state: MockState, withUse: boolean): MockPasses {
-  const current = newChatsKey(state);
-  return state.passes.map((pass) => {
-    if (pass.unreadable) return { key: pass.key, unreadable: true as const };
-    return {
-      key: pass.key,
-      unreadable: false as const,
-      label: pass.email ?? "Claude pass",
-      email: pass.email,
-      check: pass.check,
-      legacy: false,
-      on: state.enabled && !state.passOff.has(pass.key),
-      newChats: pass.key === current,
-      madeOnLabel: pass.madeOnLabel,
-      createdAt: pass.createdAt,
-      renewedAt: pass.renewedAt,
-      expiresAt: pass.expiresAt,
-      expiresAtSource: pass.expiresAtSource,
-      endsInDays: endsInDays(pass.expiresAt),
-      state: pass.state,
-      noticeDueAt: pass.expiresAt - 14 * DAY,
-      upload: pass.upload,
-      localInstanceId: null,
-      appliedHere: withUse,
-      homeHasLogin: false,
-      smartBalance: state.smartBalance,
-      endedAt: pass.endedAt,
-      use: withUse ? pass.cloudUse : NONE_SEEN,
-    };
-  });
-}
-
-/** `cloudSignInStatus().passes`: the account side, with the same account's numbers on a computer. */
-function accountPasses(state: MockState): NonNullable<CloudSignInStatus["passes"]> {
-  return state.passes.map((pass) => {
-    if (pass.unreadable) return { key: pass.key, unreadable: true as const };
-    return {
-      key: pass.key,
-      label: pass.email ?? "Claude pass",
-      email: pass.email,
-      check: pass.check,
-      legacy: false,
-      madeOnLabel: pass.madeOnLabel,
-      createdAt: pass.createdAt,
-      renewedAt: pass.renewedAt,
-      expiresAt: pass.expiresAt,
-      expiresAtSource: pass.expiresAtSource,
-      endsInDays: endsInDays(pass.expiresAt),
-      state: pass.state,
-      endedAt: pass.endedAt,
-      noticeDueAt: pass.expiresAt - 14 * DAY,
-      localInstanceId: null,
-      use: pass.accountUse,
-      upload: pass.upload,
-      unreadable: false as const,
-    };
-  });
 }
 
 function accountStatus(state: MockState): ProviderLoginStatus {
   if (state.scenario === "unreadable") {
     return {
       thisComputer: { capture: "off", reason: "vault_unavailable", message: `${BRAND.NAME} couldn't read your ${BRAND.NAME} account.`, label: "Mac Studio", cloudComputer: false, lastPassAt: null },
-      cloud: { enabled: true, inUse: {}, claude: { smartBalance: false } },
+      cloud: { enabled: true, inUse: {} },
       signIns: [],
       providers: providerRows(state),
       applied: null,
-      claudePasses: [],
     };
   }
   return {
@@ -491,12 +234,11 @@ function accountStatus(state: MockState): ProviderLoginStatus {
       cloudComputer: false,
       lastPassAt: iso(Date.now() - 4 * 60_000),
     },
-    cloud: { enabled: state.enabled, inUse: { ...state.inUse }, claude: { smartBalance: state.smartBalance } },
+    cloud: { enabled: state.enabled, inUse: { ...state.inUse } },
     signIns: state.signIns.map((entry) => ({ ...entry })),
     providers: providerRows(state),
     applied: null,
     gitHub: { ghCli: param("mockGitHub") !== "none", pat: false },
-    claudePasses: claudePasses(state, false),
   };
 }
 
@@ -524,8 +266,7 @@ function appliedRows(state: MockState): ProviderLoginApplied[] {
       case "T7": return row("grok", { state: "failed", key: null, message: "The disk is full." });
       case "T8": return row("grok", { key: keyOf("grok"), ownerOff: { ownerLabel: "Mac Studio", at: iso(now - 10 * 60_000) } });
       case "T9": return row("grok", { state: "none", key: null });
-      case "T10":
-      case "T11": return row("grok", { state: "none", key: null });
+      case "T10": return row("grok", { state: "none", key: null });
       case "T12": return row("grok", { key: keyOf("grok"), renewalSafe: false });
       default: return row("grok", { key: keyOf("grok") });
     }
@@ -546,11 +287,10 @@ function appliedRows(state: MockState): ProviderLoginApplied[] {
 function cloudStatus(state: MockState, name: string): ProviderLoginStatus {
   return {
     thisComputer: { capture: "off", reason: "not_this_runtime", message: null, label: name, cloudComputer: true, lastPassAt: iso(Date.now() - 60_000) },
-    cloud: { enabled: state.enabled, inUse: { ...state.inUse }, claude: { smartBalance: state.smartBalance } },
+    cloud: { enabled: state.enabled, inUse: { ...state.inUse } },
     signIns: state.signIns.map((entry) => ({ ...entry, origin: { ...entry.origin, thisComputer: false } })),
     providers: providerRows(state, false),
     applied: appliedRows(state),
-    claudePasses: claudePasses(state, true),
   };
 }
 
@@ -652,17 +392,6 @@ export function applyBrowserMockProviderLogins(ade: any): void {
       await wait(800);
       return statusFor(pin);
     },
-    allowKeychain: async () => {
-      console.info("[browser mock] providerLogins.allowKeychain started");
-      // macOS asks first; the preview waits as long as a person reading the prompt.
-      await wait(2500);
-      state.antigravityAllowedAt = iso(Date.now());
-      // `mockAgy=named`: the copy is the account agy named on this computer.
-      const account = param("mockAgy") === "named" ? { account: { email: "ada@example.com", id: null } } : {};
-      state.signIns.push(signIn("antigravity", MAC_STUDIO, { slot: "personal", key: "antigravity/mac-studio.personal", inUseOnCloud: true, ...account }));
-      changed();
-      return accountStatus(state);
-    },
     use: async (args: { provider: ProviderLoginProvider; key: string | null }) => {
       console.info(`[browser mock] providerLogins.use ${args.provider} ${args.key ?? "newest"}`);
       await wait(300);
@@ -680,10 +409,6 @@ export function applyBrowserMockProviderLogins(ade: any): void {
     setCloud: async (args: { key: string; on: boolean }) => {
       console.info(`[browser mock] providerLogins.setCloud ${args.key} ${args.on ? "on" : "off"}`);
       await wait(300);
-      if (args.key.startsWith("claude-pass/")) {
-        if (args.on) state.passOff.delete(args.key);
-        else state.passOff.add(args.key);
-      }
       const entry = state.signIns.find((candidate) => candidate.key === args.key);
       if (entry) {
         entry.onForCloud = args.on;
@@ -699,18 +424,10 @@ export function applyBrowserMockProviderLogins(ade: any): void {
       changed();
       return accountStatus(state);
     },
-    setCloudBalance: async (args: { provider: "claude"; on: boolean }) => {
-      console.info(`[browser mock] providerLogins.setCloudBalance ${args.on ? "on" : "off"}`);
-      await wait(300);
-      state.smartBalance = args.on;
-      changed();
-      return accountStatus(state);
-    },
     remove: async (args: { key: string }) => {
       console.info(`[browser mock] providerLogins.remove ${args.key}`);
       const removed = state.signIns.find((entry) => entry.key === args.key);
       state.signIns = state.signIns.filter((entry) => entry.key !== args.key);
-      state.passes = state.passes.filter((pass) => pass.key !== args.key);
       if (removed) settleInUse(removed.provider);
       for (const [place, key] of Object.entries(state.inUse)) {
         if (key === args.key) delete state.inUse[place];
@@ -726,88 +443,13 @@ export function applyBrowserMockProviderLogins(ade: any): void {
 
   const computersShown = state.scenario === "none" ? [] : state.scenario === "one" ? CLOUD_COMPUTERS.slice(0, 1) : CLOUD_COMPUTERS;
   const awake = new Set<string>(awakeComputers(state).map((computer) => computer.id));
-  const savedList = () => (["claude", "codex", "cursor", "droid", "grok", "copilot", "devin", "muse", "openrouter"] as CloudSignInId[])
+  const savedList = () => (["codex", "antigravity", "cursor", "droid", "grok", "copilot", "devin", "muse", "openrouter"] as CloudSignInId[])
     .map((id) => ({ id, saved: state.saved.has(id), savedAt: state.saved.has(id) ? Date.now() - 5 * DAY : null }));
   const signInListeners = new Set<() => void>();
-  /** What `cloud.cloudSignInStatus` answers: the saved keys, the passes, the approve, and this computer's Claude accounts. */
-  const signInStatus = (): CloudSignInStatus => ({
-    saved: savedList(),
-    unknown: false,
-    claude: { ...state.claude },
-    localAccounts: [
-      { instanceId: "claude", email: "ada@example.com", isDefault: true },
-      { instanceId: "claude-2", email: "ada@home.example", isDefault: false },
-    ],
-    passes: accountPasses(state),
-  });
+  const signInStatus = (): CloudSignInStatus => ({ saved: savedList(), unknown: false });
   /** A window's action changed the cloud sign-ins: every window hears it (main sends this after each action). */
   const signInChanged = () => {
     for (const listener of signInListeners) listener();
-  };
-  // ── The Claude approve, on timers in the preview (no real sign-in) ──
-  let approveTimer: ReturnType<typeof setTimeout> | null = null;
-  const later = (ms: number, step: () => void) => {
-    if (approveTimer) clearTimeout(approveTimer);
-    approveTimer = setTimeout(() => {
-      approveTimer = null;
-      step();
-    }, ms);
-  };
-  const setClaude = (patch: Partial<NonNullable<CloudSignInStatus["claude"]>>) => {
-    state.claude = { ...state.claude, ...patch };
-  };
-  const savePass = (email: string | null, check: "match" | "kept_other" | "unchecked", upload: "account" | "pending") => {
-    const now = Date.now();
-    const renewKey = state.claude.renewKey;
-    const key = renewKey ?? `claude-pass/${Math.random().toString(16).slice(2, 8).padEnd(6, "0")}${Date.now().toString(16).slice(-6)}`;
-    const fresh: MockPass = {
-      key,
-      unreadable: false,
-      email,
-      check,
-      madeOnLabel: "Mac Studio",
-      createdAt: renewKey ? (state.passes.find((pass) => pass.key === renewKey)?.createdAt ?? now) : now,
-      renewedAt: renewKey ? now : null,
-      expiresAt: now + 365 * DAY,
-      expiresAtSource: "estimate",
-      state: "active",
-      endedAt: null,
-      upload,
-      cloudUse: NONE_SEEN,
-      accountUse: NONE_SEEN,
-    };
-    state.passes = [fresh, ...state.passes.filter((pass) => pass.key !== key)];
-    return key;
-  };
-  const finish = () => {
-    const forEmail = state.claude.forEmail;
-    switch (state.approveEnd) {
-      case "failed":
-        setClaude({ state: "failed", message: "Claude Code stopped before it made a pass. Try again." });
-        return;
-      case "saved_here": {
-        const key = savePass(forEmail, "match", "pending");
-        setClaude({ state: "saved_here", foundEmail: forEmail, check: "match", savedKey: key, upload: "pending", message: `${BRAND.NAME} couldn't reach your account yet. The pass is kept on this computer, and ${BRAND.NAME} sends it on its own.` });
-        changed();
-        return;
-      }
-      case "mismatch":
-        if (forEmail) {
-          setClaude({ state: "mismatch", foundEmail: "someone@else.example", check: null });
-          return;
-        }
-        break;
-      default:
-        break;
-    }
-    const unchecked = state.approveEnd === "unchecked";
-    const found = unchecked ? null : forEmail ?? "ada@work.example";
-    setClaude({ state: "saving", foundEmail: found, check: unchecked ? "unchecked" : "match" });
-    later(800, () => {
-      const key = savePass(found ?? forEmail, unchecked ? "unchecked" : "match", "account");
-      setClaude({ state: "succeeded", savedKey: key, upload: "account" });
-      changed();
-    });
   };
   ade.cloud = {
     getStatus: async () => ({ connected: true, signedOut: false, instanceCount: computersShown.length, runningCount: awake.size, error: null }),
@@ -825,58 +467,19 @@ export function applyBrowserMockProviderLogins(ade: any): void {
       signInListeners.add(cb);
       return () => signInListeners.delete(cb);
     },
-    cloudSignInClaudeStart: async (args?: { forEmail?: string | null; renewKey?: string | null }) => {
-      console.info(`[browser mock] cloud.cloudSignInClaudeStart for ${args?.forEmail ?? "another account"}${args?.renewKey ? ` (renew ${args.renewKey})` : ""}`);
-      await wait(250);
-      state.claude = { ...IDLE_CLAUDE, state: "running" as CloudClaudeSignInState, forEmail: args?.forEmail ?? null, renewKey: args?.renewKey ?? null };
-      later(900, () => {
-        setClaude({ url: "https://claude.ai/oauth/authorize?code=true&mock=preview" });
-        later(1200, () => setClaude({ awaitingCode: true }));
-      });
-      signInChanged();
-      return signInStatus();
-    },
-    cloudSignInClaudeCode: async () => {
-      // The code itself is never kept or logged.
-      console.info("[browser mock] cloud.cloudSignInClaudeCode");
-      await wait(250);
-      setClaude({ state: "verifying", awaitingCode: false });
-      later(1500, finish);
-      signInChanged();
-      return signInStatus();
-    },
-    cloudSignInClaudeKeep: async () => {
-      console.info("[browser mock] cloud.cloudSignInClaudeKeep");
-      await wait(250);
-      const found = state.claude.foundEmail;
-      setClaude({ state: "saving", check: "kept_other" });
-      later(800, () => {
-        const key = savePass(found, "kept_other", "account");
-        setClaude({ state: "succeeded", savedKey: key, upload: "account" });
-        changed();
-      });
-      signInChanged();
-      return signInStatus();
-    },
-    cloudSignInClaudeCancel: async () => {
-      console.info("[browser mock] cloud.cloudSignInClaudeCancel");
-      if (approveTimer) clearTimeout(approveTimer);
-      approveTimer = null;
-      setClaude({ state: "cancelled", awaitingCode: false });
-      signInChanged();
-      return signInStatus();
-    },
     cloudSignInSaveKey: async (id: CloudSignInId) => {
       // The key itself is never kept or logged; only that one was saved.
       console.info(`[browser mock] cloud.cloudSignInSaveKey ${id}`);
       await wait(300);
       state.saved.add(id);
+      signInChanged();
       return signInStatus();
     },
     cloudSignInRemove: async (id: CloudSignInId) => {
       console.info(`[browser mock] cloud.cloudSignInRemove ${id}`);
       await wait(300);
       state.saved.delete(id);
+      signInChanged();
       for (const [place, key] of Object.entries(state.inUse)) {
         if (key === "key" && (place === id || (id === "openrouter" && place === "opencode"))) {
           delete state.inUse[place];
@@ -887,26 +490,8 @@ export function applyBrowserMockProviderLogins(ade: any): void {
       return signInStatus();
     },
   };
-  /** As desktop main computes it (cloudSignInEndWarning.ts): the soonest due pass, ended first; nothing while off. */
-  const signInEnd = (): CloudSignInEnd | null => {
-    if (!state.enabled) return null;
-    const now = Date.now();
-    const due: CloudSignInEnd[] = [];
-    for (const pass of state.passes) {
-      if (pass.unreadable) continue;
-      const passState: CloudSignInEnd["state"] | null = pass.state === "ended"
-        ? "ended"
-        : pass.state === "estimate_passed" ? "estimate_passed" : pass.expiresAt - 7 * DAY <= now ? "ending" : null;
-      if (passState) {
-        due.push({ kind: "claude_pass", key: pass.key, state: passState, email: pass.email, expiresAt: pass.expiresAt, endedAt: pass.endedAt, endsInDays: endsInDays(pass.expiresAt), more: 0, fingerprint: "" });
-      }
-    }
-    if (!due.length) return null;
-    due.sort((x, y) => ((x.state === "ended") === (y.state === "ended") ? x.expiresAt - y.expiresAt : x.state === "ended" ? -1 : 1));
-    return { ...due[0]!, more: due.length - 1, fingerprint: due.map((entry) => `${entry.key}:${entry.state}`).sort().join("|") };
-  };
   ade.cloudAccess = {
-    read: async () => ({ enabled: true, signInEnd: signInEnd() }),
+    read: async () => ({ enabled: true, signInEnd: null }),
     onChanged: () => () => undefined,
   };
 
@@ -942,28 +527,6 @@ export function applyBrowserMockProviderLogins(ade: any): void {
         { rootPath: root, displayName: current?.displayName ?? MOCK_REPO.displayName, lastOpenedAt: iso(Date.now()), exists: true, kind: "local", gitOriginUrl: MOCK_REPO.gitOriginUrl },
         ...list.filter((entry) => entry.rootPath !== root),
       ];
-    };
-  }
-
-  // A cloud computer's own Claude accounts include one pass account per pass (`pass-<id>`).
-  const instances = ade.providerInstances;
-  if (instances?.list) {
-    const baseList = instances.list;
-    instances.list = async (args?: { provider?: string }, pin?: unknown) => {
-      const base = (await baseList(args, pin)) ?? [];
-      if (!cloudTargetOf(pin) || (args?.provider && args.provider !== "claude")) return base;
-      const passAccounts = state.passes.map((pass) => ({
-        id: claudePassAccountId(pass.key),
-        provider: "claude",
-        label: (!pass.unreadable && pass.email) || "Claude pass",
-        configHome: `/home/ade/.ade/provider-homes/claude/${claudePassAccountId(pass.key)}`,
-        isDefault: false,
-        createdAt: iso(pass.createdAt || Date.now()),
-        ...(!pass.unreadable && pass.email ? { account: { email: pass.email, plan: "max" } } : {}),
-        signedIn: !pass.unreadable && pass.state !== "ended",
-        ...(!pass.unreadable && pass.state === "ended" ? { loginBroken: true } : {}),
-      }));
-      return [...base, ...passAccounts];
     };
   }
 

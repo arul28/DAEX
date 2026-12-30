@@ -101,7 +101,7 @@ func laneMoveItems(sessions: [TerminalSessionSummary], chats: [AgentChatSessionS
   for row in sessions {
     guard row.archivedAt == nil, !laneMoveLockedAway(row.crossMachineHandoff), seen.insert(row.id).inserted else { continue }
     if isWorkChatToolType(row.toolType) {
-      guard let chat = work[row.id], row.settledAt == nil, chat.archivedAt == nil,
+      guard let chat = work[row.id], row.settledAt == nil || row.isLead, chat.archivedAt == nil,
             !laneMoveLockedAway(chat.crossMachineHandoff) else { continue }
       let provider = nonEmptyTrimmed(chat.provider)?.lowercased() ?? laneMoveChatProvider(toolType: row.toolType) ?? ""
       items.append(LaneMoveItem(

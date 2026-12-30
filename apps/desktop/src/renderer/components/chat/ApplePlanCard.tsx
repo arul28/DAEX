@@ -23,6 +23,11 @@ import {
 } from "@phosphor-icons/react";
 import type { PendingInputRequest } from "../../../shared/types";
 import {
+  APPLE_PLAN_ALWAYS_ALLOW_DECLINE_VALUE,
+  APPLE_PLAN_ALWAYS_ALLOW_QUESTION_ID,
+  APPLE_PLAN_ALWAYS_ALLOW_VALUE,
+} from "../../../shared/machineChecksTrust";
+import {
   APPLE_PLAN_CLOSED_ANSWER_KEY,
   APPLE_PLAN_OPTION_QUESTION_ID,
   APPLE_PLAN_REPLACED,
@@ -53,7 +58,7 @@ import { showToast } from "../app/toast/toastStore";
 import { AnchoredMenu } from "../ui/AnchoredMenu";
 import { moveMenuFocus } from "../ui/ContextMenu";
 import { Z_LAYERS } from "../ui/zLayers";
-import { CardError, CardReceipt, cardEscapeHandler } from "./composerCardParts";
+import { CardError, CardReceipt, cardEscapeHandler, useCardAsker } from "./composerCardParts";
 import { MachineAvatar, machineFormFactor, machinePlatform } from "../remoteTargets/MachineIdentity";
 import { CloudLogo } from "../remoteTargets/cloudBrand";
 import { BrandMark } from "../terminals/workToolBrandMarks";
@@ -525,6 +530,8 @@ function WhereArt({ kind }: { kind: DevicePickKind }) {
 }
 
 export function ApplePlanComposer({
+  request,
+  chatProvider,
   card,
   responding,
   error,
@@ -533,6 +540,7 @@ export function ApplePlanComposer({
   onClose,
 }: {
   request: PendingInputRequest;
+  chatProvider: string | null;
   card: ApplePlanCardMetadata;
   responding: boolean;
   error: string | null;
@@ -540,13 +548,14 @@ export function ApplePlanComposer({
   onDecline: () => void | Promise<boolean>;
   /** Closes it with no answer, which is not a No. Absent: non-`where` cards fall back to "Not now", while `where` cards hide the X button rather than declining. */
   onClose?: () => void | Promise<boolean>;
-  chatProvider?: string | null;
 }) {
   // "Where should iPhone work run?": one card for building, running and testing.
   const where = card.where ?? null;
-  const chatAsker = usePromptCardAsker(null);
+  const { family } = useCardAsker(request.source, chatProvider);
+  // Without a session provider, "ade" and "acp" identify only the transport.
+  const chatAsker = usePromptCardAsker(family === "ade" || family === "acp" ? null : family);
   const asker = where?.helper ? { name: where.askerName ?? "A helper", face: <Robot size={15} weight="duotone" aria-hidden /> } : chatAsker;
-  const [scope, setScope] = useState<DevicePickScope>(where?.defaultScope ?? "chat");
+  const [scope, setScope] = useState<DevicePickScope>(!where || where.scopes.includes("chat") ? "chat" : where.defaultScope);
   const checkAgain = card.options.find((opt) => opt.id === "check-again") ?? null;
   // "Check again" and the checklist's fixes are not places to run the app:
   // each lives beside the line it helps.
@@ -574,6 +583,10 @@ export function ApplePlanComposer({
     || opt.requiresSpendConsent || opt.costKind === "credits"
     || tileKind(opt) === "flight" || tileKind(opt) === "link" || tileKind(opt) === "expo"));
   const [rememberChoice, setRememberChoice] = useState(() => card.canRemember && !startsUnticked(selectedOption));
+  // Explicit opt-in checkbox when the selected local peer currently has auto-checks OFF.
+  // Always starts unchecked and resets when the user picks another option.
+  const [alwaysAllowMachine, setAlwaysAllowMachine] = useState<boolean>(false);
+  const canAlwaysAllowSelected = Boolean(where && where.kind !== "mac" && selectedOption?.canAlwaysAllowChecks === true && !setupOnly);
   const rememberScopeValue = /project/i.test(card.rememberScopeLabel) ? "project" : "lane";
   const blockers = (card.checklist ?? []).filter((check) => !check.ok);
   // A new lane simulator: "Simulator: <model> · Change". With no model yet, the person picks one first.
@@ -599,10 +612,12 @@ export function ApplePlanComposer({
     const keep = next.find((opt) => place(opt) === place(selectedOption)) ?? next.find((opt) => opt.recommended) ?? next[0] ?? null;
     if (keep) setSelectedId(keep.id);
     setRememberChoice(card.canRemember && !startsUnticked(keep));
+    setAlwaysAllowMachine(false);
   };
-  const answer = (optionId: string, remember: boolean, spend: boolean) => {
+  const answer = (optionId: string, remember: boolean, spend: boolean, alwaysAllow = false) => {
     if (responding) return;
     const model = modelFor(optionId);
+    const chosen = card.options.find((opt) => opt.id === optionId);
     onAnswer({
       [APPLE_PLAN_OPTION_QUESTION_ID]: optionId,
       // Only include the simulator model when the person picked or changed it on this card.
@@ -611,11 +626,15 @@ export function ApplePlanComposer({
         : card.canRemember ? { [APPLE_PLAN_REMEMBER_QUESTION_ID]: remember ? rememberScopeValue : "once" } : {}),
       // The button names the price, so pressing it is the spend consent.
       ...(spend ? { [APPLE_PLAN_SPEND_CONFIRM_QUESTION_ID]: APPLE_PLAN_SPEND_CONFIRM_VALUE } : {}),
+      // Explicit opt-in only when shown for this verified local peer.
+      ...(where && where.kind !== "mac" && chosen?.canAlwaysAllowChecks === true
+        ? { [APPLE_PLAN_ALWAYS_ALLOW_QUESTION_ID]: alwaysAllow ? APPLE_PLAN_ALWAYS_ALLOW_VALUE : APPLE_PLAN_ALWAYS_ALLOW_DECLINE_VALUE }
+        : {}),
     });
   };
   const submit = () => {
     if (!selectedOption || blockers.length || needsModel) return;
-    answer(selectedOption.id, card.canRemember && rememberChoice, paid);
+    answer(selectedOption.id, card.canRemember && rememberChoice, paid, canAlwaysAllowSelected && alwaysAllowMachine);
   };
   const checkButton = (className: string) => checkAgain && !setupOnly ? (
     <button type="button" className={className} disabled={responding} onClick={() => answer(checkAgain.id, false, false)}>
@@ -699,10 +718,26 @@ export function ApplePlanComposer({
         ) : null}
         {card.checklist?.length ? <h4 className="ade-apple-plan-section-title">Where should I build it?</h4> : null}
         <PlaceRows key={team?.id ?? ""} rows={rows} label={question} selectedId={selectedOption?.id ?? null} disabled={responding} checkButton={checkButton}
-          onSelect={(id) => { setSelectedId(id); setRememberChoice(card.canRemember && !startsUnticked(rows.find((opt) => opt.id === id) ?? null)); }} />
+          onSelect={(id) => {
+            setSelectedId(id);
+            setRememberChoice(card.canRemember && !startsUnticked(rows.find((opt) => opt.id === id) ?? null));
+            setAlwaysAllowMachine(false);
+          }} />
         {simModel && modelLine ? (
           <PlanPickLine label="Simulator" value={displayedModel?.id ?? null} placeholder="Choose a model" choices={simModel.choices}
             onPick={setPickedModelId} disabled={responding} testid="apple-plan-sim-model" />
+        ) : null}
+        {canAlwaysAllowSelected && selectedOption ? (
+          <label className="ade-apple-plan-remember" style={{ marginTop: 8 }}>
+            <input
+              type="checkbox"
+              checked={alwaysAllowMachine}
+              disabled={responding}
+              data-testid="apple-plan-always-allow"
+              onChange={(event) => setAlwaysAllowMachine(event.target.checked)}
+            />
+            <span>{`Always allow checks on ${cleanOptionTitle(selectedOption.label)} when it has room`}</span>
+          </label>
         ) : null}
       </section>
 
@@ -727,7 +762,7 @@ export function ApplePlanComposer({
           {where ? "No" : "Not now"}
         </button>
         {where ? (
-          setupOnly ? null : <RememberScope scopes={where.scopes} value={scope} onPick={setScope} disabled={responding} />
+          setupOnly || where.scopes.every((entry) => entry === "chat") ? null : <RememberScope scopes={where.scopes} value={scope} onPick={setScope} disabled={responding} />
         ) : card.canRemember && !setupOnly ? (
           <label className="ade-apple-plan-remember ade-pc-push">
             <input type="checkbox" checked={rememberChoice} disabled={responding} data-testid="apple-plan-remember"

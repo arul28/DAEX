@@ -94,7 +94,9 @@ export function laneBulkArchiveSkipReason(lane: ProjectLaneHealth, risk: LaneRec
     if (reason.code === "dirty_worktree" || reason.code === "active_work") return reason.message;
   }
   const savedByMergedPr = lane.pr?.state === "merged" && lane.unpushedCommits === 0;
-  if (risk.hasUnpushedCommits && !savedByMergedPr) return "It has commits that aren't pushed.";
+  if (risk.hasUnpushedCommits && !savedByMergedPr) {
+    return risk.unpushedUnchecked && risk.unpushedCommitCount === 0 ? `${BRAND.NAME} could not check whether its work is on GitHub.` : "It has commits that aren't pushed.";
+  }
   return null;
 }
 

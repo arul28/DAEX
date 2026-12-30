@@ -1,3 +1,4 @@
+import type { AdeCardPayload } from "../../../shared/adeCard";
 import type {
   AgentChatApprovalDecision,
   AgentChatRespondToInputArgs,
@@ -149,6 +150,11 @@ export function createCliCardInputs(deps: CliCardInputsDeps) {
     if (entry.accepting) throw new Error("An answer is already being saved.");
     const decision = args.decision ?? "accept";
     const byPerson = !args.runtimeActor && args.unattributed !== true && delivery?.unattributed !== true;
+    if (entry.request.providerMetadata?.claude_cloud_sign_in && !byPerson) {
+      const loginMeta = entry.request.providerMetadata.claude_cloud_sign_in as { provider?: string };
+      const label = loginMeta?.provider === "codex" ? "Codex" : "Claude";
+      throw new Error(`Only a person can complete ${label} sign-in.`);
+    }
     if (ACCEPTING_DECISIONS.has(decision) && entry.beforeAccept) {
       entry.accepting = true;
       try {
@@ -177,5 +183,23 @@ export function createCliCardInputs(deps: CliCardInputsDeps) {
     }
   };
 
-  return { ask, list, respond, cancelAll, has: (sessionId: string) => bySession.has(sessionId.trim()) };
+  // Display cards have their own person-only actions. They must never
+  // accept a generic answer or send a key to the underlying terminal.
+  const display = (cards: AdeCardPayload[]): PendingInputRequest[] => cards
+    .filter((card) => card.state === "live")
+    .map((card) => ({
+      requestId: `cli-card:${card.cardId}`,
+      itemId: `cli-card:${card.cardId}`,
+      source: "ade",
+      kind: "structured_question",
+      title: card.title,
+      description: card.fallbackText,
+      blocking: false,
+      allowsFreeform: false,
+      canProceedWithoutAnswer: true,
+      questions: [],
+      providerMetadata: { cliCard: card },
+    }));
+
+  return { ask, list, display, respond, cancelAll, has: (sessionId: string) => bySession.has(sessionId.trim()) };
 }

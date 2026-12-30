@@ -1,5 +1,6 @@
 import {
   CLOUD_SIGN_IN_CODE_REFUSED,
+  CLOUD_SIGN_IN_CODE_RETRY,
   CLOUD_SIGN_IN_MAX_CODES,
   CLOUD_SIGN_IN_TOO_MANY_CODES,
   cloudRemoteSignInRefusal,
@@ -11,7 +12,7 @@ import {
   type CloudRemoteSignInStatus,
 } from "./contract";
 import { UNREADABLE_REQUEST_MESSAGE, badRequest, fail, json, readJson } from "./http";
-import { commandWith, readResult } from "./planCleanup";
+import { commandWith, readResult } from "./computerCommands";
 import type { CloudProvider } from "./provider";
 import { captureCloudSignInStep, type CloudWaitUntil } from "./analytics";
 import { signInClientOf } from "./signInWait";
@@ -57,7 +58,7 @@ function statusAnswer(stdout: string, jobId: string): Response {
 }
 
 function statusOf(result: Record<string, unknown>, jobId: string): CloudRemoteSignInStatus | null {
-  const state = result.state === "pending" || result.state === "done" || result.state === "failed" ? result.state as CloudRemoteSignInState : null;
+  const state = result.state === "pending" || result.state === "running" || result.state === "verifying" || result.state === "done" || result.state === "failed" ? result.state as CloudRemoteSignInState : null;
   if (!state) return null;
   const verdict = result.verdict === "refused" || result.verdict === "accepted" ? result.verdict : null;
   return {
@@ -67,7 +68,8 @@ function statusOf(result: Record<string, unknown>, jobId: string): CloudRemoteSi
     userCode: readString(result.userCode),
     needsPastedCode: result.needsPastedCode === true,
     // A refused code always says what to do next, whatever the provider printed.
-    reason: verdict === "refused" ? CLOUD_SIGN_IN_CODE_REFUSED : readString(result.reason),
+    reason: verdict !== "refused" ? readString(result.reason)
+      : state === "running" && result.needsPastedCode === true ? CLOUD_SIGN_IN_CODE_RETRY : CLOUD_SIGN_IN_CODE_REFUSED,
     ...(verdict ? { verdict } : {}),
   };
 }

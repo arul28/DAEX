@@ -1,4 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as sentry from "../../../shared/sentry/capture";
+import { runInCapturedIpcCall } from "../../sentry/ipcCallScope";
+import { createAccountSettingsSyncService } from "./accountSettingsSync";
+import { createAccountVaultBridge } from "./accountVaultBridge";
+import { AdeExpectedError } from "../../../shared/expectedError";
 import { EncryptedFileCredentialStore } from "../../../../../ade-cli/src/services/credentials/credentialStore";
 import {
   createAccountBridge,
@@ -657,6 +662,70 @@ describe("accountBridge.status auto-repair", () => {
 
     expect(bridge.status()).toMatchObject({ sessionState: "unreadable" });
   });
+});
+
+it("reports only delegated account failures once without exposing arguments or changing local fallback", async () => {
+  const active = vi.spyOn(sentry, "isSentryActive").mockReturnValue(true);
+  const capture = vi.spyOn(sentry, "captureProblem").mockImplementation(() => {});
+  const callActionForRoot = vi.fn().mockRejectedValue(new Error("private-message"));
+  const routing = { getPool: () => ({ callActionForRoot }), getRootPath: () => "private-project" };
+  const settings = createAccountSettingsSyncService(routing);
+  const vault = createAccountVaultBridge(routing);
+  callActionForRoot.mockResolvedValueOnce({ result: [{
+    scope: "all", kind: "provider_api_key", key: "openai", updatedAt: "now", keyRevision: "revision", withheld: true,
+  }] });
+  expect(await vault.list("all")).toMatchObject({ ok: true, value: [{ keyRevision: "revision", value: null, withheld: true }] });
+  const write = () => settings.set("private-scope", "private-key", "private-value");
+  try {
+    await write(); // Background project action is the host's responsibility.
+    callActionForRoot.mockResolvedValueOnce({ result: false });
+    await runInCapturedIpcCall(write);
+    callActionForRoot.mockRejectedValueOnce(new AdeExpectedError("private-refusal", "user"));
+    await runInCapturedIpcCall(write);
+    expect(capture).not.toHaveBeenCalled();
+    expect(await runInCapturedIpcCall(write)).toMatchObject({ ok: false, unavailable: true });
+    await runInCapturedIpcCall(write);
+    await runInCapturedIpcCall(() => vault.list("private-scope"));
+    expect(capture.mock.calls.map(([, context]) => context?.fingerprint)).toEqual([
+      ["desktop", "account_settings", "set"], ["desktop", "account_vault", "list"],
+    ]);
+    expect(JSON.stringify(capture.mock.calls)).not.toContain("private-");
+    // No mode read on this pool: no mode tag, and an unknown error is "other".
+    expect(capture.mock.calls.map(([, context]) => [context?.tags?.runtime_mode, context?.tags?.cause])).toEqual([
+      [undefined, "other"], [undefined, "other"],
+    ]);
+
+    // The two diagnostic tags are fixed words. One report per action per hour, so each case uses its own action.
+    capture.mockClear();
+    let mode: unknown = "isolated";
+    const runtimeMode = vi.fn(() => mode as string);
+    const diagnosed = createAccountSettingsSyncService({ ...routing, getPool: () => ({ callActionForRoot, runtimeMode }) });
+    const reply = (text: string) => Object.assign(new Error(text), { rpcCode: -32602 });
+    const failures: Array<[() => Promise<unknown>, unknown, unknown, string]> = [
+      [() => diagnosed.list("private-scope"), reply("Domain 'account_settings' is unavailable in this runtime."), "isolated", "domain_unavailable"],
+      [() => diagnosed.get("private-scope", "private-key"),
+        new Error("Remote DAEX service method ade/actions/call failed (code -32602): Unknown projectId: project_0a1b2c"), "app_fallback", "project_registration"],
+      [() => diagnosed.remove("private-scope", "private-key"),
+        new Error("Remote DAEX service connection lost: private-socket"), "primary", "connection"],
+      [() => diagnosed.deletedKeys("private-scope"),
+        reply("Domain 'private-domain' is unavailable in this runtime. connection lost"), "private-mode", "brain_reply"],
+    ];
+    for (const [run, error, nextMode] of failures) {
+      mode = nextMode;
+      callActionForRoot.mockRejectedValueOnce(error);
+      expect(await runInCapturedIpcCall(run)).toMatchObject({ ok: false, unavailable: true });
+    }
+    expect(capture.mock.calls.map(([, context]) => [context?.tags?.runtime_mode, context?.tags?.cause])).toEqual(
+      failures.map(([, , sentMode, cause]) => [sentMode === "private-mode" ? undefined : sentMode, cause]),
+    );
+    // Only the failure path reads the mode, one time for each report candidate.
+    expect(runtimeMode).toHaveBeenCalledTimes(failures.length);
+    expect(JSON.stringify(capture.mock.calls)).not.toContain("private-");
+    expect(JSON.stringify(capture.mock.calls)).not.toContain("project_0a1b2c");
+  } finally {
+    active.mockRestore();
+    capture.mockRestore();
+  }
 });
 
 describe("accountBridge.publishAccountProject", () => {

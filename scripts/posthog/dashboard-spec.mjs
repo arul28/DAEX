@@ -57,9 +57,11 @@ export const EVENTS = Object.freeze({
   CLOUD_SIGN_IN_STEP: "ade_cloud_sign_in_step",
   // The account's GitHub App connect (`githubApp/routes.ts`, captured in `cloud/analytics.ts`).
   GITHUB_APP_CONNECT: "ade_github_app_connect",
+  CLOUD_WORK: "ade_cloud_work",
   CLOUD_IDLE_CLEANUP: "ade_cloud_idle_cleanup",
   CLOUD_SAFETY: "ade_cloud_safety",
   CLOUD_PHONE: "ade_cloud_phone",
+  CLOUD_BUILD_ALLOWANCE_HIT: "cloud_build_allowance_hit",
   SCOUT_TEXTS: "ade_scout_texts",
   UPSTREAM_TASK: "ade_upstream_task",
   ARTIFACTS: "ade_artifacts",
@@ -152,6 +154,8 @@ export const PROPERTIES = Object.freeze({
   // `production`, `beta`, `alpha`, `development`, or `ci`. Same words as Sentry.
   ENVIRONMENT: "environment",
   SIGNUP_METHOD: "signup_method",
+  SIGNUP_CAMPAIGN: "signup_campaign",
+  SIGNUP_SURFACE: "signup_surface",
   // The site button a sign-up started from (`site_cloud_cta`, else `unknown`), from 2026-12.
   SIGNUP_ENTRY: "signup_entry",
   SURVEY_NAME: "$survey_name",
@@ -210,8 +214,12 @@ export const PROPERTIES = Object.freeze({
   REASON: "reason",
   SAMPLE_WEIGHT: "sample_weight",
   PLAN: "plan",
+  COMP: "comp",
+  PLATFORM: "platform",
   // Zero-GitHub onboarding, Focus Home, Publish to GitHub, Artifacts health, and $50/day backstop.
   HAS_PROJECTS: "has_projects",
+  SAMPLE_PROMPT_GROUP: "sample_prompt_group",
+  SAMPLE_PROMPT: "sample_prompt",
   PROJECT_COUNT_BUCKET: "project_count_bucket",
   FREE_GITHUB_GATE_MODE: "free_github_gate_mode",
   DESTINATION: "destination",
@@ -438,6 +446,7 @@ const NON_APP_EVENTS = Object.freeze([
   EVENTS.SIGNED_UP, EVENTS.ACCOUNT_DELETED, EVENTS.WELCOME_EMAIL_SENT, EVENTS.LIFECYCLE_EMAIL_SENT,
   EVENTS.CLOUD_ACTION, EVENTS.CLOUD_DAY, EVENTS.CLOUD_REFERRAL, EVENTS.CLOUD_PROMO_CODE, EVENTS.CLOUD_FREE_PLAN,
   EVENTS.CLOUD_SIGN_IN_STEP, EVENTS.CLOUD_IDLE_CLEANUP, EVENTS.CLOUD_SAFETY, EVENTS.CLOUD_PHONE,
+  EVENTS.CLOUD_BUILD_ALLOWANCE_HIT,
   EVENTS.ARTIFACTS, EVENTS.SCOUT_TEXTS, EVENTS.UPSTREAM_TASK,
   EVENTS.GITHUB_APP_CONNECT,
   EVENTS.FREE_MODELS_REFUSED, EVENTS.FREE_MODELS_BAR, EVENTS.JEV_BONUS,
@@ -456,6 +465,7 @@ function trends({
   breakdownLimit = 20,
   properties = [],
   formula,
+  showLegend = !formula && (series.length > 1 || Boolean(breakdown)),
   aggregationAxisFormat = "numeric",
   goalLines,
   includeInternal = false,
@@ -470,7 +480,7 @@ function trends({
       properties: includeInternal ? properties : [...properties, ...EXCLUDE_INTERNAL],
       trendsFilter: {
         display,
-        showLegend: !formula && (series.length > 1 || Boolean(breakdown)),
+        showLegend,
         showValuesOnSeries: display === "ActionsBarValue",
         aggregationAxisFormat,
         ...(formula ? { formula } : {}),
@@ -637,6 +647,169 @@ function volumeInsights() {
       }),
     );
   });
+}
+
+// Keep the exposure and its subsequent events on the same PostHog person.
+// arrayFirst returns the epoch for a missing step. Guard each predecessor
+// against the cohort start before counting a later step.
+const USER_TURN = `event = '${EVENTS.AI_GENERATION}' and properties.trigger = 'user' and properties.feature = 'chat'`;
+const COMPLETED_TURN = `${USER_TURN} and properties.outcome = 'completed'`;
+// A provider is a proxy for an own plan. Never infer BYO from unknown OpenCode traffic.
+const OWN_TURN = `${COMPLETED_TURN} and (
+  properties.provider_source in ('byo', 'opencode_go', 'opencode_zen')
+  or properties.$ai_provider in ('claude', 'codex', 'openai', 'antigravity', 'copilot', 'grok', 'cursor',
+    'droid', 'devin', 'qwen', 'kimi', 'muse', 'gemini'))`;
+const FREE_TURN = `${COMPLETED_TURN} and properties.provider_source in ('daex_free', 'opencode_zen_free')`;
+const PLAN_CHANGE = `event = '${EVENTS.CLOUD_ACTION}' and properties.action = 'plan_change'`;
+const PAID_PLAN = "properties.plan in ('plus', 'pro', 'max') and ifNull(toString(properties.comp), '') != 'true'";
+const HOME = `event = '${EVENTS.FEATURE_USED}' and properties.feature = 'home'`;
+const EMPTY_HOME = `${HOME} and properties.action = 'home_landing_seen' and toString(properties.has_projects) = 'false'`;
+const ATTEMPT = `${HOME} and properties.action = 'home_prompt_attempted'`;
+const SIGNUP = `event = '${EVENTS.SIGNED_UP}'`;
+const GRAVITY_CAMPAIGNS = hogqlList(["gravity-free", "gravity-cloud", "gravity-mac", "gravity-ios"]);
+
+// First full days with trigger=user and Home telemetry, respectively.
+// These floors roll out of the 30-day window as coverage matures.
+function signupCohort(columns, extraEvents = [], since = "2026-12-05") {
+  return `select minIf(timestamp, ${SIGNUP}) as joined_at,
+      arraySort(groupArrayIf(timestamp, ${USER_TURN})) as runs,
+      ${columns.trim()}
+    from events
+    where {filters} and timestamp >= now() - interval 30 day
+      and timestamp >= toDateTime('${since} 00:00:00')
+      and event in (${hogqlList([EVENTS.SIGNED_UP, EVENTS.AI_GENERATION, ...extraEvents])})
+    group by person_id having countIf(${SIGNUP}) > 0`;
+}
+
+function earlyReturnTable() {
+  // Start the comparison when the first attributed Gravity sign-ups appeared.
+  const cohort = signupCohort(`
+      argMinIf(if(properties.signup_campaign in (${GRAVITY_CAMPAIGNS}), 'Gravity', 'organic/other'),
+        timestamp, ${SIGNUP}) as channel,
+      groupArrayIf(timestamp, ${COMPLETED_TURN}) as completions`, [], "2026-12-18");
+  return hogqlTable(`select channel, count() as signups,
+    countIf(ran) as ran_24h, round(100 * countIf(ran) / count(), 1) as ran_pct,
+    countIf(completed) as completed_24h,
+    countIf(active_d1) as active_d1_people, round(100 * countIf(active_d1) / count(), 1) as d1_pct,
+    countIf(ran and active_d1) as both_days
+  from (
+    select channel,
+      arrayExists(t -> t >= joined_at and t < joined_at + interval 24 hour, runs) as ran,
+      arrayExists(t -> t >= joined_at and t < joined_at + interval 24 hour, completions) as completed,
+      arrayExists(t -> t >= joined_at + interval 24 hour and t < joined_at + interval 48 hour, runs) as active_d1
+    from (${cohort}) where joined_at <= now() - interval 48 hour
+  ) group by channel order by signups desc`);
+}
+
+function acquisitionTable() {
+  const cohort = signupCohort(`
+      argMinIf(if(properties.signup_campaign in (${GRAVITY_CAMPAIGNS}), properties.signup_campaign, 'organic/other'),
+        timestamp, ${SIGNUP}) as campaign,
+      arraySort(groupArrayIf(timestamp, ${OWN_TURN})) as own_runs,
+      groupArrayIf(timestamp, ${PLAN_CHANGE} and ${PAID_PLAN}) as payments`, [EVENTS.CLOUD_ACTION]);
+  return hogqlTable(`select campaign, count() as signups,
+    countIf(first_run >= joined_at) as ran,
+    countIf(first_own >= joined_at) as own_plan,
+    countIf(first_own >= joined_at and first_run <= now() - interval 20 hour) as eligible,
+    countIf(first_own >= joined_at and next_day >= joined_at) as returned_after_own,
+    countIf(first_own >= joined_at and next_day >= joined_at and arrayExists(t -> t >= toStartOfMinute(next_day), payments)) as paid_after_return,
+    countIf(first_run >= joined_at and any_return >= joined_at) as all_returns,
+    countIf(arrayExists(t -> t >= toStartOfMinute(joined_at), payments)) as all_paid
+  from (
+    select campaign, joined_at, first_run, first_own, payments,
+      arrayFirst(t -> t >= first_run + interval 20 hour and toDate(t) > toDate(first_run), runs) as any_return,
+      arrayFirst(t -> t > first_own and t >= first_run + interval 20 hour and toDate(t) > toDate(first_run), runs) as next_day
+    from (
+      select campaign, joined_at, runs, payments,
+        arrayFirst(t -> t >= joined_at, runs) as first_run,
+        arrayFirst(t -> t >= joined_at, own_runs) as first_own
+      from (${cohort})
+    )
+  ) group by campaign order by signups desc`);
+}
+
+function firstHourTable() {
+  const cohort = signupCohort(`
+      argMinIf(ifNull(properties.signup_surface, 'unknown'), timestamp, ${SIGNUP}) as surface,
+      arraySort(groupArrayIf(timestamp, ${EMPTY_HOME})) as landings,
+      arraySort(groupArrayIf(timestamp, ${ATTEMPT})) as attempts,
+      groupArrayIf(timestamp, ${COMPLETED_TURN}) as completions`, [EVENTS.FEATURE_USED], "2026-12-24");
+  return hogqlTable(`select surface, count() as signups,
+    countIf(arrayExists(t -> t >= joined_at and t < cut, runs)) as any_run,
+    countIf(arrayExists(t -> t >= joined_at and t < cut, completions)) as any_completed,
+    countIf(landed >= joined_at and landed < cut) as empty_home,
+    countIf(landed >= joined_at and tried >= landed and tried < cut) as attempted,
+    countIf(landed >= joined_at and tried >= landed and arrayExists(t -> t >= tried and t < cut, runs)) as ran_after_attempt,
+    countIf(landed >= joined_at and tried >= landed and arrayExists(t -> t >= tried and t < cut, completions)) as completed_after_attempt,
+    countIf(landed >= joined_at and (tried < landed or tried >= cut)
+      and arrayExists(t -> t >= landed and t < cut, runs)) as ran_without_attempt
+  from (
+    select surface, joined_at, joined_at + interval 1 hour as cut, runs, completions,
+      arrayFirst(t -> t >= joined_at, landings) as landed,
+      arrayFirst(t -> t >= landed, attempts) as tried
+    from (${cohort}) where joined_at <= now() - interval 1 hour
+  ) group by surface order by signups desc`);
+}
+
+function retentionByPlanTable() {
+  const cohort = signupCohort(`
+      groupArrayIf(timestamp, ${OWN_TURN}) as own_runs,
+      groupArrayIf(timestamp, ${FREE_TURN}) as free_runs,
+      groupArrayIf(timestamp, ${COMPLETED_TURN} and properties.provider_source = 'daex_free') as daex_runs`);
+  return hogqlTable(`select multiIf(own and free_used, 'both', own, 'own only',
+      daex, 'free only (incl DAEX)', free_used, 'Zen free only', 'no classified completion') as day_zero,
+    count() as signups,
+    countIf(returned) as days_1_to_7, round(100 * countIf(returned) / count(), 1) as week_pct,
+    countIf(day7) as d7, round(100 * countIf(day7) / count(), 1) as d7_pct
+  from (
+    select arrayExists(t -> t >= joined_at and t < joined_at + interval 1 day, own_runs) as own,
+      arrayExists(t -> t >= joined_at and t < joined_at + interval 1 day, free_runs) as free_used,
+      arrayExists(t -> t >= joined_at and t < joined_at + interval 1 day, daex_runs) as daex,
+      arrayExists(t -> t >= joined_at + interval 1 day and t < joined_at + interval 8 day, runs) as returned,
+      arrayExists(t -> t >= joined_at + interval 7 day and t < joined_at + interval 8 day, runs) as day7
+    from (${cohort}) where joined_at <= now() - interval 8 day
+  ) group by day_zero order by signups desc`);
+}
+
+function sampleExperimentTable() {
+  const exposure = `${EMPTY_HOME} and properties.sample_prompt_group in ('shown', 'hidden')`;
+  return hogqlTable(`select arm, if(cut <= now(), 'full day', 'in progress') as follow_up, count() as exposed,
+    countIf(tried >= landed and tried < cut) as attempted,
+    countIf(tried >= landed and arrayExists(t -> t >= tried and t < cut, runs)) as ran,
+    round(100 * countIf(tried >= landed and arrayExists(t -> t >= tried and t < cut, runs)) / count(), 1) as run_pct
+  from (
+    select arm, landed, landed + interval 24 hour as cut,
+      arrayFirst(t -> t >= landed, arraySort(attempts)) as tried, runs
+    from (
+      select argMinIf(properties.sample_prompt_group, timestamp, ${exposure}) as arm,
+        minIf(timestamp, ${exposure}) as landed,
+        groupArrayIf(timestamp, ${ATTEMPT}) as attempts,
+        groupArrayIf(timestamp, ${USER_TURN}) as runs
+      from events where {filters} and timestamp >= now() - interval 30 day
+        and event in ('${EVENTS.FEATURE_USED}', '${EVENTS.AI_GENERATION}')
+      group by person_id having countIf(${exposure}) > 0
+    )
+  ) group by arm, follow_up order by follow_up, arm`);
+}
+
+// Keep in sync with GRAVITY_MODELS (cloud/freeModels.ts) and adeFreeModels.ts.
+// A hosted-capable alias can still fall back to DAEX's key on a given call.
+const freeModelIds = (aliases) => hogqlList(aliases.map((alias) => `opencode/ade-free/${alias}`));
+const HOSTED_MODELS = freeModelIds(["deepseek-v4.1-flash", "deepseek-v4.1-flash-1214", "glm-5.3-flash"]);
+const METERED_MODELS = freeModelIds([
+  "muse-ember-1.1", "minimax-m3.1-flash", "gpt-6-luna", "claude-haiku-5-5",
+  "particle-1", "gpt-6.1-terra", "gpt-6.2-sol",
+]);
+
+function turnHealthTable(dimension, where) {
+  return hogqlTable(`select ${dimension}, ifNull(properties.trigger, 'unknown') as trigger,
+    count(distinct person_id) as people, count() as turns,
+    countIf(properties.outcome = 'completed') as completed,
+    countIf(properties.outcome = 'failure') as failed,
+    round(100 * countIf(properties.outcome = 'failure') / count(), 1) as failure_pct
+  from events where event = '${EVENTS.AI_GENERATION}' and {filters}
+    and ${where} and timestamp >= now() - interval 14 day
+  group by 1, 2 order by turns desc`);
 }
 
 export const dashboardSpec = Object.freeze({
@@ -986,12 +1159,10 @@ export const dashboardSpec = Object.freeze({
       pinned: true,
       insights: [
         insight(
-          "weekly-marketing-visitors",
-          "Weekly marketing visitors",
-          "Unique anonymous visitors who opened the public ADE website in each week. Leaves out visits that landed on a link page (`/open`, `/pair`, `/invite`), which link scanners load by the thousand.",
-          trends({
-            series: [eventNode(EVENTS.MARKETING_APP_OPENED, "Marketing visitors", { math: "dau", properties: [NOT_LINK_PAGE] })],
-          }),
+          "gravity-first-two-days",
+          "Gravity vs other sign-ups in the first 48 hours",
+          "30d sign-ups since Dec 18, 2026 with 48h observed. First-day user turns and completions cover hours 0–24. Day 1 covers hours 24–48. Rates use all eligible sign-ups. Both days requires a user turn in each window. See Sign-ups & activation for individual campaigns.",
+          earlyReturnTable(),
         ),
         insight(
           "daily-real-website-visitors",
@@ -1316,7 +1487,7 @@ export const dashboardSpec = Object.freeze({
     {
       key: "signups-activation",
       name: "ADE · Sign-ups & activation",
-      description: "New ADE accounts (Clerk is the source of truth; `ade_signed_up` mirrors it and is reconciled weekly by scripts/analytics/reconcile-signups.mjs), whether they reach a first completed work session, and how the desktop sign-in goes.",
+      description: "Start with Gravity acquisition, first-hour Home conversion and Cloud provider sign-in. Clerk supplies sign-ups, reconciled weekly by scripts/analytics/reconcile-signups.mjs.",
       pinned: true,
       insights: [
         insight(
@@ -1343,17 +1514,37 @@ export const dashboardSpec = Object.freeze({
         ),
         insight(
           "signup-real-use-funnel",
-          "Real users: sign-up to repeat use",
-          "People who signed up → used an ADE app (any interactive event, never the marketing site) → started a work session → started another one, within 30 days. Every step after the first needs a person at the keyboard, so bots and throwaway accounts stop at step 1.",
-          funnel({
-            series: [
-              eventNode(EVENTS.SIGNED_UP, "Signed up"),
-              eventNode(null, "Used an ADE app", { properties: RETURNING_APP_USE.properties }),
-              eventNode(EVENTS.WORK_SESSION_STARTED, "Started a work session"),
-              eventNode(EVENTS.WORK_SESSION_STARTED, "Came back for another session"),
-            ],
-            windowInterval: 30,
-          }),
+          "Gravity acquisition → own plan → return → paid",
+          "30d sign-ups since Dec 5, 2026 by campaign. User turn → completed own-provider turn (proxy) → another user turn on a later date 20h+ after first run → non-comp Plus/Pro/Max change. Eligible means own users with 20h follow-up. All returns and all paid also count paths skipping steps. Recent cohorts are still maturing.",
+          acquisitionTable(),
+        ),
+        insight(
+          "first-hour-home",
+          "First hour after sign-up by surface",
+          "30d sign-ups since Dec 24, 2026 with a full hour observed. Any run and completion cover every route. Empty Home (no projects) → attempted → user turn → completion approximates the zero-GitHub path. Ran without attempt counts people with a turn after empty Home but no recorded Home attempt that hour.",
+          firstHourTable(),
+        ),
+        insight(
+          "cloud-provider-sign-in",
+          "Cloud provider sign-in steps and switches",
+          "30d step counts. Compare people shown with people signed in within an hour of a same-provider showing. Code entry is optional. Free model means switched away. OpenCode confirmations include switch destinations, so only appear in raw counts. Multiple launches may overlap.",
+          hogqlTable(`select provider, countIf(length(displays) > 0) as shown_people,
+            sum(length(displays)) as shown, sum(sent) as code_sent, sum(refused) as code_refused,
+            sum(switched) as free_model, sum(expired) as timed_out, sum(stopped) as cancelled,
+            sum(length(confirmations)) as signed_in_raw,
+            countIf(provider not in ('opencode', 'unknown') and
+              arrayExists(t -> arrayExists(s -> s <= t and t < s + interval 1 hour, displays), confirmations)) as signed_in_people
+          from (
+            select person_id, ifNull(properties.provider, 'unknown') as provider,
+              groupArrayIf(timestamp, properties.step = 'shown') as displays,
+              groupArrayIf(timestamp, properties.step = 'signed_in') as confirmations,
+              countIf(properties.step = 'code_sent') as sent, countIf(properties.step = 'code_refused') as refused,
+              countIf(properties.step = 'free_model') as switched, countIf(properties.step = 'timed_out') as expired,
+              countIf(properties.step = 'cancelled') as stopped
+            from events where {filters} and event = '${EVENTS.CLOUD_SIGN_IN_STEP}'
+              and timestamp >= now() - interval 30 day
+            group by person_id, provider
+          ) group by provider order by shown desc`),
         ),
         insight(
           "github-connect-server-funnel",
@@ -1441,22 +1632,6 @@ export const dashboardSpec = Object.freeze({
           }),
         ),
         insight(
-          "onboarding-tour-outcomes",
-          "In-project tour outcomes",
-          "How the guided tour inside a project ended each day: finished (its last card closed) or skipped (`ade_feature_used`, feature `onboarding`). Sent from the first release after 2026-11-18.",
-          trends({
-            series: [
-              ["onboarding_tour_completed", "Tour finished"],
-              ["onboarding_tour_skipped", "Tour skipped"],
-            ].map(([action, label]) => eventNode(EVENTS.FEATURE_USED, label, {
-              properties: [
-                eventProperty(PROPERTIES.FEATURE, "onboarding"),
-                eventProperty(PROPERTIES.ACTION, action),
-              ],
-            })),
-          }),
-        ),
-        insight(
           "web-onboarding-funnel",
           "Hosted web onboarding stages (weekly)",
           "Weekly unique browsers/accounts at each hosted web onboarding stage: human-verified landing (web_client_boot), sign-in gate viewed, signed in, and computer picked or cloud started. Signed-out steps use anonymous browser IDs (`adeweb_`) and signed-in steps use account hashes (`ade_user_`), so stages are compared side by side here rather than in MAU/WAU/DAU charts.",
@@ -1522,9 +1697,34 @@ export const dashboardSpec = Object.freeze({
     {
       key: "retention-churn",
       name: "ADE · Retention & churn",
-      description: "Whether new accounts keep using ADE, how many installs are active each week, account deletions, and how many people answer the in-app surveys about it.",
+      description: "First-day AI plan and day 7 returns, observed paying accounts and plan changes, weekly app retention, lifecycle emails and account deletions.",
       pinned: true,
       insights: [
+        insight(
+          "day-seven-by-plan",
+          "Day 7 retention by first-day AI plan",
+          "Sign-ups 8–30 days ago since Dec 5, 2026. Completed user turns in the first 24h set the group. Own is a provider proxy. Free includes DAEX and Zen. A return is a user turn 24–192h after sign-up. D7 is 168–192h. Groups stay fixed even if the person switches later.",
+          retentionByPlanTable(),
+        ),
+        insight(
+          "cloud-paid-accounts",
+          "Paying accounts observed and plan changes",
+          "30d Cloud accounts by latest observed plan from actions or daily rollups. Paid excludes gifts. Changes count events by destination plan, including returns to Free. Coverage depends on Cloud activity. Use Stripe for subscriber totals.",
+          hogqlTable(`select tier, countIf(latest = tier) as last_seen_accounts,
+            countIf(latest = tier and tier in ('plus', 'pro', 'max')) as paying,
+            sum(changes) as changes_to_plan
+          from (
+            select person_id, tier, countIf(is_change) as changes,
+              argMax(tier, max(timestamp)) over (partition by person_id) as latest
+            from (
+              select person_id, timestamp, ${PLAN_CHANGE} as is_change,
+                if(toString(properties.comp) = 'true', 'comp', properties.plan) as tier
+              from events where {filters} and timestamp >= now() - interval 30 day
+                and event in ('${EVENTS.CLOUD_ACTION}', '${EVENTS.CLOUD_DAY}')
+                and properties.plan in ('free', 'plus', 'pro', 'max')
+            ) group by person_id, tier
+          ) group by tier order by last_seen_accounts desc`),
+        ),
         insight(
           "signup-weekly-retention",
           "Weekly retention after sign-up",
@@ -1582,15 +1782,6 @@ export const dashboardSpec = Object.freeze({
             properties: [{ key: PROPERTIES.IS_INTERNAL, value: ["true"], operator: "is_not", type: "person" }],
           }),
         ),
-        insight(
-          "survey-responses-weekly",
-          "In-app survey responses",
-          "Survey answers sent each week, by survey. The free plan allows 1,500 responses a month.",
-          trends({
-            series: [eventNode(EVENTS.SURVEY_SENT, "Responses")],
-            breakdown: PROPERTIES.SURVEY_NAME,
-          }),
-        ),
       ],
     },
     {
@@ -1602,10 +1793,12 @@ export const dashboardSpec = Object.freeze({
         insight(
           "agent-turns-by-provider",
           "Agent turns by provider and outcome",
-          "Turns per week split by provider. Failures and cancellations are `outcome`; read them against the completed line.",
+          "Weekly user-started turns by provider and outcome. See OpenCode adoption for the split between user turns and scheduled wakes.",
           trends({
-            series: [eventNode(EVENTS.AI_GENERATION, "Turns")],
-            breakdown: PROPERTIES.AI_PROVIDER,
+            series: [eventNode(EVENTS.AI_GENERATION, "Turns", { properties: [eventProperty(PROPERTIES.TRIGGER, "user")] })],
+            breakdowns: [PROPERTIES.AI_PROVIDER, PROPERTIES.OUTCOME],
+            showLegend: true,
+            dateFrom: "-30d",
           }),
         ),
         insight(
@@ -1655,27 +1848,16 @@ export const dashboardSpec = Object.freeze({
         ),
         insight(
           "opencode-turns-by-source",
-          "OpenCode turns and failures by source",
-          "OpenCode `$ai_generation` turns over the last 30 days split by upstream `provider_source` (`daex_free`, `opencode_zen_free`, `opencode_go`, `opencode_zen`, `byo`) and outcome, so free-model upstream outages don't blend with OpenCode Go or BYO keys.",
-          trends({
-            series: [
-              eventNode(EVENTS.AI_GENERATION, "Turns", {
-                properties: [eventProperty(PROPERTIES.AI_PROVIDER, "opencode")],
-              }),
-            ],
-            breakdowns: [PROPERTIES.PROVIDER_SOURCE, PROPERTIES.OUTCOME],
-            dateFrom: "-30d",
-            interval: "day",
-            display: "ActionsBarValue",
-            breakdownLimit: 20,
-          }),
+          "OpenCode adoption and failures by source and trigger",
+          "14d DAEX Free Models, Zen free, Go, Zen paid and BYO. People can appear in multiple rows. Compare user turns separately from scheduled wakes, which can retry repeatedly on a few accounts.",
+          turnHealthTable("ifNull(properties.provider_source, 'unknown') as source", "properties.$ai_provider = 'opencode'"),
         ),
       ],
     },
     {
       key: "triage",
       name: "ADE · Triage",
-      description: "Where to look first when something breaks: failing brain actions by code and channel, what started failing in which build, errors per machine on beta and stable, machines short of memory, and failed agent turns by provider and kind. Counts are machines (`machine_id`), so one broken computer is one, not hundreds.",
+      description: "Cloud save and restore reports, idle cleanup, machine resource pressure, DAEX Free Models usage and limits, brain failures and agent errors. Check affected people or machines alongside event volume.",
       pinned: true,
       insights: [
         insight(
@@ -1726,54 +1908,80 @@ export const dashboardSpec = Object.freeze({
           }),
         ),
         insight(
+          "cloud-save-restore",
+          "Cloud saves, restores and deletion safeguards",
+          "14d reports and affected accounts by operation, platform, outcome and reason. Look for save failures (too_large, save_failed), partial saves (older_version) and failed or partial restore steps. Held means a safeguard fired. Missing restore rows mean no reports.",
+          hogqlTable(`select properties.action as operation, properties.platform as platform,
+            properties.outcome as outcome, properties.reason as reason,
+            count(distinct person_id) as accounts, count() as reports
+          from events where event = '${EVENTS.CLOUD_WORK}' and {filters}
+            and timestamp >= now() - interval 14 day
+          group by operation, platform, outcome, reason order by accounts desc, reports desc`),
+        ),
+        insight(
+          "cloud-idle-cleanup",
+          "Cloud idle cleanup and backup holds",
+          "14d accounts and reports at each step. Push refused means the computer was kept because work could not be saved. Check failed email delivery separately from backup problems.",
+          hogqlTable(`select properties.step as step, properties.reason as reason,
+            count(distinct person_id) as accounts, count() as reports
+          from events where event = '${EVENTS.CLOUD_IDLE_CLEANUP}' and {filters}
+            and timestamp >= now() - interval 14 day
+          group by step, reason order by accounts desc`),
+        ),
+        insight(
           "resource-pressure-by-kind",
           "Machines under resource pressure",
-          "Machines whose brain opened a resource-pressure episode (`ade_resource_pressure`) per day, by what ran short: memory, swap, a database write-ahead log, or the brain's own CPU. Each machine sends at most one per kind per six hours. The diagnostic report's Machine health section holds the episode's numbers.",
+          "Daily machines by pressure kind and severity. Each machine sends at most one episode per kind every six hours. The diagnostic report's Machine health section holds the details.",
           trends({
             series: [eventNode(EVENTS.RESOURCE_PRESSURE, "Machines", MACHINES)],
-            breakdown: PROPERTIES.KIND,
+            breakdowns: [PROPERTIES.KIND, PROPERTIES.SEVERITY],
+            showLegend: true,
             interval: "day",
             dateFrom: "-30d",
           }),
         ),
         insight(
+          "free-models-usage",
+          "DAEX Free Models adoption and failures by model group",
+          "14d DAEX Free Models people and turns. Hosted-capable models can use metered fallback. Metered-only models run on DAEX’s key. Unknown covers older and unrecognized IDs. Trigger separates scheduled wakes from user turns. People may use several models.",
+          turnHealthTable(
+            `multiIf(properties.$ai_model in (${HOSTED_MODELS}), 'hosted-capable',
+              properties.$ai_model in (${METERED_MODELS}), 'metered-only', 'unknown') as model_group`,
+            "properties.provider_source = 'daex_free'",
+          ),
+        ),
+        insight(
           "free-models-refusals-by-code-and-scope",
-          "DAEX Free Models refusals by code and scope",
-          "Accounts a DAEX Free Models call was refused for (403, 424 or 429, `ade_free_models_refused`), by closed code and scope, last 14 days: no ad asked for (slowed or paused), the account's or every account's minute, the day, Gravity's `provider_rate_limited`, or a gate. Splits the desktop's `rate_limit` failures by cause. Capped at 6 events per account, code and scope a day.",
-          trends({
-            series: [eventNode(EVENTS.FREE_MODELS_REFUSED, "Accounts", { math: "dau" })],
-            breakdowns: [PROPERTIES.CODE, PROPERTIES.SCOPE],
-            dateFrom: "-14d",
-            interval: "day",
-            display: "ActionsBarValue",
-            breakdownLimit: 30,
-          }),
+          "DAEX Free Models refusals by code, scope and plan",
+          "14d accounts and sampled refusals. The server deduplicates within a minute and caps each account, code and scope at six reports per UTC day. Unknown plan means the check ran before plan lookup.",
+          hogqlTable(`select properties.code as code, properties.scope as scope, ifNull(properties.plan, 'unknown') as plan,
+            count(distinct person_id) as accounts, count() as reports
+          from events where event = '${EVENTS.FREE_MODELS_REFUSED}' and {filters}
+            and timestamp >= now() - interval 14 day
+          group by code, scope, plan order by accounts desc, reports desc`),
         ),
         insight(
           "free-models-daily-bar-by-step-and-model",
-          "DAEX Free Models: who runs low",
-          "Accounts whose daily bar of DAEX Free Models passed 50, 80 or 100 percent used (`ade_free_models_bar`), by step and the model that used the most, last 14 days. At 100 every DAEX Free Model stops for the account until midnight UTC. Each account counts once per step a day.",
-          trends({
-            series: [eventNode(EVENTS.FREE_MODELS_BAR, "Accounts", { math: "dau" })],
-            breakdowns: [PROPERTIES.PERCENT_USED, PROPERTIES.TOP_MODEL],
-            dateFrom: "-14d",
-            interval: "day",
-            display: "ActionsBarValue",
-            breakdownLimit: 30,
-          }),
+          "DAEX Free Models daily milestones",
+          "14d accounts reaching each percentage of the daily allowance, by UTC day, plan and most used model. The same account can cross all three thresholds. A missing day has no reports.",
+          hogqlTable(`select toDate(timestamp, 'UTC') as day, properties.plan as plan, properties.top_model as top_model,
+            count(distinct if(toInt(properties.percent_used) = 50, person_id, null)) as reached_50,
+            count(distinct if(toInt(properties.percent_used) = 80, person_id, null)) as reached_80,
+            count(distinct if(toInt(properties.percent_used) = 100, person_id, null)) as reached_100
+          from events where event = '${EVENTS.FREE_MODELS_BAR}' and {filters}
+            and timestamp >= now() - interval 14 day
+          group by day, plan, top_model order by day desc, reached_100 desc`),
         ),
         insight(
           "failed-turns-by-provider-and-kind",
-          "Failed agent turns by provider and kind",
-          "Failed turns (`$ai_generation` with `$ai_is_error`) over the last 14 days, by provider and the turn's closed `error_kind`: timeout, server_overloaded, context_too_long, model_unavailable, process_exited, plan, rate_limit, permission, network and the rest. Builds before this kind existed have none.",
-          trends({
-            series: [eventNode(EVENTS.AI_GENERATION, "Failed turns", { properties: [eventProperty(PROPERTIES.AI_IS_ERROR, "true")] })],
-            breakdowns: [PROPERTIES.AI_PROVIDER, PROPERTIES.ERROR_KIND],
-            dateFrom: "-14d",
-            interval: "day",
-            display: "ActionsBarValue",
-            breakdownLimit: 30,
-          }),
+          "Failed turns by source, trigger and error",
+          "14d failures by provider, OpenCode source, trigger and error kind. Compare affected people and failed turns to spot repeated background failures. Older builds can lack these labels.",
+          hogqlTable(`select properties.$ai_provider as provider, properties.provider_source as source,
+            properties.trigger as trigger, properties.error_kind as error_kind,
+            count(distinct person_id) as people, count() as failures
+          from events where event = '${EVENTS.AI_GENERATION}' and {filters}
+            and timestamp >= now() - interval 14 day and properties.$ai_is_error = true
+          group by provider, source, trigger, error_kind order by failures desc limit 50`),
         ),
       ],
     },
@@ -1882,15 +2090,6 @@ export const dashboardSpec = Object.freeze({
           }),
         ),
         insight(
-          "star-prompt-weekly",
-          "Star prompt events per week",
-          "Shown, clicked, dismissed and starred each week. Starred over shown is the conversion rate; a spike in shown follows a desktop release.",
-          trends({
-            series: [eventNode(EVENTS.FEATURE_USED, "Star prompt events", { properties: [STAR_PROMPT] })],
-            breakdown: PROPERTIES.ACTION,
-          }),
-        ),
-        insight(
           "star-prompt-by-showing",
           "First vs second showing",
           "Each step split by which showing it came from, over the last 90 days. Shows whether the one re-ask after 20 messages earns stars or only dismissals.",
@@ -1929,14 +2128,15 @@ export const dashboardSpec = Object.freeze({
         ),
         insight(
           "survey-show-dismiss-send",
-          "Survey shown, dismissed and sent",
-          "How often a survey card was seen, waved away with Not now, or answered. Sent over shown is the response rate.",
+          "Survey shown, dismissed and sent by surface",
+          "Weekly survey activity by surface. Compare responses with impressions on the same surface.",
           trends({
             series: [
               eventNode(EVENTS.SURVEY_SHOWN, "Shown"),
               eventNode(EVENTS.SURVEY_DISMISSED, "Dismissed"),
               eventNode(EVENTS.SURVEY_SENT, "Sent"),
             ],
+            breakdown: PROPERTIES.SURFACE,
           }),
         ),
         insight(
@@ -1979,9 +2179,25 @@ export const dashboardSpec = Object.freeze({
     {
       key: "zero-github-onboarding-artifacts",
       name: "ADE - Zero-GitHub onboarding & Artifacts health",
-      description: "Focus Home zero-GitHub instant starts, first-turn conversion, post-reply tour outcomes, Publish to GitHub conversion, Artifacts proxy and auto-save limits, on-demand copy outcomes, $50/day unverified backstop safety, and Web vs Desktop surveys.",
+      description: "Sample prompt experiment, Home blocks, zero-GitHub starts and first turns, tour outcomes, GitHub publishing, Artifacts storage, on-demand copies and unverified spending limits.",
       pinned: true,
       insights: [
+        insight(
+          "home-sample-experiment",
+          "Sample prompts • shown vs hidden",
+          "First assigned empty Home per person in 30d → attempted → user turn within 24h of landing. Run % divides by exposed people. Compare full-day rows only. In-progress rows are provisional. Unassigned landings excluded.",
+          sampleExperimentTable(),
+        ),
+        insight(
+          "home-sample-usage",
+          "Sample prompt selections",
+          "30d empty Home sample selections by preset. Inserting a sample into the box does not imply a send. Repeated selections may be deduplicated.",
+          hogqlTable(`select properties.sample_prompt as preset, count(distinct person_id) as people, count() as selections
+          from events where {filters} and timestamp >= now() - interval 30 day
+            and ${HOME} and properties.action = 'home_sample_prompt_used'
+            and properties.sample_prompt in ('iphone_app', 'game', 'crew')
+          group by preset order by people desc`),
+        ),
         insight(
           "zero-github-home-to-first-turn-funnel",
           "Focus Home to first completed turn funnel",
@@ -2013,6 +2229,16 @@ export const dashboardSpec = Object.freeze({
             dateFrom: "-30d",
             windowInterval: 7,
           }),
+        ),
+        insight(
+          "home-blocks",
+          "Home attempts blocked by reason",
+          "People and recorded blocks in 30 days by destination and reason. A person can retry and subsequently send.",
+          hogqlTable(`select properties.destination as destination, properties.reason as reason,
+            count(distinct person_id) as people, count() as blocks
+          from events where {filters} and timestamp >= now() - interval 30 day
+            and ${HOME} and properties.action = 'home_prompt_blocked'
+          group by destination, reason order by people desc`),
         ),
         insight(
           "focus-home-prompts-by-destination",
@@ -2193,22 +2419,6 @@ export const dashboardSpec = Object.freeze({
             breakdown: PROPERTIES.STEP,
             dateFrom: "-30d",
             interval: "day",
-            display: "ActionsBarValue",
-          }),
-        ),
-        insight(
-          "surveys-by-surface",
-          "In-app surveys shown, sent, and dismissed by surface",
-          "Survey funnel across Desktop and hosted Web (survey shown, survey sent, survey dismissed) split by surface over the last 30 days.",
-          trends({
-            series: [
-              eventNode(EVENTS.SURVEY_SHOWN, "Shown"),
-              eventNode(EVENTS.SURVEY_SENT, "Sent"),
-              eventNode(EVENTS.SURVEY_DISMISSED, "Dismissed"),
-            ],
-            breakdown: PROPERTIES.SURFACE,
-            dateFrom: "-30d",
-            interval: "week",
             display: "ActionsBarValue",
           }),
         ),

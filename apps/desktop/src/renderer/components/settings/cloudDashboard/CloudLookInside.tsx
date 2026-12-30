@@ -4,6 +4,7 @@ import { formatCloudGb, percentOf } from "../../../../shared/adeCloud";
 import { BRAND } from "../../../../shared/brand";
 import { cloudComputerRestartOf } from "../../../../shared/cloudComputerChange";
 import { cloudMacPhaseOf } from "../../../../shared/cloudMac";
+import { cloudSizeShortLabel } from "../../../../shared/cloudTiers";
 import { laneDisplayName } from "../../../../shared/laneDisplayName";
 import { isAdeAvailable } from "../../../lib/adeAvailability";
 import { formatAgo } from "../../../lib/format";
@@ -54,25 +55,19 @@ export function CloudLookInside({ lane, now, busy, onBack, onClear, onGrowDisk }
   })), [usage, lane.state]);
   const clearableGb = (usage?.items ?? []).filter((part) => part.clearable).reduce((total, part) => total + part.gb, 0);
   const total = usage?.totalGb ?? 0;
+  const capacity = lane.isMac ? lane.machine?.mac?.drive.sizeGb ?? 0 : lane.diskGb;
   const canClear = clearableGb > 0 && isAdeAvailable(window.ade.cloud?.clearCaches) && lane.state !== "failed";
   const backRef = useRef<HTMLButtonElement | null>(null);
   useLayoutEffect(() => {
-    backRef.current?.focus();
+    backRef.current?.focus({ preventScroll: true });
+    backRef.current?.closest("section")?.scrollIntoView({ block: "start" });
   }, []);
   return (
     <div className="adecd-inside" role="region" aria-label={`Inside ${laneDisplayName(lane)}`}>
-      <div className="adecd-inside-top">
-        <button ref={backRef} type="button" className="kit-btn kit-btn-ghost" data-size="sm" onClick={onBack}><ArrowLeft size={12} />All lanes</button>
-        <b>{laneDisplayName(lane)}</b>
-        <span className="adecd-grow" />
-        <span className="adecd-hint">{usage ? `Measured ${formatAgo(usage.measuredAt, now)}` : "Not measured yet"}</span>
-        {canClear ? (
-          <button type="button" className="kit-btn" data-size="sm" disabled={busy} onClick={onClear}><Broom size={12} />{busy ? "Clearing…" : `Clear ${formatCloudGb(clearableGb)} of caches`}</button>
-        ) : null}
-        {onGrowDisk ? (
-          <button type="button" className="kit-btn" data-size="sm" disabled={busy} onClick={onGrowDisk}><ArrowsOutLineVertical size={12} />Grow disk</button>
-        ) : null}
-      </div>
+      <header className="adecd-inside-head">
+        <button ref={backRef} type="button" className="kit-btn" onClick={onBack}><ArrowLeft size={16} /> All cloud computers</button>
+        <h2 data-ph-mask=""><span>{lane.noLane ? "Computer" : "Lane"}</span>{laneDisplayName(lane)}</h2>
+      </header>
       {/* The Dusk machine card's hero and inspector: what it is, its live CPU, memory and disk (read while this view shows; never a wake). */}
       {lane.instanceId ? (
         <CloudMachineHeroLive
@@ -90,25 +85,39 @@ export function CloudLookInside({ lane, now, busy, onBack, onClear, onGrowDisk }
           deleting={lane.machine?.state === "deleting"}
         />
       ) : null}
+      <div className="adecd-inside-top">
+        <strong>What uses the disk</strong>
+        <span className="adecd-grow" />
+        <span className="adecd-hint">{usage ? `Measured ${formatAgo(usage.measuredAt, now)}` : "Not measured yet"}</span>
+        {canClear ? (
+          <button type="button" className="kit-btn" data-size="sm" disabled={busy} onClick={onClear}><Broom size={12} />{busy ? "Clearing…" : `Clear ${formatCloudGb(clearableGb)} of caches`}</button>
+        ) : null}
+        {onGrowDisk ? (
+          <button type="button" className="kit-btn" data-size="sm" disabled={busy} onClick={onGrowDisk}><ArrowsOutLineVertical size={12} />Grow disk</button>
+        ) : null}
+      </div>
+      {!lane.isMac && lane.diskGb > 0 ? (
+        <p className="adecd-lead adecd-disk-size">
+          <strong>{formatCloudGb(lane.diskGb)} allocated</strong>
+          {lane.tier?.diskMaxGb != null ? ` · ${formatCloudGb(lane.tier.diskMaxGb)} maximum on ${cloudSizeShortLabel(lane.tier)}` : null}
+          {canClear ? " · Clearing caches frees space without shrinking the disk." : null}
+        </p>
+      ) : null}
       {usage && items.length ? (
         <div className="adecd-inside-body">
           <div className="adecd-citycard adecd-inside-city">
-            <CloudCity items={items} selectedKey={selectedPart} onSelect={setSelectedPart} label={`What uses the disk of ${laneDisplayName(lane)}`} compact stars={false} />
+            <CloudCity items={items} selectedKey={selectedPart} onSelect={setSelectedPart} label={`What uses the disk of ${laneDisplayName(lane)}`} compact stars={false} maxLabels={0} />
           </div>
           <ul className="adecd-parts">
             {usage.items.map((part, index) => (
-              <li key={`${part.kind}:${index}`}>
-                <span>{part.label}</span>
+              <li key={`${part.kind}:${index}`} data-selected={selectedPart === items[index]?.key || undefined}>
+                <span>{part.label}{part.clearable ? <span className="kit-tag" data-tone="ok">Safe to clear</span> : null}</span>
                 <span className="kit-meter"><span style={{ width: `${percentOf(part.gb, total)}%` }} /></span>
                 <span className="kit-num">{formatCloudGb(part.gb)}</span>
-                {part.clearable ? <span className="kit-tag" data-tone="ok">Safe to clear</span> : <span />}
               </li>
             ))}
             <li className="adecd-parts-total">
-              <span>{formatCloudGb(total)} used of {formatCloudGb(lane.diskGb)}</span>
-              <span />
-              <span />
-              <span>{lane.state === "awake" ? "" : lane.state === "asleep" ? "Asleep: its last measure" : "Its last measure"}</span>
+              {formatCloudGb(total)}{capacity > 0 ? ` of ${formatCloudGb(capacity)}` : ""} used when measured {formatAgo(usage.measuredAt, now)}
             </li>
           </ul>
         </div>

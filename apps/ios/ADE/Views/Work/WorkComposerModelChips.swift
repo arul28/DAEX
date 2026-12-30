@@ -89,8 +89,8 @@ enum WorkModelChipStyle {
   }
 
   /// The maker's bundled mark for a model, or nil when none is bundled.
-  static func logoAssetName(modelId: String) -> String? {
-    guard let entry = WorkModelMentionDirectory.shared.entry(for: modelId) else { return nil }
+  static func logoAssetName(entry: WorkModelMentionDirectory.Entry?) -> String? {
+    guard let entry else { return nil }
     return providerAssetName(entry.brandKey) ?? providerAssetName(entry.provider)
   }
 }
@@ -107,13 +107,13 @@ struct WorkModelPillParts: Equatable {
   /// The part lit while its list is open, as the desktop chip does.
   var active: WorkModelChipSegment?
 
-  init(mention: WorkModelMention, active: WorkModelChipSegment? = nil) {
-    let entry = WorkModelMentionDirectory.shared.entry(for: mention.modelId)
+  init(mention: WorkModelMention, active: WorkModelChipSegment? = nil, directory: WorkModelMentionDirectory = .shared) {
+    let entry = directory.entry(for: mention.modelId)
     let tiers = entry?.reasoningTiers ?? []
     let provider = entry?.provider
     let permissionValue = mention.permission ?? WorkModelMentionDetector.defaultPermission(provider: provider)
-    logoAssetName = WorkModelChipStyle.logoAssetName(modelId: mention.modelId)
-    name = mention.displayName
+    logoAssetName = WorkModelChipStyle.logoAssetName(entry: entry)
+    name = entry?.chipName ?? mention.fallbackName
     effortLabel = tiers.isEmpty && mention.effort == nil
       ? nil
       : WorkModelMentionDetector.effortLabel(mention.effort)
@@ -123,9 +123,9 @@ struct WorkModelPillParts: Equatable {
     self.active = active
   }
 
-  init?(token: String, active: WorkModelChipSegment? = nil) {
+  init?(token: String, active: WorkModelChipSegment? = nil, directory: WorkModelMentionDirectory = .shared) {
     guard let mention = WorkModelMentionDetector.mentions(in: token as NSString).first else { return nil }
-    self.init(mention: mention, active: active)
+    self.init(mention: mention, active: active, directory: directory)
   }
 
   var accessibilityLabel: String {
@@ -161,7 +161,7 @@ extension WorkComposerPillRenderer {
     let textColor = UIColor(ADEColor.textPrimary).resolvedColor(with: traits)
 
     let paragraph = NSMutableParagraphStyle()
-    paragraph.lineBreakMode = .byTruncatingTail
+    paragraph.lineBreakMode = .byTruncatingMiddle
     let nameText = parts.name as NSString
     let nameAttributes: [NSAttributedString.Key: Any] = [
       .font: nameFont, .foregroundColor: textColor, .paragraphStyle: paragraph,
@@ -301,7 +301,7 @@ struct WorkModelChipEditorBar: View {
   @State private var pending: String?
 
   private var entry: WorkModelMentionDirectory.Entry? {
-    WorkModelMentionDirectory.shared.entry(for: chip.modelId)
+    controller.modelDirectory.entry(for: chip.modelId)
   }
 
   private var tiers: [String] { entry?.reasoningTiers ?? [] }

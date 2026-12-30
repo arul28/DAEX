@@ -1,6 +1,9 @@
 ---
 name: test
-description: 'Prove the new code works: enforce the logging/PostHog ground truth, prune dead tests, consolidate fragments, add only tests that prove new contracts or close a real coverage gap (no tautological, change-detector, or duplicate regression tests; the default is zero new tests), then run only the touched test files and harvest the early PR. Also keeps docs/mobile/CLI parity in lockstep, and syncs the published @daex-dev SDK packages when a mirrored DAEX surface changes (mirror-sync only, never scope expansion).'
+description: >-
+  Validate the local change before publication. Check parity, logging and
+  affected contracts, prune dead tests and add coverage only for a critical
+  gap. Run focused checks once on the final tree and hand evidence to /ship.
 ---
 
 # /test — Test Suite Steward
@@ -39,10 +42,10 @@ The suite has bloated for three reasons. You exist to fight all three:
 
 Every run does three passes in this order: **PRUNE → CONSOLIDATE → ADD**. You may finish at any pass — adding is optional.
 
-**Consume the `/quality` result.** A non-empty `/quality` gate blocks this skill:
-the branch still contains a verified finding awaiting an author decision, and
-committing a knowingly failing test is not a substitute for fixing it. Resume
-after the decision and the corresponding `/quality` fix.
+**Consume the `/quality` result.** In the dev loop, require a clean review
+and an empty gate. Resolve any blocker and review the fix before continuing.
+A standalone test run without a quality handoff can verify behavior, but
+cannot certify readiness for publication.
 
 Take two inputs from the quality summary: the **"For /test" list** (CI failures
 caused by the test itself, and coverage gaps) and the **accepted correctness
@@ -74,7 +77,12 @@ Handle the rest of the "For /test" list too:
 List both groups in the summary with their outcome. No quality result available → derive
 the findings from the diff and say that quality evidence was unavailable.
 
-**Run only what you touched.** After the suite work, run the new and edited test files once — never a shard and never the full suite (CI is the full gate; `/quality` already ran the branch's one check pass). Verify every new/edited test file matches a vitest workspace glob so CI actually picks it up.
+**Prove the regression is covered.** Take the most plausible failure from
+the review through the real boundary. Compare pre-fix and corrected behavior
+using a focused test, a static invariant or direct evidence. When relevant,
+try a late completion, retry or state change and check what the downstream
+caller observes. Explain any unverified path. Avoid tests that only repeat
+a mock's answer. Run focused checks on the final change under **Verification**.
 
 ---
 
@@ -98,7 +106,7 @@ CI (`node scripts/check-test-hygiene.mjs`) mechanically ratchets and blocks new:
 
 In addition, enforce this bright-line **Allowed vs. Never write these** split:
 
-### Never write these (and delete them whenever you touch their folder)
+### Never write these (remove them from affected tests)
 - **UI / React / DOM / jsdom / SwiftUI presentation tests:** component render tests (`*.test.tsx`), `fireEvent`/`screen.getByText`/`querySelector`, layout/geometry/CSS/Tailwind/theme/icon/SVG/animation/modal/popover/card tests, or SwiftUI `*PresentationTests` / `*RedesignTests` / widget layout tests. Verify UI visually in the running app instead.
 - **Copy / formatting / display-label / prompt-prose pins:** exact error wording, titles, badges, status pills, relative dates, byte/cost/duration formatters, CLI `--text` help/output phrasing, or system prompt prose.
 - **Trivial JS/Swift logic & type-checkable shapes:** pure array/string/map helpers, sorting/filtering/slugging, constants/enum/catalog existence, default objects, trivial store selectors/reducers, or `toBeDefined()` checks TypeScript/Swift already guarantee.
@@ -154,9 +162,11 @@ The gate applies even when the branch's main purpose is unrelated to analytics. 
 
 Run end-to-end without user interaction. Do not ask, pause, or request clarification — make judgment calls and note assumptions in the final summary. Stop only on a fatal blocker (e.g. cannot determine the changed feature at all).
 
-**Subagent limits:** follow the **Subagents** rules in `AGENTS.md`. The parity passes below that say "Spawn a general-purpose agent" start one leaf agent each, never in parallel; add "Do not start subagents or parallel reviewers; do all the work yourself." to each prompt, and do a pass yourself when it is small or the user asked to limit agents.
-
-**Do all the work yourself in the main loop.** Do NOT spawn parallel tester sub-agents — that pattern is what produced the current bloat (more agents → more files → more tests). One agent, one judgment.
+The lead owns test selection and the final combined checks. After inspecting
+the diff, parallelize disjoint parity work when it helps. Keep related edits
+with one owner. Follow `AGENTS.md` and the user's limits. Every delegated
+brief must include "Do not start subagents. Do all the work yourself."
+Keep all work in this lane.
 
 **Arguments:** `$ARGUMENTS` — optional feature hint plus optional
 `--base <ref>` (for example `/test prs --base codex/stack-parent`). If the
@@ -184,9 +194,9 @@ agree when both exist.
 # TEST_BASE_REF is the validated, normalized plain branch name selected above.
 # TEST_EXACT_BASE is true for --base, stack metadata/trusted state, a
 # non-default PR base, or a PR confirmed in gh-stack.
-git check-ref-format --branch "$TEST_BASE_REF"
-git fetch origin "refs/heads/$TEST_BASE_REF:refs/remotes/origin/$TEST_BASE_REF"
-TEST_BASE_SHA=$(git rev-parse "origin/$TEST_BASE_REF")
+git check-ref-format --branch "$TEST_BASE_REF" || exit 1
+git fetch origin "+refs/heads/${TEST_BASE_REF}:refs/remotes/origin/${TEST_BASE_REF}" || exit 1
+TEST_BASE_SHA=$(git rev-parse --verify "refs/remotes/origin/$TEST_BASE_REF^{commit}") || exit 1
 if [ "$TEST_EXACT_BASE" = true ]; then
   git merge-base --is-ancestor "$TEST_BASE_SHA" HEAD || {
     echo "stack-coordinator-sync-required: direct parent is not an ancestor of HEAD"
@@ -194,7 +204,7 @@ if [ "$TEST_EXACT_BASE" = true ]; then
   }
   TEST_REVIEW_BASE="$TEST_BASE_SHA"
 else
-  TEST_REVIEW_BASE=$(git merge-base HEAD "$TEST_BASE_SHA")
+  TEST_REVIEW_BASE=$(git merge-base HEAD "$TEST_BASE_SHA") || exit 1
 fi
 ```
 
@@ -214,16 +224,17 @@ Classify affected behavior across **Windows**, **macOS**, **Linux/headless**,
 not applicable with a concrete reason; do not use one desktop run as proof for
 the matrix.
 
-**Another machine before "unverified".** This machine's OS is not a reason to
-leave a host unproven. Before you record a host as unverified, external proof
-or waiting on the owner, list the account's machines and devices (`daex
-machines list --projects --text`, `daex devices --text`). If a suitable one is
-online, ask the person once (`daex chat ask`, naming the machine and why) and
-run the check there yourself with `--machine` (skills
-**daex-cli-control-plane**, **daex-computer-use**). Leave for the person only
-what needs their hands (a keypress no DAEX surface can make, such as a global
-shortcut on a Mac; a permission or password prompt; a clean-host install), as
-a short concrete list. The evidence rules below apply to that run unchanged.
+**Another machine before "unverified".** When a check cannot run here,
+inspect `daex machines list --projects --capabilities --text` and
+`daex devices --text`. Follow **daex-computer-use** `references/other-machines.md`.
+Within the person's limits, prefer an approved personal machine before
+separately approved DAEX Cloud. Reassess for each job and keep the active
+session on the same machine through retries and cleanup. Use `--machine`
+for routing and say what ran where. Explain any missing permission before
+asking. Leave for the person only what needs their hands (a keypress no DAEX surface can make, such
+as a global shortcut on a Mac; a permission or password prompt; a clean-host
+install), as a short concrete list. The evidence rules below apply to that run
+unchanged.
 
 **Windows parity gate (applies to every run).** Windows parity is a default
 requirement for all new code, so **Windows starts as applicable** and only a
@@ -256,22 +267,19 @@ visible diff looks unrelated.
 
 Goal: delete tests that no longer earn their place. Verify before each delete.
 
-Deleting slop in the touched folders is expected on every run, not optional.
-Read every test file in the folders this branch touched. Delete each test
-that matches the **Never write these** list in **Test value rules**, and
-delete the whole file when nothing of value remains. A run that finds slop in
-a touched folder and keeps it is incomplete. Keep tests that guard a critical
-path, even when they are slow or ugly; if one depends on the machine, fix its
-seam instead.
+Scope the suite work below to the affected contracts, including any
+regression found by `/quality`. Look across directories for public callers
+and existing coverage. Keep unrelated cleanup separate. In that scope,
+remove tests that match **Never write these** after verifying the behavior
+has no meaningful coverage to preserve. Keep tests that guard a critical
+path and fix any dependence on the machine.
 
 ### 1a. Orphaned tests — sibling source is gone
 
-For every `*.test.ts` / `*.test.tsx` in the changed feature folder AND its parents:
-
-- If the expected sibling source file does not exist (`foo.test.ts` with no `foo.ts`), the test is orphaned.
-- If imports in the test resolve to nothing (symbol no longer exported anywhere), the test is orphaned.
-
-**Verify** with `ls` + `grep` for the imported symbols across `apps/`, then `git rm` the file. Do not delete on suspicion alone.
+Check tests that covered moved or removed code. A missing same-name
+source file is a clue. Trace the public contract, imported symbols and
+any callers of the test file. Remove a file only when the behavior it
+verified is gone or fully covered elsewhere.
 
 ### 1b. Skip / todo / only — committed bit-rot
 
@@ -282,7 +290,7 @@ For each `.skip` you find, check whether the underlying feature still exists. If
 
 ### 1c. Anti-pattern tests — pass even when broken
 
-Search the suite (or at minimum the changed feature folder) for:
+Inspect the affected tests for these patterns.
 
 - `expect(true).toBe(true)` and equivalents — delete the test or rewrite to assert what the comment claims.
 - Test bodies with zero `expect(...)` — delete or fix.
@@ -382,15 +390,10 @@ Rules:
 - Use `node` environment unless DOM is genuinely required.
 - Wait on events, receipts, resolved promises, or fake timers — never on wall-clock sleeps. A test that needs a real `sleep` or a raised timeout to pass is testing a race, not a contract; fix the seam (expose the completion signal) instead of padding the wait. Never depend on the machine (see **No machine-dependent tests**).
 
-### 3d. Run as you write
+### 3d. Prove the failure
 
-After each test file is created or extended:
-
-```bash
-cd apps/desktop && npx vitest run <file>
-```
-
-Fix until passing before moving to the next.
+Confirm each added or extended case fails for the expected reason on the
+broken behavior. Group checks on the corrected code in **Verification**.
 
 ### 3e. Run the CLI against a throwaway project
 
@@ -426,21 +429,30 @@ fx --socket "$S" --project-root "$F/project" lanes list --text
 
 ## Parity Passes (4–8)
 
-After the test-suite work above, the parity passes keep docs, iOS, the CLI, the published SDK packages, and DAEX MCP in lockstep with the changes on this branch. They are independent of one another and of Passes 1–3.
+Coordinate docs, iOS, CLI, published SDK packages and DAEX MCP with the
+reviewed change. Defer commit-bound proof until all dependent edits are
+in. Collect it during Verification or refresh it there if the commit changed.
 
-**Triage first. The number of agents is not fixed.** Map the changed paths (`git diff "$TEST_REVIEW_BASE" --name-only` plus untracked files) to the surfaces each pass owns, using the trigger paths in each pass below:
+**Triage first. The number of agents is not fixed.** Map the changed paths (`git diff "$TEST_REVIEW_BASE" --name-only` plus untracked files) to the surfaces each pass owns, using the trigger paths in each pass below (except Pass 5, which follows the shared-flow rule below):
 
-- **No trigger path changed** → skip the pass. Record "not applicable — <reason>" in the summary.
-- **A small or obvious check** (one README line, one type field, one renamed flag) → do it yourself in the main loop. Do not start an agent.
-- **Real parity work** → start one agent for that pass with the prompt below.
+- **No trigger path changed (Passes 4, 6, 7, 8)** → skip the pass. Record "not applicable — <reason>" in the summary.
+- **A small or obvious check (Passes 4, 6, 7, 8)** (one README line, one type field, one renamed flag) → do it yourself in the main loop. Do not start an agent.
+- **Real parity work** → use the relevant brief below. Assign reviewers by
+  affected contracts and risk. Combine overlapping passes.
 
-**Pass 5 is never skipped as "small" when a shared flow changed.** When
-`/quality`'s **Shared-flow parity** table has a row whose iPhone or web column
-is **changed**, or the diff touches `apps/ios/` or
-`apps/desktop/src/renderer/webclient/`, Pass 5 runs with its proof step, by an
+**Pass 5 is never skipped as "no trigger path changed", "small", or "already
+equal" when a shared flow changed.** Whenever `/quality`'s **Shared-flow
+parity** applies (including any change to shared navigation, identity, status,
+or entry points — even with **zero** `apps/ios/` or
+`apps/desktop/src/renderer/webclient/` files and even when a client column says
+**already equal**), or whenever the diff touches `apps/ios/` or
+`apps/desktop/src/renderer/webclient/`, Pass 5 runs with its parity review and
+fresh same-state proof across desktop, hosted Web, and native iPhone, by an
 agent or by you.
 
-A diff that changes only skills, docs, or tests usually needs no parity agent. A UI-only renderer change usually needs only Pass 4. Start agents only for the passes that need one. When you start several, use **TeamCreate** or parallel `Agent` calls in one round. Per the global git-worktrees policy, do not pass worktree isolation.
+Use the following prompts as briefs for yourself or a delegated pass.
+Keep documentation, CLI, SDK and mobile changes coordinated where they
+depend on each other. Start independent passes together.
 
 ---
 
@@ -450,7 +462,7 @@ The internal docs live under `docs/` (do NOT confuse with the public Mintlify si
 
 Each `features/<name>/` contains a `README.md` (overview + source file map at top), sometimes with detail `*.md` files.
 
-Spawn a general-purpose agent with this prompt:
+Review brief for this pass
 
 ```
 You are the documentation updater for the DAEX project.
@@ -501,33 +513,49 @@ Report what docs were updated and what was changed.
 
 ---
 
-## Pass 5: MOBILE parity
+## Pass 5: Shared-flow & MOBILE parity
 
-Spawn a general-purpose agent with this prompt:
+Review brief for this pass
 
 ```
-You are the mobile parity reviewer for the DAEX project.
+You are the shared-flow and mobile parity reviewer for the DAEX project.
 
-Analyze all work on the current branch vs the resolved direct review base, including changes that are
-already under review and any simplifications made during `/finalize`. Determine
-whether the iOS companion app under `apps/ios/` needs matching updates.
+Analyze all work on the current branch vs the resolved direct review base, including changes
+already under review and any fixes made during `/quality`. Verify parity across desktop,
+hosted Web, and native iPhone (`apps/ios/`) — even when the diff has zero `apps/ios/` or
+`apps/desktop/src/renderer/webclient/` files and even when `/quality` marked a client
+`already equal`.
 
 Step 1: Get branch context
   git diff "$TEST_REVIEW_BASE" --name-only
   git diff "$TEST_REVIEW_BASE" --stat | tail -30
   git log "$TEST_REVIEW_BASE"..HEAD --oneline
 
-Step 2: Identify cross-platform changes
+Step 2: Identify cross-platform and shared-flow changes
+- Shared navigation, identity, status, and entry points: settings hierarchy/tabs/
+  deeplinks, computer/machine selection and identity, provider/account sign-in
+  and status surfaces, and shared entry points across desktop, hosted Web, and
+  native iPhone — even with zero Swift or `webclient/` edits.
 - Shared contracts: apps/desktop/src/shared/**, preload IPC types, sync payloads,
   PR mobile snapshots, chat/session models, lane summaries, config schemas.
-- Desktop behavior with a mobile surface: PR workflows, lanes, Work chat,
-  files, sync/multi-device, settings exposed on iOS, model/session controls.
-- Renderer-only desktop preferences are only mobile-applicable when the iOS app
-  has the same user-facing concept and a native implementation path.
+- Desktop behavior with a Web or mobile surface: PR workflows, lanes, Work chat,
+  files, sync/multi-device, settings exposed on Web/iOS, model/session controls,
+  DAEX Cloud computers.
+- Pure desktop-only preferences (e.g. window chrome) are exempt only when no
+  shared flow, navigation, identity, status, or entry point is affected.
 
-Step 3: Inspect iOS equivalents
-- Search `apps/ios/ADE` and `apps/ios/ADETests` for the affected model, view,
-  service, or workflow names.
+Step 3: Inspect desktop, hosted Web, and iOS equivalents
+- Search `apps/ios/ADE` and `apps/ios/ADETests`, plus shared renderer code and
+  `apps/desktop/src/renderer/webclient`, for the affected navigation, model,
+  view, adapter, service, or workflow names.
+- Distinguish **underlying runtime/auth** (sign-in/credential/account/daemon
+  truth) from **reachability/UI** (connection state, discovery/loading, route
+  resolution, and rendered controls) on every client. Never treat unreachable,
+  offline, loading, or no-computer UI as "signed out", and never treat shared
+  runtime/auth code as proof that reachability/UI parity holds.
+- Check **connected**, **no computer**, and **offline / reconnect / sleep
+  (including no-wake)** states where relevant (e.g., passive inspection of a
+  sleeping computer must not silently trigger wake).
 - If the branch adds or changes a host/mobile contract, update Swift Codable
   models and iOS tests as needed.
 - If the branch touches sync hello features, remote command descriptors, host
@@ -535,19 +563,21 @@ Step 3: Inspect iOS equivalents
   contract: new iOS builds must still connect to older brains in limited mode,
   missing `features.mobileCompatibility` must not fail the handshake, and
   unsupported actions must be gated locally before queue/send.
-- If the branch changes user-facing behavior that iOS already exposes, update
-  the SwiftUI view using native iOS controls and existing DAEX design patterns.
-- If the change is not applicable to iOS, explain why in the report.
+- If the branch changes user-facing behavior that hosted Web or iOS exposes,
+  update the client to match using native controls and existing DAEX patterns.
+- If the change is truly single-client (not a shared flow, navigation, identity,
+  status, or entry point), explain why in the report.
 
-Step 4: Apply required iOS updates
-- Keep edits scoped to `apps/ios/` unless a shared contract fix is required.
+Step 4: Apply required iOS and hosted Web parity updates
+- Keep edits scoped to `apps/ios/` and `apps/desktop/src/renderer/webclient/`
+  (or the shared contract when required).
 - Prefer existing SwiftUI patterns and native controls.
 - Preserve Dynamic Type, VoiceOver labels, and 44x44 tap targets.
 - Add or update targeted tests in `apps/ios/ADETests` ONLY for genuine host/mobile wire-decoding, sync/CRR, auth/pairing, or backward-compatibility contracts — never add SwiftUI presentation, layout, badge, or copy-pinning tests.
 - For mobile-host compatibility, include tests for both a legacy host that omits
   `mobileCompatibility` and a host/action path that is explicitly unsupported.
 
-Step 5: Validate what you touched (REQUIRED — GitHub PR CI does NOT build or test iOS)
+Step 5: Validate what you touched (REQUIRED whenever `apps/ios/` changed — GitHub PR CI does NOT build or test iOS)
 - GitHub Actions PR CI has zero iOS jobs (only `ios-testflight.yml` archives
   asynchronously after desktop betas). Green PR CI proves nothing about Swift
   changes, and `xcrun swiftc -parse` is syntax-only and NEVER counts as
@@ -565,52 +595,76 @@ Step 5: Validate what you touched (REQUIRED — GitHub PR CI does NOT build or t
   If changed logic spans multiple areas or no narrower suite can be reliably
   identified, run the full `ADETests` target and note any uncovered area in the
   report.
-- On Windows or Linux, follow **Another machine before "unverified"**: list
-  machines (`daex machines list --projects --text`), ask once (`daex chat ask`,
-  naming the Mac and why), and run the Xcode build and relevant `ADETests`
-  there with `--machine`. If no Mac is reachable, report Mobile validation as
-  `blocked — iOS changes not compiled on a Mac`, never PASS.
+- On Windows or Linux, follow **Another machine before "unverified"**: use
+  `daex apple` on the selected Mac. Reuse valid chat approval for checks on
+  that personal Mac, including checks by helpers. If no permitted Mac can run it,
+  report Mobile validation as `blocked — iOS changes not compiled on a Mac`,
+  never PASS.
 
-Step 6: Judge the screen, then prove it (required for every new or changed
-iPhone screen, sheet, menu, card or dialog on this branch)
-- Read the `frontend-design` and `iphone-duo-design-review` skills first.
-- Compare each one with the desktop screen that does the same job. The phone
-  must show the same facts and offer the same choices (sizes, prices, states,
-  actions), in native controls. List anything desktop shows that the phone
-  does not, with the reason (no data source, no flow) or fix it.
+Step 6: Judge the screen, then prove it (required across desktop, hosted Web,
+and native iPhone for every affected shared flow — including shared navigation,
+identity, status, and entry points — even with zero `apps/ios/` or `webclient/`
+files and even when marked `already equal`, plus any changed iPhone or Web screen)
+- Read `docs/design/visual-language.md`, `docs/design/notices.md`, and the
+  `daex-proof-artifacts` skill first (plus
+  `docs/features/onboarding-and-settings/settings-map.md` for settings).
+- Compare desktop, hosted Web, and native iPhone in the **same state**. Each
+  client must show the same facts, identity, status, navigation, and choices
+  (sizes, prices, states, actions) in native controls. List anything desktop
+  shows that Web or iPhone does not, with the reason (no data source, no flow)
+  or fix it.
 - Judge the craft, not only the function: the product's logos and icons where
   desktop has them, a clear selected state, motion that responds, short copy
   (a label and a value, not a sentence; no paragraph in a dialog), nothing
-  cut at phone width or at a large text size, nothing in the Duo fold.
-- Run it on the lane's simulator with `daex apple` (skill `daex-apple`), on
-  debug fixtures or test data; never a real account's computers. Take a
-  screenshot of each changed screen and attach it to the proof drawer
-  (`daex proof attach`). Look at each image yourself before you attach it and
-  fix what is wrong.
-- Do the same for a changed web-client screen with the `ade-web` and
-  `daex-browser` skills.
-- A screen you could not reach is reported as NOT PROVEN with the reason. It
-  is never reported as done.
+  clipped at phone width, large text sizes, or safe areas.
+- **Use real navigation** on every client (actual tabs, menus, entry points,
+  computer pickers, or deep links as a person reaches them — never a bypassed
+  direct route or isolated preview harness that skips navigation, identity
+  selection, or entry points).
+- Capture **fresh same-state proof** bound to the current commit on debug
+  fixtures or test data (never a real account's computers or real keys),
+  covering **connected**, **no computer**, and **offline / reconnect / sleep
+  (including no-wake)** where relevant, and distinguishing **underlying
+  runtime/auth** from **reachability/UI**:
+  - **Desktop:** `daex app-control` (skill `daex-app-control`).
+  - **Hosted Web:** `ade-web` + `daex-browser` (or hosted webclient via
+    `daex-browser`).
+  - **Native iPhone:** `daex apple` on the lane's simulator (skill `daex-apple`,
+    keep the active session and follow DAEX’s wait instruction on load).
+- Attach every capture to the proof drawer (`daex proof attach` or surface
+  `proof` command), inspect each image (`daex proof review`), and fix what is
+  wrong before attaching final proof.
+- Any required client or screen you could not reach is reported as
+  `NOT PROVEN — <reason>`. It is never reported as done or waived as
+  `already equal`.
 
 Report:
-- iOS files changed, or "No iOS changes required"
-- Why each desktop/shared change was applicable or not applicable to mobile
-- Per changed screen: the proof id of its screenshot, what desktop shows that
-  the phone does not (with the reason), or "NOT PROVEN — <reason>"
+- iOS and hosted Web files changed, or "No iOS/Web code changes required"
+- Why each desktop/shared change was applicable or not applicable across
+  desktop, hosted Web, and native iPhone (separating runtime/auth from
+  reachability/UI, and listing states checked)
+- Per affected shared flow/screen: proof IDs for desktop, hosted Web, and
+  native iPhone (with navigation path and states proved), any parity gaps
+  (with reason), or `NOT PROVEN — <reason>`
 - Validation run and any environment limitations
 ```
 
-**Proof & Mac-build gate.** `/test` does not report Mobile as PASS while:
+**Proof & Mac-build gate.** `/test` does not report Mobile / Shared-flow parity
+as PASS while:
 - any `apps/ios/` edit has not passed an Xcode build on a Mac (plus passing
   `ADETests` suites covering any changed non-UI logic, falling back to full
   `ADETests` when no narrower suite can be identified) — GitHub PR CI does not
   build or test iOS; or
-- a changed iPhone or web screen has no screenshot in the proof drawer.
+- any affected shared flow (including shared navigation, identity, status, or
+  entry points — even with zero `apps/ios/` or `webclient/` files and even when
+  marked `already equal`) or any changed iPhone or Web screen lacks fresh
+  same-state proof in the proof drawer across **desktop, hosted Web, and native
+  iPhone**.
 
 Uncompiled `apps/ios/` changes and failing required `ADETests` stay **blocked**
-and `/ship` never merges over them. "NOT PROVEN" screens also go to the summary
-as **blocked**, and `/ship` does not merge over them unless the user accepts
-each one by name.
+and `/ship` never merges over them. Missing or `NOT PROVEN` client screens also
+go to the summary as **blocked**, and `/ship` does not merge over them unless
+the user explicitly accepts each one by name.
 
 ---
 
@@ -625,7 +679,7 @@ subcommand (`daex lanes …`, `daex prs …`, `daex chat …`, `daex tests …`,
 feature, the CLI silently drifts unless someone updates it in the same PR.
 This agent closes that gap.
 
-Spawn a general-purpose agent with this prompt:
+Review brief for this pass
 
 ```
 You are the DAEX CLI parity reviewer.
@@ -715,7 +769,7 @@ already mirrors, the SDK must be updated to match in the same PR; when DAEX
 adds something new, the SDK does NOT grow to cover it. "Sync what exists,
 never add what doesn't" is the whole rule.
 
-Spawn a general-purpose agent with this prompt:
+Review brief for this pass
 
 ```
 You are the DAEX SDK parity reviewer.
@@ -849,9 +903,10 @@ target — case-insensitive path comparison, process-tree termination, pipe
 scoping, file-lock retries, `PATHEXT` resolution, and shell quoting each have a
 named helper whose contract a test can pin.
 
-- Run the narrow contract tests locally with injectable `win32`, `darwin`, and
-  `linux` cases. Native Windows CI must repeat the Windows-sensitive files on a
-  `windows-latest` runner; a Linux simulation alone is insufficient.
+- Before handoff, run the narrow contract tests locally with injectable
+  `win32`, `darwin`, and `linux` cases. After publication, `/ship` must verify
+  that the Windows-sensitive tests passed on `windows-latest` for the exact
+  head before merging or declaring a stack entry ready.
 - Prove Stable/Beta service identity, per-user/channel pipe naming and listen
   restrictions, `.exe` and argument-array launch resolution, supervisor
   restart/backoff, runtime readiness and stale-PID diagnostics, and packaged
@@ -873,49 +928,54 @@ named helper whose contract a test can pin.
 
 ## Verification
 
-After the passes that applied:
+Keep the result local. Never open a PR, push or trigger reviews here.
+After the relevant passes, review all changes since `qualityReviewedSha`
+under the `/quality` delta rules, including untracked files and parity
+changes. Apply the same test-value rules to new findings. Commit only the
+reviewed lane changes when authorized, before capturing SHA-bound proof.
+If the user requested no commit, identify the working-tree changes and
+leave the binding open.
 
-1. **Run the new and edited test files once**, never a shard or the full suite (CI is the full gate):
-   ```bash
-   cd apps/desktop && npx vitest run <new + edited test files>
-   ```
-   For deleted files, run only the files that imported them (Pass 1).
+1. **Run focused checks once on the combined result.** Include affected
+   existing tests, tests edited or added, and importers of deleted files.
+   Follow the package commands in `AGENTS.md`. For example,
+   `npm --prefix apps/desktop run test -- <file> --single-thread`.
+   Reuse results from a parity pass when they cover this exact input.
+   CI owns full shards.
 
-2. **CI coverage check** — vitest workspace + CI are glob-based and shard 8-way (`.github/workflows/ci.yml` runs `npx vitest run --shard=${{ matrix.shard }}/8`). Any colocated `*.test.{ts,tsx}` file inside these globs is auto-picked-up; consolidating or deleting test files NEVER requires CI/workspace edits:
+2. **Check CI coverage.** Verify that all affected tests match the
+   workspace globs and the selection in `scripts/ci/ci-scope.mjs`.
    - `unit-main`: `src/main/**/*.test.{ts,tsx}`
    - `unit-renderer`: `src/renderer/**/*.test.{ts,tsx}`
    - `unit-shared`: `src/shared/**/*.test.{ts,tsx}` and `src/preload/**/*.test.{ts,tsx}`
    - `integration-main`: `src/main/services/__tests__/*.integration.test.{ts,tsx}`
 
-   DAEX CLI tests live in `apps/ade-cli/` and are picked up by its own `vitest.config.ts` (CI runs them in 2 shards). Update workspace config ONLY if you introduce a path outside these globs (you shouldn't — colocated naming makes this automatic).
+   CLI tests live under `apps/ade-cli/` and use its `vitest.config.ts`.
+   If the change falls outside current globs, update the affected
+   workspace and CI selection together.
 
-3. **Do not run** typecheck, lint, or the full sharded suite — that's `/finalize`'s job.
+3. **Preflight.** Run affected package typechecks, applicable lint and
+   repo gates (`node scripts/validate-docs.mjs`,
+   `node scripts/check-repo-invariants.mjs` and
+   `node scripts/check-test-hygiene.mjs`). Run independent checks together
+   where safe. Aim for under 45 seconds of additional local checks without
+   timing out or dropping required verification. Fix failures, review
+   the new delta and repeat changed or failed checks. Refresh proof whose
+   binding changed.
 
-## Harvest and push (when an early PR exists)
-
-After verification, follow **Early PR and harvests → Harvest** in
-`docs/playbooks/ship-lane.md`: run `node scripts/ship-poll.mjs --pr <n> --text`
-and act on all of it — CI, open review threads, review-body findings, new
-comments and bot notices. It reads round 1 leftovers or round 2 — whatever
-finished while this skill ran — and does not wait for the rest.
-
-- Rerun each failed CI test file locally and fix the real failures. Apply the
-  Test value rules: when a failing test pins implementation, rewrite or
-  delete it instead of bending the code to it.
-- Verify each new bot comment against the code, then fix it or reject it.
-- Commit, then apply the push rule. A push first runs Commit-bound quality
-  revalidation, which reviews only what `/test` changed since
-  `qualityReviewedSha`. When a bot is still in flight, hold the commits;
-  `/ship` pushes them.
+4. **Hand off evidence.** Record the base and merge-base, exact reviewed
+   and tested HEAD and tree, commands and results, proofs and outstanding
+   blockers. Check `git status --short` for drift. Recheck any changed inputs
+   before claiming readiness. Keep existing PR state and all pending
+   feedback for `/ship`. A local pass cannot clear remote checks.
 
 ---
 
 ## Reference: where tests live & how to run them
 
 **Desktop** (`apps/desktop/`) — Vitest workspace, 4 projects (`unit-main`, `unit-renderer`, `unit-shared`, `integration-main`), `node` env, forks pool, 20s timeout (60s for integration; scaled up on Windows):
-- One file: `cd apps/desktop && npx vitest run <file>`
-- One project: `cd apps/desktop && npx vitest run --project unit-main`
-- Sharded (CI uses 8): `cd apps/desktop && npx vitest run --shard=1/8`
+- One file: `npm --prefix apps/desktop run test -- <file> --single-thread`
+- Use `scripts/ci/ci-scope.mjs` for the current shard plan. CI runs shards.
 
 **DAEX CLI** (`apps/ade-cli/`) — one file: `cd apps/ade-cli && npx vitest run <file>`.
 
@@ -964,23 +1024,24 @@ From the "For /test" list:
 - <coverage gap> — <already caught | extended | gap closed | no test> — <test or reason>
 - Or "none"
 
-PR harvest:
-- PR #<n> — CI: <n failed → n fixed | green | n running>; bots: <n fixed, n stale, n rejected | pending: names>
-- Push: <pushed <sha> | held — <bot> in flight; /ship pushes it | no PR>
+Local handoff:
+- Branch, parent branch/SHA, merge-base, qualityReviewedSha, test-evidence SHA, tree SHA: [...]
+- Regression scenario and observed result: [...]
+- Existing PR if any, missing evidence and blockers: [...]
 
 Parity:
 - Windows: <proven — evidence | capability "<name>" not achievable: <OS reason>; macOS/Linux <keep|lose> it; recommend <hidden|disabled-with-reason|removed> — AWAITING DECISION> — PASS / blocked
 - Logging/PostHog: <instrumentation/docs/dashboard changes, or explicit not-applicable reason> — privacy + cost gate PASS / blocked
 - Docs: <files updated, or "none required"> — validation PASS / blocked
 - Mobile: <iOS files changed, or "none required"> — validation PASS / blocked
-- Mobile and web screens: <screen — proof id> per changed screen, or "none changed"; NOT PROVEN: <screen — reason> — PASS / blocked
+- Shared-flow screens (desktop, hosted Web, iPhone): <flow/state — desktop proof id, web proof id, iPhone proof id> per affected shared flow/screen (real navigation; runtime/auth vs reachability/UI), or "not applicable — <reason>"; NOT PROVEN: <client/screen — reason> — PASS / blocked
 - CLI: <apps/ade-cli files changed, or "none required"> — typecheck + tests PASS / blocked
 - DAEX MCP: <typed tools / views / routing / budget changes, or "nothing needed — <reason>"> — PASS / listed for user
 - SDK: <packages/sdk + packages/chat-ui files changed + version bump, or "no mirrored surface touched", with any "not mirrored — out of SDK scope" items listed> — typecheck + tests + preflight PASS / blocked
 - Breaking flag/command/slash renames: <list, or "none">
 
 Verification:
-- Affected files: PASS (<N> tests)
+- Focused tests, typechecks, lint and repo gates: <commands, outcomes, counts>
 
 Notes / assumptions:
 - <anything non-obvious>
@@ -1011,7 +1072,12 @@ Mark **completed** only if all of:
 9. The Windows parity line is `PASS` — the branch works on Windows, or a human
    decision (hidden / disabled-with-reason / removed) is recorded for each named
    capability and covered by a test. A branch whose Windows behavior is unknown
-   or knowingly broken is **blocked**, never completed.
-10. When an early PR exists, the harvest ran, every finished CI failure and
-    bot comment is fixed or rejected with a reason, and the push rule was
-    applied (pushed, or held with the in-flight bot named).
+   or knowingly broken is **blocked**, never completed. Pending native CI
+   alone does not make behavior unknown when the local contracts passed
+   and all other required local proof is present.
+10. The affected local checks passed, including applicable injectable Windows
+    contracts and Pass 5's Mac build/`ADETests` and fresh same-state per-client
+    proof (desktop, hosted Web, native iPhone) for every applicable shared flow.
+    The reviewed and tested tree matches the final local result. Missing
+    required local or per-client proof, or a stale binding, blocks publication.
+    Hand off pending native CI to `/ship` with the files it must verify.

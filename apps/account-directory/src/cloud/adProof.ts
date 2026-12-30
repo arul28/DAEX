@@ -1,10 +1,11 @@
 import type { CloudWaitUntil } from "./analytics";
-import { PERSON_START_PREFIX, UNSAVED_CHAT_WINDOW_MS, adContextFor, adsOnHere, cloudNetworkOf, computerRatesMilli, countAdProof, countStoredFirstProof, firstMessageRoom, messageTurnIds, noteCloudNetworkProof, noteUnverified, readFirstProof, repeatOfCountedMessage, type ProofAnswer } from "./adPrice";
+import { PERSON_START_PREFIX, UNSAVED_CHAT_WINDOW_MS, adContextFor, adCopyPlace, adsOnHere, cloudNetworkOf, computerRatesMilli, countAdProof, countStoredFirstProof, firstMessageRoom, messageTurnIds, noteCloudNetworkProof, noteUnverified, readFirstProof, repeatOfCountedMessage, type ProofAnswer } from "./adPrice";
 import type { CloudAdProofAnswer } from "./contract";
 import { blockedReason, freeModelAdGate, honorGpc, ownCloudComputer, ownLivePhone, type GravityEnv } from "./gravity";
 import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, badRequest, fail, json, knowsPricingV3, readJson, shortString } from "./http";
 import { isMeteredStatus, isRestingStatus, type CloudSize, type V3Rate } from "./plans";
 import { borrowedComputerAdPlace, chatHasOwnCloudComputer } from "./runnerComputers";
+import { resolveVerifiedRunnerTarget } from "./runnerMembership";
 import { readCloudSettings } from "./settings";
 import { readConsent, requestNetwork, sponsoredRequester } from "./sponsoredConsent";
 import { adTerms, pricingV3Mode, pricingV3Reaches } from "./sponsoredSwitch";
@@ -40,21 +41,6 @@ async function v3ForSent(env: GravityEnv, userId: string, now: number): Promise<
   return pricingV3Reaches(env, userId, sentModeCache.mode);
 }
 
-/**
- * Where a chat's saved copies are for one computer: `here` (a person's chat
- * it saved), `unsaved` (no copy anywhere yet: a first message, or a chat the
- * server has never seen), or `elsewhere` (another computer's, or a
- * subagent's). With no computer, `here` means saved on any of them.
- */
-async function chatPlace(env: GravityEnv, userId: string, chatId: string, instanceId: string | null): Promise<"here" | "unsaved" | "elsewhere"> {
-  const copies = await env.DB.prepare(`
-    select count(*) as total, coalesce(max(parent_chat_id is not null and coalesce(spawn_kind, 'subagent') <> 'peer'), 0) as child, coalesce(max(? is null or instance_id = ?), 0) as here
-    from cloud_chat_copies where user_id = ? and chat_id = ?
-  `).bind(instanceId, instanceId, userId, chatId).first<{ total: number; child: number; here: number }>();
-  if (!copies || copies.total === 0) return "unsaved";
-  return copies.here && !copies.child ? "here" : "elsewhere";
-}
-
 /** Why ads don't hold for this request (the country, the plan, the person's answer: `adsOnHere`), or null when they do. */
 async function adsOffHere(env: GravityEnv, request: Request, account: AccountRow, now: number): Promise<"no_ads_here" | "ads_off" | null> {
   const who = sponsoredRequester(request);
@@ -77,24 +63,46 @@ async function proveSent(
   env: GravityEnv,
   request: Request,
   account: AccountRow,
-  input: { instanceId: unknown; phoneId: unknown; chatId: string; messageId: string },
+  input: { instanceId: unknown; phoneId: unknown; chatId: string; messageId: string; cli?: boolean; wake?: boolean },
   now: number,
   waitUntil?: CloudWaitUntil,
 ): Promise<ProofAnswer> {
   const refused = (reason: CloudAdProofAnswer["reason"]): ProofAnswer => ({ counted: false, reason });
   const userId = account.user_id;
   const who = sponsoredRequester(request);
-  const free = await freeModelAdGate(env, userId, input.chatId, who, now);
+  const requestedInstanceId = shortString(input.instanceId, 64);
+  const copy = await adCopyPlace(env, userId, input.chatId, requestedInstanceId);
+  // A shared lane runner is resolved from the verified requester membership (never a UI lane id), preferring the
+  // session's last-used eligible current-generation runner, and only when the session has no Cloud parent.
+  const laneTarget = await resolveVerifiedRunnerTarget(env, userId, input.chatId, now, {
+    requestedInstanceId,
+    purpose: input.wake ? "start" : "message",
+    ...(input.wake ? { requireRequested: true } : {}),
+  });
+  const laneCli = laneTarget?.kind === "cli";
+  const free = copy.cli || laneCli ? null : await freeModelAdGate(env, userId, input.chatId, who, now);
   const freeModel = free != null && !("reason" in free) && free.verifiedChat;
   if (!freeModel) {
     const off = await adsOffHere(env, request, account, now);
     if (off) return refused(off);
   }
   const computer = await ownCloudComputer(env, userId, input.instanceId);
-  const place = !computer ? null
-    : (computer.runner_chat_id ? await borrowedComputerAdPlace(env, userId, computer.instance_id, input.chatId) : null)
-      ?? await chatPlace(env, userId, input.chatId, computer.instance_id);
-  const instanceId = computer && (place === "here" || (place === "unsaved" && !freeModel)) ? computer.instance_id : null;
+  let place: "here" | "elsewhere" | "unsaved" = copy.place;
+  let proofInstanceId: string | null = null;
+  if (laneTarget) {
+    place = "here";
+    proofInstanceId = laneTarget.instanceId;
+  } else if (computer) {
+    if (computer.runner_lane_id) {
+      // An unverified/stale/shared runner target fails closed instead of falling back to an unsaved proof.
+      place = "elsewhere";
+    } else {
+      const borrowed = computer.runner_chat_id ? await borrowedComputerAdPlace(env, userId, computer.instance_id, input.chatId) : null;
+      place = borrowed ?? copy.place;
+      proofInstanceId = computer.instance_id;
+    }
+  }
+  const instanceId = proofInstanceId && (place === "here" || (place === "unsaved" && !freeModel)) ? proofInstanceId : null;
   const phoneId = await ownLivePhone(env, userId, input.phoneId);
   if (!instanceId && !phoneId) return refused("not_cloud");
   const targets = { instanceId, phoneId };
@@ -105,12 +113,21 @@ async function proveSent(
     return refused("unverified");
   }
   if (network === "cloud") await noteCloudNetworkProof(env, account, asn, now, waitUntil);
-  const saved = instanceId ? place === "here" : (await chatPlace(env, userId, input.chatId, null)) === "here";
+  const saved = instanceId ? place === "here" : (await adCopyPlace(env, userId, input.chatId, null)).place === "here";
   // The new computer's own first message, sent by the app before the tick counted it: counted now as the
   // create priced it (its whole window from the create, `countStoredFirstProof`), so this is its repeat.
   if (computer && readFirstProof(computer.ad_first_proof)?.messageId === input.messageId) await countStoredFirstProof(env, account, computer, now);
   // A repeat (a second device, or a retry of a request cut short): its window set back if the cut lost it.
   if (await repeatOfCountedMessage(env, account, input.messageId, now)) return refused("repeat");
+  // Wake messages are themselves the existing Start proof. A live CLI
+  // renewal must match a recent, independently reported PTY submit; a tracked
+  // CLI on a local lane uses the authenticated brain's verified membership.
+  if (!input.wake && (copy.cli || laneCli || input.cli)) {
+    const verifiedLocalCli = laneTarget?.kind === "cli" && input.cli === true;
+    if (!instanceId || (!verifiedLocalCli && (!copy.cli || !await env.DB.prepare(
+      "select 1 from cloud_cli_activity where user_id = ? and instance_id = ? and session_id = ? and submit_id = ? and submitted_at >= ?"
+    ).bind(userId, instanceId, input.chatId, input.messageId, now - 60_000).first()))) return refused("not_cloud");
+  }
   if (saved) return countAdProof(env, account, { chatId: input.chatId, turnId: `msg:${input.messageId}`, kind: "sent", freeModel, messageId: input.messageId, message: { unsaved: false }, ...targets }, now);
   // A chat no computer saved yet: a proof whose window ends in a few minutes (never past the whole window's),
   // a few a day on each target (`UNSAVED_CHAT_PROOFS_A_DAY`), a chat on a computer that holds the phone
@@ -134,7 +151,7 @@ export async function handleSent(request: Request, env: GravityEnv, userId: stri
   const ids = proofIds(body.chatId, body.messageId);
   if (!ids) return badRequest("Name the chat and the message.");
   const account = await loadAccount(env, userId, now);
-  const { noRoom: _noRoom, ...answer } = await proveSent(env, request, account, { instanceId: body.instanceId, phoneId: body.phoneId, ...ids }, now, waitUntil);
+  const { noRoom: _noRoom, ...answer } = await proveSent(env, request, account, { instanceId: body.instanceId, phoneId: body.phoneId, cli: body.cli === true, ...ids }, now, waitUntil);
   return json(answer satisfies CloudAdProofAnswer);
 }
 
@@ -153,7 +170,7 @@ export const PERSON_START_GRACE_MS = 2 * 60_000;
  * minute on, has the price with ads. Ads must hold here, as for `/sent`;
  * nothing from the network of the account's own cloud computers; never for a
  * computer awake longer than `PERSON_START_GRACE_MS`. Not found while Pricing
- * v3 doesn't reach the account. A CLI, an agent, an automation and every
+ * v3 doesn't reach the account. A shell command, an agent, an automation and every
  * server-side wake never send it, so they keep the full price until a
  * person's message.
  */
@@ -164,14 +181,28 @@ export async function handleStarted(request: Request, env: GravityEnv, userId: s
   if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
   const startId = shortString(body.startId, 120);
   if (!startId || !ROW_ID.test(startId) || typeof body.instanceId !== "string" || !body.instanceId) return badRequest("Name the computer and the start.");
+  const startChatId = shortString(body.chatId, 160);
   const account = await loadAccount(env, userId, now);
   const answer = (value: CloudAdProofAnswer) => json(value satisfies CloudAdProofAnswer);
   const off = await adsOffHere(env, request, account, now);
   if (off) return answer({ counted: false, reason: off });
   const computer = await ownCloudComputer(env, userId, body.instanceId);
   if (!computer) return answer({ counted: false, reason: "not_cloud" });
-  // Borrowed by a chat on a cloud computer: always at full price, a press of Start too.
-  if (computer.runner_chat_id && await chatHasOwnCloudComputer(env, userId, computer.runner_chat_id)) return answer({ counted: false, reason: "not_cloud" });
+  if (computer.runner_lane_id) {
+    // Shared runner: only the person's press from a verified member session of that lane, at the current
+    // generation and with no Cloud parent, counts. The client sends the actual sending session as `chatId`.
+    const target = startChatId && ROW_ID.test(startChatId)
+      ? await resolveVerifiedRunnerTarget(env, userId, startChatId, now, {
+        requestedInstanceId: computer.instance_id,
+        purpose: "start",
+        requireRequested: true,
+      })
+      : null;
+    if (!target || target.instanceId !== computer.instance_id) return answer({ counted: false, reason: "not_cloud" });
+  } else if (computer.runner_chat_id && await chatHasOwnCloudComputer(env, userId, computer.runner_chat_id)) {
+    // Borrowed by a chat on a cloud computer: always at full price, a press of Start too.
+    return answer({ counted: false, reason: "not_cloud" });
+  }
   // Awake a while already: no start of the person's (an agent's or an automation's wake, another device's earlier).
   if (computer.awake_since != null && isMeteredStatus(computer.status) && now - computer.status_changed_at > PERSON_START_GRACE_MS) {
     return answer({ counted: false, reason: "awake" });
@@ -268,7 +299,7 @@ export async function proveWakeMessage(env: GravityEnv, request: Request, accoun
   if (!ids) return null;
   try {
     if (!(await pricingV3Reaches(env, account.user_id, await pricingV3Mode(env)))) return null;
-    return await proveSent(env, request, account, { instanceId: computer.instance_id, phoneId: null, ...ids }, now, waitUntil);
+    return await proveSent(env, request, account, { instanceId: computer.instance_id, phoneId: null, wake: true, ...ids }, now, waitUntil);
   } catch (error) {
     reportCloudFailure("cloud.ad_price.wake_proof_failed", { message: error instanceof Error ? error.message : "unknown" });
     return null;

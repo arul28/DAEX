@@ -208,8 +208,14 @@ export type BotProjectNote = {
   mainAt?: string | null;
 } | null;
 
-/** The bot's main model and effort. No account or provider-instance ids: those are per machine. */
-export type BotBrain = { modelId: string | null; reasoningEffort: string | null };
+/**
+ * The bot's main model and effort. No account, provider-instance or API-key
+ * credential ids: those are per machine. `useApiKey: true` is the one route
+ * choice that travels: it means this native Claude or Codex model runs on the
+ * home's default stored API key (`credentialId: "default"`), as the person
+ * chose on that home, never a raw key or another machine's credential.
+ */
+export type BotBrain = { modelId: string | null; reasoningEffort: string | null; useApiKey?: true };
 
 /** Who made a bot. A run nobody watches never makes one (`BOTS_MADE_BY_BOTS_PER_DAY` caps the rest). */
 export type BotCreatedBy = { kind: "person" } | { kind: "bot"; botId: BotId };
@@ -294,7 +300,12 @@ export const BOT_REGISTRY_PARTS: readonly BotRegistryPart[] = ["bot", "deleted",
 
 /** One registry write: the part, the bot and that part's value. */
 export type BotRegistryWrite = {
-  [P in BotRegistryPart]: { part: P; botId: BotId; value: BotRegistryPartValues[P] };
+  [P in BotRegistryPart]: {
+    part: P;
+    botId: BotId;
+    /** A Cloud key choice is conditional on the home. The condition is never stored. */
+    value: P extends "brain" ? BotBrain & { cloudOnly?: true } : BotRegistryPartValues[P];
+  };
 }[BotRegistryPart];
 
 /**
@@ -331,6 +342,13 @@ export const BOT_GROUPS_ROW_MAX_CHARS = 16_000;
 export type BotGroupsWrite = { part: "groups"; value: BotGroups };
 /** Everything `bots.registryWrite` takes: one part of one scout, the account's pins or its groups. */
 export type BotRegistryChange = BotRegistryWrite | BotPinsWrite | BotGroupsWrite;
+
+/** Validate a new Scout's home and model together before writing its first row. */
+export type BotRegistryRequest = BotRegistryChange | {
+  part: "create";
+  botId: BotId;
+  value: { record: BotRecord; home: BotHome; project?: BotProjectNote; brain?: BotBrain };
+};
 
 /** A bot as every list shows it: its record joined with its other rows. */
 export type BotSummary = BotRecord & {

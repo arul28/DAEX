@@ -4,11 +4,12 @@ import UIKit
 // The Apple plan question card (`providerMetadata.applePlanChoice`, v1), the
 // one `daex apple plan <intent> --ask` posts. The desktop twin is
 // `ApplePlanCard.tsx` + `applePlanCard.css`: the question, one grouped list of
-// places to run, real app-style tiles, cost and time on the right, and one
-// main button that names what it does. On a phone, cost and time sit on
-// one quiet line under each row's words instead of a right-hand column. User-only on every surface: the
-// answer this card sends is the person's own pick. The model, parser and
-// words live in `WorkApplePlanModel.swift`.
+// places to run, real app-style tiles, and one main button that names what it
+// does. On a phone a row is its name and one quiet line; the question stays
+// above the scrolling list, and a paid place's price sits right above the main
+// button, never inside it. User-only on every surface: the answer this card
+// sends is the person's own pick. The model, parser and words live in
+// `WorkApplePlanModel.swift`.
 
 // MARK: - Palette (desktop `--ap-*`): the app's own colours
 
@@ -149,6 +150,7 @@ struct WorkApplePlanTile: View {
 
 struct WorkApplePlanCard: View {
   let card: WorkApplePlanCardModel
+  let provider: String?
   let busy: Bool
   /// Ceiling for the whole card; the list scrolls inside it. 0 until measured.
   var maxCardHeight: CGFloat = 0
@@ -181,20 +183,24 @@ struct WorkApplePlanCard: View {
   @State private var rememberChoice: Bool?
   /// How far the pick reaches, on a card that asks where work runs; nil keeps the brain's default.
   @State private var scopeChoice: WorkDevicePickScope?
+  /// Explicit opt-in checkbox when the selected local peer currently has auto-checks OFF.
+  @State private var alwaysAllowMachine = false
   @State private var refreshState: RefreshState = .ready
   @State private var setupOpen: String?
   @State private var tipOpen: String?
   /// The option being sent, or `decline`.
   @State private var sending: String?
   @State private var measuredBody: CGFloat?
+  @State private var questionHeight: CGFloat = 22
   @State private var footerHeight: CGFloat = 104
-  /// The choices scroll and their end is out of sight: the bottom edge fades.
-  @State private var moreBelow = false
+  /// Edges with choices scrolled out of sight: they fade.
+  @State private var hiddenEdges: Edge.Set = []
 
   private enum RefreshState { case ready, asking, sent, failed }
 
   init(
     card: WorkApplePlanCardModel,
+    provider: String?,
     busy: Bool,
     maxCardHeight: CGFloat = 0,
     onAnswer: @escaping @MainActor ([String: AgentChatInputAnswerValue]) async -> Bool,
@@ -207,6 +213,7 @@ struct WorkApplePlanCard: View {
   ) {
     // The person is holding the iPhone the card talks about.
     self.card = UIDevice.current.userInterfaceIdiom == .phone ? card.onThisIphone(macName: macName) : card
+    self.provider = provider
     self.busy = busy
     self.maxCardHeight = maxCardHeight
     self.onAnswer = onAnswer
@@ -225,7 +232,10 @@ struct WorkApplePlanCard: View {
   }
 
   private static let padding = WorkPromptCard.padding
-  private static let footerGap: CGFloat = 14
+  private static let gap: CGFloat = 12
+  private static let headGap: CGFloat = 6
+  /// The least of the list worth scrolling on its own: a row and a half.
+  private static let listMin: CGFloat = 88
 
   // Checklist fixes are that line's button, never a build place.
   private var allRows: [WorkApplePlanOption] { card.options.filter { $0.id != "check-again" && !$0.fix } }
@@ -243,6 +253,8 @@ struct WorkApplePlanCard: View {
     return teams.first { $0.id == (teamId ?? picked ?? start) } ?? teams[0]
   }
   private var rows: [WorkApplePlanOption] {
+    // Where work runs: what can't be picked yet comes after what can.
+    if card.asksWhere != nil { return allRows.filter { $0.unavailable == nil } + allRows.filter { $0.unavailable != nil } }
     guard let team else { return allRows }
     return allRows.filter { $0.team == nil || $0.team?.id == team.id }
   }
@@ -275,18 +287,18 @@ struct WorkApplePlanCard: View {
   private var regular: Bool { sizeClass == .regular }
   private var question: String { WorkApplePlanWords.question(card) }
   private var mainInk: (fill: Color, label: Color) { WorkPromptCard.mainInk(colorScheme) }
-  /// A scout asks by name; any other agent's card says what it asks.
-  private var askerLine: String? {
+  private var askerLine: String {
     if let info = card.asksWhere, info.helper {
       return info.askerName.map { "\($0), a helper" } ?? "A helper asks"
     }
-    guard let name = scoutAvatar?.name, !name.isEmpty else { return card.asksWhere == nil ? nil : "Your agent asks" }
-    return "\(name) asks"
+    return workCardAskerLine(scoutAvatar, provider: provider)
   }
   /// A helper is not the scout this chat belongs to: no face for it.
   private var asker: CtoBotAvatarContext? { card.asksWhere?.helper == true ? nil : scoutAvatar }
   /// The row that says who asks, when the picture isn't there to say it.
-  private var askerHeight: CGFloat { card.asksWhere == nil ? 22 : 30 }
+  private var askerHeight: CGFloat {
+    max(card.asksWhere == nil ? 22 : 30, UIFontMetrics(forTextStyle: .footnote).scaledValue(for: 18, compatibleWith: textTraits))
+  }
   private var close: (() -> Void)? {
     guard card.asksWhere != nil, let onClose else { return nil }
     return {
@@ -296,19 +308,33 @@ struct WorkApplePlanCard: View {
       Task { if !(await onClose()) { sending = nil } }
     }
   }
+  private func headerHeight(scene: Bool) -> CGFloat {
+    (scene ? WorkPromptCard.sceneHeight : askerHeight) + Self.headGap + questionHeight
+  }
+  /// What stays put around the scrolling list.
+  private func pinnedHeight(scene: Bool) -> CGFloat {
+    headerHeight(scene: scene) + footerHeight + Self.gap * 2 + Self.padding * 2
+  }
   /// The picture never costs a choice its place: it shows only when the whole
   /// card fits with it. The list's own height is the same either way.
   private var showsScene: Bool {
     guard maxCardHeight > 0, let measuredBody, !dynamicTypeSize.isAccessibilitySize else { return false }
-    return measuredBody + footerHeight + Self.footerGap * 2 + Self.padding * 2 + WorkPromptCard.sceneHeight <= maxCardHeight
+    // Room for the price line too, so picking a paid place never drops the picture.
+    let priceRoom: CGFloat = spendWords == nil && rows.contains { $0.unavailable == nil && WorkApplePlanWords.isPaid($0) } ? 44 : 0
+    return measuredBody + pinnedHeight(scene: true) + priceRoom <= maxCardHeight
+  }
+  /// Large text, or a keyboard up: with no room for a list between the question
+  /// and the buttons, the whole card scrolls and nothing is cut off.
+  private var scrollsAll: Bool {
+    maxCardHeight > 0 && pinnedHeight(scene: false) + Self.listMin > maxCardHeight
   }
 
   private var bodyHeight: CGFloat {
     let budget = maxCardHeight > 0 ? maxCardHeight : 520
-    let top = showsScene ? WorkPromptCard.sceneHeight + Self.footerGap : askerLine == nil ? 0 : askerHeight + Self.footerGap
-    let cap = max(64, budget - top - footerHeight - Self.footerGap - Self.padding * 2)
+    let around = headerHeight(scene: false) + footerHeight + Self.gap * 2
+    let cap = max(64, budget - (scrollsAll ? Self.padding * 2 : pinnedHeight(scene: showsScene)))
     guard let measuredBody else { return cap }
-    return max(1, min(measuredBody, cap))
+    return max(1, min(measuredBody + (scrollsAll ? around : 0), cap))
   }
 
   var body: some View {
@@ -320,9 +346,62 @@ struct WorkApplePlanCard: View {
   }
 
   private var choices: some View {
-    VStack(alignment: .leading, spacing: Self.footerGap) {
+    VStack(alignment: .leading, spacing: Self.gap) {
+      if !scrollsAll { header }
+      ScrollViewReader { proxy in
+        ScrollView {
+          VStack(alignment: .leading, spacing: Self.gap) {
+            if scrollsAll { header }
+            content
+              .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { measuredBody = $0 }
+            if scrollsAll { footer }
+          }
+        }
+        .frame(height: bodyHeight)
+        .scrollBounceBehavior(.basedOnSize)
+        .scrollIndicatorsFlash(onAppear: true)
+        .onScrollGeometryChange(for: Edge.Set.self) { geo in
+          var hidden: Edge.Set = []
+          if geo.contentOffset.y > 4 { hidden.insert(.top) }
+          if geo.contentSize.height - (geo.contentOffset.y + geo.containerSize.height) > 4 { hidden.insert(.bottom) }
+          return hidden
+        } action: { _, next in
+          hiddenEdges = next
+        }
+        .mask {
+          // A soft fade at an edge says there is more to scroll to.
+          VStack(spacing: 0) {
+            LinearGradient(colors: [.black.opacity(hiddenEdges.contains(.top) ? 0 : 1), .black], startPoint: .top, endPoint: .bottom)
+              .frame(height: 16)
+            Rectangle()
+            LinearGradient(colors: [.black, .black.opacity(hiddenEdges.contains(.bottom) ? 0 : 1)], startPoint: .top, endPoint: .bottom)
+              .frame(height: 28)
+          }
+        }
+        .animation(.easeOut(duration: 0.15), value: hiddenEdges)
+        // The pick stays in sight when its price line takes room from the list.
+        .onChange(of: bodyHeight) { showPick(proxy) }
+        .onChange(of: selectedId) { showPick(proxy) }
+      }
+      if !scrollsAll { footer }
+    }
+    .workPromptCard(padding: Self.padding)
+    .accessibilityElement(children: .contain)
+    .accessibilityLabel(question)
+    .dynamicTypeSize(...DynamicTypeSize.accessibility2)
+  }
+
+  /// Only for the person's own pick: a fresh card opens at its top.
+  private func showPick(_ proxy: ScrollViewProxy) {
+    guard !scrollsAll, let selectedId else { return }
+    proxy.scrollTo(selectedId)
+  }
+
+  /// Who asks, and the question. It never scrolls away from its answers.
+  private var header: some View {
+    VStack(alignment: .leading, spacing: Self.headGap) {
       if showsScene {
-        WorkPromptScene(asker: askerLine ?? "Your agent asks", provider: nil, closeLabel: "Close without answering", busy: locked, onClose: close) {
+        WorkPromptScene(asker: askerLine, provider: provider, closeLabel: "Close without answering", busy: locked, onClose: close) {
           if card.asksWhere?.kind == .mac {
             WorkMacArt()
           } else {
@@ -330,53 +409,18 @@ struct WorkApplePlanCard: View {
           }
         }
         .environment(\.ctoBotAvatar, asker)
-      } else if let askerLine {
+      } else {
         HStack(spacing: 8) {
-          WorkPromptAsker(line: askerLine, provider: nil).environment(\.ctoBotAvatar, asker)
+          WorkPromptAsker(line: askerLine, provider: provider).environment(\.ctoBotAvatar, asker)
           Spacer(minLength: 0)
           if let close { closeButton(close) }
         }
         .frame(height: askerHeight)
       }
-
-      ScrollView {
-        content
-          .background(GeometryReader { geo in
-            Color.clear.preference(key: WorkApplePlanBodyHeightKey.self, value: geo.size.height)
-          })
-      }
-      .frame(height: bodyHeight)
-      .scrollBounceBehavior(.basedOnSize)
-      .onScrollGeometryChange(for: Bool.self) { geo in
-        geo.contentSize.height - (geo.contentOffset.y + geo.containerSize.height) > 4
-      } action: { _, next in
-        moreBelow = next
-      }
-      .mask {
-        // A soft fade at the bottom edge says there is more to scroll to.
-        VStack(spacing: 0) {
-          Rectangle()
-          LinearGradient(colors: [.black, .black.opacity(moreBelow ? 0 : 1)], startPoint: .top, endPoint: .bottom)
-            .frame(height: 36)
-        }
-      }
-      .animation(.easeOut(duration: 0.15), value: moreBelow)
-      .onPreferenceChange(WorkApplePlanBodyHeightKey.self) { height in
-        if measuredBody.map({ abs($0 - height) > 0.5 }) ?? true { measuredBody = height }
-      }
-
-      footer
-        .background(GeometryReader { geo in
-          Color.clear.preference(key: WorkApplePlanFooterHeightKey.self, value: geo.size.height)
-        })
+      questionLine
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { questionHeight = $0 }
     }
-    .onPreferenceChange(WorkApplePlanFooterHeightKey.self) { height in
-      if height > 0, abs(footerHeight - height) > 0.5 { footerHeight = height }
-    }
-    .workPromptCard(padding: Self.padding)
-    .accessibilityElement(children: .contain)
-    .accessibilityLabel(question)
-    .dynamicTypeSize(...DynamicTypeSize.accessibility2)
   }
 
   /// The picture's X, where there is no picture.
@@ -396,10 +440,12 @@ struct WorkApplePlanCard: View {
     .accessibilityLabel("Close without answering")
   }
 
-  /// The person's text size, for sizes the card sets by hand.
+  /// The person's text size, for sizes the card sets by hand, up to the card's own limit.
+  private var textTraits: UITraitCollection {
+    UITraitCollection(preferredContentSizeCategory: UIContentSizeCategory(min(dynamicTypeSize, .accessibility2)))
+  }
   private func font(_ size: CGFloat, _ weight: Font.Weight = .regular) -> Font {
-    let traits = UITraitCollection(preferredContentSizeCategory: UIContentSizeCategory(dynamicTypeSize))
-    return .system(size: UIFontMetrics(forTextStyle: .body).scaledValue(for: size, compatibleWith: traits), weight: weight)
+    .system(size: UIFontMetrics(forTextStyle: .body).scaledValue(for: size, compatibleWith: textTraits), weight: weight)
   }
 
   /// The plan the card showed changed underneath it: close it and ask again.
@@ -460,8 +506,8 @@ struct WorkApplePlanCard: View {
   }
 
   private var content: some View {
-    VStack(alignment: .leading, spacing: 16) {
-      head
+    VStack(alignment: .leading, spacing: 14) {
+      if hasNotes { notes }
       if !card.checklist.isEmpty { checklist }
       VStack(alignment: .leading, spacing: 8) {
         if let team { teamLine(team) }
@@ -470,6 +516,29 @@ struct WorkApplePlanCard: View {
         if let simLine {
           simulatorLine(simLine)
             .padding(.leading, 4)
+        }
+        if let info = card.asksWhere, info.kind != .mac,
+           let selected, selected.canAlwaysAllowChecks, !setupOnly {
+          Button {
+            ADEHaptics.light()
+            alwaysAllowMachine.toggle()
+          } label: {
+            HStack(spacing: 8) {
+              Image(systemName: alwaysAllowMachine ? "checkmark.square.fill" : "square")
+                .font(font(18))
+                .foregroundStyle(alwaysAllowMachine ? WorkApplePlanInk.accent : WorkApplePlanInk.ink3)
+              Text("Always allow checks on \(WorkApplePlanWords.cleanTitle(selected.label)) when it has room")
+                .font(font(13.5))
+                .foregroundStyle(WorkApplePlanInk.ink2)
+                .multilineTextAlignment(.leading)
+            }
+            .frame(minHeight: 32, alignment: .leading)
+            .contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+          .disabled(locked)
+          .accessibilityAddTraits(alwaysAllowMachine ? .isSelected : [])
+          .padding(.leading, 4)
         }
         // A card whose rows are all ready still offers the rescan it was sent with.
         if checkAgain != nil, !rows.contains(where: { $0.unavailable != nil }) {
@@ -483,22 +552,30 @@ struct WorkApplePlanCard: View {
 
   // MARK: Head
 
-  private var head: some View {
+  /// One line at the heading's size where it fits; a long question has shorter
+  /// words for a narrow phone, then takes a second line.
+  private var questionLine: some View {
+    ViewThatFits(in: .horizontal) {
+      heading(question).fixedSize()
+      if let short = narrowQuestion { heading(short).fixedSize() }
+      heading(narrowQuestion ?? question).fixedSize(horizontal: false, vertical: true)
+    }
+    .accessibilityElement(children: .ignore)
+    .accessibilityLabel(question)
+    .accessibilityAddTraits(.isHeader)
+  }
+
+  /// The ship card keeps one line on what TestFlight is; the others are just the question.
+  private var shipExplainer: String? { card.intent == "ship" ? card.explainer : nil }
+  private var hasNotes: Bool {
+    shipExplainer != nil || card.asksWhere?.reason != nil || card.asksWhere?.notice != nil
+  }
+
+  private var notes: some View {
     VStack(alignment: .leading, spacing: 6) {
-      // One line at the heading's size; a long question has shorter words for a
-      // narrow phone. Only a long app name takes a second line.
-      ViewThatFits(in: .horizontal) {
-        heading(question).fixedSize()
-        if let short = narrowQuestion { heading(short).fixedSize() }
-        heading(narrowQuestion ?? question).lineLimit(card.appName == nil ? 1 : 2).minimumScaleFactor(0.8)
-      }
-      .accessibilityElement(children: .ignore)
-      .accessibilityLabel(question)
-      .accessibilityAddTraits(.isHeader)
-      // The ship card keeps one line on what TestFlight is; the others are just the question.
       if let info = card.asksWhere { whereLines(info) }
-      if card.intent == "ship", let explainer = card.explainer {
-        Text(explainer)
+      if let shipExplainer {
+        Text(shipExplainer)
           .font(font(13.5))
           .foregroundStyle(WorkApplePlanInk.ink2)
           .oneLine()
@@ -667,10 +744,16 @@ struct WorkApplePlanCard: View {
     let title = WorkApplePlanWords.cleanTitle(option.label)
     let line = WorkApplePlanWords.subtitle(option)
     let showingSetup = off && setupOpen == option.id
+    // On a phone, a card that asks where work runs keeps each place to its name
+    // and its status; the picked one also says what it is.
+    let shownLine = !regular && card.asksWhere != nil && !active ? "" : line
     return VStack(alignment: .leading, spacing: 0) {
       HStack(alignment: .center, spacing: 12) {
-        WorkApplePlanTile(option: option)
-          .opacity(off ? 0.6 : 1)
+        // Large text needs the width more than the picture does.
+        if !dynamicTypeSize.isAccessibilitySize {
+          WorkApplePlanTile(option: option, size: regular ? 38 : 34)
+            .opacity(off ? 0.6 : 1)
+        }
         VStack(alignment: .leading, spacing: 4) {
           VStack(alignment: .leading, spacing: 3) {
             titleLine(title, recommended: option.recommended && !off)
@@ -681,8 +764,8 @@ struct WorkApplePlanCard: View {
                 .compactMap { $0 }.joined(separator: ". "))
               .accessibilityAddTraits(off ? [] : (active ? [.isButton, .isSelected] : .isButton))
               .accessibilityAction { select(option) }
-            if !line.isEmpty {
-              subtitleLine(line, option: option, title: title)
+            if !shownLine.isEmpty {
+              subtitleLine(shownLine, option: option, title: title)
             }
           }
           .opacity(off ? 0.6 : 1)
@@ -692,12 +775,15 @@ struct WorkApplePlanCard: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         if regular {
           costColumn(option)
-          radio(active: active)
+          WorkApplePlanRadio(active: active)
             .opacity(off ? 0 : 1)
+        } else {
+          if !option.needs.isEmpty { infoTip(option, title: title) }
+          if !off { WorkApplePlanRadio(active: active) }
         }
       }
       .padding(.horizontal, 14)
-      .padding(.vertical, 12)
+      .padding(.vertical, regular ? 12 : 10)
       .contentShape(Rectangle())
       .onTapGesture { select(option) }
       .accessibilityElement(children: .contain)
@@ -715,6 +801,7 @@ struct WorkApplePlanCard: View {
   @ViewBuilder
   private func titleLine(_ title: String, recommended: Bool) -> some View {
     let titleText = Text(title).font(font(14.5, .semibold)).foregroundStyle(WorkApplePlanInk.ink)
+    let wrapped = titleText.fixedSize(horizontal: false, vertical: true)
     if recommended {
       let pill = Text("Recommended")
         .font(font(11.5, .semibold))
@@ -723,29 +810,34 @@ struct WorkApplePlanCard: View {
         .padding(.vertical, 1.5)
         .background(WorkApplePlanInk.accentWash, in: Capsule())
         .fixedSize()
-      // No text wraps: a title too long for the pill beside it puts the pill under it.
+      // A title too long for the pill beside it puts the pill under it.
       ViewThatFits(in: .horizontal) {
         HStack(spacing: 6) { titleText.fixedSize(); pill }
-        VStack(alignment: .leading, spacing: 3) { titleText.oneLine(); pill }
+        VStack(alignment: .leading, spacing: 3) { wrapped; pill }
       }
     } else {
-      titleText.oneLine()
+      wrapped
     }
   }
 
   @ViewBuilder
   private func subtitleLine(_ line: String, option: WorkApplePlanOption, title: String) -> some View {
     let text = Text(line).font(font(13)).foregroundStyle(WorkApplePlanInk.ink2)
-    // Full size whenever it fits; shrinking is only the safety net.
-    ViewThatFits(in: .horizontal) {
-      HStack(spacing: 6) {
-        text.fixedSize().accessibilityHidden(true)
-        if !option.needs.isEmpty { infoTip(option, title: title) }
+    if regular {
+      // Full size whenever it fits; shrinking is only the safety net.
+      ViewThatFits(in: .horizontal) {
+        HStack(spacing: 6) {
+          text.fixedSize().accessibilityHidden(true)
+          if !option.needs.isEmpty { infoTip(option, title: title) }
+        }
+        HStack(spacing: 6) {
+          text.oneLine().accessibilityHidden(true)
+          if !option.needs.isEmpty { infoTip(option, title: title) }
+        }
       }
-      HStack(spacing: 6) {
-        text.oneLine().accessibilityHidden(true)
-        if !option.needs.isEmpty { infoTip(option, title: title) }
-      }
+    } else {
+      // A phone keeps the "?" at the row's end, clear of the words.
+      text.fixedSize(horizontal: false, vertical: true).accessibilityHidden(true)
     }
   }
 
@@ -760,9 +852,9 @@ struct WorkApplePlanCard: View {
         .foregroundStyle(open ? mainInk.label : WorkApplePlanInk.ink2)
         .frame(width: 18, height: 18)
         .background(open ? mainInk.fill : WorkApplePlanInk.hair2, in: Circle())
-        .padding(4)
+        .padding(8)
         .contentShape(Rectangle())
-        .padding(-4)
+        .padding(-8)
     }
     .buttonStyle(.plain)
     .accessibilityLabel("What \(title) involves")
@@ -815,7 +907,7 @@ struct WorkApplePlanCard: View {
             .fixedSize()
         }
       } else {
-        Text(WorkApplePlanWords.costText(option))
+        Text(WorkApplePlanWords.rowCost(option))
           .font(font(13.5, .semibold))
           .foregroundStyle(WorkApplePlanWords.isPaid(option) ? WorkApplePlanInk.accentInk : WorkApplePlanInk.live)
           .lineLimit(1)
@@ -855,7 +947,7 @@ struct WorkApplePlanCard: View {
         if option.costOutside {
           return Text(WorkApplePlanWords.costText(option)).font(font(13)).foregroundStyle(WorkApplePlanInk.ink2)
         }
-        return Text(WorkApplePlanWords.costText(option))
+        return Text(WorkApplePlanWords.rowCost(option))
           .font(font(13, .semibold))
           .foregroundStyle(WorkApplePlanWords.isPaid(option) ? WorkApplePlanInk.accentInk : WorkApplePlanInk.live)
       }()
@@ -943,15 +1035,6 @@ struct WorkApplePlanCard: View {
     .transition(.opacity)
   }
 
-  private func radio(active: Bool) -> some View {
-    ZStack {
-      Circle().strokeBorder(active ? WorkApplePlanInk.accent : WorkApplePlanInk.hair2, lineWidth: 1.5)
-      if active { Circle().fill(WorkApplePlanInk.accent).padding(5) }
-    }
-    .frame(width: 20, height: 20)
-    .accessibilityHidden(true)
-  }
-
   private func pillButton(_ title: String, symbol: String? = nil, spinning: Bool = false, action: @escaping () -> Void) -> some View {
     Button(action: action) {
       HStack(spacing: 5) {
@@ -976,23 +1059,51 @@ struct WorkApplePlanCard: View {
   // MARK: Footer
 
   private var footer: some View {
-    ViewThatFits(in: .horizontal) {
-      HStack(spacing: 12) {
-        rememberBox
-        Spacer(minLength: 8)
-        actions(fill: false)
+    Group {
+      if regular {
+        ViewThatFits(in: .horizontal) {
+          HStack(spacing: 12) {
+            rememberBox
+            Spacer(minLength: 8)
+            costLine
+            actions(fill: false)
+          }
+          stackedFooter
+        }
+      } else {
+        stackedFooter
       }
-      VStack(alignment: .leading, spacing: 10) {
-        rememberBox
-        actions(fill: true)
-      }
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { if $0 > 0 { footerHeight = $0 } }
+  }
+
+  /// The price last, so it is what the person reads before the button.
+  private var stackedFooter: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      rememberBox
+      costLine
+      actions(fill: true)
+    }
+  }
+
+  /// What the main button spends. Nil when it spends nothing.
+  private var spendWords: String? {
+    guard !setupOnly, let selected, WorkApplePlanWords.isPaid(selected) else { return nil }
+    return WorkApplePlanWords.costText(selected)
+  }
+
+  @ViewBuilder
+  private var costLine: some View {
+    if let spendWords {
+      WorkApplePlanCostLine(words: spendWords, font: font(13), wordsFont: font(13, .semibold))
     }
   }
 
   @ViewBuilder
   private var rememberBox: some View {
     if let info = card.asksWhere {
-      if !setupOnly {
+      if !setupOnly, WorkDevicePickScopeMenu.says(info.scopes) {
         WorkDevicePickScopeMenu(scopes: info.scopes, value: scopeChoice ?? info.defaultScope, font: font(13.5), linkFont: font(13.5, .semibold)) {
           scopeChoice = $0
           keep()
@@ -1023,57 +1134,85 @@ struct WorkApplePlanCard: View {
     }
   }
 
+  @ViewBuilder
   private func actions(fill: Bool) -> some View {
-    HStack(spacing: 8) {
-      Button {
-        ADEHaptics.light()
-        guard !locked else { return }
-        sending = "decline"
-        Task {
-          if !(await onDecline()) { sending = nil }
-        }
-      } label: {
-        Text(card.asksWhere == nil ? "Not now" : "No")
-          .font(font(15, .semibold))
-          .foregroundStyle(WorkApplePlanInk.ink)
-          .padding(.horizontal, 16)
-          .frame(minHeight: 44)
-          .overlay(Capsule().strokeBorder(WorkApplePlanInk.hair2, lineWidth: 1))
-          .contentShape(Capsule())
-          .fixedSize()
+    if fill, dynamicTypeSize.isAccessibilitySize {
+      VStack(spacing: 8) {
+        mainButton(fill: true)
+        declineButton(fill: true)
       }
-      .buttonStyle(.plain)
-      .disabled(locked)
-
-      let enabled = !locked && (setupOnly || (selected != nil && !blocked && !needsSimModel))
-      Button {
-        guard enabled else { return }
-        ADEHaptics.light()
-        if setupOnly, let checkAgain {
-          answer(checkAgain.id, remember: false, spend: false)
-        } else if let selected {
-          answer(selected.id, remember: card.canRemember && remember, spend: WorkApplePlanWords.isPaid(selected))
-        }
-      } label: {
-        HStack(spacing: 6) {
-          if let id = setupOnly ? checkAgain?.id : selected?.id, sending == id {
-            ProgressView().controlSize(.small).tint(mainInk.label)
-          } else if setupOnly {
-            Image(systemName: "arrow.clockwise").font(font(13, .bold))
-          }
-          if setupOnly { Text("Check again").lineLimit(1) } else { primaryLabel }
-        }
-        .font(font(15, .semibold))
-        .foregroundStyle(enabled ? mainInk.label : WorkApplePlanInk.offInk)
-        .padding(.horizontal, 18)
-        .frame(maxWidth: fill ? .infinity : nil, minHeight: 44)
-        .background(enabled ? mainInk.fill : WorkApplePlanInk.offFill, in: Capsule())
-        .contentShape(Capsule())
+    } else {
+      HStack(spacing: 8) {
+        declineButton(fill: false)
+        mainButton(fill: fill)
       }
-      .buttonStyle(.plain)
-      .disabled(!enabled)
-      .accessibilityHint(setupOnly ? "" : blocked ? "Finish the steps above first" : needsSimModel ? "Choose a simulator model first" : "")
     }
+  }
+
+  private func declineButton(fill: Bool) -> some View {
+    Button {
+      ADEHaptics.light()
+      guard !locked else { return }
+      sending = "decline"
+      Task {
+        if !(await onDecline()) { sending = nil }
+      }
+    } label: {
+      Text(card.asksWhere == nil ? "Not now" : "No")
+        .font(font(15, .semibold))
+        .foregroundStyle(WorkApplePlanInk.ink)
+        .fixedSize()
+        .padding(.horizontal, 16)
+        .frame(maxWidth: fill ? .infinity : nil, minHeight: 44)
+        .overlay(Capsule().strokeBorder(WorkApplePlanInk.hair2, lineWidth: 1))
+        .contentShape(Capsule())
+    }
+    .buttonStyle(.plain)
+    .disabled(locked)
+  }
+
+  private func mainButton(fill: Bool) -> some View {
+    let enabled = !locked && (setupOnly || (selected != nil && !blocked && !needsSimModel))
+    return Button {
+      guard enabled else { return }
+      ADEHaptics.light()
+      if setupOnly, let checkAgain {
+        answer(checkAgain.id, remember: false, spend: false)
+      } else if let selected {
+        answer(selected.id, remember: card.canRemember && remember, spend: WorkApplePlanWords.isPaid(selected))
+      }
+    } label: {
+      HStack(spacing: 6) {
+        if let id = setupOnly ? checkAgain?.id : selected?.id, sending == id {
+          ProgressView().controlSize(.small).tint(mainInk.label)
+        } else if setupOnly {
+          Image(systemName: "arrow.clockwise").font(font(13, .bold))
+        }
+        Text(mainWords)
+          .lineLimit(2)
+          .minimumScaleFactor(0.8)
+          .multilineTextAlignment(.center)
+      }
+      .font(font(15, .semibold))
+      .foregroundStyle(enabled ? mainInk.label : WorkApplePlanInk.offInk)
+      .padding(.horizontal, 18)
+      .padding(.vertical, 6)
+      .frame(maxWidth: fill ? .infinity : nil, minHeight: 44)
+      .background(enabled ? mainInk.fill : WorkApplePlanInk.offFill, in: Capsule())
+      .contentShape(Capsule())
+    }
+    .buttonStyle(.plain)
+    .disabled(!enabled)
+    // The price is above the button; VoiceOver hears it on the button too.
+    .accessibilityValue(spendWords ?? "")
+    .accessibilityHint(setupOnly ? "" : blocked ? "Finish the steps above first" : needsSimModel ? "Choose a simulator model first" : "")
+  }
+
+  /// What the main button does. Its price is the line above it.
+  private var mainWords: String {
+    if setupOnly { return "Check again" }
+    guard let selected else { return "Continue" }
+    return card.asksWhere == nil ? WorkApplePlanWords.actionVerb(selected, intent: card.intent) : WorkApplePlanWords.pickVerb(selected)
   }
 
   private func select(_ option: WorkApplePlanOption) {
@@ -1081,36 +1220,12 @@ struct WorkApplePlanCard: View {
     ADEHaptics.light()
     selectedId = option.id
     rememberChoice = nil
+    alwaysAllowMachine = false
     keep()
   }
 
   private func keep() {
     WorkApplePlanPicks.kept[pickKey] = .init(optionId: selectedId, remember: rememberChoice, teamId: teamId, simModelId: simModelId, scope: scopeChoice)
-  }
-
-  /// The button's words on one line; on a narrow phone a price that does not
-  /// fit moves under the action, still inside the button.
-  @ViewBuilder
-  private var primaryLabel: some View {
-    if let selected {
-      let verb = card.asksWhere == nil ? WorkApplePlanWords.actionVerb(selected, intent: card.intent) : WorkApplePlanWords.pickVerb(selected)
-      if WorkApplePlanWords.isPaid(selected) {
-        ViewThatFits(in: .horizontal) {
-          Text("\(verb) · \(WorkApplePlanWords.costText(selected))").lineLimit(1)
-          VStack(spacing: 0) {
-            Text(verb).lineLimit(1).minimumScaleFactor(0.8)
-            Text(WorkApplePlanWords.costText(selected))
-              .font(font(12, .semibold))
-              .opacity(0.85)
-          }
-          .accessibilityElement(children: .combine)
-        }
-      } else {
-        Text(verb).lineLimit(1).minimumScaleFactor(0.8)
-      }
-    } else {
-      Text("Continue").lineLimit(1)
-    }
   }
 
   // MARK: Answer
@@ -1121,11 +1236,16 @@ struct WorkApplePlanCard: View {
     var answers: [String: AgentChatInputAnswerValue] = [WorkApplePlanAnswerKey.option: .string(optionId)]
     if let info = card.asksWhere {
       answers[WorkApplePlanAnswerKey.remember] = .string((scopeChoice ?? info.defaultScope).rawValue)
+      if info.kind != .mac, let chosen = card.options.first(where: { $0.id == optionId }), chosen.canAlwaysAllowChecks {
+        answers[WorkApplePlanAnswerKey.alwaysAllowMachine] = .string(
+          alwaysAllowMachine ? WorkApplePlanAnswerKey.alwaysAllowValue : WorkApplePlanAnswerKey.alwaysAllowDeclineValue
+        )
+      }
     } else if card.canRemember {
       let scope = card.rememberScopeLabel.range(of: "project", options: .caseInsensitive) != nil ? "project" : "lane"
       answers[WorkApplePlanAnswerKey.remember] = .string(remember ? scope : "once")
     }
-    // The button names the price, so pressing it is the spend consent.
+    // The price sits right above the button, so pressing it is the spend consent.
     if spend { answers[WorkApplePlanAnswerKey.spendConfirm] = .string(WorkApplePlanAnswerKey.spendConfirmValue) }
     // Only send the simulator model when the person picked or changed it on this card,
     // so confirming an untouched card never overwrites a newer Settings choice.
@@ -1144,19 +1264,66 @@ struct WorkApplePlanCard: View {
   }
 }
 
-private struct WorkApplePlanBodyHeightKey: PreferenceKey {
-  static let defaultValue: CGFloat = 0
-  static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+/// The dot at the end of a row that can be picked.
+struct WorkApplePlanRadio: View {
+  let active: Bool
+
+  var body: some View {
+    ZStack {
+      Circle().strokeBorder(active ? WorkApplePlanInk.accent : WorkApplePlanInk.hair2, lineWidth: 1.5)
+      if active { Circle().fill(WorkApplePlanInk.accent).padding(5) }
+    }
+    .frame(width: 20, height: 20)
+    .accessibilityHidden(true)
+  }
 }
 
-private struct WorkApplePlanFooterHeightKey: PreferenceKey {
-  static let defaultValue: CGFloat = 0
-  static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+/// "Cost  4 credits a minute with ads · 5 with no ads", right above the button
+/// that spends it. Too long for one line, each price takes its own.
+struct WorkApplePlanCostLine: View {
+  let words: String
+  let font: Font
+  let wordsFont: Font
+
+  var body: some View {
+    ViewThatFits(in: .horizontal) {
+      line { Text(words).fixedSize() }
+      line {
+        VStack(alignment: .leading, spacing: 1) {
+          ForEach(Array(WorkCloudSpecsLine.parts(words).enumerated()), id: \.offset) { _, part in
+            Text(part).fixedSize(horizontal: false, vertical: true)
+          }
+        }
+      }
+    }
+    .accessibilityElement(children: .ignore)
+    .accessibilityLabel("Cost: \(words)")
+  }
+
+  private func line(@ViewBuilder _ price: () -> some View) -> some View {
+    HStack(alignment: .firstTextBaseline, spacing: 6) {
+      Text("Cost").font(font).foregroundStyle(WorkApplePlanInk.ink2).fixedSize()
+      price().font(wordsFont).foregroundStyle(WorkApplePlanInk.ink)
+    }
+  }
+}
+
+/// One line at the usual text sizes. Larger text wraps: it is never cut off.
+private struct WorkApplePlanOneLine: ViewModifier {
+  @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+  func body(content: Content) -> some View {
+    let wraps = dynamicTypeSize > .xLarge
+    content
+      .lineLimit(wraps ? nil : 1)
+      .minimumScaleFactor(wraps ? 1 : 0.8)
+      .truncationMode(.tail)
+      .fixedSize(horizontal: false, vertical: wraps)
+  }
 }
 
 extension View {
-  /// The plan cards never wrap a line: text shrinks a little, then ends in "…".
-  func oneLine() -> some View {
-    lineLimit(1).minimumScaleFactor(0.8).truncationMode(.tail)
-  }
+  /// The plan cards keep a line to itself: it shrinks a little, then ends in
+  /// "…". For someone who reads large text it wraps instead.
+  func oneLine() -> some View { modifier(WorkApplePlanOneLine()) }
 }

@@ -454,6 +454,7 @@ export function logGithubApp(args: {
     | "github_app.disconnected"
     | "github_app.keepalive"
     | "github_app.abandoned_confirms_dropped"
+    | "github_app.account_lookup_failed"
     | "github_app.account_age_save_failed"
     | "github_app.install_requested"
     | "github_app.installed_elsewhere"
@@ -475,6 +476,7 @@ export function logGithubApp(args: {
   const failed = event === "github_app.refresh_failed"
     || event === "github_app.refresh_unpersisted"
     || event === "github_app.refresh_unpersisted_dropped"
+    || event === "github_app.account_lookup_failed"
     || event === "github_app.account_age_save_failed"
     || event === "github_app.account_auth_failed";
   (failed ? console.error : console.log)(JSON.stringify(line));
@@ -491,6 +493,9 @@ export function logGithubApp(args: {
         area: "github_app",
         "github_app.app": fields.app === "upstream" ? "upstream" : "app",
         "github_app.kind": kind,
+        ...(typeof fields.clerkCreateStatus === "number" && Number.isInteger(fields.clerkCreateStatus)
+          && fields.clerkCreateStatus >= 400 && fields.clerkCreateStatus <= 599
+          ? { "github_app.clerk_create_status": String(fields.clerkCreateStatus) } : {}),
         ...(oauthError ? { "github_app.oauth_error": oauthError } : {}),
         ...(typeof fields.client === "string" ? { "github_app.client": fields.client.slice(0, 16) } : {}),
         ...(typeof fields.connectMode === "string" ? { "github_app.connect_mode": fields.connectMode.slice(0, 24) } : {}),

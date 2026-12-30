@@ -35,6 +35,7 @@ import {
 } from "../../../account-directory/src/cloud/contract";
 import { basenameCrossPlatform } from "./pathDisplay";
 import { allocateLaneColor } from "./laneColorPalette";
+import { ADE_FREE_MODELS_CHAT_ONLY_MESSAGE, isAdeFreeModelId } from "./adeFreeModels";
 import { BRAND } from "./brand";
 
 export type { CloudLaneWithoutComputer } from "../../../account-directory/src/cloud/contract";
@@ -352,10 +353,10 @@ export function cloudLaneStartBlock(
     /** The size it starts at: a tier or a size's own id. */
     sizeId?: string | null;
     /**
-     * Pricing v3: the start carries a person's first chat message, which the
+     * Pricing v3: the start carries a person's first chat or CLI message, which the
      * server counts as the new computer's ad proof. A size free with ads (ads
      * on here, its ad price 0: Free's Small) then uses no credits, so it is
-     * not refused here. Never for a CLI, an agent or an automation.
+     * not refused here. Never for an agent or an automation.
      */
     personMessage?: boolean;
     /** A DAEX Cloud Mac start (`mac`): it always uses credits. */
@@ -481,6 +482,9 @@ export type CloudLaneLaunchRefusal = { message: string; short: string; /** `no_g
  */
 export function cloudLaneLaunchStartRefusal(input: { args: ChatLaunchArgs; originUrl: string | null }): CloudLaneLaunchRefusal | null {
   const args = input.args;
+  if (args?.kind === "cli" && (isAdeFreeModelId(args.modelId) || isAdeFreeModelId(args.cli?.model))) {
+    return { message: ADE_FREE_MODELS_CHAT_ONLY_MESSAGE, short: ADE_FREE_MODELS_CHAT_ONLY_MESSAGE };
+  }
   // A chat, a tracked CLI session, or the lane alone can start a new ADE Cloud lane.
   if (args?.kind !== "cli" && args?.kind !== "lane" && !args?.chat) {
     return { message: "A chat launch needs its first message.", short: "Add a message first." };
@@ -507,6 +511,7 @@ export type CloudLaneLaunchMethod =
   | "get"
   | "list"
   | "cancel"
+  | "resumeCloudCliSignIn"
   | "retry"
   | "startNow"
   | "queueMessage"
@@ -594,6 +599,7 @@ export function parseCloudLaneLaunchAttachmentSources(
 
 export type CloudLaneLaunchCallRequest = {
   method: CloudLaneLaunchMethod;
+  resumePin?: import("./types/core").OpenProjectBinding;
   args?: unknown;
   /**
    * The project the call comes from: `start` clones its origin on the new
@@ -658,7 +664,7 @@ export function parseCloudLaneLaunchStatus(value: unknown): CloudLaneLaunchStatu
     machine: { name: text(machine.name) ?? "", instanceId: text(machine.instanceId), machineKey: text(machine.machineKey) },
     approvalUrl: text(value.approvalUrl),
     madeByChat: text(value.madeByChat),
-    madeByAgent: value.madeByAgent === "chat" || value.madeByAgent === "automation" || value.madeByAgent === "mcp" ? value.madeByAgent : null,
+    madeByAgent: value.madeByAgent === "chat" || value.madeByAgent === "cli" || value.madeByAgent === "automation" || value.madeByAgent === "mcp" ? value.madeByAgent : null,
   };
 }
 

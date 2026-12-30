@@ -55,6 +55,8 @@ struct LaneShareGuestComposer: View {
     VStack(spacing: 8) {
       if let sessionId {
         LaneShareGuestPendingInputs(sessionId: sessionId, toast: $toast)
+          .id(sessionId)
+          .id(store.activeGrantId)
       }
       if viewOnly {
         viewOnlyFooter
@@ -435,17 +437,34 @@ private struct LaneShareGuestPendingInputs: View {
           card(input)
         }
       }
+      .onChange(of: inputs) { _, updated in
+        for input in updated where input.isQuestion {
+          var picks: [String: [String]] = [:]
+          var notes: [String: String] = [:]
+          for question in input.questions {
+            picks[question.id] = validPicks(inputId: input.id, question: question)
+            if input.acceptsText(for: question) {
+              notes[question.id] = customAnswers[input.id]?[question.id]
+            }
+          }
+          selectedOptions[input.id] = picks
+          customAnswers[input.id] = notes
+          if !input.questions.isEmpty || !input.allowsFreeform { answers[input.id] = nil }
+        }
+      }
     }
   }
 
   private func mayAnswer(_ input: LaneShareGuestPendingInput) -> Bool {
     guard !input.ownerOnly, let rights = store.rights else { return false }
-    return input.kind == "approval" ? rights.decide.approvals : rights.decide.questions
+    if input.isApproval { return rights.decide.approvals }
+    guard input.isQuestion, input.allowsFreeform || !input.questions.isEmpty else { return false }
+    return rights.decide.questions
   }
 
   private func card(_ input: LaneShareGuestPendingInput) -> some View {
     let allowed = mayAnswer(input)
-    let isApproval = input.kind == "approval"
+    let isApproval = input.isApproval
     return VStack(alignment: .leading, spacing: 8) {
       HStack(spacing: 8) {
         Image(systemName: isApproval ? "checkmark.shield" : "questionmark.bubble")
@@ -473,18 +492,36 @@ private struct LaneShareGuestPendingInputs: View {
           .font(.system(size: 12))
           .foregroundStyle(ADEColor.textMuted)
       } else if isApproval {
+        ForEach(input.oneTimeChoices, id: \.value) { choice in
+          Button(choice.label) {
+            run(input) {
+              try await store.respondToPendingInput(
+                sessionId: sessionId, itemId: input.id, decision: "accept",
+                answers: [input.choiceQuestionId: [choice.value]]
+              )
+            }
+          }
+          .buttonStyle(ADEKitButtonStyle(wide: true, adaptive: true))
+        }
+        if input.needsOwnerToApprove {
+          Text("Only the owner can approve this request.")
+            .font(.system(size: 12))
+            .foregroundStyle(ADEColor.textMuted)
+        }
         // No Dismiss here: the host lets a guest dismiss only with the
         // questions right, and an approval asks for approvals alone.
         HStack(spacing: 8) {
           Spacer(minLength: 0)
           Button("Deny") { run(input) { try await store.approvePendingInput(sessionId: sessionId, itemId: input.id, decision: "decline") } }
             .buttonStyle(ADEKitButtonStyle())
-          Button("Approve") { run(input) { try await store.approvePendingInput(sessionId: sessionId, itemId: input.id, decision: "accept") } }
-            .buttonStyle(ADEKitButtonStyle(prominent: true))
+          if input.allowsGenericApprove {
+            Button("Approve") { run(input) { try await store.approvePendingInput(sessionId: sessionId, itemId: input.id, decision: "accept") } }
+              .buttonStyle(ADEKitButtonStyle(prominent: true))
+          }
         }
-      } else if !input.questions.isEmpty {
+      } else if input.isQuestion, !input.questions.isEmpty {
         structuredQuestionsBody(input)
-      } else {
+      } else if input.isQuestion, input.allowsFreeform {
         HStack(spacing: 8) {
           TextField("Your answer", text: Binding(
             get: { answers[input.id] ?? "" },
@@ -496,7 +533,10 @@ private struct LaneShareGuestPendingInputs: View {
           .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(ADEColor.textPrimary.opacity(0.05)))
           Button("Respond") {
             let answer = (answers[input.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            run(input) { try await store.respondToPendingInput(sessionId: sessionId, itemId: input.id, responseText: answer) }
+            guard input.isQuestion, !answer.isEmpty else { return }
+            run(input) {
+              try await store.respondToPendingInput(sessionId: sessionId, itemId: input.id, decision: "accept", responseText: answer)
+            }
           }
           .buttonStyle(ADEKitButtonStyle(prominent: true))
           .disabled((answers[input.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -528,8 +568,9 @@ private struct LaneShareGuestPendingInputs: View {
           }
           if !question.options.isEmpty {
             VStack(alignment: .leading, spacing: 6) {
+              let picks = Set(validPicks(inputId: input.id, question: question))
               ForEach(question.options) { option in
-                let isSelected = (selectedOptions[input.id]?[question.id] ?? []).contains(option.value)
+                let isSelected = picks.contains(option.value)
                 Button {
                   LaneShareMotion.selectionHaptic()
                   toggleOption(option.value, inputId: input.id, question: question)
@@ -569,7 +610,7 @@ private struct LaneShareGuestPendingInputs: View {
               }
             }
           }
-          if question.allowsFreeform || question.options.isEmpty {
+          if input.acceptsText(for: question) {
             TextField(
               question.options.isEmpty ? "Your answer" : "Other / add a note (optional)",
               text: Binding(
@@ -591,13 +632,13 @@ private struct LaneShareGuestPendingInputs: View {
       HStack(spacing: 8) {
         Spacer(minLength: 0)
         Button("Respond") {
-          let payload = structuredAnswersPayload(for: input)
+          guard let payload = structuredAnswersPayload(for: input) else { return }
           run(input) {
-            try await store.respondToPendingInput(sessionId: sessionId, itemId: input.id, answers: payload)
+            try await store.respondToPendingInput(sessionId: sessionId, itemId: input.id, decision: "accept", answers: payload)
           }
         }
         .buttonStyle(ADEKitButtonStyle(prominent: true))
-        .disabled(!canSubmitStructured(input))
+        .disabled(structuredAnswersPayload(for: input) == nil)
         dismissButton(input)
       }
     }
@@ -625,7 +666,7 @@ private struct LaneShareGuestPendingInputs: View {
 
   private func toggleOption(_ value: String, inputId: String, question: LaneShareGuestPendingInput.Question) {
     var byQuestion = selectedOptions[inputId] ?? [:]
-    var current = byQuestion[question.id] ?? []
+    var current = validPicks(inputId: inputId, question: question)
     if question.multiSelect {
       if let idx = current.firstIndex(of: value) {
         current.remove(at: idx)
@@ -639,26 +680,28 @@ private struct LaneShareGuestPendingInputs: View {
     selectedOptions[inputId] = byQuestion
   }
 
-  private func structuredAnswerParts(inputId: String, question: LaneShareGuestPendingInput.Question) -> [String] {
-    var parts = (selectedOptions[inputId]?[question.id] ?? []).filter { !$0.isEmpty }
-    let custom = (customAnswers[inputId]?[question.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-    if !custom.isEmpty {
-      parts.append(custom)
+  private func validPicks(inputId: String, question: LaneShareGuestPendingInput.Question) -> [String] {
+    let selected = selectedOptions[inputId]?[question.id] ?? []
+    let valid = selected.filter { value in
+      !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && question.options.contains { $0.value == value }
     }
-    return parts
+    return question.multiSelect || valid.count <= 1 ? valid : []
   }
 
-  private func canSubmitStructured(_ input: LaneShareGuestPendingInput) -> Bool {
-    !input.questions.isEmpty && input.questions.allSatisfy { !structuredAnswerParts(inputId: input.id, question: $0).isEmpty }
-  }
-
-  private func structuredAnswersPayload(for input: LaneShareGuestPendingInput) -> [String: Any] {
+  private func structuredAnswersPayload(for input: LaneShareGuestPendingInput) -> [String: Any]? {
+    guard input.isQuestion, !input.questions.isEmpty else { return nil }
     var out: [String: Any] = [:]
     for question in input.questions {
-      let parts = structuredAnswerParts(inputId: input.id, question: question)
-      if parts.count == 1, let only = parts.first {
-        out[question.id] = only
-      } else if parts.count > 1 {
+      guard !question.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, out[question.id] == nil else { return nil }
+      var parts = validPicks(inputId: input.id, question: question)
+      if input.acceptsText(for: question) {
+        let text = (customAnswers[input.id]?[question.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !text.isEmpty { parts.append(text) }
+      }
+      guard let first = parts.first else { return nil }
+      if parts.count == 1 {
+        out[question.id] = first
+      } else {
         out[question.id] = parts
       }
     }
@@ -668,8 +711,14 @@ private struct LaneShareGuestPendingInputs: View {
   private func run(_ input: LaneShareGuestPendingInput, _ work: @escaping () async throws -> Void) {
     guard !busyIds.contains(input.id) else { return }
     busyIds.insert(input.id)
-    Task {
+    let grant = store.activeGrantId
+    let epoch = store.accountEpoch
+    Task { @MainActor in
       defer { busyIds.remove(input.id) }
+      // A refresh or rights change can land between the tap and this task.
+      guard store.activeGrantId == grant, store.accountEpoch == epoch,
+            store.activeChatSessionId == sessionId, mayAnswer(input),
+            store.pendingInputsBySession[sessionId]?.first(where: { $0.id == input.id }) == input else { return }
       do {
         try await work()
         answers[input.id] = nil

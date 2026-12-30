@@ -1,3 +1,4 @@
+import type { CliHumanOrigin } from "../../../shared/sessionInputOrigin";
 import { randomUUID } from "node:crypto";
 import {
   chatWaitsOnUser,
@@ -8,6 +9,7 @@ import {
   type ChatWaitForResult,
 } from "../../../shared/chatWait";
 import type { AgentChatMessageSessionArgs } from "../../../shared/types";
+import { CLI_QUEUE_UNAVAILABLE } from "../../../shared/types/sessions";
 import { isHeldForChatMove, type CrossMachineMoveLock } from "../../../shared/crossMachineMoveLock";
 import type { Logger } from "../logging/logger";
 import type { PassMessageToMovedChatResult } from "./movedChatForwarding";
@@ -72,7 +74,7 @@ export type ChatWaitRegistryDeps = {
    * Deliver a wake or a queued prompt. Throws `ChatWakeDeferredError` when
    * the session cannot take it yet; the waiter then stays armed.
    */
-  messageSession: (args: AgentChatMessageSessionArgs) => Promise<unknown>;
+  messageSession: (args: AgentChatMessageSessionArgs, cliOrigin?: CliHumanOrigin) => Promise<unknown>;
   /**
    * Whether a wake or a queued prompt can ever reach this session: an agent
    * chat, or a tracked agent CLI. A wait that could never be delivered is
@@ -180,6 +182,10 @@ export function createChatWaitRegistry(deps: ChatWaitRegistryDeps) {
       return [];
     }
   })();
+  let nextOrder = 0;
+  /** Local arming order (seeded from persisted FIFO order) so requeues keep exact order within one ms or across clock jumps. */
+  const orderById = new Map<string, number>();
+  for (const waiter of waiters) orderById.set(waiter.id, ++nextOrder);
   let checkTimer: ReturnType<typeof setTimeout> | null = null;
   let checking = false;
   let recheck = false;
@@ -189,11 +195,13 @@ export function createChatWaitRegistry(deps: ChatWaitRegistryDeps) {
   /** Queued CLI texts taken out of the queue to be typed, not yet typed or put back, by CLI. */
   const cliTextsInFlight = new Map<string, number>();
 
-  const persist = (): void => {
+  const persist = (next = waiters): boolean => {
     try {
-      deps.db?.setJson(CHAT_WAITERS_STATE_KEY, waiters);
+      deps.db?.setJson(CHAT_WAITERS_STATE_KEY, next);
+      return true;
     } catch (error) {
       logger.warn("agent_chat.waiters_persist_failed", { error: error instanceof Error ? error.message : String(error) });
+      return false;
     }
   };
 
@@ -213,7 +221,7 @@ export function createChatWaitRegistry(deps: ChatWaitRegistryDeps) {
    * another machine, pass it on to the chat there. `forwardId` names this one
    * message, so a forward tried again lands once.
    */
-  const deliver = async (args: AgentChatMessageSessionArgs, forwardId: string): Promise<void> => {
+  const deliver = async (args: AgentChatMessageSessionArgs, forwardId: string, cliOrigin?: CliHumanOrigin): Promise<void> => {
     const forwarded = deps.passMessageToMovedChat({
       sessionId: args.sessionId,
       forwardId,
@@ -221,7 +229,10 @@ export function createChatWaitRegistry(deps: ChatWaitRegistryDeps) {
       ...(args.metadata ? { metadata: args.metadata } : {}),
     });
     if (forwarded === "unsaved") throw new ForwardNotSavedError(args.sessionId);
-    if (forwarded === "not_moved") await deps.messageSession(args);
+    if (forwarded === "not_moved") {
+      if (cliOrigin) await deps.messageSession(args, cliOrigin);
+      else await deps.messageSession(args);
+    }
   };
 
   const fire = async (waiter: ChatWaiter, outcome: "matched" | "expired"): Promise<void> => {
@@ -235,7 +246,7 @@ export function createChatWaitRegistry(deps: ChatWaitRegistryDeps) {
         kind: "wake",
         text: waiter.action.text,
         ...(waiter.action.metadata ? { metadata: waiter.action.metadata } : {}),
-      }, `${waiter.id}.send`);
+      }, `${waiter.id}.send`, waiter.cliOrigin);
       return;
     }
     if (!waiter.callerSessionId) return;
@@ -389,20 +400,38 @@ export function createChatWaitRegistry(deps: ChatWaitRegistryDeps) {
     return !deps.ownedByAnotherBrain(deliverTo);
   };
 
+  // A normal chat can also wait on itself. Only serialize tracked CLIs:
+  // every caller waiting on a chat needs its own user-input notice.
+  const queuedCliId = (waiter: ChatWaiter): string | null =>
+    isQueuedCliTextWaiter(waiter) && deps.isAgentCliSession?.(waiter.action.sessionId)
+      ? waiter.action.sessionId : null;
+
   const checkOnce = async (): Promise<void> => {
     if (waiters.length === 0) return;
     const nowMs = Date.now();
     const due: Array<{ waiter: ChatWaiter; outcome: "matched" | "expired" }> = [];
     const notices: UserWaitNotice[] = [];
+    /** CLIs whose head queued text is already held or picked in this pass; later texts stay persisted on disk in order. */
+    const blockedCliTexts = new Set<string>();
+    /** CLIs with queued texts left behind a picked or mid-pass-unblocked head that should recheck if the CLI stays free. */
+    const followUpCliTexts = new Set<string>();
     for (const waiter of [...waiters]) {
       if (!firesHere(waiter)) continue;
+      const queuedCliSession = queuedCliId(waiter);
+      // A text queued for a tracked agent CLI is always due (see
+      // `isAgentCliSession`): only `wakeDeferred` below holds it.
+      const cliText = queuedCliSession !== null;
+      if (queuedCliSession && blockedCliTexts.has(queuedCliSession)) {
+        followUpCliTexts.add(queuedCliSession);
+        continue;
+      }
       const deliverTo = deliverToOf(waiter);
       // Its chat is being moved: held, even past its deadline, until the move
       // ends and it can go to the chat wherever it then is.
-      if (deliverTo && deps.moveSending(deliverTo)) continue;
-      // A text queued for a tracked agent CLI is always due (see
-      // `isAgentCliSession`): only `wakeDeferred` below holds it.
-      const cliText = isQueuedCliTextWaiter(waiter) && deps.isAgentCliSession?.(waiter.action.sessionId) === true;
+      if (deliverTo && deps.moveSending(deliverTo)) {
+        if (queuedCliSession) blockedCliTexts.add(queuedCliSession);
+        continue;
+      }
       const results = cliText
         ? []
         : await Promise.all(waiter.targetSessionIds.map((target) => readTarget(target, waiter)));
@@ -418,15 +447,20 @@ export function createChatWaitRegistry(deps: ChatWaitRegistryDeps) {
         // wait's own deadline; after that it can never be delivered.
         if (pastUndeliveredGrace(waiter.expiresAt, nowMs)) {
           waiters = waiters.filter((candidate) => candidate.id !== waiter.id);
+          orderById.delete(waiter.id);
           persist();
           syncBackstop();
           logger.warn("agent_chat.wait_undeliverable_dropped", { waiterId: waiter.id, sessionId: deliverTo });
+        } else if (queuedCliSession) {
+          blockedCliTexts.add(queuedCliSession);
         }
         continue;
       }
-      if (matched) due.push({ waiter, outcome: "matched" });
-      else if (expired) due.push({ waiter, outcome: "expired" });
-      else {
+      if (queuedCliSession) blockedCliTexts.add(queuedCliSession);
+      if (matched || expired) {
+        due.push({ waiter, outcome: matched ? "matched" : "expired" });
+        if (queuedCliSession) followUpCliTexts.add(queuedCliSession);
+      } else {
         const userWaits = waiter.targetSessionIds.flatMap((target, index) => {
           const itemId = results[index]?.userWaitItemId;
           return itemId == null ? [] : [{ target, itemId }];
@@ -443,9 +477,11 @@ export function createChatWaitRegistry(deps: ChatWaitRegistryDeps) {
     const firing = due.filter((entry) => live.has(entry.waiter.id));
     if (firing.length > 0) {
       const firingIds = new Set(firing.map((entry) => entry.waiter.id));
-      // Removed before delivery: a waiter fires once even if delivery throws.
-      waiters = waiters.filter((waiter) => !firingIds.has(waiter.id));
-      persist();
+      // Never type while the persisted copy can still fire on restart. The
+      // backstop will check the same queue again when storage recovers.
+      const remaining = waiters.filter((waiter) => !firingIds.has(waiter.id));
+      if (!persist(remaining)) return;
+      waiters = remaining;
       syncBackstop();
       // Queued texts of this pass stay ahead of a new text until each is
       // delivered or back in the queue (`hasCliTextsInFlight`).
@@ -462,12 +498,16 @@ export function createChatWaitRegistry(deps: ChatWaitRegistryDeps) {
         const cli = cliTextTo(waiter);
         if (cli) cliTextsInFlight.set(cli, (cliTextsInFlight.get(cli) ?? 0) + 1);
       }
-      /** CLIs that refused a queued text in this pass: their later texts wait too, in order. */
-      const heldCliTexts = new Set<string>();
       const requeue = (waiter: ChatWaiter, options: { soon?: boolean } = {}): void => {
         if (waiters.some((candidate) => candidate.id === waiter.id)) return;
-        // In the order it was armed, so a held text stays ahead of a later one.
-        const at = waiters.findIndex((candidate) => candidate.createdAt > waiter.createdAt);
+        // In the order it was armed, so a held text stays ahead of a later one,
+        // including same-millisecond arms and clock adjustments.
+        const waiterOrder = orderById.get(waiter.id);
+        const at = waiters.findIndex((candidate) => {
+          const candidateOrder = orderById.get(candidate.id);
+          if (waiterOrder != null && candidateOrder != null) return candidateOrder > waiterOrder;
+          return candidate.createdAt > waiter.createdAt;
+        });
         if (at < 0) waiters.push(waiter);
         else waiters.splice(at, 0, waiter);
         persist();
@@ -477,11 +517,8 @@ export function createChatWaitRegistry(deps: ChatWaitRegistryDeps) {
       for (const { waiter, outcome } of firing) {
         const cli = cliTextTo(waiter);
         try {
-          if (cli && heldCliTexts.has(cli)) {
-            requeue(waiter);
-            continue;
-          }
           await fire(waiter, outcome);
+          orderById.delete(waiter.id);
           logger.info("agent_chat.wait_fired", { waiterId: waiter.id, outcome, action: waiter.action.kind });
         } catch (error) {
           // Tried again: a move that started or finished while this ran, a
@@ -489,20 +526,22 @@ export function createChatWaitRegistry(deps: ChatWaitRegistryDeps) {
           const unsaved = error instanceof ForwardNotSavedError;
           if (isHeldForChatMove(error) || unsaved || isChatWakeDeferredError(error)) {
             if ((isChatWakeDeferredError(error) || unsaved) && pastUndeliveredGrace(waiter.expiresAt, Date.now())) {
+              orderById.delete(waiter.id);
               logger.warn("agent_chat.wait_undeliverable_dropped", { waiterId: waiter.id, outcome });
               continue;
             }
             if (isChatWakeDeferredError(error)) {
               logger.info("agent_chat.wait_fire_deferred", { waiterId: waiter.id, outcome });
-              if (cli) heldCliTexts.add(cli);
             }
             // Fires as matched once it can, even if a target moved on since.
             if (outcome === "matched") waiter.matchedWhileDeferred = true;
             // A forward a full disk could not save is tried at the backstop,
             // not at once in a loop.
+            if (cli) followUpCliTexts.delete(cli);
             requeue(waiter, { soon: !unsaved });
             continue;
           }
+          orderById.delete(waiter.id);
           logger.warn("agent_chat.wait_fire_failed", {
             waiterId: waiter.id,
             error: error instanceof Error ? error.message : String(error),
@@ -510,6 +549,13 @@ export function createChatWaitRegistry(deps: ChatWaitRegistryDeps) {
         } finally {
           releaseInFlight(waiter);
         }
+      }
+    }
+    for (const cli of followUpCliTexts) {
+      if (deps.wakeDeferred?.(cli) || deps.moveSending(cli)) continue;
+      if (waiters.some((waiter) => isQueuedCliTextWaiter(waiter) && waiter.action.sessionId === cli)) {
+        scheduleCheck();
+        break;
       }
     }
     // After the fires, so a wake is never held behind a chat that is slow to
@@ -629,7 +675,7 @@ export function createChatWaitRegistry(deps: ChatWaitRegistryDeps) {
      * chat) once all — or any — of the targets reach the state. Survives brain
      * restarts and fires once.
      */
-    async arm(args: ArmChatWaitArgs): Promise<ChatWaiter> {
+    async arm(args: ArmChatWaitArgs, cliOrigin?: CliHumanOrigin): Promise<ChatWaiter> {
       const targets = [...new Set((args.targetSessionIds ?? []).map((id) => String(id ?? "").trim()).filter(Boolean))];
       if (targets.length === 0) throw new Error("Name at least one chat to wait on.");
       for (const target of targets) {
@@ -663,6 +709,7 @@ export function createChatWaitRegistry(deps: ChatWaitRegistryDeps) {
       const waiter: ChatWaiter = {
         id: randomUUID(),
         callerSessionId: caller,
+        ...(sendTo && cliOrigin ? { cliOrigin } : {}),
         targetSessionIds: targets,
         mode: args.mode === "any" ? "any" : "all",
         waitFor: args.waitFor ?? "idle",
@@ -677,8 +724,16 @@ export function createChatWaitRegistry(deps: ChatWaitRegistryDeps) {
         createdAt: new Date(now).toISOString(),
         expiresAt: new Date(now + minutes * 60_000).toISOString(),
       };
-      waiters = [...waiters, waiter];
-      persist();
+      // A phone drops its local copy on "held". Commit before acknowledging
+      // or making the text visible to a concurrent delivery pass.
+      const next = [...waiters, waiter];
+      if (!persist(next)) {
+        const error = new Error("Could not save the queued action. Check the computer’s storage and try again.");
+        if (queuedCliId(waiter)) throw Object.assign(error, { code: CLI_QUEUE_UNAVAILABLE });
+        throw error;
+      }
+      orderById.set(waiter.id, ++nextOrder);
+      waiters = next;
       syncBackstop();
       scheduleCheck();
       return waiter;
@@ -703,10 +758,11 @@ export function createChatWaitRegistry(deps: ChatWaitRegistryDeps) {
     },
 
     async cancel({ waiterId }: { waiterId: string }): Promise<{ cancelled: boolean }> {
-      const before = waiters.length;
-      waiters = waiters.filter((waiter) => waiter.id !== waiterId);
-      if (waiters.length === before) return { cancelled: false };
-      persist();
+      const next = waiters.filter((waiter) => waiter.id !== waiterId);
+      if (next.length === waiters.length) return { cancelled: false };
+      if (!persist(next)) throw new Error("Could not cancel the queued action. It is still queued.");
+      waiters = next;
+      orderById.delete(waiterId);
       syncBackstop();
       return { cancelled: true };
     },

@@ -662,18 +662,28 @@ final class DatabaseService {
       """
       var statement: OpaquePointer?
       guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK,
-            let statement else { return [] }
+            let statement else {
+        CrashReporting.reportSyncFailure(.changesetExport, operation: "prepare")
+        return []
+      }
       defer { sqlite3_finalize(statement) }
       sqlite3_bind_int64(statement, 1, sqlite3_int64(version))
       do {
         try bindHexBlob(cachedSiteIdHex, to: statement, index: 2)
       } catch {
+        CrashReporting.reportSyncFailure(.changesetExport, operation: "bind_site")
         return []
       }
 
       let boundedRowLimit = max(1, rowLimit)
       var rows: [CrsqlChangeRow] = []
-      while sqlite3_step(statement) == SQLITE_ROW {
+      while true {
+        let step = sqlite3_step(statement)
+        guard step == SQLITE_ROW else {
+          // An error can look like an empty or incomplete export to the cursor.
+          if step != SQLITE_DONE { CrashReporting.reportSyncFailure(.changesetExport, operation: "step") }
+          break
+        }
         let dbVersion = Int(sqlite3_column_int64(statement, 5))
         if rows.count >= boundedRowLimit,
            let finalVersion = rows.last?.dbVersion,
@@ -1394,6 +1404,55 @@ final class DatabaseService {
     }
   }
 
+  func cacheLaneDetail(_ detail: LaneDetailPayload, at address: LaneDetailAddress, replicaEpoch: Int) throws {
+    guard !address.machine.isEmpty, !address.project.isEmpty, detail.lane.id == address.displayId else { throw CancellationError() }
+    try withLock {
+      try requireReplicaEpochLocked(replicaEpoch)
+      let payload = try encodeJsonString(detail)
+      let changed = try execute("""
+        insert into machine_lane_details(owner_lane, display_id, payload) values (?, ?, ?)
+        on conflict(owner_lane) do update set display_id = excluded.display_id,
+          payload = excluded.payload, rowid = excluded.rowid
+        where payload <> excluded.payload or display_id <> excluded.display_id
+      """) { stmt in
+        try bindText(address.key, to: stmt, index: 1)
+        try bindText(detail.lane.id, to: stmt, index: 2)
+        try bindText(payload, to: stmt, index: 3)
+      }
+      guard changed > 0 else { return }
+      // Bound the shared phone cache to the most recent 128 changed answers.
+      try exec("""
+        delete from machine_lane_details where rowid <=
+          (select rowid from machine_lane_details order by rowid desc limit 1 offset 128)
+      """)
+      notifyDidChange(touchedTables: ["lane_detail_snapshots"], laneDetailIds: [address.id])
+    }
+  }
+
+  func removeLaneDetails(machine: String) throws {
+    try withLock {
+      _ = try execute("delete from machine_lane_details where instr(owner_lane, ?) = 1") { stmt in
+        try bindText(String(machine.utf8.count) + ":" + machine, to: stmt, index: 1)
+      }
+    }
+  }
+
+  func cachedLaneDetail(at address: LaneDetailAddress) -> LaneDetailPayload? {
+    guard !address.machine.isEmpty, !address.project.isEmpty else { return nil }
+    let saved: (String, String)? = withReadLock {
+      querySingle("select display_id, payload from machine_lane_details where owner_lane = ?", bind: { [self] stmt in
+        try self.bindText(address.key, to: stmt, index: 1)
+      }, map: { stmt in
+        (stringValue(stmt, index: 0) ?? "", stringValue(stmt, index: 1) ?? "")
+      })
+    }
+    guard let (displayId, json) = saved,
+          let payload = displayId == address.displayId ? json : address.rebase(json),
+          let detail = try? JSONDecoder().decode(LaneDetailPayload.self, from: Data(payload.utf8)),
+          detail.lane.id == address.displayId else { return nil }
+    return detail
+  }
+
   func replaceLaneDetail(
     _ detail: LaneDetailPayload,
     expectedProjectId: String? = nil
@@ -1895,33 +1954,59 @@ final class DatabaseService {
   func replacePullRequestHydration(
     _ payload: PullRequestRefreshPayload,
     pruneStale: Bool = true,
-    expectedProjectId: String? = nil
+    expectedProjectId: String? = nil,
+    persistChatLinks: Bool = false
   ) throws {
     try withLock {
       try replacePullRequestHydrationLocked(
         payload,
         pruneStale: pruneStale,
-        expectedProjectId: expectedProjectId
+        expectedProjectId: expectedProjectId,
+        persistChatLinks: persistChatLinks
       )
     }
   }
 
+  private static func normalizedOptionalIds(_ ids: [String]?) -> [String]? {
+    guard let ids else { return nil }
+    var seen = Set<String>()
+    var normalized: [String] = []
+    for raw in ids {
+      let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { continue }
+      normalized.append(trimmed)
+    }
+    return normalized.isEmpty ? nil : normalized
+  }
+
   /// `merged_at` keeps the stored value when a list leaves it out.
-  private static let pullRequestHydrationDiffersSql: String = {
+  /// On legacy CRR links, `merge_conflicts` also keeps a stored value when
+  /// omitted; under `mobileCacheV1`, `nil` clears stale conflict state.
+  private static let pullRequestHydrationBaseDiffersClauses: [String] = {
     let columns = [
       "project_id", "lane_id", "repo_owner", "repo_name", "github_pr_number", "github_url", "github_node_id",
       "title", "state", "base_branch", "head_branch", "checks_status", "review_status", "additions", "deletions",
       "last_synced_at", "created_at", "updated_at", "checks_reason", "checks_missing_required",
     ]
-    return (columns.map { "pull_requests.\($0) is not excluded.\($0)" }
-      + ["coalesce(excluded.merged_at, pull_requests.merged_at) is not pull_requests.merged_at"])
-      .joined(separator: " or ")
+    return columns.map { "pull_requests.\($0) is not excluded.\($0)" }
+      + ["coalesce(excluded.merged_at, pull_requests.merged_at) is not pull_requests.merged_at"]
   }()
+
+  private static let pullRequestHydrationLegacyDiffersSql: String = (
+    pullRequestHydrationBaseDiffersClauses
+      + ["coalesce(excluded.merge_conflicts, pull_requests.merge_conflicts) is not pull_requests.merge_conflicts"]
+  ).joined(separator: " or ")
+
+  private static let pullRequestHydrationAuthoritativeDiffersSql: String = (
+    pullRequestHydrationBaseDiffersClauses
+      + ["pull_requests.merge_conflicts is not excluded.merge_conflicts"]
+  ).joined(separator: " or ")
 
   private func replacePullRequestHydrationLocked(
     _ payload: PullRequestRefreshPayload,
     pruneStale: Bool = true,
-    expectedProjectId: String? = nil
+    expectedProjectId: String? = nil,
+    persistChatLinks: Bool = false
   ) throws {
     guard db != nil else { return }
     guard let projectId = currentProjectIdLocked() else {
@@ -1985,13 +2070,21 @@ final class DatabaseService {
         }
       }
 
+      let mergeConflictsUpdateSql = persistChatLinks
+        ? "excluded.merge_conflicts"
+        : "coalesce(excluded.merge_conflicts, merge_conflicts)"
+      let differsSql = persistChatLinks
+        ? Self.pullRequestHydrationAuthoritativeDiffersSql
+        : Self.pullRequestHydrationLegacyDiffersSql
+
       for pr in hydratablePrs {
         let written = try execute("""
           insert into pull_requests(
             id, project_id, lane_id, repo_owner, repo_name, github_pr_number, github_url, github_node_id,
             title, state, base_branch, head_branch, checks_status, review_status, additions, deletions,
-            last_synced_at, created_at, updated_at, merged_at, checks_reason, checks_missing_required
-          ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            last_synced_at, created_at, updated_at, merged_at, checks_reason, checks_missing_required,
+            merge_conflicts
+          ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           on conflict(id) do update set
             project_id = excluded.project_id,
             lane_id = excluded.lane_id,
@@ -2015,8 +2108,9 @@ final class DatabaseService {
             -- Plain assignment, like checks_status: the reason legitimately clears
             -- when a later rollup no longer needs to explain itself.
             checks_reason = excluded.checks_reason,
-            checks_missing_required = excluded.checks_missing_required
-          where \(Self.pullRequestHydrationDiffersSql)
+            checks_missing_required = excluded.checks_missing_required,
+            merge_conflicts = \(mergeConflictsUpdateSql)
+          where \(differsSql)
         """) { statement in
           try bindText(pr.id, to: statement, index: 1)
           try bindText(projectId, to: statement, index: 2)
@@ -2056,6 +2150,11 @@ final class DatabaseService {
             sqlite3_bind_null(statement, 21)
           }
           try bindOptionalJson(pr.checksMissingRequired, to: statement, index: 22)
+          if let mergeConflicts = pr.mergeConflicts {
+            sqlite3_bind_int(statement, 23, mergeConflicts ? 1 : 0)
+          } else {
+            sqlite3_bind_null(statement, 23)
+          }
         }
         if written > 0 { touchedTables.insert("pull_requests") }
 
@@ -2071,6 +2170,54 @@ final class DatabaseService {
         }
         // The stack is part of the PR row the lists read.
         if stackWritten > 0 { touchedTables.formUnion(["pull_requests", "pull_request_stack_snapshots"]) }
+
+        if persistChatLinks, hasTable(named: "pull_request_chat_link_snapshots") {
+          let chatSessionIds = Self.normalizedOptionalIds(pr.chatSessionIds)
+          let crossLaneChatSessionIds = Self.normalizedOptionalIds(pr.crossLaneChatSessionIds)
+          let dismissedChatSessionIds = Self.normalizedOptionalIds(pr.dismissedChatSessionIds)
+          let linksWritten = try execute("""
+            insert into pull_request_chat_link_snapshots(
+              pr_id, chat_session_ids_json, cross_lane_chat_session_ids_json, dismissed_chat_session_ids_json
+            ) values (?, ?, ?, ?)
+            on conflict(pr_id) do update set
+              chat_session_ids_json = excluded.chat_session_ids_json,
+              cross_lane_chat_session_ids_json = excluded.cross_lane_chat_session_ids_json,
+              dismissed_chat_session_ids_json = excluded.dismissed_chat_session_ids_json
+            where pull_request_chat_link_snapshots.chat_session_ids_json is not excluded.chat_session_ids_json
+               or pull_request_chat_link_snapshots.cross_lane_chat_session_ids_json is not excluded.cross_lane_chat_session_ids_json
+               or pull_request_chat_link_snapshots.dismissed_chat_session_ids_json is not excluded.dismissed_chat_session_ids_json
+          """) { statement in
+            try bindText(pr.id, to: statement, index: 1)
+            try bindOptionalJson(chatSessionIds, to: statement, index: 2)
+            try bindOptionalJson(crossLaneChatSessionIds, to: statement, index: 3)
+            try bindOptionalJson(dismissedChatSessionIds, to: statement, index: 4)
+          }
+          if linksWritten > 0 {
+            touchedTables.formUnion([
+              "pull_requests",
+              "pull_request_chat_sessions",
+              "pull_request_chat_session_dismissals",
+            ])
+          }
+        }
+      }
+
+      // On legacy CRR links, drop any cached mobileCacheV1 link snapshots for
+      // this project so live CRR rows stay authoritative.
+      if !persistChatLinks, !hydratablePrIds.isEmpty, hasTable(named: "pull_request_chat_link_snapshots") {
+        let cleared = try execute("""
+          delete from pull_request_chat_link_snapshots
+           where pr_id in (select id from pull_requests where project_id = ?)
+        """) { statement in
+          try bindText(projectId, to: statement, index: 1)
+        }
+        if cleared > 0 {
+          touchedTables.formUnion([
+            "pull_requests",
+            "pull_request_chat_sessions",
+            "pull_request_chat_session_dismissals",
+          ])
+        }
       }
 
       for snapshot in payload.snapshots {
@@ -2105,6 +2252,8 @@ final class DatabaseService {
 
       if pruneStale {
         let changesBefore = sqlite3_total_changes(db)
+        // A lane can arrive after this list. The host still listed those PRs,
+        // so retain their cached detail until the lane is available again.
         try deleteStalePullRequestRows(projectId: projectId, keeping: payload.prs.map(\.id))
         if sqlite3_total_changes(db) != changesBefore {
           touchedTables.formUnion(["pull_requests", "pull_request_stack_snapshots"])
@@ -2654,6 +2803,7 @@ final class DatabaseService {
 
     private enum CodingKeys: String, CodingKey {
       case provider, targetKind, targetId, launch, target, permissionMode
+      case instanceId, presetId, credentialId, openCodeSelection, connectionKeyVersion
       case orchestrationParentSessionId, launchedBySessionId, spawnKind
     }
 
@@ -2675,6 +2825,11 @@ final class DatabaseService {
          let targetKind = try? c.decode(String.self, forKey: .targetKind),
          let launch = try? c.decode(TerminalResumeLaunchConfig.self, forKey: .launch) {
         resumeMetadata = TerminalResumeMetadata(
+          instanceId: try? c.decodeIfPresent(String.self, forKey: .instanceId),
+          presetId: try? c.decodeIfPresent(String.self, forKey: .presetId),
+          credentialId: try? c.decodeIfPresent(String.self, forKey: .credentialId),
+          openCodeSelection: try? c.decodeIfPresent(TerminalOpenCodeSelection.self, forKey: .openCodeSelection),
+          connectionKeyVersion: try? c.decodeIfPresent(String.self, forKey: .connectionKeyVersion),
           provider: provider,
           targetKind: targetKind,
           targetId: (try? c.decodeIfPresent(String.self, forKey: .targetId)) ?? nil,
@@ -3289,6 +3444,26 @@ final class DatabaseService {
     }
   }
 
+  /// Pull request ids currently stored as open or draft for the active project.
+  func fetchActivePullRequestIds() -> [String] {
+    withReadLock { fetchActivePullRequestIdsLocked() }
+  }
+
+  private func fetchActivePullRequestIdsLocked() -> [String] {
+    guard let projectId = currentProjectIdLocked() else { return [] }
+    let sql = """
+      select id
+        from pull_requests
+       where project_id = ?
+         and lower(state) in ('open', 'draft')
+    """
+    return query(sql, bind: { [self] statement in
+      try self.bindText(projectId, to: statement, index: 1)
+    }) { statement in
+      stringValue(statement, index: 0) ?? ""
+    }.filter { !$0.isEmpty }
+  }
+
   func fetchPullRequests() -> [PrSummary] {
     withReadLock { fetchPullRequestsLocked() }
   }
@@ -3300,7 +3475,7 @@ final class DatabaseService {
              pr.github_url, pr.github_node_id,
              title, state, base_branch, head_branch, checks_status, review_status, additions, deletions,
              last_synced_at, created_at, updated_at, merged_at, stack_snapshot.stack_json,
-             pr.checks_reason, pr.checks_missing_required
+             pr.checks_reason, pr.checks_missing_required, pr.merge_conflicts
         from pull_requests pr
         left join pull_request_stack_snapshots stack_snapshot on stack_snapshot.pr_id = pr.id
        where pr.project_id = ?
@@ -3335,7 +3510,8 @@ final class DatabaseService {
           as: GitHubPrStackMembership.self
         ),
         checksReason: stringValue(statement, index: 21),
-        checksMissingRequired: decodeJson(stringValue(statement, index: 22), as: [String].self)
+        checksMissingRequired: decodeJson(stringValue(statement, index: 22), as: [String].self),
+        mergeConflicts: columnIsNull(statement, index: 23) ? nil : sqlite3_column_int(statement, 23) != 0
       )
     }
   }
@@ -3415,6 +3591,27 @@ final class DatabaseService {
              null as cross_lane_chat_session_ids
       """
 
+    let hasChatLinkSnapshots = hasTable(named: "pull_request_chat_link_snapshots")
+      && tableHasColumn(tableName: "pull_request_chat_link_snapshots", columnName: "pr_id")
+      && tableHasColumn(tableName: "pull_request_chat_link_snapshots", columnName: "chat_session_ids_json")
+      && tableHasColumn(tableName: "pull_request_chat_link_snapshots", columnName: "cross_lane_chat_session_ids_json")
+      && tableHasColumn(tableName: "pull_request_chat_link_snapshots", columnName: "dismissed_chat_session_ids_json")
+
+    let chatLinkSnapshotSelect = hasChatLinkSnapshots
+      ? """
+             , case when link_snapshot.pr_id is not null then 1 else 0 end,
+             link_snapshot.chat_session_ids_json,
+             link_snapshot.cross_lane_chat_session_ids_json,
+             link_snapshot.dismissed_chat_session_ids_json
+      """
+      : """
+             , 0, null, null, null
+      """
+
+    let chatLinkSnapshotJoin = hasChatLinkSnapshots
+      ? "        left join pull_request_chat_link_snapshots link_snapshot on link_snapshot.pr_id = pr.id"
+      : ""
+
     let sql = """
       select pr.id,
              pr.lane_id,
@@ -3443,9 +3640,11 @@ final class DatabaseService {
     \(dismissedSessionSelect)
     \(crossLaneSessionSelect)
              , pr.merge_conflicts
+    \(chatLinkSnapshotSelect)
         from pull_requests pr
         left join lanes l on l.id = pr.lane_id and l.project_id = pr.project_id
         left join pull_request_stack_snapshots stack_snapshot on stack_snapshot.pr_id = pr.id
+    \(chatLinkSnapshotJoin)
     """
     let filteredSQL: String
     if laneId == nil {
@@ -3492,6 +3691,17 @@ final class DatabaseService {
         linkedWorkflowGroupId: stringValue(statement, index: 30)
       )
 
+      let hasLinkSnapshot = sqlite3_column_int(statement, 34) != 0
+      let chatSessionIds = hasLinkSnapshot
+        ? decodeJson(stringValue(statement, index: 35), as: [String].self)
+        : newlineSeparatedIds(statement, index: 22)
+      let crossLaneChatSessionIds = hasLinkSnapshot
+        ? decodeJson(stringValue(statement, index: 36), as: [String].self)
+        : newlineSeparatedIds(statement, index: 32)
+      let dismissedChatSessionIds = hasLinkSnapshot
+        ? decodeJson(stringValue(statement, index: 37), as: [String].self)
+        : newlineSeparatedIds(statement, index: 31)
+
       return PullRequestListItem(
         id: row.id,
         laneId: row.laneId,
@@ -3526,9 +3736,9 @@ final class DatabaseService {
         ),
         checksReason: stringValue(statement, index: 20),
         checksMissingRequired: decodeJson(stringValue(statement, index: 21), as: [String].self),
-        chatSessionIds: newlineSeparatedIds(statement, index: 22),
-        dismissedChatSessionIds: newlineSeparatedIds(statement, index: 31),
-        crossLaneChatSessionIds: newlineSeparatedIds(statement, index: 32),
+        chatSessionIds: chatSessionIds,
+        dismissedChatSessionIds: dismissedChatSessionIds,
+        crossLaneChatSessionIds: crossLaneChatSessionIds,
         // The row's own column, which desktop refreshes with the PR; nil when
         // it has never been read.
         mergeConflicts: columnIsNull(statement, index: 33) ? nil : sqlite3_column_int(statement, 33) != 0
@@ -3811,6 +4021,7 @@ final class DatabaseService {
 
   private static let pullRequestChildTables = [
     "pull_request_snapshots",
+    "pull_request_chat_link_snapshots",
     "pull_request_chat_sessions",
     "pull_request_chat_session_dismissals",
   ]
@@ -4065,6 +4276,15 @@ final class DatabaseService {
       )
     """)
     try exec("create index if not exists idx_lane_detail_snapshots_updated_at on lane_detail_snapshots(updated_at)")
+    // A cached checkout can have no local lanes row. This table is phone-only
+    // and is purged by the same account reset as the rest of the read cache.
+    try exec("""
+      create table if not exists machine_lane_details (
+        owner_lane text primary key,
+        display_id text not null,
+        payload text not null
+      )
+    """)
     try ensurePullRequestProjectionTables()
 
     for col in [
@@ -4187,6 +4407,14 @@ final class DatabaseService {
         stack_json text
       )
     """)
+    try exec("""
+      create table if not exists pull_request_chat_link_snapshots (
+        pr_id text primary key,
+        chat_session_ids_json text,
+        cross_lane_chat_session_ids_json text,
+        dismissed_chat_session_ids_json text
+      )
+    """)
     // The desktop no longer writes AI PR summaries; drop the old empty cache.
     try exec("drop table if exists pull_request_ai_summaries")
   }
@@ -4214,6 +4442,7 @@ final class DatabaseService {
     let childTables = [
       "pull_request_snapshots",
       "pull_request_stack_snapshots",
+      "pull_request_chat_link_snapshots",
       "pull_request_chat_sessions",
       "pull_request_chat_session_dismissals",
     ]
@@ -4420,9 +4649,11 @@ final class DatabaseService {
   /// the host does NOT register them as CRR — so exporting CRDT changes for
   /// them produces "could not find schema information" errors upstream.
   private static let localOnlyCacheTables: Set<String> = [
+    "machine_lane_details",
     "lane_detail_snapshots",
     "lane_list_snapshots",
     "pr_auto_link_ignores",
+    "pull_request_chat_link_snapshots",
     DatabaseService.pendingColumnReplaysTable,
     DatabaseService.preparedSchemaTable,
   ]
@@ -5212,6 +5443,24 @@ final class DatabaseService {
     sqlite3_column_type(statement, index) == SQLITE_NULL
   }
 
+  /// Only known storage failures. Never include a SQLite message or a path.
+  static func failureReason(_ error: Error) -> StaticString {
+    let nsError = error as NSError
+    if nsError.domain == NSCocoaErrorDomain {
+      return nsError.code == CocoaError.fileWriteOutOfSpace.rawValue ? "disk_full" : "file_error"
+    }
+    guard nsError.domain == "ADE.Database" else { return "other" }
+    switch Int32(truncatingIfNeeded: nsError.code) & 0xff {
+    case SQLITE_FULL: return "disk_full"
+    case SQLITE_CANTOPEN: return "cannot_open"
+    case SQLITE_IOERR: return "io_error"
+    case SQLITE_BUSY, SQLITE_LOCKED: return "busy"
+    case SQLITE_NOTADB, SQLITE_CORRUPT: return "corrupt"
+    case SQLITE_CONSTRAINT: return "constraint"
+    default: return "database_error"
+    }
+  }
+
   private func sqliteError(_ message: String, code: Int32 = SQLITE_ERROR) -> NSError {
     NSError(domain: "ADE.Database", code: Int(code), userInfo: [NSLocalizedDescriptionKey: message])
   }
@@ -5591,7 +5840,7 @@ final class DatabaseService {
     }
   }
 
-  /// The row's primary key as (column, value) pairs, decoded from a stored
+  /// The row's workspace key as (column, value) pairs, decoded from a stored
   /// change's `pk`. Nil when the key cannot be decoded.
   private func primaryKeyPairs(
     for pk: SyncScalarValue,
@@ -5608,7 +5857,7 @@ final class DatabaseService {
     } else if pkColumns.count > 1 {
       // Only a single PK value was recorded (e.g. the sender used a
       // single-column encoding for a composite-key table).  Try to
-      // recover the full primary key by:
+      // recover the full workspace key by:
       //   1. Decode the single value via decodeCrsqlPk.
       //   2. Map it to the column indicated by primaryKeyColumn.
       //   3. Fill the remaining PK columns from rowChanges whose cid
@@ -5840,7 +6089,7 @@ final class DatabaseService {
     cid == localDeleteColumnId || cid == legacyDeleteColumnId
   }
 
-  /// Decode a cr-sqlite packed primary key blob into actual column values.
+  /// Decode a cr-sqlite packed workspace key blob into actual column values.
   /// Format: [num_columns: 1 byte] then per column [type_tag: 1 byte] [data...].
   /// For text (type 0x0b): [0x0b] [length_byte] [utf8_bytes].
   /// For int types: size determined by type tag per SQLite serial type spec.

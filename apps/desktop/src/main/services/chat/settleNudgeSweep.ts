@@ -89,6 +89,8 @@ function rowCanBeJudged(session: TerminalSessionSummary, nowMs: number): boolean
   // about whether it is busy; `chatCanBeJudged` reads that from the chat itself.
   return isChatToolType(session.toolType)
     && !session.archivedAt
+    // A Lead doesn't settle, so nothing asks whether it looks done.
+    && !session.lead
     && !session.settledAt
     && session.settleOverride == null
     && !session.attentionRequestedAt

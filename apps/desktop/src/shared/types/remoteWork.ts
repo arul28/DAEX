@@ -9,8 +9,32 @@ export function isRemoteWorkLaneId(laneId: string | null | undefined): boolean {
   return typeof laneId === "string" && laneId.startsWith(REMOTE_WORK_LANE_PREFIX);
 }
 
+/**
+ * Shared combined raw cap for one remote work sync (unpushed git bundle +
+ * uncommitted patch). Safely under the 25 MiB sync envelope and 64 MiB RPC
+ * buffer after base64 overhead (~21.3 MiB). Bigger changes go through git.
+ */
+export const REMOTE_WORK_MAX_SYNC_BYTES = 16 * 1024 * 1024;
+
 /** Largest uncommitted patch a chat sends with a command on another machine. Bigger changes go through git. */
-export const REMOTE_WORK_MAX_PATCH_BYTES = 16 * 1024 * 1024;
+export const REMOTE_WORK_MAX_PATCH_BYTES = REMOTE_WORK_MAX_SYNC_BYTES;
+
+/** Maximum prerequisite commits accepted in one remote-work git bundle header. */
+export const REMOTE_WORK_MAX_BUNDLE_PREREQUISITES = 200;
+
+/** Strict base64 character check (no whitespace) run before decoding remote-work payloads. */
+export const REMOTE_WORK_BASE64_PATTERN = /^[A-Za-z0-9+/]*={0,2}$/;
+
+/**
+ * Exact decoded byte length of a strict base64 string, computed without
+ * allocating a Buffer. Returns null if the string is not valid base64.
+ */
+export function decodedBase64ByteLength(encoded: string): number | null {
+  if (encoded.length === 0) return 0;
+  if (encoded.length % 4 !== 0 || !REMOTE_WORK_BASE64_PATTERN.test(encoded)) return null;
+  const padding = encoded.endsWith("==") ? 2 : encoded.endsWith("=") ? 1 : 0;
+  return (encoded.length / 4) * 3 - padding;
+}
 
 /** The largest file `ade files push|pull --machine` moves either way. A bigger one belongs in git, or a release asset. */
 export const REMOTE_WORK_FILE_MAX_BYTES = 256 * 1024 * 1024;
@@ -28,6 +52,7 @@ export const REMOTE_WORK_FILE_CHUNK_BYTES = 4 * 1024 * 1024;
  * `folder_apply`; `folder_installed` records the package lists an install there used.
  */
 export const REMOTE_WORK_FILE_OPS = [
+  "workspace", "folder_workspace",
   "push_begin", "push_chunk", "push_commit", "push_abort", "pull_stat", "pull_chunk", "folder_state", "folder_apply", "folder_installed",
 ] as const;
 export type RemoteWorkFileOp = (typeof REMOTE_WORK_FILE_OPS)[number];

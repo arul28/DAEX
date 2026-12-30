@@ -1,4 +1,5 @@
 import path from "node:path";
+import { reportDesktopFailure } from "../../sentry/desktopFailure";
 import type {
   ProjectMoveAttention,
   ProjectMoveCleanupArgs,
@@ -161,6 +162,7 @@ export function createProjectMoveController(deps: ProjectMoveControllerDeps) {
     async preflight(args: { projectRoot: string; destinationRoot: string }): Promise<ProjectMovePreflight> {
       const activity = await deps.getActivity(args.projectRoot).catch((error): ProjectActivity => {
         deps.logger.warn("project_move.activity_failed", { error: errorMessage(error) });
+        reportDesktopFailure("project_move", "activity", error, { outcome: "blocked" });
         return { runningChats: [], openTerminals: [], unknownReason: `${BRAND.NAME}'s background service didn't answer.` };
       });
       return preflightProjectMove({
@@ -182,6 +184,7 @@ export function createProjectMoveController(deps: ProjectMoveControllerDeps) {
         deps.logger.info("project_move.started", { projectRoot: args.projectRoot, destinationRoot: args.destinationRoot });
         const reopenOriginal = () => deps.afterFailedMove(args.projectRoot, windowId).catch((error) => {
           deps.logger.warn("project_move.reopen_original_failed", { error: errorMessage(error) });
+          reportDesktopFailure("project_move", "reopen_original", error);
         });
         let record: ProjectMoveRecord;
         try {
@@ -201,11 +204,13 @@ export function createProjectMoveController(deps: ProjectMoveControllerDeps) {
           // Only the journal itself failing reaches here; the project was
           // closed, so open it again wherever it is.
           deps.logger.warn("project_move.crashed", { error: errorMessage(error) });
+          reportDesktopFailure("project_move", "journal", error);
           await reopenOriginal();
           return { ok: false, record: null, error: `The move stopped: ${errorMessage(error)}` };
         }
         if (record.state !== "done") {
           deps.logger.warn("project_move.failed", { step: record.failedStep, error: record.error });
+          reportDesktopFailure("project_move", record.failedStep ?? "unknown", record.error);
           await reopenOriginal();
           return { ok: false, record, error: record.error ?? "The move failed. Your project wasn't changed." };
         }
@@ -216,6 +221,7 @@ export function createProjectMoveController(deps: ProjectMoveControllerDeps) {
           await deps.afterMove(record, windowId);
         } catch (error) {
           deps.logger.warn("project_move.reopen_failed", { error: errorMessage(error) });
+          reportDesktopFailure("project_move", "reopen_destination", error, { outcome: "moved" });
           record.problems.push(`${BRAND.NAME} couldn't open the project at its new folder: ${errorMessage(error)}. Open it from the project list.`);
           writeMoveRecord(record);
         }
@@ -278,11 +284,20 @@ export function createProjectMoveController(deps: ProjectMoveControllerDeps) {
     async recover(): Promise<ProjectMoveRecord[]> {
       try {
         const { settled, tidyUp } = await recoverInterruptedMoves();
-        for (const record of settled) deps.logger.info("project_move.recovered", { moveId: record.moveId, state: record.state });
-        void tidyUp.catch((error) => deps.logger.warn("project_move.recover_tidy_up_failed", { error: errorMessage(error) }));
+        for (const record of settled) {
+          deps.logger.info("project_move.recovered", { moveId: record.moveId, state: record.state });
+          if (record.state === "failed") {
+            reportDesktopFailure("project_move", "recover_record", record.error, { outcome: "interrupted" });
+          }
+        }
+        void tidyUp.catch((error) => {
+          deps.logger.warn("project_move.recover_tidy_up_failed", { error: errorMessage(error) });
+          reportDesktopFailure("project_move", "recover_cleanup", error);
+        });
         return settled;
       } catch (error) {
         deps.logger.warn("project_move.recover_failed", { error: errorMessage(error) });
+        reportDesktopFailure("project_move", "recover", error);
         return [];
       }
     },

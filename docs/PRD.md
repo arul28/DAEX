@@ -2,7 +2,7 @@
 
 DAEX (formerly ADE) is a development system for AI-assisted software engineering. It runs 13 coding-agent providers against parallel git worktrees ("lanes"), with chat, terminals, Git, pull requests, a persistent CTO agent, automations and proof in one app. The desktop app, the hosted web client (`app.ade-app.dev`), the iPhone app and the `daex` CLI (`ade` still works) are its clients.
 
-**DAEX works fully with no computer of your own.** Every signed-in account always has one machine, **DAEX Cloud**. It shows in every machine list and every "Run on" menu, on the web, the iPhone and the desktop, next to the person's own computers. With no projects yet, a person can send a first prompt from Focus Home. DAEX names the project, opens Work and starts on DAEX Cloud when the account has access. GitHub is optional for private starter projects. Free access can require verification under the [cloud rules](./features/ade-cloud/README.md#free-access-without-github).
+**DAEX works fully with no computer of your own.** Every signed-in account always has one machine, **DAEX Cloud**. It shows in every machine list and every "Run on" menu, on the web, the iPhone and the desktop, next to the person's own computers. With no projects yet, a person can send a first prompt from Focus Home. DAEX names the project, opens Work and starts on DAEX Cloud when the account has access. GitHub is optional for private starter projects and DAEX Cloud Free; optional verification raises limits, and the safety switch can close unverified admission under the [cloud rules](./features/ade-cloud/README.md#free-access-without-github).
 
 This doc is the entry point. Every feature links to its doc in [`features/`](./features/). Read [ARCHITECTURE.md](./ARCHITECTURE.md) next for how the pieces fit.
 
@@ -44,13 +44,13 @@ The rules for every tab:
 - Before idle cleanup deletes an unused computer, DAEX pushes its work and saves each chat's fork capsule. The next message continues the chat on a new computer **in the same chat row**. Claude, Codex and OpenCode restore their native sessions; the other 10 providers replay the saved transcript.
 - A lane's chats show a "deleting soon" notice with **Keep it**. A refused wake (out of hours, too many awake, blocked, deleting, over the disk of the plan) shows the server's sentence. A blocked account can still read and export its saved chats.
 - Linear events and webhooks wake an asleep computer that has work for them.
-- Moving a lane or a chat onto DAEX Cloud is not built yet. There is no web push.
+- Before moving a chat, DAEX checks that the target computer can run its model and sign-in. A direct API connection must keep the same key revision, agent and model through handoff. There is no web push.
 
-**What the account syncs** (to every machine, DAEX Cloud included):
+**What the account syncs**
 
-- One API key store (`provider_api_key`), shown the same for "This computer" and "DAEX Cloud" in Settings > Providers. Qwen on DAEX Cloud uses a DashScope API key.
+- In [Settings › Providers › API keys](./features/onboarding-and-settings/README.md#account-api-connections), people choose agents and models for each key. New hosted keys generally include DAEX Cloud. Per-computer switches govern new chats. A Cloud chat can use a key the person selects or confirms as the default. A Cloud Claude or Codex subscription runs in a CLI session. Qwen on DAEX Cloud uses a DashScope API key.
 - Passwords and secrets (the vault). Any agent on any computer can use them. A browser never reads a secret value. Web Passwords says: "Open DAEX desktop or the iPhone to see and change Passwords. Agents on every computer, DAEX Cloud too, still use them."
-- Provider sign-ins, and DAEX proxy logins as access-only copies.
+- Eligible provider sign-ins (Claude Code, Codex and Antigravity sign in per computer).
 - Launch defaults, quick slots and what may always start on DAEX Cloud.
 - A small account lane index (name, branch, machine, PR number), used only where something else names a lane (PR rows, notifications, CTO messages, search).
 - A tip that offers to import a lane's `.env` into DAEX secrets.

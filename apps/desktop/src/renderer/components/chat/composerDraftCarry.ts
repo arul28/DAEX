@@ -7,6 +7,7 @@ import type {
   OpenProjectBinding,
 } from "../../../shared/types";
 import { renumberAttachmentTokens } from "../../../shared/attachmentLabels";
+import { personalAttachmentMachineId } from "../personalChats/personalAttachmentMachine";
 import { isPortableDraftAttachment, partitionDraftMachineAttachments } from "./draftAttachmentTransfer";
 
 /** All a person put in a prompt box, on its way to another one. Model and settings stay with their box. */
@@ -35,6 +36,8 @@ export type ComposerFileRoom = "all" | "copies" | "none";
 export function isSameMachine(a: OpenProjectBinding | null, b: OpenProjectBinding | null): boolean {
   if (!a || !b) return a === b;
   if (a.key === b.key) return true;
+  // Personal adapters use local-shaped pins even on different computers.
+  if (personalAttachmentMachineId(a) || personalAttachmentMachineId(b)) return false;
   return a.kind === "remote" ? b.kind === "remote" && a.targetId === b.targetId : b.kind !== "remote";
 }
 

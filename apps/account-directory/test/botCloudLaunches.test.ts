@@ -105,6 +105,21 @@ describe("DAEX Scouts: cloud launch and release lifecycle", () => {
     await release();
     expect(computer(harness, AWAKE).deleted_at).toBe(clock);
     expect(harness.row("select state from cloud_launches where launch_id = ?", LAUNCH).state).toBe("cancelled");
+
+    // One whose launch is gone may hold work that DAEX can't see: it stays as the person's own, and they hear of it once.
+    const LEFT = "leftbot12345";
+    clock += 6 * MINUTE;
+    seedComputer(harness, { instance_id: LEFT, status: "running", awake_since: clock, machine_key: null, bot_id: OTHER_BOT });
+    harness.exec("update cloud_bot_computers set launched = 1 where instance_id = ?", LEFT);
+    provide(harness, LEFT, "running");
+    harness.net.hooks.brain = () => ({ exit_code: 127, stdout: "" });
+    await release();
+    const asks = () => harness.rows("select asked_at, body_json, next_at from cloud_delete_asks where instance_id = ?", LEFT);
+    const told = [{ asked_at: clock, body_json: '{"tries":1}', next_at: clock }];
+    expect([computer(harness, LEFT).deleted_at, computer(harness, LEFT).idle_deleting_at, asks()]).toEqual([null, null, told]);
+    clock += 6 * MINUTE;
+    await release();
+    expect(asks()).toEqual(told);
   });
 
   it("a deleted scout's computer stays while another live scout is homed on it by its device only", async () => {
@@ -322,20 +337,26 @@ describe("DAEX Scouts: cloud launch and release lifecycle", () => {
     expect((await harness.send(OWNER, "POST", `/cloud/launches/${SWITCH_LAUNCH}/model`, { provider: "bogus", modelId: "gpt-5.4" })).status).toBe(400);
     expect((await harness.send(OWNER, "POST", `/cloud/launches/${SWITCH_LAUNCH}/model`, { provider: "codex", modelId: "bad model!" })).status).toBe(400);
     expect((await harness.send(OWNER, "POST", `/cloud/launches/${SWITCH_LAUNCH}/model`, { provider: "codex", modelId: "opencode/opencode/big-pickle" })).status).toBe(400);
+    for (const plan of ["opencode", "opencode-go"]) {
+      const paid = { provider: "opencode", modelId: `opencode/${plan}/glm-5` };
+      expect((await harness.send(OWNER, "POST", `/cloud/launches/${SWITCH_LAUNCH}/model`, paid)).status).toBe(400);
+    }
 
     // Valid switch updates request.chat in place and preserves original switchedFrom across subsequent switches.
     const switched = await harness.send(OWNER, "POST", `/cloud/launches/${SWITCH_LAUNCH}/model`, {
-      provider: "codex",
-      modelId: "gpt-5.4",
+      provider: "cursor",
+      modelId: "cursor/composer-2",
     });
     expect(switched.status).toBe(200);
     const body = await switched.json() as { request: { chat: Row } };
     expect(body.request.chat).toMatchObject({
-      provider: "codex",
-      modelId: "gpt-5.4",
+      provider: "cursor",
+      modelId: "cursor/composer-2",
       prompt: "Ship the fix",
       switchedFrom: { provider: "claude", modelId: "claude-sonnet-5-6" },
     });
+    // Switching an SDK chat must not bypass the Claude CLI requirement.
+    expect((await harness.send(OWNER, "POST", `/cloud/launches/${SWITCH_LAUNCH}/model`, { provider: "claude", modelId: "claude-opus-5" })).status).toBe(400);
     const secondSwitch = await harness.send(OWNER, "POST", `/cloud/launches/${SWITCH_LAUNCH}/model`, {
       provider: "opencode",
       modelId: "opencode/opencode/big-pickle",

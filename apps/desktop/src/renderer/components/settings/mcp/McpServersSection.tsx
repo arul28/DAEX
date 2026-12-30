@@ -6,8 +6,10 @@ import { matchMcpCatalogue } from "../../../../shared/mcpCatalogue";
 import {
   MCP_TRANSPORT_LABEL,
   mcpRegistryState,
+  nextUniqueMcpServerName,
+  sameMcpServerTarget,
+  isValidMcpRegistryName,
   type McpRegistryServer,
-  type McpRegistryState,
 } from "../../../../shared/mcpRegistry";
 import {
   DEFAULT_PROJECTS_SCOPE,
@@ -27,22 +29,24 @@ import { READABLE_TOAST_DURATION_MS, showToast } from "../../app/toast/toastStor
 import { ProviderLogo } from "../../shared/ProviderLogos";
 import { Button } from "../../ui/Button";
 import { Dialog } from "../../ui/dialog";
+import { isWebClientMode } from "../../../lib/webClientMode";
 import { Banner } from "../../ui/notice";
 import { ModernPage, ModernRow, ModernRows, ModernSection } from "../primitives/SettingsModern";
+import { SettingsSubPageHeader } from "../primitives/SettingsHeaderActions";
 import { SolidLogo } from "../providers/ProviderHero";
-import { ProjectScopeRow } from "../integrations/integrationAppShared";
+import { IntegrationScopeRows } from "../integrations/integrationAppShared";
 import type { IntegrationsPageId } from "../integrations/IntegrationsHome";
 import type { IntegrationScopesState } from "../integrations/useIntegrationScopes";
 import { mcpCatalogueBrand } from "./mcpCatalogueBrand";
-import { McpComputersGrid } from "./McpComputersGrid";
 import { McpSecretWarnings, mcpServerHoldsPlainSecret } from "./McpSecretWarnings";
+import { McpProjectExceptions, useMcpAccountChoice } from "./McpConnectionAccess";
 import { McpServerDialog } from "./McpServerDialog";
 import { useMcpSignIn } from "./mcpSignIn";
 import { launchScopeFromContext, type McpRegistryApi } from "./useMcpRegistry";
 import {
   mcpServerPageId,
   mcpServerStatus,
-  mcpServerStatusView,
+  mcpAccountStatus,
   mcpServerTargetLine,
   mcpStatusWantsSignIn,
 } from "./mcpServerStatus";
@@ -57,13 +61,6 @@ import "../integrations/connectApps.css";
  * unified detail page with Computers + Projects pickers and credentials), plus
  * the filtered "Found on this computer" import flow and "Who gets them".
  */
-
-const STATE_LABEL: Record<McpRegistryState, string> = {
-  on: "On",
-  "off-account": "Turned off",
-  "off-machine": "Off on this computer",
-  "off-project": "Off in this project",
-};
 
 const PROVIDER_NAME: Record<string, string> = {
   claude: "Claude",
@@ -137,7 +134,7 @@ export function McpServersSection({
 }: {
   registry: McpRegistryApi;
   scopes: IntegrationScopesState;
-  onOpenServer: (page: IntegrationsPageId) => void;
+  onOpenServer: (page: IntegrationsPageId, server?: string) => void;
 }) {
   const [searchParams] = useSearchParams();
   const focusServer = searchParams.get("mcpServer")?.trim() ?? "";
@@ -146,11 +143,21 @@ export function McpServersSection({
   const [importing, setImporting] = useState<McpFoundServer | null>(null);
   const [importWhere, setImportWhere] = useState<WhereScope>(DEFAULT_WHERE_SCOPE);
   const [importProjects, setImportProjects] = useState<ProjectsScope>(DEFAULT_PROJECTS_SCOPE);
+  const [importName, setImportName] = useState("");
   const [importBusy, setImportBusy] = useState(false);
+  const matching = importing && registry.servers.find((s) => sameMcpServerTarget(s, importing));
+  const proposed = importing ? { ...importing, name: importName, enabled: true, groupId: matching?.groupId ?? matching?.name } : null;
+  const review = useMcpAccountChoice({
+    server: proposed, index: registry.index, scopes, projects: importProjects,
+    where: importWhere, disabled: importBusy, label: importName.trim(),
+  });
+  const canImport = isValidMcpRegistryName(importName.trim())
+    && !registry.servers.some((s) => s.name.toLowerCase() === importName.trim().toLowerCase())
+    && !review.needsConfirmation;
   const [importError, setImportError] = useState<string | null>(null);
 
   const { signingIn, signIn: handleSignIn } = useMcpSignIn({ signIn: registry.signIn });
-  const ready = registry.phase === "ready";
+  const ready = !isWebClientMode() && registry.phase === "ready";
   const [query, setQuery] = useState("");
   const needle = query.trim().toLowerCase();
   const [serverPage, setServerPage] = useState(0);
@@ -188,25 +195,30 @@ export function McpServersSection({
 
   const openImportDialog = (server: McpFoundServer) => {
     setImportError(null);
+    const names = registry.servers.map((s) => s.name);
+    setImportName(names.includes(server.name) ? nextUniqueMcpServerName(server.name, server.providers[0], names) : server.name);
     setImportWhere(scopes.defaultWhereForNewConnection());
-    setImportProjects(DEFAULT_PROJECTS_SCOPE);
+    const additional = registry.servers.some((s) => sameMcpServerTarget(s, server));
+    setImportProjects(additional && scopes.currentProject
+      ? { mode: "only", projects: [scopes.currentProject.key], personalChats: false }
+      : DEFAULT_PROJECTS_SCOPE);
     setImporting(server);
   };
 
   const confirmImport = async () => {
-    if (!importing || importBusy) return;
+    if (!importing || importBusy || !canImport) return;
     setImportBusy(true);
     setImportError(null);
-    const err = await registry.importFound(importing.name, {
+    const err = await registry.importFound(importing, importName.trim(), {
       where: importWhere,
       projects: importProjects,
-    });
+    }, review.choice);
     setImportBusy(false);
     if (err) {
       setImportError(err);
       return;
     }
-    const importedServer = importing;
+    const importedServer = { ...importing, name: importName.trim() };
     setImporting(null);
     showToast(mcpServerHoldsPlainSecret(importedServer)
       ? {
@@ -220,6 +232,23 @@ export function McpServersSection({
 
   return (
     <>
+      <SettingsSubPageHeader
+        title="MCP servers"
+        subtitle={`Saved to your ${BRAND.NAME} account. Select any server to manage computers, projects, and credentials.`}
+        backLabel="Back to Integrations"
+        actions={(
+          <button
+            type="button"
+            className="ade-modern-btn"
+            data-tone="primary"
+            disabled={!ready}
+            onClick={() => setAdding(true)}
+            data-mcp-add=""
+          >
+            <Plus size={12} weight="bold" /> Add
+          </button>
+        )}
+      />
       <ModernPage>
         {registry.phase === "unavailable" ? (
           <Banner
@@ -238,39 +267,25 @@ export function McpServersSection({
           />
         ) : null}
 
-        <ModernSection
-          group="In your account"
-          anchor="mcp-servers"
-          title="MCP servers"
-          hint={`Saved to your ${BRAND.NAME} account. Select any server to manage computers, projects, and credentials.`}
-          actions={(
-            <span className="ade-mcp-head-actions">
-              {registry.servers.length > 0 || registry.found.length > 0 || needle ? (
-                <label className="ade-ix-search">
-                  <MagnifyingGlass size={13} />
-                  <input
-                    type="search"
-                    value={query}
-                    placeholder="Search servers"
-                    aria-label="Search MCP servers"
-                    data-mcp-search=""
-                    onChange={(event) => setQuery(event.target.value)}
-                  />
-                </label>
-              ) : null}
-              <button
-                type="button"
-                className="ade-modern-btn"
-                data-tone="primary"
-                disabled={!ready}
-                onClick={() => setAdding(true)}
-                data-mcp-add=""
-              >
-                <Plus size={12} weight="bold" /> Add
-              </button>
-            </span>
-          )}
+        <section
+          id="mcp-servers"
+          data-settings-anchor="mcp-servers"
+          data-settings-group="In your account"
+          className="ade-ap-section"
         >
+          {registry.servers.length > 0 || registry.found.length > 0 || needle ? (
+            <label className="ade-ix-search">
+              <MagnifyingGlass size={13} />
+              <input
+                type="search"
+                value={query}
+                placeholder="Search servers"
+                aria-label="Search MCP servers"
+                data-mcp-search=""
+                onChange={(event) => setQuery(event.target.value)}
+              />
+            </label>
+          ) : null}
           {registry.servers.length > 0 && filteredServers.length === 0 ? (
             <div className="ade-mcp-empty" data-mcp-search-empty="">No server matches &ldquo;{query.trim()}&rdquo;.</div>
           ) : registry.servers.length === 0 ? (
@@ -291,20 +306,20 @@ export function McpServersSection({
                   scopes={scopes}
                   readOnly={!ready}
                   signingIn={signingIn === server.name}
-                  onOpen={() => onOpenServer(mcpServerPageId(server))}
+                  onOpen={() => onOpenServer(mcpServerPageId(server), server.name)}
                   onSignIn={() => void handleSignIn(server)}
                 />
               ))}
             </div>
           )}
           <McpPager total={filteredServers.length} page={serversShown.page} pages={serversShown.pages} onPage={setServerPage} label="Servers in your account" />
-        </ModernSection>
+        </section>
 
         <ModernSection
           group="Found on this computer"
           anchor="mcp-found"
-          title={`Found on this computer, not in ${BRAND.NAME}`}
-          hint="From your provider tools' own settings. Choose which computers get each server when importing."
+          title="Managed by other tools"
+          hint={`These tools keep their own settings. Importing makes a separate ${BRAND.NAME} connection. Check which source you choose.`}
           actions={(
             <button type="button" className="ade-modern-btn" data-variant="ghost" disabled={registry.phase === "loading"} onClick={() => void registry.reload()}>
               <ArrowClockwise size={13} /> Check again
@@ -317,12 +332,12 @@ export function McpServersSection({
                 ? "Loading…"
                 : registry.found.length > 0
                   ? <>Nothing found here matches &ldquo;{query.trim()}&rdquo;.</>
-                  : `Nothing here that ${BRAND.NAME} does not already have.`}
+                  : "No provider configurations found."}
             </div>
           ) : (
             <div className="ade-modern-rows" data-mcp-found-list="">
               {foundShown.rows.map((server) => (
-                <div key={server.name} className="ade-mcp-found-row" data-mcp-found={server.name}>
+                <div key={`${server.name}:${server.providers.join(",")}`} className="ade-mcp-found-row" data-mcp-found={server.name}>
                   <div className="ade-mcp-found-main">
                     <div className="ade-mcp-head">
                       <span className="ade-mcp-name">{server.name}</span>
@@ -360,13 +375,14 @@ export function McpServersSection({
 
       {adding ? (
         <McpServerDialog
+          index={registry.index}
           editing={null}
           existingNames={registry.servers.map((server) => server.name)}
           heldSecretKeys={registry.check?.heldSecretKeys ?? null}
           scopes={scopes}
           onClose={() => setAdding(false)}
-          onSave={async (server, secrets) => {
-            const error = await registry.saveServer(server, secrets, "create");
+          onSave={async (server, secrets, choice) => {
+            const error = await registry.saveServer(server, secrets, "create", { choice });
             if (error) return error;
             showToast({
               tone: "success",
@@ -385,7 +401,7 @@ export function McpServersSection({
           if (!next && !importBusy) setImporting(null);
         }}
         title={importing ? `Import ${importing.name}` : "Import MCP server"}
-        description={importing ? `Choose which computers and projects should receive ${importing.name} and its credentials.` : undefined}
+        description="Select which computers receive credentials and which projects can use the tools."
         size="sm"
         dismissible={!importBusy}
         testId="mcp-import-dialog"
@@ -394,7 +410,7 @@ export function McpServersSection({
             <Button size="md" variant="ghost" casing="sentence" disabled={importBusy} onClick={() => setImporting(null)}>
               Cancel
             </Button>
-            <Button size="md" variant="primary" casing="sentence" disabled={importBusy || !importing} onClick={() => void confirmImport()}>
+            <Button size="md" variant="primary" casing="sentence" disabled={importBusy || !importing || !canImport} onClick={() => void confirmImport()}>
               {importBusy ? "Importing…" : "Import"}
             </Button>
           </>
@@ -414,16 +430,13 @@ export function McpServersSection({
               <McpSecretWarnings server={importing} compact />
             </div>
 
-            <McpComputersGrid
-              value={importWhere}
-              machines={scopes.machines}
-              loading={scopes.machinesLoading}
-              disabled={importBusy}
-              onChange={setImportWhere}
-            />
-
             <ModernRows>
-              <ProjectScopeRow
+              <ModernRow title="Connection name" hint="Unique name agents use for these tools."
+                control={<input className="kit-input" aria-label="Connection name" data-ph-mask="" maxLength={64} value={importName}
+                  disabled={importBusy} onChange={(e) => setImportName(e.target.value)} />} />
+              <IntegrationScopeRows
+                where={importWhere}
+                onChangeWhere={setImportWhere}
                 projects={importProjects}
                 scopes={scopes}
                 inDialog
@@ -431,7 +444,10 @@ export function McpServersSection({
                 disabled={importBusy}
                 onChangeProjects={setImportProjects}
               />
+              {proposed && !review.choice ? <McpProjectExceptions server={proposed}
+                projects={importProjects} scopes={scopes} index={registry.index} /> : null}
             </ModernRows>
+            {review.controls}
 
             {importError ? (
               <Banner layout="inline" model={{ id: "mcp-import-error", tone: "error", title: importError }} />
@@ -475,19 +491,10 @@ function CompactServerRow({
   const projects = normalizeProjectsScope(server.projects ?? DEFAULT_PROJECTS_SCOPE);
 
   const state = mcpRegistryState(server, registry.off, launchScopeFromContext(registry.context));
-  const remote = server.transport !== "stdio";
   const status = mcpServerStatus(server, registry);
-  const statusView = mcpServerStatusView(status);
-  const wantsSignIn = state === "on" && mcpStatusWantsSignIn(status);
-
-  const badge = useMemo(() => {
-    if (signingIn) return { tone: "checking" as const, label: "Waiting for sign-in…" };
-    if (state !== "on") return { tone: state === "off-account" ? "warn" as const : "neutral" as const, label: STATE_LABEL[state] };
-    if (remote && status.kind !== "missing-key") {
-      return { tone: status.kind === "checking" ? "checking" as const : statusView.tone, label: statusView.label };
-    }
-    return { tone: "ok" as const, label: STATE_LABEL.on };
-  }, [remote, signingIn, state, status.kind, statusView.label, statusView.tone]);
+  const web = isWebClientMode();
+  const badge = mcpAccountStatus(state, status, signingIn, web, scopes.currentProject?.name);
+  const wantsSignIn = !web && state === "on" && mcpStatusWantsSignIn(status);
 
   const scopeSummary = useMemo(() => {
     const parts: string[] = [mcpServerTargetLine(server, { compact: true })];
@@ -524,7 +531,7 @@ function CompactServerRow({
         </span>
         <span className="ade-mcp-list-status" data-tone={badge.tone}>
           <i className="ade-ig-dot" data-tone={badge.tone} aria-hidden />
-          <span>{badge.label}</span>
+          <span title={badge.text}>{badge.text}</span>
         </span>
       </button>
       {wantsSignIn ? (
@@ -532,10 +539,10 @@ function CompactServerRow({
           type="button"
           className="ade-modern-btn ade-mcp-list-signin"
           data-tone="primary"
-          disabled={readOnly || signingIn}
-          onClick={onSignIn}
+          disabled={readOnly && !signingIn}
+          onClick={signingIn ? () => registry.cancelSignIn(server.name) : onSignIn}
         >
-          {signingIn ? "Waiting…" : "Sign in"}
+          {signingIn ? "Cancel sign-in" : "Sign in"}
         </button>
       ) : null}
       <button type="button" className="ade-mcp-list-open-caret" aria-label={`Open ${server.label || server.name}`} onClick={onOpen}>

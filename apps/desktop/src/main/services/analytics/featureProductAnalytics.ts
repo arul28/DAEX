@@ -40,7 +40,6 @@ export type FeatureAnalyticsAction =
   | "account_signed_out"
   | "default_selected"
   | "balance_changed"
-  | "auto_start_changed"
   | "subagent_cache_changed"
   | "main_cache_changed"
   | "extra_usage_stop_changed"
@@ -215,7 +214,6 @@ type ProviderAccountAnalyticsAction = Extract<
   | "account_signed_out"
   | "default_selected"
   | "balance_changed"
-  | "auto_start_changed"
   | "subagent_cache_changed"
   | "extra_usage_stop_changed"
   | "main_cache_changed"
@@ -722,9 +720,6 @@ export function captureProviderAccountSettingsChange(
   const { settings, provider, instanceId } = args;
   if (typeof settings.smartBalance === "boolean") {
     capture("balance_changed", settings.smartBalance ? "enabled" : "disabled", provider);
-  }
-  if (typeof settings.autoStartWindows === "boolean") {
-    capture("auto_start_changed", settings.autoStartWindows ? "enabled" : "disabled", provider);
   }
   if (!instanceId || provider !== "claude") return;
   if (Object.hasOwn(settings, "subagentPromptCacheTtl")) {

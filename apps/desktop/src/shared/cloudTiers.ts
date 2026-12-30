@@ -113,6 +113,13 @@ export function cloudSizeIdOf(value: unknown): CloudSizeId | null {
   return shape && (tierOfOwnShape(shape) ?? ownSizeIdOf(shape));
 }
 
+/** Accept canonical shapes and the familiar spelling variants of named tiers. */
+export function cloudRunnerSizeId(value: string): CloudSizeId | null {
+  const word = value.trim().toLowerCase();
+  const compact = word.replace(/[\s-]+/g, "");
+  return isCloudTierId(compact) ? compact : cloudSizeIdOf(word);
+}
+
 /**
  * The tier nearest to a size, for a field that must hold one of the four: its
  * own, else the biggest of its kind with no more memory, else that kind's

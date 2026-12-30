@@ -15,7 +15,10 @@ struct BotMovePage: View {
   @State private var error: String?
   @State private var note: String?
   @State private var cloudSizeId = cloudDefaultStartSizeId
+  /// Chosen for this move, and saved with it.
+  @State private var useKeyThere = false
   @ObservedObject private var cloudStore = AccountCloudStore.shared
+  @ObservedObject private var cloudLaunches = AccountCloudLaunchStore.shared
 
   private var choices: [BotHomeChoice] {
     fixtureHomes ?? syncPublishes.service.botHomeChoices(fleet: machineFleet).filter { $0.live || $0.isCloud }
@@ -40,6 +43,16 @@ struct BotMovePage: View {
   private var picked: BotHomeChoice? {
     choices.first { $0.id == pickedId && !isCurrent($0) && $0.refusal == nil }
   }
+
+  /// Its model as it would move, with the key chosen here.
+  private var movingBrain: BotBrain? {
+    guard var brain = bot.brain else { return nil }
+    if useKeyThere, BotRegistry.nativeProvider(modelId: brain.modelId) != nil { brain.useApiKey = true }
+    return brain
+  }
+
+  /// Whether that model can run on DAEX Cloud; open for any other destination.
+  private var cloudRoute: BotCloudRoute { picked?.isCloud == true ? BotCloudKeys.route(movingBrain) : .open }
 
   private var currentName: String {
     choices.first(where: isCurrent)?.name ?? (bot.home?.isCloud == true ? Brand.cloudName : "Current")
@@ -103,6 +116,10 @@ struct BotMovePage: View {
         }
       }
 
+      if cloudRoute != .open {
+        BotCloudKeyNotice(route: cloudRoute, disabled: busy, isFixture: model.isFixture) { useKeyThere = true }
+      }
+
       if bot.home?.isCloud == true {
         ADESettingsSection("Size", hint: bot.home?.isUnmadeCloud == true && syncPublishes.service.cloudComputersKnown && bot.cloudComputer(in: syncPublishes.service.cloudServerInstances) == nil ? "Its computer starts with your first message." : nil) {
           BotCloudSizeRow(bot: bot)
@@ -123,7 +140,7 @@ struct BotMovePage: View {
           }
         }
         .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true, brand: tint))
-        .disabled(picked == nil || busy || (picked?.isCloud == true && keptComputer == nil && (!syncPublishes.service.cloudComputersKnown || cloudStore.startRefusal(cloudStartSize(tierId: cloudSizeId)) != nil)))
+        .disabled(picked == nil || busy || cloudRoute.refusal != nil || (picked?.isCloud == true && keptComputer == nil && (!syncPublishes.service.cloudComputersKnown || cloudStore.startRefusal(cloudStartSize(tierId: cloudSizeId)) != nil)))
       }
     }
   }
@@ -134,6 +151,7 @@ struct BotMovePage: View {
     let tint = bot.look.tintColor
     return Button {
       pickedId = choice.id
+      useKeyThere = false
       ADEHaptics.light()
     } label: {
       HStack(spacing: 12) {
@@ -177,7 +195,7 @@ struct BotMovePage: View {
 
   @MainActor
   private func move() async {
-    guard let picked, !busy, !model.isFixture else { return }
+    guard let picked, !busy, !model.isFixture, cloudRoute.refusal == nil else { return }
     busy = true
     error = nil
     defer { busy = false }
@@ -200,7 +218,12 @@ struct BotMovePage: View {
       _ = try? await syncPublishes.service.botsCall(bot, method: "flushAccountCopy")
     }
     do {
-      try await store.write(BotRegistryWrite(part: .home, botId: bot.id, value: next.json))
+      var writes = [BotRegistryWrite(part: .home, botId: bot.id, value: next.json)]
+      // Send the destination and the key chosen for it in one account write.
+      if next.isCloud, useKeyThere, let movingBrain {
+        writes.append(BotRegistryWrite(part: .brain, botId: bot.id, value: movingBrain.json))
+      }
+      try await store.write(writes, expecting: bot)
     } catch let failure {
       error = failure.localizedDescription
       return

@@ -42,7 +42,8 @@ import {
 import { BRAND } from "../../desktop/src/shared/brand";
 import { accountRepoScopeKey } from "../../desktop/src/shared/accountSettingsScope";
 import { accountProjectOrigins } from "../../desktop/src/shared/accountProject";
-import { botChatPinId, defaultBotLookFor, firstFreeBotSkin, newBotId, normalizeBotName, parseBotPinId } from "../../desktop/src/shared/botRegistry";
+import { DEFAULT_API_CREDENTIAL_ID } from "../../desktop/src/shared/types/apiCredentials";
+import { botBrainNativeProvider, keepBotApiKey, botChatPinId, defaultBotLookFor, firstFreeBotSkin, newBotId, normalizeBotName, parseBotPinId } from "../../desktop/src/shared/botRegistry";
 import {
   BOT_ANIMALS,
   BOT_ASK_MAX_TEXT_CHARS,
@@ -83,7 +84,7 @@ export const SCOUTS_HELP_BODY = `  ${BRAND.BOTS_NAME}: the person's permanent he
     $ daex scouts rename <id|name> --name "…"
     $ daex scouts look <id|name> [--animal <a>] [--skin <s>]
     $ daex scouts project <id|name> [<repo|name>] [--main] | --none
-    $ daex scouts brain <id|name> --model <id> [--effort <level>]
+    $ daex scouts model <id|name> --model <id> [--effort <level>] [--use-api-key]
     $ daex scouts home <id|name> this|<machine>|cloud Move it to another computer
     $ daex scouts mute | unmute <id|name>            No sound, push or unread badge ("needs you" stays)
     $ daex scouts adopt <chat-id> --name "…"         Make a chat on this computer a ${BRAND.BOT_NOUN} (the person's terminal)
@@ -95,6 +96,13 @@ export const SCOUTS_HELP_BODY = `  ${BRAND.BOTS_NAME}: the person's permanent he
   A name that two ${BRAND.BOTS_NOUN} share is refused; use the id.
   \`show\` prints the ${BRAND.BOT_NOUN}'s chat id, so \`daex chat read <chat>\` works on it.
   \`pin\` takes a ${BRAND.BOT_NOUN} or a chat's id (a chat on this computer, or --machine's); \`list\` shows the pins.
+  \`home\` moves a ${BRAND.BOT_NOUN}; \`model\` (alias \`brain\`) sets its model. No one command does both.
+  For a Claude or ChatGPT/Codex subscription, choose another provider's model first.
+  Run daex scouts home <id|name> cloud. After the move, choose the native model again with
+  daex scouts model <id|name> --model <id> --use-api-key to use the saved ${BRAND.CLOUD_NAME} key.
+  API usage is billed separately. A selected key stays selected within the same provider.
+  A ${BRAND.BOT_NOUN} runs only on a model whose chat takes a new message mid-turn: \`model\` refuses any other and
+  names the providers that can run one. A model its home doesn't offer is refused with the list it can run.
   A first message that reads as the person's own comes only from the person, in ${BRAND.NAME}:
   \`create --job\` sends the job as an ask from this terminal.
   Writes need the person's terminal. Inside a chat, a ${BRAND.BOT_NOUN} uses its own tools
@@ -164,6 +172,7 @@ function scoutRow(bot: BotSummary): JsonObject {
     homeName: homeText(bot.home),
     project: projectText(bot.project),
     model: bot.brain?.modelId ?? null,
+    useApiKey: bot.brain?.useApiKey === true,
     effort: bot.brain?.reasoningEffort ?? null,
     muted: bot.muted,
     status: statusWord(bot),
@@ -283,7 +292,9 @@ function homeSteps(choice: HomeChoice, ref?: string): InvocationStep[] {
     return [
       { key: "devices", method: "sync.listDevices", optional: true, timeoutMs: 10_000 },
       { key: "accountProjects", method: "projects.accountList", optional: true, timeoutMs: 10_000, skipWhen: ctoOnly },
-      { key: "accountMachines", method: "account.call", params: { action: "listMachines", args: {} }, optional: true, timeoutMs: 15_000, skipWhen: ctoOnly },
+      // A paired device may itself be a Cloud computer. Only the directory
+      // can tell, so don't classify it by the display name or hostname.
+      { key: "accountMachines", method: "account.call", params: { action: "listMachines", args: {} }, optional: true, timeoutMs: 15_000 },
     ];
   }
   return [];
@@ -304,8 +315,8 @@ function unwrapAnswer(value: unknown): unknown {
  */
 function assertHomeHasProject(bot: BotSummary, home: BotHome, choice: HomeChoice, values: JsonObject): void {
   const project = bot.project;
-  if (bot.kind !== "cto" || home.kind !== "machine" || !project) return;
-  const where = choice.kind === "this" ? "This computer" : home.name;
+  if (bot.kind !== "cto" || choice.kind === "cloud" || !project) return;
+  const where = choice.kind === "this" ? "This computer" : home.name ?? BRAND.CLOUD_NAME;
   const refuse = (): never => {
     throw new CliToolError(
       `${where} has no checkout of ${project.name}, so ${bot.name} can't live there. Open the project on that computer first, or pick one that has it.`,
@@ -369,7 +380,15 @@ function homeFrom(choice: HomeChoice, values: JsonObject, at: string): BotHome {
     );
   }
   const device = matches[0]!;
-  return { kind: "machine", deviceId: asString(device.deviceId)!, name: asString(device.name) ?? choice.name, hostname: asString(device.lastHost), chosenAt: at };
+  const deviceId = asString(device.deviceId)!;
+  const name = asString(device.name) ?? choice.name;
+  const directory = unwrapAnswer(values.accountMachines);
+  const machine = isRecord(directory) && directory.state === "ok" && Array.isArray(directory.machines)
+    ? directory.machines.find((entry) => isRecord(entry) && entry.deviceId === deviceId) : null;
+  if (isRecord(machine) && (machine.cloud === true || isRecord(machine.cloud))) {
+    return { kind: "cloud", instanceId: null, deviceId, machineKey: asString(machine.machineKey), name, chosenAt: at };
+  }
+  return { kind: "machine", deviceId, name, hostname: asString(device.lastHost), chosenAt: at };
 }
 
 /* ── list / show / status ── */
@@ -438,7 +457,7 @@ function buildShowPlan(args: string[]): CliPlan {
           ? { sessionId: asString(summary.sessionId), status: asString(summary.status), modelId: asString(summary.modelId), title: asString(summary.title) }
           : null,
         ...(failedStep(values.summary) ? { liveError: failedStep(values.summary) } : {}),
-        next: `daex chat read ${asString(summary?.sessionId) ?? row.chatSessionId ?? "<chat>"} reads its chat (on its home's brain).`,
+        next: `daex chat read ${asString(summary?.sessionId) ?? row.chatSessionId ?? "<chat>"} reads its chat (on its home).`,
       };
     },
     formatText: (result) => {
@@ -645,6 +664,7 @@ function buildMutePlan(args: string[], muted: boolean): CliPlan {
 }
 
 function buildHomePlan(args: string[]): CliPlan {
+  if (readFlag(args, ["--use-api-key"])) throw new CliUsageError("Use --use-api-key with daex scouts model after moving the scout.");
   const flagged = readValue(args, ["--home", "--to"]);
   const ref = needRef(args, "home");
   const choice = readHomeChoice(flagged ?? firstStandalonePositional(args));
@@ -673,10 +693,11 @@ function modelIdsOf(value: unknown): Array<{ id: string; efforts: string[] }> {
 }
 
 function buildBrainPlan(args: string[]): CliPlan {
+  const chooseCloudKey = readFlag(args, ["--use-api-key"]);
   const model = readValue(args, ["--model", "--model-id"])?.trim() || null;
   const effort = readValue(args, ["--effort", "--reasoning-effort"])?.trim() || null;
   const ref = needRef(args, "brain");
-  if (!model) throw new CliUsageError("scouts brain needs --model <id> (daex scouts brain <scout> --model <id> [--effort <level>]).");
+  if (!model) throw new CliUsageError("Name the scout's model with --model <id>: daex scouts model <scout> --model <id> [--effort <level>].");
   const check = (values: JsonObject): { id: string; efforts: string[] } => {
     const error = failedStep(values.models);
     if (error) {
@@ -711,12 +732,23 @@ function buildBrainPlan(args: string[]): CliPlan {
   };
   return {
     kind: "execute",
-    label: "scouts brain",
+    label: "scouts model",
     ...WRITE_PLAN,
     steps: [
       listStep,
       routeStep("models", ref, "chat.models", () => ({}), true, 20_000),
-      { ...writeStep("result", (bot, values) => ({ part: "brain", botId: bot.id, value: { modelId: check(values).id, reasoningEffort: effort } }), ref), optional: true },
+      { ...writeStep("result", (bot, values) => {
+        const id = check(values).id;
+        if (chooseCloudKey && (bot.home?.kind !== "cloud" || !botBrainNativeProvider(id))) {
+          throw new CliUsageError(`--use-api-key requires a native Claude or Codex model on a scout already on ${BRAND.CLOUD_NAME}.`);
+        }
+        const useKey = chooseCloudKey || keepBotApiKey(bot.brain, id);
+        return { part: "brain", botId: bot.id, value: {
+          modelId: id, reasoningEffort: effort,
+          ...(useKey ? { useApiKey: true as const } : {}),
+          ...(useKey && bot.home?.kind === "cloud" ? { cloudOnly: true as const } : {}),
+        } };
+      }, ref), optional: true },
       // A home that answers moves the live chat now (as the settings page does); else its next ensure reads the row.
       routeStep("identity", ref, "updateIdentity", () => ({}), true, 15_000),
       routeStep("session", ref, "chat.updateSession", () => ({}), true, 15_000),
@@ -725,12 +757,18 @@ function buildBrainPlan(args: string[]): CliPlan {
       return {
         ...step,
         // A home that didn't answer the models read won't take a live change either.
-        skipWhen: (values: JsonObject) => Boolean(failedStep(values.result)) || !values.result || Boolean(failedStep(values.models)),
+        skipWhen: (values: JsonObject) => Boolean(failedStep(values.result)) || !values.result || Boolean(failedStep(values.models))
+          || (step.key === "session" && Boolean(failedStep(values.identity))),
         params: (values: JsonObject) => {
           const bot = resolveScoutRef(registryOf(values.list).bots, ref);
           const id = check(values).id;
-          return step.key === "identity"
-            ? { botId: bot.id, method: "updateIdentity", args: { patch: { modelPreferences: { modelId: id, reasoningEffort: effort } } } }
+          const keepKey = chooseCloudKey || keepBotApiKey(bot.brain, id);
+          if (step.key === "identity") {
+            const modelPreferences = { modelId: id, reasoningEffort: effort, ...(keepKey ? { credentialId: DEFAULT_API_CREDENTIAL_ID } : {}) };
+            return { botId: bot.id, method: "updateIdentity", args: { patch: { modelPreferences } } };
+          }
+          return keepKey || bot.brain?.useApiKey
+            ? { botId: bot.id, method: "ensureSession", args: {} }
             : { botId: bot.id, method: "chat.updateSession", args: { modelId: id, reasoningEffort: effort } };
         },
       };
@@ -740,19 +778,20 @@ function buildBrainPlan(args: string[]): CliPlan {
       const id = check(values).id;
       const error = failedStep(values.result);
       if (error) writeRefusalHint(new Error(error));
-      const live = !failedStep(values.identity) && values.identity !== undefined;
+      const live = !failedStep(values.identity) && values.identity !== undefined && !failedStep(values.session) && values.session !== undefined;
       const homeOff = failedStep(values.models);
       return {
         id: bot.id,
         name: bot.name,
         modelId: id,
         reasoningEffort: effort,
+        useApiKey: chooseCloudKey || keepBotApiKey(bot.brain, id),
         appliedNow: live,
         message: live
           ? `${bot.name} now runs ${id}${effort ? ` (${effort})` : ""}, from its next turn.`
           : homeOff
             ? `Saved: ${bot.name} runs ${id}${effort ? ` (${effort})` : ""}. Its home isn't reachable now (${homeOff}); it starts its chat on this model (a new ${BRAND.CLOUD_NAME} computer reads it when it boots). Checked against this build's models, not its home's sign-ins.`
-            : `Saved: ${bot.name} runs ${id}${effort ? ` (${effort})` : ""}. Its home didn't take it now (${failedStep(values.identity) ?? "no answer"}); it applies when that home next opens its chat.`,
+            : `Saved: ${bot.name} runs ${id}${effort ? ` (${effort})` : ""}. Its home didn't take it now (${failedStep(values.identity) ?? failedStep(values.session) ?? "no answer"}); it applies when that home next opens its chat.`,
       };
     },
     formatText: (result) => (isRecord(result) ? String(result.message) : ""),

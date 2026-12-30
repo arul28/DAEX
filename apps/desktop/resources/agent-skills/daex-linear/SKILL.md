@@ -5,18 +5,14 @@ description: "Any Linear issue, including chat/lane launch: read issue, comments
 
 # DAEX Linear
 
-DAEX was called ADE: the CLI is `daex`, and `ade …` still works the same (older transcripts and prompts use it).
+DAEX was called ADE: the CLI is `daex`, and `ade …` still works the same.
 
 ## What you have
 
 If DAEX launched you on a Linear issue, that issue lives in **DAEX's Linear
 connection** and you can both **read and write** it through the `daex linear`
-CLI. You do not hold a Linear token and you do not need one: every `daex linear`
-command routes over the DAEX daemon to the desktop runtime, which owns the Linear
-credentials. The daemon does the authenticated Linear API call on your behalf.
-
-You do **not** need to know how you were launched, what mode you are in, or how
-the issue got attached. You have a task, an attached issue, and these commands.
+CLI. You do not hold a Linear token and you do not need one: DAEX makes the
+authenticated Linear call for you.
 
 If a `daex linear` command answers "Linear is not connected", do not ask for
 an API key in chat. If the person asked for Linear, run
@@ -31,7 +27,7 @@ workspace, and it keeps the issue's DAEX links and sync state consistent.
 
 ## Knowing which issue is yours
 
-When DAEX attaches an issue to your session it injects two environment variables:
+When DAEX attaches an issue to your session it injects these environment variables:
 
 - `DAEX_LINEAR_ISSUE_IDS` — comma-separated identifiers of every attached issue,
   e.g. `ENG-431,ENG-440`. The first one is your primary issue.
@@ -103,7 +99,7 @@ These move the issue forward through DAEX's Linear connection — no API key. Ea
 takes an optional leading issue id; omit it to target your attached issue.
 
 ```bash
-daex linear set-state ENG-431 <state-id>          # move workflow state (e.g. In Progress, Done)
+daex linear set-state ENG-431 "In Progress"       # move workflow state
 daex linear comment "Pushed a fix, CI is running" # comment on your attached issue
 daex linear comment ENG-431 "Done — see PR #123"  # comment on a specific issue
 daex linear assign me                             # assign to the connected user
@@ -206,18 +202,14 @@ Two commands outside the `daex linear` surface also attach an issue:
 
 ## What lands where
 
-An `daex linear comment` is the issue's status channel — it is what reviewers and
-the issue's watchers see, and it is visible to people who never open DAEX. The
-workflow state you set with `set-state` is what shows in the team's board.
-Neither is inferred from your DAEX activity; if you do not write them, the issue
+Reviewers and watchers see your `daex linear comment`; the team's board shows
+the state you set. DAEX infers neither: if you do not write them, the issue
 does not move.
 
-`set-state` takes a workflow state id, and the valid states are per-team, so
-resolve the id with `daex linear picker-data --text` rather than assuming a
-Done/In Review convention.
+State names differ per team, so read them with `daex linear picker-data --text`
+rather than assuming a Done/In Review convention.
 
 ## Discovery
 
 Run `daex help linear` for the full flag set, or `daex linear --help`. If `daex` is
-not on PATH, see the **daex-cli-control-plane** skill for the fallback resolution
-order (`$DAEX_CLI_PATH`, `$DAEX_CLI_BIN_DIR/ade`, or `node apps/ade-cli/dist/cli.cjs`).
+not on PATH, see **daex-cli-control-plane** "Fallback path".

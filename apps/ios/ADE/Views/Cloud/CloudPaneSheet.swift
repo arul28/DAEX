@@ -218,13 +218,9 @@ struct CloudSettingsPage: View {
   }
 }
 
-/// A cloud lane's "Manage computer": the same `CloudMachineScreen` as ADE
-/// Cloud's dashboard, for one computer. It shows the computer's state, size,
-/// disk and last run; opens the lane's work (at rest when the computer is
-/// asleep); sleeps or wakes it; changes its size; frees its computer (the
-/// lane stays); clears its caches; deletes the lane (with its computer, from
-/// the account, no wake); and downloads the lane's saved work. All of it
-/// works with no computer of the person's own.
+/// The page of a computer that holds no lane, as a sheet: a scout's, or one
+/// that a chat borrowed. The same `CloudMachineScreen` as on the dashboard. A
+/// lane's computer is a tab of Manage lane (`LaneManageSheet`).
 struct CloudLaneManageSheet: View {
   @StateObject private var store: CloudPaneStore
   let instanceId: String
@@ -326,7 +322,9 @@ final class CloudPaneStore: ObservableObject {
     // The last known state at once (the app's own account read and computer
     // list, both from the account server); `load` reads the page again.
     account = AccountCloudStore.shared.account
-    let known = syncService.cloudServerInstances.filter { !$0.isGone }.compactMap(cloudPhoneMachine(from:))
+    let known = syncService.cloudServerInstances
+      .filter { !$0.isGone }
+      .compactMap(cloudPhoneMachine(from:))
     if !known.isEmpty {
       machines = Self.ordered(known, now: now)
       selectedId = machines.first?.instanceId
@@ -361,10 +359,15 @@ final class CloudPaneStore: ObservableObject {
   func machine(_ id: String) -> CloudPhoneMachine? { machines.first { $0.instanceId == id } }
 
   /// Display name for a computer on the Cloud page: for a borrowed computer,
-  /// uses its borrowing chat's title when this phone knows it.
+  /// uses its borrowing chat's or lane's title when this phone knows it.
   func displayName(for machine: CloudPhoneMachine) -> String {
-    let chatTitle = machine.runnerChatId.flatMap { syncService.cloudChatTitle(chatId: $0) }
-    return machine.displayName(chatTitle: chatTitle)
+    let ownerTitle: String?
+    if machine.runnerLaneId != nil {
+      ownerTitle = "Borrowed by \(syncService.cloudLaneName(laneId: machine.runnerLaneId) ?? "a lane")"
+    } else {
+      ownerTitle = machine.runnerChatId.flatMap { syncService.cloudChatTitle(chatId: $0) }
+    }
+    return machine.displayName(chatTitle: ownerTitle)
   }
 
   /// The sizes the account is offered.
@@ -427,7 +430,8 @@ final class CloudPaneStore: ObservableObject {
       // summary, which the page shows with fewer facts.
       let list = try await syncService.cloudRead("list", args: ["detail": "full"], as: CloudPhoneList.self)
       now = Date()
-      machines = Self.ordered(list.machines, now: now)
+      let current = list.machines
+      machines = Self.ordered(current, now: now)
       CloudLaneComputerLabels.note(list.machines)
       account = list.account
       if selectedId == nil || machine(selectedId!) == nil { selectedId = machines.first?.instanceId }
@@ -648,8 +652,11 @@ final class CloudPaneStore: ObservableObject {
 
   func wake(_ machine: CloudPhoneMachine) async {
     stoppedByYou.remove(machine.instanceId)
-    // The person's own Wake or Start (the computer's screen): Pricing v3 counts it as use.
-    await cloudNotePersonStart(instanceId: machine.instanceId)
+    // The person's own Wake or Start (the computer's screen): Pricing v3 counts it as use,
+    // unless a chat on a cloud computer itself borrowed this one (no ad pays for it).
+    if !machine.borrowedByCloudChat {
+      await cloudNotePersonStart(instanceId: machine.instanceId)
+    }
     if writesThroughComputer { return await run("wake", on: machine) }
     await act(on: machine) { client in
       try await client.start(instanceId: machine.instanceId)
@@ -682,42 +689,14 @@ final class CloudPaneStore: ObservableObject {
       return
     }
     await act(on: machine, title: "Deleted \(displayName(for: machine))", gone: true) { client in
-      try await cloudDeleteComputer(instanceId: machine.instanceId, machineKey: machine.machineKey, isBorrowed: machine.isBorrowed, client: client)
+      await cloudDeleteComputer(
+        instanceId: machine.instanceId,
+        machineKey: machine.machineKey,
+        isBorrowed: machine.isBorrowed,
+        laneOwned: machine.runnerLaneId != nil,
+        client: client
+      )
     }
-  }
-
-  /// "Keep the lane, free its computer": the work is pushed, the computer
-  /// goes, the lane and its chats stay. It takes minutes.
-  func freeComputer(_ machine: CloudPhoneMachine) async {
-    let name = machine.displayName
-    var reason: String?
-    let worked = await act(on: machine, title: CloudComputerActionWords.freed(name, mac: machine.isMac), failureTitle: CloudComputerActionWords.kept(name, mac: machine.isMac), gone: true) { client in
-      let outcome = await client.freeLane(instanceId: machine.instanceId)
-      if !outcome.ok { reason = cloudPhoneWords(outcome.message) }
-      return outcome
-    }
-    freeFailures[machine.instanceId] = worked ? nil : (reason ?? "")
-  }
-
-  /// Computers whose free (push the work, then delete) failed this run, with
-  /// the free's own reason ("" when it gave none): their page offers the
-  /// plain delete, so a computer that can't push (a Mac that can't tell
-  /// whether its agent works) can still go.
-  @Published private(set) var freeFailures: [String: String] = [:]
-
-  /// "Delete anyway" after a failed free: an account delete by the
-  /// computer's id. It never wakes the computer and pushes nothing; the lane
-  /// and its chats stay (the server takes the lane's branch from its row).
-  func deleteWithoutSaving(_ machine: CloudPhoneMachine) async {
-    let what = machine.isMac ? "the Mac of \(machine.displayName)" : "\(machine.displayName)'s computer"
-    let next = machine.isMac ? "Your next message starts a new Mac." : "Your next message makes a new computer."
-    let worked = await act(on: machine, title: "Deleted \(what)", gone: true) { client in
-      guard try await client.deleteInstanceConfirmed(machine.instanceId, keepLane: machine.lane != nil) else {
-        return CloudComputerOutcome(ok: false, message: "\(Brand.cloudName) took the delete but hasn't finished it yet. Check again in a minute; if it is still there, delete it again.")
-      }
-      return CloudComputerOutcome(ok: true, message: machine.lane != nil ? "The lane and its chats stay. \(next)" : "")
-    }
-    if worked { freeFailures[machine.instanceId] = nil }
   }
 
   /// A size of the same kind, now: the computer restarts on it.
@@ -747,7 +726,7 @@ final class CloudPaneStore: ObservableObject {
   /// delete, since the server refuses to keep a lane it doesn't have.
   func deleteHeld(_ machine: CloudPhoneMachine, words: CloudIdleHeldWords) async {
     await act(on: machine, title: words.deletedTitle, gone: true) { client in
-      guard try await client.deleteInstanceConfirmed(machine.instanceId, keepLane: words.hasLane) else {
+      guard try await client.deleteInstanceConfirmed(machine.instanceId, keepLane: words.hasLane, keepChats: !words.hasLane) else {
         return CloudComputerOutcome(ok: false, message: "Try again in a moment.")
       }
       return words.deletedDetail.map { CloudComputerOutcome(ok: true, message: $0) }
@@ -1126,6 +1105,8 @@ func cloudPhoneMachine(from instance: CloudServerInstance) -> CloudPhoneMachine?
   if let usedMilli = instance.usedMilli { object["usedMilli"] = usedMilli }
   if instance.isUpdating { object["updating"] = true }
   if let runnerChatId = instance.runnerChatId { object["runnerChatId"] = runnerChatId }
+  if let runnerLaneId = instance.runnerLaneId { object["runnerLaneId"] = runnerLaneId }
+  if let runnerGeneration = instance.runnerGeneration { object["runnerGeneration"] = runnerGeneration }
   if let runnerProjectOrigin = instance.runnerProjectOrigin { object["runnerProjectOrigin"] = runnerProjectOrigin }
   if let runnerChatInstanceIds = instance.runnerChatInstanceIds { object["runnerChatInstanceIds"] = runnerChatInstanceIds }
   if let botId = instance.botId { object["botId"] = botId }

@@ -33,6 +33,7 @@ import {
 import { createChatLaunchEventCoalescer } from "./useChatLaunchSync";
 import { foundLaunchSnapshot } from "../../shared/cloudChatLaunchFound";
 import { adoptBrainLaunchSnapshot } from "../../shared/cloudLaunchCard";
+import { createDefaultLeadConfig } from "../../shared/lead";
 import {
   buildChatLaunchThreadEvents,
   mergeChatLaunchRows,
@@ -212,6 +213,7 @@ describe("chat launch stand-ins", () => {
 
   it("carries workGroup from a cloud launch record through stand-in rows and older-brain handoff", () => {
     const group = { id: "grp_cloud_perf", name: "Cloud & Repo Perf", icon: "layers" as const };
+    const lead = createDefaultLeadConfig();
     const found = foundLaunchSnapshot({
       launchId: "launch-wg",
       kind: "chat",
@@ -235,7 +237,7 @@ describe("chat launch stand-ins", () => {
           mode: "background",
           launchId: "launch-wg",
           chat: {
-            create: { provider: "claude", model: "anthropic/claude-opus-5-6", workGroup: group },
+            create: { provider: "claude", model: "anthropic/claude-opus-5-6", workGroup: group, lead, orchestrationParentSessionId: "parent-chat" },
             message: { text: "" },
           },
         },
@@ -250,6 +252,8 @@ describe("chat launch stand-ins", () => {
 
     const [row] = mergeChatLaunchRows([], [{ snapshot: adopted }]);
     expect(row?.workGroup).toEqual(group);
+    // A Lead started by another chat is a Lead, under that chat, from its first row.
+    expect(row).toMatchObject({ orchestrationParentSessionId: "parent-chat", spawnKind: "subagent", lead });
 
     // Pending group edits made while booting (rename, dissolve, clear, cancel) apply to stand-in rows immediately.
     applyChatLaunchSnapshot(BINDING_A, adopted);

@@ -31,6 +31,8 @@ import {
 import type { createSessionService } from "../sessions/sessionService";
 import { getErrorMessage } from "../shared/utils";
 import { isMovedAwayChatError } from "../../../shared/crossMachineMoveLock";
+import { AdeExpectedError } from "../../../shared/expectedError";
+import { LEAD_STAYS_OPEN_MESSAGE, withoutLeadSettleAndSnooze } from "../../../shared/lead";
 import { readObjectActionArg, requireNonEmptyString } from "./actionArgs";
 
 /* ──────────────────────────────────────────────────────────────────────────
@@ -508,6 +510,8 @@ async function restoreBoardMoveSnapshot(
     attention: stillOurs("attentionRequestedAt", "attentionSource", "pendingInputItemId"),
     snooze: stillOurs("snoozedUntil"),
   };
+  // It became a Lead inside the window: what it had settled or snoozed is gone.
+  if (liveRow?.lead) before = withoutLeadSettleAndSnooze({ ...before, lead: true });
   // The two lifecycle writes clear each other (a settle drops the attention
   // columns, an attention request drops the settle), so a group that is still
   // "ours" can still reach a newer fact through the other one's side door. The
@@ -574,6 +578,7 @@ async function restoreBoardMoveSnapshot(
  * it without a cast at every call site.
  */
 export type BoardMoveChatService = {
+  listPendingInputs?(args: { sessionId: string }): { requests: { blocking?: boolean }[] } | Promise<{ requests: { blocking?: boolean }[] }>;
   messageSession?(args: {
     sessionId: string;
     text: string;
@@ -758,6 +763,7 @@ export function createSessionBoardMoveActions(deps: {
       }
       const rawRow = sessionService.get(sessionId);
       if (!rawRow) throw new Error(`Session '${sessionId}' was not found.`);
+      if (to === "done" && rawRow.lead) throw new AdeExpectedError(LEAD_STAYS_OPEN_MESSAGE, "user");
       const chatSummary = await readBoardMoveChatSummary(deps.agentChatService, sessionId);
       const withWake = (session: TerminalSessionSummary): TerminalSessionSummary => boardMoveRow(session, chatSummary);
       const row = withWake(rawRow);
@@ -779,7 +785,12 @@ export function createSessionBoardMoveActions(deps: {
       //
       // With no chat service (or an older one with no summary reader) there is
       // nothing to ask, and the move proceeds as it did before.
-      if (to !== "needs_you" && chatSummary?.awaitingInput === true) {
+      const agentCli = Boolean(rawRow.tracked && isTrackedAgentCliToolType(rawRow.toolType));
+      const cliBlocked = agentCli && to !== "needs_you" && (
+        rawRow.attentionSource === "sign_in"
+        || (await deps.agentChatService?.listPendingInputs?.({ sessionId }))?.requests.some((request) => request.blocking !== false)
+      );
+      if (to !== "needs_you" && (chatSummary?.awaitingInput === true || cliBlocked)) {
         return {
           ok: false,
           sessionId,
@@ -831,10 +842,30 @@ export function createSessionBoardMoveActions(deps: {
       if (from === to) {
         return { ok: true, sessionId, from, to, changed: false, moveId: null, undoExpiresAt: null };
       }
+      const refuseLead = () => new AdeExpectedError(LEAD_STAYS_OPEN_MESSAGE, "user");
+      // It can become a Lead while the reads above run.
+      if (to === "done" && rowAfterFlush.lead) throw refuseLead();
       const before = captureBoardMoveSnapshot(rowAfterFlush);
       const moveId = randomUUID();
       const at = new Date().toISOString();
       await applyBoardMoveStatusWrite(sessionService, sessionId, from, to);
+      const written = sessionService.get(sessionId);
+      if (to === "done" && written && !written.settledAt) {
+        // The settle was refused: it became a Lead, or a turn started, while that was checked. What the move took off
+        // comes back, unless something newer is there.
+        if (before.settleOverride && !written.settleOverride && !written.lead) {
+          sessionService.setSettleOverride(sessionId, before.settleOverride);
+        }
+        if (before.attentionRequestedAt && !written.attentionRequestedAt) {
+          sessionService.requestAttention(sessionId, before.attentionMessage, before.attentionSource ?? "agent_explicit");
+          // That wakes the row: a snooze set since the move stays, as in `restoreBoardMoveSnapshot`.
+          if (written.snoozedUntil && !written.lead) {
+            sessionService.snoozeSession(sessionId, written.snoozedUntil, written.snoozedAt ? { snoozedAt: written.snoozedAt } : {});
+          }
+        }
+        if (written.lead) throw refuseLead();
+        return { ok: false, sessionId, from, to, changed: false, moveId: null, undoExpiresAt: null, reason: "turn_running" };
+      }
       // Re-read rather than predict: the write goes through four session-service
       // methods whose own rules (a settle clearing attention, an attention
       // request clearing a settle) decide what actually landed. A reversal
@@ -849,7 +880,6 @@ export function createSessionBoardMoveActions(deps: {
       // agent to tell. Without this a CLI or shell row reached `messageSession`,
       // which refuses non-chat rows, and the card snapped back five seconds
       // after the toast said it had moved.
-      const agentCli = Boolean(rawRow.tracked && isTrackedAgentCliToolType(rawRow.toolType));
       const chatService = deps.agentChatService;
       // A T3 Code copy has no agent to tell; its status still moves.
       const canTellAgent = isLiveChatToolType(rawRow.toolType)

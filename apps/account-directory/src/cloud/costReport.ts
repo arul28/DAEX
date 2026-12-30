@@ -22,6 +22,7 @@ import {
   utcDay,
   type CloudPaidPlanId,
 } from "./plans";
+import { unbilledBuildMicros } from "./phoneBuildMeter";
 import {
   COMP_PLAN_SQL,
   PAID_RULES_SQL,
@@ -217,8 +218,10 @@ export async function refreshCostEstimate(env: CloudEnv, awake: ComputerRow[], n
   `).bind(monthStart, monthStart, monthStart, monthStart, monthStartMs, monthStartMs, monthStart, monthStart, monthStartMs, monthStart, monthStart, monthStart).first<{ compute: number; free_compute: number; gb_days: number; free_gb_days: number; phones: number; free_phones: number; revyl: number; free_revyl: number; mac_upkeep: number; models: number; free_models: number }>();
   // The ADE Cloud iPhone's cost counts too (Revyl's builds with it), and free-plan use toward the free-use cap.
   // A Mac's minutes are in the computer-days; its drive saves and upkeep sessions are DAEX's own cost, no account's use.
-  let micros = (row?.compute ?? 0) + (row?.gb_days ?? 0) * DISK_COST_MICROS_PER_GB_DAY + (row?.phones ?? 0) + (row?.revyl ?? 0) + (row?.mac_upkeep ?? 0) + (row?.models ?? 0);
-  let freeMicros = (row?.free_compute ?? 0) + (row?.free_gb_days ?? 0) * DISK_COST_MICROS_PER_GB_DAY + (row?.free_phones ?? 0) + (row?.free_revyl ?? 0) + (row?.free_models ?? 0);
+  // Builds Revyl's daily bill doesn't show yet count from their own rows, so a day of builds never hides from the cap.
+  const unbilled = await unbilledBuildMicros(env, monthStartMs, now);
+  let micros = unbilled.micros + (row?.compute ?? 0) + (row?.gb_days ?? 0) * DISK_COST_MICROS_PER_GB_DAY + (row?.phones ?? 0) + (row?.revyl ?? 0) + (row?.mac_upkeep ?? 0) + (row?.models ?? 0);
+  let freeMicros = unbilled.freeMicros + (row?.free_compute ?? 0) + (row?.free_gb_days ?? 0) * DISK_COST_MICROS_PER_GB_DAY + (row?.free_phones ?? 0) + (row?.free_revyl ?? 0) + (row?.free_models ?? 0);
   // The stretches running now count as free unless their account is on paid rules now.
   const running = awake.filter((computer) => computer.awake_since != null && computer.awake_since <= now);
   const paid = running.length
@@ -293,7 +296,7 @@ async function alertCostStep(env: CloudEnv, micros: number, limitUsd: number | n
     : `Your free-use cap is $${limitUsd}; it counts free use only and has its own alerts.`;
   const topLines = top.map((row) => `${row.user_id}: ${usd(row.cost)}`);
   const result = await sendCloudEmail(env, {
-    owner: true,
+    owner: true, retryOnFailure: true,
     subject: `DAEX Cloud passed $${step} this month`,
     text: [
       `This month's estimated cost passed $${step}. It is ${usd(micros)} now.`,

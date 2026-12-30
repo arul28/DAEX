@@ -66,7 +66,8 @@ import {
 } from "../../lib/zoom";
 import { syncNativeTitleBar } from "../../lib/windowControlsOverlay";
 import { captureError } from "../../../shared/sentry/capture";
-import { isChunkLoadFailure, withOptionalChunkImport } from "../../lib/staleChunkReload";
+import { withOptionalChunkImport } from "../../lib/staleChunkReload";
+import { SilentErrorBoundary } from "./SilentErrorBoundary";
 import { logRendererDebugEvent } from "../../lib/debugLog";
 import { readLocalSyncStatus } from "../../lib/localSyncStatusReader";
 import { cn } from "../ui/cn";
@@ -439,46 +440,6 @@ const AppShellProjectBannerHooks = React.memo(function AppShellProjectBannerHook
   });
   return null;
 });
-
-/**
- * Error boundary for invisible or optional shell helpers (suggestions, surveys,
- * status slide-outs). Renders `null` on failure so a stale chunk or helper bug
- * never takes down the workspace (ADE-WEB-5 / 1T).
- */
-class SilentErrorBoundary extends React.Component<
-  { name: string; children: React.ReactNode },
-  { hasError: boolean }
-> {
-  state = { hasError: false };
-  private reported = false;
-
-  static getDerivedStateFromError(): { hasError: boolean } {
-    return { hasError: true };
-  }
-
-  componentDidCatch(error: unknown, info: React.ErrorInfo): void {
-    if (isWebClientMode() && isChunkLoadFailure(error)) {
-      logRendererDebugEvent("renderer.silent_shell_chunk_skipped", {
-        component: this.props.name,
-        message: error instanceof Error ? error.message : String(error),
-      });
-      return;
-    }
-    if (this.reported) return;
-    this.reported = true;
-    captureError(error, {
-      handled: true,
-      level: "warning",
-      tags: { boundary: "silent_shell", component: this.props.name },
-      extra: { componentStack: info.componentStack ?? null },
-      fingerprint: ["silent_shell", this.props.name],
-    });
-  }
-
-  render() {
-    return this.state.hasError ? null : this.props.children;
-  }
-}
 
 const AppShellSituationalSuggestions = React.memo(function AppShellSituationalSuggestions({
   projectRoot,

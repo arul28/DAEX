@@ -433,16 +433,6 @@ function ShellConnectionChip({
         />
       )}
       {trailing}
-      {attentionTitle ? (
-        <span
-          className={cn(
-            "h-1.5 w-1.5 shrink-0 rounded-full bg-amber-400",
-            layout === "chip" ? "absolute -right-0.5 -top-0.5 ring-1 ring-black/40" : undefined,
-          )}
-          data-testid="connections-update-dot"
-          aria-hidden
-        />
-      ) : null}
     </button>
   );
 }
@@ -515,7 +505,7 @@ function HeaderStatusMenu({
         <span
           className={cn(
             "absolute -right-0.5 -top-0.5 h-1.5 w-1.5 rounded-full border border-black/40",
-            attentionTitle ? "bg-amber-400" : anyConnected ? "bg-emerald-400" : "bg-red-400",
+            anyConnected ? "bg-emerald-400" : "bg-red-400",
           )}
           aria-hidden
         />
@@ -1828,11 +1818,20 @@ export function TopBar({
     };
   }, [openConnections, webMode]);
 
+  // With no tab open, Home is already the new-project screen: a "New Tab" would only repeat it.
+  const nothingOpen = tabGroups.length === 0 && !isNewTabOpen && !personalChatsTabOpen && !browserTabOpen
+    && !musicTabOpen && !upstreamTabOpen && laneShareTabCount === 0;
+  const onEmptyHome = nothingOpen && !isSettingsTabOpen && !machineRouteActive && !accountRouteActive && !hubRouteActive;
   const handleOpenNew = useCallback(() => {
     if (isPressBlocked) return;
+    if (nothingOpen) {
+      setStandaloneSettingsOpen(false);
+      onNavigate?.("/work");
+      return;
+    }
     openNewTab();
     if (machineRouteActive || accountRouteActive || hubRouteActive) onNavigate?.("/work");
-  }, [accountRouteActive, hubRouteActive, isPressBlocked, onNavigate, openNewTab, machineRouteActive]);
+  }, [accountRouteActive, hubRouteActive, isPressBlocked, nothingOpen, onNavigate, openNewTab, machineRouteActive, setStandaloneSettingsOpen]);
   // The batch launcher's model picker needs a way out of its empty Harnesses
   // tab. It routes through the same `onNavigate` the shell supplies, so a top
   // bar rendered without a router (tests) simply has no CTA.
@@ -3552,7 +3551,7 @@ export function TopBar({
         <ProjectTabSearch />
 
         {/* Add project button */}
-        <button
+        {onEmptyHome ? null : <button
           type="button"
           data-tour="project.addProject"
           data-onboarding-anchor="new-tab"
@@ -3584,7 +3583,7 @@ export function TopBar({
           }
         >
           <Plus size={12} weight="regular" />
-        </button>
+        </button>}
         {!webMode ? (
         <button
           type="button"
@@ -3665,7 +3664,7 @@ export function TopBar({
             focusFallback={trailingControlsRef}
           />
         ) : null}
-        <StoragePressureIndicator enabled={workspaceProjectOpen} />
+        <StoragePressureIndicator enabled={!webMode && projectTabOpen} onNavigate={openSettings} />
         <MachineStressHeaderButton
           enabled={projectHydrated === true && showWelcome !== true}
           webMode={webMode}

@@ -53,14 +53,28 @@ enum WorkLeadUrgency: Equatable, Hashable, Sendable {
 struct WorkLeadStatus: Equatable, Hashable, Sendable {
   let appearance: LeadAvatarAppearance
   let urgency: WorkLeadUrgency
+  /// True whenever the Lead or an unresolved child has a genuine red failure,
+  /// even alongside active work, so badges can stay tinted without hiding work.
+  let hasUnresolvedFailure: Bool
+
+  init(
+    appearance: LeadAvatarAppearance,
+    urgency: WorkLeadUrgency,
+    hasUnresolvedFailure: Bool = false
+  ) {
+    self.appearance = appearance
+    self.urgency = urgency
+    self.hasUnresolvedFailure = hasUnresolvedFailure
+  }
 
   static let resting = WorkLeadStatus(appearance: .resting, urgency: .none)
 }
 
 /// Derives both avatar appearance and urgency for a Lead and its crew in one
 /// pass. Applies Lead precedence (`needsYou > running > failed`) from
-/// `crew.needsYouCount` and `crew.runningCount` without altering global
-/// `WorkNestedStatus` rank for non-Lead rows or shell drawers.
+/// `crew.needsYouCount` and `crew.runningCount` while ignoring historical child
+/// failures the Lead has moved on from and keeping genuine
+/// unresolved failures surfaced via `hasUnresolvedFailure` even beside work.
 func workLeadStatus(
   session: TerminalSessionSummary,
   summary: AgentChatSessionSummary?,
@@ -77,18 +91,29 @@ func workLeadStatus(
   let activeCrewCount = crew?.runningCount ?? 0
   let atWork = isLeadRunning || activeCrewCount > 0
   let needsYou = phase == .needsYou || (crew?.needsYouCount ?? 0) > 0
-  // Matches desktop `summarizeLeadCrew`: `needsYou > running > failed`, so an
-  // active crew or actionable prompt outranks an older failed child.
-  let hasFailed = (phase == .failed || crew?.status == .failed) && !needsYou && !atWork
+  let leadOwnFailed = phase == .failed && !interrupted
+  let settledAt = workLeadFailuresSettledAt(
+    session: session, summary: summary, state: canonical,
+    latestOwnChildStartedAt: crew?.latestOwnChildStartedAt
+  )
+  let childFailureSettled = settledAt.flatMap { settled in crew?.latestFailedAt.map { $0 < settled } } ?? false
+  let unresolvedChildFailed = crew?.status == .failed && !childFailureSettled
+  let hasUnresolvedFailure = leadOwnFailed || unresolvedChildFailed
+  let hasFailed = hasUnresolvedFailure && !needsYou && !atWork
+  let isWaiting = !atWork && !needsYou && !hasFailed && (
+    canonical.restingOnPrWatch
+      // A thread that only waits (PR watch or pending scheduled wake) is not at work, and the Lead waits for it.
+      || (crew?.waitingCount ?? 0) > 0
+      || (crew?.status == .running && activeCrewCount == 0)
+      || workScheduledWakeIsPending(workEffectiveNextWakeAt(session: session, summary: summary), now: now)
+  )
   let appearance = deriveLeadAvatarAppearance(
     isLeadRunning: isLeadRunning,
     activeCrewCount: activeCrewCount,
     needsYou: needsYou,
     hasFailed: hasFailed,
-    isWaiting: canonical.restingOnPrWatch
-      || session.isSnoozed(now: now)
-      || workScheduledWakeIsPending(workEffectiveNextWakeAt(session: session, summary: summary), now: now),
-    isDone: !atWork && !needsYou && !hasFailed
+    isWaiting: isWaiting,
+    isDone: !atWork && !needsYou && !hasFailed && !isWaiting
       && (phase == .ready || phase == .idle) && !interrupted && !neverPrompted
   )
   let urgency: WorkLeadUrgency
@@ -99,7 +124,88 @@ func workLeadStatus(
   } else {
     urgency = .none
   }
-  return WorkLeadStatus(appearance: appearance, urgency: urgency)
+  return WorkLeadStatus(
+    appearance: appearance,
+    urgency: urgency,
+    hasUnresolvedFailure: hasUnresolvedFailure && !needsYou
+  )
+}
+
+// MARK: - What a Lead at rest says
+
+/// A Lead's status line while no turn of it runs: what it waits for, else its
+/// own whole note, told as the past, as what it said can be over by now.
+/// `asleep`: its computer sleeps. Mirrors desktop `leadLineAtRest`.
+func workLeadLineAtRest(restLine: String?, statusNote: String?, asleep: Bool = false) -> String? {
+  if let line = nonEmptyTrimmed(restLine) { return line }
+  return nonEmptyTrimmed(statusNote).map { "\(asleep ? "Asleep. " : "")Last note: \($0)" }
+}
+
+/// What a chat at rest waits for on its own: a pull request it watches or its
+/// next scheduled check (with purpose and local time when known).
+/// Mirrors desktop `deriveLeadPassiveWait` / `formatScheduledWakeLabel`.
+func workSessionWaitsLine(
+  session: TerminalSessionSummary,
+  summary: AgentChatSessionSummary?,
+  now: Date
+) -> String? {
+  if let watch = summary?.activePrWatch {
+    if watch.count > 1 { return "Watching \(watch.count) PRs" }
+    return watch.githubPrNumber.map { "Watching PR #\($0)" } ?? "Watching pull request"
+  }
+  let rawNextWakeAt = workEffectiveNextWakeAt(session: session, summary: summary)
+  guard workScheduledWakeIsPending(rawNextWakeAt, now: now),
+        let wakeAt = workParsedDate(rawNextWakeAt) else { return nil }
+  let activeSchedule = summary?.scheduledWork?.first(where: { $0.status == "scheduled" && $0.paused != true })
+  let purpose = workNormalizeWakePurpose(summary?.nextWakePurpose)
+    ?? workNormalizeWakePurpose(session.nextWakePurpose)
+    ?? workNormalizeWakePurpose(activeSchedule?.reason)
+    ?? workNormalizeWakePurpose(activeSchedule?.title)
+  let timeText = wakeAt > now ? workLeadClockTime(wakeAt, now: now) : nil
+  let atClause = timeText.map { $0.hasPrefix("tomorrow ") ? $0 : "at \($0)" }
+  if let purpose, let atClause { return "\(purpose) \(atClause)" }
+  if let purpose { return purpose }
+  if let atClause { return "Next check \(atClause)" }
+  return workNextCheckWaitsLine
+}
+
+private func workNormalizeWakePurpose(_ raw: String?) -> String? {
+  guard let trimmed = nonEmptyTrimmed(raw) else { return nil }
+  let collapsed = trimmed.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+    .trimmingCharacters(in: CharacterSet(charactersIn: ".… "))
+  guard !collapsed.isEmpty else { return nil }
+  let generic: Set<String> = ["scheduled wake", "scheduled check", "scheduled work", "wake", "wake-up", "wakeup", "check", "check again", "timer", "cron", "loop"]
+  if generic.contains(collapsed.lowercased()) { return nil }
+  return collapsed.count <= 56 ? collapsed : String(collapsed.prefix(55)) + "…"
+}
+
+private func workLeadClockTime(_ target: Date, now: Date) -> String {
+  let calendar = Calendar.current
+  let time = target.formatted(date: .omitted, time: .shortened)
+  if calendar.isDate(target, inSameDayAs: now) { return time }
+  if let tomorrow = calendar.date(byAdding: .day, value: 1, to: now),
+     calendar.isDate(target, inSameDayAs: tomorrow) {
+    return "tomorrow at \(time)"
+  }
+  return "\(target.formatted(.dateTime.weekday(.abbreviated))) \(time)"
+}
+
+let workNextCheckWaitsLine = "Waiting for next check"
+
+/// The status line of a Lead's row or tile: its own note while its turn runs,
+/// else the line at rest.
+func workLeadRowLine(
+  session: TerminalSessionSummary,
+  summary: AgentChatSessionSummary?,
+  now: Date = Date()
+) -> String? {
+  if let saved = session.savedLeadLine { return saved }
+  let canonical = workCanonicalSessionState(session: session, summary: summary, now: now)
+  if canonical.phase == .running || canonical.phase == .starting, !canonical.restingOnPrWatch { return nonEmptyTrimmed(session.statusNote) }
+  return workLeadLineAtRest(
+    restLine: workSessionWaitsLine(session: session, summary: summary, now: now),
+    statusNote: session.statusNote
+  )
 }
 
 /// The appearance of a Lead's row or shelf tile. The crew's own trouble shows on

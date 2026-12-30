@@ -104,11 +104,13 @@ export function useCloudPhoneHeldBy(sessionId: string | null, priced: boolean): 
   return useSyncExternalStore(subscribe, heldBy, heldBy);
 }
 
-/** `useCloudPhoneHeldBy` read once, outside a render: the phone's id when this chat holds it, as last read. */
+/** `useCloudPhoneHeldBy` read once, outside a render: the phone's id (or its running build's, `build:<id>`, before any phone) when this chat holds it, as last read. */
 export function cloudPhoneHeldBy(sessionId: string | null): string | null {
-  const phone = live.status?.phone;
-  if (!sessionId || !phone?.id || phone.state === "ended") return null;
-  return live.status?.chatSessionId === sessionId ? phone.id : null;
+  if (!sessionId || live.status?.chatSessionId !== sessionId) return null;
+  const phone = live.status.phone;
+  if (phone?.id && phone.state !== "ended") return phone.id;
+  // Before any phone: the build this chat runs has the phone's price, so its ad card counts there.
+  return live.status.build?.id ?? null;
 }
 
 /**
@@ -139,6 +141,12 @@ export function useCloudPhoneLive(): CloudPhoneLive {
   return useSyncExternalStore(subscribe, read, read);
 }
 
+/** Whether the account's phone is up, as last read. A boolean: the reader re-renders only when the answer changes. */
+export function useCloudPhoneReady(): boolean {
+  const ready = () => live.status?.phone?.state === "ready";
+  return useSyncExternalStore(subscribe, ready, ready);
+}
+
 /** Whether a phone runs or starts now, as last read. */
 export function cloudPhoneIsUp(value: CloudPhoneLive): boolean {
   const state = value.status?.phone?.state;
@@ -165,11 +173,15 @@ export function cloudPhoneIdleStopAt(value: CloudPhoneLive): number | null {
   return value.readAt > stopAt + IDLE_STOP_GRACE_MS ? null : stopAt;
 }
 
-/** "1:05" (precise, a countdown) / "12 min" / "under 1 min": a short time span for the strip and the top bar. */
+/** "1:05" (precise, a countdown) / "42 sec" / "12 min" / "1 h 5 min": a short time span for the status card. */
 export function formatPhoneSpan(ms: number, precise: boolean): string {
-  const seconds = Math.max(0, Math.round(ms / 1_000));
-  if (precise) return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
-  if (seconds < 60) return "under 1 min";
+  if (precise) {
+    const remaining = Math.max(0, Math.ceil(ms / 1_000));
+    return `${Math.floor(remaining / 60)}:${String(remaining % 60).padStart(2, "0")}`;
+  }
+  if (ms < 1_000) return "under 1 sec";
+  const seconds = Math.round(ms / 1_000);
+  if (seconds < 60) return `${seconds} sec`;
   const minutes = Math.floor(seconds / 60);
   return minutes < 60 ? `${minutes} min` : `${Math.floor(minutes / 60)} h ${minutes % 60} min`;
 }

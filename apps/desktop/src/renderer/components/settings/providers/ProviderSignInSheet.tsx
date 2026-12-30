@@ -27,7 +27,7 @@
  */
 import { useState } from "react";
 import { isAntigravitySignInRunning, type AntigravitySignInState } from "../../../../shared/types";
-import { signInAccountMismatch, signInMachineWords, type SignInStage } from "./signInSheetParts";
+import { signInAccountMismatch, type SignInStage } from "./signInSheetParts";
 import { SignInSheetFrame, useSuccessHold, type SignInMachine, type SignInSheetView } from "./signInSheetFrame";
 import { BRAND } from "../../../../shared/brand";
 
@@ -39,17 +39,19 @@ import { BRAND } from "../../../../shared/brand";
 /**
  * The sheet for an Antigravity sign-in. The Settings page and the setup card
  * each run the flow (`ai.antigravitySignIn*` on their pin); this draws its
- * state. Antigravity names no account, so the note asks the person to check
- * it on Google's page.
+ * state.
  */
 export function AntigravitySignInSheetView({
   state,
   starting,
   machine,
   submitting,
+  loopback = false,
   onSubmitAddress,
   onClose,
   onTryAgain,
+  onUseCodeInstead,
+  onApiKeySaved,
   error,
 }: {
   state: AntigravitySignInState | null;
@@ -57,37 +59,54 @@ export function AntigravitySignInSheetView({
   starting: boolean;
   machine: SignInMachine;
   submitting: boolean;
+  /** True when the current local Desktop Google sign-in uses browser loopback. */
+  loopback?: boolean;
   /** Hand the address the browser ended on to the agent. */
   onSubmitAddress: (address: string) => void;
   /** Close; the owner stops a running flow first. */
   onClose: () => void;
   onTryAgain?: () => void;
+  /** Switch from local browser loopback to paste-code sign-in. */
+  onUseCodeInstead?: () => void;
+  /** A Gemini API key was saved from this sheet. Runs before `onClose`. */
+  onApiKeySaved?: (here: boolean) => void;
   error?: string | null;
 }) {
   const [address, setAddress] = useState("");
   const phase = state?.phase ?? "idle";
+  const effectiveTransport = state?.transport
+    ?? (state?.authorizationUrl || state?.acceptsCallbackUrl ? "paste" : loopback ? "browser-loopback" : "paste");
+  const effectiveLoopback = effectiveTransport === "browser-loopback";
+  const isLoopbackWaiting = effectiveLoopback && phase === "waiting" && !state?.authorizationUrl && !state?.acceptsCallbackUrl;
+  // Paste mode after code submission: `phase === "waiting"` with `acceptsCallbackUrl === false`
+  // and `authorizationUrl` still present means the code was delivered and the CLI is finishing up.
+  const pasteCodeDelivered = !effectiveLoopback
+    && phase === "waiting"
+    && state?.method === "oauth-personal"
+    && !state?.acceptsCallbackUrl
+    && Boolean(state?.authorizationUrl);
   const stage: SignInStage = starting || phase === "starting" || (phase === "idle" && !error)
     ? "starting"
-    : phase === "waiting"
-      ? "waiting"
-      : phase === "verifying"
-        ? "verifying"
+    : phase === "verifying" || pasteCodeDelivered
+      ? "verifying"
+      : phase === "waiting"
+        ? "waiting"
         : phase === "succeeded"
           ? "done"
           : "failed";
   useSuccessHold(stage, onClose);
+  const showPaste = Boolean(!effectiveLoopback && state?.acceptsCallbackUrl && isAntigravitySignInRunning(state));
   const view: SignInSheetView = {
     stage,
-    url: state?.authorizationUrl ?? null,
+    verifyingHint: "Checking sign-in…",
+    url: isLoopbackWaiting ? null : state?.authorizationUrl ?? null,
     deviceCode: null,
-    // A Google-account sign-in ends on Google's page that shows a code, on
-    // every machine. Gemini Enterprise returns to the agent's own listener.
-    codeHint: state?.acceptsCallbackUrl
+    // Local Desktop Google loopback lets the CLI own the browser; paste mode
+    // ends on Google's page that shows a code.
+    codeHint: showPaste
       ? "Google shows a code once you approve. Paste it below."
-      : machine.isThisMachine
-        ? "Google sends the browser back to Antigravity by itself."
-        : `Finish in a browser on ${machine.machineName}: Google sends it back to an address there.`,
-    paste: state?.acceptsCallbackUrl && isAntigravitySignInRunning(state)
+      : effectiveLoopback ? "Google sends the browser back to Antigravity by itself." : null,
+    paste: showPaste
       ? {
           label: "Paste the code Google shows",
           placeholder: "Paste the code here",
@@ -103,10 +122,21 @@ export function AntigravitySignInSheetView({
           submitLabel: "Continue",
         }
       : null,
-    stepExtra: state?.licensePickerUrl ? (
-      <span className="ade-sis-hint">
-        Then choose your license on the page Antigravity serves. It opens only in a browser on {signInMachineWords(machine.isThisMachine, machine.machineName)}: <code>{state.licensePickerUrl}</code>
-      </span>
+    stepExtra: isLoopbackWaiting ? (
+      <div style={{ display: "flex", flexDirection: "column", gap: 6, alignItems: "flex-start" }}>
+        <span className="ade-sis-hint">
+          {state?.message || "Waiting for Google sign-in in your browser…"}
+        </span>
+        {onUseCodeInstead ? (
+          <button
+            type="button"
+            className="text-[12px] text-muted-fg underline-offset-2 hover:text-fg hover:underline"
+            onClick={onUseCodeInstead}
+          >
+            Use a sign-in code instead
+          </button>
+        ) : null}
+      </div>
     ) : null,
     expectedAccount: null,
     account: null,
@@ -126,6 +156,10 @@ export function AntigravitySignInSheetView({
       view={view}
       onClose={onClose}
       onTryAgain={onTryAgain}
+      onApiKeySaved={onApiKeySaved}
+      secondaryFailureAction={effectiveLoopback && onUseCodeInstead
+        ? { label: "Use a sign-in code instead", onClick: onUseCodeInstead }
+        : null}
     />
   );
 }

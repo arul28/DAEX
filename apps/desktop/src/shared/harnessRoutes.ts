@@ -20,8 +20,10 @@
  */
 
 import { encodeOpenCodeRegistryId, getModelById } from "./modelRegistry";
-import { isOpenCodeHouseProvider } from "./opencodeProviders";
+import { isOpenCodeHouseProvider, isOpenCodeZenFreeModel } from "./opencodeProviders";
 import {
+  CLAUDE_NATIVE_ONLY,
+  CODEX_NATIVE_ONLY,
   HARNESS_PRESET_BODIES,
   type HarnessPresetBody,
   type HarnessPresetSource,
@@ -219,24 +221,8 @@ export const OPENCODE_GO_MODEL_PROTOCOLS: Readonly<Record<string, readonly Route
   "grok-4.7": ["openai-responses"],
 };
 
-/**
- * Models a source only serves to one harness.
- *
- * OpenCode Zen's free tier answers "can only be used from within OpenCode" to
- * every other client, so offering it in Claude Code would be a combo that is
- * guaranteed to fail.
- *
- * A free-tier model usually spells `-free`, but not always: `big-pickle` was
- * measured (2026-10-15) with a one-token request on every protocol, and the
- * gateway answered the same "free tier can only be used from within OpenCode"
- * on all three. The measured ids below carry no suffix, so they are listed.
- */
-const OPENCODE_ZEN_FREE_TIER_IDS: ReadonlySet<string> = new Set(["big-pickle"]);
-
 export function modelOnlyRunsInOpenCode(sourceProvider: string, modelId: string): boolean {
-  if (canonicalSourceProvider(sourceProvider) !== "opencode") return false;
-  const id = modelId.trim().toLowerCase();
-  return /-free$/.test(id) || OPENCODE_ZEN_FREE_TIER_IDS.has(id);
+  return canonicalSourceProvider(sourceProvider) === "opencode" && isOpenCodeZenFreeModel(modelId);
 }
 
 /**
@@ -258,7 +244,7 @@ export type HarnessSourceSignInKind = "key" | "oauth" | "external";
  */
 const OPENCODE_SUBSCRIPTION_ONLY_REASONS: Readonly<Record<string, string>> = {
   openai:
-    "The OpenAI sign-in inside OpenCode is a ChatGPT subscription; it only answers inside OpenCode. Use an OpenAI API key, or pick your Codex account's ChatGPT sign-in instead: it works in any harness with no extra login.",
+    "The OpenAI sign-in inside OpenCode is a ChatGPT subscription; it only answers inside OpenCode. Use an OpenAI API key to run OpenAI models in another harness.",
 };
 
 /** Why an OpenCode sign-in cannot leave OpenCode, or null when it can. */
@@ -325,12 +311,8 @@ export const NON_ROUTABLE_KEY_PROVIDERS: ReadonlySet<string> = new Set([
   // Antigravity's Gemini and Agent Platform keys are read only by its own agent.
   "antigravity-gemini", "antigravity-agent-platform",
 ]);
-/** The protocol the proxy speaks upstream for a lent login
- (every other provider: OpenAI chat). */
-const LENT_UPSTREAM_PROTOCOL: Partial<Record<string, RouteProtocol>> = {
-  claude: "anthropic",
-  codex: "openai-responses",
-};
+/** The protocol the proxy speaks upstream for a lent login (OpenAI chat). */
+const LENT_UPSTREAM_PROTOCOL: Partial<Record<string, RouteProtocol>> = {};
 
 /**
  * The route for one harness + source + model.
@@ -367,6 +349,9 @@ export function resolveHarnessRoute(args: {
     if (reason) return { kind: "impossible", reason };
   }
   if (source.kind === "subscription" || source.kind === "account") {
+    if (!isHarnessPresetSubscriptionProvider(source.provider)) {
+      return { kind: "impossible", reason: source.provider === "claude" ? CLAUDE_NATIVE_ONLY : CODEX_NATIVE_ONLY };
+    }
     // A subscription in another harness runs through the proxy on the login the
     // provider's own CLI already has, lent to it. The harness talks to the
     // proxy in its own protocol.
@@ -470,7 +455,11 @@ function base64UrlDecode(value: string): string | null {
 
 /** Only the reference fields of a source, so nothing else can ride along. */
 function sourceReference(source: HarnessPresetSource): HarnessPresetSource {
-  if (source.kind === "account") return { kind: "account", provider: source.provider, instanceId: source.instanceId };
+  if (source.kind === "account") return {
+    kind: "account", provider: source.provider, instanceId: source.instanceId,
+    ...(source.accountEmail ? { accountEmail: source.accountEmail } : {}),
+    ...(source.accountId ? { accountId: source.accountId } : {}),
+  };
   if (source.kind === "key") {
     return { kind: "key", provider: source.provider, credentialId: source.credentialId, label: source.label };
   }
@@ -522,7 +511,11 @@ function parseSourceReference(value: unknown): HarnessPresetSource | null {
   const raw = value as Record<string, unknown>;
   const str = (field: unknown) => (typeof field === "string" && field.trim() ? field.trim() : null);
   if (raw.kind === "account" && (raw.provider === "claude" || raw.provider === "codex") && str(raw.instanceId)) {
-    return { kind: "account", provider: raw.provider, instanceId: str(raw.instanceId)! };
+    return {
+      kind: "account", provider: raw.provider, instanceId: str(raw.instanceId)!,
+      ...(str(raw.accountEmail) ? { accountEmail: str(raw.accountEmail)! } : {}),
+      ...(raw.provider === "codex" && str(raw.accountId) ? { accountId: str(raw.accountId)! } : {}),
+    };
   }
   if (raw.kind === "key" && str(raw.provider) && str(raw.credentialId)) {
     return {
@@ -566,8 +559,8 @@ export type HarnessRouteSource = {
    */
   key: string;
   /**
-   * An `account` or `subscription` source runs in another harness through ADE's
-   * proxy on a login lent from the provider's own CLI; it has no endpoints.
+   * Only eligible sign-ins can run in another harness through the proxy.
+   * A Claude account always stays in Claude Code.
    */
   source: HarnessPresetSource;
   label: string;

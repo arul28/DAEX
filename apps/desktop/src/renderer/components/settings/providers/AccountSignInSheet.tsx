@@ -5,12 +5,11 @@
  * page's machine.
  */
 import React, { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
-import { ShieldCheck } from "@phosphor-icons/react";
-import { Banner } from "../../ui/notice/Banner";
 import { isWebClientMode } from "../../../lib/webClientMode";
 import { isUnsupportedAdeActionError } from "../../../../shared/codedError";
 import { isProviderLoginLive, type OpenProjectBinding } from "../../../../shared/types";
-import type { ProviderInstance, ProviderInstanceProvider, ProviderLoginStatus } from "../../../../shared/types/providerInstances";
+import { providerInstanceHasAccount, type ProviderInstance, type ProviderInstanceProvider, type ProviderLoginStatus } from "../../../../shared/types/providerInstances";
+import { ProviderTerminalSignInSheet } from "./ClaudeTerminalSignInSheet";
 import { accountIdentityLine } from "./accounts/accountPresentation";
 import { pinnedProviderInstances } from "./accounts/useProviderInstances";
 import { providerActionMessage } from "./providerErrorMessage";
@@ -47,12 +46,11 @@ type AccountSignInSheetProps = SignInMachine & {
 };
 
 /**
- * Add a login for one provider, or sign an existing one in again. The host
- * runs the provider's own login for THIS account's config home in a private
- * PTY (`provider_instances.loginStart`) and reports the link, a device code,
- * and whether it waits for a pasted code. The outcome is read, not assumed:
- * the host verifies the account's saved login when the CLI exits, and the
- * sheet polls that status.
+ * Add a login for one provider, or sign an existing one in again. On remote,
+ * cloud, or hosted web, Claude and Codex open the private sign-in terminal
+ * sheet (`ProviderTerminalSignInSheet`). Locally on Desktop, the host runs the
+ * provider's own login for THIS account's config home (`provider_instances.loginStart`)
+ * and verifies the account's saved login when the CLI exits.
  */
 function AccountSignInSheet({
   provider,
@@ -65,10 +63,16 @@ function AccountSignInSheet({
   isThisMachine,
   machineName,
 }: AccountSignInSheetProps) {
-  const resuming = Boolean(existingInstance);
+  // A never-used Claude config home can be reused by Add account, but the
+  // person still gets the local choice between a browser login and an API key.
+  const resuming = Boolean(existingInstance && (provider !== "claude" || providerInstanceHasAccount(existingInstance)));
+  const [terminalId, setTerminalId] = useState<string | null>(null);
   /** One of several computers: the person already said where, so nothing is asked first. */
-  const queued = useContext(SignInQueueContext) != null;
-  const [phase, setPhase] = useState<AccountPhase>(resuming || queued ? "signing" : "form");
+  const queue = useContext(SignInQueueContext);
+  const queued = queue != null;
+  const { isCloudComputer } = useSettingsMachineScope();
+  const terminal = (provider === "claude" || provider === "codex") && (isCloudComputer || !isThisMachine || isWebClientMode());
+  const [phase, setPhase] = useState<AccountPhase>(resuming || queued || terminal ? "signing" : "form");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [login, setLogin] = useState<ProviderLoginStatus | null>(null);
@@ -83,6 +87,11 @@ function AccountSignInSheet({
   /** Orders overlapping starts: only the newest one may apply its reply. */
   const startSeqRef = useRef(0);
   const changedRef = useRef(false);
+  const apiKeySaved = () => {
+    changedRef.current = true;
+    // Continue on the next computer without claiming a subscription sign-in.
+    queue?.skip();
+  };
   const signedInRef = useRef(false);
   const closedRef = useRef(false);
   const aliveRef = useRef(true);
@@ -141,7 +150,7 @@ function AccountSignInSheet({
   }, []);
 
   const startLogin = useCallback(async (id: string) => {
-    if (!api?.loginStart) throw new Error(`This ${BRAND.NAME} host cannot run a sign-in from Settings. Update ${BRAND.NAME} on that machine.`);
+    if (!api || (!api.loginStart && !terminal)) throw new Error(`This ${BRAND.NAME} host cannot run a sign-in from Settings. Update ${BRAND.NAME} on that machine.`);
     const seq = ++startSeqRef.current;
     // A second start (a quick "Try again") supersedes the first; stop the one
     // still running so its CLI does not linger.
@@ -163,17 +172,20 @@ function AccountSignInSheet({
         if (notOn.size) throw err;
       });
     }
-    // On another machine, or in the hosted web client, the browser is not on
-    // the account's computer, so a sign-in that returns to its localhost fails.
-    const browserOnHost = isThisMachine && !isWebClientMode();
-    const next = await api.loginStart({ id, ...(browserOnHost ? {} : { deviceAuth: true }) });
+    // On remote, cloud, or hosted web, Claude and Codex take the private
+    // terminal sheet; local Desktop runs `loginStart` directly on this computer.
+    if (terminal) {
+      if (aliveRef.current && startSeqRef.current === seq) setTerminalId(id);
+      return;
+    }
+    const next = await api.loginStart!({ id });
     // A later start replaced this reply; its status is the real one.
     if (seq !== startSeqRef.current) {
       if (isProviderLoginLive(next)) void api.loginCancel?.({ loginId: next.loginId }).catch(() => undefined);
       return;
     }
     applyLogin(next);
-  }, [api, applyLogin, isThisMachine, notOn, provider, resuming, useOn]);
+  }, [api, applyLogin, notOn, provider, resuming, terminal, useOn]);
 
   /** Start (or restart) a sign-in for an account that exists; a failure ends the sheet's attempt. */
   const runLogin = useCallback((id: string) => {
@@ -249,11 +261,11 @@ function AccountSignInSheet({
   // Reopening sign-in for an account that already exists, or one of several computers.
   const startedRef = useRef(false);
   useEffect(() => {
-    if ((!resuming && !queued) || startedRef.current) return;
+    if ((!resuming && !queued && !terminal) || startedRef.current) return;
     startedRef.current = true;
     if (instanceIdRef.current) runLogin(instanceIdRef.current);
     else void startCreate();
-  }, [queued, resuming, runLogin, startCreate]);
+  }, [queued, resuming, runLogin, startCreate, terminal]);
 
   const tryAgain = useCallback(() => {
     const id = instanceIdRef.current;
@@ -294,16 +306,20 @@ function AccountSignInSheet({
   // An account is called by its email. One that has never signed in has none
   // yet: the machine's own login is just "the provider" to the person signing
   // in (first run, the provider card), any other is "this account".
+  const explicitExpected = expectedEmail?.trim() || null;
   const existingName = existingInstance
     ? existingInstance.account?.email?.trim() || (existingInstance.isDefault ? providerLabel : null)
     : null;
-  const accountName = existingName ?? expectedEmail ?? "this account";
-  // The account ADE knew before: the one being signed in again, or the one a
-  // new account is meant for.
-  const expectedAccount = existingInstance?.account?.email?.trim() || expectedEmail?.trim() || null;
+  const accountName = explicitExpected ?? existingName ?? "this account";
+  // The account ADE knew before: an explicit target (e.g. restoring a replaced
+  // login into a copy slot), else the existing account being signed in again.
+  const expectedAccount = explicitExpected ?? existingInstance?.account?.email?.trim() ?? null;
   const signedInEmail = signedInAs?.trim() || null;
   const wrongAccount = phase === "success" && signInAccountMismatch(expectedAccount, signedInEmail);
-  const title = resuming ? `Sign in to ${existingName ?? providerLabel}` : `Add a ${providerLabel} account`;
+  // The header already names the target computer on a remote sign-in.
+  const title = phase === "form"
+    ? isThisMachine ? "Add a new account to this computer" : "Add a new account"
+    : resuming ? `Sign in to ${explicitExpected ?? existingName ?? providerLabel}` : `Add a ${providerLabel} account`;
   const host = linkHost(login?.url ?? null);
 
   const stage: SignInStage = phase === "form"
@@ -353,33 +369,34 @@ function AccountSignInSheet({
           ) : null,
         }
       : null,
-    form: (
-      <>
-      {useOn ? (
-        <UseItOn
-          computers={useOn}
-          off={notOn}
-          onToggle={(id) => setNotOn((current) => {
-            const next = new Set(current);
-            if (!next.delete(id)) next.add(id);
-            return next;
-          })}
-        />
-      ) : null}
-      <Banner
-        layout="inline"
-        model={{
-          id: "account-sign-in-hint",
-          tone: "neutral",
-          icon: <ShieldCheck size={15} />,
-          title: "Your other accounts stay signed in",
-          detail: `Next, ${providerLabel} opens its sign-in page in your browser. Pick ${expectedEmail ?? "the account you want"} there before you approve. The account shows as its email once signed in, and its login is saved for it only.`,
-        }}
-      />
-      </>
+    accountNote: (
+      <p className="m-0 text-[12px] leading-[17px] text-muted-fg [overflow-wrap:anywhere] text-pretty">
+        {expectedAccount
+          ? <>Pick <span data-ph-mask="">{expectedAccount}</span> when {providerLabel} opens.</>
+          : `${providerLabel} opens in your browser so you can pick an account.`}
+      </p>
     ),
+    form: useOn ? (
+      <UseItOn
+        computers={useOn}
+        off={notOn}
+        onToggle={(id) => setNotOn((current) => {
+          const next = new Set(current);
+          if (!next.delete(id)) next.add(id);
+          return next;
+        })}
+      />
+    ) : null,
   };
 
+  if (terminalId) return (
+    <ProviderTerminalSignInSheet provider={provider} pin={pin} machineName={machineName} instanceId={terminalId}
+      expectedEmail={expectedAccount} onClose={(ok, savedKey) => {
+        if (savedKey) apiKeySaved();
+        if (ok) changedRef.current = true;
+        onClose(changedRef.current, ok);
+      }} />
+  );
   return (
     <SignInSheetFrame
       providerId={provider}
@@ -387,10 +404,11 @@ function AccountSignInSheet({
       title={title}
       machine={{ pin, isThisMachine, machineName }}
       view={view}
+      onApiKeySaved={apiKeySaved}
       onClose={close}
       onTryAgain={tryAgain}
       onKeep={close}
-      continueAction={{ label: busy ? "Starting…" : "Continue to sign-in", onClick: () => void startCreate(), disabled: busy }}
+      continueAction={{ label: busy ? "Starting…" : "Continue to sign-in", onClick: () => existingInstance ? runLogin(existingInstance.id) : void startCreate(), disabled: busy }}
       closeLabel="Close add account"
     />
   );
@@ -434,7 +452,7 @@ export function useAccountSignInSheet({
   const element = target ? queue.frame(
     <AccountSignInSheet
       // A new target is a new sheet, never the old one's state.
-      key={`${target.machine?.pin?.key ?? ""}:${target.existing?.id ?? `new:${target.email ?? ""}`}`}
+      key={`${target.machine?.pin?.key ?? ""}:${target.existing?.id ?? `new:${target.email ?? ""}`}:${target.email ?? ""}`}
       provider={provider}
       providerLabel={providerLabel}
       existingInstance={target.existing}

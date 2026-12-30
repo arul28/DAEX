@@ -1,3 +1,4 @@
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -6,8 +7,10 @@ import {
   maxBase64EncodedLength,
 } from "../../../desktop/src/shared/chatAttachmentLimits";
 import {
+  commitStagedAttachmentPart,
   resolveStagedAttachmentExtension,
   stagedAttachmentDestPath,
+  unlinkStagedAttachmentQuietly,
 } from "../../../desktop/src/shared/chatAttachmentStagingFs";
 import { sniffImageMimeType } from "../../../desktop/src/shared/imageSniff";
 import { pathIsWithinRoot } from "../../../desktop/src/shared/pathContainment";
@@ -117,16 +120,42 @@ function parseTempAttachmentPayload(payload: Record<string, unknown>) {
   const base64 = typeof payload.base64 === "string"
     ? payload.base64
     : typeof payload.data === "string" ? payload.data : "";
-  const mimeType = normalizeImageMime(payload.mime ?? payload.mimeType, filename);
   const content = decodeBase64ImagePayload(base64);
-  if (sniffImageMimeType(content) !== mimeType) throw new Error("Temporary attachment MIME type does not match payload.");
-  return { content, filename, mimeType };
+  const declaredMime = payload.mime ?? payload.mimeType;
+  const hasExplicitMime = typeof declaredMime === "string" && declaredMime.trim().length > 0;
+  const sniffedMime = sniffImageMimeType(content);
+  if (hasExplicitMime) {
+    const mimeType = normalizeImageMime(declaredMime, filename);
+    if (sniffedMime !== mimeType) throw new Error("Temporary attachment MIME type does not match payload.");
+    return { content, filename, mimeType };
+  }
+  if (!sniffedMime || !Object.values(IMAGE_ATTACHMENT_MEDIA_TYPES).includes(sniffedMime)) {
+    throw new Error("Temporary attachment mime must be a supported image type.");
+  }
+  return { content, filename, mimeType: sniffedMime };
 }
 
+/** Whether `filePath` is a regular file that already holds exactly `content`. */
+async function storesExactly(filePath: string, content: Buffer): Promise<boolean> {
+  try {
+    const stat = await fs.promises.lstat(filePath);
+    return stat.isFile() && stat.size === content.byteLength && content.equals(await fs.promises.readFile(filePath));
+  } catch {
+    // Not there, or not readable: the caller stores its own copy.
+    return false;
+  }
+}
+
+/**
+ * `uploadKey` names one upload by one owner. Saving the same bytes under the same
+ * key again gives the same file, so a retry never leaves a second copy. A repeat
+ * that fails or races never touches a file that is already stored.
+ */
 export async function saveImageTempAttachment(
   baseDir: string,
   payload: Record<string, unknown>,
-): Promise<{ path: string; mimeType: string; previewDataUrl: string | null }> {
+  uploadKey?: string,
+): Promise<{ path: string; mimeType: string; byteLength: number; previewDataUrl: string | null }> {
   const { content, filename, mimeType } = parseTempAttachmentPayload(payload);
   const attachmentsDir = path.resolve(baseDir);
   await fs.promises.mkdir(attachmentsDir, { recursive: true });
@@ -142,7 +171,27 @@ export async function saveImageTempAttachment(
     ? namedExtension
     : Object.entries(IMAGE_ATTACHMENT_MEDIA_TYPES)
       .find(([, entryMime]) => entryMime === mimeType)?.[0] || ".png";
-  const destPath = stagedAttachmentDestPath(attachmentsDir, ext);
-  await fs.promises.writeFile(destPath, content);
-  return { path: destPath, mimeType, previewDataUrl: null };
+  // The bytes are part of the name, so a reused key cannot replace another image.
+  const destPath = uploadKey === undefined
+    ? stagedAttachmentDestPath(attachmentsDir, ext)
+    : stagedAttachmentDestPath(attachmentsDir, ext, createHash("sha256").update(JSON.stringify(uploadKey)).update(content).digest("hex").slice(0, 32));
+  const saved = { path: destPath, mimeType, byteLength: content.byteLength, previewDataUrl: null };
+  const alreadyStored = async () => uploadKey !== undefined && await storesExactly(destPath, content);
+  if (await alreadyStored()) return saved;
+  // This attempt's own file, published whole by a rename. Only this path is ever
+  // written or removed here. A crash leaves it to the sweep of old `.part` files.
+  const partPath = path.join(attachmentsDir, `${randomUUID()}.part`);
+  try {
+    // Private to this user, as the chunked route stores its files. This mode and
+    // `byteLength` are what `chat.savePrivateTempAttachment` promises.
+    await fs.promises.writeFile(partPath, content, { flag: "wx", mode: 0o600 });
+    await commitStagedAttachmentPart(partPath, destPath);
+  } catch (error) {
+    await unlinkStagedAttachmentQuietly(partPath);
+    // Another repeat may have stored the image meanwhile. On Windows that also
+    // refuses this rename while someone reads the file.
+    if (await alreadyStored()) return saved;
+    throw error;
+  }
+  return saved;
 }

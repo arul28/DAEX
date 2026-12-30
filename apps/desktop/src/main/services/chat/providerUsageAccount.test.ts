@@ -85,10 +85,16 @@ describe("Codex usage account kind", () => {
       account: { type: "chatgpt", email: "me@example.com", planType: "plus" },
       requiresOpenaiAuth: true,
     })).toEqual({ authMode: "chatgpt", planType: "plus" });
+    expect(codexAuthModeFromAccountRead({ account: { type: "chatgptAuthTokens", planType: "plus" } }))
+      .toEqual({ authMode: "chatgptAuthTokens", planType: "plus" });
     expect(codexAuthModeFromAccountRead({ account: { type: "apiKey" }, requiresOpenaiAuth: true }))
       .toEqual({ authMode: "apikey", planType: null });
     expect(codexAuthModeFromAccountRead({ account: { type: "amazonBedrock", usesCodexManagedCredentials: false } }))
       .toEqual({ authMode: "amazonBedrock", planType: null });
+    expect(codexAuthModeFromAccountRead({ account: { type: "bedrockApiKey" } }))
+      .toEqual({ authMode: "bedrockApiKey", planType: null });
+    expect(codexAuthModeFromAccountRead({ account: { type: "bedrockAccessKeys" } }))
+      .toEqual({ authMode: "bedrockAccessKeys", planType: null });
     expect(codexAuthModeFromAccountRead({ account: { type: "gcp" } }))
       .toEqual({ authMode: "gcp", planType: null });
     expect(codexAuthModeFromAccountRead({ account: null, requiresOpenaiAuth: true })).toBeNull();

@@ -20,6 +20,8 @@ import { randomUUID } from "node:crypto";
 import { crossMachineDestinationSessionId } from "../../../shared/deterministicChatSessionId";
 import {
   crossMachineMoveRelation,
+  crossMachinePreflightRoute,
+  assertNoOpenCodeSignInMove,
   decodeCrossMachineLaneImportResult,
   isCrossMachineHandoffActive,
 } from "../../../shared/crossMachineHandoff";
@@ -57,6 +59,13 @@ import { BRAND } from "../../../shared/brand";
 import { errorMessage } from "../../../shared/runtimeErrors";
 
 export type CrossMachineBatchChat = {
+  presetId?: string | null;
+  credentialId?: string | null;
+  connectionKeyVersion?: string;
+  githubUserId?: number;
+  openCodeSelection?: CrossMachineHandoffSource["openCodeSelection"];
+  instanceId?: string | null;
+  inheritedUnattended?: true;
   sessionId: string;
   laneId: string;
   parentSessionId: string | null;
@@ -495,6 +504,8 @@ export function createCrossMachineBatchMoves({ batch: deps, moves }: {
     // moves as a new chat (prepare omits the return), so it is no return here.
     const returnRefusedThere = (sessionId: string): boolean =>
       moves.readPersisted(sessionId)?.record.returnRefused?.machineKey === machine.machineKey;
+    // Before any chat's check can set up the repository there.
+    for (const chat of orderedChats) if (!chat.cliToolType) assertNoOpenCodeSignInMove(chat);
     for (const chat of orderedChats) {
       const origin = chat.crossMachineOrigin?.machineKey === machine.machineKey && !returnRefusedThere(chat.sessionId)
         ? chat.crossMachineOrigin
@@ -518,6 +529,8 @@ export function createCrossMachineBatchMoves({ batch: deps, moves }: {
         sourceHeadSha: headSha,
         mode: candidateMode,
         sourceProvider: chat.provider,
+        ...crossMachinePreflightRoute(chat),
+        inheritedUnattended: chat.inheritedUnattended,
         requireBatchMoveSupport: true,
         batchLaneImportId: laneImportId(chat.laneId),
         ...(origin ? { returnToLaneId: origin.laneId } : {}),
@@ -572,6 +585,9 @@ export function createCrossMachineBatchMoves({ batch: deps, moves }: {
         originUrl: movable.originUrl,
         args: {
           targetModelId: modelForLanePreflight,
+          ...crossMachinePreflightRoute(orderedChats[0]),
+          inheritedUnattended: orderedChats[0]?.inheritedUnattended,
+          ...(orderedChats[0]?.cliToolType ? { cliToolType: orderedChats[0].cliToolType } : {}),
           sourceBranchRef: movable.branchRef,
           sourceHeadSha: movable.headSha,
           mode: "brief",

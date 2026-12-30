@@ -221,6 +221,9 @@ export type ComposerTokenRange = {
   kind: ComposerTokenKind;
 };
 
+// Entity ids can contain dots, but a sentence-ending period belongs to the prose.
+const mentionBody = (body: string) => body.replace(/[.,;:!?\])}]+$/, "");
+
 const CONFIRMED_TRIGGER_RE = /(^|\s)([@/])/g;
 
 function plainComposerTokenEnd(text: string, start: number, limit: number): number | null {
@@ -279,8 +282,9 @@ export function findConfirmedComposerTokens(
     const plainEnd = plainComposerTokenEnd(text, bodyStart, text.length);
     const plainBody = plainEnd == null ? "" : text.slice(bodyStart, plainEnd);
     if (match[2] === "@") {
-      if (plainBody && confirm.isMention?.(plainBody)) {
-        tokens.push({ start, end: plainEnd!, kind: "mention" });
+      const mention = mentionBody(plainBody);
+      if (mention && confirm.isMention?.(mention)) {
+        tokens.push({ start, end: bodyStart + mention.length, kind: "mention" });
         continue;
       }
       const fileEnd = confirmedFileTokenEnd(text, bodyStart, text.length, confirm.isFile);
@@ -312,7 +316,7 @@ export function composerTriggerHasConfirmedPrefix(
   const plainEnd = plainComposerTokenEnd(text, bodyStart, end);
   if (plainEnd != null && plainEnd < end) {
     const body = text.slice(bodyStart, plainEnd);
-    if (confirm.isFile(body) || confirm.isMention?.(body) === true) return true;
+    if (confirm.isFile(body) || confirm.isMention?.(mentionBody(body)) === true) return true;
   }
   const fileEnd = confirmedFileTokenEnd(text, bodyStart, end, confirm.isFile);
   return fileEnd != null && fileEnd < end && /[ \t]/.test(text[fileEnd]!);

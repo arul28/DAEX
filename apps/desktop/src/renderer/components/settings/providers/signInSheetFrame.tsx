@@ -6,12 +6,14 @@
  * Antigravity and Cursor views in `ProviderSignInSheet`.
  */
 import React, { useContext, useEffect, useMemo, useRef } from "react";
+import { useSignInApiKey } from "./keys/SignInApiKey";
 import type { DialogAction } from "../../ui/dialog";
 import { Banner } from "../../ui/notice/Banner";
 import type { OpenProjectBinding } from "../../../../shared/types";
 import { SignInQueueContext } from "./signInQueue";
 import { formatSignInFailureReport } from "./providerDiagnosticsReport";
 import { captureProviderSetup } from "../../../onboarding/onboardingAnalytics";
+import { isMachineFirstSettingsProvider } from "./providerPageModel";
 import { useActiveSignInLock } from "./signInTransport";
 import {
   OutputDisclosure,
@@ -31,7 +33,7 @@ import {
 } from "./signInSheetParts";
 
 /** How long "Signed in" stays up before the sheet closes itself. */
-const SUCCESS_HOLD_MS = 1_600;
+const SUCCESS_HOLD_MS = 1_400;
 /** Status read while a host's sign-in runs (the same 1 s each flow used before). */
 export const STATUS_POLL_MS = 1_000;
 
@@ -77,6 +79,8 @@ export type SignInSheetView = {
   error?: string | null;
   /** The link to the machine is temporarily reconnecting while the sign-in stays alive. */
   reconnecting?: boolean;
+  /** Replaces the default account reminder for flows with their own guidance. */
+  accountNote?: React.ReactNode;
   /** The question asked before the sign-in starts. */
   form?: React.ReactNode;
 };
@@ -87,10 +91,15 @@ type SignInSheetFrameProps = {
   /** The dialog's name, and the header's title. */
   title: string;
   machine: SignInMachine;
+  /** A deferred Cloud wake has no machine pin to receive a key; only an account key can be added. */
+  deferApiKey?: boolean;
+  onApiKeySaved?: (here: boolean) => void;
   view: SignInSheetView;
   /** Close (Cancel, Esc, the ×, Close). A running sign-in is stopped by the owner. */
   onClose: () => void;
   onTryAgain?: () => void;
+  /** Secondary action shown beside Try again when a sign-in fails (e.g. paste-code fallback). */
+  secondaryFailureAction?: { label: string; onClick: () => void } | null;
   /** Keep the other account (the mismatch end state). */
   onKeep?: () => void;
   /** The form's button. */
@@ -127,18 +136,26 @@ export function SignInSheetFrame({
   view,
   onClose,
   onTryAgain,
+  secondaryFailureAction,
   onKeep,
   continueAction,
+  deferApiKey = false,
+  onApiKeySaved,
   width = 540,
   closeLabel,
 }: SignInSheetFrameProps) {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const queue = useContext(SignInQueueContext);
+  const key = useSignInApiKey(providerId, providerLabel, machine.pin, (here, automatic) => {
+    // A key for manual use only never takes over from this sign-in.
+    onApiKeySaved?.(here && automatic);
+    onClose();
+  }, deferApiKey);
   const running = signInRunning(view.stage);
   useActiveSignInLock(running);
   const mismatch = view.stage === "mismatch" && view.expectedAccount && view.account;
   const pageUrl = view.stage === "waiting" ? view.url : null;
-  useEnterOpensSignInPage(rootRef, pageUrl, view.deviceCode);
+  useEnterOpensSignInPage(rootRef, key.sheet ? null : pageUrl, view.deviceCode);
 
   const lastReportedStageRef = useRef<string | null>(null);
   useEffect(() => {
@@ -179,6 +196,9 @@ export function SignInSheetFrame({
     });
   }, [machine.isThisMachine, providerId, providerLabel, view]);
 
+  const canAddKey = (!deferApiKey || isMachineFirstSettingsProvider(providerId)) && view.stage !== "done"
+    && view.stage !== "mismatch" && view.stage !== "verifying";
+  if (key.sheet) return key.sheet;
   const skip: DialogAction[] = queue && queue.at < queue.total ? [{ label: "Skip this computer", onClick: () => { queue.skip(); onClose(); }, variant: "secondary" }] : [];
   const actions: DialogAction[] = view.stage === "form" && continueAction
     ? [{ label: continueAction.label, onClick: continueAction.onClick, disabled: continueAction.disabled, variant: "solid" }]
@@ -188,6 +208,7 @@ export function SignInSheetFrame({
         ? [
             { label: "Close", onClick: onClose, variant: "secondary" },
             ...skip,
+            ...(secondaryFailureAction ? [{ label: secondaryFailureAction.label, onClick: secondaryFailureAction.onClick, variant: "secondary" as const }] : []),
             ...(onTryAgain ? [{ label: "Try again", onClick: onTryAgain, variant: "solid" as const }] : []),
           ]
         : [];
@@ -202,7 +223,7 @@ export function SignInSheetFrame({
       closeLabel={closeLabel ?? `Close ${providerLabel} sign-in`}
       onClose={onClose}
       footerStatus={footerWords(view, machine)}
-      actions={actions}
+      actions={canAddKey ? [...key.actions, ...actions] : actions}
       width={width}
       rootRef={rootRef}
     >
@@ -211,7 +232,7 @@ export function SignInSheetFrame({
       ) : null}
       {view.stage === "form" ? view.form : null}
       {view.stage === "form" || running ? (
-        <SignInAccountNote providerLabel={providerLabel} expectedAccount={view.expectedAccount} />
+        view.accountNote ?? <SignInAccountNote providerLabel={providerLabel} expectedAccount={view.expectedAccount} />
       ) : null}
       {running || view.stage === "done" ? (
         <SignInSteps stage={view.stage} approveLabel={view.approveLabel} startHint={view.startHint}>

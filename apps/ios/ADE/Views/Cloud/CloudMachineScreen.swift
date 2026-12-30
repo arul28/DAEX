@@ -13,6 +13,32 @@ struct CloudMachineScreen: View {
   /// The page closes when its computer moved and is gone with no new one to
   /// show. False in the book layout's right pane, which picks another computer.
   var pops = true
+
+  var body: some View {
+    ScrollView {
+      CloudMachineCards(store: store, instanceId: instanceId, showsOpenWork: showsOpenWork, pops: pops, namesPage: true)
+        .frame(maxWidth: ADESettingsPageLayout.readingWidth, alignment: .leading)
+        .frame(maxWidth: .infinity)
+        .padding(16)
+    }
+    .scrollIndicators(.hidden)
+    .adeAtmosphericBackground(.subtle, accent: CloudBrandColor.mark)
+    .refreshable { await store.reload() }
+    .navigationBarTitleDisplayMode(.inline)
+  }
+}
+
+/// One computer's cards: on its own page, and in the computer tab of Manage lane.
+struct CloudMachineCards: View {
+  @ObservedObject var store: CloudPaneStore
+  let instanceId: String
+  var showsOpenWork = true
+  /// What holds the cards closes when their computer is gone for good.
+  var pops = true
+  /// The page's title is the computer's name.
+  var namesPage = false
+  /// The Delete tab beside these cards; nil opens Manage lane on it.
+  var onDeleteLane: (() -> Void)?
   /// The new computer this one moved to: the page shows it from then on.
   @State private var movedTo: String?
   @Environment(\.dismiss) private var dismiss
@@ -32,7 +58,7 @@ struct CloudMachineScreen: View {
   }
 
   var body: some View {
-    ScrollView {
+    Group {
       if let machine = store.machine(shownId) {
         VStack(alignment: .leading, spacing: 16) {
           CloudMachineFacts(store: store, machine: machine)
@@ -42,31 +68,20 @@ struct CloudMachineScreen: View {
           }
           CloudDiskParts(store: store, machine: machine)
           CloudMachineSizeCard(store: store, machine: machine)
-          CloudMachineControls(store: store, machine: machine, showsOpenWork: showsOpenWork)
+          CloudMachineControls(store: store, machine: machine, showsOpenWork: showsOpenWork, onDeleteLane: onDeleteLane)
         }
-        .frame(maxWidth: ADESettingsPageLayout.readingWidth, alignment: .leading)
-        .frame(maxWidth: .infinity)
-        .padding(16)
       } else if store.phase == .loading {
         ADELoadingStateView(title: "Loading computer…")
-          .containerRelativeFrame(.vertical)
+          .frame(maxWidth: .infinity, minHeight: 240)
       } else if let move = store.move(for: shownId) {
         // The move deleted this computer and hasn't said it's done yet: its card until it does. Or
         // the move failed after this computer went: its card says why, and opens the new one if it kept one.
         CloudMoveCard(store: store, move: move, onOpenKept: openKept)
-          .frame(maxWidth: ADESettingsPageLayout.readingWidth)
-          .padding(16)
       } else {
         ADESettingsNotice(message: "That computer is gone. It was deleted, or its lane moved to a new one.", tone: .neutral)
-          .frame(maxWidth: ADESettingsPageLayout.readingWidth)
-          .padding(16)
       }
     }
-    .scrollIndicators(.hidden)
-    .adeAtmosphericBackground(.subtle, accent: CloudBrandColor.mark)
-    .refreshable { await store.reload() }
-    .navigationTitle(store.machine(shownId).map { store.displayName(for: $0) } ?? "Computer")
-    .navigationBarTitleDisplayMode(.inline)
+    .modifier(CloudPageTitle(title: namesPage ? store.machine(shownId).map { store.displayName(for: $0) } ?? "Computer" : nil))
     .onChange(of: instanceId) { _, _ in movedTo = nil }
     // Which computers are a scout's: opened from a link, nothing read the scouts yet. One that
     // reads as nobody's asks again: a scout may have moved there since.
@@ -124,6 +139,15 @@ struct CloudMachineScreen: View {
         }
       }
     }
+  }
+}
+
+/// The page's title; nil leaves the title of what holds the view.
+private struct CloudPageTitle: ViewModifier {
+  let title: String?
+
+  func body(content: Content) -> some View {
+    if let title { content.navigationTitle(title) } else { content }
   }
 }
 
@@ -365,10 +389,9 @@ struct CloudMachineControls: View {
   let machine: CloudPhoneMachine
   /// False when this page was opened from the lane's own at-rest screen.
   var showsOpenWork = true
+  var onDeleteLane: (() -> Void)?
   @State private var confirmDelete = false
-  @State private var confirmFree = false
   @State private var confirmDeleteHeld = false
-  @State private var confirmDeleteUnsaved = false
   /// Sleep's question while work runs there (desktop's `confirmCloudSleep`).
   @State private var sleepAsk: CloudSleepQuestion?
   /// Sleep reads what runs on the computer before it asks: its button waits.
@@ -441,6 +464,7 @@ struct CloudMachineControls: View {
         if machine.isMac, machine.isAwake {
           Button { ADEHaptics.light(); macScreenOpen = true } label: { Label("View screen", systemImage: "display") }
             .buttonStyle(ADEKitButtonStyle(prominent: !showsOpenWork || machine.isBorrowed))
+            .disabled(busy)
         }
         if store.canManage {
           if idle != nil {
@@ -481,18 +505,6 @@ struct CloudMachineControls: View {
               .buttonStyle(ADEKitButtonStyle())
               .disabled(busy)
           }
-          if machine.lane != nil, machine.macPhase != .driveLost {
-            Button { confirmFree = true } label: { Label(machine.isMac ? "Delete the Mac" : "Free computer", systemImage: "shippingbox") }
-              .buttonStyle(ADEKitButtonStyle())
-              .disabled(busy)
-          }
-          // Its free failed (the work couldn't be pushed): the plain delete,
-          // behind one confirm that says the work not on GitHub is lost.
-          if heldWords == nil, store.freeFailures[machine.instanceId] != nil {
-            Button(role: .destructive) { confirmDeleteUnsaved = true } label: { Label("Delete anyway", systemImage: "trash") }
-              .buttonStyle(ADEKitButtonStyle(tone: .crit))
-              .disabled(busy)
-          }
           // A scout's computer goes with the scout, in its settings.
           if machine.isBorrowed || isNobodys {
             let label = machine.isBorrowed ? CloudBorrowedDeleteWords.button(mac: machine.isMac) : "Delete computer"
@@ -503,7 +515,9 @@ struct CloudMachineControls: View {
         }
         // An account delete: no wake, so it works on an asleep computer too.
         if let target = CloudLaneDeleteTarget(machine: machine, onDeleted: { await store.reload() }) {
-          Button(role: .destructive) { CloudLaneActions.shared.delete(target) } label: { Label("Delete lane", systemImage: "trash") }
+          Button(role: .destructive) {
+            if let onDeleteLane { onDeleteLane() } else { CloudLaneActions.shared.delete(target) }
+          } label: { Label("Delete lane", systemImage: "trash") }
             .buttonStyle(ADEKitButtonStyle(tone: .crit))
             .disabled(busy)
         }
@@ -529,7 +543,7 @@ struct CloudMachineControls: View {
       if let lane = machine.lane {
         CloudSavedWorkRow(syncService: store.syncService, laneId: lane.laneId, machineKey: machine.machineKey)
       }
-      // The note explains Free computer or Delete computer, so it shows only with that button.
+      // The note explains Delete computer, so it shows only with that button.
       if isScouts {
         if store.canManage {
           Text("To remove \(scout.map { "\($0.name)'s" } ?? "this") computer, move or delete \(scout?.name ?? "its \(Brand.botNoun)") in \(scout == nil ? "the \(Brand.botNoun)'s" : "its") settings.")
@@ -539,7 +553,8 @@ struct CloudMachineControls: View {
         }
       } else if machine.isBorrowed {
         if store.canManage {
-          Text("Deleting it removes everything saved only on it. \(CloudBorrowedDeleteWords.borrowerStays)")
+          let stays = machine.runnerLaneId != nil ? CloudBorrowedDeleteWords.laneBorrowerStays : CloudBorrowedDeleteWords.borrowerStays
+          Text("Deleting it removes everything saved only on it. \(stays)")
             .font(.system(size: 12))
             .foregroundStyle(ADEColor.textMuted)
             .fixedSize(horizontal: false, vertical: true)
@@ -551,12 +566,8 @@ struct CloudMachineControls: View {
             .foregroundStyle(ADEColor.textMuted)
             .fixedSize(horizontal: false, vertical: true)
         }
-      } else if machine.noLane ? isNobodys : store.canManage {
-        Text(machine.noLane
-          ? "Deleting it removes everything on its disk for good."
-          : machine.isMac
-            ? "Keep the lane, delete the Mac and its drive: \(Brand.name) pushes the lane's work to GitHub first. The lane and its chats stay; your next message starts a new Mac."
-            : "Free computer pushes the lane's work to GitHub, then removes the computer. The lane and its chats stay; your next message makes a new computer.")
+      } else if isNobodys {
+        Text("Deleting it removes everything on its disk for good.")
           .font(.system(size: 12))
           .foregroundStyle(ADEColor.textMuted)
           .fixedSize(horizontal: false, vertical: true)
@@ -584,7 +595,8 @@ struct CloudMachineControls: View {
       Button("Cancel", role: .cancel) {}
     } message: {
       if machine.isBorrowed {
-        Text(CloudBorrowedDeleteWords.message(stays: CloudBorrowedDeleteWords.borrowerStays))
+        let stays = machine.runnerLaneId != nil ? CloudBorrowedDeleteWords.laneBorrowerStays : CloudBorrowedDeleteWords.borrowerStays
+        Text(CloudBorrowedDeleteWords.message(stays: stays))
       } else {
         Text(cloudPrependingBorrowedDelete(
           syncService.cloudBorrowedInstances(onComputer: machine.instanceId),
@@ -592,15 +604,6 @@ struct CloudMachineControls: View {
           to: "Everything on its disk is gone for good: repos, lanes, and any work not pushed."
         ))
       }
-    }
-    .alert(machine.isMac ? "Delete the Mac and its drive without saving?" : "Delete the computer without saving?", isPresented: $confirmDeleteUnsaved) {
-      Button(machine.isMac ? "Delete the Mac" : "Delete computer", role: .destructive) { Task { await store.deleteWithoutSaving(machine) } }
-      Button("Cancel", role: .cancel) {}
-    } message: {
-      // The free's own reason first, when it gave one.
-      let reason = nonEmptyTrimmed(store.freeFailures[machine.instanceId]).map { $0.last.map(".!?".contains) == true ? $0 : $0 + "." }
-        ?? "\(Brand.name) couldn't push the lane's work to GitHub."
-      Text("\(reason) Work that isn't on GitHub is lost for good. The lane and its chats stay.")
     }
     .alert(heldWords?.confirmTitle ?? "", isPresented: $confirmDeleteHeld) {
       Button(CloudIdleHeldWords.confirmLabel, role: .destructive) {
@@ -610,15 +613,6 @@ struct CloudMachineControls: View {
       Button("Cancel", role: .cancel) {}
     } message: {
       Text(heldWords.map { cloudHeldDeleteBody($0, instanceId: machine.instanceId, sync: syncService) } ?? "")
-    }
-    .alert(
-      CloudComputerActionWords.freeTitle(machine.displayName, mac: machine.isMac),
-      isPresented: $confirmFree
-    ) {
-      Button(CloudComputerActionWords.freeButton(mac: machine.isMac)) { Task { await store.freeComputer(machine) } }
-      Button("Cancel", role: .cancel) {}
-    } message: {
-      Text(CloudComputerActionWords.freeBody(mac: machine.isMac, awake: machine.isAwake))
     }
   }
 
@@ -902,6 +896,20 @@ struct CloudLaneDeleteTarget: Identifiable {
 }
 
 extension CloudLaneDeleteTarget {
+  /// The lane a listed computer was made for. Nil: it holds none, or it is a
+  /// scout's or a borrowed one.
+  init?(laneComputer instance: CloudServerInstance?, onDeleted: (@MainActor () async -> Void)? = nil) {
+    guard let instance, !instance.isGone, let laneId = instance.laneId, !instance.isBorrowed, instance.botId == nil else { return nil }
+    self.init(
+      instanceId: instance.id,
+      accountMachineKey: instance.machineKey,
+      laneId: laneId,
+      laneName: instance.laneName.flatMap { nonEmptyTrimmed($0) } ?? "Cloud lane",
+      unpushed: instance.laneWork?.unpushed,
+      onDeleted: onDeleted
+    )
+  }
+
   /// The delete of a dashboard computer's lane. Nil for a computer with no lane.
   init?(machine: CloudPhoneMachine, onDeleted: (@MainActor () async -> Void)? = nil) {
     guard let lane = machine.lane else { return nil }
@@ -916,30 +924,42 @@ extension CloudLaneDeleteTarget {
   }
 }
 
-/// The "Manage computer" page of a cloud lane, opened from a lane menu.
-struct CloudComputerManageTarget: Identifiable, Equatable {
-  let instanceId: String
-  var showsOpenWork = true
-  var id: String { instanceId }
+/// What Manage opens: a lane's one sheet, or the page of a computer with no lane.
+enum CloudManageTarget: Identifiable {
+  case lane(LaneManageRequest)
+  case computer(instanceId: String)
+
+  var id: String {
+    switch self {
+    case .lane(let request): "lane:\(request.id)"
+    case .computer(let instanceId): "computer:\(instanceId)"
+    }
+  }
+
+  /// The computer it is about.
+  var instanceId: String? {
+    switch self {
+    case .lane(let request): request.cloudTarget?.instanceId
+    case .computer(let instanceId): instanceId
+    }
+  }
 }
 
-/// Where a cloud lane's delete and its computer's page open from, and where
-/// their result shows as a toast. Any screen asks; the frontmost host (the
+/// Where Manage lane and a computer's page open from, and where a cloud
+/// lane's result shows as a toast. Any screen asks; the frontmost host (the
 /// app's root, or a sheet that hosts with `cloudLaneActionsHost()`) presents.
 /// Nothing polls: each ask sets one value and the sheet clears it.
 @MainActor
 final class CloudLaneActions: ObservableObject {
   static let shared = CloudLaneActions()
 
-  @Published private(set) var deleteTarget: CloudLaneDeleteTarget?
-  /// Each host's "Manage computer" sheet. One per host, so a computer page
-  /// asked from inside another one opens over it and the first stays open.
-  @Published private(set) var manageTargets: [UUID: CloudComputerManageTarget] = [:]
+  /// Each host's Manage sheet. One per host, so one asked from inside
+  /// another opens over it and the first stays open.
+  @Published private(set) var manageTargets: [UUID: CloudManageTarget] = [:]
   /// The result of a delete; the frontmost host shows it.
   @Published var toast: ADEToastMessage?
   /// Hosts on screen, the frontmost last.
   @Published private(set) var hosts: [UUID] = []
-  private var deletePresenter: UUID?
   /// The computer-limit card (`computer_limit`), on the host frontmost when it was asked.
   @Published private(set) var computerLimit: CloudComputerLimit?
   private var limitPresenter: UUID?
@@ -954,19 +974,32 @@ final class CloudLaneActions: ObservableObject {
     if on { freeing.insert(instanceId) } else { freeing.remove(instanceId) }
   }
 
-  /// Asks before deleting a cloud lane. `fromMenu`: a context menu is still
+  /// The one Manage lane sheet. `fromMenu`: a context menu is still
   /// closing, and a sheet presented into that is dropped.
-  func delete(_ target: CloudLaneDeleteTarget, fromMenu: Bool = false) {
-    present(fromMenu) { [self] in
-      deletePresenter = hosts.last
-      deleteTarget = target
-    }
+  func manageLane(_ request: LaneManageRequest, fromMenu: Bool = false) {
+    show(.lane(request), fromMenu: fromMenu)
   }
 
+  /// Manage lane on its Delete tab, for a lane on its own cloud computer.
+  func delete(_ target: CloudLaneDeleteTarget, fromMenu: Bool = false) {
+    manageLane(LaneManageRequest(cloud: target, sync: SyncMenuSafePublisher.shared.service), fromMenu: fromMenu)
+  }
+
+  /// A computer's size, disk and power: the computer tab of its lane's
+  /// Manage lane, or its own page when it holds no lane (a scout's, or one
+  /// that a chat borrowed).
   func manageComputer(instanceId: String, showsOpenWork: Bool = true, fromMenu: Bool = false) {
+    let sync = SyncMenuSafePublisher.shared.service
+    guard let target = CloudLaneDeleteTarget(laneComputer: sync.cloudServerInstances.first { $0.id == instanceId }) else {
+      return show(.computer(instanceId: instanceId), fromMenu: fromMenu)
+    }
+    manageLane(LaneManageRequest(cloud: target, tab: .computer, showsOpenWork: showsOpenWork, sync: sync), fromMenu: fromMenu)
+  }
+
+  private func show(_ target: CloudManageTarget, fromMenu: Bool) {
     present(fromMenu) { [self] in
       guard let host = hosts.last else { return }
-      manageTargets[host] = CloudComputerManageTarget(instanceId: instanceId, showsOpenWork: showsOpenWork)
+      manageTargets[host] = target
     }
   }
 
@@ -992,27 +1025,20 @@ final class CloudLaneActions: ObservableObject {
     limitPresenter = nil
   }
 
-  func deleteTarget(for host: UUID) -> CloudLaneDeleteTarget? { deletePresenter == host ? deleteTarget : nil }
-  func manageTarget(for host: UUID) -> CloudComputerManageTarget? { manageTargets[host] }
-
-  func closeDelete() {
-    deleteTarget = nil
-    deletePresenter = nil
-  }
+  func manageTarget(for host: UUID) -> CloudManageTarget? { manageTargets[host] }
 
   func closeManage(host: UUID) {
     manageTargets[host] = nil
   }
 
-  /// Every computer page closes: the person opened a lane's work, which
+  /// Every Manage sheet closes: the person opened a lane's work, which
   /// shows under them.
   func closeAllManage() {
     manageTargets.removeAll()
   }
 
-  /// A deleted lane's computer pages have nothing left to show: they close too.
+  /// The sheets about a deleted lane's computer have nothing left to show: they close.
   func deleted(instanceId: String) {
-    closeDelete()
     manageTargets = manageTargets.filter { $0.value.instanceId != instanceId }
   }
 
@@ -1039,13 +1065,12 @@ private struct CloudLaneActionsHost: ViewModifier {
         get: { actions.manageTarget(for: id) },
         set: { if $0 == nil { actions.closeManage(host: id) } }
       )) { target in
-        CloudLaneManageSheet(syncService: SyncMenuSafePublisher.shared.service, instanceId: target.instanceId, showsOpenWork: target.showsOpenWork)
-      }
-      .sheet(item: Binding(
-        get: { actions.deleteTarget(for: id) },
-        set: { if $0 == nil { actions.closeDelete() } }
-      )) { target in
-        CloudLaneDeleteSheet(target: target)
+        switch target {
+        case .lane(let request):
+          LaneManageSheet(request)
+        case .computer(let instanceId):
+          CloudLaneManageSheet(syncService: SyncMenuSafePublisher.shared.service, instanceId: instanceId)
+        }
       }
       .sheet(item: Binding(
         get: { actions.computerLimit(for: id) },
@@ -1063,9 +1088,9 @@ private struct CloudLaneActionsHost: ViewModifier {
 }
 
 extension View {
-  /// Presents a cloud lane's delete and its computer's page when this is the
-  /// frontmost host, and shows their results as toasts. The app's root hosts;
-  /// so does each sheet a cloud lane's delete can be asked from.
+  /// Presents Manage lane and a computer's page when this is the frontmost
+  /// host, and shows a cloud lane's results as toasts. The app's root hosts;
+  /// so does each sheet that can ask for one of them.
   func cloudLaneActionsHost() -> some View {
     modifier(CloudLaneActionsHost())
   }
@@ -1073,41 +1098,71 @@ extension View {
 
 /// The steps of a cloud lane's account delete once the person (or a checked
 /// lane move) decided it: the computer goes, then its row on the account,
-/// then the lane's saved chats. No wake and no work check. The delete sheet
+/// then the lane's saved chats. No wake and no work check. Manage lane
 /// and the move after a lane moved off ADE Cloud both run it; the move
 /// deletes only the saved copies of the chats that moved (`onlyChats`).
 enum CloudLaneComputerDelete {
-  struct Outcome {
+  struct Outcome: Equatable {
     /// Why the computer is still there; nil when it is gone.
     let failure: String?
     /// The computer is gone but some of its saved chats are not.
-    let chatsLeft: Bool
-    /// Nothing broke: the computer was used or woke since its work was read
-    /// (`CloudRefusalCode.deleteWaits`), so it stays and the person checks
-    /// again. `failure` holds the server's sentence.
-    var checkAgain = false
+    var chatsLeft = false
+    /// Nothing broke, it can't go yet: it was used or woke since its work was read, or its delete still runs.
+    var later = false
+    /// The person kept it when its work couldn't be saved.
+    var keptByPerson = false
+    /// It went without a copy of its work.
+    var withoutCopy = false
+
+    var checkAgain: Bool { later }
+    var gone: Bool { failure == nil }
+    static func stays(_ why: String, later: Bool = false) -> Outcome { Outcome(failure: why, later: later) }
   }
 
+  /// The server answers "not found" both for a computer already gone and for
+  /// one on another account; only the first is a delete that worked. Nil: go on.
+  static func notOnThisAccount(_ instanceId: String, client: CloudServerClient) async -> String? {
+    do {
+      _ = try await client.instance(instanceId)
+    } catch CloudServerClient.Failure.noAccess {
+      if (try? await client.instances())?.contains(where: { $0.id == instanceId && !$0.isGone }) != true {
+        return "This computer isn't on the \(Brand.name) account this phone is signed in to, so \(Brand.name) can't delete it from here. Sign in with the account that owns it, then try again."
+      }
+    } catch {
+      // A read that didn't answer: the delete says whether it worked.
+    }
+    return nil
+  }
+
+  /// Saves its work first, and asks once more when that fails (`CloudComputerDeletion`).
   @MainActor
   static func run(
     client: CloudServerClient,
     instanceId: String,
     accountMachineKey: String?,
     laneId: String,
+    name: String,
+    keepChats: Bool = false,
     onlyChats: Set<String>? = nil,
     onlyIfRestedAt: Double? = nil,
+    onlyBefore: Date? = nil,
     sync: SyncService
   ) async -> Outcome {
-    do {
-      // Waits until ADE Cloud confirms the computer is gone.
-      // A move (`onlyChats != nil`) keeps unmoved chats on the server and deletes only the moved ones below.
-      guard try await client.deleteInstanceConfirmed(instanceId, keepChats: onlyChats != nil, onlyIfRestedAt: onlyIfRestedAt) else {
-        return Outcome(failure: "\(Brand.cloudName) took the delete but the computer is still there. Check again in a minute; if it stays, delete it again.", chatsLeft: true)
-      }
-    } catch CloudServerClient.Failure.refused(let code, let message, _) where CloudRefusalCode.deleteWaits.contains(code) {
-      return Outcome(failure: message, chatsLeft: true, checkAgain: true)
-    } catch {
-      return Outcome(failure: cloudServerFailureMessage(error), chatsLeft: true)
+    // Waits until ADE Cloud confirms the computer is gone.
+    // A move (`onlyChats != nil`) keeps unmoved chats on the server and deletes only the moved ones below.
+    let end = await CloudComputerDeletion.run(
+      client: client,
+      instanceId: instanceId,
+      name: name,
+      keepChats: keepChats || onlyChats != nil,
+      onlyIfRestedAt: onlyIfRestedAt,
+      onlyBefore: onlyBefore
+    )
+    let withoutCopy: Bool
+    switch end {
+    case .kept: return Outcome(failure: "You kept it.", keptByPerson: true)
+    case .stays(let why, let later): return .stays(why, later: later)
+    case .gone(let without): withoutCopy = without
     }
     // The account server takes a deleted computer off the account's machines
     // itself (else the lane stays in Lanes and Work from the machine list).
@@ -1120,7 +1175,9 @@ enum CloudLaneComputerDelete {
     // The chats go after the computer, so a last saved part can't bring one back.
     // No machine key: its saved chats can't be named, so none were deleted.
     var chatsLeft = accountMachineKey == nil
-    if let machineKey = accountMachineKey {
+    if keepChats {
+      chatsLeft = false
+    } else if let machineKey = accountMachineKey {
       if let onlyChats {
         // A move: the chats it left (Done, archived, another surface) stay
         // readable from ADE Cloud. Its chats are all under this key.
@@ -1141,182 +1198,8 @@ enum CloudLaneComputerDelete {
     }
     // The lists drop the lane and its chats now (after a move, only the chats
     // it carried); an older read can't bring them back.
-    sync.noteCloudLaneDeleted(laneId, onlyChats: onlyChats, machineKey: accountMachineKey)
-    return Outcome(failure: nil, chatsLeft: chatsLeft)
-  }
-}
-
-/// "Delete <lane>?": the account delete of a cloud lane, the desktop's
-/// `deleteCloudLane.tsx` on the phone. It deletes the lane's computer through
-/// the account server (no wake, so it works on an asleep computer too), then
-/// the lane's saved chats. When the lane's work may not all be on GitHub it
-/// warns, with the saved work's download in the sheet.
-struct CloudLaneDeleteSheet: View {
-  let target: CloudLaneDeleteTarget
-  @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
-  private var syncService: SyncService { syncPublishes.service }
-  @State private var deleting = false
-  /// Why the last delete didn't go through; it stays in the sheet, not only in a toast.
-  @State private var failure: String?
-  /// The computer as the sheet read it when it opened: the work it warns
-  /// about and the rest the delete sends (`savedRestStamp`), from one read so
-  /// they can't disagree. The delete goes only while the computer still rests
-  /// from that read, so work added since, from any device, can't go unseen.
-  /// Nil until the read answers; Delete waits for it.
-  @State private var opened: OpenedRead?
-
-  struct OpenedRead {
-    let unpushed: Bool?
-    let restedAt: Double?
-  }
-
-  /// The work the sheet warns about: the opening read's, else (that read
-  /// failed or hasn't answered) the list's.
-  private var unpushed: Bool? {
-    if let opened { return opened.unpushed }
-    return target.unpushed
-  }
-
-  var body: some View {
-    NavigationStack {
-      ScrollView {
-        VStack(alignment: .leading, spacing: 14) {
-          if let failure {
-            ADESettingsNotice(message: failure, tone: .crit, dismiss: { self.failure = nil })
-          }
-          let borrowed = syncService.cloudBorrowedInstances(onComputer: target.instanceId, laneId: target.laneId)
-          if let borrowedWarning = cloudBorrowedDeleteSentence(borrowed, subject: .lane) {
-            ADESettingsNotice(message: borrowedWarning, tone: .warn)
-          }
-          Text("\(Brand.name) deletes the lane, its computer and its chats.")
-            .font(.subheadline)
-            .foregroundStyle(ADEColor.textSecondary)
-            .fixedSize(horizontal: false, vertical: true)
-          if unpushed != false {
-            ADESettingsNotice(
-              message: unpushed == true
-                ? "This lane has work that isn't on GitHub. Deleting the lane deletes \(Brand.cloudName)'s saved copy too."
-                : "\(Brand.name) can't tell whether all of this lane's work is on GitHub. Deleting the lane deletes \(Brand.cloudName)'s saved copy too.",
-              tone: .warn
-            )
-            CloudSavedWorkRow(syncService: syncService, laneId: target.laneId, machineKey: target.accountMachineKey)
-          }
-          Button(role: .destructive) {
-            Task { await delete() }
-          } label: {
-            if deleting {
-              HStack(spacing: 8) {
-                ProgressView().controlSize(.small)
-                Text("Deleting…")
-              }
-            } else {
-              Label("Delete lane", systemImage: "trash")
-            }
-          }
-          .buttonStyle(ADEKitButtonStyle(tone: .crit, wide: true))
-          .disabled(deleting || opened == nil)
-          .adeInspectable("CloudLane.Delete.Confirm")
-        }
-        .padding(16)
-      }
-      .adeAtmosphericBackground(.sheet, accent: CloudBrandColor.mark)
-      .navigationTitle("Delete \(target.laneName)?")
-      .navigationBarTitleDisplayMode(.inline)
-      .toolbar {
-        ToolbarItem(placement: .cancellationAction) {
-          Button("Cancel") { CloudLaneActions.shared.closeDelete() }
-            .disabled(deleting)
-        }
-      }
-    }
-    .presentationDetents([.medium, .large])
-    .interactiveDismissDisabled(deleting)
-    // One read as the sheet opens: what the person looks at is that rest's work.
-    .task {
-      if opened == nil { opened = await readOpened() }
-    }
-    // A failure shows here, over the sheet that stays open.
-    .cloudLaneActionsHost()
-  }
-
-  /// The computer's work and rest as the sheet opened, with no wake. A read
-  /// that failed keeps the list's work and sends no stamp (the delete then
-  /// goes as before); an awake computer, or one whose work isn't all saved,
-  /// has no stamp either.
-  private func readOpened() async -> OpenedRead {
-    guard let client = await syncService.cloudServerClient(),
-          let instance = try? await client.instance(target.instanceId)
-    else { return OpenedRead(unpushed: target.unpushed, restedAt: nil) }
-    return OpenedRead(unpushed: instance.laneWork?.unpushed, restedAt: instance.savedRestStamp)
-  }
-
-  private func delete() async {
-    guard !deleting else { return }
-    // Set before the client read, which can wait on a token refresh: a
-    // second tap or a Cancel meanwhile does nothing.
-    deleting = true
-    defer { deleting = false }
-    let actions = CloudLaneActions.shared
-    guard let client = await syncService.cloudServerClient() else {
-      ADEHaptics.error()
-      actions.toast = ADEToastMessage(text: "Couldn't delete \(target.laneName)", kind: .failure, detail: "Sign in to \(Brand.name), then try again.")
-      return
-    }
-    func fail(_ why: String) {
-      ADEHaptics.error()
-      failure = why
-      actions.toast = ADEToastMessage(text: "Couldn't delete \(target.laneName)", kind: .failure, detail: why)
-    }
-    failure = nil
-    // The server answers "not found" both for a computer already gone and for
-    // one on another account; only the first is a delete that worked.
-    do {
-      _ = try await client.instance(target.instanceId)
-    } catch CloudServerClient.Failure.noAccess {
-      if (try? await client.instances())?.contains(where: { $0.id == target.instanceId && !$0.isGone }) != true {
-        fail("This computer isn't on the \(Brand.name) account this phone is signed in to, so \(Brand.name) can't delete it from here. Sign in with the account that owns it, then try again.")
-        return
-      }
-    } catch {
-      // A read that didn't answer: the delete below says whether it worked.
-    }
-    let outcome = await CloudLaneComputerDelete.run(
-      client: client,
-      instanceId: target.instanceId,
-      accountMachineKey: target.accountMachineKey,
-      laneId: target.laneId,
-      onlyIfRestedAt: opened?.restedAt,
-      sync: syncService
-    )
-    if outcome.checkAgain {
-      // Used or woken since its work was read: nothing broke and nothing was
-      // deleted. A plain notice; the sheet closes, and opening it again reads
-      // the work again.
-      actions.closeDelete()
-      actions.toast = ADEToastMessage(
-        text: "\(target.laneName) isn't deleted",
-        kind: .info,
-        detail: outcome.failure ?? "This computer was used after \(Brand.name) checked its work. Check again, then delete."
-      )
-      await syncService.refreshCloudServerInstances()
-      return
-    }
-    if let why = outcome.failure {
-      fail(why)
-      return
-    }
-    let chatsLeft = outcome.chatsLeft
-    ADEHaptics.success()
-    actions.deleted(instanceId: target.instanceId)
-    actions.toast = ADEToastMessage(
-      text: "Deleted \(target.laneName)",
-      kind: chatsLeft ? .info : .success,
-      detail: chatsLeft
-        ? "The lane and its computer are gone. \(Brand.name) couldn't delete all its chats; remove the rest in Work."
-        : "The lane, its computer and its chats are gone."
-    )
-    await syncService.refreshCloudServerInstances()
-    await target.onDeleted?()
+    if !keepChats { sync.noteCloudLaneDeleted(laneId, onlyChats: onlyChats, machineKey: accountMachineKey) }
+    return Outcome(failure: nil, chatsLeft: chatsLeft, withoutCopy: withoutCopy)
   }
 }
 

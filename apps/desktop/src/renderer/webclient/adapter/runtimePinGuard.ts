@@ -1,4 +1,5 @@
 import { markExpected } from "../../../shared/expectedError";
+import { isMachineScopePin } from "../../../shared/machineScope";
 import type { OpenProjectBinding } from "../../../shared/types";
 import type { AdeSyncClient } from "../sync";
 import type { AdapterProjectState } from "./infra/projectState";
@@ -125,6 +126,17 @@ export function assertWebMachinePinRoutable(operation: string, pin: RuntimePinAr
   );
 }
 
+/** Only for operations that support both project and machine pins. A machine
+ * pin names a target but its synthetic project id has no project to match. */
+export function resolveWebPinScope(operation: string, pin: RuntimePinArg, scope: RuntimePinScope): "machine" | "project" {
+  if (isMachineScopePin(pin)) {
+    assertWebMachinePinRoutable(operation, pin, scope.client);
+    return "machine";
+  }
+  assertWebRuntimePinRoutable(operation, pin, scope);
+  return "project";
+}
+
 /**
  * Wrap the members of a namespace that take a trailing runtime pin, so each
  * one refuses a pin this adapter cannot serve (see
@@ -136,6 +148,7 @@ export function guardPinnedMembers<T extends object>(
   operationPrefix: string,
   pinArgIndex: Record<string, number>,
   scope: RuntimePinScope,
+  validate: typeof assertWebRuntimePinRoutable = assertWebRuntimePinRoutable,
 ): T {
   const members = namespace as Record<string, unknown>;
   for (const [name, index] of Object.entries(pinArgIndex)) {
@@ -147,7 +160,7 @@ export function guardPinnedMembers<T extends object>(
     const subscription = /^on[A-Z]/.test(name);
     members[name] = (...args: unknown[]) => {
       try {
-        assertWebRuntimePinRoutable(`${operationPrefix}.${name}`, args[index] as RuntimePinArg, scope);
+        validate(`${operationPrefix}.${name}`, args[index] as RuntimePinArg, scope);
       } catch (error) {
         if (subscription) throw error;
         return Promise.reject(error);

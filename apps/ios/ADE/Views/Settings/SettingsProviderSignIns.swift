@@ -65,13 +65,13 @@ private func providerSignInDay(_ date: Date) -> String {
 /// One provider's tile for ADE Cloud: its status word, the account, and one
 /// line on how the sign-in got there (`adeCloudTile`, in the phone's words).
 struct ProviderCloudTile: Identifiable, Equatable {
-  enum State: Equatable { case signedIn, notSignedIn, off }
+  enum State: Equatable { case signedIn, notSignedIn, off, perComputer }
 
   let provider: String
   let label: String
   let state: State
   let account: String?
-  /// "From Mac Studio", "Cloud pass", "Saved key", "Sign in on the cloud computer".
+  /// "From Mac Studio", "Saved key", "Sign in on the cloud computer".
   let source: String
   /// The sign-in in use, for its switch; nil when there is none to switch.
   let signIn: ProviderLoginsPhoneStatus.SignIn?
@@ -82,6 +82,7 @@ struct ProviderCloudTile: Identifiable, Equatable {
     switch state {
     case .signedIn: return "Signed in"
     case .notSignedIn: return "Not signed in"
+    case .perComputer: return "Per computer"
     case .off: return "Off"
     }
   }
@@ -90,7 +91,7 @@ struct ProviderCloudTile: Identifiable, Equatable {
     switch state {
     case .signedIn: return .ok
     case .notSignedIn: return .warn
-    case .off: return .neutral
+    case .perComputer, .off: return .neutral
     }
   }
 }
@@ -109,25 +110,21 @@ func providerCloudTile(_ provider: String, status: ProviderLoginsPhoneStatus) ->
   func tile(_ state: ProviderCloudTile.State, _ account: String?, _ source: String, _ signIn: ProviderLoginsPhoneStatus.SignIn? = nil) -> ProviderCloudTile {
     ProviderCloudTile(provider: provider, label: label, state: state, account: account, source: source, signIn: signIn)
   }
+  if provider == "claude" {
+    return tile(.perComputer, nil, "Not shared. Sign in on each cloud computer")
+  }
+  if provider == "codex" {
+    return status.cloud.inUse[provider] == "key"
+      ? tile(.signedIn, nil, "Saved key")
+      : tile(.perComputer, nil, "Sign in on each cloud computer · optional OpenAI API key")
+  }
+  if provider == "antigravity" {
+    return status.cloud.inUse[provider] == "key"
+      ? tile(.signedIn, nil, "Saved key")
+      : tile(.perComputer, nil, "Sign in on each cloud computer · optional Gemini API key")
+  }
   if !status.cloud.enabled {
     return tile(.off, nil, "Your sign-ins aren't shared with \(Brand.cloudName)")
-  }
-  if provider == "claude" {
-    // Claude's own login is never carried: ADE Cloud uses a Claude pass.
-    switch providerCloudClaudePassNeed(status) {
-    case .ended(let at):
-      return tile(.notSignedIn, nil, providerCloudPassEndedLine(at))
-    case .off:
-      return tile(.notSignedIn, nil, "Off for \(Brand.cloudName)")
-    case .noPass, nil:
-      break
-    }
-    let passes = (status.claudePasses ?? []).filter { $0.unreadable != true && $0.on != false && $0.state != "ended" }
-    if let pass = passes.first(where: { $0.newChats == true }) ?? passes.first {
-      let ends = pass.endsInDays.map { $0 <= 14 ? ". Ends in \(max(0, Int($0))) days" : "" } ?? ""
-      return tile(.signedIn, pass.email ?? pass.label, "Cloud pass\(ends)")
-    }
-    return tile(.notSignedIn, nil, "Approve a Claude pass in the \(Brand.name) desktop app")
   }
   if status.cloud.inUse[provider] == "key" {
     return tile(.signedIn, nil, "Saved key")
@@ -148,62 +145,6 @@ func providerCloudTile(_ provider: String, status: ProviderLoginsPhoneStatus) ->
   return tile(.notSignedIn, nil, "Sign in on any of your computers")
 }
 
-/// Why ADE Cloud has no Claude pass that works, from the account's passes
-/// (desktop `claudeTile` rows C1, C5 and C6).
-enum ProviderCloudClaudePassNeed: Equatable {
-  /// C1: the account has no Claude pass.
-  case noPass
-  /// C5: Claude ended every pass. The date is when the newest one ended.
-  case ended(at: Date?)
-  /// C6: no pass that still works is on for ADE Cloud.
-  case off
-}
-
-/// What ADE Cloud lacks to run Claude, or nil when a pass works or the phone
-/// can't tell (an older brain, a pass it can't read). Only a definite answer
-/// may hold a send. Sign-ins switched off for ADE Cloud are checked by the
-/// caller: that is a choice, not a missing pass.
-func providerCloudClaudePassNeed(_ status: ProviderLoginsPhoneStatus) -> ProviderCloudClaudePassNeed? {
-  guard let passes = status.claudePasses else { return nil }
-  if passes.isEmpty { return .noPass }
-  // A pass with no state comes from an older brain: not known, never ended.
-  let readable = passes.filter { $0.unreadable != true && $0.state != nil }
-  guard !readable.isEmpty else { return nil }
-  // A pass this brain can't classify may still work: no definite answer.
-  if passes.contains(where: { ($0.unreadable == true || $0.state == nil) && $0.on != false }) { return nil }
-  if readable.allSatisfy({ $0.state == "ended" }) {
-    let newest = readable.compactMap(\.endedAt).max()
-    return .ended(at: newest.map { Date(timeIntervalSince1970: $0 / 1000) })
-  }
-  if !readable.contains(where: { $0.on != false && $0.state != "ended" }) { return .off }
-  return nil
-}
-
-/// "today", "yesterday" or "on Nov 3", after "stopped working".
-func providerCloudPassEndDay(_ date: Date) -> String {
-  if Calendar.current.isDateInToday(date) { return "today" }
-  if Calendar.current.isDateInYesterday(date) { return "yesterday" }
-  let sameYear = Calendar.current.isDate(date, equalTo: Date(), toGranularity: .year)
-  return "on " + (sameYear
-    ? date.formatted(.dateTime.month(.abbreviated).day())
-    : date.formatted(.dateTime.month(.abbreviated).day().year()))
-}
-
-/// "Claude ended your pass on Nov 3" (C5).
-func providerCloudPassEndedLine(_ endedAt: Date?) -> String {
-  endedAt.map { "Claude ended your pass \(providerCloudPassEndDay($0))" } ?? "Claude ended your pass"
-}
-
-/// The words of an ended pass, as desktop's end notice says them
-/// (`adeCloudEndNotice.ts`). The phone can't make a pass: it says where to.
-func providerCloudPassEndedDetail(_ endedAt: Date?) -> String {
-  let stopped = endedAt.map { "stopped working \(providerCloudPassEndDay($0))" } ?? "stopped working"
-  return "Claude chats and automations on your \(Brand.cloudName) computers \(stopped). \(Brand.name) can't renew a pass on its own: renew it in the \(Brand.name) desktop app, in Settings › Providers › \(Brand.cloudName) › Claude, and they work again."
-}
-
-/// Settings › Providers › ADE Cloud: the one switch for all, then the same
-/// grouped list every computer gets — what works, then what needs you — and
-/// each provider's page with its cards.
 struct ProviderCloudPlace: View {
   let syncService: SyncService
   @ObservedObject var model: ProviderLoginsModel
@@ -211,6 +152,7 @@ struct ProviderCloudPlace: View {
   var body: some View {
     VStack(alignment: .leading, spacing: ADEKit.sectionGap) {
       if let status = model.status {
+        let tiles = providerCloudTiles(status)
         ADESettingsSection(
           "\(Brand.cloudName)",
           hint: "Your cloud computers sign in with these. A sign-in on any of your computers reaches them in about a minute.",
@@ -230,11 +172,13 @@ struct ProviderCloudPlace: View {
               .tint(ADEColor.accent)
               .disabled(!model.canWrite || model.pendingAll != nil)
             }
+            ForEach(tiles.filter { $0.state == .perComputer }) { tile in
+              ProviderCloudProviderRow(tile: tile)
+            }
           }
         }
-        let tiles = providerCloudTiles(status)
         let ready = tiles.filter { $0.state == .signedIn }
-        let rest = tiles.filter { $0.state != .signedIn }
+        let rest = tiles.filter { $0.state != .signedIn && $0.state != .perComputer }
         if !rest.isEmpty {
           ADESettingsSection(
             status.cloud.enabled ? "Needs you" : "Not shared",
@@ -292,7 +236,7 @@ struct ProviderCloudProviderRow: View {
 
   var body: some View {
     HStack(spacing: 12) {
-      ADEBrandTile(brand: .provider(tile.provider), size: 30, dimmed: tile.state != .signedIn)
+      ADEBrandTile(brand: .provider(tile.provider), size: 30, dimmed: tile.state != .signedIn && tile.state != .perComputer)
       VStack(alignment: .leading, spacing: 2) {
         Text(tile.label)
           .font(.system(size: 15, weight: .medium))
@@ -301,13 +245,15 @@ struct ProviderCloudProviderRow: View {
         Text(streamerMode ? tile.source : tile.account.map { "\($0) · \(tile.source)" } ?? tile.source)
           .font(.system(size: 12.5))
           .foregroundStyle(ADEColor.textSecondary)
-          .lineLimit(1)
-          .truncationMode(.middle)
+          .lineLimit(2)
+          .fixedSize(horizontal: false, vertical: true)
       }
       .layoutPriority(1)
       Spacer(minLength: 8)
-      ADESettingsStatus(text: tile.word, tone: tile.tone)
-      ADESettingsChevron()
+      if tile.state != .perComputer {
+        ADESettingsStatus(text: tile.word, tone: tile.tone)
+        ADESettingsChevron()
+      }
     }
     .padding(.horizontal, ADEKit.inset)
     .padding(.vertical, 11)
@@ -349,25 +295,22 @@ struct ProviderCloudProviderPage: View {
               ADESettingsValueRow(title: "Account", value: account)
             }
             ADESettingsValueRow(title: "Sign-in", value: tile.source)
-            ADESettingsValueRow(
-              title: "Sharing",
-              value: status.cloud.enabled ? "On" : "Off",
-              tone: status.cloud.enabled ? .ok : .neutral
-            )
+            if provider != "claude" && provider != "codex" && provider != "antigravity" {
+              ADESettingsValueRow(
+                title: "Sharing",
+                value: status.cloud.enabled ? "On" : "Off",
+                tone: status.cloud.enabled ? .ok : .neutral
+              )
+            }
           }
         }
         let cards = status.cards(for: provider)
         if provider == "claude" {
-          claudePassSection(status)
-          switch status.cloud.enabled ? providerCloudClaudePassNeed(status) : nil {
-          case .ended(let at):
-            ADESettingsNotice(message: "Claude ended your pass for \(Brand.cloudName). \(providerCloudPassEndedDetail(at))", tone: .crit)
-          case .off:
-            ADESettingsNotice(message: "Every Claude pass is off for \(Brand.cloudName). Turn one on in the \(Brand.name) desktop app, in Settings › Providers › \(Brand.cloudName) › Claude.", tone: .warn)
-          case .noPass, nil:
-            EmptyView()
-          }
-          ADESettingsNotice(message: "\(Brand.cloudName) never uses Claude's own login. A Claude pass (one approve, good for a year, cloud only) is made in the \(Brand.name) desktop app.", tone: .neutral)
+          ADESettingsNotice(message: "Sign in to Claude on each cloud computer when you start a session. The login stays on that computer.", tone: .neutral)
+        } else if provider == "codex" {
+          ADESettingsNotice(message: "Sign in to Codex on each cloud computer or save an OpenAI API key. Your ChatGPT login stays on the computer where you signed in.", tone: .neutral)
+        } else if provider == "antigravity" {
+          ADESettingsNotice(message: "Sign in to Antigravity on each cloud computer or save a Gemini API key. Your Google login stays on the computer where you signed in.", tone: .neutral)
         } else if cards.isEmpty {
           ADESettingsNotice(message: status.provider(provider)?.carry == "fallback"
             ? "\(tile.label) can't be carried to \(Brand.cloudName). Sign in on the cloud computer, or use a key."
@@ -415,80 +358,6 @@ struct ProviderCloudProviderPage: View {
     }
   }
 
-  @ViewBuilder
-  private func claudePassSection(_ status: ProviderLoginsPhoneStatus) -> some View {
-    ProviderClaudePassesSection(status: status)
-  }
-}
-
-// MARK: - Claude passes
-
-/// The account's Claude passes, by name and state. A pass is made on the
-/// desktop, so these are facts to read, not controls: without them a page
-/// said only what it could not do.
-///
-/// Its own view, so the cloud place and Claude's own provider page both show
-/// the passes. A person who opens Claude should not look in a second place for
-/// the pass that runs Claude on a cloud computer.
-struct ProviderClaudePassesSection: View {
-  @SavedSetting(StreamerMode.key) private var streamerMode = false
-  let status: ProviderLoginsPhoneStatus
-
-  var body: some View {
-    let passes = status.claudePasses ?? []
-    if !passes.isEmpty {
-      ADESettingsSection(
-        passes.count == 1 ? "Claude pass" : "Claude passes · \(passes.count)",
-        hint: "One approve on the desktop, good for a year, for \(Brand.cloudName) only.",
-        symbol: "ticket",
-        tint: .violet
-      ) {
-        ADESettingsRows {
-          ForEach(passes, id: \.key) { pass in
-            ADESettingsRow(
-              title: streamerMode ? "Claude pass" : pass.email ?? pass.label ?? "Claude pass",
-              hint: Self.passLine(pass),
-              symbol: "ticket"
-            ) {
-              ADESettingsStatus(text: Self.passWord(pass), tone: Self.passTone(pass))
-            }
-          }
-        }
-      }
-    }
-  }
-
-  /// What a pass's second line says: where new chats go, and when it runs out.
-  static func passLine(_ pass: ProviderLoginsPhoneStatus.Pass) -> String? {
-    var parts: [String] = []
-    if pass.newChats == true { parts.append("New chats use it") }
-    if pass.on == false { parts.append("Off for \(Brand.cloudName)") }
-    if let days = pass.endsInDays, days <= 30 {
-      parts.append(days <= 0 ? "Out of days" : "Ends in \(max(0, Int(days))) days")
-    }
-    if pass.unreadable == true { parts.append("\(Brand.name) can't read this one") }
-    return parts.isEmpty ? nil : parts.joined(separator: " · ")
-  }
-
-  static func passWord(_ pass: ProviderLoginsPhoneStatus.Pass) -> String {
-    if pass.unreadable == true { return "Unknown" }
-    switch pass.state {
-    case "ended": return "Ended"
-    case "ending_soon": return "Ending soon"
-    case "estimate_passed": return "Past estimate"
-    case "active": return pass.on == false ? "Off" : "Active"
-    default: return pass.on == false ? "Off" : "Saved"
-    }
-  }
-
-  static func passTone(_ pass: ProviderLoginsPhoneStatus.Pass) -> ADEKitTone {
-    if pass.unreadable == true || pass.on == false { return .neutral }
-    switch pass.state {
-    case "ended": return .crit
-    case "ending_soon", "estimate_passed": return .warn
-    default: return .ok
-    }
-  }
 }
 
 // MARK: - A computer's cards

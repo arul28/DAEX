@@ -227,11 +227,40 @@ describe("Recently deleted chats", () => {
     )).toMatchObject({ origin: "lane_delete", externalProvider: "codex", externalId: STOPPED_CODEX_THREAD_ID });
   });
 
+  it("lists and reopens only tracked agent CLIs from a deleted lane, even without a conversation", async () => {
+    insertLane("lane-1");
+    const metadata = { provider: "codex", targetKind: "thread", targetId: null, launch: { model: "gpt-5", instanceId: "work" } };
+    for (const [id, tool, tracked] of [["agent", "codex", 1], ["plain", "shell", 1], ["untracked", "codex", 0]] as const) {
+      insertTerminalSession(id, "lane-1");
+      db.run("update terminal_sessions set tool_type = ?, tracked = ?, goal = ?, resume_metadata_json = ? where id = ?",
+        [tool, tracked, "Fix build", JSON.stringify(metadata), id]);
+    }
+    expect(recordChatsDeletedWithLane(db, {
+      laneId: "lane-1", laneName: "Build", worktreePath: root, chatSessionsDir: root,
+    })).toBe(1);
+    db.run("delete from terminal_sessions where lane_id = 'lane-1'");
+    db.run("delete from lanes where id = 'lane-1'");
+    const reopenCli = vi.fn(async () => ({ sessionId: "agent", mode: "fresh" as const, notice: null }));
+    const service = deletedChatsService({ reopenCli, getLane: async (id) => ({ id }) });
+    expect((await service.list()).chats).toMatchObject([
+      { id: "agent", kind: "cli", toolType: "codex", title: "Fix build", modelId: "gpt-5", withLane: true, laneExists: false },
+    ]);
+    const restore = { fromLaneId: "lane-1", toLaneId: "lane-new" };
+    expect(await service.reopenWithRestoredLane(restore)).toEqual({ reopened: [{ chatSessionId: "agent", title: "Fix build" }], failed: 0 });
+    expect(reopenCli).toHaveBeenCalledWith(expect.objectContaining({
+      laneId: "lane-new", provider: "codex", sameLane: false,
+      snapshot: expect.objectContaining({ goal: "Fix build", resumeMetadata: expect.objectContaining(metadata) }),
+    }));
+    expect((await service.list()).chats).toEqual([]);
+    expect(await service.reopenWithRestoredLane(restore)).toEqual({ reopened: [], failed: 0 });
+  });
+
   it("reopens a restored lane's chats in the new lane, and keeps the ones that fail or were deleted one by one", async () => {
     const home = codexHomeWith(CODEX_THREAD_ID, OTHER_CODEX_THREAD_ID, FAILING_CODEX_THREAD_ID);
     insertDeletedChat({ id: "chat-with-lane", externalId: CODEX_THREAD_ID, configHome: home, laneId: "lane-1", title: "With the lane", origin: "lane_delete" });
     insertDeletedChat({ id: "chat-fails", externalId: FAILING_CODEX_THREAD_ID, configHome: home, laneId: "lane-1", title: "Fails", origin: "lane_delete" });
     insertDeletedChat({ id: "chat-deleted-alone", externalId: OTHER_CODEX_THREAD_ID, configHome: home, laneId: "lane-1", title: "Deleted alone" });
+    insertDeletedChat({ id: "chat-no-history", externalId: STOPPED_CODEX_THREAD_ID, configHome: home, laneId: "lane-1", title: "No history left", origin: "lane_delete" });
     const importSession = vi.fn(async (args: { externalSessionId: string; laneId: string; fork?: boolean }) => {
       if (args.externalSessionId === FAILING_CODEX_THREAD_ID) throw new Error("The agent refused the import.");
       return { chatSessionId: "new-chat", chatSummary: null } as never;
@@ -243,7 +272,7 @@ describe("Recently deleted chats", () => {
     });
     const result = await service.reopenWithRestoredLane({ fromLaneId: "lane-1", toLaneId: "lane-new" });
 
-    expect(result).toEqual({ reopened: [{ chatSessionId: "new-chat", title: "With the lane" }], failed: 1 });
+    expect(result).toEqual({ reopened: [{ chatSessionId: "new-chat", title: "With the lane" }], failed: 2 });
     // A copy in the new lane, because the new lane has a new folder.
     expect(importSession.mock.calls.map(([args]) => [args.externalSessionId, args.laneId, args.fork]).sort()).toEqual([
       [CODEX_THREAD_ID, "lane-new", true],

@@ -20,9 +20,12 @@ import type { AgentChatEvent } from "./types/chat";
  * one side and forgotten on the other.
  */
 
+const STORED_COMMAND_TEXT_MAX_BYTES = 16 * 1024;
 const STORED_COMMAND_OUTPUT_RUNNING_MAX_BYTES = 4 * 1024;
 const STORED_COMMAND_OUTPUT_COMPLETED_MAX_BYTES = 16 * 1024;
 const STORED_COMMAND_OUTPUT_FAILED_MAX_BYTES = 64 * 1024;
+const STORED_TOOL_CALL_ARG_STRING_MAX_BYTES = 8 * 1024;
+const STORED_TOOL_CALL_ARGS_MAX_BYTES = 24 * 1024;
 const STORED_TOOL_RESULT_MAX_BYTES = 16 * 1024;
 const STORED_TOOL_RESULT_FAILED_MAX_BYTES = 64 * 1024;
 // `structured` is the provider's raw payload. Everything ADE actually uses from
@@ -252,22 +255,214 @@ const compactStructuredForStorage = (
   return { value: compacted?.value ?? redacted.value, changed: true };
 };
 
+const isCompactedTextPayload = (text: string, label: string, maxBytes: number): boolean =>
+  typeof text === "string"
+  && (text.startsWith(`[DAEX] Large ${label} was shortened`) || text.startsWith(`[ADE] Large ${label} was shortened`))
+  && utf8Bytes(text) <= maxBytes * 2;
+
+const TOOL_CALL_METADATA_KEYS = new Set([
+  "file_path",
+  "filePath",
+  "path",
+  "target_file",
+  "command",
+  "cmd",
+  "cwd",
+  "pattern",
+  "query",
+  "url",
+  "uri",
+  "description",
+  "tool",
+  "title",
+  "name",
+  "team_name",
+  "action",
+  "method",
+  "id",
+]);
+
+const isPlainObject = (value: unknown): value is Record<string, unknown> => {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+};
+
+/**
+ * When a plain-object `tool_call.args` still exceeds `STORED_TOOL_CALL_ARGS_MAX_BYTES`
+ * after leaf-string compaction (e.g. a large MultiEdit array), keep small
+ * identifying metadata keys intact so UI tool rows and cross-provider replay
+ * summaries still show file paths, commands, and queries, replacing only the
+ * oversized non-metadata fields.
+ */
+const compactOversizedPlainToolCallArgs = (
+  obj: Record<string, unknown>,
+  maxBytes: number,
+): Record<string, unknown> | null => {
+  const initialSerialized = stringifyPayloadForCompaction(obj);
+  if (initialSerialized.serializable && utf8Bytes(initialSerialized.text) <= maxBytes) {
+    return null;
+  }
+
+  const entries = Object.entries(obj).map(([key, val]) => {
+    const serialized = stringifyPayloadForCompaction(val);
+    return {
+      key,
+      val,
+      bytes: serialized.serializable ? utf8Bytes(serialized.text) : Number.POSITIVE_INFINITY,
+      keepPriority: TOOL_CALL_METADATA_KEYS.has(key) && (typeof val === "string" || typeof val === "number" || typeof val === "boolean"),
+    };
+  });
+
+  // Replace the largest non-metadata fields first until the whole serialized
+  // object fits under `maxBytes` under the same serializer as
+  // `compactStoredUnknownPayload` (so property names and JSON formatting never
+  // push a plain object into the whole-object wrapper that strips metadata keys).
+  const ranked = [...entries].sort((a, b) => {
+    if (a.keepPriority !== b.keepPriority) return a.keepPriority ? 1 : -1;
+    return b.bytes - a.bytes;
+  });
+  const next: Record<string, unknown> = { ...obj };
+  let replacedAny = false;
+  let estimatedBytes = initialSerialized.serializable
+    ? utf8Bytes(initialSerialized.text)
+    : Number.POSITIVE_INFINITY;
+  for (const entry of ranked) {
+    if (entry.keepPriority && entry.bytes <= 1024) continue;
+    const notice = Number.isFinite(entry.bytes)
+      ? `[DAEX] Large tool call field was shortened (${entry.bytes} bytes).`
+      : "[DAEX] Large tool call field could not be measured and was left out.";
+    const noticeBytes = utf8Bytes(JSON.stringify(notice));
+    if (Number.isFinite(entry.bytes) && entry.bytes <= noticeBytes) continue;
+    next[entry.key] = notice;
+    replacedAny = true;
+    if (Number.isFinite(estimatedBytes) && Number.isFinite(entry.bytes)) {
+      estimatedBytes = Math.max(0, estimatedBytes - entry.bytes + noticeBytes);
+    }
+    if (estimatedBytes <= maxBytes || !Number.isFinite(estimatedBytes)) {
+      const check = stringifyPayloadForCompaction(next);
+      if (check.serializable) {
+        estimatedBytes = utf8Bytes(check.text);
+        if (estimatedBytes <= maxBytes) break;
+      }
+    }
+  }
+  return replacedAny ? next : null;
+};
+
+const compactToolCallArgsForStorage = (
+  value: unknown,
+): { value: unknown; changed: boolean } => {
+  if (value === undefined || value === null) return { value, changed: false };
+  // Idempotency guard BEFORE walking leaves: an already-compacted wrapper's
+  // `preview` field (~23 KB) must never be re-compacted down to 8 KB on a
+  // second pass (disk → wire → mobile).
+  if (
+    isCompactedPayloadWrapper(value)
+    && utf8Bytes(stringifyPayloadForCompaction(value).text) <= STORED_TOOL_CALL_ARGS_MAX_BYTES * 2
+  ) {
+    return { value, changed: false };
+  }
+  const seen = new WeakSet<object>();
+  const visit = (candidate: unknown, depth: number): { value: unknown; changed: boolean } => {
+    if (typeof candidate === "string") {
+      const imageBytes = inlineImageDataUrlBytes(candidate);
+      if (imageBytes != null && imageBytes > STORED_INLINE_IMAGE_DATA_URL_MAX_BYTES) {
+        return {
+          value: `[DAEX] Inline image was left out (${imageBytes} bytes).`,
+          changed: true,
+        };
+      }
+      if (isCompactedTextPayload(candidate, "tool call input", STORED_TOOL_CALL_ARG_STRING_MAX_BYTES)) {
+        return { value: candidate, changed: false };
+      }
+      const compacted = compactStoredTextPayload(
+        "tool call input",
+        candidate,
+        STORED_TOOL_CALL_ARG_STRING_MAX_BYTES,
+      );
+      if (compacted) return { value: compacted.text, changed: true };
+      return { value: candidate, changed: false };
+    }
+    if (!candidate || typeof candidate !== "object") {
+      return { value: candidate, changed: false };
+    }
+    if (depth >= 32) {
+      return { value: "[DAEX] Deeply nested content was left out.", changed: true };
+    }
+    if (seen.has(candidate)) {
+      return { value: "[Circular]", changed: true };
+    }
+    seen.add(candidate);
+    if (Array.isArray(candidate)) {
+      let changed = false;
+      const next = candidate.map((entry) => {
+        const res = visit(entry, depth + 1);
+        changed ||= res.changed;
+        return res.value;
+      });
+      seen.delete(candidate);
+      return { value: changed ? next : candidate, changed };
+    }
+    let changed = false;
+    const next: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(candidate)) {
+      const res = visit(entry, depth + 1);
+      next[key] = res.value;
+      changed ||= res.changed;
+    }
+    seen.delete(candidate);
+    return { value: changed ? next : candidate, changed };
+  };
+
+  const walked = visit(value, 0);
+  let candidate = walked.value;
+  let changed = walked.changed;
+  if (isPlainObject(candidate)) {
+    const trimmed = compactOversizedPlainToolCallArgs(candidate, STORED_TOOL_CALL_ARGS_MAX_BYTES);
+    if (trimmed) {
+      candidate = trimmed;
+      changed = true;
+    }
+  }
+  const overall = compactStoredUnknownPayload(
+    "tool call arguments",
+    candidate,
+    STORED_TOOL_CALL_ARGS_MAX_BYTES,
+  );
+  if (!changed && !overall) return { value, changed: false };
+  return { value: overall?.value ?? candidate, changed: true };
+};
+
 export const compactChatEventForStorage = (event: AgentChatEvent): AgentChatEvent => {
+  if (event.type === "tool_call") {
+    const compactedArgs = compactToolCallArgsForStorage(event.args);
+    return compactedArgs.changed ? { ...event, args: compactedArgs.value } : event;
+  }
+
   if (event.type === "command") {
+    const compactedCommand = typeof event.command === "string"
+      && !isCompactedTextPayload(event.command, "command", STORED_COMMAND_TEXT_MAX_BYTES)
+      ? compactStoredTextPayload("command", event.command, STORED_COMMAND_TEXT_MAX_BYTES)
+      : null;
     const maxBytes = event.status === "failed"
       ? STORED_COMMAND_OUTPUT_FAILED_MAX_BYTES
       : event.status === "running"
         ? STORED_COMMAND_OUTPUT_RUNNING_MAX_BYTES
         : STORED_COMMAND_OUTPUT_COMPLETED_MAX_BYTES;
     const compacted = compactStoredTextPayload("command output", event.output, maxBytes);
-    return compacted
-      ? {
-          ...event,
-          output: compacted.text,
-          outputOriginalBytes: compacted.originalBytes,
-          outputOmittedBytes: compacted.omittedBytes,
-        }
-      : event;
+    if (!compactedCommand && !compacted) return event;
+    return {
+      ...event,
+      ...(compactedCommand ? { command: compactedCommand.text } : {}),
+      ...(compacted
+        ? {
+            output: compacted.text,
+            outputOriginalBytes: compacted.originalBytes,
+            outputOmittedBytes: compacted.omittedBytes,
+          }
+        : {}),
+    };
   }
 
   if (event.type === "tool_result") {

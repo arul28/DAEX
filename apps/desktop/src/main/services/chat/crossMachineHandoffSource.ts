@@ -34,6 +34,7 @@ import { hasLocalBranch } from "../git/branchSafety";
 import { describeUnsavedSubmoduleWork } from "../git/worktreeState";
 import type { AdeDb } from "../state/kvDb";
 import { writeFileAtomic } from "../state/durableFile";
+import { safeJsonParse } from "../shared/utils";
 import { messageClearsAttentionMarkers } from "./spawnMissionOwnership";
 import { CROSS_MACHINE_FORK_ENCODED_BUDGET_BYTES } from "./crossMachineForkTransport";
 import { packHandoffGitBundle, readHandoffWorkingTreeSha, readStagedVersionCommit, validateHandoffGitBundle } from "./handoffGitBundle";
@@ -167,12 +168,27 @@ export { isPersonAuthoredUserMessage } from "../../../shared/chatMessageAuthorsh
 export function createCrossMachineHandoffSource(deps: CrossMachineHandoffSourceDeps) {
   const moveKey = (sessionId: string): string => `${MOVE_KEY_PREFIX}${sessionId}`;
 
-  const readMove = (sessionId: string): CrossMachineHandoffPersisted | null => {
-    const value = deps.db?.getJson<unknown>(moveKey(sessionId));
+  const asMove = (value: unknown): CrossMachineHandoffPersisted | null => {
     if (!value || typeof value !== "object" || Array.isArray(value)) return null;
     const persisted = value as Partial<CrossMachineHandoffPersisted>;
     if (!persisted.record || !persisted.request || typeof persisted.record.handoffId !== "string") return null;
     return persisted as CrossMachineHandoffPersisted;
+  };
+  const readMove = (sessionId: string): CrossMachineHandoffPersisted | null => asMove(deps.db?.getJson<unknown>(moveKey(sessionId)));
+
+  /** The moves of these chats, in one read however many chats. */
+  const readMoves = (sessionIds: readonly string[]): Map<string, CrossMachineHandoffPersisted> => {
+    const moves = new Map<string, CrossMachineHandoffPersisted>();
+    if (!sessionIds.length) return moves;
+    const rows = deps.db?.all?.<{ key: string; value: string | null }>(
+      "select key, value from kv where key in (select value from json_each(?))",
+      [JSON.stringify(sessionIds.map(moveKey))],
+    ) ?? [];
+    for (const row of rows) {
+      const move = asMove(safeJsonParse<unknown>(row.value, null));
+      if (move) moves.set(row.key.slice(MOVE_KEY_PREFIX.length), move);
+    }
+    return moves;
   };
 
   /** Null clears the chat's move (it stores JSON null, which reads as none). */
@@ -512,6 +528,7 @@ export function createCrossMachineHandoffSource(deps: CrossMachineHandoffSourceD
 
   return {
     readMove,
+    readMoves,
     writeMove,
     listMoves,
     readBatch,
@@ -549,6 +566,13 @@ export type CrossMachineBatchChatState = {
     provider?: string | null;
     model?: string | null;
     modelId?: string | null;
+    presetId?: string | null;
+    credentialId?: string | null;
+    connectionKeyVersion?: string;
+    githubUserId?: number;
+    openCodeSelection?: CrossMachineBatchChat["openCodeSelection"];
+    instanceId?: string | null;
+    inheritedUnattended?: true;
     crossMachineOrigin?: AgentChatCrossMachineHandoffOrigin | null;
     crossMachineArrival?: AgentChatCrossMachineArrival | null;
   } | null;
@@ -620,6 +644,13 @@ export function createCrossMachineBatchSource(deps: {
         provider: lineage?.provider ?? "",
         model: lineage?.model ?? row.model ?? "",
         modelId: lineage?.modelId ?? null,
+        presetId: lineage?.presetId,
+        credentialId: lineage?.credentialId,
+        connectionKeyVersion: lineage?.connectionKeyVersion,
+        openCodeSelection: lineage?.openCodeSelection,
+        githubUserId: lineage?.provider === "copilot" ? lineage.githubUserId : undefined,
+        instanceId: lineage?.instanceId,
+        inheritedUnattended: lineage?.inheritedUnattended,
         title: row.title ?? null,
         crossMachineOrigin: lineage?.crossMachineOrigin ?? null,
         crossMachineArrival: lineage?.crossMachineArrival ?? null,

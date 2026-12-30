@@ -42,6 +42,19 @@ PTY has a `PtyEntry` in the `ptys` map. Tracked PTYs also mirror output into an
 exit, resize and every `terminal.preview`), so the phone and `daex terminal
 preview` get a real buffer.
 
+### Tracked CLI connections
+
+`chat/trackedCliSelection.ts` validates the [selected route](../chat/agent-routing.md#api-connections)
+before launch. A tool download or server start can take long enough for
+a key or switch to change. Check eligibility again before spawning. Keep
+the model and non-secret connection reference in `resumeMetadata` and
+`resumeMetadata.launch`. When both copies exist they must agree.
+
+Resume and **Recently deleted → Reopen** recheck scope and revision.
+A failed resume of a pinned connection stops. Falling back to a fresh CLI
+could bill the current default. A fork is a new session and must also pass
+the new-session switches.
+
 ### Create flow (`create(args)`)
 
 1. Resolve the lane cwd with `resolveLaneLaunchContext`; a path outside the lane is refused.
@@ -53,28 +66,28 @@ preview` get a real buffer.
 7. A shell gets `args.startupCommand` typed after `startupDelayMs` (clamped 0–1000 ms; Work uses 180 ms).
 8. `initialInput` goes through the [agent CLI input protocol](#agent-cli-input-protocol) after the provider's composer is visible and stable for 600 ms (deadline 60 s for Codex, 180 s for others, `AGENT_CLI_LAUNCH_READY_TIMEOUT_MS`). CLIs whose free prompt DAEX does not read (Copilot, Kimi, Qwen) use launch-only markers (`providerLaunchReadyMarkerVisible`) read from their real trust, loading and sign-in screens. Any user write cancels a deferred prompt, except a key pressed while a known launch dialog is up (folder trust, Qwen's "Connect a Provider"; `LAUNCH_DIALOG_SCREENS`) before the person typed anything else. A message sent to a CLI a resume just started waits on the same launch markers, up to 60 s for those CLIs and Codex. A prompt that is not sent says so in the terminal, and `start_cli_session` reports a typed prompt as `initialInputPending`, never `initialInputWritten`. Grok takes its first prompt on the command line instead. With `awaitInitialInput`, a readiness failure kills the tree and ends the row `failed`.
 
-**Folder trust.** A lane the person makes is trusted for every CLI, so no
-"trust this folder?" prompt opens (`pty/cliFolderTrust.ts`). Lane creation
+**Folder trust.** Claude asks the person about folder trust itself.
+For CLIs that support automatic lane trust (`pty/cliFolderTrust.ts`), lane creation
 adds the entry in every config home on the lane's machine that already
 exists; each tracked CLI spawn ensures it again for its own home (old lanes,
 new account homes, cloud restores). Per-run flags, added after the provider
 word just before the pinned swap: Cursor `--trust`, Muse `--trust-workspace`,
 Devin `--respect-workspace-trust=false`, Pi `--approve`, Grok `--trust` (Pi's
 and Grok's are left off over a saved "don't trust"). Entries written, add-only,
-by re-read plus atomic rename, never into a file that does not parse: Claude
-`.claude.json` per lane, Codex `config.toml` and Copilot `config.json` for the
+by re-read plus atomic rename, never into a file that does not parse: Codex
+`config.toml` and Copilot `config.json` for the
 project root, Droid `settings.json` `trustedFolders` per lane, Kimi's
 `workspace-trust/<key>` file per lane, Qwen `trustedFolders.json` only when the
 person turned its folder trust on. Lanes in the OS temp folder never go into a
 home outside it. OpenCode has no trust.
 
-**No question waits in a lane's CLI.** When a trust dialog opens anyway
-(Antigravity always, any CLI whose flag or entry did not take), DAEX answers
+**Trust dialogs.** When a supported trust dialog opens anyway
+(Antigravity always, or a CLI whose flag or entry did not take), DAEX answers
 it with the trust choice (`LAUNCH_DIALOG_ANSWERS`, keys from each CLI's source
 or capture: Enter on the default trust option for Droid, Pi, Kimi, Qwen,
 Copilot and Devin; `1` then Enter for Muse; `y` for Grok; `w` or `a` for
 Cursor; the pointer moved onto "Yes, I trust this folder", then Enter, for
-Claude and Antigravity). Antigravity's first-run wizard (a color scheme, then
+Antigravity). Antigravity's first-run wizard (a color scheme, then
 Google's terms) is never answered: only the person can accept Google's terms,
 so the Work row says "Antigravity needs you to accept Google's terms once on
 this computer", a waiting first message goes in once agy's prompt opens, and
@@ -95,8 +108,11 @@ the sign-in of the terminal's machine by its pin, and a row that reads
 "Sign in needed".
 
 - *Before the CLI starts*, the lane's machine reads its saved sign-in with the
-  launch's own env (`readCliLaunchSignIn`: the account's config home, the
-  Claude pass, Copilot's carried token). Files and env only, no CLI spawn.
+  launch's own env (`readCliLaunchSignIn`), including the account's config
+  home and Copilot's carried token. Claude's macOS check reads only Keychain
+  item attributes. The check never starts the provider CLI. Remote Claude
+  sign-in runs `claude auth login` in a private `authOnly` terminal on the
+  target computer, isolated from agent tools and transcript capture.
   Signed out: the CLI does not start; a clean shell opens behind the card (the
   pinned-download path), and the launch line is typed once the person signs in
   or picks **Open anyway** (a key helper, a keyring, a setup the read cannot
@@ -106,7 +122,8 @@ the sign-in of the terminal's machine by its pin, and a row that reads
   waiting. Read before launch: Claude, Codex, Droid, Muse, Qwen, Kimi, Grok,
   Copilot, Devin, Antigravity. Not read: Cursor (its login lives in its own
   credential store), Pi (any key, local model or `models.json` works) and
-  OpenCode (it opens on its free models signed out, so it is never held).
+  OpenCode (Zen Free works signed out). [OpenCode terminal attachment](README.md#opencode-cli-attach-to-ades-server)
+  checks the selected account or key separately.
 - *After it starts*, the startup output is read for 90 s, until the first
   message goes in or the person types, for each CLI's signed-out screen
   (`SIGNED_OUT_SCREENS`, from the pinned builds' strings and captures), and
@@ -123,6 +140,19 @@ the sign-in of the terminal's machine by its pin, and a row that reads
   terminal's machine (a runtime action, reachable by pin). The row's
   `signInNeeded` is live only: it raises the row's hand (`attentionRequestedAt`
   overlay in `enrichSessions`), output never lowers it, and it is never stored.
+- Claude's native theme, login and API key menus keep the Work row on
+  **Needs you** even after the person takes over sign-in or chooses a theme.
+  DAEX leaves the choice to the person and blocks message delivery while
+  a menu is visible. A redrawn menu keeps the same request. The request
+  clears when the menu closes or Claude reports that a turn started.
+- A short terminal can scroll the first lines of Claude's welcome screen into
+  history before the theme menu repaints. On that first setup transition,
+  `claudeTerminalSetup.ts` clears the obsolete scrollback on the shared PTY
+  stream. For earlier saved screens, the viewer removes only an exact duplicate
+  prefix of the welcome artwork. The stored transcript stays intact.
+- A plain Claude or Codex CLI start on DAEX Cloud ignores native billing keys
+  inherited from an old image, even if no one has signed in. Explicitly chosen
+  credentials and configured gateways keep their own routes.
 
 **Claude plugin dir.** `withBundledClaudePlugin` adds `--plugin-dir` right
 after the `claude` token (in argv for a direct spawn, inside the `-c` line for

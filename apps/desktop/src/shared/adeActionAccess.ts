@@ -93,7 +93,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "acknowledgeDependencyStatus", "archive", "archiveAndReclaim", "attachLinearIssueToSession", "attachGitHubIssueToSession",
       "attachJiraIssueToSession",
       "cancelDelete", "cancelGitWrite", "create", "pushCloudStartBranch",
-      "delete", "deleteLeftoverWorktree", "deleteTemplate", "detachLinearIssueFromSession",
+      "delete", "deleteGithubBranch", "deleteLeftoverWorktree", "deleteTemplate", "detachLinearIssueFromSession",
       "detachGitHubIssueFromSession", "diagnosticsActivateFallback",
       "detachJiraIssueFromSession",
       "diagnosticsDeactivateFallback", "diagnosticsRunFullCheck", "diagnosticsRunHealthCheck",
@@ -220,9 +220,9 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "interruptWithQueueMode", "stopTask", "backgroundCommand", "messageSubagent", "controlSubagent", "restartSession", "armWait", "cancelWait", "createEventWait", "cancelEventWait", "armWebhook", "listWebhooks", "cancelWebhook",
       "holdBackgroundWork", "recoverTurn", "recoverCodexTurn", "resolveUnprocessedMessage", "reactToMessage",
       "recoverContinuity", "restoreCancelledQueue", "killDroidWorker", "launchCli",
-      "launchHeadless", "startLaunch", "cancelLaunch", "retryLaunch", "startLaunchNow",
+      "launchHeadless", "startLaunch", "cancelLaunch", "retryLaunch", "resumeCloudCliSignIn", "startLaunchNow",
       "queueLaunchMessage", "completeLaunchClient", "createScheduledWork", "armUpdateResume", "releaseChatRuntime",
-      "createDraft", "updateDraft", "deleteDraft", "claimDraft", "sendDraftNow",
+      "createDraft", "createDraftWithImages", "updateDraft", "deleteDraft", "claimDraft", "sendDraftNow",
       "createThreadComment", "updateThreadComment", "deleteThreadComment", "messageSession",
       "typeIntoCli", "actOnClaudePluginUi", "answerCopilotShellAuthPrompt",
       "approveToolUse", "handoffSession", "startSideChat", "endSideChat", "prepareCrossMachineHandoff",
@@ -253,7 +253,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
   },
   ai: {
     read: [
-      "getStatus", "jevDecide", "jevStatus", "getContinueAfterRestart", "getProviderMachineSettings", "getMachineUpdateTrack", "getOpenCodeRuntimeDiagnostics", "isOpenCodeInstalled", "museBinaryStatus", "pinnedToolStatus", "getProviderContextInventory", "antigravitySignInStatus", "cliLoginStatus", "listApiCredentials",
+      "getStatus", "jevDecide", "jevStatus", "getContinueAfterRestart", "getProviderMachineSettings", "getMachineUpdateTrack", "getOpenCodeRuntimeDiagnostics", "isOpenCodeInstalled", "museBinaryStatus", "pinnedToolStatus", "getProviderContextInventory", "antigravitySignInStatus", "copilotAccountsList", "copilotAccountsSignInRead", "cliLoginStatus", "listAccountProviderApiKeys", "listApiCredentials",
       "getApiCredential", "listApiKeys", "opencodeAuthMethods", "opencodeAccounts", "listHarnessRoutes",
       "piLoginProviders", "cursorAuthStatus", "listCursorCloudRepositories",
       "listCursorCloudAgents", "listCursorCloudRuns", "getCursorCloudLaneSecretNames",
@@ -262,9 +262,9 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
     ],
     write: [
       "getCursorAgentUsage", "ensureMuseBinary", "pinnedToolDownload", "antigravitySignInStart", "antigravitySignInComplete",
-      "antigravitySignInCancel", "cliLoginStart", "cliLoginSubmitCode", "cliLoginCancel",
+      "antigravitySignInCancel", "copilotAccountsReuseGithub", "copilotAccountsSignInStart", "copilotAccountsSetWhere", "copilotAccountsRemove", "copilotAccountsSetDefault", "cliLoginStart", "cliLoginSubmitCode", "cliLoginCancel",
       "museSettings", "museSettingsClose",
-      "acpProviderDiagnostics", "runAcpProviderDoctor", "storeApiCredential", "removeApiCredential",
+      "acpProviderDiagnostics", "runAcpProviderDoctor", "saveAccountProviderApiKey", "setProviderApiKeyWhere", "testProviderApiKey", "storeApiCredential", "removeApiCredential",
       "verifyApiKeyConnection", "loadProviderModels", "verifyProviderSignIn", "storeApiKey", "deleteApiKey", "updateConfig", "setContinueAfterRestart", "setProviderMachineSettings",
       "opencodeOAuthStart", "opencodeOAuthCancel", "setOpencodeProviderKey",
       "clearOpencodeProviderKey", "opencodeAccountActivate", "opencodeAccountRename",
@@ -425,7 +425,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "sleep", "wake", "computer_sign_in", "resize", "delete", "invite_redeem", "phone_provider",
       "kept_lane_move",
       "update", "set_limits", "lane_launch", "lane_launch_cancel", "tier_request", "tier_request_answer", "respond_approval", "recommend",
-      "runner_ensure", "runner_stop",
+      "runner_ensure", "runner_stop", "runner_membership_register",
       "clear_caches", "grow_disk",
       "lane_delete", "lane_free", "lane_start", "lane_keep", "saved_chat_delete", "session_delete", "backup_forget", "snapshot_delete", "job_cancel",
       "cloud_sign_in_start", "cloud_sign_in_code", "cloud_sign_in_cancel", "cloud_sign_in_save_key", "cloud_sign_in_remove",
@@ -609,7 +609,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "list", "getShellSettings",
     ],
     write: [
-      "create", "dispose", "resize", "resumeSession", "sendToSession", "write", "setDefaultShell", "releaseSignInHold",
+      "createAuthTerminal", "authTerminal", "create", "dispose", "resize", "resumeSession", "sendToSession", "write", "setDefaultShell", "releaseSignInHold",
     ],
   },
   terminal: {
@@ -862,7 +862,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
   },
   provider_logins: {
     read: ["status"],
-    write: ["captureNow", "allowKeychain", "use", "setCloud", "setCloudAll", "setCloudBalance", "remove", "setOnComputer", "chooseComputers", "signOutEverywhere"],
+    write: ["captureNow", "use", "setCloud", "setCloudAll", "remove", "setOnComputer", "chooseComputers", "signOutEverywhere"],
   },
 };
 
@@ -884,7 +884,7 @@ export function adeActionAccess(domain: string, action: string): AdeActionAccess
 /**
  * Actions that only the ADE desktop app on the computer that runs them may
  * call, never a desktop driving this computer from another one: the action
- * acts on what is in front of the person (an OS keyring or a prompt on this screen).
+ * acts on what is in front of the person (a browser or a prompt on this screen).
  * Each one is also user-only (`ADE_ACTION_USER_ONLY` in actionPolicy).
  * The value is the refusal the person sees, the same in the preload and in
  * the brain.
@@ -896,9 +896,6 @@ export const ADE_ACTION_THIS_DESKTOP_ONLY: Readonly<Record<string, Readonly<Reco
     passkeysForRp: `Passkeys are used by ${BRAND.NAME}'s browser on the computer you are using.`,
     savePasskey: `Passkeys are saved by ${BRAND.NAME}'s browser on the computer you are using.`,
     exportSecrets: "A .env export is written on the computer you are using, after Touch ID or Windows Hello.",
-  },
-  provider_logins: {
-    allowKeychain: `Run this on that computer. ${BRAND.NAME} reads a computer's OS keyring only on the computer you are using.`,
   },
   app_store_connect: {
     setAllowLocalAscLogin: `Run this on that computer. Allowing this computer's local asc login is controlled only by you on that computer.`,
@@ -1036,6 +1033,9 @@ const NON_WAKING_CLOUD_DOMAINS = new Set<string>([
  * ever wake a sleeping DAEX Cloud computer or reset an awake computer's idle clock.
  */
 const NON_WAKING_CLOUD_WRITES = new Set<string>([
+  // The launch holds provider_sign_in. Opening, writing or polling its private PTY is never billable work.
+  "pty.createAuthTerminal",
+  "pty.authTerminal",
   // Account & auth status / cancellation
   "account.status",
   "account.pollLogin",
@@ -1122,7 +1122,17 @@ const NON_WAKING_CLOUD_WRITES = new Set<string>([
   // AI passive usage / refreshes / cancellations / stops
   "ai.getCursorAgentUsage",
   "ai.refreshModelsDev",
+  "ai.saveAccountProviderApiKey",
+  "ai.removeApiCredential",
+  "ai.setProviderApiKeyWhere", "ai.testProviderApiKey",
+  "ai.antigravitySignInStart",
+  "ai.antigravitySignInComplete",
   "ai.antigravitySignInCancel",
+  "ai.copilotAccountsReuseGithub",
+  "ai.copilotAccountsSignInStart",
+  "ai.copilotAccountsSetWhere",
+  "ai.copilotAccountsRemove",
+  "ai.copilotAccountsSetDefault",
   "ai.cliLoginCancel",
   "ai.opencodeOAuthCancel",
   "ai.piLoginCancel",

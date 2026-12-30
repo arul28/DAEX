@@ -70,13 +70,20 @@ export function cloudMachineOfInstance(instance: CloudInstance, catalog: CloudCa
     diskUsage: instance.diskUsage ?? null,
     laneWork: instance.laneWork ?? null,
     ignoredFiles: instance.ignoredFiles ?? null,
+    backups: instance.backups ?? null,
     // What it used this period, read with the list (no wake); null from an older server.
     usedMilli: instance.usedMilli ?? null,
     // The DAEX Cloud Mac: an older server leaves these out (Linux, nothing refused).
     ...(instance.os === "mac" ? { os: "mac" as const, mac: instance.mac ?? null } : {}),
     ...(instance.unsupported?.length ? { unsupported: [...instance.unsupported] } : {}),
     ...(instance.botId ? { botId: instance.botId } : {}),
-    ...(instance.runnerChatId ? { runnerChatId: instance.runnerChatId, runnerProjectOrigin: instance.runnerProjectOrigin ?? null } : {}),
+    ...(instance.runnerLaneId
+      ? { runnerLaneId: instance.runnerLaneId }
+      : instance.runnerChatId ? { runnerChatId: instance.runnerChatId } : {}),
+    ...(instance.runnerBusy ? { runnerBusy: true } : {}),
+    ...(instance.runnerLaneId || instance.runnerChatId
+      ? { runnerProjectOrigin: instance.runnerProjectOrigin ?? null, runnerGeneration: instance.runnerGeneration }
+      : {}),
     ...(instance.runnerChatInstanceIds ? { runnerChatInstanceIds: instance.runnerChatInstanceIds } : {}),
     ...(lane ? { lane } : {}),
     replacesInstanceId: instance.metadata.ade_moved_from ?? instance.metadata.ade_copied_from ?? null,

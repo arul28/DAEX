@@ -162,13 +162,19 @@ app is renewed by the server (`linearRenewal.ts`); a grant from a person's own
 OAuth app still needs a computer. See
 [linear-integration](./features/linear-integration/README.md#with-no-computer).
 
-**Account sync.** The vault and account settings reach every machine, DAEX
-Cloud included: one API key store (`provider_api_key`), Passwords and secrets,
-provider sign-ins and DAEX proxy logins as access-only copies, launch defaults
-and quick slots, and DAEX Cloud always-allow rules (`/cloud/limits`). A browser never
-reads a secret value: the push relay answers a request with an `Origin` header
-only on `BROWSER_ACCOUNT_ROUTES` (`apps/push-relay/src/relay.ts`), and none of
-them returns a secret. Personal chats stay on their machine.
+**Account sync.** The vault and account settings sync Passwords and secrets,
+eligible provider sign-ins, launch defaults, quick slots and DAEX Cloud
+always-allow rules (`/cloud/limits`). Claude Code, Codex and Antigravity sign
+in per computer. Native provider keys (`provider_api_key`) and account API
+connections (`integration`) follow their saved computer scope.
+[Connection preferences](./features/onboarding-and-settings/README.md#account-api-connections)
+choose which agents can start new chats with them on each target. The
+destination resolves the chosen credential from its own authorized vault
+view. Each native key has a separate, default-off setting for interactive
+Cloud chats. Browsers receive only masked summaries of saved keys.
+The push relay answers a request with an `Origin` header only on
+`BROWSER_ACCOUNT_ROUTES` (`apps/push-relay/src/relay.ts`). None of these
+routes returns a secret. Personal chats stay on their machine.
 
 **Git identity on a cloud computer.** The computer sets the account's GitHub
 noreply identity, else `DAEX Cloud <cloud@users.noreply.ade-app.dev>`
@@ -446,14 +452,22 @@ Build outputs (`apps/desktop/tsup.config.ts`): `main/main.cjs`,
 
 ### 2.3 iOS client (`apps/ios/`)
 
-Native SwiftUI controller; the phone never runs agents. With no computer awake
-it reads the account (DAEX Cloud lanes, saved chats and session copies, the Git
-summary, the CTO copy, Linear) through `CloudServerClient.swift`. For GitHub
-projects it can read files directly from GitHub. With a connected machine it pairs over WebSocket and reads a local
-SQLite database that mirrors the project's `ade.db`.
+Native SwiftUI controller; the phone never runs agents. Under one signed-in
+account, every computer is treated equally with machine- and project-scoped
+routes. With no computer awake it reads the account (DAEX Cloud lanes, saved
+chats and session copies, the Git summary, the CTO copy, Linear) through
+`CloudServerClient.swift`, and for GitHub projects it can read files and PRs
+directly from GitHub. With connected computers it pairs over WebSocket, streams
+live rosters, chats and terminals across machines with shared link capabilities,
+renders local-first from on-disk caches (including per-owner lane details in
+`machine_lane_details` and conditional read caches), and negotiates opt-in
+`mobileCacheV1` `invalidation_batch` hints with current project hosts (no
+changeset replay).
 
-- CRDT: a pure-SQL CRR emulation (trigger-based change tracking), because iOS
-  blocks loadable extensions. Changesets are wire-compatible with cr-sqlite.
+- Legacy compatibility: for older hosts that omit `features.mobileCacheV1`,
+  `Database.swift` retains a pure-SQL CRR emulation (trigger-based change
+  tracking, wire-compatible with cr-sqlite) because iOS blocks loadable
+  extensions.
 - Core services: `Database.swift`, `SyncService.swift`, `KeychainService.swift`,
   `DpopKeyService.swift` (Secure Enclave pairing proof),
   `PushNotificationService.swift`, `LiveActivityService.swift`,

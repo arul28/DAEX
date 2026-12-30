@@ -1,18 +1,25 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { AiProviderConnectionStatus, AiProviderConnections, AiProviderSignInState } from "../../../shared/types";
+import { baseClaudeLoginHome } from "../shared/providerConfigHomes";
 import { droidSavedLoginVerdict, type CliAuthStatus } from "./authDetector";
 import { checkKimiWindowsPrerequisites, type CopilotSdkRuntimeResolution } from "./acpExecutables";
 import {
-  isCodexTokenStale,
+  claudeCredentialsFile,
+  claudeCredentialsFileHasLogin,
   probeClaudeKeychainLogin,
-  readClaudeCredentials,
-  readCodexCredentials,
+  readClaudeFileLogin,
 } from "./providerCredentialSources";
+import { codexCredentialsStore, probeCodexKeyringLoginStatus } from "./codexKeyringAuth";
+import { codexCustomProviderRouteConfigured } from "./codexCustomProviderRoute";
+import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
+import { stripUnboundCloudKeys } from "../adeCloud/cloudSignInBoot";
 import {
   resolveProviderAccounts,
   type ProviderAccountIdentity,
 } from "../usage/providerAccountIdentity";
+import { antigravityAccountLabel } from "./antigravityStatusEmail";
+import { peekAntigravityKeyringPresent, readAntigravitySettings } from "./antigravityAuth";
 import { getAllApiKeys } from "./apiKeyStore";
 import { getCursorSdkAuthSnapshot } from "./cursorSdkAuth";
 import { inspectMuseCredentials } from "./museAuth";
@@ -31,11 +38,15 @@ import {
   ACP_PROVIDER_METADATA,
   type AcpProviderId,
 } from "../../../shared/acpProviderMetadata";
-import { claudeConfigHome, codexConfigHome, COPILOT_TOKEN_ENV_KEYS } from "../shared/providerConfigHomes";
+import { codexConfigHome, COPILOT_TOKEN_ENV_KEYS } from "../shared/providerConfigHomes";
+import { claudeApiKeyHelperConfigured, claudeRouteSettings, claudeRouteSettingsSync, customAnthropicEndpoint } from "./claudeApiKeyHelper";
+import { claudeRouteAllowed } from "../bots/unattendedClaude";
 import { withCopilotCarriedEnv } from "../providerLogins/providerLoginCopilotEnv";
 import { isLiveLockTimeout, pinnedToolForProvider, pinnedToolState } from "./pinnedProviderTools";
 import { forwardSignalToSentry } from "../../../shared/sentry/logBridge";
 import { BRAND } from "../../../shared/brand";
+
+export { claudeApiKeyHelperConfigured };
 
 /**
  * Why a provider's runtime is not on this machine: the reason the CLI status
@@ -117,7 +128,7 @@ function copilotSignedOutBlocker(probe: CopilotSdkAuthProbe["auth"], env: NodeJS
       : `Copilot rejected the token in ${tokenKey}, which overrides your Copilot login. Fix or unset ${tokenKey}, then refresh.`;
   }
   const detail = probe?.statusMessage?.trim();
-  return `${detail ? `${detail.replace(/\.$/, "")}. ` : ""}Sign in with \`copilot login\` or \`gh auth login\`, then refresh.`;
+  return `${detail ? `${detail.replace(/\.$/, "")}. ` : ""}Sign in with GitHub in ${BRAND.NAME} Settings, or run \`copilot login\`, then refresh.`;
 }
 
 function buildCopilotConnection(
@@ -132,7 +143,8 @@ function buildCopilotConnection(
   // `gh` logins and keeps stale ones.
   // Copilot runs on ADE's runtime, so the disk check counts with no CLI installed.
   const authAvailable = probe?.auth ? probe.auth.isAuthenticated : Boolean(cli?.authenticated);
-  const verified = Boolean(probe?.auth);
+  const verified = Boolean(probe?.auth) || Boolean(cli?.verified);
+  const accountEmail = probe?.auth?.login?.trim() || undefined;
   return {
     ...createUnavailableStatus("copilot", checkedAt),
     authAvailable,
@@ -140,6 +152,7 @@ function buildCopilotConnection(
     runtimeAvailable: authAvailable && runtimeDetected,
     usageAvailable: authAvailable,
     path: runtimePath,
+    ...(accountEmail ? { accountEmail } : {}),
     sources: [{ kind: "cli", detected: runtimeDetected, authenticated: authAvailable, verified, path: runtimePath }],
     blocker: !runtimeDetected
       ? copilotRuntimeMissingBlocker(cli, authAvailable)
@@ -153,7 +166,7 @@ function copilotRuntimeMissingBlocker(cli: CliAuthStatus | null, authAvailable: 
   if (state !== "missing") return runtimeMissingBlocker("copilot", cli);
   return authAvailable
     ? `${BRAND.NAME} has not downloaded the Copilot runtime on this machine yet. It downloads the first time this machine uses it.`
-    : `${BRAND.NAME} has not downloaded the Copilot runtime on this machine yet. Sign in with \`copilot login\` or \`gh auth login\`; ${BRAND.NAME} downloads it the first time this machine uses it.`;
+    : `${BRAND.NAME} has not downloaded the Copilot runtime on this machine yet. Sign in with GitHub in ${BRAND.NAME} Settings; ${BRAND.NAME} downloads it the first time this machine uses it.`;
 }
 
 function createUnavailableStatus(
@@ -182,11 +195,50 @@ export const CLAUDE_AUTH_ENV_KEYS = [
   "CLAUDE_CODE_USE_VERTEX",
 ] as const;
 
+export function claudeAuthEnvPresent(env: NodeJS.ProcessEnv): boolean {
+  return CLAUDE_AUTH_ENV_KEYS.some(key => key.startsWith("CLAUDE_CODE_USE_")
+    ? /^(1|true|yes|on)$/i.test(env[key]?.trim() ?? "")
+    : Boolean(env[key]?.trim()));
+}
+
+/** An auth file can be an API key or an unusable remnant. Never label mere
+ * file presence as proof of a ChatGPT login. Do not log the file or its values. */
+async function codexFileMethod(home: string): Promise<"subscription" | "api_key" | "unknown"> {
+  try {
+    const file = path.join(home, "auth.json");
+    const stat = await fs.promises.stat(file);
+    if (!stat.isFile() || stat.size > 1_048_576) return "unknown";
+    const data = JSON.parse(await fs.promises.readFile(file, "utf8"));
+    if (data?.auth_mode === "apikey" || (data?.auth_mode == null && data?.OPENAI_API_KEY?.trim())) {
+      return data?.OPENAI_API_KEY?.trim() ? "api_key" : "unknown";
+    }
+    const tokens = data?.tokens ?? data;
+    if (tokens?.access_token?.trim() || tokens?.accessToken?.trim() || tokens?.refresh_token?.trim()) return "subscription";
+  } catch { /* A changing or inaccessible file cannot identify the route. */ }
+  return "unknown";
+}
+
 /**
- * Codex keeps every kind of login (a ChatGPT sign-in or an API key) in
- * `auth.json`. `readCodexCredentials` parses only the ChatGPT kind, so a
- * non-empty file is the sign-in evidence for the rest. Size only; the file
- * is not read.
+ * Old Cloud images could install a key in Codex's login file before the
+ * account sync recorded ownership. A restarted host cannot prove the file
+ * belongs to DAEX. Leave it intact and never spend it as a subscription.
+ * Call only for an unbound native launch, outside a key or preset home.
+ */
+export async function cloudCodexKeyFileRefusal(env: NodeJS.ProcessEnv): Promise<string | null> {
+  const home = codexConfigHome({ env });
+  const store = codexCredentialsStore(home);
+  if (store === "keyring" || await codexFileMethod(home) !== "api_key") return null;
+  if (store === "auto" && await probeCodexKeyringLoginStatus(home) === "present") return null;
+  // Only a route that works with the actual launch environment can
+  // supersede a stale login file. An endpoint alone cannot prove this.
+  const launchEnv = { ...env };
+  stripUnboundCloudKeys("codex", launchEnv);
+  if (await codexCustomProviderRouteConfigured(launchEnv)) return null;
+  return "Codex on this Cloud computer has an API key in its login file. Choose an API key for Chat in Providers or sign in with ChatGPT for a CLI session.";
+}
+
+/**
+ * File presence is only a hint. The native CLI verifies keyring and file logins.
  */
 async function codexAuthFilePresent(env: NodeJS.ProcessEnv): Promise<boolean> {
   try {
@@ -197,65 +249,90 @@ async function codexAuthFilePresent(env: NodeJS.ProcessEnv): Promise<boolean> {
   }
 }
 
-/**
- * Whether Claude or Codex has a saved sign-in on this machine, read from disk,
- * the keychain's attributes and the environment (never a probe, which needs
- * the CLI). One answer for the CLI status before ADE's copy is here
- * (`detectCliAuthStatuses`) and for this connection row's own evidence.
- */
-export async function savedSignInPresent(provider: "claude" | "codex", env: NodeJS.ProcessEnv = process.env): Promise<boolean> {
-  if (provider === "codex") return Boolean(await readCodexCredentials(codexConfigHome({ env }))) || await codexAuthFilePresent(env);
-  if (CLAUDE_AUTH_ENV_KEYS.some((key) => Boolean(env[key]?.trim())) || await readClaudeCredentials()) return true;
-  return process.platform === "darwin" && (await probeClaudeKeychainLogin()) === "present";
-}
-
-/** A settings file is a few kilobytes; anything far larger is not one to parse. */
-const CLAUDE_SETTINGS_MAX_BYTES = 1024 * 1024;
-
-/**
- * The Claude Code settings files that can set `apiKeyHelper`: the managed
- * file, the user's, and the project's shared and local ones. Chats load
- * user, project and local, and the managed file applies to every run.
- */
-function claudeSettingsFiles(env: NodeJS.ProcessEnv, projectRoot: string | null | undefined): string[] {
-  const managed = process.platform === "darwin"
-    ? ["/Library/Application Support/ClaudeCode/managed-settings.json"]
-    : process.platform === "win32"
-      ? [
-          path.join(env.ProgramFiles?.trim() || "C:\\Program Files", "ClaudeCode", "managed-settings.json"),
-          path.join(env.ProgramData?.trim() || "C:\\ProgramData", "ClaudeCode", "managed-settings.json"),
-        ]
-      : ["/etc/claude-code/managed-settings.json"];
-  const root = projectRoot?.trim();
-  return [
-    ...managed,
-    path.join(claudeConfigHome({ env }), "settings.json"),
-    ...(root ? [path.join(root, ".claude", "settings.json"), path.join(root, ".claude", "settings.local.json")] : []),
-  ];
-}
-
-/**
- * Whether a Claude Code settings file names an `apiKeyHelper`. Claude then
- * gets its key from that command, so no saved login is needed, but whether
- * the key works is known only when the command runs. This reads the files;
- * it never runs the command. Only the key's presence is kept.
- */
-export async function claudeApiKeyHelperConfigured(
+/** A configured keyring can be empty or locked. Keep those outcomes distinct for terminal launches. */
+export async function probeSavedCodexLogin(
   env: NodeJS.ProcessEnv,
-  projectRoot: string | null | undefined,
-): Promise<boolean> {
-  for (const file of claudeSettingsFiles(env, projectRoot)) {
-    try {
-      const stat = await fs.promises.stat(file);
-      if (!stat.isFile() || stat.size === 0 || stat.size > CLAUDE_SETTINGS_MAX_BYTES) continue;
-      const parsed: unknown = JSON.parse(await fs.promises.readFile(file, "utf8"));
-      const helper = parsed && typeof parsed === "object" ? (parsed as { apiKeyHelper?: unknown }).apiKeyHelper : undefined;
-      if (typeof helper === "string" && helper.trim()) return true;
-    } catch {
-      // Missing, unreadable or not JSON: this file names no helper.
-    }
+  options: { fresh?: boolean; treatUnavailableAsAbsent?: boolean; requireSubscriptionFile?: boolean } = {},
+): Promise<"present" | "absent" | "unreadable"> {
+  const home = codexConfigHome({ env });
+  const store = codexCredentialsStore(home);
+  if (store === "keyring") {
+    // Strict keyring mode ignores auth.json completely, even if a stale file exists.
+    const keyring = await probeCodexKeyringLoginStatus(home, { fresh: options.fresh });
+    return keyring === "unavailable" ? "unreadable" : keyring;
   }
-  return false;
+  // Only unbound Cloud launches need positive subscription evidence. Keep
+  // account management conservative about overwriting an unfamiliar file.
+  const filePresent = async () => options.requireSubscriptionFile
+    ? await codexFileMethod(home) === "subscription"
+    : codexAuthFilePresent(env);
+  if (store === "auto") {
+    const keyring = await probeCodexKeyringLoginStatus(home, { fresh: options.fresh });
+    if (keyring === "present") return "present";
+    if (await filePresent()) return "present";
+    // Only passive status checks opt in to treating an unavailable keyring
+    // tool (e.g. headless Linux without secret-tool) as absent; destructive
+    // or verification callers keep `"unreadable"` so they never overwrite or
+    // revoke an unverified keyring login.
+    return keyring === "unavailable"
+      ? (options.treatUnavailableAsAbsent ? "absent" : "unreadable")
+      : keyring;
+  }
+  return (await filePresent()) ? "present" : "absent";
+}
+
+/** These routes can start Claude Code without a saved login. Only the CLI
+ * may run the helper or decide whether a gateway requires credentials. */
+export async function cloudClaudeCliRouteConfigured(env: NodeJS.ProcessEnv, projectRoot?: string | null): Promise<boolean> {
+  const settings = await claudeRouteSettings(env, projectRoot);
+  return settings.helper === true || customAnthropicEndpoint(settings.env.ANTHROPIC_BASE_URL ?? env.ANTHROPIC_BASE_URL);
+}
+
+/** A configured route must never be replaced by a stored key, even if its login is broken. */
+export async function claudeRouteConfigured(env: NodeJS.ProcessEnv, projectRoot?: string): Promise<boolean> {
+  if (claudeAuthEnvPresent(env) || customAnthropicEndpoint(env.ANTHROPIC_BASE_URL)) return true;
+  const settings = await claudeRouteSettings(env, projectRoot);
+  return settings.helper === true || claudeAuthEnvPresent(settings.env) || customAnthropicEndpoint(settings.env.ANTHROPIC_BASE_URL);
+}
+
+/** A shell token may belong to a settings-defined gateway. OAuth itself
+ * identifies a subscription and must never exempt ambient keys from stripping. */
+export function claudeCustomRouteConfiguredSync(
+  env: NodeJS.ProcessEnv, projectRoot: string, settings = claudeRouteSettingsSync(env, projectRoot).env,
+): boolean {
+  return customAnthropicEndpoint(env.ANTHROPIC_BASE_URL) || customAnthropicEndpoint(settings.ANTHROPIC_BASE_URL)
+    || claudeAuthEnvPresent({ ...settings, CLAUDE_CODE_OAUTH_TOKEN: undefined });
+}
+
+export function stripAmbientClaudeKeysForSubscription(
+  env: NodeJS.ProcessEnv, subscription: boolean, laneRoot: string, projectRoot: string,
+): void {
+  if (!env.ANTHROPIC_API_KEY && !env.ANTHROPIC_AUTH_TOKEN) return;
+  let signedIn = subscription || Boolean(env.CLAUDE_CODE_OAUTH_TOKEN?.trim());
+  for (const root of new Set([laneRoot, projectRoot])) {
+    const settings = claudeRouteSettingsSync(env, root).env;
+    if (claudeCustomRouteConfiguredSync(env, root, settings)) return;
+    signedIn ||= Boolean(settings.CLAUDE_CODE_OAUTH_TOKEN?.trim());
+  }
+  if (signedIn) {
+    delete env.ANTHROPIC_API_KEY;
+    delete env.ANTHROPIC_AUTH_TOKEN;
+  }
+}
+
+/** Only a confirmed absence permits automatic pay-as-you-go billing. */
+export async function probeSavedClaudeLogin(env: NodeJS.ProcessEnv = process.env): Promise<"absent" | "present" | "unreadable"> {
+  const home = baseClaudeLoginHome(env);
+  if (env.CLAUDE_CODE_OAUTH_TOKEN?.trim() || claudeCredentialsFileHasLogin(claudeCredentialsFile(home))) return "present";
+  return process.platform === "darwin" ? probeClaudeKeychainLogin(home) : "absent";
+}
+
+/** Check local files, OS credential stores and the environment without starting either provider CLI. */
+export async function savedSignInPresent(provider: "claude" | "codex", env: NodeJS.ProcessEnv = process.env): Promise<boolean> {
+  if (provider === "codex") return (await probeSavedCodexLogin(env, { requireSubscriptionFile: isAdeCloudComputer(env) })) === "present";
+  const home = baseClaudeLoginHome(env);
+  if (claudeAuthEnvPresent(env) || await readClaudeFileLogin(home)) return true;
+  return process.platform === "darwin" && (await probeClaudeKeychainLogin(home)) === "present";
 }
 
 /** The sign-in word a tile shows, from what this read saw. Runtime health is applied after. */
@@ -295,15 +372,15 @@ export async function buildProviderConnections(
   const checkedAt = nowIso();
   const claudeCli = cliStatuses.find((entry) => entry.cli === "claude") ?? null;
   const codexCli = cliStatuses.find((entry) => entry.cli === "codex") ?? null;
-  const [claudeLocalCreds, codexLocalCreds, accountIdentities, codexAuthFile, claudeApiKeyHelper] = await Promise.all([
-    readClaudeCredentials(),
-    readCodexCredentials(),
+  const [claudeLocalCreds, accountIdentities, codexAuthFile, claudeSettings, codexCustomRoute] = await Promise.all([
+    readClaudeFileLogin(baseClaudeLoginHome()),
     // The same reader the usage poller uses, so Settings > Providers and the
     // Limits cards can never name two different accounts for one provider. It
     // is total by construction, so there is no catch here.
     resolveProviderAccounts(),
     codexAuthFilePresent(process.env),
-    claudeApiKeyHelperConfigured(process.env, options?.projectRoot),
+    claudeRouteSettings(process.env, options?.projectRoot),
+    codexCustomProviderRouteConfigured(process.env),
   ]);
   const signedInAccounts = options?.signedInAccountProviders ?? null;
   const removedDefault = options?.removedDefaultProviders ?? null;
@@ -311,34 +388,57 @@ export async function buildProviderConnections(
     ? new Set([...(options?.brokenDefaultProviders ?? []), ...removedDefault])
     : options?.brokenDefaultProviders ?? null;
   const claudeDefaultCreds = brokenDefaultProviders?.has("claude") ? null : claudeLocalCreds;
-  const codexDefaultCreds = brokenDefaultProviders?.has("codex") ? null : codexLocalCreds;
-  // A login item the secret read could not parse, or could not read now
-  // (a locked keychain): its attributes still say whether one is there — except
-  // when the default account's login is already known broken on this machine.
-  const claudeKeychain = !claudeDefaultCreds && !brokenDefaultProviders?.has("claude") && process.platform === "darwin"
-    ? await probeClaudeKeychainLogin()
+  const codexHome = codexConfigHome();
+  const codexStore = codexCredentialsStore(codexHome);
+  const codexStrictKeyring = codexStore === "keyring";
+  const codexKeyring = !brokenDefaultProviders?.has("codex") && (codexStore === "keyring" || codexStore === "auto")
+    ? await probeCodexKeyringLoginStatus(codexHome)
     : null;
-  const claudeEnvAuth = CLAUDE_AUTH_ENV_KEYS.some((key) => Boolean(process.env[key]?.trim()));
-  const claudeSavedLogin = Boolean(claudeDefaultCreds) || claudeKeychain === "present" || claudeEnvAuth || signedInAccounts?.has("claude") === true;
+  // Strict `cli_auth_credentials_store = "keyring"` never falls back to auth.json.
+  const codexFileAllowed = !codexStrictKeyring;
+  const fileMethod = codexFileAllowed && codexAuthFile ? await codexFileMethod(codexHome) : null;
+  const codexAuthFileUsable = fileMethod === "subscription" || fileMethod === "api_key";
+  const codexDefaultCreds = codexAuthFileUsable && !brokenDefaultProviders?.has("codex")
+    ? { source: "codex-auth-file" as const }
+    : null;
+  // A Keychain-only login needs just an attribute check. Ignore a known broken default.
+  const claudeKeychain = !claudeDefaultCreds && !brokenDefaultProviders?.has("claude") && process.platform === "darwin"
+    ? await probeClaudeKeychainLogin(baseClaudeLoginHome())
+    : null;
+  const claudeLocalSource = claudeDefaultCreds ?? (claudeKeychain === "present" ? { source: "macos-keychain" as const } : null);
+  // Reflect the settings-file route the launch host actually uses. A shell
+  // key alone must not make an unbound Cloud subscription look runnable.
+  const claudeCustom = claudeRouteAllowed({
+    ...process.env, ANTHROPIC_API_KEY: undefined, ANTHROPIC_AUTH_TOKEN: undefined, ...claudeSettings.env,
+  }, claudeSettings.helper === true);
+  const claudeEnvAuth = claudeAuthEnvPresent({ ...process.env, ...claudeSettings.env });
+  const claudeSavedLogin = Boolean(claudeLocalSource) || claudeEnvAuth || signedInAccounts?.has("claude") === true;
   // A helper alone keeps Claude usable, but the read cannot say whether its
   // key works, so the tile reads "Unknown" until a chat or a Re-check runs it.
-  const claudeHelperOnly = claudeApiKeyHelper && !claudeSavedLogin;
-  const claudeDiskEvidence = claudeSavedLogin || claudeApiKeyHelper;
+  const claudeHelperOnly = claudeSettings.helper && !claudeSavedLogin;
+  const claudeDiskEvidence = claudeSavedLogin || claudeCustom;
   // Codex keeps the file and reports a local login even after account/read
   // says it was revoked. Other accounts on the machine still count.
   const ignoreBaseLogin = (provider: string) => provider === "codex"
     ? brokenDefaultProviders?.has(provider)
     : removedDefault?.has(provider);
-  const codexDiskEvidence = (codexAuthFile && !ignoreBaseLogin("codex")) || signedInAccounts?.has("codex") === true;
+  const codexIdentity = !accountIdentities.unreadable.codex && accountIdentities.identities.codex;
+  const codexLoginEvidence = ((codexAuthFileUsable || codexKeyring === "present" || !!codexIdentity) && !ignoreBaseLogin("codex"))
+    || codexCustomRoute
+    || signedInAccounts?.has("codex") === true;
+  const codexKeyringUnknown = fileMethod === "unknown" || codexKeyring === "unreadable"
+    || (codexStrictKeyring && codexKeyring === "unavailable");
   const claudeRuntimeHealth = getProviderRuntimeHealth("claude");
   const codexRuntimeHealth = getProviderRuntimeHealth("codex");
   const cursorRuntimeHealth = getProviderRuntimeHealth("cursor");
   const piRuntimeHealth = getProviderRuntimeHealth("pi");
 
+  type LocalCredentialSource = { source?: "claude-credentials-file" | "macos-keychain" | "codex-auth-file" } | null;
+
   const deriveProviderFlags = (
     provider: "claude" | "codex",
     cli: CliAuthStatus | null,
-    localCreds: Awaited<ReturnType<typeof readClaudeCredentials>> | Awaited<ReturnType<typeof readCodexCredentials>>,
+    localCreds: LocalCredentialSource,
     otherEvidence: boolean,
   ) => {
     // `installed` is ADE's own pinned copy, the only one chats run on.
@@ -349,7 +449,11 @@ export async function buildProviderConnections(
     // It reads the machine's own login, so a removed one tells nothing either way.
     const ignoreOwnLogin = ignoreBaseLogin(provider);
     const cliAuthenticated = !ignoreOwnLogin && Boolean(cli?.installed && cli.authenticated && cli.verified);
-    const cliExplicitlyUnauthenticated = !ignoreOwnLogin && Boolean(cli?.installed && cli.verified && !cli.authenticated);
+    // `codex login status` prints "Not logged in" even when config.toml routes
+    // to a working local/custom non-OpenAI provider (ollama, lmstudio, etc.).
+    const cliExplicitlyUnauthenticated = !ignoreOwnLogin
+      && !(provider === "codex" && codexCustomRoute)
+      && Boolean(cli?.installed && cli.verified && !cli.authenticated);
     const localCredsDetected = Boolean(localCreds);
     const authAvailable = Boolean(localCreds || cliAuthenticated || otherEvidence);
     // Local credential artifacts are only a fallback signal. If the CLI itself
@@ -359,9 +463,9 @@ export async function buildProviderConnections(
     return { runtimeDetected, cliAuthenticated, cliExplicitlyUnauthenticated, localCredsDetected, authAvailable, runtimeAvailable };
   };
 
-  const claudeFlags = deriveProviderFlags("claude", claudeCli, claudeDefaultCreds, claudeDiskEvidence);
-  const codexFlags = deriveProviderFlags("codex", codexCli, codexDefaultCreds, codexDiskEvidence);
-  const codexUsageAvailable = Boolean(codexDefaultCreds && !isCodexTokenStale(codexDefaultCreds));
+  const claudeFlags = deriveProviderFlags("claude", claudeCli, claudeLocalSource, claudeDiskEvidence);
+  const codexFlags = deriveProviderFlags("codex", codexCli, codexDefaultCreds, codexLoginEvidence);
+  const codexUsageAvailable = codexFlags.runtimeAvailable;
 
   function resolveBlocker(
     provider: "claude" | "codex",
@@ -421,7 +525,7 @@ export async function buildProviderConnections(
     flags: ReturnType<typeof deriveProviderFlags>;
     usageAvailable: boolean;
     cli: CliAuthStatus | null;
-    localCreds: Awaited<ReturnType<typeof readClaudeCredentials>> | Awaited<ReturnType<typeof readCodexCredentials>>;
+    localCreds: LocalCredentialSource;
     credentialExtras?: Record<string, unknown>;
     label: string;
     loginHint: string;
@@ -457,7 +561,11 @@ export async function buildProviderConnections(
     status.signInState = args.provider === "claude" && claudeHelperOnly
       && !args.flags.cliAuthenticated && !args.flags.cliExplicitlyUnauthenticated
       ? "unknown"
-      : signInStateFromFlags(args.flags, args.provider === "claude" && claudeKeychain === "unreadable");
+      : signInStateFromFlags(
+        args.flags,
+        (args.provider === "claude" && claudeKeychain === "unreadable")
+          || (args.provider === "codex" && codexKeyringUnknown),
+      );
     // Plain read: `resolveProviderAccounts` already carries the last-known
     // account across a config that exists but could not be read, and already
     // clears it on a real sign-out, so Settings > Providers and the Limits
@@ -476,29 +584,38 @@ export async function buildProviderConnections(
   const claude = buildStatus({
     provider: "claude",
     flags: claudeFlags,
-    usageAvailable: Boolean(claudeDefaultCreds),
+    usageAvailable: Boolean(claudeLocalSource),
     cli: claudeCli,
-    localCreds: claudeDefaultCreds,
+    localCreds: claudeLocalSource,
     label: "Claude",
     loginHint: "claude auth login or set ANTHROPIC_API_KEY",
     health: claudeRuntimeHealth,
   });
 
-  const codexTokenStale = Boolean(codexDefaultCreds && isCodexTokenStale(codexDefaultCreds));
   const codex = buildStatus({
     provider: "codex",
     flags: codexFlags,
     usageAvailable: codexUsageAvailable,
     cli: codexCli,
     localCreds: codexDefaultCreds,
-    credentialExtras: { stale: codexTokenStale },
     label: "Codex",
     loginHint: "codex login",
-    extraBlocker: codexTokenStale
-      ? "Codex local auth exists, but the stored token looks stale for usage polling."
-      : null,
     health: codexRuntimeHealth,
   });
+
+  // A healthy executable and a saved key say nothing about a subscription.
+  // The method is a routing hint for Leads, never evidence of a passed test.
+  if (claudeCustom) {
+    claude.authMethod = "custom";
+  } else if (claude.signInState === "signed-in") {
+    claude.authMethod = process.env.ANTHROPIC_API_KEY?.trim() || process.env.ANTHROPIC_AUTH_TOKEN?.trim() ? "api_key"
+      : claudeLocalSource || claude.accountPlan || process.env.CLAUDE_CODE_OAUTH_TOKEN?.trim() ? "subscription" : "unknown";
+  }
+  if (codex.signInState === "signed-in") {
+    codex.authMethod = codexCustomRoute ? "custom"
+      : !ignoreBaseLogin("codex") && codexKeyring !== "present" && fileMethod ? fileMethod
+      : codex.accountPlan ? "subscription" : "unknown";
+  }
 
   // Windows on ARM ships no @cursor/sdk runtime, so Cursor is reported as hard
   // unavailable before any key or runtime-health work happens. See
@@ -784,15 +901,26 @@ export async function buildProviderConnections(
       ],
       blocker: !runtimeDetected
         ? runtimeMissingBlocker(provider, cli)
+        : cli?.authUnknown ? "The keyring is locked or unreadable. Unlock it and check the sign-in again."
         : !authAvailable
           ? metadata.loginCommand
             ? `No ${metadata.statusLabel} login was detected. Run: ${metadata.loginHint}`
             : `No ${metadata.statusLabel} login was detected: ${metadata.loginHint}.`
           : null,
-      signInState: cli?.installed && cli.verified && !cli.authenticated
+      signInState: cli?.authUnknown ? "unknown" : cli?.installed && cli.verified && !cli.authenticated
         ? "signed-out"
         : authAvailable ? "signed-in" : "signed-out",
     };
+    if (provider === "antigravity" && authAvailable) {
+      const method = readAntigravitySettings().method ?? (peekAntigravityKeyringPresent() ? "oauth-personal" : null);
+      status.authMethod = method === "gemini-api-key" ? "api_key" : method === "agent-platform" ? "custom"
+        : method === "oauth-personal" || method === "oauth-business" ? "google" : "unknown";
+      const { accountEmail } = antigravityAccountLabel(true, method, true);
+      if (accountEmail) {
+        status.accountEmail = accountEmail;
+        status.authMethod = "google";
+      }
+    }
     applyRuntimeHealth(status, health);
     // Kimi's Windows binary runs every command through Git Bash, and its chat
     // and terminal refuse to start without it (the same check). Said here, the

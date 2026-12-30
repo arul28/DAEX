@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
-import { createEventBuffer, type BufferedEvent } from "./eventBuffer";
+import { createEventBuffer, getSerializedBufferedEventJson } from "./eventBuffer";
 import { spawnSync } from "node:child_process";
 import {
   bindIosSimulatorReleaseOnChatEnd,
@@ -77,6 +77,16 @@ describe("createAdeRuntime dispose", () => {
       .map(([kind, count]) => `${kind} x${count - (baseline.get(kind) ?? 0)}`);
   }
 
+  function checkResources<T>(check: () => T): Promise<T> {
+    return vi.waitFor(async () => {
+      // Vitest installs its deadline and interval after calling the first
+      // callback. Sample after that microtask boundary on every attempt so
+      // a retry sees the same test timers as the baseline.
+      await Promise.resolve();
+      return check();
+    }, { timeout: 15_000 });
+  }
+
   /**
    * Stops what a runtime started for its machine (`ADE_HOME`) and keeps past `dispose()`, as the brain does when
    * it exits: the shared push publisher, whose warm-up relay answer would otherwise write the machine's push
@@ -111,18 +121,18 @@ describe("createAdeRuntime dispose", () => {
       // second, once the first one's processes, pipes and sockets are gone.
       const beforeWarmUp = liveResources();
       await (await buildRuntime(runtimeProfile)).dispose();
-      // Sampled inside vi.waitFor, like the final check, so both see its own timers.
-      const before = await vi.waitFor(() => {
+      const before = await checkResources(() => {
         expect(leakedSince(beforeWarmUp).filter((kind) => !kind.startsWith("Timeout"))).toEqual([]);
         return liveResources();
-      }, { timeout: 15_000 });
+      });
 
       const runtime = await buildRuntime(runtimeProfile);
-      expect(leakedSince(before)).not.toEqual([]);
+      const active = await checkResources(() => leakedSince(before));
       await runtime.dispose();
 
+      expect(active).not.toEqual([]);
       expect(() => runtime.db.getJson("probe")).toThrow(/not open/);
-      await vi.waitFor(() => expect(leakedSince(before)).toEqual([]), { timeout: 15_000 });
+      await checkResources(() => expect(leakedSince(before)).toEqual([]));
     },
     60_000,
   );
@@ -325,17 +335,26 @@ describe("createEventBuffer", () => {
   });
 
   it("does not retain events larger than the per-event cap but still notifies live subscribers", () => {
-    const buffer = createEventBuffer(10, { maxBytes: 1024, maxEventBytes: 64 });
-    const seen: BufferedEvent[] = [];
-    buffer.subscribe((event) => seen.push(event));
-
-    buffer.push({
-      timestamp: "2026-03-01T00:00:00Z",
-      category: "pty",
-      payload: { data: "x".repeat(200) },
+    const payload = { type: "usage", snapshot: { label: 'quoted "🖥" label' } };
+    const encode = () => JSON.stringify(payload);
+    const update = { timestamp: "2026-03-01T00:00:00Z", category: "runtime" as const, payload };
+    const expected = JSON.stringify({ id: 1, ...update });
+    const bytes = Buffer.byteLength(expected);
+    const buffer = createEventBuffer(10, { maxEventBytes: bytes - 1 });
+    const sibling = createEventBuffer(10, { maxEventBytes: bytes });
+    sibling.push({ ...update, payload: { type: "ready" } });
+    const live: string[] = [];
+    buffer.subscribe((event) => {
+      sibling.push({ ...update, timestamp: "2026-03-01T00:00:01Z" }, encode);
+      live.push(getSerializedBufferedEventJson(event));
     });
+    sibling.subscribe((event) => live.push(getSerializedBufferedEventJson(event)));
 
-    expect(seen).toHaveLength(1);
+    buffer.push(update, encode);
+
+    const replay = sibling.drain(1).events;
+    expect(replay).toEqual([{ ...update, id: 2, timestamp: "2026-03-01T00:00:01Z" }]);
+    expect(live).toEqual([JSON.stringify(replay[0]), expected]);
     const result = buffer.drain(0);
     expect(result.events).toEqual([]);
     expect(result.gap).toBe(true);

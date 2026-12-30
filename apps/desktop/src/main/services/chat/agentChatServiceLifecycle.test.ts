@@ -26,7 +26,7 @@ import {
 } from "./agentChatService.testHarness";
 import { writeJsonWithPrevious } from "../state/durableFile";
 import { openFreshKvDb } from "../../../test/freshKvDb";
-import { afterEach, describe, expect, it, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, test, vi } from "vitest";
 import { symlinksSupported } from "../../../test/symlinks";
 import { ChatRuntimeOwnedElsewhereError, resolveAdeHomeForOwnership } from "./chatRuntimeOwnership";
 import type { SyncCredentialStore } from "../../../../../ade-cli/src/services/credentials/credentialStore";
@@ -1198,6 +1198,8 @@ describe("createAgentChatService", () => {
     it("terminates an automation Codex provider and cancels its open automation run", async () => {
       const processKillSpy = vi.spyOn(process, "kill").mockImplementation(() => true as any);
       const cancelRunForDeletedChat = vi.fn();
+      vi.stubEnv("CODEX_HOME", path.join(tmpRoot, ".codex"));
+      vi.stubEnv("OPENAI_API_KEY", "test-automation-key");
       vi.useFakeTimers();
       try {
         const { service, sessionService } = createService({
@@ -1216,10 +1218,7 @@ describe("createAgentChatService", () => {
           automationId: "release-ade",
           automationRunId: "run-release",
         });
-        await service.sendMessage({
-          sessionId: session.id,
-          text: "Run the release.",
-        }, { awaitDispatch: true });
+        await service.sendMessage({ sessionId: session.id, text: "Run the release." }, { awaitDispatch: true });
 
         await service.deleteSession({ sessionId: session.id });
 
@@ -1234,6 +1233,7 @@ describe("createAgentChatService", () => {
         await vi.advanceTimersByTimeAsync(1_500);
         await expectProcessTreeSignalled({ callIndex: appServer.callIndex, signal: "SIGKILL", processKill: processKillSpy });
       } finally {
+        vi.unstubAllEnvs();
         vi.useRealTimers();
       }
     });
@@ -1740,16 +1740,16 @@ describe("createAgentChatService", () => {
 
       it("sends from the machine brain once the test brain hands the chat back, and keeps it there", async () => {
         const { machineBrain, testBrain, sessionId } = await twoBrains();
+        let duringTurn: ReturnType<typeof readPersistedChatState> | undefined;
         const { send } = installClaudeResponseFixture({ sdkSessionId: "sdk-test-brain", responseText: "Continued here." });
-
+        send.mockImplementationOnce(async () => {
+          await testBrain.updateSession({ sessionId, title: "Renamed in the test brain" });
+          duringTurn = readPersistedChatState(sessionId);
+        });
         await machineBrain.runSessionTurn({ sessionId, text: "continue here", timeoutMs: 15_000 });
-
         expect(send).toHaveBeenCalledWith(expect.stringContaining("continue here"));
-        expect(readPersistedChatState(sessionId).runtimeOwner?.socketPath).toBe("/tmp/machine-brain.sock");
-        // The test brain still has the chat loaded; its next save must not
-        // erase the machine brain's claim.
-        await testBrain.updateSession({ sessionId, title: "Renamed in the test brain" });
-        expect(readPersistedChatState(sessionId).runtimeOwner?.socketPath).toBe("/tmp/machine-brain.sock");
+        expect(duringTurn).toMatchObject({ turnState: "running", runtimeOwner: { socketPath: "/tmp/machine-brain.sock" } });
+        expect(readPersistedChatState(sessionId).turnState).toBe("resting");
       });
 
       it("refuses in plain words, starting nothing, while the test brain is still working", async () => {
@@ -1794,6 +1794,13 @@ describe("createAgentChatService", () => {
   });
 
   describe("scout cleanup, askBot child-settle hold, and mirrored child cards", () => {
+    beforeEach(() => {
+      vi.stubEnv("ANTHROPIC_API_KEY", "test-scout-key");
+      vi.stubEnv("ANTHROPIC_AUTH_TOKEN", "");
+      vi.stubEnv("CLAUDE_CODE_OAUTH_TOKEN", "");
+    });
+    afterEach(() => { vi.unstubAllEnvs(); });
+
     it("deleteProjectCtoChats deletes the CTO chat, bound automation rules, and pending asks while preserving project work chats", async () => {
       const deleteRulesBoundToChat = vi.fn(() => ({ deleted: 1, ok: true }));
       const forgetSession = vi.fn(() => true);
@@ -1979,25 +1986,18 @@ describe("createAgentChatService", () => {
 
     it("holds a scout's askBot relay reply until spawned child subagents finish and wake the scout", async () => {
       const scoutBotId = "cto_aaaaaaaaaaaaaaaaaaaa";
+      const scoutRecord = {
+        botId: scoutBotId,
+        host: { kind: "project" as const, projectId: "proj-1", origin: null },
+        state: null,
+        memory: null,
+        accountCopy: null,
+      } as never;
       const onTurnSettled = vi.fn();
       const { service } = createService({
         botServices: {
-          get: (id: string) => (id === scoutBotId
-            ? {
-                botId: scoutBotId,
-                host: { kind: "project" as const, projectId: "proj-1", origin: null },
-                state: null,
-                memory: null,
-                accountCopy: null,
-              } as never
-            : null),
-          list: () => [{
-            botId: scoutBotId,
-            host: { kind: "project" as const, projectId: "proj-1", origin: null },
-            state: null,
-            memory: null,
-            accountCopy: null,
-          } as never],
+          get: (id: string) => (id === scoutBotId ? scoutRecord : null),
+          list: () => [scoutRecord],
           sessionBotId: () => null,
         },
         botAskRelay: {

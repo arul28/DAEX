@@ -20,6 +20,7 @@ function PropertyChip({
   label,
   value,
   disabled,
+  readOnlyReason,
   pending,
   onClick,
   anchorRef,
@@ -29,6 +30,7 @@ function PropertyChip({
   label: string;
   value: string;
   disabled: boolean;
+  readOnlyReason?: string | null;
   pending?: boolean;
   onClick: () => void;
   anchorRef: React.RefObject<HTMLButtonElement>;
@@ -40,7 +42,7 @@ function PropertyChip({
       ref={anchorRef}
       type="button"
       aria-label={`${label}: ${value}`}
-      title={disabled ? `${label}: ${value}` : `Change ${label.toLowerCase()}`}
+      title={disabled ? readOnlyReason ?? `${label}: ${value}` : `Change ${label.toLowerCase()}`}
       disabled={disabled}
       onClick={onClick}
       className={cn(
@@ -79,12 +81,15 @@ export function LinearIssuePropertyBar({
   issue,
   catalog,
   onEdit,
+  readOnlyReason,
   pending,
   layout = "bar",
 }: {
   issue: BrowserIssue;
   catalog: CtoGetLinearIssuePickerDataResult;
   onEdit?: (edit: LinearIssueEdit) => void;
+  /** Why the chips are read-only, when it is not the issue itself. */
+  readOnlyReason?: string | null;
   pending?: boolean;
   /** `bar` is a wrapping row of chips; `rows` is one labeled row per field. */
   layout?: LinearIssuePropertyLayout;
@@ -147,19 +152,19 @@ export function LinearIssuePropertyBar({
       className={layout === "bar" ? "flex flex-wrap items-center gap-1.5" : "flex flex-col gap-0.5"}
       data-linear-property-bar="true"
     >
-      <PropertyChip layout={layout} label="Status" value={issue.stateName} disabled={!editable || stateOptions.length === 0} pending={pending} anchorRef={statusRef} onClick={() => setOpenPicker("status")}>
+      <PropertyChip layout={layout} readOnlyReason={readOnlyReason} label="Status" value={issue.stateName} disabled={!editable || stateOptions.length === 0} pending={pending} anchorRef={statusRef} onClick={() => setOpenPicker("status")}>
         <LinearStateIcon stateType={issue.stateType} size={12} />
         <span className="truncate">{issue.stateName}</span>
       </PropertyChip>
-      <PropertyChip layout={layout} label="Priority" value={priorityText} disabled={!editable} pending={pending} anchorRef={priorityRef} onClick={() => setOpenPicker("priority")}>
+      <PropertyChip layout={layout} readOnlyReason={readOnlyReason} label="Priority" value={priorityText} disabled={!editable} pending={pending} anchorRef={priorityRef} onClick={() => setOpenPicker("priority")}>
         <LinearPriorityIcon priority={issue.priority} size={12} />
         <span className="truncate">{priorityText}</span>
       </PropertyChip>
-      <PropertyChip layout={layout} label="Assignee" value={issue.assigneeName ?? "Unassigned"} disabled={!editable} pending={pending} anchorRef={assigneeRef} onClick={() => setOpenPicker("assignee")}>
+      <PropertyChip layout={layout} readOnlyReason={readOnlyReason} label="Assignee" value={issue.assigneeName ?? "Unassigned"} disabled={!editable} pending={pending} anchorRef={assigneeRef} onClick={() => setOpenPicker("assignee")}>
         <LinearAssigneeAvatar name={issue.assigneeName} avatarUrl={avatarUrl} size={14} />
         <span className="truncate">{issue.assigneeName ?? "Unassigned"}</span>
       </PropertyChip>
-      <PropertyChip layout={layout} label="Labels" value={currentLabels.map((label) => label.name).join(", ") || "None"} disabled={!editable || labelOptions.length === 0} pending={pending} anchorRef={labelsRef} onClick={() => setOpenPicker("labels")}>
+      <PropertyChip layout={layout} readOnlyReason={readOnlyReason} label="Labels" value={currentLabels.map((label) => label.name).join(", ") || "None"} disabled={!editable || labelOptions.length === 0} pending={pending} anchorRef={labelsRef} onClick={() => setOpenPicker("labels")}>
         {currentLabels.length === 0 ? (
           <>
             {editable ? <Plus size={11} /> : <Tag size={11} />}

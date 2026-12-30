@@ -52,6 +52,40 @@ function trimmed(value: string | undefined): string | null {
   return next?.length ? next : null;
 }
 
+/** Keep the unscoped Keychain service for the ordinary, unset home. */
+export function baseClaudeLoginHome(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  if (shouldIsolateEmbeddedProviderLogins(env.ADE_RUNTIME_PROFILE, env)) {
+    const root = path.resolve(env.ADE_HOME?.trim() || resolveDefaultAdeHome(null), "provider-homes", "claude");
+    const configured = trimmed(env.CLAUDE_CONFIG_DIR);
+    if (configured && path.isAbsolute(configured)) {
+      const relative = path.relative(root, configured);
+      if (relative && relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative)) {
+        return path.resolve(configured);
+      }
+    }
+    return path.join(root, "default");
+  }
+  return trimmed(env.CLAUDE_CONFIG_DIR) ? claudeConfigHome({ env }) : undefined;
+}
+
+/**
+ * Resolve the configHome argument for `probeClaudeKeychainLogin` for a Claude
+ * session. The base/default Claude account (`id === "claude"`) probes the
+ * unscoped `Claude Code-credentials` item unless `CLAUDE_CONFIG_DIR` or
+ * embedded login isolation scopes it (`baseClaudeLoginHome`). Secondary
+ * accounts and presets overriding `CLAUDE_CONFIG_DIR` pass their scoped path.
+ */
+export function claudeKeychainProbeHome(args: {
+  presetConfigDir?: string | null;
+  instance?: { id: string; configHome: string } | null;
+  env?: NodeJS.ProcessEnv;
+}): string | undefined {
+  const presetHome = trimmed(args.presetConfigDir ?? undefined);
+  if (presetHome) return presetHome;
+  if (!args.instance || args.instance.id === "claude") return baseClaudeLoginHome(args.env);
+  return args.instance.configHome;
+}
+
 /** `CLAUDE_CONFIG_DIR` names the config directory itself. */
 export function claudeConfigHome(args: HomeArg = {}): string {
   const configured = trimmed((args.env ?? process.env).CLAUDE_CONFIG_DIR);
@@ -127,6 +161,23 @@ export function claudeManagedInstructionsFile(args: { env?: NodeJS.ProcessEnv; p
 
 /** The Copilot CLI's token variables, in the order it reads them; each beats `copilot login`. */
 export const COPILOT_TOKEN_ENV_KEYS = ["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"] as const;
+
+/** Windows treats names case-insensitively, even after process.env is copied into a plain object. */
+export function readEnvCaseInsensitive(env: NodeJS.ProcessEnv, name: string): string | undefined {
+  if (env[name] !== undefined || process.platform !== "win32") return env[name];
+  const upper = name.toUpperCase();
+  const key = Object.keys(env).find(candidate => candidate.toUpperCase() === upper);
+  return key ? env[key] : undefined;
+}
+
+/** Strip native GitHub credentials without mutating the launch or session environment. */
+export function withoutCopilotTokens(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const clean = { ...env };
+  for (const name of Object.keys(clean)) {
+    if (COPILOT_TOKEN_ENV_KEYS.some(key => key === name.toUpperCase())) delete clean[name];
+  }
+  return clean;
+}
 
 /**
  * gh's `hosts.yml`, where `gh auth login` keeps the account the Copilot

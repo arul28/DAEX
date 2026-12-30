@@ -60,7 +60,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
   cto_state: {
     refreshContext: {
       description:
-        "Give the CTO a fresh provider thread. The conversation, notes, open work and the last 40 messages carry over. "
+        "Give the CTO a fresh provider session. The conversation, notes, open work and the last 40 messages carry over. "
         + "A CTO that is mid-turn is refreshed when the turn ends. CTO-only.",
       input: "none",
       example: "daex --role cto actions run cto_state.refreshContext --json",
@@ -206,9 +206,9 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex proxy stop --text",
     },
     signIn: {
-      description: "Sign in one Claude or Codex subscription for use in other harnesses (Custom providers, --via); DAEX opens the provider's sign-in page and waits for completion.",
-      input: "object { provider: \"claude\" | \"codex\" }",
-      example: "daex actions run proxy.signIn --input-json '{\"provider\":\"claude\"}'",
+      description: "Retired: direct proxy sign-in is no longer supported for Claude or Codex. Sign in natively on each computer instead.",
+      input: "object { provider: string }",
+      example: "daex providers accounts list --text",
     },
     signOut: {
       description: "Remove one subscription sign-in from this machine.",
@@ -379,8 +379,8 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex cloud runner status --text",
     },
     runner_ensure: {
-      description: "Ensure a live borrowed DAEX Cloud runner (Linux small/medium/large/xlarge, or Mac) for the calling local chat so tools (App Control, screen, shell, Android, iOS) run in the cloud while the chat stays local. Reuses and wakes an existing matching runner for this chat, or boots a new one (using warm per-repo snapshots when available). Always ask/confirm in the thread before starting unless the user explicitly requested DAEX Cloud or tagged @DAEX Cloud.",
-      input: "object { os?: \"linux\" | \"mac\", size?: \"auto\" | \"small\" | \"medium\" | \"large\" | \"xlarge\", projectOrigin?: string, name?: string }",
+      description: "Ensure a live borrowed DAEX Cloud runner (a Linux tier or catalog shape, or Mac) for the calling local chat so tools (App Control, screen, shell, Android, iOS) run in the cloud while the chat stays local. Reuses and wakes an existing matching runner for this chat, or boots a new one (using warm per-repo snapshots when available). Always ask/confirm in the chat before starting unless the user explicitly requested DAEX Cloud or tagged @DAEX Cloud.",
+      input: "object { os?: \"linux\" | \"mac\", size?: Linux tier or shape id (e.g. \"medium\", \"vm-8x32\"), projectOrigin?: string, name?: string }",
       example: "daex app-control launch --machine cloud --os linux --size medium -- npm run dev",
     },
     runner_stop: {
@@ -439,7 +439,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex cloud delete \"lane copy\"",
     },
     lanes: {
-      description: "Every lane of the DAEX Cloud account, one list, with no wake and no spend. A lane is on a computer (state awake | asleep | starting | stopping | deleting | error) or its computer was deleted (computer_deleted: the lane and its chats stay, and its next message makes a new computer on its branch; deleted {at, fate, sentence} says why). Each lane: {laneId, name, branch, projectOrigin, state, computer {instanceId, machineKey, name, sizeLabel, hoursRate, lastUsedAt, deletesAt, diskGb} | null, deleted | null, chats (saved chat count), backup {commits, files, savedAt, bytes} | null (work not on GitHub that DAEX saved), machineKeys, link}. unread lists the parts DAEX couldn't read. stale: lanes unused for a week or due for deletion, biggest disk first.",
+      description: "Every lane of the DAEX Cloud account, one list, with no wake and no spend. A lane is on a computer (state awake | asleep | starting | stopping | deleting | error) or its computer was deleted (computer_deleted: the lane and its chats stay, and its next message makes a new computer on its branch; deleted {at, fate, sentence} says why). Each lane: {laneId, name, branch, projectOrigin, state, computer {instanceId, machineKey, name, sizeLabel, hoursRate, lastUsedAt, deletesAt, diskGb} | null, deleted | null, chats (saved chat count), backup {commits, files, savedAt, bytes} | null (work not on GitHub that DAEX saved), machineKeys, link}. archivedAt is on an archived lane whose computer was deleted. unread lists the parts DAEX couldn't read. stale: lanes unused for a week or due for deletion, biggest disk first.",
       input: "object { project?: string (a git origin), deleted?: boolean (only lanes whose computer was deleted), stale?: boolean }",
       example: "daex cloud lanes --stale --text",
     },
@@ -559,8 +559,8 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex mcp servers --text",
     },
     request: {
-      description: "Propose adding one MCP server to the person's DAEX registry: an MCP server card opens in this chat showing exactly what runs, and the person approves it (always, in every permission mode) and types any env or header values. DAEX saves it to their account and the values to the account vault, on the machine that runs this chat. Returns at once with {already: true} when the registry has the same name, URL, or command line. Otherwise blocks until they add or decline. Returns {name, added: true, missing, next} | {name, added: false, already: true, existing, matchedBy, next} | {name, added: false, declined: true}; a value is never returned, logged, or written to the transcript. source \"imported\" takes a server another tool's config has (by its name, see mcp_registry.list); source \"agent\" describes one: command + args (stdio) or url (http/sse), with envNames or headerNames. After it is added, this chat's agent does not have the tools until the person presses Refresh chat. Never guess a URL or command: for a server you do not know, ask the person for its link or offer to search. If the person named the server, raise the card at once; if it was your own idea, ask in words first and raise the card only after a yes.",
-      input: "object { name: string, reason: string, source?: \"imported\" | \"agent\", transport?: \"stdio\" | \"http\" | \"sse\", command?: string, args?: string[], url?: string, envNames?: string[], headerNames?: string[], timeoutMs?: number }",
+      description: "Propose adding one MCP server to the person's DAEX registry: an MCP server card opens in this chat showing exactly what runs, and the person approves it (always, in every permission mode) and types any env or header values. DAEX saves it to their account and the values to the account vault, on the machine that runs this chat. The person chooses projects and computers, including DAEX Cloud, on the card. First connections default to account-wide access. An existing match can return already with its availability here. Set another to a distinct account label only when the person wants another sign-in for this service. Otherwise blocks until they add or decline. Returns {name, added: true, missing, next} | {name, added: false, already: true, existing, matchedBy, next} | {name, added: false, declined: true}; a value is never returned, logged, or written to the transcript. source \"imported\" takes a server another tool's config has (by its name, see mcp_registry.list); source \"agent\" describes one: command + args (stdio) or url (http/sse), with envNames or headerNames. After it is added, this chat's agent does not have the tools until the person presses Refresh chat. Never guess a URL or command: for a server you do not know, ask the person for its link or offer to search. If the person named the server, raise the card at once; if it was your own idea, ask in words first and raise the card only after a yes.",
+      input: "object { name: string, reason: string, another?: string, source?: \"imported\" | \"agent\", transport?: \"stdio\" | \"http\" | \"sse\", command?: string, args?: string[], url?: string, envNames?: string[], headerNames?: string[], timeoutMs?: number }",
       example: "daex mcp servers add github --reason \"To read your PRs\" --env GITHUB_PERSONAL_ACCESS_TOKEN -- npx -y @modelcontextprotocol/server-github",
     },
     remove: {
@@ -701,7 +701,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
     },
     getRouterEfficiency: {
       description:
-        "Report what the router would have saved: it replays every chat thread from the turn ledger at its free switch points and prices the router's pick against what really ran, then summarizes the shadow-logged subagents. Dollars are list prices and the saving is an estimate.",
+        "Report what the router would have saved: it replays every chat from the turn ledger at its free switch points and prices the router's pick against what really ran, then summarizes the shadow-logged subagents. Dollars are list prices and the saving is an estimate.",
       input: "object { days?: number (1-90, default 7) }",
       example: "daex router efficiency --days 7 --text",
     },
@@ -856,6 +856,11 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       input: "object { launchId: uuid }",
       example: "daex actions run chat.getLaunch --input-json '{\"launchId\":\"6f1c…\"}' --json",
     },
+    resumeCloudCliSignIn: {
+      description: "Continue a retained CLI after the owner signs in on its original Cloud computer.",
+      input: "object { launchId: uuid, instanceId: string, laneId: uuid }",
+      example: "Desktop only, from the original launch's sign-in card.",
+    },
     retryLaunch: {
       description: "Retry a failed new-lane launch from its first unfinished stage.",
       input: "object { launchId: uuid }",
@@ -963,7 +968,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
     },
     cancelScheduledWork: {
       description: "Cancel one DAEX-managed scheduled job. Claude cron cancellation is also requested through CronDelete.",
-      input: "object { sessionId: string, scheduleId: string }",
+      input: "object { sessionId: string, scheduleId: string, ifUnchanged?: { kind, createdAt, cron?, nextRunAt? } }",
       example: "daex actions run chat.cancelScheduledWork --input-json '{\"sessionId\":\"chat-123\",\"scheduleId\":\"cron-abc\"}' --text",
     },
     resumeUsageLimitNow: {
@@ -972,12 +977,12 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex actions run chat.resumeUsageLimitNow --input-json '{\"sessionId\":\"chat-123\"}' --text",
     },
     continueUsageLimitOnAlternate: {
-      description: "Continue a usage-limited chat on another signed-in account that still has room. Starts a new chat; the original thread stays parked.",
+      description: "Continue a usage-limited Claude chat on another signed-in Claude account that still has room. Moves and continues the same Claude chat in place, falling back to a new chat in the same lane only if the thread cannot be moved. Claude only (for Codex, use chat.switchAccount).",
       input: "object { sessionId: string }",
       example: "daex actions run chat.continueUsageLimitOnAlternate --input-json '{\"sessionId\":\"chat-123\"}' --text",
     },
     switchAccount: {
-      description: "Move a Claude or Codex chat to another signed-in account of the same provider. Same chat and thread; the next turn runs on that account. Refused while a turn runs. Account ids come from `daex providers accounts list`.",
+      description: "Move a Claude or Codex chat to another signed-in account of the same provider. Same chat and history; the next turn runs on that account. Refused while a turn runs. Account ids come from `daex providers accounts list`.",
       input: "object { sessionId: string, instanceId: string }",
       example: "daex actions run chat.switchAccount --input-json '{\"sessionId\":\"chat-123\",\"instanceId\":\"claude-2\"}' --text",
     },
@@ -1024,7 +1029,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex actions run chat.getChatEventHistoryPage --input-json '{\"sessionId\":\"chat-123\",\"beforeOffset\":4096,\"maxBytes\":65536}' --json",
     },
     openBundle: {
-      description: "Batched remote chat-open read returning event history plus optional session summary/list, AI status, project config, slash commands, and pending thread comments in one round trip.",
+      description: "Batched remote chat-open read returning event history plus optional session summary/list, AI status, project config, slash commands, and pending chat comments in one round trip.",
       input: "object { sessionId: string, laneId?: string, includeLeadingMessage?: boolean, maxEvents?: number, maxBytes?: number, afterOffset?: number, historyGeneration?: number, includeSummary?: boolean, includeSessions?: boolean, includeAiStatus?: boolean, includeProjectConfig?: boolean, includeSlashCommands?: boolean, includeThreadComments?: boolean, provider?: string }",
       example: "daex actions run chat.openBundle --input-json '{\"sessionId\":\"chat-123\",\"maxEvents\":1000,\"includeAiStatus\":true}' --json",
     },
@@ -1054,7 +1059,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex actions run chat.answerCopilotShellAuthPrompt --input-json '{\"sessionId\":\"chat-123\",\"promptId\":\"p-1\",\"action\":\"cancel\"}' --json",
     },
     listThreadComments: {
-      description: "List a chat's pending thread comments (the user's unsent notes on parts of agent replies). User clients only.",
+      description: "List a chat's pending chat comments (the user's unsent notes on parts of agent replies). User clients only.",
       input: "object { sessionId: string }",
       example: "daex actions run chat.listThreadComments --input-json '{\"sessionId\":\"chat-123\"}' --json",
     },
@@ -1064,12 +1069,12 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex actions run chat.createThreadComment --input-json '{\"sessionId\":\"chat-123\",\"messageKey\":\"message:m1\",\"messageExcerpt\":\"Here is the plan\",\"anchor\":{\"kind\":\"text\",\"quote\":\"step two\",\"prefix\":\"\",\"suffix\":\"\"},\"body\":\"skip this\"}'",
     },
     updateThreadComment: {
-      description: "Edit a pending thread comment, or hold it back from the next send. User clients only.",
+      description: "Edit a pending chat comment, or hold it back from the next send. User clients only.",
       input: "object { sessionId: string, commentId: string, body?: string, includeInNextSend?: boolean, expectedRevision?: number }",
       example: "daex actions run chat.updateThreadComment --input-json '{\"sessionId\":\"chat-123\",\"commentId\":\"c-1\",\"includeInNextSend\":false}'",
     },
     deleteThreadComment: {
-      description: "Delete a pending thread comment. User clients only.",
+      description: "Delete a pending chat comment. User clients only.",
       input: "object { sessionId: string, commentId: string }",
       example: "daex actions run chat.deleteThreadComment --input-json '{\"sessionId\":\"chat-123\",\"commentId\":\"c-1\"}'",
     },
@@ -1119,7 +1124,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex actions run chat.resolveSourceFavicons --input-json '{\"domains\":[\"github.com\",\"zed.dev\"]}' --json",
     },
     recoverCodexTurn: {
-      description: "Recover a stalled Codex turn by waiting, nudging it, retrying on the same thread, or restarting and resuming the thread.",
+      description: "Recover a stalled Codex turn by waiting, nudging it, retrying in the same chat, or restarting and resuming the chat.",
       input: "object { sessionId: string, turnId: string, action: \"wait\" | \"steer\" | \"interrupt_retry_same_thread\" | \"restart_resume_thread\" }",
       example: "daex actions run chat.recoverCodexTurn --input-json '{\"sessionId\":\"chat-123\",\"turnId\":\"turn-456\",\"action\":\"wait\"}'",
     },
@@ -1139,7 +1144,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex actions run chat.reactToMessage --input-json '{\"sessionId\":\"chat-123\",\"targetKey\":\"message:msg-456\",\"emoji\":\"👍\"}'",
     },
     recoverContinuity: {
-      description: "Explicitly reconnect, reconstruct, or supersede a chat whose provider thread could not be resumed.",
+      description: "Explicitly reconnect, reconstruct, or supersede a chat whose provider session could not be resumed.",
       input: "object { sessionId: string, mode: \"retry_original\" | \"recover_from_history\" | \"start_new_chat\" }",
       example: "daex actions run chat.recoverContinuity --input-json '{\"sessionId\":\"chat-123\",\"mode\":\"retry_original\"}'",
     },
@@ -1188,7 +1193,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
     },
     handoffSession: {
       description:
-        "Hand a chat to a different model or lane. \"brief\" writes a summary and starts a fresh thread; "
+        "Hand a chat to a different model or lane. \"brief\" writes a summary and starts a fresh chat; "
         + "\"fork\" carries the full transcript (using the provider's native fork on the same provider and lane, "
         + "or portable transcript replay when switching provider or lane). Both modes accept targetLaneId (any active lane in the project) "
         + "and throughTurnId (cut off later turns on a chat). "
@@ -2330,21 +2335,21 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
     },
     getSettings: {
       description:
-        "Read the per-provider account settings: whether new chats spread across signed-in accounts, and whether the "
-        + "provider's accounts start with the machine on Windows.",
+        "Read the per-provider account settings: whether new Claude chats spread across signed-in accounts (smartBalance; always false for Codex).",
       input: "object { provider: \"claude\" | \"codex\" }",
-      example: "daex actions run provider_instances.getSettings --input-json '{\"provider\":\"codex\"}' --text",
+      example: "daex actions run provider_instances.getSettings --input-json '{\"provider\":\"claude\"}' --text",
     },
     setSettings: {
       description:
-        "Patch the per-provider account settings. Omitted fields keep their current value. compaction, "
-        + "mainPromptCacheTtl, subagentPromptCacheTtl and onExtraUsage belong to one account and need instanceId; "
-        + "null clears them. mainPromptCacheTtl, subagentPromptCacheTtl and onExtraUsage are Claude only.",
+        "Patch the per-provider account settings. Omitted fields keep their current value. smartBalance is Claude only "
+        + "(always false for Codex). compaction, nickname, mainPromptCacheTtl, subagentPromptCacheTtl and onExtraUsage "
+        + "belong to one account and need instanceId. Use null to clear them. nickname, mainPromptCacheTtl, "
+        + "subagentPromptCacheTtl and onExtraUsage are Claude only.",
       input: "object { provider: \"claude\" | \"codex\", instanceId?: string, settings: { smartBalance?: boolean, "
-        + "autoStartWindows?: boolean, compaction?: object | null, mainPromptCacheTtl?: \"5m\" | \"1h\" | null, "
-        + "subagentPromptCacheTtl?: \"1h\" | null, "
+        + "compaction?: object | null, mainPromptCacheTtl?: \"5m\" | \"1h\" | null, "
+        + "nickname?: string | null, subagentPromptCacheTtl?: \"1h\" | null, "
         + "onExtraUsage?: \"stop\" | null } }",
-      example: "daex actions run provider_instances.setSettings --input-json '{\"provider\":\"codex\",\"settings\":{\"smartBalance\":true}}' --text",
+      example: "daex actions run provider_instances.setSettings --input-json '{\"provider\":\"claude\",\"settings\":{\"smartBalance\":true}}' --text",
     },
     loginCommand: {
       description:
@@ -2376,15 +2381,6 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       input: "object { provider?: string }",
       example: "daex actions run provider_logins.captureNow --text",
     },
-    allowKeychain: {
-      description:
-        "Copy Antigravity's Google sign-in (the agy CLI login) from this computer's OS keyring into the account, once: "
-        + "the macOS Keychain, Windows Credential Manager, or a Linux keyring through secret-tool. macOS, or a locked "
-        + "keyring, asks the person first; DAEX never reads the keyring in the background. Refused on a cloud computer "
-        + "and for another computer. Only the DAEX desktop app on this computer calls it.",
-      input: "object { provider: \"antigravity\", slot?: \"personal\" | \"business\" }",
-      example: "(desktop only) provider_logins.allowKeychain {\"provider\":\"antigravity\"}",
-    },
     use: {
       description:
         "Pick the sign-in DAEX Cloud uses for a provider: a sign-in's key from status, \"key\" for the saved DAEX Cloud key, "
@@ -2402,13 +2398,6 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       input: "object { on: boolean }",
       example: "(desktop only) provider_logins.setCloudAll {\"on\":false}",
     },
-    setCloudBalance: {
-      description:
-        "Switch Claude's smart balance on or off for DAEX Cloud. One switch for DAEX Cloud, off at the start, apart from "
-        + "each computer's own switch. Only the DAEX desktop app calls it.",
-      input: "object { provider: \"claude\", on: boolean }",
-      example: "(desktop only) provider_logins.setCloudBalance {\"provider\":\"claude\",\"on\":true}",
-    },
     remove: {
       description: "Remove one sign-in from the account; every computer hears it. Only the DAEX desktop app calls it.",
       input: "object { key: string }",
@@ -2421,21 +2410,21 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
         + "applies when that computer is back on. `__ade_cloud__` is DAEX Cloud. The answer's `change` says what happened. "
         + "Only the DAEX desktop app calls it.",
       input: "object { provider: string, key?: string, slot?: string, on: boolean, machineKey?: string, replace?: boolean, evenIfInUse?: boolean }",
-      example: "(desktop only) provider_logins.setOnComputer {\"provider\":\"codex\",\"key\":\"codex/3f9a0c11d2e4.base\",\"on\":false}",
+      example: "(desktop only) provider_logins.setOnComputer {\"provider\":\"grok\",\"key\":\"grok/3f9a0c11d2e4.base\",\"on\":false}",
     },
     chooseComputers: {
       description:
         "Choose the computers the next new sign-in of a provider on this computer is for (kept for 30 minutes), before the "
         + "person signs in. Without it, a new sign-in is for every computer. Only the DAEX desktop app calls it.",
       input: "object { provider: string, where: { mode: \"everywhere\" | \"only\" | \"except\", machines: string[] } | null }",
-      example: "(desktop only) provider_logins.chooseComputers {\"provider\":\"codex\",\"where\":{\"mode\":\"only\",\"machines\":[\"mk_1\"]}}",
+      example: "(desktop only) provider_logins.chooseComputers {\"provider\":\"grok\",\"where\":{\"mode\":\"only\",\"machines\":[\"mk_1\"]}}",
     },
     signOutEverywhere: {
       description:
         "End one account: every computer and DAEX Cloud removes its copy, and the provider ends the login when it can. "
         + "Only the DAEX desktop app calls it.",
       input: "object { provider: string, key: string, evenIfInUse?: boolean }",
-      example: "(desktop only) provider_logins.signOutEverywhere {\"provider\":\"codex\",\"key\":\"codex/3f9a0c11d2e4.base\"}",
+      example: "(desktop only) provider_logins.signOutEverywhere {\"provider\":\"grok\",\"key\":\"grok/3f9a0c11d2e4.base\"}",
     },
   },
 };

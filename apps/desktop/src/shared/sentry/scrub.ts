@@ -85,12 +85,24 @@ export function scrubRelayPath(input: string): string {
  */
 const CONTENT_KEY = /^(?:prompt|prompts|text|content|contents|message_text|messageText|body|input|inputs|output|outputs|transcript|transcriptLines|userSpokeText|systemInstruction|system_instruction|offerSdp|answerSdp|offer_sdp|answer_sdp|videoFrame|dataBase64|audioBase64|diff|patch|stdout|stderr_text|clipboard|selection|excerpt|messageExcerpt|query_text|instructions|raw|payload|args|argv|env)$/i;
 
+/** The note {@link scrubString} leaves where it cut a long text. */
+const TRUNCATED_NOTE = /… \[truncated (?:0|[1-9]\d{0,15}) chars\]$/;
+
+/** Exact placeholder {@link scrubValue} writes for a {@link CONTENT_KEY}, kept idempotent across re-scrubs. */
+const CONTENT_PLACEHOLDER = /^\[content: (?:0|[1-9]\d{0,15}) (?:chars|items|keys)\]$/;
+
 export function scrubString(input: string, options?: { maxLength?: number }): string {
   if (!input) return input;
   const maxLength = options?.maxLength ?? MAX_STRING_LENGTH;
-  let output = input.length > maxLength
-    ? `${input.slice(0, maxLength)}… [truncated ${input.length - maxLength} chars]`
-    : input;
+  let output: string;
+  if (input.length > maxLength) {
+    const existingCut = TRUNCATED_NOTE.exec(input);
+    output = existingCut && existingCut.index <= maxLength
+      ? input
+      : `${input.slice(0, maxLength)}… [truncated ${input.length - maxLength} chars]`;
+  } else {
+    output = input;
+  }
   for (const pattern of SECRET_PATTERNS) {
     pattern.lastIndex = 0;
     output = output.replace(pattern, (match, prefix?: string) =>
@@ -136,9 +148,6 @@ export function scrubFreeText(input: string, options?: { maxLength?: number }): 
  * secret there half matched), while a runaway input stays bounded.
  */
 const SCRUB_THEN_CUT_MAX_INPUT = 64_000;
-
-/** The note {@link scrubString} leaves where it cut a long text. */
-const TRUNCATED_NOTE = /… \[truncated \d+ chars\]$/;
 
 /** `text` up to its last whitespace: without the token a cut landed in. */
 function withoutLastToken(text: string): string {
@@ -270,7 +279,7 @@ export function scrubValue(value: unknown, depth = 0, key?: string): unknown {
   if (key !== undefined) {
     if (SECRET_KEY.test(key) && (typeof value === "string" || (typeof value === "object" && value !== null))) return REDACTED;
     if (CONTENT_KEY.test(key)) {
-      if (typeof value === "string") return `[content: ${value.length} chars]`;
+      if (typeof value === "string") return CONTENT_PLACEHOLDER.test(value) ? value : `[content: ${value.length} chars]`;
       if (Array.isArray(value)) return `[content: ${value.length} items]`;
       if (value && typeof value === "object") return `[content: ${Object.keys(value).length} keys]`;
     }

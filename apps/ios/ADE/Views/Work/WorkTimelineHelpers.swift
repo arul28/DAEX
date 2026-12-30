@@ -12,7 +12,9 @@ func buildWorkChatTimelineSnapshot(
   /// frame carried no 429.
   usageLimitTurnId: String? = nil,
   /// A Lead's thread leaves its crew's traffic out (`workLeadTimelineEntries`).
-  isLead: Bool = false
+  isLead: Bool = false,
+  /// True while older transcript pages exist above `transcript` (partial tail window).
+  hasOlderHistory: Bool = false
 ) -> WorkChatTimelineSnapshot {
   // Failures ADE fixed by itself draw nothing (a no-op pass for most chats).
   let transcript = workFoldSelfHealedFailures(transcript).transcript
@@ -22,7 +24,8 @@ func buildWorkChatTimelineSnapshot(
     artifacts: artifacts,
     localEchoMessages: localEchoMessages,
     usageLimitTurnId: usageLimitTurnId,
-    isLead: isLead
+    isLead: isLead,
+    hasOlderHistory: hasOlderHistory
   )
   // Raw derivation. `pendingInputs` is the transcript-only view of it and is
   // what suppresses the originating approval/tool envelopes below; the full
@@ -42,7 +45,8 @@ func buildWorkChatTimelineSnapshot(
     buildWorkEventCards(
       from: transcript,
       suppressedItemIds: suppressedItemIds,
-      taskList: taskList
+      taskList: taskList,
+      isLead: isLead
     )
       .filter { $0.kind != "toolUseSummary" },
     timing: reasoningTiming
@@ -74,7 +78,8 @@ func buildWorkChatTimelineSnapshot(
     usageLimitTurnId: usageLimitTurnId,
     scheduledWorkSnapshots: scheduledWorkSnapshots,
     sourceCountsByTurn: sourceList.countsByTurn,
-    isLead: isLead
+    isLead: isLead,
+    hasOlderHistory: hasOlderHistory
   )
   return makeWorkChatTimelineSnapshot(
     signature: signature,
@@ -91,8 +96,7 @@ func buildWorkChatTimelineSnapshot(
     sourceList: sourceList,
     taskList: taskList,
     timeline: timeline,
-    isLead: isLead,
-    endedTurnIds: isLead ? workEndedTurnIds(from: transcript) : []
+    leadTurns: isLead ? WorkLeadTurns(transcript, hasOlderHistory: hasOlderHistory) : nil
   )
 }
 
@@ -113,15 +117,12 @@ func makeWorkChatTimelineSnapshot(
   sourceList: WorkChatSourceList,
   taskList: WorkChatTaskListSnapshot?,
   timeline: [WorkTimelineEntry],
-  isLead: Bool = false,
-  endedTurnIds: Set<String> = []
+  leadTurns: WorkLeadTurns? = nil
 ) -> WorkChatTimelineSnapshot {
-  // A Lead's hidden turn draws nothing, so the last reply on screen can belong
-  // to a finished turn (including a quiet turn whose turn-end marker was
-  // dropped). That reply is not what is streaming.
+  let endedTurnIds = leadTurns?.ended ?? []
   let latestAssistantTail = latestWorkTimelineAssistantTail(
     timeline,
-    openTurnOnly: isLead,
+    openTurnOnly: leadTurns != nil,
     endedTurnIds: endedTurnIds
   )
   return WorkChatTimelineSnapshot(
@@ -145,9 +146,10 @@ func makeWorkChatTimelineSnapshot(
     latestMessageAssistantId: latestAssistantTail?.id,
     latestMessageAssistantItemId: latestAssistantTail?.itemId,
     latestTurnEndTurnId: workLatestTurnEndTurnId(in: timeline),
-    liveTurnEntryIds: workEntryIdsAfterLatestTurnEnd(in: timeline, endedTurnIds: isLead ? endedTurnIds : []),
+    liveTurnEntryIds: workEntryIdsAfterLatestTurnEnd(in: timeline, endedTurnIds: endedTurnIds),
     timeline: timeline,
-    firstTeamStartToolCardId: toolCards.first(where: { workTeamStartProvider($0) != nil })?.id
+    firstTeamStartToolCardId: toolCards.first(where: { workTeamStartProvider($0) != nil })?.id,
+    leadTurns: leadTurns
   )
 }
 
@@ -161,7 +163,8 @@ private func workChatTimelineSnapshotSignature(
   /// resume row would compare equal to the stale snapshot and the turn footer
   /// would never flip between "Failed" and the quiet pause.
   usageLimitTurnId: String?,
-  isLead: Bool
+  isLead: Bool,
+  hasOlderHistory: Bool = false
 ) -> Int {
   var fold = WorkTimelineSignatureFold()
   for envelope in transcript {
@@ -172,7 +175,8 @@ private func workChatTimelineSnapshotSignature(
     artifacts: artifacts,
     localEchoMessages: localEchoMessages,
     usageLimitTurnId: usageLimitTurnId,
-    isLead: isLead
+    isLead: isLead,
+    hasOlderHistory: hasOlderHistory
   )
 }
 
@@ -204,6 +208,11 @@ struct WorkTimelineSignatureFold {
     combineOptional(envelope.textPhase, into: &hasher)
     hasher.combine(envelope.leadInternal)
     hasher.combine(envelope.leadUserUpdate)
+    hasher.combine(envelope.userMessageTurnId)
+    hasher.combine(envelope.isGeneratedMedia)
+    hasher.combine(envelope.userMessageWrittenByAde)
+    hasher.combine(envelope.userMessageIsCardAnswer)
+    hasher.combine(envelope.doneQuiet)
     combineWorkChatEventSignature(envelope.event, into: &hasher)
   }
 
@@ -212,11 +221,13 @@ struct WorkTimelineSignatureFold {
     artifacts: [ComputerUseArtifactSummary],
     localEchoMessages: [WorkLocalEchoMessage],
     usageLimitTurnId: String?,
-    isLead: Bool
+    isLead: Bool,
+    hasOlderHistory: Bool = false
   ) -> Int {
     var hasher = self.hasher
     hasher.combine(count)
     hasher.combine(isLead)
+    hasher.combine(hasOlderHistory)
     combineOptional(usageLimitTurnId, into: &hasher)
 
     if count == 0 {
@@ -685,20 +696,6 @@ private struct WorkTimelineAssistantTail {
   let itemId: String?
 }
 
-/// Every turn id that has already received a `.done` event in `transcript`,
-/// including quiet background turns whose `.turnEndMarker` is hidden from a
-/// Lead's timeline.
-func workEndedTurnIds(from transcript: [WorkChatEnvelope]) -> Set<String> {
-  var ids = Set<String>()
-  for envelope in transcript {
-    if case .done(_, _, _, let turnId, _, _, _) = envelope.event,
-       let key = normalizedWorkTurnId(turnId) {
-      ids.insert(key)
-    }
-  }
-  return ids
-}
-
 private func latestWorkTimelineAssistantTail(
   _ timeline: [WorkTimelineEntry],
   openTurnOnly: Bool,
@@ -713,13 +710,8 @@ private func latestWorkTimelineAssistantTail(
     }
     guard case .message(let message) = entry.payload else { continue }
     if openTurnOnly {
-      // `leadUserUpdate` is a complete one-shot post (never streamed deltas),
-      // and a completed quiet turn's marker is dropped from the Lead timeline —
-      // never reopen either as streaming during a subsequent quiet wake.
+      // A marked update is a complete one-shot post.
       if message.leadUserUpdate { return nil }
-      if let turnId = normalizedWorkTurnId(message.turnId), endedTurnIds.contains(turnId) {
-        return nil
-      }
     }
     return WorkTimelineAssistantTail(
       id: message.role == "assistant" ? message.id : nil,
@@ -905,19 +897,44 @@ struct WorkBackgroundCommandPresentation: Equatable {
 /// for the same command on every pass, and redaction runs about twenty
 /// patterns over it.
 func workBackgroundCommandPresentation(_ command: String) -> WorkBackgroundCommandPresentation {
-  workBackgroundCommandPresentationMemo(command)
+  guard !command.isEmpty else {
+    return WorkBackgroundCommandPresentation(label: "", cwd: nil)
+  }
+  return workBackgroundCommandPresentationMemo(command)
 }
 
-private let workBackgroundCommandPresentationMemo = WorkPureStringMemo(
-  capacity: 512,
+/// Two-generation memo (512 entries per generation, 1,024 max) so a 500-row
+/// transcript fold keeps its full working set hot across refolds. Inputs
+/// longer than 4 KB or modified by secret redaction bypass the cache so raw
+/// secrets and oversized inline scripts are never retained in memory.
+private let workBackgroundCommandPresentationMemo = WorkPureStringMemo<WorkBackgroundCommandPresentation>.withCacheControl(
+  capacity: 1_024,
+  maxKeyUTF8Bytes: 4_096,
   makeWorkBackgroundCommandPresentation
 )
 
-private func makeWorkBackgroundCommandPresentation(_ command: String) -> WorkBackgroundCommandPresentation {
-  let original = workRedactCommandLine(command)
+func clearWorkTimelineMemos() {
+  workBackgroundCommandPresentationMemo.removeAll()
+  workSubagentPlaceholderSummaryMemo.removeAll()
+}
+
+private func makeWorkBackgroundCommandPresentation(_ command: String) -> (
+  value: WorkBackgroundCommandPresentation,
+  cacheable: Bool
+) {
+  let redacted = workRedactCommandLine(command)
+  let wasRedacted = !redacted.utf8.elementsEqual(command.utf8)
+  if let presentation = makeASCIIWorkBackgroundCommandPresentation(redacted) {
+    return (presentation, !wasRedacted)
+  }
+  return (makeUnicodeWorkBackgroundCommandPresentation(redacted), !wasRedacted)
+}
+
+private func makeUnicodeWorkBackgroundCommandPresentation(_ redacted: String) -> WorkBackgroundCommandPresentation {
+  let original = redacted
     .split(whereSeparator: { $0.isNewline })
-    .map(String.init)
-    .map(workCollapsedCommandWhitespace)
+    .lazy
+    .map { workCollapsedCommandWhitespace(String($0)) }
     .first(where: { !$0.isEmpty }) ?? ""
   guard !original.isEmpty else {
     return WorkBackgroundCommandPresentation(label: "", cwd: nil)
@@ -943,6 +960,7 @@ private func makeWorkBackgroundCommandPresentation(_ command: String) -> WorkBac
     }
     label = workRemovingRegexPrefix(workBackgroundCommandEnvironmentPrefix, from: label)
     label = workRemovingRegexPrefix(workBackgroundCommandWrapperPrefix, from: label)
+    if label == before { break }
     label = workCollapsedCommandWhitespace(label)
     if label == before || label.isEmpty { break }
   }
@@ -951,6 +969,332 @@ private func makeWorkBackgroundCommandPresentation(_ command: String) -> WorkBac
     label: label.isEmpty ? original : label,
     cwd: nonEmptyWorkTimelineText(cwd)
   )
+}
+
+@inline(__always)
+private func isASCIINewlineByte(_ byte: UInt8) -> Bool {
+  byte >= 0x0A && byte <= 0x0D
+}
+
+@inline(__always)
+private func isASCIIIdentStart(_ byte: UInt8) -> Bool {
+  (byte >= UInt8(ascii: "A") && byte <= UInt8(ascii: "Z"))
+    || (byte >= UInt8(ascii: "a") && byte <= UInt8(ascii: "z"))
+    || byte == UInt8(ascii: "_")
+}
+
+@inline(__always)
+private func isASCIIIdentContinue(_ byte: UInt8) -> Bool {
+  isASCIIIdentStart(byte) || (byte >= UInt8(ascii: "0") && byte <= UInt8(ascii: "9"))
+}
+
+/// Pure-ASCII fast path matching `makeUnicodeWorkBackgroundCommandPresentation`
+/// identically. Returns `nil` when `redacted` contains any non-ASCII byte or
+/// uses non-contiguous storage so Unicode whitespace, case folding, and `\\.`
+/// multi-byte escapes fall back to the `NSRegularExpression` implementation.
+private func makeASCIIWorkBackgroundCommandPresentation(
+  _ redacted: String
+) -> WorkBackgroundCommandPresentation? {
+  redacted.utf8.withContiguousStorageIfAvailable { buffer -> WorkBackgroundCommandPresentation? in
+    let count = buffer.count
+    guard count > 0, let ptr = buffer.baseAddress else {
+      return WorkBackgroundCommandPresentation(label: "", cwd: nil)
+    }
+
+    var scanIdx = 0
+    while scanIdx < count {
+      if ptr[scanIdx] >= 0x80 { return nil }
+      scanIdx &+= 1
+    }
+
+    var lineStart = 0
+    var trimmedStart = 0
+    var trimmedEnd = 0
+    var foundNonEmptyLine = false
+    var needsWhitespaceCollapse = false
+
+    while lineStart < count {
+      var lineEnd = lineStart
+      while lineEnd < count && !isASCIINewlineByte(ptr[lineEnd]) {
+        lineEnd &+= 1
+      }
+      var s = lineStart
+      while s < lineEnd && (ptr[s] == 0x20 || ptr[s] == 0x09) {
+        s &+= 1
+      }
+      var e = lineEnd
+      while e > s && (ptr[e - 1] == 0x20 || ptr[e - 1] == 0x09) {
+        e &-= 1
+      }
+      if s < e {
+        trimmedStart = s
+        trimmedEnd = e
+        foundNonEmptyLine = true
+        var prevSpace = false
+        var k = s
+        while k < e {
+          let b = ptr[k]
+          if b == 0x09 {
+            needsWhitespaceCollapse = true
+            break
+          }
+          if b == 0x20 {
+            if prevSpace {
+              needsWhitespaceCollapse = true
+              break
+            }
+            prevSpace = true
+          } else {
+            prevSpace = false
+          }
+          k &+= 1
+        }
+        break
+      }
+      lineStart = lineEnd &+ 1
+    }
+
+    guard foundNonEmptyLine else {
+      return WorkBackgroundCommandPresentation(label: "", cwd: nil)
+    }
+
+    if !needsWhitespaceCollapse {
+      let sliceLen = trimmedEnd - trimmedStart
+      let slicePtr = ptr.advanced(by: trimmedStart)
+      let originalSlice: String? = (trimmedStart == 0 && trimmedEnd == count) ? redacted : nil
+      return parseCollapsedASCIIBackgroundCommand(
+        slicePtr,
+        count: sliceLen,
+        originalIfWhole: originalSlice
+      )
+    }
+
+    var collapsed: [UInt8] = []
+    collapsed.reserveCapacity(trimmedEnd - trimmedStart)
+    var inSpace = false
+    var k = trimmedStart
+    while k < trimmedEnd {
+      let b = ptr[k]
+      if b == 0x20 || b == 0x09 {
+        if !inSpace {
+          collapsed.append(0x20)
+          inSpace = true
+        }
+      } else {
+        collapsed.append(b)
+        inSpace = false
+      }
+      k &+= 1
+    }
+    return collapsed.withUnsafeBufferPointer { collapsedBuf in
+      parseCollapsedASCIIBackgroundCommand(
+        collapsedBuf.baseAddress!,
+        count: collapsedBuf.count,
+        originalIfWhole: nil
+      )
+    }
+  } ?? nil
+}
+
+private func parseCollapsedASCIIBackgroundCommand(
+  _ ptr: UnsafePointer<UInt8>,
+  count: Int,
+  originalIfWhole: String?
+) -> WorkBackgroundCommandPresentation {
+  var offset = 0
+  var cwdRange: Range<Int>?
+
+  for _ in 0..<32 {
+    let before = offset
+    if let cdMatch = matchASCIICdPrefix(ptr, from: offset, count: count) {
+      if cwdRange == nil {
+        cwdRange = cdMatch.cwdRange
+      }
+      offset = cdMatch.nextOffset
+    }
+    offset = skipASCIIEnvironmentPrefix(ptr, from: offset, count: count)
+    offset = skipASCIIWrapperPrefix(ptr, from: offset, count: count)
+    while offset < count && ptr[offset] == 0x20 {
+      offset &+= 1
+    }
+    if offset == before || offset >= count { break }
+  }
+
+  let label: String
+  if offset == 0 || offset >= count {
+    label = originalIfWhole ?? String(
+      decoding: UnsafeBufferPointer(start: ptr, count: count),
+      as: UTF8.self
+    )
+  } else {
+    label = String(
+      decoding: UnsafeBufferPointer(start: ptr.advanced(by: offset), count: count - offset),
+      as: UTF8.self
+    )
+  }
+
+  var cwd: String?
+  if let range = cwdRange {
+    var s = range.lowerBound
+    var e = range.upperBound
+    while s < e && ptr[s] == 0x20 { s &+= 1 }
+    while e > s && ptr[e - 1] == 0x20 { e &-= 1 }
+    if s < e {
+      cwd = String(
+        decoding: UnsafeBufferPointer(start: ptr.advanced(by: s), count: e - s),
+        as: UTF8.self
+      )
+    }
+  }
+
+  return WorkBackgroundCommandPresentation(label: label, cwd: cwd)
+}
+
+private func matchASCIICdPrefix(
+  _ ptr: UnsafePointer<UInt8>,
+  from offset: Int,
+  count: Int
+) -> (cwdRange: Range<Int>, nextOffset: Int)? {
+  guard offset + 4 <= count,
+        (ptr[offset] | 0x20) == UInt8(ascii: "c"),
+        (ptr[offset + 1] | 0x20) == UInt8(ascii: "d"),
+        ptr[offset + 2] == 0x20
+  else { return nil }
+
+  let p = offset + 3
+  guard p < count else { return nil }
+
+  @inline(__always)
+  func matchAmpersands(from pos: Int) -> Int? {
+    var r = pos
+    while r < count && ptr[r] == 0x20 { r &+= 1 }
+    guard r + 1 < count && ptr[r] == UInt8(ascii: "&") && ptr[r + 1] == UInt8(ascii: "&") else {
+      return nil
+    }
+    r &+= 2
+    while r < count && ptr[r] == 0x20 { r &+= 1 }
+    return r
+  }
+
+  let first = ptr[p]
+  if first == UInt8(ascii: "\"") || first == UInt8(ascii: "'") {
+    let quote = first
+    var q = p + 1
+    while q < count {
+      let b = ptr[q]
+      if b == UInt8(ascii: "\\") && q + 1 < count {
+        q &+= 2
+      } else if b == quote {
+        if let next = matchAmpersands(from: q + 1) {
+          return ((p + 1)..<q, next)
+        }
+        break
+      } else {
+        q &+= 1
+      }
+    }
+  }
+
+  var q = p
+  while q < count {
+    let b = ptr[q]
+    if b == UInt8(ascii: "\\") && q + 1 < count {
+      q &+= 2
+    } else if b != 0x20 && b != UInt8(ascii: "&") {
+      q &+= 1
+    } else {
+      break
+    }
+    if let next = matchAmpersands(from: q) {
+      return (p..<q, next)
+    }
+  }
+  return nil
+}
+
+private func skipASCIIEnvironmentPrefix(
+  _ ptr: UnsafePointer<UInt8>,
+  from offset: Int,
+  count: Int
+) -> Int {
+  var current = offset
+  while current < count {
+    guard isASCIIIdentStart(ptr[current]) else { break }
+    var p = current + 1
+    while p < count && isASCIIIdentContinue(ptr[p]) {
+      p &+= 1
+    }
+    guard p < count && ptr[p] == UInt8(ascii: "=") else { break }
+    p &+= 1
+
+    var nextPos: Int?
+    if p < count && (ptr[p] == UInt8(ascii: "\"") || ptr[p] == UInt8(ascii: "'")) {
+      let quote = ptr[p]
+      var q = p + 1
+      while q < count {
+        let b = ptr[q]
+        if b == UInt8(ascii: "\\") && q + 1 < count {
+          q &+= 2
+        } else if b == quote {
+          if q + 1 < count && ptr[q + 1] == 0x20 {
+            var r = q + 2
+            while r < count && ptr[r] == 0x20 { r &+= 1 }
+            nextPos = r
+          }
+          break
+        } else {
+          q &+= 1
+        }
+      }
+    }
+
+    if nextPos == nil {
+      var q = p
+      while q < count && ptr[q] != 0x20 {
+        q &+= 1
+      }
+      if q < count && ptr[q] == 0x20 {
+        var r = q + 1
+        while r < count && ptr[r] == 0x20 { r &+= 1 }
+        nextPos = r
+      }
+    }
+
+    guard let matched = nextPos else { break }
+    current = matched
+  }
+  return current
+}
+
+private func skipASCIIWrapperPrefix(
+  _ ptr: UnsafePointer<UInt8>,
+  from offset: Int,
+  count: Int
+) -> Int {
+  if offset + 6 <= count,
+     (ptr[offset] | 0x20) == UInt8(ascii: "n"),
+     (ptr[offset + 1] | 0x20) == UInt8(ascii: "o"),
+     (ptr[offset + 2] | 0x20) == UInt8(ascii: "h"),
+     (ptr[offset + 3] | 0x20) == UInt8(ascii: "u"),
+     (ptr[offset + 4] | 0x20) == UInt8(ascii: "p"),
+     ptr[offset + 5] == 0x20
+  {
+    var r = offset + 6
+    while r < count && ptr[r] == 0x20 { r &+= 1 }
+    return r
+  }
+  if offset + 5 <= count,
+     (ptr[offset] | 0x20) == UInt8(ascii: "e"),
+     (ptr[offset + 1] | 0x20) == UInt8(ascii: "x"),
+     (ptr[offset + 2] | 0x20) == UInt8(ascii: "e"),
+     (ptr[offset + 3] | 0x20) == UInt8(ascii: "c"),
+     ptr[offset + 4] == 0x20
+  {
+    var r = offset + 5
+    while r < count && ptr[r] == 0x20 { r &+= 1 }
+    return r
+  }
+  return offset
 }
 
 private func workCollapsedCommandWhitespace(_ value: String) -> String {
@@ -2016,7 +2360,8 @@ func buildWorkTimeline(
   usageLimitTurnId: String? = nil,
   scheduledWorkSnapshots: [WorkScheduledWorkSnapshot]? = nil,
   sourceCountsByTurn: [String: Int]? = nil,
-  isLead: Bool = false
+  isLead: Bool = false,
+  hasOlderHistory: Bool = false
 ) -> [WorkTimelineEntry] {
   let scheduledSnapshots = scheduledWorkSnapshots ?? buildWorkScheduledWorkSnapshots(from: transcript)
   let messages = transcript.isEmpty && !fallbackEntries.isEmpty
@@ -2030,7 +2375,7 @@ func buildWorkTimeline(
           itemId: nil
         )
       }
-    : buildWorkChatMessages(from: transcript)
+    : buildWorkChatMessages(from: transcript, hasOlderHistory: hasOlderHistory)
   let turnEndMarkers = workTurnEndMarkers(
     from: transcript,
     usageLimitTurnId: usageLimitTurnId,
@@ -2049,7 +2394,7 @@ func buildWorkTimeline(
     turnEndMarkers: turnEndMarkers,
     artifacts: artifacts,
     localEchoMessages: localEchoMessages,
-    leadInternalTurnIds: isLead ? workLeadInternalTurnIds(transcript) : nil
+    isLead: isLead
   )
 }
 
@@ -2095,8 +2440,7 @@ func assembleWorkTimeline(
   turnEndMarkers: [WorkTurnEndMarker],
   artifacts: [ComputerUseArtifactSummary],
   localEchoMessages: [WorkLocalEchoMessage],
-  /// Set for a Lead's thread only (`workLeadInternalTurnIds`).
-  leadInternalTurnIds: Set<String>? = nil
+  isLead: Bool = false
 ) -> [WorkTimelineEntry] {
   let backgroundJobs = buildWorkBackgroundJobs(from: scheduledSnapshots)
   let backgroundTaskIds = Set(backgroundJobs.compactMap { $0.taskId?.trimmingCharacters(in: .whitespacesAndNewlines) })
@@ -2229,8 +2573,8 @@ func assembleWorkTimeline(
   })
 
   // Before the sort and the collapses, so hidden rows never join a visible group.
-  if let leadInternalTurnIds {
-    entries = workLeadTimelineEntries(entries, internalTurnIds: leadInternalTurnIds)
+  if isLead {
+    entries = workLeadTimelineEntries(entries)
   }
 
   let sorted = entries.sorted { lhs, rhs in
@@ -2266,39 +2610,99 @@ func assembleWorkTimeline(
   // runs' counts, so it goes straight after.
   var folded = collapseConsecutiveSpawnCompletionEntries(deduped)
   folded = workFoldStaleSpawnCompletionEntries(folded)
-  folded = collapseConsecutiveWorkToolEntries(folded)
+  folded = collapseConsecutiveWorkToolEntries(folded, isLead: isLead)
   folded = collapseConsecutiveWorkActivityEntries(folded)
-  folded = collapseActivityPhaseTimelineEntries(folded)
+  // A Lead's hidden tools feed the per-turn steps list. The ordinary
+  // reasoning fold would merge adjacent groups across a hidden wake and
+  // assign both to the first turn, which may have been interrupted.
+  if !isLead { folded = collapseActivityPhaseTimelineEntries(folded) }
   if !artifacts.isEmpty { folded = workCollapsingInlineProof(folded) }
   return folded
 }
 
-/// The turns a Lead closed as internal (`metadata.leadInternal`).
-func workLeadInternalTurnIds(_ transcript: [WorkChatEnvelope]) -> Set<String> {
-  var ids = Set<String>()
-  for envelope in transcript where envelope.leadInternal && !envelope.leadUserUpdate {
-    switch envelope.event {
-    case .userMessage, .subagentResult, .systemNotice:
-      // Crew news a turn received, which says nothing about whose turn it was.
-      continue
-    default:
-      break
-    }
-    if let turnId = normalizedWorkTurnId(workTurnId(for: envelope.event)) { ids.insert(turnId) }
+/// Gather turn boundaries before the timeline groups tools and coalesces PR
+/// cards. A late notice or a child result cannot take over the streaming tail.
+struct WorkLeadTurns: Equatable {
+  private(set) var background = Set<String>()
+  private(set) var ended = Set<String>()
+  private(set) var internalTextTails = Set<String>()
+  private(set) var liveCandidate: String?
+
+  init(_ transcript: [WorkChatEnvelope], hasOlderHistory: Bool = false) {
+    self.init(sortedTranscript: sortedWorkChatEnvelopes(transcript), hasOlderHistory: hasOlderHistory)
   }
-  return ids
+
+  init(sortedTranscript: [WorkChatEnvelope], hasOlderHistory: Bool) {
+    var personal = Set<String>()
+    var seen = Set<String>()
+    var deferredActivity = Set<String>()
+    for envelope in sortedTranscript {
+      let id: String?
+      if case .subagentResult = envelope.event {
+        id = normalizedWorkTurnId(envelope.userMessageTurnId)
+      } else {
+        id = normalizedWorkTurnId(workTurnId(for: envelope.event))
+      }
+      guard let id else { continue }
+      switch envelope.event {
+      case .done:
+        ended.insert(id)
+        if liveCandidate == id { liveCandidate = nil }
+        continue
+      case .userMessage(_, _, _, _, let deliveryState, _):
+        // A queued message borrows the running turn's ID until it is delivered.
+        guard deliveryState?.lowercased() != "unprocessed", deliveryState?.lowercased() != "queued" else { continue }
+        if envelope.userMessageWrittenByAde || envelope.leadInternal || envelope.userMessageProvenance?.source == .agent {
+          background.insert(id)
+        } else if envelope.userMessageProvenance == nil, !envelope.userMessageIsCardAnswer {
+          // A card answer continues the turn that asked; it is not a new
+          // person turn that makes a background wake personal.
+          personal.insert(id)
+        }
+      case .adeCard(let card):
+        guard card.wakeText != nil || card.variant == "pr_watch_wake" else { continue }
+        background.insert(id)
+      case .subagentResult:
+        background.insert(id)
+      case .assistantText, .reasoning:
+        let hidden = envelope.leadInternal && !envelope.leadUserUpdate
+        if hidden { background.insert(id) }
+        // After no-reply, a later error or question can make the end
+        // non-quiet. The line before the internal text is still progress.
+        if case .assistantText(let text, _, _) = envelope.event, !text.allSatisfy(\.isWhitespace) {
+          if hidden { internalTextTails.insert(id) } else { internalTextTails.remove(id) }
+        }
+      case .status, .toolCall:
+        var started = false
+        if case .status(let status, _, _) = envelope.event {
+          let value = status.lowercased()
+          guard envelope.statusSilentTurn != true,
+                ["started", "active", "running", "inprogress", "in_progress", "in-progress"].contains(value) else { continue }
+          started = value == "started"
+        }
+        if hasOlderHistory {
+          // Tools and progress can identify a turn at the start of a partial
+          // history. They cannot replace a known wake or revive it after done.
+          if let current = liveCandidate, current != id {
+            deferredActivity.insert(id)
+            continue
+          }
+          if deferredActivity.contains(id) || (!started && !ended.isEmpty) { continue }
+        }
+      default:
+        continue
+      }
+      // A delayed tool or delta from an interrupted turn cannot restart it.
+      if !ended.contains(id), seen.insert(id).inserted { liveCandidate = id }
+    }
+    background.subtract(personal)
+    internalTextTails.formIntersection(background)
+  }
 }
 
-/// A Lead's thread as the person reads it: their words, the Lead's replies,
-/// questions, proof and errors. Crew reports, spawn cards and quiet background
-/// turns are left out whole; Chat Info lists every child, live. Mirrors
-/// `leadTranscriptRows` in `apps/desktop/src/renderer/components/leads/leadTranscriptFolds.ts`.
-func workLeadTimelineEntries(
-  _ entries: [WorkTimelineEntry],
-  internalTurnIds: Set<String>
-) -> [WorkTimelineEntry] {
-  // A background turn is one a wake ran by itself: nobody wrote in it.
-  var backgroundTurnIds = internalTurnIds
+/// Keep tools and turn boundaries until the activity index has counted them.
+/// Only presentation hides them from the conversation.
+private func workLeadTimelineEntries(_ entries: [WorkTimelineEntry]) -> [WorkTimelineEntry] {
   // A quiet turn is one the Lead ended with nothing to tell the person.
   var quietTurnIds = Set<String>()
   for entry in entries {
@@ -2307,60 +2711,216 @@ func workLeadTimelineEntries(
       quietTurnIds.insert(turnId)
     }
   }
-  if !backgroundTurnIds.isEmpty {
-    for entry in entries {
-      guard case .message(let message) = entry.payload, message.role.lowercased() == "user",
-            !message.writtenByAde, message.provenance == nil, message.botAuthor == nil, !message.leadInternal,
-            let turnId = normalizedWorkTurnId(message.turnId)
-      else { continue }
-      backgroundTurnIds.remove(turnId)
-    }
-  }
 
   return entries.filter { entry in
     let turnId = normalizedWorkTurnId(entry.turnId)
     let inQuietTurn = turnId.map(quietTurnIds.contains) ?? false
-    let inBackgroundTurn = inQuietTurn || (turnId.map(backgroundTurnIds.contains) ?? false)
     switch entry.payload {
     case .message(let message):
       if message.role.lowercased() == "user" {
         // One that could not be delivered still needs the person.
         if message.deliveryState?.lowercased() == "unprocessed" { return true }
-        if message.leadInternal || message.provenance?.source == .agent { return false }
-        return !(inBackgroundTurn && message.writtenByAde)
+        return !message.writtenByAde && !message.leadInternal && message.provenance?.source != .agent
       }
       // What the Lead wrote before it chose to end quietly carries no mark of its own.
       return message.leadUserUpdate || !(message.leadInternal || inQuietTurn)
-    case .subagent(let row):
-      return row.kind == .backgroundCommand && !inBackgroundTurn
+    case .subagent, .subagentGrid, .subagentStoppedGroup, .backgroundJob, .backgroundJobRun:
+      return false
     case .eventCard(let card):
-      if card.spawnCompletionChildId != nil { return false }
-      if inQuietTurn { return workLeadQuietTurnShows(card) }
-      return !(inBackgroundTurn && card.kind == "reasoning")
-    case .adeCard:
-      return !inQuietTurn
-    case .toolCard, .commandCard, .fileChangeCard, .backgroundJob:
-      return !inBackgroundTurn
+      return workLeadShowsCard(card, quiet: inQuietTurn)
+    case .adeCard(let card):
+      // The phone also carries proof, device choices and quota actions on
+      // this channel. PR, CI and lane updates belong in Show every step.
+      if let hold = card.toolHold { return hold.phase != "ended" }
+      switch card.variant {
+      case "proof_artifact", WorkDevicePickFacts.variant, WorkApplePhoneLink.variant, WorkMcpAppLimits.cardVariant,
+           cloudTierRequestVariant:
+        return true
+      case "cloud_disk_limit":
+        return true
+      case "cloud_disk_grow":
+        return !card.isTerminal || card.rows.contains { $0.icon == .fail }
+      case "claude_session_quota", "cross_machine_move_approval", "cross_machine_batch_move_approval":
+        return !card.isTerminal
+      case cloudSponsoredPickVariant:
+        return !inQuietTurn
+      default:
+        return false
+      }
     case .scheduledWork(let snapshot):
-      return !inBackgroundTurn || workIsUndeliveredSchedule(summary: snapshot.summary, error: snapshot.error)
-    case .turnEndMarker(let marker):
-      let status = marker.status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-      return !inBackgroundTurn || marker.usageLimitPaused || !(status.isEmpty || status == "completed")
+      return workIsUndeliveredSchedule(summary: snapshot.summary, error: snapshot.error)
     default:
       return true
     }
   }
 }
 
-/// What a Lead's quiet turn may still show: a question, a request or a problem.
-private func workLeadQuietTurnShows(_ card: WorkEventCardModel) -> Bool {
+/// Keep finished media separate from the steps that produced it.
+private func workLeadMediaResult(_ card: WorkToolCardModel) -> Bool {
+  card.status != .running && (card.isGeneratedMedia || card.toolName == "image_generation")
+}
+
+private func workLeadShowsCard(_ card: WorkEventCardModel, quiet: Bool) -> Bool {
   switch card.kind {
-  case "error", "question", "permission", "approval", "planApproval", "codexRecovery", "turnDiagnostics":
+  case "error", "question", "permission", "approval", "planApproval", "codexRecovery", "rootFullAccess", "resetCredit":
     return true
+  case "codexRecoveryReceipt":
+    return card.tint == .danger
+  case "autoApproval":
+    return card.autoReview?.blocked == true
+  case "contextCompact":
+    return !card.isInProgress
   case "notice":
-    return ["auth", "rate_limit", "provider_health", "thread_error", "warning", "error"].contains(card.noticeKind ?? "")
+    if card.spawnCompletionChildId != nil { return false }
+    if card.tint == .danger || card.noticeKind == workContinuityNoticeKind || workIsRestartInterruptedNotice(card.title) { return true }
+    switch card.noticeKind {
+    case "auth", "rate_limit", "provider_health", "thread_error", "warning", "error", "model_fallback":
+      return true
+    case "interrupt_receipt", "subagent_answer_unsent":
+      return !quiet
+    default:
+      return false
+    }
+  case "completionReport", "conversationReset", "modelHandoff", "plan":
+    return !quiet
   default:
     return false
+  }
+}
+
+/// Turn ids with a restart-interruption notice. A notice can sit on either
+/// side of its turn's `done`: before it when the pair is written together,
+/// after it when only the notice was added. Scan once so both orders quiet
+/// the same turn.
+private func workRestartInterruptedTurnIds(in entries: [WorkTimelineEntry], includeLegacy: Bool = false) -> Set<String> {
+  var turnIds = Set<String>()
+  var pendingLegacyNotice = false
+  for entry in entries {
+    switch entry.payload {
+    case .eventCard(let card) where card.kind == "notice" && workIsRestartInterruptedNotice(card.title):
+      if let id = normalizedWorkTurnId(entry.turnId) { turnIds.insert(id) }
+      else { pendingLegacyNotice = includeLegacy }
+    case .turnEndMarker(let marker) where pendingLegacyNotice:
+      // An old notice without an id can explain only the next interruption.
+      if marker.status.lowercased() == "interrupted" { turnIds.insert(marker.turnId) }
+      pendingLegacyNotice = false
+    case .message(let message) where pendingLegacyNotice && message.role == "user":
+      if !entry.id.hasPrefix("echo-"), !["sending", "queued", "unprocessed"].contains(message.deliveryState?.lowercased() ?? "") {
+        pendingLegacyNotice = false
+      }
+    default: break
+    }
+  }
+  return turnIds
+}
+
+private func workMarkRestartNoticedTurnEnds(
+  _ entries: [WorkTimelineEntry],
+  turnIds: Set<String>
+) -> [WorkTimelineEntry] {
+  guard !turnIds.isEmpty else { return entries }
+  return entries.map { entry in
+    guard case .turnEndMarker(var marker) = entry.payload,
+          let turnId = normalizedWorkTurnId(marker.turnId),
+          turnIds.contains(turnId),
+          !marker.restartNotice else { return entry }
+    marker.restartNotice = true
+    return WorkTimelineEntry(
+      id: entry.id,
+      timestamp: entry.timestamp,
+      rank: entry.rank,
+      payload: .turnEndMarker(marker),
+      turnId: entry.turnId
+    )
+  }
+}
+
+/// Desktop's leadTranscriptRows, after the timeline has put the messages in
+/// reading order. A local echo can follow the live message, and a hidden
+/// wake can start a new turn without adding a single visible row.
+struct WorkLeadConversation {
+  private let liveTurnId: String?
+  private let background: Set<String>
+  private let internalTextTails: Set<String>
+  private let isStreaming: Bool
+
+  init(snapshot: WorkChatTimelineSnapshot, isStreaming: Bool) {
+    liveTurnId = isStreaming ? snapshot.leadTurns?.liveCandidate : nil
+    background = snapshot.leadTurns?.background ?? []
+    internalTextTails = snapshot.leadTurns?.internalTextTails ?? []
+    self.isStreaming = isStreaming
+  }
+
+  func rows(in entries: [WorkTimelineEntry], toolActivity: WorkTurnToolActivityIndex? = nil) -> [WorkTimelineEntry] {
+    var owesReply = false
+    var replies = Set<String>()
+    var lastText = [String: String]()
+    var pendingLegacyAnswerId: String?
+    func flushLegacyAnswer() {
+      if let pendingLegacyAnswerId { replies.insert(pendingLegacyAnswerId) }
+      pendingLegacyAnswerId = nil
+    }
+    for entry in entries {
+      if case .turnEndMarker = entry.payload {
+        flushLegacyAnswer()
+        continue
+      }
+      guard case .message(let message) = entry.payload else { continue }
+      if message.role.lowercased() == "user" {
+        // An optimistic echo can arrive while a scheduled check is still writing.
+        if !entry.id.hasPrefix("echo-"), !["sending", "queued", "unprocessed"].contains(message.deliveryState?.lowercased() ?? "") {
+          flushLegacyAnswer()
+          owesReply = true
+        }
+        continue
+      }
+      let text = message.markdown.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !text.isEmpty else { continue }
+      // A short first reply or deliberate milestone stays as more text arrives.
+      // Match JavaScript's length and paragraph/proof checks for unlabelled text.
+      let phase = message.textPhase?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      if owesReply || message.leadUserUpdate || phase == "final_answer" || phase == "partial_answer"
+        || text.utf16.count >= 280 || text.contains("![") || text.contains("](cite:")
+        || text.contains("ade-proof://") || text.range(of: #"\n\s*\n"#, options: .regularExpression) != nil {
+        replies.insert(entry.id)
+      }
+      owesReply = false
+      if let turnId = normalizedWorkTurnId(message.turnId) {
+        flushLegacyAnswer()
+        lastText[turnId] = entry.id
+      } else if phase != "commentary" {
+        // In older chats without turn IDs, trailing commentary must not
+        // replace the last answer between boundaries.
+        pendingLegacyAnswerId = entry.id
+      }
+    }
+    // An optimistic echo can replace the assistant at the tail while the
+    // turn is still live. Only a boundary or an idle host ends this group.
+    if !isStreaming { flushLegacyAnswer() }
+    let restartInterruptedTurnIds = workRestartInterruptedTurnIds(in: entries, includeLegacy: true)
+    let shown = entries.filter { entry in
+      switch entry.payload {
+      case .message(let message):
+        if message.role.lowercased() == "user" || replies.contains(entry.id) { return true }
+        guard let turnId = normalizedWorkTurnId(message.turnId) else { return false }
+        return lastText[turnId] == entry.id && turnId != liveTurnId && !internalTextTails.contains(turnId)
+      case .turnEndMarker(let marker):
+        let status = marker.status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if marker.usageLimitPaused || !(status.isEmpty || status == "completed") { return true }
+        return !marker.quiet && !(normalizedWorkTurnId(marker.turnId).map(background.contains) ?? false)
+      case .toolCard(let card):
+        return workLeadMediaResult(card)
+      case .commandCard, .fileChangeCard, .toolGroup, .changedFiles:
+        return false
+      default:
+        return true
+      }
+    }
+    let quieted = workMarkRestartNoticedTurnEnds(shown, turnIds: restartInterruptedTurnIds)
+    // The ordinary "Worked for" fold would fold the Lead's replies a second
+    // time. Keep the common failure handling without adding that extra row.
+    let merged = workMergeFailedTurnEndMarkersIntoErrorCards(quieted, toolActivity: toolActivity)
+    return workFoldRepeatedErrorCards(merged, toolActivity: toolActivity)
   }
 }
 
@@ -3187,13 +3747,7 @@ func workApplyingTurnFolds(
   // A restart notice can sit on either side of its turn's `done`: before it
   // when the pair is written together, after it when only the notice was
   // added. Scan once so both orders suppress the same fold head.
-  var restartInterruptedTurnIds = Set<String>()
-  for entry in entries {
-    guard case .eventCard(let card) = entry.payload, card.kind == "notice",
-          workIsRestartInterruptedNotice(card.title),
-          let turnId = normalizedWorkTurnId(entry.turnId) else { continue }
-    restartInterruptedTurnIds.insert(turnId)
-  }
+  let restartInterruptedTurnIds = workRestartInterruptedTurnIds(in: entries)
   let rows = entries.map { workTurnFoldRow(for: $0, teamStartCardId: teamStartCardId) }
   var plans: [WorkTurnFoldPlan] = []
   var foldedTurnIds = Set<String>()
@@ -3756,7 +4310,7 @@ func workGroupingPresentedRuns(_ entries: [WorkTimelineEntry]) -> [WorkTimelineE
 /// (messages, turn separators, approvals, pending inputs, usage summaries,
 /// turn-end markers, artifacts) flush the cluster so the group never swallows a
 /// different turn's work.
-func collapseConsecutiveWorkToolEntries(_ entries: [WorkTimelineEntry]) -> [WorkTimelineEntry] {
+func collapseConsecutiveWorkToolEntries(_ entries: [WorkTimelineEntry], isLead: Bool = false) -> [WorkTimelineEntry] {
   var result: [WorkTimelineEntry] = []
   result.reserveCapacity(entries.count)
   var cluster: [WorkTimelineEntry] = []
@@ -3821,12 +4375,16 @@ func collapseConsecutiveWorkToolEntries(_ entries: [WorkTimelineEntry]) -> [Work
   }
 
   for entry in entries {
-    if case .toolCard(let card) = entry.payload, workTeamStartProvider(card) != nil {
+    if case .toolCard(let card) = entry.payload, workTeamStartProvider(card) != nil || (isLead && workLeadMediaResult(card)) {
       // A team's start stays its own card: that card carries the team board's
       // button (`firstTeamStartToolCardId`), which a group's panel never draws.
       flushCluster()
       result.append(entry)
     } else if workToolGroupMember(from: entry) != nil {
+      // A sleeping host can drop a done event between two hidden wake prompts.
+      if isLead, let previous = cluster.last?.turnId, let next = entry.turnId, previous != next {
+        flushCluster()
+      }
       // If we had buffered soft-break events between the previous cluster and
       // this new tool entry, flush them now so they land before the new group
       // rather than being absorbed into it.
@@ -4556,7 +5114,8 @@ func buildWorkEventCards(
   /// The session id of the WHOLE transcript, for a caller that passes a
   /// subsequence (the thread engine's sparse fold). Nil reads it from
   /// `transcript`.
-  taskListSessionId: String? = nil
+  taskListSessionId: String? = nil,
+  isLead: Bool = false
 ) -> [WorkEventCardModel] {
   var byId: [String: WorkEventCardModel] = [:]
   var order: [String] = []
@@ -4793,7 +5352,10 @@ func buildWorkEventCards(
     }
   }
   workAttachTurnRecoveryProgress(order: &order, byId: &byId)
-  var cards = foldingWorkDiagnosticCards(order.compactMap { byId[$0] })
+  // A warning merged into a routine safety receipt would disappear with it
+  // in a Lead conversation. Keep the original kinds until the Lead filter.
+  var cards = order.compactMap { byId[$0] }
+  if !isLead { cards = foldingWorkDiagnosticCards(cards) }
   // The chat's ONE task list sits where the list last changed (desktop
   // `upsertTaskListRow` re-appends it at each plan or todo update), not at
   // the end of the thread.
@@ -5921,7 +6483,9 @@ func eventCard(
       // marker are state, not conversation (desktop hides both). Their kind is
       // promoted from `status` on the live and replay paths alike.
       guard kind != AgentChatNoticeKind.crossMachineHandoffState.rawValue,
-            kind != AgentChatNoticeKind.crossMachineHandoffArrived.rawValue
+            kind != AgentChatNoticeKind.crossMachineHandoffArrived.rawValue,
+            // The working line shows this wait while it lasts.
+            kind != AgentChatNoticeKind.agentDownload.rawValue
       else { return nil }
       // Automatic provider retries/reconnects are live working state. Older
       // hosts persisted one notice per attempt; keep replay from rebuilding
@@ -6143,7 +6707,7 @@ func eventCard(
       var card = WorkEventCardModel(
         id: envelope.id,
         kind: "error",
-        // The card below fixes it: a sign-in on the computer, or on ADE Cloud the account's Claude pass.
+        // The card opens the provider's sign-in on the computer running the session.
         title: "\(name) isn't signed in",
         icon: "person.crop.circle.badge.exclamationmark",
         tint: .warning,
@@ -6156,29 +6720,16 @@ func eventCard(
       )
       card.errorCategory = "auth"
       return card
-    case .error(let message, let detail, _, _, _, _) where workAdeFreeDayIsUsed(message):
-      // Every DAEX Free Model stops until midnight UTC: say when, in the person's own time.
-      let reset = workAdeFreeNextReset(after: workParsedDate(envelope.timestamp) ?? Date())
-      var card = WorkEventCardModel(
-        id: envelope.id,
-        kind: "error",
-        title: "You've used today's \(Brand.name) Free Models",
-        icon: "hourglass",
-        tint: .warning,
-        timestamp: envelope.timestamp,
-        body: "They reset at \(workAdeFreeResetTime(reset)).",
-        bullets: [],
-        metadata: [],
-        technicalDetail: detail,
-        nextAction: "Switch to another model to keep going in this chat."
-      )
-      card.offersModelSwitch = true
-      card.stopsEveryFreeModel = true
-      card.errorCategory = "rate_limit"
-      return card
     case .error(let message, let detail, let category, _, let title, let nextAction):
       if let held = workAdeFreeHeldRefusal(message: message, detail: detail) {
-        // One free model is held back while others run: the server's sentence, with each way out as a button.
+        // Keep the reset local to the phone. The recovery view adds the choices still available.
+        let date = workParsedDate(envelope.timestamp) ?? Date()
+        let body: String
+        switch held {
+        case .modelDayOver: body = "Resets at \(workAdeFreeResetTime(workAdeFreeNextReset(after: date)))."
+        case .consent: body = "Ads pay for \(Brand.name) Free Models. Turn ads on to resend this message, or switch models."
+        default: body = workAdeFreeLocalReset(cloudPhoneWords(message) ?? held.title, at: date)
+        }
         var card = WorkEventCardModel(
           id: envelope.id,
           kind: "error",
@@ -6186,7 +6737,7 @@ func eventCard(
           icon: "hourglass",
           tint: .warning,
           timestamp: envelope.timestamp,
-          body: workAdeFreeLocalReset(message, at: workParsedDate(envelope.timestamp) ?? Date()),
+          body: body,
           bullets: [],
           metadata: [],
           technicalDetail: detail,
@@ -6194,7 +6745,8 @@ func eventCard(
         )
         card.offersModelSwitch = true
         card.offersGitHubConnect = held == .connectGitHub
-        card.errorCategory = "rate_limit"
+        card.freeModelRefusal = held
+        card.errorCategory = held == .planRequired || held == .consent ? "configuration" : "rate_limit"
         return card
       }
       // Title, next action and the technical fold are already resolved on the
@@ -6738,7 +7290,7 @@ func workTurnRecoveryReceiptTitle(action: String, state: String, providerName: S
   case "resume_turn": return "Resumed"
   case "wait": return "Kept waiting"
   case "nudge", "steer": return "Nudge sent"
-  case "retry_same_runtime", "interrupt_retry_same_thread": return "Retried in this thread"
+  case "retry_same_runtime", "interrupt_retry_same_thread": return "Retried in this chat"
   default: return "Restarted \(providerName)"
   }
 }
@@ -6843,6 +7395,7 @@ func workTurnId(for event: WorkChatEvent) -> String? {
 private let workLostProviderThreadErrorFragments = [
   "no conversation found with session id",
   "could not resume the original codex thread",
+  "could not resume the original codex chat",
 ]
 
 /// How long "Reconnecting…" may show before an attempt that never reported back

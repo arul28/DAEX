@@ -145,10 +145,120 @@ struct BotProjectNote: Hashable {
 struct BotBrain: Hashable {
   var modelId: String?
   var reasoningEffort: String?
+  /// The person chose the home's default API key for this native Claude or
+  /// Codex model. Only `true` is ever stored; nil runs on the subscription.
+  var useApiKey: Bool? = nil
 
   var json: [String: Any] {
-    ["modelId": modelId as Any? ?? NSNull(), "reasoningEffort": reasoningEffort as Any? ?? NSNull()]
+    var out: [String: Any] = ["modelId": modelId as Any? ?? NSNull(), "reasoningEffort": reasoningEffort as Any? ?? NSNull()]
+    if useApiKey == true { out["useApiKey"] = true }
+    return out
   }
+}
+
+/// The two providers whose own models run on a subscription or the default API
+/// key. The raw value is also the account sign-in's id.
+enum BotNativeProvider: String {
+  case claude, codex
+
+  var keyVendor: String { self == .claude ? "Anthropic" : "OpenAI" }
+  var subscription: String { self == .claude ? "Claude" : "ChatGPT or Codex" }
+}
+
+/// What a scout's model may run on when its home is DAEX Cloud. A scout there is
+/// Chat only, so a Claude or Codex subscription can't run it: the person picks
+/// the API key, or another model.
+enum BotCloudRoute: Equatable {
+  /// Not a native Claude or Codex model, or none picked.
+  case open
+  /// The person chose the API key and it works there.
+  case onKey(BotNativeProvider)
+  /// A working key is there, and the person hasn't chosen it.
+  case offersKey(BotNativeProvider)
+  /// No key can run it: missing, rejected, or not known.
+  case blocked(BotNativeProvider, CloudSignInKeyState)
+
+  init(_ brain: BotBrain?, keyState: (BotNativeProvider) -> CloudSignInKeyState) {
+    guard let brain, let provider = BotRegistry.nativeProvider(modelId: brain.modelId) else {
+      self = .open
+      return
+    }
+    switch keyState(provider) {
+    case .automatic, .explicit: self = brain.useApiKey == true ? .onKey(provider) : .offersKey(provider)
+    case .rejected: self = .blocked(provider, .rejected)
+    case .absent: self = .blocked(provider, .absent)
+    case .unknown: self = .blocked(provider, .unknown)
+    }
+  }
+
+  /// Why the scout can't live on DAEX Cloud with this model, or nil when it can.
+  var refusal: String? {
+    switch self {
+    case .open, .onKey: return nil
+    case .offersKey(let provider):
+      return "\(Self.subscriptionLine(provider)) Use your \(provider.keyVendor) API key, billed separately, or pick another model."
+    case .blocked(let provider, .rejected):
+      return "\(provider.keyVendor) rejected your API key. Replace it in Provider settings or pick another model."
+    case .blocked(let provider, .unknown):
+      return "Couldn't check your \(provider.keyVendor) API key. Try again or pick another model."
+    case .blocked(let provider, _):
+      return "\(Self.subscriptionLine(provider)) Add an \(provider.keyVendor) API key in Provider settings or pick another model."
+    }
+  }
+
+  var keyUnknown: Bool {
+    if case .blocked(_, .unknown) = self { return true }
+    return false
+  }
+
+  private static func subscriptionLine(_ provider: BotNativeProvider) -> String {
+    "\(Brand.botsTabLabel) on \(Brand.cloudName) can't use a \(provider.subscription) subscription."
+  }
+}
+
+/// A registry write refused by `BotCloudRoute`, before any row was written.
+struct BotCloudRouteRefusal: LocalizedError {
+  let route: BotCloudRoute
+  var errorDescription: String? { route.refusal }
+}
+
+/// The account's DAEX Cloud keys, as the scout screens and writes read them:
+/// whether one works, never the key.
+@MainActor
+enum BotCloudKeys {
+  static func state(_ provider: BotNativeProvider) -> CloudSignInKeyState {
+    #if DEBUG
+    if let fixture { return fixture }
+    #endif
+    let store = AccountCloudLaunchStore.shared
+    guard store.hasCurrentAccountSignIns else { return .unknown }
+    return store.accountSignIns?.launchKeyState(provider.rawValue) ?? .unknown
+  }
+
+  static func route(_ brain: BotBrain?) -> BotCloudRoute { BotCloudRoute(brain, keyState: { state($0) }) }
+
+  /// `again`: also when an answer is held, which another device may have made old.
+  static func load(again: Bool = false) async {
+    #if DEBUG
+    if fixture != nil { return }
+    #endif
+    if again { AccountCloudLaunchStore.shared.signInsMayHaveChanged() }
+    guard let sync = SyncService.shared else { return }
+    await AccountCloudLaunchStore.shared.loadCatalogIfNeeded(using: sync)
+  }
+
+  #if DEBUG
+  /// Preview screens: `-scoutKey <eligible|on|missing|rejected|unknown>` stands for the account's answer.
+  static let fixtureName: String? = ADEPreviewScreen.requested == nil ? nil : UserDefaults.standard.string(forKey: "scoutKey")
+  private static let fixture: CloudSignInKeyState? = fixtureName.map { name in
+    switch name {
+    case "eligible", "on": return .explicit
+    case "rejected": return .rejected
+    case "missing": return .absent
+    default: return .unknown
+    }
+  }
+  #endif
 }
 
 /// `bots.status.<id>`, written by the home brain only.
@@ -759,7 +869,47 @@ enum BotRegistry {
     let model = stringOrNull(object["modelId"])
     let effort = stringOrNull(object["reasoningEffort"])
     guard model.ok, effort.ok else { return nil }
-    return BotBrain(modelId: model.value, reasoningEffort: effort.value)
+    let useApiKey = isBool(object["useApiKey"]) == true && nativeProvider(modelId: model.value) != nil
+    return BotBrain(modelId: model.value, reasoningEffort: effort.value, useApiKey: useApiKey ? true : nil)
+  }
+
+  // MARK: The API key choice
+
+  /// The id of a provider's default stored key (desktop `DEFAULT_API_CREDENTIAL_ID`).
+  static let defaultCredentialId = "default"
+
+  /// The provider whose subscription or default key runs this model, or nil for
+  /// any other model and for another stored key's route (desktop
+  /// `botBrainNativeProvider`): `claude:<key id>:<model>` names its key.
+  static func nativeProvider(modelId: String?) -> BotNativeProvider? {
+    guard let id = nonEmptyTrimmed(modelId) else { return nil }
+    let parts = id.split(separator: ":", maxSplits: 2, omittingEmptySubsequences: false).map(String.init)
+    if parts.count == 3, !parts[1].isEmpty, !parts[2].isEmpty {
+      return parts[1] == defaultCredentialId ? BotNativeProvider(rawValue: parts[0]) : nil
+    }
+    if let slash = id.firstIndex(of: "/") {
+      switch id[..<slash].lowercased() {
+      case "anthropic": return .claude
+      case "openai": return .codex
+      default: return nil
+      }
+    }
+    // "unknown", not empty: an empty provider reads as Claude there.
+    return BotNativeProvider(rawValue: providerFamilyKey(workComposerRuntimeProvider(forModelId: id, currentProvider: "unknown")))
+  }
+
+  /// A model change keeps the chosen key only within the same provider (desktop `keepBotApiKey`).
+  static func keepsApiKey(_ brain: BotBrain?, next modelId: String?) -> Bool {
+    guard brain?.useApiKey == true, let provider = nativeProvider(modelId: brain?.modelId) else { return false }
+    return provider == nativeProvider(modelId: modelId)
+  }
+
+  /// Whether a home's own model choice names the default key (desktop `botBrainPreferencesUseApiKey`).
+  static func usesApiKey(_ preferences: CtoModelPreferences?) -> Bool {
+    guard let preferences, nonEmptyTrimmed(preferences.presetId) == nil,
+          nonEmptyTrimmed(preferences.credentialId) == defaultCredentialId,
+          let provider = nativeProvider(modelId: preferences.modelId) else { return false }
+    return provider.rawValue == providerFamilyKey(preferences.provider)
   }
 
   /// The status row's `activity` (desktop `botActivityLine`): spaces folded,
@@ -986,6 +1136,10 @@ enum BotRegistry {
       if parsed.skipped.contains(where: { $0.key == key }) {
         throw BotRegistryRefusal(message: "That \(write.part.rawValue) can't be saved for a \(Brand.botNoun): \(Brand.name) can't read it back.")
       }
+      // Only what every client reads: a key choice goes with a native model or not at all.
+      if write.part == .brain, let brain = readBrain(write.value) {
+        return BotRegistryWrite(part: .brain, botId: write.botId, value: brain.json)
+      }
       return write
     }
   }
@@ -1052,6 +1206,66 @@ enum BotRegistry {
       }
     }
     return rows
+  }
+
+  /// The rows a batch puts on the account, in order (desktop
+  /// `planBotRegistryBatch`). Each change is planned against what the earlier
+  /// ones leave, and a refusal of any of them returns no row at all.
+  ///
+  /// A scout that ends on DAEX Cloud must pass `BotCloudRoute` when the batch
+  /// sets its model, makes it, or moves it there. Resizing its existing
+  /// computer, clearing a dead computer and personal homes need no key check.
+  static func planBatch(
+    _ writes: [BotRegistryWrite],
+    rows: [BotRegistryRowInput],
+    now: String = nowISO(),
+    expecting expected: BotSummary? = nil,
+    keyState: (BotNativeProvider) -> CloudSignInKeyState
+  ) throws -> [BotRegistryRowWrite] {
+    // A move or a key choice belongs to the home and model the person saw.
+    // Recheck on every plan, including after refreshing Cloud sign-ins.
+    let previous = parse(rows)
+    if let expected {
+      guard let latest = previous.bots.first(where: { $0.id == expected.id }),
+            latest.home == expected.home, latest.brain == expected.brain else {
+        throw BotRegistryRefusal(message: "This \(Brand.botNoun)'s computer or model changed. Check it before saving.")
+      }
+    }
+    var current = rows
+    var planned: [BotRegistryRowWrite] = []
+    for write in writes {
+      for row in try plan(write, registry: parse(current), now: now) {
+        planned.append(row)
+        current.removeAll { $0.key == row.key && $0.scope == row.scope }
+        current.append(BotRegistryRowInput(scope: row.scope, key: row.key, value: row.value, updatedAt: now))
+      }
+    }
+
+    func value(_ part: BotRegistryPart, _ id: String, in rows: [BotRegistryRowInput]) -> Any? {
+      let key = settingKey(part, id)
+      guard let newest = rows.filter({ $0.scope == scope && $0.key == key }).max(by: { stamp($0) < stamp($1) }), !newest.deleted else { return nil }
+      return newest.value
+    }
+    func ids(_ part: BotRegistryPart) -> Set<String> {
+      let prefix = settingKey(part, "")
+      return Set(planned.filter { $0.scope == scope && $0.key.hasPrefix(prefix) }.map { String($0.key.dropFirst(prefix.count)) })
+    }
+    let before = Set(previous.bots.map(\.id))
+    let after = Set(parse(current).bots.map(\.id))
+    let brained = ids(.brain)
+    let moved = ids(.home)
+    let made = after.subtracting(before)
+    for id in brained.union(moved).union(made).sorted() {
+      guard case let .cloud(instance, device, machine, _, _, _)? = readHome(value(.home, id, in: current)) else { continue }
+      if !brained.contains(id), !made.contains(id),
+         case let .cloud(oldInstance, oldDevice, oldMachine, _, _, _)? = readHome(value(.home, id, in: rows)),
+         instance == nil || instance == oldInstance,
+         device == nil || device == oldDevice,
+         machine == nil || machine == oldMachine { continue }
+      let route = BotCloudRoute(readBrain(value(.brain, id, in: current)), keyState: keyState)
+      if route.refusal != nil { throw BotCloudRouteRefusal(route: route) }
+    }
+    return planned
   }
 }
 
@@ -1203,7 +1417,7 @@ extension SyncService {
       let fleetKey = HiddenMachineStore.fleetKey(deviceId: deviceId)
       let live = botFleetKeyIsLive(fleetKey)
       let account = AccountService.shared.machine(forFleetKey: fleetKey)
-      let shownName = machineFleet?.machine(for: fleetKey)?.name ?? (fleetKey == focusedMachineKey ? focusedMachineDisplayName : account?.displayName ?? name)
+      let shownName = machineFleet?.machine(for: fleetKey)?.name ?? (fleetKey == workspaceMachineKey ? workspaceMachineDisplayName : account?.displayName ?? name)
       return BotHomeView(
         kind: .machine,
         label: nonEmptyTrimmed(shownName) ?? name,
@@ -1230,7 +1444,7 @@ extension SyncService {
   /// As the screens show it: a call to a home that is dialed again after a
   /// return to the app waits for that dial.
   private func botFleetKeyIsLive(_ fleetKey: String) -> Bool {
-    if fleetKey == focusedMachineKey { return canAskForLiveRequests() }
+    if fleetKey == workspaceMachineKey { return canAskForLiveRequests() }
     return machineFleet?.isLive(fleetKey) == true
   }
 
@@ -1244,10 +1458,10 @@ extension SyncService {
   /// project does for its copies, so the fleet can dial it. Answers why it could not, or nil
   /// (paired, or there is nothing to pair).
   func pairBotHomeIfNew(fleetKey: String) async -> String? {
-    guard fleetKey != focusedMachineKey, machineFleet?.connection(for: fleetKey) == nil,
+    guard fleetKey != workspaceMachineKey, machineFleet?.connection(for: fleetKey) == nil,
           let machine = AccountService.shared.machine(forFleetKey: fleetKey), machine.online,
           let authorization = AccountService.shared.currentPairingAuthorization else { return nil }
-    switch await pairAccountMachineAlongsidePrimary(machine, authorization: authorization, keepConnected: false) {
+    switch await pairAccountMachineAlongside(machine, authorization: authorization, keepConnected: false) {
     case .success: return nil
     case .failure(let failure): return failure.message
     }
@@ -1265,7 +1479,7 @@ extension SyncService {
     "chat.list", "chat.getSummary", "chat.read", "chat.getTranscript",
     "chat.getEventHistory", "chat.getEventHistoryPage", "chat.pendingInputs",
     "chat.models", "chat.modelCatalog", "chat.slashCommands", "chat.streamEvents",
-    "chat.listScheduledWork", "chat.getFallbackChain", "chat.listChildren",
+    "chat.listScheduledWork", "chat.listEventWaits", "chat.getFallbackChain", "chat.listChildren",
     "chat.getImageDataUrl", "chat.getContextUsage", "chat.listOutputs",
     "chat.listProof", "chat.readProof",
     "chat.cancelStart",
@@ -1280,7 +1494,7 @@ extension SyncService {
   /// Sends one `bots.call` to the scout's home and answers what it answered.
   ///
   /// - Its own computer, connected: runtime-scoped sync to that machine (the
-  ///   focused one, or another machine's live link). Not connected: "<name>
+  ///   workspace one, or another machine's live link). Not connected: "<name>
   ///   is offline", never a call somewhere else.
   /// - DAEX Cloud: a plain-text `chat.send` or `chat.steer` to a resting computer
   ///   goes to the account's queue (it wakes the computer); read-only/non-waking
@@ -1420,7 +1634,7 @@ extension SyncService {
   }
 
   private func sendBotsCallUnmapped(_ payload: [String: Any], fleetKey: String, timeoutNanoseconds: UInt64?, disconnectOnTimeout: Bool = true) async throws -> Any {
-    if fleetKey == focusedMachineKey {
+    if fleetKey == workspaceMachineKey {
       return try await sendCommand(
         action: "bots.call",
         args: payload,
@@ -1459,13 +1673,13 @@ extension SyncService {
     return fleetKey
   }
 
-  /// The live brains that serve `bots.call`: the focused machine first.
+  /// The live brains that serve `bots.call`: the workspace owner first.
   private func liveBotsBrains() -> [String] {
-    let focused = focusedMachineKey.flatMap { canAskForLiveRequests() && supportsRemoteAction("bots.call") ? $0 : nil }
+    let projectLink = workspaceMachineKey.flatMap { canAskForLiveRequests() && supportsRemoteAction("bots.call") ? $0 : nil }
     let others = (machineFleet?.liveMachineKeys ?? []).filter {
-      $0 != focused && machineFleet?.connection(for: $0)?.supportsAction("bots.call") == true
+      $0 != projectLink && machineFleet?.connection(for: $0)?.supportsAction("bots.call") == true
     }
-    return (focused.map { [$0] } ?? []) + others
+    return (projectLink.map { [$0] } ?? []) + others
   }
 
   /// A plain send for a resting cloud scout, through the account's queue.
@@ -1586,7 +1800,7 @@ extension SyncService {
   /// The open project's CTO scout id (`ctoBotIdFor(ctoBotScopeFor(...))`), or
   /// nil when neither an origin nor this machine's ids are known.
   var activeProjectCtoBotId: String? {
-    let deviceId = focusedMachineKey.flatMap { HiddenMachineStore.identity(fromFleetKey: $0) }
+    let deviceId = workspaceMachineKey.flatMap { HiddenMachineStore.identity(fromFleetKey: $0) }
     guard let scope = BotRegistry.ctoScope(origin: activeProjectGitOriginUrl, deviceId: deviceId, projectId: activeProjectId) else { return nil }
     return BotRegistry.ctoBotId(scope: scope)
   }
@@ -1627,14 +1841,14 @@ extension SyncService {
   func botHomeChoices(fleet: MachineFleet) -> [BotHomeChoice] {
     var choices: [BotHomeChoice] = []
     var seen = Set<String>()
-    if let focused = focusedMachineKey, !isCloudFleetKey(focused),
-       let deviceId = HiddenMachineStore.identity(fromFleetKey: focused)
+    if let projectLink = workspaceMachineKey, !isCloudFleetKey(projectLink),
+       let deviceId = HiddenMachineStore.identity(fromFleetKey: projectLink)
         ?? nonEmptyTrimmed(activeHostProfile?.hostIdentity ?? activeHostProfile?.lastHostDeviceId) {
       seen.insert(deviceId.lowercased())
       choices.append(BotHomeChoice(
         id: "machine:\(deviceId.lowercased())",
-        name: focusedMachineDisplayName,
-        symbol: machineSymbol(machineKey: focused, name: focusedMachineDisplayName),
+        name: workspaceMachineDisplayName,
+        symbol: machineSymbol(machineKey: projectLink, name: workspaceMachineDisplayName),
         live: canAskForLiveRequests(),
         isCloud: false,
         deviceId: deviceId
@@ -2230,28 +2444,59 @@ final class BotsStore: ObservableObject {
 
   /// One registry write with the desktop's rules, then the rows written are
   /// shown at once (their stamp is now, so they read as the newest).
-  func write(_ raw: BotRegistryWrite) async throws {
+  func write(_ raw: BotRegistryWrite) async throws { try await write([raw]) }
+
+  /// A move and its billing choice must reach the account in the same request.
+  func write(_ raws: [BotRegistryWrite], expecting expected: BotSummary? = nil) async throws {
     let started = generation
-    let write = try BotRegistry.validate(raw)
-    // A plan that checks the registry reads it fresh first.
-    if write.part == .bot || write.part == .deleted || (write.part == .home && write.botId.hasPrefix("cto_")) {
-      await reload()
+    let writes = try raws.map(BotRegistry.validate)
+    func readForWrite() async throws {
+      await reloadAfterChange()
+      guard started == generation else { throw BotRegistryClient.ClientError.signedOut }
+      if let lastError { throw BotRegistryRefusal(message: lastError) }
     }
-    let planned = try BotRegistry.plan(write, registry: registry)
-    // In order: a delete's tombstone lands before its record.
-    for row in planned {
+    if expected != nil || writes.contains(where: needsFreshRead) { try await readForWrite() }
+    let planned: [BotRegistryRowWrite]
+    do {
+      // A cached key may have been removed or rejected on another device.
+      // Only a plan that needs a Cloud key triggers a fresh sign-in read.
+      planned = try BotRegistry.planBatch(writes, rows: rows, expecting: expected, keyState: { _ in .unknown })
+    } catch let refusal as BotCloudRouteRefusal where refusal.route.keyUnknown {
+      await BotCloudKeys.load(again: true)
+      guard started == generation else { throw BotRegistryClient.ClientError.signedOut }
+      try await readForWrite()
+      planned = try BotRegistry.planBatch(writes, rows: rows, expecting: expected, keyState: { BotCloudKeys.state($0) })
+    }
+    guard !planned.isEmpty else { return }
+    do {
       #if DEBUG
-      if !fixtureMode { try await client.write([row]) }
+      if !fixtureMode { try await client.write(planned) }
       #else
-      try await client.write([row])
+      try await client.write(planned)
       #endif
-      guard started == generation else { return }
+    } catch {
+      // The relay may have committed before the connection failed.
+      if started == generation { await reloadAfterChange() }
+      throw error
+    }
+    guard started == generation else { throw BotRegistryClient.ClientError.signedOut }
+    for row in planned {
       // One row per key: the list never grows with each write.
       rows.removeAll { $0.key == row.key && $0.scope == row.scope }
       rows.append(BotRegistryRowInput(scope: row.scope, key: row.key, value: row.value, updatedAt: BotRegistry.nowISO()))
     }
     registry = BotRegistry.parse(rows)
     scheduleCacheSave()
+  }
+
+  private func needsFreshRead(_ write: BotRegistryWrite) -> Bool {
+    switch write.part {
+    case .bot, .deleted: return true
+    // The model or home another device set decides whether this one may be saved.
+    case .brain: return BotRegistry.nativeProvider(modelId: (write.value as? [String: Any])?["modelId"] as? String) != nil
+    case .home: return write.botId.hasPrefix("cto_") || (write.value as? [String: Any])?["kind"] as? String == "cloud"
+    default: return false
+    }
   }
 
   // MARK: Opening a scout from a link (`daex://bot/<id>`, a scout's push)
@@ -2664,18 +2909,18 @@ struct BotChatLink: Equatable, Hashable {
 }
 
 extension SyncService {
-  /// The live link to `machineKey` (the focused machine's, or another
+  /// The live link to `machineKey` (the workspace owner's, or another
   /// machine's roster link); nil while it is not live.
   func botChatLink(machineKey: String) -> BotChatLink? {
-    if machineKey == focusedMachineKey { return focusedBotChatLink }
+    if machineKey == workspaceMachineKey { return workspaceBotChatLink }
     return machineFleet?.connection(for: machineKey)?.botChatLink
   }
 
   /// Sends one chat envelope on `link`, only while that same socket is up.
   func sendBotChatEnvelope(_ type: String, payload: [String: Any], link: BotChatLink) -> Bool {
     guard botChatLink(machineKey: link.machineKey) == link else { return false }
-    if link.machineKey == focusedMachineKey {
-      return sendFocusedBotChatEnvelope(type: type, payload: payload)
+    if link.machineKey == workspaceMachineKey {
+      return sendWorkspaceBotChatEnvelope(type: type, payload: payload)
     }
     return machineFleet?.connection(for: link.machineKey)?.send(type: type, requestId: nil, payload: payload) ?? false
   }
@@ -3342,7 +3587,7 @@ extension SyncService {
   /// Whether the home serves `bots.screen*` (an older home does not; the
   /// Computer screen then lists the windows without Watch).
   func supportsBotScreen(machineKey: String) -> Bool {
-    if machineKey == focusedMachineKey {
+    if machineKey == workspaceMachineKey {
       return canAskForLiveRequests() && supportsRemoteAction("bots.screenSubscribe")
     }
     guard let connection = machineFleet?.connection(for: machineKey), connection.presentedLink.showsLive else { return false }
@@ -3362,7 +3607,7 @@ extension SyncService {
 
   /// Ends this viewer's stream. Best effort: a closed socket already ended it.
   func botScreenUnsubscribe(machineKey: String, subscriptionId: String) async {
-    guard machineKey == focusedMachineKey ? canSendLiveRequests() : machineFleet?.hasLink(machineKey) == true,
+    guard machineKey == workspaceMachineKey ? canSendLiveRequests() : machineFleet?.hasLink(machineKey) == true,
           supportsBotScreen(machineKey: machineKey) else { return }
     _ = try? await sendBotScreenCommand("bots.screenUnsubscribe", args: ["subscriptionId": subscriptionId], machineKey: machineKey)
   }
@@ -3378,11 +3623,11 @@ extension SyncService {
   /// Runtime-scoped (no project) on the home's own socket.
   // MARK: Make this a scout (`bots.adoptChat`)
 
-  /// Whether the plain chat's machine (`machineKey`, nil for the focused one)
+  /// Whether the plain chat's machine (`machineKey`, nil for the workspace owner)
   /// can make it a scout now: connected, and new enough to have the command.
   func supportsBotAdopt(machineKey: String?) -> Bool {
-    guard let key = machineKey ?? focusedMachineKey else { return false }
-    if key == focusedMachineKey {
+    guard let key = machineKey ?? workspaceMachineKey else { return false }
+    if key == workspaceMachineKey {
       return canAskForLiveRequests() && supportsRemoteAction("bots.adoptChat")
     }
     guard let connection = machineFleet?.connection(for: key), connection.presentedLink.showsLive else { return false }
@@ -3392,8 +3637,8 @@ extension SyncService {
   /// Whether the chat's machine is connected at all (a connected one without
   /// the command needs an update).
   func botAdoptMachineLive(machineKey: String?) -> Bool {
-    guard let key = machineKey ?? focusedMachineKey else { return false }
-    if key == focusedMachineKey { return canAskForLiveRequests() }
+    guard let key = machineKey ?? workspaceMachineKey else { return false }
+    if key == workspaceMachineKey { return canAskForLiveRequests() }
     return machineFleet?.isLive(key) == true
   }
 
@@ -3402,14 +3647,22 @@ extension SyncService {
   /// chat goes to Recently deleted. Throws the machine's refusal as it is
   /// (a turn running, a project chat, a cloud computer, the account full, a
   /// model a scout can't run on, an older build).
-  func botAdoptChat(sessionId: String, name: String, look: BotLook, machineKey: String?) async throws -> (botId: String, sessionId: String) {
-    guard let key = machineKey ?? focusedMachineKey else {
+  /// `place`: where the chat was when the person asked. Nothing is sent when it is not there now.
+  func botAdoptChat(
+    sessionId: String, name: String, look: BotLook, machineKey: String?, at place: SyncPlace? = nil
+  ) async throws -> (botId: String, sessionId: String) {
+    if let place { _ = try commandTarget(ofSession: sessionId, at: place) }
+    guard let key = place?.machineKey ?? machineKey ?? workspaceMachineKey else {
       throw BotRegistryRefusal(message: "That chat's computer isn't connected.")
     }
-    let raw = try await sendBotScreenCommand(
-      "bots.adoptChat",
+    let raw = try await sendCommand(
+      action: "bots.adoptChat",
       args: ["sessionId": sessionId, "name": name, "look": look.record],
-      machineKey: key
+      disconnectOnTimeout: false,
+      // Named for the workspace owner too: the chat's id alone could lead to another one.
+      targetProjectId: syncFleetMarkedProjectId(machineKey: key, projectId: ""),
+      attemptedLiveFailurePolicy: .preserveForManualRetry,
+      queueWhenOffline: false
     )
     guard let object = raw as? [String: Any],
           let botId = object["botId"] as? String, BotRegistry.isBotId(botId) else {
@@ -3419,7 +3672,7 @@ extension SyncService {
   }
 
   private func sendBotScreenCommand(_ action: String, args: [String: Any], machineKey: String) async throws -> Any {
-    if machineKey == focusedMachineKey {
+    if machineKey == workspaceMachineKey {
       return try await sendCommand(
         action: action,
         args: args,
@@ -3561,7 +3814,7 @@ extension SyncService {
   /// machine's account directory key, the same on every client; nil while
   /// that key isn't known (such a chat can't be pinned or show a pin).
   func chatPinId(fleetKey: String?, sessionId: String) -> String? {
-    guard let fleetKey = fleetKey ?? focusedMachineKey else { return nil }
+    guard let fleetKey = fleetKey ?? workspaceMachineKey else { return nil }
     let accountKey = fleetKey.hasPrefix(ADECloudMachine.savedFleetKeyPrefix)
       ? String(fleetKey.dropFirst(ADECloudMachine.savedFleetKeyPrefix.count))
       : AccountService.shared.accountMachineKey(forFleetKey: fleetKey)

@@ -1,3 +1,4 @@
+import { legacyCloudCodexKeyHash } from "../adeCloud/cloudSignInBoot";
 /**
  * Apply (P5): bring the files and env keys here in line with what the
  * account picked for ADE Cloud. The capture pass runs first in the same
@@ -11,9 +12,8 @@
  * where this computer has no sign-in of its own for that provider. It never
  * replaces a local sign-in (a collision is logged once), never writes a
  * saved ADE Cloud key or an env variable, and never takes this computer's
- * own copy back. Claude never comes down (Claude's normal sign-in stays on
- * each computer; ADE Cloud uses a Claude pass), and neither does any GitHub
- * credential (Copilot's GitHub CLI login).
+ * own copy back. Claude signs in on each computer. Copilot resolves OAuth
+ * and fine-grained PATs separately from provider login sync.
  *
  * On any computer, a copy that has already expired and that nothing here can
  * renew is not written (`deadHere`): the status says "expired" and names the
@@ -23,16 +23,15 @@
 import fs from "node:fs";
 
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
+import { isRetiredLoginCopy, isRetiredOpenCodeSignIn } from "../../../shared/cloudSignIns";
 import { cloudChoiceKey } from "../../../shared/providerLoginsCloudSetting";
 import { loginUsability } from "../../../shared/savedLoginUsability";
 import { accountIdentityOf, type ProviderLoginLocalState, type ProviderLoginProvider } from "../../../shared/types/providerLogins";
-import { hasAntigravityKeyringProbe } from "../ai/antigravityAuth";
 import { noteProviderLoginChanged } from "../ai/providerLoginChanged";
 import { whereAllowsMachine } from "../../../shared/whereScope";
 import { isRecord } from "../shared/utils";
 import {
   adoptOldCodexKeyFile,
-  applyCodexKey,
   applyQwenKey,
   appliedEntryState,
   appliedEntryUnchanged,
@@ -53,15 +52,12 @@ import { takeCloudSignInEnv } from "./providerLoginBoot";
 import { REMOVED_OWN_LOGINS_SETTING, ownLoginCodeOf, removedOwnLoginCodes } from "./removedOwnLogins";
 import { carryRow, type CarryBundle, type ParsedLogin } from "./providerLoginCarry";
 import { copilotCarriedHash, setCopilotCarriedToken } from "./providerLoginCopilotEnv";
-import { readOpenCodeCarryMark, readOpenCodeCredentialValue } from "../opencode/openCodeCredentials";
 import { notifyProviderLoginsChanged, type ProviderLoginRestartOptions } from "./providerLoginHooks";
 import { PROVIDER_LOGIN_VAULT_KIND, isOriginOf, loginContentHash, parseProviderLoginKey, readProviderLoginPayload, shortHash } from "./providerLoginPayload";
 import type { ProviderLoginStateFile } from "./providerLoginState";
 import {
   OVERWRITE_SAFE,
-  GITHUB_LOGIN_KEY_ID,
   SAVED_KEYS,
-  accountGithubLogin,
   clearLocalSlotsForPlace,
   isAppliedShadowedByOsStore,
   isForChosenComputers,
@@ -102,17 +98,15 @@ type ApplyPolicy = {
   ownCopy: boolean;
   /** The full copy of a renewing sign-in this computer took the renewal over for. */
   renewal: boolean;
-  /** Copilot's token in the launch helper (G1). */
+  /** Maintain the legacy Cloud key in the Copilot launch helper. */
   copilot: boolean;
 };
 
 const CLOUD_COMPUTER_POLICY: ApplyPolicy = { down: false, takes: () => true, savedKeysAndEnv: true, ownCopy: true, renewal: true, copilot: true };
 /**
- * Never down: Claude (its normal sign-in stays on each computer; ADE Cloud
- * uses a pass), Copilot (a GitHub credential) and the proxy's logins (each
- * computer's proxy has its own; only ADE Cloud computers get copies).
+ * These providers keep their CLI logins on the computer that signed in.
  */
-const NEVER_DOWN: ReadonlySet<ProviderLoginProvider> = new Set(["claude", "copilot", "proxy"]);
+const NEVER_DOWN: ReadonlySet<ProviderLoginProvider> = new Set(["claude", "codex", "antigravity", "copilot", "proxy"]);
 const OWN_COMPUTER_POLICY: ApplyPolicy = {
   down: true,
   takes: (provider) => !NEVER_DOWN.has(provider),
@@ -130,9 +124,6 @@ export function createApplyPass(s: SyncShared) {
   const keptLocalLogged = new Set<string>();
   /** Expired copies apply did not write, logged once per copy. */
   const expiredLogged = new Set<string>();
-  /** Places whose provider is not installed here yet (OpenCode), logged once: apply tries again each pass. */
-  const notInstalledLogged = new Set<string>();
-
   /** The local states capture read for the place: Pi's own sub-provider's entries and the file as a whole; every slot otherwise. */
   function* localSlotsAt(provider: ProviderLoginProvider, place: string) {
     const slot = piSlotOf(provider, place);
@@ -206,27 +197,40 @@ export function createApplyPass(s: SyncShared) {
   let accountGeneration = 0;
 
   const rememberAppliedHashes = (state: AppliedStateFile): void => {
-    s.appliedLoginHashes = new Set(Object.values(state.applied).flatMap((entry) => entry.loginHashes ?? []));
+    s.appliedLoginHashes = new Set(Object.values(state.applied).flatMap((entry) => entry.provider === "opencode" ? [] : entry.loginHashes ?? []));
   };
+
+  async function removeCopy(entry: AppliedEntry, place: string, reason: string): Promise<void> {
+    const { kept } = await removeApplied(entry, ctx.homeDir, deps.adeDir);
+    const { provider } = entry;
+    if (kept > 0 && isRetiredLoginCopy(PROVIDER_LOGIN_VAULT_KIND, entry.source)) {
+      deps.logger.info("provider_login.retired_copy_kept", { provider, place, kept });
+    } else {
+      deps.logger.info("provider_login.removed", { provider, place, reason });
+    }
+  }
 
   /**
    * Undo every file and env key this computer applied (sign-out, account
-   * switch). An entry whose removal failed (OpenCode's store busy) stays in
+   * switch). An entry whose removal failed stays in
    * `state.applied`, so the next account's first pass tries it again.
    */
   async function removeAllApplied(state: AppliedStateFile, reason: string): Promise<void> {
     const providers = new Set<string>();
     const left: AppliedStateFile["applied"] = {};
     for (const [place, entry] of Object.entries(state.applied)) {
+      // Keep the old marker for runtime exclusion. Never remove a store row.
+      if (entry.provider === "opencode" && !isSavedKeySource(entry.source)) {
+        left[place] = entry;
+        continue;
+      }
       providers.add(entry.provider);
       try {
-        await removeApplied(entry);
+        await removeCopy(entry, place, reason);
       } catch (error) {
         left[place] = entry;
         deps.logger.warn("provider_login.remove_failed", { place, code: (error as NodeJS.ErrnoException)?.code ?? null });
-        continue;
       }
-      deps.logger.info("provider_login.removed", { provider: entry.provider, place, reason });
     }
     for (const [name, valueHash] of Object.entries(state.env)) {
       const value = env[name];
@@ -234,7 +238,7 @@ export function createApplyPass(s: SyncShared) {
     }
     state.applied = left;
     state.env = {};
-    // Copilot's token lives only in the launch helper (G1).
+    // Clear any legacy Copilot key left in the launch helper.
     setCopilotCarriedToken(null);
     for (const provider of providers) afterApplyChange(provider);
   }
@@ -247,23 +251,14 @@ export function createApplyPass(s: SyncShared) {
    */
   function appliedBundleSource(provider: ProviderLoginProvider, bundle: CarryBundle): string | null {
     const entries = Object.values(s.appliedCache?.applied ?? {}).filter((entry) => entry.provider === provider);
-    // OpenCode's store: the row apply wrote is the one in use and nobody changed it.
-    const openCode = entries.find((entry) => entry.openCode);
-    if (openCode?.openCode && bundle.files.some((spec) => spec.store)) {
-      const inUse = readOpenCodeCarryMark(openCode.openCode.dbPath);
-      return inUse !== "unreadable" && inUse?.id === openCode.openCode.id && appliedEntryUnchanged({ ...openCode, files: [] })
-        ? openCode.source
-        : null;
-    }
     const files = entries.flatMap((entry) => entry.files.map((file) => ({ ...file, source: entry.source })));
     if (!files.length) return null;
-    // Files apply only adds a part to (Kimi's config, Antigravity's settings) are left out.
-    const kimiConfigs = new Set(entries.flatMap((entry) => [entry.kimiConfig?.path, entry.antigravity?.path].filter((abs): abs is string => Boolean(abs))));
+    // Apply adds only a section to Kimi's config.
+    const kimiConfigs = new Set(entries.map((entry) => entry.kimiConfig?.path));
     let present = 0;
     let matchedSource: string | null = null;
     for (const spec of bundle.files) {
-      // A database (OpenCode's store) is never read whole; its row has no file entry here.
-      if (kimiConfigs.has(spec.abs) || spec.store) continue;
+      if (kimiConfigs.has(spec.abs)) continue;
       let bytes: Buffer;
       try {
         bytes = fs.readFileSync(spec.abs);
@@ -286,7 +281,6 @@ export function createApplyPass(s: SyncShared) {
   /** The words for a pick in "Switched to <label>." (step 3d): the account's email, else the computer the sign-in came from. */
   function pickLabel(vault: ProviderLoginVault, key: string): string {
     if (key === "key") return "your saved key";
-    if (key === GITHUB_LOGIN_KEY_ID) return "your GitHub login";
     const row = vault.list(ACCOUNT_SCOPE_ALL).find((entry) => entry.kind === PROVIDER_LOGIN_VAULT_KIND && entry.key === key);
     const meta = row && !row.deleted ? metaFor(vault, row) : null;
     const email = meta?.account?.email?.trim();
@@ -334,8 +328,11 @@ export function createApplyPass(s: SyncShared) {
     });
   }
 
-  /** One ADE Cloud key: the one API key store first, then the older `cloud-key-<id>` item (`readCloudKeyToken`). */
   function savedKeyToken(id: string, vault: ProviderLoginVault): string | null {
+    // A native key belongs to one chosen chat. Never install it in a shared
+    // login file or process environment, even if new chats default to it.
+    // Reconciliation below retires only unchanged copies from older versions.
+    if (id === "codex" || id === "antigravity" || id === "claude" || id === "copilot") return null;
     return readCloudKeyToken(id, (kind, key) => vault.get(ACCOUNT_SCOPE_ALL, kind, key));
   }
 
@@ -380,7 +377,7 @@ export function createApplyPass(s: SyncShared) {
     state: AppliedStateFile,
     capture: ProviderLoginStateFile,
   ): Map<string, Want> {
-    const rows = vault.list(ACCOUNT_SCOPE_ALL);
+    const rows = vault.list(ACCOUNT_SCOPE_ALL).filter((row) => !isRetiredOpenCodeSignIn(row.kind, row.key));
     const turnedOff = capture.offHere ?? {};
     const picks = cloudPlacePicks(rows, policy.down ? settingHere(vault, rows, setting, origin12, state, capture) : setting, {
       usable: (row) => row.readable && !row.withheld && !removedOwnRow(vault, row),
@@ -449,10 +446,6 @@ export function createApplyPass(s: SyncShared) {
       const token = savedKeyToken(spec.id, vault);
       if (token) wants.set(spec.provider, keyWant(spec.provider, spec.provider, spec.id, token));
     }
-    if (setting.enabled && !wants.has("copilot")) {
-      const token = accountGithubLogin(vault);
-      if (token) wants.set("copilot", keyWant("copilot", "copilot", GITHUB_LOGIN_KEY_ID, token));
-    }
     return wants;
   }
 
@@ -501,13 +494,13 @@ export function createApplyPass(s: SyncShared) {
    */
   async function pruneSupersededApplied(
     state: AppliedStateFile,
-    marks: ProviderLoginStateFile,
     providers: Set<ProviderLoginProvider> | null,
     changed: Set<string>,
   ): Promise<void> {
     for (const [place, have] of Object.entries(state.applied)) {
       if (providers && !providers.has(have.provider)) continue;
-      if (!hasAppliedTargets(have)) continue;
+      // Retired Antigravity and proxy files are checked only by removeApplied, at their own paths.
+      if (have.provider === "antigravity" || have.provider === "proxy" || have.provider === "opencode" || !hasAppliedTargets(have)) continue;
       const slots = [...localSlotsAt(have.provider, place)];
       if (slots.some((local) => local.state === "settling" || local.state === "unreadable")) continue;
       const diskState = appliedEntryState(have);
@@ -520,20 +513,14 @@ export function createApplyPass(s: SyncShared) {
       const otherLocal = slots.some((local) =>
         (OWN_LOGIN_STATES.has(local.state) || local.state === "removed_from_account") && local.key !== have.source);
       const osStoreActive = Boolean(carryRow(have.provider).osStore?.(ctx));
-      const shadowedByOsStore = isAppliedShadowedByOsStore(have, marks, ctx)
+      const shadowedByOsStore = isAppliedShadowedByOsStore(have, ctx)
         || (diskState === "missing" && osStoreActive);
       if (!diskChanged && !otherLocal && !shadowedByOsStore) continue;
-      // Remove DAEX's untouched shadowed file OR inactive OpenCode credential row
-      // before dropping tracking, so DAEX sign-out never leaves synced credentials behind.
-      const needsCleanup = (shadowedByOsStore && diskState === "present")
-        || (Boolean(have.openCode) && (diskChanged || otherLocal));
-      if (needsCleanup) {
+      // Remove DAEX's untouched shadowed file before dropping tracking.
+      if (shadowedByOsStore && diskState === "present") {
         try {
-          const result = await removeApplied(have);
-          // For shadowed files, `kept > 0` means the file couldn't be removed cleanly.
-          // For OpenCode, `removeApplied` removes only DAEX's unchanged row id and leaves
-          // the user's new active row untouched; `kept` only increments if DAEX's row itself changed.
-          if (shadowedByOsStore && result.kept) {
+          const result = await removeApplied(have, ctx.homeDir, deps.adeDir);
+          if (result.kept) {
             deps.logger.warn("provider_login.remove_failed", { provider: have.provider, place, code: "EBUSY" });
             continue;
           }
@@ -581,14 +568,6 @@ export function createApplyPass(s: SyncShared) {
         // Gone: removal has nothing to take.
       }
     }
-    if (entry.openCode) {
-      const current = readOpenCodeCredentialValue(entry.openCode.dbPath, entry.openCode.id);
-      const hash = current && current !== "unreadable" ? shortHash(JSON.stringify(current)) : null;
-      if (hash && hash !== entry.openCode.valueHash) {
-        entry.openCode.valueHash = hash;
-        changed = true;
-      }
-    }
     if (entry.pi) {
       try {
         const current = JSON.parse(fs.readFileSync(entry.pi.authPath, "utf8")) as unknown;
@@ -625,16 +604,16 @@ export function createApplyPass(s: SyncShared) {
    * reads back empty). A sign-in the person made here, in the account or
    * not, always stays.
    */
-  function mayWriteDown(provider: ProviderLoginProvider, place: string, have: AppliedEntry | null, chosenHere = false): boolean {
-    return have ? appliedEntryUnchanged(have) && !signedInHere(provider, place) : noLoginHere(provider, place, chosenHere);
+  function mayWriteDown(provider: ProviderLoginProvider, place: string, have: AppliedEntry | null): boolean {
+    return have ? appliedEntryUnchanged(have) && !signedInHere(provider, place) : noLoginHere(provider, place);
   }
 
   /**
    * No sign-in at the place here: capture read every slot as signed out (not
    * settling, not unreadable), and the files read back empty.
    */
-  function noLoginHere(provider: ProviderLoginProvider, place: string, allowUnprobedAntigravity = false): boolean {
-    // A provider capture did not look at here (Antigravity in a Mac's Keychain), or one
+  function noLoginHere(provider: ProviderLoginProvider, place: string): boolean {
+    // A provider capture did not look at here, or one
     // whose login may sit in the OS keychain or keyring, is never "signed out".
     if (carryRow(provider).osStore?.(ctx)) return false;
     let looked = false;
@@ -650,12 +629,6 @@ export function createApplyPass(s: SyncShared) {
       looked = all.length > 0 && all.every((local) =>
         local.state !== "settling" && local.state !== "unreadable" && local.state !== "not_checked");
     }
-    // Headless Linux with no D-Bus session bus keeps keyring presence unknown
-    // (`null`) so background capture never deletes an Allowed copy; an explicit
-    // user switch (`chosenHere`) still installs when no keyring probe or file exists.
-    if (!looked && allowUnprobedAntigravity && provider === "antigravity" && !hasAntigravityKeyringProbe(ctx.env, ctx.platform)) {
-      looked = true;
-    }
     return looked && readBackLoginHashes(provider, piSlotOf(provider, place), ctx).length === 0;
   }
 
@@ -670,11 +643,9 @@ export function createApplyPass(s: SyncShared) {
   }
 
   /**
-   * Copilot's place on a cloud computer (G1): no file and no env variable.
-   * The token in use (the saved key, else the account's GitHub login) goes into
-   * the launch helper, which gives it only to Copilot processes at start.
-   * The applied entry keeps the source and hash only. True when the token in
-   * use here changed (Copilot restarts when idle).
+   * Maintain or clear a legacy Copilot key in the Cloud launch helper.
+   * The applied entry records only the source and hash. A change causes
+   * Copilot to restart when idle. OAuth grants never pass through here.
    */
   function applyCopilot(
     vault: ProviderLoginVault,
@@ -685,7 +656,7 @@ export function createApplyPass(s: SyncShared) {
     pickedBefore: string | null,
     noteSwitch: (provider: string, before: string | null, after: string) => void,
   ): boolean {
-    const token = want?.kind === "key" ? want.token : want ? copilotTokenOf(vault, want.key) : null;
+    const token = want?.kind === "key" ? want.token : null;
     if (!want || !token) {
       applyStates.set(place, { state: want ? "failed" : "none", key: want ? (want.kind === "key" ? "key" : want.key) : null });
       if (want) deps.logger.warn("provider_login.apply_failed", { provider: "copilot", place, reason: "nothing_to_write", code: null });
@@ -697,10 +668,9 @@ export function createApplyPass(s: SyncShared) {
       }
       return hadToken || Boolean(have);
     }
-    const github = want.kind === "key" && want.id === GITHUB_LOGIN_KEY_ID;
-    const pick = github ? GITHUB_LOGIN_KEY_ID : want.kind === "key" ? "key" : want.key;
+    const pick = want.kind === "key" ? "key" : want.key;
     const source = want.kind === "key" ? savedKeySource(want.id) : want.key;
-    applyStates.set(place, { state: want.kind === "key" && !github ? "key" : "applied", key: pick });
+    applyStates.set(place, { state: want.kind === "key" ? "key" : "applied", key: pick });
     const fresh = copilotCarriedHash() !== want.contentHash;
     if (!fresh && have?.source === source && have.contentHash === want.contentHash) return false;
     setCopilotCarriedToken({ token, hash: want.contentHash });
@@ -709,13 +679,6 @@ export function createApplyPass(s: SyncShared) {
     noteSwitch("copilot", pickedBefore, pick);
     deps.logger.info("provider_login.applied", { provider: "copilot", place, key: pick, accessOnly: false, renewalSafe: true });
     return fresh;
-  }
-
-  /** The GitHub token a carried Copilot sign-in holds (`parts.githubToken`), or null. Never logged. */
-  function copilotTokenOf(vault: ProviderLoginVault, key: string): string | null {
-    const payload = readProviderLoginPayload(vault.get(ACCOUNT_SCOPE_ALL, PROVIDER_LOGIN_VAULT_KIND, key));
-    const token = payload?.provider === "copilot" ? payload.parts?.githubToken : null;
-    return typeof token === "string" && token ? token : null;
   }
 
   /**
@@ -744,13 +707,14 @@ export function createApplyPass(s: SyncShared) {
     // The boot's env and the old Codex key file are a cloud computer's only.
     const takeover = policy.savedKeysAndEnv && !envTaken;
     if (takeover) {
-      envTaken = takeCloudSignInEnv(env);
+      envTaken = takeCloudSignInEnv(env, state);
       deps.logger.info("provider_login.env_taken", { names: Object.keys(envTaken) });
     }
     if (policy.savedKeysAndEnv && !state.applied.codex && !state.env.OPENAI_API_KEY) {
       // The Codex file the old cloud boot wrote from the computer's instance env: managed from now on.
       const bootKey = envTaken?.OPENAI_API_KEY;
-      const adopted = bootKey ? adoptOldCodexKeyFile(bootKey, ctx, now()) : null;
+      const legacyHash = bootKey ? shortHash(bootKey) : legacyCloudCodexKeyHash(env);
+      const adopted = legacyHash ? adoptOldCodexKeyFile(legacyHash, ctx, now()) : null;
       if (adopted) {
         state.applied.codex = adopted;
         deps.logger.info("provider_login.adopted", { provider: "codex", source: "old_cloud_boot" });
@@ -762,7 +726,11 @@ export function createApplyPass(s: SyncShared) {
     const marks = s.loadState(accountUserId);
     const marksBefore = JSON.stringify(marks);
     const changed = new Set<string>();
-    if (policy.down && captureRan) await pruneSupersededApplied(state, marks, providers, changed);
+    if (policy.down && captureRan) await pruneSupersededApplied(state, providers, changed);
+    if (state.chosen?.codex) delete state.chosen.codex;
+    if (state.chosen?.opencode) delete state.chosen.opencode;
+    if (state.chosen?.antigravity) delete state.chosen.antigravity;
+    if (state.chosen?.proxy) delete state.chosen.proxy;
     const wants = desiredPlaces(vault, setting, origin12, deviceId, state, marks);
     // ADE Cloud's pick changed for a provider (not a renewal, not the first pick here): its open chats say so (step 3d).
     const switches = new Map<string, NonNullable<ProviderLoginRestartOptions["switched"]>>();
@@ -778,8 +746,11 @@ export function createApplyPass(s: SyncShared) {
       if (providers && !providers.has(provider)) continue;
       let want = wants.get(place) ?? null;
       let have: AppliedEntry | null = state.applied[place] ?? null;
+      // This is an inert upgrade marker, never a copy to renew, apply or sign out.
+      if (have?.provider === "opencode" && !isSavedKeySource(have.source)) continue;
       const source = have ? rows.get(have.source) : undefined;
-      if (have && isOffHere(source)) {
+      const retired = provider === "codex" || provider === "antigravity" || provider === "proxy";
+      if (have && !retired && isOffHere(source)) {
         // Turned off on this computer: the copy leaves, after the account has the newest of it.
         if (have.owned && pending.has(have.source)) continue;
         // A sign-out everywhere leaves nothing in the account to know this login by, so it is read here first.
@@ -787,12 +758,8 @@ export function createApplyPass(s: SyncShared) {
         const { owned, accountHash: whose, source: key } = have;
         const loginsHere = () => readBackLogins(provider, have?.pi?.slot ?? null, ctx);
         const leaving = loginsHere().find((login) => loginHashes.includes(loginContentHash(login)));
-        if (!(await s.clearMirroredKeyring(provider, place))) {
-          applyStates.set(place, { state: "failed", key: have.source });
-          continue;
-        }
         try {
-          if ((await removeApplied(have)).kept) {
+          if ((await removeApplied(have, ctx.homeDir, deps.adeDir)).kept) {
             // The same login, written again: it leaves too. One renewed here a moment ago goes to the account first.
             const isOurs = (login: ParsedLogin) => loginHashes.includes(loginContentHash(login));
             const same = loginsHere().find((login) => isOurs(login) || (owned && whose === accountHash(login.account)));
@@ -837,7 +804,6 @@ export function createApplyPass(s: SyncShared) {
         // What the sync down wrote is gone, and nobody wrote another: the person signed out here. It stays signed out.
         if (!chosenHere && have && have.loginHashes.length && noLoginHere(provider, place)) {
           state.declined = { ...(state.declined ?? {}), [place]: now() };
-          if (provider === "codex" && source) jobs.codexAccounts?.keepOut(marks, accountIdentityOf("codex", metaFor(vault, source)?.account ?? null));
           deps.logger.info("provider_login.down_declined", { provider, place, reason: "signed_out_here" });
         }
         const outAt = chosenHere ? null : downDeclinedAt(state, marks, origin12, place);
@@ -845,12 +811,13 @@ export function createApplyPass(s: SyncShared) {
       }
       const pickedBefore = applyStates.get(place)?.key ?? (have ? (isSavedKeySource(have.source) ? "key" : have.source) : null);
       if (provider === "copilot") {
-        // A GitHub credential never comes down to an own computer.
+        // Local Copilot and GitHub CLI logins never sync down.
         if (policy.copilot && applyCopilot(vault, state, place, want, have, pickedBefore, noteSwitch)) changed.add(provider);
         continue;
       }
-      // Codex's and Qwen's saved keys go in their own files; every other saved key is an env variable only.
-      const fileLess = want?.kind === "key" && want.provider !== "codex" && want.provider !== "qwen";
+      // Qwen is the only saved key installed into a provider settings file.
+      // Old Codex and Gemini installations flow through removal below.
+      const fileLess = want?.kind === "key" && want.provider !== "qwen";
       if (!want || fileLess) {
         applyStates.set(place, { state: want ? "key" : "none", key: want ? "key" : null });
         if (!have) continue;
@@ -859,9 +826,11 @@ export function createApplyPass(s: SyncShared) {
         // pick), as the off switch for all does; ADE sign-out takes it. Only a
         // sign-out here (nothing at the place any more) forgets it, or a login
         // the person removed from DAEX ("Remove login": someone else's).
-        if (policy.down && !(captureRan && noLoginHere(provider, place)) && !removedOwnCopy(provider, have)) continue;
+        // Retired copies no longer have a capture probe. Remove only the
+        // unchanged file we installed, even on an own computer.
+        if (policy.down && !retired && !(captureRan && noLoginHere(provider, place)) && !removedOwnCopy(provider, have)) continue;
         try {
-          await removeApplied(have);
+          await removeCopy(have, place, want ? "key_in_use" : "not_in_use");
         } catch (error) {
           // One place that can't be cleaned (a file held open) never stops the others; the entry stays, so the next pass tries again.
           applyStates.set(place, { state: "failed", key: want ? "key" : null });
@@ -872,7 +841,6 @@ export function createApplyPass(s: SyncShared) {
         localStates.get(provider)?.delete(`applied:${place}`);
         changed.add(provider);
         if (want) noteSwitch(provider, pickedBefore, "key");
-        deps.logger.info("provider_login.removed", { provider, place, reason: want ? "key_in_use" : "not_in_use" });
         continue;
       }
       const wantSource = want.kind === "key" ? savedKeySource(want.id) : want.key;
@@ -904,7 +872,7 @@ export function createApplyPass(s: SyncShared) {
         continue;
       }
       const mayWrite = policy.down
-        ? captureRan && mayWriteDown(provider, place, have, chosenHere)
+        ? captureRan && mayWriteDown(provider, place, have)
         : captureRan ? mayOverwrite(provider, place, have) : mayOverwriteUnobserved(provider, place, have);
       if (!mayWrite) {
         applyStates.set(place, { state: "kept_local", key: want.kind === "key" ? "key" : want.key });
@@ -926,17 +894,11 @@ export function createApplyPass(s: SyncShared) {
         }
         continue;
       }
-      if (want.kind === "signin" && have) {
-        if (!(await s.clearMirroredKeyring(provider, place))) {
-          applyStates.set(place, { state: "failed", key: want.key });
-          continue;
-        }
-      }
       let result: Awaited<ReturnType<typeof applySignIn>>;
       if (want.kind === "key") {
         result = want.provider === "qwen"
           ? applyQwenKey(wantSource, want.token, ctx, have, now())
-          : applyCodexKey(wantSource, want.token, ctx, have, now());
+          : { ok: false, reason: "refused_path" };
       } else {
         const payload = readProviderLoginPayload(vault.get(ACCOUNT_SCOPE_ALL, PROVIDER_LOGIN_VAULT_KIND, want.key));
         result = payload && payload.provider === provider
@@ -957,22 +919,17 @@ export function createApplyPass(s: SyncShared) {
       }
       if (result.ok && signedOutSince()) {
         // Written while the sign-out ran: the old account's copy leaves again.
-        await removeApplied(result.entry).catch((error: unknown) => {
+        await removeApplied(result.entry, ctx.homeDir, deps.adeDir).catch((error: unknown) => {
           deps.logger.warn("provider_login.remove_failed", { provider, place, code: (error as NodeJS.ErrnoException)?.code ?? null });
         });
         return;
       }
       if (!result.ok) {
         applyStates.set(place, { state: "failed", key: want.kind === "key" ? "key" : want.key });
-        if (result.reason !== "not_installed" || !notInstalledLogged.has(place)) {
-          if (result.reason === "not_installed") notInstalledLogged.add(place);
-          deps.logger.warn("provider_login.apply_failed", { provider, place, reason: result.reason, code: result.code ?? null });
-        }
+        deps.logger.warn("provider_login.apply_failed", { provider, place, reason: result.reason, code: result.code ?? null });
         continue;
       }
-      notInstalledLogged.delete(place);
       state.applied[place] = result.entry;
-      if (provider === "antigravity" && marks.keychain?.antigravity) delete marks.keychain.antigravity;
       if (state.chosen?.[place]) delete state.chosen[place];
       if (state.declined?.[place] != null) delete state.declined[place];
       if (marks.offHere?.[wantSource]) delete marks.offHere[wantSource];
@@ -1003,10 +960,11 @@ export function createApplyPass(s: SyncShared) {
       for (const spec of SAVED_KEYS) {
         if (!savedKeyMatchesEnvPass(spec)) continue;
         const want = spec.provider ? wants.get(spec.provider) : null;
-        // Copilot's key never goes into the brain's env: the launch helper gives it to Copilot processes only (G1 Q3).
+        // Keep Copilot keys out of the brain's environment.
         // An old value apply set here leaves.
         // Qwen's key is only in Qwen's settings.json (`applyQwenKey`): never in the brain's env.
-        const token = spec.id === "copilot" || spec.id === "qwen" ? null
+        const token = spec.id === "copilot" || spec.id === "qwen"
+          || spec.id === "codex" || spec.id === "antigravity" || spec.id === "claude" ? null
           : spec.provider
             ? (want?.kind === "key" && want.id === spec.id ? want.token : null)
             : savedKeyToken(spec.id, vault);
@@ -1070,7 +1028,7 @@ export function createApplyPass(s: SyncShared) {
   /** The account sign-in apply wrote here that capture reads back as `contentHash`, or null. */
   function appliedSourceOf(contentHash: string): string | null {
     for (const entry of Object.values(s.appliedCache?.applied ?? {})) {
-      if (!isSavedKeySource(entry.source) && entry.loginHashes.includes(contentHash)) return entry.source;
+      if (entry.provider !== "opencode" && !isSavedKeySource(entry.source) && entry.loginHashes.includes(contentHash)) return entry.source;
     }
     return null;
   }

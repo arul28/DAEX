@@ -7,6 +7,279 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.160] - 2026-12-30
+
+DAEX 1.2.160 keeps every chat and CLI on the exact account or API key you picked, brings multi-account GitHub Copilot and clearer OpenCode billing across every client, and recovers interrupted DAEX Cloud CLI sign-ins cleanly.
+
+### New
+
+- Sign in with multiple GitHub accounts for GitHub Copilot across desktop, DAEX Web, iPhone and DAEX Cloud using the unified Add Account flow (#4287).
+- Separate OpenCode Zen Free from paid Console plans and per-computer accounts so free chats stay free and existing paid chats ask how you want to pay (#4288).
+- Bind chats, CLIs and DAEX Cloud launches to the exact account or API key you chose, and recover interrupted or timed-out Cloud CLI sign-ins on the same computer (#4290, #4296).
+- Toggle bulk GitHub branch deletion directly from the pinned Lanes actions (#4291).
+
+### Improved
+
+- DAEX Cloud recovery preserves chat and CLI history, lets you pick native CLI, Scout or automation billing routes, and checks key scope before handing off (#4278).
+- Connections stays responsive during slow sync reads without stacking requests and removes redundant update indicators (#4286, #4295).
+- Usage stats load without slowing down DAEX and skip duplicate history reads (#4282, #4284).
+- Lead startup checks skip ordinary chats for faster launches (#4294).
+- Approved simulator hosts are reused without repeated prompts (#4281).
+
+### Fixed
+
+- Keep account, API key and GitHub identity choices intact across reconnects, restores, forks, Copilot sessions and OpenCode recovery (#4290, #4296).
+- Keep unsaved edits in Files tied to their original local folder (#4289).
+- Keep active chats visible in Work and preserve subagent parents across pages (#4293).
+- Keep Work draft edits, attached images and personal New Chat or Browser dock drafts isolated and intact when saving or sending (#4270, #4272, #4273, #4275).
+- Reconnect remote Scout tools without requesting full history, and keep OpenCode helper transcripts and personal helper screenshots attached across restarts (#4276, #4277, #4279).
+- Explain missing key choices on older automation rules (#4283).
+- Keep the Mac Brain responsive while checking for a sync host, validate subagent transcript IDs, and keep Lead no-reply turns quiet (#4241, #4271, #4274).
+
+### iOS
+
+- Manage provider keys, GitHub Copilot accounts and OpenCode connections from iPhone, and recover retained DAEX Cloud CLI sign-ins directly from Work (#4287, #4288, #4290, #4296).
+- Keep queued messages in order behind older hosts, refresh expired computer metadata automatically, and keep drafts saved even when an attached picture cannot load (#4285, #4296).
+
+## [1.2.159] - 2026-12-29
+
+DAEX 1.2.159 lets you choose which computers can use each provider key, speeds up Expo previews on DAEX Cloud iPhone and keeps chat drafts on the computer you picked.
+
+### New
+
+- Choose which computers can use your Claude Code, Codex and Antigravity API keys, test a key and decide whether new chats can use it when you aren't signed in to that provider (#4260).
+- Preview Expo apps with custom native code on DAEX Cloud iPhone and use Fast Refresh for JavaScript changes (#4236).
+
+### Improved
+
+- On desktop and web, open Chat Actions > Schedule to see which event a chat is waiting for (#4223).
+- DAEX Cloud iPhone reuses compatible builds and can upload just the app and its dependencies from a large repository (#4236, #4237).
+- The Cloud iPhone usage card stays clear of the phone screen (#4240).
+- DAEX Web loads the current chat first and avoids reloading the project as you switch chats (#4251, #4262).
+- Models and computer status appear sooner when you start a thread on the web (#4257).
+- Attachments upload faster on the web, and retrying after a lost response keeps just one copy of the file (#4249).
+- Chats stay more responsive while DAEX restores history and updates the search index (#4261).
+- Work shows the Scout’s avatar next to each chat it starts (#4253).
+
+### Fixed
+
+- Chats wake up when a Codex helper finishes and keep tracking resumed OpenCode helpers after reconnecting (#4268).
+- Drafts and attachments stay with the computer you chose when you switch computers or reconnect (#4258).
+- Opening a chat shows its saved reasoning effort, and loading older messages keeps Chat Actions closed (#4223).
+- Lane deletion runs in the background again and handles branches renamed outside DAEX (#4255).
+- DAEX Web keeps new messages on screen and honors Cancel for queued messages and active turns (#4256).
+- If a background download fails after a site update, your web workspace stays open (#4250).
+- Search in Files on the web reports failures and recovers after reconnecting (#4252).
+- CLI commands from agents that use ACP run in the correct chat (#4253).
+- The standalone CLI can load agent SDKs in background workers (#4259).
+
+### iOS
+
+- Choose which computers can use a provider key from Settings on iPhone (#4260).
+- Open Chat Info to check, cancel or resume a wait for an event (#4223).
+- Pinned lane headers distinguish taps from long presses, and takeover prompts disappear when the parent chat is gone (#4248).
+
+### Windows
+
+- OpenCode starts without the delay that could make a chat time out at launch (#4254).
+- Windows can prepare a Cloud iPhone build ahead of time again (#4247).
+
+## [1.2.158] - 2026-12-29
+
+DAEX 1.2.158 brings per-computer sign-in for Antigravity and Codex across desktop, Web and iPhone, unlocks every DAEX Cloud iPhone capability on every plan, adds unified two-way workspace sync, and makes DAEX Web faster and sharper.
+
+### New
+
+- Sign in to Antigravity separately on each computer with browser sign-in on desktop, paste-code sign-in on remote computers, Web, iPhone and DAEX Cloud, and an optional Gemini API key for DAEX Cloud (#4214, #4226, #4233).
+- Sign in to Codex separately on each computer, including private terminal sign-in on DAEX Cloud, with per-computer Settings across desktop, Web and iPhone (#4202, #4208).
+- Unify cross-OS two-way workspace sync and lane-scoped borrowed runners across your computers and DAEX Cloud (#4209, #4230).
+- Use every DAEX Cloud iPhone capability on every plan, including Free, with per-second simulator credit billing and a separate monthly allowance for cloud install links and TestFlight builds (#4227).
+- DAEX Cloud Macs gain a side table and resilient builds that survive a full drive (#4224, #4228).
+- DAEX Free Models start on without asking first in the United States outside California when Global Privacy Control is off, and turning ads off keeps your drafted message in place with quick options to turn ads back on or pick another model (#4218).
+
+### Improved
+
+- Picking an agent gets it ready in the background and shows an initializing status while it prepares (#4221).
+- Simulators, emulators and the Cloud iPhone share one header row and one boot screen, and the Cloud iPhone streams direct WebRTC with faster boots, live build progress and a redesigned status card (#4219, #4222, #4229, #4234).
+- DAEX Web opens on the Twilight Sky theme by default, shows your cached lists immediately on reload, keeps your connection when switching projects and stops redrawing the whole page while typing (#4211, #4212, #4215).
+- Lead chats show a lighter footer, underline needs-you status and keep older helper failures in history (#4220, #4234).
+- Large git blobs are scanned for secrets on a worker thread so repositories stay responsive (#4231).
+
+### Fixed
+
+- Antigravity usage keeps showing remaining model pools when one pool reaches 0% (#4210).
+- DAEX Web keeps the prompt toolbar on screen, restores attached pictures and treats marked network first-load failures as waiting (#4213, #4225).
+- Proof captured by a helper on another computer now appears in the chat (#4216).
+- Cloud Macs wake faster and stop billing right after a stop, and lost Cloud iPhone job status responses recover without replaying jobs (#4203, #4217).
+- Unshown saved ads expire after 55 minutes so impressions count reliably (#4207).
+- Desktop reconnects to a Brain service that becomes ready after an installer timeout, and provider login IPC timeouts cover long-running actions (#4204, #4232).
+
+### iOS
+
+- Manage Antigravity and Codex sign-ins per computer in Settings, including optional DAEX Cloud Gemini keys (#4202, #4208, #4226, #4233).
+- Turning off Free Models ads keeps your typed message with quick buttons to turn ads back on, use OpenCode Zen or pick another model (#4218).
+- Simulators and Cloud iPhone share the unified header, boot screen and faster WebRTC live progress, and Lead chats underline needs-you status and show helper proof from other computers (#4216, #4219, #4220, #4222, #4227, #4234).
+
+### Windows
+
+- Claude SDK usage probes spawn off the Windows event loop to avoid stalls (#4206).
+
+## [1.2.157] - 2026-12-28
+
+DAEX 1.2.157 lets you connect custom OpenAI-compatible and API key providers from desktop, Web and iPhone, name individual models and pick tested keys directly in chat.
+
+### New
+
+- Open Settings, Providers and API keys to add an OpenAI-compatible endpoint, Anthropic, Gemini, Azure OpenAI, Ollama or LM Studio and choose which computers can use it (#4197).
+- Give individual models optional nicknames, test public endpoints before starting a computer and find tested models in the API keys category below GitHub Copilot in the model picker (#4197).
+- Sign in to Claude Code in a private terminal on the computer where the chat runs (#4170).
+- Start CLI sessions on DAEX Cloud and return to the terminal even while the computer sleeps (#4162).
+
+### Improved
+
+- Choose a computer in Claude Code settings to see its accounts and sign-in options (#4188).
+- Chat and CLI sessions share a prompt box, tools, Work Tools pane and approval cards (#4159, #4160).
+- You can see which chats a lane or Lead deletion will affect before confirming, and Lead activity stays calmer across phases (#4157, #4164).
+- Claude Code and Codex read live usage and rate limits directly from their own tools for the selected account (#4152, #4166, #4176).
+- Chat Actions shows the next pending wake for the conversation (#4184).
+- When your chosen Mac is busy, DAEX waits and resumes without asking you to pick it again (#4197).
+
+### Fixed
+
+- Closing the device picker keeps your previous selection, and choosing No stops pending work until you retry or pick another device (#4189, #4197).
+- Checking a remote computer's status no longer adds an extra device icon to the chat header (#4197).
+- Codex keeps accounts from different workspaces separate when they share an email address (#4186).
+- Scheduled CLI work follows the session when you move it to another computer (#4177).
+- A declined side question goes back into the original empty composer (#4187).
+- Long chats stay responsive when cached history or a download fails, and OpenCode drops obsolete rewind points without losing earlier turns (#4165, #4185).
+- DAEX Cloud retries iPhone packing when a source file disappears mid-archive (#4200).
+
+### iOS
+
+- Manage API keys from Settings and pick tested models under API keys right below GitHub Copilot, even when your computers are offline (#4197).
+- Lead chats keep related workers grouped and show fewer routine updates (#4168, #4189).
+- Chat history and proof stay available across computers on slow connections, and launch uses less main-thread stack (#4163, #4172).
+
+### Linux
+
+- Git process creation runs off the Brain event loop so Linux workspaces stay responsive (#4201).
+
+## [1.2.156] - 2026-12-28
+
+DAEX 1.2.156 makes DAEX Cloud backups more reliable, keeps your place in long chats and gives you clearer control over one-time approvals.
+
+### Improved
+
+- DAEX Cloud can back up a lane’s branch when its clean checkout is still on an earlier commit of that branch (#4144).
+- DAEX stays more responsive while searching files and loading project data (#4144).
+
+### Fixed
+
+- You can scroll back through a reply as it streams without losing your place (#4146).
+- Guests in shared lanes can approve a request once when that option is available, while lasting permissions stay with the owner (#4147).
+- Droid and OpenCode honor a typed refusal option even if you also selected an approval option (#4147).
+- DAEX recovers interrupted chats in the background during startup (#4147).
+- Closing a stale connection in DAEX Web no longer removes its replacement pairing or closes its tabs (#4147).
+- When DAEX keeps an oversized simulator recording, the proof explains why without exposing local filenames or decoder errors (#4148).
+
+### iOS
+
+- You can switch between requests that block work and optional questions without losing your draft (#4147).
+- Accept all approves eligible requests once and leaves requests that require lasting access pending (#4147).
+
+### Windows
+
+- Password setup explains what to do when Remote Desktop reports sign-in error 2055 (#4144).
+- A temporary background process can exit during repair without disconnecting its replacement (#4147).
+
+### Linux
+
+- Remote setup works with SSH servers that allow only one session at a time and can recover after an interrupted installation (#4144).
+
+## [1.2.155] - 2026-12-27
+
+DAEX 1.2.155 keeps your drafts safe on the web, makes long chat lists more responsive and restores access to remote lists after a project ID changes.
+
+### Improved
+
+- DAEX stays responsive while loading long chat lists and checking projects on other computers (#4141).
+
+### Fixed
+
+- DAEX Web keeps your draft when a computer rejects a chat setting or a background download needs a refresh (#4141).
+- Reopening a stale Claude conversation no longer marks the whole provider as unavailable (#4141).
+- Remote lane, session and pull request lists can recover when a project’s ID changes and the computer confirms the same checkout (#4141).
+- Android setup accepts the selected SDK licenses and shows completion for the right installation (#4141).
+
+### Windows
+
+- Claude account checks stay responsive while DAEX starts syncing skills (#4141).
+
+### Linux
+
+- Runtime installations and updates work in more restricted containers by keeping local file ownership (#4141).
+
+## [1.2.154] - 2026-12-27
+
+DAEX 1.2.154 introduces Leads. Give a Lead a goal and it can split up the work, coordinate agents across computers and bring their questions back to one chat. You can also choose which accounts agents use in each project and see exactly which chats a deletion affects.
+
+### New
+
+- If Home shows sample prompts before you open a project, choose one to fill the message box and edit it before sending (#4130).
+- Start a Lead from Work to coordinate several agents and follow their progress in one conversation (#3802).
+- Turn an existing chat into a Lead without starting the conversation over (#3973).
+- Choose which connected MCP accounts agents can use in each project (#4091).
+- Copy a link to a Settings page or an individual setting and share it with someone else (#4106).
+- See each chat before you delete a Lead, choose which chats to keep and retry only the parts that failed (#4123).
+- Choose from a larger catalog of free models and look for the Unlimited badge to see which ones normally leave your daily allowance untouched (#4110).
+- Ask a chat to let you know when a GitHub Actions run finishes (#3937).
+
+### Improved
+
+- What’s New highlights up to two pages per update, with all available pages in Help (#4131).
+- In Work, see separate counts for pull requests a chat is watching and shipping (#4128).
+- Get short updates from your Lead when a pull request opens or merges, even while other work continues (#4124).
+- See each request for input once in the nearest Lead’s chat, in the words of the agent that needs your answer (#4121).
+- See pictures from helpers on other computers in the Lead’s conversation (#4066).
+- Read a summary of a long command above the full command before you approve it (#4049).
+- Choose what happens to your chats and GitHub branch in the same Delete window for local and Cloud lanes (#4112).
+- Restore saved work from a deleted DAEX Cloud lane for up to 30 days in Settings under Deleted & Archived (#4065).
+- Choose among eight Linux computer sizes on DAEX Cloud (#4000).
+- See which chats and lanes use each Cloud computer and open them from Settings (#4061).
+- Find your project across computers under the same DAEX account (#4041).
+- Sign in to supported providers from Settings in DAEX Web using a DAEX Cloud computer (#4132).
+- Load the models available from a custom provider without typing their names (#4051).
+- Connect Linear and update Jira issues directly from DAEX Web (#4082).
+
+### Fixed
+
+- Low disk warnings open the affected computer’s settings and identify which drive needs space (#4129).
+- Leads can recover reports from interrupted helpers after a restart, including helpers in other projects or on other computers (#4124).
+- Keep your place in a long chat while a reply streams in (#4099).
+- Avoid duplicate Codex follow-ups and keep seeing Lead progress while the conversation is condensed (#4115).
+- Get a report when an agent’s pull request passes its checks, even while the agent keeps watching it (#4119).
+- Get a warning when a DAEX Cloud restore is incomplete or cleanup is blocked (#4127).
+- See a deleted Cloud lane marked as deleted instead of getting a request to fix its launch (#4103).
+- Open links to desktop-only settings in DAEX Web without landing on an empty page (#4118).
+- Use Settings before opening your first project and see which options need one (#4122).
+- Pressing Enter in chat no longer approves a deletion (#4074).
+
+### iOS
+
+- Browse What’s New on iPhone and iPad under Settings > General (#4131).
+- Call a Scout or chat by voice for up to ten minutes at a time (#3705).
+- Control Mac and Windows screens from the same iPhone Duo layout (#3778).
+- Open a Lead’s own menu and keep its crew together between tasks (#4096).
+- Choose a DAEX Cloud computer size on your phone and move between Standard and Full (#3941).
+- Keep Linear, Jira and saved chats with the right project across your computers (#4095).
+- Deleting a Lead or lane in one copy of a project leaves the other copy alone (#4001).
+
+### Windows
+
+- Restore a locked display without disconnecting another viewer’s virtual display (#3927).
+- Programs started by Claude no longer linger after a crash (#3836).
+- Run commands on another Windows computer and use pipes in Git Bash (#3795).
+
 ## [1.2.153] - 2026-12-24
 
 DAEX Cloud and chat reliability: wakes, backups, sign-ins, updates and starts that no longer get stuck, honest chat and helper states, sign-ins that survive a restart, Scouts with their own browser and screen, and live video of apps and browser tabs.
@@ -3236,7 +3509,14 @@ ADE is now DAEX. Existing projects, chats and the `ade` command keep working.
 
 - Initial public release.
 
-[Unreleased]: https://github.com/arul28/DAEX/compare/v1.2.153...HEAD
+[Unreleased]: https://github.com/arul28/DAEX/compare/v1.2.160...HEAD
+[1.2.160]: https://github.com/arul28/DAEX/compare/v1.2.159...v1.2.160
+[1.2.159]: https://github.com/arul28/DAEX/compare/v1.2.158...v1.2.159
+[1.2.158]: https://github.com/arul28/DAEX/compare/v1.2.157...v1.2.158
+[1.2.157]: https://github.com/arul28/DAEX/compare/v1.2.156...v1.2.157
+[1.2.156]: https://github.com/arul28/DAEX/compare/v1.2.155...v1.2.156
+[1.2.155]: https://github.com/arul28/DAEX/compare/v1.2.154...v1.2.155
+[1.2.154]: https://github.com/arul28/DAEX/compare/v1.2.153...v1.2.154
 [1.2.153]: https://github.com/arul28/DAEX/compare/v1.2.152...v1.2.153
 [1.2.152]: https://github.com/arul28/DAEX/compare/v1.2.151...v1.2.152
 [1.2.151]: https://github.com/arul28/DAEX/compare/v1.2.150...v1.2.151

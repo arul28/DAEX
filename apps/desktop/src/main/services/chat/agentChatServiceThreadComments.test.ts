@@ -4,10 +4,12 @@ import {
   createService,
   fs,
   installClaudeResponseFixture,
+  mockState,
   path,
   tmpRoot,
   waitForEvent,
 } from "./agentChatService.testHarness";
+import { formatChatMentionToken } from "../../../shared/chatMentions";
 import { formatThreadReviewBlock } from "../../../shared/threadComments";
 import { describe, expect, it, vi } from "vitest";
 
@@ -74,6 +76,50 @@ function createComment(service: Service, sessionId: string, clientId?: string) {
 }
 
 describe("thread comments riding a steer", () => {
+  it("settles a personal Codex review with a machine mention and image independently of background reports", async () => {
+    const events: AgentChatEventEnvelope[] = [];
+    const { service } = createService({ onEvent: (e: AgentChatEventEnvelope) => events.push(e) });
+    const { id: sessionId } = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.5" });
+    await service.sendMessage({ sessionId, text: "Start." }, { awaitDispatch: true });
+    const relay = (text: string) => service.steer({
+      sessionId, text, dispatchMode: "inline", metadata: { agentRelay: { fromSessionId: "crew" } },
+    });
+    const before = await relay("Running checks.");
+    const source = "ade-proof://11111111-2222-4333-8444-555555555555";
+    await service.createThreadComment({
+      sessionId, messageKey: "message:1", messageExcerpt: "Preview", body: "Check this",
+      anchor: { kind: "media", mediaKind: "image", source, label: "Preview", mediaIndex: 0 },
+    });
+    const image = { type: "image" as const, path: path.join(tmpRoot, "review.png") };
+    fs.writeFileSync(image.path, "synthetic");
+    const text = "Use " + formatChatMentionToken("machine", "desk") + " [Image #1]";
+    const args = {
+      sessionId, text, attachments: [image], dispatchMode: "inline" as const, includeThreadComments: true, clientSendId: "review-send",
+    };
+    const mine = await service.steerUserMessage(args);
+    const after = await relay("Checks done.");
+    const requests = () => mockState.codexRequestPayloads.filter((p) => p.method === "turn/steer");
+    const sent = requests()[1]!.params as { clientUserMessageId: string; input: unknown[] };
+    expect(sent.clientUserMessageId).toBe(mine.steerId);
+    expect(JSON.stringify(sent.input)).toContain(source);
+    expect(sent.input).toContainEqual(expect.objectContaining({ type: "localImage" }));
+    const item = (clientId: string) => ({ id: clientId, type: "userMessage", clientId, content: [] });
+    mockState.emitCodexPayload({ method: "item/started", params: { turnId: "turn-1", item: item(after.steerId) } });
+    mockState.emitCodexPayload({ method: "turn/completed", params: { turn: {
+      id: "turn-1", status: "completed", items: [item(mine.steerId), item(after.steerId)],
+    } } });
+    const latest = (id: string) => events.findLast(({ event }) => event.type === "user_message" && event.steerId === id)?.event;
+    await vi.waitFor(() => expect(latest(before.steerId)).toMatchObject({ deliveryState: "unconfirmed" }));
+    expect(latest(mine.steerId)).toMatchObject({
+      deliveryState: "processed", text: expect.stringContaining(source), displayText: text, attachments: [image],
+    });
+    expect(latest(after.steerId)).toMatchObject({ deliveryState: "processed" });
+    expect((await service.steerUserMessage(args)).steerId).toBe(mine.steerId);
+    expect(requests()).toHaveLength(3);
+    expect(mockState.codexRequestPayloads.filter((p) => p.method === "turn/start")).toHaveLength(1);
+    service.forceDisposeAll();
+  });
+
   it("puts the comments back when a full queue drops the steer", async () => {
     const { service, session, activeTurn, finishActiveTurn } = await startHeldClaudeTurn();
     // Fill Claude's pending-steer queue so the next steer is refused.

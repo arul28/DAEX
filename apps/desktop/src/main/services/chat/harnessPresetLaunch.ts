@@ -32,6 +32,10 @@ import fs from "node:fs";
 import path from "node:path";
 
 import {
+  matchesPresetAccount,
+  CLAUDE_NATIVE_ONLY,
+  CODEX_NATIVE_ONLY,
+  isHarnessPresetSubscriptionProvider,
   harnessBodyLabel,
   harnessSubagentInheritNote,
   harnessSubagentSameAsMain,
@@ -63,20 +67,21 @@ import {
   subagentLaunchModelIds,
 } from "./harnessPresetSubagents";
 import { isSafeIdentifier } from "../../../shared/safeIdentifier";
+import { decodeConnectionRoute, isConnectionRoute } from "../../../shared/connectionRoute";
 import { cliPresetGateReason } from "../../../shared/harnessPresetCliGate";
 import type { TrackedCliPresetLaunch } from "../../../shared/cliLaunch";
 import {
   isHarnessPresetBody,
   credentialStoreProviderForHarness,
 } from "../../../shared/harnessCredentialProviders";
-import type { ApiCredentialSummary } from "../../../shared/types/apiCredentials";
+import { nativeKeyProvider, type ApiCredentialSummary } from "../../../shared/types/apiCredentials";
+import { AdeExpectedError } from "../../../shared/expectedError";
+import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
 import { getApiCredentialKey, getApiCredentialSummary } from "../ai/apiKeyStore";
 import { noteLentLoginUse } from "../tools/agentToolDemand";
-import { resolveProviderInstanceForLaunch } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
-import { isBaseProviderInstance } from "../../../shared/types/providerInstances";
-import { codexConfigHome as defaultCodexHome } from "../shared/providerConfigHomes";
-import { codexLoginInKeyring } from "../ai/codexKeyringAuth";
-import { resolveMachineAdeDir } from "../../../../../ade-cli/src/services/projects/machineLayout";
+import { getMachineProviderInstanceStore, providerInstanceEnvPatch, resolveProviderInstanceForLaunch } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
+import { isBaseProviderInstance, type ProviderInstanceProvider } from "../../../shared/types/providerInstances";
+import { resolveMachineAdeDir } from "../../../shared/adeDirNames";
 import {
   isProxySubscriptionHarness,
   proxyEnvForSubscription,
@@ -99,6 +104,7 @@ import {
 import { readHarnessPresetsFromMachine } from "./harnessPresetSettings";
 import { buildKeySourceLaunch, guardedPrivateHomeWrite } from "./harnessKeySourceLaunch";
 import {
+  buildDirectConnectionLaunch,
   buildRouteLaunch,
   buildSubscriptionRouteLaunch,
   routeModelSpelling,
@@ -109,12 +115,15 @@ import {
   NON_ROUTABLE_KEY_PROVIDERS,
   decodeRoutePresetId,
   harnessAcceptsRoutes,
+  isOpenCodeHouseSource,
   isRoutePresetId,
   launchModelIdFor,
+  modelOnlyRunsInOpenCode,
   sourceModelIdFor,
   stripTrailingV1,
   type HarnessRoute,
 } from "../../../shared/harnessRoutes";
+import { decodeOpenCodeRegistryId } from "../../../shared/modelRegistry";
 
 import { resolveCredentialForLaunch } from "./harnessPresetCredentialCatalog";
 // The owner-only directory/file primitives live in the CLI's trusted-tools
@@ -166,6 +175,8 @@ export type HarnessPresetLaunchPlan = {
   claudeAgents?: Record<string, ClaudeBuiltinAgentOverride>;
   /** The preset-owned `CODEX_HOME` ADE created and wrote `config.toml` into. */
   codexConfigHome?: string;
+  /** Generated Codex `config.toml` content (used by dry preflight checks before writeConfig runs). */
+  codexConfigToml?: string;
   /** Provider block for OpenCode's config, when the preset is a key on OpenCode. */
   openCodeProvider?: HarnessPresetOpenCodeProvider;
   /** The ADE-owned OpenCode config file containing that provider block. */
@@ -191,7 +202,7 @@ export type HarnessPresetLaunchUnsupported = {
   status: "unsupported";
   presetId: string | null;
   provider: HarnessPresetBody | null;
-  /** One sentence, shown to the user. The chat falls back to native sign-in. */
+  /** One sentence, shown to the user. Explicit connection failures must stop launch. */
   unsupported: string;
   /** Set when a caller can fix the cause itself (`harnessLaunchPrepare` starts the proxy). */
   reasonCode?: RouteReasonCode;
@@ -212,7 +223,7 @@ export type HarnessPresetLaunchDeps = {
   resolveInstance?: (
     provider: string,
     instanceId: string | null | undefined,
-  ) => { id: string; provider: "claude" | "codex"; configHome: string } | null;
+  ) => { id: string; provider: "claude" | "codex"; configHome: string; account?: { email?: string; id?: string } } | null;
   /**
    * The proxy connection for one provider: port + shared api key + the login's
    * routing prefix. With an account id, only that account's lent login.
@@ -240,6 +251,21 @@ export { buildKeySourceLaunch, stripTrailingV1 };
 // ---------------------------------------------------------------------------
 
 
+/** Preserve the fallback signal so admission can reject a missing account. */
+export function resolveHarnessAccount(provider: ProviderInstanceProvider, instanceId?: string | null) {
+  return getMachineProviderInstanceStore().resolve(provider, instanceId);
+}
+
+/** Before a session exists, an unqualified Codex launch uses the machine's
+ * selected default. An explicit route (including the base account) wins. */
+export function harnessPreflightEnv(provider: string, routeEnv?: NodeJS.ProcessEnv, instanceId?: string): NodeJS.ProcessEnv {
+  if (!routeEnv && (provider === "codex" || (provider === "claude" && instanceId))) {
+    const { instance } = resolveHarnessAccount(provider, instanceId);
+    return { ...process.env, ...providerInstanceEnvPatch(instance) };
+  }
+  return { ...process.env, ...routeEnv };
+}
+
 /**
  * A plan's base without the subagent settings.
  *
@@ -262,6 +288,12 @@ export function resolveHarnessPresetForLaunch(
 ): HarnessPresetLaunchResult | null {
   const id = typeof presetId === "string" ? presetId.trim() : "";
   if (!id) return null;
+  // A generic preset lookup (including an exported shell environment) has
+  // no target harness against which to verify this selection.
+  if (isConnectionRoute(id)) {
+    return { status: "unsupported", presetId: id, provider: null,
+      unsupported: "Choose the API key and model in the harness that will run them." };
+  }
   // Refused before anything is read or written: an id that cannot name a
   // directory cannot name a preset either, and the answer must not depend on
   // the state of the disk.
@@ -474,7 +506,10 @@ export function resolveHarnessPresetPlan(
   const accountInstance = preset.source.kind === "account"
     ? (deps.resolveInstance ?? resolveProviderInstanceForLaunch)(preset.source.provider, preset.source.instanceId)
     : null;
-  if (preset.source.kind === "account" && !accountInstance) {
+  if (preset.source.kind === "account" && (!accountInstance
+    || accountInstance.provider !== preset.source.provider
+    || !matchesPresetAccount(preset.source, accountInstance.account)
+    || (preset.source.provider === "codex" && accountInstance.id !== preset.source.instanceId))) {
     return {
       status: "unsupported",
       presetId: preset.id,
@@ -482,13 +517,20 @@ export function resolveHarnessPresetPlan(
       unsupported: "The account this preset signs in with is no longer on this machine.",
     };
   }
-  // A Claude or Codex account in another harness runs on that account's own
-  // login, which ADE's proxy borrows (borrowedLogins.ts) in the branch below.
-  const borrowedAccount = accountInstance && accountInstance.provider !== harness
-    ? { provider: accountInstance.provider, instanceId: accountInstance.id }
-    : null;
+  // A saved route from an older client may still name a retired subscription.
+  const proxyProvider = accountInstance && accountInstance.provider !== harness
+    ? accountInstance.provider
+    : preset.source.kind === "subscription" ? preset.source.provider : null;
+  if (proxyProvider && !isHarnessPresetSubscriptionProvider(proxyProvider)) {
+    return {
+      status: "unsupported",
+      presetId: preset.id,
+      provider: harness,
+      unsupported: proxyProvider === "claude" ? CLAUDE_NATIVE_ONLY : CODEX_NATIVE_ONLY,
+    };
+  }
 
-  if (accountInstance && !borrowedAccount) {
+  if (accountInstance && !proxyProvider) {
     const extras = claudeExtras();
     /* A Codex account preset runs in that account's own CODEX_HOME, which ADE
        does not own: an `[agents]` block written there would follow the user
@@ -521,26 +563,11 @@ export function resolveHarnessPresetPlan(
     };
   }
 
-  // The login the proxy runs this preset on: another provider's account, or a
-  // subscription (an old Claude/Codex one runs on that provider's default account).
-  const lent: { provider: ProxySubscriptionProvider; instanceId: string | null } | null = borrowedAccount
-    ?? (preset.source.kind === "subscription" ? { provider: preset.source.provider, instanceId: null } : null);
-  if (lent) {
-    const subscriptionProvider = lent.provider;
-    const borrowedInstanceId = lent.instanceId;
-    // macOS only: elsewhere ADE reads Codex's keyring copy (codexKeyringAuth.ts).
-    const codexKeyringBlocksLending = (): boolean => {
-      if (subscriptionProvider !== "codex" || process.platform !== "darwin") return false;
-      const home = accountInstance && !isBaseProviderInstance(accountInstance)
-        ? accountInstance.configHome
-        : defaultCodexHome();
-      return codexLoginInKeyring(home);
-    };
+  if (proxyProvider) {
+    const subscriptionProvider = proxyProvider;
+    const borrowedInstanceId = accountInstance?.id ?? null;
     const unavailableMessage = (connection: ProxySubscriptionConnectionUnavailable | null): string => {
       if (connection?.reason === "proxy-stopped") return `${BRAND.NAME}'s proxy is stopped; start it and try again.`;
-      if (codexKeyringBlocksLending()) {
-        return `Codex keeps this login in the macOS Keychain, where only Codex can read it, so ${BRAND.NAME} cannot lend it to another harness. Set \`cli_auth_credentials_store = "file"\` in Codex's config.toml and sign in to Codex again.`;
-      }
       return borrowFailureMessage(subscriptionProvider);
     };
     const loginUnavailable = (
@@ -626,6 +653,7 @@ export function resolveHarnessPresetPlan(
     const env: Record<string, string> = { ...proxy.env, ...extras.env };
     const configureSubscriptionConfig = () => {
       let codexConfigHome: string | undefined;
+      let codexConfigToml: string | undefined;
       let openCodeProvider: HarnessPresetOpenCodeProvider | undefined;
       let openCodeConfigPath: string | undefined;
       if (proxy.codexConfigToml) {
@@ -634,11 +662,12 @@ export function resolveHarnessPresetPlan(
         // CODEX_HOME moves the whole directory, leaving the user's own sign-in
         // exactly where it was.
         codexConfigHome = presetConfigHome(adeHome, preset.id);
+        codexConfigToml = buildCodexProxyConfigToml(proxy.codexConfigToml, sourceSubagentLaunch);
         if (writeConfig) {
           ensurePrivateDirectory(codexConfigHome, security);
           writePrivateFile(
             path.join(codexConfigHome, "config.toml"),
-            buildCodexProxyConfigToml(proxy.codexConfigToml, sourceSubagentLaunch),
+            codexConfigToml,
             security,
           );
         }
@@ -672,7 +701,7 @@ export function resolveHarnessPresetPlan(
           : path.join(presetConfigHome(adeHome, preset.id), "opencode.json");
         env.OPENCODE_CONFIG = openCodeConfigPath;
       }
-      return { codexConfigHome, openCodeProvider, openCodeConfigPath };
+      return { codexConfigHome, codexConfigToml, openCodeProvider, openCodeConfigPath };
     };
     const guardedConfig = writeConfig
       ? guardedPrivateHomeWrite(configureSubscriptionConfig)
@@ -685,7 +714,7 @@ export function resolveHarnessPresetPlan(
         unsupported: guardedConfig.unsupported,
       };
     }
-    const { codexConfigHome, openCodeProvider, openCodeConfigPath } = guardedConfig.value;
+    const { codexConfigHome, codexConfigToml, openCodeProvider, openCodeConfigPath } = guardedConfig.value;
     return {
       ...base,
       ...sourceSubagentFields,
@@ -695,6 +724,7 @@ export function resolveHarnessPresetPlan(
       env,
       ...(extras.claudeAgents ? { claudeAgents: extras.claudeAgents } : {}),
       ...(codexConfigHome ? { codexConfigHome } : {}),
+      ...(codexConfigToml ? { codexConfigToml } : {}),
       ...(openCodeProvider ? { openCodeProvider } : {}),
       ...(openCodeConfigPath ? { openCodeConfigPath } : {}),
       ...(notes.length ? { notes } : {}),
@@ -702,6 +732,19 @@ export function resolveHarnessPresetPlan(
   }
 
   if (preset.source.kind === "opencode" && harness === "opencode") {
+    const model = launchModelIdFor(harness, preset.source, sourceModel);
+    const decoded = decodeOpenCodeRegistryId(model);
+    // Legacy sign-in presets cannot pin a Console key. Only Zen Free can
+    // use this native path for a house model, even with a full registry id.
+    if (isOpenCodeHouseSource(preset.source.providerId) || (decoded && isOpenCodeHouseSource(decoded.openCodeProviderId))) {
+      if (!decoded || decoded.openCodeProviderId !== preset.source.providerId.trim()
+        || !modelOnlyRunsInOpenCode(decoded.openCodeProviderId, decoded.openCodeModelId)) {
+        return {
+          status: "unsupported", provider: harness, presetId: preset.id,
+          unsupported: "Choose an OpenCode Console key for paid Zen or Go in Settings.",
+        };
+      }
+    }
     // OpenCode already holds this sign-in, and its agent models live in the
     // user's own config home — the one ADE deliberately never writes to. A
     // preset's subagent settings therefore have nowhere to go here; saying so
@@ -713,11 +756,24 @@ export function resolveHarnessPresetPlan(
     }
     return {
       ...withoutSubagentSettings(base),
-      model: launchModelIdFor(harness, preset.source, sourceModel),
+      model,
       env: {},
       route: { kind: "native" },
       ...(notes.length ? { notes } : {}),
     };
+  }
+
+  if (preset.source.kind === "key") {
+    const provider = preset.source.provider.trim() || credentialStoreProviderForHarness(harness);
+    if (isOpenCodeHouseSource(provider)) {
+      return { status: "unsupported", provider: harness, presetId: preset.id,
+        unsupported: "Choose an OpenCode Console key for paid Zen or Go in Settings." };
+    }
+    const summary = (deps.getCredentialSummary ?? getApiCredentialSummary)(provider, preset.source.credentialId.trim());
+    if (summary?.rejectedAt) {
+      return { status: "unsupported", provider: harness, presetId: preset.id,
+        unsupported: "Test or replace the rejected API key before using this preset." };
+    }
   }
 
   // A key that only signs its own tool in (a Copilot or Cursor key) keeps the
@@ -857,6 +913,46 @@ export function resolveHarnessPresetPlan(
   };
 }
 
+export type HarnessLaunchSelection = {
+  provider: string;
+  presetId?: string | null;
+  credentialId?: string | null;
+  instanceId?: string | null;
+  mode?: "chat" | "cli";
+  model?: string | null;
+};
+
+/** The asynchronous validator and synchronous materializer must agree on the payer. */
+export function connectionRouteForLaunch(args: HarnessLaunchSelection) {
+  const route = decodeConnectionRoute(args.presetId);
+  if (!route || route.harness !== args.provider || args.credentialId || args.instanceId
+    || (args.mode !== undefined && args.mode !== "chat" && args.mode !== "cli")
+    || (args.model != null && args.model !== route.model)) return null;
+  return route;
+}
+
+function resolveConnectionLaunch(
+  args: HarnessLaunchSelection,
+  deps: HarnessPresetLaunchDeps,
+): HarnessPresetLaunchResult {
+  const presetId = args.presetId ?? null;
+  const selection = connectionRouteForLaunch(args);
+  if (!presetId || !selection) {
+    return { status: "unsupported", presetId, provider: null,
+      unsupported: "This API key selection does not match the harness or model. Choose it again." };
+  }
+  const writeConfig = deps.writeConfig !== false;
+  const home = routeConfigHome(deps.adeHome ?? resolveMachineAdeDir(), routeConfigHomeId(presetId));
+  const built = runRouteBuild(writeConfig, () => buildDirectConnectionLaunch(
+    selection, args.mode ?? "chat", home, writeConfig,
+    { platform: deps.platform, aclRunner: deps.aclRunner, currentUser: deps.currentWindowsUser },
+  ));
+  const provider = selection.harness;
+  if (built.status === "unsupported") return { ...built, provider, presetId };
+  if (provider !== "copilot") touchConfigHome(home, writeConfig);
+  return { ...built, provider, presetId, passthroughModelId: true };
+}
+
 /**
  * The one entry point every launch site calls.
  *
@@ -870,14 +966,11 @@ export function resolveHarnessPresetPlan(
  * and the one that must cost nothing.
  */
 export function resolveLaunchBrain(
-  args: {
-    provider: string;
-    presetId?: string | null;
-    credentialId?: string | null;
-  },
+  args: HarnessLaunchSelection,
   deps: HarnessPresetLaunchDeps = {},
 ): HarnessPresetLaunchResult | null {
   const presetId = args.presetId?.trim();
+  if (isConnectionRoute(presetId)) return resolveConnectionLaunch(args, deps);
   if (presetId) return resolveHarnessPresetForLaunch(presetId, deps);
   const credentialId = args.credentialId?.trim();
   if (!credentialId) return null;
@@ -918,20 +1011,16 @@ function redactLaunchPreviewEnv(env: Record<string, string>): Record<string, str
  * CLI launch is forbidden to use.
  */
 export function previewHarnessLaunchPlan(
-  args: {
-    provider: string;
-    presetId?: string | null;
-    credentialId?: string | null;
-    mode?: "chat" | "cli";
-  },
+  args: HarnessLaunchSelection,
   deps: HarnessPresetLaunchDeps = {},
 ): HarnessPresetLaunchPreview {
-  const provider = args.provider.trim().toLowerCase();
   const presetId = args.presetId?.trim() || null;
+  const direct = isConnectionRoute(presetId);
+  const provider = direct ? args.provider : args.provider.trim().toLowerCase();
   const credentialId = args.credentialId?.trim() || null;
   const providerBody = isHarnessPresetBody(provider) ? provider : null;
 
-  if (args.mode === "cli" && (presetId || credentialId)) {
+  if (args.mode === "cli" && !direct && (presetId || credentialId)) {
     const gateReason = cliPresetGateReason(provider);
     if (gateReason) {
       return {
@@ -946,7 +1035,7 @@ export function previewHarnessLaunchPlan(
   }
 
   const result = resolveLaunchBrain(
-    { provider, presetId, credentialId },
+    { ...args, provider },
     { ...deps, writeConfig: false },
   );
   if (!result) {
@@ -984,20 +1073,44 @@ export type TrackedCliPresetResolution = {
   gateReason: string | null;
 };
 
+/** A missing Cloud route must not become a native subscription on restart. */
+export function cloudCliNeedsOriginalRoute(provider: string): boolean {
+  return (provider === "claude" || provider === "codex") && isAdeCloudComputer();
+}
+
 /** Resolve the preset handshake once for every tracked-CLI launch surface. */
 export function resolveTrackedCliPreset(
   provider: string,
-  args: { presetId?: string | null; credentialId?: string | null },
+  args: Omit<HarnessLaunchSelection, "provider" | "mode"> & { cloudKeyVersion?: string },
   deps: HarnessPresetLaunchDeps = {},
 ): TrackedCliPresetResolution | null {
   const presetId = args.presetId?.trim() || null;
   const credentialId = args.credentialId?.trim() || null;
+  // Check again on the synchronous path that builds the terminal environment.
+  // Login sync or a replacement may have run while the project was opening.
+  if (args.cloudKeyVersion !== undefined) {
+    const vendor = nativeKeyProvider(provider);
+    const key = vendor && !presetId && credentialId === "default"
+      ? (deps.getCredentialSummary ?? getApiCredentialSummary)(vendor, credentialId) : null;
+    if (!args.cloudKeyVersion || key?.source !== "store" || key.keyVersion !== args.cloudKeyVersion || key.rejectedAt || key.baseUrl) {
+      throw new Error("The chosen Cloud API key changed or is unavailable. Choose the key again to start this CLI session.");
+    }
+  }
   if (!presetId && !credentialId) return null;
 
-  const gateReason = cliPresetGateReason(provider);
+  const direct = isConnectionRoute(presetId);
+  const gateReason = direct ? null : cliPresetGateReason(provider);
   if (gateReason) return { preset: null, model: null, gateReason };
 
-  const plan = launchPlanOrNull(resolveLaunchBrain({ provider, presetId, credentialId }, deps));
+  const resolved = resolveLaunchBrain({ ...args, provider, mode: "cli" }, deps);
+  const plan = launchPlanOrNull(resolved);
+  if (!plan && args.cloudKeyVersion !== undefined) throw new Error("The chosen Cloud API key is unavailable. Check it in Providers.");
+  if (!plan && (direct || cloudCliNeedsOriginalRoute(provider))) {
+    // A stored choice can disappear while a terminal sleeps. Switching back
+    // to the computer's sign-in would change who pays without a new choice.
+    throw new AdeExpectedError(resolved?.status === "unsupported" ? resolved.unsupported
+      : "This CLI session’s sign-in is unavailable. Choose a sign-in in Providers.", "user");
+  }
   if (!plan) return null;
   return {
     preset: { env: plan.env, passthroughModelId: true },

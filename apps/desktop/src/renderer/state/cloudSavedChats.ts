@@ -14,10 +14,13 @@ import {
   type CloudChatMessageSettings,
 } from "../../../../account-directory/src/cloud/contract";
 import { isAccountAnsweredPin } from "../../shared/adeCloud/binding";
+import { decodeConnectionRoute, isConnectionRoute, isOpenCodeConnectionModel } from "../../shared/connectionRoute";
+import { hasBoundModelMention } from "../../shared/connectionRouteCapability";
 import { sendCarriesFiles } from "../../shared/adeCloud/chatQueue";
 import { captureError } from "../../shared/sentry/capture";
 import { BRAND } from "../../shared/brand";
 import { normalizeSessionLeadConfig } from "../../shared/lead";
+import { leadLineAtRest } from "../../shared/leadRestLine";
 import { normalizeSessionWorkGroup } from "../../shared/workGroups";
 import { isParentVisibleTranscriptEnvelope, parseAgentChatTranscript } from "../../shared/chatTranscript";
 import { codedError, parseCodedErrorMessage } from "../../shared/codedError";
@@ -52,6 +55,7 @@ import {
   writeCloudTranscriptDiskCache,
   type CloudTranscriptDiskCacheEntry,
 } from "./cloudTranscriptDiskCache";
+import { prefetchSavedChatProofs } from "./savedChatProofCache";
 
 /** Whether a store machine id is a saved chat's computer this window has no connection to. */
 export function isSavedChatsMachineId(machineId: string): boolean {
@@ -68,6 +72,7 @@ export const SAVED_CHAT_COMPUTER_GONE_MESSAGE = "This computer was deleted. Its 
  * computer refused for its move says it after (`withSavedChatReads`).
  */
 export const CHAT_MOVE_HOLDS_FILES_MESSAGE = "Files and comments can't go while this chat's computer moves. They stay here; send them once the move is done.";
+const BOUND_MENTION_UNSUPPORTED = `This chat’s computer couldn’t verify the mentioned account or key. Check that ${BRAND.NAME} is up to date there and try again.`;
 
 export type SavedChatLocation = {
   /** The machine the chat lives on now: a send goes there. */
@@ -173,8 +178,24 @@ export function cloudConnectionMachineKey(machineId: string): string | null {
 
 /** `pinKey\0sessionId` → the saved copy, filled by the sidebar's list read. */
 const locations = new Map<string, SavedChatLocation>();
+/** O(1) index of deleted machine target IDs → account machineKey (`goneSavedChatsMachineKey`). */
+const goneMachineKeyByMachineId = new Map<string, string>();
+/** Index of the first saved copy of each chat (`savedChatLocationForSession`). */
+const locationBySession = new Map<string, SavedChatLocation>();
 const locationKey = (pinKey: string, sessionId: string) => `${pinKey}\0${sessionId}`;
 const locationListeners = new Set<() => void>();
+
+/** Runs after each change of `locations`. */
+function rebuildLocationIndexes(): void {
+  goneMachineKeyByMachineId.clear();
+  locationBySession.clear();
+  for (const location of locations.values()) {
+    if (!locationBySession.has(location.chatId)) locationBySession.set(location.chatId, location);
+    if (location.computerGone && !goneMachineKeyByMachineId.has(location.machineId)) {
+      goneMachineKeyByMachineId.set(location.machineId, location.machineKey);
+    }
+  }
+}
 
 /** Calls the listener after each change of where the saved copies are: an open chat can be older than its copy's row. */
 export function subscribeSavedChatLocations(listener: () => void): () => void {
@@ -182,11 +203,16 @@ export function subscribeSavedChatLocations(listener: () => void): () => void {
   return () => locationListeners.delete(listener);
 }
 
-export function replaceSavedChatLocations(next: Array<{ pinKey: string; location: SavedChatLocation }>): void {
-  locations.clear();
+/** `keep`: which locations stay that `next` does not name, after a read that got only a part of the list. */
+export function replaceSavedChatLocations(next: Array<{ pinKey: string; location: SavedChatLocation }>, keep?: (location: SavedChatLocation) => boolean): void {
+  const named = new Set(next.map(({ location }) => location.chatId));
+  for (const [key, location] of locations) {
+    if (named.has(location.chatId) || !keep?.(location)) locations.delete(key);
+  }
   for (const { pinKey, location } of next) {
     locations.set(locationKey(pinKey, location.chatId), location.pinKey ? location : { ...location, pinKey });
   }
+  rebuildLocationIndexes();
   for (const listener of locationListeners) listener();
 }
 
@@ -202,6 +228,7 @@ export function registerSavedChatLocation(pinKey: string, location: SavedChatLoc
     }
   }
   locations.set(nextKey, location.pinKey ? location : { ...location, pinKey });
+  rebuildLocationIndexes();
   for (const listener of locationListeners) listener();
 }
 
@@ -216,6 +243,7 @@ export function patchSavedChatLocations(sessionIds: ReadonlySet<string>, patch: 
       });
     }
   }
+  rebuildLocationIndexes();
 }
 
 /** The saved copy for this chat on this pin, while its machine isn't connected. */
@@ -239,10 +267,134 @@ export function savedChatLocation(
 const answeredSavedCopies = new Map<string, SavedChatLocation>();
 const MAX_ANSWERED_SAVED_COPIES = 200;
 
+/**
+ * Bounded per-bridge RAM cache of saved-chat transcript pages (`bridge.read`).
+ * While a DAEX Cloud computer sleeps, its saved parts at a given `(lastSeq, updatedAt)`
+ * are immutable — caching them makes switching away and back or re-scrolling
+ * instant (0 ms) instead of re-fetching HTTPS pages every time. Keyed per bridge
+ * so isolated tests never share cache state, and cleared on account change.
+ */
+const SAVED_CHAT_PAGE_CACHE_MAX_ENTRIES = 64;
+const SAVED_CHAT_PAGE_CACHE_MAX_BYTES = 16 * 1024 * 1024;
+type CachedSavedChatPage = { page: CloudSavedChatPage; bytes: number; chatId: string };
+type SavedChatBridgePageCache = {
+  entries: Map<string, CachedSavedChatPage>;
+  inFlight: Map<string, { chatId: string; task: Promise<CloudSavedChatPage | null> }>;
+  generationByChat: Map<string, number>;
+  bytes: number;
+};
+let savedChatPageCachesByBridge = new WeakMap<SavedChatsBridge, SavedChatBridgePageCache>();
+
+function savedChatBridgeCache(bridge: SavedChatsBridge): SavedChatBridgePageCache {
+  let cache = savedChatPageCachesByBridge.get(bridge);
+  if (!cache) {
+    cache = { entries: new Map(), inFlight: new Map(), generationByChat: new Map(), bytes: 0 };
+    savedChatPageCachesByBridge.set(bridge, cache);
+  }
+  return cache;
+}
+
+function estimateSavedChatPageBytes(page: CloudSavedChatPage): number {
+  let chars = 0;
+  for (const part of page.parts) chars += part.text.length;
+  return chars * 2 + 256;
+}
+
+function invalidateSavedChatPageCacheForChat(bridge: SavedChatsBridge, chatId: string): void {
+  const cache = savedChatPageCachesByBridge.get(bridge);
+  if (!cache) return;
+  cache.generationByChat.set(chatId, (cache.generationByChat.get(chatId) ?? 0) + 1);
+  for (const [key, entry] of cache.entries) {
+    if (entry.chatId !== chatId) continue;
+    cache.entries.delete(key);
+    cache.bytes = Math.max(0, cache.bytes - entry.bytes);
+  }
+  for (const [key, pending] of cache.inFlight) {
+    if (pending.chatId === chatId) cache.inFlight.delete(key);
+  }
+}
+
+function isIndexedSavedChatLocation(location: SavedChatLocation): boolean {
+  const indexed = savedChatLocationForSession(location.chatId);
+  return indexed != null && indexed.readMachineKey === location.readMachineKey;
+}
+
+function readCachedSavedChatPage(
+  bridge: SavedChatsBridge,
+  location: SavedChatLocation,
+  before?: number | null,
+): Promise<CloudSavedChatPage | null> {
+  const lastSeq = typeof location.row.lastSeq === "number" ? location.row.lastSeq : 0;
+  const updatedAt = typeof location.row.updatedAt === "number" ? location.row.updatedAt : 0;
+  // Older parts (`before != null`) are immutable by sequence number. The latest
+  // page (`before == null`) is only cacheable when the live sidebar index still
+  // tracks this chat's `(lastSeq, updatedAt)` so newer uploads advance the key;
+  // unindexed `answeredSavedCopies` fallbacks and `0/0` synthetic rows always
+  // revalidate against `bridge.read`.
+  const cacheable = before != null
+    || ((lastSeq > 0 || updatedAt > 0) && isIndexedSavedChatLocation(location));
+  if (!cacheable) {
+    return bridge.read({
+      machineKey: location.readMachineKey,
+      chatId: location.chatId,
+    }).catch(logSavedChatReadFailure);
+  }
+  const cache = savedChatBridgeCache(bridge);
+  const key = `${location.readMachineKey}\0${location.chatId}\0${before ?? "latest"}\0${lastSeq}\0${updatedAt}`;
+  const hit = cache.entries.get(key);
+  if (hit) {
+    cache.entries.delete(key);
+    cache.entries.set(key, hit);
+    return Promise.resolve(hit.page);
+  }
+  const pending = cache.inFlight.get(key);
+  if (pending) return pending.task;
+  const startGeneration = cache.generationByChat.get(location.chatId) ?? 0;
+  const task = bridge.read({
+    machineKey: location.readMachineKey,
+    chatId: location.chatId,
+    ...(before != null ? { before } : {}),
+  })
+    .then((page) => {
+      if (
+        page
+        && page.parts.length > 0
+        && savedChatPageCachesByBridge.get(bridge) === cache
+        && (cache.generationByChat.get(location.chatId) ?? 0) === startGeneration
+      ) {
+        const bytes = estimateSavedChatPageBytes(page);
+        if (bytes <= SAVED_CHAT_PAGE_CACHE_MAX_BYTES) {
+          const prev = cache.entries.get(key);
+          if (prev) {
+            cache.entries.delete(key);
+            cache.bytes = Math.max(0, cache.bytes - prev.bytes);
+          }
+          cache.entries.set(key, { page, bytes, chatId: location.chatId });
+          cache.bytes += bytes;
+          for (const [oldestKey, oldest] of cache.entries) {
+            if (cache.entries.size <= SAVED_CHAT_PAGE_CACHE_MAX_ENTRIES && cache.bytes <= SAVED_CHAT_PAGE_CACHE_MAX_BYTES) break;
+            if (oldestKey === key) break;
+            cache.entries.delete(oldestKey);
+            cache.bytes = Math.max(0, cache.bytes - oldest.bytes);
+          }
+        }
+      }
+      return page;
+    })
+    .catch(logSavedChatReadFailure)
+    .finally(() => {
+      if (cache.inFlight.get(key)?.task === task) cache.inFlight.delete(key);
+    });
+  cache.inFlight.set(key, { chatId: location.chatId, task });
+  return task;
+}
+
 registerAccountOwnedCache("cloud: saved chats locations and picks", () => {
   replaceCloudConnectionTargets([]);
   locations.clear();
+  rebuildLocationIndexes();
   answeredSavedCopies.clear();
+  savedChatPageCachesByBridge = new WeakMap();
   queuedChatPicks.clear();
   sentChatPicks.clear();
 });
@@ -270,18 +422,12 @@ export function savedChatIdsForLanes(laneIds: ReadonlySet<string>): string[] {
  * not found"): the chat is the same on any machine that saved it.
  */
 export function savedChatLocationForSession(sessionId: string): SavedChatLocation | null {
-  for (const location of locations.values()) {
-    if (location.chatId === sessionId) return location;
-  }
-  return null;
+  return locationBySession.get(sessionId) ?? null;
 }
 
 /** The account key of a deleted computer whose saved chats show under a connection this window still has. */
 export function goneSavedChatsMachineKey(machineId: string): string | null {
-  for (const location of locations.values()) {
-    if (location.computerGone && location.machineId === machineId) return location.machineKey;
-  }
-  return null;
+  return goneMachineKeyByMachineId.get(machineId) ?? null;
 }
 
 /** The main process's refusal for a pin whose connection this window no longer has. */
@@ -307,6 +453,11 @@ export function savedChatSession(row: CloudSavedChatRow, computerGone = false, c
   const stopped = row.status === SAVED_CHAT_STOPPED_STATUS
     || (row.status === "active" && computerResting)
     || (waiting && computerGone);
+  const lead = normalizeSessionLeadConfig(row.lead);
+  // To show only: the row keeps the Lead's own words for a restore.
+  const statusNote = lead && (row.status !== "active" || computerResting)
+    ? leadLineAtRest(row, computerResting && !computerGone)
+    : row.statusNote;
   return {
     id: row.chatId,
     laneId: row.laneId ?? "unknown",
@@ -321,7 +472,9 @@ export function savedChatSession(row: CloudSavedChatRow, computerGone = false, c
     // row reads Stopped (the stopped phase), as that turn reads in the chat,
     // not Done.
     status: stopped ? "disposed" : "completed",
-    startedAt: activity,
+    // Its own start, so it keeps its place in the list; an older computer didn't save it.
+    startedAt: row.startedAt ?? activity,
+    ...(statusNote ? { statusNote } : {}),
     endedAt: activity,
     exitCode: null,
     transcriptPath: "",
@@ -338,7 +491,7 @@ export function savedChatSession(row: CloudSavedChatRow, computerGone = false, c
     // In its Workstream Group while its computer rests, beside the group's live chats.
     workGroup: normalizeSessionWorkGroup(row.workGroup),
     // Still a Lead at rest: it stays in Leads with its avatar, and its threads stay under it.
-    lead: normalizeSessionLeadConfig(row.lead),
+    lead,
     // It waits on the person's answer, which wakes its computer: Needs you, as live.
     ...(waiting && !computerGone ? { attentionSource: "provider_structured" as const } : {}),
     // Its computer saved it after a turn that died on an error: Failed, as live.
@@ -346,6 +499,7 @@ export function savedChatSession(row: CloudSavedChatRow, computerGone = false, c
     // A chat another chat started nests under it in Work, as it does live.
     ...(row.parentChatId && row.parentChatId !== row.chatId ? { orchestrationParentSessionId: row.parentChatId } : {}),
     ...(row.spawnKind === "subagent" || row.spawnKind === "peer" ? { spawnKind: row.spawnKind } : {}),
+    ...(row.spawnKind === "peer" && row.reportingTakenOver !== undefined ? { reportingTakenOver: row.reportingTakenOver } : {}),
   };
 }
 
@@ -364,7 +518,8 @@ export function savedChatLane(row: CloudSavedChatRow): LaneSummary {
     color: cloudLaneColorOf(row.laneColor),
     icon: null,
     tags: [],
-    createdAt: row.lastActivityAt ?? new Date(row.updatedAt).toISOString(),
+    // No copy says when its lane was made: a chat's start is the closest, and it does not move.
+    createdAt: row.startedAt ?? row.lastActivityAt ?? new Date(row.updatedAt).toISOString(),
   };
 }
 
@@ -504,10 +659,14 @@ function chatProviderForModel(modelId: string, scopeKey?: string): string | null
 
 /** The chat's agent once the picks apply: a picked model's own, else the saved row's. Null when neither is known. */
 export function pickedChatProvider(
-  row: Pick<CloudSavedChatRow, "provider">,
+  row: Pick<CloudSavedChatRow, "provider"> & { settings?: CloudSavedChatRow["settings"] },
   picks: { modelId?: string | null } | null,
   scopeKey?: string,
 ): string | null {
+  // A direct model is a raw provider ID. Even an exact registry hit can
+  // belong to a different agent from the one running this connection.
+  const route = decodeConnectionRoute(row.settings?.presetId);
+  if (route && (!picks?.modelId || picks.modelId === route.model)) return route.harness;
   return (picks?.modelId ? chatProviderForModel(picks.modelId, scopeKey) : null) ?? row.provider ?? null;
 }
 
@@ -548,6 +707,15 @@ function unsavedSentPicks(location: ChatPicksPlace): QueuedChatPicks[] {
   return (sentChatPicks.get(location.chatId) ?? [])
     .filter((sent) => savedAt < sent.sentAtMs && nowMs - sent.sentAtMs < SENT_PICKS_MAX_MS)
     .map((sent) => sent.picks);
+}
+
+/**
+ * A live summary with the effort picked while the chat rested: the computer
+ * can wake before the send that brings it, and the chat still runs on it.
+ */
+function withWaitingEffort<T extends AgentChatSessionSummary | null | undefined>(summary: T): T {
+  const effort = summary ? queuedChatPicks.get(summary.sessionId)?.reasoningEffort : undefined;
+  return summary && effort !== undefined ? { ...summary, reasoningEffort: effort } : summary;
 }
 
 /** A send carried the picks: drop them. */
@@ -620,8 +788,29 @@ const QUEUE_CARRIED_UPDATE_KEYS: ReadonlySet<string> = new Set([
   ...CONTROL_FIELDS,
 ]);
 
-function updateCarriedByQueue(args: AgentChatUpdateSessionArgs): boolean {
-  return Object.entries(args).every(([key, value]) => QUEUE_CARRIED_UPDATE_KEYS.has(key) || value === undefined);
+/** A saved copy cannot acknowledge a payer change. A queue can continue
+ * an existing direct route only at its original model and revision. */
+export function chatRouteNeedsComputer(
+  args: Partial<AgentChatUpdateSessionArgs>,
+  current?: {
+    presetId?: string | null; modelId?: string | null; provider?: string | null;
+    credentialId?: string | null; openCodeSelection?: unknown;
+  } | null,
+): boolean {
+  if (args.connection !== undefined || args.openCodeSelection !== undefined || args.connectionKeyVersion !== undefined
+    || args.cloudApiKey !== undefined || args.cloudKeyVersion !== undefined
+    || isConnectionRoute(args.presetId)
+    || (args.presetId !== undefined && args.presetId !== (current?.presetId ?? null))) return true;
+  const model = decodeConnectionRoute(current?.presetId)?.model ?? current?.modelId;
+  if (!args.modelId || args.modelId === model) return false;
+  return Boolean(isConnectionRoute(current?.presetId) || current?.openCodeSelection
+    || isOpenCodeConnectionModel(model) || isOpenCodeConnectionModel(args.modelId)
+    || (current?.credentialId && chatProviderForModel(args.modelId) !== current.provider));
+}
+
+function updateCarriedByQueue(args: AgentChatUpdateSessionArgs, row: CloudSavedChatRow): boolean {
+  return !chatRouteNeedsComputer(args, { ...row.settings, provider: row.provider, modelId: row.settings?.modelId ?? row.model })
+    && Object.entries(args).every(([key, value]) => QUEUE_CARRIED_UPDATE_KEYS.has(key) || value === undefined);
 }
 
 /**
@@ -641,7 +830,9 @@ export function picksChangeAccessLevel(
   const controls = controlPicksOf(picks);
   if (!ACCESS_CONTROL_FIELDS.some((key) => controls[key] !== undefined)) return false;
   const from = row.provider ?? null;
-  const to = picks.modelId ? chatProviderForModel(picks.modelId, scopeKey) : from;
+  const to = picks.modelId
+    ? isConnectionRoute(row.settings?.presetId) ? decodeConnectionRoute(row.settings?.presetId)?.harness : chatProviderForModel(picks.modelId, scopeKey)
+    : from;
   if (!from || !to) return true;
   const switched: SessionPermissionFields = { ...(savedChatSettingsSummaryFields({ settings: row.settings ?? null }) as SessionPermissionFields), provider: to };
   if (to !== from) capPermissionsForProviderSwitch(switched, from);
@@ -732,6 +923,12 @@ function notePicks(chatId: string, args: AgentChatUpdateSessionArgs): QueuedChat
 function sessionControlsOf(controls: Pick<QueuedChatPicks, ControlField>): Omit<Pick<QueuedChatPicks, ControlField>, "cursorConfigValues"> & { cursorConfigValues?: NonNullable<QueuedChatPicks["cursorConfigValues"]> } {
   const { cursorConfigValues, ...rest } = controls;
   return { ...rest, ...(cursorConfigValues ? { cursorConfigValues } : {}) };
+}
+
+const savedCopySummaries = new WeakSet<AgentChatSessionSummary>();
+/** Whether a `getSummary` answer came from the saved copy: the chat's computer did not say it. */
+export function isSavedCopySummary(summary: AgentChatSessionSummary): boolean {
+  return savedCopySummaries.has(summary);
 }
 
 /** The chat as its saved copy knows it, with the picks the next send carries (`notePicks` stored them). */
@@ -1136,6 +1333,9 @@ export function withSavedChatReads(
     if (refusedForMove(settled.error)) {
       throw moveRefusal(sendCarriesFiles(args) ? CHAT_MOVE_HOLDS_FILES_MESSAGE : personErrorText(settled.error));
     }
+    // The queue also returns "unsupported" when the host cannot check a
+    // connection. Never translate that refusal into a wake and direct retry.
+    if (hasBoundModelMention(args.text)) throw new Error(BOUND_MENTION_UNSUPPORTED);
     // Refused before leaving, or explicitly refused while going to sleep
     // (`refusedForSleep`) when the queue can't take this send (thread comments,
     // files, an older server): wake the computer and retry once; if wake fails
@@ -1198,7 +1398,8 @@ export function withSavedChatReads(
       // Never dial or wake a resting/sleeping DAEX Cloud computer for a read.
       if (locate(args.sessionId, pin) || (isCloudPin(pin) && !machineOnline(pin.targetId))) return null;
       if (typeof api.openBundle !== "function") return null;
-      return api.openBundle(args, pin);
+      const bundle = await api.openBundle(args, pin);
+      return bundle?.summary ? { ...bundle, summary: withWaitingEffort(bundle.summary) } : bundle;
     },
     // A subagent of a resting chat: its own saved copy, read under the parent's key. It wakes nothing.
     getSubagentTranscript: async (args, pin) => {
@@ -1213,12 +1414,19 @@ export function withSavedChatReads(
     },
     getEventHistory: async (args, pin) => {
       const saved = async (location: SavedChatLocation) => {
-        const page = await bridge.read({ machineKey: location.readMachineKey, chatId: location.chatId }).catch(logSavedChatReadFailure);
+        const page = await readCachedSavedChatPage(bridge, location);
         if (!page) return { sessionId: args.sessionId, events: [], truncated: false, sessionFound: true, hasOlderHistory: false, unavailable: true } satisfies AgentChatEventHistorySnapshot;
         const resolvedLocation = page.chat ? { ...location, row: { ...location.row, ...page.chat } } : location;
         noteSavedCopyAnswered(resolvedLocation);
         const snapshot = savedChatSnapshot(page, args.sessionId);
         if (snapshot.events.length > 0) {
+          prefetchSavedChatProofs({
+            machineKey: resolvedLocation.readMachineKey,
+            chatId: resolvedLocation.chatId,
+            events: snapshot.events,
+            readProof: bridge.readProof,
+            tag: !resolvedLocation.computerGone && machineOnline(resolvedLocation.machineId) ? "up" : "rest",
+          });
           const model = cachedModelFromSessionSummary(savedChatSummary(resolvedLocation));
           const existingDisk = peekCloudTranscriptDiskCache(args.sessionId);
           if (shouldSeedDiskCacheFromSaved(existingDisk, snapshot, resolvedLocation)) {
@@ -1248,10 +1456,20 @@ export function withSavedChatReads(
       const part = savedCopyPartOf(args.beforeOffset);
       const unavailable = { sessionId: args.sessionId, events: [], startOffset: args.beforeOffset, hasMore: false, sessionFound: true, unavailable: true } satisfies AgentChatEventHistoryPage;
       const saved = async (location: SavedChatLocation) => {
-        const page = await bridge.read({ machineKey: location.readMachineKey, chatId: location.chatId, ...(part != null ? { before: part } : {}) }).catch(logSavedChatReadFailure);
+        const page = await readCachedSavedChatPage(bridge, location, part);
         if (!page) return unavailable;
         noteSavedCopyAnswered(location);
-        return savedChatHistoryPage(page, args.sessionId);
+        const historyPage = savedChatHistoryPage(page, args.sessionId);
+        if (historyPage.events.length > 0) {
+          prefetchSavedChatProofs({
+            machineKey: location.readMachineKey,
+            chatId: location.chatId,
+            events: historyPage.events,
+            readProof: bridge.readProof,
+            tag: !location.computerGone && machineOnline(location.machineId) ? "up" : "rest",
+          });
+        }
+        return historyPage;
       };
       if (part != null) {
         const location = fallbackSavedLocation(args.sessionId, pin);
@@ -1264,6 +1482,11 @@ export function withSavedChatReads(
     },
     getSummary: async (args, pin) => {
       const savedOrCachedSummary = (location: SavedChatLocation): AgentChatSessionSummary => {
+        const summary = newestSavedSummary(location);
+        savedCopySummaries.add(summary);
+        return summary;
+      };
+      const newestSavedSummary = (location: SavedChatLocation): AgentChatSessionSummary => {
         // A row the account never saved (`updatedAt` 0) knows at most the launch: this device's copy is newer.
         if (location.row.updatedAt > 0 && (location.row.model || location.row.provider || location.row.title)) {
           return savedChatSummary(location);
@@ -1274,12 +1497,14 @@ export function withSavedChatReads(
       const location = locateOrOfflineCloud(args.sessionId, pin);
       return location
         ? savedOrCachedSummary(location)
-        : readOr(args.sessionId, pin, () => api.getSummary(args, pin), async (gone) => savedOrCachedSummary(gone));
+        : readOr(args.sessionId, pin, async () => withWaitingEffort(await api.getSummary(args, pin)), async (gone) => savedOrCachedSummary(gone));
     },
     send: (args, pin) => withMoveSentence(async () => {
+      invalidateSavedChatPageCacheForChat(bridge, args.sessionId);
       const resolveMovedKey = (match: { laneId?: string | null; fromInstanceId?: string | null; machineKey?: string | null }) =>
         reach?.movedMachineKeyFor?.(match) ?? movedCloudLaneLookup?.(match) ?? null;
-      const location = locate(args.sessionId, pin);
+      const bound = hasBoundModelMention(args.text);
+      const location = bound ? locateOrOfflineCloud(args.sessionId, pin) : locate(args.sessionId, pin);
       if (location?.computerGone) {
         const movedKey = resolveMovedKey({ laneId: location.row.laneId ?? null, fromInstanceId: location.row.instanceId, machineKey: location.machineKey });
         if (movedKey && reach?.queueSend && await reach.queueSend({ machineKey: movedKey, chatId: location.chatId, pinKey: location.pinKey ?? pin?.key, row: location.row }, args) === "sent") {
@@ -1292,12 +1517,18 @@ export function withSavedChatReads(
       // So is an ADE Cloud computer this window has a connection to that went
       // to sleep: a plain send through the connection only dials, which an
       // asleep computer does not answer.
+      if (bound && location && !reach) throw new Error(BOUND_MENTION_UNSUPPORTED);
       if (!location || !reach || !(isSavedChatsMachineId(location.machineId) || isCloudConnectionTarget(location.machineId))) {
         // Picks made while the chat rested reach it before this send.
-        await applyDirectSendPicks(args.sessionId, location, (picks) => wakeOnRefusal(pin, args.sessionId, (callPin) => api.updateSession({ sessionId: args.sessionId, ...picks }, callPin), true), pin?.key);
+        await applyDirectSendPicks(args.sessionId, location, (picks) => {
+          const update = { sessionId: args.sessionId, ...picks };
+          return bound ? api.updateSession(update, pin)
+            : wakeOnRefusal(pin, args.sessionId, (callPin) => api.updateSession(update, callPin), true);
+        }, pin?.key);
         const target = args.clientSendId && reach?.queueSend ? cloudConnectionQueueTarget(pin, args.sessionId) : null;
         if (!target || !reach?.queueSend) {
           try {
+            if (bound) return await sendDirect(args, pin);
             return await wakeOnRefusal(pin, args.sessionId, (callPin) => sendDirect(args, callPin));
           } catch (error) {
             if (goneConnection(error) && pin?.kind === "remote" && reach?.queueSend) {
@@ -1317,6 +1548,7 @@ export function withSavedChatReads(
       // The account's queue keeps the message and wakes the computer; the
       // send never waits for the computer to come up.
       if (reach.queueSend && await reach.queueSend(location, args) === "sent") return;
+      if (bound) throw new Error(BOUND_MENTION_UNSUPPORTED);
       // A direct send (thread comments, files, an older server): the picks the
       // queue would have carried reach the chat first. Reuse a pin just woken
       // for this send's hand-over, and retry once if the computer refused
@@ -1347,20 +1579,21 @@ export function withSavedChatReads(
       // carries them, so metadata/settings updates on a resting cloud chat
       // NEVER wake the computer.
       if (isRestingCloud) {
-        if (updateCarriedByQueue(args)) {
+        if (updateCarriedByQueue(args, location.row)) {
           notePicks(location.chatId, args);
           return savedChatSessionAfterPick(location);
         }
         const title = args.title?.trim();
         if (title && editAtRest && Object.keys(args).every((key) => key === "sessionId" || key === "title" || key === "manuallyNamed")) {
+          invalidateSavedChatPageCacheForChat(bridge, args.sessionId);
           await editAtRest(location, pin, { title });
           return { ...savedChatSessionAfterPick(location), title };
         }
         throw new Error(`This chat's ${BRAND.CLOUD_NAME} computer is asleep. Wake it or send a message before changing chat details.`);
       }
-      // This change reaches the computer now: older waiting picks of the same keys must not follow it.
+      const applied = await api.updateSession(args, pin);
       dropPicksSetBy(args.sessionId, args);
-      return api.updateSession(args, pin);
+      return applied;
     },
     // A message typed while a turn reads running. It names the turn it may
     // join, so after the wake it goes in once or is refused, never twice.
@@ -1380,10 +1613,17 @@ export function withSavedChatReads(
     },
     // An answer to a card in a saved copy wakes the chat's computer, which
     // kept the card. It goes once: a second answer finds no card.
-    respondToInput: async (args, pin) => forSend(args.sessionId, pin, (callPin) => api.respondToInput(args, callPin), false),
+    respondToInput: async (args, pin) => {
+      invalidateSavedChatPageCacheForChat(bridge, args.sessionId);
+      return forSend(args.sessionId, pin, (callPin) => api.respondToInput(args, callPin), false);
+    },
     // Messaging a subagent on a sleeping cloud computer wakes it before delivery.
-    messageSubagent: async (args, pin) => forSend(args.sessionId, pin, (callPin) => api.messageSubagent(args, callPin), false),
+    messageSubagent: async (args, pin) => {
+      invalidateSavedChatPageCacheForChat(bridge, args.sessionId);
+      return forSend(args.sessionId, pin, (callPin) => api.messageSubagent(args, callPin), false);
+    },
     delete: async (args, pin) => {
+      invalidateSavedChatPageCacheForChat(bridge, args.sessionId);
       const location = locateOrOfflineCloud(args.sessionId, pin);
       if (!location || !editAtRest) return api.delete(args, pin);
       await editAtRest(location, pin, { deleted: true });
@@ -1424,6 +1664,42 @@ export function withSavedChatReads(
     has: (_target, property) => Object.hasOwn(savedReads, property) || Reflect.has(api, property),
   });
   sendReaches.set(wrappedApi, forSend);
+  // Only an actual Send or Retry can wake a computer for a switch. Use
+  // the underlying API on the reached pin even while the sidebar still
+  // reads the saved copy. Never race this send against the account queue,
+  // whose last saved route may still belong to a different payer.
+  routeUpdates.set(wrappedApi, async (args, pin, confirm, beforeUpdate) => {
+    const { sessionId } = args;
+    const location = locateOrOfflineCloud(sessionId, pin);
+    const waiting = queuedChatPicks.get(sessionId);
+    const earlier = sentChatPicks.get(sessionId)?.slice();
+    const live = await forSend(sessionId, pin, async (target) => {
+      if (target.kind !== "remote" || isAccountAnsweredPin(target)) {
+        throw new Error("Couldn’t reach this chat’s computer to confirm the account or key. Try sending again.");
+      }
+      // The user can take the message back while this computer wakes.
+      beforeUpdate?.();
+      const applied = await api.updateSession(args, target);
+      confirm(applied);
+      return target;
+    }, false);
+    // A native switch intentionally omits presetId. Neither a pending
+    // preset nor a previous send's model may undo the confirmed switch.
+    if (queuedChatPicks.get(sessionId) === waiting) {
+      dropPicksSetBy(sessionId, { ...args, modelId: "", presetId: null });
+    }
+    for (const sent of earlier ?? []) {
+      delete sent.picks.modelId;
+      delete sent.picks.presetId;
+    }
+    return async (message) => {
+      if (message.sessionId !== sessionId) throw new Error("The selected chat changed. Try sending again.");
+      invalidateSavedChatPageCacheForChat(bridge, sessionId);
+      const result = await withMoveSentence(() => sendDirect(message, live));
+      if (location) reach?.reached(location);
+      return result;
+    };
+  });
   return wrappedApi;
 }
 
@@ -1444,6 +1720,18 @@ export type ChatSendReach = <T>(
 ) => Promise<T>;
 
 const sendReaches = new WeakMap<object, ChatSendReach>();
+
+type ChatRouteUpdate = (
+  update: AgentChatUpdateSessionArgs,
+  pin: OpenProjectBinding,
+  confirm: (session: Awaited<ReturnType<AgentChatApi["updateSession"]>>) => void,
+  beforeUpdate?: () => void,
+) => Promise<AgentChatApi["send"]>;
+const routeUpdates = new WeakMap<object, ChatRouteUpdate>();
+
+export function chatRouteUpdateForSend(api: AgentChatApi): ChatRouteUpdate | undefined {
+  return routeUpdates.get(api);
+}
 
 /** The send reach of a pane's chat API (`withSavedChatReads`), or null for an API without one. */
 export function chatSendReach(api: AgentChatApi | null | undefined): ChatSendReach | null {

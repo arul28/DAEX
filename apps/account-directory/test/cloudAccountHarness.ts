@@ -1,7 +1,9 @@
+import { encodeConnectionRoute } from "../../desktop/src/shared/connectionRoute";
 import { vi } from "vitest";
-import { MOVE_RECEIVED_COMMAND, MOVE_SERVED_COMMAND } from "../src/cloud/computerCommands";
+import { MOVE_RECEIVED_COMMAND, MOVE_SERVED_COMMAND, MOVE_STILL_HELD_COMMAND } from "../src/cloud/computerCommands";
 import { runCloudMinuteCron } from "../src/cloud/cron";
 import { handleCloudRequest } from "../src/cloud/routes";
+import { sealJson, userKeys } from "../src/cloud/seal";
 import type { CloudEnv } from "../src/cloud/store";
 import { ISSUER, jwksEndpoint, OAUTH_CLIENT_ID } from "./jwks";
 import { sqliteD1 } from "./sqliteD1";
@@ -39,8 +41,10 @@ export function fakeNetwork() {
   const after: Array<{ match: RegExp; run: () => Promise<void> | void }> = [];
   /** A computer's shell, when a test gives it one: what each command prints (else exit 0, nothing). */
   // Both ends of a move count the same files, unless a test's shell says otherwise.
-  const MOVE_COUNTS: Record<string, string> = { [MOVE_SERVED_COMMAND]: '{"entries":3,"code":0,"errors":[]}', [MOVE_RECEIVED_COMMAND]: "3" };
-  const hooks: { exec: ((id: string, command: string) => { exit_code: number; stdout: string } | null) | null } = { exec: null };
+  const MOVE_COUNTS: Record<string, string> = { [MOVE_SERVED_COMMAND]: '{"entries":3,"code":0,"errors":[]}', [MOVE_STILL_HELD_COMMAND]: '{"entries":3,"code":0}', [MOVE_RECEIVED_COMMAND]: "3" };
+  type Shell = (id: string, command: string) => { exit_code: number; stdout: string } | null;
+  /** `brain`: what the DAEX on a computer does when a test's own shell doesn't say (`buildCloudHarness`). */
+  const hooks: { exec: Shell | null; brain: Shell | null; restedAt: (id: string) => number | null } = { exec: null, brain: null, restedAt: () => null };
 
   const instanceJson = (instance: FakeInstance) => ({ ...instance, resources: instance.resources ?? { cpu: 2, memory: 4, disk: 4 } });
   const reply = (body: unknown, status = 200) => new Response(body === null ? null : JSON.stringify(body), { status });
@@ -95,7 +99,7 @@ export function fakeNetwork() {
       instances.set(made.id, made);
       return reply(instanceJson(made), 201);
     }
-    const match = rest.match(/^\/instances\/([^/]+)(?:\/([a-z-]+))?$/);
+    const match = rest.match(/^\/instances\/([^/?]+)(?:\/([a-z-]+))?(?:\?|$)/);
     if (!match) return reply({ error: { code: "not_found" } }, 404);
     const [, id, action] = match as unknown as [string, string, string | undefined];
     const instance = instances.get(id);
@@ -104,14 +108,14 @@ export function fakeNetwork() {
       instances.set(made.id, made);
       return reply(instanceJson(made), 201);
     }
-    if (method === "GET" && action === "events") return reply({ events: [] });
+    if (method === "GET" && action === "events") return reply({ events: [{ type: "instance.slept", at: Math.ceil((hooks.restedAt(id) ?? Date.now()) / 60_000) * 60 }] });
     if (!instance) return missing();
     if (method === "GET" && !action) return reply(instanceJson(instance));
     if (method === "DELETE") {
       instances.delete(id);
       return reply(null, 204);
     }
-    if (method === "POST" && action === "exec") return reply({ stderr: "", ...(hooks.exec?.(id, String(body?.command ?? "")) ?? { exit_code: 0, stdout: MOVE_COUNTS[String(body?.command)] ?? "" }) });
+    if (method === "POST" && action === "exec") return reply({ stderr: "", ...(hooks.exec?.(id, String(body?.command ?? "")) ?? hooks.brain?.(id, String(body?.command ?? "")) ?? { exit_code: 0, stdout: MOVE_COUNTS[String(body?.command)] ?? "" }) });
     if (method === "POST" && action === "signed-url") return reply({ url: `https://serve-${id}.test/?sig=secret-link`, expires_at: null });
     if (method === "POST" && action) {
       const next = ({ sleep: "sleeping", stop: "stopped", start: "running" } as Record<string, string>)[action] ?? instance.status;
@@ -173,6 +177,17 @@ export function buildCloudHarness(options: {
     STRIPE_PLAN_PRICE_ID: "price_plan",
     STRIPE_EXTRA_PRICE_ID: "price_extra",
   } as CloudEnv;
+  // The save before a delete, by a DAEX of today: everything on the computer is saved, and its report says so.
+  net.hooks.brain = (id, command) => {
+    if (command.includes("ade cloud prepare-stop") && command.includes("--for-delete")) return { exit_code: 0, stdout: JSON.stringify({ result: { stillRunning: 0, chatsNotUploaded: 0, timedOut: false, frozen: true } }) };
+    if (!command.includes("ade cloud save-for-rest")) return null;
+    const reportId = "5a".repeat(16);
+    data.exec("update cloud_computers set backup_report_id = ?, backup_report_state = 'current', backup_rest_at = null where instance_id = ?", reportId, id);
+    savedAll(data, id);
+    return { exit_code: 0, stdout: JSON.stringify({ result: { ok: true, backups: { reportId, state: "current" } } }) };
+  };
+  // The provider's history shows the sleep that a computer rests from.
+  net.hooks.restedAt = (id) => (data.rows("select backup_rest_at as at from cloud_computers where instance_id = ?", id)[0]?.at as number | null | undefined) ?? null;
   return {
     ...data,
     env,
@@ -209,6 +224,18 @@ export function linkBot(data: Harness, instanceId: string, botId: string, projec
   `, botId, projectOrigin, NOW, instanceId);
 }
 
+/** Cross-computer cleanup needs a readable project on each copy. The seal is specific to its machine key. */
+export async function seedWebLaneBackup(harness: Harness, clock: number, machineKey: string, laneId: string, branchRef: string) {
+  const keys = (await userKeys(harness.env, OWNER, clock))!;
+  const facts = await sealJson(keys, `ade.cloud.backup.facts.v1\0${OWNER}\0${machineKey}\0${laneId}`, {
+    projectKey: "github.com/acme/web", branchRef, headSha: "1".repeat(40), baseSha: "3".repeat(40), commits: 1, files: 0,
+  });
+  harness.insert("cloud_lane_backups", {
+    user_id: OWNER, machine_key: machineKey, lane_id: laneId, upload_id: "u", bundle_bytes: 1,
+    fingerprint: "c".repeat(64), facts_sealed: facts, saved_at: clock, updated_at: clock,
+  });
+}
+
 export function seedComputer(data: Harness, { bot_id: botId, bot_project_origin: botProjectOrigin, ...overrides }: Row = {}): void {
   data.insert("cloud_computers", {
     instance_id: INSTANCE,
@@ -225,8 +252,15 @@ export function seedComputer(data: Harness, { bot_id: botId, bot_project_origin:
     created_at: NOW - 40 * DAY,
     ...overrides,
   });
+  if (overrides.backup_report_id && overrides.backup_report_state === "current") savedAll(data, String(overrides.instance_id ?? INSTANCE));
   if (botId) linkBot(data, String(overrides.instance_id ?? INSTANCE), String(botId), (botProjectOrigin as string | undefined) ?? null);
 }
+
+/** The computer's last report says that it holds everything, as a DAEX of today says it: what every delete counts on. */
+export const savedAll = (data: Pick<Harness, "exec">, id = INSTANCE): void => {
+  data.exec(`insert or replace into cloud_computer_saves (instance_id, user_id, report_id, all_saved, ignored_saved)
+    select instance_id, user_id, backup_report_id, 1, 1 from cloud_computers where instance_id = ?`, id);
+};
 
 export function provide(data: Harness, id = INSTANCE, status = "running", metadata: Record<string, string> = {}): FakeInstance {
   const instance = { id, status, type: "default", metadata };
@@ -270,4 +304,28 @@ export function landBeforeIn(data: Harness, match: RegExp, run: () => Promise<un
       return db.batch(statements);
     },
   } as unknown as D1Database;
+}
+
+/** Saved chat revision and, for restore tests, a relay that initially serves a replacement key. */
+export function savedChatConnection(kind: string, relay?: Harness) {
+  const id = "50cc47e6-7c15-45e1-aac9-27c28692c32a";
+  const generic = kind.startsWith("opencode-");
+  const model = generic ? `opencode/daex-${id}/vendor%2Fmodel` : kind === "direct" ? "vendor/model" : "opencode/opencode-go/model-one";
+  const provider = kind === "direct" ? "claude" : "opencode";
+  const presetId = encodeConnectionRoute({ harness: "claude", id, revision: "r1", model });
+  const consoleRoute = { openCodeSelection: { id: "api:" + id, source: "opencode-go", keyVersion: "r1" }, connectionKeyVersion: "r1" };
+  const settings = generic ? { modelId: model, connectionKeyVersion: "r1" } : kind === "direct" ? { presetId } : consoleRoute;
+  const row = {
+    id, revision: "r2", harnesses: [provider], keyTail: "1234", headerNames: [], models: [generic ? "vendor/model" : model],
+    where: { mode: "everywhere", machines: [] },
+    ...(kind !== "console" ? { format: generic ? "chat" : "anthropic", baseUrl: "https://api.example.test" }
+      : { openCodeConsole: true, format: "chat", baseUrl: "https://opencode.ai/inference/openai/v1" }),
+  };
+  if (relay) Object.assign(relay.env, {
+    PUSH_RELAY_URL: "https://relay.test",
+    ACTIVITY_RELAY: { fetch: async (input: RequestInfo | URL) => Response.json(
+      new URL(String(input)).pathname.endsWith("/api-connections") ? { connections: [row] } : {},
+    ) },
+  });
+  return { generic, model, provider, presetId, consoleRoute, settings, row };
 }

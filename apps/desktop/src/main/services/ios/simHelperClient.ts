@@ -569,6 +569,7 @@ export function createSimHelperClient(options: SimHelperClientOptions): SimHelpe
       }
       const detail = stderrTail.trim();
       options.logger.info("sim_helper.exited", { code, signal, disposed, detail: detail.slice(-500) || null });
+      const hadPending = pending.size > 0;
       failPending(new SimHelperError(
         APPLE_HELPER_UNAVAILABLE_CODE,
         detail || `The simulator helper exited with ${signal ?? code ?? "an unknown status"}.`,
@@ -576,7 +577,7 @@ export function createSimHelperClient(options: SimHelperClientOptions): SimHelpe
       if (!disposed) {
         // After `failPending`, so a listener that sends a fresh command is not
         // answered with the dead child's rejection.
-        emit({ type: SIM_HELPER_EXITED_EVENT, pid: exitedPid, code: code ?? null, signal: signal ?? null });
+        emit({ type: SIM_HELPER_EXITED_EVENT, hadPending, pid: exitedPid, code: code ?? null, signal: signal ?? null });
         scheduleRestart();
       }
     });

@@ -53,11 +53,20 @@ enum CloudRefusalCode {
     "work_changed", "computer_awake", "backup_not_current", "backup_never_saved",
   ]
 
+  /// Nothing broke, and the same delete can work in a moment.
+  static let tryAgain = "try_again"
+  /// Its delete is under way already.
+  static let deleting = "computer_deleting"
+
+  /// The server couldn't save a copy of the lane's work first (`CLOUD_WORK_NOT_SAVED_CODE`):
+  /// nothing was deleted, and the person may say to delete it without one.
+  static let workNotSaved = "work_not_saved"
+
   /// Refusals of the Linear, Jira and limits routes (`CLOUD_INTEGRATION_ERROR_CODES`,
   /// `limits_changed`). Each comes with the sentence to show; none is a
   /// reason to stop other ADE Cloud work.
   static let reads: Set<String> = [
-    "linear_not_connected", "linear_renewing", "jira_not_connected", "jira_site_unsupported",
+    "linear_not_connected", "linear_renewing", "jira_not_connected", "jira_refused", "jira_site_unsupported",
     "integration_failed", "limits_changed",
     // "Start with … instead" on a launch waiting on a sign-in.
     "launch_not_waiting", "free_models_unavailable", "free_models_consent",
@@ -114,8 +123,12 @@ struct CloudServerInstance: Decodable, Equatable {
   let signedOut: Bool
   /// The scout this computer was made for (`botId`); nil for any other.
   let botId: String?
-  /// The chat borrowing this computer as a runner (`runnerChatId`); nil for any other.
+  /// The chat borrowing this computer as a runner (`runnerChatId`); nil for any other, and always nil for a lane-owned runner.
   let runnerChatId: String?
+  /// The lane that borrowed this computer as a shared runner (`runnerLaneId`); nil for chat-scoped or other computers.
+  let runnerLaneId: String?
+  /// Changes when a replacement takes over a borrowed runner's workspace (`runnerGeneration`); nil from older servers.
+  let runnerGeneration: Int?
   /// The project origin the runner was started for (`runnerProjectOrigin`); nil otherwise.
   let runnerProjectOrigin: String?
   /// The cloud computers the borrowing chat itself lives on (`runnerChatInstanceIds`): empty on a person's own machine, nil when the server didn't say.
@@ -157,7 +170,7 @@ struct CloudServerInstance: Decodable, Equatable {
   private enum CodingKeys: String, CodingKey {
     case id, name, status, pastDue, idleSaving, metadata, laneWork, type, resources, lastActiveAt, created, diskUsage
     case templateVersion, targetTemplate, updateState, ignoredFiles
-    case os, mac, unsupported, statusReason, backups, usedMilli, signedOut, botId, runnerChatId, runnerProjectOrigin, runnerChatInstanceIds
+    case os, mac, unsupported, statusReason, backups, usedMilli, signedOut, botId, runnerChatId, runnerLaneId, runnerGeneration, runnerProjectOrigin, runnerChatInstanceIds
   }
 
   init(
@@ -170,6 +183,8 @@ struct CloudServerInstance: Decodable, Equatable {
     laneWork: CloudPhoneMachine.LaneWork? = nil,
     os: String? = nil,
     runnerChatId: String? = nil,
+    runnerLaneId: String? = nil,
+    runnerGeneration: Int? = nil,
     runnerProjectOrigin: String? = nil
   ) {
     self.id = id
@@ -196,7 +211,10 @@ struct CloudServerInstance: Decodable, Equatable {
     usedMilli = nil
     signedOut = false
     botId = nil
-    self.runnerChatId = runnerChatId
+    let laneOwner = runnerLaneId.flatMap { nonEmptyTrimmed($0) }
+    self.runnerLaneId = laneOwner
+    self.runnerChatId = laneOwner == nil ? runnerChatId.flatMap { nonEmptyTrimmed($0) } : nil
+    self.runnerGeneration = runnerGeneration
     self.runnerProjectOrigin = runnerProjectOrigin
     runnerChatInstanceIds = nil
   }
@@ -227,14 +245,22 @@ struct CloudServerInstance: Decodable, Equatable {
     usedMilli = c.lenient(Int.self, forKey: .usedMilli)
     signedOut = c.lenient(Bool.self, forKey: .signedOut) ?? false
     botId = c.lenient(String.self, forKey: .botId)
-    runnerChatId = c.lenient(String.self, forKey: .runnerChatId).flatMap { nonEmptyTrimmed($0) }
+    let laneOwner = c.lenient(String.self, forKey: .runnerLaneId).flatMap { nonEmptyTrimmed($0) }
+    runnerLaneId = laneOwner
+    // A lane-owned runner is never a chat's property. New servers omit `runnerChatId`; drop it if a mixed
+    // build sends both so nothing infers lane ownership from a chat.
+    runnerChatId = laneOwner == nil ? c.lenient(String.self, forKey: .runnerChatId).flatMap { nonEmptyTrimmed($0) } : nil
+    runnerGeneration = c.lenient(Int.self, forKey: .runnerGeneration)
+      ?? c.lenient(Double.self, forKey: .runnerGeneration).flatMap { $0.isFinite ? Int($0) : nil }
     runnerProjectOrigin = c.lenient(String.self, forKey: .runnerProjectOrigin).flatMap { nonEmptyTrimmed($0)?.lowercased() }
     runnerChatInstanceIds = c.lenient([String].self, forKey: .runnerChatInstanceIds)
   }
 
   var isMac: Bool { os == "mac" }
-  /// True when a chat borrowed this computer as a runner (`runnerChatId`).
-  var isBorrowed: Bool { runnerChatId != nil }
+  /// True when a chat or lane borrowed this computer as a runner (`runnerChatId` or `runnerLaneId`).
+  var isBorrowed: Bool { runnerChatId != nil || runnerLaneId != nil }
+  /// True when a lane borrowed this computer rather than one legacy chat.
+  var isLaneBorrowed: Bool { runnerLaneId != nil }
   /// A Mac saving its drive: the server reads it stopped, but it can't start until that ends.
   var macStopping: Bool { isMac && mac?.state == CloudMacPhase.stopping.rawValue }
   /// A Mac whose drive is gone: it can never start again (its saved work is in Lanes without a computer).
@@ -298,6 +324,142 @@ struct CloudServerInstance: Decodable, Equatable {
     next.saidItRests = false
     return next
   }
+}
+
+// MARK: - Borrowed runner ownership and generations
+
+/// Who owns a borrowed DAEX Cloud runner: one legacy chat, or a shared lane.
+enum CloudRunnerOwnerKey: Hashable {
+  case chat(String)
+  case lane(String)
+}
+
+/// One owner and OS can have one active runner generation; an old one is replaced, never joined.
+struct CloudRunnerSlotKey: Hashable {
+  let owner: CloudRunnerOwnerKey
+  let isMac: Bool
+}
+
+/// A lane id without another machine's `workRemoteLaneId` namespace.
+func cloudPlainLaneId(_ raw: String?) -> String? {
+  guard let trimmed = nonEmptyTrimmed(raw) else { return nil }
+  return workParseRemoteLaneId(trimmed)?.laneId ?? trimmed
+}
+
+extension CloudServerInstance {
+  /// The current owner of a borrowed runner, or nil when this computer was not borrowed.
+  var runnerOwnerKey: CloudRunnerOwnerKey? {
+    if let lane = cloudPlainLaneId(runnerLaneId) { return .lane(lane) }
+    if let chat = nonEmptyTrimmed(runnerChatId) { return .chat(chat) }
+    return nil
+  }
+
+  /// The owner-and-OS slot whose generation this runner belongs to.
+  var runnerSlotKey: CloudRunnerSlotKey? {
+    runnerOwnerKey.map { CloudRunnerSlotKey(owner: $0, isMac: isMac) }
+  }
+}
+
+/// Keeps the newest live generation for each borrowed owner and OS. Deleted,
+/// deleting, and failed rows never hide a live runner at a lower generation.
+func cloudCurrentRunnerInstances(_ instances: [CloudServerInstance]) -> [CloudServerInstance] {
+  var latest: [CloudRunnerSlotKey: Int] = [:]
+  for instance in instances {
+    guard let slot = instance.runnerSlotKey,
+          !instance.isGone,
+          instance.status != "deleting",
+          instance.status != "failed",
+          instance.status != "error" else { continue }
+    let generation = instance.runnerGeneration ?? 0
+    latest[slot] = max(latest[slot] ?? generation, generation)
+  }
+  return instances.filter { instance in
+    guard let slot = instance.runnerSlotKey, let newest = latest[slot] else { return true }
+    if instance.isGone || instance.status == "deleting" || instance.status == "failed" || instance.status == "error" {
+      return false
+    }
+    return (instance.runnerGeneration ?? 0) == newest
+  }
+}
+
+/// Whether this runner is owned by the given chat or lane.
+/// Legacy rows match their borrowing chat (`runnerChatId`). Lane-owned rows
+/// (`runnerLaneId`) match only a real lane, never a personal chat whose hidden
+/// internal workspace shares the primary lane id, and never by a chat id.
+func cloudRunnerIsOwned(
+  by instance: CloudServerInstance,
+  chatId: String?,
+  laneId: String?,
+  personalChat: Bool
+) -> Bool {
+  if instance.runnerLaneId != nil {
+    guard !personalChat,
+          let ownerLane = cloudPlainLaneId(instance.runnerLaneId),
+          let lane = cloudPlainLaneId(laneId) else { return false }
+    return ownerLane == lane
+  }
+  guard let ownerChat = nonEmptyTrimmed(instance.runnerChatId),
+        let chat = nonEmptyTrimmed(chatId) else { return false }
+  return ownerChat == chat
+}
+
+/// An eligible active runner for Pricing v3: awake, starting or restarting, never one that left.
+func cloudRunnerIsActiveForAds(_ instance: CloudServerInstance) -> Bool {
+  guard instance.isBorrowed, !instance.isGone, instance.status != "deleting",
+        instance.status != "failed", instance.status != "error" else { return false }
+  let active = instance.isAwake || instance.isComingUp || instance.status == "restarting"
+  return active && !instance.idleSaving && !instance.isStopping
+}
+
+/// One active runner that can carry this session's message, start or card proof.
+/// Prefers the runner most recently used by this session (`remoteWork`), then a
+/// stable running/OS/id order. Personal chats only see their legacy chat runner.
+func cloudActiveRunnerForSession(
+  instances: [CloudServerInstance],
+  chatId: String?,
+  laneId: String?,
+  personalChat: Bool,
+  recentWork: [AgentChatRemoteWorkUse] = [],
+  ownCloudInstanceId: String? = nil
+) -> CloudServerInstance? {
+  // A chat's own cloud computer covers itself; never also claim a borrowed runner for the same send.
+  if nonEmptyTrimmed(ownCloudInstanceId) != nil { return nil }
+  let unique = Dictionary(instances.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first }).values
+  let owned = cloudCurrentRunnerInstances(Array(unique)).filter {
+    cloudRunnerIsActiveForAds($0)
+      && cloudRunnerIsOwned(by: $0, chatId: chatId, laneId: laneId, personalChat: personalChat)
+  }
+  guard !owned.isEmpty else { return nil }
+  let ordered = owned.sorted { lhs, rhs in
+    let lp = lhs.isAwake ? 0 : 1
+    let rp = rhs.isAwake ? 0 : 1
+    if lp != rp { return lp < rp }
+    // A lane's shared runner wins over a legacy chat runner; then stable OS/generation/id order.
+    let lLane = lhs.runnerLaneId != nil ? 0 : 1
+    let rLane = rhs.runnerLaneId != nil ? 0 : 1
+    if lLane != rLane { return lLane < rLane }
+    if lhs.isMac != rhs.isMac { return !lhs.isMac }
+    let lg = lhs.runnerGeneration ?? -1
+    let rg = rhs.runnerGeneration ?? -1
+    if lg != rg { return lg > rg }
+    return lhs.id < rhs.id
+  }
+  // Most recently used by this session first; ties keep the stable order above.
+  let recent = recentWork.enumerated().compactMap { index, use -> (key: String, at: Date, index: Int)? in
+    guard let key = nonEmptyTrimmed(use.machineKey)?.lowercased(),
+          let at = workParsedDate(use.lastStartedAt) else { return nil }
+    return (key, at, index)
+  }.sorted { $0.at != $1.at ? $0.at > $1.at : $0.index < $1.index }
+  var seen = Set<String>()
+  for entry in recent where seen.insert(entry.key).inserted {
+    if let found = ordered.first(where: { runner in
+      let keys = [runner.machineKey, runner.id].compactMap { nonEmptyTrimmed($0)?.lowercased() }
+      return keys.contains(entry.key)
+    }) {
+      return found
+    }
+  }
+  return ordered.first
 }
 
 /// Whether the computer that saved a chat still exists (`CloudChatComputer`).
@@ -385,11 +547,18 @@ struct CloudSavedChatRow: Decodable, Equatable {
   /// the row says nothing of one (`saysLead`): an older computer or server.
   let lead: SessionLeadConfig?
   let saysLead: Bool
+  /// When the chat started, its status note, and what a Lead at rest waits
+  /// for. Older computers and servers leave them out.
+  let startedAt: String?
+  let statusNote: String?
+  let restLine: String?
+  /// A peer only: whether the person took it out from its parent.
+  let reportingTakenOver: Bool?
 
   private enum CodingKeys: String, CodingKey {
     case machineKey, chatId, instanceId, title, laneId, laneName, status, toolType, provider, model
     case projectKey, projectId, projectRoot, lastActivityAt, lastSeq, updatedAt, computer, parentChatId, spawnKind, settings, laneColor, settledAt
-    case pinned, snoozedUntil, workGroup, lead
+    case pinned, snoozedUntil, workGroup, lead, startedAt, statusNote, restLine, reportingTakenOver
   }
 
   init(from decoder: Decoder) throws {
@@ -424,6 +593,10 @@ struct CloudSavedChatRow: Decodable, Equatable {
     lead = c.lenient(SessionLeadConfig.self, forKey: .lead)
     // A role this version can't read says nothing: it is not "no Lead".
     saysLead = lead != nil || ((try? c.decodeNil(forKey: .lead)) ?? false)
+    startedAt = c.lenient(String.self, forKey: .startedAt)
+    statusNote = c.lenient(String.self, forKey: .statusNote)
+    restLine = c.lenient(String.self, forKey: .restLine)
+    reportingTakenOver = c.lenient(Bool.self, forKey: .reportingTakenOver)
   }
 }
 
@@ -565,6 +738,8 @@ struct CloudLaneWithoutComputer: Decodable, Equatable, Identifiable {
   let sizeIdKnown: Bool
   /// That size's own id (`c-4x16`); nil for a Mac and from an older server.
   let shapeId: String?
+  /// When the person archived the lane (ms). Nil: active, or an older server.
+  let archivedAt: Double?
 
   var id: String { laneId }
   /// The key the app names that size by (`cloudSizeKey`), or `cloudMacSizeId`.
@@ -575,7 +750,7 @@ struct CloudLaneWithoutComputer: Decodable, Equatable, Identifiable {
     return ref.hasPrefix("origin/") ? String(ref.dropFirst("origin/".count)) : ref
   }
 
-  private enum CodingKeys: String, CodingKey { case laneId, laneName, projectOrigin, branchRef, reason, type, cpu, memoryGb, formerMachineKey, formerInstanceId, since, sizeId, shapeId }
+  private enum CodingKeys: String, CodingKey { case laneId, laneName, projectOrigin, branchRef, reason, type, cpu, memoryGb, formerMachineKey, formerInstanceId, since, sizeId, shapeId, archivedAt }
 
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -593,7 +768,17 @@ struct CloudLaneWithoutComputer: Decodable, Equatable, Identifiable {
     sizeIdKnown = c.contains(.sizeId)
     sizeId = c.lenient(String.self, forKey: .sizeId).flatMap { nonEmptyTrimmed($0) }
     shapeId = c.lenient(String.self, forKey: .shapeId).flatMap { nonEmptyTrimmed($0) }
+    archivedAt = c.lenient(Double.self, forKey: .archivedAt)
   }
+}
+
+/// What the account server did with an archive or a restore of a cloud lane.
+enum CloudLaneArchiveAnswer: Equatable {
+  case done
+  /// The lane's computer is up: the change belongs there (`lanes.archive`).
+  case awake
+  /// An older server, or a lane it does not know.
+  case unsupported
 }
 
 /// A message the server holds for an existing cloud chat until its computer
@@ -1063,6 +1248,27 @@ struct CloudServerClient {
     _ = try await send("DELETE", "cloud/lanes/without-computer/\(segment(laneId))")
   }
 
+  /// Archives or restores a cloud lane that nothing runs for now (`POST /cloud/lanes/archived/:lane`).
+  /// It wakes nothing. The server saves the lane's work and frees its computer by itself.
+  func setLaneArchived(laneId: String, archived: Bool) async throws -> CloudLaneArchiveAnswer {
+    do {
+      _ = try await send(
+        "POST", "cloud/lanes/archived/\(segment(laneId))",
+        body: try JSONEncoder().encode(["archived": archived]), timeout: 60
+      )
+      return .done
+    } catch Failure.noAccess {
+      return .unsupported
+    } catch Failure.refused(code: "computer_awake", message: _, github: _) {
+      return .awake
+    }
+  }
+
+  /// Whether the server keeps a copy of a deleted lane's work for 30 days (`GET /cloud/lanes/deleted`); an older one has no such list.
+  func keepsDeletedLanes() async -> Bool {
+    (try? await send("GET", "cloud/lanes/deleted", timeout: 30)) != nil
+  }
+
   /// The lane's saved work that isn't on GitHub (`laneBackups.ts`), newest first. Reads with no wake and no hours.
   func laneBackups(laneId: String) async throws -> [CloudLaneBackupRow] {
     try decode(LaneBackupList.self, from: try await send("GET", "cloud/backups", query: [URLQueryItem(name: "laneId", value: laneId)], timeout: 30)).backups
@@ -1095,6 +1301,9 @@ struct CloudServerClient {
     _ = try await send("POST", "cloud/backups/\(segment(backup.machineKey))/\(segment(backup.laneId))/forget", body: Data("{}".utf8), timeout: 30)
   }
 
+  /// How long a delete may save the work first (`CLOUD_SAVE_FIRST_TIMEOUT_MS`).
+  static let saveFirstTimeout: TimeInterval = 7 * 60
+
   /// Deletes a lane's computer, and with it the lane and its saved work
   /// (`DELETE /cloud/instances/:id`, a person's delete: no `who`). Needs no
   /// wake. With `keepLaneBranch` the server keeps the lane as a lane without
@@ -1104,7 +1313,10 @@ struct CloudServerClient {
   /// `onlyIfRestedAt`: the rest the person's look at its saved work read
   /// (`savedRestStamp`); the server deletes only while the computer still
   /// rests from it, else refuses with one of `CloudRefusalCode.deleteWaits`.
-  func deleteInstance(_ instanceId: String, keepLaneBranch: String? = nil, keepLane: Bool = false, keepChats: Bool = false, onlyIfRestedAt: Double? = nil) async throws {
+  /// When `withoutCopy` is false, asks the server to save a 30-day copy first
+  /// (`saveFirst: true`) and refuses with `CloudRefusalCode.workNotSaved` if it
+  /// can't; `withoutCopy: true` confirms deleting anyway with the same `onlyIfRestedAt`.
+  func deleteInstance(_ instanceId: String, keepLaneBranch: String? = nil, keepLane: Bool = false, keepChats: Bool = false, onlyIfRestedAt: Double? = nil, withoutCopy: Bool = false) async throws {
     let keeps = keepLane || keepLaneBranch != nil
     var payload: [String: Any] = ["reason": keeps ? "freed" : "user"]
     if keeps { payload["keepLane"] = ["branchRef": keepLaneBranch.map { $0 as Any } ?? NSNull()] }
@@ -1113,8 +1325,11 @@ struct CloudServerClient {
     if !keeps, let onlyIfRestedAt, onlyIfRestedAt.isFinite {
       payload["onlyIfRestedAt"] = onlyIfRestedAt.rounded() == onlyIfRestedAt ? Int64(onlyIfRestedAt) as Any : onlyIfRestedAt
     }
+    if !keeps {
+      payload[withoutCopy ? "withoutCopy" : "saveFirst"] = true
+    }
     let body = try JSONSerialization.data(withJSONObject: payload)
-    _ = try await send("DELETE", "cloud/instances/\(segment(instanceId))", body: body, timeout: 60)
+    _ = try await send("DELETE", "cloud/instances/\(segment(instanceId))", body: body, timeout: (!keeps && !withoutCopy) ? Self.saveFirstTimeout : 60)
   }
 
   /// One computer of the account (`GET /cloud/instances/:id`); `.noAccess` once it is gone.
@@ -1263,7 +1478,7 @@ struct CloudServerClient {
     let body = try JSONSerialization.data(withJSONObject: payload)
     return try decode(
       CloudChatQueueResult.self,
-      from: try await send("POST", "cloud/chats/\(segment(machineKey))/\(segment(chatId))/messages", body: body, timeout: 30)
+      from: try await send("POST", "cloud/chats/\(segment(machineKey))/\(segment(chatId))/messages", query: Self.signInStepQuery, body: body, timeout: 30)
     )
   }
 
@@ -1271,13 +1486,13 @@ struct CloudServerClient {
   func queuedMessages(machineKey: String, chatId: String) async throws -> [CloudChatQueuedMessage] {
     try decode(
       QueuedMessageList.self,
-      from: try await send("GET", "cloud/chats/\(segment(machineKey))/\(segment(chatId))/messages")
+      from: try await send("GET", "cloud/chats/\(segment(machineKey))/\(segment(chatId))/messages", query: Self.signInStepQuery)
     ).messages
   }
 
   /// Cancels a held message while it still waits.
   func cancelQueuedMessage(machineKey: String, chatId: String, messageId: String) async throws {
-    _ = try await send("DELETE", "cloud/chats/\(segment(machineKey))/\(segment(chatId))/messages/\(segment(messageId))")
+    _ = try await send("DELETE", "cloud/chats/\(segment(machineKey))/\(segment(chatId))/messages/\(segment(messageId))", query: Self.signInStepQuery)
   }
 
   // MARK: Moves to the other kind (standard ↔ full computer)
@@ -1365,6 +1580,7 @@ struct CloudServerClient {
     _ method: String,
     _ path: String,
     query: [URLQueryItem] = [],
+    headers: [String: String] = [:],
     body: Data? = nil,
     contentType: String = "application/json",
     timeout: TimeInterval = 12,
@@ -1372,7 +1588,7 @@ struct CloudServerClient {
     conditional: Bool = false
   ) async throws -> Data {
     try await sendResponse(
-      method, path, query: query, body: body, contentType: contentType,
+      method, path, query: query, headers: headers, body: body, contentType: contentType,
       timeout: timeout, resendOnLostConnection: resendOnLostConnection, conditional: conditional
     ).0
   }
@@ -1382,6 +1598,7 @@ struct CloudServerClient {
     _ method: String,
     _ path: String,
     query: [URLQueryItem] = [],
+    headers: [String: String] = [:],
     body: Data? = nil,
     contentType: String = "application/json",
     timeout: TimeInterval = 12,
@@ -1399,6 +1616,9 @@ struct CloudServerClient {
     ) {
       var request = URLRequest(url: url)
       request.httpMethod = method
+      for (headerName, headerValue) in headers {
+        request.setValue(headerValue, forHTTPHeaderField: headerName)
+      }
       request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
       request.setValue("application/json", forHTTPHeaderField: "Accept")
       request.setValue(correlationID, forHTTPHeaderField: "X-ADE-Correlation-ID")
@@ -1497,10 +1717,12 @@ func cloudServerFailure(status: Int, body: Data) -> CloudServerClient.Failure {
       let actionLabel: String?
     }
     let error: Detail?
+    let message: String?
   }
-  let detail = (try? JSONDecoder().decode(ErrorBody.self, from: body))?.error
+  let decoded = try? JSONDecoder().decode(ErrorBody.self, from: body)
+  let detail = decoded?.error
   let code = detail?.code.flatMap { nonEmptyTrimmed($0) }
-  let message = detail?.message.flatMap { nonEmptyTrimmed($0) }
+  let message = (detail?.message ?? decoded?.message).flatMap { nonEmptyTrimmed($0) }
   if code == "invite_refused" {
     return .inviteRefused(reason: detail?.reason.flatMap { nonEmptyTrimmed($0) } ?? "refused", message: message ?? "That invite code can't be added.")
   }
@@ -1509,7 +1731,8 @@ func cloudServerFailure(status: Int, body: Data) -> CloudServerClient.Failure {
   if code == CloudComputerLimit.code {
     return .computerLimit(CloudComputerLimit(refusal: body, message: message))
   }
-  if let code, CloudRefusalCode.all.contains(code) || CloudRefusalCode.reads.contains(code) || CloudRefusalCode.deleteWaits.contains(code) {
+  if let code, CloudRefusalCode.all.contains(code) || CloudRefusalCode.reads.contains(code) || CloudRefusalCode.deleteWaits.contains(code)
+    || code == CloudRefusalCode.workNotSaved || code == CloudRefusalCode.tryAgain || code == CloudRefusalCode.deleting {
     let github = CloudGitHubRefusalAction(
       code: code,
       reason: detail?.reason.flatMap { nonEmptyTrimmed($0) },
@@ -2028,12 +2251,17 @@ extension CloudServerClient {
   /// or `deleted`), as `cloudMachines.run("delete")` does. A repeat delete's
   /// 404 is what a delete wants. False when the delete was taken but isn't
   /// finished yet.
-  func deleteInstanceConfirmed(_ instanceId: String, keepLaneBranch: String? = nil, keepLane: Bool = false, keepChats: Bool = false, onlyIfRestedAt: Double? = nil) async throws -> Bool {
+  func deleteInstanceConfirmed(_ instanceId: String, keepLaneBranch: String? = nil, keepLane: Bool = false, keepChats: Bool = false, onlyIfRestedAt: Double? = nil, withoutCopy: Bool = false) async throws -> Bool {
     do {
-      try await deleteInstance(instanceId, keepLaneBranch: keepLaneBranch, keepLane: keepLane, keepChats: keepChats, onlyIfRestedAt: onlyIfRestedAt)
+      try await deleteInstance(instanceId, keepLaneBranch: keepLaneBranch, keepLane: keepLane, keepChats: keepChats, onlyIfRestedAt: onlyIfRestedAt, withoutCopy: withoutCopy)
     } catch Failure.noAccess {
       // Already gone.
     }
+    return await isGoneSoon(instanceId)
+  }
+
+  /// Whether a computer whose delete got no answer goes in the next half minute.
+  func isGoneSoon(_ instanceId: String) async -> Bool {
     for attempt in 0..<15 {
       do {
         if try await instance(instanceId).isGone { return true }
@@ -2042,7 +2270,7 @@ extension CloudServerClient {
       } catch {
         // Read again on the next round.
       }
-      if attempt < 14 { try? await Task.sleep(for: .seconds(2)) }
+      if attempt < 14, (try? await Task.sleep(for: .seconds(2))) == nil { return false }
     }
     return false
   }

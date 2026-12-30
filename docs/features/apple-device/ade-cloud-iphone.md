@@ -17,16 +17,20 @@ access, credits and limits; clients only show the answer.
 |---|---|
 | `apps/account-directory/src/cloud/phones.ts` | Server routes `/cloud/phone*`, credits and the money guard. |
 | `apps/account-directory/src/cloud/phoneProvider.ts`, `phoneNomac.ts`, `phoneRevyl.ts` | One record per provider; the only places that hold provider keys. |
-| `apps/account-directory/src/cloud/phoneRevylWorkspace.ts`, `phoneRevylBuild.ts`, `phoneRevylRelease.ts` | Revyl's per-account workspaces; Revyl builds (the claim, the image, the build step, path caches) and app registration; signed releases (`build.release`: the release step, the key's build secret). |
+| `apps/account-directory/src/cloud/phoneRevylWorkspace.ts`, `phoneRevylBuild.ts`, `phoneRevylRelease.ts`, `phoneRevylUnsignedIpa.ts` | Revyl's per-account workspaces; Revyl builds (the claim, the image, the build step, path caches) and app registration; signed TestFlight releases (`build.release`: the release step, the key's build secret) and unsigned install-link `.ipa` builds (`build.unsigned_ipa`). |
 | `apps/account-directory/src/cloud/phoneRoute.ts` | Provider order (`routeOf`), failover (`startOnRoute`), build-gap routing. |
 | `apps/account-directory/src/cloud/phoneViewerPage.ts`, `phoneBeta.ts` | Revyl's viewer page; the beta list and its owner route. |
 | `apps/account-directory/src/cloud/credits.ts` | Credit rate (`PHONE_CREDIT_MILLI_PER_MINUTE`) and charging. |
 | `apps/account-directory/src/cloud/contract.ts`, `apps/desktop/src/shared/cloudPhone.ts` | Shared shapes, `CLOUD_PHONE_PROVIDER_ABILITIES`, idle and max-time constants. |
 | `apps/desktop/src/main/services/adeCloud/cloudPhoneService.ts`, `cloudPhonePack.ts`, `cloudPhoneEligibility.ts`, `zipWriter.ts` | The brain's `cloud_phone` action domain (holds per-slot phone tokens, lazy archive packing, and per-slot stop/launch isolation); ability-based eligibility and daily spend-cap enforcement; what a build uploads; the `.zip` an app is registered from. |
+| `apps/desktop/src/main/services/adeCloud/cloudPhoneUploadScope.ts`, `cloudPhoneUploadScopeParse.ts` | Which of a repository's files a build of one app needs (`resolveUploadScope`), and the parsers it reads projects, scripts and manifests with. |
 | `apps/desktop/src/main/services/adeCloud/cloudPhoneDriver.ts`, `cloudPhoneNomacDriver.ts`, `cloudPhoneRevylDriver.ts`, `cloudPhoneRevylBuilds.ts`, `cloudPhoneScreenText.ts` | One driver per provider (Revyl's account-scoped builds in their own module); the screen as text. |
-| `apps/desktop/src/main/services/adeCloud/cloudPhoneRun.ts`, `cloudPhoneViewHost.ts` | Run bookkeeping and chat notices; the offscreen window that paints the provider's page for the desktop pane. |
+| `apps/desktop/src/main/services/adeCloud/cloudPhoneRun.ts` | Run bookkeeping and chat notices. |
+| `apps/desktop/src/main/services/adeCloud/cloudPhoneViewHost.ts`, `cloudPhoneNomacSurface.ts` | The provider's own page for the desktop pane, when the phone has no direct link: a native view over the flat screen, or a hidden window whose GPU frames 3D draws. |
+| `apps/desktop/src/shared/cloudPhoneViewer.ts` | Reads a viewer link: which pages and stream addresses are allowed (the desktop CSP uses the same list), and the direct link in a Revyl viewer's fragment. |
 | `apps/ade-cli/src/cliCloudIphone.ts`, `cliDevices.ts` | `daex apple` verbs as `cloud_phone` actions; the `ios@cloud` device row. |
-| `apps/desktop/src/renderer/components/apple/CloudIphonePanel.tsx`, `useCloudPhoneFrames.ts`, `apps/desktop/src/renderer/state/cloudPhoneLive.ts` | The tools pane, its frames, and the live state the pane and top bar share. |
+| `apps/desktop/src/renderer/components/apple/CloudIphonePanel.tsx`, `useCloudPhoneFrames.tsx`, `useRevylPhone.ts`, `useCloudPhonePage.ts`, `apps/desktop/src/renderer/state/cloudPhoneLive.ts` | The tools pane, its live screen (direct or page), and the live state the pane and top bar share. |
+| `apps/desktop/src/renderer/components/apple/cloudPhoneRevylStream.ts`, `cloudPhoneRevylInput.ts` | The desktop's own WebRTC player and touch socket for a Revyl phone. |
 | `apps/ios/ADE/Services/SyncService+CloudPhone.swift`, `apps/ios/ADE/Views/Cloud/CloudIphoneLiveViewer.swift`, `apps/ios/ADE/Views/Cloud/CloudPhoneSheet.swift`, `CloudIphoneCard.swift`, `CloudPhoneProviderPicker.swift` | The iPhone app's `LiveStage` viewer (`CloudIphoneLiveStore`): it opens watching, and its floating orb holds Take over, Placement, the device tiles, More and Exit viewer, like the simulator viewer's; `CloudIphoneModel` lifecycle, Dusk hero/2x2 card, Keep on (`cloudPhone.keepAlive`), Phone inspector, and testers' provider pick. |
 
 ## Gotchas / fragile areas
@@ -77,7 +81,8 @@ The Worker var `CLOUD_PHONE_ACCESS` decides who has it, with no app release:
 - `CLOUD_PHONES_PAUSED=1` refuses new phones (503 `phone_paused`).
 
 In DAEX, the iPhone tool's "Runs on" row shows the "DAEX Cloud" chip only with
-access (else "DAEX Cloud soon"). Picking it equals `daex devices use ios@cloud`.
+access (else "DAEX Cloud soon"). Both the chip and `daex devices use ios@cloud`
+target the cloud iPhone. An agent naming that target grants no spending approval.
 
 Manage the beta list with `scripts/cloud-owner.mjs phone <account> on|off`
 ([account-test-tool.md](../ade-cloud/account-test-tool.md)), or the owner route
@@ -156,11 +161,41 @@ credits when that switch is on. Out of credits with extra off, a start answers
   `enforcePhoneAllowance` stops the phone or sets `stop_at`; the minute tick
   stops it then (`stopPhonesDue`). DAEX never pays a provider for a minute
   nobody pays for.
+- **Simulator builds on a runner use credits too**, at the phone's price: 5 a
+  minute, or 4 with ads, by the second (`phoneBuildMeter.ts`, migration 0170).
+  A build that runs on the phone (NoMac) is part of the phone's own charge.
+  - *What it charges:* the time Revyl reports that the build ran. A failed or a
+    cancelled build charges the time it ran. The queue, the upload, the status,
+    the log, a refused start, an app registered by its contents and an
+    unchanged source charge nothing. Install links and TestFlight builds
+    charge nothing.
+  - *Admission* (`buildAllowance` in `phones.ts`, `claimBuild`): the start claims its row and its
+    longest time in one write, guarded by `phone_allowance_gen`. The time is
+    what the credits, the daily cap and the unverified quota allow beside the
+    live phones, at most 1,800 s. Under 60 s, the start is refused before Revyl
+    is asked. The claim also holds each live phone to its part of the daily cap
+    (`requested_stop_at`); an extension, checked against the cap, moves
+    that end, and the time the build leaves unused goes back to the phones
+    (`phone_cap_at`, `releasePhoneCap`). `reserved_seconds` is that hold and is never charged;
+    `metered_seconds` is what the build ran.
+  - *Settlement:* each status read, a cancel, the end, the minute tick
+    (`reconcileBuild`), the period's turn and account deletion settle the
+    build. Each one adds only what `credited_milli` lacks, so a repeat adds
+    nothing. A build that runs through the period's turn charges its time so
+    far to the period that ends, and the rest to the new one. When Revyl names
+    no run time and nobody saw the build run, it charges nothing. A row from before migration 0170 has no `kind` and never charges.
+  - *Ads:* the build is a target of its own (`phone:build:<id>`), so a chat's
+    ads lower its price before any phone exists.
+  - *Consent:* `build.start` needs `buildCredits: true` in its body. A DAEX
+    from before gets 409 `phone_needs_update`, because it says that builds are
+    free. Its status, log and running builds still work.
 - **Free-use cap:** a free-plan start is refused (503, unexplained) once the
   month's free use reaches the owner's cap.
 - **Agents:** a person starts it freely within credits. An agent's start asks the
   person on a card, a full-auto chat's too, unless a saved always-allow rule for
-  the iPhone covers it. An automation starts it without asking; plan-mode chats never. The RPC server
+  the iPhone covers it. A build on a runner asks the same way before it uploads, and that one
+  yes also covers the phone that the same command starts. A phone that runs is no yes
+  to a build beside it. An automation starts it without asking; plan-mode chats never. The RPC server
   stamps the caller on `CLOUD_PHONE_SPEND_ACTIONS`; `cloudPhoneAgentGuard` in
   `registry.ts` checks it.
 - **What agents read:** `daex cloud status` carries `credits`, `iphone` (access,
@@ -174,24 +209,25 @@ credits when that switch is on. Out of credits with extra off, a start answers
 
 ## Providers
 
-- **Order** (`routeOf`): NoMac first; Revyl only on a paid plan, as fallback when
-  NoMac definitely refuses, and only when `CLOUD_PHONE_REVYL=on`.
+- **Every plan has every ability.** Free, Plus, Pro and Max get the same Cloud
+  iPhone. Only credits bound it: no plan has a limit of its own on Revyl phones.
+- **Order** (`routeOf`): for the cloud iPhone, NoMac first. Revyl takes a start
+  that needs what only Revyl does, on every plan. When NoMac has no phone free,
+  only a paid plan falls back to Revyl. Both need `CLOUD_PHONE_REVYL=on`. Standalone cloud device builds (no-Mac install links
+  `build.unsigned_ipa` and cloud TestFlight `build.release`) run on Revyl's
+  runners for both Free and paid plans through `deviceBuildAllowance` (see
+  `release` below).
 - **Routing by need** (`routeForNeeds`, owner 2026-12-03; brings back #2451's
-  idea): a start whose `needs` (or `device`) only some providers do goes to
-  those, NoMac first when it can. A paid plan reaches Revyl for a Revyl-only
-  need while its per-period Revyl limit (`revylLimitMicros`, the plan's price)
-  lasts; past it the answer is 503 `phone_busy` with no limit named. Free is
-  refused with 402 `phone_needs_paid`: what a paid plan's iPhone does, what to
-  try instead (a Mac's simulator, a preview, launch arguments; `INSTEAD`), and
-  that Free's iPhone does the rest. Needs no one phone does together answer 409
+  idea): a cloud iPhone start whose `needs` (or `device`) only some providers
+  do goes to those, NoMac first when it can, on every plan. Needs no one phone does together answer 409
   `phone_lacks` and say to split them. A tester's pick never moves (409 when
   it can't). A running phone is never swapped for a need: 409 `phone_lacks`,
   and the brain's sentence names the stop and the `launch --needs` that gets one that can
-  (on Free, the paid-plan answer instead). The brain asks with the command's need (`withPhone`), so
+  The brain asks with the command's need (`withPhone`), so
   `control orientation` or `locale` on no running phone
   starts one that can. `perf`, `shake` or a `pinch` step only uses a phone already up: its
   refusal names the `launch --needs` that gets one. `GET /cloud/phone` with no phone running adds
-  `onRequest` (what a start that needs it gets on this plan) and `paidOnly`. A free plan's
+  `onRequest` (what a start that needs it gets) and `paidOnly`, which is always empty and stays for older apps. A free plan's
   refused start answers 503 `phone_busy`. A lost answer (5xx, timeout) is never
   retried elsewhere. Only providers this client can drive count (the brain names
   them in `providers` on `POST /cloud/phone`).
@@ -251,6 +287,10 @@ credits when that switch is on. Out of credits with extra off, a start answers
   argument checks, packing, proof filing and chat notices, and retries once on
   a fresh phone after `CloudPhoneGoneError`. A driver owns only how one provider
   is driven.
+- **Stop during preparation.** Stop cancels earlier commands for the same phone
+  slot on this brain, even when there is no running phone to stop. Finishing a
+  pack, build, approval or sign-in cannot start that phone or retry on a new
+  one. Other slots and commands started after Stop keep working.
 - **NoMac.** The brain holds a per-phone token (`nmp_…`, 2 hours, cannot start,
   list or stop phones, never logged) and calls NoMac's tools directly.
   One build (`app_run`/`tests_run`) runs per phone at a time (`buildSlots` in
@@ -261,14 +301,14 @@ credits when that switch is on. Out of credits with extra off, a start answers
   under way and answers its result. A build whose cancel failed keeps its slot and
   the newer answers `build_busy`. NoMac builds Debug or Release only:
   `launch` refuses another configuration before a phone starts unless the
-  build's tools (a recorded Metal need NoMac's hosts lack) send it to another
+  build's tools (an Expo app) send it to another
   provider (`nextPhoneBuildsOnItself`).
 - **Revyl.** Each account gets its own Revyl workspace (`ade-<userId>`, a
   synthetic `revyl+<hash>@ade-app.dev` address, never the person's email). No
   per-phone token: the brain calls `POST /cloud/phone/call {action, body?,
   query?}` with its account sign-in (`proxy.<name>` allowlist, `build.install`
   into the live phone, and the account's builds,
-  `build.upload_url|start|status|logs`, which need no phone). The driver turns the
+  `build.upload_url|start|status|logs|cancel`, which need no phone). The driver turns the
   accessibility tree into the same screen text as NoMac and acts with plain
   taps (never Revyl's AI-priced targeting). Builds run on Revyl's runners
   before any phone starts (**Builds before the phone**), on the image
@@ -281,24 +321,19 @@ credits when that switch is on. Out of credits with extra off, a start answers
   row (`recording_ref`) so any brain can stop it. Revyl has no time limit of its
   own: `stop_at` is set at start and the minute tick stops it.
 - **Build tools a provider lacks** (`CLOUD_PHONE_BUILD_NEEDS`: `metal`, `expo`).
-  `expo` is an Expo app's build, which only Revyl's recipe does (NoMac's
-  `app_run` runs Xcode on the source as it went up): it is a standing gap
-  (`CLOUD_PHONE_PROVIDER_BUILD_LACKS`, `nomac: ["expo"]`), folded into
-  `buildGaps` with no report, so an Expo start or build always routes to Revyl
-  on a paid plan, Free is told `phone_needs_paid` ("build Expo apps"), and
-  NoMac's toolchain row lists `lacks: ["expo"]`. A report of a standing need
-  is ignored (`recordBuildGap`). A tester who picked NoMac gets
+  `expo` is an Expo app's custom-native simulator build on the cloud iPhone,
+  which only Revyl's recipe does (NoMac's `app_run` runs Xcode on the source as
+  it went up): it is a standing gap (`CLOUD_PHONE_PROVIDER_BUILD_LACKS`,
+  `nomac: ["expo"]`), folded into `buildGaps`, so an Expo
+  cloud-iPhone start or simulator build always routes to Revyl, on every plan,
+  and NoMac's toolchain row lists `lacks: ["expo"]`. A tester who picked NoMac gets
   `EXPO_NEEDS_RUNNER` instead of a doomed build, and `daex apple test` on an
-  Expo app is refused before any phone starts. NoMac's hosts lack Apple's
-  Metal Toolchain. A brain whose build failed for it
-  reports `missing { phoneId, need }` on its next start; the server records it
-  per provider (`recordBuildGap`, `cloud_phone_build_gaps`) for a day
-  (`CLOUD_PHONE_BUILD_GAP_MS`), only for the reporter's own recent phone. A start
-  naming `builds: ["metal"]` then skips that provider (`routeForBuilds`) and
-  swaps a live phone. A free plan is told before any minute is spent (402
-  `phone_needs_paid`); with no provider left, 409 `phone_build_unavailable`. The
-  brain names `metal` for a project with a `.metal` file or a past Metal build
-  (`metalProjects`, in memory). Revyl's build step (`buildCommand` in
+  Expo app is refused before any phone starts. The gap is about the compile
+  only: the finished app runs on either provider's phone (**Artifacts**).
+  `metal` moves nothing now: NoMac's Xcode 27.2 has Apple's Metal Toolchain.
+  The need and a start's `missing` report stay on the wire for older apps, and
+  the server ignores both. It also ignores the old rows of
+  `cloud_phone_build_gaps`. Revyl's build step (`xcodebuildWithMetalSteps` in
   `phoneRevylBuild.ts`) downloads the toolchain and retries when needed. `test` is
   never moved (Revyl has no tests).
 - **Builds before the phone.** A Revyl build belongs to the account, not to a
@@ -311,12 +346,16 @@ credits when that switch is on. Out of credits with extra off, a start answers
   Toolchain fetch before a large compile outran; Revyl allows 4 hours). A
   claim with no job holds that plus 15 minutes; the brain follows a build 45
   minutes (`BUILD_WAIT_MS`). With no Revyl phone
-  up, `build.upload_url` and `build.start` are held to a new phone's checks
-  (`buildRefusal` in `phones.ts`: pause, credits, free-use cap, the route) and
-  run only where the route's first stop is Revyl; elsewhere 409
-  `phone_builds_on_phone` and the brain builds on the phone. So a free plan
-  never reaches Revyl's runners this way. A build costs no credits; its runner
-  time counts in the paid plan's Revyl limit (`revylSpentMicros`). The brain
+  up, simulator `build.upload_url` and `build.start` are held to a new phone's
+  checks (`buildRefusal` in `phones.ts`: pause, credits, free-use cap, the
+  route) and run only where the route's first stop is Revyl; elsewhere 409
+  `phone_builds_on_phone` and the brain builds on the phone. The build uses
+  credits while it runs (see **Credits and the money guard**). Standalone
+  device builds (`build.unsigned_ipa` install links and `build.release`
+  TestFlight) use `deviceBuildAllowance` instead, and no credits. While a build
+  runs, `getStatus` answers it as `build` (its tool, newest log line and
+  `id`) with no phone, so the boot card shows it, and `stop` cancels it
+  (`build.cancel`). The brain
   (`buildBeforePhone` in `cloudPhoneService.ts`) builds first for `launch`,
   `install` and `build`, starts the phone only for a build that worked, and
   stops a phone that start made (by its id, `DELETE /cloud/phone?phoneId=`)
@@ -326,11 +365,48 @@ credits when that switch is on. Out of credits with extra off, a start answers
   good build in memory (12 hours, 50 projects, keyed by the source's paths,
   sizes and change times), so a `launch` of the same source installs it
   without building. NoMac always builds with the phone up. The brain decides
-  before it packs (`mayBuildBeforePhone`), as the server routes: the route's
-  first stop, or for a Metal project (or an Expo app, read before packing)
+  before it packs (`buildFirstRoute`), as the server routes: the route's
+  first stop, or for an Expo app (read before packing)
   the first stop not found without that build tool (`toolchains[].lacks`). The busy fallback later in the route
   never takes a build the first stop can do, so on an auto route that starts
   with NoMac `daex apple build` refuses at once (exit 1) with nothing packed.
+- **Artifacts** (`phoneArtifacts.ts`, `cloudPhoneArtifacts.ts`). An app goes on
+  a phone by its identity, `CloudPhoneArtifact`: `{ kind: "simulator",
+  versionId }` or `{ kind: "expo_go", sdkMajor, clientVersion }`. The Worker
+  checks that the build is the account's own simulator build, makes the signed
+  download link, and gives it only to the phone's provider. A request with any
+  other field (a link) is refused. No answer, log, report or row has a link.
+  `POST /cloud/phone` takes `artifact` for the start; `app.install_artifact` and
+  `app.install_status` on `/cloud/phone/call` put it on a running phone of either
+  provider. When the link ran out, the status answers `needs_new_link`, and the
+  brain asks for the install once more with that `install_id`: the Worker makes a
+  new link, and a status stays a read. So an Expo app compiles on Revyl's runner and runs on a NoMac phone at the
+  usual price. A Revyl phone starts only for what only Revyl does (`perf`,
+  `network`, `rotate`, `pinch`, `a11y`, device state) or a launch with `--env`.
+  A running phone stays up during the compile and gets the app in place.
+  `GET /cloud/phone` says `installsByArtifact: true`; without it (an older
+  server) the brain keeps the older routes.
+- **Build cache** (`phoneBuildCache.ts`, migration 0171). The brain's memory of
+  a project's last build comes first. Then `build.lookup` asks D1, before
+  anything is packed, uploaded or approved. It finds, for this account:
+  - the exact same source: installed with no upload, no runner and no credits;
+  - for a Debug build of an Expo app, the same native code: also installed as it
+    is, because Metro sends the JavaScript;
+  - for a Release build of an Expo app, the same native code: a build still runs
+    and uses credits, but it only bundles the new JavaScript into the saved app
+    (`phoneExpoRepack.ts`). If a step of that repack fails, the same build
+    compiles in full.
+
+  The server hashes the project, folder, scheme, configuration, Xcode image and
+  recipe version into the key, so a Debug build never answers for a Release one.
+  Only a build that succeeded, and whose app Revyl confirms, is recorded: by the
+  status read that ends it, or by the minute tick. A source that changed while it
+  packed (`volatile-…`) is never recorded. `--clean` uses no earlier build. A
+  build that Revyl no longer has leaves the record. Rows go after 28 days, past
+  40 an account, and with the account. The native code's name comes from the
+  project's own `@expo/fingerprint` (`expoNativeFingerprint.ts`), with the native
+  code of each package read file by file, plus lockfiles and patches; without it
+  only the exact source matches.
 - **Signing.** Every Revyl build is signed ad hoc for the Simulator
   (`CODE_SIGN_IDENTITY=- CODE_SIGNING_ALLOWED=YES`), never unsigned: an
   unsigned `.app` installs but has no entitlements, so Keychain calls fail
@@ -349,15 +425,17 @@ credits when that switch is on. Out of credits with extra off, a start answers
   `ios/` out of git; a committed `ios/` is never regenerated or cleaned);
   writes `ios/.xcode.env.local` with `NODE_BINARY` (Xcode's bundling phase
   otherwise misses node); runs `pod install`; builds the workspace's own
-  scheme. It builds **Release** unless `--configuration` names another: a
-  Debug build loads its JavaScript from a dev server the cloud iPhone can't
-  reach. Nothing in it uses git (absent from Revyl's Xcode 27 images) or a
+  scheme. `launch`, `install` and `build` make **Release** unless
+  `--configuration` names another: a Debug build loads its JavaScript from a dev
+  server, which `daex expo preview --machine cloud` runs. That preview's Debug
+  build (`devClient`) gets `expo-dev-client` for the app's SDK in the runner's own copy
+  only, never in the person's project. Nothing in it uses git (absent from Revyl's Xcode 27 images) or a
   bash newer than 3.2. npm 12 (Xcode 27 images) runs no dependency install
   script unless `package.json` allows it (`allowScripts`, from `npm
   approve-scripts <package>`); the log says so up front when none is allowed.
   Revyl's `REVYL_USE_FINGERPRINT` repack is not used: it needs Revyl's own
-  setup/build split, and DAEX's own reuse (an unchanged source installs the
-  last good build) plus the caches below cover the repeat case.
+  setup/build split. DAEX's **Build cache** and the caches below cover the
+  repeat case.
 - **Path caches.** Each Revyl build caches its Swift packages
   (`spm-<cache_key>`) and `Pods` beside a `Podfile.lock` (`pods-<cache_key>`),
   saved only after a build that worked and only when a lockfile changed. An
@@ -378,7 +456,10 @@ credits when that switch is on. Out of credits with extra off, a start answers
 - **Revyl's pane** is DAEX's own viewer page,
   `<server>/cloud/phone/viewer#whep=…&ws=…`: Revyl's WebRTC video with a clear
   canvas for touches; input goes over Revyl's socket, keys batched every 25 ms.
-  The links stay after `#` so no server log sees them.
+  The links stay after `#` so no server log sees them. The desktop pane reads
+  the same links and plays the stream itself, so a change to that page's
+  protocol must also go into `cloudPhoneRevylStream.ts` and
+  `cloudPhoneRevylInput.ts`.
 
 ## Architecture
 
@@ -394,8 +475,8 @@ tools pane (CloudIphonePanel)   CLI (daex apple …)   any provider's agent
 
 - **Brain.** `cloud_phone` actions: `getStatus`, `start`, `stop`, `look`, `act`,
   `screenshot`, `launch`, `installApp`, `control`, `logs`, `record`, `runTests`,
-  `perf`; `build` and `buildLog` (no phone, no credits, so agents use them
-  without the spending guard); and `view` and `keepAlive` for the pane. `getStatus` carries
+  `perf`, `build` (no phone, but it uses credits, so it has the spending
+  guard); `buildLog`, `release` and `buildUnsignedIpa` (no phone, no credits, no spending guard); and `view` and `keepAlive` for the pane. `getStatus` carries
   `lastActivityAt` (this brain's last call) for the idle countdown. With no live
   phone it carries `lastEndReason` and `lastStoppedWhy`, and `daex apple status`
   prints them ("last phone ended: …"), so a phone that died by itself does not
@@ -404,18 +485,36 @@ tools pane (CloudIphonePanel)   CLI (daex apple …)   any provider's agent
   phone is found ended (`cloudPhoneRun.ts`).
 - **CLI.** `cliCloudIphone.ts` maps each `daex apple` verb to one `cloud_phone`
   action on this machine's brain.
-- **Desktop pane.** `cloudPhoneViewHost.ts` paints the provider's control page
-  in an offscreen window and streams the cropped canvas as JPEG; input goes
-  through that page's debugger (`Input.dispatch*`), because `sendInputEvent`
-  lands off target on a scaled display. Frames are sent only on change plus one
-  keyframe a second, and a still page paints at 4 fps. Measured on Windows (the
-  perf baseline points here): idle 17.5% of a core before that change, 8.5%
-  after, 2.3% with the pane closed.
+- **Desktop pane.** 3D first, Flat one click away; a switch never restarts the
+  phone. No path sends pictures as JPEG or bytes.
+  - *Direct (Revyl).* The renderer plays the WebRTC stream in one `<video>` and
+    sends touches over the control socket. 3D samples that video as a texture
+    and draws only when a new frame arrives; Flat shows the element itself. The
+    renderer's CSP allows only the stream and socket hosts in
+    `CLOUD_PHONE_CONNECT_SOURCES`; a link to any other host, or a stream that
+    never connects, falls back to the page.
+  - *Page, Flat (NoMac).* The provider's page in a sandboxed, in-memory
+    `WebContentsView` laid over the screen box. The person touches it
+    directly. A menu or dialog over the phone moves the view aside and leaves
+    a still in its place.
+  - *Page, 3D (NoMac).* The page paints in a hidden window with
+    `useSharedTexture`; each GPU frame is lent to the pane as a `VideoFrame`
+    (at most 2 on their way, 4 held). Input goes through that page's debugger
+    (`Input.dispatch*`), because `sendInputEvent` lands off target on a scaled
+    display. Where the GPU can't share frames, the pane shows Flat and says why.
+  - A waiting native view keeps 2 px inside the window's corner: Chromium
+    stops a page that is fully outside from drawing.
 - **DAEX Web** has no main process, so its pane is an iframe of the provider's
   view (no rail, no 3D). Desktop reaches `cloud_phone` by its runtime pin; web
   through `cloudPhone.*` sync commands on the chat's machine.
-- **Running strip and top bar** share `renderer/state/cloudPhoneLive.ts`: model,
-  time on, credits left, idle countdown (Keep on in the last 90 s). The pane
+- **Status card and top bar** share `renderer/state/cloudPhoneLive.ts`. The card
+  (`CloudPhoneStatusCard.tsx`) floats over the pane's one backdrop, with the
+  stage below it: a native view lies over everything the pane draws, so the
+  flat screen must never reach the card. It has the model and time on beside
+  Stop, then what the phone uses now and the idle stop. In the last 90 s the
+  countdown stands where the time on was, beside Keep on (under the buttons in
+  a narrow pane), and nothing else moves. The credits left show only while no
+  phone runs, and in the rail's menu. The pane
   reads every 30 s while running; the top bar on focus, every 30 s while
   running, every 2 minutes otherwise, never while hidden. The countdown is the
   earliest stop, since another machine may use the phone.
@@ -476,12 +575,29 @@ WebSocket reconnects. Tunnels close when the phone ends or the brain shuts
 down. The phone's idle timer still runs while only tunnel traffic is flowing.
 
 `daex expo preview --machine cloud` also follows `daex devices use ios@cloud`.
-It reuses the Expo Go install on the same phone and advertises the phone's
-loopback port to Metro through `EXPO_PACKAGER_PROXY_URL`. When the tunnel
-reconnects on a different phone port, rerun preview to reopen the app there.
-Projects that need custom native code are directed to
-`daex apple launch --machine cloud --configuration Release` on a supported
-plan. `daex expo stop --machine cloud` stops Metro and its tunnel. Stop the
+It advertises the phone's loopback port, not the local one, to Metro through
+`EXPO_PACKAGER_PROXY_URL`. When the tunnel reconnects on a different phone port,
+rerun preview to reopen the app there. The app on the phone is one of two
+(`cloudExpoPreview.ts`):
+
+- **Expo Go**, when it can run the project. If the account server has the SDK's
+  Expo Go (`expo_go.resolve`, `phoneExpoGo.ts`), the phone gets it from there with
+  no upload. Otherwise DAEX sends its own copy, as before.
+- **The app's own Debug build**, for custom native code or an SDK with no Expo Go.
+  It is compiled once with a dev client (credits, with the usual approval), then
+  used again until the native code changes. The phone installs it while Metro
+  starts, and DAEX opens
+  `daex-<key>://expo-development-client/?url=<the phone's address of Metro>`.
+
+`auto` picks. `--build` always takes the app's own build. `--expo-go` never
+compiles: it refuses (`expo_needs_build`) and names `--build`. An app with a
+committed `ios/` and no `expo-dev-client` is refused before anything is spent
+(`expo_dev_client_missing`), because DAEX does not change a native project. The
+refusal names both ways on: add the package, or
+`daex apple launch --machine cloud --configuration Release`, which needs no dev
+server.
+`daex expo stop --machine cloud`
+stops Metro and its tunnel. Stop the
 phone separately with `daex apple stop --machine cloud`.
 
 ## CLI
@@ -502,8 +618,8 @@ daex apple launch --machine cloud   # one command on the phone
   beta list) each phone under `recent` names its provider (`CloudPhoneUse.provider`,
   sent to no one else).
 - `daex cloud phone-provider` with no pick reads a tester's choice from the
-  account (`phone.providerChoice`) and, for `auto`, the usual order (NoMac, and
-  on paid plans Revyl when NoMac is busy; the server decides each start);
+  account (`phone.providerChoice`) and, for `auto`, the usual order (NoMac; Revyl for what
+  only Revyl does, and on paid plans when NoMac is busy; the server decides each start);
   with a pick it changes it (the account's, for every phone: an agent never does).
 - `snapshot`, `tap-element --label/--id [--hold-ms]`, `tap x y`,
   `long-press x y`, `type "text" [--submit]`, `key return|escape|delete|tab|space|up|down|left|right|home|end|pageup|pagedown`
@@ -544,10 +660,14 @@ daex apple launch --machine cloud   # one command on the phone
     requires a `.p12` (`IosSigningInputs.certificate` in Revyl's API). The key
     needs the Admin role for the cloud-managed certificate.
   - **The key:** the Worker reads it from the account vault with the caller's
-    token (`{ scope: all, kind: integration, key: appstore }`:
-    `{ keyId, issuerId, privateKeyPem }`, written by `daex integrations
-    connect appstore`). It never reaches the brain. With none, the answer is
-    409 `appstore_not_connected` and nothing is claimed.
+    token as DAEX Cloud (`{ scope: all, kind: integration, key: appstore }`,
+    `{ forCloud: true }`: `{ keyId, issuerId, privateKeyPem }`, written by
+    `daex integrations connect appstore`). It never reaches the brain. With
+    none, the answer is 409 `appstore_not_connected` and nothing is claimed.
+    If the person limited the key to specific computers without DAEX Cloud
+    (`where` excludes DAEX Cloud), the Worker refuses with 409
+    `appstore_off_in_cloud` (and `daex apple release --machine cloud --dry-run`
+    and `apple plan ship` report it unavailable).
   - **The build secret:** after the claim, the Worker writes the key as one
     Revyl build secret (`POST /variables/org_launch_env`, `is_secret`) named
     for the claim (`ADE_REL_<claim>`). The recipe names it in `secret_refs`
@@ -573,16 +693,38 @@ daex apple launch --machine cloud   # one command on the phone
   - **Team and bundle id:** `--team`, else the app target's
     `DEVELOPMENT_TEAM` (Expo: `ios.appleTeamId`); with neither the step fails
     with what to set. `--bundle-id` is a check, never a rename.
-  - **Money:** paid plans only (402 `phone_needs_paid` on Free). No phone and
-    no credits. The account's one build at a time (`cloud_phone_builds`), at
-    most `CLOUD_PHONE_RUNNER_BUILD_MAX_SECONDS`, counted in the plan's hidden
-    Revyl limit (`revylSpentMicros`; past it the release is told the phone is
-    busy). Always a fresh build: the recipe names its own secret, so its hash
-    is new each time. Dependency caches (packages, pods) are restored, but
-    build results are never reused. No artifact comes back: the export
-    uploads the app itself.
+  - **Money and limits:** Free and paid plans (no GitHub and no card needed on
+    Free while `free_github_gate` is `open`; `GET /cloud/phone` exposes
+    `freeSignedRelease: true` so clients don't offer Free cloud releases to
+    older servers). No phone and no credits. Shares one monthly build
+    allowance (`deviceBuildAllowance` in `phones.ts`; `standaloneAllowance` counts only rows of
+    `kind` `release` and `unsigned_ipa`, never a simulator build or a phone) with no-Mac install links
+    (`build.unsigned_ipa`): `deviceBuildLimitMicros(CLOUD_PLANS[plan].priceUsd)`, the plan's price and
+    never under $10 — $10 of build time on Free and Plus, $20 on Pro, $50 on
+    Max (internal cost to DAEX, never shown to people; Plus equals Free, so
+    never say all paid plans have a higher limit). The account's one build at a time
+    (`cloud_phone_builds`), capped at `Math.min(REVYL_BUILD_MAX_SECONDS (1,800 s / 30 min), budget.perConsumerSeconds)`
+    (user copy says "usually under 30 minutes", then about 5 to 30 minutes for
+    Apple to process TestFlight uploads). On
+    Free, `deviceBuildAllowance` also enforces `unverifiedLimit` (`cloud_create`),
+    `free_refused_at` (403 `free_plan_refused`), `free_github_hold` (403
+    `free_github_hold`) and `freeGateClosed` (403 `github_required`). Past
+    the monthly limit, 503 `phone_busy` (`reason: "cloud_build_allowance"`) says that install links and
+    TestFlight builds are paused for now, that a Mac can still build, and that the Cloud iPhone and
+    chats still work. It sends one Sentry warning and one PostHog event, both named `cloud_build_allowance_hit`.
+    A wait for the account's own open build is not such a refusal. Always a fresh build: the recipe names its own secret, so
+    its hash is new each time. Dependency caches (packages, pods) are restored,
+    but build results are never reused. The export uploads the app itself; the
+    signed `.ipa` is also the build's artifact, as Revyl starts none without one.
+  - **Failures:** the release step exits with a code of its own per cause
+    (`RELEASE_EXIT` in `phoneRevylBuild.ts`). Sentry (area `cloud-builds`)
+    hears `cloud.phone_build_start_failed` with Revyl's sentence, and
+    `cloud.phone_release_failed.<reason>` or `cloud.phone_build_failed.<reason>`:
+    `no_device` (the Apple team has no registered iPhone), `signing`,
+    `key_rights`, `upload`, `timeout`, `gone`, `runner`. Compile errors, a
+    build number used before and cancels stay out.
   - **Step size:** Revyl takes a step command of 8,192 bytes at most. The
-    Expo release step is about 7.8 KB, and a longer one (a very long `--path`)
+    Expo release step is about 7.4 KB, and a longer one (a very long `--path`)
     is refused (400) before anything is claimed.
 - `appearance dark|light` and `content-size <size>` are the Mac's verbs for
   `control appearance` and `control text_size`. Revyl takes short size codes
@@ -680,6 +822,36 @@ in points.
   appends LF copies to a plain tar, gzipped in Node. `install --app` on
   Windows sends each Mach-O binary and `#!` script of the bundle executable.
 
+## What a launch uploads
+
+An app at the repository's root sends every file `projectFiles` allows. For an
+app in a folder, `resolveUploadScope` picks from that same list, never adding to
+it: the app's folder, the manifests, lockfiles and tool settings above it, and
+everything they name, followed until nothing new turns up (Xcode projects and
+workspaces, build settings, build phases and the scripts they run, file lists,
+`Package.swift`, `Podfile`, `package.json` workspaces, `.xcconfig`,
+`project.yml`, symlinks). Paths stay relative to the repository. DAEX's own
+`apps/ios` (2026-12-29): 13,268 files to 1,371, and 195 MB packed to 34 MB.
+
+- **Unsure means everything.** A path worked out only when a script runs, an
+  unknown `$VAR`, a manifest that can't be read, or a path that leaves the
+  repository sends the full list (`mode: "full"` with a `fallbackReason`).
+  Reading a new kind of file must follow the same rule: throw `ScopeUnclear`,
+  never skip. The log event `cloud_phone.upload_scope` has the counts and the
+  reason's code, no file names.
+- **A narrowed upload has its own workspace.** NoMac writes only what changed
+  since the last archive of the same workspace name. A narrowed upload that
+  shared the full project's name lost a build script on 2026-12-09. The NoMac
+  project id and archive name, and Revyl's cache key, now come from
+  `uploadWorkspaceKey` (repository, app folder, `narrow-v1`). Change what
+  narrowing means and you must change `narrow-v1`. Full uploads keep their old
+  names.
+- **Every relist works the scope out again**, so a file added to
+  `project.pbxproj` while the phone boots is sent. An archive whose scope changed
+  while it was packed is packed again, up to 4 times.
+- A clean public repository that NoMac fetches from Git is a full checkout, and
+  is reported as one.
+
 ## Limits
 
 - Three models: iPhone 17 Pro (default), iPhone 17 Pro Max, iPad Pro 11-inch
@@ -694,18 +866,15 @@ in points.
   A control view on any computer or the phone app marks the phone
   (`cloud_phones.person_at`, migration 0110, `personAt` in its state), and the
   holder's brain reads that mark before it stops the phone, so a person
-  driving it through another computer is never stopped. A launch still sends the whole repository
-  (DAEX's own: 226 MB packed). Sending only a self-contained app folder (29
-  MB) was tried on 2026-12-09 and reverted: NoMac unpacked the narrowed archive
-  without one of its files (`Scripts/validate-posthog-project-token.sh`, in the
-  archive but missing on the phone), so its build failed.
+  driving it through another computer is never stopped. See "What a launch uploads" for how much it sends.
 - Upload at most 2 GB packed. NoMac keeps the account's workspace 48 hours after
   last use; a stop removes the phone's apps but keeps the project and build
   cache.
 - NoMac allows 20 phones at once across all accounts; past that a start queues
   and gives up after 6 minutes ("No cloud iPhone was free…").
-- Builds are Xcode projects (Swift/ObjC, SwiftPM, CocoaPods from
-  `Podfile.lock`, XcodeGen) and, on a paid plan's Revyl route, Expo apps.
+- Cloud iPhone simulator builds are Xcode projects (Swift/ObjC, SwiftPM,
+  CocoaPods from `Podfile.lock`, XcodeGen) and Expo apps with custom native
+  code, on every plan.
   Other stacks upload a Simulator build with `install --app`.
 - Typical speed: most commands 0.5–4 s, a new phone 8–13 s, first launch on a
   new phone 11–21 s, a cached build of a large app about 90 s.

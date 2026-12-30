@@ -10,15 +10,12 @@ import UIKit
 /// (`WorkProviderSignInCard`) draw the same parts over the same controller,
 /// which runs the provider's own sign-in on the machine it was given.
 
-/// "Sign in as you@example.com. Your browser can be on another account. Check
-/// the name on Codex's page before you approve." With no known account: "Check
-/// the account on Codex's page before you approve."
 func providerSignInAccountNote(provider: String, expected: String?) -> String {
   let label = workProviderSignInLabel(provider)
   if let expected, !expected.isEmpty {
-    return "Sign in as \(expected). Your browser can be on another account. Check the name on \(label)'s page before you approve."
+    return "Pick \(expected) when \(label) opens."
   }
-  return "Check the account on \(label)'s page before you approve."
+  return "\(label) opens in your browser so you can pick an account."
 }
 
 /// A sign-in link as a QR code, so another device can open it.
@@ -73,6 +70,10 @@ struct ProviderSignInStepList: View {
     }
     .onChange(of: controller.awaitingCode) { _, awaiting in
       if awaiting { codeFocused = true }
+    }
+    // A code works once: none stays in the field after its sign-in moved on.
+    .onChange(of: controller.phase) { _, phase in
+      if phase != .waiting { code = "" }
     }
   }
 
@@ -214,6 +215,10 @@ struct ProviderSignInStepList: View {
           .buttonStyle(ADEKitButtonStyle(prominent: true))
           .disabled(code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || controller.submitting)
         }
+      } else if controller.kind == .antigravity {
+        Text("Getting Google's sign-in page…")
+          .font(.system(size: 12))
+          .foregroundStyle(ADEColor.textMuted)
       } else {
         Text(controller.deviceCode == nil
           ? "Approve on \(linkHost ?? "\(label)'s page"). This finishes by itself."
@@ -260,6 +265,7 @@ struct ProviderSignInSheet: View {
     provider: String,
     machineName: String,
     host: ProviderAccountsHost?,
+    instanceId: String? = nil,
     expected: String?,
     readAccount: @escaping () async -> String?,
     onDone: @escaping () -> Void
@@ -269,7 +275,7 @@ struct ProviderSignInSheet: View {
     self.expected = expected
     self.readAccount = readAccount
     self.onDone = onDone
-    _controller = StateObject(wrappedValue: WorkProviderSignInController(provider: provider, host: host, instanceId: nil))
+    _controller = StateObject(wrappedValue: WorkProviderSignInController(provider: provider, host: host, instanceId: instanceId))
   }
 
   #if DEBUG
@@ -296,7 +302,12 @@ struct ProviderSignInSheet: View {
       banner
       ScrollView {
         VStack(alignment: .leading, spacing: 18) {
-          ADESettingsNotice(message: providerSignInAccountNote(provider: provider, expected: streamerMode ? nil : expected), tone: .warn)
+          if controller.phase != .done {
+            Text(providerSignInAccountNote(provider: provider, expected: streamerMode ? nil : expected))
+              .font(.caption)
+              .foregroundStyle(ADEColor.textSecondary)
+              .fixedSize(horizontal: false, vertical: true)
+          }
           ProviderSignInStepList(controller: controller, code: $code)
           if controller.phase == .done {
             endState

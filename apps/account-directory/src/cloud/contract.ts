@@ -1,11 +1,15 @@
 import { BRAND } from "../../../desktop/src/shared/brand";
+import { parseOpenCodeSelection, type ConnectionSelection } from "../../../desktop/src/shared/connectionPreferences";
+import { decodeConnectionRoute, isConnectionRoute, isOpenCodeConnectionModel, savedOpenCodeConnection } from "../../../desktop/src/shared/connectionRoute";
 import { PRODUCT_NAME_PATTERN } from "../../../desktop/src/shared/brandNames";
 import type { RoutineEventFacts, RoutineEventFilter } from "../../../desktop/src/shared/routineEventFilter";
 import type { SessionToolUse } from "../../../desktop/src/shared/sessionToolUse";
+import type { CliSessionRoute } from "../../../desktop/src/shared/cliSessionRoute";
 import { normalizeSessionLeadConfig, type SessionLeadConfig } from "../../../desktop/src/shared/lead";
 import { normalizeSessionWorkGroup, type SessionWorkGroup } from "../../../desktop/src/shared/workGroups";
 import type { BotCopyModels } from "../../../desktop/src/shared/botRestingCopy";
 import type { CloudSavedModelsCompact } from "../../../desktop/src/shared/cloudSavedModels";
+import type { ApiModelMetadata } from "../../../desktop/src/shared/apiConnections";
 import type { CloudPlanId } from "./billingPaths";
 
 /**
@@ -77,6 +81,7 @@ import type { CloudPlanId } from "./billingPaths";
  *   PUT    /cloud/launches/:launch/files/:file          { fileId, sizeBytes }   (raw body, before the start)
  *   GET    /cloud/launches/:launch                      CloudLaunchRecord   (the caller, and the computer once it signed in)
  *   PUT    /cloud/launches/:launch/stages               CloudLaunchRecord   (from the computer: CloudLaunchStagesUpdate)
+ *   POST   /cloud/launches/:launch/resume-cli-sign-in   CloudLaunchRecord   (original computer only, after a fresh subscription sign-in)
  *   GET    /cloud/launches/:launch/files/:file          the file's bytes   (from the computer)
  *   DELETE /cloud/launches/:launch                      CloudLaunchRecord   (cancel; deletes the computer before the agent starts)
  *   POST   /cloud/launches/:launch/join                 CloudLaunchJoinResult   NO account token: the computer's join code (CloudLaunchJoinRequest)
@@ -127,7 +132,16 @@ import type { CloudPlanId } from "./billingPaths";
  * sends it only then, because an older server ignores it.
  * `{ onlyIfRestedAt }` (the `backups.restedAt` a work check read the lane's
  * work from): the same guard for any delete, and the rest must still be that
- * one; else 409 `work_changed` (or the codes above), and nothing is deleted.
+ * one; else 409 `work_changed` (or the codes above), and nothing is deleted. A person's delete (`reason: "user"`) whose
+ * save isn't sure answers `work_not_saved` in place of the two `backup_` codes, so `withoutCopy` is always a way out.
+ * Every delete of a computer that DAEX ran on saves its work first, whatever the client sends (a person's lane, for the
+ * 30-day undo, `CloudDeletedLane`): 409 `work_not_saved` with the reason when not all of it could be saved, and nothing
+ * is deleted. `{ saveFirst: true }`: the client then asks the person itself. `{ withoutCopy: true }`, with or without
+ * `keepLane`: the person said to delete it without a new copy. `reason: "moved"` skips the save only when the server
+ * sees the computer that took its place, and this one's DAEX is still paused from before the copy; else 409 `work_changed`.
+ * An answer of the provider that says nothing (a time-out) is a delete for the client: the server finishes it. An older server ignores `saveFirst` and `withoutCopy` and saves nothing.
+ * A client that leaves before the answer cancels nothing: the server finishes a person's delete within some minutes, or
+ * keeps the computer when its work can't be saved, and emails that it stays. A second delete meanwhile is a 409 `computer_deleting`.
  * `POST /cloud/instances` with `{ moveFromInstanceId }` gives the new computer
  * that computer's disk (a move). A move never counts against the computer
  * limit (its computer replaces the old one).
@@ -247,6 +261,11 @@ export const CLOUD_PATHS = {
   launches: "/cloud/launches",
   /** `POST CloudRunnerChatMoveRequest`: what a chat borrowed follows it to its new chat id (`runnerComputers.ts`). Rows only; wakes nothing. */
   runnerChat: "/cloud/runner-chat",
+  /** `POST { chatIds, archived }`: these chats were archived, so what they borrowed goes once it rests with nothing to lose (`laneArchive.ts`), or came back. An older server answers 404. */
+  runnerChatsArchived: "/cloud/runner-chat/archived",
+  runnerLane: "/cloud/runner-lane",
+  /** Only a signed-in local brain registers a chat or tracked CLI for a lane. */
+  runnerMembership: "/cloud/runner-membership",
   /** A computer moved to the other kind by the server (`moves.ts`): `GET` the list, `GET`/`DELETE` `/:move`. Started with `POST /cloud/instances/:id/move`. */
   moves: "/cloud/moves",
   frees: "/cloud/frees",
@@ -270,6 +289,13 @@ export const CLOUD_PATHS = {
   mentions: "/cloud/mentions",
   /** Fork capsules saved at rest (`forkCapsules.ts`). */
   capsules: "/cloud/capsules",
+  /** Lanes the person deleted in the last 30 days, with saved work (`deletedLanes.ts`). */
+  deletedLanes: "/cloud/lanes/deleted",
+  /**
+   * `POST /:lane { archived: boolean }`: archives or unarchives a lane with nothing awake (`laneArchive.ts`). `GET` and
+   * `POST` without a lane are its computer's (`CloudLaneArchiveAsks`). An older server answers 404.
+   */
+  laneArchive: "/cloud/lanes/archived",
   /** Lane backups saved at rest: each lane's unpushed work (`laneBackups.ts`). */
   backups: "/cloud/backups",
   /** Per-repo warm snapshots scoped strictly to the authenticated account (`repoSnapshots.ts`). */
@@ -311,7 +337,7 @@ export const CLOUD_PATHS = {
   accountLedgerEntries: "/account/ledger/entries",
   /**
    * The ADE Cloud iPhone (`phones.ts`): `GET` its `CloudPhoneState`; `POST`
-   * `{ device?, attach?, providers?, needs?, appPackage?, buildVersion? }` starts the account's phone or
+   * `{ device?, attach?, providers?, needs?, appPackage?, buildVersion?, initialLocale?, artifact? }` starts the account's phone or
    * answers its live one (`CloudPhoneStart`, a fresh token each time; with
    * `attach` it never starts one and answers 409 `phone_not_running`);
    * `providers` lists the `CloudPhoneProvider`s the client can drive (none
@@ -331,8 +357,19 @@ export const CLOUD_PATHS = {
    * a provider that has no per-phone token (Revyl). The server holds the key,
    * names the phone, and passes the provider's answer back as it is (JSON or
    * bytes). `PROXY_ACTIONS` and `BUILD_ACTIONS` in `phoneRevyl.ts` list the actions.
+   *
+   * Four actions work with every provider (`CLOUD_PHONE_ARTIFACT_ACTIONS`):
+   * `build.lookup` and `expo_go.resolve` need no phone, `app.install_artifact`
+   * and `app.install_status` need a live one. They name an app only by its
+   * identity (`CloudPhoneArtifact`), never by a link.
    */
   phoneCall: "/cloud/phone/call",
+  /**
+   * `GET|HEAD <prefix><sdk>/<version>/<sha256>.app.zip?exp=&sig=`: Expo Go's
+   * Simulator app for a phone to download (`phoneExpoGo.ts`). The signature is
+   * the permission. Only the server makes these links, and no client sees one.
+   */
+  phoneExpoGoFile: "/cloud/phone/expo-go/",
   /** `POST { provider }` (`CloudPhoneProviderChoice`): a tester picks the provider of their phones. 403 `phone_not_on_account` for anyone else. */
   phoneProvider: "/cloud/phone/provider",
   /**
@@ -372,8 +409,8 @@ export const CLOUD_PATHS = {
   sponsoredFeedback: "/cloud/sponsored/feedback",
   /**
    * Pricing v3 (`adPrice.ts`): `POST` `CloudAdSentRequest`, a person sent a
-   * message in a chat that uses DAEX Cloud. Answers `CloudAdProofAnswer`. Not
-   * sent for CLI sessions, automations or outside agents. Answers 404 while
+   * message in a chat or tracked CLI that uses DAEX Cloud. Answers `CloudAdProofAnswer`.
+   * Never sent for a shell, automation or outside agent. Answers 404 while
    * Pricing v3 doesn't reach the account.
    */
   sponsoredSent: "/cloud/sponsored/sent",
@@ -509,16 +546,46 @@ export const CLOUD_KEPT_LANE_MACHINE_KEY_METADATA = "ade_kept_lane_machine_key";
  * computer on the same branch, and that computer's create ends this record.
  */
 /**
- * `POST /cloud/lanes/without-computer/:lane/moved`: the kept lane came back on
- * the person's own machine (`toMachineKey`). The record goes, and so does the
- * lane's data under every other machine key; what moved to `toMachineKey`
- * stays. `keepBackups`: the lane there has other work than its backup, so the
- * backup stays for the person.
+ * `POST /cloud/lanes/without-computer/:lane/moved` keeps the chats moved to
+ * `toMachineKey`. Only the exact Git copy verified on that machine may go.
+ * Without a receipt (older apps), or with keepBackups, Git copies stay.
+ * Staged versions and the undo of ignored files have independent ownership.
  */
-export type CloudLaneMovedRequest = { toMachineKey: string; keepBackups: boolean };
+export type CloudLaneMovedRequest = {
+  toMachineKey: string;
+  keepBackups: boolean;
+  verifiedGit?: Pick<CloudLaneBackup, "machineKey" | "fingerprint">;
+};
 
 /** A lane's last size: one of the four sizes, or a DAEX Cloud Mac (`CloudLaneWithoutComputer.sizeId`). */
 export type CloudLaneSizeId = CloudTierId | "mac";
+
+/** How long the saved work of a deleted cloud lane is kept: as long as a local lane's (`DELETED_LANE_KEEP_DAYS`). */
+export const CLOUD_DELETED_LANE_KEEP_MS = 30 * 24 * 60 * 60_000;
+
+/** The refusal of a lane's delete whose work couldn't all be saved: nothing was deleted. */
+export const CLOUD_WORK_NOT_SAVED_CODE = "work_not_saved";
+/** Longest a save before a delete takes (`saveFrozen`), as a client waits for it. */
+export const CLOUD_SAVE_FIRST_TIMEOUT_MS = 7 * 60_000;
+
+/**
+ * A cloud lane the person deleted, whose saved work can still come back:
+ *   GET    /cloud/lanes/deleted                { lanes: CloudDeletedLane[] }
+ *   POST   /cloud/lanes/deleted/:lane/restore  { ok }: a lane without a computer again; its next message makes one, with the work
+ *   DELETE /cloud/lanes/deleted/:lane          { ok }: the saved work goes now
+ * An older server answers 404 to each. `commits` and `files` count what was not on GitHub.
+ */
+export type CloudDeletedLane = {
+  laneId: string;
+  laneName: string;
+  projectOrigin: string | null;
+  branchRef: string | null;
+  deletedAt: number;
+  expiresAt: number;
+  commits: number;
+  files: number;
+  bytes: number;
+};
 
 export type CloudLaneWithoutComputer = {
   laneId: string;
@@ -561,6 +628,8 @@ export type CloudLaneWithoutComputer = {
   formerMachineKey: string | null;
   /** When the computer went, in ms. */
   since: number;
+  /** The person archived the lane, in ms: listed with the archived lanes, not the active ones. Left out for a lane that isn't. */
+  archivedAt?: number;
 };
 
 export type CloudInstance = {
@@ -641,9 +710,10 @@ export type CloudInstance = {
   /**
    * `restedAt`: when it began the rest its backups are from (any start
    * ends it); a delete that sends it back as `onlyIfRestedAt` goes only while
-   * that rest holds. Absent from an older server.
+   * that rest holds. Absent from an older server. `savedAt`: when it last
+   * reported its save, so what it read from then on is from this rest.
    */
-  backups?: { saved: boolean; problems: CloudBackupProblem[]; restedAt?: number | null } | null;
+  backups?: { saved: boolean; problems: CloudBackupProblem[]; restedAt?: number | null; savedAt?: number | null } | null;
   /** The files git ignores on it, as it last read them: no saved copy holds them. Null before its first read. */
   ignoredFiles?: CloudIgnoredFiles | null;
   /**
@@ -672,12 +742,14 @@ export type CloudInstance = {
    * and never as asleep. Absent from an older server: null.
    */
   botId?: string | null;
-  /**
-   * The local chat this computer is a borrowed DAEX Cloud runner for
-   * (`CloudRunnerLaunchRequest`); null for any other computer. Shown in that
-   * chat's header card and Settings › DAEX Cloud, never as a lane.
-   */
+  /** A chat-scoped runner only. Older clients release these when deleting that chat. */
   runnerChatId?: string | null;
+  /** The borrowing lane, distinct from a Cloud computer hosting a lane. */
+  runnerLaneId?: string | null;
+  /** Changes when a replacement takes over the workspace. */
+  runnerGeneration?: number;
+  /** The account is restarting this runner or moving its workspace. Both ends are unavailable. */
+  runnerBusy?: boolean;
   /** Optional repository origin cloned into this borrowed runner at boot. */
   runnerProjectOrigin?: string | null;
   /**
@@ -879,7 +951,20 @@ export type CloudLaneWork = {
   checkedAt: number;
   unpushed: boolean;
   prState: "draft" | "open" | "merged" | "closed" | null;
+  /**
+   * The pull request of each lane's current branch, never of a branch the lane
+   * had before (at most `CLOUD_LANE_WORK_MAX_PRS`). Older computers and
+   * servers leave it out: `prState` then names no lane.
+   */
+  prs?: CloudLaneWorkPr[];
+  /**
+   * Docker on the computer holds containers or volumes, which no saved copy
+   * has. Left out when the computer couldn't say.
+   */
+  dockerData?: boolean;
 };
+export type CloudLaneWorkPr = { laneId: string; state: "draft" | "open" | "merged" | "closed"; number: number };
+export const CLOUD_LANE_WORK_MAX_PRS = 50;
 
 /** What a part of a computer's disk holds. `caches` and `docker` can be cleared from ADE. */
 export const CLOUD_DISK_USAGE_KINDS = ["repository", "dependencies", "docker", "android", "caches", "other"] as const;
@@ -932,6 +1017,8 @@ export type CloudComputerActivityReport = {
    * An older brain leaves it out.
    */
   openTerminals?: number;
+  /** Private provider sign-in PTYs included in openTerminals. */
+  authOnlyTerminals?: number;
   /**
    * A DAEX Cloud Mac's drive (`~/drive`) now, in bytes, read with a statfs,
    * and the NoMac session the brain runs in (`ADE_CLOUD_MAC_SESSION`, from
@@ -1050,14 +1137,17 @@ export type CloudComputerStatus = {
 /**
  * Files git ignores in the computer's lanes (`.env`, a local database): the
  * idle cleanup's save never pushes them, so a delete loses them. The brain
- * reads them at its idle step, while it is awake anyway. `paths` are the
- * first `CLOUD_IGNORED_FILES_MAX_PATHS` (a folder ends in `/`), `more` counts
- * the rest. Folders that come back with a build or an install
+ * counts them at its idle step, while it is awake anyway. `more` is the count.
+ * `paths` is always empty: a name can say a secret, so none leaves the computer
+ * (an older brain sent the first `CLOUD_IGNORED_FILES_MAX_PATHS`, which the
+ * server only counts). Folders that come back with a build or an install
  * (`node_modules`, `dist`) are left out and only counted in `rebuildable`.
  * `incomplete`: some lane couldn't be read (a timeout, a broken worktree), so
- * there may be more than listed; an older brain leaves it out.
+ * there may be more than listed; an older brain leaves it out. `copied`: they
+ * are in the saved copy of the computer's last save, as the server recorded it
+ * (`CloudBackupReport.ignoredSaved`), so a cleanup loses none of them.
  */
-export type CloudIgnoredFiles = { checkedAt: number; paths: string[]; more: number; rebuildable: number; incomplete?: boolean };
+export type CloudIgnoredFiles = { checkedAt: number; paths: string[]; more: number; rebuildable: number; incomplete?: boolean; copied?: boolean };
 export const CLOUD_IGNORED_FILES_MAX_PATHS = 10;
 
 /**
@@ -1576,14 +1666,17 @@ export type CloudFreePlan = {
   github?: CloudFreePlanGithub;
 };
 
-/** Days a GitHub account must be old before its ADE account gets free hours (a card with no charge skips the wait). */
+/** Minimum age for a GitHub account to verify a Free account and raise its limits. */
 export const CLOUD_FREE_GITHUB_MIN_AGE_DAYS = 30;
 
 /**
  * The free plan's GitHub rules, on the free plan only (`ok` on a paid plan).
- * - `ok`: nothing is held (the account claimed its GitHub account, or used ADE Cloud before the rules).
- * - `no_github`: no GitHub account is connected (or the connection ended), so no free hours yet.
- * - `too_new`: the GitHub account is younger than 30 days; free hours start at `oldEnoughAt`, or now with a card (no charge).
+ * - `ok`: nothing is held. While admission is open this includes Free accounts
+ *   without GitHub or with a GitHub account younger than 30 days. They keep
+ *   their credits if admission closes.
+ * - `no_github`: admission is closed and there is no usable GitHub account.
+ * - `too_new`: admission is closed and the GitHub account is younger than 30 days.
+ *   Free credits start at `oldEnoughAt` or now with a card (no charge).
  * - `used`: that GitHub account already gives another ADE account its free plan.
  * - `checking`: GitHub couldn't be asked yet; ADE tries again in a few minutes.
  * While not `ok`, the free plan's hours are 0. Paid plans, earned hours and extra hours still work.
@@ -1594,7 +1687,11 @@ export type CloudFreePlanGithub = {
   state: CloudFreePlanGithubState;
   /** When a `too_new` GitHub account turns 30 days old (ms); null otherwise. */
   oldEnoughAt: number | null;
-  /** A card saved with no charge starts the free hours now (`POST /cloud/billing/free-unlock`): only for `too_new`. */
+  /**
+   * Offer a card at no charge (`POST /cloud/billing/free-unlock`). With `ok`
+   * this is optional verification to raise limits on Free. With `too_new`
+   * it also lifts the age hold. Use `state` to tell whether GitHub holds credits.
+   */
   canUnlockWithCard: boolean;
   /** The connected GitHub login, for `too_new` and `used`; null otherwise. */
   githubLogin: string | null;
@@ -1827,6 +1924,7 @@ export function ignoredFilesList(ignored: Pick<CloudIgnoredFiles, "paths" | "mor
  */
 export function ignoredFilesSentence(ignored: CloudIgnoredFiles | null | undefined): string {
   if (!ignored) return "DAEX doesn't know yet which files git ignores on it (such as .env or a local database); those are never saved, so they won't be kept.";
+  if (ignored.copied) return "Files that Git ignores (such as .env) are saved too.";
   const list = ignoredFilesList(ignored);
   const builds = ignored.rebuildable > 0 ? " Build and install folders such as node_modules aren't listed: they come back when you build." : "";
   if (ignored.incomplete) {
@@ -1916,9 +2014,12 @@ export const CLOUD_BACKUP_MISSING_FOLDER_SENTENCE = `This lane's folder is missi
 export const CLOUD_BACKUP_SAVE_STOPPED_SENTENCE = `The save stopped before this lane; ${BRAND.NAME} saves it at the next rest.`;
 /** Ends a refusal that names what to fix in the lane's files (a path git can't carry, for one). */
 export const CLOUD_BACKUP_UNTIL_THEN_SUFFIX = `${BRAND.NAME} can't save this lane's work until then.`;
-// The reasons the server's own save check stops (`saveBeforeDelete`, the idle cleanup).
+// The reasons the server's own save check stops (`deleteSave.ts`, the idle cleanup).
 export const CLOUD_SAVE_PREPARE_FAILED_SENTENCE = `${BRAND.NAME} on the computer couldn't stop its agents and save its chats.`;
 export const CLOUD_SAVE_ADE_TOO_OLD_SENTENCE = `This computer's ${BRAND.NAME} is too old to save its lanes' work. It saves them after it updates, the next time it rests.`;
+// The save worked, but doesn't say that it has everything (`deleteGate.ts`).
+export const CLOUD_SAVE_FILES_LEFT_SENTENCE = `The last save doesn't include the files that Git ignores, such as .env. ${BRAND.NAME} saves them after it updates, the next time this is used and rests.`;
+export const CLOUD_SAVE_CHATS_LEFT_SENTENCE = `The last save doesn't include every chat. ${BRAND.NAME} saves them the next time this is used and rests.`;
 export const CLOUD_SAVE_UNREACHABLE_SENTENCE = `${BRAND.CLOUD_NAME} couldn't reach the computer to check its saved work.`;
 
 /**
@@ -1943,7 +2044,7 @@ const knownSentencesNow = (): ReadonlyArray<readonly [RegExp, string]> => (known
   CLOUD_BACKUP_NOT_SAVED_SENTENCE, CLOUD_BACKUP_NEVER_SAVED_SENTENCE, CLOUD_BACKUP_TOO_LARGE_SENTENCE, CLOUD_BACKUP_ACCOUNT_FULL_SENTENCE,
   CLOUD_BACKUP_STAGED_ONLY_SENTENCE, CLOUD_BACKUP_SUBMODULE_SENTENCE, CLOUD_BACKUP_NO_COMMIT_SENTENCE, CLOUD_BACKUP_GITHUB_UNREACHABLE_SENTENCE,
   CLOUD_BACKUP_MISSING_FOLDER_SENTENCE, CLOUD_BACKUP_SAVE_STOPPED_SENTENCE, CLOUD_BACKUP_UNTIL_THEN_SUFFIX, CLOUD_SAVE_PREPARE_FAILED_SENTENCE,
-  CLOUD_SAVE_ADE_TOO_OLD_SENTENCE, CLOUD_SAVE_UNREACHABLE_SENTENCE,
+  CLOUD_SAVE_ADE_TOO_OLD_SENTENCE, CLOUD_SAVE_UNREACHABLE_SENTENCE, CLOUD_SAVE_FILES_LEFT_SENTENCE, CLOUD_SAVE_CHATS_LEFT_SENTENCE,
 ].map((sentence) => [new RegExp(underEitherName(sentence), "g"), sentence] as const));
 
 /** A stored reason in today's words: each sentence DAEX stored under the old name reads with the current one. */
@@ -2037,7 +2138,7 @@ export function idleHeldWords(
   if (laneName && reason.startsWith(`${laneName}: `)) reason = reason.slice(laneName.length + 2);
   const ignored = entry.ignoredFiles ?? null;
   const list = ignored ? ignoredFilesList(ignored) : null;
-  const ignoredLine = !ignored
+  const ignoredLine = ignored?.copied ? null : !ignored
     ? "Files git ignores, such as .env, are never saved."
     : list
       ? `Files git ignores are never saved: ${list}.${ignored.incomplete ? ` ${BRAND.NAME} couldn't read every lane, so there may be more.` : ""}`
@@ -2214,6 +2315,8 @@ export const CLOUD_CHAT_PROOF_MAX_PER_CHAT = 60;
 export const CLOUD_CHAT_PROOF_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 /** The computer says what the saved picture is of (`image`, or `video` for a still); the read answers it back. */
 export const CLOUD_CHAT_PROOF_SOURCE_HEADER = "x-ade-proof-source";
+/** A helper can fill a missing picture only for the saved generation it inspected. */
+export const CLOUD_CHAT_PROOF_COPY_HEADER = "x-ade-proof-copy";
 export type CloudChatProofSource = "image" | "video";
 export type CloudChatProofKind = "webp" | "png" | "jpeg" | "gif";
 export const CLOUD_CHAT_PROOF_MIME: Readonly<Record<CloudChatProofKind, string>> = {
@@ -2223,9 +2326,12 @@ export const CLOUD_CHAT_PROOF_MIME: Readonly<Record<CloudChatProofKind, string>>
   gif: "image/gif",
 };
 
-/** `/cloud/chats/:machine/:chat/proof/:artifact`. */
+/** One small account read before a helper converts or sends any pictures. */
+export const cloudChatProofListPath = (machineKey: string, chatId: string): string =>
+  `${CLOUD_PATHS.chats}/${encodeURIComponent(machineKey)}/${encodeURIComponent(chatId)}/proof`;
+
 export const cloudChatProofPath = (machineKey: string, chatId: string, artifactId: string): string =>
-  `${CLOUD_PATHS.chats}/${encodeURIComponent(machineKey)}/${encodeURIComponent(chatId)}/proof/${encodeURIComponent(artifactId)}`;
+  `${cloudChatProofListPath(machineKey, chatId)}/${encodeURIComponent(artifactId)}`;
 
 /**
  * What a picture's first bytes say it is, or null for anything else (SVG,
@@ -2277,6 +2383,11 @@ export type CloudChatRowInput = {
   /** True: the computer knows whom the chat reports to. Without it a null `parentChatId` or `spawnKind` says nothing. */
   parentKnown?: boolean;
   /**
+   * For a `peer`: whether a person took the chat over or moved it out by hand,
+   * so it leaves its Lead's crew. Left out by older computers.
+   */
+  reportingTakenOver?: boolean;
+  /**
    * The chat's settings as its composer shows them (thinking level, Fast,
    * preset, access mode), so a client shows the same ones while the computer
    * rests. Older computers leave it out; older servers drop it.
@@ -2308,6 +2419,18 @@ export type CloudChatRowInput = {
    * Left out: an older computer that says nothing about it (`cloudSessionLeadOf`).
    */
   lead?: SessionLeadConfig | null;
+  /**
+   * ISO time the chat started. Lists sort by it, so a resting chat keeps its
+   * place. Left out by older computers: a client then has only `lastActivityAt`.
+   */
+  startedAt?: string | null;
+  /** The chat's one-line status note, as the chat wrote it; null: none. Left out: an older computer that says nothing about it. */
+  statusNote?: string | null;
+  /**
+   * What a Lead waited for when its computer saved it ("Waiting for 2 threads", `leadRestLine`); it goes before its note.
+   * Null: nothing. Left out: no Lead, or an older computer.
+   */
+  restLine?: string | null;
 };
 
 /** A lane color as a saved row or a launch carries it: `#rrggbb`. */
@@ -2382,6 +2505,14 @@ type CloudChatRowTextSetting = (typeof CLOUD_CHAT_ROW_TEXT_SETTINGS)[number];
  * (for example `reasoningEffort: null` is the model's default level).
  */
 export type CloudChatRowSettings = Partial<Record<CloudChatRowTextSetting, string | null>> & {
+  openCodeSelection?: ConnectionSelection;
+  connectionKeyVersion?: string;
+  /** Account key selection only. Never copy a secret or a device-specific credential id. */
+  credentialId?: "default" | null;
+  /** A device-only key must be reselected on the destination. */
+  requiresLocalKey?: true;
+  /** A restore must not turn automation work into a personal subscription chat. */
+  inheritedUnattended?: true;
   fastMode?: boolean;
   fastTier?: "ultrafast" | null;
 };
@@ -2402,10 +2533,34 @@ const ROW_PRESET_ID_MAX_CHARS = 1_024;
  * left out. Null when nothing is left. The computer passes its whole chat
  * summary; the server checks what the computer sent again.
  */
-export function cloudChatRowSettingsOf(value: unknown): CloudChatRowSettings | null {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
-  const record = value as Record<string, unknown>;
+export function cloudChatRowSettingsOf(value: unknown, row?: { provider?: unknown; model?: unknown } | null): CloudChatRowSettings | null {
+  const record: Record<string, unknown> = value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
   const settings: CloudChatRowSettings = {};
+  const provider = row?.provider ?? record.provider;
+  const model = row?.model ?? record.model;
+  const directId = typeof record.presetId === "string" && isConnectionRoute(record.presetId) ? record.presetId : undefined;
+  if (record.inheritedUnattended === true || record.surface === "automation" || record.automationId || record.automationRunId) {
+    settings.inheritedUnattended = true;
+  }
+  if (record.credentialId === "default" || record.credentialId === null) settings.credentialId = record.credentialId;
+  if (record.requiresLocalKey === true || (typeof record.credentialId === "string"
+    && record.credentialId !== "default" && record.credentialId.trim())) settings.requiresLocalKey = true;
+  if (record.openCodeSelection !== undefined) {
+    const choice = parseOpenCodeSelection(record.openCodeSelection);
+    if (choice?.id.startsWith("api:") && choice.keyVersion && choice.keyVersion === record.connectionKeyVersion
+      && !record.credentialId && !record.presetId && !record.instanceId && !record.cloudKeyVersion) {
+      settings.openCodeSelection = choice;
+      settings.connectionKeyVersion = choice.keyVersion;
+    } else settings.requiresLocalKey = true;
+  } else if (!directId && (isOpenCodeConnectionModel(record.modelId) || isOpenCodeConnectionModel(model)
+    || (record.connectionKeyVersion !== undefined && (!provider || provider === "opencode")))) {
+    // A registry ID identifies a key slot, never the revision in use when
+    // the chat was saved. Legacy rows without the pin cannot be resumed.
+    const pin = savedOpenCodeConnection(record.modelId, record.connectionKeyVersion, model);
+    if (!pin || (provider && provider !== "opencode") || record.credentialId || record.presetId
+      || record.instanceId || record.cloudKeyVersion != null || settings.requiresLocalKey) settings.requiresLocalKey = true;
+    else settings.connectionKeyVersion = pin.connectionKeyVersion;
+  }
   for (const key of CLOUD_CHAT_ROW_TEXT_SETTINGS) {
     const entry = record[key];
     if (entry === null) settings[key] = null;
@@ -2414,6 +2569,15 @@ export function cloudChatRowSettingsOf(value: unknown): CloudChatRowSettings | n
       && entry.length <= (key === "presetId" ? ROW_PRESET_ID_MAX_CHARS : ROW_SETTING_MAX_CHARS)
       && ROW_SETTING_TOKEN.test(entry)
     ) settings[key] = entry;
+  }
+  if (directId) {
+    const direct = decodeConnectionRoute(directId);
+    if (!direct || record.requiresLocalKey || record.connectionKeyVersion !== undefined || record.openCodeSelection !== undefined
+      || record.instanceId || record.cloudKeyVersion !== undefined || record.credentialId
+      || (record.modelId != null && record.modelId !== direct.model)) settings.requiresLocalKey = true;
+    // A direct model can contain spaces. Preserve the exact validated name
+    // even when it isn't a token in the regular registry.
+    else if (record.modelId != null) settings.modelId = direct.model;
   }
   if (typeof record.fastMode === "boolean") settings.fastMode = record.fastMode;
   if (record.fastTier === "ultrafast" || record.fastTier === null) settings.fastTier = record.fastTier;
@@ -2999,6 +3163,10 @@ export type CloudChatMessageAddResult = {
 
 /** What the computer lists: its own queued messages, oldest first, with what it needs to send them. */
 export type CloudComputerQueuedMessage = CloudChatQueuedMessage & {
+  openCodeSelection?: ConnectionSelection;
+  connectionKeyVersion?: string;
+  /** The saved direct connection observed at enqueue, never a request to switch. */
+  connectionPresetId?: string;
   /** The chat's project on the computer, from its saved row; null when the row never named it. */
   projectId: string | null;
   laneId: string | null;
@@ -3013,6 +3181,10 @@ export type CloudComputerQueuedMessage = CloudChatQueuedMessage & {
   botAsk?: CloudBotAskEnvelope | null;
   remoteWake?: CloudRemoteWakeEnvelope | null;
 };
+
+/** The computer also checks this selection for sends queued before a launch finished. */
+export type CloudSendConnection = Pick<CloudComputerQueuedMessage,
+  "provider" | "modelId" | "targetKind" | "connectionPresetId" | "connectionKeyVersion" | "openCodeSelection" | "settings">;
 
 /**
  * The `error` of a queued message whose chat the computer has the lane for but
@@ -3076,7 +3248,9 @@ export const CLOUD_COMPUTER_COMMANDS = {
  * image. The computer also names them on each queue read
  * (`CLOUD_COMPUTER_FEATURES_HEADER`), which is what decides that read.
  */
-export const CLOUD_COMPUTER_FEATURES = ["chat_queue", "chat_controls", "remote_wake", "session_edits", "chat_restore", "person_use", "scout_move"] as const;
+/** This reader verifies a direct connection before launching or delivering a message. */
+export const CLOUD_CONNECTION_FEATURE = "direct_connections";
+export const CLOUD_COMPUTER_FEATURES = ["chat_queue", "chat_controls", "remote_wake", "session_edits", "chat_restore", "person_use", "scout_move", CLOUD_CONNECTION_FEATURE] as const;
 export type CloudComputerFeature = typeof CLOUD_COMPUTER_FEATURES[number];
 /** The header a computer names its features in on its queue reads (`GET /cloud/instances/:id/messages`): a comma list. */
 export const CLOUD_COMPUTER_FEATURES_HEADER = "x-ade-computer-features";
@@ -3115,7 +3289,7 @@ export type CloudSaveForRestReport = {
  * the part). This is encryption at rest, not end-to-end: the server can open
  * it, so it can give it back to the account.
  *
- *   GET    /cloud/backups[?laneId=][&machineKey=][&before=] { backups: CloudLaneBackup[], next? }: the newest 200; `next` is the `before` of the rest
+ *   GET    /cloud/backups[?laneId=][&machineKey=][&includeIgnored=1][&before=] { backups: CloudLaneBackup[], next? }: the newest 200; `next` is the `before` of the rest; `ignored:` copies need `includeIgnored=1` with `laneId` or `machineKey`
  *   GET    /cloud/backups/:m/:lane                        CloudLaneBackup
  *   GET    /cloud/backups/:m/:lane/:kind/:part            the part's bytes (`bundle` only from a native caller)
  *   POST   /cloud/backups/:m/:lane/uploads                CloudBackupUploadStarted   (from the computer: CloudBackupUploadStart)
@@ -3123,6 +3297,7 @@ export type CloudSaveForRestReport = {
  *   POST   /cloud/backups/:m/:lane/uploads/:id/commit     CloudLaneBackup   (from the computer: CloudBackupUploadCommit)
  *   DELETE /cloud/backups/:m/:lane                        { deleted }   (from the computer: the lane's work has been pushed)
  *   POST   /cloud/backups/:m/:lane/restored               { ok }   (from the computer that applied it)
+ *   POST   /cloud/backups/restore-result                  { ok }   (from the computer: CloudRestoreResult)
  *   POST   /cloud/backups/report                          { state }   (from the computer: CloudBackupReport)
  *
  * Only a computer of the account writes, and only under its own machine key.
@@ -3133,6 +3308,17 @@ export type CloudBackupKind = "bundle" | "patch";
 export const CLOUD_BACKUP_MAX_BYTES = 50 * 1024 * 1024;
 /** One part of a backup: under the Worker's memory, as a capsule part. */
 export const CLOUD_BACKUP_MAX_PART_BYTES = 6 * 1024 * 1024;
+/**
+ * The files of a lane that git ignores (`.env`), in a backup of their own beside the lane's, with this id prefix:
+ * a delete of the lane takes them at once, while the lane's own work is kept for the undo. Never in git, on GitHub, in a
+ * log, an error or an event.
+ */
+export const IGNORED_FILES_ID_PREFIX = "ignored:";
+/** Larger ones are not saved, and the computer is then kept: one file, and all files of a lane together. */
+export const CLOUD_IGNORED_FILE_MAX_BYTES = 2 * 1024 * 1024;
+export const CLOUD_IGNORED_FILES_MAX_BYTES = 20 * 1024 * 1024;
+/** Said when a lane's ignored files don't fit. Never names one. */
+export const CLOUD_BACKUP_IGNORED_FILES_SENTENCE = "Some files here that Git ignores (such as a local database) are too large to save. Until then, DAEX keeps this lane's computer.";
 /** Most stored bytes of one account's backups, as the fork capsules: about 20 lanes at the full lane cap. */
 export const CLOUD_BACKUP_MAX_ACCOUNT_BYTES = 1024 * 1024 * 1024;
 /** The `work-state` line of stashes that the computer's last push saved. Stashes made since have another id. */
@@ -3151,10 +3337,10 @@ export const CLOUD_BACKUP_ACCOUNT_FULL_SENTENCE = `This account's saved lane wor
  */
 export const CLOUD_BACKUP_ABOUT_SENTENCES: readonly string[] = [
   "Before a DAEX Cloud computer rests, DAEX saves each lane's unpushed commits, uncommitted changes and new files that git doesn't ignore.",
-  "Files git ignores, such as an ignored .env, are not saved.",
+  `Small files git ignores, such as an ignored .env, are saved too: up to ${CLOUD_IGNORED_FILE_MAX_BYTES / (1024 * 1024)} MB each and ${CLOUD_IGNORED_FILES_MAX_BYTES / (1024 * 1024)} MB together. Dependency and build folders, such as node_modules, are not.`,
   "Saved work is kept in DAEX's storage, encrypted at rest. It is not end-to-end encrypted: DAEX's servers can open it so they can give it back to you.",
   `Each lane can save up to ${CLOUD_BACKUP_MAX_BYTES / (1024 * 1024)} MB, and your account up to ${CLOUD_BACKUP_MAX_ACCOUNT_BYTES / (1024 * 1024 * 1024)} GB. Work over that is not saved, and its computer is kept instead.`,
-  "DAEX keeps the backup until you push all your work to the repository, delete the backup or delete the lane.",
+  "DAEX keeps the backup until you push all your work to the repository or delete the backup. After you delete the lane, DAEX keeps all of it for 30 more days so you can undo it.",
 ];
 /** The one sentence a cleanup gives when a lane has no current backup. */
 export const CLOUD_BACKUP_NOT_SAVED_SENTENCE = "DAEX couldn't save this lane's work.";
@@ -3178,7 +3364,11 @@ export type CloudLaneBackupFacts = {
   commits: number;
   /** Files the snapshot changes. */
   files: number;
+  /** The lane whose files git ignores this copy holds (`IGNORED_FILES_ID_PREFIX`), when it is one: its id is only a hash of it. */
+  ignoredOf?: CloudIgnoredCopyLane;
 };
+
+export type CloudIgnoredCopyLane = { laneId: string; laneName: string | null; branchRef: string | null };
 
 export type CloudLaneBackup = CloudLaneBackupFacts & {
   machineKey: string;
@@ -3212,6 +3402,10 @@ export type CloudBackupUploadCommit = { instanceId: string; bundleParts: number;
  * of the same work. `failed` and `too_large` keep the computer.
  */
 export type CloudBackupLaneState = "clean" | "saved" | "unchanged" | "failed" | "too_large";
+export const CLOUD_BACKUP_FAILURE_PHASES = [
+  "read", "pack", "upload", "cleanup", "ignored", "missing_folder", "branch_diverged", "interrupted", "unknown",
+] as const;
+export type CloudBackupFailurePhase = typeof CLOUD_BACKUP_FAILURE_PHASES[number];
 export type CloudBackupLaneReport = {
   laneId: string;
   laneName?: string | null;
@@ -3220,6 +3414,8 @@ export type CloudBackupLaneReport = {
   fingerprint?: string | null;
   /** One plain sentence for `failed` and `too_large`. */
   reason?: string | null;
+  /** Diagnostics for `failed` only. Older clients omit this. Never used to decide whether work is saved. */
+  failurePhase?: CloudBackupFailurePhase;
 };
 /**
  * `POST /cloud/backups/report`, at the end of each save: the state of every
@@ -3232,8 +3428,38 @@ export type CloudBackupReport = {
   instanceId: string;
   reportId: string;
   complete: boolean;
+  /** Diagnostics only. An explicit stop interrupted the round, with no read failure or report overflow. */
+  interrupted?: boolean;
   lanes: CloudBackupLaneReport[];
+  /** Every lane on this computer is archived, since then (ms); null: one is in use. Left out when it is not known, and by an older DAEX. */
+  archivedAt?: number | null;
+  /** The files git ignores are in the saved copies too. */
+  ignoredSaved?: boolean;
+  /** The lanes on this computer that are not archived, but for the main folders. Left out when they are not known. */
+  lanesInUse?: string[];
+  /** The save's last report: the chats, their history and the CLI and shell copies are on the account too, so an archived lane's computer may go (`laneArchive.ts`). */
+  allSaved?: boolean;
 };
+/** A restore on the destination computer, separate from putting the lane back in the list. */
+export const CLOUD_RESTORE_RESULTS = [
+  "applied", "already_here", "kept_newer_local_work", "kept_branch_differs",
+  "git_failed", "tree_mismatch", "branch_prepare_failed", "mark_failed",
+  "extra_work_failed", "kept_extra_branch", "extras_applied", "files_left", "files_failed", "files_applied",
+] as const;
+export type CloudRestoreResult = typeof CLOUD_RESTORE_RESULTS[number];
+
+export type CloudBackupReportAnswer = { state: CloudBackupReportState };
+/**
+ * What the person did to a computer's lane while it slept: its brain reads this at each wake, before any message, and at
+ * each save, does the same there, and says each is done (`POST { instanceId, laneId, archived }`).
+ */
+export type CloudLaneArchiveAsks = { asks: Array<{ laneId: string; archived: boolean }> };
+/**
+ * The answer to an archive or unarchive of a lane with nothing awake (`POST /cloud/lanes/archived/:lane`).
+ * `computerStays`: the lane is archived, and its computer is still there, asleep; why, in one sentence for the person.
+ * Left out when it went, and by an older server.
+ */
+export type CloudLaneArchived = { ok: true; computerStays?: string };
 /** `current`: every lane is clean or has its backup on the server. */
 export type CloudBackupReportState = "current" | "failed";
 export type CloudBackupSaveSummary = {
@@ -3243,6 +3469,8 @@ export type CloudBackupSaveSummary = {
   unchanged: number;
   clean: number;
   failed: number;
+  /** Some files that git ignores are not in a saved copy, so a delete would lose them. An older DAEX saves none and leaves it out. */
+  ignoredFilesLeft?: boolean;
 };
 /** What the person sees of a computer whose lanes are not all saved (the cleanup keeps it). */
 export type CloudBackupProblem = { laneId: string; laneName: string | null; reason: string };
@@ -3288,6 +3516,11 @@ export const CLOUD_SESSION_MAX_PER_COMPUTER = 50;
 
 /** What the computer sends with a copy. */
 export type CloudSessionRowInput = {
+  /** Omitted by older computers. OpenCode CLI has no portable conversation
+   * file, so this row alone pins its registry model and account key revision. */
+  cliRoute?: CliSessionRoute;
+  /** Identifies the CLI history saved alongside this screen. Older computers omit it. */
+  cliHistoryRevision?: string;
   /** `cli`: a provider's CLI in an ADE terminal; `shell`: a plain shell. */
   kind: "cli" | "shell";
   title: string | null;
@@ -3313,6 +3546,9 @@ export type CloudSessionRowInput = {
   snoozedUntil?: string | null;
   settledAt?: string | null;
   workGroup?: SessionWorkGroup | null;
+  /** When it started, and its status note, as on a chat's row. Older computers leave them out. */
+  startedAt?: string | null;
+  statusNote?: string | null;
 };
 
 export type CloudSessionRow = CloudSessionRowInput & {
@@ -3475,6 +3711,8 @@ export type CloudLaneOverview = {
     /** Older servers leave these out. */
     & Partial<Pick<CloudLaneWithoutComputer, "type" | "cpu" | "memoryGb">> | null;
   prState: CloudLaneWork["prState"];
+  /** The person archived the lane, in ms: no active list shows it or its chats. Left out for a lane that isn't, and by older servers. */
+  archivedAt?: number;
   /**
    * The lane's pull requests, at most `CLOUD_LANE_MAX_PRS`: the one of its
    * Upstream task when the computer saved no row for it, then what the computer
@@ -3492,7 +3730,9 @@ export type CloudProjectOverview = {
   /** The first page of the project's saved chats (`GET /cloud/chats` reads the rest with `nextChatCursor`). */
   chats: CloudChatRow[];
   nextChatCursor: string | null;
+  /** The newest saved CLIs and shells. `nextSessionCursor`: there are more (`GET /cloud/sessions`); older servers leave it out. */
   sessions: CloudSessionRow[];
+  nextSessionCursor?: string | null;
   git: CloudGitSummaryCounts[];
   deletingSoon: Array<{ instanceId: string; laneId: string | null; deletesAt: number }>;
   checkedAt: number;
@@ -3914,6 +4154,11 @@ export type CloudRepoSnapshotDeleteResult = {
 export const CLOUD_LAUNCH_JOIN_FILE = "cloud/launch-join.json";
 /** The computer names itself on the join (its `ADE_CLOUD_INSTANCE_ID`); the server checks that it names the launch's computer in the provider's own record. A name, not a proof. */
 export const CLOUD_INSTANCE_HEADER = "x-ade-instance";
+/**
+ * A computer's own random id for one claim of an unstarted CLI (`resume-cli-sign-in`), kept private with the
+ * claim it wins. A header, so an older server ignores it and still takes the claim.
+ */
+export const CLOUD_CLI_CLAIM_HEADER = "x-ade-cli-claim";
 /** The computer's metadata names the launch that made it. */
 export const CLOUD_LAUNCH_METADATA = { launchId: "ade_launch_id" } as const;
 export const CLOUD_LAUNCH_JOIN_TTL_MS = 30 * 60_000;
@@ -4089,6 +4334,8 @@ export function cloudAutoSizeRefusalSentence(reason: CloudAutoSizeRefusal, step:
 }
 
 export type CloudServerLaunchRequest = {
+  /** A restarted launch must never adopt an implicit billing route. */
+  disableAutomaticApiKey?: boolean;
   checkoutMode?: "primary" | "new-lane";
   launchId: string;
   /** A computer with nothing on it is its own request (`CloudMachineLaunchRequest`), and so is a bot's (`CloudBotLaunchRequest`). */
@@ -4126,9 +4373,27 @@ export type CloudServerLaunchRequest = {
      */
     color?: string | null;
   };
+  /** A tracked CLI on a lane. Kept as kind "lane" for older readers. */
+  cli?: {
+    provider: string;
+    /** The revision checked by the server for an explicitly chosen native key. */
+    cloudKeyVersion?: string;
+    modelId: string;
+    prompt: string;
+    messageId?: string;
+    attachments?: CloudLaunchAttachment[];
+    switchedFrom?: { provider: string; modelId: string };
+  };
   chat?: {
     provider: string;
     modelId: string;
+    credentialId?: "default";
+    /** Client's version constraint. Without a credential override the Cloud default must still be enabled. */
+    expectedCloudKeyVersion?: string;
+    /** Server-owned. Confirming the Settings default must never turn it into a per-chat override. */
+    automaticCloudKey?: true;
+    /** Server-pinned native key generation, never a credential or a hint. */
+    cloudKeyVersion?: string;
     effort?: string | null;
     /** The chat's permission mode (`AgentChatCreateArgs.permissionMode`). */
     permissions: string;
@@ -4162,7 +4427,7 @@ export type CloudServerLaunchRequest = {
      * `ade_made_by_agent` and `ade_made_by_chat`, so the app's own agent
      * limits count it.
      */
-    | { kind: "agent"; agent: "chat" | "automation" | "mcp"; chatSessionId?: string | null };
+    | { kind: "agent"; agent: "chat" | "cli" | "automation" | "mcp"; chatSessionId?: string | null };
   /** The app's update track; left out is `beta` (the web and the phone send none; see `parseLaunchRequest`). */
   channel?: CloudUpdateChannel;
   /**
@@ -4196,6 +4461,10 @@ export type CloudServerLaunchRequest = {
   continueChat?: {
     machineKey: string;
     chatId: string;
+    /** Server copy of the saved API selection. Must still match the destination's restore. */
+    connectionPresetId?: string;
+    openCodeSelection?: ConnectionSelection;
+    connectionKeyVersion?: string;
     /** `cli`: the saved row is a CLI session copy (`chatId` is its session id); the computer restores the CLI. Left out: a chat. */
     kind?: "chat" | "cli";
     /**
@@ -4254,6 +4523,10 @@ export const CLOUD_LAUNCH_MAX_STAGES = 16;
 
 export type CloudLaunchRecord = {
   launchId: string;
+  /** The original Linux computer can continue this unstarted CLI after a new, explicit sign-in. */
+  retainedCliSignIn?: { provider: "claude" | "codex"; providerInstanceId?: string };
+  /** Generation required on all stage reports after that computer claimed the launch. */
+  cliSignInResumedAt?: number;
   state: CloudLaunchState;
   /** `machine`: a computer that only joins the account (`CloudMachineLaunchRequest`); its `request` is null and `machine` says what it is. */
   kind: CloudLaunchKind | null;
@@ -4269,6 +4542,8 @@ export type CloudLaunchRecord = {
   laneId: string | null;
   laneName: string | null;
   instanceId: string | null;
+  /** Already joined, while waiting for provider sign-in. */
+  machineKey?: string | null;
   /** The launch's facts, for the caller and the computer (null on a draft). */
   request: CloudServerLaunchRequest | null;
   /** While `needs_approval`: the page to open, and the code a signed-in ADE app approves with `/device/approve`. */
@@ -4300,6 +4575,20 @@ export type CloudLaunchRecord = {
    * says so first. False with no computer; absent from an older server.
    */
   computerInUse?: boolean;
+  /**
+   * The launch ended because its computer was deleted. `cancelled`: nothing is
+   * left to do, its agent had started or the person deleted or archived the lane.
+   * `failed`: neither, and a Retry makes a new computer unless the agent
+   * stage had begun. Absent otherwise, and from an older server.
+   */
+  computerDeleted?: boolean;
+  /**
+   * The computer that the lane of an ended launch was on last (after a move,
+   * the new one) is deleted, and by whom: the `person` (deleted the lane or
+   * its project, or archived the lane), or `other` (a cleanup, a free, a provider that lost it). Only on
+   * a launch read by its id. Absent while that computer is there.
+   */
+  computerDeletedBy?: "person" | "other";
   /**
    * A cancelled launch whose computer someone had used, cancelled without the
    * person's confirm to delete that work (`CLOUD_LAUNCH_CANCEL_DELETE_COMPUTER`):
@@ -4433,8 +4722,12 @@ export const CLOUD_BOT_HOME_ENV = "ADE_BOT_HOME_ID";
 export type CloudRunnerLaunchRequest = CloudShapeAsk & {
   launchId: string;
   kind: "runner";
-  /** The local chat session id that owns this borrowed runner. */
+  /** The requesting session. Owns the runner only outside a lane. */
   chatSessionId: string;
+  /** Resolved by the requesting brain from the session's workspace. */
+  runnerLaneId?: string | null;
+  /** Use the same template key as a Cloud lane when selecting a warm snapshot. */
+  setupKey?: string;
   /** `"linux"` (default) or `"mac"` (when Cloud Mac is offered to the account). */
   os?: CloudComputerOs;
   /** Linux tier size (`small`, `medium`, `large`, `xlarge`); defaults to `small`. Ignored for Mac. */
@@ -4449,12 +4742,14 @@ export type CloudRunnerLaunchRequest = CloudShapeAsk & {
   /** Recorded on the created computer's metadata so delete ownership stays accurate across restarts. */
   madeBy?:
     | { kind: "person" }
-    | { kind: "agent"; agent: "chat" | "mcp" | "automation"; chatSessionId?: string | null };
+    | { kind: "agent"; agent: "chat" | "cli" | "mcp" | "automation"; chatSessionId?: string | null };
 };
 
 /** What a `runner` launch made (returned on `CloudLaunchRecord.runner`). */
 export type CloudRunnerLaunchFacts = {
   chatSessionId: string;
+  runnerLaneId?: string | null;
+  setupKey?: string;
   os: CloudComputerOs;
   /** Null for a Mac, and for a size with no tier (`shapeId` names it). */
   sizeId: CloudTierId | null;
@@ -4704,16 +4999,17 @@ export type CloudCopyList = { copies: CloudCopyRecord[] };
 /**
  * What a launch waiting on a provider sign-in shows (`waiting_for_sign_in`).
  * By `kind` (`CloudRemoteSignInKind`):
+ * - `terminal`: open Claude Code's private sign-in terminal on this computer. No link or code travels here.
  * - `device`: open `url` and enter `userCode`; the computer sees it finish.
  * - `url_paste`: open `url`, then paste the code the page shows with
  *   `POST /cloud/instances/:instanceId/sign-ins/:jobId/code` (`{ code }`).
- *   Claude is this one: `claude setup-token` on the computer, and the pass
- *   it makes is saved to the account vault for every later computer.
  * - `api_key`: save the key with `PUT /cloud/sign-ins/:signInId`; the
  *   computer reads it from the account vault.
  * - `desktop`: this provider signs in only in ADE desktop (`reason` says why).
  */
 export type CloudLaunchSignIn = {
+  /** Named provider account on the target computer, distinct from the Cloud instance. */
+  providerInstanceId?: string;
   provider: string;
   label: string;
   kind: CloudRemoteSignInKind;
@@ -4755,6 +5051,7 @@ export type CloudLaunchSignIn = {
 };
 
 /** The sentences a waiting launch's `reason` carries when something changed (the apps show them as they are). */
+export const CLOUD_SIGN_IN_CODE_RETRY = "That code didn’t work. Check the code on the sign-in page and paste it again.";
 export const CLOUD_SIGN_IN_CODE_REFUSED = "That code didn't work. Open sign-in again and paste the new code.";
 export const CLOUD_SIGN_IN_LINK_CHANGED = "The sign-in page changed. Open it again.";
 export const CLOUD_SIGN_IN_CODE_EXPIRED = "The code expired. Open the page again and type the new code.";
@@ -4762,10 +5059,10 @@ export const CLOUD_SIGN_IN_CODE_EXPIRED = "The code expired. Open the page again
  * How long a cloud start waits for its provider sign-in. The server writes the
  * launch's request, so it decides: a cloud Mac (`os: "mac"` in the request, a
  * scarce machine at many times a Medium's rate) waits 10 minutes, every other
- * computer 30. The computer's wait (`waitForSignIn`) and the server's free
+ * computer 15. The computer's wait (`waitForSignIn`) and the server's free
  * window (`signInWait.ts`) both read it; `expiresAt` carries it to the cards.
  */
-export const CLOUD_SIGN_IN_WAIT_MS = 30 * 60_000;
+export const CLOUD_SIGN_IN_WAIT_MS = 15 * 60_000;
 export const CLOUD_MAC_SIGN_IN_WAIT_MS = 10 * 60_000;
 export function cloudSignInWaitMsFor(request: unknown): number {
   const os = request && typeof request === "object" ? (request as { os?: unknown }).os : undefined;
@@ -4797,7 +5094,7 @@ export type CloudLaunchList = { launches: CloudLaunchSummary[] };
 export type CloudLaunchSummary = Pick<
   CloudLaunchRecord,
   "launchId" | "state" | "kind" | "projectOrigin" | "laneId" | "laneName" | "instanceId" | "approval" | "sessionId" | "error" | "createdAt" | "updatedAt"
-> & Pick<CloudLaunchRecord, "endNote" | "computerInUse" | "keptComputerId" | "snapshot" | "bot"> & {
+> & Pick<CloudLaunchRecord, "endNote" | "computerInUse" | "computerDeleted" | "keptComputerId" | "snapshot" | "bot" | "retainedCliSignIn" | "machineKey"> & {
   /** The stage running now, or the last one (`CloudLaunchStage.id`). */
   stage: CloudLaunchStage | null;
   signIn: CloudLaunchSignIn | null;
@@ -4863,8 +5160,24 @@ export type CloudLaunchJoinResult =
   | { url: string; joinExpiresAt?: number }
   | { ok: true; state: CloudLaunchState; joinExpiresAt?: number };
 
+// Only opaque versions issued by the key store, account metadata or the
+// relay (ciphertext revision). Timestamps alone cannot identify a replacement.
+export function isCloudKeyVersion(value: unknown): value is string {
+  return typeof value === "string"
+    && /^(?:[a-f0-9]{32}|[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}|vault:[a-f0-9]{64})$/.test(value);
+}
+
 /** `PUT /cloud/launches/:launch/stages`, from the computer once signed in: a handful of writes per launch. */
 export type CloudLaunchStagesUpdate = {
+  /** Echo the generation returned when resuming a CLI whose sign-in timed out or was interrupted. */
+  cliSignInResumedAt?: number;
+  /**
+   * Only with `failed`, in place of the generation: the answer to this computer's own claim was lost, and it
+   * started nothing. Sent with generation 0, which an older server always refuses.
+   */
+  cliSignInClaimId?: string;
+  /** Confirm the native route before the first chat starts so retries keep it. */
+  selectedKey?: { provider: string; credentialId: "default"; cloudKeyVersion: string };
   /** Actual checkout id reported by a primary-aware brain. */
   laneId?: string;
   state?: "joined" | "waiting_for_sign_in" | "running" | "done" | "failed";
@@ -4881,18 +5194,17 @@ export type CloudLaunchStagesUpdate = {
  * How a provider's own sign-in can be done from another screen:
  * - `device`: the CLI shows a link and a code; the person approves on any device.
  * - `url_paste`: the person opens a link, then pastes the code it shows back.
- *   Claude is one: `claude setup-token` on the cloud computer, and the pass
- *   it makes goes to the account vault.
+ * - `terminal`: the person signs in directly in a private terminal on the computer.
  * - `api_key`: the provider reads a key the account vault keeps
  *   (`accountSignIn`, saved with `PUT /cloud/sign-ins/:id`).
  * - `desktop`: it can't move (`reason` says why); the person signs in in ADE
  *   desktop and the sign-in reaches ADE Cloud from there.
  * The person always signs in themselves; ADE never signs a provider in for them.
  */
-export const CLOUD_REMOTE_SIGN_IN_KINDS = ["device", "url_paste", "api_key", "desktop"] as const;
+export const CLOUD_REMOTE_SIGN_IN_KINDS = ["device", "url_paste", "terminal", "api_key", "desktop"] as const;
 export type CloudRemoteSignInKind = (typeof CLOUD_REMOTE_SIGN_IN_KINDS)[number];
 /** The sign-ins the account vault keeps for ADE Cloud (the desktop's `CloudSignInId`). OpenRouter's key serves OpenCode and Pi. */
-export type CloudAccountSignInId = "claude" | "codex" | "cursor" | "droid" | "grok" | "copilot" | "devin" | "muse" | "qwen" | "openrouter";
+export type CloudAccountSignInId = "claude" | "codex" | "antigravity" | "cursor" | "droid" | "grok" | "copilot" | "devin" | "muse" | "qwen" | "openrouter";
 export type CloudRemoteSignInRow = {
   provider: string;
   label: string;
@@ -4908,6 +5220,14 @@ export type CloudRemoteSignInRow = {
  * cleanup knows it and deletes the unused computer.
  */
 export const CLOUD_LAUNCH_SIGN_IN_TIMED_OUT = "The sign-in wasn't done in time, so the chat didn't start. Start it again to get a new sign-in page.";
+/**
+ * A restart of the computer cut the sign-in wait of a CLI short, before its
+ * time was over. The computer reports exactly this error, and the server takes
+ * it only while the launch still waits, on a computer that someone used. So it
+ * never marks an unused computer, which only the timeout above cleans up. An
+ * older server stores it as any other failure, with nothing to continue.
+ */
+export const CLOUD_LAUNCH_SIGN_IN_INTERRUPTED = "The computer restarted during the sign-in, so the CLI didn't start.";
 /**
  * What a failed launch whose computer was kept (`computerInUse`: someone used
  * it) says, in place of its error: the computer and its work are still there.
@@ -4935,6 +5255,15 @@ export const CLOUD_LAUNCH_CANCEL_COMPUTER_QUERY = "computer";
  * when they can't take it. The precedent is `CLOUD_MODELS_FREE_QUERY`.
  */
 export const CLOUD_LAUNCH_ZEN_QUERY = "zenFreeModel";
+/**
+ * The query field a client sends on `/cloud/launches` and chat message calls when it can render
+ * the private terminal sign-in sheet for Codex (`?codexTerminal=1`). Without
+ * it, older clients receive `kind: "desktop"` instead of `kind: "terminal"`
+ * for Codex so they never show a hardcoded Claude sign-in sheet.
+ */
+export const CLOUD_LAUNCH_CODEX_TERMINAL_QUERY = "codexTerminal";
+/** Clients that can finish Antigravity's Google sign-in with a pasted code. */
+export const CLOUD_LAUNCH_ANTIGRAVITY_REMOTE_QUERY = "antigravityRemote";
 /**
  * The reason a launch's own cleanup sends with its computer delete (every
  * desktop and CLI brain since server launches). The server refuses that delete
@@ -4996,22 +5325,23 @@ export const CLOUD_REMOTE_SIGN_IN_ELSEWHERE = "Sign in from DAEX desktop; it rea
 /**
  * One row per provider ADE runs (machine-agnostic data: nothing here knows
  * the computer's OS or who runs it). The CLI picks the provider's own sign-in
- * runner from it, the server refuses an `api_key` or `desktop` sign-in on a
- * computer before it wakes anything, and the phone and the web show `reason`.
+ * runner from it. The server refuses `terminal`, `api_key` and `desktop`
+ * rows on the background sign-in route before waking a computer. The phone
+ * and the web show `reason`.
  */
 export const CLOUD_REMOTE_SIGN_IN: readonly CloudRemoteSignInRow[] = [
-  { provider: "codex", label: "Codex", remoteSignIn: "device", reason: null, accountSignIn: "codex" },
+  { provider: "codex", label: "Codex", remoteSignIn: "terminal", reason: "Codex requires an interactive sign-in. Open DAEX's private sign-in terminal on the cloud computer.", accountSignIn: "codex" },
   { provider: "copilot", label: "GitHub Copilot", remoteSignIn: "device", reason: null, accountSignIn: "copilot" },
   { provider: "grok", label: "Grok", remoteSignIn: "device", reason: null, accountSignIn: "grok" },
   { provider: "kimi", label: "Kimi Code", remoteSignIn: "device", reason: null, accountSignIn: null },
   { provider: "muse", label: "Muse", remoteSignIn: "device", reason: null, accountSignIn: "muse" },
   { provider: "droid", label: "Droid", remoteSignIn: "device", reason: null, accountSignIn: "droid" },
   { provider: "devin", label: "Devin", remoteSignIn: "url_paste", reason: null, accountSignIn: "devin" },
-  { provider: "claude", label: "Claude", remoteSignIn: "url_paste", reason: null, accountSignIn: "claude" },
+  { provider: "claude", label: "Claude", remoteSignIn: "terminal", reason: "Claude requires an interactive sign-in. Open DAEX's private sign-in terminal on the cloud computer.", accountSignIn: null },
   { provider: "cursor", label: "Cursor", remoteSignIn: "api_key", reason: "Cursor on DAEX Cloud uses your Cursor API key: add it in DAEX Cloud's sign-ins.", accountSignIn: "cursor" },
-  { provider: "opencode", label: "OpenCode", remoteSignIn: "api_key", reason: "OpenCode on DAEX Cloud uses your OpenRouter key: add it in DAEX Cloud's sign-ins.", accountSignIn: "openrouter" },
+  { provider: "opencode", label: "OpenCode", remoteSignIn: "api_key", reason: "Add an OpenRouter key or choose a model from an API connection shared with DAEX Cloud in Settings → Providers.", accountSignIn: "openrouter" },
   { provider: "pi", label: "Pi", remoteSignIn: "api_key", reason: "Pi on DAEX Cloud uses your OpenRouter key: add it in DAEX Cloud's sign-ins.", accountSignIn: "openrouter" },
-  { provider: "antigravity", label: "Antigravity", remoteSignIn: "desktop", reason: "Antigravity signs in with Google in a browser on the same computer.", accountSignIn: null },
+  { provider: "antigravity", label: "Antigravity", remoteSignIn: "url_paste", reason: null, accountSignIn: "antigravity" },
   // Qwen's own OAuth sign-in ended on 2026-04-15; Qwen Code runs on a DashScope API key.
   { provider: "qwen", label: "Qwen Code", remoteSignIn: "api_key", reason: "Qwen Code on DAEX Cloud uses your Alibaba Cloud Model Studio (DashScope) API key: add it in DAEX Cloud's sign-ins.", accountSignIn: "qwen" },
 ];
@@ -5034,7 +5364,7 @@ export function cloudRemoteSignInOf(provider: unknown): CloudRemoteSignInRow | n
 
 /** `POST /cloud/instances/:id/sign-ins`: the provider's own flow started on the computer. */
 export type CloudRemoteSignInStart = { jobId: string; url: string | null; userCode: string | null; needsPastedCode: boolean };
-export type CloudRemoteSignInState = "pending" | "done" | "failed";
+export type CloudRemoteSignInState = "pending" | "running" | "verifying" | "done" | "failed";
 /** `GET .../sign-ins/:job`, and the answer to a pasted code. `reason` is the provider's own, when it failed. */
 export type CloudRemoteSignInStatus = {
   jobId: string;
@@ -5045,7 +5375,7 @@ export type CloudRemoteSignInStatus = {
   reason: string | null;
   /**
    * The answer to a pasted code, read for a few seconds after it: `refused`
-   * (with `state: "failed"` and `CLOUD_SIGN_IN_CODE_REFUSED`), `accepted` (the
+   * (retry inline while running and still accepting a code), `accepted` (the
    * provider took it; DAEX is finishing). Null or absent: no verdict yet (and
    * from a computer whose DAEX predates it).
    */
@@ -5058,12 +5388,18 @@ export type CloudRemoteSignInStatus = {
 
 /** One sign-in the account vault keeps for ADE Cloud. Never its value. */
 export type CloudAccountSignIn = {
+  useWhenSignedOut?: boolean;
+  useForCloudChats?: boolean;
+  rejectedAt?: string | null;
+  rejectedReason?: string | null;
+  keyVersion?: string;
+  eligibleForAutomaticUse?: boolean;
+  eligibleForExplicitUse?: boolean;
   id: CloudAccountSignInId;
   label: string;
   /** The providers it signs in. */
   providers: string[];
-  /** `claude-token`: a Claude pass (`sk-ant-oat…`, from `claude setup-token`). `key`: an API key. */
-  method: "claude-token" | "key";
+  method: "key";
   /** What the key is called where the person makes it, and where that is. */
   keyName: string;
   keyUrl: string | null;
@@ -5074,15 +5410,15 @@ export type CloudAccountSignIn = {
 /**
  * `GET /cloud/sign-ins`, and the answer to a save or a removal. `unknown`:
  * the vault didn't answer, so `saved` may be wrong (never shows "not saved"
- * as a fact). `claudePasses`: how many Claude passes the account keeps.
+ * as a fact).
  */
-export type CloudAccountSignIns = { signIns: CloudAccountSignIn[]; claudePasses: number; unknown: boolean };
-/** `PUT /cloud/sign-ins/:id`: the key (or, for `claude`, a Claude pass). Kept in the account vault; never sent back. */
+export type CloudAccountSignIns = { signIns: CloudAccountSignIn[]; unknown: boolean };
+/** `PUT /cloud/sign-ins/:id`: the API key. Kept in the account vault; never sent back. */
 export type CloudAccountSignInSave = { key: string };
 
 /* ---- Models per provider, for a client with no computer (`/cloud/models`) ---- */
 
-export type CloudCatalogModel = {
+export type CloudCatalogModel = ApiModelMetadata & {
   /** The ADE model id a launch's `chat.modelId` names. */
   id: string;
   displayName: string;
@@ -5185,7 +5521,7 @@ export type CloudAutomationSpec = {
   /** With a `shapeId`, the nearest tier, as in `CloudServerLaunchRequest`. */
   sizeId: CloudTierId;
   shapeId?: string;
-  chat: { provider: string; modelId: string; effort?: string | null; permissions: string; fast?: boolean; prompt: string };
+  chat: { provider: string; modelId: string; credentialId?: "default"; effort?: string | null; permissions: string; fast?: boolean; prompt: string };
   /** A new lane each run, from this branch's pushed copy (the default branch when null). */
   lane?: { from?: string | null } | null;
   /** The storm stop (default 6) and whether a run's computer stays after it (default: freed, the lane kept). */
@@ -5603,6 +5939,8 @@ export const CLOUD_INTEGRATION_ERROR_CODES = {
   /** The server is renewing the project's Linear sign-in (`linearRenewal.ts`); try again in a minute. */
   linear_renewing: 409,
   jira_not_connected: 409,
+  /** Jira does not accept the saved API token (401, 403). */
+  jira_refused: 409,
   jira_site_unsupported: 409,
   integration_failed: 502,
 } as const;
@@ -5731,8 +6069,8 @@ export type CloudPhoneProviderChoiceAnswer = { ok: true; provider: CloudPhonePro
  * Duo's fold closed or open). Each provider has some of these; people and
  * agents see only these names and never the provider's. A start that needs
  * one goes to a provider that has it (`routeForNeeds`): NoMac first when it
- * can, Revyl when only it can, which a paid plan may use and Free may not;
- * the brain refuses a command the live phone can't do.
+ * can, Revyl when only it can, on every plan; the brain refuses a command the
+ * live phone can't do.
  */
 export const CLOUD_PHONE_ABILITIES = [
   "tests", "perf", "uninstall", "storekit", "locale", "timezone", "statusBar",
@@ -5813,17 +6151,12 @@ export const cloudPhoneAbilitiesOf = (value: unknown): CloudPhoneAbility[] =>
   Array.isArray(value) ? [...new Set(value.filter(isCloudPhoneAbility))] : [];
 
 /**
- * Build tools a project needs that a provider's build hosts may lack. `metal`
- * is Apple's Metal Toolchain, a separate download since Xcode 26, for any
- * `.metal` file in the app or a Swift package: hosts may lack it for a while.
- * A start names the ones its project needs (`builds` on `POST /cloud/phone`);
- * a brain whose build failed for want of one reports it (`missing`). The
- * server then keeps that provider out of such starts for
- * `CLOUD_PHONE_BUILD_GAP_MS`, after which one start tries it again, so a
- * provider that added the tool gets the work back by itself. `expo` is an
- * Expo app's build (its packages installed, its iOS project generated, then
- * Xcode): a provider whose build only runs Xcode never does it
- * (`CLOUD_PHONE_PROVIDER_BUILD_LACKS`), so such a start always goes elsewhere.
+ * What a project's build needs beyond plain Xcode. A start names it (`builds`
+ * on `POST /cloud/phone`). `expo` is an Expo app's build (its packages
+ * installed, its iOS project generated, then Xcode): a provider whose build
+ * only runs Xcode never does it (`CLOUD_PHONE_PROVIDER_BUILD_LACKS`), so such
+ * a start always goes elsewhere. `metal` (Apple's Metal Toolchain) moves no
+ * start: every provider's hosts have it. It stays because older brains send it.
  */
 export const CLOUD_PHONE_BUILD_NEEDS = ["metal", "expo"] as const;
 export type CloudPhoneBuildNeed = (typeof CLOUD_PHONE_BUILD_NEEDS)[number];
@@ -5836,7 +6169,7 @@ export const CLOUD_PHONE_BUILD_NEED_WORDS: Readonly<Record<CloudPhoneBuildNeed, 
   metal: "build apps with Metal shaders",
   expo: "build Expo apps",
 };
-/** Build needs a provider's builds never meet (they run Xcode on the source as it went up): always a gap, never reported. */
+/** Build needs a provider's builds never meet (they run Xcode on the source as it went up). */
 export const CLOUD_PHONE_PROVIDER_BUILD_LACKS: Readonly<Record<CloudPhoneProvider, readonly CloudPhoneBuildNeed[]>> = {
   nomac: ["expo"],
   revyl: [],
@@ -5854,7 +6187,7 @@ export const CLOUD_PHONE_NODE_LOCKFILES = ["bun.lock", "bun.lockb", "pnpm-lock.y
 export const CLOUD_PHONE_NATIVE_LOCKFILES = ["Package.resolved", "Podfile.lock"] as const;
 /**
  * The longest one build on build runners runs (Revyl's `timeout_seconds`) and
- * counts toward a plan's limit there: a cold Expo build (packages, `expo
+ * is charged or counted for: a cold Expo build (packages, `expo
  * prebuild`, `pod install`, React Native's compile) or a Metal Toolchain fetch
  * before a large compile outran 15 minutes. Revyl allows 4 hours.
  */
@@ -5871,8 +6204,6 @@ export const CLOUD_RELEASE_ARGS = {
   team: { pattern: /^[A-Z0-9]{10}$/, words: "The team is the Apple team id: ten capital letters and digits (App Store Connect › Membership)." },
   bundleId: { pattern: /^[A-Za-z0-9.-]{1,155}$/, words: "The bundle id is the app's bundle id, such as com.example.app." },
 } as const;
-/** How long a reported missing build tool keeps that provider out of the starts that need it. */
-export const CLOUD_PHONE_BUILD_GAP_MS = 24 * 60 * 60_000;
 
 /** The phone models a cloud iPhone can be (ADE's names; each provider maps them to its own). */
 export const CLOUD_PHONE_DEVICES = ["iphone", "iphone-pro-max", "iphone-duo", "ipad"] as const;
@@ -5974,16 +6305,16 @@ export type CloudPhoneState = {
    * server, and for a tester's pick (which never moves).
    */
   onRequest?: CloudPhoneAbility[];
-  /** With no phone running: what only a paid plan's phone can do (Free's start that needs one is refused). Absent as `onRequest`. */
+  /** Always empty: every plan's phone can do everything. Older apps read it. Absent as `onRequest`. */
   paidOnly?: CloudPhoneAbility[];
   /**
-   * What builds use: the live phone's, or each stop of the route a new phone
-   * would take, first one first (a project with Metal shaders moves past one
-   * that `lacks` it, on a paid plan). Absent from an older server.
+   * What builds use: the live phone's, or each place a new phone or build may
+   * go, first one first (an Expo app's build moves past one that `lacks` it).
+   * Absent from an older server.
    */
   toolchains?: CloudPhoneToolchain[];
   /**
-   * With `?chat=<chat id>`: what the phones that chat drove used this period
+   * With `?chat=<chat id>`: what the phones and builds of that chat used this period
    * (their minutes, as `recent` counts them), every one of them, from the
    * account's own links (`CLOUD_PATHS.phoneChat`). Absent without `chat`, or
    * from an older server.
@@ -5999,6 +6330,13 @@ export type CloudPhoneState = {
    * already-committed slot does not double-count itself). Absent from an older server.
    */
   usageTodayUtc?: { seconds: number; minutes: number; committedSeconds?: number; slotRemainingSeconds?: number };
+  /** Signed App Store / TestFlight cloud builds (`build.release`) work on Free here. Absent from a server from before: Free is refused there (402). */
+  freeSignedRelease?: true;
+  /**
+   * This server takes `CLOUD_PHONE_ARTIFACT_ACTIONS` and `artifact` on a start, so a build
+   * for one kind of phone runs on another. Absent from an older server: the phone that builds an app runs it.
+   */
+  installsByArtifact?: true;
 };
 
 /**
@@ -6024,12 +6362,12 @@ export type CloudPhoneToolchain = {
   /** The iOS SDK it builds against (`iOS 27.2`). */
   sdk: string;
   /**
-   * True: a build runs on build runners before any phone starts, so a failed
-   * build costs no phone minutes and `ade apple build` checks a compile with
-   * no phone. False: the build runs on the phone itself, with the phone up.
+   * True: a build runs on build runners before any phone starts, at the
+   * phone's price for the time it runs, and `ade apple build` checks a compile
+   * with no phone. False: the build runs on the phone itself, with the phone up.
    */
   buildsBeforePhone: boolean;
-  /** Build tools its hosts were found without in the last day (`metal`). */
+  /** What its builds never do (`CLOUD_PHONE_PROVIDER_BUILD_LACKS`). */
   lacks: CloudPhoneBuildNeed[];
 };
 
@@ -6087,7 +6425,74 @@ export type CloudPhoneStart = {
   provider?: CloudPhoneProvider;
   /** The phone's screen in points, when the provider says (Revyl does). */
   points?: { width: number; height: number } | null;
+  /**
+   * With `artifact` in the request: the app this start already puts on the
+   * phone. Absent when the phone was live already, when the phone takes no app
+   * at its start, or from an older server: `app.install_artifact` then.
+   */
+  artifact?: CloudPhoneAppInstall;
 };
+
+/**
+ * An app the server puts on a phone, by its identity alone. The server finds
+ * the download link itself, checks that a `simulator` build is this
+ * account's, and never answers the link. A request with any other field (a
+ * link, say) is refused.
+ * - `simulator`: a finished simulator build of this account.
+ * - `expo_go`: Expo's own Expo Go for one SDK (`expo_go.resolve` names the version).
+ */
+export type CloudPhoneArtifact =
+  | { kind: "simulator"; versionId: string }
+  | { kind: "expo_go"; sdkMajor: number; clientVersion: string };
+
+/** The actions on `CLOUD_PATHS.phoneCall` that every provider's phone takes. */
+export const CLOUD_PHONE_ARTIFACT_ACTIONS = ["build.lookup", "expo_go.resolve", "app.install_artifact", "app.install_status"] as const;
+export type CloudPhoneArtifactAction = (typeof CLOUD_PHONE_ARTIFACT_ACTIONS)[number];
+
+/**
+ * An install the server asked a phone for: the answer of `app.install_artifact
+ * { artifact, install_id? }` and `app.install_status { install_id, artifact }`,
+ * and `CloudPhoneStart.artifact`. A status only reads, so it may be asked again.
+ */
+export type CloudPhoneAppInstall = {
+  status: "pending" | "installed" | "failed";
+  install_id: string;
+  bundle_id: string | null;
+  /** Why it failed, in words for a person. Never a link. */
+  error?: string;
+  /** The download link ran out: `app.install_artifact` with this `install_id` asks once more, with a new one. */
+  needs_new_link?: true;
+};
+
+/**
+ * `build.lookup`: a finished simulator build that a new one would repeat.
+ * - `source`: the same source and choices. Nothing needs to build.
+ * - `native`: an Expo app's Debug build with the same native code. Its
+ *   JavaScript comes from the dev server, so nothing needs to build.
+ * - `shell`: an Expo app's Release build with the same native code. A build
+ *   must run, but it only replaces the JavaScript (`build.start` picks that).
+ * - null: a build must run.
+ */
+export type CloudPhoneBuildLookup = {
+  match: "source" | "native" | "shell" | null;
+  version_id?: string;
+  job?: string;
+  bundle_id?: string | null;
+  created_at?: number;
+};
+
+/** `expo_go.resolve { sdk_major, client_version? }`. `available: false`: the server has no Expo Go for it, so the client takes its own copy there. */
+export type CloudPhoneExpoGo =
+  | { available: false; sdk_major: number }
+  | { available: true; sdk_major: number; client_version: string; bundle_id: string; digest: string; size: number };
+
+/**
+ * The URL scheme every Debug build of an Expo app gets on the runner
+ * (`dev_client` on `build.start`), so the dev client opens the project's dev
+ * server whatever schemes the app has itself. It does not start with `exp+`:
+ * Expo's repack of an earlier build renames every scheme that does.
+ */
+export const cloudPhoneDevClientScheme = (cacheKey: string): string => `daex-${cacheKey.toLowerCase().replace(/[^a-z0-9-]/g, "-")}`;
 
 /** `POST /cloud/phone/call`. */
 export type CloudPhoneCallRequest = {
@@ -6098,6 +6503,15 @@ export type CloudPhoneCallRequest = {
   phoneId?: string;
   /** Multi-slot override for testers (`default` when omitted). */
   slot?: string;
+  /**
+   * On `build.start`: this brain knows that a build uses credits and asked its
+   * person first. Without it the start is refused (409 `phone_needs_update`).
+   */
+  buildCredits?: true;
+  /** On `build.start`: the chat it runs for, so its use and its ad card count there. */
+  chatId?: string;
+  /** On `build.start`: the most minutes today (UTC) the person's cap allows, as on a phone's start. */
+  dailyCapMinutes?: number;
   /**
    * For a build's calls (`build.upload_url`, `build.start`) with no phone of
    * the provider's up: the build tools the project needs and the providers
@@ -6363,8 +6777,11 @@ export const CLOUD_FREE_MODELS_TERMS_VERSION = 3;
  * - `available`: they run for this person from where they are now; false
  *   with `reason` (`country`: outside the countries Gravity serves).
  * - `consent`: the person's answer to the one-time sheet (cards in these
- *   chats, and who receives them). Null: never asked, or a yes to a version
- *   that no longer counts (`FREE_MODELS_OLDEST_ANSWER_VERSION`).
+ *   chats, and who receives them), and the one switch for that sheet. Also
+ *   `granted` with no answer where these models start on (`freeStartsOn`: the
+ *   US outside California, no Global Privacy Control). Null: the person is to
+ *   be asked (never answered, a yes that doesn't hold where they are, or one
+ *   to a version that no longer counts, `FREE_MODELS_OLDEST_ANSWER_VERSION`).
  * - `format`: where cards show in these chats.
  * - `test`: Gravity's test ads (nothing paid). True until go-live.
  */
@@ -6379,8 +6796,29 @@ export type CloudFreeModelsState = {
   locked?: CloudFreeModelsLock;
   /** Absent: running normally. */
   throttle?: CloudFreeModelsThrottle;
+  /**
+   * Why `throttle` is active, when known: `background` (user stepped away or
+   * switched tabs while a turn ran, slowed smoothly until they return) or
+   * `no_cards` (no ad request reached the server, e.g. ad blocker or headless
+   * use). Absent on older servers.
+   */
+  throttleReason?: CloudFreeModelsThrottleReason;
   /** The account's daily bar. Absent: an older server. */
   usage?: CloudFreeModelsUsage;
+  /**
+   * Model ids that do NOT draw from the daily bar right now (and remain usable
+   * even when `usage.leftPercent === 0`), e.g. standard models under their
+   * daily hosted cap in supported regions. Absent on older servers or when
+   * every model uses the bar.
+   */
+  noBarModelIds?: string[];
+  /**
+   * Paid-plan DAEX Free Models (`paidOnly: true`, e.g. Particle-1, GPT-6.1
+   * Terra, GPT-6.2 Sol) that are available on Plus / Pro / Max but locked for
+   * a Free-plan account. Kept separate from `modelIds` so older clients never
+   * list unusable rows while current clients show them as a Plus upgrade perk.
+   */
+  upgradeModelIds?: string[];
 };
 /**
  * What is left of the account's DAEX Free Models today, one bar for every
@@ -6389,9 +6827,9 @@ export type CloudFreeModelsState = {
  */
 export type CloudFreeModelsUsage = { leftPercent: number; resetsAt: number };
 /**
- * Why ADE Free Models are locked for this account, as `CloudFreeModelsState.locked`:
- * the Free plan's GitHub rule (`freePlanGithub.ts`). A card saved with no
- * charge (or a paid plan) unlocks them. The rows stay listed, shown locked.
+ * Why DAEX Free Models are locked for this account (`freePlanGithub.ts`).
+ * An admitted account with a smaller daily limit has no lock. A check retries
+ * on its own. A card (no charge) can lift the other locks.
  */
 export type CloudFreeModelsLock = {
   reason: "no_github" | "too_new" | "used" | "checking";
@@ -6412,6 +6850,7 @@ export type CloudFreeModelsLock = {
  * answers.
  */
 export type CloudFreeModelsThrottle = "slowed" | "paused";
+export type CloudFreeModelsThrottleReason = "no_cards" | "background";
 /** `PUT /cloud/free-models/consent`. */
 export type CloudFreeModelsConsentRequest = {
   consent: CloudSponsoredConsent;
@@ -6438,8 +6877,9 @@ export type CloudFreeModelsSeenRequest = { chatId: string; device: CloudSponsore
  * - `free_models_no_cards`: used too long with no card on screen (`CloudFreeModelsThrottle` `paused`).
  * - `free_models_no_ads`: Gravity had no ad for this account's last ten card requests, so the models only DAEX's own key
  *   runs wait for a real one. The other models go on. The turn's own ad request still goes: a real ad ends it.
- * - `free_models_connect_github`: an account with neither GitHub nor a card used its smaller day on the models only
- *   DAEX's own key runs, or its network holds too many such accounts. Connecting GitHub lifts it.
+ * - `free_models_connect_github`: an unverified account reached its smaller daily limit on DAEX's own
+ *   key or its network's limit. A GitHub account at least 30 days old or a card raises these limits.
+ * - `free_models_plan_required`: the requested model is a paid-plan DAEX Free Model (Plus / Pro / Max).
  */
 export type CloudFreeModelsErrorCode =
   | "free_models_off"
@@ -6453,7 +6893,8 @@ export type CloudFreeModelsErrorCode =
   | "free_models_locked"
   | "free_models_no_cards"
   | "free_models_no_ads"
-  | "free_models_connect_github";
+  | "free_models_connect_github"
+  | "free_models_plan_required";
 
 /** One message of the chat as an ad request sends it: the latest request and reply only. */
 export type CloudSponsoredMessage = { role: "user" | "assistant"; content: string };
@@ -6530,7 +6971,18 @@ export type CloudSponsoredAdRequest = {
    * background cloud computers / Cloud iPhones with expiring ad coverage
    * (writing one window proof for that target, which renews its ad price).
    */
-  phase?: "send" | "prefetch" | "timed" | "routed" | "sidebar";
+  phase?: "send" | "reply" | "prefetch" | "timed" | "routed" | "sidebar";
+  /**
+   * `send` only: the caller will paint the returned card immediately docked
+   * above the composer while the turn runs (when its pane is visible and the
+   * window's card slot is free). The server atomically claims `shown_by` for
+   * this placement before returning the ad so no other surface double-shows
+   * the same turn's card; the Pricing v3 ad-price proof is still written once
+   * the reply finishes. Older clients omit this and wait until reply end.
+   */
+  displayNow?: boolean;
+  /** True when sent from a DAEX Free Models chat; scopes provisional `launch:*` matching on Turn #1 Send. */
+  freeModels?: boolean;
   /**
    * Reply-end or `prefetch` only: the turn ended early (stopped or failed)
    * after running at least 2 minutes. The server independently verifies the
@@ -6547,11 +6999,11 @@ export type CloudSponsoredAdRequest = {
   /** `sidebar` only: the open chat's computer and phone, excluded so the sidebar only covers background work. */
   exceptInstanceId?: string | null;
   exceptPhoneId?: string | null;
-  /** The latest request and reply; at the send, the turn's newest message (after the previous reply, if any). */
+  /** Chat context. For a tracked CLI send [] and use its session id as chatId. Never send terminal text. */
   messages: CloudSponsoredMessage[];
   device: CloudSponsoredDevice;
-  /** The format the client shows the card in (the state's `format`). Absent (an older client): `below_reply`. */
-  format?: CloudSponsoredFormat;
+  /** Chat format (default below_reply), or cli_top for a tracked CLI. Never assigned as a chat split arm. */
+  format?: CloudSponsoredFormat | "cli_top";
   /** The app asking. Absent (an older client): `ios` for an iPhone or iPad, else `desktop`. */
   surface?: CloudSponsoredSurface;
   /**
@@ -6775,8 +7227,8 @@ export { CLOUD_PRICING_HEADER, CLOUD_PRICING_VERSION } from "./pricingHeader";
 export type CloudPriceNow = "ad" | "full";
 
 /**
- * Work on a cloud computer where DAEX can't show an ad: an agent CLI session in
- * a terminal, an automation (a scheduled or webhook run included), or a chat
+ * Work on a cloud computer where DAEX can't show an ad: an untracked agent CLI in
+ * a shell, an automation (a scheduled or webhook run included), or a chat
  * or lane an outside agent started through DAEX MCP. While one runs, the whole
  * computer has the full price.
  */
@@ -6870,13 +7322,14 @@ export type CloudPricingState = {
 };
 
 /**
- * `POST /cloud/sponsored/sent`: a person sent a message in a chat that uses
- * DAEX Cloud. `instanceId`: the cloud computer the chat runs on (null for a
+ * `POST /cloud/sponsored/sent`: a person sent a message in a chat or tracked CLI
+ * that uses DAEX Cloud (chatId is the CLI session id). `instanceId`: the cloud computer the chat runs on (null for a
  * chat on the person's own computer). `phoneId`: the cloud iPhone the chat
  * holds now. `messageId`: the message's own id; one (account, chat, message)
  * counts once on any number of devices.
  */
 export type CloudAdSentRequest = {
+  cli?: boolean;
   instanceId: string | null;
   phoneId?: string | null;
   chatId: string;
@@ -6900,10 +7353,14 @@ export type CloudAdProofAnswer = { counted: boolean; reason?: CloudAdProofRefusa
  * on one of the account's cloud computers, before the app starts it. Counted
  * like a message the person sent there, so the computer has the price with
  * ads from its first minute. `startId`: the press's own id; one counts once.
+ * `chatId`: the actual sending chat or tracked CLI session, when the app knows
+ * it (required to prove a start on a lane's shared runner; omitted by older
+ * callers).
  */
 export type CloudAdStartedRequest = {
   instanceId: string;
   startId: string;
+  chatId?: string;
 };
 
 /** `GET /public/pricing`: no auth, CORS `*`, never cached. For the website. */

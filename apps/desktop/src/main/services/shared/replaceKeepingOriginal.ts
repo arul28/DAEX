@@ -1,5 +1,5 @@
 import path from "node:path";
-import { loadKoffi } from "./lazyPackages";
+import { loadKoffi } from "./loadPackage";
 import { nonAsarFs } from "./nonAsarFs";
 
 // Node's replacing rename discards whatever was there at the instant of the

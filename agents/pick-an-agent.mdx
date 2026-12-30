@@ -6,41 +6,78 @@ icon: "robot"
 
 An agent is the program that does the work in a chat: it reads your code, edits files and runs commands. DAEX runs 13 of them. You do not install any. DAEX downloads its own copy the first time a computer needs one.
 
-You can start with none. DAEX Free Models and OpenCode Zen models work right after you sign in to DAEX. See [Free models](/agents/free-models).
+You can start with none. DAEX Free Models and OpenCode Zen Free work right after you sign in to DAEX. See [Free models](/agents/free-models).
+
+Already have an API key or a local model server? [Connect your API provider](#connect-your-api-provider) from desktop, Web or iPhone.
 
 ## The 13 agents
 
 | Agent | Connect it with | Good for |
 |---|---|---|
-| [Claude Code](#claude-code) | Claude Pro or Max sign-in, or an Anthropic API key | Claude models, several accounts |
-| [Codex](#codex) | ChatGPT sign-in, or an OpenAI API key | OpenAI models, several accounts |
+| [Claude Code](#claude-code) | Claude Pro or Max, Anthropic key or compatible API | Claude models, several accounts |
+| [Codex](#codex) | ChatGPT, OpenAI key or compatible API | OpenAI models, several accounts |
 | [Cursor](#cursor) | Cursor sign-in, or a Cursor API key | Cursor's models and Cloud Agents |
 | [Droid](#droid) | Factory login, or a Factory API key | Factory's Droid and its spec mode |
-| [OpenCode](#opencode) | Nothing, a DAEX account, a sign-in or any provider's key | Free models, 200+ providers, local models |
+| [OpenCode](#opencode) | Nothing for Zen Free, a Console key for Go or paid Zen, or another provider's account or key | Free models, paid plans, local models |
 | [Pi](#pi) | Any provider Pi signs in to | Many providers in one small agent |
 | [Muse Code](#muse-code) | Meta sign-in, or a Meta API key | Meta's Muse models |
 | [Qwen Code](#qwen-code) | An OpenAI-compatible API key, or a Qwen account | Qwen on DashScope, OpenRouter or your own server |
 | [Kimi Code](#kimi-code) | Kimi sign-in, or a Moonshot API key | Moonshot's Kimi models |
 | [Grok](#grok) | Grok login, or an xAI API key | xAI's Grok models |
-| [GitHub Copilot](#github-copilot) | GitHub Copilot sign-in, or a GitHub token | Your Copilot plan |
+| [GitHub Copilot](#github-copilot) | GitHub sign-in, GitHub token or compatible API in chat | Copilot with your plan or your own key |
 | [Devin](#devin) | Devin login, or a Windsurf API key | Cognition's Devin, in preview |
-| [Antigravity](#antigravity) | Google account, Gemini API key or Agent Platform | Google's Gemini models |
+| [Antigravity](#antigravity) | Google account on each computer, Gemini API key or Agent Platform | Google's Gemini models |
 
-<Frame caption="Settings > Providers: one tile per agent, plus the DAEX Cloud card.">
-  <img src="/media/current/settings-providers.jpg" alt="Settings > Providers with 13 coding agents, five ready and eight not set up" />
-</Frame>
+## Connect your API provider
+
+Open **Settings > Providers > API keys** and choose **Add API key**. You can set up a public endpoint before you start a Cloud computer.
+
+1. Search for your provider or choose **Custom endpoint**. For a custom endpoint, choose the API format and enter the base URL without the request path. For example, leave off `/chat/completions`.
+2. Name the key. Paste a new key or select an eligible saved key to use it in other agents. For a server on `localhost`, choose the computer running it.
+3. Under **Agents**, choose which agents can use the key. Check which computers will receive it before you save.
+4. Under **Models**, select models or enter their exact IDs. For Azure OpenAI, enter deployment names. A nickname only changes what you see in DAEX. An optional model test sends a short prompt your provider may charge for.
+5. Save the key. In a new chat, choose the computer and open the model picker. Select the agent, then the provider and model. If you have several keys for that provider, check which one is selected above the models.
+
+### Which agents can use a key?
+
+| Agent | API connections | Where they work |
+|---|---|---|
+| Claude Code | Anthropic Messages, including compatible OpenRouter models | Chat and CLI |
+| Codex | OpenAI Responses, including compatible OpenRouter models | Chat and CLI |
+| GitHub Copilot | Chat Completions, Responses or Anthropic Messages, including Azure OpenAI, OpenRouter and local servers with a key | Chat only |
+| OpenCode | All formats in **Custom endpoint**, including Gemini, Azure OpenAI, Ollama and LM Studio | Chat and CLI |
+
+Only OpenCode supports custom headers or a local server without a key. OpenRouter can offer different models to Claude Code and Codex. For Antigravity, add a Gemini key on its own provider page. Other agents use the sign-in or key listed [above](#the-13-agents).
+
+A provider’s name alone doesn’t tell you which agents it supports. For example, a Chat Completions endpoint works with Copilot in chat and with OpenCode. Codex needs the provider’s Responses endpoint.
+
+### Manage keys and access
+
+New hosted keys normally work on all your computers and DAEX Cloud, including future computers. Computers you keep separate are excluded. A key added on a separate computer stays there. A linked key keeps the original key’s computer restrictions.
+
+- On desktop and web, choose **Access** beside a key, select a computer and turn agents on or off for new chats. **DAEX Cloud** covers all your cloud computers. Turning an agent off here leaves existing chats and the saved default alone.
+- Choose **Manage** to edit the key, change its agents or update its models. On iPhone, tap the key to edit it and use the agent’s provider page for per-computer choices.
+- If a key changes, select it again before sending. If you replaced a key linked to other agents, remove the old link and add it again. Removing a link leaves the original key in place. To revoke a key, use the provider’s own site.
+
+### Choose who pays for a Cloud chat
+
+Saving a key makes it available where you allow it. To use it for one Cloud chat, select **DAEX Cloud** first, then choose the key in the model picker. Your provider bills API usage separately from DAEX computer time.
+
+To set a default, open the agent’s page in **Settings > Providers** and select **DAEX Cloud**. Choose **Make default**, review who will bill you, then confirm **Use for new Cloud chats**. For the agent’s own Anthropic, OpenAI or Gemini key, turn on **Use this key for new Cloud chats**. This is off by default.
+
+A confirmed key can pay for new chats you start even if you’re signed in to a subscription. Existing chats, CLI sessions, Scouts, Lead chats and automations keep their own choices. If a default is off, missing or out of date, confirm it or choose another account or key.
 
 ## Connect an agent
 
 <Steps>
   <Step title="Open Settings > Providers">
-    The page reads **Your accounts, on every computer**: it shows one tile per agent, and a **DAEX Cloud** card below them.
+    Find your agent in the list of providers.
   </Step>
   <Step title="Click the agent's tile">
     If the tile says **Not downloaded**, click **Download** and wait for it to finish.
   </Step>
   <Step title="Sign in or add a key">
-    Click **Sign in** and follow the browser or code prompt. Or add a key in the page's **API keys** panel. If you already signed in to the agent's own command line on that computer, DAEX uses that sign-in.
+    Click **Sign in** and follow the browser or code prompt, or add a key in the page's **API keys** panel. Some agents can use an existing command-line sign-in on that computer. For Go or paid Zen, follow the [OpenCode steps](#opencode).
   </Step>
   <Step title="Pick one of its models">
     Click the model name in a chat. The agent's models now show as ready.
@@ -49,15 +86,17 @@ You can start with none. DAEX Free Models and OpenCode Zen models work right aft
 
 You can also connect from a chat. If a chat's agent is signed out, the chat shows a sign-in card where the message box would be.
 
-Claude Code and Codex can hold several accounts on one computer. Click **Add account** on the agent's page. Turn on **Smart balance** to use the account with the most room left.
+Claude Code and Codex can hold several accounts on one computer. Choose the computer on the agent's page and click **Add account**.
+
+For Claude Code, Codex and Antigravity, you can choose whether to use the agent’s own key when you’re signed out on your computers. [Cloud billing](#choose-who-pays-for-a-cloud-chat) has its own setting.
 
 ## Claude Code
 
-Anthropic's coding agent. Sign in with a Claude Pro or Max plan, or add an Anthropic API key. On DAEX Cloud, DAEX does not copy your Claude login. Set up a Claude sign-in on the DAEX Cloud side of **Settings > Providers** once and cloud computers reuse it.
+Anthropic's coding agent. Sign in with a Claude Pro or Max plan, or add an Anthropic API key. DAEX never copies your Claude login to your account or to DAEX Cloud — sign in separately on each computer. On DAEX Cloud, use a CLI session (run `claude auth login` in its private terminal) for a Claude subscription, [choose a key](#choose-who-pays-for-a-cloud-chat) for a Cloud chat, or choose **Run locally + Cloud** to keep the chat on your computer and offload work.
 
 ## Codex
 
-OpenAI's coding agent. Sign in with ChatGPT, or add an OpenAI API key. With sign-in sharing on, DAEX copies your ChatGPT sign-in to your other computers and to DAEX Cloud, so you sign in once. DAEX Cloud uses your main Codex account only. You can still sign in separately on a computer, or use an API key. On a Mac, DAEX can't read a Codex login kept in the Keychain. If you hit this, the chat tells you how to switch Codex to file storage.
+OpenAI's coding agent. Sign in with ChatGPT on each computer, including each DAEX Cloud computer, or add an OpenAI API key. DAEX never copies your Codex login across computers or to DAEX Cloud. For unattended work, use an API key or another supported provider. On DAEX Cloud, a ChatGPT sign-in runs only in a Codex CLI session.
 
 ## Cursor
 
@@ -69,7 +108,23 @@ Factory's coding agent. Click **Sign in** to use your Factory login, or add a Fa
 
 ## OpenCode
 
-An open source agent that can use almost any model. With nothing connected, it runs OpenCode Zen's free models, and DAEX Free Models use it too. You can add an opencode.ai sign-in, a subscription sign-in such as ChatGPT or GitHub Copilot, a key for any provider in its searchable catalog, a local server (LM Studio or Ollama), or any OpenAI-compatible or Anthropic-compatible endpoint. On DAEX Cloud, only the opencode.ai sign-in copies over. Save an OpenRouter key there for the rest.
+OpenCode offers three ways to use its models.
+
+- **Zen Free** needs no OpenCode sign-in or key. Pick a free Zen model in the [model picker](/agents/free-models). DAEX Free Models are separate.
+- **Go** uses your OpenCode Go subscription for models included in the plan.
+- **Zen** charges your OpenCode Console balance as you go.
+
+For Go or paid Zen, choose an **OpenCode Console API key** in DAEX. One key can cover both. An old sign-in or a key saved in the OpenCode CLI won't work here.
+
+1. Open **Settings > Providers > OpenCode** and choose the computer.
+2. Select **Connect OpenCode** and get a key from the OpenCode Console.
+3. Choose **Add API key** in DAEX and select the models and computers that can use it.
+
+**Returning to an old chat?** You can still read the conversation. Before you send another message in a paid Zen or Go chat that used the old sign-in, choose a Console key for that model and plan. If OpenCode can't resume the original session, you can fork the conversation into a new chat. The original stays intact. Neither action sends a message.
+
+DAEX's **Smart helper** uses a free allowance and a DAEX bonus. It never spends your Console balance.
+
+Under **Other providers**, sign in separately on each computer. Each provider uses one active account at a time across that computer's projects. You can also [connect an API provider](#connect-your-api-provider). On DAEX Cloud, OpenCode and [Pi](#pi) can share an OpenRouter key.
 
 ## Pi
 
@@ -93,7 +148,13 @@ xAI's coding agent. Click **Sign in** and enter the code Grok shows, or add an x
 
 ## GitHub Copilot
 
-Runs on your GitHub Copilot plan. Click **Sign in** and approve the code GitHub shows. DAEX also reuses a GitHub token or a `gh` login on that computer. An old-style GitHub token (one starting with `ghp_`) does not work. On DAEX Cloud, save a fine-grained GitHub token with the **Copilot Requests** permission.
+Open **Settings > Providers > GitHub Copilot** and choose **Add account**. Sign in with GitHub or use a GitHub account you already connected to DAEX.
+
+You can add both work and personal accounts. Choose which accounts to use for new chats and set a default on each computer, including DAEX Cloud. Existing chats keep their account.
+
+If your organization blocks GitHub Apps, you can use a fine-grained GitHub token (`github_pat_…`) with only the **Copilot Requests** permission. Copilot doesn’t accept classic `ghp_` tokens. For a local sign-in, choose **More options** on the computer’s page. Existing local `copilot login` and `gh` sign-ins still work on that computer.
+
+In Chat, you can also [choose an external API key](#connect-your-api-provider). The API provider bills that key.
 
 ## Devin
 
@@ -101,17 +162,22 @@ Cognition's coding agent, in preview. Click **Sign in**, open the link and paste
 
 ## Antigravity
 
-Google's coding agent. Open its page, pick a method and click **Sign in**: **Google account**, **Gemini Enterprise**, **Gemini API key** or **Agent Platform**. For a Google account, approve in a browser on any computer and paste the code Google shows. That works for the web app, your phone and DAEX Cloud too.
+Google's coding agent. Open **Settings > Providers > Antigravity** and choose the computer that will run the agent. Sign in with your Google account separately on each computer.
+
+- On the computer running the desktop app, click **Sign in** and approve in the browser. DAEX receives the result automatically.
+- For another computer, the web app, iPhone or DAEX Cloud, open the Google link and paste the code back into the sign-in sheet.
+
+You can also choose **Gemini API key** or **Agent Platform**, or **Gemini Enterprise** where available. On DAEX Cloud, choose the Gemini key for this chat or [make it the default](#choose-who-pays-for-a-cloud-chat). Otherwise, use the Google sign-in on that computer.
 
 ## Use a plan with a different agent
 
-A custom provider runs one agent on a model from somewhere else, with sign-ins you already have. For example, Claude Code on your ChatGPT plan.
+An agent preset pairs an agent with a model and an existing sign-in or key. To add a new endpoint, use [API connections](#connect-your-api-provider).
 
-1. Open **Settings > Providers** and scroll to **Custom providers**.
-2. Under **Or start from what you have**, click **Create** on a starter built from your sign-ins. Or click **Add** to make a **New custom provider**.
+1. On desktop, open **Settings > Providers** and scroll to **Agent presets**.
+2. Choose **Create one** for your first preset or **New agent preset** to add another.
 3. Check the agent and the model, then save it.
 
-Custom providers save to your DAEX account and show first in every model picker.
+DAEX saves presets to your account. Find them under **Custom** in the model picker.
 
 <CardGroup cols={2}>
   <Card title="Free models" icon="gift" href="/agents/free-models">

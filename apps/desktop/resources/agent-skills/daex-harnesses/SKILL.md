@@ -5,7 +5,7 @@ description: "Launch chat, CLI session or subagent with any model/harness (`--vi
 
 # DAEX harnesses: picking what a session runs on
 
-DAEX was called ADE: the CLI is `daex`, and `ade …` still works the same (older transcripts and prompts use it).
+DAEX was called ADE: the CLI is `daex`, and `ade …` still works the same.
 
 Two words, kept apart:
 
@@ -14,9 +14,11 @@ Two words, kept apart:
   `kimi`, `grok`, `copilot`, `devin`, `antigravity`.
 - **Where the model runs**: the harness's own sign-in, or a source DAEX routes
   it to with `--via`: a provider signed in to OpenCode (OpenCode Go, Zen, or
-  any provider connected there), a stored API key, or a Claude, Codex, Grok,
-  Kimi, Devin or Muse sign-in already on this machine, which DAEX's proxy runs
-  in any other harness.
+  any provider connected there), a stored API key, or an eligible
+  Grok, Kimi, Devin or Muse sign-in on this machine through DAEX's proxy.
+  Claude and Codex accounts work only in their own harnesses.
+  Claude Code can still run other models with a key or a compatible provider
+  through `ANTHROPIC_BASE_URL`.
 
 **Every launch passes `--model <id>`.** DAEX never picks a model for an agent;
 a launch without one is refused with the command that lists the ids.
@@ -29,7 +31,7 @@ daex chat models --provider claude --text
 daex harness routes --text                     # every model each harness can reach, and how
 daex harness routes --provider claude --text   # one harness
 daex harness providers --text                  # saved Custom providers, with the flags to launch each
-daex providers status --text                   # sign-in status of all 13 providers
+daex providers status --text                   # sign-in status of all 13 providers: method, saved key, Cloud route
 daex providers accounts list --text            # multi-account logins (Claude and Codex only)
 ```
 
@@ -71,7 +73,8 @@ daex chat create --lane <lane> --provider claude --instance you@example.com --mo
 
 `--via` takes `opencode-go`, `opencode` (Zen), `opencode:<provider>`,
 `key:<provider>[:<credentialId>]`, `account:<claude|codex>:<accountId>` (one
-named account), or `subscription:<claude|codex|grok|kimi|devin|muse>` (that
+named account in the matching harness), or
+`subscription:<grok|kimi|devin|muse>` (that
 provider's sign-in on this machine; the only form for Grok, Kimi, Devin and
 Muse). Model ids in this file are examples; `daex harness routes --text` has
 the current ones.
@@ -128,15 +131,23 @@ endpoint from a launch. A Custom provider on it in CLI mode is dropped and
 Cursor starts on its own account, with the reason recorded. Cursor holds one
 key at a time in its own store, so it has no key path in either mode.
 
+**A Claude or Codex subscription on DAEX Cloud** runs only as a CLI session
+(`daex new cli --machine cloud --provider <p> --model <id> --prompt "…"`), and
+uses the plan's allowance. A chat there needs a separately authorized API key or
+a configured non-subscription route. Check `cloudWorker` for helpers. The
+`cloudChat` default affects only a person's new interactive chats. A refused key (`invalid_api_key`)
+is not fixed by signing in again. Details: **daex-cloud**, section 2b.
+
 OpenCode's **free** Zen models only answer inside OpenCode, so no other
 harness is offered them. An OpenCode sign-in that is a subscription-only login
 (an OpenAI sign-in there is a ChatGPT subscription whose token no outside
 client can use) is not offered either: route it with an OpenAI API key, or
-with your Codex account (`--via account:codex:<id>`).
+in Codex itself with `--via account:codex:<id>`.
 
-Antigravity's sign-in is never lent to the proxy: its CLI stores only a
-long-lived refresh token, and Google has suspended accounts that used it
-through other clients.
+Antigravity's Google sign-in stays on each computer and is never lent to
+the proxy. Local Desktop uses a browser callback. On another computer,
+Web, iOS or DAEX Cloud, the person pastes the code in the sign-in sheet.
+DAEX Cloud can also use a separately saved Gemini API key.
 
 When a setup cannot be honoured at launch, the chat says which part was
 dropped and runs on the harness's own sign-in. It does not fail the launch.

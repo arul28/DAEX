@@ -20,8 +20,10 @@ import { shouldIsolateEmbeddedProviderLogins } from "../../../shared/providerLog
 import { getCachedCliAuthStatuses, parseJsonAuthStatus } from "./authDetector";
 import { getCursorSdkAuthSnapshot } from "./cursorSdkAuth";
 import { inspectMuseCredentials } from "./museAuth";
-import { claudePassForAccountless, claudePassHasTokenForHome } from "../claudePass/claudePassLaunch";
-import { readClaudeCredentials, readCodexCredentials } from "./providerCredentialSources";
+import { readClaudeFileLogin, readCodexCredentials } from "./providerCredentialSources";
+import { codexConfigHome } from "../shared/providerConfigHomes";
+import { codexCredentialsStoreFromToml, probeCodexKeyringLoginStatus } from "./codexKeyringAuth";
+import { codexConfigTomlUsesCustomProvider } from "./codexCustomProviderRoute";
 import {
   PROVIDER_AUTH_STATUS_TIMEOUT_MS,
   PROVIDER_STATUS_DETAILS,
@@ -120,51 +122,17 @@ async function askCliForAuthStatus(
 }
 
 export const DEFAULT_AUTH: Record<ShippedProvider, ProviderAuthResolver> = {
-  /**
-   * Four rungs, cheapest first, because the expensive one is a spawn and the
-   * wrong answer is worse than the cost. `allowKeychain: false` is load-bearing:
-   * a Keychain read can put a macOS unlock dialog in front of the user, and a
-   * status poll is the last thing that should do that. The credentials file is
-   * the fallback the reader already falls back to.
-   *
-   * The plain credentials file alone is not enough: on macOS the CLI keeps its
-   * live OAuth token in the Keychain, and a machine where Claude works every
-   * day can have no readable credentials file at all. Reporting
-   * `authenticated: false` there tells a working user to log in, which is the
-   * exact support ticket this RPC exists to prevent. So the ladder falls
-   * through to the config file, then to whatever the auth detector already
-   * probed, and only then spends a process.
-   */
+  // Check local sign-in evidence before spawning Claude Code. Never request a Keychain secret.
   claude: async (context, install) => {
     const isolated = shouldIsolateEmbeddedProviderLogins(context.env.ADE_RUNTIME_PROFILE, context.env);
-    try {
-      const credentials = await readClaudeCredentials({
-        allowKeychain: false,
-        ...(context.env.CLAUDE_CONFIG_DIR ? { configHome: context.env.CLAUDE_CONFIG_DIR } : {}),
-      });
-      if (credentials) {
-        // Both the Keychain item and ~/.claude/.credentials.json hold the token
-        // a Pro/Max sign-in minted, not a key the user pasted.
-        return { authenticated: true, authMethod: "subscription" };
-      }
-    } catch {
-      // Fall through to the next rung.
+    if (await readClaudeFileLogin(context.env.CLAUDE_CONFIG_DIR)) {
+      return { authenticated: true, authMethod: "subscription" };
     }
     if (envKeyPresent(context.env, "ANTHROPIC_API_KEY")) {
       return { authenticated: true, authMethod: "api-key" };
     }
-    // A long-lived subscription token (`claude setup-token`) in the
-    // environment: a person's own setup, or a cloud machine an older ADE made
-    // with the token as instance env (new machines get passes from the vault).
+    // A user-supplied Claude Code token remains a subscription.
     if (envKeyPresent(context.env, "CLAUDE_CODE_OAUTH_TOKEN")) {
-      return { authenticated: true, authMethod: "subscription" };
-    }
-    // A Claude pass of the ADE account signs Claude in when either this probe
-    // targets a pass account's config home, or a managed cloud computer injects
-    // the "New chats" pass into accountless spawns. Never leak host passes into
-    // isolated/embedded probes or an own computer's default ~/.claude probe.
-    const claudeConfigDir = context.env.CLAUDE_CONFIG_DIR?.trim();
-    if (!isolated && (claudeConfigDir ? claudePassHasTokenForHome(claudeConfigDir) : claudePassForAccountless() != null)) {
       return { authenticated: true, authMethod: "subscription" };
     }
     if (claudeConfigOauthAccountPresent(context)) {
@@ -183,15 +151,41 @@ export const DEFAULT_AUTH: Record<ShippedProvider, ProviderAuthResolver> = {
   },
   codex: async (context, install) => {
     const isolated = shouldIsolateEmbeddedProviderLogins(context.env.ADE_RUNTIME_PROFILE, context.env);
+    const home = codexConfigHome({ env: context.env, homeDir: homeDirFrom(context.env, context.platform) });
+    const configRaw = context.readTextFile(path.join(home, "config.toml"));
+    const store = configRaw ? codexCredentialsStoreFromToml(configRaw) : null;
+    const hasCustomRoute = Boolean(configRaw && codexConfigTomlUsesCustomProvider(configRaw, context.env));
+
+    if (store === "keyring") {
+      // Strict keyring mode ignores auth.json completely, even if a stale file exists.
+      const keyring = await probeCodexKeyringLoginStatus(home, { platform: context.platform });
+      if (keyring === "present") return { authenticated: true, authMethod: "oauth" };
+      if (hasCustomRoute) return { authenticated: true, authMethod: "api-key" };
+      if (keyring === "unreadable" || keyring === "unavailable") {
+        return { authenticated: false, authMethod: null, detail: PROVIDER_STATUS_DETAILS.credentialsUnreadable };
+      }
+      return { authenticated: false, authMethod: null };
+    }
+
+    let autoKeyringUnreadable = false;
+    if (store === "auto") {
+      const keyring = await probeCodexKeyringLoginStatus(home, { platform: context.platform });
+      if (keyring === "present") return { authenticated: true, authMethod: "oauth" };
+      autoKeyringUnreadable = keyring === "unreadable";
+    }
+
     try {
-      if (await readCodexCredentials(context.env.CODEX_HOME)) {
+      if (await readCodexCredentials(home)) {
         return { authenticated: true, authMethod: "oauth" };
       }
     } catch {
       // Fall through to the next rung.
     }
-    if (envKeyPresent(context.env, "OPENAI_API_KEY")) {
+    if (hasCustomRoute) {
       return { authenticated: true, authMethod: "api-key" };
+    }
+    if (autoKeyringUnreadable) {
+      return { authenticated: false, authMethod: null, detail: PROVIDER_STATUS_DETAILS.credentialsUnreadable };
     }
     const cached = isolated ? null : cachedCliVerdict("codex");
     if (cached !== null) {

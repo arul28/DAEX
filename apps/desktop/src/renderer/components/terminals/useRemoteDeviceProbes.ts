@@ -18,32 +18,33 @@ import type { ToolMachine } from "./useToolMachines";
  * nothing and says "unknown"), keyed by the chat's code there. iPhone and
  * Android re-read on their device-state events, as their panels do; the
  * screen and App Control re-read when the agent's last call to that tool
- * answers (`rereadKey`). No timer.
+ * answers (`rereadKey`), and every kind when a tool opens (`openTool`). No timer.
  */
 
-export type RemoteDeviceProbe = "running" | "off" | "unknown";
+export type RemoteDeviceProbe = "running" | "starting" | "off" | "unknown";
 
 type Target = { kind: DeviceKind; laneId: string; pin: OpenProjectBinding; useKey: string };
 
-async function readProbe(kind: DeviceKind, laneId: string, pin: OpenProjectBinding): Promise<boolean> {
+async function readProbe(kind: DeviceKind, laneId: string, pin: OpenProjectBinding): Promise<RemoteDeviceProbe> {
+  const read = (running: boolean): RemoteDeviceProbe => (running ? "running" : "off");
   switch (kind) {
     case "ios": {
       const listed = await window.ade?.iosSimulator?.deviceList?.({ laneId, installed: true, known: true }, pin);
-      return laneDeviceBooted(listed ?? null);
+      return read(laneDeviceBooted(listed ?? null));
     }
     case "android": {
       const status = await window.ade?.androidEmulator?.getStatus?.({ laneId, known: true }, pin);
       const state = status?.lane?.state;
-      return state === "booted" || state === "starting";
+      return state === "starting" ? "starting" : read(state === "booted");
     }
     case "screen": {
       const status = await window.ade?.macDesktop?.getStatus?.({ laneId, startDriver: false }, pin);
-      return Boolean(status?.display);
+      return read(Boolean(status?.display));
     }
     case "app": {
       const status = await window.ade?.appControl?.getStatus?.({ laneId }, pin);
       const session = status?.activeSession;
-      return Boolean(session && !["stopped", "exited", "failed"].includes(session.status));
+      return read(Boolean(session && !["stopped", "exited", "failed"].includes(session.status)));
     }
   }
 }
@@ -69,8 +70,10 @@ export function useRemoteDeviceProbes(args: {
   chosenRemote: Partial<Record<DeviceKind, ToolMachine>>;
   /** Per kind, changes when the agent's last call to that tool answered. */
   rereadKeys: Partial<Record<DeviceKind, string | number | null>>;
+  /** The tool on screen, null for the picker: opening one reads again. */
+  openTool: string | null;
 }): Partial<Record<DeviceKind, RemoteDeviceProbe>> {
-  const { active, remoteWork, chosenRemote, rereadKeys } = args;
+  const { active, remoteWork, chosenRemote, rereadKeys, openTool } = args;
   const resolvePin = useRemoteWorkPinResolver(active && Object.keys(chosenRemote).length > 0);
   const targets = useMemo(() => {
     const out: Target[] = [];
@@ -100,11 +103,9 @@ export function useRemoteDeviceProbes(args: {
       const read = () => {
         const mine = ++seq;
         void readProbe(target.kind, target.laneId, target.pin)
-          .then((running) => {
+          .then((probe) => {
             if (cancelled || mine !== seq) return;
-            setProbes((current) => (current[target.kind] === (running ? "running" : "off")
-              ? current
-              : { ...current, [target.kind]: running ? "running" : "off" }));
+            setProbes((current) => (current[target.kind] === probe ? current : { ...current, [target.kind]: probe }));
           })
           .catch(() => {
             if (cancelled || mine !== seq) return;
@@ -126,9 +127,9 @@ export function useRemoteDeviceProbes(args: {
       cancelled = true;
       for (const dispose of disposers) dispose?.();
     };
-    // Keyed on what the targets are (kind, copy, pin key) and the reread keys, not the objects.
+    // Keyed on what the targets are (kind, copy, pin key) the reread keys and the open tool, not the objects.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active, signature, rereadSignature]);
+  }, [active, signature, rereadSignature, openTool]);
 
   return probes;
 }

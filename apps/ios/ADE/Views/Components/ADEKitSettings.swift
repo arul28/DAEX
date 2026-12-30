@@ -5,6 +5,11 @@ import SwiftUI
 // Settings page is built from, after the desktop's `SettingsModern.tsx` and
 // `SettingsRows.tsx`, so the phone's pages read like the desktop's.
 
+extension EnvironmentValues {
+  /// Opt in where the page can reflow its controls below larger labels.
+  @Entry var adaptiveSettingsText = false
+}
+
 // MARK: - Settings page (desktop ModernPage / ModernSection / ModernRows / ModernRow)
 
 /// One calm scrolling column of sections on the page background, under a
@@ -45,6 +50,9 @@ struct ADESettingsPage<Content: View>: View {
       .scrollIndicators(.hidden)
       .onAppear { scrollIfRequested(proxy) }
       .onChange(of: scrollToId) { _, _ in scrollIfRequested(proxy) }
+      .onChange(of: SettingsLinkFocus.shared.drawn) { _, drawn in
+        if drawn { scroll(proxy, to: SettingsLinkFocus.scrollId) { SettingsLinkFocus.shared.finish() } }
+      }
     }
     .background {
       if let backdrop {
@@ -58,6 +66,10 @@ struct ADESettingsPage<Content: View>: View {
 
   private func scrollIfRequested(_ proxy: ScrollViewProxy) {
     guard let target = scrollToId, !target.isEmpty else { return }
+    scroll(proxy, to: target, then: onScrolled)
+  }
+
+  private func scroll(_ proxy: ScrollViewProxy, to target: String, then done: (() -> Void)? = nil) {
     DispatchQueue.main.async {
       if reduceMotion {
         proxy.scrollTo(target, anchor: .top)
@@ -66,7 +78,48 @@ struct ADESettingsPage<Content: View>: View {
           proxy.scrollTo(target, anchor: .top)
         }
       }
-      onScrolled?()
+      done?()
+    }
+  }
+}
+
+/// The heading or row a settings link names, by its title on this phone. The
+/// page scrolls to it once, when it is first drawn: many rows wait for a
+/// computer's answer.
+@MainActor @Observable
+final class SettingsLinkFocus {
+  static let shared = SettingsLinkFocus()
+  static let scrollId = "settings-link-focus"
+  private(set) var titles: Set<String> = []
+  fileprivate(set) var drawn = false
+
+  func request(_ titles: Set<String>) {
+    drawn = false
+    self.titles = titles
+  }
+
+  /// Once: a row drawn again later (a refresh, Back) must not scroll. The
+  /// scroll still needs its target, so this waits until it ends.
+  fileprivate func finish() {
+    let done = titles
+    Task {
+      try? await Task.sleep(for: .milliseconds(500))
+      if titles == done { request([]) }
+    }
+  }
+}
+
+struct SettingsLinkTarget: ViewModifier {
+  let title: String?
+
+  func body(content: Content) -> some View {
+    content.background(alignment: .top) {
+      if let title, SettingsLinkFocus.shared.titles.contains(title) {
+        Color.clear
+          .frame(height: 1)
+          .id(SettingsLinkFocus.scrollId)
+          .onAppear { SettingsLinkFocus.shared.drawn = true }
+      }
     }
   }
 }
@@ -266,6 +319,7 @@ struct ADESettingsSection<Content: View, Trailing: View>: View {
     VStack(alignment: .leading, spacing: 12) {
       if title != nil || hint != nil {
         ADESettingsHeader(title: title, hint: hint, symbol: symbol, tint: tint, trailing: trailing)
+          .modifier(SettingsLinkTarget(title: title))
       }
       content()
     }
@@ -291,6 +345,17 @@ struct ADESettingsRows<Content: View>: View {
   @ViewBuilder var content: () -> Content
 
   var body: some View {
+    ADESettingsDividedRows(content: content)
+      .adeKitCard(padding: nil)
+  }
+}
+
+/// Rows with hairlines between them and no panel of their own: the rows of
+/// `ADESettingsRows`, and those a fold inside one opens.
+struct ADESettingsDividedRows<Content: View>: View {
+  @ViewBuilder var content: () -> Content
+
+  var body: some View {
     VStack(alignment: .leading, spacing: 0) {
       Group(subviews: content()) { subviews in
         ForEach(Array(subviews.enumerated()), id: \.element.id) { index, subview in
@@ -299,7 +364,50 @@ struct ADESettingsRows<Content: View>: View {
         }
       }
     }
-    .adeKitCard(padding: nil)
+  }
+}
+
+/// A fold that is one row of `ADESettingsRows`: a full-width header with the
+/// kit's quiet chevron, then its content edge to edge. The system style draws
+/// a bright chevron and insets the rows inside a second time.
+struct ADESettingsDisclosureStyle: DisclosureGroupStyle {
+  func makeBody(configuration: Configuration) -> some View {
+    ADESettingsDisclosureBody(configuration: configuration)
+  }
+}
+
+private struct ADESettingsDisclosureBody: View {
+  let configuration: DisclosureGroupStyleConfiguration
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.scenePhase) private var scenePhase
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 0) {
+      Button {
+        withAnimation(ADEMotion.animation(.snappy(duration: 0.22), reduceMotion: reduceMotion, scenePhase: scenePhase)) {
+          configuration.isExpanded.toggle()
+        }
+      } label: {
+        HStack(spacing: 12) {
+          configuration.label
+          Spacer(minLength: 8)
+          Image(systemName: "chevron.down")
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(ADEColor.textMuted)
+            .rotationEffect(.degrees(configuration.isExpanded ? 180 : 0))
+            .accessibilityHidden(true)
+        }
+        .padding(.horizontal, ADEKit.inset)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+      }
+      .buttonStyle(ADEKitRowButtonStyle())
+      .accessibilityValue(configuration.isExpanded ? "Expanded" : "Collapsed")
+      if configuration.isExpanded {
+        ADESettingsHairline()
+        configuration.content
+      }
+    }
   }
 }
 
@@ -318,6 +426,8 @@ struct ADESettingsHairline: View {
 
 /// One settings row: optional icon, title, optional hint, then the control.
 struct ADESettingsRow<Control: View>: View {
+  @Environment(\.adaptiveSettingsText) private var adaptive
+  @Environment(\.dynamicTypeSize) private var textSize
   let title: String
   var hint: String?
   var symbol: String?
@@ -328,36 +438,48 @@ struct ADESettingsRow<Control: View>: View {
   /// squeeze a menu's label to "…". Off for a long value, which should give
   /// way to the title instead.
   var sizesControlFirst = true
+  /// 32 where the row shares a card with account rows, so their text lines up.
+  var symbolSize: CGFloat = 28
+  /// Account names can differ only at the end. Allow those rows to wrap in full.
+  var titleLineLimit: Int? = 2
+  /// Nil lets a hint that must be read in full wrap as far as it needs.
+  var hintLineLimit: Int? = 3
   @ViewBuilder var control: () -> Control
 
   var body: some View {
-    HStack(spacing: 12) {
+    let stack = adaptive && textSize.isAccessibilitySize && symbol == nil
+    let layout = stack
+      ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+      : AnyLayout(HStackLayout(spacing: 12))
+    layout {
       if let symbol {
-        ADESettingsIconTile(symbol: symbol, tint: tint, size: 28)
+        ADESettingsIconTile(symbol: symbol, tint: tint, size: symbolSize)
       }
       VStack(alignment: .leading, spacing: 2) {
         Text(title)
-          .font(.system(size: 15))
+          .font(adaptive ? .subheadline : .system(size: 15))
           .foregroundStyle(titleColor)
-          .lineLimit(2)
+          .lineLimit(adaptive && textSize.isAccessibilitySize ? nil : titleLineLimit)
+          .fixedSize(horizontal: false, vertical: titleLineLimit == nil || (adaptive && textSize.isAccessibilitySize))
         if let hint, !hint.isEmpty {
           Text(hint)
-            .font(.system(size: 12.5))
+            .font(adaptive ? .footnote : .system(size: 12.5))
             .foregroundStyle(ADEColor.textSecondary)
-            .lineLimit(3)
+            .lineLimit(adaptive && textSize.isAccessibilitySize ? nil : hintLineLimit)
             .fixedSize(horizontal: false, vertical: true)
         }
       }
       // The text takes the row's room before the spacer does; otherwise a
       // hint wrapped at half the row with empty space beside it.
       .layoutPriority(1)
-      Spacer(minLength: 8)
+      if !stack { Spacer(minLength: 8) }
       control()
         .layoutPriority(sizesControlFirst ? 2 : 0)
     }
     .padding(.horizontal, ADEKit.inset)
     .padding(.vertical, 11)
     .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+    .modifier(SettingsLinkTarget(title: title))
   }
 }
 
@@ -430,14 +552,15 @@ struct ADESettingsLoadingRow: View {
 
 /// A menu's current choice, then the up-down chevrons that say it opens.
 struct ADESettingsMenuLabel: View {
+  @Environment(\.adaptiveSettingsText) private var adaptive
   let text: String
 
   var body: some View {
     HStack(spacing: 5) {
       Text(text)
-        .font(.system(size: 14))
+        .font(adaptive ? .subheadline : .system(size: 14))
         .foregroundStyle(ADEColor.textSecondary)
-        .lineLimit(1)
+        .lineLimit(adaptive ? 2 : 1)
       Image(systemName: "chevron.up.chevron.down")
         .font(.system(size: 11, weight: .semibold))
         .foregroundStyle(ADEColor.textMuted)
@@ -600,6 +723,7 @@ struct ADESettingsChevron: View {
 
 /// A tappable row that runs an action: accent text, or red for a destructive one.
 struct ADESettingsActionRow: View {
+  @Environment(\.adaptiveSettingsText) private var adaptive
   let title: String
   var symbol: String?
   var destructive = false
@@ -614,7 +738,7 @@ struct ADESettingsActionRow: View {
             .font(.system(size: 14, weight: .medium))
             .frame(width: 22)
         }
-        Text(title).font(.system(size: 15))
+        Text(title).font(adaptive ? .subheadline : .system(size: 15))
         Spacer(minLength: 0)
       }
       .foregroundStyle(destructive ? ADEColor.danger : ADEColor.accent)
@@ -628,6 +752,7 @@ struct ADESettingsActionRow: View {
 
 /// A one-line notice inside a section: a tone icon and a short message.
 struct ADESettingsNotice: View {
+  @Environment(\.adaptiveSettingsText) private var adaptive
   let message: String
   var tone: ADEKitTone = .warn
   var actionTitle: String?
@@ -638,25 +763,25 @@ struct ADESettingsNotice: View {
   var body: some View {
     HStack(alignment: .firstTextBaseline, spacing: 8) {
       Image(systemName: Self.symbol(for: tone))
-        .font(.system(size: 11, weight: .semibold))
+        .font(adaptive ? .caption.weight(.semibold) : .system(size: 11, weight: .semibold))
         .foregroundStyle(tone.color)
       VStack(alignment: .leading, spacing: 6) {
         Text(message)
-          .font(.system(size: 13))
+          .font(adaptive ? .footnote : .system(size: 13))
           .foregroundStyle(ADEColor.textSecondary)
           .fixedSize(horizontal: false, vertical: true)
         if let actionTitle, let action {
           Button(actionTitle, action: action)
-            .buttonStyle(ADEKitButtonStyle())
+            .buttonStyle(ADEKitButtonStyle(adaptive: adaptive))
         }
       }
       Spacer(minLength: 0)
       if let dismiss {
         Button(action: dismiss) {
           Image(systemName: "xmark")
-            .font(.system(size: 11, weight: .semibold))
+            .font(adaptive ? .caption.weight(.semibold) : .system(size: 11, weight: .semibold))
             .foregroundStyle(ADEColor.textMuted)
-            .frame(width: 28, height: 28)
+            .frame(width: adaptive ? 44 : 28, height: adaptive ? 44 : 28)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -713,6 +838,8 @@ extension View {
 /// A settings section header: title, at most one hint line, optional trailing
 /// control. Drawn above `ADESettingsRows`, or (`inList`) as a List section header.
 struct ADESettingsHeader<Trailing: View>: View {
+  @Environment(\.adaptiveSettingsText) private var adaptive
+  @Environment(\.dynamicTypeSize) private var textSize
   var title: String?
   var hint: String?
   var symbol: String? = nil
@@ -721,7 +848,11 @@ struct ADESettingsHeader<Trailing: View>: View {
   @ViewBuilder var trailing: () -> Trailing
 
   var body: some View {
-    HStack(alignment: .bottom, spacing: 8) {
+    let stack = adaptive && textSize.isAccessibilitySize && hint != nil && Trailing.self != EmptyView.self
+    let layout = stack
+      ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+      : AnyLayout(HStackLayout(alignment: adaptive && hint == nil ? .center : .bottom, spacing: 8))
+    layout {
       // A hint makes the heading two lines: the tile tops the first one.
       // Without one, the tile centres on the single title line.
       HStack(alignment: hint == nil ? .center : .top, spacing: 10) {
@@ -730,12 +861,12 @@ struct ADESettingsHeader<Trailing: View>: View {
         }
         headingText
       }
-      Spacer(minLength: 8)
+      if !stack { Spacer(minLength: 8) }
       trailing()
     }
     .textCase(nil)
-    .padding(.leading, inList ? -6 : 4)
-    .padding(.trailing, inList ? 0 : 4)
+    .padding(.leading, inList ? -6 : (stack ? 0 : 4))
+    .padding(.trailing, inList || adaptive ? 0 : 4)
     .padding(.bottom, inList ? 2 : 0)
     .accessibilityElement(children: .contain)
   }
@@ -744,12 +875,12 @@ struct ADESettingsHeader<Trailing: View>: View {
     VStack(alignment: .leading, spacing: 2) {
       if let title {
         Text(title)
-          .font(.system(size: symbol == nil ? 15 : 16, weight: .semibold))
+          .font(adaptive ? .subheadline.weight(.semibold) : .system(size: symbol == nil ? 15 : 16, weight: .semibold))
           .foregroundStyle(ADEColor.textPrimary)
       }
       if let hint {
         Text(hint)
-          .font(.system(size: 12.5))
+          .font(adaptive ? .footnote : .system(size: 12.5))
           .foregroundStyle(ADEColor.textSecondary)
           .fixedSize(horizontal: false, vertical: true)
       }
@@ -816,12 +947,19 @@ struct ADEBrand: Equatable {
     case "kimi": return make([0x1D4F94, 0x111214, 0x050506], "ProviderKimi", ink: 0xFFFFFF)
     case "grok": return make([0x3A3A3E, 0x0A0A0A, 0x000000], "ProviderXAI", ink: 0xFFFFFF)
     case "devin": return make([0x2A2A2C, 0x050505], "ProviderDevin", ink: 0xF2F2F2, scale: 0.66)
-    case "antigravity": return make([0x4285F4, 0x9B72CB], "ProviderAntigravity", ink: 0xFFFFFF)
+    // The ribbon carries Google's colors: an ink would paint over them.
+    case "antigravity": return make([0x1B1C20, 0x0E0F12], "ProviderAntigravity", ink: nil, scale: 0.68)
     case "anthropic": return make([0xC9653F, 0xD97757, 0xE0896A], "ProviderAnthropic", ink: 0xFFF4EA)
     case "openai": return make([0x2A2A2F, 0x0B0B0D], "ProviderOpenAI", ink: 0xFFFFFF)
     case "google": return make([0xFFFFFF, 0xE8F0FE], "ProviderGemini", ink: nil, scale: 0.68, edge: Color.black.opacity(0.08))
     case "deepseek": return make([0xFFFFFF, 0xE9EDFF], "ProviderDeepSeek", ink: nil, scale: 0.62, edge: Color.black.opacity(0.08))
     case "zai": return make([0x2A2A2F, 0x0B0B0D], "ProviderZai", ink: 0xFFFFFF)
+    // API provider marks from @lobehub/icons (see LobeHubIconsLicense in the asset catalog).
+    case "openrouter": return make([0x6566F1, 0x4849C7], "ProviderOpenRouter", ink: 0xFFFFFF, scale: 0.66)
+    case "mistral": return make([0xFFFFFF, 0xFFF2E5], "ProviderMistral", ink: nil, scale: 0.68, edge: Color.black.opacity(0.08))
+    case "groq": return make([0xF55036, 0xD43C24], "ProviderGroq", ink: 0xFFFFFF, scale: 0.7)
+    case "together": return make([0xFFFFFF, 0xF7F0FF], "ProviderTogether", ink: nil, scale: 0.62, edge: Color.black.opacity(0.08))
+    case "azure": return make([0xFFFFFF, 0xE8F3FF], "ProviderAzure", ink: nil, scale: 0.62, edge: Color.black.opacity(0.08))
     default:
       return make([0x2A2A2F, 0x111114], nil, ink: 0xF2F2F3, monogram: id.first.map { String($0).uppercased() } ?? "?")
     }
@@ -1057,6 +1195,7 @@ struct SettingsLazyRows<Item, ID: Hashable, Row: View>: View {
 
 /// The app catalogue and model list use the same search control.
 struct SettingsConnectionSearchField: View {
+  @Environment(\.adaptiveSettingsText) private var adaptive
   let placeholder: String
   @Binding var text: String
   let clearLabel: String
@@ -1064,11 +1203,11 @@ struct SettingsConnectionSearchField: View {
   var body: some View {
     HStack(spacing: 9) {
       Image(systemName: "magnifyingglass")
-        .font(.system(size: 15))
+        .font(adaptive ? .subheadline : .system(size: 15))
         .foregroundStyle(ADEColor.textSecondary)
         .accessibilityHidden(true)
       TextField(placeholder, text: $text, prompt: Text(placeholder).foregroundStyle(ADEColor.textSecondary))
-        .font(.system(size: 16))
+        .font(adaptive ? .callout : .system(size: 16))
         .foregroundStyle(ADEColor.textPrimary)
         .textInputAutocapitalization(.never)
         .autocorrectionDisabled()

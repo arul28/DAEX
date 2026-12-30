@@ -29,10 +29,10 @@ import { LinearMark } from "../lanes/linearBrand";
 import "./IntegrationsSettings.css";
 import { LinearAgentSection } from "./LinearAgentSection";
 import { announceLinearConnectionChanged, LINEAR_CONNECTION_CHANGED_EVENT } from "../../lib/linearConnectionEvents";
-import { isAdeAvailable } from "../../lib/adeAvailability";
 import { useSettingsMachineScope } from "./SettingsMachineScope";
 import { useOpenProjectKey } from "./ProjectCopyScope";
-import { NEEDS_ONLINE_COMPUTER, NoProjectCopyNotice } from "./ProjectComputersNotice";
+import { NoProjectCopyNotice } from "./ProjectComputersNotice";
+import { connectionChangeBlocked } from "../../lib/changeBlocked";
 import { isImeComposing } from "../../lib/imeComposition";
 import { requirePin } from "../../state/repositoryScope";
 import { plainError, plainErrorText, type PlainError } from "../../lib/plainError";
@@ -127,6 +127,9 @@ export function LinearSection() {
   const pinKey = pin?.key;
   // DAEX Web has no account vault, so with no computer online it only reads the connection.
   const readOnly = isWebClientMode() && isAdeCloudBinding(pin);
+  const signInBlocked = connectionChangeBlocked("cto.startLinearWebOAuth", pin);
+  const keyBlocked = connectionChangeBlocked("cto.setLinearToken", pin);
+  const disconnectBlocked = connectionChangeBlocked("cto.clearLinearToken", pin);
   const [connection, setConnection] = useState<LinearConnectionStatus | null>(null);
   // Null until Linear answered with the workspace's projects.
   const [projects, setProjects] = useState<CtoLinearProject[] | null>(null);
@@ -325,9 +328,7 @@ export function LinearSection() {
     }),
   });
   const signingIn = signIn.phase === "starting" || signIn.phase === "waiting";
-  const canSignIn = !readOnly && linearBrowserSignInAvailable() && connection?.oauthAvailable !== false;
-  // DAEX Web signs in and disconnects, but may not hand a computer a key.
-  const canSetToken = isAdeAvailable(window.ade?.cto?.setLinearToken);
+  const canSignIn = !signInBlocked && linearBrowserSignInAvailable() && connection?.oauthAvailable !== false;
 
   /* ── Handlers ── */
   const handleValidate = useCallback(async () => {
@@ -450,7 +451,7 @@ export function LinearSection() {
       hint="Lanes, chats and pull requests in this project can then use your team's Linear issues."
     >
       <IntegrationChoices>
-        <div className="ade-ig-choice" data-primary={canSignIn ? "true" : undefined}>
+        <div className="ade-ig-choice" data-primary={canSignIn ? "true" : undefined} data-off={signInBlocked ? "true" : undefined}>
           <div className="ade-ig-choice-head">
             <b>Sign in with Linear</b>
             {canSignIn ? <span className="kit-tag">Recommended</span> : null}
@@ -462,11 +463,7 @@ export function LinearSection() {
                 : "Approve it in the browser window that opened. You can leave this page; the sign-in goes on."
               : canSignIn
                 ? "Opens Linear in your browser and connects the workspace you have selected there."
-                : readOnly
-                  ? NEEDS_ONLINE_COMPUTER
-                  : canSetToken
-                    ? "Linear can't send a sign-in back to this build. Use an API key."
-                    : "Linear can't send a sign-in back to this address. Connect Linear in the desktop app."}
+                : signInBlocked ?? `Linear can't send a sign-in back to this ${isWebClientMode() ? "address" : "build"}. Use an API key.`}
           </p>
           <div className="ade-ig-form-row ade-ig-choice-foot">
             <button type="button" className="ade-modern-btn" data-tone="primary" onClick={signIn.start} disabled={!canSignIn || signingIn || validating}>
@@ -476,12 +473,12 @@ export function LinearSection() {
             {cancelSignInButton}
           </div>
         </div>
-        <div className="ade-ig-choice" data-off={canSetToken ? undefined : "true"}>
+        <div className="ade-ig-choice" data-off={keyBlocked ? "true" : undefined}>
           <div className="ade-ig-choice-head">
             <b>Use an API key</b>
           </div>
           <p>
-            {canSetToken ? (
+            {keyBlocked ?? (
               <>
                 Create a personal key in{" "}
                 <a href={LINEAR_API_SETTINGS_URL} target="_blank" rel="noopener noreferrer" onClick={openApiSettings} className="ade-ig-link">
@@ -489,7 +486,7 @@ export function LinearSection() {
                 </a>{" "}
                 and paste it here.
               </>
-            ) : `${BRAND.NAME} Web can't save a key. ${canSignIn ? "Sign in with Linear, or add" : "Add"} the key in the desktop app.`}
+            )}
           </p>
           <div className="ade-ig-form-row ade-ig-choice-foot">
             <input
@@ -499,7 +496,7 @@ export function LinearSection() {
               className="ade-modern-field"
               data-mono="true"
               value={tokenInput}
-              disabled={!canSetToken}
+              disabled={keyBlocked != null}
               onChange={(e) => setTokenInput(e.target.value)}
               onKeyDown={(e) => {
                 if (isImeComposing(e)) return;
@@ -513,7 +510,7 @@ export function LinearSection() {
               type="button"
               className="ade-modern-btn"
               onClick={() => void handleValidate()}
-              disabled={!canSetToken || validating || signingIn || !tokenInput.trim()}
+              disabled={keyBlocked != null || validating || signingIn || !tokenInput.trim()}
             >
               {validating ? <CircleNotch size={12} className="animate-spin" /> : null}
               Connect
@@ -641,7 +638,7 @@ export function LinearSection() {
               className="ade-modern-btn"
               onClick={signIn.start}
               disabled={!canSignIn || signingIn || validating || disconnecting}
-              title={readOnly ? NEEDS_ONLINE_COMPUTER : "Sign in again, for the workspace selected in Linear"}
+              title={signInBlocked ?? "Sign in again, for the workspace selected in Linear"}
             >
               {signingIn ? <CircleNotch size={12} className="animate-spin" /> : null}
               {signingIn ? "Waiting for Linear…" : "Switch workspace"}
@@ -692,7 +689,7 @@ export function LinearSection() {
           actionLabel="Disconnect"
           busy={disconnecting}
           disabled={signingIn || validating}
-          disabledReason={readOnly ? NEEDS_ONLINE_COMPUTER : null}
+          disabledReason={disconnectBlocked}
           confirm={{ title: "Disconnect Linear?", message: `This disconnects Linear for ${reach.projectName}${reach.where ? ` ${reach.where}` : ""}. You can connect again anytime.` }}
           onConfirm={() => handleDisconnect()}
         />

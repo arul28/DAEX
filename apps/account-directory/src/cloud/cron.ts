@@ -7,11 +7,11 @@ import { carryLaunchMessagesForComputer, expireChatMessages } from "./chatMessag
 import { runLinearRenewalCron } from "./linearRenewal";
 import { captureCloudDay, type CloudDayCost, type CloudWaitUntil } from "./analytics";
 import { captureAdoptedComputerAction } from "./adoptedActionAnalytics";
-import { reconcileDays } from "./cronReconcile";
+import { MAC_RECONCILED_DAY, reconcileDays, unexplainedMacMinutes } from "./cronReconcile";
 import { cancelTimedWakes, type WakeBlock } from "./accountNotices";
 import { forgetDeletedAccountComputers } from "./accountDeletion";
 import { resolvePendingPhoneBeta } from "./phoneBeta";
-import { enforcePhoneAllowance, runPhoneChecks, stopPhonesDue } from "./phones";
+import { enforcePhoneAllowance, reconcileOpenBuilds, runPhoneChecks, stopPhonesDue } from "./phones";
 import { liveCreditPhonesRead, unsettledPhoneMilliByUser, unsettledPhoneMilliOfRead, upstreamCreditsRead, upstreamUsedMilliOfRead } from "./credits";
 import { sendCloudEmail } from "./email";
 import { hoursWarningDue, warnHours } from "./hoursWarnings";
@@ -36,12 +36,11 @@ import { computersJoiningLaunches } from "./launches";
 import { computersInJobs, liveJobSql } from "./jobs";
 import { KEEP_AWAKE_STATE_COMMAND, onlyTimerKeepsAwake } from "./computerCommands";
 import { ASK_SIGN_IN_AFTER_MS, computersSigningIn, foundSignedOut, recordIfSignedOut } from "./computerSignIn";
-import { CloudUpdateInProgressError, automaticUpdateTarget, followAccountTrack, readUpdateTargets, runCloudAutoUpdates, startCloudUpdate, updateBootStatements } from "./updates";
+import { CloudUpdateInProgressError, automaticUpdateTarget, followAccountTrack, readUpdateTargets, resolveCloudAccountTracks, runCloudAutoUpdates, startCloudUpdate, updateBootStatements } from "./updates";
 import {
   withBotLinks,
   PENDING_TIMEOUT_MS,
   adoptionStatements,
-  deleteComputer,
   diskDayStatement,
   hasNoFreePlan,
   freeWakeStatements,
@@ -77,6 +76,7 @@ import {
   type CloudEnv,
   type ComputerRow,
 } from "./store";
+import { deleteThroughGate } from "./deleteGate";
 
 /**
  * The minute cron for ADE Cloud (README, "ADE Cloud account"). One provider
@@ -149,6 +149,9 @@ export async function runCloudMinuteCron(env: CloudEnv, options: { now?: number;
     (async () => {
       await stopPhonesDue(env, now).catch((error: unknown) => {
         reportCloudFailure("cloud.phone_stops_failed", { message: error instanceof Error ? error.message : "unknown" });
+      });
+      await reconcileOpenBuilds(env, now, waitUntil).catch((error: unknown) => {
+        reportCloudFailure("cloud.phone_builds_failed", { message: error instanceof Error ? error.message : "unknown" });
       });
       // Pricing v3: each cloud iPhone on its price now, with or without computers (`adPrice.ts`). Never throws.
       await syncPhonePricesInTick(env as GravityEnv, now);
@@ -465,7 +468,7 @@ async function settleAccounts(env: CloudEnv, provider: CloudProvider, computers:
       if (row.deleted_at != null) {
         // A create that was still running when the account was deleted lands here once adopted.
         for (const computer of byUser.get(row.user_id) ?? []) {
-          await deleteComputer(env, provider, computer, { who: "system", reason: "account_deleted" }, now);
+          await deleteThroughGate(env, provider, computer, { who: "system", reason: "account_deleted" }, { ask: { at: now, save: "none" } });
         }
         await forgetDeletedAccountComputers(env, row.user_id);
         return;
@@ -721,10 +724,13 @@ async function updateKeptAwakeByTimer(env: CloudEnv, provider: CloudProvider, co
     where instance_id in (select value from json_each(?)) and busy = 1 and running_agents = 0 and coalesce(agents_quiet_since, reported_at) <= ?
   `).bind(JSON.stringify(awake.map((computer) => computer.instance_id)), now - NO_AGENT_WORK_MS).all<{ instance_id: string }>()).results ?? [];
   const quiet = new Set(rows.map((row) => row.instance_id));
+  const eligible = await withoutJoiningOrInJob(env, awake.filter((entry) => quiet.has(entry.instance_id)), now, "none");
+  if (!eligible.length) return;
   const targets = await readUpdateTargets(env);
+  const tracks = await resolveCloudAccountTracks(env, eligible.map((computer) => computer.user_id), now);
   const behind: Array<{ computer: TickComputer; target: string }> = [];
-  for (const computer of await withoutJoiningOrInJob(env, awake.filter((entry) => quiet.has(entry.instance_id)), now, "none")) {
-    await followAccountTrack(env, computer, now, { targets });
+  for (const computer of eligible) {
+    await followAccountTrack(env, computer, now, { targets, tracks });
     const target = automaticUpdateTarget(computer, targets, now);
     if (target) behind.push({ computer, target });
   }
@@ -870,13 +876,22 @@ async function runDaily(env: CloudEnv, provider: CloudProvider, computers: TickC
   await writeSetting(env, "daily_claim_at", String(now), now);
 
   await settleOpenStretches(env, computers, now);
+  const macCheck = unexplainedMacMinutes(env, last, today, now).catch((error: unknown) => {
+    reportCloudFailure("cloud.mac_reconcile_failed", { message: error instanceof Error ? error.message : "unknown" }, "cloud-mac");
+    return { complete: false, unexplained: [] };
+  });
   const unexplained = await reconcileDays(env, provider, last, today, now);
+  const mac = await macCheck;
+  unexplained.push(...mac.unexplained);
+  let told = true;
   if (unexplained.length) {
     const lines = unexplained.map((entry) => `${entry.instanceId} on ${entry.day}: ${entry.minutes} minutes`);
     // A billing mismatch: the provider counted awake time ADE didn't.
     reportCloudFailure("cloud.reconcile_unexplained", { count: unexplained.length });
-    await sendCloudEmail(env, { owner: true, subject: "DAEX Cloud minutes the power log can't explain", text: lines.join("\n") });
+    told = await sendCloudEmail(env, { owner: true, subject: "DAEX Cloud minutes the power log can't explain", text: lines.join("\n") }) !== "failed";
   }
+  // Mac minutes whose email didn't go out are read and told again by the next run.
+  if (mac.complete && (told || !mac.unexplained.length)) await writeSetting(env, MAC_RECONCILED_DAY, today, now);
   const yesterday = utcDay(Date.parse(`${today}T00:00:00Z`) - 86_400_000);
   // Each step stands alone: one failing must not cost the others or the day's mark.
   const step = async (name: string, run: () => Promise<void>) => {

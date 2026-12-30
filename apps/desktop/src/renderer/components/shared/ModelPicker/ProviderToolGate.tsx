@@ -68,7 +68,7 @@ export function ToolDownloadProgress({ percent }: { percent: number }) {
  * once on mount, and every second only while a download runs. That first
  * read is an ask (`open`): the machine starts a missing agent it shows signs
  * of using (its sign-in landed there), so a signed-in provider's page says
- * "Getting <agent> on <machine>…" and lists its models when it lands, with no
+ * "Initializing <agent> on <machine>…" and lists its models when it lands, with no
  * button to press. A signed-out provider still offers the Download.
  */
 export function ProviderToolGate({

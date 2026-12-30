@@ -30,6 +30,7 @@ import type {
   CloudMoveRecord,
   CloudMoveRequest,
   CloudPaidPlanId,
+  CloudPhoneArtifact,
   CloudPhoneCallRequest,
   CloudPhoneAbility,
   CloudPhoneBuildNeed,
@@ -54,7 +55,9 @@ import type {
   CloudUpdateChannel,
   CloudUpdateCheck,
   CloudComputerSignInAnswer,
+  CloudDeletedLane,
 } from "../../../../../account-directory/src/cloud/contract";
+import type { CloudLaneArchiveAnswer } from "../../../shared/cloudLaneLife";
 
 import type { CloudResizeResources, CloudSignInAsk } from "../../../shared/cloudMachineActions";
 
@@ -83,6 +86,9 @@ export type CloudCreateInstanceInput = {
 
 /** `code` on a `CloudProviderError` when the provider refused this computer's access. */
 export const CLOUD_ACCESS_REFUSED = "access_refused";
+
+/** A local lane's lifecycle as its borrowed shared runner sees it (`POST /cloud/runner-lane`). */
+export type CloudRunnerLaneState = "archived" | "deleted" | "restored";
 
 export class CloudProviderError extends Error {
   constructor(
@@ -130,15 +136,26 @@ export type CloudProvider = {
    * `reason` and `who` go in the server's delete log. `keepLane` keeps the
    * lane the computer was made for as a lane without a computer.
    */
-  deleteInstance(id: string, context?: { who?: string | null; reason?: string; keepLane?: { branchRef: string | null } | null; keepChats?: boolean; onlyIfRestedAt?: number }): Promise<void>;
+  deleteInstance(id: string, context?: { who?: string | null; reason?: string; keepLane?: { branchRef: string | null } | null; keepChats?: boolean; onlyIfRestedAt?: number; withoutCopy?: boolean }): Promise<void>;
   /** What a chat borrowed follows it to its new chat id. A server from before it answers 404. */
   moveRunnerChat(ask: CloudRunnerChatMoveRequest): Promise<CloudRunnerChatMoveResponse>;
+  /** These chats were archived (or came back): what they borrowed goes once it rests with nothing to lose. An older server keeps it asleep. */
+  runnerChatsArchived(chatIds: readonly string[], archived: boolean): Promise<void>;
+  /** A local lane was archived, deleted or restored: its shared runners follow that lifecycle (`laneArchive.ts`). An older server answers 404. */
+  runnerLane(laneId: string, state: CloudRunnerLaneState): Promise<void>;
   /** The account's lanes whose computer is gone while the lane stays. Needs no wake. */
   listLanesWithoutComputer(): Promise<CloudLaneWithoutComputer[]>;
   /** Ends a lane without a computer (the person deleted the lane). True when there was one. */
   forgetLaneWithoutComputer(laneId: string): Promise<boolean>;
+  /** Archives or unarchives a cloud lane with nothing awake. */
+  archiveLane(laneId: string, archived: boolean): Promise<CloudLaneArchiveAnswer>;
+  /** The cloud lanes deleted in the last 30 days, with saved work. Null from an older server, which keeps none. */
+  listDeletedLanes(): Promise<CloudDeletedLane[] | null>;
+  restoreDeletedLane(laneId: string): Promise<void>;
+  /** The deleted lane's saved work goes now. */
+  removeDeletedLane(laneId: string): Promise<void>;
   /** Checkpoints a running machine: memory and processes kept. Answers with the new status. */
-  sleepInstance(id: string): Promise<string>;
+  sleepInstance(id: string, beforeSend?: () => void): Promise<string>;
   /**
    * The machine asks to be slept (idle three minutes); the server stops instead at 0 hours. `backupReportId`
    * names the lane backup report it made just before: it rests with those backups. Answers with the new status.
@@ -308,8 +325,8 @@ export type CloudProvider = {
   phoneChat?(input: { phoneId: string; chatId: string }): Promise<void>;
   /** Starts the account's phone, or answers its live one, with a token for that phone only. */
   /** `attach`: only the live phone's token; never starts one (`phone_not_running`). */
-  /** `builds`: build tools the project needs; `missing`: that phone's build just failed for want of one (the server may swap the phone). */
-  phoneStart?(input: { device?: CloudPhoneDevice; attach?: boolean; needs?: readonly CloudPhoneAbility[]; builds?: readonly CloudPhoneBuildNeed[]; missing?: { phoneId: string; need: CloudPhoneBuildNeed }; slot?: string; strictProvider?: boolean; maxMinutes?: number; dailyCapMinutes?: number; appPackage?: string; buildVersion?: string }): Promise<CloudPhoneStart>;
+  /** `builds`: build tools the project needs. `artifact`: an app to put on a new phone, by its identity. */
+  phoneStart?(input: { device?: CloudPhoneDevice; attach?: boolean; needs?: readonly CloudPhoneAbility[]; builds?: readonly CloudPhoneBuildNeed[]; slot?: string; strictProvider?: boolean; maxMinutes?: number; dailyCapMinutes?: number; appPackage?: string; buildVersion?: string; artifact?: CloudPhoneArtifact }, beforeSend?: () => void): Promise<CloudPhoneStart>;
   /** A link that shows the live phone to this account alone. */
   phoneView?(input: { control: boolean; phoneId?: string; slot?: string }): Promise<CloudPhoneView>;
   /**
@@ -342,10 +359,12 @@ export type CloudProvider = {
    * account (a held cloud iPhone belongs to one).
    */
   readonly account?: string;
+  /** Same user id as the machine list, without the directory URL in the provider cache key. */
+  readonly wakeScope?: string;
 };
 
 /** A person's message that wakes a computer (`POST /cloud/instances/:id/start` `adProof`). */
 export type CloudWakeAdProof = { chatId: string; messageId: string };
 
 /** How a start is asked (`CloudProvider.startInstance`). */
-export type CloudStartOptions = { origin?: "mcp"; adProof?: CloudWakeAdProof; cause?: "machine_call" };
+export type CloudStartOptions = { origin?: "mcp"; adProof?: CloudWakeAdProof; cause?: "machine_call"; beforeSend?: () => void };

@@ -6,6 +6,7 @@ import {
   mockState,
   readPersistedChatState,
   replaceDynamicOpenCodeModelDescriptors,
+  SCHEDULE_TEST_START,
   storedWakeup,
   writePersistedChatState,
 } from "./agentChatService.testHarness";
@@ -61,6 +62,7 @@ const openChat = async (modelId: string) => {
     service,
     sessionId,
     texts: () => events.flatMap(({ event }) => event.type === "user_message" && event.deliveryState !== "queued" ? [event.text] : []),
+    errors: () => events.flatMap(({ event }) => event.type === "error" ? [event] : []),
     notices: () => events.flatMap(({ event }) => event.type === "system_notice" ? [event.message] : []),
     summary: async () => (await service.getSessionSummary(sessionId))!,
     /** A turn that ends at `error`, with a follow-up queued behind it. */
@@ -85,6 +87,25 @@ const openChat = async (modelId: string) => {
     },
   };
 };
+
+it("keeps the account's consent refusal recoverable in the transcript without retrying a blocked turn", async () => {
+  const chat = await openChat(FREE_MODEL_ID);
+  try {
+    const message = "Turn on DAEX Free Models in DAEX first.";
+    await chat.hitLimit({
+      type: "provider.permission",
+      status: 403,
+      message: "Forbidden",
+      response: { body: JSON.stringify({ error: { code: "free_models_consent", message } }) },
+    });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(chat.errors()).toMatchObject([{ detail: "free_models_consent", message }]);
+    expect((await chat.summary()).usageLimitResume ?? null).toBeNull();
+    expect(chat.texts()).toEqual(["Start OpenCode.", "Fix the bug."]);
+  } finally {
+    chat.service.forceDisposeAll();
+  }
+});
 
 describe("a DAEX Free Model's daily limit", () => {
   it.each([
@@ -238,4 +259,96 @@ describe("the first turn of a chat on an OpenCode Zen model that is known not to
     expect(chat.notices().filter((message) => message.includes("isn't available right now"))).toEqual([]);
     chat.service.forceDisposeAll();
   });
+});
+
+it("spaces out repeated Zen limits on a five-minute routine and recovers without a reply", async () => {
+  vi.setSystemTime(SCHEDULE_TEST_START);
+  listZenModels(ZEN_MODEL_ID, OTHER_ZEN_MODEL_ID);
+  const chat = await openChat(ZEN_MODEL_ID);
+  const { service, sessionId } = chat;
+  const { item } = await service.createScheduledWork({ sessionId, cron: "*/5 * * * *", prompt: "Check CI." });
+  const nextMinute = async () => {
+    const row = (await service.listScheduledWork({ sessionId })).find((entry) => entry.id === item.id)!;
+    return (Date.parse(row.nextRunAt!) - SCHEDULE_TEST_START) / 60_000;
+  };
+  mockState.openCodePromptError = Object.assign(new Error(zenLimit.message), zenLimit);
+  await vi.advanceTimersByTimeAsync(15 * 60_000);
+  // Two model attempts per wake still make one failed turn.
+  expect(chat.texts()).toHaveLength(3);
+  expect(await nextMinute()).toBe(45);
+  expect(chat.errors().at(-1)?.errorInfo).toMatchObject({ category: "rate_limit", scheduledRoutineId: item.id });
+  expect((await chat.summary()).usageLimitResume ?? null).toBeNull();
+  await vi.advanceTimersByTimeAsync(29 * 60_000);
+  expect(chat.texts()).toHaveLength(3);
+  mockState.openCodePromptError = null;
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(chat.texts()).toHaveLength(4);
+  expect(await nextMinute()).toBe(50);
+  service.forceDisposeAll();
+});
+
+it("does not count a routine as empty when an earlier Zen attempt produced tokens", async () => {
+  vi.setSystemTime(SCHEDULE_TEST_START);
+  listZenModels(ZEN_MODEL_ID, OTHER_ZEN_MODEL_ID);
+  const chat = await openChat(ZEN_MODEL_ID);
+  const { service, sessionId } = chat;
+  await service.runSessionTurn({ sessionId, text: "Start OpenCode." });
+  const { client, publish } = mockState.openCodeServer!;
+  client.session.prompt.mockImplementationOnce(async ({ sessionID }: { sessionID: string }) => {
+    publish({ type: "session.execution.started", data: { sessionID } });
+    publish({ type: "session.step.failed", data: {
+      sessionID, assistantMessageID: "first", tokens: { input: 10, output: 5 }, error: zenLimit,
+    } });
+    publish({ type: "session.execution.failed", data: { sessionID, error: zenLimit } });
+    return {};
+  });
+  mockState.openCodePromptError = Object.assign(new Error(zenLimit.message), zenLimit);
+  await service.createScheduledWork({ sessionId, cron: "*/5 * * * *", prompt: "Check CI." });
+  await vi.advanceTimersByTimeAsync(5 * 60_000);
+  expect((await chat.summary()).modelId).toBe(OTHER_ZEN_MODEL_ID);
+  expect(chat.errors().at(-1)?.errorInfo).toMatchObject({ category: "rate_limit" });
+  expect(chat.errors().at(-1)?.errorInfo).not.toHaveProperty("scheduledRoutineId");
+  service.forceDisposeAll();
+});
+
+it.each([false, true])("leaves a Zen reset to the routine without a continuation (exhausted chain: %s)", async (chain) => {
+  vi.setSystemTime(SCHEDULE_TEST_START);
+  listZenModels(ZEN_MODEL_ID);
+  const chat = await openChat(chain ? PAID_MODEL_ID : ZEN_MODEL_ID);
+  const { service, sessionId } = chat;
+  if (chain) {
+    // Reach the final step through a real, eligible move before scheduling.
+    service.setFallbackChain({ sessionId, chain: { steps: [{ modelId: ZEN_MODEL_ID }], end: "wait" } });
+    await chat.hitLimit(planLimit);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect((await chat.summary()).modelId).toBe(ZEN_MODEL_ID);
+  }
+  const before = chat.texts().length;
+  const { item } = await service.createScheduledWork({ sessionId, cron: "*/5 * * * *", prompt: "Check CI." });
+  mockState.openCodePromptError = Object.assign(new Error(zenLimit.message), zenLimit, { retryAfterMs: 32 * 60_000 });
+  await vi.advanceTimersByTimeAsync(15 * 60_000);
+  expect((await chat.summary()).usageLimitResume ?? null).toBeNull();
+  expect(await service.listScheduledWork({ sessionId })).toMatchObject([
+    { id: item.id, nextRunAt: new Date(SCHEDULE_TEST_START + 50 * 60_000).toISOString() },
+  ]);
+  // An unsuccessful manual attempt cannot bring the next timer forward.
+  mockState.openCodePromptError = new Error("Network unavailable");
+  await expect(service.runScheduledWorkNow({ sessionId, scheduleId: item.id, requestedBy: "person" }))
+    .resolves.toMatchObject({ fired: true });
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect(await service.listScheduledWork({ sessionId })).toMatchObject([
+    { id: item.id, nextRunAt: new Date(SCHEDULE_TEST_START + 50 * 60_000).toISOString() },
+  ]);
+  mockState.openCodePromptError = null;
+  await service.updateSession({ sessionId, modelId: PAID_MODEL_ID });
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(chat.texts().slice(before)).toHaveLength(4);
+  await expect(service.runScheduledWorkNow({ sessionId, scheduleId: item.id, requestedBy: "person" }))
+    .resolves.toMatchObject({ fired: true });
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect(chat.texts().slice(before)).toHaveLength(5);
+  expect(await service.listScheduledWork({ sessionId })).toMatchObject([
+    { id: item.id, nextRunAt: new Date(SCHEDULE_TEST_START + 20 * 60_000).toISOString() },
+  ]);
+  service.forceDisposeAll();
 });

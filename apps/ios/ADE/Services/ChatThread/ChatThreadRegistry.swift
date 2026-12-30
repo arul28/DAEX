@@ -254,6 +254,7 @@ final class ChatThreadRegistry {
   func routeSnapshot(_ input: ChatThreadSnapshotInput, key: ChatThreadKey) {
     guard models[key] != nil else { return }
     snapshotCounts[key, default: 0] += 1
+    WorkHostClock.shared.note(sessionId: key.sessionId, hostTime: input.capturedAt)
     if pendingRecoveryKeys.contains(key) {
       recoverySnapshotRoutedKeys.insert(key)
     }
@@ -273,6 +274,9 @@ final class ChatThreadRegistry {
     guard models[key] != nil else { return }
     if (attachCounts[key] ?? 0) > 0 {
       ChatThreadSignposts.noteLiveIngest(sessionId: key.sessionId)
+    }
+    if case .approvalRequest = event.envelope.event {
+      WorkHostClock.shared.note(sessionId: key.sessionId, hostTime: event.envelope.timestamp)
     }
     liveBatches[key, default: []].append(event)
     if catchUps[key] != nil {
@@ -461,8 +465,11 @@ final class ChatThreadRegistry {
   private func loadOlderPage(_ key: ChatThreadKey, model: ChatThreadModel) async -> WorkChatOlderHistoryLoadResult {
     let engine = model.engine
     let before = model.frame?.presentation.timelineCount ?? 0
-    // Disk first: it costs no network.
-    if await engine.loadOlderFromDisk() > 0 {
+    // A Lead can have hundreds of worker events between replies. Read the
+    // same larger disk slice used for a saved place until one page of the
+    // conversation is here. This never changes the network byte budget.
+    let sparseLead = model.overlays.summary.isLead && before < workTimelinePageSize
+    if await engine.loadOlderFromDisk(maxEvents: sparseLead ? 1_000 : 200) > 0 {
       guard let frame = await engine.flush() else { return .failed }
       receiveIfPublished(frame, on: model)
       return .loaded(

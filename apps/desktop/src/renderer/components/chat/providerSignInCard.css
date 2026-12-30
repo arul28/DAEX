@@ -18,8 +18,8 @@
 }
 
 /*
- * The sign-in card itself (`data-provider`; the Claude pass and the
- * account-switch cards share the frame and set none). Its body follows the
+ * The sign-in card itself (`data-provider`; the account-switch card
+ * shares the frame and sets none). Its body follows the
  * app's theme, as the prompt box under it does: the surface is the box's own
  * panel with a trace of the brand, and the ink is the page's.
  */
@@ -57,6 +57,7 @@
 /* The mark fits its box, so it centers on the two lines beside it. */
 .ade-icc[data-sign-in-card][data-provider] .ade-pv-mark3d { width: 100%; height: 100%; }
 .ade-icc[data-sign-in-card][data-provider] .ade-icc-heading { grid-area: 1 / 2; }
+.ade-icc[data-sign-in-card][data-provider] .ade-icc-banner:not(:has(.ade-psc-place)) .ade-icc-heading { grid-row: 1 / 3; }
 .ade-icc[data-sign-in-card][data-provider] .ade-icc-heading-text { font-size: 15px; }
 /* The frame's tools box steps aside: the quiet line goes under the title. */
 .ade-icc[data-sign-in-card][data-provider] .ade-icc-banner-tools { display: contents; }

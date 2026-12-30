@@ -63,6 +63,7 @@ export function readExternalChatScope(value: unknown): ExternalChatScope | null 
 }
 
 export type ExternalChatContext = {
+  inheritedUnattended?: true;
   /** Where it lives on this machine; null for a chat on another machine. */
   scope?: ExternalChatScope | null;
   /** The account machine the chat runs on; null for a chat on this machine. */
@@ -178,6 +179,7 @@ function readContext(value: unknown): ExternalChatContext | null {
     machineKey: typeof record.machineKey === "string" ? record.machineKey : null,
     machineName: typeof record.machineName === "string" ? record.machineName : null,
     permissionLevel: readPermissionLevel(record.permissionLevel),
+    ...(record.inheritedUnattended === true ? { inheritedUnattended: true } : {}),
     ...(childReportMode ? { childReportMode } : {}),
     updatedAt: typeof record.updatedAt === "number" ? record.updatedAt : 0,
   };
@@ -462,8 +464,10 @@ export function rememberExternalChat(
   const previous = externalChats.get(id);
   // Most callers only know where the chat is: what it said about reports stays.
   const childReportMode = context.childReportMode ?? previous?.childReportMode;
+  const inheritedUnattended = context.inheritedUnattended || previous?.inheritedUnattended;
   if (
     previous
+    && previous.inheritedUnattended === inheritedUnattended
     && previous.childReportMode === childReportMode
     && sameExternalChatScope(previous.scope, context.scope)
     && previous.machineKey === context.machineKey
@@ -473,7 +477,10 @@ export function rememberExternalChat(
     return;
   }
   externalChats.delete(id);
-  externalChats.set(id, { ...context, ...(childReportMode ? { childReportMode } : {}), updatedAt: Date.now() });
+  externalChats.set(id, {
+    ...context, ...(childReportMode ? { childReportMode } : {}),
+    ...(inheritedUnattended ? { inheritedUnattended } : {}), updatedAt: Date.now(),
+  });
   evictOldest();
   save();
 }
@@ -702,6 +709,13 @@ export type ExternalParentWake = {
   giveUpAt?: number;
   /** Stopped as part of the parent's own Stop: close the card, do not wake it. */
   routeQuietly?: boolean;
+  /**
+   * A stop a restart caused, found at the child's startup. Only the parent's
+   * own side knows if it is a DAEX Lead that takes it now: a live Lead is
+   * woken, a stopped one later, any other parent only gets its card closed.
+   * Sent with `routeQuietly`, so an older build closes the card and wakes nobody.
+   */
+  startupReport?: true;
   /** The PR the child's report names, for the CTO's one line. */
   ctoPrNumber?: number;
 };
@@ -829,8 +843,12 @@ export function readExternalParentWake(
       ...(typeof completion.summary === "string" ? { summary: cutTextAtCodePoint(completion.summary, 4_000) } : {}),
       ...(failureKind ? { failureKind } : {}),
       ...(typeof completion.humanMessageCount === "number" ? { humanMessageCount: completion.humanMessageCount } : {}),
+      ...(status === "stopped" && completion.restartCut === true ? { restartCut: true as const } : {}),
       ...(record.routeQuietly === true && status === "completed" && spawnKind === "subagent"
-        && completion.quietProgress === true ? { quietProgress: true as const } : {}),
+        && completion.quietProgress === true ? {
+          quietProgress: true as const,
+          ...(completion.milestoneQuiet === true ? { milestoneQuiet: true as const } : {}),
+        } : {}),
       ...(completion.alertParent === true ? { alertParent: true } : {}),
       ...(completion.ctoQuiet === "orphan" ? { ctoQuiet: "orphan" as const } : {}),
       // Where the child ran, when a forwarding machine names a third one.
@@ -845,6 +863,8 @@ export function readExternalParentWake(
       ? { hostReason: record.hostReason as HostForwardReason }
       : {}),
     ...(record.routeQuietly === true ? { routeQuietly: true } : {}),
+    ...(record.startupReport === true && record.routeQuietly === true && status === "stopped" && spawnKind === "subagent"
+      ? { startupReport: true as const } : {}),
     ...(typeof record.giveUpAt === "number" && Number.isFinite(record.giveUpAt) ? { giveUpAt: record.giveUpAt } : {}),
     ...(typeof record.ctoPrNumber === "number" && Number.isSafeInteger(record.ctoPrNumber) && record.ctoPrNumber > 0
       ? { ctoPrNumber: record.ctoPrNumber }
@@ -861,6 +881,8 @@ export type ExternalChildPendingInputEvent =
       childItemId: string;
       /** The child's turn that asks. `request.turnId` is null: the parent's turns never end this card. */
       childTurnId?: string;
+      /** The child reports to nobody: a Lead shows its card, a scout does not. */
+      fromPeer?: true;
       eventKind: "command" | "tool_call" | "file_change";
       requestKind?: PendingInputKind;
       description: string;
@@ -929,7 +951,10 @@ export type ExternalParentRouter = {
     childProjectRoot: string;
     childItemId: string;
     request: PendingInputRequest;
+    fromPeer?: boolean;
   }>;
+  /** The parents that have such cards open: a chat above one of them may be the Lead that shows them. */
+  externalChildCardParentIds?(): string[];
   /**
    * Notifies a parent scout living in another local scope that a child subagent
    * was spawned for it, so any in-flight `askBot` holds until the child finishes.

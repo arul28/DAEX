@@ -131,6 +131,44 @@ export type AppBannerAnalyticsId = (typeof APP_BANNER_ANALYTICS_IDS)[number];
 export const APP_BANNER_ANALYTICS_ACTIONS = ["shown", "clicked", "dismissed"] as const;
 export type AppBannerAnalyticsAction = (typeof APP_BANNER_ANALYTICS_ACTIONS)[number];
 
+/**
+ * The "What's new" pages by id (`ade_feature_used`, feature `whats_new`): the
+ * catalogue's ids (`announcementPages.ts`, which takes only these) and the
+ * release notes page. A page that leaves the catalogue leaves this list too.
+ */
+export const WHATS_NEW_CATALOGUE_PAGE_IDS = [
+  "leads",
+  "text-your-scout",
+  "claude-gpt-free",
+  "everyday-things",
+  "daex-voice",
+  "screen-control",
+  "ademark",
+  "iphone-apps",
+  "agents-together",
+  "share-a-lane",
+  "issue-to-pr",
+  "own-screen",
+  "daex-cloud",
+  "agent-tools",
+  "bring-your-own",
+  "notch",
+  "scouts",
+  "across-computers",
+  "passwords",
+  "daex-mcp",
+  "phone-app",
+] as const;
+export type WhatsNewCataloguePageId = (typeof WHATS_NEW_CATALOGUE_PAGE_IDS)[number];
+export const WHATS_NEW_PAGE_ANALYTICS_IDS = [...WHATS_NEW_CATALOGUE_PAGE_IDS, "release-notes"] as const;
+export type WhatsNewPageAnalyticsId = (typeof WHATS_NEW_PAGE_ANALYTICS_IDS)[number];
+
+/** What opened "What's new": by itself after an update or in a project, the update pill, or Help. */
+export const WHATS_NEW_TRIGGERS = [
+  "whats_new_after_update", "whats_new_in_project", "whats_new_update_pill", "whats_new_help",
+] as const;
+export type WhatsNewTrigger = (typeof WHATS_NEW_TRIGGERS)[number];
+
 /** Closed app-banner tones matching `NoticeTone` (`ade_feature_used`, feature `app_banner`). */
 export const APP_BANNER_ANALYTICS_TONES = [
   "error", "warning", "info", "success", "accent", "neutral",
@@ -140,6 +178,14 @@ export type AppBannerAnalyticsTone = (typeof APP_BANNER_ANALYTICS_TONES)[number]
 /** Closed Focus Home landing gate states (`home_landing_seen`). */
 export const HOME_LANDING_GATE_MODES = ["open", "on", "unknown"] as const;
 export type HomeLandingGateMode = (typeof HOME_LANDING_GATE_MODES)[number];
+
+/** Whether a Home with no projects showed the sample prompts (`home_landing_seen`): half of accounts do. */
+export const HOME_SAMPLE_PROMPT_GROUPS = ["shown", "hidden"] as const;
+export type HomeSamplePromptGroup = (typeof HOME_SAMPLE_PROMPT_GROUPS)[number];
+
+/** The sample prompt a person put in the Home prompt box (`home_sample_prompt_used`). */
+export const HOME_SAMPLE_PROMPTS = ["iphone_app", "game", "crew"] as const;
+export type HomeSamplePrompt = (typeof HOME_SAMPLE_PROMPTS)[number];
 
 /** Closed Focus Home prompt destination categories (`home_prompt_*`). */
 export const HOME_PROMPT_DESTINATIONS = [

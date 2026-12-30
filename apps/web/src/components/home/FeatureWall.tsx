@@ -252,9 +252,9 @@ export function FeatureWall({ lead }: { lead?: ReactNode }) {
             icon={Boxes}
             tint="text-violet-300"
             title="Providers & accounts"
-            body="Every agent provider, synced across your machines."
+            body="API keys and supported logins, synced across your machines."
             src="/images/home/wall/providers.webp"
-            alt={`${BRAND.NAME} Providers settings showing Claude Code, Codex CLI, Cursor, Droid, GitHub Copilot, OpenCode and more synced across machines`}
+            alt={`${BRAND.NAME} Providers settings showing Claude Code, Codex CLI, Cursor, Droid, GitHub Copilot, OpenCode and more`}
             glow="rgba(167,139,250,0.22)"
             to="/models"
             linkLabel="All 13 agents"
@@ -405,14 +405,14 @@ export function FeatureWall({ lead }: { lead?: ReactNode }) {
 
             <Small span="2x1" icon={Globe} title="Web app" body="Control every machine and agent from a browser. It works like the desktop app." tint="text-blue-300" />
             <Small span="2x1" icon={Server} title="Headless brain" body={`Run ${BRAND.NAME} on a server with no screen. Sign in, and it joins your other machines.`} tint="text-slate-300" />
-            <Small span="2x1" icon={Scale} title="Smart balance" body="Spreads chats across all your accounts, so one plan never runs dry first." tint="text-lime-400" />
+            <Small span="2x1" icon={Scale} title="Smart balance" body="Spreads chats across your Claude accounts, so one plan never runs dry first." tint="text-lime-400" />
 
             <Small icon={MessagesSquare} title="Side chats" body="Type /side to ask aside. The chat stays on track." tint="text-violet-300" />
             <Small icon={PanelRight} title="Agent cards" body="Approvals and questions look the same for every agent." tint="text-sky-300" />
             <Small icon={Radar} title="The notch" body="Chats drop out of the notch when they need you." tint="text-amber-300" />
             <Small icon={Smartphone} title="iPhone Duo" body="Run your app on the foldable, then drag the hinge." tint="text-pink-300" />
             <Small icon={FileText} title="Docs, sheets & decks" body="Word, Excel and PowerPoint open the way they look." tint="text-blue-300" />
-            <Small icon={Share2} title="Shareable threads" body="Send a chat to a teammate as one link." tint="text-lime-300" />
+            <Small icon={Share2} title="Shareable chats" body="Send a chat to a teammate as one link." tint="text-lime-300" />
             <Small icon={Globe} title="Browser streaming" body="Stream a browser from any of your computers." tint="text-cyan-300" />
             <Small icon={Sparkles} title="Free Models" body="Chat with no AI account or key. Ads pay for it." tint="text-yellow-300" />
             <Small icon={CalendarClock} title="Scheduled sends" body="Write now, send later." tint="text-yellow-300" />

@@ -168,7 +168,8 @@ export function WorkToolPickerBackdrop({
   const scene = useActiveScene({ untouched: untouchedScene });
   const showPicture = !colors && field === "window" && scene.kind === "image" && scene.showImage;
   // The `plain` scene: the flat CSS background below, with no mesh and no loop.
-  const still = !colors && scene.kind === "plain";
+  // The web client's default picture starts no mesh either, in a panel that does not draw it.
+  const still = !colors && (scene.kind === "plain" || (scene.kind === "image" && scene.webDefault === true));
   // Shuffle has not drawn its picture yet: a mesh built now would be thrown
   // away when the picture arrives (the top bar did that on every launch), so
   // the static gradient holds until the scene settles.

@@ -1,5 +1,6 @@
 import type { CSSProperties, ReactNode } from "react";
 import { ProviderLogo } from "../../shared/ProviderLogos";
+import { BubbleTail } from "../../bots/textingScene";
 import "./whatsNewScenes.css";
 
 /**
@@ -167,6 +168,31 @@ export function FeatureGridScene({ items }: { items: readonly { icon: ReactNode;
         </li>
       ))}
     </ul>
+  );
+}
+
+/**
+ * A thread with a scout in the phone's Messages app: who it is, then the texts
+ * arriving one after another, in the bubbles of the scout's own setup card.
+ */
+export function TextsScene({ face, name, texts }: { face: string; name: string; texts: readonly { from: "me" | "scout"; words: string }[] }) {
+  return (
+    <div className="wns-texts">
+      <p className="wns-texts-who">
+        <img src={face} alt="" draggable={false} />
+        <b>{name}</b>
+      </p>
+      <ol className="wns-texts-thread">
+        {texts.map((text, index) => (
+          <li key={index} data-from={text.from} data-follows={texts[index - 1]?.from === text.from ? "" : undefined}>
+            <span className="ade-txt-bubble" data-from={text.from} style={{ "--wns-order": index } as CSSProperties}>
+              {text.words}
+              {texts[index + 1]?.from === text.from ? null : <BubbleTail />}
+            </span>
+          </li>
+        ))}
+      </ol>
+    </div>
   );
 }
 

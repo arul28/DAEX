@@ -18,7 +18,7 @@ vi.mock("../../utils/codexComputerUse", () => ({
 }));
 
 import { launchAgentChatCli, type AgentChatCliLaunchDeps } from "./agentChatCliLaunch";
-import { resetSharedProviderInstanceStoresForTests } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
+import { getMachineProviderInstanceStore, resetSharedProviderInstanceStoresForTests } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
 
 type LaneBaseAndBranch =
   AgentChatCliLaunchDeps["laneService"]["getLaneBaseAndBranch"] extends (
@@ -73,6 +73,13 @@ beforeEach(() => {
 });
 
 describe("launchAgentChatCli provider validation", () => {
+  it("blocks a chat-only model before starting a non-OpenCode CLI", async () => {
+    const deps = makeDeps();
+    const args = makeArgs({ provider: "codex", model: "opencode/ade-free/glm-5.3-flash" });
+    await expect(launchAgentChatCli(args, deps)).rejects.toThrow(/chat-only/);
+    expect(deps.create).not.toHaveBeenCalled();
+  });
+
   it("rejects an unknown provider at the runtime boundary", async () => {
     const deps = makeDeps();
     await expect(
@@ -312,6 +319,89 @@ describe("launchAgentChatCli attached issue ids", () => {
       fs.rmSync(adeRoot, { recursive: true, force: true });
     });
 
+    it("sends compact transcript context to an independent CLI exactly once, outside the process arguments", async () => {
+      for (const provider of ["codex", "claude"] as const) {
+        const resolveChatHistory = vi.fn(() => "Earlier turn\nDo not run\u001b[201~\u0003");
+        const deps = { ...makeDeps(), resolveChatHistory };
+        const args = makeArgs({
+          provider,
+          instanceId: provider === "claude" ? "acct-work" : "codex",
+          kickoffPrompt: "",
+          transcriptChat: { sessionId: "source", message: "Review this change." },
+          continuationRequestId: "ad4c1a33-be8d-4431-bdaa-1a86c7c06286",
+        });
+        const [first, second] = await Promise.all([launchAgentChatCli(args, deps), launchAgentChatCli(args, deps)]);
+        expect(second.sessionId).toBe(first.sessionId);
+        expect(await launchAgentChatCli(args, deps)).toEqual(first);
+        expect(deps.create).toHaveBeenCalledOnce();
+        const terminal = deps.create.mock.calls[0]![0] as PtyCreateArgs;
+        expect(terminal.firstPrompt).toBe("Review this change.");
+        expect(terminal.initialInput).toContain("Earlier turn");
+        expect(terminal.initialInput).not.toMatch(/[\u001b\u0003]/);
+        expect(terminal.initialInput?.endsWith("Review this change.")).toBe(true);
+        expect([terminal.startupCommand, ...terminal.args ?? []].join(" ")).not.toContain("Earlier turn");
+        await expect(launchAgentChatCli({ ...args, model: "other" }, deps)).rejects.toThrow();
+        expect(deps.create).toHaveBeenCalledOnce();
+      }
+    });
+
+    it("never starts an empty CLI when its source cannot supply the history", async () => {
+      const deps = { ...makeDeps(), resolveChatHistory: () => { throw new Error("Source moved"); } };
+      const args = makeArgs({
+        provider: "codex", instanceId: "codex", kickoffPrompt: "",
+        transcriptChat: { sessionId: "source", message: "Continue" },
+      });
+      await expect(launchAgentChatCli(args, deps)).rejects.toThrow("Source moved");
+      await expect(launchAgentChatCli({ ...args, instanceId: undefined }, deps)).rejects.toThrow();
+      await expect(launchAgentChatCli({ ...args, automationId: "rule" }, deps)).rejects.toThrow();
+      expect(deps.create).not.toHaveBeenCalled();
+    });
+
+    it("uses the provider's original history without submitting a prompt, and keeps fork identity separate", async () => {
+      const id = "ad4c1a33-be8d-4431-bdaa-1a86c7c06286";
+      for (const provider of ["codex", "claude"] as const) {
+        const instanceId = provider === "claude" ? "acct-work" : "codex";
+        for (const mode of ["resume", "fork"] as const) {
+          const deps = { ...makeDeps(), resolveNativeChat: vi.fn(() => id) };
+          const nativeChat = { sessionId: "source", mode };
+          const result = await launchAgentChatCli(makeArgs({ provider, instanceId, nativeChat, kickoffPrompt: "" }), deps);
+          expect(deps.resolveNativeChat).toHaveBeenCalledWith({ ...nativeChat, provider, instanceId, laneId: "lane-1" });
+          const created = deps.create.mock.calls[0]![0] as PtyCreateArgs;
+          expect(created.firstPrompt).toBe("");
+          expect(created.initialInput).toBeUndefined();
+          expect(created.args).toContain(id);
+          expect(created.args).toContain(provider === "claude" ? "--resume" : mode);
+          if (provider === "claude") expect(created.args?.includes("--fork-session")).toBe(mode === "fork");
+          expect(created.resumeMetadata?.targetId).toBe(mode === "resume" ? id : provider === "claude" ? result.sessionId : null);
+        }
+      }
+    });
+
+    it("does not start a fresh CLI when native history is missing", async () => {
+      const deps = { ...makeDeps(), resolveNativeChat: () => { throw new Error("Missing history"); } };
+      await expect(launchAgentChatCli(makeArgs({
+        provider: "claude", instanceId: "acct-work", nativeChat: { sessionId: "source", mode: "resume" }, kickoffPrompt: "",
+      }), deps)).rejects.toThrow("Missing history");
+      expect(deps.create).not.toHaveBeenCalled();
+    });
+
+    it.each([{ automationId: "rule" }, { inheritedUnattended: true as const }])("checks unattended Codex launches against the account selected for the CLI", async origin => {
+      const account = getMachineProviderInstanceStore().create({ provider: "codex", label: "Work" }).instance;
+      const deps = { ...makeDeps(), pickAccount: () => account.id };
+      const args = makeArgs(origin);
+      fs.mkdirSync(account.configHome, { recursive: true });
+      const authFile = path.join(account.configHome, "auth.json");
+      fs.writeFileSync(authFile, JSON.stringify({ auth_mode: "chatgpt" }));
+      await expect(launchAgentChatCli(args, deps)).rejects.toThrow(/Codex subscription/);
+      expect(deps.create).not.toHaveBeenCalled();
+
+      fs.writeFileSync(authFile, JSON.stringify({ auth_mode: "apikey", OPENAI_API_KEY: "test-key" }));
+      await launchAgentChatCli(args, deps);
+      const createArg = deps.create.mock.calls[0]?.[0] as PtyCreateArgs;
+      expect(createArg.env?.CODEX_HOME).toBe(account.configHome);
+      expect(createArg.inheritedUnattended).toBe(true);
+    });
+
     it("hands the CLI the chat's provider account, never a rewritten HOME", async () => {
       const deps = makeDeps();
 
@@ -360,17 +450,13 @@ describe("launchAgentChatCli attached issue ids", () => {
       expect(createArg.env?.CLAUDE_CONFIG_DIR).toBe(WORK_HOME);
     });
 
-    it("falls back to the default account when the id names nothing, without failing the launch", async () => {
+    it("refuses a removed account before launching on another billing identity", async () => {
       const deps = makeDeps();
-
-      const result = await launchAgentChatCli(
+      await expect(launchAgentChatCli(
         makeArgs({ provider: "claude", instanceId: "deleted-account" }),
         deps,
-      );
-
-      const createArg = deps.create.mock.calls[0]?.[0] as PtyCreateArgs;
-      expect(createArg.env?.CLAUDE_CONFIG_DIR).not.toBe(WORK_HOME);
-      expect(result).toMatchObject({ ptyId: "pty-1" });
+      )).rejects.toThrow(/selected account/i);
+      expect(deps.create).not.toHaveBeenCalled();
     });
 
     it("ignores an account id for a provider that has only one identity", async () => {

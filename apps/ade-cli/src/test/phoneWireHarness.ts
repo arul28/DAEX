@@ -5,6 +5,8 @@
 // The host is the production createSyncHostService with a real kvDb, a real session service, a real
 // chat service (transcript reads) and the real roster builder. Lane and PR services are inert stubs:
 // nothing here runs git or touches a worktree, so the database may be a copy of a real project's.
+// It listens on this computer only (loopbackSyncHost.ts, which must stay the first import).
+import "./loopbackSyncHost";
 import fs from "node:fs";
 import path from "node:path";
 import WebSocket from "ws";
@@ -46,6 +48,8 @@ export async function startMeasurementSyncHost(args: {
   dbPath?: string;
   pollIntervalMs?: number;
   pin?: string;
+  /** Stands in for the project's files when a measurement sends file commands. */
+  fileService?: object;
 }): Promise<MeasurementSyncHost> {
   const projectRoot = args.projectRoot;
   const layout = resolveAdeLayout(projectRoot);
@@ -89,7 +93,7 @@ export async function startMeasurementSyncHost(args: {
     heartbeatIntervalMs: 600_000,
     discoveryEnabled: false,
     pinStore,
-    fileService: {},
+    fileService: args.fileService ?? {},
     laneService: { list: async () => [], create: noop, archive: noop },
     prService: { listAll: async () => [] },
     sessionService,

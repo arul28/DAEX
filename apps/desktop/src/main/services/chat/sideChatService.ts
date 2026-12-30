@@ -32,14 +32,17 @@ import {
   defaultActiveTurnDispatchMode,
   supportsActiveTurnDispatchMode,
 } from "../../../shared/types/chat";
+import { resolveCopilotSessionAuth } from "../ai/copilotAccountAuth";
 import type { Logger } from "../logging/logger";
 import { markFeatureFound } from "../onboarding/featureFound";
+import type { OpenCodeLaunchPin } from "../opencode/openCodeLaunchBinding";
 import { nowIso } from "../shared/utils";
 import { findLastTurnUserMessage } from "./chatRerunLastTurn";
 import type { ChatProviderFork, ChatProviderForkFailure, ChatProviderForkPointer } from "./chatProviderFork";
 import { resolveClaudeSdkTranscriptPath } from "./claudeThinkingTranscriptRepair";
 import { codexServerSupportsForkBeforeTurn } from "./codexAppServerFeatures";
 import type { ChatSideChatOutcome } from "../analytics/agentTurnProductAnalytics";
+import { assertNewSessionConnection } from "./sessionConnectionAdmission";
 import { claudeSideChatCut } from "./sideChatClaudeCut";
 
 // Side chats (`/side`, shared/sideChat.ts). A read-only fork of a chat, shown
@@ -64,6 +67,9 @@ type SideChatFork<TManaged> = {
   asksMain: boolean;
 };
 
+/** The model and the payer that an OpenCode side chat starts with. */
+type OpenCodeSideChatStart = { model: string; modelId?: string; pin: OpenCodeLaunchPin };
+
 type SideChatLineage = { sideChatParentSessionId?: string; sideChatSessionId?: string; sideChatTurnsBehind?: number };
 
 type SideChatClaudeRuntime = {
@@ -71,6 +77,8 @@ type SideChatClaudeRuntime = {
   forkFromSdkSessionId: string | null;
   forkResumeSessionAt?: string | null;
 };
+
+const MAIN_CHAT_CLOSED_MESSAGE = "The main chat was closed while its side chat was opening.";
 
 /** Provider settings that keep a side chat read-only. Applied at creation and held by `updateSession`. */
 export function sideChatReadOnlySettings(provider: AgentChatProvider): Partial<AgentChatCreateArgs> {
@@ -128,8 +136,13 @@ export type SideChatServiceDeps<
   runtimeMidTurn: (managed: TManaged) => boolean;
   activeTurnIdFor: (managed: TManaged) => string | null;
   hasLivePendingInput: (managed: TManaged) => boolean;
+  /** Inherit only a choice that still matches the side chat's model. */
+  openCodePinForSideChat: (parent: TManaged, modelId?: string | null) => OpenCodeLaunchPin;
+  /** This computer's key in the account's connection preferences. */
+  localMachineKey: () => string;
   /** The provider account the chat runs as, which its side chat keeps. */
   instanceIdOf: (managed: TManaged) => string | undefined;
+  isUnattended: (managed: TManaged, actor?: AgentChatStartSideChatArgs["runtimeActor"]) => boolean;
   /**
    * The model a side chat of `parent` may use for `modelId`: one of the main
    * chat's provider's models. Throws for an unknown model or another provider.
@@ -163,7 +176,7 @@ export type SideChatServiceDeps<
 
 /** Keyed by the failure's provider union, so a new provider needs its message here. */
 const SIDE_CHAT_NO_FORK_ID: Record<Extract<ChatProviderForkFailure, { kind: "no_fork_id" }>["provider"], string> = {
-  codex: "Codex did not return a thread for the side chat.",
+  codex: "Codex did not return a session for the side chat.",
   opencode: "OpenCode did not return a session for the side chat.",
   droid: "Droid did not return a session for the side chat.",
   muse: "Muse did not return a session for the side chat.",
@@ -406,6 +419,86 @@ export function createSideChatService<
     return pointer;
   };
 
+  /** Deleted, archived, or closed since `wasClosed` was read. */
+  const mainChatClosed = (parent: TManaged, wasClosed: boolean): boolean =>
+    parent.deleted || (!wasClosed && parent.closed) || deps.isChatArchived(parent.session.id);
+
+  /**
+   * A side chat is a new chat, so `createSession` refuses a Copilot connection
+   * that is off for new chats. Ask first: Copilot writes its fork to disk, where
+   * DAEX cannot delete it, and a fresh start ends the old side chat before that.
+   */
+  const assertCopilotTakesSideChat = async (
+    parent: TManaged,
+    pickedModel: { model: string; modelId: string } | null,
+  ): Promise<void> => {
+    const { provider, model, modelId, presetId, credentialId, githubUserId } = parent.session;
+    if (provider !== "copilot") return;
+    const wasClosed = parent.closed;
+    await assertNewSessionConnection({
+      provider,
+      mode: "chat",
+      ...(pickedModel ?? { model, modelId }),
+      presetId,
+      credentialId,
+      implicit: false,
+    });
+    if (!presetId && !credentialId && githubUserId != null) {
+      const auth = await resolveCopilotSessionAuth({ env: process.env, githubUserId, allowAutomaticPat: false, forExistingChat: false });
+      if (auth.kind !== "oauth") {
+        throw new AdeExpectedError("This GitHub account is not available for new Copilot chats on this computer. Turn it on or reconnect it in Settings, or choose another account.", "user");
+      }
+    }
+    if (mainChatClosed(parent, wasClosed)) throw new Error(MAIN_CHAT_CLOSED_MESSAGE);
+  };
+
+  /** Read now, because the main chat can change while its side chat opens. */
+  const openCodeSideChatStart = (
+    parent: TManaged,
+    pickedModel: { model: string; modelId: string } | null,
+  ): OpenCodeSideChatStart | null => {
+    const { provider, model, modelId } = parent.session;
+    if (provider !== "opencode") return null;
+    const pin = deps.openCodePinForSideChat(parent, pickedModel?.modelId);
+    if (pickedModel) return { ...pickedModel, pin };
+    // A saved connection starts only on its full model ID. An older chat can
+    // still have the short name in `model`.
+    if (modelId && pin.connectionKeyVersion && !pin.openCodeSelection) return { model: modelId, modelId, pin };
+    return { model, ...(modelId ? { modelId } : {}), pin };
+  };
+
+  /**
+   * `createSession` refuses an OpenCode connection that changed or is off for
+   * new chats. Ask before OpenCode copies the history, and again before a fresh
+   * start deletes the old side chat.
+   */
+  const assertOpenCodeTakesSideChat = async (
+    parent: TManaged,
+    pickedModel: { model: string; modelId: string } | null,
+    start: OpenCodeSideChatStart,
+    wasClosed: boolean,
+  ): Promise<void> => {
+    const { presetId, credentialId } = parent.session;
+    const recheck = await assertNewSessionConnection({
+      provider: "opencode",
+      mode: "chat",
+      model: start.model,
+      modelId: start.modelId,
+      presetId,
+      credentialId,
+      openCodeSelection: start.pin.openCodeSelection,
+      keyVersion: start.pin.connectionKeyVersion,
+      machineKey: deps.localMachineKey(),
+    });
+    if (mainChatClosed(parent, wasClosed)) throw new Error(MAIN_CHAT_CLOSED_MESSAGE);
+    const now = parent.session;
+    if (now.presetId !== presetId || now.credentialId !== credentialId
+      || JSON.stringify(openCodeSideChatStart(parent, pickedModel)) !== JSON.stringify(start)) {
+      throw new AdeExpectedError("The main chat’s connection changed. Open the side chat again.", "user");
+    }
+    recheck();
+  };
+
   /**
    * Fork the main chat for a new side chat. A main chat that was already
    * closed (ended, or loaded idle) can still take one; only one that closes
@@ -423,20 +516,29 @@ export function createSideChatService<
     runtimeActor: AgentChatStartSideChatArgs["runtimeActor"],
     pickedModel: { model: string; modelId: string } | null,
     fork: SideChatFork<TManaged>,
+    openCodeStart: OpenCodeSideChatStart | null,
   ): Promise<TManaged> => {
     const { wasClosed, pointToFork } = fork;
     const parentSession = parent.session;
-    const instanceId = deps.instanceIdOf(parent);
+    // Resolving a login can pin a default account even on a key-backed chat.
+    const instanceId = parentSession.presetId || parentSession.credentialId ? undefined : deps.instanceIdOf(parent);
     const created = await deps.createSession({
       laneId: parentSession.laneId,
+      disableAutomaticApiKey: true,
+      ...openCodeStart?.pin,
+      ...(deps.isUnattended(parent, runtimeActor) ? { inheritedUnattended: true as const } : {}),
       ...(runtimeActor ? { runtimeActor } : {}),
       provider: parentSession.provider,
-      ...(pickedModel
+      ...(openCodeStart
+        ? { model: openCodeStart.model, ...(openCodeStart.modelId ? { modelId: openCodeStart.modelId } : {}) }
+        : pickedModel
         ? { model: pickedModel.model, modelId: pickedModel.modelId }
         : { model: parentSession.model, ...(parentSession.modelId ? { modelId: parentSession.modelId } : {}) }),
       ...(instanceId ? { instanceId } : {}),
       ...(parentSession.presetId ? { presetId: parentSession.presetId } : {}),
       ...(parentSession.credentialId ? { credentialId: parentSession.credentialId } : {}),
+      ...(parentSession.provider === "copilot" && !parentSession.presetId && !parentSession.credentialId && parentSession.githubUserId != null
+        ? { githubUserId: parentSession.githubUserId } : {}),
       title: "Side chat",
       sessionProfile: parentSession.sessionProfile,
       reasoningEffort: parentSession.reasoningEffort ?? null,
@@ -456,9 +558,7 @@ export function createSideChatService<
       deps.persistChatState(side);
       // The main chat may have been deleted or archived while the fork ran;
       // its cleanup could not see this chat yet, so it would stay hidden for good.
-      if (parent.deleted || (!wasClosed && parent.closed) || deps.isChatArchived(parent.session.id)) {
-        throw new Error("The main chat was closed while its side chat was opening.");
-      }
+      if (mainChatClosed(parent, wasClosed)) throw new Error(MAIN_CHAT_CLOSED_MESSAGE);
     } catch (error) {
       await deps.deleteSession({ sessionId: side.session.id }).catch((cleanupError: unknown) => {
         logger.warn("agent_chat.side_chat_cleanup_failed", {
@@ -510,6 +610,11 @@ export function createSideChatService<
     // The model switch and the send run inside the start's turn, so a fresh
     // start from another client never ends a side chat this one is messaging.
     const sendTo = async (side: TManaged, existed: boolean): Promise<void> => {
+      // Older side chats have no spawn parent for the turn gate to follow.
+      if (existed && !side.session.inheritedUnattended && deps.isUnattended(parent)) {
+        side.session.inheritedUnattended = true;
+        deps.persistChatState(side);
+      }
       if (existed && pickedModel && pickedModel.modelId !== side.session.modelId) {
         await deps.switchSideChatModel(side, pickedModel.modelId);
       }
@@ -530,6 +635,9 @@ export function createSideChatService<
       if (existing && expected && expected !== existing.session.id) {
         throw new Error("This chat has a different side chat now. Open it before starting a fresh one.");
       }
+      await assertCopilotTakesSideChat(parent, pickedModel);
+      const openCodeStart = openCodeSideChatStart(parent, pickedModel);
+      if (openCodeStart) await assertOpenCodeTakesSideChat(parent, pickedModel, openCodeStart, parent.closed);
       // Turns that finish from the fork on are ones the new side chat misses.
       turnsMissedWhileOpening.set(parentId, 0);
       let opened = false;
@@ -542,12 +650,13 @@ export function createSideChatService<
         }
         let endedSessionId: string | null = null;
         if (existing) {
+          if (openCodeStart) await assertOpenCodeTakesSideChat(parent, pickedModel, openCodeStart, fork.wasClosed);
           endedSessionId = existing.session.id;
           await deps.deleteSession({ sessionId: existing.session.id });
           // The delete clears the pointer; make sure, so the new fork is the only one.
           if (parent.session.sideChatSessionId === endedSessionId) writeSideChatPointer(parent, null);
         }
-        const side = await createSideChat(parent, args.runtimeActor, pickedModel, fork);
+        const side = await createSideChat(parent, args.runtimeActor, pickedModel, fork, openCodeStart);
         opened = true;
         if (endedSessionId) deps.onSideChatOutcome?.({ sessionId: parentId, outcome: "refreshed", provider: parent.session.provider });
         const missed = turnsMissedWhileOpening.get(parentId) ?? 0;

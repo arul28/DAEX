@@ -388,7 +388,7 @@ describe.skipIf(!isCrsqliteAvailable())("syncService", () => {
     );
     expect(readiness.survivableState).toEqual(
       expect.arrayContaining([
-        "CTO history and idle threads remain available on the new host.",
+        "CTO history and idle chats remain available on the new host.",
         "Idle and ended agent chats remain available and resumable on the new host.",
       ]),
     );
@@ -651,9 +651,7 @@ describe.skipIf(!isCrsqliteAvailable())("syncService", () => {
 
   it("hosts a project that ignores a viewer draft another project wrote", async () => {
     const projectRoot = makeProjectRoot("ade-sync-service-foreign-draft-");
-    const appPairingDir = fs.mkdtempSync(
-      path.join(os.tmpdir(), "ade-sync-service-foreign-draft-app-"),
-    );
+    const appPairingDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-sync-service-foreign-draft-app-"));
     const draftPath = path.join(appPairingDir, "sync-peer-draft.json");
     fs.mkdirSync(appPairingDir, { recursive: true });
     fs.writeFileSync(
@@ -672,10 +670,7 @@ describe.skipIf(!isCrsqliteAvailable())("syncService", () => {
       }, null, 2)}\n`,
       "utf8",
     );
-    const db = await openKvDb(
-      path.join(projectRoot, ".ade", "ade.db"),
-      createLogger() as any,
-    );
+    const db = await openKvDb(path.join(projectRoot, ".ade", "ade.db"), createLogger() as any);
 
     const service = createSyncService({
       db,
@@ -710,7 +705,13 @@ describe.skipIf(!isCrsqliteAvailable())("syncService", () => {
     expect(status.role).toBe("brain");
     expect(status.clusterState?.brainDeviceId).toBe(status.localDevice.deviceId);
     expect(service.getHostBlocker()).toBeNull();
-    // Another project's saved connection must survive this project's startup.
+    // A join that fails before saving its draft must restore hosting and keep the foreign draft.
+    const host = service.getHostService()!;
+    const stopError = new Error("failed to stop host");
+    vi.spyOn(host, "dispose").mockRejectedValueOnce(stopError);
+    await expect(service.connectToBrain({ host: "remote.invalid", port: 8789, token: "test" })).rejects.toBe(stopError);
+    expect(service.getHostService()).not.toBeNull();
+    expect(service.getHostService()).not.toBe(host);
     expect(fs.existsSync(draftPath)).toBe(true);
     expect(JSON.parse(fs.readFileSync(draftPath, "utf8")).projectSiteId).toBe(
       "another-projects-site-id",
@@ -1839,25 +1840,27 @@ describe.skipIf(!isCrsqliteAvailable())("syncService", () => {
       expect(enabledStatus.bootstrapToken).toBe("await-token");
     }, windowsScaledTimeout(30_000));
 
-    it("waits for a queued host rollback before resolving either toggle", async () => {
+    it.each(["success", "failure"])("drains a queued rollback without publishing a late bind (%s)", async (outcome) => {
       const projectRoot = makeProjectRoot("ade-sync-service-startup-rollback-");
       const appPairingDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-sync-service-startup-rollback-app-"));
-      const db = await openKvDb(
-        path.join(projectRoot, ".ade", "ade.db"),
-        createLogger() as any,
-      );
-      let resolveListening!: (port: number) => void;
-      const listening = new Promise<number>((resolve) => {
-        resolveListening = resolve;
-      });
-      const host = createDefaultSyncHostServiceMock();
+      const db = await openKvDb(path.join(projectRoot, ".ade", "ade.db"), createLogger() as any);
+      let started!: () => void;
+      const binding = new Promise<void>((resolve) => { started = resolve; });
+      let finish!: () => void;
+      const listening = new Promise<void>((resolve) => { finish = resolve; });
+      const lease = acquireSyncHostSingletonMock();
+      acquireSyncHostSingletonMock.mockReturnValueOnce(lease);
       const disposeHost = vi.fn(async () => undefined);
       createSyncHostServiceMock.mockReturnValueOnce({
-        ...host,
-        waitUntilListening: () => listening,
+        ...createDefaultSyncHostServiceMock(),
+        async waitUntilListening() {
+          started();
+          await listening;
+          if (outcome === "failure") throw new Error("late bind failure");
+          return 8787;
+        },
         dispose: disposeHost,
       });
-
       const service = createSyncService({
         db,
         logger: createLogger() as any,
@@ -1880,20 +1883,16 @@ describe.skipIf(!isCrsqliteAvailable())("syncService", () => {
 
       await service.initialize();
       const enabling = service.setHostStartupEnabled(true);
-      await vi.waitFor(() => {
-        expect(createSyncHostServiceMock).toHaveBeenCalledTimes(1);
-      });
-
+      await binding;
+      expect(createSyncHostServiceMock).toHaveBeenCalledTimes(1);
       let rollbackResolved = false;
-      const disabling = service.setHostStartupEnabled(false).then(() => {
-        rollbackResolved = true;
-      });
+      const disabling = service.setHostStartupEnabled(false).then(() => { rollbackResolved = true; });
       await Promise.resolve();
       expect(rollbackResolved).toBe(false);
-
-      resolveListening(8787);
+      finish();
       await Promise.all([enabling, disabling]);
-
+      expect(lease.updatePort).not.toHaveBeenCalled();
+      expect(lease.dispose).toHaveBeenCalledTimes(1);
       expect(disposeHost).toHaveBeenCalledTimes(1);
       expect(service.getHostService()).toBeNull();
     }, windowsScaledTimeout(30_000));

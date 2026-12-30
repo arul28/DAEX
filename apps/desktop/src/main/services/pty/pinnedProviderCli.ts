@@ -404,7 +404,7 @@ export async function requirePinnedProviderCli(
 
 /** The line a terminal shows while a CLI downloads. */
 export function pinnedCliDownloadingLine(label: string): string {
-  return `${BRAND.NAME} is downloading ${label} for this machine. It starts here when the download finishes.`;
+  return `Initializing ${label}… It starts here when it is ready.`;
 }
 
 /** What a sign-in runs on: ADE's copy, or the download's line and the copy once it lands, or why not. */

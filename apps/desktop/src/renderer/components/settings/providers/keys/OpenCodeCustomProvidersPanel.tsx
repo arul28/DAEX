@@ -215,7 +215,7 @@ export function OpenCodeCustomProvidersPanel({ ctx }: { ctx: ProvidersViewContex
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-        <div style={SECTION_LABEL_STYLE}>Custom providers</div>
+        <div style={SECTION_LABEL_STYLE}>Project endpoints</div>
         <button
           type="button"
           aria-label="Add a custom provider"
@@ -233,7 +233,7 @@ export function OpenCodeCustomProvidersPanel({ ctx }: { ctx: ProvidersViewContex
 
       {entries.length === 0 ? (
         <div style={{ fontSize: 11, fontFamily: SANS_FONT, color: COLORS.textDim }}>
-          No custom providers. Add one to point OpenCode at an endpoint it does not know.
+          These endpoints apply to this project only. For account-wide access, use API connections.
         </div>
       ) : (
         entries.map((entry) => (

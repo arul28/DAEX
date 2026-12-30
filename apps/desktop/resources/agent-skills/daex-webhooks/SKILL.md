@@ -5,7 +5,7 @@ description: "Webhook or callback URL, run agent or notify scout immediately whe
 
 # DAEX webhooks
 
-DAEX was called ADE: the CLI is `daex`, and `ade …` still works the same (older transcripts and prompts use it).
+DAEX was called ADE: the CLI is `daex`, and `ade …` still works the same.
 
 ## Wake this chat once
 

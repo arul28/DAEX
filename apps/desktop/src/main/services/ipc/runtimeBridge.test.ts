@@ -4,11 +4,12 @@ import os from "node:os";
 import path from "node:path";
 import { botsCallRpcTimeoutMs } from "../bots/botCallRouter";
 import { IPC } from "../../../shared/ipc";
+import { BOTS_SCOPE_PROJECT_ID } from "../../../shared/botScreen";
 import { ATTENTION_CONTRACT_VERSION, type AttentionItem } from "../../../shared/types/attention";
 import { PushRelayRequestError } from "../../../../../ade-cli/src/services/push/pushRelayClient";
 import {
   LOCAL_RUNTIME_SYNC_STATUS_OVERALL_TIMEOUT_MS,
-  LOCAL_RUNTIME_SYNC_STATUS_READ_TIMEOUT_MS,
+  LOCAL_RUNTIME_SYNC_STATUS_READ_TIMEOUT_MS, localRuntimeActionIpcTimeoutMs,
 } from "../localRuntime/localRuntimeTimeoutPolicy";
 import { ipcInvokeTimeoutMs } from "./ipcTimeouts";
 import { authorizeRecentProjectRuntimeRoot } from "../projects/recentProjectRuntimeAuthorization";
@@ -131,7 +132,8 @@ vi.mock("../remoteRuntime/remoteTargetRegistry", () => ({
   })),
 }));
 
-vi.mock("../remoteRuntime/remoteConnectionPool", () => ({
+vi.mock("../remoteRuntime/remoteConnectionPool", async () => ({
+  isRemoteRuntimeConnectionError: (await import("../../../shared/runtimeErrors")).isRemoteRuntimeConnectionError,
   RemoteConnectionPool: vi.fn().mockImplementation(() => ({
     connect: remoteConnectMock,
     projectsForTarget: remoteProjectsForTargetMock,
@@ -1068,46 +1070,42 @@ describe("registerRuntimeBridge", () => {
       }
     });
 
-    it("drops every subscription a window holds against a disconnected remote target", async () => {
+    function remotePump(senderId: number, projectId: string) {
       remoteRegistryGetMock.mockReturnValue(target);
-      const cleanups: Array<ReturnType<typeof vi.fn>> = [];
+      const subscriptions: Array<{ cleanup: ReturnType<typeof vi.fn>; end: () => void }> = [];
       remoteSubscribeEventsForTargetMock.mockImplementation(
         async (
           _target: unknown,
           _projectId: string,
           _request: unknown,
           _onEvent: unknown,
-          _onEnded: unknown,
+          onEnded: () => void,
           onSubscribed?: (result: Record<string, unknown>) => void,
         ) => {
           const cleanup = vi.fn();
-          onSubscribed?.({ nextCursor: 0, hasMore: false });
-          cleanups.push(cleanup);
+          onSubscribed?.({ nextCursor: 5 + subscriptions.length, hasMore: false, eventEpoch: "epoch-1" });
+          subscriptions.push({ cleanup, end: onEnded });
           return cleanup;
         },
       );
-      const { pool } = recordingLocalRuntimePool();
-      registerWithPool(pool);
-      const streamRemote = ipcHandlers.get(IPC.remoteRuntimeStreamEvents)!;
-      const disconnect = ipcHandlers.get(IPC.remoteRuntimeDisconnect)!;
-      const active = destroyableSender(214);
+      registerWithPool(recordingLocalRuntimePool().pool);
+      const event = eventForSender(destroyableSender(senderId).webContents);
+      const pin = { id: target.id, projectId };
+      const poll = (request: Record<string, unknown>, forceResync = false) =>
+        ipcHandlers.get(IPC.remoteRuntimeStreamEvents)!(event, { ...pin, request, forceResync });
+      const release = (category?: string) => ipcHandlers.get(IPC.runtimeEventsRelease)!(event, { ...pin, category });
+      return { event, subscriptions, poll, release };
+    }
 
-      await streamRemote(eventForSender(active.webContents), {
-        id: target.id,
-        projectId: "project-1",
-        request: { cursor: 0, limit: 100, replay: false },
-      });
-      await streamRemote(eventForSender(active.webContents), {
-        id: target.id,
-        projectId: "project-1",
-        request: { cursor: 0, limit: 200, category: "pty", replay: false },
-      });
-      expect(cleanups).toHaveLength(2);
+    it("drops every subscription a window holds against a disconnected remote target", async () => {
+      const { event, subscriptions, poll } = remotePump(214, "project-1");
+      await poll({ ...activePumpRequest, replay: false });
+      await poll({ ...pinnedPtyPumpRequest, replay: false });
+      expect(subscriptions).toHaveLength(2);
 
-      await disconnect(eventForSender(active.webContents), { id: target.id });
-
-      expect(cleanups[0]).toHaveBeenCalledTimes(1);
-      expect(cleanups[1]).toHaveBeenCalledTimes(1);
+      await ipcHandlers.get(IPC.remoteRuntimeDisconnect)!(event, { id: target.id });
+      expect(subscriptions[0].cleanup).toHaveBeenCalledTimes(1);
+      expect(subscriptions[1].cleanup).toHaveBeenCalledTimes(1);
     });
 
     it("releases a local pump's subscription as soon as the renderer says it stopped reading", async () => {
@@ -1148,32 +1146,29 @@ describe("registerRuntimeBridge", () => {
       expect(subscriptions[0].cleanup).toHaveBeenCalledTimes(1);
     });
 
+    it("reopens a remote Scout's live feed without requesting history after a disconnect", async () => {
+      const { subscriptions, poll, release } = remotePump(218, BOTS_SCOPE_PROJECT_ID);
+      await poll({ cursor: 0, replay: false });
+      await poll({ cursor: 5 });
+      expect(subscriptions).toHaveLength(1);
+
+      subscriptions[0].end();
+      await expect(poll({ cursor: 5 })).resolves.toMatchObject({
+        events: [], nextCursor: 6, hasMore: false, eventEpoch: "epoch-1",
+      });
+      expect(subscriptions).toHaveLength(2);
+      expect(remoteSubscribeEventsForTargetMock.mock.calls[1][2]).toMatchObject({ cursor: 5, replay: false });
+      await expect(release()).resolves.toEqual({ released: 1 });
+      expect(subscriptions[1].cleanup).toHaveBeenCalledTimes(1);
+
+      remoteSubscribeEventsForTargetMock.mockRejectedValueOnce(new Error("subscription denied"));
+      await expect(poll({ cursor: 6 }, true)).rejects.toThrow("subscription denied");
+      expect(remoteStreamEventsForTargetMock).not.toHaveBeenCalled();
+    });
+
     it("keeps one remote push stream once a pinned pump is caught up, and reopens it after it ends", async () => {
-      remoteRegistryGetMock.mockReturnValue(target);
-      const subscriptions: Array<{ cleanup: ReturnType<typeof vi.fn>; end: () => void }> = [];
-      remoteSubscribeEventsForTargetMock.mockImplementation(
-        async (
-          _target: unknown,
-          _projectId: string,
-          _request: unknown,
-          _onEvent: unknown,
-          onEnded: () => void,
-          onSubscribed?: (result: Record<string, unknown>) => void,
-        ) => {
-          const cleanup = vi.fn();
-          onSubscribed?.({ nextCursor: 0, hasMore: false });
-          subscriptions.push({ cleanup, end: onEnded });
-          return cleanup;
-        },
-      );
+      const { subscriptions, poll, release } = remotePump(216, "project-1");
       remoteStreamEventsForTargetMock.mockResolvedValue({ events: [], nextCursor: 5, hasMore: false });
-      const { pool } = recordingLocalRuntimePool();
-      registerWithPool(pool);
-      const streamRemote = ipcHandlers.get(IPC.remoteRuntimeStreamEvents)!;
-      const release = ipcHandlers.get(IPC.runtimeEventsRelease)!;
-      const active = destroyableSender(216);
-      const poll = (request: Record<string, unknown>) =>
-        streamRemote(eventForSender(active.webContents), { id: target.id, projectId: "project-1", request });
       const settle = () => new Promise((resolve) => setImmediate(resolve));
 
       // A pinned pump suppresses replay on its first poll, then polls caught up.
@@ -1204,13 +1199,7 @@ describe("registerRuntimeBridge", () => {
       expect(subscriptions).toHaveLength(2);
       expect(remoteStreamEventsForTargetMock).toHaveBeenCalledTimes(2);
 
-      await expect(
-        release(eventForSender(active.webContents), {
-          id: target.id,
-          projectId: "project-1",
-          category: "pty",
-        }),
-      ).resolves.toEqual({ released: 1 });
+      await expect(release("pty")).resolves.toEqual({ released: 1 });
       expect(subscriptions[1].cleanup).toHaveBeenCalledTimes(1);
     });
 
@@ -3796,6 +3785,7 @@ describe("registerIpc sync bridge", () => {
   });
 
   it("gives long-running cloud, pairing, browser-login, and bot IPC channels headroom above 30s", () => {
+    expect(ipcInvokeTimeoutMs(IPC.cloudComputerStatus)).toBe(65_000);
     expect(ipcInvokeTimeoutMs(IPC.cloudSavedChatsList)).toBeGreaterThan(30_000);
     expect(ipcInvokeTimeoutMs(IPC.cloudSavedChatsRead)).toBeGreaterThan(30_000);
     expect(ipcInvokeTimeoutMs(IPC.cloudSavedChatsReadProof)).toBeGreaterThan(30_000);
@@ -3805,7 +3795,17 @@ describe("registerIpc sync bridge", () => {
     expect(ipcInvokeTimeoutMs(IPC.remoteRuntimeGetLocalPairingInfo)).toBeGreaterThan(30_000);
     expect(ipcInvokeTimeoutMs(IPC.builtInBrowserSavedLogins)).toBeGreaterThan(30_000);
     expect(ipcInvokeTimeoutMs(IPC.builtInBrowserFillSavedLogin)).toBeGreaterThan(30_000);
-    expect(ipcInvokeTimeoutMs(IPC.botsAdoptChat)).toBeGreaterThan(30_000);
+    expect(ipcInvokeTimeoutMs(IPC.botsAdoptChat)).toBeGreaterThan(30_000); for (const action of ["setOnComputer", "signOutEverywhere"]) { const timeout = ipcInvokeTimeoutMs(IPC.providerLoginsCall, [{ action, args: {} }]); expect(timeout).toBe(localRuntimeActionIpcTimeoutMs("provider_logins", action)); expect(timeout).toBeGreaterThan(30_000); }
+
+    const life = (method: string) => ipcInvokeTimeoutMs(IPC.cloudLaneLifeCall, [{ method }]);
+    const launch = (method: string) => ipcInvokeTimeoutMs(IPC.cloudLaneLaunchCall, [{ method }]);
+    expect([life("listJobs"), launch("list"), launch("unknown")]).toEqual([30_000, 30_000, 30_000]);
+    expect(life("cancelJob")).toBeGreaterThan(30_000);
+    for (const method of ["deletedLanes", "restoreDeletedLane", "removeDeletedLane", "lanesWithoutComputer", "forgetLaneWithoutComputer"]) {
+      expect(life(method)).toBeGreaterThan(60_000);
+    }
+    expect(life("changeTier")).toBeGreaterThan(90_000);
+    for (const method of ["start", "get", "retry", "cancel"]) expect(launch(method)).toBeGreaterThan(75_000);
     const localBotsTimeout = ipcInvokeTimeoutMs(IPC.botsCall, [{ botId: "b1", method: "getState" }, { machineId: "__local__" }]);
     const cloudBotsTimeout = ipcInvokeTimeoutMs(IPC.botsCall, [{ botId: "b1", method: "getState" }, { machineId: "m1", cloudInstanceId: "inst-1" }]);
     const cloudBotsWakeTimeout = ipcInvokeTimeoutMs(IPC.botsCall, [{ botId: "b1", method: "chat.send" }, { machineId: "m1", cloudInstanceId: "inst-1" }]);

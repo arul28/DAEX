@@ -1,26 +1,30 @@
 import { createAccountSentPromptHistory, SentPromptHistoryContext } from "../../components/chat/chatPromptHistory";
+import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
+import { accountScope } from "../../state/accountScopedStorage";
 import { isRestingAdeCloudMachine } from "../../state/adeCloudLaneIndex";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { parseDeeplink, type DeeplinkTarget } from "../../../shared/deeplinks";
+import { parseDeeplink, type DeeplinkOwnership, type DeeplinkTarget } from "../../../shared/deeplinks";
 import type { WebClientEnvironmentRecord, WebRelayAccess, AdeSyncClient } from "../sync";
 import type { OpenProjectBinding } from "../../../shared/types";
-import { clearDpopSecretHashCache, WebClientEnvStore } from "../sync";
+import { clearDpopSecretHashCache, sharedWebDomainCache, WebClientEnvStore } from "../sync";
 import {
   browserAccountIsSignedIn,
   type BrowserAccountClient,
   type BrowserAccountSnapshot,
 } from "../account/client";
+import { browserAccountStatus } from "../adapter/account";
+import type { AdeAccountStatus } from "../../../shared/types/account";
 import {
   accountLeaseOwnerForActiveConnection,
   reconcileActiveAccountLease,
 } from "../account/leaseMonitor";
-import type { FederatedWebAdapter } from "../adapter/federated";
+import type { FederatedWebAdapter, RestoreRetryPolicy } from "../adapter/federated";
 import {
   WebWorkspaceProvider,
   type WebWorkspaceContextValue,
 } from "../workspace/WebWorkspaceContext";
 import type { WebMachineEntry } from "../workspace/webWorkspaceModel";
-import { WebMachineSessionManager } from "../workspace/WebMachineSessionManager";
+import { WebMachineSessionManager, type WebMachineChoice } from "../workspace/WebMachineSessionManager";
 import { mergeWebMachines, relayMachineKeyFromUrl, webMachineCatalogKeys } from "../workspace/webWorkspaceModel";
 import { machineCatalogKey } from "../workspace/machineIdentity";
 import { isAppRoute, isPlainStart, WELCOME_PATH } from "./appRoutes";
@@ -36,8 +40,10 @@ import {
   navigateMountedApp,
   ownedLinkStageText,
   ownershipOfTarget,
+  projectDirectoryUnavailable,
   resolveChatLink,
   resolveOwnedLink,
+  resolveWebAccountProjectLink,
   type OwnedLinkResult,
 } from "./ownedLinkResolution";
 import { accountProjectIdOfTarget } from "../../../shared/deeplinks";
@@ -54,6 +60,7 @@ import { claimWindowStripForAccount } from "../../components/app/windowStripStor
 import { BRAND } from "../../../shared/brand";
 import {
   cancelPendingStaleChunkReload,
+  getRecordedCssPreloadFailure,
   isChunkLoadFailure,
   reloadForStaleChunk,
   subscribeStaleChunkReloading,
@@ -106,9 +113,12 @@ function loadTargetPaths(): Promise<typeof import("./webTargetPaths")> {
 
 async function loadAppRoot(
   accountClient: BrowserAccountClient,
-  options: { standaloneSettings?: boolean } = {},
-): Promise<React.ComponentType> {
-  const [, { App }, { RendererErrorBoundary }, { useAppStore }, { WebOwnedLinkBanner }, { WebCloudPlanLink }, { hydrateCloudTranscriptDiskCache }] = await Promise.all([
+  options: { standaloneSettings?: boolean; workspacePreload?: Promise<void> } = {},
+): Promise<{
+  AppRoot: React.ComponentType;
+  publishAccountStatus: (status: AdeAccountStatus) => void;
+}> {
+  const [, { App, preloadLaunchGate }, { RendererErrorBoundary }, { useAppStore }, { WebOwnedLinkBanner }, { WebCloudPlanLink }, { hydrateCloudTranscriptDiskCache }, { publishAccountStatus }] = await Promise.all([
     loadAppStylesheet(),
     import("../../components/app/App"),
     import("../../components/app/RendererErrorBoundary"),
@@ -116,7 +126,16 @@ async function loadAppRoot(
     import("./WebOwnedLinkBanner"),
     import("./WebCloudPlanLink"),
     import("../../state/cloudTranscriptDiskCache"),
+    import("../../lib/account"),
+    options.workspacePreload,
   ]);
+  await preloadLaunchGate();
+  // Vite marks failed CSS preloads as seen on the first attempt, so a failed
+  // `preloadSignedInWorkspace()` stylesheet import would otherwise let the
+  // second import here resolve with no styles. Throw so boot recovery reloads.
+  const cssFailure = getRecordedCssPreloadFailure();
+  if (cssFailure) throw cssFailure;
+  publishAccountStatus(browserAccountStatus(accountClient.getSnapshot()));
   void hydrateCloudTranscriptDiskCache();
   try {
     useAppStore.getState().applyAutoSizeChatFontOnLargeScreenIfNotOverridden();
@@ -126,18 +145,28 @@ async function loadAppRoot(
   // With no project open, /settings shows only when Settings is open on its own
   // (as the top bar's Settings button opens it); otherwise the welcome page stays in front.
   if (options.standaloneSettings) useAppStore.getState().setStandaloneSettingsOpen(true);
-  return function MountedApp() {
-    return (
-      <RendererErrorBoundary>
-        <WebOwnedLinkBanner />
-        <App />
-        <WebCloudPlanLink accountClient={accountClient} />
-      </RendererErrorBoundary>
-    );
+  return {
+    publishAccountStatus,
+    AppRoot: function MountedApp() {
+      return (
+        <RendererErrorBoundary>
+          <WebOwnedLinkBanner />
+          <App />
+          <WebCloudPlanLink accountClient={accountClient} />
+        </RendererErrorBoundary>
+      );
+    },
   };
 }
 
 const ACCOUNT_LEASE_CHECK_INTERVAL_MS = 30_000;
+
+// The shell can open the new account's copy before this signal comes. A clear
+// then would turn the saved lists off until the next load.
+registerAccountOwnedCache("webDomainCache", () => {
+  const cache = sharedWebDomainCache();
+  if (cache.getActiveOwnerUserId() !== accountScope()) void cache.clearAll();
+});
 
 function accountEnvironmentOwner(snapshot: BrowserAccountSnapshot): string | null {
   return browserAccountIsSignedIn(snapshot.state) ? snapshot.userId : null;
@@ -194,6 +223,7 @@ export function WebClientRoot({
   initialAccount,
   initialWasCallback,
   initialPendingTarget,
+  workspacePreload,
 }: {
   client: AdeSyncClient;
   accountClient: BrowserAccountClient;
@@ -202,6 +232,7 @@ export function WebClientRoot({
   /** This page load is the return from the sign-in. */
   initialWasCallback: boolean;
   initialPendingTarget: DeeplinkTarget | null;
+  workspacePreload?: Promise<void>;
 }) {
   // The catalog cache is its own store instance: it holds no credentials, so it
   // must not wait behind the sync client's environment/trust bookkeeping.
@@ -240,21 +271,25 @@ export function WebClientRoot({
     pendingTarget: initialPendingTarget,
   });
   const accountRef = useRef(account);
-  const pendingTargetRef = useRef<DeeplinkTarget | null>(null);
+  const publishAccountStatusRef = useRef<((status: AdeAccountStatus) => void) | null>(null);
+  const pendingTargetRef = useRef<{
+    target: DeeplinkTarget;
+    resolvedCopy?: { accountKey: string; owner: DeeplinkOwnership };
+  } | null>(null);
   const pendingTargetHeldAtRef = useRef(0);
   /** Stash a new link first: one that waited through the sign-in is as old as its stored copy. */
   const holdTarget = useCallback((target: DeeplinkTarget | null) => {
-    pendingTargetRef.current = target;
+    pendingTargetRef.current = target ? { target } : null;
     pendingTargetHeldAtRef.current = pendingTargetSavedAtMs() ?? Date.now();
   }, []);
   /** The link that waits, as it may open now (a call link that waited long opens without calling). */
   const readHeldTarget = useCallback((): DeeplinkTarget | null => (
     pendingTargetRef.current
-      ? pendingTargetAtAge(pendingTargetRef.current, Date.now() - pendingTargetHeldAtRef.current)
-      : readPendingTarget()
+      ? pendingTargetAtAge(pendingTargetRef.current.target, Date.now() - pendingTargetHeldAtRef.current)
+      : null
   ), []);
   const readHeldTargetSavedAtMs = useCallback((): number | null => (
-    pendingTargetRef.current ? pendingTargetHeldAtRef.current : pendingTargetSavedAtMs()
+    pendingTargetRef.current ? pendingTargetHeldAtRef.current : null
   ), []);
   // Set by the signed-in boot, before the workspace mounts.
   const targetPathRef = useRef<((target: DeeplinkTarget) => string) | null>(null);
@@ -268,20 +303,52 @@ export function WebClientRoot({
   // `applyAccountPrivacy` is declared.
   useEffect(() => accountClient.onMachinesChanged(() => setAccount(accountClient.getSnapshot())), [accountClient]);
   useEffect(() => accountClient.onProfileChanged?.(() => setAccount(accountClient.getSnapshot())), [accountClient]);
-  useEffect(() => accountClient.onSessionCleared((signedOut) => {
-    // Only reset/rotate when leaving a signed-in session (sign-out, expiry, or
-    // account switch). Initial anonymous -> signed-in bootstrap also clears
-    // caches and must preserve pre-sign-in anonymous IDs for `$identify` stitching.
-    if (browserAccountIsSignedIn(accountRef.current.state)) {
-      resetWebClientAnalyticsIdentity();
-      // A link this account left waiting must not open for the next one. After
-      // an expiry, another tab may already hold a newer link for its sign-in.
-      ownedLinkRunRef.current += 1;
-      setOwnedLink(null);
-      pendingTargetRef.current = null;
-      forgetPendingLinkSavedBy(signedOut ? Number.POSITIVE_INFINITY : pendingTargetHeldAtRef.current);
-    }
-  }), [accountClient]);
+  useEffect(() => {
+    let disposed = false;
+    const unsubscribe = accountClient.onSessionCleared((signedOut) => {
+      // Only reset/rotate when leaving a signed-in session (sign-out, expiry, or
+      // account switch). Initial anonymous -> signed-in bootstrap also clears
+      // caches and must preserve pre-sign-in anonymous IDs for `$identify` stitching.
+      if (browserAccountIsSignedIn(accountRef.current.state)) {
+        resetWebClientAnalyticsIdentity();
+        // A link this account left waiting must not open for the next one. After
+        // an expiry, another tab may already hold a newer link for its sign-in.
+        ownedLinkRunRef.current += 1;
+        setOwnedLink(null);
+        pendingTargetRef.current = null;
+        forgetPendingLinkSavedBy(signedOut ? Number.POSITIVE_INFINITY : pendingTargetHeldAtRef.current);
+        publishAccountStatusRef.current?.(browserAccountStatus({
+          ...accountRef.current,
+          state: signedOut ? "signed_out" : "auth_expired",
+          userId: null,
+          email: null,
+          name: null,
+          imageUrl: null,
+          expiresAt: null,
+          machines: [],
+        }));
+        // `clearSessionCaches` also runs right before `setSession` writes a new
+        // user's signed-in snapshot on an account switch; reconcile on the next
+        // microtask so explicit sign-out/expiry stays gated while an account
+        // switch immediately publishes the new signed-in snapshot.
+        queueMicrotask(() => {
+          if (disposed) return;
+          const latest = accountClient.getSnapshot();
+          publishAccountStatusRef.current?.(browserAccountStatus(latest));
+          if (latest.state !== accountRef.current.state || latest.userId !== accountRef.current.userId) {
+            setAccount(latest);
+          }
+        });
+      }
+    });
+    return () => {
+      disposed = true;
+      unsubscribe();
+    };
+  }, [accountClient]);
+  useEffect(() => {
+    publishAccountStatusRef.current?.(browserAccountStatus(account));
+  }, [account]);
   useEffect(() => {
     const signedInUserId = browserAccountIsSignedIn(account.state) ? account.userId : null;
     if (signedInUserId) void identifyWebClientAccount(signedInUserId);
@@ -325,10 +392,13 @@ export function WebClientRoot({
     options?: { preserveOnError?: boolean },
   ): Promise<WebClientEnvironmentRecord[] | null> => {
     const ownerUserId = accountEnvironmentOwner(snapshot);
-    // Cached project names are account data too: drop another account's before
-    // this one's recents are allowed to paint.
+    // Cached project names and domain snapshots are account data too: drop
+    // another account's before this one's recents or domains are allowed to paint.
     try {
-      await catalogStore.pruneMachineCatalogs(ownerUserId);
+      await Promise.all([
+        catalogStore.pruneMachineCatalogs(ownerUserId),
+        sharedWebDomainCache().hydrate(ownerUserId),
+      ]);
     } catch {
       // Without browser storage there is nothing cached to leak.
     }
@@ -420,16 +490,16 @@ export function WebClientRoot({
 
   useEffect(() => sessionManager.subscribe(setWorkspaceSnapshot), [sessionManager]);
 
-  const connectMachineEntry = useCallback(async (machine: WebMachineEntry): Promise<string> => {
+  const connectMachineEntry = useCallback(async (machine: WebMachineEntry, choice?: WebMachineChoice): Promise<string> => {
     if (machine.session?.state === "live") return machine.session.targetId;
     if (machine.environment) {
-      await sessionManager.connectEnvironment(machine.environment.envId);
+      await sessionManager.connectEnvironment(machine.environment.envId, { choice });
       return machine.environment.envId;
     }
     if (machine.accountMachine) {
       setConnectingMachineKey(machine.accountMachine.machineKey);
       try {
-        const session = await sessionManager.connectAccountMachine(machine.accountMachine);
+        const session = await sessionManager.connectAccountMachine(machine.accountMachine, { choice });
         await refreshVisibleEnvironments();
         return session.targetId;
       } finally {
@@ -480,8 +550,13 @@ export function WebClientRoot({
     linkTarget: DeeplinkTarget,
     adapter: FederatedWebAdapter,
     onStage: (message: string) => void,
-  ): Promise<OwnedLinkResult | null> => {
+  ): Promise<OwnedLinkResult> => {
     let target = linkTarget;
+    const runId = ownedLinkRunRef.current;
+    const held = pendingTargetRef.current;
+    const accountKey = federatedAccountKeyRef.current;
+    const current = () => held != null && ownedLinkRunRef.current === runId && pendingTargetRef.current === held
+      && adapter === federatedAdapterRef.current && accountKey === accountWorkspaceKey(accountClient.getSnapshot());
     const linkOwnership = ownershipOfTarget(linkTarget);
     const laneMachineGone = linkOwnership
       ? !findOwnerMachine(currentMachines(), linkOwnership.accountMachineKey)
@@ -501,12 +576,14 @@ export function WebClientRoot({
       // copy on a computer that is online, follows a merge, or says the
       // project is gone. With no copy online, the repository opens on ADE
       // Cloud, as on the desktop.
-      const list = await accountClient.readAccountProjects().catch(() => ({ state: "not_loaded" as const, projects: [] as [] }));
-      const online = accountClient.getSnapshot().machines
-        .filter((machine) => machine.online)
-        .map((machine) => machine.machineKey);
-      const { accountProjectLinkStep } = await import("./accountProjectLink");
-      const step = accountProjectLinkStep(target, list, online);
+      const step = await resolveWebAccountProjectLink(target, accountClient);
+      if (!current()) return { ok: false, failure: projectDirectoryUnavailable };
+      // Remember the directory's choice only for a manual open of this link.
+      // Retry still resolves the original account id afresh, including merges.
+      if (held && !linkOwnership) {
+        const owner = step.kind === "go" ? ownershipOfTarget(step.target) : null;
+        held.resolvedCopy = owner && accountKey && accountKey !== "signed-out" ? { accountKey, owner } : undefined;
+      }
       // A chat link with no copy online goes on to its own route below: its
       // saved copy, or why it can't open.
       const chatLinkGoesOn = step.kind === "stop" && step.noCopy != null && chatOfTarget(linkTarget) != null && linkOwnership != null;
@@ -514,6 +591,7 @@ export function WebClientRoot({
         if (step.noCopy) {
           const { useAppStore } = await import("../../state/appStore");
           const { adeCloudProjectForTabId } = await import("../../state/adeCloudTabs");
+          if (!current()) return { ok: false, failure: projectDirectoryUnavailable };
           await useAppStore.getState().openAdeCloudProject(adeCloudProjectForTabId(step.noCopy.id, step.noCopy.name)).catch(() => undefined);
           return { ok: false, failure: { ...step.failure, projectPath: WELCOME_PATH } };
         }
@@ -522,7 +600,7 @@ export function WebClientRoot({
       if (step.kind === "go") target = step.target;
     }
     const ownership = ownershipOfTarget(target);
-    if (!ownership) return null;
+    if (!ownership) return { ok: false, failure: projectDirectoryUnavailable };
     // The binding the link opened; the existence checks ask that machine.
     let openedBinding: OpenProjectBinding | null = null;
     const ownedTarget = target;
@@ -534,6 +612,7 @@ export function WebClientRoot({
       // The manager skips the switch when the project is already the open
       // one, and the adapter still has to bind the tab to it.
       openProject: async (targetId, projectId) => {
+        if (!current()) throw new Error("Link no longer pending.");
         openedBinding = await adapter.openProject(targetId, projectId);
       },
       sessionExists: async (sessionId) => {
@@ -569,6 +648,7 @@ export function WebClientRoot({
       machineOnline: !ownerRestingCloud && (ownerMachine?.status ?? "offline") !== "offline",
       openOwned,
       openSavedChat: async (copy) => {
+        if (!current()) return;
         await openSavedChatOnWeb(accountClient, copy, { laneId: chat.laneId ?? null, source: "deeplink" });
         if (ownedTarget.kind === "call") showCallNotStarted("computer_away");
       },
@@ -590,6 +670,11 @@ export function WebClientRoot({
       removedMachines: accountRef.current.removed,
     }).find((entry) => entry.key === machineKey);
     if (!machine || machine.session) return;
+    // The background refresh must also respect a Disconnect that stopped restore.
+    const targetId = machine.environment?.envId;
+    if (targetId && sessionManager.getConnectionSnapshot().connections.some(
+      (entry) => entry.target.id === targetId && entry.reconnectBlocked === "disconnected",
+    )) return;
     const accountKey = machine.accountMachine?.machineKey ?? machineKey;
     // Never auto-dial a resting/offline DAEX Cloud computer on page reload.
     if (isRestingAdeCloudMachine(accountKey, machine.status === "offline")) {
@@ -605,7 +690,7 @@ export function WebClientRoot({
 
   const installFederatedAdapter = useCallback(async (
     snapshot: BrowserAccountSnapshot,
-    options: { restore?: boolean } = {},
+    options: { restore?: boolean; retryPolicy?: RestoreRetryPolicy } = {},
   ): Promise<{
     adapter: FederatedWebAdapter;
     restored: "project" | "chats" | null;
@@ -649,7 +734,7 @@ export function WebClientRoot({
     window.ade = adapter.ade;
     // A link owned by another machine or project skips the restore: dialing the
     // last machine and reopening its project would only be undone.
-    const restored = options.restore === false ? null : await adapter.restore();
+    const restored = options.restore === false ? null : await adapter.restore(options.retryPolicy ?? "none");
     // The last project could not reopen (its computer did not wake or answer): say so on the page it falls back to.
     const restoreFailure = adapter.takeRestoreFailure();
     if (restoreFailure) {
@@ -671,6 +756,7 @@ export function WebClientRoot({
 
   useEffect(() => accountClient.onSessionCleared(() => {
     clearDpopSecretHashCache();
+    void sharedWebDomainCache().clearAll();
   }), [accountClient]);
 
   useEffect(() => {
@@ -813,7 +899,18 @@ export function WebClientRoot({
       const targetPathsLoad = loadTargetPaths();
       // Awaited below; a failure there reaches the error screen with Retry.
       targetPathsLoad.catch(() => undefined);
-      const installed = await installFederatedAdapter(snapshot, { restore: !ownedLinkTarget });
+      // The next load spends the one retry. A different route wins even if
+      // the person returns to Home later, so it can never trigger a late jump.
+      let retryPolicy: RestoreRetryPolicy = "none";
+      if (!linkTarget && !wasCallback && !window.location.search && !window.location.hash
+        && !readPendingPage() && !peekCloudLink() && !peekGithubReturn()) {
+        if (isPlainStart(path, window.location.search)) retryPolicy = "home";
+        else if (path === "/bots" || path === "/chats") retryPolicy = "chats";
+      }
+      const installed = await installFederatedAdapter(snapshot, {
+        restore: !ownedLinkTarget,
+        retryPolicy,
+      });
       if (disposed) return;
       const { targetToWebPath } = await targetPathsLoad;
       if (disposed) return;
@@ -845,13 +942,14 @@ export function WebClientRoot({
         });
         if (disposed) return;
         // A session that ended while the link was opening already dropped it.
-        const landing = result && ownedLinkRunRef.current === runId ? settleOwnedLink(result, linkSavedAtMs) : null;
+        const current = ownedLinkRunRef.current === runId;
+        const landing = current ? settleOwnedLink(result, linkSavedAtMs) : null;
         if (landing) {
           initialPath = landing;
         } else {
           // Say what went wrong over where the person was, and keep the link
           // pending: opening its project from the welcome page still lands on it.
-          restored = await installed.adapter.restore();
+          if (current) restored = await installed.adapter.restore("none");
           if (disposed) return;
           initialPath = WELCOME_PATH;
         }
@@ -897,8 +995,14 @@ export function WebClientRoot({
         || initialPath === "/settings"
         || initialPath.startsWith("/settings?")
         || initialPath.startsWith("/settings#");
-      const AppRoot = await loadAppRoot(accountClient, { standaloneSettings: settingsLanding && restored !== "project" });
-      if (!disposed) setPhase({ kind: "ready", AppRoot });
+      const { AppRoot, publishAccountStatus } = await loadAppRoot(accountClient, {
+        standaloneSettings: settingsLanding && restored !== "project",
+        workspacePreload,
+      });
+      if (!disposed) {
+        publishAccountStatusRef.current = publishAccountStatus;
+        setPhase({ kind: "ready", AppRoot });
+      }
       // The Sentry session starts with the workspace, not on the signed-out page.
       if (!disposed) void withOptionalChunkImport(() => import("../sentry")).then((module) => module.startWebClientSentrySession()).catch(() => undefined);
       // Nothing to restore means the welcome surface is what the user sees, and
@@ -947,25 +1051,32 @@ export function WebClientRoot({
     resolveOwnedTarget,
     sessionManager,
     settleOwnedLink,
+    workspacePreload,
   ]);
 
   /**
    * Whether the project tab just opened is where a pending link belongs. A link
-   * without ownership opens in any project, as it always has; an owned one only
-   * in its own, so picking another project on the welcome page leaves it waiting.
+   * with no project identity opens in any project. An account-only link must
+   * wait for the directory to identify a copy before it can open.
    */
   const pendingTargetBelongsToActiveProject = useCallback((target: DeeplinkTarget): boolean => {
-    const ownership = ownershipOfTarget(target);
-    if (!ownership) return true;
+    const accountKey = accountWorkspaceKey(accountClient.getSnapshot());
+    if (accountKey !== federatedAccountKeyRef.current) return false;
+    const explicit = ownershipOfTarget(target);
+    if (!explicit && !accountProjectIdOfTarget(target)) return true;
+    const copy = pendingTargetRef.current?.resolvedCopy;
+    const ownership = explicit ?? (copy?.accountKey === accountKey ? copy.owner : null);
+    if (!ownership) return false;
     const binding = federatedAdapterRef.current?.getActiveBinding() ?? null;
     if (!binding) return false;
     const machine = currentMachines().find((entry) => (
       entry.session?.targetId === binding.targetId || entry.environment?.envId === binding.targetId
     ));
     if (machine?.accountMachine?.machineKey !== ownership.accountMachineKey) return false;
+    if (!explicit) return binding.projectId === ownership.projectId;
     const match = matchOwnedProject(sessionManager.getSession(binding.targetId)?.projects ?? [], ownership, target);
     return match.kind === "found" && match.project.id === binding.projectId;
-  }, [currentMachines, sessionManager]);
+  }, [accountClient, currentMachines, sessionManager]);
 
   const dismissOwnedLink = useCallback(() => {
     ownedLinkRunRef.current += 1;
@@ -986,7 +1097,8 @@ export function WebClientRoot({
       return;
     }
     const runId = ++ownedLinkRunRef.current;
-    const current = () => ownedLinkRunRef.current === runId;
+    const current = () => ownedLinkRunRef.current === runId && adapter === federatedAdapterRef.current
+      && federatedAccountKeyRef.current === accountWorkspaceKey(accountClient.getSnapshot());
     setOwnedLink({ status: "resolving", message: "Checking your computers…" });
     void (async () => {
       try {
@@ -1001,10 +1113,11 @@ export function WebClientRoot({
       } catch {
         // The cached directory still answers; a stale one is retried next time.
       }
+      if (!current()) return;
       const result = await resolveOwnedTarget(target, adapter, (message) => {
         if (current()) setOwnedLink({ status: "resolving", message });
       });
-      if (!current() || !result) return;
+      if (!current()) return;
       const landing = settleOwnedLink(result, savedAtMs);
       if (!landing) return;
       if (landing.startsWith("/settings")) {
@@ -1066,10 +1179,9 @@ export function WebClientRoot({
       consumePendingProjectPath() {
         const target = readHeldTarget();
         const toPath = targetPathRef.current;
-        if (!target || !toPath) return null;
+        if (!target || !toPath || adapter !== federatedAdapterRef.current) return null;
         if (!pendingTargetBelongsToActiveProject(target)) return null;
-        clearPendingTarget();
-        setOwnedLink(null);
+        dismissOwnedLink();
         return toPath(target);
       },
       ownedLink,
@@ -1106,8 +1218,8 @@ export function WebClientRoot({
         captureWebPreConnectStep("machine_picked", accountRef.current.userId);
       },
       // A person's pick from the workspace; the boot's own reconnect calls `connectMachineEntry` directly and is not counted.
-      async connectMachineEntry(machine) {
-        const targetId = await connectMachineEntry(machine);
+      async connectMachineEntry(machine, choice) {
+        const targetId = await connectMachineEntry(machine, choice);
         captureWebPreConnectStep("machine_picked", accountRef.current.userId);
         return targetId;
       },
@@ -1190,7 +1302,6 @@ export function WebClientRoot({
     // showing the previous tab. The full remount used to hide that.
     activeAdapterGeneration,
     applyAccountPrivacy,
-    clearPendingTarget,
     connectMachineEntry,
     connectingMachineKey,
     directoryLoading,

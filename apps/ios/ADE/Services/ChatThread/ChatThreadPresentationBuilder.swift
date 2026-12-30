@@ -61,15 +61,28 @@ func makeWorkTimelinePresentation(
   visibleCount: Int,
   assistantPreviewCache: WorkAssistantPreviewCache,
   streamingAssistantMessageId: String?,
+  lead: WorkLeadConversation? = nil,
   /// Finished turns the reader opened (`turn-fold:<turnId>` card expansion).
   /// Every other finished turn folds into one "Worked for …" row.
   expandedTurnIds: Set<String> = [],
   /// The per-turn tool and file lists the fold rows count.
   toolActivity: WorkTurnToolActivityIndex? = nil,
-  windowStart: WorkTimelineWindowStart? = nil
+  windowStart: WorkTimelineWindowStart? = nil,
+  previous: WorkTimelinePresentation? = nil
 ) -> WorkTimelinePresentation {
-  let timeline = workApplyingTurnFolds(timeline, expandedTurnIds: expandedTurnIds, toolActivity: toolActivity)
-  let visibleCount = max(visibleCount, windowStart?.visibleCount(in: timeline) ?? 0)
+  let timeline = lead?.rows(in: timeline, toolActivity: toolActivity)
+    ?? workApplyingTurnFolds(timeline, expandedTurnIds: expandedTurnIds, toolActivity: toolActivity)
+  // Older history keeps the same tail. Grow the window after filtering the
+  // conversation, before building previews and measuring row revisions, so a
+  // prepend never has to fold the entire Lead and build its rows twice.
+  var visibleCount = max(visibleCount, windowStart?.visibleCount(in: timeline) ?? 0)
+  if let previous, timeline.count > previous.timelineCount,
+     previous.timelineFirstId != nil, previous.timelineLastId != nil,
+     previous.timelineLastId == timeline.last?.id, previous.timelineFirstId != timeline.first?.id {
+    visibleCount = workTimelineVisibleCountAfterHistoryPrepend(
+      currentVisibleCount: visibleCount, prependedCount: timeline.count - previous.timelineCount
+    )
+  }
   let rawVisibleEntries = visibleWorkTimelineEntries(from: timeline, visibleCount: visibleCount)
   let visibleEntries = workTimelineEntriesWithAssistantPreviews(
     rawVisibleEntries,

@@ -25,7 +25,7 @@ import {
   resolveWorkspacePathFromHref,
   type WorkspacePathLocation,
 } from "./chatWorkspacePaths";
-import { HighlightedCode } from "./CodeHighlighter";
+import { HighlightedCode, type CodeHighlight } from "./CodeHighlighter";
 import { MarkdownRenderBoundary } from "./ChatRenderBoundary";
 import { MarkdownTableFrame } from "./MarkdownTable";
 import { CODE_BLOCK_ACTION_BUTTON_CLASS, CODE_BLOCK_ACTION_BUTTON_STYLE } from "./codeBlockActionButton";
@@ -36,6 +36,11 @@ import { MathFormula } from "./MathFormula";
 import { ProofCitationFigure, ProofCompareFigure } from "./ChatProofCitation";
 import { ChatInlineMedia } from "./ChatInlineMedia";
 import { SceneAnswerContext, SceneFrame } from "./SceneFrame";
+import {
+  peekChatImageDimensions,
+  rememberChatImageDimensions,
+  reservedChatImageStyle,
+} from "./chatImageDimensions";
 import { TranscriptChip } from "./ChipText";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
 import { useChatLinkContextMenu } from "./useChatLinkContextMenu";
@@ -73,6 +78,7 @@ type MarkdownCodeRuntime = {
   previewMarkdownFences: boolean;
   settledHasStreamingMermaid: boolean;
   streamingMermaidBodyRef: React.RefObject<string | null>;
+  streamingHighlightRef?: React.MutableRefObject<CodeHighlight | null>;
   onOpenWorkspacePath?: (path: string | WorkspacePathLocation) => void;
 };
 
@@ -115,6 +121,7 @@ function MarkdownCodeElement({
     runnableCode,
     previewMarkdownFences,
     streamingMermaidBodyRef,
+    streamingHighlightRef,
     onOpenWorkspacePath,
   } = useContext(MarkdownCodeRuntimeContext);
   const enclosingLink = useContext(EnclosingLinkContext);
@@ -170,6 +177,7 @@ function MarkdownCodeElement({
       code={text}
       language={language}
       streaming={isStreamingMermaid}
+      streamingHighlightRef={streamingHighlightRef}
       runnable={runnableCode && !sceneLive && !bubble && !thought}
     />
   ) : workspacePath ? (
@@ -283,7 +291,8 @@ export function streamingOpenCodeFence(tail: string): { code: string; language: 
 /** An inline workspace image, on the chat's own machine and lane. */
 function ScopedChatInlineMedia({ src, alt, onOpen }: { src: string; alt: string; onOpen: (path: string) => void }) {
   const scope = useChatRuntimeScope();
-  return <ChatInlineMedia src={src} alt={alt} pin={scope.pin} laneId={scope.laneId} onOpen={onOpen} />;
+  const { sceneScopeKey } = useContext(MarkdownCodeRuntimeContext);
+  return <ChatInlineMedia src={src} alt={alt} pin={scope.pin} laneId={scope.laneId} cacheVersion={sceneScopeKey} onOpen={onOpen} />;
 }
 
 /** A `markdown` / `md` fence, which a settled reply can show rendered. */
@@ -550,6 +559,9 @@ export const MarkdownBlock = React.memo(function MarkdownBlock({
   const streamingMermaidBody = openTail?.language === "mermaid" ? openTail.body.trimEnd() : null;
   const streamingMermaidBodyRef = useRef(streamingMermaidBody);
   streamingMermaidBodyRef.current = streamingMermaidBody;
+  // Closing a fence remounts its code block. Keep its colored prefix with
+  // this reply so another chat streaming at the same time cannot replace it.
+  const streamingHighlightRef = useRef<CodeHighlight | null>(null);
   // Always false under paced `useSplitRevealed` (which never splits an open
   // fence); only flips when a caller passes an unclosed mermaid fence in
   // `markdown` that closes via `tailMarkdown`, ensuring `MarkdownBody` updates.
@@ -583,6 +595,7 @@ export const MarkdownBlock = React.memo(function MarkdownBlock({
     previewMarkdownFences,
     settledHasStreamingMermaid,
     streamingMermaidBodyRef,
+    streamingHighlightRef,
     onOpenWorkspacePath,
   }), [
     sceneScopeKey,
@@ -655,7 +668,20 @@ export const MarkdownBlock = React.memo(function MarkdownBlock({
           />
         );
       }
-      return <img src={typeof src === "string" ? src : undefined} alt={alt ?? ""} />;
+      const rawSrc = typeof src === "string" ? src : undefined;
+      const dimsKey = rawSrc && !rawSrc.startsWith("data:") ? `md:${rawSrc}` : null;
+      const reservedStyle = reservedChatImageStyle(peekChatImageDimensions(dimsKey), { maxHeightPx: 440 });
+      return (
+        <img
+          src={rawSrc}
+          alt={alt ?? ""}
+          className="h-auto max-h-[440px] max-w-full object-contain"
+          style={reservedStyle}
+          onLoad={dimsKey
+            ? (event) => rememberChatImageDimensions(dimsKey, event.currentTarget.naturalWidth, event.currentTarget.naturalHeight)
+            : undefined}
+        />
+      );
     },
     // Sized from the chat font, not the root font, and spaced here rather than
     // by `prose-headings:*`: a section heading must read as one at every chat
@@ -771,8 +797,8 @@ export const MarkdownBlock = React.memo(function MarkdownBlock({
       // the same chip the composer and the sent bubble use.
       const deeplink = typeof href === "string" ? parseDeeplink(href) : null;
       if (deeplink?.ok && typeof href === "string") {
-        // A setting or page this build does not know stays the agent's words,
-        // not a chip that points nowhere.
+        // A place this build does not know stays the agent's words, not a chip
+        // that points nowhere.
         if (!isKnownDeeplinkTarget(deeplink.target)) return <span>{children}</span>;
         return <TranscriptChip chip={chipFromDeeplinkTarget(href, deeplink.target)} />;
       }
@@ -834,7 +860,7 @@ export const MarkdownBlock = React.memo(function MarkdownBlock({
           ))
           : <MarkdownBody markdown={mathMarkdown} source={markdown} components={components} remarkPlugins={remarkPlugins} />}
         {openFenceTail
-          ? <HighlightedCode code={openFenceTail.code} language={openFenceTail.language} streaming />
+          ? <HighlightedCode code={openFenceTail.code} language={openFenceTail.language} streaming streamingHighlightRef={streamingHighlightRef} />
           : mathTail ? <MarkdownBody markdown={mathTail} source={tailMarkdown ?? ""} components={components} remarkPlugins={tailRemarkPlugins} /> : null}
         {linkContextMenu}
       </div>

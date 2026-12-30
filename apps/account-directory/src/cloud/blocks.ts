@@ -222,8 +222,8 @@ export async function claimCardForFreeUnlock(env: CloudEnv, userId: string, fing
       key: `card_reused:${userId}:${cardKey}`,
       kind: "card_reused",
       userId,
-      subject: "DAEX Cloud: a card was used again for free credits",
-      reason: `A card that already unlocked free credits on account ${holder ?? "(unknown)"} was tried again for account ${userId}. The unlock was refused.`,
+      subject: "DAEX Cloud: a card was used again to verify a free account",
+      reason: `A card that already verified account ${holder ?? "(unknown)"} was tried again for account ${userId}. It was refused.`,
       counts: { "Account that holds the card": holder ?? "(unknown)" },
       step: "card_reused",
       abuse: true,
@@ -233,7 +233,7 @@ export async function claimCardForFreeUnlock(env: CloudEnv, userId: string, fing
       kind: "blocked_card_returned",
       userId,
       subject: "DAEX Cloud: a blocked card came back",
-      reason: `A card on the block list was used to unlock free credits for account ${userId}. The unlock was refused.`,
+      reason: `A card on the block list was used to verify account ${userId}. It was refused.`,
       step: "blocked_returned",
       abuse: true,
     }, ctx.now, ctx.waitUntil);
@@ -423,7 +423,7 @@ export async function sendOwnerAlert(env: OwnerAlertEnv, event: OwnerAlert, now:
       ...(alert.more?.length ? ["Accounts:", ...alert.more] : []),
       ...(alert.userId ? [`Block it: ${blockCommand(env, alert.userId, alert.kind)}`] : []),
     ].join("\n");
-    const result = await sendCloudEmail(env, { owner: true, subject: alert.subject, text });
+    const result = await sendCloudEmail(env, { owner: true, retryOnFailure: true, subject: alert.subject, text });
     if (result === "failed") {
       await giveBackAlertKey(env, keys);
       claimed = null;

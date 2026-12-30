@@ -368,29 +368,29 @@ func hubConnectionStatus(
         machines: account.machines
       )
     },
-    hostDisplayName: syncService.focusedMachineAccountName
+    hostDisplayName: syncService.workspaceMachineAccountName
   )
-  // Above one live machine the title counts them instead of naming one; only
-  // while the primary is attached, so a connect in flight or a failure names
-  // the machine it is about.
-  let liveCount = (health.transport == .connected ? 1 : 0)
-    + machineFleet.machines.filter { $0.state == .live }.count
+  // The Hub reflects all live links, even with the current checkout offline.
+  let peers = machineFleet.machines.filter { $0.state == .live }
+  let liveCount = (health.transport == .connected ? 1 : 0) + peers.count
+  let onlyPeersLive = !peers.isEmpty && health.transport != .connected
   // Signed in with no computer of the person's own (the account's list is
   // loaded): chats run on ADE Cloud, so there is nothing to be offline.
-  let cloudOnly = health.transport == .disconnected
+  let cloudOnly = liveCount == 0 && health.transport == .disconnected
     && account.identity != nil
     && account.machinesState == .loaded
     && !syncService.accountHasOwnComputer(account.machines)
-  let label = health.transport == .connected && liveCount > 1
+  let label = liveCount > 1
     ? "\(liveCount) computers"
+    : onlyPeersLive ? peers.first?.name ?? "Connected"
     : cloudOnly ? "\(Brand.cloudName)" : machineName ?? transportWord
   let switching = syncService.isProjectSwitching
     ? syncService.projects.first(where: { syncService.isSwitchingProject($0) })?.displayName
     : nil
   return HubConnectionStatus(
-    tone: tone,
+    tone: onlyPeersLive ? .ok : tone,
     label: label,
-    spokenState: cloudOnly ? "no computer of your own" : spokenState,
+    spokenState: onlyPeersLive ? "connected" : cloudOnly ? "no computer of your own" : spokenState,
     switchingProjectName: switching,
     machineCount: liveCount
   )
@@ -606,7 +606,7 @@ struct HubProjectPresentation: Equatable, Identifiable {
     tile.combine(project.id)
     tile.combine(project.displayName)
     tile.combine(project.rootPath)
-    tile.combine(hubProjectIconSignature(project.iconDataUrl))
+    combineHubProjectIconSignature(project.iconDataUrl, into: &tile)
     tile.combine(isActive)
     tile.combine(isSwitching)
     tile.combine(metaLine)
@@ -756,7 +756,8 @@ struct HubChatRowPresentation: Equatable, Identifiable {
     providerKey: String?,
     activityLabel: String?,
     statusString: String,
-    childRows: [HubChatRowPresentation]
+    childRows: [HubChatRowPresentation],
+    now: Date = Date()
   ) {
     self.chat = chat
     self.title = title
@@ -767,7 +768,7 @@ struct HubChatRowPresentation: Equatable, Identifiable {
     // Not an init parameter: it is a pure function of the chat and its lane,
     // and a caller that could pass a different one is a caller that could make
     // the mark disagree with the row it sits on.
-    let boardState = hubChatBoardState(chat, lane: lane)
+    let boardState = hubChatBoardState(chat, lane: lane, now: now)
     self.boardState = boardState
     self.childRows = childRows
     self.renderSignature = hubChatRowRenderSignature(
@@ -785,25 +786,38 @@ struct HubChatRowPresentation: Equatable, Identifiable {
   static func make(
     chat: RemoteRosterChat,
     lane: RemoteRosterLane? = nil,
-    childRows: [HubChatRowPresentation] = []
+    childRows: [HubChatRowPresentation] = [],
+    now: Date? = nil,
+    minuteBucket: Int? = nil
   ) -> HubChatRowPresentation {
-    let trimmedTitle = chat.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-    let trimmedPreview = chat.preview?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    let resolvedNow = now ?? Date()
+    let resolvedBucket = minuteBucket ?? hubMinuteBucket(resolvedNow)
+    let trimmedTitle = hubTrimmedNonEmpty(chat.title)
+    let trimmedPreview = hubTrimmedNonEmpty(chat.preview)
     return HubChatRowPresentation(
       chat: chat,
       lane: lane,
-      title: trimmedTitle.isEmpty ? "Untitled chat" : trimmedTitle,
-      preview: trimmedPreview.isEmpty ? nil : trimmedPreview,
+      title: trimmedTitle ?? "Untitled chat",
+      preview: trimmedPreview,
       providerKey: chat.providerKey,
-      activityLabel: hubRelativeTimestamp(chat.lastActivityAt),
+      activityLabel: hubRelativeTimestamp(chat.lastActivityAt, now: resolvedNow, minuteBucket: resolvedBucket),
       statusString: chat.normalizedStatusString,
-      childRows: childRows
+      childRows: childRows,
+      now: resolvedNow
     )
   }
 
   static func == (lhs: HubChatRowPresentation, rhs: HubChatRowPresentation) -> Bool {
     lhs.renderSignature == rhs.renderSignature
   }
+}
+
+private func hubTrimmedNonEmpty(_ raw: String?) -> String? {
+  guard let raw, !raw.isEmpty else { return nil }
+  let trimmed = (raw.first?.isWhitespace == true || raw.last?.isWhitespace == true)
+    ? raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    : raw
+  return trimmed.isEmpty ? nil : trimmed
 }
 
 private func hubProjectRenderSignature(
@@ -822,7 +836,7 @@ private func hubProjectRenderSignature(
   hasher.combine(runningCount)
   hasher.combine(project.id)
   hasher.combine(project.displayName)
-  hasher.combine(hubProjectIconSignature(project.iconDataUrl))
+  combineHubProjectIconSignature(project.iconDataUrl, into: &hasher)
   hasher.combine(project.laneCount)
   hasher.combine(project.isOpen)
   hasher.combine(isActive)
@@ -830,7 +844,8 @@ private func hubProjectRenderSignature(
   hasher.combine(isLoading)
   hasher.combine(laneCount)
   hasher.combine(chatCount)
-  hasher.combine(lanes.map(\.renderSignature))
+  hasher.combine(lanes.count)
+  for lane in lanes { hasher.combine(lane.renderSignature) }
   return hasher.finalize()
 }
 
@@ -843,12 +858,17 @@ func hubProjectStatusLine(attentionCount: Int, runningCount: Int) -> String? {
   return clauses.isEmpty ? nil : clauses.joined(separator: " · ")
 }
 
-private func hubProjectIconSignature(_ dataUrl: String?) -> String {
-  guard let dataUrl, !dataUrl.isEmpty else { return "" }
+private func combineHubProjectIconSignature(_ dataUrl: String?, into hasher: inout Hasher) {
+  guard let dataUrl, !dataUrl.isEmpty else {
+    hasher.combine(0)
+    return
+  }
   let byteCount = dataUrl.utf8.count
-  let prefix = String(dataUrl.prefix(32))
-  let suffix = byteCount > 32 ? String(dataUrl.suffix(32)) : ""
-  return "\(byteCount)|\(prefix)|\(suffix)"
+  hasher.combine(byteCount)
+  hasher.combine(dataUrl.prefix(32))
+  if byteCount > 32 {
+    hasher.combine(dataUrl.suffix(32))
+  }
 }
 
 private func hubLaneRenderSignature(
@@ -863,7 +883,8 @@ private func hubLaneRenderSignature(
   hasher.combine(lane.icon)
   hasher.combine(lane.emoji)
   hasher.combine(totalCount)
-  hasher.combine(rows.map(\.renderSignature))
+  hasher.combine(rows.count)
+  for row in rows { hasher.combine(row.renderSignature) }
   return hasher.finalize()
 }
 
@@ -897,7 +918,8 @@ private func hubChatRowRenderSignature(
   hasher.combine(chat.snoozedUntil)
   hasher.combine(chat.snoozedAt)
   hasher.combine(chat.launchRail)
-  hasher.combine(childRows.map(\.renderSignature))
+  hasher.combine(childRows.count)
+  for child in childRows { hasher.combine(child.renderSignature) }
   return hasher.finalize()
 }
 
@@ -910,6 +932,8 @@ func buildHubProjectPresentation(
   guard let roster else {
     return makeHubProjectPresentation(project: project, roster: nil, isActive: isActive, isSwitching: isSwitching)
   }
+  let now = Date()
+  let minuteBucket = hubMinuteBucket(now)
   // Rows' "2m ago" labels are minute-bucketed (`hubRelativeTimestamp`), so a
   // card built from the same inputs in the same minute is the same card.
   let key = HubProjectPresentationMemoKey(
@@ -917,16 +941,26 @@ func buildHubProjectPresentation(
     roster: roster,
     isActive: isActive,
     isSwitching: isSwitching,
-    minuteBucket: hubMinuteBucket()
+    minuteBucket: minuteBucket
   )
-  let now = Date()
   return hubProjectPresentationMemo.value(id: project.id, key: key, isFresh: { $0.isFresh(at: now) }) {
     HubClockBoundValue(
-      value: makeHubProjectPresentation(project: project, roster: roster, isActive: isActive, isSwitching: isSwitching),
+      value: makeHubProjectPresentation(
+        project: project,
+        roster: roster,
+        isActive: isActive,
+        isSwitching: isSwitching,
+        now: now,
+        minuteBucket: minuteBucket
+      ),
       chats: roster.chats,
       now: now
     )
   }.value
+}
+
+func hubResetPresentationMemoCache() {
+  hubProjectPresentationMemo.removeAll()
 }
 
 /// The last card per project id: a Hub rebuild asks for every card, and a
@@ -949,12 +983,28 @@ struct HubClockBoundValue<Value> {
     self.value = value
     madeAt = now
     var earliest: Date?
-    for chat in chats {
+    for index in chats.indices {
       // Matching `isSessionSnoozed` and `workScheduledWakeIsPending`.
-      let snoozeEnds = chat.snoozedUntil.flatMap { workParsedDate($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
-      let wakeLapses = workParsedDate(chat.nextWakeAt)?.addingTimeInterval(120)
-      for edge in [snoozeEnds, wakeLapses].compactMap({ $0 }) where edge > now {
-        earliest = min(earliest ?? edge, edge)
+      if chats[index].lead == nil,
+         let rawSnooze = chats[index].snoozedUntil,
+         let snoozeEnds = workParsedDate(rawSnooze),
+         snoozeEnds > now {
+        if let current = earliest {
+          if snoozeEnds < current { earliest = snoozeEnds }
+        } else {
+          earliest = snoozeEnds
+        }
+      }
+      if let rawWake = chats[index].nextWakeAt,
+         let wakeAt = workParsedDate(rawWake) {
+        let wakeLapses = wakeAt.addingTimeInterval(120)
+        if wakeLapses > now {
+          if let current = earliest {
+            if wakeLapses < current { earliest = wakeLapses }
+          } else {
+            earliest = wakeLapses
+          }
+        }
       }
     }
     validUntil = earliest
@@ -982,7 +1032,9 @@ private func makeHubProjectPresentation(
   project: MobileProjectSummary,
   roster: RemoteRosterProject?,
   isActive: Bool,
-  isSwitching: Bool
+  isSwitching: Bool,
+  now: Date = Date(),
+  minuteBucket: Int? = nil
 ) -> HubProjectPresentation {
   guard let roster else {
     return HubProjectPresentation(
@@ -996,46 +1048,125 @@ private func makeHubProjectPresentation(
     )
   }
 
+  let bucket = minuteBucket ?? hubMinuteBucket(now)
   let safeRoster = roster.excludingIdentityChats()
-  let laneById = Dictionary(safeRoster.lanes.map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
-  let visibleChats = safeRoster.chats.filter { chat in
-    chat.archived != true && laneById[chat.laneId] != nil
+  var laneById: [String: RemoteRosterLane] = [:]
+  laneById.reserveCapacity(safeRoster.lanes.count)
+  for lane in safeRoster.lanes {
+    laneById[lane.id] = lane
   }
-  let chatToolIds = Set(visibleChats.filter(\.isChatTool).map(\.id))
+
+  // Single pass to gather visible chat indices and classify chat-tool rows
+  // once (avoiding repeated `isChatTool` calls and intermediate arrays).
+  let allChats = safeRoster.chats
+  var visibleIndices: [Int] = []
+  visibleIndices.reserveCapacity(allChats.count)
+  var visibleIsChatTool: [Bool] = []
+  visibleIsChatTool.reserveCapacity(allChats.count)
+  var chatToolIds = Set<String>()
+  chatToolIds.reserveCapacity(allChats.count)
+  for index in allChats.indices {
+    if allChats[index].archived != true, laneById[allChats[index].laneId] != nil {
+      let isChat = allChats[index].isChatTool
+      visibleIndices.append(index)
+      visibleIsChatTool.append(isChat)
+      if isChat { chatToolIds.insert(allChats[index].id) }
+    }
+  }
+
   // A row is a child only when it is a non-chat-tool row whose parent is a
   // visible chat-tool row. Everything else (including standalone CLI rows that
   // have no valid chat parent) must remain a top-level entry so it stays visible.
-  func isChildRow(_ chat: RemoteRosterChat) -> Bool {
-    guard !chat.isChatTool,
-          let parentId = chat.chatSessionId?.trimmingCharacters(in: .whitespacesAndNewlines),
-          !parentId.isEmpty,
-          parentId != chat.id
-    else { return false }
-    return chatToolIds.contains(parentId)
+  var childIndicesByParentId: [String: [Int]] = [:]
+  var topLevelIndicesByLane: [String: [Int]] = [:]
+  topLevelIndicesByLane.reserveCapacity(safeRoster.lanes.count)
+  for offset in visibleIndices.indices {
+    let chatIndex = visibleIndices[offset]
+    let isChat = visibleIsChatTool[offset]
+    if !isChat,
+       let rawParent = allChats[chatIndex].chatSessionId,
+       let parentId = hubTrimmedNonEmpty(rawParent),
+       parentId != allChats[chatIndex].id,
+       chatToolIds.contains(parentId) {
+      // Key matches `visibleChats.filter(isChildRow)` grouped by `chatSessionId ?? ""`,
+      // and `chatToolIds.contains(parentId)` only matches trimmed ids equal to `chat.id`.
+      childIndicesByParentId[rawParent, default: []].append(chatIndex)
+    } else {
+      topLevelIndicesByLane[allChats[chatIndex].laneId, default: []].append(chatIndex)
+    }
   }
-  let childRowsByParentId = Dictionary(grouping: visibleChats.filter(isChildRow), by: { $0.chatSessionId ?? "" })
-    .mapValues { chats in
-      chats
-        .sorted { ($0.lastActivityAt ?? "") > ($1.lastActivityAt ?? "") }
-        .map { HubChatRowPresentation.make(chat: $0, lane: laneById[$0.laneId]) }
-    }
-  let topLevelChats = visibleChats.filter { !isChildRow($0) }
-  let topLevelChatsByLane = Dictionary(grouping: topLevelChats, by: \.laneId)
 
-  let lanes = safeRoster.lanes.compactMap { lane -> HubLanePresentation? in
-    let laneChats = (topLevelChatsByLane[lane.id] ?? [])
-      .sorted { ($0.lastActivityAt ?? "") > ($1.lastActivityAt ?? "") }
-    guard !laneChats.isEmpty else { return nil }
-    let rows = laneChats.map { chat in
-      HubChatRowPresentation.make(chat: chat, lane: lane, childRows: childRowsByParentId[chat.id] ?? [])
+  func sortChatIndicesDescendingIfNeeded(_ indices: inout [Int]) {
+    guard indices.count > 1 else { return }
+    var alreadySorted = true
+    var prev = allChats[indices[0]].lastActivityAt ?? ""
+    for pos in 1..<indices.count {
+      let current = allChats[indices[pos]].lastActivityAt ?? ""
+      if current > prev {
+        alreadySorted = false
+        break
+      }
+      prev = current
     }
-    return HubLanePresentation(
+    if !alreadySorted {
+      indices.sort { (allChats[$0].lastActivityAt ?? "") > (allChats[$1].lastActivityAt ?? "") }
+    }
+  }
+
+  var childRowsByParentId: [String: [HubChatRowPresentation]] = [:]
+  if !childIndicesByParentId.isEmpty {
+    childRowsByParentId.reserveCapacity(childIndicesByParentId.count)
+    for (parentId, indices) in childIndicesByParentId {
+      var childIndices = indices
+      sortChatIndicesDescendingIfNeeded(&childIndices)
+      var rows: [HubChatRowPresentation] = []
+      rows.reserveCapacity(childIndices.count)
+      for chatIndex in childIndices {
+        let chat = allChats[chatIndex]
+        rows.append(HubChatRowPresentation.make(
+          chat: chat,
+          lane: laneById[chat.laneId],
+          now: now,
+          minuteBucket: bucket
+        ))
+      }
+      childRowsByParentId[parentId] = rows
+    }
+  }
+
+  var lanes: [HubLanePresentation] = []
+  lanes.reserveCapacity(safeRoster.lanes.count)
+  var chatCount = 0
+  var attentionCount = 0
+  var runningCount = 0
+  for lane in safeRoster.lanes {
+    guard var laneChatIndices = topLevelIndicesByLane[lane.id], !laneChatIndices.isEmpty else { continue }
+    sortChatIndicesDescendingIfNeeded(&laneChatIndices)
+    var rows: [HubChatRowPresentation] = []
+    rows.reserveCapacity(laneChatIndices.count)
+    for chatIndex in laneChatIndices {
+      let chat = allChats[chatIndex]
+      let row = HubChatRowPresentation.make(
+        chat: chat,
+        lane: lane,
+        childRows: childRowsByParentId[chat.id] ?? [],
+        now: now,
+        minuteBucket: bucket
+      )
+      switch row.boardState.column {
+      case .needsYou: attentionCount += 1
+      case .working: runningCount += 1
+      case .waiting, .done: break
+      }
+      rows.append(row)
+    }
+    chatCount += rows.count
+    lanes.append(HubLanePresentation(
       lane: lane,
       rows: rows,
       totalCount: rows.count
-    )
+    ))
   }
-  let chatCount = lanes.reduce(0) { $0 + $1.rows.count }
 
   return HubProjectPresentation(
     project: project,
@@ -1045,8 +1176,8 @@ private func makeHubProjectPresentation(
     laneCount: safeRoster.lanes.count,
     chatCount: chatCount,
     lanes: lanes,
-    attentionCount: hubLaneColumnCount(lanes, .needsYou),
-    runningCount: hubLaneColumnCount(lanes, .working),
+    attentionCount: attentionCount,
+    runningCount: runningCount,
     olderChatCount: roster.unloadedChatCount
   )
 }
@@ -2102,7 +2233,7 @@ struct HubNoMachineState: View {
   /// The account's name for the machine when it has one ("windows"), as the
   /// hub pill names it. `account` is observed so a rename shows at once.
   private var machineDisplayName: String? {
-    syncService.focusedMachineAccountName
+    syncService.workspaceMachineAccountName
   }
 
   private var statusText: String {
@@ -2184,45 +2315,56 @@ struct HubCreatedToast: View {
 
 // MARK: - Helpers
 
-private enum HubTimestampFormatters {
-  static let fractional: ISO8601DateFormatter = {
-    let formatter = ISO8601DateFormatter()
-    formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-    return formatter
-  }()
+private final class HubRelativeTimestampCache: @unchecked Sendable {
+  static let shared = HubRelativeTimestampCache()
 
-  static let plain = ISO8601DateFormatter()
+  private let lock = NSLock()
+  private var cachedBucket: Int = Int.min
+  private var labels: [String: String] = [:]
+  private let limit = 4_096
 
-  static let relative: RelativeDateTimeFormatter = {
+  private let relativeFormatter: RelativeDateTimeFormatter = {
     let formatter = RelativeDateTimeFormatter()
     formatter.unitsStyle = .abbreviated
     return formatter
   }()
-}
 
-private let hubRelativeTimestampCache: NSCache<NSString, NSString> = {
-  let cache = NSCache<NSString, NSString>()
-  cache.countLimit = 1_024
-  return cache
-}()
+  func label(for value: String, now: Date, bucket: Int) -> String? {
+    lock.lock()
+    if cachedBucket == bucket, let hit = labels[value] {
+      lock.unlock()
+      return hit
+    }
+    lock.unlock()
+
+    guard let date = RemoteRosterTimestamp.parseDate(value) else { return nil }
+
+    // Clamped to the past. The host stamps `lastActivityAt` from its own clock,
+    // so a phone running a second or two behind gets a future date and
+    // `RelativeDateTimeFormatter` renders it "in 0s" — a live session reading as
+    // though it starts in the future. Anything at or ahead of now is "now".
+    let isNow = date >= now.addingTimeInterval(-1)
+    lock.lock()
+    let formatted = isNow ? "now" : relativeFormatter.localizedString(for: date, relativeTo: now)
+    if cachedBucket != bucket {
+      cachedBucket = bucket
+      labels.removeAll(keepingCapacity: true)
+    } else if labels.count >= limit {
+      labels.removeAll(keepingCapacity: true)
+    }
+    labels[value] = formatted
+    lock.unlock()
+    return formatted
+  }
+}
 
 func hubRelativeTimestamp(_ value: String?) -> String? {
   guard let value, !value.isEmpty else { return nil }
-  let cacheKey = "\(hubMinuteBucket())|\(value)" as NSString
-  if let cached = hubRelativeTimestampCache.object(forKey: cacheKey) {
-    return cached as String
-  }
-  guard let date = HubTimestampFormatters.fractional.date(from: value)
-    ?? HubTimestampFormatters.plain.date(from: value)
-  else { return nil }
-  // Clamped to the past. The host stamps `lastActivityAt` from its own clock,
-  // so a phone running a second or two behind gets a future date and
-  // `RelativeDateTimeFormatter` renders it "in 0s" — a live session reading as
-  // though it starts in the future. Anything at or ahead of now is "now".
   let now = Date()
-  let label = date >= now.addingTimeInterval(-1)
-    ? "now"
-    : HubTimestampFormatters.relative.localizedString(for: date, relativeTo: now)
-  hubRelativeTimestampCache.setObject(label as NSString, forKey: cacheKey)
-  return label
+  return HubRelativeTimestampCache.shared.label(for: value, now: now, bucket: hubMinuteBucket(now))
+}
+
+func hubRelativeTimestamp(_ value: String?, now: Date, minuteBucket: Int) -> String? {
+  guard let value, !value.isEmpty else { return nil }
+  return HubRelativeTimestampCache.shared.label(for: value, now: now, bucket: minuteBucket)
 }

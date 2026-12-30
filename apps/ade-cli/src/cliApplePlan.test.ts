@@ -5,8 +5,10 @@ import { createApplePlanResolver } from "../../desktop/src/main/services/apple/a
 import { createApplePlanPrefsStore } from "../../desktop/src/main/services/apple/applePlanPrefs";
 import { cloudAppleCall, cloudMachineAppleCommand } from "./cliCloudIphone";
 import { extractMachineTargeting } from "./cliMachineTargeting";
+import { withChatDeviceChoice } from "./cliDevices";
 import { describe, expect, it, vi } from "vitest";
 import {
+  applePlanExitCode,
   extractApplePlanSubArgs,
   isApplePlanCommand,
   parseApplePlanArgs,
@@ -17,6 +19,7 @@ import { applePlanProjectFor } from "./cliFastPath";
 
 describe("cliApplePlan", () => {
   it("detects apple plan and expo plan commands and strips --machine so planning never wakes a box", () => {
+    expect(applePlanExitCode({ result: { mode: "wait", chosen: null } })).toBe(3);
     expect(isApplePlanCommand(["apple", "plan", "preview", "--ask"])).toBe(true);
     expect(isApplePlanCommand(["expo", "plan", "ship", "--ask"])).toBe(true);
     expect(isApplePlanCommand(["apple", "--lane", "lane-1", "plan", "test"])).toBe(true);
@@ -37,7 +40,11 @@ describe("cliApplePlan", () => {
     expect(local.options.machine).toBeFalsy();
     const plan = buildCliPlan(local.command, local.options);
     if (plan.kind !== "execute") throw new Error("Expected a local plan action");
-    expect(plan.steps[0]?.params).toMatchObject({ arguments: { action: "plan", args: { targetPreference: "Mac Studio", ask: true } } });
+    expect(plan.steps[0]?.params).toMatchObject({ arguments: { action: "plan", args: { targetPreference: "Mac Studio", ask: false } } });
+    const explicit = parseCliArgs(["apple", "plan", "test", "--target", "Mac Studio", "--ask"]);
+    const ask = buildCliPlan(explicit.command, explicit.options);
+    if (ask.kind !== "execute") throw new Error("Expected a local plan action");
+    expect(ask.steps[0]?.params).toMatchObject({ arguments: { action: "plan", args: { targetPreference: "Mac Studio", ask: true } } });
     expect(() => plan.exitCodeFromResult?.({ result: { planId: "legacy", mode: "auto" } })).toThrow(/did not confirm/);
     expect(plan.exitCodeFromResult?.({ result: { planId: "current", targetPreference: "Mac Studio" } })).toBe(0);
     // An older planning machine ignores the scheme: its answer would release another build.
@@ -124,7 +131,7 @@ describe("Apple plan execution contracts", () => {
                   if (intent === "ship") expect(call).toMatchObject({ action: "release", args: build });
                   if (intent === "test") expect(call.action).toBe("runTests");
                 } else {
-                  const target = extractMachineTargeting(parsed);
+                  const target = extractMachineTargeting(parsed.command.includes("--here") ? (await withChatDeviceChoice(parsed)).parsed : parsed);
                   const execution = buildCliPlan(target.command, target.options);
                   expect(execution.kind, step.argv.join(" ")).toBe("execute");
                   if (option.id.startsWith("release-") && execution.kind === "execute") {

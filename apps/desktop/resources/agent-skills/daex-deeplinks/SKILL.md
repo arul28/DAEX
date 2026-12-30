@@ -1,6 +1,6 @@
 ---
 name: daex-deeplinks
-description: "Make/share/open DAEX deeplinks (`daex link`): lane, chat or CLI session, file, commit, artifact, branch, PR, Linear issue for GitHub, Linear, Slack, email, terminal or phone."
+description: "Make/share/open DAEX deeplinks (`daex link`): lane, chat or CLI session, file, commit, artifact, branch, PR, Linear issue, Settings page or card for GitHub, Linear, Slack, email, terminal or phone."
 ---
 
 # DAEX deeplinks
@@ -21,6 +21,8 @@ ade://artifact/<artifact-id>                     # local proof/history artifact
 ade://repo/<owner>/<repo>/branch/<branch>        # cross-machine — find or offer-to-create lane
 ade://pr/<owner>/<repo>/<number>                 # PR detail view
 ade://linear-issue/<ADE-123>[?branch=<branch>]   # Linear handoff — opens the Linear pane
+daex://settings/<page-or-card-id>                # a Settings page or one card on it
+daex://settings/projects?project=<ap_…>          # one project on Your projects
 daex://call/bot/<scout-id>                       # open Scout and start a live DAEX Voice call
 daex://call/session/<id>[?lane=<lane-uuid>]      # open chat and start a live DAEX Voice call
 
@@ -32,6 +34,7 @@ https://ade-app.dev/open?type=artifact&id=<artifact-id>
 https://ade-app.dev/open?type=branch&repo=<owner/repo>&branch=<branch>[&pr=<n>]
 https://ade-app.dev/open?type=pr&repo=<owner/repo>&number=<n>
 https://ade-app.dev/open?type=linear-issue&issue=<ADE-123>[&branch=<branch>]
+https://ade-app.dev/open?type=settings&id=<page-or-card-id>[&project=<ap_…>]
 https://ade-app.dev/open?type=call&bot=<scout-id>
 https://ade-app.dev/open?type=call&session=<id>[&lane=<lane-uuid>]
 ```
@@ -64,9 +67,17 @@ providers?"), run `daex settings find <words>` and put the link it prints in
 your reply:
 
 ```
-ade://settings/<entry-id>     # one card in Settings; the chat shows it as a chip
-ade://open/<page>             # a DAEX page (prs, lanes, history, connections…)
+daex://settings/<card-id>     # one card (appearance.theme); the chat shows it as a chip
+daex://settings/<page-id>     # a whole Settings page (appearance)
+daex://open/<page>            # a DAEX page (prs, lanes, history, connections…)
 ```
+
+- Ask `find` in the person's own words ("turn off sounds", "which Claude
+  account"). Do not guess an id: a wrong one only opens Settings with a message.
+- Outside a DAEX chat (an email, Slack, a PR), send the https form:
+  `daex link settings <id>`.
+- `daex link settings projects <ap_…>` opens one project
+  (`daex projects list --account --text` prints the id).
 
 - The chip's label comes from DAEX's own settings list, not from your text,
   and a click opens the card; a page for one computer opens on the chat's
@@ -102,6 +113,7 @@ daex link artifact <id>                                      # proof/history art
 daex link branch <owner/repo> <branch> [--pr <number>]      # cross-machine branch
 daex link pr <owner/repo> <number>                          # PR detail
 daex link linear-issue <ADE-123> [--branch <branch>]        # Linear hand-off
+daex link settings <page-or-card-id>                        # Settings; the id comes from `daex settings find`
 daex link <url>                                             # round-trip an existing link
 
 # Flags
@@ -248,6 +260,8 @@ When you copy a deeplink from the desktop UI, the lane right-click menu offers
 Copy lane link, Copy branch link (cross-machine), Copy PR link, and Copy
 Linear-issue link. A chat's context menu also offers Copy session deep
 link for returning to the selected terminal/chat session on the same desktop.
+A right click on a page in the Settings sidebar (a long press on the iPhone)
+offers Copy link for that page.
 
 ## What deeplinks NEVER do silently
 

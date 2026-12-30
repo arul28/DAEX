@@ -27,7 +27,7 @@ const Arrow = () => (
 export function IosPathRow({ className }: { className?: string }) {
   return (
     <ol
-      aria-label="Windows, Linux or a browser, then a DAEX Cloud Mac, then a live simulator, then TestFlight"
+      aria-label="Windows, Linux or a browser, then DAEX cloud build, then a live simulator, then TestFlight"
       className={cn(
         "flex w-full max-w-full items-center justify-between gap-1 rounded-[18px] bg-white/[0.06] px-2.5 pb-2.5 pt-3 ring-1 ring-white/[0.1] backdrop-blur-md sm:w-fit sm:justify-start sm:gap-3.5 sm:rounded-[22px] sm:px-5 sm:pb-3 sm:pt-4",
         className,
@@ -88,7 +88,7 @@ export function IosPhoneStage() {
         <span aria-hidden className="dxp2-tap absolute left-1/2 top-[78.5%] h-[13%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full" />
       </div>
       <div className="dxp2-note-l absolute left-0 top-[14%] hidden sm:block">
-        <Note className="dxp2-pop [--d:0.3s]" icon={<AppleMark className="h-[17px] w-[17px] -translate-y-px" />} title="Build succeeded" line="Compiled automatically — no Mac" />
+        <Note className="dxp2-pop [--d:0.3s]" icon={<AppleMark className="h-[17px] w-[17px] -translate-y-px" />} title="Build succeeded" line="Compiled in the cloud, no Mac needed" />
       </div>
       <div className="dxp2-note-l absolute left-[-8%] top-[73%] hidden sm:block">
         <Note className="dxp2-pop [--d:1.1s]" icon={<Hand className="h-[17px] w-[17px] text-[color:var(--dx-lilac)]" />} title="Tapped “Add to bag”" line="On the live simulator" />

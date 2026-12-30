@@ -1,7 +1,6 @@
 import { closeSync, existsSync, openSync, readSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
-import { resolveDefaultAdeHome } from "../../../shared/adeDirNames";
+import { resolveMachineAdeDir } from "../../../shared/adeDirNames";
 
 type Event = { ts: number; kind: string; [key: string]: unknown };
 
@@ -335,7 +334,7 @@ export function aggregate(runId: string): Summary {
   if (!/^[A-Za-z0-9._-]+$/.test(runId) || runId.includes("..")) {
     throw new Error(`Invalid perf run id: ${runId}`);
   }
-  const dir = join(resolveDefaultAdeHome(null, homedir()), "perf-runs", runId);
+  const dir = join(resolveMachineAdeDir(), "perf-runs", runId);
   const eventsPath = join(dir, "events.jsonl");
 
   // Group scenarios.

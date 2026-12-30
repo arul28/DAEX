@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { buildMcpElicitationCard } from "../main/services/chat/mcpElicitation";
-import { agentCardForRequest, readAgentCard } from "./agentCard";
+import { agentCardForRequest, approvalKeyboardStart, readAgentCard } from "./agentCard";
 import { readPendingInputRequest } from "./pendingInputRequest";
 
 /**
@@ -87,5 +87,63 @@ describe("agentCard wire compatibility", () => {
     // Over the wire too, so every client hides it.
     expect(readAgentCard(overTheWire({ ...{ requestId: "x", source: "droid", kind: "permissions", questions: [], providerMetadata: { agentCard: card } } }))?.body)
       .toMatchObject({ kind: "approve", allow: false });
+  });
+
+  it.each([
+    ["droid", ["proceed_once", "cancel"], false],
+    ["droid", ["proceed_once", "proceed_always_project", "cancel"], false],
+    ["droid", ["proceed_once", "proceed_always", "cancel"], true],
+    ["cursor", ["allow_once", "reject_once"], false],
+    ["cursor", ["allow_once", "allow_always", "reject_once"], true],
+  ] as const)("offers a chat grant only when %s can remember it for %j", (source, values, canRemember) => {
+    const request = {
+      requestId: "permission", source, kind: "permissions", questions: [],
+      options: values.map((value) => ({ label: value, value })),
+    };
+    const agentCard = agentCardForRequest(overTheWire(request));
+    const body = readAgentCard(overTheWire({ ...request, providerMetadata: { agentCard } }))?.body;
+    if (body?.kind !== "approve") throw new Error("Expected a tool approval");
+    expect(body.allow).not.toBe(false);
+    expect(Boolean(body.allowForChat)).toBe(canRemember);
+    expect(body.choices).toEqual(values.filter((value) => value === "proceed_always_project")
+      .map((value) => ({ label: value, value, decision: "accept_for_session" })));
+  });
+
+  it.each(["acp", "muse", "droid"])("keeps %s remembered-only choices explicit across the wire", (source) => {
+    const value = source === "droid" ? "proceed_always" : "remember";
+    const options = [{ label: "Always allow this tool", value }];
+    const request = {
+      requestId: "permission", source, kind: source === "acp" ? "approval" : "permissions",
+      questions: source === "acp" ? [{ id: "decision", question: "Read?", options }] : [],
+      options: source === "acp" ? undefined : options,
+      providerMetadata: { optionKinds: [{ optionId: value, kind: "allow_always" }] },
+    };
+    const agentCard = agentCardForRequest(overTheWire(request));
+    const received = readAgentCard(overTheWire({ ...request, providerMetadata: { ...request.providerMetadata, agentCard } }));
+    expect(received?.body).toMatchObject({
+      kind: "approve", allow: false, allowForChat: null, choiceQuestionId: "decision",
+      choices: [{ label: "Always allow this tool", value, decision: "accept_for_session" }],
+    });
+  });
+
+  // A stray Enter must never delete, whichever provider asks and also from a
+  // host too old to say what the ask is about.
+  it("starts the keyboard on Allow for a command, and never for one that deletes", () => {
+    const start = (source: string, command: string, recommended = true, toolKind?: string) => {
+      const request = overTheWire({
+        requestId: "r1", source, kind: "approval", description: command,
+        questions: [{ id: "decision", question: command, options: [{ label: "Allow", value: "allow", recommended }] }],
+        providerMetadata: { ...(toolKind ? { toolKind } : { tool: "Bash" }), input: { command } },
+      })!;
+      return approvalKeyboardStart(request, agentCardForRequest(request)!);
+    };
+    for (const source of ["claude", "codex", "cursor", "acp"]) {
+      expect(start(source, "npm test")).toBe("allow");
+      expect(start(source, "rm -rf build")).toBe("card");
+    }
+    expect(start("claude", "npm test", false)).toBeNull();
+    expect(start("claude", "rm -rf build", false)).toBe("card");
+    // The agent says it deletes, although the words do not.
+    expect(start("acp", "python3 cleanup.py", true, "delete")).toBe("card");
   });
 });

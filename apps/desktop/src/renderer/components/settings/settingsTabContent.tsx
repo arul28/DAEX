@@ -1,30 +1,29 @@
 import React, { useCallback, useEffect, useRef } from "react";
 import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
-import { CaretLeft, UsersThree } from "@phosphor-icons/react";
 import { ModernPage, SettingsColumn } from "./primitives";
 import { useMcpRegistry } from "./mcp/useMcpRegistry";
 import { MCP_CATALOGUE_SETTINGS_INDEX } from "../../../shared/mcpCatalogueIndex";
-import { accountCloudLaunchesAvailable } from "../../state/accountCloudLaunches";
-import { useOwnWebComputers } from "../../state/ownComputers";
-import { SettingsManagerPage } from "./primitives/SettingsManagerPage";
-import { SettingsSection } from "./primitives/SettingsRows";
 import { isSettingsProviderId } from "./providers/providerLabels";
+import { isMachineFirstPageProvider } from "./providers/providerPageModel";
 import { useHasActiveSignIn } from "./providers/signInTransport";
 import { GeneralPage } from "./general/GeneralPage";
 import {
   MachineRouted,
   MachineUnavailableNotice,
+  machineRouteNeedsUpdate,
   machineSectionAvailable,
+  routedPageFor,
   type MachineSectionKind,
   type PickableSectionKind,
   type SettingsMachinePage,
 } from "./SettingsMachinesNav";
 import type { MachineScopeLaterDomain } from "../../../shared/machineScope";
 import { WebSettingsSection } from "./WebScopePill";
+import { settingsRouteFor } from "./settingsManifest";
 import type { IntegrationsPageId } from "./integrations/IntegrationsHome";
 import { useComposioConnections } from "./integrations/useComposioConnections";
 import { useAllMacApps } from "./integrations/useAllMacApps";
-import { useIntegrationScopes } from "./integrations/useIntegrationScopes";
+import { mcpIntegrationScopes, useIntegrationScopes } from "./integrations/useIntegrationScopes";
 import { MAC_APP_IDS, type MacAppId } from "../../../shared/types/macAppsIntegration";
 import { isIntegrationId } from "./integrations/integrationBrand";
 
@@ -51,16 +50,18 @@ const CloudSection = React.lazy(() => import("./CloudSection").then((m) => ({ de
 const NotificationsPage = React.lazy(() => import("./notifications/NotificationsPage").then((m) => ({ default: m.NotificationsPage })));
 const McpServersSection = React.lazy(() => import("./mcp/McpServersSection").then((m) => ({ default: m.McpServersSection })));
 const ProvidersSection = React.lazy(() => import("./ProvidersSection").then((m) => ({ default: m.ProvidersSection })));
+const UnreachableProviderGrid = React.lazy(() => import("./providers/ProviderList").then((m) => ({ default: m.UnreachableProviderGrid })));
 const AccountCloudProvidersPanel = React.lazy(() => import("./providers/cloud/AccountCloudProvidersPanel").then((m) => ({ default: m.AccountCloudProvidersPanel })));
+const AccountApiConnections = React.lazy(() => import("./providers/connections/AccountApiConnections").then(m => ({ default: m.AccountApiConnections })));
 const WebMcpServersCard = React.lazy(() => import("./WebAccountCloudCards").then((m) => ({ default: m.WebMcpServersCard })));
 const WebSignInSharingCard = React.lazy(() => import("./WebAccountCloudCards").then((m) => ({ default: m.WebSignInSharingCard })));
-const ProviderAccountsPanel = React.lazy(() => import("./providers/accounts/ProviderAccountsPanel").then((m) => ({ default: m.ProviderAccountsPanel })));
 const PasswordsSection = React.lazy(() => import("./passwords/PasswordsSection").then((m) => ({ default: m.PasswordsSection })));
 const MachinesPage = React.lazy(() => import("./machines/MachinesPage").then((m) => ({ default: m.MachinesPage })));
 const DeletedArchivedPage = React.lazy(() => import("./lanes/DeletedArchivedPage").then((m) => ({ default: m.DeletedArchivedPage })));
 const LanesPage = React.lazy(() => import("./lanes/LanesPage").then((m) => ({ default: m.LanesPage })));
 const LanesAccountPage = React.lazy(() => import("./lanes/LanesPage").then((m) => ({ default: m.LanesAccountPage })));
 const DiskSpacePage = React.lazy(() => import("./storage/DiskSpacePage").then((m) => ({ default: m.DiskSpacePage })));
+const DesktopDiskSpacePage = React.lazy(() => import("./storage/DiskSpacePage").then((m) => ({ default: m.DesktopDiskSpacePage })));
 const LocationPage = React.lazy(() => import("./location/LocationPage").then((m) => ({ default: m.LocationPage })));
 const LocationAccountRows = React.lazy(() => import("./location/LocationPage").then((m) => ({ default: m.LocationAccountRows })));
 const IntegrationsHome = React.lazy(() => import("./integrations/IntegrationsHome").then((m) => ({ default: m.IntegrationsHome })));
@@ -85,8 +86,8 @@ import {
 } from "./settingsManifest";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { decodeSettingsHash } from "./settingsHash";
+import { useAccountProvidersInSettings, useOwnComputerOnline } from "./useAccountProviders";
 import { ADE_CLOUD_NAME } from "../remoteTargets/cloudBrand";
-import { BRAND } from "../../../shared/brand";
 import "./integrations/integrationStyles";
 
 /**
@@ -120,36 +121,26 @@ export function providerIdFromHash(hash: string): string | null {
   return raw.slice(PROVIDER_ANCHOR_PREFIX.length) || null;
 }
 
-/**
- * ADE Web with no computer of the person's own connected (none, or all
- * offline): the providers' ADE Cloud sign-ins live in Settings, read from the
- * account. An offline computer can't answer for them.
- */
-function useAccountProvidersInSettings(): boolean {
-  const ownOn = useOwnWebComputers().some((machine) => machine.status === "live");
-  const computed = !ownOn && isWebClientMode() && accountCloudLaunchesAvailable();
-  const hasActiveSignIn = useHasActiveSignIn();
-  const lockedValueRef = useRef(computed);
-  // While a sign-in sheet is actively running in Hosted Web, hold the current
-  // panel branch so a brief `machine.status` reconnect flicker does not swap
-  // between WebAiAccountsPage and AccountCloudProvidersPanel and unmount it.
-  if (!hasActiveSignIn) {
-    lockedValueRef.current = computed;
-  }
-  return hasActiveSignIn ? lockedValueRef.current : computed;
-}
-
-/**
- * Settings › ADE Cloud. In ADE Web with no computer of the person's own, the
- * providers' ADE Cloud sign-ins and saved keys show here too: that person has
- * no machine whose Providers page could hold them.
- */
+/** Cloud links to the account-wide Providers page even before the first computer exists. */
 function AdeCloudSettingsPage() {
-  const accountProviders = useAccountProvidersInSettings();
+  const navigate = useNavigate();
+  const ownOnline = useOwnComputerOnline();
+  const computed = useAccountProvidersInSettings() && !ownOnline;
+  const hasActiveSignIn = useHasActiveSignIn();
+  const lockedRef = useRef(computed);
+  // Hold the account providers panel while a sign-in sheet is actively running so a brief own-computer reconnect cannot unmount it.
+  if (!hasActiveSignIn) lockedRef.current = computed;
+  const accountProviders = hasActiveSignIn ? lockedRef.current : computed;
   return (
     <SettingsColumn wide>
       <CloudSection />
-      {accountProviders ? <div className="mt-8"><AccountCloudProvidersPanel /></div> : null}
+      {accountProviders ? (
+        <div className="mt-8">
+          <button className="kit-btn" type="button" onClick={() => navigate(settingsRouteFor("agents.api-connections"))}>
+            Manage providers and API keys
+          </button>
+        </div>
+      ) : null}
       {accountProviders ? (
         <div className="mt-8 adecd-pair">
           <WebSignInSharingCard />
@@ -168,7 +159,7 @@ function AdeCloudSettingsPage() {
  * list is not part of the provider you drilled into. Dictation lives
  * on the chat tab; scheduled work lives on notifications.
  */
-function AgentsTabContent() {
+function AgentsTabContent({ machine }: { machine: SettingsMachinePage | null }) {
   const accountProviders = useAccountProvidersInSettings();
   const place = useProvidersPlace();
   const location = useLocation();
@@ -203,36 +194,69 @@ function AgentsTabContent() {
     );
   }, [location.pathname, navigate, place, searchParams]);
 
-  if (accountProviders) {
-    return <AccountCloudProvidersPanel />;
+  const hasActiveSignIn = useHasActiveSignIn();
+  const machineId = machine?.machineId ?? null;
+  const machineOnline = Boolean(machine?.online);
+  const mountedOnlineMachineIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (machineOnline && machineId) mountedOnlineMachineIdRef.current = machineId;
+    else if (!machineId) mountedOnlineMachineIdRef.current = null;
+  }, [machineId, machineOnline]);
+  // One computer's providers are its "AI tools" everywhere else.
+  const titles = [place === "computer" ? "AI tools" : "Providers"];
+  const onMachine = (content: React.ReactNode) => {
+    if (!machine) return content;
+    const held = !machineOnline && hasActiveSignIn && mountedOnlineMachineIdRef.current === machineId;
+    const reachable = machineSectionAvailable(AGENTS_TAB_KIND, machine) && (hasActiveSignIn || routedPageFor(machine) !== null);
+    if (held || reachable) {
+      return <MachineRouted page={machine} titles={titles} holdWhileActiveSignIn={hasActiveSignIn}>{content}</MachineRouted>;
+    }
+    return (
+      <>
+        <MachineUnavailableNotice machine={machine} unavailableTitles={titles} needsUpdate={machineRouteNeedsUpdate(machine)} />
+        {providerId ? null : <UnreachableProviderGrid offline={!machineOnline} onOpen={handleProviderChange} />}
+      </>
+    );
+  };
+
+  // The account editor stays mounted across reconnects and opens directly
+  // from both the provider tile and the model picker's Settings shortcut.
+  if (decodeSettingsHash(location.hash) === "api-connections") {
+    return <ModernPage><AccountApiConnections /></ModernPage>;
+  }
+
+  if (isMachineFirstPageProvider(providerId)) {
+    return onMachine(<ProvidersSection providerParam={providerId} onProviderChange={handleProviderChange} />);
   }
 
   if (isWebClientMode()) {
+    // One page whether or not a computer is connected. Only the URL picks what
+    // it shows, so a reconnect can't swap out an open editor or sign-in.
     return (
-      <WebSettingsSection entryIds={["agents.accounts"]}>
-        <WebAiAccountsPage />
-      </WebSettingsSection>
+      <ModernPage>
+        <div id="ai-accounts" data-settings-anchor="ai-accounts">
+          <AccountCloudProvidersPanel
+            onOpenAccounts={accountProviders ? undefined : handleProviderChange}
+          />
+        </div>
+      </ModernPage>
     );
   }
 
   if (providerId) {
-    return (
-      <WebSettingsSection entryIds={[`agents.provider.${providerId}`]}>
-        <ProvidersSection providerParam={providerId} onProviderChange={handleProviderChange} />
-      </WebSettingsSection>
-    );
+    return onMachine(<ProvidersSection providerParam={providerId} onProviderChange={handleProviderChange} />);
   }
 
   return (
     <ModernPage>
-      <WebSettingsSection entryIds={["agents.providers"]}>
+      {onMachine(
         <ProvidersSection
           providerParam={null}
           onProviderChange={handleProviderChange}
           // `#ai-harnesses` deeplinks scroll to the Custom section of this page.
           harnessesParam={harnessesOpen}
-        />
-      </WebSettingsSection>
+        />,
+      )}
     </ModernPage>
   );
 }
@@ -262,15 +286,10 @@ function isCustomMcpPageId(value: string | null | undefined): value is `custom-$
   return Boolean(value && value.startsWith(CUSTOM_PAGE_PREFIX) && value.length > CUSTOM_PAGE_PREFIX.length);
 }
 
-function IntegrationRoute({ onBack, children }: { onBack: () => void; children: React.ReactNode }) {
+function IntegrationRoute({ children }: { children: React.ReactNode }) {
   return (
     <SettingsColumn wide>
-      <div className="ade-ig-route">
-        <button type="button" className="ade-ig-back" onClick={onBack}>
-          <CaretLeft size={12} weight="bold" /> Connect apps
-        </button>
-        {children}
-      </div>
+      <div className="ade-ig-route">{children}</div>
     </SettingsColumn>
   );
 }
@@ -293,8 +312,12 @@ function isIntegrationsPageId(value: string | null | undefined): value is Integr
  */
 export function integrationPageForAnchor(anchorOrHash: string): IntegrationsPageId | null {
   const decoded = decodeSettingsHash(anchorOrHash);
-  if (isIntegrationsPageId(decoded)) return decoded;
-  const head = decoded.split("-")[0] ?? "";
+  if (/^custom-.+/i.test(decoded)) {
+    return `${CUSTOM_PAGE_PREFIX}${decoded.slice(CUSTOM_PAGE_PREFIX.length)}`;
+  }
+  const lower = decoded.toLowerCase();
+  if (isIntegrationsPageId(lower)) return lower;
+  const head = lower.split("-")[0] ?? "";
   return isIntegrationsPageId(head) ? head : null;
 }
 
@@ -302,14 +325,21 @@ export function integrationPageForAnchor(anchorOrHash: string): IntegrationsPage
  * The Integrations page the URL has open, or null for the home grid. A hash
  * wins: a settings search result keeps the query string, so a stale
  * `integration=` from the page open before it must not override its target.
+ *
+ * The MCP servers page is empty on the web, so its old links open the home
+ * there, and `useSettingsLinkNotice` says where to change the servers.
  */
 export function openIntegrationFromUrl(searchParams: URLSearchParams, hash: string): IntegrationsPageId | null {
+  const page = namedIntegration(searchParams, hash);
+  return page === "mcp" && !sectionHasAvailableEntries(["mcp.servers"]) ? null : page;
+}
+
+function namedIntegration(searchParams: URLSearchParams, hash: string): IntegrationsPageId | null {
   const decoded = decodeSettingsHash(hash);
-  const catalogueId = mcpCatalogueIdFromAnchor(decoded);
+  if (decoded.toLowerCase() === "connect-apps") return null;
+  const catalogueId = mcpCatalogueIdFromAnchor(decoded)?.toLowerCase() ?? null;
   if (catalogueId) {
-    const entry = MCP_CATALOGUE_SETTINGS_INDEX.find(([id]) => id === catalogueId);
-    if (entry) return `vendor-${entry[0]}`;
-    return null;
+    return VENDOR_MCP_IDS.has(catalogueId) ? `${VENDOR_PAGE_PREFIX}${catalogueId}` : null;
   }
   const fromHash = integrationPageForAnchor(hash);
   if (fromHash) return fromHash;
@@ -319,6 +349,16 @@ export function openIntegrationFromUrl(searchParams: URLSearchParams, hash: stri
   }
   const param = rawParam.toLowerCase();
   return isIntegrationsPageId(param) ? param : null;
+}
+
+/** Load each set of connections on the first page that uses it. Keeping the
+ * state while navigating back avoids restarting catalog sync and Mac probes. */
+function useVisitedIntegrationPage(active: boolean) {
+  const [visited, setVisited] = React.useState(active);
+  useEffect(() => {
+    if (active) setVisited(true);
+  }, [active]);
+  return active || visited;
 }
 
 /**
@@ -334,14 +374,21 @@ function IntegrationsTabContent({
   const location = useLocation();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
-  const copy = useProjectCopyPage(settingsCopyScope("integrations"), !standalone);
-  const accountPage = useAccountProjectPage(!standalone);
-  const connectionsPage = copy.page ?? accountPage;
-  const composio = useComposioConnections();
-  const scopes = useIntegrationScopes();
-  const macApps = useAllMacApps(scopes.machines);
-  const registry = useMcpRegistry();
   const requested = openIntegrationFromUrl(searchParams, location.hash);
+  const home = requested == null;
+  const mcpPage = home || requested === "mcp" || isVendorMcpPageId(requested) || isCustomMcpPageId(requested);
+  const needsApps = useVisitedIntegrationPage(home || isComposioAppPageId(requested));
+  const needsMacs = useVisitedIntegrationPage(home || isMacAppPageId(requested));
+  const copy = useProjectCopyPage(settingsCopyScope("integrations"), home && !standalone);
+  const accountPage = useAccountProjectPage(home && !standalone && !copy.page);
+  const connectionsPage = copy.page ?? accountPage;
+  const composio = useComposioConnections(needsApps);
+  const directory = useIntegrationScopes({ enabled: mcpPage || needsApps || needsMacs });
+  const macApps = useAllMacApps(directory.machines, needsMacs);
+  const registry = useMcpRegistry(requested, directory.currentProjectKeys, mcpPage);
+  const scopes = React.useMemo(() => mcpPage
+    ? mcpIntegrationScopes(directory, registry.context.projectKeys ?? [])
+    : directory, [directory, mcpPage, registry.context.projectKeys]);
 
   const open = useCallback((next: IntegrationsPageId | null, server?: string) => {
     const nextParams = new URLSearchParams(searchParams);
@@ -356,7 +403,7 @@ function IntegrationsTabContent({
 
   if (requested && isComposioAppPageId(requested)) {
     return (
-      <IntegrationRoute onBack={onBack}>
+      <IntegrationRoute>
         <ComposioAppPage slug={requested.slice(COMPOSIO_PAGE_PREFIX.length)} state={composio} scopes={scopes} />
       </IntegrationRoute>
     );
@@ -364,29 +411,30 @@ function IntegrationsTabContent({
 
   if (requested && isVendorMcpPageId(requested)) {
     const entryId = requested.slice(VENDOR_PAGE_PREFIX.length);
-    if (MCP_CATALOGUE_SETTINGS_INDEX.some(([id]) => id === entryId)) {
-      return (
-        <IntegrationRoute onBack={onBack}>
-          <VendorMcpAppPageById
-            entryId={entryId}
-            registry={registry}
-            scopes={scopes}
-            onOpenAdvanced={() => open("mcp")}
-          />
-        </IntegrationRoute>
-      );
-    }
+    return (
+      <IntegrationRoute>
+        <VendorMcpAppPageById
+          key={entryId}
+          entryId={entryId}
+          registry={registry}
+          scopes={scopes}
+          onOpenAdvanced={() => open("mcp")}
+        />
+      </IntegrationRoute>
+    );
   }
 
   if (requested && isCustomMcpPageId(requested)) {
     return (
-      <IntegrationRoute onBack={onBack}>
+      <IntegrationRoute>
         <CustomMcpAppPage
+          key={requested}
           serverName={requested.slice(CUSTOM_PAGE_PREFIX.length)}
           registry={registry}
           scopes={scopes}
           onRemoved={onBack}
           onOpenAllMcp={() => open("mcp")}
+          onOpenAccount={(name) => open(`custom-${name}`)}
         />
       </IntegrationRoute>
     );
@@ -394,7 +442,7 @@ function IntegrationsTabContent({
 
   if (requested && isMacAppPageId(requested)) {
     return (
-      <IntegrationRoute onBack={onBack}>
+      <IntegrationRoute>
         <MacAppDetailPage id={requested.slice(MAC_PAGE_PREFIX.length) as MacAppId} state={macApps} />
       </IntegrationRoute>
     );
@@ -408,11 +456,11 @@ function IntegrationsTabContent({
       ? settingsEntryIdsForTab("integrations")
       : builtInSection.entryIds;
     return (
-      <IntegrationRoute onBack={onBack}>
-        <WebSettingsSection entryIds={builtInSection.noWebScope ? [] : entryIds}>
+      <IntegrationRoute>
+        <WebSettingsSection entryIds={builtInSection.noWebScope || standalone ? [] : entryIds}>
           {builtInSection.render({
             standalone,
-            mcp: { registry, scopes, onOpenServer: open },
+            mcp: requested === "mcp" ? { registry, scopes, onOpenServer: open } : undefined,
           })}
         </WebSettingsSection>
       </IntegrationRoute>
@@ -436,29 +484,6 @@ function IntegrationsTabContent({
 }
 
 /**
- * The web client's whole Providers tab: the connected machine's Claude and
- * Codex logins. Every other provider control signs in or reads files on that
- * machine, which a browser cannot do, so the tab shows only these two panels.
- */
-function WebAiAccountsPage() {
-  return (
-    <SettingsManagerPage
-      anchor="ai-accounts"
-      title="AI accounts"
-      description="Claude and Codex logins on the connected machine. Switching the default only changes new chats; running chats keep their account."
-      icon={<UsersThree size={15} weight="duotone" />}
-      tone="violet"
-    >
-      {([["claude", "Claude"], ["codex", "Codex"]] as const).map(([provider, label]) => (
-        <SettingsSection key={provider} title={label}>
-          <ProviderAccountsPanel provider={provider} providerLabel={label} />
-        </SettingsSection>
-      ))}
-    </SettingsManagerPage>
-  );
-}
-
-/**
  * One rendered section of a tab, and the manifest settings it holds.
  *
  * `"tab"` means "every entry on this tab", which is what a section that IS the
@@ -471,7 +496,7 @@ type TabSection = {
     mcp?: {
       registry: ReturnType<typeof useMcpRegistry>;
       scopes: ReturnType<typeof useIntegrationScopes>;
-      onOpenServer: (page: IntegrationsPageId) => void;
+      onOpenServer: (page: IntegrationsPageId, server?: string) => void;
     };
   }) => React.ReactNode;
   /** For pages under Machines: how the section reaches its machine. */
@@ -588,7 +613,7 @@ const TAB_SECTIONS: Partial<Record<SettingsTabId, readonly TabSection[]>> = {
   // whichever machine the project tab is bound to.
   passwords: [{ entryIds: "tab", render: () => <SettingsColumn wide><PasswordsSection /></SettingsColumn>, machine: "local", title: "Passwords & Secrets" }],
   stats: [
-    { entryIds: ["stats.usage"], render: () => <AdeUsageSection />, title: "Usage" },
+    { entryIds: ["stats.usage"], noWebScope: true, render: () => <AdeUsageSection />, title: "Usage" },
     // The spend cap follows the account per repository (every computer, the
     // web and the phone); a folder with no GitHub repository keeps its
     // computer's cap.
@@ -631,9 +656,8 @@ function standaloneSection(section: TabSection): boolean {
 export const STANDALONE_TAB_IDS: ReadonlySet<SettingsTabId> = new Set(
   SETTINGS_TAB_IDS.filter((tab) => {
     const sections = TAB_SECTIONS[tab];
-    // Providers is a sub-view router, not a section list; it is routed.
-    if (!sections) return tab !== "agents";
-    return sections.some(standaloneSection);
+    // A sub-view router (Providers, Your computers): the account's and the computers' own.
+    return !sections || sections.some(standaloneSection);
   }),
 );
 
@@ -648,6 +672,10 @@ export function TabContent({
   /** Standalone Settings (no project) also drops sections with nothing to show. */
   standalone?: boolean;
 }) {
+  // Disk space can also show this computer when it has no project copy.
+  if (tab === "storage" && !isWebClientMode()) {
+    return <SettingsColumn wide><DesktopDiskSpacePage /></SettingsColumn>;
+  }
   // Deleted & Archived reads every online copy itself: no picker, no one copy.
   if (!standalone && isEveryCopySettingsTab(tab)) return <MachineTabContent tab={tab} machine={null} standalone={false} />;
   // A project page reads one copy of the project, picked on the page.
@@ -712,44 +740,23 @@ function MachineTabContent({
   machine: SettingsMachinePage | null;
   standalone: boolean;
 }) {
-  const hasActiveSignIn = useHasActiveSignIn();
-  const machineId = machine?.machineId ?? null;
-  const machineOnline = Boolean(machine?.online);
-  const mountedOnlineMachineIdRef = useRef<string | null>(null);
-  useEffect(() => {
-    if (machineOnline && machineId) mountedOnlineMachineIdRef.current = machineId;
-    else if (!machineId) mountedOnlineMachineIdRef.current = null;
-  }, [machineId, machineOnline]);
-  const holdProvidersForActiveSignIn = tab === "agents"
-    && Boolean(machineId)
-    && !machineOnline
-    && hasActiveSignIn
-    && mountedOnlineMachineIdRef.current === machineId;
-  // One computer's providers are its "AI tools" everywhere else.
-  const agentsTitles = [useProvidersPlace() === "computer" ? "AI tools" : "Providers"];
   // A machine's own page lists every machine, offline ones included, and says
   // so itself.
   if (tab === "machines") return <SettingsColumn wide><MachinesPage machine={machine} /></SettingsColumn>;
   // Integrations is account-wide and routes between its home and one app's
   // page off `?integration=`. It never waits on a machine picker.
   if (tab === "integrations") return <IntegrationsTabContent standalone={standalone} />;
-  if (machine && !machine.online && !holdProvidersForActiveSignIn) {
-    return <MachineUnavailableNotice machine={machine} />;
-  }
   // Providers is the one tab that is not a list of sections: it routes between
-  // the grid and one provider's page off `?provider=`.
+  // the grid and one provider's page off `?provider=`, and it says itself when
+  // its computer can't be reached.
   if (tab === "agents") {
-    const content = (
+    return (
       <SettingsColumn wide>
-        <AgentsTabContent />
+        <AgentsTabContent machine={machine} />
       </SettingsColumn>
     );
-    if (!machine) return content;
-    if (!machineSectionAvailable(AGENTS_TAB_KIND, machine) && !holdProvidersForActiveSignIn) {
-      return <MachineUnavailableNotice machine={machine} unavailableTitles={agentsTitles} />;
-    }
-    return <MachineRouted page={machine} titles={agentsTitles} holdWhileActiveSignIn={hasActiveSignIn}>{content}</MachineRouted>;
   }
+  if (machine && !machine.online) return <MachineUnavailableNotice machine={machine} />;
   const sections = TAB_SECTIONS[tab];
   if (!sections) return null;
   const shown = (machine

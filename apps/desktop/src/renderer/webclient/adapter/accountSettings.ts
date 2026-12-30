@@ -4,12 +4,17 @@
 // the signed-in adapters import it.
 
 import type { BrowserAccountClient } from "../account/client";
-import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
+import { webAccountCloudApi } from "../account/cloudApi";
+import { ACCOUNT_SCOPE_ALL, splitAccountDeviceSettingKey } from "../../../shared/accountSettingsScope";
 import { ANNOUNCEMENTS_SEEN_SETTING_KEY } from "../../../shared/announcementsSeen";
+import { machineChecksKeyFromSetting, readMachineChecksSetting } from "../../../shared/machineChecksTrust";
+import { CloudApiError } from "../../../shared/cloudApiClient";
+import { CLOUD_MACHINE_KEY_METADATA } from "../../../shared/cloudMachineOfInstance";
 import type { AdapterInfra } from "./types";
 import type { AccountSettingRow } from "../../../shared/types/accountSettings";
 import { relayBaseUrl } from "./attention";
 import { forwardSignalToSentry } from "../../../shared/sentry/logBridge";
+import { reportPersistenceFailure } from "../../lib/reportPersistenceFailure";
 import { BRAND } from "../../../shared/brand";
 import { BOTS_LIMIT_CODE, BOTS_LIMIT_SENTENCE } from "../../../main/services/bots/botRegistryWrites";
 
@@ -100,11 +105,27 @@ export function createAccountSettingsNamespace(
     unavailable: true as const,
     message: `Your ${BRAND.NAME} account settings didn't load. Try again.`,
   };
+  const accountChanged = {
+    ok: false as const,
+    rejected: true as const,
+    message: `Your signed-in ${BRAND.NAME} account changed. Try again.`,
+  };
   const isSeenKey = (args: { scope: string; key: string }) =>
     args.scope === ACCOUNT_SCOPE_ALL && args.key === ANNOUNCEMENTS_SEEN_SETTING_KEY;
   const brainServesSeen = () => Boolean(infra?.commands.hasAction("announcements.getSeen"));
   const changed = new Set<() => void>();
   let offProject: (() => void) | null = null;
+
+  const captureWriteLease = (
+    expectedAccountUserId?: string | null,
+  ): { ok: true; lease: SessionLease } | { ok: false; outcome: WriteOutcome } => {
+    if (!accountClient) return { ok: false, outcome: unavailable };
+    const lease = accountClient.captureSessionLease();
+    if (!lease) return { ok: false, outcome: unavailable };
+    const expected = typeof expectedAccountUserId === "string" ? expectedAccountUserId.trim() : "";
+    if (expected && lease.userId !== expected) return { ok: false, outcome: accountChanged };
+    return { ok: true, lease };
+  };
 
   /** One relay call with the account token; null when signed out or it failed. `onRefused` hears a 409's `code`. */
   const relay = async (
@@ -112,10 +133,11 @@ export function createAccountSettingsNamespace(
     path: string,
     body?: unknown,
     onRefused?: (code: string) => void,
+    pinnedLease?: SessionLease | null,
   ): Promise<Record<string, unknown> | null> => {
     if (!accountClient) return null;
-    const lease = accountClient.captureSessionLease();
-    if (!lease) return null;
+    const lease = pinnedLease ?? accountClient.captureSessionLease();
+    if (!lease || !accountClient.isSessionLeaseCurrent(lease)) return null;
     const once = async (forceRefresh: boolean) => {
       const token = await accountClient.getAccessToken({ forceRefresh });
       if (!accountClient.isSessionLeaseCurrent(lease)) return null;
@@ -163,6 +185,7 @@ export function createAccountSettingsNamespace(
     key: string;
     value: unknown;
     changedAt: string;
+    lease: SessionLease;
     resolves: Array<(result: WriteOutcome) => void>;
   };
 
@@ -195,10 +218,11 @@ export function createAccountSettingsNamespace(
     }
   };
 
-  const deleteCachedRow = (scope: string, key: string) => {
+  const deleteCachedRow = (lease: SessionLease, scope: string, key: string) => {
+    if (!accountClient?.isSessionLeaseCurrent(lease)) return;
     for (const cacheKey of [scope, ""]) {
       const existing = scopeCache.get(cacheKey);
-      if (!existing || !accountClient?.isSessionLeaseCurrent(existing.lease)) continue;
+      if (!existing || !accountClient.isSessionLeaseCurrent(existing.lease)) continue;
       const next = existing.rows.filter((candidate) => !(candidate.scope === scope && candidate.key === key));
       scopeCache.set(cacheKey, { lease: existing.lease, rows: next, fetchedAtMs: existing.fetchedAtMs });
     }
@@ -290,10 +314,11 @@ export function createAccountSettingsNamespace(
     pendingWrites = [];
     if (drained.length === 0) return;
 
-    // Deduplicate same (scope, key) in one microtask, keeping the last value.
+    // Deduplicate same (lease, scope, key) in one microtask, keeping the last value
+    // without ever merging writes across different account sessions.
     const byTarget = new Map<string, QueuedWrite>();
     for (const item of drained) {
-      const targetKey = `${item.scope}\u0000${item.key}`;
+      const targetKey = `${item.lease.generation}\u0000${item.lease.userId}\u0000${item.scope}\u0000${item.key}`;
       const existing = byTarget.get(targetKey);
       if (existing) {
         existing.value = item.value;
@@ -303,14 +328,21 @@ export function createAccountSettingsNamespace(
         byTarget.set(targetKey, { ...item, resolves: [...item.resolves] });
       }
     }
-    const items = [...byTarget.values()];
+    const items: QueuedWrite[] = [];
+    for (const item of byTarget.values()) {
+      if (!accountClient?.isSessionLeaseCurrent(item.lease)) {
+        for (const resolve of item.resolves) resolve(accountChanged);
+      } else {
+        items.push(item);
+      }
+    }
     let anyWritten = false;
 
     for (let offset = 0; offset < items.length; offset += SETTINGS_MAX_BATCH) {
       const chunk = items.slice(offset, offset + SETTINGS_MAX_BATCH);
-      const lease = accountClient?.captureSessionLease() ?? null;
-      if (!lease) {
-        for (const item of chunk) for (const resolve of item.resolves) resolve(unavailable);
+      const lease = chunk[0]!.lease;
+      if (!accountClient?.isSessionLeaseCurrent(lease)) {
+        for (const item of chunk) for (const resolve of item.resolves) resolve(accountChanged);
         continue;
       }
       writesInFlight += 1;
@@ -332,16 +364,18 @@ export function createAccountSettingsNamespace(
           })),
         }, (code) => {
           refusal.code = code;
-        }) as RelayWriteResponse | null;
+        }, lease) as RelayWriteResponse | null;
       } finally {
         writesInFlight -= 1;
         cache.generation += 1;
       }
 
       if (!answer) {
-        const outcome: WriteOutcome = !useItemResults && refusal.code === BOTS_LIMIT_CODE
-          ? { ok: false as const, rejected: true as const, message: BOTS_LIMIT_SENTENCE }
-          : unavailable;
+        const outcome: WriteOutcome = !accountClient.isSessionLeaseCurrent(lease)
+          ? accountChanged
+          : !useItemResults && refusal.code === BOTS_LIMIT_CODE
+            ? { ok: false as const, rejected: true as const, message: BOTS_LIMIT_SENTENCE }
+            : unavailable;
         for (const item of chunk) for (const resolve of item.resolves) resolve(outcome);
         continue;
       }
@@ -352,6 +386,12 @@ export function createAccountSettingsNamespace(
         const item = chunk[index]!;
         const itemResult = results?.[index];
         if (itemResult?.status === "rejected") {
+          // A malformed client write cannot converge by retrying it. Scope
+          // this to known contract errors, excluding size and plan limits.
+          if (accountClient.isSessionLeaseCurrent(lease) && (
+            itemResult.reason === "invalid setting" || itemResult.reason === "invalid scope"
+            || itemResult.reason === "invalid key" || itemResult.reason === "no value" || itemResult.reason === "invalid value"
+          )) reportPersistenceFailure("web_settings_write", "invalid_batch_item");
           const outcome: WriteOutcome = itemResult.reason === BOTS_LIMIT_CODE
             ? { ok: false as const, rejected: true as const, message: BOTS_LIMIT_SENTENCE }
             : unavailable;
@@ -373,6 +413,115 @@ export function createAccountSettingsNamespace(
     }
 
     if (anyWritten) notify();
+  };
+
+  /**
+   * Mirrors the desktop brain's `assertNotCloudChecksKey` contract on hosted web:
+   * refuses `machine.checks-allowed.*` writes outside `all`, refuses DAEX Cloud
+   * computers, and fails closed when directory or Cloud verification cannot run.
+   */
+  const verifyMachineChecksWrite = async (
+    scope: string,
+    key: string,
+    value: unknown,
+    isRemove: boolean,
+    pinnedLease?: SessionLease | null,
+  ): Promise<WriteOutcome | null> => {
+    const plainKey = splitAccountDeviceSettingKey(key.trim())?.key ?? key.trim();
+    const targetMachineKey = machineChecksKeyFromSetting(plainKey);
+    if (!targetMachineKey) return null;
+    if (scope !== ACCOUNT_SCOPE_ALL) {
+      return { ok: false, rejected: true, message: "Computer checks settings must be saved in the account scope." };
+    }
+    if (!accountClient) return unavailable;
+    const lease = pinnedLease ?? accountClient.captureSessionLease();
+    if (!lease) {
+      return { ok: false, rejected: true, message: `Sign in to ${BRAND.NAME} to change automatic checks for your computers.` };
+    }
+    if (!accountClient.isSessionLeaseCurrent(lease)) return accountChanged;
+    const cloudApi = typeof accountClient.cloudApiTransport === "function" || "cloudApi" in accountClient
+      ? webAccountCloudApi(accountClient)
+      : null;
+    const [machinesSnapshot, cloudKeys] = await Promise.all([
+      typeof accountClient.loadMachines === "function"
+        ? accountClient.loadMachines().catch((error: unknown) => {
+            reportRelayFailure("GET", 0, error);
+            return null;
+          })
+        : Promise.resolve(null),
+      cloudApi
+        ? cloudApi.listComputers()
+            .then((instances) => {
+              const keys = new Set<string>();
+              for (const inst of instances) {
+                const rawKey = inst.metadata?.[CLOUD_MACHINE_KEY_METADATA]
+                  ?? (inst as { machineKey?: string | null }).machineKey;
+                const mk = typeof rawKey === "string" ? rawKey.trim().toLowerCase() : "";
+                if (mk) keys.add(mk);
+              }
+              return keys;
+            })
+            .catch(async (error: unknown) => {
+              // Match desktop (`cloudBrainAccess.ts`): a 403/404 from `/cloud/instances`
+              // does NOT by itself prove zero Cloud computers; verify via the
+              // authoritative `/cloud/bootstrap?instances=0` machine list and fail
+              // closed if bootstrap is absent, malformed, or unreachable.
+              if (error instanceof CloudApiError && (error.status === 403 || error.status === 404)) {
+                try {
+                  const bootstrap = await cloudApi.bootstrap({ includeInstances: false });
+                  const rows = (bootstrap as { machines?: { machines?: unknown } } | null)?.machines?.machines;
+                  if (!Array.isArray(rows)) return null;
+                  const keys = new Set<string>();
+                  for (const row of rows) {
+                    if (!row || typeof row !== "object") continue;
+                    const entry = row as { machineKey?: unknown; cloud?: unknown };
+                    const mk = typeof entry.machineKey === "string" ? entry.machineKey.trim().toLowerCase() : "";
+                    if (mk && entry.cloud && typeof entry.cloud === "object") keys.add(mk);
+                  }
+                  return keys;
+                } catch (bootstrapError: unknown) {
+                  reportRelayFailure(
+                    "GET",
+                    bootstrapError instanceof CloudApiError ? bootstrapError.status : 0,
+                    bootstrapError,
+                  );
+                  return null;
+                }
+              }
+              reportRelayFailure("GET", error instanceof CloudApiError ? error.status : 0, error);
+              return null;
+            })
+        : Promise.resolve(null),
+    ]);
+    if (!accountClient.isSessionLeaseCurrent(lease)) return accountChanged;
+    if (!cloudKeys) {
+      return {
+        ok: false,
+        unavailable: true,
+        message: `Couldn't verify whether that computer is a ${BRAND.CLOUD_NAME} computer right now. Try again in a moment.`,
+      };
+    }
+    const lower = targetMachineKey.toLowerCase();
+    const dirMachines = machinesSnapshot?.machines ?? null;
+    const dirMatch = Array.isArray(dirMachines)
+      ? dirMachines.find((m) => m.machineKey.trim().toLowerCase() === lower) ?? null
+      : null;
+    if (cloudKeys.has(lower) || dirMatch?.cloud != null) {
+      return {
+        ok: false,
+        rejected: true,
+        message: `${BRAND.CLOUD_NAME} computers use credits, so agents always ask before running checks there.`,
+      };
+    }
+    const turningOff = isRemove || readMachineChecksSetting(value).allowed === false;
+    if (!turningOff && (!machinesSnapshot || !dirMatch)) {
+      return {
+        ok: false,
+        unavailable: true,
+        message: `Couldn't verify that computer on your ${BRAND.NAME} account right now. Refresh your computers list and try again.`,
+      };
+    }
+    return null;
   };
 
   return {
@@ -399,6 +548,10 @@ export function createAccountSettingsNamespace(
     },
     set: async (args) => {
       if (infra && isSeenKey(args) && brainServesSeen()) {
+        if (args.expectedAccountUserId) {
+          const seenLease = captureWriteLease(args.expectedAccountUserId);
+          if (!seenLease.ok) return seenLease.outcome;
+        }
         try {
           const result = await infra.commands.call<{ ok?: boolean }>(
             "announcements.markSeen",
@@ -410,12 +563,18 @@ export function createAccountSettingsNamespace(
           return unavailable;
         }
       }
+      const captured = captureWriteLease(args.expectedAccountUserId);
+      if (!captured.ok) return captured.outcome;
+      const checksRefusal = await verifyMachineChecksWrite(args.scope, args.key, args.value, false, captured.lease);
+      if (checksRefusal) return checksRefusal;
+      if (!accountClient?.isSessionLeaseCurrent(captured.lease)) return accountChanged;
       return await new Promise<WriteOutcome>((resolve) => {
         pendingWrites.push({
           scope: args.scope,
           key: args.key,
           value: args.value,
           changedAt: new Date().toISOString(),
+          lease: captured.lease,
           resolves: [resolve],
         });
         if (!flushScheduled) {
@@ -425,6 +584,11 @@ export function createAccountSettingsNamespace(
       });
     },
     remove: async (args) => {
+      const captured = captureWriteLease(args.expectedAccountUserId);
+      if (!captured.ok) return captured.outcome;
+      const checksRefusal = await verifyMachineChecksWrite(args.scope, args.key, undefined, true, captured.lease);
+      if (checksRefusal) return checksRefusal;
+      if (!accountClient?.isSessionLeaseCurrent(captured.lease)) return accountChanged;
       writesInFlight += 1;
       cache.generation += 1;
       let answer: unknown;
@@ -432,13 +596,17 @@ export function createAccountSettingsNamespace(
         answer = await relay(
           "DELETE",
           `/attention/account/settings/${encodeURIComponent(args.scope)}/${encodeURIComponent(args.key)}`,
+          undefined,
+          undefined,
+          captured.lease,
         );
       } finally {
         writesInFlight -= 1;
         cache.generation += 1;
       }
+      if (!accountClient?.isSessionLeaseCurrent(captured.lease)) return accountChanged;
       if (!answer) return unavailable;
-      deleteCachedRow(args.scope, args.key);
+      deleteCachedRow(captured.lease, args.scope, args.key);
       notify();
       return { ok: true as const, value: null };
     },

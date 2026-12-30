@@ -1,11 +1,21 @@
 import type {
+  AgentChatHandoffArgs,
+  AgentChatHandoffResult,
   AutomationRuleDraft,
   AutomationRuleSummary,
   OpenProjectBinding,
   SessionSettleOverride,
   TerminalSessionSummary,
 } from "../../../shared/types";
+import { isAccountAnsweredPin } from "../../../shared/adeCloud/binding";
+import { cliSessionRoute } from "../../../shared/cliSessionRoute";
+import { isFreeModelId } from "../../../shared/freeModels";
+import { sameMachineKey } from "../../../shared/machineAddress";
+import { getModelById, getRuntimeModelRefForDescriptor } from "../../../shared/modelRegistry";
+import { DEFAULT_API_CREDENTIAL_ID } from "../../../shared/types/apiCredentials";
+import { CLI_HANDOFF_CREATED_WARNING } from "../../../shared/types/chat";
 import { isTurnInFlightError } from "../../../shared/codedError";
+import { errorMessage, isRemoteCallNotSentError, isRemoteMachineAwayError, isRemoteOutcomeUnknownError } from "../../../shared/runtimeErrors";
 import { READABLE_TOAST_DURATION_MS, dismissToast, showToast } from "../app/toast/toastStore";
 import { ADE_FREE_MODELS_REPORTING_CHANGE_MESSAGE } from "../../../shared/adeFreeModels";
 import { confirmDialog, promptDialog } from "../ui/dialog";
@@ -20,14 +30,20 @@ import {
   type SnoozeDurationKey,
 } from "../../lib/sessionSnooze";
 import { isAdeAvailable } from "../../lib/adeAvailability";
+import { assertConnectionApplied } from "../../lib/connectionLaunch";
 import { machineErrorText } from "../../lib/machineErrorText";
 import {
   awakeSessionPin,
   cloudMachineKeyAtRest,
+  machineOnline,
   sendWithCloudWakeMark,
+  subscribeCloudConnectionOnline,
 } from "../../state/cloudSavedChatsSync";
 import { PartialSavedChatsSettleError, editSavedCloudSessions, savedDeleteFamily, settleSavedCloudChats } from "../../state/cloudSavedSessionEdits";
 import { savedTerminalAddress } from "../../state/cloudSavedTerminals";
+import { cloudConnectionMachineKey } from "../../state/cloudSavedChats";
+import { isAdeCloudComputer } from "../../state/adeCloudLaneIndex";
+import { remoteTargetMachineKeyNow } from "../../state/projectMachines";
 import type { CloudSessionEdit } from "../../../shared/cloudSavedChats";
 import { requireChatPin, withChatPin } from "../chat/chatMachinePin";
 import { cancelCrossMachineOptimisticChatSession, requestCloudSavedChatsRead } from "../../state/crossMachineLanes";
@@ -171,22 +187,194 @@ export async function deleteAtRest(sessionId: string, pin: OpenProjectBinding, p
 }
 
 /**
+ * Deletes multiple sessions whose DAEX Cloud computer is not awake in one
+ * batched account edit (chunked at 200 ids by `editSavedCloudSessions`).
+ * Returns false when the computer is awake to do the delete itself.
+ */
+export async function deleteManyAtRest(
+  sessionIds: readonly string[],
+  pin: OpenProjectBinding,
+  permanent: boolean,
+): Promise<boolean> {
+  const machineKey = cloudMachineKeyAtRest(pin);
+  if (!machineKey) return false;
+  const ids = [...new Set(sessionIds.filter(Boolean))];
+  if (ids.length === 0) return true;
+  const finalize = (deletedIds: readonly string[]) => {
+    for (const sessionId of deletedIds) {
+      for (const id of savedDeleteFamily(sessionId)) cancelCrossMachineOptimisticChatSession(pin, id);
+    }
+    if (deletedIds.length > 0) requestCloudSavedChatsRead();
+  };
+  try {
+    await editSavedCloudSessions(machineKey, ids, { deleted: true, ...(permanent ? { permanent } : {}) }, pin);
+  } catch (error) {
+    if (error instanceof PartialSavedChatsSettleError) {
+      finalize(error.changed);
+    }
+    throw error;
+  }
+  finalize(ids);
+  return true;
+}
+
+const CHAT_DELETE_RETRY_WAITS_MS = [800, 1_500, 3_000] as const;
+
+function isTransientChatDeleteRetryError(error: unknown): boolean {
+  if (isRemoteOutcomeUnknownError(error) || isRemoteCallNotSentError(error) || isRemoteMachineAwayError(error)) return true;
+  if (error && typeof error === "object") {
+    const code = (error as { code?: unknown }).code;
+    if (
+      code === "not_connected"
+      || code === "disconnected"
+      || code === "host_unavailable"
+      || code === "restoration_missing"
+      || code === "timeout"
+    ) return true;
+  }
+  return false;
+}
+
+function waitForReconnectOrDelay(targetId: string | null, delayMs: number): Promise<void> {
+  if (delayMs <= 0) return Promise.resolve();
+  if (targetId && machineOnline(targetId)) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    let settled = false;
+    let unsubscribe: (() => void) | null = null;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      unsubscribe?.();
+      resolve();
+    };
+    const timer = setTimeout(finish, delayMs);
+    if (targetId) {
+      unsubscribe = subscribeCloudConnectionOnline(() => {
+        if (machineOnline(targetId)) finish();
+      });
+    }
+  });
+}
+
+export type ChatDeleteRetryPreflight = "proceed" | "already_deleted";
+
+async function reconcileOrRetryChatDelete(
+  args: { sessionId: string; keepSubagents?: boolean },
+  livePin: OpenProjectBinding,
+  originalError: unknown,
+  options?: { retryWaitsMs?: readonly number[]; beforeRetry?: () => Promise<void | ChatDeleteRetryPreflight> },
+): Promise<{ recoverable?: boolean } | null> {
+  const retryWaitsMs = options?.retryWaitsMs ?? CHAT_DELETE_RETRY_WAITS_MS;
+  const targetId = livePin.kind === "remote" ? livePin.targetId : null;
+  const listDeleted = window.ade.agentChat?.listDeleted;
+  for (const waitMs of retryWaitsMs) {
+    await waitForReconnectOrDelay(targetId, waitMs);
+    // Check Recently Deleted first so a chat already deleted before the socket
+    // dropped succeeds immediately and preserves Undo (`recoverable: true`).
+    if (typeof listDeleted === "function") {
+      try {
+        const listed = await listDeleted({}, livePin);
+        if (Array.isArray(listed?.chats) && listed.chats.some((chat) => chat.id === args.sessionId)) {
+          return { recoverable: true };
+        }
+      } catch (listError) {
+        if (!isTransientChatDeleteRetryError(listError)) {
+          console.warn("[sessionLifecycle] checking Recently Deleted after lost delete reply failed", {
+            sessionId: args.sessionId,
+            error: listError,
+          });
+        }
+      }
+    }
+    try {
+      // Re-verify caller ownership/membership before replaying a delete whose
+      // initial send may never have reached the host (e.g. helper reparented during reconnect).
+      if (options?.beforeRetry) {
+        const preflight = await options.beforeRetry();
+        if (preflight === "already_deleted") {
+          return { recoverable: true };
+        }
+      }
+      // Host `deleteSession` is idempotent: a repeat after a dropped reply either
+      // completes the delete or sees it is already gone.
+      const replayed = await window.ade.agentChat.delete(args, livePin) ?? null;
+      // If Attempt 1 already deleted the chat, the host's absent-session replay
+      // returns `{ recoverable: false }`. Re-check Recently Deleted so Undo isn't lost.
+      if (replayed?.recoverable === false && typeof listDeleted === "function") {
+        try {
+          const listed = await listDeleted({}, livePin);
+          if (Array.isArray(listed?.chats) && listed.chats.some((chat) => chat.id === args.sessionId)) {
+            return { recoverable: true };
+          }
+        } catch (recheckError) {
+          // Best-effort Undo recovery; the delete itself already succeeded.
+          console.warn("[sessionLifecycle] re-checking Recently Deleted after chat.delete replay failed", {
+            sessionId: args.sessionId,
+            error: recheckError,
+          });
+        }
+      }
+      return replayed;
+    } catch (retryError) {
+      if (!isTransientChatDeleteRetryError(retryError)) throw retryError;
+    }
+  }
+  // If the final replay's reply was also lost, check Recently Deleted one last
+  // time so a completed delete still succeeds and preserves Undo.
+  if (retryWaitsMs.length > 0 && typeof listDeleted === "function") {
+    await waitForReconnectOrDelay(targetId, retryWaitsMs[0] ?? 800);
+    try {
+      const listed = await listDeleted({}, livePin);
+      if (Array.isArray(listed?.chats) && listed.chats.some((chat) => chat.id === args.sessionId)) {
+        return { recoverable: true };
+      }
+    } catch (listError) {
+      if (!isTransientChatDeleteRetryError(listError)) {
+        console.warn("[sessionLifecycle] final Recently Deleted check after lost delete reply failed", {
+          sessionId: args.sessionId,
+          error: listError,
+        });
+      }
+    }
+  }
+  throw originalError;
+}
+
+/**
  * Deletes a chat on the machine that has it, or at the account while that
  * computer rests. A saved delete always takes the chat's subagents with it, so
- * `keepSubagents` wakes the computer and lets it delete only the chat.
+ * `keepSubagents` wakes the computer and lets it delete only the chat unless
+ * `allowAtRest` explicitly permits deleting at rest (when no child on that
+ * sleeping computer is being kept).
  */
 export async function deleteChatOrThrow(
   sessionId: string,
   pin: OpenProjectBinding | null | undefined,
-  options: { permanent: boolean; keepSubagents?: boolean },
+  options: {
+    permanent: boolean;
+    keepSubagents?: boolean;
+    allowAtRest?: boolean;
+    retryWaitsMs?: readonly number[];
+    beforeRetry?: () => Promise<void | ChatDeleteRetryPreflight>;
+  },
 ): Promise<{ recoverable?: boolean; takeBack?: AtRestDelete["takeBack"] } | null> {
   return await withChatPin(pin, async (target): Promise<{ recoverable?: boolean; takeBack?: AtRestDelete["takeBack"] } | null> => {
-    if (!options.keepSubagents) {
+    if (!options.keepSubagents || options.allowAtRest) {
       const atRest = await deleteAtRest(sessionId, target, options.permanent);
       if (atRest) return atRest;
     }
     const args = { sessionId, ...(options.keepSubagents ? { keepSubagents: true } : {}) };
-    return await window.ade.agentChat.delete(args, await awakeSessionPin(target, sessionId)) ?? null;
+    const livePin = await awakeSessionPin(target, sessionId);
+    try {
+      return await window.ade.agentChat.delete(args, livePin) ?? null;
+    } catch (error) {
+      if (!isRemoteOutcomeUnknownError(error)) throw error;
+      return await reconcileOrRetryChatDelete(args, livePin, error, {
+        retryWaitsMs: options.retryWaitsMs,
+        beforeRetry: options.beforeRetry,
+      });
+    }
   });
 }
 
@@ -761,14 +949,57 @@ export async function archiveAgentCliSession(
   }
 }
 
-/**
- * Hand off or fork an agent CLI into a new chat on the CLI's own machine, on
- * the model the CLI ran. A fork copies the CLI's own conversation when ADE
- * knows it; a handoff sends a brief (from the terminal's output when ADE
- * cannot read the conversation). Opens the new chat.
- */
+function subscriptionCli(row: TerminalSessionSummary): boolean {
+  if (!row.tracked || row.archivedAt) return false;
+  const provider = row.toolType === "claude" || row.toolType === "claude-orchestrated" ? "claude"
+    : row.toolType === "codex" || row.toolType === "codex-orchestrated" ? "codex" : null;
+  if (!provider || (row.resumeMetadata && row.resumeMetadata.provider !== provider)) return false;
+  const route = cliSessionRoute(row);
+  return !route.inheritedUnattended && !route.credentialId && !route.presetId && !route.requiresLocalKey
+    && !route.openCodeSelection && !route.connectionKeyVersion && row.resumeMetadata?.openCodeSelection === undefined;
+}
+
+function confirmsCliHandoff(args: AgentChatHandoffArgs, result: AgentChatHandoffResult, catalogModel?: string): boolean {
+  const { targetConnection: choice, targetModelId: modelId, targetPresetId: presetId } = args;
+  if (!choice && !modelId) return true; // Continue on the CLI's own model without a chooser.
+  const { session } = result;
+  if (!session?.id || session.id === args.sourceSessionId || !session.laneId || session.modelId !== modelId
+    || session.presetId !== presetId || session.openCodeSelection !== undefined || session.fellBackToModelId
+    || (args.mode === "fork" && (result.usedFallbackSummary !== false || result.cliContextSource !== "provider_transcript"))) return false;
+  // Both Free sources run in OpenCode under the full registry id. Neither
+  // may inherit a sign-in, API route, key revision or fallback model.
+  if (!choice) return isFreeModelId(modelId) && !presetId && session.provider === "opencode" && session.model === modelId
+    && !session.credentialId && !session.connectionKeyVersion && !session.instanceId && !session.antigravityGoogle;
+  if (choice.harness === "codex") {
+    if (session.permissionMode !== args.permissionMode || session.codexConfigSource !== "flags") return false;
+    if (args.permissionMode === "plan") {
+      if (session.codexSandbox !== "read-only" || session.codexApprovalPolicy !== "on-request") return false;
+    } else if (args.permissionMode !== "full-auto" || session.codexSandbox !== "danger-full-access" || session.codexApprovalPolicy !== "never") {
+      return false;
+    }
+  }
+  // Native CLI tokens may be shorter than their canonical IDs. A direct
+  // model is already raw, even when its spelling matches a registry entry.
+  const descriptor = presetId ? undefined : getModelById(modelId);
+  const runtimeModel = presetId ? modelId
+    : descriptor?.id === modelId ? getRuntimeModelRefForDescriptor(descriptor) : catalogModel;
+  if (session.provider !== choice.harness || !runtimeModel || session.model !== runtimeModel
+    || session.credentialId !== (choice.id.startsWith("key:") ? DEFAULT_API_CREDENTIAL_ID : undefined)) return false;
+  try {
+    // A direct route carries the revision in the preset. A native key must
+    // confirm it on the session, and a Google sign-in needs its explicit flag.
+    assertConnectionApplied({ connection: choice, modelId }, session, choice.harness);
+    if (presetId) assertConnectionApplied({ presetId, modelId }, session);
+    return true;
+  } catch {
+    // The update helper's pre-send error would be misleading after handoff.
+    return false;
+  }
+}
+
+/** Both commands stay on the source computer. Only Cloud subscription CLIs need a new payer. */
 export async function handoffAgentCliSession(
-  session: Pick<TerminalSessionSummary, "id" | "laneId">,
+  session: TerminalSessionSummary,
   mode: "brief" | "fork",
   pin?: OpenProjectBinding | null,
 ): Promise<void> {
@@ -776,21 +1007,69 @@ export async function handoffAgentCliSession(
   const toastId = `cli-handoff:${session.id}`;
   try {
     const awakePin = await wakeForAction(session.id, pin, toastId);
+    const saved = savedTerminalAddress(session.id);
+    const sourceSessionId = saved?.sessionId ?? session.id;
+    const submit = async (args: AgentChatHandoffArgs, catalogModel?: string) => {
+      let created = false;
+      const result = await window.ade.agentChat.handoff(args, awakePin).catch((error: unknown) => {
+        if (!args.handoffRequestId) throw error;
+        // Close the chooser after a partial handoff or a lost reply. Only
+        // pre-creation refusals and rolled-back attempts can safely retry.
+        created = errorMessage(error).includes(CLI_HANDOFF_CREATED_WARNING);
+        // Web can also lose a reply when the active connection is replaced.
+        const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
+        if (created || isRemoteOutcomeUnknownError(error) || code === "disconnected" || code === "timeout") return null;
+        throw error;
+      });
+      if (!result || !confirmsCliHandoff(args, result, catalogModel)) {
+        showToast({
+          id: toastId, tone: "error", durationMs: READABLE_TOAST_DURATION_MS,
+          title: "Couldn’t confirm the handoff",
+          message: created ? CLI_HANDOFF_CREATED_WARNING : mode === "fork"
+            ? "A chat may already exist. Check its history, model and billing in Work before trying again."
+            : "The brief may already have been sent. Check the chat’s model and billing in Work before trying again.",
+        });
+        return;
+      }
+      window.dispatchEvent(new CustomEvent("ade:work:select-session", {
+        detail: { sessionId: result.session.id, laneId: result.session.laneId, binding: awakePin },
+      }));
+      showToast({
+        id: toastId,
+        tone: "success",
+        title: mode === "fork" ? "Forked into a chat" : "Handed off to a chat",
+        message: result.cliContextSource === "terminal_output"
+          ? `${BRAND.NAME} couldn't read the CLI's conversation, so the chat starts from its last terminal output.`
+          : "The chat carries the CLI's conversation. The CLI is left as it was.",
+      });
+    };
+    if (subscriptionCli(session) && (saved || (awakePin.kind === "remote" && isAdeCloudComputer({
+      targetId: awakePin.targetId, hostname: awakePin.hostname, machineKey: remoteTargetMachineKeyNow(awakePin.targetId),
+    })))) {
+      if (awakePin.kind !== "remote" || isAccountAnsweredPin(awakePin)) {
+        throw new Error(`Reconnect to this CLI’s ${BRAND.CLOUD_NAME} computer and try again.`);
+      }
+      const machineKey = cloudConnectionMachineKey(awakePin.targetId) ?? remoteTargetMachineKeyNow(awakePin.targetId);
+      if (saved && !sameMachineKey(saved.machineKey, machineKey)) throw new Error("Couldn’t verify this CLI’s computer.");
+      const { CLI_HANDOFF_UNSUPPORTED, openCloudCliHandoff, supportsCliHandoffChoice } = await import("./CloudCliHandoffDialog");
+      // An older host can turn even a Free fork into a brief and send it.
+      if (await supportsCliHandoffChoice(awakePin, sourceSessionId)) {
+        dismissToast(toastId);
+        openCloudCliHandoff({ awakePin, sourceSessionId, mode, submit });
+        return;
+      }
+      // Both saved rows and stale sidebar summaries can omit the key.
+      // Only a confirmed keyed CLI can continue without the chooser.
+      const live = await window.ade.sessions.get(sourceSessionId, awakePin, { authoritative: true });
+      if (!live || live.id !== sourceSessionId) throw new Error("Couldn’t find this CLI on its computer.");
+      if (!live.tracked || live.archivedAt || live.toolType !== session.toolType
+        || !(live.credentialId || live.presetId || live.resumeMetadata?.credentialId || live.resumeMetadata?.presetId
+          || live.resumeMetadata?.launch?.credentialId || live.resumeMetadata?.launch?.presetId)) {
+        throw new Error(CLI_HANDOFF_UNSUPPORTED);
+      }
+    }
     showToast({ id: toastId, title: mode === "fork" ? "Forking into a chat…" : "Handing off to a chat…" });
-    // A sleeping computer's CLI row is a saved copy with an id of its own.
-    const args = { sourceSessionId: savedTerminalAddress(session.id)?.sessionId ?? session.id, targetModelId: "", mode };
-    const result = await window.ade.agentChat.handoff(args, awakePin);
-    window.dispatchEvent(new CustomEvent("ade:work:select-session", {
-      detail: { sessionId: result.session.id, laneId: result.session.laneId, binding: awakePin },
-    }));
-    showToast({
-      id: toastId,
-      tone: "success",
-      title: mode === "fork" ? "Forked into a chat" : "Handed off to a chat",
-      message: result.cliContextSource === "terminal_output"
-        ? `${BRAND.NAME} couldn't read the CLI's conversation, so the chat starts from its last terminal output.`
-        : "The chat carries the CLI's conversation. The CLI is left as it was.",
-    });
+    await submit({ sourceSessionId, targetModelId: "", mode });
   } catch (error) {
     dismissToast(toastId);
     reportFailure(action, session.id, error);

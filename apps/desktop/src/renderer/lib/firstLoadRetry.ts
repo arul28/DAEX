@@ -2,6 +2,7 @@ import { captureProblem } from "../../shared/sentry/capture";
 import { forwardSignalToSentry } from "../../shared/sentry/logBridge";
 import { BRAND } from "../../shared/brand";
 import { parseCodedErrorMessage, STORAGE_FAULT_ERRNO_CODES, UNKNOWN_SYSTEM_ERRNO_PATTERN } from "../../shared/codedError";
+import { expectedErrorKind } from "../../shared/expectedError";
 import { isLocalRuntimeNotReady } from "../../shared/localRuntimeRootRefusal";
 import type { LocalRuntimeStatus, RemoteRuntimeConnectionStatus } from "../../shared/types";
 
@@ -132,6 +133,8 @@ function isDriveFailure(error: unknown, message: string): boolean {
  * dialed, and a SQLite error names SQL fragments or paths.
  */
 export function classifyFirstLoadError(error: unknown): FirstLoadErrorClass {
+  // The throw site's own mark decides first, as it does in expectedFailure.ts.
+  if (expectedErrorKind(error) === "network") return "network";
   const code = firstLoadErrorCode(error) ?? "";
   const byCode = FIRST_LOAD_CLASS_BY_CODE[code];
   if (byCode) return byCode;
@@ -145,8 +148,14 @@ export function classifyFirstLoadError(error: unknown): FirstLoadErrorClass {
   if (/can't reach|transport unavailable/i.test(message)) return "machine_unreachable";
   if (/service connection (?:closed|failed)/i.test(message)) return "connection_lost";
   if (/timed? out|timeout/i.test(message)) return "timeout";
-  // A browser fetch that got no answer (ADE Web offline or on a dropped network).
-  if (/failed to fetch|networkerror|load failed|network request failed/i.test(message)) return "network";
+  // A browser fetch that got no answer (ADE Web offline or on a dropped network),
+  // or an older web client's unmarked lanes fallback (expectedFailure.ts keeps the text).
+  if (
+    /failed to fetch|networkerror|load failed|network request failed/i.test(message)
+    || /^This machine didn't send this project's lanes\. Reconnect, or open the project again\.$/.test(message)
+  ) {
+    return "network";
+  }
   if (/\bdatabase (?:table )?is (?:locked|busy)\b|\bsqlite_(?:busy|locked)(?:_[a-z]+)*\b/i.test(message)) return "database_locked";
   if (/\b(?:no such table|no such column|sqlite_schema)\b/i.test(message)) return "database_schema";
   if (

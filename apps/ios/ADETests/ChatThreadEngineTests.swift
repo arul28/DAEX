@@ -229,8 +229,6 @@ final class ChatThreadEngineTests: XCTestCase {
       hasOlderHistory: hasOlder,
       tailStartOffset: tailStartOffset,
       cursorKind: tailStartOffset == nil ? nil : "byte",
-      turnActive: nil,
-      truncated: false,
       sessionFound: true,
       capturedAt: timestamp(0),
       hostSupportsChatLogV2: v2
@@ -468,10 +466,7 @@ final class ChatThreadEngineTests: XCTestCase {
       events: [approval(5, item: "approval-1"), text(99, "earlier", item: "msg-0", turn: "turn-1")],
       hasMore: false,
       startOffset: 0,
-      historyGeneration: 1,
-      sessionFound: true,
-      unavailable: false,
-      failureMessage: nil
+      historyGeneration: 1
     )))
     let pagedFrame = await engine.flush()
     XCTAssertEqual(pagedFrame?.pendingInputs.map(\.itemId), ["approval-1"])
@@ -634,15 +629,15 @@ final class ChatThreadEngineTests: XCTestCase {
     // Authoritative empty pinnedEvents on sequence resume clears BOTH a stale
     // pre-window pinned card AND a stale unsequenced mirrored child card that
     // arrived via snapshot events and was answered while offline.
-    let unsequencedMirrored = event(nil, [
+    let childBody: [String: Any] = [
       "type": "approval_request",
       "itemId": "unsequenced-mirrored-offline",
       "kind": "tool_call",
       "requestKind": "structured_question",
       "description": "Child question",
-    ], at: 101)
+    ]
     await engine.ingest(snapshot(
-      [user(100, "later", turn: "turn-3"), unsequencedMirrored],
+      [user(100, "later", turn: "turn-3"), event(nil, childBody, at: 101)],
       generation: 1,
       pinned: [approval(5, item: "answered-offline")],
       hasOlder: true
@@ -652,6 +647,17 @@ final class ChatThreadEngineTests: XCTestCase {
       Set(withPinned?.pendingInputs.map(\.itemId) ?? []),
       Set(["answered-offline", "unsequenced-mirrored-offline"])
     )
+
+    let id = "unsequenced-mirrored-offline"
+    let occurrence = withPinned?.snapshot.pendingInputQueue.occurrenceByItemId[id]
+    XCTAssertNotNil(occurrence)
+    await engine.ingest(snapshot(
+      [], resumed: true, resumeKind: "sequence",
+      pinned: [approval(5, item: "answered-offline"), event(nil, childBody, at: 105)],
+      pinnedAuthoritative: true, hasOlder: nil
+    ))
+    let reconnected = await engine.flush()
+    XCTAssertEqual(reconnected?.snapshot.pendingInputQueue.occurrenceByItemId[id], occurrence)
 
     await engine.ingest(snapshot(
       [],
@@ -664,6 +670,50 @@ final class ChatThreadEngineTests: XCTestCase {
     ))
     let afterResume = await engine.flush()
     XCTAssertEqual(afterResume?.pendingInputs.map(\.itemId), [])
+  }
+
+  func testBatchedReissueIsVisibleAndOldCompletionCannotClearItsDraft() async throws {
+    let id = UUID().uuidString
+    let ask: [String: Any] = [
+      "type": "approval_request", "itemId": id, "kind": "tool_call",
+      "requestKind": "structured_question", "description": "Pick",
+      "detail": ["request": ["kind": "structured_question", "questions": [["id": "q", "question": "Pick"]]]],
+    ]
+    for boundary in [
+      event(2, ["type": "pending_input_resolved", "itemId": id, "resolution": "accepted"]),
+      toolResult(2, item: id),
+      status(2, "started", turn: "turn-2"),
+      event(nil, ["type": "done", "turnId": "turn-1", "status": "failed"], at: 2),
+    ] {
+      let engine = makeEngine()
+      let sequenced = boundary.envelope.sequence != nil
+      await engine.ingest(snapshot([event(sequenced ? 1 : nil, ask, at: 1)]))
+      let original = await engine.flush()
+      XCTAssertEqual(original?.pendingInputs.map(\.itemId), [id])
+      let first = try XCTUnwrap(original?.snapshot.pendingInputQueue.occurrenceByItemId[id])
+      var overlays = liveOverlays()
+      overlays.answeredOccurrenceByItemId[id] = first
+      _ = await engine.setOverlays(overlays)
+      let hidden = await engine.flush()
+      XCTAssertEqual(hidden?.pendingInputs, [])
+      await engine.ingest(.live([boundary, event(sequenced ? 3 : nil, ask, at: 3)]))
+      let reopened = await engine.flush()
+      XCTAssertEqual(reopened?.pendingInputs.map(\.itemId), [id])
+      let second = try XCTUnwrap(reopened?.snapshot.pendingInputQueue.occurrenceByItemId[id])
+      XCTAssertNotEqual(second, first)
+
+      let draft = WorkQuestionDraftStore.Snapshot(freeform: ["q": "No"])
+      defer {
+        WorkQuestionDraftStore.clear(id, occurrence: first)
+        WorkQuestionDraftStore.clear(id, occurrence: second)
+      }
+      WorkQuestionDraftStore.save(draft, for: id, occurrence: first)
+      XCTAssertEqual(WorkQuestionDraftStore.load(id, occurrence: first), draft)
+      XCTAssertNil(WorkQuestionDraftStore.load(id, occurrence: second))
+      WorkQuestionDraftStore.save(draft, for: id, occurrence: second)
+      WorkQuestionDraftStore.clear(id, occurrence: first)
+      XCTAssertEqual(WorkQuestionDraftStore.load(id, occurrence: second), draft)
+    }
   }
 
   // MARK: - 8. Resolution for an approval not in the window
@@ -863,6 +913,10 @@ final class ChatThreadEngineTests: XCTestCase {
     await store.flush()
 
     let engine = makeEngine(store: store)
+    var overlays = liveOverlays()
+    overlays.summary.isLead = true
+    overlays.visibleTimelineCount = 5
+    _ = await engine.setOverlays(overlays)
     await engine.loadCache(firstSliceEvents: 5, fullEvents: 5)
     let first = await engine.flush()
     XCTAssertEqual(messages(first).count, 5)
@@ -872,6 +926,15 @@ final class ChatThreadEngineTests: XCTestCase {
     XCTAssertEqual(added, 10)
     let frame = await engine.flush()
     XCTAssertEqual(messages(frame).count, 15)
+    XCTAssertEqual(frame?.presentation.timelineLastId, first?.presentation.timelineLastId)
+    XCTAssertEqual(frame?.presentation.visibleEntries.count, 15)
+
+    // A racing full cache read must not overwrite a fresher host row.
+    await engine.ingest(snapshot([user(20, "updated", turn: "t20")], hasOlder: true))
+    await engine.ingest(.cached(meta: nil, events: rows.map(stored)))
+    let reloaded = await engine.flush()
+    XCTAssertEqual(messages(reloaded).count, 20)
+    XCTAssertEqual(texts(reloaded).last, "user:updated")
   }
 
   /// A chat left up in its history opens on that row, although the row is past
@@ -1195,20 +1258,12 @@ extension ChatThreadEngineTests {
       ChatThreadSnapshotInput(
         sessionId: sessionId,
         events: [text(10, "mid-turn reply", turn: "t1")],
-        pinnedEvents: [],
-        pinnedEventsAuthoritative: false,
-        resumed: false,
-        resumeKind: nil,
-        gap: false,
-        historyGeneration: nil,
         hasOlderHistory: true,
         tailStartOffset: 5_000,
         cursorKind: "byte",
-        turnActive: nil,
         truncated: true,
         sessionFound: true,
-        capturedAt: timestamp(0),
-        hostSupportsChatLogV2: false
+        capturedAt: timestamp(0)
       ),
       key: key
     )
@@ -1404,7 +1459,10 @@ private func chatThreadFramePresentationMismatch(
   if frame.transcriptIndicatesActiveTurn != full.transcriptIndicatesActiveTurn { return "frame.transcriptIndicatesActiveTurn" }
   let canonical = full.pendingInputQueue.resolved(hostPendingInputItemId: summary.pendingInputItemId)
   if frame.canonicalPendingInputs != canonical { return "canonicalPendingInputs" }
-  let pending = canonical.filter { !overlays.optimisticallyAnsweredInputIds.contains($0.itemId) }
+  let pending = canonical.filter { item in
+    guard let hidden = overlays.answeredOccurrenceByItemId[item.itemId] else { return true }
+    return full.pendingInputQueue.occurrenceByItemId[item.itemId] != hidden
+  }
   if frame.pendingInputs != pending { return "frame.pendingInputs" }
   let steers = mergeWorkPendingSteers(optimistic: overlays.optimisticPendingSteers, canonical: full.pendingSteers)
   if frame.pendingSteers != steers { return "frame.pendingSteers" }

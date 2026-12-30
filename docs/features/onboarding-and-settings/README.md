@@ -286,10 +286,13 @@ Renderer components are under `renderer/components/`.
 - Voice: `VoiceSettingsSection.tsx`, `VoiceConversationSection.tsx`,
   `DictationSection.tsx`.
 - Providers: `ProvidersSection.tsx`, `providers/ProviderDetailPage.tsx`,
-  `providers/accounts/` (Accounts panel), `providers/keys/` (API keys,
+  `providers/connections/` (`ApiConnections.tsx` lists keys,
+  `ApiConnectionDialog.tsx` edits them, `ConnectionComputers.tsx` controls access),
+  `providers/accounts/` (accounts and defaults in `ConnectionRows.tsx`), `providers/keys/` (API keys,
   OpenCode custom providers; field specs in `providerKeySpecs.ts`),
   `providers/ProviderContextPanel.tsx`, `PiProvidersPanel.tsx`,
-  `OAuthConnectModal.tsx`, `providers/SignInMethodRows.tsx`,
+  `providers/opencode/` (OpenCode's services, accounts and sign-ins),
+  `providers/SignInMethodRows.tsx`,
   `providers/cliTools.ts`.
 - Integrations: `integrations/` (`IntegrationsHome.tsx`,
   `ComposioAppPage.tsx`, `VendorMcpAppPage.tsx`, `MacAppDetailPage.tsx`,
@@ -596,13 +599,14 @@ is lit (`*like this*`), one or two sentences, a button that runs a DAEX Tip's
 "Try it" (or rings a settings card), and either a screen recording (an `.mp4`
 with a still for reduce motion) or one picture of the app's real screens
 (1600x1120 by default) floating on a tilt. Up to three callouts (each one thing
-the feature does) land on the picture's edges, and a scout can peek over it.
+the feature does) land on the picture's edges, and a scout can peek over it, or
+a live character float at its corner (the Leads page's own avatar).
 Never draw a screen: show the real feature, and use made-up data only inside
 it. A feature that is a number, spans several computers or apps, or lives
 outside the window draws a scene instead (`pages/whatsNewScenes.tsx`: DAEX
 against other apps on a published benchmark with each app's own mark, a grid
-of small features, an app going from any computer onto an iPhone, one chat's
-run across your computers, the AI apps that sign in to DAEX MCP, the MacBook
+of small features, a text thread with a scout, an app going from any computer
+onto an iPhone, one chat's run across your computers, the AI apps that sign in to DAEX MCP, the MacBook
 notch). Numbers come from real measurements only, and logos are the makers'
 own.
 
@@ -613,22 +617,46 @@ stepped transforms only and stop while the window is behind others.
 - **Once per page per account**, keyed by `id`: a local copy and the account
   setting `announcements.seen` merge across devices
   (`shared/announcementsSeen.ts`). Use a new `id` to reshow.
-- **When**: inside a project, a few seconds after it opens, with no dialog,
-  setup or tour, after onboarding ended on an earlier launch, and only when the
-  unasked budget allows. A page older than the account or than 21 days never
-  shows by itself. After an update this computer installed, up to two unseen
-  pages then the release notes show after the splash. Only a showing with
-  pages spends the unasked budget, when it opens; the release notes alone do
-  not. While it waits for a quiet moment it holds the budget in memory
+- **When**: once per update, at most two of the pages it brought. After an
+  update the person installed here, they show after the splash, then the release
+  notes. After an automatic one, they show inside a project, a few seconds after
+  it opens, with no dialog, setup or tour, after onboarding ended on an earlier
+  launch, and only when the unasked budget allows; an automatic update without
+  new pages opens nothing. Any window that opened since a page arrived (Help and
+  the update pill too) was its one chance: a page left over stays in Help >
+  What's new. A page older than the account or than 21 days never shows by
+  itself. A page whose feature depends on the account (`available`) is unknown
+  until the account answers, which is not the same as not there: it is not
+  shown, and a window that opens meanwhile holds its chance for the next
+  version (`heldStore`), never for a second window in this one, and for 21 days
+  at most. That next window follows the same rule: a held page behind two newer
+  ones has had its turn and stays in Help. It stays held while another account
+  that lacks the feature uses this computer or phone. An answer belongs to one
+  account and goes with it. Only a showing with pages spends the unasked budget,
+  when it opens; the release notes alone do not. While it waits for a quiet moment it holds the budget in memory
   (`holdUnasked`), so no tip takes the day first and a quit spends nothing.
+- **One window at a time**: two windows ready at the same moment cannot both open
+  it by themselves (`claimShowing`, a Web Lock).
 - **Not over writing**: it waits while a focused field holds text, an IME
   composition is open, or a focused terminal was typed in within the last
   minute. A terminal an agent works in stays focused for hours, so focus alone
   does not hold it.
 - A self-opening showing waits for its first page's code to load, so the window
-  never opens empty. Help > What's new shows every page at once.
-- **iPhone**: `apps/ios/ADE/App/WhatsNew.swift` has its own few pages, for what
-  matters on a phone.
+  never opens empty. Help > What's new shows every page at once; it asks for the
+  scout texting answer each time, and again while an account answer is missing,
+  and the page joins the open list when it comes. Opened
+  while the after-update showing still waits, it takes its place: the update's notes are the last page and closing it puts the notice away.
+- **iPhone and iPad**: `apps/ios/ADE/App/WhatsNew.swift` has the same pages, ids
+  and order, with phone copy; `check-repo-invariants.mjs` fails when the two
+  lists differ, so add a page to both. `WhatsNewSheet.swift` is the full-screen
+  window: words over the picture where the screen is tall, beside it where it
+  is wide, sized from the space and never from the device. A picture is a real
+  screen of the app (1206 × 2622, from `-adePreviewScreen`), or a scene drawn in
+  `WhatsNewScenes.swift`. It opens by itself on the Hub once per app update that
+  brings pages, two at most, never on a new install (`WhatsNewSeen`); Settings >
+  General opens them all. A page the account has not answered for is held and
+  joins the open list as on desktop (`WhatsNewLiveSheet`). What a phone has shown stays on that phone. Check it
+  with `-adePreviewScreen whats-new -adePreviewPage <id>`.
 
 ### The agree line and the privacy policy notice
 
@@ -713,8 +741,11 @@ interruptions: the toast is bound by the budget, not by the count.
 Everything DAEX shows unasked (What's new opening by itself, tip cards,
 "Found" toasts, surveys, situational suggestions) shares one budget
 (`renderer/onboarding/unaskedBudget.ts`): at most one per 20 hours, nothing in
-a new account's first three days. A suggestion is not held back by it, but
-spends it; only in the account's first seven days does a suggestion also wait
+a new account's first three days. One exception: What's new after an update the
+person installed opens without checking the budget, and spends it only when it
+brings catalogue pages; the release notes alone spend nothing. What's new inside
+a project checks it before it opens, and spends it. A suggestion is not held
+back by it, but spends it; only in the account's first seven days does a suggestion also wait
 until 20 hours have passed since the last unasked showing. The sidebar nudges (invite, star) have their own schedule
 (`lib/nudgePill.ts`) and wait while the tour runs.
 
@@ -778,10 +809,15 @@ their own value on their own line. A project's value beats a computer's, and
 - **No Save button.** Controls persist on change and flash "Saved".
 - **Search** filters cards by `data-settings-anchor`; Cmd-K has one entry per
   tab and per setting from the same manifest.
-- **The web** reads each entry's `web` scope. Secrets, providers, GitHub
+- **The web** reads each entry's `web` scope. Local secrets, GitHub
   credentials, dictation, the CLI installer, auto-updates, storage, session
   lifecycle and lane templates are `hidden` there. `webOnly` entries (the
-  **AI accounts** card, the Passwords notice) show only on the web.
+  Passwords notice, for example) show only on the web.
+  `hidden` means the save has nowhere to go, not that no card is drawn: check
+  the web adapter before you change it. A `webNeedsGithubRepo` card is
+  offered only for an open project with a GitHub repository (`useWebProject`).
+  MCP server links open the Connect apps home, because the
+  MCP servers page is empty on the web (`openIntegrationFromUrl`).
 - **One value per computer**: theme and its schedule, background, fonts, zoom,
   terminal text, reduce motion, Focus grid size, top-bar buttons and the
   capture-gesture switch. Each is kept on the
@@ -833,8 +869,13 @@ the account holds stays, on a DAEX Cloud pin (`useAccountProjectPage`):
   ([linear-integration](../linear-integration/README.md#connect-and-disconnect));
   GitHub shows this computer's own sign-in over the machine route. With copies
   online it uses this computer's copy first, not a saved pick.
-- **Disk space** and, on DAEX Web, Lanes & pull requests show only the notice. The
-  web's Linear and Jira pages show the status and dim the changes.
+- **Disk space** on desktop offers this computer and other reachable copies.
+  A disk warning opens **Whole computer** on the computer that measured the
+  pressure. Only picking a copy changes the saved preference. Without a copy
+  here, the local page shows free space and read-only sizes of other available
+  local projects. On the web, Disk space shows the notice.
+- On DAEX Web, Lanes & pull requests shows only the notice. The web's Linear
+  and Jira pages show the status and dim the changes.
 
 ### Settings with no project
 
@@ -999,6 +1040,58 @@ the global chord (both Cmd on macOS, both Ctrl on Windows); see
 
 ## Providers
 
+### Account API connections
+
+**Settings → Providers → API keys** lists account connections alongside the
+agents’ own keys. Desktop and hosted web use `ApiConnectionEditor.tsx` from
+both this list and provider pages. On iPhone, `SettingsApiConnections.swift`
+and `ApiConnectionsStore.swift` manage account connections without a running
+computer. Managing an agent’s native key on iPhone needs a connected host.
+
+**Add API key** starts with provider search, then the key source, **Agents**
+and **Models**. iPhone groups agents and models on one screen. The selected
+agents determine which catalogs to request. OpenRouter can return different
+lists for Claude Code and Codex. Keep those restrictions per agent
+(`modelsByHarness`), even when OpenCode also requests the full catalog.
+A model nickname leaves the wire ID unchanged. Azure uses deployment names.
+
+The account directory probes public HTTPS endpoints without starting a
+computer. A model test sends a short, potentially billable request. Localhost
+probes run on the desktop that hosts the server. Elsewhere, enter the IDs.
+A linked key uses known models or manual IDs. Test it on its own provider page.
+
+**Manage** edits a connection, including its allowed agents and models.
+Changing the API address or format requires fresh credentials. An older row
+without `harnesses` belongs to OpenCode alone. An empty list enables no agent.
+See [agent routing](../chat/agent-routing.md#api-connections) for compatibility.
+
+Three independent checks govern use of a saved key.
+
+1. **Where** limits which computers can receive the credential. New hosted
+   keys default to all computers, including future ones and DAEX Cloud.
+   Kept-separate computers are excluded. A key created on one of them stays
+   there. Localhost requires the server’s own computer. Editing a restricted
+   key preserves its list unless the person changes it.
+2. **Access** on desktop and web sets which agents can start new sessions
+   with that key on one computer. The agent page exposes the same choice on
+   iPhone. All Cloud computers share one target. Disabling an agent here
+   leaves its existing chats and default intact. It cannot widen **Where**.
+3. **Make default** chooses the account or key for an agent on a target.
+   A remembered selection under one provider tab is independent of that
+   default. A missing, disabled, changed or conflicting default needs a
+   decision. The person confirms [Cloud billing](../ade-cloud/README.md#api-connections-on-daex-cloud)
+   separately.
+
+The encrypted vault holds either credentials for the endpoint or a link to
+an eligible saved key. **Use in other agents** links the native OpenAI,
+Anthropic or Gemini key, or a Pi OpenRouter key, to compatible agents. A
+link keeps the original endpoint and can only narrow the original scope.
+Deleting it leaves the original key alone. Replacing the original key
+requires a new link. Revoke a key at the provider to invalidate it there.
+
+**Agent presets** save a choice of agent and model. **Project endpoints**
+under OpenCode's advanced options keep the existing project configuration.
+
 `ProvidersSection.tsx` has one page per provider. With one computer it is the
 whole page. With several (`ProvidersPlace`, `SettingsMachineScope.tsx`):
 
@@ -1021,31 +1114,11 @@ A provider's page (`ProviderDetailPage.tsx`) has three parts, top to bottom:
 2. **The Accounts box**, the one place logins are managed. Each account once,
    with the computers it is on; its dropdown checklist puts it on a computer (for a
    one-login provider, that switches the computer to it) or signs it out there
-   ("Signs in when it's back online" for an offline one). Antigravity's login
-   kept in the OS Keychain, Credential Manager or keyring (which DAEX never
-   reads on its own) is named by agy itself: the status read runs DAEX's pinned
-   `agy login --status` ("Signed in as person@gmail.com (Google OAuth).", about
-   0.2 s, cached per keyring item and sign-in, at most 10 min; no prompt; a
-   Linux keyring's lock is checked again just before agy starts), so
-   the row is the account. A status read waits for agy at most 3 s, and not at
-   all after agy gave no answer for that login; a later answer makes this
-   computer's open pages read again, and an answer about a login a sign-in or
-   sign-out here replaced is dropped (`antigravityStatusEmail.ts`). Such a
-   computer shares the account's row, so unchecking it, or "Sign out
-   everywhere", also signs out its own login there; only that computer does it,
-   never relayed through another. A computer that is off can't be read, so
-   one there stays: the dialog and the result name the computers that are off. On This computer, with no copy in the DAEX account,
-   the row has **Use on other computers**: the one click that reads the item
-   (the row says "macOS asks you to allow it first") and saves it to the
-   account. When agy can't name it (no pinned agy yet, an older DAEX there) the
-   row reads "Signed in, account unknown" and the button is **Show account**.
-   The button is only ever on This computer's row, so a prompt is on the screen
-   in front of the person, and every read that can prompt (this button, "Copy
-   again", DAEX Cloud's Copy, unchecking This computer on a Keychain copy)
-   first asks **Are you at this Mac?** (`keychainPrompt.ts`; a Linux keyring:
-   "this computer"; Credential Manager never prompts, so no dialog). Seeing the
-   account never needs it. "Sign out everywhere", the "last computer with this
-   account" confirm and the browser login import say it in their own dialog.
+   ("Signs in when it's back online" for an offline one).
+   Claude Code, Codex, Antigravity and the providers inside OpenCode sign in
+   separately on each computer.
+   Choose the target above Accounts. Antigravity's Google login stays there,
+   including on DAEX Cloud. Sign out on that computer to remove it.
    Under the rows, a shaded group lists the computers with no account, one row
    per reason ("Not signed in", "Offline") with the computers as chips.
    **Add account** asks which computer the sign-in
@@ -1055,19 +1128,21 @@ A provider's page (`ProviderDetailPage.tsx`) has three parts, top to bottom:
      with usage stay as they are.
    - Grok, Devin, Muse, Copilot, Droid, Kimi: DAEX's CLI sign-in sheet there
      (`switchAccount` when it is signed in with another account).
-   - OpenCode and Pi (one sign-in per model provider): that computer's Details,
-     where their list is.
-   - The rest (Antigravity, Cursor, Qwen): a drawer under the box's header runs
-     the provider's own sign-in on that computer (`part="signin"`), at its form
-     even when signed in (`FreshSignInContext`). Gemini Enterprise is disabled
-     on another computer: Antigravity opens its browser there.
+   - Pi (one sign-in per model provider): that computer's Details, where its
+     list is.
+   - Antigravity uses `agy login` with a local browser callback on Desktop.
+     Another computer, hosted Web, iOS and DAEX Cloud use a Google link and a
+     code pasted into the sign-in sheet. Gemini Enterprise needs a local browser.
+   - Cursor and Qwen open the provider's form under the box's header
+     (`part="signin"`), even when signed in (`FreshSignInContext`).
    With one computer, the button signs in here, and the header has **Sign out**.
 3. **Details on [computer]**: version, models, troubleshooting, the
    provider's settings, compaction, API keys and the starting context, about
    one of the person's own computers (never DAEX Cloud; its page is
    `machine=ade-cloud&provider=X`, opened from its chip). For Claude and Codex
-   it starts with that computer's account choice: **New chats use**, **Smart
-   balance**, **Auto-start 5-hour windows** (`ComputerAccountSettings.tsx`).
+   it starts with that computer's account choice: **New chats use** and, for
+   Claude only, **Smart balance** (`ComputerAccountSettings.tsx`; Smart balance
+   is Claude-only, and Auto-start 5-hour windows is retired for all providers).
    This computer's Details use the page's scope; another computer's run under
    that computer's scope (`ProviderOnComputer`, `MachineRouted`, its pin,
    `part="details"`), so nothing they do lands on This computer; an offline one
@@ -1099,12 +1174,21 @@ sign-in go through `scrubSupportText` (`shared/supportText.ts`): no secrets,
 email addresses or home folder, while the rest of a path stays (`~/.grok`).
 
 - **Sign-in** happens in-app on the owning machine: Claude and Codex through the
-  account sheet, Cursor and Antigravity through their browser sign-ins, Grok,
+  account sheet (on remote computers, DAEX Cloud, and hosted web, through the
+  private sign-in terminal running `claude auth login` or
+  `codex login --device-auth`; on DAEX Cloud, subscription SDK chats are refused
+  for both while Codex can also use a saved `OPENAI_API_KEY`), Cursor through its
+  browser sign-in, [Antigravity](../chat/antigravity-provider.md#sign-in)
+  through a local browser callback or a pasted code as above, Grok,
   Devin, Muse, Copilot, Droid and Kimi through `agentCliLoginRunner.ts`, Pi in
-  `PiProvidersPanel.tsx` (DAEX stores nothing typed into a Pi prompt), OpenCode
-  subscriptions in `OAuthConnectModal.tsx` (settles on
-  `onOpencodeOAuthStatus`, no polling; for another machine this computer
-  [takes the browser's way back](../remote-runtime/README.md#provider-sign-ins-on-another-machine)).
+  `PiProvidersPanel.tsx` (DAEX stores nothing typed into a Pi prompt).
+  For third-party accounts inside OpenCode, desktop listens for
+  `onOpencodeOAuthStatus` and can [forward a browser callback](../remote-runtime/README.md#provider-sign-ins-on-another-machine)
+  to the selected machine. DAEX Web and iPhone poll `ai.opencodeOAuthStatus`
+  and disable methods that require a local callback.
+  For Antigravity on DAEX Cloud, you can also save a Gemini API key
+  (`GEMINI_API_KEY`) under API keys. Cloud uses the Google login unless the
+  person chooses the key or enables it for new Cloud chats.
   On DAEX Cloud, Qwen Code signs in with
   a DashScope key (`shared/cloudSignIns.ts`). A Qwen subscription (Qwen
   Account with Subscription, Plus or Pro) signs in only in Qwen's own `/auth`
@@ -1136,15 +1220,27 @@ email addresses or home folder, while the rest of a path stays (`~/.grok`).
   required", "No access token available", a 401) flips the provider to "Sign
   in needed" on that machine at once, also when the agent ends the turn
   normally and only its log says so (Kimi).
+- **Codex accounts** use the workspace ID when available, so two workspaces
+  under one email retain separate quotas. For a keyring login, DAEX asks
+  Codex for the profile through `account/read` in that account’s home
+  (`providerAccountIdentity.ts` and `codexAppServerRpc.ts`).
 - **Plan names** are the vendor's: Claude's comes from the `planDisplayName`
   Claude Code saves in `.claude.json` (shown `Claude <name>`, as Claude Code
   does), falling back to the subscription slug
   (`providerAccountIdentity.ts`).
-- **OpenCode** groups subscriptions, API provider keys, a searchable provider
-  list from models.dev, local model servers (LM Studio, Ollama) and custom
-  providers (`ai.customProviders`, `ai.customModelSlugs`). The opencode.ai
-  sign-in is copied to DAEX Cloud and other computers without its refresh
-  token ([OpenCode's sign-in](../ade-cloud/README.md#sign-ins-in-the-account-vault)).
+- **OpenCode** shows **Plans** for the selected computer. **Zen Free** needs
+  no sign-in. **Go** uses a subscription and **Zen** charges the Console
+  balance per use. **Connect OpenCode** opens the Console key editor
+  under **API keys**. One key can serve both paid options.
+  **Connected** means the account has a key. Check computer access and
+  selected models separately. DAEX cannot infer a Go subscription from
+  the key. DAEX Free Models are separate.
+- **Other providers** lists the model providers inside OpenCode. Each can
+  have several accounts on a computer, with one active across projects.
+  [Account changes](../chat/opencode-integration.md#accounts-and-cloud-logins)
+  that affect billing are blocked while the provider is in use. The page
+  also offers local model servers (LM Studio, Ollama) and custom providers
+  (`ai.customProviders`, `ai.customModelSlugs`).
 - **Background helpers** (names, idle status lines) use one cheap model per
   provider (`shared/backgroundUtilityModel.ts`): Haiku 5.5 low for Claude,
   GPT-6 Luna low for Codex, Composer 2.5 for Cursor, else the session's own
@@ -1157,8 +1253,16 @@ email addresses or home folder, while the rest of a path stays (`~/.grok`).
 ### Provider accounts
 
 A machine can hold several Claude and several Codex logins. Each is a config
-directory selected at launch by `CLAUDE_CONFIG_DIR` or `CODEX_HOME`. Other
-providers have one identity per machine.
+directory selected at launch by `CLAUDE_CONFIG_DIR` or `CODEX_HOME`.
+OpenCode manages accounts per integration on that computer.
+
+Claude Code and Codex manage sign-in separately on each computer. For a remote
+computer or DAEX Cloud, choose it in Settings and finish `claude auth login` or
+`codex login --device-auth` in its private sign-in terminal (never ask for the
+code in chat). Codex can also use a saved `OPENAI_API_KEY` for API-billed
+routes. On DAEX Cloud a Claude or ChatGPT/Codex subscription requires a CLI
+session. **Run locally + Cloud** keeps the chat on your computer and lets it
+offload work.
 
 - **Registry**: the brain owns `provider-instances.json` in the machine DAEX
   home. It is not a SQLite table, because every table with a primary key
@@ -1176,11 +1280,11 @@ providers have one identity per machine.
   list|add|remove|default`.
 - **Removing** signs the account out first and forgets it; its folder stays.
   The machine's own login and the current default refuse removal.
-- **Per-provider settings** (`smartBalance`, `autoStartWindows`) live in the
-  same file, default off. Smart balance picks the account with the most weekly
-  room relative to its reset, gated on five-hour room
-  (`main/services/usage/accountBalance.ts`). A running chat stays on its
-  account; at a usage limit it moves.
+- **Per-provider settings** (`smartBalance`) live in the same file, default off.
+  Smart balance is Claude-only (retired for Codex; `autoStartWindows` is retired
+  for all providers) and picks the account with the most weekly room relative to
+  its reset, gated on five-hour room (`main/services/usage/accountBalance.ts`).
+  A running chat stays on its account; at a usage limit it moves.
 - **Per-account settings** (... menu): auto-compact override, Claude's subagent
   and main prompt cache TTL (`claudeAccountPromptCacheEnv` sets
   `CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL` / `CLAUDE_CODE_PROMPT_CACHE_TTL`; not
@@ -1206,28 +1310,40 @@ providers have one identity per machine.
   login there changed. A different login in that home is listed as usual.
   **Use again** (one line under that computer's Accounts list,
   `restoreOwnLogin`) undoes it and drops the empty account if it is still
-  empty. For Codex, the account setting `providerLogins.removedOwn` (codes
-  only) keeps any computer from copying it into the account, the origin's old
-  copy leaves by the absence rule, and copies the sync down wrote on other
-  computers are removed.
-- **Add account** creates the account and runs `provider_instances.loginStart`;
-  the sheet polls `loginStatus`. For another machine and hosted web, Codex
-  uses `--device-auth` so the browser need not reach a localhost port.
-- Hosted web hides provider pages but shows the web-only **AI accounts** card
-  with the same panel for Claude and Codex.
+  empty. DAEX never copies Codex logins to the account vault
+  (`retireCodexCopies` removes legacy vault copies only); local Codex accounts
+  stay on their own computer.
+- **Add account** creates the account and signs it in: on remote computers,
+  DAEX Cloud, hosted web, and iPhone, Claude and Codex run the private terminal
+  sign-in (`pty.authTerminal`; file-store Codex homes stage
+  `codex login --device-auth` in a private auth home, while OS keyring/`auto`
+  homes run in the account's own home only when no saved keyring login exists
+  and refuse when an existing keyring login would be revoked) with an optional
+  API-key save path. Locally on Desktop, `provider_instances.loginStart` runs
+  the host login directly (and remains available on the host for older clients).
+- Hosted Web keeps the Providers overview visible when a computer disconnects.
+  Open Claude Code to choose a computer or Codex to manage accounts on the
+  connected computer. iPhone uses a computer picker inside both providers.
+  Sleeping Cloud computers show status only.
 
 ### API keys
 
-Every provider page has an **API keys** panel: label, exported variable, masked
+Desktop provider pages also have a local **API keys** panel: label, exported variable, masked
 tail, source (Local store, Environment, Project config). Only Local store rows
 can be replaced or deleted. The add sheet asks only for fields the harness reads
 (`settings/providers/keys/providerKeySpecs.ts`).
 
-- **One key store**: the account vault kind `provider_api_key` holds every key
-  for every computer and DAEX Cloud. Names are `<provider>` for the default and
+- **Provider keys**: the account vault kind `provider_api_key` holds provider keys
+  for the account. Each computer and DAEX Cloud can use a native key
+  (OpenAI, Anthropic, Gemini) only within its saved scope. Names are `<provider>` for the default and
   `<provider>#<credentialId>` for others (`credentialStorageKey`,
   `main/services/ai/apiKeyStore.ts`). A DAEX Cloud key goes to
   `<provider>#ade-cloud` when the default holds a different key.
+- **Use this key for new Cloud chats**: a per-key setting, off by default even
+  for a key saved earlier. It lets a fresh interactive DAEX Cloud chat start on
+  that key. It never applies to agents, retries, switches, restores, automations,
+  Scouts or CLI launches, and the personal `useWhenSignedOut` setting does not
+  apply on Cloud. See [DAEX Cloud](../ade-cloud/README.md).
 - **This computer only**: a local key the account lacks is tagged so; saving it
   again while signed in moves it to the account.
 - `ai.api_credentials.index.v1` stores labels, endpoints and masked tails,
@@ -1318,7 +1434,9 @@ to the next chat or terminal started there.
   GitHub** opens Add project even when disconnected. A public URL can work
   without a login. **Connect GitHub** opens the account server's
   [Install & Authorize flow](../../../apps/account-directory/README.md#github-app-sign-in).
-  Free access can still require [verification](../ade-cloud/README.md#free-access-without-github).
+  DAEX Cloud Free starts without GitHub while the gate is open (optional
+  verification raises limits, and the safety switch can close unverified
+  admission; see [Free access without GitHub](../ade-cloud/README.md#free-access-without-github)).
 - **The DAEX GitHub App** (`github/GitHubAppInstallPanel.tsx`,
   `app/IntegrationBanners.tsx`, `renderer/lib/githubIntegrationStatus.ts`) has
   two axes: the account token (`valid` / `blocked` / `needs_reauth` /
@@ -1416,8 +1534,9 @@ by itself. Settings -> Deleted & Archived, `daex archive` and a weekly desktop
 banner read `archive.list` / `archive.summary`.
 
 - **Delete is the person's alone**: `archive.delete` is `ADE_ACTION_USER_ONLY`,
-  `archive.restore` is `ADE_ACTION_CTO_ONLY`. Deleting a lane keeps its branch;
-  a dirty worktree needs a confirmed forced delete.
+  `archive.restore` is `ADE_ACTION_CTO_ONLY`. In Settings a lane is deleted in
+  the same window as everywhere ([lanes](../lanes/README.md)); the action
+  itself keeps the branch, and a dirty worktree needs a forced delete.
 - **The reminder asks, never acts** (`app/useArchiveReminderBanner.tsx`): at
   most once per project per `ARCHIVE_REMINDER_INTERVAL_MS` (a week), when
   something passes the machine's "Free up space after" (14 days by default).

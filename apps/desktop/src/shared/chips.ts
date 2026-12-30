@@ -37,8 +37,10 @@ import { formatChatMentionToken, parseChatMentions, parsePersonMentionId } from 
 import { parseAttachmentTokens, type AttachmentLabelKind } from "./attachmentLabels";
 import { looksLikeAdeDeeplink, parseDeeplink, type DeeplinkTarget } from "./deeplinks";
 import { openPlaceById } from "./openPlaces";
-import { settingsEntryById, settingsEntryLabel } from "./settingsManifest";
+import { resolveSettingsLink, settingsLinkLabelPath } from "./settingsManifest";
 import { getModelById, resolveProviderGroupForModel } from "./modelRegistry";
+import { decodeMentionConnection, isMentionConnection } from "./mentionConnection";
+import { decodeOpenCodeRegistryId } from "./opencodeProviders";
 import { modelMentionChipLabel, parseModelMentions, type ModelMention } from "./modelMentions";
 import { cloudMentionChipLabel, parseCloudMentions, type CloudMention } from "./cloudMentions";
 import { findSmartLinks, type SmartLinkPreview } from "./smartLinks";
@@ -224,14 +226,19 @@ export function chipFromMention(mentionKind: ChatMentionKind, id: string, label?
  * knows the model, and the last segment of the id when it does not.
  */
 export function chipFromModelMention(mention: ModelMention, token: string): Chip {
-  const descriptor = getModelById(mention.modelId);
-  const displayName = descriptor?.displayName
-    ?? mention.modelId.split("/").pop()
-    ?? mention.modelId;
+  const pick = decodeMentionConnection(mention.modelId);
+  const id = pick?.modelId ?? mention.modelId;
+  // A direct key can share a raw id with an unrelated registry model.
+  // Never display the encoded machine, account or revision as a label.
+  const direct = pick?.id.startsWith("api:");
+  const descriptor = direct ? undefined : getModelById(id);
+  const displayName = !pick && isMentionConnection(id) ? "Model unavailable"
+    : direct ? (pick?.harness === "opencode" ? decodeOpenCodeRegistryId(id)?.openCodeModelId ?? id : id)
+    : descriptor?.displayName ?? id.split("/").pop() ?? id;
   return {
     kind: "model",
     token,
-    label: modelMentionChipLabel(mention, displayName, descriptor ? resolveProviderGroupForModel(descriptor) : null),
+    label: modelMentionChipLabel(mention, displayName, pick?.harness ?? (descriptor ? resolveProviderGroupForModel(descriptor) : null)),
     source: { origin: "model", mention },
   };
 }
@@ -329,9 +336,9 @@ export function chipFromDeeplinkTarget(url: string, target: DeeplinkTarget): Chi
       // The label is the manifest's path, never anything the agent wrote, so
       // a chip cannot claim to be a setting it is not. The renderer adds the
       // chat machine's name to a Computer page.
-      const entry = settingsEntryById(target.entryId);
-      if (!entry) return { kind: "ade_link", token: url, label: `${BRAND.NAME} · settings/${target.entryId}`, source };
-      return { kind: "setting", token: url, label: settingsEntryLabel(entry), source };
+      const link = resolveSettingsLink(target.entryId);
+      if (!link) return { kind: "ade_link", token: url, label: `${BRAND.NAME} · settings/${target.entryId}`, source };
+      return { kind: "setting", token: url, label: settingsLinkLabelPath(link).join(" › "), source };
     }
     case "lane-share":
       // An invite link: an address only; the shared lanes page decides.
@@ -361,12 +368,11 @@ export function chipFromDeeplinkTarget(url: string, target: DeeplinkTarget): Chi
 }
 
 /**
- * Whether a deeplink names something this build knows. A setting or page id
- * that is not in this build's lists draws no chip: a guessed pointer is worse
- * than plain text.
+ * Whether a deeplink names something this build can open. A place that is not
+ * in this build's list draws no chip: a guessed pointer is worse than plain
+ * text. An unknown setting does open: Settings says it was not found.
  */
 export function isKnownDeeplinkTarget(target: DeeplinkTarget): boolean {
-  if (target.kind === "settings") return settingsEntryById(target.entryId) != null;
   if (target.kind === "open") return openPlaceById(target.place) != null;
   return true;
 }

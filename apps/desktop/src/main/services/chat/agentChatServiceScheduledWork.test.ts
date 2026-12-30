@@ -500,7 +500,7 @@ describe("createAgentChatService", () => {
       expect(sendToSession).toHaveBeenCalledWith({
         sessionId: "cli-scheduled",
         text: "Check CI and report the result.",
-      });
+      }, { scheduledWake: expect.objectContaining({ kind: "wakeup", scheduleId: created.item.id }) });
       expect(logger.info).toHaveBeenCalledWith(
         "agent_chat.cli_child_spawn_parent_gone",
         expect.objectContaining({
@@ -559,14 +559,7 @@ describe("createAgentChatService", () => {
       // The main turn's end, not the end of its background agents: those keep
       // the strict check (restarts, moves) false the whole time.
       let mainTurnEnded = false;
-      const sendToSession = vi.fn(async () => ({
-        ptyId: "pty-cli-busy",
-        sessionId: "cli-busy",
-        pid: 42,
-        session: null,
-        resumed: false,
-        reusedExistingRuntime: true,
-      }));
+      const sendToSession = vi.fn(async () => ({ sessionId: "cli-busy", resumed: false }));
       const { service, sessionService } = createService({
         db: scheduledWork.db,
         ptyService: {
@@ -580,11 +573,7 @@ describe("createAgentChatService", () => {
           sendToSession,
         },
       });
-      sessionService.create({
-        sessionId: "cli-busy",
-        laneId: "lane-1",
-        toolType: "claude",
-      });
+      sessionService.create({ sessionId: "cli-busy", laneId: "lane-1", toolType: "claude" });
       await service.createScheduledWork({
         sessionId: "cli-busy",
         cron: "1 * * * *",
@@ -596,7 +585,15 @@ describe("createAgentChatService", () => {
       expect(sendToSession).not.toHaveBeenCalled();
       expect(scheduledWork.readState()?.schedules[0]?.status).toBe("scheduled");
 
+      const question = service.requestChatInput({ chatSessionId: "cli-busy", title: "Build", body: "Continue?" });
       mainTurnEnded = true;
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(sendToSession).not.toHaveBeenCalled();
+      expect(scheduledWork.readState()?.schedules[0]?.status).toBe("scheduled");
+
+      const [card] = service.listPendingInputs({ sessionId: "cli-busy" }).requests;
+      await service.respondToInput({ sessionId: "cli-busy", itemId: card!.requestId, decision: "decline" });
+      await question;
       await vi.advanceTimersByTimeAsync(20_000);
       expect(sendToSession).toHaveBeenCalledOnce();
       expect(scheduledWork.readState()?.schedules[0]?.status).toBe("done");
@@ -661,7 +658,14 @@ describe("createAgentChatService", () => {
       let streamCall = 0;
       let releaseBusySend!: () => void;
       const busySendGate = new Promise<void>((resolve) => { releaseBusySend = resolve; });
-      const send = vi.fn(async () => { await busySendGate; });
+      // The provider can send a warmup while the foreground route is being checked.
+      const prompt = "Keep working through the backstop deadline.";
+      let sendingPrompt = false;
+      const send = async (message: unknown) => {
+        if (typeof message !== "string" || !message.includes(prompt)) return;
+        sendingPrompt = true;
+        await busySendGate;
+      };
       const stream = vi.fn(() => (async function* () {
         streamCall += 1;
         if (streamCall === 1) {
@@ -686,15 +690,8 @@ describe("createAgentChatService", () => {
         provider: "claude",
         model: "sonnet",
       });
-      const foregroundTurn = service.runSessionTurn({
-        sessionId: session.id,
-        text: "Keep working through the backstop deadline.",
-      });
-      await waitForFakeTimerCondition(
-        () => send.mock.calls.length > 0,
-        "the foreground Claude send to start",
-      );
-      expect(send).toHaveBeenCalled();
+      const foregroundTurn = service.runSessionTurn({ sessionId: session.id, text: prompt });
+      await waitForFakeTimerCondition(() => sendingPrompt, "the foreground Claude send to start");
       expect(service.hasActiveWorkloads()).toBe(true);
       const options = vi.mocked(claudeSdkCreateSessionCompat).mock.calls.at(-1)?.[0] as {
         hooks?: Record<string, Array<{ hooks: Array<(input: unknown) => Promise<unknown>> }>>;

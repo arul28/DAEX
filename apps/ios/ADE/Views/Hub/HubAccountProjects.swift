@@ -2,7 +2,7 @@ import SwiftUI
 
 // The account's projects on the Hub. The account list says which projects
 // exist; the machines say where each one has a folder and what runs there.
-// A Hub card that a machine already shows (the focused machine's catalog, or
+// A Hub card that a machine already shows (the workspace owner's catalog, or
 // another machine's roster) is matched to its account project; a project no
 // card shows becomes a card of its own, so an account with no computer, or
 // with every computer offline, still lists its projects.
@@ -19,8 +19,9 @@ struct HubAccountCopyRef: Hashable {
 /// A Hub card as the join sees it.
 struct HubAccountJoinCard: Equatable {
   let cardId: String
-  /// `owner/name`, lowercased, only for a github.com origin.
-  let gitHubIdentity: String?
+  /// Its address (`accountProjectIdentities`): `owner/name` on github.com, the
+  /// whole address of a project DAEX hosts, nil for any other origin.
+  let repoIdentity: String?
   let copies: [HubAccountCopyRef]
   /// The account project a machine says the card's folder is a copy of
   /// (newer brains), or the one `HubAccountResolver` found for it.
@@ -34,7 +35,7 @@ struct HubAccountJoin: Equatable {
   var unmatchedProjects: [AccountProject] = []
   /// Cards of repositories that were removed from the account.
   var hiddenCardIds: Set<String> = []
-  /// GitHub repositories a machine shows that the list does not name yet.
+  /// Repositories a machine shows that the list does not name yet.
   var unknownIdentities: Set<String> = []
   /// Cards of a project another card already shows (a second folder of the
   /// same repository): card id -> that project. The Hub lists the project
@@ -82,7 +83,7 @@ func hubJoinAccountProjects(
       join.unknownIdentities.insert("id:\(id)")
     }
     let byCopy = card.copies.lazy.compactMap { index.projectByCopy[$0] }.first
-    let byName = card.gitHubIdentity.flatMap { index.projectByIdentity[$0] }
+    let byName = card.repoIdentity.flatMap { index.projectByIdentity[$0] }
     if let projectId = byCopy ?? byName {
       if claimed.insert(projectId).inserted {
         join.accountIdByCardId[card.cardId] = projectId
@@ -95,7 +96,7 @@ func hubJoinAccountProjects(
       join.hiddenCardIds.insert(card.cardId)
       continue
     }
-    if let identity = card.gitHubIdentity {
+    if let identity = card.repoIdentity {
       if index.removedByIdentity[identity] != nil {
         join.hiddenCardIds.insert(card.cardId)
       } else {
@@ -124,6 +125,19 @@ func accountProjectGitHubIdentities(_ project: AccountProject) -> [String] {
   return identities
 }
 
+/// Every address a project answers to: its github.com names, and the address
+/// of one that DAEX hosts, or hosted before it went to GitHub (an alias).
+/// The account server has the same rule (`projectKeysOf`).
+func accountProjectIdentities(_ project: AccountProject) -> [String] {
+  var identities = accountProjectGitHubIdentities(project)
+  for key in [project.canonicalCloudOrigin ?? ""] + project.aliases {
+    guard let address = hostedRepoIdentity(originUrl: AccountProject.normalizeCloudOrigin(key)),
+          !identities.contains(address) else { continue }
+    identities.append(address)
+  }
+  return identities
+}
+
 /// `repo:<host>/<owner>/<name>` into its parts, host lowercased.
 func accountRepoKeyParts(_ key: String) -> (host: String, owner: String, name: String)? {
   guard key.hasPrefix("repo:") else { return nil }
@@ -139,19 +153,50 @@ func hubGitHubRepoIdentity(originUrl: String?) -> String? {
   return workRepoIdentity(originUrl: originUrl)
 }
 
+/// The whole address of a project that DAEX hosts
+/// (`git.ade-app.dev/p/<slug>`), nil on any other host. Never an `owner/name`:
+/// a GitHub account can be called `p`.
+func hostedRepoIdentity(originUrl: String?) -> String? {
+  guard let host = workRepoHost(originUrl: originUrl), hostedRepoHosts.contains(host),
+        let path = workRepoIdentity(originUrl: originUrl) else { return nil }
+  return "\(host)/\(path)"
+}
+
+private let hostedRepoHosts: Set<String> = ["git.ade-app.dev", "git-dev.ade-app.dev"]
+
+/// The address a roster's origin may match an account project by.
+func hubRepoIdentity(originUrl: String?) -> String? {
+  hubGitHubRepoIdentity(originUrl: originUrl) ?? hostedRepoIdentity(originUrl: originUrl)
+}
+
 /// The lowercase host of a git origin in any common form (`www.` and `ssh.`
 /// of github.com read as `github.com`). A roster's normalized origin
 /// (`github.com/owner/name`, no scheme) names the host first.
 func workRepoHost(originUrl: String?) -> String? {
-  guard let raw = originUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+  guard let rawStr = originUrl, !rawStr.isEmpty else { return nil }
+  let raw: Substring = (rawStr.first?.isWhitespace == true || rawStr.last?.isWhitespace == true)
+    ? Substring(rawStr.trimmingCharacters(in: .whitespacesAndNewlines))
+    : rawStr[...]
+  guard !raw.isEmpty else { return nil }
   let host: String?
-  if raw.contains("://") {
-    host = URL(string: raw)?.host?.lowercased()
+  if let schemeEnd = raw.range(of: "://") {
+    let rest = raw[schemeEnd.upperBound...]
+    let authorityEnd = rest.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? rest.endIndex
+    let authority = rest[..<authorityEnd]
+    let simpleAsciiHost = !authority.isEmpty && authority.utf8.allSatisfy { b in
+      (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 45 || b == 46
+    }
+    if simpleAsciiHost {
+      host = authority.lowercased()
+    } else {
+      host = URL(string: String(raw))?.host?.lowercased()
+    }
   } else if let colon = raw.firstIndex(of: ":") {
     let beforeColon = raw[..<colon]
-    host = beforeColon.split(separator: "@").last.map { String($0).lowercased() }
-  } else if raw.contains("/") {
-    host = raw.split(separator: "/").first.map { String($0).lowercased() }
+    host = beforeColon.split(separator: "@").last.map { $0.lowercased() }
+  } else if let slash = raw.firstIndex(of: "/") {
+    let first = raw[..<slash]
+    host = first.isEmpty ? nil : first.lowercased()
   } else {
     host = nil
   }
@@ -175,16 +220,16 @@ struct HubAccountResolver {
   var accountMachineKey: (String) -> String? = { _ in nil }
 
   /// In order: the id the machine sent (a merged id becomes the project it
-  /// became); the copy table; the GitHub `owner/name` of a live project; then
+  /// became); the copy table; the address of a live project; then
   /// a removed project by a copy it had or by its address (so the join hides
   /// it). Nil when nothing names it.
-  func accountProjectId(fleetKey: String?, checkoutId: String, gitHubIdentity: String?, sentId: String?) -> String? {
+  func accountProjectId(fleetKey: String?, checkoutId: String, repoIdentity: String?, sentId: String?) -> String? {
     if let sentId, !sentId.isEmpty { return mergedTargets[sentId] ?? sentId }
     let copy = fleetKey.flatMap(accountMachineKey).map { HubAccountCopyRef(accountMachineKey: $0, checkoutId: checkoutId) }
     if let copy, let id = projectByCopy[copy] { return id }
-    if let gitHubIdentity, let id = projectByIdentity[gitHubIdentity] { return id }
+    if let repoIdentity, let id = projectByIdentity[repoIdentity] { return id }
     if let copy, let id = removedByCopy[copy] { return id }
-    return gitHubIdentity.flatMap { removedByIdentity[$0] }
+    return repoIdentity.flatMap { removedByIdentity[$0] }
   }
 }
 
@@ -206,7 +251,7 @@ func hubAccountResolver(
       let ref = HubAccountCopyRef(accountMachineKey: copy.machineKey, checkoutId: copy.checkoutId)
       if resolver.projectByCopy[ref] == nil { resolver.projectByCopy[ref] = project.id }
     }
-    for identity in accountProjectGitHubIdentities(project) where resolver.projectByIdentity[identity] == nil {
+    for identity in accountProjectIdentities(project) where resolver.projectByIdentity[identity] == nil {
       resolver.projectByIdentity[identity] = project.id
     }
   }
@@ -215,7 +260,7 @@ func hubAccountResolver(
       let ref = HubAccountCopyRef(accountMachineKey: copy.machineKey, checkoutId: copy.checkoutId)
       if resolver.projectByCopy[ref] == nil, resolver.removedByCopy[ref] == nil { resolver.removedByCopy[ref] = project.id }
     }
-    for identity in accountProjectGitHubIdentities(project)
+    for identity in accountProjectIdentities(project)
     where resolver.projectByIdentity[identity] == nil && resolver.removedByIdentity[identity] == nil {
       resolver.removedByIdentity[identity] = project.id
     }
@@ -334,18 +379,18 @@ struct HubAccountStatusInputs: Equatable {
   var governedByAccount: Bool
   var listPhase: AccountProjectStore.Phase
   var listHasSavedCopy: Bool
-  var focusedState: RemoteConnectionState
-  var focusedDisconnectedByUser: Bool
+  var workspaceLinkState: RemoteConnectionState
+  var workspaceOwnerDisconnected: Bool
   /// "Updating Studio…" while it installs an update.
-  var focusedUpdatingLine: String? = nil
-  var focusedMachineName: String?
-  var focusedLastSeen: String?
-  /// The focused machine is one of the account's ADE Cloud computers: it
+  var workspaceUpdatingLine: String? = nil
+  var workspaceMachineName: String?
+  var workspaceLastSeen: String?
+  /// The workspace owner is one of the account's ADE Cloud computers: it
   /// wakes on its own, so nobody has to start ADE on it.
-  var focusedIsCloud: Bool = false
+  var workspaceLinkIsCloud: Bool = false
   var anyFleetMachineLive: Bool
   var anyFleetMachineConnecting: Bool
-  /// The phone holds a pairing it can reconnect with (primary or fleet).
+  /// The phone holds a pairing it can reconnect with (any connection).
   var hasPairedComputer: Bool
   var accountHasComputers: Bool
   var hasCards: Bool
@@ -359,23 +404,23 @@ func hubAccountNotice(_ inputs: HubAccountStatusInputs) -> HubAccountNotice? {
   if inputs.governedByAccount, inputs.listPhase == .offline, inputs.listHasSavedCopy {
     return .savedProjects
   }
-  if inputs.focusedState == .connected || inputs.anyFleetMachineLive { return nil }
-  if let line = inputs.focusedUpdatingLine { return .updating(line: line) }
+  if inputs.workspaceLinkState == .connected || inputs.anyFleetMachineLive { return nil }
+  if let line = inputs.workspaceUpdatingLine { return .updating(line: line) }
   // Connections establish quietly in the background while project cards stay
   // immediately tappable.
-  if inputs.focusedState == .connecting || inputs.anyFleetMachineConnecting {
+  if inputs.workspaceLinkState == .connecting || inputs.anyFleetMachineConnecting {
     return nil
   }
   // A failed connect names its computer even before the phone saved a
   // pairing (an Open from a project's sheet), so the line matches the header.
-  let failedAttempt = inputs.focusedState == .error && inputs.focusedMachineName != nil
+  let failedAttempt = inputs.workspaceLinkState == .error && inputs.workspaceMachineName != nil
   if inputs.hasPairedComputer || failedAttempt {
     return .noComputerOnline(
-      machineName: inputs.focusedMachineName,
-      lastSeen: inputs.focusedLastSeen,
-      failed: inputs.focusedState == .error,
-      byUser: inputs.focusedDisconnectedByUser,
-      cloud: inputs.focusedIsCloud
+      machineName: inputs.workspaceMachineName,
+      lastSeen: inputs.workspaceLastSeen,
+      failed: inputs.workspaceLinkState == .error,
+      byUser: inputs.workspaceOwnerDisconnected,
+      cloud: inputs.workspaceLinkIsCloud
     )
   }
   // This phone not connected to the account's computers is no problem to
@@ -387,9 +432,9 @@ func hubAccountNotice(_ inputs: HubAccountStatusInputs) -> HubAccountNotice? {
 
 /// Pure: what an empty grid says.
 func hubAccountEmptyKind(_ inputs: HubAccountStatusInputs) -> HubAccountEmptyKind {
-  let computerConnecting = inputs.focusedState == .connecting || inputs.anyFleetMachineConnecting
+  let computerConnecting = inputs.workspaceLinkState == .connecting || inputs.anyFleetMachineConnecting
   guard inputs.governedByAccount else {
-    return inputs.focusedState == .connected ? .machineEmpty : .connecting
+    return inputs.workspaceLinkState == .connected ? .machineEmpty : .connecting
   }
   if !inputs.listHasSavedCopy {
     switch inputs.listPhase {
@@ -520,7 +565,7 @@ struct HubAccountEmptyCard: View {
 /// Native first-run start view for zero-project / zero-computer iPhone accounts:
 /// sits directly on the atmospheric canvas (no nested wireframe card), lists
 /// recent GitHub repos in a native grouped list when connected (1 tap straight
-/// into the focused composer). Without GitHub it leads with a new project,
+/// into the workspace composer). Without GitHub it leads with a new project,
 /// which needs no GitHub, and offers Connect GitHub and a computer below it.
 struct HubGuidedStartCard: View {
   #if DEBUG

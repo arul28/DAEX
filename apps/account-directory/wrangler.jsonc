@@ -109,9 +109,9 @@
   // the owner's switch: only `on` lets a new phone start on Revyl; unset (the
   // default), no new phone is Revyl's (a tester locked to Revyl can't start
   // one), and a Revyl phone already running is still read, billed and
-  // stopped. The order is fixed (phoneRoute.ts `routeOf`): NoMac first, then
-  // Revyl only on a paid plan when NoMac refuses; a free plan's phone is
-  // NoMac's alone. A tester (on the beta list) may pick one provider for their
+  // stopped. The order is fixed (phoneRoute.ts `routeOf`): NoMac first; Revyl
+  // for what only it does, on every plan, and on a paid plan when NoMac
+  // refuses. A tester (on the beta list) may pick one provider for their
   // phones from an ADE beta app. With neither provider able to start phones,
   // the phone reads `off`.
   //
@@ -144,7 +144,7 @@
   // instant `gravity_inference` setting (off | testers | all, starts off) is
   // held under GRAVITY_INFERENCE (unset or `off`: a hard off; `all` reaches
   // non-testers only while `gravity_live` is in force);
-  // GRAVITY_INFERENCE_COUNTRIES (default `US,CA`, where Gravity serves its
+  // GRAVITY_INFERENCE_COUNTRIES (default `US,CA,GB,AU`, where Gravity serves its
   // models); GRAVITY_INFERENCE_BASE (default
   // `https://inference.trygravity.ai/v1`). Left unset in every environment
   // until the owner adds the key and turns it on.
@@ -166,7 +166,7 @@
   // SECRET — OPENROUTER_FREE_MODELS_KEY (DAEX Free Models' paid fallback,
   // src/cloud/freeModelsFallback.ts)
   // OpenRouter's key: a call Gravity's capacity refused goes there instead,
-  // and the models Gravity doesn't host (GPT-6.1 Terra, GPT-6.2 Sol) run only
+  // and the models Gravity doesn't host run only
   // there, within each account's daily bar. Only this Worker holds it. Set out of
   // band, here and with `--env production`; apply
   // migrations/0090_free_models_fallback.sql and 0123_free_models_daily_bar.sql first. Var: the instant
@@ -174,9 +174,9 @@
   // every call the fallback serves there first) is held under
   // FREE_MODELS_FALLBACK (unset or `off`: a hard off). Without the key the
   // fallback is off whatever both say. Instant settings:
-  // `free_models_fallback_account_daily_usd` (one account's day),
+  // `free_models_fallback_account_daily_usd` (Free), `free_models_paid_account_daily_usd` (Plus/Pro/Max),
   // `free_models_fallback_daily_usd` (the owner's warning email, stops nobody),
-  // `free_models_gravity_weight_pct`, `free_models_own_key` (who gets Sol and Terra).
+  // `free_models_gravity_weight_pct`, `free_models_own_key` (who gets the additional models).
   //
   // VAR — PRICING_V3 (the ad price, src/cloud/adPrice.ts)
   // The highest the instant `pricing_v3` setting (off | testers | all, starts
@@ -369,6 +369,8 @@
     // and the two GitHub bases the sign-in calls. The bases are settings so a
     // local run can point at a fake GitHub; leave them at GitHub's own.
     "GITHUB_APP_CLIENT_ID": "Iv23liy35Ed4L0oQODtl",
+    // The "DAEX for Copilot" zero-permission GitHub App (src/copilotGithub/).
+    "COPILOT_GITHUB_APP_CLIENT_ID": "Iv23lifid2BvKkmAL4V0",
     // The "DAEX Upstream" GitHub OAuth app (src/cloud/upstreamGithub.ts). Its secret is
     // UPSTREAM_GITHUB_CLIENT_SECRET; without it GitHub answers only 60 reads an hour.
     "UPSTREAM_GITHUB_CLIENT_ID": "Ov23liyPffe3USKWL8SS",
@@ -415,6 +417,12 @@
     {
       "binding": "CLOUD_CHATS",
       "bucket_name": "ade-cloud-chats"
+    },
+    // Expo Go for cloud iPhones (src/cloud/phoneExpoGo.ts). Populated by
+    // `scripts/publish-expo-go.mjs` (and `.github/workflows/sync-expo-go-r2.yml`).
+    {
+      "binding": "EXPO_GO",
+      "bucket_name": "ade-expo-go"
     }
   ],
   "env": {
@@ -485,8 +493,8 @@
         "STRIPE_DISK_PRICE_ID": "price_1UbMTkPWulQjqSYPQYFuKXln",
         "STRIPE_DISK_METER_EVENT": "ade_cloud_extra_disk_gb_days",
         "CLOUD_PHONE_ACCESS": "all",
-        // Revyl may start phones (owner's yes, 2026-11-23): second, after NoMac,
-        // and only on paid plans (or a tester's own pick).
+        // Revyl may start phones (owner's yes, 2026-11-23): second, after NoMac.
+        // Every plan gets it for what only Revyl does; a paid plan also when NoMac is busy.
         "CLOUD_PHONE_REVYL": "on",
         // Sponsored cards and the Index (src/cloud/gravity.ts): the ceiling of
         // the instant `gravity_ads` setting, which starts off (no row reads
@@ -507,7 +515,7 @@
         // GRAVITY_INFERENCE_KEY is a secret. Countries: where Gravity serves
         // the models (also the default).
         "GRAVITY_INFERENCE": "all",
-        "GRAVITY_INFERENCE_COUNTRIES": "US,CA",
+        "GRAVITY_INFERENCE_COUNTRIES": "US,CA,GB,AU",
         // DAEX as a Gravity advertiser (src/cloud/gravityAdvertiser.ts): `on`
         // sends conversions of accounts a Gravity ad brought, once the secret
         // GRAVITY_ADVERTISER_API_KEY is set (without it nothing is sent).
@@ -528,6 +536,7 @@
         // GitHub App sign-in, restated for the same reason. The two secrets
         // are set with `wrangler secret put … --env production`.
         "GITHUB_APP_CLIENT_ID": "Iv23liy35Ed4L0oQODtl",
+        "COPILOT_GITHUB_APP_CLIENT_ID": "Iv23lifid2BvKkmAL4V0",
         "UPSTREAM_GITHUB_CLIENT_ID": "Ov23liyPffe3USKWL8SS",
         // The only address GitHub sends that app's sign-ins back to is on this host (UPSTREAM_GITHUB_CALLBACK_ORIGIN, src/cloud/upstreamGithubAccount.ts).
         "UPSTREAM_GITHUB_CALLBACK_ORIGIN": "https://account.ade-app.dev",
@@ -563,6 +572,11 @@
         {
           "binding": "CLOUD_CHATS",
           "bucket_name": "ade-cloud-chats-production"
+        },
+        // Expo Go for cloud iPhones (synced daily by `.github/workflows/sync-expo-go-r2.yml`).
+        {
+          "binding": "EXPO_GO",
+          "bucket_name": "ade-expo-go-production"
         }
       ]
     }

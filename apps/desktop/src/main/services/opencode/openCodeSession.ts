@@ -11,7 +11,9 @@ import { ADE_OPENCODE_LAUNCH_ENV } from "../../../shared/cliLaunch";
 import { resolveOpenCodeBinaryPath } from "./openCodeBinaryManager";
 import { pinnedToolNotReadyError } from "../ai/pinnedProviderTools";
 import { readOpenCodeDb } from "./openCodeCredentials";
+import { ensureOpenCodeApiConnectionsForLaunch } from "./openCodeApiConnections";
 import {
+  assertOpenCodeAgentAllowed,
   buildOpenCodeConfig,
   openCodeProfileFor,
   resolveOpenCodeModelRef,
@@ -21,7 +23,7 @@ import {
   sharedOpenCodeProfileFor,
 } from "./openCodeConfig";
 import { acquireOpenCodeServer, type OpenCodeServerLease, type OpenCodeServerOwnerKind } from "./openCodeServer";
-import { providerLoginGate } from "../providerLogins/providerLoginHooks";
+import { resolveOpenCodeLaunchBinding } from "./openCodeLaunchBinding";
 import { BRAND } from "../../../shared/brand";
 
 /**
@@ -59,7 +61,8 @@ function sameRules(a: readonly OpenCodeRule[] | undefined, b: readonly OpenCodeR
 
 /** The user's configured `default_agent` (the last config layer that sets one), else OpenCode's `build`. */
 async function openCodeDefaultAgent(client: OpenCodeClient, directory: string | undefined): Promise<string> {
-  const entries = await client.config.get(directory ? { location: { directory } } : undefined).catch(() => []);
+  // A failed read must be retried before switching away from the saved agent.
+  const entries = await client.config.get(directory ? { location: { directory } } : undefined);
   let agent = "build";
   for (const entry of entries) {
     const value = entry.type === "document" ? entry.info.default_agent?.trim() : undefined;
@@ -105,6 +108,7 @@ export async function applyOpenCodeSessionMode(
 
 export type OpenCodeSessionHandle = {
   lease: OpenCodeServerLease;
+  isolated: boolean;
   client: OpenCodeClient;
   sessionId: string;
   directory: string;
@@ -133,28 +137,46 @@ export class OpenCodeSessionInPersonalStoreError extends Error {
   }
 }
 
+/** Recovery needs the original thread. Only the caller can offer a context fork. */
+export class OpenCodeResumeUnavailableError extends Error {
+  constructor(readonly sessionId: string | null = null) {
+    super(
+      "The original OpenCode session is unavailable on this computer. "
+      + "Fork with context to continue in a new chat. Your original chat stays intact.",
+    );
+    this.name = "OpenCodeResumeUnavailableError";
+  }
+}
+
 export function isOpenCodeTaggedError(error: unknown, tag: string): boolean {
   if (!error || typeof error !== "object") return false;
   const record = error as { _tag?: unknown; name?: unknown };
   return record._tag === tag || record.name === tag;
 }
 
+/** Only a matching provider error proves a particular rewind point is gone. */
+export function isMissingOpenCodeMessage(error: unknown, sessionId: string, messageId: string): boolean {
+  if (!isOpenCodeTaggedError(error, "MessageNotFoundError")) return false;
+  const missing = error as { sessionID?: unknown; messageID?: unknown };
+  return missing.sessionID === sessionId && missing.messageID === messageId;
+}
+
 export function isOpenCodeNotFoundError(error: unknown): boolean {
   return isOpenCodeTaggedError(error, "SessionNotFoundError");
 }
 
-/** Download ADE's pinned OpenCode when this machine never used it, then require a binary. */
-export async function ensureOpenCodeAvailable(): Promise<void> {
-  const hadBinary = Boolean(resolveOpenCodeBinaryPath());
+/**
+ * Download ADE's pinned OpenCode when this machine never used it, then require
+ * a binary. `onDownload` runs only when this call waits for that download.
+ */
+export async function ensureOpenCodeAvailable(onDownload?: () => void): Promise<void> {
   const download = pinnedToolDownload("opencode");
-  if (download) await download;
+  if (download) {
+    onDownload?.();
+    await download;
+  }
   if (!resolveOpenCodeBinaryPath()) {
     throw pinnedToolNotReadyError("opencode", "OpenCode");
-  }
-  if (!hadBinary) {
-    // OpenCode was missing when the pre-turn login gate ran; apply carried sign-in now.
-    const gate = providerLoginGate("opencode");
-    if (gate) await gate;
   }
 }
 
@@ -187,7 +209,7 @@ export function openCodePromptFiles(filePaths: readonly string[]): OpenCodePromp
 }
 
 /** Keys that must never reach an agent's shell commands. */
-const SESSION_ENV_EXCLUDED = new Set(["OPENCODE_SERVER_PASSWORD", "OPENCODE_PASSWORD", ADE_OPENCODE_LAUNCH_ENV]);
+const SESSION_ENV_EXCLUDED = new Set(["OPENCODE_SERVER_PASSWORD", "OPENCODE_PASSWORD", "OPENCODE_API_KEY", "OPENCODE_GO_API_KEY", ADE_OPENCODE_LAUNCH_ENV]);
 
 /**
  * An environment as the variables OpenCode runs a session's shell commands
@@ -227,6 +249,23 @@ export async function applyOpenCodeSessionContext(
   }
 }
 
+/** Only a session.get miss for the requested ID permits the usual fresh start.
+ * A later failure updating the session must leave its pointer available for retry. */
+export async function lookupOpenCodeChatSession(client: OpenCodeClient, sessionId: string) {
+  let existing;
+  try {
+    existing = await client.session.get({ sessionID: sessionId });
+  } catch (error) {
+    if (!isOpenCodeNotFoundError(error)) throw error;
+    const missingId = (error as { sessionID?: unknown }).sessionID;
+    if (missingId !== undefined && missingId !== sessionId) throw error;
+    if (personalStoreHasSession(sessionId)) throw new OpenCodeSessionInPersonalStoreError(sessionId);
+    return null;
+  }
+  if (existing?.id !== sessionId) throw new Error("OpenCode returned an unexpected session. Try again.");
+  return existing;
+}
+
 export async function startOpenCodeChatSession(args: {
   config: BuildOpenCodeConfigArgs;
   directory: string;
@@ -241,6 +280,8 @@ export async function startOpenCodeChatSession(args: {
   title?: string | null;
   /** The chat's persisted OpenCode session id, when it has one. */
   sessionId?: string | null;
+  /** Require the original native session when recovering an existing chat. */
+  requireExistingSession?: boolean;
   instructions?: string | null;
   environment?: Record<string, string> | null;
   ownerKind?: OpenCodeServerOwnerKind;
@@ -252,16 +293,17 @@ export async function startOpenCodeChatSession(args: {
    */
   stopServerOnClose?: boolean;
   logger?: Logger | null;
+  /** Runs when the start waits for OpenCode to reach this machine. */
+  onDownload?: () => void;
 }): Promise<OpenCodeSessionHandle> {
-  await ensureOpenCodeAvailable();
+  const persisted = args.sessionId?.trim();
+  if (args.requireExistingSession && !persisted) throw new OpenCodeResumeUnavailableError();
+  const profile = openCodeProfileFor(args.config);
+  assertOpenCodeAgentAllowed(profile.isolated, args.agent);
+  await ensureOpenCodeAvailable(args.onDownload);
+  await ensureOpenCodeApiConnectionsForLaunch(args.model, args.logger);
   const lease = await acquireOpenCodeServer({
-    profile: openCodeProfileFor({
-      projectConfig: args.config.projectConfig,
-      isolated: args.config.isolated,
-      personal: args.config.personal,
-      mcpServers: args.config.mcpServers,
-      presetProviders: args.config.presetProviders,
-    }),
+    profile,
     config: buildOpenCodeConfig(args.config),
     ownerKind: args.ownerKind ?? "chat",
     ownerId: args.ownerId ?? null,
@@ -272,6 +314,7 @@ export async function startOpenCodeChatSession(args: {
     lease.release({ stopIfUnused: args.stopServerOnClose === true && !options?.keepServer });
   const handleFor = (sessionId: string, title: string | null | undefined, resumed: boolean): OpenCodeSessionHandle => ({
     lease,
+    isolated: profile.isolated,
     client,
     sessionId,
     directory: args.directory,
@@ -281,10 +324,9 @@ export async function startOpenCodeChatSession(args: {
   });
 
   try {
-    const persisted = args.sessionId?.trim();
     if (persisted) {
-      try {
-        const existing = await client.session.get({ sessionID: persisted });
+      const existing = await lookupOpenCodeChatSession(client, persisted);
+      if (existing) {
         const handle = handleFor(existing.id, existing.title, true);
         // Sessions from before the marker, forks, and imports open here; mark
         // them so a terminal's `--continue` never takes them.
@@ -299,14 +341,9 @@ export async function startOpenCodeChatSession(args: {
         await applyOpenCodeSessionMode(client, existing, { agent: args.agent, model: args.model, rules: args.permissions });
         await applyOpenCodeSessionContext(handle, args);
         return handle;
-      } catch (error) {
-        // Only a confirmed "session missing" may fall through; anything else
-        // (transport, server restart) must surface, or the thread is stranded
-        // on a fresh empty session.
-        if (!isOpenCodeNotFoundError(error)) throw error;
-        if (personalStoreHasSession(persisted)) throw new OpenCodeSessionInPersonalStoreError(persisted);
-        args.logger?.warn("opencode.session_recreated_missing", { sessionId: persisted });
       }
+      if (args.requireExistingSession) throw new OpenCodeResumeUnavailableError(persisted);
+      args.logger?.warn("opencode.session_recreated_missing", { sessionId: persisted });
     }
     const title = args.title?.trim();
     const created = await client.session.create({
@@ -407,9 +444,16 @@ export async function runOpenCodeTextPrompt(args: {
   // A first-use download can take minutes; a caller that gave up meanwhile
   // gets no session and no prompt.
   if (args.signal?.aborted) throw new Error("OpenCode prompt aborted.");
+  const targetModel = helperModelRef(args.modelDescriptor, args.reasoningEffort);
+  const binding = await resolveOpenCodeLaunchBinding({
+    model: targetModel, pin: {}, sessionId: "helper", forNewSession: true,
+  });
+  await ensureOpenCodeApiConnectionsForLaunch(targetModel, args.logger);
+  if (args.signal?.aborted) throw new Error("OpenCode prompt aborted.");
   const lease = await acquireOpenCodeServer({
-    profile: sharedOpenCodeProfileFor(args.config.projectConfig),
-    config: buildOpenCodeConfig(args.config),
+    profile: binding ? openCodeProfileFor({ projectConfig: args.config.projectConfig, presetProviders: binding, isolated: true })
+      : sharedOpenCodeProfileFor(args.config.projectConfig),
+    config: buildOpenCodeConfig(binding ? { ...args.config, presetProviders: binding, isolated: true } : args.config),
     // A running shared server keeps the chats' fuller config (skills, local
     // models); a helper prompt only seeds a server that is starting.
     configMode: "if-starting",
@@ -432,7 +476,7 @@ export async function runOpenCodeTextPrompt(args: {
     const created = await client.session.create({
       location: { directory: args.directory },
       agent: args.agent ?? "ade-helper",
-      model: helperModelRef(args.modelDescriptor, args.reasoningEffort),
+      model: targetModel,
     });
     sessionId = created.id;
     await applyOpenCodeSessionContext({ client, sessionId }, { instructions: args.system });

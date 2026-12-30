@@ -7,6 +7,8 @@ import type {
   OpenProjectBinding,
 } from "../../../shared/types";
 import type { ChatThreadComment } from "../../../shared/threadComments";
+import type { ClockReading } from "./hostClock";
+import { nextChatReadSequence } from "../../lib/agentChatSessionListCache";
 import { seedAgentChatSlashCommandsCache } from "../../lib/agentChatSlashCommandsCache";
 import { seedAiStatusCache } from "../../lib/aiDiscoveryCache";
 import {
@@ -24,17 +26,166 @@ import { accountReadStamp } from "../../state/accountScopedStorage";
 // is probed fresh.
 const openBundleUnsupportedPinKeys = new Set<string>();
 
-type BundledSummarySeed = { hit: true; summary: AgentChatSessionSummary | null } | { hit: false };
-type CachedBundledSummary = { summary: AgentChatSessionSummary | null; expiresAt: number };
+/** `seq`: when its read was sent (`nextChatReadSequence`), so it never passes for a newer one. */
+type BundledSummarySeed = { hit: true; summary: AgentChatSessionSummary | null; seq: number } | { hit: false };
 type BundledThreadCommentsSeed = { hit: true; comments: ChatThreadComment[] } | { hit: false };
-type CachedBundledThreadComments = { comments: ChatThreadComment[]; expiresAt: number };
+type BundledConsumeOptions = { connectionMark?: string; allowCachedReuse?: boolean };
+type BundledSeedResult<T> = { hit: true; value: T; seq: number } | { hit: false };
+type CachedBundledEntry<T> = { value: T; seq: number; expiresAt: number; connectionMark?: string; consumed?: boolean };
+type PendingBundledEntry<T> = {
+  seq: number;
+  connectionMark?: string;
+  promise: Promise<BundledSeedResult<T>>;
+  cachedEntry: CachedBundledEntry<T> | null;
+  miss: () => void;
+};
 
 const BUNDLED_SUMMARY_TTL_MS = 5_000;
 const MAX_CACHED_BUNDLED_SUMMARIES = 32;
-const pendingBundledSummaryByKey = new Map<string, Promise<BundledSummarySeed>>();
-const cachedBundledSummaryByKey = new Map<string, CachedBundledSummary>();
-const pendingBundledThreadCommentsByKey = new Map<string, Promise<BundledThreadCommentsSeed>>();
-const cachedBundledThreadCommentsByKey = new Map<string, CachedBundledThreadComments>();
+
+function normalizeConnectionMark(mark: string | undefined): string | undefined {
+  const trimmed = mark?.trim();
+  return trimmed ? trimmed : undefined;
+}
+
+/** `reusable`: whether a value already taken may answer again. */
+function createBundledSeedStore<T>(reusable: (value: T) => boolean = () => true) {
+  const pendingByKey = new Map<string, PendingBundledEntry<T>>();
+  const cachedByKey = new Map<string, CachedBundledEntry<T>>();
+
+  const store = (key: string, value: T, seq: number, connectionMark?: string): CachedBundledEntry<T> => {
+    const now = Date.now();
+    for (const [existingKey, entry] of cachedByKey) {
+      if (entry.expiresAt <= now) cachedByKey.delete(existingKey);
+    }
+    cachedByKey.delete(key);
+    const cachedEntry: CachedBundledEntry<T> = {
+      value,
+      seq,
+      expiresAt: now + BUNDLED_SUMMARY_TTL_MS,
+      ...(connectionMark ? { connectionMark } : {}),
+    };
+    cachedByKey.set(key, cachedEntry);
+    while (cachedByKey.size > MAX_CACHED_BUNDLED_SUMMARIES) {
+      const oldest = cachedByKey.keys().next().value;
+      if (oldest === undefined) break;
+      cachedByKey.delete(oldest);
+    }
+    return cachedEntry;
+  };
+
+  const begin = (key: string, seq: number, rawConnectionMark?: string) => {
+    const connectionMark = normalizeConnectionMark(rawConnectionMark);
+    cachedByKey.delete(key);
+    pendingByKey.get(key)?.miss();
+
+    let resolvePromise = (_result: BundledSeedResult<T>): void => {};
+    const promise = new Promise<BundledSeedResult<T>>((resolve) => {
+      resolvePromise = resolve;
+    });
+    let settled = false;
+    const miss = (): void => {
+      if (settled) return;
+      settled = true;
+      resolvePromise({ hit: false });
+    };
+    const entry: PendingBundledEntry<T> = { seq, connectionMark, promise, cachedEntry: null, miss };
+    pendingByKey.set(key, entry);
+
+    return {
+      /** Stores and resolves only if this pending token is still the active entry for `key`. */
+      resolve(value: T): boolean {
+        if (settled || pendingByKey.get(key) !== entry) {
+          miss();
+          return false;
+        }
+        entry.cachedEntry = store(key, value, seq, connectionMark);
+        settled = true;
+        resolvePromise({ hit: true, value, seq });
+        return true;
+      },
+      finish(): void {
+        if (pendingByKey.get(key) === entry) {
+          pendingByKey.delete(key);
+        }
+        miss();
+      },
+    };
+  };
+
+  const consume = async (key: string, options?: BundledConsumeOptions): Promise<BundledSeedResult<T>> => {
+    const requestedMark = normalizeConnectionMark(options?.connectionMark);
+    const pending = pendingByKey.get(key);
+    if (pending && pending.connectionMark === requestedMark) {
+      const result = await pending.promise.catch((): BundledSeedResult<T> => ({ hit: false }));
+      if (!result.hit) return { hit: false };
+      const stored = cachedByKey.get(key);
+      if (!pending.cachedEntry || stored !== pending.cachedEntry) return { hit: false };
+      if (stored.expiresAt <= Date.now()) {
+        cachedByKey.delete(key);
+        return { hit: false };
+      }
+      if (stored.connectionMark && reusable(stored.value)) stored.consumed = true;
+      else cachedByKey.delete(key);
+      return result;
+    }
+
+    const cached = cachedByKey.get(key);
+    if (!cached) return { hit: false };
+    if (cached.expiresAt <= Date.now()) {
+      cachedByKey.delete(key);
+      return { hit: false };
+    }
+    if (cached.connectionMark !== requestedMark) return { hit: false };
+    if (!cached.consumed) {
+      if (cached.connectionMark && reusable(cached.value)) cached.consumed = true;
+      else cachedByKey.delete(key);
+      return { hit: true, value: cached.value, seq: cached.seq };
+    }
+    if (options?.allowCachedReuse !== false && Boolean(cached.connectionMark)) {
+      return { hit: true, value: cached.value, seq: cached.seq };
+    }
+    return { hit: false };
+  };
+
+  const invalidate = (key: string): void => {
+    const pending = pendingByKey.get(key);
+    if (pending) {
+      pendingByKey.delete(key);
+      pending.miss();
+    }
+    cachedByKey.delete(key);
+  };
+
+  /** Forget what a read sent before `seq` brought, or will bring. */
+  const invalidateOlderThan = (key: string, seq: number): void => {
+    const pending = pendingByKey.get(key);
+    if (pending && pending.seq < seq) {
+      pendingByKey.delete(key);
+      pending.miss();
+    }
+    const cached = cachedByKey.get(key);
+    if (cached && cached.seq < seq) cachedByKey.delete(key);
+  };
+
+  /** The host pushed the whole value: it replaces what a read sent before brought, or will bring. */
+  const replace = (key: string, value: T, connectionMark: string): void => {
+    invalidate(key);
+    store(key, value, nextChatReadSequence(), connectionMark);
+  };
+
+  const clear = (): void => {
+    for (const pending of pendingByKey.values()) pending.miss();
+    pendingByKey.clear();
+    cachedByKey.clear();
+  };
+
+  return { begin, consume, invalidate, invalidateOlderThan, replace, clear };
+}
+
+// No summary can be a failed read on the computer: the retry has to ask it again.
+const bundledSummaryStore = createBundledSeedStore<AgentChatSessionSummary | null>((summary) => summary != null);
+const bundledThreadCommentsStore = createBundledSeedStore<ChatThreadComment[]>();
 
 // Lightweight shared recent-history mirror + in-flight coordinator so sibling
 // consumers (such as `useChatToolActivity` in the Tools Sidebar) reuse
@@ -44,6 +195,27 @@ const MAX_SHARED_HISTORY_ENTRIES = 16;
 const MAX_SHARED_HISTORY_EVENTS = 200;
 const RECENT_HISTORY_TTL_MS = 2_000;
 const OPEN_HISTORY_FRESH_MS = 5_000;
+const SAVED_HISTORY_MARK_PREFIX = "saved:";
+/**
+ * A sleeping DAEX Cloud chat's saved copy encodes `(lastSeq, updatedAt)` into
+ * its `saved:...` connection mark. While that mark is unchanged, the saved
+ * copy is immutable, so rapid and medium-interval switches can stay fresh
+ * without re-fetching over HTTPS every time.
+ */
+const SAVED_COPY_HISTORY_FRESH_MS = 60_000;
+
+export function savedChatHistoryConnectionMark(
+  readMachineKey: string,
+  lastSeq: number,
+  updatedAt: number,
+): string {
+  if (lastSeq <= 0 && updatedAt <= 0) return "";
+  return `${SAVED_HISTORY_MARK_PREFIX}${readMachineKey}:${lastSeq}:${updatedAt}`;
+}
+
+export function isSavedChatHistoryConnectionMark(mark: string | undefined): boolean {
+  return Boolean(mark && mark.startsWith(SAVED_HISTORY_MARK_PREFIX));
+}
 type RecentChatHistoryEntry = {
   connectionMark?: string;
   freshUntil: number;
@@ -74,11 +246,14 @@ export function publishRecentChatHistoryEvents(
   const tail = sliceSharedChatHistoryEvents(events);
   if (!sessionId) return tail;
   const key = bundledKey(pinKey, sessionId);
+  const freshWindowMs = isSavedChatHistoryConnectionMark(connectionMark)
+    ? SAVED_COPY_HISTORY_FRESH_MS
+    : OPEN_HISTORY_FRESH_MS;
   recentChatHistoryByKey.delete(key);
   recentChatHistoryByKey.set(key, {
     events: tail,
     connectionMark,
-    freshUntil: Date.now() + OPEN_HISTORY_FRESH_MS,
+    freshUntil: Date.now() + freshWindowMs,
     expiresAt: Date.now() + RECENT_HISTORY_TTL_MS,
   });
   while (recentChatHistoryByKey.size > MAX_SHARED_HISTORY_ENTRIES) {
@@ -116,7 +291,7 @@ export function remoteHistoryFreshMs(
   return remaining;
 }
 
-type OpeningHistory = { snapshot: AgentChatEventHistorySnapshot; summary?: AgentChatSessionSummary | null };
+type OpeningHistory = { snapshot: AgentChatEventHistorySnapshot; /** When the read was sent, by this window's clock. */ askedAt: ClockReading; summary?: AgentChatSessionSummary | null };
 const openingReads = new Map<string, Promise<OpeningHistory>>();
 
 export function shareOpeningHistory(key: string, read: () => Promise<OpeningHistory>): Promise<OpeningHistory> {
@@ -134,7 +309,10 @@ export function invalidateRecentChatHistoryEvents(
   sessionId: string,
 ): void {
   if (!sessionId) return;
-  recentChatHistoryByKey.delete(bundledKey(pinKey, sessionId));
+  const key = bundledKey(pinKey, sessionId);
+  recentChatHistoryByKey.delete(key);
+  bundledSummaryStore.invalidate(key);
+  bundledThreadCommentsStore.invalidate(key);
 }
 
 export function peekRecentChatHistoryEvents(
@@ -178,95 +356,83 @@ export function getPendingChatHistoryRead(
 export async function consumePendingOpenBundleSummary(
   sessionId: string,
   pin: OpenProjectBinding | null | undefined,
+  options?: BundledConsumeOptions,
 ): Promise<BundledSummarySeed> {
   if (!sessionId || !pin) return { hit: false };
-  const key = bundledKey(pin.key, sessionId);
-  const cached = cachedBundledSummaryByKey.get(key);
-  if (cached) {
-    cachedBundledSummaryByKey.delete(key);
-    if (cached.expiresAt > Date.now()) {
-      return { hit: true, summary: cached.summary };
-    }
-  }
-  const pending = pendingBundledSummaryByKey.get(key);
-  if (!pending) return { hit: false };
-  const result = await pending.catch((): BundledSummarySeed => ({ hit: false }));
-  if (result.hit) {
-    cachedBundledSummaryByKey.delete(key);
-  }
-  return result;
+  const result = await bundledSummaryStore.consume(bundledKey(pin.key, sessionId), options);
+  return result.hit ? { hit: true, summary: result.value, seq: result.seq } : { hit: false };
 }
 
+/** Forget the bundled summary, and the one a request already out will bring. */
 export function clearCachedBundledSummary(
   sessionId: string,
   pin: OpenProjectBinding | null | undefined,
 ): void {
   if (!sessionId || !pin) return;
-  cachedBundledSummaryByKey.delete(bundledKey(pin.key, sessionId));
+  bundledSummaryStore.invalidate(bundledKey(pin.key, sessionId));
+}
+
+/** A read sent at `seq` was shown: a bundle asked for before it must not come back over it. */
+export function clearBundledSummaryOlderThan(
+  sessionId: string,
+  pin: OpenProjectBinding | null | undefined,
+  seq: number,
+): void {
+  if (!sessionId || !pin) return;
+  bundledSummaryStore.invalidateOlderThan(bundledKey(pin.key, sessionId), seq);
+}
+
+/** Forget the bundled thread comments, and the list a request already out will bring. */
+export function clearCachedBundledThreadComments(
+  sessionId: string,
+  pin: OpenProjectBinding | null | undefined,
+): void {
+  if (!sessionId || !pin) return;
+  bundledThreadCommentsStore.invalidate(bundledKey(pin.key, sessionId));
+}
+
+/**
+ * The comment lists one live chat feed pushes. Each is the host's whole list
+ * (an empty one too), so a quick return shows it instead of asking again. It
+ * is kept only while this feed runs, for the account it started under and the
+ * connection it came over; any other list only drops what was kept.
+ */
+export function createThreadCommentFeed(
+  pin: OpenProjectBinding | null | undefined,
+  connectionMarkNow: (targetId: string) => string,
+): { take: (sessionId: string, comments: ChatThreadComment[]) => void; stop: () => void } {
+  const accountStamp = accountReadStamp();
+  let running = true;
+  return {
+    take(sessionId, comments) {
+      if (!sessionId || !pin) return;
+      const key = bundledKey(pin.key, sessionId);
+      const connectionMark = running && pin.kind === "remote" && isReadStillOwned(pin.key, accountStamp)
+        ? normalizeConnectionMark(connectionMarkNow(pin.targetId))
+        : undefined;
+      if (connectionMark) bundledThreadCommentsStore.replace(key, comments, connectionMark);
+      else bundledThreadCommentsStore.invalidate(key);
+    },
+    stop() {
+      running = false;
+    },
+  };
 }
 
 export async function consumePendingOpenBundleThreadComments(
   sessionId: string,
   pin: OpenProjectBinding | null | undefined,
+  options?: BundledConsumeOptions,
 ): Promise<BundledThreadCommentsSeed> {
   if (!sessionId || !pin) return { hit: false };
-  const key = bundledKey(pin.key, sessionId);
-  const cached = cachedBundledThreadCommentsByKey.get(key);
-  if (cached) {
-    cachedBundledThreadCommentsByKey.delete(key);
-    if (cached.expiresAt > Date.now()) {
-      return { hit: true, comments: cached.comments };
-    }
-  }
-  const pending = pendingBundledThreadCommentsByKey.get(key);
-  if (!pending) return { hit: false };
-  const result = await pending.catch((): BundledThreadCommentsSeed => ({ hit: false }));
-  if (result.hit) {
-    cachedBundledThreadCommentsByKey.delete(key);
-  }
-  return result;
-}
-
-function storeCachedBundledThreadComments(key: string, comments: ChatThreadComment[]): void {
-  const now = Date.now();
-  for (const [existingKey, entry] of cachedBundledThreadCommentsByKey) {
-    if (entry.expiresAt <= now) cachedBundledThreadCommentsByKey.delete(existingKey);
-  }
-  cachedBundledThreadCommentsByKey.delete(key);
-  cachedBundledThreadCommentsByKey.set(key, {
-    comments,
-    expiresAt: now + BUNDLED_SUMMARY_TTL_MS,
-  });
-  while (cachedBundledThreadCommentsByKey.size > MAX_CACHED_BUNDLED_SUMMARIES) {
-    const oldest = cachedBundledThreadCommentsByKey.keys().next().value;
-    if (oldest === undefined) break;
-    cachedBundledThreadCommentsByKey.delete(oldest);
-  }
-}
-
-function storeCachedBundledSummary(key: string, summary: AgentChatSessionSummary | null): void {
-  const now = Date.now();
-  for (const [existingKey, entry] of cachedBundledSummaryByKey) {
-    if (entry.expiresAt <= now) cachedBundledSummaryByKey.delete(existingKey);
-  }
-  cachedBundledSummaryByKey.delete(key);
-  cachedBundledSummaryByKey.set(key, {
-    summary,
-    expiresAt: now + BUNDLED_SUMMARY_TTL_MS,
-  });
-  while (cachedBundledSummaryByKey.size > MAX_CACHED_BUNDLED_SUMMARIES) {
-    const oldest = cachedBundledSummaryByKey.keys().next().value;
-    if (oldest === undefined) break;
-    cachedBundledSummaryByKey.delete(oldest);
-  }
+  const result = await bundledThreadCommentsStore.consume(bundledKey(pin.key, sessionId), options);
+  return result.hit ? { hit: true, comments: result.value } : { hit: false };
 }
 
 function clearRemoteChatOpenBundleCaches(): void {
   openBundleUnsupportedPinKeys.clear();
-  pendingBundledSummaryByKey.clear();
-  cachedBundledSummaryByKey.clear();
-  pendingBundledThreadCommentsByKey.clear();
-  cachedBundledThreadCommentsByKey.clear();
+  bundledSummaryStore.clear();
+  bundledThreadCommentsStore.clear();
   recentChatHistoryByKey.clear();
   openingReads.clear();
   pendingChatHistoryByKey.clear();
@@ -320,9 +486,10 @@ export async function readChatHistoryWithRemoteOpenBundle(args: {
   resumeFrom: { offset: number; generation?: number } | null;
   supersessionScope?: string;
   includeSummary?: boolean;
+  connectionMark?: string;
   onSummary?: (summary: AgentChatSessionSummary | null) => void;
 }): Promise<AgentChatEventHistorySnapshot> {
-  const { api, chatPin, sessionId, laneId, projectRoot, maxEvents, maxBytes, resumeFrom, supersessionScope } = args;
+  const { api, chatPin, sessionId, laneId, projectRoot, maxEvents, maxBytes, resumeFrom, supersessionScope, connectionMark } = args;
   // On a live remote/awake-cloud pin, use the single-RTT `chat.openBundle` for
   // both cold opens and `afterOffset` delta resumes. Include only zero-cost
   // synchronous host fields (`summary`, `projectConfig`, `threadComments`) so
@@ -350,20 +517,12 @@ export async function readChatHistoryWithRemoteOpenBundle(args: {
     const pendingSeed = new Promise<void>((resolve) => {
       resolvePendingSeed = resolve;
     });
-    let resolvePendingSummary = (_value: BundledSummarySeed): void => {};
     const summaryKey = bundledKey(chatPin.key, sessionId);
-    let pendingSummaryPromise: Promise<BundledSummarySeed> | null = null;
-    if (includeSummary) {
-      pendingSummaryPromise = new Promise<BundledSummarySeed>((resolve) => {
-        resolvePendingSummary = resolve;
-      });
-      pendingBundledSummaryByKey.set(summaryKey, pendingSummaryPromise);
-    }
-    let resolvePendingThreadComments = (_value: BundledThreadCommentsSeed): void => {};
-    const pendingThreadCommentsPromise = new Promise<BundledThreadCommentsSeed>((resolve) => {
-      resolvePendingThreadComments = resolve;
-    });
-    pendingBundledThreadCommentsByKey.set(summaryKey, pendingThreadCommentsPromise);
+    const summarySeq = nextChatReadSequence();
+    const pendingSummary = includeSummary
+      ? bundledSummaryStore.begin(summaryKey, summarySeq, connectionMark)
+      : null;
+    const pendingThreadComments = bundledThreadCommentsStore.begin(summaryKey, summarySeq, connectionMark);
 
     const cleanups: Array<() => void> = [];
     if (includeProjectConfig) {
@@ -374,8 +533,6 @@ export async function readChatHistoryWithRemoteOpenBundle(args: {
       }));
     }
 
-    let summaryResolved = false;
-    let threadCommentsResolved = false;
     try {
       const bundle = await api.openBundle({
         sessionId,
@@ -396,17 +553,14 @@ export async function readChatHistoryWithRemoteOpenBundle(args: {
       }, chatPin);
       if (bundle?.history) {
         if (isReadStillOwned(chatPin.key, accountStamp)) {
-          if (includeSummary && bundle.summary !== undefined) {
+          if (pendingSummary && bundle.summary !== undefined) {
             const summaryValue = bundle.summary ?? null;
-            storeCachedBundledSummary(summaryKey, summaryValue);
-            args.onSummary?.(summaryValue);
-            resolvePendingSummary({ hit: true, summary: summaryValue });
-            summaryResolved = true;
+            if (pendingSummary.resolve(summaryValue)) {
+              args.onSummary?.(summaryValue);
+            }
           }
           if (Array.isArray(bundle.threadComments)) {
-            storeCachedBundledThreadComments(summaryKey, bundle.threadComments);
-            resolvePendingThreadComments({ hit: true, comments: bundle.threadComments });
-            threadCommentsResolved = true;
+            pendingThreadComments.resolve(bundle.threadComments);
           }
           if (bundle.aiStatus) {
             seedAiStatusCache({
@@ -437,18 +591,8 @@ export async function readChatHistoryWithRemoteOpenBundle(args: {
         openBundleUnsupportedPinKeys.add(chatPin.key);
       }
     } finally {
-      if (pendingSummaryPromise && pendingBundledSummaryByKey.get(summaryKey) === pendingSummaryPromise) {
-        pendingBundledSummaryByKey.delete(summaryKey);
-      }
-      if (pendingBundledThreadCommentsByKey.get(summaryKey) === pendingThreadCommentsPromise) {
-        pendingBundledThreadCommentsByKey.delete(summaryKey);
-      }
-      if (!summaryResolved) {
-        resolvePendingSummary({ hit: false });
-      }
-      if (!threadCommentsResolved) {
-        resolvePendingThreadComments({ hit: false });
-      }
+      pendingSummary?.finish();
+      pendingThreadComments.finish();
       for (const cleanup of cleanups) cleanup();
       resolvePendingSeed();
     }

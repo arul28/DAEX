@@ -43,8 +43,26 @@ enum CloudAtRestPreviews {
     case "duo-cloud-work":
       seed()
       return AnyView(CloudWorkFixture())
-    case "duo-cloud-session-copy":
-      return AnyView(CloudSessionCopyScreen(row: Data.cliCopy, fleetKey: nil, fixtureCopy: Data.cliCopyText))
+    case "duo-cloud-session-copy", "duo-cloud-session-copy-waking":
+      let waking = name.hasSuffix("-waking")
+      let sync = SyncMenuSafePublisher.shared.service
+      let instance = #"{"id":"inst-fixture","name":"upload-tests","status":"\#(waking ? "starting" : "asleep")","pastDue":false,"type":"standard","resources":{"cpu":4,"memory":8,"disk":20},"metadata":{"ade_machine_key":"\#(Data.machineKey)","ade_lane_id":"lane-upload","ade_lane_name":"Fix flaky upload test"}}"#
+      let machine = #"{"machineKey":"\#(Data.machineKey)","deviceId":"preview-cloud-upload","name":"upload-tests","platform":"linux","deviceType":"server","online":false,"lastSeenAt":1700000000000}"#
+      if let box = try? JSONDecoder().decode(CloudServerInstance.self, from: Foundation.Data(instance.utf8)),
+         let device = try? JSONDecoder().decode(AccountMachine.self, from: Foundation.Data(machine.utf8)) {
+        sync.cloudServerInstances = [box]
+        AccountService.shared.seedPreviewMachines([device], loaded: true)
+        sync.resolveCloudMachineKeys()
+      }
+      AccountCloudStore.shared.seedPreview(access: nil, account: nil, queued: waking ? [
+        AccountCloudStore.chatKey(machineKey: Data.machineKey, chatId: Data.cliCopy.sessionId): [
+          CloudChatQueuedMessage(messageId: "m-cli", state: "queued", text: "Run the upload tests once more."),
+          CloudChatQueuedMessage(messageId: "m-cli-2", state: "queued", text: "Then check the retry logs."),
+        ],
+      ] : [:])
+      return AnyView(CloudSessionCopyScreen(
+        row: Data.cliCopy, fleetKey: sync.cloudFleetKey(accountMachineKey: Data.machineKey), fixtureCopy: Data.cliCopyText
+      ))
     case "duo-cloud-session-copy-deleted":
       // The CLI's computer was deleted: a composer, and one message ADE Cloud holds.
       AccountCloudStore.shared.seedPreview(access: nil, account: nil, queued: [
@@ -205,9 +223,9 @@ enum CloudAtRestPreviews {
     )
 
     static let cliCopy = CloudSessionRow(
-      machineKey: machineKey, sessionId: "s-cli", kind: "cli", title: "Claude Code: run the upload tests",
+      machineKey: machineKey, sessionId: "s-cli", kind: "cli", title: "Upload tests",
       laneId: "lane-upload", laneName: "Fix flaky upload test", toolType: "claude-code", projectKey: origin,
-      parentChatId: nil, status: "exited", lastActivityAt: nil, lineCount: 18,
+      parentChatId: nil, status: "exited", lastActivityAt: nil, lineCount: 102,
       updatedAt: Date().addingTimeInterval(-40 * 60).timeIntervalSince1970 * 1000
     )
     static let shellCopy = CloudSessionRow(
@@ -217,26 +235,41 @@ enum CloudAtRestPreviews {
     )
     static let overview = CloudProjectOverview(sessions: [cliCopy, shellCopy], checkedAt: Date().timeIntervalSince1970 * 1000)
 
-    static let cliCopyText = CloudSessionCopy(session: cliCopy, format: "xterm", text: [
-      "\u{1B}[1m> pnpm vitest run apps/web/src/upload.test.ts --repeat 50\u{1B}[0m",
-      "",
-      " \u{1B}[32m✓\u{1B}[0m apps/web/src/upload.test.ts (50 runs) 4.82s",
-      "   \u{1B}[32m✓\u{1B}[0m uploads a file and waits for the done event",
-      "   \u{1B}[32m✓\u{1B}[0m retries once after a dropped connection",
-      "   \u{1B}[32m✓\u{1B}[0m reports progress in order",
-      "",
-      " Test Files  \u{1B}[32m1 passed\u{1B}[0m (1)",
-      "      Tests  \u{1B}[32m150 passed\u{1B}[0m (150)",
-      "   Duration  5.31s",
-      "",
-      "\u{1B}[36m●\u{1B}[0m All 50 runs passed. The fixed sleep is gone; the test waits on the",
-      "  upload's done event now.",
-      "",
-      "\u{1B}[1m> git push origin fix-flaky-upload-test\u{1B}[0m",
-      "To github.com:sam-rivera/northwind.git",
-      "   4b1d2a9..9f2c1e0  fix-flaky-upload-test -> fix-flaky-upload-test",
-      "",
-    ].joined(separator: "\r\n"))
+    static let cliCopyText = CloudSessionCopy(session: cliCopy, format: "xterm", text: (
+      (1...72).map { " \u{1B}[32m✓\u{1B}[0m Upload progress check \($0)  \u{1B}[90mpassed\u{1B}[0m" } + [
+        "",
+        " \u{1B}[1;38;5;209m✳ Claude Code\u{1B}[0m   \u{1B}[36m~/northwind\u{1B}[0m",
+        " \u{1B}[90m──────────────────────────────────────────\u{1B}[0m",
+        "",
+        " \u{1B}[1m❯ Fix the flaky upload test\u{1B}[0m",
+        "",
+        " \u{1B}[36m●\u{1B}[0m The last progress event can arrive",
+        "   after the assertion. I’ll wait for the",
+        "   upload to finish before checking it.",
+        "",
+        " \u{1B}[32m●\u{1B}[0m \u{1B}[1mUpdate\u{1B}[0m(\u{1B}[36mapps/web/src/upload.test.ts\u{1B}[0m)",
+        "   \u{1B}[90m42\u{1B}[0m   const upload = startUpload(file)",
+        "   \u{1B}[91m43 - await delay(100)\u{1B}[0m",
+        "   \u{1B}[92m43 + await upload.done\u{1B}[0m",
+        "   \u{1B}[90m44\u{1B}[0m   expect(progress).toBe(100)",
+        "",
+        " \u{1B}[32m●\u{1B}[0m \u{1B}[1mBash\u{1B}[0m(pnpm vitest run upload.test.ts)",
+        "   \u{1B}[32m✓\u{1B}[0m waits for the done event",
+        "   \u{1B}[32m✓\u{1B}[0m retries after a dropped connection",
+        "   \u{1B}[32m✓\u{1B}[0m reports progress in order",
+        "",
+        "   Test Files  \u{1B}[1;32m1 passed\u{1B}[0m (1)",
+        "        Tests  \u{1B}[1;32m150 passed\u{1B}[0m (150)",
+        "     Duration  5.31s",
+        "",
+        " \u{1B}[36m●\u{1B}[0m All 50 runs passed. The test now waits",
+        "   for the upload instead of a timer.",
+        "",
+        " \u{1B}[90m──────────────────────────────────────────\u{1B}[0m",
+        " \u{1B}[1m❯\u{1B}[0m",
+        " \u{1B}[90m──────────────────────────────────────────\u{1B}[0m",
+      ]
+    ).joined(separator: "\r\n"))
 
     static let contents = GitHubContentsPreviewAnswers(
       error: nil,
@@ -309,9 +342,9 @@ enum CloudAtRestPreviews {
 
     static let signIns: CloudAccountSignIns = CloudNoComputerFixtureData.decode(#"""
     {"signIns":[
-      {"id":"claude","label":"Claude","providers":["claude"],"method":"claude-token","keyName":"Claude pass","keyUrl":null,"saved":true,"savedAt":null},
-      {"id":"qwen","label":"Qwen Code","providers":["qwen"],"method":"key","keyName":"DashScope API key","keyUrl":"https://bailian.console.alibabacloud.com/?apiKey=1","saved":false,"savedAt":null}
-    ],"claudePasses":1,"unknown":false,"carried":{"antigravity":true}}
+      {"id":"qwen","label":"Qwen Code","providers":["qwen"],"method":"key","keyName":"DashScope API key","keyUrl":"https://bailian.console.alibabacloud.com/?apiKey=1","saved":false,"savedAt":null},
+      {"id":"antigravity","label":"Antigravity","providers":["antigravity"],"method":"key","keyName":"Gemini API key","keyUrl":"https://aistudio.google.com/apikey","saved":true,"savedAt":1700000000000}
+    ],"unknown":false,"carried":{"antigravity":false}}
     """#)
 
     /// Two open chats, one with a subagent under it (it moves with its parent).
@@ -406,6 +439,7 @@ private struct CloudWorkFixture: View {
     lane.laneType = "worktree"
     return WorkSessionListRow(
       session: session,
+      place: SyncPlace(machineKey: nil, projectId: nil, rootPath: nil),
       lane: lane,
       chatSummary: summary,
       isArchived: false,
@@ -428,8 +462,7 @@ private struct CloudWorkFixture: View {
       deleteSessionAvailable: true,
       laneMenu: WorkSessionLaneMenuActions(
         restsOnCloud: { _ in true },
-        hasCloudComputer: { _ in asleep },
-        canDelete: { _ in asleep }
+        hasCloudComputer: { _ in asleep }
       ),
       restartAvailable: asleep,
       localHandoffAvailable: asleep,
@@ -828,16 +861,19 @@ private struct CloudAccountTabsFixture: View {
 }
 
 /// Settings › ADE Cloud's sign-ins read straight from the account: a Qwen
-/// key to add, and an Antigravity sign-in carried from ADE desktop.
+/// key to add, and Antigravity's optional Gemini key, saved.
 private struct CloudSettingsDirectFixture: View {
   var body: some View {
     NavigationStack {
       ScrollView {
-        SettingsCloudAccountProviders(
-          syncService: SyncService.shared ?? SyncService(),
-          fixtureSignIns: CloudAtRestPreviews.Data.signIns
-        )
-        .padding(.vertical, 12)
+        ForEach(CloudNoComputerFixtureData.catalog.providers.filter { ["qwen", "antigravity"].contains($0.provider) }, id: \.provider) { item in
+          SettingsCloudProviderAccess(
+            syncService: SyncService.shared ?? SyncService(),
+            provider: item,
+            fixtureSignIns: CloudAtRestPreviews.Data.signIns
+          )
+          .padding(.vertical, 12)
+        }
       }
       .background(ADEColor.pageBackground.ignoresSafeArea())
       .navigationTitle(Brand.cloudName)

@@ -71,7 +71,6 @@ canvas{touch-action:none;cursor:pointer;background:transparent}
     var pc = new RTCPeerConnection({ iceServers: ice });
     var stream = new MediaStream();
     pc.addTransceiver("video", { direction: "recvonly" });
-    pc.addTransceiver("audio", { direction: "recvonly" });
     pc.ontrack = function(event){ if (event.track.kind === "video") { stream.addTrack(event.track); video.srcObject = stream; resume(); } };
     pc.onconnectionstatechange = function(){ if (pc.connectionState === "failed" || pc.connectionState === "closed") end(); };
     var offer = await pc.createOffer(); await pc.setLocalDescription(offer);
@@ -83,9 +82,9 @@ canvas{touch-action:none;cursor:pointer;background:transparent}
       pc.addEventListener("icegatheringstatechange", function(){ if (pc.iceGatheringState === "complete") finish(); });
       pc.addEventListener("icecandidate", function(e){
         if (!e.candidate) return finish();
-        // Start the 250ms settle grace only once a non-host candidate arrives (or when no ICE servers are configured),
+        // Start the 250ms settle grace once a non-host candidate arrives,
         // so strict-firewall clients never truncate slower STUN/TURN relay allocation.
-        if (!graceT && (!ice.length || !/\btyp host\b/.test(e.candidate.candidate || ""))) graceT = setTimeout(finish, 250);
+        if (!done && !graceT && !/\\btyp host\\b/.test(e.candidate.candidate || "")) graceT = setTimeout(finish, 250);
       });
     });
     var answer = await fetch(whep, { method: "POST", headers: { "content-type": "application/sdp" }, body: pc.localDescription.sdp });
@@ -114,13 +113,24 @@ canvas{touch-action:none;cursor:pointer;background:transparent}
     var rect = canvas.getBoundingClientRect();
     return { x: Math.round(Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width)) * W), y: Math.round(Math.max(0, Math.min(1, (event.clientY - rect.top) / rect.height)) * H) };
   }
-  var down = null;
+  var down = null, moveRaf = 0, movePoint = null;
+  function flushMove(){
+    if (moveRaf) { cancelAnimationFrame(moveRaf); moveRaf = 0; }
+    if (movePoint && down) { var mp = movePoint; movePoint = null; send("TOUCH_MOVE", mp); }
+    else movePoint = null;
+  }
   // A cancelled press gives no focus by itself: it focuses a hidden input instead, so keys reach this page
   // (in an iframe, and in the iPhone app's web view, which sends keys only to a text field). No on-screen keyboard.
-  canvas.addEventListener("pointerdown", function(event){ event.preventDefault(); keys.focus({ preventScroll: true }); resume(); canvas.setPointerCapture && canvas.setPointerCapture(event.pointerId); var p = point(event); down = { x: p.x, y: p.y, at: Date.now(), last: p }; send("TOUCH_DOWN", p); });
-  canvas.addEventListener("pointermove", function(event){ if (!down) return; var p = point(event); down.last = p; send("TOUCH_MOVE", p); });
+  canvas.addEventListener("pointerdown", function(event){ event.preventDefault(); keys.focus({ preventScroll: true }); resume(); canvas.setPointerCapture && canvas.setPointerCapture(event.pointerId); var p = point(event); down = { x: p.x, y: p.y, at: Date.now(), last: p }; movePoint = null; send("TOUCH_DOWN", p); });
+  canvas.addEventListener("pointermove", function(event){
+    if (!down) return;
+    var p = point(event); down.last = p; movePoint = p;
+    if (!moveRaf) moveRaf = requestAnimationFrame(function(){ moveRaf = 0; if (!down || !movePoint) { movePoint = null; return; } var mp = movePoint; movePoint = null; send("TOUCH_MOVE", mp); });
+  });
   function lift(event){
-    if (!down) return; var p = event && event.clientX !== undefined ? point(event) : down.last; var held = Date.now() - down.at;
+    if (!down) return;
+    flushMove();
+    var p = event && event.clientX !== undefined ? point(event) : down.last; var held = Date.now() - down.at;
     var gesture = Math.hypot(p.x - down.x, p.y - down.y) >= 12 ? "drag" : held >= 500 ? "long_press" : "tap";
     send("TOUCH_UP", { x: p.x, y: p.y, gesture: gesture, duration_ms: held }); down = null;
     if (gesture === "tap") { flush(); lastTap = { x: p.x, y: p.y }; }
@@ -131,16 +141,35 @@ canvas{touch-action:none;cursor:pointer;background:transparent}
     event.preventDefault();
     var p = point(event);
     if (!wheel) { wheel = { x: p.x, y: p.y, cx: p.x, cy: p.y, at: Date.now() }; send("TOUCH_DOWN", { x: p.x, y: p.y }); }
-    wheel.cx = Math.max(0, Math.min(W, wheel.cx - event.deltaX)); wheel.cy = Math.max(0, Math.min(H, wheel.cy - event.deltaY));
-    send("TOUCH_MOVE", { x: Math.round(wheel.cx), y: Math.round(wheel.cy) });
+    var nx = Math.max(0, Math.min(W, wheel.cx - event.deltaX));
+    var ny = Math.max(0, Math.min(H, wheel.cy - event.deltaY));
+    if (ny < 24 || ny > H - 24) {
+      send("TOUCH_MOVE", { x: Math.round(nx), y: Math.round(ny) });
+      send("TOUCH_UP", { x: Math.round(nx), y: Math.round(ny), gesture: "drag", duration_ms: Date.now() - wheel.at });
+      var ay = ny < 24 ? Math.max(Math.round(H * 0.5), Math.min(H - 24, p.y)) : Math.min(Math.round(H * 0.5), Math.max(24, p.y));
+      wheel.x = p.x; wheel.y = ay; wheel.cx = p.x; wheel.cy = ay; wheel.at = Date.now();
+      send("TOUCH_DOWN", { x: p.x, y: ay });
+    } else {
+      wheel.cx = nx; wheel.cy = ny;
+      send("TOUCH_MOVE", { x: Math.round(wheel.cx), y: Math.round(wheel.cy) });
+    }
     clearTimeout(wheel.timer);
-    wheel.timer = setTimeout(function(){ send("TOUCH_UP", { x: Math.round(wheel.cx), y: Math.round(wheel.cy), gesture: "drag", duration_ms: Date.now() - wheel.at }); wheel = null; }, 120);
+    wheel.timer = setTimeout(function(){ send("TOUCH_UP", { x: Math.round(wheel.cx), y: Math.round(wheel.cy), gesture: "drag", duration_ms: Date.now() - wheel.at }); wheel = null; }, 60);
   }, { passive: false });
-  // Typing goes to the field last tapped, as Revyl's own player sends it: the
-  // text at that point, a few keys at a time; Enter and Backspace as keys there.
+  // Typing goes to the field last tapped, as Revyl's own player sends it: leading-edge
+  // sends the first key immediately, batching any burst within 25ms; Enter and Backspace as keys there.
   var lastTap = null, typed = "", typeTimer = null;
-  function flush(){ clearTimeout(typeTimer); typeTimer = null; if (!typed || !lastTap) { typed = ""; return; } send("INPUT", { x: lastTap.x, y: lastTap.y, value: typed, incremental: true, skip_tap: true, clear_first: false }); typed = ""; }
-  function type(text){ if (!lastTap) return; typed += text; if (!typeTimer) typeTimer = setTimeout(flush, 25); }
+  function sendTyped(text){ send("INPUT", { x: lastTap.x, y: lastTap.y, value: text, incremental: true, skip_tap: true, clear_first: false }); }
+  function flush(){ clearTimeout(typeTimer); typeTimer = null; if (!typed || !lastTap) { typed = ""; return; } var text = typed; typed = ""; sendTyped(text); }
+  function type(text){
+    if (!lastTap || !text) return;
+    if (!typeTimer) {
+      sendTyped(text);
+      typeTimer = setTimeout(flush, 25);
+    } else {
+      typed += text;
+    }
+  }
   var NAMED = { Enter: "ENTER", Backspace: "BACKSPACE" };
   addEventListener("keydown", function(event){
     if (event.metaKey || event.ctrlKey || event.altKey) return;

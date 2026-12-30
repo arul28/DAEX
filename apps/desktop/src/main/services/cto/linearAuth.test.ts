@@ -998,9 +998,11 @@ describe("linearOAuthService", () => {
 
 describe("linearClient", () => {
 
-  it("strips a pasted bearer prefix from manual API keys", async () => {
+  it("strips a pasted bearer prefix from a manual API key, and never repeats a key it can't send", async () => {
+    let token = "Bearer lin_api_test";
     const fetchImpl = vi.fn(async (_url: string, init?: RequestInit) => {
-      expect(init?.headers).toMatchObject({ authorization: "lin_api_test" });
+      // `fetch` builds these headers, and its own refusal has the whole value in it.
+      expect(new Headers(init?.headers).get("authorization")).toBe("lin_api_test");
       return new Response(
         JSON.stringify({
           data: {
@@ -1013,7 +1015,7 @@ describe("linearClient", () => {
 
     const client = createLinearClient({
       credentials: {
-        getTokenOrThrow: () => "Bearer lin_api_test",
+        getTokenOrThrow: () => token,
         getStatus: () => ({ authMode: "manual" }),
       } as any,
       fetchImpl: fetchImpl as any,
@@ -1021,6 +1023,11 @@ describe("linearClient", () => {
     });
 
     await expect(client.getViewer()).resolves.toEqual({ id: "viewer-1", name: "Alex" });
+    fetchImpl.mockClear();
+    token = "lin_api_secret\nlin_api_secret";
+    const refusal = await client.getViewer().then(() => "sent", (error: Error) => error.message);
+    expect(refusal).not.toMatch(/sent|lin_api/);
+    expect(fetchImpl).not.toHaveBeenCalled();
   });
 });
 

@@ -124,13 +124,13 @@ struct CloudSponsoredCard: View {
 
   private func stateLine(_ sponsored: CloudSponsoredState) -> String {
     // What the cards do, as the chat's question and notice say it (`CloudPlans.tsx` `SPONSORED_SETTINGS_DO`).
-    let does = "\(Brand.cloudName) chats can show one card under a finished reply, and an agent may suggest a sponsored tool."
+    let does = "\(Brand.cloudName) chats can show one card during or after a reply, and an agent may suggest a sponsored tool."
     guard sponsored.granted || sponsored.toldOn else {
       return "Off. When on, free \(does)\(sponsored.gpcOff ? " \(CloudSponsoredState.gpcOffLine)" : "")"
     }
     return sponsored.ads
       ? "On.\(sponsored.toldOn || toldHere ? " They start on where you are; you can turn them off here." : "") Free \(does)"
-      : "On, but none show for you now: sponsored cards run only in Free \(Brand.cloudName) chats, in the countries Gravity serves."
+      : "On, but none show for you now: sponsored cards run only in Free \(Brand.cloudName) chats, in supported countries."
   }
 
   private func save(_ consent: String, confirmed: Bool = false, since: Int? = nil) {
@@ -154,13 +154,14 @@ struct CloudSponsoredCard: View {
 
 /// DAEX Free Models' own switch, apart from sponsored cards: on is the
 /// account's yes (`CloudFreeModelsState.consent`). Turning it off here stops
-/// them on every device; turning them on is the one-time sheet in the model
-/// picker, which says what Gravity receives before the yes.
+/// them on every device; turning them on opens the one-time sheet, which says
+/// what Gravity receives before the yes.
 struct CloudFreeModelsCard: View {
   let pageAccount: CloudPhoneAccount?
   let syncService: SyncService
   @ObservedObject private var accountStore = AccountCloudStore.shared
   @State private var saving = false
+  @State private var asking = false
   @State private var failure: String?
 
   private var state: CloudFreeModelsState? { (accountStore.account ?? pageAccount)?.freeModels }
@@ -169,10 +170,10 @@ struct CloudFreeModelsCard: View {
     if let state {
       VStack(alignment: .leading, spacing: 0) {
         ADESettingsRow(title: "\(Brand.name) Free Models", symbol: "gift") {
-          if state.granted {
+          if state.granted || state.available {
             Toggle("\(Brand.name) Free Models", isOn: Binding(
-              get: { !saving },
-              set: { on in if !on { turnOff() } }
+              get: { state.granted && !saving },
+              set: { on in if on { asking = true } else { turnOff() } }
             ))
             .labelsHidden()
             .tint(ADEColor.accent)
@@ -181,18 +182,27 @@ struct CloudFreeModelsCard: View {
             Text("Off").font(.system(size: 13)).foregroundStyle(ADEColor.textSecondary)
           }
         }
-        Text(state.granted
-          ? "On. Free models in the model picker, on any computer and any plan; each chat that uses one shows an ad. Turning this off stops them on every device."
-          : "Off. To turn them on, pick one of them in the model picker.")
+        Text(explanation(state))
           .font(.system(size: 13))
           .foregroundStyle(ADEColor.textSecondary)
           .fixedSize(horizontal: false, vertical: true)
           .padding(.horizontal, ADEKit.inset)
           .padding(.top, -2)
           .padding(.bottom, failure == nil ? 12 : 4)
+        if let ids = state.upgradeModelIds, !ids.isEmpty {
+          let names = workAdeFreeModels.filter { ids.contains($0.id) }.map(\.displayName)
+          if !names.isEmpty {
+            Text("\(Brand.name) Plus, Pro and Max include \(names.formatted(.list(type: .and))) and 2× the daily allowance.")
+              .font(.footnote)
+              .foregroundStyle(ADEColor.textSecondary)
+              .fixedSize(horizontal: false, vertical: true)
+              .padding(.horizontal, ADEKit.inset)
+              .padding(.bottom, 12)
+          }
+        }
         // Their own daily allowance, apart from the credits. The bar reads it again while it is on screen.
         if let usage = state.usageInCards {
-          WorkFreeModelsDayBar(usage: usage, syncService: syncService)
+          WorkFreeModelsDayBar(usage: usage, syncService: syncService, hasNoBarModels: state.noBarModelIds?.isEmpty == false)
             .padding(.horizontal, ADEKit.inset)
             .padding(.bottom, 14)
         }
@@ -205,7 +215,27 @@ struct CloudFreeModelsCard: View {
         }
       }
       .adeKitCard(padding: nil)
+      .sheet(isPresented: $asking) {
+        WorkFreeModelsGateSheet(modelId: state.modelIds.first ?? "", modelName: "") {
+          if let failure = await cloudSaveFreeModelsAnswer(CloudSponsoredState.granted) { return failure }
+          asking = false
+          return nil
+        } onReady: {
+          asking = false
+        } onClose: {
+          asking = false
+        }
+      }
     }
+  }
+
+  private func explanation(_ state: CloudFreeModelsState) -> String {
+    if state.granted {
+      return "On. Chats using \(Brand.name) Free Models show ads. Your plan determines which models you can pick. Turning this off stops them on every device."
+    }
+    return state.available
+      ? "Off. Chats using \(Brand.name) Free Models show ads."
+      : "Not available where you are right now."
   }
 
   private func turnOff() {

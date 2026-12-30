@@ -862,6 +862,13 @@ renders per switch; warm first frame 55-65 → 50-57 ms, worst frame ~86 → 53-
   `selectedSessionId`): pass them only where read, or through `useLatestCallback`.
 - **Seed the first virtual window** from the last measured pane height and, for a
   scrolled-up chat, from the restore target, so rows mount in one wave.
+- **Mounted rows are measured by the shared `ResizeObserver` only,** in one batch
+  with one scroll correction. A layout read in each row's own effect forced a
+  layout per row while scrolling. The narrow first window is the exception: it
+  reads the height of its row column once, because estimates can run high.
+- **A delayed badge read counts from the switch.** Attached shells and the MCP
+  chip wait 300 to 350 ms over the relay so `chat.openBundle` goes first. A timer
+  that starts again on each session event never ends in a busy project.
 
 ### A streamed reply against PandaCode and T3 Code (eleventh pass)
 
@@ -968,6 +975,8 @@ baseline with a turn running. It also records long tasks and a CPU profile
 - **Hooks return memoized objects.** `useCodexVoice` returned a new object per
   render and re-rendered the voice bar on every key.
 - Left: `ComposerDrafts` takes the draft text (20 renders per 20 keys).
+- **Home reads the draft through a store too** (`homeComposerDraftStore`): the
+  page subscribed to the draft, so each key rendered every widget.
 
 A selected chat at its resident cap (60,000 events or 32 MB) trims one
 event from the front on every flush, which gives a new list each time and

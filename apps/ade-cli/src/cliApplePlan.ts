@@ -77,7 +77,7 @@ export function applePlanHelpText(): string {
     "  --change          With --ask: the person wants to change a remembered choice, so show the card again",
     '  --why "<text>"    What you need it for, in a few plain words. The person reads it on the card',
     "  --target <machine|here>  Preview or test on a named Mac or here (alias --machine).",
-    "                    The person's pick wins over it. Without one, another computer or credits ask first.",
+    "                    The person's pick wins. Only --ask can open a device picker.",
     "  --scheme <name>, --configuration <name>",
     "                    ship: what to archive, when it is not the default scheme with Release.",
     "                    The card names it and the release command carries it",
@@ -95,7 +95,7 @@ export function applePlanHelpText(): string {
     "",
     "Exit codes:",
     "  0  A route was chosen, the person said Not now, or the plan needs no answer",
-    "  3  Waiting for the person (the card is still open) or the card closed unanswered. Never a refusal",
+    "  3  Waiting for the saved computer, the person's answer, or the card closed unanswered.",
   ].join("\n");
 }
 
@@ -310,7 +310,7 @@ export function parseApplePlanArgs(
   }
   return {
     intent: intent ?? "preview",
-    ask: ask || Boolean(targetPreference),
+    ask,
     ...(targetPreference ? { targetPreference } : {}),
     ...(scheme ? { scheme } : {}),
     ...(configuration ? { configuration } : {}),
@@ -361,6 +361,10 @@ export function formatApplePlanText(raw: unknown): string {
   if (plan.facts) {
     const { host, app } = plan.facts;
     lines.push(`Planning on ${host.machineName || host.machineKey || "this machine"} · ${app.root ?? "No project"}`);
+  }
+  if (plan.mode === "wait") {
+    lines.push(plan.answerWait?.message ?? `${plan.why} Nothing ran. This plan isn't watching the computer. Retry when it has room, or use --ask in a DAEX chat to wait automatically.`);
+    return lines.join("\n");
   }
   if (plan.why) lines.push(plan.why);
 
@@ -454,7 +458,7 @@ export function formatApplePlanText(raw: unknown): string {
   return lines.join("\n");
 }
 
-/** 3 while the card has no answer (still open, or closed unanswered): never the same as a refusal. */
+/** Exit 3 if waiting on the computer or a card, including read-only plans. */
 export function applePlanExitCode(this: { steps: readonly { params?: unknown }[] } | void, raw: unknown): number {
   const value = raw && typeof raw === "object" && "result" in raw && !("planId" in raw)
     ? (raw as { result: unknown }).result : raw;
@@ -463,7 +467,7 @@ export function applePlanExitCode(this: { steps: readonly { params?: unknown }[]
   // The full CLI calls this on the execution plan before returning either
   // JSON or text. A compatible older brain can ignore a new request field
   // and return a previously authorized paid choice. Never print those steps.
-  const params = this?.steps[0]?.params;
+  const params = this?.steps?.[0]?.params;
   const call = isActionRecord(params) ? params.arguments : null;
   const requested = isActionRecord(call) && isActionRecord(call.args) ? call.args.targetPreference : null;
   if (requested && (!isActionRecord(inner) || inner.targetPreference !== requested)) {
@@ -475,7 +479,7 @@ export function applePlanExitCode(this: { steps: readonly { params?: unknown }[]
   if ((args.scheme && build.scheme !== args.scheme) || (args.configuration && build.configuration !== args.configuration)) {
     throw new CliToolError("The Apple planner did not confirm this scheme or configuration. Update the planning machine before using --scheme or --configuration.", {});
   }
-  return inner && typeof inner === "object" && (inner as Partial<MobilePlan>).answerWait ? 3 : 0;
+  return isActionRecord(inner) && (inner.mode === "wait" || inner.answerWait) ? 3 : 0;
 }
 
 /** Bind paths and claims once for both the bundled read and the full CLI. */

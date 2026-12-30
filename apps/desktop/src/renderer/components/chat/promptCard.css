@@ -69,6 +69,10 @@
   background-size: auto max(318px, 100%);
   border-radius: 12px;
 }
+/* The agent's own light in the clouds, as on its questions. A delete has none: a plain night, and nothing playful on it. */
+.ade-pc:is([data-agent], [data-approval="delete"]) .ade-pc-window::before { content: ""; position: absolute; inset: 0; }
+.ade-pc[data-agent] .ade-pc-window::before { background: linear-gradient(to top, var(--agent-glow) 6%, transparent 82%); mix-blend-mode: color; opacity: 0.55; }
+.ade-pc[data-approval="delete"] .ade-pc-window::before { background: rgba(12, 9, 34, 0.4); mix-blend-mode: normal; opacity: 1; }
 .ade-pc-window::after {
   content: "";
   position: absolute;
@@ -106,6 +110,14 @@
 .ade-pc-inline { box-shadow: none; animation: none; border-radius: 16px; }
 .ade-pc-inline .ade-pc-thing { animation: none; }
 
+/* A short ask over the prompt box, in one row: a piece of the sky, the words, the buttons. */
+.ade-pc-bar { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 10px 12px; padding: 10px 12px 10px 10px; }
+.ade-pc-bar > .ade-pc-receipt { border-radius: 11px; }
+.ade-pc-bar-words { min-width: 0; }
+.ade-pc-bar .ade-pc-question { margin: 0; line-height: 1.35; }
+.ade-pc-bar .ade-pc-fact { margin-top: 1px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ade-pc-bar-actions { display: flex; gap: 8px; }
+
 /* ── The whole card as the sky: a question and its answers ── */
 .ade-pc[data-scene] {
   --pc-night: #17123f;
@@ -133,6 +145,7 @@
 .ade-pc-head { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: start; column-gap: 12px; padding: 12px 12px 0 14px; }
 .ade-pc-head-face { display: grid; place-items: center; margin-top: 2px; }
 .ade-pc-agent { display: grid; place-items: center; overflow: hidden; width: 38px; height: 38px; border-radius: 11px; background: #fff; box-shadow: 0 5px 14px -4px rgba(8, 4, 34, 0.7); color: #1b1b1f; }
+.ade-pc-agent-large { width: 64px; height: 64px; border-radius: 17px; }
 /* A logo that brings its own disc fills the icon. */
 .ade-pc-agent > [style*="background"] { display: flex !important; align-items: center; justify-content: center; width: 100% !important; height: 100% !important; border-radius: 0 !important; }
 .ade-pc-agent:has(> img.rounded-full) { background: #020202; }
@@ -434,6 +447,21 @@ button.ade-pc-option:focus-visible { outline: 2px solid var(--pc-accent); outlin
 .ade-pc-from { display: inline-flex; align-items: center; align-self: center; flex: none; gap: 4px; }
 .ade-pc-trail { display: inline-flex; align-items: center; gap: 6px; min-width: 0; color: var(--pc-dim); font-size: 12px; }
 
+/* ── An agent that stops waiting (`CardTimeLimit.tsx`) ── */
+/* The line takes the card's own corners, so its ends never leave the edge. */
+.ade-pc-time { position: absolute; inset: 0; overflow: hidden; border-radius: inherit; pointer-events: none; }
+.ade-pc-time > i { position: absolute; inset: 0 0 auto; height: 2px; background: var(--pc-accent); transform-origin: left; animation: ade-pc-time linear both; transition: background-color 400ms ease; }
+.ade-pc-time[data-ending] > i { background: var(--color-warning); }
+@keyframes ade-pc-time { to { transform: scaleX(0); } }
+.ade-pc-time-note { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; transition: color 400ms ease; }
+.ade-pc-time-note[data-ending] { color: color-mix(in srgb, var(--color-warning) 72%, var(--color-fg)); }
+/* Both notes share one place, as wide as the longer one. */
+.ade-pc-time-note > [role="status"] { display: inline-grid; justify-items: start; }
+.ade-pc-time-note > [role="status"] > span { grid-area: 1 / 1; }
+.ade-pc-time-note > [role="status"] > [hidden] { display: inline; visibility: hidden; }
+.ade-pc[data-timed-out] :is(.ade-pc-question, .ade-acf-detail, .ade-acf-subject, .ade-acf-summary) { color: var(--pc-dim); opacity: 0.8; }
+.ade-pc[data-timed-out] .ade-pc-window { filter: saturate(0.35); opacity: 0.7; }
+
 /* The words a card is about, whole: a command, a server's note, a plan. They scroll in place. */
 .ade-acf-detail { max-height: 7.5em; margin: 5px 0 0; overflow: auto; color: var(--pc-dim); white-space: pre-wrap; overflow-wrap: anywhere; }
 .ade-acf-caption { display: block; margin-top: 10px; color: var(--pc-dim); font-size: 12px; font-weight: 500; }
@@ -469,15 +497,31 @@ button.ade-pc-option:focus-visible { outline: 2px solid var(--pc-accent); outlin
   color: #fff;
 }
 
+/* An approval's buttons keep their row in a middling pane: its picture gives them the room. */
+@container (max-width: 700px) {
+  .ade-pc[data-approval] .ade-pc-grid { grid-template-columns: 110px minmax(0, 1fr); }
+  .ade-pc[data-approval] .ade-pc-thing { zoom: 0.76; }
+}
+
 /* A side panel or a small window: the picture becomes a strip on top. */
 @container (max-width: 480px) {
   .ade-pc[data-art] .ade-pc-grid { grid-template-columns: minmax(0, 1fr); }
   .ade-pc-window { height: 96px; min-height: 0; margin: 8px 8px 0; }
   .ade-pc-thing { zoom: 0.78; }
   .ade-pc-thing[data-tall] { zoom: 0.68; }
+  /* An approval comes up all day: here its words need the height more. */
+  .ade-pc[data-approval] .ade-pc-grid { grid-template-columns: minmax(0, 1fr); }
+  .ade-pc[data-approval] .ade-pc-window { display: none; }
   .ade-pc-chip { padding: 0 6px; }
   .ade-pc-body { padding: 10px 12px 12px; }
   .ade-pc-option-text > span { margin-left: 0; }
+}
+
+/* The one-row ask: its buttons take a row of their own and share it. */
+@container (max-width: 480px) {
+  .ade-pc-bar { grid-template-columns: auto minmax(0, 1fr); padding-right: 10px; }
+  .ade-pc-bar-actions { grid-column: 1 / -1; flex-wrap: wrap; }
+  .ade-pc-bar-actions > .ade-pc-btn { flex: 1 1 auto; justify-content: center; }
 }
 
 /* So narrow that two tabs with pictures do not fit on one line. */
@@ -485,6 +529,26 @@ button.ade-pc-option:focus-visible { outline: 2px solid var(--pc-accent); outlin
   .ade-icc-connect .ade-icc-tab > svg { display: none; }
 }
 
-@media (prefers-reduced-motion: reduce) { .ade-pc, .ade-pc-thing { animation: none; } :is(.ade-pc-turn, .ade-pc-plug) { transition: none; } }
-html[data-motion="reduced"] :is(.ade-pc, .ade-pc-thing) { animation: none; }
+@media (prefers-reduced-motion: reduce) { .ade-pc, .ade-pc-thing, .ade-pc-time > i { animation: none; } :is(.ade-pc-turn, .ade-pc-plug) { transition: none; } }
+html[data-motion="reduced"] :is(.ade-pc, .ade-pc-thing, .ade-pc-time > i) { animation: none; }
 html[data-motion="reduced"] :is(.ade-pc-turn, .ade-pc-plug) { transition: none; }
+
+/* Access stays visible on the chat approval before the user shares anything. */
+.ade-pc-mcp-access { min-width: 0; font-size: 0.95em; overflow-wrap: anywhere; }
+.ade-pc-mcp-access > summary { cursor: pointer; }
+.ade-pc-mcp-access > summary span { display: inline-block; margin-inline-start: 8px; text-decoration: underline; }
+.ade-pc-mcp-access > div { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.ade-pc-mcp-access > div > label { flex: 1 1 180px; display: grid; min-width: 0; gap: 4px; }
+.ade-pc-mcp-access select {
+  background: var(--pc-field);
+  color: var(--pc-ink);
+  font: inherit;
+  padding: 6px 8px;
+  min-width: 0;
+  width: 100%;
+  border: 1px solid var(--pc-line);
+  border-radius: 8px;
+  text-overflow: ellipsis;
+}
+.ade-pc-mcp-access p { margin: 6px 0 0; }
+.ade-pc-mcp-access input { accent-color: var(--pc-accent); vertical-align: middle; }

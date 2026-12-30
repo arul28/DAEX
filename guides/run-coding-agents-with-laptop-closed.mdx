@@ -13,16 +13,16 @@ Start the task, close the laptop, and follow along on the web or your phone. Thi
 
 <Steps>
   <Step title="Push what the agent needs">
-    A cloud lane starts from the pushed copy of its branch on GitHub. Push any commits the task depends on.
+    A cloud lane starts from the pushed copy of its branch on DAEX or GitHub. Push any commits the task depends on.
   </Step>
   <Step title="Start a chat on DAEX Cloud">
     In the desktop app or at [app.ade-app.dev](https://app.ade-app.dev), start a new chat. In **Run on**, pick **DAEX Cloud** and a size. **Small** (2 CPUs, 4 GB) is enough for most work.
   </Step>
-  <Step title="Pick an agent and send the task">
-    DAEX makes the computer, clones the repository and starts the agent. The setup steps show in the chat.
+  <Step title="Pick an agent and model">
+    For a Claude Code or Codex chat, [choose a compatible API key](/agents/pick-an-agent#choose-who-pays-for-a-cloud-chat) or confirm a Cloud default. On DAEX Cloud, Claude and ChatGPT subscriptions work in **CLI sessions** only. **Run locally + Cloud** keeps the chat on your own computer, which needs to stay awake.
   </Step>
-  <Step title="Sign in to the agent if asked">
-    If the agent is not signed in on DAEX Cloud yet, a card asks you to sign in. You have 30 minutes. Do it once and later cloud chats reuse it.
+  <Step title="Send the task and sign in if asked">
+    DAEX makes the computer, clones the repository and starts the agent. Follow the setup steps in the chat. Claude Code, Codex and Antigravity sign in separately on each computer.
   </Step>
   <Step title="Close the laptop">
     The chat and its terminals live on the cloud computer. Closing the tab or the lid does not touch them.
@@ -30,7 +30,7 @@ Start the task, close the laptop, and follow along on the web or your phone. Thi
 </Steps>
 
 <Frame caption="A new chat on DAEX Cloud with the size menu open. Small has no time limit.">
-  <img src="/media/current/composer-cloud-size.jpg" alt="A new chat set to run on DAEX Cloud with the size menu open: Small, Medium, Large and X-Large" />
+  <img src="/media/current/composer-cloud-size.jpg" alt="A new chat set to run on DAEX Cloud with the computer size menu open: Linux Standard, Linux Full, and Mac" />
 </Frame>
 
 <Tip>
@@ -65,7 +65,7 @@ A sleeping computer uses no credits. When it waits on your approval, it may slee
 
 ## Unused computers
 
-DAEX deletes a cloud computer nobody uses: after 3 days on Free and 10 days on a paid plan. It warns you first in the chat and by email, with a **Keep it** button. It saves work that is not on GitHub before deleting. Files git ignores, such as `.env`, are not kept. The lane and its chats stay, and your next message makes a new computer from the lane's branch.
+DAEX deletes a cloud computer nobody uses: after 3 days on Free and 10 days on a paid plan. It warns you first in the chat and by email, with a **Keep it** button. It saves unpushed work before deleting. Files git ignores, such as `.env`, are not kept. The lane and its chats stay, and your next message makes a new computer from the lane's branch.
 
 ## What it costs
 

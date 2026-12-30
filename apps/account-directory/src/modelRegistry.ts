@@ -1,6 +1,7 @@
 import { authenticate, type CallerTokenEnv } from "./callerToken";
 import { refuseSignedOutMachine } from "./machineGrants";
 import { logModelRegistryRefresh, logModelRegistryRequest } from "./logging";
+import { reportOperationalFailure } from "./operationalFailures";
 import {
   MODEL_REGISTRY_AA_ATTRIBUTION,
   MODEL_REGISTRY_PATH,
@@ -1092,6 +1093,7 @@ export async function runModelRegistryCron(
     modelsDevError: result.sources?.modelsDev.error,
     durationMs: Date.now() - startedAt,
   });
+  if (!settled && priorFailures >= 2) reportOperationalFailure("model_registry.refresh_stalled");
   return { ran: true, result };
 }
 

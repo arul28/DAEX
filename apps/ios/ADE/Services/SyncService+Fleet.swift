@@ -39,8 +39,8 @@ struct SyncFleetChatLocation: Equatable {
 extension SyncService {
   /// Finds `sessionId` across every machine this phone reads (including
   /// resting DAEX Cloud computers' synthetic rosters). Checks `preferredMachineKey`
-  /// and `remoteMachineChat(sessionId:)` first, then other non-focused machines,
-  /// then the focused machine. The focused machine's chats are in the phone's
+  /// and `remoteMachineChat(sessionId:)` first, then other other machines,
+  /// then the workspace owner. The workspace owner's chats are in the phone's
   /// own roster, not in `machineFleet`.
   ///
   /// `preferredMachineKey` with `preferredProjectId` name one copy: the chat is
@@ -66,7 +66,7 @@ extension SyncService {
       return nil
     }
     func find(on machineKey: String, projectId: String? = nil) -> SyncFleetChatLocation? {
-      let projects = (machineKey == focusedMachineKey
+      let projects = (machineKey == workspaceMachineKey
         ? rosterProjectsIncludingOlderChats
         : machineFleet?.machine(for: machineKey)?.projects) ?? []
       return find(
@@ -86,10 +86,10 @@ extension SyncService {
     if let key = route?.machineKey, key != preferredMachineKey, let found = find(on: key) { return found }
     // Resting (unpaired) DAEX Cloud rosters too: a sleeping computer's chats live there.
     for machine in (machineFleet?.machines ?? []) + (machineFleet?.restingCloudMachines ?? [])
-    where machine.machineKey != focusedMachineKey {
+    where machine.machineKey != workspaceMachineKey {
       if let found = find(in: machine.projects, machineKey: machine.machineKey) { return found }
     }
-    return focusedMachineKey.flatMap { find(on: $0) }
+    return workspaceMachineKey.flatMap { find(on: $0) }
   }
 
   /// Where a chat that `sessionId`'s chat names (its parent or a child) lives:
@@ -101,12 +101,12 @@ extension SyncService {
     } ?? fleetChatLocation(sessionId: relatedId, preferredMachineKey: own.machineKey)
   }
 
-  /// The lane id that opens the chat at `location`: plain for the focused
-  /// machine's open project, else namespaced, also for the focused machine's
+  /// The lane id that opens the chat at `location`: plain for the workspace
+  /// machine's open project, else namespaced, also for the workspace owner's
   /// other checkouts. It names its checkout when another copy there has the lane.
   func navigationLaneId(of location: SyncFleetChatLocation) -> String {
     let checkout = checkoutsOfActiveProject(on: location.machineKey).first { $0.projectId == location.projectId }
-    if checkout == nil, location.machineKey == focusedMachineKey { return location.chat.laneId }
+    if checkout == nil, location.machineKey == workspaceMachineKey { return location.chat.laneId }
     let laneId = workRemoteLaneId(machineKey: location.machineKey, laneId: location.chat.laneId)
     return checkout.map { self.laneId(laneId, inCheckout: $0) } ?? laneId
   }
@@ -118,7 +118,7 @@ extension SyncService {
 /// (file reads by artifact id) still reach the right machine.
 enum SyncFleetTaskRoute {
   @TaskLocal static var chat: SyncRemoteMachineChat?
-  /// The project of a chat on the focused machine that is not its active
+  /// The project of a chat on the workspace owner that is not its active
   /// project, so its artifact reads name that project.
   @TaskLocal static var project: String?
   /// The scout's chat whose proof is read: its files come from the scout's home.
@@ -147,113 +147,54 @@ func syncFleetParseMarkedProjectId(_ value: String?) -> (machineKey: String, pro
   return (String(parts[1]), String(parts[2]))
 }
 
-/// Returns the non-focused fleet machine key targeted by `(targetProjectId, laneId)`,
+/// Returns the other fleet machine key targeted by `(targetProjectId, laneId)`,
 /// matching `routeOrStripFleetTarget` precedence (`laneId` remote namespace first,
-/// then fleet-marked `targetProjectId`), or nil when the command targets the focused machine.
+/// then fleet-marked `targetProjectId`), or nil when the command targets the workspace owner.
 func syncFleetTargetMachineKey(
   targetProjectId: String?,
   laneId: String?,
-  focusedMachineKey: String?
+  workspaceMachineKey: String?
 ) -> String? {
   if let laneId,
      let remote = workParseRemoteLaneId(laneId),
-     remote.machineKey != focusedMachineKey {
+     remote.machineKey != workspaceMachineKey {
     return remote.machineKey
   }
   if let marked = syncFleetParseMarkedProjectId(targetProjectId),
-     marked.machineKey != focusedMachineKey {
+     marked.machineKey != workspaceMachineKey {
     return marked.machineKey
   }
   return nil
 }
 
 /// Pure, zero-allocation check for whether a command targeting `(targetProjectId, laneId)`
-/// can be sent live. Targets pointing at a non-focused fleet machine check that machine's
-/// live state instead of gating on the focused socket.
+/// can be sent live. Targets pointing at a other fleet machine check that machine's
+/// live state instead of gating on the project socket.
 func syncCanSendLiveCommand(
   targetProjectId: String?,
   laneId: String?,
-  focusedMachineKey: String?,
-  focusedCanSendLive: Bool,
+  workspaceMachineKey: String?,
+  workspaceCanSendLive: Bool,
   isFleetMachineLive: (String) -> Bool
 ) -> Bool {
   if let targetMachineKey = syncFleetTargetMachineKey(
     targetProjectId: targetProjectId,
     laneId: laneId,
-    focusedMachineKey: focusedMachineKey
+    workspaceMachineKey: workspaceMachineKey
   ) {
     return isFleetMachineLive(targetMachineKey)
   }
-  return focusedCanSendLive
-}
-
-/// Target chosen by automatic offline failover when the focused machine drops
-/// offline past its reconnect window (or is disconnected by the user) while
-/// inside an active project.
-struct SyncOfflineFailoverTarget: Equatable {
-  let machineKey: String
-  let projectId: String
-  let rootPath: String?
-  let displayName: String
-}
-
-/// Pure policy for automatic offline failover while inside an active project,
-/// matching web's `useWebTabsFollowComputers`. Zero timers/polling: called
-/// strictly on `focusedMachineListsWork` transitions. Prefers a non-cloud live
-/// fleet machine holding the same repository/project, never wakes a sleeping
-/// cloud computer, and enforces a cooldown to prevent failover thrashing.
-func syncOfflineFailoverTarget(
-  inActiveProject: Bool,
-  isAccountProjectScope: Bool,
-  isProjectSwitching: Bool,
-  focusedMachineListsWork: Bool,
-  focusedMachineKey: String?,
-  candidateRepos: [WorkRemoteMachineRepo],
-  isLive: (String) -> Bool,
-  isCloud: (String) -> Bool,
-  displayName: (WorkRemoteMachineRepo) -> String,
-  lastFailoverAt: Date?,
-  now: Date,
-  cooldown: TimeInterval = 15
-) -> SyncOfflineFailoverTarget? {
-  guard inActiveProject,
-        !isAccountProjectScope,
-        !isProjectSwitching,
-        !focusedMachineListsWork
-  else { return nil }
-  if let lastFailoverAt, now.timeIntervalSince(lastFailoverAt) < cooldown {
-    return nil
-  }
-  var fallbackCloud: WorkRemoteMachineRepo?
-  for repo in candidateRepos {
-    guard repo.machineKey != focusedMachineKey, isLive(repo.machineKey) else { continue }
-    if !isCloud(repo.machineKey) {
-      return SyncOfflineFailoverTarget(
-        machineKey: repo.machineKey,
-        projectId: repo.projectId,
-        rootPath: repo.rootPath,
-        displayName: displayName(repo)
-      )
-    }
-    if fallbackCloud == nil { fallbackCloud = repo }
-  }
-  guard let cloud = fallbackCloud else { return nil }
-  return SyncOfflineFailoverTarget(
-    machineKey: cloud.machineKey,
-    projectId: cloud.projectId,
-    rootPath: cloud.rootPath,
-    displayName: displayName(cloud)
-  )
+  return workspaceCanSendLive
 }
 
 enum SyncFleetTargetResolution {
   case routed(Any)
-  /// For the focused machine: the plain project id and its root, and the args
+  /// For the workspace owner: the plain project id and its root, and the args
   /// with any machine tag taken off their lane ids.
-  case focused(projectId: String?, rootPath: String?, args: [String: Any])
+  case projectLink(projectId: String?, rootPath: String?, args: [String: Any])
 }
 
-/// The transport terms a host's `hello_ok` sets. The focused connection and
+/// The transport terms a host's `hello_ok` sets. The project connection and
 /// the roster connections read them the same way.
 struct SyncHelloNegotiation {
   let features: [String: Any]?
@@ -300,5 +241,126 @@ struct SyncHelloNegotiation {
       }
     }
     return false
+  }
+}
+
+// MARK: - The place of a delete, an archive or a Lead change
+
+/// The computer and the project a delete or an archive is about. A menu or a
+/// question takes it when it opens, and every send compares it with where the
+/// command would go then: two copies of a project have chats and lanes with the
+/// same ids, and the list can go over to the other copy meanwhile.
+struct SyncPlace: Equatable {
+  /// Nil while no computer is workspace.
+  let machineKey: String?
+  /// Nil for a DAEX Cloud computer, which has one copy, and outside a project.
+  let projectId: String?
+  let rootPath: String?
+
+  /// One folder on one computer. The phone and the computer can know an open
+  /// project by two ids, so the folder says it too.
+  func isSame(as other: SyncPlace) -> Bool {
+    guard machineKey == other.machineKey else { return false }
+    return projectId == other.projectId || (rootPath != nil && rootPath == other.rootPath)
+  }
+}
+
+/// Code 51: the command was never sent.
+let syncPlaceChangedError = NSError(domain: "ADE", code: 51, userInfo: [
+  NSLocalizedDescriptionKey: "This moved to another computer or copy, so nothing changed.",
+])
+
+extension SyncService {
+  func place(machineKey: String?, projectId: String?, rootPath: String?) -> SyncPlace {
+    if isCloudFleetKey(machineKey) { return SyncPlace(machineKey: machineKey, projectId: nil, rootPath: nil) }
+    return SyncPlace(
+      machineKey: machineKey,
+      projectId: nonEmptyTrimmed(projectId),
+      rootPath: rootPath.flatMap { syncNormalizedProjectRootScope($0) }
+    )
+  }
+
+  /// The project that is open on the workspace owner.
+  var openProjectPlace: SyncPlace {
+    place(
+      machineKey: workspaceMachineKey,
+      projectId: activeProject.flatMap { rosterProject(for: $0) }?.projectId ?? activeProjectId,
+      rootPath: activeProjectRootPath
+    )
+  }
+
+  /// The copy that one computer's part of an "every computer" list is about.
+  func place(of copy: ProjectCopyMachine) -> SyncPlace {
+    guard !copy.usesProjectLink else { return openProjectPlace }
+    let projectId = syncFleetParseMarkedProjectId(copy.projectId)?.projectId ?? copy.projectId
+    return place(machineKey: copy.machineKey, projectId: projectId, rootPath: copy.rootPath)
+  }
+
+  /// The computer of a place, by the name every list shows.
+  func machineName(of place: SyncPlace) -> String {
+    if let machineKey = place.machineKey, machineKey != workspaceMachineKey {
+      return machineFleet?.machine(for: machineKey)?.name ?? "that computer"
+    }
+    return isCloudFleetKey(workspaceMachineKey) ? ADECloudMachine.name : workspaceMachineAccountName ?? "this computer"
+  }
+
+  /// Where a command about this chat goes now.
+  func place(ofSession sessionId: String) -> SyncPlace {
+    // A row of one saved copy names its computer itself.
+    if let saved = cloudSessionCopyRef(rowId: sessionId) {
+      return SyncPlace(machineKey: saved.machineKey, projectId: nil, rootPath: nil)
+    }
+    let remote = remoteMachineChat(sessionId: sessionId)
+    if isPersonalChatScope(sessionId: sessionId) || botChatId(for: sessionId) != nil || remote?.projectId.isEmpty == true {
+      return SyncPlace(machineKey: remote?.machineKey ?? workspaceMachineKey, projectId: nil, rootPath: nil)
+    }
+    let owner = leadOwner(of: sessionId)
+    guard !owner.keepsPhoneRow else { return openProjectPlace }
+    return place(machineKey: owner.machineKey, projectId: owner.projectId, rootPath: chatCommandScope(for: sessionId).rootPath)
+  }
+
+  /// Where a listed row says its chat is.
+  func place(ofRow row: TerminalSessionSummary) -> SyncPlace {
+    guard cloudSessionCopyRef(rowId: row.id) == nil else { return place(ofSession: row.id) }
+    guard let lane = workParseRemoteLaneId(row.laneId) else { return openProjectPlace }
+    let route = remoteMachineChat(sessionId: row.id).flatMap { $0.machineKey == lane.machineKey ? $0 : nil }
+    let projectId = lane.checkoutProjectId ?? row.checkoutProjectId ?? route?.projectId
+    return place(machineKey: lane.machineKey, projectId: projectId, rootPath: nil)
+  }
+
+  /// Where a command about this lane goes now. Throws where its id can mean two copies.
+  func place(ofLane laneId: String) throws -> SyncPlace {
+    guard let lane = workParseRemoteLaneId(laneId) else { return openProjectPlace }
+    if let workCopy = SyncRemoteWorkCopyProjects.shared.project(laneId: laneId) {
+      return place(machineKey: lane.machineKey, projectId: workCopy.projectId, rootPath: workCopy.rootPath)
+    }
+    guard let repo = try laneRepo(laneId: laneId) else { return openProjectPlace }
+    return place(machineKey: repo.machineKey, projectId: repo.projectId, rootPath: repo.rootPath)
+  }
+
+  /// The target of a command about a chat that must still be at `place`, or an
+  /// error when it is not. The target names its computer, so nothing that
+  /// happens before the send can take the command to another one.
+  func commandTarget(ofSession sessionId: String, at place: SyncPlace) throws -> (projectId: String?, rootPath: String?) {
+    guard self.place(ofSession: sessionId).isSame(as: place) else { throw syncPlaceChangedError }
+    let scope = chatCommandScope(for: sessionId)
+    guard !isPersonalChatScope(sessionId: sessionId), botChatId(for: sessionId) == nil,
+          cloudSessionCopyRef(rowId: sessionId) == nil,
+          syncFleetParseMarkedProjectId(scope.projectId) == nil else { return scope }
+    let owner = leadOwner(of: sessionId)
+    guard !owner.keepsPhoneRow else { return openProjectCommandTarget }
+    guard let machineKey = owner.machineKey, let projectId = nonEmptyTrimmed(owner.projectId) else { return scope }
+    return (syncFleetMarkedProjectId(machineKey: machineKey, projectId: projectId), scope.rootPath)
+  }
+
+  /// The same for a lane. A namespaced id names its computer and finds its copy.
+  func commandTarget(ofLane laneId: String, at place: SyncPlace) throws -> (projectId: String?, rootPath: String?) {
+    guard try self.place(ofLane: laneId).isSame(as: place) else { throw syncPlaceChangedError }
+    return isWorkRemoteLaneId(laneId) ? (nil, nil) : openProjectCommandTarget
+  }
+
+  private var openProjectCommandTarget: (projectId: String?, rootPath: String?) {
+    guard let machineKey = workspaceMachineKey, let activeProjectId else { return (nil, nil) }
+    return (syncFleetMarkedProjectId(machineKey: machineKey, projectId: activeProjectId), activeProjectRootPath)
   }
 }

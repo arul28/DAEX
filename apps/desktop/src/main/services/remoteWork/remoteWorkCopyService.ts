@@ -46,14 +46,18 @@ import { isPathInside, pathComparisonKey, pathsEqual } from "../shared/pathCompa
 import { writeTextAtomic } from "../shared/utils";
 import { BRAND } from "../../../shared/brand";
 import {
+  decodedBase64ByteLength,
   isRemoteWorkLaneId,
   parseRemoteWorkHead,
   REMOTE_WORK_HEAD_GIT_ARGS,
   REMOTE_WORK_LANE_PREFIX,
-  REMOTE_WORK_MAX_PATCH_BYTES,
+  REMOTE_WORK_MAX_BUNDLE_PREREQUISITES,
+  REMOTE_WORK_MAX_SYNC_BYTES,
   REMOTE_WORK_STATUS_GIT_ARGS,
   type RemoteWorkCopyHead,
 } from "../../../shared/types/remoteWork";
+import { GIT_NO_LAZY_FETCH_ENV } from "../git/gitReadEnv";
+import { bundlePrerequisites, ensureBundleBase, refuseUnportablePaths, UnportableWorkError } from "../chat/handoffGitBundle";
 import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
 import { readGitOriginUrlFromConfigOrGit } from "../projects/recentProjectSummary";
 import { gitRemoteIdentity } from "../github/githubSshAlias";
@@ -62,10 +66,12 @@ import { findRemoteFolderCopyForLane, remoteFolderLaneState } from "./remoteWork
 
 /** What the calling chat sends with each command. */
 export type RemoteWorkSource = {
-  /** The chat's commit. Must exist on origin. */
+  /** The chat's commit. Exists on origin, or arrives in `bundleBase64` when unpushed. */
   head: string;
   /** Remote branch that holds `head` (e.g. `ade/my-lane`), fetched when the commit is missing here. */
   fetchRef?: string | null;
+  /** Unpushed commits ending at `head` as a single-head git bundle, base64. */
+  bundleBase64?: string | null;
   /** The chat's uncommitted changes against `head` (untracked files included) as a binary git patch, base64. */
   patchBase64?: string | null;
   /** The chat's branch, for people reading the copy list. */
@@ -173,9 +179,109 @@ const REMOTE_WORK_CLOUD_MIN_FREE_BYTES = 1.5 * 1024 ** 3;
 const SHA = /^[0-9a-f]{40}$/i;
 const REGISTRY_FILE = "copies.json";
 const GIT_TIMEOUT_MS = 120_000;
-/** Stops the project's checkout hooks running in a throwaway copy. Git finds no hook at this path. */
-const WORK_COPY_NO_HOOKS = ["-c", "core.hooksPath=/dev/null"] as const;
+const REMOTE_WORK_BUNDLE_FETCH_TIMEOUT_MS = 60_000;
+const REMOTE_WORK_STALE_BUNDLE_MS = 60 * 60_000;
 const WORK_COPY_CLEAN_PASSES = 5;
+
+/**
+ * In-flight bundle / no-hooks temp dir basenames under `<ADE_HOME>/remote-work/bundles/`.
+ * Tracked at module level so opportunistic and hourly stale-bundle sweeps never delete
+ * a directory owned by a `prepare()` running in the background after `prepareWithin` returned.
+ */
+const liveBundleDirs = new Set<string>();
+const liveBundleTempRefs = new Set<string>();
+const REMOTE_WORK_TEMP_REF_PREFIX = "refs/ade/remote-work/";
+
+function remoteWorkBundlesRoot(adeHome: string): string {
+  return path.join(adeHome, "remote-work", "bundles");
+}
+
+/**
+ * Hardened git config prefix for untrusted bundle unpacks and throwaway work-copy
+ * checkouts: points `core.hooksPath` at a per-operation empty directory (works on
+ * Windows, macOS, and Linux — unlike `/dev/null` which breaks on Windows), disables
+ * recursive submodules and fsmonitor, and forces fsck on transferred objects.
+ */
+function hardenedWorkCopyGitPrefix(emptyHooksDir: string): string[] {
+  return [
+    "-c", `core.hooksPath=${emptyHooksDir}`,
+    "-c", "submodule.recurse=false",
+    "-c", "fetch.recurseSubmodules=false",
+    "-c", "core.fsmonitor=false",
+    "-c", "transfer.fsckObjects=true",
+    "-c", "fetch.fsckObjects=true",
+  ];
+}
+
+function removeBundleDirSafe(dirPath: string, dirName: string, logger?: RemoteWorkLogger): void {
+  try {
+    fs.rmSync(dirPath, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
+  } catch (error) {
+    logger?.warn("remote_work.bundle_dir_cleanup_failed", {
+      path: dirPath,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  } finally {
+    liveBundleDirs.delete(dirName);
+  }
+}
+
+/**
+ * Sweep stale temporary bundle / no-hooks directories older than 1 hour under
+ * `<ADE_HOME>/remote-work/bundles/`. Skips live in-memory directories and never
+ * follows symbolic links.
+ */
+export function sweepRemoteWorkBundles(
+  adeHome: string = defaultAdeHome(),
+  logger?: RemoteWorkLogger,
+  nowMs: number = Date.now(),
+): number {
+  const dir = remoteWorkBundlesRoot(adeHome);
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code !== "ENOENT") {
+      logger?.warn("remote_work.stale_bundle_readdir_failed", {
+        path: dir,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+    return 0;
+  }
+  const cutoff = nowMs - REMOTE_WORK_STALE_BUNDLE_MS;
+  let removed = 0;
+  for (const entry of entries) {
+    if (liveBundleDirs.has(entry.name)) continue;
+    const full = path.join(dir, entry.name);
+    let stat: fs.Stats;
+    try {
+      stat = fs.lstatSync(full);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (code !== "ENOENT") {
+        logger?.warn("remote_work.stale_bundle_stat_failed", {
+          path: full,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+      continue;
+    }
+    if (stat.isSymbolicLink()) continue;
+    if (stat.mtimeMs >= cutoff) continue;
+    try {
+      fs.rmSync(full, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
+      removed += 1;
+    } catch (error) {
+      logger?.warn("remote_work.stale_bundle_sweep_failed", {
+        path: full,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+  return removed;
+}
 /**
  * At most this many files made in a copy are kept through a sync, and at most
  * this many characters of their names (each goes to `git clean` as one `-e`
@@ -602,9 +708,192 @@ export function createRemoteWorkCopyService(options: RemoteWorkCopyServiceOption
   const hasCommit = async (sha: string): Promise<boolean> =>
     (await git(["cat-file", "-e", `${sha}^{commit}`], projectRoot)).exitCode === 0;
 
-  /** Fetch the chat's commit from origin when this checkout does not have it yet. */
-  const ensureCommit = async (source: RemoteWorkSource): Promise<void> => {
+  type PrepareOpContext = {
+    gitPrefix: () => string[];
+    bundleDir: () => string;
+    trackTempRef: (ref: string) => void;
+    cleanup: () => Promise<void>;
+  };
+
+  /**
+   * Per-`prepare()` temp state: empty `no-hooks` dir, optional incoming git bundle,
+   * and any DAEX-owned temp ref keeping imported objects pinned until detached
+   * checkout / worktree add completes. Always owned inside `prepare()`'s own
+   * `try/finally` so background `prepareWithin` work never loses its temp dir.
+   */
+  const createPrepareOpContext = (): PrepareOpContext => {
+    let dirName: string | null = null;
+    let dirPath: string | null = null;
+    let hooksDir: string | null = null;
+    const tempRefs: string[] = [];
+
+    const ensureDir = (): string => {
+      if (dirPath) return dirPath;
+      // Opportunistically sweep abandoned bundle dirs (> 1h old, skipping live ones).
+      sweepRemoteWorkBundles(adeHome, logger, now());
+      const bundlesDir = remoteWorkBundlesRoot(adeHome);
+      fs.mkdirSync(bundlesDir, { recursive: true });
+      dirName = `op-${randomUUID()}`;
+      dirPath = path.join(bundlesDir, dirName);
+      liveBundleDirs.add(dirName);
+      try {
+        fs.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+      } catch (error) {
+        liveBundleDirs.delete(dirName);
+        dirName = null;
+        dirPath = null;
+        throw error;
+      }
+      return dirPath;
+    };
+
+    return {
+      bundleDir: ensureDir,
+      gitPrefix: (): string[] => {
+        if (!hooksDir) {
+          hooksDir = path.join(ensureDir(), "no-hooks");
+          fs.mkdirSync(hooksDir, { recursive: true, mode: 0o700 });
+        }
+        return hardenedWorkCopyGitPrefix(hooksDir);
+      },
+      trackTempRef: (ref: string) => {
+        tempRefs.push(ref);
+        liveBundleTempRefs.add(ref);
+      },
+      cleanup: async () => {
+        const prefix = hooksDir ? hardenedWorkCopyGitPrefix(hooksDir) : [];
+        for (const ref of tempRefs) {
+          try {
+            let deleted = false;
+            let lastDetail = "";
+            for (let attempt = 0; attempt < 3; attempt += 1) {
+              const res = await git([...prefix, "update-ref", "-d", ref], projectRoot, { timeoutMs: 15_000 });
+              if (res.exitCode === 0 && !res.timedOut) {
+                deleted = true;
+                break;
+              }
+              lastDetail = res.timedOut ? "timed out" : (res.stderr || res.stdout).trim() || `exit ${res.exitCode}`;
+              if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 100));
+            }
+            if (!deleted) {
+              logger?.warn("remote_work.temp_ref_cleanup_failed", { ref, error: lastDetail });
+            }
+          } catch (error) {
+            logger?.warn("remote_work.temp_ref_cleanup_failed", {
+              ref,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          } finally {
+            liveBundleTempRefs.delete(ref);
+          }
+        }
+        if (dirPath && dirName) {
+          removeBundleDirSafe(dirPath, dirName, logger);
+        }
+      },
+    };
+  };
+
+  /**
+   * Ensure `source.head` exists in `projectRoot`'s object store:
+   * - fast path: already present locally;
+   * - unpushed bundle path: strictly verify `# v2/v3 git bundle` header, single
+   *   `(source.head, "HEAD")` head, `<= 200` prerequisites, base commits via
+   *   `ensureBundleBase`, hardened `fetch --no-tags` into a DAEX-owned temp ref
+   *   (pinned until checkout finishes), and `refuseUnportablePaths`;
+   * - origin fallback: fetch `fetchRef` / `origin` / `source.head`.
+   */
+  const ensureCommit = async (
+    owner: string,
+    source: RemoteWorkSource,
+    bundle: Buffer | null,
+    op: PrepareOpContext,
+  ): Promise<void> => {
     if (await hasCommit(source.head)) return;
+    if (bundle && bundle.length > 0) {
+      await makeRoomForCopy(owner);
+      const headerProbe = bundle.subarray(0, 18).toString("utf8");
+      if (!headerProbe.startsWith("# v2 git bundle\n") && !headerProbe.startsWith("# v3 git bundle\n")) {
+        throw new RemoteWorkError("invalid_bundle", "The unpushed commit bundle has an invalid Git bundle header.");
+      }
+      const prereqs = bundlePrerequisites(bundle);
+      if (prereqs.length > REMOTE_WORK_MAX_BUNDLE_PREREQUISITES) {
+        throw new RemoteWorkError(
+          "invalid_bundle",
+          `The unpushed commit bundle has too many base commits (${prereqs.length}, max ${REMOTE_WORK_MAX_BUNDLE_PREREQUISITES}). Push your branch first, then try again.`,
+        );
+      }
+      const bundlePath = path.join(op.bundleDir(), "source.bundle");
+      fs.writeFileSync(bundlePath, bundle, { mode: 0o600 });
+      const prefix = op.gitPrefix();
+      const heads = await git([...prefix, "bundle", "list-heads", bundlePath], projectRoot, {
+        timeoutMs: 15_000,
+        env: { ...process.env, ...GIT_NO_LAZY_FETCH_ENV },
+      });
+      if (heads.exitCode !== 0 || heads.timedOut) {
+        throw new RemoteWorkError("invalid_bundle", "Could not read the unpushed commit bundle heads.");
+      }
+      const headLines = heads.stdout.trim().split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+      const headMatch = headLines.length === 1 ? /^([0-9a-f]{40})\s+HEAD$/i.exec(headLines[0]!) : null;
+      if (!headMatch || headMatch[1]!.toLowerCase() !== source.head.toLowerCase()) {
+        throw new RemoteWorkError("invalid_bundle", "The unpushed commit bundle must contain exactly one HEAD matching the requested commit.");
+      }
+      const baseOk = await ensureBundleBase({
+        cwd: projectRoot,
+        bundlePath,
+        content: bundle,
+        gitPrefix: prefix,
+      });
+      if (!baseOk) {
+        throw new RemoteWorkError(
+          "bundle_base_missing",
+          `This machine is missing the base commits needed to unpack unpushed commit ${source.head.slice(0, 12)}. `
+          + "Run git push -u origin HEAD in your checkout, then run the same command again.",
+        );
+      }
+      const tempRef = `${REMOTE_WORK_TEMP_REF_PREFIX}${randomUUID()}`;
+      op.trackTempRef(tempRef);
+      // Opportunistically sweep abandoned temp refs left behind by a prior crash.
+      const existingRefs = await git([...prefix, "for-each-ref", "--format=%(refname)", REMOTE_WORK_TEMP_REF_PREFIX], projectRoot, { timeoutMs: 10_000 });
+      if (existingRefs.exitCode === 0 && !existingRefs.timedOut) {
+        for (const staleRef of existingRefs.stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)) {
+          if (liveBundleTempRefs.has(staleRef)) continue;
+          const del = await git([...prefix, "update-ref", "-d", staleRef], projectRoot, { timeoutMs: 10_000 });
+          if (del.exitCode !== 0 || del.timedOut) {
+            logger?.warn("remote_work.abandoned_temp_ref_cleanup_failed", {
+              ref: staleRef,
+              error: del.timedOut ? "timed out" : (del.stderr || del.stdout).trim(),
+            });
+          }
+        }
+      }
+      const fetched = await git(
+        [...prefix, "fetch", "--no-tags", "--", bundlePath, `HEAD:${tempRef}`],
+        projectRoot,
+        {
+          timeoutMs: REMOTE_WORK_BUNDLE_FETCH_TIMEOUT_MS,
+          env: { ...process.env, ...GIT_NO_LAZY_FETCH_ENV },
+        },
+      );
+      if (fetched.exitCode !== 0 || fetched.timedOut) {
+        const detail = (fetched.stderr || fetched.stdout).trim().split("\n").slice(-3).join(" ");
+        throw new RemoteWorkError("git_failed", `Could not unpack your unpushed commits${detail ? `: ${detail}` : ""}`);
+      }
+      const verified = await git(["rev-parse", "--verify", "--quiet", `${tempRef}^{commit}`], projectRoot, { timeoutMs: 15_000 });
+      if (verified.exitCode !== 0 || verified.stdout.trim().toLowerCase() !== source.head.toLowerCase()) {
+        throw new RemoteWorkError("invalid_bundle", "The unpacked bundle commit did not match the requested commit.");
+      }
+      try {
+        await refuseUnportablePaths(projectRoot, source.head, null, prereqs.length > 0 ? prereqs : undefined);
+      } catch (error) {
+        if (error instanceof UnportableWorkError) {
+          throw new RemoteWorkError("invalid_bundle", error.message);
+        }
+        throw error;
+      }
+      logger?.info("remote_work.bundle_imported", { owner, head: source.head, bytes: bundle.length });
+      return;
+    }
     const ref = source.fetchRef?.trim();
     const fetchArgs = ref && /^[A-Za-z0-9._/-]+$/.test(ref) && !ref.startsWith("-") && !ref.includes("..")
       ? ["fetch", "--no-tags", "origin", "--", ref]
@@ -763,7 +1052,13 @@ export function createRemoteWorkCopyService(options: RemoteWorkCopyServiceOption
    * would write over one, then left out of `git clean` and of the tree
    * recorded as synced.
    */
-  const syncCopy = async (copyPath: string, source: RemoteWorkSource, patch: Buffer | null, keep: readonly string[] = []): Promise<string> => {
+  const syncCopy = async (
+    copyPath: string,
+    source: RemoteWorkSource,
+    patch: Buffer | null,
+    op: PrepareOpContext,
+    keep: readonly string[] = [],
+  ): Promise<string> => {
     // A file, not a string on stdin: the patch is bytes, and a text file in
     // another encoding must arrive as it was.
     const patchFile = patch && patch.length > 0 ? path.join(os.tmpdir(), `ade-remote-work-patch-${randomUUID()}.patch`) : null;
@@ -780,7 +1075,7 @@ export function createRemoteWorkCopyService(options: RemoteWorkCopyServiceOption
         }
       }
       // A work copy is ADE's own throwaway: the project's checkout hooks are not for it.
-      await gitOrThrow([...WORK_COPY_NO_HOOKS, "checkout", "--force", "--detach", source.head], copyPath, "Could not check out the chat's commit");
+      await gitOrThrow([...op.gitPrefix(), "checkout", "--force", "--detach", source.head], copyPath, "Could not check out the chat's commit");
       // No -x: ignored files (installed deps, build output) survive between runs.
       // Files made here are kept the same way: as patterns that match only them.
       const keepPatterns = keep.flatMap((file) => ["-e", literalRootPattern(file)]);
@@ -1041,10 +1336,46 @@ export function createRemoteWorkCopyService(options: RemoteWorkCopyServiceOption
     logger?.warn("remote_work.unlinked_copy_set_aside", { owner, path: copyPath, aside });
   };
 
+  /** Sidecar journal written before `worktree add` so a crash mid-create can recover cleanly. */
+  const pendingCreatePathFor = (owner: string): string =>
+    path.join(root, `.pending-${path.basename(pathFor(owner))}.json`);
+
+  const readPendingCreate = (owner: string): { owner: string; head: string; expectedTrees: string[] } | null => {
+    const file = pendingCreatePathFor(owner);
+    try {
+      const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, unknown>;
+      if (parsed.owner === owner && typeof parsed.head === "string") {
+        const trees = Array.isArray(parsed.expectedTrees)
+          ? parsed.expectedTrees.filter((t): t is string => typeof t === "string" && t.length > 0)
+          : (typeof parsed.expectedTree === "string" && parsed.expectedTree.length > 0 ? [parsed.expectedTree] : []);
+        if (trees.length > 0) return { owner, head: parsed.head, expectedTrees: trees };
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException | null)?.code !== "ENOENT") {
+        logger?.warn("remote_work.pending_create_read_failed", { owner, error: error instanceof Error ? error.message : String(error) });
+      }
+    }
+    return null;
+  };
+
+  const clearPendingCreate = (owner: string): void => {
+    try {
+      fs.rmSync(pendingCreatePathFor(owner), { force: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException | null)?.code !== "ENOENT") {
+        logger?.warn("remote_work.pending_create_clear_failed", {
+          owner,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+  };
+
   /**
-   * A copy folder the list lost (a damaged or replaced copies.json): keep it,
-   * list it unsynced, and let the guarded sync take it over rather than
-   * deleting what it holds. Null when there is no such folder.
+   * A copy folder the list lost (a damaged or replaced copies.json, or a crash
+   * between `worktree add` and `updateCopy`): keep it, list it unsynced unless a
+   * matching pending-create journal proves the folder matches our interrupted
+   * checkout (or patched sync) cleanly with zero user edits.
    */
   const adoptUnlistedCopy = async (owner: string, source: RemoteWorkSource, timestamp: string): Promise<RemoteWorkCopy | null> => {
     const copyPath = pathFor(owner);
@@ -1053,13 +1384,24 @@ export function createRemoteWorkCopyService(options: RemoteWorkCopyServiceOption
       // A folder with files but no working link may hold work: set aside,
       // never deleted. An empty leftover is the new copy's to replace.
       if (fs.readdirSync(copyPath).length > 0) setAsideUnlinkedCopy(owner, copyPath);
+      clearPendingCreate(owner);
       return null;
     }
     // A folder that is there but unreadable is refused, not replaced: it may hold work.
     const head = await gitOrThrow(["rev-parse", "HEAD"], copyPath, "Could not read the code left in this chat's folder there");
-    logger?.warn("remote_work.adopted_unlisted_copy", { owner, path: copyPath });
-    const copy: RemoteWorkCopy = { owner, path: copyPath, head, branch: source.branch ?? null, machineName: source.machineName ?? null, syncedTree: null, createdAt: timestamp, lastUsedAt: timestamp };
+    let syncedTree: string | null = null;
+    const pending = readPendingCreate(owner);
+    if (pending && pending.head.toLowerCase() === head.toLowerCase()) {
+      const currentTree = await workingTree(copyPath);
+      if (pending.expectedTrees.includes(currentTree)) {
+        syncedTree = currentTree;
+        logger?.info("remote_work.recovered_interrupted_create", { owner, head });
+      }
+    }
+    logger?.warn("remote_work.adopted_unlisted_copy", { owner, path: copyPath, recovered: syncedTree !== null });
+    const copy: RemoteWorkCopy = { owner, path: copyPath, head, branch: source.branch ?? null, machineName: source.machineName ?? null, syncedTree, createdAt: timestamp, lastUsedAt: timestamp };
     updateCopy(owner, () => copy);
+    clearPendingCreate(owner);
     return copy;
   };
 
@@ -1086,17 +1428,71 @@ export function createRemoteWorkCopyService(options: RemoteWorkCopyServiceOption
   const copyHeadFor = async (copyPath: string, prepareOptions: RemoteWorkPrepareOptions): Promise<Pick<RemoteWorkPrepareResult, "copyHead">> =>
     (prepareOptions.describeCopy ? { copyHead: await describeCopyHead(copyPath) } : {});
 
+  /**
+   * Computes the expected tree SHA of `head` + `patch` in an isolated temporary
+   * Git index without modifying any working-tree files or the repo's real index.
+   * Used to journal BOTH committed and patched trees before `createCopy` touches
+   * the checkout so a crash right after `git apply` still recovers cleanly.
+   * Fails closed (throws `RemoteWorkError`) rather than silently omitting the
+   * patched tree from the pre-checkout journal.
+   */
+  const computeExpectedPatchedTree = async (head: string, patch: Buffer): Promise<string> => {
+    const tempIndex = path.join(os.tmpdir(), `ade-remote-work-prepatch-${randomUUID()}`);
+    const tempPatch = path.join(os.tmpdir(), `ade-remote-work-prepatch-${randomUUID()}.patch`);
+    try {
+      fs.writeFileSync(tempPatch, patch);
+      const env = { ...process.env, GIT_INDEX_FILE: tempIndex };
+      await gitOrThrow(["read-tree", head], projectRoot, "Could not prepare the chat's commit tree before patching", { env });
+      await gitOrThrow(["apply", "--cached", "--binary", "--whitespace=nowarn", "--", tempPatch], projectRoot, "Could not apply the chat's uncommitted changes", { env });
+      const sha = (await gitOrThrow(["write-tree"], projectRoot, "Could not compute the chat's patched tree", { env })).trim();
+      if (!sha) {
+        throw new RemoteWorkError("git_failed", "Could not compute the chat's patched tree.");
+      }
+      return sha;
+    } catch (error) {
+      logger?.warn("remote_work.prepatch_tree_failed", {
+        head,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      throw error;
+    } finally {
+      fs.rmSync(tempIndex, { force: true });
+      fs.rmSync(tempPatch, { force: true });
+    }
+  };
+
   /** A new copy for `owner` at the chat's commit, synced. */
-  const createCopy = async (owner: string, source: RemoteWorkSource, patch: Buffer | null, timestamp: string): Promise<RemoteWorkCopy> => {
+  const createCopy = async (
+    owner: string,
+    source: RemoteWorkSource,
+    patch: Buffer | null,
+    bundle: Buffer | null,
+    op: PrepareOpContext,
+    timestamp: string,
+  ): Promise<RemoteWorkCopy> => {
     const copyPath = pathFor(owner);
     await makeRoomForCopy(owner);
-    await ensureCommit(source);
+    await ensureCommit(owner, source, bundle, op);
     fs.mkdirSync(root, { recursive: true });
     if (fs.existsSync(copyPath)) removeLaneTrashInBackground(await moveCopyAside(copyPath), trashLogger);
     // Someone deleted the folder: Git would refuse a new copy in its place.
     else await dropCopyRecord(copyPath);
-    await gitOrThrow([...WORK_COPY_NO_HOOKS, "worktree", "add", "--detach", copyPath, source.head], projectRoot, "Could not make the copy of your code there");
-    const syncedTree = await syncCopy(copyPath, source, patch);
+    const expectedTree = await gitOrThrow(["rev-parse", `${source.head}^{tree}`], projectRoot, "Could not read the chat's commit tree");
+    // Pre-compute the expected patched tree via a temporary index BEFORE modifying the
+    // checkout so a crash after `git apply` (before `workingTree()` or `updateCopy`) still
+    // matches our pending-create journal while unexpected user changes remain protected.
+    const expectedPatchedTree = patch && patch.length > 0
+      ? await computeExpectedPatchedTree(source.head, patch)
+      : null;
+    const expectedTrees = expectedPatchedTree && expectedPatchedTree !== expectedTree
+      ? [expectedTree, expectedPatchedTree]
+      : [expectedTree];
+    writeTextAtomic(pendingCreatePathFor(owner), JSON.stringify({ owner, head: source.head, expectedTrees, createdAt: timestamp }));
+    await gitOrThrow([...op.gitPrefix(), "worktree", "add", "--detach", copyPath, source.head], projectRoot, "Could not make the copy of your code there");
+    const syncedTree = await syncCopy(copyPath, source, patch, op);
+    if (!expectedTrees.includes(syncedTree)) {
+      writeTextAtomic(pendingCreatePathFor(owner), JSON.stringify({ owner, head: source.head, expectedTrees: [...expectedTrees, syncedTree], createdAt: timestamp }));
+    }
     const copy: RemoteWorkCopy = {
       owner,
       path: copyPath,
@@ -1108,6 +1504,7 @@ export function createRemoteWorkCopyService(options: RemoteWorkCopyServiceOption
       lastUsedAt: timestamp,
     };
     updateCopy(owner, () => copy);
+    clearPendingCreate(owner);
     logger?.info("remote_work.created", { owner, head: source.head });
     return copy;
   };
@@ -1126,86 +1523,104 @@ export function createRemoteWorkCopyService(options: RemoteWorkCopyServiceOption
     prepareOptions: RemoteWorkPrepareOptions = {},
   ): Promise<RemoteWorkPrepareResult> => {
     if (!SHA.test(source.head)) throw new RemoteWorkError("invalid_source", "The chat's commit id is not valid.");
-    const patch = source.patchBase64 ? Buffer.from(source.patchBase64, "base64") : null;
-    if ((patch?.length ?? 0) > REMOTE_WORK_MAX_PATCH_BYTES) {
+    const patchBytes = source.patchBase64 ? decodedBase64ByteLength(source.patchBase64) : 0;
+    const bundleBytes = source.bundleBase64 ? decodedBase64ByteLength(source.bundleBase64) : 0;
+    if (patchBytes === null || bundleBytes === null) {
+      throw new RemoteWorkError("invalid_source", "The patch or unpushed commit bundle is not valid base64.");
+    }
+    if (patchBytes + bundleBytes > REMOTE_WORK_MAX_SYNC_BYTES) {
+      const capMiB = REMOTE_WORK_MAX_SYNC_BYTES / (1024 * 1024);
       throw new RemoteWorkError(
         "patch_too_large",
-        `The uncommitted changes are over ${REMOTE_WORK_MAX_PATCH_BYTES / (1024 * 1024)} MiB. Commit and push them, then run the command again, `
+        (bundleBytes > 0
+          ? `Your unpushed commits and uncommitted changes together are over ${capMiB} MiB. `
+          : `The uncommitted changes are over ${capMiB} MiB. `)
+        + "Commit and push them, then run the command again, "
         + "or pass --no-code (for commands that do not need repo files) or --code as-is to reuse the copy without syncing. "
         + "Or carry them over yourself: check out the same commit there, tar the changed files, copy the bundle with daex files push --machine <name> (up to 256 MiB per file), then unpack it and delete the files you deleted, with --code as-is.",
       );
     }
+    const patch = source.patchBase64 ? Buffer.from(source.patchBase64, "base64") : null;
+    const bundle = source.bundleBase64 ? Buffer.from(source.bundleBase64, "base64") : null;
+    if ((patch?.length ?? 0) + (bundle?.length ?? 0) > REMOTE_WORK_MAX_SYNC_BYTES) {
+      throw new RemoteWorkError("patch_too_large", `Your unpushed commits and uncommitted changes together are over ${REMOTE_WORK_MAX_SYNC_BYTES / (1024 * 1024)} MiB. Push your branch first.`);
+    }
     return await withLock(owner, async () => {
-      const timestamp = new Date(now()).toISOString();
-      let copy = get(owner);
-      if (copy && fs.existsSync(copy.path) && !(await copyLinked(copy.path))) {
-        // Git there would act on the main checkout; never run a command in it.
-        if (inUse(owner)) throw busyError();
-        setAsideUnlinkedCopy(owner, copy.path);
-        copy = null;
-      }
-      if (!copy || !fs.existsSync(copy.path)) {
-        if (inUse(owner)) throw busyError();
-        // An adopted folder goes through the guarded sync below; a new copy is synced already.
-        const adopted = await adoptUnlistedCopy(owner, source, timestamp);
-        if (!adopted) {
-          const created = await createCopy(owner, source, patch, timestamp);
-          return { path: created.path, created: true, synced: true, keptFiles: [], ...(await copyHeadFor(created.path, prepareOptions)), done: markStarting(owner) };
+      const op = createPrepareOpContext();
+      try {
+        const timestamp = new Date(now()).toISOString();
+        let copy = get(owner);
+        if (copy && fs.existsSync(copy.path) && !(await copyLinked(copy.path))) {
+          // Git there would act on the main checkout; never run a command in it.
+          if (inUse(owner)) throw busyError();
+          setAsideUnlinkedCopy(owner, copy.path);
+          copy = null;
         }
-        copy = adopted;
-      }
-      if (mode === "none") {
-        // Taps and screenshots come many a minute: note the use at most once a minute.
-        if (now() - Date.parse(copy.lastUsedAt) > 60_000) {
-          updateCopy(owner, (current) => (current ? { ...current, lastUsedAt: timestamp } : current));
-        }
-        return { path: copy.path, created: false, synced: false, keptFiles: [], ...(await copyHeadFor(copy.path, prepareOptions)), done: markStarting(owner) };
-      }
-      const syncBusyError = (): RemoteWorkError => new RemoteWorkError(
-        "copy_busy",
-        `A command still runs in your code there, so it was not synced. Wait for it to end, or stop it: ${SEE_AND_STOP_COMMAND}. `
-        + "To use the copy as it is, pass --code as-is; for a repo-independent check, pass --no-code (omit --clone).",
-      );
-      const appShells = prepareOptions.replacingApp ? copyAppShells(owner) : new Set<string>();
-      if (inUse(owner, appShells)) throw syncBusyError();
-      const syncingCopy = copy;
-      // Files made here (a generated project, a pushed file) stay in place
-      // through the sync instead of refusing it; `--discard` still removes them.
-      // Answers the files to keep, or refuses for work made there.
-      const checkWorkMadeHere = async (): Promise<string[]> => {
-        const made = mode === "discard" ? [] : await filesMadeHere(syncingCopy);
-        if (mode !== "discard") {
-          const reason = await unsyncedWork(syncingCopy, new Set(made));
-          if (reason) {
-            throw new RemoteWorkError(
-              "copy_has_unsynced_work",
-              `Your code there was not synced because ${reason}. Pass --code as-is to use the copy as it is `
-              + `(and commit and push that work from there: \`${BRAND.CLI} shell start --machine <this machine> --code as-is -- git push origin HEAD:<branch>\`), `
-              + "or --code fresh to throw it away.",
-            );
+        if (!copy || !fs.existsSync(copy.path)) {
+          if (inUse(owner)) throw busyError();
+          // An adopted folder goes through the guarded sync below; a new copy is synced already.
+          const adopted = await adoptUnlistedCopy(owner, source, timestamp);
+          if (!adopted) {
+            const created = await createCopy(owner, source, patch, bundle, op, timestamp);
+            return { path: created.path, created: true, synced: true, keptFiles: [], ...(await copyHeadFor(created.path, prepareOptions)), done: markStarting(owner) };
           }
+          copy = adopted;
         }
-        return made;
-      };
-      let keptFiles = await checkWorkMadeHere();
-      // The commit first: a commit that is not on origin refuses here, and the
-      // running app must not have been stopped for a launch that refuses.
-      await ensureCommit(source);
-      if (appShells.size) {
-        await stopCopyApps(owner, syncBusyError);
-        // The app ran until now and may have saved files: check them again.
-        keptFiles = await checkWorkMadeHere();
+        if (mode === "none") {
+          // Taps and screenshots come many a minute: note the use at most once a minute.
+          if (now() - Date.parse(copy.lastUsedAt) > 60_000) {
+            updateCopy(owner, (current) => (current ? { ...current, lastUsedAt: timestamp } : current));
+          }
+          return { path: copy.path, created: false, synced: false, keptFiles: [], ...(await copyHeadFor(copy.path, prepareOptions)), done: markStarting(owner) };
+        }
+        const syncBusyError = (): RemoteWorkError => new RemoteWorkError(
+          "copy_busy",
+          `A command still runs in your code there, so it was not synced. Wait for it to end, or stop it: ${SEE_AND_STOP_COMMAND}. `
+          + "To use the copy as it is, pass --code as-is; for a repo-independent check, pass --no-code (omit --clone).",
+        );
+        const appShells = prepareOptions.replacingApp ? copyAppShells(owner) : new Set<string>();
+        if (inUse(owner, appShells)) throw syncBusyError();
+        const syncingCopy = copy;
+        // Files made here (a generated project, a pushed file) stay in place
+        // through the sync instead of refusing it; `--discard` still removes them.
+        // Answers the files to keep, or refuses for work made there.
+        const checkWorkMadeHere = async (): Promise<string[]> => {
+          const made = mode === "discard" ? [] : await filesMadeHere(syncingCopy);
+          if (mode !== "discard") {
+            const reason = await unsyncedWork(syncingCopy, new Set(made));
+            if (reason) {
+              throw new RemoteWorkError(
+                "copy_has_unsynced_work",
+                `Your code there was not synced because ${reason}. Pass --code as-is to use the copy as it is `
+                + `(and commit and push that work from there: \`${BRAND.CLI} shell start --machine <this machine> --code as-is -- git push origin HEAD:<branch>\`), `
+                + "or --code fresh to throw it away.",
+              );
+            }
+          }
+          return made;
+        };
+        let keptFiles = await checkWorkMadeHere();
+        // The commit first: a commit that is not on origin refuses here, and the
+        // running app must not have been stopped for a launch that refuses.
+        await ensureCommit(owner, source, bundle, op);
+        if (appShells.size) {
+          await stopCopyApps(owner, syncBusyError);
+          // The app ran until now and may have saved files: check them again.
+          keptFiles = await checkWorkMadeHere();
+        }
+        const syncedTree = await syncCopy(copy.path, source, patch, op, keptFiles);
+        updateCopy(owner, (current) => (current ? {
+          ...current,
+          head: source.head,
+          branch: source.branch ?? current.branch,
+          machineName: source.machineName ?? current.machineName,
+          syncedTree,
+          lastUsedAt: timestamp,
+        } : current));
+        return { path: copy.path, created: false, synced: true, keptFiles, done: markStarting(owner) };
+      } finally {
+        await op.cleanup();
       }
-      const syncedTree = await syncCopy(copy.path, source, patch, keptFiles);
-      updateCopy(owner, (current) => (current ? {
-        ...current,
-        head: source.head,
-        branch: source.branch ?? current.branch,
-        machineName: source.machineName ?? current.machineName,
-        syncedTree,
-        lastUsedAt: timestamp,
-      } : current));
-      return { path: copy.path, created: false, synced: true, keptFiles, done: markStarting(owner) };
     });
   };
 
@@ -1286,6 +1701,7 @@ export function createRemoteWorkCopyService(options: RemoteWorkCopyServiceOption
 
     prepare,
     prepareWithin,
+    describeCopyHead,
 
     release,
 

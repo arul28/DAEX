@@ -242,7 +242,7 @@ export async function handleClerkEmailCreated(env: NewDeviceEmailEnv, email: Cle
   }
   const notice = renderNotice(email, vars, eventAt);
   try {
-    const answer = await postToResend(env, resendKey, { from: FROM_ADDRESS, to: [to], subject: notice.subject, text: notice.text, html: notice.html }, `clerk-email/${emailId}`);
+    const answer = await postToResend(env, resendKey, "new_device", { from: FROM_ADDRESS, to: [to], subject: notice.subject, text: notice.text, html: notice.html }, `clerk-email/${emailId}`);
     if (!answer.ok) {
       const { refusal } = answer;
       const meta = { status: answer.status, reason: refusal.resendError ?? undefined };

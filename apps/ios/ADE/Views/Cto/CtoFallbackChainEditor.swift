@@ -1,5 +1,24 @@
 import SwiftUI
 
+/// Whose fallback chain the editor edits.
+enum FallbackChainOwner: Equatable {
+  case cto
+  case chat(String)
+
+  /// Inside a sentence, and at its start.
+  var name: String { self == .cto ? "the CTO" : "this chat" }
+  var title: String { self == .cto ? "The CTO" : "This chat" }
+
+  /// The connection to the computer that runs the chain. Nil while it is off.
+  @MainActor
+  var accountsHost: ProviderAccountsHost? {
+    switch self {
+    case .cto: return SyncService.shared?.ctoProviderAccountsHost()
+    case .chat(let id): return SyncService.shared?.accountsHost(ofChat: id)
+    }
+  }
+}
+
 // MARK: - Chain helpers
 
 /// A model's name as the catalog has it, else a readable form of its id.
@@ -44,26 +63,30 @@ func ctoChainLoadAccounts(_ provider: ProviderAccountProvider, isFixture: Bool) 
 /// The same, or nil when the home could not be asked (not connected, a home
 /// that lists no accounts to the phone, the read failed).
 @MainActor
-func ctoChainReadAccounts(_ provider: ProviderAccountProvider, isFixture: Bool) async -> [ProviderAccount]? {
+func ctoChainReadAccounts(
+  _ provider: ProviderAccountProvider,
+  isFixture: Bool,
+  owner: FallbackChainOwner = .cto
+) async -> [ProviderAccount]? {
   #if DEBUG
   if isFixture { return ProviderAccountsPreviewData.accounts.filter { $0.provider == provider.rawValue } }
   #endif
-  // The home's accounts, not the focused machine's: the chain runs on the home.
-  guard let host = SyncService.shared?.ctoProviderAccountsHost(), host.supportsProviderAccounts else { return nil }
+  // The owner's own computer, not the workspace owner: the chain runs there.
+  guard let host = owner.accountsHost, host.supportsProviderAccounts else { return nil }
   return try? await ProviderAccountsClient(host: host).list(provider)
 }
 
-/// The machine the Brain page's pickers read models from: the CTO's home,
+/// The machine General's model pickers read models from: the CTO's home,
 /// as `ctoChainLoadAccounts` reads its accounts. None while that home is
-/// another machine that is not connected, never the focused one's models.
+/// another machine that is not connected, never the workspace owner's models.
 @MainActor
-func ctoModelCatalogMachine() -> WorkFreeModelsMachine {
-  guard let sync = SyncService.shared else { return .automatic }
-  guard let host = sync.ctoProviderAccountsHost() else { return .unreachable }
+func ctoModelCatalogMachine(owner: FallbackChainOwner = .cto) -> WorkFreeModelsMachine {
+  guard SyncService.shared != nil else { return .automatic }
+  guard let host = owner.accountsHost else { return .unreachable }
   return .host(host)
 }
 
-/// The fixture's model list for the Brain page's pickers; nil off the fixture
+/// The fixture's model list for General's model pickers; nil off the fixture
 /// (the picker then asks the CTO's machine).
 @MainActor
 func ctoFixtureModelCatalog(isFixture: Bool) -> CloudModelCatalog? {
@@ -134,7 +157,7 @@ struct CtoFallbackChainStatus: View {
   }
 }
 
-/// One step on the Brain page (read-only).
+/// One backup in Settings › General (read-only).
 struct CtoFallbackStepSummaryRow: View {
   @SavedSetting(StreamerMode.key) private var streamerMode = false
   let step: AgentChatFallbackStep
@@ -192,16 +215,18 @@ func ctoChainStepDetail(_ step: AgentChatFallbackStep, accounts: [ProviderAccoun
 
 // MARK: - Editor
 
-/// Edits the CTO chat's fallback chain: the backups in order, each one's effort
-/// and (Claude, Codex) account, what happens at the end, the return, and what
-/// moves it on. Saved through `chat.setFallbackChain` on the CTO's home.
+/// Edits the fallback chain of the CTO or of one chat: the backups in order,
+/// each one's effort and (Claude, Codex) account, what happens at the end, the
+/// return, and what moves it on. Saved through `chat.setFallbackChain` on the
+/// computer of that chat.
 struct CtoFallbackChainEditor: View {
   @SavedSetting(StreamerMode.key) private var streamerMode = false
   let view: AgentChatFallbackChainView
   let accent: Color
   let isFixture: Bool
-  /// The account the CTO runs its main model on (nil: the default one).
+  /// The account that the main model runs on (nil: the default one).
   let mainAccountId: String?
+  let owner: FallbackChainOwner
   /// Answers the host's sentence when it refuses, else nil.
   let onSave: (AgentChatFallbackChain?) async -> String?
 
@@ -228,12 +253,14 @@ struct CtoFallbackChainEditor: View {
     accent: Color,
     isFixture: Bool,
     mainAccountId: String? = nil,
+    owner: FallbackChainOwner = .cto,
     onSave: @escaping (AgentChatFallbackChain?) async -> String?
   ) {
     self.view = view
     self.accent = accent
     self.isFixture = isFixture
     self.mainAccountId = mainAccountId
+    self.owner = owner
     self.onSave = onSave
     let chain = view.fallbackChain
     _rows = State(initialValue: (chain?.steps ?? []).map { DraftStep(step: $0) })
@@ -243,15 +270,12 @@ struct CtoFallbackChainEditor: View {
   }
 
   /// What the home lists for the CTO's steps; an older home lists none, so
-  /// the CTO's own providers.
-  private var allowedProviders: [String] {
-    let listed: [String]
-    if let providers = view.allowedStepProviders, !providers.isEmpty {
-      listed = providers
-    } else {
-      listed = ctoLiveRedirectProviders
-    }
-    return listed.map(providerFamilyKey)
+  /// the CTO's own providers. A chat takes any provider that its computer
+  /// does not rule out.
+  private func allows(_ provider: String) -> Bool {
+    let listed = view.allowedStepProviders.flatMap { $0.isEmpty ? nil : $0 }
+    guard let providers = listed ?? (owner == .cto ? ctoLiveRedirectProviders : nil) else { return true }
+    return providers.map(providerFamilyKey).contains(provider)
   }
 
   /// The top of the chain: the model the chain moved the CTO away from while
@@ -269,16 +293,16 @@ struct CtoFallbackChainEditor: View {
     let name = ctoChainModelName(option.id)
     if workModelIdsEquivalent(option.id, topModelId) {
       guard let provider = ProviderAccountProvider(rawValue: ctoRuntimeProvider(for: option)) else {
-        return "\(name) is the CTO's own model. The chain holds only the models after it."
+        return "\(name) is \(owner.name)'s own model. The chain holds only the models after it."
       }
       if ownModelOnOtherAccount(option) != nil { return nil }
       // No answer about the other accounts yet: not a reason to sign in to one.
       if !accountsRead.contains(provider.rawValue) {
         return accountsLoading
-          ? "The CTO's accounts are still loading. Try again in a moment."
-          : "Couldn't read the CTO's \(provider.title) accounts, so \(name) can't be added on another account now."
+          ? "\(owner.title)'s accounts are still loading. Try again in a moment."
+          : "Couldn't read \(owner.name)'s \(provider.title) accounts, so \(name) can't be added on another account now."
       }
-      return "\(name) is the CTO's own model. Sign in to another \(provider.title) account on the CTO's computer to use it as a backup."
+      return "\(name) is \(owner.name)'s own model. Sign in to another \(provider.title) account on \(owner.name)'s computer to use it as a backup."
     }
     if rows.contains(where: { $0.step.account == nil && workModelIdsEquivalent($0.step.modelId, option.id) }) {
       return "\(name) is already a backup."
@@ -374,9 +398,9 @@ struct CtoFallbackChainEditor: View {
           commandScope: .project,
           isBusy: false,
           // By the runtime the model runs on, as the host checks a step.
-          modelFilter: { allowedProviders.contains(ctoRuntimeProvider(for: $0)) },
+          modelFilter: { allows(ctoRuntimeProvider(for: $0)) },
           cloudCatalog: ctoFixtureModelCatalog(isFixture: isFixture),
-          catalogMachine: ctoModelCatalogMachine(),
+          catalogMachine: ctoModelCatalogMachine(owner: owner),
           onSelect: { option, reasoning, runtime, _ in
             // One pick adds one backup; the picker closes either way.
             adding = false
@@ -436,9 +460,9 @@ struct CtoFallbackChainEditor: View {
     } footer: {
       VStack(alignment: .leading, spacing: 6) {
         if rows.isEmpty {
-          Text("With no backups, the CTO waits at a usage limit as usual.")
+          Text("With no backups, \(owner.name) waits at a usage limit as usual.")
         } else {
-          Text("Up to \(fallbackChainMaxSteps). The CTO moves down the list when its model stops.")
+          Text("Up to \(fallbackChainMaxSteps). \(owner.title) moves down the list when its model stops.")
         }
         ForEach(view.notes, id: \.self) { note in
           Text(note)
@@ -573,7 +597,9 @@ struct CtoFallbackChainEditor: View {
           if !defaultIsOwn {
             accountButton(row: row, rule: nil, title: "Default account", checked: step.account == nil, takenBy: takenBy(nil))
           }
-          accountButton(row: row, rule: .mostRoom, title: "Most room left", checked: step.account == .mostRoom, takenBy: takenBy(.mostRoom))
+          if providerFamilyKey(step.provider) != "codex" {
+            accountButton(row: row, rule: .mostRoom, title: "Most room left", checked: step.account == .mostRoom, takenBy: takenBy(.mostRoom))
+          }
           ForEach(pickable) { account in
             let rule = AgentChatFallbackAccountRule.account(instanceId: account.id)
             accountButton(row: row, rule: rule, title: account.displayName, checked: step.account == rule,
@@ -643,8 +669,8 @@ struct CtoFallbackChainEditor: View {
 
   @MainActor
   private func loadAccounts() async {
-    for provider in ProviderAccountProvider.allCases where allowedProviders.contains(provider.rawValue) {
-      if let read = await ctoChainReadAccounts(provider, isFixture: isFixture) {
+    for provider in ProviderAccountProvider.allCases where allows(provider.rawValue) {
+      if let read = await ctoChainReadAccounts(provider, isFixture: isFixture, owner: owner) {
         accounts[provider.rawValue] = read
         accountsRead.insert(provider.rawValue)
       }

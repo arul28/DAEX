@@ -1,12 +1,29 @@
 import { Play, SpinnerGap } from "@phosphor-icons/react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { MediaLightbox } from "../ui/MediaLightbox";
 import type { CloudSavedChatProofResult } from "../../../shared/cloudSavedChats";
 import { savedChatLocation, savedChatLocationForSession } from "../../state/cloudSavedChats";
+import { useAccountOwnedDropEpoch } from "../../state/accountOwnedCaches";
+import { accountReadStamp, isAccountReadCurrent } from "../../state/accountScopedStorage";
+import { readHelperSavedProof } from "../../state/savedChatHelpers";
+import {
+  cachedSavedChatProof,
+  helperSavedProofCacheKey,
+  readSavedChatProofCached,
+  savedChatProofCacheKey,
+  savedProofReconnectEpoch,
+  subscribeSavedProofReconnect,
+  type SavedProofReachTag,
+} from "../../state/savedChatProofCache";
 import { Button } from "../ui/Button";
 import { cn } from "../ui/cn";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
 import { chatMachineReach, useChatMachineWake } from "./useChatMachineWake";
+import {
+  proofImageDimensionsKey,
+  rememberChatImageDimensions,
+  reservedProofImageStyle,
+} from "./chatImageDimensions";
 
 /**
  * Proof an ADE Cloud computer saved with a chat's copy (`cloudProofSave.ts`,
@@ -22,38 +39,15 @@ export type SavedChatProofState =
   | { status: "none" }
   | { status: "ready"; proof: CloudSavedChatProofResult };
 
-/**
- * What answered, by saved copy and artifact. A "none" is asked again after
- * `NONE_KEPT_MS` (a later save may add it), and at once once the computer
- * rests or wakes (`tag`): the computer saves a cited picture a few seconds
- * after the turn, so a "none" read while it was awake is no answer for its rest.
- */
-const answers = new Map<string, { at: number; proof: CloudSavedChatProofResult | null; tag: ReachTag }>();
-type ReachTag = "up" | "rest";
-const pending = new Map<string, Promise<CloudSavedChatProofResult | null>>();
-const NONE_KEPT_MS = 5 * 60_000;
-/** The pictures kept in memory, as data URL characters (about 40 MiB). The oldest go first. */
-const KEPT_CHARS = 40 * 1024 * 1024;
-let keptChars = 0;
+const subscribeNothing = () => () => undefined;
+const readZero = () => 0;
 
-function remember(key: string, proof: CloudSavedChatProofResult | null, tag: ReachTag): void {
-  const old = answers.get(key);
-  if (old?.proof) keptChars -= old.proof.dataUrl.length;
-  answers.delete(key);
-  answers.set(key, { at: Date.now(), proof, tag });
-  if (proof) keptChars += proof.dataUrl.length;
-  for (const [oldest, entry] of answers) {
-    if (keptChars <= KEPT_CHARS || oldest === key) break;
-    if (entry.proof) keptChars -= entry.proof.dataUrl.length;
-    answers.delete(oldest);
-  }
-}
-
-function cached(key: string, tag: ReachTag): { proof: CloudSavedChatProofResult | null } | null {
-  const entry = answers.get(key);
-  if (!entry) return null;
-  if (!entry.proof && (entry.tag !== tag || Date.now() - entry.at > NONE_KEPT_MS)) return null;
-  return entry;
+function useSavedProofReconnectEpoch(active: boolean): number {
+  return useSyncExternalStore(
+    active ? subscribeSavedProofReconnect : subscribeNothing,
+    active ? savedProofReconnectEpoch : readZero,
+    readZero,
+  );
 }
 
 /**
@@ -77,43 +71,87 @@ export function useSavedChatProof(artifactId: string, wanted: boolean): SavedCha
   // them): its copy is under the computer's own key and the chat's id.
   const machineKey = location?.readMachineKey ?? (asked ? machine.cloudMachineKey ?? null : null);
   const chatId = location?.chatId ?? (asked ? sessionId : null);
-  const key = machineKey && chatId && readProof ? `${machineKey}\0${chatId}\0${artifactId}` : null;
-  const tag: ReachTag = reach == null ? "up" : "rest";
-  const [answer, setAnswer] = useState<{ key: string; tag: ReachTag; proof: CloudSavedChatProofResult | null } | null>(null);
+  const key = machineKey && chatId && readProof ? savedChatProofCacheKey(machineKey, chatId, artifactId) : null;
+  const tag: SavedProofReachTag = reach == null ? "up" : "rest";
+  return useAccountProof(key, tag, () => readProof!({ machineKey: machineKey!, chatId: chatId!, artifactId }), PROOF_RETRY_MS);
+}
+
+/**
+ * The copy one of the chat's helpers saved, for a proof the chat's own places
+ * don't have (`readHelperSavedProof`): asked for only when `wanted`, on any
+ * machine the chat runs on. An account read, so no computer wakes.
+ */
+export function useHelperSavedProof(artifactId: string, wanted: boolean): SavedChatProofState {
+  const sessionId = useChatRuntimeScope().sessionId;
+  const readable = window.ade?.cloud?.savedChats?.readProof != null;
+  const key = wanted && sessionId && readable ? helperSavedProofCacheKey(sessionId, artifactId) : null;
+  return useAccountProof(key, "up", () => readHelperSavedProof(sessionId!, artifactId), PROOF_RETRY_MS);
+}
+
+/** A Lead can cite a picture moments before its helper's computer saved it: an open citation asks again after these waits. */
+const PROOF_RETRY_MS = [15_000, 60_000] as const;
+
+
+/**
+ * One account read, shared by every citation with the same `key` and kept in
+ * `savedChatProofCache`; null reads nothing. A "none" is asked again after each
+ * wait of `askAgainMs` or after a reconnect, and stays "none" meanwhile.
+ */
+function useAccountProof(
+  key: string | null,
+  tag: SavedProofReachTag,
+  read: () => Promise<CloudSavedChatProofResult | null>,
+  askAgainMs: readonly number[],
+): SavedChatProofState {
+  const accountEpoch = useAccountOwnedDropEpoch(key != null);
+  const reconnectEpoch = useSavedProofReconnectEpoch(key != null);
+  const [answer, setAnswer] = useState<{
+    epoch: number;
+    reconnectEpoch: number;
+    key: string;
+    tag: SavedProofReachTag;
+    proof: CloudSavedChatProofResult | null;
+  } | null>(null);
+  // `key` names everything the read asks for, so the effect follows it alone.
+  const readRef = useRef(read);
+  readRef.current = read;
+  const [again, setAgain] = useState({ epoch: accountEpoch, reconnectEpoch, key, count: 0 });
+  const count = again.epoch === accountEpoch && again.reconnectEpoch === reconnectEpoch && again.key === key ? again.count : 0;
 
   useEffect(() => {
-    if (!key || !machineKey || !chatId || !readProof) return;
-    const known = cached(key, tag);
-    if (known) {
-      setAnswer({ key, tag, proof: known.proof });
-      return;
-    }
+    if (!key) return;
+    const stamp = accountReadStamp();
     let cancelled = false;
-    let request = pending.get(key);
-    if (!request) {
-      // Only an answer is remembered ("none saved" included); a failed read shows
-      // nothing now and is asked again the next time the citation shows.
-      request = readProof({ machineKey, chatId, artifactId })
-        .then((proof) => {
-          remember(key, proof, tag);
-          return proof;
-        }, (error: unknown) => {
-          console.warn("[cloud] reading a saved proof failed", error instanceof Error ? error.message : String(error));
-          return null;
-        })
-        .finally(() => pending.delete(key));
-      pending.set(key, request);
-    }
-    void request.then((proof) => {
-      if (!cancelled) setAnswer({ key, tag, proof });
-    });
-    return () => {
-      cancelled = true;
+    let timer: number | undefined;
+    const show = (proof: CloudSavedChatProofResult | null) => {
+      if (!isAccountReadCurrent(stamp)) return;
+      setAnswer({ epoch: accountEpoch, reconnectEpoch, key, tag, proof });
+      const wait = askAgainMs[count];
+      if (!proof && wait != null) {
+        timer = window.setTimeout(() => setAgain({ epoch: accountEpoch, reconnectEpoch, key, count: count + 1 }), wait);
+      }
     };
-  }, [artifactId, chatId, key, machineKey, readProof, tag]);
+    const stop = () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+    const known = cachedSavedChatProof(key, tag);
+    if (known && (known.proof || count === 0)) {
+      show(known.proof);
+      return stop;
+    }
+    void readSavedChatProofCached(key, tag, readRef.current, { bypassCachedMiss: count > 0 }).then((proof) => {
+      if (!cancelled) show(proof);
+    });
+    return stop;
+  }, [accountEpoch, askAgainMs, count, key, reconnectEpoch, tag]);
 
   if (!key) return { status: "off" };
-  const known = answer?.key === key && (answer.proof || answer.tag === tag) ? answer : cached(key, tag);
+  const known = answer?.epoch === accountEpoch
+    && answer.key === key
+    && (answer.proof != null || (answer.tag === tag && answer.reconnectEpoch === reconnectEpoch))
+    ? answer
+    : cachedSavedChatProof(key, tag);
   if (!known) return { status: "loading" };
   return known.proof ? { status: "ready", proof: known.proof } : { status: "none" };
 }
@@ -124,10 +162,13 @@ export function useSavedChatProof(artifactId: string, wanted: boolean): SavedCha
  * from the computer. A picture opens full size on a click. Spans only: it
  * sits inside a paragraph.
  */
-export function SavedProofPicture({ proof, label, compact = false, onWake }: {
+export function SavedProofPicture({ artifactId, proof, label, compact = false, fromHelper = false, onWake }: {
+  artifactId: string;
   proof: CloudSavedChatProofResult;
   label: string;
   compact?: boolean;
+  /** A helper's copy (`useHelperSavedProof`): it says nothing of the chat's own computer. */
+  fromHelper?: boolean;
   /** Wakes the chat's computer, then shows the live proof. Null when it can't wake (deleted). */
   onWake: (() => void) | null;
 }) {
@@ -137,17 +178,29 @@ export function SavedProofPicture({ proof, label, compact = false, onWake }: {
   const [open, setOpen] = useState(false);
   const video = proof.source === "video";
   const mediaHeight = compact ? "max-h-[300px]" : "max-h-[440px]";
+  const dimsKey = proofImageDimensionsKey(artifactId);
+  const reservedStyle = reservedProofImageStyle(artifactId, compact);
   // An awake computer's picture shown from the account copy needs no note: it is the same picture.
-  const note = video
-    ? reach === "gone"
-      ? `A still from the video. The video was on ${scope.machineName}, which was deleted.`
-      : `A still from the video, saved while ${scope.machineName} rests.`
-    : reach === "gone"
-      ? `Saved copy. ${scope.machineName} was deleted.`
-      : reach != null
-        ? `Saved copy, shown while ${scope.machineName} rests.`
-        : null;
-  const picture = <img src={proof.dataUrl} alt={label} className={cn("m-0 block h-auto max-w-full object-contain", mediaHeight)} />;
+  const note = fromHelper
+    ? video ? "A still from the video. The video is on the computer of the chat that made it." : null
+    : video
+      ? reach === "gone"
+        ? `A still from the video. The video was on ${scope.machineName}, which was deleted.`
+        : `A still from the video, saved while ${scope.machineName} rests.`
+      : reach === "gone"
+        ? `Saved copy. ${scope.machineName} was deleted.`
+        : reach != null
+          ? `Saved copy, shown while ${scope.machineName} rests.`
+          : null;
+  const picture = (
+    <img
+      src={proof.dataUrl}
+      alt={label}
+      style={reservedStyle}
+      onLoad={(event) => rememberChatImageDimensions(dimsKey, event.currentTarget.naturalWidth, event.currentTarget.naturalHeight)}
+      className={cn("m-0 block h-auto max-w-full object-contain", mediaHeight)}
+    />
+  );
   return (
     <span data-saved-proof="" className="block min-w-0">
       <span className="relative block w-fit max-w-full overflow-hidden rounded-xl border border-fg/[0.07] bg-black/25">

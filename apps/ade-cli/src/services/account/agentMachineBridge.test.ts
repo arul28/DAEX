@@ -1,3 +1,5 @@
+import { createWorkspaceTarget } from "./workspaceTarget";
+import { prepareSourceWorkspace, disposeSourceWorkspaces, flushFinishedWorkspaceShell, sourceWorkspaceId } from "./workspaceSource";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -147,12 +149,29 @@ vi.mock("./pairedRemoteConnector", async () => {
               agentRemoteCallers: true,
               agentCloneDestination: true,
               ...(target.externalWakeNotices ? { externalWakeNotices: true } : {}),
-              ...(olderBrain ? {} : { expectedRepositoryCheck: true, remoteTerminalWatch: true }),
+              ...(olderBrain ? {} : {
+                expectedRepositoryCheck: true,
+                remoteTerminalWatch: true,
+                remoteWorkGitBundle: true,
+                workspaceSync: 1,
+                machineHealth: true,
+              }),
             },
           };
         }
         if (method === "ade/initialized") return null;
         target.received.push({ method, params });
+        if (method === "machine.health") {
+          return {
+            at: Date.now(),
+            memory: { level: "ok", reasons: [], availableBytes: 32 * 1024 ** 3, totalBytes: 64 * 1024 ** 3 },
+            cpu: { busyPercent: 14, cores: 16 },
+            disk: { freeBytes: 180 * 1024 ** 3, totalBytes: 1000 * 1024 ** 3 },
+            power: { hasBattery: false, onBattery: false, batteryPercent: null },
+            builds: [],
+            bootedSimulators: 0,
+          };
+        }
         const dropLookup = method === "projects.list" ? target.dropOnce.indexOf(method) : -1;
         if (dropLookup >= 0) {
           target.dropOnce.splice(dropLookup, 1);
@@ -251,14 +270,17 @@ describe("agent machine bridge", () => {
       scope: { kind: "repo", originUrl: "git@github.com:example/repo.git" },
       method: "ade/actions/call",
       params: { name: "run_ade_action", arguments: { domain: "chat", action: "createSession", args: {} } },
-      caller: { chatSessionId: "chat-a", permissionLevel: "full-auto", childReportMode: "on_milestone", ...(wakeToken ? { wakeToken } : {}) },
+      caller: { chatSessionId: "chat-a", permissionLevel: "full-auto", childReportMode: "on_milestone", ...(wakeToken ? { wakeToken, inheritedUnattended: true } : {}) },
     });
 
     const forwarded = target.received.find((entry) => entry.method === "ade/actions/call");
     expect(forwarded?.params.projectId).toBe("project-b");
     expect(forwarded?.params.remoteCaller).toMatchObject({ chatSessionId: "chat-a", permissionLevel: "full-auto", childReportMode: "on_milestone" });
-    if (wakeToken) expect(forwarded?.params.remoteCaller).toMatchObject({ wakeToken });
-    else expect(forwarded?.params.remoteCaller).not.toHaveProperty("wakeToken");
+    if (wakeToken) expect(forwarded?.params.remoteCaller).toMatchObject({ wakeToken, inheritedUnattended: true });
+    else {
+      expect(forwarded?.params.remoteCaller).not.toHaveProperty("wakeToken");
+      expect(forwarded?.params.remoteCaller).not.toHaveProperty("inheritedUnattended");
+    }
     expect(answer.machine).toEqual({ machineKey: "machine-b", name: "Mac mini", platform: "darwin" });
   });
 
@@ -660,10 +682,11 @@ describe("agent machine bridge", () => {
   it("lands a chat's calls in the checkout holding its work copy, and keeps that pick", async () => {
     const { createAgentMachineBridge } = await import("./agentMachineBridge");
     const bridge = createAgentMachineBridge({ appVersion: "test" });
-    const callFrom = async (chatSessionId: string, kind: "repo" | "anyProject" = "repo") => {
+    const callFrom = async (chatSessionId: string, kind: "repo" | "anyProject" = "repo", workspaceId?: string) => {
       target.received.length = 0;
       await bridge.call({
         machine: "Studio",
+        workspaceId,
         scope: { kind, originUrl: "git@github.com:example/repo.git" },
         method: "ade/actions/call",
         params: { name: "run_ade_action", arguments: { domain: "lane", action: "list", args: {} } },
@@ -687,6 +710,14 @@ describe("agent machine bridge", () => {
     expect(await callFrom("chat-copy", "anyProject")).toEqual({ landedIn: "project-sandbox", asked: 0 });
     target.copyRoots["chat-close"] = ["/srv/sandbox/repo"];
     expect(await callFrom("chat-close", "anyProject")).toEqual({ landedIn: "project-sandbox", asked: 1 });
+
+    // Sharing a workspace also pins the checkout for other sessions in
+    // that lane, without sharing an unrelated chat's checkout preference.
+    const workspaceId = "b".repeat(64);
+    expect(await callFrom("chat-close", "repo", workspaceId)).toEqual({ landedIn: "project-sandbox", asked: 1 });
+    expect(target.received.find((call) => call.params.name === "find_remote_work_copy")?.params.arguments).toEqual({ workspaceId });
+    expect(await callFrom("sibling", "anyProject", workspaceId)).toEqual({ landedIn: "project-sandbox", asked: 0 });
+    expect(await callFrom("sibling", "anyProject", "c".repeat(64))).toEqual({ landedIn: "project-main", asked: 1 });
 
     // An older ADE there has no such lookup: the usual pick, kept from then on.
     target.copyRoots["chat-old"] = "refuse";
@@ -802,4 +833,353 @@ describe("agent machine bridge", () => {
     })).toBe("delivered");
     expect(wakeForUse).toHaveBeenCalledWith(expect.objectContaining({ machineKey: "machine-cloud" }));
   });
+
+  it("gates unpushed git bundle forwarding by peer capability and reads live machine.health cleanly", async () => {
+    const { createAgentMachineBridge } = await import("./agentMachineBridge");
+    const bridge = createAgentMachineBridge({ appVersion: "test" });
+    const bundleCall = (machine: string) => bridge.call({
+      machine,
+      scope: { kind: "repo", originUrl: "git@github.com:example/repo.git" },
+      method: "ade/actions/call",
+      params: {
+        name: "run_ade_action",
+        arguments: {
+          domain: "pty",
+          action: "create",
+          args: {
+            remoteWork: {
+              head: "a".repeat(40),
+              bundleBase64: Buffer.from("# v2 git bundle\n").toString("base64"),
+            },
+          },
+        },
+      },
+      caller: { chatSessionId: "chat-1" },
+      wake: false,
+    });
+
+    // Older peer lacking remoteWorkGitBundle fails closed with an upgrade message before forwarding.
+    target.received.length = 0;
+    await expect(bundleCall("Old brain")).rejects.toThrow(/Update DAEX on Old brain/);
+    expect(target.received.some((entry) => entry.method === "ade/actions/call")).toBe(false);
+
+    // Capable peer receives the bundle call normally.
+    await bundleCall("New brain");
+    expect(target.received.some((entry) => entry.method === "ade/actions/call")).toBe(true);
+
+    // Live machine.health succeeds on capable peer and returns discriminated `unsupported` on older peer (never `unavailable`).
+    const newHealth = await bridge.readMachineHealth("machine-new");
+    expect(newHealth).toMatchObject({
+      status: "available",
+      health: { memory: { level: "ok" }, cpu: { busyPercent: 14 }, builds: [] },
+    });
+    const oldHealth = await bridge.readMachineHealth("machine-old");
+    expect(oldHealth).toEqual({ status: "unsupported" });
+    const unknownHealth = await bridge.readMachineHealth("nonexistent-key");
+    expect(unknownHealth.status).toBe("unavailable");
+  });
+
+  it("enforces checkRemoteWorkTarget and authorizeDeviceWork fail-closed in ctoCrossMachineBridge", async () => {
+    const { createCtoCrossMachineBridge } = await import("./ctoCrossMachineBridge");
+    const projectRoot = fs.mkdtempSync(path.join(home, "cto-gate-repo-"));
+    try {
+      const { execFileSync } = await import("node:child_process");
+      execFileSync("git", ["init", "-q", projectRoot]);
+      execFileSync("git", ["-C", projectRoot, "remote", "add", "origin", "https://github.com/example/repo.git"]);
+
+      const remoteTarget = { machineId: "machine-b", name: "Mac mini", isThisMachine: false };
+      const iosCall = { domain: "ios_simulator", action: "launch", args: {}, callerChatSessionId: "scout-1" };
+
+      // 1. Missing checkRemoteWorkTarget fails closed without ever reaching the peer RPC.
+      target.received.length = 0;
+      const noCheck = createCtoCrossMachineBridge({
+        projectRoot,
+        appVersion: "test",
+        getAccess: () => ({ enabled: true }),
+      });
+      await expect(noCheck.runAction(remoteTarget, iosCall)).rejects.toThrow(/private DAEX Cloud computer/i);
+      expect(target.received.some((entry) => entry.method === "ade/actions/call")).toBe(false);
+
+      // 2. checkRemoteWorkTarget passes, but missing authorizeDeviceWork fails closed.
+      const noAuth = createCtoCrossMachineBridge({
+        projectRoot,
+        appVersion: "test",
+        getAccess: () => ({ enabled: true }),
+        checkRemoteWorkTarget: async () => ({ verifiedOwn: true }),
+      });
+      await expect(noAuth.runAction(remoteTarget, iosCall)).rejects.toThrow(/device work is allowed to run/i);
+      expect(target.received.some((entry) => entry.method === "ade/actions/call")).toBe(false);
+
+      // 3. Rejected authorizeDeviceWork blocks the remote call.
+      const denied = createCtoCrossMachineBridge({
+        projectRoot,
+        appVersion: "test",
+        getAccess: () => ({ enabled: true }),
+        checkRemoteWorkTarget: async () => ({ verifiedOwn: true }),
+        authorizeDeviceWork: async () => { throw new Error("device_pick_no"); },
+      });
+      await expect(denied.runAction(remoteTarget, iosCall)).rejects.toThrow("device_pick_no");
+      expect(target.received.some((entry) => entry.method === "ade/actions/call")).toBe(false);
+
+      // 4. Both pass: authorizeDeviceWork receives verifiedOwn:true, isThisMachine:false, and call succeeds.
+      const seenAuth: unknown[] = [];
+      const allowed = createCtoCrossMachineBridge({
+        projectRoot,
+        appVersion: "test",
+        getAccess: () => ({ enabled: true }),
+        checkRemoteWorkTarget: async () => ({ verifiedOwn: true }),
+        authorizeDeviceWork: async (info) => { seenAuth.push(info); },
+      });
+      await allowed.runAction(remoteTarget, iosCall);
+      expect(seenAuth).toEqual([
+        expect.objectContaining({
+          machineKey: "machine-b",
+          machineName: "Mac mini",
+          isThisMachine: false,
+          onMac: true,
+          isCloud: false,
+          verifiedOwn: true,
+          domain: "ios_simulator",
+          action: "launch",
+          callerChatSessionId: "scout-1",
+        }),
+      ]);
+      expect(target.received.some((entry) => entry.method === "ade/actions/call")).toBe(true);
+
+      // 5. Local isThisMachine device call also enforces authorizeDeviceWork when callerChatSessionId is present.
+      const localDenied = createCtoCrossMachineBridge({
+        projectRoot,
+        appVersion: "test",
+        getAccess: () => ({ enabled: true }),
+        authorizeDeviceWork: async (info) => {
+          expect(info.isThisMachine).toBe(true);
+          throw new Error("picked_other_machine");
+        },
+      });
+      await expect(
+        localDenied.runAction({ machineId: "self", name: "Here", isThisMachine: true }, iosCall),
+      ).rejects.toThrow("picked_other_machine");
+    } finally {
+      fs.rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
 });
+
+it("shares one remote workspace across lane actors and reconciles parallel commands before returning", async () => {
+  const { execFile } = await import("node:child_process");
+  const { promisify } = await import("node:util");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "workspace-bridge-"));
+  const root = path.join(dir, "local");
+  const projectRoot = path.join(dir, "project");
+  fs.mkdirSync(projectRoot);
+  fs.mkdirSync(root);
+  fs.writeFileSync(path.join(root, "input"), "v1");
+  fs.writeFileSync(path.join(root, ".env"), "local only");
+  const host = createWorkspaceTarget({
+    projectRoot, paths: { adeDir: path.join(projectRoot, ".ade") },
+    logger: { debug() {}, info() {}, warn() {}, error() {} },
+  }, { adeHome: path.join(dir, "target") });
+  const requests: string[] = [];
+  const bridge = {
+    async call(input: import("./agentMachineBridge").MachineCallRequest) {
+      const args = JSON.parse(JSON.stringify(input.params?.arguments));
+      requests.push(args.request.type);
+      const answer = await host.handleFileOp("device-a", args);
+      return {
+        machine: { machineKey: input.machine, name: "target" }, project: null,
+        result: { structuredContent: JSON.parse(JSON.stringify(answer)) },
+      };
+    },
+  };
+  const prepare = (chatSessionId: string) => prepareSourceWorkspace({
+    bridge, root, owner: "lane", adeHome: path.join(dir, "source"), setup: false,
+    remoteWork: {}, valid: () => true, warn: () => {},
+    call: { machine: "target", scope: { kind: "project", selector: "project" }, caller: { chatSessionId } },
+  });
+  try {
+    const screen = host.deviceOnlyIdentity("device-a", sourceWorkspaceId("lane", root));
+    expect(fs.readdirSync(screen.root)).toEqual([]);
+    const [lead, child] = await Promise.all([prepare("lead"), prepare("child")]);
+    expect(lead.binding.id).toBe(child.binding.id);
+    const { findRemoteFolderCopyForLane } = await import("../../../../desktop/src/main/services/remoteWork/remoteWorkFolders");
+    const device = host.deviceOnlyIdentity("device-a", lead.binding.id);
+    expect(device.laneId).toBe(screen.laneId);
+    const registered = findRemoteFolderCopyForLane(device.laneId, path.join(dir, "target"));
+    expect(registered?.path).toBe(device.root);
+    expect(host.resolveForCommand("device-a", child.binding).root).toBe(device.root);
+    expect(requests.filter((r) => r === "open")).toHaveLength(1);
+    expect(requests.filter((r) => r === "apply")).toHaveLength(1);
+    expect(requests).not.toContain("setup");
+    expect(() => host.resolveForCommand("other-device", lead.binding)).toThrow();
+    await Promise.all([lead, child].map(async ({ binding }, index) => {
+      const { root: cwd } = host.resolveForCommand("device-a", binding);
+      expect(fs.existsSync(path.join(cwd, ".env"))).toBe(false);
+      await promisify(execFile)(process.execPath, [
+        "-e", "const fs = require('node:fs'); fs.writeFileSync(process.argv[1], fs.readFileSync('input'))",
+        "generated-" + index,
+      ], { cwd });
+    }));
+    lead.trackShell?.("terminal-one");
+    await flushFinishedWorkspaceShell(bridge, "target", "child", "terminal-one");
+    await flushFinishedWorkspaceShell(bridge, "target", "lead", "terminal-one");
+    expect(requests.filter((type) => type === "readBatch")).toHaveLength(1);
+    for (const name of ["generated-0", "generated-1"]) {
+      expect(fs.readFileSync(path.join(root, name), "utf8")).toBe("v1");
+    }
+    disposeSourceWorkspaces(bridge);
+    fs.unlinkSync(path.join(root, "generated-1"));
+    const resumed = await prepare("lead");
+    const { root: cwd } = host.resolveForCommand("device-a", resumed.binding);
+    expect(fs.existsSync(path.join(cwd, "generated-1"))).toBe(false);
+
+    // Neither a project file nor a grant naming another computer can
+    // widen the session's policy. A matching grant is source-to-target only.
+    const grants = path.join(dir, "source", "remote-work", "grants.json");
+    const allow = (machineKey: string) => JSON.stringify([{ machineKey, laneId: "lane", privateFiles: [".env"] }]);
+    fs.writeFileSync(grants, allow("not-target"));
+    await prepare("lead");
+    expect(fs.existsSync(path.join(cwd, ".env"))).toBe(false);
+    fs.writeFileSync(grants, allow("target"));
+    await prepare("child");
+    expect(fs.readFileSync(path.join(cwd, ".env"), "utf8")).toBe("local only");
+    disposeSourceWorkspaces(bridge);
+    fs.writeFileSync(path.join(cwd, ".env"), "runner");
+    await prepare("lead");
+    expect(fs.readFileSync(path.join(root, ".env"), "utf8")).toBe("local only");
+    expect(fs.readFileSync(path.join(cwd, ".env"), "utf8")).toBe("local only");
+    fs.unlinkSync(grants);
+    fs.writeFileSync(path.join(root, ".env"), "revoked");
+    await prepare("child");
+    expect(fs.readFileSync(path.join(cwd, ".env"), "utf8")).toBe("local only");
+
+    // The target lost its entire copy. Its first successful open reply is
+    // lost too, so the next open sees an existing, empty replacement.
+    disposeSourceWorkspaces(bridge);
+    fs.rmSync(cwd, { recursive: true });
+    const open = { op: "workspace", binding: { kind: "folder", id: lead.binding.id }, request: { type: "open" } };
+    await host.handleFileOp("device-a", open);
+    await expect(host.handleFileOp("device-a", { ...open, binding: resumed.binding, request: { type: "scan" } }))
+      .rejects.toMatchObject({ code: "workspace_not_open" });
+    const replacement = await prepare("child");
+    expect(replacement.binding.lineage).not.toBe(resumed.binding.lineage);
+    for (const name of ["input", "generated-0"]) {
+      expect(fs.readFileSync(path.join(root, name), "utf8")).toBe("v1");
+      expect(fs.readFileSync(path.join(cwd, name), "utf8")).toBe("v1");
+    }
+  } finally {
+    disposeSourceWorkspaces(bridge);
+    host.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}, 30_000);
+
+it("keeps local deletions when the first Git workspace open reply is lost", async () => {
+  const { execFileSync } = await import("node:child_process");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "workspace-git-retry-"));
+  const projectRoot = path.join(dir, "project");
+  const root = path.join(dir, "local");
+  const createHost = () => createWorkspaceTarget({
+    projectRoot, paths: { adeDir: path.join(projectRoot, ".ade") },
+    logger: { debug() {}, info() {}, warn() {}, error() {} },
+  }, { adeHome: path.join(dir, "target") });
+  fs.mkdirSync(projectRoot);
+  fs.mkdirSync(root);
+  let host = createHost();
+  const bridge = {
+    async call(input: import("./agentMachineBridge").MachineCallRequest) {
+      const args = JSON.parse(JSON.stringify(input.params?.arguments));
+      const answer = await host.handleFileOp("device-a", args);
+      return {
+        machine: { machineKey: input.machine, name: "target" }, project: null,
+        result: { structuredContent: JSON.parse(JSON.stringify(answer)) },
+      };
+    },
+  };
+  try {
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: projectRoot, encoding: "utf8", windowsHide: true }).trim();
+    git("init", "-q");
+    fs.writeFileSync(path.join(projectRoot, "removed.txt"), "from checkout");
+    fs.writeFileSync(path.join(projectRoot, "edited.txt"), "original");
+    git("add", ".");
+    git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "seed");
+    const head = git("rev-parse", "HEAD");
+    const id = sourceWorkspaceId("lane", root);
+    const open = { op: "workspace", binding: { id, kind: "git", head }, request: { type: "open" } };
+    await expect(host.handleFileOp("device-a", open)).resolves.toMatchObject({ fresh: true, kind: "git" });
+    host.close();
+    host = createHost();
+    fs.writeFileSync(path.join(root, "edited.txt"), "local");
+    const prepared = await prepareSourceWorkspace({
+      bridge, root, owner: "lane", adeHome: path.join(dir, "source"), setup: false,
+      remoteWork: { head }, valid: () => true, warn: () => {},
+      call: { machine: "target", scope: { kind: "project", selector: "project" }, caller: { chatSessionId: "lead" } },
+    });
+    const copy = host.resolveForCommand("device-a", prepared.binding);
+    expect(fs.existsSync(path.join(root, "removed.txt"))).toBe(false);
+    expect(fs.existsSync(path.join(copy.root, "removed.txt"))).toBe(false);
+    expect(fs.readFileSync(path.join(copy.root, "edited.txt"), "utf8")).toBe("local");
+    await expect(host.handleFileOp("device-a", open)).resolves.toMatchObject({ fresh: false });
+  } finally {
+    disposeSourceWorkspaces(bridge);
+    host.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}, 30_000);
+
+it("keeps an active shell tracked and flushes its output after a sibling prepare hits git busy", async () => {
+  const { execFileSync } = await import("node:child_process");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "workspace-sibling-busy-"));
+  const projectRoot = path.join(dir, "project");
+  const root = path.join(dir, "local");
+  fs.mkdirSync(projectRoot);
+  fs.mkdirSync(root);
+  const host = createWorkspaceTarget({
+    projectRoot, paths: { adeDir: path.join(projectRoot, ".ade") },
+    logger: { debug() {}, info() {}, warn() {}, error() {} },
+  }, { adeHome: path.join(dir, "target") });
+  const bridge = {
+    async call(input: import("./agentMachineBridge").MachineCallRequest) {
+      const args = JSON.parse(JSON.stringify(input.params?.arguments));
+      const answer = await host.handleFileOp("device-a", args);
+      return {
+        machine: { machineKey: input.machine, name: "target" }, project: null,
+        result: { structuredContent: JSON.parse(JSON.stringify(answer)) },
+      };
+    },
+  };
+  try {
+    const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8", windowsHide: true }).trim();
+    git(projectRoot, "init", "-q");
+    fs.writeFileSync(path.join(projectRoot, "app.ts"), "export const v = 1;\n");
+    git(projectRoot, "add", ".");
+    git(projectRoot, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "seed");
+    const head = git(projectRoot, "rev-parse", "HEAD");
+    git(root, "init", "-q");
+    fs.writeFileSync(path.join(root, "app.ts"), "export const v = 1;\n");
+
+    const lead = await prepareSourceWorkspace({
+      bridge, root, owner: "lane", adeHome: path.join(dir, "source"), setup: false,
+      remoteWork: { head }, valid: () => true, warn: () => {},
+      call: { machine: "target", scope: { kind: "project", selector: "project" }, caller: { chatSessionId: "lead" } },
+    });
+    lead.trackShell!("term-1");
+    const copy = host.resolveForCommand("device-a", lead.binding);
+
+    const lockFile = path.join(root, ".git", "index.lock");
+    fs.writeFileSync(lockFile, "locked");
+    await expect(prepareSourceWorkspace({
+      bridge, root, owner: "lane", adeHome: path.join(dir, "source"), setup: false,
+      remoteWork: { head }, valid: () => true, warn: () => {},
+      call: { machine: "target", scope: { kind: "project", selector: "project" }, caller: { chatSessionId: "subagent" } },
+    })).rejects.toThrow(/Git operation finishes/);
+    fs.unlinkSync(lockFile);
+
+    fs.writeFileSync(path.join(copy.root, "generated.txt"), "from-active-shell");
+    await flushFinishedWorkspaceShell(bridge, "target", "lead", "term-1");
+    expect(fs.readFileSync(path.join(root, "generated.txt"), "utf8")).toBe("from-active-shell");
+  } finally {
+    disposeSourceWorkspaces(bridge);
+    host.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}, 30_000);
