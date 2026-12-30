@@ -454,6 +454,7 @@ export function logGithubApp(args: {
     | "github_app.disconnected"
     | "github_app.keepalive"
     | "github_app.abandoned_confirms_dropped"
+    | "github_app.account_lookup_failed"
     | "github_app.account_age_save_failed"
     | "github_app.install_requested"
     | "github_app.installed_elsewhere"
@@ -475,6 +476,7 @@ export function logGithubApp(args: {
   const failed = event === "github_app.refresh_failed"
     || event === "github_app.refresh_unpersisted"
     || event === "github_app.refresh_unpersisted_dropped"
+    || event === "github_app.account_lookup_failed"
     || event === "github_app.account_age_save_failed"
     || event === "github_app.account_auth_failed";
   (failed ? console.error : console.log)(JSON.stringify(line));

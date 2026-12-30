@@ -13,12 +13,12 @@ import type { ProviderDescriptor } from "./types";
  * Providers that use the machine-first Settings page (top computer strip:
  * This computer, each own computer, and DAEX Cloud). Only Claude and Codex
  * (`isProviderInstanceProvider`) hold multiple local config-home accounts;
- * Antigravity uses single-account per-computer sign-in on the same shell.
+ * Antigravity and Copilot use the same shell with their own sign-in panels.
  */
-export type MachineFirstSettingsProvider = ProviderInstanceProvider | "antigravity";
+export type MachineFirstSettingsProvider = ProviderInstanceProvider | "antigravity" | "copilot";
 
 export function isMachineFirstSettingsProvider(id: string | null | undefined): id is MachineFirstSettingsProvider {
-  return isProviderInstanceProvider(id) || id === "antigravity";
+  return isProviderInstanceProvider(id) || id === "antigravity" || id === "copilot";
 }
 
 /** Claude and Codex are the only providers that hold more than one local login, so they are the only ones with account cards. */

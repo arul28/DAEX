@@ -307,7 +307,7 @@ import {
 import { summarizeTerminalSession } from "../../utils/sessionSummary";
 import { isSelfHostedModelRef, openCodeCliModelRef } from "../chat/selfHostedModel";
 import { derivePreviewFromChunk, type PreviewCursorState } from "../../utils/terminalPreview";
-import { claudeConfigHome, codexConfigHome, copilotConfigHome, factoryConfigHome, grokConfigHome, kimiCodeConfigHome } from "../shared/providerConfigHomes";
+import { claudeConfigHome, codexConfigHome, copilotConfigHome, factoryConfigHome, grokConfigHome, kimiCodeConfigHome, readEnvCaseInsensitive, withoutCopilotTokens } from "../shared/providerConfigHomes";
 import { checkKimiWindowsPrerequisites } from "../ai/acpExecutables";
 import {
   PINNED_CLI_PROVIDERS,
@@ -347,6 +347,7 @@ import { readCliLaunchSignIn, signedOutScreenIn, SIGN_IN_REFUSALS, SIGNED_OUT_SC
 import { reportProviderRuntimeAuthFailure } from "../ai/providerRuntimeHealth";
 import { isDefaultProviderInstanceId } from "../../../shared/types/providerInstances";
 import { holdToolInstalls } from "../../../../../ade-cli/src/services/tools/inUse";
+import type { CopilotResolvedSessionAuth } from "../ai/copilotAccountAuth";
 import { museCredentialEnv } from "../ai/museAuth";
 import { claudeCodeRefusesBypassHere, claudeRootRuleApplies, rootFullAccessAllowed } from "../chat/claudeRootFullAccess";
 import { withCopilotCarriedEnv } from "../providerLogins/providerLoginCopilotEnv";
@@ -11857,8 +11858,21 @@ export function createPtyService({
         const gateProvider = tracked && !signInRelaunch && pinnedCliProvider && isTrackedAgentCliToolType(toolTypeHint)
           ? providerFromTool(toolTypeHint)
           : null;
+        const copilotCustomRoute = toolTypeHint === "copilot" && Boolean(readEnvCaseInsensitive(launchEnv, "COPILOT_PROVIDER_BASE_URL")?.trim());
+        // Use one decision for the sign-in gate and the actual process. A
+        // stored PAT is identified by its route, never by an ambient GH_TOKEN.
+        let copilotAuth: CopilotResolvedSessionAuth | null = null;
+        if (toolTypeHint === "copilot" && !copilotCustomRoute) {
+          const credentialId = runtimeLaunchCredentialId ?? trackedCliResumeCredentialId(initialResumeMetadata);
+          const { resolveCopilotSessionAuth } = await import("../ai/copilotAccountAuth");
+          copilotAuth = await resolveCopilotSessionAuth({ env: launchEnv, credentialId, forExistingChat: false });
+          if (credentialId && copilotAuth.kind === "none") {
+            throw new AdeExpectedError("The selected Copilot token is unavailable. Check it in Settings and try again.", "user");
+          }
+        }
         const launchBringsOwnSignIn = Boolean(
-          runtimeLaunchPresetId
+          copilotCustomRoute
+          || runtimeLaunchPresetId
           || runtimeLaunchCredentialId
           || initialResumeMetadata?.launch?.presetId?.trim()
           || initialResumeMetadata?.launch?.credentialId?.trim()
@@ -11875,10 +11889,12 @@ export function createPtyService({
           const reason = await cloudCodexKeyFileRefusal(launchEnv);
           if (reason) throw new AdeExpectedError(reason, "user");
         }
-        const launchSignIn = gateProvider && !launchBringsOwnSignIn
-          ? await readCliLaunchSignIn(gateProvider, launchEnv, { projectRoot: cloudLogin ? (cwd || projectRoot) : projectRoot })
-          : null;
-        const signInHoldProvider = launchSignIn === "signed-out" ? gateProvider : null;
+        const signedOut = gateProvider && !launchBringsOwnSignIn
+          && await readCliLaunchSignIn(gateProvider, launchEnv, {
+            projectRoot: cloudLogin ? (cwd || projectRoot) : projectRoot,
+            ...(copilotAuth ? { copilotAuth } : {}),
+          }) === "signed-out";
+        const signInHoldProvider = signedOut ? gateProvider : null;
         if (signInHoldProvider && (effectiveArgs.awaitInitialInput || internal.wake?.automationRun)) {
           // Nobody may be at this screen to sign in: say so instead of waiting.
           throw new AdeExpectedError(
@@ -11941,9 +11957,22 @@ export function createPtyService({
         }
         const ptyLib = loadPty();
         // Only Claude CLI running as root with Full access needs the sandbox flag.
-        const spawnEnv = isClaudeTrackedCliToolType(toolTypeHint) && claudeRootRuleApplies(launchEnv) && rootFullAccessAllowed()
+        let spawnEnv = isClaudeTrackedCliToolType(toolTypeHint) && claudeRootRuleApplies(launchEnv) && rootFullAccessAllowed()
           ? { ...launchEnv, IS_SANDBOX: "1" }
-          : toolTypeHint === "copilot" ? withCopilotCarriedEnv(launchEnv) : launchEnv;
+          : launchEnv;
+        if (toolTypeHint === "copilot") {
+          spawnEnv = copilotAuth?.kind === "local" ? withCopilotCarriedEnv(launchEnv) : withoutCopilotTokens(launchEnv);
+          if (copilotAuth?.kind === "oauth") {
+            try {
+              spawnEnv.COPILOT_GITHUB_TOKEN = (await copilotAuth.acquireToken()).accessToken;
+            } catch {
+              logger.warn("pty.copilot_account_auth_failed", { sessionId });
+              throw new AdeExpectedError("Could not sign in to the selected Copilot account. Check your connection and try again.", "user");
+            }
+          } else if (copilotAuth?.kind === "pat") {
+            spawnEnv.COPILOT_GITHUB_TOKEN = copilotAuth.token;
+          }
+        }
         const opts: IWindowsPtyForkOptions = {
           name: "xterm-256color",
           cols,
@@ -12817,17 +12846,24 @@ export function createPtyService({
             if (holdProvider) {
               const label = LAUNCH_PROFILE_TITLE[holdProvider] ?? holdProvider;
               show(`${BRAND.NAME} did not start ${label}: it isn't signed in on this machine. Sign in below, or choose Open anyway.`);
-              const action = await new Promise<PtyReleaseSignInHoldArgs["action"]>((resolve) => {
+              const action = await new Promise<PtyReleaseSignInHoldArgs["action"] | null>((resolve) => {
                 holdForSignIn(
                   entry,
                   { provider: holdProvider, reason: "no-login", holdsFirstMessage: entry.signInFirstMessage === true },
                   async (_hold, chosen) => {
+                    if (holdProvider === "copilot") {
+                      // A running shell cannot inherit a newly connected
+                      // account. Only the replacement owns the first prompt.
+                      resolve(null);
+                      await relaunchCliAfterSignIn(entry);
+                      return;
+                    }
                     resolve(chosen);
                     if (!await pinnedLaunchStarted) throw new Error("The CLI could not start after sign-in.");
                   },
                 );
               });
-              if (entry.disposed) return false;
+              if (entry.disposed || action === null) return false;
               logger.info("pty.sign_in_hold_launch", { ptyId, sessionId, provider: holdProvider, action });
               // Signed in here: the CLI may still open signed out (another
               // config home, a login it turns down).

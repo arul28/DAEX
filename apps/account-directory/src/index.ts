@@ -76,6 +76,8 @@ import { handleAccountModelFavoritesRequest, isAccountModelFavoritesRequest } fr
 import { cleanupAccountSpend, handleAccountSpendRequest, isAccountSpendRequest } from "./spendCap/routes";
 import { cleanupAgentLedger, handleAccountLedgerRequest, isAccountLedgerRequest } from "./agentLedger/routes";
 import { handleGithubAppRequest, isGithubAppRequest, type GithubAppEnv } from "./githubApp/routes";
+import { handleCopilotGithubRequest, isCopilotGithubRequest, type CopilotGithubEnv } from "./copilotGithub/routes";
+import { runCopilotGithubCron } from "./copilotGithub/grants";
 import { matchTrustedWebClientOrigin } from "./trustedOrigin";
 import { handleComposioRequest, isComposioRequest, type ComposioEnv } from "./composio/routes";
 import { runComposioCronCleanup } from "./composio/store";
@@ -99,7 +101,7 @@ import {
 } from "./usageResearch";
 
 type WorkerEnv = DiagnosticsEnv & UsageResearchEnv & ModelRegistryEnv & MusicDeveloperTokenEnv & JevBonusEnv & DaexVoiceEnv
-  & SignupAnalyticsEnv & SentryEnv & PostHogLogsEnv & CloudEnv & LaneShareEnv & AccountProjectEnv & GithubAppEnv
+  & SignupAnalyticsEnv & SentryEnv & PostHogLogsEnv & CloudEnv & LaneShareEnv & AccountProjectEnv & GithubAppEnv & CopilotGithubEnv
   & ComposioEnv & LatestReleasesEnv & UpdatesEnv & WelcomeEmailEnv & MachineGrantEnv & LifecycleEmailEnv;
 
 const WORKER_NAME = "ade-account-directory";
@@ -204,6 +206,9 @@ function route(request: Request, env: WorkerEnv, ctx?: ExecutionContext): Promis
   // Opt-in Agent Friction & Feedback Ledger (src/agentLedger): account bearer,
   // machines only (no CORS).
   if (isAccountLedgerRequest(url)) return handleAccountLedgerRequest(request, env);
+  // Multi-account GitHub Copilot OAuth (src/copilotGithub): dedicated zero-permission
+  // app + automatic reuse of DAEX for GitHub with per-account WhereScope.
+  if (isCopilotGithubRequest(url)) return handleCopilotGithubRequest(request, env, held.waitUntil);
   // The account's GitHub App sign-in (src/githubApp): account bearer and the
   // same exact-origin CORS, except the callback and Setup URL pages that a
   // browser opens. 503 for every bearer route until its two secrets are set.
@@ -393,6 +398,7 @@ export default Sentry.withSentry(sentryOptions, {
         // limit windows; 03:17 UTC also renews up to 50 grants whose refresh
         // token ends within 30 days. Every other tick makes no query.
         settle("github_app", () => runGithubAppCron(env, event.scheduledTime)),
+        settle("copilot_github", () => runCopilotGithubCron(env, event.scheduledTime)),
         // Composio connections: expire 30-minute background approval cards and
         // prune old burst windows and resolved approvals.
         settle("composio_cleanup", () => runComposioCronCleanup(env.DB, Date.now())),

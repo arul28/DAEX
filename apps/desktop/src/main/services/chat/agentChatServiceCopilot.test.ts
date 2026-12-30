@@ -1,13 +1,15 @@
 import {
-  AgentChatEventEnvelope,
+  type AgentChatEventEnvelope,
   createService,
   flushAllQueuedTranscriptWrites,
+  installRealTranscriptParser,
   fs,
   mockState,
   parseAgentChatTranscript,
   path,
   readPersistedChatState,
   writePersistedChatState,
+  writeTestTranscriptEnvelopes,
   tmpHomeRoot,
   tmpRoot,
   waitFor,
@@ -65,6 +67,111 @@ async function openCopilotChat(
 }
 
 describe("copilot chat runtime", () => {
+  it.each(["automatic", "disabled", "explicit"])("keeps the %s Copilot billing choice across a restart", async choice => {
+    vi.stubEnv("COPILOT_HOME", tmpHomeRoot);
+    vi.stubEnv("GH_CONFIG_DIR", tmpHomeRoot);
+    vi.stubEnv("COPILOT_GITHUB_TOKEN", "");
+    const keys = await import("../ai/apiKeyStore");
+    const summary = vi.spyOn(keys, "getApiCredentialSummary").mockReturnValue({
+      provider: "copilot", credentialId: "default", label: "PAT", source: "store", createdAt: "", updatedAt: "",
+      useWhenSignedOut: true, useForCloudChats: true,
+    });
+    const key = vi.spyOn(keys, "getApiCredentialKey").mockReturnValue("stored-pat");
+    const events: AgentChatEventEnvelope[] = [];
+    const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+    try {
+      const session = await service.createSession({
+        laneId: "lane-1", provider: "copilot", model: "auto", modelId: "github-copilot/auto",
+        disableAutomaticApiKey: choice !== "automatic", ...(choice === "explicit" ? { credentialId: "default" } : {}),
+      });
+      const sessionId = session.id;
+      await service.sendMessage({ sessionId, text: "hello" });
+      await waitFor(() => events.some(e => e.sessionId === sessionId && e.event.type === "done"));
+      const expected = choice === "disabled" ? { mode: "none" } : { mode: "token", token: "stored-pat" };
+      expect(vi.mocked(acquireCopilotSdkConnection).mock.calls.at(-1)?.[0].githubAuth).toEqual(expected);
+      expect(readPersistedChatState(sessionId).credentialId).toBe(choice === "disabled" ? undefined : "default");
+      service.forceDisposeAll();
+      const { service: reopened } = createService();
+      vi.mocked(acquireCopilotSdkConnection).mockClear();
+      await reopened.resumeSession({ sessionId });
+      await reopened.sendMessage({ sessionId, text: "again" });
+      await waitFor(() => vi.mocked(acquireCopilotSdkConnection).mock.calls.length > 0);
+      expect(vi.mocked(acquireCopilotSdkConnection).mock.calls.at(-1)?.[0].githubAuth).toEqual(expected);
+    } finally {
+      key.mockRestore();
+      summary.mockRestore();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.each(["credentialId", "presetId"] as const)("honors a fork's GitHub account over its source %s", async field => {
+    const { service } = createService();
+    const route = vi.spyOn(harnessLaunch, "resolveLaunchBrain").mockReturnValue({
+      status: "ready", provider: "copilot", presetId: null, model: "auto", passthroughModelId: true, env: {},
+    });
+    try {
+      const source = await service.createSession({
+        laneId: "lane-1", provider: "copilot", model: "auto", modelId: "github-copilot/auto", [field]: "work",
+      });
+      expect(source[field]).toBe("work");
+      writeTestTranscriptEnvelopes(source.id, [
+        { sessionId: source.id, timestamp: "2026-07-10T11:01:00Z", event: { type: "user_message", messageId: "m1", text: "Review", turnId: "t1" } },
+        { sessionId: source.id, timestamp: "2026-07-10T11:01:01Z", event: { type: "done", turnId: "t1", status: "completed" } },
+      ] as AgentChatEventEnvelope[]);
+      const { session } = await service.handoffSession({
+        sourceSessionId: source.id, mode: "fork", targetModelId: "github-copilot/auto", githubUserId: 42,
+      });
+      expect(session.githubUserId).toBe(42);
+      expect(session.credentialId).toBeUndefined();
+      expect(session.presetId).toBeUndefined();
+    } finally {
+      route.mockRestore();
+    }
+  });
+
+  it("pins the Copilot account on handoff, inherits it on fork and restores it only with its parked thread", async () => {
+    installRealTranscriptParser();
+    const events: AgentChatEventEnvelope[] = [];
+    const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+    const auth = await import("../ai/copilotAccountAuth");
+    const resolve = vi.spyOn(auth, "resolveCopilotSessionAuth").mockImplementation(async options => options?.githubUserId === 42
+      ? { kind: "oauth", githubUserId: 42, login: "work", source: "copilot_app",
+          acquireToken: async () => ({ accessToken: "test", expiresInSec: 7200 }) }
+      : { kind: "none" });
+    try {
+      const source = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.5", modelId: "openai/gpt-5.5" });
+      writeTestTranscriptEnvelopes(source.id, [
+        { sessionId: source.id, timestamp: "2026-07-10T11:01:00Z", event: { type: "user_message", messageId: "m1", text: "Study the route.", turnId: "t1" } },
+        { sessionId: source.id, timestamp: "2026-07-10T11:01:01Z", event: { type: "done", turnId: "t1", status: "completed" } },
+      ] as AgentChatEventEnvelope[]);
+      const { session } = await service.handoffSession({
+        sourceSessionId: source.id, mode: "fork", targetModelId: "github-copilot/auto", githubUserId: 42,
+      });
+      expect(session.githubUserId).toBe(42);
+      await service.sendMessage({ sessionId: session.id, text: "Continue." });
+      await waitFor(() => events.some(e => e.sessionId === session.id && e.event.type === "done"));
+      expect(readPersistedChatState(session.id)?.githubUserId).toBe(42);
+      const fork = await service.handoffSession({ sourceSessionId: session.id, mode: "fork", targetModelId: "github-copilot/auto" });
+      expect(fork.session.githubUserId).toBe(42);
+      expect(readPersistedChatState(fork.session.id)?.githubUserId).toBe(42);
+      const outgoing = await service.updateSession({ sessionId: session.id, modelId: "openai/gpt-5.5" });
+      expect(outgoing.githubUserId).toBeUndefined();
+      expect(readPersistedChatState(session.id)?.githubUserId).toBeUndefined();
+      expect((await service.getSessionSummary(session.id))?.githubUserId).toBeUndefined();
+      const parked = readPersistedChatState(session.id).parkedProviderThreads?.copilot;
+      expect(parked).toMatchObject({ githubUserId: 42 });
+      service.forceDisposeAll();
+      await flushAllQueuedTranscriptWrites();
+      const { service: reopened } = createService();
+      await reopened.resumeSession({ sessionId: session.id });
+      const returned = await reopened.updateSession({ sessionId: session.id, modelId: "github-copilot/auto" });
+      expect(returned.githubUserId).toBe(42);
+      expect(readPersistedChatState(session.id)).toMatchObject({ githubUserId: 42, copilotSdkSessionId: parked.ref });
+    } finally {
+      resolve.mockRestore();
+    }
+  });
+
   async function openAutoSwitch() {
     const { harness: { service }, session: { id: sessionId }, events } = await openCopilotChat("ask");
     const { bridge } = mockState.copilotPooled;
@@ -751,7 +858,8 @@ describe("copilot chat runtime", () => {
     const route = credentialId
       ? vi.spyOn(harnessLaunch, "resolveLaunchBrain").mockReturnValue({
         status: "ready", provider: "copilot", presetId: null, model: "claude-long",
-        passthroughModelId: true, env: {},
+        passthroughModelId: true,
+        env: { COPILOT_PROVIDER_BASE_URL: "https://custom.test", COPILOT_PROVIDER_API_KEY: "custom-key", COPILOT_MODEL: "claude-long" },
       })
       : null;
     try {
@@ -767,6 +875,11 @@ describe("copilot chat runtime", () => {
       } as never);
       await harness.service.sendMessage({ sessionId: session.id, text: "open the runtime" });
       await waitFor(() => events.some((envelope) => envelope.event.type === "done"));
+      if (credentialId) {
+        expect(acquireCopilotSdkConnection).toHaveBeenCalledWith(expect.objectContaining({
+          githubAuth: { mode: "none" }, baseEnv: expect.objectContaining({ COPILOT_MODEL: "claude-long" }),
+        }));
+      }
       const pooled = mockState.copilotPooled;
       pooled.setModel.mockClear();
 

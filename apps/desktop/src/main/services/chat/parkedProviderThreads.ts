@@ -96,6 +96,7 @@ export type ParkedProviderThread = {
   /** A preset or stored key carries its own endpoint and config home. */
   presetId: string | null;
   credentialId: string | null;
+  githubUserId?: number;
   /** Anything else that picks the provider's config home (a Pi profile). */
   routeKey: string | null;
   /** The worktree the thread ran in. A thread is filed under its folder. */
@@ -336,6 +337,8 @@ function normalizeParkedProviderThread(value: unknown): ParkedProviderThread | n
     !nullableString(record.instanceId)
     || !nullableString(record.presetId)
     || !nullableString(record.credentialId)
+    || (record.githubUserId !== undefined && (provider !== "copilot" || typeof record.githubUserId !== "number"
+      || !Number.isSafeInteger(record.githubUserId) || record.githubUserId <= 0))
     || !nullableString(record.routeKey)
     || !nullableString(record.laneWorktreePath)
     || !isFiniteNumber(record.heardThroughSequence)
@@ -356,6 +359,7 @@ function normalizeParkedProviderThread(value: unknown): ParkedProviderThread | n
     instanceId: record.instanceId,
     presetId: record.presetId,
     credentialId: record.credentialId,
+    ...(typeof record.githubUserId === "number" ? { githubUserId: record.githubUserId } : {}),
     routeKey: record.routeKey,
     laneWorktreePath: record.laneWorktreePath,
     heardThroughSequence: record.heardThroughSequence,

@@ -1,21 +1,8 @@
 /**
- * The one place a Copilot token from the account joins a process: the env of
- * a Copilot process at its start, on a cloud computer (P5 G1).
- *
- * Apply sets the token DAEX Cloud uses for Copilot: the saved key or an older
- * carried copy, else the account's GitHub login. It lives in
- * this module's memory only. Every sink that starts Copilot (the SDK pool, and
- * the tracked terminal Copilot CLI) calls `withCopilotCarriedEnv` on the env it
- * is about to spawn with, so the token never sits in the brain's own
- * `process.env`, a file, an env patch, a tracked command line, the context
- * preview, a log, a status or an action result.
- *
- * An env that brings its own Copilot token (`COPILOT_GITHUB_TOKEN`,
- * `GH_TOKEN` or `GITHUB_TOKEN`: a harness preset key) keeps it.
- *
- * On a person's own computer apply never runs, nothing is set, and the helper
- * returns the env it was given. No runtime imports: the pool and the terminal
- * read it without loading the sign-in sync.
+ * Compatibility storage for a legacy Cloud key. Keep it in memory and add
+ * it only to a local-login launch without its own GitHub credentials.
+ * DAEX resolves Copilot OAuth and fine-grained PATs separately at launch.
+ * Custom provider routes never use this helper.
  */
 
 /** The Copilot runtime's token variables, in the order it reads them (`COPILOT_TOKEN_ENV_KEYS`). */

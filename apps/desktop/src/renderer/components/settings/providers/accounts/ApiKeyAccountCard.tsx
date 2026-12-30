@@ -133,7 +133,7 @@ export function useApiKeySheet(keys: ProviderKeyState | null, placeName: string,
   };
 }
 
-/** "Add API key" in the header. Gone once the place has the key (its row has Manage), or while a saved one is offered (`offered`: "Use here"). */
+/** "Add API key" in the header. Copilot has it in its "Add account" dialog. Gone once the place has the key (its row has Manage), or while a saved one is offered (`offered`: "Use here"). */
 export function AddApiKeyButton({ keys, offered = false, onOpen }: { keys: ProviderKeyState; offered?: boolean; onOpen: () => void }) {
   if (keys.loading || keys.error || keys.saved?.here || offered) return null;
   return (
@@ -163,7 +163,9 @@ export function ApiKeyAccountCard({ keys, inUse, blockedReason = null, busy = fa
   const active = inUse && !rejected;
   const onCloud = place.kind !== "computer";
   const manual = !onCloud && !rejected && !active && !saved.useWhenSignedOut && !saved.endpoint;
-  const line = manual ? "Used only when you choose it"
+  const copilot = keys.provider === "copilot";
+  const line = copilot ? ((onCloud ? saved.useForCloudChats : saved.useWhenSignedOut) ? note ?? "Uses your Copilot plan" : "Used only when you choose it")
+    : manual ? "Used only when you choose it"
     : !onCloud ? note ?? "Billed per use"
       : active ? `Billed per use to your ${keys.spec.billing}` : "New Cloud chats don't start on it";
   return (
@@ -172,7 +174,7 @@ export function ApiKeyAccountCard({ keys, inUse, blockedReason = null, busy = fa
       tail={saved.maskedTail}
       icon={<Key size={14} aria-hidden />}
       inUse={active}
-      badge={rejected ? "Key rejected" : active ? (onCloud ? "New Cloud chats" : "New chats") : manual ? "Manual only" : onCloud ? "Available" : null}
+      badge={rejected ? (copilot ? "Token rejected" : "Key rejected") : active ? (onCloud && !copilot ? "New Cloud chats" : "New chats") : copilot ? null : manual ? "Manual only" : onCloud ? "Available" : null}
       badgeTone={rejected ? "warning" : active ? "accent" : "neutral"}
       busy={busy}
       onSelect={active || onCloud ? null : onSelect}
@@ -194,9 +196,9 @@ export function ApiKeyAccountCard({ keys, inUse, blockedReason = null, busy = fa
     >
       {rejected ? (
         <div className="ade-pv-signcard-rejected">
-          {test.result ? null : <span className="ade-pv-signcard-note">{rejectionText(saved.rejectedReason)} New chats can't use it until a test passes or you replace it.</span>}
+          {test.result ? null : <span className="ade-pv-signcard-note">{rejectionText(saved.rejectedReason, copilot)} New chats can't use it until a test passes or you replace it.</span>}
           <TestConnectionButton test={test} blockedReason={saved.testable ? null : "Only a computer that uses this key can test it."} />
-          <button type="button" className="kit-btn" data-size="sm" onClick={onReplace}>Replace key</button>
+          <button type="button" className="kit-btn" data-size="sm" onClick={onReplace}>{copilot ? "Replace token" : "Replace key"}</button>
         </div>
       ) : null}
       <KeyTestStatus result={test.result} />
@@ -247,7 +249,7 @@ export function ApiKeySuggestionCard({ keys, onDismiss, placeName, onManage, onA
       name={saved.label}
       tail={saved.maskedTail}
       icon={<Key size={14} aria-hidden />}
-      badge={rejected ? "Key rejected" : null}
+      badge={rejected ? (keys.provider === "copilot" ? "Token rejected" : "Key rejected") : null}
       badgeTone="warning"
       tags={<span className="ade-pv-signcard-note" data-ph-mask="">Saved for: {keyWhereLabel(saved.where, machines)}</span>}
       actions={(
@@ -259,7 +261,7 @@ export function ApiKeySuggestionCard({ keys, onDismiss, placeName, onManage, onA
         </>
       )}
     >
-      {rejected ? <span className="ade-pv-signcard-note">{rejectionText(saved.rejectedReason)} Replace it before you use it here.</span> : byNameOnly ? <span className="ade-pv-signcard-note">{`You keep ${placeName} separate. To use the key here, set it to Only and pick this computer.`}</span> : null}
+      {rejected ? <span className="ade-pv-signcard-note">{rejectionText(saved.rejectedReason, keys.provider === "copilot")} Replace it before you use it here.</span> : byNameOnly ? <span className="ade-pv-signcard-note">{`You keep ${placeName} separate. To use the key here, set it to Only and pick this computer.`}</span> : null}
       {error ? <Banner layout="inline" model={{ id: "provider-key-use-here", tone: "error", title: error }} /> : null}
     </SignInCard>
   );

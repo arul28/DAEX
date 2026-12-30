@@ -369,6 +369,8 @@
     // and the two GitHub bases the sign-in calls. The bases are settings so a
     // local run can point at a fake GitHub; leave them at GitHub's own.
     "GITHUB_APP_CLIENT_ID": "Iv23liy35Ed4L0oQODtl",
+    // The "DAEX for Copilot" zero-permission GitHub App (src/copilotGithub/).
+    "COPILOT_GITHUB_APP_CLIENT_ID": "Iv23lifid2BvKkmAL4V0",
     // The "DAEX Upstream" GitHub OAuth app (src/cloud/upstreamGithub.ts). Its secret is
     // UPSTREAM_GITHUB_CLIENT_SECRET; without it GitHub answers only 60 reads an hour.
     "UPSTREAM_GITHUB_CLIENT_ID": "Ov23liyPffe3USKWL8SS",
@@ -534,6 +536,7 @@
         // GitHub App sign-in, restated for the same reason. The two secrets
         // are set with `wrangler secret put … --env production`.
         "GITHUB_APP_CLIENT_ID": "Iv23liy35Ed4L0oQODtl",
+        "COPILOT_GITHUB_APP_CLIENT_ID": "Iv23lifid2BvKkmAL4V0",
         "UPSTREAM_GITHUB_CLIENT_ID": "Ov23liyPffe3USKWL8SS",
         // The only address GitHub sends that app's sign-ins back to is on this host (UPSTREAM_GITHUB_CALLBACK_ORIGIN, src/cloud/upstreamGithubAccount.ts).
         "UPSTREAM_GITHUB_CALLBACK_ORIGIN": "https://account.ade-app.dev",

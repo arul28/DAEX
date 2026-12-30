@@ -24,7 +24,6 @@ import type { ProviderLoginProvider, ProviderLoginStatus } from "../../../../../
 import { COLORS, SANS_FONT } from "../../../lanes/laneDesignTokens";
 import { useProvidersPlace, useSettingsMachineScope } from "../../SettingsMachineScope";
 import { signInMachineWords } from "../signInSheetParts";
-import { COPILOT_REPO_LINE } from "./adeCloudSignInModel";
 import { inUseCard, previousPick, signInCardGroups, signInCopies, type SignInCardModel } from "./adeCloudPageModel";
 import { confirmRemoveSignIn, confirmUseOnCloud, useSignInWrites } from "./signInWrites";
 import { Banner } from "../../../ui/notice/Banner";
@@ -310,7 +309,6 @@ export function ProviderSignInsPanel({
             </div>
           </div>
         ) : null}
-        {provider === "copilot" && cards.length > 0 ? <span style={noteStyle}>{COPILOT_REPO_LINE}</span> : null}
         {provider === "pi" ? <span style={noteStyle}>Pi's Claude sign-in stays on each computer.</span> : null}
       </div>
     </section>

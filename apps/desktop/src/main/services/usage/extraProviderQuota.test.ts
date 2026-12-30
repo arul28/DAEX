@@ -458,8 +458,8 @@ describe("extra provider quota polls", () => {
     });
     await pollCopilotQuota({ reason: "automatic" }, copilotIo(200));
     const copilot = await pollCopilotQuota({ reason: "automatic" }, copilotIo(500));
-    expect(copilot.windows[0]?.accountId).toBe("copilot:ada@example.com");
-    expect(copilot.accountEmail).toBe("ada@example.com");
+    expect(copilot.windows[0]?.accountId).toBe("copilot:ada");
+    expect(copilot.accountEmail).toBe("ada");
   });
 
   // The bug: the remembered identity was keyed only by provider, so switching
@@ -545,11 +545,11 @@ describe("extra provider quota polls", () => {
       readGhToken: async () => null,
       readCopilotRuntimeAuth: noCopilotRuntime,
     });
-    expect(result.accountEmail).toBe("ada@example.com");
+    expect(result.accountEmail).toBe("ada-lovelace");
     expect(result.windows[0]).toMatchObject({
       percentUsed: 25,
       resetsAt: "2026-10-01",
-      accountId: "copilot:ada@example.com",
+      accountId: "copilot:ada-lovelace",
     });
   });
 

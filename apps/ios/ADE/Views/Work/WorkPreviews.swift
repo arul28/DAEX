@@ -2353,6 +2353,8 @@ enum ADEPreviewScreen: String, CaseIterable {
   /// Settings › Integrations ("Connect apps") with fixture connected apps.
   case settingsIntegrations = "settings-integrations"
   case settingsApiConnections = "settings-api-connections"
+  /// Settings › Providers › GitHub Copilot with fixture accounts (active default, second account, off, expired).
+  case settingsCopilotAccounts = "settings-copilot-accounts"
   /// One machine's page. See `SettingsMachinesPreviewHost`.
   case settingsMachinePage = "settings-machine-page"
   /// A machine page whose last connect failed: one status, one action.
@@ -2802,6 +2804,8 @@ struct ADEPreviewScreenHost: View {
           AccountService.shared.seedPreviewSignedIn(SettingsAccountPreviewData.identity)
           AccountCloudLaunchStore.shared.seedPreview(catalog: CloudNoComputerFixtureData.freeCatalog, catalogError: nil, entries: [])
         }
+    case .settingsCopilotAccounts:
+      CopilotAccountsPreviewHost()
     case .settingsSpendCap:
       SpendCapPreviewHost()
     case .settingsAppearance:
@@ -7672,6 +7676,100 @@ struct WorkChatErrorAndReconnectingPreviewHarness: View {
       .padding(.vertical, 16)
     }
     .background(ADEColor.pageBackground.ignoresSafeArea())
+  }
+}
+
+private struct CopilotAccountsPreviewHost: View {
+  private let store: CopilotAccountsStore
+
+  init() {
+    let seeded = CopilotAccountsStore()
+    seeded.seedPreview(
+      accounts: [
+        CopilotGithubAccountSummary(
+          githubUserId: 101,
+          login: "maya-dev",
+          source: "github_app",
+          state: "active",
+          reason: nil,
+          whereScope: IntegrationWhereScope(whereMode: .everywhere, machines: []),
+          availableHere: true,
+          availableOnCloud: true,
+          createdAt: "2026-12-20T00:00:00Z",
+          updatedAt: "2026-12-29T00:00:00Z"
+        ),
+        CopilotGithubAccountSummary(
+          githubUserId: 102,
+          login: "enterprise-platform-engineering-bot-2026",
+          source: "copilot_app",
+          state: "active",
+          reason: nil,
+          whereScope: IntegrationWhereScope(whereMode: .everywhere, machines: []),
+          availableHere: true,
+          availableOnCloud: true,
+          createdAt: "2026-12-21T00:00:00Z",
+          updatedAt: "2026-12-29T00:00:00Z"
+        ),
+        CopilotGithubAccountSummary(
+          githubUserId: 103,
+          login: "sandbox-ci-user",
+          source: "copilot_app",
+          state: "active",
+          reason: nil,
+          whereScope: IntegrationWhereScope(whereMode: .except, machines: [IntegrationWhereScope.cloudKey]),
+          availableHere: true,
+          availableOnCloud: false,
+          createdAt: "2026-12-22T00:00:00Z",
+          updatedAt: "2026-12-29T00:00:00Z"
+        ),
+        CopilotGithubAccountSummary(
+          githubUserId: 104,
+          login: "legacy-team-account",
+          source: "copilot_app",
+          state: "needs_reauth",
+          reason: "token_revoked",
+          whereScope: IntegrationWhereScope(whereMode: .everywhere, machines: []),
+          availableHere: true,
+          availableOnCloud: true,
+          createdAt: "2026-12-10T00:00:00Z",
+          updatedAt: "2026-12-29T00:00:00Z"
+        )
+      ],
+      defaultCloudGithubUserId: 101,
+      machineDefaultGithubUserId: 101,
+      machineDefaultKnown: true,
+      copilotAppConfigured: true
+    )
+    self.store = seeded
+  }
+
+  var body: some View {
+    NavigationStack {
+      ScrollView {
+        VStack(alignment: .leading, spacing: ADEKit.sectionGap) {
+          SettingsProviderHeroBanner(
+            providerId: "copilot",
+            title: "GitHub Copilot",
+            subtitle: Brand.cloudName
+          )
+          CopilotAccountsSection(
+            machineName: Brand.cloudName,
+            machineKey: nil,
+            isCloudOverview: true,
+            isCloudComputer: false,
+            host: nil,
+            machineOptions: [],
+            previewStore: store
+          )
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 12)
+        .padding(.bottom, 32)
+      }
+      .background(ADEColor.pageBackground.ignoresSafeArea())
+      .navigationTitle("GitHub Copilot")
+      .navigationBarTitleDisplayMode(.inline)
+    }
   }
 }
 

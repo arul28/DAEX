@@ -117,6 +117,8 @@ func fallbackCloudCatalogProvider(for providerId: String) -> CloudCatalogProvide
     return CloudCatalogProvider(provider: "codex", label: "Codex", remoteSignIn: "terminal", defaultModelId: nil, models: [])
   case "antigravity":
     return CloudCatalogProvider(provider: "antigravity", label: "Antigravity", remoteSignIn: "terminal", defaultModelId: nil, models: [])
+  case "copilot":
+    return CloudCatalogProvider(provider: "copilot", label: "GitHub Copilot", remoteSignIn: "device", defaultModelId: nil, models: [])
   default:
     return CloudCatalogProvider(provider: providerId, label: workProviderSignInLabel(providerId), remoteSignIn: "device", defaultModelId: nil, models: [])
   }
@@ -129,6 +131,7 @@ func fallbackCloudCatalogProvider(for providerId: String) -> CloudCatalogProvide
 func cloudApiKeyCardState(
   availableOnCloud: Bool,
   isAntigravity: Bool,
+  isCopilot: Bool = false,
   useForCloudChats: Bool = false,
   isRejected: Bool = false
 ) -> (activeBadge: String?, statusNote: String) {
@@ -138,9 +141,11 @@ func cloudApiKeyCardState(
   }
   return (
     "New chats",
-    isAntigravity
-      ? "Used for new Cloud chats instead of a Google sign-in. Billed to your Gemini API account."
-      : "Used for new Cloud chats instead of a subscription sign-in. Billed to your API account."
+    isCopilot
+      ? "Used when no GitHub account is on. Uses your Copilot plan."
+      : isAntigravity
+        ? "Used for new Cloud chats instead of a Google sign-in. Billed to your Gemini API account."
+        : "Used for new Cloud chats instead of a subscription sign-in. Billed to your API account."
   )
 }
 
@@ -156,9 +161,9 @@ struct SettingsCloudNativeApiKeySection: View {
   let catalogProvider: CloudCatalogProvider?
   let accountKeyHost: ProviderAccountsHost?
   let machineOptions: [IntegrationMachineOption]
-  var onChanged: () -> Void = {}
+  var onChanged: () -> Void
 
-  @StateObject private var apiKeys = AccountProviderKeysStore()
+  @StateObject private var apiKeys: AccountProviderKeysStore
   @State private var keySheetMode: KeySheetMode?
   @State private var toast: ADEToastMessage?
 
@@ -171,6 +176,25 @@ struct SettingsCloudNativeApiKeySection: View {
       case .manage(let summary): return "manage:\(summary.id)"
       }
     }
+  }
+
+  /// `keys`: the page's own store, when another section reads the same key.
+  init(
+    syncService: SyncService,
+    providerId: String,
+    catalogProvider: CloudCatalogProvider?,
+    accountKeyHost: ProviderAccountsHost?,
+    machineOptions: [IntegrationMachineOption],
+    keys: AccountProviderKeysStore? = nil,
+    onChanged: @escaping () -> Void = {}
+  ) {
+    self.syncService = syncService
+    self.providerId = providerId
+    self.catalogProvider = catalogProvider
+    self.accountKeyHost = accountKeyHost
+    self.machineOptions = machineOptions
+    self.onChanged = onChanged
+    _apiKeys = StateObject(wrappedValue: keys ?? AccountProviderKeysStore())
   }
 
   private var nativeProvider: NativeApiKeyProvider? {
@@ -200,22 +224,22 @@ struct SettingsCloudNativeApiKeySection: View {
                   return nil
                 }(),
                 onSaved: { _ in
-                  toast = ADEToastMessage(text: "API key saved")
+                  toast = ADEToastMessage(text: isCopilot ? "Copilot token saved" : "API key saved")
                   onChanged()
                 },
                 onRemoved: {
-                  toast = ADEToastMessage(text: "API key removed")
+                  toast = ADEToastMessage(text: isCopilot ? "Copilot token removed" : "API key removed")
                   onChanged()
                 }
               )
             }
-        } else if providerId == "codex" || providerId == "antigravity" {
+        } else if providerId == "codex" || providerId == "antigravity" || providerId == "copilot" {
           SettingsCloudProviderAccess(
             syncService: syncService,
             provider: catalogProvider ?? fallbackCloudCatalogProvider(for: providerId)
           )
         } else {
-          ADESettingsSection(Self.title, hint: Self.hint, symbol: "key.fill", tint: .amber) {
+          ADESettingsSection(sectionTitle, hint: sectionHint, symbol: "key.fill", tint: .amber) {
             ADESettingsRows {
               ADESettingsRow(
                 title: nativeProvider.keyName,
@@ -233,16 +257,24 @@ struct SettingsCloudNativeApiKeySection: View {
     }
   }
 
-  static let title = "Cloud API key"
+  static func title(for providerId: String) -> String {
+    providerId == "copilot" ? "Copilot token" : "Cloud API key"
+  }
 
-  static let hint = "One key for all your cloud computers."
+  static func hint(for providerId: String) -> String? {
+    providerId == "copilot" ? nil : "One key for all your cloud computers."
+  }
+
+  private var isCopilot: Bool { providerId == "copilot" }
+  private var sectionTitle: String { Self.title(for: providerId) }
+  private var sectionHint: String? { Self.hint(for: providerId) }
 
   @ViewBuilder
   private func unifiedSection(_ nativeProvider: NativeApiKeyProvider, host: ProviderAccountsHost) -> some View {
     let summary = apiKeys.summary(for: nativeProvider)?.keyInUse(isCloud: true)
     ADESettingsSection(
-      Self.title,
-      hint: Self.hint,
+      sectionTitle,
+      hint: sectionHint,
       symbol: "key.fill",
       tint: .amber
     ) {
@@ -251,13 +283,14 @@ struct SettingsCloudNativeApiKeySection: View {
       }
       ADESettingsRows {
         if apiKeys.loading && summary == nil {
-          ADESettingsLoadingRow(title: "Checking saved API keys…")
+          ADESettingsLoadingRow(title: isCopilot ? "Checking saved Copilot token…" : "Checking saved API keys…")
         } else if let summary {
           let whereLabel = summary.whereScope.providerKeyWhereSummary(machines: machineOptions)
           if summary.availableOnCloud {
             let cardState = cloudApiKeyCardState(
               availableOnCloud: true,
               isAntigravity: nativeProvider == .antigravityGemini,
+              isCopilot: nativeProvider == .copilot,
               useForCloudChats: summary.startsCloudChats,
               isRejected: summary.isRejected
             )
@@ -299,14 +332,16 @@ struct SettingsCloudNativeApiKeySection: View {
         } else if apiKeys.canAddKey(nativeProvider, using: host) {
           ADESettingsRow(
             title: "No \(nativeProvider.keyName)",
-            hint: "New Cloud chats use a key by default only when you turn that on."
+            hint: isCopilot
+              ? "Optional. Used when no GitHub account is on."
+              : "New Cloud chats use a key by default only when you turn that on."
           ) {
-            Button("Add API key") { keySheetMode = .add }
+            Button(isCopilot ? "Add token" : "Add API key") { keySheetMode = .add }
               .buttonStyle(ADEKitButtonStyle())
               .disabled(apiKeys.busy)
           }
         } else if apiKeys.keyReadError(for: nativeProvider) == nil {
-          ADESettingsRow(title: "Saved API key status unknown") {
+          ADESettingsRow(title: isCopilot ? "Couldn't check your saved token" : "Saved API key status unknown") {
             Button("Check again") { Task { await apiKeys.load(using: host) } }
               .buttonStyle(ADEKitButtonStyle())
           }
@@ -348,8 +383,10 @@ struct SettingsProviderCloudComputers: View {
   }
 
   let syncService: SyncService
-  /// Nil for Antigravity, which keeps one sign-in on each computer.
+  /// Nil for Antigravity and Copilot (single-account / OAuth shell).
   let provider: ProviderAccountProvider?
+  /// True when rendering the GitHub Copilot Cloud computers section.
+  var isCopilot = false
   /// Antigravity's sheet, held by the page.
   var antigravityRoute: Binding<AntigravitySheetRoute?> = .constant(nil)
   var machineOptions: [IntegrationMachineOption] = []
@@ -373,12 +410,13 @@ struct SettingsProviderCloudComputers: View {
   @State private var wakeTask: Task<Void, Never>?
 
   private func canWake(_ computer: CloudServerInstance) -> Bool {
-    provider == nil && computer.isResting && computer.machineKey != nil && computer.unavailable == nil
+    provider == nil && !isCopilot && computer.isResting && computer.machineKey != nil && computer.unavailable == nil
       && !computer.signedOut && !computer.pastDue && !computer.isUpdating && !computer.macStopping && !computer.isStopping
   }
 
   private func supported(_ host: ProviderAccountsHost) -> Bool {
-    provider == nil ? host.supportsProviderAccountsAction(settingsProviderSignInAction(.antigravity)) : host.supportsProviderAccounts
+    if isCopilot { return true }
+    return provider == nil ? host.supportsProviderAccountsAction(settingsProviderSignInAction(.antigravity)) : host.supportsProviderAccounts
   }
 
   private static func name(_ computer: CloudServerInstance) -> String {
@@ -425,7 +463,7 @@ struct SettingsProviderCloudComputers: View {
     let picked = groups.awake.first { $0.id == selected?.instance && $0.machineKey == selected?.machine }
     ADESettingsSection(
       "Cloud computers",
-      hint: "Each has its own \(provider?.title ?? "Antigravity") sign-in.",
+      hint: isCopilot ? nil : "Each has its own \(provider?.title ?? "Antigravity") sign-in.",
       symbol: "cloud",
       tint: .violet,
       trailing: {
@@ -477,7 +515,18 @@ struct SettingsProviderCloudComputers: View {
         if !failed && (host == nil || host.map(supported) == false) {
           accountControls(computer)
         }
-        if provider == nil {
+        if isCopilot {
+          CopilotAccountsSection(
+            machineName: name,
+            machineKey: IntegrationWhereScope.cloudKey,
+            isCloudOverview: false,
+            isCloudComputer: true,
+            host: host,
+            machineOptions: options,
+            onChanged: onChanged
+          )
+          .id(selected.machine)
+        } else if provider == nil {
           if machine != nil, host.map(supported) != false {
             AntigravityComputerSection(
               machineName: name,
@@ -513,7 +562,7 @@ struct SettingsProviderCloudComputers: View {
     }
     .onChange(of: reading) { _, isReading in
       if !isReading && !sleepingCollapseInitialized {
-        sleepingExpanded = !groupCloudComputers(computers).sleepingCollapsedByDefault
+        sleepingExpanded = isCopilot ? false : !groupCloudComputers(computers).sleepingCollapsedByDefault
         sleepingCollapseInitialized = true
       }
     }
@@ -653,6 +702,7 @@ struct SettingsProviderCloudComputers: View {
 struct SettingsCloudProviderAccess: View {
   let syncService: SyncService
   let provider: CloudCatalogProvider
+  var startEditing: Bool = false
   @ObservedObject private var launches = AccountCloudLaunchStore.shared
   @ObservedObject private var apiConnections = ApiConnectionsStore.shared
   @State private var signIns: CloudAccountSignIns?
@@ -673,8 +723,8 @@ struct SettingsCloudProviderAccess: View {
     // section holds only the key.
     let native = NativeApiKeyProvider(settingsProviderId: provider.provider)
     ADESettingsSection(
-      native == nil ? "\(Brand.cloudName) access" : SettingsCloudNativeApiKeySection.title,
-      hint: native == nil ? nil : SettingsCloudNativeApiKeySection.hint,
+      native == nil ? "\(Brand.cloudName) access" : SettingsCloudNativeApiKeySection.title(for: provider.provider),
+      hint: native == nil ? nil : SettingsCloudNativeApiKeySection.hint(for: provider.provider),
       symbol: native == nil ? nil : "key.fill",
       tint: .amber
     ) {
@@ -701,6 +751,7 @@ struct SettingsCloudProviderAccess: View {
           signIn: keys?.signIns.first { $0.providers.contains(provider.provider) },
           vaultUnknown: signInsError != nil || keys == nil || keys?.unknown == true,
           carried: keys?.carried[provider.provider],
+          startEditing: startEditing,
           beginSave: beginSave,
           finishSave: finishSave
         )
@@ -781,15 +832,39 @@ private struct SettingsCloudProviderRow: View {
   let vaultUnknown: Bool
   /// Whether ADE desktop's sign-in reached ADE Cloud (a `desktop` provider); nil when unknown.
   let carried: Bool?
+  let startEditing: Bool
   let beginSave: () -> SettingsCloudKeySave
   let finishSave: (CloudAccountSignIns?, _ save: SettingsCloudKeySave) -> Void
   @Environment(\.openURL) private var openURL
-  @State private var editing = false
+  @State private var editing: Bool
   @State private var value = ""
   @State private var busy = false
   @State private var error: String?
   /// Dropped on save: the keyboard would hide the answer under the field.
   @FocusState private var fieldFocused: Bool
+
+  init(
+    syncService: SyncService,
+    provider: CloudCatalogProvider,
+    hasSharedConnection: Bool?,
+    signIn: CloudAccountSignIn?,
+    vaultUnknown: Bool,
+    carried: Bool?,
+    startEditing: Bool = false,
+    beginSave: @escaping () -> SettingsCloudKeySave,
+    finishSave: @escaping (CloudAccountSignIns?, _ save: SettingsCloudKeySave) -> Void
+  ) {
+    self.syncService = syncService
+    self.provider = provider
+    self.hasSharedConnection = hasSharedConnection
+    self.signIn = signIn
+    self.vaultUnknown = vaultUnknown
+    self.carried = carried
+    self.startEditing = startEditing
+    self.beginSave = beginSave
+    self.finishSave = finishSave
+    _editing = State(initialValue: startEditing)
+  }
 
   // Older catalogs still describe Claude as a pasted pass. Subscription
   // sign-in belongs to the computer even if the account reports a saved item.
@@ -798,11 +873,13 @@ private struct SettingsCloudProviderRow: View {
   }
   private var isCodex: Bool { provider.provider == "codex" }
   private var isAntigravity: Bool { provider.provider == "antigravity" }
-  /// The account sign-in stays on each computer, and a saved key is a second way.
-  private var takesOptionalKey: Bool { isCodex || isAntigravity }
+  private var isCopilot: Bool { provider.provider == "copilot" }
+  /// The account sign-in stays on each computer (or syncs via GitHub for Copilot), and a saved key/token is a second way.
+  private var takesOptionalKey: Bool { isCodex || isAntigravity || isCopilot }
   private var saved: Bool { signIn?.saved == true }
   private var title: String {
     if provider.provider == "opencode" { return "OpenRouter" }
+    if isCopilot { return "Copilot token" }
     guard takesOptionalKey, let native = NativeApiKeyProvider(settingsProviderId: provider.provider) else { return provider.label }
     return signIn?.keyName ?? native.keyName
   }
@@ -812,7 +889,7 @@ private struct SettingsCloudProviderRow: View {
 
   private var status: (text: String, tone: ADEKitTone) {
     if takesOptionalKey {
-      if saved { return ("Key saved", .ok) }
+      if saved { return (isCopilot ? "Token saved" : "Key saved", .ok) }
       return (vaultUnknown ? "Not checked" : "Not added", .neutral)
     }
     if perComputer { return ("Per computer", .neutral) }
@@ -838,6 +915,11 @@ private struct SettingsCloudProviderRow: View {
         ? "Saved to your account and billed to your Gemini API account. A Google sign-in takes priority."
         : "Optional. Billed to your Gemini API."
     }
+    if isCopilot {
+      return saved
+        ? "Used when no GitHub account is on. Uses your Copilot plan."
+        : "Optional. Used when no GitHub account is on."
+    }
     if perComputer { return "Not shared. Sign in on each cloud computer" }
     if hasConnection { return "Uses the API connections you share with \(Brand.cloudName). OpenRouter is optional." }
     if provider.provider == "opencode", !saved { return "Share an API connection or add an OpenRouter key." }
@@ -853,10 +935,10 @@ private struct SettingsCloudProviderRow: View {
   }
 
   @ViewBuilder var body: some View {
-    if takesOptionalKey, !saved, !editing, let signIn, !vaultUnknown {
+    if takesOptionalKey, !saved, !editing, signIn != nil, !vaultUnknown {
       // Nothing saved: one compact row with its one action.
-      ADESettingsRow(title: signIn.keyName, hint: line) {
-        Button("Add API key") { editing = true }
+      ADESettingsRow(title: title, hint: line) {
+        Button(isCopilot ? "Add token" : "Add API key") { editing = true }
           .buttonStyle(ADEKitButtonStyle())
       }
     } else {
