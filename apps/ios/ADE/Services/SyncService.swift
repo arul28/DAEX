@@ -25183,13 +25183,15 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// already taken.
   func claimDraft(
     id: String,
+    expectedUpdatedAt: String? = nil,
     targetProjectId: String? = nil,
     targetProjectRootPath: String? = nil
   ) async throws -> DraftEntry? {
-    try requireInvokableRemoteAction("chat.claimDraft", targetProjectId: targetProjectId)
+    let action = expectedUpdatedAt == nil ? "chat.claimDraft" : "chat.claimDraftGuarded"
+    try requireInvokableRemoteAction(action, targetProjectId: targetProjectId)
     return try await sendDecodableCommand(
-      action: "chat.claimDraft",
-      args: ["id": id],
+      action: action,
+      args: ["id": id, "expectedUpdatedAt": expectedUpdatedAt].compactMapValues { $0 },
       targetProjectId: targetProjectId,
       targetProjectRootPath: targetProjectRootPath,
       as: DraftEntry?.self
@@ -25260,11 +25262,12 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     )
   }
 
-  func claimDraftForChat(sessionId: String, id: String) async throws -> DraftEntry? {
+  func claimDraftForChat(sessionId: String, id: String, expectedUpdatedAt: String? = nil) async throws -> DraftEntry? {
     if isPersonalChatScope(sessionId: sessionId) { return nil }
     let scope = chatCommandScope(for: sessionId)
     return try await claimDraft(
       id: id,
+      expectedUpdatedAt: expectedUpdatedAt,
       targetProjectId: scope.projectId,
       targetProjectRootPath: scope.rootPath
     )
@@ -25387,7 +25390,6 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     targetProjectId: String? = nil,
     targetProjectRootPath: String? = nil
   ) async throws -> ChatAttachmentChunk {
-    try requireInvokableRemoteAction("chat.getAttachmentChunk")
     var projectId = targetProjectId
     var rootPath = targetProjectRootPath
     if let chatSessionId, !chatSessionId.isEmpty, projectId == nil, rootPath == nil {
@@ -25395,6 +25397,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       projectId = scope.projectId
       rootPath = scope.rootPath
     }
+    try requireInvokableRemoteAction("chat.getAttachmentChunk", targetProjectId: projectId)
     var args: [String: Any] = ["path": path, "offset": offset]
     if let length { args["length"] = length }
     return try await sendDecodableCommand(

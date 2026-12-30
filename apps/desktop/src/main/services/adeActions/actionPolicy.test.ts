@@ -651,6 +651,7 @@ describe("ADE_ACTION_ALLOWLIST shape", () => {
     expect(actions).toEqual(expect.arrayContaining([
       "listDrafts",
       "createDraft",
+      "createDraftWithImages",
       "updateDraft",
       "deleteDraft",
       "claimDraft",

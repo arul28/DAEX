@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 func workComposerHasDraftableContent(text: String, attachments: [WorkChatInputAttachment]) -> Bool {
   !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -147,7 +148,7 @@ struct WorkComposerOverflowButton: View {
       scheduleAvailable: scheduleAvailable,
       hasComposerContent: hasContent,
       draftBusy: drafts.busy,
-      draftCount: drafts.entries.count,
+      draftCount: drafts.entriesFor(scope: scope, syncService: syncService).count,
       extraMenuContent: extraMenuContent,
       onDraftOrView: {
         Task {
@@ -170,8 +171,7 @@ struct WorkComposerOverflowButton: View {
       WorkDraftListSheet(
         controller: drafts,
         syncService: syncService,
-        currentText: draft,
-        currentAttachments: attachments,
+        currentComposer: { (text: draft, attachments: attachments) },
         scope: scope,
         onDraftChange: { draft = $0 },
         onAttachmentsChange: { attachments = $0 }
@@ -194,16 +194,55 @@ struct WorkComposerOverflowButton: View {
     }
     // Also when they become available: a chat opened with its computer away
     // reads them on connect.
-    .task(id: DraftsRead(scope: scope, available: draftsAvailable)) {
+    .task(id: DraftsRead(target: WorkDraftTarget(scope, syncService), available: draftsAvailable)) {
       guard draftsAvailable else { return }
       await drafts.refresh(syncService: syncService, scope: scope)
     }
+    // The chat composer is reused when the chat changes, so an open in flight
+    // has to know which composer its text would land in.
+    .onAppear {
+      drafts.composerScope = scope
+      drafts.composerShown = true
+    }
+    .onChange(of: scope) { _, next in drafts.composerScope = next }
+    .onChange(of: syncService.accountDataGeneration) { _, _ in
+      drafts.clearForAccountChange()
+    }
+    .onDisappear { drafts.composerShown = false }
   }
 }
 
 private struct DraftsRead: Equatable {
-  let scope: WorkDraftScope
+  let target: WorkDraftTarget
   let available: Bool
+}
+
+/// The account, open project and computer a draft is read from and claimed on.
+private struct WorkDraftTarget: Equatable {
+  let scope: WorkDraftScope
+  let chatProjectId: String?
+  let chatRootPath: String?
+  let phone: MissingParentReadScope
+
+  @MainActor
+  init(_ scope: WorkDraftScope, _ syncService: SyncService) {
+    self.scope = scope
+    let chat = scope.chatSessionId.map { syncService.chatCommandScope(for: $0) }
+    chatProjectId = chat?.projectId
+    chatRootPath = chat?.rootPath
+    phone = MissingParentReadScope(syncService)
+  }
+
+  // A live project can acquire its computer's ID after the account view
+  // opens. The explicit draft destination still owns its recovery text.
+  func ownsRecovery(from other: WorkDraftTarget) -> Bool {
+    if self == other { return true }
+    guard scope == other.scope, chatProjectId == other.chatProjectId, chatRootPath == other.chatRootPath,
+          phone.accountGeneration == other.phone.accountGeneration,
+          phone.workspaceMachineKey != nil, phone.workspaceMachineKey == other.phone.workspaceMachineKey,
+          phone.accountProject == other.phone.accountProject else { return false }
+    return scope.projectId != nil || chatProjectId != nil
+  }
 }
 
 struct WorkChatComposerOverflowMenu: View {
@@ -348,27 +387,134 @@ final class WorkDraftController: ObservableObject {
   @Published var entries: [DraftEntry] = []
   @Published var busy = false
   @Published var errorMessage: String?
-  @Published var listPresented = false
+  private var errorDraftId: String?
+  private var errorTarget: WorkDraftTarget?
+  // A claim can commit before its reply arrives. Keep one interrupted open
+  // per composer in memory until copied or confirmed present on the host.
+  private struct Recovery {
+    let target: WorkDraftTarget
+    let id: String
+    let text: String
+  }
+  @Published private var recoveries: [Recovery] = []
+  @Published private var listError: String?
+  @Published var listPresented = false {
+    didSet { if !listPresented { stopReading() } }
+  }
   private var refreshToken = UUID()
+  private var entriesTarget: WorkDraftTarget?
+  /// The composer a claimed draft would fill, and whether it can still be
+  /// filled. A full-height list can cover its composer, so either one counts.
+  var composerScope: WorkDraftScope?
+  var composerShown = false
+  var listShown = false
+  /// The open that is still reading. Nothing is claimed yet, so closing the
+  /// list drops it.
+  private var reading: UUID?
+
+  func stopReading(_ message: String? = nil) {
+    guard reading != nil else { return }
+    reading = nil
+    busy = false
+    if let message { errorMessage = message }
+  }
+
+  private func recovery(for target: WorkDraftTarget) -> Recovery? {
+    recoveries.first { target.ownsRecovery(from: $0.target) }
+  }
+
+  private func remember(_ row: DraftEntry, for target: WorkDraftTarget) {
+    guard !row.text.isEmpty, recovery(for: target) == nil else { return }
+    recoveries.append(Recovery(target: target, id: row.id, text: row.text))
+  }
+
+  func message(scope: WorkDraftScope, syncService: SyncService) -> String? {
+    guard composerScope == scope else { return nil }
+    let target = WorkDraftTarget(scope, syncService)
+    if recovery(for: target) != nil {
+      return "Opening a draft was interrupted. Copy its text before opening another draft here."
+    }
+    guard entriesTarget == target else { return nil }
+    return listError ?? errorMessage
+  }
+
+  func copyableText(scope: WorkDraftScope, syncService: SyncService) -> String? {
+    let target = WorkDraftTarget(scope, syncService)
+    guard composerScope == scope else { return nil }
+    if let recovery = recovery(for: target) { return recovery.text }
+    guard errorMessage != nil, errorTarget == target, let id = errorDraftId,
+          let text = entriesFor(scope: scope, syncService: syncService).first(where: { $0.id == id })?.text,
+          !text.isEmpty else { return nil }
+    return text
+  }
+
+  func entriesFor(scope: WorkDraftScope, syncService: SyncService) -> [DraftEntry] {
+    entriesTarget == WorkDraftTarget(scope, syncService) ? entries : []
+  }
+
+  func copyText(scope: WorkDraftScope, syncService: SyncService) -> String? {
+    guard let text = copyableText(scope: scope, syncService: syncService) else { return nil }
+
+    let target = WorkDraftTarget(scope, syncService)
+    if recovery(for: target) != nil {
+      recoveries.removeAll { target.ownsRecovery(from: $0.target) }
+      clearCopyError()
+      errorMessage = nil
+    }
+    return text
+  }
+
+  private func clearCopyError() {
+    errorDraftId = nil
+    errorTarget = nil
+  }
+
+  func clearForAccountChange() {
+    stopReading()
+    refreshToken = UUID()
+    entries = []
+    entriesTarget = nil
+    recoveries.removeAll()
+    clearCopyError()
+    listError = nil
+    errorMessage = nil
+  }
 
   func refresh(syncService: SyncService, scope: WorkDraftScope) async {
     let token = UUID()
     refreshToken = token
+    let target = WorkDraftTarget(scope, syncService)
+
+    recoveries.removeAll { $0.target.phone.accountGeneration != target.phone.accountGeneration }
+    if entriesTarget != target {
+      entries = []
+      listError = nil
+      errorMessage = nil
+      clearCopyError()
+      entriesTarget = target
+    }
     let canListDrafts = scope.chatSessionId.map {
       syncService.canInvokeChatRemoteAction("chat.listDrafts", sessionId: $0)
     } ?? syncService.canInvokeRemoteAction("chat.listDrafts", targetProjectId: scope.projectId)
     guard canListDrafts else {
-      guard refreshToken == token else { return }
-      entries = []
+      guard refreshToken == token, target == WorkDraftTarget(scope, syncService) else { return }
+      listError = "Reconnect to this computer to load its drafts."
       return
     }
     do {
       let fetched = try await listEntries(syncService: syncService, scope: scope)
-      guard refreshToken == token else { return }
+      guard refreshToken == token, target == WorkDraftTarget(scope, syncService) else { return }
       entries = fetched
+
+      listError = nil
+      if let held = recovery(for: target), fetched.contains(where: { $0.id == held.id }) {
+        recoveries.removeAll { target.ownsRecovery(from: $0.target) }
+        clearCopyError()
+        errorMessage = nil
+      }
     } catch {
-      guard refreshToken == token else { return }
-      errorMessage = error.localizedDescription
+      guard refreshToken == token, target == WorkDraftTarget(scope, syncService) else { return }
+      listError = error.localizedDescription
     }
   }
 
@@ -415,9 +561,11 @@ final class WorkDraftController: ObservableObject {
     currentComposer: (() -> (text: String, attachments: [WorkChatInputAttachment]))? = nil
   ) async {
     guard !busy else { return }
+    let target = WorkDraftTarget(scope, syncService)
     refreshToken = UUID()
-    if workChatInputHasLoadingAttachments(attachments) {
-      errorMessage = "Wait for images to finish loading before saving a draft."
+    clearCopyError()
+    if attachments.contains(where: { !$0.isReady }) {
+      errorMessage = "Wait for attachments to finish loading, or resolve failed attachments before saving this draft."
       listPresented = true
       return
     }
@@ -434,6 +582,7 @@ final class WorkDraftController: ObservableObject {
         targetProjectId: scope.projectId,
         targetProjectRootPath: scope.projectRootPath
       )
+      guard target == WorkDraftTarget(scope, syncService), composerScope == scope else { return }
       let created = try await createEntry(
         syncService: syncService,
         scope: scope,
@@ -442,30 +591,36 @@ final class WorkDraftController: ObservableObject {
         provider: provider,
         modelId: modelId
       )
+      guard target == WorkDraftTarget(scope, syncService), composerScope == scope else { return }
       if !refs.isEmpty {
         let confirmed = created.resolvedAttachments
         let allConfirmed = refs.allSatisfy { stored in
           confirmed.contains { $0.path == stored.path && $0.type == stored.type }
         }
         if !allConfirmed {
-          _ = try? await deleteEntry(created.id, syncService: syncService, scope: scope)
-          throw NSError(
-            domain: "ADE",
-            code: 27,
-            userInfo: [NSLocalizedDescriptionKey: "The connected \(Brand.name) runtime could not preserve the attached images. They are still in your composer."]
-          )
+          entries = [created] + entries.filter { $0.id != created.id }
+          errorMessage = "The connected \(Brand.name) runtime did not confirm every image. Your composer is unchanged; check this saved draft before clearing it."
+          listPresented = true
+          return
         }
       }
+      guard target == WorkDraftTarget(scope, syncService), composerScope == scope else { return }
       entries = [created] + entries.filter { $0.id != created.id }
       // Clear only the snapshot that was saved. Text or images added while the
       // round trip was in flight belong to a newer draft; wiping them loses
       // what the user typed. With no reader supplied, behave as before.
       let current = currentComposer?() ?? (text: text, attachments: attachments)
-      if current.text == text && current.attachments.count == attachments.count {
+      let sameAttachments = current.attachments.count == attachments.count
+        && zip(current.attachments, attachments).allSatisfy { pair in
+          pair.0.id == pair.1.id && pair.0.cacheToken == pair.1.cacheToken
+            && pair.0.revision == pair.1.revision
+        }
+      if current.text == text && sameAttachments {
         onDraftChange("")
         onAttachmentsChange([])
       }
     } catch {
+      guard target == WorkDraftTarget(scope, syncService), composerScope == scope else { return }
       errorMessage = error.localizedDescription
       listPresented = true
     }
@@ -480,78 +635,196 @@ final class WorkDraftController: ObservableObject {
   /// Fill a composer from a draft. The claim *is* the delete: only the caller
   /// that wins it may fill a composer, so two machines can never hold the same
   /// text. A nil claim means another machine took it first.
+  ///
+  /// The images are read before the claim. One this phone cannot read leaves
+  /// the draft, the composer and the list as they were.
   func claim(
     entry: DraftEntry,
     syncService: SyncService,
-    currentText: String,
-    currentAttachments: [WorkChatInputAttachment],
+    currentComposer: () -> (text: String, attachments: [WorkChatInputAttachment]),
     scope: WorkDraftScope,
     onDraftChange: (String) -> Void,
     onAttachmentsChange: ([WorkChatInputAttachment]) -> Void
   ) async {
     guard !busy else { return }
     refreshToken = UUID()
-    if workComposerHasDraftableContent(text: currentText, attachments: currentAttachments) {
-      // Closing with no explanation reads as a dead tap, which is the exact
-      // complaint this feature was meant to fix. Say why, and leave the list
-      // open so the draft is still where the user found it.
-      errorMessage = "Finish, clear, or send what is in the composer before attaching a draft."
+    let target = WorkDraftTarget(scope, syncService)
+    guard entriesTarget == target else { return }
+
+    guard recovery(for: target) == nil, composerScope == scope else { return }
+    listError = nil
+    errorDraftId = entry.id
+    errorTarget = target
+    if let refusal = composerRefusal(currentComposer()) ?? claimRefusal(entry) {
+      // Closing with no explanation reads as a dead tap. Say why, and leave
+      // the list open so the draft is still where the user found it.
+      errorMessage = refusal
       return
     }
-    if entry.isScheduled {
-      errorMessage = "This is a scheduled send. Cancel its schedule before editing it here."
-      return
+
+    func canInvoke(_ action: String) -> Bool {
+      scope.chatSessionId.map {
+        syncService.canInvokeChatRemoteAction(action, sessionId: $0)
+      } ?? syncService.canInvokeRemoteAction(action, targetProjectId: scope.projectId)
     }
-    if entry.imagesUnavailable {
-      errorMessage = "These images live on the machine where this draft was saved. Connect to that machine to use it."
-      return
+    func stillHere() -> Bool {
+      composerScope == scope && entriesTarget == target && target == WorkDraftTarget(scope, syncService)
     }
+    let token = UUID()
+    reading = token
     busy = true
     errorMessage = nil
-    defer { busy = false }
+
     do {
-      guard let claimed = try await claimEntry(entry.id, syncService: syncService, scope: scope) else {
-        // Another machine claimed it in the same moment. The row is gone
-        // everywhere; say so and leave the composer as it was.
-        entries.removeAll { $0.id == entry.id }
+      let fetched = try await listEntries(syncService: syncService, scope: scope)
+      guard reading == token else { return }
+      guard stillHere() else { return stopReading() }
+      entries = fetched
+    } catch {
+      if reading == token { stopReading(stillHere() ? error.localizedDescription : nil) }
+      return
+    }
+    guard let latest = entries.first(where: { $0.id == entry.id }) else {
+      return stopReading("This draft was taken on another machine.")
+    }
+    if let refusal = claimRefusal(latest) { return stopReading(refusal) }
+
+    // Older hosts cannot guarantee that a claim returns the images we read.
+    // Plain text needs no image preflight and can use the original action.
+    let guarded = canInvoke("chat.claimDraftGuarded")
+    let plain = latest.resolvedAttachmentCount == 0 && latest.resolvedAttachments.isEmpty
+      && latest.attachmentsAvailable != false
+    guard guarded || (plain && canInvoke("chat.claimDraft")) else {
+      return stopReading("Reconnect or update DAEX on this computer to open the draft. It is still saved.")
+    }
+
+    let loaded = await readImages(of: latest, syncService: syncService, scope: scope)
+    guard reading == token else { return }
+    guard stillHere() else { return stopReading() }
+    guard let read = loaded else {
+      return stopReading("This draft's images could not be loaded, so the draft was left in the list and your composer was not changed.")
+    }
+    if let refusal = composerRefusal(currentComposer()) { return stopReading(refusal) }
+
+    // From here the draft may leave the computer, so closing the list no
+    // longer stops it.
+    reading = nil
+    defer { busy = false }
+    let claimed: DraftEntry
+    do {
+      guard let row = try await claimEntry(
+        latest.id, expectedUpdatedAt: guarded ? (latest.updatedAt ?? latest.createdAt) : nil,
+        syncService: syncService, scope: scope
+      ) else {
+        guard stillHere() else { return }
+        entries.removeAll { $0.id == latest.id }
         errorMessage = "This draft was taken on another machine."
         return
       }
-      // The claim already consumed the row, so a failure here must not also
-      // lose the text: put whatever arrived in the composer and say what did
-      // not, rather than claiming a draft that no longer exists is available.
-      let restored: [WorkChatInputAttachment]
-      do {
-        restored = try await workChatInputAttachments(
-          from: claimed.resolvedAttachments,
-          syncService: syncService,
-          chatSessionId: scope.chatSessionId,
-          projectId: scope.projectId,
-          projectRootPath: scope.projectRootPath
-        )
-      } catch {
-        onDraftChange(claimed.text)
-        onAttachmentsChange([])
-        entries.removeAll { $0.id == claimed.id }
-        listPresented = false
-        errorMessage = "This draft's images could not be restored, so only its text was attached to the composer."
-        return
-      }
-      guard restored.count == claimed.resolvedAttachments.count else {
-        onDraftChange(claimed.text)
-        onAttachmentsChange(restored)
-        entries.removeAll { $0.id == claimed.id }
-        listPresented = false
-        errorMessage = "Only some of this draft's images could be restored; the rest are still on the machine that made it."
-        return
-      }
-      onDraftChange(claimed.text)
-      onAttachmentsChange(restored)
-      entries.removeAll { $0.id == claimed.id }
-      listPresented = false
+      claimed = row
     } catch {
-      errorMessage = error.localizedDescription
+      guard target.phone.accountGeneration == syncService.accountDataGeneration else { return }
+      remember(latest, for: target)
+      guard stillHere() else { return }
+      errorMessage = "\(error.localizedDescription) Your composer was not changed. Reopen Drafts to check the saved copy."
+      return
     }
+    guard target.phone.accountGeneration == syncService.accountDataGeneration else { return }
+    if stillHere() {
+      entries.removeAll { $0.id == claimed.id }
+      clearCopyError()
+    }
+
+    // A misadvertised or older host must never turn a changed attachment set
+    // into a text-only composer. Keep the claimed row for recovery instead.
+    let images: [WorkChatInputAttachment]? = (!guarded || claimed.updatedAt == latest.updatedAt)
+      && claimed.resolvedAttachments == latest.resolvedAttachments
+      && claimed.resolvedAttachmentCount == latest.resolvedAttachmentCount ? read : nil
+
+    // The account can switch while the claim reply travels. Keep a recovery
+    // copy in the old draft store when that target remains reachable.
+    func composerReady() -> Bool {
+      stillHere() && (composerShown || listShown)
+    }
+    // Joined, never replaced: text can be typed while the claim is in flight.
+    func fill(_ attachments: [WorkChatInputAttachment]) {
+      let current = currentComposer()
+      let joined = WorkComposerDraftStore.ComposerContent(text: claimed.text, attachments: attachments)
+        .joined(with: .init(text: current.text, attachments: current.attachments))
+      onDraftChange(joined.text)
+      onAttachmentsChange(joined.attachments)
+    }
+    if composerReady(), let images {
+      fill(images)
+      listPresented = false
+      return
+    }
+
+    // Nowhere to put it whole: save it back once, as a new draft.
+    var saved: DraftEntry?
+    if target == WorkDraftTarget(scope, syncService) {
+      saved = try? await createEntry(
+        syncService: syncService,
+        scope: scope,
+        text: claimed.text,
+        attachments: claimed.resolvedAttachments,
+        provider: claimed.provider,
+        modelId: claimed.modelId
+      )
+    }
+
+    guard target.phone.accountGeneration == syncService.accountDataGeneration else { return }
+    if saved == nil { remember(claimed, for: target) }
+    guard stillHere() else { return }
+    if let saved {
+      entries = [saved] + entries.filter { $0.id != saved.id }
+      errorDraftId = saved.id
+      errorTarget = target
+      errorMessage = saved.resolvedAttachments.count == claimed.resolvedAttachmentCount
+        ? "This draft could not be opened here, so it was saved back to Drafts."
+        : "This draft could not be opened here. Its text was saved back to Drafts, but not all of its images."
+    } else {
+      errorMessage = "This draft could not be saved back. Its images could not be restored to Drafts."
+    }
+    if composerReady() { listPresented = true }
+  }
+
+  /// Why the composer cannot take a draft. A file still loading, or one that
+  /// failed, counts: filling the composer would drop it.
+  private func composerRefusal(
+    _ composer: (text: String, attachments: [WorkChatInputAttachment])
+  ) -> String? {
+    let isFree = composer.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+      && composer.attachments.allSatisfy(workChatInputAttachmentIsLimitNotice)
+    return isFree ? nil : "Finish, clear, or send what is in the composer before attaching a draft."
+  }
+
+  private func claimRefusal(_ entry: DraftEntry) -> String? {
+    if entry.isScheduled {
+      return "This is a scheduled send. Cancel its schedule before editing it here."
+    }
+    if entry.imagesUnavailable {
+      return "These images live on the machine where this draft was saved. Connect to that machine to use it."
+    }
+    return nil
+  }
+
+  /// Every image of a draft, or nil when any of them cannot be read.
+  private func readImages(
+    of entry: DraftEntry,
+    syncService: SyncService,
+    scope: WorkDraftScope
+  ) async -> [WorkChatInputAttachment]? {
+    let refs = entry.resolvedAttachments
+    guard !entry.imagesUnavailable, refs.count == entry.resolvedAttachmentCount,
+          refs.allSatisfy({ $0.type == "image" || $0.type == "image-url" }) else { return nil }
+    return try? await workChatInputAttachments(
+      from: refs,
+      syncService: syncService,
+      chatSessionId: scope.chatSessionId,
+      projectId: scope.projectId,
+      projectRootPath: scope.projectRootPath
+    )
   }
 
   func remove(
@@ -561,6 +834,7 @@ final class WorkDraftController: ObservableObject {
   ) async {
     guard !busy else { return }
     refreshToken = UUID()
+    clearCopyError()
     busy = true
     defer { busy = false }
     do {
@@ -579,6 +853,7 @@ final class WorkDraftController: ObservableObject {
   ) async {
     guard !busy else { return }
     refreshToken = UUID()
+    clearCopyError()
     busy = true
     defer { busy = false }
     do {
@@ -603,6 +878,7 @@ final class WorkDraftController: ObservableObject {
   ) async {
     guard !busy else { return }
     refreshToken = UUID()
+    clearCopyError()
     busy = true
     defer { busy = false }
     // The desktop refuses a fire time that is not in the future; a few seconds
@@ -702,14 +978,16 @@ final class WorkDraftController: ObservableObject {
 
   private func claimEntry(
     _ id: String,
+    expectedUpdatedAt: String?,
     syncService: SyncService,
     scope: WorkDraftScope
   ) async throws -> DraftEntry? {
     if let chatSessionId = scope.chatSessionId, !chatSessionId.isEmpty {
-      return try await syncService.claimDraftForChat(sessionId: chatSessionId, id: id)
+      return try await syncService.claimDraftForChat(sessionId: chatSessionId, id: id, expectedUpdatedAt: expectedUpdatedAt)
     }
     return try await syncService.claimDraft(
       id: id,
+      expectedUpdatedAt: expectedUpdatedAt,
       targetProjectId: scope.projectId,
       targetProjectRootPath: scope.projectRootPath
     )
@@ -746,26 +1024,30 @@ final class WorkDraftController: ObservableObject {
 struct WorkDraftListSheet: View {
   @ObservedObject var controller: WorkDraftController
   let syncService: SyncService
-  let currentText: String
-  let currentAttachments: [WorkChatInputAttachment]
+  /// Reads the composer as it is now, not as it was when the list opened.
+  let currentComposer: () -> (text: String, attachments: [WorkChatInputAttachment])
   let scope: WorkDraftScope
   let onDraftChange: (String) -> Void
   let onAttachmentsChange: ([WorkChatInputAttachment]) -> Void
 
   @State private var filter: WorkDraftFilter = .all
 
+  private var visibleEntries: [DraftEntry] {
+    controller.entriesFor(scope: scope, syncService: syncService)
+  }
+
   private var filteredEntries: [DraftEntry] {
-    controller.entries.filter { filter.includes($0) }
+    visibleEntries.filter { filter.includes($0) }
   }
 
   private func count(for filter: WorkDraftFilter) -> Int {
-    controller.entries.filter { filter.includes($0) }.count
+    visibleEntries.filter { filter.includes($0) }.count
   }
 
   var body: some View {
     NavigationStack {
       Group {
-        if controller.entries.isEmpty {
+        if visibleEntries.isEmpty {
           ContentUnavailableView(
             "No drafts",
             systemImage: "bookmark",
@@ -800,11 +1082,26 @@ struct WorkDraftListSheet: View {
         }
       }
       .safeAreaInset(edge: .bottom) {
-        if let errorMessage = controller.errorMessage {
-          Text(errorMessage)
-            .font(.caption)
-            .foregroundStyle(ADEColor.danger)
-            .padding()
+        if let errorMessage = controller.message(scope: scope, syncService: syncService) {
+          VStack(alignment: .leading, spacing: 8) {
+            Text(errorMessage)
+              .font(.caption)
+              .foregroundStyle(ADEColor.danger)
+              .fixedSize(horizontal: false, vertical: true)
+            if controller.copyableText(scope: scope, syncService: syncService) != nil {
+              Button {
+                if let text = controller.copyText(scope: scope, syncService: syncService) {
+                  UIPasteboard.general.string = text
+                }
+              } label: {
+                Label("Copy text", systemImage: "doc.on.doc")
+              }
+              .font(.caption)
+            }
+          }
+          .padding()
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .background(.bar)
         }
       }
       .task {
@@ -812,6 +1109,11 @@ struct WorkDraftListSheet: View {
       }
     }
     .presentationDetents([.medium, .large])
+    .onAppear { controller.listShown = true }
+    .onDisappear {
+      controller.listShown = false
+      controller.stopReading()
+    }
   }
 
   private var filterBar: some View {
@@ -864,8 +1166,7 @@ struct WorkDraftListSheet: View {
         await controller.claim(
           entry: entry,
           syncService: syncService,
-          currentText: currentText,
-          currentAttachments: currentAttachments,
+          currentComposer: currentComposer,
           scope: scope,
           onDraftChange: onDraftChange,
           onAttachmentsChange: onAttachmentsChange

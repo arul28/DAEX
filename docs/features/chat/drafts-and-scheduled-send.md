@@ -21,7 +21,7 @@ Both live in one synced table, `prompt_stashes`.
 | `apps/desktop/src/main/services/chat/agentChatService.ts` | Builds `draftDeliveryDeps` (target check, `sendToChat`, `createChatAndSend`, image check), starts the scheduler, exports `sendDraftNow` / `refreshDraftScheduler`. |
 | `apps/desktop/src/shared/types/chat.ts` | `DraftEntry`, `DraftStatus`, `DraftDeliveryPolicy`, args types, caps (`MAX_DRAFTS`, `MAX_SCHEDULED_DRAFTS`, `MAX_DRAFT_ATTACHMENTS`, `MAX_DRAFT_SCHEDULE_LEAD_MS`, `MAX_DRAFT_GRACE_SECONDS`). |
 | `apps/desktop/src/main/services/state/kvDb.ts` | `prompt_stashes` CRR schema and the added scheduled-send columns. |
-| `apps/desktop/src/main/services/adeActions/registry.ts` | `chat.listDrafts` / `getDraft` / `createDraft` / `updateDraft` / `deleteDraft` / `claimDraft` / `sendDraftNow`. Writes call `refreshDraftScheduler`. |
+| `apps/desktop/src/main/services/adeActions/registry.ts` | `chat.listDrafts` / `getDraft` / `createDraft` / `createDraftWithImages` / `updateDraft` / `deleteDraft` / `claimDraft` / `sendDraftNow`. Writes call `refreshDraftScheduler`. |
 | `apps/desktop/src/main/services/adeActions/actionPolicy.ts` | Agent access (below). |
 | `apps/desktop/src/renderer/components/chat/ComposerDrafts.tsx`, `DraftSchedulePopover.tsx` | Desktop Drafts control and schedule form. |
 | `apps/desktop/src/renderer/components/chat/DraftListRow.tsx`, `DraftDetailPanel.tsx`, `DraftImage.tsx`, `draftsFormat.ts` | List row, detail panel, lazy image thumbnail, grouping and search helpers. |
@@ -239,7 +239,32 @@ Check the target chat before repeating the command.
 
 The composer's ⋯ menu saves a draft (with content) or opens the list (empty);
 **Schedule send…** opens the sheet. Filters: All / Scheduled / Needs you.
-Restoring a plain draft claims it first; a scheduled row offers **Resend** and
+Opening a plain draft reads its images first and claims it last. An image the
+phone cannot read leaves the draft, the composer and the list as they were, with
+the reason shown in the list and **Copy text** for a draft with text. Local
+images and linked images both use the composer's regular image reader.
+The host's `chat.claimDraftGuarded` action refuses to remove a draft edited
+during the read. On older hosts, text-only drafts still open. Drafts with
+images stay saved and offer **Copy text** until the host is updated.
+If the claim reply is lost, the original composer keeps the preflighted text
+in memory until the person copies it, the list confirms that the draft is
+still saved, the composer is destroyed or the account changes.
+Text typed during the claim is kept below the draft's. If the composer is gone
+by then, the phone saves the draft back once. A late mismatch never fills only
+the text; the user must explicitly choose **Copy text** if recovery fails.
+Saving from the phone waits for every attachment to be ready and keeps the
+composer if the host does not confirm all saved image refs.
+`daex drafts create --image` reads the local image and passes its bytes to
+`chat.createDraftWithImages`. The host stores a copy in the project's managed
+attachment directory and removes it if the draft is rejected. The phone can
+read that copy even when the original file was outside the project.
+When a staged image fits the composer but its data URL exceeds the sync reply
+limit, the phone reads the original bytes with `chat.getAttachmentChunk`.
+An interrupted or incomplete download leaves the saved draft in place.
+As before, run the command on the computer holding the image. The CLI
+rejects `--image` together with `--machine`. Each image must fit the 10 MB
+upload limit and the encoded images must fit in one RPC request.
+A scheduled row offers **Resend** and
 **Unschedule** when it needs you. A host without `chat.listDrafts` hides drafts;
 without `chat.createDraft`, it hides "Schedule send…". See
 [iOS companion](../sync-and-multi-device/ios-companion.md).

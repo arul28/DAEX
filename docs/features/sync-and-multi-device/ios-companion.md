@@ -1032,7 +1032,9 @@ launches (connect, foreground, every 3 s on the Hub). See
   An interrupted recording keeps the words already recognized. If the microphone
   stops during startup, the app cancels that start and asks you to try again.
 - **Drafts and scheduled sends** (`WorkDraftScheduleSheet`) need the
-  `chat.*Draft` actions; attaching a draft claims it first.
+  `chat.*Draft` actions; opening a draft reads its images, then claims its
+  exact version. An unreadable image leaves the draft in the list with a
+  **Copy text** option when it has text.
 - **Chips** (`WorkComposerTypedTriggers.swift`, `WorkThreadEntityRules.swift`)
   port the desktop chip and thread-entity rules.
   `apps/desktop/src/shared/__fixtures__/chipCases.json` is shared by
