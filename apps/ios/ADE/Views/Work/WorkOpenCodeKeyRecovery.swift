@@ -215,7 +215,8 @@ struct WorkOpenCodeKeySheet: View {
   private var isGo: Bool { recovery.source == "opencode-go" }
   private var modelName: String {
     let model = recovery.modelId.split(separator: "/").last.map(String.init) ?? recovery.modelId
-    return workKnownModelDisplayName(recovery.modelId) ?? model.removingPercentEncoding ?? model
+    return workKnownModelDisplayName(recovery.modelId)
+      ?? workPrettyModelNameFromId(model.removingPercentEncoding) ?? model
   }
 
   private var usable: [OpenCodeConsoleKeyRow] {
@@ -363,7 +364,7 @@ struct WorkOpenCodeKeySheet: View {
         VStack(alignment: .leading, spacing: 2) {
           Text(name(of: row))
             .font(.subheadline.weight(.medium))
-            .foregroundStyle(ADEColor.textPrimary)
+            .foregroundStyle(refused ? ADEColor.textSecondary : ADEColor.textPrimary)
             .fixedSize(horizontal: false, vertical: true)
           if let detail = refused ? "Refused" : nonEmptyTrimmed(row.keyTail).map({ "Ends in \($0)" }) {
             Text(detail)
@@ -383,7 +384,7 @@ struct WorkOpenCodeKeySheet: View {
       .padding(.vertical, 10)
       .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
     }
-    .buttonStyle(ADEKitRowButtonStyle())
+    .buttonStyle(ADEKitRowButtonStyle(dimsWhenDisabled: !refused))
     .disabled(refused)
     .accessibilityAddTraits(picked ? .isSelected : [])
   }
@@ -446,6 +447,7 @@ struct WorkOpenCodeKeySheet: View {
       ADEHaptics.success()
       onReconnected()
       dismiss()
+      AccessibilityNotification.Announcement("Connected. Nothing sent.").post()
     case .forked(let chatId):
       ADEHaptics.success()
       onForked(chatId)
