@@ -3169,6 +3169,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     rawSessionId: string,
     binding?: OpenProjectBinding | null,
     laneHint?: string | null,
+    purpose: "navigate" | "restore" = "navigate",
   ): Promise<TerminalSessionSummary | null> => {
     const sessionId = rawSessionId.trim();
     if (!sessionId) return Promise.resolve(null);
@@ -3176,7 +3177,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     if (existing) return Promise.resolve(existing);
     const inFlight = inFlightHydrationRef.current.get(sessionId);
     if (inFlight) return inFlight;
-    const redirect = hiddenChatRedirect(sessionId);
+    const redirect = purpose === "restore" ? () => undefined : hiddenChatRedirect(sessionId);
     // A chat the CTO or a scout started names what its parent is, so that
     // parent needs no read. It also covers a machine whose build answers the
     // read without saying so.
@@ -4396,9 +4397,11 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   // Rows this page has listed since the project opened. Until the grace ends,
   // an open row never listed yet is still loading, not gone.
   const seenSessionIdsRef = useRef(new Set<string>());
+  const restoredTabsCheckedRef = useRef(false);
   const [unseenOpenRowGraceOver, setUnseenOpenRowGraceOver] = useState(false);
   useEffect(() => {
     seenSessionIdsRef.current = new Set();
+    restoredTabsCheckedRef.current = false;
     setUnseenOpenRowGraceOver(false);
     const timer = window.setTimeout(() => setUnseenOpenRowGraceOver(true), UNSEEN_OPEN_ROW_GRACE_MS);
     return () => window.clearTimeout(timer);
@@ -4570,6 +4573,19 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       validIds.add(sessionId);
     }
 
+    // A cold start has no previous row to retain. Check restored tabs once
+    // against the same live/saved sources as navigation, without redirecting.
+    if (!restoredTabsCheckedRef.current && view && tabCopyPinRef.current) {
+      restoredTabsCheckedRef.current = true;
+      const restored = new Set([...view.openItemIds, view.activeItemId, view.selectedItemId]);
+      for (const id of restored) {
+        if (!id || seen.has(id) || validIds.has(id) || terminalSwaps.has(id)) continue;
+        void ensureSessionLoaded(id, null, null, "restore");
+        // The hydratingSessionIds state update takes effect on the next render.
+        if (inFlightHydrationRef.current.has(id)) validIds.add(id);
+      }
+    }
+
     setProjectViewState((prev) => {
       const {
         openItemIds: mappedOpen,
@@ -4613,7 +4629,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         ...(nextGridSets !== prev.gridSets ? { gridSets: nextGridSets } : {}),
       };
     });
-  }, [appStore, boundRemoteTargetId, hydratingSessionIds, knownLaunchSessionIds, projectStateKey, retainedCrossMachineSlices, scheduleBackgroundRefresh, sessionsById, setProjectViewState, unseenOpenRowGraceOver]);
+  }, [appStore, boundRemoteTargetId, ensureSessionLoaded, hydratingSessionIds, knownLaunchSessionIds, projectStateKey, retainedCrossMachineSlices, scheduleBackgroundRefresh, sessionsById, setProjectViewState, unseenOpenRowGraceOver]);
 
   const rememberStoppedRuntime = (ptyId: string, sessionId: string | undefined, endedAt: string) => {
     if (!sessionId) return;
