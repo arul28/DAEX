@@ -34,7 +34,6 @@ import { loginUsability } from "../../../../../shared/savedLoginUsability";
 /** "Sign-ins from your computers reach …": the one sentence under the title. */
 export const ADE_CLOUD_REACH_LINE = "Sign-ins from your computers reach each cloud computer in about a minute.";
 export const ADE_CLOUD_OFF_BANNER = `Sign-ins are off for ${BRAND.CLOUD_NAME}. Cloud chats sign in on each cloud computer.`;
-export const COPILOT_REPO_LINE = "This login also gives access to your GitHub repos.";
 
 /** A sign-in that ends within this many days warns on its tile (T12). */
 const ENDS_SOON_DAYS = 3;
@@ -114,7 +113,7 @@ export type AdeCloudTileState = "connected" | "sign-in" | "unknown" | "checking"
 
 export type AdeCloudTileAction =
   /** The one switch of a provider with exactly one sign-in. */
-  | { kind: "switch"; key: string; on: boolean; confirmOn: boolean }
+  | { kind: "switch"; key: string; on: boolean }
   | { kind: "recheck" }
   /** Sign in on this computer (carried providers). */
   | { kind: "sign-in-here" }
@@ -258,8 +257,7 @@ function carriedTile(input: AdeCloudTileInput, row: ProviderLoginProviderStatus 
   const cloudName = cloud.state === "ok" ? cloud.computerName : null;
   const only = signIns.length === 1 ? signIns[0]! : null;
   const switchFor = (signIn: ProviderLoginSignIn | null): AdeCloudTileAction | null =>
-    signIn ? { kind: "switch", key: signIn.key, on: signIn.onForCloud, confirmOn: false } : null;
-  const repoLine: ProviderTileFact[] = [];
+    signIn ? { kind: "switch", key: signIn.key, on: signIn.onForCloud } : null;
   // The person's pick names a sign-in that left the account (the computer it
   // came from signed out of it, and no other copy of that account is left):
   // ADE Cloud can't use it, and the tile says so instead of going quiet.
@@ -286,7 +284,7 @@ function carriedTile(input: AdeCloudTileInput, row: ProviderLoginProviderStatus 
   if (inUse) {
     const action = switchFor(only);
     if (applied?.state === "applied" && applied.key !== inUse.key && cloudName) {
-      return signedIn("T4", [{ text: `${originLine(inUse, signIns)} · On its way to ${cloudName}` }, ...repoLine], action);
+      return signedIn("T4", [{ text: `${originLine(inUse, signIns)} · On its way to ${cloudName}` }], action);
     }
     // T16 from the account alone: a fixed copy past its end date works nowhere it is copied to.
     const expiredText = inUse.class === "fixed" ? expiredCopyText(inUse, now) : null;
@@ -296,21 +294,17 @@ function carriedTile(input: AdeCloudTileInput, row: ProviderLoginProviderStatus 
       && expiresAt - now <= ENDS_SOON_DAYS * DAY_MS
       && (inUse.class === "fixed" || applied?.renewalSafe === false);
     if (endsSoon) {
-      return signedIn("T12", [{ text: `${originLine(inUse, signIns)} · Ends on ${shortDate(expiresAt, now)}`, tone: "warn" }, ...repoLine], action);
+      return signedIn("T12", [{ text: `${originLine(inUse, signIns)} · Ends on ${shortDate(expiresAt, now)}`, tone: "warn" }], action);
     }
     const email = inUse.account?.email?.trim() || inUse.account?.id?.trim() || null;
     const inUseFact: ProviderTileFact = { text: email ? `${email} · ${originLine(inUse, signIns)}` : originLine(inUse, signIns) };
     if (pickGone) {
-      return signedIn("T15", [inUseFact, { text: PICK_GONE_IN_PLACE_TEXT, tone: "warn" }, ...repoLine], action);
+      return signedIn("T15", [inUseFact, { text: PICK_GONE_IN_PLACE_TEXT, tone: "warn" }], action);
     }
-    return signedIn("T3", [inUseFact, ...repoLine], action);
+    return signedIn("T3", [inUseFact], action);
   }
   if (signIns.length > 0) return notSignedIn("T9", `Off for ${BRAND.CLOUD_NAME}`, switchFor(only));
   if (pickGone) return notSignedIn("T14", PICK_GONE_TEXT, { kind: "sign-in-here" });
-  // Copilot signs in with the account's GitHub login.
-  if (provider === "copilot") {
-    return row?.gitHubLogin ? signedIn("T13", [{ text: "Uses your GitHub login" }]) : notSignedIn("T10", "Connect GitHub to use it here", { kind: "connect-github" });
-  }
   return notSignedIn("T10", "Sign in on a computer to use it here", { kind: "sign-in-here" });
 }
 
