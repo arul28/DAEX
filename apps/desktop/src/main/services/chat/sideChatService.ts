@@ -432,10 +432,9 @@ export function createSideChatService<
     // Resolving a login can pin a default account even on a key-backed chat.
     const instanceId = parentSession.presetId || parentSession.credentialId ? undefined : deps.instanceIdOf(parent);
     const created = await deps.createSession({
-      disableAutomaticApiKey: true,
-      ...(parentSession.provider === "opencode" ? deps.openCodePinForSideChat(parent, pickedModel?.modelId) : {}),
       laneId: parentSession.laneId,
       disableAutomaticApiKey: true,
+      ...(parentSession.provider === "opencode" ? deps.openCodePinForSideChat(parent, pickedModel?.modelId) : {}),
       ...(deps.isUnattended(parent, runtimeActor) ? { inheritedUnattended: true as const } : {}),
       ...(runtimeActor ? { runtimeActor } : {}),
       provider: parentSession.provider,
