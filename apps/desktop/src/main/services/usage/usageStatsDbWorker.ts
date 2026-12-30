@@ -2,7 +2,7 @@ import { Worker } from "node:worker_threads";
 import type { SqlValue } from "../state/kvDb";
 
 export type DailyUsageDatabase = { dbPath: string; projectId: string };
-export type DailyUsageRead = DailyUsageDatabase & { signal: AbortSignal };
+export type UsageDatabaseRead = DailyUsageDatabase & { signal: AbortSignal };
 
 export type UsageStatsRead =
   | { mode: "all" | "get"; sql: string; params: SqlValue[] }
@@ -55,43 +55,74 @@ try {
 }
 `;
 
-// Count by path so a project reopened during a slow shutdown also sees
-// the outstanding reader. Only the worker's real exit releases its slot.
-const activeReaders = new Map<string, number>();
+// One WAL snapshot per path, even across a close/reopen. Only a real worker
+// exit hands off the slot, never a timeout while SQLite may still be running.
+type ReaderQueue = Set<(error?: Error) => void>;
+// A null slot is a worker that outlived its shutdown limit. It still owns
+// the path, but new reads must fail until SQLite has actually released it.
+const readers = new Map<string, ReaderQueue | null>();
+const READ_TIMEOUT_MS = 15_000;
 
 export function hasActiveUsageStatsWorker(dbPath: string): boolean {
-  return activeReaders.has(dbPath);
+  return readers.has(dbPath);
 }
 
-export function runUsageStatsReads<T>(
-  { dbPath, projectId, signal }: DailyUsageRead,
-  plan: Generator<UsageStatsRead, T, unknown>,
-): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    signal.throwIfAborted();
-    // Never propagate raw SQLite errors, which can contain paths or query text.
-    const readFailed = new Error("Usage statistics could not be read.");
-    let worker: Worker;
-    try {
-      worker = new Worker(source, { eval: true, workerData: { dbPath, projectId } });
-    } catch {
-      reject(readFailed);
-      return;
+function waitForReader(queue: ReaderQueue, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    function finish(error?: Error) {
+      signal.removeEventListener("abort", cancel);
+      queue.delete(finish);
+      if (error) reject(error);
+      else resolve();
     }
+    const cancel = () => finish(new DOMException("Usage statistics read cancelled.", "AbortError"));
+    signal.addEventListener("abort", cancel, { once: true });
+    queue.add(finish);
+  });
+}
 
-    activeReaders.set(dbPath, (activeReaders.get(dbPath) ?? 0) + 1);
-    worker.once("exit", () => {
-      const count = activeReaders.get(dbPath);
-      if (count && count > 1) activeReaders.set(dbPath, count - 1);
-      else activeReaders.delete(dbPath);
-    });
+export async function runUsageStatsReads<T>(
+  { dbPath, projectId, signal }: UsageDatabaseRead,
+  prepare: () => Generator<UsageStatsRead, T, unknown>,
+): Promise<T> {
+  signal.throwIfAborted();
+  const queue = readers.get(dbPath);
+  if (queue === null) throw new Error("Usage statistics reader is still shutting down.");
+  if (queue) await waitForReader(queue, signal);
+  else readers.set(dbPath, new Set());
 
+  function release() {
+    const next = readers.get(dbPath)?.values().next().value;
+    if (next) next();
+    else readers.delete(dbPath);
+  }
+
+  // Never propagate raw SQLite errors, which can contain paths or query text.
+  const readFailed = new Error("Usage statistics could not be read.");
+  let worker: Worker;
+  let plan: Generator<UsageStatsRead, T, unknown>;
+  try {
+    signal.throwIfAborted();
+    plan = prepare();
+  } catch (error) {
+    release();
+    throw error;
+  }
+  try {
+    worker = new Worker(source, { eval: true, workerData: { dbPath, projectId } });
+  } catch {
+    release();
+    throw readFailed;
+  }
+  worker.once("exit", release);
+
+  return new Promise<T>((resolve, reject) => {
     let closing = false;
     let settled = false;
     let failure: Error | undefined;
     let shutdownLimit: ReturnType<typeof setTimeout> | undefined;
     let forceStop: ReturnType<typeof setTimeout> | undefined;
-    const deadline = setTimeout(() => stop(new Error("Usage statistics read timed out.")), 15_000);
+    const deadline = setTimeout(() => stop(new Error("Usage statistics read timed out.")), READ_TIMEOUT_MS);
     deadline.unref();
     const onAbort = () => stop(new DOMException("Usage statistics read cancelled.", "AbortError"));
 
@@ -105,7 +136,14 @@ export function runUsageStatsReads<T>(
         void worker.terminate().catch(() => undefined);
         worker.unref();
       }, 2_000);
-      shutdownLimit = setTimeout(() => settle(1), 2_500);
+      shutdownLimit = setTimeout(() => {
+        // Only active scans spend their read budget. If the active reader
+        // cannot stop, reject the queue rather than leaving it waiting forever.
+        const waiting = readers.get(dbPath);
+        readers.set(dbPath, null);
+        for (const finish of waiting ?? []) finish(readFailed);
+        settle(1);
+      }, 2_500);
       forceStop.unref();
       shutdownLimit.unref();
       if (!closing) {
