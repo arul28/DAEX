@@ -417,6 +417,8 @@ export function composerModelSuggestionsFor(
     const entry = row.pickerConnection;
     if (!entry || row.deprecated || pickerRowBlock(row, "chat")) return;
     const { harness, source, id, keyVersion, label } = entry;
+    // Grok's xAI key is a picker payer. Mentions still name a Settings connection harness.
+    if (!isConnectionHarness(harness)) return;
     const pick = { machineKey, harness, source, id, keyVersion, modelId: pickerModelId(row) };
     const modelId = encodeMentionConnection(pick);
     if (!modelId || !mentionLaunchFields(pick)) return;

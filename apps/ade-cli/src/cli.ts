@@ -6597,12 +6597,8 @@ ${ASC_HELP}`,
   Run filter:
     --status <queued|running|succeeded|failed|cancelled|paused|all>
 `,
-  cursor: GROK_BUILD_CLOUD_VISIBLE
-    ? `${ADE_BANNER}
-${CURSOR_CLOUD_HELP.cloud}`
-    : `${ADE_BANNER}
-  Cursor Cloud is hidden.
-`,
+  cursor: `${ADE_BANNER}
+${CURSOR_CLOUD_HELP.cloud}`,
   update: `${ADE_BANNER}
   Update
 
@@ -7243,11 +7239,7 @@ function peekFirstPositional(args: string[]): string | null {
 }
 
 function buildCursorHelp(args: string[]): string {
-  if (!GROK_BUILD_CLOUD_VISIBLE) {
-    return `${ADE_BANNER}
-  Cursor Cloud is hidden.
-`;
-  }
+  if (!GROK_BUILD_CLOUD_VISIBLE) throw new CliUsageError(unknownCommandMessage("cursor"));
   // Accepts forms like:
   //   ade cursor --help                  -> top-level cloud help
   //   ade cursor cloud --help            -> top-level cloud help
@@ -30385,6 +30377,7 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
       return buildHelpPlan(buildIosSimulatorHelp(args), helpCatalogTopic(helpKey), options);
     }
     if (primaryHelpKey === "cursor") {
+      if (!GROK_BUILD_CLOUD_VISIBLE) throw new CliUsageError(unknownCommandMessage("cursor"));
       return buildHelpPlan(buildCursorHelp(args), helpCatalogTopic(helpKey), options);
     }
     if (primaryHelpKey === "app-control") {
@@ -30415,6 +30408,7 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
       );
     }
     if (key === "cursor") {
+      if (!GROK_BUILD_CLOUD_VISIBLE) throw new CliUsageError(unknownCommandMessage("cursor"));
       return buildHelpPlan(
         buildCursorHelp(nestedHelpArgs),
         helpKey ? helpCatalogTopic(helpKey) : null,
@@ -31018,7 +31012,7 @@ function buildCursorPlan(args: string[]): CliPlan {
   // Hidden Cloud still loads the SDK for the runtime import probe; every
   // user-facing Cloud command stays off.
   if (!GROK_BUILD_CLOUD_VISIBLE && !isCursorCloudSdkImportProbe(args)) {
-    return { kind: "help", text: buildCursorHelp(args) };
+    throw new CliUsageError(unknownCommandMessage("cursor"));
   }
   const surface = firstPositional(args);
   if (!surface || surface === "help" || hasHelpFlag([surface])) {

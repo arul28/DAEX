@@ -439,6 +439,16 @@ export const grokRewind: AcpRewind = {
 /** Config option ids Grok 1.0.40 advertises at `session/new` and `session/resume`. */
 export const GROK_CONFIG_OPTION_IDS = ["model", "reasoning_effort"] as const;
 
+/** A leftover Cloud API key must not sign in local Grok Build. */
+function withoutCloudApiKeys(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const env = { ...base };
+  for (const name of Object.keys(env)) {
+    const upper = name.toUpperCase();
+    if (upper === "CURSOR_API_KEY" || upper === "GROK_BUILD_API_KEY") delete env[name];
+  }
+  return env;
+}
+
 function buildSpawnPlan(context: AcpSpawnContext): AcpSpawnPlan {
   const args = [
     GROK_NO_AUTO_UPDATE_ARG,
@@ -469,7 +479,7 @@ function buildSpawnPlan(context: AcpSpawnContext): AcpSpawnPlan {
     // explicit override and the default ~/.grok path consistent with the
     // diagnostics/auth-probe surfaces. The supervision marker must travel
     // alongside --permission-mode or neither half works.
-    env: withOptionalEnv(context.baseEnv, {
+    env: withOptionalEnv(withoutCloudApiKeys(context.baseEnv), {
       GROK_HOME: context.configHome,
       ...(context.permissionMode === "auto-edit" ? { [GROK_ACCEPT_EDITS_POOL_ENV]: "1" } : {}),
       ...grokSupervisionEnv(),

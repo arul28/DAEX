@@ -35,6 +35,7 @@ describe("terminalSessionSignals", () => {
 
   it("extracts native ACP resume command lines", () => {
     expect(extractResumeCommandFromOutput("grok -r grok-session-1", "grok")).toBe("grok -r grok-session-1");
+    expect(extractResumeCommandFromOutput("grok -r grok-session-1", "cursor-cli")).toBe("grok -r grok-session-1");
     expect(extractResumeCommandFromOutput("qwen --resume qwen-session-1", "qwen")).toBe("qwen --resume qwen-session-1");
   });
 
@@ -150,6 +151,10 @@ describe("terminalSessionSignals", () => {
       model: "kimi-code/k3",
     });
     expect(parseTrackedCliLaunchConfig("grok -m grok-4.6 --permission-mode bypassPermissions", "grok")).toEqual({
+      permissionMode: "full-auto",
+      model: "grok-4.6",
+    });
+    expect(parseTrackedCliLaunchConfig("grok -m grok-4.6 --permission-mode bypassPermissions", "cursor-cli")).toEqual({
       permissionMode: "full-auto",
       model: "grok-4.6",
     });

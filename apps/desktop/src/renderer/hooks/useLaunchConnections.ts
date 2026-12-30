@@ -314,9 +314,10 @@ export function useLaunchConnections({
 
   const picker = useMemo<ModelPickerConnections | undefined>(() => {
     if (!enabled || !machineKey) return undefined;
-    const accounts: Partial<Record<ConnectionHarness, readonly PickerAccount[]>> = {
+    const accounts: Partial<Record<ConnectionHarness | "grok", readonly PickerAccount[]>> = {
       antigravity: [{ id: "google", label: "Google" }],
       copilot: [{ id: "github", label: "GitHub" }],
+      grok: [{ id: "grok", label: "Grok", isDefault: true }],
       opencode: !cloud ? machine?.openCode?.map((row, index) => ({
         id: row.id, source: row.providerId, isDefault: row.active,
         label: streamerMode ? `Account ${index + 1}` : row.label || row.providerId,

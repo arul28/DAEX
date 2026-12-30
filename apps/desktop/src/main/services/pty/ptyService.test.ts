@@ -4821,6 +4821,7 @@ describe("ptyService", () => {
       ["qwen", "qwen -m qwen3-coder-plus --approval-mode auto-edit", "qwen", "qwen3-coder-plus", "edit", "uuid-3"],
       ["kimi", "kimi -m kimi-code/k3 --plan", "kimi", "kimi-code/k3", "plan", null],
       ["grok", "grok -m grok-4.6 --permission-mode bypassPermissions", "grok", "grok-4.6", "full-auto", "uuid-3"],
+      ["cursor-cli", "grok -m grok-4.6 --permission-mode bypassPermissions", "grok", "grok-4.6", "full-auto", "uuid-3"],
       ["copilot", "copilot --model gpt-5.4 --deny-tool=write --deny-tool=shell", "copilot", "gpt-5.4", "plan", "uuid-3"],
     ] as const)(
       "stores provider-specific resume metadata for %s launches",

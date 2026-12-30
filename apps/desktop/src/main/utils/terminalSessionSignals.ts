@@ -222,8 +222,9 @@ function toolFromCommand(raw: string): TerminalToolType | null {
 export function providerFromTool(toolType: TerminalToolType | null | undefined): TerminalResumeProvider | null {
   if (toolType === "claude" || toolType === "claude-orchestrated" || toolType === "claude-chat") return "claude";
   if (toolType === "codex" || toolType === "codex-orchestrated" || toolType === "codex-chat") return "codex";
-  // Local Cursor CLI terminals now spawn the unified Grok Build CLI.
-  if (toolType === "cursor-cli") return "grok";
+  // Frozen `cursor-cli` lineage stays Cursor when a row has no provider.
+  // A new Grok Build launch records `provider: "grok"` on the row itself.
+  if (toolType === "cursor-cli") return "cursor";
   if (toolType === "droid") return "droid";
   if (toolType === "opencode" || toolType === "opencode-orchestrated" || toolType === "opencode-chat") return "opencode";
   if (toolType === "pi" || toolType === "pi-chat") return "pi";
@@ -409,9 +410,12 @@ export function parseTrackedCliLaunchConfig(
   toolType: TerminalToolType | null | undefined,
 ): TerminalResumeLaunchConfig | null {
   // An old Cursor CLI row still starts `cursor-agent`; a new one starts `grok`.
-  const provider = /^cursor-agent(?:\s|$)/i.test(startupCommand.trim())
+  const startup = startupCommand.trim();
+  const provider = /^cursor-agent(?:\s|$)/i.test(startup)
     ? "cursor"
-    : providerFromTool(toolType);
+    : toolType === "cursor-cli" && /^grok(?:\s|$)/i.test(startup)
+      ? "grok"
+      : providerFromTool(toolType);
   if (!provider) return null;
   const normalized = startupCommand.trim();
   if (!normalized.length) return null;
@@ -739,9 +743,8 @@ export function parseTrackedCliResumeCommand(
   const command = stripLeadingEnvAssignments(normalized);
   const cmdTool = toolFromCommand(command);
   const preferredProvider = providerFromTool(preferredTool);
-  // `cursor-agent` is an old Cursor CLI resume. `providerFromTool("cursor-cli")`
-  // is Grok, so the command itself has to name Cursor or the id would be read
-  // as a Grok session.
+  // `cursor-agent` is an old Cursor CLI resume. A new `cursor-cli` row resumes
+  // `grok`, so the command itself names the provider.
   const cmdProvider = /^cursor-agent(?:\s|$)/i.test(command)
     ? "cursor"
     : cmdTool ? providerFromTool(cmdTool) : null;
@@ -782,6 +785,9 @@ function prefersTool(raw: string, preferredTool: TerminalToolType | null | undef
   if (!canonicalPreferredTool) return true;
   const cmdTool = toolFromCommand(raw);
   if (!cmdTool) return true;
+  // A new Cursor CLI terminal runs Grok, so its exit hint is `grok -r`.
+  // An old one still prints `cursor-agent`.
+  if (canonicalPreferredTool === "cursor-cli" && (cmdTool === "grok" || cmdTool === "cursor-cli")) return true;
   return cmdTool === canonicalPreferredTool;
 }
 

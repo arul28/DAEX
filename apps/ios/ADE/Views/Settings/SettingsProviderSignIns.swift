@@ -97,10 +97,7 @@ struct ProviderCloudTile: Identifiable, Equatable {
 }
 
 /// The providers ADE Cloud can use, in the desktop's order.
-let providerCloudCatalogue: [String] = {
-  let all = ["claude", "codex", "cursor", "droid", "copilot", "opencode", "pi", "qwen", "kimi", "grok", "devin", "antigravity", "muse"]
-  return Brand.grokBuildCloudVisible ? all : all.filter { $0 != "cursor" }
-}()
+let providerCloudCatalogue: [String] = ["claude", "codex", "cursor", "droid", "copilot", "opencode", "pi", "qwen", "kimi", "grok", "devin", "antigravity", "muse"]
 
 func providerCloudTiles(_ status: ProviderLoginsPhoneStatus) -> [ProviderCloudTile] {
   providerCloudCatalogue.map { provider in providerCloudTile(provider, status: status) }

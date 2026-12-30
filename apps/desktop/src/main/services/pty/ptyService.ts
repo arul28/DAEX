@@ -417,7 +417,7 @@ export function materializeRuntimeCliLaunch(
   // Every CLI that accepts a caller-chosen id for a new session gets one, so
   // the resume target is known before the process starts.
   const sessionId = runtimeCliLaunch.sessionId?.trim()
-    || (provider === "claude" || isPreassignedSessionIdProvider(provider) ? randomUUID() : undefined);
+    || (provider === "claude" || provider === "cursor" || isPreassignedSessionIdProvider(provider) ? randomUUID() : undefined);
   const selection = trackedCliSelection(runtimeCliLaunch);
   const instance = requiresCliKey(selection) || selection.openCodeSelection || selection.connectionKeyVersion
     ? null : resolveProviderInstanceForLaunch(provider, selection.instanceId);
@@ -2621,7 +2621,11 @@ function buildInitialResumeMetadata(args: {
 
   if (parsedLaunch) {
     const provider = parsedResume?.provider
-      ?? (/^cursor-agent(?:\s|$)/i.test(args.startupCommand.trim()) ? "cursor" : trackedProvider);
+      ?? (/^cursor-agent(?:\s|$)/i.test(args.startupCommand.trim())
+        ? "cursor"
+        : isCursor && /^grok(?:\s|$)/i.test(args.startupCommand.trim())
+          ? "grok"
+          : trackedProvider);
     if (!provider) return null;
     return {
       provider,
@@ -10871,7 +10875,9 @@ export function createPtyService({
       const tracked = existingSession?.tracked ?? args.tracked !== false;
       const toolTypeHint = normalizeToolType(args.toolType ?? existingSession?.toolType ?? null);
       const saved = existingSession?.resumeMetadata;
-      const cliProvider = saved?.provider ?? providerFromTool(toolTypeHint);
+      // A new Grok launch on the frozen cursor-cli tool records provider grok.
+      // An old row with no provider stays Cursor.
+      const cliProvider = metadata?.provider ?? providerFromTool(toolTypeHint);
       const newCli = !existingSession && !internal.restoringCli && !signInRelaunch;
       const routeSelection = selection ?? (metadata ? resumeSelection(metadata.provider, metadata)
         : newCli && cliProvider ? trackedCliSelection({ provider: cliProvider }) : null);
@@ -11020,7 +11026,10 @@ export function createPtyService({
       const launchAssignProvider = tracked && (!existingSession || freshSignInRelaunch)
         ? (isClaudeTrackedCliToolType(toolTypeHint)
           ? "claude" as const
-          : isPreassignedSessionIdProvider(toolTypeHint) ? toolTypeHint : null)
+          : isPreassignedSessionIdProvider(toolTypeHint) ? toolTypeHint
+          : toolTypeHint === "cursor-cli" && !/^cursor-agent(?:\s|$)/i.test(requestedStartupCommandRaw)
+            ? "grok" as const
+            : null)
         : null;
       let launchAssignedSessionId: string | null = null;
       if (launchAssignProvider) {
@@ -11181,7 +11190,10 @@ export function createPtyService({
         }
       }
       let initialResumeCommand = (freshSignInRelaunch ? null : existingSession?.resumeCommand)
-        ?? (requestedResumeMetadata ? buildTrackedCliResumeCommand(requestedResumeMetadata) : defaultResumeCommandForTool(toolTypeHint));
+        ?? (requestedResumeMetadata ? buildTrackedCliResumeCommand(requestedResumeMetadata) : defaultResumeCommandForTool(toolTypeHint))
+        ?? (toolTypeHint === "cursor-cli" && initialResumeMetadata?.provider === "grok"
+          ? buildTrackedCliResumeCommand(initialResumeMetadata)
+          : null);
       if (freshSignInRelaunch && existingSession) {
         sessionService.updateMeta({ sessionId, resumeCommand: initialResumeCommand, resumeMetadata: initialResumeMetadata });
       }
@@ -11494,6 +11506,15 @@ export function createPtyService({
           ?? trackedCliResumeCredentialId(initialResumeMetadata)
           ?? undefined;
         Object.assign(launchEnv, museCredentialEnv(launchEnv, museCredentialId));
+      }
+      // New cursor-cli terminals run Grok. An old cursor-agent row keeps its own key.
+      const grokTerminal = toolTypeHint === "grok"
+        || (toolTypeHint === "cursor-cli" && !/^cursor-agent(?:\s|$)/i.test(requestedStartupCommand));
+      if (grokTerminal) {
+        for (const name of Object.keys(launchEnv)) {
+          const upper = name.toUpperCase();
+          if (upper === "CURSOR_API_KEY" || upper === "GROK_BUILD_API_KEY") delete launchEnv[name];
+        }
       }
       if ((toolTypeHint === "grok" || toolTypeHint === "cursor-cli") && !launchEnv.XAI_API_KEY?.trim()) {
         try {

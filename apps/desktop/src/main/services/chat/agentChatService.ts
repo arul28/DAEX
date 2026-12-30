@@ -18605,7 +18605,14 @@ export function createAgentChatService(args: {
         for (const name of Object.keys(env)) if (name.toUpperCase() === "ANTHROPIC_BASE_URL") delete env[name];
       }
       Object.assign(env, presetPlan.env);
-    } else if (managed.session.provider === "grok" && !env.XAI_API_KEY?.trim()) {
+    }
+    if (managed.session.provider === "grok") {
+      for (const name of Object.keys(env)) {
+        const upper = name.toUpperCase();
+        if (upper === "CURSOR_API_KEY" || upper === "GROK_BUILD_API_KEY") delete env[name];
+      }
+    }
+    if (managed.session.provider === "grok" && !presetPlan && !env.XAI_API_KEY?.trim()) {
       // A saved xAI key starts a signed-out Grok Build chat the same way other native keys do.
       const key = newChatKeySummary("xai");
       if (key?.source === "store" && !key.baseUrl && providerKeyEligible(key, managed.session.credentialId === DEFAULT_API_CREDENTIAL_ID)) {

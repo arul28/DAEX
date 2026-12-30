@@ -6,7 +6,9 @@ import { isOpenCodeHouseProvider } from "../../shared/opencodeProviders";
 import { ADE_FREE_OPENCODE_PROVIDER_ID } from "../../shared/adeFreeModels";
 import {
   isConnectionHarness,
-  parseConnectionChange, parseOpenCodeSelection,
+  isConnectionId,
+  parseConnectionChange,
+  parseOpenCodeSelection,
   type ConnectionHarness,
   type ConnectionId,
   type ConnectionSelection,
@@ -26,7 +28,7 @@ import { connectionHarnessLabel } from "../components/shared/ModelPicker/pickerC
  * One rule covers this file: a choice that cannot run stops the send and says
  * why. It never turns into another account or key.
  */
-export type LaunchConnection = ConnectionSelection & { harness: ConnectionHarness };
+export type LaunchConnection = ConnectionSelection & { harness: ConnectionHarness | "grok" };
 
 export type ConnectionRef =
   | { kind: "account"; instanceId: string }
@@ -77,6 +79,17 @@ export function openCodePayerFields(connection: LaunchConnection, modelId: strin
 /** A saved choice from storage or another view, or null when it is not one. */
 export function parseLaunchConnection(input: unknown): LaunchConnection | null {
   const harness = input && typeof input === "object" ? (input as { harness?: unknown }).harness : undefined;
+  // Grok's saved xAI key is a picker payer, not a Settings connection harness.
+  if (harness === "grok" && input && typeof input === "object") {
+    const { id, source, keyVersion } = input as { id?: unknown; source?: unknown; keyVersion?: unknown };
+    if (!isConnectionId(id) || typeof source !== "string") return null;
+    if (id.startsWith("account:") && source !== "grok") return null;
+    if (id.startsWith("key:") && source !== "xai") return null;
+    if (id.startsWith("api:")) return null;
+    if (keyVersion === undefined) return { harness: "grok", id, source };
+    if (typeof keyVersion !== "string" || !/^[a-zA-Z0-9._:+/=~-]{1,256}$/.test(keyVersion)) return null;
+    return { harness: "grok", id, source, keyVersion };
+  }
   // The account document's own parser owns the id and version rules.
   const change = parseConnectionChange({ machineKey: "draft", harness, kind: "default", forNewChats: false, selection: input });
   return change?.kind === "default" ? { ...change.selection, harness: change.harness } : null;
@@ -387,6 +400,7 @@ export function connectionProblem(args: {
       return `Choose a model for ${found.label}.`;
     }
     if (!found.api.models.includes(model)) return "This key no longer lists that model. Choose another model.";
+    if (!isConnectionHarness(connection.harness)) return `Choose a model for ${found.label}.`;
     return directConnectionReason(found.api, connection.harness, "chat", model);
   }
   return null;

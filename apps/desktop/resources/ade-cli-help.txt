@@ -2910,4 +2910,4 @@ DAEX actions
     $ daex actions status --text                    Runtime action availability
 
 ## daex cursor --help
-Cursor Cloud is hidden.
+daex: Unknown command 'cursor'. Run 'daex help'.

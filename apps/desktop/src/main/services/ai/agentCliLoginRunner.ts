@@ -443,6 +443,23 @@ export function createAgentCliLoginRunner(deps: AgentCliLoginRunnerDeps) {
       return;
     }
     const tail = lastTextLines(text, PROMPT_TAIL_LINES);
+    if (record.status.provider === "grok") {
+      const ssoRefusal = text.match(/Device-code login isn['’]t available for your SSO provider[^\n]*/i)?.[0]?.trim();
+      if (ssoRefusal && grokLoginNeedsDeviceAuth(record.env, record.deviceAuth)) {
+        finish(record, { state: "failed", message: ssoRefusal });
+        return;
+      }
+      const chooser = /sign in with grok/i.test(text) && (/sign in with grok build/i.test(text) || /paste\b/i.test(text));
+      if (chooser && !record.keypressSent && grokLoginNeedsDeviceAuth(record.env, record.deviceAuth) && !record.status.deviceCode) {
+        record.keypressSent = true;
+        const pty = record.pty;
+        // Unified 2.x lists browser sign-in first, then the device-code option.
+        const send = /device(?:-|\s)?code/i.test(text) && !/sign in with grok\b/i.test(text) ? "\r" : "\u001b[B\r";
+        later(record, KEYPRESS_DELAY_MS, () => {
+          if (isLive(record) && record.pty === pty) pty?.write(send);
+        });
+      }
+    }
     if (spec.keypress && !record.keypressSent && spec.keypress.when.test(tail)) {
       record.keypressSent = true;
       const pty = record.pty;

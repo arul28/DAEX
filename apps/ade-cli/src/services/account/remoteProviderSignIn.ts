@@ -206,7 +206,11 @@ export function createRemoteProviderSignIn(deps: RemoteProviderSignInDeps) {
       if (!isAgentCliLoginProvider(row.provider)) throw new Error(`${BRAND.NAME} can't run ${row.label}'s sign-in for another screen.`);
       const timeoutMs = timeoutOf(options);
       const runner = await deps.agentClis();
-      let status = await runner.start({ provider: row.provider, ...(timeoutMs ? { timeoutMs } : {}) });
+      let status = await runner.start({
+        provider: row.provider,
+        ...(row.provider === "grok" ? { deviceAuth: true } : {}),
+        ...(timeoutMs ? { timeoutMs } : {}),
+      });
       const jobId = `${AGENT_CLI}${status.loginId}`;
       // Answer within the server's short exec: once the link (and a code, for a device flow) is out.
       const until = Date.now() + FIRST_LINK_WAIT_MS;

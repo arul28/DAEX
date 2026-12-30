@@ -502,7 +502,7 @@ export function SessionLaunchModelControls({
       <LaunchNativePermissionControls
         modelId={config.modelId}
         cloudCliHandoff={cloudCliHandoff}
-        harness={config.payer?.chosen?.connection?.harness}
+        harness={isConnectionHarness(config.payer?.chosen?.connection?.harness) ? config.payer.chosen.connection.harness : undefined}
         nativeControls={config.nativeControls}
         onNativeControlsChange={patchNative}
         sessionType={config.sessionType}

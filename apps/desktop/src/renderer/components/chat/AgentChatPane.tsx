@@ -28679,7 +28679,7 @@ function AgentChatPaneContent({
     modelsFromAccount: true,
     accountModels: restingModelsSource,
     catalogScopeKey: modelCatalogScopeKey,
-    ...(restingModelIds ? { constrainToAvailableModelIds: true, skipRuntimeCatalogFilter: true, ...(GROK_BUILD_CLOUD_VISIBLE ? { cursorAvailabilityMode: "all" as const } : {}) } : {}),
+    ...(restingModelIds ? { constrainToAvailableModelIds: true, skipRuntimeCatalogFilter: true, cursorAvailabilityMode: "all" as const } : {}),
   } : {};
   // A side chat's picker lists only its provider's models (`modelProviderLock`).
   const composerConstrainModelSelection = modelSelectionConstrained || cursorCloudSessionActive || accountModelIds != null
@@ -32234,7 +32234,7 @@ function AgentChatPaneContent({
             catalogScopeKey={modelCatalogScopeKey}
             constrainModelSelection={composerConstrainModelSelection}
             skipRuntimeCatalogFilter={cursorCloudSessionActive || accountModelIds != null}
-            {...(accountModelIds && GROK_BUILD_CLOUD_VISIBLE ? { cursorAvailabilityMode: "all" as const } : {})}
+            {...(accountModelIds ? { cursorAvailabilityMode: "all" as const } : {})}
             modelUnavailableMessage={cursorCloudSessionActive ? undefined : constrainedModelSelectionError ?? undefined}
             {...(adeCloudDraftAuthStatus
               ? { providerAuthStatus: adeCloudDraftAuthStatus, providerRuntimeMissing: NO_RUNTIME_MISSING }
