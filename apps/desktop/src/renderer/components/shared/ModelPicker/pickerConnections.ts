@@ -553,7 +553,7 @@ export function buildPickerConnections(input: PickerConnectionInputs): ModelPick
       const kept = others.length > 0 ? others : source.connections;
       // No key and no choice names it: an empty tab says nothing that "Add API key" doesn't.
       // A key a chat, the default or a saved choice still names keeps its tab and its reason.
-      if (addKey && source.kind === "key" && source.id === addKey.id
+      if (addKey && source.kind === "key" && source.id === addKey.id && pinnedIds.size === 0
         && kept.every((entry) => entry.kind === "key" && !pinnedIds.has(entry.id))) return [];
       if (saved ?? pinnedDefault) preferred[source.id] = (saved ?? pinnedDefault)!;
       const unread = waiting || input.loading || input.error || (source.kind === "account" && !accounts[harness]);

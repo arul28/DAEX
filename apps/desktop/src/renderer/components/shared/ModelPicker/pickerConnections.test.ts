@@ -162,6 +162,18 @@ describe("picker connections", () => {
     for (const kept of [claude({ preferences }), claude({ active, existingChat: true })]) {
       expect(kept.sources.find((entry) => entry.id === "anthropic")?.connections).toMatchObject([{ id, blocked: { kind: "missing" } }]);
     }
+    // A saved OpenAI connection on the same tab is gone. Keep the tab so the choice is explained.
+    const savedApi = applyConnectionChange(emptyConnectionPreferences(), {
+      machineKey: "mac", harness: "codex", kind: "default",
+      selection: { source: "openai", id: `api:${WORK}` }, forNewChats: false,
+    });
+    const gone = build({
+      nativeKeys: { openai: { status: "absent" } },
+      preferences: savedApi,
+      connections: [],
+    }).harnesses.codex!;
+    expect(gone.sources.find((entry) => entry.id === "openai")?.connections)
+      .toEqual(expect.arrayContaining([expect.objectContaining({ id: `api:${WORK}`, label: "Removed key" })]));
   });
 
   it("routes a linked key as its own connection and never opens another payer when the link is stale", () => {

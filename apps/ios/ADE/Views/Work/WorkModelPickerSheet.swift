@@ -1642,8 +1642,10 @@ struct WorkModelPickerSheet: View {
     }.padding().frame(maxWidth: .infinity, maxHeight: .infinity))
   }
 
-  /// The computer that can read the agents' own keys: this phone's connection, or the one the picker last read.
+  /// The computer that can read the agents' own keys. A personal-computer chat
+  /// uses the host that reported that computer's key, including a local key that differs.
   private var apiKeysHost: ProviderAccountsHost? {
+    if payers.place?.isCloud != true, let host = payers.keyHost { return host }
     if syncService.providerAccountsConnected, syncService.supportsRemoteAction("ai.listAccountProviderApiKeys") {
       return syncService
     }
@@ -1710,6 +1712,13 @@ struct WorkModelPickerSheet: View {
       )
       .padding(.horizontal, 12)
       .padding(.bottom, 8)
+    } else if let page = payerPage, let provider = page.addKey,
+              !page.sources.contains(where: { $0.kind == .key }) {
+      // The empty key tab is gone. A personal-computer chat still needs a way to add the key.
+      Button(WorkPayerBlock.addApiKey) { presentApiKeys(native: provider) }
+        .font(.caption.weight(.semibold))
+        .padding(.horizontal, 12)
+        .padding(.bottom, 8)
     } else if activePayerTab == "current:opencode" {
       Text("Current chat only. Access unverified.")
         .font(.caption)

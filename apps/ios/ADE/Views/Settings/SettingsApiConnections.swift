@@ -570,7 +570,12 @@ private struct SettingsNativeApiKeysCard: View {
           }
         }
         if let error = keys.errorMessage {
-          SettingsKeyRetry(message: error, tone: .crit, action: { Task { await keys.load(using: host) } })
+          SettingsKeyRetry(message: error, tone: .crit, action: {
+            Task {
+              await keys.load(using: host)
+              openPreset()
+            }
+          })
         }
         ADESettingsRows {
           if keys.loading && !keys.loaded && keys.keys.isEmpty {
