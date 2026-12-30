@@ -73,7 +73,7 @@ extension HubInlineComposer {
       return false
     }
     let availabilityMode: WorkCursorAvailabilityMode = sessionMode == .cli ? .cli : .chat
-    guard workModelAllowedForAvailabilityMode(modelId: modelId, provider: provider, mode: availabilityMode) else {
+    guard draftPayer?.isApi == true || workModelAllowedForAvailabilityMode(modelId: modelId, provider: provider, mode: availabilityMode) else {
       errorMessage = sessionMode == .cli
         ? "This model is available for chat only. Choose a CLI-capable model."
         : "This model is available for CLI only. Choose a chat-capable model."
@@ -107,7 +107,9 @@ extension HubInlineComposer {
       }
     }
     // A computer's DAEX Free Models need the same answers as DAEX Cloud's.
-    guard await askFreeModelsIfNeeded(submission), !cloudCliBlocked else { return false }
+    guard await askFreeModelsIfNeeded(submission), !cloudCliBlocked, payerIsReady() else { return false }
+    // Fixed here: a later change of the composer or a key never moves this start.
+    let payer = payerFields
     let request: WorkChatStartRequest
     do {
       request = try WorkChatStartRequest.composer(
@@ -120,11 +122,12 @@ extension HubInlineComposer {
         copilotContextTier: copilotContextTier,
         copilotAutoTier: copilotAutoTier,
         modelOption: selectedModelOption,
-        presetId: nil,
-        credentialId: cloudCredentialId,
-        cloudKeyVersion: selectedCloudKeyVersion,
-        disableAutomaticApiKey: googleSignInForCloudChat,
-        accountId: nil,
+        presetId: payer.presetId,
+        credentialId: payer.credentialId,
+        cloudKeyVersion: payer.cloudKeyVersion,
+        disableAutomaticApiKey: payer.disableAutomaticApiKey,
+        accountId: payer.instanceId,
+        connectionChoice: payer.connectionChoice,
         issues: issues,
         rawText: rawText,
         opener: opener,
@@ -142,7 +145,7 @@ extension HubInlineComposer {
     // project hold for every step, Retry and cleanup.
     let target = cloudLane?.repo.map(WorkChatStartTarget.init(repo:))
       ?? WorkChatStartTarget(machineKey: syncService.workspaceMachineKey, projectId: project.id, projectRootPath: project.rootPath)
-    WorkComposerPreferences.save(composerSelection)
+    if draftPayer?.isApi != true { WorkComposerPreferences.save(composerSelection) }
     busy = true
     errorMessage = nil
     errorIsGitHubHold = false
@@ -157,9 +160,11 @@ extension HubInlineComposer {
       modelId: modelId,
       reasoningEffort: reasoningEffort,
       codexFastMode: codexFastMode,
+      presetId: request.presetId,
       credentialId: request.credentialId,
       cloudKeyVersion: request.cloudKeyVersion,
       disableAutomaticApiKey: request.disableAutomaticApiKey,
+      connectionChoice: request.connectionChoice,
       piMetadata: request.piMetadata,
       wire: request.wire,
       projectId: project.id,
@@ -170,6 +175,7 @@ extension HubInlineComposer {
       cursorCloudMode: false,
       // Issue links need a call after the create; the machine's start has none.
       hostCanStartLaunch: cloudLane == nil && syncService.canStartChatLaunch && issues.isEmpty,
+      instanceId: request.accountId,
       lead: request.lead
     ) {
       let calls = WorkChatStartCalls(sync: syncService, request: request)
@@ -423,6 +429,7 @@ extension HubInlineComposer {
   func pickOpenCodeZen(_ zen: String) {
     guard !busy else { return }
     modelPickedByPerson = true
+    payers.pick(nil, modelId: zen, from: (provider, modelId))
     cloudFreeDefaultPick = nil
     useCloudModel(provider: "opencode", modelId: zen)
   }
@@ -505,8 +512,10 @@ extension HubInlineComposer {
     guard await askFreeModelsIfNeeded(submission) else { return false }
     // Tracking left off can move the model: the Mac's refusal reads the one that sends.
     let pick = cloudPick
-    guard let entry = cloudLaunches.catalog?.providers.first(where: { $0.provider == provider }),
-          entry.models.contains(where: { $0.id == modelId }) else {
+    let listed = cloudLaunches.catalog?.providers.first { $0.provider == provider }?.models.first { $0.id == modelId }
+    // A saved API connection runs its own models: the catalog doesn't list them.
+    let direct = draftPayer?.isApi == true
+    guard direct || listed != nil else {
       errorMessage = "Pick a model \(Brand.cloudName) runs."
       return false
     }
@@ -540,11 +549,11 @@ extension HubInlineComposer {
     }
     // Creating the first project changes pickedProjectId, which resets the
     // composer's one-time choice. Keep this launch on the route shown at Send.
-    guard !cloudCliBlocked else { return false }
-    let credential = cloudCredentialId
-    let version = selectedCloudKeyVersion
-    let useGoogle = googleSignInForCloudChat
-    if !isOnCloudFreeDefault { WorkComposerPreferences.save(composerSelection) }
+    guard !cloudCliBlocked, payerIsReady() else { return false }
+    let payer = payerFields
+    let startProvider = provider
+    let startModel = modelId
+    if !isOnCloudFreeDefault, !direct { WorkComposerPreferences.save(composerSelection) }
     busy = true
     errorMessage = nil
     errorIsGitHubHold = false
@@ -562,18 +571,21 @@ extension HubInlineComposer {
     // The issues go with the message in the desktop's shape; one that can't
     // be built stays in the text (Work's rule).
     let issueAttachments = issues.compactMap(\.contextAttachment)
-    let launchId = await cloudLaunches.start(
+    let outcome = await cloudLaunches.start(
       accountProjectId: project.id,
       origin: origin,
       prompt: workLaunchChatOpener(opener, issues: sessionMode == .cli ? issues : issues.filter { $0.contextAttachment == nil }),
-      provider: entry.provider,
-      modelId: modelId,
+      provider: startProvider,
+      modelId: startModel,
       cli: sessionMode == .cli,
-      credentialId: credential,
-      expectedCloudKeyVersion: version,
-      disableAutomaticApiKey: useGoogle,
+      presetId: payer.presetId,
+      instanceId: payer.instanceId,
+      credentialId: payer.credentialId,
+      expectedCloudKeyVersion: payer.cloudKeyVersion,
+      disableAutomaticApiKey: payer.disableAutomaticApiKey,
+      connectionChoice: payer.connectionChoice,
       effort: reasoningEffort,
-      fast: codexFastMode && entry.models.contains { $0.id == modelId && $0.fast },
+      fast: codexFastMode && listed?.fast == true,
       runtimeMode: runtimeMode,
       copilotContextTier: copilotContextTier,
       copilotAutoTier: copilotAutoTier,
@@ -603,6 +615,13 @@ extension HubInlineComposer {
       }
     )
     busy = false
+    guard case let .created(launchId) = outcome else {
+      if case let .refused(reason) = outcome {
+        errorMessage = reason
+        ADEHaptics.error()
+      }
+      return false
+    }
     if cloudLaunches.entries.first(where: { $0.launchId == launchId })?.startError == nil {
       HubNewProjectRequest.clearAll()
       ADEHaptics.success()

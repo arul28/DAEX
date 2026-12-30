@@ -36,7 +36,9 @@ struct NewChatCloudPick {
     sizeId pickedSizeId: Binding<String>,
     sizePicked: Binding<Bool>,
     cloudStore: AccountCloudStore,
-    cloudLaunches: AccountCloudLaunchStore
+    cloudLaunches: AccountCloudLaunchStore,
+    // A saved API connection needs no sign-in of its agent.
+    onApiConnection: Bool = false
   ) {
     let account = cloudStore.account
     let entry = cloudLaunches.catalog?.providers.first { $0.provider == provider }
@@ -55,7 +57,7 @@ struct NewChatCloudPick {
       // The default may still start bigger on the server (`startSizeOf`).
       startSize = .unknown
     }
-    if !isCloud || !isNewLane || cli {
+    if !isCloud || !isNewLane || cli || onApiConnection {
       sendRefusal = nil
     } else if provider != "claude", provider != "antigravity", let entry, entry.remoteSignIn == "desktop", cloudLaunches.carriedSignIns[entry.provider] != true {
       sendRefusal = cloudDesktopSignInSentence(label: entry.label)

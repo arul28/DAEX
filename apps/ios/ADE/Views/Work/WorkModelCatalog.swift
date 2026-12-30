@@ -24,7 +24,7 @@ struct WorkModelOption: Identifiable, Hashable {
   let defaultReasoningEffort: String?
   let serviceTiers: [String]
   let cursorAvailability: CursorModelAvailability?
-  let isAvailable: Bool
+  var isAvailable: Bool
   /// Runtime model reference and native Pi identity supplied by the host.
   /// These are optional so older hosts and non-Pi models remain compatible.
   let runtimeModelId: String?
@@ -49,6 +49,18 @@ struct WorkModelOption: Identifiable, Hashable {
   private(set) var apiKeyTested = false
   /// "My gateway · gpt-4.1" under a nickname. Nil when the name already says it.
   private(set) var apiConnectionCaption: String? = nil
+  /// The account or key a press on this row starts on. Set only by a picker
+  /// that names payers (`WorkPayerModel`): two payers of one model are two rows.
+  var payer: WorkPayerOption? = nil
+  /// The payer's short name, on a page that mixes them.
+  var payerLabel: String? = nil
+
+  /// A saved API connection's own model, which only its payer can start.
+  var isDirectConnectionModel: Bool { payer?.kind == .api && payer?.harness != .opencode }
+  var rowId: String { payer.map { "\($0.id)|\(id)" } ?? id }
+  /// The id for what DAEX knows about a model (its badge, its newer version).
+  /// A connection's own id can look like another provider's, so it matches none.
+  var factsId: String { isDirectConnectionModel ? "connection-model/\(payer?.selection.id ?? "")/\(id)" : id }
 
   init(
     id: String,
@@ -140,6 +152,23 @@ func workResolvedPiModelMetadata(
 
 extension WorkModelOption {
   enum Tier: String { case fast, balanced, flagship, reasoning }
+
+  /// The rows of a saved API connection. They state only what the connection
+  /// does: no effort, no Fast and no size that belongs to another provider's model.
+  static func rows(of payer: WorkPayerOption, cli: Bool) -> [WorkModelOption] {
+    guard let api = payer.api else { return [] }
+    return payer.models(cli: cli).map { model in
+      let name = api.openCodeConsole == true ? openCodeRegistryParts(model.raw)?.modelId ?? model.raw : model.raw
+      let nickname = nonEmptyTrimmed(api.modelNicknames[model.raw])
+      var row = WorkModelOption(
+        id: model.id, displayName: nickname ?? name, tier: .balanced, tagline: "", provider: payer.harness.rawValue
+      )
+      row.payer = payer
+      row.apiConnectionName = payer.label
+      row.apiConnectionCaption = nickname == nil || nickname == name ? nil : name
+      return row
+    }
+  }
 
   fileprivate mutating func setApiConnection(name: String?, keyTested: Bool?) {
     guard let name = nonEmptyTrimmed(name) else { return }

@@ -65,7 +65,7 @@ struct CloudQueuedMessagesView: View {
   private func row(_ message: CloudChatQueuedMessage) -> some View {
     VStack(alignment: .trailing, spacing: 6) {
       if let text = message.text, !text.isEmpty {
-        Text(text)
+        Text(WorkMentionConnection.preview(text))
           .font(.body)
           .foregroundStyle(ADEColor.textPrimary)
           .padding(.horizontal, 12)
@@ -74,7 +74,7 @@ struct CloudQueuedMessagesView: View {
           .frame(maxWidth: .infinity, alignment: .trailing)
       }
       HStack(spacing: 6) {
-        Text(statusText(message))
+        Text(WorkMentionConnection.preview(statusText(message)))
           .font(.caption)
           .foregroundStyle(message.state == "failed" ? ADEColor.danger : ADEColor.textSecondary)
           .fixedSize(horizontal: false, vertical: true)
@@ -318,7 +318,7 @@ struct CloudHeldMessageRow: View {
   }
 
   private func errorText(_ text: String) -> some View {
-    Text(text)
+    Text(WorkMentionConnection.preview(text))
       .font(.caption2)
       .foregroundStyle(ADEColor.danger)
       .multilineTextAlignment(.trailing)

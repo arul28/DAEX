@@ -74,9 +74,9 @@ private func workRaiseWaitingChatLaunch(_ session: inout TerminalSessionSummary,
 
 /// Row title before the host names the chat: its title, else the prompt's first line.
 func workChatLaunchRowTitle(_ snapshot: ChatLaunchSnapshot) -> String {
-  let title = snapshot.title.trimmingCharacters(in: .whitespacesAndNewlines)
+  let title = WorkMentionConnection.preview(snapshot.title).trimmingCharacters(in: .whitespacesAndNewlines)
   if !title.isEmpty { return title }
-  let firstLine = snapshot.prompt.bubbleText
+  let firstLine = WorkMentionConnection.preview(snapshot.prompt.bubbleText)
     .split(whereSeparator: \.isNewline)
     .first
     .map(String.init)?

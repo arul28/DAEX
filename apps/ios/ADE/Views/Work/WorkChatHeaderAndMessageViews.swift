@@ -1873,6 +1873,7 @@ func workAssistantMessageAccessibilityLabel(_ preview: WorkAssistantMessagePrevi
 }
 
 func workChatAccessibilityPreview(_ markdown: String) -> String {
+  let markdown = WorkMentionConnection.preview(markdown)
   guard markdown.count > workChatAccessibilityPreviewLimit else { return markdown }
   return "\(markdown.prefix(workChatAccessibilityPreviewLimit))..."
 }

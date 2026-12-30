@@ -81,6 +81,7 @@ final class MachineConnection {
   private(set) var supportsMachineDesktop = false
   private(set) var supportsMacDesktopControl = false
   private(set) var supportsChatStreaming = false
+  private(set) var supportsConnectionRoutes = false
   private(set) var supportsChatLogV2 = false
   private(set) var supportsChatHistoryPaging = false
   private(set) var supportsChatHistoryPageBySequence = false
@@ -558,6 +559,7 @@ final class MachineConnection {
     supportsMachineDesktop = (negotiation.features?["machineDesktop"] as? [String: Any])?["version"] as? Int == 1
     supportsMacDesktopControl = featureEnabled("macDesktopControl", "mac_desktop_control")
     supportsChatStreaming = featureEnabled("chatStreaming", "chat_streaming")
+    supportsConnectionRoutes = featureEnabled("connectionRoutes", "connection_routes")
     supportsChatHistoryPaging = featureEnabled("chatHistoryPaging", "chat_history_paging")
     supportsChatLogV2 = featureEnabled("chatLogV2", "chat_log_v2")
     supportsChatHistoryPageBySequence = featureEnabled("chatHistoryPageBySequence", "chat_history_page_by_sequence")
@@ -1284,6 +1286,7 @@ final class MachineConnection {
     failurePolicy: SyncAttemptedLiveFailurePolicy = .preserveForManualRetry,
     disconnectOnTimeout: Bool = true
   ) async throws -> Any {
+    try checkConnectionRouteSupport(action: action, args: args)
     let commandId = commandId ?? UUID().uuidString
     let holdLateWrite = syncShouldHoldLateWriteResult(
       action: action,

@@ -70,6 +70,9 @@ final class AccountCloudLaunchStore: ObservableObject {
     var expired = false
     /// The start this phone sent; a launch found from another device uses its record's `request`.
     var body: RemoteJSONValue?
+    /// Frozen at Send, including the revision the person saw. Retry must not
+    /// substitute the latest default or the key currently occupying a slot.
+    var connectionLaunch: NewChatConnectionLaunch?
     /// `chat` (a chat and its first message) or `lane` (a lane alone, as "New
     /// computer" for a lane kept without one starts it).
     var kind: String = "chat"
@@ -194,8 +197,11 @@ final class AccountCloudLaunchStore: ObservableObject {
   var hasCurrentAccountSignIns: Bool {
     signInsReadGeneration == accountGeneration && accountSignIns != nil
   }
+  var currentAccountSignIns: CloudAccountSignIns? {
+    hasCurrentAccountSignIns ? accountSignIns : nil
+  }
   func launchKeyVersion(_ provider: String) -> CloudKeyVersion? {
-    hasCurrentAccountSignIns ? accountSignIns?.launchKeyVersion(provider) : nil
+    currentAccountSignIns?.launchKeyVersion(provider)
   }
   /// A successful test can clear a rejection without rotating the key.
   /// Receipts live only for the current account and never authorize a new route.
@@ -286,7 +292,7 @@ final class AccountCloudLaunchStore: ObservableObject {
   func reconcileApiConnections(_ items: [ApiConnectionItem], using sync: SyncService) {
     guard let catalog else { return }
     var expected: [String: (item: ApiConnectionItem, displayName: String)] = [:]
-    for item in items where item.whereScope.allowsCloud {
+    for item in items where item.openCodeConsole != true && item.whereScope.allowsCloud && item.effectiveHarnesses.contains(.opencode) {
       for model in item.models {
         let id = openCodeRegistryId(source: "daex-\(item.id)", modelId: model)
         expected[id] = (item, item.displayName(forModel: model))
@@ -320,7 +326,7 @@ final class AccountCloudLaunchStore: ObservableObject {
         let kept = entry.models.filter { keep($0.id) }
         guard kept.count != entry.models.count else { return entry }
         pruned = true
-        let nextDefault = entry.defaultModelId.flatMap { keep($0) ? $0 : kept.first?.id }
+        let nextDefault = entry.defaultModelId.flatMap { keep($0) ? $0 : nil }
         return CloudCatalogProvider(
           provider: entry.provider,
           label: entry.label,
@@ -426,18 +432,26 @@ final class AccountCloudLaunchStore: ObservableObject {
   /// has it, else the first provider that signs in on the computer.
   func defaultModel(cli: Bool = false, allowTerminal: Bool = true) -> (provider: String, modelId: String)? {
     guard let catalog else { return nil }
-    func allowed(_ id: String) -> Bool { !cli || !workIsAdeFreeModel(id) }
+    func allowed(_ model: CloudCatalogModel, provider: String) -> Bool {
+      if model.id.hasPrefix("opencode/daex-") || (cli && workIsAdeFreeModel(model.id)) { return false }
+      if provider == "opencode", ApiConnectionValidation.openCodeConsoleModelSource(model.id) != nil { return false }
+      // A catalog credential is not a new-chat billing preference. The
+      // picker applies an opted-in native key separately with its version.
+      return cli || NativeApiKeyProvider(settingsProviderId: provider) == nil || model.credentialId == nil
+    }
     if let saved = UserDefaults.standard.dictionary(forKey: Self.lastModelKey) as? [String: String],
-       let provider = saved["provider"], let modelId = saved["modelId"], allowed(modelId),
-       catalog.providers.first(where: { $0.provider == provider })?.models.contains(where: { $0.id == modelId }) == true {
+       let provider = saved["provider"], let modelId = saved["modelId"],
+       let row = catalog.providers.first(where: { $0.provider == provider }),
+       row.models.contains(where: { $0.id == modelId && allowed($0, provider: provider) }) {
       return (provider, modelId)
     }
-    let providers = catalog.providers.filter { $0.models.contains { allowed($0.id) } }
+    let providers = catalog.providers.filter { row in row.models.contains { allowed($0, provider: row.provider) } }
     let first = providers.first {
       $0.remoteSignIn == "device" || $0.remoteSignIn == "url_paste" || ((cli || allowTerminal) && $0.remoteSignIn == "terminal")
     } ?? providers.first
     guard let first else { return nil }
-    let modelId = first.models.contains(where: { allowed($0.id) && $0.id == first.defaultModelId }) ? first.defaultModelId : first.models.first(where: { allowed($0.id) })?.id
+    let models = first.models.filter { allowed($0, provider: first.provider) }
+    let modelId = models.first(where: { $0.id == first.defaultModelId })?.id ?? models.first?.id
     return modelId.map { (first.provider, $0) }
   }
 
@@ -514,13 +528,27 @@ final class AccountCloudLaunchStore: ObservableObject {
     poll(using: sync)
   }
 
-  /// Starts a chat on ADE Cloud for one of the account's projects: on a new
+  func connectionIssue(_ launch: NewChatConnectionLaunch) -> String? {
+    let store = ApiConnectionsStore.shared
+    return launch.issue(
+      machineKey: IntegrationWhereScope.cloudKey, keptSeparate: false,
+      connections: store.connections, preferences: store.preferences, loaded: store.loaded,
+      cloudSignIns: currentAccountSignIns, signedIn: true, nativeKeys: store.nativeKeys
+    )
+  }
+
+  enum StartOutcome {
+    case created(String)
+    case refused(String)
+    case cancelled
+  }
+
+  /// Starts a chat on DAEX Cloud for one of the account's projects: on a new
   /// cloud lane named from the prompt, or on an existing cloud lane
   /// (`existingLane`, its lane id and name), with or without a computer.
   /// `checkoutMode` "primary" (a new project's first message) works in the
   /// main checkout: the start names no lane of its own.
-  /// Answers the launch id.
-  @discardableResult
+  /// The composer keeps the draft until a retryable launch owns it.
   func start(
     accountProjectId: String,
     origin: String,
@@ -528,9 +556,12 @@ final class AccountCloudLaunchStore: ObservableObject {
     provider: String,
     modelId: String,
     cli: Bool = false,
+    presetId: String? = nil,
+    instanceId: String? = nil,
     credentialId: String? = nil,
     expectedCloudKeyVersion: CloudKeyVersion? = nil,
     disableAutomaticApiKey: Bool = false,
+    connectionChoice: NewChatConnectionChoice? = nil,
     effort: String? = nil,
     fast: Bool = false,
     runtimeMode: String? = nil,
@@ -549,9 +580,21 @@ final class AccountCloudLaunchStore: ObservableObject {
     shownFiles: [AgentChatFileRef] = [],
     using sync: SyncService,
     onCreated: (@MainActor (String) -> Void)? = nil
-  ) async -> String {
-    UserDefaults.standard.set(["provider": provider, "modelId": modelId], forKey: Self.lastModelKey)
+  ) async -> StartOutcome {
+    let generation = accountGeneration
     let launchId = UUID().uuidString.lowercased()
+    // A Google sign-in must stay a sign-in even if a Gemini key becomes
+    // eligible for automatic use while the computer is starting.
+    let googleChat = provider == "antigravity" && !cli && presetId == nil
+      && credentialId == nil && expectedCloudKeyVersion == nil
+    let connection = NewChatConnectionLaunch(
+      provider: provider, modelId: modelId, cli: cli, presetId: presetId, instanceId: instanceId,
+      credentialId: credentialId, cloudKeyVersion: expectedCloudKeyVersion?.value,
+      disableAutomaticApiKey: disableAutomaticApiKey || googleChat || connectionChoice?.selection.id.hasPrefix("account:") == true,
+      choice: connectionChoice
+    )
+    await ApiConnectionsStore.shared.prepareForLaunch(provider: provider, presetId: presetId, using: sync)
+    guard generation == accountGeneration else { return .cancelled }
     let messageId = Self.newMessageId()
     // The access mode the composer shows, never a fixed `default` (a Bypass
     // pick started a chat that asked for every edit).
@@ -588,13 +631,12 @@ final class AccountCloudLaunchStore: ObservableObject {
         if file.intent == "user_prompt" { entry["intent"] = .string("user_prompt") }
         return .object(entry)
       })
-      pendingFiles[launchId] = launchFiles
     }
-    let pickedKey = credentialId == "default" && ["claude", "codex", "antigravity"].contains(provider)
-    let validChoice = pickedKey
-      ? !cli && !disableAutomaticApiKey && expectedCloudKeyVersion != nil && expectedCloudKeyVersion == launchKeyVersion(provider)
-      : expectedCloudKeyVersion == nil
-    for (key, value) in expectedCloudKeyVersion?.launchFields ?? [:] { chat[key] = .string(value) }
+    if !cli {
+      for (key, value) in expectedCloudKeyVersion?.launchFields(explicit: credentialId == "default") ?? [:] {
+        chat[key] = .string(value)
+      }
+    }
     var fields: [String: RemoteJSONValue] = [
       "launchId": .string(launchId),
       "kind": .string(cli ? "lane" : "chat"),
@@ -608,8 +650,19 @@ final class AccountCloudLaunchStore: ObservableObject {
     // fields and the message's shown text. The first message's text travels
     // once, in `chat.prompt`. Only the selected key's id travels.
     var create = permission.create
+    if let version = connectionChoice?.connectionKeyVersion { create["connectionKeyVersion"] = .string(version) }
+    if let selected = connectionChoice?.openCodeSelection {
+      create["openCodeSelection"] = .object(selected.wireFields.mapValues(RemoteJSONValue.string))
+    }
+    if let presetId { create["presetId"] = .string(presetId) }
+    if let instanceId { create["instanceId"] = .string(instanceId) }
     if let credentialId { create["credentialId"] = .string(credentialId) }
-    if disableAutomaticApiKey && !cli { create["disableAutomaticApiKey"] = .bool(true) }
+    // Pin the same automatic revision in the computer's create request
+    // and the compact server request. A pin alone never grants key use.
+    if !cli, credentialId == nil, let expectedCloudKeyVersion {
+      create["cloudKeyVersion"] = .string(expectedCloudKeyVersion.value)
+    }
+    if connection.disableAutomaticApiKey && !cli { create["disableAutomaticApiKey"] = .bool(true) }
     var message: [String: RemoteJSONValue] = ["text": .string("")]
     if let displayText = displayText.flatMap({ nonEmptyTrimmed($0) }), displayText != prompt.trimmingCharacters(in: .whitespacesAndNewlines) {
       message["displayText"] = .string(displayText)
@@ -624,26 +677,12 @@ final class AccountCloudLaunchStore: ObservableObject {
     let cloudFileIntents: [String?]? = launchFiles.contains(where: { $0.intent == "user_prompt" })
       ? launchFiles.map { file -> String? in file.intent == "user_prompt" ? "user_prompt" : nil }
       : nil
-    guard validChoice, let appArgs = cloudLaunchAppArgs(
+    guard let appArgs = cloudLaunchAppArgs(
       create: create,
       message: message,
       cloudFileIntents: cloudFileIntents
     ) else {
-      pendingFiles[launchId] = nil
-      entries.insert(Entry(
-        launchId: launchId,
-        origin: origin.lowercased(),
-        prompt: prompt,
-        provider: provider,
-        modelId: modelId,
-        startError: validChoice ? cloudLaunchTooBigMessage : "The selected API key changed or is unavailable. Choose it again.",
-        startNeverReached: true,
-        kind: cli ? "cli" : "chat",
-        startedHere: true,
-        shownFiles: shownFiles
-      ), at: 0)
-      onCreated?(launchId)
-      return launchId
+      return .refused(cloudLaunchTooBigMessage)
     }
     if cli {
       let wire = workRuntimeWireFields(provider: provider, mode: runtimeMode ?? workDefaultRuntimeMode(provider: provider))
@@ -652,7 +691,13 @@ final class AccountCloudLaunchStore: ObservableObject {
         "fastMode": .bool(fast)
       ]
       controls["reasoningEffort"] = chat["effort"]
+      if let version = connectionChoice?.connectionKeyVersion { controls["connectionKeyVersion"] = .string(version) }
+      controls["openCodeSelection"] = create["openCodeSelection"]
+      if provider == "antigravity", connectionChoice?.selection.id == "account:google" { controls["disableAutomaticApiKey"] = .bool(true) }
+      if let presetId { controls["presetId"] = .string(presetId) }
+      if let instanceId { controls["instanceId"] = .string(instanceId) }
       if let credentialId { controls["credentialId"] = .string(credentialId) }
+      if let expectedCloudKeyVersion { controls["cloudKeyVersion"] = .string(expectedCloudKeyVersion.value) }
       if let mode = wire.claudePermissionMode { controls["claudePermissionMode"] = .string(mode) }
       if let policy = wire.codexApprovalPolicy { controls["codexApprovalPolicy"] = .string(policy) }
       if let sandbox = wire.codexSandbox { controls["codexSandbox"] = .string(sandbox) }
@@ -693,6 +738,7 @@ final class AccountCloudLaunchStore: ObservableObject {
       // A new lane's color: the first one no lane the phone lists for this
       // project uses (its computer holds only this lane, so it can't tell).
       let color = LaneColorPalette.nextAvailableColor(amongLanes: await sync.listedLanes(forOrigin: origin))
+      guard generation == accountGeneration else { return .cancelled }
       var lane: [String: RemoteJSONValue] = [:]
       if let color { lane["color"] = .string(color) }
       if let newLaneName = newLaneName.flatMap({ nonEmptyTrimmed($0) }) {
@@ -702,6 +748,14 @@ final class AccountCloudLaunchStore: ObservableObject {
       }
       if !lane.isEmpty { fields["lane"] = .object(lane) }
     }
+    // Lane discovery can suspend. Validate after the last await and before
+    // taking ownership of the message and attachments from the composer.
+    if let issue = connectionIssue(connection) { return .refused(issue) }
+    if !launchFiles.isEmpty { pendingFiles[launchId] = launchFiles }
+    if connectionChoice == nil, presetId == nil, instanceId == nil, credentialId == nil,
+       !modelId.hasPrefix("opencode/daex-") {
+      UserDefaults.standard.set(["provider": provider, "modelId": modelId], forKey: Self.lastModelKey)
+    }
     let body: RemoteJSONValue = .object(fields)
     entries.insert(Entry(
       launchId: launchId,
@@ -710,6 +764,7 @@ final class AccountCloudLaunchStore: ObservableObject {
       provider: provider,
       modelId: modelId,
       body: body,
+      connectionLaunch: connection,
       kind: cli ? "cli" : "chat",
       startedHere: true,
       shownFiles: shownFiles
@@ -717,7 +772,7 @@ final class AccountCloudLaunchStore: ObservableObject {
     // The launch is listed from here on, so its page can show the start itself.
     onCreated?(launchId)
     await runStart(launchId, body: body, using: sync)
-    return launchId
+    return .created(launchId)
   }
 
   /// Asks Work to open `launchId`'s page once `accountProjectId` shows there.
@@ -846,16 +901,163 @@ final class AccountCloudLaunchStore: ObservableObject {
         fields["retry"] = .bool(true)
       }
     }
+    if !Self.restoreAutomaticKeyForRetry(&fields) {
+      return "The saved Cloud key could not be verified. Choose the key again in a new chat."
+    }
     patch(launchId) {
       $0.startError = nil
       $0.startGitHubAction = nil
       $0.answerLost = nil
     }
-    await runStart(launchId, body: .object(fields), using: sync)
+    await runStart(launchId, body: .object(fields), using: sync, retry: true)
     return nil
   }
 
-  private func runStart(_ launchId: String, body: RemoteJSONValue, using sync: SyncService) async {
+  /// Another device's record has the server's confirmed pin, not the
+  /// client's expected pin. Confirmation of a slot is not a one-chat grant.
+  private static func restoreAutomaticKeyForRetry(_ fields: inout [String: RemoteJSONValue]) -> Bool {
+    guard fields["continueChat"] == nil, case .object(var chat)? = fields["chat"],
+          chat["automaticCloudKey"] != nil else { return true }
+    guard fields["cli"] == nil, fields["disableAutomaticApiKey"] != .bool(true),
+          chat["automaticCloudKey"] == .bool(true),
+          case .string(let version)? = chat["cloudKeyVersion"], CloudKeyVersion(version) != nil,
+          chat["expectedCloudKeyVersion"] == nil || chat["expectedCloudKeyVersion"] == .string(version),
+          chat["credentialId"] == nil || chat["credentialId"] == .string("default"),
+          case .object(var launch)? = fields["launch"], case .object(var args)? = launch["chat"],
+          case .object(var create)? = args["create"], create["credentialId"] == nil,
+          create["cloudKeyVersion"] == nil || create["cloudKeyVersion"] == .string(version) else { return false }
+    chat["automaticCloudKey"] = nil
+    chat["credentialId"] = nil
+    chat["cloudKeyVersion"] = nil
+    chat["expectedCloudKeyVersion"] = .string(version)
+    create["cloudKeyVersion"] = .string(version)
+    args["create"] = .object(create)
+    launch["chat"] = .object(args)
+    fields["chat"] = .object(chat)
+    fields["launch"] = .object(launch)
+    return true
+  }
+
+  /// Recover the exact controls saved by chat and CLI. Existing chats resume
+  /// on the server and are exempt from new-chat preferences.
+  private struct SavedConnectionStart {
+    let cli: Bool
+    let start: [String: RemoteJSONValue]
+    let controls: [String: RemoteJSONValue]
+    let ambiguous: Bool
+    let presetId: String?
+
+    init?(_ body: RemoteJSONValue) {
+      guard case .object(let fields) = body, fields["continueChat"] == nil else { return nil }
+      let cli = fields["cli"] != nil
+      let kind = cli ? "cli" : "chat"
+      let other = cli ? "chat" : "cli"
+      guard case .object(let start)? = fields[kind] else { return nil }
+      self.cli = cli
+      self.start = start
+      var controls: [String: RemoteJSONValue] = [:]
+      var conflict = fields[other] != nil
+      if case .object(let launch)? = fields["launch"] {
+        conflict = conflict || launch[other] != nil
+          || (launch["kind"] != nil && launch["kind"] != .string(kind))
+        if case .object(let args)? = launch[kind] {
+          if cli { controls = args } else if case .object(let create)? = args["create"] { controls = create }
+        }
+      }
+      self.controls = controls
+      ambiguous = conflict
+      if case .string(let id)? = controls["presetId"] { presetId = id } else { presetId = nil }
+    }
+
+    var automaticKey: Bool {
+      !cli && start["credentialId"] == nil && controls["credentialId"] == nil
+        && (start["expectedCloudKeyVersion"] != nil || controls["cloudKeyVersion"] != nil)
+    }
+
+    var needsCheck: Bool {
+      if ambiguous || automaticKey || ConnectionRoute.isConnectionRoute(presetId)
+          || controls["openCodeSelection"] != nil || controls["connectionKeyVersion"] != nil { return true }
+      guard start["provider"] == .string("opencode"), case .string(let model)? = start["modelId"] else { return false }
+      return model.hasPrefix("opencode/daex-")
+        || (controls["presetId"] == nil && ApiConnectionValidation.openCodeConsoleModelSource(model) != nil)
+    }
+  }
+
+  /// A recovered launch has no in-memory choice. Its saved request must
+  /// supply the pin. Never fill a missing version from today's catalog.
+  private func connectionRetryIssue(_ saved: SavedConnectionStart?, original: NewChatConnectionLaunch?) -> String? {
+    let changed = "The saved connection changed or is incomplete. Choose the account or key again."
+    let expected = original?.choice?.selection.id.hasPrefix("api:") == true
+      || (original?.credentialId == nil && original?.cloudKeyVersion != nil)
+    guard let saved, saved.needsCheck else { return expected ? changed : nil }
+    let start = saved.start
+    let controls = saved.controls
+    guard !saved.ambiguous, start["switchedFrom"] == nil,
+          case .string(let provider)? = start["provider"], let harness = ConnectionHarness(rawValue: provider),
+          case .string(let model)? = start["modelId"],
+          controls["provider"] == nil || controls["provider"] == start["provider"],
+          ["presetSnapshot", "credentialId", "instanceId", "preferApiKey", "routeHomeId"]
+            .allSatisfy({ controls[$0] == nil && start[$0] == nil }),
+          ["model", "modelId"].allSatisfy({ field in
+            guard let value = controls[field] else { return true }
+            guard case .string(let raw) = value else { return false }
+            return raw.utf8.elementsEqual(model.utf8)
+          }) else { return changed }
+    if saved.automaticKey {
+      guard let native = NativeApiKeyProvider(settingsProviderId: provider),
+            case .string(let version)? = start["expectedCloudKeyVersion"], CloudKeyVersion(version) != nil,
+            controls["cloudKeyVersion"] == .string(version), controls["expectedCloudKeyVersion"] == nil,
+            start["cloudKeyVersion"] == nil, start["disableAutomaticApiKey"] != .bool(true),
+            controls["disableAutomaticApiKey"] != .bool(true),
+            ["presetId", "connectionKeyVersion", "openCodeSelection"].allSatisfy({ controls[$0] == nil && start[$0] == nil })
+      else { return changed }
+      let choice = NewChatConnectionChoice(
+        target: ConnectionTarget(machineKey: IntegrationWhereScope.cloudKey, harness: harness),
+        selection: .key(native, keyVersion: version)
+      )
+      let reviewed = NewChatConnectionLaunch(
+        provider: provider, modelId: model, cli: false, presetId: nil, instanceId: nil,
+        credentialId: nil, cloudKeyVersion: version, disableAutomaticApiKey: false, choice: choice
+      )
+      if let original, original != reviewed || !original.modelId.utf8.elementsEqual(model.utf8) { return changed }
+      return connectionIssue(reviewed)
+    }
+    guard ["cloudKeyVersion", "expectedCloudKeyVersion"].allSatisfy({ controls[$0] == nil && start[$0] == nil })
+    else { return changed }
+    let selection: ConnectionSelection
+    if controls["presetId"] != nil {
+      guard controls["connectionKeyVersion"] == nil, controls["openCodeSelection"] == nil,
+            let route = ConnectionRoute(presetId: saved.presetId), route.harness == harness,
+            route.model.utf8.elementsEqual(model.utf8),
+            let row = ApiConnectionsStore.shared.connections.first(where: { $0.id == route.id }),
+            row.revision == route.revision else { return changed }
+      selection = row.selection
+    } else {
+      guard harness == .opencode, case .string(let version)? = controls["connectionKeyVersion"] else { return changed }
+      if model.hasPrefix("opencode/daex-") {
+        guard controls["openCodeSelection"] == nil, let parts = openCodeRegistryParts(model),
+              let row = ApiConnectionsStore.shared.connections.first(where: { parts.source == "daex-\($0.id)" }),
+              row.openCodeConsole != true, row.revision == version else { return changed }
+        selection = row.selection
+      } else {
+        guard case .object(let pin)? = controls["openCodeSelection"],
+              case .string(let source)? = pin["source"], case .string(let id)? = pin["id"],
+              id.hasPrefix("api:"), pin["keyVersion"] == .string(version) else { return changed }
+        selection = ConnectionSelection(source: source, id: id, keyVersion: version)
+        guard selection.isOpenCodeSelection, pin == selection.wireFields.mapValues(RemoteJSONValue.string) else { return changed }
+      }
+    }
+    let target = ConnectionTarget(machineKey: IntegrationWhereScope.cloudKey, harness: harness)
+    let choice = NewChatConnectionChoice(target: target, selection: selection)
+    if let original, original.choice != choice || !original.modelId.utf8.elementsEqual(model.utf8)
+        || original.presetId != saved.presetId || original.cli != saved.cli { return changed }
+    return connectionIssue(NewChatConnectionLaunch(
+      provider: provider, modelId: model, cli: saved.cli, presetId: saved.presetId, instanceId: nil, credentialId: nil,
+      cloudKeyVersion: nil, disableAutomaticApiKey: false, choice: choice
+    ))
+  }
+
+  private func runStart(_ launchId: String, body: RemoteJSONValue, using sync: SyncService, retry: Bool = false) async {
     // One start per launch at a time: two cards retrying it would upload and
     // drop each other's files.
     guard !startingLaunchIds.contains(launchId) else { return }
@@ -863,6 +1065,15 @@ final class AccountCloudLaunchStore: ObservableObject {
     defer { startingLaunchIds.remove(launchId) }
     let generation = accountGeneration
     let maybeMade = startsMaybeMade.contains(launchId)
+    let saved = retry ? SavedConnectionStart(body) : nil
+    if saved?.needsCheck == true {
+      await ApiConnectionsStore.shared.load(using: sync, force: true)
+      guard generation == accountGeneration else { return }
+      if saved?.automaticKey == true, !hasCurrentAccountSignIns {
+        await loadCatalogIfNeeded(using: sync)
+        guard generation == accountGeneration else { return }
+      }
+    }
     guard let client = await sync.cloudServerClient() else {
       patch(launchId) {
         $0.startError = sync.cloudSignInProblem("start a chat on \(Brand.cloudName)")
@@ -870,6 +1081,7 @@ final class AccountCloudLaunchStore: ObservableObject {
       }
       return
     }
+    guard generation == accountGeneration else { return }
     // Each file goes once; a failed upload stops here and Retry sends the rest.
     while let file = pendingFiles[launchId]?.first {
       do {
@@ -890,6 +1102,16 @@ final class AccountCloudLaunchStore: ObservableObject {
       }
     }
     pendingFiles[launchId] = nil
+    // Recheck the frozen payer after file uploads, immediately before send.
+    let launch = entries.first(where: { $0.launchId == launchId })?.connectionLaunch
+    let replayIssue = retry ? connectionRetryIssue(saved, original: launch) : nil
+    if let issue = replayIssue ?? launch.flatMap({ connectionIssue($0) }) {
+      patch(launchId) {
+        $0.startError = issue
+        $0.startNeverReached = !maybeMade
+      }
+      return
+    }
     do {
       let record = try await client.startLaunch(body)
       guard generation == accountGeneration else { return }
@@ -998,7 +1220,22 @@ final class AccountCloudLaunchStore: ObservableObject {
   }
 
   func switchModel(_ launchId: String, provider: String, modelId: String, label: String, expectedCloudKeyVersion: CloudKeyVersion? = nil, using sync: SyncService) async throws {
-    let previous = entries.first { $0.launchId == launchId }?.record
+    let entry = entries.first { $0.launchId == launchId }
+    let previous = entry?.record
+    let cli = entry?.kind == "cli" || previous?.kind == "cli"
+    // The switch endpoint cannot pin an OpenCode connection or a CLI key.
+    // A new launch can carry those choices through setup and retry.
+    if modelId.hasPrefix("opencode/daex-") || ApiConnectionValidation.openCodeConsoleModelSource(modelId) != nil
+        || (cli && expectedCloudKeyVersion != nil) {
+      throw NSError(domain: "ADE", code: 46, userInfo: [
+        NSLocalizedDescriptionKey: "Start a new session to choose this API key."
+      ])
+    }
+    if expectedCloudKeyVersion == nil, !cli, provider == "claude" || provider == "codex" {
+      throw NSError(domain: "ADE", code: 46, userInfo: [
+        NSLocalizedDescriptionKey: "Choose an API key to use this model on \(Brand.cloudName)."
+      ])
+    }
     let generation = accountGeneration
     guard let client = await sync.cloudServerClient() else { throw URLError(.notConnectedToInternet) }
     guard generation == accountGeneration else { throw CancellationError() }
@@ -1018,8 +1255,10 @@ final class AccountCloudLaunchStore: ObservableObject {
       entry.modelId = modelId
       entry.provider = provider
       Self.take(record, into: &entry)
-      // Retry should also use the switched request when the server returned it.
-      if record.request != nil { entry.body = nil }
+      // Only the server's switched request can now be retried. Never send
+      // the old payer when the switch response omitted the new request.
+      entry.body = nil
+      entry.connectionLaunch = nil
     }
     connectWhenReady(using: sync)
     poll(using: sync)
@@ -1068,6 +1307,7 @@ final class AccountCloudLaunchStore: ObservableObject {
   private static func moveToFreeModel(_ model: CloudLaunchSignIn.FreeModel, into entry: inout Entry) {
     let freeProvider = "opencode"
     entry.modelId = model.modelId
+    entry.connectionLaunch = nil
     if entry.record?.modelId == model.modelId {
       entry.body = nil
       entry.provider = entry.record?.provider ?? freeProvider
@@ -1077,6 +1317,16 @@ final class AccountCloudLaunchStore: ObservableObject {
     if case .object(var fields)? = entry.record?.request ?? entry.body, case .object(var chat)? = fields["chat"] {
       chat["provider"] = .string(freeProvider)
       chat["modelId"] = .string(model.modelId)
+      for field in ["credentialId", "expectedCloudKeyVersion", "cloudKeyVersion", "automaticCloudKey"] { chat[field] = nil }
+      if case .object(var launch)? = fields["launch"], case .object(var args)? = launch["chat"],
+         case .object(var create)? = args["create"] {
+        for field in ["credentialId", "connectionKeyVersion", "openCodeSelection", "cloudKeyVersion", "instanceId", "presetId", "disableAutomaticApiKey"] {
+          create[field] = nil
+        }
+        args["create"] = .object(create)
+        launch["chat"] = .object(args)
+        fields["launch"] = .object(launch)
+      }
       fields["chat"] = .object(chat)
       entry.body = .object(fields)
     }

@@ -400,7 +400,8 @@ extension WorkChatSessionView {
     let modelId = chatSummaryContext.currentModelId
     // The offer for this model stays while its list is read again.
     if modelUpgradeOffer?.fromModelId != modelId { modelUpgradeOffer = nil }
-    guard canSwitchChatModel, let load = loadModelUpgradeCandidates, !modelId.isEmpty,
+    // A chat on a Custom harness or a saved API connection runs that one's own models.
+    guard canSwitchChatModel, !chatSummaryContext.runsHarness, let load = loadModelUpgradeCandidates, !modelId.isEmpty,
           workModelNewerVersionName(modelId) != nil else {
       modelUpgradeOffer = nil
       return

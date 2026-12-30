@@ -25,38 +25,62 @@ struct WorkComposerSuggestionStrip: View {
   var body: some View {
     if controller.isVisible {
       VStack(alignment: .leading, spacing: 0) {
-        if controller.suggestions.isEmpty {
+        if let notice = controller.modelNotice {
+          HStack(spacing: 8) {
+            Text(notice)
+              .font(.footnote)
+              .foregroundStyle(ADEColor.textSecondary)
+              .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+            Button("Retry", action: controller.retryModels)
+              .font(.footnote.weight(.semibold))
+              .buttonStyle(.borderless)
+              .accessibilityLabel("Retry loading models")
+          }
+          .padding(.horizontal, 12)
+          .padding(.vertical, 8)
+        }
+        if controller.suggestions.isEmpty && controller.isLoading {
           header(title: fallbackTitle, symbol: fallbackSymbol, accent: ADEColor.textMuted, showsProgress: true)
           loadingRow
-        } else {
-          ScrollView {
-            LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
-              ForEach(Array(groups.enumerated()), id: \.element.section) { index, group in
-                Section {
-                  ForEach(group.rows) { suggestion in
-                    Button {
-                      controller.commit(suggestion)
-                    } label: {
-                      if suggestion.modelId != nil {
-                        modelRow(suggestion)
-                      } else {
-                        row(suggestion)
+        } else if !controller.suggestions.isEmpty {
+          ScrollViewReader { proxy in
+            ScrollView {
+              LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
+                ForEach(Array(groups.enumerated()), id: \.element.section) { index, group in
+                  Section {
+                    ForEach(group.rows) { suggestion in
+                      Button {
+                        controller.commit(suggestion)
+                      } label: {
+                        if suggestion.modelId != nil {
+                          modelRow(suggestion)
+                        } else {
+                          row(suggestion)
+                        }
                       }
+                      .buttonStyle(.plain)
+                      .disabled(suggestion.modelBlocked)
+                      .background(controller.highlightedId == suggestion.id ? ADEColor.accent.opacity(0.14) : Color.clear)
+                      .accessibilityAddTraits(controller.highlightedId == suggestion.id ? .isSelected : [])
+                      .id(suggestion.id)
                     }
-                    .buttonStyle(.plain)
+                    if let hidden = controller.hiddenAtCounts[group.section], hidden > 0 {
+                      moreRow(section: group.section, count: hidden)
+                    }
+                  } header: {
+                    header(
+                      title: group.section.title,
+                      symbol: group.section.symbolName,
+                      accent: accent(for: group.section),
+                      showsProgress: index == 0 && controller.isLoading
+                    )
                   }
-                  if let hidden = controller.hiddenAtCounts[group.section], hidden > 0 {
-                    moreRow(section: group.section, count: hidden)
-                  }
-                } header: {
-                  header(
-                    title: group.section.title,
-                    symbol: group.section.symbolName,
-                    accent: accent(for: group.section),
-                    showsProgress: index == 0 && controller.isLoading
-                  )
                 }
               }
+            }
+            .onChange(of: controller.highlightedId) { _, id in
+              if let id { proxy.scrollTo(id, anchor: .center) }
             }
           }
           .scrollIndicators(.hidden)
@@ -169,7 +193,7 @@ struct WorkComposerSuggestionStrip: View {
   /// the harness it runs through with that harness's mark, and the thinking
   /// level a new chip starts on.
   private func modelRow(_ suggestion: WorkComposerSuggestion) -> some View {
-    let entry = suggestion.modelId.flatMap { WorkModelMentionDirectory.shared.entry(for: $0) }
+    let entry = suggestion.modelId.flatMap { controller.modelDirectory.entry(for: $0) }
     let harness = entry?.provider ?? ""
     return HStack(spacing: 10) {
       WorkProviderLogo(provider: entry?.brandKey, fallbackSymbol: "cpu", tint: ADEColor.purpleAccent, size: 28)
@@ -177,8 +201,9 @@ struct WorkComposerSuggestionStrip: View {
       VStack(alignment: .leading, spacing: 2) {
         Text(suggestion.title)
           .font(.footnote.weight(.semibold))
-          .foregroundStyle(ADEColor.textPrimary)
+          .foregroundStyle(suggestion.modelBlocked ? ADEColor.textSecondary : ADEColor.textPrimary)
           .lineLimit(1)
+          .truncationMode(.middle)
         if let subtitle = suggestion.subtitle, !subtitle.isEmpty {
           HStack(spacing: 4) {
             if !harness.isEmpty {
@@ -199,7 +224,12 @@ struct WorkComposerSuggestionStrip: View {
         }
       }
       Spacer(minLength: 0)
-      if let effort = entry?.defaultEffort {
+      if suggestion.modelBlocked {
+        Image(systemName: "lock")
+          .font(.caption)
+          .foregroundStyle(ADEColor.textMuted)
+          .accessibilityHidden(true)
+      } else if let effort = entry?.defaultEffort {
         let tint = Color(uiColor: WorkModelChipStyle.effortTint(effort, tiers: entry?.reasoningTiers ?? []))
         Text(WorkModelMentionDetector.effortLabel(effort))
           .font(.caption2.weight(.semibold))
@@ -303,6 +333,8 @@ struct WorkComposerSuggestionStrip: View {
     case .commands: kind = "Command"
     }
     let subtitle = suggestion.subtitle.map { ", \($0)" } ?? ""
-    return "\(kind): \(suggestion.title)\(subtitle)"
+    let effort = suggestion.modelBlocked ? nil : suggestion.modelId.flatMap { controller.modelDirectory.entry(for: $0)?.defaultEffort }
+    let thinking = effort.map { ", \(WorkModelMentionDetector.effortLabel($0)) thinking" } ?? ""
+    return "\(kind): \(suggestion.title)\(subtitle)\(thinking)"
   }
 }

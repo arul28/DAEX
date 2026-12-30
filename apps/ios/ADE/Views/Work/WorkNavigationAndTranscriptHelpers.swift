@@ -682,7 +682,7 @@ private func collapseDuplicatedStreamPunctuation(in input: String) -> String {
 
 func workSessionPreviewText(_ rawPreview: String?) -> String? {
   guard let rawPreview else { return nil }
-  let trimmed = collapseDuplicatedWorkStreamTextIfNeeded(rawPreview)
+  let trimmed = collapseDuplicatedWorkStreamTextIfNeeded(WorkMentionConnection.preview(rawPreview))
     .trimmingCharacters(in: .whitespacesAndNewlines)
   return trimmed.isEmpty ? nil : trimmed
 }

@@ -1139,6 +1139,8 @@ func workChatTranscriptRowRevision(
 /// between `nil` and non-`nil` always invalidates `Equatable`.
 final class WorkChatSessionActions {
   var onReviewCloudKey: (() -> Void)?
+  var onUndoHeldModel: (() -> Void)?
+  var onOpenCloudCliDraft: (() -> Void)?
   var onOpenLane: (() -> Void)?
   var onSend: @MainActor (String, [WorkChatInputAttachment], WorkActiveSendMode) async -> Bool
   var onSendWithCompaction: (@MainActor (String, [WorkChatInputAttachment], WorkActiveSendMode, Bool) async -> Bool)?
@@ -1176,6 +1178,8 @@ final class WorkChatSessionActions {
   var onDispatchSteerInterrupt: (@MainActor (String) async -> Void)?
   var onMoveSteer: (@MainActor (String, Int) async -> Void)?
   var onSelectModel: @MainActor (String, String?) async -> Bool
+  /// The same pick on another account or key of the chat's computer.
+  var onSelectPayer: @MainActor (String, String?, WorkPayerChange) async -> Bool = { _, _, _ in false }
   /// Turn ads on (DAEX Free Models): true once the stopped message may go.
   var onTurnFreeModelAdsOn: @MainActor () async -> Bool = { false }
   var onSelectRuntimeMode: @MainActor (String) async -> Bool
@@ -1419,6 +1423,8 @@ final class WorkChatSessionActions {
     if onWakeCloudComputer != nil { mask |= 1 << 50 }
     if onMakeLead != nil { mask |= 1 << 51 }
     if onOpenChildSession != nil { mask |= 1 << 52 }
+    if onOpenCloudCliDraft != nil { mask |= 1 << 53 }
+    if onUndoHeldModel != nil { mask |= 1 << 54 }
     return mask
   }
 }
@@ -1584,6 +1590,7 @@ struct WorkChatSessionView: View, Equatable {
   /// Set while the chat's ADE Cloud computer is not awake: the picker lists
   /// ADE Cloud's models instead of asking a machine the chat is not on.
   var modelPickerCloudCatalog: CloudModelCatalog? = nil
+  var modelPickerTargetKey: String? = nil
   /// Target project on the workspace owner for `chat.modelCatalog` when this
   /// chat belongs to a different project/checkout than the open tab (or while
   /// an account project is focused). Nil for personal chats, remote-machine
@@ -1798,6 +1805,20 @@ struct WorkChatSessionView: View, Equatable {
   @State var pickedCopilotTiers: (String, String?)? = nil
   @State var toolActivitySheet: WorkToolActivitySheetSelection?
   @State var modelUpdateInFlight = false
+  private struct ModelPick {
+    let scope: [String?]
+    let chat: WorkOpenChatPayer?
+    let model: WorkModelOption
+    let provider: String
+    let change: WorkPayerChange
+    let effort: String
+    let fast: Bool
+    let tiers: (String, String?)?
+  }
+
+  @State private var pickGeneration = 0
+  @State private var retryPick: ModelPick?
+  @State private var pickFailure: String?
   /// A newer version of the chat's model its machine runs (ADE-300), and
   /// that machine's models, read with it. Only suggested: an open chat keeps
   /// its model until the person switches.
@@ -2152,6 +2173,7 @@ struct WorkChatSessionView: View, Equatable {
           lhs.cloudBillingFailure == rhs.cloudBillingFailure,
           lhs.resolvedSessionStatus == rhs.resolvedSessionStatus,
           lhs.modelPickerCloudCatalog == rhs.modelPickerCloudCatalog,
+          lhs.modelPickerTargetKey == rhs.modelPickerTargetKey,
           lhs.modelPickerCatalogProject == rhs.modelPickerCatalogProject,
           lhs.lanesRenderSignature == rhs.lanesRenderSignature,
           lhs.lanes.count == rhs.lanes.count,
@@ -2269,6 +2291,12 @@ struct WorkChatSessionView: View, Equatable {
   var isStreamingTurn: Bool { frame?.isStreamingTurn ?? false }
 
   private func handleSessionIdChange() {
+    pickGeneration &+= 1
+    modelUpdateInFlight = false
+    retryPick = nil
+    pickFailure = nil
+    pickedCopilotTiers = nil
+    modelPickerRequest = nil
     handoffSendGate.answer(.cancel)
     providerLoginAnswer = nil
   }
@@ -2782,6 +2810,127 @@ struct WorkChatSessionView: View, Equatable {
     )
   }
 
+  /// Where the picker reads the accounts and keys this chat can move to. Nil
+  /// for a side chat, which stays on its main chat's, and for a computer that
+  /// can't answer: a pick then changes the model only.
+  private var openChatPayersSync: SyncService? {
+    guard !chatSummaryContext.isSideChat, modelPickerCloudCatalog == nil, !isPersonalChat || !modelPickerUsesPersonalScope,
+          providerSignInHost?.providerAccountsConnected == true,
+          pickerHostKey == pickerMachineKey else { return nil }
+    return syncServiceReference.service
+  }
+
+  private var pickerHostKey: String? {
+    (providerSignInHost as? MachineConnection)?.machineKey ?? syncServiceReference.service?.workspaceMachineKey
+  }
+
+  private var pickerMachineKey: String? { modelPickerTargetKey ?? pickerHostKey }
+
+  private var pickerScope: [String?] {
+    [session.id, pickerMachineKey, AccountService.shared.identity?.userId]
+  }
+
+  /// A retry is a new press on the same choice, never a lookup of a new default.
+  private func applyPick(_ pick: ModelPick, payers: WorkPayerModel) {
+    guard !modelUpdateInFlight else {
+      // Two taps can arrive before SwiftUI disables the rows. Don't queue
+      // a billing change behind the first one or lose the second choice.
+      retryPick = pick
+      pickFailure = "Still applying the first change."
+      return
+    }
+    retryPick = nil
+    let option = pick.model
+    guard pick.scope == pickerScope else {
+      pickFailure = "Computer or account changed. Choose again."
+      return
+    }
+    let change: WorkPayerChange
+    if let payer = option.payer {
+      if payers.reading || payers.place == nil {
+        retryPick = pick
+        pickFailure = "Checking accounts and keys. Try again shortly."
+        return
+      }
+      guard payers.openChat != nil, payers.place?.fleetKey == pickerMachineKey,
+            let current = payers.harness(payer.harness, cli: false)?.option(payer.selection),
+            current.selection == payer.selection, current.stop == nil,
+            let fresh = payers.change(to: current, modelId: option.id),
+            fresh == pick.change || (fresh == .model && payers.openChat?.selection == current.selection) else {
+        pickFailure = "Account or key changed. Choose again."
+        return
+      }
+      // A successful switch followed by a failed setting only needs that setting.
+      change = fresh
+    } else {
+      guard pick.chat == payers.openChat, payers.change(to: nil, modelId: option.id) == pick.change else {
+        pickFailure = "Chat changed. Choose the model again."
+        return
+      }
+      change = pick.change
+    }
+    pickFailure = nil
+    modelUpdateInFlight = true
+    let generation = pickGeneration
+    Task { @MainActor in
+      guard generation == pickGeneration else { return }
+      defer { if generation == pickGeneration { modelUpdateInFlight = false } }
+      @MainActor func failed() {
+        guard generation == pickGeneration else { return }
+        if retryPick == nil { retryPick = pick }
+        pickFailure = errorMessage ?? "Couldn’t apply this change."
+      }
+      let sameModel = pick.provider == chatSummaryContext.provider
+        && workModelIdsEquivalent(option.id, chatSummaryContext.currentModelId)
+      if change != .model {
+        guard await actions.onSelectPayer(option.id, pick.provider, change) else {
+          failed()
+          return
+        }
+        guard generation == pickGeneration else { return }
+        modelUpgradeHandPicked = nil
+      } else if !sameModel {
+        noteModelHandPicked(option.id)
+        guard await onSelectModel(option.id, pick.provider) else {
+          guard generation == pickGeneration else { return }
+          modelUpgradeHandPicked = nil
+          failed()
+          return
+        }
+      } else if pick.effort == chatSummaryContext.reasoningEffort, pick.fast == chatSummaryContext.effectiveFastMode {
+        dismissModelUpgradeOffer()
+      }
+      guard generation == pickGeneration, !Task.isCancelled, option.payer?.kind != .api else { return }
+      if pick.effort != chatSummaryContext.reasoningEffort {
+        await onSelectEffort(pick.effort)
+        if errorMessage != nil {
+          failed()
+          return
+        }
+      }
+      guard generation == pickGeneration, !Task.isCancelled else { return }
+      if pick.fast != chatSummaryContext.effectiveFastMode, !(await onSelectCodexFastMode(pick.fast)) {
+        failed()
+        return
+      }
+      guard generation == pickGeneration, !Task.isCancelled else { return }
+      if let tiers = pick.tiers,
+         tiers.0 != chatSummaryContext.copilotContextTier || tiers.1 != chatSummaryContext.copilotAutoTier,
+         !(await onSelectCopilotTiers(tiers.0, tiers.1)) {
+        failed()
+      }
+    }
+  }
+
+  private var wakeForPayerChange: (() -> Void)? {
+    guard !chatSummaryContext.isSideChat, modelPickerCloudCatalog != nil || answersWakeCloudComputer else { return nil }
+    if let onWakeCloudComputer { return onWakeCloudComputer }
+    guard answersWakeCloudComputer, let sync = syncServiceReference.service else { return nil }
+    return { [sessionId = session.id] in
+      Task { await sync.wakeSavedCloudChatComputer(sessionId: sessionId, reason: .userButton) }
+    }
+  }
+
   /// The chat's own machine for every model picker opened from this chat.
   var modelPickerMachine: WorkFreeModelsMachine {
     isPersonalChat
@@ -2825,7 +2974,7 @@ struct WorkChatSessionView: View, Equatable {
     // Existing chats accept messages while live, and can still accept them
     // during reconnects when desktop advertised chat.send as queueable. Pending
     // input is gated separately so the host receives a structured answer.
-    sendBlockedReason == nil && composerInputGate.canSend
+    !modelUpdateInFlight && sendBlockedReason == nil && composerInputGate.canSend
   }
 
   /// True while this chat's link is actively reconnecting or offline (excluding
@@ -4519,6 +4668,11 @@ struct WorkChatSessionView: View, Equatable {
             adsOff: adsOffModelId != nil
           )
           .equatable()
+          .environment(\.workMentionDestination, WorkMentionDestination.chat(
+            sync: syncServiceReference.service, host: providerSignInHost, sessionId: session.id,
+            project: modelPickerCatalogProject, personal: isPersonalChat || modelPickerUsesPersonalScope,
+            cloudCatalog: modelPickerCloudCatalog
+          ))
           .workComposerHidden(hasPendingInputGate)
           .onChange(of: hasPendingInputGate) { _, hidden in
             if hidden { composerDraftRef.state?.isFocused = false }
@@ -4964,6 +5118,24 @@ struct WorkChatSessionView: View, Equatable {
 
   @ViewBuilder
   private func billingActions(_ reason: WorkBillingFailure) -> some View {
+    if let undo = actions.onUndoHeldModel {
+      Button(action: undo) {
+        Text("Undo pick").frame(minHeight: 44).contentShape(Rectangle())
+      }
+    }
+    if reason == .subscription, let open = actions.onOpenCloudCliDraft {
+      Button {
+        composerDraftRef.state?.flushDraft()
+        open()
+      } label: {
+        Text("New CLI draft").frame(minHeight: 44).contentShape(Rectangle())
+      }
+    }
+    if let wakeForPayerChange {
+      Button(action: wakeForPayerChange) {
+        Text("Wake computer").frame(minHeight: 44).contentShape(Rectangle())
+      }
+    }
     if reason != .subscription, let review = actions.onReviewCloudKey {
       Button(action: review) {
         Text("Provider settings").frame(minHeight: 44).contentShape(Rectangle())
@@ -5500,88 +5672,85 @@ struct WorkChatSessionView: View, Equatable {
         .sheet(item: $modelPickerRequest) { request in
           let currentModelId = chatSummaryContext.currentModelId
           let pickerMachine = modelPickerMachine
-          WorkModelPickerSheet(
-            currentModelId: currentModelId,
-            currentProvider: chatSummaryContext.provider,
-            initialProvider: request.provider,
-            preferNonFreeDefault: request.preferNonFreeDefault,
-            // The chat's own agent and effort: a model picked here but not
-            // yet taken by the chat does not change them.
-            messageActions: composerDraftRef.state.map { draft in
-              AnyView(WorkMessageActionsMenuButton(
-                provider: chatSummaryContext.provider,
-                effort: chatSummaryContext.reasoningEffort,
-                // A side chat is a read-only helper: Ultrathink only (as on desktop).
-                ultrathinkOnly: chatSummaryContext.isSideChat,
-                readsUltrathink: workModelReadsUltrathink(
-                  runsHarness: chatSummaryContext.runsHarness,
-                  modelId: chatSummaryContext.currentModelId
-                ),
-                draftState: draft
-              ))
-            },
-            currentReasoningEffort: chatSummaryContext.reasoningEffort,
-            currentCodexFastMode: chatSummaryContext.effectiveFastMode,
-            fastModeAllowed: chatSummaryContext.fastModeAllowed,
-            lanes: lanes,
-            commandScope: (isPersonalChat || modelPickerUsesPersonalScope) ? .personal : .project,
-            personalMachineKey: personalMachineKey,
-            catalogProject: (isPersonalChat || modelPickerUsesPersonalScope) ? nil : modelPickerCatalogProject,
-            isBusy: modelUpdateInFlight,
-            // A side chat stays on its main chat's provider (the brain refuses
-            // any other): offer only that provider's models.
-            runtimeProviderLock: chatSummaryContext.isSideChat ? chatSummaryContext.provider : nil,
-            currentCopilotContextTier: chatSummaryContext.copilotContextTier,
-            currentCopilotAutoTier: chatSummaryContext.copilotAutoTier,
-            copilotAutoTierPending: chatSummaryContext.copilotAutoTierPending,
-            onSelectCopilotTiers: { context, auto in pickedCopilotTiers = (context, auto) },
-            cloudCatalog: modelPickerCloudCatalog,
-            restingCloudChatId: modelPickerCloudCatalog == nil ? nil : session.id,
-            // The chat's own machine: both the catalog and free models come from
-            // the chat's computer, never the focused tab's computer (`ADE-IOS-45`).
-            freeModelsMachine: pickerMachine,
-            catalogMachine: pickerMachine,
-            adeFreeModelsBlockedInChat: workChatReportsToParent(
-              spawnKind: chatSummaryContext.spawnKind,
-              parentSessionId: chatSummaryContext.orchestrationParentSessionId
-            ),
-            onSelect: { option, pickedReasoning, pickedProvider, pickedFastMode in
-              Task { @MainActor in
-                modelUpdateInFlight = true
-                defer { modelUpdateInFlight = false }
-                let wasCurrentModel = workModelIdsEquivalent(option.id, currentModelId)
-                if !wasCurrentModel {
-                  // An older version picked by hand turns its newer-version pair down.
-                  noteModelHandPicked(option.id)
-                  // A change the machine refused is no answer.
-                  if await !onSelectModel(option.id, pickedProvider) { modelUpgradeHandPicked = nil }
-                } else if (pickedReasoning ?? "") == chatSummaryContext.reasoningEffort,
-                          pickedFastMode == chatSummaryContext.effectiveFastMode {
-                  // The current older version picked again, no setting changed:
-                  // the same answer, with no model update to send. The picker
-                  // also reports effort and Fast changes; those decline nothing.
-                  dismissModelUpgradeOffer()
-                }
-                guard !Task.isCancelled else { return }
-                let currentReasoning = chatSummaryContext.reasoningEffort
-                let nextReasoning = pickedReasoning ?? ""
-                if nextReasoning != currentReasoning {
-                  await onSelectEffort(nextReasoning)
-                }
-                guard !Task.isCancelled else { return }
-                if chatSummaryContext.effectiveFastMode != pickedFastMode {
-                  _ = await onSelectCodexFastMode(pickedFastMode)
-                }
-                guard !Task.isCancelled else { return }
-                // Apply Copilot's tiers only when they differ from what the chat already runs on.
-                if let picked = pickedCopilotTiers,
-                   picked.0 != chatSummaryContext.copilotContextTier || picked.1 != chatSummaryContext.copilotAutoTier {
-                  _ = await onSelectCopilotTiers(picked.0, picked.1)
-                }
+          WorkOpenChatPayers(
+            sync: openChatPayersSync, sessionId: session.id,
+            // The same computer as `host`: its own link, or the workspace's.
+            machineKey: pickerMachineKey,
+            machineName: providerSignInMachineName, host: providerSignInHost
+          ) { payers in
+            WorkModelPickerSheet(
+              currentModelId: currentModelId,
+              currentProvider: chatSummaryContext.provider,
+              initialProvider: request.provider,
+              preferNonFreeDefault: request.preferNonFreeDefault,
+              // The chat's own agent and effort: a model picked here but not
+              // yet taken by the chat does not change them.
+              messageActions: composerDraftRef.state.map { draft in
+                AnyView(WorkMessageActionsMenuButton(
+                  provider: chatSummaryContext.provider,
+                  effort: chatSummaryContext.reasoningEffort,
+                  // A side chat is a read-only helper: Ultrathink only (as on desktop).
+                  ultrathinkOnly: chatSummaryContext.isSideChat,
+                  readsUltrathink: workModelReadsUltrathink(
+                    runsHarness: chatSummaryContext.runsHarness,
+                    modelId: chatSummaryContext.currentModelId
+                  ),
+                  draftState: draft
+                ))
+              },
+              currentReasoningEffort: chatSummaryContext.reasoningEffort,
+              currentCodexFastMode: chatSummaryContext.effectiveFastMode,
+              fastModeAllowed: chatSummaryContext.fastModeAllowed,
+              lanes: lanes,
+              commandScope: (isPersonalChat || modelPickerUsesPersonalScope) ? .personal : .project,
+              personalMachineKey: personalMachineKey,
+              catalogProject: (isPersonalChat || modelPickerUsesPersonalScope) ? nil : modelPickerCatalogProject,
+              isBusy: modelUpdateInFlight,
+              // A side chat stays on its main chat's provider (the brain refuses
+              // any other): offer only that provider's models.
+              runtimeProviderLock: chatSummaryContext.isSideChat ? chatSummaryContext.provider : nil,
+              currentCopilotContextTier: chatSummaryContext.copilotContextTier,
+              currentCopilotAutoTier: chatSummaryContext.copilotAutoTier,
+              copilotAutoTierPending: chatSummaryContext.copilotAutoTierPending,
+              onSelectCopilotTiers: { context, auto in pickedCopilotTiers = (context, auto) },
+              cloudCatalog: modelPickerCloudCatalog,
+              restingCloudChatId: modelPickerCloudCatalog == nil ? nil : session.id,
+              onWakeForPayerChange: wakeForPayerChange,
+              // The chat's own machine: both the catalog and free models come from
+              // the chat's computer, never the focused tab's computer (`ADE-IOS-45`).
+              freeModelsMachine: pickerMachine,
+              catalogMachine: pickerMachine,
+              adeFreeModelsBlockedInChat: workChatReportsToParent(
+                spawnKind: chatSummaryContext.spawnKind,
+                parentSessionId: chatSummaryContext.orchestrationParentSessionId
+              ),
+              payers: payers,
+              existingCloudChat: providerSignInIsAdeCloud || modelPickerCloudCatalog != nil,
+              selectionFailure: pickFailure,
+              retryLabel: retryPick.map { pick in
+                [pick.model.payer?.label, pick.model.displayName].compactMap { $0 }.joined(separator: " · ")
+              },
+              retrySelection: retryPick.map { pick in
+                { applyPick(pick, payers: payers) }
+              },
+              onSelect: { option, effort, provider, fast in
+                let tiers = pickedCopilotTiers
                 pickedCopilotTiers = nil
+                guard let change = payers.change(to: option.payer, modelId: option.id) else {
+                  retryPick = nil
+                  pickFailure = "Couldn’t verify this account or key. Choose again."
+                  return
+                }
+                let pick = ModelPick(
+                  scope: pickerScope, chat: payers.openChat, model: option, provider: provider, change: change,
+                  effort: effort ?? "", fast: fast, tiers: tiers
+                )
+                applyPick(pick, payers: payers)
               }
-            }
-          )
+            )
+          }
+          // Never leave a sleeping computer's picker attached to stale live payers.
+          .id(pickerScope + [openChatPayersSync == nil ? "offline" : "live"])
         }
         .sheet(item: $toolActivitySheet) { selection in
           let tools = toolActivityGroup(for: selection)
@@ -6180,6 +6349,7 @@ private struct WorkChatComposerDraftInput: View {
   @Environment(\.workChatAttachIssue) private var onAttachIssue
   @Environment(\.workChatAttachGitHubIssue) private var onAttachGitHubIssue
   @Environment(\.workChatComposerMachineName) private var machineName
+  @Environment(\.workMentionDestination) private var mentionDestination
   @Environment(\.workChatComposerLaneMove) private var laneMove
   @Environment(\.verticalSizeClass) private var verticalSizeClass
   let draftRef: WorkComposerDraftRef
@@ -6776,6 +6946,9 @@ private struct WorkChatComposerDraftInput: View {
         activeSendMode = activeSendCapability.defaultMode
       }
       configureSuggestionController()
+    }
+    .onChange(of: mentionDestination, initial: true) { _, next in
+      suggestionController.bindModels(to: next, using: syncService)
     }
     .onChange(of: laneId) { _, _ in configureSuggestionController() }
     .onChange(of: chatSummary.offersSideChat) { _, _ in configureSuggestionController() }

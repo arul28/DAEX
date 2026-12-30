@@ -127,8 +127,9 @@ struct HubInlineComposer: View {
   @State var copilotContextTier: String = "default"
   @State var copilotAutoTier: String? = nil
   @State var sessionMode: WorkNewSessionMode = .chat
-  @State private var confirmedCloudKey: [String]?
-  @State private var confirmedGoogleSignIn: [String]?
+  /// The accounts and keys this chat can start on, and the one it does.
+  @StateObject var payers = WorkPayerModel()
+  @StateObject private var mentionSuggestions = WorkComposerSuggestionController()
   /// The person picked Lead for this start (`startChoice` says whether it holds).
   @State var picksLead = false
   /// The catalog option the picker handed us, kept so fast-tier support is read
@@ -226,6 +227,14 @@ struct HubInlineComposer: View {
         _cloudFreeDefaultPick = State(initialValue: free)
         _provider = State(initialValue: "opencode")
         _modelId = State(initialValue: free)
+        _reasoningEffort = State(initialValue: "")
+        _codexFastMode = State(initialValue: false)
+      } else if let payer = live.payer, payer.isApi {
+        // Nor is a saved API connection's model. `onAppearSetup` puts its payer back.
+        restoredProvider = payer.harness.rawValue
+        restoredModelId = live.payerModelId
+        _provider = State(initialValue: restoredProvider)
+        _modelId = State(initialValue: restoredModelId)
         _reasoningEffort = State(initialValue: "")
         _codexFastMode = State(initialValue: false)
       }
@@ -340,6 +349,7 @@ struct HubInlineComposer: View {
   var canStart: Bool {
     !busy
       && !cloudCliBlocked
+      && payerProblem == nil
       && !pickedProjectId.isEmpty
       && (isAutoCreateLane || !selectedLaneId.isEmpty)
       && !modelId.isEmpty
@@ -456,15 +466,19 @@ struct HubInlineComposer: View {
         // Another computer picked: its models, never the connected one's.
         freeModelsMachine: pickedCatalogMachine,
         catalogMachine: pickedCatalogMachine,
+        payers: payers,
         onSelect: { option, pickedReasoning, runtimeProvider, pickedFastMode in
           // The person's pick: saved, and DAEX Cloud's free default leaves it alone.
           modelPickedByPerson = true
           cloudFreeDefaultPick = nil
           selectedModelOption = option
           modelId = option.id
-          provider = sessionMode == .chat
-            ? hubNormalizedChatProvider(runtimeProvider)
-            : workResolveCliProvider(for: option.id, provider: runtimeProvider) ?? runtimeProvider
+          provider = option.isDirectConnectionModel
+            // The model id is the connection's own: only its agent is known.
+            ? runtimeProvider
+            : sessionMode == .chat
+              ? hubNormalizedChatProvider(runtimeProvider)
+              : workResolveCliProvider(for: option.id, provider: runtimeProvider) ?? runtimeProvider
           let nextReasoning = pickedReasoning ?? ""
           if nextReasoning != reasoningEffort { reasoningEffort = nextReasoning }
           if pickedFastMode != codexFastMode { codexFastMode = pickedFastMode }
@@ -556,10 +570,18 @@ struct HubInlineComposer: View {
           onOtherModels: { modelPickerPresented = true }
         )
       }
-      if let issue = cloudRoute.issue {
+      if let problem = payerProblem, problem.fix != .wait || !cloudCliBlocked {
+        WorkPayerNote(
+          problem: problem,
+          onPick: { modelPickerPresented = true },
+          onRetry: { Task { await payers.refresh(payerPlace, host: payerHost, using: syncService, force: true) } },
+          onSettings: { syncService.settingsPresented = true }
+        )
+        .padding(.horizontal, 6)
+      } else if let issue = cloudRoute.issue {
         WorkCloudKeyIssue(
           message: issue, onSwitchModel: { modelPickerPresented = true },
-          onSwitchToCli: provider == "claude" || provider == "codex" ? { sessionMode = .cli } : nil
+          onSwitchToCli: provider == "claude" || provider == "codex" ? switchToCloudCli : nil
         ) {
           cloudLaunches.signInsMayHaveChanged()
           Task { await cloudLaunches.loadCatalogIfNeeded(using: syncService) }
@@ -569,14 +591,18 @@ struct HubInlineComposer: View {
         WorkCloudCliNoteView(
           provider: provider == "codex" ? "codex" : "claude",
           paused: cloudCliBlocked,
-          onSwitchToCli: { sessionMode = .cli },
-          onUseKey: cloudRoute == .chooseKey ? { confirmedCloudKey = cloudKeyScope } : nil,
+          onSwitchToCli: switchToCloudCli,
+          onUseKey: cloudRoute == .chooseKey ? useCloudKeyOnce : nil,
           onSwitchModel: { modelPickerPresented = true }
         )
         .padding(.horizontal, 6)
       } else if let billingNote = cloudBillingNote {
         billingNote
           .padding(.horizontal, 6)
+      }
+      if isExpanded, let payer = payers.shown(provider: provider, modelId: modelId, cli: sessionMode == .cli) {
+        WorkPayerPill(label: payer.label, isAccount: draftPayer?.isAccount == true) { modelPickerPresented = true }
+          .frame(maxWidth: .infinity, alignment: .leading)
       }
       composerCard
     }
@@ -649,9 +675,21 @@ struct HubInlineComposer: View {
     content
     .onChange(of: composerSelection) { _, newValue in
       // DAEX Cloud's free default is DAEX's choice, not the person's.
-      guard !isOnCloudFreeDefault else { return }
+      // Nor is a saved API connection's model: its id means nothing without its key.
+      guard !isOnCloudFreeDefault, draftPayer?.isApi != true else { return }
       WorkComposerPreferences.save(newValue)
     }
+    .modifier(WorkPayerSync(
+      payers: payers, place: payerPlace, host: payerHost, sync: syncService,
+      provider: provider, modelId: modelId, cli: sessionMode == .cli, projectId: pickedProjectId,
+      holds: isSending || isOnCloudFreeDefault,
+      onModel: useCloudModel(provider:modelId:),
+      onDefaultsKnown: pickCloudModelIfNeeded
+    ))
+    .onChange(of: mentionDestination, initial: true) { _, next in
+      mentionSuggestions.bindModels(to: next, using: syncService, payers: payers)
+    }
+    .onChange(of: payers.payer) { _, _ in rememberLiveSelection() }
     // ADE Cloud runs its own models: picked, it moves to one it runs (its
     // free default first); the account's answer arriving (sign-ins, the model
     // list) or a start ending runs it again, as on the Work screen.
@@ -666,9 +704,7 @@ struct HubInlineComposer: View {
     .onChange(of: modelPickedByPerson) { _, _ in rememberLiveSelection() }
     .onChange(of: adsOffModelId) { _, _ in rememberLiveSelection() }
     .onChange(of: launchIssues.map(\.id)) { _, _ in rememberLiveSelection() }
-    .onChange(of: cloudKeyScope) { _, _ in confirmedCloudKey = nil }
-    .onChange(of: cloudSignInScope) { _, _ in confirmedGoogleSignIn = nil }
-    .task(id: cloudKeyScope) {
+    .task(id: [provider, payerPlace.machineKey ?? ""]) {
       if pickedMachineIsCloud, ["claude", "codex", "antigravity"].contains(provider) {
         await cloudLaunches.loadCatalogIfNeeded(using: syncService)
       }
@@ -711,6 +747,7 @@ struct HubInlineComposer: View {
     .onChange(of: selectedLaneId) { _, _ in rememberLiveSelection() }
     .onChange(of: pickedMachineKey) { _, _ in
       selectedModelOption = nil
+      dropDefaultPayer()
       rememberLiveSelection()
       // Issue links name things on the previous machine (Work's rule).
       launchIssues.removeAll()
@@ -1397,6 +1434,9 @@ struct HubInlineComposer: View {
         }
       },
       accessory: {
+        if !collapsed {
+          WorkComposerSuggestionStrip(controller: mentionSuggestions)
+        }
         if !attachments.isEmpty {
           WorkChatInputAttachmentTray(
             attachments: $attachments,
@@ -1422,6 +1462,7 @@ struct HubInlineComposer: View {
             placeholder: startsNewProject
               ? "What do you want to build?"
               : pickedProjectName.map { "Ask anything about \($0)\u{2026}" } ?? "Ask anything\u{2026}",
+            cloudSuggestions: mentionSuggestions,
             acceptsPastedImages: attachmentsAvailable,
             onPasteImages: { images in
               workChatInputPasteImages(images, into: $attachments, reserved: liveSelection.reservedAttachmentCount)
@@ -1517,6 +1558,7 @@ struct HubInlineComposer: View {
   @MainActor
   private func onAppearSetup() {
     liveSelection.layoutId = layoutId
+    if payers.payer == nil { payers.restore(liveSelection.payer, leftDefault: liveSelection.leftDefaultPayer) }
     if runtimeMode.isEmpty {
       runtimeMode = workDefaultRuntimeMode(provider: provider)
     }
@@ -1608,8 +1650,8 @@ struct HubInlineComposer: View {
       }
       holdsDestination = false
       if started {
-        confirmedCloudKey = nil
-        confirmedGoogleSignIn = nil
+        // The choice was for this chat only.
+        if let base = payers.clear() { useCloudModel(provider: base.provider, modelId: base.modelId) }
         if let remembered { StartOnMemory.remember(remembered.machine, for: remembered.project) }
         liveSelection.accept(submissionId)
       } else {
@@ -1638,7 +1680,7 @@ struct HubInlineComposer: View {
       return false
     }
     let availabilityMode: WorkCursorAvailabilityMode = sessionMode == .cli ? .cli : .chat
-    guard workModelAllowedForAvailabilityMode(modelId: modelId, provider: provider, mode: availabilityMode) else {
+    guard draftPayer?.isApi == true || workModelAllowedForAvailabilityMode(modelId: modelId, provider: provider, mode: availabilityMode) else {
       errorMessage = sessionMode == .cli
         ? "This model is available for chat only. Choose a CLI-capable model."
         : "This model is available for CLI only. Choose a chat-capable model."
@@ -1650,7 +1692,9 @@ struct HubInlineComposer: View {
     let isCloudPeer = syncService.isCloudFleetKey(key)
     let machineName = machineFleet.machine(for: key)?.name ?? "that computer"
 
-    guard await askFreeModelsIfNeeded(submission), !cloudCliBlocked else { return false }
+    guard await askFreeModelsIfNeeded(submission), !cloudCliBlocked, payerIsReady() else { return false }
+    // Fixed here: a later change of the composer or a key never moves this start.
+    let payer = payerFields
     let request: WorkChatStartRequest
     do {
       request = try WorkChatStartRequest.composer(
@@ -1663,11 +1707,12 @@ struct HubInlineComposer: View {
         copilotContextTier: copilotContextTier,
         copilotAutoTier: copilotAutoTier,
         modelOption: selectedModelOption,
-        presetId: nil,
-        credentialId: cloudCredentialId,
-        cloudKeyVersion: selectedCloudKeyVersion,
-        disableAutomaticApiKey: googleSignInForCloudChat,
-        accountId: nil,
+        presetId: payer.presetId,
+        credentialId: payer.credentialId,
+        cloudKeyVersion: payer.cloudKeyVersion,
+        disableAutomaticApiKey: payer.disableAutomaticApiKey,
+        accountId: payer.instanceId,
+        connectionChoice: payer.connectionChoice,
         issues: issues,
         rawText: rawText,
         opener: opener,
@@ -1776,7 +1821,7 @@ struct HubInlineComposer: View {
       machineName: resolved.machine.name
     )
     let target = WorkChatStartTarget(repo: repo)
-    WorkComposerPreferences.save(composerSelection)
+    if draftPayer?.isApi != true { WorkComposerPreferences.save(composerSelection) }
 
     let plan = WorkPhoneLaunchPlan(
       kind: request.cliProvider == nil ? .chat : .cli,
@@ -1938,33 +1983,88 @@ struct HubInlineComposer: View {
 
   /// An ADE Cloud lane computer exists for its one lane: its main checkout is
   /// left out and no new lane is made there.
-  var cloudCredentialId: String? {
-    let entry = pickedAccountCloud ? cloudLaunches.catalog?.providers.first { $0.provider == provider } : nil
-    let credential = workLaunchCredential(modelId, option: selectedModelOption, catalog: entry)
-    return WorkCloudChatRoute.credential(
-      onCloud: pickedMachineIsCloud, provider: provider, cli: sessionMode == .cli, modelCredential: credential,
-      choseKey: confirmedCloudKey == cloudKeyScope, choseGoogle: confirmedGoogleSignIn == cloudSignInScope
+
+  /// The computer this chat starts on, as the account's saved choices name it.
+  var payerPlace: WorkPayerPlace {
+    .current(
+      fleetKey: copyFirst.map { $0.candidate.fleetKey ?? $0.candidate.accountMachineKey }
+        ?? pickedMachineKey ?? syncService.workspaceMachineKey,
+      newCloudComputer: pickedAccountCloud, name: pickedMachineName, sync: syncService
     )
   }
 
-  private var cloudKeyScope: [String] {
-    let version = cloudLaunches.accountSignIns?.launchKeyVersion(provider)?.value ?? ""
-    return cloudSignInScope + [version]
+  private var mentionDestination: WorkMentionDestination {
+    WorkMentionDestination(
+      place: payerPlace, host: payerHost,
+      project: pickedMachineKey == nil ? pickedProject.map { SyncCatalogProject(id: $0.id, rootPath: $0.rootPath) } : nil,
+      cloudCatalog: pickedAccountCloud ? cloudLaunches.catalog : nil
+    )
   }
 
-  // Replacing a Gemini key revokes a one-time key choice. It must never
-  // change a draft the person explicitly chose to send with Google.
-  private var cloudSignInScope: [String] {
-    [AccountService.shared.identity?.userId ?? "", pickedProjectId,
-     pickedMachineKey ?? syncService.workspaceMachineKey ?? "", selectedLaneId,
-     provider, modelId, String(describing: sessionMode)]
+  /// The connection its accounts are read on.
+  private var payerHost: ProviderAccountsHost? {
+    guard !pickedAccountCloud, let key = payerPlace.fleetKey else { return nil }
+    if key == syncService.workspaceMachineKey { return syncService }
+    return machineFleet.connection(for: key)
+  }
+
+  /// The account or key the draft names.
+  var draftPayer: WorkDraftPayer? { payers.current(provider: provider, modelId: modelId) }
+
+  /// Why the draft can't start on its account or key, or nil.
+  var payerProblem: WorkPayerProblem? {
+    payers.problem(
+      provider: provider, modelId: modelId, cli: sessionMode == .cli,
+      automaticKey: pickedMachineIsCloud && cloudCredentialId == "default"
+    )
+  }
+
+  /// Checked again at Send: a key or a switch can change while the composer waits.
+  func payerIsReady() -> Bool {
+    guard let problem = payerProblem else { return true }
+    errorMessage = problem.message
+    return false
+  }
+
+  /// What the next start sends for its account or key.
+  var payerFields: WorkPayerFields {
+    payers.fields(
+      provider: provider, modelId: modelId, presetId: nil, credentialId: cloudCredentialId,
+      cloudKeyVersion: selectedCloudKeyVersion, disableAutomaticApiKey: googleSignInForCloudChat
+    )
+  }
+
+  /// Settings' default is read again for the next computer. A choice of the
+  /// person stays, and says so when it can't be used there.
+  private func dropDefaultPayer() {
+    guard payers.payer?.byPerson == false, let base = payers.clear() else { return }
+    useCloudModel(provider: base.provider, modelId: base.modelId)
+  }
+
+  var cloudCredentialId: String? {
+    let entry = pickedAccountCloud ? cloudLaunches.catalog?.providers.first { $0.provider == provider } : nil
+    return payers.credentialId(
+      provider: provider, modelId: modelId, cli: sessionMode == .cli, onCloud: pickedMachineIsCloud,
+      modelCredential: workLaunchCredential(modelId, option: selectedModelOption, catalog: entry),
+      keyState: cloudKeyState
+    )
+  }
+
+  private func useCloudKeyOnce() {
+    payers.pickNativeKey(provider: provider, modelId: modelId, cli: sessionMode == .cli)
+  }
+
+  /// The plan's CLI, also when a key was chosen or is the default here.
+  private func switchToCloudCli() {
+    if draftPayer?.isKey == true { payers.pickAccount(provider, provider: provider, modelId: modelId) }
+    sessionMode = .cli
   }
 
   var cloudRoute: WorkCloudChatRoute {
     WorkCloudChatRoute.resolve(
       onCloud: pickedMachineIsCloud, provider: provider, credentialId: cloudCredentialId,
-      keyState: cloudKeyState,
-      cli: sessionMode == .cli
+      presetId: draftPayer?.presetId, keyState: cloudKeyState,
+      cli: sessionMode == .cli, accountId: draftPayer?.accountId
     )
   }
 
@@ -1984,26 +2084,21 @@ struct HubInlineComposer: View {
   // account default must never bill a draft shown as using Google.
   var googleSignInForCloudChat: Bool {
     pickedMachineIsCloud && sessionMode == .chat && provider == "antigravity" && cloudCredentialId == nil
-      && (confirmedGoogleSignIn == cloudSignInScope || cloudKeyState != .automatic)
   }
 
   private var cloudBillingNote: WorkCloudChatBillingNote? {
-    guard pickedMachineIsCloud, sessionMode == .chat,
+    guard pickedMachineIsCloud, sessionMode == .chat, draftPayer?.isApi != true,
           ["claude", "codex", "antigravity"].contains(provider) else { return nil }
     let google = provider == "antigravity"
-    let usingKey = cloudCredentialId == "default" || (cloudKeyState == .automatic && !googleSignInForCloudChat)
+    let usingKey = cloudCredentialId == "default"
     guard usingKey || (google && (cloudKeyState == .explicit || cloudKeyState == .automatic)) else { return nil }
     return WorkCloudChatBillingNote(
       provider: provider,
       keyPicked: usingKey,
-      onUseKey: {
-        confirmedGoogleSignIn = nil
-        confirmedCloudKey = cloudKeyScope
-      },
+      onUseKey: useCloudKeyOnce,
       onUsePlan: {
-        confirmedCloudKey = nil
-        if google { confirmedGoogleSignIn = cloudSignInScope }
-        else { sessionMode = .cli }
+        if google { payers.pickAccount("google", provider: provider, modelId: modelId) }
+        else { switchToCloudCli() }
       }
     )
   }
@@ -2036,10 +2131,17 @@ struct HubInlineComposer: View {
   private func pickCloudModelIfNeeded() {
     // Ads off never switches the model by itself: the card offers it.
     guard !adsOffHere else { return }
-    if let free = cloudFreeDefaultModelId {
+    // The account's defaults say whether an API key runs this model: read them
+    // first. `WorkPayerSync` checks again when they are here.
+    let place = payerPlace
+    guard payers.defaultsKnown(at: place) || modelId.isEmpty else { return }
+    // A key the person made the default needs no sign-in, so it gives no reason for a free model.
+    let owner = isOnCloudFreeDefault ? WorkComposerPreferences.load()?.provider ?? "claude" : provider
+    let free = payers.paidDefault(provider: owner, at: place) ? nil : cloudFreeDefaultModelId
+    if let free {
       if NewChatCloudPick.takesFreeDefault(
         free, modelId: modelId, onFreeDefault: isOnCloudFreeDefault, pickedByPerson: modelPickedByPerson,
-        hasHarness: false, busy: busy, sessionMode: sessionMode
+        hasHarness: payers.payer?.byPerson == true || draftPayer.map { !$0.isAccount } == true, busy: busy, sessionMode: sessionMode
       ) {
         // Set before the fields change, so the save on change sees it.
         cloudFreeDefaultPick = free
@@ -2049,7 +2151,7 @@ struct HubInlineComposer: View {
     } else if !busy {
       revertCloudFreeDefault()
     }
-    guard pickedAccountCloud, !busy,
+    guard pickedAccountCloud, !busy, !payers.keepsModel(provider: provider, modelId: modelId, at: place),
           cloudLaunches.catalog?.providers.first(where: { $0.provider == provider })?.models.contains(where: { $0.id == modelId }) != true,
           let pick = cloudLaunches.defaultModel(cli: sessionMode == .cli)
     else { return }
@@ -2124,7 +2226,8 @@ struct HubInlineComposer: View {
       sizeId: $cloudSizeId,
       sizePicked: $cloudSizePicked,
       cloudStore: cloudStore,
-      cloudLaunches: cloudLaunches
+      cloudLaunches: cloudLaunches,
+      onApiConnection: draftPayer?.isApi == true
     )
   }
 
@@ -2425,6 +2528,9 @@ struct HubInlineComposer: View {
     live.cloudFreeDefaultPick = cloudFreeDefaultPick
     live.modelPickedByPerson = modelPickedByPerson
     live.adsOffModelId = adsOffModelId
+    live.payer = payers.payer
+    live.payerModelId = modelId
+    live.leftDefaultPayer = payers.leftDefault
     live.launchIssues = launchIssues
   }
 
@@ -2479,7 +2585,7 @@ private func hubNormalizedChatProvider(_ provider: String) -> String {
 /// Beautify a raw model id for the composer pill (mirrors the new-chat screen's
 /// `prettyNewChatModelName`), preferring the host-known display name.
 private func hubPrettyModelName(_ model: String) -> String {
-  let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
+  let trimmed = workConnectionModelName(model.trimmingCharacters(in: .whitespacesAndNewlines))
   guard !trimmed.isEmpty else { return "Model" }
   if let entry = WorkModelMentionDirectory.shared.entry(for: trimmed) {
     let title = entry.title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2539,6 +2645,10 @@ final class HubComposerLiveSelection: WorkPendingSubmissionStore {
   var modelPickedByPerson = false
   /// The DAEX Free Model a send stopped on because ads are off.
   var adsOffModelId: String?
+  /// The account or key of the draft, and its model when that is the key's own.
+  var payer: WorkDraftPayer?
+  var payerModelId = ""
+  var leftDefaultPayer = false
   var launchIssues: [WorkLaunchIssue] = []
   /// The keyboard is up for the composer: the next pose keeps it up. Off when
   /// the Hub goes away.
@@ -2582,6 +2692,9 @@ final class HubComposerLiveSelection: WorkPendingSubmissionStore {
     cloudFreeDefaultPick = nil
     modelPickedByPerson = false
     adsOffModelId = nil
+    payer = nil
+    payerModelId = ""
+    leftDefaultPayer = false
     launchIssues = []
     isFocused = false
     freeModelsQuestion = nil

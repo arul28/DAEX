@@ -795,7 +795,7 @@ struct SettingsEverywhereProvidersList: View {
       catalog: cloudOffered ? launches.catalog?.providers ?? [] : [],
       signIns: cloudOffered ? launches.accountSignIns : nil,
       hasConnection: connections.hasLoaded && connections.loadError == nil
-        ? connections.connections.contains { $0.whereScope.allowsCloud } : nil
+        ? connections.connections.contains { $0.whereScope.allowsCloud && $0.effectiveHarnesses.contains(.opencode) } : nil
     )
     // Keep the same rows in catalogue order while computers and the account
     // answer. A provider can always be opened, including before first use.
@@ -834,7 +834,10 @@ struct SettingsEverywhereProvidersList: View {
     .task { await connections.load(using: syncService) }
     .navigationDestination(item: $destinationId) { id in
       if id == workApiKeysGroupKey {
-        SettingsApiKeysPage(syncService: syncService)
+        SettingsApiKeysPage(
+          syncService: syncService,
+          keyHost: settingsAccountKeyHost(computers, syncService: syncService, fleet: fleet)
+        )
       } else if let provider = providers.first(where: { $0.id == id }) {
         detail(provider)
       }
@@ -890,7 +893,7 @@ struct SettingsEverywhereProvidersList: View {
 
   private var apiKeysRow: some View {
     Button { destinationId = workApiKeysGroupKey } label: {
-      SettingsApiKeysTile(connectionCount: connections.connections.count)
+      SettingsApiKeysTile(keyCount: connections.connections.count)
     }
     .buttonStyle(ADEKitRowButtonStyle())
     .adeKitCard(padding: nil, radius: 16)
@@ -900,7 +903,7 @@ struct SettingsEverywhereProvidersList: View {
   private var apiKeysCard: some View {
     VStack(spacing: 0) {
       Button { destinationId = workApiKeysGroupKey } label: {
-        SettingsApiKeysTile(connectionCount: connections.connections.count, isCard: true)
+        SettingsApiKeysTile(keyCount: connections.connections.count, isCard: true)
       }
       .buttonStyle(ADEPressableCardStyle())
       Spacer(minLength: 0)
@@ -1195,14 +1198,14 @@ struct SettingsProviderEverywhereCard: View {
 struct SettingsApiKeysTile: View {
   static let title = "API keys"
 
-  let connectionCount: Int
+  let keyCount: Int
   var isCard = false
 
   private var subtitle: String {
-    switch connectionCount {
+    switch keyCount {
     case 0: return "OpenAI-compatible and more"
-    case 1: return "1 connection"
-    default: return "\(connectionCount) connections"
+    case 1: return "1 key"
+    default: return "\(keyCount) keys"
     }
   }
 
@@ -1510,8 +1513,11 @@ struct SettingsProviderDetailPage: View {
           machineDetails(multiAccount)
         } else {
           hero
-          if provider.id == "opencode" {
-            SettingsApiConnectionsCard(syncService: syncService, context: .openCode, onToast: { toast = $0 })
+          if let agent = ConnectionHarness(rawValue: provider.id) {
+            SettingsAgentKeysAcrossComputers(
+              syncService: syncService, agent: agent, computers: choices, machines: apiKeyMachineOptions,
+              onToast: { toast = $0 }
+            )
           }
           if cloudOffered, let item = provider.catalog {
             SettingsCloudProviderAccess(syncService: syncService, provider: item)
@@ -2055,21 +2061,11 @@ struct SettingsProviderDetailPage: View {
   private var selectedId: String? { selectedComputer?.id }
 
   private var accountApiKeyHost: ProviderAccountsHost? {
-    if syncService.providerAccountsConnected,
-       syncService.supportsRemoteAction("ai.listAccountProviderApiKeys") {
-      return syncService
-    }
-    for computer in choices where computer.kind != .cloud && computer.isLive {
-      if let host = accountHost(for: computer),
-         host.supportsProviderAccountsAction("ai.listAccountProviderApiKeys") {
-        return host
-      }
-    }
-    return nil
+    settingsAccountKeyHost(choices, syncService: syncService, fleet: fleet)
   }
 
   private var accountKeysToken: String {
-    let host = accountApiKeyHost.map { "\(ObjectIdentifier($0))" } ?? "none"
+    let host = accountApiKeyHost.map { "\(ObjectIdentifier($0))|\($0.providerAccountsConnected)" } ?? "none"
     return "\(provider.id)|\(AccountService.shared.identity?.userId ?? "-")|\(host)|\(accountKeysEpoch)"
   }
 
@@ -2083,15 +2079,7 @@ struct SettingsProviderDetailPage: View {
   }
 
   private func accountHost(for computer: SettingsProviderComputer) -> ProviderAccountsHost? {
-    guard computer.isLive else { return nil }
-    if computer.kind == .projectLink {
-      guard computer.id == (syncService.workspaceMachineKey ?? "open-checkout"),
-            syncService.providerAccountsConnected else { return nil }
-      return syncService
-    }
-    guard let key = computer.fleetKey, let link = fleet.connection(for: key),
-          link.providerAccountsConnected else { return nil }
-    return link
+    settingsAccountHost(computer, syncService: syncService, fleet: fleet)
   }
 
   @ViewBuilder
@@ -2117,6 +2105,7 @@ struct SettingsProviderDetailPage: View {
         catalogProvider: provider.catalog,
         accountKeyHost: accountApiKeyHost,
         machineOptions: scopeMachines,
+        apiKeys: accountKeys,
         onChanged: keysChanged
       )
       SettingsProviderCloudComputers(
@@ -2174,6 +2163,35 @@ struct SettingsProviderDetailPage: View {
         )
         .id(identity)
         .disabled(live == nil)
+      }
+      // The account keeps these, so they stay in reach while the computer is
+      // away. Antigravity takes only its own Gemini key or a Google account.
+      if let account {
+        if let machine = known {
+          ProviderAccountSavedKeys(
+            syncService: syncService,
+            provider: account,
+            store: machine.store(for: account),
+            host: live,
+            keysEpoch: accountKeysEpoch,
+            machineKey: selected.colorKey,
+            placeName: selected.name,
+            machines: scopeMachines,
+            onToast: { toast = $0 }
+          )
+          .id(identity)
+        } else {
+          SettingsAgentKeysSection(
+            syncService: syncService,
+            agent: account == .claude ? .claude : .codex,
+            machineKey: selected.colorKey,
+            placeName: selected.name,
+            machines: scopeMachines,
+            defaultBlocked: selected.isLive
+              ? "Checking the accounts on \(selected.name) first." : "Connect \(selected.name) to check its accounts first.",
+            onToast: { toast = $0 }
+          )
+        }
       }
       if !selected.isLive, !(account == nil && known != nil) {
         ADESettingsNotice(message: account == nil
@@ -2293,6 +2311,40 @@ struct SettingsProviderDetailPage: View {
     .contentShape(shape)
     .accessibilityAddTraits(active ? .isSelected : [])
   }
+}
+
+/// A computer's live connection, for its accounts and keys.
+@MainActor
+func settingsAccountHost(
+  _ computer: SettingsProviderComputer, syncService: SyncService, fleet: MachineFleet
+) -> ProviderAccountsHost? {
+  guard computer.isLive else { return nil }
+  if computer.kind == .projectLink {
+    guard computer.id == (syncService.workspaceMachineKey ?? "open-checkout"),
+          syncService.providerAccountsConnected else { return nil }
+    return syncService
+  }
+  guard let key = computer.fleetKey, let link = fleet.connection(for: key),
+        link.providerAccountsConnected else { return nil }
+  return link
+}
+
+/// A live computer that can read the account's Claude Code, Codex and
+/// Antigravity keys. The one this phone drives answers first.
+@MainActor
+func settingsAccountKeyHost(
+  _ computers: [SettingsProviderComputer], syncService: SyncService, fleet: MachineFleet
+) -> ProviderAccountsHost? {
+  if syncService.providerAccountsConnected, syncService.supportsRemoteAction("ai.listAccountProviderApiKeys") {
+    return syncService
+  }
+  for computer in computers where computer.kind != .cloud {
+    if let host = settingsAccountHost(computer, syncService: syncService, fleet: fleet),
+       host.supportsProviderAccountsAction("ai.listAccountProviderApiKeys") {
+      return host
+    }
+  }
+  return nil
 }
 
 /// Why a provider can't run on one computer, whatever its accounts say

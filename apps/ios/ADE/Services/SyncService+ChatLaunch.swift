@@ -80,6 +80,49 @@ func syncShouldUseChatLaunch(
 
 @MainActor
 extension SyncService {
+  /// Use the same lane/project precedence as command dispatch. A machine's
+  /// fleet key is local to this phone, its account key owns the preference.
+  func checkNewChatConnection(
+    _ fields: [String: Any], choice: NewChatConnectionChoice?, targetProjectId: String?, cli: Bool = false
+  ) throws {
+    let provider = fields["provider"] as? String ?? ""
+    let pin = fields["connectionKeyVersion"]
+    guard (pin == nil || pin is String), pin as? String == choice?.connectionKeyVersion else {
+      throw NSError(domain: "ADE", code: 46, userInfo: [NSLocalizedDescriptionKey: "Choose the API key again before sending."])
+    }
+    if choice?.openCodeSelection != nil || fields["openCodeSelection"] != nil {
+      guard let selected = choice?.openCodeSelection,
+            fields["openCodeSelection"] as? [String: String] == selected.wireFields,
+            fields["model"] == nil || fields["model"] as? String == fields["modelId"] as? String else {
+        throw NSError(domain: "ADE", code: 46, userInfo: [
+          NSLocalizedDescriptionKey: "Choose the OpenCode sign-in or Console plan and model together."
+        ])
+      }
+    }
+    let launch = NewChatConnectionLaunch(
+      provider: provider, modelId: fields["modelId"] as? String ?? "", cli: cli,
+      presetId: fields["presetId"] as? String, instanceId: fields["instanceId"] as? String,
+      credentialId: fields["credentialId"] as? String, cloudKeyVersion: fields["cloudKeyVersion"] as? String,
+      disableAutomaticApiKey: fields["disableAutomaticApiKey"] as? Bool == true, choice: choice
+    )
+    let fleetKey = syncFleetTargetMachineKey(
+      targetProjectId: targetProjectId, laneId: fields["laneId"] as? String, workspaceMachineKey: workspaceMachineKey
+    ) ?? workspaceMachineKey
+    let account = AccountService.shared
+    let key = account.accountMachineKey(forFleetKey: fleetKey) ?? fleetKey
+    let cloud = isCloudFleetKey(fleetKey) || isADECloudMachineKey(key) || key == ADECloudMachine.id
+    let keptSeparate = !cloud && account.machine(forFleetKey: fleetKey)?.keptSeparate == true
+    let store = ApiConnectionsStore.shared
+    if let issue = launch.issue(
+      machineKey: cloud ? ADECloudMachine.id : key, keptSeparate: keptSeparate,
+      connections: store.connections, preferences: store.preferences, loaded: store.loaded,
+      cloudSignIns: cloud ? AccountCloudLaunchStore.shared.currentAccountSignIns : nil,
+      signedIn: account.identity != nil, nativeKeys: store.nativeKeys
+    ) {
+      throw NSError(domain: "ADE", code: 46, userInfo: [NSLocalizedDescriptionKey: issue])
+    }
+  }
+
   /// True when a new auto-lane chat can go through `chat.startLaunch`. Older
   /// hosts do not advertise it and keep the chained flow unchanged; offline
   /// launches also take the chained flow, which already knows how to queue.
@@ -157,6 +200,7 @@ extension SyncService {
       credentialId: request.chat.credentialId,
       cloudKeyVersion: request.chat.cloudKeyVersion,
       disableAutomaticApiKey: request.chat.disableAutomaticApiKey == true,
+      connectionChoice: request.chat.connectionChoice,
       lead: request.chat.lead
     )
     chatLaunchStore.updateLocal(launchId: request.launchId) { state in
@@ -180,7 +224,7 @@ extension SyncService {
     return snapshot
   }
 
-  private func sendChatLaunchStart(launchId: String) async {
+  private func sendChatLaunchStart(launchId: String, retry: Bool = false) async {
     let state = chatLaunchStore.localState(launchId: launchId)
     guard var local = state.request, !state.startInFlight else { return }
     let scope = chatLaunchScope(launchId: launchId)
@@ -206,6 +250,13 @@ extension SyncService {
       if !attachments.isEmpty {
         chatLaunchStore.update(launchId: launchId) { $0.prompt.attachments = attachments }
       }
+      if retry, local.request.chat.connectionChoice != nil || ConnectionRoute.isConnectionRoute(local.request.chat.presetId) {
+        await ApiConnectionsStore.shared.load(using: self, force: true)
+      } else {
+        await ApiConnectionsStore.shared.prepareForLaunch(
+          provider: local.request.chat.provider, presetId: local.request.chat.presetId, using: self
+        )
+      }
       if chatLaunchTakeCancelledWhileStarting(launchId: launchId) {
         // Deleted while its attachments resolved: nothing reached the host.
         chatLaunchStore.forgetLocalRequest(launchId: launchId)
@@ -216,8 +267,11 @@ extension SyncService {
         createArgs: local.createArgs,
         attachments: attachments
       )
+      let create = local.createArgs
+      let choice = local.request.chat.connectionChoice
       guard let response = try await chatLaunchCommandWakingCloud(launchId: launchId, projectId: scope.projectId, send: {
-        try await self.performCommandRequest(
+        try self.checkNewChatConnection(create, choice: choice, targetProjectId: scope.projectId)
+        return try await self.performCommandRequest(
           action: "chat.startLaunch",
           args: args,
           disconnectOnTimeout: false,
@@ -364,7 +418,7 @@ extension SyncService {
         snapshot.phase = .running
         snapshot.error = nil
       }
-      await sendChatLaunchStart(launchId: launchId)
+      await sendChatLaunchStart(launchId: launchId, retry: true)
       return
     }
     try await sendChatLaunchAction("chat.retryLaunch", launchId: launchId)

@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 // What Work's new chat and the Hub's composer share when Send starts
@@ -26,7 +27,9 @@ enum WorkCloudChatRoute: Equatable {
     if cli || accountId != nil || (provider == "antigravity" && choseGoogle) {
       return modelCredential == "default" ? nil : modelCredential
     }
-    return choseKey ? "default" : modelCredential
+    // A catalog row cannot grant one-chat billing consent.
+    if choseKey { return "default" }
+    return modelCredential == "default" ? nil : modelCredential
   }
 
   static func resolve(
@@ -252,6 +255,1149 @@ struct WorkCloudKeyIssue: View {
   }
 }
 
+// MARK: - Who pays for a new chat
+
+/// Why an account or key can't start a new chat here. Its tab and rows stay
+/// tappable and say this; nothing moves to another account or key by itself.
+struct WorkPayerBlock: Hashable {
+  enum Kind { case off, rejected, machine, mode, cliOnly, missing, signedOut, checking, unsupported }
+  let kind: Kind
+  let reason: String
+  /// The button that opens the place to fix it. Nil: nothing to fix there.
+  var actionLabel: String? = nil
+
+  /// The short form, for a row. The reason stands above the list.
+  var note: String {
+    switch kind {
+    case .off: return "Off for new chats"
+    case .rejected: return "Key rejected"
+    case .machine: return "Not available here"
+    case .mode, .cliOnly: return "Works in the CLI"
+    case .missing: return "No key or account"
+    case .signedOut: return "Signed out"
+    case .checking: return "Not checked yet"
+    case .unsupported: return "Can’t run here"
+    }
+  }
+}
+
+/// The host checks /^gemini-/i on Antigravity's provider model ID. The
+/// picker and bound mentions carry its registry ID, including the harness.
+func workGeminiKeySupports(_ modelId: String, providerModelId: String? = nil) -> Bool {
+  func matches(_ id: String) -> Bool {
+    let prefix = "antigravity/"
+    let raw = id.hasPrefix(prefix) ? id.dropFirst(prefix.count) : id[...]
+    return raw.prefix(7).lowercased() == "gemini-"
+  }
+  return matches(modelId) && (providerModelId.map(matches) ?? true)
+}
+
+private struct WorkGeminiKeyModelError: LocalizedError {
+  static let message = "Choose a Gemini model for this key or use Google sign-in."
+  var errorDescription: String? { Self.message }
+}
+
+/// One account or key a harness can start a new chat on.
+struct WorkPayerOption: Identifiable, Hashable {
+  enum Kind { case account, key, api }
+  let harness: ConnectionHarness
+  let kind: Kind
+  /// The version the person sees now. A replaced key has another one.
+  let selection: ConnectionSelection
+  let sourceLabel: String
+  let label: String
+  /// The plan, or the end of the key.
+  var detail: String? = nil
+  var isDefaultAccount = false
+  /// Saved for DAEX Cloud, but never used there without a pick by hand.
+  var manualOnly = false
+  var api: ApiConnectionItem? = nil
+  var block: WorkPayerBlock? = nil
+
+  var id: String { "\(harness.rawValue)|\(selection.source)|\(selection.id)" }
+
+  /// A block that stops a pick. A plan on DAEX Cloud can still be picked: the
+  /// composer then offers the CLI or the separately billed key.
+  var stop: WorkPayerBlock? { block?.kind == .mode ? nil : block }
+
+  func supports(_ model: WorkModelOption) -> Bool {
+    harness != .antigravity || kind != .key
+      || workGeminiKeySupports(model.id, providerModelId: model.runtimeModelId)
+  }
+
+  /// The models this connection saves for the harness: the exact id each one
+  /// starts on, and the id the connection keeps. Empty for a sign-in and a
+  /// provider's own key, which use the harness's list.
+  func models(cli: Bool) -> [(id: String, raw: String)] {
+    guard let api else { return [] }
+    if api.openCodeConsole == true {
+      return api.models
+        .filter { ApiConnectionValidation.openCodeConsoleModelSource($0) == selection.source }
+        .map { ($0, $0) }
+    }
+    let mode = cli ? "cli" : "chat"
+    // When the whole connection can't run here, the notice says why and the rows stay.
+    let perModel = api.directConnectionReason(harness, mode: mode) == nil
+    return api.models
+      .filter { !perModel || api.directConnectionReason(harness, mode: mode, model: $0) == nil }
+      .map { (harness == .opencode ? openCodeRegistryId(source: "daex-\(api.id)", modelId: $0) : $0, $0) }
+  }
+}
+
+/// One tab of a harness: a sign-in, a provider's own key, or saved API connections of one provider.
+struct WorkPayerSource: Identifiable, Hashable {
+  let id: String
+  let label: String
+  let kind: WorkPayerOption.Kind
+  var options: [WorkPayerOption]
+  /// Only for a sign-in whose accounts were not read.
+  var block: WorkPayerBlock? = nil
+
+  /// Nothing in it can start a chat: the tab is dimmed, and still opens.
+  var isBlocked: Bool {
+    options.isEmpty ? block != nil : options.allSatisfy { $0.block != nil }
+  }
+}
+
+struct WorkPayerHarness {
+  let harness: ConnectionHarness
+  let sources: [WorkPayerSource]
+  /// What new chats start with here, if the person saved one in Settings.
+  let defaultSelection: ConnectionSelection?
+  let preferred: [String: ConnectionSelection]
+
+  func source(_ id: String?) -> WorkPayerSource? { sources.first { $0.id == id } }
+
+  func option(_ selection: ConnectionSelection?) -> WorkPayerOption? {
+    guard let selection else { return nil }
+    return source(selection.source)?.options.first { $0.selection.id == selection.id }
+  }
+
+  /// What a tab opens on. A saved choice stays selected when it can't run, so
+  /// the tab explains it and never moves to another payer.
+  func opening(_ source: WorkPayerSource, active: ConnectionSelection?) -> WorkPayerOption? {
+    func find(_ selection: ConnectionSelection?) -> WorkPayerOption? {
+      guard let selection, selection.source == source.id else { return nil }
+      return source.options.first { $0.selection.id == selection.id }
+    }
+    return find(active) ?? find(preferred[source.id])
+      ?? source.options.first { $0.isDefaultAccount }
+      ?? source.options.first { $0.block == nil }
+      ?? source.options.first
+  }
+
+  /// The payer of one of the harness's own models on a page that mixes
+  /// providers. Never a saved API connection: those list their own models.
+  func mixed(active: ConnectionSelection?) -> WorkPayerOption? {
+    if let own = option(active), own.kind != .api { return own }
+    if let saved = option(defaultSelection), saved.kind != .api { return saved }
+    return sources.first { $0.kind == .account }.flatMap { opening($0, active: nil) }
+  }
+
+  /// "OpenAI API", or "OpenRouter · Work" when the tab has more than one.
+  func routeLabel(_ option: WorkPayerOption) -> String {
+    let several = (source(option.selection.source)?.options.count ?? 0) > 1
+    return several && option.label != option.sourceLabel ? "\(option.sourceLabel) · \(option.label)" : option.sourceLabel
+  }
+}
+
+/// The computer a new chat starts on, named as the account's saved choices name it.
+struct WorkPayerPlace: Equatable {
+  /// The account's machine key, or the one key of every DAEX Cloud computer.
+  let machineKey: String?
+  /// The connection its accounts are read on. Nil for a new DAEX Cloud computer.
+  let fleetKey: String?
+  let name: String
+  let keptSeparate: Bool
+  let signedIn: Bool
+  /// The account's list of computers still loads, so which one this is isn't known.
+  let waiting: Bool
+
+  var isCloud: Bool { machineKey == IntegrationWhereScope.cloudKey }
+  /// "on DAEX Cloud", "on MacBook".
+  var here: String { "on \(isCloud ? Brand.cloudName : name)" }
+
+  @MainActor
+  static func current(fleetKey: String?, newCloudComputer: Bool, name: String, sync: SyncService) -> Self {
+    let account = AccountService.shared
+    let signedIn = account.identity != nil
+    if newCloudComputer || sync.isCloudFleetKey(fleetKey) {
+      return Self(machineKey: IntegrationWhereScope.cloudKey, fleetKey: newCloudComputer ? nil : fleetKey,
+                  name: Brand.cloudName, keptSeparate: false, signedIn: signedIn, waiting: false)
+    }
+    let known = account.accountMachineKey(forFleetKey: fleetKey)
+    let loading = account.machinesState == .idle || account.machinesState == .loading
+    return Self(
+      machineKey: known ?? fleetKey, fleetKey: fleetKey, name: name,
+      keptSeparate: account.machine(forFleetKey: fleetKey)?.keptSeparate == true,
+      signedIn: signedIn, waiting: signedIn && fleetKey != nil && known == nil && loading
+    )
+  }
+}
+
+/// The exact account or key one draft starts on.
+struct WorkDraftPayer: Equatable {
+  let harness: ConnectionHarness
+  let selection: ConnectionSelection
+  /// The computer it was chosen for. A choice never pays on another one unseen.
+  let machineKey: String?
+  /// The connection, its version and its model together, for a harness other than OpenCode.
+  var presetId: String? = nil
+  /// False: the default for new chats, from Settings.
+  var byPerson: Bool
+  /// The composer's model before an API connection brought its own.
+  var baseProvider: String
+  var baseModelId: String
+
+  var isApi: Bool { selection.id.hasPrefix("api:") }
+  var isKey: Bool { selection.id.hasPrefix("key:") }
+  var isAccount: Bool { selection.id.hasPrefix("account:") }
+  /// The model id is the provider's own, not one of DAEX's: no rule that reads an id applies.
+  var isDirect: Bool { presetId != nil }
+  var accountId: String? {
+    guard isAccount, harness == .claude || harness == .codex else { return nil }
+    return String(selection.id.dropFirst("account:".count))
+  }
+}
+
+/// The payer fields of one start, fixed at Send.
+struct WorkPayerFields: Equatable {
+  var presetId: String? = nil
+  var instanceId: String? = nil
+  var credentialId: String? = nil
+  var cloudKeyVersion: CloudKeyVersion? = nil
+  var disableAutomaticApiKey = false
+  var connectionChoice: NewChatConnectionChoice? = nil
+}
+
+/// What an open chat runs on now. The switches and defaults in Settings are
+/// for new chats: this one keeps its own until the person picks another.
+struct WorkOpenChatPayer: Equatable {
+  let provider: String
+  let modelId: String
+  let presetId: String?
+  /// Nil: the computer named none, so the chat runs on its default account.
+  let selection: ConnectionSelection?
+
+  var onApiConnection: Bool { ConnectionRoute.isConnectionRoute(presetId) }
+}
+
+/// How a pick in an open chat changes who pays, sent together with its model.
+enum WorkPayerChange: Equatable {
+  /// The same account or key: only the model changes.
+  case model
+  /// A saved API connection, its version and its model.
+  case preset(String)
+  /// The registry model ID identifies the saved OpenCode key, but not its revision.
+  case openCodeKey(version: String)
+  /// A native model ID identifies the integration, but not which account or Console key pays.
+  case openCodeSelection(ConnectionSelection)
+  /// From a saved API connection back to the agent's own sign-in.
+  case leavesPreset
+  case connection(ChatSessionConnection, target: ConnectionHarness)
+
+  var usesSavedAPI: Bool {
+    switch self {
+    case .preset, .openCodeKey, .openCodeSelection: return true
+    default: return false
+    }
+  }
+}
+
+/// Why Send is off for the account or key the draft names.
+struct WorkPayerProblem: Equatable {
+  enum Fix: Equatable { case wait, retry, pick, settings(String) }
+  let message: String
+  let fix: Fix
+}
+
+/// The accounts and keys of the computer one composer starts on, and the one
+/// its draft uses. A choice that can't run stops Send and says why. It never
+/// turns into another account, key or model.
+@MainActor
+final class WorkPayerModel: ObservableObject {
+  /// For a picker that starts nothing new: it lists no payers.
+  static let inactive = WorkPayerModel(live: false)
+
+  @Published private(set) var payer: WorkDraftPayer?
+  /// Set for an open chat's picker, which starts nothing new.
+  @Published private(set) var openChat: WorkOpenChatPayer?
+  /// The person picked a model that names no payer: the default for new chats
+  /// does not come back over it by itself.
+  private(set) var leftDefault = false
+  @Published private(set) var place: WorkPayerPlace?
+  @Published private(set) var reading = false
+  @Published private var accounts: [ConnectionHarness: [ProviderAccount]] = [:]
+  @Published private var accountsRead = false
+
+  private let localKeys = AccountProviderKeysStore()
+  private let saved = ApiConnectionsStore.shared
+  private let cloud = AccountCloudLaunchStore.shared
+  private var generation = 0
+  private var accountsGeneration: Int?
+  private var changes: Set<AnyCancellable> = []
+
+  init(live: Bool = true) {
+    guard live else { return }
+    for change in [localKeys.objectWillChange, saved.objectWillChange, cloud.objectWillChange] {
+      change.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &changes)
+    }
+  }
+
+  /// The pickers show source tabs only for a signed-in person: the saved
+  /// connections and choices belong to the account.
+  var listsPayers: Bool { place?.signedIn == true }
+
+  // MARK: Reads
+
+  /// Reads what `next` can use. A read for an earlier computer never answers for this one.
+  func refresh(_ next: WorkPayerPlace, host: ProviderAccountsHost?, using sync: SyncService, force: Bool = false) async {
+    if place?.fleetKey != next.fleetKey || place?.machineKey != next.machineKey {
+      accounts = [:]
+      accountsRead = false
+    }
+    place = next
+    generation &+= 1
+    let read = generation
+    reading = true
+    defer { if read == generation { reading = false } }
+    if next.signedIn {
+      if next.waiting, AccountService.shared.machinesState == .idle { await AccountService.shared.loadMachines() }
+      if force || !saved.loaded { await saved.load(using: sync, force: force) }
+      if next.isCloud {
+        if force { cloud.signInsMayHaveChanged() }
+        await cloud.loadCatalogIfNeeded(using: sync)
+      }
+    }
+    guard read == generation, !Task.isCancelled else { return }
+    guard let host, host.providerAccountsConnected else { return }
+    if !next.isCloud { await localKeys.load(using: host) }
+    guard read == generation, !Task.isCancelled, host.supportsProviderAccounts else { return }
+    let client = ProviderAccountsClient(host: host)
+    guard let claude = try? await client.list(.claude), let codex = try? await client.list(.codex),
+          read == generation, !Task.isCancelled else { return }
+    accounts = [.claude: claude, .codex: codex]
+    accountsGeneration = read
+    accountsRead = true
+  }
+
+  private var savedLoading: Bool {
+    saved.loading || saved.changingPreference
+      || (!saved.hasLoaded && saved.loadError == nil && !saved.unsupported)
+      || (!saved.preferencesLoaded && saved.preferencesError == nil && !saved.unsupported)
+  }
+
+  private var savedFailure: String? {
+    guard !saved.loaded, !savedLoading else { return nil }
+    return saved.loadError ?? saved.preferencesError ?? "Couldn’t check your accounts and keys."
+  }
+
+  // MARK: What a harness can use
+
+  private enum NativeKey {
+    case checking, failed(String), absent, elsewhere, rejected, unversioned
+    case saved(ConnectionSelection, label: String?, tail: String?, manual: Bool)
+  }
+
+  private func nativeKey(_ provider: NativeApiKeyProvider, in place: WorkPayerPlace) -> NativeKey {
+    if place.isCloud {
+      guard cloud.hasCurrentAccountSignIns, let signIns = cloud.accountSignIns else {
+        return reading ? .checking : .failed("Couldn’t check the \(provider.keyName).")
+      }
+      let state = signIns.launchKeyState(provider.settingsProviderId)
+      switch state {
+      case .automatic, .explicit:
+        guard let version = signIns.launchKeyVersion(provider.settingsProviderId) else { return .unversioned }
+        return .saved(.key(provider, keyVersion: version.value), label: nil, tail: nil, manual: state == .explicit)
+      case .rejected: return .rejected
+      case .absent: return .absent
+      case .unknown: return .failed("Couldn’t check the \(provider.keyName).")
+      }
+    }
+    guard localKeys.loaded else {
+      return reading || localKeys.loading ? .checking : .failed("Couldn’t check the \(provider.keyName) \(place.here).")
+    }
+    if localKeys.keyReadError(for: provider) != nil, localKeys.summary(for: provider) == nil {
+      return .failed("Couldn’t check the \(provider.keyName) \(place.here).")
+    }
+    guard let key = localKeys.summary(for: provider)?.keyInUse(isCloud: false) else { return .absent }
+    if key.isRejected { return .rejected }
+    guard key.availableHere else { return .elsewhere }
+    guard let version = nonEmptyTrimmed(key.keyVersion) else { return .unversioned }
+    return .saved(.key(provider, keyVersion: version), label: nonEmptyTrimmed(key.label),
+                  tail: nonEmptyTrimmed(key.maskedTail), manual: false)
+  }
+
+  private func shortTail(_ tail: String) -> String {
+    tail.first.map { "•…*.".contains($0) } == true ? tail : "…\(tail)"
+  }
+
+  /// The tabs of one harness, in the desktop's order (`pickerConnections.ts`).
+  func harness(_ harness: ConnectionHarness, cli: Bool) -> WorkPayerHarness? {
+    guard let place, place.signedIn else { return nil }
+    let target = ConnectionTarget(machineKey: place.machineKey ?? "", harness: harness)
+    let preferences = saved.preferences
+    let waiting = place.waiting || savedLoading
+      ? WorkPayerBlock(kind: .checking, reason: "Checking which accounts and keys this chat can use…")
+      : savedFailure.map { WorkPayerBlock(kind: .checking, reason: $0) }
+    func off(_ id: String, _ name: String) -> WorkPayerBlock? {
+      // An open chat keeps the connection it has, also one that is off for new chats.
+      guard !preferences.isEnabled(target, id: id),
+            openChat?.provider != harness.rawValue || openChat?.selection?.id != id else { return nil }
+      return WorkPayerBlock(
+        kind: .off,
+        reason: "\(name) is off for new \(harness.label) chats \(place.here). Chats that use it keep running.",
+        actionLabel: "Turn on in Settings"
+      )
+    }
+    var sources: [WorkPayerSource] = []
+
+    // The sign-in. OpenCode's own sign-ins keep their tabs in the model list.
+    let signIn: (label: String, plan: String)? = switch harness {
+    case .claude: ("Claude", "Claude plans")
+    case .codex: ("ChatGPT", "ChatGPT plans")
+    case .antigravity: ("Google", "Google sign-in")
+    case .copilot: ("GitHub", "GitHub sign-in")
+    case .opencode: nil
+    }
+    if let signIn {
+      let planBlock = place.isCloud && !cli && (harness == .claude || harness == .codex)
+        ? WorkPayerBlock(kind: openChat == nil ? .mode : .cliOnly,
+                         reason: "On \(Brand.cloudName), \(signIn.plan) work in the CLI. Chat needs an API key, billed separately.")
+        : nil
+      func account(_ id: String, _ label: String, detail: String? = nil, isDefault: Bool = false, signedOut: Bool = false) -> WorkPayerOption {
+        let selection = ConnectionSelection.account(harness, instanceId: id)
+        return WorkPayerOption(
+          harness: harness, kind: .account, selection: selection, sourceLabel: signIn.label, label: label,
+          detail: detail, isDefaultAccount: isDefault,
+          block: waiting ?? off(selection.id, label) ?? (signedOut ? WorkPayerBlock(
+            kind: .signedOut, reason: "\(label) is signed out \(place.here). Sign in again or choose another account.",
+            actionLabel: "Open settings"
+          ) : planBlock)
+        )
+      }
+      var options: [WorkPayerOption] = []
+      if harness == .copilot || harness == .antigravity {
+        options = [account(harness.accountSource, signIn.label, isDefault: true)]
+      } else if accountsRead {
+        let masked = UserDefaults.standard.bool(forKey: StreamerMode.key)
+        options = (accounts[harness] ?? [])
+          .filter { $0.sameLoginAs == nil && ($0.hasLogin || $0.isApiKeyOrEnvLogin) }
+          .map {
+            account($0.id, $0.displayName(masked: masked), detail: $0.plan, isDefault: $0.isDefault,
+                    signedOut: $0.loginBroken == true)
+          }
+      } else if place.isCloud, place.fleetKey == nil {
+        // A new DAEX Cloud computer has one account for each provider.
+        options = [account(harness.rawValue, signIn.label, isDefault: true)]
+      }
+      // Without its accounts, a pick names none and the computer uses its default
+      // one. With a default saved for new chats, that pick would not be the person's.
+      let unread = options.isEmpty && !accountsRead && preferences.preferred(target) != nil
+        ? WorkPayerBlock(kind: .checking, reason: reading ? "Checking the accounts \(place.here)…" : "Couldn’t check the accounts \(place.here).")
+        : nil
+      sources.append(WorkPayerSource(
+        id: harness.accountSource, label: signIn.label, kind: .account, options: options, block: waiting ?? unread ?? planBlock
+      ))
+    }
+
+    // The harness's own API key: one saved key, billed apart from a plan.
+    if let provider = NativeApiKeyProvider(settingsProviderId: harness.rawValue) {
+      let label = provider == .openai ? "OpenAI API" : provider == .anthropic ? "Anthropic API" : "Gemini API"
+      var option = WorkPayerOption(harness: harness, kind: .key, selection: .key(provider, keyVersion: nil),
+                                   sourceLabel: label, label: "\(label) key")
+      switch nativeKey(provider, in: place) {
+      case .checking:
+        option.block = WorkPayerBlock(kind: .checking, reason: "Checking for a saved \(label) key…")
+      case .failed(let reason):
+        option.block = WorkPayerBlock(kind: .checking, reason: reason, actionLabel: "Open settings")
+      case .absent:
+        option.block = WorkPayerBlock(
+          kind: .missing,
+          reason: place.isCloud ? "No \(label) key is available \(place.here)." : "No \(label) key is saved.",
+          actionLabel: place.isCloud ? "Open settings" : "Add key"
+        )
+      case .elsewhere:
+        option.block = WorkPayerBlock(kind: .machine, reason: "This \(label) key isn’t available \(place.here).", actionLabel: "Open settings")
+      case .rejected:
+        option.block = WorkPayerBlock(kind: .rejected, reason: "The provider rejected this \(label) key. Check or replace it.", actionLabel: "Check key")
+      case .unversioned:
+        option.block = WorkPayerBlock(
+          kind: .unsupported,
+          reason: "\(place.isCloud ? Brand.cloudName : place.name) can’t confirm the version of this \(label) key. Update \(Brand.name) there and save the key again.",
+          actionLabel: "Open settings"
+        )
+      case .saved(let selection, let name, let tail, let manual):
+        option = WorkPayerOption(
+          harness: harness, kind: .key, selection: selection, sourceLabel: label, label: name ?? "\(label) key",
+          detail: tail.map(shortTail), manualOnly: manual, block: off(selection.id, "Your \(label) key")
+        )
+      }
+      if let waiting { option.block = waiting }
+      sources.append(WorkPayerSource(id: provider.rawValue, label: label, kind: .key, options: [option]))
+    }
+
+    for item in saved.connections where item.effectiveHarnesses.contains(harness) && item.nativeKeyRef?.nativeHarness != harness {
+      // One Console key can fund two plans. Each keeps its own tab and models.
+      let plans: [(id: String, label: String)] = item.openCodeConsole == true
+        ? [("opencode", "Zen pay-as-you-go"), ("opencode-go", "Go")].filter { plan in
+          item.models.contains { ApiConnectionValidation.openCodeConsoleModelSource($0) == plan.0 }
+        }
+        : [(item.sourceId, item.sourceLabel)]
+      let block: WorkPayerBlock?
+      if let waiting {
+        block = waiting
+      } else if item.nativeKeyRef != nil, item.whereScope.whereMode == .only, item.whereScope.machines.isEmpty {
+        block = WorkPayerBlock(
+          kind: .rejected,
+          reason: "The saved key behind \(item.name) changed or was removed. Remove this link in Settings, then add it again.",
+          actionLabel: "Open settings"
+        )
+      } else if !item.whereScope.allowsMachine(target.machineKey, keptSeparate: place.keptSeparate) {
+        block = WorkPayerBlock(kind: .machine, reason: "\(item.name) isn’t available \(place.here).", actionLabel: "Open settings")
+      } else if place.isCloud, ApiConnectionValidation.parseBaseURL(item.baseUrl)?.canCheckOnServer != true {
+        block = WorkPayerBlock(kind: .machine, reason: "\(Brand.cloudName) can’t reach the address of \(item.name).", actionLabel: "Open settings")
+      } else if let reason = item.directConnectionReason(harness, mode: cli ? "cli" : "chat") {
+        block = WorkPayerBlock(kind: .unsupported, reason: reason)
+      } else if item.revision == nil {
+        block = WorkPayerBlock(kind: .checking, reason: "Refresh \(item.name) before you use it.", actionLabel: "Open settings")
+      } else {
+        block = off(item.connectionId, item.name)
+      }
+      for plan in plans {
+        let option = WorkPayerOption(
+          harness: harness, kind: .api,
+          selection: ConnectionSelection(source: plan.id, id: item.connectionId, keyVersion: item.revision),
+          sourceLabel: plan.label, label: item.name,
+          detail: item.nativeKeyRef == nil ? item.keyTail.map(shortTail) : nil, api: item, block: block
+        )
+        if let at = sources.firstIndex(where: { $0.id == plan.id }) {
+          sources[at].options.append(option)
+        } else {
+          sources.append(WorkPayerSource(id: plan.id, label: plan.label, kind: .api, options: [option]))
+        }
+      }
+    }
+
+    var preferred: [String: ConnectionSelection] = [:]
+    for at in sources.indices {
+      let source = sources[at]
+      // Beside another key of the same provider, the empty native row says nothing.
+      let others = source.options.filter { $0.block?.kind != .missing }
+      if !others.isEmpty { sources[at].options = others }
+      guard let choice = preferences.preferred(target, source: source.id) else { continue }
+      preferred[source.id] = choice
+      let unread = waiting != nil || reading || (source.kind == .account && source.options.isEmpty)
+      guard !unread, !source.options.contains(where: { $0.selection.id == choice.id }) else { continue }
+      let noun = choice.id.hasPrefix("account:") ? "account" : "key"
+      sources[at].options.append(WorkPayerOption(
+        harness: harness, kind: source.kind, selection: choice, sourceLabel: source.label, label: "Removed \(noun)",
+        block: WorkPayerBlock(kind: .missing, reason: "The \(noun) you chose for \(source.label) is no longer here. Choose another one.")
+      ))
+    }
+    return WorkPayerHarness(
+      harness: harness, sources: sources, defaultSelection: openChat == nil ? preferences.preferred(target) : nil,
+      preferred: preferred
+    )
+  }
+
+  // MARK: An open chat
+
+  /// Follows the chat's own account or key, as its computer reports it.
+  func follow(_ chat: WorkOpenChatPayer) {
+    guard openChat != chat else { return }
+    openChat = chat
+    payer = ConnectionHarness(rawValue: chat.provider).flatMap { harness in
+      chat.selection.map {
+        WorkDraftPayer(harness: harness, selection: $0, machineKey: place?.machineKey,
+                       presetId: chat.onApiConnection ? chat.presetId : nil, byPerson: true,
+                       baseProvider: chat.provider, baseModelId: chat.modelId)
+      }
+    }
+  }
+
+  /// What a pick in the open chat sends beside its model. Nil: that account or
+  /// key can't be confirmed, so nothing changes.
+  func change(to option: WorkPayerOption?, modelId: String) -> WorkPayerChange? {
+    if option?.harness == .antigravity, option?.kind == .key, !workGeminiKeySupports(modelId) { return nil }
+    if option == nil, WorkConsoleInventory.requiresPayer(modelId) { return nil }
+    guard let openChat else { return option?.harness == .opencode ? nil : .model }
+    guard let option else { return openChat.onApiConnection ? .leavesPreset : .model }
+    guard option.stop == nil else { return nil }
+    if option.kind == .api {
+      guard let picked = route(option, modelId: modelId),
+            picked.modelId.utf8.elementsEqual(modelId.utf8),
+            option.selection.id == "api:\(picked.id)", option.selection.keyVersion == picked.revision else { return nil }
+      if option.harness == .opencode {
+        if option.api?.openCodeConsole == true {
+          // Even another model on the same plan needs the exact payer on the wire.
+          guard option.selection.acceptsOpenCodeModel(modelId),
+                WorkConsoleInventory.current.row(modelId, for: option) != nil else { return nil }
+          return .openCodeSelection(option.selection)
+        }
+        return .openCodeKey(version: picked.revision)
+      }
+      guard let presetId = picked.presetId else { return nil }
+      return presetId == openChat.presetId ? .model : .preset(presetId)
+    }
+    if option.harness == .opencode {
+      guard option.kind == .account, option.selection.id.hasPrefix("account:"),
+            option.selection.acceptsOpenCodeModel(modelId) else { return nil }
+      return .openCodeSelection(option.selection)
+    }
+    // A default account on another agent is still an explicit payer choice.
+    let same = openChat.selection.map {
+      // A computer that names the chat's key without its version checks that key itself:
+      // a model pick there chooses no key again.
+      $0.matches(option.selection) || ($0.keyVersion == nil && $0.id == option.selection.id && $0.source == option.selection.source)
+    } ?? (option.kind == .account && option.isDefaultAccount)
+    if same, openChat.provider == option.harness.rawValue, openChat.presetId == nil { return .model }
+    let connection = ChatSessionConnection(id: option.selection.id, keyVersion: option.selection.keyVersion)
+    return connection.isValid ? .connection(connection, target: option.harness) : nil
+  }
+
+  private func route(_ option: WorkPayerOption, modelId: String) -> ConnectionRoute? {
+    guard let item = option.api, let revision = item.revision,
+          let raw = option.models(cli: false).first(where: { $0.id == modelId })?.raw else { return nil }
+    return ConnectionRoute(harness: option.harness, id: item.id, revision: revision, model: raw,
+                           openCodeConsole: item.openCodeConsole == true)
+  }
+
+  // MARK: The draft's payer
+
+  /// How the draft's payer is named beside the composer.
+  func shown(provider: String, modelId: String, cli: Bool) -> (label: String, option: WorkPayerOption?)? {
+    guard let payer = current(provider: provider, modelId: modelId) else { return nil }
+    let view = harness(payer.harness, cli: cli)
+    guard let option = view?.option(payer.selection) else {
+      guard let account = payer.accountId.flatMap({ id in accounts[payer.harness]?.first { $0.id == id } }) else {
+        return (payer.isAccount ? "Account" : "API key", nil)
+      }
+      return (account.displayName(masked: UserDefaults.standard.bool(forKey: StreamerMode.key)), nil)
+    }
+    return (option.kind == .account ? option.label : view?.routeLabel(option) ?? option.label, option)
+  }
+
+  /// The draft's payer, when it belongs to `provider` and `modelId` needs one.
+  func current(provider: String, modelId: String) -> WorkDraftPayer? {
+    guard let payer, payer.harness.rawValue == provider else { return nil }
+    return payer.isDirect || !workIsFreeModel(modelId) ? payer : nil
+  }
+
+  /// A model row the person pressed. `modelId` is exactly what starts.
+  func pick(_ option: WorkPayerOption?, modelId: String, from composer: (provider: String, modelId: String)) {
+    // An open chat's payer changes on its computer (`change`), then comes back here.
+    guard openChat == nil else { return }
+    guard let option else {
+      // Signed out, the model list names no payer: an account picked by name stays.
+      guard listsPayers else { return }
+      leftDefault = true
+      payer = nil
+      return
+    }
+    leftDefault = false
+    let route = self.route(option, modelId: modelId)
+    // An API model never becomes the model a later choice falls back to.
+    let base = payer.flatMap { $0.isApi ? ($0.baseProvider, $0.baseModelId) : nil } ?? (composer.provider, composer.modelId)
+    payer = WorkDraftPayer(
+      harness: option.harness, selection: option.selection, machineKey: place?.machineKey,
+      presetId: route?.presetId, byPerson: true,
+      baseProvider: option.kind == .api ? base.0 : option.harness.rawValue,
+      baseModelId: option.kind == .api ? base.1 : modelId
+    )
+  }
+
+  /// A separate CLI draft can only offer the chat's subscription on its
+  /// actual computer. An unnamed chat requires the host's verified default.
+  func cloudCliAccount(provider: String, instanceId: String?, fleetKey: String) -> WorkPayerOption? {
+    guard let harness = ConnectionHarness(rawValue: provider), harness == .claude || harness == .codex,
+          place?.isCloud == true, place?.fleetKey == fleetKey, accountsRead,
+          accountsGeneration == generation, !reading else { return nil }
+    let matches = accounts[harness]?.filter { account in
+      instanceId.map { account.id == $0 } ?? account.isDefault
+    } ?? []
+    guard matches.count == 1, let account = matches.first, account.signedIn,
+          account.provider == provider, nonEmptyTrimmed(account.id) == account.id,
+          !account.isApiKeyOrEnvLogin, account.sameLoginAs == nil, account.loginBroken != true else { return nil }
+    return self.harness(harness, cli: true)?.option(.account(harness, instanceId: account.id))
+  }
+
+  /// The harness's own sign-in, picked by name (a menu row or "Use Google sign-in").
+  func pickAccount(_ id: String, provider: String, modelId: String) {
+    guard let harness = ConnectionHarness(rawValue: provider), harness != .opencode else { return }
+    payer = WorkDraftPayer(
+      harness: harness, selection: .account(harness, instanceId: id), machineKey: place?.machineKey,
+      byPerson: true, baseProvider: provider, baseModelId: modelId
+    )
+  }
+
+  /// "Use API key · Billed separately": this one chat, on the key as it is now.
+  func pickNativeKey(provider: String, modelId: String, cli: Bool) {
+    guard let harness = ConnectionHarness(rawValue: provider), let native = NativeApiKeyProvider(settingsProviderId: provider),
+          let option = self.harness(harness, cli: cli)?.source(native.rawValue)?.options.first(where: { $0.kind == .key }),
+          option.selection.keyVersion != nil else { return }
+    pick(option, modelId: modelId, from: (provider, modelId))
+  }
+
+  /// Puts back a choice kept across a layout change of the same page.
+  func restore(_ kept: WorkDraftPayer?, leftDefault left: Bool) {
+    leftDefault = left
+    if let kept { payer = kept }
+  }
+
+  // MARK: The composer's own model changes
+
+  /// The account's saved choices for `place` can be read now, or never will be by themselves.
+  func defaultsKnown(at place: WorkPayerPlace) -> Bool {
+    !place.signedIn || (!place.waiting && !savedLoading)
+  }
+
+  /// New chats with this agent start on an API key there, by the person's own default.
+  func paidDefault(provider: String, at place: WorkPayerPlace) -> Bool {
+    guard place.signedIn, saved.loaded, let harness = ConnectionHarness(rawValue: provider),
+          let pin = saved.preferences.preferred(ConnectionTarget(machineKey: place.machineKey ?? "", harness: harness)) else { return false }
+    return !pin.id.hasPrefix("account:")
+  }
+
+  /// No missing sign-in moves this draft to another model or agent: the person
+  /// chose who pays, or an API key does.
+  func keepsModel(provider: String, modelId: String, at place: WorkPayerPlace) -> Bool {
+    guard !modelId.isEmpty else { return false }
+    if let payer = current(provider: provider, modelId: modelId),
+       payer.byPerson || (!payer.isAccount && payer.machineKey == place.machineKey) { return true }
+    return paidDefault(provider: provider, at: place)
+  }
+
+  /// Ends the choice made for one chat. Answers the model the composer goes
+  /// back to when that choice had brought its own.
+  @discardableResult
+  func clear() -> (provider: String, modelId: String)? {
+    defer { payer = nil }
+    leftDefault = false
+    guard let payer, payer.isApi else { return nil }
+    return (payer.baseProvider, payer.baseModelId)
+  }
+
+  /// Everything the default for new chats depends on, for `onChange`.
+  func seedKey(provider: String, modelId: String) -> String {
+    guard let place, place.signedIn, !place.waiting, saved.loaded, let harness = ConnectionHarness(rawValue: provider) else { return "" }
+    let pin = saved.preferences.preferred(ConnectionTarget(machineKey: place.machineKey ?? "", harness: harness))
+    return [place.machineKey ?? "", provider, pin?.source ?? "", pin?.id ?? "", pin?.keyVersion ?? "",
+            payer == nil ? "" : payer?.byPerson == true ? "person" : "settings", modelId].joined(separator: "\n")
+  }
+
+  /// Starts the draft on the account's default for this computer and harness.
+  /// Only `defaultSelection` does this, never a tab's preferred key, and never
+  /// over a person's choice. Answers the model to show when it changes.
+  func seed(provider: String, modelId: String, cli: Bool) -> String? {
+    guard !leftDefault, payer?.byPerson != true, let place, place.signedIn, !place.waiting, saved.loaded, !modelId.isEmpty else { return nil }
+    let own = payer?.harness.rawValue == provider ? payer : nil
+    guard let harness = ConnectionHarness(rawValue: provider), own?.isDirect == true || !workIsFreeModel(modelId) else {
+      if payer != nil { payer = nil }
+      return nil
+    }
+    let base = own?.isApi == true ? own?.baseModelId ?? modelId : modelId
+    let view = self.harness(harness, cli: cli)
+    guard let pin = view?.defaultSelection else {
+      if payer != nil { payer = nil }
+      return base == modelId ? nil : base
+    }
+    if let own, own.selection == pin, own.machineKey == place.machineKey { return nil }
+    let option = view?.option(pin)
+    // A newer version never stands in for the saved one.
+    let start = option.flatMap { $0.selection == pin ? startModel($0, current: base, cli: cli) : nil }
+    payer = WorkDraftPayer(
+      harness: harness, selection: pin, machineKey: place.machineKey,
+      presetId: start?.presetId, byPerson: false, baseProvider: provider, baseModelId: base
+    )
+    let next = start?.modelId ?? base
+    return next == modelId ? nil : next
+  }
+
+  /// The model a default API connection starts on: the composer's own, the one
+  /// that was tested, or the only one. Nil: the person picks.
+  private func startModel(_ option: WorkPayerOption, current: String, cli: Bool) -> (modelId: String, presetId: String?)? {
+    guard let item = option.api, let revision = item.revision else { return nil }
+    let models = option.models(cli: cli)
+    let raw = openCodeRegistryParts(current)?.modelId
+    let picked: (id: String, raw: String)?
+    if item.openCodeConsole == true {
+      picked = models.first { $0.id == current } ?? (models.count == 1 ? models.first : nil)
+    } else {
+      picked = models.first { $0.raw == current } ?? models.first { $0.raw == raw }
+        ?? models.first { $0.raw == item.testedModel } ?? (models.count == 1 ? models.first : nil)
+    }
+    guard let picked, let route = ConnectionRoute(
+      harness: option.harness, id: item.id, revision: revision, model: picked.raw, openCodeConsole: item.openCodeConsole == true
+    ) else { return nil }
+    return (picked.id, route.presetId)
+  }
+
+  /// Why this draft can't start on the account or key it names, or nil.
+  /// `automaticKey`: with no payer named, the start uses the account's DAEX Cloud key.
+  func problem(provider: String, modelId: String, cli: Bool, automaticKey: Bool = false) -> WorkPayerProblem? {
+    guard !modelId.isEmpty else { return nil }
+    let again = "Choose the account or key and model again in the model picker."
+    let payer = current(provider: provider, modelId: modelId)
+    if provider == "antigravity", automaticKey || payer?.isKey == true, !workGeminiKeySupports(modelId) {
+      return WorkPayerProblem(message: WorkGeminiKeyModelError.message, fix: .pick)
+    }
+    if payer == nil, workIsFreeModel(modelId) { return nil }
+    // The composer moved to another agent by itself: the person's choice does not move with it.
+    if listsPayers, let chosen = self.payer, chosen.byPerson, chosen.harness.rawValue != provider {
+      return WorkPayerProblem(message: again, fix: .pick)
+    }
+    guard let harness = ConnectionHarness(rawValue: provider), let place else { return nil }
+    guard place.signedIn else {
+      // Signed out of the account, only this computer's own accounts and keys are left.
+      return payer?.isApi == true ? WorkPayerProblem(message: again, fix: .pick) : nil
+    }
+    if place.waiting || savedLoading { return WorkPayerProblem(message: "Checking accounts and keys…", fix: .wait) }
+    if let savedFailure { return WorkPayerProblem(message: savedFailure, fix: .retry) }
+    guard let view = self.harness(harness, cli: cli) else { return nil }
+
+    guard let payer else {
+      // OpenCode's own sign-in and a saved default are two payers, and this phone can't name the first one.
+      if modelId.hasPrefix("opencode/daex-") || (harness == .opencode && view.defaultSelection != nil) { return WorkPayerProblem(message: again, fix: .pick) }
+      // The computer picks its default account. One that is off never starts a new chat,
+      // and with one off, the list of accounts must say which one that is.
+      if harness == .claude || harness == .codex, !accountsRead, !(place.isCloud && place.fleetKey == nil),
+         saved.preferences.targets.contains(where: { row in
+           row.target == ConnectionTarget(machineKey: place.machineKey ?? "", harness: harness)
+             && row.disabled.contains { $0.hasPrefix("account:") }
+         }) {
+        return reading
+          ? WorkPayerProblem(message: "Checking accounts and keys…", fix: .wait)
+          : WorkPayerProblem(message: "Couldn’t check the accounts \(place.here).", fix: .retry)
+      }
+      let implicit = automaticKey
+        ? view.sources.first { $0.kind == .key }?.options.first { $0.kind == .key }
+        : view.sources.first { $0.kind == .account }?.options.first { $0.isDefaultAccount }
+      return implicit?.block.flatMap { $0.kind == .off ? stopped($0) : nil }
+    }
+
+    if payer.machineKey != place.machineKey {
+      if !payer.byPerson { return WorkPayerProblem(message: "Checking accounts and keys…", fix: .wait) }
+      if payer.isAccount {
+        let everywhere = payer.selection.id == "account:\(harness.accountSource)" || payer.selection.id == "account:\(harness.rawValue)"
+        if !everywhere {
+          return WorkPayerProblem(message: "You chose this account on another computer. Choose an account for this one in the model picker.", fix: .pick)
+        }
+      } else if place.isCloud {
+        return WorkPayerProblem(message: "You chose this key for your own computer. To bill it on \(Brand.cloudName), choose it again in the model picker.", fix: .pick)
+      } else if payer.isKey {
+        return WorkPayerProblem(message: "Choose this computer’s key again in the model picker.", fix: .pick)
+      }
+    }
+    guard let option = view.option(payer.selection) else {
+      let unread = payer.isAccount && !accountsRead
+      if reading { return WorkPayerProblem(message: "Checking the account or key you chose…", fix: .wait) }
+      if unread { return WorkPayerProblem(message: "Couldn’t check the accounts \(place.here).", fix: .retry) }
+      return WorkPayerProblem(message: "The account or key you chose is no longer available for \(harness.label) here. Choose another one in the model picker.", fix: .pick)
+    }
+    // The composer's own Cloud note offers the CLI for a plan.
+    if let stop = option.stop { return stopped(stop) }
+    if payer.isAccount { return nil }
+    if payer.isKey, place.isCloud, harness == .antigravity, cli {
+      return WorkPayerProblem(message: "Use a Gemini API key in chat on \(Brand.cloudName).", fix: .pick)
+    }
+    // A saved default is no agreement to bill this one Cloud start.
+    if !payer.byPerson, payer.isKey, place.isCloud, cli || option.manualOnly {
+      return WorkPayerProblem(message: "Choose the API key in the model picker to confirm Cloud billing.", fix: .pick)
+    }
+    guard payer.selection.matches(option.selection) else {
+      return WorkPayerProblem(message: "\(option.label) changed after you chose it. Choose it again to use it.", fix: .pick)
+    }
+    guard let item = option.api else { return nil }
+    guard let model = option.models(cli: cli).first(where: { $0.id == modelId }) else {
+      let listed = item.models.contains(modelId) || payer.presetId != nil
+      return WorkPayerProblem(
+        message: item.openCodeConsole == true ? "Choose a model for the selected OpenCode plan."
+          : listed ? "This key no longer lists that model. Choose another model." : "Choose a model for \(option.label).",
+        fix: .pick
+      )
+    }
+    let route = item.route(
+      for: ConnectionTarget(machineKey: place.machineKey ?? "", harness: harness), model: model.raw,
+      mode: cli ? "cli" : "chat", keptSeparate: place.keptSeparate, nativeKeys: saved.nativeKeys
+    )
+    guard let route, route.presetId == payer.presetId, route.modelId == modelId else {
+      return WorkPayerProblem(message: again, fix: .pick)
+    }
+    return nil
+  }
+
+  private func stopped(_ block: WorkPayerBlock) -> WorkPayerProblem {
+    WorkPayerProblem(message: block.reason, fix: block.actionLabel.map { .settings($0) } ?? (block.kind == .checking ? .wait : .pick))
+  }
+
+  /// The key the composer displays. Only a deliberate pick becomes a Cloud
+  /// credential override on the wire.
+  func credentialId(
+    provider: String, modelId: String, cli: Bool, onCloud: Bool, modelCredential: String?, keyState: CloudSignInKeyState
+  ) -> String? {
+    let payer = current(provider: provider, modelId: modelId)
+    if payer?.isApi == true { return nil }
+    let named = WorkCloudChatRoute.credential(
+      onCloud: onCloud, provider: provider, cli: cli, modelCredential: modelCredential,
+      accountId: payer?.accountId, choseKey: payer?.isKey == true, choseGoogle: payer?.isAccount == true
+    )
+    guard named == nil, payer == nil, onCloud, !cli, keyState == .automatic,
+          NativeApiKeyProvider(settingsProviderId: provider) != nil else { return named }
+    return "default"
+  }
+
+  /// The fields of a start, for exactly the payer the composer shows.
+  /// `credentialId` and `cloudKeyVersion` carry the Cloud choice made without
+  /// the picker, or a stored key a model row brought.
+  func fields(
+    provider: String, modelId: String, presetId: String?, credentialId: String?,
+    cloudKeyVersion: CloudKeyVersion?, disableAutomaticApiKey: Bool
+  ) -> WorkPayerFields {
+    // A Custom harness keeps its own sign-in.
+    if let presetId { return WorkPayerFields(presetId: presetId) }
+    let harness = ConnectionHarness(rawValue: provider)
+    let machineKey = place?.signedIn == true ? place?.machineKey : nil
+    func choice(_ selection: ConnectionSelection) -> NewChatConnectionChoice? {
+      guard let harness, let machineKey else { return nil }
+      return NewChatConnectionChoice(target: ConnectionTarget(machineKey: machineKey, harness: harness), selection: selection)
+    }
+    if let payer = current(provider: provider, modelId: modelId) {
+      if payer.isApi { return WorkPayerFields(presetId: payer.presetId, connectionChoice: choice(payer.selection)) }
+      if payer.isKey {
+        return WorkPayerFields(
+          credentialId: place?.isCloud == true && !payer.byPerson ? nil : "default",
+          cloudKeyVersion: place?.isCloud == true ? CloudKeyVersion(payer.selection.keyVersion) : nil,
+          connectionChoice: choice(payer.selection)
+        )
+      }
+      return WorkPayerFields(instanceId: payer.accountId, disableAutomaticApiKey: true, connectionChoice: choice(payer.selection))
+    }
+    if credentialId == "default", let cloudKeyVersion, let native = NativeApiKeyProvider(settingsProviderId: provider) {
+      // The bare Cloud start pins the key shown at Send. Only a deliberate
+      // picker choice above can send the one-chat credential override.
+      return WorkPayerFields(
+        cloudKeyVersion: cloudKeyVersion, disableAutomaticApiKey: disableAutomaticApiKey,
+        connectionChoice: choice(.key(native, keyVersion: cloudKeyVersion.value))
+      )
+    }
+    return WorkPayerFields(credentialId: credentialId, cloudKeyVersion: cloudKeyVersion, disableAutomaticApiKey: disableAutomaticApiKey)
+  }
+}
+
+extension WorkPayerModel {
+  /// `fields` for a start form without its own DAEX Cloud controls.
+  func fields(provider: String, modelId: String, cli: Bool, option: WorkModelOption?) -> WorkPayerFields {
+    let onCloud = place?.isCloud == true
+    let cloud = AccountCloudLaunchStore.shared
+    let state = cloud.hasCurrentAccountSignIns ? cloud.accountSignIns?.launchKeyState(provider) ?? .unknown : .unknown
+    let credential = credentialId(
+      provider: provider, modelId: modelId, cli: cli, onCloud: onCloud,
+      modelCredential: workLaunchCredential(modelId, option: option, catalog: nil), keyState: state
+    )
+    return fields(
+      provider: provider, modelId: modelId, presetId: nil, credentialId: credential,
+      cloudKeyVersion: onCloud && !cli && credential == "default" ? cloud.launchKeyVersion(provider) : nil,
+      disableAutomaticApiKey: onCloud && !cli && provider == "antigravity" && credential == nil
+    )
+  }
+}
+
+/// Gives an open chat's model picker the accounts and keys of that chat's computer.
+struct WorkOpenChatPayers<Content: View>: View {
+  /// Nil: the picker shows no accounts or keys (a side chat, a resting computer).
+  let sync: SyncService?
+  let sessionId: String
+  let machineKey: String?
+  let machineName: String
+  let host: ProviderAccountsHost?
+  private let content: (WorkPayerModel) -> Content
+
+  @StateObject private var payers = WorkPayerModel()
+  @ObservedObject private var saved = ApiConnectionsStore.shared
+  @ObservedObject private var account = AccountService.shared
+
+  init(
+    sync: SyncService?, sessionId: String, machineKey: String?, machineName: String,
+    host: ProviderAccountsHost?, @ViewBuilder content: @escaping (WorkPayerModel) -> Content
+  ) {
+    self.sync = sync
+    self.sessionId = sessionId
+    self.machineKey = machineKey
+    self.machineName = machineName
+    self.host = host
+    self.content = content
+  }
+
+  var body: some View {
+    content(openChat == nil ? .inactive : payers)
+      .onChange(of: openChat, initial: true) { _, chat in
+        if let chat { payers.follow(chat) }
+      }
+      .task(id: "\(machineKey ?? "")|\(account.identity?.userId ?? "")|\(host?.providerAccountsConnected == true)|\(openChat != nil)") {
+        guard let sync, openChat != nil else { return }
+        await payers.refresh(
+          .current(fleetKey: machineKey, newCloudComputer: false, name: machineName, sync: sync), host: host, using: sync
+        )
+      }
+  }
+
+  private var openChat: WorkOpenChatPayer? {
+    guard let summary = sync?.chatSummaryCache[sessionId] else { return nil }
+    return WorkOpenChatPayer(
+      provider: summary.provider, modelId: summary.modelId ?? summary.model, presetId: summary.presetId,
+      selection: summary.connectionSelection(in: saved.connections)
+    )
+  }
+}
+
+/// Keeps a composer's payer in step with its computer and the account's default for new chats.
+struct WorkPayerSync: ViewModifier {
+  @ObservedObject var payers: WorkPayerModel
+  @ObservedObject private var account = AccountService.shared
+  let place: WorkPayerPlace
+  let host: ProviderAccountsHost?
+  let sync: SyncService
+  let provider: String
+  let modelId: String
+  let cli: Bool
+  let projectId: String?
+  /// A start reads the composer, a Custom harness has its own sign-in, and a
+  /// free model needs none: nothing moves then.
+  let holds: Bool
+  /// The provider and model the composer shows next.
+  let onModel: (String, String) -> Void
+  /// The saved choices are here: a missing sign-in may move the model now.
+  let onDefaultsKnown: () -> Void
+
+  init(
+    payers: WorkPayerModel, place: WorkPayerPlace, host: ProviderAccountsHost?, sync: SyncService,
+    provider: String, modelId: String, cli: Bool, projectId: String?, holds: Bool,
+    onModel: @escaping (String, String) -> Void, onDefaultsKnown: @escaping () -> Void
+  ) {
+    self.payers = payers
+    self.place = place
+    self.host = host
+    self.sync = sync
+    self.provider = provider
+    self.modelId = modelId
+    self.cli = cli
+    self.projectId = projectId
+    self.holds = holds
+    self.onModel = onModel
+    self.onDefaultsKnown = onDefaultsKnown
+  }
+
+  func body(content: Content) -> some View {
+    content
+      .task(id: readKey) { await payers.refresh(place, host: host, using: sync) }
+      .onChange(of: "\(holds)|\(payers.seedKey(provider: provider, modelId: modelId))", initial: true) { _, _ in
+        guard !holds, let next = payers.seed(provider: provider, modelId: modelId, cli: cli) else { return }
+        onModel(provider, next)
+      }
+      .onChange(of: payers.defaultsKnown(at: place)) { _, known in
+        if known { onDefaultsKnown() }
+      }
+      // Another person's account never keeps this one's choice.
+      .onChange(of: account.identity?.userId) { _, _ in end() }
+      // A key chosen to bill DAEX Cloud was chosen for this project's chat.
+      .onChange(of: projectId) { _, _ in
+        guard !holds, let payer = payers.payer, payer.byPerson, !payer.isAccount,
+              payer.machineKey == IntegrationWhereScope.cloudKey else { return }
+        end()
+      }
+  }
+
+  /// A start in progress already read its payer, and makes its own project.
+  private func end() {
+    if let base = payers.clear() { onModel(base.provider, base.modelId) }
+  }
+
+  private var readKey: String {
+    [place.machineKey ?? "", place.fleetKey ?? "", String(place.keptSeparate), String(place.waiting),
+     account.identity?.userId ?? "", String(host?.providerAccountsConnected == true)].joined(separator: "|")
+  }
+}
+
+/// The account or key the draft runs on, beside its composer.
+struct WorkPayerPill: View {
+  let label: String
+  let isAccount: Bool
+  let onTap: () -> Void
+
+  var body: some View {
+    Button(action: onTap) {
+      HStack(spacing: 5) {
+        Image(systemName: isAccount ? "person.crop.circle" : "key")
+          .font(.system(size: 11, weight: .semibold))
+        Text(label)
+          .font(.system(size: 12, weight: .semibold))
+          .lineLimit(1)
+      }
+      .foregroundStyle(ADEColor.textSecondary)
+      .padding(.horizontal, 11)
+      .frame(minHeight: 30)
+      .adeKitPill()
+    }
+    .buttonStyle(.plain)
+    .accessibilityLabel("Runs on \(label)")
+    .accessibilityHint("Opens the models and the accounts and keys they can run on.")
+    .accessibilityIdentifier("Work.NewChat.Account")
+  }
+}
+
+/// A model id without the saved API connection OpenCode runs it on: that part names no model.
+func workConnectionModelName(_ modelId: String) -> String {
+  guard modelId.hasPrefix("opencode/daex-") else { return modelId }
+  return openCodeRegistryParts(modelId)?.modelId ?? modelId
+}
+
+/// Why Send is off for the draft's account or key, with the way out.
+struct WorkPayerNote: View {
+  let problem: WorkPayerProblem
+  let onPick: () -> Void
+  let onRetry: () -> Void
+  let onSettings: () -> Void
+
+  var body: some View {
+    HStack(spacing: 8) {
+      if problem.fix == .wait {
+        ProgressView().controlSize(.mini)
+      } else {
+        Image(systemName: "exclamationmark.triangle.fill")
+          .font(.caption)
+          .foregroundStyle(ADEColor.warning)
+          .accessibilityHidden(true)
+      }
+      Text(problem.message)
+        .font(.caption.weight(.medium))
+        .foregroundStyle(ADEColor.textPrimary)
+        .fixedSize(horizontal: false, vertical: true)
+      Spacer(minLength: 4)
+      switch problem.fix {
+      case .wait: EmptyView()
+      case .retry: button("Check again", onRetry)
+      case .pick: button("Choose", onPick)
+      case .settings(let label): button(label, onSettings)
+      }
+    }
+    .padding(.horizontal, 10)
+    .padding(.vertical, 7)
+    .background(ADEColor.surfaceBackground.opacity(0.72), in: UnevenRoundedRectangle(topLeadingRadius: 12, topTrailingRadius: 12))
+    .modifier(WorkComposerTabSurface(tint: problem.fix == .wait ? ADEColor.textMuted : ADEColor.warning))
+    .accessibilityElement(children: .contain)
+    .accessibilityIdentifier("Work.NewChat.PayerProblem")
+  }
+
+  private func button(_ title: String, _ action: @escaping () -> Void) -> some View {
+    Button(title, action: action)
+      .font(.caption.weight(.semibold))
+      .foregroundStyle(ADEColor.accent)
+      .buttonStyle(.plain)
+      .frame(minHeight: 32)
+  }
+}
+
 // MARK: - The request
 
 extension WorkChatStartRequest {
@@ -273,6 +1419,7 @@ extension WorkChatStartRequest {
     cloudKeyVersion: CloudKeyVersion? = nil,
     disableAutomaticApiKey: Bool = false,
     accountId: String?,
+    connectionChoice: NewChatConnectionChoice? = nil,
     issues: [WorkLaunchIssue],
     rawText: String,
     opener: String,
@@ -280,7 +1427,15 @@ extension WorkChatStartRequest {
     lead: Bool,
     namingSurface: WorkAutoLaneNamingSurface
   ) throws -> WorkChatStartRequest {
-    let cliProvider: String? = try cli ? workCliProviderForStart(modelId: modelId, provider: provider) : nil
+    if provider == "antigravity", presetId == nil,
+       credentialId == "default" || connectionChoice?.selection.id.hasPrefix("key:") == true,
+       !workGeminiKeySupports(modelId, providerModelId: modelOption?.id == modelId ? modelOption?.runtimeModelId : nil) {
+      throw WorkGeminiKeyModelError()
+    }
+    let cliProvider: String? = try cli
+      // A saved API connection names its agent. Its model id is the provider's own and says nothing about one.
+      ? (ConnectionRoute.isConnectionRoute(presetId) ? provider : workCliProviderForStart(modelId: modelId, provider: provider))
+      : nil
     return WorkChatStartRequest(
       provider: provider,
       modelId: modelId,
@@ -294,7 +1449,7 @@ extension WorkChatStartRequest {
         copilotContextTier: copilotContextTier,
         copilotAutoTier: copilotAutoTier
       ),
-      piMetadata: workResolvedPiModelMetadata(
+      piMetadata: ConnectionRoute.isConnectionRoute(presetId) ? nil : workResolvedPiModelMetadata(
         modelId: modelId,
         profileId: modelOption?.piProfileId,
         providerId: modelOption?.piProviderId,
@@ -307,6 +1462,7 @@ extension WorkChatStartRequest {
       cloudKeyVersion: cloudKeyVersion,
       disableAutomaticApiKey: disableAutomaticApiKey,
       accountId: credentialId == nil ? accountId : nil,
+      connectionChoice: connectionChoice,
       issues: issues,
       rawText: rawText,
       opener: opener,
@@ -397,6 +1553,7 @@ struct WorkChatStartCalls {
       credentialId: request.credentialId,
       cloudKeyVersion: request.cloudKeyVersion,
       disableAutomaticApiKey: request.disableAutomaticApiKey,
+      connectionChoice: request.connectionChoice,
       lead: request.lead,
       commandId: commandId
     )
@@ -515,6 +1672,8 @@ struct WorkChatStartCalls {
       presetId: request.presetId,
       instanceId: request.accountId,
       credentialId: request.credentialId,
+      cloudKeyVersion: request.cloudKeyVersion,
+      connectionChoice: request.connectionChoice,
       linearIssues: request.issues.compactMap(\.linearIssue),
       cols: 48,
       rows: 24,

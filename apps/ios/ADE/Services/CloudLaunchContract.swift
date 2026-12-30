@@ -539,10 +539,12 @@ enum CloudSignInKeyState: Equatable {
 /// Opaque vault revision only. Matches the account server's isCloudKeyVersion.
 struct CloudKeyVersion: Equatable, Sendable {
   let value: String
-  /// Starts and model switches send both fields together. The account server
-  /// verifies this choice before it provisions a computer or starts a turn.
-  var launchFields: [String: String] {
-    ["credentialId": "default", "expectedCloudKeyVersion": value]
+  /// A revision alone asks Cloud to recheck automatic billing. Only an
+  /// explicit choice authorizes this one start or model switch.
+  func launchFields(explicit: Bool) -> [String: String] {
+    var fields = ["expectedCloudKeyVersion": value]
+    if explicit { fields["credentialId"] = "default" }
+    return fields
   }
   init?(_ raw: String?) {
     guard let raw, [32, 36, 70].contains(raw.utf8.count),
@@ -662,11 +664,11 @@ extension CloudServerClient {
     URLQueryItem(name: "knownFreeModels", value: workAdeFreeModels.map(\.alias).joined(separator: ","))
   }
 
-  /// A launch call's query: every launch call says this app knows OpenCode
-  /// Zen's free model at the sign-in step (`cloudLaunchZenQuery`), knows the
-  /// sign-in steps in `signInStepQuery`, and names the DAEX Free Models it knows.
+  /// Launch records and queued messages can carry a pinned connection. The
+  /// worker requires CLOUD_CONNECTION_FEATURE on both reads and claims.
   private static func launchQuery(_ extra: URLQueryItem...) -> [URLQueryItem] {
     extra + [
+      URLQueryItem(name: "direct_connections", value: "1"),
       URLQueryItem(name: cloudLaunchZenQuery, value: "1"),
       knownFreeModels,
     ] + signInStepQuery
@@ -708,13 +710,23 @@ extension CloudServerClient {
   }
 
   func launch(_ launchId: String) async throws -> CloudLaunchRecord {
-    try decode(CloudLaunchRecord.self, from: try await send("GET", "cloud/launches/\(launchId)", query: Self.launchQuery()))
+    try decode(CloudLaunchRecord.self, from: try await send("GET", "cloud/launches/\(segment(launchId))", query: Self.launchQuery()))
   }
 
   /// A chat launch's messages, in order (row 1 is the first message).
   func launchMessages(_ launchId: String) async throws -> [CloudLaunchMessage] {
     struct List: Decodable { let messages: [CloudLaunchMessage] }
-    return try decode(List.self, from: try await send("GET", "cloud/launches/\(segment(launchId))/messages")).messages
+    return try decode(List.self, from: try await send("GET", "cloud/launches/\(segment(launchId))/messages", query: Self.launchQuery())).messages
+  }
+
+  /// Only the computer delivering a queued message claims it. Reading a
+  /// launch on the phone must leave its messages untouched.
+  func claimLaunchMessage(_ launchId: String, messageId: String, claimId: String) async throws -> CloudLaunchMessage {
+    let data = try JSONEncoder().encode(["claimId": claimId])
+    return try decode(CloudLaunchMessage.self, from: try await send(
+      "POST", "cloud/launches/\(segment(launchId))/messages/\(segment(messageId))/claim",
+      query: Self.launchQuery(), body: data
+    ))
   }
 
   /// A message for a chat launch whose chat doesn't run yet. The same
@@ -780,7 +792,7 @@ extension CloudServerClient {
   /// Refusals: `launch_not_waiting`, `free_models_unavailable`, `free_models_consent`.
   func switchLaunchModel(_ launchId: String, provider: String, modelId: String, expectedCloudKeyVersion: CloudKeyVersion? = nil) async throws -> CloudLaunchRecord {
     var fields = ["provider": provider, "modelId": modelId]
-    for (key, value) in expectedCloudKeyVersion?.launchFields ?? [:] { fields[key] = value }
+    for (key, value) in expectedCloudKeyVersion?.launchFields(explicit: true) ?? [:] { fields[key] = value }
     let body = try JSONEncoder().encode(fields)
     return try decode(CloudLaunchRecord.self, from: try await send("POST", "cloud/launches/\(segment(launchId))/model", query: Self.launchQuery(), body: body))
   }
