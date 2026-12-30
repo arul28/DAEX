@@ -58,7 +58,7 @@ async function nonEmptyFile(target: string): Promise<boolean> {
 export async function readCliLaunchSignIn(
   provider: TerminalResumeProvider,
   env: NodeJS.ProcessEnv,
-  options: { projectRoot?: string | null } = {},
+  options: { projectRoot?: string | null; copilotAuth?: { kind: string } | null } = {},
 ): Promise<CliLaunchSignInState> {
   try {
     switch (provider) {
@@ -141,6 +141,7 @@ export async function readCliLaunchSignIn(
       }
       case "copilot": {
         if (readEnvCaseInsensitive(env, "COPILOT_PROVIDER_BASE_URL")?.trim()) return "signed-in";
+        if (options.copilotAuth) return options.copilotAuth.kind === "none" ? "signed-out" : "signed-in";
         const { resolveCopilotSessionAuth } = await import("../ai/copilotAccountAuth");
         const auth = await resolveCopilotSessionAuth({ env, forExistingChat: false });
         return auth.kind === "none" ? "signed-out" : "signed-in";

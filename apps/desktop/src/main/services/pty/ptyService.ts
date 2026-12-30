@@ -11889,9 +11889,11 @@ export function createPtyService({
           const reason = await cloudCodexKeyFileRefusal(launchEnv);
           if (reason) throw new AdeExpectedError(reason, "user");
         }
-        const signedOut = gateProvider && !launchBringsOwnSignIn && (copilotAuth
-          ? copilotAuth.kind === "none"
-          : await readCliLaunchSignIn(gateProvider, launchEnv, { projectRoot: cloudLogin ? (cwd || projectRoot) : projectRoot }) === "signed-out");
+        const signedOut = gateProvider && !launchBringsOwnSignIn
+          && await readCliLaunchSignIn(gateProvider, launchEnv, {
+            projectRoot: cloudLogin ? (cwd || projectRoot) : projectRoot,
+            ...(copilotAuth ? { copilotAuth } : {}),
+          }) === "signed-out";
         const signInHoldProvider = signedOut ? gateProvider : null;
         if (signInHoldProvider && (effectiveArgs.awaitInitialInput || internal.wake?.automationRun)) {
           // Nobody may be at this screen to sign in: say so instead of waiting.

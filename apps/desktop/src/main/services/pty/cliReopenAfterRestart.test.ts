@@ -582,6 +582,7 @@ describe("tracked CLI conversations", () => {
     const service = makeService();
     const auth = await import("../ai/copilotAccountAuth");
     const resolve = vi.spyOn(auth, "resolveCopilotSessionAuth").mockResolvedValue({ kind: "none" });
+    vi.mocked(readCliLaunchSignIn).mockResolvedValueOnce("signed-out");
     vi.stubEnv("COPILOT_GITHUB_TOKEN", "");
     vi.stubEnv("GITHUB_TOKEN", "ambient");
     const initialPrompt = "Review the pending change";
