@@ -16,6 +16,7 @@
     .kicker { margin-top: 10px; color: rgba(232, 255, 239, 0.62); font-size: 13px; letter-spacing: 0.12em; text-transform: uppercase; }
     h1 { margin: 4px 0 6px; font-size: 40px; letter-spacing: -0.05em; }
     .sub { margin: 0 0 18px; color: rgba(232, 255, 239, 0.7); font-size: 16px; }
+    .sub b { color: #f3fff6; font-weight: 750; }
     @media (max-width: 360px) {
       .phone { padding: 48px 14px 20px; }
       h1 { font-size: 32px; }
@@ -50,11 +51,12 @@
   <div class="phone" id="app"></div>
   <script>
     const screen = new URLSearchParams(location.search).get("screen") || "home";
-    const reminder = screen === "refresh" ? "8:00 am" : "6:00 pm";
+    const refreshed = screen === "refresh" || screen === "fern-refresh";
+    const reminder = refreshed ? "8:00 am" : "6:00 pm";
     const home = `
       <div class="kicker">Today</div>
       <h1>Moss</h1>
-      <p class="sub">Reminder at ${reminder}.</p>
+      <p class="sub">Reminder at <b>${reminder}</b>.</p>
       <div class="card ${screen === "refresh" ? "flash" : ""}"><div class="art fern"></div><div class="grow"><div class="name">Fern</div><div class="meta">${reminder}</div></div><div class="pill due">Due</div></div>
       <div class="card"><div class="art pothos"></div><div class="grow"><div class="name">Pothos</div><div class="meta">Happy this week</div></div><div class="pill ok">OK</div></div>
       <div class="card"><div class="art snake"></div><div class="grow"><div class="name">Snake plant</div><div class="meta">Soil is dry</div></div><div class="pill due">Water</div></div>`;
@@ -62,10 +64,12 @@
       <div class="back">Moss</div>
       <div class="hero"></div>
       <h1>Fern</h1>
-      <p class="sub">Last watered yesterday. Next reminder at ${reminder}.</p>
+      <p class="sub" id="fern-reminder">Last watered yesterday. Next reminder at <b>${reminder}</b>.</p>
       <button class="water">Mark watered</button>
-      <div class="note">Keep Fern in bright shade. Check the soil before the evening reminder.</div>`;
-    document.getElementById("app").innerHTML = screen === "fern" ? fern : home;
+      <div class="note">Keep Fern in bright shade. Check the soil before the ${refreshed ? "morning" : "evening"} reminder.</div>`;
+    const app = document.getElementById("app");
+    app.innerHTML = screen === "fern" || screen === "fern-refresh" ? fern : home;
+    if (screen === "fern-refresh") app.classList.add("flash");
   </script>
 </body>
 </html>
