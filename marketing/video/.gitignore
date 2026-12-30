@@ -1,0 +1,19 @@
+node_modules/
+# Captured frames are regenerated with `node capture/run.mjs <script>`; their JSON is kept.
+public/captures/*/
+.review/
+.scratch/
+out/
+# The filmed frames of the DAEX Leads ad (README, "The DAEX Leads ad")
+public/leads/
+# The root ignores every PNG; the real-footage ads need these
+!public/ios/**/*.png
+!public/linux/**/*.png
+!public/lanes/**/*.png
+!public/sync/**/*.png
+!public/pip/**/*.png
+!public/upstream/**/*.png
+!public/byos/**/*.png
+!public/brand/icon-*.png
+!public/brand/letter-*.png
+!public/brand/mark-white.png

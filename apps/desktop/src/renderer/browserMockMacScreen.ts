@@ -9,13 +9,16 @@ import { mockParam } from "./browserMockAndroidUtil";
  * `=windows-private` and `=windows-shared` are a Windows PC's two screens, with
  * `&mockHostPlatform=win32`. `=windows-no-password` has no saved password and
  * no screen yet; Start fails as when Windows rejects the password typed in
- * DAEX's sign-in dialog.
+ * DAEX's sign-in dialog. With `&mockHostPlatform=linux` it is a Linux
+ * machine's screen ("Linux Desktop").
  */
 export function createMockMacScreen(base: Record<string, unknown>): Record<string, unknown> | null {
   const mode = mockParam("mockMacScreen");
   if (mode === null) return null;
   const noPassword = mode === "windows-no-password";
   const seatMode = mode === "windows-private" || noPassword ? "private" : mode === "windows-shared" ? "shared" : null;
+  // Read once: the app's own navigation later drops the preview's query string.
+  const linuxHost = mockParam("mockHostPlatform") === "linux";
   const windowsDesktop: WindowsDesktopStatus | null = seatMode && {
     state: "ready", locked: false, childSessionsEnabled: true, remoteDesktopAllowed: true, passwordSaved: !noPassword,
     consoleSessionId: 1, driverSessionId: 2, hostIsConsoleSession: true, childSessionId: seatMode === "private" ? 2 : null,
@@ -37,7 +40,7 @@ export function createMockMacScreen(base: Record<string, unknown>): Record<strin
   const recording = () => ({ running: recordingSince != null, startedAt: recordingSince, filePath: null, caption: null });
   const status = (laneId: string | null | undefined): MacDesktopStatus => ({
     ...base,
-    platform: seatMode ? "win32" : "darwin",
+    platform: seatMode ? "win32" : linuxHost ? "linux" : "darwin",
     ...(windowsDesktop ? { windowsDesktop } : {}),
     supported: true,
     unsupportedReason: null,
