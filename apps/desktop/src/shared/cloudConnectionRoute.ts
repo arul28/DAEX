@@ -8,11 +8,17 @@ import { cloudLaunchIsUnattended } from "./cloudSignIns";
 
 export const CLOUD_CONNECTION_MISMATCH = "This API key doesn't match the selected harness or model. Choose the connection again.";
 
+/** A resume can carry OpenCode's provider/model spelling. Preserve the exact
+ * provider for local account lookup. This is never used to validate a key. */
+export function cloudOpenCodeSource(model: string): string | undefined {
+  return decodeOpenCodeRegistryId(model)?.openCodeProviderId ?? model.trim().match(/^([^/]+)\//)?.[1];
+}
+
 /** An unbound paid model cannot use a previous login or the shared OpenRouter key. */
 export function needsCloudConsoleKey(provider: string, model?: string | null): boolean {
   if (provider !== "opencode" || !model || isFreeModelId(model)) return false;
-  const source = decodeOpenCodeRegistryId(model)?.openCodeProviderId;
-  return !!source && isOpenCodeHouseProvider(source);
+  const source = cloudOpenCodeSource(model);
+  return !!source && isOpenCodeHouseProvider(source.trim().toLowerCase());
 }
 
 type Controls = Record<string, unknown>;

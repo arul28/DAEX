@@ -291,6 +291,8 @@ describe("Claude CLI launch sign-in", () => {
     const unbound = { openCodeSelection: undefined, connectionKeyVersion: undefined };
     for (const invalid of [
       body(zen, unbound), body(go, unbound),
+      body("opencode/glm-5", unbound), body("OpenCode-Go/beam-free", unbound),
+      body("opencode/OpenCode-Go/beam-free", unbound), body("opencode/model-one"), body("opencode-go/model-one", goChoice),
       body(go), body(encodeOpenCodeRegistryId("opencode", "example-free")), body(zen, { credentialId: "default" }),
       body(zen, { connectionKeyVersion: "stale" }), body(zen, { openCodeSelection: { id: "account:local", source: "opencode" } }),
     ]) expect((await start(invalid)).status).toBe(400);

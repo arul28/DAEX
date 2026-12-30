@@ -4303,9 +4303,9 @@ describe("createAgentChatService", () => {
       await cloudCliKey("anthropic");
       const otherHome = path.join(tmpHomeRoot, "other-claude");
       vi.stubEnv("CLAUDE_CONFIG_DIR", otherHome);
-      const create = vi.fn();
-      const resumeSession = vi.fn(async () => { throw new Error("PTY unavailable"); });
-      const { service, sessionService } = createService({ ptyService: { create, resumeSession } });
+      const failure = new Error("PTY unavailable");
+      const ptyService = { create: vi.fn(), resumeSession: vi.fn().mockRejectedValue(failure) };
+      const { service, sessionService } = createService({ ptyService });
       try {
         const sessionId = "keyed-claude";
         const targetId = "12ef3456-1234-4567-890a-123456789012";
@@ -4327,9 +4327,9 @@ describe("createAgentChatService", () => {
         const { capsule } = await service.prepareCloudRestCapsule(args);
         expect(capsule.cli?.continuation).toBe("resume");
         const restore = { sessionId: "restored-claude", laneId: "lane-1", toolType: "claude", title: null, capsule, prompt: "Continue", clientMessageId: "m1" };
-        await expect(service.restoreSavedCloudCli(restore)).rejects.toThrow(/could not resume/);
-        expect(resumeSession).toHaveBeenCalledWith(expect.objectContaining({ sessionId: restore.sessionId }), { requireResume: true });
-        expect(create).not.toHaveBeenCalled();
+        await expect(service.restoreSavedCloudCli(restore)).rejects.toBe(failure);
+        expect(ptyService.resumeSession).toHaveBeenCalledWith(expect.objectContaining({ sessionId: restore.sessionId }), { requireResume: true });
+        expect(ptyService.create).not.toHaveBeenCalled();
         expect(sessionService.get(restore.sessionId)).toBeFalsy();
       } finally {
         vi.unstubAllEnvs();

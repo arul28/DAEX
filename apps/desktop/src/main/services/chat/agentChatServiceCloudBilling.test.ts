@@ -5,6 +5,7 @@ import {
   createService,
   fs,
   installClaudeResponseFixture,
+  mapPermissionToCodex,
   path,
   readPersistedChatState,
   tmpRoot,
@@ -208,6 +209,8 @@ it("keeps selected accounts off the Cloud key and carries explicit keys only wit
   resetSharedProviderInstanceStoresForTests();
   const history = await import("../externalSessions/events");
   const realHistory = await vi.importActual<typeof history>("../externalSessions/events");
+  const mapping = await vi.importActual<typeof import("./permissionMapping")>("./permissionMapping");
+  const previousMapping = vi.mocked(mapPermissionToCodex).getMockImplementation()!;
   const summarySpy = vi.spyOn(apiKeyStore, "getApiCredentialSummary").mockReturnValue({
     provider: "openai", credentialId: "default", label: "OpenAI API key",
     source: "store", envVar: "OPENAI_API_KEY", updatedAt: "2026-01-01T00:00:00.000Z",
@@ -216,6 +219,8 @@ it("keeps selected accounts off the Cloud key and carries explicit keys only wit
     status: "ready", provider: "codex", instanceId: null, env: {},
   } as any);
   try {
+    // The shared harness maps every mode to Plan. Check the real Full access policy too.
+    vi.mocked(mapPermissionToCodex).mockImplementation(mapping.mapPermissionToCodex);
     const store = getMachineProviderInstanceStore();
     const secondary = store.create({ provider: "codex", label: "Work" }).instance;
     store.setDefault(secondary.id);
@@ -322,6 +327,7 @@ it("keeps selected accounts off the Cloud key and carries explicit keys only wit
         });
     }
   } finally {
+    vi.mocked(mapPermissionToCodex).mockImplementation(previousMapping);
     vi.mocked(history.discoverExternalSessionRecord).mockResolvedValue(null);
     vi.mocked(history.jsonlSourceFor).mockReturnValue(null);
     vi.mocked(history.loadWholeExternalSessionHistory).mockResolvedValue({ events: [], partial: null });

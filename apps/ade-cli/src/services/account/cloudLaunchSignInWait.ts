@@ -38,10 +38,9 @@ import type { DetectedAuth } from "../../../../desktop/src/main/services/ai/auth
 import type { SessionConnection } from "../../../../desktop/src/main/services/chat/sessionConnectionAdmission";
 import { cloudSignInSpec } from "../../../../desktop/src/shared/cloudSignIns";
 import { isFreeModelId } from "../../../../desktop/src/shared/freeModels";
-import { decodeOpenCodeRegistryId } from "../../../../desktop/src/shared/opencodeProviders";
 import { decodeConnectionRoute, isConnectionRoute, isOpenCodeConnectionModel, savedOpenCodeConnection } from "../../../../desktop/src/shared/connectionRoute";
 import { expectedErrorKind } from "../../../../desktop/src/shared/expectedError";
-import { CLOUD_CONNECTION_MISMATCH, cloudConsoleSelection, needsCloudConsoleKey, sameConsoleSelection } from "../../../../desktop/src/shared/cloudConnectionRoute";
+import { CLOUD_CONNECTION_MISMATCH, cloudConsoleSelection, cloudOpenCodeSource, needsCloudConsoleKey, sameConsoleSelection } from "../../../../desktop/src/shared/cloudConnectionRoute";
 import type { CliSessionRoute } from "../../../../desktop/src/shared/cliSessionRoute";
 import type { ConnectionSelection } from "../../../../desktop/src/shared/connectionPreferences";
 import { ADE_FREE_OPENCODE_PROVIDER_ID } from "../../../../desktop/src/shared/adeFreeModels";
@@ -356,6 +355,8 @@ export function createProviderReady(
         return connectionFailure(error);
       }
     }
+    // No Console selection reaches this branch. A sign-in or a default key
+    // cannot authorize either paid plan, even on a continued Chat or CLI.
     if (needsCloudConsoleKey(provider, options?.model)) {
       return { kind: "failed", error: "Choose a Console key and plan in OpenCode before continuing." };
     }
@@ -375,17 +376,8 @@ export function createProviderReady(
         return connectionFailure(error);
       }
     }
-    // A preset resolves its own source in launchPlan. Native models can arrive
-    // as registry IDs or as OpenCode's <provider>/<model> on resume.
     const model = provider === "opencode" && !options?.presetId?.trim() ? options?.model?.trim() : undefined;
-    const openCodeSource = model
-      ? decodeOpenCodeRegistryId(model)?.openCodeProviderId ?? model.match(/^([^/]+)\//)?.[1]
-      : undefined;
-    // No Console selection reaches this branch. A sign-in or a default key
-    // cannot authorize either paid plan, even on a continued Chat or CLI.
-    if (openCodeSource && isOpenCodeHouseProvider(openCodeSource.trim().toLowerCase()) && !isFreeModelId(model)) {
-      return { kind: "failed", error: "Choose a Console key and plan in OpenCode before continuing." };
-    }
+    const openCodeSource = model ? cloudOpenCodeSource(model) : undefined;
     let instanceId = options?.instanceId?.trim();
     const native = nativeKeyProvider(provider);
     const selected = options?.credentialId?.trim();
