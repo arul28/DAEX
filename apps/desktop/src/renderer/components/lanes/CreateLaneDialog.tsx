@@ -507,8 +507,8 @@ export function CreateLaneDialog({
                 <button
                   type="button"
                   className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-base transition hover:bg-fg/[0.08] focus-visible:outline focus-visible:outline-1 focus-visible:outline-accent disabled:opacity-45 ${suggestedEmoji && !selectedEmoji ? "text-fg/40" : "text-fg"}`}
-                  aria-label={selectedEmoji ? `Change lane emoji, current ${selectedEmoji}` : suggestedEmoji ? `Accept Jev's suggested emoji ${suggestedEmoji} and open picker` : "Choose lane emoji"}
-                  title={suggestedEmoji && !selectedEmoji ? "Suggested by Jev · click to accept and choose" : "Choose lane emoji"}
+                  aria-label={selectedEmoji ? `Change lane emoji, current ${selectedEmoji}` : suggestedEmoji ? `Accept suggested emoji ${suggestedEmoji} and open picker` : "Choose lane emoji"}
+                  title={suggestedEmoji && !selectedEmoji ? "Suggested emoji · click to accept and choose" : "Choose lane emoji"}
                   onClick={() => {
                     if (suggestedEmoji && !selectedEmoji) onAcceptSuggestedEmoji?.();
                   }}

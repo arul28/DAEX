@@ -2,14 +2,16 @@ import { useMemo, useRef, useState } from "react";
 import { CheckCircle, Key, Trash, WarningCircle } from "@phosphor-icons/react";
 import type { AiApiKeyVerificationResult } from "../../../shared/types";
 import type { OpenCodeProviderAuthMethod } from "../../../shared/types/config";
-import { openCodeSignInViaProvider } from "../../../shared/opencodeProviders";
 import { confirmDialog, type DialogAction } from "../ui/dialog";
 import { Banner } from "../ui/notice/Banner";
 import { useSettingsMachineScope } from "./SettingsMachineScope";
 import { SignInMethodRows, type SignInMethodRow } from "./providers/SignInMethodRows";
 import {
   OpenCodeAccountsSection,
+  OpenCodeBlockers,
   OpenCodeCloudLoginForm,
+  openCodeBlockedReason,
+  scrollToError,
   useOpenCodeAccounts,
   useOpenCodeCloudLogin,
 } from "./providers/opencode/OpenCodeAccounts";
@@ -26,6 +28,7 @@ import { signInMachineWords } from "./providers/signInSheetParts";
 import { useSuccessHold } from "./providers/signInSheetFrame";
 import { isImeComposing } from "../../lib/imeComposition";
 import { plainErrorText } from "../../lib/plainError";
+import { isWebClientMode } from "../../lib/webClientMode";
 import { BRAND } from "../../../shared/brand";
 
 export type OpenCodeProviderDetail = {
@@ -51,18 +54,14 @@ export type OpenCodeProviderDetail = {
 /** `host`: a key an SDK host supplied for this run, held in memory only. */
 export type ApiKeySource = "config" | "env" | "store" | "host";
 
-/** Another provider's sign-in, for a provider with none of its own. */
-export type OpenCodeSignInVia = { providerId: string; providerName: string; methods: OpenCodeProviderAuthMethod[] };
-
 /**
- * The open detail view's row and the sign-in it borrows, if any (OpenCode Go
- * signs in through `opencode`). The row outlives a refresh that briefly drops
- * it, so the dialog, and any sign-in running inside it, is not unmounted.
+ * The open detail view's row. It outlives a refresh that briefly drops it, so
+ * the dialog, and any sign-in running inside it, is not unmounted.
  */
 export function useOpenCodeProviderDetail(
   detailProviderId: string | null,
   catalog: readonly OpenCodeProviderDetail[],
-): { provider: OpenCodeProviderDetail | null; signInVia: OpenCodeSignInVia | undefined } {
+): OpenCodeProviderDetail | null {
   const lastRef = useRef<OpenCodeProviderDetail | null>(null);
   const provider = useMemo(() => {
     if (!detailProviderId) return null;
@@ -71,13 +70,7 @@ export function useOpenCodeProviderDetail(
     return lastRef.current?.id === detailProviderId ? lastRef.current : null;
   }, [detailProviderId, catalog]);
   lastRef.current = provider;
-  const signInVia = useMemo((): OpenCodeSignInVia | undefined => {
-    const viaId = provider ? openCodeSignInViaProvider(provider.id) : null;
-    const via = viaId ? catalog.find((p) => p.id === viaId) : undefined;
-    if (!via?.methods.some((m) => m.type === "oauth")) return undefined;
-    return { providerId: via.id, providerName: via.name, methods: via.methods };
-  }, [provider, catalog]);
-  return { provider, signInVia };
+  return provider;
 }
 
 /** They also take a key, so a list of ways that did not load would hide the account sign-in without a word. */
@@ -178,13 +171,12 @@ function KeyForm({
 
 export function OpenCodeProviderDetailModal({
   provider,
-  signInVia,
   keySource,
   verification,
   verifying,
   authMethodsError,
   onClose,
-  onConnected,
+  onAccountsChanged,
   onRetryAuthMethods,
   onSaveKey,
   onDeleteKey,
@@ -197,20 +189,17 @@ export function OpenCodeProviderDetailModal({
   /** When set, OpenCode auth-method discovery failed (SuperGrok / ChatGPT OAuth may be missing). */
   authMethodsError?: string | null;
   onClose: () => void;
-  onConnected: () => void;
+  /** A new sign-in, a switch, a rename or a sign-out of one account. */
+  onAccountsChanged: () => void;
   onRetryAuthMethods?: () => void;
   onSaveKey: (key: string) => Promise<void>;
   onDeleteKey: () => Promise<void>;
   onVerifyKey: () => Promise<void>;
-  /**
-   * Sign in through another provider's methods, for a provider with no sign-in
-   * of its own (`openCodeSignInViaProvider` in `shared/opencodeProviders.ts`).
-   */
-  signInVia?: OpenCodeSignInVia;
 }) {
+  const { hasKey } = provider;
   const signInTarget = useMemo(
-    () => signInVia ?? { providerId: provider.id, providerName: provider.name, methods: provider.methods },
-    [provider.id, provider.methods, provider.name, signInVia],
+    () => ({ providerId: provider.id, providerName: provider.name, methods: provider.methods }),
+    [provider.id, provider.methods, provider.name],
   );
   const hasOauth = signInTarget.methods.some((method) => method.type === "oauth");
   const canSignIn = hasOauth || signInTarget.methods.some((method) => method.type === "cloud");
@@ -221,52 +210,61 @@ export function OpenCodeProviderDetailModal({
   const { pin, machineName, isThisMachine } = useSettingsMachineScope();
   const machineLabel = signInMachineWords(isThisMachine, machineName);
   const hostSignIn = useOpenCodeHostSignIn(signInTarget.providerId);
-  // A computer whose DAEX predates accounts cannot list them; the sheet then
-  // keeps its plain sign-in, which still works there.
   const accountsState = useOpenCodeAccounts(signInTarget.providerId, pin);
   const { accounts, reload: reloadAccounts } = accountsState;
+  // An older DAEX there cannot check that no session runs before a change, so nothing changes until it is updated.
+  const updateFirst = accountsState.unsupported ? `Update ${BRAND.NAME} on ${machineLabel} first.` : null;
+  /** The computer did not say yet what it can do. */
+  const firstRead = accountsState.loading && !accountsState.ready && !accountsState.error;
+  // A chat or a terminal that runs on the provider keeps the account that pays.
+  const held = updateFirst ?? openCodeBlockedReason(accountsState.blockers);
   const envVars = provider.envVars?.length ? provider.envVars : provider.envVar ? [provider.envVar] : [];
   // Prefer live OpenCode auth methods when present. Fall back to the known
   // env-key catalog only when OpenCode has not advertised methods yet (or only
   // OAuth was advertised for a dual-auth provider we also list in API_KEY_PROVIDERS).
   const supportsKey = provider.methods.some((method) => method.type === "api") || envVars.length > 0;
-  const canVerify = provider.verificationSupported === true;
+  // DAEX Web has no key check to run.
+  const canVerify = !isWebClientMode() && provider.verificationSupported === true;
   const outsideKey = keySource === "env" || keySource === "config" || keySource === "host";
   // Connected OpenCode sessions (OAuth or key mirrored into OpenCode) must always
   // offer Disconnect, even when auth-method discovery failed and methods[] is
-  // empty. A provider signed in through another one is disconnected there.
-  const canDisconnect = keySource !== "env" && keySource !== "config" && ((!signInVia && provider.connected) || keySource === "store");
+  // empty.
+  const canDisconnect = keySource !== "env" && keySource !== "config" && (provider.connected || keySource === "store");
   // A provider with free models is usable before any sign-in. With a sign-in
-  // on offer, "signed in" is claimed only for a real login or key. Through
-  // another provider's sign-in, this provider's own models are the proof.
-  const signedIn = signInVia
-    ? provider.connected
-    : hasOauth
-      ? provider.signedIn === true || provider.hasKey
-      : provider.connected;
-  /** A login with no account row: an older DAEX there, or another provider's sign-in. */
-  const plainLogin = accounts.length === 0 && signedIn && (provider.signedIn === true || !provider.hasKey);
+  // on offer, "signed in" is claimed only for a real login or key.
+  const signedIn = hasOauth ? provider.signedIn === true || hasKey : provider.connected;
+  /** A login with no account row: an older DAEX there, or its accounts could not be read. */
+  const plainLogin = accounts.length === 0 && signedIn && (provider.signedIn === true || !hasKey);
   /** Signed in, and the first read of which accounts is on its way. */
   const readingAccounts = plainLogin && accountsState.loading;
 
   const [view, setView] = useState<"home" | "add" | "cloud">("home");
   // Only a key to give: its field is open from the start.
-  const [editingKey, setEditingKey] = useState(!canSignIn && supportsKey && !provider.hasKey);
+  const [editingKey, setEditingKey] = useState(!canSignIn && supportsKey && !hasKey);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  /** Read out, not drawn: the sheet already shows the result, and a toast would cover its buttons. */
+  const [spoken, setSpoken] = useState("");
 
   const changed = () => {
     void reloadAccounts();
-    onConnected();
+    onAccountsChanged();
   };
-  const signIn = useOpenCodeSignIn({ target: signInTarget, onConnected: changed });
+  // Refused because a session started since the last read: go back to the list, which names it.
+  const showBlockers = () => {
+    setView("home");
+    void reloadAccounts();
+  };
+  const signIn = useOpenCodeSignIn({ target: signInTarget, onConnected: changed, onBlocked: showBlockers });
   const cloudLogin = useOpenCodeCloudLogin({
     ...signInTarget,
     pin,
     onAdded: () => {
       setView("home");
+      setSpoken(`${provider.name} connected`);
       changed();
     },
+    onBlocked: showBlockers,
   });
   const flowOpen = signIn.stage !== "idle";
   const { leave } = signIn;
@@ -287,22 +285,35 @@ export function OpenCodeProviderDetailModal({
       : {
           title: accounts.length > 1 ? `Sign out of all ${accounts.length} accounts?` : `Sign out of ${provider.name}?`,
           message: `OpenCode on ${machineLabel} stops using ${provider.name} until you sign in again.${
-            accounts.some((account) => account.cloud?.synced) ? " Its cloud logins go from all your computers." : ""}`,
+            keySource === "store" ? " The saved key is deleted too." : ""}`,
           confirmLabel: "Sign out",
           destructive: true,
         }).then((ok) => {
-      if (ok) void remove();
+      if (ok) void remove(what);
     });
   };
 
-  const remove = async () => {
-    setBusy(true);
+  const checkKey = async () => {
     setError(null);
     try {
+      await onVerifyKey();
+    } catch (err) {
+      setError(plainErrorText(err, `${BRAND.NAME} couldn't check that key.`));
+    }
+  };
+
+  const remove = async (what: "key" | "login") => {
+    setBusy(true);
+    setError(null);
+    setSpoken("");
+    try {
       await onDeleteKey();
+      setSpoken(what === "key" ? `${provider.name} key deleted` : `Signed out of ${provider.name}`);
       await reloadAccounts();
     } catch (err) {
       setError(plainErrorText(err, `${BRAND.NAME} couldn't remove that.`));
+      // It may have been refused for a session that just started.
+      void reloadAccounts();
     } finally {
       setBusy(false);
     }
@@ -313,10 +324,11 @@ export function OpenCodeProviderDetailModal({
     ...signInTarget,
     hostSignIn,
     machineLabel,
-    disabled: busy,
+    disabled: busy || firstRead,
     onPick: (index) => {
       setEditingKey(false);
       if (signInTarget.methods[index]?.type === "cloud") {
+        setSpoken("");
         cloudLogin.open(index);
         setView("cloud");
       } else {
@@ -329,31 +341,43 @@ export function OpenCodeProviderDetailModal({
       providerName={provider.name}
       placeholder={provider.placeholder ?? "Paste your key"}
       envVars={envVars}
-      replacing={provider.hasKey}
+      replacing={hasKey}
       onSave={async (key) => {
-        await onSaveKey(key);
+        setSpoken("");
+        try {
+          await onSaveKey(key);
+        } catch (err) {
+          void reloadAccounts();
+          throw err;
+        }
+        setSpoken(`${provider.name} key saved`);
         setEditingKey(false);
       }}
       onCancel={() => setEditingKey(false)}
     />
   );
-  const addKeyRow: SignInMethodRow | null = supportsKey && !provider.hasKey
+  // The banner above says which computer to update, so the rows are short.
+  const rowHeld = updateFirst ? "Needs the update" : held;
+  const addKeyRow: SignInMethodRow | null = supportsKey && !hasKey
     ? {
         id: "key",
         icon: <Key size={17} />,
-        name: signInVia || accounts.length > 0 ? "API key instead" : "API key",
-        line: signInVia
-          ? "Optional: the sign-in above is enough."
-          : accounts.length > 0
-            ? "Used only while no account is signed in."
-            : `Paste a key you made on ${providerPossessive(provider.name)} site.`,
+        name: accounts.length > 0 ? "API key instead" : "API key",
+        line: accounts.length > 0
+          ? "Used only while no account is signed in."
+          : `Paste a key you made on ${providerPossessive(provider.name)} site.`,
+        blocked: rowHeld,
         body: keyForm,
-        open: editingKey,
+        open: editingKey && !held,
         disabled: busy,
         onPick: () => setEditingKey((open) => !open),
       }
     : null;
-  const usable = ways.rows.filter((row) => !row.blocked);
+  const holdRow = (row: SignInMethodRow): SignInMethodRow => (rowHeld && !row.blocked ? { ...row, blocked: rowHeld } : row);
+  const wayRows = ways.rows.map(holdRow);
+  const moreRows = ways.more.map(holdRow);
+  // Rows that wait for a moment keep their place. Ways that never work from here go last.
+  const usable = ways.rows.filter((row) => !row.blocked).map(holdRow);
   const blocked = ways.rows.filter((row) => row.blocked);
   /** The suggested way carries the one filled button, until a key field has it. */
   const lead = (rows: SignInMethodRow[], action: string): SignInMethodRow[] =>
@@ -373,7 +397,11 @@ export function OpenCodeProviderDetailModal({
             ? "The key works."
             : `Saved in ${BRAND.NAME} on ${machineLabel}.`;
 
-  const savedKey = supportsKey && provider.hasKey ? (
+  // Deleting the key goes through the same call as "Sign out of all", so it
+  // would take the accounts with it.
+  const deleteKeyBlocked = held ?? (accounts.length > 0 ? "This also signs out every account. Use Sign out below." : null);
+
+  const savedKey = supportsKey && hasKey ? (
     <section className="ade-oc-acct" aria-label={`${provider.name} API key`}>
       {accounts.length > 0 ? <header className="ade-oc-acct-head"><h3 className="ade-oc-label">API key</h3></header> : null}
       <ul className="ade-ways-list">
@@ -392,18 +420,28 @@ export function OpenCodeProviderDetailModal({
             </div>
             <div className="ade-oc-acct-actions">
               {canVerify ? (
-                <button type="button" className="ade-sis-button ade-oc-acct-use" disabled={busy || verifying} onClick={() => void onVerifyKey()}>Check</button>
+                <button type="button" className="ade-sis-button ade-oc-acct-use" disabled={busy || verifying} onClick={() => void checkKey()}>Check</button>
               ) : null}
               {outsideKey ? null : (
                 <>
-                  <button type="button" className="ade-sis-button ade-oc-acct-use" disabled={busy || editingKey} onClick={() => setEditingKey(true)}>Replace</button>
+                  <button
+                    type="button"
+                    className="ade-sis-button ade-oc-acct-use"
+                    disabled={busy || editingKey}
+                    aria-disabled={held ? true : undefined}
+                    title={held ?? undefined}
+                    onClick={held ? undefined : () => setEditingKey(true)}
+                  >
+                    Replace
+                  </button>
                   <button
                     type="button"
                     className="kit-icon-btn ade-oc-acct-signout"
                     disabled={busy}
-                    aria-label={`Delete the ${provider.name} key`}
-                    title="Delete"
-                    onClick={() => askToRemove("key")}
+                    aria-disabled={deleteKeyBlocked ? true : undefined}
+                    aria-label={deleteKeyBlocked ? `Delete the ${provider.name} key. ${deleteKeyBlocked}` : `Delete the ${provider.name} key`}
+                    title={deleteKeyBlocked ?? "Delete"}
+                    onClick={deleteKeyBlocked ? undefined : () => askToRemove("key")}
                   >
                     <Trash size={14} />
                   </button>
@@ -418,13 +456,22 @@ export function OpenCodeProviderDetailModal({
   ) : null;
 
   // ── The views ──
+  const blockersList = (
+    <OpenCodeBlockers
+      blockers={accountsState.blockers}
+      providerName={provider.name}
+      machineName={machineLabel}
+      checking={accountsState.loading}
+      onCheckAgain={() => void reloadAccounts()}
+    />
+  );
   const place = useOpenCodePlace();
   const models = typeof provider.modelCount === "number"
     ? `${provider.modelCount} model${provider.modelCount === 1 ? "" : "s"} in OpenCode${isThisMachine ? "" : ` on ${machineName}`}`
     : null;
   const asksToSignIn = canSignIn && !signedIn && accounts.length === 0;
 
-  let title = asksToSignIn ? `Sign in to ${provider.name}` : signedIn || provider.hasKey || accounts.length > 0 ? provider.name : `Connect ${provider.name}`;
+  let title = asksToSignIn ? `Sign in to ${provider.name}` : signedIn || hasKey || accounts.length > 0 ? provider.name : `Connect ${provider.name}`;
   let status: string | null = null;
   let actions: DialogAction[];
   let body: React.ReactNode;
@@ -443,10 +490,19 @@ export function OpenCodeProviderDetailModal({
   } else if (view === "add") {
     title = `Add ${/^[aeiou]/iu.test(provider.name) ? "an" : "a"} ${provider.name} account`;
     actions = [{ label: "Back", onClick: () => setView("home"), variant: "secondary" }];
-    body = <SignInMethodRows label={title} rows={lead(ways.rows, "Sign in")} more={ways.more} />;
+    body = (
+      <div className="ade-oc-home">
+        {blockersList}
+        <p className="ade-oc-intro">
+          {`After you sign in, this account pays for ${provider.name} models on ${machineLabel}. You can switch back.`}
+        </p>
+        <SignInMethodRows label={title} rows={lead(wayRows, "Sign in")} more={moreRows} />
+      </div>
+    );
   } else {
     actions = [
-      ...(canDisconnect && !readingAccounts && (accounts.length > 0 || plainLogin)
+      // A lone account has its own sign-out in its row. With a key behind it, only this one removes both.
+      ...(canDisconnect && !held && !readingAccounts && (accounts.length > 1 || (accounts.length === 1 && hasKey) || plainLogin)
         ? [{
             label: accounts.length > 1 ? "Sign out of all" : "Sign out",
             ariaLabel: `${accounts.length > 1 ? "Sign out of all accounts for" : "Sign out of"} ${provider.name}`,
@@ -455,12 +511,13 @@ export function OpenCodeProviderDetailModal({
             variant: "secondary" as const,
           }]
         : []),
-      { label: signedIn || provider.hasKey || accounts.length > 0 ? "Done" : "Close", onClick: onClose, variant: "secondary" },
+      { label: signedIn || hasKey || accounts.length > 0 ? "Done" : "Close", onClick: onClose, variant: "secondary" },
     ];
     body = (
       <div className="ade-oc-home">
-        {error ? <Banner layout="inline" model={{ id: "opencode-provider-error", tone: "error", title: error }} /> : null}
-        {authMethodsError && !hasOauth && !provider.hasKey && (provider.connected || !supportsKey || SIGNS_IN_WITH_ACCOUNT.has(provider.id)) ? (
+        {error ? <div ref={scrollToError}><Banner layout="inline" model={{ id: "opencode-provider-error", tone: "error", title: error }} /></div> : null}
+        {blockersList}
+        {authMethodsError && !updateFirst && !hasOauth && !hasKey && (provider.connected || !supportsKey || SIGNS_IN_WITH_ACCOUNT.has(provider.id)) ? (
           <Banner
             layout="inline"
             model={{
@@ -474,22 +531,23 @@ export function OpenCodeProviderDetailModal({
             }}
           />
         ) : null}
-        {accounts.length === 0 && accountsState.error && !accountsState.loading ? (
-          // The plain sign-in below still works (a computer on an older
-          // DAEX has no account list to give); say the list is missing.
+        {accounts.length === 0 && (updateFirst || (accountsState.error && !accountsState.loading)) ? (
           <Banner
             layout="inline"
             model={{
               id: `opencode-accounts-load-${signInTarget.providerId}`,
               tone: "warning",
-              title: `Could not load ${signInTarget.providerName} accounts on ${machineLabel}.`,
-              actions: [{ label: "Retry", onClick: () => void reloadAccounts(), variant: "secondary" }],
+              title: updateFirst
+                ? `Update ${BRAND.NAME} on ${machineLabel} to change this.`
+                : `Could not load ${signInTarget.providerName} accounts on ${machineLabel}.`,
+              actions: [{
+                label: accountsState.loading ? "Checking…" : updateFirst ? "Check again" : "Retry",
+                onClick: () => void reloadAccounts(), disabled: accountsState.loading, variant: "secondary",
+              }],
             }}
           />
         ) : null}
-        {signInVia ? (
-          <p className="ade-oc-intro">{`${provider.name} comes with your opencode.ai account. One sign-in covers both.`}</p>
-        ) : provider.connected && !signedIn && accounts.length === 0 ? (
+        {provider.connected && !signedIn && accounts.length === 0 && !updateFirst ? (
           <p className="ade-oc-intro">Free models work now. Sign in for the paid ones.</p>
         ) : null}
         <OpenCodeAccountsSection
@@ -497,12 +555,12 @@ export function OpenCodeProviderDetailModal({
           providerName={signInTarget.providerName}
           machineName={machineLabel}
           pin={pin}
-          accounts={accounts}
-          loading={accountsState.loading}
-          error={accountsState.error}
-          reload={reloadAccounts}
+          state={accountsState}
+          lastSignOutBlocked={!hasKey ? null
+            : outsideKey ? "The other key would pay instead. Remove that key first."
+              : "The saved key would pay instead. Use Sign out below to remove both."}
           onAddAccount={canSignIn ? () => setView("add") : null}
-          onChanged={onConnected}
+          onChanged={onAccountsChanged}
         />
         {readingAccounts ? <p className="ade-oc-intro" role="status">Reading the accounts…</p> : plainLogin ? (
           <ul className="ade-ways-list" aria-label={`${provider.name} sign-in`}>
@@ -525,10 +583,10 @@ export function OpenCodeProviderDetailModal({
               <SignInMethodRows
                 label={`Other ways into ${provider.name}`}
                 rows={[...usable.map((row) => ({ ...row, name: `${row.name} again` })), ...(addKeyRow ? [addKeyRow] : []), ...blocked]}
-                more={ways.more}
+                more={moreRows}
               />
             )
-            : <SignInMethodRows label={`Ways to sign in to ${provider.name}`} rows={signInRows} more={ways.more} />}
+            : <SignInMethodRows label={`Ways to sign in to ${provider.name}`} rows={signInRows} more={moreRows} />}
         {hasHiddenSignIn ? (
           <p className="ade-oc-intro">
             {`Google sign-in through OpenCode add-ons is hidden in ${BRAND.NAME}: Google's Antigravity terms don't allow other apps to use that login. Use a Gemini API key instead.`}
@@ -556,6 +614,7 @@ export function OpenCodeProviderDetailModal({
       onClose={onClose}
     >
       {body}
+      <span className="sr-only" role="status">{spoken}</span>
     </OpenCodeSheet>
   );
 }

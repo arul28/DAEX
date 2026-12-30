@@ -1,13 +1,14 @@
 import fs from "node:fs";
-import http from "node:http";
-import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
 import type { DatabaseSync as DatabaseSyncType } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveAdeOpenCodeStoreDir } from "../../../shared/opencodeDataHome";
-import type { ProviderLoginVault, VaultRow } from "../providerLogins/providerLoginSyncShared";
+import type { OpenCodeAccountBlocker } from "../../../shared/types/config";
+import type { TerminalSessionSummary } from "../../../shared/types/sessions";
+import type * as ApiKeyStore from "../ai/apiKeyStore";
+import type { OpenCodeEventListener } from "./openCodeServer";
 
 /**
  * The accounts service against a real OpenCode credential store (SQLite in a
@@ -18,22 +19,60 @@ import type { ProviderLoginVault, VaultRow } from "../providerLogins/providerLog
  */
 
 const server = vi.hoisted(() => ({
-  failRemoves: 0,
-  onRemove: () => {},
+  onList: () => {},
+  onConnect: () => {},
+  url: "https://example.test/login",
+  cancel: vi.fn(async () => {}),
+  status: vi.fn(async () => ({ data: { status: "pending" } })),
+  exit: (_notify = true) => {},
+  release: vi.fn(),
+  hasKey: false as boolean | null,
+  loadKeys: vi.fn((): string[] => []),
   connects: [] as Array<{ integrationID: string; methodID: string }>,
   revoked: [] as string[],
   client: null as unknown,
 }));
 
 vi.mock("./openCodeServer", () => ({
-  acquireOpenCodeServer: vi.fn(async () => ({ client: server.client, release: () => {} })),
+  acquireOpenCodeServer: vi.fn(async () => {
+    let alive = true;
+    let listener: OpenCodeEventListener | undefined;
+    server.exit = (notify = true) => {
+      alive = false;
+      if (notify) listener?.onServerExit?.(new Error("private server error"));
+    };
+    return {
+      client: server.client,
+      isAlive: () => alive,
+      listen: (next: OpenCodeEventListener) => {
+        listener = next;
+        return () => { listener = undefined; };
+      },
+      release: () => { listener = undefined; server.release(); },
+    };
+  }),
   peekOpenCodeServerUrl: vi.fn(() => null),
   waitForOpenCodeCatalog: vi.fn(async () => ({ settled: true, waited: false })),
 }));
 
 vi.mock("../ai/apiKeyStore", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../ai/apiKeyStore")>()),
+  ...(await importOriginal<typeof ApiKeyStore>()),
   deleteApiKey: vi.fn(),
+  storeApiKey: vi.fn(),
+  getAllApiKeys: () => ({}),
+  listStoredProviders: server.loadKeys,
+  peekDefaultApiCredentialPresent: () => server.hasKey,
+}));
+
+vi.mock("./openCodeInventory", () => ({
+  lastOpenCodeDiscoveredLocalModels: () => [],
+  clearOpenCodeInventoryCache: vi.fn(),
+  probeOpenCodeProviderInventory: vi.fn(async () => {}),
+  peekOpenCodeAuthMethods: vi.fn(() => null),
+  peekOpenCodeInventoryCache: () => ({ providers: [
+    { id: "third-party", envVars: ["PROVIDER_KEY"] },
+    { id: "managed", credentialSource: "env" },
+  ] }),
 }));
 
 const { DatabaseSync } = createRequire(path.join(process.cwd(), "ade-runtime.cjs"))("node:sqlite") as {
@@ -69,11 +108,27 @@ function insertCredential(row: { id: string; integration: string; label: string;
 function fakeOpenCodeClient() {
   return {
     integration: {
-      list: async () => ({ data: [{
-        id: "google-vertex",
-        name: "Vertex",
-        methods: [{ type: "key" }, { id: "google-adc", type: "external", label: "Google Cloud credentials" }],
-      }] }),
+      list: async () => {
+        server.onList();
+        return { data: [
+          ...["opencode", "opencode-go", "openai", "github-copilot", "xai", "google-ai-plan", "google"].map((id) => ({
+            id, methods: [{ type: "oauth", id: id === "google-ai-plan" ? "google" : "device", label: id }],
+          })),
+          { id: "claude-agent", methods: [{ type: "external", id: "claude-login", label: "Claude Agent" }] },
+          { id: "google-vertex", methods: [{ type: "key" }, {
+            id: "google-adc", type: "external", label: "Google Cloud credentials", form: [{ type: "string", key: "project" }],
+          }] },
+        ] };
+      },
+      oauth: {
+        connect: async (input: { integrationID: string; methodID: string }) => {
+          server.connects.push(input);
+          server.onConnect();
+          return { data: { attemptID: "attempt", mode: "auto", url: server.url } };
+        },
+        cancel: server.cancel,
+        status: server.status,
+      },
       connect: {
         external: async (input: { integrationID: string; methodID: string; answer?: Record<string, string>; label?: string }) => {
           server.connects.push({ integrationID: input.integrationID, methodID: input.methodID });
@@ -98,11 +153,6 @@ function fakeOpenCodeClient() {
         }
       },
       remove: async ({ credentialID }: { credentialID: string }) => {
-        server.onRemove();
-        if (server.failRemoves > 0) {
-          server.failRemoves -= 1;
-          throw new Error("database is locked");
-        }
         const db = openStore();
         try {
           const row = db.prepare("SELECT integration_id AS integration, value FROM credential WHERE id = ?").get(credentialID) as
@@ -121,51 +171,37 @@ function fakeOpenCodeClient() {
   };
 }
 
-/** The ADE account's settings as the brain holds them. */
-function accountSettings(initial: Record<string, unknown> = {}) {
-  const values = new Map(Object.entries(initial));
-  return {
-    values,
-    writable: true,
-    isSignedIn: () => true,
-    get: (scope: string, key: string) => values.get(`${scope}/${key}`),
-    set(scope: string, key: string, value: unknown) {
-      if (!this.writable) return false;
-      values.set(`${scope}/${key}`, value);
-      return true;
-    },
-  };
-}
-
-const vertexLogin = {
-  providerId: "google-vertex",
-  methodId: "google-adc",
-  details: { project: "crumb-ios", location: "global" },
-  label: "Crumb",
-};
-
-async function loadAccounts() {
-  return await import("./openCodeAccounts");
-}
-
-/** The sign-in carry's own removal, with an OpenCode binary to find. */
-async function carryRemove(id: string): Promise<void> {
-  const binDir = path.join(root, "node_modules", "@opencode", "cli", "bin");
-  fs.mkdirSync(binDir, { recursive: true });
-  fs.writeFileSync(path.join(binDir, process.platform === "win32" ? "opencode.exe" : "opencode"), "", { mode: 0o755 });
-  process.env.ADE_OPENCODE_BUNDLE_ROOT = root;
-  const { createOpenCodeCarryWriter } = await import("./openCodeCarryWriter");
-  const { resolveAdeOpenCodeDbPath } = await import("./openCodeCredentials");
-  await createOpenCodeCarryWriter(null).remove(resolveAdeOpenCodeDbPath(), id);
-}
-
-function deps(settings: ReturnType<typeof accountSettings>) {
+function deps(readAccountSessions: () => OpenCodeAccountBlocker[] = () => []) {
   return {
     projectRoot: root,
     projectConfig: {} as never,
     logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } as never,
-    accountSettings: settings,
+    readAccountSessions,
   };
+}
+
+function addLogin(id: string, active = true, integration = "openai") {
+  insertCredential({ id, integration, label: id, active, value: { type: "oauth", methodID: "device", refresh: "private" } });
+}
+
+const chat: OpenCodeAccountBlocker = {
+  providerId: "openai", kind: "chat", sessionId: "daex-chat", label: "Background task", laneId: "lane", projectId: "other",
+};
+const cli: OpenCodeAccountBlocker = {
+  providerId: "openai", kind: "cli", sessionId: "daex-cli", label: "Terminal", laneId: "lane", projectId: "other",
+};
+
+async function remoteCommands(busy: () => boolean) {
+  const { createSyncRemoteCommandService } = await import("../sync/syncRemoteCommandService");
+  return createSyncRemoteCommandService({
+    projectRoot: root, runtimeProjectId: chat.projectId, logger: deps().logger,
+    projectConfigService: { getEffective: () => ({}) },
+    agentChatService: {
+      listBusyFacts: () => busy() ? [chat] : [],
+      getLiveWork: () => ({ turnActive: false, helpersWorking: true }),
+      getRunMetaLight: () => ({ provider: "opencode", model: "opencode/openai/model", title: chat.label, laneId: chat.laneId }),
+    },
+  } as unknown as Parameters<typeof createSyncRemoteCommandService>[0]);
 }
 
 beforeEach(() => {
@@ -173,8 +209,13 @@ beforeEach(() => {
   root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-opencode-accounts-"));
   process.env.ADE_HOME = path.join(root, "home");
   process.env.ADE_OPENCODE_XDG_ROOT = path.join(root, "xdg");
-  server.failRemoves = 0;
-  server.onRemove = () => {};
+  process.env.CLOUDSDK_CONFIG = path.join(root, "gcloud");
+  delete process.env.GOOGLE_APPLICATION_CREDENTIALS;
+  server.onList = () => {};
+  server.onConnect = () => {};
+  server.url = "https://example.test/login";
+  server.hasKey = false;
+  vi.clearAllMocks();
   server.connects = [];
   server.revoked = [];
   server.client = fakeOpenCodeClient();
@@ -186,186 +227,457 @@ afterEach(() => {
 });
 
 describe("OpenCode accounts", () => {
-  it("sets up the account's cloud logins on another computer without taking over the login in use", async () => {
-    const { listOpenCodeAccounts } = await loadAccounts();
-    insertCredential({ id: "work-key", integration: "google-vertex", label: "Work key", active: true, value: { type: "key", key: "secret" } });
-    const settings = accountSettings({ "all/opencodeCloudLogins": [vertexLogin] });
-
-    const { accounts } = await listOpenCodeAccounts(deps(settings), { providerId: "google-vertex" });
-
-    expect(accounts.map((account) => [account.label, account.kind, account.active])).toEqual([
-      ["Work key", "api_key", true],
-      ["Crumb", "cloud", false],
+  it("never reconciles cloud profiles from the account and shares only local selectors", async () => {
+    const { listOpenCodeAccounts, connectOpenCodeCloudLogin, removeOpenCodeAccount } = await import("./openCodeAccounts");
+    const accountSettings = {
+      isSignedIn: () => true,
+      get: vi.fn(() => [{ providerId: "google-vertex", methodId: "google-adc", details: { project: "remote" } }]),
+      set: vi.fn(),
+    };
+    const local = { ...deps(), accountSettings };
+    insertCredential({
+      id: "old", integration: "google-vertex", label: "Old", active: true,
+      value: { type: "external", methodID: "google-adc", metadata: { project: "local", token: "private" } },
+    });
+    const before = await listOpenCodeAccounts(local);
+    expect(before.accounts).toMatchObject([{ id: "old", active: true, cloud: { synced: false, details: { project: "local" } } }]);
+    expect(JSON.stringify(before)).not.toContain("private");
+    expect(server.connects).toHaveLength(0);
+    const result = await connectOpenCodeCloudLogin(local, {
+      providerId: "google-vertex", methodIndex: 1, inputs: { project: "second" }, label: "Second",
+    });
+    expect(result.accountId).toBeTruthy();
+    expect((await listOpenCodeAccounts(local)).accounts).toMatchObject([
+      { id: result.accountId, active: true, cloud: { synced: false, details: { project: "second" } } },
+      { id: "old", active: false },
     ]);
-    expect(accounts[1]!.cloud).toMatchObject({ methodId: "google-adc", details: vertexLogin.details, synced: true });
-    // Listing again finds nothing to do.
-    await listOpenCodeAccounts(deps(settings), { providerId: "google-vertex" });
-    expect(server.connects).toHaveLength(1);
-    // No secret reaches the caller.
-    expect(JSON.stringify(accounts)).not.toContain("secret");
+    expect((await removeOpenCodeAccount(local, { id: "old" })).ok).toBe(true);
+    expect(accountSettings.get).not.toHaveBeenCalled();
+    expect(accountSettings.set).not.toHaveBeenCalled();
   });
 
-  it("removes a cloud login signed out on another computer, retrying a removal that failed", async () => {
-    const { listOpenCodeAccounts } = await loadAccounts();
-    const settings = accountSettings({ "all/opencodeCloudLogins": [vertexLogin] });
-    await listOpenCodeAccounts(deps(settings), {});
-    expect((await listOpenCodeAccounts(deps(settings), {})).accounts).toHaveLength(1);
-
-    // Another computer signed it out of the account; OpenCode here is busy once.
-    settings.values.set("all/opencodeCloudLogins", []);
-    server.failRemoves = 1;
-    expect((await listOpenCodeAccounts(deps(settings), {})).accounts).toHaveLength(1);
-    expect((await listOpenCodeAccounts(deps(settings), {})).accounts).toEqual([]);
+  it("selects one payer per integration and never promotes a backup or key on removal", async () => {
+    const { listOpenCodeAccounts, activateOpenCodeAccount, removeOpenCodeAccount } = await import("./openCodeAccounts");
+    addLogin("older", false);
+    addLogin("newer", false);
+    addLogin("other", true, "xai");
+    const activeIds = async () => (await listOpenCodeAccounts(deps())).accounts.filter((row) => row.active).map((row) => row.id).sort();
+    expect(await activeIds()).toEqual(["newer", "other"]);
+    expect((await removeOpenCodeAccount(deps(), { id: "newer" })).ok).toBe(false);
+    expect((await activateOpenCodeAccount(deps(), { id: "older" })).ok).toBe(true);
+    expect(await activeIds()).toEqual(["older", "other"]);
+    server.hasKey = null;
+    expect((await removeOpenCodeAccount(deps(() => [chat]), { id: "newer" })).ok).toBe(true);
+    const { clearProviderKey } = await import("./openCodeAuthService");
+    const projectKey = { ...deps(), projectConfig: { ai: { apiKeys: { OpenAI: "project" } } } as never };
+    expect((await removeOpenCodeAccount(projectKey, { id: "older" })).ok).toBe(false);
+    expect((await clearProviderKey(projectKey, { providerId: "openai" })).ok).toBe(false);
+    expect(server.loadKeys).not.toHaveBeenCalled();
+    // An unreadable store stays unknown even when its index looks empty.
+    expect((await removeOpenCodeAccount(deps(), { id: "older" })).ok).toBe(false);
+    server.loadKeys.mockImplementationOnce(() => { server.hasKey = true; return ["openai"]; });
+    expect((await removeOpenCodeAccount(deps(), { id: "older" })).ok).toBe(false);
+    expect(await activeIds()).toEqual(["older", "other"]);
+    server.hasKey = null;
+    server.loadKeys.mockImplementationOnce(() => { server.hasKey = false; return []; });
+    expect((await removeOpenCodeAccount(deps(), { id: "older" })).ok).toBe(true);
+    expect(await activeIds()).toEqual(["other"]);
   });
 
-  it("shows the newest login as in use when OpenCode has none marked", async () => {
-    const { listOpenCodeAccounts } = await loadAccounts();
-    insertCredential({ id: "older", integration: "openai", label: "Personal", active: false, value: { type: "oauth" } });
-    insertCredential({ id: "newer", integration: "openai", label: "Work", active: false, value: { type: "oauth" } });
-    insertCredential({ id: "other", integration: "anthropic", label: "Max", active: false, value: { type: "oauth" } });
-
-    const { accounts } = await listOpenCodeAccounts(deps(accountSettings()), {});
-
-    expect(accounts.filter((account) => account.active).map((account) => account.label).sort()).toEqual(["Max", "Work"]);
-    expect(accounts.find((account) => account.label === "Personal")?.active).toBe(false);
-    expect(accounts.every((account) => account.kind === "subscription")).toBe(true);
-  });
-
-  // A revoke at opencode.ai would sign out every other computer that shares the login.
-  it.each([
-    ["Sign out", 0, async (id: string) => (await loadAccounts()).removeOpenCodeAccount(deps(accountSettings()), { id })],
-    ["Disconnect", 0, async () => (await import("./openCodeAuthService")).clearProviderKey(deps(accountSettings()), { providerId: "opencode" })],
-    ["a copy that moves away", 0, carryRemove],
-    ["a copy OpenCode fails to remove", 1, carryRemove],
-  ])("%s takes the opencode.ai login off this computer without revoking it", async (_label, failRemoves, remove) => {
-    const {
-      readOpenCodeCarryCredential, readOpenCodeCredentials, readOpenCodeLaunchSecret, readOpenCodeSignedInSources, resolveAdeOpenCodeDbPath,
-    } = await import("./openCodeCredentials");
-    const { OPENCODE_DB_REL, carryRow } = await import("../providerLogins/providerLoginCarry");
-    // What the account would take, and a launch would use, if the removal stopped here.
-    const halfway: unknown[] = [];
-    server.onRemove = () => {
-      const row = Buffer.from(JSON.stringify(readOpenCodeCarryCredential(resolveAdeOpenCodeDbPath())));
-      halfway.push(
-        carryRow("opencode").parse!({} as never, new Map([[OPENCODE_DB_REL, row]]), {} as never),
-        readOpenCodeSignedInSources(),
-        readOpenCodeLaunchSecret("opencode"),
-      );
-    };
-    insertCredential({
-      id: "zen",
-      integration: "opencode",
-      label: "Zen",
-      active: true,
-      value: { type: "oauth", methodID: "device", access: "access", refresh: "refresh", expires: 1 },
-    });
-    server.failRemoves = failRemoves;
-
-    await remove("zen");
-
-    expect(readOpenCodeCredentials()).toEqual([]);
-    expect(server.revoked).toEqual([]);
-    expect(halfway).toEqual([{ logins: [], skipped: [] }, [], null]);
-  });
-
-  // The account's own actions. Only "Sign out everywhere" may end the login at
-  // the server, and it must not claim to when the server never heard it.
-  it.each([
-    { action: "turning one computer off", online: true, ended: undefined, asked: [] },
-    { action: "Sign out everywhere", online: true, ended: true, asked: ["refresh"] },
-    { action: "Sign out everywhere with opencode.ai out of reach", online: false, ended: false, asked: [] },
-  ])("$action: opencode.ai is asked to end $asked", async ({ online, ended, asked }) => {
-    const { endOpenCodeLogin, readOpenCodeCredentials } = await import("./openCodeCredentials");
-    const { createProviderLoginSync } = await import("../providerLogins/providerLoginSync");
-    const { setOpenCodeCredentialWriter } = await import("../providerLogins/providerLoginApply");
-    const heard: Array<string | null> = [];
-    const openCodeAi = http.createServer((request, response) => {
-      let body = "";
-      request.on("data", (chunk) => { body += String(chunk); }).on("end", () => {
-        if (request.url === "/console/auth/oauth/revoke") heard.push(new URLSearchParams(body).get("token"));
-        response.end("{}");
-      });
-    });
-    await new Promise<void>((resolve) => openCodeAi.listen(0, "127.0.0.1", resolve));
-    const { port } = openCodeAi.address() as AddressInfo;
-    if (!online) await new Promise((resolve) => openCodeAi.close(resolve));
-    insertCredential({
-      id: "zen",
-      integration: "opencode",
-      label: "Zen",
-      active: true,
-      value: {
-        type: "oauth", methodID: "device", access: "access", refresh: "refresh", expires: Date.now() + 3_600_000,
-        metadata: { server: `http://127.0.0.1:${port}/console`, accountID: "acc", email: "a@example.test" },
-      },
-    });
-    setOpenCodeCredentialWriter({ put: async () => "ok", remove: async (_dbPath, id) => await carryRemove(id) });
-
-    const items = new Map<string, { row: VaultRow; value: string | null }>();
-    const put = (scope: string, key: string, value: string | null, extra: object = {}) => items.set(key, {
-      row: { scope, kind: "provider_login", key, updatedAt: new Date().toISOString(), readable: true, refreshOwner: "device", ...extra } as unknown as VaultRow,
-      value,
-    });
-    const vault: ProviderLoginVault = {
-      list: () => [...items.values()].map((item) => item.row),
-      get: (_scope, _kind, key) => items.get(key)?.value ?? null,
-      set: (scope, _kind, key, value) => Boolean(put(scope, key, value)),
-      remove: (_scope, _kind, key) => items.delete(key),
-      health: () => ({ state: "ok", syncReady: true }),
-      setWhere: async (changed, change) => {
-        for (const { scope, key } of changed) {
-          put(scope, key, null, "end" in change
-            ? { deleted: true, where: { mode: "only", machines: [] } }
-            : { withheld: true, where: { mode: "except", machines: [change.machine] } });
-        }
-        return "ok";
-      },
-      startPeriodicSync: () => () => {},
-      sync: async () => "ready",
-    };
-    const sync = createProviderLoginSync({
-      adeDir: path.join(root, "home"),
-      staticOff: null,
-      vault: () => vault,
-      settings: () => ({ get: () => undefined }),
-      accountUserId: () => "user",
-      machine: () => ({ machineKey: "machine", deviceId: "device", label: "Mac", platform: "linux" }),
-      cloudAccess: async () => "ready",
-      cloudComputer: false,
-      logger: { info: () => {}, warn: () => {} },
-      env: { ...process.env, HOME: root },
-      homeDir: root,
-      platform: "linux",
-      endOpenCodeLogin,
-    });
+  it("refuses payer changes across projects, including background work and live CLI sessions, before writing", async () => {
+    const { openCodeProjectSessions, registerOpenCodeAccountSessions } = await import("./openCodeAccountGuard");
+    const { listOpenCodeAccounts, activateOpenCodeAccount, removeOpenCodeAccount } = await import("./openCodeAccounts");
+    const { startOAuth, clearProviderKey, setProviderKey } = await import("./openCodeAuthService");
+    const { storeApiKey, deleteApiKey } = await import("../ai/apiKeyStore");
+    const { acquireOpenCodeServer } = await import("./openCodeServer");
+    addLogin("work");
+    addLogin("personal", false);
+    const db = openStore();
     try {
-      await sync.pass();
-      const key = [...items.keys()][0]!;
-      const { change } = ended === undefined
-        ? await sync.setOnComputer({ provider: "opencode", key, on: false })
-        : await sync.signOutEverywhere({ provider: "opencode", key });
-
-      expect([change?.result, change?.ended]).toEqual(["done", ended]);
-      expect(readOpenCodeCredentials()).toEqual([]);
-      expect([heard, server.revoked]).toEqual([asked, []]);
+      db.exec("CREATE TABLE session_v2 (id TEXT PRIMARY KEY, model TEXT)");
+      db.prepare("INSERT INTO session_v2 VALUES (?, ?)").run("native-cli", JSON.stringify({ providerID: "openai", id: "model" }));
     } finally {
-      sync.stop();
-      setOpenCodeCredentialWriter(null);
-      openCodeAi.close();
+      db.close();
+    }
+    const unregister = registerOpenCodeAccountSessions(() => openCodeProjectSessions({
+      projectId: "other",
+      agentChatService: {
+        listBusyFacts: () => [chat.sessionId, "idle", "different"].map((sessionId) => ({ sessionId })),
+        getLiveWork: (id) => ({ turnActive: id === "different", helpersWorking: id === chat.sessionId }),
+        getRunMetaLight: (id) => ({
+          provider: "opencode", model: id === "different" ? "opencode/xai/model" : "opencode/openai/model",
+          laneId: "lane", title: chat.label,
+        }),
+      },
+      sessionService: {
+        list: () => [cli.sessionId, "stopped"].map((id) => ({
+          id, title: cli.label, laneId: "lane", tracked: true, toolType: "opencode",
+          resumeMetadata: { provider: "opencode", targetId: "native-cli", launch: { model: "xai/old-model" } },
+        } as TerminalSessionSummary)),
+      },
+      ptyService: { hasLivePty: (id) => id === cli.sessionId },
+    }));
+    try {
+      const blocked = { blockers: [chat, cli] };
+      expect(await listOpenCodeAccounts(deps(), { providerId: "openai" })).toMatchObject(blocked);
+      expect(await startOAuth(deps(), { providerId: "openai", methodIndex: 0 })).toMatchObject({ ...blocked, url: "" });
+      expect(await activateOpenCodeAccount(deps(), { id: "personal" })).toMatchObject(blocked);
+      expect(await removeOpenCodeAccount(deps(), { id: "work" })).toMatchObject(blocked);
+      expect(await clearProviderKey(deps(), { providerId: "openai" })).toMatchObject(blocked);
+      expect(await setProviderKey(deps(), { providerId: "OpenAI", key: "private" })).toMatchObject(blocked);
+      expect(storeApiKey).not.toHaveBeenCalled();
+      expect(deleteApiKey).not.toHaveBeenCalled();
+      expect(acquireOpenCodeServer).not.toHaveBeenCalled();
+      expect((await listOpenCodeAccounts(deps(), { providerId: "openai" })).accounts.map((row) => row.id)).toEqual(["work", "personal"]);
+    } finally {
+      unregister();
     }
   });
 
-  it("keeps a synced cloud login signed in when the ADE account cannot be updated", async () => {
-    const { listOpenCodeAccounts, removeOpenCodeAccount } = await loadAccounts();
-    const settings = accountSettings({ "all/opencodeCloudLogins": [vertexLogin] });
-    const [login] = (await listOpenCodeAccounts(deps(settings), {})).accounts;
-    expect(login?.cloud?.synced, "setup: synced login").toBe(true);
+  it("keeps the caller's current CLI provider and blocks when a live terminal's payer cannot be checked", async () => {
+    const { openCodeProjectSessions, registerOpenCodeAccountSessions } = await import("./openCodeAccountGuard");
+    const { listOpenCodeAccounts } = await import("./openCodeAccounts");
+    const { startOAuth, cancelOAuth } = await import("./openCodeAuthService");
+    const db = openStore();
+    const row = {
+      id: cli.sessionId, title: cli.label, laneId: "lane", tracked: true, toolType: "opencode",
+      modelId: "xai/launch-model",
+    } as TerminalSessionSummary;
+    const local = deps(() => openCodeProjectSessions({
+      projectId: "other",
+      sessionService: { list: () => [row] },
+      ptyService: { hasLivePty: () => true },
+    }));
+    const unregister = registerOpenCodeAccountSessions(() => [{ ...cli, providerId: "xai", label: "Stale" }]);
+    const start = () => startOAuth(local, { providerId: "openai", methodIndex: 0 });
+    const blocked = { url: "", blockers: [cli] };
+    try {
+      expect(await start()).toMatchObject(blocked);
+      db.exec("CREATE TABLE session_v2 (id TEXT PRIMARY KEY, model TEXT)");
+      db.prepare("INSERT INTO session_v2 VALUES (?, NULL)").run("native-cli");
+      row.resumeMetadata = { provider: "opencode", targetKind: "session", targetId: "native-cli", launch: {} };
+      expect(await start()).toMatchObject(blocked);
+      const switchTo = (providerID: string) => {
+        db.prepare("UPDATE session_v2 SET model = ?").run(JSON.stringify({ providerID, id: "model" }));
+      };
+      switchTo("xai");
+      db.exec("BEGIN EXCLUSIVE");
+      try {
+        expect(await start()).toMatchObject(blocked);
+      } finally {
+        db.exec("ROLLBACK");
+      }
+      expect((await listOpenCodeAccounts(local, { providerId: "openai" })).blockers).toBeUndefined();
+      // The TUI changes providers while sign-in is waiting on the catalog.
+      server.onList = () => switchTo("openai");
+      expect(await start()).toMatchObject(blocked);
+      expect((await listOpenCodeAccounts(local, { providerId: "xai" })).blockers).toBeUndefined();
+      expect(server.connects).toHaveLength(0);
+    } finally {
+      unregister();
+      db.close();
+      await cancelOAuth({ providerId: "openai" });
+    }
+  });
 
-    settings.writable = false;
-    const result = await removeOpenCodeAccount(deps(settings), { id: login!.id });
+  it("rechecks after catalog startup and reserves only the signing-in integration until cancellation", async () => {
+    const { startOAuth, cancelOAuth } = await import("./openCodeAuthService");
+    const { connectOpenCodeCloudLogin, activateOpenCodeAccount } = await import("./openCodeAccounts");
+    const { assertOpenCodeAccountStable } = await import("./openCodeAccountGuard");
+    const blockers: OpenCodeAccountBlocker[] = [];
+    const local = deps(() => blockers);
+    const vertex = { ...chat, providerId: "google-vertex" };
+    server.onList = () => blockers.push(vertex);
+    expect(await connectOpenCodeCloudLogin(local, { providerId: "google-vertex", methodIndex: 1 })).toMatchObject({ blockers: [vertex] });
+    server.onList = () => blockers.push(chat);
+    expect(await startOAuth(local, { providerId: "openai", methodIndex: 0 })).toMatchObject({ blockers: [chat], url: "" });
+    expect(server.connects).toHaveLength(0);
+    server.onList = () => {};
+    blockers.pop();
+    addLogin("active");
+    addLogin("spare", false);
+    try {
+      expect((await startOAuth(local, { providerId: "openai", methodIndex: 0 })).url).toBeTruthy();
+      expect(() => assertOpenCodeAccountStable("openai")).toThrow();
+      expect(() => assertOpenCodeAccountStable("xai")).not.toThrow();
+      expect((await activateOpenCodeAccount(local, { id: "spare" })).ok).toBe(false);
+      server.cancel.mockRejectedValueOnce(new Error("connection dropped"));
+      await expect(cancelOAuth({ providerId: "openai" })).rejects.toThrow();
+      expect(() => assertOpenCodeAccountStable("openai")).toThrow();
+    } finally {
+      await cancelOAuth({ providerId: "openai" });
+    }
+    expect((await activateOpenCodeAccount(local, { id: "spare" })).ok).toBe(true);
+    // The cancel arrives after the request left, before its attempt id came back.
+    const scope = new Map();
+    const providerId = "openai";
+    let cancelled: Promise<void> | undefined;
+    server.onConnect = () => { cancelled = cancelOAuth({ providerId }, scope); };
+    server.cancel.mockRejectedValueOnce(new Error("connection dropped"));
+    try {
+      await expect(startOAuth(local, { providerId, methodIndex: 0 }, scope)).rejects.toThrow();
+      await expect(cancelled).rejects.toThrow();
+      expect(scope.get(providerId)).toEqual({ providerId, state: "pending" });
+      expect(() => assertOpenCodeAccountStable(providerId)).toThrow();
+    } finally {
+      await cancelOAuth({ providerId }, scope);
+    }
+    expect(scope.get(providerId)).toEqual({ providerId, state: "cancelled" });
+    expect(() => assertOpenCodeAccountStable(providerId)).not.toThrow();
+  });
 
-    expect(result.ok).toBe(false);
-    expect(settings.values.get("all/opencodeCloudLogins")).toEqual([vertexLogin]);
-    expect((await listOpenCodeAccounts(deps(settings), {})).accounts.map((account) => account.id)).toEqual([login!.id]);
+  it("releases a dead OAuth lease and ignores its late success after a replacement sign-in", async () => {
+    const { startOAuth, cancelOAuth } = await import("./openCodeAuthService");
+    const { assertOpenCodeAccountStable } = await import("./openCodeAccountGuard");
+    const { clearOpenCodeInventoryCache, probeOpenCodeProviderInventory } = await import("./openCodeInventory");
+    const scope = new Map();
+    const providerId = "openai";
+    const start = () => startOAuth(deps(), { providerId, methodIndex: 0 }, scope);
+    let complete!: () => void;
+    const pending = new Promise<{ data: { status: string } }>((resolve) => {
+      complete = () => resolve({ data: { status: "complete" } });
+    });
+    server.status.mockImplementationOnce(() => pending);
+    vi.useFakeTimers();
+    try {
+      server.onConnect = () => server.exit();
+      await expect(start()).rejects.toThrow(/server stopped/i);
+      expect(() => assertOpenCodeAccountStable(providerId)).not.toThrow();
+      server.onConnect = () => {};
+      await start();
+      // A local deadline and a failed cancel cannot prove server-side expiry.
+      server.cancel.mockRejectedValueOnce(new Error("connection dropped"));
+      vi.setSystemTime(Date.now() + 5 * 60_000);
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(server.cancel).toHaveBeenCalledOnce();
+      expect(server.status).toHaveBeenCalledOnce();
+      expect(() => assertOpenCodeAccountStable(providerId)).toThrow();
+      server.exit();
+      expect(scope.get(providerId)).toEqual({ providerId, state: "failed" });
+      expect(() => assertOpenCodeAccountStable(providerId)).not.toThrow();
+      await start();
+      complete();
+      await pending;
+      expect(scope.get(providerId)).toEqual({ providerId, state: "pending" });
+      expect(() => assertOpenCodeAccountStable(" OpenAI ")).toThrow();
+      expect(clearOpenCodeInventoryCache).not.toHaveBeenCalled();
+      expect(probeOpenCodeProviderInventory).not.toHaveBeenCalled();
+      expect(server.release).toHaveBeenCalledTimes(2);
+      // A shutdown can close a lease without delivering the exit event.
+      server.cancel.mockImplementationOnce(async () => {
+        server.exit(false);
+        throw new Error("private cancellation failure");
+      });
+      await cancelOAuth({ providerId }, scope);
+      expect(scope.get(providerId)).toEqual({ providerId, state: "failed" });
+      expect(() => assertOpenCodeAccountStable(providerId)).not.toThrow();
+      expect(server.release).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+      await cancelOAuth({ providerId }, scope);
+    }
+  });
+
+  it("limits polling and cancellation to the initiating controller and runtime, including a failed cancel", async () => {
+    const { addOpenCodeOAuthStatusListener, cancelOAuth } = await import("./openCodeAuthService");
+    const { assertOpenCodeAccountStable } = await import("./openCodeAccountGuard");
+    let busy = true;
+    const first = await remoteCommands(() => busy);
+    const other = await remoteCommands(() => busy);
+    const phone = { controller: true, attachmentOwner: "phone" };
+    const browser = { controller: true, attachmentOwner: "browser" };
+    const providerId = "openai";
+    const command = (action: string) => ({
+      action: "ai.opencodeOAuth" + action, commandId: action, args: { providerId, controller: true, attachmentOwner: "phone" },
+    });
+    const status = command("Status");
+    const cancel = command("Cancel");
+    const start = command("Start");
+    const listener = vi.fn();
+    const unsubscribe = addOpenCodeOAuthStatusListener(listener);
+    try {
+      await expect(first.execute(start)).rejects.toThrow();
+      expect(await first.execute(start, phone)).toMatchObject({ url: "", blockers: [chat] });
+      expect(await first.execute(status, phone)).toBeNull();
+      busy = false;
+      expect(await first.execute(start, phone)).toEqual({ url: "https://example.test/login", method: "auto", instructions: "" });
+      expect(await first.execute(status, browser)).toBeNull();
+      expect(await other.execute(status, phone)).toBeNull();
+      await first.execute(cancel, browser);
+      await other.execute(cancel, phone);
+      await cancelOAuth({ providerId });
+      expect(server.cancel).not.toHaveBeenCalled();
+      server.cancel.mockRejectedValueOnce(new Error("private provider response"));
+      await expect(first.execute(cancel, phone)).rejects.not.toThrow(/private/);
+      expect(await first.execute(status, phone)).toEqual({ providerId, state: "pending" });
+      expect(() => assertOpenCodeAccountStable(providerId)).toThrow();
+      await first.execute(cancel, phone);
+      expect(await first.execute(status, phone)).toEqual({ providerId, state: "cancelled" });
+      expect(() => assertOpenCodeAccountStable(providerId)).not.toThrow();
+      server.url = "https://example.test/login#access_token=private";
+      await expect(first.execute(start, browser)).rejects.not.toThrow(/private/);
+      expect(await first.execute(status, browser)).toEqual({ providerId, state: "cancelled" });
+      server.onList = () => { throw new Error("private provider response"); };
+      await expect(first.execute(start, phone)).rejects.not.toThrow(/private/);
+      expect(await first.execute(status, phone)).toEqual({ providerId, state: "failed" });
+      expect(await first.execute(status, browser)).toEqual({ providerId, state: "cancelled" });
+      expect(listener).not.toHaveBeenCalled();
+    } finally {
+      unsubscribe();
+      await first.execute(cancel, phone);
+    }
+  });
+
+  it("guards Web key writes and disconnects without exposing keys or touching shared connections", async () => {
+    const { storeApiKey, deleteApiKey } = await import("../ai/apiKeyStore");
+    const { readOpenCodeCredentials } = await import("./openCodeCredentials");
+    let busy = true;
+    const host = await remoteCommands(() => busy);
+    const browser = { controller: true, attachmentOwner: "browser" };
+    const set = (providerId: string) => ({
+      action: "ai.setOpencodeProviderKey", commandId: "save", args: { providerId, key: "private" },
+    });
+    const clear = (providerId: string) => ({
+      action: "ai.clearOpencodeProviderKey", commandId: "clear", args: { providerId },
+    });
+    addLogin("current");
+    await expect(host.execute(set("openai"))).rejects.toThrow();
+    await expect(host.execute(clear("openai"), { ...browser, readOnly: true })).rejects.toThrow();
+    for (const id of [" OpenCode ", "opencode-go", "daex-retired-opencode", "opencode#default",
+      "daex-12345678-1234-4123-8abc-1234567890ab", "unknown", "managed"]) {
+      expect(await host.execute(set(id), browser)).toMatchObject({ ok: false });
+      expect(await host.execute(clear(id), browser)).toMatchObject({ ok: false });
+    }
+    expect(await host.execute(set("openai"), browser)).toMatchObject({ ok: false, blockers: [chat] });
+    expect(await host.execute(clear("openai"), browser)).toMatchObject({ ok: false, blockers: [chat] });
+    expect(storeApiKey).not.toHaveBeenCalled();
+    expect(deleteApiKey).not.toHaveBeenCalled();
+    expect(readOpenCodeCredentials()).toMatchObject([{ id: "current" }]);
+    vi.mocked(storeApiKey).mockImplementationOnce(() => { throw new Error("private"); });
+    const failed = await host.execute(set("third-party"), browser);
+    expect(failed).toMatchObject({ ok: false });
+    expect(JSON.stringify(failed)).not.toContain("private");
+    expect(await host.execute(set("third-party"), browser)).toEqual({ ok: true });
+    busy = false;
+    expect(await host.execute(clear("openai"), browser)).toEqual({ ok: true });
+    expect(readOpenCodeCredentials()).toEqual([]);
+    expect(deleteApiKey).toHaveBeenCalledWith("openai");
+  });
+
+  it("offers official subscriptions and rejects Console and unofficial Google sign-ins at the service boundary", async () => {
+    const { startOAuth, listAuthMethods, cancelOAuth } = await import("./openCodeAuthService");
+    const { listOpenCodeAccounts, activateOpenCodeAccount } = await import("./openCodeAccounts");
+    const { methods } = await listAuthMethods(deps());
+    for (const id of ["openai", "xai", "github-copilot", "google-ai-plan"]) {
+      expect(methods[id]?.[0]?.type).toBe("oauth");
+    }
+    expect(methods["claude-agent"]?.[0]).toMatchObject({ type: "cloud", methodId: "claude-login" });
+    expect(methods.google?.[0]?.type).toBe("hidden");
+    for (const providerId of ["opencode", "opencode-go", "google"]) {
+      addLogin("private-" + providerId, true, providerId);
+      await expect(startOAuth(deps(), { providerId, methodIndex: 0 })).rejects.toThrow();
+      expect((await activateOpenCodeAccount(deps(), { id: "private-" + providerId })).ok).toBe(false);
+    }
+    expect(methods.opencode).toBeUndefined();
+    expect(methods["opencode-go"]).toBeUndefined();
+    expect(server.connects).toHaveLength(0);
+    const status = await listOpenCodeAccounts(deps());
+    expect(status.accounts).toEqual([]);
+    expect(status.legacyHouseOAuthProviderIds?.sort()).toEqual(["opencode", "opencode-go"]);
+    expect(JSON.stringify(status)).not.toContain("private");
+    insertCredential({ id: "backup", integration: "google", label: "Backup", active: false, value: { type: "key" } });
+    expect((await listOpenCodeAccounts(deps())).accounts).toMatchObject([{ id: "backup", active: false }]);
+    try {
+      await startOAuth(deps(), { providerId: "google-ai-plan", methodIndex: 0 });
+      expect(server.connects).toMatchObject([{ integrationID: "google-ai-plan", methodID: "google" }]);
+    } finally {
+      await cancelOAuth({ providerId: "google-ai-plan" });
+    }
+  });
+
+  it.each(["before", "after"])("ignores native Zen and Go keys %s server startup while retaining the OAuth notice", async (phase) => {
+    const {
+      listOpenCodeAccounts, activateOpenCodeAccount, renameOpenCodeAccount, removeOpenCodeAccount, connectOpenCodeCloudLogin,
+    } = await import("./openCodeAccounts");
+    const {
+      readOpenCodeCredentials, readOpenCodeLaunchSecret, readOpenCodeSignedInProviderIds, readOpenCodeSignedInSources,
+    } = await import("./openCodeCredentials");
+    const { acquireOpenCodeServer } = await import("./openCodeServer");
+    const providers = ["opencode", "opencode-go"];
+    const prefix = phase === "before" ? "" : "daex-retired-";
+    for (const provider of providers) {
+      insertCredential({
+        id: "native-" + provider, integration: prefix + provider, active: provider === "opencode", label: "Private key",
+        value: { type: "key", key: "unused" },
+      });
+    }
+    const keysOnly = await listOpenCodeAccounts(deps());
+    expect(keysOnly.accounts).toEqual([]);
+    expect(keysOnly.legacyHouseOAuthProviderIds).toBeUndefined();
+    for (const provider of providers) {
+      insertCredential({
+        id: "legacy-" + provider, integration: prefix + provider, active: provider === "opencode-go", label: "Private login",
+        value: { type: "oauth", methodID: "device", access: "unused", refresh: "unused" },
+      });
+    }
+    insertCredential({ id: "router", integration: "openrouter", active: true, label: "Router", value: { type: "key", key: "fixture" } });
+    insertCredential({ id: "other", integration: "openai", active: true, label: "Other", value: { type: "oauth", access: "fixture" } });
+
+    const status = await listOpenCodeAccounts(deps());
+    expect(status.accounts).toMatchObject([{ id: "other", active: true }, { id: "router", active: true }]);
+    expect(status.legacyHouseOAuthProviderIds?.sort()).toEqual(providers);
+    expect(JSON.stringify(status)).not.toContain("Private");
+    expect(readOpenCodeSignedInProviderIds()).toEqual(["openai", "openrouter"]);
+    expect(readOpenCodeSignedInSources()).toMatchObject([
+      { providerId: "openai", signInKind: "oauth" }, { providerId: "openrouter", signInKind: "key" },
+    ]);
+    expect(readOpenCodeLaunchSecret("openai")?.methodType).toBe("oauth");
+    expect(readOpenCodeLaunchSecret("openrouter")?.methodType).toBe("key");
+    const summaries = readOpenCodeCredentials();
+    for (const provider of providers) {
+      expect(summaries.filter((row) => row.integrationId === provider)).toMatchObject([
+        { id: "legacy-" + provider, type: "oauth", active: false },
+      ]);
+      expect(readOpenCodeLaunchSecret(provider)).toBeNull();
+      expect(readOpenCodeLaunchSecret("daex-retired-" + provider)).toBeNull();
+      expect((await connectOpenCodeCloudLogin(deps(), { providerId: prefix + provider, methodIndex: 0 })).ok).toBe(false);
+      const id = "native-" + provider;
+      expect((await activateOpenCodeAccount(deps(), { id })).ok).toBe(false);
+      expect((await renameOpenCodeAccount(deps(), { id, label: "New" })).ok).toBe(false);
+      await removeOpenCodeAccount(deps(), { id });
+    }
+    expect(acquireOpenCodeServer).not.toHaveBeenCalled();
+    const db = openStore();
+    try {
+      expect(db.prepare("SELECT count(*) AS count FROM credential WHERE id LIKE 'native-%'").get()).toMatchObject({ count: 2 });
+    } finally {
+      db.close();
+    }
+  });
+
+  it("rejects old key commands without removing retired Console logins or changing the key store", async () => {
+    const { clearProviderKey, setProviderKey } = await import("./openCodeAuthService");
+    const { listOpenCodeAccounts } = await import("./openCodeAccounts");
+    const { deleteApiKey, storeApiKey } = await import("../ai/apiKeyStore");
+    for (const source of ["opencode", "opencode-go"]) {
+      addLogin("old-" + source, true, "daex-retired-" + source);
+      for (const providerId of [source, "daex-retired-" + source, source.toUpperCase()]) {
+        expect((await clearProviderKey(deps(), { providerId })).ok).toBe(false);
+        expect((await setProviderKey(deps(), { providerId, key: "test" })).ok).toBe(false);
+      }
+    }
+    expect((await listOpenCodeAccounts(deps())).legacyHouseOAuthProviderIds?.sort()).toEqual(["opencode", "opencode-go"]);
+    expect(deleteApiKey).not.toHaveBeenCalled();
+    expect(storeApiKey).not.toHaveBeenCalled();
+    expect(server.revoked).toEqual([]);
+  });
+
+  it("keeps removal of an old Console login local without revoking it", async () => {
+    const { removeOpenCodeAccount } = await import("./openCodeAccounts");
+    const { readOpenCodeCredentials } = await import("./openCodeCredentials");
+    addLogin("old-console", true, "opencode");
+    expect((await removeOpenCodeAccount(deps(), { id: "old-console" })).ok).toBe(true);
+    expect(readOpenCodeCredentials()).toEqual([]);
+    expect(server.revoked).toEqual([]);
   });
 });

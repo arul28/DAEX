@@ -1088,11 +1088,13 @@ extension WorkSessionDestinationContent {
       case .openCodeKey(let version):
         _ = try await syncService.updateChatSession(sessionId: sessionId, modelId: modelId, connectionKeyVersion: version)
       case .openCodeSelection(let selection):
-        guard pickedProvider == "opencode" else {
+        guard pickedProvider == "opencode", selection.acceptsOpenCodeModel(modelId) else {
           errorMessage = "Choose the OpenCode model and its account or key together."
           return false
         }
-        _ = try await syncService.updateChatSession(sessionId: sessionId, modelId: modelId, openCodeSelection: selection)
+        _ = try await syncService.updateChatSession(
+          sessionId: sessionId, modelId: modelId, openCodeSelection: selection, connectionKeyVersion: selection.keyVersion
+        )
       case .leavesPreset:
         _ = try await syncService.updateChatSession(sessionId: sessionId, modelId: modelId, presetId: .some(nil))
       case .connection(let connection, let target):
@@ -3275,6 +3277,83 @@ extension WorkSessionDestinationContent {
         syncService.openCrossMachineHandoffDestination(record)
       }
     )
+  }
+
+  /// The key choice of a chat on paid OpenCode Zen or Go. The computer refuses a
+  /// new key for a quick chat, a side chat, a scout and unattended work.
+  var openCodeKeyActions: WorkOpenCodeKeyActions? {
+    guard let summary = composerChatSummary, let recovery = summary.openCodeRecovery,
+          summary.sideChatParentSessionId?.isEmpty != false, summary.identityKey != "cto",
+          summary.surface != "personal", summary.surface != "automation", summary.inheritedUnattended != true,
+          summary.automationId?.isEmpty != false, summary.automationRunId?.isEmpty != false,
+          !personalChat, !isReadOnlyQuickLook, syncService.botChatId(for: sessionId) == nil else { return nil }
+    let modelId = recovery.modelId
+    return WorkOpenCodeKeyActions(
+      syncService: syncService,
+      read: {
+        guard let machine = await openCodeKeyMachine() else { return .noMachine }
+        guard let choices = await OpenCodeKeyChoices.read(syncService, on: machine, modelId: modelId) else { return .failed }
+        return .ready(choices)
+      },
+      confirm: { fork, choice in await confirmOpenCodeKey(choice, modelId: modelId, fork: fork) },
+      open: { chatId in
+        guard chatDestinationVisible else { return }
+        syncService.requestedWorkSessionNavigation = WorkSessionNavigationRequest(
+          sessionId: chatId, laneId: (session ?? initialSession)?.laneId
+        )
+      }
+    )
+  }
+
+  /// The chat's computer as the account names it: that is what a key's scope lists.
+  @MainActor
+  private func openCodeKeyMachine() async -> IntegrationMachineOption? {
+    let account = AccountService.shared
+    func listed() -> IntegrationMachineOption? {
+      let options = integrationMachineOptions(account: account, syncService: syncService)
+      if providerSignInIsAdeCloud || savedCloudCopyAccountKey != nil { return options.first(where: \.isCloud) }
+      guard let key = account.accountMachineKey(forFleetKey: sessionCloudMachineKey) else { return nil }
+      return options.first { $0.key == key }
+    }
+    if let machine = listed() { return machine }
+    await account.loadMachines()
+    return listed()
+  }
+
+  /// Both ways send only the confirmed key. The computer's answer decides, and
+  /// nothing runs again by itself.
+  @MainActor
+  private func confirmOpenCodeKey(
+    _ choice: AgentChatOpenCodeReconnect, modelId: String, fork: Bool
+  ) async -> WorkOpenCodeKeyAnswer {
+    do {
+      let answer = try await syncService.confirmOpenCodeKey(sessionId: sessionId, modelId: modelId, choice: choice, fork: fork)
+      if fork {
+        guard let chatId = answer.chatId, choice.isConfirmed(by: answer.recovery) else {
+          return .failed("The new chat was made without this key. Look for it in your chats, and choose a key there.")
+        }
+        return .forked(chatId)
+      }
+      if let recovery = answer.recovery, var summary = composerChatSummary {
+        summary.openCodeRecovery = recovery
+        chatSummary = summary
+        syncService.cacheChatSummary(summary)
+      }
+      if answer.recovery?.state == "fork" { return .fork }
+      guard choice.isConfirmed(by: answer.recovery) else {
+        return .failed("The chat's computer didn't confirm this key. Nothing was sent. Try again.")
+      }
+      return .done
+    } catch {
+      // A computer that lost its session or its key reports the new state.
+      Task { @MainActor in await refreshChatStateAfterAction(forceRemote: true) }
+      guard isSyncRequestTimeoutError(error) || isRetryableChatDeleteTransportError(error) else {
+        return .failed(error.localizedDescription)
+      }
+      return .failed(fork
+        ? "The answer didn't arrive, so the new chat may still appear. Look in your chats before you fork again."
+        : "The answer didn't arrive, so the key may already be in use. Check this chat, then try again.")
+    }
   }
 
   /// The batch approval is sourced from this caller chat's summary and routed

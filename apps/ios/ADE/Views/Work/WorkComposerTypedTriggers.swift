@@ -714,7 +714,7 @@ enum WorkMentionConnection {
           !modelId.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }) else { return nil }
     if id.hasPrefix("account:") {
       guard selection.keyVersion == nil, identifier(String(id.dropFirst(8))),
-            harness == .opencode || source == harness.accountSource,
+            harness == .opencode ? !target.isCloud && selection.acceptsOpenCodeModel(modelId) : source == harness.accountSource,
             harness != .antigravity || id == "account:google",
             harness != .copilot || id == "account:github" else { return nil }
     } else {
@@ -1258,7 +1258,6 @@ final class WorkModelMentionDirectory: @unchecked Sendable {
     // Old unbound models, including free models, keep their original IDs.
     // A registry row alone is never evidence of a paid Console plan or API key.
     let saved = ApiConnectionsStore.shared
-    let openCodeAccounts = payers.harness(.opencode, cli: false)?.sources.filter { $0.kind == .account } ?? []
     let openCodePreferences = saved.preferences.targets.first { $0.harness == .opencode && $0.machineKey == place.machineKey }
     let requiresLoginChoice = openCodePreferences?.defaultSelection != nil
       || openCodePreferences?.disabled.contains(where: { $0.hasPrefix("account:") }) == true
@@ -1278,9 +1277,10 @@ final class WorkModelMentionDirectory: @unchecked Sendable {
               continue
             }
             if harness == .opencode {
+              if place.signedIn, !place.isCloud, payers.openCodeReadFailed { readFailed = true }
               guard let parts = openCodeRegistryParts(model.id), !parts.source.hasPrefix("daex-"),
                     parts.source != "opencode", parts.source != "opencode-go",
-                    !openCodeAccounts.contains(where: { $0.id == parts.source }),
+                    !payers.needsOpenCodeLogin(model.id),
                     model.apiConnectionName == nil, !place.isCloud,
                     !place.signedIn || (saved.loaded && !place.waiting && !requiresLoginChoice) else { continue }
             } else if place.signedIn || place.isCloud { continue }

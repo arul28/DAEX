@@ -78,6 +78,7 @@ import {
   type AgentChatReplayForkDisclosure,
   type AgentChatSteerResult,
   type AgentChatCrossMachineHandoffRecord,
+  type OpenCodeReconnect,
   type AgentChatStopMode,
   type AiProviderConnectionStatus,
   type AiRuntimeConnectionStatus,
@@ -671,6 +672,7 @@ import { settingsRouteFor } from "../settings/settingsManifest";
 import { cardShowsOwnError, readNativeInputCard } from "../../../shared/nativeInputCards";
 import { providerSettingsEntryId, providerSignInKnownBeforeSend, providerSignInSpec, type ProviderSignInNeed } from "./ProviderSignInCard";
 import { AccountSwitchRecoveryCard, ChatSignInCard } from "./ProviderLoginRecoveryCards";
+import { OpenCodeKeyConnected, OpenCodeKeyRecovery, openCodeKeyConfirmed, openCodeKeyNeed, openCodeKeyRefusedAt, type OpenCodeKeyAnswer } from "./OpenCodeKeyRecovery";
 import { isTransientSignInError } from "../settings/providers/signInTransport";
 import { BrowserHandBackBanner, browserHandBackPrompt, latestHandoffCards, useHandoffCardFeed } from "./ToolHandoffCard";
 import { useCloudChatRecovery, useCloudKeyStatus } from "./useCloudChatRecovery";
@@ -16171,6 +16173,7 @@ function AgentChatPaneContent({
           if (envelope.sessionId === selectedSessionIdRef.current) refreshAfterChatChangeRef.current(envelope.sessionId);
         }
         if (meta.fellBackToModelId !== undefined) summaryPatch.fellBackToModelId = meta.fellBackToModelId;
+        if (meta.openCodeRecovery !== undefined) summaryPatch.openCodeRecovery = meta.openCodeRecovery ?? undefined;
         if (Object.keys(summaryPatch).length > 0) {
           patchSessionSummary(envelope.sessionId, summaryPatch);
         }
@@ -16200,6 +16203,7 @@ function AgentChatPaneContent({
           && key !== "presetId"
           && key !== "reasoningEffort"
           && key !== "fellBackToModelId"
+          && key !== "openCodeRecovery"
         );
         if (
           modeChanged
@@ -28455,6 +28459,105 @@ function AgentChatPaneContent({
   const signInMachineName = useCloudComputerName({ pin: signInPin }, selectedSessionId ? chatMachineName : draftMachineDisplayName);
   const signInRunsHere = !isWebClientMode()
     && machineIdForBinding(activeComposerRuntimeBinding ?? projectBinding ?? null) === THIS_MACHINE_ID;
+  /**
+   * A chat on paid OpenCode Zen or Go whose key does not work any more, as its
+   * own computer reports it. Another model or preset picked in the box is another
+   * way on, so nothing holds that send. A Fast chat's recovery names the model it
+   * launches, not the summary's.
+   */
+  const openCodeRecovery = selectedSession?.sessionId === renderedSessionId && !subagentView && !turnActive
+    && !chatComputerGone && !modelSelectionDiffersFromSession && !activeHarnessPresetId && !selectedSession?.credentialId
+    ? selectedSession?.openCodeRecovery ?? null : null;
+  // A chat that waits for a key is not on the key that failed.
+  const openCodeRefusedAt = useMemo(
+    () => (openCodeRecovery && openCodeRecovery.state !== "reconnect" && selectedSessionId
+      ? openCodeKeyRefusedAt(selectedEventsForDisplay, selectedSessionId, openCodeRecovery.reconnectedAt) : null),
+    [openCodeRecovery, selectedEventsForDisplay, selectedSessionId],
+  );
+  // The refusal stays the chat's last turn after a new key, until the next message.
+  const openCodeRefusalKey = openCodeRefusedAt ? `${selectedSessionId}:${openCodeRefusedAt}` : null;
+  const [settledOpenCodeRefusal, setSettledOpenCodeRefusal] = useState<string | null>(null);
+  const openCodeNeed = openCodeRecovery
+    ? openCodeKeyNeed(openCodeRecovery, openCodeRefusalKey != null && openCodeRefusalKey !== settledOpenCodeRefusal)
+    : null;
+  // A guest does not pay for the owner's chat. A side chat answers with its main chat's session. The computer
+  // refuses a new key for a quick chat, a scout and unattended work. None of them gets keys to choose.
+  const openCodeKeyElsewhere = chatScope?.kind === "lane_share_guest" ? "The owner of this chat needs to choose an OpenCode key first"
+    : selectedSession?.sideChatParentSessionId ? "Choose an OpenCode key in the main chat, then open a new side chat"
+      : chatScope?.kind === "bot" ? "Choose another model in this scout's settings to continue"
+      : chatScope || selectedSession?.identityKey === "cto" || selectedSession?.surface === "personal"
+        || selectedSession?.surface === "automation" || selectedSession?.automationId || selectedSession?.automationRunId
+        || selectedSession?.inheritedUnattended ? "Choose another model to continue this chat" : null;
+  const openCodeSendBlockReason = openCodeNeed === "reconnect" || openCodeNeed === "fork"
+    ? openCodeKeyElsewhere ?? (openCodeNeed === "fork" ? "Fork this chat to continue" : "Choose an OpenCode key first")
+    : null;
+  // Says for a few seconds which key the chat runs on now. Another chat or a send ends it.
+  const [openCodeConnected, setOpenCodeConnected] = useState<{ sessionId: string; keyName: string } | null>(null);
+  const openCodeConnectedOver = openCodeConnected != null && (openCodeConnected.sessionId !== selectedSessionId || composerTurnActive
+    || sendingChatIds.has(openCodeConnected.sessionId) || outgoing.goingOut || outgoing.sent.length > 0);
+  useEffect(() => {
+    if (!openCodeConnected) return undefined;
+    if (openCodeConnectedOver) {
+      setOpenCodeConnected(null);
+      return undefined;
+    }
+    const timer = window.setTimeout(() => setOpenCodeConnected(null), 6_000);
+    return () => window.clearTimeout(timer);
+  }, [openCodeConnected, openCodeConnectedOver]);
+  const openCodeConnectedName = !openCodeConnectedOver && openCodeRecovery?.state === "connected" ? openCodeConnected?.keyName ?? null : null;
+  const [openCodeKeyAsked, setOpenCodeKeyAsked] = useState(0);
+  const askForOpenCodeKey = useCallback(() => setOpenCodeKeyAsked((count) => count + 1), []);
+  /** Both ways send only the confirmed key. The computer's answer decides, and nothing runs again by itself. */
+  const runOpenCodeKeyChoice = useLatestCallback(async (way: "reconnect" | "fork", choice: OpenCodeReconnect, keyName: string): Promise<OpenCodeKeyAnswer> => {
+    const sessionId = selectedSessionId;
+    const recoveryNow = openCodeRecovery;
+    if (!sessionId || !recoveryNow) return { error: "This chat changed. Choose a key again." };
+    const refusal = openCodeRefusalKey;
+    let failure: string | null = null;
+    const answer = await runActionOnChatComputer("opencode-key", async ({ livePin, isCurrent }): Promise<OpenCodeKeyAnswer> => {
+      if (!isCurrent()) return { error: "This chat changed. Choose a key again." };
+      try {
+        if (way === "fork") {
+          const { session } = await withChatPin(chatApiPin(livePin, isBoundScopePaneRef.current), (pin) => agentChatApiRef.current.handoff({
+            sourceSessionId: sessionId, targetModelId: recoveryNow.modelId, mode: "fork", openCodeReconnect: choice,
+          }, pin));
+          const laneName = handoffLaneLabel(session.laneId);
+          notifySessionCreated(session, {
+            source: "handoff", ...(livePin ? { runtimePin: livePin } : {}), ...(laneName ? { laneName } : {}),
+          });
+          return openCodeKeyConfirmed(session.openCodeRecovery, choice) ? { done: true }
+            : { error: "The new chat was made without this key. Choose a key in that chat." };
+        }
+        const updated = await withChatPin(chatApiPin(livePin, isBoundScopePaneRef.current), (pin) => agentChatApiRef.current.updateSession({
+          sessionId, modelId: recoveryNow.modelId, openCodeReconnect: choice,
+        }, pin));
+        if (updated.openCodeRecovery) patchSessionSummary(sessionId, { openCodeRecovery: updated.openCodeRecovery });
+        if (updated.openCodeRecovery?.state === "fork") return { fork: true };
+        if (!openCodeKeyConfirmed(updated.openCodeRecovery, choice)) {
+          return { error: "The chat's computer didn't confirm this key. Nothing was sent. Try again." };
+        }
+        if (refusal) setSettledOpenCodeRefusal(refusal);
+        if (renderSelectedSessionIdRef.current === sessionId) {
+          setOpenCodeConnected({ sessionId, keyName });
+          setComposerFocusRequest((current) => current + 1);
+        }
+        return { done: true };
+      } catch (err) {
+        if (!isRemoteOutcomeUnknownError(err)) throw err;
+        return { error: way === "fork"
+          ? "The answer didn't arrive, so the new chat may still appear. Look in your chats before you fork again."
+          : "The answer didn't arrive, so the key may already be in use. Check this chat, then try again." };
+      } finally {
+        invalidateCurrentChatSessionList();
+        void refreshSessions({ force: true }).catch(() => {});
+      }
+    }, { onError: (message) => { failure = message; } });
+    return answer ?? { error: failure ?? "The chat's computer can't be reached now. Try again when it is connected." };
+  });
+  const openCodeModelName = openCodeNeed && openCodeRecovery
+    ? resolveScopedModelDescriptor(openCodeRecovery.modelId, modelCatalogScopeKey)?.displayName
+      ?? decodeOpenCodeRegistryId(openCodeRecovery.modelId)?.openCodeModelId ?? openCodeRecovery.modelId
+    : "";
   const handleProviderSignedIn = useCallback(() => {
     const need = providerSignInShown;
     if (!need) return;
@@ -28885,6 +28988,27 @@ function AgentChatPaneContent({
     const cutShortStrip = shownComputerChange
       ? <CloudComputerChangeStrip key="computer-change" change={shownComputerChange} turnCut={changeCutTurn} connected={chatComputerConnected} />
       : cloudTurnCutShort ? <CloudTurnCutShortStrip key="cut-short" kind={cloudTurnCutShort} /> : null;
+    // Before any sign-in: OpenCode's own sign-in can't pay for this chat any more.
+    if (openCodeNeed && openCodeRecovery && !openCodeKeyElsewhere) {
+      return (
+        <ComposerNoticeStack>
+          <OpenCodeKeyRecovery
+            key={`opencode-key:${selectedSessionId}`}
+            need={openCodeNeed}
+            recovery={openCodeRecovery}
+            refused={openCodeRefusedAt != null}
+            binding={chatEffectiveBinding}
+            machineName={signInRunsHere || signInMachineName === THIS_MACHINE_NAME ? "this computer" : signInMachineName}
+            modelName={openCodeModelName}
+            askedAgain={openCodeKeyAsked}
+            onConfirm={runOpenCodeKeyChoice}
+            onDismiss={openCodeNeed === "rejected" ? () => setSettledOpenCodeRefusal(openCodeRefusalKey) : undefined}
+            onReturnFocus={returnFocusToComposer}
+          />
+          {cutShortStrip}
+        </ComposerNoticeStack>
+      );
+    }
     if (!providerSignInShown && accountSwitchShown) {
       const { notice, eventKey } = accountSwitchShown;
       return (
@@ -28905,7 +29029,7 @@ function AgentChatPaneContent({
       );
     }
     if (!providerSignInShown) {
-      if (!showCloudBilling && !cloudClaudeCli && !adeCloudSignInNeed && !scopeSignInProvider && !modelUpgradeStrip && !cutShortStrip) return null;
+      if (!showCloudBilling && !cloudClaudeCli && !adeCloudSignInNeed && !scopeSignInProvider && !modelUpgradeStrip && !cutShortStrip && !openCodeConnectedName) return null;
       return (
         <ComposerNoticeStack>
           {scopeSignInProvider ? (
@@ -28926,6 +29050,7 @@ function AgentChatPaneContent({
               onSignIn={openAdeCloudSignIn}
             />
           ) : null}
+          {openCodeConnectedName ? <OpenCodeKeyConnected key="opencode-connected" keyName={openCodeConnectedName} /> : null}
           {modelUpgradeStrip}
           {cutShortStrip}
           {showCloudBilling && billingProvider && (
@@ -29041,6 +29166,16 @@ function AgentChatPaneContent({
     );
   }, [
     accountSwitchShown,
+    openCodeConnectedName,
+    openCodeKeyAsked,
+    openCodeKeyElsewhere,
+    openCodeModelName,
+    openCodeNeed,
+    openCodeRecovery,
+    openCodeRefusalKey,
+    openCodeRefusedAt,
+    runOpenCodeKeyChoice,
+    selectedSessionId,
     cloudWorkChat,
     connectionPicker,
     recovery,
@@ -32270,10 +32405,10 @@ function AgentChatPaneContent({
             ) : composerAboveSlot}
             sendBlockedReason={selectedSession?.sessionId === selectedSessionId && selectedSession?.crossMachineHandoff?.state === "sending"
               ? "This chat is moving. Send your draft when the move finishes."
-              : recovery.blocked ?? payerBlock ?? cloudClaudeBlock ?? sendBlockedReason ?? continuityRecoverySendBlockReason ?? signInSendBlockReason ?? adeCloudSignInBlockReason ?? adeCloudNotice?.message ?? deletedComputerFacts?.blocked?.message ?? draftMachineConnectingMessage ?? null}
+              : recovery.blocked ?? payerBlock ?? openCodeSendBlockReason ?? cloudClaudeBlock ?? sendBlockedReason ?? continuityRecoverySendBlockReason ?? signInSendBlockReason ?? adeCloudSignInBlockReason ?? adeCloudNotice?.message ?? deletedComputerFacts?.blocked?.message ?? draftMachineConnectingMessage ?? null}
             onSendBlocked={payerBlock && payerBlock === connectionPicker?.error ? refreshConnections
-              : recovery.blocked || payerBlock || cloudClaudePaused ? undefined : handleSendBlocked}
-            sendBlockExempt={recovery.blocked || payerBlock || cloudClaudePaused ? undefined : sendRunsWithoutSignIn}
+              : recovery.blocked || payerBlock || cloudClaudePaused ? undefined : openCodeSendBlockReason ? (openCodeKeyElsewhere ? undefined : askForOpenCodeKey) : handleSendBlocked}
+            sendBlockExempt={recovery.blocked || openCodeSendBlockReason || payerBlock || cloudClaudePaused ? undefined : sendRunsWithoutSignIn}
             onOpenLinearSettings={openLinearSettings}
             launchPromptClipboardEnabled={launchPromptClipboardEnabled}
             launchPromptClipboardNoticeEnabled={launchPromptClipboardNoticeEnabled}
@@ -33405,7 +33540,7 @@ function AgentChatPaneContent({
                         onEditUnprocessedMessage={listEditUnprocessedMessage}
                         onDismissUnprocessedMessage={handleDismissUnprocessedMessage}
                         onReactToMessage={!subagentView && (renderedSession?.identityKey === "cto" || isPersistentIdentitySurface) && !renderedSession?.archivedAt ? handleReactToMessage : undefined}
-                        onRetryProviderFailure={recovery.blocked ? undefined : listRetryProviderFailure}
+                        onRetryProviderFailure={recovery.blocked || openCodeSendBlockReason ? undefined : listRetryProviderFailure}
                         onRetryCompaction={retryCompaction}
                         latestCompactionKey={latestCompactionKey}
                         retriesOnAdeFreeModel={isAdeFreeModelId(modelId)}

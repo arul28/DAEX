@@ -20,7 +20,7 @@ import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
 import { antigravityMachineLaunchMethod } from "../ai/antigravityAuth";
 import { currentProviderKeyAccount, getApiCredentialSummary } from "../ai/apiKeyStore";
 import { apiConnectionModel, openCodeApiConnectionReadiness, openCodeInventoryRowAllowed, scopedApiConnectionForLaunch, syncOpenCodeApiConnections } from "../opencode/openCodeApiConnections";
-import { readOpenCodeCredentials } from "../opencode/openCodeCredentials";
+import { assertOpenCodeLocalAccountReady } from "../opencode/openCodeLaunchBinding";
 import { readPresetLaunchTarget } from "./chatLaunchRoute";
 import { decodeOpenCodeRegistryId, encodeOpenCodeRegistryId, type ModelDescriptor } from "../../../shared/modelRegistry";
 import { createCredentialModelDescriptorBase, decodeOpenCodeCustomCredentialId } from "./harnessPresetCredentialCatalog";
@@ -286,14 +286,8 @@ export function assertNativeOpenCodeBinding(choice: ConnectionSelection, model?:
       throw new AdeExpectedError("This OpenCode Console key or model isn’t available on this computer.", "user");
     }
   } else {
-    const active = readOpenCodeCredentials().find(row => row.integrationId === choice.source && row.active);
-    if (!active || active.methodId === "daex-removed" || `account:${active.id}` !== choice.id) {
-      throw new AdeExpectedError("The selected OpenCode sign-in isn’t active on this computer.", "user");
-    }
+    assertOpenCodeLocalAccountReady({ providerID: choice.source, openCodeSelection: choice });
   }
-  // Neither a matching local login nor a scoped Console key binds the
-  // shared server to this session. Keep both blocked until the native bridge does.
-  throw new AdeExpectedError("This computer can’t launch the selected OpenCode sign-in or Console plan yet.", "user");
 }
 
 export type NewClaudeAccountPolicy = {

@@ -4,7 +4,7 @@ import { ModernPage, SettingsColumn } from "./primitives";
 import { useMcpRegistry } from "./mcp/useMcpRegistry";
 import { MCP_CATALOGUE_SETTINGS_INDEX } from "../../../shared/mcpCatalogueIndex";
 import { isSettingsProviderId } from "./providers/providerLabels";
-import { isMachineFirstSettingsProvider } from "./providers/providerPageModel";
+import { isMachineFirstPageProvider } from "./providers/providerPageModel";
 import { useHasActiveSignIn } from "./providers/signInTransport";
 import { GeneralPage } from "./general/GeneralPage";
 import {
@@ -225,7 +225,7 @@ function AgentsTabContent({ machine }: { machine: SettingsMachinePage | null }) 
     return <ModernPage><AccountApiConnections /></ModernPage>;
   }
 
-  if (isMachineFirstSettingsProvider(providerId)) {
+  if (isMachineFirstPageProvider(providerId)) {
     return onMachine(<ProvidersSection providerParam={providerId} onProviderChange={handleProviderChange} />);
   }
 
@@ -237,8 +237,6 @@ function AgentsTabContent({ machine }: { machine: SettingsMachinePage | null }) 
         <div id="ai-accounts" data-settings-anchor="ai-accounts">
           <AccountCloudProvidersPanel
             onOpenAccounts={accountProviders ? undefined : handleProviderChange}
-            openCodeOnly={providerId === "opencode"}
-            onOpenCode={() => handleProviderChange("opencode")}
           />
         </div>
       </ModernPage>
@@ -246,12 +244,7 @@ function AgentsTabContent({ machine }: { machine: SettingsMachinePage | null }) 
   }
 
   if (providerId) {
-    return (
-      <>
-        {providerId === "opencode" && <button className="kit-btn mb-4" type="button" onClick={() => navigate(settingsRouteFor("agents.api-connections"))}>Manage API keys</button>}
-        {onMachine(<ProvidersSection providerParam={providerId} onProviderChange={handleProviderChange} />)}
-      </>
-    );
+    return onMachine(<ProvidersSection providerParam={providerId} onProviderChange={handleProviderChange} />);
   }
 
   return (

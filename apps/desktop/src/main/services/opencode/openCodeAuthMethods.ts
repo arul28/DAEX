@@ -1,4 +1,5 @@
 import type { OpenCodeClient } from "@opencode/client";
+import { isOpenCodeHouseProvider } from "../../../shared/opencodeProviders";
 import type {
   OpenCodeProviderAuthMethod,
   OpenCodeProviderAuthMethods,
@@ -25,7 +26,7 @@ export type MappedOpenCodeAuthMethod = {
 
 /**
  * The `external` methods ADE offers as cloud logins: each names a machine
- * login ADE can check (`openCodeCloudReadiness.ts`) and syncs account-wide.
+ * login on this machine (`openCodeCloudReadiness.ts`).
  * `claude-login` is 2.2.3's Claude Agent: OpenCode runs Claude Code with the
  * machine's own `claude auth login`, so like gcloud it works on a machine
  * that has that login and says so on one that does not.
@@ -42,8 +43,8 @@ export const OPENCODE_UNOFFERED_INTEGRATION_IDS: ReadonlySet<string> = new Set<s
 
 /**
  * Integrations a Google-account OAuth from an OpenCode add-on lands under.
- * OpenCode 2.4 itself has no Google OAuth (Google is an API key, Vertex is
- * `google-adc`), so an `oauth` method here comes from a plugin such as
+ * The official Google AI Ultra pilot has its own `google-ai-plan` integration.
+ * An `oauth` method under the ids below comes from a plugin such as
  * `opencode-gemini-auth` or `opencode-antigravity-auth`, which sign in with
  * the Gemini CLI's or Antigravity's own Google client. `google-vertex` is not
  * listed: Google Cloud sign-ins stay.
@@ -74,7 +75,10 @@ const GOOGLE_ADDON_OAUTH_WORDS = /\b(?:antigravity|gemini[\s_-]?cli)\b/iu;
  * does a login made outside DAEX (`opencode auth login`), which OpenCode
  * keeps using. API keys and `external` (gcloud) methods are never matched.
  */
-export function isHiddenGoogleAddonOAuth(integrationId: string, source: IntegrationMethod): boolean {
+export function isHiddenGoogleAddonOAuth(
+  integrationId: string,
+  source: { type: string; id?: string | null; label?: string },
+): boolean {
   if (source.type !== "oauth") return false;
   if (GOOGLE_ADDON_OAUTH_INTEGRATION_IDS.has(integrationId.trim().toLowerCase())) return true;
   return GOOGLE_ADDON_OAUTH_WORDS.test(`${integrationId} ${source.id} ${source.label}`);
@@ -84,6 +88,7 @@ export function mapOpenCodeIntegrationAuthMethods(integration: OpenCodeIntegrati
   const out: MappedOpenCodeAuthMethod[] = [];
   if (OPENCODE_UNOFFERED_INTEGRATION_IDS.has(integration.id)) return out;
   for (const source of integration.methods) {
+    if (isOpenCodeHouseProvider(integration.id.trim().toLowerCase()) && source.type !== "key") continue;
     if (source.type === "external" && !OPENCODE_CLOUD_LOGIN_METHOD_IDS.has(source.id)) continue;
     // Kept in the list, in its place, so the settings can say why it is
     // missing and every later method keeps its index; never started.

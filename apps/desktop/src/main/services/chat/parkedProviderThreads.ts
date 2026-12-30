@@ -1,6 +1,8 @@
+import { createHash } from "node:crypto";
 import type { AgentChatEvent, AgentChatEventEnvelope, AgentChatProvider } from "../../../shared/types/chat";
 import { claudePromptCacheTtlOfWrites, CLAUDE_PROMPT_CACHE_TTL_MS, normalizeClaudePromptCache, type ClaudePromptCache, type ClaudePromptCacheTtl } from "../../../shared/claudePromptCache";
 import { compactFirstIdleMs, measuredThreadTokens, startsNewProviderContext } from "../../../shared/compactFirst";
+import { persistedOpenCodePin, type OpenCodeLaunchPin } from "../opencode/openCodeLaunchBinding";
 import { persistedPointerState } from "./providerThreadContinuity";
 
 /**
@@ -97,7 +99,7 @@ export type ParkedProviderThread = {
   presetId: string | null;
   credentialId: string | null;
   githubUserId?: number;
-  /** Anything else that picks the provider's config home (a Pi profile). */
+  /** A Pi profile or the fingerprint of the OpenCode payer and key revision. */
   routeKey: string | null;
   /** The worktree the thread ran in. A thread is filed under its folder. */
   laneWorktreePath: string | null;
@@ -263,12 +265,25 @@ export type ParkedThreadTarget = {
   contextWindowTokens: number | null;
 };
 
-/** The part of a chat's route that picks a provider's config home beyond its account and preset. */
+/** Null is the original unpinned OpenCode route. A damaged pin must never match it or another damaged pin. */
+function validOpenCodeRoute(key: string | null): boolean {
+  return key === null || /^opencode:v1:[a-f0-9]{64}$/.test(key);
+}
+
+/** The part of a chat's route beyond its provider account, preset and stored key. */
 export function parkedThreadRouteKey(
   provider: AgentChatProvider,
-  session: { piProfileId?: string | null },
+  session: { piProfileId?: string | null } & OpenCodeLaunchPin,
 ): string | null {
-  return provider === "pi" ? session.piProfileId?.trim() || "default" : null;
+  if (provider === "pi") return session.piProfileId?.trim() || "default";
+  if (provider !== "opencode") return null;
+  const { openCodeSelection: choice, openCodePinInvalid } = persistedOpenCodePin(session);
+  if (openCodePinInvalid || (!choice && session.connectionKeyVersion != null)) return "opencode:invalid";
+  if (!choice) return null;
+  // The launch validator checks that both copies of the revision agree.
+  // Fingerprint only that identity, even if the caller has extra key material.
+  const identity = JSON.stringify([choice.source, choice.id, choice.keyVersion ?? null]);
+  return "opencode:v1:" + createHash("sha256").update(identity).digest("hex");
 }
 
 export type ParkedThreadReuse =
@@ -301,7 +316,9 @@ export function decideParkedThreadReuse(
   if (
     !sameNullable(parked.presetId, target.presetId)
     || !sameNullable(parked.credentialId, target.credentialId)
-    || !sameNullable(parked.routeKey, target.routeKey)
+    || (parked.provider === "opencode"
+      ? !validOpenCodeRoute(parked.routeKey) || parked.routeKey !== target.routeKey
+      : !sameNullable(parked.routeKey, target.routeKey))
   ) {
     return { reuse: false, reason: "route" };
   }
@@ -333,13 +350,15 @@ function normalizeParkedProviderThread(value: unknown): ParkedProviderThread | n
   if (!record.pointer || typeof record.pointer !== "object") return null;
   const named = parkedThreadPointerFor(provider, record.pointer as Record<string, unknown>);
   if (!named || named.ref !== record.ref) return null;
+  const routeKey = provider === "opencode" && record.routeKey === undefined ? null : record.routeKey;
   if (
     !nullableString(record.instanceId)
     || !nullableString(record.presetId)
     || !nullableString(record.credentialId)
     || (record.githubUserId !== undefined && (provider !== "copilot" || typeof record.githubUserId !== "number"
       || !Number.isSafeInteger(record.githubUserId) || record.githubUserId <= 0))
-    || !nullableString(record.routeKey)
+    || !nullableString(routeKey)
+    || (provider === "opencode" && !validOpenCodeRoute(routeKey))
     || !nullableString(record.laneWorktreePath)
     || !isFiniteNumber(record.heardThroughSequence)
     || !isFiniteNumber(record.historyGeneration)
@@ -360,7 +379,7 @@ function normalizeParkedProviderThread(value: unknown): ParkedProviderThread | n
     presetId: record.presetId,
     credentialId: record.credentialId,
     ...(typeof record.githubUserId === "number" ? { githubUserId: record.githubUserId } : {}),
-    routeKey: record.routeKey,
+    routeKey,
     laneWorktreePath: record.laneWorktreePath,
     heardThroughSequence: record.heardThroughSequence,
     historyGeneration: record.historyGeneration,

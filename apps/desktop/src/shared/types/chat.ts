@@ -24,6 +24,7 @@ import { nativeKeyProvider } from "./apiCredentials";
 import type { CodexVoicePreferences } from "../codexVoice";
 import type { ModelManifest } from "../modelManifest";
 import type { OpenCodeFastRoutes } from "../modelRegistry";
+import type { OpenCodeHouseProviderId } from "../opencodeProviders";
 import type { T3Model } from "../t3Model";
 import type { AdeCardPayload } from "../adeCard";
 import type { ChatErrorPresentation } from "../chatErrorPresentation";
@@ -3288,6 +3289,8 @@ export type AgentChatEvent =
       reasoningEffort?: string | null;
       /** Sent with the five above (`AgentChatSession.fellBackToModelId`); null when none. */
       fellBackToModelId?: string | null;
+      /** Null clears the previous route's recovery state. Omitted means unchanged. */
+      openCodeRecovery?: OpenCodeRecovery | null;
       // Permission/interaction mode fields — emitted when a client (e.g. iOS)
       // changes the mode via updateSession so other renderers patch their
       // composer state without waiting for a turn-lifecycle event. All optional
@@ -3963,6 +3966,24 @@ export type PersonalAttachmentRootsField = {
   attachmentRoots?: string[];
 };
 
+/** Host-reported recovery options for a paid native OpenCode chat. No key material. */
+export type OpenCodeRecovery = {
+  state: "reconnect" | "connected" | "fork";
+  source: OpenCodeHouseProviderId;
+  modelId: string;
+  selectionId?: string;
+  keyVersion?: string;
+  /** Earlier failed turns belong to the previous connection. */
+  reconnectedAt?: string;
+};
+
+/** A person's explicit Console key choice. Null means the chat had no prior revision. */
+export type OpenCodeReconnect = {
+  openCodeSelection: { source: OpenCodeHouseProviderId; id: `api:${string}`; keyVersion: string };
+  connectionKeyVersion: string;
+  previousKeyVersion: string | null;
+};
+
 export type AgentChatSession = PersonalAttachmentRootsField & {
   id: string;
   laneId: string;
@@ -3970,6 +3991,7 @@ export type AgentChatSession = PersonalAttachmentRootsField & {
   /** Runtime-facing model token (CLI shortId or direct API model id), persisted as a plain string for compatibility. */
   model: string;
   modelId?: ModelId;
+  openCodeRecovery?: OpenCodeRecovery;
   /** Completed model/provider transitions, oldest first. */
   modelHandoffHistory?: AgentChatModelHandoff[];
   /**
@@ -4261,6 +4283,7 @@ export type AgentChatSessionSummary = PersonalAttachmentRootsField & {
   provider: AgentChatProvider;
   model: string;
   modelId?: ModelId;
+  openCodeRecovery?: OpenCodeRecovery;
   /** Completed model/provider transitions, oldest first. */
   modelHandoffHistory?: AgentChatModelHandoff[];
   /**
@@ -5867,6 +5890,8 @@ export type AgentChatHandoffArgs = Pick<AgentChatCreateArgs, "automationId" | "a
   /** Only a direct route matching targetConnection and the unmodified raw targetModelId. */
   targetPresetId?: string;
   mode?: "brief" | "fork";
+  /** Only for an explicit fork to the selected paid OpenCode model. */
+  openCodeReconnect?: OpenCodeReconnect;
   /**
    * Lane for the new chat. Both brief and fork handoffs may target any active
    * lane in the same project (the renderer creates a new lane first when the
@@ -8878,6 +8903,8 @@ export type AgentChatUpdateSessionArgs = {
   /** Persist that the takeover banner was shown and answered or dismissed. */
   subagentTakeoverPromptShown?: boolean;
   modelId?: ModelId;
+  /** Requires the paid OpenCode modelId that the person confirmed. */
+  openCodeReconnect?: OpenCodeReconnect;
   /**
    * Move the chat onto a saved preset (its harness and its model; `modelId` is
    * then ignored), or `null` to leave the one it runs on. A `modelId` alone

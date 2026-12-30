@@ -733,6 +733,9 @@ struct WorkChatSummaryRenderContext: Equatable {
   /// A fallback moved the chat to the model it is on (`fellBackToModelId`):
   /// the newer-version strip would offer back the model that just failed.
   var modelFellBack = false
+  /// The key state of a chat on paid OpenCode Zen or Go. A Fast chat's names the
+  /// model it launches, not the summary's. A preset or key of its own pays instead.
+  var openCodeRecovery: AgentChatOpenCodeRecovery?
   /// The chat's work copies on other machines whose simulator, emulator or
   /// screen it drives (`workRemoteWorkDevices`): their pills sit beside the
   /// lane's own tools.
@@ -841,6 +844,8 @@ struct WorkChatSummaryRenderContext: Equatable {
       && (summary.sideChatAsksMain == true || summary.presetId?.isEmpty == false)
     self.runsHarness = summary.presetId?.isEmpty == false
     self.remoteDevices = workRemoteWorkDevices(summary.remoteWork)
+    self.openCodeRecovery = summary.presetId?.isEmpty == false || summary.credentialId?.isEmpty == false
+      ? nil : summary.openCodeRecovery
     self.modelFellBack = summary.fellBackToModelId.map { workModelIdsEquivalent($0, summary.modelId ?? summary.model) } ?? false
   }
 
@@ -1219,6 +1224,8 @@ final class WorkChatSessionActions {
   var onReactToAssistantMessage: (@MainActor (_ targetKey: String, _ emoji: String?, _ part: WorkChatReactionPart?) async throws -> Void)?
   var onWakeCloudComputer: (() -> Void)?
   var onMakeLead: (@MainActor () async -> Void)?
+  /// Nil when the phone cannot change this chat's OpenCode key.
+  var openCodeKey: WorkOpenCodeKeyActions?
 
   init(
     onOpenLane: (() -> Void)? = nil,
@@ -1425,6 +1432,7 @@ final class WorkChatSessionActions {
     if onOpenChildSession != nil { mask |= 1 << 52 }
     if onOpenCloudCliDraft != nil { mask |= 1 << 53 }
     if onUndoHeldModel != nil { mask |= 1 << 54 }
+    if openCodeKey != nil { mask |= 1 << 55 }
     return mask
   }
 }
@@ -1490,6 +1498,8 @@ struct WorkChatSessionView: View, Equatable {
   /// A sign-in card the person dismissed, by the failed turn (or the
   /// before-send reason) it was for.
   @State var dismissedSignInFailureId: String?
+  /// A refused OpenCode key the person put away or replaced, by its failed turn.
+  @State var settledOpenCodeRefusalId: String?
   /// Whether the machine says the chat's agent has no login, read when the
   /// chat opens (desktop reads the same status for its before-send card).
   /// Keyed, so another provider's or machine's answer never stands in while a
@@ -2320,7 +2330,8 @@ struct WorkChatSessionView: View, Equatable {
   }
 
   var shownProviderSignIn: (key: String, reason: WorkProviderSignInReason)? {
-    guard canOfferProviderLogin, !isStreamingTurn else { return nil }
+    // A sign-in is no way back for a paid OpenCode chat: that needs a key.
+    guard canOfferProviderLogin, !isStreamingTurn, chatSummaryContext.openCodeRecovery == nil else { return nil }
     let shown: (key: String, reason: WorkProviderSignInReason)
     if let id = workLatestSignInFailure(transcript, provider: chatSummaryContext.provider) {
       shown = (id, .failedTurn)
@@ -2330,6 +2341,39 @@ struct WorkChatSessionView: View, Equatable {
       return nil
     }
     return shown.key == dismissedSignInFailureId ? nil : shown
+  }
+
+  /// The refused turn, while no newer turn followed it.
+  private var openCodeRefusalId: String? {
+    // A chat that waits for a key is not on the key that failed.
+    guard let recovery = chatSummaryContext.openCodeRecovery, recovery.state != "reconnect" else { return nil }
+    return workOpenCodeKeyRefusal(transcript, reconnectedAt: recovery.reconnectedAt)
+  }
+
+  /// Another reason that stops this chat comes first: a key would not help it.
+  var openCodeKeyNeed: WorkOpenCodeKeyNeed? {
+    guard let recovery = chatSummaryContext.openCodeRecovery, !isStreamingTurn, composerBlockedNotice == nil else { return nil }
+    let refusal = openCodeRefusalId
+    return WorkOpenCodeKeyNeed(recovery, refused: refusal != nil && refusal != settledOpenCodeRefusalId)
+  }
+
+  @ViewBuilder
+  private var openCodeKeyCard: some View {
+    if let need = openCodeKeyNeed, let recovery = chatSummaryContext.openCodeRecovery {
+      WorkOpenCodeKeyCard(
+        need: need,
+        recovery: recovery,
+        refused: openCodeRefusalId != nil,
+        machineName: providerSignInIsAdeCloud ? Brand.cloudName : providerSignInMachineName,
+        // A side chat answers with its main chat's session, so it can't take a key of its own.
+        actions: chatSummaryContext.isSideChat ? nil : actions.openCodeKey,
+        unavailable: chatSummaryContext.isSideChat
+          ? "Choose a key in the main chat. Then open a new side chat."
+          : "Choose another model to continue this chat.",
+        onDismiss: need.blocksSend ? nil : { settledOpenCodeRefusalId = openCodeRefusalId },
+        onReconnected: { settledOpenCodeRefusalId = openCodeRefusalId }
+      )
+    }
   }
 
   private func providerIsSignedOutBeforeSend(_ cardKey: String) -> Bool {
@@ -2974,7 +3018,7 @@ struct WorkChatSessionView: View, Equatable {
     // Existing chats accept messages while live, and can still accept them
     // during reconnects when desktop advertised chat.send as queueable. Pending
     // input is gated separately so the host receives a structured answer.
-    !modelUpdateInFlight && sendBlockedReason == nil && composerInputGate.canSend
+    !modelUpdateInFlight && sendBlockedReason == nil && composerInputGate.canSend && openCodeKeyNeed?.blocksSend != true
   }
 
   /// True while this chat's link is actively reconnecting or offline (excluding
@@ -4545,6 +4589,8 @@ struct WorkChatSessionView: View, Equatable {
         // `SavedSetting` keeps the key it was built with.
         .id(session.id)
       }
+
+      openCodeKeyCard
 
       let collapseEmptyRow = budget.collapseEmptyRow || (hasPendingInputGate && composerPillRowEmpty)
       let sharesRow = !collapseEmptyRow && leadStatusSharesPillRow

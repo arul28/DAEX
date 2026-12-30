@@ -108,6 +108,7 @@ export type ModelPickerConnections = {
   /** Null until a live remote confirms whether it can launch a bound connection. */
   supportsConnectionRoutes?: boolean | null;
   /** Machine lists can fail independently of saved connections. Only retry those lists. */
+  openCodeAccountBlock?: PickerBlock;
   machineRead?: { status: "pending" } | { status: "partial"; retry: () => void };
   /** Work supplies this only when it can open a draft or a handoff confirmation. */
   onOpenCloudCli?: (model: ModelDescriptor, target: CloudCliTarget) => void;
@@ -316,11 +317,11 @@ export function buildPickerConnections(input: PickerConnectionInputs): ModelPick
       for (const account of accounts.opencode ?? []) {
         const { source } = account;
         const id: ConnectionId = `account:${account.id}`;
-        if (!source || isOpenCodeHouseProvider(source) || source === ADE_FREE_OPENCODE_PROVIDER_ID
+        if (!source || isOpenCodeHouseProvider(source.toLowerCase()) || source === ADE_FREE_OPENCODE_PROVIDER_ID
           || source.startsWith("daex-") || !parseOpenCodeSelection({ source, id })) continue;
         const sourceLabel = account.sourceLabel || source;
         const blocked = waiting ?? routeBlock ?? offBlock(id, account.label, undefined, source)
-          ?? (account.signedIn === false ? { kind: "missing" as const, reason: `Sign in to ${sourceLabel} in OpenCode settings.`, actionLabel: "Open settings" } : null);
+          ?? (account.signedIn === false ? { kind: "missing" as const, reason: account.isDefault === false ? "Switch to this account in OpenCode Settings." : `Sign in to ${sourceLabel} in OpenCode settings.`, actionLabel: "Open settings" } : null);
         const entry: PickerConnection = {
           ...newChatState(id), id, harness, source, sourceLabel, kind: "account", label: account.label, blocked,
           ...(account.detail ? { detail: account.detail } : {}),

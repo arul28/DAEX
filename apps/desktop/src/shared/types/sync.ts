@@ -1507,6 +1507,8 @@ export type SyncRosterChat = {
   /** That side chat is answering now. Omitted otherwise. */
   sideChatAnswering?: boolean | null;
   title?: string | null;
+  openCodeRecovery?: import("./chat").OpenCodeRecovery;
+  inheritedUnattended?: true;
   provider?: string | null;
   model?: string | null;
   toolType?: string | null; // distinguishes chat vs CLI rows
@@ -4027,6 +4029,17 @@ export type SyncRemoteCommandAction =
   | "ai.antigravitySignInStart"
   | "ai.antigravitySignInComplete"
   | "ai.antigravitySignInCancel"
+  | "ai.opencodeAuthMethods"
+  | "ai.opencodeAccounts"
+  | "ai.opencodeAccountActivate"
+  | "ai.opencodeAccountRename"
+  | "ai.opencodeAccountRemove"
+  | "ai.opencodeCloudConnect"
+  | "ai.opencodeOAuthStart"
+  | "ai.opencodeOAuthStatus"
+  | "ai.opencodeOAuthCancel"
+  | "ai.setOpencodeProviderKey"
+  | "ai.clearOpencodeProviderKey"
   | "ai.copilotAccountsList"
   | "ai.copilotAccountsReuseGithub"
   | "ai.copilotAccountsSignInStart"

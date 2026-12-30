@@ -321,7 +321,11 @@ struct WorkPayerOption: Identifiable, Hashable {
   var stop: WorkPayerBlock? { block?.kind == .mode ? nil : block }
 
   func supports(_ model: WorkModelOption) -> Bool {
-    harness != .antigravity || kind != .key
+    if harness == .opencode, kind == .account {
+      return model.apiConnectionName == nil && model.credentialId == nil
+        && !workIsFreeModel(model.id) && selection.acceptsOpenCodeModel(model.id)
+    }
+    return harness != .antigravity || kind != .key
       || workGeminiKeySupports(model.id, providerModelId: model.runtimeModelId)
   }
 
@@ -529,6 +533,8 @@ final class WorkPayerModel: ObservableObject {
   @Published private(set) var reading = false
   @Published private var accounts: [ConnectionHarness: [ProviderAccount]] = [:]
   @Published private var accountsRead = false
+  @Published private var openCodeLogins: [OpenCodeLogin] = []
+  @Published private(set) var openCodeReadFailed = false
 
   private let localKeys = AccountProviderKeysStore()
   private let saved = ApiConnectionsStore.shared
@@ -556,6 +562,9 @@ final class WorkPayerModel: ObservableObject {
       accounts = [:]
       accountsRead = false
     }
+    openCodeLogins = []
+    openCodeReadFailed = next.signedIn && !next.isCloud
+    let owner = AccountService.shared.identity?.userId
     place = next
     generation &+= 1
     let read = generation
@@ -572,6 +581,31 @@ final class WorkPayerModel: ObservableObject {
     guard read == generation, !Task.isCancelled else { return }
     guard let host, host.providerAccountsConnected else { return }
     if !next.isCloud { await localKeys.load(using: host) }
+    // OpenCode's provider logins belong to this computer alone. Never let
+    // another machine, a Cloud connection or a stale read supply them.
+    func boundPersonalHost() -> Bool {
+      guard read == generation, !Task.isCancelled, next.signedIn, !next.isCloud,
+            owner != nil, owner == AccountService.shared.identity?.userId,
+            let fleetKey = next.fleetKey, !sync.isCloudFleetKey(fleetKey),
+            host.providerAccountsConnected else { return false }
+      if host === sync { return fleetKey == sync.workspaceMachineKey }
+      return sync.machineFleet?.connection(for: fleetKey) === host
+    }
+    if boundPersonalHost(), host.supportsConnectionRoutes, host.supportsProviderAccountsAction("ai.opencodeAccounts") {
+      do {
+        let raw = try await host.runProviderAccountsCommand("ai.opencodeAccounts", args: [:])
+        let response = try openCodeAnswer(OpenCodeLoginsRead.self, from: raw)
+        guard boundPersonalHost() else { return }
+        openCodeLogins = response.accounts.filter {
+          ($0.kind == "subscription" || $0.kind == "cloud")
+            && !["opencode", "opencode-go", "ade-free"].contains($0.providerId.lowercased())
+            && !$0.providerId.lowercased().hasPrefix("daex-")
+        }
+        openCodeReadFailed = false
+      } catch {
+        reportProviderReadFailure(error, op: "opencode_accounts")
+      }
+    }
     guard read == generation, !Task.isCancelled, host.supportsProviderAccounts else { return }
     let client = ProviderAccountsClient(host: host)
     guard let claude = try? await client.list(.claude), let codex = try? await client.list(.codex),
@@ -652,7 +686,37 @@ final class WorkPayerModel: ObservableObject {
     }
     var sources: [WorkPayerSource] = []
 
-    // The sign-in. OpenCode's own sign-ins keep their tabs in the model list.
+    if harness == .opencode, !place.isCloud {
+      if openCodeReadFailed {
+        let reason = reading ? "Checking OpenCode accounts…" : "Couldn’t verify OpenCode accounts \(place.here). Reconnect or update this computer and try again."
+        sources.append(WorkPayerSource(id: "unavailable:opencode", label: "Accounts", kind: .account, options: [],
+          block: WorkPayerBlock(kind: .checking, reason: reason)))
+      }
+      let masked = UserDefaults.standard.bool(forKey: StreamerMode.key)
+      for login in openCodeLogins {
+        let source = login.providerId
+        let selection = ConnectionSelection(source: source, id: "account:\(login.id)")
+        guard selection.isOpenCodeSelection else { continue }
+        let name = providerLabel(source)
+        let label = masked ? "\(name) account" : login.name(providerName: name)
+        let block: WorkPayerBlock?
+        if !login.active {
+          block = WorkPayerBlock(kind: .signedOut, reason: "Switch to this OpenCode account in Settings on \(place.name).", actionLabel: "Open settings")
+        } else if login.cloud?.readiness.state == "needs_login" || (login.kind == "cloud" && login.cloud == nil) {
+          block = WorkPayerBlock(kind: .signedOut, reason: "Sign in to \(name) again in OpenCode Settings \(place.here).", actionLabel: "Open settings")
+        } else {
+          block = waiting ?? off(selection.id, label)
+        }
+        let option = WorkPayerOption(harness: .opencode, kind: .account, selection: selection,
+          sourceLabel: name, label: label, detail: masked ? nil : login.detail, isDefaultAccount: login.active, block: block)
+        if let i = sources.firstIndex(where: { $0.id == source }) {
+          sources[i].options.append(option)
+        } else {
+          sources.append(WorkPayerSource(id: source, label: name, kind: .account, options: [option]))
+        }
+      }
+    }
+
     let signIn: (label: String, plan: String)? = switch harness {
     case .claude: ("Claude", "Claude plans")
     case .codex: ("ChatGPT", "ChatGPT plans")
@@ -820,7 +884,7 @@ final class WorkPayerModel: ObservableObject {
   /// key can't be confirmed, so nothing changes.
   func change(to option: WorkPayerOption?, modelId: String) -> WorkPayerChange? {
     if option?.harness == .antigravity, option?.kind == .key, !workGeminiKeySupports(modelId) { return nil }
-    if option == nil, WorkConsoleInventory.requiresPayer(modelId) { return nil }
+    if option == nil, WorkConsoleInventory.requiresPayer(modelId) || needsOpenCodeLogin(modelId) { return nil }
     guard let openChat else { return option?.harness == .opencode ? nil : .model }
     guard let option else { return openChat.onApiConnection ? .leavesPreset : .model }
     guard option.stop == nil else { return nil }
@@ -842,6 +906,8 @@ final class WorkPayerModel: ObservableObject {
     }
     if option.harness == .opencode {
       guard option.kind == .account, option.selection.id.hasPrefix("account:"),
+            let current = harness(.opencode, cli: false)?.option(option.selection),
+            current.kind == .account, current.stop == nil, current.selection == option.selection,
             option.selection.acceptsOpenCodeModel(modelId) else { return nil }
       return .openCodeSelection(option.selection)
     }
@@ -1033,6 +1099,15 @@ final class WorkPayerModel: ObservableObject {
     return (picked.id, route.presetId)
   }
 
+  /// Never leave an unbound copy of a login's model in the picker or @ menu.
+  func needsOpenCodeLogin(_ modelId: String) -> Bool {
+    guard let place, place.signedIn, !place.isCloud, !workIsFreeModel(modelId),
+          let parts = openCodeRegistryParts(modelId), !parts.source.hasPrefix("daex-"),
+          !["opencode", "opencode-go", "ollama", "lmstudio"].contains(parts.source) else { return false }
+    return openCodeReadFailed || openCodeLogins.contains { $0.providerId == parts.source }
+      || (payer?.harness == .opencode && payer?.isAccount == true && payer?.selection.source == parts.source)
+  }
+
   /// Why this draft can't start on the account or key it names, or nil.
   /// `automaticKey`: with no payer named, the start uses the account's DAEX Cloud key.
   func problem(provider: String, modelId: String, cli: Bool, automaticKey: Bool = false) -> WorkPayerProblem? {
@@ -1050,14 +1125,19 @@ final class WorkPayerModel: ObservableObject {
     guard let harness = ConnectionHarness(rawValue: provider), let place else { return nil }
     guard place.signedIn else {
       // Signed out of the account, only this computer's own accounts and keys are left.
-      return payer?.isApi == true ? WorkPayerProblem(message: again, fix: .pick) : nil
+      return payer?.isApi == true || (harness == .opencode && payer?.isAccount == true)
+        ? WorkPayerProblem(message: again, fix: .pick) : nil
     }
     if place.waiting || savedLoading { return WorkPayerProblem(message: "Checking accounts and keys…", fix: .wait) }
     if let savedFailure { return WorkPayerProblem(message: savedFailure, fix: .retry) }
     guard let view = self.harness(harness, cli: cli) else { return nil }
 
     guard let payer else {
-      // OpenCode's own sign-in and a saved default are two payers, and this phone can't name the first one.
+      if harness == .opencode, needsOpenCodeLogin(modelId) {
+        return openCodeReadFailed
+          ? WorkPayerProblem(message: "Couldn’t check OpenCode accounts \(place.here).", fix: reading ? .wait : .retry)
+          : WorkPayerProblem(message: again, fix: .pick)
+      }
       if modelId.hasPrefix("opencode/daex-") || (harness == .opencode && view.defaultSelection != nil) { return WorkPayerProblem(message: again, fix: .pick) }
       // The computer picks its default account. One that is off never starts a new chat,
       // and with one off, the list of accounts must say which one that is.
@@ -1080,7 +1160,7 @@ final class WorkPayerModel: ObservableObject {
       if !payer.byPerson { return WorkPayerProblem(message: "Checking accounts and keys…", fix: .wait) }
       if payer.isAccount {
         let everywhere = payer.selection.id == "account:\(harness.accountSource)" || payer.selection.id == "account:\(harness.rawValue)"
-        if !everywhere {
+        if harness == .opencode || !everywhere {
           return WorkPayerProblem(message: "You chose this account on another computer. Choose an account for this one in the model picker.", fix: .pick)
         }
       } else if place.isCloud {
@@ -1090,13 +1170,17 @@ final class WorkPayerModel: ObservableObject {
       }
     }
     guard let option = view.option(payer.selection) else {
-      let unread = payer.isAccount && !accountsRead
+      let unread = payer.isAccount && (harness == .opencode ? openCodeReadFailed : !accountsRead)
       if reading { return WorkPayerProblem(message: "Checking the account or key you chose…", fix: .wait) }
       if unread { return WorkPayerProblem(message: "Couldn’t check the accounts \(place.here).", fix: .retry) }
       return WorkPayerProblem(message: "The account or key you chose is no longer available for \(harness.label) here. Choose another one in the model picker.", fix: .pick)
     }
     // The composer's own Cloud note offers the CLI for a plan.
     if let stop = option.stop { return stopped(stop) }
+    if harness == .opencode, payer.isAccount,
+       place.isCloud || !payer.selection.acceptsOpenCodeModel(modelId) || option.selection != payer.selection {
+      return WorkPayerProblem(message: again, fix: .pick)
+    }
     if payer.isAccount { return nil }
     if payer.isKey, place.isCloud, harness == .antigravity, cli {
       return WorkPayerProblem(message: "Use a Gemini API key in chat on \(Brand.cloudName).", fix: .pick)
@@ -1163,6 +1247,7 @@ final class WorkPayerModel: ObservableObject {
       return NewChatConnectionChoice(target: ConnectionTarget(machineKey: machineKey, harness: harness), selection: selection)
     }
     if let payer = current(provider: provider, modelId: modelId) {
+      if payer.harness == .opencode, payer.isAccount { return WorkPayerFields(connectionChoice: choice(payer.selection)) }
       if payer.isApi { return WorkPayerFields(presetId: payer.presetId, connectionChoice: choice(payer.selection)) }
       if payer.isKey {
         return WorkPayerFields(

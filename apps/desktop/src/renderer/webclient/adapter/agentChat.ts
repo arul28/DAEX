@@ -161,7 +161,7 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
     const { event } = payload;
     if (event.type === "session_meta_updated") {
       if (event.eventWaitsChanged) infra.commands.invalidateCache(["chat.listEventWaits"]);
-      if (event.reasoningEffort !== undefined) infra.commands.invalidateCache(["chat.getSummary", "chat.listSessions"]);
+      if (event.reasoningEffort !== undefined || event.openCodeRecovery !== undefined) infra.commands.invalidateCache(["chat.getSummary", "chat.listSessions"]);
     }
     events.emit("agentChatEvent", payload);
   }

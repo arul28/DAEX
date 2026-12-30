@@ -3023,8 +3023,8 @@ knowing:
   (Claude-only provider view), `rewindFiles`, `getContextUsage` and
   `getClaudeUsage` (Claude `/usage` via `get_usage`).
 - `ade.agentChat.event` (push) is the envelope stream.
-- Provider connections live on `ade.ai.*` (OpenCode OAuth and keys, Pi login,
-  Cursor Cloud fleet); cloud agents on `ade.cloudAgents.*`.
+- Provider connections live on `ade.ai.*` (third-party accounts inside
+  OpenCode, Pi login, Cursor Cloud fleet). Cloud agents use `ade.cloudAgents.*`.
 
 ### Switching models and providers
 
@@ -3226,8 +3226,10 @@ this process. Forks carry their source's context into the first title prompt.
 
 Claude and Codex keep a signed-in identity in one config directory
 (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`). A DAEX **provider account** ("instance") is
-that directory plus a label; a per-launch env carries the variable (`HOME` is
-never changed). Other providers have one identity per machine.
+that directory plus a label. The launch environment carries the variable and
+leaves `HOME` unchanged. [OpenCode accounts](opencode-integration.md#accounts-and-cloud-logins)
+belong to individual integrations on each computer and use a separate account
+switcher. The following rules apply to Claude and Codex.
 
 - Registry: machine-local `provider-instances.json` under the DAEX home; new
   accounts get `<ADE_HOME>/provider-homes/<provider>/<instanceId>/`. The default
@@ -3299,7 +3301,6 @@ Chat config keys (project config service; read `AiConfig` in
 | `ai.chat.claudePluginUiEnabled` | Draw Claude mod UI (default false). |
 | `ai.chat.codexPromptSuggestionsEnabled` / `ai.chat.promptSuggestionsEnabled` | Next-prompt suggestions (Codex default true; Claude and other providers default false). |
 | `ai.chat.smartDecisionsEnabled` | Jev master switch (default true); groups `smartChatStatusEnabled`, `smartSettleNudgeEnabled`, `modelHintMode`, `smartPaletteEnabled`, `smartLaneEmojiEnabled` (`jevEnabled` in `shared/jevSettings.ts`). |
-| `ai.chat.jevZenCreditEnabled` | Pay Jev from the user's OpenCode Zen balance after the free allowance (default false). |
 | `ai.chat.scheduledWorkPaused` | Pause all scheduled work. |
 
 ### Jev decisions
@@ -3309,11 +3310,13 @@ Chat config keys (project config service; read `AiConfig` in
 question or returns `null` ("use your existing logic") on any failure; it never
 throws or shows an error.
 
-- **Routes** (`JEV_ROUTES`, one time budget): `free` (OpenCode's
-  `jev-1.13-free`, per-network daily allowance), `zen_credit` (the user's Zen
-  balance, only when enabled and signed in), `bonus` (the account server's
-  `POST /jev/systemone`; the Worker holds the partner key and caps per account
-  and fleet).
+- **Smart helper** tries OpenCode's free daily allowance per network, then
+  the DAEX bonus through `POST /jev/systemone`, capped per account per day.
+  If neither answers, features use their built-in rules. Jev never reads
+  an OpenCode login or spends a user's Console balance.
+- `JEV_ROUTES` contains only `free` and `bonus`. `jevTally.ts` preserves
+  historical `zen_credit` counts. The compatibility field `JevStatus.zen`
+  always reports `not_signed_in`.
 - **Resilience:** 1.5 s interactive / 4 s background timeouts; per-route
   breakers; ≤ 4 calls in flight; a 10-minute cache.
 - `ai.jevDecide` / `ai.jevStatus` are remote read actions, called with the

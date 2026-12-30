@@ -394,6 +394,7 @@ export function composerModelSuggestionsFor(
     const provider = resolveProviderGroupForModel(model);
     const view = isConnectionHarness(provider) ? connections?.harnesses[provider] : null;
     const integration = provider === "opencode" ? decodeOpenCodeRegistryId(model.id)?.openCodeProviderId : null;
+    if (provider === "opencode" && connections?.openCodeAccountBlock && !isFreeModel(model) && !model.authTypes.includes("local")) continue;
     if (!view || isFreeModel(model) || (provider === "opencode" && !view.sources.some(s => s.id === integration && s.kind === "account"))) {
       out.set(model.id, composerModelSuggestion(model));
       continue;

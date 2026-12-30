@@ -1,7 +1,8 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
-import { createSyncRemoteCommandService } from "./syncRemoteCommandService";
+import { createSyncRemoteCommandService, isLiveSessionCommand } from "./syncRemoteCommandService";
 import type { SyncCommandPayload, SyncRemoteCommandAction } from "../../../shared/types";
 import {
+  MOBILE_SYNC_OPTIONAL_REMOTE_COMMAND_ACTIONS,
   MOBILE_SYNC_REQUIRED_FILE_REQUEST_ACTIONS,
   MOBILE_SYNC_REQUIRED_REMOTE_COMMAND_ACTIONS,
 } from "../../../shared/syncMobileCompatibility";
@@ -383,6 +384,18 @@ describe("createSyncRemoteCommandService", () => {
       ]);
       for (const action of MOBILE_SYNC_REQUIRED_REMOTE_COMMAND_ACTIONS) {
         expect(registeredActions.has(action)).toBe(true);
+      }
+      for (const action of [
+        "ai.opencodeAuthMethods", "ai.opencodeAccounts", "ai.opencodeAccountActivate", "ai.opencodeAccountRename",
+        "ai.opencodeAccountRemove", "ai.opencodeCloudConnect", "ai.opencodeOAuthStart", "ai.opencodeOAuthCancel",
+        "ai.opencodeOAuthStatus", "ai.setOpencodeProviderKey", "ai.clearOpencodeProviderKey",
+      ]) {
+        expect(MOBILE_SYNC_OPTIONAL_REMOTE_COMMAND_ACTIONS).toContain(action);
+        expect(MOBILE_SYNC_REQUIRED_REMOTE_COMMAND_ACTIONS).not.toContain(action);
+        expect(service.getDescriptor(action)).toMatchObject({
+          scope: "runtime", policy: { viewerAllowed: false, controllerAllowed: true, queueable: false },
+        });
+        expect(isLiveSessionCommand(action)).toBe(true);
       }
       expect(MOBILE_SYNC_REQUIRED_FILE_REQUEST_ACTIONS).toEqual([
         "listWorkspaces",

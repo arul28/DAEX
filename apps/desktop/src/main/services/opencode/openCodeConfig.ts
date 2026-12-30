@@ -7,6 +7,7 @@ import {
   type ModelDescriptor,
 } from "../../../shared/modelRegistry";
 import type { OpenCodeMcpServerConfig } from "../../../shared/callerMcpServers";
+import { isOpenCodeHouseProvider, OPENCODE_HOUSE_PROVIDER_IDS } from "../../../shared/opencodeProviders";
 import type {
   AiCustomProviderConfig,
   AiLocalProviderConfigs,
@@ -56,6 +57,7 @@ type OpenCodePermissionAction =
   | "question"
   | "subagent"
   | "skill"
+  | "opencode_api"
   | "opencode_worktree_create"
   | "opencode_worktree_list"
   | "opencode_session_move"
@@ -104,6 +106,7 @@ export type BuildOpenCodeConfigArgs = {
    * a config with presets always gets a profile (server) of its own.
    */
   presetProviders?: OpenCodeProviderMap;
+  nativeAccount?: { source: string; id: string };
   /**
    * Override synced account API connection providers (`daex-<uuid>`). When
    * omitted, reads the current in-memory synced connections for the signed-in account.
@@ -127,19 +130,18 @@ const rule = (action: OpenCodePermissionAction, effect: PermissionEffect, resour
  * every mode, Full access too (owner's rule: an agent makes chats the DAEX way,
  * `daex new chat`). DAEX cannot show, name or stop a session they start.
  *
- * `create` and `prompt` (2.6.0) and `interrupt` reach any session on the
- * server and ask no permission. Lane chats share one server, so a Plan or Edit
- * chat could have a Full access chat act for it. `move` takes a chat out of its
- * lane. None of them checks a permission when it runs: a denied one is left out
- * of the tool list, and a call answers `Unknown tool` with no text of DAEX's
- * (2.6.7 binary). So the OpenCode prompt names the `daex` commands instead
- * (`systemPrompt.ts`). The `subagent` tool is separate and stays.
+ * Lane chats share one server, so a Plan or Edit chat could have a Full access
+ * chat act for it. In 2.7.0 Code Mode can also reach sessions and worktrees
+ * through fetch("opencode:///api/..."). These routes have their own permission,
+ * independent of shell, webfetch and the individual tools. Deny every route
+ * after any mode wildcard. The separate subagent tool stays available.
  */
 export const OPENCODE_SESSION_TOOL_RULES: readonly OpenCodePermissionRule[] = [
   rule("opencode_session_move", "deny"),
   rule("opencode_session_create", "deny"),
   rule("opencode_session_prompt", "deny"),
   rule("opencode_session_interrupt", "deny"),
+  rule("opencode_api", "deny"),
 ];
 
 /**
@@ -155,16 +157,19 @@ export const OPENCODE_SESSION_TOOL_RULES: readonly OpenCodePermissionRule[] = [
  * (verified against 2.0.29). 2.4 moved the session tool to the
  * `opencode.session` namespace as `move`, and names it `<namespace>_<name>`
  * with dots as underscores, so it is still `opencode_session_move` (2.4.2
- * source). `worktree_remove` asks for `edit` on the
- * worktree's path, relative to the session directory, so denying `edit` on
- * `.` keeps a chat from removing its own lane without touching file edits,
- * whose resources are file paths.
+ * source). As of 2.7.0 `worktree_create` checks `edit` on the project root
+ * and `worktree_remove` checks `edit` on the target directory. The lane root
+ * is `.` or, for a session started in a subdirectory, `..`, `../..`, etc.
+ * Match just those directories, leaving file edits to the mode. Keep the
+ * named deny for older servers.
  */
 export const OPENCODE_LANE_GUARD_RULES: readonly OpenCodePermissionRule[] = [
   rule("opencode_worktree_create", "deny"),
   rule("opencode_worktree_list", "deny"),
   ...OPENCODE_SESSION_TOOL_RULES,
   rule("edit", "deny", "."),
+  rule("edit", "deny", ".."),
+  rule("edit", "deny", "*/.."),
 ];
 
 /**
@@ -195,8 +200,8 @@ function buildOpenCodeModeRules(mode: PermissionMode | "helper"): OpenCodePermis
       rule("doom_loop", "ask"),
       // Subagents stay allowed: these rules also go on the session, and a child
       // inherits session rules, so a plan-mode child cannot edit either.
-      // Web search, web fetch and skills only read, so a plan can look things
-      // up and load a skill's instructions (`ade-linear`), as in Claude's plan.
+      // Leave webfetch and execute to OpenCode's configured policy. Ordinary
+      // web requests now use Code Mode fetch() and still check webfetch.
     ];
   }
   if (mode === "helper") {
@@ -217,8 +222,7 @@ function buildOpenCodeModeRules(mode: PermissionMode | "helper"): OpenCodePermis
 /**
  * The ADE mode an OpenCode permission mode maps to, or null for none.
  * `config-toml` (and no mode at all) defers to the user's own OpenCode config,
- * so ADE sets neither an agent nor session rules for it; any other value runs
- * as edit.
+ * so DAEX sets only the guard rules. Unknown modes run as edit.
  */
 export function adeOpenCodeMode(mode: string | null | undefined): PermissionMode | null {
   if (!mode || mode === "config-toml") return null;
@@ -245,6 +249,13 @@ export function openCodeAgentFor(mode: string | null | undefined): OpenCodeAgent
   if (effective === "plan") return "ade-plan";
   if (effective === "full-auto") return "ade-full-auto";
   return effective ? "ade-edit" : null;
+}
+
+/** Config delegates permissions to files an isolated server deliberately cannot load. */
+export function assertOpenCodeAgentAllowed(isolated: boolean, agent: OpenCodeAgentProfile | null): void {
+  if (isolated && !agent) {
+    throw new Error("This OpenCode session can't load your Config permissions. Choose Plan or Edit to continue.");
+  }
 }
 
 function normalizeProviderModelId(descriptor: ModelDescriptor): string {
@@ -299,11 +310,16 @@ const KNOWN_OPENCODE_CATALOG_PROVIDER_IDS: ReadonlySet<string> = new Set([
   "huggingface",
   "moonshotai",
   "zhipuai",
-  "opencode",
-  "opencode-go",
   "ollama",
   "lmstudio",
 ]);
+
+// Zen and Go accept only the exact launch preset, including Zen's "public"
+// free-model key. OpenCode guards its Console plugin against removal, so
+// the server must also start without any active Console credentials.
+function reservedForOpenCodeLaunch(id: string): boolean {
+  return isOpenCodeHouseProvider(id.trim().toLowerCase());
+}
 
 /** An AI SDK npm package in 2.0's `package` syntax. */
 function aiSdkPackage(npm: string | null | undefined): string {
@@ -319,6 +335,7 @@ function buildProviders(args: BuildOpenCodeConfigArgs): OpenCodeProviderMap | un
   const providers: OpenCodeProviderMap = {};
 
   const addApiKey = (id: string, key: string | null | undefined): void => {
+    if (reservedForOpenCodeLaunch(id)) return;
     const apiKey = trimToUndefined(key);
     if (!apiKey) return;
     const existing = providers[id];
@@ -387,12 +404,21 @@ function buildProviders(args: BuildOpenCodeConfigArgs): OpenCodeProviderMap | un
   addCustomProviders(providers, customProviders, resolveStoredApiKey);
   const apiConnectionProviders = args.apiConnectionProviders ?? getOpenCodeApiConnectionProviders();
   for (const [id, block] of Object.entries(apiConnectionProviders)) {
+    if (reservedForOpenCodeLaunch(id)) continue;
     providers[id] = { ...providers[id], ...block };
   }
   mergeCustomModelSlugs(providers, customModelSlugs);
 
   for (const [id, block] of Object.entries(args.presetProviders ?? {})) {
     providers[id] = { ...providers[id], ...block };
+  }
+  // A native subscription must never inherit a project, stored or preset
+  // key under the same integration. The account lives in OpenCode's store.
+  if (args.nativeAccount) {
+    const source = args.nativeAccount.source.trim().toLowerCase();
+    for (const id of Object.keys(providers)) {
+      if (id.trim().toLowerCase() === source) delete providers[id];
+    }
   }
   return Object.keys(providers).length ? providers : undefined;
 }
@@ -404,6 +430,7 @@ function addCustomProviders(
 ): void {
   for (const entry of customProviders ?? []) {
     const id = entry?.id?.trim();
+    if (id && reservedForOpenCodeLaunch(id)) continue;
     const baseURL = entry?.baseURL?.trim();
     const models = (entry?.models ?? [])
       .map((model) => model?.trim())
@@ -444,6 +471,7 @@ function mergeCustomModelSlugs(providers: OpenCodeProviderMap, customModelSlugs:
     if (!slug) continue;
     const slashIndex = slug.indexOf("/");
     const providerId = slashIndex > 0 ? slug.slice(0, slashIndex).trim() : "";
+    if (reservedForOpenCodeLaunch(providerId)) continue;
     const modelId = slashIndex > 0 ? slug.slice(slashIndex + 1).trim() : "";
     if (!providerId || !modelId) {
       console.warn("opencode.custom_model_slug_skipped", { slug: raw, reason: "malformed" });
@@ -477,6 +505,14 @@ export function buildOpenCodeConfig(args: BuildOpenCodeConfigArgs): OpenCodeServ
     ...(providers ? { providers } : {}),
     ...(args.mcpServers && Object.keys(args.mcpServers).length ? { mcp: { servers: args.mcpServers } } : {}),
     ...(skills.length ? { skills } : {}),
+    policies: [
+      // A child copies session permissions at creation. Cover older children
+      // that still have a pre-2.7 "* allow" after their parent resumes.
+      { action: "tool.use", resource: "opencode_api:*", effect: "deny" },
+      // Block new native Console sign-ins while allowing preset-backed models.
+      // This policy does not affect existing credentials or their refresh.
+      ...OPENCODE_HOUSE_PROVIDER_IDS.map((resource) => ({ action: "integration.connect", resource, effect: "deny" })),
+    ],
     agents: {
       "ade-plan": agent("plan"),
       "ade-edit": agent("edit"),
@@ -565,10 +601,11 @@ export function openCodeProfileFor(args: {
   personal?: boolean;
   mcpServers?: Record<string, OpenCodeMcpServerConfig>;
   presetProviders?: OpenCodeProviderMap;
+  nativeAccount?: { source: string; id: string };
 }): OpenCodeServerProfile {
   const hasMcp = Boolean(args.mcpServers && Object.keys(args.mcpServers).length);
   const hasPreset = Boolean(args.presetProviders && Object.keys(args.presetProviders).length);
-  if (!args.isolated && !hasMcp && !hasPreset) {
+  if (!args.isolated && !args.nativeAccount && !hasMcp && !hasPreset) {
     return args.personal ? PERSONAL_OPENCODE_PROFILE : sharedOpenCodeProfileFor(args.projectConfig);
   }
   const digest = digestOf({
@@ -576,7 +613,11 @@ export function openCodeProfileFor(args: {
     personal: Boolean(args.personal),
     mcp: args.mcpServers ?? {},
     preset: args.presetProviders ?? {},
+    nativeAccount: args.nativeAccount,
     project: projectOpenCodeSettings(args.projectConfig),
   });
-  return { key: `profile:${digest}`, isolated: Boolean(args.isolated), shared: false };
+  return {
+    key: `profile:${digest}`, isolated: Boolean(args.isolated || args.nativeAccount), shared: false,
+    ...(args.nativeAccount ? { nativeIntegration: args.nativeAccount.source } : {}),
+  };
 }

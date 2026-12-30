@@ -495,7 +495,7 @@ function readProjectRoots(projectRoots: () => string[], logger: MachineWipeDeps[
 }
 
 /**
- * Codex, Pi, Kimi, Qwen, OpenCode, Antigravity, Copilot: each sign-in DAEX
+ * Codex, Pi, Kimi, Qwen, Antigravity, Copilot: each sign-in DAEX
  * copied in from the account goes while it is still the file DAEX wrote, as a
  * DAEX sign-out does. A login the person made or changed since stays.
  * Answers how many could not be removed.
@@ -755,10 +755,7 @@ export async function finishMachineWipe(deps: FinishMachineWipeDeps): Promise<Ma
   }
 }
 
-type FinishMachineWipeDeps = Omit<MachineWipeDeps, "signReceipt" | "signOut" | "now"> & {
-  /** Sets up what removing a copied sign-in needs (OpenCode's writer); called only when one is pending. */
-  prepareCarriedSignInRemoval?: () => Promise<void>;
-};
+type FinishMachineWipeDeps = Omit<MachineWipeDeps, "signReceipt" | "signOut" | "now">;
 
 async function resumeMachineWipe(deps: FinishMachineWipeDeps): Promise<MachineWipeResume> {
   const marker = readMarker(deps.adeHome);
@@ -782,7 +779,6 @@ async function resumeMachineWipe(deps: FinishMachineWipeDeps): Promise<MachineWi
 
     const sweep: Sweep = { gaps: new Set() };
     if (marker.pendingCarriedSignIns.length > 0) {
-      await deps.prepareCarriedSignInRemoval?.().catch(() => undefined);
       if (await removeCarriedSignIns(marker.pendingCarriedSignIns as AppliedEntry[]) > 0) sweep.gaps.add("carried_sign_ins");
       marker.pendingCarriedSignIns = [];
     }

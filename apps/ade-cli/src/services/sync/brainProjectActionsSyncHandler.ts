@@ -149,7 +149,7 @@ import {
   parseHelloPayload,
   parsePairingRequestPayload,
 } from "./syncHelloProtocol";
-import { commandErrorResult, controllerCommandContext, evaluateRemoteCommandPolicy, isInteractiveControllerPeer, isLiveSessionCommand } from "./syncRemoteCommandService";
+import { commandErrorResult, controllerCommandContext, evaluateRemoteCommandPolicy, hasOpenCodeReconnect, isInteractiveControllerPeer, isLiveSessionCommand } from "./syncRemoteCommandService";
 import { isMachineDesktopSyncAction } from "../../../../desktop/src/shared/types/machineDesktop";
 import type { MacDesktopSyncStreamSink } from "../../../../desktop/src/main/services/macDesktop/macDesktopSyncStream";
 import {
@@ -1492,6 +1492,12 @@ export function createBrainProjectActionsSyncHandler(
           send(peer.ws, "command_ack", { commandId, accepted: false, status: "rejected", message }, envelope.requestId);
           send(peer.ws, "command_result", { commandId, ok: false, error: { code, message } }, envelope.requestId);
         };
+        // The hub serves personal chats and Scouts directly. Reject before
+        // noting remote use or forwarding to a scope without the project gate.
+        if (action !== "chat.updateSession" && action !== "chat.handoff" && hasOpenCodeReconnect(action, commandArgs)) {
+          rejectCommand("forbidden_command", "This action does not support reconnecting an OpenCode chat.");
+          break;
+        }
         const acceptCommand = (): void => {
           send(peer.ws, "command_ack", {
             commandId,
@@ -1826,7 +1832,7 @@ export function createBrainProjectActionsSyncHandler(
             rejectCommand(rejection.code, rejection.message);
             break;
           }
-          args.onRemoteUse?.({ action, args: commandArgs });
+          args.onRemoteUse?.({ action, args: isLiveSessionCommand(action, commandArgs) ? {} : commandArgs });
           const botsHost = args.bots;
           const controller = isInteractiveControllerPeer(pairedPeer);
           // A scout's screen streams through this socket, as the project host's sink does.
@@ -1907,7 +1913,7 @@ export function createBrainProjectActionsSyncHandler(
         }
         if (routedCommands.wantsCommand(payload, envelopeProjectId)) {
           // Noted before the project's own door (`syncRemoteCommandService.ts`), as on the project host.
-          args.onRemoteUse?.({ action, args: isLiveSessionCommand(action) ? {} : commandArgs });
+          args.onRemoteUse?.({ action, args: isLiveSessionCommand(action, commandArgs) ? {} : commandArgs });
           const routedPayload = payload ?? { commandId, action, args: commandArgs };
           const requestId = envelope.requestId;
           const runRouted = async (): Promise<void> => {

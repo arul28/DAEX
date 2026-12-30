@@ -213,7 +213,7 @@ import {
   admitNewCliConnection, assertLegacyRouteHome, assertNativeCliKeyCurrent, prepareTrackedCliPreset,
   materializeCliPreset, nativeCliKey, requiresCliKey, trackedCliResumeSelection as resumeSelection, trackedCliSelection, type CliConnectionAdmission,
 } from "../chat/trackedCliSelection";
-import { sessionConnectionRoute, assertConnectionCurrent, assertOpeningKey, requireDirectConnectionPlan } from "../chat/sessionConnectionAdmission";
+import { assertNativeOpenCodeBinding, sessionConnectionRoute, assertConnectionCurrent, assertOpeningKey, requireDirectConnectionPlan } from "../chat/sessionConnectionAdmission";
 import { apiConnectionModel, scopedApiConnectionForLaunch, syncOpenCodeApiConnections } from "../opencode/openCodeApiConnections";
 import { isConnectionRoute } from "../../../shared/connectionRoute";
 import {
@@ -864,17 +864,6 @@ function ptySendPreDeliveryError(
   message: string,
 ): Error & { code: typeof PTY_SEND_PRE_DELIVERY_ERROR_CODE } {
   return Object.assign(new Error(message), { code: PTY_SEND_PRE_DELIVERY_ERROR_CODE });
-}
-
-// The shared OpenCode server currently uses the active login. A validated
-// picker choice alone cannot prove that a terminal is bound to that login or
-// Console plan. This also applies to a queue wake into an already live PTY.
-function assertOpenCodeCliBinding(selection: TerminalResumeMetadata["openCodeSelection"]): void {
-  if (selection !== undefined) {
-    throw markExpected(ptySendPreDeliveryError(
-      "This computer can’t use the selected OpenCode sign-in or Console plan yet.",
-    ), "user");
-  }
 }
 
 function hasEnvKey(env: NodeJS.ProcessEnv, key: string): boolean {
@@ -9655,7 +9644,8 @@ export function createPtyService({
       throw new AdeExpectedError("This CLI uses a saved API key. Start a separate CLI to use an account.", "user");
     }
     if (metadata && (metadata.provider === "opencode" || metadata.openCodeSelection !== undefined || metadata.launch?.openCodeSelection !== undefined)) {
-      assertOpenCodeCliBinding(resumeSelection(metadata.provider, metadata, requested.model ?? undefined).openCodeSelection);
+      const selected = resumeSelection(metadata.provider, metadata, requested.model ?? undefined);
+      if (selected.openCodeSelection) assertNativeOpenCodeBinding(selected.openCodeSelection, selected.model);
     }
   };
 
@@ -10896,7 +10886,7 @@ export function createPtyService({
           throw new AdeExpectedError("The selected OpenCode Console key, plan or model is unavailable here.", "user");
         }
       }
-      assertOpenCodeCliBinding(openCode?.openCodeSelection);
+      if (openCode?.openCodeSelection) assertNativeOpenCodeBinding(openCode.openCodeSelection, openCode.model);
       let directEnv: Record<string, string> | undefined;
       if (native) assertNativeCliKeyCurrent(native);
       if (native?.provider === "antigravity") {
@@ -14656,7 +14646,6 @@ export function createPtyService({
           throw markExpected(new Error(`Session '${chatSessionId}' is an agent chat, not a CLI session; it has no terminal to reattach.`), "user");
         }
         const initialSelection = initialMetadata ? resumeSelection(initialMetadata.provider, initialMetadata) : null;
-        assertOpenCodeCliBinding(initialSelection?.openCodeSelection);
         if (!initialSelection || !requiresCliKey(initialSelection)) {
           await awaitCliLogin(provider, initialSelection?.instanceId);
         }

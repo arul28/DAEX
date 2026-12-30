@@ -858,6 +858,22 @@ describe("Claude subagents and built-in pins", () => {
     expect(written).not.toContain("default_subagent_model");
   });
 
+  it.each([
+    ["opencode", "glm-5.3", "unsupported"],
+    ["opencode-go", "glm-5.3", "unsupported"],
+    ["opencode", "opencode/opencode-go/glm-5.3", "unsupported"],
+    ["openrouter", "opencode/opencode/glm-5.3", "unsupported"],
+    ["opencode", "big-pickle", "ready"],
+    ["opencode", "opencode/opencode/big-pickle", "ready"],
+    ["opencode", "example-free", "ready"],
+  ])("keeps preview and launch aligned for native %s preset %s", (providerId, model, status) => {
+    const saved = preset({ harness: "opencode", source: { kind: "opencode", providerId }, model });
+    const options = deps({ readPresets: () => [saved] });
+    const preview = previewHarnessLaunchPlan({ provider: "opencode", presetId: saved.id }, options);
+    expect(preview).toMatchObject({ status, env: {} });
+    expect(resolveHarnessPresetPlan(saved, options).status).toBe(status);
+  });
+
   it("says an OpenCode sign-in cannot take a preset's subagent settings", () => {
     // ADE never writes OpenCode's own config home, so a native sign-in has
     // nowhere to put a pin. The launch still runs; the reader is told which
@@ -867,7 +883,7 @@ describe("Claude subagents and built-in pins", () => {
         harness: "opencode",
         model: "deepseek-v4.1-flash",
         subagentModel: "kimi-k3",
-        source: { kind: "opencode", providerId: "opencode-go" },
+        source: { kind: "opencode", providerId: "openrouter" },
       }),
       deps(),
     );
@@ -983,11 +999,11 @@ describe("Claude subagents and built-in pins", () => {
       preset({
         harness: "opencode",
         model: "deepseek-v4.1-flash",
-        source: { kind: "key", provider: "opencode", credentialId: "work", label: "Work key" },
+        source: { kind: "key", provider: "acme", credentialId: "work", label: "Work key" },
         subagentModel: "kimi-k3",
         agentOverrides: { plan: "glm-5.3", generalPurpose: "qwen3.8-max" },
       }),
-      deps({ getCredentialSummary: () => credential({ provider: "opencode", baseUrl: "https://gw.example.com", models: ["deepseek-v4.1-flash"] }) }),
+      deps({ getCredentialSummary: () => credential({ provider: "acme", baseUrl: "https://acme.example/v1", models: ["deepseek-v4.1-flash"] }) }),
     );
     if (plan.status !== "ready") throw new Error("expected ready");
     expect(plan.subagent).toEqual({
@@ -1316,7 +1332,19 @@ describe("resolveRouteSource — an OpenCode source on another computer", () => 
   it.each(["opencode", "opencode-go", " OpenCode-Go "])("refuses legacy %s presets before reading any credential", (providerId) => {
     const readOpenCodeSecret = vi.fn(() => null);
     const getCredentialKey = vi.fn(() => "default-key");
-    expect(resolveRouteSource({ kind: "opencode", providerId }, { adeHome, readOpenCodeSecret, getCredentialKey })).toHaveProperty("unsupported");
+    const getCredentialSummary = vi.fn(() => credential({ provider: providerId }));
+    const options = { adeHome, readOpenCodeSecret, getCredentialKey, getCredentialSummary };
+    const key = { kind: "key", provider: providerId, credentialId: "work", label: "Work" } as const;
+    expect(resolveRouteSource({ kind: "opencode", providerId }, options)).toHaveProperty("unsupported");
+    expect(resolveRouteSource(key, options)).toHaveProperty("unsupported");
+    for (const harness of ["opencode", "codex"] as const) {
+      const saved = preset({ harness, source: key, model: "glm-5.3" });
+      expect(resolveHarnessPresetPlan(saved, options).status).toBe("unsupported");
+      expect(previewHarnessLaunchPlan({ provider: harness, presetId: saved.id }, {
+        ...options, readPresets: () => [saved],
+      })).toMatchObject({ status: "unsupported", env: {} });
+    }
+    expect(getCredentialSummary).not.toHaveBeenCalled();
     expect(readOpenCodeSecret).not.toHaveBeenCalled();
     expect(getCredentialKey).not.toHaveBeenCalled();
   });

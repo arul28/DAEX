@@ -103,6 +103,9 @@ const isFreeZenModel = (model: OpenCodeModel): boolean => modelOnlyRunsInOpenCod
  * OpenCode Go (`opencode-go/*`) and paid OpenCode Zen (`opencode/*`, non-free).
  * Go always requires a Console key, even for model IDs ending in `-free`.
  * Listing a model does not establish the person's access to either plan.
+ * The catalog describes both plans before a computer exists. Launch still
+ * requires an explicit, eligible Console key and model for that plan. A
+ * `-fast` model stays a row of its own, as a running OpenCode lists it.
  */
 function openCodePaidDescriptors({ go, zen }: OpenCodeModels): ModelDescriptor[] {
   return [

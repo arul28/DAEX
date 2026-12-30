@@ -102,6 +102,12 @@ export function keepDeletedChatFiles(layout: KeptChatLayout, sessionId: string):
   return transcript != null;
 }
 
+/** The original chat record, moved alongside the transcript on deletion. */
+export function keptChatRecordPath(layout: KeptChatLayout, sessionId: string): string | null {
+  const dir = keptDirFor(layout, sessionId);
+  return dir ? path.join(dir, RECORD_NAME) : null;
+}
+
 /** The kept transcript of a deleted chat (`.jsonl` or `.jsonl.gz`), or null. */
 export function findKeptChatTranscript(layout: KeptChatLayout, sessionId: string): string | null {
   const dir = keptDirFor(layout, sessionId);

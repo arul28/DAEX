@@ -531,6 +531,9 @@ export function evaluateLaneShareGuestCommand(args: {
   | { ok: true; args: Record<string, unknown>; rule: LaneShareGuestCommandRule; session: LaneShareGuestSessionInfo | null }
   | { ok: false; refusal: LaneShareGuestRefusal } {
   if (!isLaneShareGuestCommand(args.action)) return refusal();
+  // Dropping the payer while keeping modelId would turn a reconnect into
+  // an ordinary guest edit.
+  if (Object.hasOwn(args.args, "openCodeReconnect")) return refusal();
   const rule = LANE_SHARE_GUEST_COMMANDS[args.action]!;
   if (!rule.needs(args.role.rights)) return refusal("Your access to this shared lane does not include this.", "lane_share_right_missing");
   if (["chat.create", "chat.updateSession", "work.startCliSession"].includes(args.action)) {

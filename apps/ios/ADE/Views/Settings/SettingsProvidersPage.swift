@@ -481,7 +481,7 @@ struct SettingsEverywhereProvider: Identifiable, Equatable {
   /// A preview tier, as the desktop tags it (`PreviewChip`).
   let preview: Bool
   /// Every place that has something to say about this provider.
-  let places: [Place]
+  var places: [Place]
   /// Live computers still being read.
   let checking: [SettingsProviderComputer]
   /// Computers nobody could ask: offline, or a read that failed. "Not set up"
@@ -501,6 +501,10 @@ struct SettingsEverywhereProvider: Identifiable, Equatable {
   var catalog: CloudCatalogProvider? = nil
   var cloudDetail: String? = nil
 
+  /// OpenCode works with nobody signed in, so "connected" says only that it is
+  /// ready there, never that an account is.
+  var isOpenCode: Bool { id == "opencode" }
+
   /// The computers it works on, the cloud included.
   var signedInPlaces: [Place] { places.filter { $0.state == .connected } }
 
@@ -509,9 +513,11 @@ struct SettingsEverywhereProvider: Identifiable, Equatable {
 
   var readyOnCloud: Bool { signedInPlaces.contains { $0.computer.kind == .cloud } }
 
-  /// Its login stays on each computer: Claude and Codex accounts, and
-  /// Antigravity's one sign-in. A computer without it needs nothing.
-  var isPerComputer: Bool { ProviderAccountProvider(rawValue: id) != nil || id == "antigravity" || id == "copilot" }
+  /// Its login stays on each computer: Claude and Codex accounts,
+  /// Antigravity's one sign-in, and the accounts OpenCode keeps for its model
+  /// providers. Copilot's page is also about one chosen computer. A computer
+  /// without it needs nothing.
+  var isPerComputer: Bool { ProviderAccountProvider(rawValue: id) != nil || id == "antigravity" || id == "copilot" || isOpenCode }
 
   /// The one live computer that wants a sign-in, the workspace owner first: that
   /// is the computer this phone can sign in on.
@@ -543,6 +549,7 @@ struct SettingsEverywhereProvider: Identifiable, Equatable {
   /// How many accounts it holds, as the desktop counts them: a named account
   /// each, and an unnamed sign-in only where no named one stands beside it.
   var accounts: Int {
+    if isOpenCode { return 0 }
     let own = ownSignedInPlaces
     let named = Set(own.compactMap { $0.account?.lowercased() })
     let counted = own.compactMap(\.inventoryAccounts).max() ?? 0
@@ -561,6 +568,8 @@ struct SettingsEverywhereProvider: Identifiable, Equatable {
   var problemLine: (text: String, tone: ADEKitTone)? {
     if liveProblem == nil && (isPerComputer || cloudDetail != nil) { return nil }
     if let problem = liveProblem {
+      // Its one problem is a failed read there, which no sign-in fixes.
+      if isOpenCode { return ("Couldn't read OpenCode on \(problem.computer.name)", .warn) }
       let word = signsInAgain ? "Sign in again on" : "Sign in on"
       return ("\(word) \(problem.computer.name)", problem.state == .attention ? .crit : .warn)
     }
@@ -592,7 +601,7 @@ struct SettingsEverywhereProvider: Identifiable, Equatable {
       if let item = catalog.first(where: { $0.provider == entry.id }) {
         provider.catalog = item
         let saved = signIns?.signIns.contains { $0.saved && $0.providers.contains(entry.id) } == true
-        let connected = entry.id == "opencode" && (hasConnection ?? item.models.contains { $0.id.hasPrefix("opencode/daex-") })
+        let connected = provider.isOpenCode && (hasConnection ?? item.models.contains { $0.id.hasPrefix("opencode/daex-") })
         let count = item.models.count
         let models = count > 0 ? "\(count) model\(count == 1 ? "" : "s")" : nil
         let fact: String?
@@ -604,6 +613,10 @@ struct SettingsEverywhereProvider: Identifiable, Equatable {
         else if item.remoteSignIn == "api_key" { fact = "API key" }
         else { fact = nil }
         provider.cloudDetail = [models, fact].compactMap { $0 }.joined(separator: " · ")
+        // Only a key or connection the account has now puts OpenCode on the cloud.
+        if provider.isOpenCode, connected || saved, let cloud = computers.first(where: { $0.kind == .cloud }) {
+          provider.places.append(Place(computer: cloud, state: .connected, fact: fact, account: nil, lastKnown: false))
+        }
       }
       return provider
     }
@@ -630,6 +643,8 @@ struct SettingsEverywhereProvider: Identifiable, Equatable {
       let directoryCount = computer.inventory?.providers.first { $0.provider == id }?.accounts
       let liveInventoryCount = computer.kind == .projectLink ? model.inventoryProviderCounts[id] : nil
       let counted: Int? = {
+        // An older computer still counts Zen and Go logins that no longer work.
+        if id == "opencode" { return nil }
         switch (directoryCount, liveInventoryCount) {
         case let (a?, b?): return max(a, b)
         case let (a?, nil): return a
@@ -639,7 +654,8 @@ struct SettingsEverywhereProvider: Identifiable, Equatable {
       }()
       switch computer.kind {
       case .cloud:
-        guard let cloudStatus else { continue }
+        // OpenCode logins no longer reach the cloud; `build` adds its keys.
+        guard let cloudStatus, id != "opencode" else { continue }
         let tile = providerCloudTile(id, status: cloudStatus)
         cloudTile = tile
         // Only a cloud place that works earns a chip. "Not signed in" there
@@ -1243,7 +1259,7 @@ private func settingsProviderAccessibilityText(_ provider: SettingsEverywherePro
   if let line = provider.problemLine { parts.append(line.text) }
   else if let detail = provider.cloudDetail, provider.signedInPlaces.isEmpty { parts.append(detail) }
   let names = provider.signedInPlaces.map(\.computer.name)
-  if !names.isEmpty { parts.append("Signed in on \(names.joined(separator: ", "))") }
+  if !names.isEmpty { parts.append("\(provider.isOpenCode ? "Ready" : "Signed in") on \(names.joined(separator: ", "))") }
   return parts.joined(separator: ", ")
 }
 
@@ -1469,6 +1485,10 @@ struct SettingsProviderDetailPage: View {
   @State private var signingIn = false
   /// Antigravity's open sheet, with the connection it started on.
   @State private var antigravityRoute: AntigravitySheetRoute?
+  /// OpenCode's open sign-in sheet, with the connection it started on.
+  @State private var openCodeRoute: OpenCodeSignInRoute?
+  /// The computer that still holds an OpenCode sign-in from before API keys.
+  @State private var openCodeOldSignIn: String?
   @State private var usage: SettingsProviderHeroUsage?
   @State private var modelsExpanded = false
   @State private var modelQuery = ""
@@ -1498,9 +1518,10 @@ struct SettingsProviderDetailPage: View {
   /// Claude and Codex keep several logins on one computer, with one of them
   /// taking new chats. Every other provider has one.
   private var multiAccount: ProviderAccountProvider? { ProviderAccountProvider(rawValue: provider.id) }
-  /// The page is about one chosen computer: Claude and Codex, and Antigravity
-  /// with its one sign-in on each computer.
+  /// The page is about one chosen computer: Claude and Codex, Antigravity with
+  /// its one sign-in on each computer, and OpenCode's model provider accounts.
   private var machineFirst: Bool { provider.isPerComputer }
+  private var isOpenCode: Bool { provider.isOpenCode }
   private var offForProject: Bool { model.disabled.contains(provider.id) }
 
   var body: some View {
@@ -1514,12 +1535,6 @@ struct SettingsProviderDetailPage: View {
           machineDetails(multiAccount)
         } else {
           hero
-          if let agent = ConnectionHarness(rawValue: provider.id) {
-            SettingsAgentKeysAcrossComputers(
-              syncService: syncService, agent: agent, computers: choices, machines: apiKeyMachineOptions,
-              onToast: { toast = $0 }
-            )
-          }
           if cloudOffered, let item = provider.catalog {
             SettingsCloudProviderAccess(syncService: syncService, provider: item)
           }
@@ -1563,6 +1578,7 @@ struct SettingsProviderDetailPage: View {
     }
     // On the page: neither a reconnect nor another chosen computer closes it.
     .sheet(item: $antigravityRoute) { AntigravitySheet(route: $0) }
+    .sheet(item: $openCodeRoute) { OpenCodeSignInSheet(route: $0, syncService: syncService) }
   }
 
   @ViewBuilder
@@ -1577,7 +1593,7 @@ struct SettingsProviderDetailPage: View {
           }
         }
       }
-    } else if provider.catalog == nil && provider.id != "opencode" {
+    } else if provider.catalog == nil {
       ADESettingsNotice(message: "Connect a computer to set up \(provider.label).", tone: .neutral)
     }
     if cloudOffered, logins.supported, let status = logins.status,
@@ -2102,9 +2118,18 @@ struct SettingsProviderDetailPage: View {
   private func machineDetails(_ account: ProviderAccountProvider?) -> some View {
     let selected = selectedComputer
     let scopeMachines = apiKeyMachineOptions
-    SettingsProviderHeroBanner(
-      providerId: provider.id, title: provider.label, subtitle: selected?.name ?? "Choose a computer"
-    )
+    let openCodeMachine = selected.flatMap { computer in
+      scopeMachines.first { computer.kind == .cloud ? $0.isCloud : $0.key == computer.colorKey }
+    }
+    Group {
+      if isOpenCode {
+        OpenCodePageHeader()
+      } else {
+        SettingsProviderHeroBanner(
+          providerId: provider.id, title: provider.label, subtitle: selected?.name ?? "Choose a computer"
+        )
+      }
+    }
     .onChange(of: selected?.id, initial: true) {
       if let selected { accountsComputer = selected }
     }
@@ -2112,8 +2137,20 @@ struct SettingsProviderDetailPage: View {
     if choices.count > 1 || selected == nil && !choices.isEmpty {
       machineBar
     }
+    if isOpenCode {
+      OpenCodePlansSection(
+        syncService: syncService, placeName: selected?.name, machine: openCodeMachine,
+        oldSignIn: selected != nil && openCodeOldSignIn == selected?.id
+      )
+    }
     if let selected, selected.kind == .cloud {
-      if provider.id == "copilot" {
+      if isOpenCode {
+        SettingsCloudProviderAccess(syncService: syncService, provider: provider.catalog ?? fallbackCloudCatalogProvider(for: provider.id))
+        SettingsAgentKeysSection(
+          syncService: syncService, agent: .opencode, machineKey: IntegrationWhereScope.cloudKey,
+          placeName: Brand.cloudName, machines: scopeMachines, onToast: { toast = $0 }
+        )
+      } else if provider.id == "copilot" {
         CopilotAccountsSection(
           machineName: Brand.cloudName,
           machineKey: nil,
@@ -2145,6 +2182,7 @@ struct SettingsProviderDetailPage: View {
         provider: account,
         isCopilot: provider.id == "copilot",
         antigravityRoute: $antigravityRoute,
+        openCodeRoute: isOpenCode ? $openCodeRoute : nil,
         machineOptions: scopeMachines,
         onChanged: onChanged
       )
@@ -2153,12 +2191,15 @@ struct SettingsProviderDetailPage: View {
       let host = accountHost(for: selected)
       let isCopilot = provider.id == "copilot"
       let live = host.flatMap { host in
-        (isCopilot ? true : account == nil ? host.supportsProviderAccountsAction(settingsProviderSignInAction(.antigravity)) : host.supportsProviderAccounts)
+        (isCopilot ? true
+          : isOpenCode ? host.supportsProviderAccountsAction("ai.opencodeAccounts")
+          : account == nil ? host.supportsProviderAccountsAction(settingsProviderSignInAction(.antigravity))
+          : host.supportsProviderAccounts)
           ? host : nil
       }
       let identity = accountsComputer?.identityColorKey ?? selected.identityColorKey
       let known = live.map { directory.machine(id: identity, name: selected.name, host: $0) }
-        ?? directory.lastKnown(id: identity)
+        ?? (isOpenCode && host != nil ? nil : directory.lastKnown(id: identity))
       let targetMachineKey = selected.colorKey ?? selected.fleetKey
       if let problem = providerProblem(on: selected) {
         ADESettingsNotice(
@@ -2168,7 +2209,23 @@ struct SettingsProviderDetailPage: View {
           action: { recheck() }
         )
       }
-      if isCopilot {
+      if isOpenCode {
+        if known != nil {
+          OpenCodeComputerSection(
+            syncService: syncService,
+            machineName: selected.name,
+            machineKey: targetMachineKey,
+            host: live,
+            onSummaryChange: { report($0, for: selected.id) },
+            onOldSignInChange: { old in
+              if old { openCodeOldSignIn = selected.id } else if openCodeOldSignIn == selected.id { openCodeOldSignIn = nil }
+            },
+            route: $openCodeRoute,
+            onChanged: onChanged
+          )
+          .id(identity)
+        }
+      } else if isCopilot {
         CopilotAccountsSection(
           machineName: selected.name,
           machineKey: targetMachineKey,
@@ -2255,6 +2312,13 @@ struct SettingsProviderDetailPage: View {
         ADESettingsNotice(message: account == nil
           ? "Connecting to \(selected.name)…" : "Checking accounts on \(selected.name)…", tone: .neutral)
       }
+      if isOpenCode {
+        if known == nil { openCodeOtherProviders }
+        SettingsAgentKeysSection(
+          syncService: syncService, agent: .opencode, machineKey: selected.colorKey,
+          placeName: selected.name, machines: scopeMachines, onToast: { toast = $0 }
+        )
+      }
       if selected.kind == .projectLink { projectSection }
       if selected.isLive, let status = model.read(for: selected.id)?.status {
         modelsSection(models: status.models?[provider.id] ?? [])
@@ -2271,8 +2335,16 @@ struct SettingsProviderDetailPage: View {
       }
     } else {
       ADESettingsNotice(message: choices.isEmpty
-        ? "Connect a computer to manage \(provider.label)\(account == nil ? "" : " accounts")."
+        ? "Connect a computer to manage \(provider.label)\(account == nil && !isOpenCode ? "" : " accounts")."
         : "This computer is unavailable. Choose another computer above.", tone: .neutral)
+      if isOpenCode { openCodeOtherProviders }
+    }
+  }
+
+  /// API keys belong to the account, so they need no computer.
+  private var openCodeOtherProviders: some View {
+    ADESettingsSection("Other providers") {
+      ADESettingsRows { OpenCodeApiKeysRow(syncService: syncService) }
     }
   }
 
@@ -2312,11 +2384,14 @@ struct SettingsProviderDetailPage: View {
     guard let place = provider.places.first(where: { $0.id == computer.id }) else {
       return model.read(for: computer.id)?.error == nil ? "Checking…" : "Couldn't read it"
     }
+    let shown = computer.id == selectedId && openSummary?.computerId == computer.id ? openSummary?.text : nil
+    // Its status says that OpenCode runs, not which model providers are signed in.
+    if isOpenCode { return shown ?? (place.state == .connected ? "Ready" : place.state.label) }
     let machineKey = computer.colorKey ?? computer.fleetKey
     return settingsProviderComputerSummary(
       place: place,
       multiAccount: multiAccount != nil,
-      openSummary: computer.id == selectedId && openSummary?.computerId == computer.id ? openSummary?.text : nil,
+      openSummary: shown,
       accountKey: NativeApiKeyProvider(settingsProviderId: provider.id).flatMap { accountKeys.summary(for: $0) },
       machineKey: machineKey,
       keptSeparate: apiKeyMachineOptions.contains { $0.key == machineKey && $0.keptSeparate },

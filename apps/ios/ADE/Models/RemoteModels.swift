@@ -1961,6 +1961,49 @@ struct SessionActivePrWatch: Codable, Equatable, Hashable {
   var shipCount: Int? = nil
 }
 
+/// The key state of a chat on paid OpenCode Zen or Go, as its computer reports
+/// it (desktop `OpenCodeRecovery`). An older computer sends nothing.
+struct AgentChatOpenCodeRecovery: Codable, Equatable {
+  /// `reconnect`: the person must choose a key. `fork`: the computer lost
+  /// OpenCode's own session. `connected`: the chat runs on the key below.
+  var state: String
+  /// `opencode` (Zen) or `opencode-go`.
+  var source: String
+  /// The exact model, as an account connection lists it.
+  var modelId: String
+  var selectionId: String?
+  var keyVersion: String?
+  /// Failed turns up to this time belong to the key before it.
+  var reconnectedAt: String? = nil
+}
+
+/// A person's confirmed key for one chat (desktop `OpenCodeReconnect`).
+struct AgentChatOpenCodeReconnect: Equatable {
+  let source: String
+  /// The account connection's id, without `api:`.
+  let connectionId: String
+  let keyVersion: String
+  /// Nil goes out as an explicit null: the chat never had a key.
+  let previousKeyVersion: String?
+
+  var selectionId: String { "api:\(connectionId)" }
+
+  /// The computer refuses any other field.
+  var wireValue: [String: Any] {
+    [
+      "openCodeSelection": ["source": source, "id": selectionId, "keyVersion": keyVersion],
+      "connectionKeyVersion": keyVersion,
+      "previousKeyVersion": previousKeyVersion.map { $0 as Any } ?? NSNull(),
+    ]
+  }
+
+  /// The chat runs on exactly the key the person confirmed.
+  func isConfirmed(by recovery: AgentChatOpenCodeRecovery?) -> Bool {
+    recovery?.state == "connected" && recovery?.source == source
+      && recovery?.selectionId == selectionId && recovery?.keyVersion == keyVersion
+  }
+}
+
 struct AgentChatSessionSummary: Codable, Identifiable, Equatable {
   var compactionIdleMode: String? = nil
   /// Claude only: the chat's prompt cache after its last turn.
@@ -1984,6 +2027,8 @@ struct AgentChatSessionSummary: Codable, Identifiable, Equatable {
   /// The model Claude moved this chat to when the one asked for was not
   /// available. While the chat is still on it, the newer-version strip hides.
   var fellBackToModelId: String? = nil
+  /// Only a paid OpenCode Zen or Go chat has it (`AgentChatOpenCodeRecovery`).
+  var openCodeRecovery: AgentChatOpenCodeRecovery? = nil
   var sessionProfile: String?
   /// Which Claude/Codex provider account this chat runs as. Absent means the
   /// provider's default, which is also what every older host reports.
@@ -2063,6 +2108,8 @@ struct AgentChatSessionSummary: Codable, Identifiable, Equatable {
   var surface: String?
   var automationId: String?
   var automationRunId: String?
+  /// Work that an automation or a scout started. Older hosts omit it.
+  var inheritedUnattended: Bool? = nil
   var capabilityMode: String?
   var computerUse: RemoteJSONValue?
   var completion: ChatCompletionReport?
@@ -2294,7 +2341,9 @@ struct AgentChatSessionSummary: Codable, Identifiable, Equatable {
       lhs.sideChatAsksMain == rhs.sideChatAsksMain,
       lhs.crossMachineHandoff == rhs.crossMachineHandoff,
       lhs.remoteWork == rhs.remoteWork,
-      lhs.crossMachineBatchApproval == rhs.crossMachineBatchApproval
+      lhs.crossMachineBatchApproval == rhs.crossMachineBatchApproval,
+      lhs.openCodeRecovery == rhs.openCodeRecovery,
+      lhs.inheritedUnattended == rhs.inheritedUnattended
     else { return false }
     return true
   }
@@ -2430,6 +2479,11 @@ struct AgentChatSessionMetaModeUpdate: Decodable, Equatable {
   var reasoningEffortWasCleared: Bool = false
   /// Sent with the model group; nil when the chat did not fall back.
   var fellBackToModelId: String?
+  /// The key state of a paid OpenCode chat. Absent = no change.
+  var openCodeRecovery: AgentChatOpenCodeRecovery?
+  /// True when the event carried `openCodeRecovery: null`: the chat has another
+  /// model or payer now.
+  var openCodeRecoveryWasCleared: Bool = false
 
   private enum CodingKeys: String, CodingKey {
     case permissionMode
@@ -2459,6 +2513,7 @@ struct AgentChatSessionMetaModeUpdate: Decodable, Equatable {
     case modelId
     case reasoningEffort
     case fellBackToModelId
+    case openCodeRecovery
   }
 
   init(from decoder: Decoder) throws {
@@ -2544,6 +2599,9 @@ struct AgentChatSessionMetaModeUpdate: Decodable, Equatable {
       reasoningEffortWasCleared = reasoningEffort == nil
     }
     fellBackToModelId = Self.nonEmpty(try c.decodeIfPresent(String.self, forKey: .fellBackToModelId))
+    openCodeRecovery = try? c.decodeIfPresent(AgentChatOpenCodeRecovery.self, forKey: .openCodeRecovery)
+    // Only a real null. A value this build can't read is no clear.
+    openCodeRecoveryWasCleared = c.contains(.openCodeRecovery) && (try? c.decodeNil(forKey: .openCodeRecovery)) == true
   }
 
   private static func nonEmpty(_ value: String?) -> String? {
@@ -2562,7 +2620,9 @@ struct AgentChatSessionMetaModeUpdate: Decodable, Equatable {
       modelIdWasCleared: modelIdWasCleared,
       reasoningEffort: reasoningEffort,
       reasoningEffortWasCleared: reasoningEffortWasCleared,
-      fellBackToModelId: fellBackToModelId
+      fellBackToModelId: fellBackToModelId,
+      openCodeRecovery: openCodeRecovery,
+      openCodeRecoveryWasCleared: openCodeRecoveryWasCleared
     )
   }
 
@@ -2597,6 +2657,8 @@ struct AgentChatSessionMetaModeUpdate: Decodable, Equatable {
       || usageLimitResume != nil
       || usageLimitResumeWasCleared
       || modelChange != nil
+      || openCodeRecovery != nil
+      || openCodeRecoveryWasCleared
   }
 }
 
@@ -2613,6 +2675,9 @@ struct AgentChatModelChange: Equatable {
   var reasoningEffortWasCleared: Bool
   /// Always sent with the model group by a host that has it, so applied as is.
   var fellBackToModelId: String? = nil
+  /// Sent with the model group too. Neither set = an older host said nothing.
+  var openCodeRecovery: AgentChatOpenCodeRecovery? = nil
+  var openCodeRecoveryWasCleared: Bool = false
   /// Set by `SyncService` when it keeps the change; 0 until then.
   var stamp: Int = 0
 }
@@ -2741,6 +2806,7 @@ extension AgentChatSessionSummary {
       usageLimitResumeWasCleared = true
     }
     if let change = update.modelChange { applyModelChange(change) }
+    if update.openCodeRecovery != nil || update.openCodeRecoveryWasCleared { openCodeRecovery = update.openCodeRecovery }
   }
 
   /// The chat's model and effort as a live `session_meta_updated` named them.
@@ -2751,6 +2817,7 @@ extension AgentChatSessionSummary {
     if change.modelId != nil || change.modelIdWasCleared { modelId = change.modelId }
     if change.reasoningEffort != nil || change.reasoningEffortWasCleared { reasoningEffort = change.reasoningEffort }
     fellBackToModelId = change.fellBackToModelId
+    if change.openCodeRecovery != nil || change.openCodeRecoveryWasCleared { openCodeRecovery = change.openCodeRecovery }
   }
 
   /// Overlay the mode fields from another summary (used to fold a cache-side
@@ -2804,6 +2871,8 @@ extension AgentChatSessionSummary {
     }
     if let v = other.spawnKind { spawnKind = v }
     if let v = other.subagentTakeoverPromptShownAt { subagentTakeoverPromptShownAt = v }
+    // Nil included: another model or payer ends the need for a key.
+    openCodeRecovery = other.openCodeRecovery
     // Mirrored unconditionally, nil included: the cache is authoritative for the
     // resume lifecycle, and a lifted limit must clear the live view's pill.
     usageLimitResume = other.usageLimitResume
@@ -5025,6 +5094,8 @@ struct AgentChatEventProvenance: Decodable, Equatable {
   var threadId: String?
   var role: String?
   var targetKind: String?
+  /// `handoff_fork` on a row that a fork copied from the original chat.
+  var providerOrigin: String?
   var sourceSessionId: String?
   var attemptId: String?
   var stepKey: String?

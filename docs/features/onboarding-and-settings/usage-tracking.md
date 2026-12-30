@@ -92,7 +92,7 @@ in `preload.ts`). A window with no local project borrows a booted brain scope
 
 ## Live limits beyond Claude and Codex
 
-Cursor, Copilot, Grok, OpenCode and Kimi join the header when a credential
+Cursor, Copilot, Grok and Kimi join the header when a credential
 is available. Without one, the header omits the row. Each quota HTTP call
 has a 4 s limit. A failed refresh keeps unexpired windows as stale. The
 Copilot meter shows one account at a time, even when several are connected.
@@ -102,29 +102,17 @@ Copilot meter shows one account at a time, even when several are connected.
 | Cursor | `cursorAuth/accessToken` in Cursor's `state.vscdb` (not refreshed) | `cursor.com/api/usage-summary` with the `WorkosCursorSessionToken` cookie |
 | Copilot | The active GitHub OAuth account selected for this computer or DAEX Cloud, or an eligible stored fine-grained PAT. Local credentials can also supply the meter. | OAuth and PAT use `api.github.com/copilot_internal/user`. For local sign-ins the meter checks the SDK account quota, then tries GitHub credentials from the environment, Copilot `hosts.json` or `gh auth token`. |
 | Grok | bearer in `~/.grok/auth.json` (`GROK_HOME`) or `GROK_OAUTH_TOKEN` | `cli-chat-proxy.grok.com/v1/billing?format=credits` |
-| OpenCode | `OPENCODE_API_KEY` or an OpenCode/Zen key in `auth.json`; else the login in `opencode.db`, from OpenCode 2.0's `credential` table (where ADE's own panel signs in) or the 1.x `account` table; a pasted Zen key there reads Zen, not the Go plan | `opencode.ai/zen/go/v1/usage`, or the console status with `x-org-id`; an expired console access token is renewed through OpenCode's own device-token endpoint and the rotated pair is written back (see below) |
 | Kimi | Kimi Code's own token file, found as Kimi does (`shared/kimiCodeLogin.ts`); keyring logins not read | `{base}/usages` and `{base}/me` |
 | Muse | none; readings arrive over MSP from a running Muse chat (`usage/read`, `usage/changed`) | none (in-process only) |
 | Antigravity | none read by DAEX; agy uses its own sign-in (`antigravityLiveQuota.ts`) | `agy -p /usage` then `agy -p /credits` (`--output-format json`), headless from the pinned copy, 20 s each with a tree kill |
 
-**OpenCode's console login.** OpenCode 2.0 keeps the opencode.ai login in its
-`credential` table (`integration_id = 'opencode'`, an oauth `access`/`refresh`
-pair with the workspace in `metadata.orgID`) and can leave the 1.x `account`
-table without a session token, so a sign-in made from DAEX's own Providers
-panel is only visible through that row. DAEX reads both: a working `credential`
-login wins, `account` answers older stores, and a pasted Zen key in
-`credential` is used only when the store has no working console login, because
-it reads different meters.
-
-The Go console access token expires every three days. DAEX renews it with
-OpenCode's own device-token endpoint
-(`opencode.ai/console/auth/device/token`, `client_id=opencode-cli`) and writes
-the rotated access and refresh tokens back to the row it read them from — the
-`account` columns, or the `credential` row's JSON `value` — the same refresh
-the CLI runs on its next start. The write is conditional on the row still
-holding the refresh token it used, so a CLI login that refreshed first is
-never overwritten. A refresh that fails shows OpenCode with "console session
-expired; run `opencode` once to renew it" instead of hiding the provider.
+**OpenCode** has no live plan meter. The quota tracker has no selected
+[Console key](../chat/opencode-integration.md#accounts-and-cloud-logins).
+Even on manual refresh, `pollOpenCodeQuota` returns `not_signed_in` without
+reading local credentials, renewing a login or contacting OpenCode.
+Turn history still records costs. `openCodeTurnUsage.ts` classifies Go as a
+subscription and paid Zen as API key usage. Zen Free carries its own plan
+label. None of these turns inherits an email from an old Console sign-in.
 
 Antigravity is read on demand only: a read starts agy twice, so it runs while
 a usage surface is on screen (the poll context's `onScreen`, from the demand
@@ -612,7 +600,7 @@ account server's `/account/spend`
 | Codex | estimate (tokens × list price) | 5-hour, weekly | plan % only |
 | Cursor | no (always the Cursor plan) | monthly | plan % only |
 | Droid | estimate (BYOK custom models) | no | nothing |
-| OpenCode | provider bill | 5-hour, weekly, monthly (Go) | plan % only |
+| OpenCode | provider bill for pay-as-you-go turns | no | nothing |
 | Pi | provider bill or estimate | no | nothing |
 | Muse | no (plan only) | 5-hour, weekly (from a running chat) | nothing |
 | Qwen | estimate | no | nothing |

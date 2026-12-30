@@ -21,6 +21,11 @@ import { isWorkToolShowSurface } from "../../../../desktop/src/shared/types/work
 import type { ShowSubscription } from "../workTools/workToolShowRequests";
 import { DEMO_RECORDING_STOP_TIMEOUT_MS } from "../../../../desktop/src/shared/demoVideo/demoContract";
 import type { ChatLaunchService } from "../../../../desktop/src/main/services/chat/chatLaunchService";
+import type { OpenCodeAuthDeps, OpenCodeOAuthPollScope } from "../../../../desktop/src/main/services/opencode/openCodeAuthService";
+import { openCodeProjectSessions } from "../../../../desktop/src/main/services/opencode/openCodeAccountGuard";
+import { apiConnectionId } from "../../../../desktop/src/shared/apiConnections";
+import { modelOnlyRunsInOpenCode } from "../../../../desktop/src/shared/harnessRoutes";
+import { isOpenCodeHouseProvider } from "../../../../desktop/src/shared/opencodeProviders";
 import { APP_STORE_CONNECT_CHECK_BUDGET_MS } from "../../../../desktop/src/shared/appStoreConnect";
 import type { AppStoreConnectService } from "../../../../desktop/src/main/services/appStoreConnect/appStoreConnectService";
 import { runClientRequest } from "../../../../desktop/src/main/services/runtime/callerScope";
@@ -97,6 +102,7 @@ import {
   normalizeChatReactionPart,
   parseHandoffConnection,
   type AdeMessageAuthor,
+  type OpenCodeReconnect,
 } from "../../../../desktop/src/shared/types/chat";
 import {
   legacyPermissionModeFromMusePermissionMode,
@@ -966,12 +972,30 @@ type SyncRemoteCommandServiceArgs = {
   logger: Logger;
 };
 
+/** Detect even malformed choices before a forwarder can drop the field or log
+ * the request. A Scout wraps its chat arguments one level deeper. */
+export function hasOpenCodeReconnect(action: string, args: unknown): boolean {
+  return isRecord(args) && (Object.hasOwn(args, "openCodeReconnect")
+    || (action === "bots.call" && isRecord(args.args) && Object.hasOwn(args.args, "openCodeReconnect")));
+}
+
 // Private sign-in terminals, live subscriptions and voice credentials must never enter either replay ledger.
 // A call syncs every second or two, so its commands would also push people's own
 // sends out of the ledger. A scout's call arrives as `bots.call`: its method decides.
 export function isLiveSessionCommand(action: string, args?: unknown): boolean {
+  if (hasOpenCodeReconnect(action, args)) return true;
+  // An ingress that only knows the action cannot rule out a paid reconnect.
+  // With a payload, keep ordinary updates and forks in the idempotency cache.
+  if (action === "chat.updateSession" || action === "chat.handoff") {
+    return args === undefined;
+  }
   if (action === "pty.createAuthTerminal" || action === "pty.authTerminal") return true;
-  if (action === "bots.call" && isRecord(args) && typeof args.method === "string") return isLiveSessionCommand(args.method.trim());
+  // Sign-in links, device codes and the account list belong to the live controller.
+  if (action.startsWith("ai.opencode") || action === "ai.setOpencodeProviderKey" || action === "ai.clearOpencodeProviderKey") return true;
+  if (action === "bots.call" && isRecord(args) && typeof args.method === "string") {
+    const method = args.method.trim();
+    return method !== "bots.call" && isLiveSessionCommand(method, args.args ?? {});
+  }
   return /GeminiVoice|CodexRealtime/.test(action) || /^workTools\.(subscribe|unsubscribe|acknowledge)Show$/.test(action);
 }
 
@@ -1777,8 +1801,54 @@ function parseHandoffMode(value: unknown, action: string): "brief" | "fork" | un
   return parsed;
 }
 
+// Use the same Console identity and revision format as openCodeLaunchPin.
+// A reconnect supplies a prior revision as well, including an explicit null
+// for an old login that never had a Console key.
+function isOpenCodeRevision(value: unknown): value is string {
+  return typeof value === "string" && /^[a-zA-Z0-9._:+/=~-]{1,256}$/.test(value);
+}
+
+function isConsoleSelectionId(value: unknown): value is OpenCodeReconnect["openCodeSelection"]["id"] {
+  return typeof value === "string" && value.startsWith("api:") && apiConnectionId.test(value.slice(4));
+}
+
+function hasExactFields(value: unknown, fields: string[]): value is Record<string, unknown> {
+  return isRecord(value) && Object.keys(value).length === fields.length
+    && fields.every((field) => Object.hasOwn(value, field));
+}
+
+function parseOpenCodeReconnect(value: Record<string, unknown>, action: "chat.updateSession" | "chat.handoff"): OpenCodeReconnect {
+  const fork = action === "chat.handoff";
+  const invalid = new Error("Choose the paid OpenCode model and Console key again.");
+  // Only accept the confirmed change. In particular no preset, CLI model,
+  // Cloud payer, actor override or second launch selection may accompany it.
+  const fields = fork ? ["sourceSessionId", "targetModelId", "mode"] : ["sessionId", "modelId"];
+  if (!hasExactFields(value, [...fields, "openCodeReconnect"]) || (fork && value.mode !== "fork")) throw invalid;
+  const reconnect = value.openCodeReconnect;
+  if (!hasExactFields(reconnect, ["openCodeSelection", "connectionKeyVersion", "previousKeyVersion"])) throw invalid;
+  const { openCodeSelection, connectionKeyVersion, previousKeyVersion } = reconnect;
+  if (!hasExactFields(openCodeSelection, ["source", "id", "keyVersion"])) throw invalid;
+  const { source, id, keyVersion } = openCodeSelection;
+  if (typeof source !== "string" || !isOpenCodeHouseProvider(source) || !isConsoleSelectionId(id)
+    || !isOpenCodeRevision(keyVersion) || connectionKeyVersion !== keyVersion
+    || (previousKeyVersion !== null && !isOpenCodeRevision(previousKeyVersion))) throw invalid;
+  const modelId = fork ? value.targetModelId : value.modelId;
+  const model = typeof modelId === "string" ? decodeOpenCodeRegistryId(modelId) : null;
+  if (!model || model.openCodeProviderId !== source || modelOnlyRunsInOpenCode(source, model.openCodeModelId)
+    || encodeOpenCodeRegistryId(source, model.openCodeModelId) !== modelId) throw invalid;
+  return { openCodeSelection: { source, id, keyVersion }, connectionKeyVersion, previousKeyVersion };
+}
+
 function parseAgentChatHandoffArgs(value: Record<string, unknown>): AgentChatHandoffArgs {
   const targetConnection = parseHandoffConnection(value);
+  if (Object.hasOwn(value, "openCodeReconnect")) {
+    return {
+      sourceSessionId: requireString(value.sourceSessionId, "chat.handoff requires sourceSessionId."),
+      targetModelId: requireString(value.targetModelId, "OpenCode reconnect requires targetModelId.") as AgentChatHandoffArgs["targetModelId"],
+      mode: "fork",
+      openCodeReconnect: parseOpenCodeReconnect(value, "chat.handoff"),
+    };
+  }
   const handoffNote = asTrimmedString(value.handoffNote);
   return {
     ...(withoutClientRuntimeActor(value) as AgentChatHandoffArgs),
@@ -2265,6 +2335,7 @@ async function summarizeChatSessionForRemote(
     ...(session.credentialId ? { credentialId: session.credentialId } : {}),
     ...(session.connectionKeyVersion ? { connectionKeyVersion: session.connectionKeyVersion } : {}),
     ...(session.openCodeSelection ? { openCodeSelection: session.openCodeSelection } : {}),
+    ...(session.openCodeRecovery ? { openCodeRecovery: session.openCodeRecovery } : {}),
     ...(session.sessionProfile ? { sessionProfile: session.sessionProfile } : {}),
     reasoningEffort: session.reasoningEffort ?? null,
     fastMode: session.fastMode === true,
@@ -3533,6 +3604,9 @@ function parseAgentChatUpdateSessionArgs(value: Record<string, unknown>) {
         parsed.connection = { id };
       }
     }
+  }
+  if (Object.hasOwn(value, "openCodeReconnect")) {
+    parsed.openCodeReconnect = parseOpenCodeReconnect(value, "chat.updateSession");
   }
   if ("model" in value) parsed.model = asTrimmedString(value.model) ?? undefined;
   if ("pinned" in value) parsed.pinned = asOptionalBoolean(value.pinned);
@@ -6045,7 +6119,7 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
     context.controller === true && !context.readOnly && !context.author && !context.machineDesktopPeer?.laneShareGuest;
   // A brief can dispatch immediately. Never replay it from an offline queue.
   register("chat.handoff", { viewerAllowed: true, queueable: false }, async (payload, context) => {
-    if ((payload.targetConnection !== undefined || payload.targetPresetId !== undefined || payload.handoffRequestId !== undefined)
+    if ((payload.openCodeReconnect !== undefined || payload.targetConnection !== undefined || payload.targetPresetId !== undefined || payload.handoffRequestId !== undefined)
       && !canPickConnection(context)) {
       throw new Error("Only the owner can choose a connection for this CLI handoff.");
     }
@@ -6896,10 +6970,12 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
   register("chat.updateSession", { viewerAllowed: true, queueable: true }, async (payload, context) => {
     const service = requireService(args.agentChatService, "Agent chat service not available.");
     const update = parseAgentChatUpdateSessionArgs(payload);
-    if ((update.openCodeSelection || update.connectionKeyVersion || update.connection || isConnectionRoute(update.presetId))
+    if ((update.openCodeReconnect || update.openCodeSelection || update.connectionKeyVersion || update.connection || isConnectionRoute(update.presetId))
       && !canPickConnection(context)) {
       throw new Error("Only the owner can choose a connection for this chat.");
     }
+    // A CLI updater can consume the model change without applying the payer.
+    if (update.openCodeReconnect) return service.updateSession(update);
     const cli = await service.updateAgentCliSession?.(update);
     if (cli) return cli;
     return service.updateSession(update);
@@ -9254,6 +9330,99 @@ function registerConflictRemoteCommands({ args, register }: RemoteCommandRegistr
     requireService(args.conflictService, "Conflict service not available.").getBatchAssessment());
 }
 
+function registerOpenCodeRemoteCommands({ args, register }: RemoteCommandRegistrationDeps): void {
+  const scopes = new Map<string, OpenCodeOAuthPollScope>();
+  // A cancel arriving while the first start loads must wait on the same
+  // import, so it cannot overtake registration of the in-flight attempt.
+  const loadAuth = () => import("../../../../desktop/src/main/services/opencode/openCodeAuthService");
+  let loading: ReturnType<typeof loadAuth> | undefined;
+  const auth = () => loading ??= loadAuth();
+  const accounts = () => import("../../../../desktop/src/main/services/opencode/openCodeAccounts");
+  const deps = (): OpenCodeAuthDeps => ({
+    projectRoot: requireProjectRoot(args, "OpenCode"),
+    projectConfig: requireService(args.projectConfigService, "Project config service not available.").getEffective(),
+    logger: args.logger,
+    requireCatalogKeyProvider: true,
+    readAccountSessions: () => openCodeProjectSessions({
+      projectId: args.runtimeProjectId ?? "",
+      agentChatService: args.agentChatService,
+      sessionService: args.sessionService,
+      ptyService: args.ptyService,
+    }),
+  });
+  const command = (
+    action: SyncRemoteCommandAction,
+    run: (payload: Record<string, unknown>, scope: OpenCodeOAuthPollScope) => Promise<unknown>,
+  ) => register(action, { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload, context) => {
+    // Both sync ingresses supply this project/device/account identity. Never
+    // take a controller, project, or sign-in owner from command arguments.
+    if (!context.controller || context.readOnly || context.author || !context.attachmentOwner) {
+      throw new Error("OpenCode accounts require a paired controller.");
+    }
+    try {
+      let scope = scopes.get(context.attachmentOwner);
+      if (!scope) {
+        scope = new Map();
+        scopes.set(context.attachmentOwner, scope);
+      }
+      return await run(payload, scope);
+    } catch {
+      // Provider errors may contain the original request. Structured account
+      // refusals (including the exact blocking sessions) pass through above.
+      throw new Error("OpenCode could not complete this account request. Check the sign-in status and try again.");
+    }
+  }, "runtime");
+  const providerId = (payload: Record<string, unknown>) => requireString(payload.providerId, "Missing OpenCode provider.");
+  const id = (payload: Record<string, unknown>) => requireString(payload.id, "Missing OpenCode account.");
+  const signIn = (payload: Record<string, unknown>) => {
+    const { inputs, methodIndex = 0 } = payload;
+    if (typeof methodIndex !== "number" || !Number.isSafeInteger(methodIndex) || methodIndex < 0) {
+      throw new Error("Invalid OpenCode sign-in method.");
+    }
+    if (inputs != null && (!isRecord(inputs) || Object.values(inputs).some(value => typeof value !== "string"))) {
+      throw new Error("Invalid OpenCode sign-in fields.");
+    }
+    return { providerId: providerId(payload), methodIndex, inputs: asStringRecord(inputs) };
+  };
+  command("ai.opencodeAuthMethods", async () => (await auth()).listAuthMethods(deps()));
+  command("ai.opencodeAccounts", async payload => (await accounts()).listOpenCodeAccounts(deps(), {
+    providerId: payload.providerId == null ? null : providerId(payload),
+  }));
+  command("ai.opencodeAccountActivate", async payload =>
+    (await accounts()).activateOpenCodeAccount(deps(), { id: id(payload) }));
+  command("ai.opencodeAccountRename", async payload => (await accounts()).renameOpenCodeAccount(deps(), {
+    id: id(payload), label: requireString(payload.label, "Missing OpenCode account name."),
+  }));
+  command("ai.opencodeAccountRemove", async payload =>
+    (await accounts()).removeOpenCodeAccount(deps(), { id: id(payload) }));
+  command("ai.opencodeCloudConnect", async payload => (await accounts()).connectOpenCodeCloudLogin(deps(), {
+    ...signIn(payload), ...(typeof payload.label === "string" ? { label: payload.label } : {}),
+  }));
+  command("ai.opencodeOAuthStart", async (payload, scope) =>
+    (await auth()).startOAuth(deps(), signIn(payload), scope));
+  command("ai.opencodeOAuthCancel", async (payload, scope) =>
+    (await auth()).cancelOAuth({ providerId: providerId(payload) }, scope));
+  command("ai.opencodeOAuthStatus", async (payload, scope) => scope.get(providerId(payload)) ?? null);
+  const changeKey = async (action: "set" | "clear", payload: Record<string, unknown>) => {
+    const provider = providerId(payload);
+    const service = await auth();
+    const result = action === "set"
+      ? await service.setProviderKey(deps(), { providerId: provider, key: requireString(payload.key, "Enter an API key.") })
+      : await service.clearProviderKey(deps(), { providerId: provider });
+    if (result.ok) {
+      try {
+        args.aiIntegrationService?.invalidateProviderReadinessCaches();
+      } catch {
+        // The key change already landed. Never repeat it to refresh a cache.
+        args.logger.warn("opencode.provider_key_readiness_refresh_failed");
+      }
+    }
+    return result;
+  };
+  command("ai.setOpencodeProviderKey", async payload => changeKey("set", payload));
+  command("ai.clearOpencodeProviderKey", async payload => changeKey("clear", payload));
+}
+
 function registerMiscRemoteCommands({ args, register }: RemoteCommandRegistrationDeps): void {
   register("rebase.scanNeeds", { viewerAllowed: true }, async () =>
     requireService(args.conflictService, "Conflict service not available.").scanRebaseNeeds());
@@ -10463,6 +10632,9 @@ export function listProjectRemoteCommandDescriptors(): SyncRemoteCommandDescript
 
 export function createSyncRemoteCommandService(args: SyncRemoteCommandServiceArgs) {
   const registry = new Map<SyncRemoteCommandAction, RegisteredRemoteCommand>();
+  // Live commands bypass the reply cache. Remember only recent controller
+  // request identities, so a redelivery cannot start a second paid fork.
+  const reconnectRequests = new Set<string>();
   // Mac Desktop leases per sync connection. See `MacDesktopConnectionLeases`:
   // a socket close must return control immediately, and this is the only place
   // that knows which derived holder ids a given socket took.
@@ -11071,6 +11243,7 @@ export function createSyncRemoteCommandService(args: SyncRemoteCommandServiceArg
   registerTerminalRemoteCommands({ args, register });
   registerArchiveRemoteCommands({ args, register });
   registerConflictRemoteCommands({ args, register });
+  registerOpenCodeRemoteCommands({ args, register });
   registerMiscRemoteCommands({ args, register });
   registerPrAndDeeplinkRemoteCommands({ args, register });
   return {
@@ -11150,6 +11323,22 @@ export function createSyncRemoteCommandService(args: SyncRemoteCommandServiceArg
         if (moving) throw moving;
       }
       const commandArgs = isRecord(payload.args) ? payload.args : {};
+      if (hasOpenCodeReconnect(payload.action, commandArgs)) {
+        // Never turn an unsupported reconnect into an ordinary model change.
+        if (payload.action !== "chat.updateSession" && payload.action !== "chat.handoff") {
+          throw new Error("This action does not support reconnecting an OpenCode chat.");
+        }
+        if (context.controller !== true || context.readOnly || context.author || context.signal?.aborted) {
+          throw new Error("Reconnecting an OpenCode chat requires a connected, paired controller.");
+        }
+        const commandId = requireString(payload.commandId, "OpenCode reconnect requires a command ID.");
+        const request = remoteCommandArgsFingerprint([context.attachmentOwner, commandId]);
+        if (reconnectRequests.has(request)) {
+          throw new Error("This OpenCode reconnect was already requested. Refresh the chat before trying again.");
+        }
+        reconnectRequests.add(request);
+        if (reconnectRequests.size > 512) reconnectRequests.delete(reconnectRequests.values().next().value!);
+      }
       args.logger.debug?.("sync.remote_command.execute", {
         action: payload.action,
         scope: handler.descriptor.scope,

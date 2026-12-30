@@ -6,7 +6,7 @@ icon: "robot"
 
 An agent is the program that does the work in a chat: it reads your code, edits files and runs commands. DAEX runs 13 of them. You do not install any. DAEX downloads its own copy the first time a computer needs one.
 
-You can start with none. DAEX Free Models and OpenCode Zen models work right after you sign in to DAEX. See [Free models](/agents/free-models).
+You can start with none. DAEX Free Models and OpenCode Zen Free work right after you sign in to DAEX. See [Free models](/agents/free-models).
 
 Already have an API key or a local model server? [Connect your API provider](#connect-your-api-provider) from desktop, Web or iPhone.
 
@@ -18,7 +18,7 @@ Already have an API key or a local model server? [Connect your API provider](#co
 | [Codex](#codex) | ChatGPT, OpenAI key or compatible API | OpenAI models, several accounts |
 | [Cursor](#cursor) | Cursor sign-in, or a Cursor API key | Cursor's models and Cloud Agents |
 | [Droid](#droid) | Factory login, or a Factory API key | Factory's Droid and its spec mode |
-| [OpenCode](#opencode) | Free models or a compatible API | Free models, 200+ providers, local models |
+| [OpenCode](#opencode) | Nothing for Zen Free, a Console key for Go or paid Zen, or another provider's account or key | Free models, paid plans, local models |
 | [Pi](#pi) | Any provider Pi signs in to | Many providers in one small agent |
 | [Muse Code](#muse-code) | Meta sign-in, or a Meta API key | Meta's Muse models |
 | [Qwen Code](#qwen-code) | An OpenAI-compatible API key, or a Qwen account | Qwen on DashScope, OpenRouter or your own server |
@@ -77,7 +77,7 @@ A confirmed key can pay for new chats you start even if you’re signed in to a 
     If the tile says **Not downloaded**, click **Download** and wait for it to finish.
   </Step>
   <Step title="Sign in or add a key">
-    Click **Sign in** and follow the browser or code prompt. Or add a key in the page's **API keys** panel. If you already signed in to the agent's own command line on that computer, DAEX uses that sign-in.
+    Click **Sign in** and follow the browser or code prompt, or add a key in the page's **API keys** panel. Some agents can use an existing command-line sign-in on that computer. For Go or paid Zen, follow the [OpenCode steps](#opencode).
   </Step>
   <Step title="Pick one of its models">
     Click the model name in a chat. The agent's models now show as ready.
@@ -108,7 +108,23 @@ Factory's coding agent. Click **Sign in** to use your Factory login, or add a Fa
 
 ## OpenCode
 
-OpenCode runs the free OpenCode Zen models and DAEX Free Models. You can also use [your own API connection](#connect-your-api-provider). Selecting a specific OpenCode sign-in or a paid Zen or Go plan in the picker is currently unavailable.
+OpenCode offers three ways to use its models.
+
+- **Zen Free** needs no OpenCode sign-in or key. Pick a free Zen model in the [model picker](/agents/free-models). DAEX Free Models are separate.
+- **Go** uses your OpenCode Go subscription for models included in the plan.
+- **Zen** charges your OpenCode Console balance as you go.
+
+For Go or paid Zen, choose an **OpenCode Console API key** in DAEX. One key can cover both. An old sign-in or a key saved in the OpenCode CLI won't work here.
+
+1. Open **Settings > Providers > OpenCode** and choose the computer.
+2. Select **Connect OpenCode** and get a key from the OpenCode Console.
+3. Choose **Add API key** in DAEX and select the models and computers that can use it.
+
+**Returning to an old chat?** You can still read the conversation. Before you send another message in a paid Zen or Go chat that used the old sign-in, choose a Console key for that model and plan. If OpenCode can't resume the original session, you can fork the conversation into a new chat. The original stays intact. Neither action sends a message.
+
+DAEX's **Smart helper** uses a free allowance and a DAEX bonus. It never spends your Console balance.
+
+Under **Other providers**, sign in separately on each computer. Each provider uses one active account at a time across that computer's projects. You can also [connect an API provider](#connect-your-api-provider). On DAEX Cloud, OpenCode and [Pi](#pi) can share an OpenRouter key.
 
 ## Pi
 

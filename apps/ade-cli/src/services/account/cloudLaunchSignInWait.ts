@@ -44,6 +44,9 @@ import { expectedErrorKind } from "../../../../desktop/src/shared/expectedError"
 import { CLOUD_CONNECTION_MISMATCH, cloudConsoleSelection, needsCloudConsoleKey, sameConsoleSelection } from "../../../../desktop/src/shared/cloudConnectionRoute";
 import type { CliSessionRoute } from "../../../../desktop/src/shared/cliSessionRoute";
 import type { ConnectionSelection } from "../../../../desktop/src/shared/connectionPreferences";
+import { ADE_FREE_OPENCODE_PROVIDER_ID } from "../../../../desktop/src/shared/adeFreeModels";
+import { isOpenCodeHouseProvider } from "../../../../desktop/src/shared/opencodeProviders";
+import { isSafeIdentifier } from "../../../../desktop/src/shared/safeIdentifier";
 import { withTimeout } from "../../../../desktop/src/main/services/shared/withTimeout";
 import { cliOnlySubscriptionSentence } from "../../../../desktop/src/shared/cloudSignIns";
 export { cliOnlySubscriptionSentence } from "../../../../desktop/src/shared/cloudSignIns";
@@ -213,6 +216,33 @@ function hasCarriedPiSignIn(env: NodeJS.ProcessEnv, logger?: WarnLogger): boolea
   return Boolean(auth && Object.keys(auth).length > 0);
 }
 
+/** Only the named third-party integration in this computer's DAEX-owned store. */
+async function hasLocalOpenCodeAccount(source: string, env: NodeJS.ProcessEnv): Promise<boolean> {
+  const id = source.toLowerCase();
+  if (!isSafeIdentifier(source) || isOpenCodeHouseProvider(id) || id === ADE_FREE_OPENCODE_PROVIDER_ID
+    || id === "default" || id === "daex" || id.startsWith("daex-")) return false;
+  // An injected environment without a store must never fall through to the host's home.
+  if (env !== process.env && !env.ADE_HOME?.trim() && !env.ADE_OPENCODE_XDG_ROOT?.trim()) return false;
+  try {
+    const { readOpenCodeCredentials, resolveAdeOpenCodeDbPath } = await import(
+      "../../../../desktop/src/main/services/opencode/openCodeCredentials"
+    );
+    // Active first, newest if unmarked. An unusable first row cannot promote a backup.
+    const account = readOpenCodeCredentials(resolveAdeOpenCodeDbPath(env)).find(row => row.integrationId === source);
+    if (!account?.type || account.methodId === "daex-removed") return false;
+    if (account.type === "external") {
+      if (!account.methodId) return false;
+      const { openCodeCloudReadiness } = await import("../../../../desktop/src/main/services/opencode/openCodeCloudReadiness");
+      return openCodeCloudReadiness(account.methodId, account.externalDetails).state === "ready";
+    }
+    const { isHiddenGoogleAddonOAuth } = await import("../../../../desktop/src/main/services/opencode/openCodeAuthMethods");
+    return !isHiddenGoogleAddonOAuth(source, { type: account.type, id: account.methodId });
+  } catch {
+    // A thrown probe becomes "unknown" in the wait, which would let a queued message proceed.
+    return false;
+  }
+}
+
 const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
 function connectionFailure(error: unknown): InvalidRoute {
@@ -343,6 +373,17 @@ export function createProviderReady(
       } catch (error) {
         return connectionFailure(error);
       }
+    }
+    // A preset resolves its own source in launchPlan. Native models can arrive
+    // as registry IDs or as OpenCode's <provider>/<model> on resume.
+    const model = provider === "opencode" && !options?.presetId?.trim() ? options?.model?.trim() : undefined;
+    const openCodeSource = model
+      ? decodeOpenCodeRegistryId(model)?.openCodeProviderId ?? model.match(/^([^/]+)\//)?.[1]
+      : undefined;
+    // No Console selection reaches this branch. A sign-in or a default key
+    // cannot authorize either paid plan, even on a continued Chat or CLI.
+    if (openCodeSource && isOpenCodeHouseProvider(openCodeSource.trim().toLowerCase()) && !isFreeModelId(model)) {
+      return { kind: "failed", error: "Choose a Console key and plan in OpenCode before continuing." };
     }
     let instanceId = options?.instanceId?.trim();
     const native = nativeKeyProvider(provider);
@@ -536,10 +577,6 @@ export function createProviderReady(
       return spec && isBaseTarget && loginEnv[spec.env]?.trim() ? "ready" : "missing";
     }
     if (blocked) return refusal;
-    // A registry model already names its provider. A machine-wide key or
-    // a login for another provider cannot satisfy that choice.
-    const openCodeSource = provider === "opencode" && options?.model
-      ? decodeOpenCodeRegistryId(options.model)?.openCodeProviderId : undefined;
     if (!openCodeSource && await tryStoredKey()) return "ready";
     if (spec && isBaseTarget && (!openCodeSource || openCodeSource === spec.id) && env[spec.env]?.trim()) {
       return "ready";
@@ -556,6 +593,8 @@ export function createProviderReady(
       if (auth.some(entry => entry.type === "api-key"
         ? !openCodeSource || entry.provider === openCodeSource
         : entry.type === "openrouter" && (!openCodeSource || openCodeSource === "openrouter"))) return "ready";
+      if (openCodeSource && !model?.endsWith("/") && isBaseTarget && !explicit && !options?.cloudKeyVersion
+        && await hasLocalOpenCodeAccount(openCodeSource, env)) return "ready";
       if (provider === "pi" && hasCarriedPiSignIn(env, logger)) return "ready";
       return "missing";
     }

@@ -660,6 +660,19 @@ describe("lane share move consent", () => {
     expect(filtered.hasOlderHistory).toBe(true);
   });
 
+  it("refuses the entire guest edit when a model change includes a reconnect", () => {
+    const role: LaneShareGuestRole = {
+      ...guest(), guest: true, clientDeviceId: "device", dpopPublicKey: "key",
+      grants: [{ grantId, laneId, endsAtMs: null, sharedAtMs: 1, receiverName: "Guest" }],
+      historyFallbackMs: 1, sessionLanes: new Map(), rate: { windowStartMs: Date.now(), count: 0 },
+    };
+    const resolveSession = () => ({ laneId, kind: "chat" as const, startedAtMs: Date.now() });
+    const update = { action: "chat.updateSession", role, resolveSession };
+    const args = { sessionId: "s", modelId: "opencode/opencode/model" };
+    expect(evaluateLaneShareGuestCommand({ ...update, args }).ok).toBe(true);
+    expect(evaluateLaneShareGuestCommand({ ...update, args: { ...args, openCodeReconnect: null } }).ok).toBe(false);
+  });
+
   it("keeps remembered grants owner-only across provider cards without treating questions as approvals", async () => {
     const rights = collaborate();
     rights.decide.approvals = true;

@@ -206,6 +206,10 @@ export function resolveRouteSource(
   source: Extract<HarnessPresetSource, { kind: "key" } | { kind: "opencode" }>,
   deps: RouteLaunchDeps,
 ): ResolvedRouteSource | { unsupported: string; reasonCode?: RouteReasonCode } {
+  // Neither legacy source carries an explicit Console connection and revision.
+  if (isOpenCodeHouseSource(source.kind === "key" ? source.provider : source.providerId)) {
+    return { unsupported: "Choose an OpenCode Console key for paid Zen or Go in Settings." };
+  }
   if (source.kind === "key") {
     const provider = source.provider.trim();
     const credentialId = source.credentialId.trim();

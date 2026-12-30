@@ -12,6 +12,7 @@ import { OpenCode, type OpenCodeClient, type OpenCodeEvent } from "@opencode/cli
 import type { Logger } from "../logging/logger";
 import { userProcessEnv } from "../shared/hostRuntimeEnv";
 import { isPathInside } from "../shared/pathCompare";
+import { loadNodeSqlite } from "../projects/readOnlySqlite";
 import { resolveAdeOpenCodeIsolationPaths, type OpenCodeIsolationPaths } from "../../../shared/opencodeDataHome";
 import {
   quoteWindowsCmdArg,
@@ -79,6 +80,7 @@ export type OpenCodeServerConfig = Record<string, unknown>;
  * their MCP servers, agents, and skills) behind ADE's own config.
  */
 export type OpenCodeServerProfile = {
+  nativeIntegration?: string;
   key: string;
   isolated: boolean;
   /** A long-lived server many chats and helpers use, rather than one chat's own. */
@@ -520,6 +522,65 @@ function writeProfileConfig(file: string, json: string): void {
   }
 }
 
+function providerEnvKeys(...prefixes: string[]): string[] {
+  const suffixes = ["API_KEY", "AUTH_TOKEN", "TOKEN", "OAUTH_TOKEN", "BASE_URL", "API_BASE"];
+  return prefixes.flatMap((prefix) => suffixes.map((suffix) => `${prefix}_${suffix}`));
+}
+
+// Only remove competitors for the selected login. Keep native discovery paths
+// (Claude and Azure config dirs, AWS profile files and Vertex's ADC file).
+const claudeEnvKeys = [
+  ...providerEnvKeys("ANTHROPIC", "CLAUDE", "CLAUDE_CODE"),
+  "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
+];
+const googleEnvKeys = [...providerEnvKeys("GOOGLE", "GEMINI"), "GOOGLE_GENERATIVE_AI_API_KEY"];
+const googleLoginEnvKeys = [...googleEnvKeys, "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_GENAI_USE_VERTEXAI"];
+// Both Vertex integrations use the selected profile's project and location.
+// An ambient quota project can charge a different project even with the same ADC file.
+const vertexEnvKeys = [
+  ...googleEnvKeys, ...providerEnvKeys("GOOGLE_VERTEX"), "GOOGLE_VERTEX_ENDPOINT",
+  "GOOGLE_GENAI_USE_VERTEXAI", "CLOUDSDK_CORE_PROJECT",
+  "GOOGLE_VERTEX_PROJECT", "GOOGLE_VERTEX_LOCATION", "VERTEX_LOCATION", "CLOUD_ML_REGION",
+  "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION", "GOOGLE_CLOUD_QUOTA_PROJECT", "GCP_PROJECT", "GCLOUD_PROJECT",
+];
+const copilotEnvKeys = [
+  ...providerEnvKeys("GITHUB", "COPILOT", "GH"),
+  "COPILOT_GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
+];
+const azureEnvKeys = [
+  ...providerEnvKeys("AZURE", "AZURE_OPENAI", "AZURE_COGNITIVE_SERVICES"),
+  "AZURE_OPENAI_ENDPOINT", "AZURE_OPENAI_AD_TOKEN", "AZURE_CLIENT_SECRET",
+];
+const nativeAccountEnvKeys = new Map<string, string[]>([
+  ["openai", [
+    ...providerEnvKeys("OPENAI"),
+    "OPENAI_ORG_ID", "OPENAI_ORGANIZATION", "OPENAI_ORGANIZATION_ID", "OPENAI_PROJECT", "OPENAI_PROJECT_ID",
+  ]],
+  ["claude-agent", claudeEnvKeys],
+  ["anthropic", claudeEnvKeys],
+  ["google", googleLoginEnvKeys],
+  ["google-ai-plan", googleLoginEnvKeys],
+  ["google-vertex", vertexEnvKeys],
+  ["google-vertex-anthropic", [
+    ...vertexEnvKeys, ...claudeEnvKeys,
+    "CLAUDE_CODE_SKIP_ANTHROPIC_GOOGLE_CLOUD_AUTH",
+    "ANTHROPIC_VERTEX_BASE_URL", "ANTHROPIC_VERTEX_PROJECT_ID", "CLAUDE_CODE_SKIP_VERTEX_AUTH",
+    "ANTHROPIC_GOOGLE_CLOUD_BASE_URL", "ANTHROPIC_GOOGLE_CLOUD_PROJECT", "ANTHROPIC_GOOGLE_CLOUD_LOCATION",
+  ]],
+  ["github-copilot", copilotEnvKeys],
+  ["github-copilot-enterprise", copilotEnvKeys],
+  ["xai", providerEnvKeys("XAI", "GROK")],
+  ["amazon-bedrock", [
+    ...providerEnvKeys("AWS", "BEDROCK"),
+    "AWS_BEARER_TOKEN_BEDROCK", "AWS_PROFILE", "AWS_DEFAULT_PROFILE", "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_SECURITY_TOKEN", "AWS_WEB_IDENTITY_TOKEN_FILE",
+    "AWS_ROLE_ARN", "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+    "AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_BEDROCK", "AWS_ENDPOINT_URL_BEDROCK_RUNTIME",
+  ]],
+  ["azure", azureEnvKeys],
+  ["azure-cognitive-services", azureEnvKeys],
+]);
+
 /**
  * The env of an ADE-owned server.
  *
@@ -533,31 +594,40 @@ function writeProfileConfig(file: string, json: string): void {
  *   global config and hot-reloads.
  */
 function buildOpenCodeServerEnv(args: {
+  nativeIntegration?: string;
   paths: OpenCodeIsolationPaths;
   isolated: boolean;
   configFile: string;
   password: string;
 }): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = userProcessEnv();
-  // ADE owns these; a user value would redirect the server's config, auth, or
-  // listener away from what ADE manages.
-  delete env.OPENCODE_CONFIG;
-  delete env.OPENCODE_DB;
-  delete env.OPENCODE_SERVER_PASSWORD;
-  delete env.OPENCODE_PASSWORD;
-  env.XDG_DATA_HOME = args.paths.dataHome;
-  env.XDG_STATE_HOME = args.paths.stateHome;
-  env.XDG_CACHE_HOME = args.paths.cacheHome;
-  if (args.isolated) {
-    env.XDG_CONFIG_HOME = args.paths.configHome;
-    delete env.OPENCODE_CONFIG_DIR;
-    delete env.OPENCODE_CONFIG_CONTENT;
-    env.OPENCODE_DISABLE_PROJECT_CONFIG = "1";
+  const managed = {
+    XDG_DATA_HOME: args.paths.dataHome,
+    XDG_STATE_HOME: args.paths.stateHome,
+    XDG_CACHE_HOME: args.paths.cacheHome,
+    ...(args.isolated ? { XDG_CONFIG_HOME: args.paths.configHome, OPENCODE_DISABLE_PROJECT_CONFIG: "1" } : {}),
+    OPENCODE_CONFIG: args.configFile,
+    OPENCODE_SERVER_PASSWORD: args.password,
+    ...pinnedToolSelfUpdateEnv("opencode"),
+    [ADE_OPENCODE_MANAGED_ENV]: "1",
+    [ADE_OPENCODE_OWNER_PID_ENV]: String(process.pid),
+  };
+  // userProcessEnv returns a plain object. Windows folds case when spawning
+  // the child, so remove every spelling before setting the managed values.
+  const integration = args.nativeIntegration?.trim().toLowerCase() ?? "";
+  const remove = new Set([
+    ...Object.keys(managed),
+    "OPENCODE_DB", "OPENCODE_PASSWORD", "OPENCODE_API_KEY", "OPENCODE_GO_API_KEY",
+    ...(args.isolated ? ["OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG_CONTENT"] : []),
+    ...(nativeAccountEnvKeys.get(integration) ?? []),
+  ]);
+  for (const key of Object.keys(env)) {
+    const name = key.toUpperCase();
+    if (remove.has(name) || (integration === "google-vertex-anthropic" && name.startsWith("VERTEX_REGION_CLAUDE_"))) {
+      delete env[key];
+    }
   }
-  env.OPENCODE_CONFIG = args.configFile;
-  env.OPENCODE_SERVER_PASSWORD = args.password;
-  // ADE resolves and pins the binary, so OpenCode's own updater stays off.
-  Object.assign(env, pinnedToolSelfUpdateEnv("opencode"));
+  Object.assign(env, managed);
   // OpenCode's Claude Agent provider runs Claude Code. Point it at this
   // machine's pinned copy unless the person named one; with none downloaded
   // yet it looks on PATH as it would on its own.
@@ -565,8 +635,6 @@ function buildOpenCodeServerEnv(args: {
     const claude = resolveClaudeCodeExecutable({ env });
     if (claude.source !== "fallback-command" && claude.path) env.OPENCODE_CLAUDE_PATH = claude.path;
   }
-  env[ADE_OPENCODE_MANAGED_ENV] = "1";
-  env[ADE_OPENCODE_OWNER_PID_ENV] = String(process.pid);
   return env;
 }
 
@@ -1054,6 +1122,32 @@ function ensureEventStream(entry: OpenCodeServerEntry, logger?: Logger | null): 
   })();
 }
 
+/**
+ * The built-in Console plugin refreshes the active connection at startup,
+ * even on an unrelated provider. A saved key overrides the configured key
+ * (including "public"), even when inactive if no other row is active.
+ * Detach both credential kinds in DAEX's store only, leaving
+ * every credential value, active flag and session intact. No upstream revoke.
+ */
+function isolateConsoleCredentials(paths: OpenCodeIsolationPaths): void {
+  const file = path.join(paths.dataHome, "opencode", "opencode.db");
+  if (!fs.existsSync(file)) return;
+  const { DatabaseSync } = loadNodeSqlite();
+  const db = new DatabaseSync(file);
+  try {
+    db.exec("PRAGMA busy_timeout = 2000");
+    if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='credential'").get()) return;
+    db.exec(`
+      UPDATE credential SET integration_id = 'daex-retired-' || lower(integration_id)
+       WHERE lower(integration_id) IN ('opencode', 'opencode-go')
+         AND json_valid(value)
+         AND json_extract(value, '$.type') IN ('oauth', 'key')
+    `);
+  } finally {
+    db.close();
+  }
+}
+
 async function startEntry(args: {
   profile: OpenCodeServerProfile;
   config: OpenCodeServerConfig;
@@ -1074,6 +1168,7 @@ async function startEntry(args: {
   if (recoveryWaitTimer) clearTimeout(recoveryWaitTimer);
   const paths = resolveAdeOpenCodeIsolationPaths();
   ensureOpenCodeIsolationDirs(paths);
+  isolateConsoleCredentials(paths);
   const configFile = profileConfigFile(paths, args.profile.key);
   const configJson = JSON.stringify(args.config);
   writeProfileConfig(configFile, configJson);
@@ -1081,6 +1176,7 @@ async function startEntry(args: {
   const env = buildOpenCodeServerEnv({
     paths,
     isolated: args.profile.isolated,
+    nativeIntegration: args.profile.nativeIntegration,
     configFile,
     password,
   });

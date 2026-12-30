@@ -8408,7 +8408,8 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     const commandScopeKey = matchesHostProject
       ? hostProjectId ?? args.projectRoot
       : requestedProjectId ?? hostProjectId ?? args.projectRoot;
-    const commandCacheKey = isLiveSessionCommand(payload.action, payload.args) ? null : mobileCommandCacheKey(commandScopeKey, peer, commandId);
+    const live = isLiveSessionCommand(payload.action, payload.args);
+    const commandCacheKey = live ? null : mobileCommandCacheKey(commandScopeKey, peer, commandId);
     const commandArgsFingerprint = remoteCommandArgsFingerprint(payload.args ?? {});
     pruneMobileCommandResultCache();
 
@@ -8702,7 +8703,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
         // Noted before it runs: a DAEX Cloud computer's idle sleep looks for
         // work once more after its freeze (`cloudKeepAwake.ts`), and a command
         // that came before the freeze must be in what it reads.
-        args.onRemoteUse?.({ action: payload.action, args: isLiveSessionCommand(payload.action) ? {} : payload.args });
+        args.onRemoteUse?.({ action: payload.action, args: live ? {} : payload.args });
         try {
           created = preparedAnalytics.captureDisabled
             ? { accepted: false, reason: "disabled" }

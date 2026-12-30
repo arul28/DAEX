@@ -77,15 +77,11 @@ export type JevDecideRequest<Q extends JevQuestions = JevQuestions> = {
   timeoutMs?: number;
 };
 
-/**
- * Where a call is answered, tried in this order: OpenCode's free Jev (no key,
- * a daily allowance per network), Jev on the user's own OpenCode Zen balance
- * (only when they opt in), and the ADE bonus (ADE's key through the account
- * directory, capped per account per day). Every feature may reach the bonus;
- * when it is spent too, callers use their built-in rules.
- */
-export type JevRoute = "free" | "zen_credit" | "bonus";
-export const JEV_ROUTES: readonly JevRoute[] = ["free", "zen_credit", "bonus"];
+/** The free allowance comes first, then the DAEX bonus. Neither uses a user key. */
+export const JEV_ROUTES = ["free", "bonus"] as const;
+export type JevRoute = (typeof JEV_ROUTES)[number];
+/** Historical usage records may also contain the former paid route. */
+export const JEV_TALLY_ROUTES = [...JEV_ROUTES, "zen_credit"] as const;
 
 /**
  * Every way one `decide()` call ends, as counted in `jev.summary`, `status()`
@@ -140,7 +136,7 @@ export type JevStatus = {
   reason: JevAvailabilityReason;
   /**
    * Whether some route could take a call right now: the free route is not
-   * backing off, or the user's Zen credit or the ADE bonus is set up and not
+   * backing off, or the DAEX bonus is set up and not
    * backing off. Background sweeps skip a run while this is false.
    */
   answerable: boolean;
@@ -153,7 +149,7 @@ export type JevStatus = {
     until: string | null;
     consecutiveFailures: number;
   }>;
-  /** This machine's OpenCode Zen sign-in, which only the `zen_credit` route uses. */
+  /** Compatibility with older clients. Always reports not_signed_in. */
   zen: "signed_in" | "not_signed_in" | "token_expired";
   inFlight: number;
   /** Since this brain started, per feature and outcome. */
@@ -184,7 +180,7 @@ export type JevDayTally = {
   /** Calls with no answer that never reached the ADE bonus, per reason. */
   keySkippedByReason: Partial<Record<JevKeySkipReason, number>>;
   /** Answered requests, per route. */
-  answeredByRoute: Partial<Record<JevRoute, number>>;
+  answeredByRoute: Partial<Record<(typeof JEV_TALLY_ROUTES)[number], number>>;
   /** Tokens Jev reported for sent requests. */
   inputTokens: number;
   outputTokens: number;

@@ -1143,17 +1143,6 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     group: "Agent behavior",
   },
   {
-    id: "chat.jev-zen-credit",
-    label: "Use my OpenCode Zen credit",
-    keywords: ["jev", "opencode", "zen", "sign in", "credit", "balance"],
-    tab: "chat",
-    anchor: "jev-zen-credit",
-    // Stays on this computer: it spends this computer's own Zen sign-in.
-    scope: "machine-repo",
-    web: "hidden",
-    group: "Agent behavior",
-  },
-  {
     id: "chat.agent-questions",
     label: "Let agents ask you questions",
     keywords: ["ask", "question", "approval", "permission", "claude", "codex"],
@@ -2740,7 +2729,7 @@ export function claudeMachineParam(id: string, isCloudComputer?: CloudComputerTe
 export function settingsEntryPath(entry: SettingEntry, machineId?: string, isCloudComputer?: CloudComputerTest): `/${string}` {
   // A card on a computer's own page needs a computer; the list has no such card.
   const id = machineId ?? (entry.onMachinePage ? THIS_MACHINE_ID : null);
-  if ((entry.id === "agents.provider.claude" || entry.id === "agents.provider.codex" || entry.id === "agents.provider.antigravity" || entry.id === "agents.provider.copilot") && id) {
+  if ((entry.id === "agents.provider.claude" || entry.id === "agents.provider.codex" || entry.id === "agents.provider.antigravity" || entry.id === "agents.provider.copilot" || entry.id === "agents.provider.opencode") && id) {
     return `/settings?tab=agents&on=${encodeURIComponent(claudeMachineParam(id, isCloudComputer))}#${entry.anchor}`;
   }
   const machine = id && isMachineSelectableSettingsTab(entry.tab) ? `&machine=${encodeURIComponent(id)}` : "";

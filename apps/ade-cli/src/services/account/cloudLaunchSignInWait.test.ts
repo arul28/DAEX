@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CloudApiError, type CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
+import { loadNodeSqlite } from "../../../../desktop/src/main/services/projects/readOnlySqlite";
 import { readCliLaunchSignIn } from "../../../../desktop/src/main/services/pty/cliSignInGate";
 import { getMachineProviderInstanceStore, resetSharedProviderInstanceStoresForTests } from "../providerInstances/providerInstanceStore";
 import { runCloudBootLaunch, type CloudBootLaunchDeps } from "./cloudBootLaunch";
@@ -50,9 +51,13 @@ describe("waitForSignIn: waits for initial provider-login sync before showing a 
     expect(started).toHaveLength(0);
   });
 
-  it("requires the selected OpenCode provider even when other Cloud keys are present", async () => {
+  it("checks the model's own OpenCode provider and keeps free models and Pi independent", async () => {
+    const empty = createProviderReady(async () => [], {});
+    expect(await empty("opencode", { model: "opencode/opencode/big-pickle" })).toBe("ready");
+    expect(await empty("opencode", { model: "opencode/ade-free/glm-5.3-flash" })).toBe("ready");
     const ready = createProviderReady(async () => [
       { type: "api-key", provider: "openai", key: "fixture", source: "env" },
+      { type: "openrouter", key: "fixture", source: "env" },
     ], { OPENROUTER_API_KEY: "fixture" });
     expect(await ready("opencode", { model: "opencode/anthropic/claude" })).toBe("missing");
     expect(await ready("opencode", { model: "opencode/openai/gpt" })).toBe("ready");
@@ -148,6 +153,63 @@ describe("Cloud boot sign-in wait contracts", () => {
     vi.unstubAllEnvs();
     vi.restoreAllMocks();
     fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("lets a queued OpenCode message use only its integration's current account on the target computer", async () => {
+    const { resolveAdeOpenCodeDbPath } = await import("../../../../desktop/src/main/services/opencode/openCodeCredentials");
+    const env = { ADE_HOME: dir };
+    const dbPath = resolveAdeOpenCodeDbPath(env);
+    fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    const db = new (loadNodeSqlite().DatabaseSync)(dbPath);
+    try {
+      db.exec(`
+        CREATE TABLE credential (id TEXT, integration_id TEXT, label TEXT, method_id TEXT, value TEXT, active INTEGER, time_updated INTEGER);
+        INSERT INTO credential VALUES
+          ('current', 'anthropic', NULL, NULL, '{"type":"oauth"}', 1, 1),
+          ('unmarked', 'openrouter', NULL, NULL, '{"type":"key"}', 0, 1),
+          ('removed', 'openai', NULL, NULL, '{"type":"oauth","methodID":"daex-removed"}', 1, 1),
+          ('backup', 'openai', NULL, NULL, '{"type":"oauth"}', 0, 2),
+          ('hidden', 'google', NULL, NULL, '{"type":"oauth"}', 1, 1),
+          ('unknown', 'other', NULL, NULL, '{}', 1, 1);
+      `);
+    } finally {
+      db.close();
+    }
+    const providerReady = createProviderReady(async () => [], env);
+    const show = vi.fn(async () => true);
+    const waitForProviderLoginSync = vi.fn(async () => {});
+    for (const model of ["opencode/anthropic/claude", "anthropic/claude", "openrouter/vendor/model"]) {
+      const result = await waitForSignIn({ logger, providerReady, waitForProviderLoginSync }, "opencode",
+        { show, logMeta: {} }, async () => { throw new Error("unexpected wait"); }, model);
+      expect(result).toEqual({ kind: "ready", waited: false });
+    }
+    expect(show).not.toHaveBeenCalled();
+    expect(waitForProviderLoginSync).not.toHaveBeenCalled();
+    const useStoredKey = vi.fn();
+    for (const model of ["opencode/mistral/model", "openai/gpt", "google/gemini", "other/model"]) {
+      expect(await providerReady("opencode", { model, useStoredKey })).toBe("missing");
+    }
+    expect(useStoredKey).not.toHaveBeenCalled();
+  });
+
+  it("keeps missing and unreadable native stores signed out and skips the store for other routes", async () => {
+    const credentials = await import("../../../../desktop/src/main/services/opencode/openCodeCredentials");
+    const env = { ADE_HOME: dir, HOME: dir };
+    const ready = createProviderReady(async () => [], env);
+    const dbPath = credentials.resolveAdeOpenCodeDbPath(env);
+    expect(await ready("opencode", { model: "anthropic/claude" })).toBe("missing");
+    expect(fs.existsSync(dbPath)).toBe(false);
+    fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    fs.writeFileSync(dbPath, "unreadable fixture");
+    expect(await ready("opencode", { model: "opencode/anthropic/claude" })).toBe("missing");
+
+    const read = vi.spyOn(credentials, "readOpenCodeCredentials");
+    for (const model of [undefined, "default", "opencode/opencode/glm-5", "opencode-go/glm-5", "opencode/big-pickle",
+      "opencode/ade-free/glm-5.3-flash", "daex-retired-opencode/model", "opencode/daex-11111111-1111-4111-8111-111111111111/gpt"]) {
+      await ready("opencode", { model });
+    }
+    expect(await ready("pi", { model: "anthropic/claude" })).toBe("missing");
+    expect(read).not.toHaveBeenCalled();
   });
 
   it("prefers Cloud Copilot OAuth over automatic PATs and honors explicit key selection", async () => {
@@ -829,6 +891,8 @@ describe("Cloud Chat subscription and key routes (the CLI-only rule)", () => {
     const started: Array<Record<string, any>> = [];
     const api = {
       launchStatus: async () => ({ launchId: LAUNCH, kind: "chat", state: "joined", request, stages: [] }),
+      savedChat: async () => null,
+      savedSession: async () => null,
       reportLaunchStages: async (_id: string, body: Record<string, any>) => {
         reports.push(body);
         return {};
@@ -858,6 +922,30 @@ describe("Cloud Chat subscription and key routes (the CLI-only rule)", () => {
     });
     return { reports, started };
   }
+
+  it.each([
+    { kind: "chat", continuing: false, modelId: "opencode/opencode/glm-5" },
+    { kind: "cli", continuing: false, modelId: "opencode/opencode-go/glm-5" },
+    { kind: "chat", continuing: true, modelId: "opencode-go/glm-5" },
+    { kind: "cli", continuing: true, modelId: "opencode/glm-5" },
+  ])("refuses unbound $modelId before sign-in or key fallback ($kind, continuing=$continuing)", async ({ kind, continuing, modelId }) => {
+    const keys = await import("../../../../desktop/src/main/services/ai/apiKeyStore");
+    const lookup = vi.spyOn(keys, "getApiCredentialSummary").mockReturnValue(null);
+    const detect = vi.fn(async () => []);
+    const ready = createProviderReady(detect, { OPENROUTER_API_KEY: "fixture", OPENCODE_API_KEY: "fixture" });
+    const { chat, ...request } = chatRequest("opencode");
+    const target = { ...chat, modelId };
+    const { started, reports } = await bootLaunch({
+      ...request, kind: kind === "cli" ? "lane" : "chat",
+      ...(kind === "cli" && !continuing ? { cli: target, launch: { kind, cli: {} } } : { chat: target }),
+      ...(continuing ? { continueChat: { machineKey: "machine-old", chatId: "chat-1", kind } } : {}),
+    }, ready);
+    expect(started).toHaveLength(0);
+    expect(reports.some(row => row.state === "waiting_for_sign_in")).toBe(false);
+    expect(reports).toContainEqual(expect.objectContaining({ state: "failed", error: expect.stringContaining("Console") }));
+    expect(lookup).not.toHaveBeenCalled();
+    expect(detect).not.toHaveBeenCalled();
+  });
 
   it.each(["same", "replacement", "unversioned"])("checks an explicit CLI worker key again after clone (%s)", async scenario => {
     const { chat, ...request } = chatRequest("claude");

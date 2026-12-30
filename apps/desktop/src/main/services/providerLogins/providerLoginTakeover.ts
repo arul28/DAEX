@@ -14,6 +14,7 @@
  */
 
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
+import { isRetiredOpenCodeSignIn } from "../../../shared/cloudSignIns";
 import { cloudChoiceKey } from "../../../shared/providerLoginsCloudSetting";
 import type { ProviderLoginProvider } from "../../../shared/types/providerLogins";
 import {
@@ -79,6 +80,7 @@ export function createTakeover(s: SyncShared) {
 
   /** The applied copy of this provider that renews elsewhere and has less than 60 s left, if any. */
   function expiringCopy(provider: string): { place: string; entry: AppliedEntry } | null {
+    if (provider === "opencode") return null;
     for (const [place, entry] of Object.entries(s.appliedCache?.applied ?? {})) {
       if (entry.provider !== provider || !entry.accessOnly || entry.expiresAt == null) continue;
       if (entry.expiresAt - now() >= SHORT_WAIT_LEFT_MS) continue;
@@ -117,15 +119,9 @@ export function createTakeover(s: SyncShared) {
   const rowOf = (vault: ProviderLoginVault | null, key: string): VaultRow | undefined =>
     vault?.list(ACCOUNT_SCOPE_ALL).find((entry) => entry.kind === PROVIDER_LOGIN_VAULT_KIND && entry.key === key && !entry.deleted);
 
-  /**
-   * How this computer takes the renewal of `key` over. OpenCode's only after
-   * its owner gave it up: an owner that comes back could not take the newer
-   * copy into its store (`WRITE_BACK_FILES`).
-   */
   function takeoverHow(provider: ProviderLoginProvider, key: string): "renew" | "cli" | null {
-    const how = TAKEOVER_HOW[provider];
-    if (how) return how;
-    return provider === "opencode" && rowOf(deps.vault(), key)?.refreshOwner === ROTATING_OWNER_RELEASED ? "renew" : null;
+    if (isRetiredOpenCodeSignIn(PROVIDER_LOGIN_VAULT_KIND, key)) return null;
+    return TAKEOVER_HOW[provider] ?? null;
   }
 
   /**
@@ -238,6 +234,7 @@ export function createTakeover(s: SyncShared) {
 
   /** Claim the renewal of one sign-in, wait the claim settle, and check again. Null: the account holds no copy to claim. */
   async function claimRenewal(provider: ProviderLoginProvider, key: string): Promise<{ verdict: RotatingRenewalVerdict; claimed: boolean } | null> {
+    if (!takeoverHow(provider, key)) return null;
     const vault = deps.vault();
     const machine = deps.machine();
     const rotating = deps.rotatingVault?.() ?? null;

@@ -22,7 +22,7 @@ import { ProviderContextPanel } from "./ProviderContextPanel";
 import { providerStatusFor } from "./descriptors";
 import { ComputerAccountSettings } from "./accounts/ComputerAccountSettings";
 import { HarnessKeysCard, isKeyCardHarness } from "./accounts/ConnectionRows";
-import { CLOUD_COMPUTER_PLACE } from "./keys/useAccountProviderKeys";
+import { CLOUD_COMPUTER_PLACE, useKeyPlace } from "./keys/useAccountProviderKeys";
 import { useThisMachineKeyRead } from "../../../state/accountProjectListStore";
 import { CompactionSettings } from "./CompactionSettings";
 import { providerSupportsManualCompact } from "../../../../shared/contextCompaction";
@@ -421,6 +421,12 @@ export function ProviderSignInControls({ descriptor, ctx }: { descriptor: Provid
   );
 }
 
+/** Only the model providers inside the provider (OpenCode), each with its own sign-in: an awake cloud computer's row. */
+export function ProviderCatalogBody({ descriptor, ctx }: { descriptor: ProviderDescriptor; ctx: ProvidersViewContext }) {
+  const SignInList = descriptor.SignIn;
+  return SignInList ? <div className="kit-card-body ade-pv-signin-body"><SignInList ctx={ctx} /></div> : null;
+}
+
 /**
  * Everything about the provider on the scope's computer: for Claude and Codex
  * how it picks among its accounts, the provider's own sign-in when it is not
@@ -487,9 +493,12 @@ export function ProviderDetailsBody({
   // This computer in the page's list of computers.
   const scopeComputer = page ? scopeComputerIn(page.signIns.computers, machineId, isThisMachine) : null;
   const here = scopeComputer?.id ?? machineId;
-  const thisKey = useThisMachineKeyRead(isThisMachine && isKeyCardHarness(descriptor.id)).machineKey;
+  // The computer strip supplies the selected key scope without a ProviderComputers page.
+  const selectedPlace = useKeyPlace();
+  const thisKey = useThisMachineKeyRead(!machineFirst && isThisMachine && isKeyCardHarness(descriptor.id)).machineKey;
   const keysCard = isKeyCardHarness(descriptor.id) ? (
-    <HarnessKeysCard harness={descriptor.id} place={isCloudComputer || scopeComputer?.kind === "cloud" ? CLOUD_COMPUTER_PLACE
+    <HarnessKeysCard harness={descriptor.id} place={machineFirst ? selectedPlace
+      : isCloudComputer || scopeComputer?.kind === "cloud" ? CLOUD_COMPUTER_PLACE
       : { kind: "computer", whereKey: scopeComputer?.machineKey ?? (isThisMachine ? thisKey : null) }} />
   ) : null;
   const where = page?.where ? { ...page.where, computerId: here } : null;

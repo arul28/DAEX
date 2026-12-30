@@ -2266,17 +2266,17 @@ declare global {
         setOpencodeProviderKey: (args: {
           providerId: string;
           key: string;
-        }, pin?: OpenProjectBinding | null) => Promise<{ ok: boolean; error?: string }>;
+        }, pin?: OpenProjectBinding | null) => Promise<OpenCodeAccountActionResult>;
         clearOpencodeProviderKey: (args: {
           providerId: string;
-        }, pin?: OpenProjectBinding | null) => Promise<{ ok: boolean; error?: string }>;
+        }, pin?: OpenProjectBinding | null) => Promise<OpenCodeAccountActionResult>;
         /** OpenCode logins on the pinned machine, one provider's or all; never a secret. */
         opencodeAccounts: (args: { providerId?: string | null }, pin?: OpenProjectBinding | null) => Promise<OpenCodeAccountsResult>;
         /** Make one login the one every chat on that machine uses for its provider. */
         opencodeAccountActivate: (args: { id: string }, pin?: OpenProjectBinding | null) => Promise<OpenCodeAccountActionResult>;
         opencodeAccountRename: (args: { id: string; label: string }, pin?: OpenProjectBinding | null) => Promise<OpenCodeAccountActionResult>;
         opencodeAccountRemove: (args: { id: string }, pin?: OpenProjectBinding | null) => Promise<OpenCodeAccountActionResult>;
-        /** Add a cloud login (gcloud, an AWS profile) and save it to the ADE account. */
+        /** Use a cloud login (gcloud, an AWS profile) on this machine. */
         opencodeCloudConnect: (args: {
           providerId: string;
           methodIndex: number;

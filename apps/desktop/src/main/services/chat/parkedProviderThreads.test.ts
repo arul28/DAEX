@@ -5,6 +5,8 @@ import type { AgentChatEventEnvelope } from "../../../shared/types/chat";
 import {
   decideParkedThreadReuse,
   lastHeardTurn,
+  normalizeParkedProviderThreads,
+  parkedThreadRouteKey,
   type ParkedProviderThread,
   type ParkedThreadTarget,
 } from "./parkedProviderThreads";
@@ -43,6 +45,49 @@ const target: ParkedThreadTarget = {
 const coldAt = new Date(NOW - 2 * HOUR).toISOString();
 
 describe("decideParkedThreadReuse", () => {
+  it("resumes a persisted OpenCode thread only for its original payer and key revision", () => {
+    const id = "api:00000000-0000-4000-8000-000000000001";
+    const keyVersion = "vault:2+/=";
+    const selection = { source: "opencode", id, keyVersion } as const;
+    const pin = { openCodeSelection: selection, connectionKeyVersion: keyVersion };
+    const extra = { ...pin, openCodeSelection: { ...selection, apiKey: "never-save" } };
+    const route = (session: Parameters<typeof parkedThreadRouteKey>[1]) => parkedThreadRouteKey("opencode", session);
+    const stored = (routeKey?: string | null) => normalizeParkedProviderThreads(JSON.parse(JSON.stringify({
+      opencode: { ...parked, provider: "opencode", pointer: { providerSessionId: "oc-1" }, ref: "oc-1", routeKey },
+    })))?.opencode;
+    const resume = (thread: ParkedProviderThread, routeKey: string | null) =>
+      decideParkedThreadReuse(thread, { ...target, provider: "opencode", routeKey }, NOW);
+    const original = stored(route(extra))!;
+    expect(original.routeKey).not.toContain("never-save");
+    expect(original.routeKey).not.toContain(keyVersion);
+    expect(resume(original, route(pin))).toEqual({ reuse: true });
+    const changed = { reuse: false, reason: "route" };
+    for (const choice of [
+      { ...selection, source: "opencode-go" },
+      { ...selection, id: "api:00000000-0000-4000-8000-000000000002" as const },
+      { ...selection, keyVersion: "vault:3" },
+    ]) {
+      expect(resume(original, route({ openCodeSelection: choice, connectionKeyVersion: choice.keyVersion }))).toEqual(changed);
+    }
+    const account = (source: string, id: `account:${string}`) => route({ openCodeSelection: { source, id } });
+    const native = stored(account("openai", "account:work"))!;
+    expect(resume(native, account("openai", "account:work"))).toEqual({ reuse: true });
+    expect(resume(native, account("openai", "account:other"))).toEqual(changed);
+    expect(resume(native, account("xai", "account:work"))).toEqual(changed);
+    expect(resume(native, route({}))).toEqual(changed);
+    const legacy = stored(null)!;
+    expect(resume(legacy, route({}))).toEqual({ reuse: true });
+    expect(resume(stored()!, route({}))).toEqual({ reuse: true });
+    expect(resume(stored()!, route(pin))).toEqual(changed);
+    for (const invalid of [
+      route({ openCodePinInvalid: true }), route({ ...pin, connectionKeyVersion: "wrong" }), route({ connectionKeyVersion: keyVersion }),
+    ]) {
+      expect(resume(legacy, invalid)).toEqual(changed);
+      expect(resume({ ...legacy, routeKey: invalid }, invalid)).toEqual(changed);
+      expect(stored(invalid)).toBeUndefined();
+    }
+  });
+
   it("keeps the request clock across a local command while advancing the replay checkpoint", () => {
     const history: AgentChatEventEnvelope[] = [
       { sessionId: "s", timestamp: coldAt, sequence: 1, event: { type: "done", turnId: "a", status: "completed",
@@ -93,7 +138,8 @@ describe("decideParkedThreadReuse", () => {
     ["another account", {}, { instanceId: "claude-personal" }, "account"],
     ["another preset", {}, { presetId: "deepseek" }, "route"],
     ["another stored key", {}, { credentialId: "key-2" }, "route"],
-    ["another Pi profile", { routeKey: "default" }, { routeKey: "work" }, "route"],
+    ["another Pi profile", { provider: "pi", routeKey: parkedThreadRouteKey("pi", {}) },
+      { provider: "pi", routeKey: parkedThreadRouteKey("pi", { piProfileId: " work " }) }, "route"],
     ["another worktree", {}, { laneWorktreePath: "/repo/other" }, "worktree"],
     ["a history rewritten since", {}, { historyGeneration: 2 }, "history_rewritten"],
     ["a thread too big for the new model", { contextTokens: 150_000 }, { contextWindowTokens: 128_000 }, "too_large_for_model"],

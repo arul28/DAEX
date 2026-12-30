@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { OpenCodeAccount } from "../../shared/types/config";
 import type { OpenProjectBinding } from "../../shared/types";
 import type { ConnectionHarness } from "../../shared/connectionPreferences";
 import {
@@ -34,6 +35,7 @@ type KeyHarness = typeof KEY_HARNESSES[number];
 const FRESH_MS = 10_000;
 
 type MachineRead = {
+  openCode?: OpenCodeAccount[];
   accounts: Partial<Record<ProviderInstanceProvider, ProviderInstance[]>>;
   keys: Partial<Record<NativeKeyProvider, ApiCredentialSummary | null>>;
   /** Something could not be read. What is missing above stays unknown, never "none". */
@@ -48,7 +50,7 @@ type SharedRead = {
 const reads = new Map<string, SharedRead>();
 registerAccountOwnedCache("launch connections", () => reads.clear());
 
-async function readMachine(pin: OpenProjectBinding | null): Promise<MachineRead> {
+async function readMachine(pin: OpenProjectBinding | null, personal: boolean): Promise<MachineRead> {
   const result: MachineRead = { accounts: {}, keys: {}, failed: false };
   const instances = pinnedProviderInstances(pin);
   const credentials = window.ade?.apiCredentials;
@@ -62,6 +64,11 @@ async function readMachine(pin: OpenProjectBinding | null): Promise<MachineRead>
     }
   };
   await Promise.all([
+    ...(personal && isAdeAvailable(window.ade?.ai?.opencodeAccounts) ? [attempt(async () => {
+      const { accounts } = await window.ade.ai.opencodeAccounts({}, pin);
+      if (!Array.isArray(accounts)) throw new Error("OpenCode account list unavailable");
+      result.openCode = accounts.filter(row => row.kind === "subscription" || row.kind === "cloud");
+    })] : []),
     ...(instances && isAdeAvailable(instances.list) ? ACCOUNT_PROVIDERS.map((provider) => attempt(async () => {
       const rows = await instances.list({ provider });
       if (!Array.isArray(rows)) throw new Error("Account list unavailable");
@@ -76,12 +83,12 @@ async function readMachine(pin: OpenProjectBinding | null): Promise<MachineRead>
   return result;
 }
 
-function sharedRead(key: string, pin: OpenProjectBinding | null, force: boolean): Promise<MachineRead> {
+function sharedRead(key: string, pin: OpenProjectBinding | null, force: boolean, personal: boolean): Promise<MachineRead> {
   const kept = reads.get(key);
   if (kept && !force && Date.now() - kept.at < FRESH_MS) return kept.answer;
   const next: SharedRead = {
     at: Date.now(),
-    answer: readMachine(pin)
+    answer: readMachine(pin, personal)
       .catch((): MachineRead => ({ accounts: {}, keys: {}, failed: true }))
       .then(value => {
         // A forced refresh in another tile may already have replaced this
@@ -178,12 +185,12 @@ export function useLaunchConnections({
     const stamp = accountReadStamp();
     if (stamp.generation !== generation) return;
     const request = ++latest.current;
-    void sharedRead(readKey, target.current.pin, force).then((value) => {
+    void sharedRead(readKey, target.current.pin, force, !cloud).then((value) => {
       if (request === latest.current && target.current.readKey === readKey && isAccountReadCurrent(stamp)) {
         setRead({ key: readKey, value });
       }
     });
-  }, [generation, readKey]);
+  }, [cloud, generation, readKey]);
   useEffect(() => {
     // A closed CLI menu can disable the reader. Do not revive its old
     // accounts while a new read for the same computer is still pending.
@@ -217,6 +224,11 @@ export function useLaunchConnections({
     const accounts: Partial<Record<ConnectionHarness, readonly PickerAccount[]>> = {
       antigravity: [{ id: "google", label: "Google" }],
       copilot: [{ id: "github", label: "GitHub" }],
+      opencode: !cloud ? machine?.openCode?.map((row, index) => ({
+        id: row.id, source: row.providerId, isDefault: row.active,
+        label: streamerMode ? `Account ${index + 1}` : row.label || row.providerId,
+        signedIn: row.active && (row.kind !== "cloud" || row.cloud?.readiness.state === "ready"),
+      })) : undefined,
     };
     for (const provider of ACCOUNT_PROVIDERS) {
       const rows = machine?.accounts[provider];
@@ -248,6 +260,11 @@ export function useLaunchConnections({
       ...(error ? { error } : {}),
     });
     choices.consoleModels = consoleModels;
+    if (readKey && !cloud && !machine?.openCode && isAdeAvailable(window.ade?.ai?.opencodeAccounts)) {
+      choices.openCodeAccountBlock = machine
+        ? { kind: "missing", reason: "Couldn’t read OpenCode accounts. Try again." }
+        : { kind: "checking", reason: "Checking OpenCode accounts…" };
+    }
     // Neither flag is a preferences error. API connections and each list
     // that did answer remain usable, including during a machine-only retry.
     if (readKey && !machine) return { ...choices, machineRead: { status: "pending" } };

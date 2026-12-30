@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { isFreeModel } from "../../../../shared/freeModels";
 import type { ModelDescriptor } from "../../../../shared/modelRegistry";
 import { openCodeConsoleModelSource, OPENCODE_API_CONNECTION_PROVIDER_PREFIX } from "../../../../shared/apiConnections";
 import {
@@ -128,6 +129,9 @@ export function useConnectionSources(connections: ModelPickerConnections | null,
       if (login) return withPickerConnection(model, login);
     }
     const connection = providerId ? openCodeByProvider.get(providerId) : undefined;
+    if (!connection && connections?.openCodeAccountBlock && !isFreeModel(model) && !model.authTypes.includes("local")) {
+      return { ...model, pickerBlock: connections.openCodeAccountBlock } as PickerModelRow;
+    }
     return connection ? { ...model, pickerConnection: connection, pickerRowKey: model.id } as PickerModelRow : model;
   }, [chosen, connections, nativePlan, openCodeByProvider, value]);
 

@@ -122,7 +122,8 @@ the sign-in of the terminal's machine by its pin, and a row that reads
   waiting. Read before launch: Claude, Codex, Droid, Muse, Qwen, Kimi, Grok,
   Copilot, Devin, Antigravity. Not read: Cursor (its login lives in its own
   credential store), Pi (any key, local model or `models.json` works) and
-  OpenCode (it opens on its free models signed out, so it is never held).
+  OpenCode (Zen Free works signed out). [OpenCode terminal attachment](README.md#opencode-cli-attach-to-ades-server)
+  checks the selected account or key separately.
 - *After it starts*, the startup output is read for 90 s, until the first
   message goes in or the person types, for each CLI's signed-out screen
   (`SIGNED_OUT_SCREENS`, from the pinned builds' strings and captures), and

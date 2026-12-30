@@ -10,15 +10,26 @@ import { ownComputersOf, type ComputerRead, type SignInComputer } from "./comput
 import type { ProviderDescriptor } from "./types";
 
 /**
- * Providers that use the machine-first Settings page (top computer strip:
- * This computer, each own computer, and DAEX Cloud). Only Claude and Codex
- * (`isProviderInstanceProvider`) hold multiple local config-home accounts;
- * Antigravity and Copilot use the same shell with their own sign-in panels.
+ * Machine-first providers with a native API key of their own. Only Claude and
+ * Codex (`isProviderInstanceProvider`) hold multiple local config-home
+ * accounts; Antigravity and Copilot have their own sign-in panels.
  */
 export type MachineFirstSettingsProvider = ProviderInstanceProvider | "antigravity" | "copilot";
 
 export function isMachineFirstSettingsProvider(id: string | null | undefined): id is MachineFirstSettingsProvider {
   return isProviderInstanceProvider(id) || id === "antigravity" || id === "copilot";
+}
+
+/**
+ * Every provider on the machine-first Settings page (top computer strip: This
+ * computer, each own computer, and DAEX Cloud). OpenCode is one of them, but it
+ * has no key slot of its own: its keys are API connections, or belong to one
+ * model provider inside it.
+ */
+export type MachineFirstPageProvider = MachineFirstSettingsProvider | "opencode";
+
+export function isMachineFirstPageProvider(id: string | null | undefined): id is MachineFirstPageProvider {
+  return isMachineFirstSettingsProvider(id) || id === "opencode";
 }
 
 /** Claude and Codex are the only providers that hold more than one local login, so they are the only ones with account cards. */

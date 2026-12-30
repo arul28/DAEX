@@ -61,9 +61,11 @@ import { DAEX_CLOUD_WHERE_KEY, WHERE_AS_BEFORE_KEY, intersectWhereScopes, whereA
 import { encryptedKeyRevision, linkedKeyScope, readNativeKeySources, withinKeyScope } from "./nativeKeySources";
 import { sameNativeKey, type NativeKeySource } from "../../desktop/src/shared/nativeKeyLink";
 import {
-  ANTIGRAVITY_LOGIN_CARRY_RETIRED, CLAUDE_PASS_RETIRED, CODEX_LOGIN_CARRY_RETIRED, COPILOT_LOGIN_CARRY_RETIRED, PROXY_LOGIN_CARRY_RETIRED,
+  ANTIGRAVITY_LOGIN_CARRY_RETIRED, CLAUDE_PASS_RETIRED, CODEX_LOGIN_CARRY_RETIRED,
+  COPILOT_LOGIN_CARRY_RETIRED, OPENCODE_LOGIN_CARRY_RETIRED, PROXY_LOGIN_CARRY_RETIRED,
   copilotCloudKeyScope, isLegacyCopilotMirror, parseCloudSignIn,
-  isRetiredAntigravitySignIn, isRetiredClaudeSignIn, isRetiredCodexSignIn, isRetiredCopilotSignIn, isRetiredLoginCopy, isRetiredProxySignIn,
+  isRetiredAntigravitySignIn, isRetiredClaudeSignIn, isRetiredCodexSignIn,
+  isRetiredCopilotSignIn, isRetiredLoginCopy, isRetiredOpenCodeSignIn, isRetiredProxySignIn,
 } from "../../desktop/src/shared/cloudSignIns";
 import { reportRelayFailure } from "./sentry";
 import {
@@ -370,6 +372,7 @@ function checkWriteItem(value: unknown): ItemVerdict {
   if (isRetiredAntigravitySignIn(kind, key)) return { ok: false, reason: ANTIGRAVITY_LOGIN_CARRY_RETIRED };
   if (isRetiredCodexSignIn(kind, key)) return { ok: false, reason: CODEX_LOGIN_CARRY_RETIRED };
   if (isRetiredCopilotSignIn(kind, key)) return { ok: false, reason: COPILOT_LOGIN_CARRY_RETIRED };
+  if (isRetiredOpenCodeSignIn(kind, key)) return { ok: false, reason: OPENCODE_LOGIN_CARRY_RETIRED };
   if (isRetiredProxySignIn(kind, key)) return { ok: false, reason: PROXY_LOGIN_CARRY_RETIRED };
   let plaintext = typeof value.value === "string" ? value.value : "";
   if (!plaintext) return { ok: false, reason: "empty value" };
@@ -634,7 +637,8 @@ async function handleKeysRead(env: VaultEnv, userId: string, url: URL): Promise<
     .all<{ item_kind: string; item_key: string; updated_at: string }>();
   return json({
     ok: true,
-    items: rows.results.map((row) => ({ scope, kind: row.item_kind, key: row.item_key, updatedAt: row.updated_at })),
+    items: rows.results.filter((row) => !isRetiredOpenCodeSignIn(row.item_kind, row.item_key))
+      .map((row) => ({ scope, kind: row.item_kind, key: row.item_key, updatedAt: row.updated_at })),
   });
 }
 
@@ -1144,6 +1148,9 @@ async function handleWhereWrite(request: Request, env: VaultEnv, userId: string)
     }
     if (change.kind === "end" && !isProviderLogin) {
       return json({ ok: false, error: "invalid item" }, { status: 400 });
+    }
+    if (isRetiredOpenCodeSignIn(kind, key)) {
+      return json({ ok: false, error: OPENCODE_LOGIN_CARRY_RETIRED }, { status: 400 });
     }
     refs.push({ scope, kind, key });
   }

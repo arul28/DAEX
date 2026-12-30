@@ -5677,7 +5677,7 @@ describe("ADE Cloud account data and event wakes", () => {
   const vaultRows = [
     { scope: "all", kind: "provider_api_key", key: "anthropic", value: "sk-ant-secret-value", updatedAt: "2026-11-01T00:00:00.000Z" },
     { scope: "all", kind: "secret", key: "mcp/github/env/GITHUB_TOKEN", value: "ghp_secret_value", updatedAt: "2026-11-01T00:00:00.000Z" },
-    ...["antigravity/0123456789ab.default", "grok/0123456789ab.default", "antigravity/b.business", "codex/a.base", "claude/a.base", "claude-pass/0123456789ab", "proxy/a.base"]
+    ...["antigravity/0123456789ab.default", "grok/0123456789ab.default", "antigravity/b.business", "codex/a.base", "opencode/0123456789ab.base", "claude/a.base", "claude-pass/0123456789ab", "proxy/a.base"]
       .map((key) => ({ scope: "all", kind: "provider_login", key, value: "login-secret", updatedAt: "2026-11-01T00:00:00.000Z" })),
   ];
 
@@ -5718,15 +5718,16 @@ describe("ADE Cloud account data and event wakes", () => {
   );
 
   // An unreadable providerLogins.cloud setting names no sign-ins.
-  it.each<[string, Response | Row | null, Row | undefined]>([
+  it.each<[string, Response | Row | null, Row | undefined, boolean?]>([
     ["never set: every carried sign-in on", null, { enabled: true, providers: { grok: true } }],
+    ["legacy pick from a full vault read", { inUse: { opencode: "opencode/0123456789ab.base" } }, { enabled: true, providers: { grok: true } }, false],
     ["one provider's key switched off", { off: ["grok/0123456789ab.default"] }, { enabled: true, providers: {} }],
     ["all switched off", { enabled: false }, { enabled: false, providers: { grok: true } }],
     ["unreadable", new Response("{}", { status: 500 }), undefined],
     ["on a later page", new Response(JSON.stringify({ settings: [], truncated: true }), { status: 200 }), undefined],
-  ])("a carried sign-in's switch for DAEX Cloud, setting %s", async (_label, setting, carriedOn) => {
+  ])("a carried sign-in's switch for DAEX Cloud, setting %s", async (_label, setting, carriedOn, narrow = true) => {
     seedAccount(harness, OWNER);
-    withRelay(true, setting);
+    withRelay(narrow, setting);
     const response = await harness.send(OWNER, "GET", "/cloud/sign-ins");
     expect(response.status).toBe(200);
     const body = (await response.json()) as { carried?: Row; carriedOn?: Row };

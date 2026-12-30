@@ -68,7 +68,7 @@ export function createOwnerRenewal(args: {
   let renewals = 0;
 
   function dueAt(target: OwnerRenewTarget): number | null {
-    if (target.provider === "codex" || target.provider === "antigravity" || target.provider === "claude" || target.provider === "proxy") return null;
+    if (target.provider === "codex" || target.provider === "opencode" || target.provider === "antigravity" || target.provider === "claude" || target.provider === "proxy") return null;
     const ahead = args.renewer.aheadMs[target.provider];
     if (!ahead) return null;
     const tried = tries.get(target.key);
@@ -82,7 +82,7 @@ export function createOwnerRenewal(args: {
   async function fire(key: string): Promise<void> {
     const planned = timers.get(key);
     if (!planned) return;
-    // A due time past setTimeout's limit (a 30-day OpenCode login) wakes early: wait again, never a try.
+    // A due time past setTimeout's limit wakes early: wait again, never a try.
     if (planned.dueAt - args.now() > 1_000) {
       arm(key, planned.dueAt, planned.target);
       return;

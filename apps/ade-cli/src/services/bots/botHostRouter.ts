@@ -867,6 +867,9 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
    * ignored: the call always lands on this scout's never-ending chat.
    */
   const runChatMethod = async (botId: BotId, host: LocalHost, name: string, args: Record<string, unknown>, caller: LocalCaller): Promise<unknown> => {
+    if (Object.hasOwn(args, "openCodeReconnect")) {
+      throw new BotCallError("OpenCode reconnect is available for project chats only.", "policy_refused", "policy");
+    }
     const chat = host.chat;
     switch (name) {
       case "list":

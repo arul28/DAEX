@@ -96,7 +96,7 @@ import {
   readPersistedChatRecord,
   type DeletedChatReopenSource,
 } from "./deletedChats";
-import { discardKeptChatFiles, findKeptChatTranscript, keepDeletedChatFiles } from "./deletedChatFiles";
+import { discardKeptChatFiles, findKeptChatTranscript, keepDeletedChatFiles, keptChatRecordPath } from "./deletedChatFiles";
 import { agentCliDisplayName, agentCliRowTitle, createCliSessionLifecycle, isTrackedAgentCliRow, trackedCliIdentity, type CliSessionLifecycle } from "./cliSessionLifecycle";
 import { cliSessionRoute, readCliSessionRoute, type CliSessionRoute } from "../../../shared/cliSessionRoute";
 import {
@@ -2120,6 +2120,7 @@ import {
 import type { OpenCodeEvent } from "@opencode/client";
 import {
   adeOpenCodeMode,
+  assertOpenCodeAgentAllowed,
   buildOpenCodeConfig,
   openCodeAgentFor,
   openCodeSessionRulesFor,
@@ -2129,6 +2130,10 @@ import {
   type DiscoveredLocalModelEntry,
   type OpenCodeAgentProfile,
 } from "../opencode/openCodeConfig";
+import { confirmedOpenCodeReconnect, openCodeChatRecovery } from "../opencode/openCodeChatRecovery";
+import { OpenCodeConsoleKeyUnavailableError, assertOpenCodeLocalAccountReady, matchingOpenCodePin, openCodeLaunchPin, persistedOpenCodePin, resolveOpenCodeLaunchBinding, type OpenCodeLaunchPin } from "../opencode/openCodeLaunchBinding";
+import { isOpenCodeHouseProvider } from "../../../shared/opencodeProviders";
+import { assertOpenCodeAccountStable } from "../opencode/openCodeAccountGuard";
 import { acquireOpenCodeServer, releaseUnusedOpenCodeServers } from "../opencode/openCodeServer";
 import { isOpenCodeProcessAlive, killOpenCodeShellProcessTree } from "../opencode/openCodeServerOrphans";
 import {
@@ -2146,6 +2151,8 @@ import {
   openCodePromptFiles,
   openCodeSessionEnvironment,
   OpenCodeSessionInPersonalStoreError,
+  lookupOpenCodeChatSession,
+  OpenCodeResumeUnavailableError,
   startOpenCodeChatSession,
   type OpenCodeModelRef,
   type OpenCodeSessionHandle,
@@ -3784,7 +3791,7 @@ function chatPayerFields(source?: Pick<AgentChatSession,
   };
 }
 
-type PersistedChatState = {
+type PersistedChatState = OpenCodeLaunchPin & {
   mcpGapsTold?: string;
   deferredChildNotes?: DeferredChildNote[];
   version: 1 | 2;
@@ -5604,6 +5611,8 @@ type OpenCodeInboxRow = QueuedSteer & {
 type OpenCodeRuntime = {
   kind: "opencode";
   handle: OpenCodeSessionHandle;
+  /** The isolated paid server is configured for exactly this model, even if the TUI changes it. */
+  consoleModelId?: string;
   /** Execution may finish before the server returns the prompt's rewind point. */
   pendingPromptAdmissions: Set<{ turnId: string }>;
   /** When the last usage limit lifts (OpenCode's `retryAfterMs`), for auto-continue. */
@@ -7502,7 +7511,7 @@ type ManagedChatSession = {
   draftWarm?: boolean;
   /** What a draft's provider started without, told when the draft becomes a chat. */
   draftMcpGaps?: readonly string[];
-  session: AgentChatSession;
+  session: AgentChatSession & OpenCodeLaunchPin;
   transcriptPath: string;
   /** Bytes in this chat's dedicated transcript (on disk at load, plus lines queued since). */
   transcriptBytesWritten: number;
@@ -28007,6 +28016,7 @@ export function createAgentChatService(args: {
     const personal = isPersonalSession(managed.session);
     const lease = await acquireOpenCodeServer({
       profile: personal ? PERSONAL_OPENCODE_PROFILE : sharedOpenCodeProfileFor(projectConfigService.get().effective),
+      oneOff: options.stopIfUnused,
       // A server this starts must have ADE's agents and providers, or a later
       // lease that only reuses it (terminal, inventory) finds none.
       config: buildOpenCodeConfig({
@@ -28026,11 +28036,52 @@ export function createAgentChatService(args: {
     }
   };
 
+  const reconnectingOpenCode = new Set<string>();
+  const recoveryFor = ({ session }: ManagedChatSession) =>
+    openCodeChatRecovery(session.provider, session.modelId, session);
+
+  function assertOpenCodeSendReady(managed: ManagedChatSession): void {
+    if (reconnectingOpenCode.has(managed.session.id)) {
+      throw new AdeExpectedError("Wait for OpenCode to reconnect, then send again.", "user");
+    }
+    const recovery = recoveryFor(managed);
+    if (!recovery || recovery.state === "connected") return;
+    throw new AdeExpectedError(recovery.state === "fork"
+      ? "OpenCode couldn’t resume this chat. Fork with context to continue."
+      : "Reconnect this chat with an OpenCode Console key before sending.", "user");
+  }
+
+  function publishOpenCodeRecovery(managed: ManagedChatSession): AgentChatSession {
+    const openCodeRecovery = recoveryFor(managed);
+    persistChatState(managed);
+    emitTransientChatEnvelope(managed.session.id, { type: "session_meta_updated", openCodeRecovery: openCodeRecovery ?? null });
+    return { ...managed.session, openCodeRecovery };
+  }
+
+  function openCodeTranscriptIsEmpty(managed: ManagedChatSession): boolean {
+    return buildTranscriptReplayDocument(readTranscriptEnvelopes(managed, { includeBuffered: true })).turnCount === 0;
+  }
+
+  function noteOpenCodeRecoveryFailure(managed: ManagedChatSession, error: unknown): void {
+    const status = recoveryFor(managed);
+    if (!status || status.state !== "connected") return;
+    if (error instanceof OpenCodeResumeUnavailableError || error instanceof OpenCodeSessionInPersonalStoreError) {
+      // A failed start may have saved a native id before the first turn.
+      // Recheck its absence during explicit reconnect. There is nothing to fork.
+      managed.session.openCodeRecoveryHold = error instanceof OpenCodeResumeUnavailableError && openCodeTranscriptIsEmpty(managed)
+        ? "reconnect" : "fork";
+    } else if (error instanceof OpenCodeConsoleKeyUnavailableError) {
+      managed.session.openCodeRecoveryHold = "reconnect";
+    } else return;
+    publishOpenCodeRecovery(managed);
+  }
+
   function openCodeResumeId(managed: ManagedChatSession, savedId?: string | null) {
     return managed.runtimeInvalidated ? undefined : managed.seededProviderSessionId ?? savedId ?? undefined;
   }
 
   const startOpenCodeSessionRuntime = async (managed: ManagedChatSession): Promise<"handled" | "fallthrough"> => {
+    assertOpenCodeSendReady(managed);
     const modelId = managed.session.modelId;
     // A cold start must never send a pinned route to a default server or
     // use a newer key just because its registry ID has stayed the same.
@@ -28153,9 +28204,13 @@ export function createAgentChatService(args: {
       freeModelsRegistration = runsAdeFreeModel && freeModelsRelay
         ? await freeModelsRelay.register(managed.session.id)
         : null;
-      const sessionProviders = openCodePresetProviders || freeModelsRegistration
+      const boundProviders = await resolveOpenCodeLaunchBinding({
+        model, pin: managed.session, sessionId: managed.session.id, forNewSession: false,
+      });
+      const sessionProviders = boundProviders || openCodePresetProviders || freeModelsRegistration
         ? {
           ...openCodePresetProviders,
+          ...boundProviders,
           ...(freeModelsRegistration
             ? { [ADE_FREE_OPENCODE_PROVIDER_ID]: adeFreeOpenCodeProviderBlock(freeModelsRegistration) }
             : {}),
@@ -28166,7 +28221,8 @@ export function createAgentChatService(args: {
         config: {
           projectConfig: configSnapshot.effective,
           discoveredLocalModels,
-          isolated: openCodeIsolatedConfig,
+          isolated: openCodeIsolatedConfig || Boolean(boundProviders || managed.session.openCodeSelection),
+          nativeAccount: managed.session.openCodeSelection?.id.startsWith("account:") ? managed.session.openCodeSelection : undefined,
           personal: isPersonalSession(managed.session),
           // A preset's provider block, and an ADE Free Model's, is resolved
           // per chat and merged last, so it changes this session only (and
@@ -28181,6 +28237,8 @@ export function createAgentChatService(args: {
         permissions: openCodeSessionRulesFor(permMode, { images: providerMakesImages("opencode") }),
         title: manualSessionTitleForRuntime(managed),
         sessionId: openCodeResumeId(managed, persisted?.providerSessionId),
+        requireExistingSession: Boolean(recoveryFor(managed) &&
+          (managed.session.openCodeResumeRequired || openCodeResumeId(managed, persisted?.providerSessionId))),
         instructions,
         // The same shell environment every other provider's agent gets, so `ade`
         // resolves and knows which chat, lane, and workspace it acts for.
@@ -28188,12 +28246,24 @@ export function createAgentChatService(args: {
         ownerKind: "chat",
         ownerId: managed.session.id,
         // Teardown ends the relay key and the tool servers this config holds.
-        stopServerOnClose: Boolean(freeModelsRegistration) || opencodeMcpLeases.length > 0,
+        stopServerOnClose: Boolean(freeModelsRegistration || boundProviders) || opencodeMcpLeases.length > 0,
         logger,
       });
+      const choice = managed.session.openCodeSelection;
+      try {
+        if (choice?.id.startsWith("account:")) {
+          assertOpenCodeLocalAccountReady({ providerID: model.providerID, openCodeSelection: choice });
+        } else if (!isOpenCodeHouseProvider(model.providerID)) {
+          assertOpenCodeAccountStable(model.providerID);
+        }
+      } catch (error) {
+        handle.close();
+        throw error;
+      }
     } catch (error) {
       freeModelsRegistration?.release();
       closeHttpMcpServers(managed);
+      noteOpenCodeRecoveryFailure(managed, error);
       throw error;
     }
     adoptRuntimeSessionTitle(managed, handle.initialTitle, "opencode_session_create");
@@ -28230,6 +28300,7 @@ export function createAgentChatService(args: {
     const runtime: OpenCodeRuntime = {
       kind: "opencode",
       handle,
+      ...(managed.session.openCodeSelection?.id.startsWith("api:") ? { consoleModelId: model.id } : {}),
       pendingPromptAdmissions: new Set(),
       busy: false,
       activeTurn: null,
@@ -29640,6 +29711,8 @@ export function createAgentChatService(args: {
     session.presetId ?? null,
     session.reasoningEffort ?? null,
     session.fellBackToModelId ?? null,
+    session.provider === "opencode" && !!session.credentialId,
+    session.provider === "opencode" && !!session.fastMode,
   ]);
 
   /**
@@ -29665,6 +29738,7 @@ export function createAgentChatService(args: {
       presetId: session.presetId ?? null,
       reasoningEffort: session.reasoningEffort ?? null,
       fellBackToModelId: session.fellBackToModelId ?? null,
+      openCodeRecovery: recoveryFor(managed) ?? null,
     });
   };
 
@@ -30063,6 +30137,7 @@ export function createAgentChatService(args: {
       ...(!isConnectionRoute(persistedPresetId) && persistedCredentialId ? { credentialId: persistedCredentialId } : {}),
       ...chatConnectionReceipt(managed.session),
       ...(managed.openingKeyVersion ? { openingKeyVersion: managed.openingKeyVersion } : {}),
+      ...persistedOpenCodePin(managed.session),
       ...(managed.runtime?.kind === "pi" && !managed.runtimeInvalidated
         ? {
             ...(managed.runtime.sdk.sessionId ? { piSessionId: managed.runtime.sdk.sessionId } : {}),
@@ -30547,11 +30622,13 @@ export function createAgentChatService(args: {
         || record.connectionKeyVersion !== undefined || record.openingKeyVersion !== undefined));
       const model = exactModel ? String(record.model ?? "") : String(record.model ?? "").trim();
       const storedModelId = typeof record.modelId === "string" ? (exactModel ? record.modelId : record.modelId.trim()) : "";
+      const paidOpenCodeId = provider === "opencode" && !exactModel
+        ? openCodeChatRecovery(provider, storedModelId || model, undefined)?.modelId : undefined;
       const modelId = exactModel
         ? storedModelId || model
-        : storedModelId.length
+        : paidOpenCodeId ?? (storedModelId.length
           ? (getModelById(storedModelId) ?? resolveModelAlias(storedModelId))?.id
-          : resolveModelIdFromStoredValue(model, provider);
+          : resolveModelIdFromStoredValue(model, provider));
       const modelHandoffHistory = normalizeModelHandoffHistory(record.modelHandoffHistory);
       const sessionProfile = normalizeSessionProfile(record.sessionProfile);
       const reasoningEffort = normalizeReasoningEffort(record.reasoningEffort);
@@ -30983,6 +31060,7 @@ export function createAgentChatService(args: {
         ...(invalidConnectionReceipt ? { invalidConnectionReceipt: true as const } : {}),
         ...(typeof record.openingKeyVersion === "string" && record.openingKeyVersion
           ? { openingKeyVersion: record.openingKeyVersion } : {}),
+        ...persistedOpenCodePin(record),
         ...(piSessionId ? { piSessionId } : {}),
         ...(piSessionFile ? { piSessionFile } : {}),
         ...(piProfileId ? { piProfileId } : {}),
@@ -43313,6 +43391,7 @@ export function createAgentChatService(args: {
         ...(persisted?.copilotAutoTier ? { copilotAutoTier: persisted.copilotAutoTier } : {}),
         ...chatPayerFields(persisted),
         ...(persisted?.githubUserId ? { githubUserId: persisted.githubUserId } : {}),
+        ...persistedOpenCodePin(persisted),
         ...(persisted?.piProfileId ? { piProfileId: persisted.piProfileId } : {}),
         ...(persisted?.piProviderId ? { piProviderId: persisted.piProviderId } : {}),
         ...(persisted?.piModelId ? { piModelId: persisted.piModelId } : {}),
@@ -54917,7 +54996,11 @@ export function createAgentChatService(args: {
         ...(doneUsage ? { usage: doneUsage.usage } : {}),
         ...doneCost,
         ...(servedModel ? { servedModel } : {}),
-        account: turnUsageAccounts.openCode(managed, served?.providerID || turn.requestedModel.providerID),
+        account: turnUsageAccounts.openCode(
+          managed,
+          served?.providerID || turn.requestedModel.providerID,
+          served?.modelID || turn.requestedModel.modelID,
+        ),
       });
       void computeHeadShaBestEffort(resolveManagedExecutionLaneId(managed))
         .then((endSha) => {
@@ -56118,6 +56201,7 @@ export function createAgentChatService(args: {
       onBackendDispatched?: () => void;
     },
   ): Promise<void> => {
+    assertOpenCodeSendReady(managed);
     const runtimeKind = managed.runtime?.kind;
     if (runtimeKind === "claude" || managed.session.provider === "claude") {
       ensureClaudeSessionRuntime(managed);
@@ -56228,6 +56312,18 @@ export function createAgentChatService(args: {
       let pendingZenRetry: { nextDescriptor: ModelDescriptor; reason: OpenCodeZenFallbackReason } | null = null;
       const canZenRetry = Boolean(triedZenModelIds && triedZenModelIds.size <= OPENCODE_ZEN_MAX_AUTO_FALLBACKS_PER_TURN);
       const model = openCodeModelRefFor(managed, runtime.modelDescriptor);
+      try {
+        await resolveOpenCodeLaunchBinding({
+          model, pin: managed.session, sessionId: managed.session.id, forNewSession: false,
+        });
+      } catch (error) {
+        if (managed.runtime === runtime) noteOpenCodeRecoveryFailure(managed, error);
+        throw error;
+      }
+      assertOpenCodeSendReady(managed);
+      if (managed.runtime !== runtime || (runtime.consoleModelId && runtime.consoleModelId !== model.id)) {
+        throw new AdeExpectedError("The OpenCode model changed while preparing this message. Send it again.", "user");
+      }
       // Registered before the prompt goes out: OpenCode can report the execution
       // started (and even finished) before the prompt request returns.
       const turn = beginOpenCodeTurn(managed, runtime, {
@@ -56277,8 +56373,9 @@ export function createAgentChatService(args: {
         // Agent (permissions), session rules, and model (with the effort/Fast
         // variant) live on the OpenCode session. They are checked against the
         // server each turn, not a cache: another surface may have changed them.
-        const agent = openCodeAgentFor(runtime.permissionMode);
         const current = await client.session.get({ sessionID });
+        const agent = openCodeAgentFor(runtime.permissionMode);
+        assertOpenCodeAgentAllowed(runtime.handle.isolated, agent);
         await applyOpenCodeSessionMode(client, current, {
           agent,
           model,
@@ -73454,7 +73551,9 @@ export function createAgentChatService(args: {
     };
   })();
 
-  type AgentChatCreateInternalArgs = AgentChatCreateArgs & {
+  type AgentChatCreateInternalArgs = AgentChatCreateArgs & OpenCodeLaunchPin & {
+    /** A recovery fork must still match the exact model approved before creation. */
+    confirmedOpenCodeModelId?: string;
     deferProviderWarmup?: boolean;
     idempotencyKey?: string;
     /**
@@ -73624,6 +73723,7 @@ export function createAgentChatService(args: {
   };
 
   const createSessionInternal = async ({
+    confirmedOpenCodeModelId,
     laneId,
     provider,
     model,
@@ -73649,10 +73749,14 @@ export function createAgentChatService(args: {
     presetId: requestedPresetId,
     presetSnapshot: requestedPresetSnapshot,
     credentialId: requestedCredentialId,
+    openCodeSelection,
+    openCodePinInvalid,
+    openCodeRecoveryHold,
+    openCodeResumeRequired,
+    openCodeReconnectedAt,
+    connectionKeyVersion,
     githubUserId: requestedGithubUserId,
     disableAutomaticApiKey,
-    connectionKeyVersion,
-    openCodeSelection,
     cloudKeyVersion,
     piProfileId: requestedPiProfileId,
     piProviderId: requestedPiProviderId,
@@ -73708,6 +73812,8 @@ export function createAgentChatService(args: {
   /** Wall-clock ms at each step, for `agent_chat.create_timing`. */
   steps?: Record<string, number>,
   recheckHandoff?: HandoffTargetCheck,
+  /** History imports do not launch a turn. Never accept this flag from a client payload. */
+  restoringOpenCodeHistory = false,
   ): Promise<AgentChatSession> => {
     const markStep = (name: string) => {
       if (steps) steps[name] = Date.now();
@@ -73809,7 +73915,8 @@ export function createAgentChatService(args: {
     if (openCodeSelection !== undefined && (requestedPresetSnapshot || cloudKeyVersion !== undefined)) {
       throw new AdeExpectedError("Choose one OpenCode connection for this chat.", "user");
     }
-    const recheckOpenCode = openCodeSelection === undefined ? undefined : await assertNewSessionConnection({
+    const importingOpenCode = restoringOpenCodeHistory && provider === "opencode" && !trimmedPresetId && !requestedCredentialId;
+    const recheckOpenCode = importingOpenCode ? () => {} : openCodeSelection === undefined ? undefined : await assertNewSessionConnection({
       mode: "chat", provider, model, modelId, presetId: requestedPresetId,
       credentialId: requestedCredentialId, instanceId: requestedInstanceId,
       openCodeSelection, keyVersion: connectionKeyVersion, machineKey: args.getLocalMachineKey?.(),
@@ -74044,6 +74151,13 @@ export function createAgentChatService(args: {
       );
     }
 
+    const openCodePin = (restoringOpenCodeHistory ? persistedOpenCodePin : openCodeLaunchPin)({
+      openCodeSelection, openCodePinInvalid, connectionKeyVersion,
+      openCodeRecoveryHold, openCodeResumeRequired, openCodeReconnectedAt,
+    });
+    if (openCodeSelection && (effectiveProvider !== "opencode" || trimmedPresetId || requestedCredentialId?.trim())) {
+      throw new AdeExpectedError("Choose a single OpenCode connection for this chat.", "user");
+    }
     let effectiveCredentialId = requestedCredentialId?.trim() ?? "";
     const selectedEndpoint = effectiveProvider === "opencode" ? apiConnectionModel(resolvedModelId || normalizedModel) : null;
     if (openCodeSelection && (effectiveProvider !== "opencode" || selectedEndpoint
@@ -74135,6 +74249,7 @@ export function createAgentChatService(args: {
         || existing.session.openCodeSelection?.id !== openCodeSelection?.id
         || existing.session.openCodeSelection?.source !== openCodeSelection?.source
         || (requestedInstanceId?.trim() && newChatAccountId(effectiveProvider, requestedInstanceId) !== existing.session.instanceId)
+        || JSON.stringify(persistedOpenCodePin(existing.session)) !== JSON.stringify(openCodePin)
       ) {
         throw new Error("This replay key is already associated with a different chat.");
       }
@@ -74193,6 +74308,30 @@ export function createAgentChatService(args: {
     // a fast service tier; runtime request builders decide whether to send it.
     // The account gate wins: a forbidden Fast is never stored on a new session.
     const initialFastMode = requestedFastMode === true && fastModeAllowed();
+    if (confirmedOpenCodeModelId && (effectiveProvider !== "opencode" || !openCodeSelection)) {
+      throw new AdeExpectedError("The chat model changed. Choose the OpenCode key again.", "user");
+    }
+    // Check the same model the first turn will send, including its default
+    // effort and Fast sibling. A paid model always requires an explicit pin.
+    if (effectiveProvider === "opencode" && !restoringOpenCodeHistory) {
+      const selected = resolvedDescriptor ?? getModelById(normalizedModel);
+      if (selected) {
+        const model = resolveOpenCodeModelRef(selected);
+        if (openCodeSelection || isOpenCodeHouseProvider(model.providerID.toLowerCase())) {
+          const fast = resolveOpenCodeFastEffortSelection(selected, {
+            fastMode: initialFastMode, reasoningEffort: normalizedReasoningEffort,
+          });
+          if (confirmedOpenCodeModelId && encodeOpenCodeRegistryId(model.providerID, fast.modelId ?? model.id) !== confirmedOpenCodeModelId) {
+            throw new AdeExpectedError("The chat model changed. Choose the OpenCode key again.", "user");
+          }
+          await resolveOpenCodeLaunchBinding({
+            model: { ...model, id: fast.modelId ?? model.id }, pin: openCodePin, sessionId, forNewSession: true,
+          });
+        }
+      } else if (openCodeSelection) {
+        throw new AdeExpectedError("Choose a model for this OpenCode connection.", "user");
+      }
+    }
     const initialCursorCloudServiceTier = effectiveProvider === "cursor"
       ? normalizeCursorCloudServiceTier(requestedCursorCloudServiceTier)
       : undefined;
@@ -74663,6 +74802,7 @@ export function createAgentChatService(args: {
         laneId,
         provider: effectiveProvider,
         model: normalizedModel,
+        ...openCodePin,
         ...(resolvedModelId ? { modelId: resolvedModelId } : {}),
         // Only Claude and Codex have accounts; an id sent for any other
         // provider is dropped rather than persisted as a pointer nothing will
@@ -75906,6 +76046,9 @@ export function createAgentChatService(args: {
   const handoffSession = async (args: AgentChatHandoffArgs): Promise<AgentChatHandoffResult> => {
     const targetConnection = parseHandoffConnection(args);
     if (targetConnection) args = { ...args, targetConnection };
+    if (args.openCodeReconnect !== undefined && (args.mode !== "fork" || isTrackedAgentCliSession(args.sourceSessionId))) {
+      throw new AdeExpectedError("Fork an OpenCode chat to continue with its saved conversation.", "user");
+    }
     const cliSource = sessionService.get(typeof args.sourceSessionId === "string" ? args.sourceSessionId.trim() : "");
     if (cliSource?.toolType === "t3-chat") throw new AdeExpectedError("T3 Code history is read-only.", "user");
     if (cliSource && isTrackedAgentCliRow(cliSource)) return handoffCliOnce(args, cliSource);
@@ -75976,13 +76119,17 @@ export function createAgentChatService(args: {
       recheckTarget();
       if (directTargetId === sourcePresetId) await prepareSessionLaunch(managed);
     }
+    // A Fast sibling need not be in the picker as a standalone model. Rebuild
+    // it from the saved base and verify the actual target again at creation.
+    const recoveryFork = args.openCodeReconnect !== undefined;
+    const baseId = recoveryFork ? managed.session.modelId ?? targetId : targetId;
     let targetDescriptor = directTargetId ? connectionDescriptor(directTargetId, targetId)
-      : getModelById(targetId) ?? resolveModelAlias(targetId);
+      : getModelById(baseId) ?? resolveModelAlias(baseId);
     if (!targetDescriptor && !directTargetId) {
       // OpenCode / DAEX Free Models may not be hydrated on a freshly started
       // brain yet; refresh once before rejecting the requested model (`ADE-DESKTOP-KD`).
       await refreshOpenCodeModelsForLaunch();
-      targetDescriptor = getModelById(targetId) ?? resolveModelAlias(targetId);
+      targetDescriptor = getModelById(baseId) ?? resolveModelAlias(baseId);
     }
     if (!targetDescriptor || targetDescriptor.deprecated) {
       throw new AdeExpectedError(`Unknown model '${targetId}'. ${unknownModelHint()}`, "user");
@@ -76023,6 +76170,16 @@ export function createAgentChatService(args: {
     }
     checkHandoffRoute();
     const sourceProvider = managed.session.provider;
+    if (!recoveryFork && targetProvider === "opencode" && targetId === managed.session.modelId) {
+      assertOpenCodeSendReady(managed);
+    }
+    if (recoveryFork) {
+      confirmedOpenCodeReconnect(recoveryFor(managed), args, true);
+      if (targetProvider !== "opencode" || targetDescriptor.id !== baseId || isUnattendedSession(managed.session, lookupChatAncestor)
+        || managed.session.sideChatParentSessionId || reconnectingOpenCode.has(sourceId)) {
+        throw new AdeExpectedError("Choose the same OpenCode model and a Console key for this fork.", "user");
+      }
+    }
     // "Fork from here": keep the conversation only through one finished turn.
     // Applies to both fork and brief handoffs. The latest turn is an ordinary
     // full handoff; an earlier turn cuts off later turns and artifacts. Native
@@ -76058,7 +76215,7 @@ export function createAgentChatService(args: {
     if (explicitCopilot && directTargetId) {
       throw new AdeExpectedError("Choose either a GitHub account or a direct API key for this handoff.", "user");
     }
-    const sameRouteFork = sameDirectRoute && !ended && handoffMode === "fork"
+    const sameRouteFork = sameDirectRoute && !recoveryFork && !ended && handoffMode === "fork"
       && (!explicitCopilot || managed.session.githubUserId === args.githubUserId)
       && !forkIntoDifferentLane
       && providerSupportsHandoffFork(sourceProvider)
@@ -76217,7 +76374,7 @@ export function createAgentChatService(args: {
         { ...compactReplayOptions(sourceId), differentLane: forkIntoDifferentLane },
       )
       : null;
-    if (ended && replayFit?.turnCount === 0) throw new Error("No saved conversation to fork.");
+    if ((ended || recoveryFork) && replayFit?.turnCount === 0) throw new Error("No saved conversation to fork.");
     // The header alone always fits, so an empty string is not the signal: a
     // replay that kept none of the conversation is.
     if (replayFit && replayFit.turnCount > 0 && replayFit.keptTurnCount === 0) {
@@ -76235,7 +76392,7 @@ export function createAgentChatService(args: {
     // chose Fast for the new chat. Inheriting the source chat's Fast made a
     // one-off Fast turn follow the work into every handoff, fork and
     // automation without anyone asking again.
-    const handoffFastMode = args.fastMode ?? args.codexFastMode ?? false;
+    const handoffFastMode = recoveryFork ? managed.session.fastMode === true : args.fastMode ?? args.codexFastMode ?? false;
     const handoffFastTier = handoffFastMode
       ? args.fastTier !== undefined
         ? args.fastTier === "ultrafast" ? "ultrafast" as const : null
@@ -76266,6 +76423,10 @@ export function createAgentChatService(args: {
       ...(forkInstanceId ? { instanceId: forkInstanceId } : {}),
       ...(forkPreset ? { presetId: forkPreset } : {}),
       ...(forkKey ? { credentialId: forkKey } : {}),
+      ...(recoveryFork
+        ? { ...confirmedOpenCodeReconnect(recoveryFor(managed), args, true), confirmedOpenCodeModelId: targetId, deferProviderWarmup: true }
+        : !forkPreset && !forkKey && targetProvider === "opencode" && managed.session.provider === targetProvider
+          ? matchingOpenCodePin(managed.session, resolveOpenCodeModelRef(targetDescriptor)) : {}),
       ...(forkGithubUserId != null ? { githubUserId: forkGithubUserId } : {}),
       sessionProfile: managed.session.sessionProfile,
       reasoningEffort: targetReasoningEffort,
@@ -76469,7 +76630,7 @@ export function createAgentChatService(args: {
           ? { autoTitleSeedOverride: buildBriefAutoTitleSeed(brief, handoffNote) }
           : {}),
       });
-    } else if (handoffMode === "fork" && keptEnvelopesForNaming.length) {
+    } else if (!recoveryFork && handoffMode === "fork" && keptEnvelopesForNaming.length) {
       void maybeAutoTitleForkProvisional(createdManaged, keptEnvelopesForNaming);
     }
 
@@ -76482,7 +76643,7 @@ export function createAgentChatService(args: {
     // transcript or forked the provider's own thread.
     markFeatureFound("handoff");
     return {
-      session: createdManaged.session,
+      session: recoveryFork ? { ...createdManaged.session, openCodeRecovery: recoveryFor(createdManaged) } : createdManaged.session,
       usedFallbackSummary: handoffMode === "brief" ? usedFallbackSummary : false,
       ...(replayForkDisclosure ? { replayFork: replayForkDisclosure } : {}),
       ...(laneNamingPrompt ? { laneNamingPrompt } : {}),
@@ -76532,6 +76693,13 @@ export function createAgentChatService(args: {
     activeTurnIdFor: (managed) => activeTurnIdForManaged(managed),
     hasLivePendingInput: (managed) => hasLivePendingInput(managed),
     instanceIdOf: (managed) => resolveSessionInstance(managed)?.id,
+    openCodePinForSideChat: (parent, modelId) => {
+      assertOpenCodeSendReady(parent);
+      if (!modelId || modelId === parent.session.modelId) return openCodeLaunchPin(parent.session);
+      const target = getModelById(modelId);
+      if (!target) throw unsupportedError(SIDE_CHAT_SAME_PROVIDER_MESSAGE);
+      return matchingOpenCodePin(parent.session, resolveOpenCodeModelRef(target));
+    },
     resolveSideChatModel: async (parent, modelId) => {
       if (parent.session.presetId) throw unsupportedError(SIDE_CHAT_PRESET_MODEL_MESSAGE);
       const { descriptor, nextProvider, nextModel } = await resolveRequestedModelSwitch(parent, modelId);
@@ -78966,13 +79134,12 @@ export function createAgentChatService(args: {
         const forked = await client.session.fork({ sessionID: imported.id });
         await client.session.move({ sessionID: forked.id, directory: args.destinationLanePath });
         return forked.id;
-      });
-      seedForkedProviderPointer(args.managed, { providerSessionId: forkedId });
+      }, { stopIfUnused: true });
+      // Reading history needs no payer. Bind the account or key on the first
+      // turn, once the user can resolve any missing or changed connection.
       if (args.managed.runtime?.kind === "opencode") teardownRuntime(args.managed, "shutdown");
-      await startOpenCodeSessionRuntime(args.managed);
-      if (args.managed.runtime?.kind !== "opencode") {
-        throw new Error("Unable to start the OpenCode runtime for the imported fork.");
-      }
+      args.managed.runtimeInvalidated = false;
+      seedForkedProviderPointer(args.managed, { providerSessionId: forkedId });
       sessionService.setResumeCommand(args.managed.session.id, `chat:opencode:${args.managed.session.id}`);
       persistChatState(args.managed);
       return;
@@ -79048,6 +79215,7 @@ export function createAgentChatService(args: {
       credentialId: restoreArgs.credentialId,
       presetId: restoreArgs.presetId,
       ...(pin ? { connectionKeyVersion: pin.connectionKeyVersion } : {}),
+      ...persistedOpenCodePin(restoreArgs),
       provider,
       model: pin?.modelId ?? model,
       modelId: descriptor.id,
@@ -79073,7 +79241,7 @@ export function createAgentChatService(args: {
       ...(restoreArgs.identity && isBotId(restoreArgs.identity.botId)
         ? { identityKey: restoreArgs.identity.identityKey, botId: restoreArgs.identity.botId }
         : {}),
-    });
+    }, undefined, undefined, provider === "opencode");
     // A restore that fails after it made the row takes the row away again: a
     // kept-lane move counts a chat whose row is here as restored. Only the
     // row: the saved copy is the chat's one full history, so it stays.
@@ -81284,6 +81452,17 @@ export function createAgentChatService(args: {
   /** Where Recently deleted found a deleted chat's conversation (deletedChats.ts). */
   type ImportReopenSource = DeletedChatReopenSource;
 
+  // Only DAEX's own kept record can supply a payer for a reopened chat.
+  // A damaged record must never silently switch the chat to ambient auth.
+  const reopenedOpenCodePin = (reopen: ImportReopenSource | null | undefined): OpenCodeLaunchPin => {
+    const id = reopen?.deletedSessionId ?? reopen?.keptTranscript?.sessionId;
+    if (!id) return {};
+    const file = keptChatRecordPath(layout, id);
+    if (!file || !fs.existsSync(file)) return {};
+    const record = readPersistedChatRecord(file);
+    return record ? persistedOpenCodePin(record) : { openCodePinInvalid: true };
+  };
+
   /** A reopened chat says where it came back from, not "imported from …". */
   const labelReopenedEvents = (
     events: AgentChatEventEnvelope[],
@@ -82095,6 +82274,7 @@ export function createAgentChatService(args: {
         ...options.signIn,
         ...options.controls,
         deferProviderWarmup: Boolean(options.recheckHandoff),
+        ...(options.targetProvider === "opencode" && args.provider === "opencode" ? reopenedOpenCodePin(reopen) : {}),
         ...automationOrigin(args),
         model: targetModel,
         modelId: options.targetDescriptor.id,
@@ -82106,7 +82286,7 @@ export function createAgentChatService(args: {
           ? { instanceId: args.instanceId.trim() }
           : {}),
         ...importedCreateTimestampFields(importedTimestamps),
-      }, undefined, options.recheckHandoff);
+      }, undefined, options.recheckHandoff, Boolean(reopen) && options.targetProvider === "opencode");
       createdSessionId = created.id;
       const managed = ensureManagedSession(created.id);
       options.recheckHandoff?.(managed.session);
@@ -82236,7 +82416,8 @@ export function createAgentChatService(args: {
         ...importedLaunchSettings(args, descriptor),
         ...(args.title?.trim() ? { title: args.title.trim() } : {}),
         ...importedCreateTimestampFields(importedTimestamps),
-      });
+        ...(provider === "opencode" ? reopenedOpenCodePin(reopen) : {}),
+      }, undefined, undefined, Boolean(reopen) && provider === "opencode");
       createdSessionId = created.id;
       const managed = ensureManagedSession(created.id);
       if (provider === "droid") {
@@ -82315,15 +82496,16 @@ export function createAgentChatService(args: {
     let managed: ManagedChatSession;
     let forkedId: string | null;
     try {
-      const created = await createSession({
+      const created = await createSessionInternal({
         disableAutomaticApiKey: true,
+        ...reopenedOpenCodePin(reopen),
         laneId: args.laneId,
         provider: "opencode",
         model: descriptor.isCliWrapped ? descriptor.providerModelId : descriptor.id,
         modelId: descriptor.id,
         ...importedLaunchSettings(args, descriptor),
         ...(args.title?.trim() ? { title: args.title.trim() } : {}),
-      }, { anyLane: true });
+      }, undefined, undefined, true);
       createdSessionId = created.id;
       managed = ensureManagedSession(created.id);
       forkedId = await withOpenCodeClient(managed, async (client) => {
@@ -82335,7 +82517,7 @@ export function createAgentChatService(args: {
         const forked = await client.session.fork({ sessionID: existing.id });
         await client.session.move({ sessionID: forked.id, directory: laneWorktreePath });
         return forked.id;
-      });
+      }, { stopIfUnused: true });
     } catch (error) {
       logger.warn("agent_chat.reopen_opencode_fork_failed", { externalSessionId, error: getErrorMessage(error) });
       await dropCreated();
@@ -91905,6 +92087,20 @@ export function createAgentChatService(args: {
 
     // OpenCode runtime dispatch
     if (managed.session.provider === "opencode") {
+      // Apply this send's effort before opening the server. Fast can be a
+      // different model ID, with its own plan membership and endpoint.
+      if (reasoningEffort !== undefined || sessionPresetTiers?.length) {
+        managed.session.reasoningEffort = applySessionPresetReasoningEffort("opencode", reasoningEffort);
+      }
+      const running = managed.runtime;
+      if (running?.kind === "opencode" && running.consoleModelId
+        && running.consoleModelId !== openCodeModelRefFor(managed, running.modelDescriptor).id) {
+        if (openCodeHasBoundedWorkload(running) || openCodeHasBackgroundWorkload(running)
+          || running.pendingPromptAdmissions.size) {
+          throw turnInFlightError("Wait for this chat to finish before changing its OpenCode model.");
+        }
+        teardownRuntime(managed, "model_switch", { keepProviderThread: true });
+      }
       let shownTurnId: string | undefined;
       if (!managed.runtime || managed.runtime.kind !== "opencode") {
         // The OpenCode session (and its server) can take a second to start:
@@ -91941,9 +92137,6 @@ export function createAgentChatService(args: {
           throw error;
         }
         if (shownEarly) shownTurnId = shownId;
-      }
-      if (reasoningEffort !== undefined || sessionPresetTiers?.length) {
-        managed.session.reasoningEffort = applySessionPresetReasoningEffort("opencode", reasoningEffort);
       }
       // Re-sync permission mode so mid-session changes take effect on this turn.
       if (managed.runtime?.kind === "opencode") {
@@ -92811,6 +93004,7 @@ export function createAgentChatService(args: {
   ): Promise<void | AgentChatSteerResult> {
     const managed = ensureManagedSession(args.sessionId);
     options?.recheckHandoff?.(managed.session);
+    assertOpenCodeSendReady(managed);
     checkCloudLaunchKey(args.cloudKeyVersion, managed.session);
     // `/side <question>` from any client (the desktop and iOS composers catch
     // it first; `ade chat send` and SDK hosts reach here) opens the
@@ -93245,6 +93439,7 @@ export function createAgentChatService(args: {
     }
     const dispatchStartedAt = Date.now();
     const managed = ensureManagedSession(args.sessionId);
+    assertOpenCodeSendReady(managed);
     const freeModelDispatchRefusal = adeFreeModelDispatchRefusal(managed, args.metadata);
     if (freeModelDispatchRefusal) throw new AdeExpectedError(freeModelDispatchRefusal, "user");
     const refuseIfChatEnded = chatEndCheck(managed);
@@ -99480,7 +99675,11 @@ export function createAgentChatService(args: {
     managed.session.capabilityMode = managed.session.capabilityMode ?? inferCapabilityMode(managed.session.provider);
     refreshReconstructionContext(managed);
 
-    if (managed.session.provider === "codex") {
+    // Reopening history does not start a provider or choose how to pay.
+    const recovery = recoveryFor(managed);
+    if (recovery && recovery.state !== "connected") {
+      sessionService.setResumeCommand(sessionId, `chat:opencode:${sessionId}`);
+    } else if (managed.session.provider === "codex") {
       const runtime = await ensureCodexSessionRuntime(managed);
       const presetTiers = sessionPresetReasoningTiers(managed);
       managed.session.reasoningEffort = resolveCodexReasoningEffortForRuntime(
@@ -99635,7 +99834,7 @@ export function createAgentChatService(args: {
     if (processRegistry) {
       sessionService.setOwnerPid(sessionId, processRegistry.pid, processRegistry.startedAt);
     }
-    return managed.session;
+    return recovery ? { ...managed.session, openCodeRecovery: recovery } : managed.session;
   };
 
   const truncateContinuityText = (value: string, maxBytes: number): string => {
@@ -101310,6 +101509,7 @@ export function createAgentChatService(args: {
     );
     // The live chat's chain when it is loaded, else the saved one.
     const chainSource = liveSession ?? persisted;
+    const openCodeRecovery = openCodeChatRecovery(provider, hydratedModelId, chainSource);
     const projectedStatus = projectSessionRowStatus(liveSession, row);
     const toolUse = chatToolUse(row.id, {
       status: projectedStatus,
@@ -101399,6 +101599,7 @@ export function createAgentChatService(args: {
       ...((liveSession?.fellBackToModelId ?? persisted?.fellBackToModelId)
         ? { fellBackToModelId: liveSession?.fellBackToModelId ?? persisted?.fellBackToModelId }
         : {}),
+      openCodeRecovery,
       ...((liveSession?.piProfileId ?? persisted?.piProfileId) ? { piProfileId: liveSession?.piProfileId ?? persisted?.piProfileId } : {}),
       ...((liveSession?.piProviderId ?? persisted?.piProviderId) ? { piProviderId: liveSession?.piProviderId ?? persisted?.piProviderId } : {}),
       ...((liveSession?.piModelId ?? persisted?.piModelId) ? { piModelId: liveSession?.piModelId ?? persisted?.piModelId } : {}),
@@ -101487,7 +101688,11 @@ export function createAgentChatService(args: {
         && (liveSession?.personalProfile ?? persisted?.personalProfile)
         ? { personalProfile: liveSession?.personalProfile ?? persisted?.personalProfile }
         : {}),
-      ...((liveSession?.inheritedUnattended || persisted?.inheritedUnattended) ? { inheritedUnattended: true as const } : {}),
+      // Older child chats can inherit the restriction only through a parent.
+      // Match the host's reconnect check before offering the key picker.
+      ...((liveSession?.inheritedUnattended || persisted?.inheritedUnattended
+        || (openCodeRecovery && chainSource && isUnattendedSession(chainSource, lookupChatAncestor)))
+        ? { inheritedUnattended: true as const } : {}),
       automationId: liveSession?.automationId ?? persisted?.automationId ?? null,
       automationRunId: liveSession?.automationRunId ?? persisted?.automationRunId ?? null,
       capabilityMode: liveSession?.capabilityMode ?? persisted?.capabilityMode ?? inferCapabilityMode(provider),
@@ -101926,6 +102131,8 @@ export function createAgentChatService(args: {
       awaitingInput?: boolean;
       provider?: string | null;
       model?: string | null;
+      openCodeRecovery?: AgentChatSession["openCodeRecovery"];
+      inheritedUnattended?: true;
       lastActivityAt?: string | null;
       startedAt?: string | null;
       activeBackgroundTaskCount?: number | null;
@@ -102031,6 +102238,8 @@ export function createAgentChatService(args: {
             maxSequence: resolveRehydratedEventSequence(0, persisted?.eventSequence),
           };
       const identityKey = liveSession?.identityKey ?? persisted?.identityKey ?? null;
+      const source = liveSession ?? persisted;
+      const openCodeRecovery = openCodeChatRecovery(provider, hydratedModelId, source);
       results.push({
         sessionId: row.id,
         status,
@@ -102041,6 +102250,9 @@ export function createAgentChatService(args: {
         ...(awaitingInput ? { awaitingInput: true } : {}),
         provider,
         model,
+        openCodeRecovery,
+        ...(openCodeRecovery && source && isUnattendedSession(source, lookupChatAncestor)
+          ? { inheritedUnattended: true as const } : {}),
         lastActivityAt: liveSession?.lastActivityAt ?? persisted?.lastActivityAt ?? persisted?.updatedAt ?? row.endedAt ?? row.startedAt,
         ...(row.startedAt ? { startedAt: row.startedAt } : {}),
         activeBackgroundTaskCount,
@@ -102098,7 +102310,8 @@ export function createAgentChatService(args: {
   const getLiveWork = (sessionId: string): { turnActive: boolean; helpersWorking: boolean } => {
     const managed = managedSessions.get(sessionId);
     return {
-      turnActive: Boolean(managed && (managed.turnAcceptedAt || runtimeMidTurn(managed) || managed.session.status === "active")),
+      turnActive: Boolean(managed && (managed.turnAcceptedAt || runtimeMidTurn(managed) || managed.session.status === "active"
+        || (managed.session.provider === "opencode" && hasTurnStartInFlight(sessionId)))),
       helpersWorking: runtimeBackgroundWork(managed?.runtime ?? null).workingCount > 0,
     };
   };
@@ -105123,6 +105336,7 @@ export function createAgentChatService(args: {
       && managed.session.status !== "active"
       && !hasRuntimeActiveWorkload(managed.runtime)
       && !turnDiffSummariesInFlight.has(managed.session.id)
+      && !(managed.session.provider === "opencode" && (managed.turnAcceptedAt || hasTurnStartInFlight(managed.session.id)))
     ) return null;
     const waitingOnPerson = cardOpen && !worksPastOpenCard(managed);
     return {
@@ -112896,6 +113110,89 @@ export function createAgentChatService(args: {
     };
   };
 
+  /** An explicit reconnect changes the payer of one idle chat only. Never
+   * restart it, send a prompt, or replace its thread during the check. */
+  async function reconnectOpenCodeChat(managed: ManagedChatSession, update: AgentChatUpdateSessionArgs) {
+    const { session } = managed;
+    const id = session.id;
+    if (reconnectingOpenCode.has(id)) throw new AdeExpectedError("OpenCode is already reconnecting.", "user");
+    const originalRuntime = managed.runtime;
+    const resumeId = () => managed.runtime?.kind === "opencode" ? managed.runtime.handle.sessionId
+      : openCodeResumeId(managed, readPersistedState(id)?.providerSessionId);
+    const originalId = resumeId();
+    const baseId = session.modelId;
+    const before = recoveryFor(managed);
+    const pin = confirmedOpenCodeReconnect(before, update, false);
+    const check = () => {
+      assertChatRuntimeOwnedHere(id, "reconnect");
+      if (managedSessions.get(id) !== managed || managed.deleted || managed.closed || session.modelId !== baseId
+        || managed.awaitingInputAtLoad || (session.surface ?? "work") !== "work"
+        || originalRuntime !== managed.runtime || originalId !== resumeId() || session.sideChatParentSessionId
+        || isUnattendedSession(session, lookupChatAncestor) || hasTurnStartInFlight(id)
+        || runtimeMidTurn(managed) || hasLivePendingInput(managed) || accountSwitchesInFlight.has(id)
+        || resolveHandoffBlockedReason(managed) || managed.usageLimitHeldSteers?.length
+        || (managed.runtime && (managed.runtime.kind !== "opencode" || managed.runtime.pendingSteers.length))
+        || JSON.stringify(before) !== JSON.stringify(recoveryFor(managed))) {
+        throw new AdeExpectedError("Refresh the chat and finish any pending messages before reconnecting.", "user");
+      }
+    };
+    reconnectingOpenCode.add(id);
+    try {
+      check();
+      let descriptor = baseId && getModelById(baseId);
+      if (!descriptor && baseId) {
+        await refreshOpenCodeModelsForLaunch();
+        check();
+        descriptor = getModelById(baseId);
+      }
+      if (!descriptor || descriptor.deprecated) throw new AdeExpectedError("This OpenCode model is no longer available. Refresh models and try again.", "user");
+      const model = openCodeModelRefFor(managed, descriptor);
+      if (encodeOpenCodeRegistryId(model.providerID, model.id) !== update.modelId) {
+        throw new AdeExpectedError("The chat model changed. Choose the OpenCode key again.", "user");
+      }
+      // An unused chat or a restore already seeded with its transcript can
+      // start its first native thread. An existing conversation must never
+      // silently start over just because there is no longer a native pointer.
+      let canContinue = false;
+      let resumeExisting = false;
+      if (originalId) {
+        try {
+          resumeExisting = await withOpenCodeClient(managed, async client =>
+            !!await lookupOpenCodeChatSession(client, originalId), { stopIfUnused: true });
+          canContinue = resumeExisting || openCodeTranscriptIsEmpty(managed);
+        } catch (error) {
+          if (!(error instanceof OpenCodeSessionInPersonalStoreError)) {
+            throw new AdeExpectedError("DAEX couldn’t check the original OpenCode chat. Try again.", "user");
+          }
+        }
+      } else {
+        canContinue = !!managed.pendingTranscriptReplay?.trim() || openCodeTranscriptIsEmpty(managed);
+      }
+      check();
+      if (!canContinue) {
+        session.openCodeRecoveryHold = "fork";
+        return publishOpenCodeRecovery(managed);
+      }
+      // Recheck the exact plan, destination, model and key after the potentially
+      // slow native lookup. No credential is copied onto the session.
+      await resolveOpenCodeLaunchBinding({ model, pin, sessionId: id, forNewSession: true });
+      check();
+      if (managed.runtime) teardownRuntime(managed, "restart");
+      delete session.openCodePinInvalid;
+      delete session.openCodeRecoveryHold;
+      Object.assign(session, pin);
+      session.openCodeReconnectedAt = new Date().toISOString();
+      if (resumeExisting) session.openCodeResumeRequired = true;
+      else delete session.openCodeResumeRequired;
+      managed.seededProviderSessionId = resumeExisting ? originalId : undefined;
+      // Do not let persistence carry the old providerSessionId forward.
+      managed.runtimeInvalidated = !resumeExisting;
+      return publishOpenCodeRecovery(managed);
+    } finally {
+      reconnectingOpenCode.delete(id);
+    }
+  }
+
   /**
    * The one session update. `policy` says how it treats the fallback chain:
    * `updateSession` (a person or an agent) removes it on a model change and
@@ -112960,8 +113257,10 @@ export function createAgentChatService(args: {
       ? foldedCursorFast.configValues ?? null
       : requestedCursorConfigValuesArg;
     const managed = ensureManagedSession(sessionId);
+    if (update.openCodeReconnect !== undefined) return reconnectOpenCodeChat(managed, update);
+    if (reconnectingOpenCode.has(sessionId)) throw new AdeExpectedError("Wait for OpenCode to reconnect.", "user");
     const openCodeVersion = update.connectionKeyVersion;
-    const openCodeChoice = update.openCodeSelection === undefined ? null : parseOpenCodeModelSelection(update.openCodeSelection, modelId);
+    let openCodeChoice = update.openCodeSelection === undefined ? null : parseOpenCodeModelSelection(update.openCodeSelection, modelId);
     const explicitOpenCode = update.openCodeSelection !== undefined || openCodeVersion !== undefined;
     const requestedPresetIdArg = update.connection !== undefined || explicitOpenCode ? null : suppliedPresetId;
     const sourceProviderAtPick = managed.session.provider;
@@ -113040,6 +113339,7 @@ export function createAgentChatService(args: {
       throw new AdeExpectedError("Choose the model and its API connection together.", "user");
     }
     const requestedPreset = requestedDirect ?? (requestedPresetId ? readPresetLaunchTarget(requestedPresetId, resolveMachineAdeDir()) : null);
+    if (!explicitOpenCode && modelId && modelId === managed.session.modelId && !requestedPresetId && !policy.credentialId) assertOpenCodeSendReady(managed);
     if (requestedPresetId && !requestedPreset?.model) {
       throw new Error(`Custom provider '${requestedPresetId}' is not on this machine. \`daex harness providers --text\` lists them.`);
     }
@@ -113208,6 +113508,27 @@ export function createAgentChatService(args: {
           credentialId: update.connection || policy.clearCredential === true ? null : policy.credentialId,
           leavesPreset: requestedPresetIdArg === null,
         });
+        // Authorize before dropping the previous pin or tearing down its
+        // runtime. A switch to Go cannot inherit a Zen billing choice.
+        if (requestedModel.nextProvider === "opencode" && requestedModel.descriptor) {
+          const base = resolveOpenCodeModelRef(requestedModel.descriptor);
+          // Model-only changes retain the exact account or key within a plan.
+          // A different plan always requires an explicit selection.
+          if (!explicitOpenCode && managed.session.openCodeSelection) {
+            openCodeChoice = matchingOpenCodePin(managed.session, base).openCodeSelection ?? null;
+          }
+          if (openCodeChoice || isOpenCodeHouseProvider(base.providerID.toLowerCase())) {
+            const fast = resolveOpenCodeFastEffortSelection(requestedModel.descriptor, {
+              fastMode: fastMode === undefined ? managed.session.fastMode : normalizeFastMode(fastMode) && fastModeAllowed(),
+              reasoningEffort: reasoningEffort === undefined ? managed.session.reasoningEffort : reasoningEffort,
+            });
+            await resolveOpenCodeLaunchBinding({
+              model: { ...base, id: fast.modelId ?? base.id },
+              pin: openCodeChoice ? { openCodeSelection: openCodeChoice, connectionKeyVersion: openCodeChoice.keyVersion } : {},
+              sessionId, forNewSession: false,
+            });
+          }
+        }
       }
       // The send gate alone is too late: switching parks the source thread,
       // drops its fallback chain and publishes a handoff before the first send.
@@ -113248,7 +113569,7 @@ export function createAgentChatService(args: {
           throw new AdeExpectedError("Choose the original OpenCode model for this connection.", "user");
         }
         if (openCodeChoice) {
-          await assertOpeningKey({ provider: "opencode", mode: "chat", modelId: targetId, openCodeSelection: openCodeChoice }, openCodeVersion);
+          await assertOpeningKey({ provider: "opencode", mode: "chat", modelId: targetId, openCodeSelection: openCodeChoice }, openCodeChoice.keyVersion);
         } else {
           openCodeSwitch = await verifyOpenCodeChatSwitch(managed.session, requestedModel.descriptor, openCodeVersion);
         }
@@ -113417,6 +113738,13 @@ export function createAgentChatService(args: {
     assertExpectedFallbackChain();
 
     const { providerChanged, sameModel, route, restoredCredentialId, clearingCredential } = switchRoute(requestedModel);
+    // Reject a live switch before saving it. A replacement server checks its own profile at launch.
+    if (managed.runtime?.kind === "opencode" && !permissionsPinned && !providerChanged && sameModel
+      && !route.joinsPreset && !route.leavesPreset && (permissionMode !== undefined || opencodePermissionMode !== undefined)) {
+      const nextMode = opencodePermissionMode ?? legacyPermissionModeToOpenCodePermissionMode(permissionMode, "opencode")
+        ?? resolveSessionOpenCodePermissionMode(managed.session, chatConfig.opencodePermissionMode);
+      assertOpenCodeAgentAllowed(managed.runtime.handle.isolated, openCodeAgentFor(nextMode));
+    }
     // Resume a dormant conversation on its old model before asking Copilot
     // to change it. Opening it directly on the new one skips the consent step.
     const editsCopilot = managed.session.provider === "copilot"
@@ -113491,7 +113819,7 @@ export function createAgentChatService(args: {
       || cannotChangePayer())) {
       throw new AdeExpectedError("This chat changed while checking the connection. Choose it again.", "user");
     }
-    if (openCodeChoice) assertNativeOpenCodeBinding(openCodeChoice, modelId);
+    if (openCodeChoice) assertNativeOpenCodeBinding(openCodeChoice, requestedModel?.descriptor?.id ?? modelId);
     if (openCodeSwitch && !openCodeInventoryRowAllowed(openCodeSwitch.openCodeProviderId, openCodeSwitch.openCodeModelId)) {
       throw new AdeExpectedError("The chat or the saved OpenCode key changed. Choose the connection again.", "user");
     }
@@ -113747,6 +114075,12 @@ export function createAgentChatService(args: {
       else delete managed.session.modelId;
       managed.session.model = launchModel;
       if (clearReceipt) {
+        if (!openCodeChoice || openCodePayerChanged || revisionChanged) {
+          delete managed.session.openCodePinInvalid;
+          delete managed.session.openCodeRecoveryHold;
+          delete managed.session.openCodeResumeRequired;
+          delete managed.session.openCodeReconnectedAt;
+        }
         delete managed.session.antigravityGoogle;
         delete managed.session.openCodeSelection;
         delete managed.session.connectionKeyVersion;
@@ -114760,7 +115094,7 @@ export function createAgentChatService(args: {
     }
     const session = await updateSession(args);
     const touchesDefaults = LAUNCH_DEFAULT_UPDATE_FIELDS.some((field) => args[field] !== undefined);
-    if (touchesDefaults && !args.runtimeActor && !args.connection && !isConnectionRoute(session.presetId)) rememberLaunchDefaults(session);
+    if (touchesDefaults && !args.runtimeActor && !args.openCodeReconnect && !args.connection && !isConnectionRoute(session.presetId)) rememberLaunchDefaults(session);
     return session;
   };
 

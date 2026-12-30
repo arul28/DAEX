@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from "react";
 import { CaretDown, CaretRight, Moon, Plus } from "@phosphor-icons/react";
 import { BRAND } from "../../../../../shared/brand";
 import { ADE_CLOUD_SIGNED_OUT_SENTENCE } from "../../../../../shared/adeCloudMachine";
@@ -33,9 +33,11 @@ import { MachineAccountsView, useMachineAccounts, useMachineProviderKeys } from 
 import { useAntigravitySignIn } from "../accounts/useAntigravitySignIn";
 import { ComputerMenuItem } from "../computers/ComputerMenus";
 import { CLOUD_COMPUTER_PLACE, KeyPlaceProvider, type ProviderKeyState } from "../keys/useAccountProviderKeys";
-import type { MachineFirstSettingsProvider } from "../providerPageModel";
+import { openCodeAccountsSummary, useOpenCodeAccounts } from "../opencode/OpenCodeAccounts";
+import type { MachineFirstPageProvider } from "../providerPageModel";
 import { CloudHarnessKeys, CloudProviderKeys } from "./CloudProviderKeys";
 import { CloudProviderSignInSheet, wakeUsesCredits } from "./CloudProviderSignInSheet";
+import { OpenCodeCloudKeys } from "./OpenCodeCloudKeys";
 
 /** On other tabs (`selected` false) only the count beside "DAEX Cloud" is needed: no clock, and no read of lanes that have no computer. */
 export function useProviderCloudLanes(selected: boolean) {
@@ -60,7 +62,9 @@ export function useProviderCloudLanes(selected: boolean) {
   };
 }
 
-type Provider = { provider: MachineFirstSettingsProvider; label: string };
+type Provider = { provider: MachineFirstPageProvider; label: string };
+/** A provider's sign-ins under the scope that is already set (`ProviderCatalogInScope`). */
+export type ProviderInScopeView = ComponentType<{ providerId: string }>;
 type LaneProps = Provider & {
   lane: DashLane;
   expanded: boolean;
@@ -69,6 +73,7 @@ type LaneProps = Provider & {
   onAutoStartConsumed?: () => void;
   /** The connection to this awake computer came up, or went away. */
   onConnected?: (pin: OpenProjectBinding, connected: boolean) => void;
+  InScope: ProviderInScopeView;
 };
 
 /** An awake computer that takes a connection. Every other row is only text: a read could wake it. */
@@ -135,7 +140,8 @@ function LaneGroup({ title, startOpen, children }: { title: string; startOpen: b
   );
 }
 
-export function CloudComputerList({ provider, label, lanes, keys, onLanePin }: Provider & {
+export function CloudComputerList({ provider, label, lanes, keys, onLanePin, InScope }: Provider & {
+  InScope: ProviderInScopeView;
   lanes: ReturnType<typeof useProviderCloudLanes>;
   /** The account's API key, as DAEX Cloud has it. */
   keys: ProviderKeyState;
@@ -211,6 +217,7 @@ export function CloudComputerList({ provider, label, lanes, keys, onLanePin }: P
           autoStartSignIn={autoStartKey === lane.key}
           onAutoStartConsumed={() => setAutoStartKey((current) => (current === lane.key ? null : current))}
           onConnected={onLanePin}
+          InScope={InScope}
         />
       );
     }
@@ -234,7 +241,12 @@ export function CloudComputerList({ provider, label, lanes, keys, onLanePin }: P
   return (
     <div className="ade-pv-cloud-lanes">
       {/* Copilot shares GitHub accounts and its token across Cloud. Other sign-ins belong to the computer rows below. */}
-      {isCopilot ? (
+      {provider === "opencode" ? (
+        <>
+          <OpenCodeCloudKeys />
+          <CloudHarnessKeys harness="opencode" />
+        </>
+      ) : isCopilot ? (
         <>
           <CopilotAccounts flow={cloudCopilot} keys={keys} mode="cloud" onChanged={() => invalidateAiDiscoveryCache()} />
           <CloudHarnessKeys harness="copilot" />
@@ -259,7 +271,7 @@ export function CloudComputerList({ provider, label, lanes, keys, onLanePin }: P
             <>{lanes.error} <button type="button" className="kit-btn" onClick={lanes.refresh}>Try again</button></>
           ) : isCopilot
             ? "No cloud computers yet."
-            : `No cloud computers yet. When you start a ${name} lane on ${BRAND.CLOUD_NAME}, you sign in there.`}
+            : `No cloud computers yet. When you start ${/^[aeiou]/iu.test(name) ? "an" : "a"} ${name} lane on ${BRAND.CLOUD_NAME}, you sign in there.`}
         </div>
       ) : null}
       {awake.map(row)}
@@ -382,9 +394,11 @@ function AwakeLane({ machineKey, onConnected, ...props }: LaneProps & { machineK
       <KeyPlaceProvider value={CLOUD_COMPUTER_PLACE}>
         {isProviderInstanceProvider(props.provider)
           ? <CloudAccounts {...props} provider={props.provider} />
-          : props.provider === "copilot"
-            ? <CloudCopilotLane {...props} />
-            : <CloudAntigravityLane {...props} />}
+          : props.provider === "opencode"
+            ? <CloudOpenCodeLane {...props} pin={connection.pin} />
+            : props.provider === "copilot"
+              ? <CloudCopilotLane {...props} />
+              : <CloudAntigravityLane {...props} />}
       </KeyPlaceProvider>
     </SettingsMachineScopeProvider>
   );
@@ -409,6 +423,28 @@ function CloudAccounts({ lane, provider, label, expanded, toggle, autoStartSignI
         <MachineAccountsView provider={provider} providerLabel={label} accounts={accounts} keys={keys}
           onAddOpened={autoStartSignIn ? onAutoStartConsumed : null} />
       ) : null}
+    </section>
+  );
+}
+
+/** An awake cloud computer's OpenCode: the sign-ins of the model providers inside it. They stay on that computer. */
+function CloudOpenCodeLane({ lane, provider, expanded, toggle, autoStartSignIn = false, onAutoStartConsumed, pin, InScope }: LaneProps & { pin: OpenProjectBinding | null }) {
+  const state = useOpenCodeAccounts(null, pin);
+  // Read again when the row closes: a sign-in may have changed it.
+  const { reload } = state;
+  const wasExpanded = useRef(expanded);
+  useEffect(() => {
+    if (wasExpanded.current && !expanded) void reload();
+    wasExpanded.current = expanded;
+  }, [expanded, reload]);
+  // OpenCode asks which model provider first, so "Add account" only opens the row.
+  useEffect(() => {
+    if (autoStartSignIn) onAutoStartConsumed?.();
+  }, [autoStartSignIn, onAutoStartConsumed]);
+  return (
+    <section className="kit-card ade-pv-awake">
+      <LaneRow lane={lane} summary={openCodeAccountsSummary(state)} expanded={expanded} toggle={toggle} />
+      {expanded ? <InScope providerId={provider} /> : null}
     </section>
   );
 }

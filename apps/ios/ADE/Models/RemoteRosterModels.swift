@@ -149,6 +149,9 @@ struct RemoteRosterChat: Codable, Equatable, Identifiable {
   var sideChatTurnsBehind: Int? = nil
   /// That side chat is answering now. Omitted otherwise.
   var sideChatAnswering: Bool? = nil
+  /// The key state of a paid OpenCode chat, for a chat this phone opens before it has the summary.
+  var openCodeRecovery: AgentChatOpenCodeRecovery? = nil
+  var inheritedUnattended: Bool? = nil
   /// `chatLogV2` hosts: bumped whenever the host rewrites this chat's history
   /// in place; a cached thread with another generation must be dropped.
   var historyGeneration: Int? = nil
@@ -1537,6 +1540,10 @@ extension RemoteRosterChat {
       if sideChatAnswering == true { payload["sideChatAnswering"] = true }
     }
     if let spawnKind = spawnKind?.wireValue { payload["spawnKind"] = spawnKind }
+    if let recovery = openCodeRecovery, let data = try? JSONEncoder().encode(recovery) {
+      payload["openCodeRecovery"] = try? JSONSerialization.jsonObject(with: data)
+    }
+    if inheritedUnattended == true { payload["inheritedUnattended"] = true }
     if let parentId = nonEmptyTrimmed(orchestrationParentSessionId) {
       payload["orchestrationParentSessionId"] = parentId
     }

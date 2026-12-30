@@ -332,6 +332,11 @@ export class PersonalChatScope {
     const callerSessionId = signalOrOptions && !("aborted" in signalOrOptions) ? signalOrOptions.callerSessionId : null;
     const action = actionValue;
     const args = asObject(argsValue);
+    // Personal RPC calls do not pass through the project controller's
+    // confirmation and replay checks. Refuse before loading any credentials.
+    if (Object.hasOwn(args, "openCodeReconnect")) {
+      throw new Error("OpenCode reconnect is available for project chats only.");
+    }
     const runtime = await this.getRuntime();
     const service = runtime.agentChatService;
     if (!service) throw new Error("Personal chat service is not available.");

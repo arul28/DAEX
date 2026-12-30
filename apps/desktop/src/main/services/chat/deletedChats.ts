@@ -656,6 +656,8 @@ function toDeletedChat(
 /** Where Reopen found the conversation, handed to the import. */
 export type DeletedChatReopenSource = {
   adeOwned: true;
+  /** Internal identity for reading the kept record even without a transcript. */
+  deletedSessionId?: string;
   /** The account that holds the conversation, so the chat reopens on it. */
   instanceId: string | null;
   configHome: string | null;
@@ -1064,6 +1066,7 @@ export function createDeletedChatsService(deps: DeletedChatsServiceDeps) {
         ...(row.reasoningEffort ? { sourceReasoningEffort: row.reasoningEffort } : {}),
       }, {
         adeOwned: true,
+        ...(row.externalProvider === "opencode" ? { deletedSessionId: row.id } : {}),
         instanceId: source.configHome ? deps.instanceIdForHome(row.externalProvider, source.configHome) : null,
         configHome: source.configHome,
         env: source.env,

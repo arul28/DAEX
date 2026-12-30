@@ -1321,7 +1321,9 @@ struct WorkModelPickerSheet: View {
     guard key == "opencode" else { return providers.filter { !$0.models.isEmpty } }
     return providers.compactMap { provider in
       if provider.key == "current:opencode", currentConsoleRow != nil { return nil }
-      let models = provider.models.filter { openCodeRegistryParts($0.id)?.source.hasPrefix("daex-") != true }
+      let models = provider.models.filter {
+        openCodeRegistryParts($0.id)?.source.hasPrefix("daex-") != true && !payers.needsOpenCodeLogin($0.id)
+      }
       return models.isEmpty ? nil : WorkModelProvider(key: provider.key, displayName: provider.displayName, models: models)
     }
   }
@@ -1339,6 +1341,8 @@ struct WorkModelPickerSheet: View {
       if let source, page.source(source) != nil { return Self.payerTab(source) }
     }
     if page.harness == .opencode {
+      if payers.needsOpenCodeLogin(selectedModelId), let parts = openCodeRegistryParts(selectedModelId),
+         page.source(parts.source)?.kind == .account { return Self.payerTab(parts.source) }
       let own = ownProviders(page.harness.rawValue)
       if let current = own.first(where: { provider in provider.models.contains { workModelIdsEquivalent($0.id, selectedModelId) } }) {
         return current.key
@@ -1397,12 +1401,17 @@ struct WorkModelPickerSheet: View {
       return own.first { $0.key == tab }?.models ?? []
     }
     guard let payer = shownPayer else {
-      if shownPayerSource?.kind == .api { return [] }
+      if shownPayerSource?.kind == .api || page.harness == .opencode { return [] }
       // The accounts were not read. A pick then names none, as the computer's
       // own default does; with another default saved, nothing can be picked.
       return own.flatMap(\.models)
     }
     if payer.kind == .api { return apiRows(payer) }
+    if page.harness == .opencode {
+      let providers = scoped.ownGroups.first { $0.key == key }?.providers ?? []
+      return providers.flatMap(\.models).filter { payer.supports($0) }
+        .map { named($0, payer: payer, in: page, label: false) }
+    }
     return own.flatMap(\.models).filter { payer.supports($0) }
       .map { named($0, payer: payer, in: page, label: false) }
   }
@@ -1450,6 +1459,12 @@ struct WorkModelPickerSheet: View {
       guard !workIsAdeFreeModel(model.id), let harness = ConnectionHarness(rawValue: runtimeProvider(for: model)), let view = views[harness] else { return model }
       if harness == .opencode {
         guard !WorkConsoleInventory.requiresPayer(model.id) else { return nil }
+        if payers.needsOpenCodeLogin(model.id) {
+          guard let parts = openCodeRegistryParts(model.id), let source = view.source(parts.source),
+                let login = view.opening(source, active: activeSelection(.opencode)),
+                login.kind == .account, login.supports(model) else { return nil }
+          return named(model, payer: login, in: view, label: true)
+        }
         guard openCodeRegistryParts(model.id)?.source.hasPrefix("daex-") == true else { return model }
         guard !search, let connection = connections[model.id], let payer = connection.row.payer else { return nil }
         return named(connection.row, payer: payer, in: connection.view, label: true)
@@ -1493,12 +1508,18 @@ struct WorkModelPickerSheet: View {
       if live.stop != nil { explain(live); return false }
     }
     if let payer = model.payer {
+      if payer.harness == .opencode, payer.kind == .account {
+        guard let current = payerView(.opencode)?.option(payer.selection),
+              current.selection == payer.selection, current.supports(model) else { return false }
+        if current.stop != nil { explain(current); return false }
+      }
       guard payer.stop == nil, payer.supports(model) else {
         explain(payer)
         return false
       }
       return true
     }
+    if payers.needsOpenCodeLogin(model.id) { return false }
     // A sleeping Cloud chat can hold a model, but the next send cannot
     // carry the key needed to move into a Claude or Codex chat.
     let target = runtimeProvider(for: model)
@@ -1879,6 +1900,9 @@ struct WorkModelPickerSheet: View {
     let id = selectedModelId
     if selectedRuntimeProvider == "opencode", WorkConsoleInventory.requiresPayer(id) {
       return currentConsoleRow ?? lookup[id]
+    }
+    if selectedRuntimeProvider == "opencode", payers.needsOpenCodeLogin(id), let model = lookup[id] {
+      return mixedPayerRows([model]).first
     }
     if let activePayer, activePayer.isApi, let option = payerView(activePayer.harness)?.option(activePayer.selection) {
       return apiRows(option).first { $0.id == id }
