@@ -73959,7 +73959,10 @@ export function createAgentChatService(args: {
     }
     const importingOpenCode = restoringOpenCodeHistory && provider === "opencode" && !trimmedPresetId && !requestedCredentialId;
     const recheckOpenCode = importingOpenCode ? () => {} : openCodeSelection === undefined ? undefined : await assertNewSessionConnection({
-      mode: "chat", provider, model, modelId, presetId: requestedPresetId,
+      // A recovery fork stores the base model, but the key must cover the
+      // confirmed Fast variant. Its identity is checked again after resolution.
+      mode: "chat", provider, model: confirmedOpenCodeModelId ?? model,
+      modelId: confirmedOpenCodeModelId ?? modelId, presetId: requestedPresetId,
       credentialId: requestedCredentialId, instanceId: requestedInstanceId,
       openCodeSelection, keyVersion: connectionKeyVersion, machineKey: args.getLocalMachineKey?.(),
     });
@@ -113238,6 +113241,15 @@ export function createAgentChatService(args: {
       // slow native lookup. No credential is copied onto the session.
       await resolveOpenCodeLaunchBinding({ model, pin, sessionId: id, forNewSession: true });
       check();
+      // An explicit reconnect chooses a payer. Apply the same per-computer
+      // switch as a new chat, without affecting ordinary pinned resumes.
+      const recheck = await assertNewSessionConnection({
+        mode: "chat", provider: "opencode", modelId: update.modelId,
+        openCodeSelection: pin.openCodeSelection, keyVersion: pin.connectionKeyVersion,
+        machineKey: localCrossMachineKey(),
+      });
+      check();
+      recheck();
       if (managed.runtime) teardownRuntime(managed, "restart");
       delete session.openCodePinInvalid;
       delete session.openCodeRecoveryHold;
