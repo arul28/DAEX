@@ -930,6 +930,8 @@ export type AppNavigationTarget =
       machineId?: string | null;
       /** The account project (`ap_…`) to open on Your projects. */
       settingsProjectId?: string | null;
+      /** Open the account key editor for this provider, without selecting a key. */
+      connect?: "opencode";
       /**
        * An ADE Cloud invite code to fill in Settings › Account's code box
        * (`ade://invite/<CODE>`). The page gets it as `?invite=<CODE>`.

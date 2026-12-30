@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { encodeConnectionRoute } from "../../desktop/src/shared/connectionRoute";
 const sentryCaptureMessageMock = vi.hoisted(() => vi.fn());
 vi.mock("@sentry/cloudflare", async (o) => ({ ...(await o<typeof import("@sentry/cloudflare")>()), captureMessage: sentryCaptureMessageMock }));
 import { handleAccountLanesRequest } from "../src/accountLanes/routes";
@@ -6289,6 +6290,81 @@ describe("ADE Cloud without a computer", () => {
     provide(harness, INSTANCE, "sleeping");
     expect((await savePart(INSTANCE, "key-a", 1, "{}\n")).status).toBe(200);
   };
+
+  it.each(["direct", "console", "opencode-chat"])("pins a sleeping chat's %s key before wake and refuses delivery to an older reader", async kind => {
+    await restingChat();
+    const id = "50cc47e6-7c15-45e1-aac9-27c28692c32a";
+    const model = kind === "direct" ? "vendor/model" : kind === "console" ? "opencode/opencode-go/model-one" : `opencode/daex-${id}/vendor%2Fmodel`;
+    const provider = kind === "direct" ? "claude" : "opencode";
+    const presetId = encodeConnectionRoute({ harness: "claude", id, revision: "r1", model });
+    const consoleRoute = { openCodeSelection: { id: "api:" + id, source: "opencode-go", keyVersion: "r1" }, connectionKeyVersion: "r1" };
+    const settings = kind === "direct" ? { presetId } : kind === "console" ? consoleRoute : { modelId: model, connectionKeyVersion: "r1" };
+    expect((await savePart(INSTANCE, "key-a", 2, "{}\n", { provider, model, settings })).status).toBe(200);
+    const post = (extra = {}) => harness.send(OWNER, "POST", "/cloud/chats/key-a/c1/messages",
+      { messageId: "m1", text: "Go on.", ...extra });
+    const computer = `/cloud/instances/${INSTANCE}`;
+    const boot = (features: string[]) => harness.send(OWNER, "POST", computer + "/booted", { adeVersion: "1.2.150", features });
+    expect((await boot(["chat_queue", "chat_controls"])).status).toBe(200);
+    expect(await (await post()).json()).toMatchObject({ error: { code: "update_needed" } });
+    expect((await boot(["chat_queue", "chat_controls", "direct_connections"])).status).toBe(200);
+    expect((await post({ settings: { presetId: kind === "direct" ? null : presetId } })).status).toBe(409);
+    expect((await post({ modelId: "different" })).status).toBe(409);
+    expect((await post({ modelId: model + " " })).status).toBe(409);
+    expect((await post({ credentialId: "default" })).status).toBe(409);
+    expect(harness.rows("select message_id from cloud_chat_messages")).toEqual([]);
+    expect((await post()).status).toBe(201);
+    const read = (features: string) => harness.send(OWNER, "GET", computer + "/messages", undefined, { "x-ade-computer-features": features });
+    expect(await (await read("chat_queue,chat_controls,direct_connections")).json()).toMatchObject({
+      messages: [{ ...(kind === "direct" ? { connectionPresetId: presetId } : settings), provider, modelId: model }],
+    });
+    expect(await (await read("chat_queue,chat_controls")).json()).toMatchObject({ messages: [] });
+    expect(harness.rows("select state from cloud_chat_messages")).toEqual([{ state: "failed" }]);
+  });
+
+  it.each(["direct", "console", "opencode-cli", "opencode-chat"])("restores the saved %s payer only after rechecking its exact revision", async kind => {
+    harness.env.CLERK_SECRET_KEY = "sk_test";
+    harness.env.CLOUD_LAUNCH_JOIN_KEY = "join-key-test";
+    harness.insert("cloud_settings", { key: "template_version", value: "ade@3", updated_at: NOW });
+    seedAccount(harness, OWNER);
+    seedComputer(harness, { machine_key: "key-gone", lane_id: LANE, lane_name: "Fix", lane_project_origin: "https://github.com/acme/widgets" });
+    const id = "50cc47e6-7c15-45e1-aac9-27c28692c32a";
+    const generic = kind.startsWith("opencode-");
+    const model = generic ? `opencode/daex-${id}/vendor%2Fmodel` : kind === "direct" ? "vendor/model" : "opencode/opencode-go/model-one";
+    const provider = kind === "direct" ? "claude" : "opencode";
+    const presetId = encodeConnectionRoute({ harness: "claude", id, revision: "r1", model });
+    const consoleRoute = { openCodeSelection: { id: "api:" + id, source: "opencode-go", keyVersion: "r1" }, connectionKeyVersion: "r1" };
+    const settings = generic ? { modelId: model, connectionKeyVersion: "r1" } : kind === "direct" ? { presetId } : consoleRoute;
+    const row = {
+      id, revision: "r2", harnesses: [provider], keyTail: "1234", headerNames: [], models: [generic ? "vendor/model" : model],
+      where: { mode: "everywhere", machines: [] },
+      ...(kind !== "console" ? { format: generic ? "chat" : "anthropic", baseUrl: "https://api.example.test" }
+        : { openCodeConsole: true, format: "chat", baseUrl: "https://opencode.ai/inference/openai/v1" }),
+    };
+    Object.assign(harness.env, {
+      PUSH_RELAY_URL: "https://relay.test",
+      ACTIVITY_RELAY: { fetch: async (input: RequestInfo | URL) => Response.json(
+        new URL(String(input)).pathname.endsWith("/api-connections") ? { connections: [row] } : {},
+      ) },
+    });
+    const copy = kind === "opencode-cli" ? await harness.send(OWNER, "PUT", "/cloud/sessions/key-gone/c1", {
+      instanceId: INSTANCE, format: "text", text: "$ ready\n",
+      row: { kind: "cli", toolType: "opencode", laneId: LANE, projectKey: "github.com/acme/widgets", cliRoute: { model, connectionKeyVersion: "r1" } },
+    }) : await savePart(INSTANCE, "key-gone", 1, "{}\n", { provider, model, settings });
+    expect(copy.status).toBe(200);
+    harness.exec("update cloud_computers set deleted_at = ?, status = 'deleted' where instance_id = ?", NOW, INSTANCE);
+    const send = () => harness.send(OWNER, "POST", "/cloud/chats/key-gone/c1/messages", { messageId: "m1", text: "Go on." });
+    expect(await (await send()).json()).toMatchObject({ error: { code: "key_unavailable" } });
+    expect(harness.rows("select message_id from cloud_chat_messages")).toEqual([]);
+    row.revision = "r1";
+    const result = await send();
+    expect(result.status).toBe(201);
+    const { wake } = await result.json() as { wake: { launchId: string } };
+    const status = await harness.send(OWNER, "GET", "/cloud/launches/" + wake.launchId + "?direct_connections=1");
+    expect(await status.json()).toMatchObject({ request: {
+      continueChat: { chatId: "c1", ...(generic ? { connectionKeyVersion: "r1", ...(kind === "opencode-cli" ? { kind: "cli" } : {}) } : kind === "direct" ? { connectionPresetId: presetId } : consoleRoute) },
+      disableAutomaticApiKey: true, chat: { provider, modelId: model },
+    } });
+  });
 
   it("a resting computer's @ menu: only it saves it, sealed; an older save never replaces a newer one; a client reads one lane's files once per sleep; it goes with its lane and with the account", async () => {
     seedAccount(harness, OWNER);

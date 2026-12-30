@@ -1,4 +1,4 @@
-import { apiConnectionId, apiConnectionPath, type ApiConnectionOperation, type ApiConnectionResult } from "./apiConnections";
+import { apiConnectionId, apiConnectionPath, connectionPreferencesPath, type ApiConnectionOperation, type ApiConnectionResult } from "./apiConnections";
 
 /**
  * A typed client for ADE Cloud's server routes (`/cloud/*` on the account
@@ -38,6 +38,7 @@ import {
   CLOUD_CHAT_PROOF_MIME,
   CLOUD_CHAT_PROOF_SOURCE_HEADER,
   CLOUD_COMPUTER_FEATURES,
+  CLOUD_CONNECTION_FEATURE,
   CLOUD_COMPUTER_FEATURES_HEADER,
   CLOUD_INSTANCE_HEADER,
   CLOUD_KNOWN_FREE_MODELS_QUERY,
@@ -89,6 +90,7 @@ import {
   type CloudChatMoveResult,
   type CloudChatQueuedMessage,
   type CloudComputerQueuedMessage,
+  type CloudSendConnection,
   type CloudGitSummary,
   type CloudGitSummaryUpload,
   type CloudProjectOverview,
@@ -521,7 +523,7 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
    * (`CLOUD_LAUNCH_ZEN_QUERY`); the server offers it only then. It also
    * names the DAEX Free Models this client runs: a computer is handed only those.
    */
-  const launchUrl = (path: string, ...query: string[]) => `${path}?${[...query, `${CLOUD_LAUNCH_ZEN_QUERY}=1`, signInQuery, knownFreeModels].join("&")}`;
+  const launchUrl = (path: string, ...query: string[]) => `${path}?${[...query, `${CLOUD_CONNECTION_FEATURE}=1`, `${CLOUD_LAUNCH_ZEN_QUERY}=1`, signInQuery, knownFreeModels].join("&")}`;
   /** A queued message can wait on a launch's sign-in step, so its calls name the same skill. */
   const chatMessagesUrl = (machineKey: string, chatId: string, messageId?: string) => `${cloudChatMessagesPath(machineKey, chatId, messageId)}?${signInQuery}`;
   const instancePath = (instanceId: string) => `${CLOUD_PATHS.instances}/${encodeURIComponent(instanceId)}`;
@@ -652,7 +654,7 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
     activeBotLaunches: (botId: string) =>
       request<CloudLaunchList>("GET", launchUrl(CLOUD_PATHS.launches, `active=1&botId=${encodeURIComponent(botId)}`), { conditional: true }),
     /** The launch's messages, in order (row 1 is the first message). */
-    launchMessages: (launchId: string) => request<{ messages: CloudLaunchMessage[] }>("GET", `${launchPath(launchId)}/messages`),
+    launchMessages: (launchId: string) => request<{ messages: CloudLaunchMessage[]; connection?: CloudSendConnection }>("GET", launchUrl(`${launchPath(launchId)}/messages`)),
     /** A message for a chat launch whose chat doesn't exist yet; the same `messageId` is the same message. */
     addLaunchMessage: (launchId: string, message: CloudLaunchMessageRequest) =>
       request<CloudLaunchMessage>("POST", `${launchPath(launchId)}/messages`, { body: message }),
@@ -763,18 +765,24 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
       request<CloudRemoteSignInStatus>("GET", `${instancePath(instanceId)}/sign-ins/${encodeURIComponent(jobId)}`, { timeoutMs: timeoutMs * 3 }),
 
     /* ---- The account's ADE Cloud sign-ins (status only, never a value) ---- */
-    apiConnections: (op: ApiConnectionOperation): Promise<ApiConnectionResult> => {
+    apiConnections: (op: ApiConnectionOperation, expectedUserId?: string): Promise<ApiConnectionResult> => {
+      // A token may renew under a different account after the editor opens.
+      const owner = expectedUserId ? "?expectedUserId=" + encodeURIComponent(expectedUserId) : "";
       switch (op.action) {
         case "list":
-          return request("GET", apiConnectionPath);
+          return request("GET", apiConnectionPath + owner);
+        case "preferences":
+          return request("GET", connectionPreferencesPath + owner);
+        case "changePreference":
+          return request("PUT", connectionPreferencesPath + owner, { body: { change: op.change, revision: op.revision } });
         case "models":
         case "test":
-          return request("POST", apiConnectionPath + "/" + op.action, { body: op, timeoutMs: 24_000 });
+          return request("POST", apiConnectionPath + "/" + op.action + owner, { body: op, timeoutMs: 24_000 });
         case "save":
-          return request("PUT", apiConnectionPath, { body: op });
+          return request("PUT", apiConnectionPath + owner, { body: op });
         case "remove":
           if (typeof op.id !== "string" || !apiConnectionId.test(op.id)) throw new Error("Invalid connection.");
-          return request("DELETE", apiConnectionPath + "/" + op.id + "?revision=" + encodeURIComponent(op.revision));
+          return request("DELETE", apiConnectionPath + "/" + op.id + (owner ? owner + "&" : "?") + "revision=" + encodeURIComponent(op.revision));
         default:
           throw new Error("Unknown API connection request.");
       }
@@ -1045,7 +1053,7 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
       request<CloudLaunchRecord>("PUT", `${launchPath(launchId)}/stages`, { body: update }),
     /** From the computer: takes one queued message to send it (409 `message_taken` once another claim has it). */
     claimLaunchMessage: (launchId: string, messageId: string, claimId: string) =>
-      request<CloudLaunchMessage>("POST", `${launchPath(launchId)}/messages/${encodeURIComponent(messageId)}/claim`, { body: { claimId } }),
+      request<CloudLaunchMessage>("POST", launchUrl(`${launchPath(launchId)}/messages/${encodeURIComponent(messageId)}/claim`), { body: { claimId } }),
     /** From the computer that claimed it: sent, or not. */
     reportLaunchMessage: (launchId: string, messageId: string, report: CloudLaunchMessageReport) =>
       request<CloudLaunchMessage>("PUT", `${launchPath(launchId)}/messages/${encodeURIComponent(messageId)}`, { body: report }),

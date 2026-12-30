@@ -87,7 +87,7 @@ import {
   transplantClaudeSession as staticTransplantClaudeSession,
 } from "../externalSessions/claudeSessionTransplant";
 import { findCodexRolloutPathBySessionId, findCodexRolloutPathBySessionIdAsync } from "../externalSessions/discoverCodex";
-import { loadExternalSessionEvents, loadWholeExternalSessionHistory } from "../externalSessions/events";
+import { discoverExternalSessionRecord, loadExternalSessionEvents, loadWholeExternalSessionHistory } from "../externalSessions/events";
 import { repairImportedMessages, type ImportedMessageRepair } from "./repairImportedMessages";
 import type { ExternalChatRecoverySource } from "../externalSessions/externalSessionsService";
 import { loadExternalSessionDetail } from "../externalSessions/externalSessionDetail";
@@ -122,7 +122,6 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
-import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 // The Claude Agent SDK loads on first use (`claudeSdkLoader`), not with this
 // module: every brain loads this module at start, chat or no chat.
@@ -816,6 +815,24 @@ import {
   type HarnessPresetLaunchPlan,
 } from "./harnessPresetLaunch";
 import { prepareHarnessLaunch } from "./harnessLaunchPrepare";
+import { decodeConnectionRoute, encodeConnectionRoute, isConnectionRoute } from "../../../shared/connectionRoute";
+import { apiConnectionSummary, openCodeConsoleModelSource } from "../../../shared/apiConnections";
+import { connectionSourceId } from "../../../shared/connectionCompatibility";
+import { encodeOpenCodeRegistryId } from "../../../shared/opencodeProviders";
+import {
+  assertConnectionCurrent,
+  assertNativeOpenCodeBinding,
+  assertNewSessionConnection,
+  assertOpeningKey,
+  connectionDescriptor,
+  nativeConnectionSwitch,
+  parseOpenCodeModelSelection,
+  requireDirectConnectionPlan,
+  sessionConnectionRoute,
+  sessionHarnessSelection,
+  type NewClaudeAccountPolicy,
+  type SessionConnection,
+} from "./sessionConnectionAdmission";
 import {
   ADE_FREE_MODELS_PARENT_MESSAGE_REFUSED,
   ADE_FREE_MODELS_REPORTING_CHANGE_MESSAGE,
@@ -1334,9 +1351,11 @@ import {
   type AgentChatWorkflowProgress,
   attachmentIsReferenceOnly,
   CLAUDE_SYNTHETIC_MODEL,
+  CLI_HANDOFF_CREATED_WARNING,
   DEFAULT_ATTACHMENT_ONLY_PROMPT,
   hasPastedTextPromptAttachment,
   hostContinuationReasonLabel,
+  parseHandoffConnection,
   normalizeInboundFileRef,
   attachmentAgentPath,
   attachmentPathHint,
@@ -1428,7 +1447,9 @@ import {
 import { defaultProviderInstanceId } from "../../../shared/types/providerInstances";
 import {
   accountBalanceModelWeight,
+  firstTurnFiveHourBurnForModel,
   pickAlternateInstanceForLimitedChat,
+  pickInstanceForNewChat,
   type AccountBalanceIdleChat,
   type AccountBalanceLoad,
   type AccountBalanceResult,
@@ -1697,7 +1718,8 @@ import {
   buildProviderGroupBlocks,
   createModelOrderMap,
 } from "../../../shared/modelCatalog";
-import { detectAllAuth, detectCliAuthStatuses } from "../ai/authDetector";
+import { detectAllAuth, detectCliAuthStatuses, savedCliSignInPresent } from "../ai/authDetector";
+import { antigravityAuthGeneration, inspectAntigravityCredentials } from "../ai/antigravityAuth";
 import { probeAcpProviderAuth } from "../ai/acpAuthProbe";
 import { mayAskProviderInBackground } from "../tools/agentToolDemand";
 import { requestAgentToolForModels } from "../tools/agentToolSignInFetch";
@@ -2156,7 +2178,7 @@ import {
   openCodeUsageLimit,
   type OpenCodeTurnMapper,
 } from "./openCodeEventMapper";
-import { ensureOpenCodeApiConnectionsLoaded } from "../opencode/openCodeApiConnections";
+import { apiConnectionModel, ensureOpenCodeApiConnectionsLoaded, openCodeInventoryRowAllowed, scopedApiConnectionForLaunch } from "../opencode/openCodeApiConnections";
 import { lastOpenCodeDiscoveredLocalModels, openCodeInventoryGeneration, peekOpenCodeInventoryCache, probeOpenCodeProviderInventory } from "../opencode/openCodeInventory";
 import { launchModelRequiredMessage, unknownModelHint } from "../../../shared/launchModelRule";
 import { inspectLocalProvider } from "../ai/localModelDiscovery";
@@ -2208,6 +2230,7 @@ import {
   claudeKeychainProbeHome,
   codexConfigHome,
   copilotConfigHome,
+  withoutCopilotTokens,
   grokConfigHome,
   kimiCodeConfigHome,
   qwenConfigHome,
@@ -2428,7 +2451,7 @@ import { noteSpendCapAmendment, noteSpendCapTurn } from "../usage/spendCapAccoun
 import { claudeUnattendedRouteAllowed, claudeUnattendedRouteAllowedSync, hasClaudeOAuthToken, unattendedSubscriptionRefusal, unattendedSubscriptionTurnRefusal } from "../bots/unattendedClaude";
 import { createChatSpendCapGate, isAgentOrAutomationSend, isLocalScoutChat, isUnattendedSession, type ChatSpendCapCheck } from "./chatSpendCapGate";
 import { noteCopilotCreditsSpent } from "../usage/extraProviderQuota";
-import { usageAccountId, usageAccountIdForInstance } from "../usage/usageAccountId";
+import { findUsageAccount, usageAccountId, usageAccountIdForInstance } from "../usage/usageAccountId";
 import {
   codexFiveHourUsedPercent,
   codexPlanLimitNoticeState,
@@ -3651,6 +3674,114 @@ function parseAutoNamedTargetLane(value: unknown): { expectedName: string; tempo
   return { expectedName, temporaryBranch };
 }
 
+type ChatConnectionReceipt = Pick<AgentChatSession, "antigravityGoogle" | "connectionKeyVersion" | "openCodeSelection">;
+
+function validChatKeyVersion(value: unknown): value is string {
+  return typeof value === "string" && /^[A-Za-z0-9._:+/=~-]{1,256}$/.test(value);
+}
+
+function savedOpenCodeModel(model?: string | null) {
+  const endpoint = apiConnectionModel(model);
+  return endpoint && encodeOpenCodeRegistryId(endpoint.openCodeProviderId, endpoint.openCodeModelId) === model
+    ? endpoint : null;
+}
+
+type SavedChatConnection = {
+  credentialId?: string;
+  presetId?: string;
+  openCodeSelection?: AgentChatSession["openCodeSelection"];
+  connectionKeyVersion?: string;
+};
+
+/** Called both before moving the saved copy and just before creating its row.
+ * The registry id names a key slot. Only the saved revision identifies its contents. */
+async function verifySavedOpenCodeChatRoute(modelId: string, descriptor: ModelDescriptor, route: SavedChatConnection) {
+  const version = route.connectionKeyVersion;
+  if (route.openCodeSelection != null) {
+    throw new AdeExpectedError("This computer can’t restore the selected OpenCode account or Console plan yet.", "user");
+  }
+  if (version === undefined && (route.presetId || (!apiConnectionModel(modelId) && !apiConnectionModel(descriptor.id)))) return;
+  if (route.presetId != null || route.credentialId != null || descriptor.id !== modelId
+    || resolveProviderGroupForModel(descriptor) !== "opencode" || !savedOpenCodeModel(modelId) || !validChatKeyVersion(version)) {
+    throw new AdeExpectedError("Choose the original OpenCode key and model before restoring this chat.", "user");
+  }
+  await assertOpeningKey({ provider: "opencode", mode: "chat", modelId }, version);
+  return { modelId, connectionKeyVersion: version };
+}
+
+/** A settings echo leaves the committed payer alone. A new saved model
+ * must carry the revision that was shown with it, even on the same key. */
+async function verifyOpenCodeChatSwitch(session: AgentChatSession, descriptor: ModelDescriptor, version?: string) {
+  const modelId = descriptor.id;
+  const currentModel = session.modelId ?? session.model;
+  const sameRoute = session.provider === "opencode" && !session.presetId && !session.credentialId;
+  if (sameRoute && modelId === currentModel && version === undefined) return undefined;
+  const target = savedOpenCodeModel(modelId);
+  if (!target) {
+    if (version !== undefined || apiConnectionModel(modelId) || openCodeConsoleModelSource(modelId)) {
+      throw new AdeExpectedError("Choose the OpenCode connection and its full model together.", "user");
+    }
+    // Dropping a saved key for a bare native model would let the shared
+    // server choose its own login. Free and local models have no payer.
+    if (sameRoute && (session.openCodeSelection || savedOpenCodeModel(currentModel))
+      && !isFreeModelId(modelId) && !descriptor.authTypes.includes("local")) {
+      throw new AdeExpectedError("Start a new chat to use this OpenCode account or plan.", "user");
+    }
+    return undefined;
+  }
+  if (!validChatKeyVersion(version)) {
+    throw new AdeExpectedError("Choose the saved OpenCode key again before switching models.", "user");
+  }
+  await assertOpeningKey({ provider: "opencode", mode: "chat", modelId }, version);
+  return { ...target, keyVersion: version };
+}
+
+/** Only project a version from the same confirmed route. In particular, a
+ * catalog refresh must never supply the revision for an older chat. */
+function chatConnectionReceipt(source: {
+  provider: string;
+  model?: string | null;
+  modelId?: string | null;
+  instanceId?: string | null;
+  presetId?: string | null;
+  credentialId?: string | null;
+  connectionKeyVersion?: unknown;
+  openCodeSelection?: unknown;
+  antigravityGoogle?: unknown;
+}): ChatConnectionReceipt {
+  if (source.presetId || source.instanceId) return {};
+  if (source.provider === "antigravity" && source.antigravityGoogle === true && !source.credentialId) {
+    return { antigravityGoogle: true };
+  }
+  const version = source.connectionKeyVersion;
+  if (version !== undefined && !validChatKeyVersion(version)) return {};
+  if (source.provider === "opencode" && !source.credentialId) {
+    const model = source.modelId || source.model;
+    if (source.openCodeSelection !== undefined) {
+      const choice = parseOpenCodeModelSelection(source.openCodeSelection, model);
+      if (!choice || choice.keyVersion !== version) return {};
+      return { openCodeSelection: choice, ...(version ? { connectionKeyVersion: version } : {}) };
+    }
+    return version && savedOpenCodeModel(model) ? { connectionKeyVersion: version } : {};
+  }
+  return version && source.openCodeSelection === undefined && nativeKeyProvider(source.provider)
+    && source.credentialId === DEFAULT_API_CREDENTIAL_ID ? { connectionKeyVersion: version } : {};
+}
+
+/** Pick one complete live or persisted route. Field-by-field fallback can
+ * resurrect the key, account or revision left by a successful switch. */
+function chatPayerFields(source?: Pick<AgentChatSession,
+  "provider" | "model" | "modelId" | "instanceId" | "presetId" | "credentialId" | keyof ChatConnectionReceipt
+> | null) {
+  if (!source) return {};
+  return {
+    ...(source.instanceId ? { instanceId: source.instanceId } : {}),
+    ...(source.presetId ? { presetId: source.presetId } : {}),
+    ...(source.credentialId ? { credentialId: source.credentialId } : {}),
+    ...chatConnectionReceipt(source),
+  };
+}
+
 type PersistedChatState = {
   mcpGapsTold?: string;
   deferredChildNotes?: DeferredChildNote[];
@@ -3827,6 +3958,13 @@ type PersistedChatState = {
    */
   presetId?: string;
   credentialId?: string;
+  /** The payer confirmed for this session, including after its first turn. */
+  connectionKeyVersion?: string;
+  openCodeSelection?: AgentChatSession["openCodeSelection"];
+  antigravityGoogle?: true;
+  invalidConnectionReceipt?: true;
+  /** The selected key revision until the first dispatch, including after a restart. */
+  openingKeyVersion?: string;
   /** Pi-native JSONL session pointer for SDK resume and CLI handoff. */
   piSessionId?: string;
   /** Muse Code MSP session id; `session/resume` reattaches it. */
@@ -4394,8 +4532,6 @@ type CodexRuntime = {
   /** When that read last failed: it is not retried for a minute, so a Daybreak turn never waits on it twice. */
   cyberProgramsReadFailedAt?: number;
   process: ChildProcessWithoutNullStreams;
-  reader: readline.Interface;
-  killTimer: NodeJS.Timeout | null;
   suppressExitError: boolean;
   nextRequestId: number;
   pending: Map<string, PendingRpc>;
@@ -7273,6 +7409,7 @@ type ForkLaneNaming = {
 };
 
 type ManagedChatSession = {
+  openingKeyVersion?: string;
   /** The registry gaps this chat was last told about (a hash). Saved, so a restart does not write the same notice again. */
   mcpGapsTold?: string;
   deferredChildNotes?: DeferredChildNote[];
@@ -8384,9 +8521,15 @@ type SessionTurnCollector = {
   } | null;
 };
 
+type HandoffTargetCheck = (session: Pick<AgentChatSession, "provider" | "model" | "modelId" | "presetId" | "instanceId"
+  | "permissionMode" | "codexApprovalPolicy" | "codexSandbox" | "codexConfigSource"
+  | "credentialId" | "connectionKeyVersion" | "antigravityGoogle" | "openCodeSelection" | "fellBackToModelId">) => void;
+
 type PreparedSendMessage = {
   sessionId: string;
+  recheckHandoff?: HandoffTargetCheck;
   cloudKeyVersion?: string;
+  connectionPresetId?: string;
   /** Original child send, before provider directives and file resolution. */
   claudeSignInRetry?: AgentChatSendArgs;
   managed: ManagedChatSession;
@@ -9354,6 +9497,7 @@ function copilotContextTierFor(descriptor: ModelDescriptor | null | undefined, r
 }
 
 function resolveSessionModelDescriptor(session: AgentChatSession): ModelDescriptor | null {
+  if (isConnectionRoute(session.presetId)) return connectionDescriptor(session.presetId) ?? null;
   if (session.modelId) {
     return getModelById(session.modelId) ?? resolveModelAlias(session.modelId) ?? null;
   }
@@ -13264,7 +13408,7 @@ function applyCodexEffectiveThreadState(
   }
 
   const threadModel = stringOrNull(response.thread?.model ?? response.model);
-  if (threadModel) {
+  if (threadModel && !isConnectionRoute(managed.session.presetId)) {
     managed.session.model = threadModel;
     const descriptor = resolveModelDescriptorForProvider(threadModel, "codex");
     if (descriptor) {
@@ -16979,22 +17123,14 @@ export function createAgentChatService(args: {
     return local;
   };
 
-  /**
-   * The account a NEW chat records for a requested one. An id that names no
-   * account here records the default straight away: a new chat has no
-   * conversation in that account's home to carry over, so there is nothing
-   * for `moveChatOffRemovedAccount` to do later. An email this computer does
-   * not hold still throws (`requestedAccountId`).
-   */
+  // A new chat has no thread to recover. A missing account must not
+  // silently charge a different subscription.
   const newChatAccountId = (provider: string, requested: string): string | undefined => {
     const id = requestedAccountId(provider, requested);
-    if (!id) return currentDefaultInstanceId(provider);
-    if (!isProviderInstanceProvider(provider)) return id;
-    try {
-      return getMachineProviderInstanceStore().resolve(provider, id).fellBack ? currentDefaultInstanceId(provider) : id;
-    } catch {
-      return id;
+    if (isProviderInstanceProvider(provider) && (!id || getMachineProviderInstanceStore().resolve(provider, id).fellBack)) {
+      throw new AdeExpectedError("The selected account is no longer available here. Choose another account.", "user");
     }
+    return id;
   };
 
   /** The account a new Claude or Codex chat starts on when nothing picked one. */
@@ -17047,6 +17183,59 @@ export function createAgentChatService(args: {
     return { instanceId: currentDefaultInstanceId(provider), release: () => {} };
   };
 
+  const reserveNewClaudeChatAccount = (
+    modelId: string | null | undefined,
+    warmInstanceId: string | null | undefined,
+    { pinnedInstanceId, disabledInstanceIds }: NewClaudeAccountPolicy,
+  ): ReturnType<typeof reserveNewSessionAccount> => {
+    const selected = (instanceId: string) => ({ instanceId, release: () => {} });
+    // Admission checks the exact pin again before insert. Never balance away
+    // from it, even if a draft already warmed a different account.
+    if (pinnedInstanceId) return selected(pinnedInstanceId);
+    if (warmInstanceId && !disabledInstanceIds.has(warmInstanceId)) return selected(warmInstanceId);
+    const reserve = () => reserveNewSessionAccount("claude", modelId, "chat.account_balance_pick");
+    if (!disabledInstanceIds.size) return reserve();
+    const store = getMachineProviderInstanceStore();
+    if (!store.getProviderSettings("claude").smartBalance) {
+      // Without balancing, a disabled warm or machine default needs a choice.
+      return warmInstanceId ? selected(warmInstanceId) : reserve();
+    }
+    const usage = getAccountUsage();
+    const snapshot = usage?.getUsageSnapshot();
+    const candidates = store.list("claude").filter(instance =>
+      !disabledInstanceIds.has(instance.id) && providerAccountCanTakeChats(instance) && !instance.ownLoginRemoved
+      && findUsageAccount(snapshot?.accounts, "claude", instance.id)?.login !== "signed_out");
+    if (!candidates.length) {
+      throw new AdeExpectedError("No enabled Claude account is signed in here. Choose an account before starting this chat.", "user");
+    }
+    // Keep the tracker's pending assignment when its normal winner is
+    // eligible. Preview first to avoid reserving a disabled account.
+    const preview = usage?.peekBalancedInstance("claude", modelId);
+    if (preview && candidates.some(candidate => candidate.id === preview.instanceId)) {
+      const reservation = reserve();
+      if (candidates.some(candidate => candidate.id === reservation.instanceId)) return reservation;
+      reservation.release();
+    }
+    if (candidates.length === 1) return selected(candidates[0]!.id);
+    const windowsByAccountId = new Map<string, UsageWindow[]>();
+    for (const window of snapshot?.windows ?? []) {
+      if (window.provider !== "claude" || !window.accountId) continue;
+      const windows = windowsByAccountId.get(window.accountId) ?? [];
+      windows.push(window);
+      windowsByAccountId.set(window.accountId, windows);
+    }
+    const pick = pickInstanceForNewChat({
+      provider: "claude", instances: candidates, accounts: snapshot?.accounts ?? [],
+      windowsByAccountId, nowMs: Date.now(), loadByInstanceId: usage?.getAccountBalanceLoad("claude"),
+      firstTurnFiveHourBurn: firstTurnFiveHourBurnForModel(modelId),
+    });
+    // With no quota readings the picker may return the original default ID.
+    const winner = candidates.find(candidate => candidate.id === pick.instanceId)
+      ?? candidates.find(candidate => candidate.isDefault) ?? candidates[0]!;
+    logger.info("chat.account_balance_pick", { provider: "claude", instanceId: winner.id, reason: pick.reason });
+    return selected(winner.id);
+  };
+
   const pickNewSessionAccount = (
     provider: string,
     modelId: string | null | undefined,
@@ -17095,7 +17284,8 @@ export function createAgentChatService(args: {
   const fellBackLogged = new Set<string>();
   const resolveSessionInstance = (managed: ManagedChatSession): ProviderInstance | null => {
     const provider = managed.session.provider;
-    if (!isProviderInstanceProvider(provider)) return null;
+    if (!isProviderInstanceProvider(provider) || isConnectionRoute(managed.session.presetId)
+      || (!managed.session.presetId && managed.session.credentialId === DEFAULT_API_CREDENTIAL_ID)) return null;
     const requestedId = managed.session.instanceId?.trim();
     let resolved: { instance: ProviderInstance; fellBack: boolean };
     try {
@@ -17300,6 +17490,18 @@ export function createAgentChatService(args: {
    */
   const sessionLaunchPlanCache = new Map<string, { key: string; plan: HarnessPresetLaunchPlan | null }>();
   const launchPlanBlockBySession = new Map<string, string>();
+  // A draft and the real chat can share an id. Only the managed session that
+  // completed the latest refresh may use its materialized direct plan.
+  type DirectLaunch = { presetId: string; pending?: Promise<void>; plan?: HarnessPresetLaunchPlan };
+  const directLaunches = new WeakMap<ManagedChatSession, DirectLaunch>();
+
+  const prepareLaunchPreview = async (input: SessionConnection) => {
+    const selection = sessionHarnessSelection(input);
+    await prepareHarnessLaunch(selection);
+    const plan = resolveLaunchBrain(selection, { writeConfig: false });
+    const direct = decodeConnectionRoute(selection.presetId);
+    return direct ? requireDirectConnectionPlan(direct, plan) : plan;
+  };
 
   /**
    * The model a chat on a preset sends. Prepares the launch first, before
@@ -17312,10 +17514,15 @@ export function createAgentChatService(args: {
    * plan's model directly and keeps the preset's id for display.
    */
   const resolvePresetLaunchModel = async (provider: AgentChatProvider, presetId: string, model: string): Promise<string> => {
-    await prepareHarnessLaunch({ provider, presetId });
+    const selection = sessionHarnessSelection({ provider, presetId, model, mode: "chat" });
+    await prepareHarnessLaunch(selection);
+    const direct = decodeConnectionRoute(presetId);
+    if (direct) {
+      return requireDirectConnectionPlan(direct, resolveLaunchBrain(selection, { writeConfig: false })).model;
+    }
     if (provider === "claude") return model;
     try {
-      const launch = resolveLaunchBrain({ provider, presetId }, { writeConfig: false });
+      const launch = resolveLaunchBrain(selection, { writeConfig: false });
       if (launch?.status === "ready" && launch.model.trim()) return launch.model.trim();
     } catch {
       // The launch reports its own reason when the chat starts.
@@ -17332,6 +17539,7 @@ export function createAgentChatService(args: {
    * temporarily unsupported route must not lose them.
    */
   const presetReasoningSettings = (presetId: string): PresetReasoningSettings => {
+    if (isConnectionRoute(presetId)) return {};
     const target = presetId ? readPresetLaunchTarget(presetId, resolveMachineAdeDir()) : null;
     if (!target) {
       if (presetId) logger.debug("agent_chat.harness_preset_reasoning_missing", { presetId });
@@ -17362,6 +17570,21 @@ export function createAgentChatService(args: {
     rejectCapturedKey(runtimeKeys.get(runtime), reason);
 
   const resolveSessionLaunchPlan = (managed: ManagedChatSession): HarnessPresetLaunchPlan | null => {
+    if (isConnectionRoute(managed.session.presetId)) {
+      const route = sessionConnectionRoute({ ...managed.session, mode: "chat" });
+      const launch = directLaunches.get(managed);
+      if (!route || !launch || launch.pending || launch.presetId !== managed.session.presetId) {
+        throw new AdeExpectedError("The selected API connection hasn’t been verified for this launch. Try again.", "user");
+      }
+      try {
+        assertConnectionCurrent(route);
+        return launch.plan ??= requireDirectConnectionPlan(route,
+          resolveLaunchBrain(sessionHarnessSelection({ ...managed.session, mode: "chat" })));
+      } catch (error) {
+        directLaunches.delete(managed);
+        throw error;
+      }
+    }
     const presetId = managed.session.presetId?.trim() ?? "";
     const credentialId = managed.session.credentialId?.trim() ?? "";
     if (!presetId && !credentialId) return null;
@@ -17370,14 +17593,10 @@ export function createAgentChatService(args: {
     // A plan whose token expired (an OpenCode OAuth login) is resolved again,
     // which reads the refreshed token and rewrites the proxy upstream with it.
     const expired = cached?.plan?.expiresAt !== undefined && cached.plan.expiresAt <= Date.now() + 60_000;
-    if (cached && cached.key === cacheKey && !expired) return cached.plan;
     let plan: HarnessPresetLaunchPlan | null = null;
     try {
-      const result = resolveLaunchBrain({
-        provider: managed.session.provider,
-        presetId,
-        credentialId,
-      });
+      if (cached && cached.key === cacheKey && !expired) return cached.plan;
+      const result = resolveLaunchBrain(sessionHarnessSelection({ ...managed.session, mode: "chat" }));
       if (result?.status === "unsupported") {
         logger.info("agent_chat.harness_preset_unsupported", {
           sessionId: managed.session.id,
@@ -17425,6 +17644,7 @@ export function createAgentChatService(args: {
    */
   const sessionPresetReasoningTiers = (managed: ManagedChatSession): string[] | undefined => {
     const presetId = managed.session.presetId?.trim() ?? "";
+    if (isConnectionRoute(presetId)) return undefined;
     if (presetId) {
       const saved = readPresetLaunchTarget(presetId, resolveMachineAdeDir());
       if (saved) return saved.reasoningTiers;
@@ -17587,12 +17807,14 @@ export function createAgentChatService(args: {
   const checkCloudLaunchKey = (
     version: string | undefined,
     route: { provider: string; presetId?: string | null; credentialId?: string | null },
+    implicit = false,
   ) => {
     if (version === undefined) return;
     const vendor = nativeKeyProvider(route.provider);
     const key = vendor && !route.presetId && route.credentialId === DEFAULT_API_CREDENTIAL_ID
       ? newChatKeySummary(vendor) : null;
-    if (!version || key?.source !== "store" || key.keyVersion !== version || key.rejectedAt || key.baseUrl) {
+    if (!version || key?.source !== "store" || key.keyVersion !== version || key.rejectedAt || key.baseUrl
+      || (implicit && (!isAdeCloudComputer() || key.useForCloudChats !== true || !cloudProviderKeyEligible(key)))) {
       throw new AdeExpectedError("The Cloud API key changed or is unavailable. Choose a sign-in again before starting this chat.", "user");
     }
   };
@@ -17646,9 +17868,12 @@ export function createAgentChatService(args: {
     if ((provider !== "claude" && provider !== "codex") || !isAdeCloudComputer()) return null;
     if (presetId || credentialId) {
       if (!presetId && credentialId === DEFAULT_API_CREDENTIAL_ID) return nativeKeyRefusal(provider);
-      const source = presetId ? readPresetLaunchTarget(presetId, resolveMachineAdeDir())?.source : null;
-      if (!presetId || (source && !isProviderSubscriptionSource(provider, source))) {
-        const plan = resolveLaunchBrain({ provider, presetId, credentialId }, { writeConfig: false });
+      const source = presetId && !isConnectionRoute(presetId) ? readPresetLaunchTarget(presetId, resolveMachineAdeDir())?.source : null;
+      if (isConnectionRoute(presetId) || !presetId || (source && !isProviderSubscriptionSource(provider, source))) {
+        const selection = sessionHarnessSelection({ provider, presetId, credentialId: credentialId || undefined, mode: "chat" });
+        const plan = resolveLaunchBrain(selection, { writeConfig: false });
+        const direct = decodeConnectionRoute(presetId);
+        if (direct) requireDirectConnectionPlan(direct, plan);
         if (plan?.status === "ready" && plan.provider === provider && !plan.instanceId
           && (provider !== "claude" || !hasClaudeOAuthToken(plan.env))) {
           return null;
@@ -17723,7 +17948,7 @@ export function createAgentChatService(args: {
     const key = getApiCredentialSummary(provider === "claude" ? "anthropic" : "openai", DEFAULT_API_CREDENTIAL_ID);
     if (key?.rejectedAt) return "Test or replace the rejected API key before using it.";
     if (key?.source !== "store" || key.baseUrl) return "The selected API key is unavailable on this computer.";
-    const plan = resolveLaunchBrain({ provider, credentialId: DEFAULT_API_CREDENTIAL_ID }, { writeConfig: false });
+    const plan = resolveLaunchBrain({ provider, mode: "chat", model: null, credentialId: DEFAULT_API_CREDENTIAL_ID }, { writeConfig: false });
     return plan?.status === "ready" && plan.provider === provider && !plan.instanceId
       && (provider !== "claude" || !hasClaudeOAuthToken(plan.env))
       ? null : "The selected API key is unavailable on this computer. Check the key in Provider settings or choose another model.";
@@ -17902,24 +18127,45 @@ export function createAgentChatService(args: {
     });
   };
 
-  /**
-   * Start ADE's proxy before a turn when this chat's route needs it. Runs before
-   * the synchronous env build, and drops a plan cached while the proxy was down
-   * so the next resolve points the harness at the now-running proxy instead of
-   * silently falling back to the harness's own sign-in.
-   */
+  /** Refresh a direct connection before the synchronous environment build.
+   * A warm plan does not prove that its pinned revision is still available. */
   const prepareSessionLaunch = async (managed: ManagedChatSession): Promise<void> => {
-    const presetId = managed.session.presetId?.trim() ?? "";
-    const credentialId = managed.session.credentialId?.trim() ?? "";
+    if (managed.session.openCodeSelection) {
+      await assertOpeningKey({ ...managed.session, mode: "chat" }, managed.session.connectionKeyVersion);
+    }
+    const { id, presetId, credentialId } = managed.session;
     if (!presetId && !credentialId) return;
-    const cachedPlan = sessionLaunchPlanCache.get(managed.session.id)?.plan;
+    if (presetId && isConnectionRoute(presetId)) {
+      sessionLaunchPlanCache.delete(id);
+      const previous = directLaunches.get(managed);
+      if (previous?.pending && previous.presetId === presetId) return previous.pending;
+      // Invalidate before any validation or await. A synchronous env lookup
+      // during a pull, or after a failed pull, must never see the old key.
+      directLaunches.delete(managed);
+      const selection = sessionHarnessSelection({ ...managed.session, mode: "chat" });
+      const launch: DirectLaunch = { presetId };
+      directLaunches.set(managed, launch);
+      launch.pending = Promise.resolve().then(async () => {
+        await prepareHarnessLaunch(selection);
+        const current = sessionHarnessSelection({ ...managed.session, mode: "chat" });
+        if (directLaunches.get(managed) !== launch || current.presetId !== presetId
+          || current.provider !== selection.provider || current.model !== selection.model) {
+          throw new AdeExpectedError("The API connection changed while preparing this chat. Try again.", "user");
+        }
+        delete launch.pending;
+      }).catch(error => {
+        if (directLaunches.get(managed) === launch) directLaunches.delete(managed);
+        throw error;
+      });
+      return launch.pending;
+    }
+    const cachedPlan = sessionLaunchPlanCache.get(id)?.plan;
     if (cachedPlan && (cachedPlan.expiresAt === undefined || cachedPlan.expiresAt > Date.now() + 60_000)) return;
-    const started = await prepareHarnessLaunch({
-      provider: managed.session.provider,
-      presetId,
-      credentialId,
-    });
-    if (started) sessionLaunchPlanCache.delete(managed.session.id);
+    const selection = sessionHarnessSelection({ ...managed.session, mode: "chat" });
+    if (await prepareHarnessLaunch(selection)) sessionLaunchPlanCache.delete(id);
+    if (isConnectionRoute(managed.session.presetId)) {
+      throw new AdeExpectedError("The API connection changed while preparing this chat. Try again.", "user");
+    }
   };
 
   /**
@@ -17947,9 +18193,7 @@ export function createAgentChatService(args: {
     const instanceId = state?.instanceId?.trim();
     try {
       if (state?.presetId || state?.credentialId) {
-        const plan = resolveLaunchBrain({
-          provider: "codex", presetId: state.presetId, credentialId: state.credentialId,
-        }, { writeConfig: false });
+        const plan = resolveLaunchBrain(sessionHarnessSelection({ ...state, provider: "codex", mode: "chat" }), { writeConfig: false });
         if (plan?.status === "ready" && plan.provider === "codex" && plan.codexConfigHome) return plan.codexConfigHome;
       }
       if (!instanceId) return undefined;
@@ -18276,6 +18520,9 @@ export function createAgentChatService(args: {
     // launch site, so the SDK query, the background CLI, slash-command
     // discovery and the Codex app-server all read the same brain.
     const presetPlan = resolveSessionLaunchPlan(managed);
+    if (!presetPlan && isConnectionRoute(managed.session.presetId)) {
+      throw new AdeExpectedError("The selected API connection is unavailable. Choose it again.", "user");
+    }
     if (presetPlan) {
       if (presetPlan.env.ANTHROPIC_BASE_URL === "") {
         for (const name of Object.keys(env)) if (name.toUpperCase() === "ANTHROPIC_BASE_URL") delete env[name];
@@ -18306,14 +18553,15 @@ export function createAgentChatService(args: {
     }
     // The account's GitHub App token for `gh`, after the preset (whose own
     // GitHub key wins). A project chat only: its repository decides.
-    if (!personalSession) {
+    const directCopilot = managed.session.provider === "copilot" && isConnectionRoute(managed.session.presetId);
+    if (!directCopilot && !personalSession) {
       const githubEnv = getSessionGithubEnv?.(env);
       if (githubEnv) Object.assign(env, githubEnv);
     }
     // ADE runs its own pinned copy of the provider and moves that pin itself,
     // so the copy must never update itself in place.
     Object.assign(env, providerSelfUpdateEnv(managed.session.provider));
-    return env;
+    return directCopilot ? withoutCopilotTokens(env) : env;
   };
 
   const eventSubscribers = new Set<(event: AgentChatEventEnvelope) => void>();
@@ -19728,6 +19976,7 @@ export function createAgentChatService(args: {
       let provider: string = managed.session.provider;
       let instanceId: string | null = managed.session.instanceId?.trim() || null;
       const presetId = managed.session.presetId?.trim() || null;
+      if (isConnectionRoute(presetId)) return null;
       if (presetId) {
         const presetTarget = readPresetLaunchTarget(presetId, resolveMachineAdeDir());
         if (presetTarget) {
@@ -25342,7 +25591,9 @@ export function createAgentChatService(args: {
       instanceId: parkedThreadAccountId(managed),
       presetId: managed.session.presetId?.trim() || null,
       credentialId: managed.session.credentialId?.trim() || null,
-      routeKey: parkedThreadRouteKey(provider, managed.session),
+      // A replacement key can occupy the same "default" slot. A move
+      // back may resume its old thread only on the same revision.
+      routeKey: managed.session.connectionKeyVersion ?? parkedThreadRouteKey(provider, managed.session),
       laneWorktreePath: parkedThreadWorktreeKey(managed),
       heardThroughSequence: heard.heardThroughSequence,
       historyGeneration: normalizeHistoryGeneration(managed.historyGeneration),
@@ -25459,7 +25710,7 @@ export function createAgentChatService(args: {
       instanceId: parkedThreadAccountId(managed),
       presetId: managed.session.presetId?.trim() || null,
       credentialId: managed.session.credentialId?.trim() || null,
-      routeKey: parkedThreadRouteKey(provider, managed.session),
+      routeKey: managed.session.connectionKeyVersion ?? parkedThreadRouteKey(provider, managed.session),
       laneWorktreePath: parkedThreadWorktreeKey(managed),
       historyGeneration: normalizeHistoryGeneration(managed.historyGeneration),
       contextWindowTokens: contextWindow ?? null,
@@ -26155,7 +26406,10 @@ export function createAgentChatService(args: {
     const deterministicBrief = buildDeterministicHandoffBrief(args);
     // A closed source may have stopped at its usage limit. Its saved context
     // is sufficient, and should never cost another call on the old account.
-    if (args.managed.closed) return { brief: deterministicBrief, usedFallbackSummary: true };
+    // A helper picked from the registry cannot represent a direct API route.
+    if (args.managed.closed || isConnectionRoute(args.sourceSession.presetId)) {
+      return { brief: deterministicBrief, usedFallbackSummary: true };
+    }
     const auth = await detectAuth();
     const availableModels = await getAvailableRegistryModels(auth);
     const candidateModelIds = sessionHelperModelIds({
@@ -27764,9 +28018,23 @@ export function createAgentChatService(args: {
 
   const startOpenCodeSessionRuntime = async (managed: ManagedChatSession): Promise<"handled" | "fallthrough"> => {
     const modelId = managed.session.modelId;
+    // A cold start must never send a pinned route to a default server or
+    // use a newer key just because its registry ID has stayed the same.
+    const version = managed.session.connectionKeyVersion;
+    const pinned = managed.session.provider === "opencode" && (managed.session.openCodeSelection || version);
+    if (pinned) {
+      await assertOpeningKey({ ...managed.session, mode: "chat" }, version);
+      if (managed.session.provider !== "opencode" || managed.session.modelId !== modelId
+        || managed.session.connectionKeyVersion !== version) {
+        throw new AdeExpectedError("The OpenCode connection changed while starting this chat.", "user");
+      }
+    }
     if (!modelId) return "fallthrough";
 
     let descriptor = getModelById(modelId);
+    if (pinned && (!descriptor || descriptor.isCliWrapped || descriptor.id !== modelId)) {
+      throw new AdeExpectedError("The saved OpenCode model is unavailable here. Choose the connection again.", "user");
+    }
     if (!descriptor) return "fallthrough";
 
     // CLI-wrapped models -> defer to CLI session runtimes.
@@ -29534,10 +29802,14 @@ export function createAgentChatService(args: {
     // this one would resume it and fail with "No conversation found".
     const liveClaudeSdkSessionId = managed.runtime?.kind === "claude" ? writtenClaudeSessionId(managed.runtime) : null;
     // A launch route the chat left (`leftLaunchRoute`) must not come back from disk.
+    const hasConfirmedPayer = managed.session.connectionKeyVersion !== undefined || managed.session.openCodeSelection !== undefined;
     const persistedPresetId = managed.session.presetId
-      ?? (managed.leftLaunchRoute?.preset ? undefined : prevPersisted?.presetId);
+      ?? (hasConfirmedPayer || managed.leftLaunchRoute?.preset ? undefined : prevPersisted?.presetId);
     const persistedCredentialId = managed.session.credentialId
-      ?? (managed.leftLaunchRoute?.credential ? undefined : prevPersisted?.credentialId);
+      ?? (hasConfirmedPayer || managed.leftLaunchRoute?.credential ? undefined : prevPersisted?.credentialId);
+    const persistedInstanceId = managed.session.instanceId
+      ?? (!hasConfirmedPayer && !persistedPresetId && !persistedCredentialId && prevPersisted?.provider === managed.session.provider
+        ? prevPersisted.instanceId : undefined);
     const claudeResultCostTotalUsd = managed.runtime?.kind === "claude"
       ? managed.runtime.resultCostBaseline
       : managed.session.provider === "claude" ? prevPersisted?.claudeResultCostTotalUsd ?? null : null;
@@ -29769,11 +30041,13 @@ export function createAgentChatService(args: {
       ...(managed.acpSupervisionNoticeShown || prevPersisted?.acpSupervisionNoticeShown
         ? { acpSupervisionNoticeShown: true }
         : {}),
-      ...((managed.session.instanceId ?? prevPersisted?.instanceId)
-        ? { instanceId: managed.session.instanceId ?? prevPersisted?.instanceId }
+      ...(!isConnectionRoute(persistedPresetId) && persistedInstanceId
+        ? { instanceId: persistedInstanceId }
         : {}),
       ...(persistedPresetId ? { presetId: persistedPresetId } : {}),
-      ...(persistedCredentialId ? { credentialId: persistedCredentialId } : {}),
+      ...(!isConnectionRoute(persistedPresetId) && persistedCredentialId ? { credentialId: persistedCredentialId } : {}),
+      ...chatConnectionReceipt(managed.session),
+      ...(managed.openingKeyVersion ? { openingKeyVersion: managed.openingKeyVersion } : {}),
       ...(managed.runtime?.kind === "pi" && !managed.runtimeInvalidated
         ? {
             ...(managed.runtime.sdk.sessionId ? { piSessionId: managed.runtime.sdk.sessionId } : {}),
@@ -30250,11 +30524,19 @@ export function createAgentChatService(args: {
         return null;
       }
       const laneId = String(record.laneId ?? "").trim();
-      const model = String(record.model ?? "").trim();
-      const storedModelId = typeof record.modelId === "string" ? record.modelId.trim() : "";
-      const modelId = storedModelId.length
-        ? (getModelById(storedModelId) ?? resolveModelAlias(storedModelId))?.id
-        : resolveModelIdFromStoredValue(model, provider);
+      // Keep malformed reserved routes visible to admission. Trimming or
+      // dropping one here could resume the chat on a different payer.
+      const direct = typeof record.presetId === "string" && isConnectionRoute(record.presetId);
+      // OpenCode's dynamic registry may still be empty during cold restore.
+      const exactModel = direct || (provider === "opencode" && (record.openCodeSelection !== undefined
+        || record.connectionKeyVersion !== undefined || record.openingKeyVersion !== undefined));
+      const model = exactModel ? String(record.model ?? "") : String(record.model ?? "").trim();
+      const storedModelId = typeof record.modelId === "string" ? (exactModel ? record.modelId : record.modelId.trim()) : "";
+      const modelId = exactModel
+        ? storedModelId || model
+        : storedModelId.length
+          ? (getModelById(storedModelId) ?? resolveModelAlias(storedModelId))?.id
+          : resolveModelIdFromStoredValue(model, provider);
       const modelHandoffHistory = normalizeModelHandoffHistory(record.modelHandoffHistory);
       const sessionProfile = normalizeSessionProfile(record.sessionProfile);
       const reasoningEffort = normalizeReasoningEffort(record.reasoningEffort);
@@ -30399,7 +30681,7 @@ export function createAgentChatService(args: {
         : [];
       const devinCloudAttentionRaised = record.devinCloudAttentionRaised === true;
       const acpSupervisionNoticeShown = record.acpSupervisionNoticeShown === true;
-      if (!laneId || !model) return null;
+      if (!laneId || (!model && !direct)) return null;
       const recentConversationEntries = Array.isArray(record.recentConversationEntries)
         ? record.recentConversationEntries
             .filter((entry): entry is PersistedRecentConversationEntry => {
@@ -30443,11 +30725,24 @@ export function createAgentChatService(args: {
         ? record.instanceId.trim()
         : undefined;
       const presetId = typeof record.presetId === "string" && record.presetId.trim().length
-        ? record.presetId.trim()
+        ? (direct ? record.presetId : record.presetId.trim())
         : undefined;
       const credentialId = typeof record.credentialId === "string" && record.credentialId.trim().length
         ? record.credentialId.trim()
         : undefined;
+      // Keep the exact revision and a redacted selection. Never fill a
+      // missing version from today's key store or another chat.
+      const receipt = chatConnectionReceipt({
+        provider, model, modelId, instanceId, presetId, credentialId,
+        antigravityGoogle: record.antigravityGoogle,
+        connectionKeyVersion: record.connectionKeyVersion,
+        openCodeSelection: record.openCodeSelection,
+      });
+      const invalidConnectionReceipt = (record.antigravityGoogle !== undefined && !receipt.antigravityGoogle)
+        || (record.openCodeSelection !== undefined && !receipt.openCodeSelection)
+        || (record.connectionKeyVersion !== undefined && !receipt.connectionKeyVersion)
+        || (record.openingKeyVersion !== undefined && (!validChatKeyVersion(record.openingKeyVersion)
+          || (receipt.connectionKeyVersion !== undefined && receipt.connectionKeyVersion !== record.openingKeyVersion)));
       const piSessionId = typeof record.piSessionId === "string" && record.piSessionId.trim().length
         ? record.piSessionId.trim()
         : undefined;
@@ -30667,6 +30962,10 @@ export function createAgentChatService(args: {
         ...(instanceId ? { instanceId } : {}),
         ...(presetId ? { presetId } : {}),
         ...(credentialId ? { credentialId } : {}),
+        ...receipt,
+        ...(invalidConnectionReceipt ? { invalidConnectionReceipt: true as const } : {}),
+        ...(typeof record.openingKeyVersion === "string" && record.openingKeyVersion
+          ? { openingKeyVersion: record.openingKeyVersion } : {}),
         ...(piSessionId ? { piSessionId } : {}),
         ...(piSessionFile ? { piSessionFile } : {}),
         ...(piProfileId ? { piProfileId } : {}),
@@ -42356,13 +42655,7 @@ export function createAgentChatService(args: {
       runtime.suppressExitError = true;
       clearCodexNoFirstEventWatchdog(managed);
       codexVoice.onRuntimeExit(managed, runtime, false);
-      if (!releaseCodexRuntimeHost(managed, runtime, { unresponsive: options?.codexAppServerUnresponsive === true })) {
-        try { runtime.reader.close(); } catch { /* ignore */ }
-        runtime.killTimer = terminateChildProcessTree(
-          runtime.process,
-          runtime.killTimer,
-        );
-      }
+      releaseCodexRuntimeHost(managed, runtime, { unresponsive: options?.codexAppServerUnresponsive === true });
       rejectPendingCodexRequests(
         runtime.pending,
         `Codex app-server runtime was torn down (${openCodeReason}).`,
@@ -42897,6 +43190,9 @@ export function createAgentChatService(args: {
     const persisted = options?.handoffSnapshot
       ? readPersistedStateReadOnly(sessionId)
       : readPersistedState(sessionId) ?? reconcileThreadPointerFromRedundantSources(sessionId);
+    if (persisted?.invalidConnectionReceipt) {
+      throw new AdeExpectedError("The saved chat connection is inconsistent. Choose the account or key again.", "user");
+    }
     const provider = persisted?.provider ?? providerFromToolType(row.toolType);
     if (!options?.handoffSnapshot) {
       lastPersistedPointerFingerprints.set(
@@ -42991,9 +43287,7 @@ export function createAgentChatService(args: {
         ...(persisted?.copilotPermissionMode ? { copilotPermissionMode: persisted.copilotPermissionMode } : {}),
         ...(persisted?.copilotContextTier ? { copilotContextTier: persisted.copilotContextTier } : {}),
         ...(persisted?.copilotAutoTier ? { copilotAutoTier: persisted.copilotAutoTier } : {}),
-        ...(persisted?.instanceId ? { instanceId: persisted.instanceId } : {}),
-        ...(persisted?.presetId ? { presetId: persisted.presetId } : {}),
-        ...(persisted?.credentialId ? { credentialId: persisted.credentialId } : {}),
+        ...chatPayerFields(persisted),
         ...(persisted?.piProfileId ? { piProfileId: persisted.piProfileId } : {}),
         ...(persisted?.piProviderId ? { piProviderId: persisted.piProviderId } : {}),
         ...(persisted?.piModelId ? { piModelId: persisted.piModelId } : {}),
@@ -43258,6 +43552,7 @@ export function createAgentChatService(args: {
     managed.transcriptReplayOrigin = normalizeTranscriptReplayOrigin(persisted?.transcriptReplayOrigin);
     managed.lastTurnFailure = normalizeLastTurnFailure(persisted?.lastTurnFailure);
     managed.contextHealth = normalizeSessionContextHealth(persisted?.contextHealth);
+    managed.openingKeyVersion = persisted?.openingKeyVersion;
 
     // The account gate wins over a stored choice when a chat is loaded: an
     // off-then-on toggle must not revive Fast nobody re-asked for.
@@ -50955,6 +51250,7 @@ export function createAgentChatService(args: {
     // at error time. Google sign-in and Agent Platform have no Gemini key.
     const geminiKey = geminiKeyChat ? captureRuntimeKey(managed) : null;
     const spawnPlan = dialect.buildSpawnPlan({
+      ...(managed.session.antigravityGoogle ? { antigravityGoogle: true as const } : {}),
       ...(geminiKeyChat ? { geminiKeyDir: prepareAntigravityChatHome(resolveMachineAdeDir(), managed.session.id, laneService.projectId) } : {}),
       binaryPath: executable.path,
       ...(executable.args?.length ? { binaryArgs: executable.args } : {}),
@@ -63416,9 +63712,8 @@ export function createAgentChatService(args: {
   /**
    * Takes a Codex runtime off its app-server. A private process (or the last
    * chat on a shared one) is stopped, as before sharing. On a shared process
-   * the chat's running turn is interrupted and its threads unsubscribed, so
-   * nothing of it keeps running unseen; a process that cannot answer that is
-   * presumed stuck and stopped, and every chat on it recovers as from a crash.
+   * the chat's running turn is interrupted and its threads unsubscribed.
+   * If a thread fails to unload, retire the host and let its peers finish.
    * `unresponsive` says a request already hit its deadline with no answer:
    * the process is presumed stuck, so on a private one (or the last chat on a
    * shared one) it is stopped at once, without waiting out the release
@@ -63431,9 +63726,11 @@ export function createAgentChatService(args: {
     managed: ManagedChatSession | null,
     runtime: CodexRuntime,
     options?: { unresponsive?: boolean },
-  ): boolean => {
+  ): void => {
     const seat = codexHostByRuntime.get(runtime);
-    if (!seat) return false;
+    // The pool owns even private processes. A cleanup retry after detach
+    // must leave the reader and process alone while peers are still using them.
+    if (!seat) return;
     codexHostByRuntime.delete(runtime);
     const { host, client } = seat;
     const ownThreadId = managed?.session.threadId ?? null;
@@ -63461,10 +63758,10 @@ export function createAgentChatService(args: {
           });
         }
       }
-      return true;
+      return;
     }
     // A process that already exited holds nothing to release.
-    if (remaining === 0 || !threadIds.length || host.isGone()) return true;
+    if (remaining === 0 || !threadIds.length || host.isGone()) return;
     const release = (async () => {
       if (ownThreadId && turnId) {
         await host.request("turn/interrupt", { threadId: ownThreadId, turnId }, CODEX_SHARED_RELEASE_TIMEOUT_MS)
@@ -63480,24 +63777,24 @@ export function createAgentChatService(args: {
             else logger.debug("agent_chat.codex_shared_release_interrupt_failed", detail);
           });
       }
-      for (const threadId of threadIds) {
-        const closed = host.waitForThreadClosed(threadId, CODEX_SHARED_RELEASE_TIMEOUT_MS);
-        const result = await host.request<{ status?: unknown }>("thread/unsubscribe", { threadId }, CODEX_SHARED_RELEASE_TIMEOUT_MS);
-        // Only a thread this connection had loaded is unloaded (and announced).
-        // One still loaded keeps its writer lock, so the chat could not
-        // resume it on any other process: treat the process as stuck.
-        if (result?.status === "unsubscribed" && !(await closed)) {
-          throw new Error(`Codex did not unload thread ${threadId} within ${CODEX_SHARED_RELEASE_TIMEOUT_MS}ms.`);
+      // A slow parent must not strand its child threads or their writer locks.
+      await Promise.all([...new Set(threadIds)].map(async (threadId) => {
+        const outcome = await host.unloadReleasedThread(threadId, CODEX_SHARED_RELEASE_TIMEOUT_MS);
+        if (outcome === "timeout") {
+          logger.warn("agent_chat.codex_shared_release_failed", {
+            sessionId: managed?.session.id ?? null, threadId, pid: host.process.pid ?? null,
+            chats: host.clientCount(), error: `Codex did not unload the thread within ${CODEX_SHARED_RELEASE_TIMEOUT_MS}ms.`,
+          });
         }
-      }
+      }));
     })().catch((error: unknown) => {
+      host.poison();
       logger.warn("agent_chat.codex_shared_release_failed", {
         sessionId: managed?.session.id ?? null,
         pid: host.process.pid ?? null,
         chats: host.clientCount(),
         error: error instanceof Error ? error.message : String(error),
       });
-      host.kill();
     });
     if (managed) {
       const sessionId = managed.session.id;
@@ -63506,7 +63803,6 @@ export function createAgentChatService(args: {
         if (codexHostReleases.get(sessionId) === release) codexHostReleases.delete(sessionId);
       });
     }
-    return true;
   };
 
   /**
@@ -63662,6 +63958,7 @@ export function createAgentChatService(args: {
     };
     const codexDownload = chatPinnedToolDownload(managed, "codex");
     if (codexDownload) await codexDownload;
+    if (isConnectionRoute(managed.session.presetId)) await prepareSessionLaunch(managed);
     assertChatGoesOn();
     logger.info("agent_chat.codex_runtime_start", {
       sessionId: managed.session.id,
@@ -63763,7 +64060,6 @@ export function createAgentChatService(args: {
       },
     });
     const proc = host.process;
-    const reader = host.reader;
     const pending = new Map<string, PendingRpc>();
     // All that this chat hears from its process goes through one gate, in the
     // order in which it came. A runtime that DAEX let go has no line to wait
@@ -63796,8 +64092,6 @@ export function createAgentChatService(args: {
       skillCatalogSettle: null,
       serverVersion: null,
       process: proc,
-      reader,
-      killTimer: null,
       suppressExitError: false,
       nextRequestId: 1,
       pending,
@@ -64092,10 +64386,6 @@ export function createAgentChatService(args: {
       // else would end it, and the user must see why it stopped.
       const cleanExit = code === 0 && signal == null && !hadPendingRequests
         && !runtime.activeTurnId && managed.session.status !== "active";
-      if (runtime.killTimer) {
-        clearTimeout(runtime.killTimer);
-        runtime.killTimer = null;
-      }
 
       rejectPendingCodexRequests(pending, message);
 
@@ -67024,6 +67314,10 @@ export function createAgentChatService(args: {
       await claudeDownload;
       assertCurrentStart();
     }
+    if (isConnectionRoute(managed.session.presetId)) {
+      await prepareSessionLaunch(managed);
+      assertCurrentStart();
+    }
     // A warm query took its options when it started (`prewarmClaudeQuery`),
     // MCP servers included, and ignores any built here. Building them again
     // read the MCP configs twice and could wait on the npm registry before
@@ -67590,8 +67884,9 @@ export function createAgentChatService(args: {
     const runtime = managed.runtime;
     if (!runtime || runtime.kind !== "claude") return;
     if (runtime.query || runtime.warmQuery || runtime.warmupDone) return;
-    // A warm query built now would carry the harness's own sign-in.
-    if (launchRouteBlockReasonSync(managed)) return;
+    // A direct connection needs a fresh scoped read before even the dry run.
+    const directPreset = isConnectionRoute(managed.session.presetId) ? managed.session.presetId : null;
+    if (!directPreset && launchRouteBlockReasonSync(managed)) return;
 
     runtime.warmupCancelled = false;
     const warmupStartedAt = Date.now();
@@ -67620,13 +67915,18 @@ export function createAgentChatService(args: {
         }
       };
       try {
+        if (directPreset) {
+          await prepareSessionLaunch(managed);
+          if (warmupStopped() || managed.runtime !== runtime || managed.session.presetId !== directPreset
+            || launchRouteBlockReasonSync(managed)) return;
+        }
         // Loads beside the download and MCP steps; the first send after a
         // prewarm finds the SDK loaded.
         const claudeSdkLoad = loadClaudeSdk();
         claudeSdkLoad.catch(() => {});
         const claudeDownload = chatPinnedToolDownload(null, "claude-code");
         if (claudeDownload) await claudeDownload;
-        if (isAdeCloudComputer()) {
+        if (isAdeCloudComputer() && !isConnectionRoute(managed.session.presetId)) {
           const loginGate = providerLoginGate("claude", {
             ...(managed.session.instanceId ? { instanceId: managed.session.instanceId } : {}),
           });
@@ -68437,10 +68737,7 @@ export function createAgentChatService(args: {
       tempSession.endedNotified = true;
       tempSession.session.status = "ended";
       try {
-        if (runtime && !releaseCodexRuntimeHost(null, runtime)) {
-          runtime.reader.close();
-          terminateChildProcessTree(runtime.process, null);
-        }
+        if (runtime) releaseCodexRuntimeHost(null, runtime);
       } catch {
         // ignore
       }
@@ -73325,6 +73622,8 @@ export function createAgentChatService(args: {
     presetSnapshot: requestedPresetSnapshot,
     credentialId: requestedCredentialId,
     disableAutomaticApiKey,
+    connectionKeyVersion,
+    openCodeSelection,
     cloudKeyVersion,
     piProfileId: requestedPiProfileId,
     piProviderId: requestedPiProviderId,
@@ -73379,6 +73678,7 @@ export function createAgentChatService(args: {
   }: AgentChatCreateInternalArgs,
   /** Wall-clock ms at each step, for `agent_chat.create_timing`. */
   steps?: Record<string, number>,
+  recheckHandoff?: HandoffTargetCheck,
   ): Promise<AgentChatSession> => {
     const markStep = (name: string) => {
       if (steps) steps[name] = Date.now();
@@ -73469,7 +73769,22 @@ export function createAgentChatService(args: {
     // only `presetId` (the CLI, an action bus, a scheduled wake) gets the
     // preset's model before any provider default can fill the gap: a default
     // recorded "Claude Opus" on a chat that ran DeepSeek.
+    const direct = sessionConnectionRoute({
+      mode: "chat", provider, model: model || undefined, modelId, presetId: requestedPresetId,
+      credentialId: requestedCredentialId, instanceId: requestedInstanceId, presetSnapshot: requestedPresetSnapshot,
+      openCodeSelection, connectionKeyVersion, cloudKeyVersion,
+    });
     const trimmedPresetId = requestedPresetId?.trim() ?? "";
+    // A native OpenCode selection is the whole payer. Check the raw request
+    // before adopting a preset, warming inventory, or resolving a default.
+    if (openCodeSelection !== undefined && (requestedPresetSnapshot || cloudKeyVersion !== undefined)) {
+      throw new AdeExpectedError("Choose one OpenCode connection for this chat.", "user");
+    }
+    const recheckOpenCode = openCodeSelection === undefined ? undefined : await assertNewSessionConnection({
+      mode: "chat", provider, model, modelId, presetId: requestedPresetId,
+      credentialId: requestedCredentialId, instanceId: requestedInstanceId,
+      openCodeSelection, keyVersion: connectionKeyVersion, machineKey: args.getLocalMachineKey?.(),
+    });
     // The launching machine's copy, for a list that has not synced here yet.
     let presetSnapshotAdoptionNotice: string | null = null;
     if (trimmedPresetId && requestedPresetSnapshot?.id === trimmedPresetId) {
@@ -73479,7 +73794,7 @@ export function createAgentChatService(args: {
         logger.warn("agent_chat.preset_snapshot_adopt_failed", { presetId: trimmedPresetId, error: getErrorMessage(error) });
       }
     }
-    const presetSpec = trimmedPresetId ? readPresetLaunchTarget(trimmedPresetId, resolveMachineAdeDir()) : null;
+    const presetSpec = direct ?? (trimmedPresetId ? readPresetLaunchTarget(trimmedPresetId, resolveMachineAdeDir()) : null);
     const callerModel = typeof model === "string" ? model : "";
     // A Custom provider or a `--via` route runs its own model, spelled the way
     // its harness launches it (OpenCode's `opencode/<provider>/<model>`). An
@@ -73496,6 +73811,7 @@ export function createAgentChatService(args: {
     const isForeignToKey = (row: ModelDescriptor | undefined): boolean =>
       keyBringsModel && row !== undefined && resolveProviderGroupForModel(row) !== launchingProvider;
     const lookUpRequestedModel = () => {
+      if (direct) return connectionDescriptor(trimmedPresetId);
       const row = rawModelId ? getModelById(rawModelId) ?? resolveModelAlias(rawModelId) : undefined;
       return isForeignToKey(row) ? undefined : row;
     };
@@ -73700,21 +74016,50 @@ export function createAgentChatService(args: {
     }
 
     let effectiveCredentialId = requestedCredentialId?.trim() ?? "";
-    const checkLaunchKey = () => checkCloudLaunchKey(cloudKeyVersion, {
-      provider: effectiveProvider, presetId: trimmedPresetId, credentialId: effectiveCredentialId,
-    });
-    checkLaunchKey();
+    const selectedEndpoint = effectiveProvider === "opencode" ? apiConnectionModel(resolvedModelId || normalizedModel) : null;
+    if (openCodeSelection && (effectiveProvider !== "opencode" || selectedEndpoint
+      || (resolvedModelId || normalizedModel) !== (modelId || model))) {
+      throw new AdeExpectedError("Choose the original OpenCode model for this connection.", "user");
+    }
+    if (connectionKeyVersion !== undefined && (
+      !validChatKeyVersion(connectionKeyVersion)
+      || trimmedPresetId || requestedInstanceId?.trim() || cloudKeyVersion !== undefined || provider !== effectiveProvider
+      || (selectedEndpoint && ((modelId || model) !== (resolvedModelId || normalizedModel)
+        || (model && model !== (modelId || model))))
+      || !(openCodeSelection || selectedEndpoint && !effectiveCredentialId
+        || nativeKeyProvider(effectiveProvider) && effectiveCredentialId === DEFAULT_API_CREDENTIAL_ID)
+    )) {
+      throw new AdeExpectedError("Choose the API key and model together before starting this chat.", "user");
+    }
+    let selectedKeyVersion = connectionKeyVersion ?? cloudKeyVersion;
     // Only a new interactive chat can adopt a billing route implicitly.
     const mayPickKey = !disableAutomaticApiKey && !isUnattendedActor(runtimeActor)
       && !(isAdeCloudComputer() && runtimeActor?.kind === "agent") && !identityKey && !requestedBotId && !automationId && !automationRunId && !inheritedUnattended
       && !recoveredFromSessionId && !requestedOrchestrationParentSessionId && !requestedLaunchedBySessionId
       && !requestedAgentLaunched && !importedStartedAt && !importedLastActivityAt && !draftWarmSink
       && !(normalizedIdempotencyKey && sessionService.get(sessionId));
+    // A Settings default carries the reviewed revision without a credential
+    // override. The version identifies a key, it does not grant Cloud billing.
+    const implicitCloudKey = cloudKeyVersion !== undefined && requestedCredentialId == null;
+    if (implicitCloudKey) {
+      if (!mayPickKey || !isAdeCloudComputer() || !validChatKeyVersion(cloudKeyVersion)
+        || provider !== effectiveProvider || !nativeKeyProvider(effectiveProvider)
+        || requestedInstanceId != null || requestedPresetId || requestedPresetSnapshot || openCodeSelection !== undefined) {
+        throw new AdeExpectedError("Choose an available Cloud connection before starting this chat.", "user");
+      }
+      effectiveCredentialId = DEFAULT_API_CREDENTIAL_ID;
+    }
+    const checkLaunchKey = () => checkCloudLaunchKey(cloudKeyVersion, {
+      provider: effectiveProvider, presetId: trimmedPresetId, credentialId: effectiveCredentialId,
+    }, implicitCloudKey);
+    checkLaunchKey();
     if (mayPickKey && !trimmedPresetId && !effectiveCredentialId && !requestedInstanceId?.trim()
       && isProviderInstanceProvider(effectiveProvider)) {
+      const before = newChatKeySummary(effectiveProvider === "claude" ? "anthropic" : "openai")?.keyVersion;
       effectiveCredentialId = await newChatKey(effectiveProvider, launchContext.laneWorktreePath);
+      if (effectiveCredentialId) selectedKeyVersion ??= before;
     }
-    if (effectiveProvider === "claude" || effectiveProvider === "codex") {
+    if (!direct && (effectiveProvider === "claude" || effectiveProvider === "codex")) {
       if (effectiveCredentialId && !trimmedPresetId
         && newChatKeySummary(effectiveProvider === "claude" ? "anthropic" : "openai", effectiveCredentialId)?.rejectedAt) {
         throw new AdeExpectedError("Test or replace the rejected API key before using it.", "user");
@@ -73733,7 +74078,7 @@ export function createAgentChatService(args: {
       }));
     }
 
-    if (trimmedPresetId) {
+    if (trimmedPresetId && !direct) {
       normalizedModel = await resolvePresetLaunchModel(effectiveProvider, trimmedPresetId, normalizedModel);
     }
     markStep("modelResolved");
@@ -73746,9 +74091,15 @@ export function createAgentChatService(args: {
         existing.session.laneId !== laneId
         || existing.session.provider !== effectiveProvider
         || existingModelId !== requestedModelId
+        || (isConnectionRoute(existing.session.presetId) && existing.session.presetId !== requestedPresetId)
         || ((disableAutomaticApiKey || trimmedPresetId || effectiveCredentialId || cloudKeyVersion !== undefined)
           && ((existing.session.presetId?.trim() || "") !== (trimmedPresetId || "")
             || (existing.session.credentialId?.trim() || "") !== effectiveCredentialId))
+        || (effectiveProvider === "antigravity" && disableAutomaticApiKey && !effectiveCredentialId
+          && !trimmedPresetId && !existing.session.antigravityGoogle)
+        || (selectedKeyVersion !== undefined && existing.session.connectionKeyVersion !== selectedKeyVersion)
+        || existing.session.openCodeSelection?.id !== openCodeSelection?.id
+        || existing.session.openCodeSelection?.source !== openCodeSelection?.source
         || (requestedInstanceId?.trim() && newChatAccountId(effectiveProvider, requestedInstanceId) !== existing.session.instanceId)
       ) {
         throw new Error("This replay key is already associated with a different chat.");
@@ -73772,8 +74123,7 @@ export function createAgentChatService(args: {
 
     // Resolve and validate any explicitly named account BEFORE writing the
     // backing session row, so an unknown email rejects cleanly without leaving
-    // a phantom chat row behind. Only the smart-balance reservation waits until
-    // after `sessionService.create` succeeds.
+    // a phantom chat row behind. A stale selection cannot fall back to another account.
     const explicitInstanceId = requestedInstanceId?.trim()
       ? newChatAccountId(effectiveProvider, requestedInstanceId)
       : undefined;
@@ -73786,7 +74136,7 @@ export function createAgentChatService(args: {
        The preset's saved source-model tiers are authoritative: a level the
        source does not advertise is dropped to the model default rather than
        refused or sent. */
-    const presetLaunch: PresetReasoningSettings = reasoningSettingsFromTarget(presetSpec);
+    const presetLaunch: PresetReasoningSettings = reasoningSettingsFromTarget(presetSpec && "source" in presetSpec ? presetSpec : null);
     const presetLaunchEffort = !normalizeReasoningEffort(reasoningEffort)
       ? presetLaunch.effort
       : undefined;
@@ -74114,6 +74464,12 @@ export function createAgentChatService(args: {
         ? normalizePersistedOutputStyle(requestedClaudeOutputStyle)
           ?? await readClaudeOutputStyleSelectionAsync(launchContext.laneWorktreePath)
         : null;
+      const initialPermissionFields = {
+        ...nativePermissionFields,
+        ...(effectivePermissionMode ? { permissionMode: effectivePermissionMode } : {}),
+        ...(inheritedPermissionFields ?? {}),
+        ...(parentPermissionCeiling?.patch ?? {}),
+      };
 
     const normalizedGoal = typeof requestedGoal === "string" && requestedGoal.trim().length
       ? requestedGoal.trim()
@@ -74132,6 +74488,7 @@ export function createAgentChatService(args: {
       }
       if ((chooseKey || !cloud) && key && await prepareAntigravityNewChat(chooseKey)) {
         effectiveCredentialId = DEFAULT_API_CREDENTIAL_ID;
+        selectedKeyVersion ??= key.keyVersion;
       } else if (chooseKey) {
         throw new AdeExpectedError("The selected Gemini API key is unavailable.", "user");
       }
@@ -74143,32 +74500,93 @@ export function createAgentChatService(args: {
       }
     }
 
-    // A draft warmup writes no row: the row is what lists show and sync sends.
-    if (!draftWarmSink) {
-      // Before the row exists, so no reader can find a half-made chat while
-      // this waits.
-      if (requestedSessionIdTrimmed) await settleDraftWarmupStart(requestedSessionIdTrimmed);
-      markStep("warmupSettled");
+    const confirmedConnection = chatConnectionReceipt({
+      provider: effectiveProvider, model: normalizedModel, modelId: resolvedModelId,
+      presetId: trimmedPresetId, credentialId: effectiveCredentialId,
+      antigravityGoogle: disableAutomaticApiKey,
+      connectionKeyVersion: selectedKeyVersion, openCodeSelection,
+    });
+    if (confirmedConnection.connectionKeyVersion !== selectedKeyVersion
+      || (openCodeSelection !== undefined && !confirmedConnection.openCodeSelection)) {
+      throw new AdeExpectedError("Choose the connection and model together before starting this chat.", "user");
+    }
+
+    // A reserved draft may already have selected an account. Check the actual
+    // payer, including a smart-balance pick, before publishing a backing row.
+    if (!draftWarmSink && requestedSessionIdTrimmed) await settleDraftWarmupStart(requestedSessionIdTrimmed);
+    markStep("warmupSettled");
+    const draftWarmupAccount = !draftWarmSink && requestedSessionIdTrimmed
+      ? draftWarmups.get(requestedSessionIdTrimmed)?.managed.session
+      : undefined;
+    const chooseClaude = effectiveProvider === "claude" && !trimmedPresetId && !effectiveCredentialId && !requestedInstanceId?.trim();
+    let accountReservation = !chooseClaude && !direct && !effectiveCredentialId && !requestedInstanceId?.trim()
+      && !(draftWarmupAccount?.provider === effectiveProvider && draftWarmupAccount.instanceId)
+      ? reserveNewSessionAccount(effectiveProvider, normalizedModel, "chat.account_balance_pick")
+      : null;
+    let selectedInstanceId = requestedInstanceId?.trim()
+      ? explicitInstanceId
+      : !chooseClaude && !direct && !effectiveCredentialId && draftWarmupAccount?.provider === effectiveProvider && draftWarmupAccount.instanceId
+        ? draftWarmupAccount.instanceId
+        : accountReservation?.instanceId;
+
+    try {
+      const recheck = recheckOpenCode ?? await assertNewSessionConnection({
+        provider: effectiveProvider, mode: "chat", model: normalizedModel, modelId: resolvedModelId,
+        presetId: trimmedPresetId, credentialId: effectiveCredentialId || undefined, instanceId: selectedInstanceId,
+        implicit: !requestedInstanceId?.trim() && !requestedCredentialId?.trim() && !trimmedPresetId
+          && !((effectiveProvider === "antigravity" || effectiveProvider === "copilot") && disableAutomaticApiKey)
+          && !selectedEndpoint,
+        keyVersion: selectedKeyVersion,
+        ...(implicitCloudKey ? { cloudKeyVersion } : {}),
+        machineKey: args.getLocalMachineKey?.(),
+      }, chooseClaude ? policy => {
+        accountReservation = reserveNewClaudeChatAccount(
+          normalizedModel, draftWarmupAccount?.provider === "claude" ? draftWarmupAccount.instanceId : undefined, policy,
+        );
+        selectedInstanceId = accountReservation.instanceId;
+        return selectedInstanceId;
+      } : undefined);
+      if (direct) {
+        // An explicit versioned route must pass this target's preferences
+        // and scoped key check before the harness can prepare a launch.
+        sessionLaunchPlanCache.delete(sessionId);
+        await prepareLaunchPreview({ provider, presetId: trimmedPresetId, model: direct.model, mode: "chat" });
+        const refusal = await cloudSubscriptionRefusal(provider, trimmedPresetId, "", undefined, launchContext.laneWorktreePath);
+        if (refusal) throw new AdeExpectedError(refusal, "user");
+      }
+      recheck();
       checkLaunchKey();
-      sessionService.create({
-        sessionId,
-        laneId,
-        ptyId: null,
-        tracked: true,
-        title: initialTitle,
-        startedAt,
-        ...(initialLastActivityAt ? { lastActivityAt: initialLastActivityAt } : {}),
-        transcriptPath,
-        toolType: toolTypeFromProvider(effectiveProvider),
-        resumeCommand: resumeCommandForProvider(effectiveProvider, sessionId),
-        // Tag the backing terminal row with its owning chat session so the lane
-        // agent list (laneAgents.ts) excludes it instead of surfacing a phantom
-        // "CLI" agent alongside the chat row it belongs to.
-        chatSessionId: sessionId,
-        ownerPid: processRegistry?.pid ?? null,
-        ownerProcessStartedAt: processRegistry?.startedAt ?? null,
-        goal: normalizedGoal,
+      recheckHandoff?.({
+        provider: effectiveProvider, model: normalizedModel, modelId: resolvedModelId,
+        presetId: trimmedPresetId || undefined, credentialId: effectiveCredentialId || undefined,
+        instanceId: selectedInstanceId, ...confirmedConnection, ...initialPermissionFields,
       });
+      if (!draftWarmSink) {
+        sessionService.create({
+          sessionId,
+          laneId,
+          ptyId: null,
+          tracked: true,
+          title: initialTitle,
+          startedAt,
+          ...(initialLastActivityAt ? { lastActivityAt: initialLastActivityAt } : {}),
+          transcriptPath,
+          toolType: toolTypeFromProvider(effectiveProvider),
+          resumeCommand: resumeCommandForProvider(effectiveProvider, sessionId),
+          // Tag the backing terminal row with its owning chat session so the lane
+          // agent list (laneAgents.ts) excludes it instead of surfacing a phantom
+          // "CLI" agent alongside the chat row it belongs to.
+          chatSessionId: sessionId,
+          ownerPid: processRegistry?.pid ?? null,
+          ownerProcessStartedAt: processRegistry?.startedAt ?? null,
+          goal: normalizedGoal,
+        });
+      }
+    } catch (error) {
+      accountReservation?.release();
+      throw error;
+    }
+    if (!draftWarmSink) {
       if (normalizedTitle.length > 0) {
         sessionService.updateMeta({ sessionId, title: initialTitle, manuallyNamed: true });
       }
@@ -74203,23 +74621,6 @@ export function createAgentChatService(args: {
       }
     }
 
-    // Every Claude and Codex chat records its account after the backing row
-    // succeeds, so a failed session insert never leaves a phantom smart-balance
-    // assignment behind. A draft warmup for this id already picked the account;
-    // picking again could pick another one and waste the warm runtime.
-    const draftWarmupAccount = !draftWarmSink && requestedSessionIdTrimmed
-      ? draftWarmups.get(requestedSessionIdTrimmed)?.managed.session
-      : undefined;
-    const accountReservation = !effectiveCredentialId && !requestedInstanceId?.trim()
-      && !(draftWarmupAccount?.provider === effectiveProvider && draftWarmupAccount.instanceId)
-      ? reserveNewSessionAccount(effectiveProvider, normalizedModel, "chat.account_balance_pick")
-      : null;
-    const selectedInstanceId = requestedInstanceId?.trim()
-      ? explicitInstanceId
-      : !effectiveCredentialId && draftWarmupAccount?.provider === effectiveProvider && draftWarmupAccount.instanceId
-        ? draftWarmupAccount.instanceId
-        : accountReservation?.instanceId;
-
     let managed: ManagedChatSession = {
       session: {
         id: sessionId,
@@ -74241,6 +74642,7 @@ export function createAgentChatService(args: {
         ...(!requestedPresetId?.trim() && effectiveCredentialId
           ? { credentialId: effectiveCredentialId }
           : {}),
+        ...confirmedConnection,
         ...(effectiveProvider === "pi" && (requestedPiProfileId ?? resolvedDescriptor?.piProfileId)
           ? { piProfileId: requestedPiProfileId ?? resolvedDescriptor?.piProfileId }
           : {}),
@@ -74278,11 +74680,8 @@ export function createAgentChatService(args: {
           ...(initialCursorCloudServiceTier !== undefined
             ? { cursorCloudServiceTier: initialCursorCloudServiceTier }
             : {}),
-          ...nativePermissionFields,
+          ...initialPermissionFields,
           ...(initialClaudeOutputStyle ? { claudeOutputStyle: initialClaudeOutputStyle } : {}),
-          ...(effectivePermissionMode ? { permissionMode: effectivePermissionMode } : {}),
-          ...(inheritedPermissionFields ?? {}),
-          ...(parentPermissionCeiling?.patch ?? {}),
         ...(callerMcpServers ? { mcpServers: callerMcpServers } : {}),
         ...(typeof requestedStrictMcpConfig === "boolean"
           ? { strictMcpConfig: requestedStrictMcpConfig }
@@ -74403,6 +74802,7 @@ export function createAgentChatService(args: {
     refreshReconstructionContext(managed);
 
     if (draftWarmSink) {
+      if (direct) directLaunches.set(managed, { presetId: trimmedPresetId });
       managed.draftWarm = true;
       draftWarmSink(managed);
       return managed.session;
@@ -74433,7 +74833,9 @@ export function createAgentChatService(args: {
     if (requestedSessionIdTrimmed && draftWarmups.has(requestedSessionIdTrimmed)) {
       managed = adoptDraftWarmup(requestedSessionIdTrimmed, managed);
     }
+    if (direct && !directLaunches.get(managed)?.pending) directLaunches.set(managed, { presetId: trimmedPresetId });
     managed.announcedModelKey = sessionModelKey(managed.session);
+    if (confirmedConnection.connectionKeyVersion) managed.openingKeyVersion = confirmedConnection.connectionKeyVersion;
     managedSessions.set(sessionId, managed);
     if (managed.runtime?.kind === "claude" && managed.runtime.warmQuery) {
       // The warmup finished while it was a draft, so its notice was held.
@@ -74546,7 +74948,7 @@ export function createAgentChatService(args: {
     // Only a person's choice moves the machine's defaults. A launch the
     // person did not configure (the onboarding tour's first chat on a cheap
     // model) opts out.
-    if (!runtimeActor && rememberAsLaunchDefaults !== false) deferLaunchDefaults(managed.session);
+    if (!runtimeActor && !direct && rememberAsLaunchDefaults !== false) deferLaunchDefaults(managed.session);
     onNewSessionCommitted?.();
     return managed.session;
   };
@@ -74690,6 +75092,8 @@ export function createAgentChatService(args: {
     // runs on the list as it stands. A chat it starts may be a Lead, without
     // the drawn look the person pays for.
     if (actor?.kind === "agent") {
+      // Reject a mixed direct route before stripping an agent's snapshot.
+      if (publicArgs.presetSnapshot != null) sessionConnectionRoute({ ...publicArgs, mode: "chat" });
       delete publicArgs.presetSnapshot;
     }
     if (actor && publicArgs.lead) {
@@ -74946,10 +75350,72 @@ export function createAgentChatService(args: {
   const automationOrigin = (args: Pick<AgentChatCreateArgs, "automationId" | "automationRunId">) =>
     args.automationId ? { automationId: args.automationId, automationRunId: args.automationRunId, surface: "automation" as const } : {};
 
-  type HandoffSignIn = { instanceId?: string; presetId?: string; credentialId?: string };
-  const unattendedHandoffRefusal = async (provider: string, root: string, route?: HandoffSignIn) => {
+  type HandoffSignIn = { instanceId?: string; presetId?: string; credentialId?: string; cloudKeyVersion?: string };
+
+  type HandoffControls = Pick<AgentChatCreateArgs, "permissionMode" | "reasoningEffort" | "fastMode">;
+  type CliHandoffAttempt = { createdId?: string; brief?: AgentChatSession };
+
+  // Only a person's tracked Cloud subscription CLI needs to replace its
+  // sign-in here. Reading capabilities must not resolve or wake a terminal.
+  const cloudHandoffSource = (row: TerminalSessionSummary | null | undefined) => {
+    if (!row || !isAdeCloudComputer() || !isTrackedAgentCliRow(row) || row.archivedAt) return null;
+    const provider = providerFromTool(row.toolType);
+    if ((provider !== "claude" && provider !== "codex")
+      || (row.resumeMetadata && row.resumeMetadata.provider !== provider)) return null;
+    const route = cliMoveRoute(row);
+    if (route.inheritedUnattended || route.presetId || route.credentialId || route.requiresLocalKey
+      || route.openCodeSelection || route.connectionKeyVersion || row.resumeMetadata?.openCodeSelection !== undefined) return null;
+    return provider;
+  };
+
+  // The original raw ID belongs to this key even if a registry row has the
+  // same spelling. Only a different, exact registry ID can name another agent.
+  const directHandoffPreset = (source: NonNullable<ReturnType<typeof sessionConnectionRoute>>, model: string) => {
+    const target = model !== source.model ? getModelById(model) : undefined;
+    if (target && target.id === model && resolveProviderGroupForModel(target) !== source.harness) return undefined;
+    try {
+      return encodeConnectionRoute({ ...source, model });
+    } catch {
+      throw new AdeExpectedError("Choose a model listed for this API connection or the full model ID of another agent.", "user");
+    }
+  };
+
+  // A model-only handoff cannot consent to a replacement key or choose among
+  // accounts. Verify a single native sign-in here and keep automatic keys off.
+  const verifyHandoffDestination = async (model: ModelDescriptor, requestedId: string, explicit = false) => {
+    const provider = resolveProviderGroupForModel(model);
+    if (model.id !== requestedId || model.credentialId || model.copilotCustomSource) {
+      throw new AdeExpectedError("Choose the full model ID for a signed-in agent, or start a chat with the exact API key.", "user");
+    }
+    if (provider === "opencode" && isFreeModelId(model.id)) return undefined;
+    if (provider !== "antigravity" && provider !== "copilot") {
+      throw new AdeExpectedError("This model needs an explicit account or key. Start a new chat with that connection or choose a signed-in handoff target.", "user");
+    }
+    const loginGeneration = providerLoginGeneration(provider);
+    const googleGeneration = provider === "antigravity" ? antigravityAuthGeneration() : undefined;
+    if (provider === "antigravity") {
+      const auth = await inspectAntigravityCredentials(process.env, { cachedKeysOnly: true });
+      if (!auth.authenticated || auth.authUnknown || (auth.effectiveMethod !== "oauth-personal" && auth.effectiveMethod !== "oauth-business")) {
+        throw new AdeExpectedError("Sign in to Antigravity with Google on this computer before handing off, or start a chat with a Gemini API key.", "user");
+      }
+    } else if (!(await savedCliSignInPresent(provider))) {
+      throw new AdeExpectedError("Sign in to GitHub for Copilot on this computer before handing off.", "user");
+    }
+    const recheck = await assertNewSessionConnection({
+      provider, mode: "chat", modelId: model.id, machineKey: localCrossMachineKey(), implicit: !explicit,
+    });
+    return () => {
+      if (loginGeneration !== providerLoginGeneration(provider)
+        || (googleGeneration !== undefined && googleGeneration !== antigravityAuthGeneration())) {
+        throw new AdeExpectedError("The sign-in changed. Choose the handoff model again.", "user");
+      }
+      nativeConnectionSwitch(provider, { id: provider === "antigravity" ? "account:google" : "account:github" });
+      recheck();
+    };
+  };
+  const unattendedHandoffRefusal = async (provider: string, root: string, route?: HandoffSignIn, mode: "chat" | "cli" = "chat") => {
     if (provider !== "claude" && provider !== "codex") return null;
-    const plan = resolveLaunchBrain({ provider, ...route }, { writeConfig: false });
+    const plan = await prepareLaunchPreview({ provider, ...route, mode });
     if (plan?.status === "unsupported") return plan.unsupported;
     const env = harnessPreflightEnv(provider, plan?.env, plan?.instanceId ?? route?.instanceId);
     return unattendedSubscriptionTurnRefusal(provider, env, root, { codexConfigToml: plan?.codexConfigToml });
@@ -74966,15 +75432,22 @@ export function createAgentChatService(args: {
    * Handoff and fork from a tracked agent CLI terminal (Claude Code, Codex, …)
    * into a new chat. A fork whose CLI conversation ADE knows copies it whole
    * through the import (native for the same agent, a replay for another); a
-   * brief, or a fork without that conversation, is the chat handoff brief built
+   * brief, or a legacy fork without that conversation, is the chat handoff brief built
    * from the CLI's conversation file, else from its last terminal output. The
    * CLI itself is left as it is.
    */
   const handoffCliSession = async (
     args: AgentChatHandoffArgs,
     row: TerminalSessionSummary,
+    attempt?: CliHandoffAttempt,
   ): Promise<AgentChatHandoffResult> => {
     const sourceId = row.id;
+    const choice = args.targetConnection;
+    // The Cloud chooser sends an id for every choice. Free has no payer.
+    const sourceProvider = attempt ? cloudHandoffSource(row) : null;
+    if (attempt && (!sourceProvider || (args.targetLaneId != null && args.targetLaneId !== row.laneId))) {
+      throw new AdeExpectedError("Choose a personal Claude or Codex CLI on this Cloud computer to hand off.", "user");
+    }
     const handoffNote = normalizeHandoffNote(args.handoffNote);
     const handoffMode = args.mode ?? "brief";
     if (args.throughTurnId?.trim()) {
@@ -74983,15 +75456,61 @@ export function createAgentChatService(args: {
     if (ptyService && agentCliWakeDeferred(sourceId)) {
       throw new Error(`This CLI is mid-turn (or another ${BRAND.NAME} runtime holds its terminal). Hand it off when its prompt is free.`);
     }
+    const sourceAccount = (source: TerminalSessionSummary) => {
+      const ids = [source.resumeMetadata?.instanceId, source.resumeMetadata?.launch?.instanceId, source.instanceId];
+      const account = ids.find(id => id != null);
+      if (sourceProvider && ids.some(id => id != null && id !== account)) {
+        throw new AdeExpectedError("The CLI’s saved accounts disagree. Choose the source again.", "user");
+      }
+      return account;
+    };
+    const { startedAt: sourceStartedAt, laneId: sourceLaneId } = row;
+    const instanceBefore = sourceAccount(row);
+    const conversationBefore = row.resumeMetadata?.targetId;
     const context = await cliLifecycle.handoffContext(row);
+    const recheckSource = () => {
+      const current = sessionService.get(sourceId);
+      if (!current || !sourceProvider || context.provider !== sourceProvider || cloudHandoffSource(current) !== sourceProvider
+        || current.startedAt !== sourceStartedAt || current.laneId !== sourceLaneId
+        || (sourceAccount(current) ?? null) !== (instanceBefore ?? null)
+        || (conversationBefore && conversationBefore !== context.conversationId)
+        || (current.resumeMetadata?.targetId ?? null) !== context.conversationId
+        || (ptyService && agentCliWakeDeferred(sourceId))) {
+        throw new AdeExpectedError("The source CLI changed. Choose the handoff destination again.", "user");
+      }
+    };
+    if (attempt) recheckSource();
+    if (attempt && handoffMode === "fork" && !context.conversationId) {
+      throw new AdeExpectedError("No CLI conversation is available to fork. Choose a brief to start a chat from the terminal output.", "user");
+    }
+    const sourceRoute = cliSessionRoute(row);
+    if (sourceRoute.openCodeSelection || row.resumeMetadata?.openCodeSelection !== undefined) {
+      throw new AdeExpectedError("This computer can’t hand off a native OpenCode connection yet.", "user");
+    }
+    const savedIds = [row.resumeMetadata?.presetId, row.resumeMetadata?.launch?.presetId, row.presetId];
+    let directSource: ReturnType<typeof sessionConnectionRoute> = null;
+    if (savedIds.some(isConnectionRoute)) {
+      if (savedIds.some(id => id && id !== sourceRoute.presetId)) {
+        throw new AdeExpectedError("The saved CLI connections disagree. Choose the API key again.", "user");
+      }
+      directSource = sessionConnectionRoute({
+        provider: context.provider ?? "", mode: "cli", presetId: sourceRoute.presetId,
+        model: row.resumeMetadata?.launch?.model, instanceId: row.resumeMetadata?.instanceId ?? row.resumeMetadata?.launch?.instanceId,
+        credentialId: row.resumeMetadata?.credentialId ?? row.resumeMetadata?.launch?.credentialId,
+      });
+    }
     const requestedModelId = typeof args.targetModelId === "string" ? args.targetModelId.trim() : "";
     // No model named: the chat continues on the model the CLI ran, else its agent's default.
-    let targetDescriptor = requestedModelId
+    const directTargetId = choice ? args.targetPresetId : directSource
+      ? directHandoffPreset(directSource, args.targetModelId || directSource.model)
+      : undefined;
+    const direct = connectionDescriptor(directTargetId);
+    let targetDescriptor = direct ?? (requestedModelId
       ? getModelById(requestedModelId) ?? resolveModelAlias(requestedModelId)
       : (context.provider ? await resolveContinuedSessionModel(context.provider, context.model) : null)
         ?? (context.provider ? getDefaultModelDescriptor(context.provider) : null)
-        ?? getAppDefaultModelDescriptor();
-    if (requestedModelId && !targetDescriptor) {
+        ?? getAppDefaultModelDescriptor());
+    if (requestedModelId && !targetDescriptor && !choice) {
       // OpenCode / DAEX Free Models may not be hydrated on a freshly started
       // brain yet; refresh once before rejecting the requested model (`ADE-DESKTOP-KD`).
       await refreshOpenCodeModelsForLaunch();
@@ -75008,11 +75527,74 @@ export function createAgentChatService(args: {
     const requestedTargetLaneId = typeof args.targetLaneId === "string" ? args.targetLaneId.trim() : "";
     const targetLaneId = requestedTargetLaneId || row.laneId;
     const targetProvider = resolveProviderGroupForModel(targetDescriptor);
-    if (isAdeCloudComputer()) {
-      const refusal = await cloudSubscriptionRefusal(targetProvider, "", "");
-      if (refusal) throw new AdeExpectedError(refusal, "user");
+    if (sourceRoute.requiresLocalKey) {
+      throw new AdeExpectedError("Choose an available connection for this CLI before handing it off.", "user");
     }
-    await guardAutomationHandoff(args, targetProvider, targetLaneId);
+    const cloudCli = isAdeCloudComputer() && (context.provider === "codex" || context.provider === "claude");
+    if (attempt && !choice && (targetProvider !== "opencode" || targetDescriptor.id !== args.targetModelId
+      || !isFreeModelId(targetDescriptor.id))) {
+      throw new AdeExpectedError("Choose a free model or select the account or key for this handoff.", "user");
+    }
+    if (choice && (targetProvider !== choice.harness || targetDescriptor.id !== args.targetModelId
+      || (!direct && (targetDescriptor.credentialId || targetDescriptor.copilotCustomSource))
+      || (choice.id === "key:antigravity-gemini:default" && !/^gemini-/i.test(targetDescriptor.providerModelId)))) {
+      throw new AdeExpectedError("Choose a model that belongs to the selected connection.", "user");
+    }
+    // Cloud upgrades writable Codex sandboxes to full access. The chooser
+    // must never turn an omitted or narrower permission into that grant.
+    const codexHandoff = attempt && targetProvider === "codex";
+    if (codexHandoff && args.permissionMode !== "plan" && args.permissionMode !== "full-auto") {
+      throw new AdeExpectedError("Choose Plan or Full access for this Codex handoff.", "user");
+    }
+    const codexPolicy = codexHandoff ? mapPermissionToCodex(args.permissionMode) : null;
+    const signIn: HandoffSignIn = direct ? { presetId: directTargetId }
+      : choice ? (choice.id.startsWith("key:") ? { credentialId: DEFAULT_API_CREDENTIAL_ID, cloudKeyVersion: choice.keyVersion } : {})
+      : context.provider !== targetProvider || sourceRoute.presetId ? {}
+      : sourceRoute.credentialId ? { credentialId: sourceRoute.credentialId }
+      : { instanceId: row.resumeMetadata?.instanceId ?? row.resumeMetadata?.launch?.instanceId ?? undefined };
+    let recheckTarget: (() => void) | undefined;
+    if (direct) {
+      const selection = { provider: targetProvider, ...signIn, model: direct.id, mode: "chat" as const };
+      const recheck = await assertNewSessionConnection({ ...selection, machineKey: localCrossMachineKey() });
+      recheckTarget = () => {
+        recheck();
+        if (!choice) return;
+        const route = sessionConnectionRoute(selection);
+        const stored = route && scopedApiConnectionForLaunch(route);
+        if (!stored || !route || connectionSourceId(apiConnectionSummary(stored, route.revision)) !== choice.source) {
+          throw new AdeExpectedError("The selected API connection changed. Choose the key again.", "user");
+        }
+      };
+      if (choice) recheckTarget();
+      await prepareLaunchPreview(selection);
+      recheckTarget();
+    } else if (choice && signIn.credentialId) {
+      nativeConnectionSwitch(targetProvider, choice);
+      const selection = { provider: targetProvider, ...signIn, modelId: targetDescriptor.id, mode: "chat" as const };
+      const recheck = await assertNewSessionConnection({
+        ...selection, keyVersion: choice.keyVersion, machineKey: localCrossMachineKey(), implicit: false,
+      });
+      recheckTarget = () => {
+        recheck();
+        checkCloudLaunchKey(choice.keyVersion, selection);
+      };
+    } else if (choice || directSource || (cloudCli && context.provider !== targetProvider)) {
+      recheckTarget = await verifyHandoffDestination(targetDescriptor, args.targetModelId, Boolean(choice));
+    }
+    if (isAdeCloudComputer()) {
+      const refusal = await cloudSubscriptionRefusal(targetProvider, signIn.presetId ?? "", signIn.credentialId ?? "", signIn.instanceId);
+      if (refusal) {
+        if (!requestedModelId && cloudCli && !signIn.credentialId && !signIn.presetId
+          && refusal === cloudSubscriptionRefusalMessage(targetProvider)) {
+          throw new AdeExpectedError(
+            `${refusal} Choose a handoff target signed in here, such as Antigravity with Google, or start a new chat with an API key.`,
+            "user",
+          );
+        }
+        throw new AdeExpectedError(refusal, "user");
+      }
+    }
+    await guardAutomationHandoff(args, targetProvider, targetLaneId, signIn);
     const cliTargetLaneChanged = targetLaneId !== row.laneId;
     if (cliTargetLaneChanged) {
       const targetLaneSummary = await laneService.getSummary(targetLaneId, { includeStatus: false }).catch(() => null);
@@ -75021,6 +75603,45 @@ export function createAgentChatService(args: {
     }
     const cliName = agentCliDisplayName(row.toolType) ?? "CLI";
     const sourceTitle = row.goal?.trim() || row.title?.trim() || cliName;
+    const targetModel = targetDescriptor.isCliWrapped ? targetDescriptor.providerModelId : targetDescriptor.id;
+    // The transcript read, admission and first send can each yield. Check the
+    // actual destination against the original choice at every commit point.
+    const recheckHandoff: HandoffTargetCheck | undefined = attempt ? (session) => {
+      recheckSource();
+      recheckTarget?.();
+      if (session.provider !== targetProvider || session.modelId !== args.targetModelId || session.model !== targetModel
+        || session.fellBackToModelId || (!choice && !isFreeModelId(session.modelId))
+        || session.presetId !== signIn.presetId || session.credentialId !== signIn.credentialId
+        || session.connectionKeyVersion !== signIn.cloudKeyVersion || session.instanceId || session.openCodeSelection
+        || Boolean(session.antigravityGoogle) !== (choice?.id === "account:google")) {
+        throw new AdeExpectedError("The handoff model or payer changed. Choose the destination again.", "user");
+      }
+      if (codexPolicy && (session.permissionMode !== args.permissionMode || session.codexConfigSource !== "flags"
+        || session.codexSandbox !== codexPolicy.sandbox || session.codexApprovalPolicy !== codexPolicy.approvalPolicy)) {
+        throw new AdeExpectedError("Codex permissions changed. Check the handoff permissions and try again.", "user");
+      }
+    } : undefined;
+    if (attempt) recheckSource();
+    recheckTarget?.();
+
+    const targetReasoningEffort = pickHandoffReasoningEffort(targetDescriptor, args.reasoningEffort ?? null);
+    const controls: HandoffControls = {
+      reasoningEffort: targetReasoningEffort,
+      fastMode: args.fastMode ?? args.codexFastMode ?? false,
+      ...(args.permissionMode ? { permissionMode: args.permissionMode } : {}),
+    };
+    const sourceRecord = async (provider: NonNullable<typeof context.provider>, id: string) => {
+      const record = await discoverExternalSessionRecord(provider, id, { includeAdeOwned: true });
+      const home = record?.configHome;
+      // Discovery represents the base home with null. A CLI may name that
+      // same account explicitly. Neither missing id is a wildcard.
+      if (!record || !home || home.credentialId || home.presetId || home.routeHomeId
+        || (attempt && context.source === "provider_transcript" && (!context.sourcePath || record.sourcePath !== context.sourcePath))
+        || (home.instanceId ?? provider) !== (instanceBefore ?? provider)) {
+        throw new AdeExpectedError("This CLI’s saved conversation is unavailable for its account.", "user");
+      }
+      return record;
+    };
 
     if (handoffMode === "fork" && context.provider && context.conversationId) {
       let laneCwd: string | null = null;
@@ -75028,6 +75649,20 @@ export function createAgentChatService(args: {
         laneCwd = laneService.getLaneBaseAndBranch(row.laneId).worktreePath ?? null;
       } catch {
         laneCwd = null;
+      }
+      // Codex's normal replay reader opens a temporary Codex chat. On Cloud
+      // that would require the very subscription this handoff is leaving.
+      // Copy local history without launching anything on the source account.
+      let recovery: { envelopes: AgentChatEventEnvelope[]; replay: true } | undefined;
+      if (attempt || (cloudCli && context.provider === "codex" && targetProvider !== context.provider
+        && !sourceRoute.presetId && !sourceRoute.credentialId)) {
+        const record = await sourceRecord(context.provider, context.conversationId);
+        const { events } = await loadWholeExternalSessionHistory({
+          provider: context.provider, sessionId: context.conversationId, record, chatSessionId: "import-preview", laneId: targetLaneId,
+        });
+        recovery = { envelopes: events, replay: true };
+        if (attempt) recheckSource();
+        recheckTarget?.();
       }
       const imported = await importExternalChatSessionWithOptions({
         ...automationOrigin(args),
@@ -75039,7 +75674,13 @@ export function createAgentChatService(args: {
         model: targetDescriptor.id,
         title: sourceTitle,
         ...(context.model ? { sourceModel: context.model } : {}),
-      }, undefined, { forceReplay: cliTargetLaneChanged, differentLane: cliTargetLaneChanged, preserveSourceTimestamps: false });
+        instanceId: signIn.instanceId,
+      }, undefined, {
+        signIn, recheckTarget, recheckHandoff, recovery, controls: attempt ? controls : undefined,
+        forceReplay: cliTargetLaneChanged || Boolean(attempt || signIn.presetId || signIn.credentialId),
+        differentLane: cliTargetLaneChanged, preserveSourceTimestamps: false,
+      });
+      if (attempt) attempt.createdId = imported.chatSessionId;
       if (row.workGroup) sessionService.setWorkGroup(imported.chatSessionId, row.workGroup);
       // Before anything (the handoff note) runs in it.
       await capImportedChatAccess(imported.chatSessionId, resolvePermissionCeiling({ actor: args.runtimeActor ?? null }));
@@ -75055,8 +75696,13 @@ export function createAgentChatService(args: {
         importedManaged.session.inheritedUnattended = true;
         persistChatState(importedManaged);
       }
+      recheckHandoff?.(ensureManagedSession(imported.chatSessionId).session);
       if (handoffNote) {
-        await sendMessage({ sessionId: imported.chatSessionId, text: handoffNote, displayText: handoffNote }, { awaitDispatch: true });
+        await sendMessage({
+          sessionId: imported.chatSessionId, text: handoffNote, displayText: handoffNote,
+          ...(attempt ? { reasoningEffort: targetReasoningEffort } : {}),
+          ...(signIn.cloudKeyVersion ? { cloudKeyVersion: signIn.cloudKeyVersion } : {}),
+        }, { awaitDispatch: true, recheckHandoff });
       }
       const laneNamingPrompt = buildHandoffLaneNamingPrompt(handoffNote, sourceTitle !== cliName ? [sourceTitle] : null);
       return {
@@ -75068,21 +75714,24 @@ export function createAgentChatService(args: {
       };
     }
 
-    const targetModel = targetDescriptor.isCliWrapped ? targetDescriptor.providerModelId : targetDescriptor.id;
-    const targetReasoningEffort = pickHandoffReasoningEffort(targetDescriptor, args.reasoningEffort ?? null);
+    if (attempt && context.source === "provider_transcript" && context.provider && context.conversationId) {
+      await sourceRecord(context.provider, context.conversationId);
+      recheckSource();
+      recheckTarget?.();
+    }
     // The chat handoff brief, fed from the CLI (the same brief a moved CLI carries).
     const brief = cliHandoffBrief(row, context, targetDescriptor);
     const created = await createSessionInternal({
       disableAutomaticApiKey: true,
+      ...signIn,
       laneId: targetLaneId,
       workGroup: row.workGroup,
       ...(args.runtimeActor ? { runtimeActor: args.runtimeActor } : {}),
       provider: targetProvider,
       model: targetModel,
       modelId: targetDescriptor.id,
-      reasoningEffort: targetReasoningEffort,
-      fastMode: args.fastMode ?? args.codexFastMode ?? false,
-      ...(args.permissionMode ? { permissionMode: args.permissionMode } : {}),
+      ...controls,
+      deferProviderWarmup: Boolean(attempt),
       ...(args.claudePermissionMode ? { claudePermissionMode: args.claudePermissionMode } : {}),
       ...(args.codexApprovalPolicy ? { codexApprovalPolicy: args.codexApprovalPolicy } : {}),
       ...(args.codexSandbox ? { codexSandbox: args.codexSandbox } : {}),
@@ -75092,8 +75741,13 @@ export function createAgentChatService(args: {
       automationRunId: args.automationRunId,
       ...(isUnattendedSession({ orchestrationParentSessionId: row.resumeMetadata?.orchestrationParentSessionId }, lookupChatAncestor)
         ? { inheritedUnattended: true as const } : {}),
-    });
+    }, undefined, recheckHandoff);
+    if (attempt) {
+      attempt.createdId = created.id;
+      attempt.brief = created;
+    }
     const createdManaged = ensureManagedSession(created.id);
+    recheckHandoff?.(createdManaged.session);
     const goal = row.goal?.trim() || null;
     if (goal) sessionService.updateMeta({ sessionId: created.id, goal });
     const briefContext = briefTitleContext(brief);
@@ -75104,8 +75758,10 @@ export function createAgentChatService(args: {
       displayText: buildHandoffDisplayText(handoffNote),
       metadata: { kind: "handoff", hideFullPrompt: true },
       reasoningEffort: targetReasoningEffort,
+      ...(signIn.cloudKeyVersion ? { cloudKeyVersion: signIn.cloudKeyVersion } : {}),
     }, {
       awaitDispatch: true,
+      recheckHandoff,
       autoTitleSeedOverride: buildBriefAutoTitleSeed(brief, handoffNote),
     });
     const laneNamingPrompt = buildHandoffLaneNamingPrompt(handoffNote, briefContext);
@@ -75156,18 +75812,74 @@ export function createAgentChatService(args: {
     remove: (sessionId) => deleteSession({ sessionId }),
   });
 
+  // Keep the same receipt across retries, including when a reply was lost.
+  // An accepted send can still reject before the provider acknowledges it.
+  type CliHandoffEntry = {
+    intent: string;
+    result: Promise<AgentChatHandoffResult>;
+    completedAt?: number;
+  };
+  const cliHandoffs = new Map<string, CliHandoffEntry>();
+  const handoffCliOnce = async (args: AgentChatHandoffArgs, row: TerminalSessionSummary) => {
+    const id = args.handoffRequestId;
+    if (!id) return handoffCliSession(args, row);
+    const intent = stableFingerprint(args);
+    for (const [key, entry] of cliHandoffs) {
+      if (entry.completedAt && Date.now() - entry.completedAt > 15 * 60_000) cliHandoffs.delete(key);
+    }
+    const existing = cliHandoffs.get(id);
+    if (existing) {
+      if (existing.intent !== intent) throw new AdeExpectedError("The handoff options changed. Choose the destination again.", "user");
+      return existing.result;
+    }
+    const attempt: CliHandoffAttempt = {};
+    const result = handoffCliSession(args, row, attempt).catch(async error => {
+      const sessionId = attempt.createdId;
+      if (!sessionId) {
+        cliHandoffs.delete(id);
+        throw error;
+      }
+      // Never discard a replay, an optimistic user message, or a chat that
+      // another send may already be using. Only an untouched brief can retry.
+      const managed = managedSessions.get(sessionId);
+      if (managed && managed.session === attempt.brief && !managed.acceptedSends
+        && !managed.eventSequence && !managed.deleted && !managed.closed && !chatHasWorkInFlightAtStop(managed)) {
+        try {
+          await deleteSession({ sessionId });
+          cliHandoffs.delete(id);
+        } catch (cleanupError) {
+          logger.warn("agent_chat.handoff_cleanup_failed", { sessionId, error: getErrorMessage(cleanupError) });
+        }
+      }
+      if (cliHandoffs.has(id)) {
+        throw new AdeExpectedError(`${CLI_HANDOFF_CREATED_WARNING} ${getErrorMessage(error)}`, "user");
+      }
+      throw error;
+    });
+    const entry: CliHandoffEntry = { intent, result };
+    cliHandoffs.set(id, entry);
+    try {
+      return await result;
+    } finally {
+      entry.completedAt = Date.now();
+    }
+  };
+
   const handoffSession = async (args: AgentChatHandoffArgs): Promise<AgentChatHandoffResult> => {
+    const targetConnection = parseHandoffConnection(args);
+    if (targetConnection) args = { ...args, targetConnection };
     const cliSource = sessionService.get(typeof args.sourceSessionId === "string" ? args.sourceSessionId.trim() : "");
     if (cliSource?.toolType === "t3-chat") throw new AdeExpectedError("T3 Code history is read-only.", "user");
-    if (cliSource && isTrackedAgentCliRow(cliSource)) return handoffCliSession(args, cliSource);
+    if (cliSource && isTrackedAgentCliRow(cliSource)) return handoffCliOnce(args, cliSource);
+    if (args.handoffRequestId) throw new AdeExpectedError("Only a Cloud CLI can hand off to an explicit connection.", "user");
     const sourceId = args.sourceSessionId.trim();
-    const targetId = args.targetModelId.trim();
+    const targetId = typeof args.targetModelId === "string" ? args.targetModelId.trim() : "";
     const handoffNote = normalizeHandoffNote(args.handoffNote);
     if (!sourceId.length) {
       throw new Error("A source session is required to hand off a chat.");
     }
     if (!targetId.length) {
-      throw new Error(`Pass the model to hand this chat to (--model <id>). ${unknownModelHint()}`);
+      throw new AdeExpectedError(`Pass the model to hand this chat to (--model <id>). ${unknownModelHint()}`, "user");
     }
     assertChatRuntimeOwnedHere(sourceId, "hand off");
 
@@ -75176,6 +75888,15 @@ export function createAgentChatService(args: {
     }
     const ended = cliSource.status !== "running";
     const managed = ensureManagedSession(sourceId, ended ? { handoffSnapshot: true } : undefined);
+    const sourcePresetId = managed.session.presetId;
+    const directSource = sessionConnectionRoute({ ...managed.session, mode: "chat" });
+    const directTargetId = directSource ? directHandoffPreset(directSource, args.targetModelId) : undefined;
+    const checkHandoffRoute = () => {
+      if (managed.session.presetId !== sourcePresetId && (directSource || isConnectionRoute(managed.session.presetId))) {
+        throw new AdeExpectedError("The chat’s connection changed. Choose the handoff model again.", "user");
+      }
+      if (directSource) sessionConnectionRoute({ ...managed.session, mode: "chat" });
+    };
     // A regular summary reconciles missing parents and provider pointers.
     // Leave the ended source exactly as it was.
     const sourceSession: AgentChatSessionSummary | null = ended ? {
@@ -75207,8 +75928,19 @@ export function createAgentChatService(args: {
       ensureSessionIdleForHandoff(managed);
     }
 
-    let targetDescriptor = getModelById(targetId) ?? resolveModelAlias(targetId);
-    if (!targetDescriptor) {
+    checkHandoffRoute();
+    let recheckTarget: (() => void) | undefined;
+    if (directSource && directTargetId) {
+      const selection = { provider: directSource.harness, mode: "chat" as const, presetId: directTargetId, model: targetId };
+      recheckTarget = await assertNewSessionConnection({ ...selection, machineKey: localCrossMachineKey() });
+      await prepareLaunchPreview(selection);
+      checkHandoffRoute();
+      recheckTarget();
+      if (directTargetId === sourcePresetId) await prepareSessionLaunch(managed);
+    }
+    let targetDescriptor = directTargetId ? connectionDescriptor(directTargetId, targetId)
+      : getModelById(targetId) ?? resolveModelAlias(targetId);
+    if (!targetDescriptor && !directTargetId) {
       // OpenCode / DAEX Free Models may not be hydrated on a freshly started
       // brain yet; refresh once before rejecting the requested model (`ADE-DESKTOP-KD`).
       await refreshOpenCodeModelsForLaunch();
@@ -75219,6 +75951,9 @@ export function createAgentChatService(args: {
     }
 
     const targetProvider = resolveProviderGroupForModel(targetDescriptor);
+    if (directSource && !directTargetId) {
+      recheckTarget = await verifyHandoffDestination(targetDescriptor, args.targetModelId);
+    }
     const handoffMode = args.mode ?? "brief";
     const requestedTargetLaneId = typeof args.targetLaneId === "string" ? args.targetLaneId.trim() : "";
     const sourceLaneId = managed.session.laneId;
@@ -75248,6 +75983,7 @@ export function createAgentChatService(args: {
     if (ended && targetLaneId === sourceLaneId && (await laneService.getSummary(targetLaneId))?.archivedAt) {
       throw new Error("Pick an active lane for this handoff.");
     }
+    checkHandoffRoute();
     const sourceProvider = managed.session.provider;
     // "Fork from here": keep the conversation only through one finished turn.
     // Applies to both fork and brief handoffs. The latest turn is an ordinary
@@ -75272,14 +76008,15 @@ export function createAgentChatService(args: {
     }
     const forkFromEarlierTurn = forkPoint?.nextTurnId != null;
     let codexForkBeforeTurnId: string | null = null;
-    if (!ended && !hasPendingProviderReplay(managed) && !forkIntoDifferentLane && forkFromEarlierTurn
+    const sameDirectRoute = !directSource || directTargetId === sourcePresetId;
+    if (sameDirectRoute && !ended && !hasPendingProviderReplay(managed) && !forkIntoDifferentLane && forkFromEarlierTurn
       && sourceProvider === "codex" && targetProvider === "codex") {
       const codexRuntime = await ensureCodexSessionRuntime(managed);
       if (codexServerSupportsForkBeforeTurn(codexRuntime.serverVersion)) {
         codexForkBeforeTurnId = forkPoint.nextTurnId;
       }
     }
-    const sameRouteFork = !ended && handoffMode === "fork"
+    const sameRouteFork = sameDirectRoute && !ended && handoffMode === "fork"
       && !forkIntoDifferentLane
       && providerSupportsHandoffFork(sourceProvider)
       && targetProvider === sourceProvider
@@ -75288,7 +76025,8 @@ export function createAgentChatService(args: {
     // A native fork needs the source account's history. Both forks and briefs
     // keep an explicit credential within its provider. Use the same choice for
     // Cloud preflight and creation, without also picking a subscription.
-    const forkPreset = sameRouteFork && targetDescriptor.id === managed.session.modelId ? managed.session.presetId?.trim() : undefined;
+    const forkPreset = directTargetId ?? (sameRouteFork && targetDescriptor.id === managed.session.modelId
+      ? managed.session.presetId?.trim() : undefined);
     const forkKey = !forkPreset && targetProvider === sourceProvider
       ? managed.session.credentialId?.trim() : undefined;
     const forkInstanceId = sameRouteFork && !forkPreset && !forkKey ? resolveSessionInstance(managed)?.id : undefined;
@@ -75299,6 +76037,8 @@ export function createAgentChatService(args: {
     await guardAutomationHandoff(args, targetProvider, targetLaneId, {
       instanceId: forkInstanceId, presetId: forkPreset, credentialId: forkKey,
     });
+    checkHandoffRoute();
+    recheckTarget?.();
     // Cursor's "native" fork is native only in the sense that it stays on the
     // same provider — there is no SDK fork API, so the new chat starts on a
     // fresh agent and needs the same full transcript replay a cross-provider
@@ -75465,6 +76205,8 @@ export function createAgentChatService(args: {
       throw new Error("This chat changed. Try handoff again.");
     }
     const inheritedAccess = ended && args.permissionMode ? undefined : managed.session;
+    checkHandoffRoute();
+    recheckTarget?.();
     const created = await createSessionInternal({
       disableAutomaticApiKey: true,
       laneId: targetLaneId,
@@ -75852,7 +76594,7 @@ export function createAgentChatService(args: {
     }
     if (launch.model != null) portable(launch.model, 300, "model");
     if (launch.reasoningEffort != null) portable(launch.reasoningEffort, 100, "reasoning effort");
-    if (launch.presetId != null) portable(launch.presetId, 300, "preset");
+    if (launch.presetId != null) portable(launch.presetId, isConnectionRoute(launch.presetId) ? 512 : 300, "preset");
     const refusal = cliMoveRefusal(readCliSessionRoute({ ...launch, inheritedUnattended: capsule.source.inheritedUnattended }));
     if (refusal) throw new Error(refusal);
     if (cli.conversation !== undefined) {
@@ -76244,6 +76986,7 @@ export function createAgentChatService(args: {
             return "The original chat uses a different account. Choose a new chat on this computer or switch to the original account.";
           }
         }
+        if (isConnectionRoute(managed.session.presetId)) await prepareSessionLaunch(managed);
         const reason = await launchRouteBlockReason(managed);
         if (reason) return reason;
         return capsule.source.inheritedUnattended || carriesUnattendedWork(original)
@@ -76465,7 +77208,7 @@ export function createAgentChatService(args: {
     }
     const { credentialId, presetId } = managed.session;
     if (credentialId || presetId) {
-      const plan = resolveLaunchBrain({ provider, credentialId, presetId }, { writeConfig: false });
+      const plan = resolveLaunchBrain(sessionHarnessSelection({ ...managed.session, provider, mode: "chat" }), { writeConfig: false });
       const home = plan?.status === "ready" && plan.env[PROVIDER_INSTANCE_ENV_KEY[provider]]?.trim();
       if (!home) throw new Error("The original provider’s history is unavailable on this computer.");
       return home;
@@ -76711,7 +77454,8 @@ export function createAgentChatService(args: {
     }
 
     const targetId = args.targetModelId?.trim();
-    const targetDescriptor = targetId ? getModelById(targetId) ?? resolveModelAlias(targetId) : undefined;
+    const targetDescriptor = targetId ? connectionDescriptor(managed.session.presetId, args.targetModelId)
+      ?? getModelById(targetId) ?? resolveModelAlias(targetId) : undefined;
     if (!targetDescriptor || targetDescriptor.deprecated) {
       throw new Error(`Pass a model the other machine has (--model <id>). ${unknownModelHint()}`);
     }
@@ -77335,7 +78079,7 @@ export function createAgentChatService(args: {
         : null;
       instanceId = holder?.id ?? currentDefaultInstanceId(provider) ?? null;
     }
-    const brain = routed ? resolveLaunchBrain({ provider, ...route }, { writeConfig: false }) : null;
+    const brain = routed ? await prepareLaunchPreview({ provider, ...route, mode: "cli", model: metadata?.launch?.model }) : null;
     const configHome = routed
       ? (brain?.status === "ready" ? brain.env[provider === "codex" ? "CODEX_HOME" : "CLAUDE_CONFIG_DIR"] : null)
       : cliMoveConfigHome(provider, instanceId);
@@ -77536,8 +78280,13 @@ export function createAgentChatService(args: {
     provider: string,
     route: Pick<AgentChatCrossMachineDestinationPreflightArgs, "targetAccount" | "targetCredentialId" | "targetPresetId">,
   ): Promise<string | null> => {
-    if (provider !== "claude" && provider !== "codex") return null;
     const preset = route.targetPresetId ?? "";
+    if (isConnectionRoute(preset)) {
+      if (route.targetAccount || route.targetCredentialId) return "Choose one API connection for the move.";
+      await prepareLaunchPreview({ provider, presetId: preset, mode: "chat" });
+      return null;
+    }
+    if (provider !== "claude" && provider !== "codex") return null;
     const credential = route.targetCredentialId ?? "";
     if (!isAdeCloudComputer()) {
       // Moving a native key chat never authorizes a fallback to a working login.
@@ -77570,7 +78319,8 @@ export function createAgentChatService(args: {
     const blockingErrors: string[] = [];
     const warnings: string[] = [];
     const targetId = args.targetModelId?.trim();
-    const targetDescriptor = targetId ? getModelById(targetId) ?? resolveModelAlias(targetId) : undefined;
+    const targetDescriptor = targetId ? connectionDescriptor(args.cliToolType ? null : args.targetPresetId, args.targetModelId)
+      ?? getModelById(targetId) ?? resolveModelAlias(targetId) : undefined;
     // A moved agent CLI runs its own CLI here with its own model and sign-in,
     // so the chat model checks don't apply; the CLI says what it needs when
     // it starts (cliCrossMachineMove.ts).
@@ -77595,6 +78345,10 @@ export function createAgentChatService(args: {
         gitBundleSupport: true, batchMoveSupport: 1, cliMoveSupport: 1, issueLinkSupport: 1, heldMessageSupport: 1,
       };
     }
+    const direct = cliToolType ? null : decodeConnectionRoute(args.targetPresetId);
+    const recheckDirect = direct && targetDescriptor ? await assertNewSessionConnection({
+      provider: direct.harness, mode: "chat", presetId: args.targetPresetId, model: args.targetModelId, machineKey: localCrossMachineKey(),
+    }) : undefined;
     if (targetDescriptor && !cliToolType) {
       const targetProvider = resolveProviderGroupForModel(targetDescriptor);
       // A visible model or signed-in CLI is insufficient for a Cloud Chat.
@@ -77618,10 +78372,10 @@ export function createAgentChatService(args: {
         // The route check above verified the selected key on this computer.
         const verifiedNativeKey = (targetProvider === "claude" || targetProvider === "codex")
           && args.targetCredentialId === DEFAULT_API_CREDENTIAL_ID && !args.targetPresetId && !args.targetAccount;
-        if (verifiedNativeKey) {
+        if (verifiedNativeKey || isConnectionRoute(args.targetPresetId)) {
           providerAuthorized = !providerIsDisabled(targetProvider);
-          modelAvailable = providerAuthorized && listModelDescriptorsForProvider(targetProvider)
-            .some((model) => !model.deprecated && model.id === targetDescriptor.id);
+          modelAvailable = providerAuthorized && (isConnectionRoute(args.targetPresetId) || listModelDescriptorsForProvider(targetProvider)
+            .some((model) => !model.deprecated && model.id === targetDescriptor.id));
         } else {
           const availableModels = await readProviderModelsHere(targetProvider);
           modelAvailable = availableModels.some((model) =>
@@ -77846,7 +78600,11 @@ export function createAgentChatService(args: {
       }
     }
 
+    // A receiving host confirms the exact revision after destination checks.
+    // Older hosts omit this acknowledgement and cannot safely accept a move.
+    if (providerAuthorized && modelAvailable && !blockingErrors.length) recheckDirect?.();
     return {
+      ...(direct && providerAuthorized && modelAvailable && !blockingErrors.length ? { connectionPresetId: args.targetPresetId } : {}),
       providerAuthorized,
       modelAvailable,
       remoteBranchHeadSha,
@@ -78192,10 +78950,8 @@ export function createAgentChatService(args: {
    * Safe to run again for the same chat: the provider step runs once, and
    * the history import skips the events it already has.
    */
-  const restoreSavedCloudChat = async (restoreArgs: {
+  const restoreSavedCloudChat = async (restoreArgs: SavedChatConnection & {
     inheritedUnattended?: true;
-    credentialId?: string;
-    presetId?: string;
     sessionId: string;
     laneId: string;
     modelId: string;
@@ -78225,10 +78981,12 @@ export function createAgentChatService(args: {
     identity?: { identityKey: "cto"; botId: string } | null;
   }): Promise<{ sessionId: string; restoredWith: "capsule" | "replay" | "earlier" }> => {
     const sessionId = restoreArgs.sessionId.trim();
-    const descriptor = getModelById(restoreArgs.modelId) ?? resolveModelAlias(restoreArgs.modelId);
+    const descriptor = connectionDescriptor(restoreArgs.presetId, restoreArgs.modelId)
+      ?? getModelById(restoreArgs.modelId) ?? resolveModelAlias(restoreArgs.modelId);
     if (!descriptor || descriptor.deprecated) {
       throw new Error(`This chat's model '${restoreArgs.modelId}' is not available on this computer.`);
     }
+    const pin = await verifySavedOpenCodeChatRoute(restoreArgs.modelId, descriptor, restoreArgs);
     const provider = resolveProviderGroupForModel(descriptor);
     const model = descriptor.isCliWrapped ? descriptor.providerModelId : descriptor.id;
     const capsule = restoreArgs.capsule?.source.provider === provider ? restoreArgs.capsule : null;
@@ -78242,8 +79000,9 @@ export function createAgentChatService(args: {
       inheritedUnattended: restoreArgs.inheritedUnattended ?? restoreArgs.capsule?.source.inheritedUnattended,
       credentialId: restoreArgs.credentialId,
       presetId: restoreArgs.presetId,
+      ...(pin ? { connectionKeyVersion: pin.connectionKeyVersion } : {}),
       provider,
-      model,
+      model: pin?.modelId ?? model,
       modelId: descriptor.id,
       workGroup: normalizeSessionWorkGroup(restoreArgs.workGroup !== undefined ? restoreArgs.workGroup : restoreArgs.capsule?.source.workGroup),
       title: restoreArgs.title?.trim() || null,
@@ -78410,19 +79169,36 @@ export function createAgentChatService(args: {
     if (cli && cli.provider !== provider) throw new Error("This CLI's saved history belongs to a different provider.");
     const copy = readCliSessionRoute(cliRoute);
     const saved = readCliSessionRoute(cli?.launch);
+    if ((copy.disableAutomaticApiKey || saved.disableAutomaticApiKey) && (provider !== "antigravity" || cli)) {
+      throw new AdeExpectedError("This CLI’s saved Google sign-in does not match its history.", "user");
+    }
+    if (copy.openCodeSelection || saved.openCodeSelection) {
+      throw new AdeExpectedError("This computer can’t restore a native OpenCode connection yet.", "user");
+    }
     if (copy.requiresLocalKey || saved.requiresLocalKey) {
       throw new Error("This CLI needs a sign-in from its original computer. Start a new CLI and choose a sign-in here.");
+    }
+    if ((copy.connectionKeyVersion || saved.connectionKeyVersion)
+      && (provider !== "opencode" || !copy.connectionKeyVersion || cli)) {
+      // Only the screen travels for OpenCode. A capsule cannot supply or
+      // override its provider, model, or key revision.
+      throw new AdeExpectedError("This CLI’s saved OpenCode connection does not match its history.", "user");
     }
     if (cliRoute && (saved.credentialId || saved.presetId)
       && (copy.credentialId !== saved.credentialId || copy.presetId !== saved.presetId)) {
       throw new Error("The CLI's saved history and screen have different sign-ins. Start a new CLI and choose a sign-in here.");
     }
     const route = cliRoute ? copy : saved;
+    sessionConnectionRoute({ provider, ...route, mode: "cli", model: cli?.launch?.model });
     const inheritedUnattended = copy.inheritedUnattended || saved.inheritedUnattended || capsule?.source.inheritedUnattended;
     return { provider, cli, route, inheritedUnattended, toolType };
   };
 
   const checkSavedCliRoute = async (provider: NonNullable<ReturnType<typeof cliMoveProvider>>, route: CliSessionRoute) => {
+    if (route.connectionKeyVersion) {
+      await assertOpeningKey({ provider, mode: "cli", model: route.model }, route.connectionKeyVersion);
+      return null;
+    }
     if (!route.credentialId && !route.presetId) return null;
     if (isCliPresetGatedHarness(provider)) throw new Error("This CLI cannot use its saved sign-in on this computer.");
     await requireSharedRestoreKey(provider, route.presetId, route.credentialId);
@@ -78430,8 +79206,7 @@ export function createAgentChatService(args: {
       const refusal = nativeKeyRefusal(provider);
       if (refusal) throw new Error(refusal);
     }
-    await prepareHarnessLaunch({ provider, ...route });
-    const plan = resolveLaunchBrain({ provider, ...route }, { writeConfig: false });
+    const plan = await prepareLaunchPreview({ provider, ...route, mode: "cli" });
     if (plan?.status !== "ready" || plan.provider !== provider) {
       throw new Error("This CLI's saved key or preset is unavailable. Check it in Providers before continuing.");
     }
@@ -78472,8 +79247,11 @@ export function createAgentChatService(args: {
   }): Promise<{ sessionId: string; restoredWith: "capsule" | "fresh" | "earlier" }> => {
     const sessionId = restoreArgs.sessionId.trim();
     const { provider, cli, route, inheritedUnattended, toolType } = savedCliSignIn(restoreArgs.toolType, restoreArgs.cliRoute, restoreArgs.capsule);
-    const routed = Boolean(route.credentialId || route.presetId);
+    const routed = Boolean(route.credentialId || route.presetId || route.connectionKeyVersion);
     const hasPrompt = restoreArgs.prompt.trim().length > 0;
+    if (provider === "opencode" && !cli && !routed && hasPrompt) {
+      throw new AdeExpectedError("This OpenCode screen has no saved sign-in. Start a new CLI and choose a sign-in before sending.", "user");
+    }
     const typeMessage = async () => {
       if (!hasPrompt) return;
       const typed = await typeIntoAgentCliWhenFree({
@@ -78503,11 +79281,14 @@ export function createAgentChatService(args: {
       // A retry after the CLI started: type the message only if this send id never reached it.
       if (!alreadySent()) {
         const running = cliSessionRoute(existing);
-        if (cliMoveProvider(existing) !== provider || running.requiresLocalKey
+        if (cliMoveProvider(existing) !== provider || running.requiresLocalKey || running.openCodeSelection
+          || running.disableAutomaticApiKey !== route.disableAutomaticApiKey
           || running.credentialId !== route.credentialId || running.presetId !== route.presetId
+          || running.connectionKeyVersion !== route.connectionKeyVersion || running.model !== route.model
           || (inheritedUnattended && !running.inheritedUnattended)) {
           throw new Error("The running CLI no longer matches its saved sign-in or automation settings. Open the CLI before sending another message.");
         }
+        if (route.connectionKeyVersion) await checkSavedCliRoute(provider, route);
         await typeMessage();
         markSent();
       }
@@ -78523,7 +79304,7 @@ export function createAgentChatService(args: {
       home = plan?.env[provider === "codex" ? "CODEX_HOME" : "CLAUDE_CONFIG_DIR"] ?? null;
     }
     if (inheritedUnattended) {
-      const refusal = await unattendedHandoffRefusal(provider, lane.worktreePath, { ...route, instanceId: instanceId ?? undefined });
+      const refusal = await unattendedHandoffRefusal(provider, lane.worktreePath, { ...route, instanceId: instanceId ?? undefined }, "cli");
       if (refusal) throw new Error(refusal);
     }
     let resumeTargetId: string | null = null;
@@ -79175,7 +79956,9 @@ export function createAgentChatService(args: {
         });
       }
 
-      const targetDescriptor = getModelById(capsule.target.targetModelId) ?? resolveModelAlias(capsule.target.targetModelId);
+      const carriedRoute = readCrossMachineRoute(capsule.route);
+      const targetDescriptor = connectionDescriptor(carriedRoute?.presetId, capsule.target.targetModelId)
+        ?? getModelById(capsule.target.targetModelId) ?? resolveModelAlias(capsule.target.targetModelId);
       if (!targetDescriptor || targetDescriptor.deprecated) {
         throw new Error(`Destination model '${capsule.target.targetModelId}' is no longer available.`);
       }
@@ -79189,7 +79972,6 @@ export function createAgentChatService(args: {
       const reusedSession = Boolean(sessionService.get(deterministicSessionId));
       // The source chat's route, kept where this machine can honour it. An
       // account must match the source workspace when its id is available.
-      const carriedRoute = readCrossMachineRoute(capsule.route);
       const route = carriedRoute && !carriedRoute.dropped ? carriedRoute : null;
       const keptInstanceId = route?.account && (route.account.accountId || route.account.email)
         ? movedAccountInstance(targetProvider, route.account.email, route.account.accountId)
@@ -81137,6 +81919,10 @@ export function createAgentChatService(args: {
     options: {
       targetProvider: AgentChatProvider;
       targetDescriptor: NonNullable<ReturnType<typeof getModelById>>;
+      signIn?: HandoffSignIn;
+      controls?: HandoffControls;
+      recheckTarget?: () => void;
+      recheckHandoff?: HandoffTargetCheck;
       laneWorktreePath: string;
       importedAt: number;
       differentLane?: boolean;
@@ -81251,10 +82037,14 @@ export function createAgentChatService(args: {
       : options.targetDescriptor.id;
     let createdSessionId: string | null = null;
     try {
+      options.recheckTarget?.();
       const created = await createSessionInternal({
         disableAutomaticApiKey: true,
         laneId: args.laneId,
         provider: options.targetProvider,
+        ...options.signIn,
+        ...options.controls,
+        deferProviderWarmup: Boolean(options.recheckHandoff),
         ...automationOrigin(args),
         model: targetModel,
         modelId: options.targetDescriptor.id,
@@ -81265,9 +82055,10 @@ export function createAgentChatService(args: {
           ? { instanceId: args.instanceId.trim() }
           : {}),
         ...importedCreateTimestampFields(importedTimestamps),
-      });
+      }, undefined, options.recheckHandoff);
       createdSessionId = created.id;
       const managed = ensureManagedSession(created.id);
+      options.recheckHandoff?.(managed.session);
       const seeded = envelopes.map((envelope) => ({
         ...envelope,
         sessionId: created.id,
@@ -81558,6 +82349,10 @@ export function createAgentChatService(args: {
     args: AgentChatImportExternalSessionArgs,
     reopen?: ImportReopenSource,
     internalOptions?: {
+      signIn?: HandoffSignIn;
+      controls?: HandoffControls;
+      recheckTarget?: () => void;
+      recheckHandoff?: HandoffTargetCheck;
       forceReplay?: boolean;
       differentLane?: boolean;
       preserveSourceTimestamps?: boolean;
@@ -81583,9 +82378,8 @@ export function createAgentChatService(args: {
       throw externalChatImportError("EXTERNAL_CHAT_SESSION_INVALID_ARGS", "laneId is required.");
     }
     const requestedModelId = typeof args.model === "string" ? args.model.trim() : "";
-    const targetDescriptor = requestedModelId
-      ? getModelById(requestedModelId) ?? resolveModelAlias(requestedModelId)
-      : null;
+    const targetDescriptor = connectionDescriptor(internalOptions?.signIn?.presetId, args.model)
+      ?? (requestedModelId ? getModelById(requestedModelId) ?? resolveModelAlias(requestedModelId) : null);
     if (requestedModelId && (!targetDescriptor || targetDescriptor.deprecated)) {
       throw externalChatImportError("EXTERNAL_CHAT_SESSION_INVALID_ARGS", `Unknown model '${requestedModelId}'. ${unknownModelHint()}`);
     }
@@ -81655,6 +82449,10 @@ export function createAgentChatService(args: {
       const targetProvider = sourceDescriptor ? resolveProviderGroupForModel(sourceDescriptor) : provider;
       if (targetProvider !== provider || (internalOptions?.forceReplay && sourceDescriptor)) {
         return importExternalChatSessionViaReplay(normalizedArgs, {
+          signIn: internalOptions?.signIn,
+          controls: internalOptions?.controls,
+          recheckTarget: internalOptions?.recheckTarget,
+          recheckHandoff: internalOptions?.recheckHandoff,
           targetProvider,
           targetDescriptor: sourceDescriptor!,
           laneWorktreePath: launchContext.laneWorktreePath,
@@ -81711,6 +82509,10 @@ export function createAgentChatService(args: {
       );
     }
     return withModelNotice(await importExternalChatSessionViaReplay(normalizedArgs, {
+      signIn: internalOptions?.signIn,
+      controls: internalOptions?.controls,
+      recheckTarget: internalOptions?.recheckTarget,
+      recheckHandoff: internalOptions?.recheckHandoff,
       targetProvider: resolveProviderGroupForModel(replayDescriptor),
       targetDescriptor: replayDescriptor,
       laneWorktreePath: launchContext.laneWorktreePath,
@@ -82427,6 +83229,7 @@ export function createAgentChatService(args: {
       managed,
       submittedText: agentText,
       cloudKeyVersion: sendArgs.cloudKeyVersion,
+      ...(isConnectionRoute(managed.session.presetId) ? { connectionPresetId: managed.session.presetId } : {}),
       ...(managed.session.provider === "claude" && managed.session.orchestrationParentSessionId
         ? { claudeSignInRetry: sendArgs } : {}),
       promptText,
@@ -88792,15 +89595,18 @@ export function createAgentChatService(args: {
     if (managed.runtime) teardownRuntime(managed, managed.runtime.kind === "copilot" ? "restart" : "handle_close");
     const copilotDownload = chatPinnedToolDownload(managed, "copilot");
     if (copilotDownload) await copilotDownload;
-    // The pool keys on the env: a changed sign-in gets a new worker.
+    if (isConnectionRoute(managed.session.presetId)) await prepareSessionLaunch(managed);
+    // The worker and the model must be from the same selection across setup awaits.
+    const presetAtOpen = managed.session.presetId;
+    const direct = sessionConnectionRoute({ ...managed.session, mode: "chat" });
+    const descriptor = resolveSessionModelDescriptor(managed.session);
+    const modelId = direct?.model ?? descriptor?.providerModelId ?? "auto";
     const baseEnv: NodeJS.ProcessEnv = { ...buildAgentRuntimeEnv(managed), ADE_PROVIDER_LOGIN_GEN: String(providerLoginGeneration("copilot")) };
     const executable = resolveCopilotSdkRuntime({ env: baseEnv });
     if (executable.source === "fallback-command") throw pinnedToolNotReadyError("copilot", "the Copilot runtime");
     const home = copilotConfigHome({ env: baseEnv });
     const acquired = await acquireCopilotSdkConnection({ cliPath: executable.path, baseDirectory: home, baseEnv, logger });
     const persisted = readPersistedState(managed.session.id);
-    const descriptor = resolveSessionModelDescriptor(managed.session);
-    const modelId = descriptor?.providerModelId ?? "auto";
     const usesCopilotCustomRoute = Boolean(baseEnv.COPILOT_PROVIDER_BASE_URL?.trim());
     try {
       const persistedSessionId = persistedCopilotSessionId(managed.session.provider, persisted);
@@ -88842,7 +89648,7 @@ export function createAgentChatService(args: {
         : copilotCallerWithAppsDefer ?? undefined;
       const sessionOptions = {
         cwd: managed.laneWorktreePath,
-        model: modelId === "auto" ? undefined : modelId,
+        model: direct?.model ?? (modelId === "auto" ? undefined : modelId),
         reasoningEffort: modelId === "auto" && !usesCopilotCustomRoute
           ? null
           : validateSessionReasoningEffort({
@@ -88852,7 +89658,7 @@ export function createAgentChatService(args: {
             tiers: sessionPresetReasoningTiers(managed),
           }),
         contextTier: managed.session.copilotContextTier ?? "default",
-        autoTier: managed.session.copilotAutoTier ?? null,
+        autoTier: direct ? null : managed.session.copilotAutoTier ?? null,
         permissionMode: managed.session.copilotPermissionMode ?? "ask",
         backgroundCompactionThreshold: copilotCompactionThreshold(managed),
         mcpServers: copilotMcpServers,
@@ -88890,9 +89696,14 @@ export function createAgentChatService(args: {
       // all: Copilot refuses the whole session. Open it on Copilot's default
       // tier instead, and say why once.
       const openSession = async (config: Parameters<typeof acquired.pooled.openSession>[0], resume: boolean) => {
+        if (managed.session.presetId !== presetAtOpen) {
+          throw new AdeExpectedError("The selected Copilot connection changed. Try again.", "user");
+        }
+        if (direct) assertConnectionCurrent(direct);
         try {
           return await acquired.pooled.openSession(config, resume);
         } catch (error) {
+          if (direct) throw error;
           const tier = sessionOptions.autoTier;
           const refused = tier ? copilotAutoTierRefusalMessage(error, tier) : null;
           if (!refused) throw error;
@@ -88942,7 +89753,7 @@ export function createAgentChatService(args: {
         kind: "copilot", poolKey: acquired.poolKey, poolGeneration: acquired.generation,
         sdk: acquired.pooled, sdkSessionId: opened.sessionId, modelId,
         contextTier: managed.session.copilotContextTier ?? "default",
-        autoTier: managed.session.copilotAutoTier ?? null,
+        autoTier: direct ? null : managed.session.copilotAutoTier ?? null,
         pendingAutoTier: null,
         autoModeRecovery: opened.autoModeRecovery === true,
         mcpApps: opened.mcpApps === true,
@@ -90871,7 +91682,7 @@ export function createAgentChatService(args: {
     // copy (P5 §5.3), the chat says so. One set of lines per turn: a message
     // into a running turn adds none.
     const loginLines = !sessionTurnRunning(managed);
-    const loginGate = providerLoginGate(managed.session.provider, {
+    const loginGate = isConnectionRoute(managed.session.presetId) ? null : providerLoginGate(managed.session.provider, {
       firstCloudChat: loginLines,
       instanceId: resolvedInstanceIdOf(managed),
       onWait: (message, providerLogin) => {
@@ -90890,7 +91701,35 @@ export function createAgentChatService(args: {
       emitChatEvent(managed, { type: "system_notice", noticeKind: notice.severity, severity: notice.severity, status: notice.status, message: notice.message, providerLogin: notice.providerLogin });
     }
 
+    prepared.recheckHandoff?.(managed.session);
     checkCloudLaunchKey(prepared.cloudKeyVersion, managed.session);
+    // Some wakes bypass the interactive send gate. A restored chat has no
+    // prepared plan yet. A queued message must still use its original route.
+    const connectionId = isConnectionRoute(managed.session.presetId) ? managed.session.presetId : undefined;
+    if (prepared.connectionPresetId !== connectionId) {
+      throw new AdeExpectedError("The API connection changed before this message was sent. Choose it again.", "user");
+    }
+    if (connectionId) {
+      if (directLaunches.get(managed)?.plan?.presetId !== connectionId) await prepareSessionLaunch(managed);
+      prepared.recheckHandoff?.(managed.session);
+      const route = sessionConnectionRoute({ ...managed.session, mode: "chat" });
+      if (!route || managed.session.presetId !== connectionId) {
+        throw new AdeExpectedError("The API connection changed before this message was sent. Choose it again.", "user");
+      }
+      requireDirectConnectionPlan(route, resolveSessionLaunchPlan(managed));
+    }
+    const openingKey = managed.openingKeyVersion;
+    if (openingKey) {
+      const { provider, credentialId, modelId } = managed.session;
+      await assertOpeningKey({ ...managed.session, mode: "chat" }, openingKey);
+      if (managed.openingKeyVersion !== openingKey || managed.session.provider !== provider
+        || managed.session.credentialId !== credentialId || managed.session.modelId !== modelId) {
+        throw new AdeExpectedError("The selected key changed while preparing this chat. Try again.", "user");
+      }
+      prepared.recheckHandoff?.(managed.session);
+      delete managed.openingKeyVersion;
+      persistChatState(managed);
+    }
     // Both dispatch commit points cancel the pending auto-resume: this one and
     // the accepted branch of `enqueueSteerOrDrop`. Together they cover every
     // route a message can take — send, steer, wake queue, continuity capsule
@@ -91653,6 +92492,7 @@ export function createAgentChatService(args: {
   };
 
   type SendMessageOptions = {
+    recheckHandoff?: HandoffTargetCheck;
     /**
      * Lane sharing: the author the HOST verified (a guest's account). Read
      * only by the public `sendMessage`, which strips any `metadata.author` the
@@ -91798,6 +92638,7 @@ export function createAgentChatService(args: {
       onBackendDispatched?: () => void;
       preparedMessage?: PreparedSendMessage;
       routeActiveToSteer?: false;
+      recheckHandoff?: HandoffTargetCheck;
       pastedPromptAlreadyMaterialized?: boolean;
       releasingHeldSteer?: boolean;
       /** `rerunLastTurn`'s token: lets its own resend past its lock. */
@@ -91855,6 +92696,7 @@ export function createAgentChatService(args: {
     options?: SendMessageOptions,
   ): Promise<void | AgentChatSteerResult> {
     const managed = ensureManagedSession(args.sessionId);
+    options?.recheckHandoff?.(managed.session);
     checkCloudLaunchKey(args.cloudKeyVersion, managed.session);
     // `/side <question>` from any client (the desktop and iOS composers catch
     // it first; `ade chat send` and SDK hosts reach here) opens the
@@ -92492,7 +93334,7 @@ export function createAgentChatService(args: {
     const sendScoutState = managed.session.identityKey === "cto" ? scoutServicesForManaged(managed).state : null;
     if (!options?.preparedMessage && sendScoutState
       && !managed.session.fallbackChainState?.origin && !ctoThreadIsBusy(managed)) {
-      await applyCtoAccountChoice(managed, sendScoutState.getIdentity().modelPreferences?.instanceId);
+      if (!isConnectionRoute(managed.session.presetId)) await applyCtoAccountChoice(managed, sendScoutState.getIdentity().modelPreferences?.instanceId);
     }
     await prepareCtoTurnContext(args.sessionId);
     if (!options?.preparedMessage) await recoverMissingLaneWorktree(managed);
@@ -92513,6 +93355,7 @@ export function createAgentChatService(args: {
     }
     assertNotStopped();
     refuseWakeOnFreeModel();
+    options?.recheckHandoff?.(managed.session);
     const prepared = options?.preparedMessage
       ?? prepareSendMessage({
         ...args,
@@ -92521,6 +93364,7 @@ export function createAgentChatService(args: {
       });
     leadReports.accepted = true;
     if (!prepared) return;
+    if (options?.recheckHandoff) prepared.recheckHandoff = options.recheckHandoff;
     prepared.managed.acceptedSends = (prepared.managed.acceptedSends ?? 0) + 1;
     clearUserTurnMarkers();
     prepared.managed.lastActivityTimestamp = Date.now();
@@ -97437,7 +98281,7 @@ export function createAgentChatService(args: {
    */
   const resolvedInstanceIdOf = (managed: ManagedChatSession): string | null => {
     const provider = managed.session.provider;
-    if (!isProviderInstanceProvider(provider)) return null;
+    if (!isProviderInstanceProvider(provider) || isConnectionRoute(managed.session.presetId)) return null;
     const requested = managed.session.instanceId?.trim() || undefined;
     try {
       return getMachineProviderInstanceStore().resolve(provider, requested).instance.id;
@@ -98831,6 +99675,10 @@ export function createAgentChatService(args: {
         provider: managed.session.provider,
         model: managed.session.model,
         ...(managed.session.modelId ? { modelId: managed.session.modelId } : {}),
+        disableAutomaticApiKey: true,
+        ...(managed.session.presetId ? { presetId: managed.session.presetId }
+          : managed.session.credentialId ? { credentialId: managed.session.credentialId }
+          : managed.session.instanceId ? { instanceId: managed.session.instanceId } : {}),
         workGroup: row?.workGroup,
         title: row?.title ? `${row.title} (recovered)` : undefined,
         sessionProfile: managed.session.sessionProfile,
@@ -100149,7 +100997,10 @@ export function createAgentChatService(args: {
         }) ?? row;
       }
     }
+    // A switch can complete during transcript inspection. Capture the
+    // confirmed payer and its model together before any more awaits.
     const { model, hydratedModelId } = resolveSummaryModel(provider, liveSession, persisted);
+    const summaryPayer = chatPayerFields(liveSession ?? persisted);
     const claudeBackgroundJobShort = provider === "claude"
       ? liveManaged?.claudeBackgroundJobShort ?? persisted?.claudeBackgroundJobShort ?? null
       : null;
@@ -100430,12 +101281,10 @@ export function createAgentChatService(args: {
       ...(liveSession?.opencodePermissionMode || persisted?.opencodePermissionMode
         ? { opencodePermissionMode: liveSession?.opencodePermissionMode ?? persisted?.opencodePermissionMode }
         : {}),
-      ...((liveSession?.instanceId ?? persisted?.instanceId) ? { instanceId: liveSession?.instanceId ?? persisted?.instanceId } : {}),
-      ...((liveSession?.presetId ?? persisted?.presetId) ? { presetId: liveSession?.presetId ?? persisted?.presetId } : {}),
+      ...summaryPayer,
       ...((liveSession?.fellBackToModelId ?? persisted?.fellBackToModelId)
         ? { fellBackToModelId: liveSession?.fellBackToModelId ?? persisted?.fellBackToModelId }
         : {}),
-      ...((liveSession?.credentialId ?? persisted?.credentialId) ? { credentialId: liveSession?.credentialId ?? persisted?.credentialId } : {}),
       ...((liveSession?.piProfileId ?? persisted?.piProfileId) ? { piProfileId: liveSession?.piProfileId ?? persisted?.piProfileId } : {}),
       ...((liveSession?.piProviderId ?? persisted?.piProviderId) ? { piProviderId: liveSession?.piProviderId ?? persisted?.piProviderId } : {}),
       ...((liveSession?.piModelId ?? persisted?.piModelId) ? { piModelId: liveSession?.piModelId ?? persisted?.piModelId } : {}),
@@ -105826,11 +106675,12 @@ export function createAgentChatService(args: {
       explicitModelRef: string | null,
     ) => {
       const explicitKey = args.identityKey === "cto" ? args.credentialId?.trim() : undefined;
-      const rawPresetId = explicitModelRef || explicitKey ? null : (routePrefs?.presetId?.trim() || null);
+      const rawPresetId = explicitModelRef || explicitKey ? null : (routePrefs?.presetId || null);
       const presetTarget = rawPresetId
-        ? readPresetLaunchTarget(rawPresetId, resolveMachineAdeDir())
+        ? (isConnectionRoute(rawPresetId) ? decodeConnectionRoute(rawPresetId) : readPresetLaunchTarget(rawPresetId.trim(), resolveMachineAdeDir()))
         : null;
-      const presetId = presetTarget?.model ? rawPresetId : null;
+      if (isConnectionRoute(rawPresetId) && !presetTarget) throw new AdeExpectedError("Choose the Scout’s API connection again.", "user");
+      const presetId = presetTarget?.model ? rawPresetId?.trim() ?? null : null;
       const credentialId = explicitKey || (explicitModelRef || presetId ? null : (routePrefs?.credentialId?.trim() || null));
       return { presetId, presetTarget, credentialId };
     };
@@ -105995,7 +106845,7 @@ export function createAgentChatService(args: {
           managed.ctoChainAdoptedAwaitingReconcile = false;
           persistChatState(managed);
         }
-        if (!onFallback) await applyCtoAccountChoice(managed, prefs?.instanceId);
+        if (!onFallback && !isConnectionRoute(managed.session.presetId)) await applyCtoAccountChoice(managed, prefs?.instanceId);
       }
       if (args.identityKey === "cto" && !options?.skipIntro && ctoThreadNeedsIntro(managed)) {
         void seedCtoIntroTurn(managed.session.id).catch((error: unknown) => {
@@ -106343,6 +107193,11 @@ export function createAgentChatService(args: {
     providerSetUpHere: async (provider) => (await readProviderModelsHere(provider)).length > 0,
     async unattendedTargetRefusal(managed, target) {
       const { provider, presetId } = target;
+      if (isConnectionRoute(managed.session.presetId) && managed.session.presetId !== presetId) {
+        return "Choose a different connection explicitly before changing this chat’s payer.";
+      }
+      const directPlan = isConnectionRoute(presetId)
+        ? await prepareLaunchPreview({ ...target, mode: "chat" }) : null;
       if (!isProviderInstanceProvider(provider)) return null;
       // A model-only move leaves the preset but keeps a key on the same provider.
       const credentialId = presetId ? undefined : target.credentialId
@@ -106352,7 +107207,9 @@ export function createAgentChatService(args: {
         if (refusal) return refusal;
       }
       if (isLocalScoutChat(managed.session, !isAdeCloudComputer()) || !isUnattendedSession(managed.session, lookupChatAncestor)) return null;
-      const plan = presetId || credentialId ? resolveLaunchBrain({ provider, presetId, credentialId }, { writeConfig: false }) : null;
+      const plan = directPlan ?? (presetId || credentialId
+        ? resolveLaunchBrain({ provider, presetId, credentialId, mode: "chat", model: target.modelId }, { writeConfig: false })
+        : null);
       if (plan?.status === "unsupported") return plan.unsupported;
       const instance = getMachineProviderInstanceStore().resolve(provider, plan?.instanceId ?? target.instanceId).instance;
       return unattendedSubscriptionTurnRefusal(provider, {
@@ -106361,11 +107218,14 @@ export function createAgentChatService(args: {
     },
     launchRouteUsableHere: (provider, route) => {
       const presetId = route.presetId?.trim();
+      // False here strips the route and retries on the native sign-in. Keep
+      // the exact id for the async target check, including when it is stale.
+      if (isConnectionRoute(route.presetId)) return true;
       if (presetId) return Boolean(readPresetLaunchTarget(presetId, resolveMachineAdeDir())?.model);
       const credentialId = route.credentialId?.trim();
       if (!credentialId) return true;
       try {
-        const launch = resolveLaunchBrain({ provider, credentialId }, { writeConfig: false });
+        const launch = resolveLaunchBrain({ provider, credentialId, mode: "chat", model: null }, { writeConfig: false });
         return Boolean(launch) && launch?.status !== "unsupported";
       } catch {
         return false;
@@ -111894,7 +112754,10 @@ export function createAgentChatService(args: {
   const newestUpdateOf = new WeakMap<ManagedChatSession, { model: number; access: { update: number; to: string }; fields: Map<UpdateField, number> }>();
   /** The access that an update sets, as text to compare. */
   const accessSetBy = (update: AgentChatUpdateSessionArgs): string => JSON.stringify(SESSION_PERMISSION_FIELDS.map((field) => [field, update[field]]));
-  const NOT_PLAIN_FIELDS: ReadonlySet<UpdateField> = new Set<UpdateField>(["sessionId", "runtimeActor", "modelId", "presetId", ...SESSION_PERMISSION_FIELDS]);
+  const NOT_PLAIN_FIELDS: ReadonlySet<UpdateField> = new Set<UpdateField>([
+    "sessionId", "runtimeActor", "modelId", "presetId", "connection", "connectionKeyVersion",
+    "cloudApiKey", "cloudKeyVersion", ...SESSION_PERMISSION_FIELDS,
+  ]);
   /** The other fields that an update sets. A title also says who named the chat, and Fast has an old name and an old place. */
   const plainFieldsSetBy = (update: AgentChatUpdateSessionArgs): UpdateField[] => [
     ...(Object.keys(update) as UpdateField[]).filter((field) => update[field] !== undefined && !NOT_PLAIN_FIELDS.has(field)),
@@ -111932,13 +112795,16 @@ export function createAgentChatService(args: {
      */
     policy: SessionUpdatePolicy & { clearCredential?: boolean; updateNumber?: number; copilotSwitched?: boolean },
   ): Promise<AgentChatUpdateSessionResult> => {
+    // Local callers can retain their input while model and login checks run.
+    if (update.connection) update = { ...update, connection: { ...update.connection } };
+    else if (update.cloudApiKey !== undefined || update.connectionKeyVersion !== undefined) update = { ...update };
     const {
       sessionId,
       title,
       tag,
       manuallyNamed,
       modelId,
-      presetId: requestedPresetIdArg,
+      presetId: suppliedPresetId,
       reasoningEffort,
       fastMode: requestedFastModeArg,
       fastTier: requestedFastTier,
@@ -111979,12 +112845,55 @@ export function createAgentChatService(args: {
       ? foldedCursorFast.configValues ?? null
       : requestedCursorConfigValuesArg;
     const managed = ensureManagedSession(sessionId);
+    const openCodeVersion = update.connectionKeyVersion;
+    const openCodeChoice = update.openCodeSelection === undefined ? null : parseOpenCodeModelSelection(update.openCodeSelection, modelId);
+    const explicitOpenCode = update.openCodeSelection !== undefined || openCodeVersion !== undefined;
+    const requestedPresetIdArg = update.connection !== undefined || explicitOpenCode ? null : suppliedPresetId;
+    const sourceProviderAtPick = managed.session.provider;
+    const sourceAccountAtPick = managed.session.instanceId;
+    const sourceCredentialAtPick = managed.session.credentialId;
+    const sourcePresetAtPick = managed.session.presetId;
+    const sourceModelAtPick = managed.session.modelId ?? managed.session.model;
+    const sourceVersionAtPick = managed.session.connectionKeyVersion;
+    const sourceOpenCodeAtPick = managed.session.openCodeSelection;
+    const explicitPayer = update.connection !== undefined || explicitOpenCode || update.cloudApiKey !== undefined;
+    const cannotChangePayer = () => Boolean(runtimeActor || managed.session.sideChatParentSessionId
+      || isUnattendedSession(managed.session, lookupChatAncestor) || accountSwitchesInFlight.has(sessionId)
+      || hasTurnStartInFlight(sessionId) || runtimeMidTurn(managed) || hasLivePendingInput(managed)
+      || resolveHandoffBlockedReason(managed));
+    if (update.cloudKeyVersion !== undefined && update.cloudApiKey === undefined) {
+      throw new AdeExpectedError("Choose the Cloud API key and its model together.", "user");
+    }
+    if (explicitPayer) {
+      // Local IPC can supply fields outside AgentChatUpdateSessionArgs. Apply
+      // the same one-payer rule as the remote parser before any discovery.
+      if (typeof modelId !== "string" || !modelId || modelId.trim() !== modelId
+        || ("credentialId" in update && update.credentialId != null) || ("instanceId" in update && update.instanceId != null)
+        || ("presetSnapshot" in update && update.presetSnapshot != null) || ("model" in update && update.model != null)
+        || suppliedPresetId != null || tag !== undefined
+        || (update.cloudApiKey !== undefined && (explicitOpenCode || update.connection !== undefined))
+        || cannotChangePayer()) {
+        throw new AdeExpectedError("Choose one connection and model for an idle chat.", "user");
+      }
+    }
+    if (explicitOpenCode) {
+      const matches = update.openCodeSelection !== undefined
+        ? openCodeChoice && openCodeChoice.keyVersion === openCodeVersion
+        : validChatKeyVersion(openCodeVersion) && savedOpenCodeModel(modelId);
+      if (!matches || update.connection !== undefined || policy.instanceId || policy.credentialId) {
+        throw new AdeExpectedError("Choose the OpenCode account or key and its model together.", "user");
+      }
+      policy = { ...policy, clearCredential: true };
+    }
+    if (update.connection !== undefined && (!update.connection
+      || (update.connection.keyVersion !== undefined && !validChatKeyVersion(update.connection.keyVersion)))) {
+      throw new AdeExpectedError("Choose a connection and model for an idle chat.", "user");
+    }
     if (update.cloudApiKey !== undefined) {
-      if (!isAdeCloudComputer() || !modelId || requestedPresetIdArg !== null || runtimeActor?.kind === "agent"
-        || isUnattendedSession(managed.session) || !isProviderInstanceProvider(update.cloudApiKey)) {
+      if (!isAdeCloudComputer() || requestedPresetIdArg !== null || !isProviderInstanceProvider(update.cloudApiKey)) {
         throw new AdeExpectedError("Select an API key for a regular Cloud chat and model.", "user");
       }
-      if (update.cloudKeyVersion === undefined) {
+      if (!validChatKeyVersion(update.cloudKeyVersion)) {
         throw new AdeExpectedError("Choose the Cloud API key again before sending.", "user");
       }
       policy = { ...policy, credentialId: DEFAULT_API_CREDENTIAL_ID };
@@ -112000,8 +112909,22 @@ export function createAgentChatService(args: {
     assertExpectedFallbackChain();
     // A preset to move onto, read once: the permission check, the switch and
     // the launch all use it.
-    const requestedPresetId = typeof requestedPresetIdArg === "string" ? requestedPresetIdArg.trim() : "";
-    const requestedPreset = requestedPresetId ? readPresetLaunchTarget(requestedPresetId, resolveMachineAdeDir()) : null;
+    // A settings save can echo a raw connection model. Do not run that name
+    // through the native registry, even if another harness lists it.
+    const currentDirect = decodeConnectionRoute(managed.session.presetId);
+    const echoesDirect = requestedPresetIdArg === undefined && currentDirect && modelId === currentDirect.model;
+    const requestedPresetId = echoesDirect ? managed.session.presetId!.trim()
+      : typeof requestedPresetIdArg === "string" ? requestedPresetIdArg.trim() : "";
+    if (isConnectionRoute(managed.session.presetId) && requestedPresetIdArg === undefined && modelId && !echoesDirect) {
+      throw new AdeExpectedError("Choose a connection for the new model before switching.", "user");
+    }
+    const requestedDirect = decodeConnectionRoute(requestedPresetId);
+    if (isConnectionRoute(requestedPresetId) && (!requestedDirect || (modelId && modelId !== requestedDirect.model)
+      || (requestedPresetIdArg !== undefined && requestedPresetIdArg !== requestedPresetId)
+      || policy.instanceId || policy.credentialId)) {
+      throw new AdeExpectedError("Choose the model and its API connection together.", "user");
+    }
+    const requestedPreset = requestedDirect ?? (requestedPresetId ? readPresetLaunchTarget(requestedPresetId, resolveMachineAdeDir()) : null);
     if (requestedPresetId && !requestedPreset?.model) {
       throw new Error(`Custom provider '${requestedPresetId}' is not on this machine. \`daex harness providers --text\` lists them.`);
     }
@@ -112116,9 +113039,14 @@ export function createAgentChatService(args: {
       launchModel?: string;
     };
     let requestedModel: RequestedModel | null = null;
-    const instanceForModelSwitch = (provider: AgentChatProvider) => (isProviderInstanceProvider(provider)
-      ? policy.instanceId?.trim() || parkedThreadAccountFor(managed, provider) || undefined
-      : undefined) ?? currentDefaultInstanceId(provider);
+    let openCodeSwitch: Awaited<ReturnType<typeof verifyOpenCodeChatSwitch>>;
+    let githubLoginGeneration: number | undefined;
+    const instanceForModelSwitch = (provider: AgentChatProvider) => {
+      if (explicitPayer) return policy.instanceId ?? undefined;
+      return (isProviderInstanceProvider(provider)
+        ? policy.instanceId?.trim() || parkedThreadAccountFor(managed, provider) || undefined
+        : undefined) ?? currentDefaultInstanceId(provider);
+    };
     const switchRoute = (target: RequestedModel | null) => {
       // Preflight and teardown must agree on which key or preset stays.
       const providerChanged = Boolean(target && managed.session.provider !== target.nextProvider);
@@ -112150,7 +113078,7 @@ export function createAgentChatService(args: {
       const refuseIfChatEnded = chatEndCheck(managed, "The chat was closed before its model changed.");
       if (requestedPreset) {
         const { harness: nextProvider, model: nextModel } = requestedPreset;
-        const descriptor = getModelById(nextModel) ?? resolveModelAlias(nextModel) ?? null;
+        const descriptor = connectionDescriptor(requestedPresetId) ?? getModelById(nextModel) ?? resolveModelAlias(nextModel) ?? null;
         requestedModel = {
           descriptor: descriptor && resolveProviderGroupForModel(descriptor) === nextProvider ? descriptor : null,
           nextProvider,
@@ -112162,7 +113090,7 @@ export function createAgentChatService(args: {
         };
       } else {
         requestedModel = await resolveRequestedModelSwitch(managed, modelId, {
-          credentialId: policy.clearCredential === true ? null : policy.credentialId,
+          credentialId: update.connection || policy.clearCredential === true ? null : policy.credentialId,
           leavesPreset: requestedPresetIdArg === null,
         });
       }
@@ -112171,10 +113099,49 @@ export function createAgentChatService(args: {
       // Check the destination while the source is intact, inside the same
       // concurrency guards as model discovery.
       const target = requestedModel.nextProvider;
+      if (update.connection) {
+        // A key slot named "default" belongs to its destination provider.
+        // Neither a source credential nor a parked login can choose it.
+        const descriptor = requestedModel.descriptor;
+        if (!descriptor || descriptor.id !== modelId || resolveProviderGroupForModel(descriptor) !== target
+          || descriptor.credentialId || descriptor.copilotCustomSource
+          || (target === "antigravity" && update.connection.id !== "account:google"
+            && !/^gemini-/i.test(descriptor.providerModelId))) {
+          throw new AdeExpectedError("Choose a native model for the selected connection.", "user");
+        }
+        const native = nativeConnectionSwitch(target, update.connection);
+        // A retry can already carry the resolved choice, but never a second payer.
+        if ((policy.instanceId && policy.instanceId !== native.instanceId)
+          || (policy.credentialId && policy.credentialId !== native.credentialId)) {
+          throw new AdeExpectedError("Choose one connection for this chat.", "user");
+        }
+        policy = { ...policy, ...native };
+        if (target === "copilot") {
+          githubLoginGeneration = providerLoginGeneration(target);
+          if (!(await savedCliSignInPresent(target))) {
+            throw new AdeExpectedError("Sign in to GitHub for Copilot on this computer before switching.", "user");
+          }
+        }
+      }
+      if (explicitOpenCode && (target !== "opencode" || requestedModel.descriptor?.isCliWrapped
+        || requestedModel.descriptor?.id !== modelId || requestedModel.nextModel !== modelId)) {
+        throw new AdeExpectedError("The selected OpenCode key does not match this model.", "user");
+      }
+      if (target === "opencode" && !requestedPreset && !policy.credentialId && requestedModel.descriptor) {
+        const targetId = requestedModel.descriptor.id;
+        if (apiConnectionModel(targetId) && modelId !== targetId) {
+          throw new AdeExpectedError("Choose the original OpenCode model for this connection.", "user");
+        }
+        if (openCodeChoice) {
+          await assertOpeningKey({ provider: "opencode", mode: "chat", modelId: targetId, openCodeSelection: openCodeChoice }, openCodeVersion);
+        } else {
+          openCodeSwitch = await verifyOpenCodeChatSwitch(managed.session, requestedModel.descriptor, openCodeVersion);
+        }
+      }
       if (update.cloudApiKey && target !== update.cloudApiKey) {
         throw new AdeExpectedError("The model changed. Select its API key again.", "user");
       }
-      if ((managed.session.identityKey === "cto" || update.cloudApiKey) && policy.credentialId === DEFAULT_API_CREDENTIAL_ID && isProviderInstanceProvider(target)) {
+      if ((managed.session.identityKey === "cto" || update.cloudApiKey || update.connection) && policy.credentialId === DEFAULT_API_CREDENTIAL_ID && isProviderInstanceProvider(target)) {
         const refusal = nativeKeyRefusal(target);
         if (refusal) throw new AdeExpectedError(refusal, "user");
       }
@@ -112397,6 +113364,27 @@ export function createAgentChatService(args: {
         }
       }
     }
+    // Discovery and Cloud preflight can await. Recheck the exact payer at
+    // commit, before changing the old session or its provider thread.
+    if (requestedDirect && requestedPresetId !== managed.session.presetId) assertConnectionCurrent(requestedDirect);
+    if (explicitPayer && (newest.model > updateNumber || managed.session.provider !== sourceProviderAtPick
+      || managed.session.instanceId !== sourceAccountAtPick || managed.session.connectionKeyVersion !== sourceVersionAtPick
+      || managed.session.openCodeSelection !== sourceOpenCodeAtPick
+      || managed.session.credentialId !== sourceCredentialAtPick || managed.session.presetId !== sourcePresetAtPick
+      || (managed.session.modelId ?? managed.session.model) !== sourceModelAtPick
+      || (githubLoginGeneration !== undefined && githubLoginGeneration !== providerLoginGeneration("copilot"))
+      || cannotChangePayer())) {
+      throw new AdeExpectedError("This chat changed while checking the connection. Choose it again.", "user");
+    }
+    if (openCodeChoice) assertNativeOpenCodeBinding(openCodeChoice, modelId);
+    if (openCodeSwitch && !openCodeInventoryRowAllowed(openCodeSwitch.openCodeProviderId, openCodeSwitch.openCodeModelId)) {
+      throw new AdeExpectedError("The chat or the saved OpenCode key changed. Choose the connection again.", "user");
+    }
+    if (update.cloudApiKey) checkCloudLaunchKey(update.cloudKeyVersion, { provider: update.cloudApiKey, credentialId: policy.credentialId });
+    if (update.connection) {
+      if (!requestedModel) throw new AdeExpectedError("Choose the model and connection again.", "user");
+      nativeConnectionSwitch(requestedModel.nextProvider, update.connection);
+    }
     // Only now: a person can keep the old model on Copilot's card, and then this update sets nothing.
     if (touchesPermissions && updateNumber > newest.access.update) newest.access = { update: updateNumber, to: accessSetBy(update) };
     for (const field of plainFieldsSetBy(update)) newest.fields.set(field, Math.max(newest.fields.get(field) ?? 0, updateNumber));
@@ -112472,10 +113460,28 @@ export function createAgentChatService(args: {
         && !(managed.session.presetId && !leavesPreset)
         && managed.session.credentialId !== restoredCredentialId,
       );
-      const credentialChanged = leavesCredential || joinsCredential;
+      const choseGoogle = nextProvider === "antigravity" && update.connection?.id === "account:google";
+      // Even on the same model the existing process may belong to Agent Platform.
+      const accountChanged = (choseGoogle && !managed.session.antigravityGoogle)
+        || Boolean(update.connection && policy.instanceId && managed.session.instanceId !== policy.instanceId);
+      const selectedKeyVersion = openCodeChoice?.keyVersion ?? openCodeSwitch?.keyVersion ?? update.connection?.keyVersion
+        ?? (update.cloudApiKey ? update.cloudKeyVersion : undefined);
+      // A replaced key can have the same credential ID and model. Do not
+      // confirm it while keeping the previous key's runtime or cached plan.
+      const revisionChanged = selectedKeyVersion !== undefined && selectedKeyVersion !== managed.session.connectionKeyVersion;
+      const previousOpenCodeId = previousProvider === "opencode" && !managed.session.presetId && !managed.session.credentialId
+        ? savedOpenCodeModel(previousModelId)?.openCodeProviderId : undefined;
+      const openCodePayerChanged = openCodeChoice
+        ? sourceOpenCodeAtPick?.id !== openCodeChoice.id || sourceOpenCodeAtPick.source !== openCodeChoice.source
+        : openCodeSwitch
+        ? previousOpenCodeId !== openCodeSwitch.openCodeProviderId
+        : Boolean(previousOpenCodeId && (!sameModel || providerChanged));
+      const credentialChanged = leavesCredential || joinsCredential || accountChanged || revisionChanged || openCodePayerChanged;
       const modelChanged = providerChanged || leavesPreset || joinsPreset || credentialChanged || !sameModel;
       modelSwitched = modelChanged;
-      if (modelChanged) newest.model = Math.max(newest.model, updateNumber);
+      // Re-selecting the current payer cancels an older pending switch too,
+      // without tearing down the unchanged model or its thread.
+      if (modelChanged || explicitPayer) newest.model = Math.max(newest.model, updateNumber);
       leavesFreeModel = modelChanged && isAdeFreeModelId(previousModelId);
       // A model picked by a person or an agent ends the chat's fallback chain:
       // the chain was built for the model it moved away from. Its own moves
@@ -112491,7 +113497,8 @@ export function createAgentChatService(args: {
           ? { ...emptyFallbackChainState(), limited: chainState.limited }
           : null;
       }
-      if (leavesPreset || joinsPreset || leavesCredential) {
+      if (leavesPreset || joinsPreset || leavesCredential || revisionChanged || openCodePayerChanged) {
+        directLaunches.delete(managed);
         if (leavesPreset) delete managed.session.presetId;
         if (joinsPreset && nextPresetId) managed.session.presetId = nextPresetId;
         if (leavesCredential) delete managed.session.credentialId;
@@ -112537,11 +113544,15 @@ export function createAgentChatService(args: {
         };
       }
 
-      if (restoredCredentialId && !managed.session.presetId) delete managed.session.instanceId;
+      if (accountChanged && policy.instanceId) managed.session.instanceId = policy.instanceId;
+      if ((explicitPayer && !policy.instanceId) || (restoredCredentialId && !managed.session.presetId) || isConnectionRoute(managed.session.presetId)) {
+        delete managed.session.instanceId;
+      }
       const previousCodexRuntime = managed.runtime?.kind === "codex" ? managed.runtime : null;
       // A preset or stored API key brings its own endpoint and environment, so
       // moving onto or off one needs a new process, never an in-place model change.
       const launchRouteChanged = joinsPreset || leavesPreset || credentialChanged;
+      const clearReceipt = launchRouteChanged || providerChanged || (nextProvider === "opencode" && !sameModel);
       const liveCodexSettings = previousProvider === "codex"
         && nextProvider === "codex"
         && !launchRouteChanged
@@ -112613,6 +113624,21 @@ export function createAgentChatService(args: {
       if (descriptor) managed.session.modelId = descriptor.id;
       else delete managed.session.modelId;
       managed.session.model = launchModel;
+      if (clearReceipt) {
+        delete managed.session.antigravityGoogle;
+        delete managed.session.openCodeSelection;
+        delete managed.session.connectionKeyVersion;
+        delete managed.openingKeyVersion;
+      }
+      if (choseGoogle) managed.session.antigravityGoogle = true;
+      if (openCodeChoice) managed.session.openCodeSelection = openCodeChoice;
+      if (selectedKeyVersion) {
+        managed.session.connectionKeyVersion = selectedKeyVersion;
+        managed.openingKeyVersion = selectedKeyVersion;
+      }
+      if (joinsPreset && requestedDirect && managed.session.presetId === requestedPresetId) {
+        directLaunches.set(managed, { presetId: requestedPresetId });
+      }
       if (nextProvider === "pi") {
         managed.session.piProfileId = descriptor?.piProfileId ?? "default";
         managed.session.piProviderId = descriptor?.piProviderId ?? null;
@@ -112643,6 +113669,9 @@ export function createAgentChatService(args: {
         || (joinsPreset && descriptor === null)
         // Claude credential routes use a different CLAUDE_CONFIG_DIR. Never
         // resume a UUID from the old home or preserve its recovery blocker.
+        || (previousProvider === "copilot" && launchRouteChanged)
+        || (previousProvider === "opencode" && launchRouteChanged)
+        || (previousProvider === "antigravity" && launchRouteChanged)
         || (previousProvider === "claude" && launchRouteChanged)
         || (previousProvider === "codex" && !liveCodexSettings && launchRouteChanged);
       if (freshThread) {
@@ -112722,7 +113751,7 @@ export function createAgentChatService(args: {
         ? presetReasoningSettings(managed.session.presetId.trim())
         : {};
       const nextPreset: PresetReasoningSettings = joinsPreset && nextPresetId
-        ? reasoningSettingsFromTarget(requestedPreset)
+        ? reasoningSettingsFromTarget(requestedPreset && "source" in requestedPreset ? requestedPreset : null)
         : !modelChanged
           ? currentPreset
           : {};
@@ -112780,7 +113809,7 @@ export function createAgentChatService(args: {
 
       // If a query is alive and model changed, notify SDK.
       if (managed.runtime?.kind === "claude" && managed.runtime.query && modelId) {
-        const newCliModel = resolveClaudeCliModel(managed.session.model);
+        const newCliModel = decodeConnectionRoute(managed.session.presetId)?.model ?? resolveClaudeCliModel(managed.session.model);
         if (newCliModel && typeof managed.runtime.query.setModel === "function") {
           try {
             await managed.runtime.query.setModel(newCliModel);
@@ -113609,7 +114638,7 @@ export function createAgentChatService(args: {
     }
     const session = await updateSession(args);
     const touchesDefaults = LAUNCH_DEFAULT_UPDATE_FIELDS.some((field) => args[field] !== undefined);
-    if (touchesDefaults && !args.runtimeActor) rememberLaunchDefaults(session);
+    if (touchesDefaults && !args.runtimeActor && !args.connection && !isConnectionRoute(session.presetId)) rememberLaunchDefaults(session);
     return session;
   };
 
@@ -113856,7 +114885,9 @@ export function createAgentChatService(args: {
      */
     sdkOnly?: boolean;
   }): Promise<void> => {
-    const descriptor = getModelById(modelId) ?? resolveModelAlias(modelId);
+    const managed = managedSessions.get(sessionId);
+    const descriptor = connectionDescriptor(managed?.session.presetId, modelId)
+      ?? getModelById(modelId) ?? resolveModelAlias(modelId);
     // The Claude SDK loads on first use. A warm-up (a new chat, or the first
     // keystroke in an open one) loads it now, even when the query below is not
     // started, so the first send never waits for the load. It starts no process.
@@ -113864,7 +114895,6 @@ export function createAgentChatService(args: {
       void loadClaudeSdk().catch(() => { /* the send reports a failed load */ });
     }
     if (sdkOnly === true) return;
-    const managed = managedSessions.get(sessionId);
     if (!managed) return;
     // Prewarm starts a provider process with nobody watching, which is the
     // quietest possible way to end up with two brains driving one chat.
@@ -113932,7 +114962,11 @@ export function createAgentChatService(args: {
 
   const getSessionCapabilities = ({ sessionId }: AgentChatSessionCapabilitiesArgs): AgentChatSessionCapabilities => {
     const managed = managedSessions.get(sessionId) ?? null;
-    return deriveSessionCapabilities(managed);
+    const capabilities = deriveSessionCapabilities(managed);
+    if (!managed && isAdeCloudComputer() && cloudHandoffSource(sessionService.get(sessionId))) {
+      return { ...capabilities, handoffConnectionSupport: 1 };
+    }
+    return capabilities;
   };
 
   /**
@@ -117251,6 +118285,7 @@ export function createAgentChatService(args: {
     if (refusedTurn) throw new Error(refusedTurn);
     // Check the prior message's origin before retracting its history. A
     // refusal must leave the old turn intact and never append a duplicate.
+    if (isConnectionRoute(managed.session.presetId)) await prepareSessionLaunch(managed);
     const rerunRefusal = await launchRouteBlockReason(managed, resend.metadata)
       ?? await spendCap.unattendedRefusal(managed, resend);
     if (rerunRefusal) throw new AdeExpectedError(rerunRefusal, "user");
@@ -117559,6 +118594,7 @@ export function createAgentChatService(args: {
           // Background turns skip the ordinary send path. Check their actual
           // route after registering the collector so Stop and shutdown win.
           if (sessionTurnCollectors.get(sessionId) !== collector) return;
+          if (isConnectionRoute(managed.session.presetId)) await prepareSessionLaunch(managed);
           const refusal = await launchRouteBlockReason(managed, metadata)
             ?? await spendCap.unattendedRefusal(managed, { text, metadata, runtimeActor });
           if (sessionTurnCollectors.get(sessionId) !== collector) return;
@@ -120476,12 +121512,12 @@ ${schedule.prompt}`
       const { provider, route, inheritedUnattended } = savedCliSignIn(tool, saved, capsule);
       await checkSavedCliRoute(provider, route);
       if (inheritedUnattended) {
-        const block = await unattendedHandoffRefusal(provider, projectRoot, route);
+        const block = await unattendedHandoffRefusal(provider, projectRoot, route, "cli");
         if (block) throw new AdeExpectedError(block, "user");
       }
     },
-    async preflightSavedCloudChat(modelId: string, route: { presetId?: string; credentialId?: string; requiresLocalKey?: true; inheritedUnattended?: true } = {}) {
-      const descriptor = getModelById(modelId) ?? resolveModelAlias(modelId);
+    async preflightSavedCloudChat(modelId: string, route: SavedChatConnection & { requiresLocalKey?: true; inheritedUnattended?: true } = {}) {
+      const descriptor = connectionDescriptor(route.presetId, modelId) ?? getModelById(modelId) ?? resolveModelAlias(modelId);
       if (!descriptor || descriptor.deprecated) {
         throw new Error(`This chat's model '${modelId}' is not available on this computer.`);
       }
@@ -120491,9 +121527,12 @@ ${schedule.prompt}`
       if (route.requiresLocalKey || (presetId && credentialId) || (credentialId && credentialId !== DEFAULT_API_CREDENTIAL_ID)) {
         throw new AdeExpectedError("Choose a key for this computer before moving this chat.", "user");
       }
-      await requireSharedRestoreKey(provider, presetId, credentialId);
+      const pin = await verifySavedOpenCodeChatRoute(modelId, descriptor, route);
+      const direct = sessionConnectionRoute({ provider, ...route, model: modelId, mode: "chat" });
+      if (direct) await prepareHarnessLaunch({ provider, presetId, model: modelId, mode: "chat" });
+      else await requireSharedRestoreKey(provider, presetId, credentialId);
       if (route.inheritedUnattended) {
-        const block = await unattendedHandoffRefusal(provider, projectRoot, { presetId, credentialId });
+        const block = await unattendedHandoffRefusal(provider, projectRoot, { presetId, credentialId: credentialId || undefined });
         if (block) throw new AdeExpectedError(block, "user");
       }
       if (credentialId && provider === "antigravity") {
@@ -120504,7 +121543,8 @@ ${schedule.prompt}`
         return;
       }
       if (presetId || credentialId) {
-        const plan = resolveLaunchBrain({ provider, presetId, credentialId }, { writeConfig: false });
+        const plan = resolveLaunchBrain(sessionHarnessSelection({ provider, presetId, credentialId: credentialId || undefined, mode: "chat", model: modelId }), { writeConfig: false });
+        if (direct) requireDirectConnectionPlan(direct, plan);
         if (plan?.status !== "ready" || plan.provider !== provider) {
           throw new AdeExpectedError(`The chat's ${presetId ? "custom provider" : "API key"} isn't available on this computer. Check Provider settings or choose another model.`, "user");
         }
@@ -120513,6 +121553,7 @@ ${schedule.prompt}`
         ? nativeKeyRefusal(provider)
         : await cloudSubscriptionRefusal(provider, presetId, credentialId);
       if (refusal) throw new AdeExpectedError(refusal, "user");
+      return pin;
     },
     restoreSavedCloudChat,
     /**

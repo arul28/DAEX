@@ -72,7 +72,13 @@ From a terminal, `daex tools status --text` shows what is downloaded and `daex t
 
 ### An agent asks me to sign in on a cloud computer
 
-Follow the prompt on the card to sign in on that computer, or add an API key in **Settings > Providers**. Claude and ChatGPT subscriptions on DAEX Cloud run only in a CLI session (`claude auth login` for Claude, `codex login --device-auth` for Codex), or use **Run locally + Cloud** instead of a cloud chat login. To start now with no account, click **Start with ... instead** to use a free model.
+Follow the prompt on the card to sign in on that computer, or [add an API key](/agents/pick-an-agent#connect-your-api-provider) in **Settings > Providers > API keys**. Claude and ChatGPT subscriptions on DAEX Cloud run only in a CLI session (`claude auth login` for Claude, `codex login --device-auth` for Codex), or use **Run locally + Cloud** instead of a cloud chat login. To start now with no account, click **Start with ... instead** to use a free model.
+
+### My saved API key is unavailable
+
+In **Settings > Providers > API keys**, check that the key includes the agent and model you chose. On desktop or web, open **Access** and check the computer that will run the chat. On iPhone, check that computer on the agent’s page. A local server only works on its own computer.
+
+If you edited or replaced the key, select it again in the model picker. If the key was linked from another agent, remove the old link and add it again. Check the [Cloud default](/agents/pick-an-agent#choose-who-pays-for-a-cloud-chat) if new chats still ask you to choose a key.
 
 If a cloud chat says the provider refused your saved key (`invalid_api_key`), signing in again won't fix it. Replace or test the key in **Settings > Providers**, pick another model, or start a CLI session.
 

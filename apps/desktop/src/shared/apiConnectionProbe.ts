@@ -21,10 +21,11 @@ import {
   type ApiFormat,
   type ConnectionDraft,
 } from "./apiConnections";
+import { isOpenRouterApi, type ModelsByHarness } from "./connectionCompatibility";
 import { compareTextNatural } from "./formatting";
 
 export type ApiConnectionProbeResult =
-  | { ok: true; models?: string[] }
+  | { ok: true; models?: string[]; modelsByHarness?: ModelsByHarness }
   | { ok: false; message: string };
 
 export const PROBE_TIMEOUT_MS = 20_000;
@@ -131,6 +132,7 @@ function normalizeBaseUrl(
 function buildRequestHeaders(
   draft: ConnectionDraft,
   isPost: boolean,
+  openRouterList: boolean,
 ): { ok: true; headers: Record<string, string>; hasAuth: boolean; key: string } | { ok: false; message: string } {
   const key = typeof draft.key === "string" ? draft.key.trim() : "";
   if (key && !/^[\x21-\x7e]+$/.test(key)) {
@@ -141,7 +143,8 @@ function buildRequestHeaders(
   const headerMap = new Map<string, string>();
   headerMap.set("accept", "application/json");
 
-  switch (draft.format) {
+  // OpenRouter's authenticated catalog uses Bearer even for Messages clients.
+  switch (openRouterList ? "chat" : draft.format) {
     case "anthropic":
       headerMap.set("anthropic-version", ANTHROPIC_VERSION);
       if (key) headerMap.set("x-api-key", key);
@@ -528,11 +531,11 @@ function hasErrorEnvelope(body: unknown): boolean {
   return false;
 }
 
-function cleanModelId(raw: unknown, secretKey: string): string | null {
+function cleanModelId(raw: unknown, credentials: readonly string[]): string | null {
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
   if (!validConnectionModel(trimmed) || trimmed.includes(",")) return null;
-  if (secretKey.length >= 6 && trimmed.includes(secretKey)) return null;
+  if (credentials.some(secret => secret.length < 6 ? trimmed === secret : trimmed.includes(secret))) return null;
   return trimmed;
 }
 
@@ -540,16 +543,17 @@ function extractModelPage(
   format: ApiFormat,
   body: unknown,
   ids: Set<string>,
-  secretKey: string,
+  credentials: readonly string[],
+  limit = MAX_MODELS,
 ): { recognized: boolean; nextCursor: string | null } {
   if (format === "gemini") {
     if (!isRecord(body) || !Array.isArray(body.models)) {
       return { recognized: false, nextCursor: null };
     }
     for (const row of body.models) {
-      if (ids.size >= MAX_MODELS) break;
+      if (ids.size >= limit) break;
       if (typeof row === "string") {
-        const id = cleanModelId(row.replace(/^models\//, ""), secretKey);
+        const id = cleanModelId(row.replace(/^models\//, ""), credentials);
         if (id) ids.add(id);
         continue;
       }
@@ -558,7 +562,7 @@ function extractModelPage(
         continue;
       }
       const rawId = typeof row.name === "string" ? row.name : row.id;
-      const id = cleanModelId(typeof rawId === "string" ? rawId.replace(/^models\//, "") : rawId, secretKey);
+      const id = cleanModelId(typeof rawId === "string" ? rawId.replace(/^models\//, "") : rawId, credentials);
       if (id) ids.add(id);
     }
     const token = typeof body.nextPageToken === "string" ? body.nextPageToken.trim() : "";
@@ -576,13 +580,13 @@ function extractModelPage(
   if (!rows) return { recognized: false, nextCursor: null };
 
   for (const row of rows) {
-    if (ids.size >= MAX_MODELS) break;
+    if (ids.size >= limit) break;
     const rawId = typeof row === "string"
       ? row
       : isRecord(row)
         ? (typeof row.id === "string" ? row.id : row.name)
         : null;
-    const id = cleanModelId(rawId, secretKey);
+    const id = cleanModelId(rawId, credentials);
     if (id) ids.add(id);
   }
 
@@ -609,27 +613,47 @@ function buildModelListUrl(baseUrl: string, format: ApiFormat, cursor: string | 
   }
 }
 
+type OpenRouterCatalog = { url: string; harness?: keyof ModelsByHarness };
+
+/** /models/user applies the key's provider, privacy and workspace restrictions.
+ * Only Claude Code and Codex have client filters among our harnesses. Without
+ * offset or limit OpenRouter returns the complete list in one response. */
+function openRouterCatalogs(baseUrl: string, harnesses: ConnectionDraft["harnesses"] = ["opencode"]): OpenRouterCatalog[] {
+  const url = `${baseUrl}/models/user`;
+  const catalogs: OpenRouterCatalog[] = [];
+  if (harnesses.includes("claude")) catalogs.push({ url: `${url}?client=claude_code`, harness: "claude" });
+  if (harnesses.includes("codex")) catalogs.push({ url: `${url}?client=codex`, harness: "codex" });
+  if (harnesses.includes("opencode") || harnesses.includes("copilot")) catalogs.push({ url });
+  return catalogs;
+}
+
 async function listModels(args: {
   base: NormalizedBase;
   format: ApiFormat;
+  catalogs?: OpenRouterCatalog[];
   headers: Record<string, string>;
   hasAuth: boolean;
-  secretKey: string;
+  credentials: string[];
   fetchImpl: typeof fetch;
   probeSignal: ProbeSignalState;
 }): Promise<ApiConnectionProbeResult> {
-  const { base, format, headers, hasAuth, secretKey, fetchImpl, probeSignal } = args;
+  const { base, format, catalogs, headers, hasAuth, credentials, fetchImpl, probeSignal } = args;
+  if (catalogs && !headers.authorization) return fail("Enter an OpenRouter API key to list models.");
+  if (catalogs?.length === 0) return fail("Choose an agent that can use OpenRouter before listing models.");
+  const modelsByHarness: ModelsByHarness = {};
   const ids = new Set<string>();
   const seenCursors = new Set<string>();
   let cursor: string | null = null;
   let totalBytes = 0;
 
-  for (let page = 0; page < MAX_LIST_PAGES; page += 1) {
+  const pageCount = catalogs?.length ?? MAX_LIST_PAGES;
+  for (let page = 0; page < pageCount; page += 1) {
     const remainingBytes = MAX_TOTAL_LIST_BYTES - totalBytes;
-    if (remainingBytes <= 0) break;
+    if (remainingBytes <= 0) return fail(`${base.host} returned more model data than allowed. Enter a model ID manually.`);
 
+    const catalog = catalogs?.[page];
     const result = await fetchJson({
-      url: buildModelListUrl(base.baseUrl, format, cursor),
+      url: catalog?.url ?? buildModelListUrl(base.baseUrl, format, cursor),
       method: "GET",
       headers,
       maxBytes: Math.min(MAX_MODEL_LIST_BYTES, remainingBytes),
@@ -647,12 +671,24 @@ async function listModels(args: {
       return fail(`${base.host} returned an error payload while listing models. Check the base URL, API format, and credentials.`);
     }
 
-    const extracted = extractModelPage(format, result.body, ids, secretKey);
+    const pageIds = catalog ? new Set<string>() : ids;
+    const extracted = extractModelPage(format, result.body, pageIds, credentials, catalog ? MAX_MODELS + 1 : MAX_MODELS);
     if (!extracted.recognized) {
-      if (page === 0) {
+      if (page === 0 || catalog) {
         return fail(`${base.host} did not return a recognized model list. Check the base URL and API format, or enter a ${modelTerm(format)} manually.`);
       }
       break;
+    }
+
+    // Client policies can be disjoint. Keep each filtered list (including [])
+    // separate from the union used to choose models for the connection.
+    if (catalog) {
+      for (const id of pageIds) ids.add(id);
+      if (ids.size > MAX_MODELS || (isRecord(result.body) && result.body.has_more === true)) {
+        return fail("OpenRouter’s model list is incomplete. Enter a model ID manually.");
+      }
+      if (catalog.harness) modelsByHarness[catalog.harness] = [...pageIds].sort(compareTextNatural);
+      continue;
     }
 
     if (!extracted.nextCursor || seenCursors.has(extracted.nextCursor) || ids.size >= MAX_MODELS) {
@@ -662,11 +698,13 @@ async function listModels(args: {
     cursor = extracted.nextCursor;
   }
 
+  const models = [...ids].sort(compareTextNatural);
+  if (Object.keys(modelsByHarness).length) return { ok: true, models, modelsByHarness };
   if (ids.size === 0) {
     return fail(`${base.host} returned an empty model list. Enter a ${modelTerm(format)} manually.`);
   }
 
-  return { ok: true, models: [...ids].sort(compareTextNatural) };
+  return { ok: true, models };
 }
 
 function hasNonEmptyText(value: unknown): boolean {
@@ -925,7 +963,8 @@ export async function probeApiConnection(
   const normalized = normalizeBaseUrl(draft.baseUrl, draft.format);
   if (!normalized.ok) return fail(normalized.message);
 
-  const builtHeaders = buildRequestHeaders(draft, model !== null);
+  const openRouterList = model === null && isOpenRouterApi(normalized.base.baseUrl, draft.format);
+  const builtHeaders = buildRequestHeaders(draft, model !== null, openRouterList);
   if (!builtHeaders.ok) return fail(builtHeaders.message);
 
   if (signal.aborted) {
@@ -939,19 +978,16 @@ export async function probeApiConnection(
   const probeSignal = createProbeSignal(signal);
   try {
     if (model === null) {
-      const result = await listModels({
+      return await listModels({
         base: normalized.base,
         format: draft.format,
+        catalogs: openRouterList ? openRouterCatalogs(normalized.base.baseUrl, draft.harnesses) : undefined,
         headers: builtHeaders.headers,
         hasAuth: builtHeaders.hasAuth,
-        secretKey: builtHeaders.key,
+        credentials: [builtHeaders.key, ...(draft.headers ?? []).map(h => h.value.trim())].filter(Boolean),
         fetchImpl,
         probeSignal,
       });
-      if (!result.ok || !result.models) return result;
-      const credentials = [builtHeaders.key, ...(draft.headers ?? []).map(h => h.value.trim())].filter(Boolean);
-      return { ...result, models: result.models.filter(id => !credentials.some(secret =>
-        secret.length < 6 ? id === secret : id.includes(secret))) };
     }
     return await testModel({
       base: normalized.base,

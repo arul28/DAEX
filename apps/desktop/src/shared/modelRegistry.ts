@@ -3,6 +3,7 @@
 // ---------------------------------------------------------------------------
 
 import { ADE_FREE_OPENCODE_PROVIDER_ID, adeFreeModelByAlias } from "./adeFreeModels";
+import { decodeOpenCodeRegistryId, encodeOpenCodeRegistryId } from "./opencodeProviders";
 import type { ApiModelMetadata } from "./apiConnections";
 import type { CodexAccessProgram, CodexDaybreakAvailability } from "./codexDaybreak";
 import type { AgentChatCopilotAutoTierOption } from "./types/chat";
@@ -2288,12 +2289,7 @@ export type DynamicOpenCodeModelDescriptorOptions = {
   reportedTiers?: boolean;
 };
 
-/** Stable ADE id for an OpenCode-backed model: `opencode/<providerId>/<encodeURIComponent(modelId)>`. */
-export function encodeOpenCodeRegistryId(openCodeProviderId: string, openCodeModelId: string): string {
-  const p = openCodeProviderId.trim();
-  const m = openCodeModelId.trim();
-  return `opencode/${p}/${encodeURIComponent(m)}`;
-}
+export { decodeOpenCodeRegistryId, encodeOpenCodeRegistryId };
 
 /**
  * The registry id of the picker row for an OpenCode provider and model, after
@@ -2305,24 +2301,6 @@ export function openCodeRegistryIdFor(openCodeProviderId: string, openCodeModelI
   const modelId = openCodeModelId.trim();
   const canonical = providerId.toLowerCase() === "anthropic" ? normalizeAnthropicRuntimeAlias(modelId) : null;
   return encodeOpenCodeRegistryId(providerId, canonical?.modelId ?? modelId);
-}
-
-export function decodeOpenCodeRegistryId(id: string): { openCodeProviderId: string; openCodeModelId: string } | null {
-  const trimmed = id.trim();
-  const prefix = "opencode/";
-  if (!trimmed.toLowerCase().startsWith(prefix)) return null;
-  const rest = trimmed.slice(prefix.length);
-  const slash = rest.indexOf("/");
-  if (slash <= 0 || slash >= rest.length - 1) return null;
-  const providerId = rest.slice(0, slash);
-  const encodedModel = rest.slice(slash + 1);
-  try {
-    const modelId = decodeURIComponent(encodedModel);
-    if (!providerId.trim().length || !modelId.trim().length) return null;
-    return { openCodeProviderId: providerId, openCodeModelId: modelId };
-  } catch {
-    return null;
-  }
 }
 
 export function normalizeAnthropicRuntimeAlias(modelId: string): {

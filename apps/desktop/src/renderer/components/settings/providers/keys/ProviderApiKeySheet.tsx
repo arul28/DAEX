@@ -1,11 +1,13 @@
 /**
  * The one sheet for a Claude Code, Codex or Antigravity API key: add it, or
- * manage the one that is saved (which computers use it, whether new chats use
- * it by themselves, test, replace, delete).
+ * manage the one that is saved (whether new chats use it by themselves, test,
+ * replace, delete).
  *
- * A key on DAEX Cloud is only available there. From a DAEX Cloud page the
- * person can turn it on for new Cloud chats; from a computer's page the sheet
- * says how that is set and leaves it alone.
+ * A new key goes to every computer and to DAEX Cloud, wherever it is added.
+ * Only a key that already has a limit shows its list of computers, so nothing
+ * widens it without the person. Having a key never bills Cloud chats: from a
+ * DAEX Cloud page the person can turn it on for new Cloud chats; from a
+ * computer's page the sheet says how that is set and leaves it alone.
  *
  * `ProviderApiKeySheet` is for any screen: it reads the key itself and needs
  * only a provider. `ApiKeySheetView` is the same sheet for a page that already
@@ -131,12 +133,10 @@ function CloudKeyReplacement({ keys, replacementId, access, onClose, onRepaired 
   );
 }
 
-function SharedKeySheet({ keys, placeName, defaultWhere, startReplacing = false, onSaved, onRepaired, onDeleted, onClose, onCustomEndpoint }: {
+function SharedKeySheet({ keys, placeName, startReplacing = false, onSaved, onRepaired, onDeleted, onClose, onCustomEndpoint }: {
   keys: ProviderKeyState;
   /** The place in a sentence: "this computer", a computer's name, DAEX Cloud. */
   placeName: string;
-  /** The computers a new key starts with. Without it, the place decides. */
-  defaultWhere?: WhereScope;
   /** Open on the field for a new key. */
   startReplacing?: boolean;
   /** After a key was added, replaced or changed: the key as the host saved it. */
@@ -156,7 +156,7 @@ function SharedKeySheet({ keys, placeName, defaultWhere, startReplacing = false,
     if (existing?.where) return existing.where;
     // This computer's own key: a new one replaces the account's too, on the computers that one is for.
     if (existing?.otherKeyWhere) return place.whereKey ? whereWith(existing.otherKeyWhere, place.whereKey) : existing.otherKeyWhere;
-    return defaultWhere ?? (place.kind === "computer" ? null : ONLY_CLOUD);
+    return null;
   });
   const [picked, setPicked] = useState<WhereScope | null>(() => (
     // Opened from a place that does not have the key: that place is what the person came to add.
@@ -167,7 +167,8 @@ function SharedKeySheet({ keys, placeName, defaultWhere, startReplacing = false,
   const where = picked ?? initialWhere ?? (!place.whereKey ? scopes.defaultWhereForNewConnection()
     : placeKeptSeparate ? { mode: "only", machines: [place.whereKey] } : DEFAULT_WHERE_SCOPE);
   const [replacing, setReplacing] = useState(existing === null || startReplacing);
-  const [automatic, setAutomatic] = useState(existing?.useWhenSignedOut ?? true);
+  // Added on a Cloud page, the key also reaches the person's computers. It starts no chats there unless they say so.
+  const [automatic, setAutomatic] = useState(existing?.useWhenSignedOut ?? place.kind === "computer");
   // Cloud billing consent belongs to the saved key, never its replacement.
   const [forCloudChats, setForCloudChats] = useState(() =>
     !startReplacing && existing?.useForCloudChats === true && existing.where !== null && whereReachesCloud(existing.where));
@@ -180,8 +181,12 @@ function SharedKeySheet({ keys, placeName, defaultWhere, startReplacing = false,
   const keyRef = useRef<HTMLInputElement>(null);
 
   const trimmed = key.trim();
-  const picksComputers = keys.sharing;
-  const whereChanged = picksComputers && existing !== null && (existing.where === null ? false : !sameWhere(existing.where, where));
+  // A key for every computer has nothing to pick. A limit that is there stays in view, and only the person changes it.
+  const picksComputers = keys.sharing && existing !== null
+    && (existing.where === null || existing.where.mode !== "everywhere" || !existing.here);
+  // "Every computer" leaves out one that is kept separate, so the list has to be read before a new key is saved from it.
+  const checkingComputers = keys.sharing && existing === null && place.kind === "computer" && scopes.machinesLoading;
+  const whereChanged = picksComputers && existing.where !== null && !sameWhere(existing.where, where);
   // The setting is saved with the account's key. A key that is only on one computer has nowhere to keep it.
   const automaticLocked = keys.cloudOnly ? `Open ${BRAND.NAME} on one of your computers to change this.`
     : !keys.sharing ? `Sign in to the latest ${BRAND.NAME} on ${placeName} to change this.`
@@ -200,7 +205,7 @@ function SharedKeySheet({ keys, placeName, defaultWhere, startReplacing = false,
   // A key that leaves DAEX Cloud takes its setting along: it is off when the key comes back.
   const useForCloudChats = forCloudChats && keys.sharing && reachesCloud && !cloudChatsUnsupported;
   const cloudChatsChanged = keys.sharing && existing !== null && existing.where !== null && useForCloudChats !== existing.useForCloudChats;
-  const canSave = replacing ? trimmed.length > 0 : whereChanged || automaticChanged || cloudChatsChanged;
+  const canSave = replacing ? trimmed.length > 0 && !checkingComputers : whereChanged || automaticChanged || cloudChatsChanged;
   // Read again after a test, so not from what the sheet opened with.
   const rejected = existing && saved?.rejectedAt && !test.testing && !test.result ? rejectionText(saved.rejectedReason) : null;
   const testBlocked = !existing || (saved ?? existing).testable ? null
@@ -269,7 +274,7 @@ function SharedKeySheet({ keys, placeName, defaultWhere, startReplacing = false,
       title={existing ? spec.name : `Add ${/^[AO]/.test(spec.name) ? "an" : "a"} ${spec.name}`}
       closeLabel="Close API key"
       description={onCloudPage
-        ? existing?.here ? `This key is saved for ${BRAND.CLOUD_NAME}.` : `Saving a key makes it available on ${BRAND.CLOUD_NAME}. Chats use it only when you choose it.`
+        ? existing?.here || keys.cloudOnly ? `Chats on ${BRAND.CLOUD_NAME} use this key only when you choose it.` : `The key works on all your computers and ${BRAND.CLOUD_NAME}. Cloud chats use it only when you choose it.`
         : provider === "antigravity"
         ? "Antigravity chats with this key are billed to your Gemini API account."
         : provider === "claude"
@@ -344,7 +349,7 @@ function SharedKeySheet({ keys, placeName, defaultWhere, startReplacing = false,
         ) : null}
 
         {picksComputers ? (
-          existing && existing.where === null && !replacing ? (
+          existing.where === null && !replacing ? (
             <p className="ade-sif-hint">Only {placeName} has this key. Replace it to use it on more computers.</p>
           ) : (
             <div className="ade-sif-field">
@@ -381,6 +386,16 @@ function SharedKeySheet({ keys, placeName, defaultWhere, startReplacing = false,
           )
         ) : keys.cloudOnly ? (
           <p className="ade-sif-hint">Saved for {BRAND.CLOUD_NAME} only. Open {BRAND.NAME} on one of your computers to use it there too.</p>
+        ) : keys.sharing ? (
+          onCloudPage && !existing ? null : (
+            <p className="ade-sif-hint">
+              {checkingComputers ? "Checking your computers…"
+                : where.mode === "only" ? `You keep ${placeName} separate, so the key is saved for it alone.`
+                  : `Works on all your computers and ${BRAND.CLOUD_NAME}, also on new ones. ${onCloudPage ? "" : forCloudChats
+                    ? `New Cloud chats start on it. Change that on this provider's ${BRAND.CLOUD_NAME} tab.`
+                    : "New Cloud chats don't start on it."}`}
+            </p>
+          )
         ) : (
           <p className="ade-sif-hint">Saved on {placeName} only. To use it on more computers, sign in to {BRAND.NAME} there and install the latest version.</p>
         )}
@@ -445,7 +460,7 @@ export type ProviderApiKeySheetProps = {
   onClose: () => void;
   /** The computer the key is for. Left out: this computer (in DAEX Web, the connected one). */
   pin?: OpenProjectBinding | null;
-  /** The computers a new key starts with. `ONLY_CLOUD` without a pin makes DAEX Cloud the target. */
+  /** What the sheet is about, not where a new key goes: `ONLY_CLOUD` without a pin makes DAEX Cloud the target. */
   defaultWhere?: WhereScope;
   /** The saved key as the caller last read it. The sheet reads it again and opens on what it finds. */
   existing?: AccountProviderKeySummary | null;
@@ -501,7 +516,7 @@ function OpenSheet({ provider, pin = null, defaultWhere, existing = null, onSave
   const placeName = wholeCloud ? BRAND.CLOUD_NAME
     : samePin && !(scope.isThisMachine && isWebClientMode()) ? signInMachineWords(scope.isThisMachine, scope.machineName)
       : remote ? remote.runtimeName || remote.displayName : isWebClientMode() ? "the connected computer" : "this computer";
-  return <ApiKeySheetView keys={keys} placeName={placeName} defaultWhere={defaultWhere} onSaved={onSaved} onRepaired={onRepaired} onDeleted={onDeleted} onClose={onClose} />;
+  return <ApiKeySheetView keys={keys} placeName={placeName} onSaved={onSaved} onRepaired={onRepaired} onDeleted={onDeleted} onClose={onClose} />;
 }
 
 /** Another computer can take seconds to answer. A quick answer shows nothing in between. */

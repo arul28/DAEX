@@ -14,12 +14,15 @@ import type { CloudInstance, CloudLaunchAttachment, CloudLaunchMessage, CloudLau
 import {
   CLOUD_COMPUTER_DELETE_OWED_CODE,
   CLOUD_LAUNCH_DELETE_OWED,
+  isCloudKeyVersion,
 } from "../../../account-directory/src/cloud/contract";
 import { CLOUD_LAUNCH_IN_PROGRESS } from "./accountCloudLaunches";
 import { normalizeCloudMachineName, type CloudCatalog } from "./adeCloud";
 import { cloudKnownSize, cloudSizeOfFields } from "./cloudTiers";
 import { isAdeCloudBinding } from "./adeCloud/binding";
 import { BRAND } from "./brand";
+import { decodeConnectionRoute, isConnectionRoute } from "./connectionRoute";
+import { cloudConsoleSelection, CLOUD_CONNECTION_MISMATCH } from "./cloudConnectionRoute";
 import { chatLaunchAlreadyStartedMessage, createChatLaunchSnapshot, isChatLaunchTerminal, toQueuedMessage } from "./chatLaunch";
 import { CloudApiError, type CloudApiClient } from "./cloudApiClient";
 import {
@@ -1573,13 +1576,33 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
  * for this launch. Keep portable references and reject the rest before upload. */
 function cloudChatCreate(create: NonNullable<ChatLaunchArgs["chat"]>["create"]): NonNullable<ChatLaunchArgs["chat"]>["create"] {
   const { instanceId, presetId, presetSnapshot, credentialId, cloudKeyVersion, ...rest } = create;
+  if (create.openCodeSelection !== undefined) {
+    const model = create.modelId ?? create.model;
+    if (create.provider !== "opencode" || !model || (create.model && create.model !== model)
+      || presetId || instanceId || credentialId || presetSnapshot || cloudKeyVersion !== undefined) {
+      throw new AdeExpectedError(CLOUD_CONNECTION_MISMATCH, "user");
+    }
+    const openCodeSelection = cloudConsoleSelection(create.openCodeSelection, create.connectionKeyVersion, model);
+    return { ...rest, openCodeSelection, disableAutomaticApiKey: true };
+  }
+  if (isConnectionRoute(presetId)) {
+    const direct = decodeConnectionRoute(presetId);
+    if (!direct || instanceId || credentialId || presetSnapshot || cloudKeyVersion !== undefined || create.connectionKeyVersion !== undefined
+      || direct.harness !== create.provider || direct.model !== create.model
+      || (create.modelId != null && direct.model !== create.modelId)) {
+      throw new AdeExpectedError(CLOUD_CONNECTION_MISMATCH, "user");
+    }
+    return { ...rest, presetId, disableAutomaticApiKey: true };
+  }
   const route = decodeRoutePresetId(presetId);
   const native = create.provider === "claude" || create.provider === "codex" || create.provider === "antigravity";
   if ((instanceId && (instanceId !== create.provider || presetId || credentialId))
     || ((presetId || presetSnapshot) && (!route || route.source.kind === "account"
       || (route.source.kind === "key" && route.source.credentialId !== "default")))
     || (credentialId && (!native || credentialId !== "default" || presetId))
-    || (cloudKeyVersion !== undefined && credentialId !== "default")) {
+    || (cloudKeyVersion !== undefined && (!isCloudKeyVersion(cloudKeyVersion) || !native
+      || instanceId || presetId || presetSnapshot || create.connectionKeyVersion !== undefined
+      || (!credentialId && create.disableAutomaticApiKey)))) {
     throw new AdeExpectedError(`This sign-in can't be used on a new ${BRAND.CLOUD_NAME} computer. Choose a Cloud model or API key before starting.`, "user");
   }
   return {

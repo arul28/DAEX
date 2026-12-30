@@ -1474,16 +1474,6 @@ describe("createAdeWebAdapter", () => {
     });
     const adapter = createAdeWebAdapter(fake.asClient());
     adapter.bindProject(project, "project-1");
-    // targetId IS the environment id the client is connected to.
-    const selfPin = {
-      kind: "remote",
-      key: "remote:env-1:project-1",
-      targetId: "env-1",
-      runtimeName: "This machine",
-      projectId: "project-1",
-      rootPath: "/repo",
-      displayName: "Repo",
-    } as const;
 
     await expect(adapter.ade.pty.create({
       laneId: "lane-1",
@@ -1491,7 +1481,7 @@ describe("createAdeWebAdapter", () => {
       title: "Pinned shell",
       cols: 80,
       rows: 24,
-    }, selfPin)).resolves.toMatchObject({ sessionId: "session-1", ptyId: "pty-1" });
+    }, TEST_PIN)).resolves.toMatchObject({ sessionId: "session-1", ptyId: "pty-1" });
     expect(fake.commandCalls).toContainEqual(expect.objectContaining({
       action: "work.startCliSession",
       opts: { projectId: "project-1" },
@@ -1500,11 +1490,24 @@ describe("createAdeWebAdapter", () => {
     adapter.dispose();
   });
 
-  /**
-   * The account id travels; the config path never does. The host that owns the
-   * lane resolves the id against its own machine registry, so a web client's
-   * filesystem cannot name a provider config home on someone else's machine.
-   */
+  it("keeps the paid CLI plan and key revision together across the web transport", async () => {
+    fake.descriptors = descriptors(["work.startCliSession"]);
+    fake.commandResults.set("work.startCliSession", { sessionId: "cli", ptyId: "pty" });
+    const adapter = createAdeWebAdapter(fake.asClient());
+    adapter.bindProject(project, "project-1");
+    const openCodeSelection = {
+      source: "opencode-go", id: "api:11111111-1111-4111-8111-111111111111", keyVersion: "v1",
+    } as const;
+    const launch = (connectionKeyVersion: string) => adapter.ade.pty.create({
+      laneId: "lane-1", title: "Go", toolType: "opencode", cols: 80, rows: 24,
+      runtimeCliLaunch: { provider: "opencode", permissionMode: "edit", model: "opencode/opencode-go/glm-5", openCodeSelection, connectionKeyVersion },
+    }, TEST_PIN);
+    await expect(launch("v2")).rejects.toThrow();
+    await launch("v1");
+    expect(fake.commandCalls).toHaveLength(1);
+    expect(fake.commandCalls[0].args).toMatchObject({ openCodeSelection, connectionKeyVersion: "v1", model: "opencode/opencode-go/glm-5" });
+    adapter.dispose();
+  });
 
   it("runs a chat code block through work.runShellBlock with its argv intact, and refuses on a host without it", async () => {
     const script = "cat <<'EOF'\nkeep $HOME\nEOF";

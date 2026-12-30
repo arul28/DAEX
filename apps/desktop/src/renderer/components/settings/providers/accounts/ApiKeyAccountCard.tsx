@@ -18,27 +18,31 @@ import { endpointHost, providerKeySpec, resolveKeyEnvVar } from "../keys/provide
 import { keyStartsChats, keyWhereLabel, ONLY_CLOUD, rejectionText, sameWhere, savedKeyIsHere, useKeySuggestionDismissed, whereWith, type ProviderKeyState } from "../keys/useAccountProviderKeys";
 import { providerActionMessage } from "../providerErrorMessage";
 import type { MachineFirstSettingsProvider } from "../providerPageModel";
+import { defaultNeedsConfirm, keyConnectionId } from "./connectionChoices";
+import { ConnectionOffNote, ConnectionSwitch } from "./connectionParts";
+import type { HarnessConnections } from "./useHarnessConnections";
 
 /**
  * The shared frame of a way to sign in that is not one of the registry's
  * accounts. A row by default: a key has no quota to draw, and beside a tall
  * account card it would only be an empty box. `layout="card"` has room for meters.
  */
-export function SignInCard({ layout = "row", name, mask = false, tail, inUse = false, badge, badgeTone = "accent", tags, muted = false, icon, onSelect, blockedReason, reasonSaid = false, busy = false, actions, children }: {
+export function SignInCard({ layout = "row", name, mask = false, tail, inUse = false, badge, badgeTone = "accent", tags, muted = false, icon, onSelect, selectLabel = "Make default", blockedReason, reasonSaid = false, busy = false, actions, children }: {
   layout?: "row" | "card";
   name: ReactNode;
   /** The name is an email. */
   mask?: boolean;
   tail?: string | null;
   inUse?: boolean;
-  /** "New chats" when new chats start here. */
+  /** "Default" when new chats start here. */
   badge?: string | null;
   badgeTone?: NoticeTone;
   tags?: ReactNode;
   muted?: boolean;
   icon?: ReactNode;
-  /** The card is a choice: a click anywhere on it, or its Use button. */
+  /** The card is a choice: a click anywhere on it, or its button. */
   onSelect?: (() => void) | null;
+  selectLabel?: string;
   /** Why it can't be chosen now. The card stays, dimmed. */
   blockedReason?: string | null;
   /** The card's own text says it, so the reason is only for a screen reader and the tooltip. */
@@ -79,7 +83,7 @@ export function SignInCard({ layout = "row", name, mask = false, tail, inUse = f
             <button type="button" className="kit-btn" data-size="sm" aria-disabled={choose ? undefined : true}
               aria-describedby={blockedReason ? reasonId : undefined} title={blockedReason ?? undefined}
               onClick={() => choose?.()}>
-              {busy ? "Switching…" : "Use"}
+              {busy ? "Switching…" : selectLabel}
             </button>
           ) : null}
           {actions}
@@ -144,8 +148,9 @@ export function AddApiKeyButton({ keys, offered = false, onOpen }: { keys: Provi
 }
 
 /** The key the place has: whether new chats use it, where else it is, and Manage. A key the provider refused is never the one in use. */
-export function ApiKeyAccountCard({ keys, inUse, blockedReason = null, busy = false, onSelect, onManage, onReplace, note }: {
+export function ApiKeyAccountCard({ keys, connections, inUse, blockedReason = null, busy = false, onSelect, onManage, onReplace, note }: {
   keys: ProviderKeyState;
+  connections: HarnessConnections;
   inUse: boolean;
   blockedReason?: string | null;
   busy?: boolean;
@@ -160,29 +165,46 @@ export function ApiKeyAccountCard({ keys, inUse, blockedReason = null, busy = fa
   const { saved, place } = keys;
   if (!saved?.here) return null;
   const rejected = saved.rejectedAt !== null;
-  const active = inUse && !rejected;
+  const id = keyConnectionId(keys.spec.store);
+  const on = connections.enabled(id);
+  const chosen = inUse && !rejected;
   const onCloud = place.kind !== "computer";
-  const manual = !onCloud && !rejected && !active && !saved.useWhenSignedOut && !saved.endpoint;
+  // On DAEX Cloud the key's own setting is the consent, and it has its own version check.
+  const { savedDefault } = connections;
+  const unconfirmed = !onCloud && chosen && savedDefault?.id === id && defaultNeedsConfirm(savedDefault, keys.storedKeyVersion);
+  const conflict = !onCloud && chosen && !!savedDefault && savedDefault.id !== id;
+  const active = chosen && on && !unconfirmed && !conflict;
+  const confirm = (unconfirmed || conflict) && on && !!keys.storedKeyVersion;
+  const select = onCloud ? null : confirm ? () => void connections.makeDefault({
+    source: keys.spec.store, id, keyVersion: keys.storedKeyVersion!,
+  }) : chosen ? null : onSelect;
+  const manual = !onCloud && !rejected && !chosen && on && !saved.useWhenSignedOut && !saved.endpoint;
   const line = manual ? "Used only when you choose it"
     : !onCloud ? note ?? "Billed per use"
-      : active ? `Billed per use to your ${keys.spec.billing}` : "New Cloud chats don't start on it";
+      : chosen ? `Billed per use to your ${keys.spec.billing}` : "New Cloud chats don't start on it";
   return (
     <SignInCard
       name={saved.label}
       tail={saved.maskedTail}
       icon={<Key size={14} aria-hidden />}
       inUse={active}
-      badge={rejected ? "Key rejected" : active ? (onCloud ? "New Cloud chats" : "New chats") : manual ? "Manual only" : onCloud ? "Available" : null}
-      badgeTone={rejected ? "warning" : active ? "accent" : "neutral"}
-      busy={busy}
-      onSelect={active || onCloud ? null : onSelect}
-      blockedReason={!onSelect || active || onCloud ? null
+      muted={!on}
+      badge={rejected ? "Key rejected" : active ? (onCloud ? "New Cloud chats" : "Default") : chosen ? (on ? "Confirm default" : "Default is off") : manual ? "Manual only" : onCloud && on ? "Available" : null}
+      badgeTone={rejected || (chosen && !active) ? "warning" : active ? "accent" : "neutral"}
+      busy={busy || connections.saving}
+      selectLabel={confirm ? "Confirm default" : "Make default"}
+      onSelect={select}
+      blockedReason={!select ? null
         : rejected ? "Test or replace this key before you use it for new chats."
-          : saved.endpoint ? "A key with its own endpoint can't be the one new chats use." : blockedReason}
-      reasonSaid={rejected}
+          : saved.endpoint ? "A key with its own endpoint can't be the one new chats use."
+            : connections.signedIn && !keys.storedKeyVersion ? "Update DAEX and save the key again to confirm its version."
+            : confirm && connections.lockedReason ? connections.lockedReason
+            : !on ? "Turn it on to make it the default." : blockedReason}
+      reasonSaid={rejected || !on}
       tags={(
         <>
-          {onCloud && saved.where && sameWhere(saved.where, ONLY_CLOUD) ? null : (
+          {/* A key for every computer is the normal case. Only a limit is worth a tag. */}
+          {saved.where?.mode === "everywhere" || (onCloud && saved.where && sameWhere(saved.where, ONLY_CLOUD)) ? null : (
             <span className="kit-tag" data-ph-mask="">{saved.where ? keyWhereLabel(saved.where, machines) : onCloud ? "Only this cloud computer" : "Only this computer"}</span>
           )}
           {saved.endpoint ? <span className="kit-tag">{endpointHost(saved.endpoint)}</span> : null}
@@ -190,8 +212,14 @@ export function ApiKeyAccountCard({ keys, inUse, blockedReason = null, busy = fa
           {saved.otherKeyWhere ? <span className="ade-pv-signcard-note">Your account has a different key.</span> : null}
         </>
       )}
-      actions={<button type="button" className="kit-btn" data-size="sm" aria-label={`Manage ${saved.label}`} onClick={onManage}>Manage</button>}
+      actions={(
+        <>
+          <ConnectionSwitch connections={connections} id={id} name={saved.label} />
+          <button type="button" className="kit-btn" data-size="sm" aria-label={`Manage ${saved.label}`} onClick={onManage}>Manage</button>
+        </>
+      )}
     >
+      {on ? null : <ConnectionOffNote connections={connections} id={id} />}
       {rejected ? (
         <div className="ade-pv-signcard-rejected">
           {test.result ? null : <span className="ade-pv-signcard-note">{rejectionText(saved.rejectedReason)} New chats can't use it until a test passes or you replace it.</span>}
@@ -266,19 +294,27 @@ export function ApiKeySuggestionCard({ keys, onDismiss, placeName, onManage, onA
 }
 
 /** A key or token the computer's environment supplies. DAEX shows it and can't change it. */
-export function EnvironmentKeyCard({ name, envVar, tail, inUse, detectedOnCloud = false, onSelect = null, blockedReason = null }: {
+export function EnvironmentKeyCard({ name, envVar, tail, inUse, off = false, control, note, detectedOnCloud = false, onSelect = null, blockedReason = null }: {
   name: string;
   envVar?: string | null;
   tail?: string | null;
   inUse: boolean;
   /** A key seen on a Cloud computer cannot be selected as a provider account. */
   detectedOnCloud?: boolean;
+  /** Turned off for new chats. `control` is its switch, `note` what off means. */
+  off?: boolean;
+  control?: ReactNode;
+  note?: ReactNode;
   onSelect?: (() => void) | null;
   blockedReason?: string | null;
 }) {
+  const chosen = inUse && !detectedOnCloud;
   return (
-    <SignInCard name={name} tail={tail} icon={<Key size={14} aria-hidden />} inUse={inUse && !detectedOnCloud} badge={inUse && !detectedOnCloud ? "New chats" : null}
-      onSelect={inUse || detectedOnCloud ? null : onSelect} blockedReason={inUse || detectedOnCloud ? null : blockedReason}
+    <SignInCard name={name} tail={tail} icon={<Key size={14} aria-hidden />} inUse={chosen && !off} muted={off}
+      badge={chosen ? (off ? "Default is off" : "Default") : null} badgeTone={off ? "warning" : "accent"}
+      onSelect={chosen || detectedOnCloud ? null : onSelect}
+      blockedReason={chosen || detectedOnCloud ? null : off ? "Turn it on to make it the default." : blockedReason} reasonSaid={off}
+      actions={control}
       tags={(
         <>
           <span className="kit-tag">{detectedOnCloud ? "Detected on this computer" : `Set outside ${BRAND.NAME}`}</span>
@@ -286,17 +322,22 @@ export function EnvironmentKeyCard({ name, envVar, tail, inUse, detectedOnCloud 
           {detectedOnCloud ? <span className="ade-pv-signcard-note">To use a key by default for new chats, enable it under {BRAND.CLOUD_NAME} API key.</span> : null}
         </>
       )}
-    />
+    >
+      {off ? note : null}
+    </SignInCard>
   );
 }
 
 /** Another key this computer holds: one with its own endpoint, or a second key from an earlier version. */
-export function ExtraKeyCards({ keys, placeName, onChanged }: { keys: ProviderKeyState; placeName: string; onChanged?: () => void }) {
+export function ExtraKeyCards({ keys, connections, placeName, onChanged }: { keys: ProviderKeyState; connections: HarnessConnections; placeName: string; onChanged?: () => void }) {
   const [error, setError] = useState<string | null>(null);
   return (
     <>
-      {keys.extra.map((entry) => (
-        <SignInCard key={entry.credentialId} name={entry.label} tail={entry.maskedTail} icon={<Key size={14} aria-hidden />}
+      {keys.extra.map((entry) => {
+        const id = keyConnectionId(keys.spec.store, entry.credentialId);
+        const on = connections.enabled(id);
+        return (
+        <SignInCard key={entry.credentialId} name={entry.label} tail={entry.maskedTail} icon={<Key size={14} aria-hidden />} muted={!on}
           badge={entry.rejectedAt ? "Key rejected" : null} badgeTone="warning"
           tags={(
             <>
@@ -305,6 +346,8 @@ export function ExtraKeyCards({ keys, placeName, onChanged }: { keys: ProviderKe
             </>
           )}
           actions={(
+            <>
+            <ConnectionSwitch connections={connections} id={id} name={entry.label} />
             <button type="button" className="kit-btn kit-btn-ghost" data-size="sm" data-tone="crit" aria-label={`Delete ${entry.label}`}
               onClick={() => void confirmDialog({
                 title: "Delete this key?",
@@ -319,9 +362,13 @@ export function ExtraKeyCards({ keys, placeName, onChanged }: { keys: ProviderKe
               }).catch((err: unknown) => setError(providerActionMessage(err, "That key could not be deleted.")))}>
               Delete
             </button>
+            </>
           )}
-        />
-      ))}
+        >
+          {on ? null : <ConnectionOffNote connections={connections} id={id} />}
+        </SignInCard>
+        );
+      })}
       {error ? <Banner layout="inline" model={{ id: "provider-extra-key-error", tone: "error", title: error }} /> : null}
     </>
   );

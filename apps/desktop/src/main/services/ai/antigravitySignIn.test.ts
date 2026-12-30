@@ -140,7 +140,8 @@ describe("Antigravity sign-in", () => {
     vi.stubEnv("ADE_HOME", home);
     vi.stubEnv("GEMINI_API_KEY", "");
     const keys = await import("./apiKeyStore");
-    vi.spyOn(keys, "getApiCredentialKey").mockReturnValue("saved-gemini");
+    vi.spyOn(keys, "getApiCredentialKey").mockImplementation(provider =>
+      provider === auth.ANTIGRAVITY_AGENT_PLATFORM_KEY_CREDENTIAL ? "saved-platform" : "saved-gemini");
     const row = { provider: "antigravity-gemini", credentialId: "default", label: "Gemini", source: "store" as const,
       createdAt: "", updatedAt: "" };
     const summary = vi.spyOn(keys, "getApiCredentialSummary").mockReturnValue(row);
@@ -181,11 +182,18 @@ describe("Antigravity sign-in", () => {
     expect(fs.existsSync(settings)).toBe(false);
     expect(auth.antigravityCredentialEnv({}, auth.readAntigravitySettings().method)).not.toHaveProperty("GEMINI_API_KEY");
 
+    // After a machine sign-in change a Google chat must not inherit the
+    // project or key that an unbound Agent Platform session is allowed to use.
+    fs.writeFileSync(settings, JSON.stringify({ auth: { type: "agent-platform" } }));
+    expect(antigravityDialect.buildSpawnPlan(context).env.GOOGLE_API_KEY).toBe("saved-platform");
+    expect(() => antigravityDialect.buildSpawnPlan({ ...context, antigravityGoogle: true })).toThrow(/Agent Platform/);
+
     // Both session/new and session/resume build the same ACP plan. An old
-    // Cloud selector cannot turn a Google chat into a paid Gemini chat.
+    // local or Cloud selector cannot turn a Google chat into a paid Gemini chat.
     const cloud = { ...context, baseEnv: { ADE_HOST_INSTANCE_ID: "cloud:fixture", GEMINI_API_KEY: "ambient" } };
     fs.writeFileSync(settings, JSON.stringify({ auth: { type: "gemini-api-key" } }));
-    expect(buildAntigravitySpawnPlan(context).env.GEMINI_API_KEY).toBe("saved-gemini");
+    expect(() => antigravityDialect.buildSpawnPlan(context)).toThrow(/Gemini API key/);
+    expect(antigravityDialect.buildSpawnPlan({ ...context, geminiKeyDir }).env.GEMINI_API_KEY).toBe("saved-gemini");
     expect(() => antigravityDialect.buildSpawnPlan(cloud)).toThrow(/Gemini API key/);
     expect(antigravityDialect.buildSpawnPlan({ ...cloud, geminiKeyDir }).env.GEMINI_API_KEY).toBe("saved-gemini");
     expect(buildAntigravitySpawnPlan(cloud, "gemini-api-key").env.GEMINI_API_KEY).toBe("saved-gemini");

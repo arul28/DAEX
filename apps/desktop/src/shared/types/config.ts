@@ -2030,6 +2030,15 @@ export type OpenCodeCloudReadiness =
   | { state: "needs_login"; detail: string; command: string }
   /** ADE cannot check this kind of login. */
   | { state: "unknown" };
+/** DAEX session coordinates only. No provider session, command, output or credential. */
+export type OpenCodeAccountBlocker = {
+  providerId: string;
+  kind: "chat" | "cli";
+  sessionId: string;
+  label: string;
+  laneId?: string;
+  projectId?: string;
+};
 export type OpenCodeAccountsResult = { accounts: OpenCodeAccount[] };
 export type OpenCodeAccountActionResult = { ok: boolean; error?: string };
 export type OpenCodeCloudConnectResult = { ok: boolean; accountId?: string; error?: string };

@@ -4374,6 +4374,40 @@ describe("createAgentChatService", () => {
       }
     });
 
+    it("keeps a key-bound OpenCode CLI running and restores its screen only on the saved model and revision", async () => {
+      const { cliSessionRoute, readCliSessionRoute } = await import("../../../shared/cliSessionRoute");
+      const model = "opencode/daex-11111111-1111-4111-8111-111111111111/vendor%2Fmodel";
+      const pinned = { model, connectionKeyVersion: "r1" };
+      const admission = vi.spyOn(await import("./sessionConnectionAdmission"), "assertOpeningKey")
+        .mockRejectedValueOnce(new Error("key changed")).mockResolvedValue(undefined);
+      const stop = vi.fn();
+      const create = vi.fn(async (args: any) => sessionService.create(args));
+      const { service, sessionService } = createService({
+        ptyService: { stopAndWaitForExit: stop, create, getRuntimeState: () => "idle", canAcceptScheduledTurn: () => true },
+      });
+      try {
+        const sessionId = "bound-opencode";
+        sessionService.create({ sessionId, laneId: "lane-1", toolType: "opencode", ptyId: "live" });
+        const row = mockState.sessions.get(sessionId)!;
+        row.resumeMetadata = { provider: "opencode", launch: pinned, connectionKeyVersion: "r1" };
+        await expect(service.prepareCrossMachineHandoff({
+          sourceSessionId: sessionId, handoffId: "bound-opencode-move", mode: "brief", targetModelId: model,
+        })).rejects.toThrow(/key or preset/);
+        expect(stop).not.toHaveBeenCalled();
+        const cliRoute = readCliSessionRoute(cliSessionRoute(row));
+        const restore = { sessionId: "copy", laneId: "lane-1", toolType: "opencode", title: null, capsule: null, cliRoute, prompt: "Continue", clientMessageId: "m1" };
+        await expect(service.restoreSavedCloudCli(restore)).rejects.toThrow(/key changed/);
+        await expect(service.restoreSavedCloudCli({ ...restore, cliRoute: { model } })).rejects.toThrow(/sign-in/);
+        await expect(service.restoreSavedCloudCli({ ...restore, cliRoute: {} })).rejects.toThrow(/sign-in/);
+        expect(create).not.toHaveBeenCalled();
+        await service.restoreSavedCloudCli(restore);
+        expect(create.mock.calls[0]?.[0].runtimeCliLaunch).toMatchObject({ ...pinned, initialPrompt: expect.stringContaining("Continue") });
+      } finally {
+        admission.mockRestore();
+        service.forceDisposeAll();
+      }
+    });
+
     it("moves a tracked CLI's schedule once and refuses new work on the old machine", async () => {
       installCleanCrossMachineGitFixture();
       const { db, values } = handoffDb();

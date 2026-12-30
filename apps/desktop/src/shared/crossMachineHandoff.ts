@@ -16,6 +16,7 @@ import type {
   RemoteRuntimeHandoffStoragePreflightResult,
 } from "./types";
 import { BRAND } from "./brand";
+import { decodeConnectionRoute, isConnectionRoute } from "./connectionRoute";
 import { isLinkedWorktree, type LinkedWorktreeFlags } from "./linkedWorktree";
 import { folderMayBeThere, type FolderPresence } from "./projectFolderState";
 
@@ -480,6 +481,8 @@ export function decodeCrossMachineDestinationPreflightResult(
     ...(record.issueLinkSupport === 1 ? { issueLinkSupport: 1 } : {}),
     ...(record.cliMoveSupport === 1 ? { cliMoveSupport: 1 } : {}),
     ...(record.heldMessageSupport === 1 ? { heldMessageSupport: 1 } : {}),
+    ...(typeof record.connectionPresetId === "string" && decodeConnectionRoute(record.connectionPresetId)
+      ? { connectionPresetId: record.connectionPresetId } : {}),
   };
 }
 
@@ -643,6 +646,16 @@ export function decodeCrossMachineDestinationPreflightArgs(value: unknown): Agen
   const cliToolType = optionalArgString(value.cliToolType, "The destination preflight has an invalid CLI tool type.");
   const presetId = optionalArgString(value.targetPresetId, "Invalid move preset.");
   const credentialId = optionalArgString(value.targetCredentialId, "Invalid move credential.");
+  if (isConnectionRoute(presetId)) {
+    const route = decodeConnectionRoute(presetId);
+    if (!route || presetId !== value.targetPresetId || value.targetAccount === true || cliToolType
+      || value.connectionKeyVersion !== undefined || value.openCodeSelection !== undefined
+      || value.targetConnectionKeyVersion !== undefined || value.targetOpenCodeSelection !== undefined
+      || value.cloudKeyVersion !== undefined || value.instanceId || value.credentialId
+      || route.model !== value.targetModelId || (sourceProvider && route.harness !== sourceProvider)) {
+      throw new Error("This move must keep the chat's API key, harness and model together.");
+    }
+  }
   if ((presetId && credentialId) || (presetId?.length ?? 0) > 2_000 || (credentialId?.length ?? 0) > 200) {
     throw new Error("Invalid sign-in for this move.");
   }

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
 import { settingsRouteFor } from "../../settingsManifest";
+import { decodeSettingsHash } from "../../settingsHash";
 import type {
   AccountCloudLaunchesBridge,
   CloudAccountSignIn,
@@ -9,6 +10,7 @@ import type {
 } from "../../../../../shared/accountCloudLaunches";
 import type { CloudMachine } from "../../../../../shared/adeCloud";
 import { isOpenCodeApiConnectionProviderId } from "../../../../../shared/apiConnections";
+import { refreshConnectionPreferences } from "../../../../hooks/useConnectionPreferences";
 import { useCloudModelCatalog } from "../../../../state/cloudModelCatalog";
 import { accountReadStamp, accountScope, isAccountReadCurrent, onAccountScopeChange } from "../../../../state/accountScopedStorage";
 import { useAppStore } from "../../../../state/appStore";
@@ -25,6 +27,7 @@ import { ProviderTileView, withApiKeysTile, type ProviderTileAction } from "../P
 import { refreshCloudMachines, useCloudMachines, watchedCloudMachines, watchedCloudMachinesError } from "../../../remoteTargets/useCloudMachines";
 import { useHomeComposerDraftStore } from "../../../home/homeLayout";
 import { useLeaveSettingsForHome } from "../../useLeaveSettingsForHome";
+import { CloudHarnessKeys } from "./CloudProviderKeys";
 import { cloudComputerForSignIn, CloudProviderSignInSheet, SignInAtFirstChatDialog } from "./CloudProviderSignInSheet";
 import { BRAND } from "../../../../../shared/brand";
 import "../../ProvidersSection.css";
@@ -58,6 +61,12 @@ export function AccountCloudProvidersPanel({ onOpenAccounts, openCodeOnly, onOpe
   onOpenCode: () => void;
 }) {
   const navigate = useNavigate();
+  const location = useLocation();
+  // The Web settings shell passes OpenCode explicitly. Copilot also has a
+  // Cloud key page, reached from its tile or the provider's existing link.
+  const requested = new URLSearchParams(location.search).get("provider")?.trim();
+  const copilotOnly = requested ? requested === "copilot" : decodeSettingsHash(location.hash) === "ai-provider-copilot";
+  const keyHarness = openCodeOnly ? "opencode" : copilotOnly ? "copilot" : null;
   const { catalog, error: catalogError, retry } = useCloudModelCatalog(true);
   const [signIns, setSignIns] = useState<AccountSignIns | null>(null);
   const [signInsError, setSignInsError] = useState<string | null>(null);
@@ -219,13 +228,20 @@ export function AccountCloudProvidersPanel({ onOpenAccounts, openCodeOnly, onOpe
   const active = tiles.find(({ descriptor }) => descriptor.id === signingIn?.provider);
   const edited = tiles.find(({ descriptor }) => descriptor.id === editing);
   const editedKey = edited ? nativeKeyProvider(edited.descriptor.id) : null;
+  const refreshKeys = () => {
+    beginChange()(null);
+    // A linked key can lose Cloud access without changing the link's revision.
+    refreshConnectionPreferences();
+  };
 
   return (
     <div className="ade-pv-page">
       <section className="ade-pvl" id="ai-providers" data-settings-anchor="ai-providers" data-place="ade-cloud">
         <header className="ade-pvl-head">
           <span className="ade-pvl-summary">
-            {openCodeOnly
+            {keyHarness === "copilot"
+              ? `Choose which keys Copilot chats can use on ${BRAND.CLOUD_NAME}.`
+              : openCodeOnly
               ? "OpenCode can use your API keys or an OpenRouter key."
               : onOpenAccounts
               ? `Claude Code, Codex, and Antigravity use the sign-ins on your computers. API keys saved here are available on ${BRAND.CLOUD_NAME}.`
@@ -274,7 +290,7 @@ export function AccountCloudProvidersPanel({ onOpenAccounts, openCodeOnly, onOpe
         <div className="ade-pvl-grid">
           {withApiKeysTile(tiles.map(({ descriptor, signIn: saved, tile }) => {
             const openCode = descriptor.id === "opencode";
-            if (openCodeOnly && !openCode) return null;
+            if (keyHarness && descriptor.id !== keyHarness) return null;
             const brand = providerBrand(descriptor.id);
             const edit = tile.key && saved ? () => setEditing(descriptor.id) : undefined;
             const accounts = onOpenAccounts && hasComputerAccounts(descriptor.id) ? () => onOpenAccounts(descriptor.id) : undefined;
@@ -298,8 +314,8 @@ export function AccountCloudProvidersPanel({ onOpenAccounts, openCodeOnly, onOpe
                 facts={[{ text: tile.fact }]}
                 accent={brand.neutral ? "var(--color-fg)" : brand.accent}
                 action={action}
-                onOpen={openCode && !openCodeOnly
-                  ? onOpenCode
+                onOpen={openCode && !openCodeOnly ? onOpenCode
+                  : descriptor.id === "copilot" && !copilotOnly ? () => navigate(settingsRouteFor("agents.provider.copilot"))
                   : accounts ?? (hasComputerAccounts(descriptor.id)
                     ? () => navigate(settingsRouteFor(`agents.provider.${descriptor.id}`, "cloud"))
                     : edit)}
@@ -309,6 +325,7 @@ export function AccountCloudProvidersPanel({ onOpenAccounts, openCodeOnly, onOpe
           }))}
         </div>
       </section>
+      {keyHarness ? <CloudHarnessKeys key={keyHarness} harness={keyHarness} /> : null}
       {active && signingIn?.machine ? (
         <CloudProviderSignInSheet
           key={`${active.descriptor.id}:${signingIn.machine.instanceId}`}
@@ -336,8 +353,8 @@ export function AccountCloudProvidersPanel({ onOpenAccounts, openCodeOnly, onOpe
           provider={editedKey}
           open
           defaultWhere={ONLY_CLOUD}
-          onSaved={() => beginChange()(null)}
-          onDeleted={() => beginChange()(null)}
+          onSaved={refreshKeys}
+          onDeleted={refreshKeys}
           onClose={() => setEditing(null)}
         />
       ) : edited?.signIn ? (

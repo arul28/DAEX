@@ -550,6 +550,7 @@ export class WebMachineSessionManager {
         capabilities: {
           projects: true,
           machineProjects: {},
+          ...(state === "live" ? { connectionRoutes: session?.client?.supportsConnectionRoutes?.() === true } : {}),
           // An older brain does not offer the command; its Update stays hidden.
           // Read from the last hello, so a reconnect does not flip it.
           ...(session?.client && session.client.getCommandDescriptors().length > 0

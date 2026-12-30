@@ -23,6 +23,8 @@ import {
 } from "./agentChatService.testHarness";
 import { afterEach, beforeEach, describe, expect, it, test, vi } from "vitest";
 import { createDynamicAcpModelDescriptor, replaceDynamicAcpModelDescriptors } from "../../../shared/modelRegistry";
+import { encodeMentionConnection } from "../../../shared/mentionConnection";
+import { encodeConnectionRoute } from "../../../shared/connectionRoute";
 import { encodeRoutePresetId } from "../../../shared/harnessRoutes";
 import * as acpModelDiscovery from "./acpHost/acpModelDiscovery";
 import * as harnessLaunchPrepare from "./harnessLaunchPrepare";
@@ -286,6 +288,27 @@ describe("Cursor runs what the user picked", () => {
     const send = mockState.cursorSdkSendCalls.at(-1);
     expect(send?.modelParams).toEqual([{ id: "reasoning_effort", value: "high" }]);
     expect(JSON.stringify(send)).toContain(`--model ${modelId} --reasoning-effort high --permissions full-auto`);
+  });
+
+  it("delegates a direct model only with its original connection on the selected computer", async () => {
+    const { service } = createService({ accountMachineMentions: { getLocalMachineKey: () => "work" } });
+    const session = await service.createSession({
+      laneId: "lane-1", provider: "cursor", model: "composer-2", modelId: "cursor/composer-2",
+    });
+    const id = "0b7c2f4e-9a51-4d0e-8c1a-3f6b2d9e7a10";
+    const model = "vendor/model-v2";
+    const chip = (machineKey: string, keyVersion: string) => encodeMentionConnection({
+      harness: "codex", machineKey, source: "openrouter", id: `api:${id}`, keyVersion, modelId: model,
+    });
+    await service.sendMessage({
+      sessionId: session.id, text: `Review with @model:${chip("work", "r1")} and @model:${chip("other", "r2")}.`,
+    }, { awaitDispatch: true });
+    const prompt = JSON.stringify(mockState.cursorSdkSendCalls.at(-1));
+    const route = (revision: string) => encodeConnectionRoute({ harness: "codex", id, revision, model });
+    expect(prompt).toContain(route("r1"));
+    expect(prompt).not.toContain(route("r2"));
+    expect(prompt).not.toContain("chat handoff");
+    expect(prompt.match(/--model vendor\/model-v2/g)).toHaveLength(1);
   });
 
   it("shows a model option the chat never set as Cursor's default, not as an explicit value", async () => {

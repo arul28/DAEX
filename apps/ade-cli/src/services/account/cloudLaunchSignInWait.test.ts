@@ -50,6 +50,33 @@ describe("waitForSignIn: waits for initial provider-login sync before showing a 
     expect(started).toHaveLength(0);
   });
 
+  it("requires the selected OpenCode provider even when other Cloud keys are present", async () => {
+    const ready = createProviderReady(async () => [
+      { type: "api-key", provider: "openai", key: "fixture", source: "env" },
+    ], { OPENROUTER_API_KEY: "fixture" });
+    expect(await ready("opencode", { model: "opencode/anthropic/claude" })).toBe("missing");
+    expect(await ready("opencode", { model: "opencode/openai/gpt" })).toBe("ready");
+    expect(await ready("opencode", { model: "opencode/openrouter/vendor%2Fmodel" })).toBe("ready");
+    expect(await ready("opencode", { model: "opencode/opencode/big-pickle" })).toBe("ready");
+    expect(await ready("pi", { model: "pi/model" })).toBe("ready");
+  });
+
+  it.each(["opencode", "opencode-go"])("refuses an unbound paid %s model before any fallback sign-in", async source => {
+    const detect = vi.fn(async () => []);
+    const show = vi.fn(async () => true);
+    const providerReady = createProviderReady(detect, { OPENROUTER_API_KEY: "fixture" });
+    for (const cli of [false, true]) {
+      for (const continuing of [false, true]) {
+        const result = await waitForSignIn({ logger, providerReady }, "opencode",
+          { show, logMeta: {}, route: { cli, continuing } }, async () => { throw new Error("unexpected wait"); },
+          `opencode/${source}/glm-5`);
+        expect(result).toMatchObject({ kind: "failed", error: expect.stringContaining("Console") });
+      }
+    }
+    expect(detect).not.toHaveBeenCalled();
+    expect(show).not.toHaveBeenCalled();
+  });
+
   it("lets a saved API connection's launch go on when no project has bound the account's connections yet", async () => {
     const outcome = await waitForSignIn({
       logger,

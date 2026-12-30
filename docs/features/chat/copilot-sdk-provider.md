@@ -112,7 +112,11 @@ renderer or iOS.
 
 ## Auth and plan
 
-- The runtime uses the machine's login in CLI order: `COPILOT_GITHUB_TOKEN`,
+- A chat with an [external API connection](agent-routing.md#api-connections)
+  sends the saved model ID to that endpoint. The pool removes GitHub tokens
+  from the environment and skips carried credentials. The worker sets
+  `github.useLoggedInUser` to false. The Copilot CLI cannot use this route.
+- For a GitHub plan the runtime checks `COPILOT_GITHUB_TOKEN`,
   `GH_TOKEN`, `GITHUB_TOKEN`, stored `copilot login`, then `gh auth`.
 - Sign-in runs the pinned CLI's `copilot login --device-code` in a private PTY
   (`agentCliLoginRunner.ts`) and shows GitHub's code. Only the exit after

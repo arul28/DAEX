@@ -51,7 +51,7 @@ export type AntigravitySignInFlow = {
   /** Signs in with the sheet. */
   signIn: (method: AntigravityAuthMethod, platform?: AgentPlatformInputs) => void;
   /** Uses a sign-in that is already saved there. */
-  switchTo: (method: AntigravityAuthMethod) => void;
+  switchTo: (method: AntigravityAuthMethod, onApplied?: (state: AntigravitySignInState) => void) => void;
   /** Opens the sheet on a flow that runs already. */
   watch: () => void;
   cancel: () => void;
@@ -93,6 +93,7 @@ export function useAntigravitySignIn({ subscribe = true, onFinished }: {
   const genRef = useRef(0);
   const openedFlowRef = useRef<string | null>(null);
   const finishedFlowRef = useRef<string | null>(null);
+  const pendingSwitch = useRef<{ flowId: string; onApplied: (state: AntigravitySignInState) => void } | null>(null);
   const watchedFlowRef = useRef<string | null>(null);
   /** The flow started here, and the pin it runs on: it stops when the page goes away. */
   const ownFlowRef = useRef<{ flowId: string; pin: typeof pin } | null>(null);
@@ -110,6 +111,11 @@ export function useAntigravitySignIn({ subscribe = true, onFinished }: {
     setReadError(null);
     const live = isAntigravitySignInRunning(next);
     if (!live) {
+      const pending = pendingSwitch.current;
+      pendingSwitch.current = null;
+      if (pending && next.flowId === pending.flowId && next.phase === "succeeded" && next.signedIn) {
+        pending.onApplied(next);
+      }
       setSwitching(null);
       if (next.flowId === ownFlowRef.current?.flowId) ownFlowRef.current = null;
     }
@@ -161,6 +167,7 @@ export function useAntigravitySignIn({ subscribe = true, onFinished }: {
     void recheck();
     return () => {
       aliveRef.current = false;
+      pendingSwitch.current = null;
       genRef.current += 1;
       const own = ownFlowRef.current;
       ownFlowRef.current = null;
@@ -202,6 +209,7 @@ export function useAntigravitySignIn({ subscribe = true, onFinished }: {
     onError: (err) => {
       if (!aliveRef.current) return;
       const message = providerActionMessage(err, "Lost track of that sign-in.");
+      pendingSwitch.current = null;
       setReadError(message);
       setSwitching(null);
       setState((current) => (current ? { ...current, phase: "failed", message } : current));
@@ -224,7 +232,9 @@ export function useAntigravitySignIn({ subscribe = true, onFinished }: {
     },
   });
 
-  const start = useCallback((method: AntigravityAuthMethod, transport: GoogleTransport, platform?: AgentPlatformInputs) => {
+  const start = useCallback((method: AntigravityAuthMethod, transport: GoogleTransport, platform?: AgentPlatformInputs,
+    onApplied?: (state: AntigravitySignInState) => void) => {
+    pendingSwitch.current = null;
     const gen = ++genRef.current;
     const stale = () => !aliveRef.current || genRef.current !== gen;
     void runAction("start", async () => {
@@ -248,6 +258,7 @@ export function useAntigravitySignIn({ subscribe = true, onFinished }: {
       // A status read from before this flow must not overwrite it.
       genRef.current += 1;
       if (next?.flowId && isAntigravitySignInRunning(next)) ownFlowRef.current = { flowId: next.flowId, pin: on };
+      if (next?.flowId && onApplied) pendingSwitch.current = { flowId: next.flowId, onApplied };
       if (next) apply(next);
     }).finally(() => {
       if (aliveRef.current && !isAntigravitySignInRunning(stateRef.current)) setSwitching(null);
@@ -262,14 +273,15 @@ export function useAntigravitySignIn({ subscribe = true, onFinished }: {
     start(method, transport, platform);
   }, [start]);
 
-  const switchTo = useCallback((method: AntigravityAuthMethod) => {
+  const switchTo = useCallback((method: AntigravityAuthMethod, onApplied?: (state: AntigravitySignInState) => void) => {
     quietRef.current = true;
     setPicked({ method, transport: googleTransport });
     setSwitching(method);
-    start(method, googleTransport);
+    start(method, googleTransport, undefined, onApplied);
   }, [googleTransport, start]);
 
   const cancel = useCallback(() => {
+    pendingSwitch.current = null;
     const flowId = stateRef.current?.flowId;
     const gen = ++genRef.current;
     ownFlowRef.current = null;

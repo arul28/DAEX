@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import {
   LANE_SHARE_GUEST_MAX_TYPED_LINE_CHARS,
   laneShareDisplayName,
+  laneShareGuestConnectionRefusal,
   laneShareRightsEnded,
   type LaneShareRights,
 } from "../../../../desktop/src/shared/laneShareRights";
@@ -532,6 +533,10 @@ export function evaluateLaneShareGuestCommand(args: {
   if (!isLaneShareGuestCommand(args.action)) return refusal();
   const rule = LANE_SHARE_GUEST_COMMANDS[args.action]!;
   if (!rule.needs(args.role.rights)) return refusal("Your access to this shared lane does not include this.", "lane_share_right_missing");
+  if (["chat.create", "chat.updateSession", "work.startCliSession"].includes(args.action)) {
+    const problem = laneShareGuestConnectionRefusal(args.args);
+    if (problem) return refusal(problem);
+  }
   // Only the listed arguments survive. The conditional list reply (`{
   // signature, notModified }` with no rows) cannot be filtered row by row, so
   // its flags are not listed and a guest always gets the plain list.

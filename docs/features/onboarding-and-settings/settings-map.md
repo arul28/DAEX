@@ -68,6 +68,21 @@ and Antigravity use a browser callback. Older DAEX Cloud Claude or Codex links s
 `?on=cloud`. Only awake cloud computers load account controls. Sleeping
 computers stay asleep. iOS also lets the person choose the target computer.
 
+**Providers → API keys** owns the [key list and editor](README.md#account-api-connections).
+On desktop and web, **Manage** edits the key and **Access** changes which
+agents can use it for new chats on one computer. On iPhone, tap the key to
+edit it and use the provider page for the per-computer switch. The saved
+scope controls delivery of the key. All Cloud computers share one access
+setting per agent.
+
+Provider pages show **On for new chats** and the default for the selected
+computer. Switching an account or key off keeps existing chats running.
+A missing, disabled or changed default needs a new choice. When the computer
+and account name different defaults, the person picks one. Smart balance
+clears the account default. Making a key the Cloud default requires billing
+confirmation. `accounts/ConnectionRows.tsx` opens the same editor from an
+agent page.
+
 ## Shape of a page
 
 `settings/primitives/SettingsLead.tsx` has the parts.

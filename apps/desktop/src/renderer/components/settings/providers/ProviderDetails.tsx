@@ -21,6 +21,9 @@ import type { AiProviderSignInCheck } from "../../../../shared/types";
 import { ProviderContextPanel } from "./ProviderContextPanel";
 import { providerStatusFor } from "./descriptors";
 import { ComputerAccountSettings } from "./accounts/ComputerAccountSettings";
+import { HarnessKeysCard, isKeyCardHarness } from "./accounts/ConnectionRows";
+import { CLOUD_COMPUTER_PLACE } from "./keys/useAccountProviderKeys";
+import { useThisMachineKeyRead } from "../../../state/accountProjectListStore";
 import { CompactionSettings } from "./CompactionSettings";
 import { providerSupportsManualCompact } from "../../../../shared/contextCompaction";
 import { ProviderMachineSettingsPanel } from "./ProviderMachineSettingsPanel";
@@ -439,7 +442,7 @@ export function ProviderDetailsBody({
   machineFirst?: ReactNode;
 }) {
   const machineFirst = accountsBox !== undefined;
-  const { machineId, pin, isThisMachine, machineName } = useSettingsMachineScope();
+  const { machineId, pin, isThisMachine, machineName, isCloudComputer } = useSettingsMachineScope();
   const page = useProviderComputers();
   const reported = providerStatusFor(descriptor, ctx);
   const status = machineAccounts === undefined ? reported : computerStatus(reported, machineAccounts,
@@ -482,7 +485,13 @@ export function ProviderDetailsBody({
   const models = useMemo(() => descriptor.models(ctx), [descriptor, ctx]);
 
   // This computer in the page's list of computers.
-  const here = (page ? scopeComputerIn(page.signIns.computers, machineId, isThisMachine)?.id : null) ?? machineId;
+  const scopeComputer = page ? scopeComputerIn(page.signIns.computers, machineId, isThisMachine) : null;
+  const here = scopeComputer?.id ?? machineId;
+  const thisKey = useThisMachineKeyRead(isThisMachine && isKeyCardHarness(descriptor.id)).machineKey;
+  const keysCard = isKeyCardHarness(descriptor.id) ? (
+    <HarnessKeysCard harness={descriptor.id} place={isCloudComputer || scopeComputer?.kind === "cloud" ? CLOUD_COMPUTER_PLACE
+      : { kind: "computer", whereKey: scopeComputer?.machineKey ?? (isThisMachine ? thisKey : null) }} />
+  ) : null;
   const where = page?.where ? { ...page.where, computerId: here } : null;
   // Not set up on this computer, but on another one: its models are there.
   const notHere = status.state === "sign-in" || status.state === "unknown" || status.state === "not-installed";
@@ -582,6 +591,7 @@ export function ProviderDetailsBody({
       {problem ? <Banner layout="inline" model={problem} /> : null}
       {accountsBox}
       {signInCard}
+      {keysCard}
       <div className="ade-pv-provider-body">
         {/* Status and models. A machine-first page has its keys and its sign-ins in the Accounts box. */}
         <div className="ade-pv-provider-col">

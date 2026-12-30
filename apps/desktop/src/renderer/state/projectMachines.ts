@@ -85,10 +85,12 @@ export function useRemoteConnectionSnapshot(active: boolean): {
 
 // ── One shared connection snapshot feed for the window ──────────────────────
 
-type SharedSnapshotState = { snapshot: RemoteRuntimeConnectionSnapshot | null; loaded: boolean };
+// "loaded" also settles on a failed read. A retained snapshot from the last
+// subscription is useful for labels, but cannot confirm a payer capability.
+type SharedSnapshotState = { snapshot: RemoteRuntimeConnectionSnapshot | null; loaded: boolean; live: boolean };
 
 let sharedSnapshot: RemoteRuntimeConnectionSnapshot | null = null;
-let sharedSnapshotState: SharedSnapshotState = { snapshot: null, loaded: false };
+let sharedSnapshotState: SharedSnapshotState = { snapshot: null, loaded: false, live: false };
 const sharedSnapshotListeners = new Set<() => void>();
 let stopSharedSnapshot: (() => void) | null = null;
 
@@ -100,9 +102,9 @@ function readSharedSnapshotState(): SharedSnapshotState {
   return sharedSnapshotState;
 }
 
-function publishSharedSnapshot(loaded: boolean): void {
-  if (sharedSnapshotState.snapshot === sharedSnapshot && sharedSnapshotState.loaded === loaded) return;
-  sharedSnapshotState = { snapshot: sharedSnapshot, loaded };
+function publishSharedSnapshot(loaded: boolean, live = false): void {
+  if (sharedSnapshotState.snapshot === sharedSnapshot && sharedSnapshotState.loaded === loaded && sharedSnapshotState.live === live) return;
+  sharedSnapshotState = { snapshot: sharedSnapshot, loaded, live };
   for (const listener of sharedSnapshotListeners) listener();
 }
 
@@ -145,6 +147,23 @@ export function linkReadyNow(targetId: string): boolean {
   return linkReadiness.get(targetId)?.ready ?? true;
 }
 
+/** Only the named remote's current link can confirm support. Null while unresolved or reconnecting. */
+export function remoteConnectionRoutesNow(targetId: string | null): boolean | null {
+  if (!targetId || !sharedSnapshotState.live) return null;
+  const connection = sharedSnapshot?.connections.find((entry) => entry.target.id === targetId);
+  if (!connection || !linkReady(connection) || connection.reconnectBlocked) return null;
+  return connection.capabilities?.connectionRoutes === true;
+}
+
+/** Pass the remote pin's targetId. A local or saved Cloud pin has no live remote verdict. */
+export function useRemoteConnectionRoutes(targetId: string | null): boolean | null {
+  return useSyncExternalStore(
+    targetId ? subscribeSharedSnapshot : subscribeNothing,
+    () => remoteConnectionRoutesNow(targetId),
+    () => null,
+  );
+}
+
 /** The read lost its way to the machine (the link dropped, or was not up yet), not an answer from it. */
 export function isLinkLostReadError(error: unknown): boolean {
   return isRemoteMachineAwayError(error) || isProjectHostTransportDrop(error) || isRelayHostOfflineError(error);
@@ -168,7 +187,7 @@ function startSharedSnapshot(): () => void {
       // connect, so those snapshots must always reach subscribers.
       const previous = sharedSnapshot;
       sharedSnapshot = next;
-      if (sharedSnapshotState.loaded && previous
+      if (sharedSnapshotState.live && previous
         && previous.connectedCount === next.connectedCount
         && next.connections.every((entry) => entry.state === "connected" && !entry.reconnectBlocked)
         && isStructurallyEqual(previous.connections, next.connections)) return;
@@ -179,7 +198,7 @@ function startSharedSnapshot(): () => void {
         slowLinkChipClosed.delete(targetId);
       }
     }
-    publishSharedSnapshot(true);
+    publishSharedSnapshot(true, sharedSnapshotState.live || (next != null && next === sharedSnapshot));
   };
   void bridge.getConnectionSnapshot().then(apply, () => apply(null));
   const unsubscribe = typeof bridge.onConnectionSnapshotChanged === "function"
@@ -200,7 +219,7 @@ function subscribeSharedSnapshot(listener: () => void): () => void {
     stopSharedSnapshot?.();
     stopSharedSnapshot = null;
     // Nobody listens: the next caller waits for a fresh answer, not this one.
-    sharedSnapshotState = { snapshot: sharedSnapshot, loaded: false };
+    sharedSnapshotState = { snapshot: sharedSnapshot, loaded: false, live: false };
   };
 }
 

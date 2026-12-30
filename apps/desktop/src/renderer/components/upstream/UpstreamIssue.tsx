@@ -162,6 +162,11 @@ function LaunchDock({ detail, issue }: { detail: CloudUpstreamIssueDetail; issue
   }, []);
   const launch = async () => {
     if (!ready || launching) return;
+    if (setup.problem) {
+      setup.refresh();
+      setError(setup.problem);
+      return;
+    }
     setLaunching(true);
     setError(null);
     const failed = await launchUpstreamTask({
@@ -175,7 +180,7 @@ function LaunchDock({ detail, issue }: { detail: CloudUpstreamIssueDetail; issue
     });
     if (!failed) {
       editedUpstreamMessages.delete(name);
-      setup.recordRecent(setup.config.modelId);
+      if (!setup.config.payer?.chosen?.connection?.id.startsWith("api:")) setup.recordRecent(setup.config.modelId);
     } else if (here.current) {
       setError(failed);
       setLaunching(false);
@@ -194,6 +199,7 @@ function LaunchDock({ detail, issue }: { detail: CloudUpstreamIssueDetail; issue
       ) : null}
       <SessionLaunchModelControls
         config={setup.config}
+        connections={setup.connections}
         onChange={setup.onChange}
         pickerProps={setup.pickerProps}
         showSessionType={false}

@@ -12,6 +12,7 @@ import type {
   TerminalSessionSummary,
 } from "../../../shared/types";
 import { SESSIONS_INVALIDATED_SESSION_ID } from "../../../shared/types/sessions";
+import { parseOpenCodeSelection } from "../../../shared/connectionPreferences";
 import type {
   GenerateLeadAvatarArgs,
   SetSessionLeadArgs,
@@ -1143,6 +1144,19 @@ function optionalLaunchString(launch: Record<string, unknown>, key: string): str
  */
 function startCliSessionArgs(record: Record<string, unknown>): Record<string, unknown> {
   const launch = asRecord(record.runtimeCliLaunch);
+  // The destination validates the exact route. Don't let trimming a damaged
+  // selection or dropping its revision turn it into a different launch.
+  const { connectionKeyVersion, cloudKeyVersion, disableAutomaticApiKey } = launch;
+  const openCodeSelection = parseOpenCodeSelection(launch.openCodeSelection);
+  if (launch.openCodeSelection !== undefined && (!openCodeSelection || openCodeSelection.keyVersion !== connectionKeyVersion)) {
+    throw new Error("Choose the OpenCode account or plan again.");
+  }
+  for (const field of ["provider", "model", "instanceId", "presetId", "credentialId", "connectionKeyVersion", "cloudKeyVersion"]) {
+    const value = launch[field];
+    if (value != null && (typeof value !== "string" || value !== value.trim())) {
+      throw new Error("Choose the CLI model and connection again.");
+    }
+  }
   const runtimeProvider = optionalLaunchString(launch, "provider");
   // Fields of a runtime launch win; a plain launch keeps its top-level ones.
   const fromLaunch = (key: string) => (runtimeProvider ? optionalLaunchString(launch, key) : undefined);
@@ -1178,6 +1192,10 @@ function startCliSessionArgs(record: Record<string, unknown>): Record<string, un
     ...(launch.fastTier === "ultrafast" ? { fastTier: "ultrafast" } : {}),
     ...(presetId ? { presetId } : {}),
     ...(credentialId ? { credentialId } : {}),
+    ...(connectionKeyVersion !== undefined ? { connectionKeyVersion } : {}),
+    ...(cloudKeyVersion !== undefined ? { cloudKeyVersion } : {}),
+    ...(openCodeSelection ? { openCodeSelection } : {}),
+    ...(disableAutomaticApiKey === true ? { disableAutomaticApiKey: true } : {}),
     ...(Array.isArray(record.linearIssues) && record.linearIssues.length ? { linearIssues: record.linearIssues } : {}),
     ...(startupDelayMs != null ? { startupDelayMs } : {}),
     ...(initialInputDelayMs != null ? { initialInputDelayMs } : {}),

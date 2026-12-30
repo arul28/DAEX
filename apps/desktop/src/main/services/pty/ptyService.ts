@@ -157,6 +157,7 @@ import {
 } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
 import { moveNewestProviderThread } from "../chat/providerThreadMove";
 import {
+  ANTIGRAVITY_CLI_COMMAND,
   buildTrackedCliSessionActivityGuidance,
   buildTrackedCliLaunchCommand,
   buildTrackedCliResumeLaunchCommand,
@@ -170,6 +171,7 @@ import {
   preassignedSessionIdInArgs,
   providerArgsResumeExistingSession,
   providerInvocationInCommandLine,
+  readOpenCodeLaunchIntent,
   withPreassignedSessionIdInCommandLine,
   type PreassignedSessionIdProvider,
   sanitizeTrackedCliPromptSeed,
@@ -203,8 +205,17 @@ import {
   resolveWindowsShellKind,
 } from "../../../shared/cliLaunch";
 import { buildAdeRuntimeSocketEnv } from "../../../shared/adeCliGuidance";
-import { cloudCliNeedsOriginalRoute, harnessPreflightEnv, resolveTrackedCliPreset } from "../chat/harnessPresetLaunch";
+import { cloudCliNeedsOriginalRoute, harnessPreflightEnv, resolveLaunchBrain, routeConfigHomeId } from "../chat/harnessPresetLaunch";
+import { credentialConfigHome, routeConfigHome } from "../chat/harnessPresetConfigHomes";
+import { credentialStoreProviderForHarness } from "../../../shared/harnessCredentialProviders";
 import { prepareHarnessLaunch } from "../chat/harnessLaunchPrepare";
+import {
+  admitNewCliConnection, assertLegacyRouteHome, assertNativeCliKeyCurrent, prepareTrackedCliPreset,
+  materializeCliPreset, nativeCliKey, requiresCliKey, trackedCliResumeSelection as resumeSelection, trackedCliSelection, type CliConnectionAdmission,
+} from "../chat/trackedCliSelection";
+import { sessionConnectionRoute, assertConnectionCurrent, assertOpeningKey, requireDirectConnectionPlan } from "../chat/sessionConnectionAdmission";
+import { apiConnectionModel, scopedApiConnectionForLaunch, syncOpenCodeApiConnections } from "../opencode/openCodeApiConnections";
+import { isConnectionRoute } from "../../../shared/connectionRoute";
 import {
   cmdLineCannotCarryArg,
   commandArrayToLine,
@@ -323,7 +334,7 @@ import {
 import { listDevinSessionCandidates, readDevinLastAssistantMessage, selectDevinLaunchSession, selectDevinSoleSession } from "./devinSessionCapture";
 import { copilotLastReplyFromEvents, copilotPermissionStateFromEvents, readCopilotEventsTail } from "./copilotSessionState";
 import { providerDisplayLabel } from "../../../shared/pendingInputLabels";
-import { antigravityCredentialEnv, antigravityMachineLaunchMethod } from "../ai/antigravityAuth";
+import { antigravityCredentialEnv, antigravityMachineLaunchMethod, storedAntigravityGeminiKey } from "../ai/antigravityAuth";
 import {
   antigravityConversationFile,
   findAntigravityTerminalConversation,
@@ -366,7 +377,7 @@ import {
 } from "../../utils/terminalSessionSignals";
 import { BRAND } from "../../../shared/brand";
 import { qwenExecutionSandboxRefusal } from "../../../shared/chatErrorPresentation";
-import { ADE_DIR_NAMES, resolveProjectAdeDir } from "../../../shared/adeDirNames";
+import { ADE_DIR_NAMES, resolveMachineAdeDir, resolveProjectAdeDir } from "../../../shared/adeDirNames";
 
 
 /** Delay before auto-generating a title from CLI output; keep in sync with tests. */
@@ -404,15 +415,13 @@ export function materializeRuntimeCliLaunch(
   // the resume target is known before the process starts.
   const sessionId = runtimeCliLaunch.sessionId?.trim()
     || (provider === "claude" || isPreassignedSessionIdProvider(provider) ? randomUUID() : undefined);
-  const instance = resolveProviderInstanceForLaunch(provider, runtimeCliLaunch.instanceId);
+  const selection = trackedCliSelection(runtimeCliLaunch);
+  const instance = requiresCliKey(selection) || selection.openCodeSelection || selection.connectionKeyVersion
+    ? null : resolveProviderInstanceForLaunch(provider, selection.instanceId);
   // The CLI gate is locked here as well as at the chat seam: this is the path a
   // remote runtime materializes, and a gated harness must launch natively there
   // too rather than inheriting a half-applied preset environment.
-  const trackedPreset = resolveTrackedCliPreset(provider, {
-    presetId: runtimeCliLaunch.presetId ?? null,
-    credentialId: runtimeCliLaunch.credentialId ?? null,
-    cloudKeyVersion: runtimeCliLaunch.cloudKeyVersion,
-  });
+  const trackedPreset = materializeCliPreset(selection);
   assertCliModelAllowed(runtimeCliLaunch.model, trackedPreset?.model);
   return buildTrackedCliLaunchCommand({
     ...runtimeCliLaunch,
@@ -420,13 +429,10 @@ export function materializeRuntimeCliLaunch(
     laneWorktreePath,
     codeHostKind: resolveCodeHostKindForCwd(laneWorktreePath),
     ...(sessionId ? { sessionId } : {}),
-    ...(instance ? { instance } : {}),
-    ...(trackedPreset?.preset
-      ? {
-        preset: trackedPreset.preset,
-        ...(trackedPreset.model ? { model: trackedPreset.model } : {}),
-      }
-      : {}),
+    // Neither an account patch nor a prepared key may come from raw IPC.
+    instance,
+    preset: trackedPreset?.preset ?? null,
+    model: trackedPreset?.model || selection.model,
     sessionActivityReportingEnabled: options.sessionActivityReportingEnabled,
     ...(options.userMcp ? { userMcp: options.userMcp } : {}),
     ...(options.spawnLineage ? { spawnLineage: options.spawnLineage } : {}),
@@ -820,6 +826,7 @@ type ClaudeStorageSessionMatch = {
 
 type ClaudeStorageSessionLookupArgs = {
   cwd: string;
+  configHome?: string;
   startedAt?: string | null;
   endedAt?: string | null;
   maxStartDeltaMs?: number;
@@ -856,6 +863,17 @@ function ptySendPreDeliveryError(
   message: string,
 ): Error & { code: typeof PTY_SEND_PRE_DELIVERY_ERROR_CODE } {
   return Object.assign(new Error(message), { code: PTY_SEND_PRE_DELIVERY_ERROR_CODE });
+}
+
+// The shared OpenCode server currently uses the active login. A validated
+// picker choice alone cannot prove that a terminal is bound to that login or
+// Console plan. This also applies to a queue wake into an already live PTY.
+function assertOpenCodeCliBinding(selection: TerminalResumeMetadata["openCodeSelection"]): void {
+  if (selection !== undefined) {
+    throw markExpected(ptySendPreDeliveryError(
+      "This computer can’t use the selected OpenCode sign-in or Console plan yet.",
+    ), "user");
+  }
 }
 
 function hasEnvKey(env: NodeJS.ProcessEnv, key: string): boolean {
@@ -3262,6 +3280,38 @@ async function spawnPtyWhenReady(spawnPty: () => IPty): Promise<IPty> {
   return pty;
 }
 
+/** Check every saved copy before looking for a transcript or applying overrides.
+ * A damaged connection must never fall through to the machine's own home. */
+function directCliSessionPreset(
+  session: TerminalSessionSummary,
+  requested?: Pick<PtyRestartAgentCliArgs, "model" | "instanceId">,
+): string | null {
+  const metadata = session.resumeMetadata;
+  if (![session.presetId, metadata?.presetId, metadata?.launch?.presetId].some(isConnectionRoute)) return null;
+  const provider = providerFromTool(session.toolType) ?? metadata?.provider;
+  if (!metadata || !provider || session.instanceId != null || session.credentialId != null
+    || (session.presetId != null && session.presetId !== (metadata.launch?.presetId ?? metadata.presetId))) {
+    throw new AdeExpectedError("The saved CLI connection is inconsistent. Choose it again.", "user");
+  }
+  return resumeSelection(provider, metadata, requested?.model ?? undefined, requested?.instanceId ?? undefined).presetId;
+}
+
+function savedNativeCliKey(session: TerminalSessionSummary | null) {
+  if (!session) return;
+  const metadata = session.resumeMetadata;
+  if (!metadata || (metadata.connectionKeyVersion === undefined && metadata.launch?.connectionKeyVersion === undefined)
+    || (metadata.provider !== "claude" && metadata.provider !== "codex" && metadata.provider !== "antigravity")) return;
+  if (providerFromTool(session.toolType) !== metadata.provider || session.instanceId != null || session.presetId != null
+    || (session.credentialId != null && session.credentialId !== "default")) {
+    throw new AdeExpectedError("The saved CLI key is inconsistent. Choose the key again.", "user");
+  }
+  return nativeCliKey(resumeSelection(metadata.provider, metadata));
+}
+
+function sameNativeCliKey(a: CliConnectionAdmission["nativeKey"], b: CliConnectionAdmission["nativeKey"]): boolean {
+  return !!a && !!b && a.provider === b.provider && a.connectionKeyVersion === b.connectionKeyVersion;
+}
+
 function resumeTargetIdForProvider(
   session: TerminalSessionSummary,
   provider: TerminalResumeProvider,
@@ -3726,7 +3776,8 @@ export function createPtyService({
   const withNewCliSessionAccount = (args: PtyCreateArgs): PtyCreateArgs["runtimeCliLaunch"] => {
     const launch = args.runtimeCliLaunch;
     if (!launch || !pickNewCliSessionAccount) return launch;
-    if (launch.instanceId?.trim() || launch.presetId?.trim() || launch.credentialId?.trim()) return launch;
+    if (isConnectionRoute(launch.presetId) || launch.instanceId?.trim() || launch.presetId?.trim() || launch.credentialId?.trim()
+      || launch.openCodeSelection !== undefined || launch.connectionKeyVersion !== undefined) return launch;
     if (args.resumeMetadata) return launch;
     const requestedSessionId = typeof args.sessionId === "string" ? args.sessionId.trim() : "";
     if (requestedSessionId && sessionService.get(requestedSessionId)) return launch;
@@ -5524,7 +5575,7 @@ export function createPtyService({
     }
   };
 
-  function claudeProjectDirForCwd(cwd: string): string {
+  function claudeProjectDirForCwd(cwd: string, configHome = claudeConfigHome({ homeDir: os.homedir() })): string {
     // Replacing only `/` leaves a Windows path untouched — its separators are
     // backslashes — so this used to join a whole drive-qualified path onto the
     // projects directory and look for `…\.claude\projects\C:\Users\me\repo`,
@@ -5533,7 +5584,7 @@ export function createPtyService({
     // every non-alphanumeric character into `-` without collapsing runs or
     // trimming. Cursor and Droid each escape differently; reuse the one that
     // already encodes Claude's rule rather than generalise across vendors.
-    return path.join(claudeConfigHome({ homeDir: os.homedir() }), "projects", claudeProjectSlugForCwd(cwd));
+    return path.join(configHome, "projects", claudeProjectSlugForCwd(cwd));
   }
 
   function claudeSessionFilePathForCwd(cwd: string, claudeSessionId: string): string {
@@ -5549,7 +5600,7 @@ export function createPtyService({
    */
   const resolveClaudeSessionFromStorage = (args: ClaudeStorageSessionLookupArgs): ClaudeStorageSessionMatch | null => {
     try {
-      const claudeProjectDir = claudeProjectDirForCwd(args.cwd);
+      const claudeProjectDir = claudeProjectDirForCwd(args.cwd, args.configHome);
       if (!fs.existsSync(claudeProjectDir)) return null;
 
       const requestedStartedAtMs = Date.parse(args.startedAt ?? "");
@@ -5785,8 +5836,8 @@ export function createPtyService({
     return null;
   }
 
-  function readCodexThreadNameFromIndex(codexSessionId: string): string | null {
-    const indexPath = path.join(codexConfigHome({ homeDir: os.homedir() }), "session_index.jsonl");
+  function readCodexThreadNameFromIndex(codexSessionId: string, configHome: string): string | null {
+    const indexPath = path.join(configHome, "session_index.jsonl");
     const text = readFileSuffix(indexPath, CODEX_THREAD_NAME_SCAN_BYTES);
     if (!text) return null;
     const lines = text.split(/\r?\n/).filter(Boolean);
@@ -5803,8 +5854,8 @@ export function createPtyService({
     return null;
   }
 
-  function readCodexRuntimeThreadName(filePath: string, codexSessionId: string): string | null {
-    return readCodexThreadNameFromIndex(codexSessionId)
+  function readCodexRuntimeThreadName(filePath: string, codexSessionId: string, configHome: string): string | null {
+    return readCodexThreadNameFromIndex(codexSessionId, configHome)
       ?? readCodexThreadNameFromSessionFile(filePath, codexSessionId);
   }
 
@@ -5820,6 +5871,7 @@ export function createPtyService({
    */
   const resolveCodexSessionFromStorage = (args: {
     cwd: string;
+    configHome?: string;
     startedAt?: string | null;
     maxStartDeltaMs?: number;
     notBeforeMs?: number;
@@ -5828,7 +5880,8 @@ export function createPtyService({
     ownershipOriginator?: string | null;
   }): CodexStorageSessionMatch | null => {
     try {
-      const sessionsBase = path.join(codexConfigHome({ homeDir: os.homedir() }), "sessions");
+      const configHome = args.configHome ?? codexConfigHome({ homeDir: os.homedir() });
+      const sessionsBase = path.join(configHome, "sessions");
       if (!fs.existsSync(sessionsBase)) return null;
 
       const now = new Date();
@@ -5900,7 +5953,7 @@ export function createPtyService({
       ): CodexStorageSessionMatch => ({
         id: candidate.id,
         filePath: candidate.filePath,
-        threadName: readCodexRuntimeThreadName(candidate.filePath, candidate.id),
+        threadName: readCodexRuntimeThreadName(candidate.filePath, candidate.id, configHome),
         ownership,
       });
 
@@ -6231,6 +6284,7 @@ export function createPtyService({
       return false;
     }
 
+    const directPreset = directCliSessionPreset(session);
     // Strategy 1: Try parsing the transcript for an explicit resume command
     const transcript = await sessionService.readTranscriptTail(session.transcriptPath, 220_000);
     if (isCodexTrackedCliToolType(effectiveToolType) && isCodexCliUpdateTranscript(transcript)) {
@@ -6260,10 +6314,17 @@ export function createPtyService({
     const hasStorageBackfillEvidence = effectiveProvider
       ? hasProviderStorageBackfillEvidence(effectiveProvider, transcript)
       : false;
+    // After a restart there is no launch env. Recover only the directory
+    // from the exact saved route. A missing directory means no candidate.
+    const native = savedNativeCliKey(session);
+    const configHome = directPreset ? routeConfigHome(resolveMachineAdeDir(), routeConfigHomeId(directPreset))
+      : native && native.provider !== "antigravity"
+        ? credentialConfigHome(resolveMachineAdeDir(), credentialStoreProviderForHarness(native.provider), native.credentialId)
+      : undefined;
 
     if (isClaudeTrackedCliToolType(effectiveToolType) && cwd && hasStorageBackfillEvidence) {
       const claudeSession = resolveClaudeSessionFromStorage({
-        cwd,
+        cwd, configHome,
         startedAt: session.startedAt,
         endedAt: session.endedAt,
         maxStartDeltaMs: 10 * 60_000,
@@ -6285,8 +6346,9 @@ export function createPtyService({
     // usable Codex thread id before the user types to continue.
     if ((effectiveToolType === "codex" || effectiveToolType === "codex-orchestrated") && cwd && hasStorageBackfillEvidence) {
       const codexSession = resolveCodexSessionFromStorage({
-        cwd,
+        cwd, configHome,
         startedAt: session.startedAt,
+        ...(native ? { excludedIds: listOtherAdoptedTargetIds(sessionId, "codex") } : {}),
         maxStartDeltaMs: 10 * 60_000,
       });
       if (codexSession) {
@@ -6623,6 +6685,7 @@ export function createPtyService({
     }
   };
 
+  const codexCaptureCleanups = new Set<() => void>();
   // Codex CLI has no pre-assigned session ID flag (unlike Claude's --session-id), so the
   // rollout JSONL is the only handle on the session's UUID. We watch the day directory for
   // the file's appearance, then store the UUID directly for resume and separately adopt any
@@ -6634,10 +6697,11 @@ export function createPtyService({
     startedAt: string,
     ownershipNeedle: string | null = null,
     ownershipOriginator: string | null = null,
+    configHome = codexConfigHome({ homeDir: os.homedir() }),
   ): void => {
     const startedAtMs = Date.parse(startedAt);
     const startedAtFinite = Number.isFinite(startedAtMs) ? startedAtMs : null;
-    const sessionsBase = path.join(codexConfigHome({ homeDir: os.homedir() }), "sessions");
+    const sessionsBase = path.join(configHome, "sessions");
     let captured = false;
     const watchers: Array<{ close: () => void }> = [];
     const timers = new Set<NodeJS.Timeout>();
@@ -6651,6 +6715,7 @@ export function createPtyService({
 
     const cleanup = (): void => {
       captured = true;
+      codexCaptureCleanups.delete(cleanup);
       for (const w of watchers) {
         try { w.close(); } catch { /* ignore */ }
       }
@@ -6714,7 +6779,7 @@ export function createPtyService({
       // text to demand, so on a Codex build without the originator override it
       // falls back to layers 3 and 4 alone and keeps that residual window.
       const codexSession = resolveCodexSessionFromStorage({
-        cwd,
+        cwd, configHome,
         startedAt,
         maxStartDeltaMs: CODEX_LIVE_CAPTURE_MAX_START_DELTA_MS,
         ...(startedAtFinite !== null ? { notBeforeMs: startedAtFinite - 1_000 } : {}),
@@ -6741,6 +6806,7 @@ export function createPtyService({
     };
 
     if (tryResolve("initial", 0)) return;
+    codexCaptureCleanups.add(cleanup);
 
     if (typeof (fs as { watch?: unknown }).watch === "function") {
       const now = new Date();
@@ -9574,12 +9640,21 @@ export function createPtyService({
     sessionId: string,
     session: TerminalSessionSummary | null,
     action: "continued" | "resumed" | "interrupted" | "restarted" | "renamed",
+    requested?: Pick<PtyRestartAgentCliArgs, "model" | "instanceId">,
   ): void => {
     if (session?.tracked === false) {
       throw ptySendPreDeliveryError(`Terminal session '${sessionId}' is not tracked and cannot be ${action}.`);
     }
     if (session && (session.toolType === "shell" || isPersistedChatToolType(session.toolType))) {
       throw ptySendPreDeliveryError(`Terminal session '${sessionId}' is not an agent CLI session.`);
+    }
+    const metadata = session?.resumeMetadata;
+    if (!requested || !session || directCliSessionPreset(session, requested)) return;
+    if (savedNativeCliKey(session) && requested.instanceId != null) {
+      throw new AdeExpectedError("This CLI uses a saved API key. Start a separate CLI to use an account.", "user");
+    }
+    if (metadata && (metadata.provider === "opencode" || metadata.openCodeSelection !== undefined || metadata.launch?.openCodeSelection !== undefined)) {
+      assertOpenCodeCliBinding(resumeSelection(metadata.provider, metadata, requested.model ?? undefined).openCodeSelection);
     }
   };
 
@@ -9741,54 +9816,47 @@ export function createPtyService({
     return { ...launch, env: { ...(launch.env ?? {}), ...preset.env } } as T;
   };
 
-  /**
-   * Re-resolve the preset a tracked CLI launched under, for a resume.
-   *
-   * A personal computer can fall back to native sign-in for a deleted
-   * preset. A Cloud Claude or Codex session must keep its selected route.
-   */
+  /** Only a legacy personal preset can fall back to the original home. */
   const resolveResumePresetLaunch = (
     provider: string,
-    metadata: Pick<TerminalResumeMetadata, "launch" | "presetId" | "credentialId"> | null | undefined,
+    metadata: TerminalResumeMetadata | null | undefined,
   ): TrackedCliPresetLaunch | null => {
     if (!metadata) return null;
-    const presetId = trackedCliResumePresetId(metadata);
-    const credentialId = trackedCliResumeCredentialId(metadata);
+    const selection = resumeSelection(provider, metadata);
+    const { presetId, credentialId } = selection;
     if (!presetId && !credentialId) {
       // An Import from a route home ADE could not name again: no route env,
       // only the home, so the CLI finds the session on its own sign-in.
       const routeHomeId = trackedCliResumeRouteHomeId(metadata);
       const env = routeHomeId ? routeHomeLaunchEnv(provider, routeHomeId) : null;
+      if (env && (provider === "claude" || provider === "codex")) {
+        assertLegacyRouteHome(env[provider === "claude" ? "CLAUDE_CONFIG_DIR" : "CODEX_HOME"]!);
+      }
       return env ? { env } : null;
     }
+    // Keep the entire reserved connection.* namespace outside the legacy
+    // personal-preset fallback, even on a machine with a working login.
+    const resolve = () => materializeCliPreset(selection)?.preset ?? null;
+    if (requiresCliKey(selection) || cloudCliNeedsOriginalRoute(provider)) return resolve();
     try {
-      return resolveTrackedCliPreset(provider, { presetId, credentialId })?.preset ?? null;
-    } catch (error) {
-      if (cloudCliNeedsOriginalRoute(provider)) throw error;
+      return resolve();
+    } catch {
       return null;
     }
   };
 
   /**
-   * A routed preset whose model goes through ADE's proxy resolves only once
-   * the proxy runs. After a brain restart nothing has started it, so a resume
-   * came back with the right home but none of the route's env. New launches
-   * prepare the same way before their synchronous resolve.
+   * Direct connections require a fresh vault check, including on a personal
+   * machine. Let failures reach the caller before building either the MCP
+   * environment or the resume command. Both resolve the same raw CLI model.
    */
   const prepareResumePresetLaunch = async (
     provider: string,
-    metadata: Pick<TerminalResumeMetadata, "launch" | "presetId" | "credentialId"> | null | undefined,
+    metadata: TerminalResumeMetadata | null | undefined,
   ): Promise<void> => {
     if (!metadata) return;
-    const presetId = trackedCliResumePresetId(metadata);
-    const credentialId = trackedCliResumeCredentialId(metadata);
-    if (!presetId && !credentialId) return;
-    await prepareHarnessLaunch({ provider, presetId, credentialId }).catch((error: unknown) => {
-      logger.warn("pty.resume_preset_prepare_failed", {
-        provider,
-        error: error instanceof Error ? error.message : String(error),
-      });
-    });
+    const selection = resumeSelection(provider, metadata);
+    if (selection.presetId || selection.credentialId) await prepareHarnessLaunch(selection);
   };
 
   /** The sign-in gate before a CLI process starts (`awaitCliProviderLogin`). */
@@ -9843,16 +9911,16 @@ export function createPtyService({
     const metadata = session.resumeMetadata;
     const provider = metadata?.provider;
     if (!metadata || (provider !== "claude" && provider !== "codex")) return session;
-    // An older session that names no account ran on the machine's own login;
-    // when the person removed that login here, it moves like a removed account.
-    const requested = trackedCliResumeInstanceId(metadata)
-      ?? (ownLoginRemovedHere(provider) ? provider : null);
-    if (!requested) return session;
     // A saved key, custom provider or route runs in its own home, not the account's.
     if (
       metadata.launch?.presetId?.trim() || metadata.launch?.credentialId?.trim()
       || metadata.launch?.routeHomeId?.trim() || metadata.presetId?.trim() || metadata.credentialId?.trim()
     ) return session;
+    // An older session that names no account ran on the machine's own login;
+    // when the person removed that login here, it moves like a removed account.
+    const requested = trackedCliResumeInstanceId(metadata)
+      ?? (ownLoginRemovedHere(provider) ? provider : null);
+    if (!requested) return session;
     let target: { id: string; configHome: string };
     let homes: ReturnType<ReturnType<typeof getMachineProviderInstanceStore>["conversationHomes"]>;
     try {
@@ -9914,7 +9982,8 @@ export function createPtyService({
       provider,
       cwd: resolveSessionRunCwd(session),
       projectRoot,
-      instance: metadata ? resolveProviderInstanceForLaunch(provider, trackedCliResumeInstanceId(metadata)) : null,
+      instance: metadata && !requiresCliKey(resumeSelection(provider, metadata))
+        ? resolveProviderInstanceForLaunch(provider, trackedCliResumeInstanceId(metadata)) : null,
       presetEnv: resolveResumePresetLaunch(provider, metadata)?.env ?? null,
     });
   };
@@ -10034,7 +10103,7 @@ export function createPtyService({
     // `legacyResumeLaunch`, which only carries a command line. Without the
     // merge a resumed Claude/Codex terminal would silently land in whichever
     // account the ambient environment names.
-    const resumeInstance = metadata
+    const resumeInstance = metadata && !requiresCliKey(resumeSelection(provider, metadata))
       ? resolveProviderInstanceForLaunch(metadata.provider, trackedCliResumeInstanceId(metadata))
       : null;
     const resumePreset = resolveResumePresetLaunch(provider, metadata);
@@ -10078,6 +10147,9 @@ export function createPtyService({
       : rawResumeCommand;
     let promptAtLaunch = Boolean(prompt && metadataResumeCommand && provider !== "cursor");
     const launch = (() => {
+      if (metadata && (isConnectionRoute(trackedCliResumePresetId(metadata)) || savedNativeCliKey(session)) && process.platform !== "win32") {
+        return buildTrackedCliResumeLaunchCommand(metadata, metadataOverrides, { platform: process.platform });
+      }
       if (!metadata || process.platform !== "win32") {
         if (!command) return null;
         // The POSIX rendering is a command line only. A resumed Grok TUI still
@@ -10161,6 +10233,7 @@ export function createPtyService({
       title: session.goal?.trim() || session.title || "Terminal",
       tracked: session.tracked,
       toolType: session.toolType,
+      ...(savedNativeCliKey(session) ? { resumeMetadata: session.resumeMetadata } : {}),
       startupCommand: resumeLaunch.startupCommand,
       ...(resumeLaunch.command ? { command: resumeLaunch.command } : {}),
       args: resumeLaunch.args,
@@ -10177,6 +10250,7 @@ export function createPtyService({
       // to the user instead of logging and moving on. Forwarding it here would
       // write the prompt twice.
     }, {
+      restoringCli: true,
       wake: promptAtLaunch ? wake : undefined,
       continuedSubmit: promptAtLaunch && humanPrompt ? { origin: humanPrompt.origin, messageId: randomUUID() } : undefined,
     });
@@ -10493,6 +10567,10 @@ export function createPtyService({
         wake?: AgentChatEventMetadata;
         /** A move restores the row's issue links before its launch environment is read. */
         beforeLaunch?: () => void;
+        /** A reopen or move can recreate a missing row under its existing identity. */
+        restoringCli?: boolean;
+        /** The host admitted a prebuilt CLI. Recheck its payer at spawn. */
+        connectionAdmission?: CliConnectionAdmission;
         /** Private sign-in PTY. Only an internal caller can set this. */
         authOnly?: boolean;
       } = {},
@@ -10521,8 +10599,6 @@ export function createPtyService({
       });
       const { laneWorktreePath: worktreePath, cwd } = launchContext;
       const { cols, rows } = clampDims(args.cols, args.rows);
-      // ADE Free Models are paid for by sponsored cards a terminal can't show.
-      assertCliModelAllowed(args.runtimeCliLaunch?.model, args.resumeMetadata?.launch?.model);
       let runtimeCliLaunch = withNewCliSessionAccount(args);
       // Claude Code exits at once when told to skip permissions as root. A
       // launch nobody could be asked about (an agent's, a batch's) starts in
@@ -10535,27 +10611,65 @@ export function createPtyService({
         logger.warn("pty.claude_root_full_access_downgraded", { laneId: args.laneId });
         runtimeCliLaunch = { ...runtimeCliLaunch, permissionMode: "edit" };
       }
-      if (runtimeCliLaunch) {
-        await awaitCliLogin(String(runtimeCliLaunch.provider), runtimeCliLaunch.instanceId ?? null);
-        // A routed CLI (Claude Code on an OpenAI-only model) needs ADE's proxy
-        // running before the synchronous materializer resolves its endpoint.
-        await prepareHarnessLaunch({
-          provider: String(runtimeCliLaunch.provider),
-          presetId: runtimeCliLaunch.presetId ?? null,
-          credentialId: runtimeCliLaunch.credentialId ?? null,
-        });
+      const selection = runtimeCliLaunch ? trackedCliSelection(runtimeCliLaunch) : null;
+      // Prebuilt launches carry the verified revision in host admission.
+      // An import can recover it only from a matching local conversation,
+      // never from the current contents of the default credential slot.
+      let nativeKey = internal.connectionAdmission?.nativeKey ?? (selection && args.resumeMetadata ? nativeCliKey(selection) : undefined);
+      const origin = args.resumeMetadata?.importedFrom;
+      if (startsAgentCli && origin?.targetId && (origin.provider === "claude" || origin.provider === "codex")) {
+        const toolTypes: TerminalToolType[] = origin.provider === "claude"
+          ? ["claude", "claude-orchestrated"] : ["codex", "codex-orchestrated"];
+        for (const row of sessionService.list({ toolTypes, limit: null })) {
+          if (row.resumeMetadata?.targetId !== origin.targetId) continue;
+          const key = savedNativeCliKey(row);
+          if (!key) continue;
+          if (nativeKey && !sameNativeCliKey(nativeKey, key)) {
+            throw new AdeExpectedError("The saved CLI keys disagree. Choose the key again.", "user");
+          }
+          nativeKey = key;
+        }
       }
-      const runtimeUserMcp = runtimeCliLaunch
+      if (nativeKey) {
+        const row = args.resumeMetadata;
+        if (!row || row.provider !== nativeKey.provider
+          || (row.connectionKeyVersion !== undefined && row.connectionKeyVersion !== nativeKey.connectionKeyVersion)) {
+          throw new AdeExpectedError("The CLI connection changed. Choose the API key again.", "user");
+        }
+        // Check the original credential and nested revision before mirroring.
+        const bound = { ...row, connectionKeyVersion: nativeKey.connectionKeyVersion };
+        resumeSelection(nativeKey.provider, bound);
+        args = { ...args, resumeMetadata: bound };
+      }
+      // Validate the original identity before any model lookup or sign-in.
+      const supplied = args.resumeMetadata;
+      if (supplied && (isConnectionRoute(supplied.presetId) || isConnectionRoute(supplied.launch?.presetId))) {
+        const saved = resumeSelection(supplied.provider, supplied);
+        if (selection && selection.presetId !== saved.presetId) {
+          throw new AdeExpectedError("The CLI connection changed. Choose the API key and model again.", "user");
+        }
+      }
+      // ADE Free Models are paid for by sponsored cards a terminal can't show.
+      assertCliModelAllowed(selection?.model, args.resumeMetadata?.launch?.model);
+      let connectionAdmission = internal.connectionAdmission;
+      if (selection) {
+        if (!isConnectionRoute(selection.presetId) && !selection.openCodeSelection && !selection.connectionKeyVersion && !selection.cloudKeyVersion) {
+          await awaitCliLogin(selection.provider, selection.instanceId);
+        }
+        await prepareHarnessLaunch(selection);
+        if (args.runtimeCliLaunch && !internal.restoringCli && !signInRelaunch
+          && !(args.sessionId && sessionService.get(args.sessionId))) {
+          connectionAdmission = await admitNewCliConnection(args.runtimeCliLaunch, selection.instanceId);
+        }
+      }
+      const runtimeUserMcp = selection
         ? await resolveTrackedCliUserMcp({
-            provider: String(runtimeCliLaunch.provider),
+            provider: selection.provider,
             cwd: worktreePath,
             projectRoot,
-            instance: resolveProviderInstanceForLaunch(String(runtimeCliLaunch.provider), runtimeCliLaunch.instanceId),
-            presetEnv: resolveTrackedCliPreset(String(runtimeCliLaunch.provider), {
-              presetId: runtimeCliLaunch.presetId ?? null,
-              credentialId: runtimeCliLaunch.credentialId ?? null,
-              cloudKeyVersion: runtimeCliLaunch.cloudKeyVersion,
-            })?.preset?.env ?? null,
+            instance: requiresCliKey(selection) || selection.openCodeSelection || selection.connectionKeyVersion
+              ? null : resolveProviderInstanceForLaunch(selection.provider, selection.instanceId),
+            presetEnv: materializeCliPreset(selection)?.preset?.env ?? null,
           })
         : null;
       const materializedRuntimeLaunch = runtimeCliLaunch
@@ -10710,6 +10824,117 @@ export function createPtyService({
       // Sign-in terminals never create tracked transcripts or uploadable CLI copies.
       const tracked = existingSession?.tracked ?? args.tracked !== false;
       const toolTypeHint = normalizeToolType(args.toolType ?? existingSession?.toolType ?? null);
+      const saved = existingSession?.resumeMetadata;
+      const cliProvider = providerFromTool(toolTypeHint);
+      const newCli = !existingSession && !internal.restoringCli && !signInRelaunch;
+      const routeSelection = selection ?? (metadata ? resumeSelection(metadata.provider, metadata)
+        : newCli && cliProvider ? trackedCliSelection({ provider: cliProvider }) : null);
+      if (newCli && cliProvider && routeSelection && cliProvider !== routeSelection.provider) {
+        throw new AdeExpectedError("The CLI provider doesn’t match the selected terminal.", "user");
+      }
+      const direct = routeSelection && sessionConnectionRoute(routeSelection);
+      const native = routeSelection && nativeCliKey(routeSelection);
+      // Only a new, explicitly admitted Cloud opening can create a binding.
+      // A resume must match the saved pin, never replay an opening grant.
+      if (native && (cliProvider !== native.provider
+        || (newCli && isAdeCloudComputer() && (!connectionAdmission?.cloudKeyOpening
+          || !sameNativeCliKey(connectionAdmission.nativeKey, native)))
+        || (!newCli && (selection?.cloudKeyVersion !== undefined || connectionAdmission?.cloudKeyOpening))
+        || (existingSession && !sameNativeCliKey(savedNativeCliKey(existingSession), native)))) {
+        throw new AdeExpectedError("This CLI doesn’t match the selected API key. Choose the key again.", "user");
+      }
+      const openCode = routeSelection?.provider === "opencode" ? routeSelection : null;
+      const boundOpenCode = !!(openCode?.openCodeSelection || openCode?.connectionKeyVersion || apiConnectionModel(openCode?.model));
+      if (boundOpenCode && !isOpenCodeToolType(toolTypeHint)) {
+        throw new AdeExpectedError("Choose an OpenCode terminal for this connection.", "user");
+      }
+      const consoleRoute = openCode?.openCodeSelection?.id.startsWith("api:") && openCode.connectionKeyVersion && openCode.model
+        ? { harness: "opencode" as const, model: openCode.model, openCodeSelection: openCode.openCodeSelection,
+            connectionKeyVersion: openCode.connectionKeyVersion }
+        : null;
+      const openCodeIdentity = {
+        ...(openCode?.openCodeSelection ? { openCodeSelection: openCode.openCodeSelection } : {}),
+        ...(openCode?.connectionKeyVersion ? { connectionKeyVersion: openCode.connectionKeyVersion } : {}),
+      };
+      for (const row of [saved, args.resumeMetadata]) {
+        if (!row) continue;
+        if (native) {
+          if (!sameNativeCliKey(nativeCliKey(resumeSelection(native.provider, row)), native)) {
+            throw new AdeExpectedError("The saved CLI key changed. Choose the key again.", "user");
+          }
+          continue;
+        }
+        // A runtime override must not hide a missing pin or an opening grant
+        // in the original record and launch the computer's current login.
+        if ((row.provider === "antigravity" || cloudCliNeedsOriginalRoute(row.provider))
+          && !trackedCliResumePresetId(row) && trackedCliResumeCredentialId(row) === "default") {
+          throw new AdeExpectedError("The saved CLI key is unavailable. Choose the key again.", "user");
+        }
+        if (row.openCodeSelection === undefined && row.launch?.openCodeSelection === undefined
+          && !("cloudKeyVersion" in row) && !(row.launch && "cloudKeyVersion" in row.launch)
+          && row.connectionKeyVersion === undefined && row.launch?.connectionKeyVersion === undefined) continue;
+        const stored = resumeSelection(row.provider, row);
+        if (!openCode || stored.provider !== "opencode" || !isOpenCodeToolType(toolTypeHint) || stored.model !== openCode.model
+          || stored.openCodeSelection?.source !== openCode.openCodeSelection?.source
+          || stored.openCodeSelection?.id !== openCode.openCodeSelection?.id
+          || stored.connectionKeyVersion !== openCode.connectionKeyVersion) {
+          throw new AdeExpectedError("The saved OpenCode connection changed. Choose the connection again.", "user");
+        }
+      }
+      // Renderer IPC can also submit a prebuilt CLI. Only host-side restores
+      // or an existing row can skip new-session admission.
+      if (direct && routeSelection && !selection && !connectionAdmission && !internal.restoringCli) {
+        await prepareTrackedCliPreset(routeSelection);
+      }
+      if (newCli && !connectionAdmission && routeSelection) {
+        connectionAdmission = await admitNewCliConnection(routeSelection);
+      }
+      if (consoleRoute) {
+        const sync = await syncOpenCodeApiConnections({ pullVault: true });
+        if (!sync.ok || !sync.pulled || !scopedApiConnectionForLaunch(consoleRoute)) {
+          throw new AdeExpectedError("The selected OpenCode Console key, plan or model is unavailable here.", "user");
+        }
+      }
+      assertOpenCodeCliBinding(openCode?.openCodeSelection);
+      let directEnv: Record<string, string> | undefined;
+      if (native) assertNativeCliKeyCurrent(native);
+      if (native?.provider === "antigravity") {
+        if (toolTypeHint !== "antigravity" || effectiveArgs.command !== ANTIGRAVITY_CLI_COMMAND
+          || effectiveArgs.args?.[0] !== "--no-server") {
+          throw new AdeExpectedError("Choose the saved Gemini API key for a local Antigravity terminal.", "user");
+        }
+      } else if (native && routeSelection) {
+        const plan = resolveLaunchBrain(routeSelection, { writeConfig: false });
+        if (plan?.status !== "ready" || plan.provider !== native.provider || effectiveArgs.command !== native.provider
+          || Object.entries(plan.env).some(([name, value]) => effectiveArgs.env?.[name] !== value)) {
+          throw new AdeExpectedError("The CLI launch doesn’t match the selected API key.", "user");
+        }
+        directEnv = plan.env;
+      }
+      if (direct || isConnectionRoute(existingSession?.presetId) || [saved, args.resumeMetadata].some(
+        row => isConnectionRoute(row?.presetId) || isConnectionRoute(row?.launch?.presetId),
+      )) {
+        const invalid = () => new AdeExpectedError("The CLI connection changed. Choose the API key and model again.", "user");
+        if (!direct || !routeSelection || providerFromTool(toolTypeHint) !== direct.harness
+          || existingSession?.instanceId != null || existingSession?.credentialId != null
+          || (existingSession?.presetId != null && existingSession.presetId !== routeSelection.presetId)) throw invalid();
+        for (const row of [saved, args.resumeMetadata]) {
+          if (row && (row.provider !== direct.harness || resumeSelection(row.provider, row).presetId !== routeSelection.presetId)) {
+            throw invalid();
+          }
+        }
+        // Prebuilt CLI commands also enter here. Metadata alone cannot turn a
+        // native command or an inherited login into the selected connection.
+        const plan = requireDirectConnectionPlan(direct, resolveLaunchBrain(routeSelection, { writeConfig: false }));
+        const home = plan.env[direct.harness === "claude" ? "CLAUDE_CONFIG_DIR" : "CODEX_HOME"];
+        const modelIndex = effectiveArgs.args?.indexOf("--model") ?? -1;
+        if (!home || effectiveArgs.command !== direct.harness || modelIndex < 0 || effectiveArgs.args?.[modelIndex + 1] !== direct.model
+          || Object.entries(plan.env).some(([name, value]) => effectiveArgs.env?.[name] !== value)) {
+          throw invalid();
+        }
+        directEnv = plan.env;
+      }
+      connectionAdmission?.recheck();
       // Reaching here always spawns a NEW PTY/process — the live-attach case
       // returned above — so resuming a tracked CLI session whose PTY is gone
       // is a new launch and must be gated too, not only brand-new sessions.
@@ -10722,7 +10947,6 @@ export function createPtyService({
           throw markExpected(Object.assign(new Error(decision.message), { code: decision.code }), "environment");
         }
         // A reached spend cap is said in the terminal; the CLI still starts.
-        const cliProvider = launchSpendNotice ? providerFromTool(toolTypeHint) : null;
         if (cliProvider && launchSpendNotice) {
           void launchSpendNotice({ provider: cliProvider, laneId: args.laneId })
             .then((text) => {
@@ -10797,6 +11021,12 @@ export function createPtyService({
           toolType: toolTypeHint,
           startupCommand: requestedStartupCommand,
         });
+      if (selection?.disableAutomaticApiKey && initialResumeMetadata?.provider === "antigravity") {
+        initialResumeMetadata = {
+          ...initialResumeMetadata,
+          launch: { ...initialResumeMetadata.launch, disableAutomaticApiKey: true },
+        };
+      }
       if (automated && !existingSession && initialResumeMetadata) {
         initialResumeMetadata = { ...initialResumeMetadata, inheritedUnattended: true };
       }
@@ -10828,12 +11058,14 @@ export function createPtyService({
         .filter((part): part is string => typeof part === "string" && part.length > 0)
         .map((part) => (/[\s"]/.test(part) ? `'${part.replace(/'/g, "")}'` : part))
         .join(" ");
-      const runtimeLaunchModel = (typeof runtimeCliLaunch?.model === "string" && runtimeCliLaunch.model.trim())
+      const runtimeLaunchModel = direct?.model || (typeof selection?.model === "string" && selection.model.trim())
         || parseTrackedCliLaunchConfig(requestedStartupCommand, toolTypeHint)?.model?.trim()
         || parseTrackedCliLaunchConfig(launchArgvLine, toolTypeHint)?.model?.trim()
         || "";
       assertCliModelAllowed(runtimeLaunchModel, initialResumeMetadata?.launch?.model);
-      if (runtimeLaunchModel && initialResumeMetadata && !String(initialResumeMetadata.launch?.model ?? "").trim()) {
+      if (runtimeLaunchModel && initialResumeMetadata && (direct
+        ? initialResumeMetadata.launch?.model !== direct.model
+        : !String(initialResumeMetadata.launch?.model ?? "").trim())) {
         initialResumeMetadata = {
           ...initialResumeMetadata,
           launch: {
@@ -10849,12 +11081,15 @@ export function createPtyService({
       // that has since been removed, the launch already fell back to the
       // provider's default, and the resume must land in that same default
       // rather than re-resolving a dead id on every relaunch.
-      const runtimeLaunchInstance = runtimeCliLaunch
+      const runtimeLaunchInstance = runtimeCliLaunch && selection && !requiresCliKey(selection) && !selection.openCodeSelection && !selection.connectionKeyVersion
         ? resolveProviderInstanceForLaunch(String(runtimeCliLaunch.provider), runtimeCliLaunch.instanceId)
         : null;
       const runtimeLaunchPresetId = runtimeCliLaunch?.presetId?.trim() || null;
       const runtimeLaunchCredentialId = runtimeCliLaunch?.credentialId?.trim() || null;
-      if ((runtimeLaunchPresetId || runtimeLaunchCredentialId) && initialResumeMetadata) {
+      if ((runtimeLaunchPresetId || runtimeLaunchCredentialId || native || openCode?.openCodeSelection || openCode?.connectionKeyVersion) && initialResumeMetadata) {
+        const keyIdentity = native
+          ? { credentialId: native.credentialId, connectionKeyVersion: native.connectionKeyVersion }
+          : openCodeIdentity;
         // Mirrored onto both the metadata and its launch config, the same way
         // the account id is, so a reader that holds only one of the two can
         // still bring the terminal back on the same brain.
@@ -10862,8 +11097,11 @@ export function createPtyService({
           ...initialResumeMetadata,
           ...(runtimeLaunchPresetId ? { presetId: runtimeLaunchPresetId } : {}),
           ...(runtimeLaunchCredentialId ? { credentialId: runtimeLaunchCredentialId } : {}),
+          ...keyIdentity,
           launch: {
             ...initialResumeMetadata.launch,
+            ...keyIdentity,
+            ...(openCode?.model && (openCode.openCodeSelection || openCode.connectionKeyVersion) ? { model: openCode.model } : {}),
             ...(runtimeLaunchPresetId ? { presetId: runtimeLaunchPresetId } : {}),
             ...(runtimeLaunchCredentialId ? { credentialId: runtimeLaunchCredentialId } : {}),
           },
@@ -11113,6 +11351,16 @@ export function createPtyService({
       // below (role, session id, socket) wins over a caller's `DAEX_X`; the
       // spawn writes the `DAEX_*` copies back from the final values.
       applyDaexEnvAliases(mergedLaunchEnv);
+      // A parent's route, auth descriptor or DAEX alias must never supply a
+      // second credential. Restore only the validated plan after alias folding.
+      if (directEnv) {
+        for (const name of Object.keys(mergedLaunchEnv)) {
+          if (/^(?:ADE_(?:PRESET_(?:OPENAI_)?API_KEY|ROUTE_SESSION_ID)|CLAUDE_CODE_(?:OAUTH_TOKEN|API_KEY)(?:_FD)?|ANTHROPIC_(?:API_KEY|AUTH_TOKEN|CUSTOM_HEADERS)|(?:OPENAI|CODEX)_API_KEY)$/i.test(name)
+            || (native && /^OPENAI_BASE_URL$/i.test(name))
+            || Object.hasOwn(directEnv, name.toUpperCase())) delete mergedLaunchEnv[name];
+        }
+        Object.assign(mergedLaunchEnv, directEnv);
+      }
       const baseLaunchEnv = stripHostRuntimeEnv(mergedLaunchEnv);
       if (explicitNoColor && !explicitForceColor) {
         delete baseLaunchEnv.FORCE_COLOR;
@@ -11189,13 +11437,7 @@ export function createPtyService({
           ?? undefined;
         Object.assign(launchEnv, museCredentialEnv(launchEnv, museCredentialId));
       }
-      // Cloud terminals cannot select a chat's Gemini key. Also strip ambient
-      // keys for a Google login, even when no method has been recorded yet.
       if (toolTypeHint === "antigravity") {
-        const method = antigravityMachineLaunchMethod(launchEnv);
-        if (method === "gemini-api-key" || method === "agent-platform" || isAdeCloudComputer() || isAdeCloudComputer(launchEnv)) {
-          launchEnv = antigravityCredentialEnv(launchEnv, method);
-        }
         // agy reports its turn state over OSC 7501 only after a terminal
         // answers its `ESC ] 7501 ; ?` probe; DAEX's PTY does not, and
         // `AGY_CLI_OSC7501=on` is agy's switch for that case
@@ -11346,6 +11588,17 @@ export function createPtyService({
         signInHold: TerminalResumeProvider | null;
       } | null = null;
       try {
+        // Resolve inside spawn cleanup so a refused key can't leave a running row.
+        if (toolTypeHint === "antigravity") {
+          const geminiSelected = native?.provider === "antigravity";
+          const google = initialResumeMetadata?.launch?.disableAutomaticApiKey === true;
+          const method = antigravityMachineLaunchMethod(launchEnv, google ? "google" : geminiSelected ? "gemini-api-key" : "machine");
+          if (geminiSelected
+            && (method !== "gemini-api-key" || !storedAntigravityGeminiKey())) {
+            throw new AdeExpectedError("Select the saved Gemini API key in Antigravity on this computer to start this CLI session.", "user");
+          }
+          launchEnv = antigravityCredentialEnv(launchEnv, method);
+        }
         const piResumeTargetId = initialResumeMetadata?.provider === "pi"
           && initialResumeMetadata.targetKind === "session"
           ? sanitizeResumeTargetId(initialResumeMetadata.targetId ?? null)
@@ -11508,13 +11761,14 @@ export function createPtyService({
         // Which pinned CLI this launch runs, decided now that resume backfill
         // and Pi's session work have settled the launch. OpenCode's TUI
         // attaches to ADE's server, which needs the binary before the PTY
-        // exists, so its download is awaited here; every other CLI downloads
-        // behind a terminal that says so.
+        // exists. Direct connections must also wait here so the verified
+        // executable gets the key and argv without an intervening shell.
         const pinnedCliProvider = pinnedCliProviderForLaunch(toolTypeHint, { directCommand, directArgs, startupCommand });
         let pinnedCliState = pinnedCliProvider ? pinnedProviderCliState(pinnedCliProvider) : null;
         if (pinnedCliProvider) Object.assign(launchEnv, pinnedCliEnv(pinnedCliProvider));
-        if (pinnedCliProvider === "opencode" && pinnedCliState?.kind === "downloading") {
-          pinnedCliState = { kind: "ready", cli: await requirePinnedProviderCli("opencode") };
+        if (pinnedCliProvider && (pinnedCliProvider === "opencode" || direct || native || selection?.connectionKeyVersion || selection?.cloudKeyVersion)
+          && pinnedCliState?.kind === "downloading") {
+          pinnedCliState = { kind: "ready", cli: await requirePinnedProviderCli(pinnedCliProvider) };
         }
         if (pinnedCliState?.kind === "blocked") throw new Error(pinnedCliState.message);
         // Applied here, not earlier, because `startupCommand` is still being
@@ -11522,6 +11776,13 @@ export function createPtyService({
         // replaces it wholesale with the session's persisted `resumeCommand`.
         // Attaching rewrites the final command to point at ADE's server.
         if (isOpenCodeToolType(toolTypeHint)) {
+          // A bare launch cannot inherit a paid model from the lane or a
+          // previous terminal's launch intent. The bridge reads that intent
+          // only when the host supplies no model.
+          if (newCli && !openCode?.model
+            && (initialResumeMetadata?.launch?.model || readOpenCodeLaunchIntent(startupCommand, launchEnv)?.model)) {
+            throw new AdeExpectedError("Choose the OpenCode model and connection for this CLI session.", "user");
+          }
           const openCodePermissionMode = args.runtimeCliLaunch?.permissionMode
             ?? initialResumeMetadata?.launch?.permissionMode
             ?? existingSession?.resumeMetadata?.launch?.permissionMode
@@ -11535,7 +11796,9 @@ export function createPtyService({
                 permissionMode: openCodePermissionMode,
               })
             : null;
+          if (openCode?.connectionKeyVersion && !consoleRoute) await assertOpeningKey(openCode, openCode.connectionKeyVersion);
           const attached = await attachOpenCodeTerminal({
+            ...openCodeIdentity,
             directCommand: directCommand || null,
             directArgs,
             startupCommand,
@@ -11543,7 +11806,7 @@ export function createPtyService({
             cwd,
             laneWorktreePath: worktreePath,
             permissionMode: openCodePermissionMode,
-            model: args.runtimeCliLaunch?.model?.trim() || initialResumeMetadata?.launch?.model?.trim() || null,
+            model: openCode?.model || initialResumeMetadata?.launch?.model?.trim() || null,
             reasoningEffort: args.runtimeCliLaunch?.reasoningEffort?.trim()
               || initialResumeMetadata?.launch?.reasoningEffort?.trim()
               || null,
@@ -11555,6 +11818,9 @@ export function createPtyService({
             ownerId: ptyId,
             logger,
           });
+          if (!attached && boundOpenCode) {
+            throw new AdeExpectedError("OpenCode could not attach the selected connection. Choose it again.", "user");
+          }
           if (attached) {
             openCodeLease = attached.lease;
             openCodeTerminalSessionId = attached.sessionId;
@@ -11858,7 +12124,7 @@ export function createPtyService({
           ? providerFromTool(toolTypeHint)
           : null;
         const launchBringsOwnSignIn = Boolean(
-          runtimeLaunchPresetId
+          direct || runtimeLaunchPresetId
           || runtimeLaunchCredentialId
           || initialResumeMetadata?.launch?.presetId?.trim()
           || initialResumeMetadata?.launch?.credentialId?.trim()
@@ -11939,6 +12205,12 @@ export function createPtyService({
             err: spawnHelperRepair.error,
           });
         }
+        if (connectionAdmission) await connectionAdmission.beforeSpawn();
+        else if (selection?.cloudKeyVersion) await assertOpeningKey(selection, selection.cloudKeyVersion);
+        else if (openCode?.connectionKeyVersion) await assertOpeningKey(openCode, openCode.connectionKeyVersion);
+        if (consoleRoute && !scopedApiConnectionForLaunch(consoleRoute)) {
+          throw new AdeExpectedError("The selected OpenCode Console key or plan changed. Choose it again.", "user");
+        }
         const ptyLib = loadPty();
         // Only Claude CLI running as root with Full access needs the sandbox flag.
         const spawnEnv = isClaudeTrackedCliToolType(toolTypeHint) && claudeRootRuleApplies(launchEnv) && rootFullAccessAllowed()
@@ -11952,6 +12224,28 @@ export function createPtyService({
           // Every ADE_X the terminal gets also as DAEX_X (envAliases.ts).
           env: withDaexEnvAliases({ ...spawnEnv }),
         };
+        if (native) {
+          // agy's selector can change while the CLI is downloading. Recheck
+          // both the method and the actual stored key going to this process.
+          const matchesEnv = native.provider === "antigravity"
+            ? !!opts.env?.GEMINI_API_KEY && opts.env.GEMINI_API_KEY === storedAntigravityGeminiKey()
+            : directEnv && Object.entries(directEnv).every(([name, value]) => opts.env?.[name] === value);
+          if (!directCommand || !matchesEnv
+            || (tracked && !sameNativeCliKey(savedNativeCliKey(sessionService.get(sessionId)), native))) {
+            throw new AdeExpectedError("The CLI launch no longer matches the selected API key.", "user");
+          }
+          assertNativeCliKeyCurrent(native);
+        } else if (toolTypeHint === "antigravity" && initialResumeMetadata?.launch?.disableAutomaticApiKey === true) {
+          antigravityMachineLaunchMethod(launchEnv, "google");
+        }
+        if (direct) {
+          assertConnectionCurrent(direct);
+          const modelIndex = directArgs.indexOf("--model");
+          if (!directCommand || modelIndex < 0 || directArgs[modelIndex + 1] !== direct.model
+            || !directEnv || Object.entries(directEnv).some(([name, value]) => opts.env?.[name] !== value)) {
+            throw new AdeExpectedError("The CLI launch no longer matches the selected API key and model.", "user");
+          }
+        }
         let lastErr: unknown = null;
         let created: IPty | null = null;
         if (directCommand) {
@@ -11972,6 +12266,7 @@ export function createPtyService({
             created = await spawnPtyWhenReady(() => ptyLib.spawn(invocation.command, ptyArgs, opts));
             launchedDirectCommand = true;
           } catch (err) {
+            if (direct || native || boundOpenCode) throw err;
             lastErr = err;
             const shellFallbackCmd = buildDirectCommandShellFallback(directCommand, directArgs);
             if (shellFallbackCmd) startupCommand ||= shellFallbackCmd;
@@ -12692,6 +12987,7 @@ export function createPtyService({
             sessionId, cwd, launchTime,
             codexLaunchOwnershipNeedle({ initialInput: requestedInitialInput, args: directArgs }),
             codexLaunchOriginator,
+            directEnv?.CODEX_HOME,
           );
         } else if (tracked && toolTypeHint === "muse") {
           scheduleMuseSessionIdCaptureBestEffort(sessionId, cwd, launchTime);
@@ -12785,7 +13081,7 @@ export function createPtyService({
       }
       // Sign-in (cliSignInGate.ts): what a relaunch after a sign-in needs, and
       // the watch for a CLI that opens signed out though the disk said yes.
-      const signInWatchProvider = tracked && isTrackedAgentCliToolType(toolTypeHint) ? providerFromTool(toolTypeHint) : null;
+      const signInWatchProvider = !direct && !native && tracked && isTrackedAgentCliToolType(toolTypeHint) ? providerFromTool(toolTypeHint) : null;
       if (signInWatchProvider) {
         if (!pendingPinnedLaunch?.signInHold && existingSession?.attentionSource === "sign_in") announceSignInHold(entry);
         // A late signed-out screen must not replay an automation's argv on sign-in or restart.
@@ -12844,7 +13140,9 @@ export function createPtyService({
             try {
               await pending.done;
               if (entry.disposed) return false;
-              line = pinnedLaunchShellLine(pending.parts, await requirePinnedProviderCli(pending.provider));
+              const cli = await requirePinnedProviderCli(pending.provider);
+              if (connectionAdmission) await connectionAdmission.beforeSpawn();
+              line = pinnedLaunchShellLine(pending.parts, cli);
             } catch (error) {
               reason = error instanceof Error ? error.message : String(error);
             }
@@ -13365,7 +13663,7 @@ export function createPtyService({
       if (!text) throw new Error("Message text is required.");
 
       const session = sessionService.get(sessionId);
-      assertAgentCliSessionAction(sessionId, session, "continued");
+      assertAgentCliSessionAction(sessionId, session, "continued", args);
       if (session && isOwnedByLivePeerRuntime(session)) {
         throw ptySendPreDeliveryError(
           `Terminal session '${sessionId}' is owned by another live ${BRAND.NAME} runtime.`,
@@ -13516,6 +13814,8 @@ export function createPtyService({
       const resolvedResume = await resolveEndedResumeSession(sessionId, session);
       let resumableSession = resolvedResume.session;
       const provider = resolvedResume.provider;
+      const selection = resumeSelection(provider, resumableSession.resumeMetadata, args.model ?? undefined);
+      assertNativeCliKeyCurrent(selection);
       const overrides = resumeLaunchOverrides(args);
       const resetsStoredCodexPermissionProfile = provider === "codex"
         && overrides.permissionMode !== undefined;
@@ -13554,7 +13854,9 @@ export function createPtyService({
           },
         }) ?? resumableSession;
       }
-      await awaitCliLogin(provider, trackedCliResumeInstanceId(resumableSession.resumeMetadata));
+      if (!requiresCliKey(selection)) {
+        await awaitCliLogin(provider, trackedCliResumeInstanceId(resumableSession.resumeMetadata));
+      }
       resumableSession = await settleRemovedAccountForResume(resumableSession);
       const codexComputerUse = provider === "codex"
         ? await resolveCodexComputerUseMcpConfig()
@@ -13704,7 +14006,7 @@ export function createPtyService({
       }
 
       const session = sessionService.get(sessionId);
-      assertAgentCliSessionAction(sessionId, session, "resumed");
+      assertAgentCliSessionAction(sessionId, session, "resumed", args);
 
       const live = liveEntryBySessionId(sessionId);
       if (live) {
@@ -13719,6 +14021,7 @@ export function createPtyService({
       const saved = session?.resumeMetadata;
       const launchProvider = saved?.provider ?? providerFromTool(session?.toolType);
       if (held && session && launchProvider && !resumeTargetIdForProvider(session, launchProvider)) {
+        resumeSelection(launchProvider, saved);
         if (movedAwayCliLock?.(sessionId)) throw new Error("This CLI continues on another machine.");
         const launch = saved?.launch;
         const created = await service.create({
@@ -13734,6 +14037,9 @@ export function createPtyService({
             instanceId: launch?.instanceId ?? saved?.instanceId ?? undefined,
             presetId: launch?.presetId ?? saved?.presetId ?? undefined,
             credentialId: launch?.credentialId ?? saved?.credentialId ?? undefined,
+            disableAutomaticApiKey: launch?.disableAutomaticApiKey,
+            openCodeSelection: launch?.openCodeSelection ?? saved?.openCodeSelection ?? undefined,
+            connectionKeyVersion: launch?.connectionKeyVersion ?? saved?.connectionKeyVersion,
             initialPrompt: held.prompt,
           },
         });
@@ -13741,7 +14047,9 @@ export function createPtyService({
       }
       const ended = await resolveEndedResumeSession(sessionId, session);
       const { provider } = ended;
-      await awaitCliLogin(provider, trackedCliResumeInstanceId(ended.session.resumeMetadata));
+      const selection = resumeSelection(provider, ended.session.resumeMetadata, args.model ?? undefined);
+      const overrides = resumeLaunchOverrides(args);
+      if (!requiresCliKey(selection)) await awaitCliLogin(provider, selection.instanceId);
       const resumableSession = await settleRemovedAccountForResume(ended.session);
       const codexComputerUse = provider === "codex"
         ? await resolveCodexComputerUseMcpConfig()
@@ -13751,7 +14059,7 @@ export function createPtyService({
       const { launch: resumeLaunch, neverPrompted } = buildResumeCommandForSession(
         resumableSession,
         provider,
-        resumeLaunchOverrides(args),
+        overrides,
         codexComputerUse,
         resumeUserMcp,
       );
@@ -13854,7 +14162,7 @@ export function createPtyService({
       const sessionId = typeof args.sessionId === "string" ? args.sessionId.trim() : "";
       if (!sessionId) throw new Error("Session id is required.");
       const session = sessionService.get(sessionId);
-      assertAgentCliSessionAction(sessionId, session, "restarted");
+      assertAgentCliSessionAction(sessionId, session, "restarted", args);
       if (session && isOwnedByLivePeerRuntime(session)) {
         throw new Error(`Terminal session '${sessionId}' runs under another live ${BRAND.NAME} runtime; restart it from there.`);
       }
@@ -13862,9 +14170,11 @@ export function createPtyService({
         throw markExpected(new Error(`Terminal session '${sessionId}' is archived. Unarchive it before restarting it.`), "user");
       }
       const { session: resolved, provider } = await resolveEndedResumeSession(sessionId, session);
+      const metadata = resolved.resumeMetadata ?? null;
+      const selection = resumeSelection(provider, metadata, args.model ?? undefined, args.instanceId ?? undefined);
+      assertNativeCliKeyCurrent(selection);
       const overrides = resumeLaunchOverrides(args);
       const instanceId = typeof args.instanceId === "string" ? args.instanceId.trim() : "";
-      const metadata = resolved.resumeMetadata ?? null;
       // A setting the provider's resume command cannot carry would be dropped
       // without a word; refuse it instead, naming the setting.
       if (metadata) {
@@ -14282,6 +14592,7 @@ export function createPtyService({
             ), "user");
           }
         }
+        directCliSessionPreset(session);
         const parsedResumeCommand = parseTrackedCliResumeCommand(
           session.resumeCommand,
           session.toolType,
@@ -14309,7 +14620,11 @@ export function createPtyService({
           logger.info("pty.reattach_chat_cli_refused", { chatSessionId, toolType: session.toolType, reason: "sdk_chat" });
           throw markExpected(new Error(`Session '${chatSessionId}' is an agent chat, not a CLI session; it has no terminal to reattach.`), "user");
         }
-        await awaitCliLogin(provider, initialMetadata ? trackedCliResumeInstanceId(initialMetadata) : null);
+        const initialSelection = initialMetadata ? resumeSelection(initialMetadata.provider, initialMetadata) : null;
+        assertOpenCodeCliBinding(initialSelection?.openCodeSelection);
+        if (!initialSelection || !requiresCliKey(initialSelection)) {
+          await awaitCliLogin(provider, initialSelection?.instanceId);
+        }
         // A removed account (including a local pass removed during the login gate
         // above): copy the newest conversation to the fallback account first.
         session = await settleRemovedAccountForResume(session);
@@ -14317,7 +14632,7 @@ export function createPtyService({
         const codexComputerUse = metadata?.provider === "codex"
           ? await resolveCodexComputerUseMcpConfig()
           : null;
-        const reattachInstance = metadata
+        const reattachInstance = metadata && !requiresCliKey(resumeSelection(metadata.provider, metadata))
           ? resolveProviderInstanceForLaunch(metadata.provider, trackedCliResumeInstanceId(metadata))
           : null;
         if (metadata) await prepareResumePresetLaunch(metadata.provider, metadata);
@@ -14340,11 +14655,11 @@ export function createPtyService({
           ...(reattachUserMcp ? { userMcp: reattachUserMcp } : {}),
         };
         const resumeLaunch = withHarnessPresetEnv(withProviderInstanceEnv(
-          metadata && process.platform === "win32"
+          metadata && (process.platform === "win32" || isConnectionRoute(trackedCliResumePresetId(metadata)) || savedNativeCliKey(session))
             ? buildTrackedCliResumeLaunchCommand(
                 metadata,
                 resumeOverrides,
-                { platform: "win32" },
+                { platform: process.platform },
               )
             : (() => {
                 if (!metadata) {
@@ -14374,12 +14689,13 @@ export function createPtyService({
           title: session.title || session.goal || "Chat CLI",
           tracked: true,
           toolType: session.toolType,
+          ...(savedNativeCliKey(session) ? { resumeMetadata: session.resumeMetadata } : {}),
           startupCommand: resumeLaunch.startupCommand,
           ...(resumeLaunch.command ? { command: resumeLaunch.command } : {}),
           args: resumeLaunch.args,
           ...(resumeLaunch.env ? { env: resumeLaunch.env } : {}),
           ...(resumeLaunch.droidSettings ? { droidSettings: resumeLaunch.droidSettings } : {}),
-        });
+        }, { restoringCli: true });
 
         logger.info("pty.reattach_chat_cli", {
           chatSessionId,
@@ -15591,6 +15907,9 @@ export function createPtyService({
      */
     disposeAll(options?: { reopenAfterRestart?: boolean }): void {
       authTerminals.disposeAll();
+      // A retiring host must not capture a newly reopened CLI's rollout
+      // or update its conversation after the project database closes.
+      for (const cleanup of codexCaptureCleanups) cleanup();
       // An orderly stop: no turn of this runtime is cut off by a crash.
       cliTurnRecorder?.close();
       cliHookHttp.close();

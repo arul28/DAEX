@@ -124,6 +124,16 @@ the terminal; a gone preset or route logs a warning and still resumes in the
 home. These homes offer CLI continue and chat copy, not chat continue
 (`importToChat: false`).
 
+### Sessions with pinned API connections
+
+For a Claude or Codex route home, `routePresetIdForHome` recovers the
+connection from tracked launch records, including archived sessions. A
+missing or inconsistent direct route cannot fall back to the user’s login.
+Validate it before copying files. Continue in the CLI with the original
+key and model, or explicitly choose an account to import as a chat.
+A pinned OpenCode CLI keeps its original model and connection in CLI mode.
+See [tracked CLI connections](pty-and-sessions.md#tracked-cli-connections).
+
 ### Lane attribution
 
 `home.kind` is `lane` (a live lane's worktree or inside it; `atLaneRoot` when

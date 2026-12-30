@@ -20,7 +20,7 @@
  */
 
 import { encodeOpenCodeRegistryId, getModelById } from "./modelRegistry";
-import { isOpenCodeHouseProvider } from "./opencodeProviders";
+import { isOpenCodeHouseProvider, isOpenCodeZenFreeModel } from "./opencodeProviders";
 import {
   CLAUDE_NATIVE_ONLY,
   CODEX_NATIVE_ONLY,
@@ -221,24 +221,8 @@ export const OPENCODE_GO_MODEL_PROTOCOLS: Readonly<Record<string, readonly Route
   "grok-4.7": ["openai-responses"],
 };
 
-/**
- * Models a source only serves to one harness.
- *
- * OpenCode Zen's free tier answers "can only be used from within OpenCode" to
- * every other client, so offering it in Claude Code would be a combo that is
- * guaranteed to fail.
- *
- * A free-tier model usually spells `-free`, but not always: `big-pickle` was
- * measured (2026-10-15) with a one-token request on every protocol, and the
- * gateway answered the same "free tier can only be used from within OpenCode"
- * on all three. The measured ids below carry no suffix, so they are listed.
- */
-const OPENCODE_ZEN_FREE_TIER_IDS: ReadonlySet<string> = new Set(["big-pickle"]);
-
 export function modelOnlyRunsInOpenCode(sourceProvider: string, modelId: string): boolean {
-  if (canonicalSourceProvider(sourceProvider) !== "opencode") return false;
-  const id = modelId.trim().toLowerCase();
-  return /-free$/.test(id) || OPENCODE_ZEN_FREE_TIER_IDS.has(id);
+  return canonicalSourceProvider(sourceProvider) === "opencode" && isOpenCodeZenFreeModel(modelId);
 }
 
 /**

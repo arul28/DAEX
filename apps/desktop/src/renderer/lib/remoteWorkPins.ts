@@ -82,7 +82,7 @@ function resolveRemoteWorkPin(
   return remoteWorkPinOn(use, connection.target);
 }
 
-function useLocalMachineKey(active: boolean): string | null {
+export function useLocalMachineKey(active: boolean): string | null {
   const [localMachineKey, setLocalMachineKey] = useState<string | null>(null);
   useEffect(() => {
     if (!active) return;

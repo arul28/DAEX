@@ -337,6 +337,10 @@ describe("DAEX Scouts: cloud launch and release lifecycle", () => {
     expect((await harness.send(OWNER, "POST", `/cloud/launches/${SWITCH_LAUNCH}/model`, { provider: "bogus", modelId: "gpt-5.4" })).status).toBe(400);
     expect((await harness.send(OWNER, "POST", `/cloud/launches/${SWITCH_LAUNCH}/model`, { provider: "codex", modelId: "bad model!" })).status).toBe(400);
     expect((await harness.send(OWNER, "POST", `/cloud/launches/${SWITCH_LAUNCH}/model`, { provider: "codex", modelId: "opencode/opencode/big-pickle" })).status).toBe(400);
+    for (const plan of ["opencode", "opencode-go"]) {
+      const paid = { provider: "opencode", modelId: `opencode/${plan}/glm-5` };
+      expect((await harness.send(OWNER, "POST", `/cloud/launches/${SWITCH_LAUNCH}/model`, paid)).status).toBe(400);
+    }
 
     // Valid switch updates request.chat in place and preserves original switchedFrom across subsequent switches.
     const switched = await harness.send(OWNER, "POST", `/cloud/launches/${SWITCH_LAUNCH}/model`, {

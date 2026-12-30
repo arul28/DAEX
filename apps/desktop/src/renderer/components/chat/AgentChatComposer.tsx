@@ -19,7 +19,7 @@ import { AnchoredMenu } from "../ui/AnchoredMenu";
 import { POPOVER_SURFACE_CLASS } from "../ui/paneMenuTokens";
 import { Z_LAYERS } from "../ui/zLayers";
 import { toneText } from "../lanes/laneDesignTokens";
-import { ArrowBendDownRight, ArrowClockwise, ArrowUp, At, Bug, CaretDown, Check, CircleNotch, Clock, CloudArrowUp, Desktop, DesktopTower, DeviceMobile, DotsSixVertical, DotsThree, GithubLogo, Globe, Image, Lightning, LockKey, MagnifyingGlass, MicrophoneSlash, Paperclip, PencilSimple, Plus, RocketLaunch, Square, SquareSplitHorizontal, Trash, UserCircle, X } from "@phosphor-icons/react";
+import { ArrowBendDownRight, ArrowClockwise, ArrowUp, At, Bug, CaretDown, Check, CircleNotch, Clock, CloudArrowUp, Desktop, DesktopTower, DeviceMobile, DotsSixVertical, DotsThree, GithubLogo, Globe, Image, Lightning, LockKey, MagnifyingGlass, MicrophoneSlash, Paperclip, PencilSimple, Plus, RocketLaunch, Square, SquareSplitHorizontal, Trash, X } from "@phosphor-icons/react";
 import {
   inferAttachmentType,
   PARALLEL_CHAT_MAX_ATTACHMENTS,
@@ -76,14 +76,6 @@ import {
 import { jiraIssueToLaneIssue } from "../../../shared/laneJiraIssue";
 import type { LaneJiraIssue } from "../../../shared/types/jira";
 import {
-  isProviderInstanceProvider,
-  providerAccountCanTakeChats,
-  providerAccountDisplayName,
-  type ProviderInstance,
-  type ProviderInstanceProvider,
-} from "../../../shared/types/providerInstances";
-import { pinnedProviderInstances } from "../settings/providers/accounts/useProviderInstances";
-import {
   getModelById,
   modelSupportsFastMode,
   resolveOpenCodeFastEffortSelection,
@@ -129,11 +121,14 @@ import { composerCursorOffsetAt, composerPointAtCursorOffset, editableTextNodes,
 import type { MessageActionChipId, PickerMessageAction } from "../shared/ModelPicker/MessageActionChips";
 import {
   composerModelInfo,
+  composerModelMentions,
   composerModelSuggestionsFor,
+  connectionChipInfo,
   createModelChipNode,
   initialModelMention,
   modelChipOptions,
   modelChipSegments,
+  modelMentionPreview,
   renderModelChip,
   type ComposerModelInfo,
   type ModelChipSegment,
@@ -159,6 +154,7 @@ import { ComposerModelHintChip } from "./ComposerModelHintChip";
 import { useComposerModelHint, type ComposerModelHintArgs } from "./useComposerModelHint";
 import { useQuickSlotComposerTarget } from "../../quickSlots/useQuickSlotComposerTarget";
 import { formatModelMentionToken, parseModelMentionToken, parseModelMentions } from "../../../shared/modelMentions";
+import { isMentionConnection } from "../../../shared/mentionConnection";
 import {
   activeTurnDispatchModes,
   activeTurnInlineAttachmentBlock,
@@ -395,6 +391,9 @@ import {
 import { reasoningModelIdForLaunchTarget, resolveHarnessLaunchTarget } from "../settings/harnesses/harnessLaunchTarget";
 import { harnessBodyLabel, harnessEffortTiers, type HarnessPresetBody } from "../../../shared/harnessPresets";
 import type { AccountModelsSource, ModelPickerSelection } from "../shared/ModelPicker/ModelPickerContent";
+import type { ModelPickerConnections } from "../shared/ModelPicker/pickerConnections";
+import { refreshConnectionPreferences } from "../../hooks/useConnectionPreferences";
+import { isConnectionRoute } from "../../../shared/connectionRoute";
 import { useAgentToolPrefetch } from "../../hooks/useAgentToolPrefetch";
 import { useVoiceModelInstalled } from "../../hooks/useVoiceModelInstalled";
 import {
@@ -490,7 +489,6 @@ const TEXTAREA_FIELD_SIZING_SUPPORTED =
 const EMPTY_THREAD_COMMENTS: readonly ChatThreadComment[] = [];
 const ISSUE_CONTEXT_MENU_WIDTH = 180;
 const ISSUE_CONTEXT_MENU_GAP = 8;
-const EMPTY_PROVIDER_INSTANCES: readonly ProviderInstance[] = [];
 
 
 /**
@@ -815,11 +813,14 @@ type SlashCommandEntry = {
 
 type CommandMenuAnchor = { top: number; left: number; bottom: number };
 
-function getCommandMenuAnchor(element: HTMLElement | null): CommandMenuAnchor | null {
+function getCommandMenuAnchor(element: HTMLElement | null, notice: HTMLElement | null): CommandMenuAnchor | null {
   if (!element) return null;
   const rect = element.getBoundingClientRect();
+  // Keep the entire sign-in strip visible between the suggestions and the
+  // prompt instead of leaving a sliver of its buttons below the menu.
+  const strip = notice?.querySelector(".ade-psi-strip");
   return {
-    top: rect.top,
+    top: strip ? Math.min(rect.top, strip.getBoundingClientRect().top) : rect.top,
     bottom: rect.bottom,
     left: rect.left + 16,
   };
@@ -1891,7 +1892,7 @@ export function PendingSteerItem({
         {/* The hint sits on the text: the status tag hides under the actions on hover. */}
         <SmartTooltip forceEnabled content={{ label: statusLabel, description: statusHint }} wrapperStyle={{ display: "flex", minWidth: 0 }}>
           <div className="min-w-0 flex-1 truncate text-[length:calc(var(--chat-font-size)*12.5/14)] leading-[1.5] text-fg/80">
-            {steer.text}
+            {modelMentionPreview(steer.text).text}
           </div>
         </SmartTooltip>
         {attachmentTray}
@@ -2623,7 +2624,7 @@ function PromptSuggestionHint({ text }: { text: string }) {
       className="pointer-events-none absolute inset-x-4 top-2.5 flex min-w-0 items-center gap-2 font-sans text-[length:calc(var(--chat-font-size)*13/14)] leading-[1.6] text-muted-fg/40"
       data-chat-prompt-suggestion=""
     >
-      <span className="min-w-0 truncate">{text}</span>
+      <span className="min-w-0 truncate">{modelMentionPreview(text).text}</span>
       <kbd className="shrink-0 rounded-[4px] border border-border/60 px-1 font-sans text-[10px] leading-[1.5] text-muted-fg/45">Tab</kbd>
     </div>
   );
@@ -2669,9 +2670,6 @@ function AgentChatComposerImpl({
   modelId,
   modelEmptyLabel,
   activeHarnessPresetId = null,
-  launchAccountId = null,
-  launchAccountDisabled = false,
-  onLaunchAccountChange,
   availableModelIds,
   mentionModelIds,
   constrainModelSelection = false,
@@ -2840,6 +2838,7 @@ function AgentChatComposerImpl({
   onSendSteerInterrupt,
   onOpenAiSettings,
   aboveComposerSlot,
+  connections,
   cloudChatMode = false,
   cloudKeyScope,
   cloudClaudeKeyStatus = "unknown",
@@ -2936,19 +2935,8 @@ function AgentChatComposerImpl({
    * the permission mode at once. The model id stays in the trigger's tooltip.
    */
   activeHarnessPresetId?: string | null;
-  /**
-   * The provider account the next launch runs on (Claude and Codex only),
-   * chosen from the composer's ⋯ menu. Absent/null means the machine picks its
-   * default, exactly what every launch did before the choice existed.
-   */
-  launchAccountId?: string | null;
-  /**
-   * The launch already carries its own sign-in (a stored key, or a surface
-   * that cannot send an account). Hide the choice and clear any old pick.
-   */
-  launchAccountDisabled?: boolean;
-  /** Sets that account. Absent on surfaces that never choose one (a running chat). */
-  onLaunchAccountChange?: (instanceId: string | null) => void;
+  /** The accounts and keys the model picker offers. Absent: the picker keeps its form without sources. */
+  connections?: ModelPickerConnections;
   availableModelIds?: string[];
   /**
    * Every model a new chat could start on, for `@` model chips. Wider than
@@ -3367,7 +3355,7 @@ function AgentChatComposerImpl({
   onParallelSlotModelChange?: (
     index: number,
     modelId: string,
-    options?: { fastMode: boolean },
+    options?: ModelPickerSelection,
   ) => void;
   onParallelSlotReasoningChange?: (index: number, effort: string | null) => void;
   onParallelSlotFastModeChange?: (index: number, enabled: boolean, tier?: FastTier) => void;
@@ -3606,7 +3594,6 @@ function AgentChatComposerImpl({
     return () => window.clearTimeout(timer);
   }, [attachNotice]);
   const [issueContextMenuOpen, setIssueContextMenuOpen] = useState(false);
-  const [accountMenuOpen, setAccountMenuOpen] = useState(false);
   const [addSecretOpen, setAddSecretOpen] = useState(false);
   const [linearIssuePickerOpen, setLinearIssuePickerOpen] = useState(false);
   const [githubIssuePickerOpen, setGitHubIssuePickerOpen] = useState(false);
@@ -3775,10 +3762,6 @@ function AgentChatComposerImpl({
     setIssueContextMenuOpen(false);
     requestAnimationFrame(() => issueContextButtonRef.current?.focus());
   }, []);
-  const closeAccountMenu = useCallback(() => {
-    setAccountMenuOpen(false);
-    requestAnimationFrame(() => issueContextButtonRef.current?.focus());
-  }, []);
   const [dragActive, setDragActive] = useState<false | "files" | "reference">(false);
   // Each keystroke without a trigger closes the menu twice (change, then
   // select). A plain `useState` rendered the composer again for that
@@ -3786,6 +3769,7 @@ function AgentChatComposerImpl({
   const [commandMenuTrigger, setCommandMenuTrigger] = useStateSkippingSameValue<ComposerTrigger | null>(null);
   const [commandMenuAnchor, setCommandMenuAnchor] = useState<CommandMenuAnchor | null>(null);
   const commandMenuRef = useRef<ChatCommandMenuHandle | null>(null);
+  const composerNoticeRef = useRef<HTMLDivElement | null>(null);
   // The last trigger the user dismissed (Escape) or that died on a no-match
   // query. Held in a ref because it only gates the next open, never a render.
   const dismissedTriggerRef = useRef<ComposerTriggerDismissal | null>(null);
@@ -3823,6 +3807,9 @@ function AgentChatComposerImpl({
    * covered by the dismissal clears it, so the next dead query starts fresh.
    */
   const allowCommandMenuTrigger = useCallback((trigger: ComposerTrigger): boolean => {
+    // A pasted connection token is already complete. Don't search files or
+    // mention services for its opaque ID while the chip is hydrating.
+    if (trigger.type === "at" && trigger.query.startsWith("model:pick.")) return false;
     if (isComposerTriggerDismissed(trigger, dismissedTriggerRef.current)) return false;
     dismissedTriggerRef.current = null;
     return true;
@@ -4032,14 +4019,6 @@ function AgentChatComposerImpl({
   // Catalog bucket for every model-derived control in this composer (picker
   // rows, availability, thinking levels). Empty only when no machine is known.
   const modelCatalogScopeKey = catalogScopeKey ?? modelRuntimePin?.key ?? DEFAULT_RUNTIME_CATALOG_SCOPE;
-  const describeChipModel = useCallback((modelId: string): ComposerModelInfo | null => {
-    // Warm the scope's runtime descriptors first: without this the chip fell
-    // back to the static descriptor and lost an OpenCode model's reasoning tiers.
-    ensureRuntimeCatalogDescriptors(modelCatalogScopeKey);
-    return composerModelInfo(
-      resolveModelDescriptorWithRuntimeCatalog(modelId, modelCatalogScopeKey, modelsFromAccount) ?? getModelById(modelId),
-    );
-  }, [modelCatalogScopeKey, modelsFromAccount]);
   // The runtime catalog (OpenCode/DeepSeek reasoning tiers, aliases) is loaded by
   // the model picker on open. The `@model` menu and chip read it without the
   // picker ever opening, so fetch it here once per scope. The tick is the
@@ -4058,9 +4037,6 @@ function AgentChatComposerImpl({
       ...(pin ? { pin } : {}),
     });
   }, [modelCatalogScopeKey, modelsFromAccount]);
-  // DOM callbacks (chip hydration) read the latest lookup without re-binding.
-  const describeChipModelRef = useRef(describeChipModel);
-  describeChipModelRef.current = describeChipModel;
   // A pick or an `@` model mention gets that model's agent ready on the chat's
   // machine before Send. Never on a computer that rests, is out of reach or
   // does not exist yet (a new DAEX Cloud lane gets its agent when it starts).
@@ -4092,24 +4068,48 @@ function AgentChatComposerImpl({
   }, [applyModelChange, prefetchForModel]);
   const onParallelSlotModelChange = useCallback<NonNullable<typeof applyParallelSlotModelChange>>((index, nextModelId, options) => {
     applyParallelSlotModelChange?.(index, nextModelId, options);
-    prefetchForModel(nextModelId);
+    prefetchForModel(nextModelId, options?.presetId);
   }, [applyParallelSlotModelChange, prefetchForModel]);
   // The model picker's synced recents (desktop, iOS); the `@` menu leads with them.
   const { recents: modelRecents, recordUsage: recordModelRecent } = useModelRecents();
+  const [promptSearchOpen, setPromptSearchOpen] = useState(false);
+  const modelMentionMenuOpen = commandMenuTrigger?.type === "at";
+  const needsModelChoices = modelMentionMenuOpen || promptSearchOpen || draft.includes("@model:");
   const modelMentionOptions = useMemo(() => {
+    if (!needsModelChoices) return [];
     ensureRuntimeCatalogDescriptors(modelCatalogScopeKey, true);
-    return composerModelSuggestionsFor(mentionModelIds ?? availableModelIds ?? [], modelCatalogScopeKey, modelsFromAccount);
+    const choices = composerModelSuggestionsFor(mentionModelIds ?? availableModelIds ?? [], modelCatalogScopeKey,
+      modelsFromAccount, connections, providerAuthStatus, providerRuntimeMissing);
+    // A Cloud surface without a Work picker cannot authorize native billing.
+    if (cloudChatMode && !connections) {
+      return choices.filter(row => row.provider !== "claude" && row.provider !== "codex" && row.provider !== "antigravity");
+    }
+    return choices;
     // runtimeCatalogTick is not read here: it changes when the runtime catalog
     // loads, which the descriptor lookups above read from module state.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [availableModelIds, mentionModelIds, modelCatalogScopeKey, modelsFromAccount, runtimeCatalogTick]);
+  }, [availableModelIds, cloudChatMode, connections, mentionModelIds, modelCatalogScopeKey, modelsFromAccount, needsModelChoices, providerAuthStatus, providerRuntimeMissing, runtimeCatalogTick]);
+  const pickedModels = useMemo(() => new Map(modelMentionOptions
+    .filter(row => isMentionConnection(row.modelId)).map(row => [row.modelId, row])), [modelMentionOptions]);
+  const describeChipModel = useCallback((modelId: string): ComposerModelInfo | null => {
+    if (isMentionConnection(modelId)) return connectionChipInfo(pickedModels.get(modelId));
+    // Warm the scope's runtime descriptors first: without this the chip fell
+    // back to the static descriptor and lost an OpenCode model's reasoning tiers.
+    ensureRuntimeCatalogDescriptors(modelCatalogScopeKey);
+    return composerModelInfo(
+      resolveModelDescriptorWithRuntimeCatalog(modelId, modelCatalogScopeKey, modelsFromAccount) ?? getModelById(modelId),
+    );
+  }, [modelCatalogScopeKey, modelsFromAccount, pickedModels]);
+  // DOM callbacks (chip hydration) read the latest lookup without re-binding.
+  const describeChipModelRef = useRef(describeChipModel);
+  describeChipModelRef.current = describeChipModel;
   // "@" lists this machine's models. When its catalog was never read (an
   // asleep computer, a cold start) or something on the machine changed since
   // (a provider set up), read it again while the menu is open and say so in a
   // quiet row. A read only: it never wakes a sleeping computer, whose saved
   // list answers instead. A list that may lack some models says so.
-  const modelMentionMenuOpen = commandMenuTrigger?.type === "at";
   const [modelMentionsLoading, setModelMentionsLoading] = useState(false);
+  const loadingMentionChoices = modelMentionsLoading || connections?.loading === true;
   const [modelMentionsPartial, setModelMentionsPartial] = useState(false);
   const readAccountModels = accountModels?.read;
   useEffect(() => {
@@ -4162,9 +4162,14 @@ function AgentChatComposerImpl({
     const editor = richEditorRef.current;
     if (!editor) return;
     editor.querySelectorAll<HTMLElement>("[data-composer-chip='model']").forEach((chip) => {
-      if (modelChipEditRef.current === chip) return;
       const mention = parseModelMentionToken(chip.dataset.composerChipText ?? "");
-      if (mention) renderModelChip(chip, mention, describeChipModelRef.current(mention.modelId), null);
+      if (!mention) return;
+      const info = describeChipModelRef.current(mention.modelId);
+      if (modelChipEditRef.current === chip) {
+        if (info) return;
+        setModelChipEdit(null);
+      }
+      renderModelChip(chip, mention, info, null);
     });
   }, [modelMentionOptions, modelCatalogScopeKey]);
   // Set when a model is picked in the plain textarea: the chip only exists
@@ -4226,7 +4231,6 @@ function AgentChatComposerImpl({
   const promptHistoryDraftBeforeRef = useRef<string | null>(null);
   const promptHistoryAppliedDraftRef = useRef<string | null>(null);
   const promptHistoryObservedDraftRef = useRef(draft);
-  const [promptSearchOpen, setPromptSearchOpen] = useState(false);
   const clearPromptHistory = useCallback(() => {
     const wasNavigating = promptHistoryIndexRef.current !== null;
     promptHistoryIndexRef.current = null;
@@ -4300,6 +4304,7 @@ function AgentChatComposerImpl({
   // Answer mode is rich mode, always: the whole point is that the answer gets
   // chips, mentions and smart links, and the plain textarea has none of them.
   const useRichComposer = smartLinkEditorEnabled
+    || draft.includes("@model:pick.")
     || askQuestionActive
     || iosElementContextItems.length > 0
     || appControlContextItems.length > 0
@@ -4682,123 +4687,6 @@ function AgentChatComposerImpl({
       : null,
     [activeHarnessTarget],
   );
-  /**
-   * The account a new launch can run on. Claude and Codex keep one config home
-   * per login, so they are the only providers with a real choice; every other
-   * provider has exactly one identity and gets no menu. A Custom pick brings its
-   * own sign-in, and a running chat changes account from Chat Info.
-   */
-  const launchAccountProvider = useMemo<ProviderInstanceProvider | null>(() => {
-    if (sessionId || !onLaunchAccountChange || activeHarnessPreset) return null;
-    // The descriptor's `family` is the model vendor (anthropic, openai); the
-    // provider group is what a launch runs (claude, codex, opencode...).
-    const descriptor = resolveModelDescriptorWithRuntimeCatalog(modelId, modelCatalogScopeKey, modelsFromAccount);
-    const provider = descriptor ? resolveProviderGroupForModel(descriptor) : null;
-    return provider && isProviderInstanceProvider(provider) ? provider : null;
-  }, [activeHarnessPreset, modelCatalogScopeKey, modelId, modelsFromAccount, onLaunchAccountChange, sessionId]);
-  const [launchAccountRows, setLaunchAccountRows] = useState<readonly ProviderInstance[]>(EMPTY_PROVIDER_INSTANCES);
-  const [launchAccountsLoadedFor, setLaunchAccountsLoadedFor] = useState<ProviderInstanceProvider | null>(null);
-  const [launchAccountsError, setLaunchAccountsError] = useState(false);
-  const [launchAccountsReloadKey, setLaunchAccountsReloadKey] = useState(0);
-  const launchAccountsScopeRef = useRef<string | null>(null);
-  const launchAccountPinRef = useRef(modelRuntimePin?.key ?? null);
-  const launchAccountProviderRef = useRef(launchAccountProvider);
-  const launchAccountsPinKey = modelRuntimePin?.key ?? null;
-  const launchAccountsScopeKey = `${launchAccountsPinKey ?? "local"}|${launchAccountProvider ?? "none"}`;
-  // An account id names a login on one machine. A pin change is a different
-  // machine (or a different project's runtime), so the old pick is never valid.
-  useEffect(() => {
-    if (launchAccountPinRef.current === launchAccountsPinKey) return;
-    launchAccountPinRef.current = launchAccountsPinKey;
-    if (launchAccountId && onLaunchAccountChange) onLaunchAccountChange(null);
-  }, [launchAccountId, launchAccountsPinKey, onLaunchAccountChange]);
-  // An account id also names one provider's login. Clear it before the new
-  // provider's read, so a failed read cannot send a stale id to the host.
-  useEffect(() => {
-    if (launchAccountProviderRef.current === launchAccountProvider) return;
-    launchAccountProviderRef.current = launchAccountProvider;
-    if (launchAccountId && onLaunchAccountChange) onLaunchAccountChange(null);
-  }, [launchAccountId, launchAccountProvider, onLaunchAccountChange]);
-  // The machine that owns the model read owns the accounts: an id from this
-  // computer does not resolve on another one.
-  useEffect(() => {
-    if (!launchAccountProvider) {
-      launchAccountsScopeRef.current = null;
-      setLaunchAccountRows(EMPTY_PROVIDER_INSTANCES);
-      setLaunchAccountsLoadedFor(null);
-      setLaunchAccountsError(false);
-      return;
-    }
-    // A new provider or machine must never show the previous scope's rows while
-    // its own read is in flight.
-    if (launchAccountsScopeRef.current !== launchAccountsScopeKey) {
-      launchAccountsScopeRef.current = launchAccountsScopeKey;
-      setLaunchAccountRows(EMPTY_PROVIDER_INSTANCES);
-      setLaunchAccountsLoadedFor(null);
-    }
-    setLaunchAccountsError(false);
-    const api = pinnedProviderInstances(modelRuntimePinRef.current ?? null);
-    if (!api) {
-      setLaunchAccountsError(true);
-      return;
-    }
-    let alive = true;
-    void api.list({ provider: launchAccountProvider }).then(
-      (rows) => {
-        if (!alive) return;
-        setLaunchAccountRows(rows);
-        setLaunchAccountsLoadedFor(launchAccountProvider);
-      },
-      () => {
-        if (!alive) return;
-        // A failed read is not a machine with no accounts. Keep the pick and
-        // surface the error with a retry; clearing it would silently launch on
-        // a different account.
-        setLaunchAccountsError(true);
-      },
-    );
-    return () => { alive = false; };
-  }, [launchAccountProvider, launchAccountsPinKey, launchAccountsReloadKey, launchAccountsScopeKey]);
-  const launchAccountChoices = useMemo(
-    () => launchAccountRows.filter(providerAccountCanTakeChats),
-    [launchAccountRows],
-  );
-  const selectedLaunchAccount = launchAccountChoices.find((row) => row.id === launchAccountId) ?? null;
-  const showLaunchAccountMenu = Boolean(
-    onLaunchAccountChange
-    && launchAccountProvider
-    // The pick is kept while these hide the row, so turning Parallel off or
-    // clearing a stored key brings the same account back; the launch payload
-    // already declines to send it while the key/preset owns the sign-in.
-    && !launchAccountDisabled
-    && !parallelChatMode
-    && (
-      launchAccountsError
-      || launchAccountChoices.length > 1
-      // One working login is still a choice when the machine default is not
-      // usable; otherwise the default would be unavoidable.
-      || (launchAccountChoices.length === 1 && launchAccountChoices.some((row) => !row.isDefault))
-    ),
-  );
-  // A hidden row must not leave a portal open behind the trigger, nor report an
-  // expanded submenu after it returns.
-  useEffect(() => {
-    if (!showLaunchAccountMenu) setAccountMenuOpen(false);
-  }, [showLaunchAccountMenu]);
-  // A pick that no longer names an account here (the provider changed, a preset
-  // took over, or the account was removed) goes back to "the machine picks",
-  // never a stale id. Waits for this provider's read so a remount keeps a pick,
-  // and leaves a pick alone when the read failed.
-  useEffect(() => {
-    if (!launchAccountId || !onLaunchAccountChange || launchAccountsError) return;
-    if (!launchAccountProvider) {
-      onLaunchAccountChange(null);
-      return;
-    }
-    if (launchAccountsLoadedFor !== launchAccountProvider) return;
-    if (launchAccountChoices.some((row) => row.id === launchAccountId)) return;
-    onLaunchAccountChange(null);
-  }, [launchAccountChoices, launchAccountId, launchAccountProvider, launchAccountsError, launchAccountsLoadedFor, onLaunchAccountChange]);
   // A Custom pick runs another source's model (DeepSeek in Claude Code), so the
   // effort ladder belongs to the source model, not to the harness's own rows.
   const reasoningModelId = activeHarnessTarget
@@ -6279,12 +6167,17 @@ function AgentChatComposerImpl({
       return;
     }
     setCommandMenuTrigger(trigger);
-    const anchor = getCommandMenuAnchor(node);
+    const anchor = getCommandMenuAnchor(node, composerNoticeRef.current);
     if (anchor) setCommandMenuAnchor(anchor);
   }, [allowCommandMenuTrigger, attachedPaths, closeCommandMenu, closeCommandMenuKeepingDismissal, setCommandMenuTrigger]);
 
-  const restoreTextareaCaret = useCallback((caret: number) => {
+  const restoreTextareaCaret = useCallback((caret: number, nextDraft?: string) => {
     lastPlainSelectionRef.current = caret;
+    if (nextDraft?.includes("@model:pick.")) {
+      richPromotionCaretRef.current = caret;
+      setSmartLinkEditorEnabled(true);
+      return;
+    }
     requestAnimationFrame(() => {
       const node = textareaRef.current;
       if (!node) return;
@@ -6865,7 +6758,7 @@ function AgentChatComposerImpl({
           })),
         // A model token needs no label table: the catalog names it. An unknown
         // model still becomes a chip, drawn as unavailable.
-        ...parseModelMentions(text).map((mention) => ({
+        ...composerModelMentions(text).map((mention) => ({
           start: mention.start,
           end: mention.end,
           build: () => createModelChipNode(mention, describeChipModelRef.current(mention.modelId)),
@@ -8330,7 +8223,7 @@ function AgentChatComposerImpl({
       requestAnimationFrame(() => richEditorRef.current?.focus({ preventScroll: true }));
     } else {
       onDraftChange(entry.text);
-      restoreTextareaCaret(entry.text.length);
+      restoreTextareaCaret(entry.text.length, entry.text);
     }
     onPromptHistoryNavigate?.(entry);
   }, [onDraftChange, onPromptHistoryNavigate, restoreTextareaCaret, setRichEditorText, useRichComposer]);
@@ -8366,7 +8259,7 @@ function AgentChatComposerImpl({
       requestAnimationFrame(() => richEditorRef.current?.focus({ preventScroll: true }));
     } else {
       onDraftChange(text);
-      restoreTextareaCaret(text.length);
+      restoreTextareaCaret(text.length, text);
     }
     onPromptHistoryNavigate?.(null);
     if (promptHistoryStash) {
@@ -8454,7 +8347,7 @@ function AgentChatComposerImpl({
   const acceptPromptSuggestion = (text: string) => {
     if (!useRichComposer) {
       onDraftChange(text);
-      restoreTextareaCaret(text.length);
+      restoreTextareaCaret(text.length, text);
       return;
     }
     setRichEditorText(text);
@@ -9363,8 +9256,12 @@ function AgentChatComposerImpl({
         restoreTextareaCaret(next.caret);
       }
     } else if (item.type === "model" && commandMenuTrigger) {
-      // Shared with the model picker's Recents, so the next `@` leads with it.
-      recordModelRecent(item.model.modelId);
+      // A machine-specific choice never enters the synced model history.
+      if (isMentionConnection(item.model.modelId)) {
+        if (!describeChipModelRef.current(item.model.modelId)) return;
+      } else {
+        recordModelRecent(item.model.modelId);
+      }
       prefetchAgentTool(item.model.provider);
       const mention = initialModelMention(item.model);
       const token = formatModelMentionToken(mention);
@@ -9383,7 +9280,7 @@ function AgentChatComposerImpl({
         const trigger = composerTriggerForSelection(commandMenuTrigger, item.model.title, "mention");
         const next = replaceComposerTriggerSpan(draft, trigger, `${token} `);
         onDraftChange(next.text);
-        restoreTextareaCaret(next.caret);
+        restoreTextareaCaret(next.caret, next.text);
       }
     } else if (item.type === "cloud" && commandMenuTrigger) {
       const info = cloudChipInfoRef.current;
@@ -9485,7 +9382,7 @@ function AgentChatComposerImpl({
       return;
     }
     setCommandMenuTrigger(context.trigger);
-    const anchor = getCommandMenuAnchor(editor);
+    const anchor = getCommandMenuAnchor(editor, composerNoticeRef.current);
     if (anchor) setCommandMenuAnchor(anchor);
     captureRichSelection();
   }, [allowCommandMenuTrigger, captureRichSelection, clearPromptHistory, closeCommandMenu, closeCommandMenuKeepingDismissal, disarmAttachmentChip, emitRichDraft, getRichTriggerContext, removeAttachmentsForDeletedChips, serializeRichEditor, setCommandMenuTrigger, tokenizeSmartLinksInEditor]);
@@ -10123,71 +10020,6 @@ function AgentChatComposerImpl({
       </ComposerAnchorMenu>
   ) : null;
 
-  // The account menu. It sits above the same trigger the issue menu uses, and
-  // only ever lists accounts this machine can actually launch on — never a
-  // provider's own sign-ins dressed up as a choice.
-  const accountMenu = showLaunchAccountMenu && onLaunchAccountChange && accountMenuOpen ? (
-    <ComposerAnchorMenu
-      anchorRef={issueContextButtonRef}
-      ariaLabel="Account for the next launch"
-      onClose={() => setAccountMenuOpen(false)}
-      onCloseWithFocus={closeAccountMenu}
-      remeasureKey={`${launchAccountRows.length}:${launchAccountsError}`}
-    >
-        <div className="border-b border-fg/[0.04] px-3 py-2" role="presentation">
-          <div className="font-sans text-[length:calc(var(--chat-font-size)*11/14)] font-semibold text-fg/80">Account</div>
-        </div>
-        <div className="p-1" role="presentation">
-          <button
-            type="button"
-            role="menuitemradio"
-            aria-checked={launchAccountId == null}
-            className="ade-chat-drawer-row flex w-full items-center gap-2 rounded-lg px-3 py-2.5 text-left font-sans text-[length:calc(var(--chat-font-size)*11/14)] text-fg/75"
-            onClick={() => {
-              onLaunchAccountChange(null);
-              closeAccountMenu();
-            }}
-          >
-            <span className="min-w-0 flex-1">
-              <span className="block font-medium">Default (machine picks)</span>
-            </span>
-            {launchAccountId == null ? <Check className="h-3 w-3 shrink-0" size={12} weight="bold" aria-hidden /> : null}
-          </button>
-          {launchAccountsError ? (
-            <div className="px-3 py-2 font-sans text-[length:calc(var(--chat-font-size)*11/14)] text-muted-fg/70">
-              <span className="block">Couldn't load accounts for this machine.</span>
-              <button
-                type="button"
-                role="menuitem"
-                className="mt-1 font-medium text-fg/80 underline-offset-2 hover:underline"
-                onClick={() => setLaunchAccountsReloadKey((key) => key + 1)}
-              >
-                Retry
-              </button>
-            </div>
-          ) : null}
-          {!launchAccountsError && launchAccountChoices.map((account) => (
-            <button
-              key={account.id}
-              type="button"
-              role="menuitemradio"
-              aria-checked={launchAccountId === account.id}
-              className="ade-chat-drawer-row flex w-full items-center gap-2 rounded-lg px-3 py-2.5 text-left font-sans text-[length:calc(var(--chat-font-size)*11/14)] text-fg/75"
-              onClick={() => {
-                onLaunchAccountChange(account.id);
-                closeAccountMenu();
-              }}
-            >
-              <span className="min-w-0 flex-1">
-                <span className="block truncate font-medium">{providerAccountDisplayName(account)}</span>
-              </span>
-              {launchAccountId === account.id ? <Check className="h-3 w-3 shrink-0" size={12} weight="bold" aria-hidden /> : null}
-            </button>
-          ))}
-        </div>
-    </ComposerAnchorMenu>
-  ) : null;
-
   const selectedLinearContextIssue = contextAttachments.find(
     (attachment): attachment is Extract<AgentChatContextAttachment, { type: "linear_issue" }> => (
       attachment.type === "linear_issue"
@@ -10527,6 +10359,7 @@ function AgentChatComposerImpl({
             cloudCodexKeyStatus={cloudCodexKeyStatus}
             cloudClaudeKeyDefault={cloudClaudeKeyDefault}
             cloudCodexKeyDefault={cloudCodexKeyDefault}
+            {...(connections ? { connections } : {})}
             value={parallelModelSlots[parallelConfiguringIndex]!.modelId}
             onChange={(next, options) =>
               onParallelSlotModelChange(parallelConfiguringIndex, next, options)}
@@ -10598,6 +10431,7 @@ function AgentChatComposerImpl({
             cloudCodexKeyStatus={cloudCodexKeyStatus}
             cloudClaudeKeyDefault={cloudClaudeKeyDefault}
             cloudCodexKeyDefault={cloudCodexKeyDefault}
+            {...(connections ? { connections } : {})}
             // The picker's own box shrinks with the slot; without this it keeps
             // the whole name's width and spills under Copilot's mid-turn
             // context chip.
@@ -10605,7 +10439,7 @@ function AgentChatComposerImpl({
             value={modelId}
             emptyLabel={modelEmptyLabel}
             onChange={onModelChange}
-            {...(activeHarnessPreset ? { activePreset: activeHarnessPreset } : {})}
+            {...(activeHarnessPreset && !(connections && isConnectionRoute(activeHarnessPresetId)) ? { activePreset: activeHarnessPreset } : {})}
             activePresetId={activeHarnessPresetId}
             openRequestKey={modelPickerOpenRequestKey}
             openRequestTarget={modelPickerOpenRequestTarget ?? null}
@@ -10699,9 +10533,9 @@ function AgentChatComposerImpl({
           chat's fallback chain mark: it says the chat is on a backup. */}
       {hideModelControls ? modelAccessory : null}
       {/* The harness a Custom pick runs in, next to the model it applies
-          to. Only a Custom pick gets one: every other model names its own
-          provider already, in the trigger beside this. */}
-      {activeHarnessPreset ? <ComposerHarnessChip harness={activeHarnessPreset.harness} /> : null}
+          to. Only a Custom pick gets one: every other model, and a saved API
+          connection, names its harness in the trigger beside this. */}
+      {activeHarnessPreset && !isConnectionRoute(activeHarnessPresetId) ? <ComposerHarnessChip harness={activeHarnessPreset.harness} /> : null}
       {/* Right of the thinking-level selector when controls are present:
           model, then how hard it thinks, then where it runs. It stays
           outside that conditional because host surfaces hide model
@@ -10716,7 +10550,7 @@ function AgentChatComposerImpl({
         />
       ) : null}
     </div>
-  ), [activeHarnessPreset, activeHarnessPresetId, adeCloudLane, composerControlsRowRef, cloudChatMode, cloudKeyScope, cloudClaudeKeyStatus, cloudCodexKeyStatus, cloudClaudeKeyDefault, cloudCodexKeyDefault, allowCliOnlyModels, availableModelIds, composerMachineName, constrainModelSelection, copilotAutoTier, copilotAutoTierPending, copilotContextTier, cursorAvailabilityMode, cursorCloudServiceTier, cursorCloudSessionActive, cursorRuntime, daybreakControl, effectiveFastTier, effortSelectionLocked, fastModeActive, fastModeAllowed, fastModeSupported, fastModeUnavailableReason, fastTier, fixedModelLabel, handleReasoningEffortPickerChange, hideModelControls, laneMove, liveContextTier, modelAccessory, listsHarnessPresets, machineChipAction, modelCatalogScopeKey, modelEmptyLabel, modelHintBridge, modelHintVisible, modelId, modelPickerOpenRequestKey, modelPickerOpenRequestTarget, modelRuntimePin, modelSelectionLocked, nativeControlPanel, offersAdeFreeModels, onSwitchToChat, adeFreeModelsBlockedInChat, modelsFromAccount, accountModels, onCopilotAutoTierChange, onCopilotContextTierChange, onCursorCloudServiceTierChange, onFastModeChange, onFastModeLocked, onModelChange, onModelPickerOpenRequestHandled, onOpenAiSettings, onOpenHarnessSettings, onParallelSlotExecutionModeChange, onParallelSlotFastModeChange, onParallelSlotModelChange, onParallelSlotReasoningChange, parallelChatMode, parallelConfiguringIndex, parallelLaunchBusy, parallelModelSlots, parallelSlotExecutionMode, parallelSlotExecutionModeOptions, providerAuthStatus, providerRuntimeMissing, reasoningEffort, reasoningEffortLoading, reasoningModelId, reasoningTiers, runtimeCatalogTick, sessionId, skipRuntimeCatalogFilter, turnActive, messageActionsControl]);
+  ), [activeHarnessPreset, activeHarnessPresetId, adeCloudLane, composerControlsRowRef, cloudChatMode, cloudKeyScope, cloudClaudeKeyStatus, cloudCodexKeyStatus, cloudClaudeKeyDefault, cloudCodexKeyDefault, connections, allowCliOnlyModels, availableModelIds, composerMachineName, constrainModelSelection, copilotAutoTier, copilotAutoTierPending, copilotContextTier, cursorAvailabilityMode, cursorCloudServiceTier, cursorCloudSessionActive, cursorRuntime, daybreakControl, effectiveFastTier, effortSelectionLocked, fastModeActive, fastModeAllowed, fastModeSupported, fastModeUnavailableReason, fastTier, fixedModelLabel, handleReasoningEffortPickerChange, hideModelControls, laneMove, liveContextTier, modelAccessory, listsHarnessPresets, machineChipAction, modelCatalogScopeKey, modelEmptyLabel, modelHintBridge, modelHintVisible, modelId, modelPickerOpenRequestKey, modelPickerOpenRequestTarget, modelRuntimePin, modelSelectionLocked, nativeControlPanel, offersAdeFreeModels, onSwitchToChat, adeFreeModelsBlockedInChat, modelsFromAccount, accountModels, onCopilotAutoTierChange, onCopilotContextTierChange, onCursorCloudServiceTierChange, onFastModeChange, onFastModeLocked, onModelChange, onModelPickerOpenRequestHandled, onOpenAiSettings, onOpenHarnessSettings, onParallelSlotExecutionModeChange, onParallelSlotFastModeChange, onParallelSlotModelChange, onParallelSlotReasoningChange, parallelChatMode, parallelConfiguringIndex, parallelLaunchBusy, parallelModelSlots, parallelSlotExecutionMode, parallelSlotExecutionModeOptions, providerAuthStatus, providerRuntimeMissing, reasoningEffort, reasoningEffortLoading, reasoningModelId, reasoningTiers, runtimeCatalogTick, sessionId, skipRuntimeCatalogFilter, turnActive, messageActionsControl]);
   const contextUsageDial = useMemo(() => (!parallelChatMode && usageViewModel ? (
 
       <ContextUsageDial
@@ -10759,11 +10593,8 @@ function AgentChatComposerImpl({
           a control that would not have rendered does not become a row. */}
       <ComposerOverflowMenu
         triggerRef={issueContextButtonRef}
-        submenuOpen={issueContextMenuOpen || accountMenuOpen}
-        onCloseSubmenus={() => {
-          closeIssueContextMenu();
-          closeAccountMenu();
-        }}
+        submenuOpen={issueContextMenuOpen}
+        onCloseSubmenus={closeIssueContextMenu}
         items={[
           ...(hasPromptHistory && !composerInputLocked ? [{
             id: "prompt-history",
@@ -10772,26 +10603,6 @@ function AgentChatComposerImpl({
             restoreFocus: false,
             onSelect: () => setPromptSearchOpen(true),
           }] : []),
-          ...(showLaunchAccountMenu
-            ? [{
-                id: "launch-account",
-                label: launchAccountsError
-                  ? "Account: Couldn't load"
-                  : selectedLaunchAccount
-                    ? `Account: ${providerAccountDisplayName(selectedLaunchAccount)}`
-                    : "Account: Default",
-                icon: <UserCircle size={14} weight={launchAccountId ? "fill" : "regular"} />,
-                active: Boolean(launchAccountId),
-                opensMenu: true,
-                expanded: accountMenuOpen,
-                onSelect: () => {
-                  if (!onLaunchAccountChange) return;
-                  setAttachmentPickerOpen(false);
-                  setIssueContextMenuOpen(false);
-                  setAccountMenuOpen((open) => !open);
-                },
-              }]
-            : []),
           {
             id: "issue-context",
             label: "Issue context",
@@ -10806,7 +10617,6 @@ function AgentChatComposerImpl({
             onSelect: () => {
               if (!canAttachIssueContext) return;
               setAttachmentPickerOpen(false);
-              setAccountMenuOpen(false);
               setIssueContextMenuOpen((open) => !open);
             },
           },
@@ -10913,7 +10723,7 @@ function AgentChatComposerImpl({
         ) : null
       ) : null}
     </>
-  ), [accountMenuOpen, addSecretOpen, appControlOpen, attachBlockedReason, busy, canAttach, canAttachIssueContext, closeAccountMenu, closeIssueContextMenu, canWakeScoutCall, codexVoiceOffered, composerInputLocked, contextAttachmentCount, cursorCloudPanelAvailable, devinCloudHandoffAvailable, devinCloudPanelAvailable, handleProjectSecretSaved, handleProjectSecretUseExisting, hasPromptHistory, hostMenuItems, iosSimulatorOpen, issueContextMenuOpen, launchAccountId, launchAccountsError, onHandoffToDevinCloud, onLaunchAccountChange, onParallelChatModeChange, onToggleAppControl, onToggleCursorCloudPanel, onToggleDevinCloudPanel, onToggleIosSimulator, openUploadPickerLatest, parallelChatMode, dictationTarget, chatRuntimePin, selectedLaunchAccount, showAppControlToggle, showIosSimulatorToggle, showLaunchAccountMenu, showParallelChatToggle, turnActive, voiceControls, voiceInputEnabled, voiceModelInstalled]);
+  ), [addSecretOpen, appControlOpen, attachBlockedReason, busy, canAttach, canAttachIssueContext, closeIssueContextMenu, canWakeScoutCall, codexVoiceOffered, composerInputLocked, contextAttachmentCount, cursorCloudPanelAvailable, devinCloudHandoffAvailable, devinCloudPanelAvailable, handleProjectSecretSaved, handleProjectSecretUseExisting, hasPromptHistory, hostMenuItems, iosSimulatorOpen, issueContextMenuOpen, onHandoffToDevinCloud, onParallelChatModeChange, onToggleAppControl, onToggleCursorCloudPanel, onToggleDevinCloudPanel, onToggleIosSimulator, openUploadPickerLatest, parallelChatMode, dictationTarget, chatRuntimePin, showAppControlToggle, showIosSimulatorToggle, showParallelChatToggle, turnActive, voiceControls, voiceInputEnabled, voiceModelInstalled]);
   // The recording's check mark is the only way to commit speech here.
   // Keep Stop available for a running agent, but never send a partial draft.
   const sendControls = useMemo(() => (turnActive ? (
@@ -11063,7 +10873,10 @@ function AgentChatComposerImpl({
       onMentionSearch={onSearchMentions}
       onPrSearch={onSearchPullRequests}
       modelOptions={modelMentionOptions}
-      modelsLoading={modelMentionsLoading}
+      modelsLoading={loadingMentionChoices}
+      retryConnections={connections?.error ? refreshConnectionPreferences : undefined}
+      machineRead={connections?.machineRead}
+      supportsConnectionRoutes={connections?.supportsConnectionRoutes}
       modelsPartialNote={modelMentionsPartial ? "This computer can't be reached right now, so some models may be missing." : null}
       recentModelIds={modelRecents}
       cloudOption={cloudEnabledForMention
@@ -11078,7 +10891,7 @@ function AgentChatComposerImpl({
       onClose={closeCommandMenu}
       onNoMatches={dismissCommandMenuNoMatch}
     />
-  ), [closeCommandMenu, cloudChipInfo.hostCloudOs, cloudChipInfo.macAvailable, cloudEnabledForMention, commandMenuAnchor, commandMenuSlashCommands, commandMenuTrigger, dismissCommandMenuNoMatch, handleCommandMenuSelectLatest, modelMentionOptions, modelMentionsLoading, modelMentionsPartial, modelRecents, onSearchAttachments, onSearchMentions, onSearchPullRequests]);
+  ), [closeCommandMenu, cloudChipInfo.hostCloudOs, cloudChipInfo.macAvailable, cloudEnabledForMention, commandMenuAnchor, commandMenuSlashCommands, commandMenuTrigger, connections?.error, connections?.machineRead, connections?.supportsConnectionRoutes, dismissCommandMenuNoMatch, handleCommandMenuSelectLatest, loadingMentionChoices, modelMentionOptions, modelMentionsPartial, modelRecents, onSearchAttachments, onSearchMentions, onSearchPullRequests]);
   // The chip's preview follows its attachment by id: a saved annotation gives
   // it a new path, and the open preview shows the new picture.
   const attachmentPreviewTarget = useMemo(() => {
@@ -11198,7 +11011,11 @@ function AgentChatComposerImpl({
         promptSearchOpen || attachments.length || pendingImageAttachments.length || contextAttachmentCount || attachError || attachNotice || (composerVisible && currentDeferredScheduleFailure) || selectedIosContext || selectedAppControlContext || selectedBuiltInBrowserContext ? (
           <div className="space-y-2 px-1 py-2">
             {promptSearchOpen ? (
-              <PromptHistorySearch entries={promptHistory} onPick={pickPromptFromSearch} onClose={closePromptSearch} />
+              <PromptHistorySearch
+                entries={promptHistory.map(entry => ({ ...entry, text: modelMentionPreview(entry.text, pickedModels).text }))}
+                onPick={(_entry, index) => pickPromptFromSearch(promptHistory[index]!, index)}
+                onClose={closePromptSearch}
+              />
             ) : null}
             {selectedBuiltInBrowserContext ? (
               <div className="relative mx-3 grid grid-cols-[72px_minmax(0,1fr)] gap-2 rounded-md border border-teal-300/12 bg-black/20 p-2 pr-6">
@@ -11768,6 +11585,7 @@ function AgentChatComposerImpl({
               return segmentNode ? (
                 <ModelChipSegmentMenu
                   anchor={segmentNode}
+                  notice={composerNoticeRef.current}
                   segment={modelChipEdit.segment}
                   options={options}
                   activeIndex={modelChipEdit.index}
@@ -12038,7 +11856,8 @@ function AgentChatComposerImpl({
                     // so typing immediately after Ctrl+V lands after the chip instead of
                     // racing a deferred frame.
                     const endsWithWhitespace = val.length > 0 && /\s/.test(val[val.length - 1]);
-                    if ((pastedSmartLink || endsWithWhitespace) && val.includes("://") && findSmartLinks(val).length > 0) {
+                    if (val.includes("@model:pick.") ||
+                      ((pastedSmartLink || endsWithWhitespace) && val.includes("://") && findSmartLinks(val).length > 0)) {
                       richPromotionCaretRef.current = cursorPos;
                       setSmartLinkEditorEnabled(true);
                     }
@@ -12489,7 +12308,6 @@ function AgentChatComposerImpl({
   return (
     <>
       {issueContextMenu}
-      {accountMenu}
       {issuePickerModals}
       {showLaunchClipboardNotice && layoutVariant !== "grid-tile" ? (
         <div className="mx-auto mb-1.5 w-full max-w-[var(--chat-column,52rem)] px-1 font-sans text-[length:calc(var(--chat-font-size)*10/14)] text-muted-fg/45">
@@ -12530,6 +12348,7 @@ function AgentChatComposerImpl({
         // `mb-0`: a parent's `space-y-*` must not widen the gap the strips close to sit on the box.
         <div className={cn("mb-0 min-w-0", composerInsetClassName)}>
           <div
+            ref={composerNoticeRef}
             data-composer-above-slot="true"
             // A slot whose parts all render nothing (an ADE Cloud lane with no change running) takes no room.
             // Its parts stack (a sign-in card above a cloud lane's card).

@@ -17,6 +17,10 @@ export type AcpToolKind =
 
 import type { CodexAccessProgram, CodexDaybreakAvailability } from "../codexDaybreak";
 import type { HarnessPreset } from "../harnessPresets";
+import { parseConnectionChange, type ConnectionHarness, type ConnectionId, type ConnectionSelection } from "../connectionPreferences";
+import { decodeConnectionRoute } from "../connectionRoute";
+import { isUuid } from "../uuid";
+import { nativeKeyProvider } from "./apiCredentials";
 import type { CodexVoicePreferences } from "../codexVoice";
 import type { ModelManifest } from "../modelManifest";
 import type { OpenCodeFastRoutes } from "../modelRegistry";
@@ -4039,6 +4043,12 @@ export type AgentChatSession = PersonalAttachmentRootsField & {
    * `presetId` in practice; both are ids into stores, never the secret.
    */
   credentialId?: string;
+  /** An explicit Google sign-in cannot resume on Agent Platform. */
+  antigravityGoogle?: true;
+  /** Revision confirmed for this session's native key or OpenCode provider. */
+  connectionKeyVersion?: string;
+  /** Explicit OpenCode login or Console plan. Generic providers use the model ID. */
+  openCodeSelection?: import("../connectionPreferences").ConnectionSelection;
   piProfileId?: string | null;
   piProviderId?: string | null;
   piModelId?: string | null;
@@ -4320,6 +4330,8 @@ export type AgentChatSessionSummary = PersonalAttachmentRootsField & {
   presetId?: string;
   /** API credential this row's session launched under, when there is one. */
   credentialId?: string;
+  connectionKeyVersion?: string;
+  openCodeSelection?: import("../connectionPreferences").ConnectionSelection;
   piProfileId?: string | null;
   piProviderId?: string | null;
   piModelId?: string | null;
@@ -4768,6 +4780,8 @@ export type AgentChatKillDroidWorkerArgs = {
 };
 
 export type AgentChatSessionCapabilities = {
+  /** Only a host that can bind a CLI handoff to the exact payer may advertise this. */
+  handoffConnectionSupport?: 1;
   supportsSubagentInspection: boolean;
   supportsSubagentControl: boolean;
   supportsReviewMode: boolean;
@@ -5400,6 +5414,10 @@ export type AgentChatPermissionPolicy = {
 export type AgentChatCreateArgs = PersonalAttachmentRootsField & {
   /** Retry, restore, or unattended work must keep the original billing route. */
   disableAutomaticApiKey?: boolean;
+  /** Revision picked for a native key here or an OpenCode API connection. */
+  connectionKeyVersion?: string;
+  /** Native OpenCode account or paid Console plan chosen for this launch. */
+  openCodeSelection?: import("../connectionPreferences").ConnectionSelection;
   /** Revision selected by a Cloud launch. Never substitute a replacement while setting up the chat. */
   cloudKeyVersion?: string;
   /** Who made the call; see `AgentChatRuntimeActor`. Absent means a person. */
@@ -5707,7 +5725,9 @@ export type AgentChatCliLaunchProvider =
  * issue through `ade linear`. The kickoff prompt is submitted to the agent on
  * launch. Provider/model/permission build the startup command server-side.
  */
-export type AgentChatLaunchCliArgs = Pick<AgentChatCreateArgs, "automationId" | "automationRunId" | "surface"> & {
+export type AgentChatLaunchCliArgs = Pick<AgentChatCreateArgs,
+  "automationId" | "automationRunId" | "surface" | "connectionKeyVersion" | "openCodeSelection" | "cloudKeyVersion" | "disableAutomaticApiKey"
+> & {
   inheritedUnattended?: true;
   /** Codex only: "ultrafast" asks for Ultrafast when Fast is on. */
   fastTier?: "ultrafast" | null;
@@ -5828,9 +5848,18 @@ export function providerSupportsCrossMachineHandoffFork(provider: string | null 
     && (CROSS_MACHINE_HANDOFF_FORK_PROVIDERS as readonly string[]).includes(provider);
 }
 
+/** A chat exists even though the host could not confirm the first dispatch. */
+export const CLI_HANDOFF_CREATED_WARNING = "The handoff created a chat. Check it in Work before sending again.";
+
 export type AgentChatHandoffArgs = Pick<AgentChatCreateArgs, "automationId" | "automationRunId" | "surface"> & {
   sourceSessionId: string;
   targetModelId: ModelId;
+  /** A person's explicit choice for this CLI handoff. Free models carry no payer. */
+  targetConnection?: ConnectionSelection & { harness: ConnectionHarness };
+  /** Reuse this UUID when retrying the same CLI handoff, including a free model. */
+  handoffRequestId?: string;
+  /** Only a direct route matching targetConnection and the unmodified raw targetModelId. */
+  targetPresetId?: string;
   mode?: "brief" | "fork";
   /**
    * Lane for the new chat. Both brief and fork handoffs may target any active
@@ -5884,6 +5913,47 @@ export type AgentChatHandoffArgs = Pick<AgentChatCreateArgs, "automationId" | "a
   acpPermissionMode?: AgentChatAcpPermissionMode;
   acpConfigSnapshot?: AgentChatAcpConfigSnapshot | null;
 };
+
+/** Validate before either transport can trim a model or drop a second payer.
+ * The destination still checks the session, machine, sign-in and live revision. */
+export function parseHandoffConnection(value: Record<string, unknown>): AgentChatHandoffArgs["targetConnection"] {
+  const { targetConnection, targetPresetId, targetModelId, sourceSessionId, handoffRequestId } = value;
+  if (targetConnection === undefined && targetPresetId === undefined && handoffRequestId === undefined) return undefined;
+  const invalid = () => new Error("Choose one account or key and its exact model for this CLI handoff.");
+  if (!isUuid(handoffRequestId) || handoffRequestId !== handoffRequestId.toLowerCase() || handoffRequestId[14] !== "4"
+    || typeof sourceSessionId !== "string" || !sourceSessionId || sourceSessionId.trim() !== sourceSessionId
+    || typeof targetModelId !== "string" || !targetModelId || targetModelId.trim() !== targetModelId
+    || (value.mode !== "brief" && value.mode !== "fork")
+    || (value.surface !== undefined && value.surface !== "work")
+    || Object.keys(value).some(key => value[key] !== undefined && ![
+      "sourceSessionId", "targetModelId", "targetConnection", "targetPresetId", "mode", "surface", "handoffRequestId",
+      "handoffNote", "reasoningEffort", "fastMode", "codexFastMode", "permissionMode", "targetLaneId",
+    ].includes(key))) throw invalid();
+  // The destination verifies a payer-free choice against its own free catalog.
+  if (targetConnection === undefined && targetPresetId === undefined) return undefined;
+  if (!targetConnection || typeof targetConnection !== "object" || Array.isArray(targetConnection)) throw invalid();
+  const choice = targetConnection as Record<string, unknown>;
+  if (Object.keys(choice).some(key => !["harness", "source", "id", "keyVersion"].includes(key))) throw invalid();
+  const parsed = parseConnectionChange({
+    kind: "default", machineKey: "__ade_cloud__", harness: choice.harness, selection: choice, forNewChats: false,
+  });
+  if (parsed?.kind !== "default") throw invalid();
+  const { harness, selection } = parsed;
+  const { id, keyVersion } = selection;
+  if (id.startsWith("api:")) {
+    const route = typeof targetPresetId === "string" && decodeConnectionRoute(targetPresetId);
+    if (!route || route.harness !== harness || `api:${route.id}` !== id
+      || route.revision !== keyVersion || route.model !== targetModelId) throw invalid();
+  } else {
+    if (targetPresetId !== undefined) throw invalid();
+    if (id.startsWith("key:")) {
+      const vendor = nativeKeyProvider(harness);
+      if (!vendor || id !== `key:${vendor}:default` || !keyVersion) throw invalid();
+    } else if (keyVersion !== undefined || !((harness === "antigravity" && id === "account:google")
+      || (harness === "copilot" && id === "account:github"))) throw invalid();
+  }
+  return { harness, ...selection };
+}
 
 export type AgentChatHandoffResult = {
   session: AgentChatSession;
@@ -6543,6 +6613,8 @@ export type AgentChatCrossMachineDestinationPreflightArgs = {
 };
 
 export type AgentChatCrossMachineDestinationPreflightResult = {
+  /** Exact direct API choice verified here, including its key revision and raw model. */
+  connectionPresetId?: string;
   providerAuthorized: boolean;
   modelAvailable: boolean;
   remoteBranchHeadSha: string | null;
@@ -8774,6 +8846,18 @@ export type AgentChatRuntimeActor =
   | { kind: "cto" };
 
 export type AgentChatUpdateSessionArgs = {
+  /**
+   * The account or saved key a person picked for this chat's destination agent.
+   * A host that cannot use exactly this one refuses the update. It never picks
+   * another payer. `keyVersion` is the key's version the person saw.
+   * A saved API connection travels as `presetId` or as an OpenCode `modelId`.
+   */
+  connection?: { id: ConnectionId; keyVersion?: string };
+  /** Explicit OpenCode account or Console plan for the full registry modelId.
+   * Console keys require the same revision here and in connectionKeyVersion. */
+  openCodeSelection?: import("../connectionPreferences").ConnectionSelection;
+  /** Revision of a saved OpenCode provider or explicitly selected Console key. */
+  connectionKeyVersion?: string;
   /** Explicit human choice of this provider's shared default API key on DAEX Cloud. */
   cloudApiKey?: "claude" | "codex";
   /** Reject a model switch if the selected Cloud key has since been replaced. */

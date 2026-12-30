@@ -1313,7 +1313,14 @@ describe("previewHarnessLaunchPlan", () => {
 });
 
 describe("resolveRouteSource — an OpenCode source on another computer", () => {
-  const source = { kind: "opencode" as const, providerId: "opencode-go" };
+  it.each(["opencode", "opencode-go", " OpenCode-Go "])("refuses legacy %s presets before reading any credential", (providerId) => {
+    const readOpenCodeSecret = vi.fn(() => null);
+    const getCredentialKey = vi.fn(() => "default-key");
+    expect(resolveRouteSource({ kind: "opencode", providerId }, { adeHome, readOpenCodeSecret, getCredentialKey })).toHaveProperty("unsupported");
+    expect(readOpenCodeSecret).not.toHaveBeenCalled();
+    expect(getCredentialKey).not.toHaveBeenCalled();
+  });
+  const source = { kind: "opencode" as const, providerId: "openrouter" };
   const login = { token: "oc-login", expiresAt: null, orgId: null, methodType: "oauth" as const };
   // A route saved where OpenCode is signed in runs where only the account's key is.
   it.each([
@@ -1324,12 +1331,12 @@ describe("resolveRouteSource — an OpenCode source on another computer", () => 
     const resolved = resolveRouteSource(source, {
       adeHome: "/unused",
       readOpenCodeSecret: () => secret,
-      getCredentialKey: (provider, credentialId) => (provider === "opencode-go" && credentialId === "default" ? key : null),
+      getCredentialKey: (provider, credentialId) => (provider === "openrouter" && credentialId === "default" ? key : null),
     });
     if (!expected) {
-      expect(resolved).toEqual({ unsupported: "OpenCode Go is not signed in to OpenCode on this machine. Sign in under Providers › OpenCode." });
+      expect(resolved).toHaveProperty("unsupported");
       return;
     }
-    expect(resolved).toMatchObject({ ...expected, sourceProvider: "opencode-go", expiresAt: null });
+    expect(resolved).toMatchObject({ ...expected, sourceProvider: "openrouter", expiresAt: null });
   });
 });

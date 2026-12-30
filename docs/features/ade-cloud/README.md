@@ -112,7 +112,8 @@ Brain (`apps/ade-cli/src/services/`):
   `cloudLaneBackup.ts`, `cloudChatMessageQueue.ts`, `cloudChatRestore.ts`
   (details in [remote runtime > On a DAEX Cloud computer](../remote-runtime/README.md#on-a-daex-cloud-computer)).
 - `account/cloudBootLaunch.ts`, `cloudBootJoin.ts`, `cloudLaunchSignInWait.ts`,
-  `cloudLaunchMessages.ts`, `cloudActivityReporter.ts`,
+  `cloudLaunchMessages.ts`, `cloudChats/cloudChatMessageQueue.ts`,
+  `cloudChats/cloudChatRestore.ts`, `cloudActivityReporter.ts`,
   `cloudHeadlessApproval.ts`, `brainCloudRunnerRelease.ts` (starts the brain's one
   `cloudRunnerRelease.ts`).
 - `github/cloudGitIdentity.ts`, `github/cliGitTokenClient.ts`; `apps/ade-cli/src/cliCloudStatus.ts`,
@@ -126,7 +127,7 @@ private Cloudflare Artifacts Git hosting and serverless publish; `surveys/`
 (`analytics.ts`, `contract.ts`, `routes.ts`, `store.ts`) for account-synced
 Desktop and Web surveys.
 
-Server (`apps/account-directory/src/cloud/`): `routes.ts`, `bootstrap.ts`, `store.ts`,
+Server (`apps/account-directory/src/cloud/`): `routes.ts`, `apiConnections.ts`, `bootstrap.ts`, `store.ts`,
 `plans.ts`, `credits.ts`, `phones.ts`, `billing.ts`, `cron.ts`, `cronReconcile.ts`,
 `adoptedActionAnalytics.ts`, `provider.ts`
 (the only code that knows Agent 37's API), `contract.ts`, `chats.ts`,
@@ -141,7 +142,8 @@ Server (`apps/account-directory/src/cloud/`): `routes.ts`, `bootstrap.ts`, `stor
 `gravityCards.ts`, `adPrice.ts`, `adProof.ts`, `gravityAd.ts`, `runnerComputers.ts`, `owedDeletes.ts`, and the `sponsored*.ts` files.
 
 Shared: `apps/desktop/src/shared/adeCloud.ts`, `adeCloud/` (binding, chat queue,
-account calls), `cloudApiClient.ts` (typed fetch client), `cloudTiers.ts` (the
+account calls), `cloudConnectionRoute.ts` (launch and billing checks),
+`cloudApiClient.ts` (typed fetch client), `cloudTiers.ts` (the
 size model every surface reads), `cloudMentions.ts` (`@cloud:linux`,
 `@cloud:linux?size=<tier>`, `@cloud:mac`),
 `cloudLaneLaunch.ts`, `cloudSignIns.ts`, `cloudDiskGrowRules.ts`, `cloudMoveFit.ts`,
@@ -689,11 +691,11 @@ continues in the same row. The host checks the provider route again. A Claude
 or ChatGPT/Codex subscription requires a CLI session on DAEX Cloud, even for a
 saved chat. A continue never picks a saved API key on its own (the Cloud-chat
 setting does not apply to a restore or a continue).
-For supported routes, Claude, Codex and OpenCode chats and Claude Code and
-Codex CLIs restore a native capsule (`forkCapsules.ts`); other providers replay
-the saved transcript. A capsule is used only when it covers the saved
-transcript's newest turn (`capsuleOlderThanTranscript`); an older capsule, or one
-that cannot be read, replays the transcript instead. The new computer moves the saved copy to its machine key
+Claude, Codex and OpenCode chats restore a native capsule (`forkCapsules.ts`)
+when it covers the saved transcript’s newest turn (`capsuleOlderThanTranscript`).
+Other chats replay the saved transcript. A Claude Code or Codex CLI requires
+a current conversation capsule. A saved terminal screen cannot recover the
+conversation. The new computer moves the saved copy to its machine key
 (`POST /cloud/chats/:m/:c/move`, `/cloud/sessions/:m/:s/move`). One continue
 launch per lane and chat (`cloud_launches_continue`); a second send joins it.
 When a live computer already has the lane (a cancelled continue whose computer
@@ -761,6 +763,31 @@ is `cloudChatFreeDefaultModelId` in `apps/desktop/src/shared/freeModels.ts`
   or the CLI runs the model it names, and never sees the sheet; neither do a
   queued message or a saved chat that is continued.
 
+### API connections on DAEX Cloud
+
+A draft switched from a personal computer to DAEX Cloud asks for the key
+again. To set a default, the person confirms the provider’s billing for
+that agent across all Cloud computers. The composer resolves an API
+connection default to a specific connection revision and compatible model
+before launch. A remembered picker tab alone grants no billing permission.
+Only the native Anthropic, OpenAI and Gemini keys have a separate
+`useForCloudChats` policy for launches without a chosen route.
+
+- `cloudLaunchConnection` checks the launch and nested controls agree.
+  `routes.ts` checks the saved revision, HTTPS endpoint, Cloud scope, agent,
+  mode and model against account metadata before allocation and on retry.
+  New launches also require the connection to be enabled for that agent on
+  Cloud. Localhost and Copilot CLI connections are refused. A retry or a
+  sign-in screen cannot replace the selected connection with another.
+- A saved direct route travels as `connectionPresetId` on a continuation
+  or queued message. The server derives it from the saved chat or CLI
+  and rejects a replacement from the sender. The destination
+  checks the session before delivery and verifies the exact vault entry.
+  A mismatch stops the send. Continuing skips only the new-session switch.
+- Configure [account connections](../onboarding-and-settings/README.md#account-api-connections)
+  without waking a computer. See [agent routing](../chat/agent-routing.md#api-connections)
+  for formats and the limits on native OpenCode selections.
+
 ### Claude and Codex subscriptions on DAEX Cloud: CLI only
 
 A Claude subscription (Claude Code) or a ChatGPT/Codex subscription runs on DAEX
@@ -776,13 +803,11 @@ chat to an API route by itself.
 |---|---|---|
 | Claude Code or Codex CLI on the person's plan | CLI session on the cloud computer | Signs in through the private terminal (`claude auth login`, or `codex login --device-auth`), on that computer only. The plan's own limits apply. |
 | Saved native key (Anthropic, OpenAI, Gemini) | Chat or CLI | Provider bills API use separately. Saving a key never picks it for a launch or a Scout. Pick a key for a specific chat or turn on **Use this key for new Cloud chats** (off by default, per key). |
+| Account API connection | Chat or supported CLI | The picker supplies a specific model and key revision. API use is billed by the selected provider. |
 | Other model (DAEX Free Model, OpenCode Zen free model, another provider) | Chat | Free models follow the consent rules in [A new chat with nothing signed in](#a-new-chat-with-nothing-signed-in). |
 | Run locally + Cloud | Chat stays on the person's computer | Only the work (tools) offloads to a cloud computer. Pick it from the recovery strip. |
 
-A Codex SDK chat on DAEX Cloud runs on a saved OpenAI API key only when the person
-picks that key or turns on its Cloud-chat setting. Cloud computer time uses
-credits on every route, except a size that uses none, such as Small
-([Plans, credits and sizes](#plans-credits-and-sizes)).
+[Cloud computer time](#plans-credits-and-sizes) is billed separately from API use.
 
 **Eligibility: manual vs automatic**
 
@@ -803,8 +828,7 @@ credits on every route, except a size that uses none, such as Small
 - **The sign-in step's "Start with … instead"** moves a launch to a free model
   only when the person clicks it (`POST /cloud/launches/:id/free-model`).
 - **Saved native keys (`useForCloudChats`).** A saved OpenAI, Anthropic or Gemini
-  key is available on DAEX Cloud only where that is allowed, and no saved key is
-  projected to every computer. **Use this key for new Cloud chats** is a separate
+  key must include DAEX Cloud in its scope. **Use this key for new Cloud chats** is a separate
   setting per key, off by default, even for a key saved earlier. Its effect is
   limited to a fresh interactive Cloud chat that DAEX starts without a chosen
   route. When enabled, the key takes precedence over a plan sign-in for that
@@ -848,9 +872,11 @@ credits on every route, except a size that uses none, such as Small
 
 **Fork or replay on continue**
 
-- A CLI or chat with a native capsule (Claude, Codex and OpenCode chats; Claude
-  Code and Codex CLIs) resumes its provider history only when the capsule covers
-  the newest saved turn. Otherwise it replays the saved transcript.
+- Claude, Codex and OpenCode chats replay the transcript if the capsule is
+  missing or stale. Claude Code and Codex CLIs stop instead. The capsule must
+  match `cliHistoryRevision` or, for old saves, cover the screen’s last activity.
+  For a direct CLI route, its capsule and saved route must agree on the key,
+  agent and model before the destination can resume it.
 - A CLI for a provider without a capsule (OpenCode, and any other) starts fresh.
   It gets an info line, and the person's message is its first prompt.
 - Between computers, a fork moves provider-native data only for providers that

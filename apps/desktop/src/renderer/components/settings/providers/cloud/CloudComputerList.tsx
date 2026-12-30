@@ -11,7 +11,6 @@ import { THIS_MACHINE_ID } from "../../../../../shared/machineIdentity";
 import { machineScopePin } from "../../../../../shared/machineScope";
 import type { OpenProjectBinding } from "../../../../../shared/types";
 import { isProviderInstanceProvider, providerAccountCanTakeChats, type ProviderInstanceProvider } from "../../../../../shared/types/providerInstances";
-import { DAEX_CLOUD_WHERE_KEY } from "../../../../../shared/whereScope";
 import { useTicker } from "../../../../lib/ticker";
 import { invalidateAiDiscoveryCache } from "../../../../lib/aiDiscoveryCache";
 import { connectMachine } from "../../../../lib/machineConnect";
@@ -24,18 +23,16 @@ import { useCloudMachines } from "../../../remoteTargets/useCloudMachines";
 import { showToast } from "../../../app/toast/toastStore";
 import { AnchoredMenu } from "../../../ui/AnchoredMenu";
 import { confirmDialog } from "../../../ui/dialog/confirm";
-import { Banner } from "../../../ui/notice/Banner";
 import { useMenuKeys } from "../../../ui/useMenuKeys";
 import { dashLanes, removedReasonText, STATE_LABEL, type DashLane } from "../../cloudDashboard/cloudDashboardModel";
-import { ProviderPanel } from "../../providerSectionPrimitives";
 import { settingsMachineScope, SettingsMachineScopeProvider, type SettingsMachineScope } from "../../SettingsMachineScope";
 import { AntigravityAccounts, antigravityLoginSummary, antigravityMethodOf } from "../accounts/AntigravityAccounts";
-import { AddApiKeyButton, ApiKeyAccountCard, ApiKeySuggestionCard, useApiKeySheet, useKeySuggestion } from "../accounts/ApiKeyAccountCard";
 import { MachineAccountsView, useMachineAccounts, useMachineProviderKeys } from "../accounts/ProviderAccountsPanel";
 import { useAntigravitySignIn } from "../accounts/useAntigravitySignIn";
 import { ComputerMenuItem } from "../computers/ComputerMenus";
 import { CLOUD_COMPUTER_PLACE, KeyPlaceProvider, type ProviderKeyState } from "../keys/useAccountProviderKeys";
 import type { MachineFirstSettingsProvider } from "../providerPageModel";
+import { CloudProviderKeys } from "./CloudProviderKeys";
 import { CloudProviderSignInSheet, wakeUsesCredits } from "./CloudProviderSignInSheet";
 
 /** On other tabs (`selected` false) only the count beside "DAEX Cloud" is needed: no clock, and no read of lanes that have no computer. */
@@ -149,8 +146,6 @@ export function CloudComputerList({ provider, label, lanes, keys, onLanePin }: P
   const [autoStartKey, setAutoStartKey] = useState<string | null>(null);
   const [wakingKey, setWakingKey] = useState<string | null>(null);
   const [cloudSignInMachine, setCloudSignInMachine] = useState<CloudMachine | null>(null);
-  const keySheet = useApiKeySheet(keys, BRAND.CLOUD_NAME);
-  const suggestion = useKeySuggestion(keys, provider, DAEX_CLOUD_WHERE_KEY);
   if (!lanes.enabled) return <div className="kit-card ade-pv-machine-note">{ADE_CLOUD_SIGNED_OUT_SENTENCE}</div>;
 
   const canWakeToSignIn = (lane: DashLane) => isAntigravity
@@ -235,20 +230,7 @@ export function CloudComputerList({ provider, label, lanes, keys, onLanePin }: P
   return (
     <div className="ade-pv-cloud-lanes">
       {/* Only the key every cloud computer shares. An account is signed in on one computer, so accounts are in its row below. */}
-      <ProviderPanel title={`${BRAND.CLOUD_NAME} API key`} bodyStyle={{ gap: 10 }} actions={<AddApiKeyButton keys={keys} offered={suggestion.shown} onOpen={keySheet.open} />}>
-        {keys.error ? (
-          <Banner layout="inline" model={{
-            id: "cloud-key-read", tone: "warning", title: keys.error,
-            actions: [keys.cloudReplacementId || keys.personalCloudAccess
-              ? { label: "Cloud key settings", variant: "secondary", onClick: keySheet.replace }
-              : { label: "Try again", variant: "secondary", onClick: () => void keys.reload() }],
-          }} />
-        ) : null}
-        <ApiKeyAccountCard keys={keys} inUse={keys.saved?.useForCloudChats === true} onSelect={null} onManage={keySheet.open} onReplace={keySheet.replace} />
-        {suggestion.shown ? <ApiKeySuggestionCard keys={keys} onDismiss={suggestion.dismiss} placeName={BRAND.CLOUD_NAME} onManage={keySheet.open} /> : null}
-        {keys.loading ? <p role="status">Checking for a saved key…</p>
-          : !keys.error && !keys.saved?.here && !suggestion.shown ? <p>Add a key to make it available on every cloud computer. New chats don't start on it unless you turn that on.</p> : null}
-      </ProviderPanel>
+      <CloudProviderKeys keys={keys} />
 
       <header className="ade-pv-lanes-head">
         <h3>Cloud computers</h3>
@@ -273,7 +255,6 @@ export function CloudComputerList({ provider, label, lanes, keys, onLanePin }: P
         <LaneGroup title={`Sleeping computers (${asleep.length})`} startOpen={awake.length === 0 && asleep.length <= 3}>{asleep.map(row)}</LaneGroup>
       ) : null}
       {gone.length ? <LaneGroup title={`Other cloud lanes (${gone.length})`} startOpen={false}>{gone.map(row)}</LaneGroup> : null}
-      {keySheet.element}
       {cloudSignInMachine ? (
         <CloudProviderSignInSheet
           key={`antigravity:${cloudSignInMachine.instanceId}`}

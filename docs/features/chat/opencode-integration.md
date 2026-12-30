@@ -211,7 +211,9 @@ Facts below marked "2.4.2" were checked on 2.4.2 and not re-measured.
 - OpenCode keeps every login in its `credential` table and uses one per provider
   machine-wide. A new login becomes active; `credential.activate` switches for
   every running chat's next request. While any OpenCode login exists for a
-  provider, DAEX's own API key for it is not used.
+  native provider, the shared server uses that login. Choosing an individual
+  login or paid Console plan for one session is blocked until the native
+  bridge can enforce it. Free Zen models remain available.
 - Settings → provider → **Accounts** (`ai.opencodeAccounts`,
   `opencodeAccountActivate`, `…Rename`, `…Remove`; all pinned to the page's
   machine). No secret leaves SQLite.
@@ -260,6 +262,14 @@ tool that changes a session's working directory exists only behind the
 
 ## Custom providers
 
+[Account API connections](../onboarding-and-settings/README.md#account-api-connections)
+get separate `daex-<uuid>` providers in the generated configuration.
+`openCodeApiConnections.ts` includes only models from connections scoped
+to this machine with OpenCode enabled. A linked native key requires a fresh
+vault read even when the connection is cached. Account model discovery works
+on the web through the account directory.
+
+The project endpoint editor uses a separate path.
 **Load models** (`keys/ProviderModelsField.tsx`, `ai.loadProviderModels`,
 `ai/providerModelList.ts`) lists the models of the provider's server, so nobody
 types every name. The page machine's brain asks `<endpoint>/models` and nothing

@@ -30,6 +30,7 @@ files are listed in the provider docs; renderer chat files in
 
 | Path | Role |
 |---|---|
+| `main/services/chat/sessionConnectionAdmission.ts`, `trackedCliSelection.ts` | [API connections](agent-routing.md#api-connections), new-session switches and saved key revisions. |
 | `main/services/chat/agentChatService.ts` | The chat service: sessions, runtimes for every provider, turns, steers, pending input, handoff, persistence, scheduled work, spawns. Very large; search by symbol. |
 | `shared/types/chat.ts` | All chat types and many single-sourced tables (`ACTIVE_TURN_DISPATCH_MODES`, stop support, notice copy). |
 | `shared/ipc.ts`, `main/services/ipc/registerIpc.ts`, `preload/preload.ts` | `ade.agentChat.*` channels, arg validation, the renderer API (pinned calls). |
@@ -257,7 +258,8 @@ capabilities with no 55% thread wipes, no repo-write lockout, and no 30-wake cap
   (or `daex new chat --mode cli --machine cloud …`). Start one only with the person's
   consent, and say which billing applies first: the subscription's limits, or a saved
   key on that computer. A chat or Scout is never started on a subscription there. For a
-  chat, use an API key the person picked or turned on for Cloud chats, or another model.
+  chat, use a key the person chose for that work or another model. The default
+  for new personal Cloud chats does not apply to workers.
   Read `cloudChat` in `daex providers status --text` first (`cli_only` means CLI only).
   Never copy a sign-in to a cloud computer. Antigravity's Google sign-in is separate and
   works in its own Chat.
@@ -447,9 +449,10 @@ failure remains inspectable in the work log.
 - **Continuity recovery:** a resume failure never silently replaces the saved
   thread. DAEX classifies it and emits a `continuity_recovery` notice
   (`ChatContinuityRecoveryCard`); a `thread_missing` thread is rebuilt once from
-  the conversation. When another process keeps a Codex thread's writer lock,
-  DAEX first tries to continue on a fork of the existing thread. If the fork
-  cannot be used, DAEX rebuilds from the conversation. A project CTO with a
+  the conversation. When a Codex writer lock blocks resume, DAEX asks
+  [its own app-servers](agent-routing.md#one-app-server-for-many-codex-chats)
+  to release the thread. If the lock persists, DAEX tries to fork the thread,
+  then rebuilds from the conversation if the fork fails. A project CTO with a
   recovery notice can start a fresh provider thread in its existing chat. If
   an earlier recovery moved it to another chat, its next send starts that
   fresh thread. Schedules paused by an earlier recovery can be resumed from

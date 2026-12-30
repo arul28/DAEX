@@ -187,6 +187,13 @@ account travels by email and is kept only when the destination has the same
 signed-in email. A `cross_machine_handoff_route` line says which sign-in the
 chat uses there. The modal can queue the move for the end of the turn.
 
+A chat on a [direct API connection](../chat/agent-routing.md#api-connections)
+must keep the exact agent, model and key revision. The source binds these to
+the approval, queue and retry via `connectionPresetId`. The destination must
+confirm that same route and model at preflight. A changed choice needs a new
+move. Ordinary handoff refuses a direct CLI route or a pinned OpenCode
+sign-in or Console plan. Cloud recovery uses its own saved rows.
+
 ## Batch moves
 
 `daex chat move --to <name> <session>…` (or `--all`) moves chats with their
@@ -289,9 +296,11 @@ own machine key, holds uploads, then restores under the **same** id:
 | OpenCode | Fork capsule (`session.import`) | Starts fresh |
 | Every other provider | Replays the saved transcript | Starts fresh |
 
-A fork capsule is used only when it covers the saved transcript's newest turn
-(`capsuleOlderThanTranscript`); an older one, or one that cannot be read, falls
-back to replay. Subscription rules for these routes:
+A chat replays its saved transcript if a capsule is unreadable or older than
+the newest turn (`capsuleOlderThanTranscript`). Claude Code and Codex CLIs
+require a current capsule (`assertCliHistoryCurrent`). Restoring a CLI with a
+direct API connection also requires the saved route and capsule to agree.
+See the subscription rules in
 [Claude and Codex subscriptions on DAEX Cloud](../ade-cloud/README.md#claude-and-codex-subscriptions-on-daex-cloud-cli-only).
 
 A replayed transcript is written once (`restoreSavedCloudChat`); a fresh CLI gets

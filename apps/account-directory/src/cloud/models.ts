@@ -1,6 +1,7 @@
 import { ADE_FREE_MODELS, adeFreeModelById, callerKnowsAdeFreeModel } from "../../../desktop/src/shared/adeFreeModels";
 import { freeModelEntry, getFreeModelDefaultIds, pickFreeDefaultModelId } from "../../../desktop/src/shared/freeModels";
 import { modelOnlyRunsInOpenCode } from "../../../desktop/src/shared/harnessRoutes";
+import { needsCloudConsoleKey } from "../../../desktop/src/shared/cloudConnectionRoute";
 import {
   FREE_MODEL_FALLBACK_DEFAULT_ID,
   MODEL_PROVIDER_GROUPS,
@@ -76,11 +77,10 @@ function versionTag(text: string): string {
   return hash.toString(16).padStart(8, "0");
 }
 
-/** An OpenCode model of the snapshot. `name` and `efforts` are missing when the snapshot is from before `listings`. */
+/** A live OpenCode listing from the registry snapshot. */
 type OpenCodeModel = { id: string; name?: string; efforts?: string[] };
 type OpenCodeModels = { go: OpenCodeModel[]; zen: OpenCodeModel[] };
 
-/** One source's models as rows. A snapshot from before `listings` gives only ids: their names are then made from the ids. */
 function openCodeDescriptors(source: "opencode-go" | "opencode", models: readonly OpenCodeModel[]): ModelDescriptor[] {
   return models.flatMap((model) => {
     const known = getModelById(encodeOpenCodeRegistryId(source, model.id));
@@ -101,9 +101,8 @@ const isFreeZenModel = (model: OpenCodeModel): boolean => modelOnlyRunsInOpenCod
 /**
  * Paid / subscription OpenCode models from the newest models.dev snapshot:
  * OpenCode Go (`opencode-go/*`) and paid OpenCode Zen (`opencode/*`, non-free).
- * Carried `opencode.ai` logins run both on DAEX Cloud computers, so web,
- * desktop and iPhone pickers can offer them before any computer exists. A
- * `-fast` model stays a row of its own, as a running OpenCode lists it.
+ * Go always requires a Console key, even for model IDs ending in `-free`.
+ * Listing a model does not establish the person's access to either plan.
  */
 function openCodePaidDescriptors({ go, zen }: OpenCodeModels): ModelDescriptor[] {
   return [
@@ -141,9 +140,12 @@ function buildCatalog(openCode: OpenCodeModels, freeRows: FreeRows): CloudModelC
   for (const provider of MODEL_PROVIDER_GROUPS) {
     const row = CLOUD_REMOTE_SIGN_IN.find((entry) => entry.provider === provider);
     if (!row) continue;
-    const descriptors = listModelDescriptorsForProvider(provider).filter((descriptor) => !descriptor.deprecated && !isLocal(descriptor));
+    // Only live listings below can introduce Console models, even on a warm worker.
+    const bundled = (descriptor: ModelDescriptor) => !descriptor.deprecated && !isLocal(descriptor)
+      && !needsCloudConsoleKey(provider, descriptor.id);
+    const descriptors = listModelDescriptorsForProvider(provider).filter(bundled);
     const fallback = getDefaultModelDescriptor(provider);
-    const usableFallback = fallback && !isLocal(fallback) ? fallback : null;
+    const usableFallback = fallback && bundled(fallback) ? fallback : null;
     // A provider whose list is its CLI's (Cursor, Droid) still offers the model a chat there starts with.
     if (usableFallback && !descriptors.some((descriptor) => descriptor.id === usableFallback.id)) descriptors.unshift(usableFallback);
     if (provider === "opencode") {
@@ -187,13 +189,9 @@ export function resetCloudModelCatalogCache(): void {
 async function openCodeSnapshotModels(env: CloudDb): Promise<OpenCodeModels | null> {
   try {
     const snapshot = await readNewestSnapshot(env.DB);
-    const modelsOf = (channel: "opencode-go" | "opencode"): OpenCodeModel[] => {
-      const listing = snapshot?.listings?.[channel];
-      return listing
-        ? Object.entries(listing).map(([id, { name, efforts }]) => ({ id, name, efforts }))
-        // A snapshot from before `listings`: every model with a price, also the ones OpenCode stopped selling.
-        : Object.keys(snapshot?.prices[channel] ?? {}).map((id) => ({ id }));
-    };
+    // Prices include retired models. A missing channel has no verified listings.
+    const modelsOf = (channel: "opencode-go" | "opencode"): OpenCodeModel[] =>
+      Object.entries(snapshot?.listings?.[channel] ?? {}).map(([id, { name, efforts }]) => ({ id, name, efforts }));
     return { go: modelsOf("opencode-go"), zen: modelsOf("opencode") };
   } catch (error) {
     reportCloudFailure("cloud.models.snapshot_unreadable", { message: error instanceof Error ? error.message : "unknown" });

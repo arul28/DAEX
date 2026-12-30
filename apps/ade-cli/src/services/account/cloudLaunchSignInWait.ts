@@ -15,6 +15,7 @@ import path from "node:path";
 
 import type {
   CloudLaunchRecord,
+  CloudSendConnection,
   CloudLaunchSignIn,
   CloudLaunchStage,
   CloudRemoteSignInStatus,
@@ -34,8 +35,15 @@ import { cliPresetGateReason } from "../../../../desktop/src/shared/harnessPrese
 import { DEFAULT_API_CREDENTIAL_ID } from "../../../../desktop/src/shared/types/apiCredentials";
 import { defaultProviderInstanceId } from "../../../../desktop/src/shared/types/providerInstances";
 import type { DetectedAuth } from "../../../../desktop/src/main/services/ai/authDetector";
+import type { SessionConnection } from "../../../../desktop/src/main/services/chat/sessionConnectionAdmission";
 import { cloudSignInSpec } from "../../../../desktop/src/shared/cloudSignIns";
 import { isFreeModelId } from "../../../../desktop/src/shared/freeModels";
+import { decodeOpenCodeRegistryId } from "../../../../desktop/src/shared/opencodeProviders";
+import { decodeConnectionRoute, isConnectionRoute, isOpenCodeConnectionModel, savedOpenCodeConnection } from "../../../../desktop/src/shared/connectionRoute";
+import { expectedErrorKind } from "../../../../desktop/src/shared/expectedError";
+import { CLOUD_CONNECTION_MISMATCH, cloudConsoleSelection, needsCloudConsoleKey, sameConsoleSelection } from "../../../../desktop/src/shared/cloudConnectionRoute";
+import type { CliSessionRoute } from "../../../../desktop/src/shared/cliSessionRoute";
+import type { ConnectionSelection } from "../../../../desktop/src/shared/connectionPreferences";
 import { withTimeout } from "../../../../desktop/src/main/services/shared/withTimeout";
 import { cliOnlySubscriptionSentence } from "../../../../desktop/src/shared/cloudSignIns";
 export { cliOnlySubscriptionSentence } from "../../../../desktop/src/shared/cloudSignIns";
@@ -80,6 +88,9 @@ function cliOnlySubscriptionRefusal(provider: string): InvalidRoute {
  * `model` is the chat's model: a free one (OpenCode Zen's, or an ADE Free Model) needs no sign-in.
  */
 export type LaunchRoute = {
+  openCodeSelection?: ConnectionSelection;
+  connectionKeyVersion?: string;
+  continuing?: boolean;
   preferApiKey?: boolean;
   presetId?: string | null;
   credentialId?: string | null;
@@ -96,6 +107,61 @@ export type ProviderReady = (provider: string, options?: LaunchRoute & {
   /** Distinguish an independently selected key from the token left by a failed Google login. */
   onAntigravityKeyReady?: () => void;
 }) => Promise<ProviderReadiness>;
+export type CloudConnectionReaders = {
+  chatRoute: (projectId: string, sessionId: string) => Promise<({
+    provider: string; modelId?: string | null; model?: string | null;
+  } & Pick<LaunchRoute, "presetId" | "credentialId" | "instanceId" | "openCodeSelection" | "connectionKeyVersion">) | null>;
+  cliRoute?: (projectId: string, sessionId: string) => Promise<CliSessionRoute | undefined>;
+};
+
+/** A launch follow-up and an offline send must still reach the selected payer after any wait. */
+export async function verifyCloudSendConnection(readers: CloudConnectionReaders | undefined, providerReady: ProviderReady | undefined,
+  message: CloudSendConnection, projectId: string, chatId: string, cli: boolean): Promise<void> {
+  const presetId = message.connectionPresetId;
+  const choice = message.openCodeSelection;
+  if (presetId === undefined && choice === undefined && message.connectionKeyVersion === undefined) {
+    const current = cli ? await readers?.cliRoute?.(projectId, chatId) : await readers?.chatRoute(projectId, chatId);
+    if ((cli && current?.connectionKeyVersion !== undefined) || current?.openCodeSelection
+      || isOpenCodeConnectionModel(message.modelId) || isOpenCodeConnectionModel(current?.model)
+      || (current && "modelId" in current && isOpenCodeConnectionModel(current.modelId))
+      || isConnectionRoute(current?.presetId) || isConnectionRoute(message.settings?.presetId)) {
+      throw new Error(CLOUD_CONNECTION_MISMATCH);
+    }
+    return;
+  }
+  const route = decodeConnectionRoute(presetId);
+  const model = message.modelId;
+  if (!model || !message.provider
+    || (message.settings?.presetId !== undefined && (message.settings.presetId ?? undefined) !== presetId)
+    || (message.targetKind === "cli") !== cli) throw new Error(CLOUD_CONNECTION_MISMATCH);
+  if (choice) {
+    if (presetId !== undefined || message.provider !== "opencode") throw new Error(CLOUD_CONNECTION_MISMATCH);
+    cloudConsoleSelection(choice, message.connectionKeyVersion, model);
+  } else if (message.provider === "opencode" && presetId === undefined && choice === undefined) {
+    if (!savedOpenCodeConnection(model, message.connectionKeyVersion)) throw new Error(CLOUD_CONNECTION_MISMATCH);
+  } else if (!route || route.harness !== message.provider || route.model !== model || (cli && route.harness === "copilot")
+    || choice !== undefined || message.connectionKeyVersion !== undefined) {
+    throw new Error(CLOUD_CONNECTION_MISMATCH);
+  }
+  const ready = await providerReady?.(message.provider, {
+    cli, fresh: true, model, presetId, continuing: true,
+    openCodeSelection: choice, connectionKeyVersion: message.connectionKeyVersion,
+  });
+  if (ready !== "ready") throw new Error(typeof ready === "object" ? ready.error : CLOUD_CONNECTION_MISMATCH);
+  // Re-read after the idle wait, downloads and vault pull, immediately before delivery.
+  if (cli) {
+    const current = await readers?.cliRoute?.(projectId, chatId);
+    if (!current || current.requiresLocalKey || current.presetId !== presetId || current.credentialId
+      || !sameConsoleSelection(current.openCodeSelection, choice) || current.connectionKeyVersion !== message.connectionKeyVersion
+      || current.model !== model) throw new Error(CLOUD_CONNECTION_MISMATCH);
+  } else {
+    const current = await readers?.chatRoute(projectId, chatId);
+    if (!current || (current.presetId ?? undefined) !== presetId || current.provider !== message.provider || (current.modelId ?? current.model) !== model
+      || !sameConsoleSelection(current.openCodeSelection, choice) || current.connectionKeyVersion !== message.connectionKeyVersion
+      || current.instanceId || current.credentialId) throw new Error(CLOUD_CONNECTION_MISMATCH);
+  }
+}
+
 type DetectAuth = (options: { force: boolean; skipCliAuthProbe: true }) => Promise<DetectedAuth[]>;
 /**
  * Each agent CLI's sign-in as read from disk and the environment, whether
@@ -144,29 +210,39 @@ function hasCarriedPiSignIn(env: NodeJS.ProcessEnv, logger?: WarnLogger): boolea
   return Boolean(auth && Object.keys(auth).length > 0);
 }
 
-async function hasCarriedOpenCodeSignIn(env: NodeJS.ProcessEnv, logger?: WarnLogger): Promise<boolean> {
-  if (env !== process.env && !env.ADE_HOME?.trim() && !env.DAEX_HOME?.trim() && !envHomeDir(env)) return false;
-  try {
-    const { readOpenCodeSignedInProviderIds, resolveAdeOpenCodeDbPath } = await import(
-      "../../../../desktop/src/main/services/opencode/openCodeCredentials"
-    );
-    return readOpenCodeSignedInProviderIds(resolveAdeOpenCodeDbPath(env)).length > 0;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
-      logger?.warn("cloud_sign_in.opencode_read_failed", { error: errorText(error) });
-    }
-    return false;
-  }
-}
-
 const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
+function connectionFailure(error: unknown): InvalidRoute {
+  return { kind: "failed", error: expectedErrorKind(error) && error instanceof Error
+    ? error.message : "DAEX couldn't verify this API connection. Check the key and model in Providers." };
+}
+
 /** Dry-run the same route that the chat or tracked terminal will materialize. */
-async function launchPlan(provider: string, route: LaunchRoute) {
+async function launchPlan(provider: string, route: LaunchRoute & { model?: string | null }) {
   const gate = route.cli && cliPresetGateReason(provider);
   if (gate) return { status: "unsupported" as const, unsupported: gate };
+  const continuing = route.continuing === true;
+  const input: SessionConnection = {
+    provider, mode: route.cli ? "cli" : "chat", model: route.model ?? null,
+    presetId: route.presetId,
+    ...(route.credentialId ? { credentialId: route.credentialId } : {}),
+    ...(route.instanceId ? { instanceId: route.instanceId } : {}),
+  };
+  const { assertNewSessionConnection, sessionHarnessSelection, requireDirectConnectionPlan } = await import(
+    "../../../../desktop/src/main/services/chat/sessionConnectionAdmission"
+  );
+  const { prepareHarnessLaunch } = await import("../../../../desktop/src/main/services/chat/harnessLaunchPrepare");
   const { resolveLaunchBrain } = await import("../../../../desktop/src/main/services/chat/harnessPresetLaunch");
-  const plan = resolveLaunchBrain({ provider, ...route }, { writeConfig: false });
+  const selection = sessionHarnessSelection(input);
+  const direct = decodeConnectionRoute(selection.presetId);
+  // A clone can outlive the server's revision and preference checks. An
+  // existing session keeps its payer even if disabled for new sessions.
+  const recheck = direct && !continuing ? await assertNewSessionConnection(input) : undefined;
+  // Preparation can invalidate a warm plan. Always resolve anew, including on wake.
+  await prepareHarnessLaunch(selection);
+  recheck?.();
+  const plan = resolveLaunchBrain(selection, { writeConfig: false });
+  if (direct) return requireDirectConnectionPlan(direct, plan);
   if (plan?.status === "unsupported" && plan.reasonCode === "proxy-not-ready") {
     // The project registers its proxy starter after clone, before the real launch.
     return { status: "ready" as const, instanceId: null };
@@ -191,6 +267,52 @@ export function createProviderReady(
   logger?: WarnLogger,
 ): ProviderReady {
   return async (provider, options) => {
+    if (options?.openCodeSelection !== undefined || options?.connectionKeyVersion !== undefined) {
+      if (provider !== "opencode" || !options.model || !options.connectionKeyVersion || options.presetId
+        || options.credentialId || options.instanceId || options.cloudKeyVersion !== undefined || options.preferApiKey) {
+        return { kind: "failed", error: CLOUD_CONNECTION_MISMATCH };
+      }
+      try {
+        const model = options.model;
+        const keyVersion = options.connectionKeyVersion;
+        const openCodeSelection = options.openCodeSelection === undefined ? undefined
+          : cloudConsoleSelection(options.openCodeSelection, keyVersion, model);
+        const selection: SessionConnection = {
+          provider, mode: options.cli ? "cli" : "chat", modelId: model, model, openCodeSelection, keyVersion,
+        };
+        const { assertOpeningKey, assertNewSessionConnection } = await import("../../../../desktop/src/main/services/chat/sessionConnectionAdmission");
+        if (options.continuing) {
+          // Recheck the saved revision and runtime's per-session binding
+          // without applying a switch that governs only new chats.
+          await assertOpeningKey(selection, keyVersion);
+        } else {
+          const check = await assertNewSessionConnection(selection);
+          check();
+        }
+        return "ready";
+      } catch (error) {
+        return connectionFailure(error);
+      }
+    }
+    if (needsCloudConsoleKey(provider, options?.model)) {
+      return { kind: "failed", error: "Choose a Console key and plan in OpenCode before continuing." };
+    }
+    if (options && isConnectionRoute(options.presetId)) {
+      const direct = decodeConnectionRoute(options.presetId);
+      if (!direct || direct.harness !== provider || direct.model !== options.model || options.credentialId
+        || options.instanceId || options.cloudKeyVersion !== undefined || options.preferApiKey || (options.cli && provider === "copilot")) {
+        return { kind: "failed", error: CLOUD_CONNECTION_MISMATCH };
+      }
+      // Direct keys are never candidates for subscription sign-in or the
+      // legacy proxy-ready exception. Refresh the scoped vault and dry-run
+      // the exact harness plan before pronouncing it ready.
+      try {
+        const plan = await launchPlan(provider, options);
+        return plan.status === "ready" ? "ready" : { kind: "failed", error: plan.unsupported };
+      } catch (error) {
+        return connectionFailure(error);
+      }
+    }
     let instanceId = options?.instanceId?.trim();
     const native = nativeKeyProvider(provider);
     const selected = options?.credentialId?.trim();
@@ -290,7 +412,7 @@ export function createProviderReady(
       if (stored?.source === "store" && !stored.baseUrl
         && (!native || stored.keyVersion === key?.keyVersion)
         && (native ? cloudProviderKeyEligible(stored, explicit) : providerKeyEligible(stored, explicit))
-        && (await launchPlan(provider, { cli: options.cli, credentialId: stored.credentialId })).status === "ready") {
+        && (await launchPlan(provider, { cli: options.cli, model: options.model, credentialId: stored.credentialId })).status === "ready") {
         options.useStoredKey(stored.credentialId);
         return true;
       }
@@ -355,8 +477,12 @@ export function createProviderReady(
       return spec && isBaseTarget && loginEnv[spec.env]?.trim() ? "ready" : "missing";
     }
     if (blocked) return refusal;
-    if (await tryStoredKey()) return "ready";
-    if (spec && isBaseTarget && env[spec.env]?.trim()) {
+    // A registry model already names its provider. A machine-wide key or
+    // a login for another provider cannot satisfy that choice.
+    const openCodeSource = provider === "opencode" && options?.model
+      ? decodeOpenCodeRegistryId(options.model)?.openCodeProviderId : undefined;
+    if (!openCodeSource && await tryStoredKey()) return "ready";
+    if (spec && isBaseTarget && (!openCodeSource || openCodeSource === spec.id) && env[spec.env]?.trim()) {
       return "ready";
     }
     // An agent CLI not downloaded yet: its sign-in on disk (a shared one, a saved key) still reads.
@@ -366,10 +492,11 @@ export function createProviderReady(
       if (status) return !status.authenticated ? "missing" : status.verified ? "ready" : "unknown";
     }
     const auth = await detectAuth({ force: options?.fresh === true, skipCliAuthProbe: true });
-    // The standard OpenCode and Pi routes can also use a carried login.
+    // OpenCode sign-ins stay on their own computer. Only Pi uses a carried login.
     if (row?.accountSignIn === "openrouter") {
-      if (auth.some((entry) => entry.type === "api-key" || entry.type === "openrouter")) return "ready";
-      if (provider === "opencode" && (await hasCarriedOpenCodeSignIn(env, logger))) return "ready";
+      if (auth.some(entry => entry.type === "api-key"
+        ? !openCodeSource || entry.provider === openCodeSource
+        : entry.type === "openrouter" && (!openCodeSource || openCodeSource === "openrouter"))) return "ready";
       if (provider === "pi" && hasCarriedPiSignIn(env, logger)) return "ready";
       return "missing";
     }
@@ -529,6 +656,16 @@ export async function waitForSignIn(
   const { logger } = deps;
   const meta = hooks.logMeta;
   const providerReady = deps.providerReady;
+  if (isConnectionRoute(hooks.route?.presetId?.trim()) || hooks.route?.openCodeSelection !== undefined
+    || hooks.route?.connectionKeyVersion !== undefined) {
+    // A subscription or the Cloud default can never repair a missing direct key.
+    const state = await providerReady?.(provider, {
+      ...hooks.route, fresh: true, model, useStoredKey: undefined,
+    }).catch(connectionFailure);
+    if (state === "ready") return { kind: "ready", waited: false };
+    if (state && typeof state !== "string") return state;
+    return connectionFailure(undefined);
+  }
   if (!providerReady) return { kind: "ready", waited: false };
   // An initial unknown lets the chat try authentication itself. Only the
   // native terminal providers require positive evidence before showing a card.

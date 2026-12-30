@@ -19,7 +19,7 @@ import "./cloudChatRecovery.css";
 
 export type CloudChatRecoveryProvider = "codex" | "claude";
 export type CloudChatRecoveryReason = "cli-only" | "rejected" | "sign-in";
-export type CloudChatRecoveryKeyAction = "add" | "use" | "enable" | "replace" | "review" | "manage";
+export type CloudChatRecoveryKeyAction = "add" | "use" | "enable" | "replace" | "review" | "manage" | "off";
 export type CloudChatRecoveryAccount = { id: string; label: string; disabledReason?: string };
 
 export type CloudChatRecoveryProps = {
@@ -236,6 +236,7 @@ function recoveryWords(
 const KEY_LABEL: Record<CloudChatRecoveryKeyAction, string> = {
   add: "Add API key",
   use: "Use API key",
+  off: "Turn on key in Settings",
   enable: "Manage API key",
   replace: "Replace API key",
   review: "Manage API key",
@@ -264,9 +265,11 @@ export function CloudChatRecovery({
   const keyWay: CloudWay | null = onKey ? {
     id: "key",
     label: KEY_LABEL[keyAction ?? "use"],
-    hint: `${keyAction === "enable" ? `Your saved key isn’t on for ${BRAND.CLOUD_NAME}. ` : ""}${keyBilling(provider)}`,
+    hint: keyAction === "off"
+      ? `Turn on this key for ${BRAND.CLOUD_NAME} in Providers before switching to it.`
+      : `${keyAction === "enable" ? `Your saved key isn’t on for ${BRAND.CLOUD_NAME}. ` : ""}${keyBilling(provider)}`,
     icon: <Key aria-hidden />,
-    opensDialog: keyAction !== undefined && keyAction !== "use",
+    opensDialog: keyAction !== undefined && keyAction !== "use" && keyAction !== "off",
     run: onKey,
   } : null;
   const localWay: CloudWay | null = onLocal ? {

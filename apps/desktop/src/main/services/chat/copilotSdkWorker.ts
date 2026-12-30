@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type * as CopilotSdk from "@microsoft/copilot-sdk";
 import type {
   CopilotSdkMcpAppsRequest,
@@ -44,17 +44,38 @@ let client: Client | null = null;
 
 /** The named connection a Custom provider's sessions route through. Cannot contain `/`. */
 const CUSTOM_PROVIDER_NAME = "ade-route";
-type CustomRoute = { provider: CopilotSdk.NamedProviderConfig; model?: CopilotSdk.ProviderModelConfig };
+type CustomRoute = {
+  provider: CopilotSdk.NamedProviderConfig;
+  requestedModel?: string;
+  model?: CopilotSdk.ProviderModelConfig;
+};
 /**
  * A Custom provider's endpoint for this runtime's sessions, from the
  * `COPILOT_PROVIDER_*` env its preset set (harnessRouteLaunch.ts). The Copilot
  * CLI reads those itself; the SDK runtime does not (it still asks for a GitHub
  * login), so every session it creates or resumes names the provider instead.
  * SDK 2 takes a named connection plus a model definition that owns the
- * limits; CAPI is switched off so the route never falls back to GitHub's
- * models, and the connection is the default for the route's bare model name.
+ * limits. CAPI is switched off so the route never falls back to GitHub's models.
  */
 let customRoute: CustomRoute | undefined;
+
+// The SDK reserves `provider/id` for selection. Give vendor paths a stable
+// local id across resumes, keeping the full, case-sensitive API name on the wire.
+function providerLocalModelId(model: string): string {
+  const prefix = `${CUSTOM_PROVIDER_NAME}/`;
+  const local = model.startsWith(prefix) ? model.slice(prefix.length) : model;
+  if (local && !local.includes("/")) return local;
+  return `model-${createHash("sha256").update(model).digest("hex").slice(0, 24)}`;
+}
+
+function sdkModelSelection(requested: string): string {
+  if (!customRoute?.model) return requested;
+  const selector = `${customRoute.model.provider}/${customRoute.model.id}`;
+  if (requested !== customRoute.requestedModel && requested !== customRoute.model.wireModel && requested !== selector) {
+    throw new Error("The selected model does not match this Copilot connection.");
+  }
+  return selector;
+}
 
 function customRouteFromEnv(env: Record<string, string | undefined>): CustomRoute | undefined {
   const baseUrl = env.COPILOT_PROVIDER_BASE_URL?.trim();
@@ -73,9 +94,11 @@ function customRouteFromEnv(env: Record<string, string | undefined>): CustomRout
       ...(type !== "anthropic" ? { wireApi: env.COPILOT_PROVIDER_WIRE_API === "responses" ? "responses" as const : "completions" as const } : {}),
     },
     ...(modelId ? {
+      requestedModel: modelId,
       model: {
         provider: CUSTOM_PROVIDER_NAME,
-        id: modelId,
+        id: providerLocalModelId(modelId),
+        ...(modelId.includes("/") ? { name: modelId } : {}),
         ...(wireModel ? { wireModel } : {}),
         ...(Number.isFinite(maxPrompt) && maxPrompt > 0 ? { maxPromptTokens: maxPrompt } : {}),
         ...(Number.isFinite(maxOutput) && maxOutput > 0 ? { maxOutputTokens: maxOutput } : {}),
@@ -348,11 +371,12 @@ async function applyPermissionMode(session: Session, chatId: string, level: stri
  * the session and a chat opened once on a route must not keep it.
  */
 function sessionRouting(config: CopilotSdkSessionConfig, resume: boolean): Pick<SessionOptions, "model" | "inference" | "github"> {
-  const selected = config.model && config.model !== "auto" ? config.model : undefined;
   if (customRoute) {
+    // Only an omitted model can use the route's own choice. A provider can
+    // have a literal "auto" model, independent of GitHub's Auto routing.
+    const requested = config.model ?? customRoute.requestedModel;
     return {
-      // With CAPI off the runtime needs a model named; the route's own is the fallback.
-      model: selected ?? customRoute.model?.id,
+      model: requested === undefined ? undefined : sdkModelSelection(requested),
       inference: {
         providers: [customRoute.provider],
         models: customRoute.model ? [customRoute.model] : [],
@@ -368,6 +392,7 @@ function sessionRouting(config: CopilotSdkSessionConfig, resume: boolean): Pick<
   // model at all is the account's default model (Claude Sonnet 5.5 on a live
   // Enterprise seat, runtime 1.0.120), not Auto, and a later tier switch
   // then fails ("requires the selected model to be `auto`").
+  const selected = config.model && config.model !== "auto" ? config.model : undefined;
   const auto = !selected;
   const fusionTier = auto ? copilotFusionTierOf(config.autoTier) : null;
   const capi: CopilotSdk.CapiSessionOptions = {
@@ -525,7 +550,7 @@ async function initialize(payload: CopilotSdkWorkerInit): Promise<unknown> {
       env: withDaexEnvAliases(Object.fromEntries(Object.entries(payload.baseEnv).filter((entry): entry is [string, string] => typeof entry[1] === "string"))),
       baseDirectory: payload.baseDirectory,
     }),
-    github: { useLoggedInUser: true },
+    github: { useLoggedInUser: !customRoute },
     observability: { logLevel: "error" },
   });
   try {
@@ -651,12 +676,13 @@ async function dispatch(req: CopilotSdkWorkerRequest): Promise<unknown> {
     const session = requireSession(req.payload.chatId);
     const effort = reasoningEffort(req.payload.reasoningEffort);
     // Auto on a Fusion tier is `setModel("fusion", { fusionTier })`.
-    const auto = req.payload.model === "auto";
+    const auto = !customRoute?.model && req.payload.model === "auto";
     const fusionTier = auto ? copilotFusionTierOf(req.payload.autoTier) : null;
+    const selection = sdkModelSelection(fusionTier ? "fusion" : req.payload.model);
     if (mayHaveCompactedHistory.has(session) && !req.payload.compactionDecision) {
       return { needsConfirmation: true };
     }
-    const result = await session.switchModel(fusionTier ? "fusion" : req.payload.model, {
+    const result = await session.switchModel(selection, {
       ...(req.payload.compactionDecision ? { compactionDecision: req.payload.compactionDecision } : {}),
       ...(effort ? { reasoningEffort: effort } : {}),
       ...(req.payload.contextTier ? { contextTier: req.payload.contextTier } : {}),

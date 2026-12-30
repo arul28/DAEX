@@ -4324,11 +4324,12 @@ function isMockChatToolType(toolType: unknown): boolean {
 
 function inferMockChatProvider(
   session: any,
-): "claude" | "codex" | "copilot" | "cursor" | "droid" | "muse" | "opencode" {
+): "antigravity" | "claude" | "codex" | "copilot" | "cursor" | "droid" | "muse" | "opencode" {
   const metadataProvider = String(session?.resumeMetadata?.provider ?? "")
     .trim()
     .toLowerCase();
   if (
+    metadataProvider === "antigravity" ||
     metadataProvider === "claude" ||
     metadataProvider === "codex" ||
     metadataProvider === "copilot" ||
@@ -4342,6 +4343,7 @@ function inferMockChatProvider(
   const toolType = String(session?.toolType ?? "")
     .trim()
     .toLowerCase();
+  if (toolType.startsWith("antigravity")) return "antigravity";
   if (toolType.startsWith("claude")) return "claude";
   if (toolType.startsWith("codex")) return "codex";
   if (toolType === "cursor" || toolType.startsWith("cursor")) return "cursor";
@@ -6126,6 +6128,12 @@ function mockCloudLaneRows(): { lanes: any[]; sessions: any[] } {
   const session = template
     ? { ...template, id: "cloud-chat-1", chatSessionId: "cloud-chat-1", laneId: lane.id, laneName: lane.name, title: "Checkout redesign", status: "running", runtimeState: "idle", endedAt: null, currentTurnStartedAt: null }
     : null;
+  // With mockCloudLaneMachine, exercise switching from Google sign-in to
+  // a Codex key or CLI on an already running Cloud computer.
+  if (session && browserMockFlag("mockCloudGemini")) {
+    session.toolType = "antigravity-chat";
+    session.resumeMetadata = { provider: "antigravity", model: "gemini-4-neon", modelId: "antigravity/gemini-4-neon", acpPermissionMode: "yolo", permissionMode: "full-auto" };
+  }
   return { lanes: [lane], sessions: session ? [session] : [] };
 }
 
@@ -6267,8 +6275,9 @@ function latestMockDoneEvent(events: any[]): any | null {
 }
 
 function fallbackMockModelForProvider(
-  provider: "claude" | "codex" | "copilot" | "cursor" | "droid" | "muse" | "opencode",
+  provider: ReturnType<typeof inferMockChatProvider>,
 ): string {
+  if (provider === "antigravity") return "gemini-4-neon";
   if (provider === "claude") return "sonnet";
   if (provider === "copilot") return "auto";
   if (provider === "codex") return DEFAULT_BROWSER_MOCK_CODEX_MODEL;
@@ -6279,8 +6288,9 @@ function fallbackMockModelForProvider(
 }
 
 function fallbackMockModelIdForProvider(
-  provider: "claude" | "codex" | "copilot" | "cursor" | "droid" | "muse" | "opencode",
+  provider: ReturnType<typeof inferMockChatProvider>,
 ): string {
+  if (provider === "antigravity") return "antigravity/gemini-4-neon";
   if (provider === "claude") return DEFAULT_BROWSER_MOCK_CLAUDE_MODEL;
   if (provider === "copilot") return "github-copilot/auto";
   if (provider === "codex") return DEFAULT_BROWSER_MOCK_CODEX_MODEL;
@@ -6466,6 +6476,7 @@ function mockAgentChatSummaryFromSession(session: any): any | null {
     fastMode: (session.resumeMetadata?.fastMode ?? session.resumeMetadata?.codexFastMode) === true,
     executionMode: session.resumeMetadata?.executionMode ?? null,
     permissionMode: session.resumeMetadata?.permissionMode ?? null,
+    acpPermissionMode: session.resumeMetadata?.acpPermissionMode ?? undefined,
     interactionMode: session.resumeMetadata?.interactionMode ?? null,
     claudePermissionMode:
       session.resumeMetadata?.claudePermissionMode ?? undefined,
@@ -6516,8 +6527,10 @@ function mockAgentChatSummaryFromSession(session: any): any | null {
   };
 }
 
-function listMockAgentChatSummaries(args: any = {}): any[] {
-  let rows = MOCK_SESSIONS.map(mockAgentChatSummaryFromSession).filter(
+function listMockAgentChatSummaries(args: any = {}, binding?: any): any[] {
+  const sessions = isMockCloudLaneBinding(binding) || (BROWSER_MOCK_CLOUD_LANE_MACHINE && args.laneId === "cloud-lane-checkout")
+    ? mockCloudLaneRows().sessions : MOCK_SESSIONS;
+  let rows = sessions.map(mockAgentChatSummaryFromSession).filter(
     (session): session is any => Boolean(session),
   );
   if (typeof args?.laneId === "string" && args.laneId.trim()) {
@@ -12370,7 +12383,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
     },
     agentChat: {
       codex: { listVoices: async () => ({ voices: ["cove", "juniper", "maple"], selected: null }) },
-      list: async (args: any = {}) => listMockAgentChatSummaries(args),
+      list: async (args: any = {}, binding?: any) => listMockAgentChatSummaries(args, binding),
       listDeleted: async (args: any = {}) => listMockDeletedChats(args),
       getDeletedDetail: async (args: any) => mockDeletedChatDetail(args),
       reopenDeleted: async (args: any) => reopenMockDeletedChat(args),
@@ -12395,7 +12408,8 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
             lastOutputPreview: null,
           };
         }
-        const session = MOCK_SESSIONS.find((row) => row.id === sessionId);
+        const session = BROWSER_MOCK_CLOUD_LANE_MACHINE && sessionId === "cloud-chat-1"
+          ? mockCloudLaneRows().sessions[0] : MOCK_SESSIONS.find((row) => row.id === sessionId);
         return mockAgentChatSummaryFromSession(session) ?? null;
       },
       listPendingInputs: async ({ sessionId }: { sessionId: string }) => {

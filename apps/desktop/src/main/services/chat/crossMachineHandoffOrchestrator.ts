@@ -50,6 +50,7 @@ import { gitRemoteIdentity } from "../github/githubSshAlias";
 import { crossMachineMoveLock, MovedAwayChatError } from "../../../shared/crossMachineMoveLock";
 import { rememberMovedParentWakeToken } from "./externalChats";
 import { getModelById, resolveModelAlias, resolveProviderGroupForModel } from "../../../shared/modelRegistry";
+import { decodeConnectionRoute, isConnectionRoute } from "../../../shared/connectionRoute";
 import {
   downgradeFamilyForProvider,
   GENERIC_BY_LEVEL,
@@ -143,6 +144,8 @@ export type CrossMachineHandoffPersisted = {
 };
 
 export type CrossMachineHandoffRequest = AgentChatCrossMachineTargetConfig & {
+  /** Bind an approval, a queued move and its retries to the original API key revision. */
+  connectionPresetId?: string;
   machine: string;
   mode: "brief" | "fork";
   continuationPrompt: string | null;
@@ -176,8 +179,22 @@ function assertCliKeepsModel(source: CrossMachineHandoffSource, requested?: stri
   throw new AdeExpectedError("Moving a CLI session keeps its model. Move it first, then change the model in the CLI.", "user");
 }
 
+function moveConnection(source: CrossMachineHandoffSource, targetModelId: string) {
+  if (!isConnectionRoute(source.presetId)) return null;
+  const direct = decodeConnectionRoute(source.presetId);
+  if (!direct || direct.model !== targetModelId || direct.harness !== source.provider
+    || (source.modelId != null && source.modelId !== direct.model)
+    || source.credentialId || source.instanceId || source.cliToolType
+    || source.openCodeSelection !== undefined || source.connectionKeyVersion !== undefined) {
+    throw new AdeExpectedError("This move must keep the chat's API key, harness and model together.", "user");
+  }
+  return direct;
+}
+
 export type CrossMachineHandoffSource = {
   presetId?: string | null;
+  openCodeSelection?: import("../../../shared/connectionPreferences").ConnectionSelection;
+  connectionKeyVersion?: string;
   credentialId?: string | null;
   instanceId?: string | null;
   inheritedUnattended?: true;
@@ -362,10 +379,15 @@ export function crossMachineMoveEndedNotice(record: AgentChatCrossMachineHandoff
 export function crossMachineAgentTargetPermissions(
   sourceLevel: string | null | undefined,
   targetModelId: string,
+  connectionPresetId?: string,
 ): { fields: Partial<AgentChatCrossMachineTargetConfig>; label: string } {
-  const descriptor = getModelById(targetModelId) ?? resolveModelAlias(targetModelId);
-  if (!descriptor) throw new Error(`${BRAND.NAME} doesn't know the model "${targetModelId}". Pick another model.`);
-  const provider = resolveProviderGroupForModel(descriptor);
+  const direct = decodeConnectionRoute(connectionPresetId);
+  if (isConnectionRoute(connectionPresetId) && direct?.model !== targetModelId) {
+    throw new AdeExpectedError("This move must keep the chat's API key, harness and model together.", "user");
+  }
+  const descriptor = direct ? null : getModelById(targetModelId) ?? resolveModelAlias(targetModelId);
+  const provider = direct?.harness ?? (descriptor && resolveProviderGroupForModel(descriptor));
+  if (!provider) throw new Error(`${BRAND.NAME} doesn't know the model "${targetModelId}". Pick another model.`);
   // The source reads an unreadable posture as `ask` (sessionPermissionLevel).
   const level: PermissionLevel = isPermissionLevel(sourceLevel) ? sourceLevel : "ask";
   let applied = resolvePermissionLevel(level, downgradeFamilyForProvider(provider)).level;
@@ -783,11 +805,12 @@ export function createCrossMachineHandoffOrchestrator(deps: CrossMachineHandoffO
     assertCliKeepsModel(source, args.targetModelId);
     const targetModelId = args.targetModelId?.trim() || source.modelId?.trim();
     if (!targetModelId) throw new Error("Pick the model the other machine should continue with.");
+    const connectionPresetId = moveConnection(source, targetModelId) ? source.presetId! : undefined;
     // An agent's move never chooses its own permissions (whatever the caller
     // passed is dropped): it runs at the source chat's level, in the target
     // provider's words, so moving a chat can never widen what its agent may do.
     const agentPermissions = isAgent
-      ? crossMachineAgentTargetPermissions(source.permissionLevel, targetModelId)
+      ? crossMachineAgentTargetPermissions(source.permissionLevel, targetModelId, connectionPresetId)
       : null;
     const machine = await resolveMachine(args.machine ?? "");
     const includeChanges = args.includeChanges === true;
@@ -863,6 +886,7 @@ export function createCrossMachineHandoffOrchestrator(deps: CrossMachineHandoffO
       },
       request: {
         ...target,
+        ...(connectionPresetId ? { connectionPresetId } : {}),
         targetModelId,
         machine: machine.machineKey,
         mode: args.mode === "fork" ? "fork" : "brief",
@@ -1031,7 +1055,13 @@ export function createCrossMachineHandoffOrchestrator(deps: CrossMachineHandoffO
       timeoutMs: PREFLIGHT_TIMEOUT_MS,
       ...(input.preview ? {} : { wake: true }),
     });
-    return decodeCrossMachineDestinationPreflightResult(unwrapActionResult(response.result));
+    const result = decodeCrossMachineDestinationPreflightResult(unwrapActionResult(response.result));
+    const preset = input.args.targetPresetId;
+    if (typeof preset === "string" && isConnectionRoute(preset) && !result.blockingErrors.length
+      && (result.connectionPresetId !== preset || !result.providerAuthorized || !result.modelAvailable)) {
+      result.blockingErrors.push(`The other computer couldn't verify the selected API key. Update ${BRAND.NAME} there and check the key before moving this chat.`);
+    }
+    return result;
   };
 
   const preflightDestination = async (
@@ -1185,7 +1215,7 @@ export function createCrossMachineHandoffOrchestrator(deps: CrossMachineHandoffO
             deps.notifyPerson?.(sessionId, waiting.record, deps.getSource(sessionId)?.title ?? null);
             return;
           }
-          const applied = crossMachineAgentTargetPermissions(level, persisted.request.targetModelId);
+          const applied = crossMachineAgentTargetPermissions(level, persisted.request.targetModelId, persisted.request.connectionPresetId);
           persisted = write(
             sessionId,
             {
@@ -1213,6 +1243,11 @@ export function createCrossMachineHandoffOrchestrator(deps: CrossMachineHandoffO
             : {}),
           ...(persisted.request.batchMove ? { batchMove: persisted.request.batchMove } : {}),
         });
+        const choice = fresh.capsule.route?.presetId;
+        if ((isConnectionRoute(choice) || persisted.request.connectionPresetId)
+          && (fresh.capsule.route?.dropped || choice !== persisted.request.connectionPresetId)) {
+          throw new AdeExpectedError("The chat's API key changed. Check the selection and start a new move.", "user");
+        }
         persisted = checkpoint(sessionId, persisted, "prepared");
         await preflightDestination(transport, persisted, fresh);
         persisted = checkpoint(sessionId, persisted, "destination_ready");
@@ -1543,8 +1578,8 @@ export function createCrossMachineHandoffOrchestrator(deps: CrossMachineHandoffO
       throw new Error("This chat's lane is not on a branch with a commit, so it can't move.");
     }
     const target = getModelById(targetModelId) ?? resolveModelAlias(targetModelId);
-    const keepRoute = target && resolveProviderGroupForModel(target) === source.provider
-      && (!source.presetId || target.id === source.modelId);
+    const keepRoute = moveConnection(source, targetModelId) || (target && resolveProviderGroupForModel(target) === source.provider
+      && (!source.presetId || target.id === source.modelId));
     const preflight = await callPreflight(transport, {
       machine: machine.machineKey,
       originUrl: inspection.originUrl,

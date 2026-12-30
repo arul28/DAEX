@@ -158,7 +158,7 @@ describe("restoreCloudChat for a chat", () => {
     failFirst: boolean,
     preflightChat?: CloudChatRestoreDeps["preflightChat"],
     settings?: CloudChatRowSettings,
-    source?: { inheritedUnattended?: true },
+    source?: { inheritedUnattended?: true; provider?: string },
   ) => {
     const capsuleBytes = gzipSync(Buffer.from(JSON.stringify({
       v: 1,
@@ -171,7 +171,7 @@ describe("restoreCloudChat for a chat", () => {
     const api = {
       savedChat: async ({ machineKey }: { machineKey: string }) => (machineKey === state.copyAt
         ? {
-            chat: { chatId: "c1", machineKey, settings, lastSeq: 2, provider: "claude", model: "claude-sonnet", title: "Footer", forkedFrom: machineKey === "key-new" ? { machineKey: "key-old", chatId: "c1" } : null },
+            chat: { chatId: "c1", machineKey, settings, lastSeq: 2, provider: source?.provider ?? "claude", model: settings?.modelId ?? "claude-sonnet", title: "Footer", forkedFrom: machineKey === "key-new" ? { machineKey: "key-old", chatId: "c1" } : null },
             parts: [{ seq: 1, text: transcript }], hasMore: false, nextBefore: null,
           }
         : null),
@@ -180,7 +180,7 @@ describe("restoreCloudChat for a chat", () => {
       moveSavedChat: async (from: string, _chatId: string, move: { toMachineKey: string; keepCapsule?: boolean }) => {
         steps.push(`move ${from} -> ${move.toMachineKey}${move.keepCapsule ? ", capsule kept" : ""}`);
         state.copyAt = move.toMachineKey;
-        return { moved: true, chat: { lastSeq: 2 } };
+        return { moved: true, chat: { lastSeq: 2, settings, provider: source?.provider ?? "claude" } };
       },
       deleteCapsule: async (machineKey: string) => {
         steps.push(`delete capsule ${machineKey}`);
@@ -206,8 +206,29 @@ describe("restoreCloudChat for a chat", () => {
       release: () => {},
     } satisfies CloudChatRestoreDeps;
     const args = { fromMachineKey: "key-old", chatId: "c1", laneId: "lane-1", modelId: null, prompt: "Go on.", clientMessageId: "m1", kind: "chat" as const };
-    return { steps, state, restores, run: (modelId: string | null = null, credentialId?: string) => restoreCloudChat(deps, { ...args, modelId, credentialId }) };
+    return { steps, state, restores, run: (modelId: string | null = null, credentialId?: string, connectionKeyVersion?: string) =>
+      restoreCloudChat(deps, { ...args, modelId, credentialId, connectionKeyVersion }) };
   };
+
+  it("restores a generic OpenCode chat only with the original key and a host that confirms it on every attempt", async () => {
+    const modelId = "opencode/daex-11111111-1111-4111-8111-111111111111/vendor%2Fmodel";
+    const settings = { modelId, connectionKeyVersion: "r1" };
+    let checked: typeof settings | undefined;
+    const chat = setup(undefined, true, async () => checked, settings, { provider: "opencode" });
+    const restore = () => chat.run(modelId, undefined, "r1");
+    await expect(restore()).rejects.toThrow();
+    checked = settings;
+    await expect(chat.run(modelId)).rejects.toThrow();
+    await expect(chat.run(modelId, undefined, "r2")).rejects.toThrow();
+    expect(chat.steps).toEqual([]);
+    await expect(restore()).rejects.toThrow("could not be made");
+    checked = { ...settings, connectionKeyVersion: "r2" };
+    await expect(restore()).rejects.toThrow();
+    expect(chat.restores).toHaveLength(1);
+    checked = settings;
+    await expect(restore()).resolves.toMatchObject({ restoredWith: "replay" });
+    expect(chat.restores[1]).toMatchObject({ ...settings, capsule: null });
+  });
 
   it.each(["current", "stale", "missing"])("keeps agent provenance but drops a different provider's key on restore with a %s capsule", async freshness => {
     const checked = vi.fn(async () => {});

@@ -49,7 +49,7 @@ function matchesConnections(catalog: CloudModelCatalog, rows: readonly ApiConnec
   const models = catalog.providers.find(p => p.provider === "opencode")?.models ?? [];
   const cached = new Map(models.filter(m => m.id.startsWith("opencode/daex-")).map(m => [m.id, m]));
   for (const row of rows) {
-    if (!whereAllowsMachine(row.where, null, true)) continue;
+    if (row.openCodeConsole || !whereAllowsMachine(row.where, null, true) || (row.harnesses && !row.harnesses.includes("opencode"))) continue;
     for (const model of row.models) {
       const id = encodeOpenCodeRegistryId("daex-" + row.id, model);
       const item = cached.get(id);

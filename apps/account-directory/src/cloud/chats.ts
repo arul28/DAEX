@@ -176,7 +176,7 @@ const SUMMARY_LIMITS: Record<RowTextKey, number> = {
   status: 40,
   toolType: 40,
   provider: 60,
-  model: 200,
+  model: 300,
   projectKey: 300,
   projectId: 160,
   projectRoot: 1000,
@@ -231,7 +231,7 @@ function readRowInput(value: unknown): CloudChatRowInput | null {
     ...((saysNone && record.parentChatId === null) || (parentChatId && ROW_ID.test(parentChatId)) ? { parentChatId } : {}),
     ...((saysNone && record.spawnKind === null) || (spawnKind && /^[a-z][a-z0-9_-]{0,39}$/.test(spawnKind)) ? { spawnKind } : {}),
     // Settings that don't check out are left out, never a refused part.
-    settings: cloudChatRowSettingsOf(record.settings),
+    settings: cloudChatRowSettingsOf(record.settings, record),
     // Not a `#rrggbb` hex: null, never a refused part.
     laneColor: cloudLaneColorOf(record.laneColor),
     ...(typeof record.pinned === "boolean" ? { pinned: record.pinned } : {}),
@@ -756,7 +756,7 @@ export function rowToJson(row: CopyRow, summary: Record<string, unknown> | null)
     toolType: text(summary?.toolType),
     provider: text(summary?.provider),
     model: text(summary?.model),
-    settings: cloudChatRowSettingsOf(summary?.settings),
+    settings: cloudChatRowSettingsOf(summary?.settings, summary),
     laneColor: cloudLaneColorOf(summary?.laneColor),
     lastActivityAt: row.last_activity_at != null ? new Date(row.last_activity_at).toISOString() : null,
     // A Lead stays open: a mark an older app left on it is not told to anyone.

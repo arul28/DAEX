@@ -16,11 +16,12 @@ import { cloudMacCliGuidance, isAdeCloudComputer, laneForNewWork } from "../adeC
 import type { createPtyService } from "../pty/ptyService";
 import { awaitCliProviderLogin } from "../providerLogins/providerLoginHooks";
 import { resolveProviderInstanceForLaunch } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
-import { harnessPreflightEnv, resolveTrackedCliPreset } from "./harnessPresetLaunch";
+import { harnessPreflightEnv } from "./harnessPresetLaunch";
 import { readPresetLaunchTarget } from "./chatLaunchRoute";
 import { clampEffortToLadder, type HarnessPresetBody } from "../../../shared/harnessPresets";
 import { resolveMachineAdeDir } from "../../../../../ade-cli/src/services/projects/machineLayout";
-import { prepareHarnessLaunch } from "./harnessLaunchPrepare";
+import { admitNewCliConnection, prepareTrackedCliPreset, trackedCliSelection } from "./trackedCliSelection";
+import { isConnectionRoute } from "../../../shared/connectionRoute";
 import { resolveCodexComputerUseMcpConfig } from "../../utils/codexComputerUse";
 import { resolveTrackedCliUserMcp } from "../mcp/trackedCliUserMcp";
 import { markFeatureFound } from "../onboarding/featureFound";
@@ -146,14 +147,18 @@ async function startCli(
   // undefined tool type/title (a silent misclassification or a cryptic DB error).
   // "shell" is a launch profile but not an agent provider, so reject it too.
   const providerKey = String(provider);
-  assertCliModelAllowed(arg.model);
   if (!isLaunchProfile(providerKey) || providerKey === "shell") {
     throw new Error(`agentChat.launchCli: unsupported provider '${providerKey}'.`);
   }
   // On a cloud computer, the account's sign-in for this provider is written
   // before the CLI starts (P5 §4.4). On a person's own computer this checks the
   // base login; non-base accounts run below.
-  await awaitCliProviderLogin(providerKey, { event: "agentChat.launchCli.provider_login", logger: deps.logger });
+  const selection = trackedCliSelection(arg);
+  assertCliModelAllowed(selection.model);
+  const direct = isConnectionRoute(selection.presetId);
+  if (!direct && !selection.openCodeSelection && !selection.connectionKeyVersion && !selection.cloudKeyVersion) {
+    await awaitCliProviderLogin(providerKey, { event: "agentChat.launchCli.provider_login", logger: deps.logger });
+  }
   const kickoffPrompt =
     typeof arg?.kickoffPrompt === "string" ? arg.kickoffPrompt : "";
   const native = arg.nativeChat;
@@ -187,15 +192,7 @@ async function startCli(
   // (Droid AGI, Devin Ask). Raw action args are checked here, not trusted.
   const nativeModes = trackedCliNativeModes(provider, arg);
 
-  await prepareHarnessLaunch({
-    provider: providerKey,
-    presetId: arg.presetId ?? null,
-    credentialId: arg.credentialId ?? null,
-  });
-  const trackedPreset = resolveTrackedCliPreset(providerKey, {
-    presetId: arg.presetId ?? null,
-    credentialId: arg.credentialId ?? null,
-  });
+  const trackedPreset = await prepareTrackedCliPreset(selection);
   assertCliModelAllowed(trackedPreset?.model);
   const presetPlan = trackedPreset?.preset;
   if (trackedPreset?.gateReason) {
@@ -214,20 +211,22 @@ async function startCli(
   // caller-supplied `instanceId` is discarded when a preset plan controls the
   // launch; otherwise a named account wins, or a new-chat pick runs.
   const namedInstanceId = presetPlan ? "" : (typeof arg.instanceId === "string" ? arg.instanceId.trim() : "");
-  const accountModelId = trackedPreset?.model || arg.model || null;
-  const accountReservation = !namedInstanceId && !presetPlan && !arg.credentialId
+  const accountModelId = trackedPreset?.model || selection.model;
+  const pickAccount = !namedInstanceId && !presetPlan && !arg.credentialId && !arg.openCodeSelection && !arg.connectionKeyVersion;
+  const accountReservation = pickAccount
     ? deps.reserveAccount?.(providerKey, accountModelId) ?? null
     : null;
   const pickedInstanceId = accountReservation
     ? (accountReservation.instanceId ?? null)
-    : (!namedInstanceId && !presetPlan && !arg.credentialId
+    : (pickAccount
         ? deps.pickAccount?.(providerKey, accountModelId) ?? null
         : null);
   const requestedInstanceId = presetPlan ? null : (namedInstanceId || pickedInstanceId);
   let accountCommitted = false;
   try {
+  const connectionAdmission = native?.mode === "resume" ? undefined : await admitNewCliConnection(selection, pickedInstanceId);
   const resolveLaunchAccount = () => {
-    const account = presetPlan ? null : resolveProviderInstanceForLaunch(providerKey, requestedInstanceId);
+    const account = presetPlan || arg.openCodeSelection || arg.connectionKeyVersion ? null : resolveProviderInstanceForLaunch(providerKey, requestedInstanceId);
     // A named account is a billing choice. If it disappeared after the picker
     // opened, don't launch a different subscription or use ambient credentials.
     if (namedInstanceId && (provider === "claude" || provider === "codex") && account?.id !== namedInstanceId) {
@@ -253,7 +252,7 @@ async function startCli(
     const refusal = await unattendedSubscriptionTurnRefusal(provider, env, worktreePath);
     if (refusal) throw new Error(refusal);
   }
-  const presetTarget = arg.presetId
+  const presetTarget = arg.presetId && !direct
     ? readPresetLaunchTarget(arg.presetId, resolveMachineAdeDir())
     : null;
   // An explicit null means "the model default" after the renderer rejected a
@@ -299,13 +298,16 @@ async function startCli(
     targetId: native?.mode === "resume" ? nativeId : provider === "claude" ? sessionId : null,
     permissionMode,
     ...nativeModes,
-    model: trackedPreset?.model || arg.model || null,
+    model: accountModelId,
     reasoningEffort,
     fastMode: arg.fastMode ?? arg.codexFastMode ?? null,
     ...(provider === "codex" && arg.fastTier === "ultrafast" ? { fastTier: "ultrafast" as const } : {}),
     ...(instance ? { instanceId: instance.id } : {}),
     ...(arg.presetId ? { presetId: arg.presetId } : {}),
     ...(arg.credentialId ? { credentialId: arg.credentialId } : {}),
+    disableAutomaticApiKey: selection.disableAutomaticApiKey,
+    ...(selection.openCodeSelection ? { openCodeSelection: selection.openCodeSelection } : {}),
+    ...(arg.connectionKeyVersion ? { connectionKeyVersion: arg.connectionKeyVersion } : {}),
   });
 
   if (native && !resumeMetadata) throw new Error("The original account is unavailable.");
@@ -321,7 +323,7 @@ async function startCli(
         ...nativeModes,
         sessionActivityReportingEnabled: deps.sessionActivityReportingEnabled,
         ...(provider === "claude" ? { sessionId } : {}),
-        model: trackedPreset?.model || arg.model || null,
+        model: accountModelId,
         reasoningEffort,
         ...((provider === "codex" || provider === "claude" || provider === "opencode") && (arg.fastMode ?? arg.codexFastMode) !== undefined
           ? { fastMode: arg.fastMode ?? arg.codexFastMode }
@@ -340,6 +342,7 @@ async function startCli(
   const launchedBySessionId = arg.runtimeActor?.kind === "agent"
     ? arg.runtimeActor.chatSessionId?.trim() || null
     : null;
+  connectionAdmission?.recheck();
   const result = await deps.ptyService.create({
     sessionId,
     ...(unattended ? { inheritedUnattended: true } : {}),
@@ -368,7 +371,11 @@ async function startCli(
     ...(launch.customInstructions ? { customInstructions: launch.customInstructions } : {}),
     ...(launch.droidSettings ? { droidSettings: launch.droidSettings } : {}),
     ...(resumeMetadata ? { resumeMetadata } : {}),
-  }, deps.openingSubmit && !launchedBySessionId ? { openingSubmit: deps.openingSubmit } : undefined);
+  }, {
+    connectionAdmission,
+    ...(native?.mode === "resume" ? { restoringCli: true } : {}),
+    ...(deps.openingSubmit && !launchedBySessionId ? { openingSubmit: deps.openingSubmit } : {}),
+  });
   accountCommitted = true;
 
   deps.logger?.info("agentChat.launchCli.created", {

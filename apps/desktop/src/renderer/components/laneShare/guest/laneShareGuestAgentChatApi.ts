@@ -5,7 +5,7 @@ import type {
   AgentChatSessionSummary,
   AgentChatSteerResult,
 } from "../../../../shared/types";
-import type { LaneShareGuestState } from "../../../../shared/laneShareRights";
+import { laneShareGuestConnectionRefusal, type LaneShareGuestState } from "../../../../shared/laneShareRights";
 import type { MachineBoundAgentChatApi } from "../../chat/agentChatApi";
 import { assertSendTaken } from "../../../../shared/chatQueueFull";
 import { parseCodedErrorMessage } from "../../../../shared/codedError";
@@ -276,6 +276,8 @@ export function createLaneShareGuestAgentChatApi(
     },
     getSummary: (args: { sessionId: string }) => summaryOf(args.sessionId),
     create: async (args: Record<string, unknown>) => {
+      const problem = laneShareGuestConnectionRefusal(args);
+      if (problem) throw new Error(problem);
       const result = await call<AgentChatSessionSummary | (AgentChatSessionSummary & { id?: string }) | null>("chat.create", {
         ...(typeof args.provider === "string" ? { provider: args.provider } : {}),
         ...(typeof args.model === "string" ? { model: args.model } : {}),
@@ -340,6 +342,8 @@ export function createLaneShareGuestAgentChatApi(
     listPendingInputs: (args: Record<string, unknown>) => call("chat.listPendingInputs", args),
     getTurnFileDiff: (args: Record<string, unknown>) => call("chat.getTurnFileDiff", args),
     updateSession: async (args: Record<string, unknown>) => {
+      const problem = laneShareGuestConnectionRefusal(args);
+      if (problem) throw new Error(problem);
       const sessionId = typeof args.sessionId === "string" ? args.sessionId : "";
       // The pane syncs its settings before a send; an update that changes
       // nothing is not sent (it would count against the guest's rate limit).

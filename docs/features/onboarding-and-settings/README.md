@@ -286,8 +286,9 @@ Renderer components are under `renderer/components/`.
 - Voice: `VoiceSettingsSection.tsx`, `VoiceConversationSection.tsx`,
   `DictationSection.tsx`.
 - Providers: `ProvidersSection.tsx`, `providers/ProviderDetailPage.tsx`,
-  `providers/connections/` (account API connections),
-  `providers/accounts/` (Accounts panel), `providers/keys/` (API keys,
+  `providers/connections/` (`ApiConnections.tsx` lists keys,
+  `ApiConnectionDialog.tsx` edits them, `ConnectionComputers.tsx` controls access),
+  `providers/accounts/` (accounts and defaults in `ConnectionRows.tsx`), `providers/keys/` (API keys,
   OpenCode custom providers; field specs in `providerKeySpecs.ts`),
   `providers/ProviderContextPanel.tsx`, `PiProvidersPanel.tsx`,
   `OAuthConnectModal.tsx`, `providers/SignInMethodRows.tsx`,
@@ -1038,34 +1039,54 @@ the global chord (both Cmd on macOS, both Ctrl on Windows); see
 
 ## Providers
 
-**Settings → Providers → API keys → Connect API provider** opens the account editor.
-The model picker and the OpenCode page lead to the same connections.
-Desktop, Web and iPhone keep the provider logos and setup action visible
-without a project or a connected computer. The Cloud dashboard links here.
-Opening the list never wakes a sleeping computer. During an account outage,
-the list can show the last known details. Testing public endpoints and saving
-to the vault require an account connection. Retry with the editor open.
+### Account API connections
 
-Name the connection, choose its API format, enter the base URL and credentials,
-then choose the computers that may use it. **DAEX Cloud** includes current and
-future Cloud computers. A separate connection can use a different key at the
-same address.
+**Settings → Providers → API keys** lists account connections alongside the
+agents’ own keys. Desktop and hosted web use `ApiConnectionEditor.tsx` from
+both this list and provider pages. On iPhone, `SettingsApiConnections.swift`
+and `ApiConnectionsStore.swift` manage account connections without a running
+computer. Managing an agent’s native key on iPhone needs a connected host.
 
-The second step lists models or accepts manual IDs. Azure uses deployment
-names. **Test model** sends a short prompt that the provider may bill. For
-public HTTPS endpoints, the account directory makes the request without
-starting a computer. A localhost check runs on the desktop hosting the
-server. Exclude DAEX Cloud for localhost. Nicknames are optional for each
-model and keep the original model ID for requests. After a key passes a model
-test, save the connection to show **API keys** below GitHub Copilot on
-computers with access. All saved connections remain under **OpenCode**.
+**Add API key** starts with provider search, then the key source, **Agents**
+and **Models**. iPhone groups agents and models on one screen. The selected
+agents determine which catalogs to request. OpenRouter can return different
+lists for Claude Code and Codex. Keep those restrictions per agent
+(`modelsByHarness`), even when OpenCode also requests the full catalog.
+A model nickname leaves the wire ID unchanged. Azure uses deployment names.
 
-Each connection has one encrypted account vault entry containing the URL,
-format, models, key and custom headers. Changing the destination or format
-requires fresh credentials. The account editor receives masked summaries.
-Authorized computers give OpenCode a temporary runtime configuration with
-the credentials. Removing access takes effect as the computer syncs. To
-invalidate the key itself, revoke it at the provider.
+The account directory probes public HTTPS endpoints without starting a
+computer. A model test sends a short, potentially billable request. Localhost
+probes run on the desktop that hosts the server. Elsewhere, enter the IDs.
+A linked key uses known models or manual IDs. Test it on its own provider page.
+
+**Manage** edits a connection, including its allowed agents and models.
+Changing the API address or format requires fresh credentials. An older row
+without `harnesses` belongs to OpenCode alone. An empty list enables no agent.
+See [agent routing](../chat/agent-routing.md#api-connections) for compatibility.
+
+Three independent checks govern use of a saved key.
+
+1. **Where** limits which computers can receive the credential. New hosted
+   keys default to all computers, including future ones and DAEX Cloud.
+   Kept-separate computers are excluded. A key created on one of them stays
+   there. Localhost requires the server’s own computer. Editing a restricted
+   key preserves its list unless the person changes it.
+2. **Access** on desktop and web sets which agents can start new sessions
+   with that key on one computer. The agent page exposes the same choice on
+   iPhone. All Cloud computers share one target. Disabling an agent here
+   leaves its existing chats and default intact. It cannot widen **Where**.
+3. **Make default** chooses the account or key for an agent on a target.
+   A remembered selection under one provider tab is independent of that
+   default. A missing, disabled, changed or conflicting default needs a
+   decision. The person confirms [Cloud billing](../ade-cloud/README.md#api-connections-on-daex-cloud)
+   separately.
+
+The encrypted vault holds either credentials for the endpoint or a link to
+an eligible saved key. **Use in other agents** links the native OpenAI,
+Anthropic or Gemini key, or a Pi OpenRouter key, to compatible agents. A
+link keeps the original endpoint and can only narrow the original scope.
+Deleting it leaves the original key alone. Replacing the original key
+requires a new link. Revoke a key at the provider to invalidate it there.
 
 **Agent presets** save a choice of agent and model. **Project endpoints**
 under OpenCode's advanced options keep the existing project configuration.
@@ -1163,7 +1184,8 @@ email addresses or home folder, while the rest of a path stays (`~/.grok`).
   `onOpencodeOAuthStatus`, no polling; for another machine this computer
   [takes the browser's way back](../remote-runtime/README.md#provider-sign-ins-on-another-machine)).
   For Antigravity on DAEX Cloud, you can also save a Gemini API key
-  (`GEMINI_API_KEY`) under API keys. A Google login on the target takes priority.
+  (`GEMINI_API_KEY`) under API keys. Cloud uses the Google login unless the
+  person chooses the key or enables it for new Cloud chats.
   On DAEX Cloud, Qwen Code signs in with
   a DashScope key (`shared/cloudSignIns.ts`). A Qwen subscription (Qwen
   Account with Subscription, Plus or Pro) signs in only in Qwen's own `/auth`
@@ -1301,9 +1323,8 @@ can be replaced or deleted. The add sheet asks only for fields the harness reads
 (`settings/providers/keys/providerKeySpecs.ts`).
 
 - **Provider keys**: the account vault kind `provider_api_key` holds provider keys
-  for the account. A key is not projected to every computer: each computer and
-  DAEX Cloud uses a saved native key (OpenAI, Anthropic, Gemini) only where that
-  is allowed. Names are `<provider>` for the default and
+  for the account. Each computer and DAEX Cloud can use a native key
+  (OpenAI, Anthropic, Gemini) only within its saved scope. Names are `<provider>` for the default and
   `<provider>#<credentialId>` for others (`credentialStorageKey`,
   `main/services/ai/apiKeyStore.ts`). A DAEX Cloud key goes to
   `<provider>#ade-cloud` when the default holds a different key.

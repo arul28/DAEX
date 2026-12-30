@@ -2664,6 +2664,7 @@ function AppNavigationBridge() {
       // `ade://invite/<CODE>`: Settings › Account reads `invite` and fills its code box.
       const inviteCode = target.inviteCode?.trim();
       if (inviteCode) params.set("invite", inviteCode);
+      if (target.entryId === "agents.api-connections" && target.connect === "opencode") params.set("connect", target.connect);
       // A kept ADE Cloud lane: Settings › ADE Cloud opens its row.
       const cloudLaneId = target.cloudLaneId?.trim();
       if (cloudLaneId) params.set("lane", cloudLaneId);

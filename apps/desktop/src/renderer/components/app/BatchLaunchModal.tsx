@@ -1,4 +1,5 @@
 import { isAdeFreeModelId, ADE_FREE_MODELS_CHAT_ONLY_MESSAGE } from "../../../shared/adeFreeModels";
+import { isConnectionRoute } from "../../../shared/connectionRoute";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CaretRight, GitBranch, GithubLogo, Plus, Rocket, WarningCircle } from "@phosphor-icons/react";
 import type { LaneSummary, OpenProjectBinding } from "../../../shared/types";
@@ -32,12 +33,14 @@ import { JiraMark, JiraStatusIcon } from "../lanes/jiraBrand";
 import { LaneCombobox } from "../terminals/LaneCombobox";
 import {
   SessionLaunchModelControls,
+  useSessionLaunchConnections,
   type SessionLaunchModelConfig,
 } from "../shared/SessionLaunchModelControls";
 import { useModelRecents } from "../shared/ModelPicker/useModelRecents";
 import { Button } from "../ui/Button";
 import { cn } from "../ui/cn";
 import { useRootAppStore } from "../../state/appStore";
+import { resolveAdeCloudDraftModelIds, useCloudModelCatalog } from "../../state/cloudModelCatalog";
 import { resolveHarnessLaunchTarget } from "../settings/harnesses/harnessLaunchTarget";
 import { ensureHarnessPresetOnBrain } from "../../lib/harnessPresetAccountSync";
 import { showToast } from "./toast/toastStore";
@@ -182,6 +185,7 @@ function toLaunchModelConfig(state: PerIssueState): SessionLaunchModelConfig {
     sessionType: state.sessionType ?? "chat",
     nativeControls: state.nativeControls,
     presetId: state.presetId ?? null,
+    payer: state.payer,
   };
 }
 
@@ -191,7 +195,7 @@ function patchFromLaunchModelConfig(
 ): PerIssueState {
   return {
     ...state,
-    ...(patch.modelId !== undefined ? { modelId: patch.modelId } : {}),
+    ...(patch.modelId !== undefined ? { modelId: patch.modelId, presetId: patch.presetId ?? null, payer: patch.payer } : {}),
     ...(patch.reasoningEffort !== undefined ? { reasoningEffort: patch.reasoningEffort } : {}),
     ...(patch.fastMode !== undefined ? { fastMode: patch.fastMode } : {}),
     ...(patch.sessionType !== undefined ? { sessionType: patch.sessionType } : {}),
@@ -256,6 +260,14 @@ export function BatchLaunchModal({
   const tabCopyPinRef = useRef(tabCopyPin);
   tabCopyPinRef.current = tabCopyPin;
   const { selectedMachineId, targetPin, selectedTarget, adeCloud, adeCloudPicked } = machineChoice;
+  const selection = useSessionLaunchConnections({
+    pin: targetPin, cloud: adeCloudPicked, enabled: open && !laneOnly, includeCli: true,
+  });
+  const { catalog } = useCloudModelCatalog(open && !laneOnly && adeCloudPicked);
+  const pickerProps = useMemo(() => adeCloudPicked ? {
+    modelsFromAccount: true, skipRuntimeCatalogFilter: true, constrainToAvailableModelIds: true,
+    availableModelIds: resolveAdeCloudDraftModelIds(catalog),
+  } : { runtimePin: targetPin }, [adeCloudPicked, catalog, targetPin]);
   // "Existing lane" targets and conflicts are read from the chosen machine's
   // own lanes: a lane id from the tab's machine means nothing over there.
   const lanes = useMemo<LaneSummary[]>(
@@ -284,6 +296,7 @@ export function BatchLaunchModal({
   }));
   const [projectDefaultPrompt, setProjectDefaultPrompt] = useState<string | null>(null);
   const [perIssue, setPerIssue] = useState<Record<string, PerIssueState>>({});
+  const defaultLaunch = selection(defaultConfig);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   // Per-issue override for the saved-default kickoff prompt's collapsed view.
   const [promptExpanded, setPromptExpanded] = useState<Record<string, boolean>>({});
@@ -333,6 +346,8 @@ export function BatchLaunchModal({
         const issueId = launchIssueIdentity(issue);
         next[issueId] = current[issueId] ?? {
           ...makeInitialConfig(rowConfig.modelId || seedModel, fallbackPrompt ?? defaultIssueKickoffPrompt(issue)),
+          presetId: rowConfig.presetId,
+          payer: rowConfig.payer,
           sessionType: rowConfig.sessionType,
           reasoningEffort: rowConfig.reasoningEffort,
           fastMode: rowConfig.fastMode,
@@ -394,26 +409,7 @@ export function BatchLaunchModal({
     }));
   }, []);
 
-  const applyDefaultField = useCallback(
-    <K extends keyof PerIssueState>(key: K, value: PerIssueState[K]) => {
-      setPerIssue((current) => {
-        let changed = false;
-        const next: Record<string, PerIssueState> = {};
-        for (const [id, state] of Object.entries(current)) {
-          if (state[key] !== value) {
-            next[id] = { ...state, [key]: value };
-            changed = true;
-          } else {
-            next[id] = state;
-          }
-        }
-        return changed ? next : current;
-      });
-    },
-    [],
-  );
-
-  const applyDefaultConfigToAll = useCallback((config: SessionLaunchModelConfig) => {
+  const applyDefaultConfigToAll = useCallback((config: Partial<SessionLaunchModelConfig>) => {
     setPerIssue((current) => {
       const next: Record<string, PerIssueState> = {};
       for (const [id, state] of Object.entries(current)) {
@@ -424,18 +420,10 @@ export function BatchLaunchModal({
   }, []);
 
   const handleDefaultConfigChange = useCallback((patch: Partial<SessionLaunchModelConfig>) => {
-    setDefaultConfig((current) => {
-      const next = { ...current, ...patch };
-      applyDefaultConfigToAll(next);
-      if (patch.modelId !== undefined) applyDefaultField("modelId", patch.modelId);
-      if (patch.reasoningEffort !== undefined) applyDefaultField("reasoningEffort", patch.reasoningEffort);
-      if (patch.fastMode !== undefined) applyDefaultField("fastMode", patch.fastMode);
-      if (patch.sessionType !== undefined) applyDefaultField("sessionType", patch.sessionType);
-      if (patch.nativeControls !== undefined) applyDefaultField("nativeControls", patch.nativeControls);
-      if (patch.presetId !== undefined) applyDefaultField("presetId", patch.presetId);
-      return next;
-    });
-  }, [applyDefaultConfigToAll, applyDefaultField]);
+    // Changing effort, permissions or mode must not replace a row's payer.
+    setDefaultConfig((current) => ({ ...current, ...patch }));
+    applyDefaultConfigToAll(patch);
+  }, [applyDefaultConfigToAll]);
 
   const applyPromptToAll = useCallback((sourcePrompt: string) => {
     setPerIssue((current) => {
@@ -463,9 +451,13 @@ export function BatchLaunchModal({
     for (const issue of issues) {
       const state = perIssue[launchIssueIdentity(issue)];
       if (!state || state.include === false) continue;
-      const effectiveConfig = multiIssue
-        ? state
-        : patchFromLaunchModelConfig(state, defaultConfig);
+      const launch = multiIssue ? selection(toLaunchModelConfig(state)) : defaultLaunch;
+      if (!laneOnly && launch.problem) {
+        launch.refresh();
+        showToast({ tone: "error", title: "Couldn’t start the agent", message: launch.problem });
+        return;
+      }
+      const effectiveConfig = laneOnly ? state : patchFromLaunchModelConfig(state, launch.config);
       if (!laneOnly && !effectiveConfig.modelId.trim()) continue;
       const { include: _include, laneTarget: pickedLaneTarget, nativeControls, ...config } = effectiveConfig;
       // On ADE Cloud every issue gets a new lane.
@@ -481,7 +473,8 @@ export function BatchLaunchModal({
         targetsAnotherMachine: adeCloudPicked || targetPin?.kind === "remote",
       });
       const target = resolveHarnessLaunchTarget(config.presetId, harnessPresets);
-      if (!laneOnly && config.sessionType === "cli" && (isAdeFreeModelId(config.modelId) || isAdeFreeModelId(target?.launchModelId))) {
+      if (!laneOnly && config.sessionType === "cli" && !isConnectionRoute(config.presetId)
+        && (isAdeFreeModelId(config.modelId) || isAdeFreeModelId(target?.launchModelId))) {
         showToast({ tone: "error", title: ADE_FREE_MODELS_CHAT_ONLY_MESSAGE, message: "Choose a CLI model." });
         return;
       }
@@ -497,6 +490,7 @@ export function BatchLaunchModal({
         issue,
         config: {
           ...config,
+          catalogScopeKey: launch.config.catalogScopeKey,
           existingLaneId,
           laneOnly,
           nativeControls,
@@ -519,8 +513,9 @@ export function BatchLaunchModal({
       });
       return;
     }
+    if (!targetPin) return;
     onLaunch(entries, { machineId: selectedMachineId, pin: targetPin });
-  }, [issues, perIssue, onLaunch, laneOnly, multiIssue, defaultConfig, selectedMachineId, targetPin, harnessPresets, adeCloudPicked, adeCloud.tierId, adeCloud.os, machineChoice.repoOriginUrl]);
+  }, [issues, perIssue, onLaunch, laneOnly, multiIssue, selection, defaultLaunch, selectedMachineId, targetPin, harnessPresets, adeCloudPicked, adeCloud.tierId, adeCloud.os, machineChoice.repoOriginUrl]);
 
   if (!issues.length) return null;
 
@@ -528,17 +523,17 @@ export function BatchLaunchModal({
   const launchCount = includedIssues.length;
   const needsModel = !laneOnly && includedIssues.some((issue) => {
     const config = multiIssue ? perIssue[launchIssueIdentity(issue)] : defaultConfig;
-    return !config?.modelId.trim() || (config.sessionType === "cli" && isAdeFreeModelId(config.modelId));
+    return !config?.modelId.trim() || (config.sessionType === "cli" && !config.presetId && isAdeFreeModelId(config.modelId));
   });
   const adeCloudTier = adeCloud.tiers.find((tier) => tier.id === adeCloud.tierId) ?? null;
   // On a Mac, each chat's provider as the catalog lists it: one the Mac can't run holds the whole batch, in the server's words.
   const macProviderRefusal = adeCloudPicked && !laneOnly && adeCloud.os === "mac" && adeCloud.macOffer
     ? includedIssues.map((issue) => {
-      const modelId = (multiIssue ? perIssue[launchIssueIdentity(issue)]?.modelId : defaultConfig.modelId)?.trim();
-      if (!modelId) return null;
-      const { provider } = resolveLaunchProviderAndModel(modelId);
-      const mode = (multiIssue ? perIssue[launchIssueIdentity(issue)]?.sessionType : defaultConfig.sessionType) ?? "chat";
-      return cloudMacProviderRefusal(adeCloud.macOffer, provider, mode, providerDisplayName(provider));
+      const state = perIssue[launchIssueIdentity(issue)];
+      const config = multiIssue && state ? selection(toLaunchModelConfig(state)).config : defaultLaunch.config;
+      if (!config.modelId.trim()) return null;
+      const provider = config.payer?.chosen?.connection?.harness ?? resolveLaunchProviderAndModel(config.modelId, config.catalogScopeKey).provider;
+      return cloudMacProviderRefusal(adeCloud.macOffer, provider, config.sessionType, providerDisplayName(provider));
     }).find((refusal): refusal is string => refusal != null) ?? null
     : null;
   const adeCloudProblem = adeCloudPicked
@@ -591,7 +586,9 @@ export function BatchLaunchModal({
           <div className="kit-card-body flex flex-wrap items-center gap-2">
             <SessionLaunchModelControls
               onOpenHarnessSettings={onOpenHarnessSettings}
-              config={defaultConfig}
+              config={defaultLaunch.config}
+              connections={defaultLaunch.connections}
+              pickerProps={pickerProps}
               onChange={handleDefaultConfigChange}
             />
           </div>
@@ -635,6 +632,7 @@ export function BatchLaunchModal({
           const conflict = conflicts.get(issueId);
           const isExpanded = expanded[issueId] === true;
           const skipped = state.include === false;
+          const rowLaunch = !skipped && !laneOnly && multiIssue ? selection(toLaunchModelConfig(state)) : null;
           const branch = state.branchOverride.trim() || issue.branchName;
           const promptSavedAsDefault =
             allLinear && state.kickoffPrompt.trim().length > 0 && projectDefaultPrompt === state.kickoffPrompt;
@@ -682,10 +680,12 @@ export function BatchLaunchModal({
                     </span>
                   ) : null}
                 </div>
-                {!skipped && !laneOnly && multiIssue ? (
+                {rowLaunch ? (
                   <SessionLaunchModelControls
                     onOpenHarnessSettings={onOpenHarnessSettings}
-                    config={toLaunchModelConfig(state)}
+                    config={rowLaunch.config}
+                    connections={rowLaunch.connections}
+                    pickerProps={pickerProps}
                     onChange={(patch) => patchIssue(issueId, patchFromLaunchModelConfig(state, patch))}
                   />
                 ) : null}

@@ -41,13 +41,21 @@ import { resolveModelDescriptorWithRuntimeCatalog } from "../components/shared/M
 import type { NativeControlState } from "./draftLaunchJobs";
 import { personErrorText } from "./format";
 import type { HarnessPresetBody } from "../../shared/harnessPresets";
+import { isConnectionRoute } from "../../shared/connectionRoute";
+import { openCodeConsoleModelSource } from "../../shared/apiConnections";
+import { parseOpenCodeSelection } from "../../shared/connectionPreferences";
+import { DAEX_CLOUD_WHERE_KEY } from "../../shared/whereScope";
+import type { LaunchConnection } from "./connectionLaunch";
+import { EMPTY_PAYER, workPayerFields, type WorkDraftPayer } from "../components/chat/workDraftConnections";
 import { githubIssueDetailToLaneIssue, type GitHubIssueDetail } from "../components/issues/githubIssueStore";
 import {
   buildChatLaunchNativePayload,
   cliNativeModeFields,
+  cliPermissionModeForProvider,
   cliPermissionModeFromNativeControls,
   defaultNativeControls,
   resolveChatRuntimeProvider,
+  summarizeNativeControls,
 } from "./nativeLaunchControls";
 
 /** Whether an issue launches the in-process chat SDK or a tracked CLI agent. */
@@ -196,6 +204,9 @@ export type BatchLaunchIssueConfig = {
   laneOnly?: boolean;
   /** A Custom pick from the picker: a saved preset id or an ad-hoc route id. */
   presetId?: string | null;
+  /** Per-launch snapshot only. Never persist it as a new default. */
+  payer?: WorkDraftPayer;
+  catalogScopeKey?: string;
   /**
    * What `presetId` launches, resolved by the caller against the account's
    * preset list at submit time. It names the harness, so its provider wins
@@ -372,17 +383,17 @@ export function defaultKickoffPrompt(): string {
   return defaultKickoffIntro();
 }
 
-function resolveDescriptor(modelId: string): ModelDescriptor | undefined {
-  return resolveModelDescriptorWithRuntimeCatalog(modelId) ?? getModelById(modelId);
+function resolveDescriptor(modelId: string, scopeKey?: string): ModelDescriptor | undefined {
+  return resolveModelDescriptorWithRuntimeCatalog(modelId, scopeKey, scopeKey === DAEX_CLOUD_WHERE_KEY) ?? getModelById(modelId);
 }
 
 /** Maps a registry model id to the chat-runtime provider + runtime-facing model id. */
-export function resolveLaunchProviderAndModel(modelId: string): {
+export function resolveLaunchProviderAndModel(modelId: string, scopeKey?: string): {
   provider: AgentChatProvider;
   model: string;
   descriptor: ModelDescriptor | undefined;
 } {
-  const descriptor = resolveDescriptor(modelId);
+  const descriptor = resolveDescriptor(modelId, scopeKey);
   if (!descriptor) {
     return { provider: "opencode" as AgentChatProvider, model: modelId, descriptor };
   }
@@ -391,8 +402,8 @@ export function resolveLaunchProviderAndModel(modelId: string): {
   return { provider: group as AgentChatProvider, model, descriptor };
 }
 
-export function batchLaunchSupportsFastMode(modelId: string): boolean {
-  return modelSupportsFastMode(resolveDescriptor(modelId));
+export function batchLaunchSupportsFastMode(modelId: string, scopeKey?: string): boolean {
+  return modelSupportsFastMode(resolveDescriptor(modelId, scopeKey));
 }
 
 /**
@@ -407,12 +418,13 @@ export function resolveCliLaunchProviderAndModel(
   options?: {
     reasoningEffort?: string | null;
     fastMode?: boolean | null;
+    catalogScopeKey?: string;
   },
 ): {
   provider: AgentChatCliLaunchProvider;
   model: string;
 } {
-  const descriptor = resolveDescriptor(modelId);
+  const descriptor = resolveDescriptor(modelId, options?.catalogScopeKey);
   if (!descriptor) {
     return { provider: "opencode", model: modelId };
   }
@@ -495,7 +507,7 @@ export type BatchLaunchDeps = {
    * `window.ade.agentChat.launch`, which defaults the permission mode to an
    * autonomous-runnable mode, so callers do not pass `permissionMode`.
    */
-  launch: (args: {
+  launch: (args: ReturnType<typeof workPayerFields> & {
     laneId: string;
     provider: AgentChatProvider;
     model: string;
@@ -514,14 +526,13 @@ export type BatchLaunchDeps = {
     cursorConfigValues?: Record<string, AgentChatCursorConfigValue> | null;
     kickoffText: string;
     contextAttachments: AgentChatContextAttachment[];
-    presetId?: string;
   }) => Promise<{ id: string }>;
   /**
    * Launch a tracked CLI agent (terminal pty) for the lane. Linear issues also
    * inject `ADE_LINEAR_*`; GitHub and Jira details travel in the kickoff prompt.
    * Optional: only required when an entry's config requests `sessionType: "cli"`.
    */
-  launchCli?: (args: {
+  launchCli?: (args: Omit<ReturnType<typeof workPayerFields>, "disableAutomaticApiKey"> & {
     laneId: string;
     provider: AgentChatCliLaunchProvider;
     model: string;
@@ -532,7 +543,6 @@ export type BatchLaunchDeps = {
     devinPermissionMode?: AgentChatDevinPermissionMode;
     kickoffPrompt: string;
     linearIssues?: LaneLinearIssue[];
-    presetId?: string;
   }) => Promise<{ sessionId: string }>;
   /** Roll back a lane created in this run when the agent launch fails. */
   deleteLane?: (args: {
@@ -547,9 +557,48 @@ export type BatchLaunchDeps = {
 
 type RunOptions = {
   concurrency?: number;
+  /** Destination resolved again by the caller, including on retry. */
+  machineKey?: string | null;
   onItem: (issueId: string, patch: Partial<BatchLaunchItemState>) => void;
   signal?: { aborted: boolean };
 };
+
+/** Keep the same restrictions on a picker row, a Settings pin and a retry. */
+export function issueConnectionProblem(choice: LaunchConnection, mode: BatchLaunchSessionType, cloud: boolean): string | null {
+  if (choice.harness === "opencode" && parseOpenCodeSelection(choice)) {
+    return "This launch can’t bind an OpenCode sign-in or Console plan. Choose another connection.";
+  }
+  if (mode === "cli" && choice.harness === "antigravity" && (cloud || choice.id === "account:google")) {
+    return "Use Chat to select this Antigravity sign-in or key.";
+  }
+  if (mode === "cli" && choice.harness === "copilot" && choice.id.startsWith("api:")) {
+    return "Copilot can use external API keys only in chat.";
+  }
+  return null;
+}
+
+/** The runner may resume after lane creation or retry without the form. A
+ * route and its payer must still describe exactly the same launch. */
+function issuePayerFields(config: BatchLaunchIssueConfig, provider: string, model: string, mode: BatchLaunchSessionType) {
+  const payer = config.payer ?? EMPTY_PAYER;
+  const choice = payer.chosen?.connection;
+  const presetId = config.presetLaunch?.presetId;
+  const cloud = payer.chosen?.machineKey === DAEX_CLOUD_WHERE_KEY;
+  const problem = choice && issueConnectionProblem(choice, mode, cloud);
+  if (problem) throw new Error(problem);
+  if (payer.invalid || (config.presetId && config.presetId !== presetId)
+    || (payer.brain.presetId && payer.brain.presetId !== presetId)
+    || (presetId && (choice || payer.brain.credentialId) && presetId !== payer.brain.presetId)
+    || (isConnectionRoute(presetId) && (!choice || model !== config.modelId))
+    || (!choice && payer.brain.credentialId === "default")) {
+    throw new Error("Choose the account or key and model together before launching.");
+  }
+  if (provider === "opencode" && !presetId && openCodeConsoleModelSource(model)) {
+    throw new Error("This launch can’t bind an OpenCode sign-in or Console plan. Choose another connection.");
+  }
+  if (presetId && !isConnectionRoute(presetId)) return { presetId };
+  return workPayerFields(payer, provider, config.modelId, mode);
+}
 
 /**
  * The agent-chat launch for a lane made for an issue, from a launch config:
@@ -566,20 +615,23 @@ export function issueChatLaunchArgs(args: {
 }): Parameters<BatchLaunchDeps["launch"]>[0] {
   const { config } = args;
   const nativeControls = config.nativeControls ?? defaultNativeControls();
-  const presetId = config.presetLaunch?.presetId ?? null;
+  const direct = isConnectionRoute(config.presetLaunch?.presetId);
   const { provider, model } = config.presetLaunch
     ? { provider: config.presetLaunch.harness as AgentChatProvider, model: config.presetLaunch.model }
-    : resolveLaunchProviderAndModel(config.modelId);
-  const nativePayload = config.nativeControls
-    ? buildChatLaunchNativePayload(config.modelId, nativeControls)
-    : undefined;
+    : config.payer?.chosen?.connection?.harness === "opencode"
+      ? { provider: "opencode" as const, model: config.modelId }
+      : resolveLaunchProviderAndModel(config.modelId, config.catalogScopeKey);
+  const nativePayload = !config.nativeControls ? undefined
+    : config.payer?.chosen?.connection
+      ? summarizeNativeControls(provider, nativeControls)
+      : buildChatLaunchNativePayload(config.modelId, nativeControls);
   return {
     laneId: args.laneId,
     provider,
     model,
     modelId: config.modelId,
     reasoningEffort: config.reasoningEffort,
-    ...(batchLaunchSupportsFastMode(config.modelId) ? { fastMode: config.fastMode } : {}),
+    ...(!direct && batchLaunchSupportsFastMode(config.modelId, config.catalogScopeKey) ? { fastMode: config.fastMode } : {}),
     ...(nativePayload ?? {}),
     ...(config.permissionMode != null
       ? { permissionMode: config.permissionMode }
@@ -588,38 +640,42 @@ export function issueChatLaunchArgs(args: {
         : {}),
     kickoffText: args.kickoffText,
     contextAttachments: args.contextAttachment ? [args.contextAttachment] : [],
-    ...(presetId ? { presetId } : {}),
+    ...issuePayerFields(config, provider, model, "chat"),
   };
 }
 
 function issueCliLaunchArgs(issue: LaunchIssue, config: BatchLaunchIssueConfig) {
   const nativeControls = config.nativeControls ?? defaultNativeControls();
   const presetLaunch = config.presetLaunch ?? null;
-  const presetId = presetLaunch?.presetId ?? null;
+  const direct = isConnectionRoute(presetLaunch?.presetId);
   const { provider, model } = presetLaunch
     ? { provider: presetLaunch.harness as AgentChatCliLaunchProvider, model: presetLaunch.model }
-    : resolveCliLaunchProviderAndModel(config.modelId, {
-      reasoningEffort: config.reasoningEffort,
-      fastMode: config.fastMode,
-    });
+    : config.payer?.chosen?.connection?.harness === "opencode"
+      ? { provider: "opencode" as const, model: config.modelId }
+      : resolveCliLaunchProviderAndModel(config.modelId, {
+        catalogScopeKey: config.catalogScopeKey,
+        reasoningEffort: config.reasoningEffort,
+        fastMode: config.fastMode,
+      });
   return {
     provider,
     model,
     reasoningEffort: config.reasoningEffort,
-    ...(batchLaunchSupportsFastMode(config.modelId) ? { fastMode: config.fastMode } : {}),
-    permissionMode: config.permissionMode ?? cliPermissionModeFromNativeControls(config.modelId, nativeControls),
+    ...(!direct && batchLaunchSupportsFastMode(config.modelId, config.catalogScopeKey) ? { fastMode: config.fastMode } : {}),
+    permissionMode: config.permissionMode ?? (config.payer?.chosen?.connection
+      ? cliPermissionModeForProvider(provider, nativeControls) : cliPermissionModeFromNativeControls(config.modelId, nativeControls)),
     // The provider's own mode, as the Work CLI launch sends it: the word
     // alone starts Droid AGI as auto-medium and Devin Ask as Plan. The
     // form shows the controls of `config.modelId`'s provider, so its mode
     // goes only when that provider is the one that starts. A Custom pick
     // can run another harness, whose own mode the form never showed; its
     // stale default (Droid auto-high) would beat a narrower word.
-    ...(config.permissionMode == null && resolveChatRuntimeProvider(config.modelId) === provider
+    ...(!direct && config.permissionMode == null && resolveChatRuntimeProvider(config.modelId) === provider
       ? cliNativeModeFields(provider, nativeControls)
       : {}),
     kickoffPrompt: cliIssueKickoffPrompt(issue, config.kickoffPrompt),
     ...("linearIssue" in issue.createLaneLink ? { linearIssues: [issue.createLaneLink.linearIssue] } : {}),
-    ...(presetId ? { presetId } : {}),
+    ...issuePayerFields(config, provider, model, "cli"),
   };
 }
 
@@ -655,6 +711,10 @@ export function issueAdeCloudLaunchArgs(
     laneConfig,
   };
   if (config.laneOnly) return { ...common, kind: "lane", prompt: "" };
+  if ((config.payer?.chosen && config.payer.chosen.machineKey !== DAEX_CLOUD_WHERE_KEY)
+    || config.payer?.brain.credentialId) {
+    throw new Error("Choose the account or key on DAEX Cloud before launching.");
+  }
   if (config.sessionType === "cli") {
     const { provider, kickoffPrompt, linearIssues: _issues, ...cli } = issueCliLaunchArgs(issue, config);
     return { ...common, kind: "cli", provider, modelId: config.modelId, prompt: kickoffPrompt, cli };
@@ -679,7 +739,13 @@ export function issueAdeCloudLaunchArgs(
     provider: create.provider,
     modelId: create.modelId,
     chat: {
-      create: { ...create, ...(permissionMode != null ? { permissionMode } : {}) },
+      create: {
+        ...create,
+        // Versioned Cloud chats compare both model fields to the picker ID
+        // before accepting the key. The short runtime alias would disagree.
+        ...(create.cloudKeyVersion !== undefined ? { model: create.modelId } : {}),
+        ...(permissionMode != null ? { permissionMode } : {}),
+      },
       message: { text: kickoffText, ...(contextAttachments.length ? { contextAttachments } : {}) },
     },
   };
@@ -745,6 +811,20 @@ export async function runBatchLaunch(
     let laneId: string | null = null;
     let createdLane = false;
     try {
+      const chosen = config.payer?.chosen;
+      if (!config.laneOnly && chosen && (!options.machineKey || chosen.machineKey !== options.machineKey)) {
+        throw new Error("Choose the account or key on this computer before launching.");
+      }
+      // Validate and freeze the payer and model before creating a worktree.
+      // A retry uses the same snapshot even after the picker has unmounted.
+      const cli = !config.laneOnly && config.sessionType === "cli" ? issueCliLaunchArgs(issue, config) : null;
+      const chat = !config.laneOnly && !cli ? issueChatLaunchArgs({
+        laneId: existingLaneId ?? "",
+        config,
+        kickoffText: config.kickoffPrompt.trim() || defaultIssueKickoffPrompt(issue),
+        contextAttachment: issue.contextAttachment,
+      }) : null;
+      if (cli && !deps.launchCli) throw new Error("CLI session launch requested but no launchCli dependency was provided.");
       if (existingLaneId) {
         laneId = existingLaneId;
         options.onItem(issueIdentity, { status: "launching-agent", error: null, laneId });
@@ -769,16 +849,10 @@ export async function runBatchLaunch(
         options.onItem(issueIdentity, { status: "launching-agent" });
       }
 
-      const kickoffText = config.kickoffPrompt.trim() || defaultIssueKickoffPrompt(issue);
-      const nativeControls = config.nativeControls ?? defaultNativeControls();
-
-      if (config.sessionType === "cli") {
+      if (cli && deps.launchCli) {
         // Linear receives structured issue context through ADE_LINEAR_*; the
         // GitHub and Jira issues are carried in the tracker-specific prompt.
-        if (!deps.launchCli) {
-          throw new Error("CLI session launch requested but no launchCli dependency was provided.");
-        }
-        const session = await deps.launchCli({ laneId, ...issueCliLaunchArgs(issue, config) });
+        const session = await deps.launchCli({ laneId, ...cli });
         result.createdSessionIds.push(session.sessionId);
         options.onItem(issueIdentity, { sessionId: session.sessionId, status: "done" });
         return;
@@ -788,12 +862,11 @@ export async function runBatchLaunch(
       // server-side (no mounted pane needed). Persist the issue as session context
       // so the agent reads it and the session→issue link is recorded (reused by
       // PR-open closeout).
-      const session = await deps.launch(issueChatLaunchArgs({
-        laneId,
-        config,
-        kickoffText,
-        contextAttachment: issue.contextAttachment,
-      }));
+      if (!chat) {
+        options.onItem(issueIdentity, { status: "done" });
+        return;
+      }
+      const session = await deps.launch({ ...chat, laneId });
       result.createdSessionIds.push(session.id);
       // `agentChat.launch` intentionally returns as soon as the durable session
       // exists; its kickoff turn continues in the background. Keep the launch

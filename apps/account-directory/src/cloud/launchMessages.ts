@@ -1,13 +1,17 @@
 import {
+  CLOUD_CONNECTION_FEATURE,
   CLOUD_LAUNCH_MAX_MESSAGES,
   CLOUD_LAUNCH_MAX_PROMPT_CHARS,
   type CloudLaunchMessage,
   type CloudLaunchMessageState,
   type CloudServerLaunchRequest,
+  type CloudSendConnection,
 } from "./contract";
 import { UNREADABLE_REQUEST_MESSAGE, badRequest, clippedText, fail, json, readJson, shortString } from "./http";
 import type { LaunchRow } from "./launches";
-import { parseJsonColumn, type CloudEnv } from "./store";
+import { namesFeature, ownedComputer, parseJsonColumn, type CloudEnv } from "./store";
+import { cloudLaunchConnection, CLOUD_CONNECTION_MISMATCH } from "../../../desktop/src/shared/cloudConnectionRoute";
+import { hasBoundModelMention } from "../../../desktop/src/shared/connectionRouteCapability";
 
 /**
  * A chat launch's messages, sent before its chat exists (`launches.ts` keeps
@@ -24,6 +28,13 @@ export const LAUNCH_MESSAGE_ID = /^[A-Za-z0-9_-]{1,64}$/;
 const CLAIM_ID = /^[A-Za-z0-9_-]{16,80}$/;
 
 const notFound = () => fail("not_found", "DAEX Cloud has no such launch.", 404);
+const connectionUpdateNeeded = (code: "update_needed" | "route_needs_computer" = "update_needed") =>
+  fail(code, "Update DAEX to verify the selected account or key for this launch.", 409);
+
+/** Both the boot record and the queue can deliver the opening prompt. */
+export function hasBoundLaunchPrompt(saved: CloudServerLaunchRequest | null): boolean {
+  return hasBoundModelMention(saved?.chat?.prompt) || hasBoundModelMention(saved?.cli?.prompt);
+}
 
 type MessageRow = {
   launch_id: string;
@@ -164,10 +175,31 @@ async function readMessage(env: CloudEnv, launchId: string, messageId: string): 
  */
 export async function routeLaunchMessages(request: Request, env: CloudEnv, row: LaunchRow, rest: string[], now: number): Promise<Response> {
   const launchId = row.launch_id;
+  const verifiesConnections = new URL(request.url).searchParams.get(CLOUD_CONNECTION_FEATURE) === "1";
+  let connection: CloudSendConnection | undefined;
+  if (request.method === "GET" || rest[1] === "claim") {
+    const saved = parseJsonColumn<CloudServerLaunchRequest | null>(row.request_json, null, { launchId, column: "request_json" });
+    try {
+      const pin = saved && cloudLaunchConnection(saved);
+      if (!verifiesConnections && (pin || hasBoundLaunchPrompt(saved))) {
+        return connectionUpdateNeeded();
+      }
+      if (pin) {
+        connection = {
+          provider: pin.route.harness, modelId: (saved?.chat ?? saved?.cli)?.modelId ?? pin.route.model, targetKind: pin.mode,
+          ...(pin.presetId ? { connectionPresetId: pin.presetId }
+            : { openCodeSelection: pin.openCodeSelection, connectionKeyVersion: pin.route.revision }),
+        };
+      }
+    } catch { return fail("key_unavailable", CLOUD_CONNECTION_MISMATCH, 409); }
+  }
   if (rest.length === 0) {
     if (request.method === "GET") {
       const rows = (await env.DB.prepare("select * from cloud_launch_messages where launch_id = ? order by seq").bind(launchId).all<MessageRow>()).results ?? [];
-      return json({ messages: rows.map(messageOf) });
+      // A later message can name a connection even when the launch did not.
+      // Preserve order: an older reader cannot skip it and send the next one.
+      if (!verifiesConnections && rows.some(message => hasBoundModelMention(message.text))) return connectionUpdateNeeded();
+      return json({ messages: rows.map(messageOf), ...(connection ? { connection } : {}) });
     }
     if (request.method === "POST") return await handleAddMessage(request, env, row, now);
     return notFound();
@@ -175,7 +207,15 @@ export async function routeLaunchMessages(request: Request, env: CloudEnv, row: 
   const messageId = rest[0]!;
   if (!LAUNCH_MESSAGE_ID.test(messageId) || rest.length > 2) return notFound();
   if (rest.length === 2) {
-    return rest[1] === "claim" && request.method === "POST" ? await handleClaimMessage(request, env, row, messageId, now) : notFound();
+    if (rest[1] !== "claim" || request.method !== "POST") return notFound();
+    // Recheck the stored text on every claim, including a retry from a
+    // different image after sign-in. Never trust a previous list request.
+    if (!verifiesConnections) {
+      const message = await readMessage(env, launchId, messageId);
+      if (!message) return notFound();
+      if (hasBoundModelMention(message.text)) return connectionUpdateNeeded();
+    }
+    return await handleClaimMessage(request, env, row, messageId, now);
   }
   return request.method === "PUT" ? await handleReportMessage(request, env, row, messageId, now) : notFound();
 }
@@ -203,6 +243,15 @@ export async function addLaunchMessage(env: CloudEnv, launch: LaunchRow, message
   const opening = request_?.chat ?? request_?.cli;
   const legacyCli = launch.kind === "lane" && request_?.launch?.kind === "cli";
   if (launch.kind !== "chat" && !request_?.cli && !legacyCli) return badRequest("Only a chat or CLI launch takes messages.");
+  if (launch.instance_id && hasBoundModelMention(text)) {
+    const computer = await ownedComputer(env, launch.user_id, launch.instance_id);
+    if (computer?.ade_version_at != null && !namesFeature(computer.ade_features, CLOUD_CONNECTION_FEATURE)) {
+      const existing = await readMessage(env, launch.launch_id, messageId);
+      // A saved-chat send can reach this route through a continuation.
+      // A refusal must not tell the client to wake and send directly.
+      return existing ? { message: messageOf(existing), created: false } : connectionUpdateNeeded("route_needs_computer");
+    }
+  }
   // One statement: added only while the chat doesn't exist and the launch is open, under the cap.
   const insert = () => env.DB.prepare(`
     insert into cloud_launch_messages (launch_id, message_id, user_id, seq, text, provider, model_id, state, created_at, updated_at)

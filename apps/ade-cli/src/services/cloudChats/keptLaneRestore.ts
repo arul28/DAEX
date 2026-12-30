@@ -60,7 +60,7 @@ import type {
 import { CLOUD_BACKUP_NEVER_SAVED_SENTENCE, CLOUD_BACKUP_NOT_SAVED_SENTENCE } from "../../../../account-directory/src/cloud/contract";
 import { CloudApiError, type CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
 import { isNativeSubagentCopy } from "../../../../desktop/src/shared/cloudSavedChats";
-import type { AgentChatCrossMachineHandoffCapsule } from "../../../../desktop/src/shared/types";
+import { isConnectionRoute, isOpenCodeConnectionModel, savedOpenCodeConnection } from "../../../../desktop/src/shared/connectionRoute";
 import { CLOUD_LANE_BRANCH_METADATA, cloudMachineLaneFactsOf } from "../../../../desktop/src/shared/cloudLaneLaunch";
 import { CLOUD_MACHINE_KEY_METADATA } from "../../../../desktop/src/shared/cloudMachineOfInstance";
 import { isRestingStatus } from "../../../../account-directory/src/cloud/plans";
@@ -77,7 +77,7 @@ import { normalizeGitRemoteIdentity } from "../../../../desktop/src/shared/cross
 import { AdeExpectedError } from "../../../../desktop/src/shared/expectedError";
 import { runWithConcurrency } from "../../../../desktop/src/shared/concurrency";
 import { runGitWithGithubAuthFallback } from "../../../../desktop/src/main/services/git/gitTransportAuth";
-import { assertCliHistoryCurrent, firstWithParents, modelProvider, parentsFirst, readCapsule, restoreCloudChat, type CloudChatRestoreDeps, type CloudChatRestoreResult } from "./cloudChatRestore";
+import { assertCliHistoryCurrent, firstWithParents, modelProvider, parentsFirst, readCapsule, requireConsolePreflight, requireSavedChatPreflight, restoreCloudChat, type CloudChatRestoreDeps, type CloudChatRestoreResult, type SavedChatRoute } from "./cloudChatRestore";
 import { prepareLaneBranchFromBackup, restoreLaneBackupWithRetention, restoreUnownedBranches, savedWorkLeftSentence } from "./cloudLaneBackup";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 
@@ -133,7 +133,7 @@ export type KeptLaneRestoreProject = {
   /** Whether a chat or CLI with this id exists on this machine. */
   hasSession: (sessionId: string) => Promise<boolean>;
   preflightChat: NonNullable<CloudChatRestoreDeps["preflightChat"]>;
-  preflightCli: (tool: string, route: CloudSessionRow["cliRoute"], capsule: AgentChatCrossMachineHandoffCapsule | null) => Promise<void>;
+  preflightCli: NonNullable<CloudChatRestoreDeps["preflightCli"]>;
   restore: CloudChatRestoreDeps["restore"];
   restoreCli: NonNullable<CloudChatRestoreDeps["restoreCli"]>;
   adopt: CloudChatRestoreDeps["adopt"];
@@ -504,12 +504,14 @@ export function createKeptLaneRestores(deps: KeptLaneRestoresDeps): KeptLaneRest
           continue;
         }
         try {
+          const route = row.kind === "cli" ? row.cli?.cliRoute : row.settings;
           const result = await restoreCloudChat({
             api,
             instanceId: null,
             machineKey,
             logger,
             preflightChat: project.preflightChat,
+            preflightCli: project.preflightCli,
             restore: project.restore,
             restoreCli: project.restoreCli,
             adopt: project.adopt,
@@ -517,9 +519,13 @@ export function createKeptLaneRestores(deps: KeptLaneRestoresDeps): KeptLaneRest
             release: project.release,
           }, {
             fromMachineKey: row.fromMachineKey,
+            ...(isConnectionRoute(route?.presetId) ? { connectionPresetId: route?.presetId ?? undefined } : {}),
+            ...(route?.openCodeSelection ? { openCodeSelection: route.openCodeSelection } : {}),
+            ...(route?.connectionKeyVersion ? { connectionKeyVersion: route.connectionKeyVersion } : {}),
             chatId: row.chatId,
             laneId: lane.localLaneId,
-            modelId: null,
+            modelId: row.kind === "cli" ? row.cli?.cliRoute?.model ?? null
+              : row.settings?.connectionKeyVersion ? row.settings.modelId ?? row.model ?? null : null,
             // No message: the chat or CLI comes back and waits for the person.
             prompt: "",
             clientMessageId: `kept-lane-${row.chatId}`.slice(0, 128),
@@ -692,28 +698,39 @@ export function createKeptLaneRestores(deps: KeptLaneRestoresDeps): KeptLaneRest
               assertCliHistoryCurrent(row.cli, saved);
               const tool = row.cli?.toolType ?? saved?.capsule.cli?.toolType;
               if (!tool) throw new AdeExpectedError("Couldn't check a saved CLI in this lane. Nothing was deleted.", "user");
-              await project.preflightCli(tool, row.cli?.cliRoute, saved?.capsule ?? null);
+              const route = row.cli?.cliRoute;
+              requireConsolePreflight(route, route?.model, await project.preflightCli(tool, route, saved?.capsule ?? null));
               continue;
             }
             // Older writers kept their launch choice only in the capsule.
             const settings = row.settings;
-            const hasRoute = settings && ("credentialId" in settings || "presetId" in settings || settings.requiresLocalKey);
+            if (!settings?.openCodeSelection && !isConnectionRoute(settings?.presetId)
+              && (settings?.connectionKeyVersion !== undefined || isOpenCodeConnectionModel(row.model) || isOpenCodeConnectionModel(settings?.modelId))
+              && (row.provider !== "opencode" || !savedOpenCodeConnection(settings?.modelId, settings?.connectionKeyVersion, row.model))) {
+              throw new AdeExpectedError("Couldn't verify this chat’s original OpenCode key and model. Nothing was deleted.", "user");
+            }
+            const hasRoute = settings && ("credentialId" in settings || "presetId" in settings || settings.requiresLocalKey
+              || settings.openCodeSelection || settings.connectionKeyVersion !== undefined);
             const legacy = hasRoute ? null : (await readCapsule(api, row.fromMachineKey, row.chatId, logger))?.capsule;
-            const source = row.provider || modelProvider(settings?.modelId || row.model) || legacy?.source.provider;
+            const presetId = settings?.presetId ?? legacy?.route?.presetId;
+            const source = row.provider || modelProvider(settings?.modelId || row.model, presetId) || legacy?.source.provider;
             const original = legacy?.source.provider === source ? legacy : null;
             const portable = original?.route?.dropped ? null : original?.route;
             const model = settings?.modelId || original?.target?.targetModelId || row.model;
             if (!model) throw new AdeExpectedError("Couldn't check a saved model in this lane. Nothing was deleted.", "user");
-            const destination = modelProvider(model);
+            const destination = settings?.connectionKeyVersion ? "opencode" : modelProvider(model, presetId);
             if (source && destination && source !== destination) {
               throw new AdeExpectedError("The saved chat's provider changed. Nothing was deleted.", "user");
             }
-            await project.preflightChat(model, {
+            const route: SavedChatRoute = {
+              ...(settings?.openCodeSelection ? { openCodeSelection: settings.openCodeSelection } : {}),
+              ...(settings?.connectionKeyVersion ? { connectionKeyVersion: settings.connectionKeyVersion } : {}),
               presetId: settings?.presetId ?? portable?.presetId ?? undefined,
               credentialId: settings?.credentialId ?? portable?.credentialId ?? undefined,
               requiresLocalKey: settings?.requiresLocalKey,
               inheritedUnattended: settings?.inheritedUnattended || legacy?.source.inheritedUnattended,
-            });
+            };
+            requireSavedChatPreflight(route, model, await project.preflightChat(model, route));
           }
         }
         const at = now();

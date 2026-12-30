@@ -1235,6 +1235,31 @@ Reopening clears missing and young GitHub holds on the next check.
   refresh's too); a revision with no size yet is counted apart, never priced at
   0. Snapshots are in the report only, not in the month's estimate or the cap.
 
+## Account API connections
+
+`src/cloud/apiConnections.ts` serves the signed-in account on desktop, web
+and iPhone without starting a computer. Only the Worker can use the relay’s
+connection administration route to read a saved connection for editing.
+
+| Route under `/cloud/api-connections` | Behavior |
+| --- | --- |
+| `GET` | Masked summaries and eligible native key references. |
+| `PUT` | Save the draft and models. Supply the revision read, or `absent` for a new client-generated ID. |
+| `DELETE /:id` | Remove at the revision supplied in `If-Match` or the `revision` query parameter. |
+| `POST /models`, `POST /test` | Probe a public endpoint. Linked keys and OpenCode Console plans cannot use this probe. |
+| `GET /preferences`, `PUT /preferences` | Read preferences and their revision, or apply one change at that revision. |
+
+A stale edit returns 409. Refresh before trying again. A default referencing
+an API connection also needs its own current revision and eligibility on the
+chosen computer. The native key’s `useForCloudChats` switch remains separate.
+
+**Rollout.** Deploy the [push relay](../push-relay/README.md#api-connections)
+before the account directory, as in `.github/workflows/deploy-web.yml`.
+The relay enforces revisions, scopes and the versioned record format.
+Hosts advertise `direct_connections` and the launch client sends
+`direct_connections=1`. A host that cannot verify a pinned direct route
+must update before taking the work. See [Cloud routing](../../docs/features/ade-cloud/README.md#api-connections-on-daex-cloud).
+
 ## Launches from the web and the phone
 
 A person with no computer of their own starts a chat on ADE Cloud straight

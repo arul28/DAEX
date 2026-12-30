@@ -46,6 +46,8 @@ import {
 import { isProviderSlashCommandInput } from "./chatSlashCommands";
 import { PI_READ_ONLY_TOOLS, PI_SEARCH_TOOLS } from "./piTools";
 import { resolveClaudeCliModelAlias } from "./claudeCliModels";
+import { decodeConnectionRoute, isConnectionRoute } from "./connectionRoute";
+import { parseOpenCodeSelection, type ConnectionSelection } from "./connectionPreferences";
 import { grokSupervisionEnv } from "./grokSupervision";
 import { decodeOpenCodeRegistryId, decodePiRegistryId, getModelById, resolveAcpModelDescriptor } from "./modelRegistry";
 import { devinPermissionModeFromLegacyPermissionMode, musePermissionModeFromLegacyPermissionMode } from "./modelPermissions";
@@ -268,21 +270,38 @@ export type CliIdentityResumeMetadataArgs = {
   instanceId?: string | null;
   presetId?: string | null;
   credentialId?: string | null;
+  disableAutomaticApiKey?: boolean;
+  openCodeSelection?: ConnectionSelection;
+  connectionKeyVersion?: string;
 };
 
 /** Build the durable identity metadata shared by local and sync CLI launches. */
 export function buildCliIdentityResumeMetadata(
   args: CliIdentityResumeMetadataArgs,
 ): TerminalResumeMetadata | null {
+  const direct = decodeConnectionRoute(args.presetId);
+  if (isConnectionRoute(args.presetId) && (!direct || direct.harness === "copilot" || direct.harness !== args.provider
+    || args.instanceId != null || args.credentialId != null || args.connectionKeyVersion !== undefined
+    || (args.model != null && args.model !== direct.model))) {
+    throw new Error("Choose the CLI connection and model together.");
+  }
   const instanceId = args.instanceId?.trim() || null;
   const presetId = args.presetId?.trim() || null;
   const credentialId = args.credentialId?.trim() || null;
+  const openCodeSelection = parseOpenCodeSelection(args.openCodeSelection);
+  if (args.openCodeSelection !== undefined && (!openCodeSelection || args.provider !== "opencode"
+    || instanceId || presetId || credentialId || openCodeSelection.keyVersion !== args.connectionKeyVersion)) {
+    throw new Error("Choose the OpenCode connection and model together.");
+  }
   const identity = {
+    ...(openCodeSelection ? { openCodeSelection } : {}),
+    ...(args.provider === "opencode" && args.connectionKeyVersion ? { connectionKeyVersion: args.connectionKeyVersion } : {}),
     ...(instanceId ? { instanceId } : {}),
     ...(presetId ? { presetId } : {}),
     ...(credentialId ? { credentialId } : {}),
   };
-  if (Object.keys(identity).length === 0) return null;
+  const google = args.provider === "antigravity" && args.disableAutomaticApiKey === true;
+  if (!google && Object.keys(identity).length === 0) return null;
 
   return {
     provider: args.provider,
@@ -293,7 +312,8 @@ export function buildCliIdentityResumeMetadata(
       ...(args.droidPermissionMode !== undefined ? { droidPermissionMode: args.droidPermissionMode } : {}),
       ...(args.musePermissionMode !== undefined ? { musePermissionMode: args.musePermissionMode } : {}),
       ...(args.devinPermissionMode !== undefined ? { devinPermissionMode: args.devinPermissionMode } : {}),
-      model: args.model,
+      ...(google ? { disableAutomaticApiKey: true } : {}),
+      model: direct?.model ?? args.model,
       reasoningEffort: args.reasoningEffort,
       fastMode: args.fastMode,
       ...(args.fastMode === true && args.fastTier === "ultrafast" ? { fastTier: "ultrafast" as const } : {}),
@@ -3342,7 +3362,10 @@ function buildProviderResumeLaunchCommand(
     : hasPermissionModeOverride
       ? null
       : metadata.launch.codexConfigSource;
-  const model = overrides.model !== undefined ? overrides.model : metadata.launch.model;
+  // Session storage also renders a resume command without the resolved env.
+  // Keep the connection's raw id there, even for names that look like aliases.
+  const connection = decodeConnectionRoute(trackedCliResumePresetId(metadata));
+  const model = overrides.model !== undefined ? overrides.model : metadata.launch.model ?? connection?.model;
   const reasoningEffort = overrides.reasoningEffort !== undefined
     ? overrides.reasoningEffort
     : metadata.launch.reasoningEffort;
@@ -3362,7 +3385,7 @@ function buildProviderResumeLaunchCommand(
     ? null
     : metadata.launch.musePermissionMode ?? null;
   const prompt = normalizeCliFlagValue(overrides.prompt);
-  const passthroughModelId = overrides.preset?.passthroughModelId === true;
+  const passthroughModelId = !!connection || overrides.preset?.passthroughModelId === true;
   const modelForLaunch = passthroughModelId
     ? normalizeCliFlagValue(model)
     : model;

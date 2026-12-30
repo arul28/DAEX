@@ -1,4 +1,6 @@
 import { BRAND } from "../../../desktop/src/shared/brand";
+import { parseOpenCodeSelection, type ConnectionSelection } from "../../../desktop/src/shared/connectionPreferences";
+import { decodeConnectionRoute, isConnectionRoute, isOpenCodeConnectionModel, savedOpenCodeConnection } from "../../../desktop/src/shared/connectionRoute";
 import { PRODUCT_NAME_PATTERN } from "../../../desktop/src/shared/brandNames";
 import type { RoutineEventFacts, RoutineEventFilter } from "../../../desktop/src/shared/routineEventFilter";
 import type { SessionToolUse } from "../../../desktop/src/shared/sessionToolUse";
@@ -2502,6 +2504,8 @@ type CloudChatRowTextSetting = (typeof CLOUD_CHAT_ROW_TEXT_SETTINGS)[number];
  * (for example `reasoningEffort: null` is the model's default level).
  */
 export type CloudChatRowSettings = Partial<Record<CloudChatRowTextSetting, string | null>> & {
+  openCodeSelection?: ConnectionSelection;
+  connectionKeyVersion?: string;
   /** Account key selection only. Never copy a secret or a device-specific credential id. */
   credentialId?: "default" | null;
   /** A device-only key must be reselected on the destination. */
@@ -2528,15 +2532,34 @@ const ROW_PRESET_ID_MAX_CHARS = 1_024;
  * left out. Null when nothing is left. The computer passes its whole chat
  * summary; the server checks what the computer sent again.
  */
-export function cloudChatRowSettingsOf(value: unknown): CloudChatRowSettings | null {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
-  const record = value as Record<string, unknown>;
+export function cloudChatRowSettingsOf(value: unknown, row?: { provider?: unknown; model?: unknown } | null): CloudChatRowSettings | null {
+  const record: Record<string, unknown> = value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
   const settings: CloudChatRowSettings = {};
+  const provider = row?.provider ?? record.provider;
+  const model = row?.model ?? record.model;
+  const directId = typeof record.presetId === "string" && isConnectionRoute(record.presetId) ? record.presetId : undefined;
   if (record.inheritedUnattended === true || record.surface === "automation" || record.automationId || record.automationRunId) {
     settings.inheritedUnattended = true;
   }
   if (record.credentialId === "default" || record.credentialId === null) settings.credentialId = record.credentialId;
-  else if (record.requiresLocalKey === true || (typeof record.credentialId === "string" && record.credentialId.trim())) settings.requiresLocalKey = true;
+  if (record.requiresLocalKey === true || (typeof record.credentialId === "string"
+    && record.credentialId !== "default" && record.credentialId.trim())) settings.requiresLocalKey = true;
+  if (record.openCodeSelection !== undefined) {
+    const choice = parseOpenCodeSelection(record.openCodeSelection);
+    if (choice?.id.startsWith("api:") && choice.keyVersion && choice.keyVersion === record.connectionKeyVersion
+      && !record.credentialId && !record.presetId && !record.instanceId && !record.cloudKeyVersion) {
+      settings.openCodeSelection = choice;
+      settings.connectionKeyVersion = choice.keyVersion;
+    } else settings.requiresLocalKey = true;
+  } else if (!directId && (isOpenCodeConnectionModel(record.modelId) || isOpenCodeConnectionModel(model)
+    || (record.connectionKeyVersion !== undefined && (!provider || provider === "opencode")))) {
+    // A registry ID identifies a key slot, never the revision in use when
+    // the chat was saved. Legacy rows without the pin cannot be resumed.
+    const pin = savedOpenCodeConnection(record.modelId, record.connectionKeyVersion, model);
+    if (!pin || (provider && provider !== "opencode") || record.credentialId || record.presetId
+      || record.instanceId || record.cloudKeyVersion != null || settings.requiresLocalKey) settings.requiresLocalKey = true;
+    else settings.connectionKeyVersion = pin.connectionKeyVersion;
+  }
   for (const key of CLOUD_CHAT_ROW_TEXT_SETTINGS) {
     const entry = record[key];
     if (entry === null) settings[key] = null;
@@ -2545,6 +2568,15 @@ export function cloudChatRowSettingsOf(value: unknown): CloudChatRowSettings | n
       && entry.length <= (key === "presetId" ? ROW_PRESET_ID_MAX_CHARS : ROW_SETTING_MAX_CHARS)
       && ROW_SETTING_TOKEN.test(entry)
     ) settings[key] = entry;
+  }
+  if (directId) {
+    const direct = decodeConnectionRoute(directId);
+    if (!direct || record.requiresLocalKey || record.connectionKeyVersion !== undefined || record.openCodeSelection !== undefined
+      || record.instanceId || record.cloudKeyVersion !== undefined || record.credentialId
+      || (record.modelId != null && record.modelId !== direct.model)) settings.requiresLocalKey = true;
+    // A direct model can contain spaces. Preserve the exact validated name
+    // even when it isn't a token in the regular registry.
+    else if (record.modelId != null) settings.modelId = direct.model;
   }
   if (typeof record.fastMode === "boolean") settings.fastMode = record.fastMode;
   if (record.fastTier === "ultrafast" || record.fastTier === null) settings.fastTier = record.fastTier;
@@ -3130,6 +3162,10 @@ export type CloudChatMessageAddResult = {
 
 /** What the computer lists: its own queued messages, oldest first, with what it needs to send them. */
 export type CloudComputerQueuedMessage = CloudChatQueuedMessage & {
+  openCodeSelection?: ConnectionSelection;
+  connectionKeyVersion?: string;
+  /** The saved direct connection observed at enqueue, never a request to switch. */
+  connectionPresetId?: string;
   /** The chat's project on the computer, from its saved row; null when the row never named it. */
   projectId: string | null;
   laneId: string | null;
@@ -3144,6 +3180,10 @@ export type CloudComputerQueuedMessage = CloudChatQueuedMessage & {
   botAsk?: CloudBotAskEnvelope | null;
   remoteWake?: CloudRemoteWakeEnvelope | null;
 };
+
+/** The computer also checks this selection for sends queued before a launch finished. */
+export type CloudSendConnection = Pick<CloudComputerQueuedMessage,
+  "provider" | "modelId" | "targetKind" | "connectionPresetId" | "connectionKeyVersion" | "openCodeSelection" | "settings">;
 
 /**
  * The `error` of a queued message whose chat the computer has the lane for but
@@ -3207,7 +3247,9 @@ export const CLOUD_COMPUTER_COMMANDS = {
  * image. The computer also names them on each queue read
  * (`CLOUD_COMPUTER_FEATURES_HEADER`), which is what decides that read.
  */
-export const CLOUD_COMPUTER_FEATURES = ["chat_queue", "chat_controls", "remote_wake", "session_edits", "chat_restore", "person_use", "scout_move"] as const;
+/** This reader verifies a direct connection before launching or delivering a message. */
+export const CLOUD_CONNECTION_FEATURE = "direct_connections";
+export const CLOUD_COMPUTER_FEATURES = ["chat_queue", "chat_controls", "remote_wake", "session_edits", "chat_restore", "person_use", "scout_move", CLOUD_CONNECTION_FEATURE] as const;
 export type CloudComputerFeature = typeof CLOUD_COMPUTER_FEATURES[number];
 /** The header a computer names its features in on its queue reads (`GET /cloud/instances/:id/messages`): a comma list. */
 export const CLOUD_COMPUTER_FEATURES_HEADER = "x-ade-computer-features";
@@ -3473,7 +3515,8 @@ export const CLOUD_SESSION_MAX_PER_COMPUTER = 50;
 
 /** What the computer sends with a copy. */
 export type CloudSessionRowInput = {
-  /** Kept even when there is no portable conversation file. Omitted by older computers. */
+  /** Omitted by older computers. OpenCode CLI has no portable conversation
+   * file, so this row alone pins its registry model and account key revision. */
   cliRoute?: CliSessionRoute;
   /** Identifies the CLI history saved alongside this screen. Older computers omit it. */
   cliHistoryRevision?: string;
@@ -4339,8 +4382,10 @@ export type CloudServerLaunchRequest = {
     provider: string;
     modelId: string;
     credentialId?: "default";
-    /** Client's one-time selection. A constraint on the current key, never evidence of eligibility. */
+    /** Client's version constraint. Without a credential override the Cloud default must still be enabled. */
     expectedCloudKeyVersion?: string;
+    /** Server-owned. Confirming the Settings default must never turn it into a per-chat override. */
+    automaticCloudKey?: true;
     /** Server-pinned native key generation, never a credential or a hint. */
     cloudKeyVersion?: string;
     effort?: string | null;
@@ -4410,6 +4455,10 @@ export type CloudServerLaunchRequest = {
   continueChat?: {
     machineKey: string;
     chatId: string;
+    /** Server copy of the saved API selection. Must still match the destination's restore. */
+    connectionPresetId?: string;
+    openCodeSelection?: ConnectionSelection;
+    connectionKeyVersion?: string;
     /** `cli`: the saved row is a CLI session copy (`chatId` is its session id); the computer restores the CLI. Left out: a chat. */
     kind?: "chat" | "cli";
     /**

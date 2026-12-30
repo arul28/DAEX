@@ -518,6 +518,7 @@ import {
 } from "./services/account/sharedAccountAuthService";
 import { cliGitTokenClient } from "./services/github/cliGitTokenClient";
 import { noteGuestTurnForGitTokens } from "../../desktop/src/main/services/github/githubShellShim";
+import { openCodeProjectSessions, registerOpenCodeAccountSessions } from "../../desktop/src/main/services/opencode/openCodeAccountGuard";
 import { attachSharedModelRouter, createModelRouterService } from "../../desktop/src/main/services/router/modelRouterService";
 import { createModelRegistryStore, createWorkerRegistryFetcher } from "../../desktop/src/main/services/router/modelRegistryStore";
 import { createTeardownStack, type RuntimeDisposeReason } from "./services/runtime/startupTeardown";
@@ -4031,6 +4032,12 @@ export async function createAdeRuntime(args: {
     const modelRouter = sharedModelRouter.service;
 
     let agentChatService = headlessLinearServices.agentChatService as unknown as ReturnType<typeof createAgentChatService> | null;
+    // Each brain hosts multiple projects but they use one OpenCode account
+    // store. A switch in this project must also see work in the other ones.
+    teardown.push(registerOpenCodeAccountSessions(() => openCodeProjectSessions({
+      projectId: syncRuntimeOptions?.registryProjectId ?? projectId,
+      agentChatService, sessionService, ptyService,
+    })));
     /** The chat service below runs: what a client did to a sleeping computer's chats can be done to them now. */
     let savedEditsReady = false;
     /** Settles it as a client asked. One held back (a turn runs) throws, so the ask stays for the next pass. */

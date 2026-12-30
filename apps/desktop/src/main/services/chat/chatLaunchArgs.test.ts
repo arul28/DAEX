@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { encodeConnectionRoute } from "../../../shared/connectionRoute";
 import {
   parseAgentChatCreateFields,
   parseAgentChatFileRefs,
@@ -22,6 +23,20 @@ function rawLaunch(chat: Record<string, unknown>) {
 }
 
 describe("chatLaunchArgs (desktop action + sync host share this parser)", () => {
+  it("validates the original model and billing choice before normalizing a remote launch", () => {
+    const model = "vendor/model:latest";
+    const presetId = encodeConnectionRoute({ harness: "codex", id: LAUNCH_ID, revision: "r1", model });
+    const create = { provider: "codex", model, presetId };
+    const launch = (change: Record<string, unknown>) =>
+      parseChatLaunchArgs(rawLaunch({ create: { ...create, ...change }, message: { text: "hello" } }));
+    expect(launch({})).toMatchObject({ chat: { create } });
+    for (const change of [
+      { presetId: " " + presetId }, { presetId: presetId + " " }, { model: model + " " },
+      { modelId: "other" }, { provider: "claude" }, { credentialId: "default" },
+      { instanceId: "account" }, { presetSnapshot: {} }, { connectionKeyVersion: "r1" },
+    ]) expect(() => launch(change)).toThrow(/API connection/);
+  });
+
   it("keeps the selected saved key on remote chat creation", () => {
     expect(parseAgentChatCreateFields({ provider: "claude", credentialId: "  second " }).credentialId).toBe("second");
     expect(parseAgentChatCreateFields({ credentialId: " " }).credentialId).toBeUndefined();

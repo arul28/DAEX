@@ -44,6 +44,12 @@ import { enqueueRepoSnapshotForComputer, markSnapshotMissing, routeRepoSnapshots
 import { relayCallerOf, serverGitCheck, type RelayEnv } from "./accountVault";
 import { eligibleCloudKey, routeAccountSignIns } from "./accountSignIns";
 import { apiConnectionPath, routeApiConnections } from "./apiConnections";
+import { apiBase, connectionPreferencesPath, isLoopback, matchesConsoleSource, OPEN_CODE_CONSOLE_BASE_URL, openCodeConsoleModelSource, type ApiConnectionResult } from "../../../desktop/src/shared/apiConnections";
+import { isConnectionEnabled, preferredConnection } from "../../../desktop/src/shared/connectionPreferences";
+import { nativeKeyProvider } from "../../../desktop/src/shared/types/apiCredentials";
+import { directConnectionReason } from "../../../desktop/src/shared/connectionCompatibility";
+import { sameNativeKey } from "../../../desktop/src/shared/nativeKeyLink";
+import { DAEX_CLOUD_WHERE_KEY, whereAllowsMachine } from "../whereScope";
 import { routeAccountSecrets } from "./accountSecrets";
 import { routeBotCopy, routeBotShelf, routeCtoCopy } from "./ctoCopy";
 import { BOT_HAS_COMPUTER_MESSAGE, LIVE_BOT_COMPUTER_SQL, botFactsApplied, botFactsOf, botFactsStatement, botLinkLaunched, liveBotComputer, liveBotComputerBinds, type CloudBotFacts } from "./botComputers";
@@ -3640,6 +3646,14 @@ function chatMessagesRouteOf(path: string): { machineKey: string; chatId: string
 /** What a start of a server launch needs, for `POST /cloud/launches` and the queue's continue launch alike. */
 function launchDepsFor(request: Request, env: CloudEnv, userId: string, provider: CloudProvider | null, ctx: CloudRequestContext): LaunchRouteDeps {
   const authorization = request.headers.get("authorization");
+  // Read the same redacted, account-scoped metadata the picker sees.
+  // Never read an unscoped credential into the launch service.
+  const read = async (path: string): Promise<ApiConnectionResult> => {
+    const url = new URL(path, request.url);
+    const result = await routeApiConnections(new Request(url, { headers: request.headers }), url, path, env, userId);
+    if (!result.ok) throw new Error("Couldn't check Cloud API connections.");
+    return await result.json() as ApiConnectionResult;
+  };
   return {
     provider,
     now: ctx.now,
@@ -3702,6 +3716,38 @@ function launchDepsFor(request: Request, env: CloudEnv, userId: string, provider
       return freeModelGateOf(await freeModelsAccountState(env as GravityEnv, account, sponsoredRequester(request), ctx.now));
     },
     cloudKeyVersion: async (provider, explicit) => (await eligibleCloudKey(env, request.headers.get("authorization"), provider, explicit))?.keyVersion,
+    cloudNativeKeyAllowed: async (harness, version, explicit) => {
+      const { preferences } = await read(connectionPreferencesPath);
+      const vendor = nativeKeyProvider(harness);
+      if (!preferences || !vendor) return false;
+      const id = `key:${vendor}:default` as const;
+      const target = { machineKey: DAEX_CLOUD_WHERE_KEY, harness };
+      if (!isConnectionEnabled(preferences, target, id)) return false;
+      const pinned = preferredConnection(preferences, target);
+      return explicit || !pinned || (pinned.id === id && pinned.keyVersion === version);
+    },
+    cloudConnectionAvailable: async (route, mode, continuing) => {
+      const { connections, nativeKeys } = await read(apiConnectionPath);
+      const row = connections?.find(item => item.id === route.id);
+      const base = row && apiBase(row.baseUrl);
+      if (!row || !base || isLoopback(base) || base.protocol !== "https:" || row.revision !== route.revision
+        || !whereAllowsMachine(row.where, null, true)) return false;
+      if (route.harness === "opencode" && route.source) {
+        // A Console key may cover both plans. The saved full registry id,
+        // including the plan, is the only model the launch can request.
+        if (row.openCodeConsole !== true || row.baseUrl !== OPEN_CODE_CONSOLE_BASE_URL || row.format !== "chat"
+          || row.nativeKeyRef || !row.keyTail || row.headerNames.length || !matchesConsoleSource(row, "opencode", route.source)
+          || !row.models.includes(route.model) || openCodeConsoleModelSource(route.model) !== route.source) return false;
+      } else if (row.openCodeConsole || !(row.harnesses ?? ["opencode"]).includes(route.harness)
+        || directConnectionReason(row, route.harness, mode, route.model)) return false;
+      if (row.nativeKeyRef && !nativeKeys?.some(source => sameNativeKey(source.nativeKeyRef, row.nativeKeyRef)
+        && whereAllowsMachine(source.where, null, true))) return false;
+      if (continuing) return true;
+      const { preferences } = await read(connectionPreferencesPath);
+      return !!preferences && isConnectionEnabled(preferences, {
+        machineKey: DAEX_CLOUD_WHERE_KEY, harness: route.harness,
+      }, `api:${route.id}`);
+    },
     wakeComputer: provider
       ? async (computer, options) => {
         const result = await wakeOwnedComputer(request, env, computer, provider, ctx, {
@@ -4107,9 +4153,13 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
   }
 
   if (path === apiConnectionPath || path.startsWith(apiConnectionPath + "/")) {
+    const expectedUserId = url.searchParams.get("expectedUserId");
+    if (expectedUserId !== null && expectedUserId !== userId) {
+      return fail("stale", "Your account changed. Reopen Providers.", 409);
+    }
     const bucket = request.method === "POST" ? "api_connection_checks" : "api_connections";
     if (!await takeRequest(env, userId, bucket, Date.now())) return tooManyRequests();
-    return routeApiConnections(request, url, path, env);
+    return routeApiConnections(request, url, path, env, userId);
   }
 
   const provider = providerFor(env, waitUntil);

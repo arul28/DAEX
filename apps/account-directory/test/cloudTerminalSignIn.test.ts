@@ -1,4 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { encodeConnectionRoute } from "../../desktop/src/shared/connectionRoute";
+import { encodeMentionConnection } from "../../desktop/src/shared/mentionConnection";
+import { connectionPreferencesVaultKey, OPEN_CODE_CONSOLE_BASE_URL } from "../../desktop/src/shared/apiConnections";
+import { encodeOpenCodeRegistryId } from "../../desktop/src/shared/opencodeProviders";
 import { hasSavedCloudSignInKey } from "../src/cloud/accountSignIns";
 import { CLOUD_LAUNCH_SIGN_IN_TIMED_OUT, CLOUD_SIGN_IN_CODE_RETRY, CLOUD_SIGN_IN_END_GRACE_MS, CLOUD_SIGN_IN_WAIT_MS } from "../src/cloud/contract";
 import { SIGN_IN_ENDED_FREE_NOTE } from "../src/cloud/signInWait";
@@ -45,13 +49,19 @@ describe("Claude CLI launch sign-in", () => {
 
   const version = "a".repeat(32);
   const replacement = "b".repeat(32);
-  function cloudKeyFixture(vendor: string, enabled: boolean, rejected = false, keyVersion = version) {
+  function cloudKeyFixture(vendor: string, enabled: boolean, rejected = false, keyVersion = version, disabledFor?: string) {
     Object.assign(harness.env, {
       PUSH_RELAY_URL: "https://relay.test",
       ACTIVITY_RELAY: { fetch: async (input: RequestInfo | URL) => {
         const url = new URL(String(input));
         const kind = url.searchParams.get("kind");
         const key = url.searchParams.get("key");
+        if (key === connectionPreferencesVaultKey && disabledFor) {
+          const value = JSON.stringify({ version: 1, targets: [{
+            machineKey: "__ade_cloud__", harness: disabledFor, disabled: [`key:${vendor}:default`], preferred: [],
+          }] });
+          return Response.json({ ok: true, item: { scope: "all", kind, key, value, updatedAt: new Date(clock).toISOString() } });
+        }
         const value = key === vendor ? "test-key" : key === "native-key-summary-" + vendor
           ? JSON.stringify({ keyVersion, useForCloudChats: enabled, rejectedAt: rejected ? "2026-11-01T00:00:00.000Z" : null }) : null;
         return Response.json({ ok: true, item: value ? { scope: "all", kind, key, value } : null });
@@ -87,6 +97,8 @@ describe("Claude CLI launch sign-in", () => {
       expect(await (await start({ madeBy: { kind: "agent", agent: "chat" } })).json()).toMatchObject({ error: { code: "cli_only" } });
     }
     const explicit = { chat: { ...body.chat, credentialId: "default", expectedCloudKeyVersion: version } };
+    cloudKeyFixture(vendor, true, false, version, provider);
+    expect(await (await start(explicit)).json()).toMatchObject({ error: { code: "key_unavailable" } });
     cloudKeyFixture(vendor, false, false, replacement);
     expect(await (await start(explicit)).json()).toMatchObject({ error: { code: "key_unavailable" } });
     cloudKeyFixture(vendor, true, true);
@@ -99,7 +111,211 @@ describe("Claude CLI launch sign-in", () => {
     expect((await start(explicit)).status).toBe(201);
   });
 
-  it.each(["same", "replacement", "legacy", "rejected", "unconfirmed", "cli-same", "cli-replacement"])("only retries the original Cloud key after setup fails (%s)", async scenario => {
+  it.each([
+    ["claude", "anthropic", "claude-opus-5", true],
+    ["codex", "openai", "gpt-5.5", true],
+    ["antigravity", "antigravity-gemini", "gemini-3.1-pro", true],
+    ["codex", "openai", "gpt-5.5", false],
+    ["antigravity", "antigravity-gemini", "gemini-3.1-pro", false],
+  ] as const)("rechecks the reviewed %s Settings key (%s, %s) on retry with boot confirmation %s", async (provider, vendor, modelId, confirmed) => {
+    const launchId = "1c8d3e5f-0b62-4e1f-9d2b-4a7c3e0f8b21";
+    const url = "/cloud/launches/" + launchId;
+    const chat = { provider, modelId, expectedCloudKeyVersion: version, permissions: "default", prompt: "Hi" };
+    const create = { provider, model: modelId, cloudKeyVersion: version };
+    const nested = (over = {}) => ({ kind: "chat", chat: { create: { ...create, ...over } } });
+    const start = (over = {}) => harness.send(OWNER, "POST", "/cloud/launches", {
+      ...request, launchId, kind: "chat", chat, launch: nested(), ...over,
+    });
+    const unavailable = async (over = {}) => expect(await (await start(over)).json())
+      .toMatchObject({ error: { code: "key_unavailable" } });
+    cloudKeyFixture(vendor, true, false, version, provider);
+    await unavailable();
+    cloudKeyFixture("absent", true);
+    await unavailable();
+    cloudKeyFixture(vendor, false);
+    await unavailable();
+    cloudKeyFixture(vendor, true, true);
+    await unavailable();
+    cloudKeyFixture(vendor, true, false, replacement);
+    await unavailable();
+    await unavailable({ launch: undefined });
+    await unavailable({ chat: { ...chat, expectedCloudKeyVersion: undefined } });
+    cloudKeyFixture(vendor, true);
+    for (const conflict of [
+      { cloudKeyVersion: replacement }, { credentialId: "default" }, { instanceId: provider }, { presetId: "saved" },
+      { disableAutomaticApiKey: true }, { model: "different" }, { provider: "opencode" }, { inheritedUnattended: true },
+    ]) expect((await start({ launch: nested(conflict) })).status).toBe(400);
+    for (const conflict of [
+      { chat: { ...chat, credentialId: "default" } }, { chat: { ...chat, preferApiKey: true } },
+      { madeBy: { kind: "agent", agent: "chat" } }, { launch: { ...nested(), parentGrant: {} } },
+      { continueChat: { machineKey: "cloud-previous", chatId: "saved" } },
+    ]) expect((await start(conflict)).status).toBe(400);
+    expect(harness.rows("select * from cloud_launches where launch_id = ?", launchId)).toHaveLength(0);
+    const made = { id: "settingsbox01", status: "running", type: "default", metadata: {}, resources: { cpu: 2, memory: 4, disk: 4 } };
+    harness.net.instances.set(made.id, made);
+    harness.net.once.push({ match: /^POST .*\/instances$/, reply: harness.net.reply(made, 201) });
+    expect((await start()).status).toBe(201);
+    const status = async () => (await harness.send(OWNER, "GET", url)).json();
+    const saved = await status() as { request: { chat: Record<string, unknown> } };
+    expect(saved.request.chat).toMatchObject({ provider, modelId, cloudKeyVersion: version, automaticCloudKey: true });
+    expect(saved.request.chat).not.toHaveProperty("credentialId");
+    expect(saved.request.chat).not.toHaveProperty("expectedCloudKeyVersion");
+    if (confirmed) {
+      expect((await harness.send(OWNER, "PUT", url + "/stages",
+        { selectedKey: { provider, credentialId: "default", cloudKeyVersion: version } })).status).toBe(200);
+    }
+    expect((await harness.send(OWNER, "PUT", url + "/stages", { state: "failed", error: "Clone failed" })).status).toBe(200);
+    cloudKeyFixture(vendor, false);
+    await unavailable({ retry: true });
+    expect(await status()).toMatchObject({ instanceId: made.id, state: "failed" });
+    cloudKeyFixture(vendor, true, false, replacement);
+    await unavailable({ retry: true });
+    expect((await start({ retry: true, chat: { ...chat, expectedCloudKeyVersion: replacement },
+      launch: nested({ cloudKeyVersion: replacement }) })).status).toBe(409);
+    cloudKeyFixture(vendor, true);
+    const next = { ...made, id: "settingsbox02" };
+    harness.net.instances.set(next.id, next);
+    harness.net.once.push({ match: /^POST .*\/instances$/, reply: harness.net.reply(next, 201) });
+    expect((await start({ retry: true })).status).toBe(201);
+    expect(await status()).toMatchObject({ instanceId: next.id, request: { chat: { automaticCloudKey: true, cloudKeyVersion: version } } });
+  });
+
+  it("checks the exact linked key and Cloud scope before provisioning or retrying a direct chat", async () => {
+    const launchId = "1c8d3e5f-0b62-4e1f-9d2b-4a7c3e0f8b21";
+    const url = "/cloud/launches/" + launchId;
+    const model = "vendor/namespace/model:v1";
+    const where = { mode: "everywhere", machines: [] };
+    const nativeKeyRef = { provider: "openrouter", credentialId: "default", revision: "a".repeat(64) };
+    const row = {
+      id: "50cc47e6-7c15-45e1-aac9-27c28692c32a", revision: "2026-11-01T00:00:00.000Z", nativeKeyRef,
+      baseUrl: "https://openrouter.ai/api/v1", format: "chat", models: [model], headerNames: [], where, harnesses: ["codex"],
+    };
+    const presetId = encodeConnectionRoute({ harness: "codex", id: row.id, revision: row.revision, model });
+    const body = {
+      launchId, kind: "chat", sizeId: "medium", project: request.project,
+      lane: { id: "6e2f9b4d-3c5a-4f7b-8d8e-2a1c4b6f9d32", name: "Direct chat" },
+      chat: { provider: "codex", modelId: model, permissions: "default", prompt: "Hi" },
+      launch: { kind: "chat", chat: { create: { provider: "codex", model, presetId } } },
+    };
+    const start = (over = {}) => harness.send(OWNER, "POST", "/cloud/launches", { ...body, ...over });
+    const source = { nativeKeyRef: { ...nativeKeyRef, revision: "b".repeat(64) }, where: { mode: "only", machines: ["local"] } };
+    let disabled = false;
+    Object.assign(harness.env, {
+      PUSH_RELAY_URL: "https://relay.test",
+      ACTIVITY_RELAY: { fetch: async (input: RequestInfo | URL) => {
+        const relay = new URL(String(input));
+        if (relay.pathname.endsWith("/api-connections") && !relay.search) {
+          return Response.json({ connections: [row], nativeKeys: [source] });
+        }
+        const target = { machineKey: "__ade_cloud__", harness: "codex", preferred: [], disabled: ["api:" + row.id] };
+        return Response.json({ item: disabled ? {
+          ...Object.fromEntries(relay.searchParams), updatedAt: row.revision,
+          value: JSON.stringify({ version: 1, targets: [target] }),
+        } : null });
+      } },
+    });
+    const refused = async () => expect(await (await start()).json()).toMatchObject({ error: { code: "key_unavailable" } });
+    await refused();
+    source.where = where;
+    await refused();
+    source.nativeKeyRef = nativeKeyRef;
+    source.where = { mode: "only", machines: ["local"] };
+    await refused();
+    source.where = where;
+    disabled = true;
+    await refused();
+    disabled = false;
+    row.harnesses = ["opencode"];
+    await refused();
+    row.harnesses = ["codex"];
+    expect((await start({ chat: { ...body.chat, credentialId: "default" } })).status).toBe(400);
+    for (const conflict of [
+      { connectionKeyVersion: row.revision }, { openCodeSelection: { source: "opencode" } },
+      { cloudKeyVersion: "a".repeat(32) }, { instanceId: "codex" }, { model: "model:v1" },
+      { presetId: presetId + "=" }, { presetId: " " + presetId }, { presetId: presetId.slice(0, -1) },
+    ]) {
+      const create = { ...body.launch.chat.create, ...conflict };
+      expect((await start({ launch: { kind: "chat", chat: { create } } })).status).toBe(400);
+    }
+    expect((await start({ chat: { ...body.chat, modelId: "different" } })).status).toBe(400);
+    expect(harness.rows("select * from cloud_launches where launch_id = ?", launchId)).toHaveLength(0);
+    const made = { id: "directbox0001", status: "running", type: "default", metadata: {}, resources: { cpu: 2, memory: 4, disk: 4 } };
+    harness.net.instances.set(made.id, made);
+    harness.net.once.push({ match: /^POST .*\/instances$/, reply: harness.net.reply(made, 201) });
+    expect((await start()).status).toBe(201);
+    expect((await harness.send(OWNER, "GET", url)).status).toBe(409);
+    const status = () => harness.send(OWNER, "GET", url + "?direct_connections=1");
+    expect(await (await status()).json()).toMatchObject({ request: { launch: body.launch, disableAutomaticApiKey: true } });
+    expect((await harness.send(OWNER, "GET", url + "/messages")).status).toBe(409);
+    expect(await (await harness.send(OWNER, "GET", url + "/messages?direct_connections=1")).json()).toMatchObject({
+      connection: { connectionPresetId: presetId, provider: "codex", modelId: model, targetKind: "chat" },
+    });
+    expect((await harness.send(OWNER, "PUT", url + "/stages", { state: "failed", error: "Clone failed" })).status).toBe(200);
+    row.revision = "2026-11-02T00:00:00.000Z";
+    expect(await (await start({ retry: true })).json()).toMatchObject({ error: { code: "key_unavailable" } });
+    expect(await (await status()).json()).toMatchObject({ instanceId: made.id, state: "failed" });
+  });
+
+  it.each(["chat", "cli"])("binds a Console %s to the paid plan, model and consented revision even on retry", async kind => {
+    const launchId = "1c8d3e5f-0b62-4e1f-9d2b-4a7c3e0f8b21";
+    const url = "/cloud/launches/" + launchId;
+    const zen = encodeOpenCodeRegistryId("opencode", "model-one");
+    const go = encodeOpenCodeRegistryId("opencode-go", "model-one");
+    const row = {
+      id: "50cc47e6-7c15-45e1-aac9-27c28692c32a", revision: "2026-11-01T00:00:00.000Z",
+      baseUrl: OPEN_CODE_CONSOLE_BASE_URL, format: "chat", models: [zen, go], headerNames: [], keyTail: "1234",
+      where: { mode: "everywhere", machines: [] }, harnesses: ["opencode"], openCodeConsole: true,
+    };
+    Object.assign(harness.env, {
+      PUSH_RELAY_URL: "https://relay.test",
+      ACTIVITY_RELAY: { fetch: async (input: RequestInfo | URL) => Response.json(
+        new URL(String(input)).pathname.endsWith("/api-connections") ? { connections: [row] } : { item: null },
+      ) },
+    });
+    const selection = { id: "api:" + row.id, source: "opencode", keyVersion: row.revision };
+    const body = (model = zen, overrides = {}) => {
+      const controls = { model, openCodeSelection: selection, connectionKeyVersion: selection.keyVersion, ...overrides };
+      const provider = "opencode";
+      return {
+        launchId, project: request.project, sizeId: "medium", lane: { id: "6e2f9b4d-3c5a-4f7b-8d8e-2a1c4b6f9d32", name: "Console" },
+        ...(kind === "cli" ? { kind: "lane", launch: { kind, provider, modelId: model, cli: controls, prompt: "Hi" } } : {
+          kind, chat: { provider, modelId: model, permissions: "default", prompt: "Hi" },
+          launch: { kind, chat: { create: { provider, ...controls } } },
+        }),
+      };
+    };
+    const start = (value = {}) => harness.send(OWNER, "POST", "/cloud/launches", value);
+    const goChoice = { openCodeSelection: { ...selection, source: "opencode-go" } };
+    const unbound = { openCodeSelection: undefined, connectionKeyVersion: undefined };
+    for (const invalid of [
+      body(zen, unbound), body(go, unbound),
+      body(go), body(encodeOpenCodeRegistryId("opencode", "example-free")), body(zen, { credentialId: "default" }),
+      body(zen, { connectionKeyVersion: "stale" }), body(zen, { openCodeSelection: { id: "account:local", source: "opencode" } }),
+    ]) expect((await start(invalid)).status).toBe(400);
+    row.openCodeConsole = false;
+    expect((await start(body())).status).toBe(400);
+    row.openCodeConsole = true;
+    row.models = [go];
+    expect((await start(body())).status).toBe(400);
+    row.models = [zen, go];
+    const made = { id: "consolebox001", status: "running", type: "default", metadata: {}, resources: { cpu: 2, memory: 4, disk: 4 } };
+    harness.net.instances.set(made.id, made);
+    harness.net.once.push({ match: /^POST .*\/instances$/, reply: harness.net.reply(made, 201) });
+    expect((await start(body())).status).toBe(201);
+    expect((await harness.send(OWNER, "GET", url)).status).toBe(409);
+    const status = () => harness.send(OWNER, "GET", url + "?direct_connections=1");
+    expect(await (await status()).json()).toMatchObject({ request: { launch: body().launch, disableAutomaticApiKey: true } });
+    expect(await (await harness.send(OWNER, "GET", url + "/messages?direct_connections=1")).json()).toMatchObject({
+      connection: { openCodeSelection: selection, connectionKeyVersion: selection.keyVersion, modelId: zen, targetKind: kind },
+    });
+    expect((await harness.send(OWNER, "PUT", url + "/stages", { state: "failed", error: "Clone failed" })).status).toBe(200);
+    expect((await start({ ...body(go, goChoice), retry: true })).status).toBe(409);
+    row.revision = "2026-11-02T00:00:00.000Z";
+    expect(await (await start({ ...body(), retry: true })).json()).toMatchObject({ error: { code: "key_unavailable" } });
+    expect(await (await status()).json()).toMatchObject({ instanceId: made.id, state: "failed" });
+  });
+
+  it.each(["same", "replacement", "legacy", "rejected", "unconfirmed", "cli-same", "cli-replacement", "cli-disabled"])("only retries the original Cloud key after setup fails (%s)", async scenario => {
     cloudKeyFixture("openai", true);
     const launchId = "1c8d3e5f-0b62-4e1f-9d2b-4a7c3e0f8b21";
     const url = "/cloud/launches/" + launchId;
@@ -117,6 +333,7 @@ describe("Claude CLI launch sign-in", () => {
       harness.net.instances.set(made.id, made);
       harness.net.once.push({ match: /^POST .*\/instances$/, reply: harness.net.reply(made, 201) });
       if (retry && scenario.endsWith("replacement")) cloudKeyFixture("openai", false, false, replacement);
+      if (retry && scenario === "cli-disabled") cloudKeyFixture("openai", true, false, version, "codex");
       if (retry && scenario === "rejected") cloudKeyFixture("openai", true, true);
       const response = await harness.send(OWNER, "POST", "/cloud/launches", { ...body, retry });
       if (retry && !scenario.endsWith("same")) {
@@ -196,6 +413,71 @@ describe("Claude CLI launch sign-in", () => {
         ? { exit_code: 0, stdout: JSON.stringify({ state, verdict: "refused", needsPastedCode: true }) } : null;
       const refused = await harness.send(OWNER, "POST", `/cloud/instances/${instanceId}/sign-ins/a_12345678/code`, { code: "mistyped" });
       expect(await refused.json()).toMatchObject({ state, verdict: "refused", needsPastedCode: true, reason: CLOUD_SIGN_IN_CODE_RETRY });
+    }
+  });
+
+  it("checks a child model's connection on a saved chat and on every launch claim across sign-in", async () => {
+    const model = encodeMentionConnection({
+      machineKey: "__ade_cloud__", harness: "codex", source: "openrouter",
+      id: `api:${id}`, keyVersion: "r1", modelId: "vendor/Model",
+    });
+    expect(model).toBeTruthy();
+    const message = { messageId: "followup", text: `Use (@model:${model}?effort=high&perm=plan).` };
+    const { instanceId } = await (await harness.send(OWNER, "GET", path)).json() as { instanceId: string };
+    harness.env.CLOUD_CHAT_MASTER_KEY = Buffer.alloc(32, 4).toString("base64");
+    harness.exec("update cloud_computers set machine_key = 'mk-1', ade_version_at = ?, ade_features = 'chat_queue' where instance_id = ?", clock, instanceId);
+    harness.insert("cloud_chat_copies", { user_id: OWNER, machine_key: "mk-1", chat_id: "chat-1", instance_id: instanceId, r2_key: "chats/x", updated_at: clock });
+    const saved = "/cloud/chats/mk-1/chat-1/messages";
+    const pending = path + "/messages";
+    for (const url of [saved, pending]) {
+      expect(await (await harness.send(OWNER, "POST", url, message)).json()).toMatchObject({ error: { code: "route_needs_computer" } });
+    }
+    expect(harness.rows("select message_id from cloud_chat_messages")).toEqual([]);
+    harness.exec("update cloud_computers set ade_features = 'chat_queue,direct_connections' where instance_id = ?", instanceId);
+    const queued = { ...message, messageId: "saved" };
+    const reader = `/cloud/instances/${instanceId}/messages`;
+    const claimId = "claim-aaaaaaaaaaaaaaaa";
+    const current = { "x-ade-computer-features": "chat_queue,direct_connections" };
+    expect((await harness.send(OWNER, "POST", saved, queued)).status).toBe(201);
+    expect((await harness.send(OWNER, "POST", reader + "/saved/claim", { claimId }, current)).status).toBe(200);
+    expect((await harness.send(OWNER, "PUT", reader + "/saved", {
+      claimId, state: "waiting_for_sign_in", signIn: { provider: "codex", kind: "terminal" },
+    })).status).toBe(200);
+    // An older reader cannot inherit the claim. Its original owner can still finish it.
+    expect((await harness.send(OWNER, "POST", reader + "/saved/claim", { claimId })).status).toBe(409);
+    expect(await (await harness.send(OWNER, "GET", reader)).json()).toMatchObject({ messages: [] });
+    expect(await (await harness.send(OWNER, "POST", saved, queued)).json()).toMatchObject({
+      message: { ...queued, state: "waiting_for_sign_in" },
+    });
+    expect((await harness.send(OWNER, "POST", reader + "/saved/claim", { claimId }, current)).status).toBe(200);
+
+    expect((await harness.send(OWNER, "POST", pending, message)).status).toBe(201);
+    const modern = "?direct_connections=1";
+    expect((await harness.send(OWNER, "GET", pending + "?codexTerminal=1")).status).toBe(409);
+    expect(await (await harness.send(OWNER, "GET", pending + modern)).json()).toMatchObject({
+      messages: expect.arrayContaining([expect.objectContaining(message)]),
+    });
+    harness.exec("update cloud_launches set session_id = 'started' where launch_id = ?", id);
+    const claim = (query: string) => harness.send(OWNER, "POST", pending + "/followup/claim" + query, { claimId });
+    expect((await claim("")).status).toBe(409);
+    expect((await claim(modern)).status).toBe(200);
+    expect((await claim("?direct_connections=0")).status).toBe(409);
+    expect(await (await claim(modern)).json()).toMatchObject(message);
+
+    // A computer can boot from the launch record without reading the queue.
+    // The parent itself has no pinned connection, only the child in its prompt.
+    for (const kind of ["cli", "chat"]) {
+      const launchId = crypto.randomUUID();
+      const url = "/cloud/launches/" + launchId;
+      const target = kind === "cli" ? { launch: { ...launch, prompt: message.text } } : {
+        kind: "chat", launch: { kind: "chat", chat: { create: { provider: "antigravity", model: "gemini-3.1-pro" } } },
+        chat: { provider: "antigravity", modelId: "gemini-3.1-pro", permissions: "default", prompt: message.text },
+      };
+      expect((await harness.send(OWNER, "POST", "/cloud/launches", { ...request, launchId, ...target })).status).toBe(201);
+      expect((await harness.send(OWNER, "GET", url)).status).toBe(409);
+      expect(await (await harness.send(OWNER, "GET", url + modern)).json()).toMatchObject({
+        request: { [kind]: { prompt: message.text } },
+      });
     }
   });
 

@@ -176,6 +176,8 @@ function createMockDiffService() {
 
 function createMockAgentChatService() {
   return {
+    getSessionCapabilities: vi.fn().mockResolvedValue({ handoffConnectionSupport: 1, supportsReviewMode: false }),
+    handoffSession: vi.fn().mockResolvedValue({ session: { id: "child" } }),
     // null: no balanced account is picked, so the CLI runs on the machine's own login.
     pickNewCliSessionAccount: vi.fn().mockReturnValue(null),
     listSessions: vi.fn().mockResolvedValue([]),
@@ -749,6 +751,32 @@ describe("createSyncRemoteCommandService", () => {
   // ---------------------------------------------------------------
 
   describe("execute — chat commands", () => {
+    it("keeps a CLI handoff's exact payer owner-only, including the capability check", async () => {
+      const capabilities = makePayload("chat.getSessionCapabilities", { sessionId: "cli" });
+      expect(service.getPolicy("chat.handoff")?.queueable).toBe(false);
+      const owner = { controller: true };
+      const args = {
+        handoffRequestId: "12345678-1234-4321-8910-abcdef012345",
+        sourceSessionId: "cli", mode: "fork", targetModelId: "openai/gpt-5.5",
+        targetConnection: { harness: "codex", source: "openai", id: "key:openai:default", keyVersion: "a".repeat(32) },
+      };
+      for (const peer of [{}, { controller: true, readOnly: true }]) {
+        await expect(service.execute(capabilities, peer)).resolves.not.toHaveProperty("handoffConnectionSupport");
+        await expect(service.execute(makePayload("chat.handoff", args), peer)).rejects.toThrow(/owner/);
+      }
+      await expect(service.execute(capabilities, owner)).resolves.toMatchObject({ handoffConnectionSupport: 1 });
+      for (const extra of [
+        { handoffRequestId: undefined }, { handoffRequestId: "not-a-uuid" },
+        { targetModelId: " openai/gpt-5.5" }, { credentialId: "default" }, { runtimeActor: { kind: "agent" } },
+        { targetPresetId: "connection.invalid" }, { targetConnection: { ...args.targetConnection, keyVersion: undefined } },
+      ]) {
+        await expect(service.execute(makePayload("chat.handoff", { ...args, ...extra }), owner)).rejects.toThrow();
+      }
+      expect(agentChatService.handoffSession).not.toHaveBeenCalled();
+      await service.execute(makePayload("chat.handoff", args), owner);
+      expect(agentChatService.handoffSession).toHaveBeenCalledWith(args);
+    });
+
     it("chat.interruptWithQueueMode preserves the selected stop mode and recovery result", async () => {
       agentChatService.interrupt.mockResolvedValueOnce({
         mode: "stop_and_clear",
@@ -794,6 +822,43 @@ describe("createSyncRemoteCommandService", () => {
       await expect(service.execute(makePayload("chat.restoreCancelledQueue", {
         sessionId: "sess-1",
       }))).rejects.toThrow("chat.restoreCancelledQueue requires recoveryId.");
+    });
+
+    it("keeps an OpenCode switch bound to the owner's exact integration, plan and key revision", async () => {
+      const owner = { controller: true };
+      const update = (args: Record<string, unknown>) => makePayload("chat.updateSession", args);
+      const uuid = "12345678-1234-4123-8123-123456789abc";
+      const keyVersion = "vault:revision-1";
+      const plan = { source: "opencode-go", id: `api:${uuid}`, keyVersion };
+      const pick = {
+        sessionId: "chat-1", modelId: "opencode/opencode-go/kimi-k2", presetId: null,
+        openCodeSelection: plan, connectionKeyVersion: keyVersion,
+      };
+      const login = {
+        sessionId: pick.sessionId, modelId: "opencode/anthropic/claude-sonnet",
+        openCodeSelection: { source: "anthropic", id: "account:work" },
+      };
+      const saved = { sessionId: pick.sessionId, modelId: `opencode/daex-${uuid}/kimi-k2`, connectionKeyVersion: keyVersion };
+      for (const peer of [
+        {}, { controller: true, readOnly: true },
+        { controller: true, machineDesktopPeer: { pairingRecord: null, deviceId: null, laneShareGuest: true } },
+      ]) {
+        await expect(service.execute(update({ ...login, controller: true }), peer)).rejects.toThrow(/owner/);
+      }
+      for (const extra of [
+        { modelId: undefined }, { modelId: "opencode/opencode/kimi-k2" }, { modelId: ` ${pick.modelId}` },
+        { openCodeSelection: undefined }, { connectionKeyVersion: undefined }, { connectionKeyVersion: "vault:revision-2" },
+        { connection: { id: "account:work" } }, { presetId: "another" }, { credentialId: "work" },
+        { cloudApiKey: "codex" }, { instanceId: "account" }, { model: pick.modelId }, { runtimeActor: { kind: "agent" } },
+        { modelId: saved.modelId }, { ...login, connectionKeyVersion: keyVersion },
+      ]) {
+        await expect(service.execute(update({ ...pick, ...extra }), owner)).rejects.toThrow();
+      }
+      expect(agentChatService.updateSession).not.toHaveBeenCalled();
+      for (const choice of [pick, login, saved]) {
+        await service.execute(update(choice), owner);
+        expect(agentChatService.updateSession).toHaveBeenLastCalledWith(choice);
+      }
     });
 
     it("preserves the chosen Cloud key revision from model switch through first send", async () => {

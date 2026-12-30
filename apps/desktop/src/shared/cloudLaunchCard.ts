@@ -414,10 +414,8 @@ export function cloudServerLaunchRequestOf(
       ? {
         chat: {
           provider: create.provider,
-          ...(create.credentialId === "default" ? {
-            credentialId: "default" as const,
-            ...(create.cloudKeyVersion !== undefined ? { expectedCloudKeyVersion: create.cloudKeyVersion } : {}),
-          } : {}),
+          ...(create.credentialId === "default" ? { credentialId: "default" as const } : {}),
+          ...(create.cloudKeyVersion !== undefined ? { expectedCloudKeyVersion: create.cloudKeyVersion } : {}),
           modelId: create.modelId ?? create.model,
           ...(create.reasoningEffort ? { effort: create.reasoningEffort } : {}),
           // From every access field, not the generic word alone: the computer writes this as the chat's mode.

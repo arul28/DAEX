@@ -34,6 +34,7 @@ import type {
 } from "./copilotSdkProtocol";
 import { COPILOT_PERSON_ATTRIBUTED_WAITERS, COPILOT_SDK_WAITERS, isCopilotAssistedAnswer, isCopilotPersonAnswer, type CopilotSdkWaiterType } from "./copilotSdkProtocol";
 import { withCopilotCarriedEnv } from "../providerLogins/providerLoginCopilotEnv";
+import { withoutCopilotTokens } from "../shared/providerConfigHomes";
 
 type Waiter = {
   resolve: (value: unknown) => void;
@@ -387,7 +388,11 @@ function installedCopilotRuntime(env: NodeJS.ProcessEnv): string {
  * (before the pool key, so a new token gets a new worker).
  */
 function copilotRuntimeInit(args: { cliPath: string; baseDirectory: string; baseEnv: NodeJS.ProcessEnv }) {
-  return { cliPath: args.cliPath, baseDirectory: args.baseDirectory, baseEnv: { ...withCopilotCarriedEnv(args.baseEnv), ...pinnedToolSelfUpdateEnv("copilot") } };
+  // A custom provider supplies its own key. Do not reload the machine's GitHub login.
+  const env = args.baseEnv.COPILOT_PROVIDER_BASE_URL?.trim()
+    ? withoutCopilotTokens(args.baseEnv)
+    : withCopilotCarriedEnv(args.baseEnv);
+  return { cliPath: args.cliPath, baseDirectory: args.baseDirectory, baseEnv: { ...env, ...pinnedToolSelfUpdateEnv("copilot") } };
 }
 
 /**

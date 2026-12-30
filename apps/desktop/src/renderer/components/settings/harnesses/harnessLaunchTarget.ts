@@ -18,6 +18,8 @@ import {
   type HarnessPresetSource,
 } from "../../../../shared/harnessPresets";
 import { PROVIDER_CHAT_ACCENTS, PROVIDER_GROUP_COLORS } from "../../../../shared/providerColors";
+import { OPENCODE_API_CONNECTION_PROVIDER_PREFIX } from "../../../../shared/apiConnections";
+import { decodeConnectionRoute, isConnectionRoute } from "../../../../shared/connectionRoute";
 import { catalogModelIdFor, decodeRoutePresetId, isRoutePresetId } from "../../../../shared/harnessRoutes";
 import { encodeOpenCodeRegistryId } from "../../../../shared/modelRegistry";
 import { harnessModelLabel } from "./harnessModels";
@@ -69,6 +71,22 @@ export function resolveHarnessLaunchTarget(
 ): HarnessLaunchTarget | null {
   const id = presetId?.trim();
   if (!id) return null;
+  if (isConnectionRoute(id)) {
+    const direct = decodeConnectionRoute(id);
+    if (!direct) return null;
+    return {
+      presetId: id,
+      harness: direct.harness,
+      source: { kind: "opencode", providerId: `${OPENCODE_API_CONNECTION_PROVIDER_PREFIX}${direct.id}` },
+      model: direct.model,
+      // The raw name goes straight to the endpoint, even when a known model has the same one.
+      launchModelId: direct.model,
+      name: direct.model,
+      logo: { kind: "provider", providerId: direct.harness },
+      accentColor: harnessAccentColor(direct.harness),
+      adHoc: true,
+    };
+  }
   if (isRoutePresetId(id)) {
     const spec = decodeRoutePresetId(id);
     if (!spec) return null;

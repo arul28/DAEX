@@ -6534,8 +6534,8 @@ export function registerIpc({
 
   handle(IPC.aiDeleteApiKey, async (_event, arg: { provider: string }): Promise<void> => {
     const ctx = getCtx();
-    const { deleteApiKey } = await import("../ai/apiKeyStore");
-    deleteApiKey(arg.provider);
+    const { deleteProviderApiKey } = await import("../opencode/openCodeAccountGuard");
+    deleteProviderApiKey(arg.provider);
     try {
       // The key store mutation already succeeded; invalidation is a freshness
       // step so settings save/delete should not fail if a runtime cache is gone.

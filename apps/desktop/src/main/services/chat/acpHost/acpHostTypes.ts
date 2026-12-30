@@ -137,6 +137,7 @@ export type AcpSpawnPlan = {
 export type AcpSpawnContext = {
   /** Private agy data for a chat explicitly bound to the Gemini credential. */
   geminiKeyDir?: string;
+  antigravityGoogle?: true;
   /** Absolute path of ADE's pinned agent entry (or the dev/test override). */
   binaryPath: string;
   /**

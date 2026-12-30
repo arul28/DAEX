@@ -1,5 +1,6 @@
 import type { WhereMachineOption } from "../../../../../shared/whereScope";
-import type { ApiConnection, ConnectionDraft } from "../../../../../shared/apiConnections";
+import type { ApiConnection, ConnectionDraft, ModelsByHarness } from "../../../../../shared/apiConnections";
+export { getModelNickname } from "../../../../lib/connectionModelLabel";
 export { API_FORMATS, type ApiConnection, type ApiFormat, type ConnectionDraft } from "../../../../../shared/apiConnections";
 
 export type ConnectionComputer = WhereMachineOption & {
@@ -9,20 +10,17 @@ export type ConnectionComputer = WhereMachineOption & {
 
 export class ConnectionError extends Error {}
 
+/** Display only a usable last four. A mask alone can still represent a saved key. */
+export function maskedKeyTail(value?: string): string | null {
+  const suffix = value?.trim().replace(/^[•….*\s]+/u, "");
+  return suffix && /^[\x21-\x7e]{1,4}$/.test(suffix) && /[a-z0-9]/i.test(suffix) ? `••••${suffix}` : null;
+}
+
+export const connectionSelectStyle = { width: "100%", minWidth: 0, height: 34, fontSize: 13, fontWeight: 400 };
+
 export const MODEL_NICKNAME_MAX = 80;
 
 const FORBIDDEN_MODEL_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-
-export function getModelNickname(
-  nicknames: Readonly<Record<string, string>> | undefined,
-  modelId: string,
-): string | undefined {
-  if (!nicknames || !Object.hasOwn(nicknames, modelId)) return undefined;
-  const value = nicknames[modelId];
-  if (typeof value !== "string") return undefined;
-  const trimmed = value.trim();
-  return trimmed || undefined;
-}
 
 export function sanitizeModelNickname(value: string): string {
   const normalized = value.replace(/[\p{Cc}]+/gu, " ").trim();
@@ -49,13 +47,12 @@ export function buildModelNicknames(
   return result;
 }
 
-export function formatModelWithNickname(modelId: string, nickname: string | undefined): string {
-  return nickname && nickname !== modelId ? `${nickname} (${modelId})` : modelId;
-}
+/** `modelsByHarness`: what the provider lists for one agent. `[]` is an answer (none), a missing agent is not. */
+export type ConnectionModelList = { models: string[]; modelsByHarness?: ModelsByHarness };
 
 export type ConnectionActions = {
   remove?: (connection: ApiConnection) => Promise<void>;
-  list: (draft: ConnectionDraft, computer: string, signal: AbortSignal) => Promise<string[]>;
+  list: (draft: ConnectionDraft, computer: string, signal: AbortSignal) => Promise<ConnectionModelList>;
   test: (draft: ConnectionDraft, computer: string, model: string, signal: AbortSignal) => Promise<void>;
   save: (
     draft: ConnectionDraft,
@@ -63,5 +60,7 @@ export type ConnectionActions = {
     modelNicknames: Record<string, string>,
     testedModel?: string,
     revision?: string,
-  ) => Promise<void>;
+    /** Left out: nothing to say about it. `{}` drops what was saved before. */
+    modelsByHarness?: ModelsByHarness,
+  ) => Promise<ApiConnection>;
 };

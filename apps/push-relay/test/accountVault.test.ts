@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { handleAccountVaultRoute, handleDirectoryLinearLeasePublish, MAX_ITEMS_PER_READ } from "../src/accountVault";
 import { assertDirectoryProvenance } from "../src/attention";
 import { WHERE_AS_BEFORE_KEY } from "../../account-directory/src/whereScope";
+import { parseStoredApiConnection } from "../../desktop/src/shared/apiConnections";
 import type { AttentionRelayEnv } from "../src/attentionShared";
 import { d1Over, migratedDb, migrationFiles } from "../../worker-common/test/sqliteD1";
 import { sqliteD1 } from "./sqliteD1";
@@ -61,6 +62,186 @@ describe("account vault", () => {
     key: "anthropic",
     value: "sk-live-abc123",
     ...over,
+  });
+
+  it("keeps connection preferences account-wide and only syncs validated selection metadata", async () => {
+    const ref = { scope: "all", kind: "integration", key: "connection-preferences-v1" };
+    const target = { machineKey: "laptop", harness: "codex", disabled: ["key:openai:default"], preferred: [] };
+    const preferences = { version: 1, targets: [target] };
+    const value = JSON.stringify(preferences);
+    for (const invalid of [
+      { scope: "repo:example/project" }, { where: { mode: "only", machines: ["laptop"] } }, { where: null }, { ifRevision: undefined },
+      { value: "bad json" }, { value: JSON.stringify({ version: 2, targets: [] }) },
+      { value: JSON.stringify({ version: 1, targets: [target, target] }) },
+    ]) {
+      expect((await put([{ ...ref, value, ifRevision: "absent", ...invalid }])).status).toBe(400);
+    }
+    expect((await put([{ ...ref, ifRevision: "absent", value: JSON.stringify({ ...preferences, key: "discard-me" }) }])).body.written).toBe(1);
+    for (const change of [{ machine: "laptop", on: false }, { where: { mode: "only", machines: [] } }]) {
+      expect((await call("PUT", "/attention/account/vault/where", { items: [ref], ...change })).status).toBe(400);
+    }
+    const read = await call("GET", "/attention/account/vault?scope=all", undefined, USER, {
+      "x-ade-machine-key": "laptop", "x-ade-machine-kept-separate": "1", "x-ade-vault-where": "1",
+    });
+    expect(read.body.items).toMatchObject([ref]);
+    const [item] = read.body.items as { value: string }[];
+    expect(JSON.parse(item!.value)).toEqual(preferences);
+  });
+
+  it("seals scoped drafts in a versioned envelope, retaining editor, scope and revision contracts", async () => {
+    const base = "/attention/account/vault";
+    const where = { mode: "only", machines: ["mac"] };
+    const record = {
+      id: crypto.randomUUID(), name: "Work", baseUrl: "https://api.openai.com/v1", format: "responses",
+      harnesses: ["codex"], headers: [], key: "synthetic-scoped-key", models: ["test-model"], where,
+    };
+    const ref = { scope: "all", kind: "integration", key: "api-connection/" + record.id };
+    const save = (value: unknown, ifRevision: unknown = "absent") => put([{ ...ref, where, ifRevision, value: JSON.stringify(value) }]);
+    const read = async (machine: string) => (await call("GET", base + "/item?" + new URLSearchParams(ref), undefined, USER, {
+      "x-ade-machine-key": machine, "x-ade-vault-where": "1",
+    })).body.item as { value: string | null; updatedAt: string };
+    const admin = async (query = "") => {
+      const url = new URL("https://relay.test" + base + "/api-connections" + query);
+      const response = await handleAccountVaultRoute(new Request(url), env, url, USER, ["vault", "api-connections"], true);
+      expect(response?.status).toBe(200);
+      return response!.json();
+    };
+    const sealedRow = () => raw.prepare("select ciphertext, updated_at, where_scope from account_vault_items where item_key = ?")
+      .get(ref.key) as { ciphertext: string; updated_at: string; where_scope: string };
+
+    // A flat write from an earlier directory must be wrapped before encryption,
+    // independently of the compatibility projection used by the sync endpoint.
+    expect((await save(record)).body.written).toBe(1);
+    const sealed = sealedRow();
+    const key = await crypto.subtle.importKey("raw", Uint8Array.from(atob(TEST_KEY), c => c.charCodeAt(0)),
+      "AES-GCM", false, ["encrypt", "decrypt"]);
+    const bytes = new TextEncoder();
+    const additionalData = bytes.encode(["ade.account.vault.v2", USER, ref.scope, ref.kind, ref.key].join("\n"));
+    const [, nonce, ciphertext] = sealed.ciphertext.split(".");
+    const opened = await crypto.subtle.decrypt({
+      name: "AES-GCM", iv: Uint8Array.from(atob(nonce!), c => c.charCodeAt(0)), additionalData,
+    }, key, Uint8Array.from(atob(ciphertext!), c => c.charCodeAt(0)));
+    const value = new TextDecoder().decode(opened);
+    expect(JSON.parse(value)).toEqual({ version: 2, connection: record });
+    expect(parseStoredApiConnection(value)).toEqual(record);
+    expect(await read("mac")).toMatchObject({ value, where, updatedAt: sealed.updated_at });
+    expect(await read("pc")).toMatchObject({ value: null, withheld: true });
+    const list = await admin();
+    expect(list).toMatchObject({ connections: [{ id: record.id, harnesses: record.harnesses, where, revision: sealed.updated_at }] });
+    expect(JSON.stringify(list)).not.toContain(record.key);
+    expect(await admin("?id=" + record.id)).toEqual({ record, revision: sealed.updated_at });
+    expect(await admin("?cloud=1")).toEqual({ connections: [] });
+    expect(sealedRow()).toEqual(sealed);
+
+    // Simulate an already-saved flat scoped row. Fresh sync protects older
+    // parsers without rewriting that row or revoking its pinned revision.
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const flat = await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData }, key, bytes.encode(JSON.stringify(record)));
+    const original = "v2." + btoa(String.fromCharCode(...iv)) + "." + btoa(String.fromCharCode(...new Uint8Array(flat)));
+    raw.prepare("update account_vault_items set ciphertext = ? where item_key = ?").run(original, ref.key);
+    expect(await read("mac")).toMatchObject({ value, updatedAt: sealed.updated_at });
+    expect(await admin("?id=" + record.id)).toEqual({ record, revision: sealed.updated_at });
+    expect(sealedRow()).toEqual({ ...sealed, ciphertext: original });
+
+    const renamed = { ...record, name: "Renamed" };
+    expect((await save({ version: 2, connection: renamed }, sealed.updated_at)).body.written).toBe(1);
+    const updated = await read("mac");
+    expect(updated.updatedAt).not.toBe(sealed.updated_at);
+    expect(parseStoredApiConnection(updated.value!)).toEqual(renamed);
+    expect(await admin("?id=" + record.id)).toEqual({ record: renamed, revision: updated.updatedAt });
+    expect((await save(record, sealed.updated_at)).body).toMatchObject({ written: 0, results: [{ status: "stale" }] });
+    expect(await read("mac")).toEqual(updated);
+  });
+
+  it("rejects unknown, incomplete and mixed connection envelopes and preserves unscoped payload bytes", async () => {
+    const where = { mode: "everywhere", machines: [] };
+    const legacy = {
+      id: crypto.randomUUID(), name: "Legacy", baseUrl: "https://api.example.com/v1", format: "chat",
+      headers: [], key: "synthetic-open-code-key", models: ["model"], where,
+    };
+    const ref = { scope: "all", kind: "integration", key: "api-connection/" + legacy.id, ifRevision: "absent", where };
+    const connection = { ...legacy, harnesses: [] };
+    for (const invalid of [
+      { version: 3, connection }, { version: "2", connection }, { version: 2, connection: null }, { connection },
+      { version: 2, connection: legacy }, { version: 2, connection: { ...connection, version: 3 } },
+      { version: 2, connection: { ...connection, harnesses: ["pi"] } },
+      { ...legacy, version: 2, connection }, { ...legacy, version: 99 }, { ...legacy, connection },
+    ]) {
+      const value = JSON.stringify(invalid);
+      expect(parseStoredApiConnection(value)).toBeNull();
+      expect((await put([{ ...ref, value }])).status).toBe(400);
+    }
+    const value = JSON.stringify(legacy, null, 2);
+    expect((await put([{ ...ref, value }])).body.written).toBe(1);
+    expect((await call("GET", "/attention/account/vault?scope=all")).body.items).toMatchObject([{ value }]);
+    expect(parseStoredApiConnection(value)).toEqual(legacy);
+  });
+
+  it("keeps Console keys and ordinary keys distinct across direct vault writes", async () => {
+    const where = { mode: "everywhere", machines: [] };
+    const record = {
+      id: crypto.randomUUID(), name: "Console", baseUrl: "https://opencode.ai/inference/openai/v1",
+      format: "chat", openCodeConsole: true, harnesses: ["opencode"], headers: [], key: "synthetic-console-key",
+      models: ["opencode/opencode/paid-model"], where,
+    };
+    const save = (patch: object, ifRevision: unknown = "absent", id = record.id) => put([{
+      scope: "all", kind: "integration", key: "api-connection/" + id, where, ifRevision,
+      value: JSON.stringify({ ...record, id, ...patch }),
+    }]);
+    for (const invalid of [
+      { key: "" }, { headers: [{ name: "x-tenant", value: "extra" }] }, { harnesses: undefined },
+      { harnesses: ["opencode", "codex"] }, { models: ["opencode/opencode/big-pickle"] },
+      { nativeKeyRef: { provider: "openai", credentialId: "default", revision: "a".repeat(64) } },
+    ]) expect((await save(invalid)).status).toBe(400);
+    const saved = await save({});
+    expect(saved.body.written).toBe(1);
+    expect((await save({ openCodeConsole: undefined }, saved.body.updatedAt)).status).toBe(409);
+    const genericId = crypto.randomUUID();
+    const generic = await save({ openCodeConsole: undefined }, "absent", genericId);
+    expect(generic.body.written).toBe(1);
+    expect((await save({ openCodeConsole: undefined }, null, genericId)).status).toBe(400);
+    expect((await save({ openCodeConsole: undefined, harnesses: undefined }, generic.body.updatedAt, genericId)).status).toBe(409);
+    expect((await save({}, generic.body.updatedAt, genericId)).status).toBe(409);
+    expect((await save({ key: "replacement" }, saved.body.updatedAt)).body.written).toBe(1);
+    expect((await save({ key: "stale" }, saved.body.updatedAt)).status).toBe(409);
+  });
+
+  it("checks direct Console preferences against the selected plan, scope and current key, including promotion from a tab", async () => {
+    const where = { mode: "only", machines: ["mac"] };
+    const id = crypto.randomUUID();
+    const connection = (id: string, marked: boolean, ifRevision: unknown = "absent") => put([{
+      scope: "all", kind: "integration", key: "api-connection/" + id, where, ifRevision,
+      value: JSON.stringify({
+        id, name: "Work", format: "chat", baseUrl: "https://opencode.ai/inference/openai/v1", where,
+        openCodeConsole: marked || undefined, key: "synthetic-key", headers: [], harnesses: ["opencode"],
+        models: ["opencode/opencode-go/vendor%2Fpaid-model"],
+      }),
+    }]);
+    const saved = await connection(id, true);
+    const genericId = crypto.randomUUID();
+    const generic = await connection(genericId, false);
+    const choice = { id: "api:" + id, source: "opencode-go", keyVersion: saved.body.updatedAt };
+    const target = { machineKey: "mac", harness: "opencode", disabled: [], preferred: [choice] };
+    const preferences = (patch: object, ifRevision: unknown = "absent") => put([{
+      scope: "all", kind: "integration", key: "connection-preferences-v1", ifRevision,
+      value: JSON.stringify({ version: 1, targets: [{ ...target, ...patch }] }),
+    }]);
+    for (const invalid of [
+      { preferred: [{ ...choice, source: "opencode" }] },
+      { preferred: [{ ...choice, source: "custom:" + id }] },
+      { preferred: [{ ...choice, id: "api:" + genericId, keyVersion: generic.body.updatedAt }] },
+      { defaultSelection: { ...choice, keyVersion: "old" } },
+      { defaultSelection: choice, machineKey: "__ade_cloud__" },
+      { defaultSelection: choice, disabled: [choice.id] },
+    ]) expect((await preferences(invalid)).body).toMatchObject({ written: 0, results: [{ status: "stale" }] });
+
+    const tab = await preferences({});
+    expect(tab.body.written).toBe(1);
+    expect((await connection(id, true, choice.keyVersion)).body.written).toBe(1);
+    expect((await preferences({ defaultSelection: choice }, tab.body.updatedAt)).body.written).toBe(0);
+    // An unchanged stale tab must not block disabling its key or clearing it later.
+    expect((await preferences({ disabled: [choice.id] }, tab.body.updatedAt)).body.written).toBe(1);
+    expect((await preferences({ preferred: [] }, tab.body.updatedAt)).body.written).toBe(0);
   });
 
   it.each(["anthropic", "openai", "antigravity-gemini"])("withholds %s on separate machines and advances the revision only on replacement", async provider => {
