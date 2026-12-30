@@ -14,6 +14,7 @@ import { confirmDialog } from "../../../ui/dialog";
 import { Banner } from "../../../ui/notice/Banner";
 import { useSettingsMachineScope } from "../../SettingsMachineScope";
 import { ApiConnectionEditor } from "../connections/ApiConnectionEditor";
+import { maskedKeyTail } from "../connections/apiConnection";
 import { linkedKeyLabel } from "../connections/connectionProviders";
 import { KeyPlaceProvider, useKeyPlace, type KeyPlace } from "../keys/useAccountProviderKeys";
 import { signInMachineWords } from "../signInSheetParts";
@@ -77,7 +78,7 @@ export function ConnectionRows({ connections, defaultBlockedReason = null, onMak
             key={`${id}:${entry.source}`}
             name={row.name}
             mask
-            tail={row.keyTail ? `••••${row.keyTail.replace(/^•+/, "")}` : null}
+            tail={maskedKeyTail(row.keyTail)}
             icon={<PlugsConnected size={14} aria-hidden />}
             inUse={active}
             muted={!on || problem !== null}
@@ -105,8 +106,8 @@ export function ConnectionRows({ connections, defaultBlockedReason = null, onMak
                   <button type="button" className="kit-btn" data-size="sm" disabled={connections.saving || lockedReason !== null}
                     onClick={() => void connections.clearDefault(apiDefault.source)}>Stop using</button>
                 ) : null}
-                <ConnectionSwitch connections={connections} id={id} name={row.name} blockedReason={problem} />
                 <button type="button" className="kit-btn" data-size="sm" aria-label={`Manage ${row.name}`} onClick={() => setEditor({ connection: row })}>Manage</button>
+                <ConnectionSwitch connections={connections} id={id} name={row.name} blockedReason={problem} />
               </>
             )}
           >

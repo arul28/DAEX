@@ -1230,8 +1230,8 @@ email addresses or home folder, while the rest of a path stays (`~/.grok`).
   (`providerAccountIdentity.ts`).
 - **OpenCode** shows **Plans** for the selected computer. **Zen Free** needs
   no sign-in. **Go** uses a subscription and **Zen** charges the Console
-  balance per use. **Connect OpenCode** opens instructions for adding a
-  Console key under **API keys**. One key can serve both paid options.
+  balance per use. **Connect OpenCode** opens the Console key editor
+  under **API keys**. One key can serve both paid options.
   **Connected** means the account has a key. Check computer access and
   selected models separately. DAEX cannot infer a Go subscription from
   the key. DAEX Free Models are separate.

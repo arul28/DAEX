@@ -523,7 +523,9 @@ export function ApiConnectionDialog({
         : consoleKey ? "Connect OpenCode"
         : provider.kind === "local" ? `Connect ${provider.label}` : `Add ${/^[AEIOUx]/.test(provider.label) ? "an" : "a"} ${provider.label} key`;
   const description = section === "provider" || existing ? undefined
-    : consoleKey && section === "connection" ? "One Console key works for Go (subscription) and Zen (pay as you go)."
+    : consoleKey && section === "connection"
+      ? <span style={{ display: "block", textWrap: "balance" }}>One key for Go (subscription) and Zen (pay as you go).</span>
+    : consoleKey && section === "models" ? "Choose models for this key."
     : section === "models" ? linked && !choices.length ? "Enter model IDs for this key." : undefined
       : section === "agents" ? "Choose agents for this key."
         : undefined;

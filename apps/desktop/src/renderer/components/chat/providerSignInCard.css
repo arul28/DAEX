@@ -57,6 +57,7 @@
 /* The mark fits its box, so it centers on the two lines beside it. */
 .ade-icc[data-sign-in-card][data-provider] .ade-pv-mark3d { width: 100%; height: 100%; }
 .ade-icc[data-sign-in-card][data-provider] .ade-icc-heading { grid-area: 1 / 2; }
+.ade-icc[data-sign-in-card][data-provider] .ade-icc-banner:not(:has(.ade-psc-place)) .ade-icc-heading { grid-row: 1 / 3; }
 .ade-icc[data-sign-in-card][data-provider] .ade-icc-heading-text { font-size: 15px; }
 /* The frame's tools box steps aside: the quiet line goes under the title. */
 .ade-icc[data-sign-in-card][data-provider] .ade-icc-banner-tools { display: contents; }

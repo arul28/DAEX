@@ -44,7 +44,7 @@ export function CloudHarnessKeys({ harness }: { harness: KeyCardHarness }) {
     <ProviderPanel title="Saved API keys" bodyStyle={{ gap: 10 }}>
       <span className="ade-pv-signcard-note">{harness === "copilot"
         ? "These keys work in Copilot chats only. Your GitHub sign-in stays separate."
-        : "The model determines which plan pays. Your OpenCode sign-ins stay separate."}</span>
+        : "These keys are separate from your OpenCode sign-ins."}</span>
       <CloudKeyRows harness={harness} />
     </ProviderPanel>
   );
@@ -213,7 +213,7 @@ function PickerChoices({ sources, connections }: { sources: ConnectionSource[]; 
   return (
     <div className="ade-cx-defaults">
       <details>
-        <summary>First choices in the model picker</summary>
+        <summary>Which key each tab shows first</summary>
         <p>These choices only set which key each tab shows first. They don’t change the default or authorize billing.</p>
         {picks}
       </details>

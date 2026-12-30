@@ -3,6 +3,7 @@ import { BRAND } from "../../../../shared/brand";
 import { cloudLaunchComputerGone, isCloudCliSignInLaunch } from "../../../../shared/cloudLaunchCard";
 import { sameMachineKey } from "../../../../shared/machineAddress";
 import type { ChatLaunchSnapshot, RemoteOpenProjectBinding } from "../../../../shared/types";
+import { modelLabel } from "../../../lib/connectionModelLabel";
 import { projectPinOnMachine } from "../../../lib/machineConnect";
 import { accountReadStamp, isAccountReadCurrent } from "../../../state/accountScopedStorage";
 import { applyChatLaunchSnapshot, getChatLaunchEntry, refreshChatLaunch } from "../../../state/chatLaunchStore";
@@ -78,8 +79,8 @@ function ExpiredSignIn({ snapshot, onDismiss, compact }: Props) {
       }
       if (!await confirmDialog({
         title: `Connect to ${name}?`,
-        message: "If asleep, this computer will wake and may use credits. You can review the launch after signing in.",
-        confirmLabel: "Connect and sign in",
+        message: "If this Cloud computer is asleep, it will wake and may use credits. You can review the launch after signing in.",
+        confirmLabel: "Wake and sign in",
       }) || !current()) {
         setStep("idle");
         return;
@@ -120,7 +121,7 @@ function ExpiredSignIn({ snapshot, onDismiss, compact }: Props) {
 
   return (
     <section className="flex min-w-0 flex-col gap-3">
-      {!compact && <h2 className="break-words text-base font-medium">{snapshot.laneName}</h2>}
+      {!compact && <h2 className="mx-2 break-words text-base font-medium">{snapshot.laneName}</h2>}
       <ProviderCardFrame brandId={provider} provider={provider} signInCard tools={null} testId="cloud-cli-recovery" heading={
         step === "ready" ? `Signed in to ${label}` : step === "unconfirmed" ? "Check the CLI" : `Sign in to ${label}`
       }>
@@ -130,7 +131,7 @@ function ExpiredSignIn({ snapshot, onDismiss, compact }: Props) {
               : retained ? `Sign-in timed out before the CLI started. Your request is saved on ${name}.`
                 : snapshot.error || "The CLI stopped before sign-in finished."}
         </p>
-        {retained && snapshot.modelId && <p className="break-words text-xs text-muted-fg">{snapshot.modelId}</p>}
+        {retained && snapshot.modelId && <p className="break-words text-xs text-muted-fg" title={snapshot.modelId}>{modelLabel(snapshot.modelId)}</p>}
         {!supported && <p className="ade-icc-reason">Open the original lane to check sign-in. This launch can’t continue automatically.</p>}
         <div className="flex flex-wrap items-center gap-2">
           {supported && step !== "unconfirmed" && <button type="button" className="ade-icc-primary ade-icc-primary-brand"
@@ -138,7 +139,7 @@ function ExpiredSignIn({ snapshot, onDismiss, compact }: Props) {
             onClick={() => void (step === "ready" ? start() : connect())}>
             {step === "ready" ? "Continue in CLI" : step === "starting" ? "Starting…" : step === "connecting" ? "Connecting…" : "Wake and sign in"}
           </button>}
-          {(step === "idle" || step === "unconfirmed") && <button type="button" className="kit-btn" data-size="sm" onClick={onDismiss}>Dismiss</button>}
+          {(step === "idle" || step === "unconfirmed") && <button type="button" className="kit-btn" data-size="sm" onClick={onDismiss}>Hide</button>}
         </div>
         {problem && <p className="ade-icc-reason" role="alert">{problem}</p>}
         {step === "login" && pin && <ProviderTerminalSignInSheet provider={provider} pin={pin} machineName={name}

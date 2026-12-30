@@ -1,6 +1,8 @@
 /* A connection's switch, its "off" note and the choice of a default (`connectionParts.tsx`). */
 .ade-cx-switch { display: inline-flex; align-items: center; gap: 8px; font-size: 12px; white-space: nowrap; color: var(--kit-text-2); }
 .ade-cx-switch[data-locked] > span:first-child { opacity: .55; }
+.ade-pv-signcard-acts:has(> .ade-cx-switch) { flex-wrap: wrap; max-width: 100%; }
+.ade-pv-signcard-acts > .ade-cx-switch:last-child { flex: 1 0 auto; justify-content: space-between; }
 /* In a card the switch closes the card: words left, switch right. */
 .ade-cx-foot { display: flex; align-items: center; margin-top: auto; padding-top: 8px; border-top: 1px solid var(--kit-rule, var(--kit-card-edge)); }
 .ade-cx-foot[data-after-places] { margin-top: 0; }
