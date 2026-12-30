@@ -531,7 +531,10 @@ extension WorkRootListScreen {
     // New computer) lists its chats once the account's machines and ADE Cloud
     // computers are read again.
     let cloud = Task { @MainActor in
+      // The launches with no chat yet, a timed-out sign-in among them.
+      async let launches: Void = cloudLaunches.refreshActive(using: syncService, force: true)
       let read = await syncService.readCloudForPull()
+      await launches
       if cloudReadFailed == read { cloudReadFailed = !read }
     }
     // With no computer's copy open that read is the whole refresh.

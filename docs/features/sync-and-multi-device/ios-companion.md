@@ -761,11 +761,28 @@ host was reached.
 
 Saved rows remain readable offline. Both connections save command policies by
 machine along with the matching server digest. Queueable commands keep their
-owner, checkout and `commandId` across retries. The host deduplicates repeated
-IDs. A transport failure defers that owner's queue while reachable owners can
-continue. An explicit rejection retires the operation. A live `chat.send` with an
-unknown outcome restores the draft for the person to review. Offline
+owner, checkout and `commandId` across retries. A transport failure defers
+that owner's queue while reachable owners can continue. An offline
 `chat.create` displays a `pending-create:<commandId>` row.
+
+- A queued message requiring connection support waits for an updated host.
+  Later queueable messages and settings for the same chat wait behind it.
+  Other chats can proceed. A CLI host that cannot persist a held message
+  returns `cli_queue_unavailable` before typing. The phone retries the
+  queued message with its original ID.
+- When a project connection retires after a queued send (error 26), the
+  phone keeps the unconfirmed operation locally and does not replay it.
+  Work labels affected new chats **Delivery unconfirmed**. In an existing chat
+  or CLI session, **Review** lets the sender copy the message text on this
+  phone or discard the local copy. Attachments are excluded from the copy.
+  The account, computer, project and session must match the queued message.
+  Older entries without an account ID stay hidden.
+  Check the destination before manually sending again. A live `chat.send`
+  with an unknown outcome restores the draft for review.
+- The host records delivered and held CLI outcomes for up to 30 minutes.
+  A different host or a crash before the record is saved can still leave
+  the outcome uncertain. The local queue is separate from the Cloud message
+  queue described above.
 
 ### Timeouts
 

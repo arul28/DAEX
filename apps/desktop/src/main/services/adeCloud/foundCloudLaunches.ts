@@ -158,9 +158,9 @@ export function createFoundCloudLaunches(deps: FoundCloudLaunchDeps) {
       if (options.background) return null;
       throw new Error(result.message);
     },
-    projectOn: async (targetId, projectOrigin) => {
+    projectOn: async (targetId, projectOrigin, projectId) => {
       const project = (await deps.listProjects(targetId)).find((entry) =>
-        entry.exists !== false && deps.sameRepository(normalizeGitRemoteIdentity(entry.gitOriginUrl), projectOrigin));
+        entry.exists !== false && (!projectId || entry.projectId === projectId) && deps.sameRepository(normalizeGitRemoteIdentity(entry.gitOriginUrl), projectOrigin));
       return project ? await deps.resolveBinding(targetId, project.projectId, project.rootPath) : null;
     },
     brain,

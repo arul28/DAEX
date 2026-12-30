@@ -24,7 +24,7 @@ import {
 } from "./syncRemoteCommandService";
 import { ROSTER_DIRTYING_COMMAND_ACTIONS } from "./syncRosterFanout";
 import { invalidateLaneExistsCache } from "./rosterBuilder";
-import { persistedMobileCommandResult } from "./mobileCommandLedger";
+import { mobileCommandMayRunAgain, persistedMobileCommandResult } from "./mobileCommandLedger";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 import { safeJsonParse, writeTextAtomic } from "../../../../desktop/src/main/services/shared/utils";
 import type { Logger } from "../../../../desktop/src/main/services/logging/logger";
@@ -281,8 +281,9 @@ export function createBrainRoutedCommandHandler<P extends BrainRoutedCommandPeer
       const cacheKey = `${projectId}\u0000${peer.metadata?.deviceId ?? ""}\u0000${commandId}`;
       const argsFingerprint = remoteCommandArgsFingerprint(payload.args ?? {});
       const live = isLiveSessionCommand(action, payload.args);
-      const existing = live ? undefined : records.get(cacheKey);
-      if (existing) {
+      const answeredByFirst = (): boolean => {
+        const existing = live ? undefined : records.get(cacheKey);
+        if (!existing) return false;
         if (existing.action !== action || existing.argsFingerprint !== argsFingerprint) {
           reject("A command with this id already exists for a different action or payload.", "duplicate_command_mismatch");
           return true;
@@ -291,7 +292,8 @@ export function createBrainRoutedCommandHandler<P extends BrainRoutedCommandPeer
         if (existing.result) send(peer.ws, "command_result", existing.result, requestId);
         else existing.waiters.push({ peer, requestId });
         return true;
-      }
+      };
+      if (answeredByFirst()) return true;
       if (action === "lanes.presence.announce" || action === "lanes.presence.release") {
         reject("Lane presence is not available for a project that is not open in this phone sync host.", "project_not_open");
         return true;
@@ -326,6 +328,8 @@ export function createBrainRoutedCommandHandler<P extends BrainRoutedCommandPeer
         reject(rejection.message, rejection.code);
         return true;
       }
+      // A repeat can start while the project opens above, before this is recorded.
+      if (answeredByFirst()) return true;
       const record: BrainCommandRecord<P> = {
         action,
         argsFingerprint,
@@ -370,6 +374,8 @@ export function createBrainRoutedCommandHandler<P extends BrainRoutedCommandPeer
       for (const waiter of record.waiters.splice(0)) {
         send(waiter.peer.ws, "command_result", result, waiter.requestId);
       }
+      // Repeats that came while it ran got this answer above; a later one runs.
+      if (mobileCommandMayRunAgain(action, result) && records.get(cacheKey) === record) records.delete(cacheKey);
       if (persistedMobileCommandResult(action, result)) writeLedger();
       return true;
     },

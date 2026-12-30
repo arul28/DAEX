@@ -354,9 +354,10 @@ struct WorkCloudLaunchPendingScreen: View {
       guard entry?.isLane == false, entry?.record != nil else { return }
       await launches.loadMessages(launchId, using: syncService)
     }
-    // Hide, here or on the launch's row: the page goes with it.
-    .onChange(of: launches.isHidden(launchId)) { _, hidden in
-      guard hidden else { return }
+    // Hide, here or on the launch's row: the page goes with it. So it does when
+    // the account no longer has the launch, or another account signs in.
+    .onChange(of: entry == nil || launches.isHidden(launchId)) { _, gone in
+      guard gone else { return }
       if let onBack { onBack() } else { dismiss() }
     }
   }

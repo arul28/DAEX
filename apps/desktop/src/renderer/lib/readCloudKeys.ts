@@ -1,6 +1,7 @@
 import { isCloudKeyVersion } from "../../../../account-directory/src/cloud/contract";
 import type { CloudProviderKeySummary } from "../../shared/cloudSignIns";
 import { cloudProviderKeyEligible, nativeKeyProvider } from "../../shared/types/apiCredentials";
+import { readAccountKeysOnWeb } from "./accountKeyHosts";
 import { isAdeAvailable } from "./adeAvailability";
 import { isWebClientMode } from "./webClientMode";
 
@@ -26,7 +27,8 @@ export async function readCloudKeys(): Promise<Record<NativeKey, CloudKeyStatus>
   const oldHost = !isWebClientMode() && !isAdeAvailable(window.ade.cloud?.providerKeys);
   const [shared, cloud] = await Promise.all([
     isAdeAvailable(window.ade.apiCredentials?.listAccount)
-      ? window.ade.apiCredentials.listAccount().catch(() => null) : null,
+      ? (isWebClientMode() ? readAccountKeysOnWeb({ waitMs: 0 }).then(({ rows }) => rows) : window.ade.apiCredentials.listAccount())
+        .catch(() => null) : null,
     readCloudProviderKeys().catch(() => null),
   ]);
   const versions: Partial<Record<NativeKey, string>> = {};

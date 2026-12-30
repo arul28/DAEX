@@ -1,5 +1,6 @@
 import { encodeOpenCodeRegistryId } from "../../../shared/modelRegistry";
 import { apiConnectionId } from "../../../shared/apiConnections";
+import { sameOpenCodeConnection } from "../../../shared/crossMachineHandoff";
 import { KNOWN_SOURCE_ENDPOINTS, modelOnlyRunsInOpenCode, modelProtocols } from "../../../shared/harnessRoutes";
 import { isOpenCodeHouseProvider, type OpenCodeHouseProviderId } from "../../../shared/opencodeProviders";
 import type { ModelRegistryStore } from "../router/modelRegistryStore";
@@ -108,6 +109,21 @@ export function matchingOpenCodePin(input: OpenCodeLaunchPin, model: OpenCodeMod
   if (modelOnlyRunsInOpenCode(model.providerID, model.id)) return {};
   if (input.openCodePinInvalid) return { openCodePinInvalid: true };
   return input.openCodeSelection?.source === model.providerID ? openCodeLaunchPin(input) : {};
+}
+
+/** The payer that a new chat takes from `source`. A saved API connection has no
+ * `openCodeSelection`: its model names the connection and the version names the
+ * key. Another connection gets no version, so admission asks for a choice. */
+export function inheritedOpenCodePin(
+  source: OpenCodeLaunchPin & { model?: string | null; modelId?: string | null; presetId?: string | null; credentialId?: string | null },
+  targetModelId: string,
+  target: OpenCodeModelRef,
+): OpenCodeLaunchPin {
+  const pin = matchingOpenCodePin(source, target);
+  const { connectionKeyVersion } = source;
+  if (source.openCodeSelection !== undefined || source.presetId || source.credentialId
+    || !sameOpenCodeConnection(source.modelId || source.model, targetModelId, connectionKeyVersion)) return pin;
+  return { ...pin, connectionKeyVersion };
 }
 
 export class OpenCodeConsoleKeyUnavailableError extends Error {

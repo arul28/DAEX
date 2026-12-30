@@ -1327,7 +1327,7 @@ final class WorkModelMentionDirectory: @unchecked Sendable {
               let raw = harness == .opencode && item.openCodeConsole != true
                 ? openCodeRegistryParts(model.id)?.modelId : model.id
               guard let raw, let checked = item.route(
-                for: target, model: raw, keptSeparate: place.keptSeparate, nativeKeys: saved.nativeKeys
+                for: target, model: raw, keptSeparate: place.keptSeparate.blocksSharedScopes, nativeKeys: saved.nativeKeys
               ), checked.modelId.utf8.elementsEqual(model.id.utf8), checked.revision == payer.selection.keyVersion else { continue }
               // A saved host copy may have a retired name or effort list.
               let metadata = item.openCodeConsole == true ? nil : byId[model.id]
@@ -2546,8 +2546,10 @@ struct WorkMentionDestination: Equatable {
     self.cloudCatalog = cloudCatalog
   }
 
+  // This identity owns the catalog request. Availability updates for the same
+  // destination update its payer rows without cancelling the request.
   static func == (lhs: Self, rhs: Self) -> Bool {
-    lhs.place == rhs.place && lhs.host === rhs.host && lhs.connected == rhs.connected
+    lhs.place.sameDestination(as: rhs.place) && lhs.host === rhs.host && lhs.connected == rhs.connected
       && lhs.userId == rhs.userId && lhs.sessionId == rhs.sessionId && lhs.project == rhs.project
       && lhs.personal == rhs.personal && lhs.cloudCatalog == rhs.cloudCatalog
   }
@@ -2571,9 +2573,9 @@ struct WorkMentionDestination: Equatable {
   func current(on sync: SyncService) -> Bool {
     guard userId == AccountService.shared.identity?.userId else { return false }
     if host == nil { return place.isCloud }
-    guard place == WorkPayerPlace.current(
+    guard place.sameDestination(as: WorkPayerPlace.current(
       fleetKey: place.fleetKey, newCloudComputer: false, name: place.name, sync: sync
-    ) else { return false }
+    )) else { return false }
     if let sessionId, sync.isRestingCloudChat(sessionId: sessionId) { return false }
     if host === sync, place.fleetKey != sync.workspaceMachineKey { return false }
     return connected && host?.providerAccountsConnected == true
@@ -3107,7 +3109,14 @@ final class WorkComposerSuggestionController: ObservableObject {
     syncService = sync
     plainComposer = payers != nil
     self.offersCloudTargets = offersCloudTargets
-    guard destination != next else { return }
+    if destination == next {
+      if let next, destination?.place != next.place {
+        destination = next
+        modelPayers?.updatePlace(next.place)
+        refreshModelEntries()
+      }
+      return
+    }
     destination = next
     invalidateMentionSources()
     modelCatalogTask?.cancel()
@@ -3118,9 +3127,9 @@ final class WorkComposerSuggestionController: ObservableObject {
     modelChanges = nil
     modelPayers = payers
     accountChanges = nil
-    if let next, !plainComposer {
-      // The chat view can stay mounted while the account resolves the
-      // machine's fleet key, signs out or switches users.
+    if let next {
+      // Keep destination metadata (including `keptSeparate`), sign-out and
+      // account switches in step on both chat and new-chat composers.
       accountChanges = AccountService.shared.objectWillChange.sink { [weak self] _ in
         Task { @MainActor in
           guard let self, self.destination == next, let sync = self.syncService else { return }
@@ -3128,12 +3137,17 @@ final class WorkComposerSuggestionController: ObservableObject {
             fleetKey: next.place.fleetKey, newCloudComputer: next.host == nil && next.place.isCloud,
             name: next.place.name, sync: sync
           )
-          guard place != next.place || next.userId != AccountService.shared.identity?.userId else { return }
+          guard place != self.destination?.place || next.userId != AccountService.shared.identity?.userId else { return }
+          if self.plainComposer { self.modelPayers?.updatePlace(place) }
           let updated = WorkMentionDestination(
             place: place, host: next.host, sessionId: next.sessionId, project: next.project,
             personal: next.personal, cloudCatalog: next.userId == AccountService.shared.identity?.userId ? next.cloudCatalog : nil
           )
-          self.bindModels(to: updated, using: sync)
+          self.bindModels(
+            to: updated, using: sync,
+            payers: self.plainComposer ? self.modelPayers : nil,
+            offersCloudTargets: self.offersCloudTargets
+          )
         }
       }
     }
@@ -3222,8 +3236,10 @@ final class WorkComposerSuggestionController: ObservableObject {
     let revision = modelDirectory.recentsRevisionSnapshot
     modelCatalogTask = Task { [weak self] in
       guard !Task.isCancelled, self?.destination == scope else { return }
-      if needsRead, scope.current(on: sync), payers.place == nil || payers.place == scope.place {
+      if needsRead, scope.current(on: sync), payers.place == nil || payers.place?.sameDestination(as: scope.place) == true {
         await payers.refresh(scope.place, host: scope.host, using: sync, force: force)
+      } else if scope.current(on: sync), payers.place?.sameDestination(as: scope.place) == true {
+        await payers.refreshMachineMetadata(using: sync, force: retry)
       }
       guard !Task.isCancelled, self?.destination == scope else { return }
       guard scope.current(on: sync) else {

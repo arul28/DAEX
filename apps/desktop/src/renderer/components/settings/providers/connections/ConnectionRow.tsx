@@ -54,7 +54,7 @@ export function ConnectionRow({ id, name, mark, host, keyTail, facts, where, har
             {host && !privateMode && <span>{host}</span>}
             {tail && <span className="apc-code" data-streamer-private="">{tail}</span>}
             {facts.map(fact => <span key={fact}>{fact}</span>)}
-            {machines.length > 0 && where.mode !== "everywhere" && where.machines.length > 0 && !facts.includes("Only this computer")
+            {machines.length > 0 && where.mode !== "everywhere" && where.machines.length > 0 && !facts.some(fact => fact.startsWith("Only "))
               && <span>{keyWhereLabel(where, machines)}</span>}
           </div>
           {problem && <div className="apc-problem"><Warning weight="fill" aria-hidden /> {problem}</div>}

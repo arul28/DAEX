@@ -563,7 +563,19 @@ extension ProviderAccountsHost {
     guard !supportsConnectionRoutes else { return }
     let method = action == "bots.call" ? nonEmptyTrimmed(args["method"] as? String) : action
     let payload = action == "bots.call" ? (args["args"] as? [String: Any] ?? [:]) : args
+    func refuse() -> NSError {
+      NSError(domain: "ADE", code: 46, userInfo: [
+        NSLocalizedDescriptionKey: "Update \(Brand.name) on this computer before using the selected account or key."
+      ])
+    }
     switch method {
+    // A message can name an account or key only through a model chip. Plain
+    // text and ordinary model chips still work on an older host.
+    case "chat.send", "chat.steer", "chat.editSteer", "chat.queueLaunchMessage", "chat.typeIntoCli",
+         "chat.startScout", "chat.createDraft", "chat.updateDraft",
+         "personalChats.send", "personalChats.steer", "personalChats.editSteer":
+      if hasBoundModelMention(payload["text"]) { throw refuse() }
+      return
     case "chat.startLaunch", "chat.retryLaunch", "chat.startLaunchNow",
          "personalChats.startLaunch", "personalChats.retryLaunch", "personalChats.startLaunchNow",
          "chat.create", "chat.launch", "chat.launchCli", "chat.updateSession", "work.startCliSession",
@@ -572,25 +584,43 @@ extension ProviderAccountsHost {
     default: return
     }
     // A replay can carry the original launch inside an envelope. Check both
-    // shapes, including CLI controls, without walking message/attachment data.
+    // shapes, including CLI controls and the opening message.
     let cliCommand = method == "work.startCliSession" || method == "chat.launchCli" || method == "personalChats.launchCli"
     var envelopes = [payload]
     if let launch = payload["launch"] as? [String: Any] { envelopes.append(launch) }
     for envelope in envelopes {
       let chat = envelope["chat"] as? [String: Any]
       let cli = envelope["cli"] as? [String: Any]
-      let controls = [envelope, chat?["create"] as? [String: Any], cli].compactMap { $0 }
       let provider = envelope["provider"] as? String ?? payload["provider"] as? String
-      let needsRoutes = controls.contains { fields in
-        ConnectionRoute.isConnectionRoute(fields["presetId"] as? String)
-          || ((fields["provider"] as? String ?? provider) == "copilot" && fields["disableAutomaticApiKey"] as? Bool == true)
+      func needsRoutes(_ fields: [String: Any]?, cli: Bool = false) -> Bool {
+        guard let fields else { return false }
+        let owner = fields["provider"] as? String ?? provider
+        // Antigravity chats could require the Google sign-in before this
+        // feature. An older host starts its CLI without that check.
+        let namesLogin = fields["disableAutomaticApiKey"] as? Bool == true
+          && (owner == "copilot" || (cli && owner == "antigravity"))
+        return ConnectionRoute.isConnectionRoute(fields["presetId"] as? String) || namesLogin
           || fields["connection"] != nil || fields["connectionKeyVersion"] != nil || fields["openCodeSelection"] != nil
+          // Versioned Cloud chat predates this feature. CLI key support does not.
+          || (cli && fields["cloudKeyVersion"] != nil)
       }
-      // Versioned Cloud chat predates this feature. CLI key support does not.
-      guard needsRoutes || cli?["cloudKeyVersion"] != nil || (cliCommand && envelope["cloudKeyVersion"] != nil) else { continue }
-      throw NSError(domain: "ADE", code: 46, userInfo: [
-        NSLocalizedDescriptionKey: "Update \(Brand.name) on this computer before using the selected account or key."
-      ])
+      let texts = [envelope["prompt"], envelope["kickoffText"], envelope["initialInput"],
+                   (chat?["message"] as? [String: Any])?["text"]]
+      guard needsRoutes(envelope, cli: cliCommand) || needsRoutes(chat?["create"] as? [String: Any])
+        || needsRoutes(cli, cli: true) || texts.contains(where: { hasBoundModelMention($0) }) else { continue }
+      throw refuse()
+    }
+  }
+
+  /// `hasBoundModelMention` in shared/connectionRouteCapability.ts: a chip in
+  /// this text names an account or key, by the grammar the host expands.
+  private func hasBoundModelMention(_ text: Any?) -> Bool {
+    guard let text = text as? String, text.contains("@model:pick.") else { return false }
+    return WorkModelMentionDetector.mentions(in: text as NSString).contains { mention in
+      // The detector keeps a bare "pick." that is still being typed. The host
+      // reads its dot as the end of a sentence.
+      WorkMentionConnection.reserved(mention.modelId)
+        && (mention.token.contains("?") || mention.modelId.dropFirst(5).contains { !".:-".contains($0) })
     }
   }
 

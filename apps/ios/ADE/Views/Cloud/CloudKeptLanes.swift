@@ -469,7 +469,7 @@ extension View {
   /// Reads the kept lanes and the lane launches when a page that shows them
   /// opens (at most every 15 s and 20 s), again on a pull (`refreshToken`),
   /// and once a New computer's computer is up. No timer of its own.
-  func followsKeptCloudLanes(refreshToken: Int, onComputerUp: (() async -> Void)? = nil) -> some View {
+  func followsKeptCloudLanes(refreshToken: Int = 0, onComputerUp: (() async -> Void)? = nil) -> some View {
     modifier(KeptCloudLanesFollowModifier(refreshToken: refreshToken, onComputerUp: onComputerUp))
   }
 }
@@ -477,10 +477,19 @@ extension View {
 private struct KeptCloudLanesFollowModifier: ViewModifier {
   let refreshToken: Int
   let onComputerUp: (() async -> Void)?
+  @Environment(\.tabIsActive) private var tabIsActive
+  @Environment(\.scenePhase) private var scenePhase
+  @ObservedObject private var account = AccountService.shared
   @ObservedObject private var cloudStore = AccountCloudStore.shared
   @ObservedObject private var launches = AccountCloudLaunchStore.shared
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   private var syncService: SyncService { syncPublishes.service }
+
+  private var readKey: String? {
+    guard tabIsActive, scenePhase == .active, !syncService.networkPathUnavailable,
+          account.isSignedIn, let user = account.identity?.userId else { return nil }
+    return "\(user)|\(launches.accountGeneration)"
+  }
 
   /// Each lane launch's id and state: one turning running or done means its lane is back among the live ones.
   private var laneLaunchStates: [String] {
@@ -489,10 +498,11 @@ private struct KeptCloudLanesFollowModifier: ViewModifier {
 
   func body(content: Content) -> some View {
     content
-      .task {
-        await cloudStore.refreshLanesWithoutComputer(using: syncService)
-        // A New computer started on another device shows its card here too.
+      .task(id: readKey) {
+        guard readKey != nil else { return }
+        async let kept: Void = cloudStore.refreshLanesWithoutComputer(using: syncService)
         await launches.refreshActive(using: syncService)
+        await kept
       }
       .onChange(of: refreshToken) { _, _ in
         Task {
@@ -515,30 +525,20 @@ private struct KeptCloudLanesFollowModifier: ViewModifier {
 
 /// The cards of a project's lane launches (New computer) while they come up
 /// or after one failed, above the Lanes list. Each kept lane is a row of the
-/// list itself; this only follows the launches.
+/// list itself. The list follows launches even when there are no cards.
 struct CloudKeptLaneLaunchCards: View {
   /// `github.com/owner/repo`: that project's launches.
   let origin: String
-  var refreshToken = 0
-  var onComputerUp: (() async -> Void)? = nil
   @ObservedObject private var launches = AccountCloudLaunchStore.shared
 
   var body: some View {
     let entries = launches.openLaneLaunches(origin: origin)
-    Group {
-      if entries.isEmpty {
-        // Nothing to show, but the reads still run.
-        Color.clear.frame(height: 0)
-      } else {
-        VStack(alignment: .leading, spacing: 10) {
-          ForEach(entries) { entry in
-            WorkCloudLaunchSetupCard(entry: entry)
-          }
-        }
-        .padding(EdgeInsets(top: 4, leading: 16, bottom: 8, trailing: 16))
+    VStack(alignment: .leading, spacing: 10) {
+      ForEach(entries) { entry in
+        WorkCloudLaunchSetupCard(entry: entry)
       }
     }
-    .followsKeptCloudLanes(refreshToken: refreshToken, onComputerUp: onComputerUp)
+    .padding(EdgeInsets(top: 4, leading: 16, bottom: 8, trailing: 16))
   }
 }
 

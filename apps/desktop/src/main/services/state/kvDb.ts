@@ -4101,6 +4101,8 @@ function migrate(baseDb: MigrationDb, rawDb: DatabaseSyncType) {
   safeAddColumn(db, "alter table terminal_sessions add column status_note text");
   safeAddColumn(db, "alter table terminal_sessions add column work_group_json text");
   safeAddColumn(db, "alter table terminal_sessions add column lead_json text");
+  // Startup checks for unfinished drawings and settled Leads can skip ordinary sessions.
+  db.run("create index if not exists idx_terminal_sessions_leads on terminal_sessions(id) where lead_json is not null");
   safeAddColumn(db, "alter table terminal_sessions add column activity_status_json text");
   safeAddColumn(db, "alter table terminal_sessions add column activity_status_changed_at text");
   safeAddColumn(db, "alter table terminal_sessions add column attention_requested_at text");

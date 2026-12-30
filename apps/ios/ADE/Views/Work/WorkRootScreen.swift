@@ -246,6 +246,40 @@ private struct WorkTabChange<Value: Equatable>: ViewModifier {
   }
 }
 
+/// Reads the account's DAEX Cloud launches for the open list, so one from
+/// another device, or one whose sign-in timed out, lists here with no computer
+/// awake. The store holds every project's, reads at most every 20 s and has no
+/// timer of its own. This asks when Work opens or uncovers, the app returns to
+/// the front, the project or the account changes, and the connection is back.
+private struct WorkCloudLaunchReads: ViewModifier {
+  let cover: WorkListCover
+  @Environment(\.scenePhase) private var scenePhase
+  @ObservedObject private var account = AccountService.shared
+  @ObservedObject private var launches = AccountCloudLaunchStore.shared
+  @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
+
+  private struct Key: Equatable {
+    let userId: String
+    /// The local clean-up after an account change can empty the store late.
+    let accountGeneration: Int
+    let origin: String
+  }
+
+  private var key: Key? {
+    let sync = syncPublishes.service
+    guard scenePhase == .active, !sync.networkPathUnavailable, account.isSignedIn,
+          let userId = account.identity?.userId, let origin = sync.cloudProjectOrigin else { return nil }
+    return Key(userId: userId, accountGeneration: launches.accountGeneration, origin: origin)
+  }
+
+  func body(content: Content) -> some View {
+    content.workTabTask(id: key, cover: cover) { key in
+      guard key != nil else { return }
+      await launches.refreshActive(using: syncPublishes.service)
+    }
+  }
+}
+
 private struct WorkListOpenChange: ViewModifier {
   let cover: WorkListCover
   let action: (Bool) -> Void
@@ -619,6 +653,7 @@ struct WorkRootSyncInputs: Equatable {
   /// A chat found to be a scout's leaves the list, also after it was built.
   var knownIdentitySessionIds: Set<String> = []
   var pendingChatCreations: [PendingChatCreation] = []
+  var unconfirmedChatCreationIds: Set<String> = []
   var laneGithubPrItems: [GitHubPrListItem] = []
   var pendingLaneDeletionIds: Set<String> = []
   var projectIconDataUrl: String?
@@ -663,6 +698,11 @@ struct WorkRootSyncInputs: Equatable {
   /// machine key.
   var awayMachines: [String: WorkAwayMachine] = [:]
   var cloudRowFacts = WorkCloudRowFacts()
+  /// `SyncService.cloudProjectOrigin`: the launch rows are this repository's.
+  /// It can be known only after the launches were read.
+  var cloudProjectOrigin: String?
+  /// A new computer on the same lane supersedes an older failed launch.
+  var cloudLaneByInstance: [String: String] = [:]
   /// True when viewing an account-only project scope with no local primary copy.
   var isAccountProjectScope = false
   /// The last failed wake of an ADE Cloud computer, when none is waking.
@@ -712,6 +752,7 @@ struct WorkRootSyncInputs: Equatable {
     sideChatRevision = sync.sideChatRevision
     knownIdentitySessionIds = sync.knownIdentitySessionIds
     pendingChatCreations = sync.pendingChatCreations
+    unconfirmedChatCreationIds = sync.unconfirmedChatCreationIds
     laneGithubPrItems = sync.laneGithubPrItems
     pendingLaneDeletionIds = sync.pendingLaneDeletionIds
     let store = AccountProjectStore.shared
@@ -789,6 +830,10 @@ struct WorkRootSyncInputs: Equatable {
     remoteOlderChatRepoIds = Set(remoteMachineRepos.filter(sync.hasMoreOlderChats(in:)).map(\.id))
     remoteLoadingOlderChatRepoIds = Set(remoteMachineRepos.filter(sync.isLoadingOlderChats(in:)).map(\.id))
     cloudRowFacts = workCloudRowFacts(repos: remoteMachineRepos, sync: sync, fleet: fleet)
+    cloudProjectOrigin = sync.cloudProjectOrigin
+    for instance in sync.cloudServerInstances where !instance.isGone && instance.status != "deleting" {
+      cloudLaneByInstance[instance.id] = instance.laneId
+    }
     // The filter says "offline" from when the rows stop to open, not before.
     machineFilterOptions = workMachineFilterOptions(
       workspaceOwnerName: sync.workspaceMachineDisplayName,
@@ -1488,8 +1533,7 @@ struct WorkRootListScreen: View, Equatable {
 
   /// The open project's ADE Cloud launches that are not hidden.
   var cloudLaunchEntries: [AccountCloudLaunchStore.Entry] {
-    guard let project = syncService.activeAccountProjectForCloud,
-          let origin = project.canonicalCloudOrigin else { return [] }
+    guard let origin = syncService.cloudProjectOrigin else { return [] }
     return cloudLaunches.entries(
       forOrigin: origin,
       instances: syncService.cloudServerInstances
@@ -1588,7 +1632,11 @@ struct WorkRootListScreen: View, Equatable {
         ?? plainLaneId.flatMap { plain in
           lanes.first(where: { $0.id == plain || workParseRemoteLaneId($0.id)?.laneId == plain })
         }
-      let session = workPendingChatCreationOptimisticSession(creation, lane: lane)
+      let session = workPendingChatCreationOptimisticSession(
+        creation,
+        lane: lane,
+        unconfirmed: syncService.unconfirmedChatCreationIds.contains(creation.id)
+      )
       result[session.id] = session
     }
     return result
@@ -2001,6 +2049,7 @@ struct WorkRootListScreen: View, Equatable {
       guard request != nil else { return }
       await handleRequestedWorkSessionNavigation()
     }
+    .modifier(WorkCloudLaunchReads(cover: cover))
     .modifier(WorkCoveredTask(key: coveredFirstReadKey, cover: cover) { key in
       guard key != nil else { return }
       await reloadFromPersistedProjection()
@@ -4050,6 +4099,7 @@ struct WorkRootListScreen: View, Equatable {
         let creation = syncService.pendingChatCreations.first(where: { $0.id == commandId })
         WorkPendingSyncPromptSheet(
           promptText: creation?.name ?? session.title,
+          unconfirmed: syncService.unconfirmedChatCreationIds.contains(commandId),
           laneName: laneById[session.laneId]?.displayName
             ?? workSanitizedOrphanLaneLabel(session.laneName, fallback: session.laneId),
           provider: creation?.provider ?? session.toolType ?? "",

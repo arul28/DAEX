@@ -21,9 +21,11 @@ import {
   DELETED_CHAT_PROVIDERS,
   type ExternalSessionProvider,
 } from "../../../shared/types/externalSessions";
+import { decodeConnectionRoute, isConnectionRoute, isOpenCodeConnectionModel, savedOpenCodeConnection } from "../../../shared/connectionRoute";
 import type { AdeDb } from "../state/kvDb";
 import { providerPointersFromChatRecord } from "../externalSessions/liveChatProviderRefs";
 import { isWellFormedExternalSessionId } from "../externalSessions/sessionIds";
+import { persistedOpenCodePin, type OpenCodeLaunchPin } from "../opencode/openCodeLaunchBinding";
 import type { DeletedChatSessionRef } from "../externalSessions/externalSessionsService";
 import { resolveAdeLayout } from "../../../shared/adeLayout";
 import { laneDisplayName } from "../../../shared/laneDisplayName";
@@ -77,6 +79,7 @@ type DeletedChatRow = {
   origin: DeletedChatOrigin;
   /** 'cli' for a deleted agent CLI terminal; null for a chat. */
   kind: string | null;
+  /** A CLI's snapshot; for a Copilot or OpenCode chat, the connection it ran on (`ReopenedCopilotRoute`, `ReopenedOpenCodeRoute`). */
   cliJson: string | null;
 };
 
@@ -171,6 +174,80 @@ export function readPersistedChatRecord(filePath: string): Record<string, unknow
   }
 }
 
+/** The one connection a Copilot chat ran on. Ids only, never a secret. Empty: the chat named none. */
+export type ReopenedCopilotRoute = { presetId?: string; credentialId?: string; githubUserId?: number };
+
+/**
+ * The connection a Copilot chat's record names, in the order a start reads
+ * them. An API connection's id also holds its key revision and model, so it is
+ * kept exactly. Null when the record is missing or damaged: the payer is unknown.
+ */
+export function copilotRouteFromRecord(record: Record<string, unknown> | null): ReopenedCopilotRoute | null {
+  if (record?.provider !== "copilot") return null;
+  const { presetId, credentialId, githubUserId } = record;
+  if (presetId != null && presetId !== "") {
+    if (typeof presetId !== "string" || !presetId.trim()) return null;
+    if (!isConnectionRoute(presetId)) return { presetId: presetId.trim() };
+    return decodeConnectionRoute(presetId)?.harness === "copilot" ? { presetId } : null;
+  }
+  if (credentialId != null && credentialId !== "") {
+    return typeof credentialId === "string" && credentialId.trim() ? { credentialId: credentialId.trim() } : null;
+  }
+  if (githubUserId === undefined) return {};
+  return typeof githubUserId === "number" && Number.isSafeInteger(githubUserId) && githubUserId > 0 ? { githubUserId } : null;
+}
+
+/** The connection a deleted Copilot chat's row holds; it outlives the kept files. */
+function copilotRouteFromRow(row: DeletedChatRow): ReopenedCopilotRoute | null {
+  if (isCliRow(row) || !row.cliJson) return null;
+  try {
+    const parsed = JSON.parse(row.cliJson) as { copilotRoute?: Record<string, unknown> } | null;
+    return parsed?.copilotRoute ? copilotRouteFromRecord({ ...parsed.copilotRoute, provider: "copilot" }) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The one connection an OpenCode chat ran on. Ids and a key revision only, never a secret. Empty: the chat named none. */
+export type ReopenedOpenCodeRoute = OpenCodeLaunchPin & { presetId?: string; credentialId?: string };
+
+/**
+ * The connection an OpenCode chat's record names. A damaged choice stays an
+ * invalid pin, which keeps the history readable and refuses every send. Null
+ * when the record is missing, or is another provider's: the payer is unknown.
+ */
+export function openCodeRouteFromRecord(record: Record<string, unknown> | null): ReopenedOpenCodeRoute | null {
+  if (record?.provider !== "opencode" && record?.provider !== "unified") return null;
+  const { presetId, credentialId, openCodeSelection, connectionKeyVersion: version, openingKeyVersion } = record;
+  const pin = persistedOpenCodePin(record);
+  if (pin.openCodePinInvalid) return pin;
+  const preset = presetId != null && presetId !== "";
+  if (preset || (credentialId != null && credentialId !== "")) {
+    const id = preset ? presetId : credentialId;
+    // A direct API connection id never belongs to OpenCode, and one chat has one payer.
+    return typeof id === "string" && id.trim() && !isConnectionRoute(id) && openCodeSelection === undefined && version === undefined
+      ? { ...pin, [preset ? "presetId" : "credentialId"]: id.trim() } : { openCodePinInvalid: true };
+  }
+  const model = record.modelId || record.model;
+  if (openCodeSelection !== undefined || (version === undefined && !isOpenCodeConnectionModel(model))) return pin;
+  // The model names a saved key's slot. Only the revision names the key itself.
+  const saved = savedOpenCodeConnection(model, version, record.model);
+  return saved && (openingKeyVersion === undefined || openingKeyVersion === version)
+    ? { ...pin, connectionKeyVersion: saved.connectionKeyVersion } : { ...pin, openCodePinInvalid: true };
+}
+
+/** The connection a deleted OpenCode chat's row holds; it outlives the kept files. */
+function openCodeRouteFromRow(row: DeletedChatRow): ReopenedOpenCodeRoute | null {
+  if (isCliRow(row) || !row.cliJson) return null;
+  try {
+    const parsed = JSON.parse(row.cliJson) as { openCodeRoute?: Record<string, unknown> } | null;
+    return parsed?.openCodeRoute
+      ? openCodeRouteFromRecord({ ...parsed.openCodeRoute, provider: "opencode", modelId: row.modelId }) : null;
+  } catch {
+    return null;
+  }
+}
+
 export type RecordDeletedChatInput = Omit<DeletedChatRow, "deletedAt" | "origin" | "externalProvider" | "externalId" | "kind" | "cliJson"> & {
   origin: DeletedChatOrigin;
   /** The persisted chat record, for the conversation pointer and account. */
@@ -185,13 +262,15 @@ function recordDeletedChat(db: DeletedChatsDb, input: RecordDeletedChatInput): b
   const source = deletedChatSourceFromRecord(input.record);
   if (!source) return false;
   const record = input.record ?? {};
+  const copilotRoute = source.provider === "copilot" ? copilotRouteFromRecord(record) : null;
+  const openCodeRoute = source.provider === "opencode" ? openCodeRouteFromRecord(record) : null;
   const deletedAt = input.deletedAt ?? new Date().toISOString();
   db.run(
     `insert into deleted_chats(
        id, lane_id, lane_name, title, provider, external_provider, external_id,
        model_id, reasoning_effort, instance_id, config_home, cwd,
-       created_at, last_active_at, deleted_at, origin, hidden_at, hidden_reason, reopened_chat_id
-     ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, null)
+       created_at, last_active_at, deleted_at, origin, hidden_at, hidden_reason, cli_json, reopened_chat_id
+     ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, null)
      on conflict(id) do update set
        lane_id = excluded.lane_id,
        lane_name = excluded.lane_name,
@@ -210,6 +289,7 @@ function recordDeletedChat(db: DeletedChatsDb, input: RecordDeletedChatInput): b
        origin = excluded.origin,
        hidden_at = excluded.hidden_at,
        hidden_reason = excluded.hidden_reason,
+       cli_json = excluded.cli_json,
        reopened_chat_id = null`,
     [
       input.id,
@@ -230,6 +310,7 @@ function recordDeletedChat(db: DeletedChatsDb, input: RecordDeletedChatInput): b
       input.origin,
       input.hidden ? deletedAt : null,
       input.hidden ? "internal" : null,
+      copilotRoute ? JSON.stringify({ copilotRoute }) : openCodeRoute ? JSON.stringify({ openCodeRoute }) : null,
     ],
   );
   return true;
@@ -658,6 +739,10 @@ export type DeletedChatReopenSource = {
   adeOwned: true;
   /** Internal identity for reading the kept record even without a transcript. */
   deletedSessionId?: string;
+  /** The connection the row holds for a Copilot chat, for when the kept record is gone. */
+  copilotRoute?: ReopenedCopilotRoute | null;
+  /** The same for an OpenCode chat. */
+  openCodeRoute?: ReopenedOpenCodeRoute | null;
   /** The account that holds the conversation, so the chat reopens on it. */
   instanceId: string | null;
   configHome: string | null;
@@ -1066,7 +1151,9 @@ export function createDeletedChatsService(deps: DeletedChatsServiceDeps) {
         ...(row.reasoningEffort ? { sourceReasoningEffort: row.reasoningEffort } : {}),
       }, {
         adeOwned: true,
-        ...(row.externalProvider === "opencode" ? { deletedSessionId: row.id } : {}),
+        ...(row.externalProvider === "opencode" || row.externalProvider === "copilot" ? { deletedSessionId: row.id } : {}),
+        ...(row.externalProvider === "copilot" ? { copilotRoute: copilotRouteFromRow(row) } : {}),
+        ...(row.externalProvider === "opencode" ? { openCodeRoute: openCodeRouteFromRow(row) } : {}),
         instanceId: source.configHome ? deps.instanceIdForHome(row.externalProvider, source.configHome) : null,
         configHome: source.configHome,
         env: source.env,

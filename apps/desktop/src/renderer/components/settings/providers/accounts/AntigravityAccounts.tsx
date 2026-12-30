@@ -19,6 +19,7 @@ import { UsageAccountRow } from "../../../usage/UsageAccountRow";
 import { buildAccountRows, poolAccounts } from "../../../usage/usageLimitModel";
 import { useUsageSnapshot } from "../../../usage/useUsageSnapshot";
 import { SignOutHere } from "../computers/SignOutHere";
+import { useSameTarget } from "../keys/ProviderApiKeySheet";
 import type { ProviderKeyState, SavedProviderKey } from "../keys/useAccountProviderKeys";
 import { signInMachineWords } from "../signInSheetParts";
 import "../signInMethods.css";
@@ -141,8 +142,11 @@ export function AntigravityAccounts({ signIn, keys, onChanged }: {
   const googleOff = !connections.enabled(GOOGLE_ACCOUNT_ID);
 
   /** After a key arrived or an account left: with nothing else signed in, the key is what chats use, unless it is for manual use only. */
+  const sameTarget = useSameTarget(pin?.key ?? "");
   const settle = async (keyReady: boolean) => {
+    if (!sameTarget()) return;
     const next = await signIn.recheck();
+    if (!sameTarget()) return;
     onChanged?.();
     if (!inCloudLane && keyReady && next && !next.signedIn && !next.authUnknown) signIn.switchTo("gemini-api-key");
   };

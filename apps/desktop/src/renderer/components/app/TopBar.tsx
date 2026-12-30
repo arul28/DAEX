@@ -433,16 +433,6 @@ function ShellConnectionChip({
         />
       )}
       {trailing}
-      {attentionTitle ? (
-        <span
-          className={cn(
-            "h-1.5 w-1.5 shrink-0 rounded-full bg-amber-400",
-            layout === "chip" ? "absolute -right-0.5 -top-0.5 ring-1 ring-black/40" : undefined,
-          )}
-          data-testid="connections-update-dot"
-          aria-hidden
-        />
-      ) : null}
     </button>
   );
 }
@@ -515,7 +505,7 @@ function HeaderStatusMenu({
         <span
           className={cn(
             "absolute -right-0.5 -top-0.5 h-1.5 w-1.5 rounded-full border border-black/40",
-            attentionTitle ? "bg-amber-400" : anyConnected ? "bg-emerald-400" : "bg-red-400",
+            anyConnected ? "bg-emerald-400" : "bg-red-400",
           )}
           aria-hidden
         />

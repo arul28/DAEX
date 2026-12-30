@@ -30,9 +30,15 @@ export function browserAccountStatus(snapshot: BrowserAccountSnapshot): AdeAccou
   };
 }
 
-function machinesResult(snapshot: BrowserAccountSnapshot): AdeAccountMachinesResult {
+function machinesResult(
+  snapshot: Awaited<ReturnType<BrowserAccountClient["loadMachines"]>>,
+): AdeAccountMachinesResult {
   switch (snapshot.state) {
     case "signed_in":
+      // Not "ok": the shared cache would take the last list for a new one. The list stays for its names.
+      if (snapshot.machinesUnconfirmed) {
+        return { state: "unavailable", machines: snapshot.machines, message: snapshot.message };
+      }
       return { state: "ok", machines: snapshot.machines, message: snapshot.message };
     case "signed_out":
       return { state: "signed_out", machines: [], message: snapshot.message };

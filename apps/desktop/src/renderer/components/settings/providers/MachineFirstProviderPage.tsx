@@ -349,6 +349,7 @@ function MultiAccountMachineProviderBody({
     hasApiKey: keys.saved?.here === true || keys.environment.length > 0
       || accounts.instances.some((entry) => entry.apiKeyLogin)
       || ctx.hasKeyFor(provider === "claude" ? "anthropic" : "openai"),
+    savedKeyUsable: keys.saved?.here === true && !keys.saved.rejectedAt && !keys.saved.endpoint,
   };
   const report = useContext(ReportSummary);
   const { machineId } = useSettingsMachineScope();

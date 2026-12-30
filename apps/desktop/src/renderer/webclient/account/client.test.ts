@@ -464,8 +464,13 @@ describe("BrowserAccountClient", () => {
     expect(client.isSessionLeaseCurrent(initialLease!)).toBe(false);
 
     now += 1_000;
-    await expect(client.getAccessToken()).rejects.toThrow("temporary network failure");
+    const refresh = client.getAccessToken();
+    const machines = client.loadMachines();
+    await expect(refresh).rejects.toThrow("temporary network failure");
+    // The session survives, but the old computer list cannot authorize a shared key.
+    await expect(machines).resolves.toMatchObject({ state: "signed_in", machinesUnconfirmed: true });
     expect(client.getSnapshot().state).toBe("signed_in");
+    expect(client.getSnapshot()).not.toHaveProperty("machinesUnconfirmed");
     await expect(client.getAccessToken()).resolves.toBe(refreshedToken);
     expect(refreshAttempts).toBe(3);
   });

@@ -1,7 +1,10 @@
 import { createHash } from "node:crypto";
 import type { AgentChatEvent, AgentChatEventEnvelope, AgentChatProvider } from "../../../shared/types/chat";
 import { claudePromptCacheTtlOfWrites, CLAUDE_PROMPT_CACHE_TTL_MS, normalizeClaudePromptCache, type ClaudePromptCache, type ClaudePromptCacheTtl } from "../../../shared/claudePromptCache";
+import { savedOpenCodeConnection } from "../../../shared/connectionRoute";
 import { compactFirstIdleMs, measuredThreadTokens, startsNewProviderContext } from "../../../shared/compactFirst";
+import { decodeOpenCodeRegistryId } from "../../../shared/opencodeProviders";
+import { apiConnectionModel } from "../opencode/openCodeApiConnections";
 import { persistedOpenCodePin, type OpenCodeLaunchPin } from "../opencode/openCodeLaunchBinding";
 import { persistedPointerState } from "./providerThreadContinuity";
 
@@ -99,7 +102,7 @@ export type ParkedProviderThread = {
   presetId: string | null;
   credentialId: string | null;
   githubUserId?: number;
-  /** A Pi profile or the fingerprint of the OpenCode payer and key revision. */
+  /** A Pi profile, a native key revision, or the fingerprint of the OpenCode payer and key revision. */
   routeKey: string | null;
   /** The worktree the thread ran in. A thread is filed under its folder. */
   laneWorktreePath: string | null;
@@ -271,20 +274,34 @@ function validOpenCodeRoute(key: string | null): boolean {
   return key === null || /^opencode:v1:[a-f0-9]{64}$/.test(key);
 }
 
+function openCodeRouteKey(identity: (string | null)[]): string {
+  return "opencode:v1:" + createHash("sha256").update(JSON.stringify(identity)).digest("hex");
+}
+
 /** The part of a chat's route beyond its provider account, preset and stored key. */
 export function parkedThreadRouteKey(
   provider: AgentChatProvider,
-  session: { piProfileId?: string | null } & OpenCodeLaunchPin,
+  session: { piProfileId?: string | null; model?: string | null; modelId?: string | null } & OpenCodeLaunchPin,
 ): string | null {
-  if (provider === "pi") return session.piProfileId?.trim() || "default";
-  if (provider !== "opencode") return null;
+  // A replacement key can occupy the same "default" slot. A move back may
+  // resume its old thread only on the same revision.
+  if (provider !== "opencode") {
+    return session.connectionKeyVersion ?? (provider === "pi" ? session.piProfileId?.trim() || "default" : null);
+  }
   const { openCodeSelection: choice, openCodePinInvalid } = persistedOpenCodePin(session);
-  if (openCodePinInvalid || (!choice && session.connectionKeyVersion != null)) return "opencode:invalid";
-  if (!choice) return null;
+  if (openCodePinInvalid) return "opencode:invalid";
+  if (!choice) {
+    const model = session.modelId || session.model;
+    if (session.connectionKeyVersion == null && !apiConnectionModel(model)) return null;
+    // A generic API connection has no Console selection. Its registry ID names
+    // the connection. Without the exact revision, the payer is unknown.
+    const saved = savedOpenCodeConnection(model, session.connectionKeyVersion, session.model);
+    const connection = saved && decodeOpenCodeRegistryId(saved.modelId)?.openCodeProviderId;
+    return connection ? openCodeRouteKey(["api-connection", connection, saved.connectionKeyVersion]) : "opencode:invalid";
+  }
   // The launch validator checks that both copies of the revision agree.
   // Fingerprint only that identity, even if the caller has extra key material.
-  const identity = JSON.stringify([choice.source, choice.id, choice.keyVersion ?? null]);
-  return "opencode:v1:" + createHash("sha256").update(identity).digest("hex");
+  return openCodeRouteKey([choice.source, choice.id, choice.keyVersion ?? null]);
 }
 
 export type ParkedThreadReuse =

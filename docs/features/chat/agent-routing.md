@@ -197,6 +197,22 @@ connection or replacing its underlying key can therefore block the next
 turn even if the process is still running. Never retry on a different key or
 an ambient sign-in.
 
+For a signed-in personal computer the picker needs confirmed machine
+settings before it can offer a key shared everywhere or by exclusion.
+On iPhone, when a draft outlasts the 15-second cache, its next update
+rechecks the computer without resetting the chosen model or account.
+A failed refresh leaves the last list usable for display. An explicit list
+of allowed computers uses the named identities directly. DAEX Cloud checks
+its own scope without looking up a personal computer.
+
+A Copilot chat or CLI with a saved GitHub account keeps it across model
+changes and restarts. Turning the account off for new chats still allows
+continuation. A fork or side chat checks new-session availability first.
+OpenCode forks on the same generic connection carry its key revision.
+A move with a pinned key revision or GitHub account requires the destination
+to confirm that exact choice before the lane advances. Upgrade an older
+destination that cannot confirm the choice.
+
 ### Pi sign-in
 
 `piAuthService.ts` drives Pi's `ModelRuntime.login` on an inventory-only worker;

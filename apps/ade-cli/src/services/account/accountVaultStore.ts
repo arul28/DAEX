@@ -979,13 +979,22 @@ export function createAccountVaultStore(args: {
     async setWhere(
       items: ReadonlyArray<{ scope: string; kind: AccountVaultItemKind; key: string }>,
       change: AccountVaultWhereChange,
+      options?: Pick<AccountVaultWriteOptions, "expectedAccountUserId">,
     ): Promise<"ok" | "unsupported" | "stale" | "unavailable"> {
+      // A caller that doesn't name the account is still bound to the one
+      // signed in before the first await, for every kind of vault item.
+      const currentOwner = args.getAccountUserId();
+      const owner = options?.expectedAccountUserId ?? currentOwner;
+      if (!owner || owner !== currentOwner) return "unavailable";
       if (!args.relay?.putAccountVaultWhere || items.some(({ kind, key }) => isRetiredOpenCodeSignIn(kind, key))) return "unsupported";
       // A write still queued here goes first, so the account has every row the
       // switch is about. If sync fails or any requested item is still queued
       // locally (not yet uploaded), refuse rather than scoping only a subset
       // and letting a later upload land unrestricted.
       const preSync = await cache.sync();
+      // No wait between this check and the relay call, which holds the same
+      // account until its answer.
+      if (owner !== args.getAccountUserId()) return "unavailable";
       const targetKeys = new Set(items.map((item) => cacheKey(item.scope, item.kind, item.key)));
       const hasPendingTarget = cache.readCache().pending.some((entry) => targetKeys.has(cacheKey(entry.scope, entry.kind, entry.key)));
       if (preSync !== "ready" || hasPendingTarget) return "unavailable";

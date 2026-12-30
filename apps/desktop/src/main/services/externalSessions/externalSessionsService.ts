@@ -74,7 +74,7 @@ import {
   admitNewCliConnection, assertLegacyRouteHome, prepareTrackedCliPreset, requiresCliKey,
   trackedCliResumeSelection, trackedCliSelection, type CliConnectionAdmission,
 } from "../chat/trackedCliSelection";
-import { openCodeConsoleModelSource } from "../../../shared/apiConnections";
+import { needsCloudConsoleKey } from "../../../shared/cloudConnectionRoute";
 import { decodeConnectionRoute, isConnectionRoute } from "../../../shared/connectionRoute";
 import { listApiCredentials } from "../ai/apiKeyStore";
 import { credentialStoreProviderForHarness } from "../../../shared/harnessCredentialProviders";
@@ -1954,7 +1954,7 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
     const openCode = pinned ? trackedCliSelection({
       provider, model, openCodeSelection: saved?.openCodeSelection, connectionKeyVersion: saved?.connectionKeyVersion,
     }) : null;
-    if (provider === "opencode" && !openCode && model && openCodeConsoleModelSource(model)) {
+    if (provider === "opencode" && !openCode && needsCloudConsoleKey(provider, model)) {
       throw new AdeExpectedError("Choose a Console plan and key before opening this OpenCode model.", "user");
     }
     const sourcePreset = chatImport ? null : await presetEnvFor(provider, launchIdentity, model);

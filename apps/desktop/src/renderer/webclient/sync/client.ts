@@ -95,6 +95,13 @@ import {
 } from "./projectHostRecoveryStore";
 import { BRAND } from "../../../shared/brand";
 
+/**
+ * The runtime commands whose answer is the same from every project of a
+ * computer. Runtime scope alone does not say so: a terminal, a Cloud card and
+ * the GitHub activity are the asked project's own.
+ */
+const COMPUTER_OWNED_COMMAND = /^(?:ai\.|providerLogins\.|usage\.(?:get|refresh|note)Quota)/;
+
 export class AdeSyncError extends Error {
   constructor(message: string, readonly code: string, readonly details?: unknown) {
     super(message);
@@ -1171,7 +1178,7 @@ export class AdeSyncClient {
     if (this.pendingCommands.has(commandId)) {
       throw new AdeSyncError("This command is already waiting for its answer.", "duplicate_command_id");
     }
-    const projectId = opts.projectId ?? this.activeProjectId;
+    const projectId = opts.projectId ?? this.projectForCommand(action);
     const promise = new Promise<unknown>((resolve, reject) => {
       const pending: PendingCommand = {
         commandId,
@@ -1203,6 +1210,29 @@ export class AdeSyncClient {
       this.rejectPending(this.pendingCommands, commandId, this.connectionError(error));
     }
     return await promise;
+  }
+
+  /**
+   * The project a command is sent with when its caller names none.
+   *
+   * A restored client keeps its last project even when this computer no
+   * longer has it (or it came from another computer), or its folder is gone.
+   * The computer then refuses everything sent with it, unless that project is
+   * the open one, which answers without its folder. A command for the
+   * computer's own accounts, keys or limits takes one of the computer's projects
+   * instead: the open one, which its sync host serves. Every other command keeps
+   * the lost id, so it is refused and never runs in another project.
+   */
+  private projectForCommand(action: string): string | null {
+    const active = this.activeProjectId;
+    const projects = this.currentCatalog?.projects;
+    const listed = projects?.find((project) => project.id === active);
+    if (!active || !projects || listed?.isOpen || (listed && listed.isAvailable !== false)) return active;
+    if (!COMPUTER_OWNED_COMMAND.test(action)
+      || this.getCommandDescriptors().find((entry) => entry.action === action)?.scope !== "runtime") return active;
+    return (projects.find((project) => project.isOpen) ?? projects.find((project) => project.isAvailable))?.id
+      // With no other project to ask, the computer's own refusal says what is wrong with this one.
+      ?? (listed ? active : null);
   }
 
   async requestFile<TAction extends SupportedFileAction>(

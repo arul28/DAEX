@@ -15,13 +15,12 @@ import { HARNESS_LABELS, connectionHarnesses, connectionHost, linkedKeyLabel, pr
 import { NativeKeyRow, nativeKeyShows, NativeKeySheet, type NativeKeys } from "./NativeKeys";
 import "./apiConnections.css";
 
-export function ApiConnections({ connections, sources, native, context, thisMachineKey, loading, signedIn, startChat, notice }: {
+export function ApiConnections({ connections, sources, native, context, loading, signedIn, startChat, notice }: {
   connections: readonly ApiConnection[];
   /** Keys agents keep for themselves that have no link yet. */
   sources: readonly NativeKeySource[];
   native: NativeKeys;
   context: Omit<ConnectionRowContext, "expanded" | "expand" | "signedIn">;
-  thisMachineKey: string | null;
   loading: boolean;
   signedIn: boolean;
   startChat: (connection: ApiConnection) => void;
@@ -81,7 +80,7 @@ export function ApiConnections({ connections, sources, native, context, thisMach
         })}
         {builtIn.map(keys => {
           const link = sources.find(({ nativeKeyRef }) => nativeKeyRef.provider === keys.spec.store && nativeKeyRef.credentialId === "default")?.nativeKeyRef;
-          return <NativeKeyRow key={keys.provider} keys={keys} context={rowContext} thisMachineKey={thisMachineKey}
+          return <NativeKeyRow key={keys.provider} keys={keys} context={rowContext}
             onLink={link && !keys.error && !keys.saved?.rejectedAt ? () => setEditor({ link }) : undefined}
             onManage={() => setManaging(keys.spec.store)} />;
         })}
@@ -92,7 +91,7 @@ export function ApiConnections({ connections, sources, native, context, thisMach
       </div>}
       {empty && <ProviderChoices compact onPick={provider => setEditor({ provider })} />}
       {editor && <ApiConnectionEditor connection={editor.existing} provider={editor.provider} link={editor.link} nativeKeys={native.saved} onSaved={() => setSearch("")} onClose={() => setEditor(null)} />}
-      {managing && <NativeKeySheet provider={managing} onClose={() => setManaging(null)} />}
+      {managing && <NativeKeySheet provider={managing} on={native} onClose={() => setManaging(null)} />}
     </section>
   );
 }

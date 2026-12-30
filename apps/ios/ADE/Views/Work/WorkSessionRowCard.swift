@@ -652,7 +652,7 @@ struct WorkSessionRow: View, Equatable {
   }
 
   private var compactPendingSyncLabel: some View {
-    Text("Pending sync")
+    Text(renderSignature.statusLabel ?? workPendingChatCreationLabel(session))
       .font(.caption2.weight(.semibold))
       .foregroundStyle(ADEColor.textMuted)
       .lineLimit(1)

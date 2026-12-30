@@ -1018,6 +1018,50 @@ describe("sync host mobileCacheV1 protocol", () => {
     }
   });
 
+  it("types a repeated CLI message once across a brain restart, and keeps only a final answer", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cli-replay-"));
+    const ledgerPath = path.join(dir, "ledger.json");
+    const execute = vi.fn();
+    // Each call is a new brain process that reads the ledger the last one left.
+    const sendAfterRestart = async (commandId: string) => {
+      const results: unknown[] = [];
+      const ingress = createBrainRoutedCommandHandler({
+        router: {
+          resolveProjectId: () => "project-1", listDescriptors: async () => [],
+          getDescriptor: async (_id, action) =>
+            ({ action, scope: "project", policy: { viewerAllowed: true, queueable: true } }) as never,
+          execute,
+        },
+        send: (_ws, type, payload) => { if (type === "command_result") results.push(payload); return true; },
+        onRosterDirty: () => {}, ledgerPath,
+      });
+      await ingress.handle(
+        { ws: {} as never, metadata: { deviceId: "phone" } as never, pairingRecord: { peerDeviceType: "phone" } as never }, commandId,
+        { commandId, projectId: "project-1", action: "chat.typeIntoCli", args: { sessionId: "s", text: "private text" } },
+        null, () => true,
+      );
+      return results[0];
+    };
+    try {
+      for (const answer of [{ outcome: "delivered", typedAtOnce: true }, { outcome: "held" }]) {
+        execute.mockReset().mockResolvedValue({ ok: true, ...answer });
+        const first = await sendAfterRestart(answer.outcome);
+        expect(first).toEqual({ commandId: answer.outcome, ok: true, result: { ok: true, ...answer } });
+        expect(await sendAfterRestart(answer.outcome)).toEqual(first);
+        expect(execute).toHaveBeenCalledTimes(1);
+      }
+      // Nothing was typed: the repeat must reach the CLI, not a kept answer.
+      execute.mockReset().mockResolvedValueOnce({ outcome: "ended" })
+        .mockRejectedValueOnce(new Error("not ready")).mockResolvedValueOnce({ outcome: "delivered" });
+      expect(await sendAfterRestart("retry")).toMatchObject({ ok: true, result: { outcome: "ended" } });
+      expect(await sendAfterRestart("retry")).toMatchObject({ ok: false });
+      expect(await sendAfterRestart("retry")).toMatchObject({ ok: true, result: { outcome: "delivered" } });
+      expect(fs.readFileSync(ledgerPath, "utf8")).not.toContain("private text");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("refuses lane-share guests and enforces pairing-derived isMobile on brain routed artifact file requests", async () => {
     const resolveProjectId = vi.fn(({ projectId }: { projectId?: string | null }) =>
       projectId === "project-1" ? "project-1" : null);

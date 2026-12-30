@@ -28,6 +28,7 @@ import {
 } from "../../../../desktop/src/main/services/chat/personalHostPaths";
 import type { AdeRuntime } from "../../bootstrap";
 import type { AccountSettingsStore } from "../account/accountSettingsStore";
+import type { AccountVaultStore } from "../account/accountVaultStore";
 import type { BufferedEvent, EventBufferDrainResult } from "../../eventBuffer";
 import { resolveMachineAdeLayout, resolvePersonalChatsStateRoot } from "../projects/machineLayout";
 import { asObject, requiredString, type ObjectArgs } from "./rpcArgs";
@@ -95,6 +96,8 @@ type PersonalChatScopeOptions = {
   runtimeProfile?: "chat" | "embedded";
   /** The account settings store, or null on a brain that does not sync. */
   computerSettings?: () => AccountSettingsStore | null;
+  /** The account vault for the process's API key store, or null on a brain that does not sync. */
+  computerKeyVault?: () => AccountVaultStore | null;
 };
 
 
@@ -1104,6 +1107,7 @@ export class PersonalChatScope {
       publishPushEvents: false,
       syncRuntime: { enabled: false },
       ...(this.options.computerSettings ? { computerSettings: this.options.computerSettings } : {}),
+      ...(this.options.computerKeyVault ? { computerKeyVault: this.options.computerKeyVault } : {}),
     });
   }
 

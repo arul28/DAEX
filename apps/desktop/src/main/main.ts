@@ -565,6 +565,7 @@ import {
 import { isTerminalSessionDone, sessionRestedAt } from "../shared/types/sessions";
 import { createLinearCredentialService } from "./services/cto/linearCredentialService";
 import { createAccountVaultBridge } from "./services/account/accountVaultBridge";
+import { ACCOUNT_VAULT_PROVIDER_KEYS_LIST } from "../shared/types/accountVault";
 import type { createMcpRegistryAuthTokenResolver } from "./services/mcp/mcpOAuthRenewal";
 import { MCP_SECRET_VAULT_KIND } from "../shared/mcpRegistry";
 import { getOrCreateLocalAccountMachineIdentity } from "./services/account/localMachineIdentity";
@@ -3904,6 +3905,15 @@ app.whenReady().then(async () => {
     getRootPath: () => bootedUsageScopeRoot([...projectContexts.values()]),
     logger: localRuntimeLogger,
   });
+  // Provider keys belong to the account, so Settings manages them with no
+  // project open too. The brain then opens only the native key items.
+  const providerKeyVaultBridge = createAccountVaultBridge({
+    getPool: () => localRuntimePool,
+    getRootPath: () => bootedUsageScopeRoot([...projectContexts.values()]),
+    machineFallback: true,
+    machineListScope: ACCOUNT_VAULT_PROVIDER_KEYS_LIST,
+    logger: localRuntimeLogger,
+  });
   // Keep one shared token resolver, initialized only by an in-process
   // project. Normal desktop launches delegate these requests to the Brain.
   let mcpResolver: ReturnType<typeof createMcpRegistryAuthTokenResolver> | undefined;
@@ -6359,6 +6369,8 @@ app.whenReady().then(async () => {
     const accountAuthService = getSharedAccountAuthService({ logger });
     initApiKeyStore(projectRoot, {
       credentialStore: createDesktopCredentialStore(machineAdeLayout.secretsDir),
+      // This store outlives the project, and key management must too.
+      providerKeyVault: providerKeyVaultBridge,
       getAccountVault: () => accountVaultBridge,
       getAccountUserId: () => accountAuthService.getStatus().userId,
       logger,
@@ -14300,11 +14312,10 @@ app.whenReady().then(async () => {
     openProjectWindow,
   });
   // Daemon-backed projects never run the in-process key store initializer.
-  // Resolve the booted project at call time, so Settings can manage account
-  // keys after bind. The brain still owns automatic key sync and migration.
+  // The bridge works with or without a booted project. The brain still owns automatic key sync and migration.
   initApiKeyStore(path.dirname(machineAdeLayout.adeDir), {
     credentialStore: createDesktopCredentialStore(machineAdeLayout.secretsDir),
-    providerKeyVault: accountVaultBridge,
+    providerKeyVault: providerKeyVaultBridge,
     getAccountUserId: () => {
       const status = sharedAccountAuth.getStatus();
       return status.signedIn ? status.userId : null;

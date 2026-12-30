@@ -135,6 +135,26 @@ func syncConnectionHealth(
   )
 }
 
+/// The one place a queued send belongs to. Every part must match before its
+/// text shows anywhere.
+struct SyncUnconfirmedSendPlace: Equatable {
+  let accountId: String
+  let machineKey: String
+  /// Nil for a personal chat, which has no project.
+  let projectId: String?
+  let sessionId: String
+}
+
+/// A queued message that was sent, and nobody can say whether it arrived. It
+/// stays on this phone for review without an automatic retry.
+struct SyncUnconfirmedSend: Identifiable, Equatable {
+  let id: String
+  let place: SyncUnconfirmedSendPlace
+  let clientSendId: String?
+  let text: String
+  let hasAttachments: Bool
+}
+
 enum SyncChatMessageDelivery: Equatable {
   case sent
   case queued(steerId: String?)
@@ -585,13 +605,35 @@ private func syncCommandLostTransport(_ error: Error) -> Bool {
   return ns.userInfo["ADEErrorCode"] as? String == "not_connected"
 }
 
+/// The computer had no room to keep a CLI message: it typed nothing and kept nothing.
+private func isSyncCliQueueUnavailableError(_ error: Error) -> Bool {
+  let ns = error as NSError
+  return ns.domain == "ADE" && ns.code == 17 && ns.userInfo["ADEErrorCode"] as? String == "cli_queue_unavailable"
+}
+
+/// The phone's own check refused the command: its computer needs an update.
+private func isSyncHostUpdateRequiredError(_ error: Error) -> Bool {
+  let ns = error as NSError
+  return ns.domain == "ADE" && ns.code == 46
+}
+
+/// Whether a failed command certainly did not run: the phone refused it before
+/// the send, or the computer answered that its project host was not there. A
+/// timeout or a lost link proves nothing.
+private func syncCommandCertainlyDidNotRun(_ error: Error) -> Bool {
+  let ns = error as NSError
+  return isSyncHostUpdateRequiredError(error) || isSyncHostUnavailableError(error)
+    || (ns.domain == "ADE" && ns.code != 17 && ns.userInfo["ADEErrorCode"] as? String == "not_connected")
+}
+
 func syncShouldQueueCommandAfterSendFailure(
   error: Error,
   canSendLiveRequests: Bool,
   queueable: Bool
 ) -> Bool {
   guard queueable else { return false }
-  guard !isRemoteCommandApplicationError(error) else { return false }
+  // The person must see that the computer needs an update, also when the link drops at that moment.
+  guard !isRemoteCommandApplicationError(error), !isSyncHostUpdateRequiredError(error) else { return false }
   return !canSendLiveRequests || isSyncRequestTimeoutError(error) || isSyncHostUnavailableError(error)
     || syncCommandLostTransport(error)
 }
@@ -5871,6 +5913,9 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// Offline new-chat creations awaiting sync. The Work list renders one
   /// "Pending sync" row per entry.
   @Published private(set) var pendingChatCreations: [PendingChatCreation] = []
+  @Published private(set) var unconfirmedChatCreationIds: Set<String> = []
+  /// A screen sees only its own entries through `unconfirmedSends(sessionId:)`.
+  @Published private var allUnconfirmedSends: [SyncUnconfirmedSend] = []
   @Published private(set) var localStateRevision = 0
   @Published private(set) var lanesProjectionRevision = 0
   /// Lane deletion can take several minutes while the host stops sessions and
@@ -6138,7 +6183,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       syncConnectLog.info("project_hub presented=\(self.projectHubPresented, privacy: .public)")
       persistProjectRouteMarker()
       updateRosterFocusScopeIfLive()
-      if !projectHubPresented { resumeCacheRefreshes() }
+      if !projectHubPresented { resumeCacheRefreshes() } else if pendingOperationCount > 0 { noteUnconfirmedOperations() }
       if usesMobileCache, shouldShowProjectHub, rosterLiveOnConnection, !isAccountProjectScope {
         scheduleActiveSessionsAndSnapshotRefreshFromCachedRows()
       }
@@ -6911,6 +6956,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   private var reconnectStabilityTask: Task<Void, Never>?
   private var pendingOperationFlushTask: Task<Void, Never>?
   private var pendingOperationFlushInFlight = false
+  /// The held operations the person was already told about (`noteOperationsHeldForUpdate`).
+  private var operationsNotedAsHeldForUpdate: Set<String> = []
   private var lanePresenceHeartbeatTask: Task<Void, Never>?
   private var openLaneReferenceCounts: [String: Int] = [:]
   private var terminalBufferRevisionTask: Task<Void, Never>?
@@ -10247,6 +10294,15 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     let projectId: String?
     let projectRootPath: String?
     let fallbackToActiveProjectScope: Bool?
+    /// A live send put it here after its reply was lost: the host may have run it.
+    var alreadySent: Bool? = nil
+    /// Sent, and nobody can say whether it ran: never sent again (`noteUnconfirmedOperations`).
+    var unconfirmed: Bool? = nil
+    /// The Hub said so.
+    var unconfirmedTold: Bool? = nil
+    /// Who queued it. A computer paired by code keeps its queue when the
+    /// account changes. Nil (signed out, or an older queue) never shows its text.
+    var accountId: String? = nil
   }
 
   init(database: DatabaseService = DatabaseService(), keychain: KeychainService = KeychainService()) {
@@ -10422,7 +10478,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
         UserDefaults.standard.removeObject(forKey: lastProjectRouteWorkSessionMachineKey)
       }
     }
-    setPendingOperationCount(loadPendingOperations().count)
+    updatePendingSummary(loadPendingOperations())
     pendingChatCreations = loadPendingChatCreations()
     resetOutboundCursorStateForActiveProject()
     latestRemoteDbVersion = activeHostProfile?.lastRemoteDbVersion ?? 0
@@ -13902,6 +13958,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   private func handleNetworkPathChange(_ snapshot: SyncNetworkPathSnapshot) {
     let previous = lastNetworkPathSnapshot
     lastNetworkPathSnapshot = snapshot
+    // A page that reads the account waits out `networkPathUnavailable`.
+    if snapshot.isSatisfied != (previous?.isSatisfied ?? true) { objectWillChange.send() }
     refreshPhoneTailnetInterfaceState()
     refreshReducedSyncLoad()
     guard let previous else { return }
@@ -21440,6 +21498,12 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       visibleChatDestinationCounts.removeValue(forKey: sessionId)
     } else {
       visibleChatDestinationCounts[sessionId] = count - 1
+    }
+    guard pendingOperationCount > 0, visibleChatDestinationCounts.isEmpty else { return }
+    // Once, and after a change to another chat is done.
+    Task { @MainActor [weak self] in
+      try? await Task.sleep(nanoseconds: 1_000_000_000)
+      self?.noteUnconfirmedOperations()
     }
   }
 
@@ -34876,7 +34940,11 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       ownerKey: resolvedOwner,
       projectId: resolvedProjectId,
       projectRootPath: operation.projectRootPath,
-      fallbackToActiveProjectScope: resolvedProjectId == nil ? operation.fallbackToActiveProjectScope : false
+      fallbackToActiveProjectScope: resolvedProjectId == nil ? operation.fallbackToActiveProjectScope : false,
+      alreadySent: operation.alreadySent,
+      unconfirmed: operation.unconfirmed,
+      unconfirmedTold: operation.unconfirmedTold,
+      accountId: operation.accountId
     ))
   }
 
@@ -34922,9 +34990,88 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     } else {
       CrashReporting.reportSyncFailure(.outboxEncode)
     }
-    if pendingOperationCount != operations.count {
-      setPendingOperationCount(operations.count)
+    updatePendingSummary(operations)
+  }
+
+  // Derive the status from the persisted command, including after a restart.
+  private func updatePendingSummary(_ operations: [PendingOperation]) {
+    setPendingOperationCount(operations.count)
+    let ids = Set(operations.lazy.filter {
+      $0.unconfirmed == true && self.isQueuedChatCreationAction($0.action)
+    }.map(\.id))
+    if unconfirmedChatCreationIds != ids { unconfirmedChatCreationIds = ids }
+    let sends = operations.compactMap { self.unconfirmedSend($0) }
+    if allUnconfirmedSends != sends { allUnconfirmedSends = sends }
+  }
+
+  /// Nil unless the entry itself names its account, computer, project and chat.
+  private func unconfirmedSend(_ operation: PendingOperation) -> SyncUnconfirmedSend? {
+    guard operation.unconfirmed == true, operation.kind == "command",
+          let accountId = nonEmptyTrimmed(operation.accountId),
+          let machineKey = nonEmptyTrimmed(operation.ownerKey) else { return nil }
+    let projectId = syncNormalizedCommandScopeValue(operation.projectId)
+    switch operation.action {
+    case "chat.send", "chat.typeIntoCli":
+      guard let projectId, !projectId.hasPrefix(Self.fleetProjectMarkerPrefix) else { return nil }
+    case "personalChats.send":
+      guard projectId == nil else { return nil }
+    default:
+      return nil
     }
+    guard let args = try? decodeQueuedArgs(operation),
+          let sessionId = nonEmptyTrimmed(args["sessionId"] as? String) else { return nil }
+    return SyncUnconfirmedSend(
+      id: operation.id,
+      place: SyncUnconfirmedSendPlace(
+        accountId: accountId, machineKey: machineKey, projectId: projectId, sessionId: sessionId
+      ),
+      clientSendId: args["clientSendId"] as? String,
+      text: args["text"] as? String ?? "",
+      hasAttachments: (args["attachments"] as? [Any])?.isEmpty == false
+    )
+  }
+
+  /// The unconfirmed messages of the chat or CLI session on screen. The place
+  /// is the one a send from that screen goes to now, and it must also be the
+  /// one the screen was opened for. Anything unclear answers with none.
+  func unconfirmedSends(
+    sessionId: String, personalChat: Bool, openedMachineKey: String?, openedProjectId: String?
+  ) -> [SyncUnconfirmedSend] {
+    guard !allUnconfirmedSends.isEmpty, AccountService.shared.isSignedIn,
+          let accountId = AccountService.shared.identity?.userId,
+          let key = chatThreadKey(for: sessionId),
+          openedMachineKey == nil || openedMachineKey == key.machineKey else { return [] }
+    func plainProjectId(_ value: String?) -> String? {
+      guard let value = syncNormalizedCommandScopeValue(value) else { return nil }
+      guard value.hasPrefix(Self.fleetProjectMarkerPrefix) else { return value }
+      guard let marked = syncFleetParseMarkedProjectId(value), marked.machineKey == key.machineKey else { return nil }
+      return syncNormalizedCommandScopeValue(marked.projectId)
+    }
+    let projectId: String?
+    switch key.scope {
+    case .personal:
+      guard personalChat else { return [] }
+      projectId = nil
+    case .project(let named), .crossProject(projectId: let named, rootPath: _):
+      guard !personalChat, let id = plainProjectId(named),
+            openedProjectId == nil || plainProjectId(openedProjectId) == id else { return [] }
+      projectId = id
+    }
+    let place = SyncUnconfirmedSendPlace(
+      accountId: accountId, machineKey: key.machineKey, projectId: projectId, sessionId: key.sessionId
+    )
+    return allUnconfirmedSends.filter { $0.place == place }
+  }
+
+  /// Removes this phone's copy only. An entry that changed since it was shown stays.
+  func discardUnconfirmedSend(_ send: SyncUnconfirmedSend) -> Bool {
+    guard AccountService.shared.isSignedIn,
+          AccountService.shared.identity?.userId == send.place.accountId else { return false }
+    var queued = loadPendingOperations()
+    guard let index = queued.firstIndex(where: { unconfirmedSend($0) == send }) else { return false }
+    queued.remove(at: index)
+    savePendingOperations(queued)
+    return true
   }
 
   // MARK: - Offline chat-creation snapshots
@@ -35028,7 +35175,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     targetProjectId: String? = nil,
     targetProjectRootPath: String? = nil,
     fallbackToActiveProjectScope: Bool = true,
-    ownerKey: String? = nil
+    ownerKey: String? = nil,
+    alreadySent: Bool = false
   ) throws {
     guard JSONSerialization.isValidJSONObject(args) else {
       throw NSError(domain: "ADE", code: 11, userInfo: [NSLocalizedDescriptionKey: "Invalid queued operation payload."])
@@ -35046,7 +35194,9 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       ownerKey: ownerKey ?? workspaceMachineKey,
       projectId: useActiveProjectScope ? (targetProjectId ?? activeProjectId) : targetProjectId,
       projectRootPath: useActiveProjectScope ? (targetProjectRootPath ?? activeProjectRootPath) : targetProjectRootPath,
-      fallbackToActiveProjectScope: useActiveProjectScope
+      fallbackToActiveProjectScope: useActiveProjectScope,
+      alreadySent: alreadySent ? true : nil,
+      accountId: AccountService.shared.isSignedIn ? AccountService.shared.identity?.userId : nil
     ))
     savePendingOperations(queued)
     if canSendLiveRequests() {
@@ -35089,6 +35239,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// waiting for the phone to switch active projects (which may never happen).
   /// File requests have no cross-project routing and stay active-project-gated.
   private func pendingOperationIsDrainable(_ operation: PendingOperation) -> Bool {
+    guard operation.unconfirmed != true else { return false }
     if operation.kind == "command", let owner = operation.ownerKey, owner != workspaceMachineKey {
       return operation.projectId != nil && machineFleet?.connection(for: owner)?.isLive == true
     }
@@ -35103,6 +35254,133 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     return true
   }
 
+  /// The computer on this link runs a version that cannot use the account or
+  /// key this operation names. The operation stays in the queue, unchanged and
+  /// unsent, and the flush after the updated computer's hello sends it.
+  private func pendingOperationNeedsHostUpdate(_ operation: PendingOperation) -> Bool {
+    guard operation.kind == "command" else { return false }
+    let host: any ProviderAccountsHost
+    if let owner = operation.ownerKey, owner != workspaceMachineKey {
+      guard let link = machineFleet?.connection(for: owner) else { return false }
+      host = link
+    } else {
+      host = self
+    }
+    guard !host.supportsConnectionRoutes, let args = try? decodeQueuedArgs(operation) else { return false }
+    do {
+      try host.checkConnectionRouteSupport(action: operation.action, args: args)
+      return false
+    } catch {
+      return true
+    }
+  }
+
+  /// What runs in the order the person gave it, within one chat.
+  private static let chatOrderedActions: Set<String> = [
+    "chat.send", "chat.typeIntoCli", "chat.updateSession", "personalChats.send", "personalChats.updateSession",
+  ]
+
+  /// The chat whose order this operation keeps, on its own computer.
+  private func orderedChat(of operation: PendingOperation) -> [String]? {
+    guard Self.chatOrderedActions.contains(operation.action),
+          let sessionId = nonEmptyTrimmed((try? decodeQueuedArgs(operation))?["sessionId"] as? String) else { return nil }
+    return [operation.ownerKey ?? workspaceMachineKey ?? "", sessionId]
+  }
+
+  /// The operations the open links can take now, in queue order. A held
+  /// message also holds the later messages and settings of its own chat.
+  /// Stops, answers and every other chat go on. One the host may have run
+  /// already goes on too: its repeat must come while the host still knows its id.
+  private func sendablePendingOperations(_ queued: [PendingOperation]) -> [PendingOperation] {
+    var heldChats = Set<[String]>()
+    return queued.filter { operation in
+      guard pendingOperationIsDrainable(operation) else { return false }
+      let needsUpdate = pendingOperationNeedsHostUpdate(operation)
+      guard needsUpdate || !heldChats.isEmpty, let chat = orderedChat(of: operation) else { return !needsUpdate }
+      if needsUpdate {
+        heldChats.insert(chat)
+        return false
+      }
+      return operation.alreadySent == true || !heldChats.contains(chat)
+    }
+  }
+
+  /// Whether a live command must go behind one that still waits in the queue:
+  /// an unsent message or setting of the same chat on the same computer. One
+  /// that this link cannot take at all does not hold the chat, as in the flush.
+  private func chatOrderNeedsQueue(action: String, args: [String: Any], owner: String?) -> Bool {
+    guard Self.chatOrderedActions.contains(action), let sessionId = nonEmptyTrimmed(args["sessionId"] as? String) else { return false }
+    let ownerIsLive = owner == workspaceMachineKey
+      ? canSendLiveRequests() : owner.flatMap { machineFleet?.connection(for: $0) }?.isLive == true
+    return loadPendingOperations().contains { operation in
+      guard operation.kind == "command", operation.unconfirmed != true,
+            orderedChat(of: operation) == [owner ?? "", sessionId],
+            !ownerIsLive || pendingOperationIsDrainable(operation)
+      else { return false }
+      return operation.alreadySent != true || pendingOperationNeedsHostUpdate(operation)
+    }
+  }
+
+  /// The request went out, its connection was retired, and no answer came. The
+  /// computer that answers next can be another project host or a restarted one,
+  /// and neither is sure to know the first request. A message id does not help:
+  /// the chat and the CLI keep it in memory only. A setting written twice is
+  /// the same setting. Anything else is never sent again by itself.
+  private func pendingOperationIsUnconfirmed(_ operation: PendingOperation, after error: Error) -> Bool {
+    guard isSyncConnectionRetiredError(error), operation.kind == "command",
+          commandIsRuntimeScoped(operation.action) || syncNormalizedCommandScopeValue(operation.projectId) != nil
+    else { return false }
+    return !actionSetsOnly(operation.action)
+  }
+
+  private func actionSetsOnly(_ action: String) -> Bool {
+    action == "chat.updateSession" || action == "personalChats.updateSession" || Self.sessionRestActions.contains(action)
+  }
+
+  private func markPendingOperationUnconfirmed(_ operation: PendingOperation) {
+    var queued = loadPendingOperations()
+    guard let index = queued.firstIndex(where: { pendingOperationMatches($0, operation) }) else { return }
+    queued[index].unconfirmed = true
+    savePendingOperations(queued)
+  }
+
+  /// Says once, on the Hub, that something queued may have run. Each operation
+  /// stays on disk with its text and files, on its own computer and project,
+  /// and is never sent. A new chat keeps its Pending sync row (Discard).
+  /// Nothing it holds is shown here: the Hub is of every project.
+  private func noteUnconfirmedOperations() {
+    var queued = loadPendingOperations()
+    let untold = queued.indices.filter { queued[$0].unconfirmed == true && queued[$0].unconfirmedTold != true }
+    guard !untold.isEmpty else { return }
+    let message = "\(Brand.name) could not confirm something you queued, and did not send it again. Check whether it is done before you send it again."
+    let ids = untold.map { queued[$0].id }
+    if !operationsNotedAsHeldForUpdate.isSuperset(of: ids) { lastError = message }
+    operationsNotedAsHeldForUpdate.formUnion(ids)
+    // The Hub closes an open chat to show its notice, so it waits for that chat.
+    guard shouldShowProjectHub, visibleChatSessionIds.isEmpty, hubNotice == nil else { return }
+    for index in untold { queued[index].unconfirmedTold = true }
+    savePendingOperations(queued)
+    hubNotice = HubNotice(message: message)
+  }
+
+  /// Says once per operation that it waits for an update of its computer. The
+  /// Hub closes an open chat to show its notice, so an open chat keeps it away.
+  private func noteOperationsHeldForUpdate(_ queued: [PendingOperation]) {
+    let held = queued.filter { pendingOperationIsDrainable($0) && pendingOperationNeedsHostUpdate($0) }
+    operationsNotedAsHeldForUpdate.formIntersection(queued.map(\.id))
+    guard let first = held.first(where: { !operationsNotedAsHeldForUpdate.contains($0.id) }) else { return }
+    operationsNotedAsHeldForUpdate.formUnion(held.map(\.id))
+    let owner = first.ownerKey ?? workspaceMachineKey
+    let name = owner == workspaceMachineKey
+      ? workspaceMachineDisplayName
+      : owner.flatMap { machineFleet?.machine(for: $0)?.name } ?? "that computer"
+    let message = "Update \(Brand.name) on \(name) to send what you queued for it. It names an account or key that this version cannot use. It stays in the queue until then."
+    lastError = message
+    if shouldShowProjectHub, visibleChatSessionIds.isEmpty, hubNotice == nil {
+      hubNotice = HubNotice(message: message)
+    }
+  }
+
   private func decodeQueuedArgs(_ operation: PendingOperation) throws -> [String: Any] {
     let raw = try JSONSerialization.jsonObject(with: operation.payload, options: [])
     guard let dict = raw as? [String: Any] else {
@@ -35114,6 +35392,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   private func pendingOperationMatches(_ lhs: PendingOperation, _ rhs: PendingOperation) -> Bool {
     lhs.id == rhs.id
       && lhs.kind == rhs.kind
+      && lhs.accountId == rhs.accountId
       && lhs.ownerKey == rhs.ownerKey && lhs.hostId == rhs.hostId
       && lhs.projectId == rhs.projectId && lhs.projectRootPath == rhs.projectRootPath
       && lhs.action == rhs.action
@@ -35206,9 +35485,12 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
 
     // A busy or restarting owner must not prevent another owner draining.
     var deferredOwners = Set<String>()
+    // A CLI that has no room now holds its own messages until the next pass.
+    var deferredChats = Set<[String]>()
     let epoch = accountDataGeneration
-    while !Task.isCancelled, epoch == accountDataGeneration, let operation = queued.first(where: {
-      !deferredOwners.contains($0.ownerKey ?? "") && pendingOperationIsDrainable($0) && !pendingOperationWaitsForList($0)
+    while !Task.isCancelled, epoch == accountDataGeneration, let operation = sendablePendingOperations(queued).first(where: {
+      !deferredOwners.contains($0.ownerKey ?? "") && !pendingOperationWaitsForList($0)
+        && !(orderedChat(of: $0).map(deferredChats.contains) ?? false)
     }) {
       let remote = operation.ownerKey.flatMap { $0 == workspaceMachineKey ? nil : machineFleet?.connection(for: $0) }
       var discardReason: (CrashReporting.SyncFailure, StaticString)? = (.outboxInvalid, "decode_args")
@@ -35307,10 +35589,34 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
         }
       } catch {
         guard !Task.isCancelled, epoch == accountDataGeneration else { return false }
+        // The link changed to an older computer version before this went out.
+        // Only the phone's own check answers 46: every other failure can come
+        // after the send, and takes the branches below.
+        if isSyncHostUpdateRequiredError(error), pendingOperationNeedsHostUpdate(operation) {
+          queued = loadPendingOperations()
+          continue
+        }
+        // Before every branch that keeps an operation to send it again, also with the link down.
+        if pendingOperationIsUnconfirmed(operation, after: error) {
+          markPendingOperationUnconfirmed(operation)
+          queued = loadPendingOperations()
+          continue
+        }
         lastError = SyncUserFacingError.message(for: error)
+        if operation.action == "chat.typeIntoCli", isSyncCliQueueUnavailableError(error), let chat = orderedChat(of: operation) {
+          deferredChats.insert(chat)
+          queued = loadPendingOperations()
+          continue
+        }
+        // The request went out and no answer came, though the link can be live
+        // again by now (another project host took the socket over). The repeat
+        // carries the same id. An unscoped operation gets 26 before it is sent.
+        let replyWasLost = !isRemoteCommandApplicationError(error)
+          && (syncCommandLostTransport(error) || isSyncWriteStillRunningError(error)
+            || (isSyncConnectionRetiredError(error)
+              && (commandIsRuntimeScoped(operation.action) || syncNormalizedCommandScopeValue(operation.projectId) != nil)))
         if let owner = operation.ownerKey, !isRemoteCommandApplicationError(error),
-           (isSyncHostUnavailableError(error) || isSyncRequestTimeoutError(error) || syncCommandLostTransport(error)
-            || isSyncWriteStillRunningError(error) || !pendingOperationIsDrainable(operation) || (remote != nil && remote?.isLive != true)) {
+           (isSyncHostUnavailableError(error) || isSyncRequestTimeoutError(error) || replyWasLost || !pendingOperationIsDrainable(operation) || (remote != nil && remote?.isLive != true)) {
           if remote == nil && isSyncRequestTimeoutError(error) {
             verifyTransportAliveAfterSilence(trigger: "request_timeout")
           }
@@ -35319,7 +35625,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
           continue
         }
         let stillLive = remote?.isLive ?? canSendLiveRequests()
-        if isSyncHostUnavailableError(error) {
+        if isSyncHostUnavailableError(error) || (replyWasLost && stillLive) {
           // The machine's project host is restarting; the queued work is still
           // valid. Keep it and let the retry cadence drain it once the host is
           // back — deleting here would silently destroy the user's action.
@@ -35352,8 +35658,11 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     }
     queued = loadPendingOperations()
     setPendingOperationCount(queued.count)
-    return queued.contains {
-      pendingOperationIsDrainable($0) && (deferredOwners.contains($0.ownerKey ?? "") || pendingOperationWaitsForList($0))
+    noteOperationsHeldForUpdate(queued)
+    noteUnconfirmedOperations()
+    return sendablePendingOperations(queued).contains {
+      deferredOwners.contains($0.ownerKey ?? "") || pendingOperationWaitsForList($0)
+        || (orderedChat(of: $0).map(deferredChats.contains) ?? false)
     }
   }
 
@@ -35573,7 +35882,11 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     let sentToMachineKey = workspaceMachineKey
     let epoch = accountDataGeneration
     let projectAtSend = projectSelectionGeneration
-    if canSendLiveRequests() {
+    let sendsNow = canSendLiveRequests()
+    if sendsNow, queueWhenOffline { try checkConnectionRouteSupport(action: action, args: args) }
+    // With an earlier message of this chat still in the queue, this one goes in behind it.
+    if sendsNow, !(queueWhenOffline && commandPolicy(for: action)?.queueable == true
+      && chatOrderNeedsQueue(action: action, args: args, owner: sentToMachineKey)) {
       let holdLateWrite = syncShouldHoldLateWriteResult(
         action: action,
         args: args,
@@ -35603,6 +35916,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
            accountDataGeneration == epoch, projectSelectionGeneration == projectAtSend,
            // The queue belongs to the workspace owner, which can be another one by now.
            workspaceMachineKey == sentToMachineKey,
+           // Its connection was retired after the send: it may have run, so the caller says so and nothing repeats it.
+           !isSyncConnectionRetiredError(error) || actionSetsOnly(action),
            syncShouldQueueCommandAfterSendFailure(
           error: error,
           canSendLiveRequests: stillLive,
@@ -35615,7 +35930,9 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
             id: commandId,
             targetProjectId: targetProjectId,
             targetProjectRootPath: targetProjectRootPath,
-            fallbackToActiveProjectScope: fallbackToActiveProjectScope
+            fallbackToActiveProjectScope: fallbackToActiveProjectScope,
+            // On this link code 14 comes only before the send.
+            alreadySent: !syncCommandCertainlyDidNotRun(error) && (error as NSError).code != 14
           )
           if stillLive, isSyncRequestTimeoutError(error) {
             verifyTransportAliveAfterSilence(trigger: "request_timeout")
@@ -40980,6 +41297,16 @@ extension SyncService {
       let canQueue = queueWhenOffline && policy?.allowsPhone == true && policy?.queueable == true
       let live = route.connection.presentedLink.showsLive
       let epoch = accountDataGeneration
+      // With an earlier message of this chat still in the queue, this one goes in behind it.
+      if live, canQueue, machineFleet?.isDisconnectedByUser(owner) != true, let project = route.projectId, !project.isEmpty,
+         chatOrderNeedsQueue(action: action, args: args, owner: owner) {
+        try route.connection.checkConnectionRouteSupport(action: action, args: args)
+        try enqueueOperation(kind: "command", action: action, args: args, id: id,
+          targetProjectId: project, targetProjectRootPath: route.rootPath,
+          fallbackToActiveProjectScope: false, ownerKey: owner)
+        if route.connection.isLive { schedulePendingOperationFlush() }
+        return .routed(["queued": true, "commandId": id])
+      }
       let result: Any
       do {
         guard live else {
@@ -41001,7 +41328,7 @@ extension SyncService {
         else { throw error }
         try enqueueOperation(kind: "command", action: action, args: args, id: id,
           targetProjectId: project, targetProjectRootPath: route.rootPath,
-          fallbackToActiveProjectScope: false, ownerKey: owner)
+          fallbackToActiveProjectScope: false, ownerKey: owner, alreadySent: live && !syncCommandCertainlyDidNotRun(error))
         if route.connection.isLive { schedulePendingOperationFlush() }
         return .routed(["queued": true, "commandId": id])
       }

@@ -979,6 +979,7 @@ describe("kvDb migrations - schema fast-path fingerprint", () => {
       raw.exec("drop table if exists session_spawn_lineage");
       raw.exec("drop index if exists idx_terminal_sessions_settled_at");
       raw.exec("drop index if exists idx_terminal_sessions_active_settled");
+      raw.exec("drop index if exists idx_terminal_sessions_leads");
       const schemaVersion = Number(raw.prepare("pragma schema_version").get()?.schema_version ?? 0);
       const legacyRev2Stamp = ((2 & 0x3f) << 25) | ((crsqliteActive ? 1 : 0) << 24) | (schemaVersion & 0x00ff_ffff);
       raw.exec(`pragma user_version = ${legacyRev2Stamp}`);
@@ -996,6 +997,7 @@ describe("kvDb migrations - schema fast-path fingerprint", () => {
         "idx_session_spawn_lineage_parent",
         "idx_terminal_sessions_settled_at",
         "idx_terminal_sessions_active_settled",
+        "idx_terminal_sessions_leads",
       ]);
       // Must stay local-only (not converted to a CRR).
       const clockTable = upgraded.get<{ name: string }>(
