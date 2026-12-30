@@ -1813,6 +1813,7 @@ export function RemoteTargetList({
             ) : null}
             {addMode === "pair" ? (
               <PairMachineForm
+                key={pairingPrefill}
                 initialInput={pairingPrefill}
                 pairingAgain={pairingAgain}
                 busy={saving}

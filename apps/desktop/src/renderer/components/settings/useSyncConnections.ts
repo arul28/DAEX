@@ -47,6 +47,7 @@ export function useSyncConnections() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const active = useRef(false);
+  const forceNextLocalRead = useRef(false);
   const pending = useRef<{ again: boolean; pinUpdated: boolean } | null>(null);
 
   // `force` bypasses the local-status backoff window for reads a person asked
@@ -61,6 +62,8 @@ export function useSyncConnections() {
     }
     const request = { again: false, pinUpdated: false };
     pending.current = request;
+    const forceLocal = options?.force === true || forceNextLocalRead.current;
+    forceNextLocalRead.current = false;
     try {
       // Settle each read independently. The local snapshot is authoritative for
       // the This-Mac card; the routed status/devices are best-effort context
@@ -75,7 +78,7 @@ export function useSyncConnections() {
         ),
         // Shared reader: coalesces with every other subscriber's read of the
         // same broadcast and backs off while the local runtime is unhealthy.
-        readLocalSyncStatus({ force: options?.force === true }).then(
+        readLocalSyncStatus({ force: forceLocal }).then(
           (localStatus) => ({ status: localStatus, error: null }),
           (localError: unknown) => ({ status: null, error: localError }),
         ),
@@ -191,6 +194,8 @@ export function useSyncConnections() {
     const nextStatus = await window.ade.sync.setPin(pin);
     // A read started before the edit must not restore the old PIN.
     if (pending.current) pending.current.pinUpdated = true;
+    // The next event or poll must not replay a pre-save failure from backoff.
+    forceNextLocalRead.current = true;
     setStatus(nextStatus);
   }, []);
 
