@@ -58,7 +58,7 @@ export const HARNESS_PRESET_BODY_LABELS: Record<HarnessPresetBody, string> = {
   pi: "Pi",
   qwen: "Qwen Code",
   kimi: "Kimi",
-  grok: "Grok",
+  grok: "Grok Build",
   copilot: "GitHub Copilot",
   cursor: "Cursor",
 };

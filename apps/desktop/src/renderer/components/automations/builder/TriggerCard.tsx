@@ -28,6 +28,7 @@ import { GitHubTriggerFilters } from "../GitHubTriggerFilters";
 import { LinearTriggerFilters } from "../LinearTriggerFilters";
 import { ScheduleEditor } from "./ScheduleEditor";
 import { WebhookTriggerPanel } from "./WebhookTriggerPanel";
+import { GROK_BUILD_CLOUD_VISIBLE } from "../../../../shared/grokBuildCloud";
 import { settingsRouteFor } from "../../settings/settingsManifest";
 import { gatedOption, useAutomationFeatureGate } from "../automationFeatureGate";
 
@@ -200,7 +201,7 @@ function sessionTriggerHint(type: string): string {
 }
 
 export function triggerSourcesForConnection(cursorCloudConnected: boolean): readonly TriggerSourceDef[] {
-  return TRIGGER_SOURCES.filter((source) => source.value !== "cursor" || cursorCloudConnected);
+  return TRIGGER_SOURCES.filter((source) => source.value !== "cursor" || (GROK_BUILD_CLOUD_VISIBLE && cursorCloudConnected));
 }
 
 export function TriggerCard({

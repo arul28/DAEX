@@ -29,6 +29,7 @@ import { isAdeCloudComputer } from "../../state/adeCloudLaneIndex";
 import { isMacPlatform } from "../../lib/platform";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { BRAND } from "../../../shared/brand";
+import { GROK_BUILD_CLOUD_VISIBLE } from "../../../shared/grokBuildCloud";
 import { searchSettings } from "../../../shared/settingsSearch";
 
 export * from "../../../shared/settingsManifest";
@@ -50,6 +51,7 @@ export const settingsRouteFor = (entryId: string, machineId?: string) => sharedS
  */
 export function isSettingAvailable(entry: SettingEntry): boolean {
   if (entry.macOnly && !isMacPlatform()) return false;
+  if (!GROK_BUILD_CLOUD_VISIBLE && entry.id === "agents.provider.cursor") return false;
   // ADE Cloud's settings hide until the account server says ADE Cloud is on.
   if (isAdeCloudSettingEntry(entry) && !adeCloudEnabled()) return false;
   if (!isWebClientMode()) {

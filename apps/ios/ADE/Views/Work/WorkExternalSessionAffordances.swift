@@ -369,7 +369,7 @@ func workExternalSessionProviderName(_ provider: String) -> String {
   case "muse": return "Muse"
   case "qwen": return "Qwen"
   case "kimi": return "Kimi"
-  case "grok": return "Grok"
+  case "grok": return "Grok Build"
   case "copilot": return "Copilot"
   case "antigravity": return "Antigravity"
   default:

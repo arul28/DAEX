@@ -4,7 +4,7 @@
  * then regenerate the tools manifest.
  *
  * These tools are not in any ADE lockfile, so their per-target URL and
- * integrity come from the vendor: npm registry metadata (droid, grok), the
+ * integrity come from the vendor: npm registry metadata (droid), the
  * vendor's own checksum list (qwen `SHA256SUMS`, asc `checksums.txt`, ffmpeg
  * `checksums.sha256`, kimi `.sha256` sidecars, each cross-checked against
  * GitHub's asset digests; devin `manifest.json`), a
@@ -165,16 +165,42 @@ async function pinDroid(resolvedVersion) {
   return { version: resolvedVersion, source: `npm droid@${resolvedVersion} platform packages`, targets };
 }
 
-/** xAI's npm platform packages ship the binary brotli-compressed; ADE inflates it after the integrity check. */
+const GROK_UNIFIED_FEED = "https://x.ai/cli/unified";
+const GROK_UNIFIED_ASSETS = {
+  "darwin-arm64": "macos-aarch64",
+  "darwin-x64": "macos-x86_64",
+  "linux-arm64": "linux-aarch64",
+  "linux-x64": "linux-x86_64",
+  "win32-x64": "windows-x86_64.exe",
+};
+
+async function latestGrokUnified() {
+  const version = (await fetchText(`${GROK_UNIFIED_FEED}/latest`)).trim();
+  if (!/^\d+\.\d+\.\d+$/.test(version)) fail(`unified Grok Build latest is not a stable version: ${version}`);
+  return version;
+}
+
+/** Unified Grok Build CLI: one file per target, checked against the vendor's `.sha256` sidecar. */
 async function pinGrok(resolvedVersion) {
   const targets = {};
   for (const target of TARGETS) {
-    const binary = target.startsWith("win32") ? "bin/grok.exe" : "bin/grok";
-    targets[target] = await npmPlatformPin(`@xai-official/grok-${target}`, resolvedVersion, [
-      { algorithm: "brotli", from: `${binary}.br`, to: binary },
-    ]);
+    const asset = `agent-host-${resolvedVersion}-${GROK_UNIFIED_ASSETS[target]}`;
+    const url = `${GROK_UNIFIED_FEED}/${asset}`;
+    requireHost(url, VENDOR_DOWNLOAD_HOSTS.grok, asset);
+    const sidecar = (await fetchText(`${url}.sha256`)).trim().split(/\s+/)[0];
+    const sha256 = requireSha256(sidecar, `${asset}.sha256`);
+    const hashed = await hashDownload(url);
+    if (hashed.digest !== sha256) fail(`${asset}: sidecar says ${sha256}, download says ${hashed.digest}.`);
+    targets[target] = {
+      format: "file",
+      package: asset,
+      version: resolvedVersion,
+      url,
+      sha256,
+      size: hashed.size,
+    };
   }
-  return { version: resolvedVersion, source: `npm @xai-official/grok@${resolvedVersion} platform packages`, targets };
+  return { version: resolvedVersion, source: `x.ai/cli/unified ${resolvedVersion} sha256 sidecars`, targets };
 }
 
 async function githubRelease(repo, tag) {
@@ -739,7 +765,7 @@ async function pinFfmpeg(version, existing) {
  */
 const TOOLS = {
   droid: { latest: () => npmLatest("droid"), pin: pinDroid },
-  grok: { latest: () => npmLatest("@xai-official/grok"), pin: pinGrok },
+  grok: { latest: latestGrokUnified, pin: pinGrok },
   qwen: { latest: () => latestGithubVersion("QwenLM/qwen-code", /^v(\d+\.\d+\.\d+)$/), pin: pinQwen },
   kimi: { latest: () => latestGithubVersion("MoonshotAI/kimi-code", /^@moonshot-ai\/kimi-code@(\d+\.\d+\.\d+)$/), pin: pinKimi },
   devin: { latest: async () => (await fetchJson("https://static.devin.ai/cli/current/manifest.json")).version, pin: pinDevin },

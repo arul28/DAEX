@@ -34,7 +34,7 @@ import { useIntegrationScopes } from "../../integrations/useIntegrationScopes";
 import { SettingsToggle } from "../../primitives/SettingsControls";
 import { useSettingsMachineScope } from "../../SettingsMachineScope";
 import { providerActionMessage } from "../providerErrorMessage";
-import type { MachineFirstSettingsProvider } from "../providerPageModel";
+import type { NativeKeySettingsProvider } from "./useAccountProviderKeys";
 import { signInMachineWords } from "../signInSheetParts";
 import { isCloudPinSleeping } from "../signInTransport";
 import { KeyTestStatus, TestConnectionButton, useKeyConnectionTest } from "./KeyConnectionTest";
@@ -356,7 +356,9 @@ function SharedKeySheet({ keys, placeName, sameTarget, startReplacing = false, o
           ? "Claude chats with this key are billed to your Anthropic API account."
           : provider === "copilot"
             ? "A fine-grained GitHub token with only the Copilot Requests permission."
-            : "Codex chats with this key are billed to your OpenAI API account."}
+            : provider === "grok"
+              ? "This key bills xAI API credit, not the Grok or Grok Build plan. A saved grok login still wins."
+              : "Codex chats with this key are billed to your OpenAI API account."}
       width={480}
       dismissible={busy !== "save" && busy !== "delete"}
       initialFocusRef={replacing ? keyRef : undefined}
@@ -503,7 +505,9 @@ function SharedKeySheet({ keys, placeName, sameTarget, startReplacing = false, o
               <Receipt size={13} aria-hidden />{" "}
               {provider === "copilot"
                 ? `Chats on this token use your ${spec.billing}.`
-                : `Chats on this key are billed per use to your ${spec.billing}.`}
+                : provider === "grok"
+                  ? "This key bills API credit, not the Grok or Grok Build plan."
+                  : `Chats on this key are billed per use to your ${spec.billing}.`}
             </span>
           </section>
         ) : null}
@@ -534,11 +538,12 @@ function SharedKeySheet({ keys, placeName, sameTarget, startReplacing = false, o
   );
 }
 
-const PAGE_PROVIDER: Record<NativeKeyProvider, MachineFirstSettingsProvider> = {
+const PAGE_PROVIDER: Record<NativeKeyProvider, NativeKeySettingsProvider> = {
   anthropic: "claude",
   openai: "codex",
   "antigravity-gemini": "antigravity",
   copilot: "copilot",
+  xai: "grok",
 };
 
 export type ProviderApiKeySheetProps = {

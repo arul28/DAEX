@@ -299,7 +299,7 @@ export const HARNESS_LABELS: Record<string, string> = {
   muse: "Muse Code",
   qwen: "Qwen Code",
   kimi: "Kimi",
-  grok: "Grok",
+  grok: "Grok Build",
   copilot: "Copilot",
   devin: "Devin",
   antigravity: "Antigravity",

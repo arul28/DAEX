@@ -392,14 +392,14 @@ export const LAUNCH_PROFILE_TOOL_TYPE: Record<LaunchProfile, TerminalToolType> =
 export const LAUNCH_PROFILE_TITLE: Record<LaunchProfile, string> = {
   claude: "Claude Code",
   codex: "Codex",
-  cursor: "Cursor Agent CLI",
+  cursor: "Grok Build",
   droid: "Factory Droid CLI",
   opencode: "OpenCode CLI",
   pi: "Pi CLI",
   muse: PROVIDER_DISPLAY_NAME.muse,
   qwen: "Qwen Code CLI",
   kimi: "Kimi Code CLI",
-  grok: "Grok CLI",
+  grok: "Grok Build",
   copilot: "GitHub Copilot CLI",
   devin: "Devin CLI",
   antigravity: "Antigravity CLI",
@@ -1571,23 +1571,8 @@ export function buildTrackedCliLaunchCommand(args: {
   }
 
   if (args.provider === "cursor") {
-    const cursorModel = passthroughModelId
-      ? normalizeCliFlagValue(args.model)
-      : resolveCursorCliModelForLaunch(args.model);
-    const commandArgs = [
-      ...permissionModeToCursorFlags(permissionMode),
-      ...modelToCliFlag(cursorModel),
-    ];
-    const initialInput = initialPrompt
-      ? workTabCliPrompt(initialPrompt, sessionGuidance, activityGuidance)
-      : null;
-    return {
-      command: "cursor-agent",
-      args: commandArgs,
-      startupCommand: commandArrayToLine(["cursor-agent", ...commandArgs], { platform: "linux" }),
-      ...(initialInput ? { initialInput, initialInputDelayMs: 750 } : {}),
-      ...(agentSkillEnv ? { env: agentSkillEnv } : {}),
-    };
+    // Local Cursor terminals run the unified Grok Build CLI. Cloud chats stay on the SDK.
+    return buildTrackedCliLaunchCommand({ ...args, provider: "grok" });
   }
 
   if (args.provider === "droid") {
@@ -2512,6 +2497,23 @@ export function resolveKimiCliModelForLaunch(model: string | null | undefined): 
 }
 
 export function resolveGrokCliModelForLaunch(model: string | null | undefined): string | null {
+  const raw = normalizeCliFlagValue(model);
+  if (!raw) return null;
+  const row = getModelById(raw);
+  // Local Cursor terminals now run Grok Build. Cursor-only ids (composer, auto)
+  // must not be passed to the Grok CLI; a Cursor-routed Grok id still can.
+  if (row?.family === "cursor") {
+    const cliId = row.providerModelId.trim() || raw;
+    if (!/grok/i.test(cliId) && !/grok/i.test(row.id)) return null;
+    return stripRegistryPrefix(cliId, "xai", "grok");
+  }
+  const lower = raw.toLowerCase();
+  if (lower === "auto" || lower.startsWith("composer") || (lower.startsWith("cursor/") && !/grok/i.test(lower))) {
+    return null;
+  }
+  if (lower.startsWith("cursor/") && /grok/i.test(lower)) {
+    return stripRegistryPrefix(raw.slice(raw.indexOf("/") + 1), "xai", "grok");
+  }
   return stripRegistryPrefix(model, "xai", "grok");
 }
 
@@ -2832,19 +2834,6 @@ export function permissionModeToAntigravityFlags(
   if (permissionMode === "edit") return ["--mode", "accept-edits"];
   if (permissionMode === "plan") return ["--mode", "plan"];
   return ["--settings", JSON.stringify({ agentMode: "" })];
-}
-
-/**
- * Full access is `--force` (run every command), `--sandbox disabled` (overrides
- * Cursor's config) and `--approve-mcps` (start the workspace's MCP servers
- * without asking); all three from `cursor-agent --help` 2026.11.22 to 2026.12.23.
- */
-function permissionModeToCursorFlags(permissionMode: AgentChatPermissionMode | null | undefined): string[] {
-  if (permissionMode === "full-auto") return ["--force", "--sandbox", "disabled", "--approve-mcps"];
-  if (permissionMode === "plan") return ["--mode", "plan"];
-  if (permissionMode === "edit") return ["--mode", "ask"];
-  if (permissionMode === "auto") return ["--auto-review"];
-  return [];
 }
 
 /**
@@ -3444,25 +3433,8 @@ function buildProviderResumeLaunchCommand(
   }
 
   if (metadata.provider === "cursor") {
-    const cursorModel = normalizeCliFlagValue(modelForLaunch)
-      ? (passthroughModelId ? normalizeCliFlagValue(model) : resolveCursorCliModelForLaunch(model))
-      : null;
-    const parts = [
-      "cursor-agent",
-      ...permissionModeToCursorFlags(permissionMode),
-      ...modelToCliFlag(cursorModel),
-    ];
-    // Only a captured chat id resumes. `cursor-agent --continue` means "the most
-    // recent chat", which can be another terminal's or an ADE chat's — the same
-    // wrong-conversation hazard Pi refuses. Without an id this is a fresh
-    // launch, and the PTY resume path refuses to treat it as a resume at all.
-    if (targetId) parts.push("--resume", targetId);
-    if (prompt) parts.push(prompt);
-    return {
-      command: parts[0]!,
-      args: parts.slice(1),
-      startupCommand: commandArrayToLine(parts, { platform: "linux" }),
-    };
+    // Local Cursor terminals resume on the unified Grok Build CLI.
+    return buildProviderResumeLaunchCommand({ ...metadata, provider: "grok" }, overrides, options);
   }
 
   if (metadata.provider === "droid") {

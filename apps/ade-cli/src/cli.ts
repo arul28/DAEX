@@ -210,6 +210,7 @@ import {
   CursorCloudUsageError,
   runCursorCloud,
 } from "./cursorCloud";
+import { GROK_BUILD_CLOUD_VISIBLE } from "../../desktop/src/shared/grokBuildCloud";
 import {
   CliDeeplinkUsageError,
   openUrlViaOs,
@@ -2156,8 +2157,9 @@ const TOP_LEVEL_HELP = `${ADE_BANNER}
     $ daex update                                   Update ${BRAND.NAME} on this machine and restart its brain
     $ daex tools status | ensure | gc               Inspect and populate the pinned agent-CLI cache
     $ daex actions list | describe | run | status | wait  Escape hatch for every ${BRAND.NAME} service action
-    $ daex cursor cloud agents | runs | artifacts | repos | models | me
+${GROK_BUILD_CLOUD_VISIBLE ? `    $ daex cursor cloud agents | runs | artifacts | repos | models | me
                                                     Drive Cursor Cloud agents via @cursor/sdk
+` : ""}
 
   Global options:
     --project-root <path>   ${BRAND.NAME} project root. Inside a lane worktree, this resolves to the parent project.
@@ -2212,6 +2214,12 @@ export function topLevelHelpText(): string {
   if (!automationsCliEnabled()) {
     text = text.replace(
       /    \$ (?:ade|daex) automations list \| create \| run \| runs +Manage automation rules\n/,
+      "",
+    );
+  }
+  if (!GROK_BUILD_CLOUD_VISIBLE) {
+    text = text.replace(
+      /    \$ (?:ade|daex) cursor cloud agents \| runs \| artifacts \| repos \| models \| me\n                                                    Drive Cursor Cloud agents via @cursor\/sdk\n/,
       "",
     );
   }
@@ -2289,8 +2297,9 @@ function withoutHiddenCloudHelp(text: string | undefined): string | undefined {
 }
 
 function helpPagesWithoutCloud(): Record<string, string> {
-  const { cloud: _cloud, ...pages } = HELP_BY_COMMAND;
-  return Object.fromEntries(Object.entries(pages).map(([key, text]) => [key, withoutHiddenCloudHelp(text)]));
+  const { cloud: _cloud, cursor: _cursor, ...pages } = HELP_BY_COMMAND;
+  const withoutCursor = GROK_BUILD_CLOUD_VISIBLE ? { ...pages, cursor: HELP_BY_COMMAND.cursor } : pages;
+  return Object.fromEntries(Object.entries(withoutCursor).map(([key, text]) => [key, withoutHiddenCloudHelp(text)]));
 }
 
 function commandHelpText(key: string): string | undefined {
@@ -2303,6 +2312,9 @@ function commandHelpText(key: string): string | undefined {
   }
   if (key === "cloud" || key.startsWith("cloud ")) {
     return cliCloudEnabled ? HELP_BY_COMMAND[key] : undefined;
+  }
+  if ((key === "cursor" || key.startsWith("cursor ")) && !GROK_BUILD_CLOUD_VISIBLE) {
+    return undefined;
   }
   if (
     key === "screen" || key === "windows-desktop" || key === "windows-desk"
@@ -6587,8 +6599,12 @@ ${ASC_HELP}`,
   Run filter:
     --status <queued|running|succeeded|failed|cancelled|paused|all>
 `,
-  cursor: `${ADE_BANNER}
-${CURSOR_CLOUD_HELP.cloud}`,
+  cursor: GROK_BUILD_CLOUD_VISIBLE
+    ? `${ADE_BANNER}
+${CURSOR_CLOUD_HELP.cloud}`
+    : `${ADE_BANNER}
+  Cursor Cloud is hidden.
+`,
   update: `${ADE_BANNER}
   Update
 
@@ -7229,6 +7245,11 @@ function peekFirstPositional(args: string[]): string | null {
 }
 
 function buildCursorHelp(args: string[]): string {
+  if (!GROK_BUILD_CLOUD_VISIBLE) {
+    return `${ADE_BANNER}
+  Cursor Cloud is hidden.
+`;
+  }
   // Accepts forms like:
   //   ade cursor --help                  -> top-level cloud help
   //   ade cursor cloud --help            -> top-level cloud help
@@ -25809,7 +25830,7 @@ function findSettings(query: string): { query: string; results: SettingsFindRow[
       names: SETTING_VALUES.filter((value) => value.entryId === entry.id).slice(0, 4).map((value) => value.id),
     };
   };
-  const found = findSettingsLinks(query, { excluded: (entry) => entry.webOnly === true || (!cliCloudEnabled && isAdeCloudSettingEntry(entry)) });
+  const found = findSettingsLinks(query, { excluded: (entry) => entry.webOnly === true || (!cliCloudEnabled && isAdeCloudSettingEntry(entry)) || (!GROK_BUILD_CLOUD_VISIBLE && entry.id === "agents.provider.cursor") });
   const rows: SettingsFindRow[] = found.map((link) => (link.kind === "card"
     ? cardRow(link.entry)
     : { path: `${settingsLinkLabelPath(link).join(" › ")} (whole page)`, link: `${BRAND.LINK_SCHEME_FOR_NEW_LINKS}://settings/${link.tab}`, onlyUser: null }));
@@ -30927,7 +30948,7 @@ function unknownCommandMessage(primary: string): string {
   const lower = primary.toLowerCase();
   // Only commands this build runs: a hidden one (`cloud` while it is off) is never offered.
   const known = [...Object.keys(HELP_BY_COMMAND), ...Object.keys(CLI_COMMAND_ALIASES), "expo", "help", "version"]
-    .filter((key) => key !== lower && (cliCloudEnabled || (key !== "cloud" && !key.startsWith("cloud "))));
+    .filter((key) => key !== lower && (cliCloudEnabled || (key !== "cloud" && !key.startsWith("cloud "))) && (GROK_BUILD_CLOUD_VISIBLE || (key !== "cursor" && !key.startsWith("cursor "))));
   const near = primary.startsWith("-") ? null : nearestFlag(lower, known);
   return `Unknown command '${primary}'.${near ? ` Did you mean ${near}?` : ""} Run 'daex help'.`;
 }
@@ -30985,6 +31006,9 @@ function buildGithubPlan(args: string[]): CliPlan {
 
 function buildCursorPlan(args: string[]): CliPlan {
   // ade cursor <surface> <group> <sub> ... — only "cloud" is wired today.
+  if (!GROK_BUILD_CLOUD_VISIBLE) {
+    return { kind: "help", text: buildCursorHelp(args) };
+  }
   const surface = firstPositional(args);
   if (!surface || surface === "help" || hasHelpFlag([surface])) {
     return { kind: "help", text: HELP_BY_COMMAND.cursor ?? topLevelHelpText() };
@@ -53680,7 +53704,12 @@ async function runParsedCli(
       const scope = remoteMcpHelpScope();
       const catalog = createHelpCatalog({
         version: VERSION,
-        pages: cliCloudEnabled ? HELP_BY_COMMAND : helpPagesWithoutCloud(),
+        pages: (() => {
+          const pages = cliCloudEnabled ? HELP_BY_COMMAND : helpPagesWithoutCloud();
+          if (GROK_BUILD_CLOUD_VISIBLE) return pages;
+          const { cursor: _cursor, ...rest } = pages;
+          return rest;
+        })(),
         aliases: CLI_COMMAND_ALIASES,
         topic: plan.catalogTopic,
         scope,

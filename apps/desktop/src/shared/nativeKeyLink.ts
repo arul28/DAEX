@@ -6,7 +6,7 @@ import type { WhereScope } from "./whereScope";
 
 export type NativeKeyRef = {
   // A Copilot PAT authenticates GitHub. It cannot be linked to another endpoint.
-  provider: Exclude<NativeKeyProvider, "copilot"> | "openrouter";
+  provider: Exclude<NativeKeyProvider, "copilot" | "xai"> | "openrouter";
   credentialId: string;
   /** Account, vault slot and encrypted key revision, bound together by the relay. */
   revision: string;

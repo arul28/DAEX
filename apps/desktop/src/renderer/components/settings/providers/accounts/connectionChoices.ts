@@ -33,6 +33,7 @@ export const KEY_SOURCE_LABEL: Record<NativeKeyProvider, string> = {
   openai: "OpenAI API",
   "antigravity-gemini": "Gemini API",
   copilot: "Copilot token",
+  xai: "xAI API",
 };
 
 export const GOOGLE_ACCOUNT_ID: ConnectionId = "account:google";

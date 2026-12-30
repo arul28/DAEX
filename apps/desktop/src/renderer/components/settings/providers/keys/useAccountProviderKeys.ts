@@ -47,6 +47,9 @@ import { captureError } from "../../../../../shared/sentry/capture";
 import { providerActionMessage } from "../providerErrorMessage";
 import type { MachineFirstSettingsProvider } from "../providerPageModel";
 
+/** Providers whose page or sheet manages one native API key. Grok Build is not machine-first. */
+export type NativeKeySettingsProvider = MachineFirstSettingsProvider | "grok";
+
 type NativeKeySpec = {
   store: NativeKeyProvider;
   /** What the key is called where the person makes it. */
@@ -60,11 +63,12 @@ type NativeKeySpec = {
   cloudId: Extract<CloudSignInId, "codex" | "antigravity" | "copilot"> | null;
 };
 
-export const NATIVE_KEYS: Record<MachineFirstSettingsProvider, NativeKeySpec> = {
+export const NATIVE_KEYS: Record<NativeKeySettingsProvider, NativeKeySpec> = {
   claude: { store: "anthropic", name: "Anthropic API key", billing: "Anthropic API account", url: "https://console.anthropic.com/settings/keys", hostLabel: "Claude Code", cloudId: null },
   codex: { store: "openai", name: "OpenAI API key", billing: "OpenAI API account", url: "https://platform.openai.com/api-keys", hostLabel: "Codex", cloudId: "codex" },
   antigravity: { store: "antigravity-gemini", name: "Gemini API key", billing: "Gemini API account", url: "https://aistudio.google.com/apikey", hostLabel: "Antigravity", cloudId: "antigravity" },
   copilot: { store: "copilot", name: "Copilot token", billing: "GitHub Copilot plan", url: "https://github.com/settings/personal-access-tokens/new", hostLabel: "GitHub Copilot", cloudId: "copilot" },
+  grok: { store: "xai", name: "xAI API key", billing: "xAI API credit", url: "https://console.x.ai", hostLabel: "Grok Build", cloudId: null },
 };
 
 export const ONLY_CLOUD: WhereScope = { mode: "only", machines: [DAEX_CLOUD_WHERE_KEY] };
@@ -245,7 +249,7 @@ type Read = {
 };
 
 export type ProviderKeyState = {
-  provider: MachineFirstSettingsProvider;
+  provider: NativeKeySettingsProvider;
   spec: NativeKeySpec;
   place: KeyPlace;
   pin: OpenProjectBinding | null;
@@ -278,7 +282,7 @@ export type ProviderKeyState = {
 };
 
 export function useAccountProviderKeys({ provider, pin, place, enabled = true, known = null }: {
-  provider: MachineFirstSettingsProvider;
+  provider: NativeKeySettingsProvider;
   /** Null for this computer: its keys are read through desktop IPC. For DAEX Cloud as a whole in DAEX Web: the computer to ask first. */
   pin: OpenProjectBinding | null;
   place: KeyPlace;

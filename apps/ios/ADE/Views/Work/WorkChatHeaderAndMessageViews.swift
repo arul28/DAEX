@@ -2541,7 +2541,7 @@ private func workChatGoalProviderLabel(_ provider: String) -> String {
   case "opencode": return "OpenCode"
   case "muse": return "Muse"
   case "qwen": return "Qwen"
-  case "grok": return "Grok"
+  case "grok": return "Grok Build"
   case "copilot": return "GitHub Copilot"
   case "devin": return "Devin"
   case "antigravity": return "Antigravity"

@@ -764,7 +764,8 @@ struct WorkRootSyncInputs: Equatable {
       projectIconDataUrl = activeProject?.iconDataUrl
     }
     showsLinear = sync.activeProjectId != nil || sync.linearReadsThroughAccount
-    showsCursorCloud = sync.activeProjectId != nil
+    showsCursorCloud = Brand.grokBuildCloudVisible
+      && sync.activeProjectId != nil
       && sync.cursorCloudConnected
       && sync.supportsRemoteAction("ai.cursorCloudFleet")
     showsGitHubIssues = sync.activeProjectId.map { sync.githubIssuesMenuProjectIds.contains($0) } ?? false
@@ -848,7 +849,7 @@ struct WorkRootSyncInputs: Equatable {
     #if DEBUG
     // The fixture has no machine to probe Cursor credentials on; show the entry
     // so the overflow menu can be screenshotted whole.
-    if WorkRootPreviewFixture.active != nil { showsCursorCloud = true }
+    if WorkRootPreviewFixture.active != nil { showsCursorCloud = Brand.grokBuildCloudVisible }
     // Nor any machine: name this one, and add a Mac Studio and three DAEX Cloud lane
     // computers through the real builder, so the filter panel's Machine row
     // shows, with DAEX Cloud folded into one choice.

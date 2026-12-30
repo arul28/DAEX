@@ -16,6 +16,7 @@ import { usePortalContainer } from "../ui/portalContainer";
 import { SmartTooltip } from "../ui/SmartTooltip";
 import { Z_LAYERS } from "../ui/zLayers";
 import { BRAND } from "../../../shared/brand";
+import { GROK_BUILD_CLOUD_VISIBLE } from "../../../shared/grokBuildCloud";
 import { useConnectableAccountMachines, type ConnectableMachineRow } from "./useConnectableAccountMachines";
 
 export type DraftMachineOption = {
@@ -342,7 +343,7 @@ export function DraftMachinePicker({
   };
   const computers = machines.filter(machine => machine.kind !== "cloud");
   const daexCloud = machines.find(machine => machine.kind === "cloud" && machine.cloudProvider === "cloud");
-  const otherClouds = machines.filter(machine => machine.kind === "cloud" && machine.cloudProvider !== "cloud");
+  const otherClouds = machines.filter(machine => machine.kind === "cloud" && machine.cloudProvider !== "cloud" && (GROK_BUILD_CLOUD_VISIBLE || machine.cloudProvider !== "cursor"));
   const hasCloudOption = daexCloud != null || otherClouds.length > 0;
   const renderMachine = (machine: DraftMachineOption) => (
     <div key={machine.id} className="contents">
@@ -353,7 +354,7 @@ export function DraftMachinePicker({
   const adeCloudSelected = selected?.kind === "cloud" && selected.cloudProvider === "cloud";
   const cloudNames = [
     ...(daexCloud ? [BRAND.CLOUD_NAME] : []),
-    ...(machines.some((machine) => machine.kind === "cloud" && machine.cloudProvider === "cursor") ? ["Cursor Cloud"] : []),
+    ...(GROK_BUILD_CLOUD_VISIBLE && machines.some((machine) => machine.kind === "cloud" && machine.cloudProvider === "cursor") ? ["Cursor Cloud"] : []),
     ...(machines.some((machine) => machine.kind === "cloud" && machine.cloudProvider === "devin") ? ["Devin Cloud"] : []),
   ];
   const defaultTriggerDescription = hasCloudOption && cloudNames.length

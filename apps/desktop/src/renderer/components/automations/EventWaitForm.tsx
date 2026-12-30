@@ -12,6 +12,7 @@ import { useRecentChats } from "./builder/ChatTargetField";
 import { Section } from "./builder/RuleBuilder";
 import { inputCls, selectCls, textareaCls } from "./designTokens";
 import { eventWaitConditions, eventWaitSentence } from "./eventWaitPresentation";
+import { GROK_BUILD_CLOUD_VISIBLE } from "../../../shared/grokBuildCloud";
 import { accentTint, sourceForTriggerType, TRIGGER_SOURCES } from "./triggerCatalog";
 import { choiceCls } from "./webhookSurface";
 
@@ -22,6 +23,7 @@ const EXTRA_WAIT_EVENTS: Partial<Record<string, ReadonlyArray<{ value: string; l
 
 /** The events a wait can name, by where they come from. */
 const WAIT_SOURCES = TRIGGER_SOURCES
+  .filter((source) => source.value !== "cursor" || GROK_BUILD_CLOUD_VISIBLE)
   .map((source) => ({
     ...source,
     events: [

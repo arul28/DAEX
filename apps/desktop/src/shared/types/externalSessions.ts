@@ -58,7 +58,7 @@ export const EXTERNAL_SESSION_PROVIDER_LABELS: Record<ExternalSessionProvider, s
   muse: PROVIDER_DISPLAY_NAME.muse,
   qwen: "Qwen",
   kimi: "Kimi",
-  grok: "Grok",
+  grok: "Grok Build",
   copilot: "Copilot",
   antigravity: "Antigravity",
   devin: "Devin",

@@ -1618,8 +1618,8 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   },
   {
     id: "agents.provider.grok",
-    label: "Grok",
-    keywords: ["grok", "xai", "x.ai", "acp", "provider", "sign in", "api key", "model", "permission"],
+    label: "Grok Build",
+    keywords: ["grok", "grok build", "xai", "x.ai", "acp", "provider", "sign in", "api key", "model", "permission"],
     tab: "agents",
     anchor: "ai-provider-grok",
     scope: "machine",

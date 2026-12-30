@@ -214,6 +214,7 @@ enum NativeApiKeyProvider: String, CaseIterable, Codable, Equatable, Hashable, I
   case openai = "openai"
   case antigravityGemini = "antigravity-gemini"
   case copilot = "copilot"
+  case xai = "xai"
 
   var id: String { rawValue }
 
@@ -223,6 +224,7 @@ enum NativeApiKeyProvider: String, CaseIterable, Codable, Equatable, Hashable, I
     case "codex": self = .openai
     case "antigravity": self = .antigravityGemini
     case "copilot": self = .copilot
+    case "grok", "xai": self = .xai
     default: return nil
     }
   }
@@ -233,6 +235,7 @@ enum NativeApiKeyProvider: String, CaseIterable, Codable, Equatable, Hashable, I
     case .openai: return "codex"
     case .antigravityGemini: return "antigravity"
     case .copilot: return "copilot"
+    case .xai: return "grok"
     }
   }
 
@@ -242,6 +245,7 @@ enum NativeApiKeyProvider: String, CaseIterable, Codable, Equatable, Hashable, I
     case .openai: return "Codex"
     case .antigravityGemini: return "Antigravity"
     case .copilot: return "GitHub Copilot"
+    case .xai: return "Grok Build"
     }
   }
 
@@ -251,6 +255,7 @@ enum NativeApiKeyProvider: String, CaseIterable, Codable, Equatable, Hashable, I
     case .openai: return "OpenAI API key"
     case .antigravityGemini: return "Gemini API key"
     case .copilot: return "Copilot token"
+    case .xai: return "xAI API key"
     }
   }
 
@@ -266,6 +271,7 @@ enum NativeApiKeyProvider: String, CaseIterable, Codable, Equatable, Hashable, I
     case .openai: return "OPENAI_API_KEY"
     case .antigravityGemini: return "GEMINI_API_KEY"
     case .copilot: return "COPILOT_GITHUB_TOKEN"
+    case .xai: return "XAI_API_KEY"
     }
   }
 
@@ -275,6 +281,7 @@ enum NativeApiKeyProvider: String, CaseIterable, Codable, Equatable, Hashable, I
     case .openai: return "Billed to your OpenAI API account."
     case .antigravityGemini: return "Billed to your Gemini API account."
     case .copilot: return "Fine-grained GitHub token (Copilot Requests permission only). Uses your GitHub Copilot plan."
+    case .xai: return "Bills xAI API credit, not the Grok or Grok Build plan."
     }
   }
 
@@ -284,6 +291,7 @@ enum NativeApiKeyProvider: String, CaseIterable, Codable, Equatable, Hashable, I
     case .openai: return URL(string: "https://platform.openai.com/api-keys")!
     case .antigravityGemini: return URL(string: "https://aistudio.google.com/apikey")!
     case .copilot: return URL(string: "https://github.com/settings/personal-access-tokens/new")!
+    case .xai: return URL(string: "https://console.x.ai")!
     }
   }
 }

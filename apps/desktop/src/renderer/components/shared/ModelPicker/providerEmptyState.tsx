@@ -118,11 +118,11 @@ const PROVIDER_COPY: Partial<Record<ProviderFamily, ProviderCopy>> = {
     },
   },
   xai: {
-    title: "Sign in to Grok",
-    body: "Sign in with your xAI account to use Grok models here.",
+    title: "Sign in to Grok Build",
+    body: "Sign in with your Grok Build account to use Grok models here.",
     primary: { label: "Sign in", action: { kind: "open-settings" } },
     secondary: {
-      label: "Grok CLI docs",
+      label: "Grok Build docs",
       action: { kind: "open-external", url: "https://docs.x.ai/docs/grok-cli" },
     },
   },
@@ -190,7 +190,7 @@ const PROVIDER_DISPLAY_LABELS: Partial<Record<ProviderFamily, string>> = {
   pi: "Pi",
   qwen: "Qwen",
   moonshot: "Kimi",
-  xai: "Grok",
+  xai: "Grok Build",
   "github-copilot": "GitHub Copilot",
   devin: "Devin",
   antigravity: "Antigravity",

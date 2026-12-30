@@ -40,8 +40,8 @@ export const ACP_PROVIDER_METADATA: Readonly<Record<AcpProviderId, AcpProviderMe
     configHomeEnv: "KIMI_CODE_HOME",
   },
   grok: {
-    label: "Grok",
-    statusLabel: "Grok",
+    label: "Grok Build",
+    statusLabel: "Grok Build",
     loginCommand: "grok login",
     loginHint: "grok login or set XAI_API_KEY",
     configHomeEnv: "GROK_HOME",

@@ -34,6 +34,7 @@ import {
   type KimiLoginRegion,
 } from "../../../shared/types/agentCliLogin";
 import { isProviderLoginLive } from "../../../shared/types/providerInstances";
+import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
 import { captureError } from "../../../shared/sentry/capture";
 import {
   LOGIN_FINISHED_RETENTION_MS,
@@ -155,10 +156,18 @@ type ProviderLoginSpec = {
   cliFolderOnPath?: boolean;
 };
 
+/** Browser login on a computer that has a browser. Device-auth on Cloud, SSH, and headless Linux. */
+export function grokLoginNeedsDeviceAuth(env: NodeJS.ProcessEnv = process.env): boolean {
+  if (isAdeCloudComputer(env)) return true;
+  if (env.SSH_CONNECTION?.trim() || env.SSH_TTY?.trim() || env.SSH_CLIENT?.trim()) return true;
+  if (process.platform === "linux" && !env.DISPLAY?.trim() && !env.WAYLAND_DISPLAY?.trim()) return true;
+  return false;
+}
+
 const SPECS: Readonly<Record<AgentCliLoginProvider, ProviderLoginSpec>> = {
   // Device flow. Not `--oauth`: that waits on a loopback callback, which a
   // browser on another machine cannot reach.
-  grok: { label: "Grok", args: () => ["login"], hosts: ["x.ai"], deviceCode: true, pasteCode: false, opensBrowser: true },
+  grok: { label: "Grok Build", args: () => ["login", "--oauth"], hosts: ["x.ai", "grok.com"], deviceCode: true, pasteCode: false, opensBrowser: true },
   // The manual flow skips a menu: a link, then a pasted code.
   devin: {
     label: "Devin",
@@ -498,7 +507,10 @@ export function createAgentCliLoginRunner(deps: AgentCliLoginRunnerDeps) {
   function spawnLogin(record: LoginRecord, cli: AgentCliLoginCli): void {
     const provider = record.status.provider;
     const spec = SPECS[provider];
-    const args = [...cli.leadingArgs, ...spec.args({ kimiRegion: record.kimiRegion })];
+    const grokArgs = provider === "grok"
+      ? (grokLoginNeedsDeviceAuth(record.env) ? ["login", "--device-auth"] : ["login", "--oauth"])
+      : spec.args({ kimiRegion: record.kimiRegion });
+    const args = [...cli.leadingArgs, ...grokArgs];
     const env: NodeJS.ProcessEnv = { ...record.env, ...cli.env, TERM: "xterm-256color" };
     if (spec.cliFolderOnPath) prependPathEntry(env, path.dirname(cli.command));
     let pty: AgentCliLoginPty;
@@ -569,7 +581,7 @@ export function createAgentCliLoginRunner(deps: AgentCliLoginRunnerDeps) {
         state: "running",
         url: null,
         awaitingCode: false,
-        opensBrowser: spec.opensBrowser,
+        opensBrowser: provider === "grok" ? !grokLoginNeedsDeviceAuth(env) : spec.opensBrowser,
         downloading: null,
         output: "",
         startedAt: now().toISOString(),

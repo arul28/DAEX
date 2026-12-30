@@ -34,7 +34,7 @@ const PROVIDER_NAMES: Record<string, string> = {
   muse: PROVIDER_DISPLAY_NAME.muse,
   qwen: "Qwen",
   kimi: "Kimi",
-  grok: "Grok",
+  grok: "Grok Build",
 };
 
 export function providerDisplayName(provider: string): string {

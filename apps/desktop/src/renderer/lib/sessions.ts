@@ -206,19 +206,19 @@ export function defaultSessionLabel(toolType: string | null | undefined): string
   if (toolType === "muse-chat") return "Muse chat";
   if (toolType === "muse") return "Muse CLI session";
   if (toolType === "cursor") return "Cursor chat";
-  if (toolType === "cursor-cli") return "Cursor CLI session";
+  if (toolType === "cursor-cli") return "Grok Build session";
   if (toolType === "droid") return "Droid CLI session";
   if (toolType === "opencode") return "OpenCode CLI session";
   if (toolType === "droid-chat") return "Droid chat";
   if (toolType === "qwen-chat") return "Qwen chat";
   if (toolType === "kimi-chat") return "Kimi chat";
-  if (toolType === "grok-chat") return "Grok chat";
+  if (toolType === "grok-chat") return "Grok Build chat";
   if (toolType === "copilot-chat") return "Copilot chat";
   if (toolType === "devin-chat") return "Devin chat";
   if (toolType === "antigravity-chat") return "Antigravity chat";
   if (toolType === "qwen") return "Qwen CLI session";
   if (toolType === "kimi") return "Kimi CLI session";
-  if (toolType === "grok") return "Grok CLI session";
+  if (toolType === "grok") return "Grok Build session";
   if (toolType === "copilot") return "Copilot CLI session";
   if (toolType === "devin") return "Devin CLI session";
   if (toolType === "antigravity") return "Antigravity CLI session";
@@ -284,7 +284,7 @@ const SHORT_TOOL_TYPE_LABELS: Record<string, string> = {
   muse: PROVIDER_DISPLAY_NAME.muse,
   qwen: "Qwen",
   kimi: "Kimi",
-  grok: "Grok",
+  grok: "Grok Build",
   copilot: "Copilot",
   aider: "Aider",
   continue: "Continue",
@@ -299,7 +299,7 @@ const SHORT_TOOL_TYPE_PREFIXES: readonly [string, string][] = [
   ["muse", PROVIDER_DISPLAY_NAME.muse],
   ["qwen", "Qwen"],
   ["kimi", "Kimi"],
-  ["grok", "Grok"],
+  ["grok", "Grok Build"],
   ["copilot", "Copilot"],
   ["devin", "Devin"],
   ["antigravity", "Antigravity"],
@@ -332,19 +332,19 @@ export function formatToolTypeLabel(toolType: string | null | undefined): string
   if (toolType === "muse-chat") return "Muse chat";
   if (toolType === "muse") return "Muse CLI session";
   if (toolType === "cursor") return "Cursor chat";
-  if (toolType === "cursor-cli") return "Cursor CLI session";
+  if (toolType === "cursor-cli") return "Grok Build session";
   if (toolType === "droid") return "Droid CLI session";
   if (toolType === "opencode") return "OpenCode CLI session";
   if (toolType === "droid-chat") return "Droid chat";
   if (toolType === "qwen-chat") return "Qwen chat";
   if (toolType === "kimi-chat") return "Kimi chat";
-  if (toolType === "grok-chat") return "Grok chat";
+  if (toolType === "grok-chat") return "Grok Build chat";
   if (toolType === "copilot-chat") return "Copilot chat";
   if (toolType === "devin-chat") return "Devin chat";
   if (toolType === "antigravity-chat") return "Antigravity chat";
   if (toolType === "qwen") return "Qwen CLI session";
   if (toolType === "kimi") return "Kimi CLI session";
-  if (toolType === "grok") return "Grok CLI session";
+  if (toolType === "grok") return "Grok Build session";
   if (toolType === "copilot") return "Copilot CLI session";
   if (toolType === "devin") return "Devin CLI session";
   if (toolType === "antigravity") return "Antigravity CLI session";

@@ -1,5 +1,5 @@
 /**
- * Grok dialect. `grok agent stdio`, npm package `@xai-official/grok`.
+ * Grok Build dialect. `grok agent stdio`, unified CLI from `x.ai/cli/unified`.
  *
  * There is no `grok acp`. The ACP server is a subcommand of `agent`.
  *
@@ -481,7 +481,7 @@ function buildSpawnPlan(context: AcpSpawnContext): AcpSpawnPlan {
 
 export const grokDialect = defineAcpDialect({
   providerId: "grok",
-  displayName: "Grok",
+  displayName: "Grok Build",
   tier: "first_class",
   binaryNames: ["grok"],
   buildSpawnPlan,

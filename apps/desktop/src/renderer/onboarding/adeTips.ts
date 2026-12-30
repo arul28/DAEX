@@ -1,3 +1,4 @@
+import { GROK_BUILD_CLOUD_VISIBLE } from "../../shared/grokBuildCloud";
 import {
   AppWindow,
   ArrowCounterClockwise,
@@ -571,9 +572,11 @@ const TIP_LIST = [
     action: draft(spot("composer", "Ask the agent to set up GitHub, Linear or an MCP server; it asks with a card here.")),
   },
   {
-    id: "cloud-agents", group: "integrations", icon: Cloud, title: "Cursor and Devin cloud agents", size: "wide",
-    sentence: "Once Cursor or Devin is connected, their cloud agents show in the top bar for this project.",
-    action: setting("agents.providers", "Connect Cursor or Devin here."),
+    id: "cloud-agents", group: "integrations", icon: Cloud, title: GROK_BUILD_CLOUD_VISIBLE ? "Cursor and Devin cloud agents" : "Devin cloud agents", size: "wide",
+    sentence: GROK_BUILD_CLOUD_VISIBLE
+      ? "Once Cursor or Devin is connected, their cloud agents show in the top bar for this project."
+      : "Once Devin is connected, its cloud agents show in the top bar for this project.",
+    action: setting("agents.providers", GROK_BUILD_CLOUD_VISIBLE ? "Connect Cursor or Devin here." : "Connect Devin here."),
   },
   {
     id: "ade-mcp", group: "integrations", icon: Plug, title: `${BRAND.NAME} MCP`, size: "wide",

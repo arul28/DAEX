@@ -584,15 +584,23 @@ export const ModelPickerContent = memo(function ModelPickerContent({
     [familyIsReady, familyRuntimeMissing],
   );
 
+  const selectedCursorModel = Boolean(
+    value && (getModelById(value)?.family === "cursor" || models.some((model) => model.id === value && model.family === "cursor")),
+  );
+  // New local chats use Grok Build. Cursor stays for Cloud (`all`) and for a chat already on a Cursor model.
+  const showCursorFamily = cursorAvailabilityMode === "all" || selectedCursorModel;
+
   const matchesCursorAvailabilityMode = useCallback(
     (m: ModelDescriptor): boolean => {
-      if (m.family !== "cursor" || cursorAvailabilityMode === "all") return true;
+      if (m.family !== "cursor") return true;
+      if (!showCursorFamily) return false;
+      if (cursorAvailabilityMode === "all") return true;
       const availability = m.cursorAvailability;
       if (!availability) return false;
       if (cursorAvailabilityMode === "cli") return availability.cli === true;
       return availability.sdk === true;
     },
-    [cursorAvailabilityMode],
+    [cursorAvailabilityMode, showCursorFamily],
   );
 
   // ADE Free Models are the account's to offer: only the ids it lists here,
@@ -662,13 +670,13 @@ export const ModelPickerContent = memo(function ModelPickerContent({
     // Cursor drops out of the rail on Windows on ARM, where @cursor/sdk has no
     // build — otherwise the rail would offer a provider that can never load.
     // See shared/providerPlatformSupport.ts.
-    const families = cursorProviderAvailable()
+    const families = cursorProviderAvailable() && showCursorFamily
       ? ALL_PROVIDER_FAMILIES
       : ALL_PROVIDER_FAMILIES.filter((family) => family !== "cursor");
     const set = new Set<ProviderFamily>();
     for (const m of expandedModels) {
       const pickerFamily = pickerFamilyForModel(m);
-      if (pickerFamily === "cursor" && !cursorProviderAvailable()) continue;
+      if (pickerFamily === "cursor" && (!cursorProviderAvailable() || !showCursorFamily)) continue;
       set.add(pickerFamily);
     }
     // Always include first-class provider families (Cursor, Droid, ACP CLIs,
@@ -679,7 +687,7 @@ export const ModelPickerContent = memo(function ModelPickerContent({
     // Stabilize rail order so it doesn't flicker as catalog discovery streams in.
     return families.filter((family) => set.has(family))
       .concat([...set].filter((family) => !families.includes(family)));
-  }, [expandedModels]);
+  }, [expandedModels, showCursorFamily]);
 
   // A CLI draft can still offer the switch when its machine has no free CLI models.
   const showsFreeEntry = useMemo(

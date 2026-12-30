@@ -20,7 +20,7 @@ func workProviderSignInLabel(_ provider: String) -> String {
   case "codex": return "Codex"
   case "cursor": return "Cursor"
   case "copilot": return "GitHub Copilot"
-  case "grok": return "Grok"
+  case "grok": return "Grok Build"
   case "kimi": return "Kimi Code"
   case "droid": return "Droid"
   case "muse": return "Muse Code"

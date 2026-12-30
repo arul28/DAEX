@@ -1,6 +1,7 @@
 import { ACP_PROVIDER_METADATA } from "../../../shared/acpProviderMetadata";
 import { PROVIDER_DISPLAY_NAME } from "../../../shared/providers";
 import { cursorProviderAvailable } from "../../lib/platform";
+import { GROK_BUILD_CLOUD_VISIBLE } from "../../../shared/grokBuildCloud";
 import type { SettingsProviderId } from "../settings/providers/types";
 
 /**
@@ -39,5 +40,5 @@ const ALL_AGENTS: readonly FirstRunAgent[] = (Object.keys(AGENTS) as SettingsPro
 /** The agents this computer can run, in the order the card shows them. */
 export function firstRunAgents(): readonly FirstRunAgent[] {
   // Cursor's SDK has no build for some platforms (Windows on ARM); Settings hides it there too.
-  return cursorProviderAvailable() ? ALL_AGENTS : ALL_AGENTS.filter((agent) => agent.id !== "cursor");
+  return GROK_BUILD_CLOUD_VISIBLE && cursorProviderAvailable() ? ALL_AGENTS : ALL_AGENTS.filter((agent) => agent.id !== "cursor");
 }

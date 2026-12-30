@@ -9,6 +9,7 @@ import React from "react";
 import { ClaudeLogo, CodexLogo, CursorAgentLogo, OpenCodeLogo } from "../../terminals/ToolLogos";
 import { MuseLogo, PiLogo, ProviderLogo } from "../../shared/ProviderLogos";
 import { cursorProviderAvailable } from "../../../lib/platform";
+import { GROK_BUILD_CLOUD_VISIBLE } from "../../../../shared/grokBuildCloud";
 import { buildPiMessage } from "../PiProvidersPanel";
 import {
   buildClaudeAvailabilityMessage,
@@ -177,7 +178,7 @@ export const PROVIDER_DESCRIPTORS: ProviderDescriptor[] = [
     // Hidden entirely on Windows on ARM: @cursor/sdk has no win32-arm64 build,
     // so the card could only ever offer a provider that cannot start.
     // See shared/providerPlatformSupport.ts.
-    isAvailable: () => cursorProviderAvailable(),
+    isAvailable: () => GROK_BUILD_CLOUD_VISIBLE && cursorProviderAvailable(),
     permissions: { family: "cursor", isCliWrapped: true, key: "cursor" },
     signOut: (ctx) => ctx.actions.logoutCursor(),
     status: (ctx) => {

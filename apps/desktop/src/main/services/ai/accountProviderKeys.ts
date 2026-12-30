@@ -22,6 +22,7 @@ const labels = {
   openai: "Codex",
   "antigravity-gemini": "Antigravity",
   copilot: "GitHub Copilot",
+  xai: "Grok Build",
 };
 
 function isNative(provider: unknown): provider is NativeKeyProvider {
@@ -97,7 +98,7 @@ function personalCloudAccess(account: Account, slot: CloudSlot) {
  * has no checked-write base here. Use a computer that holds it instead. */
 function cloudReplacement(account: Account, rows: Awaited<ReturnType<typeof accountRows>>, provider: NativeKeyProvider) {
   const slot = cloudNativeKeySlot(rows, provider);
-  if (!slot || provider === "anthropic") return null;
+  if (!slot || provider === "anthropic" || provider === "xai") return null;
   const legacyName = cloudSignInVaultKey(provider === "openai" ? "codex" : provider === "copilot" ? "copilot" : "antigravity");
   const legacy = rows.find(row => row.kind === "integration" && row.key === legacyName);
   const meta = rows.find(row => row.kind === "integration" && row.key === slot.metadata);
@@ -218,6 +219,7 @@ async function changed(account: Account, provider: NativeKeyProvider, where: Whe
     provider === "anthropic" ? "claude"
       : provider === "openai" ? "codex"
         : provider === "copilot" ? "copilot"
+          : provider === "xai" ? "grok"
           : "antigravity",
     { refreshModels: false, restart: false },
   );

@@ -163,7 +163,7 @@ public enum ADESharedTheme {
         case "google", "gemini":    return "Gemini"
         case "mistral":             return "Mistral"
         case "deepseek":            return "DeepSeek"
-        case "xai", "grok":         return "Grok"
+        case "xai", "grok":         return "Grok Build"
         case "groq":                return "Groq"
         case "cto":                 return "CTO"
         case "github":              return "GitHub"

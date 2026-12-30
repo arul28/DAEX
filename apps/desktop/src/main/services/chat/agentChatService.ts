@@ -12577,6 +12577,7 @@ function fallbackModelForProvider(provider: AgentChatProvider): string {
   if (provider === "codex") return defaultCodexModel();
   if (provider === "claude") return defaultClaudeModel();
   if (provider === "cursor") return DEFAULT_CURSOR_MODEL;
+  if (provider === "grok") return getDefaultModelDescriptor("grok")?.providerModelId ?? "grok-4.6";
   if (provider === "droid") return DEFAULT_DROID_MODEL;
   if (provider === "muse") return DEFAULT_MUSE_MODEL;
   // A default never picks a payer.
@@ -34898,6 +34899,7 @@ export function createAgentChatService(args: {
         laneId: managed.session.laneId,
         workGroup: sessionService.get(managed.session.id)?.workGroup,
         provider: managed.session.provider,
+        ...(managed.session.provider === "cursor" ? { keepCursorChat: true } : {}),
         model: managed.session.model,
         ...(managed.session.modelId ? { modelId: managed.session.modelId } : {}),
         ...(managed.autoTitleSeed?.trim()
@@ -73858,6 +73860,8 @@ export function createAgentChatService(args: {
     onNewSessionCommitted?: () => void;
     /** With a parent on another machine that is a DAEX Lead: how it wants this chat's reports (`cloudGrantReportMode`). */
     childReportMode?: LeadChildReportMode;
+    /** Keep a Cursor SDK or Cloud chat on `cursor`. Public creates remap local Cursor chats to Grok Build. */
+    keepCursorChat?: boolean;
   };
 
   /**
@@ -73994,9 +73998,10 @@ export function createAgentChatService(args: {
   const createSessionInternal = async ({
     confirmedOpenCodeModelId,
     laneId,
-    provider,
-    model,
-    modelId,
+    provider: incomingProvider,
+    model: incomingModel,
+    modelId: incomingModelId,
+    keepCursorChat,
     title,
     sessionProfile,
     reasoningEffort,
@@ -74084,6 +74089,22 @@ export function createAgentChatService(args: {
   /** Trusted import state only. Never take this from a client payload. */
   history?: { openCodeHistory?: boolean; deletedRoute?: "copilot" | "opencode" },
   ): Promise<AgentChatSession> => {
+    const existingCursorId = requestedSessionId?.trim() ?? "";
+    const existingCursorChat = Boolean(existingCursorId && (
+      managedSessions.get(existingCursorId)?.session.provider === "cursor"
+      || readPersistedState(existingCursorId)?.provider === "cursor"
+    ));
+    const remapLocalCursorChat = incomingProvider === "cursor" && keepCursorChat !== true && !existingCursorChat;
+    const provider = remapLocalCursorChat ? "grok" : incomingProvider;
+    const grokDefault = getDefaultModelDescriptor("grok");
+    const incomingCursorModel = (typeof incomingModelId === "string" && incomingModelId.startsWith("cursor/"))
+      || (typeof incomingModel === "string" && (incomingModel.startsWith("cursor/") || incomingModel === DEFAULT_CURSOR_MODEL));
+    const model = remapLocalCursorChat && incomingCursorModel
+      ? (grokDefault?.providerModelId ?? "grok-4.6")
+      : incomingModel;
+    const modelId = remapLocalCursorChat && incomingCursorModel
+      ? (grokDefault?.id ?? "xai/grok-4-6")
+      : incomingModelId;
     const restoringOpenCodeHistory = history?.openCodeHistory === true;
     const restoringCopilotRoute = history?.deletedRoute === "copilot";
     const restoringOpenCodeRoute = history?.deletedRoute === "opencode";
@@ -74240,6 +74261,8 @@ export function createAgentChatService(args: {
           ? defaultClaudeModel()
           : provider === "cursor"
             ? DEFAULT_CURSOR_MODEL
+            : provider === "grok"
+              ? (getDefaultModelDescriptor("grok")?.providerModelId ?? "grok-4.6")
             : provider === "droid"
               ? DEFAULT_DROID_MODEL
               : provider === "muse"
@@ -75526,7 +75549,7 @@ export function createAgentChatService(args: {
   const createSession = async (
     args: AgentChatCreateArgs,
     // `anyLane`: DAEX's own caller (the CTO's helpers, an import) that picked its lane by its own rules.
-    internal: { anyLane?: boolean } = {},
+    internal: { anyLane?: boolean; keepCursorChat?: boolean } = {},
   ): Promise<AgentChatSession> => {
     // A caller-sent `launchedBySessionId` is dropped here: lineage comes only
     // from the RPC-stamped runtime actor, never from the payload.
@@ -75536,6 +75559,7 @@ export function createAgentChatService(args: {
       importedStartedAt: _callerImportedStartedAt,
       importedLastActivityAt: _callerImportedLastActivityAt,
       preservedImportedActivityAt: _callerPreservedImportedActivityAt,
+      keepCursorChat: _callerKeepCursorChat,
       noParent: requestedNoParent,
       ...publicArgs
     } = args as AgentChatCreateArgs & {
@@ -75544,6 +75568,7 @@ export function createAgentChatService(args: {
       importedStartedAt?: unknown;
       importedLastActivityAt?: unknown;
       preservedImportedActivityAt?: unknown;
+      keepCursorChat?: unknown;
     };
     publicArgs.workGroup = readRequestedWorkGroup(publicArgs.workGroup);
     // A cloud computer's chats go in the lane it holds; the CTO and scouts keep their own home.
@@ -75604,6 +75629,7 @@ export function createAgentChatService(args: {
         launchedBySessionId,
         ...(agentLaunched ? { agentLaunched } : {}),
         refuseFreeModelUnderParent: true,
+        ...(internal.keepCursorChat ? { keepCursorChat: true } : {}),
         ...(spawnReservation ? { onNewSessionCommitted: () => spawnReservation.commit() } : {}),
       }, steps);
     } finally {
@@ -76225,6 +76251,7 @@ export function createAgentChatService(args: {
       workGroup: row.workGroup,
       ...(args.runtimeActor ? { runtimeActor: args.runtimeActor } : {}),
       provider: targetProvider,
+      ...(targetProvider === "cursor" ? { keepCursorChat: true } : {}),
       model: targetModel,
       modelId: targetDescriptor.id,
       ...controls,
@@ -76768,6 +76795,7 @@ export function createAgentChatService(args: {
       ...(parent ? { orchestrationParentSessionId: parent, spawnKind: managed.session.spawnKind, refuseFreeModelUnderParent: true } : {}),
       ...(args.runtimeActor ? { runtimeActor: args.runtimeActor } : {}),
       provider: targetProvider,
+      ...(targetProvider === "cursor" ? { keepCursorChat: true } : {}),
       model: targetModel,
       modelId: targetDescriptor.id,
       ...(forkInstanceId ? { instanceId: forkInstanceId } : {}),
@@ -79607,6 +79635,7 @@ export function createAgentChatService(args: {
       ...(pin ? { connectionKeyVersion: pin.connectionKeyVersion } : {}),
       ...persistedOpenCodePin(restoreArgs),
       provider,
+      ...(provider === "cursor" ? { keepCursorChat: true } : {}),
       model: pin?.modelId ?? model,
       modelId: descriptor.id,
       workGroup: normalizeSessionWorkGroup(restoreArgs.workGroup !== undefined ? restoreArgs.workGroup : restoreArgs.capsule?.source.workGroup),
@@ -80607,6 +80636,7 @@ export function createAgentChatService(args: {
         inheritedUnattended: capsule.source.inheritedUnattended,
         laneId: destinationLane.id,
         provider: targetProvider,
+        ...(targetProvider === "cursor" ? { keepCursorChat: true } : {}),
         model: targetModel,
         modelId: targetDescriptor.id,
         // As for a handoff here: an ungrouped source can still join its parent's group.
@@ -82730,6 +82760,7 @@ export function createAgentChatService(args: {
         disableAutomaticApiKey: true,
         laneId: args.laneId,
         provider: options.targetProvider,
+        ...(options.targetProvider === "cursor" ? { keepCursorChat: true } : {}),
         ...options.signIn,
         ...options.controls,
         deferProviderWarmup: Boolean(options.recheckHandoff),
@@ -82873,6 +82904,7 @@ export function createAgentChatService(args: {
         disableAutomaticApiKey: true,
         laneId: args.laneId,
         provider,
+        ...(provider === "cursor" ? { keepCursorChat: true } : {}),
         model: descriptor.isCliWrapped ? descriptor.providerModelId : descriptor.id,
         modelId: descriptor.id,
         ...copilotRoute,
@@ -89770,7 +89802,7 @@ export function createAgentChatService(args: {
         ...(args.fastMode !== undefined && args.fastMode !== null ? { fastMode: args.fastMode } : {}),
         ...(args.serviceTier !== undefined ? { cursorCloudServiceTier: args.serviceTier } : {}),
         ...(requestedId ? { sessionId: requestedId } : {}),
-      });
+      }, { keepCursorChat: true });
       managed = managedSessions.get(created.id) ?? null;
     }
     if (!managed) throw new Error("Could not open a Cursor Cloud chat session.");
@@ -100464,6 +100496,7 @@ export function createAgentChatService(args: {
       const created = await createSessionInternal({
         laneId: managed.session.laneId,
         provider: managed.session.provider,
+        ...(managed.session.provider === "cursor" ? { keepCursorChat: true } : {}),
         model: managed.session.model,
         ...(managed.session.modelId ? { modelId: managed.session.modelId } : {}),
         disableAutomaticApiKey: true,

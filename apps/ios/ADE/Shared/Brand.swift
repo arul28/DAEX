@@ -56,4 +56,7 @@ public enum Brand {
     /// Every slug the app has had, current first. Bot comments and check runs
     /// made before the rename keep `ade-for-github`. Mirrors `GITHUB_APP_SLUGS`.
     public static let githubAppSlugs = [githubAppSlug, "ade-for-github"]
+    /// Grok Build Cloud (today's Cursor Cloud) stays in the app and is hidden
+    /// until the Cloud integration PR. Mirrors `GROK_BUILD_CLOUD_VISIBLE`.
+    public static let grokBuildCloudVisible = false
 }

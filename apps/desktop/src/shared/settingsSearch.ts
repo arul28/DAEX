@@ -10,6 +10,7 @@
  * ("disk full") always wins.
  */
 import { brandSearchQueries } from "./brandSearch";
+import { GROK_BUILD_CLOUD_VISIBLE } from "./grokBuildCloud";
 import { SETTINGS_ENTRIES, SETTINGS_TABS, mcpCatalogueIdFromAnchor, settingsTabLabel, type SettingEntry, type SettingsLink, type SettingsTab } from "./settingsManifest";
 
 // Words a question carries that say nothing about which setting.
@@ -143,7 +144,8 @@ export function searchSettings(
   options: { limit?: number; everyWord?: boolean; excluded?: (entry: SettingEntry) => boolean } = {},
 ): SettingEntry[] {
   const { limit = 20, everyWord = false, excluded } = options;
-  const candidates = excluded ? rows().filter((row) => !excluded(row.entry)) : rows();
+  const visible = GROK_BUILD_CLOUD_VISIBLE ? rows() : rows().filter((row) => row.entry.id !== "agents.provider.cursor");
+  const candidates = excluded ? visible.filter((row) => !excluded(row.entry)) : visible;
   const best = new Map<string, Hit>();
   // The word "ade" also searches as "daex".
   for (const variant of brandSearchQueries(query.trim())) {

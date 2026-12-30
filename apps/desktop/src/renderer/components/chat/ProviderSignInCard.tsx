@@ -130,7 +130,7 @@ const SPECS: Record<string, ProviderSignInSpec> = {
   codex: { label: "Codex", kind: "account" },
   cursor: { label: "Cursor", via: "Cursor", kind: "cursor" },
   copilot: { label: "GitHub Copilot", via: "GitHub", kind: "cli" },
-  grok: { label: "Grok", via: "xAI", kind: "cli" },
+  grok: { label: "Grok Build", via: "Grok Build", kind: "cli" },
   kimi: { label: "Kimi Code", via: "Kimi", kind: "cli" },
   droid: { label: "Droid", via: "Factory", kind: "cli" },
   muse: { label: "Muse Code", via: "Meta", kind: "cli" },
@@ -784,7 +784,7 @@ export function ProviderSignInComposer({
       start({ antigravityMethod: "gemini-api-key" });
     } else setKeySaved(true);
   });
-  const addKey = isMachineFirstSettingsProvider(need.provider) ? key.actions[0] ?? null : null;
+  const addKey = isMachineFirstSettingsProvider(need.provider) || need.provider === "grok" ? key.actions[0] ?? null : null;
 
   const submit = useCallback(() => {
     const value = code;

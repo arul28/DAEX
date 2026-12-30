@@ -147,7 +147,7 @@ const VENDOR_PINNED_TOOLS = [
   },
   {
     name: "grok",
-    description: "xAI Grok CLI native binary, spawned as `grok stdio` (shipped brotli-compressed, inflated on install).",
+    description: "Grok Build CLI native binary, spawned as `grok agent stdio`.",
     entry: { kind: "binary", path: "bin/grok", windowsPath: "bin/grok.exe" },
   },
   {

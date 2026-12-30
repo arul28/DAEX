@@ -51,7 +51,7 @@ function isProjectConnection(scope: unknown, kind: unknown, key: unknown): boole
 }
 
 /** The native provider keys Settings manages, their separate Cloud copies, and the description of each. */
-const NATIVE_KEYS: readonly NativeKeyProvider[] = ["anthropic", "openai", "antigravity-gemini", "copilot"];
+const NATIVE_KEYS: readonly NativeKeyProvider[] = ["anthropic", "openai", "antigravity-gemini", "copilot", "xai"];
 const PERSONAL_KEY_ITEMS: ReadonlySet<string> = new Set(NATIVE_KEYS);
 const CLOUD_KEY_ITEMS: ReadonlySet<string> = new Set(NATIVE_KEYS.map((key) => `${key}#ade-cloud`));
 const KEY_DESCRIPTION_ITEMS: ReadonlySet<string> = new Set([...PERSONAL_KEY_ITEMS, ...CLOUD_KEY_ITEMS].map(providerKeyMetadataKey));

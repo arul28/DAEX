@@ -1,77 +1,47 @@
 {
   "tool": "grok",
-  "version": "1.0.116",
-  "source": "npm @xai-official/grok@1.0.116 platform packages",
+  "version": "2.0.31",
+  "source": "x.ai/cli/unified 2.0.31 sha256 sidecars",
   "targets": {
     "darwin-arm64": {
-      "format": "npm-tarball",
-      "package": "@xai-official/grok-darwin-arm64",
-      "version": "1.0.116",
-      "tarball": "https://registry.npmjs.org/@xai-official/grok-darwin-arm64/-/grok-darwin-arm64-1.0.116.tgz",
-      "integrity": "sha512-isDYq1P4d5a2CV6TDopOmMgZgdidFuiaXBDl3FReqamtb+hvuYUK+y6JM0bjT0oscCOdtajUhh9fFXYSTXcUcA==",
-      "decompress": [
-        {
-          "algorithm": "brotli",
-          "from": "bin/grok.br",
-          "to": "bin/grok"
-        }
-      ]
+      "format": "file",
+      "package": "agent-host-2.0.31-macos-aarch64",
+      "version": "2.0.31",
+      "url": "https://x.ai/cli/unified/agent-host-2.0.31-macos-aarch64",
+      "sha256": "f2bcda2e0fa5c9a0606d3e52f75ffe0956ee2c999265bbe5273b42c9e0cbf5c0",
+      "size": 359693392
     },
     "darwin-x64": {
-      "format": "npm-tarball",
-      "package": "@xai-official/grok-darwin-x64",
-      "version": "1.0.116",
-      "tarball": "https://registry.npmjs.org/@xai-official/grok-darwin-x64/-/grok-darwin-x64-1.0.116.tgz",
-      "integrity": "sha512-dhLwzg3HOFYAHhjFL/9SuDGNCUifUOhQ0I9kCH7JC80b/53DAc/mbQg8HVr79724bgeFlG/eP01l6jkmi8oAPA==",
-      "decompress": [
-        {
-          "algorithm": "brotli",
-          "from": "bin/grok.br",
-          "to": "bin/grok"
-        }
-      ]
+      "format": "file",
+      "package": "agent-host-2.0.31-macos-x86_64",
+      "version": "2.0.31",
+      "url": "https://x.ai/cli/unified/agent-host-2.0.31-macos-x86_64",
+      "sha256": "456d45b25db31e9e6ff8213c37c5d1bf81b79467b6ac039e38d57063c8ffa830",
+      "size": 373172176
     },
     "linux-arm64": {
-      "format": "npm-tarball",
-      "package": "@xai-official/grok-linux-arm64",
-      "version": "1.0.116",
-      "tarball": "https://registry.npmjs.org/@xai-official/grok-linux-arm64/-/grok-linux-arm64-1.0.116.tgz",
-      "integrity": "sha512-8cCntNoZHX5oiHnFOH8KkylyhGpKen5xsvfCsL0p4LJ88nvGjZrs0QmtSCrTJCvqlXFOt+w2jUiFfv6Qlb1Z4g==",
-      "decompress": [
-        {
-          "algorithm": "brotli",
-          "from": "bin/grok.br",
-          "to": "bin/grok"
-        }
-      ]
+      "format": "file",
+      "package": "agent-host-2.0.31-linux-aarch64",
+      "version": "2.0.31",
+      "url": "https://x.ai/cli/unified/agent-host-2.0.31-linux-aarch64",
+      "sha256": "a862c2ddf80a818b03730a5077725f46fbe5cc1d1869e0194ceececde086ffc1",
+      "size": 330345392
     },
     "linux-x64": {
-      "format": "npm-tarball",
-      "package": "@xai-official/grok-linux-x64",
-      "version": "1.0.116",
-      "tarball": "https://registry.npmjs.org/@xai-official/grok-linux-x64/-/grok-linux-x64-1.0.116.tgz",
-      "integrity": "sha512-8paGAxVrCWlR55W7hWKl+uMabl7Bm2xYzYaXfhyF1+mP8voIyXHtFFA78tYCivpu78TBcPdb9H1Lr1BSCzFD2Q==",
-      "decompress": [
-        {
-          "algorithm": "brotli",
-          "from": "bin/grok.br",
-          "to": "bin/grok"
-        }
-      ]
+      "format": "file",
+      "package": "agent-host-2.0.31-linux-x86_64",
+      "version": "2.0.31",
+      "url": "https://x.ai/cli/unified/agent-host-2.0.31-linux-x86_64",
+      "sha256": "096dcc26c625c745dc045761b5ca3025c2c95b954f049af1de4b4af6ec6287fc",
+      "size": 367875576
     },
     "win32-x64": {
-      "format": "npm-tarball",
-      "package": "@xai-official/grok-win32-x64",
-      "version": "1.0.116",
-      "tarball": "https://registry.npmjs.org/@xai-official/grok-win32-x64/-/grok-win32-x64-1.0.116.tgz",
-      "integrity": "sha512-qZn3wngNubyUaeZa1+y1Bn/c3xCMEG/d38bCvhcp7l8jJwOAWLyUTj99Jv7LPBZ5k594ptCpjluh+1y7+ZkaDw==",
-      "decompress": [
-        {
-          "algorithm": "brotli",
-          "from": "bin/grok.exe.br",
-          "to": "bin/grok.exe"
-        }
-      ]
+      "format": "file",
+      "package": "agent-host-2.0.31-windows-x86_64.exe",
+      "version": "2.0.31",
+      "url": "https://x.ai/cli/unified/agent-host-2.0.31-windows-x86_64.exe",
+      "sha256": "05e6f2b609831c107df3080af30abc94e72127b340158f7c35efe2a61218d872",
+      "size": 332534928
     }
   }
 }

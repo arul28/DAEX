@@ -20,10 +20,10 @@ import { settingsRouteFor } from "../../settingsManifest";
 import { ONLY_CLOUD, ProviderApiKeySheet } from "../keys/ProviderApiKeySheet";
 import { endpointHost } from "../keys/providerKeySpecs";
 import { rejectionText, useAccountProviderKeys, WHOLE_CLOUD_PLACE, type KeyPlace, type ProviderKeyState } from "../keys/useAccountProviderKeys";
-import type { MachineFirstSettingsProvider } from "../providerPageModel";
+import type { NativeKeySettingsProvider } from "../keys/useAccountProviderKeys";
 import { ConnectionRow, type ConnectionRowContext } from "./ConnectionRow";
 
-const NATIVE_MARK: Record<MachineFirstSettingsProvider, string> = { claude: "anthropic", codex: "openai", antigravity: "gemini", copilot: "github-copilot" };
+const NATIVE_MARK: Record<NativeKeySettingsProvider, string> = { claude: "anthropic", codex: "openai", antigravity: "gemini", copilot: "github-copilot", grok: "xai" };
 
 /** DAEX Web: the connected computer the keys are read on, the tab's own when it is the person's. */
 type WebKeyComputer = { pin: MachineScopePin; targetId: string };
@@ -67,7 +67,8 @@ export function useNativeKeys(): NativeKeys {
   const claude = useAccountProviderKeys({ provider: "claude", pin, place, enabled: settled });
   const codex = useAccountProviderKeys({ provider: "codex", pin, place, enabled: settled });
   const antigravity = useAccountProviderKeys({ provider: "antigravity", pin, place, enabled: settled });
-  const list = [claude, codex, antigravity];
+  const grok = useAccountProviderKeys({ provider: "grok", pin, place, enabled: settled });
+  const list = [claude, codex, antigravity, grok];
   return {
     pin, list, wholeCloud, loading: !settled || list.some(keys => keys.loading),
     saved: new Set(list.filter(keys => keys.saved).map(keys => keys.spec.store)),
@@ -88,7 +89,7 @@ export function NativeKeyRow({ keys, context, onLink, onManage }: {
 }) {
   const navigate = useNavigate();
   const { saved, spec, provider } = keys;
-  const harness: ConnectionHarness = provider;
+  const harness: ConnectionHarness | null = provider === "grok" ? null : provider;
   // A key with no list of computers is only on the one that answered.
   const where: WhereScope = saved?.where ?? { mode: "only", machines: keys.place.whereKey ? [keys.place.whereKey] : [] };
   const computer = keys.pin?.kind === "remote" ? keys.pin.runtimeName || keys.pin.displayName : "this computer";
@@ -107,7 +108,7 @@ export function NativeKeyRow({ keys, context, onLink, onManage }: {
         ...(keys.extra.length ? [`${keys.extra.length} more on ${computer}`] : []),
       ]}
       where={where}
-      harnesses={[harness]}
+      harnesses={harness ? [harness] : []}
       problem={problem}
       context={context}
       // Keys with their own endpoint live on the provider's page, not in its sheet.

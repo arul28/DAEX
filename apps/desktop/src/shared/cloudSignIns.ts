@@ -117,13 +117,13 @@ export const CLOUD_SIGN_INS: readonly CloudSignInSpec[] = [
   },
   {
     id: "grok",
-    label: "Grok",
+    label: "Grok Build",
     providers: ["grok"],
     method: "key",
     env: "XAI_API_KEY",
     keyName: "xAI API key",
     keyUrl: "https://console.x.ai",
-    note: "Billed to your xAI API account.",
+    note: "Bills xAI API credit, not the Grok or Grok Build plan. A saved grok login still wins.",
   },
   {
     id: "copilot",

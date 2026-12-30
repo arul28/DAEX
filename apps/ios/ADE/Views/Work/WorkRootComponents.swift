@@ -3012,7 +3012,12 @@ struct WorkHeaderOverflowMenu: View {
     .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: unread > 0)
     .accessibilityLabel(unread > 0 ? "More, \(unread) activity \(unread == 1 ? "item needs" : "items need") you" : "More")
     // Only the entries this menu shows: ADE Cloud is named only for an account that has it.
-    .accessibilityHint(showsCloud ? "Activity, Linear, GitHub Issues, Cursor Cloud, \(Brand.cloudName) and Settings" : "Activity, Linear, GitHub Issues, Cursor Cloud and Settings")
+    .accessibilityHint({
+      let cloud = showsCursorCloud ? ", Cursor Cloud" : ""
+      return showsCloud
+        ? "Activity, Linear, GitHub Issues\(cloud), \(Brand.cloudName) and Settings"
+        : "Activity, Linear, GitHub Issues\(cloud) and Settings"
+    }())
   }
 
   private var phoneLabel: some View {

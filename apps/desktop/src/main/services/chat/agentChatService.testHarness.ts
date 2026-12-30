@@ -2278,6 +2278,15 @@ function createService(overrides: Record<string, unknown> = {}) {
     ...overrides,
   });
 
+  // Public creates remap a new local Cursor chat to Grok Build. These tests
+  // still exercise the Cursor SDK and Cloud paths, so they keep `cursor`.
+  const createSession = service.createSession.bind(service);
+  service.createSession = ((args: Parameters<typeof createSession>[0], internal?: { anyLane?: boolean; keepCursorChat?: boolean }) =>
+    createSession(args, {
+      ...internal,
+      ...(args?.provider === "cursor" ? { keepCursorChat: true } : {}),
+    })) as typeof service.createSession;
+
   return { service, logger, laneService, sessionService, projectConfigService, aiIntegrationService };
 }
 

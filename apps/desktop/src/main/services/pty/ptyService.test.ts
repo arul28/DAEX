@@ -17,6 +17,7 @@ import { buildCliStatusRequest, cliStatusScreenTextFromOutputTail } from "./cliS
 const PINNED_CLAUDE = "/ade-test/tools/claude/claude";
 const PINNED_CODEX = "/ade-test/tools/codex/codex -c check_for_update_on_startup=false";
 const PINNED_CURSOR = "/ade-test/tools/cursor/cursor-agent";
+const PINNED_GROK = "/ade-test/tools/grok/grok";
 
 // ---------------------------------------------------------------------------
 // Hoisted mocks
@@ -3951,12 +3952,12 @@ describe("ptyService", () => {
       try {
         const { service, mockPty } = createHarness();
         const { sessionId } = await service.create(cursorLaunch("cursor-agent"));
-        const ready = () => mockPty._emitter.emit("data", "Cursor Agent\r\n→ Add a follow-up\r\n");
+        const ready = () => mockPty._emitter.emit("data", "\x1b[2J\x1b[HCursor Agent\r\n→ Add a follow-up\r\n");
         ready();
         const send = service.sendToSession({ sessionId, text: "recover cursor" });
         await vi.advanceTimersByTimeAsync(3000);
         await send;
-        mockPty._emitter.emit("data", "Not logged in. Run /login first.\r\n");
+        mockPty._emitter.emit("data", "Sign in with grok.com\r\n");
         await vi.advanceTimersByTimeAsync(200);
         const release = service.releaseSignInHold({ sessionId, action });
         const writes = () => vi.mocked(mockPty.write).mock.calls.filter(([text]) => text.includes("recover cursor"));
@@ -6267,7 +6268,7 @@ describe("ptyService", () => {
         const spawn = (loadPty.mock.results[0]?.value as any).spawn;
         expect(spawn).toHaveBeenCalledWith(
           "/bin/bash",
-          ["--noprofile", "--norc", "-lc", `${PINNED_CURSOR} --trust --model auto --resume cursor-chat-1`],
+          ["--noprofile", "--norc", "-lc", `${PINNED_GROK} --trust --no-alt-screen --permission-mode default -r cursor-chat-1`],
           expect.any(Object),
         );
         mockPty._emitter.emit("data", "Cursor Agent\nv2026.05.24\n→ Add a follow-up\n");
@@ -6321,7 +6322,7 @@ describe("ptyService", () => {
         const spawn = (loadPty.mock.results[0]?.value as any).spawn;
         expect(spawn).toHaveBeenCalledWith(
           "/bin/bash",
-          ["--noprofile", "--norc", "-lc", `${PINNED_CURSOR} --trust --model auto --resume cursor-chat-trust`],
+          ["--noprofile", "--norc", "-lc", `${PINNED_GROK} --trust --no-alt-screen --permission-mode default -r cursor-chat-trust`],
           expect.any(Object),
         );
         expect(mockPty.write).not.toHaveBeenCalled();
@@ -6697,7 +6698,7 @@ describe("ptyService", () => {
     it.each([
       ["claude", "Claude Code", "openai/gpt-5.4", BACKGROUND_UTILITY_CLAUDE_MODEL_ID],
       ["codex", "Codex session", "openai/gpt-5.4", BACKGROUND_UTILITY_CODEX_MODEL_ID],
-      ["cursor-cli", "Cursor Agent CLI", "openai/gpt-5.4", BACKGROUND_UTILITY_CURSOR_MODEL_ID],
+      ["cursor-cli", "Grok Build", "openai/gpt-5.4", BACKGROUND_UTILITY_CURSOR_MODEL_ID],
       ["droid", "Factory Droid CLI", "deepseek-v4.1-flash", "droid/deepseek-v4.1-flash"],
       ["opencode", "OpenCode CLI", "openai/gpt-5.4", "opencode/openai/gpt-5.4"],
     ] as const)("generates %s titles from the first submitted PTY write using the bound cwd", async (toolType, title, launchModel, expectedModel) => {

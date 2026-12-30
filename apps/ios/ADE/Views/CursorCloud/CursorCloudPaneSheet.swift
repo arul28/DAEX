@@ -39,7 +39,8 @@ struct CursorCloudPaneToolbarButton: View {
   private var syncService: SyncService { syncPublishes.service }
 
   var body: some View {
-    if syncService.activeProjectId != nil,
+    if Brand.grokBuildCloudVisible,
+       syncService.activeProjectId != nil,
        syncService.cursorCloudConnected,
        syncService.supportsRemoteAction("ai.cursorCloudFleet") {
       Button {

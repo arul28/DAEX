@@ -1,7 +1,13 @@
 import type { WhereScope } from "../whereScope";
 
 /** The account-wide native key is always the default credential. */
-export type NativeKeyProvider = "anthropic" | "openai" | "antigravity-gemini" | "copilot";
+export type NativeKeyProvider = "anthropic" | "openai" | "antigravity-gemini" | "copilot" | "xai";
+
+export const NATIVE_KEY_PROVIDERS: readonly NativeKeyProvider[] = ["anthropic", "openai", "antigravity-gemini", "copilot", "xai"];
+
+export function isNativeKeyProvider(value: unknown): value is NativeKeyProvider {
+  return typeof value === "string" && (NATIVE_KEY_PROVIDERS as readonly string[]).includes(value);
+}
 export type ProviderKeySettings = {
   /** Fallback for new chats on personal computers only. */
   useWhenSignedOut: boolean;
@@ -21,6 +27,7 @@ export function nativeKeyProvider(provider: string): NativeKeyProvider | null {
   if (provider === "claude") return "anthropic";
   if (provider === "codex") return "openai";
   if (provider === "copilot") return "copilot";
+  if (provider === "grok" || provider === "xai") return "xai";
   return provider === "antigravity" ? "antigravity-gemini" : null;
 }
 

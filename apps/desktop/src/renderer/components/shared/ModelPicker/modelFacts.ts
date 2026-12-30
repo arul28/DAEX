@@ -24,7 +24,7 @@ export const PROVIDER_LABELS: Partial<Record<ProviderFamily, string>> = {
   google: "Google",
   mistral: "Mistral",
   deepseek: "DeepSeek",
-  xai: "Grok",
+  xai: "Grok Build",
   groq: "Groq",
   together: "Together",
   openrouter: "OpenRouter",

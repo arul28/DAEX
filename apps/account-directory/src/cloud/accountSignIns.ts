@@ -168,7 +168,7 @@ async function readSignInItems(env: RelayEnv, authorization: string): Promise<{ 
   if (listed.ok) {
     const signInKeys = new Set(CLOUD_SIGN_INS.map((spec) => cloudSignInVaultKey(spec.id)));
     const apiStoreKeys = new Set<string>(["anthropic"]);
-    for (const provider of ["anthropic", "openai", "antigravity-gemini", "copilot"]) signInKeys.add(providerKeyMetadataKey(provider));
+    for (const provider of ["anthropic", "openai", "antigravity-gemini", "copilot", "xai"]) signInKeys.add(providerKeyMetadataKey(provider));
     for (const spec of CLOUD_SIGN_INS) {
       const rows = cloudKeyApiStoreRows(spec.id);
       if (rows) {

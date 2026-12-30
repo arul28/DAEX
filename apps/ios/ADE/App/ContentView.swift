@@ -527,7 +527,7 @@ private struct RootContentView: View, Equatable {
       // A share link or invite opened as a guest, the open shared lane, and
       // "<Owner> let you in"; reads the sharing directory on sign-in and foreground.
       .laneShareGuestHost()
-      .sheet(isPresented: syncService.bindings.cursorCloudPanePresented, onDismiss: { Self.rootSheetDismissed("cursor-cloud") }) {
+      .sheet(isPresented: Brand.grokBuildCloudVisible ? syncService.bindings.cursorCloudPanePresented : .constant(false), onDismiss: { Self.rootSheetDismissed("cursor-cloud") }) {
         CursorCloudPaneSheet(syncService: syncService)
           .environmentObject(syncService)
           .voiceCallPillOnTop()

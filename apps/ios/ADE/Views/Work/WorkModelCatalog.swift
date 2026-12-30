@@ -858,6 +858,7 @@ private func workCuratedModelCatalogGroups() -> [WorkModelCatalogGroup] {
     ]
   ))
 
+  if Brand.grokBuildCloudVisible {
   groups.append(WorkModelCatalogGroup(
     key: "cursor",
     displayName: "Cursor",
@@ -891,6 +892,7 @@ private func workCuratedModelCatalogGroups() -> [WorkModelCatalogGroup] {
       )
     ]
   ))
+  }
 
   groups.append(WorkModelCatalogGroup(
     key: "droid",
@@ -1043,11 +1045,22 @@ private func workCuratedModelCatalogGroups() -> [WorkModelCatalogGroup] {
 
 /// Curated catalog with the current live model injected when needed.
 func workModelCatalogGroups(currentModelId: String, currentProvider: String) -> [WorkModelCatalogGroup] {
-  injectCurrentWorkModelIfNeeded(
-    into: workCuratedModelCatalogGroups(),
-    currentModelId: currentModelId,
+  workHideCursorCloudCatalog(
+    injectCurrentWorkModelIfNeeded(
+      into: workCuratedModelCatalogGroups(),
+      currentModelId: currentModelId,
+      currentProvider: currentProvider
+    ),
     currentProvider: currentProvider
   )
+}
+
+private func workHideCursorCloudCatalog(
+  _ groups: [WorkModelCatalogGroup],
+  currentProvider: String
+) -> [WorkModelCatalogGroup] {
+  if Brand.grokBuildCloudVisible || currentProvider == "cursor" { return groups }
+  return groups.filter { $0.key != "cursor" }
 }
 
 /// Live host-driven catalog used by the mobile Work picker. The host decides
@@ -1063,6 +1076,7 @@ func workModelCatalogGroups(
 
   var groups: [WorkModelCatalogGroup] = []
   for groupKey in workModelGroupOrder {
+    if groupKey == "cursor" && !Brand.grokBuildCloudVisible && currentProvider != "cursor" { continue }
     let availableModels = availableModelsByProvider[groupKey] ?? []
     guard !availableModels.isEmpty else { continue }
 
@@ -1109,9 +1123,12 @@ func workModelCatalogGroups(
     groups.append(WorkModelCatalogGroup(key: groupKey, displayName: displayName, providers: providers))
   }
 
-  return injectCurrentWorkModelIfNeeded(
-    into: groups,
-    currentModelId: currentModelId,
+  return workHideCursorCloudCatalog(
+    injectCurrentWorkModelIfNeeded(
+      into: groups,
+      currentModelId: currentModelId,
+      currentProvider: currentProvider
+    ),
     currentProvider: currentProvider
   )
 }
@@ -1311,9 +1328,12 @@ func workModelCatalogGroups(
   }
   .filter { !$0.providers.isEmpty }
 
-  return injectCurrentWorkModelIfNeeded(
-    into: groups,
-    currentModelId: currentModelId,
+  return workHideCursorCloudCatalog(
+    injectCurrentWorkModelIfNeeded(
+      into: groups,
+      currentModelId: currentModelId,
+      currentProvider: currentProvider
+    ),
     currentProvider: currentProvider
   )
 }
@@ -1862,7 +1882,7 @@ private func workProviderDisplayName(
   case "factory": return "Droid Core"
   case "qwen": return "Qwen"
   case "moonshot", "moonshotai", "kimi": return "Kimi"
-  case "grok": return "Grok"
+  case "grok": return "Grok Build"
   case "copilot", "github-copilot": return "GitHub Copilot"
   case "devin": return "Devin"
   case "antigravity": return "Antigravity"

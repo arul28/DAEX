@@ -270,6 +270,17 @@ function extractTrackedCliPermissionMode(command: string, provider: TerminalResu
   }
 
   if (provider === "cursor") {
+    // Local Cursor terminals now launch the Grok Build CLI. Historical
+    // `cursor-agent` lines still parse with Cursor's own flags.
+    if (/^grok(?:\s|$)/i.test(normalized) || /(?:^|\s)--permission-mode(?:\s|=)/i.test(normalized)) {
+      const permission = extractCliFlagValue(normalized, "--permission-mode")?.toLowerCase();
+      if (permission === "bypasspermissions") return "full-auto";
+      if (permission === "auto") return "auto";
+      if (permission === "acceptedits") return "edit";
+      if (permission === "plan") return "plan";
+      if (permission === "default") return "default";
+      return "default";
+    }
     if (normalized.includes("--force") || normalized.includes("--yolo")) return "full-auto";
     if (normalized.includes("--mode plan") || normalized.includes("--plan")) return "plan";
     if (normalized.includes("--auto-review")) return "auto";
@@ -416,7 +427,7 @@ export function parseTrackedCliLaunchConfig(
     ?? extractCliFlagValue(normalized, "--model")
     // `-m` is the short `--model` for these CLIs (Codex and OpenCode too), so
     // a launch that used it records its model as well.
-    ?? (provider === "qwen" || provider === "kimi" || provider === "grok" || provider === "codex" || provider === "opencode"
+    ?? (provider === "qwen" || provider === "kimi" || provider === "grok" || provider === "cursor" || provider === "codex" || provider === "opencode"
       ? extractCliFlagValue(normalized, "-m")
       : null);
   const reasoningEffort = droidStringSetting(droidSettings, "reasoningEffort")
@@ -597,6 +608,7 @@ function parseProviderResumeTarget(provider: TerminalResumeProvider, command: st
   }
 
   if (provider === "cursor") {
+    if (/^grok(?:\s|$)/i.test(command.trim())) return parseAcpResumeTarget("grok", command);
     const match = command.match(/^cursor-agent\b.*?(?:--resume(?:=|\s+)([^\s]+)|--continue\b|\bresume\b)(?:\s|$)/i);
     if (!match) return undefined;
     if (match[1] == null) return null;
@@ -723,7 +735,12 @@ export function parseTrackedCliResumeCommand(
 
   const command = stripLeadingEnvAssignments(normalized);
   const cmdTool = toolFromCommand(command);
-  const provider = cmdTool ? providerFromTool(cmdTool) : providerFromTool(preferredTool);
+  const preferredProvider = providerFromTool(preferredTool);
+  const cmdProvider = cmdTool ? providerFromTool(cmdTool) : null;
+  // A Cursor terminal now resumes on the Grok Build CLI; keep the session's provider.
+  const provider = preferredProvider === "cursor" && cmdProvider === "grok"
+    ? "cursor"
+    : (cmdProvider ?? preferredProvider);
   if (!provider) return null;
 
   const target = parseProviderResumeTarget(provider, command);

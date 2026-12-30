@@ -126,7 +126,7 @@ enum SpendCapProviders {
     Row(id: "muse", label: "Muse", dollars: false, windows: ["five_hour", "weekly"]),
     Row(id: "qwen", label: "Qwen", dollars: true, windows: []),
     Row(id: "kimi", label: "Kimi", dollars: true, windows: ["five_hour", "weekly"]),
-    Row(id: "grok", label: "Grok", dollars: true, windows: ["weekly", "monthly"]),
+    Row(id: "grok", label: "Grok Build", dollars: true, windows: ["weekly", "monthly"]),
     Row(id: "copilot", label: "Copilot", dollars: false, windows: ["monthly"]),
     Row(id: "devin", label: "Devin", dollars: false, windows: []),
     Row(id: "antigravity", label: "Antigravity", dollars: true, windows: []),

@@ -500,7 +500,7 @@ func workHarnessPresetBodyLabel(_ harness: String) -> String {
   case "pi": return "Pi"
   case "qwen": return "Qwen Code"
   case "kimi": return "Kimi"
-  case "grok": return "Grok"
+  case "grok": return "Grok Build"
   case "copilot": return "GitHub Copilot"
   case "cursor": return "Cursor"
   default: return harness.isEmpty ? "Custom" : harness
@@ -524,7 +524,7 @@ func providerLabel(_ provider: String) -> String {
   case "qwen": return "Qwen"
   case "kimi": return "Kimi"
   case "deepseek": return "DeepSeek"
-  case "grok": return "Grok"
+  case "grok": return "Grok Build"
   case "copilot": return "GitHub Copilot"
   case "devin": return "Devin"
   case "antigravity": return "Antigravity"

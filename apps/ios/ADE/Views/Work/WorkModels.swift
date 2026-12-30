@@ -648,7 +648,7 @@ func workChatSurfaceProviderName(_ source: String?) -> String {
   case "muse": return "Muse"
   case "qwen": return "Qwen"
   case "kimi", "moonshot": return "Kimi"
-  case "grok", "xai": return "Grok"
+  case "grok", "xai": return "Grok Build"
   case "copilot", "github-copilot": return "Copilot"
   case "ade": return Brand.name
   default:
@@ -1049,7 +1049,7 @@ struct WorkActiveSendCapability: Equatable {
     // before that change rejects an inline send for them, and no host feature
     // flag tells the phone which brain it has yet.
     case "grok":
-      return WorkActiveSendCapability(modes: [.queue], agentLabel: "Grok", interruptContinues: false)
+      return WorkActiveSendCapability(modes: [.queue], agentLabel: "Grok Build", interruptContinues: false)
     case "antigravity":
       return WorkActiveSendCapability(modes: [.inline, .queue], agentLabel: "Antigravity", interruptContinues: false)
     default:
@@ -1092,7 +1092,7 @@ struct WorkActiveSendCapability: Equatable {
       return WorkActiveSendCapability(modes: [.queue, .interrupt], agentLabel: "Kimi", interruptContinues: true)
     // `_x.ai/interject`, text only. No interrupt yet (checked on Kimi only).
     case "grok":
-      return WorkActiveSendCapability(modes: [.inline, .queue], agentLabel: "Grok", interruptContinues: false, inlineCarriesAttachments: false)
+      return WorkActiveSendCapability(modes: [.inline, .queue], agentLabel: "Grok Build", interruptContinues: false, inlineCarriesAttachments: false)
     case "copilot":
       return WorkActiveSendCapability(modes: all, agentLabel: "GitHub Copilot", interruptContinues: true)
     // A concurrent `session/prompt` folded into the running turn.

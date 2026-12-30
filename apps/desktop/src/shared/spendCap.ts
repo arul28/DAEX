@@ -178,7 +178,7 @@ export const SPEND_CAP_PROVIDERS: readonly SpendCapProviderRow[] = [
   },
   {
     provider: "grok",
-    label: "Grok",
+    label: "Grok Build",
     chat: { dollars: "provider", percentWindows: ["weekly", "monthly"] },
     cli: { dollars: "none", percentWindows: ["weekly", "monthly"], why: CLI_NO_DOLLARS },
   },

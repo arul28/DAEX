@@ -1014,7 +1014,7 @@ enum WorkModelMentionDetector {
     "muse": "Muse Code",
     "qwen": "Qwen Code",
     "kimi": "Kimi",
-    "grok": "Grok",
+    "grok": "Grok Build",
     "copilot": "Copilot",
     "antigravity": "Antigravity",
     "devin": "Devin",

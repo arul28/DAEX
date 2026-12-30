@@ -876,6 +876,7 @@ import { showToast } from "../app/toast/toastStore";
 import { navigateToAppTarget, navigateUrlInAdeBrowser, openExternalUrl } from "../../lib/openExternal";
 import { isAddressedToThisDesktop } from "../../lib/desktopClient";
 import { openCloudAgentsPanel } from "../../lib/cloudAgentsEvents";
+import { GROK_BUILD_CLOUD_VISIBLE } from "../../../shared/grokBuildCloud";
 import {
   DEVIN_CLOUD_DEFAULT_VERSION,
   devinCloudVersionLabel,
@@ -11448,7 +11449,7 @@ function AgentChatPaneContent({
   // Match Linear's entry-point gate: a verified Cursor connection is the only
   // signal that may expose cloud controls. Runtime discovery alone can be true
   // for an installed CLI with no Cursor API key.
-  const cursorCloudApiAvailable = providerConnections?.cursor?.authAvailable === true;
+  const cursorCloudApiAvailable = GROK_BUILD_CLOUD_VISIBLE && providerConnections?.cursor?.authAvailable === true;
   const cursorCloudPanelAvailable = Boolean(laneId)
     && cursorCloudApiAvailable;
   // Match Linear's entry-point gate: once Cursor is connected, the composer can

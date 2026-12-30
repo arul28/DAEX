@@ -29,11 +29,13 @@ function CloudKeyPanel({ keys, onChanged }: CloudProviderKeysProps) {
     refreshConnectionPreferences();
     onChanged?.();
   });
-  const suggestion = useKeySuggestion(keys, keys.provider, DAEX_CLOUD_WHERE_KEY);
+  const harness = keys.provider === "grok" ? null : keys.provider;
+  const suggestion = useKeySuggestion(keys, harness ?? "claude", DAEX_CLOUD_WHERE_KEY);
+  if (!harness) return null;
   return (
     <ProviderPanel title={keys.provider === "antigravity" ? `${BRAND.CLOUD_NAME} API key` : `${BRAND.CLOUD_NAME} API keys`}
       bodyStyle={{ gap: 10 }} actions={<AddApiKeyButton keys={keys} offered={suggestion.shown} onOpen={sheet.open} />}>
-      <CloudKeyRows harness={keys.provider} native={{ keys, sheet, suggestion }} />
+      <CloudKeyRows harness={harness} native={{ keys, sheet, suggestion }} />
       {sheet.element}
     </ProviderPanel>
   );

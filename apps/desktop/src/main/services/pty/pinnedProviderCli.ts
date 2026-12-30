@@ -25,7 +25,7 @@ import { resolveAcpExecutable } from "../ai/acpExecutables";
 import { resolveDroidExecutable } from "../ai/droidExecutable";
 import { resolvePiInstallation } from "../ai/piInstallation";
 import { ensureMuseBinary, museBinaryBlocker, resolveMuseExecutable } from "../ai/museExecutable";
-import { pinnedToolBlocker, resolvePinnedCursorAgentCli } from "../ai/pinnedProviderTools";
+import { pinnedToolBlocker } from "../ai/pinnedProviderTools";
 import { isExecutableFile } from "../ai/cliExecutableResolver";
 import { resolveOpenCodeBinaryPath } from "../opencode/openCodeBinaryManager";
 import { BRAND } from "../../../shared/brand";
@@ -107,11 +107,6 @@ function piCli(): PinnedProviderCli | null {
   return { provider: "pi", command: node.entryPath, leadingArgs: [script], env: pinnedToolSelfUpdateEnv(terminalSpec("pi").selfUpdateTool) };
 }
 
-function cursorCli(): PinnedProviderCli | null {
-  const pinned = resolvePinnedCursorAgentCli();
-  return pinned ? { provider: "cursor", command: pinned.command, leadingArgs: pinned.leadingArgs, env: pinned.env } : null;
-}
-
 const PROVIDER_CLIS: Readonly<Record<PinnedCliProvider, ProviderCliSpec>> = {
   claude: {
     label: terminalSpec("claude").label,
@@ -140,11 +135,14 @@ const PROVIDER_CLIS: Readonly<Record<PinnedCliProvider, ProviderCliSpec>> = {
     resolve: () => acpCli("copilot", terminalSpec("copilot").selfUpdateTool),
   },
   cursor: {
-    label: terminalSpec("cursor").label,
-    // `agent` is the legacy name of the same launcher.
-    binaries: terminalSpec("cursor").binaries,
-    tools: terminalSpec("cursor").tools,
-    resolve: cursorCli,
+    // Local Cursor terminals run the unified Grok Build CLI. Cloud chats stay on the SDK.
+    label: terminalSpec("grok").label,
+    binaries: terminalSpec("grok").binaries,
+    tools: terminalSpec("grok").tools,
+    resolve: () => {
+      const grok = acpCli("grok", terminalSpec("grok").selfUpdateTool, [...(terminalSpec("grok").selfUpdateArgs ?? [])]);
+      return grok ? { ...grok, provider: "cursor" } : null;
+    },
   },
   droid: {
     label: terminalSpec("droid").label,
@@ -230,7 +228,7 @@ export function pinnedCliProviderForToolType(toolType: TerminalToolType | null |
       return "opencode";
     case "cursor":
     case "cursor-cli":
-      return "cursor";
+      return "grok";
     case "droid":
     case "droid-chat":
       return "droid";

@@ -100,7 +100,7 @@ const PROVIDER_LABELS: Record<string, string> = {
   muse: PROVIDER_DISPLAY_NAME.muse,
   qwen: "Qwen",
   kimi: "Kimi",
-  grok: "Grok",
+  grok: "Grok Build",
   copilot: "Copilot",
 };
 
