@@ -4,6 +4,9 @@ Make a polished video of real DAEX UI doing scripted work, for a launch, a
 feature, or a PR. The launch ad (`src/videos/LaunchAd.tsx`) is the first video
 made with it.
 
+Promo videos for this batch use the shared kit in `src/promo/kit`. Read
+[PROMO_GUIDE.md](PROMO_GUIDE.md) before capturing or rendering one.
+
 Three sources, one composition:
 
 1. **Real footage** (`public/footage/`): screen recordings of real machines,
