@@ -4,6 +4,7 @@ import { isPathInside, pathsEqual } from "../../desktop/src/main/services/shared
 import "../../desktop/src/shared/envAliasesInit";
 import { disposeWorkspaceTarget } from "./services/account/workspaceLifetime";
 import "../../desktop/src/main/services/git/inheritedGitEnvInit";
+import { persistedChatIsResting } from "../../desktop/src/main/services/sessions/restingChat";
 import { describeDaexEnvAliasConflicts, takeDaexEnvAliasConflicts } from "../../desktop/src/shared/envAliases";
 import "./lib/packagedRuntimeFlag";
 import type { PasswordService } from "./services/passwords/passwordService";
@@ -1785,11 +1786,14 @@ export async function createAdeRuntime(args: {
     // constructed further down. Without this the brain — which owns phone sync,
     // remote commands and the PR-merge poller in a normal install — would
     // settle chats mid-turn.
+    let liveWorkChats: () => string[] = () => [];
+    let activeWatchChats: () => string[] = () => [];
     const lateSettle = createLateBoundSettle();
     const sessionService = createSessionService({
       db,
       logger,
       checkSettle: lateSettle.checkSettle,
+      activeWatchSessionIds: () => [...liveWorkChats(), ...activeWatchChats()],
       onRemoteSettleWrite: lateSettle.onRemoteSettleWrite,
       listSubagentLinks: lateSettle.listSubagentLinks,
       // Read at call time: the automation service is built later.
@@ -1872,7 +1876,7 @@ export async function createAdeRuntime(args: {
         logger.warn("sessions.closed_stranded_running", { ...stranded, reason });
       }
       const reconciledSessions = sessionService.reconcileStaleRunningSessions({
-        status: "detached",
+        isRestingChat: ({ id }) => persistedChatIsResting(paths.chatSessionsDir, id, logger),
         // A crashed brain's rows close now, not after the 2-minute grace, so
         // the restart sweep (3 s after start) continues its chats.
         ...processRegistry.staleSessionOwnerScope(),
@@ -4784,6 +4788,7 @@ export async function createAdeRuntime(args: {
       }
     }
     agentChatServiceHolder.current = agentChatService;
+    liveWorkChats = () => agentChatService?.listLiveWorkChatIds?.() ?? [];
     savedEditsReady = true;
     if (agentChatService) {
       // The headless chat service (no agent runtime) has neither: it runs no
@@ -5917,6 +5922,8 @@ export async function createAdeRuntime(args: {
         },
       })
       : null;
+    activeWatchChats = () => (terminalWatchService?.listWatches() ?? [])
+      .filter((watch) => watch.status === "active").map((watch) => watch.chatSessionId);
     if (terminalWatchService) teardown.push(() => terminalWatchService.dispose());
 
     // A chat's own `gh pr create` / `gh pr merge` links that PR to the chat.

@@ -2,10 +2,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { TerminalSessionSummary } from "../../../shared/types";
+import type { AgentChatSessionSummary, TerminalSessionSummary } from "../../../shared/types";
+import { RESTART_RESUME_MAX_AGE_MS } from "../../../shared/chatAutoResume";
+import { nestedSubagentMark } from "../../../shared/sessionSpawnNesting";
 import type { AdeDb } from "../state/kvDb";
 import { openFreshKvDb } from "../../../test/freshKvDb";
 import { createDefaultLeadConfig } from "../../../shared/lead";
+import { persistedChatIsResting } from "./restingChat";
 import { createSessionService } from "./sessionService";
 import { listSessionsWithChatProjection } from "./chatSessionProjection";
 import { createSettleLifecycleWriter } from "./settleLifecycleWriter";
@@ -366,7 +369,7 @@ describe("settle race matrix", () => {
     while (disposers.length) await disposers.pop()?.();
   });
 
-  async function fixture() {
+  async function fixture(activeWatchSessionIds?: () => string[]) {
     const projectRoot = makeProjectRoot("ade-settle-race-");
     const db = await openFreshKvDb(path.join(projectRoot, ".ade", "ade.db"), createLogger() as any);
     disposers.push(async () => db.close());
@@ -380,6 +383,7 @@ describe("settle race matrix", () => {
     const subagentsOf = new Map<string, string[]>();
     const service = createSessionService({
       db,
+      activeWatchSessionIds,
       listSubagentLinks: async (parentIds) => parentIds.flatMap((parentSessionId) =>
         (subagentsOf.get(parentSessionId) ?? []).map((sessionId) => ({ sessionId, parentSessionId }))),
       onRemoteSettleWrite: (args) => { remoteWrites.push(args); },
@@ -586,6 +590,130 @@ describe("settle race matrix", () => {
     expect(service.reopenSettledLeads(() => true)).toBe(1);
     expect(raw()).toEqual({ settled_at: null, snoozed_until: null });
     expect(service.get("other")?.settledAt).toBeTruthy();
+  });
+
+  it("rescues a rolled-up middle generation without spending a history slot or counting it twice", async () => {
+    let waiting = false;
+    const { service, db, create } = await fixture(() => waiting ? ["middle"] : []);
+    create("parent");
+    create("middle");
+    create("z-grandchild");
+    const lineage = [
+      { sessionId: "zz-great", orchestrationParentSessionId: "z-grandchild", spawnKind: "subagent" },
+      { sessionId: "parent", orchestrationParentSessionId: null, spawnKind: null },
+      { sessionId: "middle", orchestrationParentSessionId: "parent", spawnKind: "subagent" },
+      { sessionId: "z-grandchild", orchestrationParentSessionId: "middle", spawnKind: "subagent" },
+    ] as const;
+    service.upsertSpawnLineage(lineage.slice(1).map((link) => ({ ...link, isHidden: false })));
+    db.run("update terminal_sessions set status = 'detached' where id = 'middle'");
+    expect(await service.settleSession("parent")).toBe(true);
+    const history = { limit: 1, includeArchived: false, excludeSettledSubagents: true, rollUpFinishedSubagents: true };
+    const read = (rescueParents?: boolean) => listSessionsWithChatProjection({
+      sessionService: service,
+      agentChatService: {
+        listSessions: async (_, options) => lineage.filter((link) =>
+          options?.sessionIds?.includes(link.sessionId)) as AgentChatSessionSummary[],
+        getHiddenChatMarker: async () => null,
+        getSessionSummary: async () => null,
+      },
+      logger: createLogger() as any,
+    }, { ...history, workPage: { rescueParents } });
+    expect((await read()).map((row) => row.id)).toEqual(["z-grandchild"]);
+    const rows = await read(true);
+    expect(rows.map((row) => row.id)).toEqual(["z-grandchild", "middle", "parent"]);
+    expect(rows.slice(1).every((row) => row.rescuedSubagentParent)).toBe(true);
+    expect(rows[2]!.settledSubagentCount).toBeUndefined();
+    expect(rows[2]!.rolledUpSubagentCount).toBe(1);
+    expect(nestedSubagentMark(rows.slice(0, 2), Date.now(), undefined, 1)?.count).toBe(2);
+    expect(nestedSubagentMark([rows[0]!], Date.now(), 1, 1)?.count).toBe(3);
+    waiting = true;
+    expect(service.get("middle")?.rolledUpSubagent).toBeUndefined();
+    expect(service.get("parent")?.rolledUpSubagentCount).toBeUndefined();
+    expect(service.list({ ...history, limit: 50 }).map((row) => row.id)).toContain("middle");
+    const live = await read(true);
+    expect(live[1]!.rolledUpSubagent).toBeUndefined();
+    expect(live[2]!.rolledUpSubagentCount).toBeUndefined();
+    waiting = false;
+    expect(nestedSubagentMark(rows.slice(0, 2), Date.now(), rows[2]!.settledSubagentCount)?.count).toBe(2);
+    const workIds = () => service.list({ ...history, limit: 50 }).map((row) => row.id);
+    expect(workIds()).not.toContain("middle");
+    expect(await service.settleSession("z-grandchild")).toBe(true);
+    const legacy = service.list({ ...history, limit: 50, rollUpFinishedSubagents: false });
+    expect(legacy.map((row) => row.id)).toContain("middle");
+    expect(legacy.find((row) => row.id === "parent")?.rolledUpSubagentCount).toBeUndefined();
+    const root = service.list({ ...history, limit: 50 }).find((row) => row.id === "parent")!;
+    expect(root).toMatchObject({ settledSubagentCount: 1, rolledUpSubagentCount: 1 });
+    const detail = service.get("parent")!;
+    expect(detail.settledSubagentCount).toBe(legacy.find((row) => row.id === "parent")?.settledSubagentCount);
+    expect(detail.compactSettledSubagentCount).toBe(root.settledSubagentCount);
+    expect(nestedSubagentMark([], Date.now(), root.settledSubagentCount, root.rolledUpSubagentCount)?.count).toBe(2);
+    create("zz-great");
+    service.upsertSpawnLineage([{ ...lineage[0], isHidden: false }]);
+    const deep = await read(true);
+    expect(deep.map((row) => row.id)).toEqual(["zz-great", "z-grandchild", "middle", "parent"]);
+    expect(deep[3]).toMatchObject({ settledSubagentCount: 1, rolledUpSubagentCount: 1 });
+    expect(nestedSubagentMark(deep.slice(0, 3), Date.now(), deep[3]!.settledSubagentCount, deep[3]!.rolledUpSubagentCount)?.count).toBe(3);
+    service.deleteSession("zz-great");
+    await service.unsettleSession("z-grandchild");
+    expect(service.list({ ...history, limit: 50, laneId: "lane-1" }).map((row) => row.id)).toContain("middle");
+    db.setJson("agent-chat:scheduled-work:v1", { schedules: [{ sessionId: "middle", status: "scheduled" }] });
+    expect(workIds()).toContain("middle");
+    expect(service.get("parent")?.rolledUpSubagentCount).toBeUndefined();
+    db.setJson("agent-chat:scheduled-work:v1", { schedules: [] });
+    db.run("insert into chat_event_waits values ('wait','project-1','middle','event','ready','2099-01-01',1,'{}')");
+    expect(workIds()).toContain("middle");
+    db.run("update chat_event_waits set status = 'done'");
+    db.run("insert into pull_request_chat_watches(id,project_id,pr_id,session_id,mode,armed_by,state_json,started_at,updated_at) values ('watch','project-1','pr','middle','watch','user','{}','now','now')");
+    expect(workIds()).toContain("middle");
+    db.run("update pull_request_chat_watches set stopped_at = 'now'");
+    expect(workIds()).not.toContain("middle");
+    const changes: string[] = [];
+    const stop = service.onChanged(({ sessionId }) => changes.push(sessionId));
+    service.reopen("middle");
+    expect(changes).toContain("parent");
+    changes.length = 0;
+    service.end({ sessionId: "middle", status: "completed", exitCode: 0, endedAt: new Date().toISOString() });
+    expect(changes).toContain("parent");
+    stop();
+    db.run("update terminal_sessions set tool_type = 'shell', chat_session_id = 'parent', status = 'disposed' where id = 'session-1'");
+    expect(workIds()).not.toContain("session-1");
+    expect(service.list({ chatSessionId: "parent", excludeSettledSubagents: true }).map((row) => row.id)).toContain("session-1");
+    db.run("update terminal_sessions set pinned = 1 where id in ('session-1', 'middle')");
+    expect(workIds()).toEqual(expect.arrayContaining(["session-1", "middle"]));
+  });
+
+  it("completes only chats resting strictly beyond the crash recovery window", async () => {
+    const { service, db } = await fixture();
+    const now = Date.now();
+    const boundary = now - RESTART_RESUME_MAX_AGE_MS;
+    for (const toolType of ["codex-chat", "claude-chat", "shell", "codex", "other"] as const) {
+      service.create({
+        sessionId: toolType, laneId: "lane-1", ptyId: null, tracked: true, title: toolType, toolType,
+        startedAt: new Date(boundary - 1).toISOString(), transcriptPath: "/tmp/resting.jsonl",
+      });
+    }
+    db.run("update terminal_sessions set last_output_at = ? where id = 'claude-chat'", [new Date(boundary).toISOString()]);
+    db.run("update terminal_sessions set resume_command = 'chat:codex' where id = 'other'");
+    const dir = makeProjectRoot();
+    disposers.push(async () => fs.rmSync(dir, { recursive: true, force: true }));
+    for (const sessionId of ["session-1", "codex-chat", "other", "claude-chat"]) {
+      fs.writeFileSync(path.join(dir, sessionId + ".json"), JSON.stringify({
+        version: 2, sessionId, provider: "codex", updatedAt: new Date(now).toISOString(),
+        laneId: "lane-1", model: "gpt-5.5", idleSinceAt: null,
+        turnState: sessionId === "session-1" ? undefined : sessionId === "codex-chat" ? "running" : "resting",
+      }));
+    }
+    service.reconcileStaleRunningSessions({
+      endedAt: new Date(now).toISOString(),
+      isRestingChat: ({ id }) => persistedChatIsResting(dir, id),
+    });
+    expect(service.get("other")?.status).toBe("completed");
+    expect(service.get("codex-chat")?.status).toBe("detached");
+    expect(service.get("session-1")?.status).toBe("detached");
+    service.reopen("other");
+    service.reconcileStaleRunningSessions({ endedAt: new Date(now).toISOString() });
+    expect(service.get("other")?.status).toBe("detached");
+    for (const id of ["shell", "codex", "claude-chat"]) expect(service.get(id)?.status).toBe("detached");
   });
 
   it("does not settle a session whose check refused", async () => {

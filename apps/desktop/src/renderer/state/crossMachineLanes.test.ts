@@ -1210,6 +1210,16 @@ describe("a change of another machine's sessions that names none (ADE Web's sync
     changed({ sessionId: "nested-lead", reason: "meta-updated" });
     await vi.advanceTimersByTimeAsync(500);
     expect(listReads).toEqual(["target-studio", "target-studio", "target-studio"]);
+
+    // A rescued middle parent becomes a regular row when it resumes.
+    slice.sessions.push({ ...remoteRow, settledAt: null, pinned: false, rolledUpSubagent: true });
+    remoteRow = { ...remoteRow, settledAt: null, pinned: false, status: "running" };
+    changed({ sessionId: "nested-lead", reason: "meta-updated" });
+    await vi.advanceTimersByTimeAsync(500);
+    expect(listReads).toHaveLength(4);
+    changed({ sessionId: "nested-lead", reason: "deleted" });
+    await vi.advanceTimersByTimeAsync(500);
+    expect(listReads).toHaveLength(5);
     feeds.disposeSessionFeeds();
   });
 

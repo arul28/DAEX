@@ -631,17 +631,23 @@ export type TerminalSessionSummary = {
   /**
    * Host-computed count of settled same-lane nested subagents (including
    * grandchildren flattened to this root parent, stopping below any non-root
-   * DAEX Lead) when a compact session list omits settled nested subagents
+   * DAEX Lead) when a compact session list omits these nested subagents
    * (`excludeSettledSubagents: true`). Absent on older hosts or when 0.
    */
   settledSubagentCount?: number;
+  /** Quietly finished, unsettled children omitted from the Work roster. */
+  rolledUpSubagentCount?: number;
+  /** Detail reads retain the legacy settled count for clients without finished roll-up. */
+  compactSettledSubagentCount?: number;
   /**
-   * True when this settled parent row was pulled into a capped Work page only
+   * True when this parent row was pulled into a capped Work page only
    * to keep an active/in-page subagent nested (`rescueTruncatedSubagentParents`).
    * Excluded from keyset cursor calculation so "Show older settled" resumes
    * from the true page boundary rather than skipping intermediate history.
    */
   rescuedSubagentParent?: boolean;
+  /** Finished child included in the host badge even when rescued for its own children. */
+  rolledUpSubagent?: boolean;
   /** The chat's side chat (`shared/sideChat.ts`), while it has one. Drives the session card's side-chat mark. */
   sideChatSessionId?: string;
   /** How far that side chat is behind the chat (`AgentChatSessionSummary.sideChatTurnsBehind`). */
@@ -782,6 +788,12 @@ export type HiddenChatMarker = Pick<TerminalSessionSummary, "identityKey" | "bot
 export function hiddenChatMarker(chat: HiddenChatMarker): HiddenChatMarker | null {
   if (chat.identityKey) return { identityKey: chat.identityKey, ...(chat.botId ? { botId: chat.botId } : {}) };
   return chat.sideChatParentSessionId ? { sideChatParentSessionId: chat.sideChatParentSessionId } : null;
+}
+
+/** Match Work's compact list when applying an individual terminal update. */
+export function isDisposedWorkShell(row: TerminalSessionSummary): boolean {
+  return row.toolType === "shell" && row.status === "disposed" && Boolean(row.chatSessionId?.trim())
+    && !row.pinned && row.attentionRequestedAt == null && row.attentionSource !== "provider_structured";
 }
 
 /**
@@ -1436,12 +1448,14 @@ export type ListSessionsArgs = {
    */
   settledLimit?: number;
   /**
-   * Exclude settled same-lane nested subagents of non-archived parent chats
-   * from the settled slice (stamping `settledSubagentCount` on each returned
-   * root parent instead). Ignored when `laneId` or `chatSessionId` is set, and
-   * ignored by older brains.
+   * Exclude settled
+   * same-lane subagents of non-archived parent chats. The host reports
+   * `settledSubagentCount` on each returned root parent. Ignored when
+   * `laneId` or `chatSessionId` is set, and ignored by older brains.
    */
   excludeSettledSubagents?: boolean;
+  /** Also omit quiet finished children and disposed attached shells on compact Work lists. */
+  rollUpFinishedSubagents?: boolean;
   /**
    * Return only settled rows (used for progressive "Load older settled" paging
    * without re-reading unsettled rows).
@@ -1453,9 +1467,9 @@ export type ListSessionsArgs = {
    */
   settledBefore?: SettledSessionCursor;
   /** Browse the whole Work roster independently of the activity-ranked first
-   * page. An empty object starts at the newest creation. The last wire row
+   * page. An empty object starts at the newest creation. The last non-rescued row
    * supplies the exclusive cursor, even if the client already has that row. */
-  workPage?: { before?: { startedAt: string; id: string } };
+  workPage?: { before?: { startedAt: string; id: string }; rescueParents?: boolean };
 };
 
 /**
