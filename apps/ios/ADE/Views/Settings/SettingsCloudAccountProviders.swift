@@ -935,7 +935,7 @@ private struct SettingsCloudProviderRow: View {
   }
 
   @ViewBuilder var body: some View {
-    if takesOptionalKey, !saved, !editing, let signIn, !vaultUnknown {
+    if takesOptionalKey, !saved, !editing, signIn != nil, !vaultUnknown {
       // Nothing saved: one compact row with its one action.
       ADESettingsRow(title: title, hint: line) {
         Button(isCopilot ? "Add token" : "Add API key") { editing = true }
