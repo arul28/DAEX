@@ -20,10 +20,11 @@ export async function readWorkHistoryPage({
   const overlap: TerminalSessionSummary[] = [];
   for (let i = 0; i < MAX_READS; i++) {
     const page = await read({
-      limit: PAGE_SIZE, includeArchived: false, excludeSettledSubagents: true,
-      workPage: cursor ? { before: cursor } : {},
+      limit: PAGE_SIZE, includeArchived: false, excludeSettledSubagents: true, rollUpFinishedSubagents: true,
+      workPage: { rescueParents: true, ...(cursor ? { before: cursor } : {}) },
     });
-    const last = page.at(-1);
+    const rawPage = page.filter((row) => !row.rescuedSubagentParent);
+    const last = rawPage.at(-1);
     // Older hosts ignore workPage and can send the same first page forever.
     if (!last || (cursor && (last.startedAt > cursor.startedAt
       || (last.startedAt === cursor.startedAt && last.id >= cursor.id)))) {
@@ -34,7 +35,7 @@ export async function readWorkHistoryPage({
     for (const row of page) {
       if (!row.archivedAt) (knownIds.has(row.id) ? overlap : rows).push(row);
     }
-    if (page.length < PAGE_SIZE) return { rows, overlap, next: null };
+    if (rawPage.length < PAGE_SIZE) return { rows, overlap, next: null };
     if (rows.length) return { rows, overlap, next: cursor };
   }
   return { rows: [], overlap, next: cursor };

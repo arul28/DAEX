@@ -148,9 +148,12 @@ function patchSessions(
     }
     const next = replaced.get(session.id);
     if (next) {
+      if (session.rolledUpSubagent || next.rolledUpSubagent
+        || session.rolledUpSubagentCount !== next.rolledUpSubagentCount) needsListRead = true;
       sessions.push(next);
     } else if (
-      (session.settledSubagentCount ?? 0) > 0
+      session.rolledUpSubagent || (session.rolledUpSubagentCount ?? 0) > 0
+      || (session.settledSubagentCount ?? 0) > 0
       || (session.spawnKind === "subagent" && Boolean(session.settledAt))
     ) {
       // Removing a parent with rolled-up settled children (or a settled subagent)
@@ -204,7 +207,7 @@ export function createSessionFeeds(deps: SessionFeedDeps): SessionFeeds {
    * nested Lead, or promoted to a pinned Lead). A list that returns it takes it off.
    */
   const unlistedChatEligibilityKey = (chat: TerminalSessionSummary): string =>
-    `${chat.settledAt ?? ""}|${chat.pinned ? 1 : 0}|${chat.lead ? 1 : 0}`;
+    `${chat.settledAt ?? ""}|${chat.rolledUpSubagent ? 1 : 0}|${chat.pinned ? 1 : 0}|${chat.lead ? 1 : 0}`;
   const unlistedChatsByMachineId = new Map<string, { asked: Map<string, string>; hidden: Map<string, string> }>();
   const unlistedChatsOf = (machineId: string) => {
     let entry = unlistedChatsByMachineId.get(machineId);

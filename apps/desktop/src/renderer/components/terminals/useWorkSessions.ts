@@ -3977,7 +3977,8 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       ?? olderLocalRowsRef.current.get(id)
     );
     const removalNeedsListRefresh = (row: TerminalSessionSummary | undefined): boolean => Boolean(
-      row && ((row.settledSubagentCount ?? 0) > 0 || (row.spawnKind === "subagent" && Boolean(row.settledAt))),
+      row && (row.rolledUpSubagent || (row.rolledUpSubagentCount ?? 0) > 0
+        || (row.settledSubagentCount ?? 0) > 0 || (row.spawnKind === "subagent" && Boolean(row.settledAt))),
     );
 
     const unsubscribe = window.ade.sessions.onChanged((event) => {
@@ -4043,7 +4044,8 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
               }
               return;
             }
-            const settledTransitionOnSubagent = Boolean(
+            const refreshAncestors = fresh.rolledUpSubagent || previous?.rolledUpSubagent
+              || fresh.rolledUpSubagentCount !== previous?.rolledUpSubagentCount || Boolean(
               (fresh.spawnKind === "subagent" || previous?.spawnKind === "subagent")
               && Boolean(fresh.settledAt) !== Boolean(previous?.settledAt),
             );
@@ -4054,7 +4056,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
             updateRetainedRow(changedId, decorated);
             patchSessionListCacheRow(hostPin, fresh);
             setHostSessions((prev) => reconcileRowsById(prev, upsertSessionByStartedAt(prev, decorated)));
-            if (settledTransitionOnSubagent) {
+            if (refreshAncestors) {
               markSessionListDirtyOrRefresh(80);
             }
           })
@@ -5086,7 +5088,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         } else if (cursor) {
           const page = await read({
             limit: LOCAL_SETTLED_PAGE_SIZE, settledLimit: LOCAL_SETTLED_PAGE_SIZE,
-            includeArchived: false, excludeSettledSubagents: true, settledOnly: true, settledBefore: cursor,
+            includeArchived: false, excludeSettledSubagents: true, rollUpFinishedSubagents: true, settledOnly: true, settledBefore: cursor,
           });
           if (!stillCurrent()) return;
           rows = page.filter((row) => !row.archivedAt && Boolean(row.settledAt));

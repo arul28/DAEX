@@ -10,6 +10,7 @@ import {
   installRealTranscriptParser,
   mockState,
   respondWithSession,
+  readPersistedChatState,
   tmpRoot,
 } from "./agentChatService.testHarness";
 import { createStorageSendHold, HELD_SEND_LIMIT_MS } from "./chatStorageWait";
@@ -60,6 +61,8 @@ async function sendWhoseStartNeverAnswers(service: ChatService, sessionId: strin
   });
   await service.sendMessage({ sessionId, text: "Start the work." });
   expect((await service.getSessionSummary(sessionId))?.turnAcceptedAt).toBeTruthy();
+  expect(readPersistedChatState(sessionId).turnState).toBe("running");
+  expect(service.listLiveWorkChatIds()).toContain(sessionId);
   return { release: gate.release, failSetup };
 }
 
@@ -788,6 +791,8 @@ describe("Codex receipt recovery for opening and queued messages", () => {
       expect(events.some((event) => event.event.type === "status" && event.event.turnId === "turn-1")).toBe(true);
     });
 
+    expect(readPersistedChatState(session.id).turnState).toBe("running");
+    expect(readPersistedChatState(session.id).openTurn).toBeUndefined();
     if (stop) await service.interrupt({ sessionId: session.id });
     for (const frame of frames) {
       mockState.emitCodexPayload({ method: frame.method, params: { ...frame.params, turnId: "turn-1" } });
@@ -799,6 +804,7 @@ describe("Codex receipt recovery for opening and queued messages", () => {
       expect(events.some((event) => event.event.type === "done" && event.event.turnId === "turn-1")).toBe(true);
     });
 
+    if (!stop && end === "completed") expect(readPersistedChatState(session.id).turnState).toBe("resting");
     const restoredMessages = events.filter((event) =>
       event.event.type === "user_message" && event.event.deliveryState === "unprocessed");
     if (!restored) {

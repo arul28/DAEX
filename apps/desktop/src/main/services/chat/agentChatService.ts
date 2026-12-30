@@ -4183,6 +4183,8 @@ type PersistedChatState = OpenCodeLaunchPin & {
   pendingRestartNote?: string | null;
   /** See ManagedChatSession.restartHeldStopTurnId. */
   restartHeldStopTurnId?: string | null;
+  /** Positive crash-recovery evidence for every chat, independent of Lead reporting. */
+  turnState?: "running" | "resting";
   /** See ManagedChatSession.openTurn. */
   openTurn?: true;
   /** See ManagedChatSession.missedLeadReports. */
@@ -7572,6 +7574,7 @@ type ManagedChatSession = {
   closing?: boolean;
   /** Set when deleteSession begins — persistence paths bail to avoid re-creating deleted files. */
   deleted: boolean;
+  turnState?: PersistedChatState["turnState"];
   /**
    * When the last fresh send was accepted, until its turn starts, ends, or
    * fails, or `TURN_ACCEPTED_START_TIMEOUT_MS` passes with no turn. A
@@ -29886,6 +29889,10 @@ export function createAgentChatService(args: {
     return entries;
   };
 
+  const chatStateFingerprint = (payload: PersistedChatState): string => createHash("sha1")
+    .update(JSON.stringify({ ...payload, updatedAt: "" }))
+    .digest("base64");
+
   const persistChatState = (
     managed: ManagedChatSession,
     options: { fsync?: boolean; sync?: boolean; callerHandlesFailure?: boolean } = {},
@@ -30357,6 +30364,7 @@ export function createAgentChatService(args: {
         : null,
       pendingRestartNote: managed.pendingRestartNote?.trim() ? managed.pendingRestartNote : null,
       restartHeldStopTurnId: managed.restartHeldStopTurnId ?? null,
+      turnState: managed.turnState,
       ...(managed.openTurn ? { openTurn: true as const } : {}),
       ...(managed.missedLeadReports?.length ? { missedLeadReports: managed.missedLeadReports } : {}),
       ...(managed.startupReportTurnId ? { startupReportTurnId: managed.startupReportTurnId } : {}),
@@ -30422,9 +30430,7 @@ export function createAgentChatService(args: {
     }
     const pointerChanged = currentPointerFingerprint !== previousPointerFingerprint;
     const needsFsync = pointerChanged || options.fsync === true;
-    const contentFingerprint = createHash("sha1")
-      .update(JSON.stringify({ ...payload, updatedAt: "" }))
-      .digest("base64");
+    const contentFingerprint = chatStateFingerprint(payload);
     const lastPersisted = lastPersistedContentByPath.get(managed.metadataPath);
     const pendingCoalesced = pendingCoalescedPersists.get(managed.session.id);
 
@@ -30518,6 +30524,16 @@ export function createAgentChatService(args: {
     let lkgUpdated = false;
     let persisted = false;
     try {
+      // Check at commit, including coalesced saves and invalidated runtimes:
+      // a sibling may have started a turn since this copy last saw the chat.
+      if (targetPayload.turnState === "resting") {
+        const disk = persistedStateFiles.read(targetManaged.metadataPath).value;
+        const owner = normalizeChatRuntimeOwner(disk?.runtimeOwner);
+        if (disk?.turnState === "running" && owner && chatRuntimeOwnershipDecision(owner).verdict !== "self") {
+          targetPayload = { ...targetPayload, turnState: "running" };
+          targetFingerprint = chatStateFingerprint(targetPayload);
+        }
+      }
       fs.mkdirSync(path.dirname(targetManaged.metadataPath), { recursive: true });
       lkgUpdated = writePersistedStateFile(targetManaged.metadataPath, targetPayload, {
         validate: isPersistedChatStateShape,
@@ -31149,6 +31165,7 @@ export function createAgentChatService(args: {
         ...(typeof record.restartHeldStopTurnId === "string" && record.restartHeldStopTurnId.trim()
           ? { restartHeldStopTurnId: record.restartHeldStopTurnId }
           : {}),
+        ...(record.turnState === "running" || record.turnState === "resting" ? { turnState: record.turnState } : {}),
         ...(record.openTurn === true ? { openTurn: true as const } : {}),
         ...(record.missedLeadReports ? { missedLeadReports: parseMissedLeadReports(record.missedLeadReports) } : {}),
         ...(typeof record.startupReportTurnId === "string" && record.startupReportTurnId ? { startupReportTurnId: record.startupReportTurnId } : {}),
@@ -32261,6 +32278,14 @@ export function createAgentChatService(args: {
     clearAcceptedStartWatch(managed.session.id);
   };
 
+  // Invalidate any previous clean end before dispatch can block or the host
+  // can exit. A later provider start for the same send needs no second write.
+  const persistRunningTurn = (managed: ManagedChatSession): void => {
+    if (managed.turnState === "running") return;
+    managed.turnState = "running";
+    persistChatState(managed, { sync: true });
+  };
+
   const setSessionActive = (managed: ManagedChatSession): void => {
     if (managed.session.status !== "active") {
       cursorRuntimeSetupInterruptRequested.delete(managed);
@@ -32298,6 +32323,7 @@ export function createAgentChatService(args: {
     }
     managed.session.status = "active";
     managed.session.idleSinceAt = null;
+    persistRunningTurn(managed);
     noteSideChatStatusChange(managed);
     // The accepted turn has started, so it no longer waits on a provider start.
     clearTurnAccepted(managed);
@@ -37662,6 +37688,7 @@ export function createAgentChatService(args: {
         delete managed.startupReportTurnId;
         persistChatState(managed);
       }
+      persistRunningTurn(managed);
       usageLimitReleaseKicks.delete(managed);
       // "Cleared when the next turn starts" is the contract of
       // `last_turn_failed_at`, and a turn can start without the user typing:
@@ -37904,9 +37931,17 @@ export function createAgentChatService(args: {
       }
       managed.lastTurnInterrupted = normalizedEvent.status === "interrupted";
       // After the report above is queued: a crash between the two still owes it.
-      if (managed.openTurn) {
+      // A late completion must not mark a newer turn as resting.
+      const doneStart = doneTurnId ? turnStartStampsBySession.get(managed.session.id)?.get(doneTurnId) : undefined;
+      // Muse removes a host turn before done, but clears busy after its dispatched turn's done.
+      const muse = managed.runtime?.kind === "muse" ? managed.runtime : null;
+      const otherMuseTurn = muse && (muse.hostStartedTurnIds.size > 0 || (muse.busy && muse.activeTurnId !== doneTurnId));
+      const cleanEnd = !otherMuseTurn && normalizedEvent.status === "completed" && !normalizedEvent.waitedOnPerson
+        && !managed.turnAcceptedAt && (!doneStart || doneStart === lastTurnStartedAtBySession.get(managed.session.id));
+      if (cleanEnd) managed.turnState = "resting";
+      if (managed.openTurn || cleanEnd) {
         delete managed.openTurn;
-        persistChatState(managed);
+        persistChatState(managed, { sync: cleanEnd });
       }
       // Also for a turn that waited on the person: its lines are not
       // forwarded again later (keyed by turn), and the answer runs a new turn.
@@ -43638,6 +43673,7 @@ export function createAgentChatService(args: {
       managed.pendingRestartNote = persisted.pendingRestartNote;
     }
     if (persisted?.restartHeldStopTurnId) managed.restartHeldStopTurnId = persisted.restartHeldStopTurnId;
+    managed.turnState = persisted?.turnState;
     if (persisted?.openTurn) managed.openTurn = true;
     if (persisted?.missedLeadReports?.length) managed.missedLeadReports = persisted.missedLeadReports;
     if (persisted?.startupReportTurnId) managed.startupReportTurnId = persisted.startupReportTurnId;
@@ -93870,6 +93906,7 @@ export function createAgentChatService(args: {
     const turnAcceptedAt = nowIso();
     clearTurnAccepted(prepared.managed);
     prepared.managed.turnAcceptedAt = turnAcceptedAt;
+    persistRunningTurn(prepared.managed);
     const acceptedStartWatch = setTimeout(() => {
       const { managed } = prepared;
       if (managed.turnAcceptedAt !== turnAcceptedAt) return;
@@ -96394,8 +96431,10 @@ export function createAgentChatService(args: {
       const managed = managedSessions.get(sessionId);
       logger.info("agent_chat.send_waits_for_drive", { sessionId, held });
       if (!managed || managed.deleted || managed.session.status !== "idle") return;
-      if (held) managed.turnAcceptedAt = nowIso();
-      else clearTurnAccepted(managed);
+      if (held) {
+        managed.turnAcceptedAt = nowIso();
+        persistRunningTurn(managed);
+      } else clearTurnAccepted(managed);
       emitTransientChatEnvelope(sessionId, { type: "session_meta_updated" });
     },
   });
@@ -122720,6 +122759,21 @@ ${schedule.prompt}`
     hasActiveWorkloads,
     hasKeepAwakeWorkloads,
     listBusyFacts,
+    listLiveWorkChatIds(): string[] {
+      const ids = new Set(awaitingOwnWork.sessionIds());
+      for (const [id, managed] of managedSessions) {
+        if (managed.deleted || managed.draftWarm) continue;
+        if (managed.session.status === "active" || managed.turnAcceptedAt || pendingTurnStarts.has(id)
+          || turnsShownBeforeRuntime.has(id) || sessionTurnCollectors.has(id)
+          || hasOpenQuestion(managed) || managed.asyncQuestions.size || managed.openDeviceCards.size
+          || hasRuntimeActiveWorkload(managed.runtime)
+          || managed.usageLimitResume || managed.usageLimitHeldSteers?.length || managed.backgroundLossWakePending
+          || managed.deferredChildNotes?.length || managed.session.fallbackChainState?.pendingMove) {
+          ids.add(id);
+        }
+      }
+      return [...ids];
+    },
     interruptRunningTurns,
     reportCloudMemoryKill,
     hasRetainableSessions,

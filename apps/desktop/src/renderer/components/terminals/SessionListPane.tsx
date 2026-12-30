@@ -4316,12 +4316,12 @@ export const SessionListPane = React.memo(function SessionListPane({
 
     const renderSingleCard = (session: TerminalSessionSummary) => {
       const subagents = markNesting.subagentsByParentId.get(session.id);
-      if (!subagents?.length && !session.settledSubagentCount) return renderCardCore(session, cardOptions);
+      if (!subagents?.length && !session.settledSubagentCount && !session.rolledUpSubagentCount) return renderCardCore(session, cardOptions);
       return renderCardCore(session, {
         ...cardOptions,
         subagentMark: stableSubagentMark(
           session.id,
-          nestedSubagentMark(subagents ?? EMPTY_SESSIONS, effectiveForeignFilingNowMs, session.settledSubagentCount),
+          nestedSubagentMark(subagents ?? EMPTY_SESSIONS, effectiveForeignFilingNowMs, session.settledSubagentCount, session.rolledUpSubagentCount),
         ),
       });
     };
@@ -6544,10 +6544,10 @@ export const SessionListPane = React.memo(function SessionListPane({
       machineMarker: member.machineMarker,
       nesting: member.nesting,
       markNesting: member.markNesting,
-      subagentMark: subs?.length || member.session.settledSubagentCount
+      subagentMark: subs?.length || member.session.settledSubagentCount || member.session.rolledUpSubagentCount
         ? stableSubagentMark(
             member.session.id,
-            nestedSubagentMark(subs ?? EMPTY_SESSIONS, effectiveForeignFilingNowMs, member.session.settledSubagentCount),
+            nestedSubagentMark(subs ?? EMPTY_SESSIONS, effectiveForeignFilingNowMs, member.session.settledSubagentCount, member.session.rolledUpSubagentCount),
           )
         : null,
     });

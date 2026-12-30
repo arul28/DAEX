@@ -116,8 +116,8 @@ type ParentPageRow = {
  * the physical cursor. Sequence resume still needs every row, so it reads
  * `readTranscriptHistoryPage` instead.
  *
- * - Private rows must be parsed to be known, so at most two pages of them are
- *   read. A longer private suffix returns a progressing physical cursor for
+ * - Refill space freed by activity and moderation hints for up to eight windows.
+ * - A private-only suffix returns a progressing physical cursor for
  *   the next request.
  * - Replaced progress is known from the row's first bytes and costs no parse.
  *   A long workflow writes tens of megabytes of it, so the walk goes on, in
@@ -130,6 +130,7 @@ export async function readParentTranscriptPage(args: Parameters<typeof readTrans
   let windowBytes = pageBytes;
   let rows: ParentPageRow[] = [];
   let progressBytes = 0;
+  let skippedHints = false;
   for (let pages = 1; ; pages++) {
     args.signal?.throwIfAborted();
     const window = await readPageWindow({ ...args, beforeOffset, maxBytes: windowBytes });
@@ -138,7 +139,7 @@ export async function readParentTranscriptPage(args: Parameters<typeof readTrans
       // The row keeps a page of its own; rows already found end before it.
       if (rows.length) return parentPage(rows, beforeOffset, pageBytes);
       const page = await readOmittedRowPage({ ...window.row, parse: true });
-      const visible = page.envelopes.map(isParentVisibleTranscriptEnvelope);
+      const visible = page.envelopes.map(isParentHistoryRow);
       const exhausted = pages >= 8 || (pages >= 2 && requestedEnd - page.startOffset - progressBytes >= 2 * pageBytes);
       if (visible.some(Boolean) || exhausted || !page.hasMore || page.startOffset >= beforeOffset) {
         return {
@@ -151,6 +152,7 @@ export async function readParentTranscriptPage(args: Parameters<typeof readTrans
       continue;
     }
     const parsed = parseParentWindow(window.slice, window.startOffset, args.sessionId);
+    skippedHints ||= parsed.skippedHints;
     progressBytes += parsed.replacedBytes;
     rows = withoutReplacedProgress([...parsed.rows, ...rows]);
     const atHead = window.startOffset <= 0 || window.startOffset >= beforeOffset;
@@ -158,7 +160,9 @@ export async function readParentTranscriptPage(args: Parameters<typeof readTrans
     const mostlyProgress = parsed.replacedBytes * 2 > window.slice.length;
     const done = mostlyProgress
       ? scanned >= PARENT_PAGE_MAX_SCAN_BYTES || contentBytes(rows) * 2 >= pageBytes
-      : rows.length > 0 || (pages >= 2 && scanned - progressBytes >= 2 * pageBytes);
+      : skippedHints
+        ? scanned >= PARENT_PAGE_MAX_SCAN_BYTES || pages >= 8 || contentBytes(rows) * 2 >= pageBytes
+        : rows.length > 0 || (pages >= 2 && scanned - progressBytes >= 2 * pageBytes);
     // One window is the page, also where it grew to recover a larger row.
     if (atHead || done) return parentPage(rows, window.startOffset, pages > 1 ? pageBytes : Number.POSITIVE_INFINITY);
     if (mostlyProgress) windowBytes = Math.min(CHAT_EVENT_HISTORY_PAGE_MAX_BYTES, windowBytes * 2);
@@ -217,12 +221,22 @@ function parentPage(rows: ParentPageRow[], startOffset: number, pageBytes: numbe
   };
 }
 
+// Live hints carry no history content. Keep physical reads and the sequence
+// index lossless, including when the cursor itself refers to a hint.
+function isHistoryHint(envelope: AgentChatEventEnvelope): boolean {
+  return envelope.event.type === "activity" || envelope.event.type === "codex_moderation_metadata";
+}
+
+function isParentHistoryRow(envelope: AgentChatEventEnvelope): boolean {
+  return isParentVisibleTranscriptEnvelope(envelope) && !isHistoryHint(envelope);
+}
+
 /** The window's parent-visible rows; progress that a later row in it replaced is not parsed. */
 function parseParentWindow(
   slice: Buffer,
   sliceStart: number,
   sessionId: string,
-): { rows: ParentPageRow[]; replacedBytes: number } {
+): { rows: ParentPageRow[]; replacedBytes: number; skippedHints: boolean } {
   type Line = { bytes: Buffer; offset: number; size: number; progress: SubagentProgressRow | null; replaced: boolean };
   const tracker = new SupersededProgressTracker<Line>();
   const lines: Line[] = [];
@@ -248,14 +262,19 @@ function parseParentWindow(
     lineStart = next;
   }
   const rows: ParentPageRow[] = [];
+  let skippedHints = false;
   for (const line of lines) {
     if (line.replaced) continue;
     const trimmed = line.bytes.toString("utf8").trim();
     const envelope = trimmed ? parseTranscriptLineEnvelope(trimmed, sessionId) : null;
     if (!envelope || !isParentVisibleTranscriptEnvelope(envelope)) continue;
+    if (isHistoryHint(envelope)) {
+      skippedHints = true;
+      continue;
+    }
     rows.push({ envelope, offset: line.offset, bytes: line.size, progress: line.progress });
   }
-  return { rows, replacedBytes };
+  return { rows, replacedBytes, skippedHints };
 }
 
 type OmittedRowLocation = Omit<Parameters<typeof readOmittedRowPage>[0], "parse">;
@@ -833,7 +852,8 @@ export async function readTranscriptHistoryPageBeforeSequence(args: {
   // only their visible sequenced rows and stand-ins are kept. Cost: oversized
   // rows are stepped over unparsed; at worst one request scans back to the
   // head, which ends paging, so it is paid once.
-  const isVisible = args.isVisible ?? (() => true);
+  const isVisible = (envelope: AgentChatEventEnvelope) =>
+    !args.isVisible || (isParentHistoryRow(envelope) && args.isVisible(envelope));
   const hasUsableRow = (read: TranscriptHistoryPageRead) => read.envelopes.some((envelope) =>
     typeof envelope.sequence === "number" && envelope.sequence < beforeSequence && isVisible(envelope));
   while (page.hasMore && !hasUsableRow(page)) {
