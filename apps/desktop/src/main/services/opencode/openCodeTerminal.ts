@@ -4,6 +4,9 @@ import type {
   EffectiveProjectConfig,
   ProjectConfigFile,
 } from "../../../shared/types";
+import { modelOnlyRunsInOpenCode } from "../../../shared/harnessRoutes";
+import { isOpenCodeHouseProvider } from "../../../shared/opencodeProviders";
+import { assertOpenCodeAccountStable } from "./openCodeAccountGuard";
 import { ADE_OPENCODE_LAUNCH_ENV, readOpenCodeLaunchIntent } from "../../../shared/cliLaunch";
 import type { OpenCodeMcpServerConfig } from "../../../shared/callerMcpServers";
 import { decodeOpenCodeRegistryId, getModelById, resolveOpenCodeFastEffortSelection } from "../../../shared/modelRegistry";
@@ -16,11 +19,11 @@ import {
   buildOpenCodeConfig,
   openCodeAgentFor,
   openCodeProfileFor,
-  OPENCODE_SESSION_TOOL_RULES,
   openCodeSessionRulesFor,
   resolveOpenCodeModelRef,
   sharedOpenCodeProfileFor,
 } from "./openCodeConfig";
+import { assertOpenCodeLocalAccountReady, openCodeLaunchPin, resolveOpenCodeLaunchBinding, type OpenCodeLaunchPin } from "./openCodeLaunchBinding";
 import { readOpenCodeDb, resolveAdeOpenCodeDbPath } from "./openCodeCredentials";
 import { ensureOpenCodeApiConnectionsForLaunch } from "./openCodeApiConnections";
 import { lastOpenCodeDiscoveredLocalModels } from "./openCodeInventory";
@@ -256,7 +259,7 @@ export type OpenCodeTerminalAttachment = {
  * Point a terminal's OpenCode launch at ADE's shared server. Returns null when
  * the launch does not run `opencode`.
  */
-export async function attachOpenCodeTerminal(args: {
+export async function attachOpenCodeTerminal(args: OpenCodeLaunchPin & {
   directCommand: string | null;
   directArgs: readonly string[];
   startupCommand: string;
@@ -291,13 +294,13 @@ export async function attachOpenCodeTerminal(args: {
   const intent = readOpenCodeLaunchIntent(args.startupCommand, args.env as Record<string, string | undefined>);
   const permissionMode = args.permissionMode ?? intent?.permissionMode ?? null;
   const agent = openCodeAgentFor(permissionMode);
-  // With no ADE mode the TUI's own agent rules apply. Only OpenCode's tools for other chats stay off.
-  const sessionRules = agent ? openCodeSessionRulesFor(permissionMode) : [...OPENCODE_SESSION_TOOL_RULES];
-  const model = modelRefFor(args.model ?? intent?.model, args.reasoningEffort ?? intent?.reasoningEffort);
+  // A fresh terminal and a resumed one use the same lane and session guards.
+  const sessionRules = openCodeSessionRulesFor(permissionMode);
+  const requestedModel = modelRefFor(args.model ?? intent?.model, args.reasoningEffort ?? intent?.reasoningEffort);
   // A terminal can't show the sponsored cards that pay for an ADE Free Model,
   // and the shared server has no provider for one.
   if (
-    isAdeFreeOpenCodeProvider(model?.providerID)
+    isAdeFreeOpenCodeProvider(requestedModel?.providerID)
     || argsNameAdeFreeModel(direct?.args ?? [])
     || argsNameAdeFreeModel(line?.args ?? [])
   ) {
@@ -307,54 +310,86 @@ export async function attachOpenCodeTerminal(args: {
   const lineRest = direct && line ? splitOpenCodeArgs(line.args).rest : rest;
 
   const mcpServers = args.mcpServers && Object.keys(args.mcpServers).length ? args.mcpServers : undefined;
+  const acquire = (binding?: Awaited<ReturnType<typeof resolveOpenCodeLaunchBinding>>, nativeAccount?: OpenCodeLaunchPin["openCodeSelection"], oneOff = false) => {
+    const isolated = Boolean(binding || nativeAccount);
+    const config = { projectConfig: args.projectConfig, mcpServers, isolated, presetProviders: binding, nativeAccount };
+    return acquireOpenCodeServer({
+      profile: isolated || mcpServers ? openCodeProfileFor(config) : sharedOpenCodeProfileFor(args.projectConfig),
+      config: buildOpenCodeConfig({
+        ...config,
+        discoveredLocalModels: lastOpenCodeDiscoveredLocalModels(),
+        agentSkillRoots: existingAgentSkillRoots(args.env),
+      }),
+      configMode: "if-starting",
+      oneOff,
+      ownerKind: "terminal",
+      ownerId: args.ownerId,
+      logger: args.logger,
+    });
+  };
+  // Resolve --continue once, before selecting a server. Reading session
+  // metadata never supplies a secret or changes a server's active account.
+  const findSession = async () => {
+    if (!selector) return null;
+    const reader = await acquire(undefined, undefined, true);
+    try {
+      if (selector.kind === "session") {
+        try {
+          return await reader.client.session.get({ sessionID: selector.id });
+        } catch (error) {
+          if (!isOpenCodeNotFoundError(error)) throw error;
+          args.logger.warn("opencode.terminal_session_missing", { sessionId: selector.id });
+          return null;
+        }
+      }
+      const listed = await reader.client.session.list({ directory: args.cwd, parentID: null, limit: 20, order: "desc" });
+      return listed.data.find((session) => !isAdeChatOpenCodeSession(session)) ?? null;
+    } finally {
+      reader.release();
+    }
+  };
+  const existing = await findSession();
+  if (existing && isAdeChatOpenCodeSession(existing)) throw new Error("Resume this OpenCode session in its original chat.");
+  const model = existing?.model ?? requestedModel;
+  if (isAdeFreeOpenCodeProvider(model?.providerID)) throw new Error(ADE_FREE_MODELS_CHAT_ONLY_MESSAGE);
+  // Only the host-admitted connection can select a payer. The persisted
+  // command line and its environment carry presentation choices only.
+  const requestedPin = openCodeLaunchPin(args);
+  // The TUI may have moved from a paid model to public Zen. That never
+  // needs the old key. Any other source change needs an explicit decision.
+  const freeZen = model && modelOnlyRunsInOpenCode(model.providerID, model.id);
+  const pin = existing ? (freeZen ? {} : openCodeLaunchPin(existing.metadata)) : requestedPin;
+  if (existing && pin.openCodeSelection && pin.openCodeSelection.source !== model?.providerID) {
+    throw new Error("The terminal changed providers. Start a new OpenCode terminal and choose its account or key.");
+  }
+  if (freeZen && requestedPin.openCodeSelection) {
+    throw new Error("Zen Free uses no paid connection. Choose Zen Free without an account or key.");
+  }
+  if (existing && requestedPin.openCodeSelection && JSON.stringify(pin) !== JSON.stringify(requestedPin)) {
+    throw new Error("Resume this OpenCode terminal with its original connection.");
+  }
   await ensureOpenCodeApiConnectionsForLaunch(model, args.logger);
-  const lease = await acquireOpenCodeServer({
-    profile: mcpServers
-      ? openCodeProfileFor({ projectConfig: args.projectConfig, mcpServers })
-      : sharedOpenCodeProfileFor(args.projectConfig),
-    config: buildOpenCodeConfig({
-      projectConfig: args.projectConfig,
-      discoveredLocalModels: lastOpenCodeDiscoveredLocalModels(),
-      // OpenCode's own `skills` key, as a lane chat's config has it: a server
-      // a terminal starts first still loads DAEX's skills natively.
-      agentSkillRoots: existingAgentSkillRoots(args.env),
-      ...(mcpServers ? { mcpServers } : {}),
-    }),
-    // A running server keeps the chats' config; this one only seeds a new server.
-    configMode: "if-starting",
-    ownerKind: "terminal",
-    ownerId: args.ownerId,
-    logger: args.logger,
+  const binding = await resolveOpenCodeLaunchBinding({
+    model, pin, sessionId: existing?.id ?? args.ownerId, forNewSession: !existing,
   });
+  const nativeAccount = pin.openCodeSelection?.id.startsWith("account:") ? pin.openCodeSelection : undefined;
+  const lease = await acquire(binding, nativeAccount);
   try {
+    if (nativeAccount && model) assertOpenCodeLocalAccountReady({ providerID: model.providerID, openCodeSelection: nativeAccount });
+    else if (model && !isOpenCodeHouseProvider(model.providerID)) assertOpenCodeAccountStable(model.providerID);
     const client = lease.client;
-    let sessionId: string | null = null;
-    let resumed = false;
-    // A resumed session takes the launch's mode, whichever way it was found.
-    const applyMode = (existing: Parameters<typeof applyOpenCodeSessionMode>[1]) =>
-      applyOpenCodeSessionMode(client, existing, { agent, rules: openCodeSessionRulesFor(permissionMode) });
-    if (selector?.kind === "session") {
-      try {
-        const existing = await client.session.get({ sessionID: selector.id });
-        sessionId = existing.id;
-        resumed = true;
-        await applyMode(existing);
-      } catch (error) {
-        if (!isOpenCodeNotFoundError(error)) throw error;
-        // A 1.x terminal session lived in the user's own store, which ADE's
-        // server never opens. A fresh session beats a TUI that exits on launch.
-        args.logger.warn("opencode.terminal_session_missing", { sessionId: selector.id });
+    let sessionId = existing?.id;
+    const resumed = Boolean(existing);
+    if (existing) {
+      if (freeZen && (existing.metadata?.openCodeSelection !== undefined
+        || existing.metadata?.connectionKeyVersion !== undefined || existing.metadata?.openCodePinInvalid !== undefined)) {
+        const metadata = { ...existing.metadata };
+        delete metadata.openCodeSelection;
+        delete metadata.connectionKeyVersion;
+        delete metadata.openCodePinInvalid;
+        await client.session.update({ sessionID: existing.id, metadata });
       }
-    } else if (selector?.kind === "continue") {
-      // The newest session here that is not an ADE chat's: a chat in the same
-      // lane owns its session, and resuming it would change its agent and rules.
-      const listed = await client.session.list({ directory: args.cwd, parentID: null, limit: 20, order: "desc" });
-      const latest = listed.data.find((session) => !isAdeChatOpenCodeSession(session));
-      if (latest) {
-        sessionId = latest.id;
-        resumed = true;
-        await applyMode(latest);
-      }
+      await applyOpenCodeSessionMode(client, existing, { agent, rules: sessionRules });
     }
     if (!sessionId) {
       const created = await client.session.create({
@@ -362,6 +397,7 @@ export async function attachOpenCodeTerminal(args: {
         ...(agent ? { agent } : {}),
         ...(model ? { model } : {}),
         permissions: sessionRules,
+        ...(pin.openCodeSelection ? { metadata: { ...pin } } : {}),
       });
       sessionId = created.id;
     }
@@ -403,7 +439,7 @@ export async function attachOpenCodeTerminal(args: {
     delete env.OPENCODE_PASSWORD;
     delete env[ADE_OPENCODE_LAUNCH_ENV];
     return {
-      lease,
+      lease: binding ? { ...lease, release: () => lease.release({ stopIfUnused: true }) } : lease,
       sessionId,
       resumed,
       directArgs,
@@ -411,7 +447,7 @@ export async function attachOpenCodeTerminal(args: {
       env,
     };
   } catch (error) {
-    lease.release();
+    lease.release({ stopIfUnused: Boolean(binding) });
     throw error;
   }
 }

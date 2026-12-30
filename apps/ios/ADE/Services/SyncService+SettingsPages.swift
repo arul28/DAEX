@@ -28,7 +28,6 @@ enum SettingsChatKey: String, CaseIterable {
   case smartSettleNudgeEnabled
   case smartPaletteEnabled
   case smartLaneEmojiEnabled
-  case jevZenCreditEnabled
   case claudePluginUiEnabled
   case scheduledWorkPaused
   case autoAllowAskUser
@@ -38,15 +37,12 @@ enum SettingsChatKey: String, CaseIterable {
   /// On unless saved as false (true), or off unless saved as true (false).
   var defaultOn: Bool {
     switch self {
-    case .promptSuggestionsEnabled, .jevZenCreditEnabled, .claudePluginUiEnabled, .scheduledWorkPaused:
+    case .promptSuggestionsEnabled, .claudePluginUiEnabled, .scheduledWorkPaused:
       return false
     default:
       return true
     }
   }
-
-  /// Read from this machine's own `local.yaml` only, as the brain does.
-  var localOnly: Bool { self == .jevZenCreditEnabled }
 }
 
 /// Jev's model and effort hint (`ai.chat.modelHintMode`).
@@ -110,18 +106,14 @@ struct SettingsProjectChatConfig: Equatable {
   var compaction: [String: SettingsProjectCompaction] = [:]
 
   func isOn(_ key: SettingsChatKey) -> Bool {
-    let saved = (key.localOnly ? local : effective)[key.rawValue]
+    let saved = effective[key.rawValue]
     return key.defaultOn ? saved != false : saved == true
   }
 
   /// The value a successful save leaves, so a page can keep one snapshot.
   mutating func set(_ key: SettingsChatKey, _ value: Bool) {
-    if key.localOnly {
-      local[key.rawValue] = value
-    } else {
-      effective[key.rawValue] = value
-      local[key.rawValue] = value
-    }
+    effective[key.rawValue] = value
+    local[key.rawValue] = value
   }
 
   init() {}
@@ -423,18 +415,6 @@ extension SyncService {
   /// `ai.updateConfig({ chat: { … } })` does.
   func updateProjectChatConfig(_ values: [String: Any]) async throws -> SettingsWriteOutcome {
     try await sendSettingsWrite(action: "ai.updateConfig", args: ["chat": values])
-  }
-
-  /// This machine's OpenCode Zen sign-in for Jev (`ai.jevStatus`). Nil when
-  /// the machine has no Jev, predates the command, or did not answer: the
-  /// desktop hides Smart decisions in all three cases.
-  func fetchJevZenState() async -> String? {
-    guard supportsRemoteAction("ai.jevStatus") else { return nil }
-    guard let raw = try? await sendCommand(action: "ai.jevStatus", args: [:], disconnectOnTimeout: false),
-          !isQueued(raw),
-          let payload = raw as? [String: Any]
-    else { return nil }
-    return payload["zen"] as? String
   }
 
   // Providers

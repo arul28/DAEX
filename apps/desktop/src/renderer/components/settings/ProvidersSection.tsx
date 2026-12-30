@@ -17,7 +17,8 @@ import type {
   CursorSdkAuthEvent,
   CursorSdkAuthStatus,
 } from "../../../shared/types";
-import type { OpenCodeProviderAuthMethods } from "../../../shared/types/config";
+import type { OpenCodeAccountActionResult, OpenCodeProviderAuthMethods } from "../../../shared/types/config";
+import { isUnsupportedAdeActionError } from "../../../shared/codedError";
 import { toggleDisabledProvider } from "../../../shared/providerEnablement";
 import { LOCAL_PROVIDER_LABELS, type LocalProviderFamily } from "../../../shared/modelRegistry";
 import { AdeCloudEntry, EverywhereGrid, ProviderGrid, providerSummary } from "./providers/ProviderList";
@@ -36,7 +37,7 @@ import { availableProviderDescriptors, providerDescriptor } from "./providers/de
 import { useProviderAccountCounts } from "./providers/accounts/useProviderInstances";
 import { MachineFirstProviderPage, MachineProviderBody } from "./providers/MachineFirstProviderPage";
 import { ProviderDetailPage, type ProviderComputerPart } from "./providers/ProviderDetailPage";
-import { ProviderDetailsBody, ProviderSignInControls } from "./providers/ProviderDetails";
+import { ProviderCatalogBody, ProviderDetailsBody, ProviderSignInControls } from "./providers/ProviderDetails";
 import type { CursorSignInOutcome } from "./providers/ProviderSignInSheet";
 import { CliSignInSheet, agentCliSignInSupported } from "./providers/CliSignInSheet";
 import { TerminalSignInSheet } from "./providers/TerminalSignInSheet";
@@ -46,6 +47,7 @@ import { useSettingsProjectPin, withProjectSettingsBound } from "./ProjectCopySc
 import { PROJECT_AI_CONFIG_ACTION, isMachineScopePin, machineScopeActionAllowed } from "../../../shared/machineScope";
 import { AdeCloudProvidersView } from "./providers/cloud/AdeCloudProvidersView";
 import { MachineRouted, MachineUnavailableNotice, machineSectionAvailable, useSettingsMachinePage } from "./SettingsMachinesNav";
+import { signInMachineWords } from "./providers/signInSheetParts";
 import { useHasActiveSignIn } from "./providers/signInTransport";
 import { useProviderComputers } from "./providers/computers/providerComputers";
 import { useAcpDiagnostics } from "./providers/useAcpDiagnostics";
@@ -69,7 +71,7 @@ import type { LocalProviderDraft, ProvidersViewContext, SettingsProviderId } fro
 import { requirePin } from "../../state/repositoryScope";
 import { plainErrorText } from "../../lib/plainError";
 import { useProjectPageShown } from "../../lib/projectPageShown";
-import { isMachineFirstSettingsProvider } from "./providers/providerPageModel";
+import { isMachineFirstPageProvider } from "./providers/providerPageModel";
 import { BRAND } from "../../../shared/brand";
 
 const PROVIDER_STATUS_FAILED = `${BRAND.NAME} couldn't read the provider status.`;
@@ -84,7 +86,7 @@ type ProvidersSectionProps = {
 };
 
 /** What another computer's part of a provider's page draws (`ProviderOnComputer`). */
-const PART_VIEW = { machine: MachineProviderBody, details: ProviderDetailsBody, signin: ProviderSignInControls } as const;
+const PART_VIEW = { machine: MachineProviderBody, details: ProviderDetailsBody, signin: ProviderSignInControls, catalog: ProviderCatalogBody } as const;
 
 function toastActionError(title: string, err: unknown): void {
   showToast({ tone: "error", title, message: plainErrorText(err, "That didn't work.") });
@@ -98,10 +100,10 @@ function toastActionError(title: string, err: unknown): void {
  */
 export function ProvidersSection(props: ProvidersSectionProps = {}) {
   const place = useProvidersPlace();
-  const machineFirstProvider = isMachineFirstSettingsProvider(props.providerParam) ? props.providerParam : null;
+  const machineFirstProvider = isMachineFirstPageProvider(props.providerParam) ? props.providerParam : null;
   if (place === "ade-cloud" && !machineFirstProvider) return <AdeCloudProvidersView providerParam={props.providerParam ?? null} onProviderChange={props.onProviderChange} />;
   if (machineFirstProvider) {
-    return <MachineFirstProviderPage key={machineFirstProvider} provider={machineFirstProvider} OnComputer={ProviderOnComputer} />;
+    return <MachineFirstProviderPage key={machineFirstProvider} provider={machineFirstProvider} OnComputer={ProviderOnComputer} InScope={ProviderCatalogInScope} />;
   }
   return <MachineProvidersSection {...props} />;
 }
@@ -126,6 +128,11 @@ function ProviderOnComputer({ providerId, machine, part }: { providerId: string;
       <MachineProvidersSection providerParam={providerId} part={part} />
     </MachineRouted>
   );
+}
+
+/** The model providers inside OpenCode on the computer whose scope is already set: an awake cloud computer's row. */
+function ProviderCatalogInScope({ providerId }: { providerId: string }) {
+  return <MachineProvidersSection providerParam={providerId} part="catalog" />;
 }
 
 /**
@@ -459,24 +466,29 @@ function MachineProvidersSection({
     [openCodeCatalog, providerSearch],
   );
 
-  const { provider: detailProvider, signInVia: detailSignInVia } = useOpenCodeProviderDetail(
-    detailProviderId,
-    openCodeCatalog,
-  );
+  const detailProvider = useOpenCodeProviderDetail(detailProviderId, openCodeCatalog);
   const openProviderDetail = useCallback((id: string) => {
     // Always use the unified provider modal (OAuth + API key), including Kimi.
     setDetailProviderId(id);
   }, []);
 
-  const deleteApiKey = useCallback(async (provider: string, options?: { alsoOpenCode?: boolean }) => {
+  /** A key change inside OpenCode. A computer too old for it says so, and nothing changes there. */
+  const changeOpenCodeKey = useCallback(async (change: () => Promise<OpenCodeAccountActionResult>, failure: string) => {
+    const result = await change().catch((err: unknown) => {
+      if (!isUnsupportedAdeActionError(err)) throw err;
+      throw new Error(`Update ${BRAND.NAME} on ${signInMachineWords(isThisMachine, machineName)} to change this. Nothing was changed.`);
+    });
+    if (!result.ok) throw new Error(result.error || failure);
+  }, [isThisMachine, machineName]);
+
+  const deleteApiKey = useCallback(async (provider: string) => {
     try {
-      if (options?.alsoOpenCode) {
-        const result = await window.ade.ai.clearOpencodeProviderKey({ providerId: provider }, pinRef.current);
-        if (!result.ok) {
-          throw new Error(result.error || "OpenCode could not remove the provider key.");
-        }
-      }
-      await window.ade.ai.deleteApiKey(provider, pinRef.current);
+      // This also removes the saved key, after it checks that no session uses
+      // it. `ai.deleteApiKey` skips that check, so it is never the way around an old computer.
+      await changeOpenCodeKey(
+        () => window.ade.ai.clearOpencodeProviderKey({ providerId: provider }, pinRef.current),
+        "OpenCode could not remove the provider key.",
+      );
       invalidateAiDiscoveryCache();
       showToast({ tone: "success", title: `${apiKeyProviderLabel(provider)} disconnected` });
       setVerificationByProvider((prev) => {
@@ -490,7 +502,7 @@ function MachineProvidersSection({
       // Re-throw so nested modals (detail overlay) can show the failure in-dialog.
       throw err instanceof Error ? err : new Error(String(err));
     }
-  }, [refreshStatus]);
+  }, [changeOpenCodeKey, refreshStatus]);
 
   const verifyApiKey = useCallback(async (provider: string) => {
     setVerifyingProvider(provider);
@@ -606,25 +618,27 @@ function MachineProvidersSection({
     }
   }, [refreshStatus]);
 
-  const handleSubscriptionConnected = useCallback(async (providerId: string, providerName: string) => {
-    const before = status?.availableModelIds?.length ?? 0;
+  /** After an account inside OpenCode changed. It shows nothing by itself: the change says what it did. */
+  const refreshOpenCodeAccounts = useCallback(async () => {
     // OpenCode's own sign-in check asks its server for the provider list again
     // on the page's machine (what the inventory refresh here did), drops the
     // renderer's caches, and records the verdict; the read after it is fresh.
     const check = await checkProviderSignIn("opencode", pinRef.current);
     setSignInChecks((prev) => ({ ...prev, opencode: check }));
-    const next = await refreshStatus({ force: true });
+    const next = await refreshStatus({ force: true, silent: true });
     void loadAuthMethods();
-    const after = next?.availableModelIds?.length ?? before;
-    const modelCount =
-      next?.opencodeProviders?.find((p) => p.id === providerId)?.modelCount
-      ?? Math.max(0, after - before);
+    return next;
+  }, [refreshStatus, loadAuthMethods]);
+
+  const handleSubscriptionConnected = useCallback(async (providerId: string, providerName: string) => {
+    const next = await refreshOpenCodeAccounts();
+    const modelCount = next?.opencodeProviders?.find((p) => p.id === providerId)?.modelCount;
     showToast({
       tone: "success",
       title: `${providerName} connected`,
-      message: `${modelCount} model${modelCount === 1 ? "" : "s"} added`,
+      message: modelCount ? `${modelCount} model${modelCount === 1 ? "" : "s"} in OpenCode` : undefined,
     });
-  }, [status?.availableModelIds, refreshStatus, loadAuthMethods]);
+  }, [refreshOpenCodeAccounts]);
 
   const saveCustomModelSlugs = useCallback(async () => {
     const slugs = customModelSlugs.split(",").map((s) => s.trim()).filter(Boolean);
@@ -634,7 +648,7 @@ function MachineProvidersSection({
         customModelSlugs: slugs,
       }, requirePin(projectPin)));
       invalidateAiDiscoveryCache();
-      showToast({ tone: "success", title: "Custom model slugs saved" });
+      showToast({ tone: "success", title: "Custom models saved" });
       await refreshStatus({ force: true, refreshOpenCodeInventory: true });
     } catch (err) {
       toastActionError("Couldn't save custom model slugs", err);
@@ -975,7 +989,6 @@ function MachineProvidersSection({
       {detailProvider ? (
         <OpenCodeProviderDetailModal
           provider={detailProvider}
-          signInVia={detailSignInVia}
           keySource={apiKeySources.get(detailProvider.id)
             ?? (storedProviders.includes(detailProvider.id) ? "store" : detailProvider.credentialSource)}
           verification={verificationByProvider[detailProvider.id]}
@@ -983,10 +996,13 @@ function MachineProvidersSection({
           authMethodsError={authMethodsError}
           onClose={() => setDetailProviderId(null)}
           onConnected={() => void handleSubscriptionConnected(detailProvider.id, detailProvider.name)}
+          onAccountsChanged={() => void refreshOpenCodeAccounts()}
           onRetryAuthMethods={() => void loadAuthMethods()}
           onSaveKey={async (key) => {
-            const result = await window.ade.ai.setOpencodeProviderKey({ providerId: detailProvider.id, key }, pin);
-            if (!result.ok) throw new Error(result.error || "OpenCode rejected the provider key.");
+            await changeOpenCodeKey(
+              () => window.ade.ai.setOpencodeProviderKey({ providerId: detailProvider.id, key }, pin),
+              "OpenCode rejected the provider key.",
+            );
             invalidateAiDiscoveryCache();
             setVerificationByProvider((prev) => {
               const next = { ...prev };
@@ -997,7 +1013,7 @@ function MachineProvidersSection({
             await refreshStatus({ force: true, refreshOpenCodeInventory: true });
           }}
           onDeleteKey={async () => {
-            await deleteApiKey(detailProvider.id, { alsoOpenCode: true });
+            await deleteApiKey(detailProvider.id);
           }}
           onVerifyKey={async () => {
             await verifyApiKey(detailProvider.id);

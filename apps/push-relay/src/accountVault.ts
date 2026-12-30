@@ -60,6 +60,7 @@ import {
 import { WHERE_AS_BEFORE_KEY, whereAllowsMachine, type WhereScope } from "../../account-directory/src/whereScope";
 import {
   ANTIGRAVITY_LOGIN_CARRY_RETIRED, CLAUDE_PASS_RETIRED, CODEX_LOGIN_CARRY_RETIRED, PROXY_LOGIN_CARRY_RETIRED,
+  OPENCODE_LOGIN_CARRY_RETIRED, isRetiredOpenCodeSignIn,
   isRetiredAntigravitySignIn, isRetiredClaudeSignIn, isRetiredCodexSignIn, isRetiredLoginCopy, isRetiredProxySignIn,
 } from "../../desktop/src/shared/cloudSignIns";
 import { reportRelayFailure } from "./sentry";
@@ -363,6 +364,7 @@ function checkWriteItem(value: unknown): ItemVerdict {
   if (isRetiredClaudeSignIn(kind, key)) return { ok: false, reason: CLAUDE_PASS_RETIRED };
   if (isRetiredAntigravitySignIn(kind, key)) return { ok: false, reason: ANTIGRAVITY_LOGIN_CARRY_RETIRED };
   if (isRetiredCodexSignIn(kind, key)) return { ok: false, reason: CODEX_LOGIN_CARRY_RETIRED };
+  if (isRetiredOpenCodeSignIn(kind, key)) return { ok: false, reason: OPENCODE_LOGIN_CARRY_RETIRED };
   if (isRetiredProxySignIn(kind, key)) return { ok: false, reason: PROXY_LOGIN_CARRY_RETIRED };
   const plaintext = typeof value.value === "string" ? value.value : "";
   if (!plaintext) return { ok: false, reason: "empty value" };
@@ -551,7 +553,8 @@ async function handleKeysRead(env: VaultEnv, userId: string, url: URL): Promise<
     .all<{ item_kind: string; item_key: string; updated_at: string }>();
   return json({
     ok: true,
-    items: rows.results.map((row) => ({ scope, kind: row.item_kind, key: row.item_key, updatedAt: row.updated_at })),
+    items: rows.results.filter((row) => !isRetiredOpenCodeSignIn(row.item_kind, row.item_key))
+      .map((row) => ({ scope, kind: row.item_kind, key: row.item_key, updatedAt: row.updated_at })),
   });
 }
 
@@ -935,6 +938,9 @@ async function handleWhereWrite(request: Request, env: VaultEnv, userId: string)
     }
     if (change.kind === "end" && !isProviderLogin) {
       return json({ ok: false, error: "invalid item" }, { status: 400 });
+    }
+    if (isRetiredOpenCodeSignIn(kind, key)) {
+      return json({ ok: false, error: OPENCODE_LOGIN_CARRY_RETIRED }, { status: 400 });
     }
     refs.push({ scope, kind, key });
   }

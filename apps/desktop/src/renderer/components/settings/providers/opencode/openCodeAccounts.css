@@ -1,18 +1,5 @@
-/* The sheet of a provider inside OpenCode: the banner's art, the accounts and
-   the key. The rows and fields are `signInMethods.css`; the sheet itself is
-   `signInSheet.css`. */
-
-/* The maker's mark, large and faint, cut by the banner's edges. */
-.ade-oc-art {
-  position: absolute;
-  top: 50%;
-  right: 46px;
-  z-index: 0;
-  color: #fff;
-  opacity: 0.17;
-  transform: translateY(-46%) rotate(-9deg);
-  pointer-events: none;
-}
+/* The sheet of a provider inside OpenCode: the accounts and the key. The rows
+   and fields are `signInMethods.css`; the sheet itself is `signInSheet.css`. */
 
 .ade-oc-flow,
 .ade-oc-home { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
@@ -41,7 +28,10 @@
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
 }
+/* An account's end can be the part that differs, and a phone has no tooltip. */
+.ade-oc-acct-name[data-full="true"] { display: block; overflow-wrap: anywhere; }
 .ade-oc-acct-readiness { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 6px; margin-top: 2px; }
+.ade-oc-acct-readiness .kit-dot { display: inline-block; margin-right: 6px; vertical-align: 1px; }
 .ade-oc-acct-readiness[data-state="warn"] { color: color-mix(in srgb, var(--kit-warn) 78%, var(--color-fg)); }
 .ade-oc-acct-readiness code { user-select: all; }
 .ade-oc-acct-copy { width: 22px; height: 22px; }
@@ -49,14 +39,122 @@
 .ade-oc-acct-use { height: 28px; margin-right: 4px; }
 .ade-oc-acct-actions .kit-icon-btn { width: 28px; height: 28px; border-radius: var(--radius-md, 8px); }
 .ade-oc-acct-actions .kit-icon-btn:not(:hover, :focus-visible) { background: transparent; }
-.ade-oc-acct-signout:hover:not(:disabled) { color: var(--kit-crit); }
+.ade-oc-acct-signout:hover:not(:disabled, [aria-disabled="true"]) { color: var(--kit-crit); }
+/* Off for a reason: dimmed, and still reachable so the reason can be read. */
+.ade-oc-acct-actions button[aria-disabled="true"],
+.ade-oc-add[aria-disabled="true"] { cursor: default; opacity: 0.45; }
+
+/* ── Plans ── */
+.ade-oc-plans-head { flex-wrap: wrap; height: auto; min-height: 44px; padding-block: 8px; }
+.ade-oc-plans-head > :last-child { margin-left: auto; }
+.ade-oc-plans-head > div { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; }
+.ade-oc-connected { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--kit-text-2); }
+.ade-oc-connected > svg { color: var(--kit-ok); }
+.ade-oc-plans dl { margin: 0; }
+.ade-oc-plans dl > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 12px;
+  padding: 9px 14px;
+  border-top: 1px solid var(--kit-rule);
+  font-size: 13px;
+  line-height: 1.4;
+}
+.ade-oc-plans dt { flex: 0 0 96px; font-weight: 500; color: var(--color-fg); }
+.ade-oc-plans dd { margin: 0; color: var(--kit-text-2); }
+.ade-oc-plans-note,
+.ade-oc-plans-aside { margin: 0; padding: 9px 14px; border-top: 1px solid var(--kit-rule); font-size: 12.5px; line-height: 1.45; color: var(--kit-text-2); overflow-wrap: anywhere; }
+.ade-oc-plans-note:not([data-quiet="true"]) { color: color-mix(in srgb, var(--kit-warn) 78%, var(--color-fg)); }
+
+/* The steps before the API keys page. */
+.ade-oc-steps { display: grid; gap: 6px; margin: 0 0 12px; padding-left: 20px; list-style: decimal; font-size: 13px; line-height: 1.5; }
+
+.ade-oc-link { display: inline-flex; align-items: center; gap: 3px; padding: 0; border: 0; border-radius: 3px; background: none; color: var(--color-fg); font: inherit; text-decoration: underline; text-decoration-color: var(--kit-text-3); text-underline-offset: 3px; cursor: pointer; }
+.ade-oc-link:hover { text-decoration-color: currentColor; }
+
+/* ── Other providers ── */
+.ade-oc-providers { container-type: inline-size; display: flex; flex-direction: column; gap: 12px; }
+.ade-oc-providers h4 { margin: 12px 0 -4px; font-size: 13px; font-weight: 500; line-height: 1.4; color: var(--color-fg); }
+.ade-oc-providers > .kit-btn { align-self: flex-start; }
+.ade-oc-finder { display: flex; align-items: center; gap: 8px; }
+.ade-oc-finder > label { position: relative; flex: 1; min-width: 0; }
+.ade-oc-finder > label > svg { position: absolute; top: 9px; left: 11px; color: var(--kit-text-3); pointer-events: none; }
+.ade-oc-finder .kit-input { display: block; box-sizing: border-box; width: 100%; height: 32px; padding-left: 33px; font-size: 13px; }
+.ade-oc-finder > .kit-icon-btn { flex: none; width: 32px; height: 32px; }
+
+/* DAEX Cloud: the same space between the cards, and under an open computer's name. */
+.ade-pv-cloud-lanes > .ade-oc-plans { margin-bottom: 6px; }
+.ade-pv-awake .ade-oc-providers { padding-top: 12px; }
+
+/* On a phone the picker has room for one word, and a cloud computer's name needs its size's room.
+   The cloud button beside the picker has the count of awake computers. */
+.ade-pv-computer-picker > .ade-oc-pick-short { display: none; }
+@container providerpage (max-width: 520px) {
+  .ade-pv-computer-picker > .ade-oc-pick-long,
+  .ade-pv-cloud-lanes:has(> .ade-oc-plans) > .ade-pv-lanes-head > span,
+  .ade-pv-cloud-lanes:has(> .ade-oc-plans) .ade-pv-lane-id > .kit-tag { display: none; }
+  .ade-pv-computer-picker > .ade-oc-pick-short { display: block; }
+}
+
+/* Two even columns, one when a column is too narrow for a name and its state. */
+.ade-oc-tiles { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+@container (max-width: 520px) {
+  .ade-oc-tiles { grid-template-columns: minmax(0, 1fr); }
+}
+.ade-oc-tile {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  min-height: 58px;
+  padding: 9px 12px;
+  border: 1px solid var(--kit-card-edge);
+  border-radius: var(--radius-md);
+  background: var(--kit-panel-bg);
+  color: var(--color-fg);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+.ade-oc-tile:hover { background: var(--kit-hover); }
+.ade-oc-tile:active { background: var(--kit-active); }
+.ade-oc-tile-mark { display: grid; flex: none; place-items: center; width: 16px; height: 16px; }
+.ade-oc-tile-text { display: grid; flex: 1; gap: 1px; min-width: 0; font-size: 13px; font-weight: 500; line-height: 1.4; overflow-wrap: anywhere; }
+.ade-oc-tile-text small { font-size: 12px; font-weight: 400; color: var(--kit-text-2); }
+.ade-oc-tile-state { flex: none; font-size: 12px; color: var(--kit-text-2); }
+.ade-oc-tile-caret { flex: none; color: var(--kit-text-3); opacity: 0; transition: opacity 120ms ease; }
+.ade-oc-tile:is(:hover, :focus-visible) .ade-oc-tile-caret { opacity: 1; }
+@media (hover: none) {
+  .ade-oc-tile-caret { opacity: 1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ade-oc-tile, .ade-oc-tile-caret { transition: none; }
+}
+
+/* ── Folded settings ── */
+.ade-oc-hint { margin: 0; font-size: 12px; line-height: 1.5; color: var(--kit-text-2); overflow-wrap: anywhere; }
+.ade-oc-local { display: flex; flex-direction: column; gap: 8px; min-width: 0; padding: 12px; border: 1px solid var(--kit-card-edge); border-radius: var(--radius-md); background: var(--kit-panel-bg); }
+.ade-oc-local-head { display: flex; align-items: center; gap: 12px; }
+.ade-oc-local-address { display: block; box-sizing: border-box; padding: 6px 8px; border: 1px solid var(--kit-card-edge); border-radius: 6px; font-size: 11px; color: var(--kit-text-2); overflow-wrap: anywhere; }
+.ade-oc-local-foot { display: flex; flex-wrap: wrap; gap: 8px; margin-top: auto; }
+.ade-oc-fold > summary { display: flex; align-items: center; gap: 8px; cursor: pointer; list-style: none; font-size: 12.5px; font-weight: 500; color: var(--color-fg); }
+.ade-oc-fold > summary::-webkit-details-marker { display: none; }
+.ade-oc-fold > summary > svg { flex: none; color: var(--kit-text-3); }
+.ade-oc-fold[open] > summary > svg { transform: rotate(90deg); }
+.ade-oc-fold > summary > span { margin-left: auto; font-size: 12px; font-weight: 400; color: var(--kit-text-2); }
+.ade-oc-fold > div { padding-top: 12px; }
 
 /* ── The key that is saved ── */
 .ade-oc-key-row { grid-template-columns: 34px minmax(0, 1fr) auto; }
 .ade-oc-key-body { padding: 0 14px 14px 58px; }
 
 @media (max-width: 520px) {
-  .ade-oc-acct-row { grid-template-columns: 34px minmax(0, 1fr); }
-  .ade-oc-acct-actions { grid-column: 2; }
+  /* The same gap as the ways to sign in (`.ade-ways-hit`), so the words line up. */
+  .ade-oc-acct-row { gap: 10px; }
+  /* "Use" and the icons go under the words. One button, or icons alone, stay beside them. */
+  .ade-oc-acct-row:has(.ade-oc-acct-use + *) { grid-template-columns: 34px minmax(0, 1fr); }
+  .ade-oc-acct-row:has(.ade-oc-acct-use + *) .ade-oc-acct-actions { grid-column: 2; }
   .ade-oc-key-body { padding-left: 14px; }
 }

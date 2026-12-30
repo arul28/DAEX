@@ -11,7 +11,7 @@
  * - The person's three actions are in `providerLoginWhereActions.ts`.
  */
 
-import { isRetiredLoginCopy } from "../../../shared/cloudSignIns";
+import { isRetiredLoginCopy, isRetiredOpenCodeSignIn } from "../../../shared/cloudSignIns";
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
 import { PROVIDER_LOGINS_CLOUD_SETTING, cloudChoiceKey, readCloudSetting } from "../../../shared/providerLoginsCloudSetting";
 import { accountIdentityOf, isProviderLoginProvider, type ProviderLoginOffHere, type ProviderLoginProvider } from "../../../shared/types/providerLogins";
@@ -64,6 +64,8 @@ export function retireLegacyLoginRows(vault: ProviderLoginVault): void {
   // Retired sign-ins are excluded from loginRows, including withheld rows.
   for (const row of vault.list(ACCOUNT_SCOPE_ALL)) {
     if (row.kind !== PROVIDER_LOGIN_VAULT_KIND || !isRetiredLoginCopy(row.kind, row.key) || row.deleted) continue;
+    // The vault redacts OpenCode values. A tombstone would sign out older computers.
+    if (isRetiredOpenCodeSignIn(row.kind, row.key)) continue;
     if (row.withheld) vault.forgetWithheld?.(ACCOUNT_SCOPE_ALL, row.kind, row.key);
     vault.remove(ACCOUNT_SCOPE_ALL, row.kind, row.key);
   }

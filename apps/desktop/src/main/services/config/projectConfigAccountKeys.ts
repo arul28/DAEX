@@ -202,8 +202,6 @@ const AI_KEYS: readonly MovedKeySpec[] = [
     ["modelHintMode", "Model hint"],
     // One project's old pause stays in its file: only a person's change writes the row.
     ["scheduledWorkPaused", "Pause all scheduled work"],
-    // Not `jevZenCreditEnabled`: it lets ADE spend this computer's own Zen
-    // sign-in, a choice made on each computer (useZenCredit).
   ] as const).map(([field, label]): MovedKeySpec => ({
     row: `ai.chat.${field}`,
     label,

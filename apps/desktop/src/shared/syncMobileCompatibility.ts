@@ -232,6 +232,18 @@ export const MOBILE_SYNC_OPTIONAL_REMOTE_COMMAND_ACTIONS = [
   "ai.antigravitySignInStatus",
   "ai.antigravitySignInComplete",
   "ai.antigravitySignInCancel",
+  // OpenCode accounts on this machine. Older hosts lack the polling commands.
+  "ai.opencodeAuthMethods",
+  "ai.opencodeAccounts",
+  "ai.opencodeAccountActivate",
+  "ai.opencodeAccountRename",
+  "ai.opencodeAccountRemove",
+  "ai.opencodeCloudConnect",
+  "ai.opencodeOAuthStart",
+  "ai.opencodeOAuthStatus",
+  "ai.opencodeOAuthCancel",
+  "ai.setOpencodeProviderKey",
+  "ai.clearOpencodeProviderKey",
   // The Free page's "Get free models": ADE's pinned OpenCode on the chat's
   // machine. Optional: an older host leaves the page without a download.
   "ai.pinnedToolStatus",

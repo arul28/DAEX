@@ -134,6 +134,7 @@
 		2554B4A83C7C5C53AE3497E6 /* SettingsMachineDashboard.swift in Sources */ = {isa = PBXBuildFile; fileRef = B035E7D1AF89EFD48713897B /* SettingsMachineDashboard.swift */; };
 		E2000000000000000000A630 /* SettingsProviderAccountsPreviews.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2000000000000000000A630 /* SettingsProviderAccountsPreviews.swift */; };
 		E2000000000000000000A620 /* SettingsProviderAccountSignIn.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2000000000000000000A620 /* SettingsProviderAccountSignIn.swift */; };
+		E2000000000000000000A640 /* SettingsOpenCodeAccounts.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2000000000000000000A640 /* SettingsOpenCodeAccounts.swift */; };
 		E5C0000000000000000C5001 /* SettingsProviderSignIns.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5C0000000000000000C5001 /* SettingsProviderSignIns.swift */; };
 		E2000000000000000000A610 /* SettingsProviderAccounts.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2000000000000000000A610 /* SettingsProviderAccounts.swift */; };
 		E2000000000000000000A611 /* SettingsProviderAccountSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2000000000000000000A611 /* SettingsProviderAccountSettings.swift */; };
@@ -986,6 +987,7 @@
 		B035E7D1AF89EFD48713897B /* SettingsMachineDashboard.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SettingsMachineDashboard.swift; path = ADE/Views/Settings/SettingsMachineDashboard.swift; sourceTree = "<group>"; };
 		D2000000000000000000A630 /* SettingsProviderAccountsPreviews.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SettingsProviderAccountsPreviews.swift; path = ADE/Views/Settings/SettingsProviderAccountsPreviews.swift; sourceTree = "<group>"; };
 		D2000000000000000000A620 /* SettingsProviderAccountSignIn.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SettingsProviderAccountSignIn.swift; path = ADE/Views/Settings/SettingsProviderAccountSignIn.swift; sourceTree = "<group>"; };
+		D2000000000000000000A640 /* SettingsOpenCodeAccounts.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SettingsOpenCodeAccounts.swift; path = ADE/Views/Settings/SettingsOpenCodeAccounts.swift; sourceTree = "<group>"; };
 		D5C0000000000000000C5001 /* SettingsProviderSignIns.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SettingsProviderSignIns.swift; path = ADE/Views/Settings/SettingsProviderSignIns.swift; sourceTree = "<group>"; };
 		D2000000000000000000A610 /* SettingsProviderAccounts.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SettingsProviderAccounts.swift; path = ADE/Views/Settings/SettingsProviderAccounts.swift; sourceTree = "<group>"; };
 		D2000000000000000000A611 /* SettingsProviderAccountSettings.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SettingsProviderAccountSettings.swift; path = ADE/Views/Settings/SettingsProviderAccountSettings.swift; sourceTree = "<group>"; };
@@ -2395,6 +2397,7 @@
 				A1D000000000000000000003 /* SettingsMachineUpdates.swift */,
 				D2000000000000000000A630 /* SettingsProviderAccountsPreviews.swift */,
 				D2000000000000000000A620 /* SettingsProviderAccountSignIn.swift */,
+				D2000000000000000000A640 /* SettingsOpenCodeAccounts.swift */,
 				D5C0000000000000000C5001 /* SettingsProviderSignIns.swift */,
 				D2000000000000000000A610 /* SettingsProviderAccounts.swift */,
 				D2000000000000000000A611 /* SettingsProviderAccountSettings.swift */,
@@ -3463,6 +3466,7 @@
 				2554B4A83C7C5C53AE3497E6 /* SettingsMachineDashboard.swift in Sources */,
 				E2000000000000000000A630 /* SettingsProviderAccountsPreviews.swift in Sources */,
 				E2000000000000000000A620 /* SettingsProviderAccountSignIn.swift in Sources */,
+				E2000000000000000000A640 /* SettingsOpenCodeAccounts.swift in Sources */,
 				E5C0000000000000000C5001 /* SettingsProviderSignIns.swift in Sources */,
 				E2000000000000000000A610 /* SettingsProviderAccounts.swift in Sources */,
 				E2000000000000000000A611 /* SettingsProviderAccountSettings.swift in Sources */,

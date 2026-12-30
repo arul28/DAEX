@@ -4,20 +4,14 @@
  * the agents themselves (`providerBrand`).
  *
  * A maker that is also an agent here keeps that agent's brand. Any other one
- * is its color and its mark: the mark stands on a banner of that color, and
- * the same mark, large and faint, is the banner's art. A maker with no mark
- * we know stands as its initial, on the theme's accent.
+ * is its color and its mark: the mark stands on a banner of that color. A
+ * maker with no mark we know stands as its initial, on the theme's accent.
+ * No banner has art: the words need that room on a phone.
  */
 import type { CSSProperties, ReactNode } from "react";
-import { OpenCode } from "../../../../lib/lobeIcons";
 import { lobeProviderIconSrc } from "../../../../lib/lobeProviderIconSrc";
 import { GitLabMark, InkMark } from "../../../shared/ProviderLogos";
 import { THEME_ACCENT, providerBrand, type ProviderBrand } from "../providerBrand";
-
-type OpenCodeProviderBrand = ProviderBrand & {
-  /** The mark again, for the banner's art. Null when the brand has art of its own. */
-  artMark: ((size: number) => ReactNode) | null;
-};
 
 /** Makers that already have a brand here, under another id. */
 const AGENT_BRANDS: Record<string, string> = {
@@ -105,14 +99,9 @@ function tintBanner(tint: string): CSSProperties {
   };
 }
 
-export function openCodeProviderBrand(providerId: string, providerName: string): OpenCodeProviderBrand {
+export function openCodeProviderBrand(providerId: string, providerName: string): ProviderBrand {
   const agent = AGENT_BRANDS[providerId];
-  if (agent) {
-    const brand = providerBrand(agent);
-    // OpenCode's wordmark sits where these longer titles end; its mark does not.
-    if (agent === "opencode") return { ...brand, bannerArt: undefined, artMark: (size) => <OpenCode size={size} /> };
-    return { ...brand, artMark: null };
-  }
+  if (agent) return { ...providerBrand(agent), bannerArt: undefined };
   const tint = TINTS[providerId] ?? THEME_ACCENT;
   const mark = ownMark(providerId) ?? initialMark(providerName);
   return {
@@ -120,6 +109,5 @@ export function openCodeProviderBrand(providerId: string, providerName: string):
     banner: tintBanner(tint),
     softShade: true,
     logo: { kind: "solid", mark, face: "#FFFFFF", side: `color-mix(in oklab, ${tint} 42%, black)` },
-    artMark: mark,
   };
 }

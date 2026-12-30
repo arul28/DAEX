@@ -348,10 +348,12 @@ struct SettingsProviderCloudComputers: View {
   }
 
   let syncService: SyncService
-  /// Nil for Antigravity, which keeps one sign-in on each computer.
+  /// Nil for Antigravity, which keeps one sign-in on each computer, and for OpenCode.
   let provider: ProviderAccountProvider?
   /// Antigravity's sheet, held by the page.
   var antigravityRoute: Binding<AntigravitySheetRoute?> = .constant(nil)
+  /// OpenCode's sign-in sheet, held by the page. Set only on OpenCode's page.
+  var openCodeRoute: Binding<OpenCodeSignInRoute?>? = nil
   var machineOptions: [IntegrationMachineOption] = []
   var onChanged: () -> Void = {}
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
@@ -373,12 +375,13 @@ struct SettingsProviderCloudComputers: View {
   @State private var wakeTask: Task<Void, Never>?
 
   private func canWake(_ computer: CloudServerInstance) -> Bool {
-    provider == nil && computer.isResting && computer.machineKey != nil && computer.unavailable == nil
+    provider == nil && openCodeRoute == nil && computer.isResting && computer.machineKey != nil && computer.unavailable == nil
       && !computer.signedOut && !computer.pastDue && !computer.isUpdating && !computer.macStopping && !computer.isStopping
   }
 
   private func supported(_ host: ProviderAccountsHost) -> Bool {
-    provider == nil ? host.supportsProviderAccountsAction(settingsProviderSignInAction(.antigravity)) : host.supportsProviderAccounts
+    if openCodeRoute != nil { return host.supportsProviderAccountsAction("ai.opencodeAccounts") }
+    return provider == nil ? host.supportsProviderAccountsAction(settingsProviderSignInAction(.antigravity)) : host.supportsProviderAccounts
   }
 
   private static func name(_ computer: CloudServerInstance) -> String {
@@ -425,7 +428,9 @@ struct SettingsProviderCloudComputers: View {
     let picked = groups.awake.first { $0.id == selected?.instance && $0.machineKey == selected?.machine }
     ADESettingsSection(
       "Cloud computers",
-      hint: "Each has its own \(provider?.title ?? "Antigravity") sign-in.",
+      hint: openCodeRoute != nil
+        ? "Accounts stay on each computer."
+        : "Each has its own \(provider?.title ?? "Antigravity") sign-in.",
       symbol: "cloud",
       tint: .violet,
       trailing: {
@@ -477,7 +482,20 @@ struct SettingsProviderCloudComputers: View {
         if !failed && (host == nil || host.map(supported) == false) {
           accountControls(computer)
         }
-        if provider == nil {
+        if let openCodeRoute {
+          if machine != nil, host.map(supported) != false {
+            OpenCodeComputerSection(
+              syncService: syncService,
+              machineName: name,
+              machineKey: selected.machine,
+              host: host,
+              isCloudComputer: true,
+              route: openCodeRoute,
+              onChanged: onChanged
+            )
+            .id(selected.machine)
+          }
+        } else if provider == nil {
           if machine != nil, host.map(supported) != false {
             AntigravityComputerSection(
               machineName: name,
@@ -654,7 +672,6 @@ struct SettingsCloudProviderAccess: View {
   let syncService: SyncService
   let provider: CloudCatalogProvider
   @ObservedObject private var launches = AccountCloudLaunchStore.shared
-  @ObservedObject private var apiConnections = ApiConnectionsStore.shared
   @State private var signIns: CloudAccountSignIns?
   @State private var signInsError: String?
   @State private var saveGeneration = 0
@@ -666,14 +683,16 @@ struct SettingsCloudProviderAccess: View {
   #endif
 
   var body: some View {
-    let hasSharedConnection: Bool? = apiConnections.hasLoaded && apiConnections.loadError == nil
-      ? apiConnections.connections.contains { $0.whereScope.allowsCloud } : nil
     let keys = signIns ?? launches.accountSignIns
     // Codex and Antigravity keep their sign-ins under Cloud computers, so this
     // section holds only the key.
     let native = NativeApiKeyProvider(settingsProviderId: provider.provider)
+    let signIn = keys?.signIns.first { $0.providers.contains(provider.provider) }
+    // OpenCode's providers take their keys on the API keys page. The older
+    // OpenRouter key, which Pi shares, shows only while one is saved.
+    let isOpenCode = provider.provider == "opencode"
     ADESettingsSection(
-      native == nil ? "\(Brand.cloudName) access" : SettingsCloudNativeApiKeySection.title,
+      isOpenCode ? "Other providers" : native == nil ? "\(Brand.cloudName) access" : SettingsCloudNativeApiKeySection.title,
       hint: native == nil ? nil : SettingsCloudNativeApiKeySection.hint,
       symbol: native == nil ? nil : "key.fill",
       tint: .amber
@@ -694,21 +713,23 @@ struct SettingsCloudProviderAccess: View {
         )
       }
       ADESettingsRows {
-        SettingsCloudProviderRow(
-          syncService: syncService,
-          provider: provider,
-          hasSharedConnection: hasSharedConnection,
-          signIn: keys?.signIns.first { $0.providers.contains(provider.provider) },
-          vaultUnknown: signInsError != nil || keys == nil || keys?.unknown == true,
-          carried: keys?.carried[provider.provider],
-          beginSave: beginSave,
-          finishSave: finishSave
-        )
+        if isOpenCode { OpenCodeApiKeysRow(syncService: syncService) }
+        if !isOpenCode || signIn?.saved == true {
+          SettingsCloudProviderRow(
+            syncService: syncService,
+            provider: provider,
+            signIn: signIn,
+            vaultUnknown: signInsError != nil || keys == nil || keys?.unknown == true,
+            carried: keys?.carried[provider.provider],
+            beginSave: beginSave,
+            finishSave: finishSave
+          )
+        }
       }
     }
     .task {
       #if DEBUG
-      if apiConnections.previewing {
+      if ApiConnectionsStore.shared.previewing {
         signIns = ApiConnectionPreview.signIns
         return
       }
@@ -776,7 +797,6 @@ private struct SettingsCloudKeySave {
 private struct SettingsCloudProviderRow: View {
   let syncService: SyncService
   let provider: CloudCatalogProvider
-  let hasSharedConnection: Bool?
   let signIn: CloudAccountSignIn?
   let vaultUnknown: Bool
   /// Whether ADE desktop's sign-in reached ADE Cloud (a `desktop` provider); nil when unknown.
@@ -802,13 +822,12 @@ private struct SettingsCloudProviderRow: View {
   private var takesOptionalKey: Bool { isCodex || isAntigravity }
   private var saved: Bool { signIn?.saved == true }
   private var title: String {
-    if provider.provider == "opencode" { return "OpenRouter" }
+    if isOpenRouter { return "OpenRouter" }
     guard takesOptionalKey, let native = NativeApiKeyProvider(settingsProviderId: provider.provider) else { return provider.label }
     return signIn?.keyName ?? native.keyName
   }
-  private var hasConnection: Bool {
-    provider.provider == "opencode" && (hasSharedConnection ?? provider.models.contains { $0.id.hasPrefix("opencode/daex-") })
-  }
+  /// The saved OpenRouter key. The row is not shown without one.
+  private var isOpenRouter: Bool { provider.provider == "opencode" }
 
   private var status: (text: String, tone: ADEKitTone) {
     if takesOptionalKey {
@@ -816,11 +835,10 @@ private struct SettingsCloudProviderRow: View {
       return (vaultUnknown ? "Not checked" : "Not added", .neutral)
     }
     if perComputer { return ("Per computer", .neutral) }
-    if provider.provider == "opencode" && !saved && !hasConnection { return ("Optional", .neutral) }
+    if isOpenRouter { return ("Key saved", .ok) }
     switch provider.remoteSignIn {
     case "desktop": return carried == true ? ("Signed in from \(Brand.name) desktop", .ok) : ("Sign in from \(Brand.name) desktop", .neutral)
     case "api_key":
-      if hasConnection { return ("API connected", .ok) }
       if saved { return ("Key saved", .ok) }
       return vaultUnknown ? ("Couldn't check", .neutral) : ("Needs a key", .warn)
     default: return ("Signs in at your first chat", .neutral)
@@ -839,8 +857,7 @@ private struct SettingsCloudProviderRow: View {
         : "Optional. Billed to your Gemini API."
     }
     if perComputer { return "Not shared. Sign in on each cloud computer" }
-    if hasConnection { return "Uses the API connections you share with \(Brand.cloudName). OpenRouter is optional." }
-    if provider.provider == "opencode", !saved { return "Share an API connection or add an OpenRouter key." }
+    if isOpenRouter { return "Shared with Pi" }
     switch provider.remoteSignIn {
     case "desktop":
       return carried == true
@@ -878,7 +895,7 @@ private struct SettingsCloudProviderRow: View {
         .font(.system(size: 12.5))
         .foregroundStyle(ADEColor.textSecondary)
         .fixedSize(horizontal: false, vertical: true)
-      if !vaultUnknown, (!perComputer && provider.remoteSignIn == "api_key") || takesOptionalKey, let signIn {
+      if !vaultUnknown, (!perComputer && provider.remoteSignIn == "api_key") || takesOptionalKey || isOpenRouter, let signIn {
         if editing {
           HStack(spacing: 8) {
             SecureField(signIn.keyName, text: $value)
@@ -908,7 +925,7 @@ private struct SettingsCloudProviderRow: View {
           }
         } else {
           HStack(spacing: 8) {
-            Button(saved ? "Replace" : hasConnection ? "Add OpenRouter key" : "Add key") { editing = true }
+            Button(saved ? "Replace" : "Add key") { editing = true }
               .buttonStyle(ADEKitButtonStyle())
             if saved {
               Button("Remove", action: remove)

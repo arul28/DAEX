@@ -20,7 +20,7 @@ import {
 import { PROVIDER_LOGIN_CARRY } from "./providerLoginCarry";
 import { createGhCliStatus } from "./providerLoginGhCli";
 import { originId } from "./providerLoginPayload";
-import { APPLY_MESSAGES, accountGithubLogin, accountGithubVaultSummary, LOCAL_MESSAGES, LOCAL_STATE_RANK, OFF_MESSAGES, type SyncShared } from "./providerLoginSyncShared";
+import { APPLY_MESSAGES, accountGithubLogin, accountGithubVaultSummary, isSavedKeySource, LOCAL_MESSAGES, LOCAL_STATE_RANK, OFF_MESSAGES, type SyncShared } from "./providerLoginSyncShared";
 import { BRAND } from "../../../shared/brand";
 
 export function createStatus(s: SyncShared) {
@@ -101,7 +101,9 @@ export function createStatus(s: SyncShared) {
 
   function appliedStatus(provider: ProviderLoginProvider | null): ProviderLoginApplied[] {
     const entries = s.appliedCache?.applied ?? {};
-    const places = [...new Set([...applyStates.keys(), ...Object.keys(entries)])].sort();
+    const places = [...new Set([...applyStates.keys(), ...Object.keys(entries)])]
+      .filter((place) => entries[place]?.provider !== "opencode" || isSavedKeySource(entries[place]?.source))
+      .sort();
     return places
       .map((place): ProviderLoginApplied => {
         const placeProvider = place.startsWith("pi:") ? "pi" : place;

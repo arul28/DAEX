@@ -26,6 +26,7 @@ import {
   adeCloudPageLine,
   adeCloudTile,
   cloudSignInsOn,
+  isPerComputerTile,
   type AdeCloudTile,
 } from "./adeCloudSignInModel";
 import { useAdeCloudSignIns, type AdeCloudSignInsState } from "./useAdeCloudSignIns";
@@ -270,8 +271,7 @@ export function AdeCloudProvidersView({
         <div className="ade-pvl-grid">
           {withApiKeysTile(tiles.map(({ descriptor, tile }) => {
             const brand = providerBrand(descriptor.id);
-            const claudeOnly = descriptor.id === "claude";
-            const perComputer = claudeOnly || ((descriptor.id === "codex" || descriptor.id === "antigravity") && tile.state !== "connected");
+            const perComputer = isPerComputerTile(tile);
             return (
               <ProviderTileView
                 key={descriptor.id}

@@ -22,7 +22,7 @@ import {
   sharedOpenCodeProfileFor,
 } from "./openCodeConfig";
 import { acquireOpenCodeServer, type OpenCodeServerLease, type OpenCodeServerOwnerKind } from "./openCodeServer";
-import { providerLoginGate } from "../providerLogins/providerLoginHooks";
+import { resolveOpenCodeLaunchBinding } from "./openCodeLaunchBinding";
 import { BRAND } from "../../../shared/brand";
 
 /**
@@ -156,7 +156,6 @@ export function isOpenCodeNotFoundError(error: unknown): boolean {
  * a binary. `onDownload` runs only when this call waits for that download.
  */
 export async function ensureOpenCodeAvailable(onDownload?: () => void): Promise<void> {
-  const hadBinary = Boolean(resolveOpenCodeBinaryPath());
   const download = pinnedToolDownload("opencode");
   if (download) {
     onDownload?.();
@@ -164,11 +163,6 @@ export async function ensureOpenCodeAvailable(onDownload?: () => void): Promise<
   }
   if (!resolveOpenCodeBinaryPath()) {
     throw pinnedToolNotReadyError("opencode", "OpenCode");
-  }
-  if (!hadBinary) {
-    // OpenCode was missing when the pre-turn login gate ran; apply carried sign-in now.
-    const gate = providerLoginGate("opencode");
-    if (gate) await gate;
   }
 }
 
@@ -201,7 +195,7 @@ export function openCodePromptFiles(filePaths: readonly string[]): OpenCodePromp
 }
 
 /** Keys that must never reach an agent's shell commands. */
-const SESSION_ENV_EXCLUDED = new Set(["OPENCODE_SERVER_PASSWORD", "OPENCODE_PASSWORD", ADE_OPENCODE_LAUNCH_ENV]);
+const SESSION_ENV_EXCLUDED = new Set(["OPENCODE_SERVER_PASSWORD", "OPENCODE_PASSWORD", "OPENCODE_API_KEY", "OPENCODE_GO_API_KEY", ADE_OPENCODE_LAUNCH_ENV]);
 
 /**
  * An environment as the variables OpenCode runs a session's shell commands
@@ -278,6 +272,7 @@ export async function startOpenCodeChatSession(args: {
       personal: args.config.personal,
       mcpServers: args.config.mcpServers,
       presetProviders: args.config.presetProviders,
+      nativeAccount: args.config.nativeAccount,
     }),
     config: buildOpenCodeConfig(args.config),
     ownerKind: args.ownerKind ?? "chat",
@@ -425,11 +420,15 @@ export async function runOpenCodeTextPrompt(args: {
   // gets no session and no prompt.
   if (args.signal?.aborted) throw new Error("OpenCode prompt aborted.");
   const targetModel = helperModelRef(args.modelDescriptor, args.reasoningEffort);
+  const binding = await resolveOpenCodeLaunchBinding({
+    model: targetModel, pin: {}, sessionId: "helper", forNewSession: true,
+  });
   await ensureOpenCodeApiConnectionsForLaunch(targetModel, args.logger);
   if (args.signal?.aborted) throw new Error("OpenCode prompt aborted.");
   const lease = await acquireOpenCodeServer({
-    profile: sharedOpenCodeProfileFor(args.config.projectConfig),
-    config: buildOpenCodeConfig(args.config),
+    profile: binding ? openCodeProfileFor({ projectConfig: args.config.projectConfig, presetProviders: binding, isolated: true })
+      : sharedOpenCodeProfileFor(args.config.projectConfig),
+    config: buildOpenCodeConfig(binding ? { ...args.config, presetProviders: binding, isolated: true } : args.config),
     // A running shared server keeps the chats' fuller config (skills, local
     // models); a helper prompt only seeds a server that is starting.
     configMode: "if-starting",

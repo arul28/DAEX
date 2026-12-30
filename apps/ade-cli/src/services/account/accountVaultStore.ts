@@ -31,7 +31,7 @@ import {
   ACCOUNT_VAULT_NO_REVISION,
   type AccountVaultWriteOptions,
 } from "../../../../desktop/src/shared/types/accountVault";
-import { isRetiredClaudeSignIn, isRetiredLoginCopy } from "../../../../desktop/src/shared/cloudSignIns";
+import { isRetiredClaudeSignIn, isRetiredLoginCopy, isRetiredOpenCodeSignIn } from "../../../../desktop/src/shared/cloudSignIns";
 import { whereAllowsLocalMachine } from "../../../../desktop/src/main/services/account/localMachineIdentity";
 import type { WhereScope } from "../../../../desktop/src/shared/whereScope";
 
@@ -851,7 +851,7 @@ export function createAccountVaultStore(args: {
       const all: SplitKey[] = [];
       for (const composite of Object.keys(cache.readCache().rows)) {
         const split = splitCacheKey(composite);
-        if (split) all.push({ composite, split });
+        if (split && !isRetiredOpenCodeSignIn(split.kind, split.key)) all.push({ composite, split });
       }
       // Stable, so keys equal across scopes keep the cache's order, as before.
       all.sort((left, right) => left.split.key.localeCompare(right.split.key));
@@ -977,7 +977,7 @@ export function createAccountVaultStore(args: {
       items: ReadonlyArray<{ scope: string; kind: AccountVaultItemKind; key: string }>,
       change: AccountVaultWhereChange,
     ): Promise<"ok" | "unsupported" | "stale" | "unavailable"> {
-      if (!args.relay?.putAccountVaultWhere) return "unsupported";
+      if (!args.relay?.putAccountVaultWhere || items.some(({ kind, key }) => isRetiredOpenCodeSignIn(kind, key))) return "unsupported";
       // A write still queued here goes first, so the account has every row the
       // switch is about. If sync fails or any requested item is still queued
       // locally (not yet uploaded), refuse rather than scoping only a subset

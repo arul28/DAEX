@@ -8185,7 +8185,7 @@ const adeBridge = {
     setOpencodeProviderKey: async (args: {
       providerId: string;
       key: string;
-    }, pin?: OpenProjectBinding | null): Promise<{ ok: boolean; error?: string }> =>
+    }, pin?: OpenProjectBinding | null): Promise<OpenCodeAccountActionResult> =>
       clearAround(
         () => aiStatusCache.clear(),
         () =>
@@ -8195,7 +8195,7 @@ const adeBridge = {
       ),
     clearOpencodeProviderKey: async (args: {
       providerId: string;
-    }, pin?: OpenProjectBinding | null): Promise<{ ok: boolean; error?: string }> =>
+    }, pin?: OpenProjectBinding | null): Promise<OpenCodeAccountActionResult> =>
       clearAround(
         () => aiStatusCache.clear(),
         () =>

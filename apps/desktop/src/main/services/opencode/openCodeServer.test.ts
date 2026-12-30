@@ -9,9 +9,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type * as OnDemand from "../../../../../ade-cli/src/services/tools/onDemand";
 import type * as OffThreadSpawn from "../shared/offThreadSpawn";
 import type * as BinaryManager from "./openCodeBinaryManager";
+import { loadNodeSqlite } from "../projects/readOnlySqlite";
 import { resolveAdeOpenCodeIsolationPaths } from "../../../shared/opencodeDataHome";
 import { connectSentry, wasReportedToSentry, type SentryApi } from "../../../shared/sentry/capture";
 import { windowsPowerShellCommand } from "../shared/processExecution";
+import * as hostRuntimeEnv from "../shared/hostRuntimeEnv";
 import {
   acquireOpenCodeServer,
   classifyOpenCodeLaunchFailure,
@@ -23,7 +25,7 @@ import {
   writeManagedServerRecord,
 } from "./openCodeServerOrphans";
 import { applyOpenCodeSessionMode } from "./openCodeSession";
-import { buildOpenCodeConfig, openCodeSessionRulesFor, type OpenCodePermissionRule } from "./openCodeConfig";
+import { buildOpenCodeConfig, openCodeProfileFor, openCodeSessionRulesFor, type OpenCodePermissionRule } from "./openCodeConfig";
 
 const spawnSyncMock = vi.hoisted(() => vi.fn());
 vi.mock("node:child_process", () => ({
@@ -309,19 +311,22 @@ describe("OpenCode server diagnostics", () => {
   });
 });
 
-describe("OpenCode shared server idle window", () => {
+describe("OpenCode server profiles and idle window", () => {
   afterEach(() => {
     vi.useRealTimers();
   });
 
-  const startServer = async (key: string, oneOff: boolean) => {
+  const mockServerStart = () => {
     vi.mocked(spawn).mockImplementationOnce(((_command: string, args: string[]) => {
       const stdout = new PassThrough();
       const port = args.join(" ").match(/--port=(\d+)/)?.[1];
       setImmediate(() => stdout.write(`server listening on http://127.0.0.1:${port}\n`));
       return Object.assign(new EventEmitter(), { stdout, stderr: new PassThrough(), pid: undefined, exitCode: null, signalCode: null, kill: () => true });
     }) as unknown as typeof spawn);
-    return await acquire(key, oneOff);
+  };
+  const startServer = (key: string, oneOff: boolean) => {
+    mockServerStart();
+    return acquire(key, oneOff);
   };
   const acquire = (key: string, oneOff: boolean) =>
     acquireOpenCodeServer({ profile: { key, isolated: false, shared: true }, ownerKind: "auth", oneOff });
@@ -338,6 +343,103 @@ describe("OpenCode shared server idle window", () => {
     finish();
     await pending;
     expect(lease.isAlive()).toBe(false);
+  });
+
+  it.each([
+    { source: "shared", strip: [], keep: ["OPENAI_API_KEY", "COPILOT_GITHUB_TOKEN", "OPENCODE_CONFIG_CONTENT"] },
+    { source: "OpenAI", strip: ["OpenAI_Api_Key", "OPENAI_API_KEY", "OPENAI_ORG_ID", "OPENAI_ORGANIZATION", "OPENAI_PROJECT"] },
+    { source: "github-copilot", strip: ["COPILOT_GITHUB_TOKEN", "gH_ToKen", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"] },
+    { source: "github-copilot-enterprise", strip: ["COPILOT_GITHUB_TOKEN", "Gh_Enterprise_Token"] },
+    {
+      source: "google",
+      strip: ["Google_Api_Key", "GEMINI_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY", "google_application_credentials", "GOOGLE_GENAI_USE_VERTEXAI"],
+      keep: ["ANTHROPIC_API_KEY"],
+    },
+    { source: "google-ai-plan", strip: ["GOOGLE_GENERATIVE_AI_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "gemini_api_key"] },
+    {
+      source: "google-vertex",
+      strip: [
+        "GOOGLE_VERTEX_API_KEY", "Google_Api_Key", "GOOGLE_VERTEX_ENDPOINT", "GOOGLE_GENAI_USE_VERTEXAI",
+        "GOOGLE_VERTEX_PROJECT", "GOOGLE_VERTEX_LOCATION", "VERTEX_LOCATION", "CLOUD_ML_REGION",
+        "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION", "Google_Cloud_Quota_Project",
+        "CLOUDSDK_CORE_PROJECT", "GCP_PROJECT", "GCLOUD_PROJECT",
+      ],
+      keep: ["GOOGLE_APPLICATION_CREDENTIALS", "CLOUDSDK_CONFIG"],
+    },
+    {
+      source: "google-vertex-anthropic",
+      strip: [
+        "GOOGLE_API_KEY", "Gemini_Api_Key", "GOOGLE_GENERATIVE_AI_API_KEY", "GOOGLE_VERTEX_API_KEY", "GOOGLE_VERTEX_ENDPOINT",
+        "ANTHROPIC_API_KEY", "Anthropic_Auth_Token", "ANTHROPIC_BASE_URL", "ANTHROPIC_VERTEX_BASE_URL",
+        "ANTHROPIC_VERTEX_PROJECT_ID", "GOOGLE_VERTEX_PROJECT", "GOOGLE_VERTEX_LOCATION", "Vertex_Region_Claude_4_5_Opus",
+        "CLOUDSDK_CORE_PROJECT", "GOOGLE_CLOUD_QUOTA_PROJECT", "GOOGLE_GENAI_USE_VERTEXAI",
+      ],
+      keep: ["GOOGLE_APPLICATION_CREDENTIALS", "CLOUDSDK_CONFIG"],
+    },
+    {
+      source: "amazon-bedrock",
+      strip: ["AWS_BEARER_TOKEN_BEDROCK", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_PROFILE"],
+      keep: ["AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE"],
+    },
+    { source: "azure", strip: ["AZURE_API_KEY", "AZURE_COGNITIVE_SERVICES_API_KEY", "Azure_OpenAI_Api_Key"], keep: ["AZURE_CONFIG_DIR"] },
+    { source: "azure-cognitive-services", strip: ["Azure_Cognitive_Services_Api_Key", "AZURE_API_KEY"], keep: ["AZURE_CONFIG_DIR"] },
+    {
+      source: "claude-agent",
+      strip: ["CLAUDE_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"],
+      keep: ["CLAUDE_CONFIG_DIR"],
+    },
+    { source: "anthropic", strip: ["Anthropic_Auth_Token", "ANTHROPIC_BASE_URL"] },
+    { source: "xai", strip: ["GROK_API_KEY", "XAI_BASE_URL"] },
+  ])("isolates $source on Windows while preserving native login discovery", async ({ source, strip, keep = [] }) => {
+    const nativeAccount = source === "shared" ? undefined : { source, id: "account:test" };
+    const blocked = [...strip, "opencode_api_key", "OpenCode_Go_Api_Key", "opencode_db", "OpenCode_Password",
+      "Opencode_Config", "xdg_data_home", "Opencode_Server_Password"];
+    if (nativeAccount) blocked.push("opencode_config_content", "OpenCode_Config_Dir", "xdg_config_home");
+    const kept = [...keep, "OPENCODE_CLAUDE_PATH", "OPENROUTER_API_KEY"];
+    vi.spyOn(hostRuntimeEnv, "userProcessEnv").mockImplementation(() =>
+      Object.fromEntries([...blocked, ...kept].map((key) => [key, "fixture"])));
+    mockServerStart();
+    const lease = await acquireOpenCodeServer({
+      profile: openCodeProfileFor({ projectConfig: {}, nativeAccount }),
+      ownerKind: nativeAccount ? "chat" : "auth",
+    });
+    lease.release({ stopIfUnused: true });
+    const env = vi.mocked(spawn).mock.calls.at(-1)?.[2]?.env;
+    for (const key of blocked) expect(env).not.toHaveProperty(key);
+    for (const key of kept) expect(env?.[key]).toBe("fixture");
+    const paths = resolveAdeOpenCodeIsolationPaths();
+    expect(env?.XDG_DATA_HOME).toBe(paths.dataHome);
+    expect(env?.XDG_CONFIG_HOME).toBe(nativeAccount ? paths.configHome : undefined);
+    expect(env?.OPENCODE_DISABLE_PROJECT_CONFIG).toBe(nativeAccount ? "1" : undefined);
+  });
+
+  it("isolates saved Console credentials before startup, including inactive keys, without changing secrets or other providers", async () => {
+    const dir = path.join(resolveAdeOpenCodeIsolationPaths().dataHome, "opencode");
+    fs.mkdirSync(dir, { recursive: true });
+    const { DatabaseSync } = loadNodeSqlite();
+    const db = new DatabaseSync(path.join(dir, "opencode.db"));
+    try {
+      db.exec("CREATE TABLE credential (integration_id TEXT, value TEXT, active INTEGER)");
+      const rows = [
+        ["opencode", "oauth"], ["opencode-go", "oauth"], ["opencode", "key"], ["opencode-go", "key"],
+        ["openai", "oauth"], ["openrouter", "key"],
+      ].map(([integration, type]) => ({
+        integration, value: JSON.stringify({ type, marker: "unchanged" }),
+        active: integration === "opencode-go" ? 0 : 1,
+      }));
+      for (const row of rows) {
+        db.prepare("INSERT INTO credential VALUES (?, ?, ?)").run(row.integration, row.value, row.active);
+      }
+      for (const key of ["legacy-first", "legacy-second"]) {
+        const lease = await startServer(key, true);
+        lease.release({ stopIfUnused: true });
+        expect(db.prepare("SELECT integration_id AS integration, value, active FROM credential ORDER BY rowid").all())
+          .toEqual(rows.map((row) => ["opencode", "opencode-go"].includes(row.integration)
+            ? { ...row, integration: "daex-retired-" + row.integration } : row));
+      }
+    } finally {
+      db.close();
+    }
   });
 
   it("stops a server only one-off work used soon, but not before a login renewal can land", async () => {
@@ -363,6 +465,51 @@ describe("OpenCode shared server idle window", () => {
     expect(chat.isAlive()).toBe(true);
     await vi.advanceTimersByTimeAsync(2 * 60_000);
     expect(chat.isAlive()).toBe(false);
+  });
+});
+
+describe("OpenCode Console configuration", () => {
+  it("excludes every spelling of the selected native account after merging providers", () => {
+    const config = buildOpenCodeConfig({
+      isolated: true,
+      nativeAccount: { source: "OpenAI", id: "account:test" },
+      projectConfig: {
+        ai: {
+          apiKeys: { " OpenAI ": "project", "openai-other": "unrelated" },
+          customProviders: [{ id: "OPENAI", name: "Alias", baseURL: "https://example.org", models: ["alias"] }],
+          customModelSlugs: ["OpenAi/alias"],
+        },
+      },
+      apiConnectionProviders: { openai: { settings: { apiKey: "synced" } } },
+      presetProviders: { OpenAI: { settings: { apiKey: "preset" } } },
+    });
+    expect(config.providers).toEqual({ "openai-other": { settings: { apiKey: "unrelated" } } });
+  });
+
+  it("reserves Zen and Go for the launch preset and keeps native Console sign-in off", () => {
+    const args = {
+      projectConfig: {
+        ai: {
+          apiKeys: { opencode: "project", " OpenCode-Go ": "project", other: "unrelated" },
+          customProviders: [{ id: "opencode", name: "Other", baseURL: "https://example.org", models: ["alias"] }],
+          customModelSlugs: ["opencode/alias", "opencode-go/alias"],
+        },
+      },
+      apiConnectionProviders: { "opencode-go": { settings: { apiKey: "implicit" } } },
+    };
+    const config = buildOpenCodeConfig(args);
+    expect(config.providers).toEqual({ other: { settings: { apiKey: "unrelated" } } });
+    for (const resource of ["opencode", "opencode-go"]) {
+      expect(config.policies).toContainEqual({ action: "integration.connect", resource, effect: "deny" });
+    }
+    const presetProviders = {
+      opencode: { settings: { apiKey: "public" } },
+      "opencode-go": { settings: { apiKey: "selected", baseURL: "https://example.org/go" }, models: { chosen: {} } },
+    };
+    expect(buildOpenCodeConfig({ ...args, presetProviders }).providers).toEqual({
+      other: { settings: { apiKey: "unrelated" } },
+      ...presetProviders,
+    });
   });
 });
 
@@ -400,21 +547,29 @@ describe("OpenCode session mode", () => {
 
 /**
  * OpenCode's evaluation: the last rule whose action and resource match wins
- * (`*` matches anything). Enough to read what a rule list decides.
+ * (the guards use exact strings and leading wildcards).
  */
 function decide(rules: readonly OpenCodePermissionRule[], action: string, resource: string): string | undefined {
-  const matches = (pattern: string, value: string) => pattern === "*" || pattern === value;
+  const matches = (pattern: string, value: string) =>
+    pattern.startsWith("*") ? value.endsWith(pattern.slice(1)) : pattern === value;
   return [...rules].reverse().find((rule) => matches(rule.action, action) && matches(rule.resource, resource))?.effect;
 }
 
 describe("OpenCode lane guard", () => {
-  const agents = buildOpenCodeConfig({ projectConfig: {} as never }).agents as Record<string, { permissions: OpenCodePermissionRule[] }>;
+  const config = buildOpenCodeConfig({ projectConfig: {} as never });
+  const agents = config.agents as Record<string, { permissions: OpenCodePermissionRule[] }>;
+
+  it("sets a server-wide API deny for children that inherited pre-2.7 rules", () => {
+    expect(config.policies).toContainEqual({ action: "tool.use", resource: "opencode_api:*", effect: "deny" });
+  });
 
   it.each([
     ["edit session", openCodeSessionRulesFor("edit")],
     ["plan session", openCodeSessionRulesFor("plan")],
     ["config-toml session", openCodeSessionRulesFor("config-toml")],
+    ["default session", openCodeSessionRulesFor(null)],
     ["ade-edit agent", agents["ade-edit"]!.permissions],
+    ["ade-plan agent", agents["ade-plan"]!.permissions],
     ["ade-helper agent", agents["ade-helper"]!.permissions],
   ])("keeps a %s out of OpenCode's worktree tools and off its own lane", (_label, rules) => {
     expect(decide(rules, "opencode_worktree_create", "*")).toBe("deny");
@@ -422,26 +577,45 @@ describe("OpenCode lane guard", () => {
     for (const tool of ["move", "create", "prompt", "interrupt"]) {
       expect(decide(rules, `opencode_session_${tool}`, "*"), tool).toBe("deny");
     }
-    // `worktree_remove` asks for `edit` on the worktree, relative to the session directory.
-    expect(decide(rules, "edit", ".")).toBe("deny");
+    expect(decide(rules, "opencode_api", "POST /api/session")).toBe("deny");
+    expect(decide(rules, "opencode_api", "GET /api/worktree")).toBe("deny");
+    // Both worktree_create and worktree_remove check edit on the lane root in 2.7.
+    for (const root of [".", "..", "../.."]) {
+      expect(decide(rules, "edit", root), root).toBe("deny");
+    }
   });
 
   // Full access has no lane guard, but chats are still made the DAEX way (owner's rule).
   it.each([
     ["full-auto session", openCodeSessionRulesFor("full-auto")],
     ["ade-full-auto agent", agents["ade-full-auto"]!.permissions],
-  ])("lets a %s use every tool but the ones that start or steer other sessions", (_label, rules) => {
+  ])("keeps the session and API restrictions in a %s", (_label, rules) => {
     expect(decide(rules, "opencode_worktree_create", "*")).toBe("allow");
     expect(decide(rules, "subagent", "general")).toBe("allow");
+    expect(decide(rules, "execute", "*")).toBe("allow");
+    expect(decide(rules, "webfetch", "https://example.com")).toBe("allow");
+    expect(decide(rules, "opencode_api", "POST /api/session/other/prompt")).toBe("deny");
+    expect(decide(rules, "opencode_api", "GET /api/worktree")).toBe("deny");
     for (const tool of ["move", "create", "prompt", "interrupt"]) {
       expect(decide(rules, `opencode_session_${tool}`, "*"), tool).toBe("deny");
     }
     expect(decide(rules, "edit", ".")).toBe("allow");
   });
 
+  it("preserves web, shell and subagent approvals in Plan, Edit and config-toml", () => {
+    for (const mode of ["plan", "edit", "config-toml"]) {
+      const rules = openCodeSessionRulesFor(mode);
+      expect(decide(rules, "webfetch", "https://example.com")).toBeUndefined();
+      expect(decide(rules, "execute", "*")).toBeUndefined();
+      expect(decide(rules, "subagent", "explore")).toBeUndefined();
+      expect(decide(rules, "shell", "git status")).toBe(mode === "config-toml" ? undefined : "ask");
+    }
+  });
+
   it("leaves file edits to the mode", () => {
     expect(decide(openCodeSessionRulesFor("full-auto"), "edit", "src/index.ts")).toBe("allow");
     expect(decide(openCodeSessionRulesFor("edit"), "edit", "src/index.ts")).toBe("ask");
+    expect(decide(openCodeSessionRulesFor("edit"), "edit", "../../src/index.ts")).toBe("ask");
     expect(decide(openCodeSessionRulesFor("plan"), "edit", "src/index.ts")).toBe("deny");
     // The user's own config decides everything else for config-toml.
     expect(decide(openCodeSessionRulesFor("config-toml"), "edit", "src/index.ts")).toBeUndefined();

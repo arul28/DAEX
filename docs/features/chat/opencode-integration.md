@@ -5,17 +5,53 @@ permissions, subagents and background shells. Read before changing
 `apps/desktop/src/main/services/opencode/**`, the OpenCode block of
 `agentChatService.ts`, or `openCodeEventMapper.ts`.
 
-DAEX pins `@opencode/cli` and `@opencode/client` at **2.6.7** exactly
+DAEX pins `@opencode/cli` and `@opencode/client` at **2.7.0** exactly
 (`apps/desktop/package.json`, `apps/ade-cli/package.json`). There is no 1.x
 path.
+
+## 2.6.7 to 2.7.0 (2026-12-29)
+
+Checked against the [release notes](https://github.com/anomalyco/opencode/releases/tag/v2.7.0),
+tagged source and published packages.
+
+- **Code Mode can call the shared server.** DAEX denies `opencode_api` on
+  every agent and session, including Full access and `config-toml`. This covers
+  every `opencode://` method and route. A server `tool.use` policy also denies
+  `opencode_api:*` for older children that copied their parent's rules before
+  the upgrade. Changing the parent's rules leaves those copies in place.
+- **Session and worktree tools now check permissions when called.** The
+  existing session denies stay. Creating a worktree now checks `edit` on the
+  project root. The lane guard denies `edit` on `.` and on parent directories
+  (`..`, `../..`, and so on) when the session starts below the root.
+  Full access retains its worktree permissions.
+- **Web requests use Code Mode `fetch()`.** The standalone `webfetch` tool
+  is gone. HTTP requests still check the `webfetch` permission, and the
+  built-in `explore` agent now allows `execute`. DAEX keeps the configured
+  web and shell approval rules. Live and stored tool results get their
+  sources from completed `fetch` entries in `execute`'s `metadata.toolCalls`.
+- **OpenCode protects its Console plugin from removal.** The
+  [built-in plugin guard](https://github.com/anomalyco/opencode/blob/v2.7.0/packages/core/src/plugin/internal.ts#L310-L312)
+  ignores `-opencode.provider.opencode`. DAEX denies new native Zen and Go
+  connections with `integration.connect` and supplies only the launch preset
+  for these providers, including `settings.apiKey: "public"` for Zen Free.
+  A [saved connection can refresh at startup](https://github.com/anomalyco/opencode/blob/v2.7.0/packages/core/src/plugin/provider/opencode.ts#L239-L250)
+  and take precedence over that key. The runtime must keep legacy Console
+  credentials out of the server's active store before launch.
+- **Subagents wait for background work before reporting.** A shell marked
+  `persistent: true` can keep running. Compaction keeps track of children
+  and active jobs. The client events DAEX uses are unchanged.
+- **OpenCode normalizes Git project IDs** for some remote URLs and moves
+  associated sessions and saved permissions automatically. DAEX uses its
+  existing isolated OpenCode store.
 
 ## 2.5.1 to 2.6.7 (2026-12-26)
 
 Checked on the real 2.6.7 server with local stand-ins for opencode.ai and for a
 model server, unless a line says otherwise.
 
-- **Removing the opencode.ai login revokes it** at `<server>/auth/oauth/revoke`
-  (2.6.0). DAEX detaches the row first; see "Accounts and cloud logins".
+- **Removing an opencode.ai login can revoke it** at `<server>/auth/oauth/revoke`
+  (2.6.0). DAEX keeps retired logins out of the server's active integrations
+  [without removing them](#accounts-and-cloud-logins).
   OpenCode finds the revoke only once the location of its own config folder has
   loaded, so a check must load that location first or it proves nothing.
 - **`opencode.session.create` and `opencode.session.prompt`** are always on for
@@ -88,7 +124,7 @@ Facts below marked "2.4.2" were checked on 2.4.2 and not re-measured.
 - **`claude-agent`** (2.2.3) starts Claude Code on the same computer.
   OpenCode's `external` method `claude-login` uses that computer's
   `claude auth login`. `openCodeCloudReadiness.ts` checks
-  that login on each machine (a key or token in the env, `.credentials.json`,
+  that login on each machine (`.credentials.json`
   or the `oauthAccount` Claude records on macOS). The server env points
   `OPENCODE_CLAUDE_PATH` at DAEX's pinned Claude Code unless one is set. Its
   model rows keep the names OpenCode reports (Claude Code's own); only the
@@ -113,9 +149,10 @@ Facts below marked "2.4.2" were checked on 2.4.2 and not re-measured.
 | `apps/desktop/src/main/services/chat/openCodeBackgroundShells.ts` | Background shell tracker, one per runtime. |
 | `apps/desktop/src/main/services/chat/openCodeTurnUsage.ts` | Turn usage and cost from step tokens. |
 | `apps/desktop/src/main/services/opencode/openCodeAuthService.ts`, `openCodeInventory.ts` | Provider login via 2.0 integrations; model list with a disk cache. |
-| `apps/desktop/src/main/services/opencode/openCodeAccounts.ts`, `openCodeCloudLoginSync.ts`, `openCodeCloudReadiness.ts` | Several logins per provider, cloud logins and their account sync, machine readiness for them. |
-| `apps/desktop/src/renderer/components/settings/OpenCodeProviderDetailModal.tsx`, `OAuthConnectModal.tsx` | A provider's Settings dialog (accounts, ways to sign in, key), and the sign-in alone where a page needs only one. |
-| `apps/desktop/src/renderer/components/settings/providers/opencode/` | Their parts: the sheet (`OpenCodeSignInSheet.tsx`), the running sign-in (`useOpenCodeSignIn.ts`), rows and order of the methods (`openCodeMethods.tsx`), accounts, brand. |
+| `apps/desktop/src/main/services/opencode/openCodeAccounts.ts`, `openCodeCredentials.ts`, `openCodeCloudReadiness.ts` | Local accounts, redacted credential summaries and profile readiness on the selected computer. |
+| `apps/desktop/src/main/services/opencode/openCodeAccountGuard.ts`, `openCodeLaunchBinding.ts` | Block conflicting account changes and check the active account or selected Console key at launch. |
+| `apps/desktop/src/renderer/components/settings/OpenCodeProviderDetailModal.tsx`, `providers/opencode/` | Plans, Console key status, provider accounts and sign-in methods on desktop and web. |
+| `apps/ios/ADE/Views/Settings/SettingsOpenCodeAccounts.swift` | Plans and per-computer accounts on iPhone. |
 
 ## Gotchas
 
@@ -143,11 +180,9 @@ Facts below marked "2.4.2" were checked on 2.4.2 and not re-measured.
   provider, strict MCP) gets a profile keyed by that content.
 - One `opencode serve --hostname=127.0.0.1` per profile. Idle shutdown: shared
   10 min, per-chat 1 min (`SHARED_SERVER_IDLE_MS`, `PROFILE_SERVER_IDLE_MS`).
-  A shared server only one-off work has used (`oneOff`: a synced sign-in, and
-  the inventory on a DAEX Cloud computer) stops after 30 s
-  (`ONE_OFF_SERVER_IDLE_MS`), so a booting cloud computer does not hold ~600 MB
-  for a chat that never comes. Never `stopIfUnused` there: OpenCode renews an
-  expiring login after it has answered, and a stop could lose the new token.
+  A shared server used only for one-off work, such as reading a terminal
+  session or checking inventory on DAEX Cloud, stops after 30 s
+  (`oneOff`, `ONE_OFF_SERVER_IDLE_MS`).
   Electron main and `daex serve` stop every server on exit.
 - A chat's own profile holds a DAEX Free Models relay key or the chat's DAEX
   tool-server addresses, which end with its runtime. No later turn can match
@@ -186,7 +221,7 @@ Facts below marked "2.4.2" were checked on 2.4.2 and not re-measured.
   personal store is readable but cannot take turns
   (`OpenCodeSessionInPersonalStoreError`).
 - 2.0 keeps no event log, so DAEX runs no pruning.
-- DAEX API keys go in the generated config. OAuth goes through the 2.0
+- DAEX API keys go in the generated config. Third-party OAuth goes through the 2.0
   integration flow in `auto` mode (browser page or device code). `startOAuth`
   waits for the location's plugins (`waitForOpenCodeCatalog`), then reads the
   provider from `integration.list`; just after a server start, providers whose
@@ -195,45 +230,41 @@ Facts below marked "2.4.2" were checked on 2.4.2 and not re-measured.
 - Seven providers' browser sign-ins come back to a localhost port that OpenCode
   opens (`shared/opencodeOAuth.ts` lists them). For another machine the desktop
   app [passes the callback on](../remote-runtime/README.md#provider-sign-ins-on-another-machine);
-  DAEX Web keeps them off with the reason (`openCodeHostSignIn.ts`).
+  DAEX Web and iPhone disable methods that need a local callback and explain why.
 - The dialog lists the methods as rows, the suggested one first. Methods that
   OpenCode names "legacy" fold under **Other ways to sign in**; one that is off
   here stays, dimmed, with its reason. Cancel, Escape and closing the dialog stop
   the sign-in on the machine; one that was approved meanwhile still shows as
   signed in.
-- UI names: the `opencode` provider is **OpenCode Zen** (free models, no sign-in,
-  so inventory `connected` is true before login; `signedIn` means "Connected");
-  `opencode-go` is **OpenCode Go**, whose models come with the `opencode`
-  account sign-in. Both are pinned above the catalog in Settings.
 
 ## Accounts and cloud logins
 
-- OpenCode keeps every login in its `credential` table and uses one per provider
-  machine-wide. A new login becomes active; `credential.activate` switches for
-  every running chat's next request. While any OpenCode login exists for a
-  provider, DAEX's own API key for it is not used.
-- Settings → provider → **Accounts** (`ai.opencodeAccounts`,
-  `opencodeAccountActivate`, `…Rename`, `…Remove`; all pinned to the page's
-  machine). No secret leaves SQLite.
-- Sign out, Disconnect and the sign-in carry end the opencode.ai login on this
-  computer only (`removeOpenCodeCredentialHere`): the row loses its method id and
-  refresh token before `credential.remove`, so OpenCode sends no revoke that
-  would end it on the other computers. Every other provider's login goes through
-  OpenCode's own removal, which revokes it where the provider has a revoke
-  (ChatGPT, xAI, Google and others, already in 2.5.1).
-- **"Sign out everywhere" is the one action that ends an opencode.ai login at the
-  server** (`endOpenCodeLogin`, called by the brain from the account's full copy).
-  It sends the request OpenCode sends itself, compared on the 2.6.7 binary, so a
-  failure is known: an unreachable or refusing server gives the same words as
-  Codex ("To end it at the provider too, use the provider's website").
-- **Cloud logins** are OpenCode `external` methods (`google-adc`,
-  `aws-profile`, `azure-cli` when the Azure CLI is installed). Only these three
-  method ids are offered as cloud logins (`openCodeAuthMethods.ts`); any other
-  `external` method is left out. They name a machine login,
-  never a token. `ai.opencodeCloudConnect` saves them to the account setting
-  `opencodeCloudLogins` (scope `all`); each machine reconciles its store when
-  accounts are listed (`cloud-logins-applied.json` records which came from the
-  account). Rows show whether this machine has the ADC file or AWS profile.
+- **Zen Free** uses the public configuration without a login or key.
+  **Go** uses a subscription and **Zen** bills the Console balance per use.
+  Both paid options require an explicitly selected OpenCode Console API key.
+  One key can cover both. DAEX Free Models use a separate chat relay.
+- `openCodeLaunchBinding.ts` checks the model against the current listing
+  for Zen (`opencode`) or Go (`opencode-go`). The chat record and terminal
+  metadata keep the selection ID, source and key revision. The host checks
+  them again on resume. If it cannot resolve that exact connection for the
+  computer and model, launch stops. It never falls back to a local login or
+  an environment key.
+- OpenCode can refresh a saved Console login at startup and give a native
+  key priority over a session's key, even on Zen Free. Before starting a server,
+  DAEX isolates old Console logins and keys by prefixing their integration ID with
+  `daex-retired-` in its own store. This keeps the credential values and
+  sessions intact. It never revokes the login or changes a personal store.
+  Even before startup, account reads ignore native Console keys. Old OAuth
+  rows can supply a reconnect notice (`legacyHouseOAuthProviderIds`) only.
+- Other sign-ins stay on the computer. Each integration can have several
+  accounts and uses one at a time across projects. `ai.opencodeAccounts`
+  lists them on the selected machine. A change that would switch the payer
+  is blocked while a chat turn, background helper or tracked terminal uses
+  that provider. A resumed chat with a saved account selection requires the
+  same account to be active.
+- The external methods `google-adc`, `aws-profile`, `azure-cli` and
+  `claude-login` depend on that computer's credentials. Listing accounts
+  does not copy or activate profiles from another computer.
 
 ## Lane guard
 

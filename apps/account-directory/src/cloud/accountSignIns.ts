@@ -10,6 +10,7 @@ import {
   LEGACY_CLAUDE_SIGN_IN_KEY,
   CLAUDE_PASS_RETIRED,
   isRetiredClaudeSignIn,
+  isRetiredLoginCopy,
   cleanCloudCloudKey,
   cloudKeyApiStoreRows,
   cloudSignInVaultKey,
@@ -105,7 +106,7 @@ function carriedKeysOf(keys: Array<{ kind?: unknown; key?: unknown }>): Map<stri
   for (const item of keys) {
     if (item.kind !== PROVIDER_LOGIN_KIND || typeof item.key !== "string") continue;
     const provider = item.key.split("/")[0] ?? "";
-    if (provider === "claude" || provider === "codex" || provider === "antigravity" || provider === "proxy") continue; // Retired copies cannot sign in here.
+    if (!item.key.includes("/") || provider === "claude" || isRetiredLoginCopy(item.kind, item.key)) continue;
     if (isProviderLoginProvider(provider)) byProvider.set(provider, [...(byProvider.get(provider) ?? []), item.key]);
   }
   return byProvider;

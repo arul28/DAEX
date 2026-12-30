@@ -194,7 +194,6 @@ enum WorkSettingsCatalog {
     "chat.model-hint": Setting(id: "chat.model-hint", path: "Chat › Suggest a model for a new chat", page: "chat", locked: false),
     "chat.smart-palette": Setting(id: "chat.smart-palette", path: "Chat › Suggest a command in ⌘K", page: "chat", locked: false),
     "chat.smart-lane-emoji": Setting(id: "chat.smart-lane-emoji", path: "Chat › Pick an emoji for a new lane", page: "chat", locked: false),
-    "chat.jev-zen-credit": Setting(id: "chat.jev-zen-credit", path: "Chat › Use my OpenCode Zen credit", page: "chat", locked: true),
     "chat.agent-questions": Setting(id: "chat.agent-questions", path: "Chat › Let agents ask you questions", page: "chat", locked: true),
     "chat.pi-extensions": Setting(id: "chat.pi-extensions", path: "Chat › Use your Pi extensions", page: "chat", locked: true),
     "chat.claude-mods": Setting(id: "chat.claude-mods", path: "Chat › Show what Claude mods draw", page: "chat", locked: false),

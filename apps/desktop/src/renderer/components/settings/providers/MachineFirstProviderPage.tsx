@@ -13,6 +13,7 @@ import { AnchoredMenu } from "../../ui/AnchoredMenu";
 import { useMenuKeys } from "../../ui/useMenuKeys";
 import { useSettingsMachines } from "../machines/settingsMachinesContext";
 import { useIntegrationScopes } from "../integrations/useIntegrationScopes";
+import { SettingsSubPageHeader } from "../primitives/SettingsHeaderActions";
 import { claudeMachineParam } from "../settingsManifest";
 import { PROVIDER_COMPUTER_PARAM, useSettingsMachineScope } from "../SettingsMachineScope";
 import { MachineAccountsView, useMachineAccounts, useMachineProviderKeys } from "./accounts/ProviderAccountsPanel";
@@ -24,14 +25,16 @@ import { subscribeProviderAccounts } from "./accounts/useProviderInstances";
 import { ComputerFace, ComputerMenuItem } from "./computers/ComputerMenus";
 import { computerLabel, computerRow, type SignInComputer } from "./computers/computerSignInsModel";
 import { useComputerSignIns, type ComputerSignIns } from "./computers/useComputerSignIns";
-import { CloudComputerList, useProviderCloudLanes } from "./cloud/CloudComputerList";
+import { CloudComputerList, useProviderCloudLanes, type ProviderInScopeView } from "./cloud/CloudComputerList";
 import { providerDescriptor } from "./descriptors";
 import { useAddAccountLink, useFocusAccountLink, useReplaceSearch, type ProviderOnComputerView } from "./ProviderDetailPage";
 import { ProviderDetailsBody } from "./ProviderDetails";
 import { KeyPlaceProvider, useAccountProviderKeys, WHOLE_CLOUD_PLACE, type KeyPlace } from "./keys/useAccountProviderKeys";
 import { ProviderLogo3d } from "./ProviderHero";
 import { providerBrand, providerThemeVars } from "./providerBrand";
-import { providerComputerRoute, type MachineFirstSettingsProvider } from "./providerPageModel";
+import { openCodeAccountsSummary, useOpenCodeAccounts, useOpenCodeComputerSummaries } from "./opencode/OpenCodeAccounts";
+import { OpenCodeServices } from "./opencode/OpenCodeServices";
+import { providerComputerRoute, type MachineFirstPageProvider } from "./providerPageModel";
 import { useHasActiveSignIn } from "./signInTransport";
 import type { ProviderDescriptor, ProvidersViewContext } from "./types";
 import "./machineFirst.css";
@@ -53,8 +56,11 @@ function machineLogins(provider: ProviderInstanceProvider, instances: readonly P
   return { signedIn, broken, text };
 }
 
-function computerSummary(provider: MachineFirstSettingsProvider, computer: SignInComputer, signIns: ComputerSignIns) {
+function computerSummary(provider: MachineFirstPageProvider, computer: SignInComputer, signIns: ComputerSignIns, openCode: ReadonlyMap<string, string>) {
   if (!computer.online) return "Offline";
+  // Its accounts belong to the model providers inside it, so they have a read of their own.
+  // One that this app can't reach is never asked.
+  if (provider === "opencode") return openCode.get(computer.id) ?? (signIns.reads.get(computer.id)?.state === "unreachable" ? "Unknown" : "Checking…");
   const read = signIns.reads.get(computer.id);
   if (!read || read.state === "loading") return "Checking…";
   if (read.state !== "ok") return "Unknown";
@@ -72,7 +78,7 @@ function SummaryLine({ text }: { text: string }) {
   return <small title={text.includes("@") ? undefined : text} data-ph-mask={text.includes("@") ? "" : undefined}>{text}</small>;
 }
 
-function ComputerBar({ computers, picked, cloud, onPick, summary, awake, total }: {
+function ComputerBar({ computers, picked, cloud, onPick, summary, awake, total, shortPrompt = false }: {
   computers: SignInComputer[];
   picked: SignInComputer | null;
   cloud: boolean;
@@ -80,6 +86,8 @@ function ComputerBar({ computers, picked, cloud, onPick, summary, awake, total }
   summary: (computer: SignInComputer) => string;
   awake: number;
   total: number;
+  /** "Computers" on a phone, where "Choose a computer" is cut (`openCodeAccounts.css`). */
+  shortPrompt?: boolean;
 }) {
   const anchor = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
@@ -106,7 +114,9 @@ function ComputerBar({ computers, picked, cloud, onPick, summary, awake, total }
         <>
           <button type="button" className="ade-pv-computer-picker" ref={anchor} aria-haspopup="menu" aria-expanded={open}
             aria-pressed={!!picked} onClick={() => setOpen(!open)}>
-            {picked ? face(picked) : <><Desktop aria-hidden size={20} /><strong>Choose a computer</strong></>}
+            {picked ? face(picked) : <><Desktop aria-hidden size={20} />{shortPrompt
+              ? <><strong className="ade-oc-pick-long">Choose a computer</strong><strong className="ade-oc-pick-short">Computers</strong></>
+              : <strong>Choose a computer</strong>}</>}
             <CaretDown size={13} />
           </button>
           <AnchoredMenu open={open} anchorRef={anchor} onClose={() => setOpen(false)} placement="bottom-start"
@@ -129,7 +139,11 @@ function ComputerBar({ computers, picked, cloud, onPick, summary, awake, total }
 }
 
 /** Only the selected computer mounts a settings subtree. A missing link target must never run an add here. */
-export function MachineFirstProviderPage({ provider, OnComputer }: { provider: MachineFirstSettingsProvider; OnComputer: ProviderOnComputerView }) {
+export function MachineFirstProviderPage({ provider, OnComputer, InScope }: {
+  provider: MachineFirstPageProvider;
+  OnComputer: ProviderOnComputerView;
+  InScope: ProviderInScopeView;
+}) {
   const descriptor = providerDescriptor(provider)!;
   const brand = providerBrand(provider);
   const epoch = useAccountOwnedDropEpoch();
@@ -172,15 +186,22 @@ export function MachineFirstProviderPage({ provider, OnComputer }: { provider: M
     for (const name of ["machine", "from", "add", "account"]) next.delete(name);
   });
   const { askAgain, reach } = signIns;
+  // The open computer reports its own, so another pick is what makes these old.
+  const openCodeTexts = useOpenCodeComputerSummaries(provider === "opencode"
+    ? computers.filter((computer) => computer.online && computer.id !== selectedId).flatMap((computer) => {
+        const target = reach(computer.id);
+        return target ? [{ id: computer.id, pin: target.pin }] : [];
+      })
+    : []);
   const pickedKind = picked?.kind;
   // Another view shows the last read: a sign-in changed on the open page makes that one old.
-  const readSummary = picked ? computerSummary(provider, picked, signIns) : null;
+  const readSummary = picked ? computerSummary(provider, picked, signIns, openCodeTexts) : null;
   const readSummaryRef = useRef(readSummary);
   readSummaryRef.current = readSummary;
   useEffect(() => {
-    if (!summary || multiAccount || readSummaryRef.current === summary.text) return;
+    if (!summary || multiAccount || provider === "opencode" || readSummaryRef.current === summary.text) return;
     void askAgain([summary.id]);
-  }, [askAgain, multiAccount, summary]);
+  }, [askAgain, multiAccount, provider, summary]);
   const pinKey = selectedId ? reach(selectedId)?.pin?.key : null;
   useEffect(() => {
     if (!selectedId) return;
@@ -200,8 +221,10 @@ export function MachineFirstProviderPage({ provider, OnComputer }: { provider: M
   const onLanePin = useCallback((pin: OpenProjectBinding, connected: boolean) => {
     setLanePin((current) => (connected ? current ?? pin : current?.key === pin.key ? null : current));
   }, []);
+  // OpenCode has no key slot of its own (`OpenCodeCloudKeys`), so nothing is read for it.
   const cloudKeys = useAccountProviderKeys({
-    provider, place: WHOLE_CLOUD_PLACE, enabled: keyHost !== null || cloud,
+    provider: provider === "opencode" ? "claude" : provider, place: WHOLE_CLOUD_PLACE,
+    enabled: provider !== "opencode" && (keyHost !== null || cloud),
     pin: !keyHost ? lanePin : keyHost.kind === "this" ? null : reach(keyHost.id)?.pin ?? null,
   });
 
@@ -217,24 +240,29 @@ export function MachineFirstProviderPage({ provider, OnComputer }: { provider: M
   const seen = offline?.held.map((entry) => entry.name).filter(Boolean).join(", ");
   return (
     <div id={`ai-provider-${provider}`} className="ade-pv-provider ade-pv-machine" style={providerThemeVars(brand)} key={epoch}>
-      <div className="ade-pv-hero ade-pv-machine-hero" data-shade={brand.banner.backgroundImage ? "text" : undefined} style={brand.banner}>
-        <ProviderLogo3d descriptor={descriptor} />
-        <div>
-          <strong>{descriptor.label}</strong>
-          <span data-ph-mask="">{cloud ? BRAND.CLOUD_NAME : picked ? computerLabel(picked) : "Choose a computer"}</span>
+      {provider === "opencode" ? (
+        // The page's title has the icon, and the computers come first.
+        <SettingsSubPageHeader iconKey={provider} icon={descriptor.logo(22)} title={descriptor.label} />
+      ) : (
+        <div className="ade-pv-hero ade-pv-machine-hero" data-shade={brand.banner.backgroundImage ? "text" : undefined} style={brand.banner}>
+          <ProviderLogo3d descriptor={descriptor} />
+          <div>
+            <strong>{descriptor.label}</strong>
+            <span data-ph-mask="">{cloud ? BRAND.CLOUD_NAME : picked ? computerLabel(picked) : "Choose a computer"}</span>
+          </div>
+          {brand.bannerArt ? <img src={brand.bannerArt.src} alt="" draggable={false} /> : null}
         </div>
-        {brand.bannerArt ? <img src={brand.bannerArt.src} alt="" draggable={false} /> : null}
-      </div>
+      )}
       <ComputerBar computers={computers} picked={picked} cloud={cloud} onPick={pick}
         summary={(computer) => {
           if (!computer.online) return "Offline";
           if (computer.id === picked?.id && summary?.id === computer.id) return summary.text;
-          const text = computerSummary(provider, computer, signIns);
+          const text = computerSummary(provider, computer, signIns, openCodeTexts);
           // Nobody signed in, but the account's key is for this computer too.
           return text === "Not signed in" && keyReaches(computer.machineKey) ? "API key" : text;
         }}
-        awake={lanes.awake} total={lanes.computers} />
-      {cloud ? <CloudComputerList provider={provider} label={descriptor.label} lanes={lanes} keys={cloudKeys} onLanePin={onLanePin} />
+        awake={lanes.awake} total={lanes.computers} shortPrompt={provider === "opencode"} />
+      {cloud ? <CloudComputerList provider={provider} label={descriptor.label} lanes={lanes} keys={cloudKeys} onLanePin={onLanePin} InScope={InScope} />
         : view === "checking" ? <div className="kit-card ade-pv-machine-note">Checking computer…</div>
         : offline ? (
           <div className="kit-card ade-pv-machine-note" data-ph-mask="">
@@ -258,7 +286,31 @@ export function MachineProviderBody({ descriptor, ctx }: { descriptor: ProviderD
   if (isProviderInstanceProvider(descriptor.id)) {
     return <MultiAccountMachineProviderBody descriptor={descriptor} provider={descriptor.id} ctx={ctx} />;
   }
+  if (descriptor.id === "opencode") return <OpenCodeMachineProviderBody descriptor={descriptor} ctx={ctx} />;
   return <AntigravityMachineProviderBody descriptor={descriptor} ctx={ctx} />;
+}
+
+/** OpenCode's own plans, then the model providers inside OpenCode, each with its own accounts on this computer. */
+function OpenCodeMachineProviderBody({ descriptor, ctx }: { descriptor: ProviderDescriptor; ctx: ProvidersViewContext }) {
+  const { machineId, pin } = useSettingsMachineScope();
+  const state = useOpenCodeAccounts(null, pin);
+  const { reload } = state;
+  // A sign-in, a key or a switch in a provider's sheet refreshes the page's status.
+  const { status } = ctx;
+  const seen = useRef(status);
+  useEffect(() => {
+    if (seen.current === status) return;
+    seen.current = status;
+    void reload();
+  }, [reload, status]);
+  const report = useContext(ReportSummary);
+  const summary = openCodeAccountsSummary(state);
+  useEffect(() => {
+    if (!report) return;
+    report({ id: machineId, text: summary });
+    return () => report(null);
+  }, [machineId, report, summary]);
+  return <ProviderDetailsBody descriptor={descriptor} ctx={ctx} machineFirst={<OpenCodeServices state={state} />} />;
 }
 
 function MultiAccountMachineProviderBody({

@@ -39,7 +39,7 @@
     "@microsoft/copilot-sdk": "2.0.16",
     "@modelcontextprotocol/sdk": "^1.29.0",
     "@openai/codex": "0.180.0",
-    "@opencode/cli": "2.6.7",
+    "@opencode/cli": "2.7.0",
     "@xterm/addon-serialize": "^0.14.0",
     "@xterm/headless": "^6.0.0",
     "bonjour-service": "^1.4.4",
@@ -56,7 +56,7 @@
   },
   "devDependencies": {
     "@muse-code/sdk": "1.5.5",
-    "@opencode/client": "2.6.7",
+    "@opencode/client": "2.7.0",
     "@sentry/node": "11.29.0",
     "@types/node": "^24.19.2",
     "@types/pngjs": "^6.0.5",

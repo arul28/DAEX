@@ -1,8 +1,6 @@
 import fs from "node:fs";
-import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
-import type { DatabaseSync as DatabaseSyncType } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createDynamicOpenCodeModelDescriptor } from "../../../shared/modelRegistry";
 import { isServedModelMismatch } from "./servedModelMismatch";
@@ -12,7 +10,6 @@ import {
   createOpenCodeTurnUsage,
   createOpenCodeUsageAccountResolver,
   type OpenCodeAuthEntry,
-  readOpenCodePlanEmail,
   recordOpenCodeStepFinish,
   resolveOpenCodeServedModel,
   resolveOpenCodeUsageAccount,
@@ -159,11 +156,11 @@ describe("OpenCode usage account", () => {
       .toEqual({ provider: "opencode", kind: "unknown", upstream: "deepseek" });
   });
 
-  it("names local servers by endpoint and OpenCode plans by email", () => {
+  it("names local servers by endpoint without attributing Go to an old login", () => {
     expect(resolveOpenCodeUsageAccount({ providerID: "lmstudio", auth: null, localEndpoint: "http://127.0.0.1:1234" }))
       .toEqual({ provider: "opencode", kind: "local", upstream: "lmstudio", endpoint: "http://127.0.0.1:1234" });
-    expect(resolveOpenCodeUsageAccount({ providerID: "opencode-go", auth: null, planEmail: "me@example.com" }))
-      .toEqual({ provider: "opencode", kind: "subscription", upstream: "opencode-go", email: "me@example.com" });
+    expect(resolveOpenCodeUsageAccount({ providerID: "opencode-go", auth: null }))
+      .toEqual({ provider: "opencode", kind: "subscription", upstream: "opencode-go" });
   });
 
   it("puts only a local endpoint's origin on the account", () => {
@@ -198,7 +195,6 @@ describe("OpenCode usage account", () => {
           reads += 1;
           return new Map([["anthropic", { type: "key", accountId: null } satisfies OpenCodeAuthEntry]]);
         },
-        readPlanEmail: () => null,
         now: () => now,
       });
       expect(resolve({ providerID: "anthropic" }).kind).toBe("api_key");
@@ -209,53 +205,11 @@ describe("OpenCode usage account", () => {
       expect(reads).toBe(2);
     });
 
-    it("reads the active Zen account's email from opencode.db without touching tokens", () => {
-      // A runtime require: the test bundler rewrites a static `node:sqlite` import.
-      const require = createRequire(path.join(process.cwd(), "ade-runtime.cjs"));
-      const { DatabaseSync } = require("node:sqlite") as { DatabaseSync: typeof DatabaseSyncType };
-      const dbPath = path.join(dataDir, "opencode.db");
-      const db = new DatabaseSync(dbPath);
-      db.exec(`
-        CREATE TABLE account (id TEXT PRIMARY KEY, email TEXT NOT NULL, url TEXT NOT NULL, access_token TEXT NOT NULL,
-          refresh_token TEXT NOT NULL, token_expiry INTEGER, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL);
-        CREATE TABLE account_state (id INTEGER PRIMARY KEY NOT NULL, active_account_id TEXT, active_org_id TEXT);
-        INSERT INTO account VALUES ('a1', 'old@example.com', 'u', 'secret', 'secret', NULL, 1, 9);
-        INSERT INTO account VALUES ('a2', 'active@example.com', 'u', 'secret', 'secret', NULL, 1, 2);
-        INSERT INTO account_state VALUES (1, 'a2', NULL);
-      `);
-      db.close();
-      expect(readOpenCodePlanEmail(dbPath)).toBe("active@example.com");
-      expect(readOpenCodePlanEmail(path.join(dataDir, "missing.db"))).toBeNull();
-    });
-
-    it("answers null at once when opencode.db is locked", () => {
-      const require = createRequire(path.join(process.cwd(), "ade-runtime.cjs"));
-      const { DatabaseSync } = require("node:sqlite") as { DatabaseSync: typeof DatabaseSyncType };
-      const dbPath = path.join(dataDir, "opencode.db");
-      const writer = new DatabaseSync(dbPath);
-      writer.exec(`
-        CREATE TABLE account (id TEXT PRIMARY KEY, email TEXT NOT NULL, time_updated INTEGER NOT NULL);
-        CREATE TABLE account_state (id INTEGER PRIMARY KEY NOT NULL, active_account_id TEXT);
-        INSERT INTO account VALUES ('a1', 'me@example.com', 1);
-      `);
-      writer.exec("BEGIN EXCLUSIVE");
-      try {
-        const started = Date.now();
-        expect(readOpenCodePlanEmail(dbPath)).toBeNull();
-        expect(Date.now() - started).toBeLessThan(1_000);
-      } finally {
-        writer.exec("ROLLBACK");
-        writer.close();
-      }
-      expect(readOpenCodePlanEmail(dbPath)).toBe("me@example.com");
-    });
-
     it("reads the explicitly named ADE-owned isolated store", () => {
       const isolatedDir = path.join(dataDir, "isolated", "opencode");
       fs.mkdirSync(isolatedDir, { recursive: true });
       const resolve = createOpenCodeUsageAccountResolver({
         dataDirs: () => [dataDir],
-        readPlanEmail: () => null,
         readAuthEntries: (dbPath) => dbPath.includes("empty")
           ? new Map()
           : new Map([["anthropic", { type: dbPath.includes("isolated") ? "key" : "oauth", accountId: null }]]),
@@ -271,7 +225,6 @@ describe("OpenCode usage account", () => {
       const resolve = createOpenCodeUsageAccountResolver({
         dataDirs: () => [dataDir],
         readAuthEntries: () => new Map(),
-        readPlanEmail: () => null,
         localEndpoint: (providerID) => {
           asked.push(providerID);
           return "http://127.0.0.1:1234/v1";
@@ -287,24 +240,19 @@ describe("OpenCode usage account", () => {
       expect(asked).toEqual(["lmstudio", "lmstudio"]);
     });
 
-    it("looks the plan email up only for OpenCode's own providers", () => {
-      const emailReads: string[] = [];
+    it("distinguishes Zen Free, metered Zen and Go without consulting a retired browser account", () => {
       const resolve = createOpenCodeUsageAccountResolver({
-        dataDirs: () => [dataDir],
-        readPlanEmail: (dbPath) => {
-          emailReads.push(dbPath);
-          return "zen@example.com";
-        },
+        dataDirs: () => { throw new Error("Console usage must not consult the credential database"); },
       });
-      expect(resolve({ providerID: "openai" }).kind).toBe("unknown");
-      expect(emailReads).toEqual([]);
-      expect(resolve({ providerID: "opencode" })).toEqual({
-        provider: "opencode",
-        kind: "subscription",
-        upstream: "opencode",
-        email: "zen@example.com",
+      expect(resolve({ providerID: "opencode", modelID: "big-pickle" })).toEqual({
+        provider: "opencode", kind: "unknown", upstream: "opencode", plan: "Zen Free",
       });
-      expect(emailReads).toEqual([path.join(dataDir, "opencode.db")]);
+      expect(resolve({ providerID: "opencode", modelID: "glm-5.3" })).toEqual({
+        provider: "opencode", kind: "api_key", upstream: "opencode",
+      });
+      expect(resolve({ providerID: "opencode-go", modelID: "glm-5.3" })).toEqual({
+        provider: "opencode", kind: "subscription", upstream: "opencode-go",
+      });
     });
   });
 });

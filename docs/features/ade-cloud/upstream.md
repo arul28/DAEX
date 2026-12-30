@@ -66,12 +66,11 @@ together with the first release of that page.
   `CloudAccountState.upstream.credits` and shown in the Upstream start page,
   issues header, and issue launch dock.
 - **OpenCode models on DAEX Cloud.** `GET /cloud/models` (`cloud/models.ts`)
-  lists OpenCode Go and paid OpenCode Zen models from the newest `models.dev`
-  snapshot (its `listings`: only the models OpenCode sells now, with their own
-  names and efforts) so web, desktop, and iPhone pickers can select them before
-  a computer exists; on desktop, `useUpstreamLaunchSetup` also merges non-local, non-free
-  OpenCode models from the local runtime catalog and buckets `providerRoute ===
-  "opencode"` under `"opencode"` auth.
+  lists Go and paid Zen models from the newest `models.dev` snapshot before
+  a computer exists. Desktop's `useUpstreamLaunchSetup` supplements that
+  list only with non-free OpenRouter models from the local runtime catalog.
+  Go and paid Zen require a selected
+  [Console key allowed on DAEX Cloud](README.md#sign-ins-in-the-account-vault).
 - **An open pull request is not work.** When the agent is done and the project
   has the next word (`upstreamTaskWaitsForMerge`), the task leaves Working now.
   It stands in the Merged card, and beside a chat on the folded shelf "Waiting

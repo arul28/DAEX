@@ -68,6 +68,21 @@ and Antigravity use a browser callback. Older DAEX Cloud Claude or Codex links s
 `?on=cloud`. Only awake cloud computers load account controls. Sleeping
 computers stay asleep. iOS also lets the person choose the target computer.
 
+**OpenCode** (`agents.provider.opencode`) uses the same computer choice
+(`?on=<machineId>`, `?on=cloud`) for the model provider accounts it keeps on
+each computer. Zen and Go have no sign-in: they use one Console API key, which
+the person adds on the API keys page (`agents.api-connections`).
+The page has no banner: the computers come first, then **Plans** (Zen Free, Zen,
+Go), then **Other providers**. The one button in Plans is "Connect OpenCode",
+which explains the key and opens the API keys page. It is "Manage" when the
+account has a Console key (`useConsoleKey`): an API connection with
+`openCodeConsole: true`, for OpenCode only. A key that is not allowed on the
+computer, is off for new chats, or has no model of a plan shows one short line.
+The state never comes from a key or login on the computer, and it does not say
+that the account has a Go plan. On DAEX Cloud, **Other providers** opens the API
+keys page. It lists the older OpenRouter key, which Pi shares, only when one is
+saved; Pi's page can add one.
+
 ## Shape of a page
 
 `settings/primitives/SettingsLead.tsx` has the parts.

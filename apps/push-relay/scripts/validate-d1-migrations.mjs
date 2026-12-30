@@ -137,6 +137,7 @@ try {
     ["provider_login", "claude-pass/0123456789ab"],
     ["integration", "cloud-claude-token"],
     ["provider_login", "codex/0123456789ab.base"],
+    ["provider_login", "opencode/0123456789ab.base"],
     ["provider_login", "antigravity/0123456789ab.personal"],
   ]) {
     expectSqliteError(
@@ -165,6 +166,13 @@ try {
   database
     .prepare("update account_vault_items set deleted = 1, ciphertext = '' where item_key = 'codex/0123456789ab.base'")
     .run();
+  insertVault.run("provider_login", "opencode/0123456789ab.base", "", timestamp, 0);
+  expectSqliteError(
+    () => database.prepare("update account_vault_items set ciphertext = 'v2.sealed' where item_key = 'opencode/0123456789ab.base'").run(),
+    "retired provider login rejected",
+  );
+  insertVault.run("provider_api_key", "opencode", "v2.sealed", timestamp, 0);
+  insertVault.run("provider_login", "pi/0123456789ab.opencode", "v2.sealed", timestamp, 0);
   insertVault.run("provider_login", "grok/0123456789ab.base", "v2.sealed", timestamp, 0);
   insertVault.run("integration", "cloud-key-codex", "v2.sealed", timestamp, 0);
 

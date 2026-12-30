@@ -38,9 +38,6 @@ export async function installBrainProviderLoginSync(args: {
     { grokConfigHome },
     { createCloudComputerCheck },
     { createHeadlessAccountVaultBridge },
-    { OPENCODE_RENEW_AHEAD_MS, createOpenCodeCarryWriter, renewOpenCodeLogin },
-    { endOpenCodeLogin },
-    { setOpenCodeCredentialWriter },
     { getMachineProviderInstanceStore: accountStore },
     { isProviderInstanceProvider },
   ] = await Promise.all([
@@ -52,9 +49,6 @@ export async function installBrainProviderLoginSync(args: {
     import("../../../../desktop/src/main/services/shared/providerConfigHomes"),
     import("../../../../desktop/src/main/services/providerLogins/providerLoginCloudComputers"),
     import("./accountRuntimeLifecycle"),
-    import("../../../../desktop/src/main/services/opencode/openCodeCarryWriter"),
-    import("../../../../desktop/src/main/services/opencode/openCodeCredentials"),
-    import("../../../../desktop/src/main/services/providerLogins/providerLoginApply"),
     import("../providerInstances/providerInstanceStore"),
     import("../../../../desktop/src/shared/types/providerInstances"),
   ]);
@@ -125,8 +119,6 @@ export async function installBrainProviderLoginSync(args: {
     },
     logger: args.logger,
   });
-  // OpenCode's sign-in is a row of ADE's OpenCode store: apply writes it through OpenCode's own server.
-  if (!args.staticOff) setOpenCodeCredentialWriter(createOpenCodeCarryWriter(args.logger));
   installProviderLoginSync(createProviderLoginSync({
     adeDir: args.adeDir,
     staticOff: args.staticOff,
@@ -147,13 +139,10 @@ export async function installBrainProviderLoginSync(args: {
     logger: args.logger,
     // Renewal ahead on the owner computer (step 3a), and on a cloud computer
     // that took the renewal over (step 3b): the proxy's renew call,
-    // under the machine lock its own keeper takes. The base login of each
-    // provider is the one capture reads (`GROK_HOME`, ADE's OpenCode store).
-    // OpenCode renews through ADE's own OpenCode server.
+    // under the machine lock its own keeper takes.
     renewer: {
-      aheadMs: { grok: BORROW_RENEW_AHEAD_MS.grok, opencode: OPENCODE_RENEW_AHEAD_MS },
+      aheadMs: { grok: BORROW_RENEW_AHEAD_MS.grok },
       renew: async (provider) => {
-        if (provider === "opencode") return await withMachineRenewLock(renewLockDir, () => renewOpenCodeLogin(args.logger));
         if (provider !== "grok") return false;
         const configHome = grokConfigHome({ env: process.env });
         return await withMachineRenewLock(
@@ -179,7 +168,6 @@ export async function installBrainProviderLoginSync(args: {
     },
     signOutOfOwnLogin: async (provider) =>
       await (await import("../../../../desktop/src/main/services/ai/providerOwnSignOut")).signOutOfOwnLogin(provider),
-    endOpenCodeLogin,
     ...(cloudComputers ? { cloudComputerExists: () => cloudComputers.exists() } : {}),
   }));
   if (args.staticOff) return;

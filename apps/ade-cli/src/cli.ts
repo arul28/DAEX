@@ -37071,13 +37071,6 @@ async function runServe(
       adeHome: layout.adeDir,
       platform: process.platform,
       projectRoots: () => new ProjectRegistry(layout).list().map((project) => project.rootPath),
-      prepareCarriedSignInRemoval: async () => {
-        const [{ setOpenCodeCredentialWriter }, { createOpenCodeCarryWriter }] = await Promise.all([
-          import("../../desktop/src/main/services/providerLogins/providerLoginApply"),
-          import("../../desktop/src/main/services/opencode/openCodeCarryWriter"),
-        ]);
-        setOpenCodeCredentialWriter(createOpenCodeCarryWriter(headlessProjectLogger));
-      },
       sendReceipt: (receipt, gaps) => postMachineWipeReceipt(receipt, gaps),
       userHome: wipeUserHome(),
       otherDaexHomes: () => otherDaexHomesOnThisComputer(layout.adeDir, wipeUserHome(), [...defaultHomeSpellings(null), ...defaultHomeSpellings("alpha")]),

@@ -155,7 +155,6 @@ const CHAT: SettingValueSpec[] = [
   spec("chat.agent-questions", "Let agents ask you questions", toggle, chatConfig("autoAllowAskUser"), { ask: "reach" }),
   spec("chat.pi-extensions", "Use your Pi extensions", toggle, chatConfig("piExtensionsEnabled"), { ask: "reach" }),
   spec("chat.claude-mods", "Show what Claude mods draw", toggle, chatConfig("claudePluginUiEnabled")),
-  spec("chat.jev-zen-credit", "Use my OpenCode Zen credit", toggle, chatConfig("jevZenCreditEnabled"), { ask: "money" }),
   spec("chat.continue-after-restart", "Continue chats after restarts", toggle, { in: "service", service: "continue-chats", part: "enabled" }),
   spec("agents.scheduled-work", "Pause all scheduled work", toggle, chatConfig("scheduledWorkPaused"), { ask: "reach" }),
 ];

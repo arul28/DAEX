@@ -756,7 +756,8 @@ describe("probeProviderStatuses — report shape", () => {
       expect(record.provider).toBe(provider);
       expect(record.source).toBe("probed");
       expect(record.docsUrl).toMatch(/^https:\/\//);
-      expect(record.loginCommand).toBeTruthy();
+      if (provider === "opencode") expect(record.loginCommand).toBeNull();
+      else expect(record.loginCommand).toBeTruthy();
     }
   });
 

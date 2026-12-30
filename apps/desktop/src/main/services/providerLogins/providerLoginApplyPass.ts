@@ -23,7 +23,7 @@ import { legacyCloudCodexKeyHash } from "../adeCloud/cloudSignInBoot";
 import fs from "node:fs";
 
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
-import { isRetiredLoginCopy } from "../../../shared/cloudSignIns";
+import { isRetiredLoginCopy, isRetiredOpenCodeSignIn } from "../../../shared/cloudSignIns";
 import { cloudChoiceKey } from "../../../shared/providerLoginsCloudSetting";
 import { loginUsability } from "../../../shared/savedLoginUsability";
 import { accountIdentityOf, type ProviderLoginLocalState, type ProviderLoginProvider } from "../../../shared/types/providerLogins";
@@ -52,7 +52,6 @@ import { takeCloudSignInEnv } from "./providerLoginBoot";
 import { REMOVED_OWN_LOGINS_SETTING, ownLoginCodeOf, removedOwnLoginCodes } from "./removedOwnLogins";
 import { carryRow, type CarryBundle, type ParsedLogin } from "./providerLoginCarry";
 import { copilotCarriedHash, setCopilotCarriedToken } from "./providerLoginCopilotEnv";
-import { readOpenCodeCarryMark, readOpenCodeCredentialValue } from "../opencode/openCodeCredentials";
 import { notifyProviderLoginsChanged, type ProviderLoginRestartOptions } from "./providerLoginHooks";
 import { PROVIDER_LOGIN_VAULT_KIND, isOriginOf, loginContentHash, parseProviderLoginKey, readProviderLoginPayload, shortHash } from "./providerLoginPayload";
 import type { ProviderLoginStateFile } from "./providerLoginState";
@@ -127,9 +126,6 @@ export function createApplyPass(s: SyncShared) {
   const keptLocalLogged = new Set<string>();
   /** Expired copies apply did not write, logged once per copy. */
   const expiredLogged = new Set<string>();
-  /** Places whose provider is not installed here yet (OpenCode), logged once: apply tries again each pass. */
-  const notInstalledLogged = new Set<string>();
-
   /** The local states capture read for the place: Pi's own sub-provider's entries and the file as a whole; every slot otherwise. */
   function* localSlotsAt(provider: ProviderLoginProvider, place: string) {
     const slot = piSlotOf(provider, place);
@@ -203,7 +199,7 @@ export function createApplyPass(s: SyncShared) {
   let accountGeneration = 0;
 
   const rememberAppliedHashes = (state: AppliedStateFile): void => {
-    s.appliedLoginHashes = new Set(Object.values(state.applied).flatMap((entry) => entry.loginHashes ?? []));
+    s.appliedLoginHashes = new Set(Object.values(state.applied).flatMap((entry) => entry.provider === "opencode" ? [] : entry.loginHashes ?? []));
   };
 
   async function removeCopy(entry: AppliedEntry, place: string, reason: string): Promise<void> {
@@ -218,13 +214,18 @@ export function createApplyPass(s: SyncShared) {
 
   /**
    * Undo every file and env key this computer applied (sign-out, account
-   * switch). An entry whose removal failed (OpenCode's store busy) stays in
+   * switch). An entry whose removal failed stays in
    * `state.applied`, so the next account's first pass tries it again.
    */
   async function removeAllApplied(state: AppliedStateFile, reason: string): Promise<void> {
     const providers = new Set<string>();
     const left: AppliedStateFile["applied"] = {};
     for (const [place, entry] of Object.entries(state.applied)) {
+      // Keep the old marker for runtime exclusion. Never remove a store row.
+      if (entry.provider === "opencode" && !isSavedKeySource(entry.source)) {
+        left[place] = entry;
+        continue;
+      }
       providers.add(entry.provider);
       try {
         await removeCopy(entry, place, reason);
@@ -252,14 +253,6 @@ export function createApplyPass(s: SyncShared) {
    */
   function appliedBundleSource(provider: ProviderLoginProvider, bundle: CarryBundle): string | null {
     const entries = Object.values(s.appliedCache?.applied ?? {}).filter((entry) => entry.provider === provider);
-    // OpenCode's store: the row apply wrote is the one in use and nobody changed it.
-    const openCode = entries.find((entry) => entry.openCode);
-    if (openCode?.openCode && bundle.files.some((spec) => spec.store)) {
-      const inUse = readOpenCodeCarryMark(openCode.openCode.dbPath);
-      return inUse !== "unreadable" && inUse?.id === openCode.openCode.id && appliedEntryUnchanged({ ...openCode, files: [] })
-        ? openCode.source
-        : null;
-    }
     const files = entries.flatMap((entry) => entry.files.map((file) => ({ ...file, source: entry.source })));
     if (!files.length) return null;
     // Apply adds only a section to Kimi's config.
@@ -267,8 +260,7 @@ export function createApplyPass(s: SyncShared) {
     let present = 0;
     let matchedSource: string | null = null;
     for (const spec of bundle.files) {
-      // A database (OpenCode's store) is never read whole; its row has no file entry here.
-      if (kimiConfigs.has(spec.abs) || spec.store) continue;
+      if (kimiConfigs.has(spec.abs)) continue;
       let bytes: Buffer;
       try {
         bytes = fs.readFileSync(spec.abs);
@@ -388,7 +380,7 @@ export function createApplyPass(s: SyncShared) {
     state: AppliedStateFile,
     capture: ProviderLoginStateFile,
   ): Map<string, Want> {
-    const rows = vault.list(ACCOUNT_SCOPE_ALL);
+    const rows = vault.list(ACCOUNT_SCOPE_ALL).filter((row) => !isRetiredOpenCodeSignIn(row.kind, row.key));
     const turnedOff = capture.offHere ?? {};
     const picks = cloudPlacePicks(rows, policy.down ? settingHere(vault, rows, setting, origin12, state, capture) : setting, {
       usable: (row) => row.readable && !row.withheld && !removedOwnRow(vault, row),
@@ -515,7 +507,7 @@ export function createApplyPass(s: SyncShared) {
     for (const [place, have] of Object.entries(state.applied)) {
       if (providers && !providers.has(have.provider)) continue;
       // Retired Antigravity and proxy files are checked only by removeApplied, at their own paths.
-      if (have.provider === "antigravity" || have.provider === "proxy" || !hasAppliedTargets(have)) continue;
+      if (have.provider === "antigravity" || have.provider === "proxy" || have.provider === "opencode" || !hasAppliedTargets(have)) continue;
       const slots = [...localSlotsAt(have.provider, place)];
       if (slots.some((local) => local.state === "settling" || local.state === "unreadable")) continue;
       const diskState = appliedEntryState(have);
@@ -531,17 +523,11 @@ export function createApplyPass(s: SyncShared) {
       const shadowedByOsStore = isAppliedShadowedByOsStore(have, ctx)
         || (diskState === "missing" && osStoreActive);
       if (!diskChanged && !otherLocal && !shadowedByOsStore) continue;
-      // Remove DAEX's untouched shadowed file OR inactive OpenCode credential row
-      // before dropping tracking, so DAEX sign-out never leaves synced credentials behind.
-      const needsCleanup = (shadowedByOsStore && diskState === "present")
-        || (Boolean(have.openCode) && (diskChanged || otherLocal));
-      if (needsCleanup) {
+      // Remove DAEX's untouched shadowed file before dropping tracking.
+      if (shadowedByOsStore && diskState === "present") {
         try {
           const result = await removeApplied(have, ctx.homeDir, deps.adeDir);
-          // For shadowed files, `kept > 0` means the file couldn't be removed cleanly.
-          // For OpenCode, `removeApplied` removes only DAEX's unchanged row id and leaves
-          // the user's new active row untouched; `kept` only increments if DAEX's row itself changed.
-          if (shadowedByOsStore && result.kept) {
+          if (result.kept) {
             deps.logger.warn("provider_login.remove_failed", { provider: have.provider, place, code: "EBUSY" });
             continue;
           }
@@ -587,14 +573,6 @@ export function createApplyPass(s: SyncShared) {
         }
       } catch {
         // Gone: removal has nothing to take.
-      }
-    }
-    if (entry.openCode) {
-      const current = readOpenCodeCredentialValue(entry.openCode.dbPath, entry.openCode.id);
-      const hash = current && current !== "unreadable" ? shortHash(JSON.stringify(current)) : null;
-      if (hash && hash !== entry.openCode.valueHash) {
-        entry.openCode.valueHash = hash;
-        changed = true;
       }
     }
     if (entry.pi) {
@@ -767,6 +745,7 @@ export function createApplyPass(s: SyncShared) {
     const changed = new Set<string>();
     if (policy.down && captureRan) await pruneSupersededApplied(state, providers, changed);
     if (state.chosen?.codex) delete state.chosen.codex;
+    if (state.chosen?.opencode) delete state.chosen.opencode;
     if (state.chosen?.antigravity) delete state.chosen.antigravity;
     if (state.chosen?.proxy) delete state.chosen.proxy;
     const wants = desiredPlaces(vault, setting, origin12, deviceId, state, marks);
@@ -784,6 +763,8 @@ export function createApplyPass(s: SyncShared) {
       if (providers && !providers.has(provider)) continue;
       let want = wants.get(place) ?? null;
       let have: AppliedEntry | null = state.applied[place] ?? null;
+      // This is an inert upgrade marker, never a copy to renew, apply or sign out.
+      if (have?.provider === "opencode" && !isSavedKeySource(have.source)) continue;
       const source = have ? rows.get(have.source) : undefined;
       const retired = provider === "codex" || provider === "antigravity" || provider === "proxy";
       if (have && !retired && isOffHere(source)) {
@@ -962,13 +943,9 @@ export function createApplyPass(s: SyncShared) {
       }
       if (!result.ok) {
         applyStates.set(place, { state: "failed", key: want.kind === "key" ? "key" : want.key });
-        if (result.reason !== "not_installed" || !notInstalledLogged.has(place)) {
-          if (result.reason === "not_installed") notInstalledLogged.add(place);
-          deps.logger.warn("provider_login.apply_failed", { provider, place, reason: result.reason, code: result.code ?? null });
-        }
+        deps.logger.warn("provider_login.apply_failed", { provider, place, reason: result.reason, code: result.code ?? null });
         continue;
       }
-      notInstalledLogged.delete(place);
       state.applied[place] = result.entry;
       if (state.chosen?.[place]) delete state.chosen[place];
       if (state.declined?.[place] != null) delete state.declined[place];
@@ -1068,7 +1045,7 @@ export function createApplyPass(s: SyncShared) {
   /** The account sign-in apply wrote here that capture reads back as `contentHash`, or null. */
   function appliedSourceOf(contentHash: string): string | null {
     for (const entry of Object.values(s.appliedCache?.applied ?? {})) {
-      if (!isSavedKeySource(entry.source) && entry.loginHashes.includes(contentHash)) return entry.source;
+      if (entry.provider !== "opencode" && !isSavedKeySource(entry.source) && entry.loginHashes.includes(contentHash)) return entry.source;
     }
     return null;
   }

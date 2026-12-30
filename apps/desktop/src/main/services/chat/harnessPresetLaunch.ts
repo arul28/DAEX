@@ -113,12 +113,15 @@ import {
   NON_ROUTABLE_KEY_PROVIDERS,
   decodeRoutePresetId,
   harnessAcceptsRoutes,
+  isOpenCodeHouseSource,
   isRoutePresetId,
   launchModelIdFor,
+  modelOnlyRunsInOpenCode,
   sourceModelIdFor,
   stripTrailingV1,
   type HarnessRoute,
 } from "../../../shared/harnessRoutes";
+import { decodeOpenCodeRegistryId } from "../../../shared/modelRegistry";
 
 import { resolveCredentialForLaunch } from "./harnessPresetCredentialCatalog";
 // The owner-only directory/file primitives live in the CLI's trusted-tools
@@ -717,6 +720,19 @@ export function resolveHarnessPresetPlan(
   }
 
   if (preset.source.kind === "opencode" && harness === "opencode") {
+    const model = launchModelIdFor(harness, preset.source, sourceModel);
+    const decoded = decodeOpenCodeRegistryId(model);
+    // Legacy sign-in presets cannot pin a Console key. Only Zen Free can
+    // use this native path for a house model, even with a full registry id.
+    if (isOpenCodeHouseSource(preset.source.providerId) || (decoded && isOpenCodeHouseSource(decoded.openCodeProviderId))) {
+      if (!decoded || decoded.openCodeProviderId !== preset.source.providerId.trim()
+        || !modelOnlyRunsInOpenCode(decoded.openCodeProviderId, decoded.openCodeModelId)) {
+        return {
+          status: "unsupported", provider: harness, presetId: preset.id,
+          unsupported: "Choose an OpenCode Console key for paid Zen or Go in Settings.",
+        };
+      }
+    }
     // OpenCode already holds this sign-in, and its agent models live in the
     // user's own config home — the one ADE deliberately never writes to. A
     // preset's subagent settings therefore have nowhere to go here; saying so
@@ -728,7 +744,7 @@ export function resolveHarnessPresetPlan(
     }
     return {
       ...withoutSubagentSettings(base),
-      model: launchModelIdFor(harness, preset.source, sourceModel),
+      model,
       env: {},
       route: { kind: "native" },
       ...(notes.length ? { notes } : {}),
@@ -737,6 +753,10 @@ export function resolveHarnessPresetPlan(
 
   if (preset.source.kind === "key") {
     const provider = preset.source.provider.trim() || credentialStoreProviderForHarness(harness);
+    if (isOpenCodeHouseSource(provider)) {
+      return { status: "unsupported", provider: harness, presetId: preset.id,
+        unsupported: "Choose an OpenCode Console key for paid Zen or Go in Settings." };
+    }
     const summary = (deps.getCredentialSummary ?? getApiCredentialSummary)(provider, preset.source.credentialId.trim());
     if (summary?.rejectedAt) {
       return { status: "unsupported", provider: harness, presetId: preset.id,

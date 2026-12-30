@@ -10,7 +10,7 @@ import { Banner } from "../../ui/notice";
 import { availableProviderDescriptors } from "../providers/descriptors";
 import type { ProviderDescriptor } from "../providers/types";
 import { providerListMark } from "../providers/ProviderTileView";
-import { accountUnreadable, adeCloudTile, cloudSignInsOn } from "../providers/cloud/adeCloudSignInModel";
+import { accountUnreadable, adeCloudTile, cloudSignInsOn, isPerComputerTile } from "../providers/cloud/adeCloudSignInModel";
 import { useAdeCloudSignIns } from "../providers/cloud/useAdeCloudSignIns";
 import { SettingsToggle } from "../primitives/SettingsControls";
 import { adeCloudSettingsSearch } from "../SettingsMachineScope";
@@ -107,6 +107,12 @@ export function describeCloudGithubSignIn(args: {
   };
 }
 
+/** The key that can stand in for a sign-in on each cloud computer. */
+const OPTIONAL_KEY: Partial<Record<ProviderLoginProvider, string>> = {
+  codex: "Optional OpenAI API key",
+  antigravity: "Optional Gemini API key",
+};
+
 /**
  * The accounts cloud computers sign in with, one row per provider, in plain
  * words: which account, where the sign-in came from, and whether it's ready.
@@ -135,11 +141,8 @@ export function CloudSignIns() {
     }));
   }, [account, cloud, descriptors, saved]);
   const ready = rows.filter((row) => row.tile.state === "connected");
-  const perComputer = rows.filter(
-    (row) => row.tile.state !== "connected" && (row.descriptor.id === "claude" || row.descriptor.id === "codex" || row.descriptor.id === "antigravity"),
-  );
-  const perComputerSet = new Set(perComputer);
-  const rest = rows.filter((row) => row.tile.state !== "connected" && !perComputerSet.has(row));
+  const perComputer = rows.filter((row) => isPerComputerTile(row.tile));
+  const rest = rows.filter((row) => row.tile.state !== "connected" && !isPerComputerTile(row.tile));
   const on = cloudSignInsOn(account);
   const githubSummary = useMemo(() => {
     const vaultStatus = account.state === "ok" ? account.status : null;
@@ -259,13 +262,13 @@ export function CloudSignIns() {
                 </li>
               ))}
               {perComputer.map(({ descriptor, tile }) => (
-                descriptor.id === "codex" || descriptor.id === "antigravity" ? (
+                descriptor.id !== "claude" ? (
                   <li key={descriptor.id}>
                     <button type="button" className="adecd-signin" onClick={() => open(descriptor.id)}>
                       <span className="adecd-signin-logo" aria-hidden="true">{providerListMark(descriptor, 22)}</span>
                       <span className="adecd-signin-text">
                         <b>{descriptor.label}</b>
-                        <span className="adecd-signin-wrap">{tile.chipLabel} · {descriptor.id === "antigravity" ? "Optional Gemini API key" : "Optional OpenAI API key"}</span>
+                        <span className="adecd-signin-wrap">{[tile.chipLabel, OPTIONAL_KEY[descriptor.id]].filter(Boolean).join(" · ")}</span>
                       </span>
                     </button>
                   </li>

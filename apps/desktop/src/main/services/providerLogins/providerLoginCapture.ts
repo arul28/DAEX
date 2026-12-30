@@ -19,6 +19,7 @@
 import fs from "node:fs";
 
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
+import { isRetiredOpenCodeSignIn } from "../../../shared/cloudSignIns";
 import { PROVIDER_LOGINS_CLOUD_SETTING, cloudChoiceKey, readCloudSetting } from "../../../shared/providerLoginsCloudSetting";
 import { isRecord } from "../shared/utils";
 import { readAppliedState, removeApplied, removeWholeLogin } from "./providerLoginApply";
@@ -137,11 +138,6 @@ export function createCapture(s: SyncShared) {
   /** A file's mark; "unreadable" when the stat itself failed for another reason than "not there" (a lock, a permission). */
   async function statFile(spec: CarryFileSpec): Promise<FileMark | "unreadable"> {
     const { abs, rel } = spec;
-    if (spec.store) {
-      // A login in a database: the store's own mark, never a stat of the whole file.
-      const mark = spec.store.mark(abs);
-      return mark === "unreadable" ? "unreadable" : mark ? { rel, ...mark } : { rel, missing: true };
-    }
     try {
       const stat = await fs.promises.stat(abs);
       if (!stat.isFile()) return { rel, missing: true };
@@ -169,14 +165,6 @@ export function createCapture(s: SyncShared) {
     const contents = new Map<string, Buffer>();
     for (const [index, spec] of bundle.files.entries()) {
       if ("missing" in marks[index]!) continue;
-      if (spec.store) {
-        const bytes = spec.store.read(spec.abs);
-        // Gone under the read: not stable yet.
-        if (bytes === null) return null;
-        if (bytes === "unreadable") return "unreadable";
-        contents.set(spec.rel, bytes);
-        continue;
-      }
       try {
         contents.set(spec.rel, await fs.promises.readFile(spec.abs));
       } catch (error) {
@@ -477,7 +465,7 @@ export function createCapture(s: SyncShared) {
     let accountChanged = false;
     const rows = new Map<string, VaultRow>();
     for (const row of vault.list(ACCOUNT_SCOPE_ALL)) {
-      if (row.kind === PROVIDER_LOGIN_VAULT_KIND) rows.set(row.key, row);
+      if (row.kind === PROVIDER_LOGIN_VAULT_KIND && !isRetiredOpenCodeSignIn(row.kind, row.key)) rows.set(row.key, row);
     }
     const parked = new Set(vault.parkedKeys?.(ACCOUNT_SCOPE_ALL, PROVIDER_LOGIN_VAULT_KIND) ?? []);
     const pendingKeys = new Set(vault.pendingKeys?.(ACCOUNT_SCOPE_ALL, PROVIDER_LOGIN_VAULT_KIND) ?? []);

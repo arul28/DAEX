@@ -21,6 +21,8 @@ import { isWorkToolShowSurface } from "../../../../desktop/src/shared/types/work
 import type { ShowSubscription } from "../workTools/workToolShowRequests";
 import { DEMO_RECORDING_STOP_TIMEOUT_MS } from "../../../../desktop/src/shared/demoVideo/demoContract";
 import type { ChatLaunchService } from "../../../../desktop/src/main/services/chat/chatLaunchService";
+import type { OpenCodeAuthDeps, OpenCodeOAuthPollScope } from "../../../../desktop/src/main/services/opencode/openCodeAuthService";
+import { openCodeProjectSessions } from "../../../../desktop/src/main/services/opencode/openCodeAccountGuard";
 import { APP_STORE_CONNECT_CHECK_BUDGET_MS } from "../../../../desktop/src/shared/appStoreConnect";
 import type { AppStoreConnectService } from "../../../../desktop/src/main/services/appStoreConnect/appStoreConnectService";
 import { runClientRequest } from "../../../../desktop/src/main/services/runtime/callerScope";
@@ -964,6 +966,8 @@ type SyncRemoteCommandServiceArgs = {
 // sends out of the ledger. A scout's call arrives as `bots.call`: its method decides.
 export function isLiveSessionCommand(action: string, args?: unknown): boolean {
   if (action === "pty.createAuthTerminal" || action === "pty.authTerminal") return true;
+  // Sign-in links, device codes and the account list belong to the live controller.
+  if (action.startsWith("ai.opencode") || action === "ai.setOpencodeProviderKey" || action === "ai.clearOpencodeProviderKey") return true;
   if (action === "bots.call" && isRecord(args) && typeof args.method === "string") return isLiveSessionCommand(args.method.trim());
   return /GeminiVoice|CodexRealtime/.test(action) || /^workTools\.(subscribe|unsubscribe|acknowledge)Show$/.test(action);
 }
@@ -9144,6 +9148,99 @@ function registerConflictRemoteCommands({ args, register }: RemoteCommandRegistr
     requireService(args.conflictService, "Conflict service not available.").getBatchAssessment());
 }
 
+function registerOpenCodeRemoteCommands({ args, register }: RemoteCommandRegistrationDeps): void {
+  const scopes = new Map<string, OpenCodeOAuthPollScope>();
+  // A cancel arriving while the first start loads must wait on the same
+  // import, so it cannot overtake registration of the in-flight attempt.
+  const loadAuth = () => import("../../../../desktop/src/main/services/opencode/openCodeAuthService");
+  let loading: ReturnType<typeof loadAuth> | undefined;
+  const auth = () => loading ??= loadAuth();
+  const accounts = () => import("../../../../desktop/src/main/services/opencode/openCodeAccounts");
+  const deps = (): OpenCodeAuthDeps => ({
+    projectRoot: requireProjectRoot(args, "OpenCode"),
+    projectConfig: requireService(args.projectConfigService, "Project config service not available.").getEffective(),
+    logger: args.logger,
+    requireCatalogKeyProvider: true,
+    readAccountSessions: () => openCodeProjectSessions({
+      projectId: args.runtimeProjectId ?? "",
+      agentChatService: args.agentChatService,
+      sessionService: args.sessionService,
+      ptyService: args.ptyService,
+    }),
+  });
+  const command = (
+    action: SyncRemoteCommandAction,
+    run: (payload: Record<string, unknown>, scope: OpenCodeOAuthPollScope) => Promise<unknown>,
+  ) => register(action, { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload, context) => {
+    // Both sync ingresses supply this project/device/account identity. Never
+    // take a controller, project, or sign-in owner from command arguments.
+    if (!context.controller || context.readOnly || context.author || !context.attachmentOwner) {
+      throw new Error("OpenCode accounts require a paired controller.");
+    }
+    try {
+      let scope = scopes.get(context.attachmentOwner);
+      if (!scope) {
+        scope = new Map();
+        scopes.set(context.attachmentOwner, scope);
+      }
+      return await run(payload, scope);
+    } catch {
+      // Provider errors may contain the original request. Structured account
+      // refusals (including the exact blocking sessions) pass through above.
+      throw new Error("OpenCode could not complete this account request. Check the sign-in status and try again.");
+    }
+  }, "runtime");
+  const providerId = (payload: Record<string, unknown>) => requireString(payload.providerId, "Missing OpenCode provider.");
+  const id = (payload: Record<string, unknown>) => requireString(payload.id, "Missing OpenCode account.");
+  const signIn = (payload: Record<string, unknown>) => {
+    const { inputs, methodIndex = 0 } = payload;
+    if (typeof methodIndex !== "number" || !Number.isSafeInteger(methodIndex) || methodIndex < 0) {
+      throw new Error("Invalid OpenCode sign-in method.");
+    }
+    if (inputs != null && (!isRecord(inputs) || Object.values(inputs).some(value => typeof value !== "string"))) {
+      throw new Error("Invalid OpenCode sign-in fields.");
+    }
+    return { providerId: providerId(payload), methodIndex, inputs: asStringRecord(inputs) };
+  };
+  command("ai.opencodeAuthMethods", async () => (await auth()).listAuthMethods(deps()));
+  command("ai.opencodeAccounts", async payload => (await accounts()).listOpenCodeAccounts(deps(), {
+    providerId: payload.providerId == null ? null : providerId(payload),
+  }));
+  command("ai.opencodeAccountActivate", async payload =>
+    (await accounts()).activateOpenCodeAccount(deps(), { id: id(payload) }));
+  command("ai.opencodeAccountRename", async payload => (await accounts()).renameOpenCodeAccount(deps(), {
+    id: id(payload), label: requireString(payload.label, "Missing OpenCode account name."),
+  }));
+  command("ai.opencodeAccountRemove", async payload =>
+    (await accounts()).removeOpenCodeAccount(deps(), { id: id(payload) }));
+  command("ai.opencodeCloudConnect", async payload => (await accounts()).connectOpenCodeCloudLogin(deps(), {
+    ...signIn(payload), ...(typeof payload.label === "string" ? { label: payload.label } : {}),
+  }));
+  command("ai.opencodeOAuthStart", async (payload, scope) =>
+    (await auth()).startOAuth(deps(), signIn(payload), scope));
+  command("ai.opencodeOAuthCancel", async (payload, scope) =>
+    (await auth()).cancelOAuth({ providerId: providerId(payload) }, scope));
+  command("ai.opencodeOAuthStatus", async (payload, scope) => scope.get(providerId(payload)) ?? null);
+  const changeKey = async (action: "set" | "clear", payload: Record<string, unknown>) => {
+    const provider = providerId(payload);
+    const service = await auth();
+    const result = action === "set"
+      ? await service.setProviderKey(deps(), { providerId: provider, key: requireString(payload.key, "Enter an API key.") })
+      : await service.clearProviderKey(deps(), { providerId: provider });
+    if (result.ok) {
+      try {
+        args.aiIntegrationService?.invalidateProviderReadinessCaches();
+      } catch {
+        // The key change already landed. Never repeat it to refresh a cache.
+        args.logger.warn("opencode.provider_key_readiness_refresh_failed");
+      }
+    }
+    return result;
+  };
+  command("ai.setOpencodeProviderKey", async payload => changeKey("set", payload));
+  command("ai.clearOpencodeProviderKey", async payload => changeKey("clear", payload));
+}
+
 function registerMiscRemoteCommands({ args, register }: RemoteCommandRegistrationDeps): void {
   register("rebase.scanNeeds", { viewerAllowed: true }, async () =>
     requireService(args.conflictService, "Conflict service not available.").scanRebaseNeeds());
@@ -10920,6 +11017,7 @@ export function createSyncRemoteCommandService(args: SyncRemoteCommandServiceArg
   registerTerminalRemoteCommands({ args, register });
   registerArchiveRemoteCommands({ args, register });
   registerConflictRemoteCommands({ args, register });
+  registerOpenCodeRemoteCommands({ args, register });
   registerMiscRemoteCommands({ args, register });
   registerPrAndDeeplinkRemoteCommands({ args, register });
   return {

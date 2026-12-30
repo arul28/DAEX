@@ -23,7 +23,7 @@ import {
   type ProviderLoginSignIn,
   type ProviderLoginStatus,
 } from "../../../shared/types/providerLogins";
-import { CLOUD_SIGN_INS, cloudKeyApiStoreRows } from "../../../shared/cloudSignIns";
+import { CLOUD_SIGN_INS, cloudKeyApiStoreRows, isRetiredOpenCodeSignIn } from "../../../shared/cloudSignIns";
 import {
   PROVIDER_LOGINS_CLOUD_SETTING,
   cloudChoiceKey,
@@ -477,8 +477,6 @@ export type ProviderLoginSyncDeps = {
     restoredCodes(provider: ProviderLoginProvider): readonly string[];
     forgetRestored(provider: ProviderLoginProvider, codes: readonly string[]): void;
   };
-  /** End one opencode.ai login at OpenCode's server, from its credential value. False when that failed. */
-  endOpenCodeLogin?: (value: Record<string, unknown>) => Promise<boolean>;
   /** Sign out here of a login DAEX doesn't copy (`providerOwnSignOut.ts`). */
   signOutOfOwnLogin?: (provider: ProviderLoginProvider) => Promise<ProviderOwnSignOut>;
 };
@@ -735,6 +733,9 @@ export function createSyncShared(deps: ProviderLoginSyncDeps): SyncShared {
   const cloudSetting = (): CloudSetting => {
     const setting = readCloudSetting(deps.settings()?.get(ACCOUNT_SCOPE_ALL, PROVIDER_LOGINS_CLOUD_SETTING));
     delete setting.inUse.antigravity;
+    for (const [place, key] of Object.entries(setting.inUse)) {
+      if (isRetiredOpenCodeSignIn(PROVIDER_LOGIN_VAULT_KIND, key)) delete setting.inUse[place];
+    }
     return setting;
   };
 
@@ -773,6 +774,7 @@ export function createSyncShared(deps: ProviderLoginSyncDeps): SyncShared {
   }
 
   function metaFor(vault: ProviderLoginVault, row: VaultRow): ReturnType<typeof readProviderLoginMeta> {
+    if (isRetiredOpenCodeSignIn(row.kind, row.key)) return null;
     let cached = metaMemo.get(row.key);
     if (!cached || cached.updatedAt !== row.updatedAt) {
       cached = { updatedAt: row.updatedAt, meta: readProviderLoginMeta(vault.get(ACCOUNT_SCOPE_ALL, PROVIDER_LOGIN_VAULT_KIND, row.key)) };
@@ -890,7 +892,7 @@ export function createSyncShared(deps: ProviderLoginSyncDeps): SyncShared {
 
   function liveSignInKeys(vault: ProviderLoginVault): Set<string> {
     return new Set(vault.list(ACCOUNT_SCOPE_ALL)
-      .filter((row) => row.kind === PROVIDER_LOGIN_VAULT_KIND && !row.deleted)
+      .filter((row) => row.kind === PROVIDER_LOGIN_VAULT_KIND && !row.deleted && !isRetiredOpenCodeSignIn(row.kind, row.key))
       .map((row) => row.key));
   }
 
@@ -931,7 +933,7 @@ export function createSyncShared(deps: ProviderLoginSyncDeps): SyncShared {
       while ((active = s.inFlight) != null) await active.catch(() => undefined);
     },
     saveApplied(state: AppliedStateFile) {
-      s.appliedLoginHashes = new Set(Object.values(state.applied).flatMap((entry) => entry.loginHashes ?? []));
+      s.appliedLoginHashes = new Set(Object.values(state.applied).flatMap((entry) => entry.provider === "opencode" ? [] : entry.loginHashes ?? []));
       try {
         writeAppliedState(deps.adeDir, state);
       } catch (error) {

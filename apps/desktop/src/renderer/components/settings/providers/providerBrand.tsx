@@ -17,7 +17,6 @@ import copilotBanner from "./banners/copilot.webp";
 import devinBanner from "./banners/devin.webp";
 import droidBanner from "./banners/droid.webp";
 import museBanner from "./banners/muse.webp";
-import openCodeWordmark from "./banners/opencode-wordmark.webp";
 
 export type ProviderBrand = {
   /** The maker's main color. */
@@ -132,7 +131,6 @@ const BRANDS: Record<string, ProviderBrand> = {
         "linear-gradient(135deg, #1A1717, #0F0D0D)",
       ].join(", "),
     },
-    bannerArt: { src: openCodeWordmark, width: 200, opacity: 0.22 },
     logo: tile("linear-gradient(145deg, #2A2626, #131010)", "#F1ECEC"),
   },
   qwen: {

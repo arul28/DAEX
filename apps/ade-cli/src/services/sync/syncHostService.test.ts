@@ -6817,8 +6817,9 @@ describe("CTO-gated Linear sync commands", () => {
         // service registers it. Their absence is exactly what feature
         // detection is for, so asserting them here would be asserting the fixture.
         if (action.startsWith("apple.") || action.startsWith("android.")) continue;
-        const viewerBlocked = viewerBlockedActions.has(action);
-        const controllerAllowed = controllerAllowedActions.has(action);
+        const openCodeAccount = action.startsWith("ai.opencode") || action === "ai.setOpencodeProviderKey" || action === "ai.clearOpencodeProviderKey";
+        const viewerBlocked = openCodeAccount || viewerBlockedActions.has(action);
+        const controllerAllowed = openCodeAccount || controllerAllowedActions.has(action);
         // Optional actions answered by the runtime's own stores rather than a
         // project service are registered at runtime scope; the phone sees the
         // scope in the descriptor either way.
@@ -6829,11 +6830,8 @@ describe("CTO-gated Linear sync commands", () => {
           "cloud.read",
           "cloud.write",
           "cloud.respondExternalApproval",
-          // An agent's sign-in lands in the machine's home, never a project.
-          "ai.cliLoginStart",
-          "ai.cliLoginStatus",
-          "ai.cliLoginSubmitCode",
-          "ai.cliLoginCancel",
+          // Agent and OpenCode sign-ins are machine-local.
+          "ai.cliLoginStart", "ai.cliLoginStatus", "ai.cliLoginSubmitCode", "ai.cliLoginCancel",
           "ai.antigravitySignInStart",
           "ai.antigravitySignInStatus",
           "ai.antigravitySignInComplete",
@@ -6845,7 +6843,7 @@ describe("CTO-gated Linear sync commands", () => {
         // Provider accounts are machine-wide config homes, never a project's;
         // an update is the machine's.
         // The App Store Connect key is the account's too.
-        const scope = RUNTIME_SCOPED_OPTIONAL_ACTIONS.has(action) || action.startsWith("providerAccounts.") || action.startsWith("providerLogins.") || action.startsWith("machine.") || action.startsWith("appStoreConnect.")
+        const scope = openCodeAccount || RUNTIME_SCOPED_OPTIONAL_ACTIONS.has(action) || action.startsWith("providerAccounts.") || action.startsWith("providerLogins.") || action.startsWith("machine.") || action.startsWith("appStoreConnect.")
           ? "runtime"
           : "project";
         // Policy shape varies (lifecycle mutations are additionally queueable);

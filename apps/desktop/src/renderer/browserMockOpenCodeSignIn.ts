@@ -17,15 +17,32 @@
  * provider refuses, one from the environment. Any key that has "wrong" in it
  * is refused when saved.
  * `&mockOpenCodeMethods=error`: the list of ways to sign in does not load.
+ * `&mockOpenCodeBlocked=1`: a chat and a terminal use OpenAI, so its account
+ * can't change. `=late`: they start only after the page read its accounts, so
+ * the change itself is refused.
+ * `&mockOpenCodeLegacy=1`: an old opencode.ai sign-in is still saved.
+ * `&mockOpenCodeConsole=1`: the account has an API connection marked as an
+ * OpenCode Console key, with a Zen model and no Go model. `=ready`: it has a
+ * model of both. `=error`: the account's list can't be read. `=off`: the key is off
+ * for new OpenCode chats everywhere. `=unchecked`: the account does not say if
+ * it is on. Without it the account has no key. Not together with
+ * `mockApiConnections`, which has its own rows.
+ * `&mockOpenCodeHost=old`: the computer can't list or change accounts or keys.
  * `&mockOpenCodeWeb=1`: a provider opens as DAEX Web draws it. The page around
- * it stays the desktop's, because DAEX Web's Providers page lists only the
- * Claude and Codex logins today.
+ * it stays the desktop's.
+ *
+ * The DAEX Cloud tab with one awake computer and two that sleep:
+ * `/settings?tab=agents&on=cloud&mockOpenCode=1&mockOpenCodeAccounts=many&mockOpenCodeConsole=1&mockSignIns=on&mockWhere=1&mockCloud=plus#ai-provider-opencode`
+ * Add `&mockOpenCodeBlocked=1` for running sessions. Every computer in the
+ * preview has the same accounts.
  */
 import type {
   OpenCodeAccount,
+  OpenCodeAccountBlocker,
   OpenCodeOAuthStatusEvent,
   OpenCodeProviderAuthMethod,
 } from "../shared/types/config";
+import { DAEX_CLOUD_WHERE_KEY } from "../shared/whereScope";
 
 const INITIAL_SEARCH = typeof window === "undefined" ? "" : window.location.search;
 
@@ -37,12 +54,17 @@ function param(name: string): string | null {
   }
 }
 
+/** What a computer on an older version answers for an action it does not have. */
+function requireNewHost(action: string): void {
+  if (param("mockOpenCodeHost") !== "old") return;
+  throw Object.assign(new Error(`Action '${action}' is not callable.`), { code: "unsupported_action" });
+}
+
 const oauth = (label: string, prompts?: OpenCodeProviderAuthMethod["prompts"]): OpenCodeProviderAuthMethod =>
   ({ type: "oauth", label, ...(prompts ? { prompts } : {}) });
 const key = (label = "API key"): OpenCodeProviderAuthMethod => ({ type: "api", label });
 
 const METHODS: Record<string, OpenCodeProviderAuthMethod[]> = {
-  opencode: [oauth("OpenCode account"), key("Manually enter API Key")],
   openai: [
     oauth("Sign in with ChatGPT"),
     oauth("Codex browser (legacy)"),
@@ -154,7 +176,7 @@ function seedAccounts(mode: string | null): OpenCodeAccount[] {
       kind: "cloud",
       active: true,
       updatedAt: at,
-      cloud: { methodId: "google-adc", details: { project: "acme-ml-prod", location: "global" }, readiness: { state: "ready", detail: "" }, synced: true },
+      cloud: { methodId: "google-adc", details: { project: "acme-ml-prod", location: "global" }, readiness: { state: "ready", detail: "" }, synced: false },
     },
   ];
   if (mode === "one") return accounts;
@@ -189,7 +211,7 @@ function seedAccounts(mode: string | null): OpenCodeAccount[] {
       methodId: "google-adc",
       details: { project: "acme-sandbox", location: "us-central1" },
       readiness: { state: "needs_login", detail: "This computer is not signed in to Google Cloud.", command: "gcloud auth application-default login" },
-      synced: true,
+      synced: false,
     },
   });
   return accounts;
@@ -201,9 +223,17 @@ const START_ERRORS: Record<string, string> = {
   offline: "OpenCode can't reach openai.com. Check your internet connection and try again.",
 };
 
+/** An API connections row as the account lists it: the end of the key, never the key. */
+const CONSOLE_KEY = {
+  id: "5b1f0c7e-3a54-4c1b-9d0e-2f6a8c4d7e19", name: "OpenCode Console", format: "chat",
+  baseUrl: "https://opencode.ai/inference/openai/v1", where: { mode: "everywhere", machines: [] },
+  models: ["opencode/opencode/claude-sonnet-4-5"], headerNames: [], keyTail: "4816", revision: "2026-12-29T00:00:00.000Z",
+  harnesses: ["opencode"], openCodeConsole: true,
+};
+
 /** A sign-in that shows a code instead of coming back to this computer. */
 function showsCode(providerId: string, label: string): boolean {
-  return /\bdevice\b/iu.test(label) || ["opencode", "xai", "github-copilot"].includes(providerId);
+  return /\bdevice\b/iu.test(label) || ["xai", "github-copilot"].includes(providerId);
 }
 
 export function applyBrowserMockOpenCodeSignIn(ade: any): void {
@@ -215,6 +245,50 @@ export function applyBrowserMockOpenCodeSignIn(ade: any): void {
   const keyMode = param("mockOpenCodeKey");
   let accounts = seedAccounts(param("mockOpenCodeAccounts"));
   const keys = new Set<string>(keyMode === "saved" || keyMode === "bad" ? ["digitalocean", "groq"] : []);
+  // The awake computer of `mockCloud=plus`. The plain preview pairs only the computers it names.
+  const connect = ade.machines?.connect;
+  if (connect) {
+    ade.machines = {
+      ...ade.machines,
+      connect: async (machineKey: string, options?: { background?: boolean }) =>
+        machineKey === "mock-k3j9x0a1" && options?.background
+          ? { ok: true, address: { kind: "remote", targetId: "mock-cloud-checkout", machineKey, name: "checkout-redesign" } }
+          : connect(machineKey, options),
+    };
+  }
+  const consoleMode = param("mockOpenCodeConsole");
+  if (consoleMode !== null || param("mockApiConnections") === null) {
+    const row = consoleMode === "ready" ? { ...CONSOLE_KEY, models: [...CONSOLE_KEY.models, "opencode/opencode-go/glm-5"] } : CONSOLE_KEY;
+    const accountCall = ade.adeCloud?.accountCall;
+    ade.adeCloud = {
+      ...ade.adeCloud,
+      accountCall: async (call: { call: string; operation?: { action: string } }) => {
+        const action = call.call === "apiConnections" ? call.operation?.action : null;
+        if (action === "list" && consoleMode === "error") return { ok: false, error: "The account can't be reached." };
+        if (action === "list") return { ok: true, result: { connections: consoleMode === null ? [] : [row] } };
+        if (action !== "preferences") return accountCall?.(call);
+        if (consoleMode === "unchecked") throw new Error("Unknown API connection request.");
+        const computers = consoleMode === "off" ? (await ade.account?.listMachines?.())?.machines ?? [] : [];
+        const keys = consoleMode === "off" ? [DAEX_CLOUD_WHERE_KEY, ...computers.map((entry: { machineKey: string }) => entry.machineKey)] : [];
+        const targets = keys.map((machineKey) => ({ machineKey, harness: "opencode", disabled: [`api:${CONSOLE_KEY.id}`], preferred: [] }));
+        return { ok: true, result: { preferences: { version: 1, targets }, preferencesRevision: "absent" } };
+      },
+    };
+  }
+  const blocked = param("mockOpenCodeBlocked");
+  const BLOCKERS: OpenCodeAccountBlocker[] = [
+    { providerId: "openai", kind: "chat", sessionId: "mock-blocking-chat", label: "Fix the checkout total" },
+    { providerId: "openai", kind: "cli", sessionId: "mock-blocking-terminal", label: "OpenCode CLI" },
+  ];
+  let sessionsRun = blocked !== null && blocked !== "late";
+  const blockersOf = (providerId?: string | null) =>
+    (sessionsRun ? BLOCKERS.filter((entry) => !providerId || entry.providerId === providerId) : []);
+  /** The answer of a computer that refuses the change, or null. */
+  const refuse = (providerId: string) => {
+    if (blocked === "late") sessionsRun = true;
+    const blockers = blockersOf(providerId);
+    return blockers.length ? { ok: false as const, error: "Finish or stop the OpenCode sessions using this provider first.", blockers } : null;
+  };
   const listeners = new Set<(event: OpenCodeOAuthStatusEvent) => void>();
   const timers = new Map<string, number>();
   const emit = (event: OpenCodeOAuthStatusEvent) => listeners.forEach((listener) => listener(event));
@@ -245,8 +319,7 @@ export function applyBrowserMockOpenCodeSignIn(ade: any): void {
         opencodeBinaryInstalled: true,
         opencodeProvidersStale: false,
         opencodeProviders: PROVIDERS.map((provider) => {
-          const signedIn = accountsOf(provider.id).length > 0
-            || (provider.id === "opencode-go" && accountsOf("opencode").length > 0);
+          const signedIn = accountsOf(provider.id).length > 0;
           return {
             ...provider,
             signedIn,
@@ -263,6 +336,8 @@ export function applyBrowserMockOpenCodeSignIn(ade: any): void {
     },
     opencodeOAuthStart: async (args: { providerId: string; methodIndex: number }) => {
       await wait(outcome === "slow" ? 10_000 : 900);
+      const held = refuse(args.providerId);
+      if (held) return { url: "", method: "auto", instructions: "", error: held.error, blockers: held.blockers };
       const refusal = START_ERRORS[outcome];
       if (refusal) {
         emit({ providerId: args.providerId, state: "failed", error: refusal });
@@ -299,12 +374,16 @@ export function applyBrowserMockOpenCodeSignIn(ade: any): void {
       return () => { listeners.delete(listener); };
     },
     setOpencodeProviderKey: async (args: { providerId: string; key: string }) => {
+      requireNewHost("ai.setOpencodeProviderKey");
       await wait(900);
       if (/wrong/i.test(args.key)) return { ok: false, error: "The provider refused this key. Check that you copied all of it, then try again." };
       keys.add(args.providerId);
       return { ok: true };
     },
     clearOpencodeProviderKey: async (args: { providerId: string }) => {
+      requireNewHost("ai.clearOpencodeProviderKey");
+      const held = refuse(args.providerId);
+      if (held) return held;
       keys.delete(args.providerId);
       accounts = accounts.filter((account) => account.providerId !== args.providerId);
       return { ok: true };
@@ -316,10 +395,20 @@ export function applyBrowserMockOpenCodeSignIn(ade: any): void {
         ? { provider, ok: false, message: "The provider answered 401: this key was revoked.", verifiedAt: new Date().toISOString() }
         : { provider, ok: true, message: "The key works.", verifiedAt: new Date().toISOString() };
     },
-    opencodeAccounts: async (args: { providerId: string }) => ({ accounts: accountsOf(args.providerId) }),
+    opencodeAccounts: async (args: { providerId?: string | null }) => {
+      requireNewHost("ai.opencodeAccounts");
+      const legacy = param("mockOpenCodeLegacy") !== null && (!args.providerId || args.providerId === "opencode");
+      return {
+        accounts: args.providerId ? accountsOf(args.providerId) : accounts,
+        blockers: blockersOf(args.providerId),
+        ...(legacy ? { legacyHouseOAuthProviderIds: ["opencode"] } : {}),
+      };
+    },
     opencodeAccountActivate: async (args: { id: string }) => {
       const target = accounts.find((account) => account.id === args.id);
       if (!target) return { ok: false, error: "That account is gone. Reopen the provider." };
+      const held = refuse(target.providerId);
+      if (held) return held;
       accounts = accounts.map((account) => (account.providerId === target.providerId ? { ...account, active: account.id === args.id } : account));
       return { ok: true };
     },
@@ -329,9 +418,12 @@ export function applyBrowserMockOpenCodeSignIn(ade: any): void {
     },
     opencodeAccountRemove: async (args: { id: string }) => {
       const gone = accounts.find((account) => account.id === args.id);
+      if (gone?.active) {
+        const held = refuse(gone.providerId);
+        if (held) return held;
+        if (accountsOf(gone.providerId).length > 1) return { ok: false, error: "Choose another account to use before removing the active one." };
+      }
       accounts = accounts.filter((account) => account.id !== args.id);
-      const next = gone?.active ? accountsOf(gone.providerId)[0] : undefined;
-      if (next) accounts = accounts.map((account) => (account.id === next.id ? { ...account, active: true } : account));
       return { ok: true };
     },
     opencodeCloudConnect: async (args: { providerId: string; inputs?: Record<string, string>; label?: string }) => {
@@ -343,7 +435,7 @@ export function applyBrowserMockOpenCodeSignIn(ade: any): void {
         providerId: args.providerId,
         label: args.label ?? "",
         kind: "cloud",
-        cloud: { methodId: "google-adc", details: args.inputs ?? {}, readiness: { state: "ready", detail: "" }, synced: true },
+        cloud: { methodId: "google-adc", details: args.inputs ?? {}, readiness: { state: "ready", detail: "" }, synced: false },
       });
       return { ok: true, accountId: id };
     },

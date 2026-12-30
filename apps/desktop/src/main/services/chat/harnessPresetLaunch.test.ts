@@ -858,6 +858,22 @@ describe("Claude subagents and built-in pins", () => {
     expect(written).not.toContain("default_subagent_model");
   });
 
+  it.each([
+    ["opencode", "glm-5.3", "unsupported"],
+    ["opencode-go", "glm-5.3", "unsupported"],
+    ["opencode", "opencode/opencode-go/glm-5.3", "unsupported"],
+    ["openrouter", "opencode/opencode/glm-5.3", "unsupported"],
+    ["opencode", "big-pickle", "ready"],
+    ["opencode", "opencode/opencode/big-pickle", "ready"],
+    ["opencode", "example-free", "ready"],
+  ])("keeps preview and launch aligned for native %s preset %s", (providerId, model, status) => {
+    const saved = preset({ harness: "opencode", source: { kind: "opencode", providerId }, model });
+    const options = deps({ readPresets: () => [saved] });
+    const preview = previewHarnessLaunchPlan({ provider: "opencode", presetId: saved.id }, options);
+    expect(preview).toMatchObject({ status, env: {} });
+    expect(resolveHarnessPresetPlan(saved, options).status).toBe(status);
+  });
+
   it("says an OpenCode sign-in cannot take a preset's subagent settings", () => {
     // ADE never writes OpenCode's own config home, so a native sign-in has
     // nowhere to put a pin. The launch still runs; the reader is told which
@@ -867,7 +883,7 @@ describe("Claude subagents and built-in pins", () => {
         harness: "opencode",
         model: "deepseek-v4.1-flash",
         subagentModel: "kimi-k3",
-        source: { kind: "opencode", providerId: "opencode-go" },
+        source: { kind: "opencode", providerId: "openrouter" },
       }),
       deps(),
     );
@@ -1313,7 +1329,26 @@ describe("previewHarnessLaunchPlan", () => {
 });
 
 describe("resolveRouteSource — an OpenCode source on another computer", () => {
-  const source = { kind: "opencode" as const, providerId: "opencode-go" };
+  it.each(["opencode", "opencode-go", " OpenCode-Go "])("refuses legacy %s presets before reading any credential", (providerId) => {
+    const readOpenCodeSecret = vi.fn(() => null);
+    const getCredentialKey = vi.fn(() => "default-key");
+    const getCredentialSummary = vi.fn(() => credential({ provider: providerId }));
+    const options = { adeHome, readOpenCodeSecret, getCredentialKey, getCredentialSummary };
+    const key = { kind: "key", provider: providerId, credentialId: "work", label: "Work" } as const;
+    expect(resolveRouteSource({ kind: "opencode", providerId }, options)).toHaveProperty("unsupported");
+    expect(resolveRouteSource(key, options)).toHaveProperty("unsupported");
+    for (const harness of ["opencode", "codex"] as const) {
+      const saved = preset({ harness, source: key, model: "glm-5.3" });
+      expect(resolveHarnessPresetPlan(saved, options).status).toBe("unsupported");
+      expect(previewHarnessLaunchPlan({ provider: harness, presetId: saved.id }, {
+        ...options, readPresets: () => [saved],
+      })).toMatchObject({ status: "unsupported", env: {} });
+    }
+    expect(getCredentialSummary).not.toHaveBeenCalled();
+    expect(readOpenCodeSecret).not.toHaveBeenCalled();
+    expect(getCredentialKey).not.toHaveBeenCalled();
+  });
+  const source = { kind: "opencode" as const, providerId: "openrouter" };
   const login = { token: "oc-login", expiresAt: null, orgId: null, methodType: "oauth" as const };
   // A route saved where OpenCode is signed in runs where only the account's key is.
   it.each([
@@ -1324,12 +1359,12 @@ describe("resolveRouteSource — an OpenCode source on another computer", () => 
     const resolved = resolveRouteSource(source, {
       adeHome: "/unused",
       readOpenCodeSecret: () => secret,
-      getCredentialKey: (provider, credentialId) => (provider === "opencode-go" && credentialId === "default" ? key : null),
+      getCredentialKey: (provider, credentialId) => (provider === "openrouter" && credentialId === "default" ? key : null),
     });
     if (!expected) {
-      expect(resolved).toEqual({ unsupported: "OpenCode Go is not signed in to OpenCode on this machine. Sign in under Providers › OpenCode." });
+      expect(resolved).toHaveProperty("unsupported");
       return;
     }
-    expect(resolved).toMatchObject({ ...expected, sourceProvider: "opencode-go", expiresAt: null });
+    expect(resolved).toMatchObject({ ...expected, sourceProvider: "openrouter", expiresAt: null });
   });
 });

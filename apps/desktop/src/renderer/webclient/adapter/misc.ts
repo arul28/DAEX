@@ -512,13 +512,13 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
     },
   };
 
-  // Desktop delivers ai.opencodeOAuthStatus and ai.piAuthStatus over IPC. The web
+  // Desktop delivers ai.piAuthStatus over IPC. The web
   // sync protocol has no push channel for runtime-buffered events, but sign-in
   // status transitions land in the shared runtime event buffer, which we can pull
   // (unfiltered and non-destructively — the cursor is client-driven, so this never
   // starves the personal-chats drain) via personalChats.streamEvents. Drain it only
   // while a sign-in is active and re-emit each payload onto the adapter bus, so the
-  // onOpencodeOAuthStatus/onPiAuthStatus subscriptions become live instead of
+  // onPiAuthStatus subscription becomes live instead of
   // inert. Scoped to active flows to avoid a perpetual background poll.
   const OAUTH_STATUS_POLL_MS = 1_000;
   // A flow with no status for a minute is most likely waiting on the user, so
@@ -530,7 +530,6 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
   // "Waiting for Pi…" while prompts and the completion event were still coming.
   const OAUTH_STATUS_MAX_MS = 21 * 60_000;
   const AUTH_TERMINAL_STATES: Record<string, Set<string>> = {
-    opencodeOAuthStatus: new Set(["connected", "failed", "cancelled", "timeout"]),
     piAuthStatus: new Set(["success", "error"]),
     cursorAuthStatus: new Set(["success", "error", "cancelled", "logged-out"]),
   };
@@ -612,7 +611,7 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
       const kind = typeof payload?.kind === "string" ? payload.kind : "";
       const terminalStates = AUTH_TERMINAL_STATES[kind];
       if (!terminalStates || !payload.event || typeof payload.event !== "object") continue;
-      const statusEvent = payload.event as OpenCodeOAuthStatusEvent | PiAuthStatusEvent | CursorSdkAuthEvent;
+      const statusEvent = payload.event as PiAuthStatusEvent | CursorSdkAuthEvent;
       oauthLastStatusAt = Date.now();
       events.emit(kind as never, statusEvent as never);
       if (typeof statusEvent.providerId === "string" && terminalStates.has(statusEvent.state)) {
@@ -667,6 +666,55 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
   };
 
   infra.addDispose(stopOAuthDrain);
+
+  // An OpenCode sign-in belongs to the controller that started it. The host puts
+  // its state in no event feed, so this page asks for it until the sign-in ends.
+  type OpenCodeSignInWatch = { deadline: number; lost: number };
+  const openCodeSignIns = new Map<string, OpenCodeSignInWatch>();
+  const OPENCODE_SIGN_IN_LOST_AFTER = 3;
+
+  const readOpenCodeSignIn = async (providerId: string, watch: OpenCodeSignInWatch): Promise<void> => {
+    // Null is an answer here: the computer knows no sign-in of this controller.
+    const status = await commands.call<OpenCodeOAuthStatusEvent | null>("ai.opencodeOAuthStatus", { providerId }, {
+      authoritative: true,
+      retainLastRead: false,
+      fallback: unavailableOnHost("The computer did not answer."),
+    });
+    // Another sign-in for this provider started during the read.
+    if (openCodeSignIns.get(providerId) !== watch) return;
+    let ended: OpenCodeOAuthStatusEvent | null = status && status.state !== "pending" ? status : null;
+    watch.lost = status ? 0 : watch.lost + 1;
+    if (watch.lost >= OPENCODE_SIGN_IN_LOST_AFTER) {
+      // The computer restarted, so it does not know this sign-in any more.
+      ended = { providerId, state: "failed", error: `${BRAND.NAME} lost track of this sign-in. Look at the accounts, then try again.` };
+    }
+    if (!ended) return;
+    openCodeSignIns.delete(providerId);
+    events.emit("opencodeOAuthStatus" as never, ended as never);
+  };
+
+  const openCodeSignInPoller = createBackoffPoller({
+    baseMs: 2_000,
+    maxMs: 4_000,
+    isActive: () => openCodeSignIns.size > 0,
+    read: async () => {
+      for (const [providerId, watch] of [...openCodeSignIns]) {
+        if (Date.now() > watch.deadline) {
+          openCodeSignIns.delete(providerId);
+          events.emit("opencodeOAuthStatus" as never, { providerId, state: "timeout" } as never);
+          continue;
+        }
+        // One read that fails must not hold back the others. The next pass asks again.
+        await readOpenCodeSignIn(providerId, watch).catch(() => undefined);
+      }
+      if (openCodeSignIns.size === 0) openCodeSignInPoller.stop();
+      return false;
+    },
+  });
+  infra.addDispose(() => {
+    openCodeSignIns.clear();
+    openCodeSignInPoller.stop();
+  });
 
   // The desktop receives Cursor's fleet event directly from the ingress
   // service. Hosted clients only have the sync command channel, so keep the
@@ -919,34 +967,39 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
     updateConfig: async (config: Partial<AiConfig>) => {
       await call("ai.updateConfig", config, undefined, false);
     },
+    // The host's own answer, or an error: an empty list from a computer that
+    // can't answer reads as "no way to sign in" and "no accounts".
     opencodeAuthMethods: () =>
-      call<{ methods: OpenCodeProviderAuthMethods }>("ai.opencodeAuthMethods", undefined, { methods: {} }),
+      providerRead<{ methods: OpenCodeProviderAuthMethods }>("ai.opencodeAuthMethods", undefined),
     // Starting an OAuth flow has no meaningful offline fallback shape, so let it
     // reject when the host is unreachable rather than resolving to a fake result.
-    // Begin draining the runtime buffer for status transitions before issuing the
-    // start so the flow's own events aren't missed.
     opencodeOAuthStart: async (args: unknown) => {
       const providerId = oauthProviderId(args);
-      await startOAuthDrain("opencodeOAuthStatus", providerId);
-      try {
-        return await call<OpenCodeOAuthStartResult>(
-          "ai.opencodeOAuthStart",
-          args,
-          unavailableOnHost("OpenCode sign-in is unavailable in the web client while offline"),
-          false,
-        );
-      } catch (error) {
-        if (providerId) oauthActiveProviders.delete(oauthFlowKey("opencodeOAuthStatus", providerId));
-        if (oauthActiveProviders.size === 0) stopOAuthDrain();
-        throw error;
+      const started = await call<OpenCodeOAuthStartResult>(
+        "ai.opencodeOAuthStart",
+        args,
+        unavailableOnHost("OpenCode sign-in is unavailable in the web client while offline"),
+        false,
+      );
+      // A refused start has no sign-in to watch.
+      if (providerId && !started.error && !started.blockers?.length) {
+        openCodeSignIns.set(providerId, { deadline: Date.now() + OAUTH_STATUS_MAX_MS, lost: 0 });
+        openCodeSignInPoller.start();
+        openCodeSignInPoller.resetBackoff();
       }
+      return started;
     },
-    opencodeOAuthCancel: (args: unknown) =>
-      endOAuthFlowAfterCancel(
-        "opencodeOAuthStatus",
-        oauthProviderId(args),
-        call<void>("ai.opencodeOAuthCancel", args, undefined, false),
-      ),
+    opencodeOAuthCancel: async (args: unknown) => {
+      const providerId = oauthProviderId(args);
+      // A cancel that fails leaves the sign-in open on the host, so the poll goes on.
+      await call<void>("ai.opencodeOAuthCancel", args, undefined, false);
+      const watch = openCodeSignIns.get(providerId);
+      if (!watch) return;
+      // The approval can be faster than the cancel: the last state tells which one won.
+      await readOpenCodeSignIn(providerId, watch).catch(() => undefined);
+      if (openCodeSignIns.get(providerId) === watch) openCodeSignIns.delete(providerId);
+      if (openCodeSignIns.size === 0) openCodeSignInPoller.stop();
+    },
     setOpencodeProviderKey: (args: unknown) =>
       call<{ ok: boolean; error?: string }>(
         "ai.setOpencodeProviderKey",
@@ -962,7 +1015,7 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
         false,
       ),
     opencodeAccounts: (args: unknown) =>
-      call<OpenCodeAccountsResult>("ai.opencodeAccounts", args, { accounts: [] }),
+      providerRead<OpenCodeAccountsResult>("ai.opencodeAccounts", args),
     opencodeAccountActivate: (args: unknown) =>
       call<OpenCodeAccountActionResult>(
         "ai.opencodeAccountActivate",
