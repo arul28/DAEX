@@ -139,17 +139,80 @@ type TrackedTurnDiagnostics = {
   integrations: Set<string>;
 };
 
+const MAX_TRACKED_COMMAND_OUTPUT_CHARS = 64 * 1024;
+
 type TrackedCommandRunning = {
   /** First `running` row (`item/started`) kept to preserve timeline order, createdAt, command, and cwd. */
   anchorSeen: boolean;
-  /** Intermediate `running` streaming delta rows eligible to drop once a terminal row lands. */
-  deltas: Array<{ range: ByteRange; hasOutput: boolean; hasRealCommand: boolean; hasCwd: boolean }>;
+  /** Exact output replay would accumulate across all running rows (bounded to MAX_TRACKED_COMMAND_OUTPUT_CHARS). */
+  accumulatedOutput: string;
+  /** Prefix accumulated before any running-cap compacted chunk (for Codex 4 KB–16 KB verification). */
+  uncompactedPrefix: string;
+  /** True once any running row carried a running-cap compacted output notice. */
+  sawCompactedRunningChunk: boolean;
+  /** True once accumulated running output exceeded MAX_TRACKED_COMMAND_OUTPUT_CHARS. */
+  outputOverflowed: boolean;
+  /** Intermediate `running` streaming delta rows eligible to drop once a terminal row proves coverage. */
+  deltas: Array<{
+    range: ByteRange;
+    hasOutput: boolean;
+    hasRealCommand: boolean;
+    hasCwd: boolean;
+    isSyntheticCodexDelta: boolean;
+  }>;
 };
 
 function isRealCommandText(value: unknown): boolean {
   if (typeof value !== "string") return false;
   const trimmed = value.trim();
   return trimmed.length > 0 && trimmed !== "command";
+}
+
+function isCompactedCommandOutput(output: string): boolean {
+  return output.startsWith("[DAEX] Large command output was shortened")
+    || output.startsWith("[ADE] Large command output was shortened");
+}
+
+function appendTrackedCommandOutput(
+  tracked: TrackedCommandRunning,
+  chunk: string,
+  mode: unknown,
+): void {
+  if (isCompactedCommandOutput(chunk)) {
+    tracked.sawCompactedRunningChunk = true;
+  }
+  if (mode === "whole") {
+    if (chunk.length > MAX_TRACKED_COMMAND_OUTPUT_CHARS) {
+      tracked.accumulatedOutput = "";
+      tracked.outputOverflowed = true;
+    } else {
+      tracked.accumulatedOutput = chunk;
+      tracked.outputOverflowed = false;
+    }
+    if (!tracked.sawCompactedRunningChunk && chunk.length <= MAX_TRACKED_COMMAND_OUTPUT_CHARS) {
+      tracked.uncompactedPrefix = chunk;
+    }
+    return;
+  }
+  if (mode === "tail" || !chunk.length || tracked.outputOverflowed) return;
+  const existing = tracked.accumulatedOutput;
+  let next: string;
+  if (!existing.length) {
+    next = chunk;
+  } else if (chunk.length >= existing.length && chunk.startsWith(existing)) {
+    next = chunk;
+  } else {
+    next = `${existing}${chunk}`;
+  }
+  if (next.length > MAX_TRACKED_COMMAND_OUTPUT_CHARS) {
+    tracked.accumulatedOutput = "";
+    tracked.outputOverflowed = true;
+  } else {
+    tracked.accumulatedOutput = next;
+    if (!tracked.sawCompactedRunningChunk) {
+      tracked.uncompactedPrefix = next;
+    }
+  }
 }
 
 function diagnosticIntegrationKeys(failures: unknown): Set<string> {
@@ -219,7 +282,10 @@ async function supersededRanges(file: fs.promises.FileHandle, sessionId: string)
 
     if (ev.type === "codex_token_usage") {
       const turnKey = ev.turnId?.trim() || "__none__";
-      const hasLastInputTokens = typeof ev.usage?.last?.inputTokens === "number" && ev.usage.last.inputTokens > 0;
+      const hasLastInputTokens =
+        typeof ev.usage?.last?.inputTokens === "number"
+        && Number.isFinite(ev.usage.last.inputTokens)
+        && ev.usage.last.inputTokens >= 0;
       const hasContextWindow = typeof ev.usage?.modelContextWindow === "number" && ev.usage.modelContextWindow > 0;
       const hasThreadId = typeof ev.usage?.threadId === "string" && ev.usage.threadId.trim().length > 0;
       const prev = tokenUsageByTurn.get(turnKey);
@@ -253,29 +319,68 @@ async function supersededRanges(file: fs.promises.FileHandle, sessionId: string)
 
     if (ev.type === "command" && typeof ev.itemId === "string" && ev.itemId.length > 0) {
       if (ev.status === "running") {
-        const tracked = runningCommandsByItem.get(ev.itemId);
+        const output = typeof ev.output === "string" ? ev.output : "";
+        let tracked = runningCommandsByItem.get(ev.itemId);
         if (!tracked) {
-          runningCommandsByItem.set(ev.itemId, { anchorSeen: true, deltas: [] });
+          tracked = {
+            anchorSeen: true,
+            accumulatedOutput: "",
+            uncompactedPrefix: "",
+            sawCompactedRunningChunk: false,
+            outputOverflowed: false,
+            deltas: [],
+          };
+          runningCommandsByItem.set(ev.itemId, tracked);
+          appendTrackedCommandOutput(tracked, output, ev.outputMode);
         } else {
+          appendTrackedCommandOutput(tracked, output, ev.outputMode);
           tracked.deltas.push({
             range,
-            hasOutput: typeof ev.output === "string" && ev.output.length > 0,
+            hasOutput: output.length > 0,
             hasRealCommand: isRealCommandText(ev.command),
             hasCwd: typeof ev.cwd === "string" && ev.cwd.trim().length > 0,
+            isSyntheticCodexDelta: ev.command === "command",
           });
         }
       } else if (ev.status === "completed" || ev.status === "failed") {
         const tracked = runningCommandsByItem.get(ev.itemId);
         runningCommandsByItem.delete(ev.itemId);
         if (tracked && tracked.deltas.length > 0 && ev.outputMode !== "tail") {
-          const terminalHasOutput = typeof ev.output === "string" && ev.output.length > 0;
+          const terminalOutput = typeof ev.output === "string" ? ev.output : "";
+          const terminalHasOutput = terminalOutput.length > 0;
           const terminalHasRealCommand = isRealCommandText(ev.command);
           const terminalHasCwd = typeof ev.cwd === "string" && ev.cwd.trim().length > 0;
-          for (const delta of tracked.deltas) {
-            if (delta.hasOutput && !terminalHasOutput) continue;
-            if (delta.hasRealCommand && !terminalHasRealCommand) continue;
-            if (delta.hasCwd && !terminalHasCwd) continue;
-            ranges.push(delta.range);
+          const deltasWithOutput = tracked.deltas.filter((delta) => delta.hasOutput);
+          const allOutputDeltasSyntheticCodex = deltasWithOutput.every((delta) => delta.isSyntheticCodexDelta);
+          // Only drop running output rows when replay replacement semantics are
+          // proven: explicit `outputMode: "whole"`, exact prefix coverage matching
+          // `mergeWorkLogOutput`, or Codex synthetic deltas superseded by a real
+          // terminal row that covers the uncompacted prefix or compacted full output.
+          // Append-only providers (e.g. Copilot background-shell reads) stay intact.
+          const terminalCoversPriorOutput =
+            deltasWithOutput.length === 0
+            || ev.outputMode === "whole"
+            || (!tracked.outputOverflowed && terminalOutput.startsWith(tracked.accumulatedOutput))
+            || (
+              allOutputDeltasSyntheticCodex
+              && terminalHasRealCommand
+              && terminalHasOutput
+              && (
+                isCompactedCommandOutput(terminalOutput)
+                || (
+                  tracked.sawCompactedRunningChunk
+                  && !tracked.outputOverflowed
+                  && terminalOutput.startsWith(tracked.uncompactedPrefix)
+                )
+              )
+            );
+          if (terminalCoversPriorOutput) {
+            for (const delta of tracked.deltas) {
+              if (delta.hasOutput && !terminalHasOutput) continue;
+              if (delta.hasRealCommand && !terminalHasRealCommand) continue;
+              if (delta.hasCwd && !terminalHasCwd) continue;
+              ranges.push(delta.range);
+            }
           }
         }
       }

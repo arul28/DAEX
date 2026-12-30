@@ -61,4 +61,5 @@ Never bundle them in one flat list where dismissing a minor nit accidentally cle
 
 - Delete any throwaway benchmark harnesses before finishing (keep only high-impact contract tests per `AGENTS.md`).
 - Run touched unit tests (`--single-thread` for desktop Vitest), `typecheck`, `lint:ci`, and repo gates (`validate-docs.mjs`, `check-repo-invariants.mjs`, `check-test-hygiene.mjs`).
+- When a pass uncovers a durable surface-specific pattern, append it to the matching `ade-perf-*` skill catalog (e.g. `ade-perf-boot`, `ade-perf-lanes`, `ade-perf-prs`, `ade-perf-work`) if one exists.
 - Report a crisp **Before → After** table, what hypotheses were **killed** by measurement, and any remaining caveats or unverified platforms.

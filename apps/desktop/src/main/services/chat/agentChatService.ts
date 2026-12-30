@@ -4616,6 +4616,8 @@ type CodexRuntime = {
   itemTurnIdByItemId: Map<string, string>;
   commandOutputByItemId: Map<string, string>;
   commandOutputStorageClosedItemIds: Set<string>;
+  /** Running commands with live-only streamed output not yet persisted by `item/completed`. */
+  commandOutputDirtyItemIds: Set<string>;
   fileDeltaByItemId: Map<string, string>;
   /** Each MCP call that runs, so its progress names the tool as its row does. */
   mcpCallByItemId: Map<string, { tool: string; mcp: AgentChatMcpToolSource }>;
@@ -23816,9 +23818,27 @@ export function createAgentChatService(args: {
       // was served entirely from the ring buffer with no way to scroll back.
       tailStartOffset = transcriptHistory.endOffset;
     }
+    const liveManaged = managedSessions.get(sessionId);
+    const heldMetaOverlay: AgentChatEventEnvelope[] = [];
+    if (liveManaged && !liveManaged.deleted) {
+      if (liveManaged.pendingPersistedCodexTokenUsage) {
+        heldMetaOverlay.push({
+          sessionId,
+          timestamp: nowIso(),
+          event: compactChatEventForStorage(liveManaged.pendingPersistedCodexTokenUsage),
+        });
+      }
+      if (liveManaged.pendingPersistedTurnDiagnostics) {
+        heldMetaOverlay.push({
+          sessionId,
+          timestamp: nowIso(),
+          event: compactChatEventForStorage(liveManaged.pendingPersistedTurnDiagnostics),
+        });
+      }
+    }
     return {
       sessionId,
-      events: windowed,
+      events: heldMetaOverlay.length > 0 ? [...windowed, ...heldMetaOverlay] : windowed,
       truncated,
       transcriptTruncated,
       windowTruncated,
@@ -36646,6 +36666,9 @@ export function createAgentChatService(args: {
       evictOldestEntries(runtime.commandOutputByItemId, MAX_SESSION_MAP_ENTRIES);
       if (compacted) runtime.commandOutputStorageClosedItemIds.add(itemId);
     }
+    if (delta.length > 0) {
+      runtime.commandOutputDirtyItemIds.add(itemId);
+    }
     const liveCommandEvent: AgentChatEvent = {
       type: "command",
       command: COMMAND_WITHOUT_TEXT,
@@ -36751,6 +36774,53 @@ export function createAgentChatService(args: {
     if (collector?.turnStarted && !isForeignTurnEvent(collector.turnId, eventTurnId)) {
       noteSessionTurnActivity(managed.session.id, collector, event);
     }
+  };
+
+  /**
+   * Persist one bounded partial-output snapshot for any running Codex command
+   * that streamed live-only deltas and never reached `item/completed` (abort,
+   * local interrupt, turn error, or runtime teardown). Written with
+   * `liveBroadcast: false` so live subscribers aren't double-notified while
+   * reopened history and iOS sync retain the partial output.
+   */
+  const persistPendingCodexCommandOutputs = (
+    managed: ManagedChatSession,
+    runtime: CodexRuntime,
+    fallbackTurnId?: string,
+  ): void => {
+    flushBufferedCommandOutput(managed);
+    if (managed.deleted || runtime.commandOutputDirtyItemIds.size === 0) {
+      runtime.commandOutputDirtyItemIds.clear();
+      return;
+    }
+    for (const itemId of runtime.commandOutputDirtyItemIds) {
+      const output = runtime.commandOutputByItemId.get(itemId);
+      if (!output) continue;
+      const turnId = runtime.itemTurnIdByItemId.get(itemId)
+        ?? fallbackTurnId
+        ?? runtime.activeTurnId
+        ?? runtime.startedTurnId
+        ?? undefined;
+      const storedEvent = compactChatEventForStorage({
+        type: "command",
+        command: COMMAND_WITHOUT_TEXT,
+        cwd: managed.laneWorktreePath,
+        output,
+        outputMode: "whole",
+        itemId,
+        turnId,
+        status: "running",
+      });
+      const envelope: AgentChatEventEnvelope = {
+        sessionId: managed.session.id,
+        timestamp: nowIso(),
+        event: storedEvent,
+        sequence: ++managed.eventSequence,
+      };
+      writeTranscript(managed, envelope, { liveBroadcast: false });
+      recordChatEventInHistory(envelope);
+    }
+    runtime.commandOutputDirtyItemIds.clear();
   };
 
   /**
@@ -37857,6 +37927,12 @@ export function createAgentChatService(args: {
       return;
     }
 
+    flushBufferedReasoning(managed);
+    if (shouldFlushBufferedAssistantTextForEvent(normalizedEvent)) {
+      flushBufferedText(managed, "interleave");
+      resetAssistantMessageStream(managed, normalizedEvent.type === "command");
+    }
+
     if (normalizedEvent.type === "codex_moderation_metadata") {
       // Raw per-check moderation payload: desktop and iOS ignore it in favor of
       // `turn_diagnostics`, so keep it live-only and off `.jsonl`.
@@ -37879,7 +37955,7 @@ export function createAgentChatService(args: {
             ...normalizedEvent,
             usage: {
               ...normalizedEvent.usage,
-              last: typeof nextLastInput === "number" && nextLastInput > 0
+              last: typeof nextLastInput === "number" && Number.isFinite(nextLastInput) && nextLastInput >= 0
                 ? normalizedEvent.usage.last
                 : (held.usage.last ?? normalizedEvent.usage.last),
               modelContextWindow: typeof nextWindow === "number" && nextWindow > 0
@@ -37903,12 +37979,6 @@ export function createAgentChatService(args: {
       managed.pendingPersistedTurnDiagnostics = normalizedEvent;
       emitLiveOnlyObservedEvent(managed, normalizedEvent);
       return;
-    }
-
-    flushBufferedReasoning(managed);
-    if (shouldFlushBufferedAssistantTextForEvent(normalizedEvent)) {
-      flushBufferedText(managed, "interleave");
-      resetAssistantMessageStream(managed, normalizedEvent.type === "command");
     }
 
     if (
@@ -42850,7 +42920,11 @@ export function createAgentChatService(args: {
     flushBufferedText(managed);
     // Codex command output still on the 100 ms clock is stored before the
     // runtime goes, not by a timer that fires after it.
-    flushBufferedCommandOutput(managed);
+    if (managed.runtime?.kind === "codex") {
+      persistPendingCodexCommandOutputs(managed, managed.runtime);
+    } else {
+      flushBufferedCommandOutput(managed);
+    }
     flushPendingTurnMeta(managed);
     closeHttpMcpServers(managed);
 
@@ -57916,7 +57990,7 @@ export function createAgentChatService(args: {
     const interruptedTurnId = turnId?.trim() || runtime.activeTurnId || runtime.startedTurnId || randomUUID();
     clearCodexNoFirstEventWatchdog(managed);
     // Output of the turn goes out before its per-command state clears.
-    flushBufferedCommandOutput(managed);
+    persistPendingCodexCommandOutputs(managed, runtime, interruptedTurnId);
     finishCodexSteers(managed, runtime, interruptedTurnId, false);
     // Codex never answered the Stop, so whether it read the message is unknown.
     runtime.openingPrompt = null;
@@ -61203,6 +61277,7 @@ export function createAgentChatService(args: {
       if (eventKind === "completed") {
         runtime.commandOutputByItemId.delete(itemId);
         runtime.commandOutputStorageClosedItemIds.delete(itemId);
+        runtime.commandOutputDirtyItemIds.delete(itemId);
         settleCodexItemActivity(managed, runtime, turnId, itemId);
       }
       if (commandSource !== "userShell") {
@@ -63335,7 +63410,7 @@ export function createAgentChatService(args: {
         return;
       }
       const turnId = resolvedAbortTurnId ?? randomUUID();
-      flushBufferedCommandOutput(managed);
+      persistPendingCodexCommandOutputs(managed, runtime, turnId);
       finishCodexSteers(managed, runtime, turnId, true);
       restoreUnreadCodexOpeningPrompt(managed, runtime, resolvedAbortTurnId);
       rememberInterruptedCodexTurn(runtime, turnId);
@@ -64423,6 +64498,7 @@ export function createAgentChatService(args: {
       itemTurnIdByItemId: new Map<string, string>(),
       commandOutputByItemId: new Map<string, string>(),
       commandOutputStorageClosedItemIds: new Set<string>(),
+      commandOutputDirtyItemIds: new Set<string>(),
       fileDeltaByItemId: new Map<string, string>(),
       mcpCallByItemId: new Map(),
       fileChangesByItemId: new Map<string, CodexFileChanges>(),
@@ -83930,7 +84006,7 @@ export function createAgentChatService(args: {
     }
 
     if (managed.runtime?.kind === "codex" && !isBusyError) {
-      flushBufferedCommandOutput(managed);
+      persistPendingCodexCommandOutputs(managed, managed.runtime, turnId);
       managed.runtime.activeTurnId = null;
       managed.runtime.startedTurnId = null;
       managed.runtime.awaitingTurnStart = false;

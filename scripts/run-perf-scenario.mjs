@@ -15,7 +15,7 @@ import { spawn } from "node:child_process";
 import { existsSync, readFileSync, mkdirSync, mkdtempSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
 const positional = [];
 let noProject = false;
@@ -44,7 +44,11 @@ if (!runId) {
   console.error("Usage: run id must contain at least one safe filename character");
   process.exit(2);
 }
-const dir = join(homedir(), ".ade", "perf-runs", runId);
+const explicitAdeHome = process.env.ADE_HOME?.trim();
+const adeHome = explicitAdeHome
+  ? resolve(explicitAdeHome)
+  : (existsSync(join(homedir(), ".daex")) ? join(homedir(), ".daex") : join(homedir(), ".ade"));
+const dir = join(adeHome, "perf-runs", runId);
 const summaryPath = join(dir, "summary.json");
 const timeoutMs = Number(process.env.ADE_PERF_TIMEOUT_MS ?? 300_000);
 

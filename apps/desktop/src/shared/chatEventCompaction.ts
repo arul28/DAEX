@@ -299,6 +299,11 @@ const compactOversizedPlainToolCallArgs = (
   obj: Record<string, unknown>,
   maxBytes: number,
 ): Record<string, unknown> | null => {
+  const initialSerialized = stringifyPayloadForCompaction(obj);
+  if (initialSerialized.serializable && utf8Bytes(initialSerialized.text) <= maxBytes) {
+    return null;
+  }
+
   const entries = Object.entries(obj).map(([key, val]) => {
     const serialized = stringifyPayloadForCompaction(val);
     return {
@@ -308,31 +313,41 @@ const compactOversizedPlainToolCallArgs = (
       keepPriority: TOOL_CALL_METADATA_KEYS.has(key) && (typeof val === "string" || typeof val === "number" || typeof val === "boolean"),
     };
   });
-  const totalBytes = entries.reduce((sum, entry) => sum + entry.bytes, 0);
-  if (totalBytes <= maxBytes) return null;
 
-  // Replace the largest non-metadata fields first until the object fits.
+  // Replace the largest non-metadata fields first until the whole serialized
+  // object fits under `maxBytes` under the same serializer as
+  // `compactStoredUnknownPayload` (so property names and JSON formatting never
+  // push a plain object into the whole-object wrapper that strips metadata keys).
   const ranked = [...entries].sort((a, b) => {
     if (a.keepPriority !== b.keepPriority) return a.keepPriority ? 1 : -1;
     return b.bytes - a.bytes;
   });
-  const replaced = new Map<string, string>();
-  let remaining = totalBytes;
+  const next: Record<string, unknown> = { ...obj };
+  let replacedAny = false;
+  let estimatedBytes = initialSerialized.serializable
+    ? utf8Bytes(initialSerialized.text)
+    : Number.POSITIVE_INFINITY;
   for (const entry of ranked) {
-    if (remaining <= maxBytes) break;
     if (entry.keepPriority && entry.bytes <= 1024) continue;
     const notice = Number.isFinite(entry.bytes)
       ? `[DAEX] Large tool call field was shortened (${entry.bytes} bytes).`
       : "[DAEX] Large tool call field could not be measured and was left out.";
-    replaced.set(entry.key, notice);
-    remaining = remaining - (Number.isFinite(entry.bytes) ? entry.bytes : 0) + utf8Bytes(notice);
+    const noticeBytes = utf8Bytes(JSON.stringify(notice));
+    if (Number.isFinite(entry.bytes) && entry.bytes <= noticeBytes) continue;
+    next[entry.key] = notice;
+    replacedAny = true;
+    if (Number.isFinite(estimatedBytes) && Number.isFinite(entry.bytes)) {
+      estimatedBytes = Math.max(0, estimatedBytes - entry.bytes + noticeBytes);
+    }
+    if (estimatedBytes <= maxBytes || !Number.isFinite(estimatedBytes)) {
+      const check = stringifyPayloadForCompaction(next);
+      if (check.serializable) {
+        estimatedBytes = utf8Bytes(check.text);
+        if (estimatedBytes <= maxBytes) break;
+      }
+    }
   }
-  if (replaced.size === 0) return null;
-  const next: Record<string, unknown> = {};
-  for (const [key, val] of Object.entries(obj)) {
-    next[key] = replaced.has(key) ? replaced.get(key) : val;
-  }
-  return next;
+  return replacedAny ? next : null;
 };
 
 const compactToolCallArgsForStorage = (

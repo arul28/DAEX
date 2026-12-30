@@ -662,13 +662,16 @@ async function ensureCrrTablesYielding(db: DatabaseSyncType, logger?: Logger): P
       return clean;
     } catch (error) {
       if (!isSqliteBusyOrLockedError(error)) throw error;
+      logger?.warn("db.auto_vacuum_setup_deferred", {
+        error: error instanceof Error ? error.message : String(error),
+      });
     }
     await waitForPeerLockRetry();
   }
   return ensureCrrTables(db, logger);
 }
 
-function openRawDatabase(dbPath: string): DatabaseSyncType {
+function openRawDatabase(dbPath: string, logger?: Logger): DatabaseSyncType {
   reapRestoredDatabaseClosures();
   ensureParentDir(dbPath);
   const db = new DatabaseSync(dbPath, { allowExtension: true });
@@ -706,6 +709,9 @@ function openRawDatabase(dbPath: string): DatabaseSyncType {
       });
     } catch (error) {
       if (!isSqliteBusyOrLockedError(error)) throw error;
+      logger?.warn("db.auto_vacuum_setup_deferred", {
+        error: error instanceof Error ? error.message : String(error),
+      });
     }
   } catch (error) {
     closeDatabase(db);
@@ -6127,7 +6133,7 @@ async function openKvDbOnce(
   const hasCrsqlite = extensionPath != null;
   const desiredSiteId = ensureLocalSiteIdFile(dbPath);
   const existedBeforeOpen = fs.existsSync(dbPath);
-  let db = openRawDatabase(dbPath);
+  let db = openRawDatabase(dbPath, logger);
   let crsqliteLoaded = false;
   const evidence: CrrOpenDiagnostics | null = !options.isWarmup && isPackagedSentryHost() && process.env.ADE_RUNTIME_PROFILE !== "embedded"
     && CRSQLITE_TARGETS.has(`${process.platform}-${process.arch}`)
@@ -6317,7 +6323,7 @@ async function openKvDbOnce(
       }
       if (retrofittedLegacyPrimaryKeySchema) {
         closeDatabase(db);
-        db = openRawDatabase(dbPath);
+        db = openRawDatabase(dbPath, logger);
         runStatement(db, "pragma foreign_keys = on");
         await ensureWalJournalMode(db, logger);
         crsqliteLoaded = false;
@@ -6337,7 +6343,7 @@ async function openKvDbOnce(
       }
       if (retrofittedForeignKeySchema) {
         closeDatabase(db);
-        db = openRawDatabase(dbPath);
+        db = openRawDatabase(dbPath, logger);
         runStatement(db, "pragma foreign_keys = on");
         await ensureWalJournalMode(db, logger);
         crsqliteLoaded = false;
@@ -6373,7 +6379,7 @@ async function openKvDbOnce(
 
       if (readCurrentSiteId(db) !== desiredSiteId) {
         closeDatabase(db);
-        db = openRawDatabase(dbPath);
+        db = openRawDatabase(dbPath, logger);
         runStatement(db, "pragma foreign_keys = on");
         await ensureWalJournalMode(db, logger);
         crsqliteLoaded = false;
@@ -6542,6 +6548,9 @@ async function openKvDbOnce(
           getRow(db, "pragma wal_checkpoint(TRUNCATE)");
         } catch (error) {
           if (!isSqliteBusyOrLockedError(error)) throw error;
+          logger.warn("db.wal_checkpoint_truncate_deferred", {
+            error: error instanceof Error ? error.message : String(error),
+          });
         } finally {
           db.exec(`PRAGMA busy_timeout = ${DEFAULT_BUSY_TIMEOUT_MS}`);
         }

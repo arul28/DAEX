@@ -42,10 +42,10 @@ Defined in `apps/desktop/src/renderer/perf/scenarios/boot.ts`:
 - `boot.idle-welcome` — 20s idle on welcome (no project) — catches background pollers.
 - `boot.stress-launch` — 2min idle from cold — catches startup leaks.
 
-The "no project" scenarios should be run with `--no-project` so the welcome screen renders:
+The "no project" scenarios should be run with `--no-project` and an isolated `ADE_HOME` so the welcome screen renders without touching `~/.ade` / `~/.daex`:
 
 ```bash
-node scripts/run-perf-scenario.mjs boot.idle-welcome run-id --no-project
+ADE_HOME=/tmp/ade-perf-home node scripts/run-perf-scenario.mjs boot.idle-welcome run-id --no-project
 ```
 
 ## Patterns
