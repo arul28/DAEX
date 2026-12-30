@@ -1,13 +1,12 @@
 import fs from "node:fs";
 import path from "node:path";
 import { isCloudKeyVersion } from "../../../../../account-directory/src/cloud/contract";
-import { openCodeConsoleModelSource } from "../../../shared/apiConnections";
+import { needsCloudConsoleKey } from "../../../shared/cloudConnectionRoute";
 import { parseOpenCodeSelection, type ConnectionSelection } from "../../../shared/connectionPreferences";
 import { trackedCliResumeCredentialId, trackedCliResumeInstanceId, trackedCliResumePresetId } from "../../../shared/cliLaunch";
 import type { TerminalResumeMetadata } from "../../../shared/types/sessions";
 import { isConnectionRoute } from "../../../shared/connectionRoute";
 import { AdeExpectedError } from "../../../shared/expectedError";
-import { decodeOpenCodeRegistryId, isOpenCodeHouseProvider, isOpenCodeZenFreeModel } from "../../../shared/opencodeProviders";
 import { nativeKeyProvider } from "../../../shared/types/apiCredentials";
 import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
 import { antigravityMachineLaunchMethod } from "../ai/antigravityAuth";
@@ -201,8 +200,8 @@ export function trackedCliResumeSelection(
   const openCodeSelection = launch?.openCodeSelection !== undefined ? launch.openCodeSelection : metadata?.openCodeSelection;
   const connectionKeyVersion = cliConnectionKeyVersion(launch?.connectionKeyVersion !== undefined
     ? launch.connectionKeyVersion : metadata?.connectionKeyVersion);
-  if (provider === "opencode" && !presetId && !trackedCliResumeCredentialId(metadata)
-    && !openCodeSelection && openCodeConsoleModelSource(model ?? launch?.model ?? "")) {
+  if (!presetId && !trackedCliResumeCredentialId(metadata)
+    && !openCodeSelection && needsCloudConsoleKey(provider, model ?? launch?.model)) {
     throw new AdeExpectedError("Choose the OpenCode Console plan and key for this model.", "user");
   }
   if (connectionKeyVersion !== undefined && nativeKeyProvider(provider)) {
@@ -270,15 +269,6 @@ export type CliConnectionAdmission = {
  * implicit choice even after it resolves to a specific account. */
 export async function admitNewCliConnection(input: CliSelection, pickedInstanceId?: string | null): Promise<CliConnectionAdmission> {
   const selection = trackedCliSelection(input);
-  if (selection.provider === "opencode" && !selection.openCodeSelection && !selection.presetId && !selection.credentialId && selection.model) {
-    // A bare provider/model is also accepted by the TUI. Neither spelling
-    // authorizes the active Console plan, even if it is the current default.
-    const decoded = decodeOpenCodeRegistryId(selection.model) ?? decodeOpenCodeRegistryId("opencode/" + selection.model);
-    if (decoded && isOpenCodeHouseProvider(decoded.openCodeProviderId)
-      && (decoded.openCodeProviderId !== "opencode" || !isOpenCodeZenFreeModel(decoded.openCodeModelId))) {
-      throw new AdeExpectedError("Choose the OpenCode Console plan and key for this model.", "user");
-    }
-  }
   const version = selection.connectionKeyVersion;
   const request = {
     ...selection,

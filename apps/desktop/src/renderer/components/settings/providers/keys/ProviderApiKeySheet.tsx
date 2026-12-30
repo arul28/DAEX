@@ -13,7 +13,7 @@
  * only a provider. `ApiKeySheetView` is the same sheet for a page that already
  * holds the key's state (`useAccountProviderKeys`).
  */
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { ArrowSquareOut, Receipt } from "@phosphor-icons/react";
 import { BRAND } from "../../../../../shared/brand";
 import { classicCopilotTokenProblem } from "../../../../../shared/cloudSignIns";
@@ -23,6 +23,7 @@ import { DAEX_CLOUD_WHERE_KEY, DEFAULT_WHERE_SCOPE, type WhereScope } from "../.
 import { openExternalUrl } from "../../../../lib/openExternal";
 import { isWebClientMode } from "../../../../lib/webClientMode";
 import { useThisMachineKeyRead } from "../../../../state/accountProjectListStore";
+import { accountReadStamp, isAccountReadCurrent, useAccountScope } from "../../../../state/accountScopedStorage";
 import { isCloudPin } from "../../../../state/cloudSavedChats";
 import { useRemoteTargetMachineKey } from "../../../../state/projectMachines";
 import { CloudLogo } from "../../../remoteTargets/cloudBrand";
@@ -56,18 +57,76 @@ function keyProblem(provider: ProviderKeyState["provider"], key: string, label: 
   return null;
 }
 
-export function ApiKeySheetView(props: Parameters<typeof SharedKeySheet>[0]) {
+/**
+ * Says later whether the account and `target` never changed since this render.
+ * Work that goes on after a save asks it first: a change and back is a change
+ * too. A dropped link changes neither, so it stays true through a reconnect.
+ */
+export function useSameTarget(target: string): () => boolean {
+  // An account change draws the caller again, so its next click belongs to the new account.
+  useAccountScope();
+  const seen = useRef({ target, changes: 0 });
+  if (seen.current.target !== target) seen.current = { target, changes: seen.current.changes + 1 };
+  const { changes } = seen.current;
+  const account = accountReadStamp();
+  return () => seen.current.changes === changes && isAccountReadCurrent(account);
+}
+
+type ApiKeySheetViewProps = Omit<Parameters<typeof SharedKeySheet>[0], "sameTarget"> & {
+  /** Set by a caller that replaces this sheet when its computer changes: the sheet can't see that itself. */
+  sameTarget?: () => boolean;
+};
+
+export function ApiKeySheetView(props: ApiKeySheetViewProps) {
   // Pin the choice made on open. A refresh must never turn a Cloud-only
   // replacement into the ordinary account editor while a key is being typed.
   const [replacementId] = useState(props.keys.cloudReplacementId);
   const [access] = useState(props.keys.personalCloudAccess);
-  if (replacementId || access) return <CloudKeyReplacement keys={props.keys} replacementId={replacementId}
-    access={access} onClose={props.onClose} onRepaired={props.onRepaired} />;
-  return <SharedKeySheet {...props} />;
+  const keys = useKeysOfOpenSheet(props.keys);
+  // DAEX Cloud as a whole is one place, whichever computer answers for it.
+  const ownTarget = useSameTarget(`${props.keys.provider}:${props.keys.place.kind === "cloud" ? "cloud" : props.keys.pin?.key ?? ""}`);
+  const sameTarget = props.sameTarget ?? ownTarget;
+  // Nothing of the last account's key, typed or saved, stays on screen.
+  if (!keys) return (
+    <Dialog open onOpenChange={(open) => { if (!open) props.onClose(); }} title={props.keys.spec.name} closeLabel="Close API key" width={480}
+      actions={[{ label: "Close", onClick: props.onClose, variant: "secondary" }]}>
+      <p className="ade-sif-hint" role="alert">Your account changed. Open this again to manage the key.</p>
+    </Dialog>
+  );
+  if (replacementId || access) return <CloudKeyReplacement keys={keys} replacementId={replacementId}
+    access={access} sameTarget={sameTarget} onClose={props.onClose} onRepaired={props.onRepaired} />;
+  return <SharedKeySheet {...props} keys={keys} sameTarget={sameTarget} />;
 }
 
-function CloudKeyReplacement({ keys, replacementId, access, onClose, onRepaired }: {
-  keys: ProviderKeyState; replacementId?: string; access?: ProviderKeyState["personalCloudAccess"]; onClose: () => void;
+const SHEET_MOVED = "The connected computer changed. Close this and open it again before you change the key.";
+
+/**
+ * An open sheet belongs to the account and the computer it opened on. On
+ * another computer the draft stays and every change is refused. Null for
+ * another account: the sheet is over.
+ */
+function useKeysOfOpenSheet(keys: ProviderKeyState): ProviderKeyState | null {
+  // A legacy Cloud editor has no computer pin. Switching to it would save
+  // the draft to a different store, even if the same computer reconnected.
+  const [opened] = useState(() => ({ pin: keys.pin?.key, cloudOnly: keys.cloudOnly, sharing: keys.sharing, account: accountReadStamp() }));
+  // The new account's keys can look the same here: the same computer, or none. Only the stamp tells them apart.
+  useAccountScope();
+  const otherAccount = !isAccountReadCurrent(opened.account);
+  const moved = opened.pin !== keys.pin?.key || opened.cloudOnly !== keys.cloudOnly || opened.sharing !== keys.sharing;
+  return useMemo(() => {
+    if (otherAccount) return null;
+    if (!moved) return keys;
+    const message = keys.error ?? SHEET_MOVED;
+    const refuse = () => Promise.reject(new Error(message));
+    return {
+      ...keys, error: message, save: refuse, setWhere: refuse, remove: refuse, removeExtra: refuse, replaceCloudKey: refuse, changePersonalAccess: refuse,
+      testConnection: () => Promise.resolve({ ok: false, kind: "error", message }),
+    };
+  }, [keys, moved, otherAccount]);
+}
+
+function CloudKeyReplacement({ keys, replacementId, access, sameTarget, onClose, onRepaired }: {
+  keys: ProviderKeyState; replacementId?: string; access?: ProviderKeyState["personalCloudAccess"]; sameTarget: () => boolean; onClose: () => void;
   onRepaired?: (keyVersion: string) => void;
 }) {
   const [key, setKey] = useState("");
@@ -81,9 +140,11 @@ function CloudKeyReplacement({ keys, replacementId, access, onClose, onRepaired 
     setBusy(true);
     try {
       const saved = await keys.replaceCloudKey(key.trim(), replacementId);
+      if (!sameTarget()) return setBusy(false);
       if (saved.keyVersion) onRepaired?.(saved.keyVersion);
       onClose();
     } catch (err) {
+      if (!sameTarget()) return setBusy(false);
       setError(providerActionMessage(err, "Couldn't replace the Cloud key. Reopen its settings to check it."));
       setBusy(false);
     }
@@ -97,12 +158,14 @@ function CloudKeyReplacement({ keys, replacementId, access, onClose, onRepaired 
         : "All your Cloud computers will receive your personal key. The separate Cloud key takes priority. Automatic use of that key will be off.",
       confirmLabel: access.allowed ? "Remove access" : "Share personal key",
     });
-    if (!confirmed) return;
+    if (!confirmed || !sameTarget()) return;
     setBusy(true);
     try {
       await keys.changePersonalAccess(access.id, !access.allowed);
+      if (!sameTarget()) return setBusy(false);
       onClose();
     } catch (err) {
+      if (!sameTarget()) return setBusy(false);
       setError(providerActionMessage(err, "Couldn't change Cloud access. Reopen Providers to check the key."));
       setBusy(false);
     }
@@ -136,8 +199,10 @@ function CloudKeyReplacement({ keys, replacementId, access, onClose, onRepaired 
   );
 }
 
-function SharedKeySheet({ keys, placeName, startReplacing = false, onSaved, onRepaired, onDeleted, onClose, onCustomEndpoint }: {
+function SharedKeySheet({ keys, placeName, sameTarget, startReplacing = false, onSaved, onRepaired, onDeleted, onClose, onCustomEndpoint }: {
   keys: ProviderKeyState;
+  /** Whether the account and the computer are still the ones of this render. */
+  sameTarget: () => boolean;
   /** The place in a sentence: "this computer", a computer's name, DAEX Cloud. */
   placeName: string;
   /** Open on the field for a new key. */
@@ -183,7 +248,7 @@ function SharedKeySheet({ keys, placeName, startReplacing = false, onSaved, onRe
   const [key, setKey] = useState("");
   const [busy, setBusy] = useState<"save" | "delete" | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const test = useKeyConnectionTest(keys, onRepaired);
+  const test = useKeyConnectionTest(keys, (version) => { if (sameTarget()) onRepaired?.(version); });
   const keyRef = useRef<HTMLInputElement>(null);
 
   const trimmed = key.trim();
@@ -225,6 +290,7 @@ function SharedKeySheet({ keys, placeName, startReplacing = false, onSaved, onRe
     try {
       result = await work();
     } catch (err) {
+      if (!sameTarget()) return setBusy(null);
       if (err instanceof CloudChatsUnsupportedError) {
         setForCloudChats(false);
         setCloudChatsUnsupported(true);
@@ -233,6 +299,8 @@ function SharedKeySheet({ keys, placeName, startReplacing = false, onSaved, onRe
       setBusy(null);
       return;
     }
+    // It is done where it was sent. The page is about another place now, so nothing follows.
+    if (!sameTarget()) return setBusy(null);
     done?.(result);
     onClose();
   };
@@ -502,10 +570,12 @@ export type ProviderApiKeySheetProps = {
 /** Add or manage a provider's API key from any screen. */
 export function ProviderApiKeySheet({ open, ...props }: ProviderApiKeySheetProps) {
   // Another provider or computer is another sheet: nothing typed for one may be saved for the other.
-  return open ? <OpenSheet key={`${props.provider}:${props.pin?.key ?? ""}`} {...props} /> : null;
+  const target = `${props.provider}:${props.pin?.key ?? ""}`;
+  const sameTarget = useSameTarget(target);
+  return open ? <OpenSheet key={target} {...props} sameTarget={sameTarget} /> : null;
 }
 
-function OpenSheet({ provider, pin = null, defaultWhere, existing = null, onSaved, onRepaired, onDeleted, onClose }: Omit<ProviderApiKeySheetProps, "open">) {
+function OpenSheet({ provider, pin = null, defaultWhere, existing = null, sameTarget, onSaved, onRepaired, onDeleted, onClose }: Omit<ProviderApiKeySheetProps, "open"> & { sameTarget: () => boolean }) {
   const scope = useSettingsMachineScope();
   const pagePlace = useKeyPlace();
   const samePin = (scope.pin?.key ?? null) === (pin?.key ?? null);
@@ -522,11 +592,15 @@ function OpenSheet({ provider, pin = null, defaultWhere, existing = null, onSave
   const page = PAGE_PROVIDER[provider];
   // This computer's keys are read without a pin, also when the caller has its local one.
   const keys = useAccountProviderKeys({ provider: page, pin: wholeCloud ? null : remote, place, known: existing });
+  // Once the fields show, a failed refresh stays a message in them: it must not drop what was typed.
+  // Another account starts again, with an empty sheet.
+  const shown = useRef(false);
+  if (keys.loading) shown.current = false;
   // The sheet keeps the state it opens with, so it waits for the first answer.
   if (keys.loading || (own && !remote && !thisComputer.settled)) return <ReadingSheet title={NATIVE_KEYS[page].name} onClose={onClose} />;
   // A chat or sign-in link can open this sheet without the provider page.
   // Never initialize it as a new Cloud key when the account hasn't answered.
-  if (keys.error && !keys.saved && !keys.cloudReplacementId && !keys.personalCloudAccess) {
+  if (!shown.current && keys.error && !keys.saved && !keys.cloudReplacementId && !keys.personalCloudAccess) {
     return (
       <Dialog open onOpenChange={(open) => { if (!open) onClose(); }} title={keys.spec.name} closeLabel="Close API key" width={480}
         actions={[{ label: "Cancel", onClick: onClose, variant: "secondary" }, { label: "Try again", onClick: () => void keys.reload(), variant: "solid" }]}>
@@ -534,10 +608,11 @@ function OpenSheet({ provider, pin = null, defaultWhere, existing = null, onSave
       </Dialog>
     );
   }
+  shown.current = true;
   const placeName = wholeCloud ? BRAND.CLOUD_NAME
     : samePin && !(scope.isThisMachine && isWebClientMode()) ? signInMachineWords(scope.isThisMachine, scope.machineName)
       : remote ? remote.runtimeName || remote.displayName : isWebClientMode() ? "the connected computer" : "this computer";
-  return <ApiKeySheetView keys={keys} placeName={placeName} onSaved={onSaved} onRepaired={onRepaired} onDeleted={onDeleted} onClose={onClose} />;
+  return <ApiKeySheetView keys={keys} placeName={placeName} sameTarget={sameTarget} onSaved={onSaved} onRepaired={onRepaired} onDeleted={onDeleted} onClose={onClose} />;
 }
 
 /** Another computer can take seconds to answer. A quick answer shows nothing in between. */

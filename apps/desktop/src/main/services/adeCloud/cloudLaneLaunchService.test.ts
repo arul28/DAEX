@@ -226,12 +226,15 @@ describe("a CLI handed off before the desktop sees sign-in", () => {
       await expect(proceed()).rejects.toThrow();
       owner = "original";
       server.now({ machineKey: "different" });
-      await expect(proceed()).rejects.toThrow();
+      await expect(proceed()).rejects.toMatchObject({ code: "cli_sign_in_not_submitted" });
       server.now({ machineKey: "k1", retainedCliSignIn: { ...retained, providerInstanceId: "other" } });
       await service.get(args);
       await expect(proceed()).rejects.toThrow();
       expect(connectMachine).not.toHaveBeenCalled();
       server.now({ retainedCliSignIn: retained });
+      resume.mockRejectedValueOnce(new Error("reply lost"));
+      await expect(proceed()).rejects.not.toMatchObject({ code: "cli_sign_in_not_submitted" });
+      resume.mockClear();
       const result = proceed();
       await expect(proceed()).rejects.toThrow();
       expect(await result).toMatchObject({ phase: "completed", sessionId: LAUNCH_ID, agentStarted: true, cloud: { binding: pin } });

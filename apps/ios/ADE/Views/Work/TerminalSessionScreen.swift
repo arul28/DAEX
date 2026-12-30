@@ -622,7 +622,8 @@ struct TerminalSessionScreen: View {
         // is showing, or an earlier queued message going first.
         return .queued("Queued for the next free prompt")
       case .queuedOffline:
-        return .queued("Queued until \(syncService.workspaceMachineDisplayName) reconnects")
+        // Also on a live link, behind an earlier message.
+        return .queued("Queued on this phone")
       case .ended:
         return .kept("This CLI has ended. Resume it to continue.")
       }

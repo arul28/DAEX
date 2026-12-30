@@ -53,6 +53,7 @@ import {
   type WorkGroupSummary,
 } from "../../../shared/workGroups";
 import { AdeExpectedError } from "../../../shared/expectedError";
+import { isCopilotGithubUserId } from "../../../shared/types/copilotAccounts";
 import {
   normalizeSessionLeadConfig,
   parseSessionLeadConfigJson,
@@ -353,6 +354,10 @@ function normalizeResumeMetadata(raw: unknown): TerminalResumeMetadata | null {
     ...(versions.length ? { connectionKeyVersion: typeof version === "string" && /^[A-Za-z0-9._:+/=~-]{1,256}$/.test(version)
       && versions.every(other => other === version) ? version : "" } : {}),
   };
+  // Keep a damaged ID as zero. Without it, a resume would use the default account.
+  const githubUserId = provider !== "copilot" || launchRecord.githubUserId === undefined
+    ? undefined
+    : isCopilotGithubUserId(launchRecord.githubUserId) ? launchRecord.githubUserId : 0;
   // Only the folder-name shape: the id becomes a path on resume.
   const routeHomeId = !instanceId && !presetId && !credentialId
     && isRouteHomeId(launchRecord.routeHomeId)
@@ -394,6 +399,7 @@ function normalizeResumeMetadata(raw: unknown): TerminalResumeMetadata | null {
       ...(credentialId ? { credentialId } : {}),
       ...openCodeIdentity,
       ...((provider === "antigravity" || provider === "copilot") && launchRecord.disableAutomaticApiKey === true ? { disableAutomaticApiKey: true } : {}),
+      ...(githubUserId !== undefined ? { githubUserId } : {}),
       ...(routeHomeId ? { routeHomeId } : {}),
     },
     ...(importedFromProvider && importedFromTargetId && importedFromMode

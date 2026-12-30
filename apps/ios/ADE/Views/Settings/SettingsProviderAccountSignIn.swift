@@ -2293,8 +2293,9 @@ struct CopilotAccountsSection: View {
     if choices.apiDefault != nil { return choices.apiDefaultReady ? "API key" : "Check default key" }
     if usable.count > 1 { return "\(usable.count) accounts" }
     if let first = usable.first { return "@\(first.login)" }
-    if let key = tokenSummary, key.availableHere {
-      return key.isRejected ? "Token rejected" : (key.useWhenSignedOut ? "Copilot token" : "Not signed in")
+    if let key = tokenSummary, onCloud ? key.availableOnCloud : key.availableHere {
+      let enabled = onCloud ? key.useForCloudChats == true : key.useWhenSignedOut
+      return key.isRejected ? "Token rejected" : (enabled ? "Copilot token" : "Not signed in")
     }
     if copilotStore.accounts.contains(where: { $0.needsReauth }) { return "Sign-in expired" }
     return "Not signed in"

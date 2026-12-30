@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { OpenCodeAccount } from "../../shared/types/config";
-import type { OpenProjectBinding } from "../../shared/types";
+import type { AdeAccountMachine, OpenProjectBinding } from "../../shared/types";
 import type { ConnectionHarness } from "../../shared/connectionPreferences";
 import {
   DEFAULT_API_CREDENTIAL_ID,
@@ -16,9 +16,17 @@ import {
   type ModelPickerConnections,
   type PickerAccount,
   type PickerActiveConnection,
+  type PickerKeptSeparateState,
   type PickerNativeKey,
 } from "../components/shared/ModelPicker/pickerConnections";
 import { pinnedProviderInstances, subscribeProviderAccounts } from "../components/settings/providers/accounts/useProviderInstances";
+import {
+  accountMachinesGeneration,
+  freshAccountMachinesNow,
+  fetchAccountMachines,
+  onAccountMachinesInvalidated,
+  onAccountMachinesRead,
+} from "../lib/account";
 import { isAdeAvailable } from "../lib/adeAvailability";
 import type { CloudKeyStatus } from "../lib/readCloudKeys";
 import { useStreamerMode } from "../lib/streamerMode";
@@ -126,6 +134,13 @@ function pickerKey(row: ApiCredentialSummary | null): PickerNativeKey {
   };
 }
 
+type AccountMachinesRead = {
+  generation: number;
+  status: "loading" | "ok" | "failed";
+  machineKey: string;
+  machines: readonly AdeAccountMachine[];
+};
+
 export type LaunchConnections = {
   /** `ModelPicker`'s `connections`. Undefined where the picker keeps its old form. */
   picker: ModelPickerConnections | undefined;
@@ -156,24 +171,101 @@ export function useLaunchConnections({
   /** False for a computer that rests or that this draft still has to create: nothing here may wake it. */
   readsMachine?: boolean;
 }): LaunchConnections {
-  const { preferences, connections, loading, loaded, error, refresh: refreshPreferences } = useConnectionPreferences();
+  const {
+    preferences, connections, nativeKeys: nativeKeySources, loading, loaded, error, refresh: refreshPreferences,
+  } = useConnectionPreferences();
   const owner = useAccountScope();
+  const hasConsoleKey = connections.some(row => row.openCodeConsole);
   // Mentions can open without the picker, even on a local computer. Only
   // prefetch for saved Console keys. The picker also loads the missing plans.
-  const { catalog, loading: listing, error: listingError } = useCloudModelCatalog(
-    Boolean(enabled && owner && machineKey && connections.some(row => row.openCodeConsole)),
+  const { catalog, loading: listing, error: listingError, retry: retryConsoleCatalog } = useCloudModelCatalog(
+    Boolean(enabled && owner && machineKey && hasConsoleKey),
   );
   const consoleModels = useMemo(() => listedConsoleModels(listing || listingError ? null : catalog),
     [catalog, listing, listingError]);
   const waiting = Boolean(owner) && !loaded && !error;
   const streamerMode = useStreamerMode();
   const cloud = machineKey === DAEX_CLOUD_WHERE_KEY;
+  const needsKeptSeparate = Boolean(enabled && owner && machineKey && !cloud);
+  const generation = accountScopeGeneration();
+  const machinesGen = accountMachinesGeneration();
+  const [accountMachines, setAccountMachines] = useState<AccountMachinesRead | null>(null);
+  const machineMetaRequest = useRef(0);
+  const cancelMachineMeta = useCallback(() => { machineMetaRequest.current++; }, []);
+  const loadAccountMachines = useCallback((force: boolean) => {
+    if (!needsKeptSeparate || !machineKey) return;
+    const stamp = accountReadStamp();
+    if (!stamp.scope || stamp.generation !== generation) return;
+    const startedFor = accountMachinesGeneration();
+    const request = ++machineMetaRequest.current;
+    const cached = freshAccountMachinesNow();
+    if (!force && cached?.some(entry => entry.machineKey.trim() === machineKey)) {
+      setAccountMachines((current) => (
+        current?.generation === startedFor && current.machineKey === machineKey
+        && current.status === "ok" && current.machines === cached
+          ? current
+          : { generation: startedFor, machineKey, status: "ok", machines: cached }
+      ));
+      return;
+    }
+    // A warm list can predate a newly added computer. A failed fetch must not
+    // reuse cached metadata to authorize a key after a forced retry or expiry.
+    setAccountMachines({ generation: startedFor, machineKey, status: "loading", machines: [] });
+    void fetchAccountMachines({ force: force || cached !== null, noStaleFallback: true }).catch(() => null).then(result => {
+      if (request !== machineMetaRequest.current || !isAccountReadCurrent(stamp) || startedFor !== accountMachinesGeneration()) return;
+      const current = result?.state === "ok" ? freshAccountMachinesNow() : null;
+      setAccountMachines({
+        generation: startedFor, machineKey, status: current ? "ok" : "failed", machines: current ?? [],
+      });
+    });
+  }, [generation, machineKey, needsKeptSeparate]);
+  useEffect(() => {
+    if (!needsKeptSeparate || !machineKey) return undefined;
+    const unsubMachines = onAccountMachinesRead((machines) => {
+      cancelMachineMeta();
+      setAccountMachines({ generation: accountMachinesGeneration(), machineKey, status: "ok", machines });
+    });
+    const unsubInvalidated = onAccountMachinesInvalidated(() => {
+      cancelMachineMeta();
+      loadAccountMachines(true);
+    });
+    const onFocus = () => loadAccountMachines(false);
+    window.addEventListener("focus", onFocus);
+    loadAccountMachines(false);
+    return () => {
+      cancelMachineMeta();
+      window.removeEventListener("focus", onFocus);
+      unsubInvalidated();
+      unsubMachines();
+    };
+  }, [cancelMachineMeta, loadAccountMachines, machineKey, needsKeptSeparate]);
+  const retryKeptSeparate = useCallback(() => loadAccountMachines(true), [loadAccountMachines]);
+  const currentAccountMachines = accountMachines?.generation === machinesGen && accountMachines.machineKey === machineKey
+    ? accountMachines : null;
+  const freshMachines = needsKeptSeparate ? freshAccountMachinesNow() : null;
+  const expiredOk = needsKeptSeparate && currentAccountMachines?.status === "ok" && freshMachines === null;
+  useEffect(() => {
+    if (expiredOk) loadAccountMachines(false);
+  }, [expiredOk, loadAccountMachines]);
+  // Never trust an expired React snapshot or a <15s cache after a failed forced retry.
+  const knownMachines = !needsKeptSeparate
+    ? null
+    : currentAccountMachines?.status === "loading" || currentAccountMachines?.status === "failed"
+      ? null
+      : freshMachines;
+  const matchedMachine = needsKeptSeparate && machineKey && knownMachines
+    ? knownMachines.find((entry) => entry.machineKey.trim() === machineKey)
+    : undefined;
+  const keptSeparate: PickerKeptSeparateState = !needsKeptSeparate
+    ? false
+    : matchedMachine
+      ? matchedMachine.keptSeparate === true
+      : !currentAccountMachines || currentAccountMachines.status === "loading" || expiredOk ? "loading" : "unknown";
   const targetId = enabled && readsMachine && pin?.kind === "remote" ? pin.targetId : null;
   const remoteRoutes = useRemoteConnectionRoutes(targetId);
   // Saved Cloud choices have no live host to ask. A disconnected remote
   // computer, on the other hand, needs a fresh handshake before a pick.
   const supportsConnectionRoutes = pin?.kind !== "remote" || (cloud && !readsMachine) ? true : remoteRoutes;
-  const generation = accountScopeGeneration();
   const readKey = enabled && readsMachine && machineKey
     ? JSON.stringify([generation, machineKey, pin?.key]) : null;
   const [read, setRead] = useState<{ key: string; value: MachineRead } | null>(null);
@@ -254,12 +346,17 @@ export function useLaunchConnections({
       }
     }
     const choices = buildPickerConnections({
-      machineKey, mode, preferences, connections, accounts, nativeKeys, active: activeRef.current, existingChat,
+      machineKey, keptSeparate, ...(needsKeptSeparate ? { retryKeptSeparate } : {}),
+      mode, preferences, connections, nativeKeySources, accounts, nativeKeys, active: activeRef.current, existingChat,
       waiting, supportsConnectionRoutes,
       ...(waiting || (loading && !loaded) ? { loading: true } : {}),
       ...(error ? { error } : {}),
     });
     choices.consoleModels = consoleModels;
+    if (hasConsoleKey) {
+      if (listing) choices.consoleCatalog = { status: "loading" };
+      else if (listingError) choices.consoleCatalog = { status: "error", reason: listingError, retry: retryConsoleCatalog };
+    }
     if (readKey && !cloud && !machine?.openCode && isAdeAvailable(window.ade?.ai?.opencodeAccounts)) {
       choices.openCodeAccountBlock = machine
         ? { kind: "missing", reason: "Couldn’t read OpenCode accounts. Try again." }
@@ -272,11 +369,13 @@ export function useLaunchConnections({
     return choices;
     // The two keys stand for `cloudKeys` and `active`, which are new objects on each render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeKey, cloud, cloudKeysKey, connections, consoleModels, enabled, error, existingChat, load, loaded, loading, machine, machineKey, mode, preferences, readKey, readsMachine, streamerMode, supportsConnectionRoutes, waiting]);
+  }, [activeKey, cloud, cloudKeysKey, connections, consoleModels, enabled, error, existingChat, hasConsoleKey, keptSeparate, listing, listingError, load, loaded, loading, machine, machineKey, mode, nativeKeySources, needsKeptSeparate, preferences, readKey, readsMachine, retryConsoleCatalog, retryKeptSeparate, streamerMode, supportsConnectionRoutes, waiting]);
 
   const refresh = useCallback(() => {
     refreshPreferences();
     load(true);
-  }, [load, refreshPreferences]);
+    if (needsKeptSeparate) loadAccountMachines(true);
+    if (hasConsoleKey && (listingError || !catalog)) retryConsoleCatalog();
+  }, [catalog, hasConsoleKey, listingError, load, loadAccountMachines, needsKeptSeparate, refreshPreferences, retryConsoleCatalog]);
   return { picker, reading: (enabled && waiting) || (Boolean(readKey) && !machine), refresh };
 }

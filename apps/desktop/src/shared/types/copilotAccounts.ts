@@ -25,6 +25,11 @@ export type CopilotMachineAccountsSnapshot = CopilotGithubAccountsResponse & {
   error?: string;
 };
 
+/** GitHub's numeric user ID. It names an account and is not a credential. */
+export function isCopilotGithubUserId(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
 export type CopilotAccountsSignInStartArgs = {
   client?: "desktop" | "web" | "ios" | "cli";
   returnTo?: string;

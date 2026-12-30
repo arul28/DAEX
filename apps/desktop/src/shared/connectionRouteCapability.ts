@@ -23,23 +23,26 @@ export function hasBoundModelMention(text: unknown): boolean {
 
 type Fields = Record<string, unknown>;
 
-function needsRoutes(fields: Fields | null, cli = false): boolean {
+function needsRoutes(fields: Fields | null, cli = false, fallbackProvider?: unknown): boolean {
   if (!fields) return false;
+  const provider = fields.provider ?? fallbackProvider;
   return (typeof fields.presetId === "string" && isConnectionRoute(fields.presetId))
     || fields.connection !== undefined
     || fields.connectionKeyVersion !== undefined
     || fields.openCodeSelection !== undefined
-    || (cli && (fields.provider === "antigravity" || fields.provider === "copilot") && fields.disableAutomaticApiKey === true)
+    // Explicit GitHub sign-in needs a host that knows the account choice.
+    || (fields.disableAutomaticApiKey === true && (provider === "copilot" || (cli && provider === "antigravity")))
     // Explicit Cloud chat billing predates this feature. Versioned CLI keys do not.
     || (cli && fields.cloudKeyVersion !== undefined);
 }
 
-function launchNeedsRoutes(envelope: Fields, cliCommand: boolean): boolean {
+function launchNeedsRoutes(envelope: Fields, cliCommand: boolean, fallbackProvider?: unknown): boolean {
+  const provider = envelope.provider ?? fallbackProvider;
   const chat = readRecord(envelope.chat);
   const cli = readRecord(envelope.cli);
-  return needsRoutes(envelope, cliCommand)
-    || needsRoutes(readRecord(chat?.create))
-    || needsRoutes(cli, true)
+  return needsRoutes(envelope, cliCommand, provider)
+    || needsRoutes(readRecord(chat?.create), false, provider)
+    || needsRoutes(cli, true, provider)
     || hasBoundModelMention(envelope.prompt)
     || hasBoundModelMention(readRecord(chat?.message)?.text)
     || hasBoundModelMention(envelope.kickoffText)
@@ -79,7 +82,7 @@ export function requiresConnectionRoutes(action: string, args: unknown): boolean
     case "chat.handoffSession":
       return payload.targetConnection !== undefined || payload.targetPresetId !== undefined || payload.handoffRequestId !== undefined;
     case "chat.createSessionAndSend":
-      return needsRoutes(readRecord(payload.create)) || hasBoundModelMention(readRecord(payload.message)?.text);
+      return needsRoutes(readRecord(payload.create), false, payload.provider) || hasBoundModelMention(readRecord(payload.message)?.text);
     case "pty.create": {
       const cli = readRecord(payload.runtimeCliLaunch);
       return needsRoutes(cli, true) || hasBoundModelMention(cli?.initialPrompt ?? payload.initialInput);
@@ -104,7 +107,7 @@ export function requiresConnectionRoutes(action: string, args: unknown): boolean
     case "personalChats.updateSession": {
       const cli = action === "chat.launchCli" || action === "personalChats.launchCli" || action === "work.startCliSession";
       const launch = readRecord(payload.launch);
-      return launchNeedsRoutes(payload, cli) || (launch !== null && launchNeedsRoutes(launch, cli));
+      return launchNeedsRoutes(payload, cli) || (launch !== null && launchNeedsRoutes(launch, cli, payload.provider));
     }
     case "work.sendToSession":
     case "pty.sendToSession":

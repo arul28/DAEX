@@ -285,12 +285,20 @@ const UNAVAILABLE_MACHINES: AdeAccountMachinesResult = {
   message: null,
 };
 
-let cachedMachines: { value: AdeAccountMachinesResult; fetchedAtMs: number } | null = null;
-let machinesInFlight: Promise<AdeAccountMachinesResult> | null = null;
+let cachedMachines: { value: AdeAccountMachinesResult; fetchedAtMs: number; displayOnly?: boolean } | null = null;
+/** Single shared live request. Cleared on account switch or `invalidateAccountMachines()`. */
+let machinesInFlight: {
+  promise: Promise<AdeAccountMachinesResult>;
+  /** Raw outcome without stale-cache fallback, so scope callers observe real failures. */
+  raw: Promise<AdeAccountMachinesResult>;
+} | null = null;
 /** Moves when the signed-in account changes; a read from an older one keeps nothing. */
 let machinesAccountGeneration = 0;
+/** Moves on every `invalidateAccountMachines()` call so pre-mutation reads cannot poison the cache. */
+let machinesInvalidationSerial = 0;
 
 const machinesListeners = new Set<(machines: readonly AdeAccountMachine[]) => void>();
+const machinesInvalidationListeners = new Set<() => void>();
 
 /**
  * Runs with every good account machine list this window reads or is handed,
@@ -302,9 +310,21 @@ export function onAccountMachinesRead(listener: (machines: readonly AdeAccountMa
   return () => machinesListeners.delete(listener);
 }
 
+/** Runs whenever `invalidateAccountMachines()` drops the cache after a mutation. */
+export function onAccountMachinesInvalidated(listener: () => void): () => void {
+  machinesInvalidationListeners.add(listener);
+  return () => machinesInvalidationListeners.delete(listener);
+}
+
 /** The last good machine list, when one is held; for a store that starts after it was read. */
 export function cachedAccountMachinesNow(): readonly AdeAccountMachine[] | null {
   return cachedMachines?.value.machines ?? null;
+}
+
+/** A stale list can label a computer, but can't confirm where a key is available. */
+export function freshAccountMachinesNow(): readonly AdeAccountMachine[] | null {
+  return cachedMachines && !cachedMachines.displayOnly && Date.now() - cachedMachines.fetchedAtMs < MACHINES_TTL_MS
+    ? cachedMachines.value.machines : null;
 }
 
 /** When the held machine list was read (`cachedAccountMachinesNow`); null with none held. */
@@ -341,46 +361,73 @@ export function publishAccountMachines(result: AdeAccountMachinesResult, started
 /** Drop the cache after a mutation (remove/rename) so the next read is authoritative. */
 export function invalidateAccountMachines(): void {
   cachedMachines = null;
+  machinesInFlight = null;
+  machinesInvalidationSerial += 1;
+  for (const listener of machinesInvalidationListeners) {
+    try {
+      listener();
+    } catch {
+      // A broken subscriber must not stop the rest.
+    }
+  }
 }
 
 export async function fetchAccountMachines(
-  options?: { force?: boolean },
+  options?: { force?: boolean; noStaleFallback?: boolean },
 ): Promise<AdeAccountMachinesResult> {
   const api = accountApi();
   if (!api?.listMachines) return UNAVAILABLE_MACHINES;
   if (
     !options?.force
     && cachedMachines
-    && Date.now() - cachedMachines.fetchedAtMs < MACHINES_TTL_MS
+    && freshAccountMachinesNow() !== null
   ) {
     return cachedMachines.value;
   }
-  if (machinesInFlight) return machinesInFlight;
+  if (machinesInFlight) {
+    return options?.noStaleFallback ? machinesInFlight.raw : machinesInFlight.promise;
+  }
   // A failed refresh must never turn a known list into "no computers yet" —
   // that reads as a fact about the account, and it is only a fact about this
   // one request. Signed out is different: it IS authoritative, so it wins.
+  // Scope callers pass `noStaleFallback: true` so a failed forced retry cannot
+  // silently re-authorize a key from an older cached machine list.
   const generation = machinesAccountGeneration;
-  const settle = (result: AdeAccountMachinesResult): AdeAccountMachinesResult => {
-    if (generation !== machinesAccountGeneration) return result;
+  const invalidation = machinesInvalidationSerial;
+  // A refocus or another picker must join this refresh, even within the TTL.
+  // Keep labels available on failure. Only a good read makes the list fresh again.
+  if (cachedMachines) cachedMachines.displayOnly = true;
+  const settleRaw = (result: AdeAccountMachinesResult): AdeAccountMachinesResult => {
+    if (generation !== machinesAccountGeneration || invalidation !== machinesInvalidationSerial) return result;
     if (result.state === "ok") {
       cachedMachines = { value: result, fetchedAtMs: Date.now() };
       noteMachinesRead(result);
-      return result;
-    }
-    if (result.state === "signed_out") {
+    } else if (result.state === "signed_out") {
       cachedMachines = null;
-      return result;
     }
-    return cachedMachines?.value ?? result;
+    return result;
   };
-  machinesInFlight = api
+  const raw = api
     .listMachines()
-    .then((result) => settle(result ?? UNAVAILABLE_MACHINES))
-    .catch(() => settle(UNAVAILABLE_MACHINES))
-    .finally(() => {
-      if (generation === machinesAccountGeneration) machinesInFlight = null;
-    });
-  return machinesInFlight;
+    .then((result) => settleRaw(result ?? UNAVAILABLE_MACHINES))
+    .catch(() => settleRaw(UNAVAILABLE_MACHINES));
+  const promise = raw.then((result) => {
+    if (
+      result.state !== "ok"
+      && result.state !== "signed_out"
+      && generation === machinesAccountGeneration
+      && invalidation === machinesInvalidationSerial
+    ) {
+      return cachedMachines?.value ?? result;
+    }
+    return result;
+  });
+  const entry = { promise, raw };
+  machinesInFlight = entry;
+  void raw.finally(() => {
+    if (machinesInFlight === entry) machinesInFlight = null;
+  });
+  return options?.noStaleFallback ? raw : promise;
 }
 
 function accountMachinesGenerationNow(): number {

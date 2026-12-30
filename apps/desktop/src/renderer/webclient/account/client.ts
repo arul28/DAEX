@@ -450,6 +450,9 @@ export class BrowserAccountClient {
   private session: BrowserAccountSession | null = null;
   private sessionGeneration = 0;
   private machinesApplyEpoch = 0;
+  // A late machine list must not replace a newer answer, including a failed read.
+  private machineReadsStarted = 0;
+  private machineReadSettled = 0;
   private cloudWriteEpoch = 0;
   private refreshPromise: Promise<string> | null = null;
   private persistedSessionLoadPromise: Promise<PersistedBrowserAccountSession | null> | null = null;
@@ -934,21 +937,35 @@ export class BrowserAccountClient {
     this.bootstrapSeedStore.store(seed, this.bootstrapSeedContext());
   }
 
-  async loadMachines(): Promise<BrowserAccountSnapshot> {
+  /**
+   * `machinesUnconfirmed`: this read got no answer for the account signed in
+   * now, so `machines` is the last list. It can label a computer, but can't say
+   * how the computer is set up. The kept snapshot never has the mark.
+   */
+  async loadMachines(): Promise<BrowserAccountSnapshot & { machinesUnconfirmed?: true }> {
     const config = this.config;
     if (!config) return this.getSnapshot();
-    const sessionAtStart = this.session;
-    const userIdAtStart = sessionAtStart?.userId ?? null;
+    const userIdAtStart = this.session?.userId ?? null;
+    const read = ++this.machineReadsStarted;
+    const unconfirmed = () => ({ ...this.getSnapshot(), machinesUnconfirmed: true as const });
     let accessToken: string;
     try {
       accessToken = await this.getAccessToken();
     } catch {
-      return this.getSnapshot();
+      this.machineReadSettled = Math.max(this.machineReadSettled, read);
+      return unconfirmed();
     }
+    // A normal token refresh can replace the session. Bind the directory
+    // request to the resulting session, even if the same person signs in again.
+    const generation = this.sessionGeneration;
+    if (!this.session || this.session.accessToken !== accessToken
+      || (userIdAtStart !== null && this.session.userId !== userIdAtStart)
+      || read < this.machineReadSettled) return unconfirmed();
     const result = await this.readMachinesWith(config, accessToken);
-    if (!this.session || (userIdAtStart !== null && this.session.userId !== userIdAtStart)) {
-      return this.getSnapshot();
+    if (!this.session || generation !== this.sessionGeneration || read < this.machineReadSettled) {
+      return unconfirmed();
     }
+    this.machineReadSettled = read;
     await this.applyDirectoryResult(result);
     return this.getSnapshot();
   }

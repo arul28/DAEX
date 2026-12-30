@@ -7,6 +7,7 @@ import { isConnectionRoute } from "../../../shared/connectionRoute";
 import { isConnectionHarness } from "../../../shared/connectionPreferences";
 import { EMPTY_PAYER, workDraftDefault, workPayerProblem } from "../chat/workDraftConnections";
 import { useLaunchConnections } from "../../hooks/useLaunchConnections";
+import { pickerConnectionRetryKeptSeparate } from "../shared/ModelPicker/pickerConnections";
 import { useCloudLaunchKeys } from "../../hooks/useCloudLaunchKeys";
 import { connectionProblem, readConnectionId } from "../../lib/connectionLaunch";
 import { useLocalMachineKey } from "../../lib/remoteWorkPins";
@@ -781,6 +782,11 @@ export default function HomeComposer({
     connectionBlock = !launch.picker ? "Choose a computer to check this account or key."
       : connectionProblem({ connection: payer.connection, picker: launch.picker,
         presetId: payer.presetId, modelId: requestedModelId, reading: launch.reading });
+    if (connectionBlock && launch.picker) {
+      retryConnection = connectionBlock === launch.picker.error
+        ? launch.refresh
+        : pickerConnectionRetryKeptSeparate(launch.picker, payer.connection, connectionBlock);
+    }
   } else if (requestedConnection && selected && isCloudTarget) {
     if (cloudModelRead.loading || (!cloudCatalog && cloudModelRead.error == null)) {
       connectionBlock = "Checking DAEX Cloud models…";

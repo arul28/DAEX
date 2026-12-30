@@ -51,6 +51,7 @@ import {
   deriveDeterministicLaneTitleFromPrompt,
 } from "../../../shared/laneNameFallback";
 import { requireNormalizedUuid } from "../../../shared/uuid";
+import { CLI_SIGN_IN_NOT_SUBMITTED } from "../../../shared/cloudCliSignInRecovery";
 import { expectedErrorKind } from "../../../shared/expectedError";
 import { formatLaneBaseAge } from "../../../shared/defaultRemoteLaneBase";
 import type { Logger } from "../logging/logger";
@@ -346,6 +347,8 @@ type LaunchRuntime = LaneSetupCardState & QueuedDeliveryState & {
   serverAnswered: (() => Promise<void>) | null;
   cloudCliSignIn?: CloudCliSignInHost;
   resumingCli?: Promise<ChatLaunchSnapshot>;
+  /** The one-shot claim left this computer. Its answer can be lost, so no later refusal says "never sent". */
+  cliClaimSent?: boolean;
   /** A disk grow is in flight for this launch's setup (its restart may come any moment): Start now waits. */
   growInFlight: boolean;
   /**
@@ -2047,6 +2050,15 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     }
   };
 
+  /** A refusal before the one-shot claim. It is certified as never sent only while nothing here says otherwise. */
+  const cliResumeRefusal = (record: LaunchRecord | undefined, runtime: LaunchRuntime | undefined, error: unknown): Error => {
+    const refusal = new Error(getErrorMessage(error), { cause: error });
+    const { snapshot } = record ?? {};
+    if (!snapshot || runtime?.cliClaimSent || snapshot.cliSignInResumedAt !== undefined || snapshot.agentStarted
+      || snapshot.sessionCreated || snapshot.sessionId != null || record?.messageSent) return refusal;
+    return Object.assign(refusal, { code: CLI_SIGN_IN_NOT_SUBMITTED });
+  };
+
   const resumeCloudCliSignIn = async (args: ResumeCloudCliSignInArgs): Promise<ChatLaunchSnapshot> => {
     const launchId = requireLaunchId(args?.launchId);
     const record = records.get(launchId);
@@ -2054,7 +2066,8 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     const host = runtime?.cloudCliSignIn;
     if (!record || !runtime || !host || !args.instanceId || args.instanceId !== host.instanceId
       || args.launchId !== launchId || args.laneId !== record.snapshot.laneId) {
-      throw new Error("Reconnect to the original Cloud computer and lane to continue this CLI.");
+      // After a wake, the host is absent until the boot launch is followed again.
+      throw cliResumeRefusal(record, runtime, new Error("Reconnect to the original Cloud computer and lane to continue this CLI."));
     }
     if (runtime.resumingCli) return runtime.resumingCli;
     const { snapshot } = record;
@@ -2077,9 +2090,9 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
         submit = await host.prepareClaim(record, deps.projectRoot);
         assertCurrent();
       } catch (error) {
-        // Only this phase can certify that the one-shot request was never sent.
-        throw Object.assign(new Error(getErrorMessage(error), { cause: error }), { code: "cli_sign_in_not_submitted" });
+        throw cliResumeRefusal(record, runtime, error);
       }
+      runtime.cliClaimSent = true;
       const claim = await submit();
       try {
         assertCurrent();

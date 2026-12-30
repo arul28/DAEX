@@ -3376,14 +3376,30 @@ and cloud automations send it with no computer. Routes:
   server's record, so every screen says the same. The stored error stays as
   it was for the sweeps. A launch the server says is cancelled, from any
   screen, ends as a cancel on the desktop too, never a failure with a Retry.
-  For a person’s Linux Claude or Codex subscription CLI that times out before
-  its terminal starts, the server instead directs them to Work. An eligible
-  launch stays visible until its original seven-day expiry. Opening it does
-  not wake the computer. **Wake and sign in** reconnects to that computer
-  after confirmation. **Continue in CLI** sends only the original launch,
-  lane and computer IDs. The host verifies the saved prompt and subscription,
-  then claims the unstarted launch once. Subsequent stage reports must carry
-  the claim revision. Ordinary Retry cannot allocate another computer for it.
+  For a Linux Claude or Codex subscription CLI that times out before its
+  terminal starts, the server directs the person to Work. A restart during
+  sign-in can also leave a recoverable launch. The brain checks that the
+  account still expects that sign-in on the same used computer and lane,
+  setup finished and no agent or session started. It reports an interrupted
+  sign-in. The server checks eligibility again and keeps the computer.
+  Deploy the account directory before the updated brain.
+
+  An eligible launch stays visible until its original seven-day expiry.
+  Opening it does not wake the computer. **Wake and sign in** reconnects
+  after confirmation. **Continue in CLI** requires the original launch,
+  lane and computer. After a repository rename the account must establish
+  that both addresses belong to the same project. An ambiguous checkout
+  blocks recovery. The host checks the saved prompt and subscription, then
+  claims the unstarted launch once. Ordinary Retry cannot allocate another
+  computer for it.
+
+  The account directory records the host's random `x-ade-cli-claim` value
+  with the claim. Stage reports normally carry the claim revision. If the
+  claim reply is lost before the CLI starts, only the winning attempt can
+  report failure with its claim ID and revision zero, while the same launch
+  is still running without a session. The host retries the failure report
+  only. If the report never lands, the launch can still appear to be running.
+  Never infer permission to replay a prompt from that status.
   On the computer itself, a refused stage report makes its brain read the
   launch once; only a clear `cancelled` stops the start there. A finished lane
   stays with its branch and files, and so does its chat; its first message is

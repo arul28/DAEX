@@ -1217,6 +1217,12 @@ export async function createAdeRuntime(args: {
   computerSettings?: () => AccountSettingsStore | null;
   /** The account vault of a runtime that does not sync (scouts): borrowed read/write access without owning sync, migrations or dispose. */
   computerVault?: () => AccountVaultStore | null;
+  /**
+   * The account vault for the API key store alone (personal chats). That store
+   * is one per process, so a runtime without a vault would take the vault away
+   * from every other caller. This runtime's other services get no vault from it.
+   */
+  computerKeyVault?: () => AccountVaultStore | null;
   /** This computer's saved logins, for a runtime that does not sync (scouts): `daex browser signin` and the `passwords` actions. */
   computerPasswords?: () => PasswordService | null;
   /** The brain's way to another machine, for moving a chat there. */
@@ -2034,6 +2040,8 @@ export async function createAdeRuntime(args: {
     const getEffectiveAccountVault = borrowedVaultBridge
       ? () => borrowedVaultBridge
       : accountRuntimeLifecycle.getAccountVault;
+    const keyVault = effectiveVaultStore || embeddedRuntime ? null : resolvedArgs.computerKeyVault?.() ?? null;
+    const keyVaultBridge = keyVault ? createHeadlessAccountVaultBridge(() => keyVault) : null;
     if (computerSettings) {
       projectConfigService.setAccountSettingsStore({
         backend: () => computerSettings,
@@ -2064,7 +2072,7 @@ export async function createAdeRuntime(args: {
     if (!isBotsScope || effectiveVaultStore) {
       initApiKeyStore(projectRoot, {
         credentialStore: new EncryptedFileCredentialStore(),
-        getAccountVault: getEffectiveAccountVault,
+        getAccountVault: keyVaultBridge ? () => keyVaultBridge : getEffectiveAccountVault,
         getAccountUserId: () => accountAuthService.getStatus().userId,
         logger,
         analytics: productAnalyticsService,

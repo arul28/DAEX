@@ -1,6 +1,7 @@
 import type { TerminalSessionSummary } from "./types/sessions";
 import { isCloudKeyVersion } from "../../../account-directory/src/cloud/contract";
 import { openCodeConsoleModelSource } from "./apiConnections";
+import { isCopilotGithubUserId } from "./types/copilotAccounts";
 import { parseOpenCodeSelection, type ConnectionSelection } from "./connectionPreferences";
 import { decodeConnectionRoute, isConnectionRoute, isOpenCodeConnectionModel, savedOpenCodeConnection } from "./connectionRoute";
 
@@ -8,6 +9,8 @@ import { decodeConnectionRoute, isConnectionRoute, isOpenCodeConnectionModel, sa
 export type CliSessionRoute = {
   /** Keep an explicit Google or GitHub login through Cloud restore. */
   disableAutomaticApiKey?: true;
+  /** GitHub account of a Copilot CLI. The ID is the same on every computer. */
+  githubUserId?: number;
   openCodeSelection?: ConnectionSelection;
   connectionKeyVersion?: string;
   /** Raw direct model, or the full OpenCode registry ID including the provider. */
@@ -27,6 +30,15 @@ export function readCliSessionRoute(value: unknown): CliSessionRoute {
   if (typeof value !== "object" || Array.isArray(value)) return { requiresLocalKey: true };
   const record = value as Record<string, unknown>;
   if (record.inheritedUnattended === true) route.inheritedUnattended = true;
+  if (record.githubUserId !== undefined) {
+    if (!isCopilotGithubUserId(record.githubUserId) || record.requiresLocalKey || record.credentialId || record.presetId
+      || record.instanceId || record.nativeKeyVersion !== undefined || record.connectionKeyVersion !== undefined
+      || record.cloudKeyVersion !== undefined || record.openCodeSelection !== undefined) return { ...route, requiresLocalKey: true };
+    return {
+      ...route, githubUserId: record.githubUserId,
+      ...(record.disableAutomaticApiKey === true ? { disableAutomaticApiKey: true } : {}),
+    };
+  }
   if (record.nativeKeyVersion !== undefined) {
     if (!isCloudKeyVersion(record.nativeKeyVersion) || record.credentialId !== "default"
       || record.requiresLocalKey || record.disableAutomaticApiKey || record.presetId != null || record.instanceId != null
@@ -110,6 +122,8 @@ export function cliSessionRoute(row: TerminalSessionSummary): CliSessionRoute {
   return readCliSessionRoute({
     model: launch?.model,
     disableAutomaticApiKey: (metadata?.provider === "antigravity" || metadata?.provider === "copilot") && launch?.disableAutomaticApiKey,
+    // A preset stays the route. Its terminal can still run on a GitHub account.
+    githubUserId: metadata?.provider === "copilot" && !presets.some(Boolean) ? launch?.githubUserId : undefined,
     instanceId: metadata?.instanceId ?? launch?.instanceId,
     openCodeSelection: metadata?.openCodeSelection ?? launch?.openCodeSelection,
     connectionKeyVersion,

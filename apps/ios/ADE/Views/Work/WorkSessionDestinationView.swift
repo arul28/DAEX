@@ -1,6 +1,7 @@
 import Combine
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 import AVKit
 
 enum WorkSessionNavigationChrome {
@@ -4464,6 +4465,19 @@ struct WorkSessionDestinationContent: View {
 
   private var sessionDestinationRootContent: some View {
     sessionDestinationScreen
+      .safeAreaInset(edge: .top, spacing: 0) {
+        WorkUnconfirmedSendsNotice(
+          sessionId: sessionId,
+          personalChat: personalChat,
+          openedMachineKey: personalChat ? personalChatMachineKey : chatContext?.machineKey,
+          openedProjectId: personalChat ? nil : chatContext?.projectId
+        ) { send in
+          // The bubble that still says queued goes with it. The draft stays.
+          guard let echoId = send.clientSendId else { return }
+          localEchoMessages.removeAll { $0.id == echoId }
+          syncThreadOverlays()
+        }
+      }
       .task(id: waitsForChat ? sessionId : nil) {
         guard waitsForChat else { return }
         await watchChatConnecting()
@@ -7349,6 +7363,109 @@ func workCrossMachineBatchApprovalCardsSignature(
     parts.append("\(card.id):\(card.isTerminal ? 1 : 0)")
   }
   return (parts.joined(separator: ","), hasLiveCard)
+}
+
+/// Names this session's messages that may not have arrived. It reads the queue
+/// itself, so a change there draws neither the thread nor the terminal again.
+private struct WorkUnconfirmedSendsNotice: View {
+  @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
+  @ObservedObject private var account = AccountService.shared
+  let sessionId: String
+  let personalChat: Bool
+  let openedMachineKey: String?
+  let openedProjectId: String?
+  let onDiscard: (SyncUnconfirmedSend) -> Void
+  @State private var reviewing = false
+  @State private var copiedId: String?
+
+  private var visibleSends: [SyncUnconfirmedSend] {
+    syncPublishes.service.unconfirmedSends(
+      sessionId: sessionId, personalChat: personalChat,
+      openedMachineKey: openedMachineKey, openedProjectId: openedProjectId
+    )
+  }
+
+  var body: some View {
+    let sends = visibleSends
+    VStack(spacing: 0) {
+      if !sends.isEmpty {
+        HStack(spacing: 10) {
+          Label(
+            sends.count == 1 ? "Delivery unconfirmed" : "\(sends.count) deliveries unconfirmed",
+            systemImage: "questionmark.circle"
+          )
+          .font(.subheadline.weight(.medium))
+          .foregroundStyle(ADEColor.textPrimary)
+          Spacer(minLength: 0)
+          Button("Review") { reviewing = true }
+            .buttonStyle(ADEKitButtonStyle(adaptive: true))
+        }
+        .adeKitCard()
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .frame(maxWidth: workChatBodyWidth)
+        .accessibilityIdentifier("Work.UnconfirmedSends")
+      }
+    }
+    .frame(maxWidth: .infinity)
+    .sheet(isPresented: $reviewing) { review(sends) }
+    .onChange(of: sends.first?.place) { _, _ in
+      reviewing = false
+      copiedId = nil
+    }
+  }
+
+  private func review(_ sends: [SyncUnconfirmedSend]) -> some View {
+    NavigationStack {
+      ScrollView {
+        VStack(alignment: .leading, spacing: 14) {
+          Text("Check this session before you send again. Discard only removes the copy on this phone.")
+            .font(.subheadline)
+            .foregroundStyle(ADEColor.textSecondary)
+          ForEach(sends) { send in
+            VStack(alignment: .leading, spacing: 10) {
+              if !send.text.isEmpty {
+                Text(send.text)
+                  .foregroundStyle(ADEColor.textPrimary)
+              }
+              if send.hasAttachments {
+                Text("Attachments aren’t included when you copy the text.")
+                  .font(.caption)
+                  .foregroundStyle(ADEColor.textSecondary)
+              }
+              HStack(spacing: 10) {
+                Button(copiedId == send.id ? "Copied" : "Copy text") {
+                  guard visibleSends.contains(send) else { reviewing = false; return }
+                  UIPasteboard.general.setItems([[UTType.utf8PlainText.identifier: send.text]], options: [.localOnly: true])
+                  copiedId = send.id
+                }
+                .buttonStyle(ADEKitButtonStyle(adaptive: true))
+                .disabled(send.text.isEmpty)
+                Button("Discard", role: .destructive) {
+                  guard visibleSends.contains(send) else { reviewing = false; return }
+                  if syncPublishes.service.discardUnconfirmedSend(send) { onDiscard(send) }
+                }
+                .buttonStyle(ADEKitButtonStyle(tone: .crit, adaptive: true))
+              }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .adeKitCard()
+          }
+        }
+        .padding(16)
+      }
+      .adeReplayMasked()
+      .adeScreenBackground()
+      .navigationTitle("Delivery unconfirmed")
+      .navigationBarTitleDisplayMode(.inline)
+      .toolbar {
+        ToolbarItem(placement: .cancellationAction) {
+          Button("Done") { reviewing = false }
+        }
+      }
+    }
+    .presentationDetents([.medium, .large])
+  }
 }
 
 /// The transcript, composer and empty states, built in their own view update.

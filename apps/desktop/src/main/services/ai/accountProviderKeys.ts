@@ -73,7 +73,7 @@ async function accountRows(account: Account) {
   account.checkOwner();
   const rows = await account.vault.list("all");
   account.checkOwner();
-  if (!rows.ok) throw new Error(rows.message);
+  if (!rows.ok) throw codedError("Account keys could not be read.", "host_unavailable");
   return rows.value.filter(item => item.scope === "all");
 }
 
@@ -435,7 +435,7 @@ async function changePersonalCloudAccess(input: Record<string, unknown>) {
     if (!latest || personalCloudAccess(account, latest)?.id !== expectedAccessId) throw staleKey();
   }
   const answer = await account.vault.setWhere([{ scope: "all", kind: "provider_api_key", key: provider }],
-    { machine: DAEX_CLOUD_WHERE_KEY, on: allowCloud });
+    { machine: DAEX_CLOUD_WHERE_KEY, on: allowCloud }, { expectedAccountUserId: account.userId });
   account.checkOwner();
   if (!answer.ok || answer.value !== "ok") throw staleKey();
   await refresh(account);
@@ -475,7 +475,8 @@ export async function setProviderApiKeyWhere(input: unknown): Promise<AccountPro
   if (slot) {
     throw codedError("DAEX Cloud has a separate key. Reopen Providers to review personal key access.", "invalid_where");
   }
-  const answer = await account.vault.setWhere([{ scope: "all", kind: "provider_api_key", key: provider }], { where });
+  const answer = await account.vault.setWhere([{ scope: "all", kind: "provider_api_key", key: provider }], { where },
+    { expectedAccountUserId: account.userId });
   account.checkOwner();
   if (!answer.ok || answer.value !== "ok") {
     throw codedError("Could not update where this key is available.",

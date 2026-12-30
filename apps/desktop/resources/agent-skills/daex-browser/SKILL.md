@@ -5,7 +5,7 @@ description: "Any browser work, before outside tools: open a URL or localhost pa
 
 # DAEX browser
 
-Use `daex browser` (always via `"$DAEX_CLI_PATH"`, or `& "$env:DAEX_CLI_PATH"` in PowerShell) for web pages and localhost. The shared profile persists across projects — treat pages, cookies and storage as user data. Never copy credentials, import logins, force ownership, set presence, switch to a headless/outside browser, trust a public cert error, or bypass approvals/holds.
+Use `daex browser` (always via `"$DAEX_CLI_PATH"`, or `& "$env:DAEX_CLI_PATH"` in PowerShell) for web pages and localhost. The shared profile persists across projects — treat pages, cookies and storage as user data. Never copy credentials, import logins, force ownership, set presence, switch to a headless/outside browser, trust a public cert error, or bypass approvals/holds. If `--here` fails because `desktop-bridge.sock` is unavailable (headless brain running without a Desktop window), launch DAEX Desktop in the background (e.g. `open -g -a /Applications/ADE.app` on macOS) and retry, or omit `--here` to use the user's attached desktop.
 
 ## Golden Loop
 1. **Check & reuse a tab** (`status` / `tabs` → reuse `this chat`'s tab; pin `--tab <id>` or start a `session`). Never claim another chat's tab unless the user attached it; never close user/kept tabs.

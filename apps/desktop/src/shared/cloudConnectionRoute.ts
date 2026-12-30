@@ -14,7 +14,8 @@ export function cloudOpenCodeSource(model: string): string | undefined {
   return decodeOpenCodeRegistryId(model)?.openCodeProviderId ?? model.trim().match(/^([^/]+)\//)?.[1];
 }
 
-/** An unbound paid model cannot use a previous login or the shared OpenRouter key. */
+/** An unbound paid model cannot use a previous login or the shared OpenRouter key.
+ * Reads both the registry ID and the short provider/model form that the TUI accepts. */
 export function needsCloudConsoleKey(provider: string, model?: string | null): boolean {
   if (provider !== "opencode" || !model || isFreeModelId(model)) return false;
   const source = cloudOpenCodeSource(model);

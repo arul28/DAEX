@@ -1953,7 +1953,7 @@ export function createFederatedWebAdapter({
       }
       return null;
     },
-    projectOn: async (targetId, projectOrigin) => {
+    projectOn: async (targetId, projectOrigin, projectId) => {
       const accountProjects = readAccountProjectList().projects;
       const accountProjectMatchesOrigin = (accountProjectId: string | null | undefined): boolean => {
         if (!accountProjectId) return false;
@@ -1962,9 +1962,10 @@ export function createFederatedWebAdapter({
       };
       const find = (projects: readonly SyncMobileProjectSummary[] | undefined) => {
         const available = (projects ?? []).filter((project) => project.isAvailable);
-        const byOrigin = available.find((project) =>
-          sameRepositoryNow(normalizeGitRemoteIdentity(gitOriginUrl(project)), projectOrigin));
-        if (byOrigin) return byOrigin;
+        const byOrigin = available.find((project) => (!projectId || project.id === projectId)
+          && sameRepositoryNow(normalizeGitRemoteIdentity(gitOriginUrl(project)), projectOrigin));
+        // A named checkout is that one or none: the fallbacks below could give another.
+        if (byOrigin || projectId) return byOrigin;
         const byAccountProject = available.find((project) => accountProjectMatchesOrigin(project.accountProjectId));
         if (byAccountProject) return byAccountProject;
         // Dedicated cloud computer with a single hosted/unindexed checkout:

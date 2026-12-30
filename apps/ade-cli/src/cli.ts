@@ -37271,6 +37271,7 @@ async function runServe(
   const personalChatScope = createPersonalChatScope({
     ...(runtimeProfile ? { runtimeProfile } : {}),
     computerSettings: () => (syncEnabled ? machineAccountStoresForRecords().settings : null),
+    computerKeyVault: () => (syncEnabled ? machineAccountStoresForRecords().vault : null),
   });
   // Fixed for this process: an embedded runtime, a development build and a
   // brain with sync off never open a store for it. Every other gate (an
@@ -40524,7 +40525,11 @@ async function runServe(
         passwordService: stores ? startedPasswords(stores.passwords) : null,
         productAnalyticsService: brainProductAnalytics,
       };
-    })();
+    })().catch((error: unknown) => {
+      // The next call tries again; a kept failure would last until a restart.
+      machineAccountRuntime = null;
+      throw error;
+    });
     return machineAccountRuntime;
   };
 

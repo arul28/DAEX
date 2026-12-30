@@ -109,6 +109,11 @@ describe("copilot chat runtime", () => {
     const route = vi.spyOn(harnessLaunch, "resolveLaunchBrain").mockReturnValue({
       status: "ready", provider: "copilot", presetId: null, model: "auto", passthroughModelId: true, env: {},
     });
+    const auth = await import("../ai/copilotAccountAuth");
+    const resolve = vi.spyOn(auth, "resolveCopilotSessionAuth").mockResolvedValue({
+      kind: "oauth", githubUserId: 42, login: "work", source: "copilot_app",
+      acquireToken: async () => ({ accessToken: "test", expiresInSec: 7200 }),
+    });
     try {
       const source = await service.createSession({
         laneId: "lane-1", provider: "copilot", model: "auto", modelId: "github-copilot/auto", [field]: "work",
@@ -125,6 +130,7 @@ describe("copilot chat runtime", () => {
       expect(session.credentialId).toBeUndefined();
       expect(session.presetId).toBeUndefined();
     } finally {
+      resolve.mockRestore();
       route.mockRestore();
     }
   });
@@ -164,8 +170,8 @@ describe("copilot chat runtime", () => {
       await flushAllQueuedTranscriptWrites();
       const { service: reopened } = createService();
       await reopened.resumeSession({ sessionId: session.id });
-      // A parked thread cannot pick the next GitHub account. Select the
-      // same signed-in account explicitly before reusing its SDK session.
+      // An explicit GitHub pick takes the current default account. The parked
+      // SDK session continues only because that is the same account.
       resolve.mockResolvedValueOnce({
         kind: "oauth", githubUserId: 42, login: "work", source: "copilot_app",
         acquireToken: async () => ({ accessToken: "test", expiresInSec: 7200 }),

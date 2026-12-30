@@ -25,6 +25,7 @@ import {
   isCloudKeyVersion,
   CLOUD_AUTO_SIZE_MEMORY_MS,
   CLOUD_AUTO_SIZE_STEPS,
+  CLOUD_CLI_CLAIM_HEADER,
   CLOUD_INSTANCE_HEADER,
   CLOUD_LANE_METADATA,
   CLOUD_LAUNCH_ENV,
@@ -54,6 +55,7 @@ import {
   CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT,
   CLOUD_COMPUTER_DELETE_OWED_CODE,
   CLOUD_LAUNCH_DELETE_OWED,
+  CLOUD_LAUNCH_SIGN_IN_INTERRUPTED,
   CLOUD_LAUNCH_SIGN_IN_TIMED_OUT,
   CLOUD_LAUNCH_SIGN_IN_TIMED_OUT_KEPT,
   LEGACY_CLOUD_LAUNCH_SIGN_IN_TIMED_OUT,
@@ -678,10 +680,12 @@ function keptComputerError(error: string | null, kind: string | null): string | 
 }
 
 // Private fields on the stored request only. parseLaunchRequest builds the top-level object
-// itself and never accepts these from the caller. Neither field goes to the CLI as a control.
+// itself and never accepts these from the caller. No field goes to the CLI as a control.
 type StoredRequest = CloudServerLaunchRequest & {
   _cliSignInAccount?: string;
   _cliSignInResumedAt?: number;
+  /** The winning claim's own id (`CLOUD_CLI_CLAIM_HEADER`); null from a computer that sends none. */
+  _cliSignInClaimId?: string | null;
 };
 
 // A computer may have resolved a named account during the wait. Keep only that slot when
@@ -742,12 +746,13 @@ export function recordOf(row: LaunchRow, now: number): CloudLaunchRecord {
   const request = row.kind === "machine" || row.kind === "bot" || row.kind === "runner" ? null
     : parseJsonColumn<StoredRequest | null>(row.request_json, null, { launchId: row.launch_id, column: "request_json" });
   const retainedCliSignIn = computerInUse && row.state === "failed" && row.kind === "lane"
-    && row.lane_id && !row.session_id && !row.continue_chat_id && row.expires_at > now && isSignInNeverFinished(error)
+    && row.lane_id && !row.session_id && !row.continue_chat_id && row.expires_at > now && endedInSignIn(error)
     ? retainedCliSignInOf(request, stages) : undefined;
   const cliSignInResumedAt = request?._cliSignInResumedAt;
   if (request) {
     delete request._cliSignInAccount;
     delete request._cliSignInResumedAt;
+    delete request._cliSignInClaimId;
   }
   return {
     launchId: row.launch_id,
@@ -771,13 +776,13 @@ export function recordOf(row: LaunchRow, now: number): CloudLaunchRecord {
     stages: ended ? stages.map((stage) => (stage.status === "running" ? { ...stage, status: cancelled ? "pending" as const : "failed" as const } : stage)) : stages,
     sessionId: row.session_id,
     error: retainedCliSignIn
-      ? `${retainedCliSignIn.provider === "codex" ? "Codex" : "Claude"} sign-in timed out after 15 minutes. Open the launch in Work to sign in on the same computer.`
+      ? `${retainedCliSignIn.provider === "codex" ? "Codex" : "Claude"} sign-in ${isSignInNeverFinished(error) ? "timed out after 15 minutes" : "stopped when the computer restarted"}. Open the launch in Work to sign in on the same computer.`
       : terminalSignInStage
       ? `${terminalSignInStage.detail?.toLowerCase() === "codex" ? "Codex" : "Claude"} sign-in timed out after ${isMacLaunch(row) ? 10 : 15} minutes. Start again to sign in.${computerInUse ? " " + CLOUD_LAUNCH_COMPUTER_KEPT : ""}`
       : ended && computerInUse ? keptComputerError(error, row.kind) : error,
     ...(computerDeleted ? { computerDeleted } : {}),
     signIn: row.state === "waiting_for_sign_in" ? signInOfRow(row) : null,
-    endNote: signInEndNoteOf({ ...row, state: neverJoined || retryStopped ? "failed" : row.state }, isSignInNeverFinished(error)),
+    endNote: signInEndNoteOf({ ...row, state: neverJoined || retryStopped ? "failed" : row.state }, endedInSignIn(error)),
     machine: row.kind === "machine" ? machineFactsOf(row) : null,
     ...(row.kind === "bot" ? { bot: botLaunchFactsOf(row) } : {}),
     ...(row.kind === "runner" ? { runner: runnerLaunchFactsOf(row) } : {}),
@@ -3078,6 +3083,7 @@ async function resumeCliSignIn(request: Request, env: CloudEnv, row: LaunchRow, 
     || request.headers.get(CLOUD_INSTANCE_HEADER) !== row.instance_id || body.instanceId !== row.instance_id
     || body.laneId !== row.lane_id || body.expectedUpdatedAt !== row.updated_at
     || new URL(request.url).searchParams.get(CLOUD_CONNECTION_FEATURE) !== "1") return closed();
+  const claimId = request.headers.get(CLOUD_CLI_CLAIM_HEADER);
   // Resolve renames before the one-shot claim. The stored request stays intact for the compare-and-set.
   const origin = await currentLaunchOrigin(env, row.user_id, record);
   if (body.expectedProjectOrigin !== undefined && body.expectedProjectOrigin !== origin) return closed();
@@ -3089,7 +3095,7 @@ async function resumeCliSignIn(request: Request, env: CloudEnv, row: LaunchRow, 
   const [claim] = await env.DB.batch([
     env.DB.prepare(`
       update cloud_launches set state = 'running', error = null, sign_in_json = null, stages_json = ?,
-        request_json = json_set(request_json, '$._cliSignInResumedAt', ?), updated_at = ?, expires_at = ?
+        request_json = json_set(request_json, '$._cliSignInResumedAt', ?, '$._cliSignInClaimId', ?), updated_at = ?, expires_at = ?
       where launch_id = ? and user_id = ? and instance_id = ? and lane_id = ? and updated_at = ?
         and state = 'failed' and error = ? and session_id is null and request_json = ? and stages_json = ?
         and (computer_used_at is not null or sign_in_used_at is not null)
@@ -3101,11 +3107,11 @@ async function resumeCliSignIn(request: Request, env: CloudEnv, row: LaunchRow, 
           and newer.lane_id = cloud_launches.lane_id and newer.created_at > cloud_launches.created_at and newer.state <> 'draft')
         and exists (select 1 from cloud_launch_messages m where m.launch_id = cloud_launches.launch_id
           and m.user_id = cloud_launches.user_id and m.seq = 1 and m.message_id = ? and m.session_id is null
-          and m.provider = ? and m.model_id = ? and m.text = ? and m.state = 'failed' and m.error in (?, ?))
-    `).bind(JSON.stringify(stages), now, now, now + CLOUD_LAUNCH_RECORD_TTL_MS,
+          and m.provider = ? and m.model_id = ? and m.text = ? and m.state = 'failed' and m.error in (?, ?, ?))
+    `).bind(JSON.stringify(stages), now, claimId && UUID.test(claimId) ? claimId : null, now, now + CLOUD_LAUNCH_RECORD_TTL_MS,
       row.launch_id, row.user_id, row.instance_id, row.lane_id, row.updated_at, row.error, row.request_json,
       row.stages_json, machine, deleteClaimCutoff(now), cli.messageId ?? row.launch_id,
-      cli.provider, cli.modelId, cli.prompt, SIGN_IN_NEVER_FINISHED, LEGACY_CLOUD_LAUNCH_SIGN_IN_TIMED_OUT),
+      cli.provider, cli.modelId, cli.prompt, SIGN_IN_NEVER_FINISHED, LEGACY_CLOUD_LAUNCH_SIGN_IN_TIMED_OUT, CLOUD_LAUNCH_SIGN_IN_INTERRUPTED),
     env.DB.prepare(`
       update cloud_launch_messages set state = 'queued', error = null, updated_at = ?
       where launch_id = ? and seq = 1 and changes() = 1
@@ -3126,7 +3132,14 @@ async function handleStages(request: Request, env: CloudEnv, row: LaunchRow, now
   let state = body.state === undefined ? null : typeof body.state === "string" && COMPUTER_STATES.has(body.state) ? body.state : undefined;
   const storedRequest = parseJsonColumn<StoredRequest | null>(row.request_json, null, { launchId: row.launch_id, column: "request_json" });
   const resumedAt = storedRequest?._cliSignInResumedAt;
-  if (body.cliSignInResumedAt !== resumedAt || (row.state === "failed" && recordOf(row, now).retainedCliSignIn)) {
+  // The computer that won the claim never got the answer, so it can't name the generation. Its own claim id proves it.
+  const lostClaim = body.cliSignInClaimId !== undefined;
+  const sameAttempt = lostClaim
+    ? resumedAt != null && body.cliSignInResumedAt === 0 && body.laneId === row.lane_id
+      && row.state === "running" && row.session_id == null && state === "failed"
+      && typeof body.cliSignInClaimId === "string" && body.cliSignInClaimId === storedRequest?._cliSignInClaimId
+    : body.cliSignInResumedAt === resumedAt;
+  if (!sameAttempt || (row.state === "failed" && recordOf(row, now).retainedCliSignIn)) {
     return fail("launch_closed", "This report is from a different launch attempt.", 409);
   }
   const primary = storedRequest?.checkoutMode === "primary";
@@ -3161,6 +3174,10 @@ async function handleStages(request: Request, env: CloudEnv, row: LaunchRow, now
   const reported = body.error === undefined ? undefined : clippedText(body.error, 400);
   // A released computer reports the sign-in timeout in its earlier words: stored in the current ones.
   const error = isSignInNeverFinished(reported) ? SIGN_IN_NEVER_FINISHED : reported;
+  // Refused for anything else, the launch keeps waiting and ends by its timeout, which cleans up an unused computer.
+  const interrupted = error === CLOUD_LAUNCH_SIGN_IN_INTERRUPTED;
+  if (interrupted && (state !== "failed" || row.state !== "waiting_for_sign_in" || row.kind !== "lane"
+    || (row.computer_used_at == null && row.sign_in_used_at == null))) return fail("launch_closed", "This launch isn't waiting for that sign-in.", 409);
   if (resumedAt != null) {
     const accountMachine = requestMachineKey(request);
     const agents = stages?.filter(stage => stage.id === AGENT_STAGE);
@@ -3192,7 +3209,7 @@ async function handleStages(request: Request, env: CloudEnv, row: LaunchRow, now
   const report = env.DB.prepare(`
     update cloud_launches set
       ${selection ? "request_json = json_set(request_json, '$.chat.credentialId', 'default'),"
-        : error === SIGN_IN_NEVER_FINISHED ? `request_json = ${keepSignInAccountSql},` : ""}
+        : error === SIGN_IN_NEVER_FINISHED || interrupted ? `request_json = ${keepSignInAccountSql},` : ""}
       state = coalesce(?, state), lane_id = coalesce(?, lane_id), computer_used_at = coalesce(computer_used_at, ?),
       stages_json = coalesce(?, stages_json),
       session_id = case when ? then ? else session_id end,
@@ -3203,9 +3220,11 @@ async function handleStages(request: Request, env: CloudEnv, row: LaunchRow, now
     where launch_id = ? and instance_id = ? and state not in ('cancelled', 'retrying') and (state <> 'done' or ? = 'done')
       and (case when json_valid(request_json) then json_extract(request_json, '$._cliSignInResumedAt') end) is ?
       ${resumedAt != null ? "and (state = 'running' or state = ?) and (session_id is null or session_id = ?)" : ""}
+      ${lostClaim ? "and state = 'running' and session_id is null and lane_id = ? and request_json = ?" : ""}
       ${selection ? "and request_json = ? and state not in ('failed', 'done')" : ""}
+      ${interrupted ? "and state = 'waiting_for_sign_in' and (computer_used_at is not null or sign_in_used_at is not null)" : ""}
       and (? is null or lane_id = launch_id or lane_id = ?)
-      and (state <> 'failed' or (coalesce(error, '') not in (?, ?, ?, ?, ?) and coalesce(error, '') not in (select value from json_each(?))
+      and (state <> 'failed' or (coalesce(error, '') not in (?, ?, ?, ?, ?, ?) and coalesce(error, '') not in (select value from json_each(?))
         and instr(coalesce(error, ''), ?) <> 1) or ? = 'failed')
   `).bind(
     state, primaryId, macUsedAt, stages ? JSON.stringify(stages) : null,
@@ -3214,17 +3233,24 @@ async function handleStages(request: Request, env: CloudEnv, row: LaunchRow, now
     state,
     state, signInJson,
     now, row.launch_id, row.instance_id, state, resumedAt ?? null, ...(resumedAt != null ? [state, sessionId ?? null] : []),
+    ...(lostClaim ? [row.lane_id, row.request_json] : []),
     ...(selection ? [row.request_json] : []), primaryId, primaryId,
-    JOIN_NEVER_FINISHED, SIGN_IN_NEVER_FINISHED, LEGACY_CLOUD_LAUNCH_SIGN_IN_TIMED_OUT, LAUNCH_COMPUTER_DELETED, LEGACY_LAUNCH_COMPUTER_DELETED,
+    JOIN_NEVER_FINISHED, SIGN_IN_NEVER_FINISHED, LEGACY_CLOUD_LAUNCH_SIGN_IN_TIMED_OUT, CLOUD_LAUNCH_SIGN_IN_INTERRUPTED, LAUNCH_COMPUTER_DELETED, LEGACY_LAUNCH_COMPUTER_DELETED,
     JSON.stringify(STOPPED_ENDINGS), CLOUD_LAUNCH_OUT_OF_CREDITS, state,
   );
   // Bind both records in one transaction. A delayed stage from a different
   // checkout cannot replace the first lane id the worker confirmed.
-  const written = primaryId ? (await env.DB.batch([
-    report,
-    env.DB.prepare("update cloud_computers set lane_id = ? where user_id = ? and instance_id = ? and changes() = 1")
-      .bind(primaryId, row.user_id, row.instance_id),
-  ]))[0] : await report.run();
+  const writes = [report];
+  if (primaryId) {
+    writes.push(env.DB.prepare("update cloud_computers set lane_id = ? where user_id = ? and instance_id = ? and changes() = 1")
+      .bind(primaryId, row.user_id, row.instance_id));
+  }
+  // Resume requires the failed opening message. Publishing the launch failure
+  // first would leave it permanently unclaimable if the message write fails.
+  if (state === "failed" && (error === SIGN_IN_NEVER_FINISHED || interrupted || resumedAt != null)) {
+    writes.push(failQueuedMessagesStatement(env, row.launch_id, error || "The CLI didn’t start.", now, "afterLaunchUpdate"));
+  }
+  const written = writes.length > 1 ? (await env.DB.batch(writes))[0] : await report.run();
   // Only the computer this report was checked against, and never into a Retry
   // that claimed the launch since this request read it.
   if ((written.meta?.changes ?? 0) !== 1) return fail("launch_closed", "This launch isn't running.", 409);
@@ -3247,11 +3273,7 @@ async function handleStages(request: Request, env: CloudEnv, row: LaunchRow, now
   // The computer gave up on the sign-in itself: its queued messages fail as with the server's
   // own timeout, and the minute cron deletes the computer (`failUnjoinedLaunches`).
   if (state === "failed" && error === SIGN_IN_NEVER_FINISHED) {
-    await failQueuedMessagesStatement(env, row.launch_id, SIGN_IN_NEVER_FINISHED, now).run();
     noteSignInStep(env, deps, row, "timed_out", "computer", now);
-  } else if (resumedAt != null && state === "failed") {
-    // The claim requeued the opening prompt. A refused start cannot deliver it.
-    await failQueuedMessagesStatement(env, row.launch_id, error || "The CLI didn’t start.", now).run();
   }
   // The sign-in step (`signInWait.ts`): its wait is free time on the computer from the first report;
   // once it ends signed in (the chat starts, on its provider or a free model) the wait is charged.
@@ -3976,7 +3998,7 @@ async function handleActiveList(
   const rows = (await env.DB.prepare(`
     select * from cloud_launches
     where user_id = ? and state not in ('draft', 'done', 'cancelled') and (state <> 'failed' or updated_at > ?
-      or (kind = 'lane' and expires_at > ? and error in (?, ?) and session_id is null
+      or (kind = 'lane' and expires_at > ? and error in (?, ?, ?) and session_id is null
         and (computer_used_at is not null or sign_in_used_at is not null)))
       -- A computer with nothing on it is followed by its own caller (a move, the phone's new computer), never listed:
       -- an older app reads every row here as a chat or a lane.
@@ -3991,7 +4013,7 @@ async function handleActiveList(
         where later.user_id = cloud_launches.user_id and later.lane_id = cloud_launches.lane_id
           and later.created_at > cloud_launches.created_at and later.state <> 'draft'))
     order by (state = 'failed' and updated_at <= ?), created_at desc limit ?
-  `).bind(userId, now - ACTIVE_FAILED_MS, now, SIGN_IN_NEVER_FINISHED, LEGACY_CLOUD_LAUNCH_SIGN_IN_TIMED_OUT,
+  `).bind(userId, now - ACTIVE_FAILED_MS, now, SIGN_IN_NEVER_FINISHED, LEGACY_CLOUD_LAUNCH_SIGN_IN_TIMED_OUT, CLOUD_LAUNCH_SIGN_IN_INTERRUPTED,
     now - ACTIVE_FAILED_MS, ACTIVE_LIST_LIMIT).all<LaunchRow>()).results ?? [];
   // A stored failure can read as cancelled (`recordOf`): an ended launch, not listed.
   const entries = rows.map((row) => ({ row, answer: summaryOf(row, now) })).filter((entry) => entry.answer.state !== "cancelled");
@@ -4239,10 +4261,13 @@ const SIGN_IN_NEVER_FINISHED = CLOUD_LAUNCH_SIGN_IN_TIMED_OUT;
 /** The sign-in timeout in its current or earlier words (a released computer's report, an older row). */
 const isSignInNeverFinished = (error: string | null | undefined): boolean =>
   error === SIGN_IN_NEVER_FINISHED || error === LEGACY_CLOUD_LAUNCH_SIGN_IN_TIMED_OUT;
+/** Every ending in the sign-in step. The timeout sweeps read `isSignInNeverFinished`: an interrupted wait is never theirs. */
+const endedInSignIn = (error: string | null | undefined): boolean =>
+  isSignInNeverFinished(error) || error === CLOUD_LAUNCH_SIGN_IN_INTERRUPTED;
 /** A waiting launch past its end: silent for `SIGN_IN_WAIT_MS`, or past the `expiresAt` its computer named plus the grace. Binds: the two cut-offs. */
 const signInEndedSql = "(updated_at <= ? or coalesce(json_extract(sign_in_json, '$.expiresAt'), 9007199254740991) <= ?)";
 /** The server's own endings: the computer is deleted with or after them, so no report brings the launch back. */
-const serverEnded = (error: string | null): boolean => error === JOIN_NEVER_FINISHED || isSignInNeverFinished(error)
+const serverEnded = (error: string | null): boolean => error === JOIN_NEVER_FINISHED || endedInSignIn(error)
   || error === LAUNCH_COMPUTER_DELETED || error === LEGACY_LAUNCH_COMPUTER_DELETED || stoppedEnded(error);
 /** The endings `failStoppedLaunches` writes: its computer stays stopped, so no late report brings the launch back. */
 const STOPPED_ENDINGS: readonly string[] = [CLOUD_LAUNCH_COMPUTER_STOPPED, ACCOUNT_BLOCKED_MESSAGE, ...Object.values(CLOUD_MAC_START_FAILED_SENTENCES)];
@@ -4408,14 +4433,16 @@ export async function failUnjoinedLaunches(
     select * from cloud_launches where state = 'waiting_for_sign_in' and ${signInEndedSql} limit ?
   `).bind(now - SIGN_IN_WAIT_MS, now - CLOUD_SIGN_IN_END_GRACE_MS, UNJOINED_PER_TICK).all<LaunchRow>()).results ?? [];
   for (const row of stalled) {
-    const failed = await env.DB.prepare(`
-      update cloud_launches set state = 'failed', error = ?, request_json = ${keepSignInAccountSql}, sign_in_json = null, updated_at = ?
-      where launch_id = ? and state = 'waiting_for_sign_in' and ${signInEndedSql}
-    `).bind(SIGN_IN_NEVER_FINISHED, now, row.launch_id, now - SIGN_IN_WAIT_MS, now - CLOUD_SIGN_IN_END_GRACE_MS).run();
+    const [failed] = await env.DB.batch([
+      env.DB.prepare(`
+        update cloud_launches set state = 'failed', error = ?, request_json = ${keepSignInAccountSql}, sign_in_json = null, updated_at = ?
+        where launch_id = ? and state = 'waiting_for_sign_in' and ${signInEndedSql}
+      `).bind(SIGN_IN_NEVER_FINISHED, now, row.launch_id, now - SIGN_IN_WAIT_MS, now - CLOUD_SIGN_IN_END_GRACE_MS),
+      failQueuedMessagesStatement(env, row.launch_id, SIGN_IN_NEVER_FINISHED, now, "afterLaunchUpdate"),
+    ]);
     if ((failed.meta?.changes ?? 0) !== 1) continue;
     ended += 1;
     logCloud("cloud.launch_sign_in_never_finished", { userId: row.user_id, launchId: row.launch_id, instanceId: row.instance_id });
-    await failQueuedMessagesStatement(env, row.launch_id, SIGN_IN_NEVER_FINISHED, now).run();
     try {
       // A computer the person used meanwhile stays (a terminal, another chat): only the chat didn't start.
       if (await launchComputerInUse(env, row, now)) logCloud("cloud.launch_computer_kept", { launchId: row.launch_id, instanceId: row.instance_id, why: "sign_in" });

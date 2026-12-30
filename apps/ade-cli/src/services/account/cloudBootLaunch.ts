@@ -38,6 +38,7 @@
  * A state file lets a restart go on where the last boot stopped.
  */
 
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -61,6 +62,7 @@ import {
   CLOUD_LAUNCH_JOIN_FILE,
   CLOUD_LAUNCH_MAX_PROMPT_CHARS,
   CLOUD_LAUNCH_MAX_STAGES,
+  CLOUD_LAUNCH_SIGN_IN_INTERRUPTED,
   SNAPSHOT_REFRESH_COMMIT_DRIFT,
 } from "../../../../account-directory/src/cloud/contract";
 import { readCloudSnapshotEnv, type SnapshotDeltaSyncResult } from "../../../../desktop/src/main/services/projects/cloudPartialClone";
@@ -79,7 +81,7 @@ import {
   readCloudLaunchUploadedFiles,
 } from "../../../../desktop/src/shared/cloudLaneLaunch";
 import type { ChatLaunchService, CloudCliSignInHost } from "../../../../desktop/src/main/services/chat/chatLaunchService";
-import type { ChatLaunchRecord } from "../../../../desktop/src/main/services/chat/chatLaunchRecords";
+import { CHAT_LAUNCH_INTERRUPTED, type ChatLaunchRecord } from "../../../../desktop/src/main/services/chat/chatLaunchRecords";
 import { CloudApiError, type CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
 import { repositoryLabel } from "../../../../desktop/src/shared/codeHost";
 import { DAEX_COMPUTER_NOT_REGISTERED_CODE, isCodedError, isDaexCredentialRefusal } from "../../../../desktop/src/shared/codedError";
@@ -1818,6 +1820,30 @@ function retainedCliSignInHost(deps: CloudBootLaunchDeps, projectId: string, ack
     if (!deps.account.isSignedIn() || boot?.phase !== "handed_off" || boot.launchId !== launchId
       || boot.projectId !== projectId || boot.continueChat || boot.continuedSessionId) throw changed();
   };
+  /**
+   * This claim threw, so its caller never got leave to start the CLI, and nobody else can hold a claim that
+   * this one won. End only that claim, by its own id. A refusal can mean that the request is still on its
+   * way: ask a few times, then leave the launch as it is. This never claims or starts anything.
+   */
+  const endLostClaim = async (claimId: string, laneId: string, stages: CloudLaunchStage[], refused: boolean): Promise<void> => {
+    const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+    const error = "The account's answer was lost, so the CLI didn't start.";
+    for (let attempt = 0; attempt < (refused ? 1 : 5); attempt += 1) {
+      if (attempt > 0) await sleep(TERMINAL_REPORT_FIRST_DELAY_MS * 2 ** (attempt - 1));
+      assertHost();
+      try {
+        const api = deps.api();
+        if (!api) throw new Error("no account server");
+        await api.reportLaunchStages(launchId, {
+          state: "failed", cliSignInResumedAt: 0, cliSignInClaimId: claimId, laneId, error,
+          stages: stages.map((stage) => serverStage(stage.id === "agent" ? { ...stage, status: "failed", error } : stage)),
+        });
+        return;
+      } catch (reportError) {
+        deps.logger.warn("cloud_boot_launch.lost_claim_report_failed", { launchId, attempt, error: errorText(reportError) });
+      }
+    }
+  };
   return {
     instanceId,
     prepareClaim: async (local, projectRoot) => {
@@ -1905,12 +1931,21 @@ function retainedCliSignInHost(deps: CloudBootLaunchDeps, projectId: string, ack
         assertHost();
         // Never infer a successful claim from a later GET. The response may
         // have been lost, or a different host may have consumed the revision.
-        const claimed = await api.resumeCloudCliSignIn(launchId, {
-          instanceId, laneId, expectedUpdatedAt: status.updatedAt, expectedProjectOrigin: status.projectOrigin,
-        });
-        checkRecord(claimed, true);
-        const revision = claimed.cliSignInResumedAt;
-        if (!revision || !Number.isSafeInteger(revision) || revision <= 0) throw changed();
+        const claimId = randomUUID();
+        const stages = stagesOf(snapshot);
+        let revision: number;
+        try {
+          const claimed = await api.resumeCloudCliSignIn(launchId, {
+            claimId, instanceId, laneId, expectedUpdatedAt: status.updatedAt, expectedProjectOrigin: status.projectOrigin,
+          });
+          checkRecord(claimed, true);
+          if (!claimed.cliSignInResumedAt || !Number.isSafeInteger(claimed.cliSignInResumedAt) || claimed.cliSignInResumedAt <= 0) throw changed();
+          revision = claimed.cliSignInResumedAt;
+        } catch (error) {
+          void endLostClaim(claimId, laneId, stages, isFinalRefusal(error)).catch((cause: unknown) =>
+            deps.logger.warn("cloud_boot_launch.lost_claim_report_failed", { launchId, error: errorText(cause) }));
+          throw error;
+        }
         return {
           cliSignInResumedAt: revision, providerInstanceId, messageId,
           verify: async () => {
@@ -1925,6 +1960,27 @@ function retainedCliSignInHost(deps: CloudBootLaunchDeps, projectId: string, ack
     },
   };
 }
+
+/** A CLI whose lane was ready and whose agent never started, cut short by a restart of this computer. */
+const interruptedBeforeCli = (snapshot: ChatLaunchRecord["snapshot"]): boolean =>
+  snapshot.kind === "cli" && snapshot.phase === "failed" && snapshot.error === CHAT_LAUNCH_INTERRUPTED
+  && snapshot.cliSignInResumedAt === undefined && snapshot.laneCreated && !snapshot.agentStarted
+  && !snapshot.sessionCreated && !snapshot.sessionId
+  && snapshot.stages.filter((stage) => stage.id === "agent").length === 1
+  && snapshot.stages.every((stage) => stage.id === "agent" ? stage.status === "pending" : ["done", "warning", "skipped"].includes(stage.status));
+
+/**
+ * The account still holds this exact launch in its sign-in step, so its CLI never started. Only a computer
+ * the person used: the server takes an interrupted sign-in for no other, which gets the plain setup failure.
+ */
+const stillWaitsForCliSignIn = (server: CloudLaunchRecord, snapshot: ChatLaunchSnapshot, instanceId: string): boolean => {
+  const cli = server.request?.cli;
+  return server.launchId === snapshot.launchId && server.instanceId === instanceId && server.laneId === snapshot.laneId
+    && server.kind === "lane" && server.state === "waiting_for_sign_in" && server.computerInUse === true
+    && server.os !== "mac" && !server.sessionId && server.cliSignInResumedAt === undefined
+    && (cli?.provider === "claude" || cli?.provider === "codex") && !cli.switchedFrom && server.signIn?.provider === cli.provider
+    && server.stages.every((stage) => stage.id !== "agent" || stage.status === "pending");
+};
 
 /**
  * Reports the brain's own launch until it ends: a write when a stage's status
@@ -1955,6 +2011,24 @@ async function follow(
     await launches.cancelKeepingLane?.(launchId).catch((error: unknown) =>
       logger.warn("cloud_boot_launch.cancel_failed", { launchId, error: errorText(error) }));
   });
+  /**
+   * A restart lost the sign-in check of a CLI. The plain "interrupted" setup error would close the launch for
+   * good, so while the account still waits for that sign-in, name the interrupted sign-in. The server then
+   * decides if the person may sign in again and continue. This starts nothing. With no answer nothing is
+   * reported: the server keeps the step, and a later try or boot asks again.
+   */
+  const reportInterruptedCli = (snapshot: ChatLaunchSnapshot): ReportStages => async (update) => {
+    try {
+      const server = await deps.api()?.launchStatus(launchId);
+      if (!server) return false;
+      if (!stillWaitsForCliSignIn(server, snapshot, deps.instanceId)) return await report(update);
+      logger.info("cloud_boot_launch.sign_in_interrupted", { launchId });
+      return await report({ ...update, error: CLOUD_LAUNCH_SIGN_IN_INTERRUPTED });
+    } catch (error) {
+      logger.warn("cloud_boot_launch.sign_in_launch_read_failed", { launchId, error: errorText(error) });
+      return isFinalRefusal(error) ? await report(update) : false;
+    }
+  };
   let last = reported;
   // A failure's shape is saved so a restart doesn't report it twice; once a Retry reports a
   // new attempt it's cleared, or a restart that fails the same step again would match it
@@ -2138,7 +2212,8 @@ async function follow(
       }
       return false;
     }
-    if (await reportFinal(cliSignInResumedAt ? stageReporter(deps) : report, update, sleep)) {
+    const reporter = cliSignInResumedAt ? stageReporter(deps) : interruptedBeforeCli(snapshot) ? reportInterruptedCli(snapshot) : report;
+    if (await reportFinal(reporter, update, sleep)) {
       sendQueued(snapshot);
       // Failed: followed on after a restart too, for a Retry (one launch's state file, one write).
       save(snapshot.phase === "failed"

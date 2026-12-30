@@ -2044,6 +2044,7 @@ struct WorkSessionActionsMenuContent: View {
 struct WorkPendingSyncPromptSheet: View {
   @Environment(\.dismiss) private var dismiss
   let promptText: String
+  let unconfirmed: Bool
   let laneName: String
   let provider: String
   let model: String?
@@ -2059,7 +2060,9 @@ struct WorkPendingSyncPromptSheet: View {
             Image(systemName: "clock.arrow.circlepath")
               .font(.subheadline.weight(.semibold))
               .foregroundStyle(ADEColor.textMuted)
-            Text("Queued offline — waiting to sync")
+            Text(unconfirmed
+              ? "Check whether the chat started before sending again. Discard only removes the local copy."
+              : "Queued offline — waiting to sync")
               .font(.subheadline.weight(.medium))
               .foregroundStyle(ADEColor.textSecondary)
             Spacer(minLength: 0)
@@ -2116,7 +2119,7 @@ struct WorkPendingSyncPromptSheet: View {
         .padding(16)
       }
       .adeScreenBackground()
-      .navigationTitle("Pending sync")
+      .navigationTitle(unconfirmed ? "Delivery unconfirmed" : "Pending sync")
       .navigationBarTitleDisplayMode(.inline)
       .toolbar {
         ToolbarItem(placement: .cancellationAction) {

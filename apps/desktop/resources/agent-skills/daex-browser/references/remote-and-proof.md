@@ -8,7 +8,7 @@ When the user drives your chat from another computer, `daex browser` automatical
 - `browser: on <machine>, whose browser holds this tab.` — tab on a third machine reached via `--tab`.
 
 One task stays on one machine: commands with `--tab` or `--browser-session` always route to the machine holding that tab.
-- **Force local browser (`--here`):** needed to test on this OS, or for `upload`, `har`, and `record` (which read/write local files and are refused when routed to the user's computer). Requires DAEX Desktop open here. For an explicitly local open on a headless Linux cloud computer with a lane screen, use `daex screen open <url> --text` directly.
+- **Force local browser (`--here`):** needed to test on this OS, or for `upload`, `har`, and `record` (which read/write local files and are refused when routed to the user's computer). Requires DAEX Desktop open here. If `--here` returns `ECONNREFUSED` / no desktop attached on a macOS or Windows computer running only headless DAEX Brain, launch DAEX Desktop in the background (e.g. `open -g -a /Applications/ADE.app` on macOS) and retry — opening DAEX Desktop is allowed and not a "repair" — or drop `--here` to route to another attached desktop. For an explicitly local open on a headless Linux cloud computer with a lane screen, use `daex screen open <url> --text` directly.
 - **Loopback & dev servers:** `daex browser open localhost:5173 --new-tab --text` tunnels to the user's computer (first use of a port asks their approval; `awaitingApproval: true` exits 0 — don't re-open while waiting). List/stop dev servers your chat started:
   ```bash
   daex browser dev-servers --text

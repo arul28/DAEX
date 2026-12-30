@@ -632,7 +632,8 @@ describe("chatLaunchService", () => {
       }
       h.service = createChatLaunchService(h.deps);
     }
-    await expect(h.service.resumeCloudCliSignIn(args)).rejects.toThrow();
+    // Just after a wake, before the boot launch is followed again: certainly not sent.
+    await expect(h.service.resumeCloudCliSignIn(args)).rejects.toMatchObject({ code: "cli_sign_in_not_submitted" });
     const stateFile = path.join(h.launchesDir, "boot.json");
     fs.writeFileSync(stateFile, JSON.stringify({ phase: "handed_off", projectId: "project", launchId: LAUNCH_ID }));
     const waiting: CloudLaunchRecord = {
@@ -651,7 +652,7 @@ describe("chatLaunchService", () => {
     let current = waiting;
     let ready = false;
     const revision = 456;
-    const claim = vi.fn(async () => {
+    const claim = vi.fn(async (_launchId: string, _request: { claimId: string }) => {
       current = { ...waiting, error: null, retainedCliSignIn: undefined, state: "running", cliSignInResumedAt: revision,
         stages: [{ id: "agent", status: "running" }] };
       if (scenario === "lost claim") throw new Error("connection dropped");
@@ -707,7 +708,8 @@ describe("chatLaunchService", () => {
     current = waiting;
     if (scenario.startsWith("lost")) {
       await expect(resume()).rejects.not.toMatchObject({ code: "cli_sign_in_not_submitted" });
-      await expect(resume()).rejects.toThrow();
+      // A later refusal can't certify what the first request did.
+      await expect(resume()).rejects.not.toMatchObject({ code: "cli_sign_in_not_submitted" });
       await expect(h.service.retry(args)).rejects.toThrow();
       if (scenario !== "lost claim") await vi.waitFor(() => expect(reports.at(-1)).toMatchObject({
         state: "failed", cliSignInResumedAt: revision, stages: expect.arrayContaining([expect.objectContaining({ id: "agent", status: "failed" })]),
@@ -747,12 +749,16 @@ describe("chatLaunchService", () => {
     expect(expired).toHaveBeenCalledTimes(1);
     expect(h.deps.laneService.create).toHaveBeenCalledTimes(1);
     expect(claim).toHaveBeenCalledTimes(1);
-    expect(claim).toHaveBeenCalledWith(LAUNCH_ID, { laneId: LANE_ID, instanceId: args.instanceId, expectedUpdatedAt: 123, expectedProjectOrigin: waiting.projectOrigin });
+    expect(claim).toHaveBeenCalledWith(LAUNCH_ID, { claimId: expect.any(String), laneId: LANE_ID, instanceId: args.instanceId, expectedUpdatedAt: 123, expectedProjectOrigin: waiting.projectOrigin });
     expect(providerReady).toHaveBeenCalledWith(provider, expect.objectContaining({
       fresh: true, cli: true, subscriptionOnly: true, instanceId: named.instanceId ?? provider,
     }));
     expect(reports[0]).not.toHaveProperty("cliSignInResumedAt");
-    expect(reports.slice(1).every(report => report.cliSignInResumedAt === revision && !report.signIn)).toBe(true);
+    // A lost answer names no generation, only this claim's own id, and only as a failure.
+    if (scenario === "lost claim") await vi.waitFor(() => expect(reports.slice(1)).toEqual([expect.objectContaining({
+      state: "failed", laneId: LANE_ID, cliSignInResumedAt: 0, cliSignInClaimId: claim.mock.calls[0]![1].claimId,
+    })]));
+    else expect(reports.slice(1).every(report => report.cliSignInResumedAt === revision && !report.signIn)).toBe(true);
   });
 
   it("marks a launch interrupted by a restart as failed, with the lane state intact", async () => {
