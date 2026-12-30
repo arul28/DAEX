@@ -89,9 +89,16 @@ export function useFilesTree(args: FilesTreeArgs) {
     onError,
   } = args;
 
-  const [tree, setTree] = useState<FileTreeNode[]>(
-    () => readCachedTree(filesTreeCacheKey(projectCacheKey, initialWorkspaceId)) ?? [],
-  );
+  const treeKey = filesTreeCacheKey(projectCacheKey, workspaceId);
+  const [{ key, tree }, setSnapshot] = useState(() => {
+    const key = filesTreeCacheKey(projectCacheKey, initialWorkspaceId);
+    return { key, tree: readCachedTree(key) ?? [] };
+  });
+  // A lane ID can be identical on two machines. Keep the owner with the
+  // rendered nodes and discard late updates from a different copy.
+  const setTree = useCallback((update: (nodes: FileTreeNode[]) => FileTreeNode[]) => {
+    setSnapshot((prev) => prev.key === treeKey ? { key: treeKey, tree: update(prev.tree) } : prev);
+  }, [treeKey]);
   // The root listing of the open workspace: an empty tree before it answers,
   // or after it failed, is not an empty folder.
   const [rootStatus, setRootStatus] = useState<"loading" | "ready" | "failed">("loading");
@@ -140,7 +147,7 @@ export function useFilesTree(args: FilesTreeArgs) {
         return decorated;
       });
     },
-    [fetchGitDecorations, projectCacheKey, workspaceId, workspaceIdRef],
+    [fetchGitDecorations, projectCacheKey, setTree, workspaceId, workspaceIdRef],
   );
 
   const refreshRoot = useCallback(async (options: { preserveLoadedChildren?: boolean } = {}) => {
@@ -171,7 +178,7 @@ export function useFilesTree(args: FilesTreeArgs) {
       setError(plainErrorText(err, `${BRAND.NAME} couldn't read the files.`));
       setRootStatus("failed");
     }
-  }, [files, workspaceId, fetchGitDecorations, projectCacheKey, setError, workspaceIdRef]);
+  }, [files, workspaceId, fetchGitDecorations, projectCacheKey, setError, setTree, workspaceIdRef]);
 
   // Pin the rendered tree while this workbench is mounted: the React state
   // below holds the same nodes, so evicting the cache copy would only create
@@ -185,22 +192,16 @@ export function useFilesTree(args: FilesTreeArgs) {
 
   // Reset explorer tree only when the workspace or project actually changes
   // (never on a mere park/unpark, so expanded folders and scroll survive project switches).
-  const loadedWorkspaceKeyRef = useRef<string | null>(
-    initialWorkspaceId ? filesTreeCacheKey(projectCacheKey, initialWorkspaceId) : null,
-  );
   useEffect(() => {
-    if (!workspaceId) return;
-    const nextKey = filesTreeCacheKey(projectCacheKey, workspaceId);
-    if (loadedWorkspaceKeyRef.current === nextKey) return;
-    loadedWorkspaceKeyRef.current = nextKey;
-    const cached = readCachedTree(nextKey);
-    setTree(cached ?? []);
+    if (!workspaceId || key === treeKey) return;
+    const cached = readCachedTree(treeKey);
+    setSnapshot({ key: treeKey, tree: cached ?? [] });
     setExpanded(new Set());
     setLoadingDirs(new Set());
     setDecorationsTruncated(false);
     setError(null);
     setRootStatus(cached ? "ready" : "loading");
-  }, [projectCacheKey, workspaceId]);
+  }, [key, treeKey, workspaceId, setError]);
 
   // Gated read: runs on first show, on workspace change, or when returning
   // after PARKED_FRESH_MS (revalidates quietly without collapsing folders).
@@ -308,7 +309,7 @@ export function useFilesTree(args: FilesTreeArgs) {
         }
       });
     },
-    [fetchDirectoryChildren, projectCacheKey, runSerializedTreeOp, setError, workspaceId, workspaceIdRef],
+    [fetchDirectoryChildren, projectCacheKey, runSerializedTreeOp, setError, setTree, workspaceId, workspaceIdRef],
   );
 
   const loadDirectory = useCallback(
@@ -393,7 +394,7 @@ export function useFilesTree(args: FilesTreeArgs) {
         }
       });
     },
-    [files, projectCacheKey, runSerializedTreeOp, setError, workspaceId, workspaceIdRef],
+    [files, projectCacheKey, runSerializedTreeOp, setError, setTree, workspaceId, workspaceIdRef],
   );
 
   const toggleDirectory = useCallback(
@@ -413,7 +414,7 @@ export function useFilesTree(args: FilesTreeArgs) {
     tree,
     rootStatus,
     treeRef,
-    setTree,
+    treeIsCurrent: Boolean(workspaceId) && key === treeKey,
     expanded,
     setExpanded,
     loadingDirs,

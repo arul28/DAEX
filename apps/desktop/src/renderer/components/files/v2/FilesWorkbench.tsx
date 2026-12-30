@@ -334,29 +334,48 @@ function FilesWorkbenchOnCopy({
     [groupsState.groups],
   );
 
+  const [pendingWorkspaceOpen, setPendingWorkspaceOpen] = useState<{
+    workspaceId: string;
+    path: string | null;
+    pathType: "file" | "directory";
+    nonce: string;
+    line?: number;
+    column?: number;
+  } | null>(null);
+  const navigationWorkspaceId = navigationOpenRequest?.workspaceId;
   // A restored tab or cached picker row names a folder, but only this
   // desktop's current file service knows whether it is still open.
   const externalIds = useMemo(() => {
     const ids = new Set(listedWorkspaces.filter((ws) => ws.kind === "external").map((ws) => ws.id));
-    if (isExternalFilesWorkspaceId(selectedWorkspaceId)) ids.add(selectedWorkspaceId);
+    for (const id of [selectedWorkspaceId, navigationWorkspaceId, pendingWorkspaceOpen?.workspaceId]) {
+      if (id && isExternalFilesWorkspaceId(id)) ids.add(id);
+    }
     for (const tab of allOpenTabs) {
       if (isExternalFilesWorkspaceId(tab.workspaceId)) ids.add(tab.workspaceId);
     }
     return [...ids].sort().join("\0");
-  }, [listedWorkspaces, allOpenTabs, selectedWorkspaceId]);
+  }, [listedWorkspaces, allOpenTabs, selectedWorkspaceId, navigationWorkspaceId, pendingWorkspaceOpen?.workspaceId]);
   const [error, setError] = useState<string | null>(null);
-  // Only a new binding invalidates all known folders. A tab being parked,
+  // A binding or local service change invalidates all known folders. A tab being parked,
   // a roster refresh or an additional open must not unmount live editors.
   const folderScope = useMemo(() => ({ boundBindingKey, projectBindingKey }), [boundBindingKey, projectBindingKey]);
   const folderScopeRef = useRef(folderScope);
   folderScopeRef.current = folderScope;
+  const serviceGeneration = useRef(0);
   const openGeneration = useRef(0);
   const [openVersion, setOpenVersion] = useState(0);
   const [verified, setVerified] = useState<{
     scope: typeof folderScope;
     checked: string;
+    error?: string;
     folders: FilesWorkspace[];
   } | null>(null);
+  // A parked workbench may still be serving unsaved text to local agents.
+  useEffect(() => window.ade.files.onExternalWorkspacesReset?.(() => {
+    serviceGeneration.current++;
+    setOpenVersion(++openGeneration.current);
+    setVerified(null);
+  }), []);
   useEffect(() => {
     if (!active || !externalIds) return;
     let cancelled = false;
@@ -380,13 +399,18 @@ function FilesWorkbenchOnCopy({
       }
     }, (err) => {
       if (!stillCurrent()) return;
-      setError(formatFilesError(err));
-      setVerified({ scope: folderScope, checked: externalIds, folders: [] });
+      // A failed check says nothing about which folders are missing. Keep
+      // navigation pending and the retry action visible until a check succeeds.
+      setVerified({ scope: folderScope, checked: "", folders: [], error: formatFilesError(err) });
     });
     return () => { cancelled = true; };
   }, [active, externalIds, folderScope, openVersion, projectCacheKey, workspacesRefreshToken]);
   const currentFolders = verified?.scope === folderScope ? verified : null;
   const checkingFolders = Boolean(externalIds) && currentFolders?.checked !== externalIds;
+  const folderError = externalIds ? currentFolders?.error : undefined;
+  const visibleError = folderError ?? error;
+  const folderMessage = folderError ? "Couldn’t check this folder. Select Refresh to try again."
+    : checkingFolders ? "Checking local folder…" : "Reopen this folder from your computer to access its files.";
   const roster = useMemo(() => {
     if (!externalIds) return listedWorkspaces;
     const host = listedWorkspaces.filter((ws) => ws.kind !== "external");
@@ -454,14 +478,6 @@ function FilesWorkbenchOnCopy({
   const [draggingTab, setDraggingTab] = useState(false);
   const [treeMenu, setTreeMenu] = useState<FilesExplorerContextMenuEvent | null>(null);
   const [inlineRename, setInlineRename] = useState<{ path: string; nonce: number } | null>(null);
-  const [pendingWorkspaceOpen, setPendingWorkspaceOpen] = useState<{
-    workspaceId: string;
-    path: string | null;
-    pathType: "file" | "directory";
-    nonce: string;
-    line?: number;
-    column?: number;
-  } | null>(null);
   /**
    * Open-requests already served, by key.
    *
@@ -505,6 +521,7 @@ function FilesWorkbenchOnCopy({
 
   const {
     tree,
+    treeIsCurrent,
     rootStatus,
     treeRef,
     expanded,
@@ -705,19 +722,20 @@ function FilesWorkbenchOnCopy({
 
   const knownRootPaths = useMemo(() => new Set(tree.map((node) => node.path)), [tree]);
   const recentFiles = getRecentFiles(recentSessionKey);
+  const canFilterRecents = workspace != null && treeIsCurrent && tree.length > 0;
   const visibleRecentFiles = useMemo(
     () => (
-      tree.length > 0
+      canFilterRecents
         ? recentFiles.filter((path) => isNestedFilePath(path) || knownRootPaths.has(path))
         : recentFiles
     ),
-    [knownRootPaths, recentFiles, tree.length],
+    [canFilterRecents, knownRootPaths, recentFiles],
   );
 
   useEffect(() => {
-    if (tree.length === 0) return;
+    if (!canFilterRecents) return;
     pruneMissingRootRecentFiles(recentSessionKey, knownRootPaths);
-  }, [knownRootPaths, recentSessionKey, tree.length]);
+  }, [canFilterRecents, knownRootPaths, recentSessionKey]);
 
   const dirtyTabsUnder = useCallback(
     (wsId: string, target: string): string[] =>
@@ -968,7 +986,7 @@ function FilesWorkbenchOnCopy({
         if (!tab) continue;
         const ws = workspaces.find((candidate) => candidate.id === tab.workspaceId);
         if (!ws?.rootPath.trim() || (ws.kind === "external") !== isExternalFilesWorkspaceId(tab.workspaceId)) continue;
-        const content = registryRef.current.getValue(tabId);
+        const content = registryRef.current.localDraftText(tabId);
         if (content != null) buffers.push({ rootPath: ws.rootPath, path: tab.path, content });
       }
     }
@@ -1432,9 +1450,11 @@ function FilesWorkbenchOnCopy({
 
   const openExternalPathRequest = useCallback(
     async (absolutePath: string, nonce: string, line?: number) => {
+      const generation = serviceGeneration.current;
+      const current = () => generation === serviceGeneration.current && folderScopeRef.current === folderScope;
       try {
         const result = await window.ade.files.openExternalPath({ path: absolutePath });
-        if (folderScopeRef.current !== folderScope) return;
+        if (!current()) return;
         if (result.workspace.kind === "external") {
           // The explicit open is authoritative even if an older check of
           // this very same ID is still in flight.
@@ -1455,7 +1475,7 @@ function FilesWorkbenchOnCopy({
           line,
         });
       } catch (err) {
-        if (folderScopeRef.current === folderScope) setError(formatFilesError(err));
+        if (current()) setError(formatFilesError(err));
       }
     },
     [folderScope, upsertWorkspace],
@@ -1487,6 +1507,12 @@ function FilesWorkbenchOnCopy({
   ): { kind: "ready"; workspace: FilesWorkspace } | { kind: "wait" } | { kind: "unknown" } => {
     if (options?.workspaceId) {
       const exact = workspaces.find((candidate) => candidate.id === options.workspaceId);
+      // A link to a local folder must never resolve its path or search
+      // against the selected lane, even if both contain the same filename.
+      if (isExternalFilesWorkspaceId(options.workspaceId)) {
+        if (exact?.kind === "external") return { kind: "ready", workspace: exact };
+        return checkingFolders ? { kind: "wait" } : { kind: "unknown" };
+      }
       if (exact) return { kind: "ready", workspace: exact };
       if (workspacesListedCacheKey !== projectCacheKey) return { kind: "wait" };
     }
@@ -1506,7 +1532,7 @@ function FilesWorkbenchOnCopy({
       ?? workspaces[0];
     if (fallback) return { kind: "ready", workspace: fallback };
     return workspacesListedCacheKey === projectCacheKey ? { kind: "unknown" } : { kind: "wait" };
-  }, [globalLaneId, projectCacheKey, workspace, workspaces, workspacesListedCacheKey]);
+  }, [checkingFolders, globalLaneId, projectCacheKey, workspace, workspaces, workspacesListedCacheKey]);
 
   // A request that names another machine has to switch this workbench over
   // BEFORE the workspace lookup below runs — the roster it is searching for the
@@ -1561,6 +1587,10 @@ function FilesWorkbenchOnCopy({
     });
     if (resolved.kind === "wait") return;
     markOpenRequestHandled(key);
+    if (resolved.kind === "unknown" && isExternalFilesWorkspaceId(navigationOpenRequest.workspaceId ?? "")) {
+      setError("Reopen this folder from your computer to access its files.");
+      return;
+    }
     if (resolved.kind === "ready") setWorkspaceId(resolved.workspace.id);
     // Several files share the clicked name. Opening one at random would be
     // worse than asking: the user picks from the same search they would have
@@ -1584,6 +1614,10 @@ function FilesWorkbenchOnCopy({
     if (resolved.kind === "wait") return;
     if (resolved.kind === "unknown") {
       markOpenRequestHandled(key);
+      if (isExternalFilesWorkspaceId(navigationOpenRequest.workspaceId ?? "")) {
+        setError("Reopen this folder from your computer to access its files.");
+        return;
+      }
       setError(
         navigationOpenRequest.laneId
           ? "The file's lane workspace is no longer available."
@@ -2021,7 +2055,7 @@ function FilesWorkbenchOnCopy({
     [draggingTab, openExternalPathRequest],
   );
 
-  if (!selectedWorkspaceId && !allOpenTabs.some((tab) => isExternalFilesWorkspaceId(tab.workspaceId))) {
+  if (!selectedWorkspaceId && !externalIds) {
     // Only call it "empty" once the workspace list has actually loaded; while it's
     // still in flight show a quiet loading state on the purple surface (no alarming
     // "No workspace available" flash). Repeat visits skip this entirely via the cache.
@@ -2141,7 +2175,7 @@ function FilesWorkbenchOnCopy({
       ) : null}
       <div className="min-h-0 flex-1">
         {!workspaceId ? (
-          <p className="p-3 text-sm">{checkingFolders ? "Checking local folder…" : "Reopen this folder from your computer to access its files."}</p>
+          <p className="p-3 text-sm">{folderMessage}</p>
         ) : <FilesExplorer
           flat={treeInSidebar}
           tree={tree}
@@ -2250,7 +2284,7 @@ function FilesWorkbenchOnCopy({
           ) : null}
         </div>
       ) : null}
-      {error ? (
+      {visibleError ? (
         <div className="shrink-0">
           <Banner
             layout="inline"
@@ -2258,19 +2292,25 @@ function FilesWorkbenchOnCopy({
               id: "files-workbench-error",
               tone: "error",
               // A file error can carry a path; keep it out of session replay.
-              title: <span data-ph-mask="">{error}</span>,
-              ariaLabel: error,
+              title: <span data-ph-mask="">{visibleError}</span>,
+              ariaLabel: visibleError,
               ...(accountAnswered ? { report: false as const } : {}),
               actions: [{
                 // A file operation (rename, create, delete) cannot be replayed
                 // safely from here; refreshing the tree is the honest action.
                 label: "Refresh",
                 onClick: () => {
+                  if (folderError) {
+                    setVerified(null);
+                    setOpenVersion(++openGeneration.current);
+                    return;
+                  }
                   setError(null);
+                  if (externalIds) setWorkspacesRefreshToken((token) => token + 1);
                   void refreshRoot();
                 },
               }],
-              dismiss: { onDismiss: () => setError(null) },
+              ...(!folderError ? { dismiss: { onDismiss: () => setError(null) } } : {}),
             }}
           />
         </div>
@@ -2364,7 +2404,7 @@ function FilesWorkbenchOnCopy({
                   const next = toggleFilesTabScope(projectRootPath);
                   setTabScope(next);
                 }}
-                checkingFolders={checkingFolders}
+                folderMessage={folderMessage}
                 resolveTabContext={resolveTabContext}
                 theme={theme}
                 registry={registryRef.current}

@@ -10156,6 +10156,19 @@ app.whenReady().then(async () => {
     }
     dormantContext = createDormantProjectContext(projectRoot);
     syncDormantUsageTrackingState();
+    if (!previous) return;
+    // Remote and unbound windows share this local registry. Their bindings
+    // can stay unchanged when a different window closes its last project.
+    for (const win of adeWindows()) {
+      if (win.isDestroyed() || win.webContents.isDestroyed()) continue;
+      const root = windowProjectRoots.get(win.id);
+      if (root && projectContexts.has(root)) continue;
+      try {
+        win.webContents.send(IPC.filesExternalWorkspacesReset);
+      } catch (error) {
+        dormantContext.logger.warn("files.reset_notify_failed", { name: error instanceof Error ? error.name : "unknown" });
+      }
+    }
   };
 
   const disposeContextResources = async (ctx: AppContext): Promise<void> => {

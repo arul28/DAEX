@@ -35,7 +35,7 @@ export type EditorGroupsProps = {
   lanes: LaneSummary[];
   tabScope: FilesTabScope;
   onTabScopeChange: (scope: FilesTabScope) => void;
-  checkingFolders: boolean;
+  folderMessage: string;
   resolveTabContext: (tab: EditorTab) => TabWorkspaceContext | null;
   theme: EditorThemeMode;
   registry: MonacoModelRegistry;
@@ -116,7 +116,7 @@ export function EditorGroups(props: EditorGroupsProps) {
                 explorerLaneId={props.explorerLaneId}
                 lanes={props.lanes}
                 tabScope={props.tabScope}
-                checkingFolders={props.checkingFolders}
+                folderMessage={props.folderMessage}
                 resolveTabContext={props.resolveTabContext}
                 theme={props.theme}
                 registry={props.registry}

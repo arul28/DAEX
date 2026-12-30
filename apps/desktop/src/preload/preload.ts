@@ -14482,6 +14482,11 @@ const adeBridge = {
         pin,
       );
     },
+    onExternalWorkspacesReset: (cb: () => void) => {
+      const listener = () => cb();
+      ipcRenderer.on(IPC.filesExternalWorkspacesReset, listener);
+      return () => { ipcRenderer.removeListener(IPC.filesExternalWorkspacesReset, listener); };
+    },
     listOpenExternalWorkspaces: async (ids: string[]): Promise<FilesWorkspace[]> => {
       // A pinned runtime cannot see the folders opened on this computer.
       const requested = new Set(ids.filter(isExternalFilesWorkspaceId));

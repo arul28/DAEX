@@ -25,7 +25,9 @@ workspace returns that workspace instead.
 `fileService.resolveWorkspace` rejects an unregistered `external-local:*` ID
 before looking up a lane. `closeCurrentProject` keeps the dormant context
 when the window stays bound to another project. When `replaceDormantContext`
-runs, it disposes the old file service to stop its watchers.
+runs, it disposes the old file service to stop its watchers. It sends
+`filesExternalWorkspacesReset` without paths or IDs to windows using the
+replacement service. Even parked workbenches drop their previous verification.
 
 ### Path safety primitives
 
