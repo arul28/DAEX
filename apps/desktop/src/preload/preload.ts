@@ -14482,6 +14482,18 @@ const adeBridge = {
         pin,
       );
     },
+    onExternalWorkspacesReset: (cb: () => void) => {
+      const listener = () => cb();
+      ipcRenderer.on(IPC.filesExternalWorkspacesReset, listener);
+      return () => { ipcRenderer.removeListener(IPC.filesExternalWorkspacesReset, listener); };
+    },
+    listOpenExternalWorkspaces: async (ids: string[]): Promise<FilesWorkspace[]> => {
+      // A pinned runtime cannot see the folders opened on this computer.
+      const requested = new Set(ids.filter(isExternalFilesWorkspaceId));
+      if (!requested.size) return [];
+      const local: FilesWorkspace[] = await ipcRenderer.invoke(IPC.filesListWorkspaces, {});
+      return local.filter((ws) => ws.kind === "external" && requested.has(ws.id));
+    },
     // Deliberately unpinned, and deliberately not routed to any runtime: the
     // path comes from THIS machine's Finder, Electron open-file dialog, or OS
     // drag/drop, so it only exists on this disk. There is no `file` action for

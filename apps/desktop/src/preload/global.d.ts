@@ -5365,6 +5365,9 @@ declare global {
           args: FilesRefreshGitDecorationsArgs,
           pin: OpenProjectBinding,
         ) => Promise<FilesGitStatusEvent>;
+        /** Check previously opened folder IDs against the current desktop context only. */
+        listOpenExternalWorkspaces?: (ids: string[]) => Promise<FilesWorkspace[]>;
+        onExternalWorkspacesReset?: (cb: () => void) => () => void;
         /** Local-only: the path comes from this machine's Finder/drag-drop, so it takes no pin. */
         openExternalPath: (
           args: FilesOpenExternalPathArgs,

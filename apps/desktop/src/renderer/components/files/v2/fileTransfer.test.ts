@@ -207,7 +207,7 @@ afterEach(() => {
 describe("interrupted editor saves", () => {
   const draftTarget = { workspaceId: "lane", path: "notes.md", tabId: "notes" };
 
-  function openDraft() {
+  function openDraft(owner: "local" | "remote" = "local") {
     // Model version 1 is the open file. Undo can return to that exact version.
     let text = "original";
     let version = 1;
@@ -224,14 +224,14 @@ describe("interrupted editor saves", () => {
     };
     const registry = createMonacoModelRegistry();
     const monaco = { editor: { createModel: () => model } } as unknown as typeof Monaco;
-    registry.getOrCreate(monaco, draftTarget.tabId, text, "markdown");
+    registry.getOrCreate(monaco, draftTarget.tabId, text, "markdown", owner);
     const { api, store } = makeMemoryFilesApi(makeBinding("local", "local"), {
       [draftTarget.path]: new TextEncoder().encode(text),
     }, { text: true });
     let notice: SaveNotice | undefined;
     const saves = createEditorSaves(api, registry, () => {}, (notices) => { [notice] = notices; });
     return {
-      api, registry,
+      api, registry, monaco,
       disk: () => new TextDecoder().decode(store.get(draftTarget.path)),
       edit(value: string, id = version + 1) { text = value; version = id; },
       save: () => saves.save(draftTarget),
@@ -239,6 +239,42 @@ describe("interrupted editor saves", () => {
       dirty: () => registry.isDirty(draftTarget.tabId),
     };
   }
+
+  it("keeps remote edits out of local agent reads across unpin, remap and undo", () => {
+    const { registry, edit, monaco } = openDraft("remote");
+    edit("remote draft");
+    registry.noteEdit(draftTarget.tabId, "remote");
+    registry.rekey(draftTarget.tabId, "local-tab");
+    registry.refreshClean(monaco, "local-tab", "original", "markdown", "local");
+    expect(registry.getValue("local-tab")).toBe("remote draft");
+    expect(registry.localDraftText("local-tab")).toBeNull();
+    edit("original", 1);
+    registry.noteEdit("local-tab", "local");
+    edit("edited before reload", 3);
+    registry.noteEdit("local-tab", "local");
+    expect(registry.localDraftText("local-tab")).toBeNull();
+    edit("original", 1);
+    registry.refreshClean(monaco, "local-tab", "original", "markdown", "local");
+    edit("remote draft", 2);
+    registry.noteEdit("local-tab", "local", true);
+    expect(registry.localDraftText("local-tab")).toBeNull();
+    edit("remote draft with local typing", 4);
+    registry.noteEdit("local-tab", "local");
+    expect(registry.localDraftText("local-tab")).toBeNull();
+    edit("original", 1);
+    registry.noteEdit("local-tab", "local", true);
+    edit("local draft", 6);
+    registry.noteEdit("local-tab", "local");
+    expect(registry.localDraftText("local-tab")).toBe("local draft");
+    edit("local draft B", 7);
+    registry.noteEdit("local-tab", "local");
+    edit("local draft", 6);
+    registry.noteEdit("local-tab", "local", true);
+    expect(registry.localDraftText("local-tab")).toBe("local draft");
+    edit("local draft C", 9);
+    registry.noteEdit("local-tab", "local");
+    expect(registry.localDraftText("local-tab")).toBe("local draft C");
+  });
 
   it("keeps Undo dirty after a lost reply and retries the latest draft only while its model lives", async () => {
     vi.useFakeTimers();

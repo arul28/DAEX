@@ -1097,6 +1097,7 @@ export const IPC = {
   filesWatchChanges: "ade.files.watchChanges",
   filesStopWatching: "ade.files.stopWatching",
   filesChange: "ade.files.change",
+  filesExternalWorkspacesReset: "ade.files.externalWorkspacesReset",
   filesCreateFile: "ade.files.createFile",
   filesCreateDirectory: "ade.files.createDirectory",
   filesRename: "ade.files.rename",
