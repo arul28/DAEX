@@ -1356,8 +1356,26 @@ export function commandIsOnlyLeadStatus(command: string, platform: NodeJS.Platfo
 export function commandEndsWithLeadNoReply(command: string, platform: NodeJS.Platform = process.platform): boolean {
   const scripts = leadStatusScripts(command, platform);
   return scripts !== null && scripts.every((reading) => (
-    "cmd" in reading ? cmdEndsWithLeadNoReply(reading.cmd) : scriptEndsWithLeadNoReply(reading.script, reading.dialect)
+    "cmd" in reading ? cmdAllowsLeadNoReply(reading.cmd) : scriptEndsWithLeadNoReply(reading.script, reading.dialect)
   ));
+}
+
+/**
+ * Whether a command may run a Lead's `chat no-reply` anywhere (trailing or
+ * not), or cannot be read well enough to rule it out. Used only to keep a
+ * different running command from being mistaken for the no-reply caller.
+ */
+export function commandMayRunLeadNoReply(command: string, platform: NodeJS.Platform = process.platform): boolean {
+  // A nested shell or an env prefix can hide the executable from the segment
+  // parser. A mention can veto attribution, never establish it.
+  if (/\bchat\s+no-reply\b/i.test(command)) return true;
+  const scripts = leadStatusScripts(command, platform);
+  if (scripts === null) return true;
+  return scripts.some((reading) => {
+    const dialect = "cmd" in reading ? "bash" : reading.dialect;
+    const segments = "cmd" in reading ? reading.cmd : splitCommand(reading.script, dialect);
+    return segments === null || segments.some((words) => leadStatusCommand(words, dialect) === "no-reply");
+  });
 }
 
 function scriptIsOnlyLeadStatus(script: string, dialect: ReadOnlyShellDialect): boolean {
@@ -1369,9 +1387,11 @@ function scriptIsOnlyLeadStatus(script: string, dialect: ReadOnlyShellDialect): 
   return reportsAreOnlyLeadStatus(segments, dialect);
 }
 
-function cmdEndsWithLeadNoReply(segments: Segment[]): boolean {
+function cmdAllowsLeadNoReply(segments: Segment[]): boolean {
   const noReply = segments.findIndex((words) => leadStatusCommand(words, "bash") === "no-reply");
-  if (noReply < 0) return false;
+  // Bash and PowerShell must both see a trailing no-reply. cmd.exe treats
+  // semicolons as literal, so it can only veto if it could have made the call.
+  if (noReply < 0) return true;
   return segments.slice(noReply + 1).every((words) => leadStatusCommand(words, "bash") !== null);
 }
 

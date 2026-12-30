@@ -1,6 +1,6 @@
 import type { AgentChatEvent, AgentChatEventMetadata, AgentChatProvider } from "../../../shared/types/chat";
 import { ctoTurnReadsNewMessage } from "./ctoQuietTurn";
-import { commandEndsWithLeadNoReply, commandIsOnlyLeadStatus } from "./readOnlyShellCommand";
+import { commandEndsWithLeadNoReply, commandIsOnlyLeadStatus, commandMayRunLeadNoReply } from "./readOnlyShellCommand";
 
 /** What a Codex command event has as its text when Codex sent none: every piece of output, and an item with no command. */
 export const COMMAND_WITHOUT_TEXT = "command";
@@ -131,21 +131,24 @@ function judgeLeadCommand(wake: LeadWakeTurn, key: string, text: string): void {
  * The Lead's `daex chat no-reply` went through: a running command whose own
  * last step is that no-reply (with only housekeeping after it) has nothing
  * left to report when it exits, so its exit is not news. Only an unambiguous
- * invoker is claimed: when a status-only command could be the caller or two
- * running commands could be, nothing is claimed and the turn stays fail-safe.
+ * invoker is claimed: when a status-only command or another running command
+ * that could run no-reply exists, or an earlier claimed invoker still runs,
+ * nothing is claimed and the turn stays fail-safe.
  */
 export function noteLeadNoReplyInvoked(wake: LeadWakeTurn): void {
-  const candidates = [...wake.runningWork].filter((key) => {
-    if (wake.unjudgedCommands.has(key)) return true;
-    const text = wake.judged.get(key);
-    return Boolean(text) && commandEndsWithLeadNoReply(text!);
-  });
-  const statusInvokerRunning = [...wake.housekeeping].some((key) => {
-    const text = wake.judged.get(key);
-    return Boolean(text) && commandEndsWithLeadNoReply(text!);
-  });
-  if (candidates.length !== 1 || statusInvokerRunning) return;
-  const [key] = candidates;
+  // A repeat no-reply from an already claimed invoker belongs to it, not to a
+  // command that started after the turn went silent.
+  if (wake.noReplyInvokers.size > 0) return;
+  if (wake.unjudgedCommands.size > 1) return;
+  let key = wake.unjudgedCommands.values().next().value;
+  // Include status-only callers and commands with work after no-reply in the
+  // ambiguity check, but never take either out of its current set.
+  for (const [id, text] of wake.judged) {
+    if (!commandMayRunLeadNoReply(text)) continue;
+    if (key !== undefined || !wake.runningWork.has(id) || !commandEndsWithLeadNoReply(text)) return;
+    key = id;
+  }
+  if (key === undefined) return;
   wake.runningWork.delete(key);
   wake.unjudgedCommands.delete(key);
   wake.noReplyInvokers.add(key);

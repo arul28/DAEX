@@ -2019,7 +2019,7 @@ function buildChatDomainService(
       const record = readObjectActionArg(args, "chat.leadSilent");
       const sessionId = requireNonEmptyString(record.sessionId, "sessionId");
       requireOwnStatusReport(runtime, "leadSilent", sessionId, record.callerSessionId);
-      return agentChatService.markLeadTurnSilent({ sessionId });
+      return agentChatService.markLeadTurnSilent({ sessionId, fromShell: true });
     };
   }
   if (typeof base.setParent === "function") {
