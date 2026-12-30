@@ -37,7 +37,8 @@ import {
 } from "./copilotAccountConfig";
 import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
 import { notifyProviderLoginsChanged } from "../providerLogins/providerLoginHooks";
-import { copilotConfigHome, ghHostsFiles } from "../shared/providerConfigHomes";
+import { getMachineMainLogger } from "../logging/machineLogger";
+import { copilotConfigHome, ghHostsFiles, readEnvCaseInsensitive } from "../shared/providerConfigHomes";
 
 export { configureCopilotAccountAuth, invalidateCopilotAccountAuthCache, type CopilotAccountAuthBridge };
 
@@ -79,17 +80,13 @@ export function getCopilotDefaultGithubUserId(): number | null {
 export function setCopilotDefaultGithubUserId(githubUserId: number | null): void {
   const file = defaultAccountFilePath();
   if (!file) return;
-  try {
-    if (githubUserId == null) {
-      fs.rmSync(file, { force: true });
-    } else {
-      fs.mkdirSync(path.dirname(file), { recursive: true });
-      fs.writeFileSync(file, JSON.stringify({ githubUserId }, null, 2), { mode: 0o600 });
-    }
-    notifyProviderLoginsChanged();
-  } catch {
-    // Non-fatal preference write failure.
+  if (githubUserId == null) {
+    fs.rmSync(file, { force: true });
+  } else {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify({ githubUserId }, null, 2), { mode: 0o600 });
   }
+  notifyProviderLoginsChanged();
 }
 
 export async function setCopilotCloudDefaultGithubUserId(githubUserId: number | null): Promise<CopilotGithubAccountsResponse> {
@@ -185,9 +182,11 @@ export async function listCopilotOAuthAccounts(options?: {
     const data = await client.listAccounts(
       customScope ? { machineKey: options?.machineKey, isCloud: options?.isCloud } : undefined,
     );
+    if (getCopilotAccountClient() !== client) return null;
     if (!customScope) setCachedCopilotAccounts({ at: Date.now(), data });
     return data;
   } catch {
+    getMachineMainLogger().warn("copilot.account_list_failed");
     return null;
   }
 }
@@ -215,6 +214,7 @@ export async function getCopilotMachineAccountsSnapshot(options?: {
   }
   try {
     const data = await client.listAccounts();
+    if (getCopilotAccountClient() !== client) throw new Error("The DAEX account changed.");
     setCachedCopilotAccounts({ at: Date.now(), data });
     return {
       ...data,
@@ -336,6 +336,7 @@ export async function resolveCopilotSessionAuth(options?: {
   // Recheck the scope and default at session open, including changes made from another device.
   const activeClient = getCopilotAccountClient();
   const listed = await listCopilotOAuthAccounts({ force: options?.forExistingChat !== undefined });
+  if (activeClient !== getCopilotAccountClient()) return { kind: "none" };
   const oauth = listed ? pickActiveOAuthAccount(listed, isCloud, options?.githubUserId, options?.forExistingChat) : null;
   if (oauth && activeClient) {
     return {
@@ -357,7 +358,7 @@ export async function resolveCopilotSessionAuth(options?: {
   if (options?.githubUserId != null) return { kind: "none" };
 
   // 4. Local `copilot login` or `gh auth` (or explicit shell `COPILOT_GITHUB_TOKEN`)
-  if (env.COPILOT_GITHUB_TOKEN?.trim() || readLocalCopilotLogin(env) || readLocalGhLogin(env)) {
+  if (readEnvCaseInsensitive(env, "COPILOT_GITHUB_TOKEN")?.trim() || readLocalCopilotLogin(env) || readLocalGhLogin(env)) {
     return { kind: "local" };
   }
 
@@ -370,7 +371,7 @@ export async function resolveCopilotSessionAuth(options?: {
       if (token) return { kind: "pat", token, credentialId: DEFAULT_API_CREDENTIAL_ID };
     }
   } catch {
-    // Store unavailable; treat as unsigned-in.
+    getMachineMainLogger().warn("copilot.credential_lookup_failed");
   }
 
   return { kind: "none" };

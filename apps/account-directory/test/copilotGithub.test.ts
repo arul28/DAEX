@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { COPILOT_GITHUB_PATHS, COPILOT_GITHUB_TOKEN_MARGIN_MS } from "../src/copilotGithub/contract";
 import { handleCopilotGithubRequest, type CopilotGithubEnv } from "../src/copilotGithub/routes";
@@ -98,6 +99,9 @@ function createTestWorld() {
     }
     if (url.startsWith(`${API}/user/installations`)) {
       return Response.json({ total_count: 0, installations: [] });
+    }
+    if (url.startsWith(`${API}/applications/`) && init?.method === "POST") {
+      return new Response(null, { status: 404 });
     }
     if (url.startsWith(`${API}/applications/`) && init?.method === "DELETE") {
       const body = JSON.parse(String(init.body ?? "{}")) as { access_token?: string };
@@ -277,6 +281,30 @@ describe("GitHub Copilot multi-account OAuth routes", () => {
       reusableGithubApp: null,
       accounts: [{ githubUserId: 1001, login: "personal-octo", source: "github_app", availableOnCloud: true }],
     });
+  });
+
+  it("withholds tokens when the machine isolation lookup fails", async () => {
+    const w = createTestWorld();
+    await w.connectCopilotApp("user_1", { id: 2002, login: "work-corp" });
+    const prepare = w.db.prepare;
+    vi.spyOn(w.db, "prepare").mockImplementation(sql => {
+      if (sql.includes("select kept_separate")) throw new Error("D1 temporarily unavailable");
+      return prepare(sql);
+    });
+    await expect(w.callCopilot("POST", COPILOT_GITHUB_PATHS.token, { machineKey: "laptop", githubUserId: 2002 }))
+      .rejects.toThrow("D1 temporarily unavailable");
+  });
+
+  it("checks a rejected token and renews it before its nominal expiry", async () => {
+    const w = createTestWorld();
+    await w.connectCopilotApp("user_1", { id: 2002, login: "work-corp" });
+    const token = (rejectedSha256?: string) => w.callCopilot("POST", COPILOT_GITHUB_PATHS.token, { githubUserId: 2002, rejectedSha256 });
+    const first = (await token()).body as { accessToken: string };
+    const digest = createHash("sha256").update(first.accessToken).digest("hex");
+    const renewed = await token(digest);
+    expect(renewed.body).toMatchObject({ generation: 2 });
+    expect(renewed.body).not.toMatchObject({ accessToken: first.accessToken });
+    expect((await token(digest)).body).toMatchObject({ generation: 2 });
   });
 
   it("supports multiple GitHub accounts with server-side WhereScope and kept_separate enforcement", async () => {

@@ -92,15 +92,15 @@ in `preload.ts`). A window with no local project borrows a booted brain scope
 
 ## Live limits beyond Claude and Codex
 
-Cursor, Copilot, Grok, OpenCode and Kimi join the header as soon as a local
-credential exists; no credential means no row, not an error. Each HTTP call is
-bounded to 4 s; a failed refresh keeps unexpired windows as stale. They are one
-login per machine.
+Cursor, Copilot, Grok, OpenCode and Kimi join the header when a credential
+is available. Without one, the header omits the row. Each quota HTTP call
+has a 4 s limit. A failed refresh keeps unexpired windows as stale. The
+Copilot meter shows one account at a time, even when several are connected.
 
 | Provider | Credential | Request |
 |---|---|---|
 | Cursor | `cursorAuth/accessToken` in Cursor's `state.vscdb` (not refreshed) | `cursor.com/api/usage-summary` with the `WorkosCursorSessionToken` cookie |
-| Copilot | `COPILOT_GITHUB_TOKEN` / `GH_TOKEN` / `GITHUB_TOKEN`, Copilot `hosts.json`, else `gh auth token` (at most every 15 min) | `api.github.com/copilot_internal/user`; the SDK's account quota as fallback |
+| Copilot | The active GitHub OAuth account selected for this computer or DAEX Cloud, or an eligible stored fine-grained PAT. Local credentials can also supply the meter. | OAuth and PAT use `api.github.com/copilot_internal/user`. For local sign-ins the meter checks the SDK account quota, then tries GitHub credentials from the environment, Copilot `hosts.json` or `gh auth token`. |
 | Grok | bearer in `~/.grok/auth.json` (`GROK_HOME`) or `GROK_OAUTH_TOKEN` | `cli-chat-proxy.grok.com/v1/billing?format=credits` |
 | OpenCode | `OPENCODE_API_KEY` or an OpenCode/Zen key in `auth.json`; else the login in `opencode.db`, from OpenCode 2.0's `credential` table (where ADE's own panel signs in) or the 1.x `account` table; a pasted Zen key there reads Zen, not the Go plan | `opencode.ai/zen/go/v1/usage`, or the console status with `x-org-id`; an expired console access token is renewed through OpenCode's own device-token endpoint and the rotated pair is written back (see below) |
 | Kimi | Kimi Code's own token file, found as Kimi does (`shared/kimiCodeLogin.ts`); keyring logins not read | `{base}/usages` and `{base}/me` |

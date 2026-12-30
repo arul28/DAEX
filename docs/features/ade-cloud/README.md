@@ -2775,11 +2775,11 @@ A blocked account (`POST /cloud/owner/block`) is read-only: GET routes in
   and frees the renewal for another computer. It never runs the logout of a
   copied provider; only "Sign out everywhere" ends a login (OpenCode at
   opencode.ai; the answer says when it could not). A login that is never copied
-  (Claude's, Codex's, Antigravity's, Copilot's own, Muse's or a keyring login) signs out on
+  (Claude's, Codex's, Antigravity's, a local Copilot CLI login, Muse's or a keyring login) signs out on
   its own computer (`ai/providerOwnSignOut.ts`). "Switch account" moves a
   working login aside and puts it back when the new sign-in does not finish
   (`agentCliLoginSetAside.ts`); capture does not read that as a sign-out.
-  Claude, Codex, Antigravity, Copilot and Muse sign in once on each computer. The list queues
+  Claude, Codex, Antigravity and Muse sign in once on each computer. The list queues
   one sign-in per checked computer (`signInQueue.tsx`). A sign-in from before
   this choice stays where it was (`WHERE_AS_BEFORE_KEY`). Codex logins are
   `NEVER_DOWN` and never copied into the account vault (`retireCodexCopies`
@@ -2820,9 +2820,18 @@ A blocked account (`POST /cloud/owner/block`) is read-only: GET routes in
   none for that provider, never replacing a local one. A login the person removed
   from DAEX ("Remove login", account setting `providerLogins.removedOwn`,
   one-way codes) is never captured from any computer, and a copy of it the
-  sync down wrote is taken away (`removedOwnLogins.ts`). Copilot has no copy
-  of its own: on DAEX Cloud it uses the account's GitHub login
-  (`integration/github-cli`), which Settings > Integrations manages.
+  sync down wrote is taken away (`removedOwnLogins.ts`).
+- **Copilot** can reuse a connected DAEX for GitHub account or add GitHub
+  accounts through DAEX for Copilot. The account directory renews OAuth
+  tokens. Each computer receives a short-lived token in memory. A computer
+  and DAEX Cloud can each have a different default GitHub account. Turning
+  off an account there blocks new chats. Existing chats can still resume
+  while their grant is active. Local `copilot login` and `gh auth` stay local.
+  Copilot also accepts a GitHub fine-grained personal access token (PAT).
+  An explicit key selection wins. Otherwise, Cloud prefers an active OAuth
+  account allowed on Cloud before a PAT enabled for automatic Cloud chats.
+  New PATs default to all computers. Migration preserves the scope of older
+  local-only and Cloud-only keys.
 - **OpenCode** (`providerLoginCarry.ts`, `openCodeCarryWriter.ts`): only the
   opencode.ai credential travels, written through OpenCode's own API as an
   access-only copy, and detached before it is removed, because OpenCode 2.6
@@ -2843,9 +2852,9 @@ A blocked account (`POST /cloud/owner/block`) is read-only: GET routes in
   key. Checking status leaves sleeping computers asleep. Waking a computer
   to sign in requires a separate action.
   Claude and Codex sign in through the private terminal sheet at CLI launch
-  (Codex can also use a saved OpenAI API key), while Copilot and Muse sign in
-  on the computer itself because their logins are never copied to the account
-  vault.
+  (Codex can also use a saved OpenAI API key). Muse signs in on the computer
+  itself. For Copilot, choose a GitHub account enabled for DAEX Cloud or a
+  fine-grained PAT. A custom provider route uses its own credentials.
 - A card per account picks the freshest usable copy (`cloudPlacePicks`).
 - **Where each sign-in is** (read-only): a provider's page has one Accounts
   list, each account once with the computers it is on (a click shows how it got

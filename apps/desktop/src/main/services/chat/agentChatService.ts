@@ -2211,6 +2211,7 @@ import {
   grokConfigHome,
   kimiCodeConfigHome,
   qwenConfigHome,
+  readEnvCaseInsensitive,
 } from "../shared/providerConfigHomes";
 import {
   acquireCursorSdkConnection,
@@ -18050,6 +18051,7 @@ export function createAgentChatService(args: {
       delete next.cursorSdkPendingRotationPreviousAgentId;
       delete next.droidSdkSessionId;
       delete next.copilotSdkSessionId;
+      if (managed.session.provider !== "copilot") delete next.githubUserId;
       delete next.acpSessionId;
       delete next.piSessionId;
       delete next.piSessionFile;
@@ -75063,7 +75065,10 @@ export function createAgentChatService(args: {
         model: targetDescriptor.id,
         title: sourceTitle,
         ...(context.model ? { sourceModel: context.model } : {}),
-      }, undefined, { forceReplay: cliTargetLaneChanged, differentLane: cliTargetLaneChanged, preserveSourceTimestamps: false });
+      }, undefined, {
+        forceReplay: cliTargetLaneChanged, differentLane: cliTargetLaneChanged, preserveSourceTimestamps: false,
+        githubUserId: args.githubUserId,
+      });
       if (row.workGroup) sessionService.setWorkGroup(imported.chatSessionId, row.workGroup);
       // Before anything (the handoff note) runs in it.
       await capImportedChatAccess(imported.chatSessionId, resolvePermissionCeiling({ actor: args.runtimeActor ?? null }));
@@ -75104,6 +75109,7 @@ export function createAgentChatService(args: {
       provider: targetProvider,
       model: targetModel,
       modelId: targetDescriptor.id,
+      ...(targetProvider === "copilot" ? { githubUserId: args.githubUserId } : {}),
       reasoningEffort: targetReasoningEffort,
       fastMode: args.fastMode ?? args.codexFastMode ?? false,
       ...(args.permissionMode ? { permissionMode: args.permissionMode } : {}),
@@ -75315,6 +75321,9 @@ export function createAgentChatService(args: {
     const forkPreset = sameRouteFork && targetDescriptor.id === managed.session.modelId ? managed.session.presetId?.trim() : undefined;
     const forkKey = !forkPreset && targetProvider === sourceProvider
       ? managed.session.credentialId?.trim() : undefined;
+    const forkGithubUserId = targetProvider === "copilot" && !forkPreset && !forkKey
+      ? args.githubUserId ?? (handoffMode === "fork" && sourceProvider === "copilot" ? managed.session.githubUserId : undefined)
+      : undefined;
     const forkInstanceId = sameRouteFork && !forkPreset && !forkKey ? resolveSessionInstance(managed)?.id : undefined;
     if (isAdeCloudComputer()) {
       const refusal = await cloudSubscriptionRefusal(targetProvider, forkPreset ?? "", forkKey ?? "", forkInstanceId);
@@ -75502,6 +75511,7 @@ export function createAgentChatService(args: {
       ...(forkInstanceId ? { instanceId: forkInstanceId } : {}),
       ...(forkPreset ? { presetId: forkPreset } : {}),
       ...(forkKey ? { credentialId: forkKey } : {}),
+      ...(forkGithubUserId != null ? { githubUserId: forkGithubUserId } : {}),
       sessionProfile: managed.session.sessionProfile,
       reasoningEffort: targetReasoningEffort,
       fastMode: handoffFastMode,
@@ -81164,6 +81174,7 @@ export function createAgentChatService(args: {
       laneWorktreePath: string;
       importedAt: number;
       differentLane?: boolean;
+      githubUserId?: number;
       /** The source conversation, when the caller has read it already. */
       envelopes?: AgentChatEventEnvelope[];
       preserveSourceTimestamps?: boolean;
@@ -81282,6 +81293,7 @@ export function createAgentChatService(args: {
         ...automationOrigin(args),
         model: targetModel,
         modelId: options.targetDescriptor.id,
+        ...(options.targetProvider === "copilot" ? { githubUserId: options.githubUserId } : {}),
         ...(args.title?.trim() ? { title: args.title.trim() } : {}),
         // The account choice belongs to the source provider; a replay into
         // another provider's model must not inherit it.
@@ -81584,6 +81596,7 @@ export function createAgentChatService(args: {
     internalOptions?: {
       forceReplay?: boolean;
       differentLane?: boolean;
+      githubUserId?: number;
       preserveSourceTimestamps?: boolean;
       /** The history a recovery read; `replay` gives it to a new conversation instead of the provider's own session. */
       recovery?: { envelopes: AgentChatEventEnvelope[]; replay: boolean };
@@ -81684,6 +81697,7 @@ export function createAgentChatService(args: {
           laneWorktreePath: launchContext.laneWorktreePath,
           importedAt,
           differentLane: internalOptions?.differentLane,
+          githubUserId: internalOptions?.githubUserId,
           ...(recovered ? { envelopes: recovered.envelopes } : {}),
           preserveSourceTimestamps,
         }, reopen);
@@ -81740,6 +81754,7 @@ export function createAgentChatService(args: {
       laneWorktreePath: launchContext.laneWorktreePath,
       importedAt,
       differentLane: internalOptions?.differentLane,
+      githubUserId: internalOptions?.githubUserId,
       ...(recovered ? { envelopes: recovered.envelopes } : {}),
       preserveSourceTimestamps,
     }, reopen));
@@ -88828,7 +88843,7 @@ export function createAgentChatService(args: {
     const persistedSessionId = persistedCopilotSessionId(managed.session.provider, persisted);
     const freshStartChosen = () => copilotFreshStartFor.get(managed) === persistedSessionId;
     const forExistingChat = Boolean(persistedSessionId && !freshStartChosen());
-    const usesCopilotCustomRoute = Boolean(baseEnv.COPILOT_PROVIDER_BASE_URL?.trim());
+    const usesCopilotCustomRoute = Boolean(readEnvCaseInsensitive(baseEnv, "COPILOT_PROVIDER_BASE_URL")?.trim());
     const credentialId = managed.session.credentialId?.trim() || undefined;
     const githubUserId = managed.session.githubUserId;
     const copilotAuth = usesCopilotCustomRoute
@@ -112684,6 +112699,7 @@ export function createAgentChatService(args: {
         cursorRuntimeSetupInterruptRequested.delete(managed);
       }
       managed.session.provider = nextProvider;
+      if (nextProvider !== "copilot") delete managed.session.githubUserId;
       if (descriptor) managed.session.modelId = descriptor.id;
       else delete managed.session.modelId;
       managed.session.model = launchModel;

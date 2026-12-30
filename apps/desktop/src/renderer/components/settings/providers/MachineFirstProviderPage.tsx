@@ -376,7 +376,7 @@ function CopilotMachineProviderBody({ descriptor, ctx }: { descriptor: ProviderD
   const baseSummary = flow.snapshot ? copilotLoginSummary(flow.snapshot) : null;
   const keyHere = keys.saved?.here === true;
   const summary = baseSummary === "Not signed in" && keyHere
-    ? (keys.saved?.rejectedAt ? "Key rejected" : keys.saved?.useWhenSignedOut ? "Copilot token" : "Not signed in")
+    ? (keys.saved?.rejectedAt ? "Token rejected" : keys.saved?.useWhenSignedOut ? "Copilot token" : "Not signed in")
     : baseSummary;
   useEffect(() => {
     if (!summary || !report) return;

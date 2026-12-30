@@ -137,9 +137,9 @@ export type ProviderKeyUse = { useWhenSignedOut?: boolean; useForCloudChats?: bo
 const REJECTED_TEXT = "The provider rejected this API key.";
 
 /** Why the provider refused the key, in a sentence. A host may store only the provider's error code. */
-export function rejectionText(reason: string | null | undefined): string {
+export function rejectionText(reason: string | null | undefined, copilot = false): string {
   const text = reason?.trim() ?? "";
-  return /\s/.test(text) ? text : REJECTED_TEXT;
+  return /\s/.test(text) ? text : copilot ? "GitHub rejected this token." : REJECTED_TEXT;
 }
 
 /** Whether the place has the key an account summary describes. The answer is the host's own, never worked out from the list of computers. */

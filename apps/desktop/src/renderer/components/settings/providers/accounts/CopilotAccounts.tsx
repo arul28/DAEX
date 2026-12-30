@@ -10,7 +10,7 @@
  *   fine-grained `Copilot token` in the unified `#4260` scoped key sheet.
  */
 import { useState } from "react";
-import { ArrowsClockwise, CircleNotch, GithubLogo, Plus, TerminalWindow } from "@phosphor-icons/react";
+import { CircleNotch, GithubLogo, Plus, TerminalWindow, WarningCircle } from "@phosphor-icons/react";
 import { BRAND } from "../../../../../shared/brand";
 import type { OpenProjectBinding, UsageSnapshot } from "../../../../../shared/types";
 import type { CopilotGithubAccountSummary } from "../../../../../shared/types/copilotAccounts";
@@ -32,6 +32,7 @@ import { SignOutHere } from "../computers/SignOutHere";
 import type { ProviderKeyState } from "../keys/useAccountProviderKeys";
 import { signInMachineWords } from "../signInSheetParts";
 import "../signInMethods.css";
+import "./copilotAccounts.css";
 import { AddCopilotAccountDialog } from "./AddCopilotAccountDialog";
 import {
   ApiKeyAccountCard,
@@ -66,7 +67,7 @@ export function CopilotAccounts({
   onChanged,
 }: {
   flow: CopilotAccountsFlow;
-  /** The place's Copilot token. In cloud mode the page draws the saved token itself, below this panel. */
+  /** The place's Copilot token. */
   keys: ProviderKeyState | null;
   mode?: "machine" | "cloud";
   onChanged?: () => void;
@@ -86,7 +87,7 @@ export function CopilotAccounts({
     void flow.reload(true);
     onChanged?.();
   });
-  const suggestion = useKeySuggestion(keys, "copilot", machineId);
+  const suggestion = useKeySuggestion(keys, "copilot", isCloudView ? DAEX_CLOUD_WHERE_KEY : machineId);
 
   const snap = flow.snapshot;
   const accounts = snap?.accounts ?? [];
@@ -111,11 +112,11 @@ export function CopilotAccounts({
 
   const keyHere = keys?.saved?.here === true;
   const environmentKey = keys?.environment[0] ?? null;
-  const patInUse = !isCloudView
-    && !activeOAuth
+  const patInUse = !activeOAuth
     && !unmatchedLocal
     && !unmatchedGh
-    && (keyHere ? Boolean(keys?.saved && providerKeyEligible(keys.saved)) : Boolean(environmentKey));
+    && (isCloudView ? keys?.saved?.useForCloudChats === true
+      : keyHere ? Boolean(keys?.saved && providerKeyEligible(keys.saved)) : Boolean(environmentKey));
 
   const confirmDisconnect = async (account: CopilotGithubAccountSummary) => {
     const isReused = account.source === "github_app";
@@ -134,64 +135,76 @@ export function CopilotAccounts({
     const on = isOn(account);
     const needsReauth = account.state === "needs_reauth";
     const isDefault = activeOAuth?.githubUserId === account.githubUserId;
-    const showUsage = isDefault && !isCloudView;
     // "All computers" never reaches a computer that is kept separate, so the switch can't turn this on.
     const separateOff = keptSeparate && !on && account.where.mode !== "only";
     return (
       <SignInCard
         key={account.githubUserId}
-        layout={showUsage ? "card" : "row"}
         name={`@${account.login}`}
         mask
-        icon={<GithubLogo size={14} aria-hidden />}
+        icon={<GithubLogo size={15} aria-hidden />}
         inUse={isDefault}
         muted={!on}
-        badge={needsReauth ? "Sign-in expired" : !on ? "Off for new chats" : isDefault ? (usable.length > 1 ? "Default" : "New chats") : null}
-        badgeTone={needsReauth ? "warning" : isDefault ? "accent" : "neutral"}
+        badge={needsReauth ? "Sign-in expired" : isDefault ? (usable.length > 1 ? "Default" : "New chats") : null}
+        badgeTone={needsReauth ? "warning" : "accent"}
         tags={(
           <span className="ade-pv-signcard-note">
-            {account.source === "github_app" ? "Connected GitHub" : "GitHub"}
-            {separateOff ? ` · You keep ${where} separate. Use More options to sign in on it only.`
-              : on ? null : needsReauth ? " · Off for new chats" : " · Active chats keep running"}
+            {separateOff ? `You keep ${where} separate. To sign in on it only, use Add account, then More options.`
+              : needsReauth ? "Reconnect to use it in new chats"
+                : !on ? "Off for new chats. Active chats keep running."
+                  : account.source === "github_app" ? `Connected to ${BRAND.NAME}` : "Signed in with GitHub"}
           </span>
         )}
         actions={(
           <>
-            {needsReauth ? (
-              <button type="button" className="kit-btn" data-size="sm" disabled={flow.busy !== null} onClick={() => void flow.startSignIn()}>
-                Reconnect
-              </button>
-            ) : on && !isDefault ? (
+            <span className="ade-cpa-btns">
+              {needsReauth ? (
+                <button
+                  type="button"
+                  className="kit-btn"
+                  data-size="sm"
+                  aria-label={`Reconnect @${account.login}`}
+                  disabled={flow.busy !== null || snap?.copilotAppConfigured === false}
+                  title={snap?.copilotAppConfigured === false ? "GitHub sign-in isn't available yet." : undefined}
+                  onClick={() => void flow.startSignIn()}
+                >
+                  Reconnect
+                </button>
+              ) : on && !isDefault ? (
+                <button
+                  type="button"
+                  className="kit-btn"
+                  data-size="sm"
+                  disabled={flow.busy !== null}
+                  aria-label={`Set @${account.login} as the default for new chats on ${where}`}
+                  onClick={() => void flow.setDefault(account.githubUserId, { isCloud: onCloud })}
+                >
+                  {flow.busy === `default:${account.githubUserId}` ? "Switching…" : "Set default"}
+                </button>
+              ) : null}
               <button
                 type="button"
-                className="kit-btn"
+                className="kit-btn kit-btn-ghost"
                 data-size="sm"
+                aria-label={`Disconnect @${account.login}`}
                 disabled={flow.busy !== null}
-                aria-label={`Set @${account.login} as the default for new chats on ${where}`}
-                onClick={() => void flow.setDefault(account.githubUserId, { isCloud: onCloud })}
+                onClick={() => void confirmDisconnect(account)}
               >
-                {flow.busy === `default:${account.githubUserId}` ? "Switching…" : "Set default"}
+                {flow.busy === `remove:${account.githubUserId}` ? "Disconnecting…" : "Disconnect"}
               </button>
-            ) : null}
-            <button
-              type="button"
-              className="kit-btn kit-btn-ghost"
-              data-size="sm"
-              disabled={flow.busy !== null}
-              onClick={() => void confirmDisconnect(account)}
-            >
-              {flow.busy === `remove:${account.githubUserId}` ? "Disconnecting…" : "Disconnect"}
-            </button>
-            <SettingsToggle
-              checked={on}
-              disabled={flow.busy !== null || !snap?.accountReachable || !targetKey || separateOff}
-              label={`Use @${account.login} for new chats on ${where}`}
-              onChange={(next) => { if (targetKey) void flow.toggleEnabled(account, targetKey, next, knownMachineKeys); }}
-            />
+            </span>
+            <span className="ade-cpa-switch">
+              <SettingsToggle
+                checked={on}
+                disabled={flow.busy !== null || !snap?.accountReachable || !targetKey || separateOff}
+                label={`Use @${account.login} for new chats on ${where}`}
+                onChange={(next) => { if (targetKey) void flow.toggleEnabled(account, targetKey, next, knownMachineKeys); }}
+              />
+            </span>
           </>
         )}
       >
-        {showUsage ? <CopilotUsage snapshot={usageSnapshot} login={account.login} pin={pin} /> : null}
+        {isDefault && !isCloudView ? <CopilotUsage snapshot={usageSnapshot} login={account.login} pin={pin} /> : null}
       </SignInCard>
     );
   };
@@ -199,8 +212,7 @@ export function CopilotAccounts({
   return (
     <>
       <ProviderPanel
-        title={isCloudView ? "GitHub accounts" : "Accounts"}
-        count={(usable.length + (unmatchedLocal || unmatchedGh ? 1 : 0)) || undefined}
+        title="Accounts"
         bodyStyle={{ gap: 12 }}
         actions={(
           <button
@@ -217,11 +229,18 @@ export function CopilotAccounts({
       >
         {flow.loading && !snap ? (
           <span className="ade-pv-signcard-note ade-pv-signin-line">
-            <ArrowsClockwise size={12} className="animate-spin motion-reduce:animate-none" /> Reading accounts…
+            <CircleNotch size={12} weight="bold" className="animate-spin motion-reduce:animate-none" /> Loading accounts…
           </span>
         ) : null}
 
-        {flow.error ? (
+        {/* With nothing listed, an error that can be closed would leave an empty box. */}
+        {flow.error && !snap ? (
+          <div className="ade-cpa-failed" role="alert">
+            <WarningCircle size={15} weight="fill" aria-hidden />
+            <span>{flow.error}</span>
+            <button type="button" className="kit-btn" data-size="sm" disabled={flow.loading} onClick={() => void flow.reload(true)}>Try again</button>
+          </div>
+        ) : flow.error ? (
           <Banner
             layout="inline"
             model={{
@@ -256,129 +275,93 @@ export function CopilotAccounts({
           </div>
         ) : null}
 
-        {/* 1-click reuse of connected DAEX for GitHub account — zero extra modal */}
-        {snap?.reusableGithubApp ? (
-          <SignInCard
-            layout="row"
-            name={`@${snap.reusableGithubApp.login}`}
-            mask
-            icon={<GithubLogo size={14} aria-hidden />}
-            tags={<span className="ade-pv-signcard-note">Connected GitHub · Ready for all computers and {BRAND.CLOUD_NAME}</span>}
-            actions={(
-              <button
-                type="button"
-                className="kit-btn"
-                data-size="sm"
-                data-tone="accent"
-                disabled={flow.busy !== null}
-                onClick={() => void flow.reuseGithub()}
-              >
-                {flow.busy === "reuse" ? "Enabling…" : "Use connected GitHub"}
-              </button>
-            )}
+        {keys?.error ? (
+          <Banner
+            layout="inline"
+            model={{
+              id: "copilot-key-read",
+              tone: "warning",
+              title: keys.error,
+              actions: [isCloudView && (keys.cloudReplacementId || keys.personalCloudAccess)
+                ? { label: "Cloud token settings", variant: "secondary", onClick: keySheet.replace }
+                : { label: "Try again", variant: "secondary", onClick: () => void keys.reload() }],
+            }}
           />
         ) : null}
 
-        {accounts.map(accountCard)}
-
-        {/* Local-only `copilot login` */}
-        {unmatchedLocal ? (
-          <SignInCard
-            layout={!activeOAuth ? "card" : "row"}
-            name={`@${unmatchedLocal}`}
-            mask
-            icon={<TerminalWindow size={14} aria-hidden />}
-            inUse={!activeOAuth}
-            badge={!activeOAuth ? "New chats" : null}
-            tags={(
-              <>
-                <span className="kit-tag">This computer only</span>
-                <span className="ade-pv-signcard-note">Signed in with Copilot CLI</span>
-              </>
-            )}
-            actions={(
-              <SignOutHere
-                provider="copilot"
-                label="GitHub Copilot"
-                onDone={() => {
-                  void flow.reload(true);
-                  onChanged?.();
-                }}
-              />
-            )}
-          >
-            {!activeOAuth ? <CopilotUsage snapshot={usageSnapshot} login={unmatchedLocal} pin={pin} /> : null}
-          </SignInCard>
-        ) : null}
-
-        {/* Local-only `gh auth` fallback. No sign-out: git and gh on that computer use this login too. */}
-        {unmatchedGh ? (
-          <SignInCard
-            layout="card"
-            name={`@${unmatchedGh}`}
-            mask
-            icon={<TerminalWindow size={14} aria-hidden />}
-            inUse
-            badge="New chats"
-            tags={(
-              <>
-                <span className="kit-tag">This computer only</span>
-                <span className="ade-pv-signcard-note">Signed in with GitHub CLI (gh)</span>
-              </>
-            )}
-          >
-            <CopilotUsage snapshot={usageSnapshot} login={unmatchedGh} pin={pin} />
-          </SignInCard>
-        ) : null}
-
-        {/* Compact single-row Copilot token (machine view) */}
-        {!isCloudView && keys ? (
-          <>
-            {keys.error ? (
-              <Banner
-                layout="inline"
-                model={{
-                  id: "copilot-key-read",
-                  tone: "warning",
-                  title: keys.error,
-                  actions: [{ label: "Try again", variant: "secondary", onClick: () => void keys.reload() }],
-                }}
-              />
-            ) : null}
-            <ApiKeyAccountCard
-              keys={keys}
-              inUse={patInUse}
-              onSelect={null}
-              onManage={keySheet.open}
-              onReplace={keySheet.replace}
-              note="Uses your Copilot plan"
+        <div className="ade-cpa-list">
+          {/* One click: the GitHub account that is already connected to DAEX. */}
+          {snap?.reusableGithubApp ? (
+            <SignInCard
+              name={`@${snap.reusableGithubApp.login}`}
+              mask
+              icon={<GithubLogo size={15} aria-hidden />}
+              tags={<span className="ade-pv-signcard-note">Connected to {BRAND.NAME}, not used for Copilot yet</span>}
+              actions={(
+                <button type="button" className="kit-btn" data-size="sm" disabled={flow.busy !== null} onClick={() => void flow.reuseGithub()}>
+                  {flow.busy === "reuse" ? "Adding…" : "Use for Copilot"}
+                </button>
+              )}
             />
-            {suggestion.shown ? (
-              <ApiKeySuggestionCard
-                keys={keys}
-                onDismiss={suggestion.dismiss}
-                placeName={where}
-                onManage={keySheet.open}
-              />
-            ) : null}
-            {!keyHere && !keys.loading && environmentKey ? (
-              <EnvironmentKeyCard
-                name="Copilot token"
-                envVar={environmentKey.envVar ?? "COPILOT_GITHUB_TOKEN"}
-                tail={environmentKey.maskedTail ?? null}
-                inUse={patInUse}
-              />
-            ) : null}
-            <ExtraKeyCards keys={keys} placeName={where} onChanged={onChanged} />
-          </>
-        ) : null}
+          ) : null}
 
-        {/* Empty state */}
-        {!flow.loading && accounts.length === 0 && !snap?.reusableGithubApp && !unmatchedLocal && !unmatchedGh && !keyHere ? (
+          {accounts.map(accountCard)}
+
+          {/* A local login. `gh` has no sign-out: git and gh on that computer use it too. */}
+          {unmatchedLocal || unmatchedGh ? (
+            <SignInCard
+              name={`@${unmatchedLocal ?? unmatchedGh}`}
+              mask
+              icon={<TerminalWindow size={15} aria-hidden />}
+              inUse={!activeOAuth}
+              badge={!activeOAuth ? "New chats" : null}
+              tags={<span className="ade-pv-signcard-note">{unmatchedLocal ? "Copilot CLI" : "GitHub CLI"} sign-in, only on {where}</span>}
+              actions={unmatchedLocal ? (
+                <SignOutHere
+                  provider="copilot"
+                  label="GitHub Copilot"
+                  onDone={() => {
+                    void flow.reload(true);
+                    onChanged?.();
+                  }}
+                />
+              ) : null}
+            >
+              {!activeOAuth ? <CopilotUsage snapshot={usageSnapshot} login={unmatchedLocal ?? unmatchedGh} pin={pin} /> : null}
+            </SignInCard>
+          ) : null}
+
+          {keys ? (
+            <>
+              <ApiKeyAccountCard
+                keys={keys}
+                inUse={patInUse}
+                onSelect={null}
+                onManage={keySheet.open}
+                onReplace={keySheet.replace}
+                note={activeOAuth || unmatchedLocal || unmatchedGh ? "Used when no GitHub account is on" : "Uses your Copilot plan"}
+              />
+              {suggestion.shown ? (
+                <ApiKeySuggestionCard keys={keys} onDismiss={suggestion.dismiss} placeName={where} onManage={keySheet.open} />
+              ) : null}
+              {!isCloudView && !keyHere && !keys.loading && environmentKey ? (
+                <EnvironmentKeyCard
+                  name="Copilot token"
+                  envVar={environmentKey.envVar ?? "COPILOT_GITHUB_TOKEN"}
+                  tail={environmentKey.maskedTail ?? null}
+                  inUse={patInUse}
+                />
+              ) : null}
+              {isCloudView ? null : <ExtraKeyCards keys={keys} placeName={where} onChanged={onChanged} />}
+            </>
+          ) : null}
+        </div>
+
+        {/* Nothing to list. An error above already says why, so it stands alone. */}
+        {snap && !flow.error && !flow.signingIn && accounts.length === 0 && !snap.reusableGithubApp && !unmatchedLocal && !unmatchedGh && !keyHere ? (
           <p className="ade-pv-signcard-note">
-            {isCloudView
-              ? `Add an account once to use Copilot across your computers and ${BRAND.CLOUD_NAME}.`
-              : `Add an account to use Copilot on ${where} and ${BRAND.CLOUD_NAME}.`}
+            {!snap.accountReachable ? `Sign in to ${BRAND.NAME} to add a GitHub account.`
+              : `No accounts yet. Add one to use Copilot on ${isCloudView ? "your computers" : where} and ${BRAND.CLOUD_NAME}.`}
           </p>
         ) : null}
       </ProviderPanel>
@@ -387,7 +370,7 @@ export function CopilotAccounts({
         <AddCopilotAccountDialog
           snapshot={snap}
           keys={keys}
-          tokenBlocked={inCloudLane && !keyHere ? `Add a token under GitHub accounts on ${BRAND.CLOUD_NAME}. Every cloud computer shares it.`
+          tokenBlocked={inCloudLane && !keyHere ? `Add a token under Accounts on ${BRAND.CLOUD_NAME}. Every cloud computer shares it.`
             : keys?.error ? "Couldn't check for a saved token. Close this and try again." : null}
           deviceWhere={isCloudView ? null : where}
           onReuse={() => void flow.reuseGithub()}

@@ -750,8 +750,9 @@ export function createGithubService(host: GithubServiceHost) {
       notifyAppUserAuthChanged();
     },
   });
-  if (getAccountAccessToken && getAccountDirectoryBaseUrl) {
+  if (getAccountAccessToken && getAccountDirectoryBaseUrl && getAccountUserId) {
     configureCopilotAccountAuth({
+      getAccountUserId,
       getBaseUrl: getAccountDirectoryBaseUrl,
       getBearerToken: getAccountAccessToken,
       getMachineKey: () => readLocalMachineKey(),

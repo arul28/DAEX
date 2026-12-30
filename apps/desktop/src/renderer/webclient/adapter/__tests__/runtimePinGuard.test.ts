@@ -141,6 +141,24 @@ describe("provider settings pin routing", () => {
   const update = { patch: { claudeKeepChatHistory: true } };
   const claude = { provider: "claude" } as const;
 
+  it("uses Cloud scope for Cloud hosts and refuses an unresolved environment without querying the directory", async () => {
+    const { infra } = namespaceFixture();
+    Object.assign(infra.client, { listEnvironments: async () => [{ envId: "cloud-env", hostDeviceId: "device-2" }] });
+    const copilotGithubRequest = vi.fn(async () => ({ status: 200, body: { accounts: [] } }));
+    const { ai } = createMiscNamespaces(infra, {
+      copilotGithubRequest,
+      getSnapshot: () => ({ machines: [
+        { deviceId: "device-2", machineKey: "active", isCloud: true },
+        { machineKey: "resting", cloud: { state: "sleeping", stateAt: 1 } },
+      ] } as never),
+    });
+    for (const target of ["cloud-env", "cloud-saved:resting", ADE_CLOUD_MACHINE_ID]) {
+      await ai.copilotAccountsList!({}, remotePin(target, OWN_PROJECT));
+    }
+    await expect(ai.copilotAccountsList!({}, remotePin("unknown", OWN_PROJECT))).rejects.toMatchObject({ code: "host_unavailable" });
+    expect(copilotGithubRequest.mock.calls).toEqual(Array(3).fill([{ method: "GET", path: "/github/copilot/accounts?isCloud=1" }]));
+  });
+
   it("scopes Copilot fallback reads to the pinned directory key even when its runtime is unavailable", async () => {
     const { infra } = namespaceFixture();
     Object.assign(infra.client, { listEnvironments: async () => [{ envId: OWN_ENV, hostDeviceId: "device-1" }] });

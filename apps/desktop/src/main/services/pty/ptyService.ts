@@ -307,7 +307,7 @@ import {
 import { summarizeTerminalSession } from "../../utils/sessionSummary";
 import { isSelfHostedModelRef, openCodeCliModelRef } from "../chat/selfHostedModel";
 import { derivePreviewFromChunk, type PreviewCursorState } from "../../utils/terminalPreview";
-import { claudeConfigHome, codexConfigHome, copilotConfigHome, factoryConfigHome, grokConfigHome, kimiCodeConfigHome, withoutCopilotTokens } from "../shared/providerConfigHomes";
+import { claudeConfigHome, codexConfigHome, copilotConfigHome, factoryConfigHome, grokConfigHome, kimiCodeConfigHome, readEnvCaseInsensitive, withoutCopilotTokens } from "../shared/providerConfigHomes";
 import { checkKimiWindowsPrerequisites } from "../ai/acpExecutables";
 import {
   PINNED_CLI_PROVIDERS,
@@ -11857,7 +11857,7 @@ export function createPtyService({
         const gateProvider = tracked && !signInRelaunch && pinnedCliProvider && isTrackedAgentCliToolType(toolTypeHint)
           ? providerFromTool(toolTypeHint)
           : null;
-        const copilotCustomRoute = toolTypeHint === "copilot" && Boolean(launchEnv.COPILOT_PROVIDER_BASE_URL?.trim());
+        const copilotCustomRoute = toolTypeHint === "copilot" && Boolean(readEnvCaseInsensitive(launchEnv, "COPILOT_PROVIDER_BASE_URL")?.trim());
         const launchBringsOwnSignIn = Boolean(
           copilotCustomRoute
           || runtimeLaunchPresetId
@@ -11946,25 +11946,25 @@ export function createPtyService({
         let spawnEnv = isClaudeTrackedCliToolType(toolTypeHint) && claudeRootRuleApplies(launchEnv) && rootFullAccessAllowed()
           ? { ...launchEnv, IS_SANDBOX: "1" }
           : launchEnv;
-        if (copilotCustomRoute) {
+        if (toolTypeHint === "copilot") {
+          // Start clean even if the account lookup or token exchange fails.
           spawnEnv = withoutCopilotTokens(launchEnv);
-        } else if (toolTypeHint === "copilot") {
-          spawnEnv = withCopilotCarriedEnv(launchEnv);
-        }
-        if (toolTypeHint === "copilot" && !copilotCustomRoute && !spawnEnv.COPILOT_GITHUB_TOKEN?.trim()) {
-          try {
-            const { resolveCopilotSessionAuth } = await import("../ai/copilotAccountAuth");
-            const copilotAuth = await resolveCopilotSessionAuth({ env: spawnEnv });
-            if (copilotAuth.kind === "oauth") {
-              const { accessToken } = await copilotAuth.acquireToken();
-              spawnEnv = { ...spawnEnv, COPILOT_GITHUB_TOKEN: accessToken };
-            } else if (copilotAuth.kind === "pat") {
-              spawnEnv = { ...spawnEnv, COPILOT_GITHUB_TOKEN: copilotAuth.token };
+          if (!copilotCustomRoute) {
+            try {
+              const { resolveCopilotSessionAuth } = await import("../ai/copilotAccountAuth");
+              const copilotAuth = readEnvCaseInsensitive(launchEnv, "COPILOT_GITHUB_TOKEN")?.trim()
+                ? { kind: "local" as const }
+                : await resolveCopilotSessionAuth({ env: launchEnv, forExistingChat: false });
+              if (copilotAuth.kind === "local") {
+                spawnEnv = withCopilotCarriedEnv(launchEnv);
+              } else if (copilotAuth.kind === "oauth") {
+                spawnEnv.COPILOT_GITHUB_TOKEN = (await copilotAuth.acquireToken()).accessToken;
+              } else if (copilotAuth.kind === "pat") {
+                spawnEnv.COPILOT_GITHUB_TOKEN = copilotAuth.token;
+              }
+            } catch {
+              logger.warn("pty.copilot_account_auth_failed", { sessionId });
             }
-          } catch (error) {
-            logger.warn("pty.copilot_account_auth_failed", {
-              err: error instanceof Error ? error.message : String(error),
-            });
           }
         }
         const opts: IWindowsPtyForkOptions = {

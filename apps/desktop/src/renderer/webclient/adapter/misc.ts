@@ -95,6 +95,7 @@ import { assertProjectCtoScout } from "../../../main/services/bots/botRegistryWr
 import { codedError, parseCodedErrorMessage } from "../../../shared/codedError";
 import { UnsupportedRemoteCommandError } from "./infra/commandCaller";
 import { DEFAULT_API_CREDENTIAL_ID, isAntigravityKeyProvider, type AccountProviderKeySummary, type ApiCredentialRemoveResult, type ApiCredentialStoreArgs, type ApiCredentialSummary } from "../../../shared/types/apiCredentials";
+import { isAdeCloudTargetId } from "../../../shared/adeCloud/binding";
 import { savedChatsMachineKey } from "../../../shared/cloudSavedChats";
 import { assertWebMachinePinRoutable, assertWebRuntimePinRoutable, guardPinnedMembers, resolveWebPinScope, type RuntimePinArg, type RuntimePinScope } from "./runtimePinGuard";
 import type { ExportHistoryArgs, ExportHistoryResult, ListOperationsArgs, OperationRecord } from "../../../shared/types/git";
@@ -888,14 +889,19 @@ export function createMiscNamespaces(
         const target = pin.kind === "remote" ? pin.targetId : status.selectedEnvId;
         const savedKey = target && savedChatsMachineKey(target);
         let deviceId = target === status.selectedEnvId ? status.hostDeviceId : null;
-        if (target && !savedKey && !deviceId) {
+        if (target && !isAdeCloudTargetId(target) && !savedKey && !deviceId) {
           const environments = await client.listEnvironments();
           deviceId = environments.find(entry => entry.envId === target)?.hostDeviceId ?? null;
         }
-        const machineKey = savedKey || (deviceId && accountClient.getSnapshot().machines
-          .find(machine => machine.deviceId === deviceId)?.machineKey) || target;
-        if (!machineKey) throw codedError("Could not identify the selected computer.", "host_unavailable");
-        query = "?machineKey=" + encodeURIComponent(machineKey);
+        const machine = accountClient.getSnapshot().machines.find(entry =>
+          savedKey ? entry.machineKey === savedKey : deviceId && entry.deviceId === deviceId);
+        const cloud = isAdeCloudTargetId(target) || machine?.cloud != null
+          || (machine && "isCloud" in machine && machine.isCloud === true);
+        if (!cloud) {
+          const machineKey = savedKey || machine?.machineKey;
+          if (!machineKey) throw codedError("Could not identify the selected computer.", "host_unavailable");
+          query = "?machineKey=" + encodeURIComponent(machineKey);
+        }
       }
       const response = await accountClient.copilotGithubRequest({
         method: "GET",

@@ -726,6 +726,7 @@ struct AccountProviderApiKeyCard: View {
   let onManage: () -> Void
 
   private var isRejected: Bool { summary.isRejected }
+  private var isToken: Bool { summary.provider == "copilot" }
   /// This computer's own key; the account holds another one.
   private var isLocalKey: Bool { summary.localDiffers == true }
   private var isActive: Bool { !isRejected && activeBadge != nil }
@@ -761,9 +762,9 @@ struct AccountProviderApiKeyCard: View {
             ProgressView().controlSize(.mini)
           }
         }
-        ProviderAccountDetailLine(text: "API key · \(isLocalKey ? "Only this computer" : whereLabel)") {
+        ProviderAccountDetailLine(text: "\(isToken ? "" : "API key · ")\(isLocalKey ? "Only this computer" : whereLabel)") {
           if isRejected {
-            ADEKitTag(text: "Key rejected", tone: .crit, keepsCase: true)
+            ADEKitTag(text: isToken ? "Token rejected" : "Key rejected", tone: .crit, keepsCase: true)
           } else if let activeBadge {
             ADEKitTag(text: activeBadge, tone: .accent, keepsCase: true)
           } else if isManualOnly {
@@ -771,7 +772,7 @@ struct AccountProviderApiKeyCard: View {
           }
         }
         if isLocalKey {
-          Text("Your account has a different key.")
+          Text("Your account has a different \(isToken ? "token" : "key").")
             .font(.system(size: 12))
             .foregroundStyle(ADEColor.textMuted)
             .fixedSize(horizontal: false, vertical: true)
@@ -2034,7 +2035,7 @@ struct CopilotAccountsSection: View {
     if usable.count > 1 { return "\(usable.count) accounts" }
     if let first = usable.first { return "@\(first.login)" }
     if let key = tokenSummary, key.availableHere {
-      return key.isRejected ? "Key rejected" : (key.useWhenSignedOut ? "Copilot token" : "Not signed in")
+      return key.isRejected ? "Token rejected" : (key.useWhenSignedOut ? "Copilot token" : "Not signed in")
     }
     if copilotStore.accounts.contains(where: { $0.needsReauth }) { return "Sign-in expired" }
     return "Not signed in"
@@ -2066,6 +2067,11 @@ struct CopilotAccountsSection: View {
     }
   }
 
+  private func loadAccounts() async {
+    await copilotStore.load(machineKey: onCloud ? nil : machineKey, isCloud: onCloud)
+    if !onCloud { await copilotStore.loadMachineDefault(using: host) }
+  }
+
   private func connect(ephemeral: Bool) {
     Task {
       if await copilotStore.connect(ephemeralSession: ephemeral) {
@@ -2089,10 +2095,7 @@ struct CopilotAccountsSection: View {
   var body: some View {
     VStack(alignment: .leading, spacing: ADEKit.sectionGap) {
       ADESettingsSection(
-        isCloudOverview ? "GitHub accounts" : "Accounts",
-        hint: isCloudOverview
-          ? "One GitHub sign-in works across your computers and \(Brand.cloudName)."
-          : "GitHub accounts shared across your computers and \(Brand.cloudName).",
+        "Accounts",
         symbol: "person.2.fill",
         tint: .accent,
         trailing: {
@@ -2110,20 +2113,26 @@ struct CopilotAccountsSection: View {
         }
       ) {
         if let error = copilotStore.errorMessage {
-          ADESettingsNotice(message: error, tone: .crit, dismiss: { copilotStore.errorMessage = nil })
+          if copilotStore.loaded {
+            ADESettingsNotice(message: error, tone: .crit, dismiss: { copilotStore.errorMessage = nil })
+          } else {
+            // Nothing is listed yet, so the way on is to read again, not to hide this.
+            ADESettingsNotice(message: error, tone: .crit, actionTitle: "Try again", action: { Task { await loadAccounts() } })
+          }
         }
         ADESettingsRows {
           if copilotStore.loading && !copilotStore.loaded {
-            ADESettingsLoadingRow(title: "Checking GitHub accounts…")
+            ADESettingsLoadingRow(title: "Loading accounts…")
           }
           if let reusable = copilotStore.reusableGithubApp {
             ADESettingsRow(
               title: streamerMode ? "@••••" : "@\(reusable.login)",
-              hint: "Connected in Settings › GitHub · Ready for all computers and \(Brand.cloudName)"
+              hint: "Connected to \(Brand.name), not used for Copilot yet"
             ) {
-              Button("Use connected GitHub") { reuse(reusable) }
-              .buttonStyle(ADEKitButtonStyle(prominent: true))
-              .disabled(copilotStore.busy)
+              Button("Use") { reuse(reusable) }
+                .buttonStyle(ADEKitButtonStyle())
+                .disabled(copilotStore.busy)
+                .accessibilityLabel("Use for Copilot")
             }
           }
           ForEach(copilotStore.accounts) { account in
@@ -2131,8 +2140,8 @@ struct CopilotAccountsSection: View {
           }
           if copilotStore.loaded, copilotStore.accounts.isEmpty, copilotStore.reusableGithubApp == nil {
             ADESettingsRow(
-              title: "No GitHub account connected",
-              hint: "Add an account once to use Copilot across your computers and \(Brand.cloudName)."
+              title: "No accounts yet",
+              hint: "Add one to use Copilot on your computers and \(Brand.cloudName)."
             ) { EmptyView() }
           }
         }
@@ -2149,11 +2158,7 @@ struct CopilotAccountsSection: View {
     }
     .adeToast($toast)
     .task(id: loadToken) {
-      await copilotStore.load(
-        machineKey: onCloud ? nil : machineKey,
-        isCloud: onCloud
-      )
-      if !onCloud { await copilotStore.loadMachineDefault(using: host) }
+      await loadAccounts()
       if let host { await apiKeys.load(using: host) }
       onSummaryChange?(activeSummaryLine)
     }
@@ -2229,8 +2234,9 @@ struct CopilotAccountsSection: View {
     let separateOff = !on && !onCloud && account.whereScope.needsExplicitName(for: machineKey, in: machineOptions)
     let detail = separateOff
       ? "Off here. You keep \(machineName) separate."
-      : !on ? "Off for new chats · Active chats keep running"
-      : account.isReusedGithubApp ? "Connected GitHub" : "GitHub"
+      : account.needsReauth ? "Reconnect to use it in new chats"
+      : !on ? "Off for new chats. Active chats keep running."
+      : account.isReusedGithubApp ? "Connected to \(Brand.name)" : "Signed in with GitHub"
 
     return VStack(alignment: .leading, spacing: 10) {
       HStack(spacing: 12) {
@@ -2238,7 +2244,10 @@ struct CopilotAccountsSection: View {
           Text(name)
             .font(.system(size: 15))
             .foregroundStyle(on ? ADEColor.textPrimary : ADEColor.textSecondary)
-            .lineLimit(1)
+            // Two long names can differ only at the end, so a name wraps before it is cut.
+            .lineLimit(2)
+            .truncationMode(.middle)
+            .fixedSize(horizontal: false, vertical: true)
           ProviderAccountDetailLine(text: detail) {
             if account.needsReauth {
               ADEKitTag(text: "Sign-in expired", tone: .warn)
@@ -2269,16 +2278,23 @@ struct CopilotAccountsSection: View {
         .tint(ADEColor.accent)
         .disabled(copilotStore.busy || targetKey == nil || separateOff)
       }
-      HStack(spacing: 8) {
+      HStack(spacing: 14) {
         if account.needsReauth {
           Button("Reconnect") { connect(ephemeral: false) }
-            .buttonStyle(ADEKitButtonStyle(prominent: true))
+            .buttonStyle(ADEKitButtonStyle())
+            .disabled(!copilotStore.copilotAppConfigured)
         } else if on, !isDefault, canSetDefault {
           Button("Set default") { setDefault(account) }
             .buttonStyle(ADEKitButtonStyle())
         }
-        Button("Disconnect") { disconnectCandidate = account }
-          .buttonStyle(ADEKitButtonStyle())
+        Button { disconnectCandidate = account } label: {
+          Text("Disconnect")
+            .font(.system(size: 13, weight: .medium))
+            .foregroundStyle(ADEColor.textSecondary)
+            .frame(minHeight: 30)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
       }
       .disabled(copilotStore.busy)
     }
@@ -2330,7 +2346,7 @@ struct CopilotAccountsSection: View {
           summary: summary,
           whereLabel: whereLabel,
           activeBadge: nil,
-          statusNote: "Uses your Copilot plan.",
+          statusNote: usable.isEmpty ? "Uses your Copilot plan." : "Used when no GitHub account is on.",
           canSelect: false,
           busy: apiKeys.busy,
           canManage: true,
@@ -2398,7 +2414,7 @@ private struct CopilotAddAccountSheet: View {
             row(
               .reuse,
               title: "Use connected GitHub (\(streamerMode ? "@••••" : "@\(reusableLogin)"))",
-              hint: "1-click. Already connected to \(Brand.name), and works on all computers and \(Brand.cloudName).",
+              hint: "Already connected to \(Brand.name). No new sign-in.",
               symbol: "checkmark.circle.fill",
               tint: .green
             )
@@ -2406,8 +2422,8 @@ private struct CopilotAddAccountSheet: View {
           row(
             .github,
             title: "Sign in with GitHub",
-            tag: "Recommended",
-            hint: "1-click sign-in that syncs across all computers and \(Brand.cloudName). Uses your GitHub Copilot plan.",
+            tag: reusableLogin == nil ? "Recommended" : nil,
+            hint: "Uses your Copilot plan on all computers and \(Brand.cloudName).",
             symbol: "person.crop.circle.badge.plus",
             tint: .accent,
             blocked: signInBlocked
@@ -2418,7 +2434,7 @@ private struct CopilotAddAccountSheet: View {
             tag: tokenSaved ? "Saved" : nil,
             hint: tokenSaved
               ? "Manage, test or replace your Copilot token."
-              : "GitHub token (Copilot Requests permission only). Uses your GitHub Copilot plan and can sync to all computers and \(Brand.cloudName).",
+              : "Needs only the Copilot Requests permission.",
             symbol: "key.fill",
             tint: .amber,
             blocked: tokenBlocked
@@ -2450,14 +2466,16 @@ private struct CopilotAddAccountSheet: View {
     tint: ADESettingsTint,
     blocked: String? = nil
   ) -> some View {
-    Button { onPick(way) } label: {
+    Button { if blocked == nil { onPick(way) } } label: {
       HStack(spacing: 12) {
         ADESettingsIconTile(symbol: symbol, tint: blocked == nil ? tint : .slate, size: 32)
+          .opacity(blocked == nil ? 1 : 0.5)
         VStack(alignment: .leading, spacing: 3) {
           ViewThatFits(in: .horizontal) {
             HStack(spacing: 8) { heading(title, tag: tag) }
             VStack(alignment: .leading, spacing: 4) { heading(title, tag: tag) }
           }
+          .opacity(blocked == nil ? 1 : 0.5)
           Text(blocked ?? hint)
             .font(.system(size: 12.5))
             .foregroundStyle(ADEColor.textSecondary)
@@ -2478,7 +2496,7 @@ private struct CopilotAddAccountSheet: View {
       .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
       .contentShape(Rectangle())
     }
-    .buttonStyle(ADEKitRowButtonStyle())
+    .buttonStyle(ADEKitRowButtonStyle(dimsWhenDisabled: false))
     .disabled(blocked != nil)
   }
 

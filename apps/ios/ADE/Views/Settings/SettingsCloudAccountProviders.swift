@@ -142,7 +142,7 @@ func cloudApiKeyCardState(
   return (
     "New chats",
     isCopilot
-      ? "Used for new Cloud chats when no GitHub account is on. Uses your GitHub Copilot plan."
+      ? "Used when no GitHub account is on. Uses your Copilot plan."
       : isAntigravity
         ? "Used for new Cloud chats instead of a Google sign-in. Billed to your Gemini API account."
         : "Used for new Cloud chats instead of a subscription sign-in. Billed to your API account."
@@ -261,13 +261,13 @@ struct SettingsCloudNativeApiKeySection: View {
     providerId == "copilot" ? "Copilot token" : "Cloud API key"
   }
 
-  static func hint(for providerId: String) -> String {
-    providerId == "copilot" ? "One fine-grained token for all your cloud computers." : "One key for all your cloud computers."
+  static func hint(for providerId: String) -> String? {
+    providerId == "copilot" ? nil : "One key for all your cloud computers."
   }
 
   private var isCopilot: Bool { providerId == "copilot" }
   private var sectionTitle: String { Self.title(for: providerId) }
-  private var sectionHint: String { Self.hint(for: providerId) }
+  private var sectionHint: String? { Self.hint(for: providerId) }
 
   @ViewBuilder
   private func unifiedSection(_ nativeProvider: NativeApiKeyProvider, host: ProviderAccountsHost) -> some View {
@@ -333,7 +333,7 @@ struct SettingsCloudNativeApiKeySection: View {
           ADESettingsRow(
             title: "No \(nativeProvider.keyName)",
             hint: isCopilot
-              ? "New Cloud chats use a Copilot token by default only when you turn that on."
+              ? "Optional. Used when no GitHub account is on."
               : "New Cloud chats use a key by default only when you turn that on."
           ) {
             Button(isCopilot ? "Add token" : "Add API key") { keySheetMode = .add }
@@ -341,7 +341,7 @@ struct SettingsCloudNativeApiKeySection: View {
               .disabled(apiKeys.busy)
           }
         } else if apiKeys.keyReadError(for: nativeProvider) == nil {
-          ADESettingsRow(title: "Saved API key status unknown") {
+          ADESettingsRow(title: isCopilot ? "Couldn't check your saved token" : "Saved API key status unknown") {
             Button("Check again") { Task { await apiKeys.load(using: host) } }
               .buttonStyle(ADEKitButtonStyle())
           }
@@ -890,8 +890,8 @@ private struct SettingsCloudProviderRow: View {
     }
     if isCopilot {
       return saved
-        ? "Saved to your account. Used when no GitHub account is on. Uses your GitHub Copilot plan."
-        : "Optional fine-grained token (Copilot Requests permission only). Uses your GitHub Copilot plan."
+        ? "Used when no GitHub account is on. Uses your Copilot plan."
+        : "Optional. Used when no GitHub account is on."
     }
     if perComputer { return "Not shared. Sign in on each cloud computer" }
     if hasConnection { return "Uses the API connections you share with \(Brand.cloudName). OpenRouter is optional." }

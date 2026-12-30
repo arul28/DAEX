@@ -5834,7 +5834,7 @@ export function providerSupportsCrossMachineHandoffFork(provider: string | null 
     && (CROSS_MACHINE_HANDOFF_FORK_PROVIDERS as readonly string[]).includes(provider);
 }
 
-export type AgentChatHandoffArgs = Pick<AgentChatCreateArgs, "automationId" | "automationRunId" | "surface"> & {
+export type AgentChatHandoffArgs = Pick<AgentChatCreateArgs, "automationId" | "automationRunId" | "surface" | "githubUserId"> & {
   sourceSessionId: string;
   targetModelId: ModelId;
   mode?: "brief" | "fork";

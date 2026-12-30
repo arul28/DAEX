@@ -1,5 +1,5 @@
 import {
-  AgentChatEventEnvelope,
+  type AgentChatEventEnvelope,
   createService,
   flushAllQueuedTranscriptWrites,
   fs,
@@ -8,6 +8,7 @@ import {
   path,
   readPersistedChatState,
   writePersistedChatState,
+  writeTestTranscriptEnvelopes,
   tmpHomeRoot,
   tmpRoot,
   waitFor,
@@ -65,6 +66,39 @@ async function openCopilotChat(
 }
 
 describe("copilot chat runtime", () => {
+  it("pins the chosen account on handoff to Copilot, inherits it on fork and drops it on switch away", async () => {
+    const events: AgentChatEventEnvelope[] = [];
+    const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+    const auth = await import("../ai/copilotAccountAuth");
+    const resolve = vi.spyOn(auth, "resolveCopilotSessionAuth").mockImplementation(async options => options?.githubUserId === 42
+      ? { kind: "oauth", githubUserId: 42, login: "work", source: "copilot_app",
+          acquireToken: async () => ({ accessToken: "test", expiresInSec: 7200 }) }
+      : { kind: "none" });
+    try {
+      const source = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.5", modelId: "openai/gpt-5.5" });
+      writeTestTranscriptEnvelopes(source.id, [
+        { sessionId: source.id, timestamp: "2026-07-10T11:01:00Z", event: { type: "user_message", messageId: "m1", text: "Study the route.", turnId: "t1" } },
+        { sessionId: source.id, timestamp: "2026-07-10T11:01:01Z", event: { type: "done", turnId: "t1", status: "completed" } },
+      ] as AgentChatEventEnvelope[]);
+      const { session } = await service.handoffSession({
+        sourceSessionId: source.id, mode: "fork", targetModelId: "github-copilot/auto", githubUserId: 42,
+      });
+      expect(session.githubUserId).toBe(42);
+      await service.sendMessage({ sessionId: session.id, text: "Continue." });
+      await waitFor(() => events.some(e => e.sessionId === session.id && e.event.type === "done"));
+      expect(readPersistedChatState(session.id)?.githubUserId).toBe(42);
+      const fork = await service.handoffSession({ sourceSessionId: session.id, mode: "fork", targetModelId: "github-copilot/auto" });
+      expect(fork.session.githubUserId).toBe(42);
+      expect(readPersistedChatState(fork.session.id)?.githubUserId).toBe(42);
+      const outgoing = await service.updateSession({ sessionId: session.id, modelId: "openai/gpt-5.5" });
+      expect(outgoing.githubUserId).toBeUndefined();
+      expect(readPersistedChatState(session.id)?.githubUserId).toBeUndefined();
+      expect((await service.getSessionSummary(session.id))?.githubUserId).toBeUndefined();
+    } finally {
+      resolve.mockRestore();
+    }
+  });
+
   async function openAutoSwitch() {
     const { harness: { service }, session: { id: sessionId }, events } = await openCopilotChat("ask");
     const { bridge } = mockState.copilotPooled;

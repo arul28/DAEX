@@ -150,6 +150,9 @@ function SharedKeySheet({ keys, placeName, defaultWhere, startReplacing = false,
   const id = useId();
   const scopes = useIntegrationScopes({ enabled: keys.sharing });
   const { spec, saved, place, provider } = keys;
+  /** What a person calls it: GitHub gives out a token, the others a key. */
+  const word = provider === "copilot" ? "token" : "key";
+  const Word = provider === "copilot" ? "Token" : "Key";
   // The sheet keeps what was saved when it opened: a reload under it must not move the fields.
   const [existing] = useState(saved);
   const [initialWhere] = useState<WhereScope | null>(() => {
@@ -187,7 +190,7 @@ function SharedKeySheet({ keys, placeName, defaultWhere, startReplacing = false,
   // The setting is saved with the account's key. A key that is only on one computer has nowhere to keep it.
   const automaticLocked = keys.cloudOnly ? `Open ${BRAND.NAME} on one of your computers to change this.`
     : !keys.sharing ? `Sign in to the latest ${BRAND.NAME} on ${placeName} to change this.`
-      : existing && existing.where === null && !replacing ? "Replace the key to change this." : null;
+      : existing && existing.where === null && !replacing ? `Replace the ${word} to change this.` : null;
   const automaticChanged = !automaticLocked && existing !== null && automatic !== existing.useWhenSignedOut;
   const onCloudPage = place.kind !== "computer";
   const reachesCloud = keys.cloudOnly || (keys.sharing && whereReachesCloud(where));
@@ -196,18 +199,18 @@ function SharedKeySheet({ keys, placeName, defaultWhere, startReplacing = false,
   const cloudChatsLocked = keys.cloudOnly ? `To turn this on, open ${BRAND.NAME} on one of your computers.`
     : !keys.sharing ? `To turn this on, sign in to the latest ${BRAND.NAME} on one of your computers.`
       : cloudChatsUnsupported ? `To turn this on, update ${BRAND.NAME} on your computer.`
-        : existing && existing.where === null && !replacing ? "Replace the key to change this."
-          : existing && !replacing && !existing.keyVersion && !forCloudChats ? "Refresh or update the computer to confirm this key before turning this on."
+        : existing && existing.where === null && !replacing ? `Replace the ${word} to change this.`
+          : existing && !replacing && !existing.keyVersion && !forCloudChats ? `Refresh or update the computer to confirm this ${word} before turning this on.`
           : !reachesCloud ? `To turn this on, add ${BRAND.CLOUD_NAME} to the computers above.` : null;
   // A key that leaves DAEX Cloud takes its setting along: it is off when the key comes back.
   const useForCloudChats = forCloudChats && keys.sharing && reachesCloud && !cloudChatsUnsupported;
   const cloudChatsChanged = keys.sharing && existing !== null && existing.where !== null && useForCloudChats !== existing.useForCloudChats;
   const canSave = replacing ? trimmed.length > 0 : whereChanged || automaticChanged || cloudChatsChanged;
   // Read again after a test, so not from what the sheet opened with.
-  const rejected = existing && saved?.rejectedAt && !test.testing && !test.result ? rejectionText(saved.rejectedReason) : null;
+  const rejected = existing && saved?.rejectedAt && !test.testing && !test.result ? rejectionText(saved.rejectedReason, provider === "copilot") : null;
   const testBlocked = !existing || (saved ?? existing).testable ? null
-    : existing.endpoint ? "A key with its own endpoint can't be tested here."
-      : "Only a computer that uses this key can test it.";
+    : existing.endpoint ? `A ${word} with its own endpoint can't be tested here.`
+      : `Only a computer that uses this ${word} can test it.`;
 
   const run = async <T,>(kind: "save" | "delete", work: () => Promise<T>, done: ((result: T) => void) | undefined, fallback: string) => {
     setBusy(kind);
@@ -247,21 +250,21 @@ function SharedKeySheet({ keys, placeName, defaultWhere, startReplacing = false,
     void run("save", () => keys.save({ key: trimmed, label, where, useWhenSignedOut: automatic, useForCloudChats }), (replacement) => {
       onSaved?.(replacement);
       if (replacement.availableOnCloud && !replacement.rejectedAt && replacement.keyVersion) onRepaired?.(replacement.keyVersion);
-    }, "That key could not be saved.");
+    }, `That ${word} could not be saved.`);
   };
 
   const remove = async () => {
     const ok = await confirmDialog({
       title: `Delete this ${spec.name}?`,
       message: existing?.otherKeyWhere
-        ? `The key on ${placeName} and the different key on your account are both deleted, from every computer. Chats on these keys stop until you choose another account or key.`
+        ? `The ${word} on ${placeName} and the different ${word} on your account are both deleted, from every computer. Chats on these ${word}s stop until you choose another account or ${word}.`
         : existing?.onAccount
-          ? "It is deleted from your account and from every computer that uses it. Chats on this key stop until you choose another account or key."
-          : `It is deleted from ${placeName}. Chats on this key stop until you choose another account or key.`,
-      confirmLabel: "Delete key",
+          ? `It is deleted from your account and from every computer that uses it. Chats on this ${word} stop until you choose another account or ${word}.`
+          : `It is deleted from ${placeName}. Chats on this ${word} stop until you choose another account or ${word}.`,
+      confirmLabel: `Delete ${word}`,
       destructive: true,
     });
-    if (ok) await run("delete", keys.remove, onDeleted, "That key could not be deleted.");
+    if (ok) await run("delete", keys.remove, onDeleted, `That ${word} could not be deleted.`);
   };
 
   return (
@@ -271,13 +274,14 @@ function SharedKeySheet({ keys, placeName, defaultWhere, startReplacing = false,
       title={existing ? spec.name : `Add ${/^[AO]/.test(spec.name) ? "an" : "a"} ${spec.name}`}
       closeLabel="Close API key"
       description={onCloudPage
-        ? existing?.here ? `This key is saved for ${BRAND.CLOUD_NAME}.` : `Saving a key makes it available on ${BRAND.CLOUD_NAME}. Chats use it only when you choose it.`
+        ? provider === "copilot" ? (existing?.here ? `This token is saved for ${BRAND.CLOUD_NAME}.` : "A fine-grained GitHub token with only the Copilot Requests permission.")
+          : existing?.here ? `This key is saved for ${BRAND.CLOUD_NAME}.` : `Saving a key makes it available on ${BRAND.CLOUD_NAME}. Chats use it only when you choose it.`
         : provider === "antigravity"
         ? "Antigravity chats with this key are billed to your Gemini API account."
         : provider === "claude"
           ? "Claude chats with this key are billed to your Anthropic API account."
           : provider === "copilot"
-            ? "Fine-grained GitHub token (Copilot Requests permission only). Uses your GitHub Copilot plan."
+            ? "A fine-grained GitHub token with only the Copilot Requests permission."
             : "Codex chats with this key are billed to your OpenAI API account."}
       width={480}
       dismissible={busy !== "save" && busy !== "delete"}
@@ -285,12 +289,12 @@ function SharedKeySheet({ keys, placeName, defaultWhere, startReplacing = false,
       tone="accent"
       footerStart={existing ? (
         <button type="button" className="kit-btn kit-btn-ghost ade-pv-keysheet-delete" data-size="sm" data-tone="crit" disabled={busy !== null} onClick={() => void remove()}>
-          {busy === "delete" ? "Deleting…" : "Delete key"}
+          {busy === "delete" ? "Deleting…" : `Delete ${word}`}
         </button>
       ) : null}
       actions={[
         { label: "Cancel", onClick: onClose, disabled: busy === "save" || busy === "delete", variant: "secondary" },
-        { label: busy === "save" ? "Saving…" : replacing ? (existing ? "Replace key" : "Save key") : "Save", onClick: save, disabled: busy !== null || !canSave, variant: "solid" },
+        { label: busy === "save" ? "Saving…" : replacing ? `${existing ? "Replace" : "Save"} ${word}` : "Save", onClick: save, disabled: busy !== null || !canSave, variant: "solid" },
       ]}
     >
       <form className="ade-pv-keysheet" onSubmit={(event) => { event.preventDefault(); save(); }}>
@@ -298,7 +302,7 @@ function SharedKeySheet({ keys, placeName, defaultWhere, startReplacing = false,
 
         {rejected ? (
           <Banner layout="inline" model={{
-            id: "provider-key-rejected", tone: "warning", title: "Key rejected",
+            id: "provider-key-rejected", tone: "warning", title: `${Word} rejected`,
             detail: `${rejected} New chats can't use it until a test passes or you replace it.`,
           }} />
         ) : null}
@@ -326,15 +330,15 @@ function SharedKeySheet({ keys, placeName, defaultWhere, startReplacing = false,
         {replacing ? (
           <>
             <div className="ade-sif-field">
-              <label className="ade-sif-label" htmlFor={`${id}-key`}>{existing ? "New key" : "Key"}</label>
+              <label className="ade-sif-label" htmlFor={`${id}-key`}>{existing ? `New ${word}` : Word}</label>
               <input ref={keyRef} id={`${id}-key`} type="password" className="ade-sif-input" data-code="true" autoComplete="off" spellCheck={false}
-                placeholder="Paste your key" value={key} onChange={(event) => {
+                placeholder={`Paste your ${word}`} value={key} onChange={(event) => {
                   if (trimmed && trimmed !== event.target.value.trim()) setForCloudChats(false);
                   setKey(event.target.value);
                   setError(null);
                 }} />
               <button type="button" className="ade-pv-keysheet-link" onClick={() => openExternalUrl(spec.url)}>
-                Get a key <ArrowSquareOut size={11} aria-hidden />
+                {provider === "copilot" ? "Create one on GitHub" : "Get a key"} <ArrowSquareOut size={11} aria-hidden />
               </button>
             </div>
             {keys.cloudOnly ? null : (
@@ -349,7 +353,7 @@ function SharedKeySheet({ keys, placeName, defaultWhere, startReplacing = false,
 
         {picksComputers ? (
           existing && existing.where === null && !replacing ? (
-            <p className="ade-sif-hint">Only {placeName} has this key. Replace it to use it on more computers.</p>
+            <p className="ade-sif-hint">Only {placeName} has this {word}. Replace it to use it on more computers.</p>
           ) : (
             <div className="ade-sif-field">
               <span className="ade-sif-label">Use it on</span>
@@ -371,13 +375,13 @@ function SharedKeySheet({ keys, placeName, defaultWhere, startReplacing = false,
               </div>
               <span className="ade-sif-hint">
                 {where.mode === "only" && !where.machines.includes(DAEX_CLOUD_WHERE_KEY)
-                  ? `${BRAND.CLOUD_NAME} doesn't get it. Add it to the list to use the key there.`
-                  : where.mode === "only" ? "New personal computers won't get this key." : "New personal computers get this key too."}
+                  ? `${BRAND.CLOUD_NAME} doesn't get it. Add it to the list to use the ${word} there.`
+                  : where.mode === "only" ? `New personal computers won't get this ${word}.` : `New personal computers get this ${word} too.`}
               </span>
               {!onCloudPage && reachesCloud ? (
                 <span className="ade-sif-hint">
                   {forCloudChats
-                    ? `New Cloud chats start on this key. Change that on this provider's ${BRAND.CLOUD_NAME} tab.`
+                    ? `New Cloud chats start on this ${word}. Change that on this provider's ${BRAND.CLOUD_NAME} tab.`
                     : `${BRAND.CLOUD_NAME} gets it too, but new Cloud chats don't start on it.`}
                 </span>
               ) : null}
@@ -399,14 +403,14 @@ function SharedKeySheet({ keys, placeName, defaultWhere, startReplacing = false,
               <SettingsToggle id={`${id}-cloud-chats`} checked={useForCloudChats} disabled={cloudChatsLocked !== null || busy !== null || (rejectedKey && !useForCloudChats)} onChange={setForCloudChats} />
             </div>
             <span className="ade-sif-hint">
-              {rejectedKey ? "Automatic use is paused while this key is rejected."
-                : !reachesCloud ? "This key isn't available on Cloud."
+              {rejectedKey ? `Automatic use is paused while this ${word} is rejected.`
+                : !reachesCloud ? `This ${word} isn't available on Cloud.`
                 : <>
                   {useForCloudChats
                     ? provider === "copilot"
                       ? `New chats you start on ${BRAND.CLOUD_NAME} use your GitHub account first, and this token when no GitHub account is available. `
                       : `New chats you start on ${BRAND.CLOUD_NAME} use this key, even when a subscription is signed in. `
-                    : `Choose this ${provider === "copilot" ? "token" : "key"} for individual chats when you need it. `}
+                    : `Choose this ${word} for individual chats when you need it. `}
                   Existing chats, Scouts, Lead chats and automations keep their own choice.
                 </>}
             </span>
@@ -431,7 +435,7 @@ function SharedKeySheet({ keys, placeName, defaultWhere, startReplacing = false,
               <SettingsToggle id={`${id}-automatic`} checked={automatic} disabled={automaticLocked !== null || busy !== null || (rejectedKey && !automatic)} onChange={setAutomatic} />
             </div>
             <span className="ade-sif-hint">
-              {rejectedKey ? "Automatic use is paused while this key is rejected." : `Only new chats on your computers are affected. You can always choose the ${provider === "copilot" ? "token" : "key"} yourself.`}
+              {rejectedKey ? `Automatic use is paused while this ${word} is rejected.` : `Only new chats on your computers are affected. You can always choose the ${word} yourself.`}
             </span>
             {automaticLocked ? <span className="ade-sif-hint">{automaticLocked}</span> : null}
           </div>

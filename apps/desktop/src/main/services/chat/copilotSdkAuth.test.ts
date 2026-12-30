@@ -1,6 +1,8 @@
+import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { configureCopilotAccountAuth, resolveCopilotSessionAuth } from "../ai/copilotAccountAuth";
+import { createCopilotAccountClient } from "../../../shared/github/copilotAccountClient";
+import { configureCopilotAccountAuth, listCopilotOAuthAccounts, resolveCopilotSessionAuth } from "../ai/copilotAccountAuth";
 import { readCliLaunchSignIn } from "../pty/cliSignInGate";
 import * as sdkLoader from "../ai/copilotSdkLoader";
 import { setCopilotCarriedToken } from "../providerLogins/providerLoginCopilotEnv";
@@ -18,6 +20,64 @@ afterEach(() => {
 });
 
 describe("Copilot session authorization", () => {
+  it("isolates account lists, warm tokens and running workers across DAEX users sharing a GitHub ID", async () => {
+    let owner: string | null = "first";
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (_, init) => init?.method === "GET"
+      ? Response.json({ accounts: [{ githubUserId: 42, login: owner, state: "active", availableHere: true }] })
+      : Response.json({ githubUserId: 42, accessToken: owner, expiresAt: new Date(Date.now() + 8 * 3600_000).toISOString(), useForSec: 7200 }));
+    configureCopilotAccountAuth({
+      getAccountUserId: () => owner, getBaseUrl: () => "https://account.test", getBearerToken: async () => owner,
+      getMachineKey: () => "laptop", isCloud: () => false, getAdeDir: () => null,
+    });
+    const first = await resolveCopilotSessionAuth();
+    if (first.kind !== "oauth") throw new Error("Expected the first account");
+    expect((await first.acquireToken({ forExistingChat: true })).accessToken).toBe("first");
+    owner = "second";
+    const second = await resolveCopilotSessionAuth();
+    if (second.kind !== "oauth") throw new Error("Expected the second account");
+    expect(second.login).toBe("second");
+    expect((await second.acquireToken({ forExistingChat: true })).accessToken).toBe("second");
+    await expect(first.acquireToken({ forExistingChat: true })).rejects.toMatchObject({ code: "unauthorized" });
+    owner = null;
+    expect(await listCopilotOAuthAccounts()).toBeNull();
+    await expect(second.acquireToken({ forExistingChat: true })).rejects.toMatchObject({ code: "unauthorized" });
+    expect(fetch).toHaveBeenCalledTimes(4);
+  });
+
+  it.each(["success", "unauthorized", "refresh"] as const)("discards an in-flight response on DAEX user change during %s", async phase => {
+    let owner = "first";
+    const getBearerToken = vi.fn(async (options?: { forceRefresh?: boolean }) => {
+      if (options?.forceRefresh) owner = "second";
+      return owner;
+    });
+    const fetchImpl = vi.fn(async () => {
+      const accessToken = owner;
+      if (phase !== "refresh") owner = "second";
+      return phase === "success" ? Response.json({ githubUserId: 42, accessToken, useForSec: 7200 })
+        : Response.json({ error: { code: "unauthorized" } }, { status: 401 });
+    });
+    const client = createCopilotAccountClient({ getAccountUserId: () => owner, getBaseUrl: () => "https://account.test", getBearerToken, fetchImpl });
+    await expect(client.getToken({ githubUserId: 42 })).rejects.toMatchObject({ code: "unauthorized" });
+    expect(fetchImpl).toHaveBeenCalledOnce();
+    expect(getBearerToken).toHaveBeenCalledTimes(phase === "refresh" ? 2 : 1);
+  });
+
+  it("retries an expired DAEX bearer once, without retrying a GitHub reauthorization request", async () => {
+    const denied = (code: string) => Response.json({ error: { code } }, { status: 401 });
+    const getBearerToken = vi.fn(async (options?: { forceRefresh?: boolean }) => options?.forceRefresh ? "fresh" : "expired");
+    const fetchImpl = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) =>
+      new Headers(init?.headers).get("authorization") === "Bearer fresh" ? Response.json({ accounts: [] }) : denied("unauthorized"));
+    const client = createCopilotAccountClient({ getAccountUserId: () => "owner", getBaseUrl: () => "https://account.test", getBearerToken, fetchImpl });
+    expect(await client.listAccounts()).toEqual({ accounts: [] });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    fetchImpl.mockImplementation(async () => denied("unauthorized"));
+    await expect(client.listAccounts()).rejects.toMatchObject({ code: "unauthorized" });
+    expect(fetchImpl).toHaveBeenCalledTimes(4);
+    fetchImpl.mockImplementation(async () => denied("needs_reauth"));
+    await expect(client.getToken({ githubUserId: 42 })).rejects.toMatchObject({ code: "needs_reauth" });
+    expect(fetchImpl).toHaveBeenCalledTimes(5);
+  });
+
   it.each([false, true])("rechecks a warm token for new chats after a remote toggle (Cloud %s)", async isCloud => {
     let enabled = true;
     const requests: unknown[] = [];
@@ -40,6 +100,7 @@ describe("Copilot session authorization", () => {
       });
     });
     configureCopilotAccountAuth({
+      getAccountUserId: () => "owner",
       getBaseUrl: () => "https://account.test", getBearerToken: async () => "test",
       getMachineKey: () => "laptop", isCloud: () => isCloud, getAdeDir: () => null,
     });
@@ -50,6 +111,11 @@ describe("Copilot session authorization", () => {
     if (auth.kind !== "oauth") throw new Error("No account selected");
     expect(await auth.acquireToken()).toMatchObject({ accessToken: "token-1" });
     enabled = false;
+    const keys = await import("../ai/apiKeyStore");
+    vi.spyOn(keys, "getApiCredentialSummary").mockReturnValue(null);
+    const env = { COPILOT_HOME: "/fixture", GH_CONFIG_DIR: "/fixture", GH_TOKEN: "ambient", GITHUB_TOKEN: "ambient" };
+    expect(await readCliLaunchSignIn("copilot", env)).toBe("signed-out");
+    expect(await readCliLaunchSignIn("copilot", { ...env, COPILOT_GITHUB_TOKEN: "explicit" })).toBe("signed-in");
     // A previously resolved account may still be in a worker when the scope changes.
     await expect(auth.acquireToken()).rejects.toMatchObject({ code: "scope_excluded" });
     expect(await resolveCopilotSessionAuth({ githubUserId, forExistingChat: false })).toEqual({ kind: "none" });
@@ -59,7 +125,10 @@ describe("Copilot session authorization", () => {
     expect(await resumed.acquireToken({ forceRefresh: true })).toMatchObject({ accessToken: "token-3" });
     await expect(resumed.acquireToken({ forExistingChat: false })).rejects.toMatchObject({ code: "scope_excluded" });
     const scope = { githubUserId, machineKey: "laptop", ...(isCloud ? { isCloud: true } : {}) };
-    expect(requests).toEqual(["new_chat", "new_chat", "existing_chat", "new_chat"].map(purpose => ({ ...scope, purpose })));
+    const fresh = { ...scope, purpose: "new_chat" };
+    expect(requests).toEqual([fresh, fresh, {
+      ...scope, purpose: "existing_chat", rejectedSha256: createHash("sha256").update("token-1").digest("hex"),
+    }, fresh]);
   });
 
   it("accepts an eligible stored PAT at the tracked Copilot CLI gate", async () => {
@@ -74,7 +143,7 @@ describe("Copilot session authorization", () => {
     expect(readKey).toHaveBeenCalledWith("copilot", "default");
   });
 
-  it("keeps ambient and carried tokens out of a signed-out native worker", async () => {
+  it("keeps ambient and carried tokens out of signed-out, PAT and OAuth workers", async () => {
     const init: CopilotSdkWorkerRequest[] = [];
     const child = Object.assign(new EventEmitter(), {
       connected: true, exitCode: null as number | null,
@@ -95,9 +164,16 @@ describe("Copilot session authorization", () => {
       baseEnv: { COPILOT_HOME: "/fixture", GH_CONFIG_DIR: "/fixture" } });
     expect(explicit.pooled).toBe(pooled);
     expect(carried.pooled).toBe(pooled);
-    expect(start).toHaveBeenCalledOnce();
-    expect(init).toMatchObject([{ type: "init", payload: { githubAuth: { mode: "none" } } }]);
-    expect(Object.keys(start.mock.calls[0]![0].env).filter(name => /^(copilot_github|github|gh)_token$/i.test(name))).toEqual([]);
+    for (const githubAuth of [{ mode: "token", token: "own" }, { mode: "session_provider", accountKey: "oauth:42" }] as const) {
+      await acquireCopilotSdkConnection({ ...args, githubAuth });
+    }
+    expect(start).toHaveBeenCalledTimes(3);
+    for (const [options] of start.mock.calls) {
+      expect(Object.keys(options.env).filter(name => /^(copilot_github|github|gh)_token$/i.test(name))).toEqual([]);
+    }
+    expect(init).toMatchObject(["none", "token", "session_provider"].map(mode => ({
+      type: "init", payload: { githubAuth: { mode } },
+    })));
   });
 
   it("isolates custom providers from GitHub credentials on worker start, create and resume", async () => {
@@ -132,13 +208,15 @@ describe("Copilot session authorization", () => {
       },
     } as never);
     vi.stubGlobal("process", Object.create(process, {
-      env: { value: {} }, on: { value: worker.on.bind(worker) },
+      platform: { value: "win32" }, env: { value: {} }, on: { value: worker.on.bind(worker) },
       send: { value: (message: unknown) => child.emit("message", message) },
     }));
     await import("./copilotSdkWorker");
     setCopilotCarriedToken({ token: "carried", hash: "fixture" });
-    const baseEnv = { COPILOT_PROVIDER_BASE_URL: "https://custom.test", COPILOT_PROVIDER_API_KEY: "custom-key",
+    const baseEnv = { Copilot_Provider_Base_Url: "https://custom.test", COPILOT_PROVIDER_API_KEY: "custom-key",
       COPILOT_PROVIDER_WIRE_MODEL: "wire", COPILOT_MODEL: "custom-model" };
+    expect(await readCliLaunchSignIn("copilot", baseEnv)).toBe("signed-in");
+    expect(await resolveCopilotSessionAuth({ env: { Copilot_Github_Token: "explicit" } })).toEqual({ kind: "local" });
     const init = { cliPath: "copilot", baseDirectory: "/fixture", baseEnv };
     const { pooled } = await acquireCopilotSdkConnection(init);
     expect(start.mock.calls[0]![0].env).not.toHaveProperty("COPILOT_GITHUB_TOKEN");

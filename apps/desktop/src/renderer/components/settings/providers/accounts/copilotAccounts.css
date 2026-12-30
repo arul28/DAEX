@@ -1,0 +1,61 @@
+/*
+ * GitHub Copilot's accounts: one list, one row for each account or token. The
+ * name leads, what to know about it is under the name, and the control sits in
+ * one column on the right. `SignInCard` draws the rows; the list flattens them.
+ */
+.ade-cpa-list {
+  container: copilotaccounts / inline-size;
+  min-width: 0;
+  border: 1px solid color-mix(in srgb, var(--color-fg) 11%, transparent);
+  border-radius: var(--radius-lg, 12px);
+  background: var(--kit-panel-bg);
+  overflow: hidden;
+}
+.ade-cpa-list:empty { display: none; }
+.ade-cpa-list > * + * { border-top: 1px solid var(--kit-rule); }
+/* The class is doubled so these win over `SignInCard`'s own rules in any load order. */
+.ade-cpa-list > .ade-pv-signcard.ade-pv-signcard {
+  --cpa-text: 23px; /* the icon and its gap: everything lines up with the name */
+  gap: 8px;
+  padding: 10px 14px;
+  border-width: 0;
+  border-radius: 0;
+  background: none;
+}
+.ade-cpa-list > .ade-pv-signcard + .ade-pv-signcard { border-top: 1px solid var(--kit-rule); }
+.ade-cpa-list > .ade-pv-signcard.ade-pv-signcard[data-in-use] { background: color-mix(in srgb, var(--color-accent) 6%, transparent); }
+.ade-cpa-list > :not(.ade-pv-signcard) { margin: 10px 14px; }
+.ade-cpa-list > .ade-pv-signcard > :not(.ade-pv-signcard-head) { margin-left: var(--cpa-text); }
+/* The usage rows have a 6px hover inset; here their text lines up with the name. */
+.ade-cpa-list > .ade-pv-signcard > .usage-account.usage-account { margin-left: calc(var(--cpa-text) - 6px); }
+
+.ade-cpa-list .ade-pv-signcard-head {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 1px 14px;
+  min-height: 38px;
+}
+.ade-cpa-list .ade-pv-signcard-id { position: relative; flex-wrap: wrap; gap: 2px 8px; padding-left: var(--cpa-text); }
+.ade-cpa-list .ade-pv-signcard-id > svg { position: absolute; left: 0; top: 3px; }
+/* Two long names can differ only at the end, so a name wraps and is never cut. */
+.ade-cpa-list .ade-pv-signcard-id strong { min-width: 0; line-height: 20px; overflow-wrap: anywhere; white-space: normal; }
+.ade-cpa-list .ade-pv-signcard-tags { display: block; grid-column: 1; padding-left: var(--cpa-text); font-size: 12px; line-height: 1.45; }
+.ade-cpa-list .ade-pv-signcard-tags > .kit-tag { display: inline; height: auto; padding: 0; border: 0; background: none; font-family: inherit; font-size: 12px; line-height: 1.45; color: var(--kit-text-2); }
+.ade-cpa-list .ade-pv-signcard-tags > * + *::before { content: " · "; }
+.ade-cpa-list .ade-pv-signcard-acts { grid-column: 2; grid-row: 1 / span 2; }
+.ade-cpa-btns { display: flex; align-items: center; gap: 4px; }
+.ade-cpa-btns > .kit-btn-ghost { color: var(--kit-text-3); }
+.ade-cpa-btns > .kit-btn-ghost:hover:not(:disabled) { color: var(--color-fg); }
+.ade-cpa-switch { display: flex; align-items: center; }
+.ade-cpa-failed { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 13px; }
+.ade-cpa-failed > svg { flex: none; color: var(--color-error); }
+.ade-cpa-failed > span { flex: 1 1 180px; min-width: 0; overflow-wrap: anywhere; }
+
+/* Narrow: the switch stays beside the name, the buttons go under the text. */
+@container copilotaccounts (max-width: 480px) {
+  .ade-cpa-list .ade-pv-signcard-acts:has(> .ade-cpa-btns) { display: contents; }
+  .ade-cpa-switch { grid-column: 2; grid-row: 1 / span 2; }
+  .ade-cpa-btns { grid-column: 1 / -1; grid-row: 3; flex-wrap: wrap; padding: 5px 0 0 var(--cpa-text); }
+  .ade-cpa-btns > .kit-btn-ghost:first-child { margin-left: -10px; }
+}

@@ -14,6 +14,7 @@ import type {
   CopilotSdkWaiterType,
 } from "./copilotSdkProtocol";
 import { COPILOT_SDK_WAITERS, copilotDecisionLabel } from "./copilotSdkProtocol";
+import { readEnvCaseInsensitive } from "../shared/providerConfigHomes";
 import { loadCopilotSdk } from "../ai/copilotSdkLoader";
 import { BRAND } from "../../../shared/brand";
 import { copilotFusionTierOf } from "../../../shared/copilotAutoTier";
@@ -57,7 +58,7 @@ type CustomRoute = { provider: CopilotSdk.NamedProviderConfig; model?: CopilotSd
 let customRoute: CustomRoute | undefined;
 
 function customRouteFromEnv(env: Record<string, string | undefined>): CustomRoute | undefined {
-  const baseUrl = env.COPILOT_PROVIDER_BASE_URL?.trim();
+  const baseUrl = readEnvCaseInsensitive(env, "COPILOT_PROVIDER_BASE_URL")?.trim();
   if (!baseUrl) return undefined;
   const type = env.COPILOT_PROVIDER_TYPE === "anthropic" || env.COPILOT_PROVIDER_TYPE === "azure" ? env.COPILOT_PROVIDER_TYPE : "openai";
   const maxPrompt = Number(env.COPILOT_PROVIDER_MAX_PROMPT_TOKENS);

@@ -20,6 +20,7 @@ import type {
 import { boundedAgentReason } from "../../../shared/chatErrorPresentation";
 import { getApiKey } from "../ai/apiKeyStore";
 import { parseCopilotLoggedInUsers } from "../ai/authDetector";
+import { getMachineMainLogger } from "../logging/machineLogger";
 import { readCopilotCurrentAuth } from "../chat/copilotSdkPool";
 import { openReadOnlyDatabase, loadNodeSqlite } from "../projects/readOnlySqlite";
 import { pathKey } from "../shared/pathCompare";
@@ -154,7 +155,7 @@ async function defaultResolveCopilotAccountToken(
       return { token: auth.token, login: null };
     }
   } catch {
-    // Account directory or store unavailable; fall back to local Copilot auth.
+    getMachineMainLogger().warn("copilot.quota_account_lookup_failed");
   }
   return null;
 }

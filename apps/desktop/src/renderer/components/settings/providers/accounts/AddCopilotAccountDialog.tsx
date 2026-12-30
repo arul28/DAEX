@@ -41,15 +41,16 @@ export function AddCopilotAccountDialog({ snapshot, keys, tokenBlocked, deviceWh
       id: "reuse",
       icon: <GithubLogo size={18} weight="fill" />,
       name: <>Use connected GitHub (<span data-ph-mask="">@{reusable.login}</span>)</>,
-      line: `1-click. Already connected to ${BRAND.NAME}, and works on all computers and ${BRAND.CLOUD_NAME}.`,
+      line: `Already connected to ${BRAND.NAME}. No new sign-in.`,
       onPick: pick(onReuse),
     }] : []),
     {
       id: "github",
       icon: <GithubLogo size={18} weight="fill" />,
       name: "Sign in with GitHub",
-      tag: "Recommended",
-      line: `1-click sign-in that syncs across all computers and ${BRAND.CLOUD_NAME}. Uses your GitHub Copilot plan.`,
+      // A connected account is one click away, so it leads and this is the other way.
+      tag: reusable ? null : "Recommended",
+      line: `Uses your Copilot plan on all computers and ${BRAND.CLOUD_NAME}.`,
       action: "Sign in",
       blocked: signInBlocked,
       onPick: pick(onSignIn),
@@ -61,7 +62,7 @@ export function AddCopilotAccountDialog({ snapshot, keys, tokenBlocked, deviceWh
       tag: tokenSaved ? "Saved" : null,
       line: tokenSaved
         ? "Manage, test or replace your Copilot token."
-        : `GitHub token (Copilot Requests permission only). Uses your GitHub Copilot plan and can sync to all computers and ${BRAND.CLOUD_NAME}.`,
+        : "Needs only the Copilot Requests permission.",
       blocked: tokenBlocked,
       disabled: !keys || keys.loading,
       onPick: pick(onToken),
@@ -70,8 +71,8 @@ export function AddCopilotAccountDialog({ snapshot, keys, tokenBlocked, deviceWh
   const more: SignInMethodRow[] = deviceWhere ? [{
     id: "device",
     icon: <TerminalWindow size={17} />,
-    name: `Sign in on ${deviceWhere} only (device code)`,
-    line: <>Runs <code>copilot login</code>. This sign-in doesn't sync to your other computers or {BRAND.CLOUD_NAME}.</>,
+    name: `Sign in on ${deviceWhere} only`,
+    line: `With a device code. Doesn't sync to other computers or ${BRAND.CLOUD_NAME}.`,
     onPick: pick(onDevice),
   }] : [];
 

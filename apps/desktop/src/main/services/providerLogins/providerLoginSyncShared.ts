@@ -173,13 +173,12 @@ export function savedKeyTokenOf(raw: string | null | undefined): string | null {
   }
 }
 
-/** Which saved key Copilot's GitHub login is, as a want: the login from Settings › Integrations › GitHub. */
+/** Legacy identifier for the GitHub CLI integration in saved choices. */
 export const GITHUB_LOGIN_KEY_ID = "github-login";
 
 /**
- * The GitHub CLI login the account keeps (Settings › Integrations › GitHub),
- * which signs Copilot in on ADE Cloud. Null when there is none, or it is a
- * classic token, which Copilot does not take.
+ * Read the GitHub CLI integration, excluding classic tokens. Copilot OAuth
+ * accounts are managed separately by the account directory.
  */
 export function accountGithubLogin(vault: Pick<ProviderLoginVault, "get">): string | null {
   const token = decodeAccountGithubToken(vault.get(ACCOUNT_SCOPE_ALL, ACCOUNT_GITHUB_VAULT_KIND, GITHUB_CLI_VAULT_KEY));
@@ -287,12 +286,10 @@ export type CloudPlacePick<R> = { provider: ProviderLoginProvider } & ({ savedKe
  *
  * A place's candidates are its carried `provider_login` sign-ins that are
  * usable, not deleted, not switched off and have readable meta; none while
- * ADE Cloud's sign-ins are off. The saved key wins when the person picked it,
- * or for Copilot with no pick (a saved key goes before a carried GitHub CLI
- * login, G1 Q2), if one is saved. Otherwise the picked sign-in (the
- * freshest usable copy of the picked account, when the same account came
- * from several computers), else the most recently signed-in account
- * (`capturedAt`, then that account's freshest copy).
+ * ADE Cloud's sign-ins are off. A selected saved key wins if available.
+ * Otherwise use the freshest usable copy of the picked account, or the
+ * most recently signed-in account (`capturedAt`, then its freshest copy).
+ * Copilot OAuth is resolved separately at launch.
  * A copy that stops being usable drops out, so the next copy takes over.
  */
 export function cloudPlacePicks<R extends { kind: string; key: string; deleted?: boolean }>(
@@ -689,11 +686,6 @@ export type SyncShared = {
   /** The marks file, read once per account and written only when it changed. */
   stateCache: ProviderLoginStateFile | null;
   inFlight: Promise<void> | null;
-  /**
-   * Copilot's GitHub CLI login (G1): the last read by the marks of hosts.yml
-   * (memory only; it holds the token so a forced re-read never runs gh
-   * again), and the person's click that forces the next read.
-   */
   /** What apply wrote here, for this account (cloud computers). */
   appliedCache: AppliedStateFile | null;
   appliedLoginHashes: Set<string>;
@@ -845,7 +837,7 @@ export function createSyncShared(deps: ProviderLoginSyncDeps): SyncShared {
       });
     }
     // In use on ADE Cloud: the person's choice, else the newest switched-on sign-in.
-    // Copilot with no pick and a saved key uses the key (G1 Q2), as apply does.
+    // A legacy Copilot key suppresses any retired login copies in this view.
     const savedCopilotKey = vault.list(ACCOUNT_SCOPE_ALL).some((row) => row.kind === "integration" && row.key === "cloud-key-copilot" && !row.deleted);
     const byProvider = new Map<string, ProviderLoginSignIn[]>();
     for (const signIn of signIns) {

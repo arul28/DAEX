@@ -140,8 +140,10 @@ export async function lookupMachineKeptSeparate(
       "select kept_separate from machines where user_id = ? and machine_key = ? limit 1",
     ).bind(userId, key).first<{ kept_separate: number | null }>();
     return row?.kept_separate === 1;
-  } catch {
-    return false;
+  } catch (error) {
+    // Minimal test schemas can omit machines. A failed lookup must not grant access.
+    if (/no such (table|column)/i.test(error instanceof Error ? error.message : String(error))) return false;
+    throw error;
   }
 }
 
@@ -270,6 +272,7 @@ export async function hasActiveCloudCopilotGithubAccount(env: CopilotGithubEnv, 
     const listed = await listCopilotGithubAccounts(env, userId, { isCloud: true });
     return listed.accounts.some((account) => account.state === "active" && account.availableOnCloud);
   } catch {
+    logGithubApp({ app: "copilot", event: "github_app.account_lookup_failed", userId, kind: "cloud_availability" });
     return false;
   }
 }

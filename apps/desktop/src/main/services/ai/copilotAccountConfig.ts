@@ -12,6 +12,7 @@ import {
 
 export type CopilotAccountAuthBridge = {
   getBaseUrl: () => string | null | undefined;
+  getAccountUserId: () => string | null;
   getBearerToken: (options?: { forceRefresh?: boolean }) => Promise<string | null>;
   getMachineKey: () => string | null | undefined;
   isCloud: () => boolean;
@@ -19,21 +20,15 @@ export type CopilotAccountAuthBridge = {
 };
 
 let bridge: CopilotAccountAuthBridge | null = null;
+let accountUserId: string | null = null;
 let client: CopilotAccountClient | null = null;
 let cachedAccounts: { at: number; data: CopilotGithubAccountsResponse } | null = null;
 
 export function configureCopilotAccountAuth(next: CopilotAccountAuthBridge | null): void {
   bridge = next;
-  cachedAccounts = null;
-  client?.clearCache();
-  client = next
-    ? createCopilotAccountClient({
-        getBaseUrl: next.getBaseUrl,
-        getBearerToken: next.getBearerToken,
-        getMachineKey: next.getMachineKey,
-        isCloud: next.isCloud,
-      })
-    : null;
+  accountUserId = null;
+  invalidateCopilotAccountAuthCache();
+  client = null;
 }
 
 export function invalidateCopilotAccountAuthCache(githubUserId?: number): void {
@@ -45,12 +40,33 @@ export function getCopilotAccountBridge(): CopilotAccountAuthBridge | null {
   return bridge;
 }
 
+function syncAccountUserId(): string | null {
+  const current = bridge?.getAccountUserId()?.trim() || null;
+  if (accountUserId !== current) {
+    invalidateCopilotAccountAuthCache();
+    accountUserId = current;
+    client = null;
+  }
+  return current;
+}
+
 export function getCopilotAccountClient(): CopilotAccountClient | null {
+  if (syncAccountUserId() && bridge && !client) {
+    // A worker may keep its original client across a sign-out or bridge replacement.
+    const bound: CopilotAccountClient = createCopilotAccountClient({
+      ...bridge,
+      getAccountUserId: (): string | null => {
+        const current = syncAccountUserId();
+        return client === bound ? current : null;
+      },
+    });
+    client = bound;
+  }
   return client;
 }
 
 export function getCachedCopilotAccounts(): { at: number; data: CopilotGithubAccountsResponse } | null {
-  return cachedAccounts;
+  return syncAccountUserId() ? cachedAccounts : null;
 }
 
 export function setCachedCopilotAccounts(next: { at: number; data: CopilotGithubAccountsResponse } | null): void {

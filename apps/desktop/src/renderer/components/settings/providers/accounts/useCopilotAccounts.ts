@@ -108,11 +108,16 @@ export function useCopilotAccounts(options: {
   const [signingIn, setSigningIn] = useState<{ signInId: string; authorizeUrl: string } | null>(null);
   const mountedRef = useRef(true);
   const pollTimerRef = useRef<number | null>(null);
+  const requestSeqRef = useRef(0);
+  const snapshotRef = useRef(snapshot);
+  snapshotRef.current = snapshot;
   const onChangedRef = useRef(onChanged);
   onChangedRef.current = onChanged;
   const pinRef = useRef(pin);
   pinRef.current = pin;
   const pinKey = pin?.key ?? "";
+  const isCurrentTarget = (stamp: ReturnType<typeof accountReadStamp>, startPinKey: string) =>
+    mountedRef.current && isAccountReadCurrent(stamp) && (pinRef.current?.key ?? "") === startPinKey;
 
   const stopPolling = useCallback(() => {
     if (pollTimerRef.current !== null) {
@@ -127,20 +132,22 @@ export function useCopilotAccounts(options: {
       setLoading(false);
       return;
     }
+    const seq = ++requestSeqRef.current;
     const stamp = accountReadStamp();
-    setLoading((current) => current || snapshot === null);
+    const startPinKey = pinRef.current?.key ?? "";
+    setLoading((current) => current || snapshotRef.current === null);
     try {
       const next = await api({ force }, pinRef.current);
-      if (!mountedRef.current || !isAccountReadCurrent(stamp)) return;
+      if (seq !== requestSeqRef.current || !isCurrentTarget(stamp, startPinKey)) return;
       setSnapshot(next);
       setError(next.error ?? null);
     } catch (err) {
-      if (!mountedRef.current || !isAccountReadCurrent(stamp)) return;
+      if (seq !== requestSeqRef.current || !isCurrentTarget(stamp, startPinKey)) return;
       setError(providerActionMessage(err, "Couldn't load GitHub Copilot accounts."));
     } finally {
-      if (mountedRef.current && isAccountReadCurrent(stamp)) setLoading(false);
+      if (seq === requestSeqRef.current && isCurrentTarget(stamp, startPinKey)) setLoading(false);
     }
-  }, [pinKey, snapshot]);
+  }, [pinKey]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -162,16 +169,16 @@ export function useCopilotAccounts(options: {
     return () => { changeListeners.delete(listener); };
   }, [enabled, reload]);
 
-  const pollSignIn = useCallback((signInId: string, startedAt: number) => {
+  const pollSignIn = useCallback((signInId: string, startedAt: number, stamp = accountReadStamp(), startPinKey = pinRef.current?.key ?? "") => {
     stopPolling();
     const read = window.ade?.ai?.copilotAccountsSignInRead;
     if (!read) return;
     pollTimerRef.current = window.setTimeout(async () => {
       pollTimerRef.current = null;
-      if (!mountedRef.current) return;
+      if (!isCurrentTarget(stamp, startPinKey)) return;
       try {
         const res = await read({ signInId }, pinRef.current);
-        if (!mountedRef.current) return;
+        if (!isCurrentTarget(stamp, startPinKey)) return;
         if (res.status === "done") {
           setSigningIn(null);
           setError(null);
@@ -189,13 +196,13 @@ export function useCopilotAccounts(options: {
           return;
         }
       } catch (err) {
-        if (!mountedRef.current) return;
+        if (!isCurrentTarget(stamp, startPinKey)) return;
         setSigningIn(null);
         setError(providerActionMessage(err, "Couldn't check GitHub sign-in status."));
         return;
       }
       if (Date.now() - startedAt < SIGN_IN_POLL_MAX_MS) {
-        pollSignIn(signInId, startedAt);
+        pollSignIn(signInId, startedAt, stamp, startPinKey);
       } else {
         setSigningIn(null);
         setError("GitHub sign-in timed out. Try again.");
@@ -236,11 +243,13 @@ export function useCopilotAccounts(options: {
   const reuseGithub = useCallback(async (): Promise<boolean> => {
     const api = window.ade?.ai?.copilotAccountsReuseGithub;
     if (!api) return false;
+    const stamp = accountReadStamp();
+    const startPinKey = pinRef.current?.key ?? "";
     setBusy("reuse");
     setError(null);
     try {
       const next = await api(pinRef.current);
-      if (!mountedRef.current) return true;
+      if (!isCurrentTarget(stamp, startPinKey)) return true;
       setSnapshot((current) => current ? { ...applyWrite(current, next), accountReachable: true } : {
         ...next,
         defaultGithubUserId: null,
@@ -252,34 +261,36 @@ export function useCopilotAccounts(options: {
       onChangedRef.current?.();
       return true;
     } catch (err) {
-      if (mountedRef.current) setError(providerActionMessage(err, "Couldn't enable your connected GitHub account."));
+      if (isCurrentTarget(stamp, startPinKey)) setError(providerActionMessage(err, "Couldn't enable your connected GitHub account."));
       return false;
     } finally {
-      if (mountedRef.current) setBusy(null);
+      if (isCurrentTarget(stamp, startPinKey)) setBusy(null);
     }
   }, [pinKey]);
 
   const startSignIn = useCallback(async (): Promise<void> => {
     const api = window.ade?.ai?.copilotAccountsSignInStart;
     if (!api) return;
+    const stamp = accountReadStamp();
+    const startPinKey = pinRef.current?.key ?? "";
     setBusy("start");
     setError(null);
     try {
       const web = isWebClientMode();
       const returnTo = web && typeof window !== "undefined" ? window.location.href : undefined;
       const started = await api({ client: web ? "web" : "desktop", ...(returnTo ? { returnTo } : {}) }, pinRef.current);
-      if (!mountedRef.current) return;
+      if (!isCurrentTarget(stamp, startPinKey)) return;
       if (web && typeof window !== "undefined") {
         window.location.assign(started.authorizeUrl);
         return;
       }
       setSigningIn({ signInId: started.signInId, authorizeUrl: started.authorizeUrl });
       openExternalUrl(started.authorizeUrl);
-      pollSignIn(started.signInId, Date.now());
+      pollSignIn(started.signInId, Date.now(), stamp, startPinKey);
     } catch (err) {
-      if (mountedRef.current) setError(providerActionMessage(err, "Couldn't start GitHub sign-in."));
+      if (isCurrentTarget(stamp, startPinKey)) setError(providerActionMessage(err, "Couldn't start GitHub sign-in."));
     } finally {
-      if (mountedRef.current) setBusy(null);
+      if (isCurrentTarget(stamp, startPinKey)) setBusy(null);
     }
   }, [pinKey, pollSignIn]);
 
@@ -291,31 +302,35 @@ export function useCopilotAccounts(options: {
   const setWhere = useCallback(async (githubUserId: number, where: WhereScope): Promise<boolean> => {
     const api = window.ade?.ai?.copilotAccountsSetWhere;
     if (!api) return false;
+    const stamp = accountReadStamp();
+    const startPinKey = pinRef.current?.key ?? "";
     setBusy(`where:${githubUserId}`);
     setError(null);
     try {
       const next = await api({ githubUserId, where }, pinRef.current);
-      if (!mountedRef.current) return true;
+      if (!isCurrentTarget(stamp, startPinKey)) return true;
       setSnapshot((current) => current ? applyWrite(current, next) : null);
       await announceCopilotAccountsChanged();
       onChangedRef.current?.();
       return true;
     } catch (err) {
-      if (mountedRef.current) setError(providerActionMessage(err, "Couldn't update where this account is used."));
+      if (isCurrentTarget(stamp, startPinKey)) setError(providerActionMessage(err, "Couldn't update where this account is used."));
       return false;
     } finally {
-      if (mountedRef.current) setBusy(null);
+      if (isCurrentTarget(stamp, startPinKey)) setBusy(null);
     }
   }, [pinKey]);
 
   const removeAccount = useCallback(async (githubUserId: number): Promise<boolean> => {
     const api = window.ade?.ai?.copilotAccountsRemove;
     if (!api) return false;
+    const stamp = accountReadStamp();
+    const startPinKey = pinRef.current?.key ?? "";
     setBusy(`remove:${githubUserId}`);
     setError(null);
     try {
       const next = await api({ githubUserId }, pinRef.current);
-      if (!mountedRef.current) return true;
+      if (!isCurrentTarget(stamp, startPinKey)) return true;
       setSnapshot((current) => current ? {
         ...applyWrite(current, next),
         defaultGithubUserId: current.defaultGithubUserId === githubUserId ? null : current.defaultGithubUserId,
@@ -324,10 +339,10 @@ export function useCopilotAccounts(options: {
       onChangedRef.current?.();
       return true;
     } catch (err) {
-      if (mountedRef.current) setError(providerActionMessage(err, "Couldn't disconnect this GitHub account."));
+      if (isCurrentTarget(stamp, startPinKey)) setError(providerActionMessage(err, "Couldn't disconnect this GitHub account."));
       return false;
     } finally {
-      if (mountedRef.current) setBusy(null);
+      if (isCurrentTarget(stamp, startPinKey)) setBusy(null);
     }
   }, [pinKey]);
 
@@ -337,6 +352,8 @@ export function useCopilotAccounts(options: {
     enabled: boolean,
     knownMachineKeys: readonly string[] = [],
   ): Promise<boolean> => {
+    const stamp = accountReadStamp();
+    const startPinKey = pinRef.current?.key ?? "";
     const { githubUserId } = account;
     const field = targetKey === DAEX_CLOUD_WHERE_KEY ? "availableOnCloud" : "availableHere";
     // The switch moves at once, and moves back if the write fails.
@@ -346,7 +363,7 @@ export function useCopilotAccounts(options: {
     } : null);
     show(enabled);
     const saved = await setWhere(githubUserId, toggleCopilotWhereTarget(account.where, targetKey, enabled, knownMachineKeys));
-    if (!saved && mountedRef.current) show(!enabled);
+    if (!saved && isCurrentTarget(stamp, startPinKey)) show(!enabled);
     return saved;
   }, [setWhere]);
 
@@ -354,21 +371,23 @@ export function useCopilotAccounts(options: {
     const isCloud = options?.isCloud === true;
     const api = window.ade?.ai?.copilotAccountsSetDefault;
     if (!api) return false;
+    const stamp = accountReadStamp();
+    const startPinKey = pinRef.current?.key ?? "";
     setBusy(`default:${githubUserId ?? "auto"}`);
     setError(null);
     try {
       const next = await api({ githubUserId, ...(isCloud ? { isCloud: true } : {}) }, pinRef.current);
-      if (!mountedRef.current) return true;
+      if (!isCurrentTarget(stamp, startPinKey)) return true;
       // The Cloud default is the account's, so its answer may know nothing of this computer.
       setSnapshot((current) => isCloud && current ? { ...current, defaultCloudGithubUserId: githubUserId } : next);
       await announceCopilotAccountsChanged();
       onChangedRef.current?.();
       return true;
     } catch (err) {
-      if (mountedRef.current) setError(providerActionMessage(err, "Couldn't switch the active Copilot account."));
+      if (isCurrentTarget(stamp, startPinKey)) setError(providerActionMessage(err, "Couldn't switch the active Copilot account."));
       return false;
     } finally {
-      if (mountedRef.current) setBusy(null);
+      if (isCurrentTarget(stamp, startPinKey)) setBusy(null);
     }
   }, [pinKey]);
 

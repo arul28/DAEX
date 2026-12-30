@@ -352,7 +352,7 @@ struct AccountProviderKeySummary: Codable, Equatable, Identifiable {
   /// the provider's error code, which says nothing to a person.
   var rejectionText: String {
     guard let reason = effectiveRejectedReason, reason.contains(where: \.isWhitespace) else {
-      return "The provider rejected this API key."
+      return provider == "copilot" ? "GitHub rejected this token." : "The provider rejected this API key."
     }
     return ".!?".contains(reason.last ?? " ") ? reason : reason + "."
   }
@@ -2007,19 +2007,29 @@ final class CopilotAccountsStore: ObservableObject {
 
   private var lastMachineKey: String?
   private var lastIsCloud = true
+  private var loadGeneration = 0
+  private var machineDefaultGeneration = 0
   private var webSession: ASWebAuthenticationSession?
   private let anchor = CopilotWebAuthAnchor()
 
+  /// RFC 3986 unreserved characters so `+`, `&`, and `=` in machine keys never corrupt query parameters.
+  private static let queryValueAllowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+
   func load(machineKey: String?, isCloud: Bool) async {
+    loadGeneration += 1
+    let gen = loadGeneration
+    let ownerId = AccountService.shared.identity?.userId
     lastMachineKey = machineKey
     lastIsCloud = isCloud
     loading = true
     errorMessage = nil
-    defer { loading = false }
+    defer {
+      if gen == loadGeneration { loading = false }
+    }
 
     var path = "github/copilot/accounts"
     if let machineKey, !machineKey.isEmpty {
-      let encoded = machineKey.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? machineKey
+      let encoded = machineKey.addingPercentEncoding(withAllowedCharacters: Self.queryValueAllowed) ?? machineKey
       path += "?machineKey=\(encoded)"
     } else if isCloud {
       path += "?isCloud=1"
@@ -2027,10 +2037,12 @@ final class CopilotAccountsStore: ObservableObject {
 
     do {
       let data = try await request("GET", path: path, body: nil)
+      guard gen == loadGeneration, AccountService.shared.identity?.userId == ownerId else { return }
       let decoded = try JSONDecoder().decode(CopilotGithubAccountsResponse.self, from: data)
       apply(decoded, readHere: true)
       loaded = true
     } catch {
+      guard gen == loadGeneration, AccountService.shared.identity?.userId == ownerId else { return }
       errorMessage = error.localizedDescription
     }
   }
@@ -2175,13 +2187,16 @@ final class CopilotAccountsStore: ObservableObject {
 
   /// Asks a connected computer for its default. `host` nil: no computer to ask.
   func loadMachineDefault(using host: ProviderAccountsHost?) async {
+    machineDefaultGeneration += 1
+    let gen = machineDefaultGeneration
+    let ownerId = AccountService.shared.identity?.userId
     guard let host, Self.supportsMachineDefault(host) else {
       machineDefaultKnown = false
       machineDefaultGithubUserId = nil
       return
     }
     let answer = try? await host.runProviderAccountsCommand("ai.copilotAccountsList", args: [:]) as? [String: Any]
-    guard !Task.isCancelled else { return }
+    guard !Task.isCancelled, gen == machineDefaultGeneration, AccountService.shared.identity?.userId == ownerId else { return }
     machineDefaultKnown = answer != nil
     machineDefaultGithubUserId = (answer?["defaultGithubUserId"] as? NSNumber)?.intValue
   }
@@ -2270,7 +2285,7 @@ final class CopilotAccountsStore: ObservableObject {
          let message = errObj["message"] as? String, !message.isEmpty {
         throw NSError(domain: "CopilotAccounts", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: message])
       }
-      throw NSError(domain: "CopilotAccounts", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "Couldn't reach your \(Brand.name) account. Try again."])
+      throw NSError(domain: "CopilotAccounts", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "Couldn't reach your \(Brand.name) account."])
     }
     return data
   }

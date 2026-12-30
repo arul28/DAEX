@@ -544,7 +544,37 @@ describe("tracked CLI conversations", () => {
     }
   });
 
-  it.each([false, true])("isolates tracked Copilot custom routes from native sign-in (ambient tokens %s)", async ambient => {
+  it.each(["none", "oauth", "pat"] as const)("strips ambient GitHub tokens from a tracked Copilot launch (%s)", async kind => {
+    const { makeService, spawn } = await terminal("copilot");
+    const service = makeService();
+    const auth = await import("../ai/copilotAccountAuth");
+    const resolve = vi.spyOn(auth, "resolveCopilotSessionAuth").mockResolvedValue(kind === "oauth"
+      ? { kind, githubUserId: 42, login: "work", source: "copilot_app", acquireToken: async () => ({ accessToken: "oauth", expiresInSec: 7200 }) }
+      : kind === "pat" ? { kind, credentialId: "default", token: "pat" } : { kind });
+    vi.stubEnv("COPILOT_GITHUB_TOKEN", "");
+    vi.stubEnv("GH_TOKEN", "ambient");
+    vi.stubEnv("GITHUB_TOKEN", "ambient");
+    try {
+      await service.create({
+        laneId: "lane-1", title: "Copilot", cols: 80, rows: 24, tracked: true,
+        toolType: "copilot", command: "copilot", startupCommand: "copilot",
+      });
+      const env = spawn.mock.calls.at(-1)?.[2].env;
+      expect(resolve).toHaveBeenCalledWith(expect.objectContaining({ forExistingChat: false }));
+      expect(env).not.toHaveProperty("GH_TOKEN");
+      expect(env).not.toHaveProperty("GITHUB_TOKEN");
+      expect(env?.COPILOT_GITHUB_TOKEN).toBe(kind === "none" ? undefined : kind);
+    } finally {
+      resolve.mockRestore();
+      service.disposeAll();
+    }
+  });
+
+  it.each([
+    { ambient: false, windows: false },
+    { ambient: true, windows: false },
+    { ambient: true, windows: true },
+  ])("isolates tracked Copilot custom routes from native sign-in (ambient $ambient, Windows $windows)", async ({ ambient, windows }) => {
     const { makeService, spawn } = await terminal("copilot");
     const service = makeService();
     const auth = await import("../ai/copilotAccountAuth");
@@ -552,11 +582,13 @@ describe("tracked CLI conversations", () => {
     const resolve = vi.spyOn(auth, "resolveCopilotSessionAuth");
     const carry = vi.spyOn(carried, "withCopilotCarriedEnv");
     vi.mocked(readCliLaunchSignIn).mockClear();
-    const custom = { COPILOT_PROVIDER_BASE_URL: "https://custom.test", COPILOT_PROVIDER_API_KEY: "byok", COPILOT_MODEL: "custom" };
+    const urlKey = windows ? "Copilot_Provider_Base_Url" : "COPILOT_PROVIDER_BASE_URL";
+    const custom = { [urlKey]: "https://custom.test", COPILOT_PROVIDER_API_KEY: "byok", COPILOT_MODEL: "custom" };
     const keys = ["GH_TOKEN", "GITHUB_TOKEN", "COPILOT_GITHUB_TOKEN", "Gh_ToKeN"];
     for (const key of keys) vi.stubEnv(key, ambient ? "ambient" : "");
     carried.setCopilotCarriedToken({ token: "carried", hash: "fixture" });
     try {
+      if (windows) vi.stubGlobal("process", Object.create(process, { platform: { value: "win32" } }));
       await service.create({
         laneId: "lane-1", title: "Copilot", cols: 80, rows: 24, tracked: true,
         toolType: "copilot", command: "copilot", startupCommand: "copilot", env: custom,
@@ -568,6 +600,7 @@ describe("tracked CLI conversations", () => {
       expect(carry).not.toHaveBeenCalled();
       expect(readCliLaunchSignIn).not.toHaveBeenCalled();
     } finally {
+      if (windows) vi.unstubAllGlobals();
       carried.setCopilotCarriedToken(null);
       carry.mockRestore();
       resolve.mockRestore();

@@ -137,6 +137,7 @@ describe("Cloud boot sign-in wait contracts", () => {
       accounts: [{ githubUserId: 7, login: "work", state: "active", availableHere: false, availableOnCloud }],
     }));
     auth.configureCopilotAccountAuth({
+      getAccountUserId: () => "owner",
       getBaseUrl: () => "https://account.test", getBearerToken: async () => "test",
       getMachineKey: () => null, getAdeDir: () => dir, isCloud: () => true,
     });
