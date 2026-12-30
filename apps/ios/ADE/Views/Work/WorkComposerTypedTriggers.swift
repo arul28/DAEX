@@ -3045,7 +3045,7 @@ final class WorkComposerSuggestionController: ObservableObject {
         rows.append(makeRow(entry, effort: entry.defaultEffort))
       }
       if let fullBest = fullRanked.bestScore {
-        bestScore = bestScore.map { max($0, fullBest) } ?? fullBest
+        bestScore = bestScore.map { min($0, fullBest) } ?? fullBest
       }
     }
     return (rows, bestScore)
