@@ -11,10 +11,10 @@
  *   scripts/perf-launch.mjs --route /settings --project "/path/to/repo"
  */
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import {
   canAutoStartRuntime,
   canConnectToSocket,
@@ -63,14 +63,19 @@ if (!runId) {
   console.error("perf-launch: run id must contain at least one safe filename character");
   process.exit(2);
 }
-mkdirSync(join(homedir(), ".ade", "perf-runs", runId), { recursive: true });
+const explicitAdeHome = process.env.ADE_HOME?.trim();
+const adeHome = explicitAdeHome
+  ? resolve(explicitAdeHome)
+  : (existsSync(join(homedir(), ".daex")) ? join(homedir(), ".daex") : join(homedir(), ".ade"));
+const perfRunDir = join(adeHome, "perf-runs", runId);
+mkdirSync(perfRunDir, { recursive: true });
 
 const tempProjectRoot = args.noProject ? mkdtempSync(join(tmpdir(), "ade-perf-no-project-")) : null;
 const projectRoot = tempProjectRoot ?? args.projectRoot ?? process.env.ADE_PERF_PASS_DIR ?? process.cwd();
 
 console.log(`[perf-launch] tab=${args.tab ?? "(route)"} route=${route} runId=${runId}`);
 console.log(`[perf-launch] project=${projectRoot}${args.noProject ? " (no-project mode)" : ""}`);
-console.log(`[perf-launch] events → ${join(homedir(), ".ade", "perf-runs", runId, "events.jsonl")}`);
+console.log(`[perf-launch] events → ${join(perfRunDir, "events.jsonl")}`);
 console.log(`[perf-launch] press Ctrl-C to quit`);
 
 const env = {
