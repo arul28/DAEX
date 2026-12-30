@@ -412,38 +412,46 @@ export async function removeCopilotAccount(
   githubUserId: number,
   now = Date.now(),
 ): Promise<{ removed: boolean; revokedAtGitHub: boolean }> {
-  const existing = await env.DB.prepare(
-    "select * from copilot_github_grants where user_id = ? and github_user_id = ?",
-  ).bind(userId, githubUserId).first<CopilotGrantRow>();
-  const ghGrant = await loadGithubAppGrant({ db: env.DB, app: DAEX_GITHUB_APP }, userId);
-
+  const db = env.DB;
+  const ghGrant = await loadGithubAppGrant({ db, app: DAEX_GITHUB_APP }, userId);
   const optOut = ghGrant?.github_user_id === githubUserId;
-  if (!existing && (!optOut || (await readCopilotPreferences(env.DB, userId))?.reuse_github_opt_out === 1)) {
-    return { removed: false, revokedAtGitHub: false };
-  }
-  let revokedAtGitHub = false;
-  if (existing?.source === "copilot_app" && existing.access_token_sealed) {
-    const rt = await copilotGithubRuntime(env);
-    if (rt) {
-      try {
-        const accessToken = await unseal(rt.key, existing.access_token_sealed, copilotGrantAad(userId, githubUserId, "access"));
-        revokedAtGitHub = await deleteToken(rt.config, accessToken);
-      } catch {
-        revokedAtGitHub = false;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const existing = await db.prepare(
+      "select * from copilot_github_grants where user_id = ? and github_user_id = ?",
+    ).bind(userId, githubUserId).first<CopilotGrantRow>();
+    if (!existing && (!optOut || (await readCopilotPreferences(db, userId))?.reuse_github_opt_out === 1)) {
+      return { removed: false, revokedAtGitHub: false };
+    }
+    // Only remove the generation whose token we can revoke. Opt out in
+    // the same transaction so automatic reuse cannot take over on deletion.
+    const [deleted] = await db.batch([
+      db.prepare(`
+        delete from copilot_github_grants where user_id = ? and github_user_id = ?
+          and generation = ? and access_token_sha256 is ?
+      `).bind(userId, githubUserId, existing?.generation ?? null, existing?.access_token_sha256 ?? null),
+      ...(optOut ? [reusePreference(db, userId, true, now)] : []),
+      db.prepare(`
+        update copilot_github_preferences set default_cloud_github_user_id = null, updated_at = ?
+        where user_id = ? and default_cloud_github_user_id = ?
+      `).bind(now, userId, githubUserId),
+    ]);
+    if (existing && deleted?.meta?.changes !== 1) continue;
+    let revokedAtGitHub = false;
+    if (existing?.source === "copilot_app" && existing.access_token_sealed) {
+      const rt = await copilotGithubRuntime(env);
+      if (rt) {
+        try {
+          const accessToken = await unseal(rt.key, existing.access_token_sealed, copilotGrantAad(userId, githubUserId, "access"));
+          revokedAtGitHub = await deleteToken(rt.config, accessToken);
+        } catch {
+          revokedAtGitHub = false;
+        }
       }
     }
+    logGithubApp({ app: "copilot", event: "github_app.disconnected", userId, githubUserId, source: existing?.source ?? "github_app" });
+    return { removed: true, revokedAtGitHub };
   }
-  // Opt out atomically so deleting the grant cannot briefly re-enable automatic reuse.
-  await env.DB.batch([
-    env.DB.prepare("delete from copilot_github_grants where user_id = ? and github_user_id = ?").bind(userId, githubUserId),
-    ...(optOut ? [reusePreference(env.DB, userId, true, now)] : []),
-    env.DB.prepare(`
-      update copilot_github_preferences set default_cloud_github_user_id = null, updated_at = ?
-      where user_id = ? and default_cloud_github_user_id = ?
-    `).bind(now, userId, githubUserId),
-  ]);
-  logGithubApp({ app: "copilot", event: "github_app.disconnected", userId, githubUserId, source: existing?.source ?? "github_app" });
-  return { removed: true, revokedAtGitHub };
+  throw new Error("copilot_github_grant_kept_changing");
 }
 
 export type CopilotServedToken = {
@@ -605,7 +613,7 @@ async function renewCopilotAppRow(
     ? await seal(rt.key, nextTokens.refreshToken, copilotGrantAad(row.user_id, row.github_user_id, "refresh"))
     : row.refresh_token_sealed;
   const nextGeneration = row.generation + 1;
-  const saved = await rt.db.prepare(`
+  const save = rt.db.prepare(`
     update copilot_github_grants
        set access_token_sealed = ?, access_token_sha256 = ?, access_expires_at = ?,
            refresh_token_sealed = ?, refresh_expires_at = ?,
@@ -625,12 +633,17 @@ async function renewCopilotAppRow(
     row.github_user_id,
     row.generation,
     leaseId,
-  ).run().catch(() => null);
+  );
 
-  // GitHub already rotated the chain. A missed lease or an ambiguous D1
-  // commit must never hand out a token for a disconnected or replaced grant.
-  const persisted = saved?.meta?.changes === 1;
-  if (!persisted) {
+  // Retry the same sealed pair, never the spent refresh token. After each
+  // ambiguous write check ownership before trying again or serving a token.
+  let persisted = false;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const saved = await save.run().catch(() => null);
+    if (saved?.meta?.changes === 1) {
+      persisted = true;
+      break;
+    }
     let current: CopilotGrantRow | null | undefined;
     try {
       current = await rt.db.prepare(
@@ -654,6 +667,10 @@ async function renewCopilotAppRow(
       }
       return { kind: "unavailable", retryAfterSec: 15 };
     }
+    if (current.lease_id !== leaseId) break;
+    if (attempt < 2) await sleep(200 * (attempt + 1));
+  }
+  if (!persisted) {
     logGithubApp({ app: "copilot", event: "github_app.refresh_unpersisted", userId: row.user_id, generation: nextGeneration });
   }
 

@@ -54,6 +54,20 @@ describe("isAllowedAdeAction", () => {
     expect(isCtoOnlyAdeAction("chat", "launchCli")).toBe(false);
   });
 
+  it.each([
+    "copilotAccountsReuseGithub", "copilotAccountsSignInStart", "copilotAccountsSetWhere",
+    "copilotAccountsRemove", "copilotAccountsSetDefault",
+  ])("allows only a privileged user client to call ai.%s", action => {
+    const caller = { role: "cto" as const, userClient: true, remoteBrain: false };
+    expect(isAllowedAdeAction("ai", action)).toBe(true);
+    expect(adeActionCallerRefusal("ai", action, caller)).toBeNull();
+    for (const role of ["agent", "cto"] as const) {
+      expect(adeActionCallerRefusal("ai", action, { ...caller, role, userClient: false })?.kind).toBe("policy");
+    }
+    expect(adeActionCallerRefusal("ai", action, { ...caller, role: "agent" })?.kind).toBe("policy");
+    expect(isAutomationAllowedAdeAction("ai", action)).toBe(false);
+  });
+
   it("gates every account-vault credential mutation and read behind the CTO", () => {
     // `remove` and `set` reach every machine the user signs in on, a strictly
     // larger blast radius than a project secret, so an ordinary agent session

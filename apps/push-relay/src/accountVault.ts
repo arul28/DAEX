@@ -443,6 +443,12 @@ async function copilotMirror(key: CryptoKey | null, userId: string, row: VaultRo
   return { revision, token: primary, where: copilotCloudKeyScope("integration", "cloud-key-copilot", storedWhere(where)) };
 }
 
+// An incremental reader can already be past either row, even when the
+// previous write landed on a Worker whose clock was slightly ahead.
+function nextMirrorRevision(now: number, primary: string, legacy: string): string {
+  return new Date(Math.max(now, Date.parse(primary) + 1, Date.parse(legacy) + 1)).toISOString();
+}
+
 async function vaultRowWhere(key: CryptoKey | null, userId: string, row: VaultRowRecord): Promise<WhereScope | null> {
   const stored = storedWhere(row.where_scope);
   if (!row.copilot_cloud) return copilotCloudKeyScope(row.item_kind, row.item_key, stored) ?? stored;
@@ -802,16 +808,21 @@ async function handleWrite(
       const mirror = await copilotMirror(key, userId, primary);
       if (mirror === undefined) return vaultUnavailable();
       if (mirror) {
+        const mirrorAt = nextMirrorRevision(clock.nowMs, primary.updated_at, mirror.revision);
         for (const { write, sealed } of rotations) {
-          if (parseCloudSignIn(write.value)?.token === mirror.token) continue;
-          // Only retire the unchanged mirror if this exact freshly sealed
-          // replacement won the write in the same transaction.
-          statements.push(env.DB.prepare(`${VAULT_TOMBSTONE}
+          const rotated = parseCloudSignIn(write.value)?.token !== mirror.token;
+          if (!rotated && write.where === undefined) continue;
+          // A rotation retires the mirror. A scope edit with the same PAT
+          // republishes it for incremental readers without pinning its scope.
+          // Both depend on this exact sealed write winning the transaction.
+          const update = rotated ? VAULT_TOMBSTONE
+            : `update account_vault_items set updated_at = ${NEXT_UPDATED_AT}, where_at = ?`;
+          statements.push(env.DB.prepare(`${update}
             where user_id = ? and scope_key = 'all' and item_kind = 'provider_api_key' and item_key = 'copilot'
               and deleted = 0 and where_scope is null and updated_at = ?
               and exists (select 1 from account_vault_items where user_id = ? and scope_key = 'all'
                 and item_kind = 'integration' and item_key = 'cloud-key-copilot' and deleted = 0 and ciphertext = ?)
-          `).bind(updatedAt, updatedAt, writerDeviceId, userId, primary.updated_at, userId, sealed));
+          `).bind(mirrorAt, mirrorAt, rotated ? writerDeviceId : mirrorAt, userId, primary.updated_at, userId, sealed));
         }
       }
     }
@@ -1005,7 +1016,7 @@ async function handleWhereWrite(request: Request, env: VaultEnv, userId: string)
     refs.push({ scope, kind, key });
   }
   for (let attempt = 0; attempt < WHERE_WRITE_TRIES; attempt += 1) {
-    const writes = new Map<string, { scope: string; kind: string; key: string; was: string; where: string }>();
+    const writes = new Map<string, { scope: string; kind: string; key: string; was: string; where: string | null }>();
     for (const ref of refs) {
       const row = await readVaultRow(env, userId, ref);
       if (!row || row.deleted) continue;
@@ -1029,8 +1040,24 @@ async function handleWhereWrite(request: Request, env: VaultEnv, userId: string)
       writes.set(`${ref.scope} ${ref.kind} ${ref.key}`, { ...ref, was: row.updated_at, where });
     }
     if (!writes.size) return json({ ok: true, changed: 0 });
+    let at = new Date().toISOString();
+    const legacy = writes.get("all integration cloud-key-copilot");
+    if (legacy && !writes.has("all provider_api_key copilot")) {
+      const ref = { scope: "all", kind: "provider_api_key", key: "copilot" };
+      const primary = await readVaultRow(env, userId, ref);
+      if (primary?.copilot_cloud) {
+        const mirror = await copilotMirror(await vaultKey(env), userId, primary);
+        if (mirror === undefined) return vaultUnavailable();
+        if (mirror && mirror.revision !== legacy.was) continue;
+        // Advance both revisions under the same compare-and-set. Null keeps
+        // the primary inheriting future changes from the legacy Cloud slot.
+        if (mirror) {
+          at = nextMirrorRevision(Date.now(), primary.updated_at, mirror.revision);
+          writes.set("all provider_api_key copilot", { ...ref, was: primary.updated_at, where: null });
+        }
+      }
+    }
     const items = JSON.stringify([...writes.values()]);
-    const at = new Date().toISOString();
     const releaseMcpOwner =
       (change.kind === "where" && change.where.mode !== "everywhere")
       || (change.kind === "machine" && !change.on)

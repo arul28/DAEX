@@ -25,6 +25,7 @@ import type {
   CopilotMachineAccountsSnapshot,
 } from "../../../shared/types/copilotAccounts";
 import { parseCopilotWhereChange } from "../../../shared/types/copilotAccounts";
+import { AdeExpectedError } from "../../../shared/expectedError";
 import { isRecord } from "../../../shared/guards";
 import { DEFAULT_API_CREDENTIAL_ID, cloudProviderKeyEligible, providerKeyEligible } from "../../../shared/types/apiCredentials";
 import {
@@ -184,7 +185,7 @@ export async function listCopilotOAuthAccounts(options?: {
     const data = await client.listAccounts(
       customScope ? { machineKey: options?.machineKey, isCloud: options?.isCloud } : undefined,
     );
-    if (getCopilotAccountClient() !== client || revision !== client.cacheRevision) return null;
+    if (!Array.isArray(data?.accounts) || getCopilotAccountClient() !== client || revision !== client.cacheRevision) return null;
     if (!customScope) setCachedCopilotAccounts({ at: Date.now(), data });
     return data;
   } catch {
@@ -341,8 +342,13 @@ export async function resolveCopilotSessionAuth(options?: {
 
   // Recheck the scope and default at session open, including changes made from another device.
   const activeClient = getCopilotAccountClient();
+  const revision = activeClient?.cacheRevision;
   const listed = await listCopilotOAuthAccounts({ force: options?.forExistingChat !== undefined });
-  if (activeClient !== getCopilotAccountClient()) return { kind: "none" };
+  // A failed or invalidated lookup is not permission to change accounts.
+  // Signed-out clients and a confirmed empty list can still use local auth.
+  if (activeClient !== getCopilotAccountClient() || (activeClient && (!listed || revision !== activeClient.cacheRevision))) {
+    throw new AdeExpectedError("Could not check your Copilot accounts. Try again.", "user");
+  }
   const oauth = listed ? pickActiveOAuthAccount(listed, isCloud, options?.githubUserId, options?.forExistingChat) : null;
   if (oauth && activeClient) {
     return {

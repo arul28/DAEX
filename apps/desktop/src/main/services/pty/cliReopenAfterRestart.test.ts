@@ -544,6 +544,94 @@ describe("tracked CLI conversations", () => {
     }
   });
 
+  it("keeps the selected Copilot PAT on launch and resume without forwarding ambient tokens", async () => {
+    const { makeService, spawn, sessionService } = await terminal("copilot");
+    const service = makeService();
+    const keys = await import("../ai/apiKeyStore");
+    const summary = vi.spyOn(keys, "getApiCredentialSummary").mockReturnValue({
+      provider: "copilot", credentialId: "work", label: "Work", source: "store", createdAt: "", updatedAt: "",
+      useWhenSignedOut: false, useForCloudChats: false,
+    });
+    const key = vi.spyOn(keys, "getApiCredentialKey").mockImplementation((provider, id) =>
+      provider === "copilot" && id === "work" ? "selected-pat" : null);
+    for (const name of ["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"]) vi.stubEnv(name, "ambient");
+    try {
+      const { sessionId, ptyId } = await service.create({
+        laneId: "lane-1", title: "CLI", cols: 80, rows: 24, toolType: "copilot",
+        runtimeCliLaunch: { provider: "copilot", permissionMode: "default", credentialId: "work" },
+      });
+      const metadata = sessionService.get(sessionId)?.resumeMetadata;
+      expect(metadata?.launch.credentialId).toBe("work");
+      service.dispose({ sessionId, ptyId });
+      await service.resumeSession({ sessionId });
+      expect(spawn).toHaveBeenCalledTimes(2);
+      for (const [, , options] of spawn.mock.calls) {
+        expect(options.env?.COPILOT_GITHUB_TOKEN).toBe("selected-pat");
+        expect(options.env).not.toHaveProperty("GH_TOKEN");
+        expect(options.env).not.toHaveProperty("GITHUB_TOKEN");
+      }
+    } finally {
+      key.mockRestore();
+      summary.mockRestore();
+      service.disposeAll();
+    }
+  });
+
+  it.each(["oauth", "pat"] as const)("replaces a held Copilot shell with a fresh %s login and its first prompt", async kind => {
+    const { makeService, spawn, latestPty } = await terminal("copilot");
+    const service = makeService();
+    const auth = await import("../ai/copilotAccountAuth");
+    const resolve = vi.spyOn(auth, "resolveCopilotSessionAuth").mockResolvedValue({ kind: "none" });
+    vi.stubEnv("COPILOT_GITHUB_TOKEN", "");
+    vi.stubEnv("GITHUB_TOKEN", "ambient");
+    const initialPrompt = "Review the pending change";
+    try {
+      const { sessionId } = await service.create({
+        laneId: "lane-1", title: "CLI", cols: 80, rows: 24, toolType: "copilot",
+        runtimeCliLaunch: { provider: "copilot", permissionMode: "default", initialPrompt },
+      });
+      expect(service.getSignInNeed(sessionId)).toMatchObject({ reason: "no-login", holdsFirstMessage: true });
+      const shell = latestPty();
+      expect(spawn.mock.calls[0]?.[2].env).not.toHaveProperty("COPILOT_GITHUB_TOKEN");
+      resolve.mockResolvedValue(kind === "oauth"
+        ? { kind, githubUserId: 42, login: "work", source: "copilot_app", acquireToken: async () => ({ accessToken: "oauth", expiresInSec: 7200 }) }
+        : { kind, credentialId: "default", token: "pat" });
+      expect(await service.releaseSignInHold({ sessionId, action: "signed-in" })).toEqual({ released: true });
+      expect(shell.write).not.toHaveBeenCalled();
+      expect(spawn).toHaveBeenCalledTimes(2);
+      const [, args, options] = spawn.mock.calls[1]!;
+      expect(options.env?.COPILOT_GITHUB_TOKEN).toBe(kind);
+      expect(options.env).not.toHaveProperty("GITHUB_TOKEN");
+      expect(args).toEqual(expect.arrayContaining(["-i", initialPrompt]));
+      expect(await service.releaseSignInHold({ sessionId, action: "signed-in" })).toEqual({ released: false });
+    } finally {
+      resolve.mockRestore();
+      service.disposeAll();
+    }
+  });
+
+  it("refuses to spawn Copilot under another login when the selected OAuth grant cannot issue a token", async () => {
+    const { makeService, spawn } = await terminal("copilot");
+    const service = makeService();
+    const auth = await import("../ai/copilotAccountAuth");
+    const resolve = vi.spyOn(auth, "resolveCopilotSessionAuth").mockResolvedValue({
+      kind: "oauth", githubUserId: 42, login: "work", source: "copilot_app",
+      acquireToken: async () => { throw new Error("temporary directory error"); },
+    });
+    vi.stubEnv("COPILOT_GITHUB_TOKEN", "");
+    vi.stubEnv("GH_TOKEN", "ambient");
+    try {
+      await expect(service.create({
+        laneId: "lane-1", title: "CLI", cols: 80, rows: 24, toolType: "copilot",
+        runtimeCliLaunch: { provider: "copilot", permissionMode: "default" },
+      })).rejects.toThrow(/selected Copilot account/);
+      expect(spawn).not.toHaveBeenCalled();
+    } finally {
+      resolve.mockRestore();
+      service.disposeAll();
+    }
+  });
+
   it.each(["none", "oauth", "pat"] as const)("strips ambient GitHub tokens from a tracked Copilot launch (%s)", async kind => {
     const { makeService, spawn } = await terminal("copilot");
     const service = makeService();

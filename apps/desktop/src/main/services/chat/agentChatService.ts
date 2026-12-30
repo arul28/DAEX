@@ -25348,6 +25348,7 @@ export function createAgentChatService(args: {
       pointer: named.pointer,
       ref: named.ref,
       instanceId: parkedThreadAccountId(managed),
+      ...(provider === "copilot" && managed.session.githubUserId ? { githubUserId: managed.session.githubUserId } : {}),
       presetId: managed.session.presetId?.trim() || null,
       credentialId: managed.session.credentialId?.trim() || null,
       routeKey: parkedThreadRouteKey(provider, managed.session),
@@ -25383,6 +25384,7 @@ export function createAgentChatService(args: {
    */
   const restoreParkedThreadPointer = (managed: ManagedChatSession, parked: ParkedProviderThread): void => {
     const pointer = parked.pointer;
+    if (parked.provider === "copilot" && parked.githubUserId) managed.session.githubUserId = parked.githubUserId;
     if (pointer.threadId) managed.session.threadId = pointer.threadId;
     if (pointer.providerSessionId) managed.seededProviderSessionId = pointer.providerSessionId;
     if (pointer.droidSdkSessionId) managed.seededDroidSdkSessionId = pointer.droidSdkSessionId;
@@ -25409,7 +25411,11 @@ export function createAgentChatService(args: {
     if (!current) return;
     try {
       fs.mkdirSync(path.dirname(metadataPathFor(sessionId)), { recursive: true });
-      writePersistedStateFile(metadataPathFor(sessionId), { ...current, ...pointer, updatedAt: nowIso() }, {
+      writePersistedStateFile(metadataPathFor(sessionId), {
+        ...current, ...pointer,
+        ...(parked.provider === "copilot" && parked.githubUserId ? { githubUserId: parked.githubUserId } : {}),
+        updatedAt: nowIso(),
+      }, {
         validate: isPersistedChatStateShape,
         fsync: true,
       });
@@ -75314,7 +75320,9 @@ export function createAgentChatService(args: {
         codexForkBeforeTurnId = forkPoint.nextTurnId;
       }
     }
+    const explicitCopilot = targetProvider === "copilot" && args.githubUserId != null;
     const sameRouteFork = !ended && handoffMode === "fork"
+      && (!explicitCopilot || managed.session.githubUserId === args.githubUserId)
       && !forkIntoDifferentLane
       && providerSupportsHandoffFork(sourceProvider)
       && targetProvider === sourceProvider
@@ -75323,8 +75331,9 @@ export function createAgentChatService(args: {
     // A native fork needs the source account's history. Both forks and briefs
     // keep an explicit credential within its provider. Use the same choice for
     // Cloud preflight and creation, without also picking a subscription.
-    const forkPreset = sameRouteFork && targetDescriptor.id === managed.session.modelId ? managed.session.presetId?.trim() : undefined;
-    const forkKey = !forkPreset && targetProvider === sourceProvider
+    const forkPreset = !explicitCopilot && sameRouteFork && targetDescriptor.id === managed.session.modelId
+      ? managed.session.presetId?.trim() : undefined;
+    const forkKey = !explicitCopilot && !forkPreset && targetProvider === sourceProvider
       ? managed.session.credentialId?.trim() : undefined;
     const forkGithubUserId = targetProvider === "copilot" && !forkPreset && !forkKey
       ? args.githubUserId ?? (handoffMode === "fork" && sourceProvider === "copilot" ? managed.session.githubUserId : undefined)

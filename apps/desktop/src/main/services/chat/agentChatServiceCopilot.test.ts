@@ -2,6 +2,7 @@ import {
   type AgentChatEventEnvelope,
   createService,
   flushAllQueuedTranscriptWrites,
+  installRealTranscriptParser,
   fs,
   mockState,
   parseAgentChatTranscript,
@@ -103,7 +104,33 @@ describe("copilot chat runtime", () => {
     }
   });
 
-  it("pins the chosen account on handoff to Copilot, inherits it on fork and drops it on switch away", async () => {
+  it.each(["credentialId", "presetId"] as const)("honors a fork's GitHub account over its source %s", async field => {
+    const { service } = createService();
+    const route = vi.spyOn(harnessLaunch, "resolveLaunchBrain").mockReturnValue({
+      status: "ready", provider: "copilot", presetId: null, model: "auto", passthroughModelId: true, env: {},
+    });
+    try {
+      const source = await service.createSession({
+        laneId: "lane-1", provider: "copilot", model: "auto", modelId: "github-copilot/auto", [field]: "work",
+      });
+      expect(source[field]).toBe("work");
+      writeTestTranscriptEnvelopes(source.id, [
+        { sessionId: source.id, timestamp: "2026-07-10T11:01:00Z", event: { type: "user_message", messageId: "m1", text: "Review", turnId: "t1" } },
+        { sessionId: source.id, timestamp: "2026-07-10T11:01:01Z", event: { type: "done", turnId: "t1", status: "completed" } },
+      ] as AgentChatEventEnvelope[]);
+      const { session } = await service.handoffSession({
+        sourceSessionId: source.id, mode: "fork", targetModelId: "github-copilot/auto", githubUserId: 42,
+      });
+      expect(session.githubUserId).toBe(42);
+      expect(session.credentialId).toBeUndefined();
+      expect(session.presetId).toBeUndefined();
+    } finally {
+      route.mockRestore();
+    }
+  });
+
+  it("pins the Copilot account on handoff, inherits it on fork and restores it only with its parked thread", async () => {
+    installRealTranscriptParser();
     const events: AgentChatEventEnvelope[] = [];
     const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
     const auth = await import("../ai/copilotAccountAuth");
@@ -131,6 +158,15 @@ describe("copilot chat runtime", () => {
       expect(outgoing.githubUserId).toBeUndefined();
       expect(readPersistedChatState(session.id)?.githubUserId).toBeUndefined();
       expect((await service.getSessionSummary(session.id))?.githubUserId).toBeUndefined();
+      const parked = readPersistedChatState(session.id).parkedProviderThreads?.copilot;
+      expect(parked).toMatchObject({ githubUserId: 42 });
+      service.forceDisposeAll();
+      await flushAllQueuedTranscriptWrites();
+      const { service: reopened } = createService();
+      await reopened.resumeSession({ sessionId: session.id });
+      const returned = await reopened.updateSession({ sessionId: session.id, modelId: "github-copilot/auto" });
+      expect(returned.githubUserId).toBe(42);
+      expect(readPersistedChatState(session.id)).toMatchObject({ githubUserId: 42, copilotSdkSessionId: parked.ref });
     } finally {
       resolve.mockRestore();
     }

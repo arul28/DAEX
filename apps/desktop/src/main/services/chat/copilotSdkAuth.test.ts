@@ -170,6 +170,35 @@ describe("Copilot session authorization", () => {
     }, fresh]);
   });
 
+  it.each(["failure", "invalidation"])("does not change Copilot identity during a directory %s", async reason => {
+    const env = { COPILOT_HOME: "/fixture", GH_CONFIG_DIR: "/fixture" };
+    const local = { ...env, COPILOT_GITHUB_TOKEN: "local" };
+    const keys = await import("../ai/apiKeyStore");
+    vi.spyOn(keys, "getApiCredentialSummary").mockReturnValue({
+      provider: "copilot", credentialId: "default", label: "PAT", source: "store", createdAt: "", updatedAt: "",
+      useWhenSignedOut: true, useForCloudChats: true,
+    });
+    const read = vi.spyOn(keys, "getApiCredentialKey").mockReturnValue("stored-pat");
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      if (reason === "failure") return new Response(null, { status: 503 });
+      invalidateCopilotAccountAuthCache();
+      return Response.json({ accounts: [] });
+    });
+    configureCopilotAccountAuth({
+      getAccountUserId: () => "owner", getBaseUrl: () => "https://account.test", getBearerToken: async () => "session",
+      getMachineKey: () => "laptop", isCloud: () => false, getAdeDir: () => null,
+    });
+    for (const launch of [local, env]) {
+      await expect(resolveCopilotSessionAuth({ env: launch, forExistingChat: false })).rejects.toThrow(/try again/i);
+    }
+    expect(read).not.toHaveBeenCalled();
+    fetch.mockImplementation(async () => Response.json({ accounts: [] }));
+    expect(await resolveCopilotSessionAuth({ env: local })).toEqual({ kind: "local" });
+    expect(await resolveCopilotSessionAuth({ env })).toMatchObject({ kind: "pat" });
+    configureCopilotAccountAuth(null);
+    expect(await resolveCopilotSessionAuth({ env: local })).toEqual({ kind: "local" });
+  });
+
   it("accepts an eligible stored PAT at the tracked Copilot CLI gate", async () => {
     const keys = await import("../ai/apiKeyStore");
     vi.spyOn(keys, "getApiCredentialSummary").mockReturnValue({

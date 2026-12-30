@@ -20,6 +20,7 @@ import { openMigratedMemoryDb } from "./sqliteD1";
 
 function sqliteD1() {
   const db = openMigratedMemoryDb();
+  let failRefreshWrite = false;
   let afterGrantRead: (() => Promise<void>) | undefined;
   const statement = (sql: string, values: unknown[]) => ({
     bind: (...next: unknown[]) => statement(sql, next),
@@ -34,12 +35,17 @@ function sqliteD1() {
     },
     all: async <T>() => ({ results: db.prepare(sql).all(...values) as T[], success: true, meta: {} }),
     run: async () => {
+      if (failRefreshWrite && sql.includes("set access_token_sealed")) {
+        failRefreshWrite = false;
+        throw new Error("D1 temporarily unavailable");
+      }
       const changes = Number(db.prepare(sql).run(...values).changes);
       return { success: true, meta: { changes } };
     },
   });
   return {
     raw: db,
+    failNextRefreshWrite: () => { failRefreshWrite = true; },
     afterNextGrantRead: (run: () => Promise<void>) => { afterGrantRead = run; },
     prepare: (sql: string) => statement(sql, []),
     batch: async (statements: Array<{ run: () => Promise<unknown> }>) => {
@@ -312,6 +318,32 @@ describe("GitHub Copilot multi-account OAuth routes", () => {
     });
     await expect(w.callCopilot("POST", COPILOT_GITHUB_PATHS.token, { machineKey: "laptop", githubUserId: 2002 }))
       .rejects.toThrow("D1 temporarily unavailable");
+  });
+
+  it("disconnects and revokes the winning generation when a renewal races deletion", async () => {
+    const w = createTestWorld();
+    const githubUserId = 2002;
+    await w.connectCopilotApp("user_1", { id: githubUserId, login: "work" });
+    expect((await w.callCopilot("PUT", COPILOT_GITHUB_PATHS.defaultCloud, { githubUserId })).status).toBe(200);
+    w.db.raw.prepare("update copilot_github_grants set access_expires_at = ?").run(Date.now() + 60 * 60_000);
+    w.db.afterNextGrantRead(async () => {
+      const renewed = await w.callCopilot("POST", COPILOT_GITHUB_PATHS.token, { githubUserId });
+      expect(renewed.body).toMatchObject({ accessToken: "ghu_tok_2" });
+    });
+    const removed = await w.callCopilot("DELETE", COPILOT_GITHUB_PATHS.accounts + "/2002");
+    expect(removed.body).toMatchObject({ accounts: [], defaultCloudGithubUserId: null, revokedAtGitHub: true });
+    expect(w.revokedTokens).toContain("ghu_tok_2");
+  });
+
+  it("persists a rotated token pair after a transient write failure without repeating the exchange", async () => {
+    const w = createTestWorld();
+    await w.connectCopilotApp("user_1", { id: 2002, login: "work" });
+    w.db.raw.prepare("update copilot_github_grants set access_expires_at = ?").run(Date.now() + 60 * 60_000);
+    w.db.failNextRefreshWrite();
+    const token = () => w.callCopilot("POST", COPILOT_GITHUB_PATHS.token, { githubUserId: 2002 });
+    expect((await token()).body).toMatchObject({ accessToken: "ghu_tok_2", generation: 2 });
+    expect((await token()).body).toMatchObject({ accessToken: "ghu_tok_2", generation: 2 });
+    expect(w.revokedTokens).not.toContain("ghu_tok_2");
   });
 
   it.each(["disconnect", "reconnect"])("revokes an orphaned refresh after a concurrent %s", async operation => {

@@ -36,7 +36,14 @@ async function probe(provider: NativeKeyProvider, key: string): Promise<"ok" | "
       return response.ok ? "ok" : "quota";
     }
     if (response.status >= 500 || response.status === 408) return "network";
-    if (provider === "copilot" && (response.status === 401 || response.status === 403)) {
+    if (provider === "copilot" && response.status === 403) {
+      if (response.headers.has("retry-after") || response.headers.get("x-ratelimit-remaining") === "0") {
+        await response.body?.cancel();
+        return "quota";
+      }
+      return /secondary rate limit|abuse/i.test(await response.text()) ? "quota" : "invalid";
+    }
+    if (provider === "copilot" && response.status === 401) {
       await response.body?.cancel();
       return "invalid";
     }

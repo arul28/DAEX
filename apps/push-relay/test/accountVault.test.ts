@@ -104,6 +104,31 @@ describe("account vault", () => {
     expect(await read(true)).toContainEqual(expect.objectContaining({ key: dedicated.key, withheld: true, value: null }));
   });
 
+  it.each(["where", "put"])("publishes an inherited Copilot scope change to incremental readers via %s", async mode => {
+    const legacy = sealed({ kind: "integration", key: "cloud-key-copilot", value: JSON.stringify({ v: 1, token: "cloud-pat" }) });
+    const primary = sealed({ kind: "provider_api_key", key: "copilot", value: "cloud-pat" });
+    await put([legacy, primary]);
+    // A previous Worker stamped the Cloud row ahead of the primary.
+    raw.exec(`update account_vault_items set updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', updated_at, '+1 second')
+      where item_key = 'cloud-key-copilot'`);
+    const read = async (cursor?: unknown) => (await call("GET",
+      "/attention/account/vault" + (cursor ? "?since=" + encodeURIComponent(String(cursor)) : ""), undefined, USER,
+      { "x-ade-vault-where": "1", "x-ade-machine-kind": "cloud" })).body;
+    const initial = await read();
+    expect(initial.items).toContainEqual(expect.objectContaining(primary));
+    expect(initial.cursor).toBeTruthy();
+    const where = { mode: "only", machines: [] };
+    const edit = mode === "where"
+      ? await call("PUT", "/attention/account/vault/where", { items: [legacy], machine: "__ade_cloud__", on: false })
+      : await put([{ ...legacy, where }]);
+    expect(edit.status).toBe(200);
+    const delta = await read(initial.cursor);
+    expect(delta.items).toContainEqual(expect.objectContaining({ key: primary.key, where, value: null, withheld: true }));
+    expect(delta.items).toEqual((await read()).items);
+    await call("PUT", "/attention/account/vault/where", { items: [legacy], machine: "__ade_cloud__", on: true });
+    expect((await read(delta.cursor)).items).toContainEqual(expect.objectContaining(primary));
+  });
+
   it.each(["mirror", "distinct", "scoped"])("retires only a proven Copilot mirror on rotation and deletion (%s)", async kind => {
     const legacy = sealed({ kind: "integration", key: "cloud-key-copilot", value: JSON.stringify({ v: 1, token: "old-pat" }) });
     const primary = sealed({ kind: "provider_api_key", key: "copilot", value: kind === "distinct" ? "personal" : "old-pat",
