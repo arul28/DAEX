@@ -2468,9 +2468,9 @@ struct WorkModelSelectionPendingCard: View {
         isBusy: busy,
         cloudCatalog: cloudCatalog,
         restingCloudChatId: restingCloudChatId,
-        existingCloudChat: existingCloudChat,
         freeModelsMachine: catalogMachine,
         catalogMachine: catalogMachine,
+        existingCloudChat: existingCloudChat,
         onSelect: { option, pickedReasoning, provider, pickedFastMode in
           draft?.model = (request, option, provider, pickedReasoning ?? "", pickedFastMode)
           selectedModel = option
