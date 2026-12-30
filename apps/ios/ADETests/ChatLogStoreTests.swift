@@ -316,6 +316,44 @@ final class ChatLogStoreTests: XCTestCase {
     XCTAssertEqual(sequences(b.events), [1])
   }
 
+  func testLockedOpenPreservesOtherChatsAndAllowsForgetAfterUnlock() async {
+    let seed = makeStore()
+    let saved = event(7, tag: "offline")
+    await seed.append(chatA, events: [saved], generation: 4)
+    await seed.append(chatC, events: [event(8)], generation: 5)
+    await seed.close()
+
+    let blocked = makeStore()
+    // WAL allows concurrent readers. Hold a rollback-journal lock through both open attempts.
+    do {
+      let path = directory.appendingPathComponent(ChatLogStore.fileName).path
+      var raw: OpaquePointer?
+      let rc = sqlite3_open_v2(path, &raw, SQLITE_OPEN_READWRITE, nil)
+      defer { sqlite3_close(raw) }
+      guard rc == SQLITE_OK, let raw else { return XCTFail("Could not open the seeded cache") }
+      guard sqlite3_exec(raw, "pragma journal_mode = delete; begin exclusive", nil, nil, nil) == SQLITE_OK else {
+        return XCTFail("Could not lock the seeded cache")
+      }
+      defer { sqlite3_exec(raw, "rollback", nil, nil, nil) }
+
+      let unavailable = await blocked.loadTail(chatA, maxEvents: 10, maxBytes: 1_000_000)
+      XCTAssertTrue(unavailable.events.isEmpty)
+    }
+
+    // Forget on the same store while ordinary reads are still backing off.
+    await blocked.purgeMachine(chatC.machineKey)
+    await blocked.close()
+
+    let reader = makeStore()
+    let recovered = await reader.loadTail(chatA, maxEvents: 10, maxBytes: 1_000_000)
+    XCTAssertEqual(recovered.events, [saved])
+    XCTAssertEqual(recovered.meta?.generation, 4)
+    let forgotten = await reader.loadTail(chatC, maxEvents: 10, maxBytes: 1_000_000)
+    XCTAssertTrue(forgotten.events.isEmpty)
+    XCTAssertNil(forgotten.meta)
+    await reader.close()
+  }
+
   func testSchemaVersionMismatchRecreatesTheFile() async throws {
     let store = makeStore()
     await store.append(chatA, events: [event(1)], generation: 1)

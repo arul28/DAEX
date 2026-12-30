@@ -127,6 +127,7 @@ actor ChatLogStore {
   private var db: OpaquePointer?
   private var statements: [String: OpaquePointer] = [:]
   private var needsReset = false
+  private var opening = false
   private var openRetryAfter: Date?
   private var inTransaction = false
   private var statementFailed = false
@@ -428,7 +429,7 @@ actor ChatLogStore {
 
   func drop(_ key: ChatLogKey) {
     removePending(key)
-    guard ensureOpen() else { return }
+    guard ensureOpen(forRemoval: true) else { return }
     transaction("drop") {
       deleteChat(key)
     }
@@ -439,7 +440,7 @@ actor ChatLogStore {
     for key in pending.keys where key.machineKey == machineKey {
       removePending(key)
     }
-    guard ensureOpen() else { return }
+    guard ensureOpen(forRemoval: true) else { return }
     transaction("purgeMachine") {
       for table in ["chat_log_events", "chat_log_sessions"] {
         run(
@@ -462,7 +463,7 @@ actor ChatLogStore {
     for key in pending.keys where key.machineKey == machineKey && !keysToKeep.contains(key) {
       removePending(key)
     }
-    guard ensureOpen() else { return }
+    guard ensureOpen(forRemoval: true) else { return }
     let staleKeys = persistedKeys(machineKey: machineKey).filter { !keysToKeep.contains($0) }
     guard !staleKeys.isEmpty else { return }
     transaction("purgeMachineKeeping") {
@@ -494,7 +495,7 @@ actor ChatLogStore {
     for key in Array(pending.keys) where !keysToKeep.contains(key) {
       removePending(key)
     }
-    guard ensureOpen() else { return }
+    guard ensureOpen(forRemoval: true) else { return }
     let staleKeys = persistedKeys(machineKey: nil).filter { !keysToKeep.contains($0) }
     guard !staleKeys.isEmpty else { return }
     transaction("purgeAllKeeping") {
@@ -951,7 +952,7 @@ actor ChatLogStore {
 
   // MARK: - Connection
 
-  private func ensureOpen() -> Bool {
+  private func ensureOpen(forRemoval: Bool = false) -> Bool {
     if needsReset {
       needsReset = false
       chatLogLog.error("resetting chat log store after a corruption error")
@@ -959,21 +960,22 @@ actor ChatLogStore {
       deleteFiles()
     }
     if db != nil { return true }
-    if let retryAfter = openRetryAfter, Date() < retryAfter { return false }
-    if openDatabase() {
-      openRetryAfter = nil
+    // A forget or deletion may only be requested once, after the lock has cleared.
+    if !forRemoval, let retryAfter = openRetryAfter, Date() < retryAfter { return false }
+    for attempt in 1...2 {
+      if openDatabase() {
+        openRetryAfter = nil
+        return true
+      }
+      closeConnection()
+      // A lock or unavailable storage can prevent opening a healthy cache.
+      // Only rebuild on positive evidence from this attempt.
+      if attempt == 1 && needsReset {
+        chatLogLog.error("recreating corrupt or incompatible chat log store")
+        deleteFiles()
+      }
       needsReset = false
-      return true
     }
-    chatLogLog.error("open failed; deleting chat log files and recreating")
-    closeConnection()
-    deleteFiles()
-    if openDatabase() {
-      openRetryAfter = nil
-      needsReset = false
-      return true
-    }
-    closeConnection()
     openRetryAfter = Date().addingTimeInterval(30)
     CrashReporting.reportSyncFailure(.chatLogOpen, outcome: "reopen_failed", retry: "backoff_30s")
     chatLogLog.error("chat log store unavailable; retrying in 30 s")
@@ -981,6 +983,8 @@ actor ChatLogStore {
   }
 
   private func openDatabase() -> Bool {
+    opening = true
+    defer { opening = false }
     do {
       try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
     } catch {
@@ -1003,21 +1007,22 @@ actor ChatLogStore {
       rc = sqlite3_open_v2(databaseURL.path, &handle, baseFlags, nil)
     }
     guard rc == SQLITE_OK, let handle else {
-      chatLogLog.error("sqlite3_open_v2 failed: \(rc, privacy: .public)")
+      noteFailure(rc, "sqlite3_open_v2")
       if let handle { sqlite3_close(handle) }
       return false
     }
     db = handle
     sqlite3_busy_timeout(handle, 2_000)
 
-    var version: Int32 = -1
+    var version: Int32?
     let versionOK = run("pragma user_version", row: { stmt in
       version = sqlite3_column_int(stmt, 0)
       return false
     })
-    guard versionOK, version >= 0 else { return false }
+    guard versionOK, let version else { return false }
     if version != 0 && version != Self.schemaStamp {
       chatLogLog.info("schema stamp \(version, privacy: .public) != \(Self.schemaStamp, privacy: .public); recreating")
+      needsReset = true
       return false
     }
 
@@ -1174,7 +1179,9 @@ actor ChatLogStore {
       CrashReporting.reportSyncFailure(
         .chatLogReset, reason: primary == SQLITE_CORRUPT ? "corrupt" : primary == SQLITE_NOTADB ? "not_db" : "prepare_failed"
       )
-      needsReset = true
+      // Keep reporting prepare failures, but a failed startup pragma alone
+      // doesn't establish that the on-disk schema is broken.
+      if !opening || primary != SQLITE_ERROR { needsReset = true }
     }
   }
 
