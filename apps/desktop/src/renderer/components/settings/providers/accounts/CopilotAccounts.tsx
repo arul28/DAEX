@@ -9,13 +9,15 @@
  * - "Add account" holds every way in (`AddCopilotAccountDialog`), with the
  *   fine-grained `Copilot token` in the unified `#4260` scoped key sheet.
  */
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { CircleNotch, GithubLogo, Plus, TerminalWindow, WarningCircle } from "@phosphor-icons/react";
 import { BRAND } from "../../../../../shared/brand";
+import { isThisMachineId } from "../../../../../shared/machineIdentity";
 import type { OpenProjectBinding, UsageSnapshot } from "../../../../../shared/types";
 import type { CopilotGithubAccountSummary } from "../../../../../shared/types/copilotAccounts";
 import { providerKeyEligible } from "../../../../../shared/types/apiCredentials";
 import { DAEX_CLOUD_WHERE_KEY } from "../../../../../shared/whereScope";
+import { useConnectionPreferences } from "../../../../hooks/useConnectionPreferences";
 import { usePrefersReducedMotion } from "../../../../hooks/usePrefersReducedMotion";
 import { openExternalUrl } from "../../../../lib/openExternal";
 import { confirmDialog } from "../../../ui/dialog";
@@ -44,6 +46,7 @@ import {
   useKeySuggestion,
 } from "./ApiKeyAccountCard";
 import { activeCopilotCloudDefault, activeCopilotDefault, type CopilotAccountsFlow } from "./useCopilotAccounts";
+import { useHarnessConnections } from "./useHarnessConnections";
 
 /** Live Copilot quota row for the active account. Never triggers a fresh poll. */
 function CopilotUsage({ snapshot, login, pin }: { snapshot: UsageSnapshot | null; login: string | null; pin: OpenProjectBinding | null }) {
@@ -97,7 +100,28 @@ export function CopilotAccounts({
     : activeCopilotDefault(accounts, snap?.defaultGithubUserId ?? null);
   const usable = accounts.filter((account) => account.state === "active" && isOn(account));
 
-  const targetKey = onCloud ? DAEX_CLOUD_WHERE_KEY : keys?.place.whereKey ?? (isThisMachine ? scopes.thisMachineKey : null);
+  // The computer picker can briefly supply its local display ID before the account key arrives.
+  const placeKey = keys?.place.whereKey;
+  const targetKey = onCloud ? DAEX_CLOUD_WHERE_KEY
+    : placeKey && !isThisMachineId(placeKey) ? placeKey : isThisMachine ? scopes.thisMachineKey : null;
+  const currentTarget = useRef(targetKey);
+  currentTarget.current = targetKey;
+  const connections = useHarnessConnections({ harness: "copilot", machineKey: targetKey, placeName: where });
+  const { loaded, isCurrent } = useConnectionPreferences();
+  const { apiDefault, lockedReason } = connections;
+  // Even a removed or disabled external default blocks new chats. Keep the native
+  // account for login matching, but only mark it in use when it owns new chats.
+  const nativeDefault = !apiDefault && (!connections.signedIn || !lockedReason);
+  const canSetDefault = !lockedReason && loaded && (onCloud || isThisMachine || !!pin);
+  const stillCurrent = () => currentTarget.current === targetKey && isCurrent();
+  const chooseGithub = (githubUserId: number) => {
+    if (!canSetDefault || !stillCurrent()) return;
+    void flow.setDefault(githubUserId, {
+      isCloud: onCloud,
+      // A new preference, even for the same source, supersedes this click.
+      clearApiDefault: apiDefault ? async () => stillCurrent() && connections.clearDefault(apiDefault.source) : undefined,
+    });
+  };
   const knownMachineKeys = scopes.machines.map((machine) => machine.key);
   const keptSeparate = !onCloud && scopes.machines.some((machine) => machine.key === targetKey && machine.keptSeparate);
 
@@ -114,7 +138,8 @@ export function CopilotAccounts({
   const environmentKey = keys?.environment[0] ?? null;
   const hasListedRows = accounts.length > 0
     || Boolean(snap?.reusableGithubApp || unmatchedLocal || unmatchedGh || keyHere || suggestion.shown || (!isCloudView && !keyHere && environmentKey));
-  const patInUse = !activeOAuth
+  const localInUse = nativeDefault && !activeOAuth;
+  const patInUse = localInUse
     && !unmatchedLocal
     && !unmatchedGh
     && (isCloudView ? keys?.saved?.useForCloudChats === true
@@ -136,7 +161,7 @@ export function CopilotAccounts({
   const accountCard = (account: CopilotGithubAccountSummary) => {
     const on = isOn(account);
     const needsReauth = account.state === "needs_reauth";
-    const isDefault = activeOAuth?.githubUserId === account.githubUserId;
+    const isDefault = nativeDefault && activeOAuth?.githubUserId === account.githubUserId;
     // "All computers" never reaches a computer that is kept separate, so the switch can't turn this on.
     const separateOff = keptSeparate && !on && account.where.mode !== "only";
     return (
@@ -177,9 +202,10 @@ export function CopilotAccounts({
                   type="button"
                   className="kit-btn"
                   data-size="sm"
-                  disabled={flow.busy !== null}
+                  disabled={flow.busy !== null || !canSetDefault}
+                  title={lockedReason ?? undefined}
                   aria-label={`Set @${account.login} as the default for new chats on ${where}`}
-                  onClick={() => void flow.setDefault(account.githubUserId, { isCloud: onCloud })}
+                  onClick={() => chooseGithub(account.githubUserId)}
                 >
                   {flow.busy === `default:${account.githubUserId}` ? "Switching…" : "Set default"}
                 </button>
@@ -326,8 +352,8 @@ export function CopilotAccounts({
               name={`@${unmatchedLocal ?? unmatchedGh}`}
               mask
               icon={<TerminalWindow size={15} aria-hidden />}
-              inUse={!activeOAuth}
-              badge={!activeOAuth ? "New chats" : null}
+              inUse={localInUse}
+              badge={localInUse ? "New chats" : null}
               tags={<span className="ade-pv-signcard-note">{unmatchedLocal ? "Copilot CLI" : "GitHub CLI"} sign-in, only on {where}</span>}
               actions={unmatchedLocal ? (
                 <SignOutHere
@@ -340,7 +366,7 @@ export function CopilotAccounts({
                 />
               ) : null}
             >
-              {!activeOAuth ? <CopilotUsage snapshot={usageSnapshot} login={unmatchedLocal ?? unmatchedGh} pin={pin} /> : null}
+              {localInUse ? <CopilotUsage snapshot={usageSnapshot} login={unmatchedLocal ?? unmatchedGh} pin={pin} /> : null}
             </SignInCard>
           ) : null}
 
@@ -352,7 +378,8 @@ export function CopilotAccounts({
                 onSelect={null}
                 onManage={keySheet.open}
                 onReplace={keySheet.replace}
-                note={activeOAuth || unmatchedLocal || unmatchedGh ? "Used when no GitHub account is on" : "Uses your Copilot plan"}
+                note={apiDefault ? "An external API key is the default"
+                  : activeOAuth || unmatchedLocal || unmatchedGh ? "Used when no GitHub account is on" : "Uses your Copilot plan"}
               />
               {suggestion.shown ? (
                 <ApiKeySuggestionCard keys={keys} onDismiss={suggestion.dismiss} placeName={where} onManage={keySheet.open} />

@@ -142,6 +142,10 @@ export function trackedCliSelection(input: CliSelection) {
   const nativeKey = nativeCliKey(input);
   const mode = "cli" as const;
   const google = provider === "antigravity" && input.disableAutomaticApiKey === true;
+  const github = provider === "copilot" && input.disableAutomaticApiKey === true;
+  if (github && (credentialId || presetId || instanceId || cloudKeyVersion || connectionKeyVersion)) {
+    throw new AdeExpectedError("Choose GitHub sign-in or a token for Copilot.", "user");
+  }
   if (google && (credentialId || presetId || instanceId)) {
     throw new AdeExpectedError("Choose Google sign-in or a key for Antigravity.", "user");
   }
@@ -164,7 +168,7 @@ export function trackedCliSelection(input: CliSelection) {
   const harness = sessionHarnessSelection({ provider, presetId, credentialId, instanceId, model, modelId, mode });
   return {
     provider, mode,
-    ...(google ? { disableAutomaticApiKey: true } : {}),
+    ...(google || github ? { disableAutomaticApiKey: true } : {}),
     presetId: harness.presetId ?? null,
     ...(direct ? {} : { credentialId: credentialId ?? null, instanceId: instanceId ?? null,
       openCodeSelection, cloudKeyVersion, connectionKeyVersion }),

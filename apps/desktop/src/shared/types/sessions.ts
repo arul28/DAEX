@@ -316,7 +316,7 @@ export type TerminalResumeLaunchConfig = {
   presetId?: string | null;
   /** Stored API credential this tracked CLI launched under, when no preset. */
   credentialId?: string | null;
-  /** An Antigravity terminal explicitly started on Google sign-in. */
+  /** Keep an explicit Google or GitHub sign-in through restart. */
   disableAutomaticApiKey?: boolean;
   /** The OpenCode integration and local credential or Console plan. Null means a damaged selection. */
   openCodeSelection?: import("../connectionPreferences").ConnectionSelection | null;
@@ -945,7 +945,7 @@ export type PtyCreateArgs = PtyAutomationOrigin & {
    */
   runtimeCliLaunch?: {
     inheritedUnattended?: true;
-    /** Google was selected for this Antigravity terminal. */
+    /** Google or GitHub sign-in was explicitly selected for this terminal. */
     disableAutomaticApiKey?: boolean;
     /** The key revision shown in the local picker, only for new sessions. */
     connectionKeyVersion?: string;

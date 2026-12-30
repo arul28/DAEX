@@ -818,7 +818,8 @@ import { prepareHarnessLaunch } from "./harnessLaunchPrepare";
 import { decodeConnectionRoute, encodeConnectionRoute, isConnectionRoute } from "../../../shared/connectionRoute";
 import { apiConnectionSummary, openCodeConsoleModelSource } from "../../../shared/apiConnections";
 import { connectionSourceId } from "../../../shared/connectionCompatibility";
-import { encodeOpenCodeRegistryId } from "../../../shared/opencodeProviders";
+import { decodeOpenCodeRegistryId, encodeOpenCodeRegistryId, isOpenCodeHouseProvider } from "../../../shared/opencodeProviders";
+import { cloudConsoleSelection, sameConsoleSelection } from "../../../shared/cloudConnectionRoute";
 import {
   assertConnectionCurrent,
   assertNativeOpenCodeBinding,
@@ -1718,7 +1719,7 @@ import {
   buildProviderGroupBlocks,
   createModelOrderMap,
 } from "../../../shared/modelCatalog";
-import { detectAllAuth, detectCliAuthStatuses, savedCliSignInPresent } from "../ai/authDetector";
+import { detectAllAuth, detectCliAuthStatuses } from "../ai/authDetector";
 import { antigravityAuthGeneration, inspectAntigravityCredentials } from "../ai/antigravityAuth";
 import { probeAcpProviderAuth } from "../ai/acpAuthProbe";
 import { mayAskProviderInBackground } from "../tools/agentToolDemand";
@@ -2131,8 +2132,7 @@ import {
   type OpenCodeAgentProfile,
 } from "../opencode/openCodeConfig";
 import { confirmedOpenCodeReconnect, openCodeChatRecovery } from "../opencode/openCodeChatRecovery";
-import { OpenCodeConsoleKeyUnavailableError, assertOpenCodeLocalAccountReady, matchingOpenCodePin, openCodeLaunchPin, persistedOpenCodePin, resolveOpenCodeLaunchBinding, type OpenCodeLaunchPin } from "../opencode/openCodeLaunchBinding";
-import { isOpenCodeHouseProvider } from "../../../shared/opencodeProviders";
+import { OpenCodeConsoleKeyUnavailableError, assertOpenCodeLocalAccountReady, assertOpenCodePlanModel, matchingOpenCodePin, openCodeLaunchPin, persistedOpenCodePin, resolveOpenCodeLaunchBinding, type OpenCodeLaunchPin } from "../opencode/openCodeLaunchBinding";
 import { assertOpenCodeAccountStable } from "../opencode/openCodeAccountGuard";
 import { acquireOpenCodeServer, releaseUnusedOpenCodeServers } from "../opencode/openCodeServer";
 import { isOpenCodeProcessAlive, killOpenCodeShellProcessTree } from "../opencode/openCodeServerOrphans";
@@ -3702,12 +3702,28 @@ type SavedChatConnection = {
   connectionKeyVersion?: string;
 };
 
+/** Only Console keys can travel. Verify both the live listing and the exact
+ * scoped key before the source gives up its saved copy. */
+async function verifySavedConsole(modelId: string, route: SavedChatConnection, mode: "chat" | "cli") {
+  const choice = cloudConsoleSelection(route.openCodeSelection, route.connectionKeyVersion, modelId);
+  const model = decodeOpenCodeRegistryId(modelId);
+  if (!model || !isOpenCodeHouseProvider(model.openCodeProviderId) || route.credentialId != null || route.presetId != null) {
+    throw new AdeExpectedError("Choose the original OpenCode Console key and model before restoring.", "user");
+  }
+  await assertOpenCodePlanModel(model.openCodeProviderId, model.openCodeModelId);
+  await assertOpeningKey({ provider: "opencode", mode, modelId, openCodeSelection: choice }, choice.keyVersion);
+  return { modelId, openCodeSelection: choice, connectionKeyVersion: choice.keyVersion };
+}
+
 /** Called both before moving the saved copy and just before creating its row.
  * The registry id names a key slot. Only the saved revision identifies its contents. */
 async function verifySavedOpenCodeChatRoute(modelId: string, descriptor: ModelDescriptor, route: SavedChatConnection) {
   const version = route.connectionKeyVersion;
-  if (route.openCodeSelection != null) {
-    throw new AdeExpectedError("This computer can’t restore the selected OpenCode account or Console plan yet.", "user");
+  if (route.openCodeSelection !== undefined) {
+    if (descriptor.id !== modelId || resolveProviderGroupForModel(descriptor) !== "opencode") {
+      throw new AdeExpectedError("This chat's saved OpenCode plan doesn't match its model.", "user");
+    }
+    return verifySavedConsole(modelId, route, "chat");
   }
   if (version === undefined && (route.presetId || (!apiConnectionModel(modelId) && !apiConnectionModel(descriptor.id)))) return;
   if (route.presetId != null || route.credentialId != null || descriptor.id !== modelId
@@ -74176,7 +74192,8 @@ export function createAgentChatService(args: {
     }
     let selectedKeyVersion = connectionKeyVersion ?? cloudKeyVersion;
     if (requestedGithubUserId != null && (effectiveProvider !== "copilot" || !Number.isSafeInteger(requestedGithubUserId)
-      || requestedGithubUserId <= 0 || effectiveCredentialId || trimmedPresetId)) {
+      || requestedGithubUserId <= 0 || effectiveCredentialId || trimmedPresetId || requestedInstanceId != null
+      || cloudKeyVersion !== undefined || connectionKeyVersion !== undefined)) {
       throw new AdeExpectedError("Choose one Copilot GitHub account, token, or preset.", "user");
     }
     // Only a new interactive chat can adopt a billing route implicitly.
@@ -75575,7 +75592,7 @@ export function createAgentChatService(args: {
       if (!auth.authenticated || auth.authUnknown || (auth.effectiveMethod !== "oauth-personal" && auth.effectiveMethod !== "oauth-business")) {
         throw new AdeExpectedError("Sign in to Antigravity with Google on this computer before handing off, or start a chat with a Gemini API key.", "user");
       }
-    } else if (!(await savedCliSignInPresent(provider))) {
+    } else if ((await resolveCopilotSessionAuth({ env: process.env, allowAutomaticPat: false, forExistingChat: false })).kind === "none") {
       throw new AdeExpectedError("Sign in to GitHub for Copilot on this computer before handing off.", "user");
     }
     const recheck = await assertNewSessionConnection({
@@ -79384,11 +79401,8 @@ export function createAgentChatService(args: {
     if (cli && cli.provider !== provider) throw new Error("This CLI's saved history belongs to a different provider.");
     const copy = readCliSessionRoute(cliRoute);
     const saved = readCliSessionRoute(cli?.launch);
-    if ((copy.disableAutomaticApiKey || saved.disableAutomaticApiKey) && (provider !== "antigravity" || cli)) {
-      throw new AdeExpectedError("This CLI’s saved Google sign-in does not match its history.", "user");
-    }
-    if (copy.openCodeSelection || saved.openCodeSelection) {
-      throw new AdeExpectedError("This computer can’t restore a native OpenCode connection yet.", "user");
+    if ((copy.disableAutomaticApiKey || saved.disableAutomaticApiKey) && ((provider !== "antigravity" && provider !== "copilot") || cli)) {
+      throw new AdeExpectedError("This CLI’s saved sign-in does not match its history.", "user");
     }
     if (copy.requiresLocalKey || saved.requiresLocalKey) {
       throw new Error("This CLI needs a sign-in from its original computer. Start a new CLI and choose a sign-in here.");
@@ -79410,6 +79424,10 @@ export function createAgentChatService(args: {
   };
 
   const checkSavedCliRoute = async (provider: NonNullable<ReturnType<typeof cliMoveProvider>>, route: CliSessionRoute) => {
+    if (route.openCodeSelection) {
+      await verifySavedConsole(route.model ?? "", route, "cli");
+      return null;
+    }
     if (route.connectionKeyVersion) {
       await assertOpeningKey({ provider, mode: "cli", model: route.model }, route.connectionKeyVersion);
       return null;
@@ -79496,7 +79514,8 @@ export function createAgentChatService(args: {
       // A retry after the CLI started: type the message only if this send id never reached it.
       if (!alreadySent()) {
         const running = cliSessionRoute(existing);
-        if (cliMoveProvider(existing) !== provider || running.requiresLocalKey || running.openCodeSelection
+        if (cliMoveProvider(existing) !== provider || running.requiresLocalKey
+          || !sameConsoleSelection(running.openCodeSelection, route.openCodeSelection)
           || running.disableAutomaticApiKey !== route.disableAutomaticApiKey
           || running.credentialId !== route.credentialId || running.presetId !== route.presetId
           || running.connectionKeyVersion !== route.connectionKeyVersion || running.model !== route.model
@@ -113456,6 +113475,7 @@ export function createAgentChatService(args: {
     let requestedModel: RequestedModel | null = null;
     let openCodeSwitch: Awaited<ReturnType<typeof verifyOpenCodeChatSwitch>>;
     let githubLoginGeneration: number | undefined;
+    let selectedGithubUserId: number | undefined;
     const instanceForModelSwitch = (provider: AgentChatProvider) => {
       if (explicitPayer) return policy.instanceId ?? undefined;
       return (isProviderInstanceProvider(provider)
@@ -113554,7 +113574,9 @@ export function createAgentChatService(args: {
         policy = { ...policy, ...native };
         if (target === "copilot") {
           githubLoginGeneration = providerLoginGeneration(target);
-          if (!(await savedCliSignInPresent(target))) {
+          const github = await resolveCopilotSessionAuth({ env: process.env, allowAutomaticPat: false, forExistingChat: false });
+          if (github.kind === "oauth") selectedGithubUserId = github.githubUserId;
+          else if (github.kind !== "local") {
             throw new AdeExpectedError("Sign in to GitHub for Copilot on this computer before switching.", "user");
           }
         }
@@ -113753,6 +113775,7 @@ export function createAgentChatService(args: {
       throw new AdeExpectedError("Finish the pending Copilot switch first.", "user");
     }
     const liveCopilotSettings = editsCopilot && !providerChanged && !route.joinsPreset && !route.leavesPreset
+      && (update.connection?.id !== "account:github" || managed.session.githubUserId === selectedGithubUserId)
       && !clearingCredential
       && (!restoredCredentialId || restoredCredentialId === managed.session.credentialId)
       && Boolean(managed.runtime?.kind === "copilot" || savedProviderThread(managed));
@@ -113894,10 +113917,9 @@ export function createAgentChatService(args: {
       // below, which any model switch needs.
       // Keep the thread being left before anything below tears its runtime
       // down or moves the chat to another account, so a move back resumes it.
-      if (providerChanged) {
-        delete managed.allowAutomaticCopilotPat;
-        parkOutgoingProviderThread(managed);
-      }
+      const choseGithub = nextProvider === "copilot" && update.connection?.id === "account:github";
+      if (providerChanged || choseGithub) delete managed.allowAutomaticCopilotPat;
+      if (providerChanged) parkOutgoingProviderThread(managed);
       const { joinsPreset, leavesPreset } = route;
       const leavesCredential = route.leavesCredential || clearingCredential;
       const joinsCredential = Boolean(
@@ -113909,6 +113931,7 @@ export function createAgentChatService(args: {
       const choseGoogle = nextProvider === "antigravity" && update.connection?.id === "account:google";
       // Even on the same model the existing process may belong to Agent Platform.
       const accountChanged = (choseGoogle && !managed.session.antigravityGoogle)
+        || (choseGithub && managed.session.githubUserId !== selectedGithubUserId)
         || Boolean(update.connection && policy.instanceId && managed.session.instanceId !== policy.instanceId);
       const selectedKeyVersion = openCodeChoice?.keyVersion ?? openCodeSwitch?.keyVersion ?? update.connection?.keyVersion
         ?? (update.cloudApiKey ? update.cloudKeyVersion : undefined);
@@ -114085,6 +114108,10 @@ export function createAgentChatService(args: {
         delete managed.session.openCodeSelection;
         delete managed.session.connectionKeyVersion;
         delete managed.openingKeyVersion;
+      }
+      if (choseGithub) {
+        if (selectedGithubUserId !== undefined) managed.session.githubUserId = selectedGithubUserId;
+        else delete managed.session.githubUserId;
       }
       if (choseGoogle) managed.session.antigravityGoogle = true;
       if (openCodeChoice) managed.session.openCodeSelection = openCodeChoice;
@@ -122005,6 +122032,9 @@ ${schedule.prompt}`
       if (inheritedUnattended) {
         const block = await unattendedHandoffRefusal(provider, projectRoot, route, "cli");
         if (block) throw new AdeExpectedError(block, "user");
+      }
+      if (route.openCodeSelection) {
+        return { openCodeSelection: route.openCodeSelection, connectionKeyVersion: route.connectionKeyVersion };
       }
     },
     async preflightSavedCloudChat(modelId: string, route: SavedChatConnection & { requiresLocalKey?: true; inheritedUnattended?: true } = {}) {

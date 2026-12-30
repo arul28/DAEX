@@ -425,7 +425,7 @@ export function nativeConnectionSwitch(provider: string, choice: { id: Connectio
   const invalid = () => new AdeExpectedError("Choose an available account or key for this agent and model.", "user");
   if (!isConnectionHarness(provider) || !isConnectionId(id)) throw invalid();
   const vendor = nativeKeyProvider(provider);
-  if (vendor && id === `key:${vendor}:default`) {
+  if (provider !== "copilot" && vendor && id === `key:${vendor}:default`) {
     const key = getApiCredentialSummary(vendor, "default");
     if (key?.source !== "store" || key.rejectedAt || key.baseUrl || !keyVersion || key.keyVersion !== keyVersion) {
       throw new AdeExpectedError("This API key changed or is unavailable. Choose the key again.", "user");

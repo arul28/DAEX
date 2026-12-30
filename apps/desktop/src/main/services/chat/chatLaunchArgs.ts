@@ -465,7 +465,7 @@ export function parseChatLaunchArgs(value: unknown): ChatLaunchArgs {
     const workGroup = readRequestedWorkGroup(raw.workGroup);
     cli = {
       ...(raw.inheritedUnattended === true ? { inheritedUnattended: true as const } : {}),
-      ...(provider === "antigravity" && raw.disableAutomaticApiKey === true ? { disableAutomaticApiKey: true } : {}),
+      ...((provider === "antigravity" || provider === "copilot") && raw.disableAutomaticApiKey === true ? { disableAutomaticApiKey: true } : {}),
       ...(raw.cloudKeyVersion !== undefined ? { cloudKeyVersion: requireCloudKeyVersion(raw.cloudKeyVersion) } : {}),
       ...(raw.connectionKeyVersion !== undefined ? { connectionKeyVersion: cliConnectionKeyVersion(raw.connectionKeyVersion) } : {}),
       ...(openCodeSelection ? { openCodeSelection } : {}),

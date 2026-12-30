@@ -227,7 +227,7 @@ export function workPayerFields(
     return { cloudKeyVersion };
   }
   const fields = payerCreateFields(payer, provider);
-  if (mode === "cli" && provider !== "antigravity") {
+  if (mode === "cli" && provider !== "antigravity" && provider !== "copilot") {
     const { disableAutomaticApiKey: _chatOnly, ...cli } = fields;
     return cli;
   }

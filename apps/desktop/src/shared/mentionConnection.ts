@@ -32,7 +32,7 @@ function validConnectionModelId({ harness, source, id, modelId }: MentionConnect
       ? "daex-" + id.slice(4) : source);
   }
   if (id.startsWith("api:")) return harness !== "antigravity" && validConnectionModel(modelId);
-  if (id.startsWith("key:")) return nativeKeyProvider(harness) === source && id === `key:${source}:default`;
+  if (id.startsWith("key:")) return harness !== "copilot" && nativeKeyProvider(harness) === source && id === `key:${source}:default`;
   if (harness === "antigravity") return id === "account:google";
   if (harness === "copilot") return id === "account:github";
   return true;

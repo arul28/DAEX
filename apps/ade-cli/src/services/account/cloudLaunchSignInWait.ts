@@ -91,6 +91,7 @@ function cliOnlySubscriptionRefusal(provider: string): InvalidRoute {
  * `model` is the chat's model: a free one (OpenCode Zen's, or an ADE Free Model) needs no sign-in.
  */
 export type LaunchRoute = {
+  githubOnly?: boolean;
   openCodeSelection?: ConnectionSelection;
   connectionKeyVersion?: string;
   continuing?: boolean;
@@ -399,7 +400,7 @@ export function createProviderReady(
     const explicit = Boolean(selected || options?.preferApiKey);
     // Only a new interactive Chat receives this callback. The Cloud default
     // is independent of the fallback for signed-out personal computers.
-    const useCloudDefault = !explicit && options?.cli === false && !!options.useStoredKey
+    const useCloudDefault = !explicit && !options?.githubOnly && options?.cli === false && !!options.useStoredKey
       && !instanceId && !options.presetId && key?.source === "store" && key.useForCloudChats === true;
     // Check OAuth before committing the automatic PAT's billing choice or
     // reporting its rejection. A launch already bound to a key keeps that key.
@@ -470,9 +471,13 @@ export function createProviderReady(
         }
         return { kind: "failed", error: "The selected Copilot token is unavailable on this computer." };
       }
-      const auth = await resolveCopilotSessionAuth({ env });
+      const auth = await resolveCopilotSessionAuth({
+        env, allowAutomaticPat: !options?.githubOnly,
+        ...(options?.githubOnly ? { forExistingChat: false } : {}),
+      });
       if (auth.kind === "oauth") return "ready";
       if (auth.kind === "local") return "ready";
+      if (options?.githubOnly) return "missing";
       if (blocked && !instanceId && !options?.presetId) return "missing";
       if (readCliSignIns) {
         const status = (await readCliSignIns({ force: options?.fresh === true })).find((entry) => entry.cli === "copilot");

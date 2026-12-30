@@ -5,7 +5,7 @@ import { decodeConnectionRoute, isConnectionRoute, isOpenCodeConnectionModel, sa
 
 /** A saved CLI can name the account key, never the key itself or a device's private credential id. */
 export type CliSessionRoute = {
-  /** Keep an explicit Antigravity Google choice through Cloud restore. */
+  /** Keep an explicit Google or GitHub login through Cloud restore. */
   disableAutomaticApiKey?: true;
   openCodeSelection?: ConnectionSelection;
   connectionKeyVersion?: string;
@@ -85,7 +85,7 @@ export function cliSessionRoute(row: TerminalSessionSummary): CliSessionRoute {
     && (metadata?.provider !== "opencode" || row.instanceId != null)) return { requiresLocalKey: true };
   return readCliSessionRoute({
     model: launch?.model,
-    disableAutomaticApiKey: metadata?.provider === "antigravity" && launch?.disableAutomaticApiKey,
+    disableAutomaticApiKey: (metadata?.provider === "antigravity" || metadata?.provider === "copilot") && launch?.disableAutomaticApiKey,
     instanceId: metadata?.instanceId ?? launch?.instanceId,
     openCodeSelection: metadata?.openCodeSelection ?? launch?.openCodeSelection,
     connectionKeyVersion,

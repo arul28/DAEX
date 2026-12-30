@@ -29,7 +29,7 @@ function needsRoutes(fields: Fields | null, cli = false): boolean {
     || fields.connection !== undefined
     || fields.connectionKeyVersion !== undefined
     || fields.openCodeSelection !== undefined
-    || (cli && fields.provider === "antigravity" && fields.disableAutomaticApiKey === true)
+    || (cli && (fields.provider === "antigravity" || fields.provider === "copilot") && fields.disableAutomaticApiKey === true)
     // Explicit Cloud chat billing predates this feature. Versioned CLI keys do not.
     || (cli && fields.cloudKeyVersion !== undefined);
 }

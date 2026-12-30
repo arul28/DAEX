@@ -11012,7 +11012,7 @@ export function createPtyService({
           toolType: toolTypeHint,
           startupCommand: requestedStartupCommand,
         });
-      if (selection?.disableAutomaticApiKey && initialResumeMetadata?.provider === "antigravity") {
+      if (selection?.disableAutomaticApiKey && (initialResumeMetadata?.provider === "antigravity" || initialResumeMetadata?.provider === "copilot")) {
         initialResumeMetadata = {
           ...initialResumeMetadata,
           launch: { ...initialResumeMetadata.launch, disableAutomaticApiKey: true },
@@ -12121,7 +12121,12 @@ export function createPtyService({
         if (toolTypeHint === "copilot" && !copilotCustomRoute) {
           const credentialId = runtimeLaunchCredentialId ?? trackedCliResumeCredentialId(initialResumeMetadata);
           const { resolveCopilotSessionAuth } = await import("../ai/copilotAccountAuth");
-          copilotAuth = await resolveCopilotSessionAuth({ env: launchEnv, credentialId, forExistingChat: false });
+          const githubOnly = selection?.disableAutomaticApiKey === true || initialResumeMetadata?.launch?.disableAutomaticApiKey === true;
+          if (githubOnly && credentialId) throw new AdeExpectedError("Choose one Copilot sign-in.", "user");
+          copilotAuth = await resolveCopilotSessionAuth({ env: launchEnv, credentialId, forExistingChat: false, allowAutomaticPat: !githubOnly });
+          if (githubOnly && copilotAuth.kind !== "oauth" && copilotAuth.kind !== "local") {
+            throw new AdeExpectedError("Sign in to GitHub on this computer to start Copilot.", "user");
+          }
           if (credentialId && copilotAuth.kind === "none") {
             throw new AdeExpectedError("The selected Copilot token is unavailable. Check it in Settings and try again.", "user");
           }

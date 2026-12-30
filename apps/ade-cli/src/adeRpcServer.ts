@@ -781,7 +781,7 @@ const TOOL_SPECS: ToolSpec[] = [
         // A stored API key, for a model chosen from a provider key.
         credentialId: { type: "string", minLength: 1 },
         cloudKeyVersion: { type: "string", minLength: 1, maxLength: 70 },
-        disableAutomaticApiKey: { type: "boolean", description: "Keep an Antigravity terminal on Google sign-in." },
+        disableAutomaticApiKey: { type: "boolean", description: "Keep an Antigravity or Copilot terminal on Google or GitHub sign-in." },
         connectionKeyVersion: { type: "string", minLength: 1, maxLength: 256 },
         openCodeSelection: {
           type: "object", required: ["source", "id"], additionalProperties: false,
@@ -10274,7 +10274,7 @@ async function runTool(args: {
       const codexComputerUse = provider === "codex"
         ? await resolveCodexComputerUseMcpConfig()
         : null;
-      const disableAutomaticApiKey = provider === "antigravity" && toolArgs.disableAutomaticApiKey === true;
+      const disableAutomaticApiKey = (provider === "antigravity" || provider === "copilot") && toolArgs.disableAutomaticApiKey === true;
       const selection = { provider, presetId, credentialId, instanceId, model, cloudKeyVersion, connectionKeyVersion, openCodeSelection, disableAutomaticApiKey };
       const trackedPreset = await prepareTrackedCliPreset(selection);
       assertCliModelAllowed(trackedPreset?.model);

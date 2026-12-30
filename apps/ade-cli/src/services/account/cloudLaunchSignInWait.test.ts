@@ -243,7 +243,15 @@ describe("Cloud boot sign-in wait contracts", () => {
       expect(await ready("copilot", { ...route, credentialId: "default" })).toBe("ready");
       expect(route.onKeyVersion).toHaveBeenCalledWith(KEY_VERSION);
       route.onKeyVersion.mockClear();
+      expect(await ready("copilot", { ...route, githubOnly: true })).toBe("ready");
       availableOnCloud = false;
+      key.mockClear();
+      for (const cli of [false, true]) {
+        expect(await ready("copilot", { ...route, cli, githubOnly: true })).toBe("missing");
+      }
+      expect(key).not.toHaveBeenCalled();
+      expect(route.useStoredKey).not.toHaveBeenCalled();
+      expect(route.onKeyVersion).not.toHaveBeenCalled();
       expect(await ready("copilot", route)).toBe("ready");
       expect(route.useStoredKey).toHaveBeenCalledWith("default");
       expect(route.onKeyVersion).toHaveBeenCalledWith(KEY_VERSION);

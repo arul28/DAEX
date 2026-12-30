@@ -393,7 +393,7 @@ function normalizeResumeMetadata(raw: unknown): TerminalResumeMetadata | null {
       ...(presetId ? { presetId } : {}),
       ...(credentialId ? { credentialId } : {}),
       ...openCodeIdentity,
-      ...(provider === "antigravity" && launchRecord.disableAutomaticApiKey === true ? { disableAutomaticApiKey: true } : {}),
+      ...((provider === "antigravity" || provider === "copilot") && launchRecord.disableAutomaticApiKey === true ? { disableAutomaticApiKey: true } : {}),
       ...(routeHomeId ? { routeHomeId } : {}),
     },
     ...(importedFromProvider && importedFromTargetId && importedFromMode

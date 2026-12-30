@@ -300,8 +300,8 @@ export function buildCliIdentityResumeMetadata(
     ...(presetId ? { presetId } : {}),
     ...(credentialId ? { credentialId } : {}),
   };
-  const google = args.provider === "antigravity" && args.disableAutomaticApiKey === true;
-  if (!google && Object.keys(identity).length === 0) return null;
+  const explicitLogin = (args.provider === "antigravity" || args.provider === "copilot") && args.disableAutomaticApiKey === true;
+  if (!explicitLogin && Object.keys(identity).length === 0) return null;
 
   return {
     provider: args.provider,
@@ -312,7 +312,7 @@ export function buildCliIdentityResumeMetadata(
       ...(args.droidPermissionMode !== undefined ? { droidPermissionMode: args.droidPermissionMode } : {}),
       ...(args.musePermissionMode !== undefined ? { musePermissionMode: args.musePermissionMode } : {}),
       ...(args.devinPermissionMode !== undefined ? { devinPermissionMode: args.devinPermissionMode } : {}),
-      ...(google ? { disableAutomaticApiKey: true } : {}),
+      ...(explicitLogin ? { disableAutomaticApiKey: true } : {}),
       model: direct?.model ?? args.model,
       reasoningEffort: args.reasoningEffort,
       fastMode: args.fastMode,
