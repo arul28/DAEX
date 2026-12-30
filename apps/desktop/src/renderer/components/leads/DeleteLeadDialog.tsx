@@ -10,6 +10,8 @@ import { dismissToast, showToast } from "../app/toast/toastStore";
 import { borrowedRunnersWarningForLead, useBorrowedWarning } from "../cloudLane/cloudRunnerDeleteNotice";
 import { useLaneDeleteRun } from "../lanes/laneDelete/LaneDeleteDialog";
 import {
+  formatSelectedRemoteBranchesSummary,
+  LaneDeleteBulkRemoteBar,
   LaneDeleteFooterStatus,
   LaneDeleteForm,
 } from "../lanes/laneDelete/LaneDeleteForm";
@@ -477,13 +479,16 @@ export function DeleteLeadDialog(props: DeleteLeadDialogProps) {
       && "There may be more chats on the sleeping computer.",
   ].filter(Boolean).join(" ");
 
+  const displayPlan = { ...plan, rows: display, picked: display.filter((row) => row.ticked) };
   const stayedLanes = rows.filter((row) =>
     row.kind !== "chats" && !(planned.get(row.key)?.ticked ?? false),
   ).length;
   const helperChatCount = selected.size - terminals;
+  const remoteBranchesSummary = formatSelectedRemoteBranchesSummary(displayPlan);
   const liveParts = [
     "Lead",
     count(selectedLaneRows.length, "lane"),
+    remoteBranchesSummary,
     count(helperChatCount, "chat"),
     count(terminals, "terminal"),
   ].filter(Boolean);
@@ -512,6 +517,7 @@ export function DeleteLeadDialog(props: DeleteLeadDialogProps) {
       tone="error"
       width={660}
       testId="delete-lead-dialog"
+      footerTop={!alreadyDeleted && !loadError ? <LaneDeleteBulkRemoteBar plan={displayPlan} /> : undefined}
       footerStart={(
         <LaneDeleteFooterStatus
           plan={plan}
@@ -534,7 +540,7 @@ export function DeleteLeadDialog(props: DeleteLeadDialogProps) {
         ]}
     >
       <LaneDeleteForm
-        plan={{ ...plan, rows: display, picked: display.filter((row) => row.ticked) }}
+        plan={displayPlan}
         onLeave={onClose}
         borrowedWarning={borrowedWarning}
         alwaysList

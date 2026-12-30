@@ -742,6 +742,11 @@ describe("Delete Lead preflight, stale-cache isolation, and partial-retry reconc
     );
     expect(choiceState.own["lane-1"]).toEqual({ keepChats: true });
 
+    // Updating a shared choice preserves explicit per-row overrides (for example cloud `keepChats`).
+    const afterSharedKeep = applyLaneDeleteChoice(choiceState, "keepChats", false);
+    expect(afterSharedKeep.shared.keepChats).toBe(false);
+    expect(afterSharedKeep.own["lane-1"]).toEqual({ keepChats: true });
+
     // Preflight rejects mismatch -> match switchback so stale confirmation for branch B cannot remove worktree now on A.
     const mismatchPick: LaneDeletePick = {
       target: {

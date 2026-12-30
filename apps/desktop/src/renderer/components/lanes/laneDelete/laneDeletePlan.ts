@@ -332,13 +332,25 @@ export function branchName(ref: string | null): string {
   return (ref ?? "").trim().replace(/^refs\/heads\//, "").replace(/^origin\//, "");
 }
 
-/** The open pull requests a branch's delete closes. */
-function openPrsOf(target: LaneDeleteTarget, prs: readonly PrSummary[]): readonly PrSummary[] {
-  const branch = branchName(target.branchRef);
+/** The open pull requests deleting any branch of this lane closes. */
+function openPrsOf(
+  target: LaneDeleteTarget,
+  prs: readonly PrSummary[],
+  relatedBranches: readonly LaneDeleteBranchInfo[] = [],
+): readonly PrSummary[] {
+  const primaryBranch = branchName(target.branchRef);
+  const branchNames = new Set<string>();
+  if (primaryBranch) branchNames.add(primaryBranch);
+  for (const branch of relatedBranches) {
+    if (branch.name) branchNames.add(branch.name);
+  }
   const byNumber = new Map<number, PrSummary>();
   for (const pr of prs) {
     if (pr.state !== "open" && pr.state !== "draft") continue;
-    if (branch ? branchName(pr.headBranch) === branch : pr.laneId === target.laneId) byNumber.set(pr.githubPrNumber, pr);
+    const head = branchName(pr.headBranch);
+    if (branchNames.size > 0 ? branchNames.has(head) : pr.laneId === target.laneId) {
+      byNumber.set(pr.githubPrNumber, pr);
+    }
   }
   return [...byNumber.values()];
 }
@@ -601,8 +613,15 @@ export function assessLaneDeleteRowRisk(input: {
       const hostKind = work.remoteHostKind;
       const hostLabel = remoteHostDisplayName(hostKind) ?? "remote";
       if (choices.githubBranch.on) {
-        const branch = branchName(target.branchRef) || "this branch";
-        const prNumbers = openPrs.map((pr) => pr.githubPrNumber).sort((a, b) => a - b);
+        const primaryName = branchName(target.branchRef);
+        const branch = primaryName || "this branch";
+        const prNumbers = openPrs
+          .filter((pr) => {
+            const head = branchName(pr.headBranch);
+            return primaryName ? head === primaryName : pr.laneId === target.laneId;
+          })
+          .map((pr) => pr.githubPrNumber)
+          .sort((a, b) => a - b);
         const prNote = prNumbers.length === 1
           ? ` and closes pull request #${prNumbers[0]}`
           : prNumbers.length > 1
@@ -617,13 +636,22 @@ export function assessLaneDeleteRowRisk(input: {
         sigParts.push(`remote:${branch}:${prNumbers.join(",")}`);
       }
       for (const extraBranch of [...selectedExtraRemoteBranches].sort()) {
+        const extraPrNumbers = openPrs
+          .filter((pr) => branchName(pr.headBranch) === extraBranch)
+          .map((pr) => pr.githubPrNumber)
+          .sort((a, b) => a - b);
+        const extraPrNote = extraPrNumbers.length === 1
+          ? ` and closes pull request #${extraPrNumbers[0]}`
+          : extraPrNumbers.length > 1
+            ? ` and closes ${extraPrNumbers.length} open pull requests`
+            : "";
         reasons.push({
           kind: "remote_branch",
           text: hostKind === "daex"
             ? `Deletes origin/${extraBranch} on ${BRAND.NAME}`
-            : `Permanently deletes origin/${extraBranch} on ${hostLabel}`,
+            : `Permanently deletes origin/${extraBranch} on ${hostLabel}${extraPrNote}`,
         });
-        sigParts.push(`remote-extra:${extraBranch}`);
+        sigParts.push(`remote-extra:${extraBranch}${extraPrNumbers.length ? `:${extraPrNumbers.join(",")}` : ""}`);
       }
     }
 
@@ -753,6 +781,8 @@ export type LaneDeleteRow = {
   choices: Record<LaneDeleteChoice, LaneDeleteChoiceState>;
   /** Its choices are frozen apart from the shared ones until explicitly reset. */
   own: boolean;
+  /** True when `keepChats` specifically has a per-row override (separate from branch overrides). */
+  ownKeepChats?: boolean;
   /** Keep the chats was requested, but this local lane's check didn't prove it can keep them. */
   keepChatsUnavailable: boolean;
   loss: readonly CloudLaneWorkLane[];
@@ -1151,7 +1181,7 @@ export function useLaneDelete({ targets, active, initial, mayBeEmpty = false }: 
       ? laneDeleteLoss(target, known, { ...wanted, localBranch: choices.localBranch.on || selectedExtraLocal.length > 0 })
       : [];
     const keepChatsUnavailable = false;
-    const openPrs = openPrsOf(target, prs);
+    const openPrs = openPrsOf(target, prs, effectiveBranches);
     const risk = assessLaneDeleteRowRisk({
       target,
       work: known,
@@ -1169,6 +1199,7 @@ export function useLaneDelete({ targets, active, initial, mayBeEmpty = false }: 
       work: known,
       choices,
       own: rowOwn != null,
+      ownKeepChats: rowOwn?.keepChats !== undefined,
       keepChatsUnavailable,
       loss,
       atRisk: known != null && (known.unchecked || loss.length > 0),
