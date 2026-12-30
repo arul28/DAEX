@@ -316,6 +316,23 @@ final class ChatLogStoreTests: XCTestCase {
     XCTAssertEqual(sequences(b.events), [1])
   }
 
+  // WAL allows concurrent readers. Hold a rollback-journal lock through both open attempts.
+  private func readWhileLocked(_ stores: ChatLogStore...) async {
+    let path = directory.appendingPathComponent(ChatLogStore.fileName).path
+    var raw: OpaquePointer?
+    let rc = sqlite3_open_v2(path, &raw, SQLITE_OPEN_READWRITE, nil)
+    defer { sqlite3_close(raw) }
+    guard rc == SQLITE_OK, let raw else { return XCTFail("Could not open the seeded cache") }
+    guard sqlite3_exec(raw, "pragma journal_mode = delete; begin exclusive", nil, nil, nil) == SQLITE_OK else {
+      return XCTFail("Could not lock the seeded cache")
+    }
+    defer { sqlite3_exec(raw, "rollback", nil, nil, nil) }
+    for store in stores {
+      let unavailable = await store.loadTail(chatA, maxEvents: 10, maxBytes: 1_000_000)
+      XCTAssertTrue(unavailable.events.isEmpty)
+    }
+  }
+
   func testLockedOpenPreservesOtherChatsAndAllowsForgetAfterUnlock() async {
     let seed = makeStore()
     let saved = event(7, tag: "offline")
@@ -324,21 +341,7 @@ final class ChatLogStoreTests: XCTestCase {
     await seed.close()
 
     let blocked = makeStore()
-    // WAL allows concurrent readers. Hold a rollback-journal lock through both open attempts.
-    do {
-      let path = directory.appendingPathComponent(ChatLogStore.fileName).path
-      var raw: OpaquePointer?
-      let rc = sqlite3_open_v2(path, &raw, SQLITE_OPEN_READWRITE, nil)
-      defer { sqlite3_close(raw) }
-      guard rc == SQLITE_OK, let raw else { return XCTFail("Could not open the seeded cache") }
-      guard sqlite3_exec(raw, "pragma journal_mode = delete; begin exclusive", nil, nil, nil) == SQLITE_OK else {
-        return XCTFail("Could not lock the seeded cache")
-      }
-      defer { sqlite3_exec(raw, "rollback", nil, nil, nil) }
-
-      let unavailable = await blocked.loadTail(chatA, maxEvents: 10, maxBytes: 1_000_000)
-      XCTAssertTrue(unavailable.events.isEmpty)
-    }
+    await readWhileLocked(blocked)
 
     // Forget on the same store while ordinary reads are still backing off.
     await blocked.purgeMachine(chatC.machineKey)
@@ -351,6 +354,35 @@ final class ChatLogStoreTests: XCTestCase {
     let forgotten = await reader.loadTail(chatC, maxEvents: 10, maxBytes: 1_000_000)
     XCTAssertTrue(forgotten.events.isEmpty)
     XCTAssertNil(forgotten.meta)
+    await reader.close()
+  }
+
+  func testHistoryResetAndGapAfterUnlockPreventPagingStaleRows() async {
+    let seed = makeStore()
+    for key in [chatA, chatB] {
+      await seed.append(key, events: [event(7), event(8)], generation: 4)
+    }
+    await seed.close()
+
+    // Each invalidation has to reopen its own store during read backoff.
+    let reset = makeStore()
+    let gap = makeStore()
+    await readWhileLocked(reset, gap)
+    let replacement = event(8, tag: "new")
+    await reset.replaceRange(chatA, fromSequence: 8, with: [replacement], generation: 5, hasOlder: false, olderCursor: nil)
+    await reset.close()
+    await gap.dropBelow(chatB, sequence: 8)
+    await gap.replaceRange(chatB, fromSequence: 8, with: [replacement], generation: 4, hasOlder: false, olderCursor: nil)
+    await gap.close()
+
+    let reader = makeStore()
+    for (key, generation) in [(chatA, 5), (chatB, 4)] {
+      let older = await reader.loadBefore(key, beforeSequence: 8, maxEvents: 10)
+      XCTAssertTrue(older.isEmpty)
+      let tail = await reader.loadTail(key, maxEvents: 10, maxBytes: 1_000_000)
+      XCTAssertEqual(tail.events, [replacement])
+      XCTAssertEqual(tail.meta?.generation, generation)
+    }
     await reader.close()
   }
 

@@ -328,7 +328,7 @@ actor ChatLogStore {
     hasOlder: Bool,
     olderCursor: Int?
   ) {
-    guard ensureOpen(for: key) else { return }
+    guard ensureOpen(for: key, forRemoval: true) else { return }
     applyGeneration(key, generation)
     flushPending(only: [key])
     guard db != nil else { return }
@@ -357,7 +357,7 @@ actor ChatLogStore {
 
   /// Removes rows older than `sequence` (a gap: never show them out of order).
   func dropBelow(_ key: ChatLogKey, sequence: Int) {
-    guard ensureOpen(for: key) else { return }
+    guard ensureOpen(for: key, forRemoval: true) else { return }
     if var chat = pending[key] {
       for (seq, event) in chat.events where seq < sequence {
         chat.events.removeValue(forKey: seq)
@@ -654,8 +654,8 @@ actor ChatLogStore {
   /// builds saved per place into the one it has now: the newest stays, with the
   /// older messages the others hold. What does not join is read from the
   /// computer again.
-  private func ensureOpen(for key: ChatLogKey) -> Bool {
-    guard ensureOpen() else { return false }
+  private func ensureOpen(for key: ChatLogKey, forRemoval: Bool = false) -> Bool {
+    guard ensureOpen(forRemoval: forRemoval) else { return false }
     guard key.scopeKey == ChatLogKey.everyPlace, joinedKeys.insert(key).inserted else { return true }
     var saved: [SavedCopy] = []
     run(
@@ -960,7 +960,8 @@ actor ChatLogStore {
       deleteFiles()
     }
     if db != nil { return true }
-    // A forget or deletion may only be requested once, after the lock has cleared.
+    // A forget, history reset or gap may arrive only once after the lock clears.
+    // Skipping it could let an older page bring back invalidated messages.
     if !forRemoval, let retryAfter = openRetryAfter, Date() < retryAfter { return false }
     for attempt in 1...2 {
       if openDatabase() {
