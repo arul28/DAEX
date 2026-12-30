@@ -421,6 +421,54 @@ describe("a restart that cuts off a managed subagent", () => {
   }
 
   describe("opening a cold chat before the startup pass", () => {
+    it.each(["cold", "foreground open", "read failure"])("repairs cold orphans without blocking on history: %s", async (scenario) => {
+      const { service } = createService();
+      const parent = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
+      const createChild = () => service.createSession({
+        laneId: "lane-1", provider: "claude", model: "sonnet",
+        orchestrationParentSessionId: parent.id, spawnKind: "subagent",
+      });
+      const named = await createChild();
+      const other = await createChild();
+      await flushAllQueuedTranscriptWrites();
+      service.forceDisposeAll();
+      mockState.sessions.delete(parent.id);
+      installRealTranscriptParser();
+      for (const child of [named, other]) {
+        writeTestTranscriptEnvelopes(child.id, [{
+          sessionId: child.id, timestamp: new Date().toISOString(), sequence: 1,
+          event: { type: "done", status: "completed", turnId: "reported" },
+        }]);
+      }
+      const restarted = createService();
+      let locked = scenario === "read failure";
+      let opened = false;
+      const observed = await observeHydration(named.id, async (attempt) => {
+        if (locked) throw Object.assign(new Error("busy"), { code: "EBUSY" });
+        if (scenario === "foreground open" && attempt === 1) {
+          await restarted.service.getChatTranscript({ sessionId: named.id });
+          opened = true;
+        }
+      });
+      try {
+        if (locked) {
+          await restarted.service.listSessions(undefined, { sessionIds: [named.id] });
+          expect(readPersistedChatState(named.id)).toMatchObject({
+            spawnKind: "subagent", orchestrationParentSessionId: parent.id,
+          });
+          locked = false;
+        }
+        const rows = await restarted.service.listSessions(undefined, { sessionIds: [named.id] });
+        expect(rows).toMatchObject([{ sessionId: named.id, spawnKind: "peer" }]);
+        expect(readPersistedChatState(other.id).spawnKind).toBe("peer");
+        expect(opened).toBe(scenario === "foreground open");
+        expect(observed.blockingReads()).toBe(0);
+        expect(vi.mocked(transcript.readTranscriptFileSync).mock.calls.some(([, id]) => id === other.id)).toBe(false);
+      } finally {
+        restarted.service.forceDisposeAll();
+      }
+    });
+
     it("repairs a detached turn exactly once for concurrent history readers", async () => {
       const run = await cutOff();
       await run.stop(run.before);
@@ -813,11 +861,19 @@ describe("a restart that cuts off a managed subagent", () => {
       const startupDelay = 3_000;
       await vi.advanceTimersByTimeAsync(startupDelay);
       const firstSweepStartedAt = Date.now();
-      await waitForResults(run, events, 25, 2_000);
-      await vi.advanceTimersByTimeAsync(LEAD_WAKE_BATCH_HOLD_MS);
-      await filesIdle();
-      await vi.advanceTimersByTimeAsync(100);
-      await filesIdle();
+      // A result card can arrive before the Lead finishes its turn. While the
+      // Lead is busy the next batch stays held, even as the fake clock advances.
+      const waitForSweep = async (children: number, turns: number) => {
+        await waitForResults(run, events, children, 4_000);
+        await vi.advanceTimersByTimeAsync(LEAD_WAKE_BATCH_HOLD_MS);
+        await waitForFakeTimers(async () => {
+          await filesIdle();
+          const completed = events.filter(({ sessionId, event }) =>
+            sessionId === run.parentId && event.type === "status" && event.turnStatus === "completed");
+          expect(completed).toHaveLength(turns);
+        }, { realYield: true, stepMs: 10, steps: 4_000 });
+      };
+      await waitForSweep(25, 1);
       expect(run.wakes(events)).toBe(1);
       expect(run.reports(events)).toHaveLength(25);
 
@@ -825,7 +881,7 @@ describe("a restart that cuts off a managed subagent", () => {
       // its earliest start, then step through the remaining reads as above.
       const rescanDelay = Math.max(0, STALE_RUNNING_SESSION_RESCAN_DELAY_MS + 5_000 - startupDelay);
       await vi.advanceTimersByTimeAsync(Math.max(0, firstSweepStartedAt + rescanDelay - Date.now()));
-      await waitForResults(run, events, 30, 4_000);
+      await waitForSweep(30, 2);
       await settle(60_000);
       expect(run.reports(events).sort()).toEqual(run.children.map((_, index) => `${index}:stopped`).sort());
       expect(childTurns(run, events)).toBe(0);

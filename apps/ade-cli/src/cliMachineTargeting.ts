@@ -3024,13 +3024,13 @@ function cloudLaunchArgsFromChatCreate(draft: CloudLaneLaunchDraft): JsonObject 
       throw new CliUsageError("A Cloud CLI launch needs a tracked provider in its new lane.");
     }
     const { permissionMode, droidPermissionMode, devinPermissionMode, musePermissionMode, reasoningEffort, fastMode,
-      fastTier, presetId, credentialId } = create;
+      fastTier, presetId, credentialId, instanceId } = create;
     return {
       kind: "cli", mode: "background", launchId: draft.launchId ?? randomUUID(),
       provider, modelId, prompt: prompt ?? "", title: asString(create.title),
       ...(laneName ? { laneName, laneConfig: { mode: "new" } } : {}),
       cli: { permissionMode, droidPermissionMode, devinPermissionMode, musePermissionMode, reasoningEffort, fastMode,
-        fastTier, presetId, credentialId, model: modelId, workGroup: create.workGroup,
+        fastTier, presetId, credentialId, instanceId, model: modelId, workGroup: create.workGroup,
         ...(create.noParent === true ? { noParent: true } : parent ? { orchestrationParentSessionId: parent, spawnKind: create.spawnKind } : {}),
       },
     };

@@ -71,9 +71,6 @@
     "apps/desktop/src/main/services/adeCloud/cloudPhonePack.ts": {
       "ade-ui/no-cross-app-relative-import": 1
     },
-    "apps/desktop/src/main/services/adeCloud/cloudSignInActions.ts": {
-      "ade-ui/no-cross-app-relative-import": 2
-    },
     "apps/desktop/src/main/services/adeCloud/ctoCloudHomeService.ts": {
       "ade-ui/no-cross-app-relative-import": 1
     },
@@ -253,7 +250,7 @@
       "ade-ui/no-cross-app-relative-import": 4
     },
     "apps/desktop/src/main/services/chat/harnessRouteCatalog.ts": {
-      "ade-ui/no-cross-app-relative-import": 4
+      "ade-ui/no-cross-app-relative-import": 3
     },
     "apps/desktop/src/main/services/chat/harnessRouteLaunch.ts": {
       "ade-ui/no-cross-app-relative-import": 2
@@ -890,9 +887,6 @@
       "ade-ui/no-pin-object-effect-dep": 2
     },
     "apps/desktop/src/renderer/components/work/AndroidEmulatorRunningPill.tsx": {
-      "ade-ui/no-pin-object-effect-dep": 1
-    },
-    "apps/desktop/src/renderer/components/work/ClaudeLoginPromptButton.tsx": {
       "ade-ui/no-pin-object-effect-dep": 1
     },
     "apps/desktop/src/renderer/lib/laneChatHandoff.ts": {

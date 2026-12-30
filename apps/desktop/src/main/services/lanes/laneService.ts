@@ -247,7 +247,8 @@ import {
 import { BRAND } from "../../../shared/brand";
 import { ensureCliFolderTrustForNewLane } from "../pty/cliFolderTrust";
 import { forgetCliReopenState } from "../pty/cliReopenAfterRestart";
-import { resolveProjectAdeDir } from "../../../shared/adeDirNames";
+import { removeAntigravityChatHome } from "../chat/antigravityChatHome";
+import { resolveMachineAdeDir, resolveProjectAdeDir } from "../../../shared/adeDirNames";
 
 /** `simctl` for the Apple-device half of a lane delete. Nothing else shells out here. */
 const execFileAsync = promisify(execFileCallback);
@@ -3587,7 +3588,7 @@ export function createLaneService({
         releaseCloudRunners();
         removed.push({ id: row.id, name: row.name, color: row.color });
         removeLaneArtifactFiles(row.id, laneArtifactFiles);
-        removeLaneSessionFiles(row.id, laneSessionFiles);
+        void removeLaneSessionFiles(row.id, laneSessionFiles);
       }
     } finally {
       // Row deletions commit one at a time, so a mid-loop failure leaves earlier
@@ -5257,6 +5258,7 @@ export function createLaneService({
    * Only paths inside this project's `.ade` folder are returned.
    */
   type LaneSessionFiles = {
+    antigravityIds: string[];
     sessionIds: string[];
     /** Each chat's own files or a tracked CLI's recording. */
     chats: Array<{ id: string; files: string[]; cli: boolean }>;
@@ -5274,7 +5276,7 @@ export function createLaneService({
       );
     } catch (error) {
       logger.warn("lane.delete.session_files_query_failed", { laneId, error: error instanceof Error ? error.message : String(error) });
-      return { sessionIds: [], chats: [], files: [] };
+      return { antigravityIds: [], sessionIds: [], chats: [], files: [] };
     }
     const adeRoot = path.resolve(layout.adeDir);
     const inAde = (candidate: string | null | undefined): string | null => {
@@ -5306,7 +5308,8 @@ export function createLaneService({
       }
       if (isChat || cli) chats.push({ id: row.id, files: [...own], cli });
     }
-    return { sessionIds: rows.map((row) => row.id), chats, files: [...terminalFiles] };
+    const antigravityIds = rows.filter(row => row.toolType === "antigravity-chat" || row.toolType === "antigravity").map(row => row.id);
+    return { antigravityIds, sessionIds: rows.map((row) => row.id), chats, files: [...terminalFiles] };
   };
 
   /**
@@ -5315,7 +5318,7 @@ export function createLaneService({
    * A chat whose files could not be kept is left exactly as it was, never
    * removed. Never throws.
    */
-  const removeLaneSessionFiles = (laneId: string, collected: LaneSessionFiles): number => {
+  const removeLaneSessionFiles = async (laneId: string, collected: LaneSessionFiles): Promise<number> => {
     const layout = resolveAdeLayout(projectRoot);
     let failed = 0;
     const remove = (filePath: string): void => {
@@ -5357,6 +5360,14 @@ export function createLaneService({
     }
     for (const filePath of collected.files) remove(filePath);
     failed += forgetCliReopenState(projectRoot, collected.sessionIds);
+    await Promise.all(collected.antigravityIds.map(async id => {
+      try {
+        await removeAntigravityChatHome(resolveMachineAdeDir(), id, projectId);
+      } catch (error) {
+        failed++;
+        logger.warn("lane.delete.antigravity_cleanup_failed", { laneId, sessionId: id, name: error instanceof Error ? error.name : "unknown" });
+      }
+    }));
     if (failed > 0) logger.warn("lane.delete.session_files_left", { laneId, failed });
     return failed;
   };
@@ -7503,7 +7514,7 @@ export function createLaneService({
         const removedProofFiles = removeLaneArtifactFiles(laneId, laneArtifactFiles);
         // The chats are in Recently deleted by now: their DAEX history is kept
         // for a reopen or a restore; the lane's terminal files go.
-        removeLaneSessionFiles(laneId, laneSessionFiles);
+        await removeLaneSessionFiles(laneId, laneSessionFiles);
         // The lane's Apple device, build cache and recordings go with it.
         // Not awaited: `simctl delete` can take tens of seconds on a large
         // device set and the lane row is already gone, so blocking the delete
@@ -7608,6 +7619,9 @@ export function createLaneService({
   };
 
   const laneServiceApi = {
+    /** Stable identity from the project database, including after a folder move. */
+    get projectId(): string { return projectId; },
+
     async ensurePrimaryLane(): Promise<void> {
       await ensurePrimaryLane();
     },

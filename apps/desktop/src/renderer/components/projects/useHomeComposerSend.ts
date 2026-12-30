@@ -168,8 +168,8 @@ export function useHomeComposerSend(args: {
               setRowError("No online computer is available for personal chats right now.");
               return false;
             }
-            const targetId = await workspace.connectMachineEntry(activeWebMachine);
-            await workspace.adapter.activateChats(targetId);
+            // Something else opened meanwhile: the prompt stays here, never on another machine.
+            if (!await workspace.adapter.activateChats((choice) => workspace.connectMachineEntry(activeWebMachine, choice))) return false;
           } else {
             cancelNewTab();
           }

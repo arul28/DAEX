@@ -7,12 +7,14 @@ import { machineScopePin } from "../../../../shared/machineScope";
 import { sameMachineKey } from "../../../../shared/machineAddress";
 import { remoteTargetMachineKeyNow, useProjectMachines } from "../../../state/projectMachines";
 import { refreshCloudMachines, subscribeCloudMachinesSnapshot, watchedCloudMachines } from "../../remoteTargets/useCloudMachines";
+import { useCloudComputerName } from "../../remoteTargets/useCloudComputerName";
 import { adeCloudCloudComputersNow, adeCloudInstanceIdForMachine, useAdeCloudLaneComputers } from "../../../state/adeCloudLaneIndex";
 import { BRAND } from "../../../../shared/brand";
-import { ArrowSquareOut, CheckCircle, CircleNotch, Clock, Key, Moon } from "@phosphor-icons/react";
+import { CheckCircle, CircleNotch, Clock, Key, Moon } from "@phosphor-icons/react";
 import { connectMachine } from "../../../lib/machineConnect";
-import { openExternalUrl } from "../../../lib/openExternal";
-import { CLOUD_SIGN_INS } from "../../../../shared/cloudSignIns";
+import { ONLY_CLOUD, ProviderApiKeySheet } from "../../settings/providers/keys/ProviderApiKeySheet";
+import { useCloudKeyStatus } from "../useCloudChatRecovery";
+import { accountReadStamp, isAccountReadCurrent } from "../../../state/accountScopedStorage";
 import { wakeUsesCredits } from "../../settings/providers/cloud/CloudProviderSignInSheet";
 import { confirmDialog } from "../../ui/dialog/confirm";
 import { useStreamerMode } from "../../../lib/streamerMode";
@@ -226,10 +228,11 @@ function CloudSignInStepBody({
   const machineState = cloudMachine?.state ?? laneEntry?.state ?? null;
   const computerAsleep = machineState === "asleep" || machineState === "stopped";
   const resolvedMachineKey = machineKey?.trim() || cloudMachine?.machineKey || laneEntry?.machineKey || cloudComputerId?.machineKey || null;
+  const knownName = useCloudComputerName({ instanceId: instanceId ?? cloudMachine?.instanceId ?? laneEntry?.instanceId }, "");
   const wakeCloudComputer = async () => {
     if (wakingComputer) return;
     setWakeError(null);
-    const computerName = cloudMachine?.name ?? `your ${BRAND.CLOUD_NAME} computer`;
+    const computerName = knownName || `your ${BRAND.CLOUD_NAME} computer`;
     const needsCreditConsent = cloudMachine == null
       || cloudSnapshot?.state !== "ok"
       || wakeUsesCredits(cloudMachine, cloudSnapshot.account);
@@ -261,7 +264,7 @@ function CloudSignInStepBody({
       setWakingComputer(false);
     }
   };
-  const showGeminiKeyOption = signIn.provider === "antigravity";
+  const showGeminiKeyOption = signIn.provider === "antigravity" && !cli && !computerAsleep;
 
   const totalWaitMs = cloudOs === "mac" ? CLOUD_MAC_SIGN_IN_WAIT_MS : CLOUD_LINUX_SIGN_IN_WAIT_MS;
   const thresholdMs = nudgeAfterMs ?? (cloudOs === "mac" ? CLOUD_MAC_SIGN_IN_NUDGE_AFTER_MS : CLOUD_SIGN_IN_NUDGE_AFTER_MS);
@@ -308,7 +311,7 @@ function CloudSignInStepBody({
         <div className={cn("flex flex-col gap-1.5", metaClassName)} data-testid="cloud-sign-in-wake-computer">
           <div className="flex flex-wrap items-center gap-2 text-muted-fg">
             <Moon size={13} weight="fill" aria-hidden />
-            <span>This cloud computer went to sleep.</span>
+            <span>{knownName || "This cloud computer"} went to sleep.</span>
             <button
               type="button"
               className="kit-btn kit-btn-primary"
@@ -343,7 +346,9 @@ function CloudSignInStepBody({
           onSent={onChanged}
         />
       ) : null}
-      {showGeminiKeyOption ? <CloudAntigravityKeyOption className={metaClassName} onSaved={onChanged} /> : null}
+      {showGeminiKeyOption && launchId && currentModelId ? (
+        <CloudAntigravityKeyOption className={metaClassName} launchId={launchId} modelId={currentModelId} onSwitched={onSwitched} />
+      ) : null}
       {meta ? <p className={cn("text-muted-fg", metaClassName)}>{meta}</p> : null}
       {launchId ? (
         <CloudSignInWayOuts
@@ -507,120 +512,67 @@ function FreeModelWayOut({
   );
 }
 
-/** Optional secondary Gemini API key save inside an Antigravity Cloud sign-in step. */
-function CloudAntigravityKeyOption({ className, onSaved }: { className?: string; onSaved?: () => void }) {
-  const spec = CLOUD_SIGN_INS.find((entry) => entry.id === "antigravity");
-  const [open, setOpen] = useState(false);
-  const [key, setKey] = useState("");
-  const [saving, setSaving] = useState(false);
-  const [saved, setSaved] = useState(false);
+/** Saving a key only changes future defaults. This launch needs its own confirmation. */
+function CloudAntigravityKeyOption({ className, launchId, modelId, onSwitched }: {
+  className?: string;
+  launchId: string;
+  modelId: string;
+  onSwitched: (choice: CloudSignInModelChoice) => void;
+}) {
+  const keys = useCloudKeyStatus(launchId);
+  const status = keys.antigravity;
+  const usable = status === "saved" || status === "manual";
+  const [editing, setEditing] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-
-  const save = async () => {
-    const trimmed = key.trim();
-    if (!trimmed || saving) return;
-    setSaving(true);
+  const switchToGeminiKey = async () => {
+    if (busy || !usable) return;
+    const stamp = accountReadStamp();
     setError(null);
+    setBusy(true);
     try {
-      if (window.ade?.cloudLaunches?.saveSignIn) {
-        await window.ade.cloudLaunches.saveSignIn("antigravity", trimmed);
-      } else if (window.ade?.cloud?.cloudSignInSaveKey) {
-        await window.ade.cloud.cloudSignInSaveKey("antigravity", trimmed);
-      } else {
-        throw new Error(`Couldn't save a Gemini API key from this window.`);
+      if (!await confirmDialog({
+        title: "Use your Gemini API key?",
+        message: "This sends the waiting prompt now. Google bills API usage separately from your subscription.",
+        confirmLabel: "Switch and send",
+      }) || !isAccountReadCurrent(stamp)) return;
+      const reply = await window.ade.cloud?.launchSwitchModel?.({
+        launchId, provider: "antigravity", modelId, credentialId: "default", expectedCloudKeyVersion: keys.versions?.antigravity,
+      });
+      if (!isAccountReadCurrent(stamp)) return;
+      if (!reply?.ok) {
+        setError(reply?.message ?? "Update DAEX to switch this chat to your Gemini key.");
+        keys.refresh();
+        return;
       }
-      setKey("");
-      setOpen(false);
-      setSaved(true);
-      onSaved?.();
+      onSwitched({ modelId, label: "Gemini API key", declined: false });
     } catch (cause) {
-      setError(extractError(cause));
+      if (isAccountReadCurrent(stamp)) setError(extractError(cause));
     } finally {
-      setSaving(false);
+      setBusy(false);
     }
   };
-
-  if (saved) {
-    return (
-      <p className={cn("flex items-center gap-1.5 text-success", className)} role="status">
-        <CheckCircle size={13} weight="fill" aria-hidden />
-        Gemini API key saved to your {BRAND.CLOUD_NAME} account.
-      </p>
-    );
-  }
-
-  if (!open) {
-    return (
-      <div className={cn("flex items-center gap-2", className)}>
-        <button
-          type="button"
-          className="inline-flex items-center gap-1 text-muted-fg underline-offset-2 hover:text-fg hover:underline"
-          data-testid="cloud-sign-in-antigravity-key-toggle"
-          onClick={() => setOpen(true)}
-        >
-          <Key size={12} aria-hidden />
-          Or save a Gemini API key
-        </button>
-      </div>
-    );
-  }
-
   return (
-    <div className={cn("flex flex-col gap-1.5", className)} data-testid="cloud-sign-in-antigravity-key-form">
-      <div className="flex flex-wrap items-center gap-2">
-        <input
-          className="kit-input"
-          data-size="sm"
-          type="password"
-          style={{ flex: "1 1 200px" }}
-          autoComplete="off"
-          spellCheck={false}
-          placeholder="Gemini API key"
-          aria-label="Gemini API key"
-          value={key}
-          disabled={saving}
-          onChange={(event) => {
-            setKey(event.target.value);
-            setError(null);
-          }}
-          onKeyDown={(event) => {
-            if (event.key === "Enter") void save();
-          }}
-        />
-        <button
-          type="button"
-          className="kit-btn kit-btn-primary"
-          data-size="sm"
-          disabled={saving || !key.trim()}
-          onClick={() => void save()}
-        >
-          {saving ? "Saving…" : "Save key"}
-        </button>
-        <button type="button" className="kit-btn" data-size="sm" disabled={saving} onClick={() => setOpen(false)}>
-          Cancel
-        </button>
-      </div>
-      {spec?.keyUrl ? (
-        <button
-          type="button"
-          className="inline-flex items-center gap-1 self-start text-muted-fg underline-offset-2 hover:text-fg hover:underline"
-          onClick={() => openExternalUrl(spec.keyUrl!)}
-        >
-          Get a Gemini API key
-          <ArrowSquareOut size={11} aria-hidden />
-        </button>
-      ) : null}
-      {error ? (
-        <Banner
-          layout="inline"
-          model={{
-            id: "cloud-sign-in-antigravity-key-error",
-            tone: "error",
-            report: false,
-            title: error,
-          }}
-        />
-      ) : null}
+    <div className={cn("flex flex-col items-start gap-1.5", className)}>
+      <button type="button" data-testid="cloud-sign-in-antigravity-key-toggle"
+        aria-haspopup={status === "unknown" ? undefined : "dialog"}
+        disabled={busy || status === "loading"}
+        onClick={() => {
+          if (usable) void switchToGeminiKey();
+          else if (status === "unknown") keys.refresh();
+          else setEditing(keys.readKey);
+        }}
+        className="inline-flex items-center gap-1 text-muted-fg underline-offset-2 hover:text-fg hover:underline">
+        <Key size={12} aria-hidden />
+        {busy ? "Switching…" : status === "loading" ? "Checking Gemini key…" : usable ? "Use Gemini API key · Billed separately"
+          : status === "unknown" ? "Check for Gemini key again" : status === "absent" ? "Add Gemini API key" : "Manage Gemini API key"}
+      </button>
+      {status === "rejected" && <p role="status">Google rejected the key. Test or replace it in Providers.</p>}
+      {error && <p role="alert">{error}</p>}
+      {editing && editing === keys.readKey && (
+        <ProviderApiKeySheet provider="antigravity-gemini" defaultWhere={ONLY_CLOUD} open
+          onClose={() => { setEditing(null); keys.refresh(); }} />
+      )}
     </div>
   );
 }
@@ -681,6 +633,11 @@ export function CloudClaudeSignIn({ provider = "claude", instanceId, machineKey:
       hostname: machine.hostname, targetId: machine.machineId, machineKey: pairedKey,
     }, index) === instanceId);
   });
+  const computerId = instanceId ?? index.cloudComputers.find(c => c.machineKey && sameMachineKey(machineKey, c.machineKey))?.instanceId;
+  const computerName = useCloudComputerName({ instanceId: computerId }, BRAND.CLOUD_NAME);
+  const computerState = index.computers.find(c => c.instanceId === computerId)?.state
+    ?? index.cloudComputers.find(c => c.instanceId === computerId)?.facts?.state;
+  const waking = computerState === "asleep" || computerState === "stopped" || computerState === "starting";
   const [open, setOpen] = useState<ReturnType<typeof machineScopePin> | null>(null);
   const [connecting, setConnecting] = useState(false);
   const [error, setError] = useState(false);
@@ -711,7 +668,7 @@ export function CloudClaudeSignIn({ provider = "claude", instanceId, machineKey:
   return (
     <div className={className}>
       <ProviderCardFrame brandId={provider} heading={`Sign in to ${label}`} provider={provider} signInCard
-        testId={testId ?? `${provider}-cloud-sign-in`} tools={<span className="ade-psc-place"><span>on {BRAND.CLOUD_NAME}</span></span>}>
+        testId={testId ?? `${provider}-cloud-sign-in`} tools={<span className="ade-psc-place"><span>on {computerName}</span></span>}>
         <p className={cn("ade-icc-reason", metaClassName)}>{description || `${label} signs in once on each cloud computer.`}</p>
         <div className="flex flex-wrap items-center gap-2">
           <button className="ade-icc-primary ade-icc-primary-brand" type="button" disabled={waitingForComputer || (!machineKey && !target && !instanceId)}
@@ -723,7 +680,7 @@ export function CloudClaudeSignIn({ provider = "claude", instanceId, machineKey:
             : waitingForComputer ? (
               <span role="status" className="inline-flex items-center gap-1.5 text-xs text-muted-fg">
                 <CircleNotch size={13} className="animate-spin motion-reduce:animate-none" />
-                Connecting to the cloud computer…
+                {waking ? "Waking" : "Connecting to"} {computerName}…
               </span>
             ) : null}
         </div>
@@ -732,7 +689,7 @@ export function CloudClaudeSignIn({ provider = "claude", instanceId, machineKey:
           pin={open}
           instanceId={accountId}
           expectedEmail={expectedEmail}
-          machineName={open.displayName}
+          machineName={computerName}
           allowApiKey={Boolean(allowApiKey) && (!accountId || accountId === provider)}
           onClose={(ok, savedKey) => {
             setOpen(null);

@@ -50,6 +50,7 @@ import type {
 } from "../../../../account-directory/src/cloud/contract";
 import {
   cloudLaneColorOf,
+  isCloudKeyVersion,
   cloudSignInWaitMsFor,
   CLOUD_AUTOMATION_RUN_STAGE,
   CLOUD_LAUNCH_ENV,
@@ -63,6 +64,7 @@ import { joinCloudBootLaunch } from "./cloudBootJoin";
 import type { CloudProvider } from "../../../../desktop/src/main/services/adeCloud/cloudProvider";
 import { cloudGrantReportMode, readCloudParentGrant } from "../../../../desktop/src/main/services/adeCloud/cloudLaunchParentGrant";
 import { withAgentMadeLead, withoutLeadConfig } from "../../../../desktop/src/shared/lead";
+import { cloudLaunchIsUnattended, unattendedCloudCliRefusal } from "../../../../desktop/src/shared/cloudSignIns";
 import { rememberChildWakeToken, rememberExternalChat } from "../../../../desktop/src/main/services/chat/externalChats";
 import { parseChatLaunchArgs } from "../../../../desktop/src/main/services/chat/chatLaunchArgs";
 import { isProviderSlashCommandInput } from "../../../../desktop/src/shared/chatSlashCommands";
@@ -73,7 +75,7 @@ import {
   readCloudLaunchUploadedFiles,
 } from "../../../../desktop/src/shared/cloudLaneLaunch";
 import type { ChatLaunchService } from "../../../../desktop/src/main/services/chat/chatLaunchService";
-import type { CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
+import { CloudApiError, type CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
 import { repositoryLabel } from "../../../../desktop/src/shared/codeHost";
 import { DAEX_COMPUTER_NOT_REGISTERED_CODE, isCodedError, isDaexCredentialRefusal } from "../../../../desktop/src/shared/codedError";
 import { expectedErrorKind } from "../../../../desktop/src/shared/expectedError";
@@ -89,7 +91,8 @@ import type { ProjectRegistry } from "../projects/projectRegistry";
 import type { AccountAuthService, AccountAuthStatus } from "./accountAuthService";
 import type { HeadlessApprovalResult } from "./cloudHeadlessApproval";
 import { deliverQueuedMessagesWithRetry, isFinalRefusal } from "./cloudLaunchMessages";
-import { INITIAL_PROVIDER_LOGIN_SYNC_WAIT_MS, SIGN_IN_STAGE, waitForProviderSignIn, type ProviderReady, type SignInWait } from "./cloudLaunchSignInWait";
+import { cliOnlySubscriptionSentence, INITIAL_PROVIDER_LOGIN_SYNC_WAIT_MS, SIGN_IN_STAGE, waitForProviderSignIn, type ProviderReady, type SignInWait } from "./cloudLaunchSignInWait";
+import { defaultProviderInstanceId } from "../../../../desktop/src/shared/types/providerInstances";
 import { withTimeout } from "../../../../desktop/src/main/services/shared/withTimeout";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 import { applyPickedChatSettings, type ApplyChatSettings } from "../cloudChats/queuedChatSettings";
@@ -217,6 +220,7 @@ export type CloudBootLaunchDeps = {
    */
   continueChat?: (projectId: string, args: {
     fromMachineKey: string;
+    credentialId?: string;
     chatId: string;
     laneId: string;
     modelId: string | null;
@@ -301,6 +305,7 @@ type BootState = {
 
 /** A fork-continue `follow` runs when the lane is ready (`BootState.continueChat`). */
 type PendingContinue = {
+  credentialId?: string;
   fromMachineKey: string;
   chatId: string;
   /** The launch's lane id; the launch's own `laneId` wins when it has one. */
@@ -607,9 +612,19 @@ function laneConfigOf(request: CloudServerLaunchRequest): ChatLaunchLaneConfig {
  * turn already finds where to report and with what token. The parser drops a
  * parent named any other way.
  */
-function underGrantedParent(args: ChatLaunchArgs, appArgs: unknown): ChatLaunchArgs {
-  const grant = readCloudParentGrant(appArgs);
-  if (!grant || !(args.kind === "cli" ? args.cli : args.chat)) return args;
+function underGrantedParent(args: ChatLaunchArgs, request: CloudServerLaunchRequest): ChatLaunchArgs {
+  const grant = readCloudParentGrant(request.launch);
+  if (!grant) {
+    // Detached helpers have no reporting rights. Stamp their origin after
+    // parsing so they don't inherit settings reserved for a person's own chat.
+    if (args.chat && request.madeBy?.kind === "agent") {
+      return { ...args, chat: { ...args.chat, create: {
+        ...args.chat.create, runtimeActor: { kind: "agent", chatSessionId: null }, noParent: true,
+      } } };
+    }
+    return args;
+  }
+  if (!(args.kind === "cli" ? args.cli : args.chat)) return args;
   rememberExternalChat(grant.parentSessionId, {
     scope: null,
     machineKey: grant.machineKey,
@@ -700,6 +715,7 @@ function launchPayloadOf(
       && (rawCreatedBy as { kind?: unknown }).kind === "person");
   const allowLead = request.madeBy?.kind === "person" && createdByAllowed;
   const createdByKind = createdByAllowed ? null : (rawCreatedBy as { kind?: unknown }).kind;
+  const unattended = cloudLaunchIsUnattended(request);
   const agentLead = !allowLead
     && ((request.madeBy?.kind === "agent" && request.madeBy.agent !== "automation") || request.madeBy?.kind === "person")
     && (createdByAllowed || createdByKind === "agent" || createdByKind === "cli");
@@ -711,7 +727,7 @@ function launchPayloadOf(
   const keptBaseCreate = baseCreateForKeep
     ? Object.fromEntries(
       Object.entries(baseCreateForKeep).filter(([key]) =>
-        !modelOrProviderChanged || !["reasoningEffort", "fastMode", "presetId", "credentialId", "instanceId"].includes(key),
+        key !== "cloudKeyVersion" && (!modelOrProviderChanged || !["reasoningEffort", "fastMode", "presetId", "credentialId", "instanceId"].includes(key)),
       ),
     )
     : {};
@@ -739,12 +755,21 @@ function launchPayloadOf(
     && (baseCreate!.provider == null || baseCreate!.provider === chat!.provider)
     && providerFieldsNameAccess({ ...baseCreate, provider: chat!.provider } as SessionPermissionFields);
   const keepBaseAccess = chat?.permissions === "default" && baseNamesAccess;
+  // The clone can finish while the computer is still reporting a selection.
+  // Persist the same pin on that initial launch and on the confirmed route.
+  const chatCredentialId = chat?.credentialId ?? options.storedKey;
   const chatPayload = chat
     ? {
         chat: {
           create: {
             ...keptBaseCreate,
-            ...(options.storedKey ? { credentialId: options.storedKey } : {}),
+            ...(unattended ? { inheritedUnattended: true as const } : {}),
+            // The readiness gate already resolved the key. A change to account
+            // defaults while setup ran must not change billing on first send.
+            ...(["claude", "codex", "antigravity"].includes(chat.provider) || request.disableAutomaticApiKey
+              || (request.madeBy && request.madeBy.kind !== "person") ? { disableAutomaticApiKey: true } : {}),
+            ...(chatCredentialId ? { credentialId: chatCredentialId } : {}),
+            ...(chatCredentialId === "default" && isCloudKeyVersion(chat.cloudKeyVersion) ? { cloudKeyVersion: chat.cloudKeyVersion } : {}),
             provider: chat.provider,
             model: chat.modelId,
             modelId: chat.modelId,
@@ -769,12 +794,14 @@ function launchPayloadOf(
       modelId: request.cli.modelId,
       // A provider switch keeps the permission ceiling, never a preset,
       // credential, or native flags from the previous provider.
-      ...(request.cli.switchedFrom || options.storedKey ? { cli: {
+      ...(request.cli.switchedFrom || request.cli.cloudKeyVersion || options.storedKey || unattended ? { cli: {
         ...(!request.cli.switchedFrom ? baseCli : {
           automationId: baseCli?.automationId,
           automationRunId: baseCli?.automationRunId,
           surface: baseCli?.surface,
         }),
+        ...(unattended ? { inheritedUnattended: true as const } : {}),
+        cloudKeyVersion: request.cli.cloudKeyVersion,
         ...(options.storedKey ? { credentialId: options.storedKey } : {}),
         permissionMode: baseCli?.permissionMode,
         workGroup: baseCli?.workGroup,
@@ -810,23 +837,24 @@ function beginLaunchSignIn(
   report: ReportStages,
   sleep: (ms: number) => Promise<void>,
 ) {
-  // Claude SDK chats use the host's key checks and never prompt for a subscription.
-  // Codex SDK chats also never prompt for a terminal subscription sign-in, but
-  // they still await bounded `waitForProviderLoginSync("codex")` so a saved
-  // Cloud `OPENAI_API_KEY` finishes syncing before chat creation.
-  const isCodexSdkChat = request.chat?.provider === "codex" && request.continueChat?.kind !== "cli";
-  const target = request.chat?.provider === "claude" && request.continueChat?.kind !== "cli"
-    ? null : request.chat ?? request.cli;
+  // Native SDK chats wait for scoped keys without opening a terminal
+  // subscription sign-in sheet. The host still enforces billing policy.
+  const isNativeSdkChat = (request.chat?.provider === "claude" || request.chat?.provider === "codex")
+    && request.continueChat?.kind !== "cli";
+  // A continued CLI copy is a CLI route too (its `cli` is left out): its subscription is the CLI's to use.
+  const cliRoute = Boolean(request.cli) || request.continueChat?.kind === "cli";
+  const target = request.chat ?? request.cli;
   const controller = new AbortController();
   let progress = startStages;
+  const launch = request.launch as Partial<ChatLaunchArgs> | undefined;
   let storedKey: string | undefined;
-  let waiting: CloudLaunchStagesUpdate | null = existing && target && !isCodexSdkChat && deps.providerReady ? {
+  let waiting: CloudLaunchStagesUpdate | null = existing && target && !isNativeSdkChat && deps.providerReady ? {
     state: "waiting_for_sign_in", signIn: existing,
     stages: [{ id: SIGN_IN_STAGE, status: "running", detail: existing.label }],
   } : null;
   let reports = Promise.resolve(true);
   let attempt = new AbortController();
-  let checking = Boolean(target && !isCodexSdkChat && deps.providerReady);
+  let checking = Boolean(target && !isNativeSdkChat && deps.providerReady);
   const send = (update: CloudLaunchStagesUpdate, reporter = report) => {
     reports = reports.then(() => reporter(update));
     return reports;
@@ -851,6 +879,25 @@ function beginLaunchSignIn(
     const deadline = Math.min(expiresAt ?? Infinity, Date.now() + cloudSignInWaitMsFor(request));
     const signal = AbortSignal.any([controller.signal, current.signal]);
     if (!target) return;
+    const unattended = cloudLaunchIsUnattended(request);
+    if (unattended && request.cli) {
+      const refusal = unattendedCloudCliRefusal(target.provider, target.switchedFrom ? undefined : launch?.cli);
+      if (refusal) throw new Error(refusal);
+    }
+    const allowNewKey = !unattended && !cliRoute && !existing && !target.switchedFrom && !request.launch?.parentGrant
+      && !request.disableAutomaticApiKey && !launch?.chat?.create?.disableAutomaticApiKey
+      && !request.continueChat && (!request.madeBy || request.madeBy.kind === "person");
+    // Scheduled launches have no account bearer at provisioning. Capture the
+    // host's first eligible revision before setup, then check it like any pin.
+    const keyRoute = () => ({
+      cloudKeyVersion: target.cloudKeyVersion,
+      onKeyVersion: request.madeBy?.kind === "automation" ? (version: string) => {
+        const selected = request.chat?.credentialId ?? (request.cli && !target.switchedFrom ? launch?.cli?.credentialId : undefined);
+        if (!signal.aborted && selected === "default" && !target.cloudKeyVersion && isCloudKeyVersion(version)) {
+          target.cloudKeyVersion = version;
+        }
+      } : undefined,
+    });
     const checkCancelledAfterSync = async (): Promise<boolean> => {
       if (signal.aborted) return true;
       const api = deps.api();
@@ -881,37 +928,56 @@ function beginLaunchSignIn(
       }
       return signal.aborted || cancelled === true;
     };
-    if (isCodexSdkChat) {
-      const launch = request.launch as Partial<ChatLaunchArgs> | undefined;
-      const controls = launch?.chat?.create;
+    const syncLogin = async () => {
+      if (!deps.waitForProviderLoginSync || signal.aborted) return;
+      const syncWaitMs = Math.max(0, Math.min(INITIAL_PROVIDER_LOGIN_SYNC_WAIT_MS, deadline - Date.now()));
+      await withTimeout(
+        deps.waitForProviderLoginSync(target.provider).catch((error: unknown) => {
+          deps.logger.warn("cloud_boot_launch.provider_login_sync_wait_failed", {
+            launchId: deps.launchId, provider: target.provider, error: errorText(error),
+          });
+        }),
+        syncWaitMs,
+      );
+      if (await checkCancelledAfterSync()) throw new Error(STOPPED_ON_COMPUTER);
+    };
+    if (isNativeSdkChat) {
+      const controls = target.switchedFrom ? undefined : launch?.chat?.create;
+      // A continued chat restores on its saved route only (`continueChat` names no account), so a named
+      // account here would silently come back on the default one. Refused at boot, ready or not.
+      const namedAccount = typeof controls?.instanceId === "string" ? controls.instanceId.trim() : "";
+      if (request.continueChat && namedAccount && namedAccount !== defaultProviderInstanceId(target.provider as "claude" | "codex")) {
+        throw new Error(`${BRAND.CLOUD_NAME} can't continue this chat on its named ${target.provider === "codex" ? "Codex" : "Claude"} account. Start a new chat on that account, or continue it on the default account.`);
+      }
       const route = {
+        ...keyRoute(),
         cli: false,
         presetId: controls?.presetId,
-        credentialId: controls?.credentialId,
+        credentialId: request.chat?.credentialId ?? controls?.credentialId,
         instanceId: controls?.instanceId,
-        useStoredKey: request.continueChat ? undefined : (credentialId: string) => {
+        useStoredKey: !allowNewKey ? undefined : (credentialId: string) => {
           if (!signal.aborted) storedKey = credentialId;
         },
       };
-      const initial = deps.providerReady
-        ? await deps.providerReady("codex", { ...route, fresh: true, model: target.modelId }).catch(() => "missing" as const)
+      // A wake request often has only the model. The key or preset lives
+      // in the saved chat. Sync it before restore, but never probe the
+      // machine's unrelated default subscription in its place.
+      const savedRoute = request.continueChat && !route.credentialId && !route.presetId && !route.cloudKeyVersion;
+      const initial = !savedRoute && deps.providerReady
+        ? await deps.providerReady(target.provider, { ...route, fresh: true, model: target.modelId })
         : "missing";
-      if (typeof initial === "object") throw new Error(initial.error);
+      let result = initial;
       if (initial !== "ready" && deps.waitForProviderLoginSync && !signal.aborted) {
-        const syncWaitMs = Math.max(0, Math.min(INITIAL_PROVIDER_LOGIN_SYNC_WAIT_MS, deadline - Date.now()));
-        await withTimeout(
-          deps.waitForProviderLoginSync("codex").catch((error: unknown) => {
-            deps.logger.warn("cloud_boot_launch.provider_login_sync_wait_failed", {
-              launchId: deps.launchId, provider: "codex", error: errorText(error),
-            });
-          }),
-          syncWaitMs,
-        );
-        if (await checkCancelledAfterSync()) throw new Error(STOPPED_ON_COMPUTER);
-        if (deps.providerReady) {
-          const again = await deps.providerReady("codex", { ...route, fresh: true, model: target.modelId }).catch(() => "missing" as const);
-          if (typeof again === "object") throw new Error(again.error);
+        await syncLogin();
+        if (!savedRoute && deps.providerReady) {
+          result = await deps.providerReady(target.provider, { ...route, fresh: true, model: target.modelId });
         }
+      }
+      if (typeof result === "object") throw new Error(result.error);
+      if (result !== "ready" && (target.switchedFrom || route.credentialId)) throw new Error("The selected Cloud key is unavailable.");
+      // A restore validates the saved route at its own destination preflight.
+      if (deps.providerReady && result === "missing" && !request.continueChat) {
+        throw new Error(cliOnlySubscriptionSentence(target.provider));
       }
       return;
     }
@@ -927,14 +993,43 @@ function beginLaunchSignIn(
     const run = async () => {
       // Every provider choice shares the original wait deadline.
       for (let switches = 0; switches <= 6; switches++) {
-        const launch = request.launch as Partial<ChatLaunchArgs> | undefined;
         const controls = target.switchedFrom ? undefined : request.cli ? launch?.cli : launch?.chat?.create;
+        if (unattended && request.cli && switches) {
+          const refusal = unattendedCloudCliRefusal(target.provider, controls);
+          if (refusal) throw new Error(refusal);
+        }
+        // A continued CLI or Gemini chat can need an interactive sign-in.
+        // Probe the saved route before offering one, without copying a key
+        // choice onto a switched model. Restore reads the authoritative row.
+        let presetId = controls?.presetId;
+        let credentialId = request.chat?.credentialId ?? controls?.credentialId;
+        const pending = request.continueChat;
+        if (pending && !target.switchedFrom && !credentialId && !presetId && !controls?.instanceId) {
+          const readRoute = async () => {
+            const api = deps.api();
+            if (!api) return null;
+            const { machineKey, chatId } = pending;
+            if (pending.kind === "cli") {
+              const copy = await api.savedSession(machineKey, chatId);
+              return copy?.session.toolType === target.provider ? copy.session.cliRoute : null;
+            }
+            const copy = await api.savedChat({ machineKey, chatId, limit: 1 });
+            return copy?.chat.provider === target.provider ? copy.chat.settings : null;
+          };
+          const route = await withTimeout(readRoute(), Math.max(0, Math.min(5_000, deadline - Date.now())));
+          if (signal.aborted) throw new Error(STOPPED_ON_COMPUTER);
+          if (route?.requiresLocalKey) throw new Error("Choose a sign-in on this computer before continuing.");
+          presetId = route?.presetId ?? undefined;
+          credentialId = route?.credentialId ?? undefined;
+          if (credentialId || presetId) await syncLogin();
+        }
         storedKey = undefined;
         const outcome: SignInWait = await waitForProviderSignIn(deps, target.provider, signInReport,
           startStages, sleep, target.modelId, Math.max(0, deadline - Date.now()), signal, {
-            cli: !!request.cli,
-            presetId: controls?.presetId, credentialId: controls?.credentialId, instanceId: controls?.instanceId,
-            useStoredKey: request.continueChat ? undefined : (credentialId) => {
+            ...keyRoute(),
+            cli: cliRoute,
+            presetId, credentialId, instanceId: controls?.instanceId,
+            useStoredKey: !allowNewKey || switches > 0 ? undefined : (credentialId) => {
               // Launch on the route that actually passed readiness, even when the key arrived mid-wait.
               if (!signal.aborted) storedKey = credentialId;
             },
@@ -950,41 +1045,28 @@ function beginLaunchSignIn(
         target.switchedFrom ??= { provider: target.provider, modelId: target.modelId };
         target.provider = outcome.provider;
         target.modelId = outcome.model;
+        if (request.cli) delete request.cli.cloudKeyVersion;
         if (request.chat) {
+          request.chat.credentialId = outcome.credentialId;
+          request.chat.cloudKeyVersion = outcome.cloudKeyVersion;
           request.chat.effort = null;
           request.chat.fast = false;
           if (request.continueChat?.kind !== "cli" && (target.provider === "claude" || target.provider === "codex")) {
             storedKey = undefined;
-            if (target.provider === "codex" && deps.waitForProviderLoginSync) {
-              const syncWaitMs = Math.max(0, Math.min(INITIAL_PROVIDER_LOGIN_SYNC_WAIT_MS, deadline - Date.now()));
-              await withTimeout(
-                deps.waitForProviderLoginSync("codex").catch((error: unknown) => {
-                  deps.logger.warn("cloud_boot_launch.provider_login_sync_wait_failed", {
-                    launchId: deps.launchId, provider: "codex", error: errorText(error),
-                  });
-                }),
-                syncWaitMs,
-              );
-              if (await checkCancelledAfterSync()) throw new Error(STOPPED_ON_COMPUTER);
-            }
+            await syncLogin();
             const nextState = await providerReady(target.provider, {
               fresh: true,
               cli: false,
               model: target.modelId,
-              useStoredKey: (credentialId) => {
-                if (!signal.aborted) storedKey = credentialId;
-              },
-            }).catch(() => "missing" as const);
+              ...keyRoute(),
+              credentialId: outcome.credentialId,
+            });
             if (signal.aborted) throw new Error(STOPPED_ON_COMPUTER);
             if (nextState === "ready") {
               await signInReport({ state: "joined", stages: [doneStage(SIGN_IN_STAGE, target.provider)] });
               return;
             }
-            const refusal = typeof nextState === "object"
-              ? nextState.error
-              : target.provider === "codex"
-                ? `ChatGPT and Codex subscriptions on ${BRAND.CLOUD_NAME} can only run in a CLI session. Start a Codex CLI session or switch this chat to another model.`
-                : `Claude subscriptions on ${BRAND.CLOUD_NAME} can only run in a CLI session. Start a Claude CLI session or switch this chat to another model.`;
+            const refusal = typeof nextState === "object" ? nextState.error : cliOnlySubscriptionSentence(target.provider);
             throw new Error(refusal);
           }
         }
@@ -1003,7 +1085,57 @@ function beginLaunchSignIn(
   };
   // Capture a rejection even if the clone is still running. A retry after a
   // setup failure starts a fresh check instead of using an aborted one.
-  const start = (expiresAt?: number | null) => check(attempt, expiresAt)
+  const start = (expiresAt?: number | null, current = attempt) => check(current, expiresAt)
+    .then(async () => {
+      if (storedKey !== "default" || !request.chat || request.chat.credentialId || current.signal.aborted
+        || !["claude", "codex", "antigravity"].includes(request.chat.provider)) return;
+      const api = deps.api();
+      if (!api) throw new Error("Could not save the selected Cloud key.");
+      const { provider, modelId, cloudKeyVersion } = request.chat;
+      if (!isCloudKeyVersion(cloudKeyVersion)) throw new Error("Start a new launch to confirm the selected Cloud key.");
+      // A lost response may mean the idempotent write already landed. Re-read
+      // a conflict before retrying, including on the final attempt.
+      const stopped = () => controller.signal.aborted || current.signal.aborted;
+      let retries = 0;
+      const retry = async (error: unknown) => {
+        if (stopped() || retries >= 3) throw error;
+        await sleep(250 * 2 ** retries++);
+      };
+      const readAfterConflict = async (): Promise<CloudLaunchRecord> => {
+        while (!stopped()) {
+          try {
+            return await api.launchStatus(deps.launchId);
+          } catch (error) {
+            if (isFinalRefusal(error)) throw error;
+            await retry(error);
+          }
+        }
+        throw new Error(STOPPED_ON_COMPUTER);
+      };
+      for (;;) {
+        if (stopped()) throw new Error(STOPPED_ON_COMPUTER);
+        try {
+          await api.reportLaunchStages(deps.launchId, { selectedKey: { provider, credentialId: "default", cloudKeyVersion } });
+          break;
+        } catch (error) {
+          if (error instanceof CloudApiError && error.status === 409) {
+            // Don't repeat a conflicted write until we know the route is unchanged.
+            const latest = await readAfterConflict();
+            const chat = latest.request?.chat;
+            const controls = (latest.request?.launch as Partial<ChatLaunchArgs> | undefined)?.chat?.create;
+            if (stopped() || ["done", "cancelled", "failed", "retrying"].includes(latest.state)
+              || !chat || chat.provider !== provider || chat.modelId !== modelId || chat.cloudKeyVersion !== cloudKeyVersion
+              || latest.request?.disableAutomaticApiKey || latest.request?.continueChat
+              || (!chat.switchedFrom && (controls?.instanceId || controls?.presetId || controls?.disableAutomaticApiKey))) throw error;
+            if (chat.credentialId === "default") break;
+            if (chat.credentialId || (!chat.switchedFrom && controls?.credentialId)) throw error;
+          } else if (isFinalRefusal(error)) throw error;
+          await retry(error);
+        }
+      }
+      if (stopped()) throw new Error(STOPPED_ON_COMPUTER);
+      request.chat.credentialId = "default";
+    })
     .then(() => null, (error: unknown) => new Error(errorText(error)));
   let signIn = start(existing?.expiresAt);
   return {
@@ -1011,6 +1143,9 @@ function beginLaunchSignIn(
     ready: async (signal: AbortSignal) => {
       if (signal.aborted || controller.signal.aborted) throw new Error(STOPPED_ON_COMPUTER);
       if (attempt.signal.aborted) {
+        // A setup retry rechecks the original route. A key that arrived
+        // after the failure cannot become a new billing choice.
+        request.disableAutomaticApiKey = true;
         attempt = new AbortController();
         checking = true;
         signIn = start();
@@ -1018,6 +1153,17 @@ function beginLaunchSignIn(
       signal.addEventListener("abort", () => controller.abort(), { once: true });
       const error = await signIn;
       if (error) throw error;
+      // The clone can outlive the first key check. A default credential id
+      // alone does not identify the key that the person agreed to use.
+      if (!target || request.continueChat || !["claude", "codex", "antigravity"].includes(target.provider)) return;
+      const controls = target.switchedFrom ? undefined : request.cli ? launch?.cli : launch?.chat?.create;
+      if ((request.chat?.credentialId ?? controls?.credentialId) !== "default" || controls?.presetId) return;
+      if (!isCloudKeyVersion(target.cloudKeyVersion)) throw new Error("Start a new launch to confirm the selected Cloud key.");
+      const ready = await deps.providerReady?.(target.provider, {
+        cli: cliRoute, fresh: true, model: target.modelId, credentialId: "default", cloudKeyVersion: target.cloudKeyVersion,
+      });
+      if (signal.aborted || controller.signal.aborted) throw new Error(STOPPED_ON_COMPUTER);
+      if (ready !== "ready") throw new Error(typeof ready === "object" ? ready.error : "The selected Cloud key is unavailable.");
     },
   };
 }
@@ -1308,15 +1454,19 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
       }
       const beforeAgent = async (signal: AbortSignal) => {
         await providerGate.ready(signal);
-        return underGrantedParent(buildArgs(), request.launch);
+        return underGrantedParent(buildArgs(), request);
       };
-      await launches.start(continuing ? args : underGrantedParent(args, request.launch),
+      // A restored chat has no beforeAgent hook. Do not lose a refusal or
+      // deliver its prompt under the previous billing route.
+      if (continuing && continuing.kind !== "cli" && (request.chat?.provider === "claude" || request.chat?.provider === "codex") && deps.providerReady) await providerGate.ready(controller.signal);
+      await launches.start(continuing ? args : underGrantedParent(args, request),
         agent && deps.providerReady ? beforeAgent : undefined,
         request.cli && (!request.madeBy || request.madeBy.kind === "person")
           ? { origin: "cloud", messageId: request.cli.messageId ?? launchId } : undefined);
       if (continuing && request.chat) {
         pendingContinue = {
           fromMachineKey: continuing.machineKey,
+          ...(request.chat.credentialId ? { credentialId: request.chat.credentialId } : {}),
           chatId: continuing.chatId,
           laneId: request.lane.id,
           modelId: request.chat.modelId || null,
@@ -1573,6 +1723,7 @@ async function follow(
     try {
       const restored = await deps.continueChat(projectId, {
         fromMachineKey: pending.fromMachineKey,
+        ...(pending.credentialId ? { credentialId: pending.credentialId } : {}),
         chatId: pending.chatId,
         laneId: snapshot.laneId || pending.laneId,
         modelId: pending.modelId,
@@ -1581,9 +1732,7 @@ async function follow(
         ...(pending.kind === "cli" ? { kind: "cli" as const } : {}),
       });
       if (!restored.promptSent) {
-        // "Compact first" goes with this send only; the rest are the chat's settings. A refused setting never
-        // loses the message, unless it changed the chat's access level (`applyPickedChatSettings`): then the
-        // continue fails with that sentence and the message is not sent.
+        // Never deliver the message on the previous route after a refused model switch.
         const { compactFirst } = pending.kind === "cli"
           ? {}
           : await applyPickedChatSettings({
@@ -1592,7 +1741,8 @@ async function follow(
             sessionId: restored.sessionId,
             settings: pending.settings,
             modelId: pending.modelId,
-            modelAloneApplies: false,
+            modelAloneApplies: Boolean(deps.applyChatSettings),
+            requireRoute: true,
             logger,
             logEvent: "cloud_boot_launch.continue_settings_failed",
             logMeta: { launchId },

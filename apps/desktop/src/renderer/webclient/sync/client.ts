@@ -118,6 +118,12 @@ export type AdeSyncActiveProjectChange = Readonly<{
   catalog: SyncProjectCatalogPayload;
 }>;
 
+export type AdeSyncTablesChangedMeta = Readonly<{
+  source: "in_place_project_switch";
+  projectId: string;
+  sameProject: boolean;
+}>;
+
 export type WebAccountSessionLease = Readonly<{
   userId: string;
   generation: number;
@@ -126,6 +132,13 @@ export type WebAccountSessionLease = Readonly<{
 export type SendCommandOptions = {
   projectId?: string | null;
   timeoutMs?: number;
+  /**
+   * Resends a command whose answer was lost, once the first send has settled:
+   * for the same id, action and args the machine joins the running command or
+   * replays its answer (kept 30 minutes), so it does not run twice. A new id
+   * when omitted; one that is still waiting is refused.
+   */
+  commandId?: string;
   /** Called once when the machine accepts the command (its `command_ack`). */
   onAccepted?: () => void;
 };
@@ -198,7 +211,6 @@ type TerminalInputOperation = {
 type ClientEvents = {
   status: AdeSyncClientStatus;
   brainStatus: SyncBrainStatusPayload;
-  tablesChanged: Set<string>;
   chatEvent: SyncChatEventPayload;
   macDesktopStreamRecord: SyncMacDesktopStreamRecordPayload;
   macDesktopStreamEnded: SyncMacDesktopStreamEndedPayload;
@@ -488,10 +500,13 @@ export class AdeSyncClient {
     return () => { this.showListeners.delete(id); };
   }
 
+  private readonly tablesChangedListeners = new Set<
+    (tables: Set<string>, meta?: AdeSyncTablesChangedMeta) => void
+  >();
+
   private readonly listeners: ListenerMap = {
     status: new Set(),
     brainStatus: new Set(),
-    tablesChanged: new Set(),
     chatEvent: new Set(),
     macDesktopStreamRecord: new Set(),
     macDesktopStreamEnded: new Set(),
@@ -661,7 +676,7 @@ export class AdeSyncClient {
         machineName: this.hostIdentity?.deviceName,
       });
     });
-    this.connection.on("tablesChanged", (tables) => this.emit("tablesChanged", tables));
+    this.connection.on("tablesChanged", (tables) => this.emitTablesChanged(tables));
     this.connection.on("projectCatalog", (payload) => {
       this.currentCatalog = payload;
       this.resolveProjectCatalog(payload, this.clientGeneration);
@@ -1124,6 +1139,20 @@ export class AdeSyncClient {
     return this.connection.getStatus().state === "error" && this.connection.willReconnect();
   }
 
+  /** Whether a dropped link comes back by itself. False after a refusal, a disconnect, or a cloud computer going to rest. */
+  willReconnect(): boolean {
+    return this.connection.willReconnect();
+  }
+
+  /**
+   * Changes when someone disconnects, replaces or moves this connection, and
+   * stays the same while a dropped link dials again on its own. Work that may
+   * outlive a drop, but not a disconnect, compares it.
+   */
+  getLinkEpoch(): number {
+    return this.connection.getOperationGeneration();
+  }
+
   subscribe(listener: (status: AdeSyncClientStatus) => void): () => void {
     return this.on("status", listener);
   }
@@ -1134,7 +1163,11 @@ export class AdeSyncClient {
     opts: SendCommandOptions = {},
   ): Promise<unknown> {
     const generation = this.requireReadyGeneration();
-    const commandId = uuid();
+    const commandId = opts.commandId ?? uuid();
+    // Taking over a waiting entry would leave its caller without an answer.
+    if (this.pendingCommands.has(commandId)) {
+      throw new AdeSyncError("This command is already waiting for its answer.", "duplicate_command_id");
+    }
     const projectId = opts.projectId ?? this.activeProjectId;
     const promise = new Promise<unknown>((resolve, reject) => {
       const pending: PendingCommand = {
@@ -1635,7 +1668,11 @@ export class AdeSyncClient {
           }
         }
         this.emitStatus();
-        this.emit("tablesChanged", new Set(FULL_PROJECT_SWITCH_INVALIDATION_TABLES));
+        this.emitTablesChanged(new Set(FULL_PROJECT_SWITCH_INVALIDATION_TABLES), {
+          source: "in_place_project_switch",
+          projectId: targetProjectId,
+          sameProject,
+        });
         return result;
       }
     }
@@ -1766,8 +1803,15 @@ export class AdeSyncClient {
     return this.on("brainStatus", listener);
   }
 
-  onTablesChanged(listener: (tables: Set<string>) => void): () => void {
-    return this.on("tablesChanged", listener);
+  onTablesChanged(
+    listener: (tables: Set<string>, meta?: AdeSyncTablesChangedMeta) => void,
+  ): () => void {
+    this.tablesChangedListeners.add(listener);
+    return () => this.tablesChangedListeners.delete(listener);
+  }
+
+  private emitTablesChanged(tables: Set<string>, meta?: AdeSyncTablesChangedMeta): void {
+    for (const listener of this.tablesChangedListeners) listener(tables, meta);
   }
 
   onChatEvent(listener: (payload: SyncChatEventPayload) => void): () => void {
@@ -1860,6 +1904,7 @@ export class AdeSyncClient {
     // only if it is the one bound. Disposing a background session must leave
     // the active machine's Fix and Retry armed.
     releaseProjectHostRecoveryClient(this);
+    this.tablesChangedListeners.clear();
     for (const listeners of Object.values(this.listeners)) listeners.clear();
   }
 

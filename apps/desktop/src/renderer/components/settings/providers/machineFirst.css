@@ -10,6 +10,15 @@
   min-height: 96px;
   padding: 0 24px 0 10px;
 }
+/* A shade under the name, so it reads on any picture. */
+.ade-pv-machine-hero[data-shade]::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  --shade: color-mix(in srgb, var(--provider-brand) 62%, #000);
+  background: linear-gradient(90deg, var(--shade) 0%, color-mix(in srgb, var(--shade) 82%, transparent) 26%, transparent 62%);
+}
 .ade-pv-machine-hero .ade-pv-mark3d { height: 88px; width: 88px; scale: .68; }
 .ade-pv-machine-hero > div:nth-child(2) { min-width: 0; display: grid; gap: 2px; }
 .ade-pv-machine-hero strong { font-size: 22px; letter-spacing: -.03em; font-weight: 600; }
@@ -33,7 +42,7 @@
   gap: 11px;
   padding: 6px 14px;
   min-width: 0;
-  min-height: 48px;
+  min-height: 52px;
   text-align: left;
   border: 1px solid transparent;
   border-radius: var(--radius-md);
@@ -73,6 +82,9 @@ button.ade-pv-lane-row:hover,
 .ade-pv-computer-picker > svg:last-child { margin-left: auto; }
 .ade-pv-computers[data-many] .ade-pv-computer-picker { display: flex; }
 
+/* The usage rows have a 6px hover inset; here their text lines up with the card's name. */
+.ade-pv-machine .usage-account { margin-inline: -6px; }
+.ade-pv-machine .usage-limit-row { align-items: center; }
 .ade-pv-machine .usage-account-head:not(:has(.usage-account-id, .usage-account-marks > *)) { display: none; }
 .ade-pv-machine .ade-pv-details-accounts {
   min-height: 30px;
@@ -90,12 +102,8 @@ button.ade-pv-lane-row:hover,
 .ade-pv-machine .ade-ap-rowcard:first-child { padding-top: 0; }
 .ade-pv-machine .ade-ap-rowcard:last-child { padding-bottom: 0; }
 .ade-pv-compaction .ade-ap-rowtitle { display: flex; align-items: center; gap: 4px; }
-.ade-pv-compaction select { width: 134px; text-overflow: ellipsis; }
-.ade-pv-machine .ade-pv-reports > button {
-  width: auto !important;
-  padding: 0 12px;
-  border-radius: var(--radius-md);
-}
+.ade-pv-compaction input { width: 142px; height: 32px; }
+.ade-pv-compaction select { width: 142px; text-overflow: ellipsis; }
 .ade-pv-machine .ade-pv-models { flex: 1 0 auto; }
 .ade-pv-machine .ade-pv-models .kit-card-body { display: flex; flex-direction: column; flex: 1; }
 .ade-pv-machine .ade-pv-models [role="group"] { max-height: 170px !important; }
@@ -141,8 +149,102 @@ button.ade-pv-lane-row:hover,
 }
 @container providerpage (max-width: 520px) {
   .ade-pv-machine-hero img, .ade-pv-cloud-choice strong { display: none; }
-  .ade-pv-computers button { padding: 6px; gap: 6px; }
+  .ade-pv-computers button { padding: 6px 8px; gap: 9px; }
   .ade-pv-machine .ade-pv-details-pickacct { max-width: 100%; flex-wrap: wrap; }
   .ade-pv-cloud-lanes .ade-pv-lane-row { flex-wrap: wrap; gap: 6px; }
   .ade-pv-lane-auth { order: 2; width: 100%; max-width: none; padding-left: 23px; }
 }
+
+/* The Accounts box: a card for each way to sign in that is not a registry account (an API key, Antigravity's login). */
+.ade-pv-signcards { display: grid; gap: 10px; grid-template-columns: minmax(0, 1fr); }
+.ade-pv-signcards:empty, .ade-pv-acctgrid:empty { display: none !important; }
+.ade-pv-signcard {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid var(--kit-card-edge);
+  border-radius: 12px;
+  background: var(--kit-card-bg);
+}
+.ade-pv-signcard[data-in-use] {
+  border-color: color-mix(in srgb, var(--color-accent) 38%, transparent);
+  background: color-mix(in srgb, var(--color-accent) 5%, transparent);
+}
+.ade-pv-signcard[data-muted] { border-style: dashed; background: none; }
+.ade-pv-signcard[data-muted] .ade-pv-signcard-id { color: var(--kit-text-2); }
+/* The reason and Manage stay readable; only the choice is dimmed. */
+.ade-pv-signcard[data-blocked] .ade-pv-signcard-id,
+.ade-pv-signcard button[aria-disabled="true"],
+.ade-pv-cloud-lanes button[aria-disabled="true"] { opacity: .55; }
+.ade-pv-signcard button[aria-disabled="true"],
+.ade-pv-cloud-lanes button[aria-disabled="true"] { cursor: not-allowed; }
+/* A refused key: the warning is not dimmed with the choice. */
+.ade-pv-signcard[data-tone="warning"] { border-color: color-mix(in srgb, var(--color-warning) 34%, transparent); }
+.ade-pv-signcard[data-tone="warning"] .ade-pv-signcard-id { opacity: 1; }
+.ade-pv-signcard-rejected { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.ade-pv-signcard-rejected > span { flex: 1 1 180px; }
+.ade-pv-signcard[data-choice] { cursor: pointer; }
+.ade-pv-signcard[data-choice]:hover { background: color-mix(in srgb, var(--color-fg) 5%, transparent); }
+.ade-pv-signcard-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; min-height: 26px; }
+.ade-pv-signcard-acts { display: flex; flex: none; align-items: center; gap: 6px; margin-left: auto; }
+/* A row: the name, what it is for and its buttons on one line. The middle wraps under the name in a narrow window. */
+.ade-pv-signcard[data-layout="row"] { padding: 8px 12px; gap: 6px; }
+.ade-pv-signcard[data-layout="row"] .ade-pv-signcard-id { flex: 0 1 auto; }
+.ade-pv-signcard[data-layout="row"] .ade-pv-signcard-tags { flex: 1 1 auto; }
+.ade-pv-signcard-id { display: flex; flex: 1 1 240px; align-items: center; gap: 7px; min-width: 0; color: var(--color-fg); }
+.ade-pv-signcard-id > svg { flex: none; color: var(--kit-text-2); }
+.ade-pv-signcard-id strong { overflow: hidden; font-size: 13px; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
+.ade-pv-signcard-id code { flex: none; font-family: var(--font-mono, ui-monospace, monospace); font-size: 11.5px; color: var(--kit-text-2); }
+.ade-pv-signcard code.ade-pv-signcard-note { font-family: var(--font-mono, ui-monospace, monospace); font-size: 11.5px; }
+.ade-pv-signcard-tags { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.ade-pv-signcard-note, .ade-pv-signcard-reason { min-width: 0; font-size: 12px; line-height: 1.45; color: var(--kit-text-2); overflow-wrap: anywhere; }
+.ade-pv-signin-line { display: inline-flex; align-items: center; gap: 6px; }
+.ade-pv-signin-more { display: grid; gap: 10px; justify-items: start; }
+.ade-pv-signin-more:empty { display: none; }
+.ade-pv-signin-more > form, .ade-pv-signin-more > div { width: 100%; }
+.ade-pv-signin-more [aria-expanded="true"] svg { transform: rotate(180deg); }
+
+/* DAEX Cloud: rows that are not awake are folded into a group. */
+.ade-pv-lane-group { display: grid; gap: 8px; }
+.ade-pv-lane-group-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 4px;
+  font-size: 12.5px;
+  font-weight: 500;
+  text-align: left;
+  color: var(--kit-text-2);
+  border-radius: var(--radius-md);
+}
+.ade-pv-lane-group-head:hover { color: var(--color-fg); }
+.ade-pv-lane-group-head[aria-expanded="true"] > svg { transform: rotate(90deg); }
+.ade-pv-cloud-lanes .kit-card p { margin: 0; font-size: 12px; }
+
+/* DAEX Cloud: the head over the computers. An account is added on one of them. */
+.ade-pv-lanes-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-height: 26px; margin-top: 6px; padding: 0 14px 0 2px; }
+.ade-pv-lanes-head h3 { margin: 0; font-size: 13px; font-weight: 550; color: var(--color-fg); }
+.ade-pv-lanes-head > span { font-size: 12px; color: var(--kit-text-2); font-variant-numeric: tabular-nums; }
+.ade-pv-lanes-head > button { margin-left: auto; }
+
+.ade-pv-provider-extra > section > .kit-card-head { margin: -14px -14px -6px; }
+
+/* Troubleshooting: what is installed, closed until asked for. */
+.ade-pv-trouble-foot { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 6px 14px; font-size: 12px; }
+.ade-pv-trouble-links { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; margin-left: auto; }
+.ade-pv-trouble-links :is(a, .ade-pv-trouble-report > span > button) { height: auto; padding: 0; background: none; font-size: 12px; font-weight: 400; color: var(--color-accent); text-decoration: none; }
+.ade-pv-trouble-links :is(a, .ade-pv-trouble-report > span > button):hover { text-decoration: underline; }
+.ade-pv-install[open] { flex: 1 1 100%; }
+.ade-pv-install { font-size: 12px; color: var(--kit-text-2); }
+.ade-pv-install summary { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; list-style: none; border-radius: 4px; }
+.ade-pv-install summary::-webkit-details-marker { display: none; }
+.ade-pv-install summary:hover { color: var(--color-fg); }
+.ade-pv-install[open] summary > svg { transform: rotate(90deg); }
+.ade-pv-install dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 14px; margin: 8px 0 0; line-height: 1.45; }
+.ade-pv-install dt { color: var(--kit-text-3); }
+.ade-pv-install dd { margin: 0; overflow-wrap: anywhere; }
+.ade-pv-install code { font-family: var(--font-mono, ui-monospace, monospace); font-size: 11.5px; }

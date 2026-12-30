@@ -11,7 +11,7 @@ import { enforcePhoneAllowance, handleNomacWebhook, runPhoneChecks } from "../sr
 import { standaloneAllowance } from "../src/cloud/phoneBuildMeter";
 import { APP_MULTIPART_BYTES, APP_UPLOAD_SESSIONS_PER_APP, APP_UPLOADS_PER_DAY } from "../src/cloud/phoneRevylBuild";
 import { deleteCloudAccount } from "../src/cloud/accountDeletion";
-import { CLOUD_BACKUP_MAX_ACCOUNT_BYTES, CLOUD_BACKUP_MAX_BYTES, CLOUD_BACKUP_MAX_PART_BYTES, CLOUD_BACKUP_NEVER_SAVED_SENTENCE, CLOUD_CAPSULE_MAX_PART_BYTES, CLOUD_CHAT_MAX_ACCOUNT_BYTES, CLOUD_CHAT_MAX_PART_BYTES, CLOUD_CHAT_MESSAGE_TTL_MS, CLOUD_CHAT_PROOF_MAX_BYTES, CLOUD_CHAT_PROOF_MAX_PER_CHAT, CLOUD_LAUNCH_MAX_DRAFT_BYTES_PER_ACCOUNT, CLOUD_LAUNCH_MAX_FILE_BYTES, CLOUD_LAUNCH_MAX_OPEN_DRAFTS, CLOUD_SESSION_MAX_BYTES, CLOUD_OUTSIDE_AGENT_FREE_MESSAGE, CLOUD_MAC_SHAPE, CLOUD_PRICING_HEADER, CLOUD_PRICING_VERSION, CLOUD_FREE_MODELS_TERMS_VERSION, type CloudAccountState, type CloudPhoneState, type CloudCopyRecord, type CloudFreeRecord, type CloudMoveRecord, type CloudIdleHeldKind, CLOUD_LAUNCH_SIGN_IN_TIMED_OUT, CLOUD_LAUNCH_SIGN_IN_TIMED_OUT_KEPT, CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT, CLOUD_LAUNCH_CANCEL_DELETE_COMPUTER, CLOUD_LAUNCH_ZEN_QUERY, CLOUD_LAUNCH_CLEANUP_DELETE_REASON, CLOUD_COMPUTER_KEPT_CODE, CLOUD_LAUNCH_FAILED_COMPUTER_KEPT, CLOUD_COMPUTER_DELETE_OWED_CODE, CLOUD_LAUNCH_DELETE_OWED, LEGACY_CLOUD_LAUNCH_SIGN_IN_TIMED_OUT, CLOUD_SIGN_IN_CODE_REFUSED, CLOUD_SIGN_IN_MAX_CODES, CLOUD_SIGN_IN_TOO_MANY_CODES, CLOUD_LAUNCH_COMPUTER_STOPPED, CLOUD_LAUNCH_OUT_OF_CREDITS, CLOUD_LAUNCH_OUT_OF_CREDITS_WAY_OUT, CLOUD_MAC_START_FAILED_SENTENCES, CLOUD_PR_WAKE_MAX_AGE_MS, type CloudModelCatalog, CLOUD_MAC_VIEW_NOT_A_MAC_SENTENCE, CLOUD_MAC_VIEW_STARTING_SENTENCE, CLOUD_MAC_VIEW_STOPPED_SENTENCE } from "../src/cloud/contract";
+import { CLOUD_BACKUP_MAX_ACCOUNT_BYTES, CLOUD_BACKUP_MAX_BYTES, CLOUD_BACKUP_MAX_PART_BYTES, CLOUD_BACKUP_NEVER_SAVED_SENTENCE, CLOUD_CAPSULE_MAX_PART_BYTES, CLOUD_CHAT_MAX_ACCOUNT_BYTES, CLOUD_CHAT_MAX_PART_BYTES, CLOUD_CHAT_MESSAGE_TTL_MS, CLOUD_CHAT_PROOF_MAX_BYTES, CLOUD_LAUNCH_MAX_DRAFT_BYTES_PER_ACCOUNT, CLOUD_LAUNCH_MAX_FILE_BYTES, CLOUD_LAUNCH_MAX_OPEN_DRAFTS, CLOUD_SESSION_MAX_BYTES, CLOUD_OUTSIDE_AGENT_FREE_MESSAGE, CLOUD_MAC_SHAPE, CLOUD_PRICING_HEADER, CLOUD_PRICING_VERSION, CLOUD_FREE_MODELS_TERMS_VERSION, type CloudAccountState, type CloudPhoneState, type CloudCopyRecord, type CloudFreeRecord, type CloudMoveRecord, type CloudIdleHeldKind, CLOUD_LAUNCH_SIGN_IN_TIMED_OUT, CLOUD_LAUNCH_SIGN_IN_TIMED_OUT_KEPT, CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT, CLOUD_LAUNCH_CANCEL_DELETE_COMPUTER, CLOUD_LAUNCH_ZEN_QUERY, CLOUD_LAUNCH_CLEANUP_DELETE_REASON, CLOUD_COMPUTER_KEPT_CODE, CLOUD_LAUNCH_FAILED_COMPUTER_KEPT, CLOUD_COMPUTER_DELETE_OWED_CODE, CLOUD_LAUNCH_DELETE_OWED, LEGACY_CLOUD_LAUNCH_SIGN_IN_TIMED_OUT, CLOUD_SIGN_IN_CODE_REFUSED, CLOUD_SIGN_IN_MAX_CODES, CLOUD_SIGN_IN_TOO_MANY_CODES, CLOUD_LAUNCH_COMPUTER_STOPPED, CLOUD_LAUNCH_OUT_OF_CREDITS, CLOUD_LAUNCH_OUT_OF_CREDITS_WAY_OUT, CLOUD_MAC_START_FAILED_SENTENCES, CLOUD_PR_WAKE_MAX_AGE_MS, type CloudModelCatalog, CLOUD_MAC_VIEW_NOT_A_MAC_SENTENCE, CLOUD_MAC_VIEW_STARTING_SENTENCE, CLOUD_MAC_VIEW_STOPPED_SENTENCE } from "../src/cloud/contract";
 import { deleteAllAccountChats } from "../src/cloud/chats";
 import { CLOUD_MENTION_SNAPSHOT_MAX_BYTES } from "../../desktop/src/shared/cloudMentionSnapshot";
 import { settleStoppedCalls } from "../src/cloud/freeModelsFallback";
@@ -4016,7 +4016,7 @@ describe("ADE Cloud server launcher", () => {
     sizeId: "small",
     project: { origin: "https://github.com/Acme/Widgets.git" },
     lane: { id: "5d1e8a3c-2b4f-4e6a-9c7d-1f0b3a5e8c21", name: "Fix the login page" },
-    chat: { provider: "codex", modelId: "gpt-5", permissions: "full-auto", prompt: "Fix the login page." },
+    chat: { provider: "grok", modelId: "grok/grok-4", permissions: "full-auto", prompt: "Fix the login page." },
   };
 
   beforeEach(() => {
@@ -5487,7 +5487,7 @@ describe("ADE Cloud automations", () => {
     project: { origin: "https://github.com/Acme/Widgets.git" },
     triggers,
     sizeId: "small",
-    chat: { provider: "codex", modelId: "gpt-5", permissions: "full-auto", prompt: "Review the latest changes." },
+    chat: { provider: "grok", modelId: "grok/grok-4", permissions: "full-auto", prompt: "Review the latest changes." },
     limits,
   });
   const register = (ruleId: string, body: Record<string, unknown>) =>
@@ -5508,6 +5508,33 @@ describe("ADE Cloud automations", () => {
           : { ok: true }), { status: 200 }),
       },
     });
+  });
+
+  it("carries only the approved key route from a Cloud rule to the triggered computer", async () => {
+    const rule = spec([{ kind: "manual" }]);
+    const chat = { ...rule.chat, provider: "codex", modelId: "gpt-5" };
+    const put = (useKey: boolean) => register("keyed", {
+      spec: { ...rule, chat: { ...chat, ...(useKey ? { credentialId: "default" } : {}) } },
+    });
+    expect((await put(false)).status).toBe(400);
+    expect((await put(true)).status).toBe(400);
+    expect(providerCalls(harness, /POST .*\/instances$/)).toHaveLength(0);
+    const relay = (harness.env as CloudEnv & { ACTIVITY_RELAY: { fetch: typeof fetch } }).ACTIVITY_RELAY;
+    const read = relay.fetch.bind(relay);
+    Object.assign(relay, { fetch: async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      if (!url.searchParams.has("key")) return read(input);
+      const key = url.searchParams.get("key");
+      const kind = url.searchParams.get("kind");
+      return Response.json({ ok: true, item: key === "openai"
+        ? { scope: "all", kind, key, value: "fixture-only-value" } : null });
+    } });
+    expect((await put(true)).status).toBe(200);
+    const run = await harness.send(OWNER, "POST", "/cloud/automations/keyed/run");
+    expect(await run.json()).toMatchObject({ state: "running" });
+    const [launch] = harness.rows("select request_json from cloud_launches") as Array<{ request_json: string }>;
+    expect(JSON.parse(launch!.request_json)).toMatchObject({ chat: { provider: "codex", credentialId: "default" }, madeBy: { kind: "automation" } });
+    expect(launch!.request_json).not.toContain("fixture-only-value");
   });
 
   it("starts one run at a time with one waiting, and pauses a rule past its runs an hour", async () => {
@@ -5628,7 +5655,7 @@ describe("ADE Cloud account data and event wakes", () => {
   const vaultRows = [
     { scope: "all", kind: "provider_api_key", key: "anthropic", value: "sk-ant-secret-value", updatedAt: "2026-11-01T00:00:00.000Z" },
     { scope: "all", kind: "secret", key: "mcp/github/env/GITHUB_TOKEN", value: "ghp_secret_value", updatedAt: "2026-11-01T00:00:00.000Z" },
-    ...["antigravity/0123456789ab.default", "grok/0123456789ab.default", "antigravity/b.business", "codex/a.base", "claude/a.base", "claude-pass/0123456789ab"]
+    ...["antigravity/0123456789ab.default", "grok/0123456789ab.default", "antigravity/b.business", "codex/a.base", "claude/a.base", "claude-pass/0123456789ab", "proxy/a.base"]
       .map((key) => ({ scope: "all", kind: "provider_login", key, value: "login-secret", updatedAt: "2026-11-01T00:00:00.000Z" })),
   ];
 
@@ -7233,85 +7260,6 @@ describe("ADE Cloud without a computer", () => {
     expect(body.pulled()).toBeLessThan(total);
   });
 
-  describe("a saved chat's proof", () => {
-    const bytesOf = (...parts: Array<number[] | string>) => new Uint8Array(parts.flatMap((part) => (typeof part === "string" ? [...new TextEncoder().encode(part)] : part)));
-    const PNG = bytesOf([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], "secret-pixels");
-    const WEBP = bytesOf("RIFF", [0x10, 0, 0, 0], "WEBPVP8 still-frame");
-    const proofPath = (chat = "c1", artifact = "shot-1") => `/cloud/chats/key-a/${chat}/proof/${artifact}`;
-    const putProof = (body: Uint8Array, options: { headers?: Record<string, string>; path?: string; caller?: string } = {}) =>
-      rawPut(options.path ?? proofPath(), body, { "x-ade-instance": INSTANCE, ...options.headers }, options.caller ?? OWNER);
-    const prefix = () => (harness.row("select r2_key from cloud_chat_copies where chat_id = 'c1'") as { r2_key: string }).r2_key;
-    const copyBytes = () => (harness.row("select bytes from cloud_chat_copies where chat_id = 'c1'") as { bytes: number }).bytes;
-    const proofObjects = async () => (await harness.env.CLOUD_CHATS!.list({ prefix: `${prefix()}proof/` })).objects;
-    const codeOf = async (response: Response) => ((await response.json().catch(() => ({}))) as { error?: { code?: string } }).error?.code ?? null;
-
-    beforeEach(async () => {
-      seedAccount(harness, OWNER);
-      seedComputer(harness, { machine_key: "key-a" });
-      expect((await savePart(INSTANCE, "key-a", 1, "{}\n")).status).toBe(200);
-    });
-
-    it("is sealed, counted against the account, read back with a fixed picture type, written once, and goes with the chat", async () => {
-      const before = copyBytes();
-      expect((await putProof(PNG)).status).toBe(200);
-      const [stored] = await proofObjects();
-      // Sealed: the stored object holds none of the picture, and its size counts on the chat's copy.
-      const sealed = await harness.env.CLOUD_CHATS!.get(stored!.key);
-      expect(Buffer.from(await sealed!.arrayBuffer()).includes(Buffer.from("secret-pixels"))).toBe(false);
-      expect(copyBytes()).toBe(before + stored!.size);
-      // The same picture again writes nothing.
-      expect((await putProof(PNG)).status).toBe(200);
-      expect(copyBytes()).toBe(before + stored!.size);
-      const read = await harness.send(OWNER, "GET", proofPath());
-      expect([read.status, read.headers.get("content-type"), read.headers.get("x-content-type-options"), read.headers.get("content-disposition"), read.headers.get("x-ade-proof-source")])
-        .toEqual([200, "image/png", "nosniff", "inline", "image"]);
-      // A decrypted picture never sits in a shared cache.
-      expect(read.headers.get("cache-control")).toMatch(/\bprivate\b/);
-      expect(new Uint8Array(await read.arrayBuffer())).toEqual(PNG);
-      // A video's still, as WebP: the type follows the bytes, never the request's own content type.
-      expect((await putProof(WEBP, { headers: { "x-ade-proof-source": "video", "content-type": "text/html" }, path: proofPath("c1", "rec-1") })).status).toBe(200);
-      const still = await harness.send(OWNER, "GET", proofPath("c1", "rec-1"));
-      expect([still.headers.get("content-type"), still.headers.get("x-ade-proof-source")]).toEqual(["image/webp", "video"]);
-      // Another chat that quotes the picture reads it too; its own copy never holds it.
-      seedComputer(harness, { instance_id: SECOND, machine_key: "key-b" });
-      expect((await savePart(SECOND, "key-b", 1, "{}\n")).status).toBe(200);
-      const quoted = await harness.send(OWNER, "GET", "/cloud/chats/key-b/c1/proof/shot-1");
-      expect(quoted.status).toBe(200);
-      expect(new Uint8Array(await quoted.arrayBuffer())).toEqual(PNG);
-      // The chat's delete takes its proof with it.
-      expect(await (await harness.send(OWNER, "DELETE", "/cloud/chats/key-a/c1")).json()).toEqual({ deleted: true });
-      expect((await harness.send(OWNER, "GET", proofPath())).status).toBe(404);
-      expect((await harness.env.CLOUD_CHATS!.list({ prefix: "chats/" })).objects.filter((object) => object.key.includes("/proof/"))).toEqual([]);
-    });
-
-    const fillChat = async () => {
-      for (let index = 0; index < CLOUD_CHAT_PROOF_MAX_PER_CHAT; index += 1) await harness.env.CLOUD_CHATS!.put(`${prefix()}proof/old-${index}`, "x");
-    };
-    const fillAccount = async () => {
-      harness.exec("update cloud_chat_copies set bytes = ? where chat_id = 'c1'", CLOUD_CHAT_MAX_ACCOUNT_BYTES);
-    };
-    it.each<[string, (() => Promise<void>) | null, () => Promise<Response>, number, string]>([
-      ["from another account's caller", null, () => putProof(PNG, { caller: OTHER }), 404, "not_found"],
-      ["from no computer of the account", null, () => putProof(PNG, { headers: { "x-ade-instance": "notmybox99" } }), 404, "not_found"],
-      ["for a chat with no saved copy", null, () => putProof(PNG, { path: proofPath("c-none") }), 404, "copy_not_found"],
-      ["an SVG", null, () => putProof(bytesOf('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>')), 415, "proof_unsupported"],
-      ["HTML named as a picture", null, () => putProof(bytesOf("<html><body>hi</body></html>"), { headers: { "content-type": "image/png" } }), 415, "proof_unsupported"],
-      ["an empty body", null, () => putProof(new Uint8Array(0)), 400, "bad_request"],
-      ["past the size cap", null, () => putProof(bytesOf([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], "x".repeat(CLOUD_CHAT_PROOF_MAX_BYTES))), 413, "proof_too_large"],
-      ["past the chat's most pictures", fillChat, () => putProof(PNG), 409, "proof_limit"],
-      ["past the account's saved bytes", fillAccount, () => putProof(PNG), 413, "account_full"],
-      ["a read by another account", async () => { expect((await putProof(PNG)).status).toBe(200); }, () => harness.send(OTHER, "GET", proofPath()), 404, "not_found"],
-    ])("%s is refused and stores nothing", async (_label, setup, request, status, code) => {
-      await setup?.();
-      const objectsBefore = (await proofObjects()).length;
-      const bytesBefore = copyBytes();
-      const response = await request();
-      expect([response.status, await codeOf(response)]).toEqual([status, code]);
-      expect((await proofObjects()).length).toBe(objectsBefore);
-      expect(copyBytes()).toBe(bytesBefore);
-    });
-  });
-
   it("a send to a chat whose computer is gone continues it on one new computer, at the size the person picked: a second send rides the same launch", async () => {
     harness.env.CLERK_SECRET_KEY = "sk_test";
     harness.env.CLOUD_LAUNCH_JOIN_KEY = "join-key-test";
@@ -7337,8 +7285,19 @@ describe("ADE Cloud without a computer", () => {
     // The picked size, kept as picked: ADE's own sizing never changes it.
     expect([launch.size_id, JSON.parse(String(launch.request_json)).sizeChoice]).toEqual(["medium", "picked"]);
 
+    // A later message cannot switch the route while the first one is
+    // restoring the chat. A refusal writes neither queue and leaves the id free.
+    for (const change of [
+      { provider: "opencode" }, { modelId: "different-model" },
+      { settings: { presetId: "custom" } }, { settings: { presetId: null } },
+    ]) {
+      const refused = await send("m2", change);
+      expect([refused.status, ((await refused.json()) as { error: { code: string } }).error.code]).toEqual([409, "route_needs_computer"]);
+    }
+    expect(harness.rows("select message_id from cloud_launch_messages where launch_id = ?", wake.launchId)).toEqual([{ message_id: "m1" }]);
+    expect(harness.rows("select message_id from cloud_chat_messages")).toEqual([{ message_id: "m1" }]);
     // The second send finds the launch already continuing this chat: no second computer.
-    const second = await send("m2");
+    const second = await send("m2", { provider: "claude", modelId: "claude-sonnet" });
     expect([second.status, ((await second.json()) as { wake: unknown }).wake]).toEqual([201, { state: "launching", launchId: wake.launchId }]);
     expect(providerCalls(harness, /POST .*\/instances$/)).toHaveLength(1);
     expect(harness.rows("select message_id from cloud_launch_messages where launch_id = ? order by seq", wake.launchId)).toEqual([{ message_id: "m1" }, { message_id: "m2" }]);
@@ -13863,7 +13822,7 @@ describe("Pricing v3's ad price", () => {
       const answer = await texas("POST", "/cloud/launches", {
         launchId, kind: "chat", sizeId: "medium", project: { origin: "https://github.com/Acme/Widgets.git" },
         lane: { id: `5d1e8a3c-2b4f-4e6a-9c7d-${n}`, name: `Lane ${made}` },
-        chat: { provider: "codex", modelId: "gpt-5", permissions: "full-auto", prompt: "Fix it." }, madeBy,
+        chat: { provider: "grok", modelId: "grok/grok-4", permissions: "full-auto", prompt: "Fix it." }, madeBy,
       });
       expect([answer.status, answer.status === 201 ? null : await answer.text()]).toEqual([201, null]);
       return { id, launchId };
@@ -14833,7 +14792,7 @@ describe("Pricing v3's ad price", () => {
       ? await send("POST", "/cloud/launches", {
         launchId: LAUNCH_ID, kind: c.cli ? "cli" : "chat", sizeId: c.size ?? "small", project: { origin: "https://github.com/Acme/Widgets.git" },
         lane: { id: "5d1e8a3c-2b4f-4e6a-9c7d-1f0b3a5e8c21", name: "Fix" },
-        [c.cli ? "cli" : "chat"]: { provider: "codex", modelId: "gpt-5", permissions: "full-auto", prompt: "Fix it.", messageId: "first-1" },
+        [c.cli ? "cli" : "chat"]: { provider: c.cli || c.continueCli ? "codex" : "grok", modelId: c.cli || c.continueCli ? "gpt-5" : "grok/grok-4", permissions: "full-auto", prompt: "Fix it.", messageId: "first-1" },
         ...(c.continueCli ? { continueChat: { kind: "cli", machineKey: "key-gone", chatId: "c1" } } : {}),
         ...(c.madeBy ? { madeBy: c.madeBy } : {}),
       })
@@ -14884,7 +14843,7 @@ describe("Pricing v3's ad price", () => {
     const body = {
       launchId: LAUNCH_ID, kind: "chat", sizeId: c.size ?? "small", project: { origin: "https://github.com/Acme/Widgets.git" },
       lane: { id: "5d1e8a3c-2b4f-4e6a-9c7d-1f0b3a5e8c21", name: "Fix" },
-      chat: { provider: "codex", modelId: "gpt-5", permissions: "full-auto", prompt: "Fix it.", messageId: "first-1" },
+      chat: { provider: "grok", modelId: "grok/grok-4", permissions: "full-auto", prompt: "Fix it.", messageId: "first-1" },
     };
     const live = () => harness.rows("select instance_id, multiplier_milli as rate, ad_full_milli as adFull from cloud_computers where deleted_at is null");
     expect((await fromHome("POST", "/cloud/launches", body)).status).toBe(201);
@@ -14935,7 +14894,7 @@ describe("Pricing v3's ad price", () => {
     const body = {
       launchId: LAUNCH_ID, kind: "chat", sizeId: "medium", project: { origin: "https://github.com/Acme/Widgets.git" },
       lane: { id: "5d1e8a3c-2b4f-4e6a-9c7d-1f0b3a5e8c21", name: "Fix" },
-      chat: { provider: "codex", modelId: "gpt-5", permissions: "full-auto", prompt: "Fix it.", messageId: "first-1" },
+      chat: { provider: "grok", modelId: "grok/grok-4", permissions: "full-auto", prompt: "Fix it.", messageId: "first-1" },
     };
     expect((await fromHome("POST", "/cloud/launches", body)).status).toBe(201);
     const live = () => harness.rows("select instance_id, multiplier_milli as rate, ad_full_milli as adFull from cloud_computers where deleted_at is null");
@@ -15415,7 +15374,7 @@ describe("Pricing v3's ad price", () => {
           launchId: launch, kind: "chat", os: "mac", sizeId: "small", retry: true,
           project: { origin: "https://github.com/Acme/Widgets.git" },
           lane: { id: launch, name: "Mac lane" },
-          chat: { provider: "codex", modelId: "gpt-5", permissions: "full-auto", prompt: "Fix the login page." },
+          chat: { provider: "grok", modelId: "grok/grok-4", permissions: "full-auto", prompt: "Fix the login page." },
         });
         expect(answer.status).toBe(201);
       }, 1],
@@ -16142,7 +16101,7 @@ describe("Pricing v3's ad price", () => {
             await at(minute, async () => expect((await fromHome("POST", "/cloud/launches", {
               launchId, kind: "chat", sizeId: "medium", project: { origin: "https://github.com/Acme/Widgets.git" },
               lane: { id: uuid("5d1e8a3c-2b4f-4e6a-9c7d", n), name: `Fix ${n}` },
-              chat: { provider: "codex", modelId: "gpt-5", permissions: "full-auto", prompt: "Fix it.", messageId: `first-${n}` },
+              chat: { provider: "grok", modelId: "grok/grok-4", permissions: "full-auto", prompt: "Fix it.", messageId: `first-${n}` },
             })).status).toBe(201));
             // It runs at the price with ads, and the person uses it.
             await at(minute + 20, async () => {

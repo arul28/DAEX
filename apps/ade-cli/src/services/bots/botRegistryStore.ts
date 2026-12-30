@@ -16,6 +16,8 @@
  */
 import { createHash } from "node:crypto";
 import {
+  BOT_GROUPS_SETTING_KEY,
+  BOT_PINS_SETTING_KEY,
   BOT_SETTING_KEY_PREFIX,
   BOT_SETTING_SCOPE,
   botSettingKey,
@@ -23,7 +25,15 @@ import {
   type BotRegistryRowInput,
 } from "../../../../desktop/src/shared/botRegistry";
 import { BRAND } from "../../../../desktop/src/shared/brand";
-import { BOTS_LIMIT_SENTENCE, isBotScoutRegistryWrite, planBotRegistryChange } from "../../../../desktop/src/main/services/bots/botRegistryWrites";
+import {
+  BOTS_LIMIT_SENTENCE,
+  assertBotRegistryUnchanged,
+  type ReadScoutCloudKeys,
+  type ScoutCloudMachine,
+  isBotScoutRegistryWrite,
+  planBotRegistryBatch,
+  type BotRegistryWriteOptions,
+} from "../../../../desktop/src/main/services/bots/botRegistryWrites";
 import {
   isBotId,
   type BotId,
@@ -55,11 +65,12 @@ export type BotRegistryStore = {
   /** The id a scout goes by: a renamed repository's CTO has one per address, and one of them is its own. */
   canonicalId(botId: BotId): BotId;
   /**
-   * Writes the rows, in order, one per part. Rejects with a plain sentence
-   * when this brain has no account store, a row names a bad id, or the scout
-   * was deleted (only another delete may write to a deleted scout).
+   * Plans the whole batch (`planBotRegistryBatch`) and only then writes its
+   * rows, in order. A refusal (a deleted scout, the cap, the Cloud subscription
+   * rule) rejects with a plain sentence before any row is written. Rejects
+   * too when this brain has no account store or a row names a bad id.
    */
-  write(writes: readonly BotRegistryChange[], linkingLocalScope?: string | null): Promise<void>;
+  write(writes: readonly BotRegistryChange[], linkingLocalScope?: string | null, options?: BotRegistryWriteOptions): Promise<void>;
   /** Called on every change of the account's `bots.*` rows (a remote sync or a write here). */
   onChange(listener: () => void): () => void;
   /** Tell the store the settings may have changed (the runtime's settings-changed path). */
@@ -82,6 +93,9 @@ export function createBotRegistryStore(args: {
   settings: () => BotRegistrySettings | null;
   /** A dev brain's own stores: they are the whole account, with nothing to read first. */
   standalone?: boolean;
+  readCloudKeys?: ReadScoutCloudKeys;
+  localCloud?: () => ScoutCloudMachine;
+  accountUserId?: () => string | null;
   logger?: Logger | null;
 }): BotRegistryStore {
   const logger = args.logger ?? null;
@@ -169,18 +183,14 @@ export function createBotRegistryStore(args: {
 
   const read = (): BotRegistryParse => readNow().parse;
 
-  const botRegistryWriteRefusal = (entry: BotRegistryChange): string => {
-    switch (entry.part) {
-      case "pins":
-        return "The account didn't take the change to your pins. Try again.";
-      case "groups":
-        return "The account didn't take the change to your groups. Try again.";
-      default:
-        return `The account didn't take the change to ${BRAND.BOT_NOUN} ${entry.botId}. Try again.`;
-    }
+  /** The sentence for a row the account didn't take (the row's key says which part). */
+  const botRegistryWriteRefusal = (key: string): string => {
+    if (key === BOT_PINS_SETTING_KEY) return "The account didn't take the change to your pins. Try again.";
+    if (key === BOT_GROUPS_SETTING_KEY) return "The account didn't take the change to your groups. Try again.";
+    return `The account didn't take the change to ${BRAND.BOT_NOUN} ${key.slice(key.lastIndexOf(".") + 1)}. Try again.`;
   };
 
-  const write: BotRegistryStore["write"] = async (writes, linkingLocalScope) => {
+  const write: BotRegistryStore["write"] = async (writes, linkingLocalScope, options) => {
     if (!writes.length) return;
     const settings = args.settings();
     if (!settings) {
@@ -196,14 +206,24 @@ export function createBotRegistryStore(args: {
       && !before.bots.some((bot) => bot.id === entry.botId) && !before.deleted.some((gone) => gone.id === entry.botId)
       ? [entry.botId]
       : []);
-    for (const entry of writes) {
-      // Planned against the registry as it stands now (an earlier row of this
-      // batch may have made the scout): the tombstone, the account cap and the
-      // project CTO's `cto.homeMachine` mirror are the shared rules.
-      for (const row of planBotRegistryChange(entry, read(), linkingLocalScope)) {
-        const ok = settings.set(row.scope, row.key, row.value);
-        if (!ok) throw new Error(botRegistryWriteRefusal(entry));
+    // Every row of the batch is planned and checked first (the cap, the tombstone,
+    // the project CTO's mirror, the Cloud subscription rule): a refusal throws here,
+    // before the first row is set, so nothing of a refused batch is written.
+    const snapshot = rowsOf(settings);
+    const plan = planBotRegistryBatch(writes, snapshot, {
+      linkingLocalScope, cloudTransfer: options?.cloudTransfer, readCloudKeys: args.readCloudKeys, localCloud: args.localCloud,
+    });
+    const expectedAccountUserId = Array.isArray(plan) ? undefined : args.accountUserId?.() ?? undefined;
+    const rows = Array.isArray(plan) ? plan : await plan;
+    if (!Array.isArray(plan)) {
+      if (settings !== args.settings() || (args.accountUserId && (!expectedAccountUserId || args.accountUserId() !== expectedAccountUserId))) {
+        throw new Error("The signed-in account changed while checking the API key. Try again.");
       }
+      assertBotRegistryUnchanged(snapshot, rowsOf(settings));
+    }
+    for (const row of rows) {
+      const ok = settings.set(row.scope, row.key, row.value, { expectedAccountUserId });
+      if (!ok) throw new Error(botRegistryWriteRefusal(row.key));
     }
     fireIfChanged();
     // Upload now rather than at the next shared pass; the cache already answers.

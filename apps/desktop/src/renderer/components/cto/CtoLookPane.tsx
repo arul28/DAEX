@@ -12,7 +12,6 @@ import {
   type CtoPersonality,
 } from "../../../shared/types";
 import {
-  ModernPage,
   ModernRow,
   ModernRows,
   ModernSection,
@@ -32,9 +31,10 @@ import { writeBotLook } from "../bots/avatar/botLookRegistry";
 import type { CtoIdentityPatch, CtoSettingsPageProps } from "./CtoSettingsPage";
 
 /**
- * Settings › Look for the CTO and every scout: the scout's look (animal and
- * colour) or the CTO's drawn avatar, the name and the personality. Saves are
- * queued and debounced (`useQueuedIdentitySave`, `useQueuedBotLookSave`).
+ * The name, look and personality sections of Settings › General, for the CTO
+ * and every scout: the scout's look (animal and colour) or the CTO's drawn
+ * avatar, the name and the personality. Saves are queued and debounced
+ * (`useQueuedIdentitySave`, `useQueuedBotLookSave`).
  */
 
 const SHAPE_LABELS: Record<CtoAvatarShape, string> = {
@@ -67,8 +67,6 @@ const PREVIEW_STATES: ReadonlyArray<{ state: CtoAvatarState; label: string }> = 
   { state: "error", label: "Error" },
 ];
 const LOOK_SAVE_DELAY_MS = 450;
-
-/* ── Look ── */
 
 /**
  * Patches queued from several controls, sent together once the person stops
@@ -191,7 +189,7 @@ function useQueuedBotLookSave(bot: BotSummary | null | undefined, queueIdentity:
   return { save, state };
 }
 
-export function LookPane({
+export function LookSections({
   identity,
   bot,
   nameOverride,
@@ -249,12 +247,11 @@ export function LookPane({
   const activeSaveState = botLook && botSave.state.kind !== "idle" ? botSave.state : saveState;
 
   return (
-    <ModernPage>
+    <>
       <ModernSection
         group={CTO_SETTINGS_GROUP}
         anchor="cto.look"
-        title="Appearance"
-        hint={botLook ? "Name, animal face and tint" : "Name, shape, colour and eyes"}
+        title="Name and look"
         actions={<SavedFlash state={activeSaveState} />}
       >
         {botLook ? (
@@ -275,21 +272,20 @@ export function LookPane({
         ) : (
         <ModernRows>
         <div
-          className="flex flex-col items-center gap-4 px-4 pb-5 pt-7"
+          className="flex flex-wrap items-center gap-x-5 gap-y-3 px-3.5 py-4"
           style={{
-            background: `radial-gradient(ellipse 60% 70% at 50% 62%, color-mix(in srgb, ${look.color} 13%, transparent), transparent 70%)`,
+            background: `radial-gradient(ellipse 220px 120% at 46px 50%, color-mix(in srgb, ${look.color} 13%, transparent), transparent 70%)`,
           }}
         >
           <CtoAvatar
             key={preview.key}
             look={look}
             state={preview.state}
-            size={120}
+            size={72}
             motion="live"
             title={`${displayName}, ${preview.state}`}
           />
-          <div className="max-w-full truncate text-[15px] font-semibold text-fg">{displayName}</div>
-          <div className="kit-seg max-w-full overflow-x-auto" data-case="sentence" role="group" aria-label="Play a state">
+          <div className="kit-seg min-w-0 max-w-full overflow-x-auto" data-case="sentence" role="group" aria-label="Play a state">
             {PREVIEW_STATES.map((entry) => (
               <button
                 key={entry.state}
@@ -434,7 +430,7 @@ export function LookPane({
           })}
         </div>
       </ModernSection>
-    </ModernPage>
+    </>
   );
 }
 

@@ -183,7 +183,7 @@ describe("DAEX Cloud sizes", () => {
     });
     const launch = async (launchId: string, laneId: string, shapeId: string) => (await harness.send(OWNER, "POST", "/cloud/launches", {
       launchId, kind: "chat", shapeId, project: { origin: "https://github.com/acme/widgets" }, lane: { id: laneId, name: "Fix the login page" },
-      chat: { provider: "codex", modelId: "gpt-5", permissions: "full-auto", prompt: "Go on." },
+      chat: { provider: "grok", modelId: "grok/grok-4", permissions: "full-auto", prompt: "Go on." },
     })).status;
     expect(await launch("0b7c2f4e-9a51-4d0e-8c1a-3f6b2d9e7a11", "7d1e8a3c-2b4f-4e6a-9c7d-1f0b3a5e8c22", "vm-4x32")).toBe(400);
     expect(await launch("0b7c2f4e-9a51-4d0e-8c1a-3f6b2d9e7a12", LANE, "vm-2x4")).toBe(400);

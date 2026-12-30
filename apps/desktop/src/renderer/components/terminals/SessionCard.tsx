@@ -5,12 +5,12 @@ import { stripDefaultLaneBranchPrefix } from "../../../shared/laneBranchName";
 import { sessionToolUseOf } from "../../../shared/chatRemoteWork";
 import { BRAND } from "../../../shared/brand";
 import { useBot } from "../../state/botsStore";
-import { scoutRoute } from "../bots/useMainScout";
+import { BotAvatar } from "../bots/avatar/BotAvatar";
+import { scoutParentRoute } from "../bots/useMainScout";
 import { memoWithLatestHandlers } from "../../lib/stableIdentity";
 import {
   Alarm,
   ArrowBendUpLeft,
-  Brain,
   Circle,
   CircleNotch,
   Clock,
@@ -962,37 +962,24 @@ function SessionCardInner({
     awaitingInput: session.runtimeState === "waiting-input",
   });
   const hasDeltaChips = Boolean(delta && (delta.insertions > 0 || delta.deletions > 0));
-  /**
-   * Spawned BY the CTO. `parentIdentityKey` is stamped host-side (see
-   * `chatSessionProjection`) — the renderer never infers it, because the CTO
-   * thread is hidden from every roster and so is not here to be inspected.
-   */
-  const isCtoChild = Boolean(
-    session.orchestrationParentSessionId && session.parentIdentityKey === "cto",
-  );
-  /**
-   * What the CTO chip says on hover: an excerpt of what this child was ASKED,
-   * which is the one thing the row does not otherwise show. The first user
-   * message is the session's goal — it is what `chat.send` seeds the goal from
-   * — so `goal` is read first and the summary is the fallback for a child whose
-   * goal was never recorded. Trimmed with the same inline sanitizer the preview
-   * line uses, so a multi-line prompt cannot smuggle newlines into a tooltip.
-   */
-  const ctoTaskExcerpt = isCtoChild
-    ? sanitizeTerminalInlineText(session.goal ?? session.summary, 160)
-    : "";
-  // A scout's child names the scout and opens it; a project CTO's child opens the CTO.
-  const parentBotId = isCtoChild ? session.parentBotId ?? null : null;
+  // Legacy project identity sessions have no Scout to open.
+  const parentBotId = session.parentBotId;
+  const parentRoute = scoutParentRoute(parentBotId, session.parentIdentityKey);
   const parentBot = useBot(parentBotId);
-  const ctoChipName = parentBotId ? parentBot?.name ?? BRAND.BOT_NOUN : "CTO";
-  const ctoName = parentBotId ? parentBot?.name ?? `the ${BRAND.BOT_NOUN}` : "the CTO";
-  const openCtoLabel = `Open ${ctoName}`;
-  const openCto = () => navigate(parentBotId ? scoutRoute(parentBotId) : "/cto");
-  const openParentChat = () => navigateToSpawnedChat(session.orchestrationParentSessionId, null, runtimePin);
+  const scoutName = parentBot?.name ?? BRAND.BOT_NOUN;
+  const scoutTaskExcerpt = parentBotId ? sanitizeTerminalInlineText(session.goal ?? session.summary, 160) : "";
+  const openScoutLabel = `Open ${scoutName}`;
+  const scoutAvatar = (size: number) => parentBot
+    ? <BotAvatar look={parentBot.look} size={size} className="shrink-0" />
+    : <ArrowBendUpLeft size={12} weight="bold" aria-hidden />;
+  const openParentChat = () => {
+    if (parentRoute) navigate(parentRoute);
+    else navigateToSpawnedChat(session.orchestrationParentSessionId, null, runtimePin);
+  };
   const reportingToLabel = `Reporting to ${parentSessionTitle?.trim() || "its parent chat"}`;
-  const ctoChipTitle = ctoTaskExcerpt
-    ? `Started by ${ctoName}: "${ctoTaskExcerpt}". Click to open ${ctoName}.`
-    : `Started by ${ctoName}. Click to open ${ctoName}.`;
+  const scoutChipTitle = scoutTaskExcerpt
+    ? `Started by ${scoutName}: "${scoutTaskExcerpt}". Click to open ${scoutName}.`
+    : `Started by ${scoutName}. Click to open ${scoutName}.`;
 
   /* ── The adaptive "where" slot (line 1, left) ──────────────────────────
      Identity, never status. Filled in this priority order and joined by `·`;
@@ -1000,7 +987,7 @@ function SessionCardInner({
 
        1. pin glyph
        2. lane identity (singleton rows only, `showLaneIdentity`)
-       3. lineage — the Subagent badge, for a chat that reports to a parent
+       3. lineage — a Scout mascot or reporting arrow
        4. branch — ONLY when it differs from the lane's own branch
        5. the diff chips, else the last-activity time — the FLOOR. Every rule
           above can miss, and an empty slot reads as broken rather than minimal.
@@ -1091,7 +1078,9 @@ function SessionCardInner({
   }
   // The main checkout reads "Main checkout", never its stored name "Primary".
   const inlineLaneName = lane ? laneDisplayName(lane) : sessionLaneDisplayName(session);
-  if (showLaneIdentity && inlineLaneName) {
+  const showsLane = showLaneIdentity && Boolean(inlineLaneName);
+  const showsBranch = !showLaneIdentity && branchDiffersFromLane;
+  if (showsLane) {
     whereParts.push(
       <span
         key="lane"
@@ -1115,7 +1104,7 @@ function SessionCardInner({
       whereParts.push(
         <span
           key="lane-note"
-          className="shrink-0 whitespace-nowrap text-[10px] font-medium text-muted-fg/55"
+          className="min-w-0 truncate text-[10px] font-medium text-muted-fg/55"
           title={laneNoteTitle ?? undefined}
           data-testid="session-card-lane-note"
         >
@@ -1124,48 +1113,22 @@ function SessionCardInner({
       );
     }
   }
-  /* Lineage takes the slot the branch used to occupy. In a lane where three of
-     four sessions were spawned by the fourth, "this is a spawned agent" is the
-     fact that tells the rows apart — and until now it lived only in a small
-     glyph next to the provider mark and in the hover card.
-
-     Only a subagent (a chat that reports back) gets a chip. A chat started by
-     another chat that does not report back looks like any other chat: its
-     hover card says "Started by <parent>", and the context menu opens the
-     parent from the keyboard.
-
-     The chip is also the keyboard path to the parent thread. The hover card
-     repeats that action for pointer users. */
-  if (isCtoChild) {
-    /* A CTO child REPLACES the Subagent chip rather than sitting beside
-       it. Both answer "who spawned this", and the CTO answer is strictly more
-       specific — "Subagent · CTO" spends two chips on one fact, on the line
-       that is already the most crowded in the card.
-
-       It navigates to the CTO PAGE, not to the parent thread, because there is
-       no parent thread to open: the CTO is an identity session and is filtered
-       out of every session roster (`projectChatSummariesOntoSessions`), so the
-       `ade:work:select-session` event every other lineage chip fires would
-       resolve to nothing. */
+  // A Scout opens its own page. Ordinary reporting chats link to the parent thread.
+  if (parentBotId) {
     whereParts.push(
       <button
         type="button"
         key="lineage"
-        data-testid="session-cto-lineage"
-        data-session-parent-identity="cto"
-        aria-label={openCtoLabel}
-        title={ctoChipTitle}
-        // Same neutral pill as the Subagent chip below — lineage is
-        // identity, and identity never spends a status hue.
-        className="inline-flex min-w-0 shrink items-center gap-1 rounded-full border border-fg/10 bg-fg/[0.05] px-1.5 py-px text-[10px] font-medium leading-none text-muted-fg/70"
+        aria-label={openScoutLabel}
+        title={scoutChipTitle}
+        className="inline-flex shrink-0 items-center rounded p-px text-muted-fg/60 hover:bg-fg/[0.06] hover:text-fg"
         onClick={(event) => {
           event.preventDefault();
           event.stopPropagation();
-          openCto();
+          openParentChat();
         }}
       >
-        <Brain size={10} weight="duotone" aria-hidden />
-        <span className="truncate">{ctoChipName}</span>
+        {scoutAvatar(15)}
       </button>,
     );
   } else if (session.orchestrationParentSessionId && session.spawnKind === "subagent") {
@@ -1199,7 +1162,7 @@ function SessionCardInner({
      the branch is generated from it. Grouped rows only earn the branch when it
      is NOT the lane's own — see `branchDiffersFromLane`. Either way the full
      branch is one hover away in the detail card. */
-  if (branchName && !showLaneIdentity && branchDiffersFromLane) {
+  if (showsBranch) {
     whereParts.push(
       <span
         key="branch"
@@ -1211,14 +1174,15 @@ function SessionCardInner({
       </span>,
     );
   }
-  if (whereParts.length === 0) {
+  // Pin and lineage marks supplement the row’s metadata. Only lane or branch text replaces it.
+  if (!showsLane && !showsBranch) {
     /* The floor. `flex-1` on purpose — it is the elastic part that keeps the
        status slot hard right on an otherwise bare row. A pure relocation of the
        line-3 chips: same `useSessionDelta` data, same `DELTA_CHIP_STYLE`,
        emerald insertions and red deletions. */
     whereParts.push(
       hasDeltaChips && delta ? (
-        <span key="delta-floor" data-session-delta="" className="flex-1 font-mono" style={DELTA_CHIP_STYLE}>
+        <span key="delta-floor" data-session-delta="" className="min-w-0 flex-1 truncate font-mono" style={DELTA_CHIP_STYLE}>
           {delta.insertions > 0 ? (
             <span className="text-emerald-400">+{delta.insertions}</span>
           ) : null}
@@ -1231,7 +1195,7 @@ function SessionCardInner({
         <span
           key="last-activity-floor"
           data-session-last-activity=""
-          className="flex-1 truncate tabular-nums text-[11px] text-muted-fg/55"
+          className="min-w-0 flex-1 truncate tabular-nums text-[11px] text-muted-fg/55"
         >
           {relativeTimeCompact(sessionActivityInstant(session))}
         </span>
@@ -1335,23 +1299,22 @@ function SessionCardInner({
       testId: "session-hover-pr",
     });
   }
-  if (isCtoChild) {
+  if (parentBotId) {
     // The detail card is where the excerpt gets room to breathe: the chip's
     // native title is a fallback for a pointer that never rests, this is the
     // readable version. Same row id as the ordinary lineage row it replaces, so
     // the card's row order does not shift between the two shapes.
     hoverRows.push({
       id: "parent-thread",
-      icon: <Brain size={13} weight="duotone" className="text-muted-fg/60" />,
+      icon: scoutAvatar(16),
       value: (
         <span>
-          <span className="text-muted-fg/60">Started by </span><span className="text-fg/90">{ctoName}</span>
-          {ctoTaskExcerpt ? <span className="text-muted-fg/50">{` — “${ctoTaskExcerpt}”`}</span> : null}
+          <span className="text-muted-fg/60">Started by </span><span className="text-fg/90">{scoutName}</span>
+          {scoutTaskExcerpt ? <span className="text-muted-fg/50">{` — “${scoutTaskExcerpt}”`}</span> : null}
         </span>
       ),
-      onActivate: openCto,
-      activateLabel: openCtoLabel,
-      testId: "session-hover-cto",
+      onActivate: openParentChat,
+      activateLabel: openScoutLabel,
     });
   } else if (session.orchestrationParentSessionId) {
     // The lineage affordance the old tooltip only DESCRIBED ("click the glyph").
@@ -1657,22 +1620,20 @@ function SessionCardInner({
      the affordance rather than move it — so the single-glyph form survives
      here, and only here. */
   let compactLineageGlyph: React.ReactNode = null;
-  if (isCtoChild) {
+  if (parentBotId) {
     compactLineageGlyph = (
       <button
         type="button"
-        data-testid="session-cto-lineage"
-        data-session-parent-identity="cto"
         className="inline-flex shrink-0 cursor-pointer items-center text-muted-fg/70 transition-colors hover:text-fg"
-        title={ctoChipTitle}
-        aria-label={openCtoLabel}
+        title={scoutChipTitle}
+        aria-label={openScoutLabel}
         onClick={(event) => {
           event.preventDefault();
           event.stopPropagation();
-          openCto();
+          openParentChat();
         }}
       >
-        <Brain size={11} weight="duotone" />
+        {scoutAvatar(14)}
       </button>
     );
   } else if (session.orchestrationParentSessionId && session.spawnKind === "subagent") {

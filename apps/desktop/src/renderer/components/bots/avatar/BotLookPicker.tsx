@@ -22,7 +22,7 @@ import "./botLookPicker.css";
  *
  * Each grid is one Tab stop; the arrow keys move and pick inside it. A
  * scout's `color` is kept in its record but shown and picked nowhere.
- * Used by a scout's Settings › Look (and the CTO's, once it has an animal)
+ * Used by a scout's Settings › General (and the CTO's, once it has an animal)
  * and by the new-scout sheet.
  */
 
@@ -187,7 +187,7 @@ export function BotLookEditor({
 
 /**
  * The same look editor laid out as Settings rows (a scout's and the CTO's
- * Settings › Look): the hero with the name, then Animal and Colour rows.
+ * Settings › General): the face beside its name, then Animal and Colour rows.
  */
 export function BotLookSettingsCard({
   look,
@@ -212,32 +212,34 @@ export function BotLookSettingsCard({
       <div className="ade-scout-look-hero">
         <BotAvatar
           look={{ ...look, skin }}
-          size={108}
+          size={64}
           state={playKey ? "signature" : "still"}
           playKey={playKey ?? undefined}
           hoverPlays
           playbackGroup="bot-look"
           title={`${name.trim() || namePlaceholder}, ${botAnimalLabel(look.animal)}`}
         />
-        <input
-          id="cto-name"
-          className="ade-look-name"
-          value={name}
-          maxLength={40}
-          placeholder={namePlaceholder}
-          aria-label="Name"
-          spellCheck={false}
-          autoComplete="off"
-          onChange={(event) => onNameChange(event.target.value)}
-        />
-        <div className="ade-look-kind">
-          <span>{botAnimalLabel(look.animal)}</span>
-          <span className="ade-look-kind-sep" aria-hidden>·</span>
-          <span>{botAnimalTrait(look.animal)}</span>
+        <div className="ade-scout-look-id">
+          <input
+            id="cto-name"
+            className="ade-look-name"
+            value={name}
+            maxLength={40}
+            placeholder={namePlaceholder}
+            aria-label="Name"
+            spellCheck={false}
+            autoComplete="off"
+            onChange={(event) => onNameChange(event.target.value)}
+          />
+          <div className="ade-look-kind">
+            <span>{botAnimalLabel(look.animal)}</span>
+            <span className="ade-look-kind-sep" aria-hidden>·</span>
+            <span>{botAnimalTrait(look.animal)}</span>
+          </div>
         </div>
       </div>
 
-      <ModernRow title="Animal" hint="Choose its character">
+      <ModernRow title="Animal">
         <RovingGrid
           label="Animal"
           className="ade-scout-look-animals"
@@ -253,7 +255,7 @@ export function BotLookSettingsCard({
               className: "ade-scout-look-animal",
               content: (
                 <>
-                  <BotAvatar look={{ ...look, animal, skin: "natural" }} size={38} hoverPlays />
+                  <BotAvatar look={{ ...look, animal, skin: "natural" }} size={34} hoverPlays />
                   <span className="ade-scout-look-animal-label">{label}</span>
                 </>
               ),
@@ -264,7 +266,6 @@ export function BotLookSettingsCard({
 
       <ModernRow
         title="Colour"
-        hint="Coat and accent tint"
         control={(
           <RovingGrid
             label="Colour"

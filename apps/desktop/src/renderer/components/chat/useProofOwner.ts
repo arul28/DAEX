@@ -1,8 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { isAdeCloudBinding } from "../../../shared/adeCloud/binding";
+import { savedChatsMachineKey } from "../../../shared/cloudSavedChats";
+import { sameMachineKey } from "../../../shared/machineAddress";
 import { sameBindingKey } from "../../lib/pathUtils";
 import { useAccountOwnedDropEpoch } from "../../state/accountOwnedCaches";
 import { rootAppStoreApi } from "../../state/appStore";
+import { cloudConnectionMachineKey } from "../../state/cloudSavedChats";
+import { machineOnline } from "../../state/cloudSavedChatsSync";
 import { linkEpoch, linkReadyNow, useLinkEpochs, useRemoteConnectionSnapshot } from "../../state/projectMachines";
 import {
   findProofOwner,
@@ -35,6 +39,16 @@ export type ProofElsewhere =
   | { status: "absent"; helperNames: string[]; awayNames: string[] }
   | { status: "unanswered"; machineNames: string[]; retry: () => void };
 
+export type ProofOwnerSearchOptions = {
+  /**
+   * False while the account's helper saved-proof read is still in flight:
+   * connected own computers (such as a local or paired Mac helper) are asked
+   * immediately without poking awake Cloud computers whose saved copy may
+   * answer from the account. Sleeping Cloud computers are never asked either way.
+   */
+  allowCloudPeers?: boolean;
+};
+
 const nameList = (names: readonly string[], joiner: "and" | "or"): string =>
   names.length < 2 ? names[0] ?? "" : `${names.slice(0, -1).join(", ")} ${joiner} ${names[names.length - 1]}`;
 
@@ -57,7 +71,8 @@ export function proofElsewhereSentence(elsewhere: Exclude<ProofElsewhere, { stat
  * off or asleep is never asked and never woken. The found owner goes to
  * `useKnownProofOwner`, which draws the proof.
  */
-export function useProofOwnerSearch(artifactId: string): ProofElsewhere {
+export function useProofOwnerSearch(artifactId: string, options?: ProofOwnerSearchOptions): ProofElsewhere {
+  const allowCloudPeers = options?.allowCloudPeers !== false;
   const scope = useChatRuntimeScope();
   const tab = useRepositoryTabForBinding(scope.binding);
   const copies = useRepositoryCopies(tab);
@@ -69,24 +84,36 @@ export function useProofOwnerSearch(artifactId: string): ProofElsewhere {
   const { peers, away, unlisted } = useMemo(() => {
     const byMachineId = rootAppStoreApi.getState().crossMachineLanesByMachineId;
     const helpers = helperMachineIds(scope.sessionId, byMachineId);
+    const helperKeysLower = new Set([...helpers].map((id) => id.toLowerCase()));
+    const ownMachineKey = scope.pin?.kind === "remote"
+      ? (savedChatsMachineKey(scope.pin.targetId) ?? cloudConnectionMachineKey(scope.pin.targetId))
+      : null;
     const nextPeers: Array<Omit<ProofPeer, "link">> = [];
     const nextUnlisted: string[] = [];
     const nextAway: Array<{ name: string; helper: boolean }> = [];
     for (const copy of copies) {
       const pin = copy.address;
-      if (pin && sameBindingKey(pin.key, scope.pin?.key)) continue;
-      const helper = helpers.has(copy.machineId) || (copy.machineKey != null && helpers.has(copy.machineKey));
+      // A connected computer can have several checkouts. Only fall back to
+      // machine identity when one side has no address for a live checkout.
+      const own = pin && scope.pin && !(scope.pin.kind === "remote" && savedChatsMachineKey(scope.pin.targetId))
+        ? sameBindingKey(pin.key, scope.pin.key)
+        : (scope.pin?.kind === "remote" && scope.pin.targetId === copy.machineId)
+          || (ownMachineKey && sameMachineKey(copy.machineKey, ownMachineKey));
+      if (own) continue;
+      const helper = helperKeysLower.has(copy.machineId.toLowerCase())
+        || (copy.machineKey != null && helperKeysLower.has(copy.machineKey.toLowerCase()));
       const name = pin ? copyMachineName(pin, copy.machineName) : copy.machineName;
       // A cloud computer that went to sleep can read as connected for a while.
-      const asleep = pin?.kind === "remote" && copy.isAdeCloud && byMachineId[pin.targetId]?.online === false;
+      const asleep = pin?.kind === "remote"
+        && copy.isAdeCloud
+        && (byMachineId[pin.targetId]?.online === false || !machineOnline(pin.targetId));
       if (!copy.online || asleep) {
-        // The chat's own computer has its own card.
-        const own = scope.pin?.kind === "remote" && scope.pin.targetId === copy.machineId;
-        if (!own && !nextAway.some((entry) => entry.name === name)) nextAway.push({ name, helper });
+        if (!nextAway.some((entry) => entry.name === name)) nextAway.push({ name, helper });
       } else if (pin && !isAdeCloudBinding(pin)) {
+        if (copy.isAdeCloud && !allowCloudPeers) continue;
         // A cloud computer last: its cited pictures are read from the account
         // first, and a read is work for a computer that wants to rest.
-        nextPeers.push({ pin, machineName: name, tier: copy.isAdeCloud ? 2 : helper ? 0 : 1 });
+        nextPeers.push({ pin, machineName: name, tier: copy.isAdeCloud ? (helper ? 2 : 3) : (helper ? 0 : 1) });
       } else if (!pin && !nextUnlisted.includes(name)) {
         // Connected, and its project list is not here yet: it was not asked.
         const connection = snapshot?.connections.find((entry) => entry.target.id === copy.machineId);
@@ -94,7 +121,7 @@ export function useProofOwnerSearch(artifactId: string): ProofElsewhere {
       }
     }
     return { peers: nextPeers, away: nextAway, unlisted: nextUnlisted };
-  }, [copies, scope.pin, scope.sessionId, snapshot]);
+  }, [allowCloudPeers, copies, scope.pin, scope.sessionId, snapshot]);
 
   const peersRef = useRef(peers);
   peersRef.current = peers;

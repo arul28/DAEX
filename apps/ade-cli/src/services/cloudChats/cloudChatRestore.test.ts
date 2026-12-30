@@ -5,6 +5,7 @@ import path from "node:path";
 import { gzipSync } from "node:zlib";
 import { describe, expect, it, vi } from "vitest";
 import { CloudApiError } from "../../../../desktop/src/shared/cloudApiClient";
+import type { CloudChatRowSettings } from "../../../../account-directory/src/cloud/contract";
 import { createCloudChatMessageQueue } from "./cloudChatMessageQueue";
 import { restoreCloudChat, restoreLaneChats, type CloudChatRestoreDeps } from "./cloudChatRestore";
 
@@ -14,22 +15,32 @@ import { restoreCloudChat, restoreLaneChats, type CloudChatRestoreDeps } from ".
  * contract: the saved address moves only once the CLI runs here.
  */
 describe("restoreCloudChat for a CLI", () => {
-  const capsuleBytes = gzipSync(Buffer.from(JSON.stringify({
-    v: 1,
-    capsule: { version: 1, source: { provider: "claude", title: "Fix the login page", workGroup: { id: "wg-old", name: "Old group" } }, cli: { toolType: "claude" } },
-  })));
-
-  const setup = (saved: { copy: boolean; moveFails?: boolean; failedReads?: number }) => {
+  const setup = (saved: { copy: boolean; moved?: boolean; moveFails?: boolean; failedReads?: number; activity?: string; screenRevision?: string; capsuleRevision?: string }) => {
+    const capsuleBytes = gzipSync(Buffer.from(JSON.stringify({
+      v: 1,
+      cliHistoryRevision: saved.capsuleRevision,
+      capsule: {
+        version: 1,
+        createdAt: "2026-07-01T00:02:00.000Z",
+        source: { provider: "claude", title: "Fix the login page", workGroup: { id: "wg-old", name: "Old group" } },
+        cli: { toolType: "claude", provider: "claude", continuation: "resume", conversation: { kind: "claude-jsonl" } },
+      },
+    })));
     const steps: string[] = [];
     const groups: unknown[] = [];
+    const routes: unknown[] = [];
     const places: unknown[] = [];
     let failedReads = saved.failedReads ?? 0;
     const warnings: string[] = [];
     const api = {
       savedSession: async (machineKey: string) => {
         if (failedReads-- > 0) throw new Error("DAEX Cloud is busy.");
-        return saved.copy && machineKey === "key-old"
-          ? { session: { kind: "cli", toolType: "claude", title: "Fix the login page", workGroup: { id: "wg-1", name: "Group" }, parentChatId: "lead-1", spawnKind: "peer", startedAt: "2026-07-01T00:00:00.000Z", statusNote: "Reading" }, format: "text", text: "$ ready\n" }
+        return saved.copy && machineKey === (saved.moved ? "key-new" : "key-old")
+          ? { session: {
+            kind: "cli", toolType: "claude", title: "Fix the login page", cliRoute: { credentialId: "default", inheritedUnattended: true },
+            workGroup: { id: "wg-1", name: "Group" }, parentChatId: "lead-1", spawnKind: "peer", startedAt: "2026-07-01T00:00:00.000Z", statusNote: "Reading",
+            lastActivityAt: saved.activity ?? "2026-07-01T00:01:00.000Z", cliHistoryRevision: saved.screenRevision,
+          }, format: "text", text: "$ ready\n" }
           : null;
       },
       capsuleManifest: async (machineKey: string) => (machineKey === "key-old"
@@ -51,7 +62,8 @@ describe("restoreCloudChat for a CLI", () => {
       adopt: async () => true,
       hold: () => {},
       release: () => {},
-      restoreCli: async (args: { sessionId: string; capsule: unknown; workGroup?: unknown; parentChatId?: unknown; spawnKind?: unknown; startedAt?: unknown; statusNote?: unknown }) => {
+      restoreCli: async (args) => {
+        routes.push(args.cliRoute);
         groups.push(args.workGroup);
         places.push([args.parentChatId, args.spawnKind, args.startedAt, args.statusNote]);
         steps.push(`restore ${args.sessionId} ${args.capsule ? "with capsule" : "fresh"}`);
@@ -59,26 +71,44 @@ describe("restoreCloudChat for a CLI", () => {
       },
     } satisfies CloudChatRestoreDeps;
     const args = { fromMachineKey: "key-old", chatId: "cli-1", laneId: "lane-1", modelId: null, prompt: "Go on.", clientMessageId: "m1", kind: "cli" as const };
-    return { api, steps, groups, places, warnings, run: () => restoreCloudChat(deps, args) };
+    return { api, capsuleBytes, steps, groups, places, routes, warnings, run: () => restoreCloudChat(deps, args) };
   };
 
-  it("falls back to a fresh CLI after an unavailable or corrupt capsule, reporting only the corrupt one", async () => {
+  it("never types into a fresh CLI after an unavailable or corrupt history, reporting only corruption", async () => {
     await withBrainIssueRecorder(async (issues) => {
       const busy = setup({ copy: true });
       busy.api.readCapsulePart = async () => { throw new Error("busy"); };
-      await busy.run();
+      await expect(busy.run()).rejects.toThrow();
+      expect(busy.steps).toEqual([]);
       expect(issues).toEqual([]);
       const damaged = setup({ copy: true });
-      damaged.api.readCapsulePart = async () => Buffer.alloc(capsuleBytes.length);
-      await damaged.run();
-      expect(damaged.steps[0]).toBe("restore cli-1 fresh");
+      damaged.api.readCapsulePart = async () => Buffer.alloc(damaged.capsuleBytes.length);
+      await expect(damaged.run()).rejects.toThrow();
+      expect(damaged.steps).toEqual([]);
       expect(issues).toEqual([["brain", "cloud_restore", "capsule_corrupt"]]);
     });
+  });
+
+  it("neither launches nor moves a CLI when a later screen survived a failed history upload", async () => {
+    const screenRevision = "b".repeat(32);
+    for (const pair of [
+      { screenRevision, capsuleRevision: "a".repeat(32) },
+      { screenRevision, capsuleRevision: "a".repeat(32), moved: true },
+      { screenRevision },
+      { activity: "2026-07-01T00:03:00.000Z" }, // Both saved by an older computer.
+    ]) {
+      const stale = setup({ copy: true, ...pair });
+      await expect(stale.run()).rejects.toThrow();
+      expect(stale.steps).toEqual([]);
+    }
+    const current = setup({ copy: true, screenRevision, capsuleRevision: screenRevision });
+    expect(await current.run()).toMatchObject({ promptSent: true, moved: true });
   });
 
   it("moves the saved copy only after the CLI runs here, moves nothing for a capsule-only CLI, and keeps a running CLI when the move fails", async () => {
     const withCopy = setup({ copy: true });
     expect(await withCopy.run()).toMatchObject({ sessionId: "cli-1", promptSent: true, moved: true });
+    expect(withCopy.routes).toEqual([{ credentialId: "default", inheritedUnattended: true }]);
     expect(withCopy.places).toEqual([["lead-1", "peer", "2026-07-01T00:00:00.000Z", "Reading"]]);
     expect(withCopy.steps).toEqual(["restore cli-1 with capsule", "move key-old/cli-1 -> key-new by newbox1234"]);
 
@@ -95,14 +125,17 @@ describe("restoreCloudChat for a CLI", () => {
   });
 
   it("never brings back the capsule's older Workstream Group when the saved copy can't be read", async () => {
-    // Read on the second try; not readable at all; no copy there, so the capsule's own group stands.
+    const unreadable = setup({ copy: true, failedReads: 2 });
+    await expect(unreadable.run()).rejects.toThrow();
+    expect(unreadable.steps).toEqual([]);
+    // Read on the second try, or no copy there, so the capsule's own group stands.
     const groups: unknown[] = [];
-    for (const saved of [{ copy: true, failedReads: 1 }, { copy: true, failedReads: 2 }, { copy: false }]) {
+    for (const saved of [{ copy: true, failedReads: 1 }, { copy: false }]) {
       const cli = setup(saved);
       await cli.run();
       groups.push(...cli.groups);
     }
-    expect(groups).toEqual([{ id: "wg-1", name: "Group" }, null, undefined]);
+    expect(groups).toEqual([{ id: "wg-1", name: "Group" }, undefined]);
   });
 });
 
@@ -120,18 +153,25 @@ describe("restoreCloudChat for a chat", () => {
     { sessionId: "c1", timestamp: T2, sequence: 2, event: { type: "done", status: "completed" } },
   ].map((envelope) => JSON.stringify(envelope)).join("\n");
 
-  const setup = (transcriptEnd: { at: string | null; sequence: number | null } | undefined, failFirst: boolean) => {
+  const setup = (
+    transcriptEnd: { at: string | null; sequence: number | null } | undefined,
+    failFirst: boolean,
+    preflightChat?: CloudChatRestoreDeps["preflightChat"],
+    settings?: CloudChatRowSettings,
+    source?: { inheritedUnattended?: true },
+  ) => {
     const capsuleBytes = gzipSync(Buffer.from(JSON.stringify({
       v: 1,
-      capsule: { version: 1, source: { provider: "claude", title: "Footer" }, target: { targetModelId: "claude-sonnet" }, forkTransport: { kind: "claude-jsonl" } },
+      capsule: { version: 1, source: { provider: "claude", title: "Footer", ...source }, target: { targetModelId: "claude-sonnet" }, forkTransport: { kind: "claude-jsonl" } },
       ...(transcriptEnd === undefined ? {} : { transcriptEnd }),
     })));
     const state = { copyAt: "key-old", capsuleAt: "key-old" as string | null, failures: failFirst ? 1 : 0 };
+    const restores: Parameters<CloudChatRestoreDeps["restore"]>[0][] = [];
     const steps: string[] = [];
     const api = {
       savedChat: async ({ machineKey }: { machineKey: string }) => (machineKey === state.copyAt
         ? {
-            chat: { chatId: "c1", machineKey, lastSeq: 2, model: "claude-sonnet", title: "Footer", forkedFrom: machineKey === "key-new" ? { machineKey: "key-old", chatId: "c1" } : null },
+            chat: { chatId: "c1", machineKey, settings, lastSeq: 2, provider: "claude", model: "claude-sonnet", title: "Footer", forkedFrom: machineKey === "key-new" ? { machineKey: "key-old", chatId: "c1" } : null },
             parts: [{ seq: 1, text: transcript }], hasMore: false, nextBefore: null,
           }
         : null),
@@ -153,7 +193,10 @@ describe("restoreCloudChat for a chat", () => {
       instanceId: "newbox1234",
       machineKey: "key-new",
       logger: { info: () => {}, warn: () => {} },
-      restore: async (args: { capsule: unknown }) => {
+      preflightChat,
+      restore: async (args) => {
+        restores.push(args);
+        if (args.credentialId || args.presetId) steps.push(`sign-in ${args.credentialId ?? args.presetId}`);
         steps.push(`restore with ${args.capsule ? "capsule" : "replay"}`);
         if (state.failures-- > 0) throw new Error("The chat could not be made.");
         return { sessionId: "c1", restoredWith: args.capsule ? "capsule" as const : "replay" as const };
@@ -163,8 +206,58 @@ describe("restoreCloudChat for a chat", () => {
       release: () => {},
     } satisfies CloudChatRestoreDeps;
     const args = { fromMachineKey: "key-old", chatId: "c1", laneId: "lane-1", modelId: null, prompt: "Go on.", clientMessageId: "m1", kind: "chat" as const };
-    return { steps, run: () => restoreCloudChat(deps, args) };
+    return { steps, state, restores, run: (modelId: string | null = null, credentialId?: string) => restoreCloudChat(deps, { ...args, modelId, credentialId }) };
   };
+
+  it.each(["current", "stale", "missing"])("keeps agent provenance but drops a different provider's key on restore with a %s capsule", async freshness => {
+    const checked = vi.fn(async () => {});
+    const missing = freshness === "missing";
+    const chat = setup(freshness === "stale" ? { at: T1, sequence: 1 } : { at: T2, sequence: 2 }, false, checked,
+      { credentialId: "default", ...(missing ? { inheritedUnattended: true } : {}) }, { inheritedUnattended: true });
+    if (missing) chat.state.capsuleAt = null;
+    await chat.run("openai/gpt-5.5");
+    expect(checked).toHaveBeenCalledWith("openai/gpt-5.5", { inheritedUnattended: true });
+    expect(chat.restores[0]).toMatchObject({ modelId: "openai/gpt-5.5", capsule: null, inheritedUnattended: true });
+    expect(chat.restores[0]).not.toHaveProperty("credentialId");
+  });
+
+  it("uses a newly chosen key on the requested model, and keeps a key on a same-provider model change", async () => {
+    const next = setup(undefined, false, undefined, { presetId: "custom" });
+    await next.run("openai/gpt-5.5", "default");
+    expect(next.restores[0]).toMatchObject({ modelId: "openai/gpt-5.5", credentialId: "default", capsule: null });
+    expect(next.restores[0]).not.toHaveProperty("presetId");
+    const same = setup(undefined, false, undefined, { credentialId: "default" });
+    await same.run("anthropic/claude-opus-5");
+    expect(same.restores[0]).toMatchObject({ modelId: "anthropic/claude-opus-5", credentialId: "default" });
+  });
+
+  it("checks the chosen key before moving a copy and keeps the same billing when the capsule is stale", async () => {
+    const checked: unknown[] = [];
+    const chat = setup({ at: T1, sequence: 1 }, false, async (model, route) => {
+      checked.push([model, route]);
+      if (route.credentialId !== "default") throw new Error("Missing key");
+    }, { credentialId: "default" });
+    await chat.run();
+    expect(checked).toEqual([["claude-sonnet", { credentialId: "default" }]]);
+    expect(chat.steps).toEqual(["move key-old -> key-new, capsule kept", "sign-in default", "restore with replay", "delete capsule key-old"]);
+  });
+
+  it("keeps a custom provider and refuses a device-only key before changing ownership", async () => {
+    const custom = setup({ at: T2, sequence: 2 }, false, async (_, route) => {
+      if (route.presetId !== "gateway") throw new Error("Lost custom provider");
+    }, { presetId: "gateway" });
+    await custom.run();
+    expect(custom.steps).toContain("sign-in gateway");
+    const local = setup(undefined, false, undefined, { requiresLocalKey: true });
+    await expect(local.run()).rejects.toThrow(/original computer/);
+    expect(local.steps).toEqual([]);
+  });
+
+  it("keeps the original saved chat and capsule when the destination refuses the model", async () => {
+    const chat = setup({ at: T2, sequence: 2 }, false, async () => { throw new Error("CLI only"); });
+    await expect(chat.run()).rejects.toThrow("CLI only");
+    expect(chat.steps).toEqual([]);
+  });
 
   it.each<[string, { at: string | null; sequence: number | null } | undefined, boolean, string[]]>([
     ["a capsule as new as the transcript resumes the agent, and goes once used", { at: T2, sequence: 2 }, false,

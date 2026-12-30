@@ -70,7 +70,7 @@ import { resolveCodexComputerUseMcpConfig } from "../../utils/codexComputerUse";
 import { resolveTrackedCliUserMcp } from "../mcp/trackedCliUserMcp";
 import { CLAUDE_SESSION_POINTER_MAX_LIMIT } from "../sessions/sessionService";
 import { moveProviderThread } from "../chat/providerThreadMove";
-import { resolveTrackedCliPreset, routeConfigHomeId } from "../chat/harnessPresetLaunch";
+import { cloudCliNeedsOriginalRoute, resolveTrackedCliPreset, routeConfigHomeId } from "../chat/harnessPresetLaunch";
 import { prepareHarnessLaunch } from "../chat/harnessLaunchPrepare";
 import { listApiCredentials } from "../ai/apiKeyStore";
 import { credentialStoreProviderForHarness } from "../../../shared/harnessCredentialProviders";
@@ -1500,9 +1500,9 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
 
   /**
    * The environment a preset or API-key home needs besides its folder: the
-   * stored key, the proxy endpoint, the model table. Best-effort: a deleted
-   * preset or key must not make the import fail — the CLI comes back on its
-   * own sign-in, in the same home. A route through ADE's proxy resolves only
+   * stored key, the proxy endpoint, the model table. Personal imports can
+   * use native sign-in in the same home. Cloud Claude and Codex imports
+   * require their original route. A route through ADE's proxy resolves only
    * once the proxy runs, so it is prepared first, as every launch does.
    */
   const presetEnvFor = async (
@@ -1535,6 +1535,7 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
         provider,
         error: error instanceof Error ? error.message : String(error),
       });
+      if (cloudCliNeedsOriginalRoute(provider)) throw error;
       return null;
     }
   };

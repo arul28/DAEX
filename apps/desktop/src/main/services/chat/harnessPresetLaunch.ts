@@ -73,7 +73,9 @@ import {
   isHarnessPresetBody,
   credentialStoreProviderForHarness,
 } from "../../../shared/harnessCredentialProviders";
-import type { ApiCredentialSummary } from "../../../shared/types/apiCredentials";
+import { nativeKeyProvider, type ApiCredentialSummary } from "../../../shared/types/apiCredentials";
+import { AdeExpectedError } from "../../../shared/expectedError";
+import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
 import { getApiCredentialKey, getApiCredentialSummary } from "../ai/apiKeyStore";
 import { noteLentLoginUse } from "../tools/agentToolDemand";
 import { getMachineProviderInstanceStore, providerInstanceEnvPatch, resolveProviderInstanceForLaunch } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
@@ -733,6 +735,15 @@ export function resolveHarnessPresetPlan(
     };
   }
 
+  if (preset.source.kind === "key") {
+    const provider = preset.source.provider.trim() || credentialStoreProviderForHarness(harness);
+    const summary = (deps.getCredentialSummary ?? getApiCredentialSummary)(provider, preset.source.credentialId.trim());
+    if (summary?.rejectedAt) {
+      return { status: "unsupported", provider: harness, presetId: preset.id,
+        unsupported: "Test or replace the rejected API key before using this preset." };
+    }
+  }
+
   // A key that only signs its own tool in (a Copilot or Cursor key) keeps the
   // plain key path below; any other key on a harness that takes an endpoint
   // routes, Copilot and Kimi included.
@@ -997,20 +1008,43 @@ export type TrackedCliPresetResolution = {
   gateReason: string | null;
 };
 
+/** A missing Cloud route must not become a native subscription on restart. */
+export function cloudCliNeedsOriginalRoute(provider: string): boolean {
+  return (provider === "claude" || provider === "codex") && isAdeCloudComputer();
+}
+
 /** Resolve the preset handshake once for every tracked-CLI launch surface. */
 export function resolveTrackedCliPreset(
   provider: string,
-  args: { presetId?: string | null; credentialId?: string | null },
+  args: { presetId?: string | null; credentialId?: string | null; cloudKeyVersion?: string },
   deps: HarnessPresetLaunchDeps = {},
 ): TrackedCliPresetResolution | null {
   const presetId = args.presetId?.trim() || null;
   const credentialId = args.credentialId?.trim() || null;
+  // Check again on the synchronous path that builds the terminal environment.
+  // Login sync or a replacement may have run while the project was opening.
+  if (args.cloudKeyVersion !== undefined) {
+    const vendor = nativeKeyProvider(provider);
+    const key = vendor && !presetId && credentialId === "default"
+      ? (deps.getCredentialSummary ?? getApiCredentialSummary)(vendor, credentialId) : null;
+    if (!args.cloudKeyVersion || key?.source !== "store" || key.keyVersion !== args.cloudKeyVersion || key.rejectedAt || key.baseUrl) {
+      throw new Error("The chosen Cloud API key changed or is unavailable. Choose the key again to start this CLI session.");
+    }
+  }
   if (!presetId && !credentialId) return null;
 
   const gateReason = cliPresetGateReason(provider);
   if (gateReason) return { preset: null, model: null, gateReason };
 
-  const plan = launchPlanOrNull(resolveLaunchBrain({ provider, presetId, credentialId }, deps));
+  const resolved = resolveLaunchBrain({ provider, presetId, credentialId }, deps);
+  const plan = launchPlanOrNull(resolved);
+  if (!plan && args.cloudKeyVersion !== undefined) throw new Error("The chosen Cloud API key is unavailable. Check it in Providers.");
+  if (!plan && cloudCliNeedsOriginalRoute(provider)) {
+    // A stored choice can disappear while a terminal sleeps. Switching back
+    // to the computer's sign-in would change who pays without a new choice.
+    throw new AdeExpectedError(resolved?.status === "unsupported" ? resolved.unsupported
+      : "This CLI session’s sign-in is unavailable. Choose a sign-in in Providers.", "user");
+  }
   if (!plan) return null;
   return {
     preset: { env: plan.env, passthroughModelId: true },

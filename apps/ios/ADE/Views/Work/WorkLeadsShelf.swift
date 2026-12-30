@@ -573,7 +573,7 @@ struct WorkLeadEditorFields: View {
             .disabled(isGenerating || !canRegenerate)
 
             if isGenerating {
-              Text("Drawing in background… You can close this.")
+              Text("Drawing in the background…")
                 .font(.caption)
                 .foregroundStyle(ADEColor.textSecondary)
                 .frame(maxWidth: .infinity)
@@ -902,39 +902,49 @@ struct WorkLeadCustomizeSheet: View {
     requesting = true
     errorMessage = nil
     let requested = draft
-    // Not tied to the view: closing the sheet leaves the machine drawing.
-    Task {
-      var didSucceed = false
-      do {
-        let made = try await syncService.generateLeadAvatar(
-          sessionId: session.id,
-          request: requested.generationRequest,
-          at: target.place
-        )
-        guard liveLead != nil else {
-          requesting = false
-          if isConfirmedDemoted && !demoting { dismiss() }
-          await onChanged()
+    let pendingPicks = requested.hasPicks
+    let sessionId = session.id
+    let place = target.place
+    let service = syncService
+    let refresh = onChanged
+    // Close the sheet as the drawing starts: the machine keeps drawing, the
+    // Lead's avatar carries the ring, and the person gets their chat back.
+    dismiss()
+    // Not tied to the view: the Task owns only captured values and services so
+    // the closed sheet's @State is never touched again.
+    Task { @MainActor in
+      if pendingPicks {
+        do {
+          _ = try await service.setSessionLead(sessionId: sessionId, lead: requested.config(), at: place)
+        } catch {
+          ADEHaptics.error()
+          CloudLaneActions.shared.toast = ADEToastMessage(
+            text: "Couldn’t save the Lead avatar choices",
+            kind: .failure,
+            detail: error.localizedDescription
+          )
+          await refresh()
           return
         }
-        lastSyncedLead = made
-        draft.adoptGenerated(made, for: requested)
-        didSucceed = true
+      }
+      do {
+        _ = try await service.generateLeadAvatar(
+          sessionId: sessionId,
+          request: requested.generationRequest,
+          at: place
+        )
         ADEHaptics.success()
       } catch {
         ADEHaptics.error()
-        errorMessage = error.localizedDescription
+        // The sheet closed as the drawing started; tell the person on the
+        // surface they returned to when the host cannot draw the avatar.
+        CloudLaneActions.shared.toast = ADEToastMessage(
+          text: "Couldn’t draw the Lead avatar",
+          kind: .failure,
+          detail: error.localizedDescription
+        )
       }
-      requesting = false
-      if draft.hasPicks && !demoting && liveLead != nil {
-        // Flush any color/finish picks tapped while the host was drawing,
-        // even if generation failed, so user edits are never stranded.
-        // Preserve a generation failure banner when flushing picks succeeds.
-        save(clearingError: didSucceed)
-      } else {
-        if isConfirmedDemoted && !demoting { dismiss() }
-        await onChanged()
-      }
+      await refresh()
     }
   }
 

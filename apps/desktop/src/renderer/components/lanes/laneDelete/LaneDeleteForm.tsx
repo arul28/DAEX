@@ -530,14 +530,31 @@ function SingleLaneDeleteTargets({
         {/* Multi-branch or branch-mismatch case: explicit Delete local & Delete on GitHub/DAEX controls under each branch */}
         {!singleBranch && branches.length > 0 ? (
           <>
-            {row.work?.branchMismatch && row.work.checkedOutBranchRef ? (
-              <div className="lane-del-mismatch-banner">
-                <GitBranch size={13} weight="bold" aria-hidden />
-                <span>
-                  Switched from <code className="lane-del-mono">{branchName(target.branchRef)}</code> to <code className="lane-del-mono">{branchName(row.work.checkedOutBranchRef)}</code>
-                </span>
-              </div>
-            ) : null}
+            {row.work?.branchMismatch && row.work.checkedOutBranchRef ? (() => {
+              const checkedOut = branchName(row.work.checkedOutBranchRef);
+              const original = branchName(target.branchRef);
+              const checkedOutInfo = branches.find((b) => b.name === checkedOut);
+              const originalInfo = branches.find((b) => b.isLaneBranch);
+              const deletesCheckedOut = checkedOutInfo ? isBranchSelected(row, plan, checkedOutInfo, "local") : false;
+              const deletesOriginal = originalInfo ? isBranchSelected(row, plan, originalInfo, "local") : row.choices.localBranch.on;
+              return (
+                <div className="lane-del-mismatch-banner">
+                  <GitBranch size={13} weight="bold" aria-hidden />
+                  <span>
+                    <strong>Branch switched:</strong> this folder is on <code className="lane-del-mono">{checkedOut}</code>, not the lane&apos;s original branch <code className="lane-del-mono">{original}</code>.{" "}
+                    {deletesCheckedOut && deletesOriginal ? (
+                      <>Delete removes <code className="lane-del-mono">{checkedOut}</code> and <code className="lane-del-mono">{original}</code>.</>
+                    ) : deletesCheckedOut ? (
+                      <>Delete removes <code className="lane-del-mono">{checkedOut}</code>; <code className="lane-del-mono">{original}</code> stays unless you also select it below.</>
+                    ) : deletesOriginal ? (
+                      <>Delete removes <code className="lane-del-mono">{original}</code>; <code className="lane-del-mono">{checkedOut}</code> stays.</>
+                    ) : (
+                      <>Neither branch is selected — choose below if you want to delete one.</>
+                    )}
+                  </span>
+                </div>
+              );
+            })() : null}
             {branches.map((branch) => {
               const isLocalDisabled = disabled
                 || branch.isProtected === true
@@ -568,7 +585,10 @@ function SingleLaneDeleteTargets({
                     </span>
                     <span className="lane-del-title lane-del-mono" title={branch.name}>{branch.name}</span>
                     {branch.isCheckedOut && row.work?.branchMismatch ? (
-                      <span className="lane-del-pill" data-tone="accent">Current</span>
+                      <span className="lane-del-pill" data-tone="accent">Current branch</span>
+                    ) : null}
+                    {branch.isLaneBranch && row.work?.branchMismatch && !branch.isCheckedOut ? (
+                      <span className="lane-del-pill" data-tone="muted">Original branch</span>
                     ) : null}
                     {branchUsageBadge(branch)}
                     {remoteMeta.isGithub && branch.githubUrl ? (
@@ -577,6 +597,15 @@ function SingleLaneDeleteTargets({
                       </div>
                     ) : null}
                   </div>
+                  {branch.otherLaneNames.length > 0 ? (
+                    <span className="lane-del-sub" data-warn="true">
+                      In use by {branch.otherLaneNames.join(", ")} — deleting it affects that lane too.
+                    </span>
+                  ) : branch.otherLanesUnchecked ? (
+                    <span className="lane-del-sub" data-warn="true">
+                      Couldn&apos;t check whether another lane uses this branch.
+                    </span>
+                  ) : null}
                   <div className="lane-del-branch-block-checks">
                     {branch.isProtected ? (
                       <span className="lane-del-sub">Base branch — kept safe</span>
@@ -611,7 +640,9 @@ function SingleLaneDeleteTargets({
                             {prWarning ? <span className="lane-del-pill" data-tone="warn">{prWarning}</span> : null}
                           </label>
                         ) : !remoteMeta.isLocalOnly && branch.existsRemote === false ? (
-                          <span className="lane-del-sub">Local only</span>
+                          <span className="lane-del-sub">Not on {remoteMeta.hostLabel ?? "remote"}</span>
+                        ) : !remoteMeta.isLocalOnly && branch.existsRemote === null ? (
+                          <span className="lane-del-sub">Couldn&apos;t check {remoteMeta.hostLabel ?? "remote"}</span>
                         ) : null}
                       </>
                     )}
@@ -1152,6 +1183,28 @@ function ExpandedLaneBranches({
       <div className="lane-del-body-label">
         {branches.length === 1 ? "Branch" : `Branches (${branches.length})`}
       </div>
+      {row.work?.branchMismatch && row.work.checkedOutBranchRef ? (() => {
+        const checkedOut = branchName(row.work.checkedOutBranchRef);
+        const original = branchName(target.branchRef);
+        const checkedOutInfo = branches.find((b) => b.name === checkedOut);
+        const originalInfo = branches.find((b) => b.isLaneBranch);
+        const deletesCheckedOut = checkedOutInfo ? isBranchSelected(row, plan, checkedOutInfo, "local") : false;
+        const deletesOriginal = originalInfo ? isBranchSelected(row, plan, originalInfo, "local") : row.choices.localBranch.on;
+        return (
+          <div className="lane-del-sub">
+            Folder is on <span className="lane-del-mono">{checkedOut}</span>.{" "}
+            {deletesCheckedOut && deletesOriginal ? (
+              <>Delete removes <span className="lane-del-mono">{checkedOut}</span> and <span className="lane-del-mono">{original}</span>.</>
+            ) : deletesCheckedOut ? (
+              <>Delete removes <span className="lane-del-mono">{checkedOut}</span>; original <span className="lane-del-mono">{original}</span> stays unless selected.</>
+            ) : deletesOriginal ? (
+              <>Delete removes <span className="lane-del-mono">{original}</span>; <span className="lane-del-mono">{checkedOut}</span> stays.</>
+            ) : (
+              <>Neither branch is selected — choose below if you want to delete one.</>
+            )}
+          </div>
+        );
+      })() : null}
       {branches.map((branch) => {
         const localDisabled = disabled
           || branch.isProtected === true
@@ -1171,7 +1224,10 @@ function ExpandedLaneBranches({
                 {branch.name}
               </span>
               {branch.isCheckedOut && row.work?.branchMismatch ? (
-                <span className="lane-del-pill" data-tone="accent">Current</span>
+                <span className="lane-del-pill" data-tone="accent">Current branch</span>
+              ) : null}
+              {branch.isLaneBranch && row.work?.branchMismatch && !branch.isCheckedOut ? (
+                <span className="lane-del-pill" data-tone="muted">Original branch</span>
               ) : null}
               {branchUsageBadge(branch)}
               {remoteMeta.isGithub && branch.githubUrl ? (
@@ -1180,6 +1236,15 @@ function ExpandedLaneBranches({
                 </div>
               ) : null}
             </div>
+            {branch.otherLaneNames.length > 0 ? (
+              <span className="lane-del-sub" data-warn="true">
+                In use by {branch.otherLaneNames.join(", ")} — deleting it affects that lane too.
+              </span>
+            ) : branch.otherLanesUnchecked ? (
+              <span className="lane-del-sub" data-warn="true">
+                Couldn&apos;t check whether another lane uses this branch.
+              </span>
+            ) : null}
             <div className="lane-del-row-branch-checks">
               {branch.isProtected ? (
                 <span className="lane-del-sub">Base branch — kept safe</span>
@@ -1213,7 +1278,9 @@ function ExpandedLaneBranches({
                       <span>{remoteMeta.checkLabel}</span>
                     </label>
                   ) : !remoteMeta.isLocalOnly && branch.existsRemote === false ? (
-                    <span className="lane-del-sub">Local only</span>
+                    <span className="lane-del-sub">Not on {remoteMeta.hostLabel ?? "remote"}</span>
+                  ) : !remoteMeta.isLocalOnly && branch.existsRemote === null ? (
+                    <span className="lane-del-sub">Couldn&apos;t check {remoteMeta.hostLabel ?? "remote"}</span>
                   ) : null}
                 </>
               )}
@@ -1367,7 +1434,11 @@ function MultiLaneRow({
                 </span>
               ) : null}
             </div>
-            {target.branchRef && target.place.kind !== "chats" && !row.work?.branchMismatch ? (
+            {target.branchRef && target.place.kind !== "chats" && row.work?.branchMismatch && row.work.checkedOutBranchRef ? (
+              <span className="lane-del-sub lane-del-mono">
+                {branchName(row.work.checkedOutBranchRef)} · was {branchName(target.branchRef)}
+              </span>
+            ) : target.branchRef && target.place.kind !== "chats" ? (
               <span className="lane-del-sub lane-del-mono">{branchName(target.branchRef)}</span>
             ) : target.detail ? (
               <span className="lane-del-sub">{target.detail}</span>
@@ -1450,9 +1521,6 @@ export function LaneDeleteForm({
   note,
   borrowedWarning: borrowedWarningProp,
   alwaysList = false,
-  completedKeys,
-  rowErrors,
-  progressSummary,
   reclaimableLabel,
   onSwitchToArchive,
 }: {
@@ -1462,16 +1530,13 @@ export function LaneDeleteForm({
   note?: ReactNode;
   borrowedWarning?: string | null;
   alwaysList?: boolean;
-  completedKeys?: ReadonlySet<string>;
-  rowErrors?: Readonly<Record<string, string>>;
-  progressSummary?: { deleted: number; remaining: number; noun: string } | null;
   /** Optional formatted disk space freed (e.g. "Frees ~89.6 MB") shown inside the Worktree folder row. */
   reclaimableLabel?: string | null;
   /** Optional callback to jump straight to the Archive tab from the Worktree folder row. */
   onSwitchToArchive?: () => void;
 }) {
   const { rows } = plan;
-  const isRowDone = (row: LaneDeleteRow) => Boolean(row.target.leadDetails?.done || completedKeys?.has(row.target.key));
+  const isRowDone = (row: LaneDeleteRow) => Boolean(row.target.leadDetails?.done);
   const lead = rows.some((row) => row.target.leadDetails != null);
   const singleRow = !alwaysList && rows.length === 1 && !isRowDone(rows[0]!) ? rows[0]! : null;
 
@@ -1505,22 +1570,6 @@ export function LaneDeleteForm({
 
   return (
     <div className="lane-del" data-delete-lead={lead ? "true" : undefined}>
-      {progressSummary && progressSummary.deleted > 0 ? (
-        <div className="lane-del-progress" role="status" aria-live="polite">
-          <div className="lane-del-progress-counts">
-            <span className="lane-del-progress-done">
-              <CheckCircle size={13} weight="fill" aria-hidden />
-              {progressSummary.deleted} deleted
-            </span>
-            {progressSummary.remaining > 0 ? (
-              <span className="lane-del-progress-left">
-                {progressSummary.remaining} remaining
-              </span>
-            ) : null}
-          </div>
-        </div>
-      ) : null}
-
       {borrowedWarning ? (
         <Banner model={{ id: "lane-delete-borrowed", tone: "warning", title: borrowedWarning }} layout="inline" />
       ) : null}
@@ -1541,7 +1590,6 @@ export function LaneDeleteForm({
               plan={plan}
               disabled={disabled}
               onLeave={onLeave}
-              inlineError={rowErrors?.[singleRow.target.key]}
             />
           </div>
           <SingleLaneChatsSection row={singleRow} plan={plan} disabled={disabled} />
@@ -1573,7 +1621,7 @@ export function LaneDeleteForm({
                         plan={plan}
                         disabled={disabled}
                         onLeave={onLeave}
-                        inlineError={row.target.leadDetails?.error ?? rowErrors?.[row.target.key]}
+                        inlineError={row.target.leadDetails?.error}
                         rowDone={isRowDone(row)}
                       />
                     ))}
@@ -1611,7 +1659,7 @@ export function LaneDeleteForm({
                         plan={plan}
                         disabled={disabled}
                         onLeave={onLeave}
-                        inlineError={row.target.leadDetails?.error ?? rowErrors?.[row.target.key]}
+                        inlineError={row.target.leadDetails?.error}
                         rowDone={isRowDone(row)}
                       />
                     ))}
@@ -1647,7 +1695,6 @@ export function LaneDeleteForm({
                     plan={plan}
                     disabled={disabled}
                     onLeave={onLeave}
-                    inlineError={rowErrors?.[row.target.key]}
                     rowDone={isRowDone(row)}
                   />
                 ))}
@@ -1739,9 +1786,8 @@ export function LaneDeleteFooterStatus({
 }
 
 /** Concise primary action label for lane delete buttons. */
-export function laneDeleteLabel(plan: LaneDeletePlan, options?: { retry?: boolean; completedKeys?: ReadonlySet<string> }): string {
-  if (options?.retry) return "Retry remaining";
-  const lanes = plan.picked.filter((row) => isLane(row) && !options?.completedKeys?.has(row.target.key));
+export function laneDeleteLabel(plan: LaneDeletePlan): string {
+  const lanes = plan.picked.filter((row) => isLane(row));
   if (lanes.length === 1 && !hasLane(lanes[0]!)) return "Delete computer";
   return lanes.length > 1 ? `Delete ${lanes.length} lanes` : "Delete lane";
 }

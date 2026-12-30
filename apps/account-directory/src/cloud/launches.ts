@@ -1,3 +1,4 @@
+import { cliOnlySubscriptionSentence, cloudLaunchIsUnattended, unattendedCloudCliRefusal } from "../../../desktop/src/shared/cloudSignIns";
 import { GIT_ORIGIN } from "../artifacts/contract";
 import { mintDeviceApprovalLink } from "../deviceAppApproval";
 import { reportOperationalFailure } from "../operationalFailures";
@@ -16,6 +17,7 @@ import { chargeSignInWait, openSignInFreeWait, signInChargeOf, signInChargedEndN
 import { trustedHttpsOrigin } from "../trustedOrigin";
 import {
   CLOUD_AUTO_SIZE,
+  isCloudKeyVersion,
   CLOUD_AUTO_SIZE_MEMORY_MS,
   CLOUD_AUTO_SIZE_STEPS,
   CLOUD_INSTANCE_HEADER,
@@ -291,8 +293,8 @@ export type LaunchRouteDeps = {
    */
   codexTerminal?: boolean;
   antigravityRemote?: boolean;
-  /** Whether the account currently has a saved Cloud OpenAI API key (for non-CLI chat model switch to Codex). */
-  hasSavedCodexKey?: () => Promise<boolean>;
+  /** Account routes can check key eligibility without starting a computer. */
+  cloudKeyVersion?: (provider: "claude" | "codex" | "antigravity", explicit: boolean) => Promise<string | undefined>;
   /** The request's own `waitUntil`, for the step's events. */
   waitUntil?: CloudWaitUntil;
   /**
@@ -504,7 +506,13 @@ export function parseLaunchRequest(body: Record<string, unknown>): ParsedLaunchR
     const attachments = parseAttachments(raw?.attachments);
     if (typeof attachments === "string") return attachments;
     if (!prompt.trim() && attachments.length === 0) return "The first message is empty.";
+    if (raw?.credentialId != null && raw.credentialId !== "default") return "Choose a valid Cloud credential.";
+    const expected = raw?.expectedCloudKeyVersion;
+    if (expected !== undefined && (!isCloudKeyVersion(expected) || raw?.credentialId !== "default"
+      || !["claude", "codex", "antigravity"].includes(provider))) return "Choose the Cloud API key again.";
     chat = {
+      ...(isCloudKeyVersion(expected) ? { expectedCloudKeyVersion: expected } : {}),
+      ...((raw?.credentialId === "default" || raw?.preferApiKey === true) ? { credentialId: "default" as const } : {}),
       provider,
       modelId,
       ...(effort ? { effort } : {}),
@@ -517,6 +525,7 @@ export function parseLaunchRequest(body: Record<string, unknown>): ParsedLaunchR
   }
   const madeByRaw = body.madeBy && typeof body.madeBy === "object" ? body.madeBy as Record<string, unknown> : null;
   const agent = launchAgentOf(madeByRaw?.agent);
+  if (madeByRaw?.kind === "agent" && !agent) return "Choose a supported agent type for this launch.";
   const madeBy: CloudServerLaunchRequest["madeBy"] = madeByRaw?.kind === "automation"
     ? { kind: "automation", ruleId: shortString(madeByRaw.ruleId, 120) }
     : madeByRaw?.kind === "agent" && agent
@@ -1243,7 +1252,7 @@ async function handleStart(request: Request, env: CloudEnv, userId: string, deps
   if (retry) {
     const taken = await refuseUpstreamRetry(env, userId, parsed.launchId, deps.now, deps.waitUntil);
     if (taken) return taken;
-    const answer = await restartFailedLaunch(env, userId, parsed.launchId, deps);
+    const answer = await restartFailedLaunch(env, userId, parsed, deps);
     if (answer instanceof Response) return answer;
     restarted = answer === "restarted";
   }
@@ -1312,7 +1321,8 @@ function agentStartedIn(row: LaunchRow): boolean {
  * refuses puts the launch back as failed with that computer, so a later
  * Retry deletes it instead of leaving it on the account.
  */
-async function restartFailedLaunch(env: CloudEnv, userId: string, launchId: string, deps: LaunchRouteDeps): Promise<Response | "restarted" | null> {
+async function restartFailedLaunch(env: CloudEnv, userId: string, parsed: ParsedLaunchRequest, deps: LaunchRouteDeps): Promise<Response | "restarted" | null> {
+  const { launchId } = parsed;
   const row = await ownLaunch(env, userId, launchId);
   if (!row) return null;
   const failed = row.state === "failed" || joinNeverFinished(row, deps.now)
@@ -1321,6 +1331,10 @@ async function restartFailedLaunch(env: CloudEnv, userId: string, launchId: stri
   // A Retry makes a new computer: refused before the failed one is deleted.
   const refusal = await deps.refuseNewLaunch?.();
   if (refusal) return refusal;
+  // Check the original selection before the retry claims or releases the old
+  // computer. A later boot rechecks the same revision before the opening turn.
+  const routeRefusal = await cloudChatStartRefusal(keepSelectedLaunchRoute(row, parsed), deps, true);
+  if (routeRefusal) return routeRefusal;
   // A computer the person used stays theirs: the Retry makes a new one beside it, so the plan's limits count both.
   const keep = row.instance_id != null && await ownedComputer(env, userId, row.instance_id) != null && await launchComputerInUse(env, row, deps.now);
   if (keep) {
@@ -1400,6 +1414,75 @@ async function restartFailedLaunch(env: CloudEnv, userId: string, launchId: stri
  * create path; 201 for a computer this call made, 200 for a launch that was
  * already started, or the refusal.
  */
+// A fresh computer has no machine-specific setup to fall back to. Check the
+// account before provisioning. A restore or a custom setup needs the destination
+// host to resolve its own route. No key material goes into the launch record.
+async function cloudChatStartRefusal(parsed: ParsedLaunchRequest, deps: LaunchRouteDeps, retry: boolean) {
+  const chat = parsed.chat;
+  if (parsed.continueChat) return null;
+  const unattended = cloudLaunchIsUnattended(parsed);
+  if (parsed.cli) {
+    const { provider } = parsed.cli;
+    const controls = (parsed.cli.switchedFrom ? undefined : parsed.launch?.cli) as
+      { presetId?: unknown; credentialId?: unknown; instanceId?: unknown; cloudKeyVersion?: unknown } | undefined;
+    const refusal = unattended && unattendedCloudCliRefusal(provider, controls);
+    if (refusal) return fail("key_required", refusal, 400);
+    // A CLI never opts in through the new-chat setting. A deliberately chosen
+    // key is bound before we allocate a computer, just like the Chat route.
+    if ((provider === "claude" || provider === "codex") && !controls?.presetId && controls?.credentialId === "default") {
+      if (controls.instanceId) return fail("key_unavailable", "Choose one account or one API key for this CLI session.", 400);
+      if (!retry && parsed.madeBy?.kind === "automation" && !deps.cloudKeyVersion) return null;
+      const version = await deps.cloudKeyVersion?.(provider, true).catch(() => undefined);
+      if (!isCloudKeyVersion(version) || (retry && parsed.cli.cloudKeyVersion !== version)
+        || (controls.cloudKeyVersion !== undefined && controls.cloudKeyVersion !== version)) {
+        return fail("key_unavailable", "The chosen API key changed or is unavailable. Check it in Providers before starting this CLI session.", 400);
+      }
+      parsed.cli.cloudKeyVersion = version;
+    } else if (parsed.cli.cloudKeyVersion !== undefined) {
+      return fail("key_unavailable", "Start a new CLI session to change its sign-in.", 400);
+    }
+    return null;
+  }
+  if (!chat) return null;
+  const { provider } = chat;
+  if (provider !== "claude" && provider !== "codex" && provider !== "antigravity") return null;
+  const launch = parsed.launch as { chat?: { create?: Record<string, unknown> }; parentGrant?: unknown } | undefined;
+  const create = chat.switchedFrom ? undefined : launch?.chat?.create;
+  if (create?.presetId || (create?.credentialId && create.credentialId !== "default")) {
+    return chat.expectedCloudKeyVersion === undefined ? null
+      : fail("key_unavailable", "Choose one sign-in for the new Cloud chat.", 400);
+  }
+  const explicit = chat.credentialId === "default" || create?.credentialId === "default";
+  const automation = parsed.madeBy?.kind === "automation";
+  if (unattended && !explicit && provider !== "antigravity") {
+    return fail("key_required", "Cloud automations need an API key for Claude or Codex. Select Use key in the automation or choose another model.", 400);
+  }
+  // Scheduled starts have no account bearer token. The registered selection
+  // is checked on the computer before any turn can run.
+  if (automation && explicit && !deps.cloudKeyVersion) return null;
+  const allowDefault = !retry && !unattended && !parsed.disableAutomaticApiKey && !chat.switchedFrom
+    && (!parsed.madeBy || parsed.madeBy.kind === "person") && !launch?.parentGrant
+    && !create?.instanceId && !create?.disableAutomaticApiKey;
+  if ((allowDefault || explicit) && !create?.instanceId) {
+    const version = await deps.cloudKeyVersion?.(provider, explicit).catch(() => undefined);
+    // A Retry cannot turn an unversioned legacy selection or a replacement
+    // into consent. Only the record, never the caller, supplies the old pin.
+    if (isCloudKeyVersion(version) && (!retry || chat.cloudKeyVersion === version)) {
+      if (!retry && chat.expectedCloudKeyVersion !== undefined && chat.expectedCloudKeyVersion !== version) {
+        return fail("key_unavailable", "The Cloud API key changed. Review the new key before sending.", 400);
+      }
+      delete chat.expectedCloudKeyVersion;
+      chat.cloudKeyVersion = version;
+      if (explicit) chat.credentialId = "default";
+      return null;
+    }
+  }
+  if (!explicit && provider === "antigravity") return null;
+  return explicit
+    ? fail("key_unavailable", "The chosen API key is unavailable on DAEX Cloud. Check its computers, test it or replace it in Providers.", 400)
+    : fail("cli_only", cliOnlySubscriptionSentence(provider), 400);
+}
+
 export async function startServerLaunch(
   env: CloudEnv,
   userId: string,
@@ -1422,8 +1505,8 @@ export async function startServerLaunch(
 
   const existing = await readLaunch(env, launchId);
   // A Retry of a chat the person moved to a free model: the request the record holds is what runs.
-  if (options.restarted && existing) {
-    const kept = keepFreeModelMove(existing, parsed);
+  if ((options.restarted || options.retry) && existing) {
+    const kept = keepSelectedLaunchRoute(existing, parsed);
     // The person watches the DAEX Free Model the Retry starts (`freeModels.ts`): its first note may be too old to claim.
     if (kept !== parsed && isAdeFreeModelId(kept.chat?.modelId) && options.request && (!parsed.madeBy || parsed.madeBy.kind === "person")) {
       await noteFreeModelLaunch(env, userId, options.request, launchId, now).catch((error: unknown) => {
@@ -1464,6 +1547,11 @@ export async function startServerLaunch(
   if (!existing || existing.state === "draft") {
     const refusal = await deps.refuseNewLaunch?.();
     if (refusal) return refusal;
+  }
+  // restartFailedLaunch has already put a Retry back in "making".
+  if (!existing || existing.state === "draft" || (options.restarted && (parsed.chat?.credentialId || parsed.cli?.cloudKeyVersion))) {
+    const routeRefusal = await cloudChatStartRefusal(parsed, deps, !!options.retry || !!options.restarted);
+    if (routeRefusal) return routeRefusal;
   }
   if (!deps.provider) return fail("unavailable", "DAEX Cloud can't make a computer right now. Try again soon.", 503);
   if (!env.CLOUD_LAUNCH_JOIN_KEY?.trim()) {
@@ -1515,6 +1603,7 @@ export async function startServerLaunch(
         and json_valid(request_json) and json_extract(request_json, '$.checkoutMode') = 'primary' limit 1
     `).bind(userId, JSON.stringify(addresses), launchId).first()) return primaryBusy();
   }
+  if (options.retry || options.restarted) parsed = { ...parsed, disableAutomaticApiKey: true };
   const requestJson = JSON.stringify(parsed);
   const expiresAt = now + CLOUD_LAUNCH_RECORD_TTL_MS;
   // A default-size launch of a repository whose setup needed a bigger size starts there (the request keeps what was asked).
@@ -2840,8 +2929,21 @@ async function handleStages(request: Request, env: CloudEnv, row: LaunchRow, now
   // A Mac that reports is signed in, and the person's from here: its screen and apps go past its brain, so nothing
   // could say later that nobody used it. No sweep and no Retry deletes it, and a cancel asks first (`launchComputerInUse`).
   const macUsedAt = isMacLaunch(row) ? now : null;
+  const selection = body.selectedKey;
+  if (selection !== undefined) {
+    const stored = parseJsonColumn<CloudServerLaunchRequest | null>(row.request_json, null, { launchId: row.launch_id, column: "request_json" });
+    if (!selection || typeof selection !== "object" || !("credentialId" in selection) || selection.credentialId !== "default"
+      || !("provider" in selection) || !stored?.chat || stored.chat.provider !== selection.provider
+      || !("cloudKeyVersion" in selection) || !isCloudKeyVersion(selection.cloudKeyVersion)
+      || selection.cloudKeyVersion !== stored.chat.cloudKeyVersion
+      || !["claude", "codex", "antigravity"].includes(stored.chat.provider) || stored.continueChat || stored.disableAutomaticApiKey
+      || (stored.madeBy && stored.madeBy.kind !== "person") || stored.launch?.parentGrant || stored.chat.switchedFrom) {
+      return badRequest("Invalid Cloud key selection.");
+    }
+  }
   const report = env.DB.prepare(`
     update cloud_launches set
+      ${selection ? "request_json = json_set(request_json, '$.chat.credentialId', 'default')," : ""}
       state = coalesce(?, state), lane_id = coalesce(?, lane_id), computer_used_at = coalesce(computer_used_at, ?),
       stages_json = coalesce(?, stages_json),
       session_id = case when ? then ? else session_id end,
@@ -2850,6 +2952,7 @@ async function handleStages(request: Request, env: CloudEnv, row: LaunchRow, now
       sign_in_json = case when ? is not null then ? else sign_in_json end,
       updated_at = ?
     where launch_id = ? and instance_id = ? and state not in ('cancelled', 'retrying') and (state <> 'done' or ? = 'done')
+      ${selection ? "and request_json = ? and state not in ('failed', 'done')" : ""}
       and (? is null or lane_id = launch_id or lane_id = ?)
       and (state <> 'failed' or (coalesce(error, '') not in (?, ?, ?, ?, ?) and coalesce(error, '') not in (select value from json_each(?))
         and instr(coalesce(error, ''), ?) <> 1) or ? = 'failed')
@@ -2859,7 +2962,7 @@ async function handleStages(request: Request, env: CloudEnv, row: LaunchRow, now
     error !== undefined ? 1 : 0, error ?? null,
     state,
     state, signInJson,
-    now, row.launch_id, row.instance_id, state, primaryId, primaryId,
+    now, row.launch_id, row.instance_id, state, ...(selection ? [row.request_json] : []), primaryId, primaryId,
     JOIN_NEVER_FINISHED, SIGN_IN_NEVER_FINISHED, LEGACY_CLOUD_LAUNCH_SIGN_IN_TIMED_OUT, LAUNCH_COMPUTER_DELETED, LEGACY_LAUNCH_COMPUTER_DELETED,
     JSON.stringify(STOPPED_ENDINGS), CLOUD_LAUNCH_OUT_OF_CREDITS, state,
   );
@@ -3278,23 +3381,32 @@ async function handleCancel(env: CloudEnv, row: LaunchRow, deps: LaunchRouteDeps
 /* ---- A waiting chat moves to DAEX Free Models ---- */
 
 /**
- * A Retry of a launch whose chat the person moved to a free model in its
+ * Restore a confirmed key and its revision or a model switch made in the
  * sign-in step. A client that sends the first choice again (its own copy of
  * the request) starts the free model, not the sign-in the person skipped. A
  * different choice is the person's and goes as sent.
  */
-function keepFreeModelMove(existing: LaunchRow, parsed: ParsedLaunchRequest): ParsedLaunchRequest {
+function keepSelectedLaunchRoute(existing: LaunchRow, parsed: ParsedLaunchRequest): ParsedLaunchRequest {
   const stored = parseJsonColumn<CloudServerLaunchRequest | null>(existing.request_json, null, { launchId: existing.launch_id, column: "request_json" });
   const prior = stored?.cli;
   if (prior?.switchedFrom && parsed.cli && (prior.messageId ?? existing.launch_id) === parsed.cli.messageId
     && parsed.cli.provider === prior.switchedFrom.provider && parsed.cli.modelId === prior.switchedFrom.modelId) {
     return { ...parsed, cli: { ...parsed.cli, provider: prior.provider, modelId: prior.modelId, switchedFrom: prior.switchedFrom } };
   }
+  if (prior?.cloudKeyVersion && parsed.cli && (prior.messageId ?? existing.launch_id) === parsed.cli.messageId
+    && prior.provider === parsed.cli.provider && prior.modelId === parsed.cli.modelId) {
+    return { ...parsed, cli: { ...parsed.cli, cloudKeyVersion: prior.cloudKeyVersion } };
+  }
+  if (stored?.chat?.credentialId === "default" && parsed.chat
+    && (stored.chat.messageId ?? existing.launch_id) === parsed.chat.messageId
+    && stored.chat.provider === parsed.chat.provider && stored.chat.modelId === parsed.chat.modelId) {
+    return { ...parsed, chat: { ...parsed.chat, credentialId: "default", cloudKeyVersion: stored.chat.cloudKeyVersion } };
+  }
   const moved = stored?.chat?.switchedFrom;
   if (!moved || !stored?.chat || !parsed.chat) return parsed;
   if ((stored.chat.messageId ?? existing.launch_id) !== parsed.chat.messageId) return parsed;
   if (parsed.chat.provider !== moved.provider || parsed.chat.modelId !== moved.modelId) return parsed;
-  return { ...parsed, chat: { ...parsed.chat, provider: stored.chat.provider, modelId: stored.chat.modelId, effort: null, fast: false, switchedFrom: moved } };
+  return { ...parsed, chat: { ...parsed.chat, provider: stored.chat.provider, modelId: stored.chat.modelId, credentialId: stored.chat.credentialId, cloudKeyVersion: stored.chat.cloudKeyVersion, effort: null, fast: false, switchedFrom: moved } };
 }
 
 /**
@@ -3344,8 +3456,8 @@ async function handleFreeModel(request: Request, env: CloudEnv, row: LaunchRow, 
   const next: CloudServerLaunchRequest = {
     ...stored!,
     // The first message, its attachments and its id stay as they are.
-    // What it asked for first: a Retry that sends it again keeps the free model (`keepFreeModelMove`).
-    chat: { ...chat, provider: "opencode", modelId: toModelId, effort: null, fast: false, switchedFrom: chat.switchedFrom ?? { provider: chat.provider, modelId: chat.modelId } },
+    // What it asked for first: a Retry that sends it again keeps the free model (`keepSelectedLaunchRoute`).
+    chat: { ...chat, credentialId: undefined, cloudKeyVersion: undefined, provider: "opencode", modelId: toModelId, effort: null, fast: false, switchedFrom: chat.switchedFrom ?? { provider: chat.provider, modelId: chat.modelId } },
   };
   const written = await env.DB.prepare(`
     update cloud_launches set request_json = ?, updated_at = ? where launch_id = ? and state = 'waiting_for_sign_in' and request_json = ?
@@ -3395,14 +3507,32 @@ async function handleSwitchModel(request: Request, env: CloudEnv, row: LaunchRow
   if (!stored || !chat || row.state !== "waiting_for_sign_in" || stored.continueChat != null) {
     return fail("launch_not_waiting", "This launch isn't waiting for a sign-in any more.", 409);
   }
-  if (!stored.cli && nextProvider === "claude") {
-    return fail("invalid_model", "Claude on DAEX Cloud runs as a CLI session. Start a new Claude CLI session or choose another model.", 400);
+  if (body.credentialId != null && body.credentialId !== "default") return fail("invalid_model", "Choose a valid Cloud credential.", 400);
+  const explicit = body.credentialId === "default" || body.preferApiKey === true;
+  if (body.expectedCloudKeyVersion !== undefined && (!explicit || !isCloudKeyVersion(body.expectedCloudKeyVersion))) {
+    return fail("key_unavailable", "Choose the Cloud API key again.", 400);
   }
-  if (!stored.cli && nextProvider === "codex" && !(await deps.hasSavedCodexKey?.().catch(() => false))) {
-    return fail("invalid_model", "ChatGPT and Codex subscriptions on DAEX Cloud run as a CLI session. Start a new Codex CLI session, save an OpenAI API key, or choose another model.", 400);
+  if (explicit && (stored.cli || !["claude", "codex", "antigravity"].includes(nextProvider))) {
+    return fail("invalid_model", "Choose a supported Chat model to use this key.", 400);
+  }
+  if (stored.cli && cloudLaunchIsUnattended(stored) && (chat.provider !== nextProvider || chat.modelId !== nextModelId)) {
+    // Switching drops the old CLI's custom route. Don't start a subscription login in its place.
+    const refusal = unattendedCloudCliRefusal(nextProvider);
+    if (refusal) return fail("key_required", refusal, 400);
+  }
+  let cloudKeyVersion: string | undefined;
+  if (!stored.cli && (nextProvider === "claude" || nextProvider === "codex" || (explicit && nextProvider === "antigravity"))) {
+    if (!explicit) return fail("cli_only", cliOnlySubscriptionSentence(nextProvider), 400);
+    cloudKeyVersion = await deps.cloudKeyVersion?.(nextProvider, true).catch(() => undefined);
+    if (body.expectedCloudKeyVersion !== undefined && body.expectedCloudKeyVersion !== cloudKeyVersion) {
+      return fail("key_unavailable", "The Cloud API key changed. Review the new key before sending.", 400);
+    }
+    if (!isCloudKeyVersion(cloudKeyVersion)) {
+      return fail("key_unavailable", "Check or replace the chosen API key in Providers before switching this chat.", 400);
+    }
   }
   if (stored.cli && isAdeFreeModelId(nextModelId)) return fail("invalid_model", ADE_FREE_MODELS_CHAT_ONLY_MESSAGE, 400);
-  if (chat.provider === nextProvider && chat.modelId === nextModelId) {
+  if (chat.provider === nextProvider && chat.modelId === nextModelId && (!explicit || (stored.chat?.credentialId === "default" && stored.chat.cloudKeyVersion === cloudKeyVersion))) {
     const record = recordOf(row, deps.now);
     await withSignInFacts(env, [{ row, answer: record }], deps);
     return json(record);
@@ -3415,12 +3545,14 @@ async function handleSwitchModel(request: Request, env: CloudEnv, row: LaunchRow
   }
   const next: CloudServerLaunchRequest = stored.cli ? {
     ...stored,
-    cli: { ...stored.cli, provider: nextProvider, modelId: nextModelId,
+    cli: { ...stored.cli, provider: nextProvider, modelId: nextModelId, cloudKeyVersion: undefined,
       switchedFrom: stored.cli.switchedFrom ?? { provider: chat.provider, modelId: chat.modelId } },
   } : {
     ...stored,
     chat: {
       ...stored.chat!,
+      credentialId: explicit ? "default" : undefined,
+      cloudKeyVersion,
       provider: nextProvider,
       modelId: nextModelId,
       effort: null,
@@ -3435,7 +3567,8 @@ async function handleSwitchModel(request: Request, env: CloudEnv, row: LaunchRow
   if ((written.meta?.changes ?? 0) !== 1) {
     const latestRequest = parseJsonColumn<CloudServerLaunchRequest | null>(latest.request_json, null, { launchId: latest.launch_id, column: "request_json" });
     const current = latestRequest?.chat ?? latestRequest?.cli;
-    if (current?.provider === nextProvider && current.modelId === nextModelId) {
+    if (current?.provider === nextProvider && current.modelId === nextModelId
+      && latestRequest?.chat?.cloudKeyVersion === cloudKeyVersion) {
       return json(recordOf(latest, deps.now));
     }
     return fail("launch_not_waiting", "This chat isn't waiting for a sign-in any more.", 409);

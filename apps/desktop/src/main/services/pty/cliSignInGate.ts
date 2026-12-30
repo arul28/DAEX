@@ -27,6 +27,7 @@ import { captureError } from "../../../shared/sentry/capture";
 import { withCopilotCarriedEnv } from "../providerLogins/providerLoginCopilotEnv";
 import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
 import { loadQwenUserSettings } from "../ai/qwenUserSettings";
+import { claudeLoginMenuOnScreen } from "./turnSignals/firstRunPrompts";
 
 export type CliLaunchSignInState = "signed-in" | "signed-out" | "unknown";
 
@@ -68,7 +69,9 @@ export async function readCliLaunchSignIn(
         // A routed Claude Code (ADE's proxy, a gateway) brings its own sign-in.
         if (envSet(env, "ANTHROPIC_BASE_URL")) return "unknown";
         // A key only a helper command can make: whether it works is not on disk.
-        if (await status.claudeApiKeyHelperConfigured(env, options.projectRoot ?? null)) return "unknown";
+        if (isAdeCloudComputer(env)
+          ? await status.cloudClaudeCliRouteConfigured(env, options.projectRoot)
+          : await status.claudeApiKeyHelperConfigured(env, options.projectRoot)) return "unknown";
         const sources = await import("../ai/providerCredentialSources");
         const { baseClaudeLoginHome } = await import("../shared/providerConfigHomes");
         const configHome = baseClaudeLoginHome(env);
@@ -88,7 +91,9 @@ export async function readCliLaunchSignIn(
         const { codexCustomProviderRouteConfigured } = await import("../ai/codexCustomProviderRoute");
         if (await codexCustomProviderRouteConfigured(env)) return "signed-in";
         const status = await import("../ai/providerConnectionStatus");
-        const login = await status.probeSavedCodexLogin(env, { treatUnavailableAsAbsent: true });
+        const login = await status.probeSavedCodexLogin(env, {
+          treatUnavailableAsAbsent: true, requireSubscriptionFile: isAdeCloudComputer(env),
+        });
         if (login === "unreadable") return "unknown";
         return login === "present" ? "signed-in" : "signed-out";
       }
@@ -290,6 +295,8 @@ export const SIGNED_OUT_SCREENS: Partial<Record<TerminalResumeProvider, readonly
 export function signedOutScreenIn(provider: TerminalResumeProvider, text: string): string | null {
   const screens = SIGNED_OUT_SCREENS[provider];
   if (!screens) return null;
+  // A mention of the heading alone in a prompt or reply is not a login.
+  if (provider === "claude") return claudeLoginMenuOnScreen(text) ? screens[0]! : null;
   const normalized = text.toLowerCase();
   return screens.find((screen) => normalized.includes(screen)) ?? null;
 }

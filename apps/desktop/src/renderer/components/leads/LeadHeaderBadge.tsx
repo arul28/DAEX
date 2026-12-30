@@ -20,6 +20,7 @@ import { useLaunchingLeadChildren } from "./leadLaunches";
 import {
   childIndexOfMachines,
   childIndexOfSessions,
+  crewAsksOnGoneComputers,
   crewOf,
   summarizeLeadCrew,
   useActiveTabBinding,
@@ -122,6 +123,8 @@ export function useChatLeadStatus(args: {
     childIndexOfMachines(state.crossMachineLanesByMachineId),
     childIndexOfSessions(launching),
   ], isLead)));
+  const goneAsks = useRootAppStore(useShallow((state) => crewAsksOnGoneComputers(crew, state.crossMachineLanesByMachineId)));
+  const statusCrew = useMemo(() => (goneAsks.length ? crew.filter((child) => !goneAsks.includes(child)) : crew), [crew, goneAsks]);
 
   // A wake that comes due or a run that goes stale changes the status with no new data.
   const clockSessions = useMemo(
@@ -131,7 +134,7 @@ export function useChatLeadStatus(args: {
   const nowMs = useTurnStallClock(clockSessions);
   const localIds = useMemo(() => new Set(localSessions?.map((session) => session.id)), [localSessions]);
 
-  const summary = useMemo(() => summarizeLeadCrew(sessionSummary, crew, nowMs, {
+  const summary = useMemo(() => summarizeLeadCrew(sessionSummary, statusCrew, nowMs, {
     isTurnRunning: isLeadTurnRunning,
     compacting,
     needsInput: leadNeedsInput,
@@ -143,7 +146,6 @@ export function useChatLeadStatus(args: {
     runningMonitorLabel,
   }), [
     compacting,
-    crew,
     isLeadTurnRunning,
     leadNeedsInput,
     nativeSubagentCount,
@@ -154,6 +156,7 @@ export function useChatLeadStatus(args: {
     scheduledWorkPaused,
     sessionSummary,
     shownCardIds,
+    statusCrew,
   ]);
 
   // Brief handoff grace when the last active helper completes so child-complete

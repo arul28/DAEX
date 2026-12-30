@@ -261,7 +261,11 @@ const WORKER_SOURCE = String.raw`
     // here; this is the worker's thread, not the caller's event loop.
     if (tree && process.platform === "win32" && typeof child.pid === "number") {
       try {
-        spawnSync(workerData.taskkill, ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
+        spawnSync(workerData.taskkill, ["/PID", String(child.pid), "/T", "/F"], {
+          windowsHide: true,
+          stdio: "ignore",
+          timeout: 15_000,
+        });
       } catch {}
     } else if (tree && isDetached && process.platform !== "win32" && typeof child.pid === "number" && child.pid >= 2) {
       try {
@@ -614,10 +618,15 @@ export function execFileOffThread(
     let failure: Error | null = null;
     let timedOut = false;
     let settled = false;
+    let giveUp: NodeJS.Timeout | null = null;
     const finish = (exitCode: number | null, error: Error | null) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (giveUp) {
+        clearTimeout(giveUp);
+        giveUp = null;
+      }
       signal?.removeEventListener("abort", onAbort);
       const out = Buffer.concat(stdout);
       resolve({
@@ -633,8 +642,10 @@ export function execFileOffThread(
       child.killTree("SIGTERM");
       // `close` waits for every holder of the output pipes, so a child that
       // ignores the kill or left a grandchild behind would hold this open.
-      const giveUp = setTimeout(() => finish(null, failure), KILLED_CHILD_CLOSE_GRACE_MS);
-      giveUp.unref?.();
+      if (!giveUp) {
+        giveUp = setTimeout(() => finish(null, failure), KILLED_CHILD_CLOSE_GRACE_MS);
+        giveUp.unref?.();
+      }
     };
     const onAbort = () => kill(new Error(`${command} was cancelled`));
     const timer = setTimeout(() => {

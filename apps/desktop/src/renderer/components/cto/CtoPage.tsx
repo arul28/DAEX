@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { DEFAULT_API_CREDENTIAL_ID } from "../../../shared/types/apiCredentials";
 import { useNavigate } from "react-router-dom";
 import type {
   AgentChatCopilotAutoTier,
@@ -255,7 +256,7 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
   const ctoIdentityRef = useRef(ctoIdentity);
   ctoIdentityRef.current = ctoIdentity;
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsSection, setSettingsSection] = useState<string>("look");
+  const [settingsSection, setSettingsSection] = useState<string>("general");
   const [switchingModel, setSwitchingModel] = useState(false);
   /** A model was just picked from the welcome: hold it while the avatar wakes. */
   const [welcomeWaking, setWelcomeWaking] = useState(false);
@@ -528,7 +529,7 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
    * Preference first, session second, so a failure between them leaves the
    * durable record holding what the user picked rather than what they replaced.
    */
-  const handleModelChange = useCallback(async (modelId: string, reasoningEffort: string | null) => {
+  const handleModelChange = useCallback(async (modelId: string, reasoningEffort: string | null, useKey?: boolean) => {
     if (!window.ade?.cto || switchingModel || !ctoPin) return false;
     const current = ctoIdentity?.modelPreferences ?? null;
     const currentPresetId = current?.presetId?.trim() || null;
@@ -564,7 +565,7 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
       ),
     );
     const preservePresetId = sameResolvedModel && currentPresetId ? currentPresetId : null;
-    const preserveCredentialId = !preservePresetId
+    const preserveCredentialId = useKey !== undefined ? (useKey ? DEFAULT_API_CREDENTIAL_ID : null) : !preservePresetId
       && sameResolvedModel
       && currentCredentialId
       && foldCtoPreferenceProvider(current?.provider) === foldCtoPreferenceProvider(selection.provider)
@@ -595,6 +596,11 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
         },
       }, ctoPin);
       if (!isCurrentCto(key)) return false;
+      if (useKey !== undefined) {
+        setCtoIdentity(saved.identity);
+        await refreshSession();
+        return isCurrentCto(key);
+      }
       // On a fallback step, a thinking-level change of the main model is
       // saved for when the chain brings the thread back; moving the thread to
       // the main model now would be a model change, which removes the chain.
@@ -979,7 +985,7 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
       : null,
     onClick: openHomeChooser,
   }), [ctoHome.home?.isThisMachine, ctoHome.status, homeCrossMachine, homeLabel, openHomeChooser, otherMachineCount]);
-  const openSettings = useCallback((section: CtoSettingsSection = "look") => {
+  const openSettings = useCallback((section: CtoSettingsSection = "general") => {
     setSettingsSection(section);
     setSettingsOpen(true);
   }, []);
@@ -1024,7 +1030,7 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
       onTabChange={setPanelTab}
       onOpenSettings={(section) => {
         setPanelOpen(false);
-        openSettings(section ?? "look");
+        openSettings(section ?? "general");
       }}
       onClose={() => setPanelOpen(false)}
       sheet
@@ -1235,7 +1241,7 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
           }}
           onOpenSettings={() => {
             if (settingsOpen) setSettingsOpen(false);
-            else openSettings("look");
+            else openSettings("general");
           }}
         >
           <StartModeSwitch
@@ -1268,7 +1274,8 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
               availableModelIds={availableModelIds}
               loadingModels={loadingModels}
               switchingModel={switchingModel}
-              onModelChange={(modelId, reasoningEffort) => void handleModelChange(modelId, reasoningEffort)}
+              signInHome={homeOnCloud ? "cloud" : ctoPin}
+              onModelChange={(modelId, reasoningEffort, useKey) => void handleModelChange(modelId, reasoningEffort, useKey)}
               fallbackChain={session?.fallbackChain ?? null}
               fallbackChainState={session?.fallbackChainState ?? null}
               onFallbackChainSaved={handleFallbackChainSaved}

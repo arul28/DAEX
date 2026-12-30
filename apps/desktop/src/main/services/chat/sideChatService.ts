@@ -130,6 +130,7 @@ export type SideChatServiceDeps<
   hasLivePendingInput: (managed: TManaged) => boolean;
   /** The provider account the chat runs as, which its side chat keeps. */
   instanceIdOf: (managed: TManaged) => string | undefined;
+  isUnattended: (managed: TManaged, actor?: AgentChatStartSideChatArgs["runtimeActor"]) => boolean;
   /**
    * The model a side chat of `parent` may use for `modelId`: one of the main
    * chat's provider's models. Throws for an unknown model or another provider.
@@ -426,9 +427,12 @@ export function createSideChatService<
   ): Promise<TManaged> => {
     const { wasClosed, pointToFork } = fork;
     const parentSession = parent.session;
-    const instanceId = deps.instanceIdOf(parent);
+    // Resolving a login can pin a default account even on a key-backed chat.
+    const instanceId = parentSession.presetId || parentSession.credentialId ? undefined : deps.instanceIdOf(parent);
     const created = await deps.createSession({
       laneId: parentSession.laneId,
+      disableAutomaticApiKey: true,
+      ...(deps.isUnattended(parent, runtimeActor) ? { inheritedUnattended: true as const } : {}),
       ...(runtimeActor ? { runtimeActor } : {}),
       provider: parentSession.provider,
       ...(pickedModel
@@ -510,6 +514,11 @@ export function createSideChatService<
     // The model switch and the send run inside the start's turn, so a fresh
     // start from another client never ends a side chat this one is messaging.
     const sendTo = async (side: TManaged, existed: boolean): Promise<void> => {
+      // Older side chats have no spawn parent for the turn gate to follow.
+      if (existed && !side.session.inheritedUnattended && deps.isUnattended(parent)) {
+        side.session.inheritedUnattended = true;
+        deps.persistChatState(side);
+      }
       if (existed && pickedModel && pickedModel.modelId !== side.session.modelId) {
         await deps.switchSideChatModel(side, pickedModel.modelId);
       }

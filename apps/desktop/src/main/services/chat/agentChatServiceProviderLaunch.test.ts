@@ -1,14 +1,9 @@
 import {
   AgentChatEventEnvelope,
   acquireCursorSdkConnection,
-  claudeSdkCreateSessionCompat,
-  claudeSdkSession,
   clearCursorCliModelsCache,
   codexAppServerSpawns,
-  createAcpRuntime,
-  createAcpSessionPool,
   createDynamicPiModelDescriptor,
-  createMockAcpAgent,
   createService,
   cursorModelsListMock,
   expectProcessTreeSignalled,
@@ -18,13 +13,10 @@ import {
   parkCursorSend,
   path,
   probeCursorSdkModelDiscovery,
-  query,
   readPersistedChatState,
   releaseCursorSdkConnection,
   replaceDynamicPiModelDescriptors,
-  respondWithSession,
   spawn,
-  startup,
   tmpRoot,
   waitFor,
   waitForEvent,
@@ -35,104 +27,6 @@ import { encodeRoutePresetId } from "../../../shared/harnessRoutes";
 import * as acpModelDiscovery from "./acpHost/acpModelDiscovery";
 import * as harnessLaunchPrepare from "./harnessLaunchPrepare";
 import * as onDemandTools from "../../../../../ade-cli/src/services/tools/onDemand";
-
-it("checks the inherited Claude CLI model before either automation handoff path", async () => {
-  const { service, sessionService } = createService();
-  sessionService.create({ sessionId: "cli", laneId: "lane-1", toolType: "claude", tracked: true });
-  vi.stubEnv("CLAUDE_CODE_OAUTH_TOKEN", "test");
-  try {
-    for (const mode of ["brief", "fork"] as const) {
-      await expect(service.handoffSession({
-        sourceSessionId: "cli", mode, targetModelId: "", automationId: "rule", automationRunId: "run",
-      })).rejects.toThrow(/Claude subscription/);
-    }
-    expect(sessionService.create).toHaveBeenCalledTimes(1);
-    const { session } = await service.handoffSession({
-      sourceSessionId: "cli", mode: "brief", targetModelId: "opencode/openai/gpt-5.4-mini", automationId: "rule", automationRunId: "run",
-    });
-    expect(session).toMatchObject({ automationId: "rule", automationRunId: "run", surface: "automation" });
-  } finally { vi.unstubAllEnvs(); }
-});
-
-it("refuses ChatGPT/Codex subscription chats on DAEX Cloud even with ambient OPENAI_API_KEY, while allowing pure API-key routes", async () => {
-  const { service } = createService();
-  const codexHome = fs.mkdtempSync(path.join(tmpRoot, "codex-cloud-sub-"));
-  vi.stubEnv("DAEX_CLOUD_INSTANCE_ID", "cloudbox01");
-  vi.stubEnv("CODEX_HOME", codexHome);
-  vi.stubEnv("OPENAI_API_KEY", "");
-  try {
-    await expect(service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" }))
-      .rejects.toThrow(/ChatGPT and Codex subscriptions on DAEX Cloud can only run in a CLI session/);
-
-    // Saved ChatGPT auth.json must still be refused even when an ambient OPENAI_API_KEY exists.
-    fs.writeFileSync(path.join(codexHome, "auth.json"), JSON.stringify({ auth_mode: "chatgpt", tokens: { access_token: "t" } }));
-    vi.stubEnv("OPENAI_API_KEY", "sk-ambient");
-    await expect(service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" }))
-      .rejects.toThrow(/ChatGPT and Codex subscriptions on DAEX Cloud can only run in a CLI session/);
-
-    // Removing ChatGPT auth.json allows the pure ambient OPENAI_API_KEY route.
-    fs.unlinkSync(path.join(codexHome, "auth.json"));
-    const allowed = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
-    expect(allowed.provider).toBe("codex");
-  } finally {
-    vi.unstubAllEnvs();
-    service.forceDisposeAll();
-  }
-});
-
-it("does not bind the base stored OpenAI key onto a secondary default Codex account on DAEX Cloud when instanceId is omitted", async () => {
-  const { service } = createService();
-  const adeHome = fs.mkdtempSync(path.join(tmpRoot, "ade-codex-cloud-default-"));
-  const codexHome = path.join(adeHome, ".codex");
-  fs.mkdirSync(codexHome, { recursive: true });
-  vi.stubEnv("DAEX_CLOUD_INSTANCE_ID", "cloudbox02");
-  vi.stubEnv("ADE_HOME", adeHome);
-  vi.stubEnv("CODEX_HOME", codexHome);
-  vi.stubEnv("OPENAI_API_KEY", "");
-  const { getMachineProviderInstanceStore, resetSharedProviderInstanceStoresForTests } = await import(
-    "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore"
-  );
-  const apiKeyStore = await import("../ai/apiKeyStore");
-  const harnessLaunch = await import("./harnessPresetLaunch");
-  resetSharedProviderInstanceStoresForTests();
-  const summarySpy = vi.spyOn(apiKeyStore, "getApiCredentialSummary").mockReturnValue({
-    provider: "openai",
-    credentialId: "default",
-    label: "OpenAI API key",
-    source: "store",
-    envVar: "OPENAI_API_KEY",
-    updatedAt: "2026-01-01T00:00:00.000Z",
-  } as any);
-  const brainSpy = vi.spyOn(harnessLaunch, "resolveLaunchBrain").mockReturnValue({
-    status: "ready",
-    provider: "codex",
-    instanceId: null,
-    env: {},
-  } as any);
-  try {
-    const store = getMachineProviderInstanceStore();
-    const secondary = store.create({ provider: "codex", label: "Work" }).instance;
-    store.setDefault(secondary.id);
-
-    // Omitting instanceId targets the secondary default account, so it must NOT silently bind the base stored OpenAI key.
-    await expect(service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" }))
-      .rejects.toThrow(/ChatGPT and Codex subscriptions on DAEX Cloud can only run in a CLI session/);
-
-    // Explicit base instanceId: "codex" still binds the base stored OpenAI key.
-    const baseSession = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4", instanceId: "codex" });
-    expect(baseSession.credentialId).toBe("default");
-
-    // Explicitly selected credential route still works regardless of default Codex account.
-    const explicitCredSession = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4", credentialId: "default" });
-    expect(explicitCredSession.credentialId).toBe("default");
-  } finally {
-    summarySpy.mockRestore();
-    brainSpy.mockRestore();
-    resetSharedProviderInstanceStoresForTests();
-    vi.unstubAllEnvs();
-    service.forceDisposeAll();
-  }
-});
 
 describe("Cursor runs what the user picked", () => {
   type DoneEnvelope = AgentChatEventEnvelope & { event: Extract<AgentChatEventEnvelope["event"], { type: "done" }> };
@@ -377,6 +271,21 @@ describe("Cursor runs what the user picked", () => {
     await waitForEvent(events, doneFor(session.id));
     const created = mockState.cursorSdkCloudRequests.find((request) => request.type === "cloud.send.stream");
     expect(created?.payload.modelParams).toEqual([{ id: "verbosity", value: "terse" }]);
+  });
+
+  it("carries an SDK-only model choice through a delegation and into Cursor's model params", async () => {
+    const model = "gemini-4-neon";
+    const modelId = `cursor/${model}`;
+    cursorModelsListMock.mockResolvedValue([{ ...composer2, id: model, displayName: "Gemini Neon" }]);
+    await probeCursorSdkModelDiscovery("cursor-test-key");
+    const { service } = createService();
+    const session = await service.createSession({ laneId: "lane-1", provider: "cursor", model, modelId, reasoningEffort: "high" });
+    await service.sendMessage({
+      sessionId: session.id, text: `Review with @model:${modelId}?effort=high&perm=full-auto`,
+    }, { awaitDispatch: true });
+    const send = mockState.cursorSdkSendCalls.at(-1);
+    expect(send?.modelParams).toEqual([{ id: "reasoning_effort", value: "high" }]);
+    expect(JSON.stringify(send)).toContain(`--model ${modelId} --reasoning-effort high --permissions full-auto`);
   });
 
   it("shows a model option the chat never set as Cursor's default, not as an explicit value", async () => {

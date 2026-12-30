@@ -1217,10 +1217,13 @@ export const IPC = {
    * Multi-credential provider keys — several named keys per provider, each with
    * its own label, env var, endpoint, protocol and model list.
    *
-   * Deliberately local-IPC only, and deliberately never a read path for the
-   * secret: `get` answers with the same non-secret summary `list` does, so a
-   * compromised renderer cannot pull a key back out of the store.
+   * Local IPC and pinned runtime actions both return summaries only.
+   * The host tests connections without exposing the key to the renderer.
    */
+  apiCredentialsListAccount: "ade.apiCredentials.listAccount",
+  apiCredentialsSaveAccount: "ade.apiCredentials.saveAccount",
+  apiCredentialsTestConnection: "ade.apiCredentials.testConnection",
+  apiCredentialsSetWhere: "ade.apiCredentials.setWhere",
   apiCredentialsList: "ade.apiCredentials.list",
   apiCredentialsStore: "ade.apiCredentials.store",
   apiCredentialsRemove: "ade.apiCredentials.remove",
@@ -1519,6 +1522,7 @@ export const IPC = {
   cloudServerLaunchStatus: "ade.cloud.serverLaunchStatus",
   /** Which provider sign-ins the account carries to ADE Cloud (`GET /cloud/sign-ins` `carried`). Account-level, no pin. */
   cloudCarriedSignIns: "ade.cloud.carriedSignIns",
+  cloudProviderKeys: "ade.cloud.providerKeys",
   /** The models a chat on ADE Cloud can run (`GET /cloud/models`); DAEX Free Models only where their switch reaches the account. Account-level, no pin. */
   cloudModelCatalog: "ade.cloud.modelCatalog",
   /** Sign-ins for cloud machines: the person's provider sign-ins, given to every new cloud machine. */

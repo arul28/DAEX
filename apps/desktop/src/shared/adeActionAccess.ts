@@ -253,7 +253,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
   },
   ai: {
     read: [
-      "getStatus", "jevDecide", "jevStatus", "getContinueAfterRestart", "getProviderMachineSettings", "getMachineUpdateTrack", "getOpenCodeRuntimeDiagnostics", "isOpenCodeInstalled", "museBinaryStatus", "pinnedToolStatus", "getProviderContextInventory", "antigravitySignInStatus", "cliLoginStatus", "listApiCredentials",
+      "getStatus", "jevDecide", "jevStatus", "getContinueAfterRestart", "getProviderMachineSettings", "getMachineUpdateTrack", "getOpenCodeRuntimeDiagnostics", "isOpenCodeInstalled", "museBinaryStatus", "pinnedToolStatus", "getProviderContextInventory", "antigravitySignInStatus", "cliLoginStatus", "listAccountProviderApiKeys", "listApiCredentials",
       "getApiCredential", "listApiKeys", "opencodeAuthMethods", "opencodeAccounts", "listHarnessRoutes",
       "piLoginProviders", "cursorAuthStatus", "listCursorCloudRepositories",
       "listCursorCloudAgents", "listCursorCloudRuns", "getCursorCloudLaneSecretNames",
@@ -264,7 +264,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "getCursorAgentUsage", "ensureMuseBinary", "pinnedToolDownload", "antigravitySignInStart", "antigravitySignInComplete",
       "antigravitySignInCancel", "cliLoginStart", "cliLoginSubmitCode", "cliLoginCancel",
       "museSettings", "museSettingsClose",
-      "acpProviderDiagnostics", "runAcpProviderDoctor", "storeApiCredential", "removeApiCredential",
+      "acpProviderDiagnostics", "runAcpProviderDoctor", "saveAccountProviderApiKey", "setProviderApiKeyWhere", "testProviderApiKey", "storeApiCredential", "removeApiCredential",
       "verifyApiKeyConnection", "loadProviderModels", "verifyProviderSignIn", "storeApiKey", "deleteApiKey", "updateConfig", "setContinueAfterRestart", "setProviderMachineSettings",
       "opencodeOAuthStart", "opencodeOAuthCancel", "setOpencodeProviderKey",
       "clearOpencodeProviderKey", "opencodeAccountActivate", "opencodeAccountRename",
@@ -1122,6 +1122,8 @@ const NON_WAKING_CLOUD_WRITES = new Set<string>([
   // AI passive usage / refreshes / cancellations / stops
   "ai.getCursorAgentUsage",
   "ai.refreshModelsDev",
+  "ai.saveAccountProviderApiKey",
+  "ai.setProviderApiKeyWhere", "ai.testProviderApiKey",
   "ai.antigravitySignInStart",
   "ai.antigravitySignInComplete",
   "ai.antigravitySignInCancel",

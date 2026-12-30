@@ -34,7 +34,7 @@ import {
   type CloudPhoneToolAnswer,
   type VerifiedStoreKitFile,
 } from "./cloudPhoneDriver";
-import { detectCleanGitRemote, prepareNomacDeltaSync, type NomacManifestEntry, type ProjectFiles } from "./cloudPhonePack";
+import { detectCleanGitRemote, prepareNomacDeltaSync, type NomacManifestEntry, type ScopedSync } from "./cloudPhonePack";
 import type { CloudPhoneRunEnd } from "./cloudPhoneRun";
 import { BRAND } from "../../../shared/brand";
 
@@ -365,28 +365,46 @@ function nomacUnpackFolders(folder: string): Set<string> {
 }
 
 /**
- * The `.app` the phone found in an unpacked app archive, as the absolute path to install: accepted only
+ * The `.app` the phone found in an unpacked app archive, as the path to install: accepted only
  * as the archive's one top-level bundle, by its own name, directly inside the root this fetch answered,
- * and only when that root is an absolute POSIX path ending in this archive's own folder
- * (`nomacUnpackFolders`). `.` parts and `./` are dropped; `..`, a backslash (the phone is a Mac, so it
- * is never a separator there) or any other place is refused, so no other build's leftovers are installed.
+ * and only when that root is either an absolute POSIX path ending in this archive's own folder
+ * (`nomacUnpackFolders`) or a single workspace-relative folder matching `nomacUnpackFolders` (seen live
+ * on NoMac `/sync/fetch`: `root="upload_<32hex>"`, `app="upload_<32hex>/App.app"`). `.` parts and `./`
+ * are dropped; `..`, a backslash (the phone is a Mac, so it is never a separator there) or any other
+ * place is refused, so no other build's leftovers are installed.
  */
 function placedAppBundle(placed: { root: string; app: string | null }, folder: string, bundleName: string): string {
   const { root, app } = placed;
   const partsOf = (value: string): string[] => value.split("/").filter((part) => part && part !== ".");
   if (!app || !partsOf(app).length) throw new CloudPhoneError("The cloud iPhone couldn't find the app in what was uploaded.", "fetch_failed");
   const elsewhere = () => new CloudPhoneError(`The cloud iPhone unpacked the app somewhere ${BRAND.NAME} doesn't expect, so it wasn't installed.`, "fetch_failed");
+  if (/\\/.test(root) || /\\/.test(app) || root.includes("\0") || app.includes("\0")) throw elsewhere();
   const rootParts = partsOf(root);
-  if (!root.startsWith("/") || /\\/.test(root) || /\\/.test(app) || rootParts.includes("..")) throw elsewhere();
-  if (!nomacUnpackFolders(folder).has(rootParts[rootParts.length - 1] ?? "")) throw elsewhere();
-  const parts = app.startsWith("/") ? partsOf(app) : [...rootParts, ...partsOf(app)];
-  if (parts.includes("..") || parts.length !== rootParts.length + 1 || !rootParts.every((part, index) => parts[index] === part)) throw elsewhere();
+  const appParts = partsOf(app);
+  if (!rootParts.length || rootParts.includes("..") || appParts.includes("..")) throw elsewhere();
+  const allowedFolders = nomacUnpackFolders(folder);
+  const isAbsoluteRoot = root.startsWith("/");
+  let parts: string[];
+  if (isAbsoluteRoot) {
+    if (!allowedFolders.has(rootParts[rootParts.length - 1] ?? "")) throw elsewhere();
+    parts = app.startsWith("/") ? appParts : [...rootParts, ...appParts];
+    if (parts.length !== rootParts.length + 1 || !rootParts.every((part, index) => parts[index] === part)) throw elsewhere();
+  } else {
+    if (app.startsWith("/") || rootParts.length !== 1 || !allowedFolders.has(rootParts[0]!)) throw elsewhere();
+    if (appParts.length === 2 && appParts[0] === rootParts[0]) {
+      parts = appParts;
+    } else if (appParts.length === 1) {
+      parts = [rootParts[0]!, appParts[0]!];
+    } else {
+      throw elsewhere();
+    }
+  }
   const last = parts[parts.length - 1]!;
   // A Mac may answer a name decomposed (NFD) that this machine spelled composed: the same name.
   if (!/\.app$/i.test(last) || last.normalize("NFC") !== bundleName.normalize("NFC")) {
     throw new CloudPhoneError(`The cloud iPhone found ${last} instead of ${bundleName}, so it wasn't installed.`, "fetch_failed");
   }
-  return `/${parts.join("/")}`;
+  return isAbsoluteRoot ? `/${parts.join("/")}` : parts.join("/");
 }
 
 /** That folder in the phone's unpacked copy. */
@@ -893,11 +911,13 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
 
   /**
    * Fast Path A: `/sync/git` when `root` is on a clean pushed commit at a
-   * public GitHub/GitLab/Bitbucket remote (zero archive upload). Returns the
+   * public GitHub/GitLab/Bitbucket remote (zero archive upload). The phone
+   * checks out the whole commit, so the whole project is compared, never a
+   * narrowed list, and its workspace is the checkout's own. Returns the
    * workspace root on success, or null to fall back cleanly (e.g. private repo
    * or checkout became dirty/moved during phone boot).
    */
-  async function tryGitSync(phone: CloudPhoneHeld, root: string, _preEnumerated?: ProjectFiles, prefetch?: CloudPhoneNomacPrefetch): Promise<string | null> {
+  async function tryGitSync(phone: CloudPhoneHeld, root: string, prefetch?: CloudPhoneNomacPrefetch): Promise<string | null> {
     let remote: { url: string; ref: string } | null;
     if (prefetch) {
       const prefetched = await prefetch.gitRemote();
@@ -938,7 +958,8 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
    * packing & uploading full project tarballs on repeat `app_run` / `tests_run`.
    * Returns workspace root on success, or null (unsupported, or a file changed meanwhile) so caller falls back.
    */
-  async function tryDeltaSync(phone: CloudPhoneHeld, root: string, _preEnumerated?: ProjectFiles, prefetch?: CloudPhoneNomacPrefetch): Promise<string | null> {
+  async function tryDeltaSync(phone: CloudPhoneHeld, root: string, input: CloudPhoneRunInput): Promise<string | null> {
+    const { scopedSync, nomacPrefetch: prefetch } = input;
     let plan: Awaited<ReturnType<typeof prepareNomacDeltaSync>> | null = null;
     if (prefetch) {
       const prefetched = await prefetch.deltaPlan();
@@ -954,7 +975,7 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
       }
     }
     if (!plan) {
-      plan = await prepareNomacDeltaSync(root).catch((error: unknown) => {
+      plan = await prepareNomacDeltaSync(root, undefined, undefined, scopedSync).catch((error: unknown) => {
         ctx.logger?.warn?.("cloud_phone.nomac_sync_delta_prepare_failed", { error: error instanceof Error ? error.message : String(error) });
         return null;
       });
@@ -1055,6 +1076,7 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
       if (placed.status !== 200) throw failureOf(placed, "Applying synced project files");
       if (placed.body?.state === "done" && typeof placed.body.root === "string") {
         ctx.logger?.info?.("cloud_phone.nomac_sync_delta", { files: plan.entries.length, sent: missing.length });
+        input.synced = { files: plan.entries.length, bytes: plan.entries.reduce((sum, entry) => sum + entry.size, 0) };
         return placed.body.root;
       }
       if (placed.body?.state !== "running") throw new CloudPhoneError(`Syncing the project failed: ${why}.`, "fetch_failed");
@@ -1066,9 +1088,11 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
   /** Syncs the project using `/sync/git` -> incremental delta sync -> lazy full tarball fallback. */
   async function syncProject(phone: CloudPhoneHeld, input: CloudPhoneRunInput): Promise<string> {
     if (input.root) {
-      const gitRoot = await tryGitSync(phone, input.root, input.projectFiles, input.nomacPrefetch);
+      const gitRoot = await tryGitSync(phone, input.root, input.nomacPrefetch);
+      input.checkedOut = gitRoot !== null;
+      input.synced = undefined;
       if (gitRoot) return gitRoot;
-      const deltaRoot = await tryDeltaSync(phone, input.root, input.projectFiles, input.nomacPrefetch);
+      const deltaRoot = await tryDeltaSync(phone, input.root, input);
       if (deltaRoot) return deltaRoot;
     }
     return (await uploadPacked(phone, await resolvePackedProject(input.project), input.name, "the project")).root;
@@ -1139,16 +1163,16 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
       if ((state === undefined || state === "done") && typeof body?.root === "string") {
         const rawRoot = body.root;
         const rootParts = rawRoot.split("/").filter((part) => part && part !== ".");
-        if (
-          !rawRoot.startsWith("/")
-          || rawRoot.includes("\0")
-          || /\\/.test(rawRoot)
-          || rootParts.includes("..")
-          || !nomacUnpackFolders(folder).has(rootParts[rootParts.length - 1] ?? "")
-        ) {
+        const isAbsoluteRoot = rawRoot.startsWith("/");
+        const validRoot = !rawRoot.includes("\0")
+          && !/\\/.test(rawRoot)
+          && rootParts.length > 0
+          && !rootParts.includes("..")
+          && (isAbsoluteRoot ? nomacUnpackFolders(folder).has(rootParts[rootParts.length - 1] ?? "") : rootParts.length === 1 && nomacUnpackFolders(folder).has(rootParts[0]!));
+        if (!validRoot) {
           throw new CloudPhoneError("The cloud iPhone returned an invalid path for the StoreKit configuration.", "fetch_failed");
         }
-        return `/${rootParts.join("/")}/${memberName}`;
+        return `${isAbsoluteRoot ? "/" : ""}${rootParts.join("/")}/${memberName}`;
       }
       if (state !== undefined && state !== "running" && state !== "queued" && state !== "pending") {
         throw new CloudPhoneError(

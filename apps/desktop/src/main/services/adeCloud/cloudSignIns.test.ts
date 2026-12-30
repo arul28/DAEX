@@ -77,21 +77,33 @@ describe("applyCloudSignIns", () => {
     ["no OpenAI key", { ADE_HOST_INSTANCE_ID: "cloud:box1" }, "no_key"],
   ] as const)("writes no Codex sign-in on %s", (_label, env, result) => {
     const homeDir = home();
-    expect(applyCloudSignIns({ env: { ...env, HOME: homeDir }, homeDir })).toBe(result);
+    expect(applyCloudSignIns({ env: { ...env, HOME: homeDir } })).toBe(result);
     expect(fs.existsSync(authFile(homeDir))).toBe(false);
   });
 
-  it("writes Codex's API-key sign-in once on a box, private, and never over one already there", () => {
+  it("retires native Cloud provisioning keys before launch without creating or changing a Codex login", () => {
     const homeDir = home();
-    const env = { ADE_HOST_INSTANCE_ID: "cloud:box1", OPENAI_API_KEY: " openai-test-value ", HOME: homeDir };
-    expect(applyCloudSignIns({ env, homeDir })).toBe("wrote_codex_auth");
-    expect(JSON.parse(fs.readFileSync(authFile(homeDir), "utf8"))).toEqual({ auth_mode: "apikey", OPENAI_API_KEY: "openai-test-value" });
-    if (process.platform !== "win32") expect(fs.statSync(authFile(homeDir)).mode & 0o777).toBe(0o600);
-
-    // A sign-in made on the machine since then is the person's, and it wins.
-    fs.writeFileSync(authFile(homeDir), "{\"auth_mode\":\"chatgpt\"}\n");
-    expect(applyCloudSignIns({ env: { ...env, OPENAI_API_KEY: "another-test-value" }, homeDir })).toBe("kept_existing");
-    expect(fs.readFileSync(authFile(homeDir), "utf8")).toBe("{\"auth_mode\":\"chatgpt\"}\n");
+    const env = { ADE_HOST_INSTANCE_ID: "cloud:box1", OPENAI_API_KEY: "old-key", CODEX_API_KEY: "old-codex", ANTHROPIC_API_KEY: "old-claude", ANTHROPIC_AUTH_TOKEN: "old-token", ANTHROPIC_BASE_URL: "https://api.anthropic.com", GEMINI_API_KEY: "old-gemini", HOME: homeDir };
+    expect(applyCloudSignIns({ env })).toBe("retired");
+    expect(env.OPENAI_API_KEY).toBeUndefined();
+    expect(env.GEMINI_API_KEY).toBeUndefined();
+    expect(env.CODEX_API_KEY).toBeUndefined();
+    expect(env.ANTHROPIC_API_KEY).toBeUndefined();
+    expect(env.ANTHROPIC_AUTH_TOKEN).toBeUndefined();
+    const gateway = { HOME: homeDir, ADE_HOST_INSTANCE_ID: "cloud:box1", ANTHROPIC_AUTH_TOKEN: "gateway",
+      ANTHROPIC_BASE_URL: "https://anthropic.example.invalid", OPENAI_BASE_URL: "https://gateway.example.invalid", OPENAI_API_KEY: "custom" };
+    applyCloudSignIns({ env: gateway });
+    expect(gateway.ANTHROPIC_AUTH_TOKEN).toBe("gateway");
+    expect(gateway.OPENAI_API_KEY).toBe("custom");
+    expect(fs.existsSync(authFile(homeDir))).toBe(false);
+    fs.mkdirSync(path.dirname(authFile(homeDir)), { recursive: true });
+    const login = JSON.stringify({ auth_mode: "chatgpt" });
+    fs.writeFileSync(authFile(homeDir), login);
+    applyCloudSignIns({ env: { ...env, OPENAI_API_KEY: "another-test-value" } });
+    expect(fs.readFileSync(authFile(homeDir), "utf8")).toBe(login);
+    const personal = { OPENAI_API_KEY: "local", GEMINI_API_KEY: "other" };
+    applyCloudSignIns({ env: personal });
+    expect(personal).toEqual({ OPENAI_API_KEY: "local", GEMINI_API_KEY: "other" });
   });
 });
 

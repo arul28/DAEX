@@ -12,6 +12,7 @@ import { MachineNotFoundError } from "../account/machineBridge";
 import {
   childWakeToken,
   configureExternalChatStore,
+  externalChatContext,
   isChildCardNotWaitingError,
   movedChatOfDeletedCopy,
   rememberChildWakeToken,
@@ -26,6 +27,7 @@ import { resolveAdeLayout } from "../../../../desktop/src/shared/adeLayout";
 
 function fakeRuntime(ids: string[], deliver: () => Promise<string> = async () => "delivered") {
   const chats = {
+    isUnattendedCaller: vi.fn(() => false),
     deliverExternalChildCompletion: vi.fn(deliver),
     noteExternalParentUnreachable: vi.fn(),
     noteForwardUndelivered: vi.fn(),
@@ -33,6 +35,7 @@ function fakeRuntime(ids: string[], deliver: () => Promise<string> = async () =>
     respondToInput: vi.fn(async () => undefined),
   };
   const runtime = {
+    sessionService: { get: () => null },
     agentChatService: {
       permissionLevelOf: (id: string) => (ids.includes(id) ? "full-auto" : null),
       ...chats,
@@ -128,12 +131,9 @@ describe("cross-scope chat wakes", () => {
     expect(service.router.route(wake("deleted-parent"))).toBe(false);
     expect(scopeGet).not.toHaveBeenCalled();
 
-    rememberExternalChat("personal-parent", {
-      scope: { kind: "personal" },
-      machineKey: null,
-      machineName: null,
-      permissionLevel: "full-auto",
-    });
+    personal.chats.isUnattendedCaller.mockReturnValue(true);
+    await service.rememberLocalCaller("personal-parent", { kind: "project", projectId: "project-b" });
+    expect(externalChatContext("personal-parent")).toMatchObject({ inheritedUnattended: true, permissionLevel: "full-auto" });
     expect(service.router.route(wake("personal-parent"))).toBe(true);
     await service.pump();
 

@@ -41,9 +41,11 @@ import fs from "node:fs";
 import path from "node:path";
 
 import type { ProviderLoginProvider } from "../../../shared/types/providerLogins";
-import { ANTIGRAVITY_TOKEN_FILE, ANTIGRAVITY_TOKEN_FILES, antigravityCliDir, probeAntigravityKeyringStatus } from "../ai/antigravityAuth";
+import { isAtOwnPlace } from "../../../shared/adeDirNames";
+import { ANTIGRAVITY_TOKEN_FILE, ANTIGRAVITY_TOKEN_FILES, antigravityCliDir, inspectAntigravityCredentials, storedAntigravityGeminiKey } from "../ai/antigravityAuth";
 import { writeFileAtomic } from "../state/durableFile";
 import { captureError } from "../../../shared/sentry/capture";
+import { pathsEqual } from "../shared/pathCompare";
 import { isRecord } from "../shared/utils";
 import { isDetachedOpenCodeCredential, readOpenCodeCarryMark, readOpenCodeCredentialValue, type OpenCodeCarryCredential } from "../opencode/openCodeCredentials";
 import {
@@ -58,7 +60,6 @@ import {
   type CarryContext,
   type ParsedLogin,
 } from "./providerLoginCarry";
-import { isRetiredProxyAuth } from "../../../shared/types/subscriptionProxy";
 import { carriedFileBytes, loginContentHash, shortHash } from "./providerLoginPayload";
 
 export type AppliedFile = { abs: string; hash: string };
@@ -642,11 +643,6 @@ export async function applySignIn(want: ApplySignIn, previous: AppliedEntry | nu
       if (!dir) return { ok: false, reason: "refused_path" };
       const abs = path.join(dir, ...file.rel.split("/"));
       let bytes = carriedFileBytes(file);
-      if (want.provider === "proxy") {
-        // Legacy proxy bundles can predate the per-computer login rule.
-        const auth = JSON.parse(bytes.toString("utf8")) as unknown;
-        if (!isRecord(auth) || isRetiredProxyAuth(auth)) continue;
-      }
       if (want.provider === "qwen" && file.rel === "settings.json") {
         // Only the auth part goes in; the rest of the person's settings here stay.
         const source = readJsonObject(abs);
@@ -831,11 +827,6 @@ export async function writeBackSignIn(back: WriteBack, ctx: CarryContext): Promi
   return { ok: true, loginHashes: readBackLoginHashes(back.provider, back.provider === "pi" ? back.slot : null, ctx) };
 }
 
-/** The Codex `auth.json` a saved OpenAI key becomes, in the shape `codex login --with-api-key` writes. */
-function codexKeyFileBytes(token: string): Buffer {
-  return encodeJson({ auth_mode: "apikey", OPENAI_API_KEY: token });
-}
-
 /** Refuse redirected settings paths, including a symlinked .gemini directory. */
 function safeAntigravitySettings(dir: string): string | null {
   const file = path.join(dir, "settings.json");
@@ -846,81 +837,21 @@ function safeAntigravitySettings(dir: string): string | null {
   return file;
 }
 
-/**
- * A Cloud Gemini key stays in the environment. Select it only in the absence
- * of a native Google login, even when the last pass already selected the key.
- * null means the computer's own sign-in wins.
- */
-export async function applyAntigravityKey(
-  source: string, token: string, ctx: CarryContext, previous: AppliedEntry | null, now: number,
-): Promise<ApplyResult | null> {
-  if (!ctx.cloudComputer || source !== "key:antigravity") return { ok: false, reason: "refused_path" };
-  const dir = antigravityCliDir(ctx.homeDir);
-  const status = await probeAntigravityKeyringStatus(ctx.env, ctx.platform, { freshAbsence: true });
-  if (status === "present") return null;
-  try {
-    const file = safeAntigravitySettings(dir);
-    if (!file) return { ok: false, reason: "refused_path" };
-    if (ANTIGRAVITY_TOKEN_FILES.some(name => fs.lstatSync(path.join(dir, name), { throwIfNoEntry: false }))) return null;
-    const current = readJsonObject(file);
-    if (current === "unreadable") return { ok: false, reason: "unreadable_target" };
-    const settings = current === "missing" ? {} : current;
-    if (settings.auth !== undefined && !isRecord(settings.auth)) return { ok: false, reason: "unreadable_target" };
-    const auth = settings.auth ?? {};
-    const type = auth.type;
-    // A timed-out probe proves neither presence nor absence. Keep an existing
-    // selection, but never install a new one over an unknown Google sign-in.
-    if (status === "unreadable" && (previous?.source !== source || type !== "gemini-api-key")) return null;
-    const contentHash = shortHash(token);
-    let mark = previous?.source === source && previous.antigravity?.path === file ? previous.antigravity : undefined;
-    if (type === "gemini-api-key") {
-      // A pre-existing selector belongs to the user. Never claim it on removal.
-      if (previous?.source === source && previous.contentHash === contentHash) return { ok: true, entry: previous };
-    } else {
-      if (type !== undefined && type !== "oauth-personal" && type !== "oauth-business") return null;
-      mark = { path: file, previousType: type, createdAuth: !settings.auth };
-      // Keep type before nested settings for agy's in-place switch back to Google.
-      const { type: _previous, ...rest } = auth;
-      writePrivateFileAtomic(file, encodeJson({ ...settings, auth: { type: "gemini-api-key", ...rest } }));
-    }
-    return { ok: true, entry: {
-      provider: "antigravity", source, contentHash, accessOnly: false, renewalSafe: true,
-      files: [], loginHashes: [], appliedAt: now, ...(mark ? { antigravity: mark } : {}),
-    } };
-  } catch (error) {
-    return { ok: false, reason: "write_failed", code: (error as NodeJS.ErrnoException)?.code ?? null };
-  }
-}
-
-export function applyCodexKey(source: string, token: string, ctx: CarryContext, previous: AppliedEntry | null, now: number): ApplyResult {
-  const abs = path.join(carryRootDir("codexHome", ctx)!, "auth.json");
-  // Codex no longer has a capture probe. A native sign-in or a file changed
-  // since the last key write belongs to the user and must survive key sync.
-  const current = readBytesChecked(abs);
-  if (current === "unreadable" || (current !== "missing"
-    && !previous?.files.some((file) => file.abs === abs && file.hash === shortHash(current)))) {
-    return { ok: false, reason: "unreadable_target" };
-  }
-  const bytes = codexKeyFileBytes(token);
-  try {
-    writePrivateFileAtomic(abs, bytes);
-  } catch (error) {
-    return { ok: false, reason: "write_failed", code: (error as NodeJS.ErrnoException)?.code ?? null };
-  }
-  for (const old of previous?.files ?? []) if (old.abs !== abs) removeIfOurs(old);
-  return {
-    ok: true,
-    entry: {
-      provider: "codex",
-      source,
-      contentHash: shortHash(token),
-      accessOnly: false,
-      renewalSafe: true,
-      files: [{ abs, hash: shortHash(bytes) }],
-      loginHashes: [],
-      appliedAt: now,
-    },
-  };
+/** Select a per-chat Gemini route without changing the machine's agy login. */
+export async function prepareAntigravityNewChat(explicit = false): Promise<boolean> {
+  if (!storedAntigravityGeminiKey()) return false;
+  const { getApiCredentialSummary } = await import("../ai/apiKeyStore");
+  const key = getApiCredentialSummary("antigravity-gemini");
+  if (key?.rejectedAt || (!explicit && key?.useWhenSignedOut === false)) return false;
+  if (explicit) return true;
+  const state = await inspectAntigravityCredentials();
+  if (state.method !== null || state.effectiveMethod !== "gemini-api-key") return false;
+  const dir = antigravityCliDir();
+  const file = safeAntigravitySettings(dir);
+  if (!file || ANTIGRAVITY_TOKEN_FILES.some(name => fs.lstatSync(path.join(dir, name), { throwIfNoEntry: false }))) return false;
+  const current = readJsonObject(file);
+  return current === "missing" || (current !== "unreadable" && !current.modelProvider
+    && (current.auth === undefined || (isRecord(current.auth) && current.auth.type == null)));
 }
 
 /** The model a saved Qwen key (a DashScope key) signs in to, as Qwen's own docs set it up. */
@@ -977,12 +908,78 @@ export function applyQwenKey(source: string, token: string, ctx: CarryContext, p
   };
 }
 
+const PROXY_RETIRED_AUTH_FILE = /^[A-Za-z0-9._-]+\.json$/;
+const PROXY_RETIRED_BORROWED_PREFIX = "ade-borrow-";
+
+function directRetiredProxyFileName(resolvedDir: string, realDir: string, fileAbs: string): string | null {
+  const resolvedFile = path.resolve(fileAbs);
+  const dir = path.dirname(resolvedFile);
+  const name = path.basename(resolvedFile);
+  if (
+    !name
+    || !PROXY_RETIRED_AUTH_FILE.test(name)
+    || name.toLowerCase().startsWith(PROXY_RETIRED_BORROWED_PREFIX)
+  ) {
+    return null;
+  }
+  if (pathsEqual(dir, resolvedDir) || pathsEqual(dir, realDir)) return name;
+  // Legacy entries recorded before the ~/.ade -> ~/.daex home rename point
+  // through the .ade link to the same verified proxy/auth folder.
+  try {
+    if (pathsEqual(fs.realpathSync.native(dir), realDir)) return name;
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 /**
  * Take one applied sign-in away: each file only while it is still the one
  * ADE wrote; Pi's entry only while it is unchanged; Kimi's section only when
  * ADE wrote it; Qwen's auth part only while it is unchanged.
  */
-export async function removeApplied(entry: AppliedEntry, homeDir?: string): Promise<{ kept: number }> {
+export async function removeApplied(entry: AppliedEntry, homeDir?: string, adeDir?: string): Promise<{ kept: number }> {
+  if (entry.provider === "proxy") {
+    if (!adeDir || !entry.source.startsWith("proxy/") || !entry.files.length) return { kept: 0 };
+    const proxyDir = path.join(adeDir, "proxy");
+    const proxyAuthDir = path.join(proxyDir, "auth");
+    for (const part of [proxyDir, proxyAuthDir]) {
+      const stat = fs.lstatSync(part, { throwIfNoEntry: false });
+      if (!stat) return { kept: 0 };
+      if (!stat.isDirectory()) return { kept: entry.files.length };
+    }
+    if (!isAtOwnPlace(adeDir, proxyAuthDir)) return { kept: entry.files.length };
+    const resolvedDir = path.resolve(proxyAuthDir);
+    const realDir = fs.realpathSync.native(proxyAuthDir);
+    let kept = 0;
+    const taken: Array<{ abs: string; bytes: Buffer }> = [];
+    try {
+      for (const file of entry.files) {
+        const name = directRetiredProxyFileName(resolvedDir, realDir, file.abs);
+        if (!name) {
+          kept += 1;
+          continue;
+        }
+        const target = path.join(realDir, name);
+        const stat = fs.lstatSync(target, { throwIfNoEntry: false });
+        if (!stat) continue;
+        if (!stat.isFile()) {
+          kept += 1;
+          continue;
+        }
+        const bytes = readBytesChecked(target);
+        if (bytes === "missing") continue;
+        if (bytes === "unreadable") throw Object.assign(new Error("Login file is unreadable."), { code: "EBUSY" });
+        const result = removeIfOurs({ abs: target, hash: file.hash }, bytes);
+        if (result === "changed") kept += 1;
+        if (result === "removed") taken.push({ abs: target, bytes });
+      }
+    } catch (error) {
+      for (const { abs, bytes } of taken) writePrivateFileAtomic(abs, bytes);
+      throw error;
+    }
+    return { kept };
+  }
   if (entry.provider === "antigravity") {
     if (entry.source === "key:antigravity") {
       const mark = entry.antigravity;
@@ -1106,7 +1103,7 @@ export async function removeWholeLogin(entry: AppliedEntry): Promise<{ kept: num
  * rules manage it from now on (a key removed from the account leaves). Null
  * when the file is not that file.
  */
-export function adoptOldCodexKeyFile(bootKey: string, ctx: CarryContext, now: number): AppliedEntry | null {
+export function adoptOldCodexKeyFile(bootKeyHash: string, ctx: CarryContext, now: number): AppliedEntry | null {
   const abs = path.join(carryRootDir("codexHome", ctx)!, "auth.json");
   const bytes = readBytes(abs);
   if (!bytes) return null;
@@ -1116,11 +1113,12 @@ export function adoptOldCodexKeyFile(bootKey: string, ctx: CarryContext, now: nu
   } catch {
     return null;
   }
-  if (!isRecord(parsed) || parsed.auth_mode !== "apikey" || parsed.OPENAI_API_KEY !== bootKey) return null;
+  if (!isRecord(parsed) || parsed.auth_mode !== "apikey" || typeof parsed.OPENAI_API_KEY !== "string"
+    || Object.keys(parsed).length !== 2 || shortHash(parsed.OPENAI_API_KEY) !== bootKeyHash) return null;
   return {
     provider: "codex",
     source: "key:codex",
-    contentHash: shortHash(bootKey),
+    contentHash: bootKeyHash,
     accessOnly: false,
     renewalSafe: true,
     files: [{ abs, hash: shortHash(bytes) }],

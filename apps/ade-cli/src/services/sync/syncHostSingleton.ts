@@ -125,6 +125,16 @@ export function isSyncHostLeaseHeld(ownerId: string): boolean {
   return heldLeaseIds.has(ownerId);
 }
 
+/** A project can take over the same lock while a projectless start is probing. */
+export function hasOtherSyncHostLease(ownerId: string): boolean {
+  const current = heldLeases.get(ownerId);
+  if (!current) return false;
+  for (const lease of heldLeases.values()) {
+    if (lease !== current && lease.lockPath === current.lockPath) return true;
+  }
+  return false;
+}
+
 /** True when this process holds the machine-wide sync host lease. */
 export function holdsSyncHostSingleton(): boolean {
   return heldLeaseIds.size > 0;
@@ -768,17 +778,21 @@ function darwinSyncHostOwners(
 
 /**
  * `scanNativeSyncHostListeners` on macOS with `lsof` and `ps` run through
- * `runProbe`, so neither holds the caller's thread. A failed or timed-out
- * probe reads its partial output, as `defaultScanText` does.
+ * `runProbe`, so neither holds the caller's thread. Keep complete rows
+ * even when a probe times out.
  */
-async function scanDarwinSyncHostListenersAsync(runProbe: SyncHostProbeRunner): Promise<SyncHostSingletonOwner[]> {
+async function scanDarwinSyncHostListenersAsync(runProbe: SyncHostProbeRunner, signal?: AbortSignal): Promise<SyncHostSingletonOwner[]> {
   const lsof = await runProbe("lsof", DARWIN_LISTENER_LSOF_ARGS, 2_000, 4 * 1024 * 1024).catch(() => ({ stdout: "", failed: true }));
+  signal?.throwIfAborted();
   const listeners = darwinListenersFromLsof(lsof.stdout);
   const psArgs = psCommandLineArgs(listeners.map((listener) => listener.pid));
   const ps = psArgs
     ? await runProbe("ps", psArgs, 2_000, 4 * 1024 * 1024).catch(() => ({ stdout: "", failed: true }))
     : null;
-  return darwinSyncHostOwners(listeners, ps ? parsePsCommandLines(ps.stdout) : new Map());
+  // A failed ps can stop mid-command. Let lsof identify that process by
+  // name instead of treating a command prefix as evidence against it.
+  const commands = ps?.failed ? ps.stdout.slice(0, ps.stdout.lastIndexOf("\n") + 1) : ps?.stdout ?? "";
+  return darwinSyncHostOwners(listeners, parsePsCommandLines(commands));
 }
 
 function activeLockConflict(
@@ -844,7 +858,7 @@ export function detectSyncHostSingletonConflict(
   return listener ? { reason: "listener", owner: listener } : null;
 }
 
-/** Runs one short Windows probe and reports whether it finished cleanly. */
+/** Runs one native probe and reports whether it finished cleanly. */
 export type SyncHostProbeRunner = (
   command: string,
   args: string[],
@@ -1119,14 +1133,28 @@ function execFileText(
  * synchronously they froze the brain for 2-5 s around every start. Here they
  * run as child processes the event loop does not wait on, with the same
  * command lines and budgets, and their answers feed the same synchronous lock
- * logic, so the verdicts do not change. Elsewhere, and whenever a caller
- * injects its own probes, this is `acquireSyncHostSingleton`.
+ * logic, so the verdicts do not change. On macOS only the listener scan
+ * runs asynchronously. The lock and process identity checks stay synchronous.
  */
 export async function acquireSyncHostSingletonAsync(
   args: { port?: number | null; projectRoot?: string | null },
   deps: SyncHostSingletonDeps = {},
+  options: { runProbe?: SyncHostProbeRunner; signal?: AbortSignal } = {},
 ): Promise<SyncHostSingletonLease> {
+  options.signal?.throwIfAborted();
   const platform = deps.platform ?? process.platform;
+  const scanEnabled = !isTestProcess() || (
+    process.env.ADE_SYNC_HOST_SINGLETON_TEST_MODE === "1" && process.env.ADE_SYNC_HOST_LEGACY_SCAN === "1"
+  );
+  if (platform === "darwin" && scanEnabled && !deps.skipListenerScan
+    && !deps.scanListeners && !deps.scanListenersReadText && !isDevTestMachineProcess()) {
+    // Reject an existing owner before starting lsof. Acquisition checks the
+    // lock again in case another brain took it while lsof or ps was running.
+    assertNoSyncHostSingletonConflict({ ...deps, skipListenerScan: true });
+    const listeners = await scanDarwinSyncHostListenersAsync(options.runProbe ?? execFileText, options.signal);
+    options.signal?.throwIfAborted();
+    return acquireSyncHostSingleton(args, { ...deps, scanListeners: () => listeners });
+  }
   const injected = Boolean(
     deps.processMatchesOwner || deps.scanListeners || deps.scanListenersReadText || deps.readOwnProcessStartTimeMs,
   );
@@ -1155,6 +1183,7 @@ export async function acquireSyncHostSingletonAsync(
       ),
     execFileText(powershell, windowsOwnStartTimeArgs(), WINDOWS_OWN_START_TIME_TIMEOUT_MS, 16 * 1024),
   ]);
+  options.signal?.throwIfAborted();
   const ownerVerdict = checkOwner && ownerOutput && !ownerOutput.failed
     ? windowsOwnerMatchFromOutput(checkOwner, ownerOutput.stdout)
     : null;

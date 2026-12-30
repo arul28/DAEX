@@ -1,30 +1,34 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
-import { CaretDown, Desktop, SignIn } from "@phosphor-icons/react";
+import { CaretDown, Desktop } from "@phosphor-icons/react";
 import { useSearchParams } from "react-router-dom";
 import { BRAND } from "../../../../shared/brand";
-import type { UsageSnapshot } from "../../../../shared/types";
-import type { AntigravityAuthMethod, AntigravitySignInState } from "../../../../shared/types/config";
+import type { OpenProjectBinding, UsageSnapshot } from "../../../../shared/types";
+import { providerKeyEligible } from "../../../../shared/types/apiCredentials";
 import { isProviderInstanceProvider, providerInstanceHasAccount, type ProviderInstance, type ProviderInstanceProvider } from "../../../../shared/types/providerInstances";
 import { isClaudePassAccountId } from "../../../../shared/types/providerLogins";
+import { whereAllowsMachine } from "../../../../shared/whereScope";
 import { useAccountOwnedDropEpoch } from "../../../state/accountOwnedCaches";
 import { CloudLogo } from "../../remoteTargets/cloudBrand";
 import { AnchoredMenu } from "../../ui/AnchoredMenu";
 import { useMenuKeys } from "../../ui/useMenuKeys";
 import { useSettingsMachines } from "../machines/settingsMachinesContext";
+import { useIntegrationScopes } from "../integrations/useIntegrationScopes";
 import { claudeMachineParam } from "../settingsManifest";
 import { PROVIDER_COMPUTER_PARAM, useSettingsMachineScope } from "../SettingsMachineScope";
-import { ProviderAccountsView, useMachineAccounts } from "./accounts/ProviderAccountsPanel";
+import { MachineAccountsView, useMachineAccounts, useMachineProviderKeys } from "./accounts/ProviderAccountsPanel";
 import { accountSignedOut } from "./accounts/accountPresentation";
+import { AntigravityAccounts, antigravityKeySummary, antigravityLoginSummary } from "./accounts/AntigravityAccounts";
+import { keyChoice } from "./accounts/keyChoice";
+import { useAntigravitySignIn } from "./accounts/useAntigravitySignIn";
 import { subscribeProviderAccounts } from "./accounts/useProviderInstances";
-import { AntigravitySignIn } from "./bodies/AntigravitySignIn";
 import { ComputerFace, ComputerMenuItem } from "./computers/ComputerMenus";
-import { SignOutHere } from "./computers/SignOutHere";
 import { computerLabel, computerRow, type SignInComputer } from "./computers/computerSignInsModel";
 import { useComputerSignIns, type ComputerSignIns } from "./computers/useComputerSignIns";
 import { CloudComputerList, useProviderCloudLanes } from "./cloud/CloudComputerList";
-import { providerDescriptor, providerStatusFor } from "./descriptors";
+import { providerDescriptor } from "./descriptors";
 import { useAddAccountLink, useFocusAccountLink, useReplaceSearch, type ProviderOnComputerView } from "./ProviderDetailPage";
 import { ProviderDetailsBody } from "./ProviderDetails";
+import { KeyPlaceProvider, useAccountProviderKeys, WHOLE_CLOUD_PLACE, type KeyPlace } from "./keys/useAccountProviderKeys";
 import { ProviderLogo3d } from "./ProviderHero";
 import { providerBrand, providerThemeVars } from "./providerBrand";
 import { providerComputerRoute, type MachineFirstSettingsProvider } from "./providerPageModel";
@@ -33,36 +37,39 @@ import type { ProviderDescriptor, ProvidersViewContext } from "./types";
 import "./machineFirst.css";
 
 // The selected computer also has a live usage snapshot. Keep the strip and
-// Status in sync when the poller detects a broken login before the registry.
+// the banner in sync when the poller detects a broken login before the registry.
 const ReportSummary = createContext<((summary: { id: string; text: string } | null) => void) | null>(null);
-
-function canSignOutAntigravity(recordedMethod: AntigravityAuthMethod | null | undefined): boolean {
-  return !recordedMethod || recordedMethod === "oauth-personal" || recordedMethod === "oauth-business";
-}
 
 function machineLogins(provider: ProviderInstanceProvider, instances: readonly ProviderInstance[], snapshot: UsageSnapshot | null) {
   const accounts = instances.filter((entry) => entry.provider === provider && !entry.sameLoginAs
     && !(provider === "claude" && isClaudePassAccountId(entry.id)) && providerInstanceHasAccount(entry));
   const signedIn = accounts.filter((entry) => !accountSignedOut(snapshot, provider, entry)).length;
   const broken = accounts.length - signedIn;
-  // The registry can't tell whether an API key or the environment supplies credentials.
-  const text = signedIn ? `${signedIn} ${signedIn === 1 ? "account" : "accounts"}` : broken ? "Sign-in expired" : "No accounts";
+  const outside = instances.filter((entry) => entry.provider === provider);
+  const text = signedIn ? `${signedIn} ${signedIn === 1 ? "account" : "accounts"}`
+    : outside.some((entry) => entry.apiKeyLogin) ? "API key"
+      : outside.some((entry) => entry.environmentLogin) ? "Signed in"
+        : broken ? "Sign-in expired" : "Not signed in";
   return { signedIn, broken, text };
 }
 
 function computerSummary(provider: MachineFirstSettingsProvider, computer: SignInComputer, signIns: ComputerSignIns) {
   if (!computer.online) return "Offline";
-  if (!isProviderInstanceProvider(provider)) {
-    // Antigravity sign-ins are never carried (`carry === "never"`), so the
-    // account-wide login pass leaves `local.state` as `not_checked`. Avoid
-    // falsely reporting "Online" for signed-out or uninstalled computers;
-    // selecting a computer probes it directly and caches the live summary.
-    return "Select to check";
-  }
   const read = signIns.reads.get(computer.id);
   if (!read || read.state === "loading") return "Checking…";
-  if (read.state !== "ok" || !read.instances) return "Online";
-  return machineLogins(provider, read.instances, null).text;
+  if (read.state !== "ok") return "Unknown";
+  if (isProviderInstanceProvider(provider)) {
+    if (!read.instances) return "Unknown";
+    return machineLogins(provider, read.instances, null).text;
+  }
+  const own = read.status.providers.find((entry) => entry.provider === provider)?.ownLogin;
+  // An older DAEX there does not say.
+  return own ? antigravityLoginSummary({ ...own, accountEmail: own.account }) : "Unknown";
+}
+
+/** Streamer mode hides an email, not a plain word. */
+function SummaryLine({ text }: { text: string }) {
+  return <small title={text.includes("@") ? undefined : text} data-ph-mask={text.includes("@") ? "" : undefined}>{text}</small>;
 }
 
 function ComputerBar({ computers, picked, cloud, onPick, summary, awake, total }: {
@@ -82,7 +89,7 @@ function ComputerBar({ computers, picked, cloud, onPick, summary, awake, total }
       <ComputerFace computer={computer} size={27} />
       <span className="ade-pv-computer-copy">
         <strong data-ph-mask="">{computerLabel(computer)}</strong>
-        <small>{summary(computer)}</small>
+        <SummaryLine text={summary(computer)} />
       </span>
     </>
   );
@@ -99,7 +106,7 @@ function ComputerBar({ computers, picked, cloud, onPick, summary, awake, total }
         <>
           <button type="button" className="ade-pv-computer-picker" ref={anchor} aria-haspopup="menu" aria-expanded={open}
             aria-pressed={!!picked} onClick={() => setOpen(!open)}>
-            {picked ? face(picked) : <><Desktop aria-hidden size={20} /><strong>Choose computer</strong></>}
+            {picked ? face(picked) : <><Desktop aria-hidden size={20} /><strong>Choose a computer</strong></>}
             <CaretDown size={13} />
           </button>
           <AnchoredMenu open={open} anchorRef={anchor} onClose={() => setOpen(false)} placement="bottom-start"
@@ -142,16 +149,6 @@ export function MachineFirstProviderPage({ provider, OnComputer }: { provider: M
   const cloud = view === "cloud";
   const selectedId = view === "machine" ? picked.id : undefined;
   const [summary, setSummary] = useState<{ id: string; text: string } | null>(null);
-  const [cachedSummaries, setCachedSummaries] = useState<ReadonlyMap<string, string>>(() => new Map());
-  useEffect(() => {
-    setCachedSummaries(new Map());
-  }, [epoch, provider]);
-  const reportSummary = useCallback((next: { id: string; text: string } | null) => {
-    setSummary(next);
-    if (next && !isProviderInstanceProvider(provider)) {
-      setCachedSummaries((prev) => (prev.get(next.id) === next.text ? prev : new Map(prev).set(next.id, next.text)));
-    }
-  }, [provider]);
   const machine = machines.find((entry) => entry.machineId === selectedId);
   const signingIn = useHasActiveSignIn(picked?.id);
   const lanes = useProviderCloudLanes(cloud);
@@ -175,12 +172,44 @@ export function MachineFirstProviderPage({ provider, OnComputer }: { provider: M
     for (const name of ["machine", "from", "add", "account"]) next.delete(name);
   });
   const { askAgain, reach } = signIns;
+  const pickedKind = picked?.kind;
+  // Another view shows the last read: a sign-in changed on the open page makes that one old.
+  const readSummary = picked ? computerSummary(provider, picked, signIns) : null;
+  const readSummaryRef = useRef(readSummary);
+  readSummaryRef.current = readSummary;
+  useEffect(() => {
+    if (!summary || multiAccount || readSummaryRef.current === summary.text) return;
+    void askAgain([summary.id]);
+  }, [askAgain, multiAccount, summary]);
   const pinKey = selectedId ? reach(selectedId)?.pin?.key : null;
   useEffect(() => {
-    if (!selectedId || !isProviderInstanceProvider(provider)) return;
+    if (!selectedId) return;
     const target = reach(selectedId);
-    if (target) return subscribeProviderAccounts(target.pin, provider, () => void askAgain([selectedId]));
-  }, [askAgain, pinKey, provider, reach, selectedId]);
+    if (!target) return;
+    const again = () => void askAgain([selectedId]);
+    if (isProviderInstanceProvider(provider)) return subscribeProviderAccounts(target.pin, provider, again);
+    // This computer's own changes are read already (`useComputerSignIns`).
+    return pickedKind === "this" ? undefined : window.ade?.providerLogins?.onChanged?.(again, target.pin);
+  }, [askAgain, pickedKind, pinKey, provider, reach, selectedId]);
+
+  const pickedKey = picked?.machineKey ?? null;
+  const keyPlace = useMemo<KeyPlace>(() => ({ kind: "computer", whereKey: pickedKey }), [pickedKey]);
+  // DAEX Cloud's key belongs to the account: any own computer that is online answers for it.
+  const keyHost = computers.find((computer) => computer.kind === "this") ?? computers.find((computer) => reach(computer.id)) ?? null;
+  const [lanePin, setLanePin] = useState<OpenProjectBinding | null>(null);
+  const onLanePin = useCallback((pin: OpenProjectBinding, connected: boolean) => {
+    setLanePin((current) => (connected ? current ?? pin : current?.key === pin.key ? null : current));
+  }, []);
+  const cloudKeys = useAccountProviderKeys({
+    provider, place: WHOLE_CLOUD_PLACE, enabled: keyHost !== null || cloud,
+    pin: !keyHost ? lanePin : keyHost.kind === "this" ? null : reach(keyHost.id)?.pin ?? null,
+  });
+
+  // Only a key that new chats start on by themselves says how a signed-out computer runs.
+  const keyWhere = cloudKeys.saved && providerKeyEligible(cloudKeys.saved) ? cloudKeys.saved.where : null;
+  const { machines: scopeMachines } = useIntegrationScopes({ enabled: keyWhere !== null });
+  const keyReaches = (machineKey: string | null) => keyWhere !== null && machineKey !== null
+    && whereAllowsMachine(keyWhere, machineKey, false, scopeMachines.some((entry) => entry.key === machineKey && entry.keptSeparate));
 
   const offline = picked && !picked.online && !signingIn
     ? computerRow(provider, picked, { state: "offline" }, signIns.account, signIns.names, Date.now())
@@ -188,7 +217,7 @@ export function MachineFirstProviderPage({ provider, OnComputer }: { provider: M
   const seen = offline?.held.map((entry) => entry.name).filter(Boolean).join(", ");
   return (
     <div id={`ai-provider-${provider}`} className="ade-pv-provider ade-pv-machine" style={providerThemeVars(brand)} key={epoch}>
-      <div className="ade-pv-hero ade-pv-machine-hero" style={brand.banner}>
+      <div className="ade-pv-hero ade-pv-machine-hero" data-shade={brand.banner.backgroundImage ? "text" : undefined} style={brand.banner}>
         <ProviderLogo3d descriptor={descriptor} />
         <div>
           <strong>{descriptor.label}</strong>
@@ -200,14 +229,12 @@ export function MachineFirstProviderPage({ provider, OnComputer }: { provider: M
         summary={(computer) => {
           if (!computer.online) return "Offline";
           if (computer.id === picked?.id && summary?.id === computer.id) return summary.text;
-          if (!multiAccount) {
-            const cached = cachedSummaries.get(computer.id);
-            if (cached) return cached;
-          }
-          return computerSummary(provider, computer, signIns);
+          const text = computerSummary(provider, computer, signIns);
+          // Nobody signed in, but the account's key is for this computer too.
+          return text === "Not signed in" && keyReaches(computer.machineKey) ? "API key" : text;
         }}
-        awake={lanes.awake} total={lanes.rows.length} />
-      {cloud ? <CloudComputerList provider={provider} label={descriptor.label} lanes={lanes} />
+        awake={lanes.awake} total={lanes.computers} />
+      {cloud ? <CloudComputerList provider={provider} label={descriptor.label} lanes={lanes} keys={cloudKeys} onLanePin={onLanePin} />
         : view === "checking" ? <div className="kit-card ade-pv-machine-note">Checking computer…</div>
         : offline ? (
           <div className="kit-card ade-pv-machine-note" data-ph-mask="">
@@ -216,8 +243,10 @@ export function MachineFirstProviderPage({ provider, OnComputer }: { provider: M
             Accounts and settings will be available when this computer is back online.
           </div>
         ) : machine ? (
-          <ReportSummary.Provider value={reportSummary}>
-            <OnComputer key={machine.machineId} providerId={provider} machine={machine} part="machine" />
+          <ReportSummary.Provider value={setSummary}>
+            <KeyPlaceProvider value={keyPlace}>
+              <OnComputer key={machine.machineId} providerId={provider} machine={machine} part="machine" />
+            </KeyPlaceProvider>
           </ReportSummary.Provider>
         ) : <div className="kit-card ade-pv-machine-note">This computer isn’t available. Choose another computer above.</div>}
     </div>
@@ -246,6 +275,7 @@ function MultiAccountMachineProviderBody({
   const accounts = useMachineAccounts(provider);
   // A manual check may have found a changed login. Refresh both the cards and the strip.
   const check = ctx.signInChecks[provider];
+  const keys = useMachineProviderKeys(provider);
   const { reload, announce } = accounts;
   useEffect(() => {
     if (check) {
@@ -256,14 +286,17 @@ function MultiAccountMachineProviderBody({
   const logins = accounts.loading || accounts.bridgeMissing || accounts.error ? null : {
     ...machineLogins(provider, accounts.instances, accounts.snapshot),
     // Claude and Codex can report OAuth even when an environment or saved key supplies access.
-    hasApiKey: provider === "claude" ? ctx.hasKeyFor("anthropic") : ctx.hasKeyFor("openai"),
+    hasApiKey: keys.saved?.here === true || keys.environment.length > 0
+      || accounts.instances.some((entry) => entry.apiKeyLogin)
+      || ctx.hasKeyFor(provider === "claude" ? "anthropic" : "openai"),
   };
   const report = useContext(ReportSummary);
   const { machineId } = useSettingsMachineScope();
-  const availability = ctx.status?.availableProviders?.[provider];
-  const authReady = typeof availability === "boolean" ? availability : availability?.auth?.ready;
-  const summary = logins?.signedIn === 0 && logins.hasApiKey && authReady
-    ? "API key" : logins?.text;
+  const otherKey = keys.environment.length > 0 || accounts.instances.some((entry) => entry.apiKeyLogin);
+  // A saved key that new chats don't start on is not how this computer is signed in.
+  const idleKey = !otherKey && keys.saved?.here === true && !keyChoice(provider, accounts.instances, accounts.settings, keys).inUse ? keys.saved : null;
+  const summary = logins?.signedIn !== 0 || !logins.hasApiKey ? logins?.text
+    : idleKey?.rejectedAt ? "Key rejected" : idleKey && !idleKey.useWhenSignedOut ? logins.text : "API key";
   useEffect(() => {
     if (!summary || !report) return;
     report({ id: machineId, text: summary });
@@ -271,66 +304,50 @@ function MultiAccountMachineProviderBody({
   }, [machineId, report, summary]);
   return (
     <>
-      <ProviderAccountsView provider={provider} providerLabel={descriptor.label} accounts={accounts} machineFirst
-        onSignInChanged={() => void ctx.actions.refreshStatus({ force: true, silent: true, refreshProvider: provider })}
-        onAddOpened={onAddOpened} focusInstanceId={focus?.instanceId} onFocusHandled={focus?.onHandled} />
-      <ProviderDetailsBody descriptor={descriptor} ctx={ctx} machineAccounts={logins} />
+      <ProviderDetailsBody descriptor={descriptor} ctx={ctx} machineAccounts={logins} machineFirst={(
+        <MachineAccountsView provider={provider} providerLabel={descriptor.label} accounts={accounts} keys={keys}
+          onSignInChanged={() => void ctx.actions.refreshStatus({ force: true, silent: true, refreshProvider: provider })}
+          onAddOpened={onAddOpened} focusInstanceId={focus?.instanceId} onFocusHandled={focus?.onHandled} />
+      )} />
     </>
   );
 }
 
 function AntigravityMachineProviderBody({ descriptor, ctx }: { descriptor: ProviderDescriptor; ctx: ProvidersViewContext }) {
-  const status = providerStatusFor(descriptor, ctx);
+  const { refreshStatus, verifySignIn } = ctx.actions;
+  const refresh = useCallback(() => void refreshStatus({ force: true, silent: true, refreshProvider: "antigravity" }), [refreshStatus]);
+  const signIn = useAntigravitySignIn({
+    onFinished: (watched) => {
+      if (watched) void verifySignIn("antigravity");
+      else refresh();
+    },
+  });
+  const keys = useMachineProviderKeys("antigravity");
+  const onAddOpened = useAddAccountLink();
+  const { signIn: start, state, unsupported, recheck } = signIn;
+  useEffect(() => {
+    if (!onAddOpened || !state) return;
+    start("oauth-personal");
+    onAddOpened();
+  }, [onAddOpened, start, state]);
+  // Re-check under Troubleshooting may have found another sign-in.
+  const check = ctx.signInChecks.antigravity;
+  useEffect(() => {
+    if (check) void recheck();
+  }, [check, recheck]);
+
   const report = useContext(ReportSummary);
   const { machineId } = useSettingsMachineScope();
-  const [signInState, setSignInState] = useState<AntigravitySignInState | null>(null);
-  const [signOutGen, setSignOutGen] = useState(0);
-  const summary = status.state === "checking"
-    ? null
-    : status.state === "connected"
-      ? status.account?.trim() || "Signed in"
-      : status.state === "disabled"
-        ? "Disabled"
-        : status.state === "unknown"
-          ? "Unknown"
-          : status.state === "not-installed"
-            ? "Not downloaded"
-            : "Not signed in";
+  // The sign-in only: a download on its way or a fault in Antigravity is the banner's to say.
+  const summary = !state || unsupported ? null : antigravityKeySummary(state, keys.saved) ?? antigravityLoginSummary(state);
   useEffect(() => {
     if (!summary || !report) return;
     report({ id: machineId, text: summary });
     return () => report(null);
   }, [machineId, report, summary]);
-  const signedIn = status.state === "connected";
-  const canSignOut = signedIn
-    && (signInState != null || !window.ade?.ai?.antigravitySignInStatus)
-    && canSignOutAntigravity(signInState?.recordedMethod);
-  const signInTitle = signedIn ? `${descriptor.label} account` : `Sign in to ${descriptor.label}`;
   return (
     <>
-      <section aria-label={signInTitle} data-testid="provider-sign-in" className="kit-card ade-pv-signin">
-        <header className="kit-card-head">
-          <SignIn size={14} />
-          {signInTitle}
-          {canSignOut ? (
-            <span className="ade-pv-accounts-actions">
-              <SignOutHere
-                provider="antigravity"
-                label={descriptor.label}
-                onDone={() => {
-                  setSignInState(null);
-                  setSignOutGen((gen) => gen + 1);
-                  void ctx.actions.refreshStatus({ force: true, silent: true, refreshProvider: "antigravity" });
-                }}
-              />
-            </span>
-          ) : null}
-        </header>
-        <div className="kit-card-body ade-pv-signin-body">
-          <AntigravitySignIn key={signOutGen} ctx={ctx} onStateChange={setSignInState} />
-        </div>
-      </section>
-      <ProviderDetailsBody descriptor={descriptor} ctx={ctx} machineFirst />
+      <ProviderDetailsBody descriptor={descriptor} ctx={ctx} machineFirst={<AntigravityAccounts signIn={signIn} keys={keys} onChanged={refresh} />} />
     </>
   );
 }

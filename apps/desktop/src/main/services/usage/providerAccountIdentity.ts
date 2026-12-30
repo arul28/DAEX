@@ -30,6 +30,8 @@ import { isRecord, safeJsonParse } from "../shared/utils";
 
 /** What a provider's local config says about the signed-in account. */
 export type ProviderAccountIdentity = {
+  /** The native CLI uses a key instead of a ChatGPT account. Never contains the key. */
+  apiKeyLogin?: true;
   email?: string;
   /** Subscription label, e.g. "ChatGPT Pro" / "Claude Max". Absent when unknown. */
   plan?: string;
@@ -230,6 +232,7 @@ export async function readCodexAccount(
     if (!probeNative) return {};
     const account = await readNativeCodexAccount(directory);
     if (!account) return {};
+    if (account.type === "apiKey") return { apiKeyLogin: true };
     const email = normalizeEmail(account.email);
     const plan = formatCodexPlan(account.planType);
     const id = codexWorkspaceId(account);
@@ -237,6 +240,8 @@ export async function readCodexAccount(
   }
   const parsed = await readJsonFile(file);
   if (!parsed) return {};
+  if ((parsed.auth_mode === "apikey" || (parsed.auth_mode == null && !parsed.tokens))
+    && typeof parsed.OPENAI_API_KEY === "string" && parsed.OPENAI_API_KEY.trim()) return { apiKeyLogin: true };
   const tokens = isRecord(parsed.tokens) ? parsed.tokens : parsed;
   const idToken = typeof tokens.id_token === "string" ? tokens.id_token : undefined;
   const claims = decodeJwtClaims(idToken);

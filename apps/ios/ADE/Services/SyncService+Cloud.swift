@@ -1678,7 +1678,15 @@ extension SyncService {
   private func showSavedCloudSessionEdit(accountKey: String, sessionId: String, _ edit: CloudSessionEdit) {
     let settledAt = edit == .settled(true) ? Self.cloudRosterISOFormatter.string(from: Date()) : nil
     if edit.isDelete {
-      let gone = cloudSavedChatFamily(sessionId, chats: cloudSavedChats)
+      // Only hide descendants that actually cascade on the account server:
+      // same machineKey or deleted computers (never protected descendants on other sleeping computers).
+      let liveCloudMachineKeys = Set(cloudServerInstances.compactMap { $0.machineKey?.lowercased() })
+      let gone = cloudSavedChatFamily(
+        sessionId,
+        chats: cloudSavedChats,
+        cascadeMachineKey: accountKey,
+        liveMachineKeys: liveCloudMachineKeys
+      )
       for id in gone { cloudDeletesWaiting[id] = CloudDeleteWaiting(accountKey: accountKey) }
       for id in gone { CloudAtRestStore.shared.updateSession(machineKey: accountKey, sessionId: id) { _ in nil } }
       noteCloudLaneDeleted("", onlyChats: gone)
@@ -3046,16 +3054,39 @@ struct CloudDeleteWaiting: Equatable {
 }
 
 /// A saved chat and every saved subagent below it: a delete takes them all, as on its computer.
-func cloudSavedChatFamily(_ chatId: String, chats: [CloudSavedChatRow]) -> Set<String> {
-  var family: Set<String> = [chatId]
+func cloudSavedChatFamily(
+  _ chatId: String,
+  chats: [CloudSavedChatRow],
+  cascadeMachineKey: String? = nil,
+  liveMachineKeys: Set<String>? = nil
+) -> Set<String> {
+  // Traverse the complete descendant graph first (matching account-directory
+  // `withSubagents`), then omit only descendants protected on other existing
+  // cloud computers so grandchildren back on the deleting or a gone computer
+  // are still included.
+  var allDescendants: Set<String> = [chatId]
   var grew = true
   while grew {
     grew = false
     for row in chats where row.spawnKind == "subagent" || row.spawnKind == "native_subagent" {
-      if let parent = row.parentChatId, family.contains(parent), family.insert(row.chatId).inserted { grew = true }
+      if let parent = row.parentChatId, allDescendants.contains(parent), allDescendants.insert(row.chatId).inserted {
+        grew = true
+      }
     }
   }
-  return family
+  guard let normalizedOrigin = cascadeMachineKey?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+        let liveMachineKeys
+  else {
+    return allDescendants
+  }
+  var unprotectedIds: Set<String> = [chatId]
+  for row in chats where row.chatId != chatId && allDescendants.contains(row.chatId) {
+    let rowMachine = row.machineKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if rowMachine == normalizedOrigin || !liveMachineKeys.contains(rowMachine) {
+      unprotectedIds.insert(row.chatId)
+    }
+  }
+  return unprotectedIds
 }
 
 /// The saved copies of every chat under `chatId` (the chats it started, and

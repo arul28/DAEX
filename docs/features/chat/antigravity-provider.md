@@ -55,9 +55,11 @@ groups on 2026-12-11. Re-verify when the pin moves.
   wrapping agy is not supported on consumer plans; the owner chose to read
   usage anyway (2026-11-30). DAEX runs no `agy models` and never accepts
   Google's terms for the person.
-- **The login is the user's own.** DAEX never passes `--gemini-dir` or
-  `--app-data-dir`; sign-in and conversations are shared with `agy` in a
-  terminal.
+- **Google sign-in is shared with the terminal.** Chats bound to a saved
+  Gemini API key use a private per-chat `--gemini-dir`. Automatic key use on
+  a signed-out new chat leaves the computer’s login and later chats unchanged.
+  DAEX reads that chat’s history and errors there, copies its history on
+  fork, and removes the private directory when the chat is deleted.
 - **Ambient Google keys never pick the account.** Google credential variables
   are stripped; only the recorded method's come back
   (`antigravityCredentialEnv`).
@@ -128,8 +130,10 @@ groups on 2026-12-11. Re-verify when the pin moves.
   `agent-platform`. Unauthenticated `session/new` → `-32000`.
 - `loadSession`; session `resume`, `close`, `load`, `list`,
   `additionalDirectories`, and `fork` (1.5.23+; wired into `chatProviderFork.ts`,
-  `HANDOFF_FORK_PROVIDERS`, and side chats on desktop and iOS). With close,
-  chats in one lane share a process.
+  `HANDOFF_FORK_PROVIDERS`, and side chats on desktop and iOS). Antigravity
+  supports multiple sessions, but ACP shells inherit the process environment.
+  DAEX reserves each chat’s process for that chat so CLI calls keep the
+  correct session ID. Only the same chat can reuse a warm process.
 - Rejoin: DAEX resumes a chat's session with `session/resume`. A session agy
   cannot read answers -32603 "Failed to read session …; retry, or load it with
   session/load" (1.5.19, 1.5.20), so DAEX tries `session/load` once; its
@@ -667,7 +671,7 @@ method this screen or machine cannot finish stays, dimmed, with the reason.
 | Google account on another computer, hosted Web, iOS or DAEX Cloud | The target runs `agy acp --login` (`url_paste` on Cloud). Open the Google link, then paste the code from `https://antigravity.google/oauth-callback` or the callback URL. DAEX validates the link and the pasted value before sending the code to agy. |
 | Gemini Enterprise (`oauth-business`) | Older machines can still offer this method. Version 1.5.30 no longer advertises it. DAEX keeps the recorded account and requires an explicit choice to change methods. Enterprise access through Google sign-in remains unverified. |
 | Gemini API key (`gemini-api-key`) | `GEMINI_API_KEY` from DAEX's key store (slot `antigravity-gemini`), passed only for this method. agy's `modelProvider: "gemini"` setting outranks `auth.type`, so DAEX reads it as this method. |
-| Optional Gemini API key on DAEX Cloud | Save the key under API keys for Cloud. The brain supplies `GEMINI_API_KEY` to agy when there is no native Google login. The key is billed to the Gemini API account. |
+| Optional Gemini API key on DAEX Cloud | Select the key for a chat or enable it as the default for new Cloud chats. DAEX runs those chats with a private `--gemini-dir` and supplies `GEMINI_API_KEY` from the store. Usage is billed to the Gemini API account. |
 | Agent Platform (`agent-platform`) | `GOOGLE_API_KEY` (slot `antigravity-agent-platform`), or ADC variables plus a project and location kept in `<ADE_HOME>/providers/antigravity.json`. |
 
 The link, `state`, code and tokens are never logged.
@@ -677,15 +681,17 @@ The link, `state`, code and tokens are never logged.
 - Each computer keeps its own Google login. DAEX never copies it into the
   account vault or to another computer. Explicit sign-out on that computer
   removes the local login. Cancelling a sign-in leaves existing logins alone.
-- agy uses the OS keyring (service `gemini`, user `antigravity`) or a file
-  under `~/.gemini/antigravity-cli/` on headless hosts. DAEX recognizes
+- agy uses the OS keyring (service `gemini`, user `antigravity-unified` or
+  `antigravity`) or a file under `~/.gemini/antigravity-cli/` on headless
+  hosts. DAEX checks both item names without requesting their contents.
+  An explicit sign-out removes both copies on that computer. DAEX recognizes
   `antigravity-oauth-token` and `antigravity-oauth-token-unified`.
 - agy's `settings.json` takes precedence over `cache/acp-auth-state.json`.
   A Google sign-in switches a stale key method to `oauth-personal`
   (`pointAntigravitySettingsAtGoogle`). An explicit `modelProvider: "gemini"`
-  takes precedence and must be changed by the person. On Cloud,
-  `applyAntigravityKey` can select `gemini-api-key` in `auth.type` without
-  writing the key to disk. Both paths require strict JSON.
+  takes precedence and must be changed by the person. If either setting
+  selects Gemini on a Cloud computer, a terminal or a chat without its own
+  key binding stops before launch. This also applies when resuming a chat.
 
 ### Status and account identity
 

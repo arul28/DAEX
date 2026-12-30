@@ -198,7 +198,7 @@ enum CtoPreviewData {
     )
   }
 
-  /// The models the Brain page's pickers list in the fixture (no machine to ask).
+  /// The models General's pickers list in the fixture (no machine to ask).
   static var modelCatalog: CloudModelCatalog {
     try! JSONDecoder().decode(CloudModelCatalog.self, from: Data(#"""
     {"providers":[

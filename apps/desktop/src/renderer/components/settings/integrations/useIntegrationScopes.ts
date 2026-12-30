@@ -347,6 +347,8 @@ export function useIntegrationScopes(options?: UseIntegrationScopesOptions): Int
       if (seen.has(key)) continue;
       seen.add(key);
       const platform = machinePlatform(m.platform);
+      // Optional: a directory from before this field never sends it.
+      const keptSeparate = (m as AdeAccountMachine & { keptSeparate?: boolean | null }).keptSeparate === true;
       const rawName = m.customName?.trim() || m.name?.trim() || "";
       tagged.push({
         key,
@@ -354,6 +356,7 @@ export function useIntegrationScopes(options?: UseIntegrationScopesOptions): Int
         name: rawName || unnamedComputerLabel(platform),
         platform,
         isThisMachine: Boolean(thisMachineKey && key === thisMachineKey),
+        ...(keptSeparate ? { keptSeparate } : {}),
       });
     }
     // This computer first, then the rest alphabetically, then one logical DAEX Cloud option.

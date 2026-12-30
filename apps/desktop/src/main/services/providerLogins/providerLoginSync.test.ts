@@ -14,6 +14,7 @@ import { loginContentHash, originId, shortHash } from "./providerLoginPayload";
 import { ownLoginCode } from "./removedOwnLogins";
 import { createProviderLoginSync } from "./providerLoginSync";
 import { pickCloudSignIn } from "./providerLoginSyncShared";
+import { applyCloudSignIns } from "../adeCloud/cloudSignInBoot";
 
 // Real files and vault, fake relay. A partial write must never become a cloud sign-in.
 const USER = "user_capture";
@@ -324,27 +325,10 @@ describe("provider login capture: stable reads", () => {
   });
 });
 
-/**
- * T1, the renewal race (P5 step 3a): one account vault, several computers.
- * The owner of a renewing sign-in renews it ahead and pushes it as its owner;
- * a computer that is not the owner never puts its copy over the owner's, even
- * a copy that looks newer and was queued before the owner's renewal; a cloud
- * computer never renews and never names itself owner; and two passes at once
- * on the owner give one renewal. Only a test can line these up in time.
- *
- * Real stores and real files on each computer; one relay fake that keeps the
- * relay's stale-write rule (a write older than the stored row by more than
- * 5 s loses, unless the same device wrote the row). The renewal is a fake
- * CLI that rewrites the login file with a later expiry.
- *
- * Step 3b adds the takeover and the write-back: a cloud computer claims the
- * renewal only past expiry + 60 s while a turn waits, and never holds the
- * turn past 45 s; of two claimants only the claim that stands after the 30 s
- * settle renews; the origin writes the newer copy of its own sign-in back and
- * claims the renewal back after the grace; and a sign-out on the origin
- * during a takeover never comes back. These run on fake timers (the settle
- * and the limits are tens of seconds), with real I/O between the steps.
- */
+// Real stores and files on several computers. The fake relay rejects writes
+// over five seconds stale from a different device. A fake CLI renews the file.
+// Advance fake timers over the 60 s expiry grace, 30 s claimant settlement and
+// 45 s turn limit. Exercise renewal, takeover, write-back and sign-out races.
 describe("provider login renewal: the owner renews, nobody else overwrites", () => {
   let root: string;
 
@@ -465,6 +449,7 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
     const renewCalls: string[] = [];
     const extra = { id: "extra-work", configHome: path.join(home, "extra-work") };
     const extraPath = path.join(extra.configHome, "auth.json");
+    const env: NodeJS.ProcessEnv = { HOME: home };
     const sync = createProviderLoginSync({
       adeDir,
       staticOff: null,
@@ -477,7 +462,7 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
       cloudAccess: opts.cloudAccess ?? (async () => "ready"),
       cloudComputer: opts.cloud,
       logger: { info: () => {}, warn: () => {} },
-      env: { HOME: home },
+      env,
       homeDir: home,
       platform: "linux",
       renewer: {
@@ -512,7 +497,7 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
     };
     const writeCodex = (data: string, file = codexPath) => writeFile(data, file);
     const writeGrok = (data: string, file = grokPath) => writeFile(data, file);
-    return { name, home, adeDir, vault, sync, renewCalls, codexPath, grokPath, writeCodex, writeGrok, extra, extraPath };
+    return { name, home, env, adeDir, vault, sync, renewCalls, codexPath, grokPath, writeCodex, writeGrok, extra, extraPath };
   }
 
   async function syncPasses(computers: Array<Awaited<ReturnType<typeof makeComputer>>>, passes: number) {
@@ -573,11 +558,7 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
     const laptop = await makeComputer("laptop", { relay, device: "device-l", machineKey: "machine-l", cloud: false, now, settings });
     const both = async (passes: number) => {
       for (let pass = 0; pass < passes; pass += 1) {
-        for (const computer of [server, laptop]) {
-          await computer.vault.sync();
-          await computer.sync.pass();
-          await computer.vault.sync();
-        }
+        await syncPasses([server, laptop], 1);
         clock += 61_000;
       }
     };
@@ -602,8 +583,19 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
     await both(2);
     expect([...relay.rows.values()].some((entry) => entry.key.startsWith("grok/") && !entry.deleted)).toBe(false);
   });
+  it.each(["OPENAI_API_KEY", "CODEX_API_KEY", "native", "managed", "OTHER_KEY"])("keeps only the Codex gateway's chosen variable through Cloud sync (%s)", async key => {
+    const cloud = await makeComputer("gateway", { relay: makeRelay(), device: "device", machineKey: "machine", cloud: true });
+    const env = Object.assign(cloud.env, { ADE_HOST_INSTANCE_ID: "cloud:gateway", CODEX_HOME: path.dirname(cloud.codexPath),
+      OPENAI_API_KEY: "openai", CODEX_API_KEY: "codex", OTHER_KEY: "gateway" });
+    const applied = emptyAppliedState(USER);
+    if (key === "managed") applied.env.OPENAI_API_KEY = shortHash("openai");
+    if (key !== "native") cloud.writeCodex(`model_provider="gw"\n[model_providers.gw]\nbase_url="https://gw.example.test"\nenv_key="${key === "managed" ? "OPENAI_API_KEY" : key}"`, path.join(env.CODEX_HOME, "config.toml"));
+    applyCloudSignIns({ env, applied });
+    await syncPasses([cloud], 2);
+    expect([env.OPENAI_API_KEY, env.CODEX_API_KEY, env.OTHER_KEY]).toEqual([key === "OPENAI_API_KEY" ? "openai" : undefined, key === "CODEX_API_KEY" ? "codex" : undefined, "gateway"]);
+  });
 
-  it("never carries Codex subscription logins across computers while still applying saved OpenAI API keys", async () => {
+  it("keeps Codex subscriptions local and does not project saved API keys into Cloud logins", async () => {
     const relay = makeRelay();
     const a = await makeComputer("a", { relay, device: "device-a", machineKey: "machine-a", cloud: false });
     let offline = true;
@@ -612,27 +604,25 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
     const cloud = await makeComputer("cloud", { relay, device: "device-cloud", machineKey: "machine-cloud", cloud: true });
     // An older sync installed these files. Only the unchanged copies may be removed.
     const legacy = codexLogin("legacy", Date.now() + 90 * HOUR, "refresh-legacy");
+    const legacyProxy = JSON.stringify({ access_token: "legacy-proxy-tok", email: "base@example.test" });
+    const proxyFile = (c: typeof b) => path.join(c.adeDir, "proxy", "auth", "legacy-claude.json");
     for (const computer of [b, cloud]) {
       if (computer === cloud) computer.writeCodex(legacy);
+      computer.writeCodex(legacyProxy, proxyFile(computer));
       const state = emptyAppliedState(USER);
-      state.applied.codex = {
-        provider: "codex", source: "codex/123456789abc.base", contentHash: "legacy",
-        accessOnly: true, renewalSafe: true, appliedAt: Date.now(), loginHashes: ["legacy"],
-        files: [{ abs: computer.codexPath, hash: shortHash(legacy) }],
-      };
+      state.applied.codex = { provider: "codex", source: "codex/123456789abc.base", contentHash: "legacy", accessOnly: true, renewalSafe: true, appliedAt: Date.now(), loginHashes: ["legacy"], files: [{ abs: computer.codexPath, hash: shortHash(legacy) }] };
+      state.applied.proxy = { provider: "proxy", source: "proxy/123456789abc.base", contentHash: "legacy-proxy", accessOnly: true, renewalSafe: true, appliedAt: Date.now(), loginHashes: ["legacy-proxy"], files: [{ abs: proxyFile(computer), hash: shortHash(legacyProxy) }] };
       writeAppliedState(computer.adeDir, state);
       computer.writeCodex(legacy, computer.extraPath);
       const localContent = loginContentHash({ files: [{ root: "codexHome", rel: "auth.json", enc: "utf8", data: legacy }] });
-      const legacyMark = {
-        key: "codex/123456789abc/x.work", copy: true, owned: false, off: false,
-        absentSince: null, account: null, accountContent: "legacy", localContent, expiresAt: null,
-      };
+      const legacyMark = { key: "codex/123456789abc/x.work", copy: true, owned: false, off: false, absentSince: null, account: null, accountContent: "legacy", localContent, expiresAt: null };
       writeProviderLoginState(computer.adeDir, { ...emptyState(USER), codexAccounts: { [computer.extra.id]: legacyMark } });
     }
-    // A directory in place of auth.json gives a read failure even as root.
     fs.mkdirSync(b.codexPath, { recursive: true });
     await b.sync.pass();
     expect(readAppliedState(b.adeDir)?.applied.codex?.files[0]?.hash).toBe(shortHash(legacy));
+    expect(fs.existsSync(proxyFile(b))).toBe(false);
+    expect(readAppliedState(b.adeDir)?.applied.proxy).toBeUndefined();
     fs.rmdirSync(b.codexPath);
     b.writeCodex(legacy);
     await b.sync.pass();
@@ -640,18 +630,18 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
     offline = false;
     a.writeCodex(codexLogin("base", Date.now() + 90 * HOUR, "refresh-base", "base@example.test"));
     a.writeCodex(codexLogin("second", Date.now() + 90 * HOUR, "refresh-second", "second@example.test"), a.extraPath);
+    a.writeCodex(legacyProxy, proxyFile(a));
     await syncPasses([a, b, cloud], 2);
-    expect([...relay.rows.values()].some((row) => row.key.startsWith("codex/"))).toBe(false);
+    expect([...relay.rows.values()].some((row) => row.key.startsWith("codex/") || row.key.startsWith("proxy/"))).toBe(false);
     for (const computer of [b, cloud]) {
-      expect([computer.codexPath, computer.extraPath].filter(fs.existsSync)).toEqual([]);
+      expect([computer.codexPath, computer.extraPath, proxyFile(computer)].filter(fs.existsSync)).toEqual([]);
       expect(readAppliedState(computer.adeDir)?.applied.codex).toBeUndefined();
+      expect(readAppliedState(computer.adeDir)?.applied.proxy).toBeUndefined();
     }
 
-    // Legacy vault rows from older clients are never applied to own or Cloud computers.
     relay.rows.set("all|provider_login|codex/123456789abc.base", {
       scope: "all", kind: "provider_login", key: "codex/123456789abc.base", updatedAt: new Date().toISOString(), writerDeviceId: "device-a", refreshOwner: "device-a",
-      value: JSON.stringify({
-        v: 1, provider: "codex", slot: "base", class: "renewing",
+      value: JSON.stringify({ v: 1, provider: "codex", slot: "base", class: "renewing",
         origin: { machineKey: "machine-a", deviceId: "device-a", label: "a", platform: "linux" },
         account: { email: "base@example.test", id: "acct" }, capturedAt: Date.now(), renewedAt: null, expiresAt: Date.now() + 90 * HOUR,
         familyHash: "0123456789abcdef", contentHash: "fedcba9876543210",
@@ -661,21 +651,32 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
     await syncPasses([b, cloud], 2);
     expect([fs.existsSync(b.codexPath), fs.existsSync(cloud.codexPath)]).toEqual([false, false]);
 
-    // Saved OPENAI_API_KEY still applies on DAEX Cloud computers.
-    relay.rows.set("all|integration|cloud-key-codex", {
-      scope: "all", kind: "integration", key: "cloud-key-codex", value: JSON.stringify({ v: 1, token: "sk-proj-cloud-key" }),
-      updatedAt: new Date().toISOString(), writerDeviceId: "device-a", refreshOwner: null,
+    const save = (kind: string, key: string, value: string) => relay.rows.set(`all|${kind}|${key}`, {
+      scope: "all", kind, key, value, updatedAt: new Date().toISOString(), writerDeviceId: "device-a", refreshOwner: null,
     });
+    save("integration", "cloud-key-codex", JSON.stringify({ v: 1, token: "sk-proj-cloud-key" }));
     await syncPasses([cloud, b], 2);
-    expect(JSON.parse(fs.readFileSync(cloud.codexPath, "utf8"))).toMatchObject({ auth_mode: "apikey", OPENAI_API_KEY: "sk-proj-cloud-key" });
+    expect(fs.existsSync(cloud.codexPath)).toBe(false);
     expect(fs.existsSync(b.codexPath)).toBe(false);
     const saved = relay.rows.get("all|integration|cloud-key-codex")!;
-    saved.deleted = true;
-    saved.value = null;
-    saved.updatedAt = new Date(Date.now() + 1_000).toISOString();
+    Object.assign(saved, { deleted: true, value: null, updatedAt: new Date(Date.now() + 1_000).toISOString() });
     await syncPasses([cloud], 2);
     expect(fs.existsSync(cloud.codexPath)).toBe(false);
     expect(readAppliedState(cloud.adeDir)?.env.OPENAI_API_KEY).toBeUndefined();
+    save("provider_api_key", "openai", "rejected-computer-key");
+    save("integration", "native-key-summary-openai", JSON.stringify({ rejectedAt: "2026-12-01" }));
+    save("provider_api_key", "openai#ade-cloud", "separate-cloud-key");
+    await syncPasses([cloud], 2);
+    expect(fs.existsSync(cloud.codexPath)).toBe(false);
+    // Even opting in to a new chat cannot change the CLI's own sign-in.
+    save("integration", "native-key-summary-openai", JSON.stringify({ useForCloudChats: true }));
+    save("provider_api_key", "antigravity-gemini", "test-gemini");
+    const login = codexLogin("mine", Date.now() + 90 * HOUR, "mine-refresh");
+    cloud.writeCodex(login);
+    await syncPasses([cloud], 2);
+    expect(fs.readFileSync(cloud.codexPath, "utf8")).toBe(login);
+    expect(readAppliedState(cloud.adeDir)?.env.OPENAI_API_KEY).toBeUndefined();
+    expect(readAppliedState(cloud.adeDir)?.env.GEMINI_API_KEY).toBeUndefined();
   });
 
   it("keeps the account a computer has when the one it should switch to can't sign in there", async () => {

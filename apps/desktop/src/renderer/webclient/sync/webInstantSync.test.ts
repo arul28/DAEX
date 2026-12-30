@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { OpenProjectBinding, ProjectInfo } from "../../../shared/types";
 import type {
   SyncEnvelope,
@@ -6,7 +6,9 @@ import type {
   SyncRemoteCommandDescriptor,
 } from "../../../shared/types/sync";
 import { createAdeWebAdapter } from "../adapter";
+import { createFederatedWebAdapter } from "../adapter/federated";
 import { stableCacheKey } from "../adapter/infra/cacheKey";
+import { WebMachineSessionManager } from "../workspace/WebMachineSessionManager";
 import {
   AdeSyncClient,
   encodeEnvelopeText,
@@ -1106,6 +1108,323 @@ describe("Web instant sync architecture contracts", () => {
       await vi.advanceTimersByTimeAsync(50);
 
       expect(resumed).not.toHaveBeenCalled();
+      client.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  describe("small image upload", () => {
+    const save = "chat.savePrivateTempAttachment";
+    const legacySave = "chat.saveTempAttachment";
+    const begin = "chat.beginTempFileAttachment";
+    const oldHost = [legacySave, begin, "chat.appendTempFileAttachmentChunk", "chat.finishTempFileAttachment", "chat.abortTempFileAttachment"];
+    const png = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+    type Command = { commandId: string; action: string; projectId: string };
+
+    beforeEach(() => { vi.useFakeTimers(); });
+    afterEach(() => { vi.useRealTimers(); });
+
+    const answered = { path: "/a.png", mimeType: "image/png", byteLength: 8 };
+
+    /** A host that lists `actions`; `answer` returns a save's result, null to lose the reply, or "drop" to lose the socket too. */
+    async function openHost(actions: string[], answer: (nth: number) => object | null | "drop") {
+      let reachable = true;
+      let sockets = 0;
+      const storage = new MemoryStorage();
+      const env = await seedEnvironment(storage, "project-1");
+      const commands: Command[] = [];
+      const client = new AdeSyncClient({
+        storage,
+        document: null,
+        socketFactory: (url) => (sockets += 1, new ScriptedSocket(url, (sock, envelope) => {
+          if (!reachable) return sock.close(1006);
+          if (envelope.type === "hello") {
+            const base = makeHelloOk();
+            const listed = actions.map((action) => ({ action, scope: "project", policy: { viewerAllowed: true } }));
+            sock.serverSend({ type: "hello_ok", requestId: envelope.requestId, payload: {
+              ...base, features: { ...base.features, commandRouting: { supportedActions: actions, actions: listed } },
+            } });
+          } else if (envelope.type === "heartbeat" && (envelope.payload as { kind?: string }).kind === "ping") {
+            sock.serverSend({ type: "heartbeat", payload: { kind: "pong", sentAt: "", dbVersion: 0 } });
+          } else if (envelope.type === "command" && [save, ...oldHost].includes((envelope.payload as Command).action)) {
+            const { commandId, action, projectId } = envelope.payload as Command;
+            commands.push({ commandId, action, projectId });
+            const result = action === save ? answer(commands.length) : undefined;
+            if (result === null) return;
+            if (result === "drop") return sock.close(1006);
+            sock.serverSend({ type: "command_result", requestId: envelope.requestId, payload: result
+              ? { commandId, ok: true, result }
+              : { commandId, ok: false, error: { code: "command_failed", message: "chunked route" } } });
+          }
+        })),
+      });
+      const connecting = client.connect(env.envId, SIGNED_IN_RELAY);
+      await vi.advanceTimersByTimeAsync(10);
+      await connecting;
+      const adapter = createAdeWebAdapter(client);
+      adapter.bindProject(TEST_PROJECT, "project-1");
+      const stage = (bytes: number[], canRetry?: () => boolean, cancelled?: () => boolean, filename = "a.png") => {
+        const result = adapter.ade.agentChat.stageBrowserAttachment!(
+          { file: new File([new Uint8Array(bytes)], filename), filename, canRetry, cancelled }, TEST_PIN,
+        );
+        void result.catch(() => undefined);
+        return result;
+      };
+      return {
+        client, commands, stage,
+        sockets: () => sockets,
+        goOffline: () => { reachable = false; },
+        reconnect: () => { client.disconnect(); return client.connect(env.envId, SIGNED_IN_RELAY); },
+        openAnotherProject: () => adapter.bindProject({ ...TEST_PROJECT, rootPath: "/repos/other" }, "project-2"),
+        close: () => { adapter.dispose(); client.disconnect(); },
+      };
+    }
+
+    it("takes one command, and repeats its id when the reply is lost", async () => {
+      const host = await openHost([save, ...oldHost], (nth) => (nth === 1 ? null : answered));
+      const stored = host.stage(png, () => true);
+      await vi.advanceTimersByTimeAsync(67_000);
+      await expect(stored).resolves.toEqual(answered);
+      expect(host.commands).toHaveLength(2);
+      expect(host.commands[0]).toMatchObject({ action: save, projectId: "project-1" });
+      expect(host.commands[1]).toEqual(host.commands[0]);
+      host.close();
+    });
+
+    it("waits for a dropped link to come back, then repeats the same id once", async () => {
+      const host = await openHost([save, ...oldHost], (nth) => (nth === 1 ? "drop" : answered));
+      // As the composer does: no while its computer reads offline.
+      const stored = host.stage(png, () => host.client.getStatus().readiness === "ready");
+      await vi.advanceTimersByTimeAsync(5_000);
+      await expect(stored).resolves.toEqual(answered);
+      expect(host.commands).toHaveLength(2);
+      expect(host.commands[1]).toEqual(host.commands[0]);
+      expect(host.sockets()).toBe(2);
+      host.close();
+    });
+
+    type Host = Awaited<ReturnType<typeof openHost>>;
+    it.each<[string, (host: Host, page: { cancelled: boolean; canRetry: boolean }) => unknown]>([
+      ["the upload is cancelled", (_host, page) => { page.cancelled = true; }],
+      ["the page no longer allows it", (_host, page) => { page.canRetry = false; }],
+      ["someone disconnects and connects again", (host) => host.reconnect()],
+      ["another project is opened", (host) => host.openAnotherProject()],
+      ["the computer stays away", (host) => host.goOffline()],
+    ])("sends nothing again when, during the wait, %s", async (_case, change) => {
+      const host = await openHost([save, ...oldHost], (nth) => (nth === 1 ? "drop" : answered));
+      const page = { cancelled: false, canRetry: true };
+      let settled = false;
+      const lost = host.stage(png, () => page.canRetry, () => page.cancelled);
+      void lost.catch(() => undefined).then(() => { settled = true; });
+      await vi.advanceTimersByTimeAsync(500);
+      expect(host.commands).toHaveLength(1);
+      void change(host, page);
+      await vi.advanceTimersByTimeAsync(16_000);
+      expect(settled).toBe(true);
+      await expect(lost).rejects.toMatchObject({ code: "connection_lost_outcome_unknown" });
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(host.commands).toHaveLength(1);
+      host.close();
+    });
+
+    it.each([
+      ["the host lists only the older save action", oldHost, png, "a.png"],
+      ["the bytes are not what the name says", [save, ...oldHost], [1, 2, 3], "a.png"],
+      ["the name is only an extension", [save, ...oldHost], png, ".png"],
+    ])("goes in chunks when %s", async (_case, actions, bytes, filename) => {
+      const host = await openHost(actions, () => { throw new Error("The single save ran."); });
+      const chunked = host.stage(bytes, undefined, undefined, filename);
+      await vi.advanceTimersByTimeAsync(10);
+      await expect(chunked).rejects.toThrow("chunked route");
+      expect(host.commands.map(({ action }) => action)).toEqual([begin]);
+      host.close();
+    });
+
+    it.each([[undefined], [7]])("refuses an answer whose stored size is %s", async (byteLength) => {
+      const host = await openHost([save, ...oldHost], () => ({ path: "/a.png", mimeType: "image/png", byteLength }));
+      const short = host.stage(png);
+      await vi.advanceTimersByTimeAsync(10);
+      await expect(short).rejects.toThrow("Incomplete attachment upload.");
+      host.close();
+    });
+
+    it("refuses a command id that is still waiting, and still answers the first caller", async () => {
+      const host = await openHost([save, ...oldHost], (nth) => (nth === 1 ? null : { nth }));
+      const first = host.client.sendCommand(save, {}, { commandId: "same", timeoutMs: 1_000 });
+      const lost = expect(first).rejects.toMatchObject({ code: "timeout" });
+      await expect(host.client.sendCommand(save, {}, { commandId: "same" })).rejects.toMatchObject({ code: "duplicate_command_id" });
+      expect(host.commands).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1_000);
+      await lost;
+      // Settled: the same id may go out again.
+      await expect(host.client.sendCommand(save, {}, { commandId: "same" })).resolves.toEqual({ nth: 2 });
+      host.close();
+    });
+  });
+
+  it("scopes synthetic in-place switch invalidation in federated + standalone adapters without suppressing real, handoff, or reconnect refreshes", async () => {
+    const storage = new MemoryStorage();
+    const env = await seedEnvironment(storage, "project-1");
+    const sent: Array<{ action: string; projectId: string | null }> = [];
+    let sock: ScriptedSocket | null = null;
+    let aiVersion = 1;
+    let openOnReconnect = "project-1";
+    const actions = ["lanes.list", "prs.list", "ai.getStatus"];
+    const features = {
+      ...makeHelloOk().features,
+      projectSwitchInPlaceV1: true,
+      commandRouting: {
+        supportedActions: actions,
+        actions: actions.map((action) => ({
+          action,
+          scope: action === "ai.getStatus" ? ("runtime" as const) : ("project" as const),
+          policy: { viewerAllowed: true },
+        })),
+      },
+    };
+    const p1 = { id: "project-1", displayName: "One", rootPath: "/one", defaultBaseRef: "main", lastOpenedAt: "", laneCount: 1, isCached: true, isOpen: true, isAvailable: true };
+    const p2 = { id: "project-2", displayName: "Two", rootPath: "/two", defaultBaseRef: "main", lastOpenedAt: "", laneCount: 1, isCached: true, isOpen: false, isAvailable: true };
+    const makeProjects = (openId: string) => [p1, p2].map((p) => ({ ...p, isOpen: p.id === openId }));
+    vi.useFakeTimers();
+    try {
+      const client = new AdeSyncClient({
+        storage,
+        document: null,
+        socketFactory: (url) => {
+          const s = new ScriptedSocket(url, (socket, envelope) => {
+            if (envelope.type === "hello") {
+              socket.serverSend({
+                type: "hello_ok",
+                requestId: envelope.requestId,
+                payload: { ...makeHelloOk(), projects: makeProjects(openOnReconnect), features },
+              });
+            } else if (envelope.type === "project_switch_request") {
+              const target = String((envelope.payload as { projectId?: string }).projectId ?? "");
+              const proj = target === "project-2" ? { ...p2, isOpen: true } : { ...p1, isOpen: true };
+              socket.serverSend({ type: "project_switch_result", requestId: envelope.requestId, payload: { ok: true, project: proj } });
+              socket.serverSend({
+                type: "project_host_changed",
+                requestId: envelope.requestId,
+                payload: { projectId: target, rootPath: proj.rootPath, serverDbSiteId: `site-${target}`, serverDbVersion: 3, features },
+              });
+            } else if (envelope.type === "command") {
+              const payload = envelope.payload as { commandId?: string; action?: string; projectId?: string | null };
+              const action = String(payload.action ?? "");
+              const projectId = payload.projectId ?? envelope.projectId ?? null;
+              sent.push({ action, projectId });
+              const result = action === "ai.getStatus"
+                ? { availableProviders: {}, version: aiVersion }
+                : action === "prs.list"
+                  ? { prs: [], signature: `prs-${projectId}` }
+                  : { lanes: [], signature: `lanes-${projectId}` };
+              socket.serverSend({ type: "command_result", requestId: envelope.requestId, payload: { commandId: String(payload.commandId ?? ""), ok: true, result } });
+            }
+          });
+          sock = s;
+          return s;
+        },
+      });
+      const fakeAccount = {
+        getSnapshot: () => ({ state: "signed_in", userId: "account-user-1", machines: [] }),
+        subscribe: () => () => {},
+        onMachinesChanged: () => () => {},
+        onSessionCleared: () => () => {},
+        getRelayBaseUrls: () => [],
+        getAccessToken: async () => "tok",
+        readAccountProjects: async () => ({ state: "ready", projects: [] }),
+        peekLatestReleases: () => ({ stable: null, beta: null }),
+        readLatestReleases: async () => ({ stable: null, beta: null }),
+      };
+      const manager = new WebMachineSessionManager(client, fakeAccount as never);
+      manager.setRelayAccess(SIGNED_IN_RELAY);
+      manager.replaceEnvironments([env]);
+      const federated = createFederatedWebAdapter({ manager, accountClient: fakeAccount as never, accountKey: "account-user-1", fallbackClient: client });
+      const connectP = manager.connectEnvironment(env.envId);
+      await vi.advanceTimersByTimeAsync(10);
+      await connectP;
+
+      // 1. Prime project-1 ai.getStatus (v1), switch to project-2, then switch back via federated.openProject.
+      const pin1 = await federated.openProject(env.envId, "project-1");
+      expect(((await federated.ade.ai.getStatus({}, pin1)) as { version?: number }).version).toBe(1);
+      const pin2 = await federated.openProject(env.envId, "project-2");
+      let pinnedP1Prs = 0;
+      let outgoingP2Lanes = 0;
+      const stopPinned1 = federated.ade.prs.onEvent(() => { pinnedP1Prs += 1; }, pin1);
+      const stopOutgoing2 = federated.ade.lanes.onLifecycleEvent(() => { outgoingP2Lanes += 1; }, pin2);
+      aiVersion = 2;
+      sent.length = 0;
+
+      await federated.openProject(env.envId, "project-1");
+      expect(outgoingP2Lanes).toBe(0);
+      expect(sent).toEqual([{ action: "prs.list", projectId: "project-1" }]);
+      expect(pinnedP1Prs).toBe(1);
+
+      // Post-switch mounted surface reads once (fresh ai.getStatus v2) with zero 250 ms duplicate wave.
+      let postMountLanes = 0;
+      const stopPostMount = federated.ade.lanes.onLifecycleEvent(() => { postMountLanes += 1; }, pin1);
+      await federated.ade.lanes.list({ includeArchived: false, includeStatus: false }, pin1);
+      expect(((await federated.ade.ai.getStatus({}, pin1)) as { version?: number }).version).toBe(2);
+      await vi.advanceTimersByTimeAsync(350);
+      expect(postMountLanes).toBe(0);
+      expect(sent.filter((c) => c.action === "lanes.list")).toHaveLength(1);
+
+      // 2. Real fullRefresh batch right after switch AND unscoped batch after unsolicited handoff are never dropped.
+      sock!.serverSend({ type: "invalidation_batch", payload: { fromDbVersion: 3, toDbVersion: 4, tables: [], fullRefresh: true } });
+      await vi.advanceTimersByTimeAsync(300);
+      expect(postMountLanes).toBe(1);
+
+      outgoingP2Lanes = 0;
+      sock!.serverSend({ type: "project_host_changed", requestId: null, payload: { projectId: "project-2", rootPath: "/two", serverDbSiteId: "site-project-2", serverDbVersion: 4, features } });
+      sock!.serverSend({ type: "invalidation_batch", payload: { fromDbVersion: 4, toDbVersion: 5, tables: ["lane_state_snapshots"], fullRefresh: false } });
+      await vi.advanceTimersByTimeAsync(300);
+      expect(outgoingP2Lanes).toBe(1);
+
+      // A real change still queued when the switch leaves its project is not dropped with the synthetic one.
+      await federated.openProject(env.envId, "project-2");
+      outgoingP2Lanes = 0;
+      sock!.serverSend({ type: "invalidation_batch", payload: { fromDbVersion: 5, toDbVersion: 6, tables: ["lane_state_snapshots"], fullRefresh: false } });
+      await federated.openProject(env.envId, "project-1");
+      await vi.advanceTimersByTimeAsync(300);
+      expect(outgoingP2Lanes).toBe(1);
+
+      // 3. Reconnect never emits while readiness === "restoring" and refreshes once on "ready".
+      const readinessOnInvalidation: string[] = [];
+      const stopCheck = federated.ade.lanes.onLifecycleEvent(() => { readinessOnInvalidation.push(client.getStatus().readiness); }, pin1);
+      openOnReconnect = "project-1";
+      sock!.close(1006, "drop");
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(readinessOnInvalidation).toEqual(["ready"]);
+      // Host restarting on another project reasserts project-1 once ready (never while restoring).
+      readinessOnInvalidation.length = 0;
+      openOnReconnect = "project-2";
+      sock!.close(1006, "drop-other");
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(readinessOnInvalidation.every((r) => r === "ready")).toBe(true);
+      expect(readinessOnInvalidation.length).toBeGreaterThanOrEqual(1);
+
+      // 4. Standalone project.switchToPath from unbound bindProject(null) resets caches & emits once.
+      const standalone = createAdeWebAdapter(client, [p1, p2]);
+      standalone.bindProject(null);
+      aiVersion = 3;
+      expect(((await standalone.ade.ai.getStatus()) as { version?: number }).version).toBe(3);
+      let standaloneLanes = 0;
+      standalone.ade.lanes.onLifecycleEvent(() => { standaloneLanes += 1; }, undefined as never);
+      aiVersion = 4;
+      const switched = await standalone.ade.project.switchToPath("/two");
+      expect(standaloneLanes).toBe(1);
+      await vi.advanceTimersByTimeAsync(350);
+      expect(standaloneLanes).toBe(1);
+      expect(switched?.rootPath).toBe("/two");
+      expect(((await standalone.ade.ai.getStatus()) as { version?: number }).version).toBe(4);
+
+      stopCheck();
+      stopPostMount();
+      stopPinned1();
+      stopOutgoing2();
+      standalone.dispose();
+      federated.dispose();
+      manager.dispose();
       client.dispose();
     } finally {
       vi.useRealTimers();

@@ -1140,15 +1140,8 @@ describe("createAgentChatService", () => {
 
     it("keeps Codex subagents active after the parent turn and settles them from the child turn", async () => {
       const events: AgentChatEventEnvelope[] = [];
-      const { service } = createService({
-        onEvent: (event: AgentChatEventEnvelope) => events.push(event),
-      });
-
-      const session = await service.createSession({
-        laneId: "lane-1",
-        provider: "codex",
-        model: "gpt-5.4",
-      });
+      const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+      const session = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
 
       await service.sendMessage({
         sessionId: session.id,
@@ -1244,7 +1237,12 @@ describe("createAgentChatService", () => {
           finalSummary: "The renderer lifecycle is correct.",
         }),
       ]);
-      expect(service.hasActiveWorkloads()).toBe(false);
+      // The parent has no turn, so DAEX wakes it with the result.
+      await vi.waitFor(() => {
+        const starts = mockState.codexRequestPayloads.filter((payload) => payload.method === "turn/start");
+        expect(starts).toHaveLength(2);
+        expect(JSON.stringify(starts[1]?.params)).toContain("The renderer lifecycle is correct.");
+      });
 
       mockState.emitCodexPayload({
         jsonrpc: "2.0",

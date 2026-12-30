@@ -21,7 +21,7 @@ const BUNDLE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/;
 export type ResolvedArtifact = { url: string; bundleId: string | null; buildId: string | null };
 
 /** A provider's words without any link in them. */
-export const withoutLinks = (text: string): string => withoutPhoneProviderNames(text.replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, "(link removed)")).slice(0, 300);
+export const withoutLinks = (text: string): string => withoutPhoneProviderNames(text.replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, "(link removed)")).slice(0, 1000);
 
 /* ---- One build of the account, as Revyl answers it (`GET /apps/builds/{id}`) ---- */
 

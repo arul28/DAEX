@@ -36,6 +36,13 @@ import { parseGuestCommentSelections, parseThreadCommentClientIds, type ChatThre
 import { readRequestedWorkGroup } from "../../../shared/workGroups";
 import { isRecord } from "../shared/utils";
 import { normalizeClientSendId } from "./chatClientSendLedger";
+import { isCloudKeyVersion } from "../../../../../account-directory/src/cloud/contract";
+
+/** Preserve the exact key picked on another controller. Never drop a malformed revision into an unpinned send. */
+export function requireCloudKeyVersion(value: unknown): string {
+  if (!isCloudKeyVersion(value)) throw new AdeExpectedError("Choose the Cloud API key again before sending.", "user");
+  return value;
+}
 
 /** `{ clientSendId }` when the value is a usable id (`normalizeClientSendId`), else nothing. */
 export function clientSendIdField(value: unknown): { clientSendId?: string } {
@@ -196,6 +203,8 @@ export function parseAgentChatCreateFields(value: Record<string, unknown>): Omit
   // A saved harness preset the caller picked (the phone's Custom section). The
   // runtime resolves it against its own account-scoped list and machine stores;
   // an id that no longer names a preset fails the chat's turns, not the create.
+  if (value.disableAutomaticApiKey === true) parsed.disableAutomaticApiKey = true;
+  if (value.cloudKeyVersion !== undefined) parsed.cloudKeyVersion = requireCloudKeyVersion(value.cloudKeyVersion);
   if (asTrimmedString(value.credentialId)) parsed.credentialId = asTrimmedString(value.credentialId)!;
   if (asTrimmedString(value.presetId)) parsed.presetId = asTrimmedString(value.presetId)!;
   // The launching machine's copy of that preset, for a list not synced here yet.
@@ -254,6 +263,7 @@ export function parseAgentChatSendArgs(value: Record<string, unknown>): AgentCha
   }
   return {
     sessionId: requireString(value.sessionId, "chat.send requires sessionId."),
+    ...(value.cloudKeyVersion !== undefined ? { cloudKeyVersion: requireCloudKeyVersion(value.cloudKeyVersion) } : {}),
     text,
     ...messageFields,
     ...(typeof value.compactFirst === "boolean" ? { compactFirst: value.compactFirst } : {}),
@@ -406,6 +416,8 @@ export function parseChatLaunchArgs(value: unknown): ChatLaunchArgs {
     // Only the boot host may restore a parent, spawn kind or report mode from its grant.
     const workGroup = readRequestedWorkGroup(raw.workGroup);
     cli = {
+      ...(raw.inheritedUnattended === true ? { inheritedUnattended: true as const } : {}),
+      ...(raw.cloudKeyVersion !== undefined ? { cloudKeyVersion: requireCloudKeyVersion(raw.cloudKeyVersion) } : {}),
       ...(asTrimmedString(raw.automationId) ? {
         automationId: asTrimmedString(raw.automationId)!,
         automationRunId: asTrimmedString(raw.automationRunId) ?? undefined,

@@ -308,6 +308,14 @@ export function createOpenCodeTurnMapper(args: {
       case "session.tool.called": {
         const data = event.data;
         toolInputs.set(data.id, data.input);
+        if (toolNames.get(data.id) === "subagent") {
+          const childId = (data.input as { sessionID?: unknown } | null | undefined)?.sessionID;
+          if (typeof childId === "string" && childId.trim()) {
+            const trimmed = childId.trim();
+            childByCall.set(data.id, trimmed);
+            callByChild.set(trimmed, data.id);
+          }
+        }
         if (isOpenCodeQuestionTool(toolNames.get(data.id))) return [];
         return [toolCall(data.id)];
       }

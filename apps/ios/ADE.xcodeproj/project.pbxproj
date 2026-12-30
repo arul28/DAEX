@@ -739,6 +739,7 @@
 		A90000000000000000000001 /* ProductAnalytics.swift in Sources */ = {isa = PBXBuildFile; fileRef = A90000000000000000000011 /* ProductAnalytics.swift */; };
 		A90000000000000000000003 /* ProductAnalyticsPolicyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A90000000000000000000013 /* ProductAnalyticsPolicyTests.swift */; };
 		A1D500000000000000000002 /* CloudAccountRequestTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1D500000000000000000001 /* CloudAccountRequestTests.swift */; };
+		CEA900000000000000000002 /* CloudProviderAccessTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CEA900000000000000000001 /* CloudProviderAccessTests.swift */; };
 		A1C0000000000000000B0003 /* CloudAccountStubProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1C0000000000000000A0003 /* CloudAccountStubProtocol.swift */; };
 		E1000000000000000000D406 /* WorkUnifiedToolsContractTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000D406 /* WorkUnifiedToolsContractTests.swift */; };
 		A1D500000000000000000004 /* CloudHoursAtPriceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1D500000000000000000003 /* CloudHoursAtPriceTests.swift */; };
@@ -1570,6 +1571,7 @@
 		A90000000000000000000011 /* ProductAnalytics.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = ProductAnalytics.swift; path = ADE/Services/ProductAnalytics.swift; sourceTree = "<group>"; };
 		A90000000000000000000013 /* ProductAnalyticsPolicyTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = ProductAnalyticsPolicyTests.swift; path = ADETests/ProductAnalyticsPolicyTests.swift; sourceTree = "<group>"; };
 		A1D500000000000000000001 /* CloudAccountRequestTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudAccountRequestTests.swift; path = ADETests/CloudAccountRequestTests.swift; sourceTree = "<group>"; };
+		CEA900000000000000000001 /* CloudProviderAccessTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudProviderAccessTests.swift; path = ADETests/CloudProviderAccessTests.swift; sourceTree = "<group>"; };
 		A1C0000000000000000A0003 /* CloudAccountStubProtocol.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudAccountStubProtocol.swift; path = ADETests/CloudAccountStubProtocol.swift; sourceTree = "<group>"; };
 		D1000000000000000000D406 /* WorkUnifiedToolsContractTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkUnifiedToolsContractTests.swift; path = ADETests/WorkUnifiedToolsContractTests.swift; sourceTree = "<group>"; };
 		A1D500000000000000000003 /* CloudHoursAtPriceTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudHoursAtPriceTests.swift; path = ADETests/CloudHoursAtPriceTests.swift; sourceTree = "<group>"; };
@@ -2772,6 +2774,7 @@
 				FA000000000000000000C2C4 /* WorkLiveRosterHydrationTests.swift */,
 				A90000000000000000000013 /* ProductAnalyticsPolicyTests.swift */,
 				A1D500000000000000000001 /* CloudAccountRequestTests.swift */,
+				CEA900000000000000000001 /* CloudProviderAccessTests.swift */,
 				A1C0000000000000000A0003 /* CloudAccountStubProtocol.swift */,
 				D1000000000000000000D406 /* WorkUnifiedToolsContractTests.swift */,
 				A1D500000000000000000003 /* CloudHoursAtPriceTests.swift */,
@@ -3887,6 +3890,7 @@
 				FB000000000000000000C2C4 /* WorkLiveRosterHydrationTests.swift in Sources */,
 				A90000000000000000000003 /* ProductAnalyticsPolicyTests.swift in Sources */,
 				A1D500000000000000000002 /* CloudAccountRequestTests.swift in Sources */,
+				CEA900000000000000000002 /* CloudProviderAccessTests.swift in Sources */,
 				A1C0000000000000000B0003 /* CloudAccountStubProtocol.swift in Sources */,
 				E1000000000000000000D406 /* WorkUnifiedToolsContractTests.swift in Sources */,
 				A1D500000000000000000004 /* CloudHoursAtPriceTests.swift in Sources */,

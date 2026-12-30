@@ -144,8 +144,37 @@ export function createAdeWebAdapter(
   let lastReadiness: string = client.getStatus().readiness;
   let readyBefore = lastReadiness === "ready";
   let lastReconnectInvalidationAtMs = Number.NEGATIVE_INFINITY;
-  const invalidationScheduler = createInvalidationScheduler(
-    (listener) => client.onTablesChanged((tables) => {
+  let invalidationScheduler: ReturnType<typeof createInvalidationScheduler> | null = null;
+  const emitFullInvalidation = (): void => {
+    invalidationScheduler?.clearPending();
+    events.emit("invalidation", {
+      tables: [],
+      domains: [...ALL_INVALIDATION_DOMAINS],
+      at: new Date().toISOString(),
+    });
+  };
+  invalidationScheduler = createInvalidationScheduler(
+    (listener) => client.onTablesChanged((tables, meta) => {
+      if (meta?.source === "in_place_project_switch") {
+        // Only scope/flush the exact synthetic in-place switch emission when
+        // this adapter has an explicit bound project identity and the client is
+        // ready. Real wire broadcasts (`meta === undefined`), unbound adapters,
+        // and non-ready states preserve prior behavior verbatim.
+        const boundProjectId = state.getBoundProjectId();
+        if (boundProjectId !== null && client.getStatus().readiness === "ready") {
+          // Another project's switch says nothing about this one. Real changes
+          // already queued here still flush: pinned views can be reading it.
+          if (boundProjectId !== meta.projectId) return;
+          // Target adapter for this confirmed in-place switch: reset command
+          // caches (including short-TTL shared reads like `ai.getStatus` and
+          // retained fallback reads) and flush full invalidation synchronously
+          // BEFORE `switchProject` resolves and the target surface mounts.
+          lastReconnectInvalidationAtMs = Number.NEGATIVE_INFINITY;
+          commands.invalidateCache();
+          emitFullInvalidation();
+          return;
+        }
+      }
       if (isFullInvalidationTableSet(tables) && readyBefore) {
         if (lastReadiness === "restoring") return;
         if (Date.now() - lastReconnectInvalidationAtMs < 50) return;
@@ -175,15 +204,21 @@ export function createAdeWebAdapter(
     if (status.readiness !== "ready") return;
     if (readyBefore) {
       lastReconnectInvalidationAtMs = Date.now();
-      invalidationScheduler.clearPending();
-      events.emit("invalidation", {
-        tables: [],
-        domains: Object.keys(DOMAIN_EVENTS) as Array<keyof typeof DOMAIN_EVENTS>,
-        at: new Date().toISOString(),
-      });
+      emitFullInvalidation();
     }
     readyBefore = true;
   }));
+
+  const replaceProject = (project: ProjectInfo, projectId: string): void => {
+    invalidationScheduler?.clearPending();
+    events.emit("projectBoundary", { projectId });
+    terminalRegistry.clear();
+    state.bindProject(project, projectId);
+    commands.invalidateCache();
+    events.emit("projectChanged", project);
+    events.emit("projectBindingChanged", null);
+    emitFullInvalidation();
+  };
 
   // Pushed new-lane launch updates. Guarded: test doubles and older sync
   // clients may not expose the listener.
@@ -239,7 +274,7 @@ export function createAdeWebAdapter(
         return { name: name?.slice(0, 48).replace(/-+$/, "") || "new-project", modelId: null, source: "fallback" };
       },
     } satisfies ProjectOperations,
-    project: createProjectNamespace(infra),
+    project: createProjectNamespace(infra, replaceProject),
     remoteRuntime: createRemoteRuntimeNamespace(infra),
     machineStats: createMachineStatsNamespace(infra),
     lanes: {
@@ -261,7 +296,7 @@ export function createAdeWebAdapter(
     // DAEX Scouts' registry from the relay. A call needs the scout's own
     // machine, which only the federated adapter can pick: it overrides `bots`.
     bots: createWebBots(
-      { settings: accountSettings, signedIn: () => browserAccountIsSignedIn(accountClient.getSnapshot().state) },
+      { accountClient, settings: accountSettings, signedIn: () => browserAccountIsSignedIn(accountClient.getSnapshot().state) },
       null,
     ).namespace,
     pty,
@@ -277,6 +312,7 @@ export function createAdeWebAdapter(
     keybindings: misc.keybindings,
     projectSecrets: misc.projectSecrets,
     ai: misc.ai,
+    apiCredentials: misc.apiCredentials,
     transcription: misc.transcription,
     modelPicker: misc.modelPicker,
     agentTools: misc.agentTools,
@@ -520,19 +556,7 @@ export function createAdeWebAdapter(
       events.emit("projectChanged", project);
       events.emit("projectBindingChanged", null);
     },
-    replaceProject(project: ProjectInfo, projectId: string): void {
-      events.emit("projectBoundary", { projectId });
-      terminalRegistry.clear();
-      state.bindProject(project, projectId);
-      commands.invalidateCache();
-      events.emit("projectChanged", project);
-      events.emit("projectBindingChanged", null);
-      events.emit("invalidation", {
-        tables: [],
-        domains: [...ALL_INVALIDATION_DOMAINS],
-        at: new Date().toISOString(),
-      });
-    },
+    replaceProject,
     dispose(): void {
       for (const dispose of disposers.splice(0)) dispose();
       events.clear();

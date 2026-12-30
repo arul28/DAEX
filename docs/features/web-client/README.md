@@ -213,9 +213,12 @@ Under `apps/desktop/src/renderer/webclient/` unless noted.
 - `webclient/public/_headers` (CSP, caching), `_redirects` (SPA fallback),
   `_worker.js` + `_routes.json` (a removed chunk 404s with `no-store`, and
   `lib/staleChunkReload.ts` performs one immediate reload plus one bounded
-  25 s delayed edge-propagation retry from full-screen recovery boundaries,
-  while `withOptionalChunkImport` suppresses `vite:preloadError` reloads for
-  optional background chunks).
+  25 s delayed edge-propagation retry from explicit foreground recovery
+  boundaries—`WebClientBoot`, `WebClientRoot`, `RendererErrorBoundary`, active
+  `PageErrorBoundary`, `ContainedRenderBoundary`—never from global
+  `vite:preloadError` or `unhandledrejection`, while `SilentErrorBoundary`
+  isolates ambient/post-boot idle overlays so background chunks after a deploy
+  cannot reset an active workspace).
 - `apps/desktop/src/renderer/public/scene-frame.html`: the page chat scenes load
   in.
 
@@ -352,7 +355,10 @@ show first, but the machine is always asked behind it.
   changed rows, or the full list; an older one sends the full list. While the
   link is down the held list answers, until a write or an invalidation.
 - **Invalidation**: `infra/invalidation.ts` maps tables to domains; the debounce
-  starts at the first hint, so steady activity cannot postpone a refresh.
+  starts at the first hint, so steady activity cannot postpone a refresh. A
+  project switch on the same socket refreshes only the project it opens, once
+  and before the switch resolves; the other projects' adapters stay quiet. Real
+  hints and reconnects still reach every adapter.
 - **Chats**: a chat opens on a 128 KiB tail; older pages load on demand. At most
   eight chat streams. The host holds live events while it captures a
   `chat_subscribe` snapshot, so none arrive early or get lost.
@@ -521,6 +527,45 @@ npm --prefix apps/desktop run dev:webclient    # Vite on port 5174
   returns to `/account/callback` and leaves no token in the address bar;
   `/open?type=lane&id=<uuid>` parses; `/pair` and `/hub` land on Home;
   `/linear-return` says "Nothing to finish here".
+
+### Recovery after a web deployment
+
+A tab can still request a previous build's assets after a deploy. The worker
+returns a 404 for those missing files. An optional feature such as a survey
+can fail to load without interrupting the workspace. Global import errors no
+longer reload the page.
+
+Required routes and startup code still use bounded reloads. The boot code
+records stylesheet preload failures because Vite can treat a failed download
+as already loaded. For actions such as Rename that load code on click, the app
+offers a Reload button. An offline user gets a prompt to reconnect.
+
+The hosted app also preloads the launch gate and publishes the current account
+before rendering the workspace. Desktop keeps the same gate mounted when the
+first project opens.
+
+Run the following commands with Node 24+ and Chrome or Chromium installed.
+Set `CHROME_PATH` if the browser is in a custom location.
+
+```bash
+npm --prefix apps/desktop run build:webclient
+node scripts/perf/web/post-deploy-reset.mjs --assert
+```
+
+The harness uses a temporary browser profile, a synthetic account and a local
+server. It checks that background failures leave the workspace mounted, that
+a missing route or stylesheet can recover, and that signing out removes the
+workspace. Its timings include simulated network delays.
+
+### Reopening a workspace
+
+When a network outage interrupts startup, the web client remembers the
+project or Chats destination in the current tab for one more load. A different
+route on that load takes precedence and consumes the retry. Closing the tab,
+disconnecting the machine or signing out cancels it. A link that identifies
+only an account project waits for the directory to identify a specific copy.
+If opening that copy fails, opening the same checkout manually can still
+complete the link. A different machine or account cannot consume it.
 
 ## Known limitations
 

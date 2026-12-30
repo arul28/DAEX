@@ -617,6 +617,20 @@ export function decodeCrossMachineLaneImportArgs(value: unknown): AgentChatCross
   };
 }
 
+/** Never send a secret, preset body or account identity to a machine preview. */
+export function crossMachinePreflightRoute(route?: {
+  presetId?: string | null;
+  credentialId?: string | null;
+  instanceId?: string | null;
+  account?: unknown;
+  dropped?: boolean;
+} | null) {
+  if (!route || route.dropped) return {};
+  if (route.presetId) return { targetPresetId: route.presetId };
+  if (route.credentialId) return { targetCredentialId: route.credentialId };
+  return route.account || route.instanceId ? { targetAccount: true } : {};
+}
+
 export function decodeCrossMachineDestinationPreflightArgs(value: unknown): AgentChatCrossMachineDestinationPreflightArgs {
   if (!isArgsRecord(value)) throw new Error("The destination preflight request is malformed.");
   const mode = value.mode == null ? undefined : typeof value.mode === "string" ? value.mode.trim() : value.mode;
@@ -627,7 +641,14 @@ export function decodeCrossMachineDestinationPreflightArgs(value: unknown): Agen
   const batchLaneImportId = optionalArgString(value.batchLaneImportId, "The destination preflight has an invalid batch lane import id.");
   const returnToLaneId = optionalArgString(value.returnToLaneId, "The destination preflight has an invalid return lane id.");
   const cliToolType = optionalArgString(value.cliToolType, "The destination preflight has an invalid CLI tool type.");
+  const presetId = optionalArgString(value.targetPresetId, "Invalid move preset.");
+  const credentialId = optionalArgString(value.targetCredentialId, "Invalid move credential.");
+  if ((presetId && credentialId) || (presetId?.length ?? 0) > 2_000 || (credentialId?.length ?? 0) > 200) {
+    throw new Error("Invalid sign-in for this move.");
+  }
   return {
+    ...crossMachinePreflightRoute({ presetId, credentialId, account: value.targetAccount === true }),
+    ...(value.inheritedUnattended === true ? { inheritedUnattended: true as const } : {}),
     targetModelId: requireArgString(
       value.targetModelId,
       "The destination preflight requires targetModelId.",

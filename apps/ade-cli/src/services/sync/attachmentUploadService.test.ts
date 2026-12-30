@@ -302,4 +302,83 @@ describe("attachmentUploadService", () => {
     registry.issue({ projectRoot: tempRoot, filename: "b.png" });
     expect(registry.pendingCount()).toBe(1);
   });
+
+  it("rejects empty image uploads and cleans up truncated mid-stream disconnects without committing", async () => {
+    for (const filename of ["empty.png", "clipboard"]) {
+      const emptyTicket = registry.issue({ projectRoot: tempRoot, filename });
+      const emptyResponse = await upload(emptyTicket.ticket, Buffer.alloc(0));
+      expect(emptyResponse.status).toBe(400);
+      expect(listedAttachments()).toEqual([]);
+    }
+
+    const truncatedTicket = registry.issue({ projectRoot: tempRoot, filename: "shot.png" });
+    await new Promise<void>((resolve) => {
+      const req = http.request(
+        `${baseUrl}${ATTACHMENT_UPLOAD_PATH}`,
+        {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${truncatedTicket.ticket}`,
+            "content-length": "512",
+          },
+        },
+        () => resolve(),
+      );
+      req.on("error", () => resolve());
+      req.write(Buffer.alloc(64, 0xaa));
+      const waitForPartThenAbort = (attempts: number) => {
+        if (listedAttachments().some((name) => name.endsWith(".part")) || attempts <= 0) {
+          req.destroy();
+          resolve();
+          return;
+        }
+        setImmediate(() => waitForPartThenAbort(attempts - 1));
+      };
+      waitForPartThenAbort(2000);
+    });
+    await new Promise<void>((resolve) => {
+      const waitForCleanup = (attempts: number) => {
+        if (listedAttachments().length === 0 || attempts <= 0) {
+          resolve();
+          return;
+        }
+        setImmediate(() => waitForCleanup(attempts - 1));
+      };
+      waitForCleanup(2000);
+    });
+    expect(listedAttachments()).toEqual([]);
+  });
+
+  it("aligns staged extension to sniffed image bytes for extensionless or converted image uploads", async () => {
+    const png = Buffer.from([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+    const jpeg = Buffer.from([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46]);
+
+    const noExtTicket = registry.issue({ projectRoot: tempRoot, filename: "clipboard" });
+    const noExtRes = await upload(noExtTicket.ticket, png);
+    expect(noExtRes.status).toBe(200);
+    const noExtBody = (await noExtRes.json()) as { path: string };
+    expect(path.extname(noExtBody.path)).toBe(".png");
+
+    const convertedTicket = registry.issue({ projectRoot: tempRoot, filename: "converted.tiff" });
+    const convertedRes = await upload(convertedTicket.ticket, jpeg);
+    expect(convertedRes.status).toBe(200);
+    const convertedBody = (await convertedRes.json()) as { path: string };
+    expect(path.extname(convertedBody.path)).toBe(".jpg");
+
+    // Ordinary 0-byte non-image files and non-image extensions stay unaffected.
+    for (const filename of ["empty.txt", ".gitkeep", "README"]) {
+      const ticket = registry.issue({ projectRoot: tempRoot, filename });
+      const response = await upload(ticket.ticket, Buffer.alloc(0));
+      expect(response.status).toBe(200);
+      const body = (await response.json()) as { path: string };
+      expect(path.extname(body.path)).toBe(path.extname(filename));
+      expect(fs.statSync(body.path).size).toBe(0);
+    }
+
+    const svgTxtTicket = registry.issue({ projectRoot: tempRoot, filename: "snippet.txt" });
+    const svgTxtRes = await upload(svgTxtTicket.ticket, Buffer.from("<svg></svg>"));
+    expect(svgTxtRes.status).toBe(200);
+    const svgTxtBody = (await svgTxtRes.json()) as { path: string };
+    expect(path.extname(svgTxtBody.path)).toBe(".txt");
+  });
 });

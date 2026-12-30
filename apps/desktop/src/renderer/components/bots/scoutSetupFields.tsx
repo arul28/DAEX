@@ -17,12 +17,13 @@ import { useAdeCloudEnabled } from "../../state/cloudAccess";
 import { retryCloudAccountRead, useCloudAccount, useCloudAccountReadFailed } from "../../state/cloudAccountStore";
 import { cn } from "../ui/cn";
 import { Banner } from "../ui/notice/Banner";
+import { unattendedProviderOf, useUnattendedKey } from "../shared/UnattendedSignIn";
 import { BotBrainPicker, useBotHomeModelOptions } from "./BotBrainPicker";
 import { useBotWhereOptions, type BotWhereOption } from "./botWhereOptions";
 import { SCOUT_CLOUD_SIZE_DEFAULT, ScoutCloudSizePick, scoutCloudSizeBlock, withScoutCloudSize } from "./ScoutCloudSize";
 
 export type CloudPlanState = "off" | "reading" | "failed" | "known";
-export type BrainPick = { whereId: string; modelId: string; reasoningEffort: string | null };
+export type BrainPick = { useApiKey?: true; whereId: string; modelId: string; reasoningEffort: string | null };
 
 /** The cloud cost line: how many of the plan's computers are in use, from the account as already read. */
 export function botCloudComputersLine(
@@ -79,29 +80,28 @@ export async function createScoutInRegistry(args: {
   };
   const picked = args.where.home();
   const home = picked.kind === "cloud" ? withScoutCloudSize(picked, args.cloudSizeId) : picked;
-  const homeWrite = await api.registryWrite({ part: "home", botId: args.id, value: home });
-  if (!homeWrite.ok) throw new Error(homeWrite.message ?? `Couldn't save where the ${BRAND.BOT_NOUN} lives.`);
-  if (args.projectNote || args.isRetry) {
-    const projectWrite = await api.registryWrite({ part: "project", botId: args.id, value: args.projectNote ?? null });
-    if (!projectWrite.ok) throw new Error(projectWrite.message ?? "Couldn't save its project.");
-  }
-  if (args.brain || args.isRetry) {
-    const brainWrite = await api.registryWrite({
-      part: "brain",
-      botId: args.id,
-      value: args.brain
-        ? { modelId: args.brain.modelId, reasoningEffort: args.brain.reasoningEffort }
-        : { modelId: null, reasoningEffort: null },
-    });
-    if (!brainWrite.ok) throw new Error(brainWrite.message ?? "Couldn't save its model.");
-  }
-  const wrote = await api.registryWrite({ part: "bot", botId: args.id, value: record });
+  // Validate the entire choice before the first row. An older host refuses
+  // this unknown part without leaving any of the Scout's rows behind.
+  const wrote = await api.registryWrite({
+    part: "create",
+    botId: args.id,
+    value: {
+      record,
+      home,
+      ...(args.projectNote || args.isRetry ? { project: args.projectNote } : {}),
+      ...(args.brain ? { brain: {
+        modelId: args.brain.modelId,
+        reasoningEffort: args.brain.reasoningEffort,
+        ...(args.brain.useApiKey ? { useApiKey: true as const } : {}),
+      } } : args.isRetry ? { brain: { modelId: null, reasoningEffort: null } } : {}),
+    },
+  });
   if (!wrote.ok) throw new Error(wrote.message ?? `Couldn't make the ${BRAND.BOT_NOUN}.`);
   const summary: BotSummary = {
     ...record,
     project: args.projectNote,
     home,
-    brain: args.brain ? { modelId: args.brain.modelId, reasoningEffort: args.brain.reasoningEffort } : null,
+    brain: args.brain ? { modelId: args.brain.modelId, reasoningEffort: args.brain.reasoningEffort, ...(args.brain.useApiKey ? { useApiKey: true as const } : {}) } : null,
     muted: false,
     status: null,
     readSeq: 0,
@@ -155,10 +155,15 @@ export function useScoutSetupForm({
     cloudReadFailed,
   });
   const cloudFull = cloudLine?.full ?? false;
-  const homeBlocked = !disabledHome && (!where || cloudFull || cloudState !== "known" || (cloudPicked && scoutCloudSizeBlock(cloudAccount, cloudSizeId) != null));
+  // A Cloud Scout cannot open the subscription CLI. Resolve the selected
+  // key before provisioning its computer, even if the key was since removed.
+  const keyProvider = cloudPicked && brain ? unattendedProviderOf(brain.modelId) : null;
+  const cloudKey = useUnattendedKey(keyProvider ?? "codex", "cloud", Boolean(keyProvider && brain?.useApiKey));
+  const needsKey = keyProvider !== null && (!brain?.useApiKey || cloudKey.status !== "ready");
+  const homeBlocked = !disabledHome && (needsKey || !where || cloudFull || cloudState !== "known" || (cloudPicked && scoutCloudSizeBlock(cloudAccount, cloudSizeId) != null));
 
   const createScout = async (projectNote: BotProjectNote): Promise<BotSummary | null> => {
-    if (!where || !cleanName) return null;
+    if (!where || !cleanName || homeBlocked) return null;
     setBusy(true);
     setError(null);
     const isRetry = Boolean(pendingIdRef.current);
@@ -259,8 +264,19 @@ export function ScoutWhereAndBrainFields({
                 type="button"
                 role="radio"
                 aria-checked={selected}
+                disabled={busy}
+                tabIndex={selected || (!where && option === whereOptions[0]) ? 0 : -1}
+                onKeyDown={(event) => {
+                  const delta = ["ArrowRight", "ArrowDown"].includes(event.key) ? 1
+                    : ["ArrowLeft", "ArrowUp"].includes(event.key) ? -1 : 0;
+                  if (!delta) return;
+                  event.preventDefault();
+                  const index = (whereOptions.indexOf(option) + delta + whereOptions.length) % whereOptions.length;
+                  event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="radio"]')[index]?.focus();
+                  onSelectWhere(whereOptions[index]!.id);
+                }}
                 onClick={() => onSelectWhere(option.id)}
-                className={cn("ade-bot-where", selected && "is-selected")}
+                className={cn("ade-bot-where disabled:opacity-50", selected && "is-selected")}
               >
                 <span className="ade-bot-where-icon">{option.icon}</span>
                 <span className="min-w-0 flex-1">
@@ -317,15 +333,17 @@ export function ScoutWhereAndBrainFields({
 
       {where ? (
         <div className="flex flex-col gap-1.5" data-testid={tid("brain")}>
-          <span className="ade-bot-field-label">Brain <span className="ade-bot-field-opt">optional</span></span>
+          <span className="ade-bot-field-label">Model <span className="ade-bot-field-opt">optional</span></span>
           <BotBrainPicker
             modelId={brain?.modelId ?? ""}
             reasoningEffort={brain?.reasoningEffort ?? null}
             availableModelIds={brainModels.availableModelIds}
+            signInHome={where.models?.kind === "cloud" ? "cloud" : where.models?.pin ?? null}
+            useApiKey={brain?.useApiKey}
             modelsFromAccount={where.models?.kind === "cloud" || brainModels.machineUnread}
             disabled={busy || brainModels.loadingModels || brainModels.availableModelIds.length === 0}
-            emptyLabel={brainModels.loadingModels ? "Reading its models…" : brainModels.availableModelIds.length ? "Home picks" : "No models signed in there"}
-            onChange={(modelId, reasoningEffort) => onChangeBrain({ whereId: where.id, modelId, reasoningEffort })}
+            emptyLabel={brainModels.loadingModels ? "Reading its models…" : brainModels.availableModelIds.length ? "Choose automatically" : "No models signed in there"}
+            onChange={(modelId, reasoningEffort, useKey) => onChangeBrain({ whereId: where.id, modelId, reasoningEffort, ...(useKey ? { useApiKey: true } : {}) })}
           />
           {showUnreadHint && brainModels.machineUnread ? (
             <span className="px-0.5 text-[11px] text-[var(--kit-text-3)]" data-testid={tid("brain-unread")}>

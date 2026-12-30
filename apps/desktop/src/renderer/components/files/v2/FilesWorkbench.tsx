@@ -2121,6 +2121,7 @@ function FilesWorkbenchOnCopy({
               onOpen={(path, line) => void openFile(path, { preview: false, line })}
               onDismiss={() => setSearchQuery("")}
               variant="sidebar"
+              active={active}
             />
           )}
           onCreateFile={(basePath) => setOverlay({ kind: "create", create: "file", baseDir: basePath })}
@@ -2363,6 +2364,7 @@ function FilesWorkbenchOnCopy({
             setOverlay(null);
           }}
           variant="overlay"
+          active={active}
         />
       ) : null}
       {overlay?.kind === "create" ? (

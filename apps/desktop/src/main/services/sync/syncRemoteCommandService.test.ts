@@ -796,9 +796,19 @@ describe("createSyncRemoteCommandService", () => {
       }))).rejects.toThrow("chat.restoreCancelledQueue requires recoveryId.");
     });
 
-    // ==========================================================
-    // parseAgentChatSendArgs / parseAgentChatSteerArgs extensions
-    // ==========================================================
+    it("preserves the chosen Cloud key revision from model switch through first send", async () => {
+      const pick = { sessionId: "chat-1", modelId: "openai/gpt-6.3-astra", presetId: null, cloudApiKey: "codex" };
+      const cloudKeyVersion = "vault:" + "a".repeat(64);
+      await expect(service.execute(makePayload("chat.updateSession", pick))).rejects.toThrow(/Cloud API key/);
+      expect(agentChatService.updateSession).not.toHaveBeenCalled();
+      await service.execute(makePayload("chat.updateSession", { ...pick, cloudKeyVersion }));
+      expect(agentChatService.updateSession).toHaveBeenCalledWith(expect.objectContaining({ ...pick, cloudKeyVersion }));
+      const send = { sessionId: pick.sessionId, text: "Continue", cloudKeyVersion };
+      await expect(service.execute(makePayload("chat.send", { ...send, cloudKeyVersion: "" }))).rejects.toThrow(/Cloud API key/);
+      expect(agentChatService.sendMessage).not.toHaveBeenCalled();
+      await service.execute(makePayload("chat.send", send));
+      expect(agentChatService.sendMessage.mock.calls[0]?.[0]).toMatchObject(send);
+    });
 
   });
 

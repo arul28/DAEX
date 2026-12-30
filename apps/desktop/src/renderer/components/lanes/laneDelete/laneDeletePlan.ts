@@ -411,6 +411,26 @@ function runningWorkText(work: LaneDeleteWork): string {
   return `${work.running} running ${work.running === 1 ? "chat or terminal" : "chats and terminals"} will be stopped`;
 }
 
+/** Describes what a branch-mismatch delete will remove across all four selection combinations. */
+export function branchMismatchActionSummary(input: {
+  expected: string;
+  actual: string;
+  deletesActual: boolean;
+  deletesOriginal: boolean;
+}): string {
+  const { expected, actual, deletesActual, deletesOriginal } = input;
+  if (deletesActual && deletesOriginal) {
+    return `deletes ${actual} and ${expected}`;
+  }
+  if (deletesActual) {
+    return `deletes ${actual}; ${expected} stays unless selected`;
+  }
+  if (deletesOriginal) {
+    return `deletes ${expected}; ${actual} stays`;
+  }
+  return "neither branch is selected — choose below if you want to delete one";
+}
+
 /** Assesses every hard blocker and confirmable risk for one row, based solely on that row's current state and choices. */
 export function assessLaneDeleteRowRisk(input: {
   target: LaneDeleteTarget;
@@ -420,8 +440,15 @@ export function assessLaneDeleteRowRisk(input: {
   loss: readonly CloudLaneWorkLane[];
   openPrs: readonly PrSummary[];
   confirmedSignature: string | undefined;
+  /** Extra local branch names currently selected for deletion. */
+  selectedExtraLocalBranches?: readonly string[];
+  /** Extra remote branch names currently selected for deletion. */
+  selectedExtraRemoteBranches?: readonly string[];
 }): LaneDeleteRowRisk {
-  const { target, work, choices, keepChatsUnavailable, loss, openPrs, confirmedSignature } = input;
+  const {
+    target, work, choices, keepChatsUnavailable, loss, openPrs, confirmedSignature,
+    selectedExtraLocalBranches = [], selectedExtraRemoteBranches = [],
+  } = input;
   const hardBlockers: LaneDeleteHardBlocker[] = [];
   const reasons: LaneDeleteRiskReason[] = [];
   const sigParts: string[] = [];
@@ -429,10 +456,12 @@ export function assessLaneDeleteRowRisk(input: {
   if (target.place.kind === "local" && work?.branchMismatch) {
     const expected = branchName(target.branchRef) || "its original branch";
     const actual = work.checkedOutBranchRef ? branchName(work.checkedOutBranchRef) : null;
+    const deletesActual = actual != null && selectedExtraLocalBranches.includes(actual);
+    const deletesOriginal = choices.localBranch.on;
     reasons.push({
       kind: "branch_mismatch",
       text: actual
-        ? `Switched from ${expected} to ${actual}`
+        ? `Switched from ${expected} to ${actual} — ${branchMismatchActionSummary({ expected, actual, deletesActual, deletesOriginal })}`
         : `Switched away from ${expected}`,
       canCheckAgain: false,
     });
@@ -567,24 +596,35 @@ export function assessLaneDeleteRowRisk(input: {
       sigParts.push(`unseen:${target.unseenChats}`);
     }
 
-    if (choices.githubBranch.on) {
+    if (choices.githubBranch.on || selectedExtraRemoteBranches.length > 0) {
       hasRemoteLoss = true;
       const hostKind = work.remoteHostKind;
       const hostLabel = remoteHostDisplayName(hostKind) ?? "remote";
-      const branch = branchName(target.branchRef) || "this branch";
-      const prNumbers = openPrs.map((pr) => pr.githubPrNumber).sort((a, b) => a - b);
-      const prNote = prNumbers.length === 1
-        ? ` and closes pull request #${prNumbers[0]}`
-        : prNumbers.length > 1
-          ? ` and closes ${prNumbers.length} open pull requests`
-          : "";
-      reasons.push({
-        kind: "remote_branch",
-        text: hostKind === "daex"
-          ? `Deletes origin/${branch} on ${BRAND.NAME}`
-          : `Permanently deletes origin/${branch} on ${hostLabel}${prNote}`,
-      });
-      sigParts.push(`remote:${branch}:${prNumbers.join(",")}`);
+      if (choices.githubBranch.on) {
+        const branch = branchName(target.branchRef) || "this branch";
+        const prNumbers = openPrs.map((pr) => pr.githubPrNumber).sort((a, b) => a - b);
+        const prNote = prNumbers.length === 1
+          ? ` and closes pull request #${prNumbers[0]}`
+          : prNumbers.length > 1
+            ? ` and closes ${prNumbers.length} open pull requests`
+            : "";
+        reasons.push({
+          kind: "remote_branch",
+          text: hostKind === "daex"
+            ? `Deletes origin/${branch} on ${BRAND.NAME}`
+            : `Permanently deletes origin/${branch} on ${hostLabel}${prNote}`,
+        });
+        sigParts.push(`remote:${branch}:${prNumbers.join(",")}`);
+      }
+      for (const extraBranch of [...selectedExtraRemoteBranches].sort()) {
+        reasons.push({
+          kind: "remote_branch",
+          text: hostKind === "daex"
+            ? `Deletes origin/${extraBranch} on ${BRAND.NAME}`
+            : `Permanently deletes origin/${extraBranch} on ${hostLabel}`,
+        });
+        sigParts.push(`remote-extra:${extraBranch}`);
+      }
     }
 
     if (target.place.kind === "gone" && !hasUnsavedWork && !hasUnknownState) {
@@ -735,6 +775,32 @@ export function defaultExtraBranchSelected(branch: LaneDeleteBranchInfo, scope: 
   if (branch.existsLocal !== true) return false;
   if (branch.otherLaneNames.length > 0 || branch.otherLanesUnchecked) return false;
   return branch.isCheckedOut === true;
+}
+
+/**
+ * Returns the effective related branches for a row, synthesizing the checked-out
+ * branch on legacy hosts that report `branchMismatch` + `checkedOutBranchRef`
+ * without populating `relatedBranches`.
+ */
+export function effectiveRelatedBranches(target: LaneDeleteTarget, work: LaneDeleteWork | null): readonly LaneDeleteBranchInfo[] {
+  if (!work) return [];
+  if (work.relatedBranches?.length) return work.relatedBranches;
+  if (target.place.kind === "local" && work.branchMismatch && work.checkedOutBranchRef) {
+    const checkedOut = branchName(work.checkedOutBranchRef);
+    const recorded = branchName(target.branchRef);
+    if (checkedOut && checkedOut !== recorded) {
+      return [{
+        name: checkedOut,
+        isLaneBranch: false,
+        isCheckedOut: true,
+        existsLocal: true,
+        existsRemote: null,
+        otherLaneNames: [],
+        otherLanesUnchecked: true,
+      }];
+    }
+  }
+  return [];
 }
 
 /** One lane to delete, with everything already decided. */
@@ -923,7 +989,7 @@ function useLaneDeleteWork(targets: readonly LaneDeleteTarget[], active: boolean
 }
 
 type Ticks = Readonly<Record<string, boolean>>;
-type OwnChoices = Readonly<Record<string, LaneDeleteChoices>>;
+type OwnChoices = Readonly<Record<string, Partial<LaneDeleteChoices>>>;
 
 export type LaneDeleteChoiceStateMap = {
   shared: LaneDeleteChoices;
@@ -931,23 +997,22 @@ export type LaneDeleteChoiceStateMap = {
 };
 
 /**
- * Updates shared choices or freezes all three choices for one customized lane.
- * Shared edits never leak into a customized lane until the person explicitly resets it.
+ * Updates shared choices or records an explicit per-field override for one lane.
+ * Recording only the toggled field prevents an unrelated toggle (e.g. Keep chats)
+ * from freezing a stale `localBranch: true` across a later branch-mismatch refresh.
  */
 export function applyLaneDeleteChoice(
   state: LaneDeleteChoiceStateMap,
   choice: LaneDeleteChoice,
   on: boolean,
   key?: string,
-  baseChoices?: LaneDeleteChoices,
 ): LaneDeleteChoiceStateMap {
   if (!key) {
     return { shared: { ...state.shared, [choice]: on }, own: state.own };
   }
-  const base = state.own[key] ?? baseChoices ?? state.shared;
   return {
     shared: state.shared,
-    own: { ...state.own, [key]: { ...base, [choice]: on } },
+    own: { ...state.own, [key]: { ...state.own[key], [choice]: on } },
   };
 }
 
@@ -955,6 +1020,11 @@ export function resetLaneDeleteChoice(state: LaneDeleteChoiceStateMap, key: stri
   if (!(key in state.own)) return state;
   const { [key]: _own, ...others } = state.own;
   return { shared: state.shared, own: others };
+}
+
+function rowBranchIdentity(target: LaneDeleteTarget, work: LaneDeleteWork | null): string | null {
+  if (!work || target.place.kind !== "local") return null;
+  return `${work.branchMismatch ? "1" : "0"}|${work.checkedBranchRef ?? ""}|${work.checkedOutBranchRef ?? ""}`;
 }
 
 export function useLaneDelete({ targets, active, initial, mayBeEmpty = false }: {
@@ -977,6 +1047,7 @@ export function useLaneDelete({ targets, active, initial, mayBeEmpty = false }: 
   const [confirmedByRow, setConfirmedByRow] = useState<Readonly<Record<string, string>>>({});
   /** The order of the list once the person touched it: rows don't move under the pointer. */
   const [heldOrder, setHeldOrder] = useState<readonly string[] | null>(null);
+  const lastBranchIdentityRef = useRef<Record<string, string>>({});
   const { work, applyFreshWork, checkAgain } = useLaneDeleteWork(targets, active);
   const repositoryPin = useActiveRepositoryReader(active);
   const repository = originUrlForBinding(repositoryPin);
@@ -990,9 +1061,64 @@ export function useLaneDelete({ targets, active, initial, mayBeEmpty = false }: 
     setExtraBranchesByRow({});
     setConfirmedByRow({});
     setHeldOrder(null);
+    lastBranchIdentityRef.current = {};
     // Only a close resets it.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active]);
+
+  // If a refreshed risk check discovers a newly switched checkout or changed
+  // branch identity, clear stale branch selections on that row so defaults
+  // recalculate safely for the branch actually checked out now.
+  useEffect(() => {
+    if (!active) return;
+    const changedKeys: string[] = [];
+    for (const target of targets) {
+      const identity = rowBranchIdentity(target, work[target.key] ?? null);
+      if (identity == null) continue;
+      const previous = lastBranchIdentityRef.current[target.key];
+      if (previous !== undefined && previous !== identity) {
+        changedKeys.push(target.key);
+      }
+      lastBranchIdentityRef.current[target.key] = identity;
+    }
+    if (!changedKeys.length) return;
+    setChoiceStateMap((prev) => {
+      let mutated = false;
+      const nextOwn = { ...prev.own };
+      for (const key of changedKeys) {
+        const entry = nextOwn[key];
+        if (entry && (entry.localBranch !== undefined || entry.githubBranch !== undefined)) {
+          mutated = true;
+          const { localBranch: _l, githubBranch: _g, ...rest } = entry;
+          if (Object.keys(rest).length) nextOwn[key] = rest;
+          else delete nextOwn[key];
+        }
+      }
+      return mutated ? { shared: prev.shared, own: nextOwn } : prev;
+    });
+    setExtraBranchesByRow((prev) => {
+      let mutated = false;
+      const next = { ...prev };
+      for (const key of changedKeys) {
+        if (key in next) {
+          mutated = true;
+          delete next[key];
+        }
+      }
+      return mutated ? next : prev;
+    });
+    setConfirmedByRow((prev) => {
+      let mutated = false;
+      const next = { ...prev };
+      for (const key of changedKeys) {
+        if (key in next) {
+          mutated = true;
+          delete next[key];
+        }
+      }
+      return mutated ? next : prev;
+    });
+  }, [active, targets, work]);
 
   const unordered = targets.map((original): LaneDeleteRow => {
     const known = work[original.key] ?? null;
@@ -1000,10 +1126,30 @@ export function useLaneDelete({ targets, active, initial, mayBeEmpty = false }: 
     const target = original.place.kind === "local" && original.branchRef == null && known?.checkedBranchRef != null
       ? { ...original, branchRef: known.checkedBranchRef }
       : original;
-    const wanted = own[target.key] ?? shared;
+    // A switched checkout is deleted as the branch it is on now. The lane's
+    // recorded branch is listed separately and stays unless the person picks it.
+    const mismatch = target.place.kind === "local" && known?.branchMismatch === true;
+    const overrides = extraBranchesByRow[target.key];
+    const effectiveBranches = effectiveRelatedBranches(target, known);
+    const selectedExtraLocal: string[] = [];
+    const selectedExtraRemote: string[] = [];
+    for (const branch of effectiveBranches) {
+      if (branch.isLaneBranch || branch.isProtected) continue;
+      if (branch.existsLocal !== false && (overrides?.local[branch.name] ?? defaultExtraBranchSelected(branch, "local"))) {
+        selectedExtraLocal.push(branch.name);
+      }
+      if (branch.existsRemote === true && (overrides?.remote[branch.name] ?? defaultExtraBranchSelected(branch, "remote"))) {
+        selectedExtraRemote.push(branch.name);
+      }
+    }
+    const baseWanted = mismatch ? { ...shared, localBranch: false } : shared;
+    const rowOwn = own[target.key];
+    const wanted: LaneDeleteChoices = rowOwn ? { ...baseWanted, ...rowOwn } : baseWanted;
     const state = (choice: LaneDeleteChoice) => laneDeleteChoiceState(target, known, choice, wanted[choice], repository);
     const choices = { localBranch: state("localBranch"), githubBranch: state("githubBranch"), keepChats: state("keepChats") };
-    const loss = known ? laneDeleteLoss(target, known, { ...wanted, localBranch: choices.localBranch.on }) : [];
+    const loss = known
+      ? laneDeleteLoss(target, known, { ...wanted, localBranch: choices.localBranch.on || selectedExtraLocal.length > 0 })
+      : [];
     const keepChatsUnavailable = false;
     const openPrs = openPrsOf(target, prs);
     const risk = assessLaneDeleteRowRisk({
@@ -1014,13 +1160,15 @@ export function useLaneDelete({ targets, active, initial, mayBeEmpty = false }: 
       loss,
       openPrs,
       confirmedSignature: confirmedByRow[target.key],
+      selectedExtraLocalBranches: selectedExtraLocal,
+      selectedExtraRemoteBranches: selectedExtraRemote,
     });
     return {
       target,
       ticked: target.fixed?.ticked ?? ticks[target.key] ?? target.usedBy === null,
       work: known,
       choices,
-      own: own[target.key] != null,
+      own: rowOwn != null,
       keepChatsUnavailable,
       loss,
       atRisk: known != null && (known.unchecked || loss.length > 0),
@@ -1077,7 +1225,7 @@ export function useLaneDelete({ targets, active, initial, mayBeEmpty = false }: 
 
   const resolvedExtraBranches: Record<string, ExtraBranchSelections> = {};
   for (const row of rows) {
-    const related = row.work?.relatedBranches ?? [];
+    const related = effectiveRelatedBranches(row.target, row.work);
     if (!related.length) continue;
     const overrides = extraBranchesByRow[row.target.key];
     const local: Record<string, boolean> = {};
@@ -1101,15 +1249,7 @@ export function useLaneDelete({ targets, active, initial, mayBeEmpty = false }: 
     extraBranches: resolvedExtraBranches,
     setChoice: (choice, on, key) => {
       holdOrder();
-      const row = key ? rows.find((entry) => entry.target.key === key) : undefined;
-      const baseChoices = row
-        ? {
-          localBranch: row.choices.localBranch.on,
-          githubBranch: row.choices.githubBranch.on,
-          keepChats: row.choices.keepChats.on,
-        }
-        : undefined;
-      setChoiceStateMap((current) => applyLaneDeleteChoice(current, choice, on, key, baseChoices));
+      setChoiceStateMap((current) => applyLaneDeleteChoice(current, choice, on, key));
     },
     setExtraBranch: (key, branch, scope, on) => {
       holdOrder();

@@ -1,3 +1,4 @@
+import { legacyCloudCodexKeyHash } from "../adeCloud/cloudSignInBoot";
 /**
  * Apply (P5): bring the files and env keys here in line with what the
  * account picked for ADE Cloud. The capture pass runs first in the same
@@ -31,8 +32,6 @@ import { whereAllowsMachine } from "../../../shared/whereScope";
 import { isRecord } from "../shared/utils";
 import {
   adoptOldCodexKeyFile,
-  applyAntigravityKey,
-  applyCodexKey,
   applyQwenKey,
   appliedEntryState,
   appliedEntryUnchanged,
@@ -108,8 +107,7 @@ type ApplyPolicy = {
 
 const CLOUD_COMPUTER_POLICY: ApplyPolicy = { down: false, takes: () => true, savedKeysAndEnv: true, ownCopy: true, renewal: true, copilot: true };
 /**
- * Never down: Claude, Antigravity and Codex (they sign in on each computer), Copilot (a GitHub credential) and the proxy's logins (each
- * computer's proxy has its own; only ADE Cloud computers get copies).
+ * Never down: Claude, Antigravity, Codex and legacy proxy logins (never carried), and Copilot (a GitHub credential).
  */
 const NEVER_DOWN: ReadonlySet<ProviderLoginProvider> = new Set(["claude", "codex", "antigravity", "copilot", "proxy"]);
 const OWN_COMPUTER_POLICY: ApplyPolicy = {
@@ -209,7 +207,7 @@ export function createApplyPass(s: SyncShared) {
   };
 
   async function removeCopy(entry: AppliedEntry, place: string, reason: string): Promise<void> {
-    const { kept } = await removeApplied(entry, ctx.homeDir);
+    const { kept } = await removeApplied(entry, ctx.homeDir, deps.adeDir);
     const { provider } = entry;
     if (kept > 0 && isRetiredLoginCopy(PROVIDER_LOGIN_VAULT_KIND, entry.source)) {
       deps.logger.info("provider_login.retired_copy_kept", { provider, place, kept });
@@ -341,8 +339,11 @@ export function createApplyPass(s: SyncShared) {
     });
   }
 
-  /** One ADE Cloud key: the one API key store first, then the older `cloud-key-<id>` item (`readCloudKeyToken`). */
   function savedKeyToken(id: string, vault: ProviderLoginVault): string | null {
+    // A native key belongs to one chosen chat. Never install it in a shared
+    // login file or process environment, even if new chats default to it.
+    // Reconciliation below retires only unchanged copies from older versions.
+    if (id === "codex" || id === "antigravity" || id === "claude") return null;
     return readCloudKeyToken(id, (kind, key) => vault.get(ACCOUNT_SCOPE_ALL, kind, key));
   }
 
@@ -513,8 +514,8 @@ export function createApplyPass(s: SyncShared) {
   ): Promise<void> {
     for (const [place, have] of Object.entries(state.applied)) {
       if (providers && !providers.has(have.provider)) continue;
-      // Retired Antigravity files are checked only by removeApplied, at the known CLI path.
-      if (have.provider === "antigravity" || !hasAppliedTargets(have)) continue;
+      // Retired Antigravity and proxy files are checked only by removeApplied, at their own paths.
+      if (have.provider === "antigravity" || have.provider === "proxy" || !hasAppliedTargets(have)) continue;
       const slots = [...localSlotsAt(have.provider, place)];
       if (slots.some((local) => local.state === "settling" || local.state === "unreadable")) continue;
       const diskState = appliedEntryState(have);
@@ -536,7 +537,7 @@ export function createApplyPass(s: SyncShared) {
         || (Boolean(have.openCode) && (diskChanged || otherLocal));
       if (needsCleanup) {
         try {
-          const result = await removeApplied(have, ctx.homeDir);
+          const result = await removeApplied(have, ctx.homeDir, deps.adeDir);
           // For shadowed files, `kept > 0` means the file couldn't be removed cleanly.
           // For OpenCode, `removeApplied` removes only DAEX's unchanged row id and leaves
           // the user's new active row untouched; `kept` only increments if DAEX's row itself changed.
@@ -745,13 +746,14 @@ export function createApplyPass(s: SyncShared) {
     // The boot's env and the old Codex key file are a cloud computer's only.
     const takeover = policy.savedKeysAndEnv && !envTaken;
     if (takeover) {
-      envTaken = takeCloudSignInEnv(env);
+      envTaken = takeCloudSignInEnv(env, state);
       deps.logger.info("provider_login.env_taken", { names: Object.keys(envTaken) });
     }
     if (policy.savedKeysAndEnv && !state.applied.codex && !state.env.OPENAI_API_KEY) {
       // The Codex file the old cloud boot wrote from the computer's instance env: managed from now on.
       const bootKey = envTaken?.OPENAI_API_KEY;
-      const adopted = bootKey ? adoptOldCodexKeyFile(bootKey, ctx, now()) : null;
+      const legacyHash = bootKey ? shortHash(bootKey) : legacyCloudCodexKeyHash(env);
+      const adopted = legacyHash ? adoptOldCodexKeyFile(legacyHash, ctx, now()) : null;
       if (adopted) {
         state.applied.codex = adopted;
         deps.logger.info("provider_login.adopted", { provider: "codex", source: "old_cloud_boot" });
@@ -766,6 +768,7 @@ export function createApplyPass(s: SyncShared) {
     if (policy.down && captureRan) await pruneSupersededApplied(state, providers, changed);
     if (state.chosen?.codex) delete state.chosen.codex;
     if (state.chosen?.antigravity) delete state.chosen.antigravity;
+    if (state.chosen?.proxy) delete state.chosen.proxy;
     const wants = desiredPlaces(vault, setting, origin12, deviceId, state, marks);
     // ADE Cloud's pick changed for a provider (not a renewal, not the first pick here): its open chats say so (step 3d).
     const switches = new Map<string, NonNullable<ProviderLoginRestartOptions["switched"]>>();
@@ -782,7 +785,7 @@ export function createApplyPass(s: SyncShared) {
       let want = wants.get(place) ?? null;
       let have: AppliedEntry | null = state.applied[place] ?? null;
       const source = have ? rows.get(have.source) : undefined;
-      const retired = provider === "codex" || provider === "antigravity";
+      const retired = provider === "codex" || provider === "antigravity" || provider === "proxy";
       if (have && !retired && isOffHere(source)) {
         // Turned off on this computer: the copy leaves, after the account has the newest of it.
         if (have.owned && pending.has(have.source)) continue;
@@ -792,7 +795,7 @@ export function createApplyPass(s: SyncShared) {
         const loginsHere = () => readBackLogins(provider, have?.pi?.slot ?? null, ctx);
         const leaving = loginsHere().find((login) => loginHashes.includes(loginContentHash(login)));
         try {
-          if ((await removeApplied(have)).kept) {
+          if ((await removeApplied(have, ctx.homeDir, deps.adeDir)).kept) {
             // The same login, written again: it leaves too. One renewed here a moment ago goes to the account first.
             const isOurs = (login: ParsedLogin) => loginHashes.includes(loginContentHash(login));
             const same = loginsHere().find((login) => isOurs(login) || (owned && whose === accountHash(login.account)));
@@ -848,11 +851,9 @@ export function createApplyPass(s: SyncShared) {
         if (policy.copilot && applyCopilot(vault, state, place, want, have, pickedBefore, noteSwitch)) changed.add(provider);
         continue;
       }
-      // Finish retiring an old token before considering a key for this place.
-      // A native token (including a changed copy) wins on the next pass.
-      if (provider === "antigravity" && have && !isSavedKeySource(have.source)) want = null;
-      // Codex, Qwen and Antigravity each require a file or a method selector.
-      const fileLess = want?.kind === "key" && want.provider !== "codex" && want.provider !== "qwen" && want.provider !== "antigravity";
+      // Qwen is the only saved key installed into a provider settings file.
+      // Old Codex and Gemini installations flow through removal below.
+      const fileLess = want?.kind === "key" && want.provider !== "qwen";
       if (!want || fileLess) {
         applyStates.set(place, { state: want ? "key" : "none", key: want ? "key" : null });
         if (!have) continue;
@@ -887,7 +888,6 @@ export function createApplyPass(s: SyncShared) {
       const haveDiskState = have && hasAppliedTargets(have) ? appliedEntryState(have) : null;
       if (
         have
-        && provider !== "antigravity" // An OAuth login can appear without changing settings.json.
         && have.source === wantSource
         && have.contentHash === want.contentHash
         && Boolean(have.owned) === owned
@@ -932,34 +932,9 @@ export function createApplyPass(s: SyncShared) {
       }
       let result: Awaited<ReturnType<typeof applySignIn>>;
       if (want.kind === "key") {
-        if (want.provider === "antigravity") {
-          const applied = await applyAntigravityKey(wantSource, want.token, ctx, have, now());
-          if (!applied) {
-            // A native login takes precedence. An unreadable keyring alone
-            // never displaces an existing key selection.
-            // Withdraw only our selector, never the CLI's own sign-in.
-            applyStates.set(place, { state: "kept_local", key: "key" });
-            if (have) {
-              try {
-                await removeCopy(have, place, "local_sign_in");
-                delete state.applied[place];
-                changed.add(provider);
-              } catch (error) {
-                deps.logger.warn("provider_login.remove_failed", { provider, place, code: (error as NodeJS.ErrnoException).code });
-              }
-            }
-            continue;
-          }
-          if (applied.ok && applied.entry === have) {
-            applyStates.set(place, { state: "key", key: "key" });
-            continue;
-          }
-          result = applied;
-        } else {
-          result = want.provider === "qwen"
-            ? applyQwenKey(wantSource, want.token, ctx, have, now())
-            : applyCodexKey(wantSource, want.token, ctx, have, now());
-        }
+        result = want.provider === "qwen"
+          ? applyQwenKey(wantSource, want.token, ctx, have, now())
+          : { ok: false, reason: "refused_path" };
       } else {
         const payload = readProviderLoginPayload(vault.get(ACCOUNT_SCOPE_ALL, PROVIDER_LOGIN_VAULT_KIND, want.key));
         result = payload && payload.provider === provider
@@ -980,7 +955,7 @@ export function createApplyPass(s: SyncShared) {
       }
       if (result.ok && signedOutSince()) {
         // Written while the sign-out ran: the old account's copy leaves again.
-        await removeApplied(result.entry, ctx.homeDir).catch((error: unknown) => {
+        await removeApplied(result.entry, ctx.homeDir, deps.adeDir).catch((error: unknown) => {
           deps.logger.warn("provider_login.remove_failed", { provider, place, code: (error as NodeJS.ErrnoException)?.code ?? null });
         });
         return;
@@ -1029,7 +1004,7 @@ export function createApplyPass(s: SyncShared) {
         // An old value apply set here leaves.
         // Qwen's key is only in Qwen's settings.json (`applyQwenKey`): never in the brain's env.
         const token = spec.id === "copilot" || spec.id === "qwen"
-          || (spec.id === "antigravity" && applyStates.get("antigravity")?.state !== "key") ? null
+          || spec.id === "codex" || spec.id === "antigravity" || spec.id === "claude" ? null
           : spec.provider
             ? (want?.kind === "key" && want.id === spec.id ? want.token : null)
             : savedKeyToken(spec.id, vault);

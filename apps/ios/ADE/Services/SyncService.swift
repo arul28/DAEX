@@ -4895,6 +4895,80 @@ func performLiveChatCreationWithoutReplay<T>(
   }
 }
 
+/// Outcome of a pre-retry verification check before replaying `chat.delete`.
+enum ChatDeleteRetryPreflight: Equatable {
+  /// Verified the chat still exists with expected ownership; safe to replay.
+  case proceed
+  /// Confirmed the chat is already in Recently Deleted; treat as success.
+  case alreadyDeleted
+}
+
+/// Recognizes transient transport drops and explicit `connection_lost_outcome_unknown`
+/// responses on chat deletes while keeping authorization, validation, and cancellation errors terminal.
+func isRetryableChatDeleteTransportError(_ error: Error) -> Bool {
+  if error is CancellationError { return false }
+  let nsError = error as NSError
+  if nsError.domain == "ADE",
+     let adeCode = nsError.userInfo["ADEErrorCode"] as? String,
+     adeCode == "connection_lost_outcome_unknown"
+  {
+    return true
+  }
+  return isTransientSignInTransportError(error)
+}
+
+/// Runs an idempotent `chat.delete` request with bounded reconnect retries and
+/// optional pre-retry reconciliation/ownership verification.
+func performIdempotentChatDelete(
+  retryWaitsMs: [UInt64] = [800, 1_500, 3_000],
+  sleep: @escaping (UInt64) async throws -> Void = { ms in
+    try await Task.sleep(nanoseconds: ms * 1_000_000)
+  },
+  beforeRetry: (@MainActor () async throws -> ChatDeleteRetryPreflight)? = nil,
+  send: () async throws -> Void
+) async throws {
+  var firstError: Error?
+  for attempt in 0...retryWaitsMs.count {
+    if attempt > 0 {
+      try? await sleep(retryWaitsMs[attempt - 1])
+      try Task.checkCancellation()
+    }
+    do {
+      if attempt > 0, let beforeRetry {
+        switch try await beforeRetry() {
+        case .alreadyDeleted:
+          return
+        case .proceed:
+          break
+        }
+      }
+      try await send()
+      return
+    } catch {
+      if !isRetryableChatDeleteTransportError(error) {
+        throw error
+      }
+      firstError = firstError ?? error
+      if attempt == retryWaitsMs.count {
+        // If the final replay's reply was also lost, run one last preflight check
+        // so a chat that reached Recently Deleted still resolves as success.
+        if let beforeRetry, !retryWaitsMs.isEmpty {
+          try? await sleep(retryWaitsMs[0])
+          try Task.checkCancellation()
+          do {
+            if try await beforeRetry() == .alreadyDeleted {
+              return
+            }
+          } catch {
+            // Re-throw the original transport error below.
+          }
+        }
+        throw firstError ?? error
+      }
+    }
+  }
+}
+
 private func syncNormalizedCommandScopeValue(_ value: String?) -> String? {
   guard let normalized = value?.trimmingCharacters(in: .whitespacesAndNewlines),
         !normalized.isEmpty
@@ -5397,6 +5471,14 @@ struct MissingParentReadScope: Equatable {
   func isCurrent(in sync: SyncService) -> Bool {
     self == MissingParentReadScope(sync)
   }
+}
+
+/// A copied project can have the same chat ids as its source. Keep drawing
+/// state separate from both copies' persistent Lead configurations.
+struct LeadGenerationKey: Hashable, Sendable {
+  let machineKey: String?
+  let projectId: String
+  let sessionId: String
 }
 
 @MainActor
@@ -6310,10 +6392,9 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// events after a replay. Events without `seq` (older hosts) bypass this
   /// entirely, preserving today's behavior.
   private(set) var chatEventLastSeqBySession: [String: Int] = [:]
-  /// Per-session monotonic counter bumped on every local Lead mutation
-  /// (`setSessionLead` promote/customize/demote) so a late `generateLeadAvatar`
-  /// reply can never overwrite a newer mutation or resurrect a demoted Lead.
-  private var leadMutationGenerationBySessionId: [String: UInt64] = [:]
+  /// A new request must never be cleared by an older reply after a reset,
+  /// edit or demotion. Only the presentation layer draws these pending rings.
+  @Published private(set) var pendingLeadGenerations: [LeadGenerationKey: UUID] = [:]
   /// Latest known chat summary keyed by session id. Populated by the Work
   /// list and chat detail screens so the LA reconcile can read `modelId`
   /// + a real `lastActivityAt` without round-tripping for each running chat.
@@ -14613,7 +14694,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       clearPendingChatCreations()
       resetPendingSessionSettleStates()
       resetPendingAttentionClearStates()
-      leadMutationGenerationBySessionId.removeAll()
+      pendingLeadGenerations.removeAll()
       resetChatEventState(clearHistory: true)
       resetTerminalSubscriptionState(clearHistory: true)
       clearPullRequestCaches()
@@ -14945,7 +15026,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     workspaceCheckoutRepos = [:]
     SyncRemoteWorkCopyProjects.shared.clear()
     LaneShareStatusStore.shared.clear()
-    leadMutationGenerationBySessionId.removeAll()
+    pendingLeadGenerations.removeAll()
     forgetThreadComments()
     // Starts this phone runs name the account's machines, lanes and chats.
     WorkPhoneLaunches.shared.removeAll(store: chatLaunchStore)
@@ -18681,12 +18762,16 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// The one copy of a project whose rows a Lead change is about. A folder
   /// copied with its `.ade` has chats with the same ids, so the id alone never
   /// says which rows to change.
-  struct LeadOwner {
+  struct LeadOwner: Equatable {
     /// Nil before a computer is workspace.
     let machineKey: String?
     let projectId: String
     /// Whether it is the open project, whose rows are in the phone's database.
     let keepsPhoneRow: Bool
+
+    func generationKey(_ sessionId: String) -> LeadGenerationKey {
+      LeadGenerationKey(machineKey: machineKey, projectId: projectId, sessionId: sessionId)
+    }
   }
 
   /// Where a command about this chat goes (`sendCommand`), as the rows it changes.
@@ -18743,9 +18828,9 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     if let place { scope = try commandTarget(ofSession: trimmedId, at: place) }
     let effectiveClear = clearLead || lead == nil
     let effectiveLead: SessionLeadConfig? = effectiveClear ? nil : lead
-    leadMutationGenerationBySessionId[trimmedId] = (leadMutationGenerationBySessionId[trimmedId] ?? 0) &+ 1
     let targetProjectId = projectKey ?? scope.projectId
     let owner = leadOwner(of: trimmedId, projectKey: projectKey)
+    pendingLeadGenerations[owner.generationKey(trimmedId)] = nil
     let baselineLocalRow = owner.keepsPhoneRow ? database.fetchSession(id: trimmedId) : nil
     let baselineRosterRow = rosterChat(
       trimmedId,
@@ -18878,7 +18963,6 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       || supportsRemoteAction("work.generateLeadAvatar") else {
       throw sessionLifecycleUnsupportedError("Lead avatar generation")
     }
-    let startGeneration = leadMutationGenerationBySessionId[trimmedId] ?? 0
     var scope = chatCommandScope(for: trimmedId)
     if let place { scope = try commandTarget(ofSession: trimmedId, at: place) }
     let targetProjectId = projectKey ?? scope.projectId
@@ -18894,6 +18978,13 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       localLead: localRowBefore.flatMap { accountSessionEdits.apply(to: $0).lead },
       rosterLead: rosterChat(trimmedId, machineKey: owner.machineKey, projectId: owner.projectId, rootPath: nil)?.chat.lead
     )
+    let key = owner.generationKey(trimmedId)
+    if pendingLeadGenerations[key] != nil, let baselineLead { return baselineLead }
+    let token = UUID()
+    pendingLeadGenerations[key] = token
+    defer {
+      if pendingLeadGenerations[key] == token { pendingLeadGenerations[key] = nil }
+    }
     var args: [String: Any] = ["sessionId": trimmedId, "prompt": request.prompt]
     if let color = request.color {
       args["color"] = color
@@ -18913,7 +19004,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
         NSLocalizedDescriptionKey: "Couldn’t read the generated Lead avatar from the host. Try again.",
       ])
     }
-    guard (leadMutationGenerationBySessionId[trimmedId] ?? 0) == startGeneration else {
+    guard pendingLeadGenerations[key] == token,
+          leadOwner(of: trimmedId, projectKey: projectKey) == owner else {
       syncChatLog.info("lead_generate_persist_skipped_stale_generation session=\(trimmedId, privacy: .public)")
       return decoded
     }
@@ -22650,7 +22742,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     extraLocalBranches: [String] = [],
     extraRemoteBranches: [String] = [],
     expectedBranch: String? = nil,
-    expectedRemoteCommit: String? = nil
+    expectedRemoteCommit: String? = nil,
+    preflightCheck: (@MainActor () async -> String?)? = nil
   ) -> Bool {
     guard !pendingLaneDeletionIds.contains(laneId) else { return false }
     // A namespaced lane names its own machine and copy, and needs no open project.
@@ -22667,6 +22760,15 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
         self.laneDeletionTasks[laneId] = nil
       }
 
+      if let preflightFailure = await preflightCheck?() {
+        self.laneDeletionFailure = LaneDeletionFailure(
+          projectId: shownIn.projectId,
+          projectRootPath: shownIn.rootPath,
+          message: preflightFailure
+        )
+        return
+      }
+
       do {
         try await self.deleteLane(
           laneId,
@@ -22679,7 +22781,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
           extraLocalBranches: extraLocalBranches,
           extraRemoteBranches: extraRemoteBranches,
           expectedBranch: expectedBranch,
-          expectedRemoteCommit: expectedRemoteCommit
+          expectedRemoteCommit: expectedRemoteCommit,
+          queueWhenOffline: false
         )
       } catch {
         self.laneDeletionFailure = LaneDeletionFailure(
@@ -22698,6 +22801,66 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       )
     }
     return true
+  }
+
+  /// Runs a single lane deletion in the background while keeping its row marked
+  /// as pending (`pendingLaneDeletionIds`), returning a user-facing error message
+  /// on failure or nil on success so batch callers can aggregate every failure.
+  func runBackgroundLaneDeletion(
+    _ laneId: String,
+    at place: SyncPlace,
+    deleteBranch: Bool = true,
+    deleteRemoteBranch: Bool = false,
+    remoteName: String = "origin",
+    force: Bool = false,
+    allowBranchMismatch: Bool = false,
+    extraLocalBranches: [String] = [],
+    extraRemoteBranches: [String] = [],
+    expectedBranch: String? = nil,
+    expectedRemoteCommit: String? = nil,
+    preflightCheck: (@MainActor () async -> String?)? = nil
+  ) async -> String? {
+    guard !pendingLaneDeletionIds.contains(laneId) else {
+      return "Already deleting this lane."
+    }
+    let scope = try? captureHydrationProjectScope()
+    guard isWorkRemoteLaneId(laneId) || scope != nil else {
+      return "No open project for this lane."
+    }
+    pendingLaneDeletionIds.insert(laneId)
+    defer { pendingLaneDeletionIds.remove(laneId) }
+
+    if let preflightFailure = await preflightCheck?() {
+      return preflightFailure
+    }
+
+    var failure: String?
+    do {
+      try await self.deleteLane(
+        laneId,
+        at: place,
+        deleteBranch: deleteBranch,
+        deleteRemoteBranch: deleteRemoteBranch,
+        remoteName: remoteName,
+        force: force,
+        allowBranchMismatch: allowBranchMismatch,
+        extraLocalBranches: extraLocalBranches,
+        extraRemoteBranches: extraRemoteBranches,
+        expectedBranch: expectedBranch,
+        expectedRemoteCommit: expectedRemoteCommit,
+        queueWhenOffline: false
+      )
+    } catch {
+      failure = SyncUserFacingError.message(for: error)
+    }
+    if let scope {
+      try? await self.refreshLaneSnapshots(
+        includeStatus: true,
+        includeDecorations: true,
+        expectedScope: scope
+      )
+    }
+    return failure
   }
 
   func isLaneDeletionPending(_ laneId: String) -> Bool {
@@ -23302,6 +23465,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     presetId: String? = nil,
     instanceId: String? = nil,
     credentialId: String? = nil,
+    cloudKeyVersion: CloudKeyVersion? = nil,
+    disableAutomaticApiKey: Bool = false,
     lead: SessionLeadConfig? = nil,
     /// A start's own id for this create, kept across its Retry: the host's
     /// ledger answers a repeat by the first create's result. Nil makes one.
@@ -23337,6 +23502,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       presetId: presetId,
       instanceId: instanceId,
       credentialId: credentialId,
+      cloudKeyVersion: cloudKeyVersion,
+      disableAutomaticApiKey: disableAutomaticApiKey,
       lead: lead
     )
     // Offline: queue the create with a stable command id and record a snapshot
@@ -23539,6 +23706,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     presetId: String?,
     instanceId: String? = nil,
     credentialId: String? = nil,
+    cloudKeyVersion: CloudKeyVersion? = nil,
+    disableAutomaticApiKey: Bool = false,
     lead: SessionLeadConfig? = nil
   ) -> ([String: Any], String) {
     let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -23554,6 +23723,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       args["presetId"] = presetId
     }
     if let credentialId = nonEmptyTrimmed(credentialId) { args["credentialId"] = credentialId }
+    if let cloudKeyVersion { args["cloudKeyVersion"] = cloudKeyVersion.value }
+    if disableAutomaticApiKey { args["disableAutomaticApiKey"] = true }
     // The account resolves on the machine that owns the lane; only its id
     // crosses. Claude and Codex are the only providers with more than one.
     if let instanceId, !instanceId.isEmpty {
@@ -24104,6 +24275,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     compactFirst: Bool? = nil,
     cloudFiles: [CloudQueuedFile] = [],
     cloudPicks: CloudChatPicks? = nil,
+    cloudKeyVersion: CloudKeyVersion? = nil,
     clientSendId: String? = nil
   ) async throws -> SyncChatMessageDelivery {
     // Auto-route to the session's foreign project (cross-project "quick look")
@@ -24117,6 +24289,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     // message (`cloudNoteMessageSent`) must name it alike, or the server
     // counts it twice.
     var args: [String: Any] = ["sessionId": sessionId, "text": text, "clientSendId": clientSendId ?? UUID().uuidString]
+    if let cloudKeyVersion { args["cloudKeyVersion"] = cloudKeyVersion.value }
     // The Chats page is one of ADE's own surfaces: a personal chat written
     // before profiles existed becomes an assistant chat when used from here
     // (`PersonalChatAssistantClaim` on the host). Project chats never carry it.
@@ -24147,7 +24320,9 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       // is actually deleted.
       return cloudServerInstance(fleetKey: fleetKey).map { !$0.isGone } ?? false
     }()
-    if (attachments ?? []).isEmpty,
+    // The sleeping-chat queue cannot carry the key revision that protects an
+    // opening message. A pinned opener must go through the computer's host.
+    if cloudKeyVersion == nil, (attachments ?? []).isEmpty,
        !threadCommentsNeedComputer,
        let key = chatThreadKey(for: sessionId),
        let accountKey = savedCloudChatAccountKey(forThreadKey: key) {
@@ -24157,6 +24332,11 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       case .queued:
         return .heldByServer
       case .botComputerGone:
+        if cloudPicks?.modelId != nil {
+          throw NSError(domain: "ADE", code: 46, userInfo: [
+            NSLocalizedDescriptionKey: "This Scout needs a new computer. Set its model in General before sending again.",
+          ])
+        }
         try await handleBotComputerGone(botId: botId, text: text, messageId: messageId, hasFiles: !cloudFiles.isEmpty)
         return .heldByServer
       case .refused(let message), .failed(let message):
@@ -24180,7 +24360,12 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     }
     // No queue took the picks. Also when `flushThreadCommentsForSend` woke the
     // computer already, and the chat reads live by now.
-    if let key = chatThreadKey(for: sessionId) {
+    if let cloudPicks, !cloudPicks.isEmpty {
+      guard let key = chatThreadKey(for: sessionId), savedCloudChatAccountKey(forThreadKey: key) == nil else {
+        throw NSError(domain: "ADE", code: 46, userInfo: [
+          NSLocalizedDescriptionKey: "The computer couldn’t apply your model settings. Your message is still here.",
+        ])
+      }
       try await applyCloudChatPicksAfterWake(sessionId: sessionId, key: key, picks: cloudPicks)
     }
     if let sendingThreadComments {
@@ -24232,7 +24417,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       // computer may have gone to sleep a moment ago with the link still
       // reading connected: a send with no answer soon goes to the account's
       // queue, which wakes the computer (the desktop's `sendToCloudComputer`).
-      if (attachments ?? []).isEmpty, !includeThreadComments, targetProjectId == nil, targetProjectRootPath == nil,
+      if cloudKeyVersion == nil, (attachments ?? []).isEmpty, !includeThreadComments, targetProjectId == nil, targetProjectRootPath == nil,
          let key = chatThreadKey(for: sessionId),
          isCloudFleetKey(key.machineKey),
          !key.machineKey.hasPrefix(ADECloudMachine.savedFleetKeyPrefix),
@@ -24251,7 +24436,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       } else {
         response = try await sendDirect()
       }
-    } catch where (isSyncCloudMoveRefusal(error) || isSyncCloudSleepRefusal(error))
+    } catch where cloudKeyVersion == nil && (isSyncCloudMoveRefusal(error) || isSyncCloudSleepRefusal(error))
       && targetProjectId == nil && targetProjectRootPath == nil {
       // A move holds the chat's ADE Cloud computer, or it is going to sleep:
       // the account's queue takes the message (and wakes it). The same
@@ -25731,14 +25916,26 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
 
   /// `permanent`: as for `deleteWorkSession`.
   /// `keepSubagents`: a deleted Lead's threads stay; without it the host deletes them too.
+  /// `allowAtRest`: allows deleting a sleeping cloud computer's saved copy without waking it
+  /// when no child on that computer is being kept, while still sending `keepSubagents: true`
+  /// if the computer is already live.
   func deleteChatSession(
     sessionId: String,
     at place: SyncPlace,
     permanent: Bool = false,
-    keepSubagents: Bool = false
+    keepSubagents: Bool = false,
+    allowAtRest: Bool = false,
+    queueWhenOffline: Bool = true,
+    beforeRetry: (@MainActor () async throws -> ChatDeleteRetryPreflight)? = nil
   ) async throws {
     defer { refreshBorrowedAfterDelete() }
     _ = try commandTarget(ofSession: sessionId, at: place)
+    let trimmedId = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+    if (!keepSubagents || (allowAtRest && cloudSessionRest(sessionId) != .deleted)),
+       try await deleteSavedCloudSession(sessionId, permanent: permanent) {
+      evictWorkExtraRetainedSession(id: trimmedId)
+      return
+    }
     if keepSubagents {
       // Saved-copy deletion on the account server cascades to every subagent,
       // so keeping threads requires the live host (`chat.delete` with `keepSubagents`).
@@ -25750,18 +25947,61 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       if cloudSessionRest(sessionId) == .asleep {
         try await wakeCloudComputerForChat(sessionId: sessionId)
       }
-    } else if try await deleteSavedCloudSession(sessionId, permanent: permanent) {
-      evictWorkExtraRetainedSession(id: sessionId.trimmingCharacters(in: .whitespacesAndNewlines))
-      return
     }
     let scope = try commandTarget(ofSession: sessionId, at: place)
-    _ = try await sendChatCommand(
-      action: chatActionName("chat.delete", sessionId: sessionId),
-      payload: AgentChatDeleteRequest(sessionId: sessionId, keepSubagents: keepSubagents ? true : nil),
+    try await sendIdempotentChatDelete(
+      sessionId: sessionId,
+      keepSubagents: keepSubagents,
       targetProjectId: scope.projectId,
-      targetProjectRootPath: scope.rootPath
+      targetProjectRootPath: scope.rootPath,
+      queueWhenOffline: queueWhenOffline,
+      beforeRetry: beforeRetry
     )
-    evictWorkExtraRetainedSession(id: sessionId.trimmingCharacters(in: .whitespacesAndNewlines))
+    evictWorkExtraRetainedSession(id: trimmedId)
+  }
+
+  /// Sends `chat.delete` with bounded reconnect retries after transient drops:
+  /// host `deleteSession` is idempotent, so a replay after a lost reply completes
+  /// cleanly instead of stranding the user on "Connection lost — outcome unknown".
+  /// Ordinary chat deletes default to `queueWhenOffline: true` to preserve offline
+  /// queueing; Lead/orchestration deletes pass `queueWhenOffline: false` with a
+  /// `beforeRetry` check that reconciles Recently Deleted and verifies ownership.
+  func sendIdempotentChatDelete(
+    sessionId: String,
+    keepSubagents: Bool,
+    targetProjectId: String?,
+    targetProjectRootPath: String?,
+    queueWhenOffline: Bool = true,
+    beforeRetry: (@MainActor () async throws -> ChatDeleteRetryPreflight)? = nil
+  ) async throws {
+    let action = chatActionName("chat.delete", sessionId: sessionId)
+    var args: [String: Any] = ["sessionId": sessionId]
+    if keepSubagents {
+      args["keepSubagents"] = true
+    }
+    try await performIdempotentChatDelete(beforeRetry: beforeRetry) {
+      let response = try await self.sendCommand(
+        action: action,
+        args: args,
+        disconnectOnTimeout: false,
+        targetProjectId: targetProjectId,
+        targetProjectRootPath: targetProjectRootPath,
+        queueWhenOffline: queueWhenOffline
+      )
+      if !queueWhenOffline,
+         let dict = response as? [String: Any],
+         (dict["queued"] as? Bool) == true
+      {
+        throw NSError(
+          domain: "ADE",
+          code: 24,
+          userInfo: [
+            NSLocalizedDescriptionKey: "Connection lost — outcome unknown.",
+            "ADEErrorCode": "connection_lost_outcome_unknown",
+          ]
+        )
+      }
+    }
   }
 
   /// The artifact a file read names, by id, stored uri or path.

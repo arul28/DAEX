@@ -350,9 +350,29 @@ struct WorkSidebarSectionHeader: View {
     }
   }
 
+  // A pinned List header can send a long press to its collapse button when
+  // the context menu lives on the surrounding row. Give both gestures to
+  // the same control and leave the separate PR button independent.
+  @ViewBuilder
+  private func headerButton<Label: View>(@ViewBuilder label: () -> Label) -> some View {
+    if let lane, let laneMenu, group.laneId != nil, !group.isOrphaned {
+      ADEMenu {
+        WorkWakeComputerMenuItem(lane: lane, actions: laneMenu)
+        WorkLaneContextMenuContent(lane: lane, actions: laneMenu, isBlocked: computer.blockedLine != nil)
+      } label: {
+        label()
+      } primaryAction: {
+        onToggle()
+      }
+      .menuStyle(.button)
+    } else {
+      Button(action: onToggle, label: label)
+    }
+  }
+
   private var headerRow: some View {
     HStack(spacing: isQuietRow ? 6 : 8) {
-      Button(action: onToggle) {
+      headerButton {
         HStack(spacing: WorkRootListScreen.workSectionHeaderTitleSpacing) {
           Image(systemName: collapsed ? "chevron.right" : "chevron.down")
             .font(.system(size: isQuietRow ? 8 : 9, weight: .bold))
@@ -509,12 +529,6 @@ struct WorkSidebarSectionHeader: View {
     .padding(.trailing, WorkSessionRow.cardHorizontalPadding(wide: minimal))
     .padding(.vertical, isQuietRow ? 3 : 8)
     .opacity(isQuietRow ? 0.72 : 1)
-    .adeContextMenu {
-      if let lane, let laneMenu, group.laneId != nil, !group.isOrphaned {
-        WorkWakeComputerMenuItem(lane: lane, actions: laneMenu)
-        WorkLaneContextMenuContent(lane: lane, actions: laneMenu, isBlocked: computer.blockedLine != nil)
-      }
-    }
   }
 
   /// Nothing to say when the worktree is clean and level with its base — an
@@ -717,85 +731,110 @@ struct WorkWakeComputerMenuItem: View {
 }
 
 /// Shared lane long-press contents for a session row's `Lane ▸` submenu and the
-/// lane divider itself, so the two surfaces cannot drift.
+/// lane divider itself, so the two surfaces cannot drift. Mirrors desktop's
+/// `buildLaneMenuGroups` order: what you do to the lane, where to go, copy,
+/// then appearance and manage.
 struct WorkLaneContextMenuContent: View {
   let lane: LaneSummary
   let actions: WorkSessionLaneMenuActions
   /// Its computer takes nothing now: only what needs no computer stays.
   var isBlocked = false
-  /// The chat's own menu has "Go to lane" and "Share lane…" beside this one.
+  /// The chat's own menu already carries "Go to lane" above this submenu.
   var isInChatMenu = false
 
+  private var isPinned: Bool { actions.isWorkPinned(lane) }
+
   var body: some View {
-    if !isInChatMenu {
+    Section {
+      if !isInChatMenu {
+        Button {
+          actions.onOpenInLanes(lane)
+        } label: {
+          Label("Open in Lanes", systemImage: "rectangle.stack")
+        }
+      }
+      if !isBlocked {
+        Button {
+          actions.onStartChat(lane)
+        } label: {
+          Label("Start chat in lane", systemImage: "plus.bubble")
+        }
+      }
       Button {
-        actions.onOpenInLanes(lane)
+        actions.onToggleWorkPin(lane)
       } label: {
-        Label("Open in Lanes", systemImage: "arrow.up.forward.square")
+        Label(
+          isPinned ? (isInChatMenu ? "Unpin lane" : "Unpin") : (isInChatMenu ? "Pin lane" : "Pin"),
+          systemImage: isPinned ? "pin.slash" : "pin"
+        )
       }
     }
-    if !isBlocked {
-      Button {
-        actions.onStartChat(lane)
-      } label: {
-        Label("Start chat in lane", systemImage: "plus.bubble")
+    Section {
+      LaneOpenInWebMenuItem(
+        lane: lane,
+        pullRequest: actions.pullRequest(lane),
+        title: isInChatMenu ? "Open lane in web" : "Open in web"
+      )
+      if !isBlocked, let shareTarget = actions.shareTarget(lane) {
+        LaneShareMenuButton(target: shareTarget)
       }
-    }
-    let isPinned = actions.isWorkPinned(lane)
-    Button {
-      actions.onToggleWorkPin(lane)
-    } label: {
-      Label(
-        isPinned ? "Unpin from Work sidebar" : "Pin to Work sidebar",
-        systemImage: isPinned ? "pin.slash" : "pin"
+      LaneCopyMenu(
+        lane: lane,
+        pullRequest: actions.pullRequest(lane),
+        title: isInChatMenu ? "Copy lane details" : "Copy"
       )
     }
-    LaneOpenInWebMenuItem(lane: lane, pullRequest: actions.pullRequest(lane))
-    if !isInChatMenu, !isBlocked, let shareTarget = actions.shareTarget(lane) {
-      LaneShareMenuButton(target: shareTarget)
+    if !isBlocked {
+      appearanceItems
+      if actions.canManage(lane) {
+        Section {
+          Button {
+            actions.onManage(lane)
+          } label: {
+            Label("Manage lane", systemImage: "slider.horizontal.3")
+          }
+        }
+      }
     }
-    LaneCopyMenu(lane: lane, pullRequest: actions.pullRequest(lane))
-    if !isBlocked { computerItems }
   }
 
   /// What the lane's computer, or the account for it, has to do.
   @ViewBuilder
-  private var computerItems: some View {
+  private var appearanceItems: some View {
     let resting = actions.restsOnCloud(lane)
-    if actions.isColorAvailable?(lane) ?? actions.colorAvailable, !resting {
-      ADEMenu {
-        ForEach(LaneColorPalette.entries) { entry in
-          Button {
-            actions.onSetColor(lane, entry.hex)
+    let colorAvailable = actions.isColorAvailable?(lane) ?? actions.colorAvailable
+    let canRename = actions.canRenameBranch(lane)
+    if (colorAvailable && !resting) || (!resting && canRename) {
+      Section {
+        if colorAvailable, !resting {
+          ADEMenu {
+            ForEach(LaneColorPalette.entries) { entry in
+              Button {
+                actions.onSetColor(lane, entry.hex)
+              } label: {
+                Label(entry.name, systemImage: lane.color?.lowercased() == entry.hex.lowercased()
+                  ? "checkmark.circle.fill"
+                  : "circle.fill")
+              }
+            }
+            Divider()
+            Button {
+              actions.onSetColor(lane, nil)
+            } label: {
+              Label("No color", systemImage: "circle.dashed")
+            }
           } label: {
-            Label(entry.name, systemImage: lane.color?.lowercased() == entry.hex.lowercased()
-              ? "checkmark.circle.fill"
-              : "circle.fill")
+            Label("Color", systemImage: "paintpalette")
+          }
+          LaneEmojiMenu(lane: lane, onSet: { actions.onSetEmoji(lane, $0) }, onAsk: { actions.onAskEmoji(lane) })
+        }
+        if !resting, canRename {
+          Button {
+            actions.onRenameBranch(lane)
+          } label: {
+            Label("Rename branch…", systemImage: "arrow.triangle.branch")
           }
         }
-        Divider()
-        Button {
-          actions.onSetColor(lane, nil)
-        } label: {
-          Label("No color", systemImage: "circle.dashed")
-        }
-      } label: {
-        Label("Color", systemImage: "paintpalette")
-      }
-      LaneEmojiMenu(lane: lane, onSet: { actions.onSetEmoji(lane, $0) }, onAsk: { actions.onAskEmoji(lane) })
-    }
-    if !resting, actions.canRenameBranch(lane) {
-      Button {
-        actions.onRenameBranch(lane)
-      } label: {
-        Label("Rename branch…", systemImage: "arrow.triangle.branch")
-      }
-    }
-    if actions.canManage(lane) {
-      Button {
-        actions.onManage(lane)
-      } label: {
-        Label("Manage lane", systemImage: "slider.horizontal.3")
       }
     }
   }
@@ -877,6 +916,54 @@ struct WorkSessionMoreMenuActions {
 struct WorkSaveAsScoutLabel: View {
   var body: some View {
     Label { Text("Save as \(Brand.botNoun.capitalized)") } icon: { Image(uiImage: BotsIconArt.frontFace(size: 18)) }
+  }
+}
+
+/// "Open <ScoutName>" context-menu label showing the Scout's live mini avatar
+/// and live name.
+private struct WorkOpenParentScoutLabel: View {
+  let botId: String
+  @ObservedObject private var store = BotsStore.shared
+
+  var body: some View {
+    let scout = workResolveParentScoutDisplay(botId: botId, store: store)
+    if let look = scout.look {
+      Label {
+        Text("Open \(scout.displayName)")
+      } icon: {
+        Image(uiImage: BotsIconArt.image([look], size: 18))
+      }
+    } else {
+      Label("Open \(scout.displayName)", systemImage: "arrow.up.left")
+    }
+  }
+}
+
+/// Live "Report back to <ScoutName>" / "Release from <ScoutName>" context-menu
+/// label so Scout renames update menu items in real time.
+private struct WorkScoutReportingMenuLabel: View {
+  let botId: String
+  let action: WorkReportingMenuAction
+  var subtitle: String? = nil
+  @ObservedObject private var store = BotsStore.shared
+
+  private var systemImage: String {
+    switch action {
+    case .reportBack: return "arrow.up.backward.and.arrow.down.forward"
+    case .stopReports: return "arrow.down.forward.and.arrow.up.backward"
+    }
+  }
+
+  var body: some View {
+    let scout = workResolveParentScoutDisplay(botId: botId, store: store)
+    let title = workReportingMenuLabel(action, parentTitle: scout.displayName)
+    if let subtitle {
+      Text(title)
+      Text(subtitle)
+      Image(systemName: systemImage)
+    } else {
+      Label(title, systemImage: systemImage)
+    }
   }
 }
 
@@ -1382,11 +1469,11 @@ struct WorkSessionListRow: View {
 
   // MARK: - Menu sections
   //
-  // Desktop's tree in desktop's order (`SessionContextMenu.tsx`), one native
-  // `Section` per block so iOS draws the dividers:
-  //   name · tag · lifecycle · hand off · agent · lane · copy · delete.
-  // Every item calls the command the desktop item calls, and an item the
-  // session type or the host cannot honour is hidden, not greyed.
+  // Desktop's live menu (`SessionContextMenu.tsx`), organised into the same
+  // focused submenus: Name & status, Change status, Workstream group, Lane,
+  // Notifications and Session, with the destructive tail last. Every item
+  // calls the command the desktop item calls, and an item the session type or
+  // the host cannot honour is hidden.
 
   fileprivate var canRename: Bool {
     !CursorCloudNaming.ownsName(session.cursorCloudAgentId)
@@ -1399,223 +1486,196 @@ struct WorkSessionListRow: View {
     tagAvailable && session.toolType == "claude-chat" && session.status == "running"
   }
 
-  /// Section 1 — what the row is called: Rename, Generate ▸.
   @ViewBuilder
-  fileprivate var nameMenuSection: some View {
-    Section {
-      if canRename {
-        Button {
-          onRename(session)
-        } label: {
-          Label("Rename", systemImage: "pencil")
-        }
-      }
-      generateNamesMenu
+  fileprivate var pinButton: some View {
+    Button {
+      onPin(session)
+    } label: {
+      Label(session.pinned ? "Unpin" : "Pin", systemImage: session.pinned ? "pin.slash" : "pin")
     }
   }
 
   @ViewBuilder
-  fileprivate var generateNamesMenu: some View {
+  fileprivate var nameAndStatusContent: some View {
+    let hasIdentityItems = canRename || canSetTag
+    if canRename {
+      Button {
+        onRename(session)
+      } label: {
+        Label("Rename", systemImage: "pencil")
+      }
+    }
+    if canSetTag {
+      Button {
+        onSetTag(session)
+      } label: {
+        Label("Set tag…", systemImage: "tag")
+      }
+    }
     if terminalIsAgentCli(session) && generateNamesAvailable && canRename {
+      if hasIdentityItems { Divider() }
       Button {
         onGenerateNames(session, ["title"])
       } label: {
         Label("Generate title", systemImage: "sparkles")
       }
     } else if isChat && generateNamesAvailable {
+      if hasIdentityItems { Divider() }
       let cloudOwned = !canRename
-      ADEMenu {
-        if !cloudOwned {
-          Button {
-            onGenerateNames(session, ["title"])
-          } label: {
-            Label("Chat title", systemImage: "textformat")
-          }
-        }
+      if !cloudOwned {
         Button {
-          onGenerateNames(session, ["laneName"])
+          onGenerateNames(session, ["title"])
         } label: {
-          Label("Lane name", systemImage: "arrow.triangle.branch")
+          Label("Generate chat title", systemImage: "sparkles")
         }
-        Button {
-          onGenerateNames(session, ["statusLine"])
-        } label: {
-          Label("Status line", systemImage: "text.alignleft")
-        }
-        Button {
-          onGenerateNames(
-            session,
-            cloudOwned ? ["laneName", "statusLine"] : ["title", "laneName", "statusLine"]
-          )
-        } label: {
-          Label(cloudOwned ? "Lane & status" : "All three", systemImage: "sparkles")
-        }
-      } label: {
-        Label("Generate", systemImage: "sparkles")
       }
-    }
-  }
-
-  /// Section 2 — how the row is filed: Pin, Set tag…, plus the phone-only
-  /// Mute and Select (the one way into multi-select).
-  @ViewBuilder
-  fileprivate func fileMenuSection(includesSelect: Bool) -> some View {
-    Section {
       Button {
-        onPin(session)
+        onGenerateNames(session, ["laneName"])
       } label: {
-        Label(session.pinned ? "Unpin" : "Pin", systemImage: session.pinned ? "pin.slash" : "pin")
+        Label("Generate lane name", systemImage: "sparkles")
       }
-      if canSetTag {
-        Button {
-          onSetTag(session)
-        } label: {
-          Label("Set tag…", systemImage: "tag")
-        }
+      Button {
+        onGenerateNames(session, ["statusLine"])
+      } label: {
+        Label("Generate status line", systemImage: "sparkles")
       }
-      if onAssignWorkGroup != nil || onCreateWorkGroup != nil {
-        ADEMenu {
-          ForEach(workGroups) { group in
-            Button {
-              onAssignWorkGroup?(
-                session,
-                sameWorkGroup(session.workGroup, group) ? nil : group
-              )
-            } label: {
-              if sameWorkGroup(session.workGroup, group) {
-                Label(group.name, systemImage: "checkmark")
-              } else {
-                Label(group.name, systemImage: WorkGroupAppearance.symbol(for: group.icon))
-              }
-            }
-          }
-          if !workGroups.isEmpty && (onCreateWorkGroup != nil || session.workGroup != nil) {
-            Divider()
-          }
-          if let onCreateWorkGroup {
-            Button {
-              onCreateWorkGroup(session)
-            } label: {
-              Label("New group…", systemImage: "plus")
-            }
-          }
-          if session.workGroup != nil, let onAssignWorkGroup {
-            Button {
-              onAssignWorkGroup(session, nil)
-            } label: {
-              Label("Remove from group", systemImage: "xmark")
-            }
-          }
-        } label: {
-          Label("Workstream group", systemImage: "square.stack.3d.up")
-        }
-      }
-      if isChat || !includesSelect {
-        ADEMenu {
-          Button {
-            PushNotificationService.shared.setMuted(!isMuted, sessionId: session.id)
-          } label: {
-            Label(isMuted ? "Unmute notifications" : "Mute notifications",
-                  systemImage: isMuted ? "bell" : "bell.slash")
-          }
-          Button {
-            SyncMenuSafePublisher.shared.service.presentSettings(.notifications)
-          } label: {
-            Label("Notification settings…", systemImage: "gearshape")
-          }
-        } label: {
-          Label(isMuted ? "Notifications, muted" : "Notifications", systemImage: isMuted ? "bell.slash" : "bell")
-        }
-      }
-      if includesSelect {
-        Button {
-          onLongPressSelect(session)
-        } label: {
-          Label("Select", systemImage: "checkmark.circle")
-        }
+      Button {
+        onGenerateNames(
+          session,
+          cloudOwned ? ["laneName", "statusLine"] : ["title", "laneName", "statusLine"]
+        )
+      } label: {
+        Label(cloudOwned ? "Generate lane & status" : "Generate all three", systemImage: "sparkles")
       }
     }
   }
 
-  /// Section 3 — everything that changes where the list files this row:
-  /// settle (state), snooze/wake (visibility), stop (runtime). Durations use a
-  /// native nested `Menu`. Keep it exhaustive: a row that reaches the end of
-  /// this block with nothing rendered is a row the user cannot un-hide.
   @ViewBuilder
-  fileprivate func lifecycleMenuSection(status: String) -> some View {
-    let canStopRuntime = canStopRuntime(status: status)
-    Section {
-      if canSettle {
-        Button {
-          settle()
-        } label: {
-          Label(settleLabel, systemImage: "checkmark.circle")
-        }
-      } else if settleBlockedOnInput {
-        // Disabled on purpose: it states the precondition instead of an item
-        // that silently vanished.
-        Button {} label: {
-          Label("Resolve input to settle", systemImage: "exclamationmark.bubble")
-        }
-        .disabled(true)
+  fileprivate var nameAndStatusMenu: some View {
+    if canRename || canSetTag
+      || ((isChat || (terminalIsAgentCli(session) && canRename)) && generateNamesAvailable) {
+      ADEMenu {
+        nameAndStatusContent
+      } label: {
+        Label(
+          terminalIsAgentCli(session) ? "Name" : (canRename ? "Name & status" : "Status"),
+          systemImage: "textformat"
+        )
       }
-      if canUnsettle {
-        Button {
-          onUnsettle(session)
-        } label: {
-          Label("Unsettle", systemImage: "arrow.uturn.backward.circle")
-        }
-      }
-      if canKeepActive {
-        Button {
-          onKeepActive(session)
-        } label: {
-          Label("Keep active", systemImage: "pin.circle")
-        }
-      }
-      if offersSnooze {
-        if isSnoozed {
-          Button {
-            onWake(session)
-          } label: {
-            Label("Wake now", systemImage: "sun.max")
-          }
+    }
+  }
+
+  @ViewBuilder
+  fileprivate var workGroupMenuContent: some View {
+    ForEach(workGroups) { group in
+      Button {
+        onAssignWorkGroup?(
+          session,
+          sameWorkGroup(session.workGroup, group) ? nil : group
+        )
+      } label: {
+        if sameWorkGroup(session.workGroup, group) {
+          Label(group.name, systemImage: "checkmark")
         } else {
-          ADEMenu {
-            ForEach(snoozeOptions, id: \.duration.id) { option in
-              Button {
-                onSnooze(session, option.duration)
-              } label: {
-                Label(option.duration.label, systemImage: option.duration.symbol)
-              }
+          Label(group.name, systemImage: WorkGroupAppearance.symbol(for: group.icon))
+        }
+      }
+    }
+    if !workGroups.isEmpty && (onCreateWorkGroup != nil || session.workGroup != nil) {
+      Divider()
+    }
+    if let onCreateWorkGroup {
+      Button {
+        onCreateWorkGroup(session)
+      } label: {
+        Label("New group…", systemImage: "plus")
+      }
+    }
+    if session.workGroup != nil, let onAssignWorkGroup {
+      Button {
+        onAssignWorkGroup(session, nil)
+      } label: {
+        Label("Remove from group", systemImage: "xmark")
+      }
+    }
+  }
+
+  @ViewBuilder
+  fileprivate var workGroupMenu: some View {
+    if onAssignWorkGroup != nil || onCreateWorkGroup != nil {
+      ADEMenu {
+        workGroupMenuContent
+      } label: {
+        Label("Workstream group", systemImage: "square.stack.3d.up")
+      }
+    }
+  }
+
+  @ViewBuilder
+  fileprivate var changeStatusContent: some View {
+    if canSettle {
+      Button {
+        settle()
+      } label: {
+        Label(settleLabel, systemImage: "checkmark.circle")
+      }
+    } else if settleBlockedOnInput {
+      Button {} label: {
+        Label("Resolve input to settle", systemImage: "exclamationmark.bubble")
+      }
+      .disabled(true)
+    }
+    if canUnsettle {
+      Button {
+        onUnsettle(session)
+      } label: {
+        Label("Unsettle", systemImage: "arrow.uturn.backward.circle")
+      }
+    }
+    if canKeepActive {
+      Button {
+        onKeepActive(session)
+      } label: {
+        Label("Keep active", systemImage: "pin.circle")
+      }
+    }
+    if offersSnooze {
+      Divider()
+      if isSnoozed {
+        Button {
+          onWake(session)
+        } label: {
+          Label("Wake now", systemImage: "sun.max")
+        }
+      } else {
+        ADEMenu {
+          ForEach(snoozeOptions, id: \.duration.id) { option in
+            Button {
+              onSnooze(session, option.duration)
+            } label: {
+              Label(option.duration.label, systemImage: option.duration.symbol)
             }
-          } label: {
-            Label("Snooze", systemImage: "moon.zzz")
           }
-        }
-      }
-      // Not destructive — the session and its transcript survive — so it sits
-      // here and never next to the deletes.
-      if canStopRuntime {
-        Button {
-          onStopRuntime(session)
         } label: {
-          Label("Stop runtime", systemImage: "stop.fill")
-        }
-      }
-      if let onToggleArchive = moreMenu.onToggleArchive {
-        Button {
-          onToggleArchive(session)
-        } label: {
-          Label(isArchived ? "Restore" : "Archive", systemImage: isArchived ? "arrow.uturn.backward" : "archivebox")
+          Label("Snooze", systemImage: "moon.zzz")
         }
       }
     }
   }
 
-  /// Section 4 — Hand off ▸ (`WorkSessionHandoffMenu`, kept with the hand-off
-  /// sheets it opens).
-  fileprivate var handoffMenuSection: some View {
+  @ViewBuilder
+  fileprivate var changeStatusMenu: some View {
+    if canSettle || settleBlockedOnInput || canUnsettle || canKeepActive || offersSnooze {
+      ADEMenu {
+        changeStatusContent
+      } label: {
+        Label("Change status", systemImage: "arrow.up.arrow.down.circle")
+      }
+    }
+  }
+
+  @ViewBuilder
+  fileprivate var handoffMenu: some View {
     WorkSessionHandoffMenu(
       session: session,
       record: chatSummary?.crossMachineHandoff ?? session.crossMachineHandoff,
@@ -1629,111 +1689,76 @@ struct WorkSessionListRow: View {
     )
   }
 
-  /// Section 5 — the agent itself: restart, Lead promotion/customization, promote / demote.
   @ViewBuilder
-  fileprivate var agentMenuSection: some View {
-    if canDemoteToPeer || canPromoteToSubagent
-      || ((isChat || terminalIsAgentCli(session)) && moreMenu.onOpenParent != nil)
-      || (isChat && (restartAvailable || leadMenu != nil || moreMenu.onFallbackChain != nil)) {
-      Section {
-        if let onOpenParent = moreMenu.onOpenParent {
-          Button {
-            onOpenParent(session)
-          } label: {
-            Label("Open \(parentChatTitle ?? "the chat that started it")", systemImage: "arrow.up.left")
+  fileprivate var reportingMenuItems: some View {
+    let parentBotId = nonEmptyTrimmed(session.parentBotId)
+    if canPromoteToSubagent {
+      Button {
+        onPromoteToSubagent(session)
+      } label: {
+        if let botId = parentBotId {
+          WorkScoutReportingMenuLabel(
+            botId: botId,
+            action: .reportBack,
+            subtitle: reportBackBlockedByFreeModel ? workAdeFreeModelsReportBackBlockedLine : nil
+          )
+        } else {
+          // A menu item's second Text is its subtitle: the reason.
+          Text(workReportingMenuLabel(.reportBack, parentTitle: parentChatTitle))
+          if reportBackBlockedByFreeModel {
+            Text(workAdeFreeModelsReportBackBlockedLine)
           }
+          Image(systemName: "arrow.up.backward.and.arrow.down.forward")
         }
-        if isChat, let leadMenu {
-          if session.isLead {
-            Button {
-              leadMenu.onCustomize(session)
-            } label: {
-              Label("Customize Lead…", systemImage: "sparkles")
-            }
-            WorkLeadStepsMenuItem(sessionId: session.id)
-            if let saveAsScout = leadMenu.onSaveAsScout {
-              Button {
-                saveAsScout(session)
-              } label: {
-                WorkSaveAsScoutLabel()
-              }
-            }
-            Button {
-              leadMenu.onDemote(session)
-            } label: {
-              Label("Demote to chat", systemImage: "arrow.down.circle")
-            }
-          } else {
-            Button {
-              leadMenu.onPromote(session)
-            } label: {
-              Label("Promote to Lead", systemImage: "sparkles")
-            }
-          }
-        }
-        if let onFallbackChain = moreMenu.onFallbackChain {
-          Button {
-            onFallbackChain(session)
-          } label: {
-            Label("Fallback chain…", systemImage: "arrow.triangle.swap")
-          }
-        }
-        if isChat && restartAvailable {
-          Button {
-            onRestartAgent(session)
-          } label: {
-            Label("Restart agent session", systemImage: "arrow.clockwise")
-          }
-        }
-        if canPromoteToSubagent {
-          Button {
-            onPromoteToSubagent(session)
-          } label: {
-            // A menu item's second Text is its subtitle: the reason.
-            Text(workReportingMenuLabel(.reportBack, parentTitle: parentChatTitle))
-            if reportBackBlockedByFreeModel {
-              Text(workAdeFreeModelsReportBackBlockedLine)
-            }
-            Image(systemName: "arrow.up.backward.and.arrow.down.forward")
-          }
-          .disabled(reportBackBlockedByFreeModel)
-        }
-        if canDemoteToPeer {
-          Button {
-            onDemoteToPeer(session)
-          } label: {
-            Label(
-              workReportingMenuLabel(.stopReports, parentTitle: parentChatTitle),
-              systemImage: "arrow.down.forward.and.arrow.up.backward"
-            )
-          }
+      }
+      .disabled(reportBackBlockedByFreeModel)
+    }
+    if canDemoteToPeer {
+      Button {
+        onDemoteToPeer(session)
+      } label: {
+        if let botId = parentBotId {
+          WorkScoutReportingMenuLabel(botId: botId, action: .stopReports)
+        } else {
+          Label(
+            workReportingMenuLabel(.stopReports, parentTitle: parentChatTitle),
+            systemImage: "arrow.down.forward.and.arrow.up.backward"
+          )
         }
       }
     }
   }
 
-  /// Section 6 — the lane: Go to lane, Manage lane, the PR shortcut, and the
-  /// `Lane ▸` submenu with the rest of the lane's own menu.
   @ViewBuilder
-  fileprivate var laneMenuSection: some View {
-    Section {
+  fileprivate var leadSubmenu: some View {
+    if session.isLead, let leadMenu {
+      ADEMenu {
+        WorkLeadStepsMenuItem(sessionId: session.id)
+        if let saveAsScout = leadMenu.onSaveAsScout {
+          Button {
+            saveAsScout(session)
+          } label: {
+            WorkSaveAsScoutLabel()
+          }
+        }
+        Button {
+          leadMenu.onDemote(session)
+        } label: {
+          Label("Demote to chat", systemImage: "arrow.down.circle")
+        }
+      } label: {
+        Label("Lead", systemImage: "brain")
+      }
+    }
+  }
+
+  @ViewBuilder
+  fileprivate var laneSubmenu: some View {
+    ADEMenu {
       Button {
         onGoToLane(session)
       } label: {
         Label("Go to lane", systemImage: "arrow.triangle.branch")
-      }
-      // Share the chat's lane (the main checkout too), on its own computer.
-      if let lane, let shareTarget = SyncMenuSafePublisher.shared.service.laneShareMenuTarget(for: lane) {
-        LaneShareMenuButton(target: shareTarget)
-      }
-      if let lane, let laneMenu {
-        if laneMenu.canManage(lane) {
-          Button {
-            laneMenu.onManage(lane)
-          } label: {
-            Label("Manage lane", systemImage: "slider.horizontal.3")
-          }
-        }
       }
       if let pullRequest {
         Button {
@@ -1743,17 +1768,117 @@ struct WorkSessionListRow: View {
         }
       }
       if let lane, let laneMenu {
-        ADEMenu {
-          WorkLaneContextMenuContent(lane: lane, actions: laneMenu, isInChatMenu: true)
-        } label: {
-          Label("Lane", systemImage: "square.stack.3d.up")
+        WorkLaneContextMenuContent(lane: lane, actions: laneMenu, isInChatMenu: true)
+      }
+    } label: {
+      Label("Lane", systemImage: "arrow.triangle.branch")
+    }
+  }
+
+  @ViewBuilder
+  fileprivate var notificationsMenu: some View {
+    ADEMenu {
+      Button {
+        PushNotificationService.shared.setMuted(!isMuted, sessionId: session.id)
+      } label: {
+        Label(
+          isMuted ? "Unmute notifications" : "Mute notifications",
+          systemImage: isMuted ? "bell" : "bell.slash"
+        )
+      }
+      Button {
+        SyncMenuSafePublisher.shared.service.presentSettings(.notifications)
+      } label: {
+        Label("Notification settings…", systemImage: "gearshape")
+      }
+    } label: {
+      Label(isMuted ? "Notifications, muted" : "Notifications", systemImage: isMuted ? "bell.slash" : "bell")
+    }
+  }
+
+  @ViewBuilder
+  fileprivate var copyItems: some View {
+    Button {
+      onCopyId(session)
+    } label: {
+      Label("Session ID", systemImage: "number")
+    }
+    Button {
+      onCopyDeepLink(session)
+    } label: {
+      Label("Session deep link", systemImage: "link")
+    }
+  }
+
+  @ViewBuilder
+  fileprivate func sessionSubmenuContent(status: String, onRestartCli: (() -> Void)?) -> some View {
+    let botId = nonEmptyTrimmed(session.parentBotId)
+    if let onOpenParent = moreMenu.onOpenParent, !session.isCtoChild || botId != nil {
+      Button {
+        onOpenParent(session)
+      } label: {
+        if let botId {
+          WorkOpenParentScoutLabel(botId: botId)
+        } else {
+          Label("Open \(parentChatTitle ?? "the chat that started it")", systemImage: "arrow.up.left")
         }
+      }
+    }
+    handoffMenu
+    if let onFallbackChain = moreMenu.onFallbackChain {
+      Button {
+        onFallbackChain(session)
+      } label: {
+        Label("Fallback chain…", systemImage: "arrow.triangle.swap")
+      }
+    }
+    reportingMenuItems
+    if let onOpenInWeb = moreMenu.onOpenInWeb {
+      Button {
+        onOpenInWeb(session)
+      } label: {
+        Label("Open in web", systemImage: "safari")
+      }
+    }
+    ADEMenu {
+      copyItems
+    } label: {
+      Label("Copy", systemImage: "doc.on.doc")
+    }
+    if isChat && restartAvailable {
+      Divider()
+      Button {
+        onRestartAgent(session)
+      } label: {
+        Label("Restart agent session", systemImage: "arrow.clockwise")
+      }
+    }
+    if let onRestartCli {
+      Divider()
+      Button(action: onRestartCli) {
+        Label("Restart agent session", systemImage: "arrow.clockwise")
+      }
+    }
+    if let onToggleArchive = moreMenu.onToggleArchive {
+      Divider()
+      Button {
+        onToggleArchive(session)
+      } label: {
+        Label(isArchived ? "Restore" : "Archive", systemImage: isArchived ? "arrow.uturn.backward" : "archivebox")
       }
     }
   }
 
-  /// Section 7 — Copy ▸.
-  fileprivate var copyMenuSection: some View {
+  /// The small menu of a row whose computer takes nothing now. Its reason
+  /// and the actions that need no live runtime stay reachable.
+  @ViewBuilder
+  fileprivate func blockedMenu(_ line: String, saysWhy: Bool) -> some View {
+    if saysWhy {
+      Section { Label(line, systemImage: "desktopcomputer") }
+    }
+    Section {
+      pinButton
+    }
     Section {
       if let onOpenInWeb = moreMenu.onOpenInWeb {
         Button {
@@ -1763,76 +1888,60 @@ struct WorkSessionListRow: View {
         }
       }
       ADEMenu {
-        Button {
-          onCopyId(session)
-        } label: {
-          Label("Session ID", systemImage: "number")
-        }
-        Button {
-          onCopyDeepLink(session)
-        } label: {
-          Label("Session deep link", systemImage: "link")
-        }
+        copyItems
       } label: {
         Label("Copy", systemImage: "doc.on.doc")
       }
     }
   }
 
-  /// The whole menu of a row whose computer takes nothing now. In an open
-  /// chat's ⋯ no line over a row says why, so the menu does.
-  @ViewBuilder
-  fileprivate func blockedMenu(_ line: String, saysWhy: Bool) -> some View {
-    if saysWhy {
-      Section { Label(line, systemImage: "desktopcomputer") }
-    }
-    Section {
-      Button {
-        onPin(session)
-      } label: {
-        Label(session.pinned ? "Unpin" : "Pin", systemImage: session.pinned ? "pin.slash" : "pin")
-      }
-    }
-    copyMenuSection
-  }
-
-  /// Destructive, last, and behind a divider — the whole point of the reorder.
+  /// Destructive, last, and behind a divider — the whole point of the order.
   @ViewBuilder
   fileprivate func destructiveMenuSection(status: String) -> some View {
-    if canStopAndDeleteSession(status: status) || shouldShowDeleteAction || canDeleteStoppedSession(status: status) {
+    if canStopRuntime(status: status)
+      || canStopAndDeleteSession(status: status)
+      || shouldShowDeleteAction
+      || canDeleteStoppedSession(status: status) {
       Section {
-      if canStopAndDeleteSession(status: status) {
-        Button(role: .destructive) {
-          onDeleteSession(session)
-        } label: {
-          Label("Stop & delete", systemImage: "trash")
+        if canStopRuntime(status: status) {
+          Button {
+            onStopRuntime(session)
+          } label: {
+            Label("Stop runtime", systemImage: "stop.fill")
+          }
         }
-      }
-      if shouldShowDeleteAction {
-        Button(role: .destructive) {
-          onDelete(session)
-        } label: {
-          Label(session.isLead ? "Delete Lead…" : "Delete chat", systemImage: "trash")
+        if canStopAndDeleteSession(status: status) {
+          Button(role: .destructive) {
+            onDeleteSession(session)
+          } label: {
+            Label("Stop & delete", systemImage: "trash")
+          }
         }
-      }
-      if canDeleteStoppedSession(status: status) {
-        Button(role: .destructive) {
-          onDeleteSession(session)
-        } label: {
-          Label("Delete session", systemImage: "trash")
+        if shouldShowDeleteAction {
+          Button(role: .destructive) {
+            onDelete(session)
+          } label: {
+            Label(session.isLead ? "Delete Lead…" : "Delete chat", systemImage: "trash")
+          }
         }
-      }
+        if canDeleteStoppedSession(status: status) {
+          Button(role: .destructive) {
+            onDeleteSession(session)
+          } label: {
+            Label("Delete session", systemImage: "trash")
+          }
+        }
       }
     }
   }
 }
 
-/// The session's actions, in desktop's order (`SessionContextMenu.tsx`):
-/// identity, filing, lifecycle, hand off, agent, lane, copy, then the deletes
-/// behind a divider. ONE list for every place a session offers its actions:
-/// the Work list row's long-press menu and the open chat's ⋯ (phone header,
-/// the Duo's rail, the iPad toolbar). Only the list offers Select, the way
-/// into multi-select.
+/// The session's actions, in desktop's live-menu layout
+/// (`SessionContextMenu.tsx`): a few top rows, then focused submenus (Name &
+/// status, Change status, Workstream group, Lane, Notifications, Session), and
+/// the destructive tail last. ONE list for every place a session offers its
+/// actions: the Work list row's long-press menu, a Lead shelf tile, and the
+/// open chat's ⋯. Only the list offers Select, the way into multi-select.
 struct WorkSessionActionsMenuContent: View {
   /// Carries `isMuted` from whoever observes the mute state (the Work list,
   /// or the open chat), so this menu observes nothing itself.
@@ -1884,16 +1993,47 @@ struct WorkSessionActionsMenuContent: View {
       if let lane = row.lane, let laneMenu = row.laneMenu {
         WorkWakeComputerMenuItem(lane: lane, actions: laneMenu)
       }
-      row.nameMenuSection
-      row.fileMenuSection(includesSelect: includesSelect)
-      row.lifecycleMenuSection(status: status)
-      row.handoffMenuSection
-      row.agentMenuSection
-      if let onRestartCli {
-        Button("Restart agent session", systemImage: "arrow.clockwise", action: onRestartCli)
+      Section {
+        if row.session.isLead, let leadMenu = row.leadMenu {
+          Button {
+            leadMenu.onCustomize(row.session)
+          } label: {
+            Label("Customize Lead…", systemImage: "slider.horizontal.3")
+          }
+        }
+        row.nameAndStatusMenu
+        row.pinButton
+        if includesSelect {
+          Button {
+            row.onLongPressSelect(row.session)
+          } label: {
+            Label("Select", systemImage: "checkmark.circle")
+          }
+        }
+        if row.isChat, !row.session.isLead, let leadMenu = row.leadMenu {
+          Button {
+            leadMenu.onPromote(row.session)
+          } label: {
+            Label("Promote to Lead", systemImage: "sparkles")
+          }
+        }
       }
-      row.laneMenuSection
-      row.copyMenuSection
+      Section {
+        row.leadSubmenu
+        row.changeStatusMenu
+        row.workGroupMenu
+        row.laneSubmenu
+        if row.isChat || !includesSelect {
+          row.notificationsMenu
+        }
+      }
+      Section {
+        ADEMenu {
+          row.sessionSubmenuContent(status: status, onRestartCli: onRestartCli)
+        } label: {
+          Label("Session", systemImage: row.isChat ? "message" : "terminal")
+        }
+      }
       row.destructiveMenuSection(status: status)
     }
   }
@@ -2018,110 +2158,6 @@ extension EnvironmentValues {
 
 private struct WorkChatChildRosterKey: EnvironmentKey {
   static let defaultValue = WorkChatChildRoster.empty
-}
-
-/// An OPEN shell drawer: caret header + rows. Drawers default collapsed
-/// (`workIsNestedDrawerCollapsed`); a collapsed one renders as a
-/// `WorkNestedDrawerMark` instead. Tapping the header collapses it.
-/// Nested subagents have no drawer: they live in the parent's Chat Info.
-struct WorkNestedSessionSection<Content: View>: View {
-  let group: WorkShellDrawer
-  let onCollapse: () -> Void
-  let content: () -> Content
-
-  init(
-    group: WorkShellDrawer,
-    onCollapse: @escaping () -> Void,
-    @ViewBuilder content: @escaping () -> Content
-  ) {
-    self.group = group
-    self.onCollapse = onCollapse
-    self.content = content
-  }
-
-  var body: some View {
-    VStack(alignment: .leading, spacing: 4) {
-      Button(action: onCollapse) {
-        HStack(spacing: 5) {
-          Image(systemName: "chevron.down")
-            .font(.system(size: 8, weight: .bold))
-            .foregroundStyle(ADEColor.textMuted)
-            .frame(width: 9, alignment: .center)
-          Image(systemName: "terminal")
-            .font(.system(size: 9, weight: .medium))
-            .foregroundStyle(ADEColor.textMuted)
-          Text(group.label)
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(ADEColor.textMuted)
-            .textCase(.uppercase)
-            .tracking(0.4)
-          Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
-        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-        .contentShape(Rectangle())
-      }
-      .buttonStyle(.plain)
-      .accessibilityLabel(group.label)
-      .accessibilityHint("Collapses nested sessions")
-      .accessibilityValue("Expanded")
-
-      VStack(spacing: 3) {
-        content()
-      }
-    }
-    .padding(.leading, 14)
-    .overlay(alignment: .leading) {
-      Rectangle()
-        .fill(ADEColor.glassBorder.opacity(0.75))
-        .frame(width: 1)
-        .padding(.leading, 3)
-    }
-  }
-}
-
-/// A parent's COLLAPSED shell drawer, as one thin mark under the card: the
-/// terminal icon, the count, and the one state worth seeing. Tapping it opens
-/// the drawer. iOS's own: desktop lists attached shells in the chat's actions
-/// pane instead of under the row.
-struct WorkNestedDrawerMark: View {
-  let group: WorkShellDrawer
-  let onOpen: () -> Void
-
-  var body: some View {
-    HStack(spacing: 4) {
-      Button(action: onOpen) {
-        HStack(spacing: 4) {
-          Image(systemName: "terminal")
-            .font(.system(size: 9, weight: .medium))
-          Text("\(group.children.count)")
-            .font(.caption2.monospacedDigit())
-          WorkNestedStatusGlyph(status: group.status)
-        }
-        .foregroundStyle(ADEColor.textMuted)
-        .padding(.horizontal, 6)
-        .frame(minHeight: 32)
-        .contentShape(Rectangle())
-      }
-      .buttonStyle(.plain)
-      .accessibilityLabel(accessibilityLabel)
-      .accessibilityHint("Expands nested sessions")
-      Spacer(minLength: 0)
-    }
-    .padding(.leading, 8)
-  }
-
-  /// "Show N shells", plus the status word VoiceOver would otherwise lose.
-  private var accessibilityLabel: String {
-    let base = "Show \(group.label)"
-    switch group.status {
-    case .failed: return "\(base), Failed"
-    case .needsYou: return "\(base), Needs you"
-    case .running: return "\(base), Running"
-    case .none: return base
-    }
-  }
 }
 
 /// The one state a nested mark shows beside its count: a red cross for

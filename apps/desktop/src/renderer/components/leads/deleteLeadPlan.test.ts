@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { OpenProjectBinding, TerminalSessionSummary } from "../../../shared/types";
-import { buildLeadLaneRows, resolveLeadSourcesForDelete, type LeadSource } from "./deleteLeadPlan";
+import { buildLeadLaneRows, requireSource, resolveLeadSourcesForDelete, type LeadSource } from "./deleteLeadPlan";
 
 function makeLocalPin(key: string): OpenProjectBinding {
   return {
@@ -151,5 +151,26 @@ describe("resolveLeadSourcesForDelete", () => {
     expect(rows[0]!.own).toBe(true);
     expect(rows[1]!.source.state).toBe("off");
     expect(rows[1]!.chats.map((c) => c.session.id)).toEqual(["helper-cloud-1"]);
+  });
+
+  it("tags a live cloud source dropping to unavailable with its own savedKey as not_connected", () => {
+    const cloudPin = makeRemotePin("remote:cloud-1", "cloud-1");
+    const cloud = { instanceId: "inst-1", laneId: "lane-1", machineKey: "MK-Cloud-1", state: "running" } as NonNullable<LeadSource["cloud"]>;
+    const live = makeSource({ pin: cloudPin, name: "DAEX Cloud", state: "live", cloud, savedKey: null });
+
+    const dropped = makeSource({ pin: cloudPin, name: "DAEX Cloud", state: "unavailable", cloud, savedKey: "mk-cloud-1" });
+    let droppedErr: unknown;
+    try { requireSource(live, [dropped]); } catch (err) { droppedErr = err; }
+    expect((droppedErr as { code?: unknown })?.code).toBe("not_connected");
+
+    const wrongKey = makeSource({ pin: cloudPin, name: "DAEX Cloud", state: "unavailable", cloud, savedKey: "mk-other" });
+    let wrongKeyErr: unknown;
+    try { requireSource(live, [wrongKey]); } catch (err) { wrongKeyErr = err; }
+    expect((wrongKeyErr as { code?: unknown })?.code).toBeUndefined();
+
+    const asleep = makeSource({ pin: cloudPin, name: "DAEX Cloud", state: "asleep", cloud, savedKey: "mk-cloud-1" });
+    let asleepErr: unknown;
+    try { requireSource(live, [asleep]); } catch (err) { asleepErr = err; }
+    expect((asleepErr as { code?: unknown })?.code).toBeUndefined();
   });
 });

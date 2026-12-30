@@ -40,6 +40,7 @@ import {
   CROSS_MACHINE_RETURN_REFUSED_CODE,
   decodeAcceptCrossMachineHandoffResult,
   decodeCrossMachineDestinationPreflightResult,
+  crossMachinePreflightRoute,
   isCrossMachineHandoffActive,
   pickCrossMachineTargetConfig,
   withoutCrossMachinePermissionFields,
@@ -166,7 +167,20 @@ export type CrossMachineMoveCaller = {
   requestedByTitle?: string | null;
 };
 
+function assertCliKeepsModel(source: CrossMachineHandoffSource, requested?: string | null): void {
+  const picked = requested?.trim();
+  if (!source.cliToolType || !picked || !source.modelId || picked === source.modelId) return;
+  const before = getModelById(source.modelId) ?? resolveModelAlias(source.modelId);
+  const after = getModelById(picked) ?? resolveModelAlias(picked);
+  if (before && after && before.id === after.id) return;
+  throw new AdeExpectedError("Moving a CLI session keeps its model. Move it first, then change the model in the CLI.", "user");
+}
+
 export type CrossMachineHandoffSource = {
+  presetId?: string | null;
+  credentialId?: string | null;
+  instanceId?: string | null;
+  inheritedUnattended?: true;
   sessionId: string;
   isWorkChat: boolean;
   turnActive: boolean;
@@ -766,6 +780,7 @@ export function createCrossMachineHandoffOrchestrator(deps: CrossMachineHandoffO
         "The person just declined moving this chat. Don't ask again for a couple of minutes; ask them in the chat if it matters.",
       );
     }
+    assertCliKeepsModel(source, args.targetModelId);
     const targetModelId = args.targetModelId?.trim() || source.modelId?.trim();
     if (!targetModelId) throw new Error("Pick the model the other machine should continue with.");
     // An agent's move never chooses its own permissions (whatever the caller
@@ -1030,6 +1045,8 @@ export function createCrossMachineHandoffOrchestrator(deps: CrossMachineHandoffO
       clone: persisted.request.clone,
       args: {
         targetModelId: prepared.capsule.target.targetModelId,
+        ...crossMachinePreflightRoute(prepared.capsule.route),
+        inheritedUnattended: prepared.capsule.source.inheritedUnattended,
         sourceBranchRef: prepared.capsule.source.branchRef,
         sourceHeadSha: prepared.capsule.source.headSha,
         mode: persisted.record.mode,
@@ -1044,7 +1061,7 @@ export function createCrossMachineHandoffOrchestrator(deps: CrossMachineHandoffO
     let preflight = await callPreflight(transport, input);
     // A clean lane there that is only behind is safe to fast-forward: the
     // destination re-checks everything and only ever runs `merge --ff-only`.
-    if (preflight.laneFastForward && !prepared.capsule.gitBundle && !prepared.capsule.batchMove) {
+    if (!preflight.blockingErrors.length && preflight.laneFastForward && !prepared.capsule.gitBundle && !prepared.capsule.batchMove) {
       await transport.callAction({
         machine: persisted.request.machine,
         originUrl: prepared.capsule.source.originUrl,
@@ -1511,6 +1528,7 @@ export function createCrossMachineHandoffOrchestrator(deps: CrossMachineHandoffO
     if (!sourceSessionId) throw new Error("A source chat is required.");
     const source = deps.getSource(sourceSessionId);
     if (!source) throw markExpected(new Error("The source chat could not be loaded."), "user");
+    assertCliKeepsModel(source, args.targetModelId);
     const targetModelId = args.targetModelId?.trim() || (source.cliToolType ? source.modelId?.trim() : undefined);
     if (!targetModelId) throw new Error("Pick the model the other machine should continue with.");
     const transport = requireTransport();
@@ -1524,12 +1542,17 @@ export function createCrossMachineHandoffOrchestrator(deps: CrossMachineHandoffO
     if (!inspection.branchRef || !inspection.headSha) {
       throw new Error("This chat's lane is not on a branch with a commit, so it can't move.");
     }
+    const target = getModelById(targetModelId) ?? resolveModelAlias(targetModelId);
+    const keepRoute = target && resolveProviderGroupForModel(target) === source.provider
+      && (!source.presetId || target.id === source.modelId);
     const preflight = await callPreflight(transport, {
       machine: machine.machineKey,
       originUrl: inspection.originUrl,
       preview: true,
       args: {
         targetModelId,
+        ...(keepRoute ? crossMachinePreflightRoute(source) : {}),
+        inheritedUnattended: source.inheritedUnattended,
         sourceBranchRef: inspection.branchRef,
         sourceHeadSha: inspection.headSha,
         mode: args.mode === "fork" ? "fork" : "brief",

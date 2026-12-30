@@ -69,17 +69,14 @@ struct LaneBatchManageSheet: View {
   @State private var selectedIds: Set<String>
   @State private var depthsByLane: [String: WorkLeadDeleteDepth] = [:]
   @State private var extraBranchesByLane: [String: LaneDeleteExtraBranches] = [:]
-  @State private var extraBranchesSeeded: Set<String> = []
+  @State private var seededBranchIdentityByLane: [String: String] = [:]
   @State private var expandedIds: Set<String> = []
   @State private var riskByLaneId: [String: LaneDeleteRisk] = [:]
   @State private var riskFailedLaneIds: Set<String> = []
   @State private var cloudOpenedByLaneId: [String: CloudLaneDeleteOpenedRead] = [:]
   @State private var loadingRisks = false
-  @State private var deletedIds: Set<String> = []
-  @State private var rowErrors: [String: String] = [:]
   @State private var errorMessage: String?
   @State private var busy = false
-  @State private var retry = false
   /// Where each lane was as the sheet opened: the copies the person was shown.
   @State private var places: [String: Result<SyncPlace, Error>]
   #if DEBUG
@@ -120,6 +117,8 @@ struct LaneBatchManageSheet: View {
     _selectedIds = State(initialValue: Set(initialSelectable))
     _riskByLaneId = State(initialValue: previewRisksByLaneId)
     var seededExtra: [String: LaneDeleteExtraBranches] = [:]
+    var seededDepths: [String: WorkLeadDeleteDepth] = [:]
+    var seededIdentities: [String: String] = [:]
     for snapshot in snapshots {
       if let risk = previewRisksByLaneId[snapshot.lane.id] {
         let fallback = normalizedPrBranchName(risk.branchRef ?? snapshot.lane.branchRef)
@@ -127,10 +126,17 @@ struct LaneBatchManageSheet: View {
           for: risk.effectiveBranches(fallbackBranch: fallback),
           branchMismatch: risk.branchMismatch == true
         )
+        seededIdentities[snapshot.lane.id] = "\(risk.branchMismatch == true)|\(risk.branchRef ?? "")|\(risk.checkedOutBranchRef ?? "")"
+        if risk.branchMismatch == true {
+          var depth = WorkLeadDeleteDepth()
+          depth.localBranch = false
+          seededDepths[snapshot.lane.id] = depth
+        }
       }
     }
+    _depthsByLane = State(initialValue: seededDepths)
     _extraBranchesByLane = State(initialValue: seededExtra)
-    _extraBranchesSeeded = State(initialValue: Set(previewRisksByLaneId.keys))
+    _seededBranchIdentityByLane = State(initialValue: seededIdentities)
     _expandedIds = State(initialValue: previewExpandedIds)
     self.isPreviewFixture = true
   }
@@ -151,9 +157,7 @@ struct LaneBatchManageSheet: View {
   }
 
   private var selectableSnapshots: [LaneListSnapshot] {
-    snapshots.filter {
-      $0.lane.laneType != "primary" && !deletedIds.contains($0.lane.id)
-    }
+    snapshots.filter { $0.lane.laneType != "primary" }
   }
 
   private var activeSelectedSnapshots: [LaneListSnapshot] {
@@ -182,7 +186,7 @@ struct LaneBatchManageSheet: View {
   private var archivableLaneIds: [String] {
     snapshots
       .map(\.lane)
-      .filter { $0.archivedAt == nil && $0.laneType != "primary" && !deletedIds.contains($0.id) }
+      .filter { $0.archivedAt == nil && $0.laneType != "primary" }
       .map(\.id)
   }
 
@@ -222,7 +226,7 @@ struct LaneBatchManageSheet: View {
   }
 
   private func assessment(for snapshot: LaneListSnapshot) -> LaneDeleteRowAssessment {
-    guard selectedIds.contains(snapshot.lane.id), !deletedIds.contains(snapshot.lane.id) else { return .clean }
+    guard selectedIds.contains(snapshot.lane.id) else { return .clean }
     if let kept = keptCloudLane(for: snapshot) {
       let chatCount = KeptCloudLane.savedChats(kept, sync: syncService).count
       return LaneDeleteRowAssessment.goneChats(count: max(1, chatCount))
@@ -244,15 +248,18 @@ struct LaneBatchManageSheet: View {
     let risk = effectiveRisk(for: snapshot)
     let protected = risk.isPrimaryBranchProtected
     let d = depth(for: snapshot.lane.id)
+    let extraLocal = selectedExtraLocalBranches(for: snapshot)
     let takesRemote = !checkFailed && d.remoteBranch && !protected && risk.remoteBranchBlocked == nil && !risk.resolvedRemoteHostKind.isLocalOnly
     return LaneDeleteRowAssessment.local(
       laneName: snapshot.lane.displayName,
       branchName: normalizedPrBranchName(risk.branchRef ?? snapshot.lane.branchRef),
       risk: checkFailed ? nil : risk,
       checkFailed: checkFailed,
-      deleteLocalBranch: d.localBranch && !protected,
+      deleteLocalBranch: (d.localBranch || !extraLocal.isEmpty) && !protected,
       deleteRemoteBranch: takesRemote,
-      extraRemoteBranches: selectedExtraRemoteBranches(for: snapshot)
+      extraRemoteBranches: selectedExtraRemoteBranches(for: snapshot),
+      deleteOriginalLocalBranch: d.localBranch && !protected,
+      extraLocalBranches: extraLocal
     )
   }
 
@@ -269,8 +276,6 @@ struct LaneBatchManageSheet: View {
       let assessed = assessment(for: snapshot)
       if let hard = assessed.hardBlockers.first {
         out.append(BatchBlocker(laneId: snapshot.lane.id, laneName: snapshot.lane.displayName, isHard: true, reason: hard.title))
-      } else if let err = rowErrors[snapshot.lane.id] {
-        out.append(BatchBlocker(laneId: snapshot.lane.id, laneName: snapshot.lane.displayName, isHard: false, reason: err))
       }
     }
     return out
@@ -286,7 +291,6 @@ struct LaneBatchManageSheet: View {
     var parts: [String] = []
     if count > 0 { parts.append("Deletes \(count) lane\(count == 1 ? "" : "s")") }
     if stayed > 0 { parts.append("\(stayed) stay\(stayed == 1 ? "s" : "")") }
-    if !deletedIds.isEmpty { parts.append("\(deletedIds.count) deleted") }
     return parts.isEmpty ? "Select a lane to delete" : parts.joined(separator: " · ")
   }
 
@@ -325,7 +329,7 @@ struct LaneBatchManageSheet: View {
       .navigationBarTitleDisplayMode(.inline)
       .toolbar {
         ToolbarItem(placement: .cancellationAction) {
-          Button(deletedIds.isEmpty ? "Cancel" : "Close") { dismiss() }
+          Button("Cancel") { dismiss() }
             .disabled(busy)
         }
       }
@@ -361,22 +365,6 @@ struct LaneBatchManageSheet: View {
 
   private var deleteBody: some View {
     VStack(alignment: .leading, spacing: 14) {
-      if !deletedIds.isEmpty {
-        HStack(spacing: 8) {
-          Text("\(deletedIds.count) deleted")
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(ADEColor.success)
-          Text("·").foregroundStyle(ADEColor.textMuted)
-          Text("\(selectableSnapshots.count) remaining")
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(ADEColor.warningText)
-          Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(ADEColor.warning.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-      }
-
       if let borrowedWarning = cloudBorrowedDeleteSentence(
         borrowedComputers,
         subject: activeSelectedSnapshots.count == 1 ? .lane : .lanes
@@ -428,12 +416,11 @@ struct LaneBatchManageSheet: View {
   @ViewBuilder
   private func batchLaneRow(_ snapshot: LaneListSnapshot) -> some View {
     let lane = snapshot.lane
-    let isDone = deletedIds.contains(lane.id)
     let isCloud = isCloudSnapshot(snapshot)
     let isKeptCloud = keptCloudLane(for: snapshot) != nil
     let isCloudAsleep = isCloud && !isKeptCloud && (cloudOpenedByLaneId[lane.id]?.asleep ?? laneRestsOnCloud(lane.id, sync: syncService))
     let isPrimary = lane.laneType == "primary"
-    let locked = isPrimary || isDone
+    let locked = isPrimary
     let isSelected = !locked && selectedIds.contains(lane.id)
     let risk = effectiveRisk(for: snapshot)
     let fallbackBranch = normalizedPrBranchName(risk.branchRef ?? lane.branchRef)
@@ -441,140 +428,116 @@ struct LaneBatchManageSheet: View {
     let canExpand = isSelected && !isCloud && !branches.isEmpty
     let isExpanded = canExpand && expandedIds.contains(lane.id)
     let assessed = assessment(for: snapshot)
-    let rowError = rowErrors[lane.id]
     let emoji = lane.emoji?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     let nameColor = isSelected
       ? (lane.color.map { LaneColorPalette.displayColor(forHex: $0, fallback: ADEColor.textPrimary) } ?? ADEColor.textPrimary)
       : ADEColor.textSecondary
 
-    if isDone {
-      HStack(spacing: 10) {
-        Image(systemName: "checkmark.circle.fill")
-          .font(.callout)
-          .foregroundStyle(ADEColor.success)
-        if !emoji.isEmpty {
-          Text(emoji).font(.subheadline)
-        }
-        Text(lane.displayName)
-          .font(.subheadline)
-          .foregroundStyle(ADEColor.textMuted)
-          .lineLimit(1)
-        Spacer(minLength: 4)
-        Text("Deleted")
-          .font(.caption.weight(.medium))
-          .foregroundStyle(ADEColor.success)
-      }
-      .padding(.horizontal, 12)
-      .padding(.vertical, 10)
-    } else {
-      VStack(alignment: .leading, spacing: 0) {
-        HStack(alignment: .center, spacing: 8) {
-          Button {
-            setSelected(lane.id, !isSelected)
-          } label: {
-            HStack(alignment: .center, spacing: 10) {
-              LaneDeleteTick(on: isSelected, quiet: true)
-                .opacity(locked ? 0.35 : 1)
-              VStack(alignment: .leading, spacing: 2) {
-                HStack(alignment: .center, spacing: 5) {
-                  if !emoji.isEmpty {
-                    Text(emoji).font(.subheadline)
-                  }
-                  Text(lane.displayName)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(nameColor)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                  if isCloud {
-                    Image(systemName: ADECloudMachine.symbol)
-                      .font(.caption2.weight(.semibold))
-                      .foregroundStyle(ADEColor.textMuted)
-                      .accessibilityLabel(Brand.cloudName)
-                  }
-                  if rowError != nil {
-                    ADEKitTag(text: "Failed", tone: .crit)
-                  } else if isSelected && assessed.isHardBlocked {
-                    ADEKitTag(text: "Blocked", tone: .crit)
-                  } else if isKeptCloud {
-                    ADEKitTag(text: "Computer deleted", tone: .neutral)
-                  } else if isCloudAsleep {
-                    ADEKitTag(text: "Asleep", tone: .neutral)
-                  }
+    VStack(alignment: .leading, spacing: 0) {
+      HStack(alignment: .center, spacing: 8) {
+        Button {
+          setSelected(lane.id, !isSelected)
+        } label: {
+          HStack(alignment: .center, spacing: 10) {
+            LaneDeleteTick(on: isSelected, quiet: true)
+              .opacity(locked ? 0.35 : 1)
+            VStack(alignment: .leading, spacing: 2) {
+              HStack(alignment: .center, spacing: 5) {
+                if !emoji.isEmpty {
+                  Text(emoji).font(.subheadline)
                 }
-                Text(isPrimary ? "Main checkout stays" : (isSelected ? (fallbackBranch.isEmpty ? (isCloud ? Brand.cloudName : "Lane") : fallbackBranch) : "Lane stays"))
-                  .font(isPrimary || !isSelected || fallbackBranch.isEmpty ? .caption : .caption2.monospaced())
-                  .foregroundStyle(ADEColor.textMuted)
+                Text(lane.displayName)
+                  .font(.subheadline.weight(.semibold))
+                  .foregroundStyle(nameColor)
                   .lineLimit(1)
-                  .truncationMode(.middle)
+                  .truncationMode(.tail)
+                if isCloud {
+                  Image(systemName: ADECloudMachine.symbol)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(ADEColor.textMuted)
+                    .accessibilityLabel(Brand.cloudName)
+                }
+                if isSelected && assessed.isHardBlocked {
+                  ADEKitTag(text: "Blocked", tone: .crit)
+                } else if isKeptCloud {
+                  ADEKitTag(text: "Computer deleted", tone: .neutral)
+                } else if isCloudAsleep {
+                  ADEKitTag(text: "Asleep", tone: .neutral)
+                }
               }
-              Spacer(minLength: 0)
+              Text(isPrimary ? "Main checkout stays" : (isSelected ? (fallbackBranch.isEmpty ? (isCloud ? Brand.cloudName : "Lane") : fallbackBranch) : "Lane stays"))
+                .font(isPrimary || !isSelected || fallbackBranch.isEmpty ? .caption : .caption2.monospaced())
+                .foregroundStyle(ADEColor.textMuted)
+                .lineLimit(1)
+                .truncationMode(.middle)
             }
-            .padding(.leading, 12)
-            .padding(.vertical, 10)
-            .contentShape(Rectangle())
+            Spacer(minLength: 0)
           }
-          .buttonStyle(.plain)
-          .disabled(locked || busy)
+          .padding(.leading, 12)
+          .padding(.vertical, 10)
+          .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(locked || busy)
 
-          if canExpand {
-            let expandLabel = branches.count == 1 ? "Branch" : "\(branches.count) branches"
-            LaneDeleteExpandButton(
-              label: expandLabel,
-              isExpanded: isExpanded,
-              accessibilityTitle: "branches for \(lane.displayName)"
-            ) {
-              withAnimation(.smooth(duration: 0.2)) {
-                if expandedIds.remove(lane.id) == nil { expandedIds.insert(lane.id) }
-              }
+        if canExpand {
+          let expandLabel = branches.count == 1 ? "Branch" : "\(branches.count) branches"
+          LaneDeleteExpandButton(
+            label: expandLabel,
+            isExpanded: isExpanded,
+            accessibilityTitle: "branches for \(lane.displayName)"
+          ) {
+            withAnimation(.smooth(duration: 0.2)) {
+              if expandedIds.remove(lane.id) == nil { expandedIds.insert(lane.id) }
             }
-            .padding(.trailing, 12)
           }
-        }
-
-        if rowError != nil || (isSelected && (assessed.isHardBlocked || !assessed.reasons.isEmpty)) {
-          LaneDeleteRiskCallout(
-            laneName: lane.displayName,
-            assessment: assessed,
-            style: .inline,
-            inlineError: rowError,
-            disabled: busy,
-            onUnselect: !locked ? { setSelected(lane.id, false) } : nil,
-            onCheckAgain: !locked ? { Task { await refreshRisk(for: snapshot) } } : nil
-          )
-          .padding(.leading, 40)
           .padding(.trailing, 12)
-          .padding(.bottom, isExpanded ? 8 : 10)
         }
+      }
 
-        if isExpanded {
-          LaneDeleteBranchPickerRows(
-            risk: risk,
-            fallbackBranch: fallbackBranch,
-            deleteLocalBranch: depth(for: lane.id).localBranch,
-            deleteRemoteBranch: depth(for: lane.id).remoteBranch,
-            extraBranches: extraBranches(for: lane.id),
-            disabled: busy,
-            onSetLocalBranch: { on in
-              var next = depth(for: lane.id)
-              next.localBranch = on
-              depthsByLane[lane.id] = next
-            },
-            onSetRemoteBranch: { on in
-              var next = depth(for: lane.id)
-              next.remoteBranch = on
-              depthsByLane[lane.id] = next
-            },
-            onSetExtraBranch: { branchName, scope, on in
-              var next = extraBranches(for: lane.id)
-              next.set(branchName, scope: scope, on: on)
-              extraBranchesByLane[lane.id] = next
-            }
-          )
-          .padding(.leading, 40)
-          .padding(.trailing, 12)
-          .padding(.top, 2)
-          .padding(.bottom, 12)
-        }
+      if isSelected && (assessed.isHardBlocked || !assessed.reasons.isEmpty) {
+        LaneDeleteRiskCallout(
+          laneName: lane.displayName,
+          assessment: assessed,
+          style: .inline,
+          inlineError: nil,
+          disabled: busy,
+          onUnselect: !locked ? { setSelected(lane.id, false) } : nil,
+          onCheckAgain: !locked ? { Task { await refreshRisk(for: snapshot) } } : nil
+        )
+        .padding(.leading, 40)
+        .padding(.trailing, 12)
+        .padding(.bottom, isExpanded ? 8 : 10)
+      }
+
+      if isExpanded {
+        LaneDeleteBranchPickerRows(
+          risk: risk,
+          fallbackBranch: fallbackBranch,
+          deleteLocalBranch: depth(for: lane.id).localBranch,
+          deleteRemoteBranch: depth(for: lane.id).remoteBranch,
+          extraBranches: extraBranches(for: lane.id),
+          disabled: busy,
+          onSetLocalBranch: { on in
+            var next = depth(for: lane.id)
+            next.localBranch = on
+            depthsByLane[lane.id] = next
+          },
+          onSetRemoteBranch: { on in
+            var next = depth(for: lane.id)
+            next.remoteBranch = on
+            depthsByLane[lane.id] = next
+          },
+          onSetExtraBranch: { branchName, scope, on in
+            var next = extraBranches(for: lane.id)
+            next.set(branchName, scope: scope, on: on)
+            extraBranchesByLane[lane.id] = next
+          }
+        )
+        .padding(.leading, 40)
+        .padding(.trailing, 12)
+        .padding(.top, 2)
+        .padding(.bottom, 12)
       }
     }
   }
@@ -629,7 +592,6 @@ struct LaneBatchManageSheet: View {
           if busy || loadingRisks { ProgressView().controlSize(.small) }
           Text(
             busy ? "Deleting…"
-              : retry ? "Retry remaining"
               : activeSelectedSnapshots.count == 1 ? "Delete 1 lane"
               : "Delete \(activeSelectedSnapshots.count) lanes"
           )
@@ -652,7 +614,6 @@ struct LaneBatchManageSheet: View {
     } else {
       selectedIds.remove(laneId)
       expandedIds.remove(laneId)
-      rowErrors.removeValue(forKey: laneId)
     }
   }
 
@@ -710,13 +671,25 @@ struct LaneBatchManageSheet: View {
     if let fetched = await syncService.laneDeleteRisk(for: snapshot.lane.id, at: resolvedPlace) {
       riskByLaneId[snapshot.lane.id] = fetched
       riskFailedLaneIds.remove(snapshot.lane.id)
-      if !extraBranchesSeeded.contains(snapshot.lane.id) {
+      let branchIdentity = "\(fetched.branchMismatch == true)|\(fetched.branchRef ?? "")|\(fetched.checkedOutBranchRef ?? "")"
+      if seededBranchIdentityByLane[snapshot.lane.id] != branchIdentity {
+        if fetched.branchMismatch == true {
+          // Delete the branch the worktree is on now; the lane's recorded branch is opt-in.
+          var depth = depthsByLane[snapshot.lane.id] ?? WorkLeadDeleteDepth()
+          depth.localBranch = false
+          depth.remoteBranch = false
+          depthsByLane[snapshot.lane.id] = depth
+        } else if seededBranchIdentityByLane[snapshot.lane.id] != nil {
+          var depth = depthsByLane[snapshot.lane.id] ?? WorkLeadDeleteDepth()
+          depth.localBranch = true
+          depthsByLane[snapshot.lane.id] = depth
+        }
         let fallback = normalizedPrBranchName(fetched.branchRef ?? snapshot.lane.branchRef)
         extraBranchesByLane[snapshot.lane.id] = LaneDeleteExtraBranches.initial(
           for: fetched.effectiveBranches(fallbackBranch: fallback),
           branchMismatch: fetched.branchMismatch == true
         )
-        extraBranchesSeeded.insert(snapshot.lane.id)
+        seededBranchIdentityByLane[snapshot.lane.id] = branchIdentity
       }
     } else {
       riskFailedLaneIds.insert(snapshot.lane.id)
@@ -749,142 +722,232 @@ struct LaneBatchManageSheet: View {
   @MainActor
   private func deleteSelected() async {
     guard canConfirmDelete else { return }
-    busy = true
-    errorMessage = nil
-    rowErrors = [:]
-    defer { busy = false }
-
     let targets = activeSelectedSnapshots
     let localTargets = targets.filter { !isCloudSnapshot($0) }
     let cloudTargets = targets.filter { isCloudSnapshot($0) }
 
-    // Preflight all selected local lanes BEFORE deleting any lane so newly discovered
-    // work, branch switches, or nested repos halt for review instead of being auto-approved.
-    var preflightFailed = false
-    for snapshot in localTargets {
-      let priorAssessment = assessment(for: snapshot)
-      if let resolvedPlace = try? place(snapshot.lane.id),
-         let fresh = await syncService.laneDeleteRisk(for: snapshot.lane.id, at: resolvedPlace)
-      {
-        riskByLaneId[snapshot.lane.id] = fresh
-        let freshAssessment = assessment(for: snapshot)
-        if freshAssessment.hasUnseenRiskCompared(to: priorAssessment) {
-          rowErrors[snapshot.lane.id] = freshAssessment.hardBlockers.first?.title
-            ?? "This lane changed since it was checked. Review its warnings and try again."
-          if freshAssessment.hasBranchMismatch && !priorAssessment.hasBranchMismatch {
-            expandedIds.insert(snapshot.lane.id)
-          }
-          preflightFailed = true
-        }
-      } else if !priorAssessment.hasUnsavedOrUnknown {
-        rowErrors[snapshot.lane.id] = "Couldn’t re-check this lane before deleting. Try again."
-        preflightFailed = true
-      }
+    // Capture every lane's confirmed options before dismissing so the person can
+    // walk away immediately while SyncService and cloud actions delete in the background.
+    struct LocalDeleteSpec {
+      let laneId: String
+      let displayName: String
+      let fallbackBranch: String?
+      let placeResult: Result<SyncPlace, Error>
+      let priorAssessment: LaneDeleteRowAssessment
+      let priorRisk: LaneDeleteRisk
+      let priorRiskFailed: Bool
+      let deleteBranch: Bool
+      let deleteRemoteBranch: Bool
+      let force: Bool
+      let allowBranchMismatch: Bool
+      let extraLocalBranches: [String]
+      let extraRemoteBranches: [String]
+      let expectedBranch: String?
+      let expectedRemoteCommit: String?
     }
-    if preflightFailed {
-      retry = true
-      ADEHaptics.warning()
-      return
+    struct CloudDeleteSpec {
+      let laneId: String
+      let displayName: String
+      let kept: CloudLaneWithoutComputer?
+      let target: CloudLaneDeleteTarget?
+      let restedAt: Double?
     }
 
-    var newlyDeleted: [String] = []
-
-    // 1. Delete local lanes with bounded concurrency.
-    let localResults = await runLaneDeleteBatchWithConcurrency(laneIds: localTargets.map(\.lane.id)) { laneId in
-      guard let snapshot = localTargets.first(where: { $0.lane.id == laneId }) else { return }
+    let localSpecs: [LocalDeleteSpec] = localTargets.map { snapshot in
+      let laneId = snapshot.lane.id
       let assessed = assessment(for: snapshot)
       let risk = effectiveRisk(for: snapshot)
       let protected = risk.isPrimaryBranchProtected
       let d = depth(for: laneId)
       let takesLocal = d.localBranch && !protected
       let takesRemote = d.remoteBranch && !protected && risk.remoteBranchBlocked == nil && !risk.resolvedRemoteHostKind.isLocalOnly
-      try await syncService.deleteLane(
-        laneId,
-        at: place(laneId),
+      let extraLocal = selectedExtraLocalBranches(for: snapshot)
+      let extraRemote = risk.resolvedRemoteHostKind.isLocalOnly ? [] : selectedExtraRemoteBranches(for: snapshot)
+      return LocalDeleteSpec(
+        laneId: laneId,
+        displayName: snapshot.lane.displayName,
+        fallbackBranch: snapshot.lane.branchRef,
+        placeResult: places[laneId] ?? .failure(syncPlaceChangedError),
+        priorAssessment: assessed,
+        priorRisk: risk,
+        priorRiskFailed: riskFailedLaneIds.contains(laneId),
         deleteBranch: takesLocal,
         deleteRemoteBranch: takesRemote,
         force: assessed.hasUnsavedOrUnknown,
         allowBranchMismatch: assessed.hasBranchMismatch,
-        extraLocalBranches: selectedExtraLocalBranches(for: snapshot),
-        extraRemoteBranches: selectedExtraRemoteBranches(for: snapshot),
+        extraLocalBranches: extraLocal,
+        extraRemoteBranches: extraRemote,
         expectedBranch: nonEmptyTrimmed(risk.branchRef) ?? normalizedPrBranchName(snapshot.lane.branchRef),
         expectedRemoteCommit: takesRemote ? risk.remoteBranchCommit : nil
       )
     }
 
-    for result in localResults {
-      switch result.result {
-      case .success:
-        deletedIds.insert(result.laneId)
-        selectedIds.remove(result.laneId)
-        expandedIds.remove(result.laneId)
-        newlyDeleted.append(result.laneId)
-      case .failure(let error):
-        rowErrors[result.laneId] = SyncUserFacingError.message(for: error)
-      }
-    }
-
-    // 2. Delete cloud lanes one at a time (each may ask "Delete without a copy").
-    var touchedCloud = false
-    for snapshot in cloudTargets {
-      let laneId = snapshot.lane.id
-      if let kept = keptCloudLane(for: snapshot) {
-        touchedCloud = true
-        if await KeptCloudLane.delete(kept, sync: syncService) {
-          deletedIds.insert(laneId)
-          selectedIds.remove(laneId)
-          newlyDeleted.append(laneId)
-        } else {
-          rowErrors[laneId] = "Couldn’t delete \(snapshot.lane.displayName)."
-        }
-        continue
-      }
-      guard let target = cloudTarget(for: snapshot) else {
-        rowErrors[laneId] = "\(Brand.name) couldn’t find this lane’s computer on your account."
-        continue
-      }
-      touchedCloud = true
-      guard let client = await syncService.cloudServerClient() else {
-        rowErrors[laneId] = "Sign in to \(Brand.name), then try again."
-        continue
-      }
-      if let why = await CloudLaneComputerDelete.notOnThisAccount(target.instanceId, client: client) {
-        rowErrors[laneId] = why
-        continue
-      }
-      let opened = cloudOpenedByLaneId[laneId]
-      let outcome = await CloudLaneComputerDelete.run(
-        client: client,
-        instanceId: target.instanceId,
-        accountMachineKey: target.accountMachineKey,
-        laneId: target.laneId,
-        name: target.laneName,
-        onlyIfRestedAt: opened?.restedAt,
-        sync: syncService
+    let cloudSpecs: [CloudDeleteSpec] = cloudTargets.map { snapshot in
+      CloudDeleteSpec(
+        laneId: snapshot.lane.id,
+        displayName: snapshot.lane.displayName,
+        kept: keptCloudLane(for: snapshot),
+        target: cloudTarget(for: snapshot),
+        restedAt: cloudOpenedByLaneId[snapshot.lane.id]?.restedAt
       )
-      if outcome.keptByPerson {
-        rowErrors[laneId] = "Kept."
-        continue
-      }
-      if outcome.checkAgain {
-        rowErrors[laneId] = outcome.failure ?? "This computer was used after \(Brand.name) checked its work. Check again, then delete."
-        await refreshRisk(for: snapshot)
-        continue
-      }
-      if let why = outcome.failure {
-        rowErrors[laneId] = why
-        continue
-      }
-      CloudLaneActions.shared.deleted(instanceId: target.instanceId)
-      deletedIds.insert(laneId)
-      selectedIds.remove(laneId)
-      newlyDeleted.append(laneId)
     }
 
-    if touchedCloud { await syncService.refreshCloudServerInstances() }
-    if !newlyDeleted.isEmpty { await onComplete() }
-    if rowErrors.isEmpty { dismiss(); return }
-    retry = true
-    ADEHaptics.error()
+    let sync = syncService
+    let complete = onComplete
+    dismiss()
+
+    Task { @MainActor in
+      @MainActor func checkLocalSpec(_ spec: LocalDeleteSpec, at resolvedPlace: SyncPlace) async -> String? {
+        guard let fresh = await sync.laneDeleteRisk(for: spec.laneId, at: resolvedPlace) else {
+          if spec.priorRiskFailed { return nil }
+          return "Couldn’t re-check \(spec.displayName) before deleting. Check your connection and try again."
+        }
+        if !spec.priorRiskFailed, WorkLeadDeleteModel.checkoutIdentityChanged(prior: spec.priorRisk, fresh: fresh) {
+          return "\(spec.displayName) switched branches since it was checked. Open Delete again to review its branches."
+        }
+        let freshProtected = fresh.isPrimaryBranchProtected
+        let freshRemoteAllowed = !freshProtected && fresh.remoteBranchBlocked == nil && !fresh.resolvedRemoteHostKind.isLocalOnly
+        let freshExtraRemoteAllowed = fresh.resolvedRemoteHostKind.isLocalOnly ? [] : spec.extraRemoteBranches
+        let freshAssessment = LaneDeleteRowAssessment.local(
+          laneName: spec.displayName,
+          branchName: normalizedPrBranchName(fresh.branchRef ?? spec.fallbackBranch),
+          risk: fresh,
+          checkFailed: false,
+          deleteLocalBranch: (spec.deleteBranch || !spec.extraLocalBranches.isEmpty) && !freshProtected,
+          deleteRemoteBranch: spec.deleteRemoteBranch && freshRemoteAllowed,
+          extraRemoteBranches: freshExtraRemoteAllowed,
+          deleteOriginalLocalBranch: spec.deleteBranch && !freshProtected,
+          extraLocalBranches: spec.extraLocalBranches
+        )
+        if freshAssessment.hasUnseenRiskCompared(to: spec.priorAssessment) {
+          return freshAssessment.hardBlockers.first?.title
+            ?? "\(spec.displayName) changed since it was checked. Open Delete again to review its warnings."
+        }
+        return nil
+      }
+
+      // 0. Preflight ALL selected local lanes BEFORE deleting ANY local or cloud lane.
+      var preflightFailures: [String] = []
+      var resolvedPlaces: [String: SyncPlace] = [:]
+      for spec in localSpecs {
+        do {
+          let resolvedPlace = try spec.placeResult.get()
+          resolvedPlaces[spec.laneId] = resolvedPlace
+          if let why = await checkLocalSpec(spec, at: resolvedPlace) {
+            preflightFailures.append(why)
+          }
+        } catch {
+          preflightFailures.append("\(spec.displayName): \(SyncUserFacingError.message(for: error))")
+        }
+      }
+      if !preflightFailures.isEmpty {
+        ADEHaptics.warning()
+        CloudLaneActions.shared.toast = ADEToastMessage(
+          text: preflightFailures.count == 1 ? "Couldn’t delete lane" : "Couldn’t delete \(preflightFailures.count) lanes",
+          kind: .failure,
+          detail: preflightFailures.joined(separator: " ")
+        )
+        return
+      }
+
+      var failures: [String] = []
+      var notes: [String] = []
+      var deletedAny = false
+
+      // 1. Delete local lanes with bounded concurrency, per-lane spinners, and execution-time re-check.
+      let localResults = await runLaneDeleteBatchWithConcurrency(laneIds: localSpecs.map(\.laneId)) { laneId in
+        guard let spec = localSpecs.first(where: { $0.laneId == laneId }),
+              let resolvedPlace = resolvedPlaces[laneId] else { return }
+        if let why = await sync.runBackgroundLaneDeletion(
+          spec.laneId,
+          at: resolvedPlace,
+          deleteBranch: spec.deleteBranch,
+          deleteRemoteBranch: spec.deleteRemoteBranch,
+          force: spec.force,
+          allowBranchMismatch: spec.allowBranchMismatch,
+          extraLocalBranches: spec.extraLocalBranches,
+          extraRemoteBranches: spec.extraRemoteBranches,
+          expectedBranch: spec.expectedBranch,
+          expectedRemoteCommit: spec.expectedRemoteCommit,
+          preflightCheck: { await checkLocalSpec(spec, at: resolvedPlace) }
+        ) {
+          throw NSError(domain: "ADE", code: 50, userInfo: [NSLocalizedDescriptionKey: why])
+        }
+      }
+
+      for result in localResults {
+        let name = localSpecs.first(where: { $0.laneId == result.laneId })?.displayName ?? result.laneId
+        switch result.result {
+        case .success:
+          deletedAny = true
+        case .failure(let error):
+          failures.append("\(name): \(SyncUserFacingError.message(for: error))")
+        }
+      }
+
+      // 2. Delete cloud lanes one at a time.
+      for spec in cloudSpecs {
+        if let kept = spec.kept {
+          if await KeptCloudLane.delete(kept, sync: sync) {
+            deletedAny = true
+          } else {
+            failures.append("Couldn’t delete \(spec.displayName).")
+          }
+          continue
+        }
+        guard let target = spec.target else {
+          failures.append("\(Brand.name) couldn’t find \(spec.displayName)’s computer on your account.")
+          continue
+        }
+        guard let client = await sync.cloudServerClient() else {
+          failures.append("Sign in to \(Brand.name), then try again.")
+          continue
+        }
+        if let why = await CloudLaneComputerDelete.notOnThisAccount(target.instanceId, client: client) {
+          failures.append("\(spec.displayName): \(why)")
+          continue
+        }
+        let outcome = await CloudLaneComputerDelete.run(
+          client: client,
+          instanceId: target.instanceId,
+          accountMachineKey: target.accountMachineKey,
+          laneId: target.laneId,
+          name: target.laneName,
+          onlyIfRestedAt: spec.restedAt,
+          sync: sync
+        )
+        if outcome.keptByPerson { continue }
+        if outcome.checkAgain {
+          failures.append("\(spec.displayName): \(outcome.failure ?? "This computer was used after \(Brand.name) checked its work. Check again, then delete.")")
+          continue
+        }
+        if let why = outcome.failure {
+          failures.append("\(spec.displayName): \(why)")
+          continue
+        }
+        CloudLaneActions.shared.deleted(instanceId: target.instanceId)
+        deletedAny = true
+        if outcome.chatsLeft {
+          notes.append("\(spec.displayName): \(Brand.name) couldn’t delete all its chats; remove the rest in Work.")
+        }
+      }
+
+      if !cloudSpecs.isEmpty { await sync.refreshCloudServerInstances() }
+      if deletedAny { await complete() }
+      if !failures.isEmpty {
+        ADEHaptics.error()
+        CloudLaneActions.shared.toast = ADEToastMessage(
+          text: failures.count == 1 ? "Couldn’t delete lane" : "Couldn’t delete \(failures.count) lanes",
+          kind: .failure,
+          detail: failures.joined(separator: " ")
+        )
+      } else if !notes.isEmpty {
+        CloudLaneActions.shared.toast = ADEToastMessage(
+          text: "Deleted lanes",
+          kind: .info,
+          detail: notes.joined(separator: " ")
+        )
+      }
+    }
   }
 }

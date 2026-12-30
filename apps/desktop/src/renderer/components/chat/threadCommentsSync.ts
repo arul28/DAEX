@@ -11,7 +11,10 @@ import {
 } from "../../../shared/threadComments";
 import { shouldHoldThreadCommentOnDevice } from "../../state/cloudSavedChatsSync";
 import { withChatPin } from "./chatMachinePin";
-import { consumePendingOpenBundleThreadComments } from "./remoteChatOpenBundle";
+import {
+  clearCachedBundledThreadComments,
+  consumePendingOpenBundleThreadComments,
+} from "./remoteChatOpenBundle";
 import { isThreadCommentGone, isTransientThreadCommentError, threadCommentError, threadCommentRawError } from "./threadCommentErrors";
 import {
   deleteHeldThreadComment,
@@ -334,7 +337,11 @@ async function sendCreate(
     // Deleted here, or settled by the host's own update, while that read was out.
     const entry = outboxComment(sessionId, localId);
     if (!entry) return { linkFailed: false };
-    const saved = await withChatPin(pin, (chatPin) => api.create(threadCommentCreateArgs(entry.comment), chatPin));
+    const saved = await withChatPin(pin, (chatPin) => withInvalidatedBundledThreadComments(
+      sessionId,
+      chatPin,
+      () => api.create(threadCommentCreateArgs(entry.comment), chatPin),
+    ));
     if (saved?.clientId) run.keepsClientIds = true;
     // No entry left: the host's update came before this answer and settled it
     // (a send may have taken it since), or it was deleted here, and then its
@@ -360,6 +367,24 @@ async function sendCreate(
   }
 }
 
+/**
+ * Clears cached bundled thread comments both before and after a host write so
+ * neither an earlier bundle nor an intervening read while the write was in
+ * flight can survive as a stale warm-reselect hit.
+ */
+export async function withInvalidatedBundledThreadComments<T>(
+  sessionId: string,
+  pin: OpenProjectBinding | null | undefined,
+  run: () => Promise<T>,
+): Promise<T> {
+  clearCachedBundledThreadComments(sessionId, pin);
+  try {
+    return await run();
+  } finally {
+    clearCachedBundledThreadComments(sessionId, pin);
+  }
+}
+
 /** The host saved this comment; its own update may have brought it already. */
 export function addHostComment(sessionId: string, saved: ChatThreadComment): void {
   if (hostThreadComments(sessionId)?.some((comment) => comment.id === saved.id)) return;
@@ -376,14 +401,22 @@ export async function writeThreadCommentChange(
   const { commentId, deleted, clientId: _clientId, ...patch } = change;
   try {
     if (!deleted) {
-      const saved = await write((pin) => api.update({ sessionId, commentId, ...patch }, pin));
+      const saved = await write((pin) => withInvalidatedBundledThreadComments(
+        sessionId,
+        pin,
+        () => api.update({ sessionId, commentId, ...patch }, pin),
+      ));
       // Before the first list too: a read already out must not put the old text back.
       if (saved?.id) {
         changeHostThreadComments(sessionId, (host) => host.map((comment) => (comment.id === saved.id ? saved : comment)));
       }
       return;
     }
-    await write((pin) => api.delete({ sessionId, commentId }, pin));
+    await write((pin) => withInvalidatedBundledThreadComments(
+      sessionId,
+      pin,
+      () => api.delete({ sessionId, commentId }, pin),
+    ));
   } catch (error) {
     if (!isThreadCommentGone(error)) throw error;
   }
@@ -647,6 +680,7 @@ export function discardFailedThreadComment(sessionId: string, commentId: string,
  * feed is not connected. False when the host's list could not be shown.
  */
 export async function reconcileThreadComments(sessionId: string, pin: OpenProjectBinding, api: ThreadCommentsApi): Promise<boolean> {
+  clearCachedBundledThreadComments(sessionId, pin);
   const read = async () => {
     const list = await api.list({ sessionId }, pin);
     return Array.isArray(list) ? list : null;
@@ -658,7 +692,7 @@ export async function reconcileThreadComments(sessionId: string, pin: OpenProjec
 export async function refreshThreadComments(
   sessionId: string,
   pin: OpenProjectBinding | null | undefined,
-  options?: { preferOpenBundle?: boolean },
+  options?: { preferOpenBundle?: boolean; connectionMark?: string; allowCachedReuse?: boolean },
 ): Promise<void> {
   const api = threadCommentsApi();
   if (!api || !pin) return;
@@ -668,7 +702,10 @@ export async function refreshThreadComments(
         // The sibling `loadHistory` effect of this commit starts
         // `chat.openBundle` first, so its answer can stand in for a read.
         await Promise.resolve();
-        const bundle = await consumePendingOpenBundleThreadComments(sessionId, pin);
+        const bundle = await consumePendingOpenBundleThreadComments(sessionId, pin, {
+          connectionMark: options.connectionMark,
+          allowCachedReuse: options.allowCachedReuse,
+        });
         return bundle.hit ? bundle.comments : null;
       });
       if (seeded) return;

@@ -190,17 +190,7 @@
   .ade-psi-holder[data-grow="true"] > .ade-icc { animation: none; }
 }
 
-/* One line when it fits. Else the actions move together to a second line. */
-.ade-psi-strip[data-cloud-cli] {
-  flex-wrap: wrap;
-  height: auto;
-  min-height: 34px;
-  padding-block: 4px;
-  gap: 2px 6px;
-}
-[data-cloud-cli] .ade-psi-text { flex: 0 1 auto; }
-[data-cloud-cli] .ade-psi-why { width: 18px; margin-left: -4px; margin-right: auto; }
-.ade-psi-cloud-actions { display: flex; flex: 0 1 auto; flex-wrap: wrap; margin-left: -4px; }
+/* A way to continue, inside a strip (CloudWaysStrip in CloudChatRecovery.tsx). */
 .ade-psi-action {
   display: inline-flex;
   align-items: center;
@@ -217,5 +207,6 @@
 .ade-psi-action svg { flex: none; width: 12px; height: 12px; }
 .ade-psi-action:hover { background: color-mix(in srgb, var(--color-fg) 8%, transparent); color: var(--color-fg); }
 .ade-psi-action[data-primary] { color: color-mix(in srgb, var(--psi-accent) 82%, var(--color-fg)); }
+[data-theme="light"] .ade-psi-action[data-primary] { color: color-mix(in srgb, var(--psi-accent) 50%, var(--color-fg)); }
 .ade-psi-action:focus-visible { outline: 2px solid color-mix(in srgb, var(--psi-accent) 70%, var(--color-fg)); outline-offset: -1px; }
 @media (pointer: coarse) { .ade-psi-action { height: 32px; } }

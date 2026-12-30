@@ -25,6 +25,7 @@ import { codedError, encodeCodedErrorMessage, isErrnoLikeCode } from "../../../s
 import { LaneShareError } from "../../../../../ade-cli/src/services/sync/laneShareError";
 import type { LaneShareCaller } from "../../../shared/laneShareRights";
 import { stampedAdeVersion } from "../../../../../ade-cli/src/services/remoteMcp/remoteMcpAccount";
+import { DRAFT_VALIDATION } from "../../../shared/draftValidation";
 import { AdeExpectedError, carryExpected } from "../../../shared/expectedError";
 import fs from "node:fs";
 import os from "node:os";
@@ -83,9 +84,9 @@ import {
 import {
   getApiCredentialSummary,
   listApiCredentials,
-  removeApiCredential,
   storeApiCredential,
 } from "../ai/apiKeyStore";
+import { listAccountProviderApiKeys, removeProviderApiKey, saveAccountProviderApiKey, setProviderApiKeyWhere } from "../ai/accountProviderKeys";
 import type { ApiCredentialStoreArgs } from "../../../shared/types/apiCredentials";
 import type { JevDecideRequest } from "../../../shared/types/jev";
 import { readTerminalListWatchesArgs, readTerminalUnwatchArgs, readTerminalWatchArgs, readVerifiedRemoteTerminalWatcher } from "../../../shared/terminalWatch";
@@ -176,6 +177,7 @@ import type {
   DraftCreateArgs,
   DraftDeleteArgs,
   DraftGetArgs,
+  DraftSendNowArgs,
   DraftUpdateArgs,
 } from "../../../shared/types/chat";
 import type { AutomationRule } from "../../../shared/types/config";
@@ -360,16 +362,18 @@ import { BOT_SETTING_SCOPE, ctoBotIdFor, ctoBotScopeFor, parseBotRows } from "..
 import { isBotId, type BotRegistryChange, type BotRegistryParse } from "../../../shared/types/bots";
 import {
   assertProjectCtoScout,
+  assertBotRegistryUnchanged,
   botRegistryChangeNeedsRegistry,
   botRegistryRowsOf,
   isBotDeleteWrite,
   isBotScoutRegistryWrite,
+  planBotRegistryBatch,
   planBotRegistryChange,
   readBotRegistryChange,
   readBotRegistryWrite,
 } from "../bots/botRegistryWrites";
-import { ctoHomeKeys, readCtoHomeAcross, settleCtoHome } from "../cto/ctoHomeAcrossAddresses";
-import { CTO_HOME_SETTING_KEY, isCtoHomeMachineRecord, type CtoHomeMachineRecord } from "../../../shared/ctoHomeMachine";
+import { ctoHomeKeys, readCtoHomeAcross, saveCtoHomeChoice } from "../cto/ctoHomeAcrossAddresses";
+import { isCtoHomeMachineRecord, type CtoHomeMachineRecord } from "../../../shared/ctoHomeMachine";
 import {
   asActionRecord,
   optionalNonEmptyString,
@@ -1408,10 +1412,7 @@ function assertDraftTargetHasAnAgent(runtime: AdeRuntime, schedule: unknown): vo
   const row = runtime.sessionService?.get(targetSessionId.trim());
   if (!row || isChatToolType(row.toolType)) return;
   if (row.tracked && isTrackedAgentCliToolType(row.toolType)) return;
-  throw new AdeExpectedError(
-    "A scheduled send can go only to a chat or an agent CLI session; this one is a plain terminal.",
-    "user",
-  );
+  throw new AdeExpectedError(DRAFT_VALIDATION.plainTerminal, "user");
 }
 
 function buildChatDomainService(
@@ -1479,6 +1480,8 @@ function buildChatDomainService(
         : null;
       try {
         const result = await launchAgentChatCli(args, {
+          resolveNativeChat: agentChatService.resolveNativeCliChat,
+          resolveChatHistory: agentChatService.resolveCliChatHistory,
           openingSubmit: parseSessionInputOrigin(args.inputOrigin) ? { origin: "desktop" } : undefined,
           laneService: requireService(
             runtime.laneService,
@@ -1840,9 +1843,13 @@ function buildChatDomainService(
     // Delivers the draft as a real user turn now, whatever its fire time. Owned
     // by the chat service rather than the draft store: sending is a chat
     // concern, and this is the same path the scheduler uses at a fire time.
-    sendDraftNow: async (args?: { id?: string }) => {
+    sendDraftNow: async (args?: DraftSendNowArgs) => {
       const record = readObjectActionArg(args, "chat.sendDraftNow");
-      return await agentChatService.sendDraftNow(requireNonEmptyString(record.id, "id"));
+      return await agentChatService.sendDraftNow({
+        id: requireNonEmptyString(record.id, "id"),
+        ...(record.expectedUpdatedAt !== undefined ? { expectedUpdatedAt: record.expectedUpdatedAt as string } : {}),
+        ...(record.expectedStatus !== undefined ? { expectedStatus: record.expectedStatus as DraftSendNowArgs["expectedStatus"] } : {}),
+      });
     },
     fileSearch: async (args?: AgentChatFileSearchArgs): Promise<AgentChatFileSearchResult[]> => {
       const sessionId = requireNonEmptyString(args?.sessionId, "sessionId");
@@ -2286,6 +2293,18 @@ async function resolvePrimaryLaneId(runtime: AdeRuntime): Promise<string> {
   return primary.id;
 }
 
+function scoutAccountCheck(account: AdeRuntime["accountAuthService"]) {
+  const expectedAccountUserId = account?.getStatus().userId ?? undefined;
+  return {
+    expectedAccountUserId,
+    readCloudKeys: async () => {
+      const baseUrl = getSharedAccountDirectoryBaseUrl();
+      if (!baseUrl || !expectedAccountUserId || !account?.getStatus().signedIn) return null;
+      return await createCloudApiClient({ baseUrl, accessToken: (options) => account.getAccessToken(options) }).accountSignIns();
+    },
+  };
+}
+
 function buildCtoStateDomainService(runtime: AdeRuntime): OpaqueService | null {
   const ctoStateService = runtime.ctoStateService;
   if (!ctoStateService) return null;
@@ -2350,10 +2369,7 @@ function buildCtoStateDomainService(runtime: AdeRuntime): OpaqueService | null {
       const status = runtime.accountAuthService?.getStatus() ?? null;
       const keys = ctoHomeKeys(runtime.projectRoot ? readGitOriginUrl(runtime.projectRoot) : null, status?.signedIn ? status.userId ?? null : null);
       if (!store || !keys) return { synced: false };
-      const synced = store.set(keys.write, CTO_HOME_SETTING_KEY, record) !== false;
-      // Its scout's home, and the repository's other addresses, follow.
-      if (synced) settleCtoHome(store, keys);
-      return { synced };
+      return { synced: await saveCtoHomeChoice(store, keys, record, scoutAccountCheck(runtime.accountAuthService)) };
     },
   };
 }
@@ -2364,15 +2380,25 @@ function buildCtoStateDomainService(runtime: AdeRuntime): OpaqueService | null {
  * computer awake and no pin (`daex scouts list` from any folder). What a
  * scout's home does (`bots.call`) is the brain's scouts host, not this.
  */
-function buildBotsDomainService(runtime: Partial<Pick<AdeRuntime, "accountSettingsStore">>): OpaqueService | null {
+function buildBotsDomainService(runtime: Partial<Pick<AdeRuntime, "accountSettingsStore" | "accountAuthService">>): OpaqueService | null {
   const store = runtime.accountSettingsStore;
   if (!store) return null;
   const read = (): BotRegistryParse => parseBotRows(botRegistryRowsOf(store.list(BOT_SETTING_SCOPE)));
-  const write = (change: BotRegistryChange): { saved: true } => {
-    const registry = botRegistryChangeNeedsRegistry(change) ? read() : null;
+  const write = async (change: BotRegistryChange): Promise<{ saved: true }> => {
+    const rows = botRegistryChangeNeedsRegistry(change) ? store.list(BOT_SETTING_SCOPE) : null;
+    const { expectedAccountUserId, readCloudKeys } = scoutAccountCheck(runtime.accountAuthService);
+    const plan = rows ? planBotRegistryBatch([change], rows, {
+      localCloud: adeCloudComputerOs() ? () => ({
+        ...getOrCreateLocalAccountMachineIdentity(),
+        instanceId: (process.env.DAEX_CLOUD_INSTANCE_ID || process.env.ADE_CLOUD_INSTANCE_ID)?.trim() || null,
+      }) : undefined,
+      readCloudKeys,
+    }) : planBotRegistryChange(change, null);
+    const planned = Array.isArray(plan) ? plan : await plan;
+    if (rows && !Array.isArray(plan)) assertBotRegistryUnchanged(rows, store.list(BOT_SETTING_SCOPE));
     // In order: a delete's tombstone lands before its record.
-    for (const row of planBotRegistryChange(change, registry)) {
-      if (store.set(row.scope, row.key, row.value) === false) {
+    for (const row of planned) {
+      if (store.set(row.scope, row.key, row.value, { expectedAccountUserId }) === false) {
         throw new AdeExpectedError("The account changed while saving, so nothing more was saved. Try again.", "user");
       }
     }
@@ -4175,6 +4201,10 @@ function buildAiDomainService(runtime: AdeRuntime): OpaqueService | null {
     // The multi-key credential store, as the desktop's `apiCredentials` IPC
     // exposes it, so Settings can list and edit another machine's keys through
     // that machine's own runtime. Summaries only; a key value never comes back.
+    listAccountProviderApiKeys,
+    saveAccountProviderApiKey,
+    testProviderApiKey: async (args: unknown) => (await import("../ai/testProviderApiKey")).testProviderApiKey(args),
+    setProviderApiKeyWhere,
     listApiCredentials: (args?: { provider?: string }) =>
       listApiCredentials(typeof args?.provider === "string" && args.provider ? args.provider : undefined),
     getApiCredential: (args?: { provider?: string; credentialId?: string }) =>
@@ -4194,13 +4224,15 @@ function buildAiDomainService(runtime: AdeRuntime): OpaqueService | null {
       requestSavedKeyAgentTool(provider);
       return getApiCredentialSummary(provider, credentialId);
     },
-    removeApiCredential: (args?: { provider?: string; credentialId?: string }) => {
+    removeApiCredential: async (args?: { provider?: string; credentialId?: string; accountOnly?: boolean }) => {
       const provider = requireNonEmptyString(args?.provider, "provider");
-      removeApiCredential(
+      const result = await removeProviderApiKey(
         provider,
         typeof args?.credentialId === "string" && args.credentialId ? args.credentialId : undefined,
+        args?.accountOnly,
       );
       invalidateReadiness(provider);
+      return result;
     },
     updateConfig: (partial?: Partial<AiConfig>) => {
       const projectConfigService = requireService(runtime.projectConfigService, "Project config service not available.");
@@ -6456,6 +6488,7 @@ export function buildCloudChatApprovals(runtime: AccountDomainRuntime): CloudCha
       return automations ? automations.isTrustedAutomationRun(runId) : Boolean((process.env.DAEX_CLOUD_INSTANCE_ID || process.env.ADE_CLOUD_INSTANCE_ID)?.trim());
     },
     runsInAutomation: (chatSessionId) => chatRunsInAutomation(runtime, chatSessionId),
+    unattendedCaller: async (id) => (await chatHolding(id))?.chat.isUnattendedCaller?.(id) === true,
     isSubagentChat: async (chatSessionId) => {
       const holder = await chatHolding(chatSessionId);
       if (!holder) return false;
@@ -6837,6 +6870,8 @@ function keptLaneRestoreActions(runtime: AccountDomainRuntime): {
         },
       }),
       hasSession: async (sessionId) => Boolean(sessionService.get(sessionId)),
+      preflightChat: (modelId, route) => agentChatService.preflightSavedCloudChat(modelId, route),
+      preflightCli: (tool, route, capsule) => agentChatService.preflightSavedCloudCli(tool, route, capsule),
       restore: (args) => agentChatService.restoreSavedCloudChat(args),
       restoreCli: (args) => agentChatService.restoreSavedCloudCli(args),
       adopt: uploader.adoptRestoredCloudChat,

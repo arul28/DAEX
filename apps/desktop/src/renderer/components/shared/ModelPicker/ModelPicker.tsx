@@ -1,3 +1,4 @@
+import type { CloudKeyStatus } from "../../../lib/readCloudKeys";
 import { forwardRef, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as Popover from "@radix-ui/react-popover";
 import { CaretDown, Lightning } from "@phosphor-icons/react";
@@ -21,6 +22,7 @@ import { Z_LAYERS } from "../../ui/zLayers";
 import { ModelPickerContent, type ModelPickerSelection } from "./ModelPickerContent";
 import type { UnsupportedProviderNotice } from "./ModelPickerEmptyState";
 import type { AuthStatus, ModelPickerOpenTarget } from "./ModelPickerRail";
+import type { UnattendedKeyPolicy } from "../UnattendedSignIn";
 export type { ModelPickerOpenTarget };
 import {
   createUnknownModelPlaceholder,
@@ -200,8 +202,15 @@ export type ModelPickerProps = {
   onServiceTierChange?: (next: CursorCloudServiceTier | null) => void;
   copilotContextTier?: "default" | "long_context";
   onCopilotContextTierChange?: (modelId: string, next: "default" | "long_context") => void;
+  /** A DAEX Cloud chat: one line per provider above the models says how Chat can run Claude and Codex there. */
   cloudChatMode?: boolean;
-  cloudCodexKeySaved?: boolean;
+  /** Account and revision scope for a one-time key choice. */
+  cloudKeyScope?: string;
+  cloudClaudeKeyStatus?: CloudKeyStatus;
+  cloudCodexKeyStatus?: CloudKeyStatus;
+  /** A new chat starts on the key without a pick. Never set for a chat that already runs. */
+  cloudClaudeKeyDefault?: boolean;
+  cloudCodexKeyDefault?: boolean;
   allowCliOnlyModels?: boolean;
   /**
    * Whether the Custom rail entry is offered at all. It shows in chat and CLI
@@ -253,6 +262,8 @@ export type ModelPickerProps = {
   modelsFromAccount?: boolean;
   /** Where those models come from, for a resting computer (`useRestingChatModels`). */
   accountModels?: AccountModelsSource | null;
+  /** Automations only: holds back models that would run on a subscription, with one key control for each provider. */
+  unattendedKeys?: UnattendedKeyPolicy | null;
   className?: string;
   triggerClassName?: string;
   /** Optional custom trigger element rendered inside Radix `Popover.Trigger asChild`. */
@@ -315,7 +326,11 @@ export const ModelPicker = memo(function ModelPicker({
   copilotContextTier = "default",
   onCopilotContextTierChange,
   cloudChatMode = false,
-  cloudCodexKeySaved = false,
+  cloudKeyScope,
+  cloudClaudeKeyStatus = "unknown",
+  cloudCodexKeyStatus = "unknown",
+  cloudClaudeKeyDefault = false,
+  cloudCodexKeyDefault = false,
   allowCliOnlyModels = false,
   listsHarnessPresets = true,
   harnessLaunchMode = allowCliOnlyModels ? "cli" : "chat",
@@ -328,6 +343,7 @@ export const ModelPicker = memo(function ModelPicker({
   adeFreeModelsBlockedInChat = false,
   modelsFromAccount = false,
   accountModels = null,
+  unattendedKeys = null,
   className,
   triggerClassName,
   trigger,
@@ -880,7 +896,11 @@ export const ModelPicker = memo(function ModelPicker({
                 refreshErrorProvider={accountOnly ? null : refreshErrorProvider}
                 hidePermissionRail={hidePermissionRail}
                 cloudChatMode={cloudChatMode}
-                cloudCodexKeySaved={cloudCodexKeySaved}
+                cloudKeyScope={cloudKeyScope}
+                cloudClaudeKeyStatus={cloudClaudeKeyStatus}
+                cloudCodexKeyStatus={cloudCodexKeyStatus}
+                cloudClaudeKeyDefault={cloudClaudeKeyDefault}
+                cloudCodexKeyDefault={cloudCodexKeyDefault}
                 allowCliOnlyModels={allowCliOnlyModels}
                 listsHarnessPresets={listsHarnessPresets}
                 harnessLaunchMode={harnessLaunchMode}
@@ -923,6 +943,7 @@ export const ModelPicker = memo(function ModelPicker({
                 {...(adeFreeLock ? { adeFreeLock } : {})}
                 {...(adeFreeState?.usage && (switchToChat || (adeFreeIdsKey !== "" && !adeFreeLocked && !adeFreeBlocked)) ? { adeFreeUsage: adeFreeState.usage } : {})}
                 {...(accountOnly ? { modelsFromAccount: true, accountModels } : {})}
+                {...(unattendedKeys ? { unattendedKeys } : {})}
               />
             ) : null}
           </Popover.Content>

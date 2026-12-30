@@ -308,7 +308,7 @@ import {
 } from "../../desktop/src/shared/deeplinks";
 import { temporaryFolderWarning } from "../../desktop/src/shared/temporaryFolder";
 import { isChatToolType } from "../../desktop/src/shared/sessionSpawnNesting";
-import { formatProviderSignIns, providerSignInRows } from "./cliProviderSignIns";
+import { cloudCliCommands, formatProviderSignIns, providerSignInRows } from "./cliProviderSignIns";
 import { agentHasElementTarget } from "../../desktop/src/shared/agentObservationNormalizers";
 import { APP_CONTROL_SCROLL_MAX_PX } from "../../desktop/src/shared/types/appControl";
 import { laneIsOnBaseBranch } from "../../desktop/src/shared/laneBaseResolution";
@@ -2218,16 +2218,25 @@ function remoteMcpHelpScope(): "read" | "write" | undefined {
 /** Whether this account has ADE Cloud, answered by this machine's brain; false until it does. */
 let cliCloudEnabled = false;
 
-const NEW_CLOUD_HELP = `    --machine cloud        Start the chat in a new lane on its own new ${BRAND.CLOUD_NAME}
+const NEW_CLOUD_HELP = `    --machine cloud        Start it in a new lane on its own new ${BRAND.CLOUD_NAME}
                            computer, from the pushed code. --size small | medium |
                            large | xlarge, or --type standard | full with
                            --memory <GB>, or --os mac. --lane-name names the lane.
                            --no-wait answers once it started, so several can start at
                            once. From an agent's chat it reports back when it is done.
-                           Chats only. Everything else: daex help chat.
+                           --mode cli runs a tracked CLI session there. On ${BRAND.CLOUD_NAME}
+                           a Claude or ChatGPT/Codex subscription runs only as a CLI
+                           session; a chat needs an API key or another model.
+                           Everything else: daex help chat.
 `;
 
-const CHAT_CLOUD_HELP = `    $ daex chat create --machine cloud --size medium --provider <p> --model <id> --prompt "…"
+/** The `new` help lines that name DAEX Cloud: hidden with the rest of the Cloud help when it is off. */
+const NEW_CLOUD_EXAMPLE_HELP = `    $ daex new cli --machine cloud --provider claude --model anthropic/claude-opus-5 --size medium --prompt "Review the diff"
+`;
+const NEW_CLOUD_WHERE_HELP = `    --machine cloud        A new ${BRAND.CLOUD_NAME} computer for a new lane (flags below).
+`;
+
+const CHAT_CLOUD_HELP =`    $ daex chat create --machine cloud --size medium --provider <p> --model <id> --prompt "…"
                                                     A new lane on its own new ${BRAND.CLOUD_NAME} computer: ${BRAND.NAME} makes the
                                                     computer, gets the repository there (the pushed branch) and
                                                     starts the chat there. --size small, medium, large, xlarge,
@@ -2245,6 +2254,9 @@ const CHAT_CLOUD_HELP = `    $ daex chat create --machine cloud --size medium --
                                                     same --launch-id <id> again follows it or goes on from a
                                                     failed step. daex chat launch-status|launch-cancel <id>
                                                     --machine cloud checks it or stops it.
+                                                    Claude and ChatGPT subscriptions require a CLI session here.
+                                                    To start one on a new computer, use daex new cli --machine cloud.
+                                                    For an existing computer, use daex new cli --machine "<computer>" --lane <lane-id>.
 `;
 
 const LANES_CLOUD_HELP = `  daex lanes create --machine cloud [--size small|medium|large|xlarge | --type standard|full --memory <GB> | --os mac] [--launch-id <id>] --name <name> [...]
@@ -2263,7 +2275,9 @@ const LANES_CLOUD_HELP = `  daex lanes create --machine cloud [--size small|medi
 function withoutHiddenCloudHelp(text: string): string;
 function withoutHiddenCloudHelp(text: string | undefined): string | undefined;
 function withoutHiddenCloudHelp(text: string | undefined): string | undefined {
-  return text && !cliCloudEnabled ? text.replace(NEW_CLOUD_HELP, "").replace(CHAT_CLOUD_HELP, "").replace(LANES_CLOUD_HELP, "") : text;
+  return text && !cliCloudEnabled
+    ? text.replace(NEW_CLOUD_HELP, "").replace(NEW_CLOUD_EXAMPLE_HELP, "").replace(NEW_CLOUD_WHERE_HELP, "").replace(CHAT_CLOUD_HELP, "").replace(LANES_CLOUD_HELP, "")
+    : text;
 }
 
 function helpPagesWithoutCloud(): Record<string, string> {
@@ -3085,6 +3099,13 @@ export const HELP_BY_COMMAND: Record<string, string> = lazyRecord(() => ({
     $ daex new chat --mode chat --auto-create-lane --provider codex --model openai/gpt-5.6-sol --prompt "Fix login"
     $ daex new chat --mode chat --lane <lane> --custom-provider "DeepSeek on Claude" --model deepseek-v4.1-flash --prompt "Fix login"
     $ daex new cli --lane <lane> --provider claude --model anthropic/claude-opus-5 --effort high --prompt "Review the diff"
+${NEW_CLOUD_EXAMPLE_HELP}
+  Where it runs:
+    (no --machine)         This computer, in the lane you name (--lane) or a new one (--auto-create-lane).
+    --machine <name>       Another of your machines (daex machines list). It starts there.
+${NEW_CLOUD_WHERE_HELP}  Billing follows the route. A subscription (Claude, ChatGPT or Codex) uses its plan's
+  limits: daex usage limits --text shows what's left. An API key bills per token to its
+  provider. Choose the route with --via or --credential (daex harness routes --text).
 
   Flags:
     --mode <chat|cli>      Select a persistent ${BRAND.NAME} chat or tracked provider CLI session.
@@ -3854,6 +3875,9 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
                                                     here and resumes its own conversation there (Claude Code,
                                                     Codex), else starts fresh there with a brief (other agents, or
                                                     --brief). --all includes CLIs.
+                                                    chat move only moves: it refuses --model and keeps each chat's
+                                                    model. To move AND switch model in one command, use
+                                                    chat handoff <session> --to <machine> --model <id> (above).
     $ daex chat move --status <batch-id>             Show batch progress and per-item state
     $ daex chat move --retry <batch-id>              Resume remaining batch items
     $ daex chat fork <session> --model openai/gpt-5.6-sol [--target-lane <lane-id>]
@@ -5880,8 +5904,16 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
 
     $ daex providers status --text                  Every provider here: signed in, needs sign-in, not installed
                                                     or unknown, with the link that opens its sign-in page.
+                                                    Also its method (subscription), its saved API key (refused,
+                                                    or saved and not tested here) and its DAEX Cloud route.
                                                     "initializing 42%": its agent downloads now.
                                                     Read-only; starts no provider. --provider <p>, --machine <name>
+                                                    --json includes authMethod, apiKey, cloudChat and cloudWorker.
+    $ daex new cli --machine "<computer>" --lane <lane-id> --provider codex --model <id> --prompt "…"
+                                                    Start a CLI session in an existing lane on that computer.
+                                                    Claude and ChatGPT subscriptions require CLI sessions on DAEX Cloud.
+    $ daex new cli --machine cloud --provider codex --model <id> --prompt "…"
+                                                    Create a new Cloud computer and lane for the CLI session.
     $ daex providers accounts list --text           All accounts, both providers
     $ daex providers accounts list --provider claude --text
     $ daex providers accounts add --provider claude --text
@@ -5940,7 +5972,10 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
 
   See the accounts, OpenCode sign-ins and keys available to each harness.
   A Claude account works only in Claude Code, on the computer signed in.
-  On DAEX Cloud, use a CLI session for a Claude subscription.
+  On DAEX Cloud, a Claude or ChatGPT subscription runs only as a CLI session.
+  Use daex new cli --machine "<computer>" --lane <lane-id> --provider claude --model <id> --prompt "…".
+  Use --machine cloud only to create a new computer. Chats, automations and
+  Cloud scouts there use an API key or another provider.
     $ daex harness routes --provider claude --text
 
   Launch any of them with nothing saved (chat or CLI):
@@ -6462,6 +6497,11 @@ ${ASC_HELP}`,
 
   Agents: create one only when the person asks for it. A saved automation runs
   without asking and can start cloud computers.
+
+  Billing guard: an automation, including one run with --cloud, can't use a Claude
+  or ChatGPT/Codex subscription. Its run is refused and names the fix. Give the rule
+  a model on an API key or another provider (daex harness routes --text), and check
+  a subscription's limits with daex usage limits --text.
 
     $ daex automations list [--json]                List automation rules
     $ daex automations show <id> [--json]           Inspect a rule
@@ -15107,7 +15147,7 @@ export function formatChatLaunch(value: unknown): string {
   const queued = Array.isArray(snapshot.queuedMessages) ? snapshot.queuedMessages.length : 0;
   const machine = wrapper && isRecord(wrapper.machine) ? wrapper.machine : null;
   // A lane launch (`ade lanes create --machine cloud`) starts no chat.
-  const noun = snapshot.kind === "lane" ? "lane" : "chat";
+  const noun = snapshot.kind === "lane" ? "lane" : snapshot.kind === "cli" ? "CLI session" : "chat";
   // What the running stage says now ("…running again after the disk grew (restart 2)").
   const live = (Array.isArray(snapshot.stages) ? snapshot.stages.filter(isRecord) : []).find((stage) => stage.status === "running");
   const liveDetail = live ? asString(live.detail) : null;
@@ -15120,7 +15160,7 @@ export function formatChatLaunch(value: unknown): string {
     ["approve", wrapper?.approvalUrl],
     ["base", snapshot.baseRef],
     ["branch", snapshot.branchRef],
-    ["chat", snapshot.sessionId],
+    [snapshot.kind === "cli" ? "CLI session" : "chat", snapshot.sessionId],
     ["model", snapshot.modelId],
     ["template", snapshot.templateName],
     ["stages", formatChatLaunchStages(snapshot)],
@@ -15144,9 +15184,10 @@ export function formatChatLaunch(value: unknown): string {
 export function formatChatLaunches(value: unknown): string {
   const launches = firstArray(value, ["launches", "result", "items"]);
   return renderTable(
-    ["launch", "phase", "lane", "stages", "title"],
+    ["launch", "kind", "phase", "lane", "stages", "title"],
     launches.map((launch) => [
       launch.launchId,
+      launch.kind === "cli" ? "CLI session" : launch.kind,
       launch.phase,
       launch.laneName,
       formatChatLaunchStages(launch),
@@ -17801,17 +17842,72 @@ function buildDraftsCreatePlan(args: string[]): CliPlan {
   };
 }
 
-function buildDraftsSchedulePlan(args: string[]): CliPlan {
-  const id = requireValue(firstStandalonePositional(args), "a draft id");
-  const schedule = buildDraftScheduleInput(args, null);
+function draftUpdateVersionGuards(existing: JsonObject): JsonObject {
+  const expectedUpdatedAt = asString(existing.updatedAt) ?? asString(existing.createdAt);
+  const expectedStatus = asString(existing.status)
+    ?? (asString(existing.kind) === "scheduled" ? "scheduled" : "draft");
+  return {
+    ...(expectedUpdatedAt ? { expectedUpdatedAt } : {}),
+    ...(expectedStatus ? { expectedStatus } : {}),
+  };
+}
+
+function buildGuardedDraftSchedulePlan(options: {
+  label: string;
+  id: string;
+  prompt?: string | null;
+  resolveSchedule: (existing: JsonObject) => JsonObject;
+}): CliPlan {
   return {
     kind: "execute",
-    label: "drafts schedule",
-    steps: [draftsActionStep("updateDraft", { id, schedule })],
+    label: options.label,
+    steps: [
+      // The list publishes under "existing" for the step after it: a step's
+      // result is stored under its own key only once its params have run, so a
+      // step reads the keys of the steps before it, never its own.
+      actionStep("existing", "chat", "listDrafts", {}),
+      {
+        key: "result",
+        method: "ade/actions/call",
+        calls: { name: "run_ade_action", domain: "chat", action: "updateDraft" },
+        params: (values) => {
+          const existing = findDraftById(draftEntriesFromResult(values.existing), options.id);
+          if (!existing) {
+            throw new CliUsageError(`No draft ${options.id} on this machine; it may have been sent or taken.`);
+          }
+          const schedule = options.resolveSchedule(existing);
+          return {
+            name: "run_ade_action",
+            arguments: {
+              domain: "chat",
+              action: "updateDraft",
+              args: {
+                id: options.id,
+                schedule,
+                ...(options.prompt != null ? { text: options.prompt } : {}),
+                ...draftUpdateVersionGuards(existing),
+              },
+            },
+          };
+        },
+        unwrapToolResult: true,
+      },
+    ],
     shapeResult: (values) => unwrapActionEnvelope(values.result),
     formatter: "drafts-entry",
     tableText: (result) => formatDraftDetail(result, { fullPrompt: false }),
   };
+}
+
+function buildDraftsSchedulePlan(args: string[]): CliPlan {
+  const id = requireValue(firstStandalonePositional(args), "a draft id");
+  // Validate time and explicit target up front before issuing any host call.
+  const schedule = buildDraftScheduleInput(args, null);
+  return buildGuardedDraftSchedulePlan({
+    label: "drafts schedule",
+    id,
+    resolveSchedule: () => schedule,
+  });
 }
 
 function buildDraftsUpdatePlan(args: string[]): CliPlan {
@@ -17845,40 +17941,12 @@ function buildDraftsUpdatePlan(args: string[]): CliPlan {
   // Retiming goes through two steps: read the row, then send it back with the
   // new fire time. The stored target carries forward (see buildDraftScheduleInput),
   // so the caller does not restate it just to move a send by an hour.
-  return {
-    kind: "execute",
+  return buildGuardedDraftSchedulePlan({
     label: "drafts update",
-    steps: [
-      // The list publishes under "existing" for the step after it: a step's
-      // result is stored under its own key only once its params have run, so a
-      // step reads the keys of the steps before it, never its own.
-      actionStep("existing", "chat", "listDrafts", {}),
-      {
-        key: "result",
-        method: "ade/actions/call",
-        calls: { name: "run_ade_action", domain: "chat", action: "updateDraft" },
-        params: (values) => {
-          const existing = findDraftById(draftEntriesFromResult(values.existing), id);
-          if (!existing) {
-            throw new CliUsageError(`No draft ${id} on this machine; it may have been sent or taken.`);
-          }
-          const schedule = buildDraftScheduleInput(args, existing);
-          return {
-            name: "run_ade_action",
-            arguments: {
-              domain: "chat",
-              action: "updateDraft",
-              args: { id, schedule, ...(prompt !== null ? { text: prompt } : {}) },
-            },
-          };
-        },
-        unwrapToolResult: true,
-      },
-    ],
-    shapeResult: (values) => unwrapActionEnvelope(values.result),
-    formatter: "drafts-entry",
-    tableText: (result) => formatDraftDetail(result, { fullPrompt: false }),
-  };
+    id,
+    prompt,
+    resolveSchedule: (existing) => buildDraftScheduleInput(args, existing),
+  });
 }
 
 function buildDraftsDeletePlan(args: string[]): CliPlan {
@@ -17898,7 +17966,32 @@ function buildDraftsNowPlan(args: string[]): CliPlan {
   return {
     kind: "execute",
     label: "drafts now",
-    steps: [draftsActionStep("sendDraftNow", { id })],
+    steps: [
+      actionStep("existing", "chat", "listDrafts", {}),
+      {
+        key: "result",
+        method: "ade/actions/call",
+        calls: { name: "run_ade_action", domain: "chat", action: "sendDraftNow" },
+        params: (values) => {
+          const existing = findDraftById(draftEntriesFromResult(values.existing), id);
+          if (!existing) {
+            throw new CliUsageError(`No draft ${id} on this machine; it may have been sent or taken.`);
+          }
+          return {
+            name: "run_ade_action",
+            arguments: {
+              domain: "chat",
+              action: "sendDraftNow",
+              args: {
+                id,
+                ...draftUpdateVersionGuards(existing),
+              },
+            },
+          };
+        },
+        unwrapToolResult: true,
+      },
+    ],
     shapeResult: (values) => {
       const raw = unwrapActionEnvelope(values.result);
       const record: JsonObject = isRecord(raw) ? raw : {};
@@ -27708,10 +27801,19 @@ function buildProvidersPlan(args: string[], machineName: string | null = null): 
     return {
       kind: "execute",
       label: "providers status",
-      steps: [actionStep("result", "ai", "getStatus", {})],
+      steps: [
+        actionStep("result", "ai", "getStatus", {}),
+        // The saved API keys. Optional: when the key list does not answer, each key reads "unknown", and the sign-ins still show.
+        { ...actionStep("apiKeys", "ai", "listAccountProviderApiKeys", {}), optional: true, timeoutMs: 10_000 },
+      ],
       shapeResult: (values) => {
-        const rows = providerSignInRows(unwrapActionEnvelope(values.result));
-        return { machine: machineName, providers: only ? rows.filter((row) => row.provider === only) : rows };
+        const apiKeys = values.apiKeys === undefined ? undefined : unwrapActionEnvelope(values.apiKeys);
+        const rows = providerSignInRows(unwrapActionEnvelope(values.result), apiKeys);
+        return {
+          machine: machineName,
+          ...cloudCliCommands(machineName),
+          providers: only ? rows.filter((row) => row.provider === only) : rows,
+        };
       },
       formatText: (result) => formatProviderSignIns(result, machineName),
     };
@@ -36560,15 +36662,13 @@ async function runServe(
           + `(signed out; the old identity is kept in ${hostGuard.movedTo}).\n`,
       );
     }
-    // A cloud machine an older ADE made with the person's sign-ins in its env
-    // (new machines get none: the account vault carries them): Codex reads its
-    // key only from its auth file, so it is written before any chat starts, and
-    // the sign-in variables stay in the env. On an ADE Cloud computer the
-    // sign-in sync takes them out at its first apply, once the account's
-    // vault can give each key back (fix B1, providerLoginBoot.ts).
-    const { applyCloudSignIns } = await import("../../desktop/src/main/services/adeCloud/cloudSignInBoot");
-    if (applyCloudSignIns() === "failed") {
-      process.stderr.write(`${BRAND.NAME}: couldn't write Codex's sign-in on this machine; Codex asks to sign in here instead.\n`);
+    // Retire old provisioning keys before any child process inherits them.
+    if (isAdeCloudComputer()) {
+      const { applyCloudSignIns } = await import("../../desktop/src/main/services/adeCloud/cloudSignInBoot");
+      const applied = process.env.OPENAI_API_KEY || process.env.CODEX_API_KEY
+        ? (await import("../../desktop/src/main/services/providerLogins/providerLoginApply")).readAppliedState(copiedHomeGuardAdeDir)
+        : null;
+      applyCloudSignIns({ applied });
     }
   }
   const removeRuntimeProcessErrorBoundary = installRuntimeProcessErrorBoundary(`${BRAND.NAME} brain`);
@@ -39179,15 +39279,20 @@ async function runServe(
       : devAccountStoresDir
         ? (devAccountStores ??= getMachineAccountStores(headlessProjectLogger, { adeDir: devAccountStoresDir }))
         : null);
+    const localDeviceId = () => readMachineIdFile(localDeviceIdPath);
     const registry = createBotRegistryStore({
       settings: () => accountStores()?.settings ?? null,
+      localCloud: isAdeCloudComputer() ? () => ({
+        deviceId: localDeviceId(), machineKey: thisMachineKey(), instanceId: process.env.DAEX_CLOUD_INSTANCE_ID?.trim() || cloudInstanceId || null,
+      }) : undefined,
+      readCloudKeys: async () => await (await accountCloudApi())?.accountSignIns() ?? null,
+      accountUserId: () => brainAccountAuthService.getStatus().userId ?? null,
       standalone: Boolean(devAccountStoresDir),
       logger: headlessProjectLogger,
     });
     const vault = () => accountStores()?.vault ?? null;
     const aboutYou = createAboutYouStore({ vault, logger: headlessProjectLogger });
     const skillShelf = createSkillShelf({ vault, logger: headlessProjectLogger });
-    const localDeviceId = () => readMachineIdFile(localDeviceIdPath);
     const stateDir = path.join(layout.adeDir, "bots");
     // A scout's phone push (`botPush.ts`): the relay's account notify, the path
     // `daex notify` takes. Through the projects' push publisher when one runs
@@ -40570,6 +40675,8 @@ async function runServe(
       runtime.accountVaultStore?.sync(),
       runtime.accountSettingsStore?.sync?.(),
     ]);
+    const { hydrateApiKeysFromVault } = await import("../../desktop/src/main/services/ai/apiKeyStore");
+    await hydrateApiKeysFromVault();
     const { providerLoginSync } = await import("../../desktop/src/main/services/providerLogins/providerLoginSync");
     const sync = providerLoginSync();
     await sync?.refreshAccess({ failureTtlMs: 0 });
@@ -40603,6 +40710,7 @@ async function runServe(
       instanceId: cloudInstanceId,
       machineKey: machineCloudRelayStore.getMachineIdentity().machineKey,
       logger: headlessProjectLogger,
+      preflightChat: (modelId, route) => chat.preflightSavedCloudChat(modelId, route),
       restore: (restoreArgs) => chat.restoreSavedCloudChat(restoreArgs),
       restoreCli: (restoreArgs) => chat.restoreSavedCloudCli(restoreArgs),
       adopt: adoptRestoredCloudChat,
@@ -41626,6 +41734,7 @@ async function runServe(
   // Single-flight: the startup loop and a repair can both reach this, and two
   // concurrent calls would each build a tunnel before either set the gate.
   let projectlessRelayTunnelInFlight: Promise<void> | null = null;
+  const serveShutdown = new AbortController();
   const ensureProjectlessRelayTunnel = (): Promise<void> => {
     projectlessRelayTunnelInFlight ??= createProjectlessRelayTunnel().finally(() => {
       projectlessRelayTunnelInFlight = null;
@@ -41634,9 +41743,11 @@ async function runServe(
   };
   const createProjectlessRelayTunnel = async (): Promise<void> => {
     const listener = sharedSyncListener;
-    if (!listener || brainRelayTunnelGate) return;
+    const lease = brainSyncHostLease;
+    if (!listener || !lease || brainRelayTunnelGate || serveShutdown.signal.aborted) return;
     try {
       const { createMachineRelayTunnel } = await import("./services/sync/machineRelayTunnel");
+      if (serveShutdown.signal.aborted || brainSyncHostLease !== lease) return;
       const { tunnel, gate } = await createMachineRelayTunnel({
         logger: headlessProjectLogger,
         configStore: machineCloudRelayStore,
@@ -41653,6 +41764,10 @@ async function runServe(
           brainProductAnalytics.captureInternal(input);
         },
       });
+      if (serveShutdown.signal.aborted || brainSyncHostLease !== lease) {
+        gate.dispose();
+        return;
+      }
       brainRelayTunnelGate = gate;
       brainSyncTunnelClient = tunnel;
     } catch (error) {
@@ -41692,6 +41807,7 @@ async function runServe(
     brainSyncTunnelClient = null;
   };
   const startSyncHostOnce = async () => {
+    if (serveShutdown.signal.aborted) return null;
     let activeScope: Awaited<
       ReturnType<InstanceType<typeof ProjectScopeRegistry>["resolveActiveSyncHost"]>
     >;
@@ -41767,20 +41883,14 @@ async function runServe(
       // published nothing and dropped off the account until a restart chose
       // a different project (Mac Studio, 2026-11-26: the most recently
       // opened project followed another machine).
-      const { acquireSyncHostSingletonAsync, isSyncHostLeaseHeld, onSyncHostSingletonLeaseAcquired } = await import("./services/sync/syncHostSingleton");
+      const { acquireSyncHostSingletonAsync, hasOtherSyncHostLease, isSyncHostLeaseHeld, onSyncHostSingletonLeaseAcquired } = await import("./services/sync/syncHostSingleton");
+      if (serveShutdown.signal.aborted) return null;
       // The viewer scope can start hosting by itself later (it stops following
       // the other machine, or reclaims a stale draft) and takes its own lease.
       // Keeping this one then leaves two leases and two relay gates, and the
       // scope's later release deletes the lock file this one still counts on.
-      // Subscribed before the acquire below: on Windows its listener probes
-      // take seconds, and a scope that takes its lease meanwhile must count.
-      let scopeTookLeaseDuringAcquire = false;
       stopWatchingScopeHostLease ??= onSyncHostSingletonLeaseAcquired((ownerId) => {
-        if (!brainSyncHostLease) {
-          scopeTookLeaseDuringAcquire = true;
-          return;
-        }
-        if (ownerId === brainSyncHostLease.owner.id) return;
+        if (!brainSyncHostLease || ownerId === brainSyncHostLease.owner.id) return;
         // Released again before this ran (the notice comes a microtask later):
         // handing over now would leave this process with no lease at all. A
         // release after the hand-over drops authority, which the rehost watch
@@ -41789,8 +41899,17 @@ async function runServe(
         headlessProjectLogger.info("sync.projectless_lease_handed_to_scope", {});
         releaseProjectlessHostLease();
       });
-      brainSyncHostLease ??= await acquireSyncHostSingletonAsync({ projectRoot: null });
-      if (scopeTookLeaseDuringAcquire && activeScope?.runtime.syncService?.getHostService()) {
+      if (!brainSyncHostLease) {
+        const lease = await acquireSyncHostSingletonAsync({ projectRoot: null }, {}, { signal: serveShutdown.signal });
+        if (serveShutdown.signal.aborted) {
+          lease.dispose();
+          return null;
+        }
+        brainSyncHostLease = lease;
+      }
+      // A scope can acquire and even release its lease during the probes.
+      // Check current ownership on every attempt, including a projectless boot.
+      if (hasOtherSyncHostLease(brainSyncHostLease.owner.id)) {
         headlessProjectLogger.info("sync.projectless_lease_handed_to_scope", { duringAcquire: true });
         releaseProjectlessHostLease();
         return activeScope;
@@ -41803,7 +41922,7 @@ async function runServe(
       );
       // A scope may have taken its own lease while the port was bound, and this
       // one was handed to it: that scope hosts now.
-      if (!brainSyncHostLease) return activeScope ?? null;
+      if (serveShutdown.signal.aborted || !brainSyncHostLease) return activeScope ?? null;
       brainSyncHostLease.updatePort(listenerPort);
       await ensureProjectlessRelayTunnel();
       if (activeScope) {
@@ -41825,12 +41944,10 @@ async function runServe(
   // Stops the account project sync of the brain (set where that sync is built).
   let stopAccountProjectSync: (() => void) | null = null;
   let stopMcpOAuthRenewal: (() => Promise<void>) | null = null;
-  // Set first thing in shutdown: the projects-after-crash opens stop, so no
-  // project opens after `disposeAll` took its list of open scopes.
-  let serveShutdownStarted = false;
   let stopBrainOrphanSweeper: (() => void) | null = null;
   const disposeServeResources = async () => {
-    serveShutdownStarted = true;
+    // Cancel pending sync acquisition and project opens before disposing scopes.
+    serveShutdown.abort();
     stopBrainOrphanSweeper?.();
     stopBrainOrphanSweeper = null;
     // Notify connected desktops/phones/web synchronously over live `host_health`
@@ -42873,7 +42990,7 @@ async function runServe(
             projectIdAt: (root) => projectRegistry.list({ skipOrigins: true }).find((entry) => pathsEqual(entry.rootPath, root))?.projectId ?? null,
             openProject: (projectId) => scopeRegistry.get(projectId),
             botsScope,
-            stopping: () => serveShutdownStarted,
+            stopping: () => serveShutdown.signal.aborted,
             logger: headlessProjectLogger,
           });
           headlessProjectLogger.info("brain.projects_opened_after_crash", {
@@ -43016,7 +43133,7 @@ async function runServe(
     });
   void import("../../desktop/src/main/services/processes/brainOrphanSweeper")
     .then(({ startPeriodicBrainOrphanSweeper }) => {
-      if (serveShutdownStarted) return;
+      if (serveShutdown.signal.aborted) return;
       stopBrainOrphanSweeper = startPeriodicBrainOrphanSweeper({ logger: headlessProjectLogger });
     })
     .catch((error) => {

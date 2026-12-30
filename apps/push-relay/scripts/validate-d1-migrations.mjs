@@ -52,6 +52,8 @@ try {
     .map(({ name }) => name);
 
   const expectedTriggerNames = [
+    "account_vault_items_reject_retired_insert",
+    "account_vault_items_reject_retired_update",
     "attention_device_ownership_reject_stale",
     "attention_devices_enforce_user_limit",
     "attention_devices_enforce_user_limit_update",
@@ -123,6 +125,48 @@ try {
       ),
     "stale attention device ownership",
   );
+
+  const insertVault = database.prepare(`
+    insert into account_vault_items(
+      user_id, scope_key, item_kind, item_key, ciphertext, updated_at, deleted
+    ) values ('u1', 'all', ?, ?, ?, ?, ?)
+  `);
+  for (const [kind, key] of [
+    ["provider_login", "proxy/0123456789ab.base"],
+    ["provider_login", "claude/0123456789ab.default"],
+    ["provider_login", "claude-pass/0123456789ab"],
+    ["integration", "cloud-claude-token"],
+    ["provider_login", "codex/0123456789ab.base"],
+    ["provider_login", "antigravity/0123456789ab.personal"],
+  ]) {
+    expectSqliteError(
+      () => insertVault.run(kind, key, "v2.sealed", timestamp, 0),
+      "retired provider login rejected",
+    );
+  }
+  // Tombstones for Claude/Proxy and empty-ciphertext rows for Codex/Antigravity are allowed;
+  // reviving a tombstoned proxy row or writing non-empty ciphertext on update is rejected.
+  insertVault.run("provider_login", "proxy/0123456789ab.base", "", timestamp, 1);
+  insertVault.run("provider_login", "codex/0123456789ab.base", "", timestamp, 0);
+  expectSqliteError(
+    () =>
+      database
+        .prepare("update account_vault_items set deleted = 0, ciphertext = 'v2.sealed' where item_key = 'proxy/0123456789ab.base'")
+        .run(),
+    "retired provider login rejected",
+  );
+  expectSqliteError(
+    () =>
+      database
+        .prepare("update account_vault_items set ciphertext = 'v2.sealed' where item_key = 'codex/0123456789ab.base'")
+        .run(),
+    "retired provider login rejected",
+  );
+  database
+    .prepare("update account_vault_items set deleted = 1, ciphertext = '' where item_key = 'codex/0123456789ab.base'")
+    .run();
+  insertVault.run("provider_login", "grok/0123456789ab.base", "v2.sealed", timestamp, 0);
+  insertVault.run("integration", "cloud-key-codex", "v2.sealed", timestamp, 0);
 
   console.log(
     `Validated ${migrationNames.length} remote-safe D1 migrations and ${triggerNames.length} enforced triggers`,

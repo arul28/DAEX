@@ -6,12 +6,15 @@
  * Returns no token, key, file content or hash.
  */
 
+import { inspectAntigravityCredentials } from "../ai/antigravityAuth";
+import { antigravityAccountLabel } from "../ai/antigravityStatusEmail";
 import { readAgentCliSavedLogin } from "../ai/authDetector";
 import {
   isProviderLoginProvider,
   type ProviderLoginApplied,
   type ProviderLoginLocalState,
   type ProviderLoginProvider,
+  type ProviderLoginProviderStatus,
   type ProviderLoginStatus,
 } from "../../../shared/types/providerLogins";
 import { PROVIDER_LOGIN_CARRY } from "./providerLoginCarry";
@@ -37,12 +40,20 @@ export function createStatus(s: SyncShared) {
     const accountUserId = deps.staticOff ? null : deps.accountUserId();
     const writtenBack = accountUserId ? loadState(accountUserId).writtenBack ?? {} : {};
     const ghCli = !provider || provider === "copilot" ? await ghCliStatus() : null;
-    const ownLogins = new Map(await Promise.all((["copilot", "muse"] as const)
+    const ownLogins = new Map<ProviderLoginProvider, NonNullable<ProviderLoginProviderStatus["ownLogin"]>>(await Promise.all((["copilot", "muse"] as const)
       .filter((own) => !deps.cloudComputer && (!provider || provider === own))
       .map(async (own) => {
         const { signedIn, account } = await readAgentCliSavedLogin(own, ctx.env);
         return [own as ProviderLoginProvider, { signedIn, account: account ?? null }] as const;
       })));
+    if (!deps.cloudComputer && (!provider || provider === "antigravity")) {
+      const disk = await inspectAntigravityCredentials(ctx.env, { cachedKeysOnly: true, homeDir: ctx.homeDir, platform: ctx.platform });
+      const { accountEmail } = antigravityAccountLabel(disk.authenticated, disk.effectiveMethod, false, ctx.homeDir);
+      ownLogins.set("antigravity", {
+        signedIn: disk.authenticated, account: accountEmail,
+        authUnknown: disk.authUnknown ?? false, effectiveMethod: disk.effectiveMethod,
+      });
+    }
     const providers = PROVIDER_LOGIN_CARRY
       .filter((row) => !provider || row.provider === provider)
       .map((row) => {

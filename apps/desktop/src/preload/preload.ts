@@ -259,11 +259,11 @@ import type {
 import type { CloudAccountState, CloudAlwaysAllow, CloudComputerStatus, CloudInviteRedeemOutcome, CloudMachineActionArgs, CloudMachineActionResult, CloudMachinesResult, CloudOpenCheckoutResult, CloudPaidPlanId, CloudPlanCleanupPick, CloudPlanId, CloudAdProofAnswer, CloudAdSentRequest, CloudAdStartedRequest, CloudSponsoredAdAnswer, CloudSponsoredAdRequest, CloudSponsoredChoice, CloudSponsoredConsent, CloudSponsoredHideRequest, CloudSponsoredFeedbackRequest, CloudSponsoredSeenRequest, CloudSponsoredState, CloudSponsoredRefusal, CloudStatus, CloudFreeModelsSeenRequest, CloudFreeModelsState } from "../shared/adeCloud";
 import type { CloudExternalApprovalInput, CloudExternalApprovalRequest } from "../shared/cloudExternalApproval";
 import type { CloudSavedChatDeleteArgs, CloudSavedChatList, CloudSavedChatPage, CloudSavedChatProofArgs, CloudSavedChatProofResult, CloudSavedChatReadArgs, CloudSavedChatsListArgs, CloudSavedChatsSettleArgs, CloudSavedChatsSettleResult, CloudSavedLaneDeleteArgs, CloudSavedSessionsEditArgs, CloudSessionEditResponse } from "../shared/cloudSavedChats";
-import type { CloudSignInEnd, CloudSignInId, CloudSignInStatus } from "../shared/cloudSignIns";
+import type { CloudProviderKeySummary, CloudSignInEnd, CloudSignInId, CloudSignInStatus } from "../shared/cloudSignIns";
 import type { CloudAccessIpcAnswer, CloudChatSendAnswer, CloudChatSendRequest } from "../shared/adeCloudMachine";
 import type { CloudCarriedSignIns, CloudPhoneState, CloudLaneBackup, CloudLaunchRecord as AccountCloudLaunchRecord, CloudModelCatalog } from "../../../account-directory/src/cloud/contract";
 import type { CloudGitPreflight } from "../shared/cloudGitCredential";
-import type { CloudLaunchFreeModelResult, CloudLaunchSwitchModelResult, CloudRemoteSignInStatus } from "../shared/accountCloudLaunches";
+import type { CloudLaunchFreeModelResult, CloudLaunchSwitchModelArgs, CloudLaunchSwitchModelResult, CloudRemoteSignInStatus } from "../shared/accountCloudLaunches";
 import {
   EPHEMERAL_LOOPBACK_PORT_MIN,
   loopbackOriginLabel,
@@ -486,8 +486,14 @@ import type {
 import { isRemoteRuntimeEventCategory } from "../shared/types/remoteRuntime";
 import type {
   ApiCredentialGetArgs,
+  AccountProviderKeySummary,
+  AccountProviderKeySaveArgs,
+  AccountProviderKeyWhereArgs,
+  ProviderKeyTestArgs,
+  ProviderKeyTestResult,
   ApiCredentialListArgs,
   ApiCredentialRemoveArgs,
+  ApiCredentialRemoveResult,
   ApiCredentialStoreArgs,
   ApiCredentialSummary,
 } from "../shared/types/apiCredentials";
@@ -1067,6 +1073,7 @@ import type {
   DraftCreateArgs,
   DraftDeleteArgs,
   DraftEntry,
+  DraftSendNowArgs,
   DraftUpdateArgs,
   AgentChatGetTurnFileDiffArgs,
   AgentChatSession,
@@ -1553,7 +1560,7 @@ import type {
   BotLook,
   BotMachineTarget,
   BotRegistryParse,
-  BotRegistryChange,
+  BotRegistryRequest,
   BotsCallRequest,
   PersonalChatCallArgs,
   PersonalChatMachineTarget,
@@ -3685,6 +3692,7 @@ async function uploadAttachmentBytesToRemote(
   return (await ipcRenderer.invoke(IPC.remoteRuntimeUploadChatAttachment, {
     id: binding.targetId,
     projectId: binding.projectId,
+    projectRootPath: binding.rootPath || null,
     data: args.data,
     filename: args.filename,
     maxBytes: mode.maxBytes,
@@ -7746,7 +7754,7 @@ const adeBridge = {
    */
   bots: {
     list: bindInvoke<AccountSettingsResult<BotRegistryParse>>(IPC.botsList),
-    registryWrite: bindInvokeWithArg<BotRegistryChange, AccountSettingsResult<true>>(IPC.botsRegistryWrite),
+    registryWrite: bindInvokeWithArg<BotRegistryRequest, AccountSettingsResult<true>>(IPC.botsRegistryWrite),
     call: async <T = unknown>(request: BotsCallRequest, target: BotMachineTarget): Promise<T> => {
       // A message says which desktop it comes from. Main decides if the scout's home is this computer (`botCallRouter`).
       // A pick of a screen control mode says it too: the person is at this screen.
@@ -11415,7 +11423,7 @@ const adeBridge = {
       delete: bindScopedInvoke<DraftDeleteArgs, boolean>("chat", "deleteDraft", IPC.agentChatDraftsDelete),
       update: bindScopedInvoke<DraftUpdateArgs, DraftEntry | null>("chat", "updateDraft", IPC.agentChatDraftsUpdate),
       claim: bindScopedInvoke<DraftClaimArgs, DraftEntry | null>("chat", "claimDraft", IPC.agentChatDraftsClaim),
-      sendNow: bindScopedInvoke<DraftDeleteArgs, { ok: boolean; error?: string }>("chat", "sendDraftNow", IPC.agentChatDraftsSendNow),
+      sendNow: bindScopedInvoke<DraftSendNowArgs, { ok: boolean; error?: string }>("chat", "sendDraftNow", IPC.agentChatDraftsSendNow),
     },
     claudePluginUi: {
       get: bindScopedInvoke<ClaudePluginUiGetArgs, ClaudePluginUiSnapshot>("chat", "getClaudePluginUi", IPC.agentChatClaudePluginUiGet),
@@ -11486,6 +11494,7 @@ const adeBridge = {
         return (await ipcRenderer.invoke(IPC.remoteRuntimeUploadChatAttachment, {
           id: binding.targetId,
           projectId: binding.projectId,
+          projectRootPath: binding.rootPath || null,
           sourcePath: args.sourcePath,
           filename: args.filename,
         })) as { path: string };
@@ -13750,6 +13759,22 @@ const adeBridge = {
    * `store`.
    */
   apiCredentials: {
+    testConnection: (args: ProviderKeyTestArgs, pin?: OpenProjectBinding | null): Promise<ProviderKeyTestResult> =>
+      pin
+        ? callPinnedRuntimeAction<ProviderKeyTestResult>(pin, "ai", "testProviderApiKey", { args })
+        : ipcRenderer.invoke(IPC.apiCredentialsTestConnection, args),
+    setWhere: (args: AccountProviderKeyWhereArgs, pin?: OpenProjectBinding | null): Promise<AccountProviderKeySummary> =>
+      pin
+        ? callPinnedRuntimeAction<AccountProviderKeySummary>(pin, "ai", "setProviderApiKeyWhere", { args })
+        : ipcRenderer.invoke(IPC.apiCredentialsSetWhere, args),
+    saveAccount: (args: AccountProviderKeySaveArgs, pin?: OpenProjectBinding | null): Promise<AccountProviderKeySummary> =>
+      pin
+        ? callPinnedRuntimeAction<AccountProviderKeySummary>(pin, "ai", "saveAccountProviderApiKey", { args })
+        : ipcRenderer.invoke(IPC.apiCredentialsSaveAccount, args),
+    listAccount: (pin?: OpenProjectBinding | null): Promise<AccountProviderKeySummary[]> =>
+      pin
+        ? callPinnedRuntimeAction<AccountProviderKeySummary[]>(pin, "ai", "listAccountProviderApiKeys", {})
+        : ipcRenderer.invoke(IPC.apiCredentialsListAccount),
     list: (
       args: ApiCredentialListArgs = {},
       pin?: OpenProjectBinding | null,
@@ -13771,9 +13796,9 @@ const adeBridge = {
       pin
         ? callPinnedRuntimeAction<ApiCredentialSummary | null>(pin, "ai", "storeApiCredential", { args })
         : ipcRenderer.invoke(IPC.apiCredentialsStore, args),
-    remove: (args: ApiCredentialRemoveArgs, pin?: OpenProjectBinding | null): Promise<void> =>
+    remove: (args: ApiCredentialRemoveArgs, pin?: OpenProjectBinding | null): Promise<ApiCredentialRemoveResult> =>
       pin
-        ? callPinnedRuntimeAction<void>(pin, "ai", "removeApiCredential", { args })
+        ? callPinnedRuntimeAction<ApiCredentialRemoveResult>(pin, "ai", "removeApiCredential", { args })
         : ipcRenderer.invoke(IPC.apiCredentialsRemove, args),
   },
   proxy: {
@@ -15831,7 +15856,7 @@ const adeBridge = {
     /** A launch waiting in its sign-in step starts on DAEX Free Models instead: account-level, by its id, no pin. */
     launchFreeModel: (args: { launchId: string; modelId?: string }): Promise<CloudLaunchFreeModelResult> => ipcRenderer.invoke(IPC.cloudLaunchFreeModel, args),
     /** A launch waiting in its sign-in step switches to any available provider/model on the same computer. */
-    launchSwitchModel: (args: { launchId: string; provider: string; modelId: string }): Promise<CloudLaunchSwitchModelResult> =>
+    launchSwitchModel: (args: CloudLaunchSwitchModelArgs): Promise<CloudLaunchSwitchModelResult> =>
       ipcRenderer.invoke(IPC.cloudLaunchSwitchModel, args),
     /** The account's message queue for an existing ADE Cloud chat: account-level, by the chat's machine key, so no pin. */
     sendChatMessage: (args: CloudChatSendRequest): Promise<CloudChatSendAnswer> => ipcRenderer.invoke(IPC.cloudChatMessageSend, args),
@@ -15839,6 +15864,7 @@ const adeBridge = {
     serverLaunchStatus: (launchId: string): Promise<AccountCloudLaunchRecord | null> => ipcRenderer.invoke(IPC.cloudServerLaunchStatus, { launchId }),
     /** Provider sign-ins the account carries to ADE Cloud: account-level, no pin. */
     carriedSignIns: (): Promise<CloudCarriedSignIns | null> => ipcRenderer.invoke(IPC.cloudCarriedSignIns),
+    providerKeys: (): Promise<CloudProviderKeySummary[] | null> => ipcRenderer.invoke(IPC.cloudProviderKeys),
     /** The models a chat on ADE Cloud can run: account-level, no pin. */
     modelCatalog: (): Promise<CloudModelCatalog | null> => ipcRenderer.invoke(IPC.cloudModelCatalog),
     cloudSignInStatus: (): Promise<CloudSignInStatus | null> => ipcRenderer.invoke(IPC.cloudSignInStatus),

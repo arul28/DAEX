@@ -67,6 +67,7 @@ export function WhereScopePicker({
   error,
   onRetry,
   inDialog = false,
+  menuAlign,
   onChange,
 }: {
   value: WhereScope;
@@ -76,6 +77,7 @@ export function WhereScopePicker({
   error?: string | null;
   onRetry?: () => void;
   inDialog?: boolean;
+  menuAlign?: "start" | "end";
   onChange: (next: WhereScope) => void;
 }) {
   const normalized = useMemo(() => normalizeWhereScope(value), [value]);
@@ -322,6 +324,7 @@ export function WhereScopePicker({
       searchPlaceholder="Search computers…"
       searchAriaLabel="Search computers"
       inDialog={inDialog}
+      menuAlign={menuAlign}
       remeasureKey={`${draftMode}:${visibleMachines.length}:${visibleRemovedKeys.length}:${footerKind}:${showSearch ? 1 : 0}`}
       removedKeys={visibleRemovedKeys}
       removedLabel="Removed computer"

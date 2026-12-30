@@ -8769,6 +8769,12 @@ app.whenReady().then(async () => {
           projectConfigService,
           laneService,
           automationService,
+          readCloudKeys: async () => {
+            const baseUrl = getSharedAccountDirectoryBaseUrl();
+            if (!baseUrl || !accountAuthService.getStatus().signedIn) return null;
+            const { createCloudApiClient } = await import("../shared/cloudApiClient");
+            return createCloudApiClient({ baseUrl, accessToken: async options => (await getAccountAccessToken(options)) ?? null }).accountSignIns();
+          },
         })
       : null;
 
@@ -14241,14 +14247,17 @@ app.whenReady().then(async () => {
     },
     openProjectWindow,
   });
-  // The account bridge is available on the welcome screen, before any project
-  // context has initialized the API-key service. Bind the machine credential
-  // store once here so a sign-out from that screen still purges account keys.
+  // Daemon-backed projects never run the in-process key store initializer.
+  // Resolve the booted project at call time, so Settings can manage account
+  // keys after bind. The brain still owns automatic key sync and migration.
   initApiKeyStore(path.dirname(machineAdeLayout.adeDir), {
     credentialStore: createDesktopCredentialStore(machineAdeLayout.secretsDir),
-    getAccountUserId: () => getSharedAccountAuthService({
-      secretsDir: machineAdeLayout.secretsDir,
-    }).getStatus().userId,
+    providerKeyVault: accountVaultBridge,
+    getAccountUserId: () => {
+      const status = sharedAccountAuth.getStatus();
+      return status.signedIn ? status.userId : null;
+    },
+    logger: getMachineMainLogger(),
     analytics: productAnalyticsService,
   });
 

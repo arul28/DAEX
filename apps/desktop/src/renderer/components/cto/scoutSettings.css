@@ -136,25 +136,56 @@
   color: var(--color-muted-fg);
 }
 
-/* ── Symmetric Look editor inside ModernRows (aligned edge-to-edge) ── */
+/* ── Rows ── */
+
+/* A control never runs past its card: a wide one gives the title less room, then wraps under it. */
+.ade-scout-settings-column .ade-ap-rowcontrol {
+  min-width: 0;
+  max-width: 100%;
+}
+
+/* A picker with nothing to offer (a model with no levels, one account) draws nothing: no row for it. */
+.ade-scout-settings-column .ade-ap-rowcard:has(> .ade-ap-rowcontrol:empty) {
+  display: none;
+}
+
+/* ── Name and look, inside ModernRows ── */
 
 .ade-scout-look-hero {
-  position: relative;
+  --look-accent: var(--scout-tint, var(--color-accent));
   display: flex;
-  flex-direction: column;
   align-items: center;
-  padding: 26px 20px 22px;
-  text-align: center;
+  gap: 14px;
+  padding: 14px;
   background:
-    radial-gradient(ellipse 56% 72% at 50% 42%, color-mix(in srgb, var(--scout-tint, var(--color-accent)) 14%, transparent), transparent 72%);
+    radial-gradient(ellipse 200px 120% at 46px 50%, color-mix(in srgb, var(--look-accent) 14%, transparent), transparent 72%);
+}
+
+.ade-scout-look-hero + .ade-ap-rowcard {
+  border-top: 1px solid var(--kit-rule);
+}
+
+.ade-scout-look-id {
+  flex: 1;
+  min-width: 0;
+}
+
+.ade-scout-look-id .ade-look-name {
+  display: block;
+  margin: 0 0 0 -8px;
+  font-size: 16px;
+  text-align: left;
+}
+
+.ade-scout-look-id .ade-look-kind {
+  margin-top: 1px;
 }
 
 .ade-scout-look-animals {
   position: relative;
   display: grid;
   grid-template-columns: repeat(6, minmax(0, 1fr));
-  gap: 8px;
-  margin-top: 10px;
+  gap: 6px;
   width: 100%;
 }
 
@@ -165,7 +196,8 @@
   align-items: center;
   justify-content: center;
   gap: 4px;
-  padding: 10px 6px 8px;
+  min-width: 0;
+  padding: 7px 2px 6px;
   border-radius: 11px;
   border: 1px solid transparent;
   background: transparent;
@@ -275,14 +307,18 @@
   .ade-scout-settings-scroll {
     padding: 18px 16px 36px;
   }
-  .ade-scout-look-animals {
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+/* By the pane's own width: a side panel narrows it in a wide window too. */
+@container modernpage (max-width: 520px) {
+  .ade-scout-settings-column .ade-ap-grid3 {
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 
-@media (max-width: 480px) {
+@container modernpage (max-width: 330px) {
   .ade-scout-look-animals {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(4, minmax(0, 1fr));
   }
 }
 

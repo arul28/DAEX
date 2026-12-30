@@ -19,7 +19,7 @@ import {
   type CloudStatus,
   type CloudInviteRedeemOutcome,
 } from "../../../shared/adeCloud";
-import { type CloudSignInStatus } from "../../../shared/cloudSignIns";
+import { type CloudProviderKeySummary, type CloudSignInStatus } from "../../../shared/cloudSignIns";
 import type { CloudGitPreflight } from "../../../shared/cloudGitCredential";
 import { IPC } from "../../../shared/ipc";
 import {
@@ -333,7 +333,7 @@ export function registerCloudIpc(args: {
     const modelId = typeof arg?.modelId === "string" ? arg.modelId.trim().slice(0, 200) : "";
     return await launchFreeModelVia(createCloudApiClient({ baseUrl, accessToken: getAccountToken }), launchId, modelId || undefined);
   });
-  ipcMain.handle(IPC.cloudLaunchSwitchModel, async (event, arg?: { launchId?: unknown; provider?: unknown; modelId?: unknown }): Promise<CloudLaunchSwitchModelResult> => {
+  ipcMain.handle(IPC.cloudLaunchSwitchModel, async (event, arg?: { launchId?: unknown; provider?: unknown; modelId?: unknown; credentialId?: unknown; preferApiKey?: unknown; expectedCloudKeyVersion?: unknown }): Promise<CloudLaunchSwitchModelResult> => {
     if (!isTrustedAdeRendererSenderOrWarn(event, logger, IPC.cloudLaunchSwitchModel)) throw new Error(`${BRAND.NAME} can't do that from here.`);
     const launchId = typeof arg?.launchId === "string" ? arg.launchId.trim() : "";
     const provider = typeof arg?.provider === "string" ? arg.provider.trim() : "";
@@ -343,7 +343,12 @@ export function registerCloudIpc(args: {
     }
     const baseUrl = directoryBaseUrl();
     if (!baseUrl) throw new Error(`${BRAND.NAME}'s account service isn't set up on this computer.`);
-    return await launchSwitchModelVia(createCloudApiClient({ baseUrl, accessToken: getAccountToken }), { launchId, provider, modelId });
+    const expectedCloudKeyVersion = arg?.expectedCloudKeyVersion;
+    if (expectedCloudKeyVersion !== undefined && typeof expectedCloudKeyVersion !== "string") {
+      throw new Error("Select the API key again.");
+    }
+    return await launchSwitchModelVia(createCloudApiClient({ baseUrl, accessToken: getAccountToken }), { launchId, provider, modelId, expectedCloudKeyVersion,
+      credentialId: arg?.credentialId === "default" || arg?.preferApiKey === true ? "default" : undefined });
   });
   // A message for an existing ADE Cloud chat whose computer is asleep or gone:
   // the account server queues it, wakes the computer (or starts a launch that
@@ -613,6 +618,21 @@ export function registerCloudIpc(args: {
       return null;
     });
     return answer?.carried ?? null;
+  });
+  // The account server resolves dedicated Cloud keys, exclusions and legacy
+  // records by the same rules it uses to admit a launch. Never wake a lane.
+  ipcMain.handle(IPC.cloudProviderKeys, async (event): Promise<CloudProviderKeySummary[] | null> => {
+    if (!isTrustedAdeRendererSenderOrWarn(event, logger, IPC.cloudProviderKeys)) return null;
+    const owner = account().getStatus().userId;
+    if (!owner) return null;
+    const answer = await accountApi().accountSignIns().catch((error: unknown) => {
+      logger.warn("cloud.provider_keys_read_failed", { reason: failureReason(error) });
+      return null;
+    });
+    if (!answer || answer.unknown || account().getStatus().userId !== owner) return null;
+    return answer.signIns.filter(row => row.id === "claude" || row.id === "codex" || row.id === "antigravity")
+      .map(({ id, saved, keyVersion, rejectedAt, useForCloudChats, eligibleForExplicitUse, eligibleForAutomaticUse }) =>
+        ({ id, saved, keyVersion, rejectedAt, useForCloudChats, eligibleForExplicitUse, eligibleForAutomaticUse }));
   });
   // The models a chat on ADE Cloud can run, for the composer's picker while
   // ADE Cloud is the destination: no computer of the person's own needs to be

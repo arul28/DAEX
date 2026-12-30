@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { BRAND } from "../../../shared/brand";
-import { normalizeBotName } from "../../../shared/botRegistry";
+import { botBrainNativeProvider, normalizeBotName } from "../../../shared/botRegistry";
+import { confirmDialog } from "../ui/dialog/confirm";
 import { captureError } from "../../../shared/sentry/capture";
 import type { AgentChatSessionSummary, CtoIdentity, CtoSnapshot, OpenProjectBinding } from "../../../shared/types";
 import type { AgentChatFallbackChainView } from "../../../shared/chatFallbackChain";
@@ -9,7 +10,7 @@ import type { BotSummary } from "../../../shared/types/bots";
 import { writeBotPart } from "../../state/botsStore";
 import { noteCloudPersonStart } from "../../state/cloudAdsSent";
 import { ipcErrorMessage } from "../../lib/format";
-import { ModernRow, ModernRows, ModernSection } from "../settings/primitives";
+import { ModernSection } from "../settings/primitives";
 import { CTO_SETTINGS_GROUP } from "../cto/ctoSettingsUi";
 import { CtoSettingsPage, type CtoIdentityPatch, type CtoSettingsSection } from "../cto/CtoSettingsPage";
 import { resolveModelSelection, useCtoModelOptions } from "../cto/useCtoModelOptions";
@@ -17,7 +18,9 @@ import type { CtoHomeBridge } from "../cto/ctoHomeBridge";
 import { updateBotRecord } from "./avatar/botLookRegistry";
 import { botCopyCall, type BotHomeView } from "./botHome";
 import { useBotModelOptions } from "./useBotModelOptions";
-import { BotBrainPicker } from "./BotBrainPicker";
+import { DEFAULT_API_CREDENTIAL_ID } from "../../../shared/types/apiCredentials";
+import { machineScopePin } from "../../../shared/machineScope";
+import { BotModelRows } from "./BotBrainPicker";
 import { useAdeCloudAccountRead } from "../../lib/adeCloudAccountRead";
 import { CtoCopyBody } from "../cto/CtoAccountCopyView";
 import { botPath } from "./BotsPage";
@@ -25,13 +28,13 @@ import { BotReadFailed } from "./BotReadFailed";
 import { botHomeBadgeFor, useBotWorkspaceExtraSections } from "./botSettingsSections";
 
 /**
- * A scout's settings: the CTO's (Look, Brain, Memory, Routines,
- * Instructions), then Project, Notifications and Delete.
+ * A scout's settings: the CTO's (General, Instructions, Memory,
+ * Routines), then Computer, Project, Notifications and Delete.
  *
- * - The name, the look, the personality, the brain, the project, mute and
+ * - The name, the look, the personality, the model, the project, mute and
  *   delete are registry rows (account data, no pin): they save from anywhere,
  *   also while the home rests or is off.
- * - What lives on the home (memory, routines, instructions, the live model)
+ * - What lives on the home (memory, routines, instructions)
  *   is read from the saved copy while a DAEX Cloud home rests (with an explicit
  *   "Wake to change" action to edit); an own computer that is off says where
  *   they are.
@@ -62,7 +65,7 @@ export function BotSettings({
   const [fallbackView, setFallbackView] = useState<AgentChatFallbackChainView | null>(null);
   const [switchingModel, setSwitchingModel] = useState(false);
   // The home's sign-ins decide what it can run on, not this computer's.
-  const { availableModelIds, loadingModels, providerAuthStatus, catalogScopeKey } = useBotModelOptions(bot, home);
+  const { availableModelIds, loadingModels, providerAuthStatus, catalogScopeKey, modelsError, retryModels } = useBotModelOptions(bot, home);
   // This computer's own picker is right only when the scout lives here.
   const modelPickerScope = useMemo(
     () => (home.kind === "this" ? null : { providerAuthStatus, catalogScopeKey }),
@@ -145,43 +148,95 @@ export function BotSettings({
     setIdentity(snapshot?.identity ?? null);
   }, [bot, home.label, home.offline, target]);
 
-  const onModelChange = useCallback(async (modelId: string, reasoningEffort: string | null) => {
+  const onModelChange = useCallback(async (modelId: string, reasoningEffort: string | null, useKey?: boolean) => {
     const selection = resolveModelSelection(modelId, reasoningEffort);
-    if (!selection || switchingModel) return;
+    if (switchingModel) return;
+    // A sleeping home only needs the id: it resolves the model itself when it
+    // next starts, also one this build doesn't know (the account's list has it).
+    if (!selection && target) throw new Error(`This version of ${BRAND.NAME} can't switch to that model.`);
+    const mainModelId = selection?.modelId ?? modelId;
+    const previous = identity?.modelPreferences;
+    const sameModel = previous?.modelId === mainModelId;
+    let useApiKey = useKey ?? (sameModel && previous?.credentialId === DEFAULT_API_CREDENTIAL_ID);
+    const keepRoute = sameModel && useKey === undefined;
     setSwitchingModel(true);
     try {
-      // The registry's brain is the scout's main model everywhere (a new home reads it).
-      await writeBotPart({ part: "brain", botId: bot.id, value: { modelId: selection.modelId, reasoningEffort: selection.reasoningEffort ?? null } });
-      if (target) {
+      // A Cloud model can't become the current model until its key is chosen.
+      // Ask before saving, including on a sleeping home.
+      const native = home.kind === "cloud" ? botBrainNativeProvider(mainModelId) : null;
+      if (native && !useApiKey && mainModelId !== (previous?.modelId ?? bot.brain?.modelId)) {
+        const vendor = native === "claude" ? "Anthropic" : "OpenAI";
+        if (!await confirmDialog({
+          title: `Use your ${vendor} API key?`,
+          message: `This model needs a saved ${vendor} key on ${BRAND.CLOUD_NAME}. Usage is billed separately. ${bot.name} will keep its current model if the key is unavailable.`,
+          confirmLabel: "Use API key",
+          cancelLabel: "Cancel",
+        })) return;
+        useApiKey = true;
+      }
+      // The registry's `brain` row is the scout's main model everywhere (a new home reads it).
+      await writeBotPart({ part: "brain", botId: bot.id, value: {
+        modelId: mainModelId, reasoningEffort,
+        ...(useApiKey ? { useApiKey: true as const } : {}),
+        ...(useApiKey && home.kind === "cloud" ? { cloudOnly: true as const } : {}),
+      } });
+      if (target && selection) {
         const saved = await window.ade.bots.call<CtoSnapshot>({
           botId: bot.id,
           method: "updateIdentity",
-          args: { patch: { modelPreferences: { provider: selection.provider, model: selection.model, modelId: selection.modelId, reasoningEffort: selection.reasoningEffort } } },
+          args: { patch: { modelPreferences: {
+            ...(keepRoute ? previous : {}),
+            provider: selection.provider,
+            model: selection.model,
+            modelId: selection.modelId,
+            reasoningEffort: selection.reasoningEffort,
+            ...(useApiKey ? { credentialId: DEFAULT_API_CREDENTIAL_ID } : {}),
+          } } },
         }, target);
         setIdentity(saved?.identity ?? null);
-        await window.ade.bots.call({ botId: bot.id, method: "chat.updateSession", args: { modelId: selection.modelId, reasoningEffort: selection.reasoningEffort } }, target)
-          .catch(() => {
-            // The next ensure applies the saved preference.
-          });
+        // Reconcile from the identity, including its credential. A bare update
+        // would lose the key, and could move a running fallback back to main.
+        await window.ade.bots.call({ botId: bot.id, method: "ensureSession", args: {} }, target);
       }
     } finally {
       setSwitchingModel(false);
     }
-  }, [bot.id, switchingModel, target]);
+  }, [bot.id, bot.brain?.modelId, bot.name, home.kind, identity, switchingModel, target]);
 
   const currentModelId = liveSummary?.modelId ?? identity?.modelPreferences?.modelId ?? bot.brain?.modelId ?? "";
   const currentEffort = liveSummary?.reasoningEffort ?? identity?.modelPreferences?.reasoningEffort ?? bot.brain?.reasoningEffort ?? null;
 
   const paneOverride = useCallback((pane: CtoSettingsSection): React.ReactNode | undefined => {
-    if (pane === "look" || bridge) return undefined;
+    if (bridge) return undefined;
+    if (pane === "general") {
+      if (home.resting) {
+        return (
+          <RestingModel
+            bot={bot}
+            modelId={currentModelId}
+            reasoningEffort={currentEffort}
+            availableModelIds={availableModelIds}
+            loadingModels={loadingModels}
+            modelsError={modelsError}
+            onRetryModels={retryModels}
+            catalogScopeKey={catalogScopeKey}
+            switchingModel={switchingModel}
+            made={Boolean(home.target)}
+            onModelChange={onModelChange}
+          />
+        );
+      }
+      return (
+        <ModernSection group={CTO_SETTINGS_GROUP} anchor="cto.brain.model" title="Model">
+          <p className="ade-modern-muted">{home.offline ? `Its model is set on ${home.label}. It opens once that computer is back.` : "Loading…"}</p>
+        </ModernSection>
+      );
+    }
     if (home.offline) return <p className="ade-modern-muted">These live on {home.label}. They open once that computer is back.</p>;
     if (home.resting) {
       return (
         <RestingPane
           bot={bot}
-          pane={pane}
-          modelId={currentModelId}
-          brain={{ reasoningEffort: currentEffort, availableModelIds, loadingModels, catalogScopeKey, switchingModel, onModelChange }}
           canWake={Boolean(home.target)}
           waking={waking}
           wakeError={wakeError}
@@ -190,7 +245,7 @@ export function BotSettings({
       );
     }
     return <p className="ade-modern-muted">Loading…</p>;
-  }, [availableModelIds, bot, bridge, catalogScopeKey, currentEffort, currentModelId, home.label, home.offline, home.resting, home.target, loadingModels, onModelChange, switchingModel, wake, wakeError, waking]);
+  }, [availableModelIds, bot, bridge, catalogScopeKey, currentEffort, currentModelId, home.label, home.offline, home.resting, home.target, loadingModels, modelsError, onModelChange, retryModels, switchingModel, wake, wakeError, waking]);
 
   const onDeleted = useCallback(() => navigate("/bots"), [navigate]);
   const extraSections = useBotWorkspaceExtraSections(bot, home, onDeleted);
@@ -211,6 +266,9 @@ export function BotSettings({
       modelPickerScope={modelPickerScope}
       loadingModels={loadingModels}
       switchingModel={switchingModel}
+      signInHome={home.kind === "cloud" ? "cloud" : projectPin ?? (home.kind === "this"
+        ? machineScopePin({ kind: "this", name: home.label })
+        : target?.machineId ? machineScopePin({ kind: "remote", targetId: target.machineId, name: home.label }) : null)}
       onModelChange={onModelChange}
       // A read or saved view wins, also when it removed the chain (null).
       fallbackChain={fallbackView ? fallbackView.fallbackChain : liveSummary?.fallbackChain ?? null}
@@ -219,12 +277,83 @@ export function BotSettings({
       onOpenProviderSettings={openProviderSettings}
       onIdentityChange={onIdentityChange}
       hideFallbackChain={!projectPin}
-      section={section ?? "look"}
+      section={section ?? "general"}
       onSectionChange={(next) => navigate(botPath(bot.id, next), { replace: true })}
       extraSections={extraSections}
       paneOverride={paneOverride}
       onBack={onBack}
     />
+  );
+}
+
+/**
+ * The model of a scout whose DAEX Cloud computer rests or is not made yet. A
+ * pick is the account's `brain` row, saved now; the computer reads it when it
+ * starts (or wakes) and runs its next turn on it. Nothing here wakes it.
+ */
+function RestingModel({
+  bot,
+  modelId,
+  reasoningEffort,
+  availableModelIds,
+  loadingModels,
+  modelsError,
+  onRetryModels,
+  catalogScopeKey,
+  switchingModel,
+  made,
+  onModelChange,
+}: {
+  bot: BotSummary;
+  modelId: string;
+  reasoningEffort: string | null;
+  availableModelIds: string[];
+  loadingModels: boolean;
+  modelsError: string | null;
+  onRetryModels: () => void;
+  catalogScopeKey: string;
+  switchingModel: boolean;
+  /** Its computer exists and sleeps; false: its first message makes it. */
+  made: boolean;
+  onModelChange: (modelId: string, reasoningEffort: string | null, useKey?: boolean) => Promise<void>;
+}) {
+  const [error, setError] = useState<string | null>(null);
+  const hint = error
+    ? <span role="alert" style={{ color: "var(--kit-crit)" }}>{error}</span>
+    : switchingModel
+      ? "Saving…"
+      : loadingModels
+        ? "Reading its models…"
+        : modelsError
+          ? (
+            <span className="flex flex-wrap items-center gap-2">
+              Couldn’t read the model list.
+              <button type="button" className="kit-btn" data-size="xs" onClick={onRetryModels}>Try again</button>
+            </span>
+          )
+        : made
+          ? "Used from its next turn. Its computer stays asleep."
+          : `Its ${BRAND.CLOUD_NAME} computer starts on this with its first message.`;
+  return (
+    <ModernSection group={CTO_SETTINGS_GROUP} anchor="bot.brain.resting" title="Model">
+      <BotModelRows
+        hint={hint}
+        modelId={modelId}
+        reasoningEffort={reasoningEffort}
+        availableModelIds={availableModelIds}
+        modelsFromAccount
+        signInHome="cloud"
+        useApiKey={bot.brain?.useApiKey}
+        catalogScopeKey={catalogScopeKey}
+        disabled={switchingModel || loadingModels || availableModelIds.length === 0}
+        savedDisabled={switchingModel}
+        emptyLabel={availableModelIds.length ? "Not chosen yet" : "No models listed"}
+        onChange={(next, effort, useKey) => {
+          setError(null);
+          void onModelChange(next, effort, useKey).catch((err) => setError(ipcErrorMessage(err) || "Couldn't save."));
+        }}
+      />
+    </ModernSection>
   );
 }
 
@@ -235,34 +364,19 @@ export function BotSettings({
  */
 function RestingPane({
   bot,
-  pane,
-  modelId,
-  brain,
   canWake,
   waking,
   wakeError,
   onWake,
 }: {
   bot: BotSummary;
-  pane: CtoSettingsSection;
-  modelId: string;
-  /** Its brain while the computer rests or is not made: a pick is the registry row, read when it next starts. */
-  brain: {
-    reasoningEffort: string | null;
-    availableModelIds: string[];
-    loadingModels: boolean;
-    catalogScopeKey: string;
-    switchingModel: boolean;
-    onModelChange: (modelId: string, reasoningEffort: string | null) => Promise<void>;
-  };
   canWake: boolean;
   waking: boolean;
   wakeError: string | null;
   onWake: () => void;
 }) {
-  const copyRead = useAdeCloudAccountRead(pane === "brain" ? null : botCopyCall(bot));
+  const copyRead = useAdeCloudAccountRead(botCopyCall(bot));
   const copy = copyRead.state.data?.available ? copyRead.state.data.copy : null;
-  const [brainError, setBrainError] = useState<string | null>(null);
   const action = !canWake
     ? <p className="ade-modern-muted">Its {BRAND.CLOUD_NAME} computer starts with its first message; change these then.</p>
     : waking
@@ -273,50 +387,10 @@ function RestingPane({
           {wakeError ? (
             <span className="text-[12px] text-[var(--kit-crit)]" role="alert" data-testid="bot-wake-failed">{wakeError}</span>
           ) : (
-            <span className="ade-modern-muted">
-              {pane === "brain" ? `Its ${BRAND.CLOUD_NAME} computer's sign-ins decide what it can run on.` : "Changes are made on its computer."}
-            </span>
+            <span className="ade-modern-muted">Changes are made on its computer.</span>
           )}
         </div>
       );
-  if (pane === "brain") {
-    // The pick is the account's brain row, saved now, computer or not; the
-    // computer reads it when it starts (or wakes) and runs its next turn on it.
-    const hint = brain.loadingModels
-      ? "Reading its models…"
-      : brainError
-        ? <span style={{ color: "var(--kit-crit)" }}>{brainError}</span>
-        : brain.switchingModel
-          ? "Saving…"
-          : canWake
-            ? "Used from its next turn. Its computer stays asleep."
-            : `Its ${BRAND.CLOUD_NAME} computer starts on this with its first message.`;
-    return (
-      <ModernSection group={CTO_SETTINGS_GROUP} anchor="bot.brain.resting" title="Brain">
-        <ModernRows>
-          <ModernRow
-            title="Main model"
-            hint={hint}
-            control={(
-              <BotBrainPicker
-                modelId={modelId}
-                reasoningEffort={brain.reasoningEffort}
-                availableModelIds={brain.availableModelIds}
-                modelsFromAccount
-                catalogScopeKey={brain.catalogScopeKey}
-                disabled={brain.switchingModel || brain.loadingModels || brain.availableModelIds.length === 0}
-                emptyLabel={brain.availableModelIds.length ? "Not chosen yet" : "No models listed"}
-                onChange={(next, effort) => {
-                  setBrainError(null);
-                  void brain.onModelChange(next, effort).catch((err) => setBrainError(ipcErrorMessage(err) || "Couldn't save."));
-                }}
-              />
-            )}
-          />
-        </ModernRows>
-      </ModernSection>
-    );
-  }
   return (
     <div className="flex flex-col gap-3">
       {copy ? <CtoCopyBody copy={copy} origin={bot.project?.origin ?? null} active homeName={BRAND.CLOUD_NAME} /> : copyRead.state.status === "failed" ? (

@@ -2,6 +2,44 @@
 import { CLAUDE_PASS_KEY_PREFIX, type ProviderLoginProvider } from "./types/providerLogins";
 import { BRAND } from "./brand";
 
+/**
+ * The sentence for a Claude or Codex subscription that Cloud Chat (an SDK
+ * route) cannot run: those run only in a CLI session on Cloud.
+ */
+export function cliOnlySubscriptionSentence(provider: string): string {
+  return provider === "codex"
+    ? `ChatGPT and Codex subscriptions on ${BRAND.CLOUD_NAME} can only run in a CLI session. Start a Codex CLI session or switch this chat to another model.`
+    : `Claude subscriptions on ${BRAND.CLOUD_NAME} can only run in a CLI session. Start a Claude CLI session or switch this chat to another model.`;
+}
+
+/** Also recognize a refusal saved by a host before the current wording. */
+export function isCloudSubscriptionRefusal(text: string): boolean {
+  return text.includes(cliOnlySubscriptionSentence("claude")) || text.includes(cliOnlySubscriptionSentence("codex"))
+    || /subscriptions on (?:DAEX|ADE) Cloud can only run in a CLI session/i.test(text);
+}
+
+/** Carry work restrictions across the Cloud boundary independently of who may approve a computer. */
+export function cloudLaunchIsUnattended(request: {
+  madeBy?: { kind: string; agent?: string };
+  launch?: Record<string, unknown>;
+}): boolean {
+  const { madeBy, launch } = request;
+  if (madeBy?.kind === "automation" || (madeBy?.kind === "agent" && madeBy.agent === "automation")) return true;
+  if ((launch?.createdBy as { kind?: unknown } | undefined)?.kind === "automation") return true;
+  const controls = (launch?.cli ?? (launch?.chat as { create?: unknown } | undefined)?.create) as
+    { inheritedUnattended?: unknown; automationId?: unknown; automationRunId?: unknown; surface?: unknown } | undefined;
+  return controls?.inheritedUnattended === true || controls?.surface === "automation"
+    || Boolean(controls?.automationId || controls?.automationRunId);
+}
+
+/** A new computer cannot use an interactive subscription to run an unattended helper. */
+export function unattendedCloudCliRefusal(provider: unknown, controls?: unknown): string | null {
+  if (provider !== "claude" && provider !== "codex") return null;
+  const route = controls as { presetId?: unknown; credentialId?: unknown } | undefined;
+  if ([route?.presetId, route?.credentialId].some(id => typeof id === "string" && id.trim())) return null;
+  return "Automations can't use a Claude or ChatGPT subscription, even in a CLI session. Choose an API key or another model before starting this worker.";
+}
+
 /** Cloud key ids, plus "claude" for legacy refusal and removal only. */
 export type CloudSignInId =
   | "claude"
@@ -161,6 +199,7 @@ export const LEGACY_CLAUDE_SIGN_IN_KEY = "cloud-claude-token";
 export const CLAUDE_PASS_RETIRED = "Claude passes are retired. Sign in to Claude Code on each computer.";
 export const CODEX_LOGIN_CARRY_RETIRED = "Codex logins are no longer shared across computers. Sign in to Codex on each computer.";
 export const ANTIGRAVITY_LOGIN_CARRY_RETIRED = "Antigravity logins are no longer shared across computers. Sign in to Antigravity on each computer.";
+export const PROXY_LOGIN_CARRY_RETIRED = "Subscription proxy logins are retired and no longer shared across computers.";
 
 /** Only sign-in records are retired. An API key or unrelated secret may also be named claude. */
 export function isRetiredClaudeSignIn(kind: string, key: string): boolean {
@@ -178,9 +217,14 @@ export function isRetiredAntigravitySignIn(kind: string, key: string): boolean {
   return kind === CLAUDE_PASS_VAULT_KIND && key.startsWith("antigravity/");
 }
 
+/** Legacy subscription proxy logins (`provider_login` `proxy/...`) are retired. */
+export function isRetiredProxySignIn(kind: string, key: string): boolean {
+  return kind === CLAUDE_PASS_VAULT_KIND && key.startsWith("proxy/");
+}
+
 /** These login copies must be discarded even when an older vault still returns their values. */
 export function isRetiredLoginCopy(kind: string, key: string): boolean {
-  return isRetiredCodexSignIn(kind, key) || isRetiredAntigravitySignIn(kind, key);
+  return isRetiredCodexSignIn(kind, key) || isRetiredAntigravitySignIn(kind, key) || isRetiredProxySignIn(kind, key);
 }
 
 /** The old Claude key remains addressable for removal. */
@@ -319,4 +363,15 @@ export type CloudSignInStatus = {
   saved: Array<{ id: CloudSignInId; saved: boolean; savedAt: number | null }>;
   /** The account could not be read, so `saved` is unknown. */
   unknown: boolean;
+};
+
+/** Account server's selected Cloud slot. No credential value or label crosses IPC. */
+export type CloudProviderKeySummary = {
+  id: string;
+  saved: boolean;
+  keyVersion?: string;
+  rejectedAt?: string | null;
+  useForCloudChats?: boolean;
+  eligibleForExplicitUse?: boolean;
+  eligibleForAutomaticUse?: boolean;
 };

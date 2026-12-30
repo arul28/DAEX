@@ -3718,6 +3718,13 @@ export type SyncRemoteCommandAction =
   | "chat.getCodexRealtimeState"
   | "chat.stopCodexRealtime"
   | "chat.saveTempAttachment"
+  /**
+   * `chat.saveTempAttachment` with two promises an older host does not keep
+   * under that name: the file is private to the host's user, and the answer
+   * carries the stored `byteLength`. A host that lists it keeps both. With an
+   * `uploadId`, a repeat of the same upload gives the same file.
+   */
+  | "chat.savePrivateTempAttachment"
   | "chat.createAttachmentUpload"
   | "chat.beginTempFileAttachment"
   | "chat.appendTempFileAttachmentChunk"
@@ -3993,8 +4000,13 @@ export type SyncRemoteCommandAction =
   | "ai.verifyProviderSignIn"
   | "ai.getProviderContextInventory"
   | "ai.listClaudeApiKeys"
+  | "ai.listAccountProviderApiKeys"
+  | "ai.saveAccountProviderApiKey"
+  | "ai.setProviderApiKeyWhere"
+  | "ai.testProviderApiKey"
   | "ai.listProviderApiKeys"
   | "ai.addProviderApiKey"
+  | "ai.removeProviderApiKey"
   | "ai.cliLoginStart"
   | "ai.cliLoginStatus"
   | "ai.cliLoginSubmitCode"

@@ -16,11 +16,15 @@ const FIRST_STILL_MS = 600;
  */
 export function CloudPhoneNativeSurface({ viewId, poster }: { viewId: string | null; poster: HTMLCanvasElement | null }) {
   const surfaceRef = useRef<HTMLDivElement | null>(null);
-  const noElement = useRef<HTMLDivElement | null>(null);
+  const viewportRef = useRef<HTMLDivElement | null>(null);
+  // A taller card shrinks the flat stage and re-centres the screen, even
+  // when the screen's own size and the memoized surface stay unchanged.
+  const stageRef = useRef<HTMLDivElement | null>(null);
   /** The view is cut to the pane: the main process only knows the window's edges. */
   const paneRef = useRef<HTMLDivElement | null>(null);
   const attach = useCallback((node: HTMLDivElement | null) => {
     surfaceRef.current = node;
+    stageRef.current = node?.closest<HTMLDivElement>("[data-device-flat-view]") ?? null;
     paneRef.current = node?.closest<HTMLDivElement>("[data-apple-pane]") ?? null;
   }, []);
   const viewScaleRef = useRef(1);
@@ -36,10 +40,10 @@ export function CloudPhoneNativeSurface({ viewId, poster }: { viewId: string | n
     console.warn("cloud_phone.view_bounds_failed", message);
   }, []);
 
-  const { reportBounds, refreshUnderlaySnapshot, underlay } = useNativeBrowserViewBounds({
+  const { refreshUnderlaySnapshot, underlay } = useNativeBrowserViewBounds({
     surfaceRef,
-    stageRef: noElement,
-    viewportRef: noElement,
+    stageRef,
+    viewportRef,
     panelRef: paneRef,
     viewScaleRef,
     captureModeRef: neverRef,
@@ -50,11 +54,6 @@ export function CloudPhoneNativeSurface({ viewId, poster }: { viewId: string | n
     captureFrame,
     onError,
     tooltipsCover: true,
-  });
-
-  // The box can move without changing size (a strip above it comes and goes).
-  useEffect(() => {
-    reportBounds();
   });
 
   useEffect(() => {

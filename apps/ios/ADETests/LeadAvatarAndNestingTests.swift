@@ -248,7 +248,9 @@ final class LeadAvatarAndNestingTests: XCTestCase {
       spawnKind: .subagent,
       parentId: "remote:mac-studio:lead-1"
     )
-    // The same chat id on another computer is another chat.
+    // A peer names its pairing identity, which can differ from the account
+    // device id that keys its roster rows: the one chat with that id is still
+    // the same chat across the merged roster.
     let otherComputerChild = makeSession(
       id: "child-other-computer",
       laneId: "lane-feature-b",
@@ -275,7 +277,24 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     XCTAssertEqual(index.nestedChildToRootParentId["child-cross"], "lead-1")
     XCTAssertTrue(index.nestedChildIds.contains("child-remote-ref"))
     XCTAssertEqual(index.nestedChildToRootParentId["child-remote-ref"], "lead-1")
-    XCTAssertFalse(index.nestedChildIds.contains("child-other-computer"))
+    XCTAssertTrue(index.nestedChildIds.contains("child-other-computer"))
+    XCTAssertEqual(index.nestedChildToRootParentId["child-other-computer"], "lead-1")
+
+    let shared = [leadParent, remoteRefLeadChild, otherComputerChild]
+    let sharedIndex = workIndexNestedSubagents(
+      sessions: shared,
+      chatSummaries: [:],
+      parentage: WorkSessionParents(
+        sessions: shared,
+        chatSummaries: [:],
+        workspaceMachineKey: "machine:mac-studio",
+        sharedChatIds: ["lead-1"]
+      ),
+      now: now,
+      visibleParentIds: Set(shared.map(\.id))
+    )
+    XCTAssertFalse(sharedIndex.nestedChildIds.contains("child-remote-ref"))
+    XCTAssertFalse(sharedIndex.nestedChildIds.contains("child-other-computer"))
 
     // Missing remote ancestors are requested by id on the named machine.
     // A worker with no confirmed parent remains reachable in Work.
@@ -1059,13 +1078,16 @@ final class LeadAvatarAndNestingTests: XCTestCase {
       runtimeState: "running",
       chatSessionId: "reg-parent"
     )
-    let shellDrawer = workAttachedShellGroupsByParentId(
+    let shellFiling = workAttachedShellGroupsByParentId(
       sessions: [regularParent, failedShell, needsShell, runShell],
       nestedChildToRootParentId: [:],
       chatSummaries: [:],
       now: now
-    ).groupsByParentId["reg-parent"]
-    XCTAssertEqual(shellDrawer?.status, .failed, "Shell drawer must keep failed > needsYou > running")
+    )
+    // Without a shell drawer, failed/asking/running attached shells stay rows of
+    // their own instead of hiding in a filed group.
+    XCTAssertTrue(shellFiling.filedShellIds.isEmpty)
+    XCTAssertNil(shellFiling.groupsByParentId["reg-parent"])
 
     // 5. `.byStatus` and `.byTime` preserve Lead crew marks while skipping non-Lead parents and flat-listing rows.
     for org in [WorkSessionOrganization.byStatus, .byTime] {
@@ -1307,8 +1329,8 @@ final class LeadAvatarAndNestingTests: XCTestCase {
       id: "shell-idle",
       laneId: "lane-2",
       toolType: "shell",
-      status: "running",
-      runtimeState: "running",
+      status: "idle",
+      runtimeState: "idle",
       chatSessionId: "lead-settled"
     )
     let settledSessions = [outer, settledLead, doneChildOfSettledLead, askingCliOnSettledLead, idleShellOnSettledLead]

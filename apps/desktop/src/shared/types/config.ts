@@ -1216,6 +1216,8 @@ export type AutomationRule = {
   scope?: AutomationRuleScope;
   /** The sentence that created this rule, kept verbatim for the rule's detail view. */
   originRequest?: string;
+  /** Creating Scout, when recorded. Display only. */
+  botId?: string;
   /**
    * Host-stamped authorship of the last save (`adeRpcServer.ts`). Only a rule
    * saved by the person (`"person"` or legacy absent) receives unattended cloud
@@ -1303,6 +1305,8 @@ export type ConfigAutomationRule = {
   origin?: AutomationRuleOrigin;
   scope?: AutomationRuleScope;
   originRequest?: string;
+  /** Creating Scout, when recorded. Display only. */
+  botId?: string;
   oneShot?: boolean;
   maxRuns?: number;
   mode?: AutomationMode;
@@ -1422,6 +1426,8 @@ export type AiProviderConnectionSource = {
 };
 
 export type AiProviderConnectionStatus = {
+  /** Observed authentication on this computer, independent of saved account keys. */
+  authMethod?: "subscription" | "api_key" | "custom" | "google" | "unknown";
   provider: "claude" | "codex" | "cursor" | "droid" | "pi" | "muse" | "qwen" | "kimi" | "grok" | "copilot" | "devin" | "antigravity";
   authAvailable: boolean;
   runtimeDetected: boolean;
@@ -1626,6 +1632,10 @@ export type AntigravitySignInState = {
   expiresAt: string | null;
   /** The method the agent recorded on that machine, null before any sign-in. */
   recordedMethod: AntigravityAuthMethod | null;
+  /** A Google login with no recorded method uses oauth-personal. Absent on older hosts. */
+  effectiveMethod?: AntigravityAuthMethod | null;
+  accountEmail?: string | null;
+  accountEmailPending?: boolean;
   /** Disk check: a sign-in for `recordedMethod` exists (not verified against Google). */
   signedIn: boolean;
   /** The keyring did not answer. Do not infer a sign-out. */

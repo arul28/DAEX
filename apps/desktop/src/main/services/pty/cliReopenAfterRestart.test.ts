@@ -197,7 +197,7 @@ afterEach(() => {
 // a terminal that kept its first id reopened the one they had left. Payloads
 // as Claude Code 2.1.358 and Codex 0.180.0 sent them.
 describe("tracked CLI conversations", () => {
-  async function terminal(provider: "claude" | "codex" | "qwen" | "kimi", pid?: number) {
+  async function terminal(provider: "claude" | "codex" | "qwen" | "kimi" | "antigravity", pid?: number) {
     const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "ade-pty-conversation-")));
     conversationCleanups.push(() => fs.rmSync(root, { recursive: true, force: true }));
     for (const key of ["HOME", "USERPROFILE", "ADE_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME"]) vi.stubEnv(key, path.join(root, "home"));
@@ -250,6 +250,131 @@ describe("tracked CLI conversations", () => {
     const latestPty = (): ReturnType<typeof spawn> => spawn.mock.results.at(-1)!.value;
     return { root, sessionService, makeService, spawn, broadcastExit, latestPty };
   }
+
+  const login = [
+    "Select login method:",
+    "❯ 1. Claude account with subscription · Individual, Team, or Enterprise",
+    "  2. Anthropic Console account · API usage billing",
+    "  3. 3rd-party platform · Bedrock, Microsoft Foundry, or Google Vertex AI",
+  ].join("\r\n");
+  const keyQuestion = [
+    "Detected a custom API key in your environment",
+    "ANTHROPIC_API_KEY: [fixture]",
+    "Do you want to use this API key?",
+    "  Yes",
+    "❯ No (recommended)",
+    "enter to confirm · esc to cancel",
+  ].join("\r\n");
+
+  it("keeps Claude onboarding choices with the person after a theme key and clears them on real work", async () => {
+    const { sessionService, makeService, latestPty, spawn } = await terminal("claude");
+    const service = makeService();
+    const { ptyId, sessionId } = await service.create({
+      laneId: "lane-1", title: "CLI", cols: 80, rows: 24, toolType: "claude",
+      runtimeCliLaunch: { provider: "claude", permissionMode: "default", initialPrompt: "Review the diff" },
+    });
+    const shell = latestPty();
+    const row = () => service.enrichSessions([sessionService.get(sessionId)!])[0]!;
+    const draw = async (screen: string) => {
+      shell.output("\x1b[2J\x1b[H" + screen);
+      await vi.advanceTimersByTimeAsync(1_500);
+    };
+    vi.useFakeTimers();
+    try {
+      await draw("Quick safety check: the choices were Yes, I trust this folder and No, exit.\r\n❯ ");
+      expect(row().attentionRequestedAt).toBeNull();
+      await draw("Choose the text style that looks best with your terminal\r\nTo change this later, run /theme\r\n❯ ✔ Auto (match terminal)\r\n  Dark mode\r\n  Light mode");
+      expect(row()).toMatchObject({ runtimeState: "waiting-input", attentionSource: "cli_prompt" });
+      expect(service.write({ ptyId, data: "\x1b[B" })).toBe(true);
+      expect(service.write({ ptyId, data: "\r" })).toBe(true);
+      shell.write.mockClear();
+      await draw(login);
+      expect(row()).toMatchObject({ runtimeState: "waiting-input", attentionSource: "cli_prompt" });
+      expect(service.getSignInNeed(sessionId)).toBeNull();
+      expect(service.canTakeTypedMessage(sessionId)).toBe(false);
+      const seen = row().attentionRequestedAt;
+      await draw(login);
+      expect(row().attentionRequestedAt).toBe(seen);
+      await draw(keyQuestion);
+      expect(row()).toMatchObject({ runtimeState: "waiting-input", attentionSource: "cli_prompt" });
+      expect(row().attentionMessage).not.toContain("[fixture]");
+      expect(service.canTakeTypedMessage(sessionId)).toBe(false);
+      await expect(service.sendToSession({ sessionId, text: "Run tests" })).rejects.toThrow();
+      expect(shell.write).not.toHaveBeenCalled();
+
+      // The cursor-placed safety prompt can default to either choice.
+      await draw("\x1b[7;2HQuick\x1b[1Csafety\x1b[1Ccheck:\x1b[15;2H❯\x1b[1CNo,\x1b[1Cexit\x1b[16;4HYes,\x1b[1CI\x1b[1Ctrust\x1b[1Cthis\x1b[1Cfolder");
+      expect(row()).toMatchObject({ runtimeState: "waiting-input", attentionSource: "cli_prompt", attentionMessage: expect.stringMatching(/trust/i) });
+      expect(service.canTakeTypedMessage(sessionId)).toBe(false);
+      await expect(service.sendToSession({ sessionId, text: "Run tests" })).rejects.toThrow();
+      expect(shell.write).not.toHaveBeenCalled();
+      expect(service.write({ ptyId, data: "\x1b[B" })).toBe(true);
+      await draw("Quick safety check: Is this a project you created or one you trust?\r\n❯ 1. Yes, I trust this folder\r\n  2. No, exit");
+      expect(row().attentionSource).toBe("cli_prompt");
+      expect(shell.write.mock.calls).toEqual([["\x1b[B"]]);
+
+      const token = spawn.mock.calls.at(-1)?.[2].env?.ADE_CLI_TURN_HOOK_TOKEN ?? "";
+      expect(service.reportCliTurnHookEvent({ sessionId, provider: "claude", token, payload: { hook_event_name: "UserPromptSubmit" } })).toBe(true);
+      await draw("I investigated the Select login method: prompt.\r\nWorking…");
+      expect(row()).toMatchObject({ runtimeState: "running", attentionRequestedAt: null });
+      expect(service.getSignInNeed(sessionId)).toBeNull();
+    } finally {
+      vi.useRealTimers();
+      service.disposeAll();
+    }
+  });
+
+  it("never submits a deferred Claude prompt into a billing decision, even at the launch deadline", async () => {
+    const { makeService, latestPty } = await terminal("claude");
+    const service = makeService();
+    vi.useFakeTimers();
+    try {
+      const { sessionId } = await service.create({
+        laneId: "lane-1", title: "CLI", cols: 80, rows: 24, toolType: "claude",
+        runtimeCliLaunch: { provider: "claude", permissionMode: "default" },
+        initialInput: "Review the diff", initialInputReadyTimeoutMs: 20_000,
+      });
+      const shell = latestPty();
+      shell.output(keyQuestion);
+      await vi.advanceTimersByTimeAsync(21_000);
+      expect(service.canTakeTypedMessage(sessionId)).toBe(false);
+      expect(shell.write).not.toHaveBeenCalled();
+      await expect(service.typeLineIntoAgentCli({ sessionId, text: "Run tests" })).rejects.toThrow();
+      expect(shell.write).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+      service.disposeAll();
+    }
+  });
+
+  it("uses one sign-in card for Claude's login screen until the person chooses the native menu", async () => {
+    const { sessionService, makeService, latestPty } = await terminal("claude");
+    const service = makeService();
+    const { sessionId } = await service.create({
+      laneId: "lane-1", title: "CLI", cols: 80, rows: 24, toolType: "claude",
+      runtimeCliLaunch: { provider: "claude", permissionMode: "default" },
+    });
+    const shell = latestPty();
+    const row = () => service.enrichSessions([sessionService.get(sessionId)!])[0]!;
+    vi.useFakeTimers();
+    try {
+      shell.output("The menu says Select login method: before the options.\r\n");
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(service.getSignInNeed(sessionId)).toBeNull();
+      shell.output("\x1b[2J\x1b[H" + login);
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(row()).toMatchObject({ attentionSource: "sign_in", signInNeeded: { reason: "signed-out-screen" } });
+      await service.releaseSignInHold({ sessionId, action: "open-anyway" });
+      expect(row()).toMatchObject({ runtimeState: "waiting-input", attentionSource: "cli_prompt" });
+      shell.output("\x1b[2J\x1b[H❯ ");
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(row()).toMatchObject({ runtimeState: "idle", attentionRequestedAt: null });
+      expect(service.canTakeTypedMessage(sessionId)).toBe(true);
+    } finally {
+      vi.useRealTimers();
+      service.disposeAll();
+    }
+  });
 
   it.each(["codex", "qwen", "kimi"] as const)("restores a held %s launch and its first prompt", async (provider) => {
     const { root, sessionService, makeService, latestPty } = await terminal(provider);
@@ -415,6 +540,62 @@ describe("tracked CLI conversations", () => {
       expect((await service.releaseSignInHold({ sessionId, action: "signed-in" })).released).toBe(false);
       expect(spawn).toHaveBeenCalledTimes(1);
     } finally {
+      service.disposeAll();
+    }
+  });
+
+  it.each(["claude", "codex"] as const)("does not expose an unselected %s key to the Cloud CLI or its sign-in check", async provider => {
+    const { makeService, spawn } = await terminal(provider);
+    const keys = provider === "claude" ? ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"] : ["OPENAI_API_KEY", "CODEX_API_KEY"];
+    const endpoint = provider === "claude" ? "ANTHROPIC_BASE_URL" : "OPENAI_BASE_URL";
+    vi.stubEnv("ADE_HOST_INSTANCE_ID", "cloud:fixture");
+    vi.stubEnv(endpoint, "");
+    for (const key of keys) vi.stubEnv(key, "fixture-ambient");
+    const service = makeService();
+    const args = {
+      laneId: "lane-1", title: "CLI", cols: 80, rows: 24, toolType: provider,
+      runtimeCliLaunch: { provider, permissionMode: "default" },
+    } as const;
+    try {
+      await service.create(args);
+      const gate = vi.mocked(readCliLaunchSignIn).mock.calls.at(-1);
+      expect(gate?.[0]).toBe(provider);
+      for (const key of keys) {
+        expect(gate?.[1]).not.toHaveProperty(key);
+        expect(spawn.mock.calls.at(-1)?.[2].env).not.toHaveProperty(key);
+        expect(process.env[key]).toBe("fixture-ambient");
+      }
+      vi.stubEnv(endpoint, "https://gateway.example.invalid");
+      await service.create(args);
+      for (const key of keys) expect(spawn.mock.calls.at(-1)?.[2].env?.[key]).toBe("fixture-ambient");
+    } finally {
+      service.disposeAll();
+    }
+  });
+
+  it("keeps a stale Gemini key selection and ambient keys out of Cloud Antigravity terminals", async () => {
+    const { root, makeService, spawn } = await terminal("antigravity");
+    vi.stubEnv("ADE_HOST_INSTANCE_ID", "cloud:fixture");
+    vi.stubEnv("GEMINI_API_KEY", "ambient");
+    const home = path.join(root, "home");
+    const homedir = vi.spyOn(os, "homedir").mockReturnValue(home);
+    const dir = path.join(home, ".gemini", "antigravity-cli");
+    fs.mkdirSync(dir, { recursive: true });
+    const settings = path.join(dir, "settings.json");
+    const service = makeService();
+    const args = {
+      laneId: "lane-1", title: "CLI", cols: 80, rows: 24, toolType: "antigravity",
+      runtimeCliLaunch: { provider: "antigravity", permissionMode: "default" },
+    } as const;
+    try {
+      fs.writeFileSync(settings, JSON.stringify({ auth: { type: "gemini-api-key" } }));
+      await expect(service.create(args)).rejects.toThrow(/Gemini API key/);
+      expect(spawn).not.toHaveBeenCalled();
+      fs.writeFileSync(settings, JSON.stringify({ auth: { type: "oauth-personal" } }));
+      await service.create(args);
+      expect(spawn.mock.calls.at(-1)?.[2].env).not.toHaveProperty("GEMINI_API_KEY");
+    } finally {
+      homedir.mockRestore();
       service.disposeAll();
     }
   });

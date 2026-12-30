@@ -22,6 +22,44 @@ describe("createAgentChatService", () => {
       const codexTurnStarts = (): number => mockState.codexRequestPayloads
         .filter((payload) => payload.method === "turn/start").length;
 
+      it("records only a terminal Codex key refusal against the version that started the runtime", async () => {
+        const events: AgentChatEventEnvelope[] = [];
+        const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+        const keys = await import("../ai/apiKeyStore");
+        const settings = await import("../ai/accountProviderKeys");
+        const key = { provider: "openai", credentialId: "default", label: "Test", source: "store" as const,
+          createdAt: "", updatedAt: "", keyVersion: "before" };
+        const summary = vi.spyOn(keys, "getApiCredentialSummary").mockReturnValue(key);
+        const secret = vi.spyOn(keys, "getApiCredentialKey").mockReturnValue("test-only");
+        const mark = vi.spyOn(settings, "markProviderApiKeyRejected").mockResolvedValue(false);
+        try {
+          const session = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4", credentialId: "default" });
+          const turn = service.runSessionTurn({ sessionId: session.id, text: "hello" });
+          await vi.waitFor(() => expect(codexTurnStarts() > 0).toBe(true));
+          const turnId = "key-test";
+          mockState.emitCodexPayload({ jsonrpc: "2.0", method: "turn/started", params: { turn: { id: turnId, status: "inProgress" } } });
+          summary.mockReturnValue({ ...key, keyVersion: "after" });
+          const error = { message: "401 Unauthorized: Incorrect API key provided: test-private-suffix", additionalDetails: "invalid_api_key" };
+          mockState.emitCodexPayload({ jsonrpc: "2.0", method: "error", params: { turnId, error, willRetry: true } });
+          expect(mark).not.toHaveBeenCalled();
+          mockState.emitCodexPayload({ jsonrpc: "2.0", method: "error", params: { turnId, error, willRetry: false } });
+          mockState.emitCodexPayload({ jsonrpc: "2.0", method: "turn/completed", params: { turn: { id: turnId, status: "failed", error } } });
+          await turn;
+          const failures = events.filter(({ event }) => event.type === "error");
+          expect(failures).toHaveLength(1);
+          expect(failures[0]?.event).toMatchObject({ errorInfo: { category: "auth", credentialFailure: "invalid_api_key" } });
+          expect(JSON.stringify(failures)).not.toContain("test-private-suffix");
+          expect(events.some(({ event }) => event.type === "approval_request")).toBe(false);
+          expect(mark).toHaveBeenCalledTimes(1);
+          expect(mark).toHaveBeenCalledWith({ provider: "openai", credentialId: "default", expectedKeyVersion: "before", reason: "invalid_api_key" });
+        } finally {
+          summary.mockRestore();
+          secret.mockRestore();
+          mark.mockRestore();
+          service.forceDisposeAll();
+        }
+      });
+
       /** Start a headless Codex turn that is busy running one command; `outcome()` is null while it waits. */
       const startTurnRunningCommand = async (
         service: any,
@@ -666,18 +704,20 @@ describe("createAgentChatService", () => {
       });
 
       it("refuses to cancel an auto-resume that replaced the one the person saw", async () => {
-        const id = "auto-resume:test-uuid-1";
+        const scheduledWork = createBootGatedScheduledWorkDb();
+        const { service } = createService({ db: scheduledWork.db });
+        const session = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4-codex" });
+        const id = `auto-resume:${session.id}`;
         const fireAt = Date.now() + 3_600_000;
-        const scheduledWork = createScheduledWorkDb({
+        scheduledWork.seed({
           version: 1,
           schedules: [{
-            id, sessionId: "test-uuid-1", kind: "wakeup", prompt: "Continue.", fireAt, createdAt: Date.now(),
+            id, sessionId: session.id, kind: "wakeup", prompt: "Continue.", fireAt, createdAt: Date.now(),
             status: "scheduled", pausedFlag: false, lateFlag: false, durable: true, source: "auto_resume_limit",
           }],
           pausedSessionIds: [],
         });
-        const { service } = createService({ db: scheduledWork.db });
-        const session = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4-codex" });
+        scheduledWork.releaseBoot();
         const [current] = await service.listScheduledWork({ sessionId: session.id });
         expect(current?.id).toBe(id);
         const cancel = (seenFireAt: number) => service.cancelScheduledWork({

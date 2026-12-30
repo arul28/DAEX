@@ -26,7 +26,7 @@ import type { AppStoreConnectService } from "../../../../desktop/src/main/servic
 import { runClientRequest } from "../../../../desktop/src/main/services/runtime/callerScope";
 import { registerBotRemoteCommands, type BotsSyncHost } from "./botRemoteCommands";
 import { isLaneShareGuestCommand } from "./laneShareGuestPolicy";
-import { chatRowsHiddenAfterFailedRead, ensureSpawnLineageIndexed, fallbackUnprojectedChatSession, hiddenOwnerMarker, listInCloudLane, listSessionsWithChatProjection, readHiddenChatMarker, rescueTruncatedSubagentParents, withCliCrossMachineMoves, withoutHiddenChats } from "../../../../desktop/src/main/services/sessions/chatSessionProjection";
+import { chatRowsHiddenAfterFailedRead, ensureSpawnLineageIndexed, fallbackUnprojectedChatSession, hiddenOwnerMarker, listInCloudLane, listSessionsWithChatProjection, readHiddenChatMarker, rescueTruncatedSubagentParents, withCliCrossMachineMoves, withCliParentIdentity, withoutHiddenChats } from "../../../../desktop/src/main/services/sessions/chatSessionProjection";
 import { sliceUtf8 } from "../../../../desktop/src/shared/utf8Text";
 import { normalizeSettledCursor } from "../../../../desktop/src/shared/sessionPagination";
 import { cloudLaneOfMainCheckout, cloudMacCliGuidance, filedInCloudLane } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
@@ -104,9 +104,9 @@ import {
 import { EXTERNAL_SESSION_PROVIDERS as EXTERNAL_SESSION_PROVIDER_LIST } from "../../../../desktop/src/shared/types/externalSessions";
 import { isAgentChatStopMode } from "../../../../desktop/src/shared/chatStopModes";
 import { ACCOUNT_SCOPE_ALL, accountRepoScopeKey } from "../../../../desktop/src/shared/accountSettingsScope";
-import { ctoHomeKeys, readCtoHomeAcross, settleCtoHome } from "../../../../desktop/src/main/services/cto/ctoHomeAcrossAddresses";
+import { ctoHomeKeys, readCtoHomeAcross, saveCtoHomeChoice } from "../../../../desktop/src/main/services/cto/ctoHomeAcrossAddresses";
 import { resolveMachineAdeLayout } from "../projects/machineLayout";
-import { getSharedAccountAuthService } from "../account/sharedAccountAuthService";
+import { getSharedAccountAuthService, getSharedAccountDirectoryBaseUrl } from "../account/sharedAccountAuthService";
 import {
   ANNOUNCEMENTS_SEEN_SETTING_KEY,
   mergeSeenAnnouncements,
@@ -119,11 +119,7 @@ import {
   isFastModeEnabledSetting,
 } from "../../../../desktop/src/shared/fastModePolicy";
 import { sessionStatusBucket } from "../../../../desktop/src/shared/sessionCanonicalState";
-import {
-  CTO_HOME_SETTING_KEY,
-  isCtoHomeMachineRecord,
-  type CtoHomeMachineRecord,
-} from "../../../../desktop/src/shared/ctoHomeMachine";
+import type { CtoHomeMachineRecord } from "../../../../desktop/src/shared/ctoHomeMachine";
 import { runWithAbortSignal } from "./abortSignal";
 import {
   readMachineConnectionRoutes,
@@ -452,7 +448,10 @@ import {
 } from "../../../../desktop/src/main/services/chat/draftService";
 import { launchAgentChatCli } from "../../../../desktop/src/main/services/chat/agentChatCliLaunch";
 import { ANTIGRAVITY_AGENT_PLATFORM_KEY_CREDENTIAL, DEFAULT_API_CREDENTIAL_ID, isAntigravityKeyProvider } from "../../../../desktop/src/shared/types/apiCredentials";
-import { deleteApiKey, listApiCredentials, storeApiCredential } from "../../../../desktop/src/main/services/ai/apiKeyStore";
+import { PROVIDER_CONTEXT_PROVIDER_IDS } from "../../../../desktop/src/shared/types/providerContext";
+import { HARNESS_CREDENTIAL_STORE_PROVIDER } from "../../../../desktop/src/shared/harnessCredentialProviders";
+import { listAccountProviderApiKeys, removeProviderApiKey, saveAccountProviderApiKey, setProviderApiKeyWhere } from "../../../../desktop/src/main/services/ai/accountProviderKeys";
+import { credentialStorageKey, deleteApiKey, listApiCredentials, storeApiCredential } from "../../../../desktop/src/main/services/ai/apiKeyStore";
 import type { AgentCliLoginStartArgs } from "../../../../desktop/src/shared/types/agentCliLogin";
 import type { AntigravitySignInStartArgs } from "../../../../desktop/src/shared/types/config";
 import { resolveCodexComputerUseMcpConfig } from "../../../../desktop/src/main/utils/codexComputerUse";
@@ -488,6 +487,7 @@ import {
   parseAgentChatCreateFields,
   parseAgentChatFileRefs,
   parseAgentChatSendArgs,
+  requireCloudKeyVersion,
   excludedThreadCommentsField,
   guestCommentsField,
   parseChatLaunchArgs,
@@ -2397,6 +2397,25 @@ function phoneLaneSummary(lane: LaneSummary): PhoneLaneSummary {
  * rather than passed through as whatever the peer sent.
  */
 function parseAgentChatLaunchCliArgs(value: Record<string, unknown>): AgentChatLaunchCliArgs {
+  let transcriptChat: AgentChatLaunchCliArgs["transcriptChat"];
+  if (value.transcriptChat !== undefined) {
+    const route = value.transcriptChat;
+    if (!isRecord(route) || value.nativeChat !== undefined || value.kickoffPrompt !== "") {
+      throw new Error("Choose one chat to continue in the CLI.");
+    }
+    transcriptChat = {
+      sessionId: requireString(route.sessionId, "Choose a chat."),
+      message: requireString(route.message, "Enter the first message to send with the chat history."),
+    };
+  }
+  let nativeChat: AgentChatLaunchCliArgs["nativeChat"];
+  if (value.nativeChat !== undefined) {
+    const route = value.nativeChat;
+    if (!isRecord(route) || (route.mode !== "resume" && route.mode !== "fork") || value.kickoffPrompt !== "") {
+      throw new Error("A native CLI launch needs a chat and no prompt.");
+    }
+    nativeChat = { sessionId: requireString(route.sessionId, "Choose a chat."), mode: route.mode };
+  }
   const model = asTrimmedString(value.model);
   const reasoningEffort = asTrimmedString(value.reasoningEffort);
   const permissionMode = asTrimmedString(value.permissionMode);
@@ -2410,7 +2429,9 @@ function parseAgentChatLaunchCliArgs(value: Record<string, unknown>): AgentChatL
     // None named: a DAEX Cloud computer has one lane for it (`laneForNewWork`); any other asks for one.
     laneId: asTrimmedString(value.laneId) ?? "",
     provider: requireString(value.provider, "chat.launchCli requires provider.") as AgentChatLaunchCliArgs["provider"],
-    kickoffPrompt: requireString(value.kickoffPrompt, "chat.launchCli requires kickoffPrompt."),
+    ...(transcriptChat ? { transcriptChat, kickoffPrompt: "" }
+      : nativeChat ? { nativeChat, kickoffPrompt: "" } : { kickoffPrompt: requireString(value.kickoffPrompt, "chat.launchCli requires kickoffPrompt.") }),
+    ...(value.continuationRequestId !== undefined ? { continuationRequestId: requireString(value.continuationRequestId, "Choose a continuation to retry.") } : {}),
     ...(model ? { model } : {}),
     ...(reasoningEffort ? { reasoningEffort } : {}),
     ...(fastMode !== undefined ? { fastMode } : {}),
@@ -3045,10 +3066,12 @@ function resolveAllowedProjectPath(args: SyncRemoteCommandServiceArgs, rawPath: 
 
 async function saveAgentChatTempAttachment(
   args: SyncRemoteCommandServiceArgs,
+  action: "chat.saveTempAttachment" | "chat.savePrivateTempAttachment",
   payload: Record<string, unknown>,
-): Promise<{ path: string; mimeType: string; previewDataUrl: string | null }> {
-  const projectRoot = requireProjectRoot(args, "chat.saveTempAttachment");
-  return await saveImageTempAttachment(projectAttachmentsDir(projectRoot), payload);
+  uploadKey?: string,
+): Promise<{ path: string; mimeType: string; byteLength: number; previewDataUrl: string | null }> {
+  const projectRoot = requireProjectRoot(args, action);
+  return await saveImageTempAttachment(projectAttachmentsDir(projectRoot), payload, uploadKey);
 }
 
 /**
@@ -3158,7 +3181,7 @@ async function listRemoteWorkSessions(
     if (session.status !== "running") return projectChatLineage(session, chat);
     return projectChatOntoSession(session, chat);
   });
-  const rows = withCliCrossMachineMoves(args, projected);
+  const rows = withCliCrossMachineMoves(args, await withCliParentIdentity(args, projected));
   return args.sessionToolUse?.withToolUse(rows) ?? rows;
 }
 
@@ -3432,6 +3455,11 @@ function parseAgentChatUpdateSessionArgs(value: Record<string, unknown>) {
   if ("pinned" in value) parsed.pinned = asOptionalBoolean(value.pinned);
 
   if ("title" in value) parsed.title = value.title == null ? null : asTrimmedString(value.title) ?? null;
+  if (value.cloudApiKey !== undefined) {
+    if (value.cloudApiKey !== "claude" && value.cloudApiKey !== "codex") throw new Error("Invalid Cloud key provider.");
+    parsed.cloudApiKey = value.cloudApiKey;
+    parsed.cloudKeyVersion = requireCloudKeyVersion(value.cloudKeyVersion);
+  }
   if ("modelId" in value) parsed.modelId = value.modelId == null ? undefined : asTrimmedString(value.modelId) as AgentChatUpdateSessionArgs["modelId"];
   if ("presetId" in value) parsed.presetId = value.presetId == null ? null : asTrimmedString(value.presetId) ?? null;
   if ("reasoningEffort" in value) parsed.reasoningEffort = value.reasoningEffort == null ? null : asTrimmedString(value.reasoningEffort) ?? null;
@@ -6048,7 +6076,12 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
     ));
   register("chat.getTurnFileDiff", { viewerAllowed: true }, async (payload) => getRemoteTurnFileDiff(args, payload));
   register("chat.saveTempAttachment", { viewerAllowed: true }, async (payload) =>
-    saveAgentChatTempAttachment(args, payload));
+    saveAgentChatTempAttachment(args, "chat.saveTempAttachment", payload));
+  register("chat.savePrivateTempAttachment", { viewerAllowed: true }, async (payload, context) => {
+    const uploadId = asTrimmedString(payload.uploadId);
+    return saveAgentChatTempAttachment(args, "chat.savePrivateTempAttachment", payload,
+      uploadId ? JSON.stringify([context.attachmentOwner ?? null, uploadId]) : undefined);
+  });
   register("chat.createAttachmentUpload", { viewerAllowed: true }, async (payload) =>
     createAgentChatAttachmentUpload(args, payload));
   register("chat.beginTempFileAttachment", { viewerAllowed: true }, async (payload, context) =>
@@ -6059,7 +6092,12 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
       totalBytes: payload.totalBytes,
     }));
   register("chat.appendTempFileAttachmentChunk", { viewerAllowed: true }, async (payload, context) =>
-    chunkedAttachments.append({ owner: context.attachmentOwner, uploadId: payload.uploadId, base64: payload.base64 }));
+    chunkedAttachments.append({
+      owner: context.attachmentOwner,
+      uploadId: payload.uploadId,
+      base64: payload.base64,
+      offset: payload.offset,
+    }));
   register("chat.finishTempFileAttachment", { viewerAllowed: true }, async (payload, context) =>
     chunkedAttachments.finish({ owner: context.attachmentOwner, uploadId: payload.uploadId }));
   register("chat.abortTempFileAttachment", { viewerAllowed: true }, async (payload, context) =>
@@ -6116,7 +6154,11 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
     const id = typeof payload.id === "string" ? payload.id.trim() : "";
     if (!id) throw new Error("Missing draft id.");
     return await requireService(args.agentChatService, "Agent chat service not available.")
-      .sendDraftNow(id);
+      .sendDraftNow({
+        id,
+        ...(payload.expectedUpdatedAt !== undefined ? { expectedUpdatedAt: payload.expectedUpdatedAt as string } : {}),
+        ...(payload.expectedStatus !== undefined ? { expectedStatus: payload.expectedStatus as never } : {}),
+      });
   });
   // Thread comments: the user's pending notes on parts of an agent reply. The
   // host's chat service validates every field; these only route.
@@ -6164,6 +6206,8 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
   register("chat.launchCli", { viewerAllowed: true, queueable: true }, async (payload, context) => {
     const agentChatService = args.agentChatService;
     return launchAgentChatCli(parseAgentChatLaunchCliArgs(payload), {
+      resolveNativeChat: agentChatService?.resolveNativeCliChat,
+      resolveChatHistory: agentChatService?.resolveCliChatHistory,
       ...trustedCliOpening(context),
       laneService: args.laneService,
       ptyService: args.ptyService,
@@ -8548,8 +8592,17 @@ function registerCtoRemoteCommands({ args, register }: RemoteCommandRegistration
       chosenAt: new Date().toISOString(),
       ...(asTrimmedString(record?.cloudInstanceId) ? { cloudInstanceId: asTrimmedString(record?.cloudInstanceId) } : {}),
     };
-    store.set(keys.write, CTO_HOME_SETTING_KEY, value);
-    settleCtoHome(store, keys);
+    const account = getSharedAccountAuthService({ secretsDir: resolveMachineAdeLayout().secretsDir });
+    const saved = await saveCtoHomeChoice(store, keys, value, {
+      expectedAccountUserId: account.getStatus().userId ?? undefined,
+      readCloudKeys: async () => {
+        const baseUrl = getSharedAccountDirectoryBaseUrl();
+        if (!baseUrl || !account.getStatus().signedIn) return null;
+        const { createCloudApiClient } = await import("../../../../desktop/src/shared/cloudApiClient");
+        return await createCloudApiClient({ baseUrl, accessToken: (options) => account.getAccessToken(options) }).accountSignIns();
+      },
+    });
+    if (!saved) throw new Error("The account changed while saving the CTO's home. Try again.");
     return { ok: true, value };
   });
   register("cto.getAttention", { viewerAllowed: true }, async () => {
@@ -9427,14 +9480,17 @@ function registerMiscRemoteCommands({ args, register }: RemoteCommandRegistratio
     }
     return updateProviderMachineSettings({ patch });
   }, "runtime");
+  function requireSettingsProvider(value: unknown) {
+    const provider = PROVIDER_CONTEXT_PROVIDER_IDS.find(id => id === value);
+    if (!provider) throw codedError(encodeCodedErrorMessage("invalid_provider", "Choose a supported provider."), "invalid_provider");
+    return provider;
+  }
   register("ai.verifyProviderSignIn", claudeController, async payload => {
-    const provider = payload.provider;
-    if (provider !== "claude" && provider !== "codex" && provider !== "antigravity") throw new Error("Choose Claude Code, Codex or Antigravity.");
+    const provider = requireSettingsProvider(payload.provider);
     return requireService(args.aiIntegrationService, "AI integration service not available.").verifyProviderSignIn(provider);
   }, "runtime");
   register("ai.getProviderContextInventory", claudeController, async payload => {
-    const provider = payload.provider;
-    if (provider !== "claude" && provider !== "codex" && provider !== "antigravity") throw new Error("Choose Claude Code, Codex or Antigravity.");
+    const provider = requireSettingsProvider(payload.provider);
     const { getProviderContextInventory } = await import("../../../../desktop/src/main/services/ai/providerContextInventory");
     return getProviderContextInventory({
       projectRoot: requireProjectRoot(args, "ai.getProviderContextInventory"),
@@ -9443,13 +9499,49 @@ function registerMiscRemoteCommands({ args, register }: RemoteCommandRegistratio
     }, { provider });
   });
   register("ai.listClaudeApiKeys", claudeController, async () => listApiCredentials("anthropic"), "runtime");
-  register("ai.listProviderApiKeys", claudeController, async payload => {
-    const provider = payload.provider === "anthropic" || payload.provider === "openai" ? payload.provider : null;
-    if (!provider) throw new Error("Choose Anthropic or OpenAI.");
-    return listApiCredentials(provider);
+  const keyProviders = new Set<string>([...Object.values(HARNESS_CREDENTIAL_STORE_PROVIDER), "meta", "devin-cli"]);
+  const supportedKeyProvider = (provider: string) => keyProviders.has(provider) || isAntigravityKeyProvider(provider);
+  function requireKeyProvider(value: unknown) {
+    const provider = requireString(value, "Choose a provider.").toLowerCase();
+    if (!supportedKeyProvider(provider)) throw codedError("Choose a supported key provider.", "invalid_provider");
+    return provider;
+  }
+  function requireCredentialId(provider: string, value: unknown) {
+    const id = requireString(value, "Choose a credential.");
+    if (id.length > 256 || !credentialStorageKey(provider, id)) throw codedError("Invalid credential id.", "invalid_credential_id");
+    return id;
+  }
+  register("ai.listAccountProviderApiKeys", claudeController, async () => {
+    return listAccountProviderApiKeys();
   }, "runtime");
-  register("ai.addProviderApiKey", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async payload => {
-    const provider = requireString(payload.provider, "Choose a provider.");
+  register("ai.saveAccountProviderApiKey", claudeController, async (payload) => {
+    const result = await saveAccountProviderApiKey(payload);
+    invalidateReadinessAfterSignIn();
+    return result;
+  }, "runtime");
+  register("ai.testProviderApiKey", claudeController, async payload =>
+    (await import("../../../../desktop/src/main/services/ai/testProviderApiKey")).testProviderApiKey(payload), "runtime");
+  register("ai.setProviderApiKeyWhere", claudeController, async (payload) => {
+    const result = await setProviderApiKeyWhere(payload);
+    invalidateReadinessAfterSignIn();
+    return result;
+  }, "runtime");
+  register("ai.listProviderApiKeys", claudeController, async payload => {
+    if (payload.provider === undefined) return listApiCredentials().filter(row => supportedKeyProvider(row.provider));
+    return listApiCredentials(requireKeyProvider(payload.provider));
+  }, "runtime");
+  register("ai.removeProviderApiKey", claudeController, async payload => {
+    const provider = requireKeyProvider(payload.provider);
+    const credentialId = requireCredentialId(provider, payload.credentialId);
+    const result = await removeProviderApiKey(provider, credentialId, typeof payload.accountOnly === "boolean" ? payload.accountOnly : undefined);
+    invalidateReadinessAfterSignIn();
+    return result;
+  }, "runtime");
+  register("ai.addProviderApiKey", claudeController, async payload => {
+    // OpenCode also accepts custom provider ids. Keep those distinct from the
+    // built-in providers whose default credentials this action can replace.
+    const provider = requireString(payload.provider, "Choose a provider.").toLowerCase();
+    if (!credentialStorageKey(provider)) throw codedError("Invalid key provider.", "invalid_provider");
     const key = requireString(payload.key, "Enter an API key.");
     const label = requireString(payload.label, "Name this key.");
     const envVar = asTrimmedString(payload.envVar);
@@ -9458,14 +9550,21 @@ function registerMiscRemoteCommands({ args, register }: RemoteCommandRegistratio
       && !/^(ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|OPENAI_API_KEY|CURSOR_API_KEY|FACTORY_API_KEY|META_API_KEY|MOONSHOT_API_KEY|XAI_API_KEY|GITHUB_TOKEN|WINDSURF_API_KEY|GEMINI_API_KEY)$/.test(envVar)) {
       throw new Error("Unsupported provider key.");
     }
+    const requestedId = payload.credentialId === undefined ? undefined : requireCredentialId(provider, payload.credentialId);
     const singleKey = isAntigravityKeyProvider(provider);
-    const hasDefault = !singleKey && listApiCredentials(provider).some(row => row.source === "store" && row.credentialId === DEFAULT_API_CREDENTIAL_ID);
+    // iOS through v1.1.27 and ProviderSignInKeySheet omit credentialId on replacement.
+    // Keep those saves on the native default slot so older phones can still rotate a key.
+    const defaultSlot = singleKey || provider === "anthropic" || provider === "openai";
+    const hasDefault = !defaultSlot && listApiCredentials(provider).some(row => row.source === "store" && row.credentialId === DEFAULT_API_CREDENTIAL_ID);
     if (hasDefault && provider === "cursor") throw new Error("Replace the saved Cursor key in Settings on that computer.");
+    const baseUrl = asTrimmedString(payload.baseUrl);
+    const target = baseUrl ? requestedId : singleKey ? DEFAULT_API_CREDENTIAL_ID : requestedId ?? (hasDefault ? undefined : DEFAULT_API_CREDENTIAL_ID);
     const credentialId = storeApiCredential({
       provider, label, key,
-      ...(!hasDefault ? { credentialId: DEFAULT_API_CREDENTIAL_ID } : {}),
+      ...(target ? { credentialId: target } : {}),
+      ...(baseUrl || payload.deviceOnly === true ? { deviceOnly: true } : {}),
       ...(envVar ? { envVar } : {}),
-      ...(typeof payload.baseUrl === "string" ? { baseUrl: payload.baseUrl } : {}),
+      ...(baseUrl ? { baseUrl } : {}),
       ...(protocol === "anthropic" || protocol === "openai-compatible" || protocol === "openai-responses" ? { protocol } : {}),
       ...(Array.isArray(payload.models) ? { models: payload.models.filter((model): model is string => typeof model === "string") } : {}),
     });

@@ -1,6 +1,7 @@
 import type { DraftEntry } from "../../../shared/types/chat";
 import type { Logger } from "../logging/logger";
 import type { DraftDeliveryOutcome } from "./draftDelivery";
+import type { DraftClaimRecovery } from "./draftService";
 
 export type DraftSchedulerTimerApi = {
   setTimeout(callback: () => void, delayMs: number): unknown;
@@ -8,6 +9,8 @@ export type DraftSchedulerTimerApi = {
 };
 
 export type DraftSchedulerOptions = {
+  /** Only the claims inherited when this runtime started. */
+  claimRecovery?: DraftClaimRecovery;
   /** Armed sends that are due on this machine, oldest fire time first. */
   dueNow: (nowMs: number) => DraftEntry[];
   /** The soonest pending fire time this machine still has to fire, retries included. */
@@ -113,6 +116,11 @@ export function createDraftScheduler(options: DraftSchedulerOptions): DraftSched
       // would re-arm at zero forever.
       delayMs = untilNext <= 0 ? retryDelayMs : Math.min(untilNext, sweepMs);
     }
+    const nextRecoveryAt = options.claimRecovery?.nextAt();
+    if (nextRecoveryAt != null) {
+      const remaining = nextRecoveryAt - nowMs;
+      delayMs = Math.min(delayMs, remaining > 0 ? remaining : retryDelayMs);
+    }
     handle = timers.setTimeout(() => { void tick(); }, delayMs);
   };
 
@@ -123,6 +131,7 @@ export function createDraftScheduler(options: DraftSchedulerOptions): DraftSched
       const nowMs = now();
       let due: ReturnType<typeof options.dueNow>;
       try {
+        options.claimRecovery?.releaseStale(nowMs);
         due = options.dueNow(nowMs);
       } catch (error) {
         // The same database read as `nextFireAt`; the finally re-arms.
@@ -201,7 +210,9 @@ export function createDraftScheduler(options: DraftSchedulerOptions): DraftSched
     nextWakeAt: (minAt, readOptions) => {
       if (stopped) return null;
       try {
-        return options.wakeAt ? options.wakeAt(now(), minAt) : options.nextFireAt(now());
+        const fire = options.wakeAt ? options.wakeAt(now(), minAt) : options.nextFireAt(now());
+        const recovery = options.claimRecovery?.nextAt(minAt, true) ?? null;
+        return fire == null ? recovery : recovery == null ? fire : Math.min(fire, recovery);
       } catch (error) {
         options.logger.warn("draft.scheduler_next_fire_read_failed", {
           message: error instanceof Error ? error.message : String(error),

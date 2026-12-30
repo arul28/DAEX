@@ -2,6 +2,7 @@ import { createService, mockState, type AgentChatEventEnvelope } from "./agentCh
 import { expect, it, vi } from "vitest";
 import { buildAnswers, loneTypedReplyAnswers } from "../../../shared/pendingInputAnswers";
 import { resolvePendingInputResponse, type PendingInputResponseFlags } from "../../../shared/pendingInputCommand";
+import { getOpenCodeRuntimeDiagnostics, releaseUnusedOpenCodeServers, shutdownOpenCodeServers } from "../opencode/openCodeServer";
 import type { OpenCodeFormField } from "../opencode/openCodeForms";
 
 async function startOpenCode() {
@@ -175,4 +176,162 @@ it("keeps provider dismissal failures private and retryable without requiring a 
   expect(form.cancel).toHaveBeenCalledTimes(3);
   expect(form.reply).not.toHaveBeenCalled();
   expect(pending()).toHaveLength(0);
+});
+
+it("keeps a resumed OpenCode helper alive across a stale snapshot and ignores another chat's events", async () => {
+  shutdownOpenCodeServers();
+  const events: AgentChatEventEnvelope[] = [];
+  const { service } = createService({ onEvent: (entry: AgentChatEventEnvelope) => events.push(entry) });
+  try {
+    const { id: sessionId } = await service.createSession({
+      laneId: "lane-1", provider: "opencode", model: "", modelId: "opencode/openai/gpt-5.4",
+    });
+    const send = async (text: string) => {
+      const from = events.length;
+      await service.sendMessage({ sessionId, text }, { awaitDispatch: true });
+      await vi.waitFor(() => expect(events.slice(from).some(({ event }) => event.type === "done")).toBe(true));
+    };
+    await send("Review");
+    const { client, publish } = mockState.openCodeServer!;
+    const parentID = (await client.session.create.mock.results[0]!.value).id;
+    const child = await client.session.create({ parentID, title: "Review PR" });
+    const nested = await client.session.create({ parentID: child.id, title: "Nested review" });
+    const other = await client.session.create({ parentID: "other-parent" });
+    const execution = (sessionID: string, phase: "started" | "succeeded") =>
+      publish({ type: `session.execution.${phase}`, data: { sessionID } });
+    publish({ type: "session.created", data: { sessionID: child.id, parentID } });
+    execution(child.id, "succeeded");
+    await vi.waitFor(() => expect(events.some(({ event }) => event.type === "subagent_result")).toBe(true));
+    // Replace the runtime while retaining the provider's sessions.
+    await service.restartSession({ sessionId });
+    events.length = 0;
+    // A transient list failure must retry before the follow-up can run.
+    let retryReady!: () => void;
+    let releaseRetry!: () => void;
+    const retryStarted = new Promise<void>((resolve) => { retryReady = resolve; });
+    const retryGate = new Promise<void>((resolve) => { releaseRetry = resolve; });
+    client.session.list.mockRejectedValueOnce(new Error("Transient list failure"))
+      .mockImplementationOnce(async (query: unknown) => {
+        retryReady();
+        await retryGate;
+        // Both one-shot overrides are consumed. Delegate to the provider fixture.
+        return client.session.list(query);
+      });
+    let resolveSnapshot!: (value: Record<string, unknown>) => void;
+    client.session.active.mockImplementationOnce(() => new Promise<Record<string, unknown>>((resolve) => {
+      resolveSnapshot = resolve;
+    }));
+    client.rpc = { call: vi.fn(async () => ({ output: null })) };
+    client.session.prompt.mockImplementationOnce(async ({ sessionID }: { sessionID: string }) => {
+      execution(sessionID, "started");
+      for (const [id, target] of [["followup", child.id], ["foreign", other.id]]) {
+        publish({ type: "session.tool.input.started", data: { sessionID, id, name: "subagent" } });
+        publish({ type: "session.tool.called", data: { sessionID, id, input: { sessionID: target } } });
+        execution(target, "started");
+        publish({ type: "permission.asked", data: {
+          id, sessionID: target, action: "shell", resources: ["npm test"], save: [],
+        } });
+      }
+      execution(sessionID, "succeeded");
+      return { id: "followup-message" };
+    });
+    const sentBeforeRetry = client.session.prompt.mock.calls.length;
+    const followup = send("Check the changes");
+    await retryStarted;
+    expect(client.session.prompt.mock.calls).toHaveLength(sentBeforeRetry);
+    releaseRetry();
+    await followup;
+    const parentEnd = events.find(({ event }) => event.type === "done")?.event;
+    const turnId = parentEnd?.type === "done" ? parentEnd.turnId : undefined;
+    expect(events.filter(({ event }) => event.type === "subagent_started")).toMatchObject([
+      { event: { resumed: true, taskId: child.id, parentToolUseId: "followup", turnId } },
+    ]);
+    expect(service.listPendingInputs({ sessionId }).requests.map((req) => req.itemId)).toEqual(["followup"]);
+
+    // A nested child already running on reopen ends before active() returns.
+    // No parent turn owns it and the stale snapshot must not restart it.
+    execution(nested.id, "succeeded");
+    execution(nested.id, "succeeded");
+    const nestedResults = () => events.filter(({ event }) =>
+      event.type === "subagent_result" && event.taskId === nested.id);
+    await vi.waitFor(() => expect(nestedResults()).toHaveLength(1));
+    expect(nestedResults()[0]?.event).toMatchObject({ status: "completed", turnId: undefined });
+
+    // The old snapshot was taken before the prompt resumed this helper.
+    const before = client.permission.request.list.mock.calls.length;
+    resolveSnapshot({ [nested.id]: { type: "running" } });
+    await vi.waitFor(() => expect(client.permission.request.list.mock.calls.length).toBeGreaterThan(before));
+    await service.respondToInput({ sessionId, itemId: "followup", decision: "accept" });
+    expect(service.listPendingInputs({ sessionId }).requests).toEqual([]);
+    expect(events.filter(({ event }) => event.type === "subagent_result")).toEqual(nestedResults());
+    expect(events.filter(({ event }) => event.type === "subagent_started")).toHaveLength(1);
+    expect(service.releaseUnattendedRuntimes(0).kept).toBe(1);
+
+    const prompts = client.session.prompt.mock.calls.length;
+    publish({ type: "session.step.ended", data: {
+      sessionID: child.id, assistantMessageID: "review", cost: 0.05, tokens: { input: 80, output: 20 },
+    } });
+    execution(child.id, "succeeded");
+    // OpenCode starts the next parent turn itself.
+    execution(parentID, "started");
+    execution(parentID, "succeeded");
+    await vi.waitFor(() => expect(events.filter(({ event }) => event.type === "done")).toHaveLength(2));
+    expect(events.filter(({ event }) => event.type === "subagent_result")).toMatchObject([
+      { event: { taskId: nested.id, status: "completed" } },
+      { event: { taskId: child.id, status: "completed", turnId } },
+    ]);
+    expect(events.filter(({ event }) => event.type === "done").at(-1)?.event).toMatchObject({ costUsd: 0.05 });
+    expect(client.session.prompt.mock.calls).toHaveLength(prompts);
+    expect(service.releaseUnattendedRuntimes(0).kept).toBe(0);
+  } finally {
+    service.forceDisposeAll();
+    shutdownOpenCodeServers();
+  }
+});
+
+it("keeps the server through the last helper transcript page when a chat restarts", async () => {
+  shutdownOpenCodeServers();
+  const { service, sessionId, client } = await startOpenCode();
+  try {
+    const page = (id: string, next?: string) => ({
+      data: [{ id, type: "user", text: id, time: { created: 1 } }], cursor: { next },
+    });
+    client.message.list.mockImplementationOnce(async () => {
+      await service.restartSession({ sessionId });
+      releaseUnusedOpenCodeServers();
+      return page("first", "next");
+    }).mockImplementationOnce(async () => {
+      expect(getOpenCodeRuntimeDiagnostics().servers).toHaveLength(1);
+      return page("second");
+    });
+    const rows = await service.getSubagentTranscript({ sessionId, agentId: "ses_child" });
+    expect(rows?.map((row) => row.text)).toEqual(["first", "second"]);
+    releaseUnusedOpenCodeServers();
+    expect(getOpenCodeRuntimeDiagnostics().servers).toHaveLength(0);
+  } finally {
+    service.forceDisposeAll();
+    shutdownOpenCodeServers();
+  }
+});
+
+it("cancels in-flight OpenCode transcript reads without hiding a transport failure", async () => {
+  shutdownOpenCodeServers();
+  const { service, sessionId, client } = await startOpenCode();
+  try {
+    const args = { sessionId, agentId: "ses_child" };
+    const read = (cancelled: boolean) => {
+      const controller = new AbortController();
+      client.message.list.mockImplementationOnce(async (_input: unknown, options: { signal: AbortSignal }) => {
+        controller.abort();
+        if (cancelled) options.signal.throwIfAborted();
+        throw new Error("fetch failed");
+      });
+      return service.getSubagentTranscript(args, controller.signal);
+    };
+    await expect(read(true)).resolves.toEqual([]);
+    await expect(read(false)).rejects.toThrow(/fetch failed/);
+  } finally {
+    service.forceDisposeAll();
+    shutdownOpenCodeServers();
+  }
 });

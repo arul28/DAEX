@@ -32,6 +32,7 @@ import {
   useAppStore,
 } from "../../state/appStore";
 import { isSavedChatsMachineId } from "../../state/cloudSavedChats";
+import { claimSessionsLiveFirst } from "../../state/cloudRestingRows";
 import { cloudComputerGone, machineOnline, subscribeCloudConnectionOnline } from "../../state/cloudSavedChatsSync";
 import { savedTerminalAddress } from "../../state/cloudSavedTerminals";
 import { showToast } from "../app/toast/toastStore";
@@ -413,7 +414,14 @@ const ALWAYS_NULL = () => null;
 const NO_CHILDREN: readonly TerminalSessionSummary[] = [];
 const NO_LANES: readonly LaneSummary[] = [];
 const childrenBySessions = new WeakMap<readonly TerminalSessionSummary[], ChildIndex>();
-const childrenBySlices = new WeakMap<object, ChildIndex>();
+type MachineSessionSlice = Pick<LeadCrossMachineSlice, "sessions" | "computerGone" | "binding">;
+type MachineSessionSlices = Readonly<Record<string, MachineSessionSlice>> | readonly MachineSessionSlice[];
+type LeadMachineIndex = {
+  children: ChildIndex;
+  owners: Map<string, MachineSessionSlice>;
+  goneAsks: Set<TerminalSessionSummary>;
+};
+const childrenBySlices = new WeakMap<object, LeadMachineIndex>();
 
 /**
  * The active tab's effective project binding and state key (`null` when `enabled` is false).
@@ -518,11 +526,49 @@ export function childIndexOfSessions(sessions: readonly TerminalSessionSummary[]
   return index;
 }
 
-/** The same over the other machines' lists. Every open chat asks, so each store update is indexed once. */
-export function childIndexOfMachines(slices: Readonly<Record<string, Pick<LeadCrossMachineSlice, "sessions">>>): ChildIndex {
+/** Index each immutable roster once. Prefer a live session, then a sleeping computer's copy, then history. */
+function leadMachineIndex(slices: MachineSessionSlices): LeadMachineIndex {
   let index = childrenBySlices.get(slices);
-  if (!index) childrenBySlices.set(slices, index = managedChildrenByParent(Object.values(slices).flatMap((slice) => slice.sessions)));
+  if (!index) {
+    const rows = Object.values<MachineSessionSlice>(slices);
+    const owners = new Map<string, MachineSessionSlice>();
+    const goneAsks = new Set<TerminalSessionSummary>();
+    const sessions = claimSessionsLiveFirst(rows.filter((row) => !row.computerGone)).map(({ entry, session }) => {
+      owners.set(session.id, entry);
+      return session;
+    });
+    const gone = rows.filter((row) => row.computerGone);
+    for (const { entry, session } of claimSessionsLiveFirst(gone)) {
+      if (owners.has(session.id)) continue;
+      owners.set(session.id, entry);
+      sessions.push(session);
+      if (session.pendingInputItemId || session.attentionRequestedAt || session.attentionSource === "provider_structured") {
+        goneAsks.add(session);
+      }
+    }
+    index = { children: managedChildrenByParent(sessions), owners, goneAsks };
+    childrenBySlices.set(slices, index);
+  }
   return index;
+}
+
+export function childIndexOfMachines(slices: MachineSessionSlices): ChildIndex {
+  return leadMachineIndex(slices).children;
+}
+
+export function leadChildBinding(slices: MachineSessionSlices, sessionId: string): OpenProjectBinding | null {
+  return leadMachineIndex(slices).owners.get(sessionId)?.binding ?? null;
+}
+
+/** Of `crew`, the chats whose request went with their deleted computer: nothing there waits for an answer. */
+export function crewAsksOnGoneComputers(
+  crew: readonly TerminalSessionSummary[],
+  slices: MachineSessionSlices,
+): readonly TerminalSessionSummary[] {
+  const { goneAsks } = leadMachineIndex(slices);
+  if (!goneAsks.size) return NO_CHILDREN;
+  const asks = crew.filter((child) => goneAsks.has(child));
+  return asks.length ? asks : NO_CHILDREN;
 }
 
 export type LeadCrewSummary = LeadOperationalState;
@@ -600,10 +646,12 @@ export function collectLeadManagedChildren(args: {
   }
 
   if (args.crossMachineSlices) {
+    const { owners } = leadMachineIndex(args.crossMachineSlices);
     for (const slice of Object.values(args.crossMachineSlices)) {
       const sliceLaneById = new Map<string, LaneSummary>();
       for (const lane of slice.lanes) sliceLaneById.set(lane.id, lane);
       for (const session of slice.sessions) {
+        if (owners.get(session.id) !== slice) continue;
         consider(
           session,
           sliceLaneById.get(session.laneId) ?? null,

@@ -194,6 +194,7 @@ export function currentProjectAdeDir(projectRoot: string): string {
 
 const projectDirCache = new Map<string, string>();
 const homeDirCache = new Map<string, string>();
+const currentSpellingMemo = new Map<string, string>();
 const forgetListeners: Array<() => void> = [];
 
 /**
@@ -247,6 +248,45 @@ export function resolveDefaultAdeHome(channel: string | null = null, homeDir: st
   return resolved;
 }
 
+/**
+ * The machine's DAEX home: `ADE_HOME` when set, else `~/.daex`, or `~/.ade`
+ * until it moves.
+ */
+export function resolveMachineAdeDir(env: NodeJS.ProcessEnv = process.env): string {
+  const explicit = env.ADE_HOME?.trim();
+  if (explicit) return currentSpellingOfDefaultHome(path.resolve(explicit));
+  return resolveDefaultAdeHome(null);
+}
+
+/**
+ * DAEX-WINDOW: an explicit home that names a default home under its old name
+ * (`~/.ade`, `~/.ade-alpha`, as service definitions written before the move
+ * say) is that home under its current name once it has moved. Every process
+ * then spells the home one way, so paths derived from it (provider config
+ * folders, which some providers hash into a key) agree. Delete when the
+ * window ends. Remembered per path; forgotten with the resolved folders.
+ */
+function currentSpellingOfDefaultHome(explicit: string): string {
+  const home = os.homedir();
+  const memoKey = `${home}\0${explicit}`;
+  const remembered = currentSpellingMemo.get(memoKey);
+  if (remembered) return remembered;
+  let answer = explicit;
+  for (const channel of [null, "alpha"] as const) {
+    const [current, legacy] = defaultHomeSpellings(channel, home);
+    if (pathsEqual(explicit, legacy)) {
+      // The folder the default home resolves to (`chooseMachineHomeDirName`),
+      // not just any real `.daex`: one a failed move left beside a real
+      // `.ade` that holds the project list is not the home.
+      const moved = isRealDirectory(current) && chooseMachineHomeDirName(home, channel) === path.basename(current);
+      answer = moved ? current : explicit;
+      break;
+    }
+  }
+  currentSpellingMemo.set(memoKey, answer);
+  return answer;
+}
+
 /** Run `listener` whenever the remembered folders are forgotten (a memo built on them). */
 export function onForgetResolvedAdeDirs(listener: () => void): void {
   forgetListeners.push(listener);
@@ -259,6 +299,7 @@ export function onForgetResolvedAdeDirs(listener: () => void): void {
 export function forgetResolvedAdeDirs(): void {
   projectDirCache.clear();
   homeDirCache.clear();
+  currentSpellingMemo.clear();
   laneOwnerCache.clear();
   for (const listener of forgetListeners) listener();
 }

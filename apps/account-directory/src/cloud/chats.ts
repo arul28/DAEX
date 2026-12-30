@@ -1,4 +1,5 @@
 import * as Sentry from "@sentry/cloudflare";
+import { requestMachineKey } from "../machineGrants";
 import { checkMissingObject, storageAccessFailed } from "../operationalFailures";
 import {
   CLOUD_NATIVE_SUBAGENT_SPAWN_KIND,
@@ -10,6 +11,7 @@ import {
   CLOUD_CHAT_PROOF_MAX_PER_CHAT,
   CLOUD_CHAT_PROOF_MIME,
   CLOUD_CHAT_PROOF_SOURCE_HEADER,
+  CLOUD_CHAT_PROOF_COPY_HEADER,
   cloudChatProofKindOf,
   type CloudChatProofSource,
   type CloudChatComputer,
@@ -136,6 +138,8 @@ export type CopyRow = {
   aad_machine_key?: string | null;
   /** Migration 0104: epoch ms when the chat was settled (ADE-325), or null. */
   settled_at?: number | null;
+  /** Number of stored pictures and reserved creates, seeded on first write. */
+  proof_count?: number | null;
 };
 
 /** The machine key a row's parts and summary are sealed under: it stays when a move re-keys the row. */
@@ -533,9 +537,16 @@ async function handlePutProof(request: Request, env: CloudEnv, userId: string, m
   const tooLarge = () => fail("proof_too_large", "That proof is too large to save.", 413);
   const declared = Number(request.headers.get("content-length") ?? "");
   if (Number.isFinite(declared) && declared > CLOUD_CHAT_PROOF_MAX_BYTES) return tooLarge();
-  // Called from the computer: only its owner's computers save here.
-  const computer = await callingComputer(env, request, userId, null);
-  if (!computer) return fail("not_found", "DAEX Cloud has no such computer.", 404);
+  // A local helper has its own registered machine identity, never the parent's
+  // instance header. The account route already rejects revoked machines.
+  const helperCopy = request.headers.get(CLOUD_CHAT_PROOF_COPY_HEADER);
+  if (helperCopy !== null) {
+    const caller = requestMachineKey(request);
+    if (!caller || !await env.DB.prepare("select 1 from machines where user_id = ? and machine_key = ?")
+      .bind(userId, caller).first()) return notFound();
+  } else if (!await callingComputer(env, request, userId, null)) {
+    return fail("not_found", "DAEX Cloud has no such computer.", 404);
+  }
   const read = await readBoundedBytes(request, CLOUD_CHAT_PROOF_MAX_BYTES);
   if (!read.ok) return tooLarge();
   const plain = read.bytes;
@@ -554,16 +565,19 @@ async function handlePutProof(request: Request, env: CloudEnv, userId: string, m
   if (!row) return fail("copy_not_found", "This chat has no saved copy to keep proof with.", 404);
   if (!keys) return unavailable();
   const prefix = row.r2_key;
+  if (helperCopy !== null && (source !== "image" || helperCopy !== await digestFor(keys, new TextEncoder().encode(prefix)))) {
+    return notFound();
+  }
   const key = proofKey(prefix, artifactId);
   const digest = await digestFor(keys, plain);
   const stored = await bucket.head(key);
+  if (helperCopy !== null && stored) return json({ ok: true, bytes: stored.size });
   if (stored?.customMetadata?.digest === digest && stored.customMetadata.source === source) return json({ ok: true, bytes: stored.size });
-  if (!stored) {
+  const slot = stored ? 0 : 1;
+  let initialCount = row.proof_count;
+  if (slot && initialCount == null) {
     const listed = await bucket.list({ prefix: proofPrefix(prefix), limit: CLOUD_CHAT_PROOF_MAX_PER_CHAT });
-    if (listed.objects.length >= CLOUD_CHAT_PROOF_MAX_PER_CHAT || listed.truncated) {
-      logCloud("cloud.chat_proof_refused", { userId, machineKey, chatId, reason: "chat_full", limit: CLOUD_CHAT_PROOF_MAX_PER_CHAT });
-      return fail("proof_limit", `A saved chat keeps at most ${CLOUD_CHAT_PROOF_MAX_PER_CHAT} proof pictures.`, 409);
-    }
+    initialCount = listed.truncated ? CLOUD_CHAT_PROOF_MAX_PER_CHAT : listed.objects.length;
   }
   const sealed = await sealBytes(keys.aes, proofAad(userId, sealKeyOf(row), chatId, artifactId), plain);
   const delta = sealed.byteLength - (stored?.size ?? 0);
@@ -576,26 +590,43 @@ async function handlePutProof(request: Request, env: CloudEnv, userId: string, m
   // replacement frees its bytes only once it is stored, so a failed put never gives back more than it
   // took. Counted on the row it was read against: a copy deleted or made again since takes nothing of it.
   const growth = Math.max(0, delta);
+  // Only the first create uses the R2 count. Concurrent writers see the
+  // already reserved slots in D1. Replacements leave an unseeded count null.
   const reserved = await env.DB.prepare(`
-    update cloud_chat_copies set bytes = bytes + ?
+    update cloud_chat_copies set bytes = bytes + ?, proof_count = coalesce(proof_count, ?) + ?
     where user_id = ? and machine_key = ? and chat_id = ? and r2_key = ?
+      and (? = 0 or coalesce(proof_count, ?) < ?)
       and (? = 0 or (select coalesce(sum(bytes), 0) from cloud_chat_copies where user_id = ?) + ? <= ?)
-  `).bind(growth, userId, machineKey, chatId, prefix, growth, userId, growth, CLOUD_CHAT_MAX_ACCOUNT_BYTES).run();
+  `).bind(growth, initialCount ?? null, slot, userId, machineKey, chatId, prefix,
+    slot, initialCount ?? null, CLOUD_CHAT_PROOF_MAX_PER_CHAT, growth, userId, growth, CLOUD_CHAT_MAX_ACCOUNT_BYTES).run();
   if ((reserved.meta?.changes ?? 0) !== 1) {
-    // Refused by the cap only while the row read is still there; else the copy changed.
-    if (growth === 0 || (await copyRow(env, userId, machineKey, chatId))?.r2_key !== prefix) return conflict();
+    const latest = await copyRow(env, userId, machineKey, chatId);
+    if (growth === 0 || latest?.r2_key !== prefix) return conflict();
+    if (slot && (latest.proof_count ?? initialCount ?? 0) >= CLOUD_CHAT_PROOF_MAX_PER_CHAT) {
+      logCloud("cloud.chat_proof_refused", { userId, machineKey, chatId, reason: "chat_full", limit: CLOUD_CHAT_PROOF_MAX_PER_CHAT });
+      return fail("proof_limit", `A saved chat keeps at most ${CLOUD_CHAT_PROOF_MAX_PER_CHAT} proof pictures.`, 409);
+    }
     logCloud("cloud.chat_account_full", { userId, machineKey, chatId, limitBytes: CLOUD_CHAT_MAX_ACCOUNT_BYTES });
     return fail("account_full", "This account's saved chats are full. Delete some chats to save new ones.", 413);
   }
   const giveBack = (bytes: number) => env.DB.prepare(`
-    update cloud_chat_copies set bytes = max(0, bytes - ?)
-    where user_id = ? and machine_key = ? and chat_id = ? and r2_key = ?
-  `).bind(bytes, userId, machineKey, chatId, prefix).run();
+    update cloud_chat_copies set bytes = max(0, bytes - ?), proof_count = proof_count - ?
+    where user_id = ? and r2_key = ?
+  `).bind(bytes, slot, userId, prefix).run();
+  let lostRace = false;
   try {
-    await bucket.put(key, sealed, { customMetadata: { digest, kind, source } });
+    const written = await bucket.put(key, sealed, {
+      customMetadata: { digest, kind, source },
+      onlyIf: stored ? { etagMatches: stored.etag } : { etagDoesNotMatch: "*" },
+    });
+    lostRace = written === null;
   } catch (error) {
     if (growth > 0) await giveBack(growth).catch((refundError) => warnCloud("cloud.chat_proof_refund_failed", { message: refundError instanceof Error ? refundError.message : "unknown" }));
     throw error;
+  }
+  if (lostRace) {
+    await giveBack(growth);
+    return conflict();
   }
   // The smaller picture is stored: the bytes it freed go back now.
   if (delta < 0) await giveBack(-delta);
@@ -1572,6 +1603,29 @@ export async function routeSavedChats(request: Request, url: URL, path: string, 
     } finally {
       try { release?.(); } catch { /* Preserve the response or original error. */ }
     }
+  }
+  if (segments.length === 3 && second && ROW_ID.test(second) && third === "proof" && request.method === "GET") {
+    // The helper only needs the destination and existing ids. No transcript,
+    // picture downloads, project-wide search or connection to the computer.
+    const bucket = bucketFor(env);
+    if (!bucket) return unavailable();
+    const row = await copyRow(env, userId, machineKey, second) ?? await movedRow(env, userId, machineKey, second);
+    if (!row) {
+      // A first turn can still be running. Never poll a personal or deleted
+      // computer for a copy it won't create.
+      const parent = await env.DB.prepare("select 1 from cloud_computers where user_id = ? and machine_key = ? and deleted_at is null")
+        .bind(userId, machineKey).first();
+      return parent ? json({ machineKey, copy: null, artifactIds: [] }) : notFound();
+    }
+    const keys = await userKeys(env, userId, now);
+    if (!keys) return unavailable();
+    const prefix = proofPrefix(row.r2_key);
+    const listed = await bucket.list({ prefix, limit: CLOUD_CHAT_PROOF_MAX_PER_CHAT });
+    return json({
+      machineKey: row.machine_key,
+      copy: await digestFor(keys, new TextEncoder().encode(row.r2_key)),
+      artifactIds: listed.objects.map(({ key }) => key.slice(prefix.length)),
+    });
   }
   if (segments.length === 4 && second && ROW_ID.test(second) && third === "proof" && fourth && CLOUD_CHAT_PROOF_ID.test(fourth)) {
     if (request.method === "PUT") return handlePutProof(request, env, userId, machineKey, second, fourth, now);

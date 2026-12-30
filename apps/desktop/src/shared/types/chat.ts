@@ -2339,6 +2339,8 @@ export type AgentChatEvent =
       errorInfo?: string | {
         category: "auth" | "rate_limit" | "budget" | "network" | "busy" | "unknown" | "agent_cli_missing" | "agent_cli_auth";
         code?: AdeRecoveryErrorCode;
+        /** The provider rejected a key. An OAuth retry cannot fix this. */
+        credentialFailure?: "invalid_api_key";
         /** The routine owns the retry. Never replay this as a user message. */
         scheduledRoutineId?: string;
         provider?: string;
@@ -4389,6 +4391,7 @@ export type AgentChatSessionSummary = PersonalAttachmentRootsField & {
   parentIdentityKey?: string | null;
   surface?: AgentChatSurface;
   personalProfile?: AgentChatPersonalProfile;
+  inheritedUnattended?: true;
   automationId?: string | null;
   automationRunId?: string | null;
   capabilityMode?: CtoCapabilityMode;
@@ -5395,6 +5398,10 @@ export type AgentChatPermissionPolicy = {
 };
 
 export type AgentChatCreateArgs = PersonalAttachmentRootsField & {
+  /** Retry, restore, or unattended work must keep the original billing route. */
+  disableAutomaticApiKey?: boolean;
+  /** Revision selected by a Cloud launch. Never substitute a replacement while setting up the chat. */
+  cloudKeyVersion?: string;
   /** Who made the call; see `AgentChatRuntimeActor`. Absent means a person. */
   runtimeActor?: AgentChatRuntimeActor;
   /**
@@ -5701,6 +5708,7 @@ export type AgentChatCliLaunchProvider =
  * launch. Provider/model/permission build the startup command server-side.
  */
 export type AgentChatLaunchCliArgs = Pick<AgentChatCreateArgs, "automationId" | "automationRunId" | "surface"> & {
+  inheritedUnattended?: true;
   /** Codex only: "ultrafast" asks for Ultrafast when Fast is on. */
   fastTier?: "ultrafast" | null;
   laneId: string;
@@ -5719,6 +5727,12 @@ export type AgentChatLaunchCliArgs = Pick<AgentChatCreateArgs, "automationId" | 
   musePermissionMode?: AgentChatMusePermissionMode | null;
   /** Devin's own terminal mode; wins over `permissionMode` (the word cannot carry Ask). */
   devinPermissionMode?: AgentChatDevinPermissionMode | null;
+  /** Native history is resolved on the owning computer. No prompt is sent. */
+  nativeChat?: { sessionId: string; mode: "resume" | "fork" };
+  /** Start an independent CLI with the owning computer's compact transcript and this first message. */
+  transcriptChat?: { sessionId: string; message: string };
+  /** A retry of one confirmed continuation should open the same terminal. */
+  continuationRequestId?: string;
   /** Prompt submitted to the CLI agent once it starts. */
   kickoffPrompt: string;
   /** Linear issues to attach to the new session before spawn. */
@@ -6003,6 +6017,8 @@ export type AgentChatCrossMachineHandoffCapsule = {
   createdAt: string;
   source: {
     machineName: string;
+    /** Keep the unattended billing restriction even when the parent stays behind. */
+    inheritedUnattended?: true;
     /** Machine identity stamped by the source brain for return validation. */
     machineKey?: string;
     sessionId: string;
@@ -6180,8 +6196,11 @@ export type AgentChatCrossMachineCliMove = {
     droidPermissionMode?: AgentChatDroidPermissionMode | null;
     musePermissionMode?: AgentChatMusePermissionMode | null;
     devinPermissionMode?: AgentChatDevinPermissionMode | null;
-    /** A saved harness preset (synced with the account; a missing one falls back to the CLI's own sign-in). */
+    /** A saved harness preset. A restore must resolve it before launching. */
     presetId?: string | null;
+    /** Cloud rest saves carry only the account slot or a refusal for a device-local key. */
+    credentialId?: "default";
+    requiresLocalKey?: true;
   };
   /** The signed-in workspace id, independent of the local instance id. */
   accountId?: string | null;
@@ -6494,6 +6513,11 @@ export type AgentChatValidateCrossMachineSourceArgs = {
 };
 
 export type AgentChatCrossMachineDestinationPreflightArgs = {
+  /** Route ids only. The destination checks its own stores, including on accept. */
+  targetPresetId?: string;
+  targetCredentialId?: string;
+  targetAccount?: boolean;
+  inheritedUnattended?: true;
   targetModelId: ModelId;
   sourceBranchRef: string;
   sourceHeadSha: string;
@@ -6950,6 +6974,10 @@ export type AgentChatCloudOverrides = {
 };
 
 export type AgentChatSendArgs = {
+  /** A Cloud launch retries its opener only on the selected key revision. */
+  cloudKeyVersion?: string;
+  /** Set by the host for calls made by an agent. */
+  runtimeActor?: AgentChatRuntimeActor;
   /** Compact as a separate turn before this message; false overrides Always for this send. */
   compactFirst?: boolean;
   sessionId: string;
@@ -7553,6 +7581,8 @@ export function ctoMayRunOn(provider: string): boolean {
 }
 
 export type AgentChatSteerArgs = {
+  /** Host-set origin of agent calls. */
+  runtimeActor?: AgentChatRuntimeActor;
   sessionId: string;
   /**
    * The turn this message may go into: a turn id (that turn must be the one
@@ -8744,6 +8774,10 @@ export type AgentChatRuntimeActor =
   | { kind: "cto" };
 
 export type AgentChatUpdateSessionArgs = {
+  /** Explicit human choice of this provider's shared default API key on DAEX Cloud. */
+  cloudApiKey?: "claude" | "codex";
+  /** Reject a model switch if the selected Cloud key has since been replaced. */
+  cloudKeyVersion?: string;
   sessionId: string;
   /** Who made the call; see `AgentChatRuntimeActor`. Absent means a person. */
   runtimeActor?: AgentChatRuntimeActor;
@@ -9034,6 +9068,12 @@ export type DraftDeleteArgs = DraftIdArgs;
  */
 export type DraftClaimArgs = DraftIdArgs;
 
+/** Deliver a draft immediately, optionally guarded on the version the caller saw. */
+export type DraftSendNowArgs = DraftIdArgs & {
+  expectedUpdatedAt?: string;
+  expectedStatus?: DraftStatus;
+};
+
 /** Update a draft in place: edit its text, or retime/reconfigure a schedule. */
 export type DraftUpdateArgs = {
   id: string;
@@ -9041,6 +9081,16 @@ export type DraftUpdateArgs = {
   schedule?: DraftScheduleInput | null;
   /** Drop an armed schedule, returning the row to a plain draft. */
   unschedule?: boolean;
+  /**
+   * Optimistic concurrency guard: the `updatedAt` the caller observed when
+   * opening the draft. Rejected if the row changed in the meantime.
+   */
+  expectedUpdatedAt?: string;
+  /**
+   * Optimistic state guard: the `status` the caller observed when opening the
+   * draft. Rejected if the row moved to another state (e.g. `scheduled` -> `sent`).
+   */
+  expectedStatus?: DraftStatus;
 };
 
 export type TurnDiffFile = {

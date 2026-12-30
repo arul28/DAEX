@@ -1,8 +1,11 @@
 import SwiftUI
 
-// MARK: - Brain
+// MARK: - General
 
-struct CtoBrainPage: View {
+/// Settings › General (desktop `CtoSettingsPage` General): the model first,
+/// then the name, look and personality, then Advanced (backup models, refresh
+/// context, the home computer).
+struct CtoGeneralPage: View {
   @SavedSetting(StreamerMode.key) private var streamerMode = false
   @ObservedObject var store: CtoStore
   @ObservedObject var live: CtoLiveModel
@@ -20,6 +23,9 @@ struct CtoBrainPage: View {
   @State private var queuedMainPick: CtoMainModelPick?
   /// A new main model that would remove the chain, waiting for the person's yes.
   @State private var confirmingMainPick: CtoMainModelPick?
+  /// A main model DAEX Cloud can't run as picked. Nothing was saved; the key notice is about it.
+  @State private var refusedMainPick: CtoMainModelPick?
+  @ObservedObject private var cloudLaunches = AccountCloudLaunchStore.shared
 
   private var accent: Color { live.look.ctoAccent }
 
@@ -55,6 +61,35 @@ struct CtoBrainPage: View {
     return store.ctoSession?.provider ?? store.fallbackChainView?.provider ?? store.identity?.modelPreferences?.provider ?? "claude"
   }
 
+  /// The mark of the main model's own runtime, also when the stored provider is an older pick's.
+  private var mainLogoProvider: String {
+    mainModelId.isEmpty ? mainProvider : ctoRuntimeProvider(modelId: mainModelId, provider: mainProvider)
+  }
+
+  private var homeOnCloud: Bool {
+    guard !store.isFixture else { return false }
+    let sync = syncPublishes.service
+    return sync.ctoHomeIsCloudComputer || sync.isCloudFleetKey(sync.ctoHomeMachineKey)
+  }
+
+  private var usesDefaultKey: Bool { BotRegistry.usesApiKey(store.identity?.modelPreferences) }
+
+  /// Whether the main model can run on DAEX Cloud. A preset or another stored
+  /// key is its own route, never a subscription.
+  private var mainCloudRoute: BotCloudRoute {
+    if hasCustomRoute, !usesDefaultKey { return .open }
+    // An OpenCode or Copilot route of a Claude model is not a Claude subscription.
+    guard BotNativeProvider(rawValue: mainLogoProvider) != nil else { return .open }
+    return BotCloudKeys.route(BotBrain(modelId: nonEmptyTrimmed(mainModelId), reasoningEffort: nil, useApiKey: usesDefaultKey ? true : nil))
+  }
+
+  /// What the key notice is about: the pick that wasn't saved, else the main model.
+  private var keyRoute: BotCloudRoute {
+    guard homeOnCloud else { return .open }
+    if let refusedMainPick { return BotCloudKeys.route(BotBrain(modelId: refusedMainPick.option.id, reasoningEffort: nil)) }
+    return mainCloudRoute
+  }
+
   private var mainReasoningEffort: String? {
     if let preferences = store.identity?.modelPreferences { return preferences.reasoningEffort }
     return store.ctoSession?.reasoningEffort
@@ -80,65 +115,20 @@ struct CtoBrainPage: View {
   }
 
   var body: some View {
-    List {
-      Section {
-        Button { pickingMain = true } label: {
-          modelRow(provider: mainProvider, modelId: mainModelId, placeholder: "Pick a model", trailing: modelBusy ? AnyView(ProgressView().controlSize(.small)) : AnyView(chevron))
-        }
-        .buttonStyle(.plain)
-        .disabled(modelBusy)
-        .accessibilityLabel("Main model, \(mainModelId.isEmpty ? "none" : ctoChainModelName(mainModelId))\(runningOnBackup ? ", on \(ctoChainModelName(liveModelId ?? "")) for now" : "")")
-        if !hasCustomRoute, usableAccounts.count >= 2 {
-          accountRow
-        }
-      } header: {
-        Text("Main model")
-      } footer: {
-        Text(botProviderListText(ctoLiveRedirectProviders))
-          .lineLimit(2)
+    ScrollView {
+      VStack(alignment: .leading, spacing: 0) {
+        modelSection
+        CtoLookSections(store: store, live: live)
+        advancedSection
       }
-
-      fallbackChainSection
-
-      if store.canRefreshContext {
-        Section {
-          HStack {
-            VStack(alignment: .leading, spacing: 2) {
-              Text("Refresh context").foregroundStyle(ADEColor.textPrimary)
-              Text(refreshState ?? "Keeps notes and recent messages")
-                .font(.footnote)
-                .foregroundStyle(ADEColor.textMuted)
-                .lineLimit(1)
-            }
-            Spacer(minLength: 8)
-            Button(refreshing ? "Refreshing…" : "Refresh") {
-              Task {
-                refreshing = true
-                refreshState = await store.refreshContext()
-                refreshing = false
-              }
-            }
-            .buttonStyle(.bordered)
-            .disabled(refreshing)
-          }
-        }
-      }
-
-      Section {
-        homeMachineRow
-      } header: {
-        Text("Home computer")
-      } footer: {
-        if !store.isFixture, syncPublishes.service.activeProjectGitOriginUrl == nil {
-          Text(ctoHomeNeedsGitOriginMessage)
-        }
-      }
+      .ctoReadingColumn()
+      .padding(.horizontal, 20)
+      .padding(.bottom, 44)
     }
-    .listStyle(.insetGrouped)
-    .scrollContentBackground(.hidden)
     .scrollIndicators(.hidden)
-    .background(ADEColor.pageBackground.ignoresSafeArea())
-    .ctoSettingsPage(title: "Brain", store: store)
+    .scrollDismissesKeyboard(.interactively)
+    .adeAtmosphericBackground(.subtle, accent: accent)
+    .ctoSettingsPage(title: ScoutSettingsSection.general.title, store: store)
     .task(id: accountsTaskKey) { await loadAccounts() }
     // Read again when the home changes, or comes online, or learns the calls.
     .task(id: "\(store.fallbackChainAvailability)|\(store.ctoSession?.sessionId ?? "")|\(store.isFixture ? "" : syncPublishes.service.ctoHomeMachineKey ?? "")") {
@@ -162,7 +152,7 @@ struct CtoBrainPage: View {
         cloudCatalog: ctoFixtureModelCatalog(isFixture: store.isFixture),
         catalogMachine: ctoModelCatalogMachine(),
         onSelect: { option, reasoning, runtime, fastMode in
-          let pick = CtoMainModelPick(option: option, runtime: runtime, reasoning: reasoning, fastMode: fastMode)
+          let pick = CtoMainModelPick(option: option, runtime: runtime, reasoning: reasoning, fastMode: fastMode, home: store.homeToken)
           if workModelIdsEquivalent(option.id, mainModelId) {
             // The thinking level or Fast of the main model: keeps the chain,
             // and the picker stays open for the next tweak.
@@ -202,65 +192,133 @@ struct CtoBrainPage: View {
     }
   }
 
-  // MARK: Fallback chain
+  // MARK: Model
 
   @ViewBuilder
-  private var fallbackChainSection: some View {
-    Section {
-      switch store.fallbackChainAvailability {
-      case .needsUpdate:
-        ctoChainNoteRow(CtoStore.fallbackChainNeedsHomeUpdateMessage, systemImage: "arrow.down.circle")
-      case .offline:
-        ctoChainNoteRow("Connect the CTO's home machine to see its fallback chain.", systemImage: "wifi.slash")
-      case .available:
-        if let view = store.fallbackChainView {
-          if !view.supported {
-            // Only a home from before the CTO's chain refuses one on the CTO.
-            ctoChainNoteRow(CtoStore.fallbackChainNeedsHomeUpdateMessage, systemImage: "arrow.down.circle")
+  private var modelSection: some View {
+    CtoSectionTitle(title: "Model")
+    ADESettingsRows {
+      Button { pickingMain = true } label: {
+        modelRow(provider: mainLogoProvider, modelId: mainModelId, placeholder: "Pick a model", trailing: modelBusy ? AnyView(ProgressView().controlSize(.small)) : AnyView(ADESettingsChevron()))
+      }
+      .buttonStyle(ADEKitRowButtonStyle(dimsWhenDisabled: false))
+      .disabled(modelBusy)
+      .accessibilityLabel("Main model, \(mainModelId.isEmpty ? "none" : ctoChainModelName(mainModelId))\(runningOnBackup ? ", on \(ctoChainModelName(liveModelId ?? "")) for now" : "")")
+      if !hasCustomRoute, usableAccounts.count >= 2 {
+        accountRow
+      }
+    }
+    if keyRoute != .open {
+      BotCloudKeyNotice(
+        route: keyRoute,
+        unsavedModel: refusedMainPick.map { $0.option.displayName },
+        disabled: modelBusy
+      ) {
+        Task { @MainActor in
+          if var pick = refusedMainPick {
+            pick.useApiKey = true
+            await setMain(pick)
           } else {
-            CtoFallbackChainStatus(view: view, accent: accent)
-            ForEach(Array((view.fallbackChain?.steps ?? []).enumerated()), id: \.offset) { index, step in
-              CtoFallbackStepSummaryRow(step: step, index: index, isActive: view.activeStepIndex == index, accent: accent)
-            }
-            Button { editingChain = true } label: {
-              Label(view.fallbackChain == nil ? "Add a backup" : "Edit the chain", systemImage: view.fallbackChain == nil ? "plus" : "slider.horizontal.3")
-                .foregroundStyle(accent)
-                .frame(minHeight: 44, alignment: .leading)
-            }
+            await setDefaultKey(true)
           }
-        } else if let error = store.fallbackChainError {
-          HStack(spacing: 12) {
-            Text(error)
-              .font(.subheadline)
-              .foregroundStyle(ADEColor.textSecondary)
-              .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 8)
-            Button("Retry") { Task { await store.loadFallbackChain() } }
-              .buttonStyle(.bordered)
-              .frame(minHeight: 44)
-          }
-        } else {
-          HStack {
-            Spacer()
-            ProgressView().accessibilityLabel("Loading the fallback chain")
-            Spacer()
-          }
-          .frame(minHeight: 44)
         }
       }
-    } header: {
-      Text("Fallback chain")
-    } footer: {
-      if let chain = store.fallbackChainView?.fallbackChain, store.fallbackChainAvailability == .available {
-        Text(ctoChainEndSummary(chain))
-      } else if store.fallbackChainAvailability == .available, store.fallbackChainView?.supported == true {
-        Text("Backups the CTO moves to, in order, when its model stops at a limit.")
+      .padding(.top, 10)
+    } else if !homeOnCloud, usesDefaultKey, let native = BotRegistry.nativeProvider(modelId: mainModelId) {
+      ADESettingsNotice(
+        message: "Uses your \(native.keyVendor) API key, billed separately.",
+        tone: .neutral,
+        actionTitle: modelBusy ? nil : "Use subscription",
+        action: { Task { await setDefaultKey(false) } }
+      )
+      .padding(.top, 10)
+    }
+    footnote("Runs on \(botProviderListText(ctoLiveRedirectProviders)).")
+  }
+
+  private func footnote(_ text: String) -> some View {
+    Text(text)
+      .font(.footnote)
+      .foregroundStyle(ADEColor.textSecondary)
+      .fixedSize(horizontal: false, vertical: true)
+      .padding(.top, 6)
+  }
+
+  // MARK: Advanced
+
+  @ViewBuilder
+  private var advancedSection: some View {
+    CtoSectionTitle(title: "Advanced")
+    ADESettingsRows {
+      backupRows
+      if store.canRefreshContext {
+        ADESettingsRow(title: "Refresh context", hint: refreshState ?? "Keeps notes and recent messages") {
+          Button(refreshing ? "Refreshing…" : "Refresh") {
+            Task {
+              refreshing = true
+              refreshState = await store.refreshContext()
+              refreshing = false
+            }
+          }
+          .buttonStyle(ADEKitButtonStyle())
+          .disabled(refreshing)
+        }
+      }
+      homeMachineRow
+    }
+    if !store.isFixture, syncPublishes.service.activeProjectGitOriginUrl == nil {
+      footnote(ctoHomeNeedsGitOriginMessage)
+    }
+  }
+
+  /// The CTO chat's fallback chain: what it is, the way in to edit it, then
+  /// where it stands and each backup in order.
+  @ViewBuilder
+  private var backupRows: some View {
+    switch store.fallbackChainAvailability {
+    case .needsUpdate:
+      inCard(ctoChainNoteRow(CtoStore.fallbackChainNeedsHomeUpdateMessage, systemImage: "arrow.down.circle"))
+    case .offline:
+      inCard(ctoChainNoteRow("Connect the CTO's home computer to see its backup models.", systemImage: "wifi.slash"))
+    case .available:
+      if let view = store.fallbackChainView {
+        if !view.supported {
+          // Only a home from before the CTO's chain refuses one on the CTO.
+          inCard(ctoChainNoteRow(CtoStore.fallbackChainNeedsHomeUpdateMessage, systemImage: "arrow.down.circle"))
+        } else {
+          ADESettingsRow(
+            title: "Backup models",
+            hint: view.fallbackChain.map(ctoChainEndSummary) ?? "Used in order when its model stops at a limit.",
+            hintLineLimit: nil
+          ) {
+            Button(view.fallbackChain == nil ? "Add a backup" : "Edit") { editingChain = true }
+              .buttonStyle(ADEKitButtonStyle())
+              .accessibilityLabel(view.fallbackChain == nil ? "Add a backup model" : "Edit backup models")
+          }
+          if view.activeStepIndex != nil || view.limitedNow {
+            inCard(CtoFallbackChainStatus(view: view, accent: accent))
+          }
+          ForEach(Array((view.fallbackChain?.steps ?? []).enumerated()), id: \.offset) { index, step in
+            inCard(CtoFallbackStepSummaryRow(step: step, index: index, isActive: view.activeStepIndex == index, accent: accent))
+          }
+        }
+      } else if let error = store.fallbackChainError {
+        ADESettingsRow(title: "Backup models", hint: error, hintLineLimit: nil) {
+          Button("Retry") { Task { await store.loadFallbackChain() } }
+            .buttonStyle(ADEKitButtonStyle())
+        }
+      } else {
+        ADESettingsLoadingRow(title: "Loading backup models…")
       }
     }
   }
 
-  private var chevron: some View {
-    Image(systemName: "chevron.right").font(.system(size: 12, weight: .semibold)).foregroundStyle(ADEColor.textMuted)
+  /// A row's insets inside a settings card.
+  private func inCard<Row: View>(_ row: Row) -> some View {
+    row
+      .padding(.horizontal, ADEKit.inset)
+      .padding(.vertical, 6)
+      .frame(maxWidth: .infinity, alignment: .leading)
   }
 
   private func modelRow(provider: String, modelId: String, placeholder: String, trailing: AnyView) -> some View {
@@ -270,6 +328,12 @@ struct CtoBrainPage: View {
         Text(modelId.isEmpty ? placeholder : ctoChainModelName(modelId))
           .foregroundStyle(ADEColor.textPrimary)
           .lineLimit(1)
+        if let effort = nonEmptyTrimmed(mainReasoningEffort) {
+          Text("Thinking: \(workReasoningEffortDisplayName(effort))")
+            .font(.footnote)
+            .foregroundStyle(ADEColor.textSecondary)
+            .lineLimit(1)
+        }
         if runningOnBackup, let liveModelId {
           Text("On \(ctoChainModelName(liveModelId)) for now")
             .font(.footnote)
@@ -281,6 +345,8 @@ struct CtoBrainPage: View {
       trailing
     }
     .frame(minHeight: 44)
+    .padding(.horizontal, ADEKit.inset)
+    .padding(.vertical, 8)
     .contentShape(Rectangle())
   }
 
@@ -321,6 +387,8 @@ struct CtoBrainPage: View {
         }
       }
       .frame(minHeight: 44)
+      .padding(.horizontal, ADEKit.inset)
+      .padding(.vertical, 2)
       .contentShape(Rectangle())
     }
     .disabled(accountBusy || modelBusy)
@@ -360,6 +428,39 @@ struct CtoBrainPage: View {
     ADEHaptics.light()
   }
 
+  /// Turns the default API key on or off for the main model it has now. The
+  /// chat follows the saved preference on its next ensure, key included.
+  @MainActor
+  private func setDefaultKey(_ on: Bool) async {
+    guard !modelBusy, !store.isFixture, var preferences = store.identity?.modelPreferences else { return }
+    modelBusy = true
+    defer { modelBusy = false }
+    if on {
+      let home = store.homeToken
+      await BotCloudKeys.load(again: true)
+      guard homeOnCloud, store.isStillHome(home), preferences == store.identity?.modelPreferences,
+            case .offersKey = mainCloudRoute else {
+        store.errorText = "Check the CTO's computer, model and Cloud API key before trying again."
+        return
+      }
+    }
+    preferences.modelId = nonEmptyTrimmed(preferences.modelId) ?? nonEmptyTrimmed(mainModelId)
+    preferences.presetId = nil
+    preferences.credentialId = on ? BotRegistry.defaultCredentialId : nil
+    if on { preferences.instanceId = nil }
+    var patch = CtoIdentityPatch()
+    patch.modelPreferences = preferences
+    guard await store.updateIdentity(patch) else { return }
+    do {
+      try await store.ensureCurrentCtoSession()
+    } catch {
+      store.errorText = "Saved, but the chat didn't switch: \(ctoShortError(error, fallback: "no answer"))"
+    }
+    await store.reloadIdentity()
+    await store.loadFallbackChain()
+    ADEHaptics.light()
+  }
+
   /// A new main model, once its picker has closed: with a chain, a model that
   /// is neither the main nor the backup the CTO runs on now asks first (the
   /// change removes the chain). The backup it is on becomes the main and the
@@ -383,6 +484,7 @@ struct CtoBrainPage: View {
     guard !modelBusy else { return }
     modelBusy = true
     defer { modelBusy = false }
+    refusedMainPick = nil
     // The chain may have moved the CTO since this page read it: read the
     // session and the chain again before deciding (as desktop does), so a
     // thinking-level change never goes to a thread now on a backup.
@@ -443,8 +545,12 @@ struct CtoBrainPage: View {
     )
     let preservesPresetRuntime = previousRuntime == pick.runtime
       || (isReasoningOrFastEdit && previousNativeModelRuntime == pick.runtime)
-    let preservedPresetId = keepsSameMainModel && preservesPresetRuntime ? nonEmptyTrimmed(previous?.presetId) : nil
+    let preservedPresetId = !pick.useApiKey && keepsSameMainModel && preservesPresetRuntime ? nonEmptyTrimmed(previous?.presetId) : nil
     let preservedCredentialId: String? = {
+      if pick.useApiKey { return BotRegistry.defaultCredentialId }
+      // The default key stays while the model stays with its provider, as on desktop.
+      let previousBrain = BotBrain(modelId: previous?.modelId, reasoningEffort: nil, useApiKey: BotRegistry.usesApiKey(previous) ? true : nil)
+      if preservedPresetId == nil, BotNativeProvider(rawValue: pick.runtime) != nil, BotRegistry.keepsApiKey(previousBrain, next: option.id) { return BotRegistry.defaultCredentialId }
       guard keepsSameMainModel, preservedPresetId == nil, let previous,
             previousRuntime == pick.runtime else {
         return nil
@@ -464,6 +570,17 @@ struct CtoBrainPage: View {
        ctoRuntimeProvider(modelId: previous.modelId, provider: previous.provider) == pick.runtime {
       preferences.instanceId = previous.instanceId
     }
+    // On DAEX Cloud a subscription can't run it: refused before anything is saved.
+    let onDefaultKey = preservedCredentialId == BotRegistry.defaultCredentialId
+    if homeOnCloud, BotNativeProvider(rawValue: pick.runtime) != nil, preservedPresetId == nil, preservedCredentialId == nil || onDefaultKey {
+      let next = BotBrain(modelId: option.id, reasoningEffort: reasoning, useApiKey: onDefaultKey ? true : nil)
+      if onDefaultKey || BotCloudKeys.route(next).keyUnknown { await BotCloudKeys.load(again: onDefaultKey) }
+      if BotCloudKeys.route(next).refusal != nil {
+        refusedMainPick = pick
+        ADEHaptics.error()
+        return
+      }
+    }
     var patch = CtoIdentityPatch()
     patch.modelPreferences = preferences
     // Fast is the thread's, not the preference's: on a backup it is not sent.
@@ -481,6 +598,10 @@ struct CtoBrainPage: View {
     // Refused, too, when the CTO moved home while it saved: the chat update
     // below then never goes to another home than the preference.
     let homeAtPick = store.homeToken
+    if onDefaultKey && (homeAtPick != pick.home || (pick.useApiKey && !homeOnCloud) || previous != store.identity?.modelPreferences) {
+      store.errorText = "The CTO's computer or model changed. Check it before choosing a key."
+      return
+    }
     guard await store.updateIdentity(patch, announcesSaved: false) else { return }
     if store.isFixture {
       applyFixtureMainPick(option, previousMainId: previousMainId)
@@ -503,7 +624,11 @@ struct CtoBrainPage: View {
       }
       let keepsChainStep = store.fallbackChainView?.fallbackChainState?.origin != nil
         && workModelIdsEquivalent(option.id, previousMainId)
-      if !keepsChainStep {
+      // A chat not on the key yet takes it from the saved preference below: a
+      // model update on the chat alone would lose it.
+      let movesToKey = onDefaultKey
+        && !(session.credentialId == preservedCredentialId && workModelIdsEquivalent(option.id, session.modelId ?? session.model))
+      if !keepsChainStep, !movesToKey {
         let sameModel = workModelIdsEquivalent(option.id, session.modelId ?? session.model)
           || (preservedPresetId != nil && session.presetId == preservedPresetId)
           || (preservedCredentialId != nil && session.credentialId == preservedCredentialId)
@@ -517,7 +642,10 @@ struct CtoBrainPage: View {
         )
       }
       switchingChat = false
-      try await store.ensureCurrentCtoSession()
+      let ensured = try await store.ensureCurrentCtoSession()
+      if movesToKey, !keepsChainStep, let ensured, pick.fastMode != ensured.effectiveFastMode {
+        _ = try? await sync.updateChatSession(sessionId: ensured.sessionId, codexFastMode: pick.fastMode)
+      }
       await store.reloadIdentity()
       // A model change removes the chain, a move to its backup clears the return: read it again.
       await store.loadFallbackChain()
@@ -568,40 +696,23 @@ struct CtoBrainPage: View {
   @ViewBuilder
   private var homeMachineRow: some View {
     if store.isFixture {
-      HStack(spacing: 12) {
-        Image(systemName: "desktopcomputer").foregroundStyle(ADEColor.textSecondary).frame(width: 30)
-        Text("This Mac").foregroundStyle(ADEColor.textPrimary)
-        Spacer()
-      }
+      ADESettingsRow("Home computer", hint: "This Mac")
     } else {
       let sync = syncPublishes.service
       let canChoose = sync.supportsRemoteAction("cto.setHomeMachine")
       Button { showingHomeChooser = true } label: {
-        HStack(spacing: 12) {
-          Image(systemName: sync.ctoHomeIsCloudComputer ? "cloud" : "desktopcomputer")
-            .foregroundStyle(ADEColor.textSecondary)
-            .frame(width: 30)
-          VStack(alignment: .leading, spacing: 2) {
-            Text(ctoHomeRowName(sync))
-              .foregroundStyle(ADEColor.textPrimary)
-              .lineLimit(1)
-            if sync.ctoHomeIsCloudComputer {
-              Text(Brand.cloudName)
-                .font(.footnote)
-                .foregroundStyle(ADEColor.textMuted)
-                .lineLimit(1)
-            }
-          }
-          Spacer(minLength: 8)
+        ADESettingsRow(
+          title: "Home computer",
+          hint: sync.ctoHomeIsCloudComputer ? "\(ctoHomeRowName(sync)) · \(Brand.cloudName)" : ctoHomeRowName(sync)
+        ) {
           if canChoose {
             Image(systemName: "chevron.up.chevron.down")
               .font(.system(size: 11, weight: .semibold))
               .foregroundStyle(ADEColor.textMuted)
           }
         }
-        .contentShape(Rectangle())
       }
-      .buttonStyle(.plain)
+      .buttonStyle(ADEKitRowButtonStyle(dimsWhenDisabled: false))
       .disabled(!canChoose)
       .accessibilityLabel("Home computer, \(ctoHomeRowName(sync))")
       .sheet(isPresented: $showingHomeChooser) {
@@ -612,6 +723,18 @@ struct CtoBrainPage: View {
           blockedReason: sync.activeProjectGitOriginUrl == nil ? ctoHomeNeedsGitOriginMessage : nil,
           onChoose: { option in
             let previousHome = sync.ctoHomeMachineKey
+            if option.machineKey != previousHome, sync.isCloudFleetKey(option.machineKey) {
+              if mainCloudRoute != .open { await BotCloudKeys.load(again: true) }
+              let route = mainCloudRoute
+              // A failed move leaves the personal home active. Do not offer
+              // to enable its local default key as a Cloud billing choice.
+              if case .offersKey(let provider) = route {
+                throw BotRegistryRefusal(message: "Choose another provider's model first. After moving, select this model and your \(provider.keyVendor) API key in General.")
+              }
+              if let refusal = route.refusal {
+                throw BotRegistryRefusal(message: refusal)
+              }
+            }
             let note = try await ctoChooseHome(option, sync: sync)
             // The CTO's chat and chain live on the new home now: read them there.
             if sync.ctoHomeMachineKey != previousHome { await store.rebindAfterHomeChange() }
@@ -625,19 +748,23 @@ struct CtoBrainPage: View {
   }
 }
 
-/// One pick from the Brain page's main model picker.
+/// One pick from General's main model picker.
 struct CtoMainModelPick {
   let option: WorkModelOption
   /// The runtime the picked entry runs on (the picker's answer, else the entry's own).
   let runtime: String
   let reasoning: String?
   let fastMode: Bool
+  let home: CtoStore.HomeToken
+  /// The person tapped "Use API key" for this pick.
+  var useApiKey = false
 
-  init(option: WorkModelOption, runtime: String?, reasoning: String?, fastMode: Bool) {
+  init(option: WorkModelOption, runtime: String?, reasoning: String?, fastMode: Bool, home: CtoStore.HomeToken) {
     self.option = option
     self.runtime = ctoRuntimeProvider(for: option, picked: runtime)
     self.reasoning = reasoning
     self.fastMode = fastMode
+    self.home = home
   }
 }
 

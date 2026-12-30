@@ -245,9 +245,8 @@ export function ProviderContextPanel({
     try {
       const next = await read({ provider: providerId }, pin);
       if (request !== requestRef.current) return;
-      // No answer (ADE Web while its machine is away): say so and offer a retry.
-      if (next) setInventory(next);
-      else setLoadError("The machine did not answer.");
+      // No answer: that computer has no such list for this provider. The card stays away.
+      setInventory(next ?? null);
     } catch (error) {
       if (request !== requestRef.current) return;
       // An older ADE on that machine has no such action; the card stays away.

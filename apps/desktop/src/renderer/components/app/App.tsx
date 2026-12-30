@@ -47,6 +47,7 @@ const ProjectRecoveryScreen = React.lazy(() => import("./ProjectRecoveryScreen")
 const ProjectHostRecoveryScreen = React.lazy(() => import("./ProjectHostRecoveryScreen").then((module) => ({ default: module.ProjectHostRecoveryScreen })));
 const ProjectHostStartingBanner = React.lazy(() => import("./ProjectHostRecoveryScreen").then((module) => ({ default: module.ProjectHostStartingBanner })));
 import { PageErrorBoundary } from "./PageErrorBoundary";
+import { SilentErrorBoundary } from "./SilentErrorBoundary";
 import { ProjectSidebar } from "./projectSidebar/ProjectSidebar";
 import { isCtoPathname } from "./projectSidebar/projectSidebarTabs";
 import { ProjectSidebarHold, ProjectSidebarSlotProvider } from "./projectSidebar/ProjectSidebarSlot";
@@ -94,7 +95,11 @@ const QuitPromptHost = React.lazy(() => import("./QuitPromptHost").then((module)
 const GitFolderTrustPromptHost = React.lazy(() => import("./GitFolderTrustPrompt").then((module) => ({ default: module.GitFolderTrustPromptHost })));
 const LeftoverWorktreeDialogHost = React.lazy(() => import("../lanes/LeftoverWorktreeDialogHost").then((module) => ({ default: module.LeftoverWorktreeDialogHost })));
 const ClipboardDeeplinkBanner = React.lazy(() => import("./ClipboardDeeplinkBanner").then((module) => ({ default: module.ClipboardDeeplinkBanner })));
-const OnboardingBootstrap = React.lazy(() => import("../onboarding/OnboardingBootstrap").then((module) => ({ default: module.OnboardingBootstrap })));
+const onboardingBootstrapRoute = createPreloadableRoute<NonNullable<React.ComponentProps<typeof import("../onboarding/OnboardingBootstrap").OnboardingBootstrap>>>(() =>
+  import("../onboarding/OnboardingBootstrap").then((module) => ({ default: module.OnboardingBootstrap })),
+);
+const OnboardingBootstrap = onboardingBootstrapRoute.Component;
+const preloadOnboardingBootstrap = onboardingBootstrapRoute.preload;
 const OnboardingTourHost = React.lazy(() => import("../onboarding/tour/OnboardingTourHost").then((module) => ({ default: module.OnboardingTourHost })));
 const OnboardingHintHost = React.lazy(() => import("../onboarding/hints/OnboardingHintHost").then((module) => ({ default: module.OnboardingHintHost })));
 import { AdeTipsDialogHost } from "../onboarding/tips/AdeTipsDialogHost";
@@ -108,9 +113,25 @@ import {
 import { useOnboardingSync } from "../../onboarding/onboardingSync";
 const SpotlightHost = React.lazy(() => import("../onboarding/spotlight/SpotlightHost").then((module) => ({ default: module.SpotlightHost })));
 const FoundFeatureToastHost = React.lazy(() => import("../onboarding/tips/FoundFeatureToasts").then((module) => ({ default: module.FoundFeatureToastHost })));
-const PendingLaunchGate = React.lazy(() =>
-  import("../onboarding/LaunchGate").then((module) => ({ default: module.LaunchGate })),
-);
+let resolvedLaunchGate: React.ComponentType<{ children: React.ReactNode }> | null = null;
+let launchGateLoadPromise: Promise<{ default: React.ComponentType<{ children: React.ReactNode }> }> | null = null;
+function loadLaunchGateModule(): Promise<{ default: React.ComponentType<{ children: React.ReactNode }> }> {
+  launchGateLoadPromise ??= import("../onboarding/LaunchGate")
+    .then((module) => {
+      resolvedLaunchGate = module.LaunchGate;
+      return { default: module.LaunchGate };
+    })
+    .catch((error: unknown) => {
+      launchGateLoadPromise = null;
+      throw error;
+    });
+  return launchGateLoadPromise;
+}
+/** Preloads `LaunchGate` before mounting `<App />` on hosted web so signed-in boot never flashes `RouteLoadingFallback`. */
+export function preloadLaunchGate(): Promise<unknown> {
+  return loadLaunchGateModule();
+}
+const PendingLaunchGate = React.lazy(loadLaunchGateModule);
 import { UpdateRequiredGate } from "./UpdateRequiredGate";
 import { subscribeWhatsNewRequests, whatsNewRequested } from "../announcements/whatsNewEvents";
 import { isTabSwitchRestore, serializeProjectRoute, useProjectRouteOwnership } from "./useProjectRouteOwnership";
@@ -121,6 +142,7 @@ import { isWebClientMode } from "../../lib/webClientMode";
 import { withOptionalChunkImport } from "../../lib/staleChunkReload";
 import { captureError } from "../../../shared/sentry/capture";
 import { whenBootPriorityOpen } from "../../webclient/adapter/infra/bootPriority";
+import { getProjectHostRecoveryState, subscribeProjectHostRecovery } from "../../webclient/sync/projectHostRecoveryStore";
 import { createRouteChunkLoader, preloadRoute, registerRoutePreload, scheduleQuietRoutePreload } from "../../lib/routePreload";
 import { hydrateFastModeEnabled } from "../../lib/fastModePolicy";
 import { cn } from "../ui/cn";
@@ -1205,6 +1227,15 @@ function LinkOpenModeFollowsCopy(): null {
   return null;
 }
 
+function ProjectHostRecoveryOverlay() {
+  const { phase, snapshot } = React.useSyncExternalStore(subscribeProjectHostRecovery, getProjectHostRecoveryState);
+  const onAdeCloud = useAppStore((state) => isAdeCloudBinding(state.projectBinding));
+  // Only a real takeover needs foreground chunk recovery. Otherwise this
+  // import would bypass the silent boundary around the banner in the same file.
+  if (phase === "ready" || phase === "retrying" || !snapshot || onAdeCloud) return null;
+  return <React.Suspense fallback={null}><ProjectHostRecoveryScreen /></React.Suspense>;
+}
+
 function ProjectTabHost() {
   const location = useLocation();
   const navigate = useNavigate();
@@ -1599,13 +1630,17 @@ function ProjectTabHost() {
     // routes are already excluded above: they need no project host.
     return (
       <div className="relative h-full min-h-0 w-full">
-        {webMode ? <React.Suspense fallback={null}><ProjectHostStartingBanner /></React.Suspense> : null}
+        {webMode ? (
+          <SilentErrorBoundary name="project_host_starting_banner">
+            <React.Suspense fallback={null}><ProjectHostStartingBanner /></React.Suspense>
+          </SilentErrorBoundary>
+        ) : null}
         <PageErrorBoundary>
           <React.Suspense fallback={GuardLoadingFallback}>
             <ProjectWelcomePage />
           </React.Suspense>
         </PageErrorBoundary>
-        {webMode ? <React.Suspense fallback={null}><ProjectHostRecoveryScreen /></React.Suspense> : null}
+        {webMode ? <ProjectHostRecoveryOverlay /> : null}
       </div>
     );
   }
@@ -1630,7 +1665,11 @@ function ProjectTabHost() {
 
   return (
     <div className="relative h-full min-h-0 w-full">
-      {webMode ? <React.Suspense fallback={null}><ProjectHostStartingBanner /></React.Suspense> : null}
+      {webMode ? (
+        <SilentErrorBoundary name="project_host_starting_banner">
+          <React.Suspense fallback={null}><ProjectHostStartingBanner /></React.Suspense>
+        </SilentErrorBoundary>
+      ) : null}
       {mountedProjects.map((entry) => {
         const { binding: projectBinding, project, surfaceKey } = entry;
         if (webMode && surfaceKey !== activeSurfaceKey) {
@@ -1720,7 +1759,7 @@ function ProjectTabHost() {
       {transitionLabel ? (
         <ProjectTransitionVeil label={transitionLabel} onCancel={remoteOpenStillConnecting ? cancelRemoteOpen : undefined} />
       ) : null}
-      {webMode && !isAccountRoute && !isMachineRoute ? <React.Suspense fallback={null}><ProjectHostRecoveryScreen /></React.Suspense> : null}
+      {webMode && !isAccountRoute && !isMachineRoute ? <ProjectHostRecoveryOverlay /> : null}
     </div>
   );
 }
@@ -3104,7 +3143,7 @@ function BrowserHashRouteBridge() {
   return null;
 }
 
-function OnboardingGuidedHelpHosts() {
+function OnboardingGuidedHelpHosts({ replayRequested }: { replayRequested: boolean }) {
   // Keep account-wide onboarding/tips/budget sync mounted even while the lazy
   // tour and hint overlays are unloaded or after the tour finishes.
   useOnboardingSync();
@@ -3121,13 +3160,28 @@ function OnboardingGuidedHelpHosts() {
   React.useEffect(() => {
     if (hintOpen) setHintMounted(true);
   }, [hintOpen]);
-  return (
+  const tour = tourMounted || tourOpen ? (
     <React.Suspense fallback={null}>
-      {tourMounted || tourOpen ? <OnboardingTourHost /> : null}
-      {hintMounted || hintOpen ? <OnboardingHintHost /> : null}
+      <OnboardingTourHost />
     </React.Suspense>
+  ) : null;
+  return (
+    <>
+      {replayRequested || !isWebClientMode() ? tour : (
+        <SilentErrorBoundary name="onboarding_tour_host">{tour}</SilentErrorBoundary>
+      )}
+      {hintMounted || hintOpen ? (
+        <SilentErrorBoundary name="onboarding_hint_host">
+          <React.Suspense fallback={null}>
+            <OnboardingHintHost />
+          </React.Suspense>
+        </SilentErrorBoundary>
+      ) : null}
+    </>
   );
 }
+
+type OnboardingReplay = "before-mount" | "after-mount" | null;
 
 /**
  * Defers non-urgent boot overlay hosts (onboarding, clipboard deeplink,
@@ -3139,36 +3193,55 @@ function OnboardingGuidedHelpHosts() {
 function PostBootIdleOverlays({
   children,
 }: {
-  children: (autoReplayOnboarding: boolean, onOnboardingMounted: () => void) => React.ReactNode;
+  children: (replay: OnboardingReplay, idleOnboardingReady: boolean, onOnboardingMounted: () => void) => React.ReactNode;
 }) {
   const idleReady = useAfterIdleAndTyping(POST_BOOT_IDLE_OPTIONS);
-  const [replayRequested, setReplayRequested] = React.useState(false);
-  const [onboardingMounted, setOnboardingMounted] = React.useState(false);
+  const [replay, setReplay] = React.useState<OnboardingReplay>(null);
+  const [idleOnboardingReady, setIdleOnboardingReady] = React.useState(false);
   const onboardingMountedRef = React.useRef(false);
   const handleOnboardingMounted = React.useCallback(() => {
     onboardingMountedRef.current = true;
-    setOnboardingMounted(true);
   }, []);
-  const ready = idleReady || replayRequested;
+  const ready = idleReady || replay !== null;
   React.useEffect(() => {
-    // Stay subscribed through the lazy chunk's Suspense load until
-    // OnboardingBootstrap installs its own replay listener.
-    if (onboardingMounted) return undefined;
-    const onReplay = () => {
-      if (onboardingMountedRef.current) return;
-      setReplayRequested(true);
+    if (!idleReady || replay || idleOnboardingReady) return undefined;
+    let cancelled = false;
+    // Mirror AnnouncementsHostLoader: a failed idle download on hosted web
+    // stays unmounted with zero reset, while an explicit "Show me around again"
+    // request still mounts the host and uses normal chunk recovery.
+    if (isWebClientMode()) {
+      void preloadOnboardingBootstrap().then(() => {
+        if (!cancelled) setIdleOnboardingReady(true);
+      }, () => undefined);
+    } else {
+      setIdleOnboardingReady(true);
+    }
+    return () => {
+      cancelled = true;
     };
-    window.addEventListener(ADE_WELCOME_VIDEO_REPLAY_EVENT, onReplay);
+  }, [idleOnboardingReady, idleReady, replay]);
+  React.useEffect(() => {
+    // A manual replay makes the tour a foreground request, even if its idle
+    // load failed. A mounted bootstrap already handles the event itself.
+    const onReplay = () => {
+      setReplay(onboardingMountedRef.current ? "after-mount" : "before-mount");
+    };
+    window.addEventListener(ADE_WELCOME_VIDEO_REPLAY_EVENT, onReplay, { once: true });
     return () => window.removeEventListener(ADE_WELCOME_VIDEO_REPLAY_EVENT, onReplay);
-  }, [onboardingMounted]);
+  }, []);
   if (!ready) return null;
-  return <>{children(replayRequested, handleOnboardingMounted)}</>;
+  return <>{children(replay, idleOnboardingReady, handleOnboardingMounted)}</>;
 }
 
 // A returning desktop window already has the gate decision from main.
 // The hosted client always checks its session, even with a resolved preload.
 function LaunchGate({ children }: { children: React.ReactNode }) {
   if (!isWebClientMode() && window.ade.app.initialLaunchGateResolved) return children;
+  // Only hosted web preloads LaunchGate before mounting App; desktop keeps a
+  // single Suspense/PendingLaunchGate tree so opening the first project never
+  // swaps element types and remounts the app.
+  const Resolved = isWebClientMode() ? resolvedLaunchGate : null;
+  if (Resolved) return React.createElement(Resolved, null, children);
   return (
     <React.Suspense fallback={RouteLoadingFallback}>
       <PendingLaunchGate>{children}</PendingLaunchGate>
@@ -3253,13 +3326,19 @@ export function App() {
           {/* Immediately available modal & event-listener hosts (Spotlight, Quit, Tips, Shares, Delete events). */}
           <React.Suspense fallback={null}>
             {import.meta.env.MODE !== "demo" ? <AdeTipsDialogHost /> : null}
-            <SpotlightHost />
+            <SilentErrorBoundary name="spotlight_host">
+              <SpotlightHost />
+            </SilentErrorBoundary>
             <LaneShareSheetHost />
             <HarnessArtifactPreviewHost />
             <CopyToResourceDialogHost />
             {import.meta.env.MODE !== "demo" ? <InviteFriendsDialogHost /> : null}
             {/* The invite held at sign-in, entered once the account is signed in. */}
-            {import.meta.env.MODE !== "demo" ? <PendingInviteRedeemer /> : null}
+            {import.meta.env.MODE !== "demo" ? (
+              <SilentErrorBoundary name="pending_invite_redeemer">
+                <PendingInviteRedeemer />
+              </SilentErrorBoundary>
+            ) : null}
             {!isWebClientMode() ? (
               <>
                 <BrowserAgentAccessPromptHost />
@@ -3271,17 +3350,48 @@ export function App() {
           </React.Suspense>
           {/* Secondary background overlays & onboarding hosts: mount after first paint settles. */}
           <PostBootIdleOverlays>
-            {(autoReplayOnboarding, onOnboardingMounted) => (
-              <React.Suspense fallback={null}>
-                <OnboardingBootstrap
-                  autoReplay={autoReplayOnboarding}
-                  onReplayListenerReady={onOnboardingMounted}
-                />
-                {!isWebClientMode() && import.meta.env.MODE !== "demo" ? <ClipboardDeeplinkBanner /> : null}
-                {import.meta.env.MODE !== "demo" ? <FoundFeatureToastHost /> : null}
-                {import.meta.env.MODE !== "demo" ? <OnboardingGuidedHelpHosts /> : null}
-                {!isWebClientMode() ? <GitFolderTrustPromptHost /> : null}
-              </React.Suspense>
+            {(replay, idleOnboardingReady, onOnboardingMounted) => (
+              <>
+                {replay === "before-mount" || idleOnboardingReady ? (
+                  replay === "before-mount" ? (
+                    <React.Suspense fallback={null}>
+                      <OnboardingBootstrap
+                        autoReplay
+                        onReplayListenerReady={onOnboardingMounted}
+                      />
+                    </React.Suspense>
+                  ) : (
+                    <SilentErrorBoundary name="onboarding_bootstrap">
+                      <React.Suspense fallback={null}>
+                        <OnboardingBootstrap
+                          autoReplay={false}
+                          onReplayListenerReady={onOnboardingMounted}
+                        />
+                      </React.Suspense>
+                    </SilentErrorBoundary>
+                  )
+                ) : null}
+                {!isWebClientMode() && import.meta.env.MODE !== "demo" ? (
+                  <SilentErrorBoundary name="clipboard_deeplink_banner">
+                    <React.Suspense fallback={null}>
+                      <ClipboardDeeplinkBanner />
+                    </React.Suspense>
+                  </SilentErrorBoundary>
+                ) : null}
+                {import.meta.env.MODE !== "demo" ? (
+                  <SilentErrorBoundary name="found_feature_toasts">
+                    <React.Suspense fallback={null}>
+                      <FoundFeatureToastHost />
+                    </React.Suspense>
+                  </SilentErrorBoundary>
+                ) : null}
+                {import.meta.env.MODE !== "demo" ? <OnboardingGuidedHelpHosts replayRequested={replay !== null} /> : null}
+                {!isWebClientMode() ? (
+                  <React.Suspense fallback={null}>
+                    <GitFolderTrustPromptHost />
+                  </React.Suspense>
+                ) : null}
+              </>
             )}
           </PostBootIdleOverlays>
         </div>

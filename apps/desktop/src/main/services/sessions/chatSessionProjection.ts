@@ -50,6 +50,7 @@ type ChatProjectionServices = {
     getSessionSummary(sessionId: string): Promise<AgentChatSessionSummary | null>;
     /** Whose chat this is when it is never a Work row; null for a Work chat. */
     getHiddenChatMarker(sessionId: string): Promise<HiddenChatMarker | null>;
+    scoutIdOfSession?(marker: HiddenChatMarker): string | null;
     listArchivedWorkingChats?(laneId: string): TerminalSessionSummary[];
     /** Each tracked agent CLI row's latest move to another machine (a chat's rides its summary). */
     getCliCrossMachineMoves?(sessionIds: readonly string[]): Map<string, AgentChatCrossMachineHandoffRecord>;
@@ -195,17 +196,54 @@ export async function readHiddenChatMarker(
   }
 }
 
-/**
- * The marker of the hidden chat that opened this terminal, so a list built from
- * by-id reads leaves the terminal out with its chat. Null for any other one.
- */
+function cliParentId(row: TerminalSessionSummary): string | undefined {
+  return row.tracked && isTrackedAgentCliToolType(row.toolType ?? null)
+    ? row.orchestrationParentSessionId?.trim() || undefined
+    : undefined;
+}
+
+/** CLI-only pages and additional live PTYs may have no chat summaries. Read each missing parent once. */
+export async function withCliParentIdentity(
+  { agentChatService, logger }: Pick<ChatProjectionServices, "agentChatService" | "logger">,
+  rows: TerminalSessionSummary[],
+): Promise<TerminalSessionSummary[]> {
+  if (!agentChatService) return rows;
+  const parents = new Map<string, ReturnType<typeof parentFields>>();
+  for (const row of rows) {
+    const id = cliParentId(row);
+    if (!id || (row.parentIdentityKey && row.parentBotId) || parents.has(id)) continue;
+    const marker = await readHiddenChatMarker(agentChatService, id, logger);
+    parents.set(id, parentFields(marker, agentChatService));
+  }
+  if (!parents.size) return rows;
+  return rows.map((row) => {
+    const id = cliParentId(row);
+    const fields = id ? parents.get(id) : undefined;
+    return fields?.parentIdentityKey || fields?.parentBotId ? { ...row, ...fields } : row;
+  });
+}
+
+function parentFields(parent: HiddenChatMarker | null, service?: ChatProjectionServices["agentChatService"]) {
+  // A project CTO keeps its botless identity marker. Only its children name the registered Scout.
+  const parentBotId = parent && (service?.scoutIdOfSession?.(parent) ?? parent.botId);
+  return {
+    ...(parent?.identityKey ? { parentIdentityKey: parent.identityKey } : {}),
+    ...(parentBotId ? { parentBotId } : {}),
+  };
+}
+
+/** Detail reads (including sync) distinguish a hidden shell owner from a visible CLI's spawn parent. */
 export async function hiddenOwnerMarker(
   agentChatService: ChatProjectionServices["agentChatService"],
-  terminal: Pick<TerminalSessionSummary, "chatSessionId">,
+  terminal: TerminalSessionSummary,
   logger: ChatProjectionServices["logger"],
-): Promise<HiddenChatMarker | null> {
+) {
   const ownerId = terminal.chatSessionId?.trim();
-  return ownerId ? readHiddenChatMarker(agentChatService, ownerId, logger) : null;
+  const parentId = cliParentId(terminal);
+  const owner = ownerId ? await readHiddenChatMarker(agentChatService, ownerId, logger) : null;
+  if (!parentId) return owner;
+  const parent = parentId === ownerId ? owner : await readHiddenChatMarker(agentChatService, parentId, logger);
+  return { ...owner, ...parentFields(parent, agentChatService) };
 }
 
 /**
@@ -344,7 +382,11 @@ export function projectChatSummariesOntoSessions(
   return sessions
     .filter((session) => !hiddenSessionIds.has(session.id))
     .map((session) => {
-      if (!isChatToolType(session.toolType)) return session;
+      if (!isChatToolType(session.toolType)) {
+        const parentId = cliParentId(session);
+        const parent = parentId && identityBySessionId.get(parentId);
+        return parent ? { ...session, ...parentFields(parent) } : session;
+      }
       const chat = chatSummaryBySessionId.get(session.id);
       if (!chat) return fallbackUnprojectedChatSession(session);
       const parent = chat.orchestrationParentSessionId
@@ -805,7 +847,8 @@ async function projectSessionList(
     }
   }
   const projected = projectChatSummariesOntoSessions(sessions, allChats, args.openOnly);
-  const finish = (rows: TerminalSessionSummary[]) => withSessionToolUse(services, withCliCrossMachineMoves(services, rows));
+  const finish = async (rows: TerminalSessionSummary[]) =>
+    withSessionToolUse(services, withCliCrossMachineMoves(services, await withCliParentIdentity(services, rows)));
   if (!args.openOnly) return finish(projected);
   const matches = (row: TerminalSessionSummary) =>
     (!args.status || row.status === args.status)

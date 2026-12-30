@@ -44,11 +44,11 @@ The rules for every tab:
 - Before idle cleanup deletes an unused computer, DAEX pushes its work and saves each chat's fork capsule. The next message continues the chat on a new computer **in the same chat row**. Claude, Codex and OpenCode restore their native sessions; the other 10 providers replay the saved transcript.
 - A lane's chats show a "deleting soon" notice with **Keep it**. A refused wake (out of hours, too many awake, blocked, deleting, over the disk of the plan) shows the server's sentence. A blocked account can still read and export its saved chats.
 - Linear events and webhooks wake an asleep computer that has work for them.
-- Moving a lane or a chat onto DAEX Cloud is not built yet. There is no web push.
+- Before moving a chat, DAEX checks that the target computer can run its model and sign-in. A person can choose another model with a handoff. There is no web push.
 
-**What the account syncs** (to every machine, DAEX Cloud included):
+**What the account syncs**
 
-- One API key store (`provider_api_key`), shown the same for "This computer" and "DAEX Cloud" in Settings > Providers. Qwen on DAEX Cloud uses a DashScope API key.
+- In Settings › Providers, people choose where each API key is available. Saving an OpenAI, Anthropic or Gemini key leaves it off for new Cloud chats. People can enable it per provider or select it for one task. A Cloud Claude or Codex subscription runs in a CLI session. Qwen on DAEX Cloud uses a DashScope API key.
 - Passwords and secrets (the vault). Any agent on any computer can use them. A browser never reads a secret value. Web Passwords says: "Open DAEX desktop or the iPhone to see and change Passwords. Agents on every computer, DAEX Cloud too, still use them."
 - Eligible provider sign-ins (excluding Claude Code and Codex, which sign in per computer).
 - Launch defaults, quick slots and what may always start on DAEX Cloud.

@@ -31,7 +31,7 @@ daex chat models --provider claude --text
 daex harness routes --text                     # every model each harness can reach, and how
 daex harness routes --provider claude --text   # one harness
 daex harness providers --text                  # saved Custom providers, with the flags to launch each
-daex providers status --text                   # sign-in status of all 13 providers
+daex providers status --text                   # sign-in status of all 13 providers: method, saved key, Cloud route
 daex providers accounts list --text            # multi-account logins (Claude and Codex only)
 ```
 
@@ -130,6 +130,13 @@ Without one, subagents run on the chat's model.
 endpoint from a launch. A Custom provider on it in CLI mode is dropped and
 Cursor starts on its own account, with the reason recorded. Cursor holds one
 key at a time in its own store, so it has no key path in either mode.
+
+**A Claude or Codex subscription on DAEX Cloud** runs only as a CLI session
+(`daex new cli --machine cloud --provider <p> --model <id> --prompt "…"`), and
+uses the plan's allowance. A chat there needs a separately authorized API key or
+a configured non-subscription route. Check `cloudWorker` for helpers. The
+`cloudChat` default affects only a person's new interactive chats. A refused key (`invalid_api_key`)
+is not fixed by signing in again. Details: **daex-cloud**, section 2b.
 
 OpenCode's **free** Zen models only answer inside OpenCode, so no other
 harness is offered them. An OpenCode sign-in that is a subscription-only login

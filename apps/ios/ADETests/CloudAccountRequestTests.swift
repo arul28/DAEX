@@ -127,6 +127,18 @@ final class CloudAccountRequestTests: XCTestCase {
         absent: []
       ),
       Case(
+        name: "sign-in: the selected Cloud key travels with its exact revision",
+        path: "/cloud/launches/launch-3/model",
+        answer: #"{"launchId":"launch-3","state":"waiting_for_sign_in"}"#,
+        call: {
+          _ = try await $0.switchLaunchModel("launch-3", provider: "codex", modelId: "openai/gpt-6-luna",
+            expectedCloudKeyVersion: CloudKeyVersion("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+        },
+        expected: ["provider": "codex", "modelId": "openai/gpt-6-luna", "credentialId": "default",
+                   "expectedCloudKeyVersion": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+        absent: ["apiKey", "token"]
+      ),
+      Case(
         name: "sign-in: start with the free model instead",
         path: "/cloud/launches/launch-3/free-model",
         answer: #"{"launchId":"launch-3","state":"waiting_for_sign_in"}"#,
@@ -585,21 +597,6 @@ extension CloudAccountRequestTests {
     XCTAssertEqual(URLComponents(url: held, resolvingAgainstBaseURL: false)?.queryItems, [
       URLQueryItem(name: "codexTerminal", value: "1"), URLQueryItem(name: "antigravityRemote", value: "1"),
     ])
-  }
-
-  /// The server's `needsPastedCode` decides the code field; only a server that
-  /// doesn't say falls back to the kind. The flag going off is the same attempt.
-  func testASignInTakesACodeOnlyWhileTheServerAsksForOne() throws {
-    func signIn(_ extra: String) throws -> CloudLaunchSignIn {
-      try JSONDecoder().decode(CloudLaunchSignIn.self, from: Data(#"{"provider":"antigravity","jobId":"a_1"\#(extra)}"#.utf8))
-    }
-    let asks = try signIn(#","kind":"url_paste","needsPastedCode":true"#)
-    let taken = try signIn(#","kind":"url_paste","needsPastedCode":false"#)
-    XCTAssertTrue(asks.needsPastedCode)
-    XCTAssertFalse(taken.needsPastedCode)
-    XCTAssertEqual(asks.attemptIdentity, taken.attemptIdentity)
-    XCTAssertTrue(try signIn(#","kind":"url_paste""#).needsPastedCode)
-    XCTAssertFalse(try signIn(#","kind":"device""#).needsPastedCode)
   }
 }
 

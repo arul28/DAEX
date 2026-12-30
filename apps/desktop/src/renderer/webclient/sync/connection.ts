@@ -622,6 +622,11 @@ export class SyncConnection {
     return this.shouldReconnect;
   }
 
+  /** Moves on every `disconnect()`, which `connect()` also runs. A dropped link that dials again keeps it. */
+  getOperationGeneration(): number {
+    return this.operationGeneration;
+  }
+
   getHelloOk(): SyncHelloOkPayload | null {
     return this.latestHello;
   }
@@ -1334,7 +1339,7 @@ export class SyncConnection {
 
       socket.onerror = () => {
         if (won || attemptSettled || cancelled) return;
-        failAttempt(new Error(`WebSocket failed for ${endpoint}.`), "WebSocket error");
+        failAttempt(markExpected(new Error(`WebSocket failed for ${endpoint}.`), "network"), "WebSocket error");
       };
 
       socket.onclose = (event) => {

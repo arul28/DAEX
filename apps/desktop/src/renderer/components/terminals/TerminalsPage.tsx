@@ -21,6 +21,8 @@ import type { PaneSplit } from "../ui/PaneTilingLayout";
 import { useWorkSessions } from "./useWorkSessions";
 import { useChatLaunchCliDriver } from "./useChatLaunchCliDriver";
 import { isActiveBindingPin } from "../../lib/chatMachineRouting";
+import { isWebClientMode } from "../../lib/webClientMode";
+import { noteLeftWorkSurface } from "../../webclient/adapter/infra/bootPriority";
 import { resolveLaneMenuForRow, SessionListPane } from "./SessionListPane";
 import { WorkGroupEditDialog } from "./WorkGroupUi";
 import { collectWorkGroups, type SessionWorkGroup } from "../../../shared/workGroups";
@@ -245,6 +247,19 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
 }) {
   const work = useWorkSessions({ active, scoutOpen });
   const workContentActive = active && !scoutOpen;
+  // Notify the web boot gate when leaving Work content (inactive, Scout open,
+  // or unmount), regardless of whether Work renders list, board, or focus-grid
+  // mode (board and focus-grid omit WorkViewArea). `noteLeftWorkSurface()`
+  // checks `!opensOnChat()`, so Work->Work, Work->?sessionId=, Work->/open?type=
+  // chat|session, and project-tab switches onto Work never open the gate early.
+  useEffect(() => {
+    if (!workContentActive && isWebClientMode()) {
+      noteLeftWorkSurface();
+    }
+    return () => {
+      if (isWebClientMode()) noteLeftWorkSurface();
+    };
+  }, [workContentActive]);
   const regularViewRef = useRef<HTMLDivElement>(null);
   const scoutViewRef = useRef<HTMLDivElement>(null);
   useParkedSurfaceFocus(regularViewRef, scoutOpen);
@@ -975,12 +990,46 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
     },
   );
 
+  const finalizeDeletedChatUi = useCallback(
+    async (
+      session: TerminalSessionSummary,
+      pin: OpenProjectBinding | null,
+      recoverable: boolean,
+      takeBack?: () => Promise<boolean>,
+    ) => {
+      const label = (session.goal ?? session.title).trim() || "this chat";
+      invalidateSessionListCache();
+      if (pin) {
+        cancelCrossMachineOptimisticChatSession(pin, session.id);
+      }
+      clearAgentChatSessionViewCacheForSessions([session.id]);
+      releaseRetainedChatSession(session.id);
+      work.removeSessionFromList(session.id);
+      work.closeTab(session.id);
+      setContextMenu((current) => (current?.session.id === session.id ? null : current));
+      setInfoPopover((current) => (current?.session.id === session.id ? null : current));
+      showDeletedChatToast(session, label, pin ?? null, recoverable, takeBack);
+      if (recoverable) noteTipMoment("deleted-chat");
+      await work.refresh({ showLoading: false, force: true }).catch((refreshErr: unknown) => {
+        console.error("[TerminalsPage] refresh after delete failed", { sessionId: session.id, refreshErr });
+      });
+    },
+    [showDeletedChatToast, work],
+  );
+
+  const finalizeReconciledLeadDelete = useCallback(
+    async (session: TerminalSessionSummary, runtimePin: OpenProjectBinding | null) => {
+      await finalizeDeletedChatUi(session, runtimePin ?? resolveSessionRuntimePin(session), true);
+    },
+    [finalizeDeletedChatUi, resolveSessionRuntimePin],
+  );
+
   /** Deletes a chat the person already agreed to delete. Throws when it could not: the caller says so. */
   const executeDeleteChatConfirmed = useCallback(
     async (
       session: TerminalSessionSummary,
       runtimePin?: OpenProjectBinding | null,
-      options: { keepSubagents?: boolean } = {},
+      options: { keepSubagents?: boolean; allowAtRest?: boolean; beforeRetry?: () => Promise<void | "proceed" | "already_deleted"> } = {},
     ) => {
       const label = (session.goal ?? session.title).trim() || "this chat";
       // A caller supplies a binding only when the row was rendered under a
@@ -1008,25 +1057,12 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
         const result = await deleteChatOrThrow(session.id, pin, {
           permanent: cloudComputerGone(pin),
           keepSubagents: options.keepSubagents,
+          allowAtRest: options.allowAtRest,
+          beforeRetry: options.beforeRetry,
         });
-        invalidateSessionListCache();
-        if (pin) {
-          cancelCrossMachineOptimisticChatSession(pin, session.id);
-        }
-        clearAgentChatSessionViewCacheForSessions([session.id]);
-        releaseRetainedChatSession(session.id);
-        work.removeSessionFromList(session.id);
-        work.closeTab(session.id);
-        closeMenus();
         // An older machine returns nothing: keep its Undo.
         const recoverable = result?.recoverable !== false;
-        showDeletedChatToast(session, label, pin ?? null, recoverable, result?.takeBack);
-        if (recoverable) noteTipMoment("deleted-chat");
-        // Refresh is post-delete housekeeping; a failure here must not be
-        // reported as "Delete failed" because the delete itself succeeded.
-        await work.refresh({ showLoading: false, force: true }).catch((refreshErr: unknown) => {
-          console.error("[TerminalsPage] refresh after delete failed", { sessionId: session.id, refreshErr });
-        });
+        await finalizeDeletedChatUi(session, pin ?? null, recoverable, result?.takeBack);
       } catch (err: unknown) {
         console.error("[TerminalsPage] delete chat failed", { sessionId: session.id, err });
         throw err;
@@ -1034,7 +1070,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
         setDeletingSessionId((current) => (current === session.id ? null : current));
       }
     },
-    [resolveSessionRuntimePin, setSessionActionError, showDeletedChatToast, work],
+    [finalizeDeletedChatUi, resolveSessionRuntimePin, setSessionActionError, showDeletedChatToast, work],
   );
 
   const handleDeleteChat = useCallback(
@@ -1074,6 +1110,9 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
     },
     [executeDeleteChatConfirmed, resolveSessionRuntimePin, setSessionActionError],
   );
+
+  const liveLeadLocalStateRef = useRef({ lanes: sortedLanes, sessions: work.listSessions });
+  liveLeadLocalStateRef.current = { lanes: sortedLanes, sessions: work.listSessions };
 
   const leadActions = useLeadActions({
     listSessions: work.listSessions,
@@ -1793,6 +1832,16 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       });
     });
   });
+  // Explicit draft requests inside WorkViewArea (early typing, StartModeSwitch,
+  // Switch-to-CLI click) supersede any in-flight hydration focus on web while
+  // keeping automatic CLI fallback and desktop behavior untouched.
+  const workViewShowDraftKind = useLatestCallback((...args: Parameters<typeof work.showDraftKind>) => {
+    if (isWebClientMode() && !args[1]?.automatic) {
+      pendingSessionFocusRef.current = null;
+      dropPendingGridReveal();
+    }
+    return work.showDraftKind(...args);
+  });
   // The handlers passed here are `useLatestCallback`s. Most of them read
   // `work`, which changes identity whenever any session state moves; as
   // `useCallback`s they broke this memo and re-rendered the whole Work view,
@@ -1819,7 +1868,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
         onOpenExistingImportedSession={work.openExistingImportedSession}
         onDraftLaneChange={work.setDraftLaneId}
         onDraftMachineChange={work.setDraftMachineId}
-        onShowDraftKind={work.showDraftKind}
+        onShowDraftKind={workViewShowDraftKind}
         closingPtyIds={work.closingPtyIds}
         onContextMenu={handleContextMenu}
         onContinueCliSession={handleContinueCliSession}
@@ -1856,7 +1905,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       draftContextTargetId,
       work.setDraftLaneId,
       work.setDraftMachineId,
-      work.showDraftKind,
+      workViewShowDraftKind,
       work.setActiveItemId,
       work.closeTab,
       work.launchPtySession,
@@ -1996,11 +2045,21 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
   const listShowDraftKind = useLatestCallback((...args: Parameters<typeof work.showDraftKind>) => {
     setLeadDraftMode(projectStateKey, false);
     clearLaneShareWorkSelection();
+    if (isWebClientMode() && !args[1]?.automatic) {
+      pendingSessionFocusRef.current = null;
+      dropPendingGridReveal();
+      if (work.workViewMode === "board") work.setWorkViewMode("list");
+    }
     if (work.workFocusGrid) work.setWorkFocusGrid(false);
     return work.showDraftKind(...args);
   });
   const listNewLead = useLatestCallback(() => {
     clearLaneShareWorkSelection();
+    if (isWebClientMode()) {
+      pendingSessionFocusRef.current = null;
+      dropPendingGridReveal();
+      if (work.workViewMode === "board") work.setWorkViewMode("list");
+    }
     if (work.workFocusGrid) work.setWorkFocusGrid(false);
     setLeadDraftMode(projectStateKey, true);
     work.showDraftKind("chat");
@@ -2505,8 +2564,10 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
           binding={leadActions.deleteTarget.binding}
           localSessions={work.listSessions}
           localLanes={sortedLanes}
+          getLocalState={() => liveLeadLocalStateRef.current}
           onClose={leadActions.closeDelete}
           onDeleteLeadChat={executeDeleteChatConfirmed}
+          onLeadReconciledDeleted={finalizeReconciledLeadDelete}
         />
       ) : null}
 

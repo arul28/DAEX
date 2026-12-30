@@ -1,3 +1,4 @@
+import type { CloudKeyStatus } from "../../lib/readCloudKeys";
 import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps } from "react";
 import { describeMachineUpdatingDetail, type MachineUpdatingVerdict } from "../../../shared/machineUpdating";
 import { machineUpdatingVerdictForTargetNow } from "../remoteTargets/useMachineUpdatingState";
@@ -237,6 +238,9 @@ import {
   rememberAttachmentMachine,
   rememberDraftAttachmentSource,
 } from "./draftAttachmentSources";
+import { isPortableDraftAttachment } from "./draftAttachmentTransfer";
+import { personalAttachmentMachineId } from "../personalChats/personalAttachmentMachine";
+import { onAccountScopeChange } from "../../state/accountScopedStorage";
 import {
   holdAttachmentBytes,
   isHeldAttachmentPath,
@@ -352,6 +356,14 @@ import { countCommentsForNextSend } from "./threadCommentsSend";
 import { PaneTooltip } from "../ui/PaneTooltip";
 import { SmartTooltip } from "../ui/SmartTooltip";
 import { ViewportOverlayPortal } from "../ui/ViewportOverlayHost";
+import { useProjectPageShown } from "../../lib/projectPageShown";
+import { useAccountOwnedDropEpoch } from "../../state/accountOwnedCaches";
+import {
+  accountReadStamp,
+  isAccountReadCurrent,
+  useAccountScope,
+  type AccountReadStamp,
+} from "../../state/accountScopedStorage";
 import { VoiceDictationButton } from "./VoiceDictationButton";
 import { DictationDune } from "../ui/dictation-dune";
 import { openChatInWork } from "../../lib/workSessionRequests";
@@ -387,6 +399,7 @@ import { useAgentToolPrefetch } from "../../hooks/useAgentToolPrefetch";
 import { useVoiceModelInstalled } from "../../hooks/useVoiceModelInstalled";
 import {
   ComposerDrafts,
+  isDraftOperationSupersededError,
   type ComposerDraftsHandle,
 } from "./ComposerDrafts";
 import {
@@ -394,6 +407,12 @@ import {
   type DraftScheduleConfig,
   type DraftScheduleTargets,
 } from "./DraftSchedulePopover";
+import {
+  draftVersionGuard,
+  formatDraftActionError,
+  rescheduleDraftWithGuards,
+  type DraftVersionGuard,
+} from "./draftUpdateGuard";
 import { settingsRouteFor } from "../settings/settingsManifest";
 import { isPromptSearchShortcut, type AgentChatPromptHistoryEntry } from "./chatPromptHistory";
 import { PromptHistorySearch } from "./PromptHistorySearch";
@@ -437,7 +456,7 @@ import {
 } from "../../lib/nativeLaunchControls";
 import { devinChatPermissionMode, type PiPermissionMode } from "../../../shared/modelPermissions";
 import { isAttachmentConnectionError } from "../../lib/attachmentRetry";
-import { chatApiPin, requireChatPin, withChatPin } from "./chatMachinePin";
+import { chatApiPin, chatAttachmentPin, requireChatPin, withChatPin } from "./chatMachinePin";
 
 /** The Devin modes a parallel slot's OpenCode word carries without loss. */
 const DEVIN_PARALLEL_SLOT_MODES: ReadonlySet<AgentChatDevinPermissionMode> = new Set(["plan", "accept-edits", "bypass"]);
@@ -1409,9 +1428,10 @@ function ComposerIdleSendButton({
   launchBlockedReason?: string | null;
 }) {
   const { caretRef, menuOpen, setMenuOpen } = useComposerSplitMenu("[data-idle-send-menu]");
+  const idleSendMenuRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
     if (!menuOpen) return;
-    const first = document.querySelector<HTMLElement>("[data-idle-send-menu]")
+    const first = idleSendMenuRef.current
       ?.querySelector<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')
       ?? null;
     (first ?? caretRef.current)?.focus();
@@ -1503,6 +1523,7 @@ function ComposerIdleSendButton({
         ? (
           <ViewportOverlayPortal layer="popover">
             <ComposerFixedMenu
+              menuRef={idleSendMenuRef}
               data-idle-send-menu
               role="menu"
               aria-label="Send options"
@@ -1606,9 +1627,10 @@ function ComposerOverflowMenu({
   // at the prompt box edge and simply cannot be read. Every other composer
   // popover portals to the body for this reason; this one now does too.
   const { caretRef, menuOpen: open, setMenuOpen: setOpen } = useComposerSplitMenu("[data-composer-overflow-menu]");
+  const overflowMenuRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
     if (!open) return;
-    const menu = document.querySelector<HTMLElement>("[data-composer-overflow-menu]");
+    const menu = overflowMenuRef.current;
     const preferred = menu?.querySelector<HTMLButtonElement>(
       '[role="menuitemcheckbox"][aria-checked="true"]:not(:disabled)',
     );
@@ -1703,6 +1725,7 @@ function ComposerOverflowMenu({
         ? (
           <ViewportOverlayPortal layer="popover">
             <ComposerFixedMenu
+              menuRef={overflowMenuRef}
               data-composer-overflow-menu
               role="menu"
               aria-label="More composer controls"
@@ -2073,10 +2096,15 @@ function ActiveTurnSendIcon({ mode, size = 14 }: { mode: ActiveTurnSendMode; siz
 }
 
 function useComposerSplitMenu(menuSelector: string) {
+  const pageShown = useProjectPageShown();
   const [menuOpen, setMenuOpen] = useState(false);
   const caretRef = useRef<HTMLButtonElement | null>(null);
   useEffect(() => {
-    if (!menuOpen) return;
+    if (!pageShown) setMenuOpen(false);
+  }, [pageShown]);
+  const visibleMenuOpen = pageShown && menuOpen;
+  useEffect(() => {
+    if (!visibleMenuOpen) return;
     const handleDown = (event: MouseEvent) => {
       const target = event.target as Element | null;
       if (caretRef.current?.contains(target as Node)) return;
@@ -2092,8 +2120,8 @@ function useComposerSplitMenu(menuSelector: string) {
       window.removeEventListener("mousedown", handleDown);
       window.removeEventListener("keydown", handleKey);
     };
-  }, [menuOpen, menuSelector]);
-  return { caretRef, menuOpen, setMenuOpen };
+  }, [menuSelector, visibleMenuOpen]);
+  return { caretRef, menuOpen: visibleMenuOpen, setMenuOpen };
 }
 
 /** A composer menu whose top edge would land closer than this to the window's top opens below its anchor instead. */
@@ -2111,8 +2139,21 @@ const COMPOSER_MENU_GAP = 8;
  * `PermissionModePicker` and `AnchoredMenu` do, so a box low in a DAEX window
  * keeps its menus above and a menu flipped below goes back once there is room.
  */
-function ComposerFixedMenu({ anchor, style, children, ...rest }: React.HTMLAttributes<HTMLDivElement> & { anchor: HTMLElement }) {
-  const menuRef = useRef<HTMLDivElement | null>(null);
+function ComposerFixedMenu({
+  anchor,
+  menuRef: externalMenuRef,
+  style,
+  children,
+  ...rest
+}: React.HTMLAttributes<HTMLDivElement> & {
+  anchor: HTMLElement;
+  menuRef?: React.MutableRefObject<HTMLDivElement | null>;
+}) {
+  const internalMenuRef = useRef<HTMLDivElement | null>(null);
+  const setMenuNode = useCallback((node: HTMLDivElement | null) => {
+    internalMenuRef.current = node;
+    if (externalMenuRef) externalMenuRef.current = node;
+  }, [externalMenuRef]);
   const [below, setBelow] = useState(false);
   const [placement, setPlacement] = useState(0);
   useEffect(() => {
@@ -2123,7 +2164,7 @@ function ComposerFixedMenu({ anchor, style, children, ...rest }: React.HTMLAttri
   // At each placement (its content drawn again, a resize) the anchor and the
   // menu's height are read where they are now.
   useLayoutEffect(() => {
-    const menu = menuRef.current;
+    const menu = internalMenuRef.current;
     if (!menu) return;
     const rect = anchor.getBoundingClientRect();
     const topIfAbove = rect.top - COMPOSER_MENU_GAP - menu.getBoundingClientRect().height;
@@ -2131,7 +2172,7 @@ function ComposerFixedMenu({ anchor, style, children, ...rest }: React.HTMLAttri
   }, [anchor, children, placement]);
   return (
     <div
-      ref={menuRef}
+      ref={setMenuNode}
       {...rest}
       style={{
         ...fixedMenuAboveAnchorStyle(anchor.getBoundingClientRect(), { width: COMPOSER_COMPACT_MENU_WIDTH, align: "end", gap: COMPOSER_MENU_GAP, below }),
@@ -2615,6 +2656,7 @@ function AgentChatComposerImpl({
   layoutVariant = "standard",
   composerMaxHeightPx = null,
   isActive = false,
+  isVisible = true,
   shouldAutofocus = isActive,
   caretToEndRequest = 0,
   focusRequest = 0,
@@ -2685,12 +2727,14 @@ function AgentChatComposerImpl({
   modelRuntimePin = null,
   catalogScopeKey,
   attachmentPersistenceUnavailableReason = null,
-  attachmentTransferPending = false,
+  attachmentTransferPaths = null,
+  draftAttachmentOwner,
   onUseThisComputer,
   contextAttachments = [],
   allowAttachmentOnlySubmit = false,
   pinnedLinearIssue = null,
   pendingInput,
+  rejectedCloudKey,
   timedOutInput,
   timedOutError,
   onRetryTimedOut,
@@ -2797,7 +2841,11 @@ function AgentChatComposerImpl({
   onOpenAiSettings,
   aboveComposerSlot,
   cloudChatMode = false,
-  cloudCodexKeySaved = false,
+  cloudKeyScope,
+  cloudClaudeKeyStatus = "unknown",
+  cloudCodexKeyStatus = "unknown",
+  cloudClaudeKeyDefault = false,
+  cloudCodexKeyDefault = false,
   sendBlockedReason = null,
   onSendBlocked,
   sendBlockExempt,
@@ -2855,6 +2903,8 @@ function AgentChatComposerImpl({
   layoutVariant?: "standard" | "grid-tile";
   composerMaxHeightPx?: number | null;
   isActive?: boolean;
+  /** False while this composer is parked behind another project or open chat. */
+  isVisible?: boolean;
   shouldAutofocus?: boolean;
   /**
    * Bumped when something outside the composer adds to the draft for the user
@@ -3027,13 +3077,16 @@ function AgentChatComposerImpl({
   catalogScopeKey?: string;
   /** Fail-closed reason shown when the selected runtime cannot own new attachments. */
   attachmentPersistenceUnavailableReason?: string | null;
-  attachmentTransferPending?: boolean;
+  attachmentTransferPaths?: ReadonlySet<string> | null;
+  /** Undefined outside machine-switchable drafts, null while the file owner is unknown. */
+  draftAttachmentOwner?: OpenProjectBinding | null;
   /** Clears an unavailable draft machine without changing the project tab. */
   onUseThisComputer?: () => void;
   contextAttachments?: AgentChatContextAttachment[];
   allowAttachmentOnlySubmit?: boolean;
   pinnedLinearIssue?: LaneLinearIssue | null;
   pendingInput: PendingInputRequest | null;
+  rejectedCloudKey?: boolean;
   /**
    * Every blocking card waiting in this chat, in order. With more than one,
    * the composer lists them (who asks, what) and `onSelectPendingInput` opens
@@ -3172,7 +3225,7 @@ function AgentChatComposerImpl({
   ) => void | Promise<boolean>;
   onImplementPlanInNewChat?: () => void;
   planHandoffResponding?: boolean;
-  onAddAttachment: (attachment: AgentChatFileRef) => void;
+  onAddAttachment: (attachment: AgentChatFileRef) => boolean | void;
   /** Register this composer's attachment pipeline with its larger chat shell. */
   onRegisterDropTarget?: (target: AgentChatAttachmentDropTarget | null) => void;
   onRemoveAttachment: (path: string) => void;
@@ -3259,7 +3312,11 @@ function AgentChatComposerImpl({
    */
   aboveComposerSlot?: React.ReactNode;
   cloudChatMode?: boolean;
-  cloudCodexKeySaved?: boolean;
+  cloudKeyScope?: string;
+  cloudClaudeKeyStatus?: CloudKeyStatus;
+  cloudCodexKeyStatus?: CloudKeyStatus;
+  cloudClaudeKeyDefault?: boolean;
+  cloudCodexKeyDefault?: boolean;
   /**
    * Send is off for this reason (the target can't take the message now, e.g.
    * its provider is not signed in). The typed text stays; Enter does nothing
@@ -3394,11 +3451,31 @@ function AgentChatComposerImpl({
   const cursorCloudSessionActive = (cloudModeActive || cursorRuntime === "cloud") && cloudLaunch?.provider !== "devin";
   const draftsRef = useRef<ComposerDraftsHandle>(null);
   const draftsButtonEnabled = useRootAppStore((state) => state.draftsButtonEnabled);
-  const [scheduleRequest, setScheduleRequest] = useState<
-    { mode: "composer" } | { mode: "draft"; entry: DraftEntry } | null
-  >(null);
+  type ScheduleOwner = {
+    sessionId: string | null;
+    draftScopeKey: string | null;
+    laneId: string | null;
+    bindingKey: string | null;
+    accountStamp: AccountReadStamp;
+  };
+  type PendingScheduleRequest = (
+    | { mode: "composer" }
+    | { mode: "draft"; entry: DraftEntry; expectedVersion: DraftVersionGuard }
+  ) & {
+    owner: ScheduleOwner;
+    targets: DraftScheduleTargets;
+    config: DraftScheduleConfig;
+    binding: OpenProjectBinding | null;
+  };
+  const [scheduleRequest, setScheduleRequest] = useState<PendingScheduleRequest | null>(null);
   const [scheduleBusy, setScheduleBusy] = useState(false);
   const [scheduleError, setScheduleError] = useState<string | null>(null);
+  // Bounded per-owner map so a late schedule failure on Owner A is preserved
+  // even if Owner B later fails, and never leaks across owners or accounts.
+  const [deferredScheduleFailures, setDeferredScheduleFailures] = useState<
+    Record<string, { owner: ScheduleOwner; message: string }>
+  >({});
+  const scheduleRequestIdRef = useRef(0);
   const [attachmentPickerOpen, setAttachmentPickerOpen] = useState(false);
   const [attachmentQuery, setAttachmentQuery] = useState("");
   const [attachmentBusy, setAttachmentBusy] = useState(false);
@@ -3455,6 +3532,7 @@ function AgentChatComposerImpl({
   // send created is the same chat, so that is not a switch. Opening another
   // chat from the draft is one: the draft's upload must not land there.
   const attachmentSessionRef = useRef(sessionId ?? null);
+  const attachmentDraftKeyRef = useRef(dictationDraftKey);
   const attachmentSessionEpochRef = useRef(0);
   // Set when this draft hands its text to a send that opens a new chat; the
   // next session the composer shows is then that chat.
@@ -3464,12 +3542,13 @@ function AgentChatComposerImpl({
   // below. A commit and its layout effects run in one task, so an upload that
   // settles right after a switch already sees the new epoch.
   useLayoutEffect(() => {
-    if ((sessionId ?? null) === attachmentSessionRef.current) return;
+    if ((sessionId ?? null) === attachmentSessionRef.current && dictationDraftKey === attachmentDraftKeyRef.current) return;
     const draftBecameItsChat = attachmentSessionRef.current === null && draftSendOpensSessionRef.current;
     if (!draftBecameItsChat) attachmentSessionEpochRef.current += 1;
     draftSendOpensSessionRef.current = false;
     attachmentSessionRef.current = sessionId ?? null;
-  }, [sessionId]);
+    attachmentDraftKeyRef.current = dictationDraftKey;
+  }, [dictationDraftKey, sessionId]);
   const handledAttachmentSessionEpochRef = useRef(0);
   // An upload still out when the composer goes away belongs to nothing on
   // screen: the bump makes it drop its result instead of reaching the pane.
@@ -3498,12 +3577,26 @@ function AgentChatComposerImpl({
   } | null>(null);
   // Hover peek for an image chip: the tray's preview when it has one, else one
   // read through the machine that owns the attachment.
-  const peekAttachment = attachmentChipPeek
+  // Old personal drafts saved a project pin instead of a file owner. Even a
+  // thumbnail would read a guessed path on whichever machine is selected now.
+  const unverifiedPaths = useMemo(() => {
+    if (chatPaneScope?.kind !== "personal" || sessionId || personalAttachmentMachineId(draftAttachmentOwner)) return null;
+    return new Set(attachments.filter((file) => !isPortableDraftAttachment(file)).map((file) => file.path));
+  }, [attachments, chatPaneScope?.kind, draftAttachmentOwner, sessionId]);
+  const peekAttachment = attachmentChipPeek && !unverifiedPaths?.has(attachmentChipPeek.path)
     ? attachments.find((entry) => entry.path === attachmentChipPeek.path && isImageAttachmentRef(entry)) ?? null
     : null;
+  const previewOwner = useCallback((path: string) => {
+    const saved = attachmentMachine(path);
+    if (saved || !draftAttachmentOwner) return saved;
+    // After a reload only the draft owner survives. Relative project
+    // references still resolve on the selected machine.
+    const file = attachments.find((entry) => entry.path === path);
+    return file && !isPortableDraftAttachment(file) ? draftAttachmentOwner : null;
+  }, [attachments, draftAttachmentOwner]);
   const peekThumbnail = useAttachmentThumbnail(
     peekAttachment,
-    (peekAttachment && attachmentMachine(peekAttachment.path)) ?? composerMachineBinding ?? null,
+    (peekAttachment && previewOwner(peekAttachment.path)) ?? composerMachineBinding,
     peekAttachment ? imagePreviewUrls[peekAttachment.path] ?? null : null,
   );
 
@@ -3737,7 +3830,65 @@ function AgentChatComposerImpl({
 
   const attachmentInputRef = useRef<HTMLInputElement | null>(null);
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
+  const composerPageShown = useProjectPageShown();
+  const composerVisible = composerPageShown && isVisible;
+  const composerVisibleRef = useRef(composerVisible);
+  composerVisibleRef.current = composerVisible;
+  const currentAccountScope = useAccountScope();
+  // Global account-drop counter (same for local & remote bindings, so
+  // switching local <-> remote on the same account never drops pending state).
+  const globalAccountDropEpoch = useAccountOwnedDropEpoch(true);
+  const currentScheduleOwner = useMemo((): ScheduleOwner => ({
+    sessionId: sessionId ?? null,
+    draftScopeKey: dictationDraftKey ?? null,
+    laneId: scheduledSendContext?.laneId ?? null,
+    bindingKey: composerMachineBinding?.key ?? null,
+    accountStamp: accountReadStamp(),
+    // Re-snapshot `accountReadStamp()` whenever account scope moves.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }), [composerMachineBinding?.key, currentAccountScope, dictationDraftKey, globalAccountDropEpoch, scheduledSendContext?.laneId, sessionId]);
+  const latestScheduleOwnerRef = useRef<ScheduleOwner>(currentScheduleOwner);
+  latestScheduleOwnerRef.current = currentScheduleOwner;
+  const scheduleOwnerKey = (owner: Pick<ScheduleOwner, "bindingKey" | "sessionId" | "draftScopeKey" | "laneId">): string => (
+    `${owner.bindingKey ?? ""}\0${owner.sessionId ?? ""}\0${owner.draftScopeKey ?? ""}\0${owner.laneId ?? ""}`
+  );
+  const sameScheduleOwner = (a: ScheduleOwner, b: ScheduleOwner): boolean => (
+    a.sessionId === b.sessionId
+    && a.draftScopeKey === b.draftScopeKey
+    && a.laneId === b.laneId
+    && a.bindingKey === b.bindingKey
+    && isAccountReadCurrent(a.accountStamp)
+    && isAccountReadCurrent(b.accountStamp)
+  );
+  const currentOwnerScheduleKey = scheduleOwnerKey(currentScheduleOwner);
+  const currentDeferredScheduleFailure = (() => {
+    const candidate = deferredScheduleFailures[currentOwnerScheduleKey];
+    if (!candidate) return null;
+    if (!sameScheduleOwner(candidate.owner, currentScheduleOwner)) return null;
+    return candidate;
+  })();
+  const setDeferredScheduleFailureForOwner = useCallback((owner: ScheduleOwner, message: string | null) => {
+    const key = scheduleOwnerKey(owner);
+    setDeferredScheduleFailures((prev) => {
+      if (message === null) {
+        if (!(key in prev)) return prev;
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      }
+      const next = { ...prev };
+      delete next[key];
+      next[key] = { owner, message };
+      const keys = Object.keys(next);
+      while (keys.length > 16) {
+        const oldest = keys.shift();
+        if (oldest !== undefined) delete next[oldest];
+      }
+      return next;
+    });
+  }, []);
   const attachmentTrayRef = useRef<HTMLDivElement | null>(null);
+  const composerFooterRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const richEditorRef = useRef<HTMLDivElement | null>(null);
   // Closes on every draft change; a plain `useState` rendered the composer a
@@ -3746,6 +3897,41 @@ function AgentChatComposerImpl({
   useEffect(() => {
     setMachineChipPopover(null);
   }, [draft, setMachineChipPopover]);
+  // Dismiss body-portaled transient popovers when parked OR when composer
+  // ownership changes (e.g. A -> B in the reused single-session composer, lane,
+  // draft scope, machine binding, or account), preserving the composer draft.
+  useEffect(() => {
+    if (!composerVisible) {
+      scheduleRequestIdRef.current += 1;
+      setScheduleRequest(null);
+      setScheduleBusy(false);
+      setScheduleError(null);
+      setAttachmentPickerOpen(false);
+      setMachineChipPopover(null);
+      return;
+    }
+    if (scheduleRequest && !sameScheduleOwner(scheduleRequest.owner, currentScheduleOwner)) {
+      scheduleRequestIdRef.current += 1;
+      setScheduleRequest(null);
+      setScheduleBusy(false);
+      setScheduleError(null);
+    }
+  }, [composerVisible, currentScheduleOwner, scheduleRequest, setMachineChipPopover]);
+  // Drop any retained deferred schedule failures whose account ownership ended.
+  useEffect(() => {
+    setDeferredScheduleFailures((prev) => {
+      let changed = false;
+      const next: Record<string, { owner: ScheduleOwner; message: string }> = {};
+      for (const [key, entry] of Object.entries(prev)) {
+        if (isAccountReadCurrent(entry.owner.accountStamp)) {
+          next[key] = entry;
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [currentAccountScope, globalAccountDropEpoch]);
   const richSelectionRef = useRef<Range | null>(null);
   const richInitializedRef = useRef(false);
   // Which DOM node the editor was last seeded into. The editor has two homes —
@@ -3826,7 +4012,7 @@ function AgentChatComposerImpl({
   // wakes a sleeping cloud computer or hangs 30 s waiting on a dropped link.
   const holdWritesOnDevice = holdFilesOnDevice
     || ((chatRuntimeScope.machineRests || (chatRuntimeScope.binding?.kind === "remote" && !chatRuntimeScope.online)) && Boolean(sessionId));
-  const attachmentMachineBinding = composerMachineBinding ?? (projectChatPane ? chatRuntimeScope.binding : null);
+  const attachmentMachineBinding = chatPaneScope?.attachmentBinding ?? composerMachineBinding ?? (projectChatPane ? chatRuntimeScope.binding : null);
   const latestComposerMachineBindingRef = useRef(attachmentMachineBinding);
   latestComposerMachineBindingRef.current = attachmentMachineBinding;
   // No machine at all is a link that dropped, not a move: the upload goes on to
@@ -3834,6 +4020,9 @@ function AgentChatComposerImpl({
   // as a move, a short reconnect took the picture out of the box.
   const attachmentMachineMoved = (startedOn: OpenProjectBinding | null | undefined) => {
     const current = latestComposerMachineBindingRef.current;
+    // An idle personal draft stays mounted. Its upload finishes through the
+    // original adapter, and the pane moves that path with the other files.
+    if (chatPaneScope?.kind === "personal" && !sessionId && chatPaneScope.attachmentBinding) return false;
     return current != null && current.key !== startedOn?.key;
   };
   // Read when an attachment fails: "<machine> is updating" instead of "the
@@ -4160,6 +4349,12 @@ function AgentChatComposerImpl({
   // is not a question, or an external `inputLockMessage` — letting files be
   // staged into a composer that refuses text and sending, to ride some later
   // turn the user never connected them to.
+  const attachmentTransferPending = Boolean(attachmentTransferPaths);
+  // Save, history stash and scheduling read images through the selected machine.
+  // Its binding can change a render before the transfer starts.
+  const draftImageSaveBlocked = attachments.some((file) => file.type === "image" && !isPortableDraftAttachment(file))
+    && (attachmentTransferPending || Boolean(attachmentPersistenceUnavailableReason)
+      || (draftAttachmentOwner !== undefined && (!draftAttachmentOwner || draftAttachmentOwner.key !== composerMachineBinding?.key)));
   const canAttach = !attachmentTransferPending && !attachmentPersistenceUnavailableReason
     && !composerInputLocked
     && (!parallelChatMode || attachmentSlotsUsed < PARALLEL_CHAT_MAX_ATTACHMENTS);
@@ -4169,7 +4364,7 @@ function AgentChatComposerImpl({
   useLayoutEffect(() => {
     const scope = uploadScopeRef;
     return () => { scope.current += 1; };
-  }, [sessionId, sessionLaneId, draftStore, agentChatApi, attachmentMachineBinding?.key]);
+  }, [sessionId, sessionLaneId, dictationDraftKey, draftStore, agentChatApi, attachmentMachineBinding?.key]);
   const canRetryUpload = useLatestCallback((scope: number, pendingId?: string) =>
     scope === uploadScopeRef.current
     && !holdWritesOnDevice
@@ -4178,13 +4373,14 @@ function AgentChatComposerImpl({
     && !attachmentPersistenceUnavailableReason
     && (!pendingId || !cancelledPendingImageAttachmentsRef.current.has(pendingId))
     && !attachmentMachineUpdatingNow(attachmentMachineBinding, composerMachineLabelRef.current));
-  const transferProgress = attachmentTransferPending ? "Moving attached images to the selected machine." : null;
-  const attachBlockedReason = transferProgress ?? attachmentPersistenceUnavailableReason ?? getAttachBlockedReason({
-    composerInputLocked,
-    composerInputLockMessage,
-    parallelChatMode,
-    attachmentCount: attachmentSlotsUsed,
-  });
+  const attachBlockedReason = attachmentTransferPending
+    ? "Wait for attachments to finish copying."
+    : attachmentPersistenceUnavailableReason ?? getAttachBlockedReason({
+      composerInputLocked,
+      composerInputLockMessage,
+      parallelChatMode,
+      attachmentCount: attachmentSlotsUsed,
+    });
   const contextAttachmentCount = contextAttachments.length;
   const canAttachIssueContext = !composerInputLocked && typeof onAddContextAttachment === "function";
   const showLaunchClipboardNotice =
@@ -4893,7 +5089,7 @@ function AgentChatComposerImpl({
   // the editor drops once its record is gone and every send strips), the
   // Retry closures, and the attach error. Their uploads see the new epoch and
   // drop their results.
-  useEffect(() => {
+  const clearPendingUploads = useCallback(() => {
     if (handledAttachmentSessionEpochRef.current === attachmentSessionEpochRef.current) return;
     handledAttachmentSessionEpochRef.current = attachmentSessionEpochRef.current;
     pendingImageRetriesRef.current.clear();
@@ -4906,7 +5102,13 @@ function AgentChatComposerImpl({
     setPendingImageAttachments((current) => (current.length ? [] : current));
     setAttachErrorState(null);
     setAttachRetryFiles(null);
-  }, [sessionId]);
+  }, []);
+  useEffect(clearPendingUploads, [clearPendingUploads, dictationDraftKey, sessionId]);
+  useLayoutEffect(() => onAccountScopeChange(() => {
+    attachmentSessionEpochRef.current += 1;
+    uploadScopeRef.current += 1;
+    clearPendingUploads();
+  }), [clearPendingUploads]);
 
   const handleRemoveAttachment = useCallback((path: string) => {
     clearPreviewForPath(path);
@@ -5063,7 +5265,7 @@ function AgentChatComposerImpl({
       setAttachError(`You can attach up to ${PARALLEL_CHAT_MAX_ATTACHMENTS} files for parallel launch.`);
       return;
     }
-    onAddAttachment(attachment);
+    if (onAddAttachment(attachment) === false) return;
     // A picked attachment has no caret position to belong to: its chip goes
     // at the end of the prompt.
     if (!attachedPaths.has(attachment.path)) queueAttachmentChip(attachment.path, { kind: "end" });
@@ -5123,9 +5325,9 @@ function AgentChatComposerImpl({
     const attachmentOwnerBinding = attachmentMachineBinding;
     // A file kept on this device goes with the draft to any machine.
     const uploadMachineMoved = () => !holdWritesOnDevice && attachmentMachineMoved(attachmentOwnerBinding);
-    const attachmentApi = agentChatApiRef.current;
+    const attachmentApi = chatPaneScope?.agentChat ?? agentChatApiRef.current;
     // A personal pane's adapter knows its computer; it has no binding when no project is open.
-    const attachmentApiPin = chatApiPin(attachmentOwnerBinding, !projectChatPane);
+    const attachmentApiPin = chatAttachmentPin(attachmentOwnerBinding, chatPaneScope);
     try {
       let addedInBatch = 0;
       const initialSlotCount = attachmentSlotsUsed;
@@ -5236,11 +5438,17 @@ function AgentChatComposerImpl({
               rememberDraftAttachmentSource(staged.path, { ...source, pastedLines: pastedLineCount });
             }
           }
-          onAddAttachment({
+          const accepted = onAddAttachment({
             path: staged.path,
             type: attachmentType,
             ...(isPastedTextAttachmentFile(file) ? { intent: "user_prompt" as const } : {}),
           });
+          if (accepted === false) {
+            notAttached();
+            if (chatPaneScope?.kind === "personal") throw new Error("The draft moved. Retry on the selected computer.");
+            if (pendingImage) dropPendingImageAttachment(pendingImage.id);
+            break;
+          }
           queueAttachmentChip(staged.path, fileChipPlacement);
           chipPlacement = { kind: "afterChip", path: staged.path, fallback: chipPlacement };
           if (pendingImage) dropPendingImageAttachment(pendingImage.id);
@@ -5349,7 +5557,7 @@ function AgentChatComposerImpl({
       setPendingImageAttachments((current) => current.map((entry) => (
         entry.id === pendingImage.id ? { ...entry, previewUrl: localPreview } : entry
       )));
-      await uploadClipboardImage(image, localPreview, pendingImage, pendingChipPlacement,
+      await uploadClipboardImageRef.current(image, localPreview, pendingImage, pendingChipPlacement,
         () => canRetryUpload(uploadScope, pendingImage.id));
     } catch (error) {
       if (attachmentSessionEpochRef.current !== ownerEpoch) return;
@@ -5380,8 +5588,8 @@ function AgentChatComposerImpl({
     canRetry?: () => boolean,
   ) => {
     const attachmentOwnerBinding = attachmentMachineBinding;
-    const attachmentApi = agentChatApiRef.current;
-    const attachmentApiPin = chatApiPin(attachmentOwnerBinding, !projectChatPane);
+    const attachmentApi = chatPaneScope?.agentChat ?? agentChatApiRef.current;
+    const attachmentApiPin = chatAttachmentPin(attachmentOwnerBinding, chatPaneScope);
     const filename = image.filename || "clipboard.png";
     const ownerEpoch = attachmentSessionEpochRef.current;
     const retry = () => void uploadClipboardImageRef.current(image, localPreview, pendingImage, pendingChipPlacement);
@@ -5438,11 +5646,18 @@ function AgentChatComposerImpl({
       }
       rememberPreviewUrl(tempPath, localPreview);
       if (!heldPath) {
-        rememberDraftAttachmentSource(tempPath, { kind: "bytes", data: image.data, filename });
         rememberAttachmentMachine(tempPath, attachmentApiPin);
+        rememberDraftAttachmentSource(tempPath, { kind: "bytes", data: image.data, filename });
       }
-      onAddAttachment({ path: tempPath, type: inferAttachmentType(tempPath, image.mimeType) });
-      queueAttachmentChip(tempPath, pendingChipPlacement);
+      if (onAddAttachment({ path: tempPath, type: inferAttachmentType(tempPath, image.mimeType) }) === false) {
+        notAttached();
+        if (chatPaneScope?.kind === "personal") {
+          failPendingImageAttachment(pendingImage.id, "The draft moved. Retry on the selected computer.", retry);
+          return;
+        }
+      } else {
+        queueAttachmentChip(tempPath, pendingChipPlacement);
+      }
       dropPendingImageAttachment(pendingImage.id);
     } catch (error) {
       if (attachmentSessionEpochRef.current !== ownerEpoch) return;
@@ -7282,7 +7497,7 @@ function AgentChatComposerImpl({
       // removal from the tray, a machine switch). Bring the chips in step
       // first, so that draft reads as the editor's own text and the editor
       // keeps its nodes and caret instead of being rebuilt from text.
-      syncAttachmentChipNodes(editor);
+      const chipsSynced = syncAttachmentChipNodes(editor);
       const currentText = serializeRichEditor();
       let isStaleLocalDraft = false;
       if (draft === currentText) {
@@ -7294,10 +7509,17 @@ function AgentChatComposerImpl({
           isStaleLocalDraft = true;
         }
       }
-      const externalDraftChange = !isStaleLocalDraft
-        && shouldReconcileSmartLinkDraft(draft, currentText, lastSerializedDraftRef.current);
+      const hasUnackedLocalEdits = unackedLocalDraftsRef.current.length > 0;
+      const draftAuthoritativeAfterChipSync = chipsSynced
+        && draft !== currentText
+        && draft === lastSerializedDraftRef.current
+        && !hasUnackedLocalEdits;
+      const externalDraftChange = (!isStaleLocalDraft
+        && shouldReconcileSmartLinkDraft(draft, currentText, lastSerializedDraftRef.current))
+        || draftAuthoritativeAfterChipSync;
       if (externalDraftChange) {
         editor.textContent = draft;
+        lastSerializedDraftRef.current = draft;
         richSelectionRef.current = null;
         setSelectedSmartLinkNode(null);
         unackedLocalDraftsRef.current = [];
@@ -8482,9 +8704,11 @@ function AgentChatComposerImpl({
     const shouldSend = sendOnEnter ? !commandEnter : commandEnter;
     if (!shouldSend) return;
     event.preventDefault();
+    // A held send key repeats: only a fresh press sends. A repeat must not send
+    // what the first press just put here (a draft it opened from the list).
+    if (event.repeat) return;
     // Still transcribing: the send waits for the transcript to land.
     if (dictationPhase === "transcribing") {
-      if (event.repeat) return;
       sendAfterDictationRef.current = { sessionId: sessionId ?? null, inserted: false };
       return;
     }
@@ -8538,9 +8762,51 @@ function AgentChatComposerImpl({
     draftStore ? draftStore.get() : latestDraftRef.current
   ), [draftStore]);
   const hasDraftText = draft.trim().length > 0;
-  const stableHandleRemoveAttachment = useLatestCallback(handleRemoveAttachment);
-  const stableOnDraftChange = useLatestCallback(onDraftChange);
-  const stableOnAddAttachment = useLatestCallback(onAddAttachment);
+  // Monotonic content edit revision: advances on every draft text edit (even
+  // delete + retype of identical text) and every attachment add/remove/replace.
+  // When `draftStore` is present, text edits are counted ONLY via
+  // `draftStore.subscribe` so a delayed render catching up to `draftStore.get()`
+  // never double-counts the same edit.
+  const composerContentEditRevRef = useRef(0);
+  const prevComposerDraftPropRef = useRef(draftProp);
+  const prevComposerAttachmentsPropRef = useRef(attachments);
+  if (!draftStore) {
+    if (prevComposerDraftPropRef.current !== draftProp) {
+      prevComposerDraftPropRef.current = draftProp;
+      composerContentEditRevRef.current += 1;
+    }
+  } else {
+    prevComposerDraftPropRef.current = draftProp;
+  }
+  const attachmentsChanged = prevComposerAttachmentsPropRef.current !== attachments && (
+    prevComposerAttachmentsPropRef.current.length !== attachments.length
+    || prevComposerAttachmentsPropRef.current.some((item, index) => item !== attachments[index])
+  );
+  if (attachmentsChanged) {
+    prevComposerAttachmentsPropRef.current = attachments;
+    composerContentEditRevRef.current += 1;
+  } else {
+    prevComposerAttachmentsPropRef.current = attachments;
+  }
+  useEffect(() => {
+    if (!draftStore) return undefined;
+    return draftStore.subscribe(() => {
+      composerContentEditRevRef.current += 1;
+    });
+  }, [draftStore]);
+  const getComposerContentEditRev = useCallback(() => composerContentEditRevRef.current, []);
+  const stableHandleRemoveAttachment = useLatestCallback((path: string) => {
+    composerContentEditRevRef.current += 1;
+    return handleRemoveAttachment(path);
+  });
+  const stableOnDraftChange = useLatestCallback((value: string) => {
+    composerContentEditRevRef.current += 1;
+    return onDraftChange(value);
+  });
+  const stableOnAddAttachment = useLatestCallback((attachment: AgentChatFileRef) => {
+    composerContentEditRevRef.current += 1;
+    return onAddAttachment(attachment);
+  });
   const questionOwnerId = sessionId ?? null;
   const questionOwnerSeenRef = useRef<string | null>(null);
   const questionSeenOpenRef = useRef(false);
@@ -9318,46 +9584,176 @@ function AgentChatComposerImpl({
     permissionMode: schedulePermissionMode,
     thinking: reasoningEffort ?? null,
   }), [modelId, reasoningEffort, schedulePermissionMode, sessionProvider, slot?.sessionProvider]);
+  const latestScheduleConfigRef = useRef(scheduleConfig);
+  latestScheduleConfigRef.current = scheduleConfig;
+  const latestScheduledSendContextRef = useRef(scheduledSendContext);
+  latestScheduledSendContextRef.current = scheduledSendContext;
 
   const openComposerSchedule = useCallback(() => {
+    const owner: ScheduleOwner = { ...latestScheduleOwnerRef.current, accountStamp: accountReadStamp() };
+    scheduleRequestIdRef.current += 1;
     setScheduleError(null);
-    setScheduleRequest({ mode: "composer" });
-  }, []);
+    setScheduleBusy(false);
+    setDeferredScheduleFailureForOwner(owner, null);
+    setScheduleRequest({
+      mode: "composer",
+      owner,
+      targets: scheduleTargets,
+      config: scheduleConfig,
+      binding: composerMachineBinding ?? null,
+    });
+  }, [composerMachineBinding, scheduleConfig, scheduleTargets, setDeferredScheduleFailureForOwner]);
 
   const openDraftSchedule = useCallback((entry: DraftEntry) => {
+    const owner: ScheduleOwner = { ...latestScheduleOwnerRef.current, accountStamp: accountReadStamp() };
+    scheduleRequestIdRef.current += 1;
     setScheduleError(null);
-    setScheduleRequest({ mode: "draft", entry });
-  }, []);
+    setScheduleBusy(false);
+    setDeferredScheduleFailureForOwner(owner, null);
+    setScheduleRequest({
+      mode: "draft",
+      entry,
+      expectedVersion: draftVersionGuard(entry),
+      owner,
+      targets: scheduleTargets,
+      config: scheduleConfig,
+      binding: composerMachineBinding ?? null,
+    });
+  }, [composerMachineBinding, scheduleConfig, scheduleTargets, setDeferredScheduleFailureForOwner]);
 
   const submitSchedule = useCallback(async (input: DraftScheduleInput) => {
     const request = scheduleRequest;
     if (!request) return;
+    const liveOwner = latestScheduleOwnerRef.current;
+    const liveConfig = latestScheduleConfigRef.current;
+    const liveContext = latestScheduledSendContextRef.current;
+    // Hard ownership gate: never submit a stale schedule across chat A -> B,
+    // draft scope, lane, binding, or real account changes (local or remote).
+    if (
+      !sameScheduleOwner(request.owner, liveOwner)
+      || !isAccountReadCurrent(request.owner.accountStamp)
+      || (input.targetKind === "existing" && input.targetSessionId !== request.owner.sessionId)
+    ) {
+      scheduleRequestIdRef.current += 1;
+      setScheduleRequest(null);
+      setScheduleBusy(false);
+      setScheduleError(null);
+      return;
+    }
+    // Revalidate selected lane for new-chat schedules against the live lanes list.
+    if (input.targetKind === "new") {
+      const laneValid = Boolean(
+        liveContext
+        && input.targetLaneId
+        && (liveContext.lanes.length === 0 || liveContext.lanes.some((lane) => lane.id === input.targetLaneId)),
+      );
+      if (!laneValid) {
+        setScheduleError("That lane is no longer available.");
+        return;
+      }
+    }
+    // Revalidate effort/model/permission against the live composer config so
+    // an elevated permission change or model/effort switch never submits stale settings.
+    if (
+      (input.provider ?? null) !== (liveConfig.provider ?? null)
+      || (input.modelId ?? null) !== (liveConfig.modelId ?? null)
+      || (input.permissionMode ?? null) !== (liveConfig.permissionMode ?? null)
+      || (input.thinking ?? null) !== (liveConfig.thinking ?? null)
+    ) {
+      setScheduleRequest((prev) => (prev ? { ...prev, config: liveConfig } : prev));
+      setScheduleError("Composer settings changed. Review and schedule again.");
+      return;
+    }
+    const submitSeq = scheduleRequestIdRef.current;
+    const submitOwner = request.owner;
+    const editRevAtSubmit = composerContentEditRevRef.current;
     setScheduleBusy(true);
     setScheduleError(null);
     try {
       if (request.mode === "draft") {
+        const isRescheduleAuthorized = () => (
+          scheduleRequestIdRef.current === submitSeq
+          && isAccountReadCurrent(submitOwner.accountStamp)
+          && sameScheduleOwner(submitOwner, latestScheduleOwnerRef.current)
+        );
+        if (!isRescheduleAuthorized()) {
+          return;
+        }
         const draftsApi = agentChatApiRef.current?.drafts;
-        const updated = draftsApi && typeof draftsApi.update === "function"
-          ? await withChatPin(composerMachineBinding, (chatPin) => draftsApi.update({ id: request.entry.id, schedule: input }, chatPin))
-          : await withChatPin(composerMachineBinding, (chatPin) => window.ade.agentChat.drafts.update(
-            { id: request.entry.id, schedule: input },
-            chatPin,
-          ));
-        if (!updated) throw new Error("That draft was taken on another machine.");
+        const listDraftsForCheck = draftsApi && typeof draftsApi.list === "function"
+          ? () => withChatPin(request.binding, (chatPin) => draftsApi.list(chatPin))
+          : typeof window.ade?.agentChat?.drafts?.list === "function"
+            ? () => withChatPin(request.binding, (chatPin) => window.ade.agentChat.drafts.list(chatPin))
+            : null;
+        const updateDraftGuarded = (payload: Parameters<typeof window.ade.agentChat.drafts.update>[0]) => (
+          draftsApi && typeof draftsApi.update === "function"
+            ? withChatPin(request.binding, (chatPin) => draftsApi.update(payload, chatPin))
+            : withChatPin(request.binding, (chatPin) => window.ade.agentChat.drafts.update(payload, chatPin))
+        );
+        const rescheduleResult = await rescheduleDraftWithGuards({
+          entryId: request.entry.id,
+          expected: request.expectedVersion,
+          schedule: input,
+          listDrafts: listDraftsForCheck,
+          updateDraft: updateDraftGuarded,
+          isStillAuthorized: isRescheduleAuthorized,
+        });
+        if (rescheduleResult.status === "superseded") {
+          return;
+        }
       } else {
-        const created = await draftsRef.current?.activateScheduled(input);
+        const created = await draftsRef.current?.activateScheduled(input, {
+          sessionId: submitOwner.sessionId,
+          draftScopeKey: submitOwner.draftScopeKey,
+          laneId: submitOwner.laneId,
+          bindingKey: submitOwner.bindingKey,
+          accountStamp: submitOwner.accountStamp,
+          contentEditRev: editRevAtSubmit,
+        });
         if (!created) throw new Error("There was nothing to schedule.");
       }
-      draftsRef.current?.reload();
-      setScheduleRequest(null);
+      if (
+        isAccountReadCurrent(submitOwner.accountStamp)
+        && latestScheduleOwnerRef.current.bindingKey === submitOwner.bindingKey
+      ) {
+        draftsRef.current?.reload();
+      }
+      if (scheduleRequestIdRef.current === submitSeq) {
+        setScheduleRequest(null);
+      }
     } catch (scheduleFailure) {
-      setScheduleError(scheduleFailure instanceof Error
-        ? scheduleFailure.message
-        : "Could not schedule this send.");
+      if (isDraftOperationSupersededError(scheduleFailure)) {
+        return;
+      }
+      if (!isAccountReadCurrent(submitOwner.accountStamp)) {
+        return;
+      }
+      const message = formatDraftActionError(scheduleFailure, "Could not schedule this send.");
+      if (
+        request.mode === "draft"
+        && isAccountReadCurrent(submitOwner.accountStamp)
+        && latestScheduleOwnerRef.current.bindingKey === submitOwner.bindingKey
+      ) {
+        draftsRef.current?.reload();
+      }
+      if (
+        scheduleRequestIdRef.current === submitSeq
+        && composerVisibleRef.current
+        && sameScheduleOwner(submitOwner, latestScheduleOwnerRef.current)
+      ) {
+        setScheduleError(message);
+      } else {
+        // The popover was dismissed while the save was in flight (parked or
+        // switched chats): retain a per-owner inline error so the right owner
+        // sees it on return without reopening any portal over another tab.
+        setDeferredScheduleFailureForOwner(submitOwner, message);
+      }
     } finally {
-      setScheduleBusy(false);
+      if (scheduleRequestIdRef.current === submitSeq) {
+        setScheduleBusy(false);
+      }
     }
-  }, [composerMachineBinding, scheduleRequest]);
+  }, [scheduleRequest, setDeferredScheduleFailureForOwner]);
 
   // A model with a context window choice (Copilot's long tier): the hint may
   // suggest the window too. Read from the model, so any provider that lists
@@ -10126,7 +10522,11 @@ function AgentChatComposerImpl({
         <>
           <ModelPicker
             cloudChatMode={cloudChatMode}
-            cloudCodexKeySaved={cloudCodexKeySaved}
+            cloudKeyScope={cloudKeyScope}
+            cloudClaudeKeyStatus={cloudClaudeKeyStatus}
+            cloudCodexKeyStatus={cloudCodexKeyStatus}
+            cloudClaudeKeyDefault={cloudClaudeKeyDefault}
+            cloudCodexKeyDefault={cloudCodexKeyDefault}
             value={parallelModelSlots[parallelConfiguringIndex]!.modelId}
             onChange={(next, options) =>
               onParallelSlotModelChange(parallelConfiguringIndex, next, options)}
@@ -10193,7 +10593,11 @@ function AgentChatComposerImpl({
           >
           <ModelPicker
             cloudChatMode={cloudChatMode}
-            cloudCodexKeySaved={cloudCodexKeySaved}
+            cloudKeyScope={cloudKeyScope}
+            cloudClaudeKeyStatus={cloudClaudeKeyStatus}
+            cloudCodexKeyStatus={cloudCodexKeyStatus}
+            cloudClaudeKeyDefault={cloudClaudeKeyDefault}
+            cloudCodexKeyDefault={cloudCodexKeyDefault}
             // The picker's own box shrinks with the slot; without this it keeps
             // the whole name's width and spills under Copilot's mid-turn
             // context chip.
@@ -10312,7 +10716,7 @@ function AgentChatComposerImpl({
         />
       ) : null}
     </div>
-  ), [activeHarnessPreset, activeHarnessPresetId, adeCloudLane, composerControlsRowRef, cloudChatMode, cloudCodexKeySaved, allowCliOnlyModels, availableModelIds, composerMachineName, constrainModelSelection, copilotAutoTier, copilotAutoTierPending, copilotContextTier, cursorAvailabilityMode, cursorCloudServiceTier, cursorCloudSessionActive, cursorRuntime, daybreakControl, effectiveFastTier, effortSelectionLocked, fastModeActive, fastModeAllowed, fastModeSupported, fastModeUnavailableReason, fastTier, fixedModelLabel, handleReasoningEffortPickerChange, hideModelControls, laneMove, liveContextTier, modelAccessory, listsHarnessPresets, machineChipAction, modelCatalogScopeKey, modelEmptyLabel, modelHintBridge, modelHintVisible, modelId, modelPickerOpenRequestKey, modelPickerOpenRequestTarget, modelRuntimePin, modelSelectionLocked, nativeControlPanel, offersAdeFreeModels, onSwitchToChat, adeFreeModelsBlockedInChat, modelsFromAccount, accountModels, onCopilotAutoTierChange, onCopilotContextTierChange, onCursorCloudServiceTierChange, onFastModeChange, onFastModeLocked, onModelChange, onModelPickerOpenRequestHandled, onOpenAiSettings, onOpenHarnessSettings, onParallelSlotExecutionModeChange, onParallelSlotFastModeChange, onParallelSlotModelChange, onParallelSlotReasoningChange, parallelChatMode, parallelConfiguringIndex, parallelLaunchBusy, parallelModelSlots, parallelSlotExecutionMode, parallelSlotExecutionModeOptions, providerAuthStatus, providerRuntimeMissing, reasoningEffort, reasoningEffortLoading, reasoningModelId, reasoningTiers, runtimeCatalogTick, sessionId, skipRuntimeCatalogFilter, turnActive, messageActionsControl]);
+  ), [activeHarnessPreset, activeHarnessPresetId, adeCloudLane, composerControlsRowRef, cloudChatMode, cloudKeyScope, cloudClaudeKeyStatus, cloudCodexKeyStatus, cloudClaudeKeyDefault, cloudCodexKeyDefault, allowCliOnlyModels, availableModelIds, composerMachineName, constrainModelSelection, copilotAutoTier, copilotAutoTierPending, copilotContextTier, cursorAvailabilityMode, cursorCloudServiceTier, cursorCloudSessionActive, cursorRuntime, daybreakControl, effectiveFastTier, effortSelectionLocked, fastModeActive, fastModeAllowed, fastModeSupported, fastModeUnavailableReason, fastTier, fixedModelLabel, handleReasoningEffortPickerChange, hideModelControls, laneMove, liveContextTier, modelAccessory, listsHarnessPresets, machineChipAction, modelCatalogScopeKey, modelEmptyLabel, modelHintBridge, modelHintVisible, modelId, modelPickerOpenRequestKey, modelPickerOpenRequestTarget, modelRuntimePin, modelSelectionLocked, nativeControlPanel, offersAdeFreeModels, onSwitchToChat, adeFreeModelsBlockedInChat, modelsFromAccount, accountModels, onCopilotAutoTierChange, onCopilotContextTierChange, onCursorCloudServiceTierChange, onFastModeChange, onFastModeLocked, onModelChange, onModelPickerOpenRequestHandled, onOpenAiSettings, onOpenHarnessSettings, onParallelSlotExecutionModeChange, onParallelSlotFastModeChange, onParallelSlotModelChange, onParallelSlotReasoningChange, parallelChatMode, parallelConfiguringIndex, parallelLaunchBusy, parallelModelSlots, parallelSlotExecutionMode, parallelSlotExecutionModeOptions, providerAuthStatus, providerRuntimeMissing, reasoningEffort, reasoningEffortLoading, reasoningModelId, reasoningTiers, runtimeCatalogTick, sessionId, skipRuntimeCatalogFilter, turnActive, messageActionsControl]);
   const contextUsageDial = useMemo(() => (!parallelChatMode && usageViewModel ? (
 
       <ContextUsageDial
@@ -10681,13 +11085,14 @@ function AgentChatComposerImpl({
     if (!attachmentChipPreview) return null;
     const index = attachmentChipPreview.id ? chipIds.indexOf(attachmentChipPreview.id) : -1;
     const attachment = index >= 0 ? attachments[index] : null;
+    if (unverifiedPaths?.has(attachment?.path ?? attachmentChipPreview.path)) return null;
     if (!attachment || attachment.path === attachmentChipPreview.path) return attachmentChipPreview;
     return {
       ...attachmentChipPreview,
       path: attachment.path,
       fallbackImageDataUrl: imagePreviewUrls[attachment.path] ?? null,
     };
-  }, [attachmentChipPreview, attachments, chipIds, imagePreviewUrls]);
+  }, [attachmentChipPreview, attachments, chipIds, imagePreviewUrls, unverifiedPaths]);
   const attachmentPreviewAnnotation = useMemo((): ChatAttachmentAnnotateCallbacks | null => {
     if (!attachmentPreviewTarget || !annotationHandlers) return null;
     const attachment = attachments.find((entry) => entry.path === attachmentPreviewTarget.path);
@@ -10697,11 +11102,11 @@ function AgentChatComposerImpl({
   const attachmentPreviewDialog = useMemo(() => (
     <ChatAttachmentPreviewDialog
       target={attachmentPreviewTarget}
-      pin={(attachmentPreviewTarget && attachmentMachine(attachmentPreviewTarget.path)) ?? composerMachineBinding}
+      pin={(attachmentPreviewTarget && previewOwner(attachmentPreviewTarget.path)) ?? composerMachineBinding}
       annotation={attachmentPreviewAnnotation}
       onClose={() => setAttachmentChipPreview(null)}
     />
-  ), [attachmentPreviewAnnotation, attachmentPreviewTarget, composerMachineBinding]);
+  ), [attachmentPreviewAnnotation, attachmentPreviewTarget, composerMachineBinding, previewOwner]);
 
   /* Hiding the model / permission / effort row while a question blocks is the
      point; hiding the whole footer took the interrupt with it. A question always
@@ -10790,7 +11195,7 @@ function AgentChatComposerImpl({
         </>
       ) : undefined}
       trays={
-        promptSearchOpen || attachments.length || pendingImageAttachments.length || contextAttachmentCount || transferProgress || attachError || attachNotice || selectedIosContext || selectedAppControlContext || selectedBuiltInBrowserContext ? (
+        promptSearchOpen || attachments.length || pendingImageAttachments.length || contextAttachmentCount || attachError || attachNotice || (composerVisible && currentDeferredScheduleFailure) || selectedIosContext || selectedAppControlContext || selectedBuiltInBrowserContext ? (
           <div className="space-y-2 px-1 py-2">
             {promptSearchOpen ? (
               <PromptHistorySearch entries={promptHistory} onPick={pickPromptFromSearch} onClose={closePromptSearch} />
@@ -10990,13 +11395,6 @@ function AgentChatComposerImpl({
                 </div>
               </div>
             ) : null}
-            {transferProgress ? (
-              <Banner
-                layout="inline"
-                style={{ margin: "0 12px" }}
-                model={{ id: "chat-composer-attachment-transfer", tone: "info", title: transferProgress, report: false }}
-              />
-            ) : null}
             {failedPendingImageAttachments.length ? (() => {
               // One line for the images that didn't attach; each tile and its
               // token in the prompt also has Retry and Remove.
@@ -11034,6 +11432,21 @@ function AgentChatComposerImpl({
                 />
               );
             })() : null}
+            {composerVisible && currentDeferredScheduleFailure ? (
+              <Banner
+                layout="inline"
+                style={{ margin: "0 12px" }}
+                model={{
+                  id: "chat-composer-schedule-error",
+                  tone: "error",
+                  title: currentDeferredScheduleFailure.message,
+                  dismiss: {
+                    label: "Dismiss error",
+                    onDismiss: () => setDeferredScheduleFailureForOwner(currentDeferredScheduleFailure.owner, null),
+                  },
+                }}
+              />
+            ) : null}
             {attachError ? (
               <Banner
                 layout="inline"
@@ -11110,12 +11523,15 @@ function AgentChatComposerImpl({
               ref={attachmentTrayRef}
               attachments={attachments}
               attachmentDraftIds={attachmentDraftIds}
+              transferPaths={attachmentTransferPaths}
+              unverifiedPaths={unverifiedPaths}
               annotationHandlers={annotationHandlers}
               contextAttachments={contextAttachments}
               pendingImageAttachments={pendingImageAttachments}
               imagePreviewUrls={imagePreviewUrls}
               attachmentSizes={attachmentSizes}
               machinePin={composerMachineBinding}
+              previewOwner={previewOwner}
               mode={surfaceMode}
               onRemove={handleRemoveAttachment}
               onRemoveContext={onRemoveContextAttachment}
@@ -11225,7 +11641,7 @@ function AgentChatComposerImpl({
           <div className="ade-chat-composer-footer flex items-center justify-end px-2 py-1 sm:px-2.5">{cardStopButton}</div>
         ) : undefined
       ) : (
-        <div className="ade-chat-composer-footer flex flex-col gap-2 px-2 py-1 sm:px-2.5">
+        <div ref={composerFooterRef} className="ade-chat-composer-footer flex flex-col gap-2 px-2 py-1 sm:px-2.5">
           {parallelLaunchPanel}
           <div className="flex min-w-0 items-center gap-1">
           {/* Left: permission + model controls */}
@@ -11242,38 +11658,58 @@ function AgentChatComposerImpl({
             provider={sessionProvider}
             modelId={modelId}
             active={isActive}
+            isVisible={composerVisible}
+            sessionId={sessionId ?? null}
+            draftScopeKey={dictationDraftKey ?? null}
+            laneId={scheduledSendContext?.laneId ?? null}
+            getContentEditRev={getComposerContentEditRev}
             buttonVisible={draftsButtonEnabled && !parallelChatMode}
             shortcutLabel={`${modifierKeyLabel}+S`}
-            disabled={hasPendingAttachments}
+            disabled={hasPendingAttachments || draftImageSaveBlocked}
+            canAcceptAttachments={canAttach && !draftImageSaveBlocked}
+            attachBlockedReason={attachBlockedReason}
             onDraftChange={stableOnDraftChange}
             onAddAttachment={stableOnAddAttachment}
             onRemoveAttachment={stableHandleRemoveAttachment}
             onRequestSchedule={scheduledSendContext ? openDraftSchedule : undefined}
           /> : null}
 
-          {scheduleRequest && scheduledSendContext ? (() => {
-            // Anchored to the send caret, so scheduling reads as a send mode
-            // rather than a separate panel appearing from nowhere.
-            const anchor = document.querySelector<HTMLButtonElement>(
-              '[data-testid="composer-send-mode-button"]',
-            )
-              // The idle send caret does not exist during a running turn, and
-              // the wrapper only exists in the empty-state hero. The dock is
-              // present in the active-chat surface the drafts list is used from.
-              ?? document.querySelector<HTMLElement>('[data-chat-composer-dock]')
-              ?? document.querySelector<HTMLElement>('[data-chat-composer-wrapper]');
+          {composerVisible && scheduleRequest && scheduledSendContext && sameScheduleOwner(scheduleRequest.owner, currentScheduleOwner) ? (() => {
+            // Anchored to this composer's own send caret (never a global query
+            // that could hit an earlier parked project surface).
+            const footer = composerFooterRef.current;
+            const editor = richEditorRef.current;
+            const textarea = textareaRef.current;
+            const composerContainer = footer?.closest<HTMLElement>("[data-chat-composer-dock]")
+              ?? footer?.closest<HTMLElement>("[data-chat-composer-wrapper]")
+              ?? editor?.closest<HTMLElement>("[data-chat-composer-dock]")
+              ?? textarea?.closest<HTMLElement>("[data-chat-composer-dock]")
+              ?? editor?.closest<HTMLElement>("[data-chat-composer-wrapper]")
+              ?? textarea?.closest<HTMLElement>("[data-chat-composer-wrapper]")
+              ?? footer;
+            const anchor = footer?.querySelector<HTMLButtonElement>('[data-testid="composer-send-mode-button"]')
+              ?? composerContainer?.querySelector<HTMLButtonElement>('[data-testid="composer-send-mode-button"]')
+              ?? composerContainer
+              ?? null;
             if (!anchor) return null;
+            const schedulePopoverKey = `${scheduleRequest.owner.bindingKey ?? ""}:${scheduleRequest.owner.sessionId ?? ""}:${scheduleRequest.owner.draftScopeKey ?? ""}:${scheduleRequest.mode}:${scheduleRequest.mode === "draft" ? scheduleRequest.entry.id : ""}`;
             return (
               <ViewportOverlayPortal layer="popover">
                 <ComposerFixedMenu className="pointer-events-auto absolute" anchor={anchor}>
                   <DraftSchedulePopover
-                    targets={scheduleTargets}
+                    key={schedulePopoverKey}
+                    targets={scheduleRequest.targets}
                     config={scheduleConfig}
                     lanes={scheduledSendContext.lanes}
                     busy={scheduleBusy}
                     error={scheduleError}
                     onSubmit={(input) => { void submitSchedule(input); }}
-                    onClose={() => setScheduleRequest(null)}
+                    onClose={() => {
+                      scheduleRequestIdRef.current += 1;
+                      setScheduleRequest(null);
+                      setScheduleBusy(false);
+                      setScheduleError(null);
+                    }}
                   />
                 </ComposerFixedMenu>
               </ViewportOverlayPortal>
@@ -11702,6 +12138,21 @@ function AgentChatComposerImpl({
 
         const login = claudeCloudSignInTarget(askQuestionRequest);
         if (askQuestionRequest && login) {
+          // An older Cloud host may already be waiting on an OAuth answer.
+          // Decline that obsolete request without waking a machine to sign in.
+          if (rejectedCloudKey && !login.launchId) {
+            return (
+              <div className="flex flex-wrap items-center gap-2 text-sm" role="status">
+                <span className="min-w-0 flex-1">The provider rejected the API key. Signing in again won’t fix it.</span>
+                <button type="button" className="rounded-md border border-border px-3 py-1.5 font-medium"
+                  disabled={approvalResponding}
+                  onClick={() => void onApproval("decline", null, undefined, undefined, askQuestionRequest.itemId ?? askQuestionRequest.requestId)}>
+                  Dismiss sign-in request
+                </button>
+                {pendingInputError && <span role="alert" className="basis-full">{pendingInputError}</span>}
+              </div>
+            );
+          }
           return (
             <CloudClaudeSignIn
               key={pendingCardKey}
@@ -12234,41 +12685,69 @@ function PlainComposerTextareaField({
   onCopy: React.ClipboardEventHandler<HTMLTextAreaElement>;
   onCut: React.ClipboardEventHandler<HTMLTextAreaElement>;
 }) {
+  const pageShown = useProjectPageShown();
   const storeValue = useSyncExternalStore(
     draftStore ? draftStore.subscribe : NOOP_DRAFT_SUBSCRIBE,
     draftStore ? draftStore.get : () => draft,
   );
   const value = draftStore ? storeValue : draft;
+  // Once the textarea has held text, received edits, or started IME
+  // composition, keep it mounted across park/unpark cycles so selection ranges
+  // and native Undo/Redo survive warm project switches (even if cleared or
+  // undone back to empty). Only omit a never-edited empty textarea on parked
+  // web projects so Chromium Autofill does not unlock `content-visibility:
+  // hidden` DisplayLocks during cold project evictions.
+  const [keepMountedWhileParked, setKeepMountedWhileParked] = useState(() => value.length > 0);
+  const hasEdited = keepMountedWhileParked || value.length > 0;
+  useEffect(() => {
+    if (value.length > 0 && !keepMountedWhileParked) {
+      setKeepMountedWhileParked(true);
+    }
+  }, [keepMountedWhileParked, value]);
+  const omitWhileParked = isWebClientMode() && !pageShown && !hasEdited;
+  const markEdited = () => {
+    if (!keepMountedWhileParked) setKeepMountedWhileParked(true);
+  };
   // On web browsers without `field-sizing: content` (Safari, Firefox), size the
   // textarea right inside this leaf component
   // so `LiveDraftComposer` can stay bailed out on plain typing instead of
   // re-rendering the entire 205-hook `AgentChatComposerImpl` tree per keystroke.
   useLayoutEffect(() => {
-    if (TEXTAREA_FIELD_SIZING_SUPPORTED) return;
+    if (TEXTAREA_FIELD_SIZING_SUPPORTED || omitWhileParked) return;
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = "0px";
     const next = Math.min(Math.max(el.scrollHeight, 28), maxHeightPx);
     el.style.height = `${next}px`;
     syncFallbackOverflow(el);
-  }, [maxHeightPx, textareaRef, value]);
+  }, [maxHeightPx, omitWhileParked, textareaRef, value]);
   // The CSS cap also moves with the window, with no key pressed.
   useEffect(() => {
+    if (TEXTAREA_FIELD_SIZING_SUPPORTED || omitWhileParked || typeof ResizeObserver === "undefined") return;
     const el = textareaRef.current;
-    if (TEXTAREA_FIELD_SIZING_SUPPORTED || !el || typeof ResizeObserver === "undefined") return;
+    if (!el) return;
     const observer = new ResizeObserver(() => syncFallbackOverflow(el));
     observer.observe(el);
     return () => observer.disconnect();
-  }, [textareaRef]);
+  }, [omitWhileParked, textareaRef]);
+  if (omitWhileParked) {
+    return <div className={className} style={style} aria-hidden="true" />;
+  }
   return (
     <textarea
       ref={textareaRef}
       dir="auto"
       value={value}
-      onChange={onChange}
+      onChange={(event) => {
+        markEdited();
+        onChange(event);
+      }}
       rows={1}
       onScroll={onScroll}
-      onCompositionStart={onCompositionStart}
+      onCompositionStart={(event) => {
+        markEdited();
+        onCompositionStart(event);
+      }}
       onCompositionEnd={onCompositionEnd}
       onSelect={onSelect}
       disabled={disabled}
@@ -12283,9 +12762,16 @@ function PlainComposerTextareaField({
       data-chat-composer-text=""
       placeholder={placeholder}
       onKeyDown={onKeyDown}
-      onPaste={onPaste}
+      onPaste={(event) => {
+        markEdited();
+        onPaste(event);
+      }}
       onCopy={onCopy}
-      onCut={onCut}
+      onCut={(event) => {
+        markEdited();
+        onCut(event);
+      }}
+      onDrop={markEdited}
     />
   );
 }

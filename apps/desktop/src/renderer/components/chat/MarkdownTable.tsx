@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import { Checks, CopySimple } from "@phosphor-icons/react";
 
 import { showToast } from "../app/toast/toastStore";
+import { handleActionChunkFailure } from "../../lib/actionChunkImport";
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import { cn } from "../ui/cn";
 import { CODE_BLOCK_ACTION_BUTTON_CLASS, CODE_BLOCK_ACTION_BUTTON_STYLE } from "./codeBlockActionButton";
@@ -76,6 +77,7 @@ function MarkdownTableToolbar() {
   const showImage = canCopyImage();
 
   const fail = (format: TableCopyFormat, error: unknown) => {
+    if (handleActionChunkFailure(error)) return;
     console.warn(`[chat-table] copy as ${format} failed`, error);
     showToast({
       tone: "error",

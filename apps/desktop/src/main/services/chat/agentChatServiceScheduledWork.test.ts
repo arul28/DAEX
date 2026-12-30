@@ -658,7 +658,14 @@ describe("createAgentChatService", () => {
       let streamCall = 0;
       let releaseBusySend!: () => void;
       const busySendGate = new Promise<void>((resolve) => { releaseBusySend = resolve; });
-      const send = vi.fn(async () => { await busySendGate; });
+      // The provider can send a warmup while the foreground route is being checked.
+      const prompt = "Keep working through the backstop deadline.";
+      let sendingPrompt = false;
+      const send = async (message: unknown) => {
+        if (typeof message !== "string" || !message.includes(prompt)) return;
+        sendingPrompt = true;
+        await busySendGate;
+      };
       const stream = vi.fn(() => (async function* () {
         streamCall += 1;
         if (streamCall === 1) {
@@ -683,15 +690,8 @@ describe("createAgentChatService", () => {
         provider: "claude",
         model: "sonnet",
       });
-      const foregroundTurn = service.runSessionTurn({
-        sessionId: session.id,
-        text: "Keep working through the backstop deadline.",
-      });
-      await waitForFakeTimerCondition(
-        () => send.mock.calls.length > 0,
-        "the foreground Claude send to start",
-      );
-      expect(send).toHaveBeenCalled();
+      const foregroundTurn = service.runSessionTurn({ sessionId: session.id, text: prompt });
+      await waitForFakeTimerCondition(() => sendingPrompt, "the foreground Claude send to start");
       expect(service.hasActiveWorkloads()).toBe(true);
       const options = vi.mocked(claudeSdkCreateSessionCompat).mock.calls.at(-1)?.[0] as {
         hooks?: Record<string, Array<{ hooks: Array<(input: unknown) => Promise<unknown>> }>>;

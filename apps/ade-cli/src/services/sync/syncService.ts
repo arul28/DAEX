@@ -842,6 +842,8 @@ export function createSyncService(args: SyncServiceArgs) {
     }
   };
   let hostSingletonLease: SyncHostSingletonLease | null = null;
+  let pendingHostStart: AbortController | null = null;
+  let viewerJoinsInFlight = 0;
   let listenerValidationHistory: Pick<SyncLoopbackValidationStatus, "lastFailureAt" | "lastSuccessAt"> = {
     lastFailureAt: null,
     lastSuccessAt: null,
@@ -1378,6 +1380,7 @@ export function createSyncService(args: SyncServiceArgs) {
     },
   });
   const startHostIfNeeded = async (): Promise<void> => {
+    if (disposed || viewerJoinsInFlight) return;
     if (!hostStartupEnabled || !isCrdtSyncAvailable()) {
       if (hostService) {
         await stopHostIfRunning();
@@ -1405,17 +1408,12 @@ export function createSyncService(args: SyncServiceArgs) {
     const localDevice = deviceRegistryService.ensureLocalDevice();
     const preferredPort = localDevice.lastPort ?? DEFAULT_SYNC_HOST_PORT;
     let lastError: unknown = null;
-    if (!hostSingletonLease) {
-      const lease = await acquireSyncHostSingletonAsync({ projectRoot: args.projectRoot });
-      // On Windows the acquire waits on PowerShell probes. A dispose that ran
-      // meanwhile already released nothing, so this lease is released here.
-      if (disposed) {
-        lease.dispose();
-        return;
-      }
-      hostSingletonLease = lease;
-    }
+    // Role refreshes are serialized, but a viewer join or a shutdown can stop
+    // this attempt while it is waiting for the lease or a listening socket.
+    pendingHostStart = new AbortController();
+    const { signal } = pendingHostStart;
     const finishHostStartup = (started: SyncHostService, resolvedPort: number): void => {
+      signal.throwIfAborted();
       const validation = started.getLoopbackValidationStatus();
       listenerValidationHistory = {
         lastFailureAt: validation.lastFailureAt ?? listenerValidationHistory.lastFailureAt,
@@ -1445,6 +1443,8 @@ export function createSyncService(args: SyncServiceArgs) {
       }
     };
     try {
+      hostSingletonLease ??= await acquireSyncHostSingletonAsync({ projectRoot: args.projectRoot }, {}, { signal });
+      signal.throwIfAborted();
       const portCandidates = buildSyncHostPortCandidates(preferredPort);
       if (args.sharedSyncListener) {
         // The brain-level shared listener binds once and is handed between
@@ -1452,6 +1452,7 @@ export function createSyncService(args: SyncServiceArgs) {
         // disconnect. ensureListening is idempotent: the first start binds a
         // candidate port, every later start reuses it.
         const listenerPort = await args.sharedSyncListener.ensureListening(portCandidates);
+        signal.throwIfAborted();
         const candidateHostService = createSyncHostService({
           ...buildHostServiceArgs(listenerPort),
           sharedListener: args.sharedSyncListener,
@@ -1489,6 +1490,7 @@ export function createSyncService(args: SyncServiceArgs) {
         // re-bind gets a fresh port immediately, so skip the delay for port 0.
         if (previousAttemptedPort === attemptedPort && attemptedPort !== 0) {
           await new Promise((resolve) => setTimeout(resolve, PREFERRED_PORT_BIND_RETRY_DELAY_MS));
+          signal.throwIfAborted();
         }
         previousAttemptedPort = attemptedPort;
         const candidateHostService = createSyncHostService(buildHostServiceArgs(attemptedPort));
@@ -1497,6 +1499,8 @@ export function createSyncService(args: SyncServiceArgs) {
           finishHostStartup(candidateHostService, resolvedPort);
           return;
         } catch (error) {
+          await candidateHostService.dispose().catch(() => {});
+          signal.throwIfAborted();
           lastError = error;
           if (isLoopbackShadowedError(error)) {
             shadowedPorts.add(attemptedPort === 0 ? error.port : attemptedPort);
@@ -1505,7 +1509,6 @@ export function createSyncService(args: SyncServiceArgs) {
               lastFailureAt: error.failedAt,
             };
           }
-          await candidateHostService.dispose().catch(() => {});
           const retryable = isRetryableListenerBindError(error)
             && (attemptedPort !== 0 || isLoopbackShadowedError(error));
           args.logger.warn(
@@ -1529,11 +1532,16 @@ export function createSyncService(args: SyncServiceArgs) {
         : new Error("Unable to start the sync host.");
     } catch (error) {
       if (!hostService) releaseHostSingletonLease();
+      // A cancelled attempt must not reject the queued role refresh.
+      if (signal.aborted) return;
       throw error;
+    } finally {
+      pendingHostStart = null;
     }
   };
 
   const stopHostIfRunning = async (): Promise<void> => {
+    pendingHostStart?.abort();
     if (!hostService) {
       releaseHostSingletonLease();
       return;
@@ -1694,6 +1702,9 @@ export function createSyncService(args: SyncServiceArgs) {
       try {
       do {
         refreshQueued = false;
+        // A queued refresh can still see the old local role until the viewer
+        // handshake completes. The join refreshes the role on either outcome.
+        if (viewerJoinsInFlight || disposed) continue;
         try {
           const savedDraft = readSavedDraft();
           syncPeerService.setSavedDraft(savedDraft);
@@ -1791,18 +1802,15 @@ export function createSyncService(args: SyncServiceArgs) {
     return work;
   };
 
-  /**
-   * A role refresh nobody awaits: a peer or host event asked for it. Its
-   * failure must not become an unhandled rejection, and one that a dispose
-   * caused (the database closed under it) is not worth a warning.
-   */
-  const refreshRoleStateInBackground = (): void => {
-    refreshRoleState().catch((error: unknown) => {
-      if (disposed) return;
-      args.logger.warn("sync.role_refresh_failed", {
-        error: error instanceof Error ? error.message : String(error),
-      });
+  const reportRoleRefreshFailure = (error: unknown): void => {
+    if (disposed) return;
+    args.logger.warn("sync.role_refresh_failed", {
+      error: error instanceof Error ? error.message : String(error),
     });
+  };
+
+  const refreshRoleStateInBackground = (): void => {
+    void refreshRoleState().catch(reportRoleRefreshFailure);
   };
 
   const listRuntimeDevices = async (): Promise<SyncDeviceRuntimeState[]> => {
@@ -2207,6 +2215,7 @@ export function createSyncService(args: SyncServiceArgs) {
     async setHostStartupEnabled(enabled: boolean): Promise<void> {
       if (hostStartupEnabled === enabled) return;
       hostStartupEnabled = enabled;
+      if (!enabled) pendingHostStart?.abort();
       await refreshRoleState();
     },
 
@@ -2226,12 +2235,19 @@ export function createSyncService(args: SyncServiceArgs) {
       if (!isCrdtSyncAvailable()) {
         throw new Error("Machine sync is unavailable because the CRDT database extension is not loaded.");
       }
-      await stopHostIfRunning();
-      writeSavedDraft(draft);
-      syncPeerService.setSavedDraft(draft);
+      let draftSaved = false;
+      viewerJoinsInFlight++;
       try {
-        await syncPeerService.connect(draft);
-        deviceRegistryService.clearClusterRegistryForViewerJoin();
+        try {
+          await stopHostIfRunning();
+          writeSavedDraft(draft);
+          draftSaved = true;
+          syncPeerService.setSavedDraft(draft);
+          await syncPeerService.connect(draft);
+          deviceRegistryService.clearClusterRegistryForViewerJoin();
+        } finally {
+          viewerJoinsInFlight--;
+        }
         syncPeerService.acknowledgeLocalDbVersion();
         deviceRegistryService.touchLocalDevice({ lastSeenAt: nowIso() });
         syncPeerService.flushLocalChanges();
@@ -2239,9 +2255,13 @@ export function createSyncService(args: SyncServiceArgs) {
         await refreshRoleState();
         return await this.getStatus();
       } catch (error) {
-        writeSavedDraft(null);
-        syncPeerService.setSavedDraft(null);
-        await refreshRoleState();
+        if (draftSaved) {
+          writeSavedDraft(null);
+          syncPeerService.setSavedDraft(null);
+        }
+        // Even a failed stop or draft write can leave the host detached.
+        // Reconcile the role without masking the original join failure.
+        await refreshRoleState().catch(reportRoleRefreshFailure);
         throw error;
       }
     },

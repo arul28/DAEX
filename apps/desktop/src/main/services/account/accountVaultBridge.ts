@@ -80,6 +80,7 @@ function toItem(value: unknown): AccountVaultItem | null {
     ...(typeof value.readable === "boolean" ? { readable: value.readable } : {}),
     ...(value.withheld === true ? { withheld: true } : {}),
     ...(value.where === null ? { where: null } : isRecord(value.where) ? { where: normalizeWhereScope(value.where) } : {}),
+    ...(typeof value.keyRevision === "string" && value.keyRevision ? { keyRevision: value.keyRevision } : {}),
     ...(typeof value.revision === "string" && value.revision ? { revision: value.revision } : {}),
   };
 }

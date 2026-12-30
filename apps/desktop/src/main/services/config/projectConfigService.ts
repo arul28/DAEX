@@ -1,3 +1,4 @@
+import { isBotId } from "../../../shared/types/bots";
 import { normalizeCompactionSettings } from "../../../shared/compactionSettings";
 import { isIanaTimeZone, parseAutomationCloudTarget } from "../../../shared/automationCloud";
 import { PR_POLL_SECONDS } from "../../../shared/adeCloud/projectSettings";
@@ -1020,6 +1021,7 @@ function coerceAutomationRule(value: unknown): ConfigAutomationRule | null {
   if (origin != null) out.origin = origin;
   if (scope != null) out.scope = scope;
   if (originRequest) out.originRequest = originRequest;
+  if (isBotId(value.botId)) out.botId = value.botId;
   if (savedBy != null) out.savedBy = savedBy;
   if (oneShot != null) out.oneShot = oneShot;
   if (maxRuns != null) out.maxRuns = maxRuns;
@@ -2556,6 +2558,7 @@ function resolveEffectiveConfig(shared: ProjectConfigFile, local: ProjectConfigF
       // `origin`, which reads as the user's own rule.
       origin: entry.origin ?? "user",
       ...(entry.scope ? { scope: entry.scope } : {}),
+      ...(isBotId(entry.botId) ? { botId: entry.botId } : {}),
       ...(entry.originRequest?.trim() ? { originRequest: entry.originRequest.trim() } : {}),
       ...(entry.savedBy === "person" || entry.savedBy === "agent" ? { savedBy: entry.savedBy } : {}),
       ...(entry.oneShot === true ? { oneShot: true } : {}),

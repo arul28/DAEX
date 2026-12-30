@@ -168,16 +168,104 @@ function formatHelpersTooltip(
   return lines.join("\n");
 }
 
+type WaitingThread = NonNullable<LeadWorkingInfo["waitingThread"]>;
+
+function attentionWords({ title, asks, others }: WaitingThread): { spoken: string; action: string } {
+  return {
+    spoken: `${title} ${others > 0 ? `needs you, and ${others} more` : "needs you"}: ${asks}`,
+    action: others > 0 ? "Show managed threads" : "Open the chat",
+  };
+}
+
+function NeedsYouWords({ others }: { others: number }) {
+  return (
+    <span className={cn("shrink-0 whitespace-nowrap font-medium", SESSION_TONE_TEXT_CLASS.amber)}>
+      <span className="underline decoration-current/50 decoration-1 underline-offset-[3px] transition-colors group-hover:decoration-current">needs you</span>
+      {others > 0 ? `, and ${others} more` : null}
+    </span>
+  );
+}
+
+/** What a child chat asks, under what the Lead itself does: one quiet row that opens it. */
+function LeadAttentionRow({ waiting, onOpenManaging, underAvatar }: {
+  waiting: WaitingThread;
+  onOpenManaging: () => void;
+  /** The line above starts with the 28px avatar, not the small activity glyph. */
+  underAvatar: boolean;
+}) {
+  const { spoken, action } = attentionWords(waiting);
+  return (
+    <button
+      type="button"
+      onClick={waiting.others === 0 ? waiting.onOpen : onOpenManaging}
+      title={`${spoken}\n${action}`}
+      aria-label={`${spoken}. ${action}`}
+      data-testid="lead-attention-row"
+      className={cn(
+        "group flex min-h-6 min-w-0 max-w-full items-center rounded-md py-0.5 pr-2 text-left font-sans text-[length:calc(var(--chat-font-size)*12/14)] leading-tight outline-none transition-colors hover:bg-fg/[0.04] focus-visible:ring-1 focus-visible:ring-[var(--color-accent)]",
+        underAvatar ? "gap-2.5 pl-1" : "gap-1.5",
+      )}
+    >
+      <span aria-hidden className={cn("inline-flex shrink-0 justify-center", underAvatar ? "w-7" : "w-[1.6em]", SESSION_TONE_TEXT_CLASS.amber)}>
+        <span className="h-1.5 w-1.5 rounded-full bg-current" />
+      </span>
+      <span className="flex min-w-0 items-baseline gap-1.5">
+        <span className="min-w-[6em] truncate text-fg/70 transition-colors group-hover:text-fg">{waiting.title}</span>
+        <NeedsYouWords others={waiting.others} />
+        {/* In a narrow pane the ask gives way before the name does. */}
+        <span className="min-w-0 shrink-[999] truncate text-fg/50" data-testid="lead-waiting-asks">· {waiting.asks}</span>
+      </span>
+      <CaretRight size={10} weight="bold" className={cn("shrink-0 text-fg/45 transition-colors group-hover:text-fg/80", underAvatar && "-ml-1")} aria-hidden />
+    </button>
+  );
+}
+
 /**
- * The Lead thread's single status line:
+ * The request of an idle Lead's child, with nothing else to show. Two lines, so
+ * neither the thread's name nor what it asks loses its room to the other.
+ */
+function LeadAttentionAlone({ lead, seed, waiting, onOpenManaging }: {
+  lead: SessionLeadConfig;
+  seed: string;
+  waiting: WaitingThread;
+  onOpenManaging: () => void;
+}) {
+  const { spoken, action } = attentionWords(waiting);
+  return (
+    <button
+      type="button"
+      onClick={waiting.others === 0 ? waiting.onOpen : onOpenManaging}
+      title={`${spoken}\n${action}`}
+      aria-label={`${spoken}. ${action}`}
+      data-testid="lead-working-footer"
+      data-lead-footer-mode="needs_you"
+      className="group flex min-w-0 max-w-full items-center gap-2.5 rounded-lg p-1 pr-2 text-left outline-none focus-visible:ring-1 focus-visible:ring-[var(--color-accent)]"
+    >
+      <LeadWorkingAvatar lead={lead} seed={seed} mode="blocked" />
+      <span className="flex min-w-0 flex-col gap-0.5">
+        <span className="flex min-w-0 items-baseline gap-1.5 text-[length:calc(var(--chat-font-size)*13/14)] leading-tight">
+          <span className="min-w-[4em] truncate font-medium text-fg/80 transition-colors group-hover:text-fg">{waiting.title}</span>
+          <NeedsYouWords others={waiting.others} />
+        </span>
+        <span className="min-w-0 truncate text-[length:calc(var(--chat-font-size)*12/14)] leading-tight text-fg/55" data-testid="lead-waiting-asks">
+          {waiting.asks}
+        </span>
+      </span>
+    </button>
+  );
+}
+
+/**
+ * The Lead thread's status line, and under it what a child chat asks:
  * - During a Lead turn: DAEX's shared activity glyph and gliding label
  *   (ThinkingIndicator, tinted in the Lead's contrast-safe color), same steady
  *   hold and elapsed timer as a normal thread, optional running tool progress,
  *   expandable tool details on click, plus quiet helper/failure badges.
  * - While the Lead is idle and helpers work: familiar calm Lead avatar pose
  *   and a single steady aggregate/single-helper line.
- * - On genuine unresolved needs-you / failure: actionable status kept visible
- *   even alongside active work.
+ * - When a child chat needs the person: its own row under the line above, never
+ *   in place of it. Only a Lead with nothing else to say shows the request alone.
+ * - On a genuine unresolved failure: actionable status kept visible.
  * - On pure passive waiting (PR watch / scheduled check / running monitor):
  *   quiet, static icon + purpose/time with zero busy animation.
  * - When truly idle: renders nothing.
@@ -260,60 +348,12 @@ export const LeadWorkingFooter = React.memo(function LeadWorkingFooter({
     return subscribeToTicker(1_000, tick);
   }, [ownTurnActive, startedAt]);
 
-  // 1. Child needs user input/approval (highest priority, stays visible alongside active work).
-  if (waitingThread) {
-    const others = waitingThread.others;
-    const needs = others > 0 ? `needs you, and ${others} more` : "needs you";
-    const spoken = `${waitingThread.title} ${needs}: ${waitingThread.asks}`;
-    const working = activeCrewCount > 0 ? `${activeCrewCount} working` : ownTurnActive ? "working" : null;
-    const failed = failure && failure.failedCount > 0
-      ? `${failure.failedCount} failed`
-      : failure?.ownFailed
-        ? "last turn failed"
-        : null;
-    const tallies = [failed, working].filter(Boolean).join(" · ");
-    // Two lines, so neither the thread's name nor what it asks loses its room
-    // to the other: who needs the person (and what else goes on), then the ask.
-    return (
-      <>
-        <button
-          type="button"
-          onClick={others === 0 ? waitingThread.onOpen : onOpenManaging}
-          title={`${spoken}${tallies ? `\n${tallies}` : ""}\n${others > 0 ? "Show managed threads" : "Open the chat"}`}
-          data-testid="lead-working-footer"
-          data-lead-footer-mode="needs_you"
-          className="group flex min-w-0 max-w-full items-center gap-2.5 rounded-lg p-1 pr-2 text-left outline-none focus-visible:ring-1 focus-visible:ring-[var(--color-accent)]"
-        >
-          <LeadWorkingAvatar lead={lead} seed={seed} mode="blocked" />
-          <span className="flex min-w-0 flex-col gap-0.5">
-            <span className="flex min-w-0 items-baseline gap-1.5 text-[length:calc(var(--chat-font-size)*13/14)] leading-tight">
-              <span className="min-w-[4em] truncate font-medium text-fg/80 transition-colors group-hover:text-fg">{waitingThread.title}</span>
-              <span className={cn("shrink-0 whitespace-nowrap font-medium", SESSION_TONE_TEXT_CLASS.amber)}>
-                <span className="underline decoration-current/50 decoration-1 underline-offset-[3px] transition-colors group-hover:decoration-current">needs you</span>
-                {others > 0 ? `, and ${others} more` : null}
-              </span>
-              {tallies ? (
-                // In a narrow pane these give way before the name does.
-                <span className="min-w-0 shrink-[999] truncate text-fg/45">
-                  {failed ? <span className={SESSION_TONE_TEXT_CLASS.red}>· {failed} </span> : null}
-                  {working ? `· ${working}` : null}
-                </span>
-              ) : null}
-            </span>
-            <span
-              className="min-w-0 truncate text-[length:calc(var(--chat-font-size)*12/14)] leading-tight text-fg/55"
-              data-testid="lead-waiting-asks"
-            >
-              {waitingThread.asks}
-            </span>
-          </span>
-        </button>
-        <span role="status" className="sr-only">{spoken}</span>
-      </>
-    );
-  }
+  const helpersWorking = Boolean(crewActivityLine || leadBackgroundWorking || handingOff);
+  const hasFailure = Boolean(failure && (failure.ownFailed || failure.failedCount > 0));
 
-  // 2. Lead's own active turn: shared DAEX activity glyph tinted in the Lead's color,
+  let activityLine: React.ReactNode = null;
+
+  // 1. Lead's own active turn: shared DAEX activity glyph tinted in the Lead's color,
   //    matching the normal thread's steady label, progress, timer and tool details.
   if (ownTurnActive) {
     const helperBadge = activeCrewCount > 0
@@ -355,7 +395,7 @@ export const LeadWorkingFooter = React.memo(function LeadWorkingFooter({
       </span>
     );
 
-    return (
+    activityLine = (
       <div className="min-w-0 max-w-full" data-testid="lead-working-footer" data-lead-footer-mode="lead_turn">
         <div className="flex max-w-full items-center gap-2">
           {hasToolActivity ? (
@@ -420,10 +460,8 @@ export const LeadWorkingFooter = React.memo(function LeadWorkingFooter({
         </AnimatePresence>
       </div>
     );
-  }
-
-  // 3. Lead is idle while helpers (or a non-passive Lead background task, or brief handoff) are working.
-  if (crewActivityLine || leadBackgroundWorking || handingOff) {
+  } else if (helpersWorking) {
+    // 2. Lead is idle while helpers (or a non-passive Lead background task, or brief handoff) are working.
     const head = crewActivityLine?.head ?? (leadBackgroundWorking ? "Running background task" : "Wrapping up");
     const detail = crewActivityLine?.detail ?? null;
     const waitingSuffix = crewActivityLine?.waitingSuffix ?? null;
@@ -440,7 +478,7 @@ export const LeadWorkingFooter = React.memo(function LeadWorkingFooter({
       ? formatHelpersTooltip(activeHelpers, crewActivityLine, failure)
       : `${head}\nClick to open Managing`;
 
-    return (
+    activityLine = (
       <div
         className="flex min-w-0 max-w-full items-center gap-1"
         data-testid="lead-working-footer"
@@ -494,10 +532,8 @@ export const LeadWorkingFooter = React.memo(function LeadWorkingFooter({
         ) : null}
       </div>
     );
-  }
-
-  // 4. Genuine unresolved failure when idle (matches sidebar badge & tooltip — never masked as passive wait).
-  if (failure && (failure.ownFailed || failure.failedCount > 0)) {
+  } else if (failure && hasFailure) {
+    // 3. Genuine unresolved failure when idle (matches sidebar badge & tooltip — never masked as passive wait).
     const label = failure.ownFailed
       ? "Last turn failed"
       : failure.failedCount === 1 && failure.firstThreadTitle
@@ -506,7 +542,7 @@ export const LeadWorkingFooter = React.memo(function LeadWorkingFooter({
     const onClick = !failure.ownFailed && failure.failedCount === 1 && failure.onOpenFirst
       ? failure.onOpenFirst
       : onOpenManaging;
-    return (
+    activityLine = (
       <>
         <button
           type="button"
@@ -525,14 +561,12 @@ export const LeadWorkingFooter = React.memo(function LeadWorkingFooter({
         <span role="status" className="sr-only">{label}</span>
       </>
     );
-  }
-
-  // 5. Pure passive waiting (ordinary quiet/static PR watch or scheduled-work treatment; no busy animation).
-  if (passiveWait) {
+  } else if (passiveWait) {
+    // 4. Pure passive waiting (ordinary quiet/static PR watch or scheduled-work treatment; no busy animation).
     const tooltip = passiveWait.detail
       ? `${passiveWait.label}\n${passiveWait.detail}\nClick to view details`
       : `${passiveWait.label}\nClick to view details`;
-    return (
+    activityLine = (
       <button
         type="button"
         onClick={onOpenManaging}
@@ -548,6 +582,25 @@ export const LeadWorkingFooter = React.memo(function LeadWorkingFooter({
     );
   }
 
-  // 6. Truly idle: render nothing (ordinary thread behavior after final message).
-  return null;
+  // 5. Truly idle with nothing asked: render nothing (ordinary thread behavior after final message).
+  if (!activityLine && !waitingThread) return null;
+
+  return (
+    <div className="flex min-w-0 max-w-full flex-col items-start gap-0.5" data-testid="lead-footer">
+      {activityLine}
+      {waitingThread ? (
+        activityLine ? (
+          <LeadAttentionRow
+            waiting={waitingThread}
+            onOpenManaging={onOpenManaging}
+            underAvatar={!ownTurnActive && (helpersWorking || hasFailure)}
+          />
+        ) : (
+          <LeadAttentionAlone lead={lead} seed={seed} waiting={waitingThread} onOpenManaging={onOpenManaging} />
+        )
+      ) : null}
+      {/* Mounted before a request arrives, so a screen reader hears it arrive, and once. */}
+      <span role="status" className="sr-only">{waitingThread ? attentionWords(waitingThread).spoken : ""}</span>
+    </div>
+  );
 });

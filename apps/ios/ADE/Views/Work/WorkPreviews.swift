@@ -564,10 +564,12 @@ func workPreviewChatSessionView(
   provider: String? = nil,
   providerSignInHost: ProviderAccountsHost? = nil,
   providerSignInMachineName: String? = nil,
+  billingHold: WorkCloudBillingHold? = nil,
   isStreaming: Bool = false,
   ctoLive: CtoLiveModel? = nil,
   modelUpgradeCandidates: [String]? = nil,
   editSummary: ((inout AgentChatSessionSummary) -> Void)? = nil,
+  parentTitle: String? = nil,
   chatGoal: ChatGoal? = nil,
   codexGoal: AgentChatCodexGoal? = nil,
   artifacts: [ComputerUseArtifactSummary] = [WorkPreviewData.artifact],
@@ -599,7 +601,7 @@ func workPreviewChatSessionView(
     summary.compactFirstMinTokens = 1_000
     summary.promptCache = AgentChatPromptCache(ttl: "5m", since: nil)
   }
-  var summaryContext = WorkChatSummaryRenderContext(summary)
+  var summaryContext = WorkChatSummaryRenderContext(summary, parentTitle: parentTitle)
   summaryContext.offersSideChat = !isSideChat
   let actions = WorkChatSessionActions(
     onOpenLane: {},
@@ -628,6 +630,7 @@ func workPreviewChatSessionView(
     onSelectCodexFastMode: { _ in true },
     onSelectCopilotTiers: { _, _ in true }
   )
+  if billingHold != nil { actions.onReviewCloudKey = {} }
   var view = WorkChatSessionView(
     session: WorkChatSessionRenderContext(WorkPreviewData.terminalSession),
     chatSummaryContext: summaryContext,
@@ -661,7 +664,7 @@ func workPreviewChatSessionView(
     isLive: isLive,
     hostUnreachable: false,
     canComposeMessages: true,
-    canSendMessages: true,
+    canSendMessages: billingHold == nil,
     sendWillQueue: false,
     sendWillQueueIsReconnect: false,
     activeSendModesAvailable: true,
@@ -679,6 +682,12 @@ func workPreviewChatSessionView(
     scheduledWorkSnapshotsRenderSignature: workScheduledWorkSnapshotsRenderSignature([]),
     previewLaneTools: laneTools
   )
+  if let billingHold {
+    view.providerSignInIsAdeCloud = true
+    view.cloudChatUsesKey = billingHold.onKey
+    view.sendBlockedReason = billingHold.message
+    view.cloudBillingFailure = billingHold.reason
+  }
   view.onOpenSideChat = onOpenSideChat
   view.onBackgroundCommand = onBackgroundCommand
   view.ctoLive = ctoLive
@@ -2225,6 +2234,11 @@ enum ADEPreviewScreen: String, CaseIterable {
   /// Two DAEX Leads on the shelf, one with three managed chats. See
   /// `WorkListPreviewData.leadsFixture`.
   case workListLeads = "work-list-leads"
+  /// The same Leads shelf with one Lead's avatar drawing in the background,
+  /// so the regenerating ring can be checked without a host.
+  case workListLeadsGenerating = "work-list-leads-generating"
+  /// A chat reporting to its parent, with the takeover card above the composer.
+  case workTakeover = "work-takeover"
   /// An OpenCode chat with a goal (the shared `ChatGoal` record) in the
   /// composer's goal chip. `-adePreviewOpenGoal` opens its sheet.
   case chatGoal = "chat-goal"
@@ -2991,6 +3005,14 @@ struct ADEPreviewScreenHost: View {
       WorkListPreviewHost(states: true)
     case .workListLeads:
       WorkListPreviewHost(leads: true)
+    case .workListLeadsGenerating:
+      WorkListPreviewHost(leads: true, leadsGenerating: true)
+    case .workTakeover:
+      NavigationStack {
+        workTakeoverPreviewChat()
+      }
+      .environmentObject(WorkPreviewData.syncService)
+      .environmentObject(WorkPreviewData.dictationController)
     case .chatGoal:
       NavigationStack {
         workPreviewChatSessionView(
@@ -4333,6 +4355,24 @@ final class WorkRootPreviewFixture {
   }
 }
 
+/// `work-takeover`: the real chat view with a subagent snapshot and the
+/// takeover card above its composer, no host needed.
+@MainActor
+private func workTakeoverPreviewChat() -> some View {
+  var view = workPreviewChatSessionView(
+    provider: "claude",
+    editSummary: { summary in
+      summary.spawnKind = .subagent
+      summary.orchestrationParentSessionId = "preview-takeover-parent"
+      summary.subagentTakeoverPromptShownAt = nil
+    },
+    parentTitle: "Ship the 2.0 release"
+  )
+  view.onTakeOverSubagent = {}
+  view.onKeepReportingSubagent = {}
+  return view
+}
+
 /// Mounts the real `WorkRootScreen` over `WorkListPreviewData`. Launch flags:
 ///
 ///     -adeWorkFixtureBurst <hz>          fake SyncService publishes (objectWillChange)
@@ -4343,6 +4383,8 @@ struct WorkListPreviewHost: View {
   var states = false
   /// `work-list-leads`: the DAEX Leads shelf.
   var leads = false
+  /// The first Lead is drawing a fresh avatar (ring), after the sheet closed.
+  var leadsGenerating = false
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   private var syncService: SyncService { syncPublishes.service }
   @StateObject private var drawer = ActivityDrawerModel()
@@ -4373,7 +4415,7 @@ struct WorkListPreviewHost: View {
     guard !seeded else { return }
     let defaults = UserDefaults.standard
     syncService.pinActiveProjectForPreview(projectId: WorkListPreviewData.projectId)
-    let fixture = leads ? WorkListPreviewData.leadsFixture()
+    let fixture = leads ? WorkListPreviewData.leadsFixture(generating: leadsGenerating)
       : states ? WorkListPreviewData.statesFixture() : WorkListPreviewData.fixture()
     let pushAfter = defaults.double(forKey: "adeWorkFixturePushChatAfter")
     if pushAfter > 0 {
@@ -4521,8 +4563,8 @@ enum WorkListPreviewData {
   /// `work-list-leads`: a working Lead with a running, a waiting and a finished
   /// managed chat and a peer, two Leads at rest (an older host settled one and
   /// snoozed it), and a plain chat below the shelf.
-  static func leadsFixture() -> WorkRootPreviewFixture {
-    let rows: [Row] = [
+  static func leadsFixture(generating: Bool = false) -> WorkRootPreviewFixture {
+    var rows: [Row] = [
       Row(id: "wl-lead-release", lane: primary, title: "Ship the 2.0 release", state: "running", minutesAgo: 1,
           preview: "Two chats are running; one waits for you.", lead: createDefaultLeadConfig(seed: "rocket release", color: "#4C8DFF")),
       Row(id: "wl-lead-1", lane: hub, title: "Retry failed payments", state: "running", minutesAgo: 1,
@@ -4543,6 +4585,9 @@ enum WorkListPreviewData {
       Row(id: "wl-lead-plain", lane: docs, title: "Rewrite the lanes guide", state: "running", minutesAgo: 3,
           preview: "Updating the screenshots for the new lane header."),
     ]
+    if generating, let index = rows.firstIndex(where: { $0.lead != nil }) {
+      rows[index].lead?.avatar.generating = true
+    }
     return fixture(rows: rows, lanes: [primary, hub, perf, sim, docs])
   }
 
@@ -5400,20 +5445,21 @@ private struct WorkCloudClaudeLoginPreviewHost: View {
   private static let transcript: [WorkChatEnvelope] = {
     let sessionId = WorkPreviewData.chatSummary.sessionId
     let stamp = ISO8601DateFormatter().string(from: Date().addingTimeInterval(-120))
+    let rejected = ProcessInfo.processInfo.arguments.contains("-adePreviewRejectedCloudKey")
     var failure = WorkChatEnvelope(
       sessionId: sessionId,
       timestamp: stamp,
       sequence: 2,
       event: .error(
-        message: "Claude Code is not signed in.",
+        message: rejected ? "The provider rejected the API key." : "Claude Code is not signed in.",
         detail: nil,
-        category: "auth",
+        category: rejected ? WorkBillingFailure.rejectedKey.rawValue : "auth",
         turnId: "turn-1",
-        title: "Authentication issue",
+        title: rejected ? "API key rejected" : "Authentication issue",
         nextAction: ""
       )
     )
-    failure.signedOutAgent = "claude"
+    if !rejected { failure.signedOutAgent = "claude" }
     return [
       WorkChatEnvelope(sessionId: sessionId, timestamp: stamp, sequence: 1, event: .userMessage(text: "Add a dark mode switch to the settings screen", attachments: nil, turnId: "turn-1", steerId: nil, deliveryState: nil, processed: true)),
       failure,
@@ -5432,6 +5478,9 @@ private struct WorkCloudClaudeLoginPreviewHost: View {
       provider: mirrored ? "codex" : "claude",
       providerSignInHost: machine,
       providerSignInMachineName: Brand.cloudName,
+      billingHold: beforeSend || mirrored ? nil : WorkCloudBillingHold.latest(
+        in: Self.transcript, sessionId: WorkPreviewData.chatSummary.sessionId, provider: "claude", onKey: true
+      ),
       isStreaming: mirrored,
       artifacts: []
     )

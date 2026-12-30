@@ -82,14 +82,37 @@ export function leadSources(
 
 export function requireSource(source: LeadSource, now: readonly LeadSource[]): LeadSource {
   const current = now.find((entry) => entry.pin.key === source.pin.key);
-  if (!current || current.pin.kind !== source.pin.kind
-    || (current.pin.kind === "remote" && source.pin.kind === "remote" &&
-      (current.pin.targetId !== source.pin.targetId || current.pin.projectId !== source.pin.projectId))
-    || current.pin.rootPath !== source.pin.rootPath
-    || source.generation !== current.generation || current.state !== source.state
-    || current.cloud?.instanceId !== source.cloud?.instanceId || current.cloud?.laneId !== source.cloud?.laneId
-    || current.savedKey !== source.savedKey || current.state === "unavailable" || current.state === "off") {
-    throw new Error(`Can't verify ${source.name}. Check its connection and reopen Delete Lead.`);
+  const baseIdentityMatches = Boolean(
+    current
+    && current.pin.kind === source.pin.kind
+    && (current.pin.kind !== "remote" || source.pin.kind !== "remote"
+      || (current.pin.targetId === source.pin.targetId && current.pin.projectId === source.pin.projectId))
+    && current.pin.rootPath === source.pin.rootPath
+    && source.generation === current.generation
+    && current.cloud?.instanceId === source.cloud?.instanceId
+    && current.cloud?.laneId === source.cloud?.laneId,
+  );
+  const savedKeyMatches = current?.savedKey === source.savedKey;
+  if (!current || !baseIdentityMatches || !savedKeyMatches || current.state !== source.state || current.state === "unavailable" || current.state === "off") {
+    const error = new Error(`Can't verify ${source.name}. Check its connection and reopen Delete Lead.`);
+    // Tag a pure live->off/unavailable disconnect as transient so bounded chat.delete
+    // retries keep waiting for reconnect across remaining backoff slots while still
+    // requiring live ownership verification before any replay. For an awake cloud
+    // computer, dropping offline causes `cloudMachineKeyAtRest` to flip `savedKey`
+    // from null to that same computer's machineKey, so accept that transition here.
+    const sameCloudDisconnectSavedKey = source.savedKey == null
+      && current?.savedKey != null
+      && source.cloud?.machineKey != null
+      && current.savedKey.toLowerCase() === source.cloud.machineKey.toLowerCase();
+    if (
+      baseIdentityMatches
+      && (savedKeyMatches || sameCloudDisconnectSavedKey)
+      && source.state === "live"
+      && (current?.state === "off" || current?.state === "unavailable")
+    ) {
+      throw Object.assign(error, { code: "not_connected" });
+    }
+    throw error;
   }
   return current;
 }

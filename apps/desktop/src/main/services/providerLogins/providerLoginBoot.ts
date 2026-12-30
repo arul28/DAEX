@@ -4,31 +4,31 @@
  * now drops them, so only a computer made before that has them), and the one moment
  * the brain takes them out of its env (P5 step 2a, fix B1).
  *
- * The boot leaves them in place and runs the old path (`applyCloudSignIns`
- * writes Codex's key file), so a computer whose sign-in sync is off (a dev
- * bundle, sync off, an embedded runtime) or whose vault never becomes ready
- * keeps every key it was made with. The sync calls `takeCloudSignInEnv` at
- * its first apply, which runs only with a signed-in account and a ready vault.
- * From then on the vault decides: apply puts a saved key back while ADE Cloud
- * uses it, so a key never outranks a carried sign-in.
+ * Native OpenAI and Gemini keys leave the environment before the host
+ * starts. The first signed-in sync takes the other legacy variables and
+ * restores only provider keys that belong to a machine-wide login.
  *
  * Claude Code manages its own sign-in outside this list.
  * Nothing here logs a value.
  */
 
 import { CLOUD_SIGN_INS } from "../../../shared/cloudSignIns";
+import { cloudCodexGatewayKeys } from "../adeCloud/cloudSignInBoot";
+import type { AppliedStateFile } from "./providerLoginApply";
 
 /**
  * Take the saved key variables out of `env`. Returns what it
  * took, name to value, for apply's one adoption of the old Codex key file.
  * Log only the names.
  */
-export function takeCloudSignInEnv(env: NodeJS.ProcessEnv = process.env): Readonly<Record<string, string>> {
+export function takeCloudSignInEnv(env: NodeJS.ProcessEnv = process.env, applied?: AppliedStateFile): Readonly<Record<string, string>> {
   const taken: Record<string, string> = {};
   for (const spec of CLOUD_SIGN_INS) {
     if (spec.id === "claude") continue;
     const value = env[spec.env];
     if (typeof value !== "string" || !value.trim()) continue;
+    // Neither take the gateway's own key nor adopt a matching login file.
+    if (spec.id === "codex" && cloudCodexGatewayKeys(env, applied).includes("OPENAI_API_KEY")) continue;
     taken[spec.env] = value.trim();
     delete env[spec.env];
   }

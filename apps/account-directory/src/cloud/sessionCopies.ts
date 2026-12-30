@@ -2,6 +2,7 @@ import { requestNetwork } from "./sponsoredConsent";
 import { requestMachineKey } from "../machineGrants";
 import { checkMissingObject, storageAccessFailed } from "../operationalFailures";
 import { normalizeSessionStatusNote } from "../../../desktop/src/shared/sessionStatusNote";
+import { readCliSessionRoute } from "../../../desktop/src/shared/cliSessionRoute";
 import type { CloudWaitUntil } from "./analytics";
 import {
   CLOUD_INSTANCE_HEADER,
@@ -165,8 +166,12 @@ function readSessionRowInput(value: unknown): CloudSessionRowInput | null {
   };
   if ((laneId && !ROW_ID.test(laneId)) || (parentChatId && !ROW_ID.test(parentChatId))) return null;
   if (lastActivityAt && Number.isNaN(Date.parse(lastActivityAt))) return null;
+  const revision = kind === "cli" ? record.cliHistoryRevision : undefined;
+  if (revision !== undefined && (typeof revision !== "string" || !/^[a-f0-9]{32}$/.test(revision))) return null;
   return {
     kind,
+    ...(revision ? { cliHistoryRevision: revision } : {}),
+    ...(kind === "cli" && record.cliRoute !== undefined ? { cliRoute: readCliSessionRoute(record.cliRoute) } : {}),
     title: pickText(record, "title", 300),
     laneId,
     laneName: pickText(record, "laneName", 200),
@@ -259,11 +264,14 @@ async function rowOf(keys: UserKeys, row: SessionRow): Promise<CloudSessionRow> 
   const workGroup = cloudWorkGroupOf(record.workGroup);
   const startedAt = text("startedAt");
   const statusNote = text("statusNote");
+  const revision = row.kind === "cli" ? text("cliHistoryRevision") : null;
   return {
     machineKey: row.machine_key,
     sessionId: row.session_id,
     instanceId: row.instance_id,
     kind: row.kind === "cli" ? "cli" : "shell",
+    ...(revision ? { cliHistoryRevision: revision } : {}),
+    ...(row.kind === "cli" && record.cliRoute !== undefined ? { cliRoute: readCliSessionRoute(record.cliRoute) } : {}),
     title: text("title"),
     laneId: row.lane_id,
     laneName: text("laneName"),
@@ -337,7 +345,10 @@ async function handlePut(request: Request, env: CloudEnv, bucket: R2Bucket, user
   const lastActivity = input.lastActivityAt ? Date.parse(input.lastActivityAt) : null;
   const pending = await pendingValuesAtSave(env, keys, computer, { userId, machineKey, sessionId, lastActivityMs: lastActivity, saysGroup: input.workGroup !== undefined }, now);
   const aad = summaryAad(userId, machineKey, sessionId);
-  const sealSummary = ({ workGroup, startedAt, statusNote }: Pick<CloudSessionRow, "workGroup" | "startedAt" | "statusNote">) => sealJson(keys, aad, {
+  const sealSummary = ({ workGroup, startedAt, statusNote, cliRoute }: Pick<CloudSessionRow, "workGroup" | "startedAt" | "statusNote" | "cliRoute">) => sealJson(keys, aad, {
+    ...(cliRoute ? { cliRoute } : {}),
+    // An older writer replaces the screen too. Never retain a previous screen's revision.
+    ...(input.cliHistoryRevision ? { cliHistoryRevision: input.cliHistoryRevision } : {}),
     title: input.title,
     laneName: input.laneName,
     toolType: input.toolType,
@@ -381,10 +392,12 @@ async function handlePut(request: Request, env: CloudEnv, bucket: R2Bucket, user
     }
     // An older computer says nothing about the group, the start or the note: the copy keeps what it has now.
     const keepsGroup = input.workGroup === undefined && !pending.groupEnded;
-    const held = existing && (keepsGroup || input.startedAt === undefined || input.statusNote === undefined)
+    const keepsRoute = input.kind === "cli" && input.cliRoute === undefined;
+    const held = existing && (keepsRoute || keepsGroup || input.startedAt === undefined || input.statusNote === undefined)
       ? await openJson(keys, aad, existing.summary_sealed) as Record<string, unknown> | null | undefined
       : null;
     summary = await sealSummary({
+      cliRoute: keepsRoute && held?.cliRoute !== undefined ? readCliSessionRoute(held.cliRoute) : input.cliRoute,
       workGroup: keepsGroup ? cloudWorkGroupOf(held?.workGroup) : input.workGroup,
       startedAt: input.startedAt ?? (typeof held?.startedAt === "string" ? held.startedAt : null),
       statusNote: input.statusNote === undefined ? normalizeSessionStatusNote(held?.statusNote) : input.statusNote,

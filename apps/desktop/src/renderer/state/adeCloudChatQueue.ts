@@ -160,7 +160,9 @@ function publish(key: string, next: AdeCloudChatQueueState): void {
     && !next.failed.some((message) => message.launchId === launch)) {
     refreshCloudMachines();
     // Lazy: the lanes module reaches this one through the saved chats' sync.
-    void import("./crossMachineLanes").then(({ requestCloudSavedChatsRead }) => requestCloudSavedChatsRead());
+    void import("./crossMachineLanes")
+      .then(({ requestCloudSavedChatsRead }) => requestCloudSavedChatsRead())
+      .catch(() => undefined);
   }
   pruneMapCap(states, MAX_TRACKED_CHATS);
   for (const listener of listeners) listener();
@@ -217,7 +219,9 @@ export async function refreshAdeCloudChatQueue(machineKey: string, chatId: strin
     const seen = new Set(elsewhere((states.get(key) ?? current).messages).map((message) => message.messageId));
     if (elsewhere(openRows(messages)).some((message) => !seen.has(message.messageId))) {
       refreshCloudMachines();
-      void import("./crossMachineLanes").then(({ requestCloudSavedChatsRead }) => requestCloudSavedChatsRead());
+      void import("./crossMachineLanes")
+        .then(({ requestCloudSavedChatsRead }) => requestCloudSavedChatsRead())
+        .catch(() => undefined);
     }
     publish(key, { ...(states.get(key) ?? current), messages: openRows(messages), failed: failedRows(messages), readFailed: false });
   } catch (error) {
@@ -371,6 +375,8 @@ export type SavedChatQueueSend = (location: SavedChatQueueTarget, args: AgentCha
 export const sendThroughAdeCloudQueue: SavedChatQueueSend = async (location, args) => {
   const send = window.ade?.cloud?.sendChatMessage;
   if (!send) return "unsupported";
+  // The queue has no key revision field. Keep the check on the direct send.
+  if (args.cloudKeyVersion !== undefined) return "unsupported";
   // Files go with a direct send: the queue takes text only from here.
   if ((args.attachments?.length ?? 0) > 0 || (args.contextAttachments?.length ?? 0) > 0) return "unsupported";
   // So do thread comments: the host adds them to the message, and a queued

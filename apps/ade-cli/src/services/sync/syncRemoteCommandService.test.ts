@@ -980,13 +980,13 @@ describe("createSyncRemoteCommandService", () => {
     const { service } = createService({ projectRoot });
 
     try {
-      const result = await service.execute(makePayload("chat.saveTempAttachment", {
+      const result = await service.execute(makePayload("chat.savePrivateTempAttachment", {
         dataUrl: `data:image/png;base64,${png.toString("base64")}`,
         filename: "pasted.png",
-      })) as { path: string; mimeType: string; previewDataUrl: string | null };
+      })) as { path: string };
 
-      expect(result.mimeType).toBe("image/png");
-      expect(result.previewDataUrl).toBeNull();
+      expect(result).toMatchObject({ mimeType: "image/png", byteLength: png.length, previewDataUrl: null });
+      if (process.platform !== "win32") expect((await fs.promises.stat(result.path)).mode & 0o777).toBe(0o600);
       expect(result.path.startsWith(path.join(projectRoot, ".daex", "attachments"))).toBe(true);
       await expect(fs.promises.readFile(result.path)).resolves.toEqual(png);
     } finally {
@@ -1299,22 +1299,23 @@ describe("remote CLI moves", () => {
   const shell = { ...cli, id: "shell", toolType: "shell" };
   const untracked = { ...cli, id: "untracked", tracked: false };
 
-  it("projects move state on tracked CLI rows in Work lists and detail", async () => {
+  it("projects Scout parents and moves on tracked CLI rows in Work lists and detail", async () => {
+    const child = { ...cli, orchestrationParentSessionId: "parent", parentIdentityKey: "cto" };
     const moves = new Map([[cli.id, { state: "sending" }]]);
     const { service } = createService({
-      sessionService: { list: () => [cli, shell, untracked], get: () => cli },
-      agentChatService: { getCliCrossMachineMoves: (ids: string[]) => {
-        expect(ids).toEqual([cli.id]);
-        return moves;
-      } },
+      sessionService: { list: () => [child, shell, untracked], get: () => child },
+      agentChatService: {
+        getHiddenChatMarker: async (id: string) => id === "parent" ? { identityKey: "cto", botId: "release" } : null,
+        getCliCrossMachineMoves: (ids: string[]) => { expect(ids).toEqual([cli.id]); return moves; },
+      },
     });
     for (const openOnly of [false, true]) {
       const list = await service.execute(makePayload("work.listSessions", { laneId: cli.laneId, openOnly }));
-      expect(list).toMatchObject([{ id: cli.id, crossMachineHandoff: { state: "sending" } }, shell, untracked]);
+      expect(list).toMatchObject([{ ...child, parentBotId: "release", crossMachineHandoff: { state: "sending" } }, shell, untracked]);
     }
     moves.set(cli.id, { state: "failed" });
-    expect(await service.execute(makePayload("work.getSession", { sessionId: cli.id })))
-      .toMatchObject({ id: cli.id, crossMachineHandoff: { state: "failed" } });
+    const detail = await service.execute(makePayload("work.getSession", { sessionId: cli.id }));
+    expect(detail).toMatchObject({ ...child, parentBotId: "release", crossMachineHandoff: { state: "failed" } });
   });
 
   it.each(["start", "prepare", "preview"])("allows only a tracked CLI to %s a move without a target model", async (verb) => {
@@ -1413,18 +1414,16 @@ describe("web-reachable settings and lane-risk commands", () => {
     try {
       const { service } = createService();
       const descriptor = (action: string) => service.getDescriptors().find((entry) => entry.action === action);
-      // Reads open to any paired viewer; changes and a running sign-in's
-      // status (its link and device code) only to a controller. All are
-      // machine-wide, so none needs a project.
+      // Viewers can inspect accounts. Only controllers can manage keys or
+      // access sign-in links and device codes. Neither role needs a project.
       for (const action of ["providerAccounts.list", "providerAccounts.getSettings"]) {
         expect(descriptor(action)).toMatchObject({ scope: "runtime", policy: { viewerAllowed: true } });
       }
       for (const action of [
         "providerAccounts.setDefault", "providerAccounts.loginStart", "providerAccounts.loginStatus",
         "ai.getMachineStatus", "ai.getProviderMachineSettings", "ai.setProviderMachineSettings",
-        "ai.listClaudeApiKeys", "ai.listProviderApiKeys", "ai.verifyProviderSignIn",
-        // An agent CLI's or Antigravity's sign-in from the phone: its status
-        // carries the link and device code too.
+        "ai.listAccountProviderApiKeys", "ai.saveAccountProviderApiKey", "ai.setProviderApiKeyWhere", "ai.testProviderApiKey",
+        "ai.listClaudeApiKeys", "ai.listProviderApiKeys", "ai.addProviderApiKey", "ai.removeProviderApiKey", "ai.verifyProviderSignIn",
         "ai.cliLoginStart", "ai.cliLoginStatus", "ai.cliLoginSubmitCode", "ai.cliLoginCancel",
         "ai.antigravitySignInStart", "ai.antigravitySignInStatus", "ai.antigravitySignInComplete", "ai.antigravitySignInCancel",
       ]) {
@@ -1448,18 +1447,18 @@ describe("web-reachable settings and lane-risk commands", () => {
         service.execute(makePayload(`providerAccounts.${action}`, args)) as Promise<any>;
       const created = await run("create", { provider: "claude", label: "Work" });
       await run("setDefault", { id: created.instance.id });
-      await run("setSettings", { provider: "claude", settings: { smartBalance: true } });
+      await run("setSettings", { provider: "claude", settings: { smartBalance: true, preferApiKey: true } });
 
       const listed = await run("list", { provider: "claude" });
       expect(listed.instances.find((instance: any) => instance.isDefault)?.id).toBe("work");
-      await expect(run("getSettings", { provider: "claude" })).resolves.toMatchObject({ settings: { smartBalance: true } });
+      await expect(run("getSettings", { provider: "claude" })).resolves.toMatchObject({ settings: { smartBalance: true, preferApiKey: true } });
 
       // The default cannot be removed; the base login takes the default back first.
       await run("setDefault", { id: "claude" });
       await expect(run("remove", { id: created.instance.id })).resolves.toMatchObject({ removed: true });
       expect((await run("list", { provider: "claude" })).instances.map((instance: any) => instance.id)).toEqual(["claude"]);
       await expect(service.execute(makePayload("ai.listProviderApiKeys", { provider: "openai" }))).rejects.toThrow("API key store not initialized");
-      for (const provider of ["codex", "antigravity"]) {
+      for (const provider of ["codex", "antigravity", "pi", "muse", "opencode", "cursor", "droid", "qwen", "kimi", "copilot", "grok", "devin"]) {
         await expect(service.execute(makePayload("ai.verifyProviderSignIn", { provider }))).rejects.toThrow("AI integration service not available.");
         await expect(service.execute(makePayload("ai.getProviderContextInventory", { provider }))).rejects.toThrow("project root");
       }

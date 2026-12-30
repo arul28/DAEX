@@ -1024,28 +1024,26 @@ new phones (503 `phone_paused`) while running ones finish. The feature doc is
 
 #### Expo Go for cloud iPhones
 
-A cloud iPhone can get Expo Go from DAEX's own R2 bucket, so no person uploads its
-400 MB or more. The bucket holds only Expo's official Simulator app: no account data is in it,
-and an account's deletion never touches it. The binding `EXPO_GO` is a comment in
-`wrangler.jsonc`, because a deploy that binds a bucket that does not exist fails.
-Without the binding, or for an SDK with no manifest, the server answers
-`available: false` and DAEX uses its own copy.
+A cloud iPhone can get Expo Go from DAEX's own R2 bucket (`ade-expo-go-production`,
+and `ade-expo-go` for development), so no person uploads its 400 MB or more. The
+bucket holds only Expo's official Simulator app: no account data is in it, and an
+account's deletion never touches it. For any SDK with no manifest yet, the server
+answers `available: false` and DAEX falls back to its own copy.
 
-To turn it on, run these steps from `apps/account-directory`:
+Updates run automatically every day via `.github/workflows/sync-expo-go-r2.yml`
+(`node scripts/publish-expo-go.mjs --sync-latest 5 --bucket ade-expo-go-production --if-missing`).
+To publish an SDK manually on a Mac or Linux with `tar` and `zip`:
 
-1. Create the bucket: `npx wrangler r2 bucket create ade-expo-go-production`.
-2. On a Mac or Linux with `tar` and `zip`, publish each SDK that people use, one at a time:
-   `node scripts/publish-expo-go.mjs --sdk 58 --bucket ade-expo-go-production`.
-   Add `--dry-run` in place of `--bucket` to make the archive and send nothing.
-3. Remove the comment marks from the `EXPO_GO` line of `env.production` in
-   `wrangler.jsonc` and deploy.
-4. Run `daex expo preview --machine cloud` in an Expo Go project. The phone must
-   show Expo Go with no upload.
+```bash
+cd apps/account-directory
+node scripts/publish-expo-go.mjs --sdk 59 --bucket ade-expo-go-production --if-missing
+# Or dry-run without uploading:
+node scripts/publish-expo-go.mjs --sdk 59 --dry-run
+```
 
-Run step 2 again when Expo releases a new Expo Go. An object's name has the
-SHA-256 of its content and is never overwritten; the manifest is written last. To
-turn the feature off, put the comment marks back and deploy. The development
-Worker uses `ade-expo-go` in the same way.
+An object's name has the SHA-256 of its content and is never overwritten; the
+manifest is written last after read-back verification. Run one publish of a given
+SDK at a time.
 
 An R2 binding can't sign links, so the phone downloads through this Worker
 (`GET /cloud/phone/expo-go/…`) with an HMAC-signed link that lives 30 minutes.

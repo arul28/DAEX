@@ -20,6 +20,7 @@ import { isPathEscapeError, resolvePathWithinRoot } from "../shared/utils";
 import { CloudPhoneError, type CloudPhonePacked as Packed } from "./cloudPhoneDriver";
 import { ADE_DIR_NAMES } from "../../../shared/adeDirNames";
 import { CLOUD_PHONE_NODE_LOCKFILES } from "../../../../../account-directory/src/cloud/contract";
+import { resolveUploadScope, uploadWorkspaceKey, type UploadScope } from "./cloudPhoneUploadScope";
 import { ZIP_MODE_DIRECTORY, ZIP_MODE_FILE, ZIP_MODE_SYMLINK, createZipWriter } from "./zipWriter";
 
 const UPLOAD_LIMIT_BYTES = 2 * 1024 ** 3;
@@ -54,21 +55,53 @@ function run(command: string, args: string[], options: { cwd: string; input?: Bu
     const out: Buffer[] = [];
     let err = "";
     let settled = false;
+    let aborted = false;
+    let killTimer: ReturnType<typeof setTimeout> | null = null;
+    let settleTimer: ReturnType<typeof setTimeout> | null = null;
     const finish = (fn: () => void) => {
       if (settled) return;
       settled = true;
+      if (killTimer) {
+        clearTimeout(killTimer);
+        killTimer = null;
+      }
+      if (settleTimer) {
+        clearTimeout(settleTimer);
+        settleTimer = null;
+      }
       options.signal?.removeEventListener("abort", onAbort);
       fn();
     };
     const onAbort = () => {
+      aborted = true;
       try { child.kill(); } catch { /* already exited */ }
-      finish(() => reject(abortError(options.signal!)));
+      // Wait for the child to actually exit before settling so Windows
+      // never sees a still-terminating `git` process holding `cwd` locked.
+      if (child.exitCode !== null || child.signalCode !== null) {
+        finish(() => reject(abortError(options.signal!)));
+        return;
+      }
+      killTimer = setTimeout(() => {
+        killTimer = null;
+        try { child.kill("SIGKILL"); } catch { /* already exited */ }
+        // Keep waiting for `close` after SIGKILL so the OS finishes reaping the
+        // process before callers delete `cwd`, with a bounded safety fallback.
+        settleTimer = setTimeout(() => {
+          settleTimer = null;
+          finish(() => reject(abortError(options.signal!)));
+        }, 2_000);
+        settleTimer.unref?.();
+      }, 500);
+      killTimer.unref?.();
     };
     options.signal?.addEventListener("abort", onAbort, { once: true });
     child.stdout.on("data", (chunk: Buffer) => out.push(chunk));
     child.stderr.on("data", (chunk: Buffer) => { err += chunk.toString("utf8"); });
-    child.on("error", (error) => finish(() => reject(error)));
-    child.on("close", (code) => finish(() => resolve({ code: code ?? 1, stdout: Buffer.concat(out), stderr: err.slice(-2000) })));
+    child.on("error", (error) => finish(() => reject(aborted && options.signal ? abortError(options.signal) : error)));
+    child.on("close", (code) => finish(() => {
+      if (aborted && options.signal) reject(abortError(options.signal));
+      else resolve({ code: code ?? 1, stdout: Buffer.concat(out), stderr: err.slice(-2000) });
+    }));
     child.stdin.on("error", () => undefined);
     child.stdin.end(options.input ?? undefined);
   });
@@ -214,6 +247,8 @@ export type ProjectFiles = {
   lf: Set<string>;
   /** Each tracked file's mode in git's index: `100755` (executable) or `120000` (a symlink); the rest are plain. */
   modes: Map<string, string>;
+  /** Files that are symbolic links on this disk (on Windows without them, `modes` alone says so). */
+  links?: Set<string>;
 };
 
 function submoduleCheckedOut(gitPath: string, relisting: boolean): boolean {
@@ -293,6 +328,7 @@ async function projectFiles(
       if (scratchGitDir && stat.isSymbolicLink()) continue;
       into.files.push(relative);
       into.stats.set(relative, { size: stat.size, mtimeMs: stat.mtimeMs });
+      if (stat.isSymbolicLink()) (into.links ??= new Set()).add(relative);
       if (stat.isFile() && checkedOutWithCrlf(index, worktree, attr.trim(), autocrlf)) into.lf.add(relative);
       // No index to read an executable bit from: the file's own (none on Windows).
       if (scratchGitDir && process.platform !== "win32" && stat.isFile() && (stat.mode & 0o111) !== 0) into.modes.set(relative, "100755");
@@ -999,7 +1035,10 @@ async function packProjectFiles(root: string, project: ProjectFiles, signal?: Ab
   }
 }
 
-export type PackedProject = Packed & { count: number; sub: string | undefined; expo: boolean; lockfiles: string[]; fingerprint: string; scheme?: string };
+/** What goes up and the workspace it goes to (`cloudPhoneUploadScope.ts`), without the listing. */
+export type UploadScopeName = Pick<UploadScope, "mode" | "workspaceKey" | "fallbackReason">;
+
+export type PackedProject = Packed & { count: number; sub: string | undefined; expo: boolean; lockfiles: string[]; fingerprint: string; scheme?: string; scope?: UploadScopeName };
 
 export type PreparedProject = {
   count: number;
@@ -1008,7 +1047,13 @@ export type PreparedProject = {
   lockfiles: string[];
   fingerprint: string;
   scheme?: string;
+  /** The files that go up: the app's own and what it uses (`scope.mode` "narrow-v1"), or the whole project's. */
   projectFiles: ProjectFiles;
+  scope: UploadScopeName;
+  /** The whole project's listing: only a full checkout (`detectCleanGitRemote`) is compared with it. */
+  repositoryFiles: ProjectFiles;
+  /** Lists the project again and works out its scope again. Throws when what builds changed. */
+  relistScope: (signal?: AbortSignal) => Promise<UploadScope>;
   /** Lazily packs `.tar.gz` only when an archive upload is actually needed (e.g. NoMac sync fallback or Revyl cache miss). */
   packTar: (signal?: AbortSignal) => Promise<Packed & { fingerprint: string }>;
 };
@@ -1123,11 +1168,26 @@ export async function planProject(root: string, requested?: string, signal?: Abo
   const { files } = project;
   if (!files.length) throw new CloudPhoneError("The project has no files to send.", "pack_failed");
   const { sub, expo } = cloudPhoneBuildFolder(files, requested, root);
+  const repoKey = (await canonicalRepoIdentity(root)).key;
+  const target: PlannedTarget = {
+    sub,
+    expo,
+    relist: async (relistSignal) => {
+      const listing = await relistVerifiedProject(root, files, sub, expo, requested, relistSignal);
+      return { listing, scope: await resolveUploadScope(root, listing, { sub, expo }, repoKey, relistSignal) };
+    },
+  };
+  let first: Promise<ScopedListing> | null = null;
+  const scoped = (scopeSignal?: AbortSignal): Promise<ScopedListing> => {
+    first ??= resolveUploadScope(root, project, { sub, expo }, repoKey, scopeSignal).then((scope) => ({ listing: project, scope }));
+    void first.catch(() => { first = null; });
+    return first;
+  };
   return {
     sub,
     expo,
-    prepare: (prepareSignal?: AbortSignal) => preparePlanned(root, project, sub, expo, requested, prepareSignal ?? signal, { checkMembershipBeforePack: true }),
-    pack: (packSignal?: AbortSignal) => packPlanned(root, project, sub, expo, requested, packSignal ?? signal),
+    prepare: async (prepareSignal = signal) => preparePlanned(root, await scoped(prepareSignal), target, prepareSignal, { checkMembershipBeforePack: true }),
+    pack: async (packSignal = signal) => packPlanned(root, await scoped(packSignal), target, packSignal),
   };
 }
 
@@ -1152,6 +1212,8 @@ const manifestHashCache = new Map<string, { scannedMs: number; files: Map<string
 const MANIFEST_CACHE_MAX_PROJECTS = 16;
 const HASH_CONCURRENCY = 16;
 const RACY_MTIME_MS = 2_000;
+/** How often a narrowed project is packed again when the files it uses change meanwhile. */
+const MAX_NARROW_PACKS = 4;
 
 function putManifestHashCache(cacheKey: string, scannedMs: number, files: Map<string, ManifestHashCacheEntry>): void {
   manifestHashCache.delete(cacheKey);
@@ -1325,26 +1387,35 @@ type DeltaPlanEntrySnapshot =
   };
 
 /**
+ * The upload scope a sync goes by: its workspace, and how to work it out again
+ * (an edited manifest can bring files in). Without one, the whole folder syncs.
+ */
+export type ScopedSync = { workspaceKey: string; relist: (signal?: AbortSignal) => Promise<UploadScope> };
+
+/**
  * Computes NoMac's incremental sync manifest (`op: "manifest"`) and a subset
  * packer (`packSubset`) for only the missing paths. Reuses Windows-safe
  * `projectFiles` + `packProjectFiles` (LF normalization, git executable bits,
  * symlinks, mtree on Windows) and an in-memory mtime/size/inode hash cache so
  * repeat syncs hash only changed files.
  */
-export async function prepareNomacDeltaSync(root: string, preEnumerated?: ProjectFiles, signal?: AbortSignal): Promise<NomacProjectSyncPlan> {
+export async function prepareNomacDeltaSync(root: string, preEnumerated?: ProjectFiles, signal?: AbortSignal, scoped?: ScopedSync): Promise<NomacProjectSyncPlan> {
   throwIfAborted(signal);
   const realpath = fs.realpathSync.native ?? fs.realpathSync;
   const realRoot = realpath(root);
-  const [project, repoId] = await Promise.all([
-    preEnumerated ? Promise.resolve(preEnumerated) : projectFiles(root, "", undefined, null, signal),
-    canonicalRepoIdentity(root),
+  // Listed here, the scope is worked out here too: its workspace always fits its files.
+  const listed = scoped && !preEnumerated ? await scoped.relist(signal) : null;
+  const [project, workspaceKey] = await Promise.all([
+    listed?.files ?? preEnumerated ?? projectFiles(root, "", undefined, null, signal),
+    listed?.workspaceKey ?? scoped?.workspaceKey ?? canonicalRepoIdentity(root).then(({ key }) => uploadWorkspaceKey(key, undefined, "full")),
   ]);
   throwIfAborted(signal);
   if (!project.files.length) throw new CloudPhoneError("The project has no files to send.", "pack_failed");
   const sortedFiles = [...project.files].sort();
 
   // Derive lane-independent project ID matching NoMac's CLI (`prj_<sha256(remote#rel)>` or common git dir / realRoot).
-  const projectId = `prj_${createHash("sha256").update(repoId.key).digest("hex").slice(0, 32)}`;
+  // One app's narrowed files have a project of their own: never the whole repository's, or another app's.
+  const projectId = `prj_${workspaceKey.slice(0, 32)}`;
 
   const cacheKey = pathComparisonKey(realRoot);
   const prevCache = manifestHashCache.get(cacheKey);
@@ -1433,7 +1504,11 @@ export async function prepareNomacDeltaSync(root: string, preEnumerated?: Projec
     throwIfAborted(activeSignal);
     let current: ProjectFiles;
     try {
-      current = await projectFiles(root, "", undefined, null, activeSignal);
+      if (scoped) {
+        const latest = await scoped.relist(activeSignal);
+        if (latest.workspaceKey !== workspaceKey) return false;
+        current = latest.files;
+      } else current = await projectFiles(root, "", undefined, null, activeSignal);
     } catch (error) {
       if (activeSignal?.aborted) throw abortError(activeSignal);
       return false;
@@ -1503,6 +1578,11 @@ export async function prepareNomacDeltaSync(root: string, preEnumerated?: Projec
     await Promise.all(Array.from({ length: Math.min(HASH_CONCURRENCY, snapshots.length) }, checkWorker));
     return fresh;
   };
+
+  // A manifest edited after its scope was read could name a file that isn't in this list.
+  if (listed?.mode === "narrow-v1" && !await validateFresh(signal)) {
+    throw new CloudPhoneError("The project changed while it was being listed.", "pack_failed");
+  }
 
   return {
     projectId,
@@ -1818,26 +1898,41 @@ function sameProjectListing(a: ProjectFiles, b: ProjectFiles): boolean {
   return true;
 }
 
+/** The same files to the same workspace. */
+const sameScopedListing = (a: UploadScope, b: UploadScope): boolean => a.workspaceKey === b.workspaceKey && sameProjectListing(a.files, b.files);
+
+/** A listing of the whole project, and the part of it that goes up. */
+type ScopedListing = { listing: ProjectFiles; scope: UploadScope };
+
+type PlannedTarget = {
+  sub: string | undefined;
+  expo: boolean;
+  /** Lists the project again, refuses a changed build target, and works out its scope from the files as they are now. */
+  relist: (signal?: AbortSignal) => Promise<ScopedListing>;
+};
+
+const scopeName = ({ mode, workspaceKey, fallbackReason }: UploadScope): UploadScopeName => ({ mode, workspaceKey, ...(fallbackReason ? { fallbackReason } : {}) });
+
 async function preparePlanned(
   root: string,
-  project: ProjectFiles,
-  sub: string | undefined,
-  expo: boolean,
-  requested?: string,
+  planned: ScopedListing,
+  target: PlannedTarget,
   prepareSignal?: AbortSignal,
   options: { checkMembershipBeforePack?: boolean } = {},
 ): Promise<PreparedProject> {
-  let initialProject = project;
+  const { sub, expo } = target;
+  let initial = planned;
   let initialAttempt = 0;
   let pre: Awaited<ReturnType<typeof sourceContentFingerprintWithSnapshot>>;
   try {
-    pre = await sourceContentFingerprintWithSnapshot(root, initialProject, prepareSignal);
+    pre = await sourceContentFingerprintWithSnapshot(root, initial.scope.files, prepareSignal);
   } catch (error) {
-    if (!vanishedProjectSource(error, root, initialProject.files)) throw error;
+    if (!vanishedProjectSource(error, root, initial.scope.files.files)) throw error;
     initialAttempt = 1;
-    initialProject = await relistVerifiedProject(root, project.files, sub, expo, requested, prepareSignal);
-    pre = await sourceContentFingerprintWithSnapshot(root, initialProject, prepareSignal);
+    initial = await target.relist(prepareSignal);
+    pre = await sourceContentFingerprintWithSnapshot(root, initial.scope.files, prepareSignal);
   }
+  const initialProject = initial.scope.files;
   const initialMeta = projectMetadata(root, initialProject.files, sub, expo);
   let packedPromise: Promise<Packed & { fingerprint: string }> | null = null;
   const prepared: PreparedProject = {
@@ -1848,6 +1943,9 @@ async function preparePlanned(
     fingerprint: pre.fingerprint,
     ...(initialMeta.scheme ? { scheme: initialMeta.scheme } : {}),
     projectFiles: initialProject,
+    scope: scopeName(initial.scope),
+    repositoryFiles: initial.listing,
+    relistScope: async (signal?: AbortSignal) => (await target.relist(signal ?? prepareSignal)).scope,
     packTar: (signal?: AbortSignal): Promise<Packed & { fingerprint: string }> => {
       const activeSignal = signal ?? prepareSignal;
       if (activeSignal?.aborted) return Promise.reject(abortError(activeSignal));
@@ -1855,22 +1953,24 @@ async function preparePlanned(
         const attemptPromise = (async () => {
           // One fresh listing for either a disappearing source or a content/membership change. A second
           // change can still be sent without build reuse, but a missing input must fail.
-          let currentProject = prepared.projectFiles;
+          // The scope is worked out again with each listing: an edited manifest can name a file that didn't go up before.
+          let current = initial;
           let currentPre = pre;
           let needPreHash = false;
           if (options.checkMembershipBeforePack) {
             // Lazy `packTar()` may run after an async wait (e.g. phone boot), so check whether files were
             // added or removed since `prepare()` before packing a stale listing.
-            const latestProject = await relistVerifiedProject(root, project.files, sub, expo, requested, activeSignal);
-            if (!sameProjectListing(currentProject, latestProject)) {
-              currentProject = latestProject;
+            const latest = await target.relist(activeSignal);
+            if (!sameScopedListing(current.scope, latest.scope)) {
+              current = latest;
               needPreHash = true;
             }
           }
           for (let attempt = initialAttempt; ; attempt++) {
             let packed: Packed | undefined;
             let keep = false;
-            let relistedNext: ProjectFiles | null = null;
+            let relistedNext: ScopedListing | null = null;
+            const currentProject = current.scope.files;
             try {
               if (attempt > initialAttempt || needPreHash) {
                 currentPre = await sourceContentFingerprintWithSnapshot(root, currentProject, activeSignal);
@@ -1878,20 +1978,28 @@ async function preparePlanned(
               }
               packed = await packProjectFiles(root, currentProject, activeSignal);
               let stable = await verifyFingerprintStability(root, currentProject, currentPre, activeSignal);
-              if (stable) {
-                const postProject = await relistVerifiedProject(root, project.files, sub, expo, requested, activeSignal);
-                if (!sameProjectListing(currentProject, postProject)) {
+              const narrow = current.scope.mode === "narrow-v1";
+              if (stable || (narrow && attempt > 0)) {
+                const post = await target.relist(activeSignal);
+                if (!sameScopedListing(current.scope, post.scope)) {
                   stable = false;
-                  relistedNext = postProject;
+                  relistedNext = post;
                 }
               }
-              if (stable || attempt > 0) {
+              // A narrowed archive made while what the app uses changed may lack a file it now names: never sent.
+              const incomplete = narrow && relistedNext !== null;
+              if (incomplete && attempt >= MAX_NARROW_PACKS) {
+                throw new CloudPhoneError("The project kept changing while it was being packed. Try again.", "pack_failed");
+              }
+              if (stable || (attempt > 0 && !incomplete)) {
                 if (currentProject !== initialProject) {
                   const refreshedMeta = projectMetadata(root, currentProject.files, sub, expo);
                   prepared.count = currentProject.files.length;
                   prepared.lockfiles = refreshedMeta.lockfiles;
                   prepared.scheme = refreshedMeta.scheme;
                   prepared.projectFiles = currentProject;
+                  prepared.scope = scopeName(current.scope);
+                  prepared.repositoryFiles = current.listing;
                 }
                 const fingerprint = stable ? currentPre.fingerprint : `volatile-${randomUUID()}`;
                 prepared.fingerprint = fingerprint;
@@ -1903,7 +2011,7 @@ async function preparePlanned(
             } finally {
               if (packed && !keep) fs.rmSync(packed.file, { force: true });
             }
-            currentProject = relistedNext ?? await relistVerifiedProject(root, project.files, sub, expo, requested, activeSignal);
+            current = relistedNext ?? await target.relist(activeSignal);
             needPreHash = true;
           }
         })();
@@ -1919,17 +2027,10 @@ async function preparePlanned(
   return prepared;
 }
 
-async function packPlanned(
-  root: string,
-  project: ProjectFiles,
-  sub: string | undefined,
-  expo: boolean,
-  requested?: string,
-  signal?: AbortSignal,
-): Promise<PackedProject> {
+async function packPlanned(root: string, planned: ScopedListing, target: PlannedTarget, signal?: AbortSignal): Promise<PackedProject> {
   // Hash BEFORE packing and verify via stability check after packing (re-hashing racy/changed
   // files) so a mid-pack edit can never poison build reuse (#23).
-  const prepared = await preparePlanned(root, project, sub, expo, requested, signal);
+  const prepared = await preparePlanned(root, planned, target, signal);
   const packed = await prepared.packTar(signal);
   return {
     file: packed.file,
@@ -1941,6 +2042,7 @@ async function packPlanned(
     lockfiles: prepared.lockfiles,
     fingerprint: packed.fingerprint,
     ...(prepared.scheme ? { scheme: prepared.scheme } : {}),
+    scope: prepared.scope,
   };
 }
 
@@ -2203,10 +2305,17 @@ export function outputTarget(requested: string | undefined, projectRoot: string 
  * so sibling branches/lanes of the same repository never clobber each other's mutable
  * NoMac workspace or per-tree build reuse.
  */
-export function cloudPhoneProjectName(root: string): string {
+export function cloudPhoneProjectName(root: string, scope?: UploadScopeName): string {
   const base = path.basename(root).replace(/[^A-Za-z0-9._-]/g, "-").slice(0, 40) || "project";
-  return `${base}-${createHash("sha256").update(path.resolve(root).toLowerCase()).digest("hex").slice(0, 12)}`;
+  const name = `${base}-${createHash("sha256").update(path.resolve(root).toLowerCase()).digest("hex").slice(0, 12)}`;
+  // NoMac writes only what changed since the last archive of the same name: a narrowed one unpacked over the whole
+  // project's lost a file (2026-12-09), so each app's narrowed files have a folder of their own.
+  return scope?.mode === "narrow-v1" ? `${name}-${scope.workspaceKey.slice(0, 12)}` : name;
 }
+
+/** The provider's dependency cache for a build of `sub`: the repository's own, or, for a narrowed upload, that app's alone. */
+export const cloudPhoneCacheKey = (canonicalName: string, sub: string | undefined, scope?: UploadScopeName): string =>
+  (scope?.mode === "narrow-v1" ? scope.workspaceKey.slice(0, 24) : cacheKeyOf(canonicalName, sub));
 
 /**
  * Canonical repo-scoped name (`normalizeRemoteUrl(remote)#rel`, else `git --git-common-dir`,

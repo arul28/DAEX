@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { BrowserClient, defaultStackParser, Scope } from "@sentry/react";
-import { captureProblem, connectSentry, type SentryApi } from "./capture";
+import { captureProblem, connectSentry, wasReportedToSentry, type SentryApi } from "./capture";
 import { ISOLATED_FAILURES } from "./isolatedFailures";
 import {
   enableSentryDiagnostics, recordLogTailLine, registerSentryDiagnosticAttachment,
@@ -16,8 +16,9 @@ import {
 } from "./eventFilter";
 import { codedError } from "../codedError";
 import { AdeExpectedError } from "../expectedError";
+import { runtimeActionReplyError } from "../runtimeActionReplyError";
 import { isExpectedOutcome } from "./expectedFailure";
-import { scrubFreeTextThenCut, scrubOutputTail, scrubRelayPath, scrubString } from "./scrub";
+import { scrubFreeTextThenCut, scrubOutputTail, scrubRecord, scrubRelayPath, scrubString } from "./scrub";
 
 type TestEvent = Record<string, any>;
 
@@ -283,6 +284,36 @@ describe("createSentryEventHooks", () => {
       .toEqual(["[path]", "fatal: final error"]);
   });
 
+  it("keeps scrubbed content placeholders and truncated strings idempotent across re-scrubs and preserves cross-process reported dedup", () => {
+    const hooks = createSentryEventHooks();
+    const listenLine = "server listening on http://127.0.0.1:49198";
+    const firstPass = scrubRecord({
+      output: listenLine,
+      prompts: ["a", "b", "c"],
+      payload: { a: 1, b: 2 },
+      detail: `${"x".repeat(5_000)}`,
+    });
+    expect(firstPass).toEqual({
+      output: `[content: ${listenLine.length} chars]`,
+      prompts: "[content: 3 items]",
+      payload: "[content: 2 keys]",
+      detail: `${"x".repeat(4_000)}… [truncated 1000 chars]`,
+    });
+
+    const sentLog = hooks.beforeSendLog({ message: "opencode.server_start_timeout", attributes: { ...firstPass } });
+    expect(sentLog?.attributes).toEqual(firstPass);
+    const sentEvent = hooks.beforeSend(errorEvent("boom", { extra: { ...firstPass } })) as TestEvent;
+    expect(sentEvent.extra).toEqual(firstPass);
+    // An adversarial overlong string ending with a truncation marker is still capped.
+    const adversarial = `${"a".repeat(5_000)}… [truncated 5 chars]`;
+    expect(scrubString(adversarial)).toBe(`${"a".repeat(4_000)}… [truncated ${adversarial.length - 4_000} chars]`);
+
+    const reported = runtimeActionReplyError({ message: "OpenCode: launch-timeout: timed out", reported: true }, "fallback");
+    const unreported = runtimeActionReplyError({ message: "plain error" }, "fallback");
+    expect(wasReportedToSentry(reported)).toBe(true);
+    expect(wasReportedToSentry(unreported)).toBe(false);
+  });
+
   // Keep diagnostics tests last: they turn diagnostics on for the rest of this process.
   it("isolates only the handled critical memory warning before gathering any diagnostics", async () => {
     enableSentryDiagnostics();
@@ -384,6 +415,27 @@ describe("createSentryEventHooks", () => {
     const other = publish(reason + " private details");
     expect(other?.tags).toBeDefined();
     expect(other?.tags).not.toHaveProperty("reason");
+  });
+
+  it("keeps only the closed account failure diagnostics, and only on the account stages", () => {
+    const hooks = createSentryEventHooks();
+    const send = (stage: string, kind: string, tags: Record<string, string>) => hooks.beforeSend({
+      fingerprint: ["desktop", stage, kind],
+      exception: { values: [{ type: "AdeProblem", value: "DAEX operation failed", mechanism: { type: "ade", handled: true } }] },
+      tags: { daex_isolated: "desktop_failure", area: "desktop", stage, failure_kind: kind, ...tags },
+    });
+    const closed = { runtime_mode: "app_fallback", cause: "domain_unavailable" };
+    expect(send("account_settings", "list", closed)?.tags).toMatchObject(closed);
+    expect(send("account_vault", "get", { runtime_mode: "isolated", cause: "project_registration" })?.tags)
+      .toMatchObject({ runtime_mode: "isolated", cause: "project_registration" });
+    const other = send("account_settings", "get", { runtime_mode: "private mode", cause: "Unknown projectId: project_0a1b2c" });
+    expect(other?.fingerprint).toEqual(["desktop", "account_settings", "get"]);
+    expect(other?.tags).not.toHaveProperty("runtime_mode");
+    expect(other?.tags).not.toHaveProperty("cause");
+    const elsewhere = send("project_publish", "outcome_unknown", closed);
+    expect(elsewhere?.tags).toBeDefined();
+    expect(elsewhere?.tags).not.toHaveProperty("runtime_mode");
+    expect(elsewhere?.tags).not.toHaveProperty("cause");
   });
 
   it("delivers each admitted fixed problem without ambient SDK scope or attachments, preserving ordinary diagnostics", async () => {

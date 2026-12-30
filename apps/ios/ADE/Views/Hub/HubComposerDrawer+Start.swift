@@ -68,8 +68,8 @@ extension HubInlineComposer {
     let opener = workChatOutgoingText(rawOpener, attachmentCount: files.count)
     guard canStart, !opener.isEmpty, !modelId.isEmpty else { return false }
     errorIsGitHubHold = false
-    guard !cloudClaude || sessionMode == .cli else {
-      errorMessage = "Switch to CLI or pick another model to use Chat on \(Brand.cloudName)."
+    guard !cloudCliBlocked else {
+      errorMessage = cloudRoute.issue ?? "Switch to CLI or pick another model to use Chat on \(Brand.cloudName)."
       return false
     }
     let availabilityMode: WorkCursorAvailabilityMode = sessionMode == .cli ? .cli : .chat
@@ -107,7 +107,7 @@ extension HubInlineComposer {
       }
     }
     // A computer's DAEX Free Models need the same answers as DAEX Cloud's.
-    guard await askFreeModelsIfNeeded(submission) else { return false }
+    guard await askFreeModelsIfNeeded(submission), !cloudCliBlocked else { return false }
     let request: WorkChatStartRequest
     do {
       request = try WorkChatStartRequest.composer(
@@ -122,6 +122,8 @@ extension HubInlineComposer {
         modelOption: selectedModelOption,
         presetId: nil,
         credentialId: cloudCredentialId,
+        cloudKeyVersion: selectedCloudKeyVersion,
+        disableAutomaticApiKey: googleSignInForCloudChat,
         accountId: nil,
         issues: issues,
         rawText: rawText,
@@ -156,6 +158,8 @@ extension HubInlineComposer {
       reasoningEffort: reasoningEffort,
       codexFastMode: codexFastMode,
       credentialId: request.credentialId,
+      cloudKeyVersion: request.cloudKeyVersion,
+      disableAutomaticApiKey: request.disableAutomaticApiKey,
       piMetadata: request.piMetadata,
       wire: request.wire,
       projectId: project.id,
@@ -534,6 +538,12 @@ extension HubInlineComposer {
       errorMessage = refusal
       return false
     }
+    // Creating the first project changes pickedProjectId, which resets the
+    // composer's one-time choice. Keep this launch on the route shown at Send.
+    guard !cloudCliBlocked else { return false }
+    let credential = cloudCredentialId
+    let version = selectedCloudKeyVersion
+    let useGoogle = googleSignInForCloudChat
     if !isOnCloudFreeDefault { WorkComposerPreferences.save(composerSelection) }
     busy = true
     errorMessage = nil
@@ -559,7 +569,9 @@ extension HubInlineComposer {
       provider: entry.provider,
       modelId: modelId,
       cli: sessionMode == .cli,
-      credentialId: cloudCredentialId,
+      credentialId: credential,
+      expectedCloudKeyVersion: version,
+      disableAutomaticApiKey: useGoogle,
       effort: reasoningEffort,
       fast: codexFastMode && entry.models.contains { $0.id == modelId && $0.fast },
       runtimeMode: runtimeMode,
