@@ -2,6 +2,7 @@
 // code reads, before any module reads one at load time (shared/envAliases.ts).
 import "../shared/envAliasesInit";
 import "./services/git/inheritedGitEnvInit";
+import { persistedChatIsResting } from "./services/sessions/restingChat";
 import { describeDaexEnvAliasConflicts, takeDaexEnvAliasConflicts } from "../shared/envAliases";
 import { closeAllCloudPhoneViews } from "./services/adeCloud/registerCloudPhoneViewIpc";
 import { reportCloudMacViewPages } from "./services/adeCloud/cloudMacViewPage";
@@ -6677,11 +6678,14 @@ app.whenReady().then(async () => {
 
     // Late-bound: the chat service that owns the work does not exist yet at
     // this point, and the settle path must not depend on construction order.
+    let liveWorkChats: () => string[] = () => [];
+    let activeWatchChats: () => string[] = () => [];
     const lateSettle = createLateBoundSettle();
     const sessionService = createSessionService({
       db,
       logger,
       checkSettle: lateSettle.checkSettle,
+      activeWatchSessionIds: () => [...liveWorkChats(), ...activeWatchChats()],
       onRemoteSettleWrite: lateSettle.onRemoteSettleWrite,
       listSubagentLinks: lateSettle.listSubagentLinks,
       // Read at call time: the automation service is built later.
@@ -6711,7 +6715,7 @@ app.whenReady().then(async () => {
         logger.warn("sessions.closed_stranded_running", { ...stranded, reason });
       }
       const reconciledSessions = sessionService.reconcileStaleRunningSessions({
-        status: "detached",
+        isRestingChat: ({ id }) => persistedChatIsResting(adePaths.chatSessionsDir, id, logger),
         ...processRegistry.staleSessionOwnerScope(),
       });
       if (reconciledSessions > 0) {
@@ -7743,6 +7747,7 @@ app.whenReady().then(async () => {
       },
     });
     agentChatServiceRef = agentChatService;
+    liveWorkChats = () => agentChatService.listLiveWorkChatIds();
     // A restored deleted lane takes back the chats its delete kept.
     laneService.setOnDeletedLaneRestored((args) => agentChatService.reopenDeletedChatsWithLane(args));
     // A new CLI session that names no account starts where a new chat would.
@@ -7777,6 +7782,8 @@ app.whenReady().then(async () => {
       getChatLiveness: chatLivenessReader(agentChatService),
       isChatMovedAway: (sessionId) => Boolean(agentChatService.getCrossMachineMoveLock(sessionId, "terminal_watch")),
     });
+    activeWatchChats = () => (terminalWatchServiceRef?.listWatches() ?? [])
+      .filter((watch) => watch.status === "active").map((watch) => watch.chatSessionId);
     prMergeAutoSettlementServiceRef = createPrMergeAutoSettlementService({
       db,
       projectId,

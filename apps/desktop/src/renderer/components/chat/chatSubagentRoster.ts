@@ -451,7 +451,7 @@ export function useChatChildRoster(
   const localComputerResting = parentReach === "asleep";
   const localComputerDisconnected = parentReach === "disconnected";
   const localComputerAway = parentReach !== "awake";
-  const hostSettledSubagentCount = parentRow?.settledSubagentCount ?? 0;
+  const hostOmittedSubagentCount = (parentRow?.compactSettledSubagentCount ?? parentRow?.settledSubagentCount ?? 0) + (parentRow?.rolledUpSubagentCount ?? 0);
   const resolvedLaneId = parentLaneId?.trim() || parentRow?.laneId?.trim() || null;
   const targetPin: OpenProjectBinding | null = scope.binding;
   // Hydrate the lane when the host reports omitted settled subagents OR when
@@ -460,8 +460,8 @@ export function useChatChildRoster(
   // Never fetch from a sleeping, offline, or deleted computer — reading the
   // drawer must never wake it.
   const offPageInCompactList = Boolean(trimmedParentId && machineSessions?.length && !parentRow);
-  const laneFetchKey = !localComputerAway && (hostSettledSubagentCount > 0 || offPageInCompactList) && resolvedLaneId && targetPin
-    ? `${targetPin.key}|${resolvedLaneId}|${parentRow ? hostSettledSubagentCount : "off-page"}`
+  const laneFetchKey = !localComputerAway && (hostOmittedSubagentCount > 0 || offPageInCompactList) && resolvedLaneId && targetPin
+    ? `${targetPin.key}|${resolvedLaneId}|${parentRow ? hostOmittedSubagentCount : "off-page"}`
     : null;
   const [laneSessionsState, setLaneSessionsState] = useState<{
     key: string;
