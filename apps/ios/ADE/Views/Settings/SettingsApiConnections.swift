@@ -1770,7 +1770,9 @@ struct SettingsApiConnectionEditorSheet: View {
     switch step {
     case .provider: return "Add API key"
     case .models: return isConsole ? "Zen and Go models" : "Agents and models"
-    case .connection: return existing == nil ? provider?.label ?? "Add API key" : "Edit API key"
+    case .connection:
+      if existing != nil { return "Edit API key" }
+      return isConsole ? "Connect OpenCode" : provider?.label ?? "Add API key"
     }
   }
 
@@ -2020,7 +2022,9 @@ struct SettingsApiConnectionEditorSheet: View {
       }
     }
 
-    ADESettingsSection("Connection", hint: linked != nil ? nil : endpointChanged
+    ADESettingsSection("Connection", hint: linked != nil ? nil : isConsole
+      ? "One Console key works for Go (subscription) and Zen (pay as you go)."
+      : endpointChanged
       ? "Enter your key again for the new address."
       : "Your key is encrypted in your account vault.") {
       ADESettingsRows {

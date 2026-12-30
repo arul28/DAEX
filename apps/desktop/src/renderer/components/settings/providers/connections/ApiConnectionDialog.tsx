@@ -520,9 +520,10 @@ export function ApiConnectionDialog({
   const title = existing ? "API key settings"
     : !provider || section === "provider" ? "Add an API key"
       : provider.id === "custom" ? "Add a custom endpoint"
-        : consoleKey ? "Add an OpenCode Console key"
+        : consoleKey ? "Connect OpenCode"
         : provider.kind === "local" ? `Connect ${provider.label}` : `Add ${/^[AEIOUx]/.test(provider.label) ? "an" : "a"} ${provider.label} key`;
   const description = section === "provider" || existing ? undefined
+    : consoleKey && section === "connection" ? "One Console key works for Go (subscription) and Zen (pay as you go)."
     : section === "models" ? linked && !choices.length ? "Enter model IDs for this key." : undefined
       : section === "agents" ? "Choose agents for this key."
         : undefined;
@@ -666,7 +667,7 @@ export function ApiConnectionDialog({
 
         {section === "models" && <>
           {consoleKey ? !catalog.loading && !choices.length ? <div className="apc-line apc-load" role="status">
-              <span>{catalog.error ? "Couldn’t load the Zen and Go models." : "No paid Zen or Go models are listed."}</span>
+              <span>{catalog.error ? "Couldn’t load the Zen and Go models." : "No Zen or Go models are listed."}</span>
               <button type="button" className="kit-btn" data-size="sm" onClick={catalog.retry}>Retry</button>
             </div> : <small>{catalog.loading && !choices.length ? "Loading the Zen and Go models…"
               : "Zen bills per use. Go requires a Go plan."}</small>
