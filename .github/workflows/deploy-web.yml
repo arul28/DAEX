@@ -295,12 +295,14 @@ jobs:
           exit 1
 
   webclient:
-    # The client reads connection preferences and retained CLI launches from
-    # the directory. Don't publish it ahead of a required directory update.
-    needs: [changes, account-directory]
+    # Web depends on both the account vault and the directory. A relay-only
+    # backend change can leave the directory job skipped even if the relay failed.
+    needs: [changes, push-relay, account-directory]
     if: >-
       ${{ !cancelled() && needs.changes.result == 'success' &&
           (needs.changes.outputs.webclient == 'true' || github.event_name == 'workflow_dispatch') &&
+          (needs.push-relay.result == 'success' ||
+           (needs.changes.outputs.push-relay == 'false' && github.event_name != 'workflow_dispatch')) &&
           (needs.account-directory.result == 'success' ||
            (needs.changes.outputs.account-directory == 'false' && github.event_name != 'workflow_dispatch')) }}
     runs-on: ubuntu-latest
