@@ -46,7 +46,7 @@ export function devicePickNoMessage(kind: DevicePickKind): string {
 }
 
 export function devicePickClosedMessage(kind: DevicePickKind): string {
-  return `The person closed the card "${DEVICE_PICK_QUESTION[kind]}" without an answer. That is not a No. Nothing ran. Carry on with the rest of the task, and if it still needs ${DEVICE_PICK_NOUN[kind]}, ask them in one line of your reply.`;
+  return `The person closed the card "${DEVICE_PICK_QUESTION[kind]}" without an answer. Nothing ran. Reuse a prior valid choice only if DAEX allows it without new approval. Otherwise leave ${DEVICE_PICK_NOUN[kind]} undone, say what remains and continue other work. Don't reopen the card or ask again in chat.`;
 }
 
 /** Nothing to ask: no computer can do it, and none can be set up for it. */
@@ -106,8 +106,8 @@ export function devicePickConflictMessage(pick: ResolvedDevicePick, kind: Device
   ].join(" ");
 }
 
-/** An automation saved another place than the one the person picked. Nobody is there to ask, and one command may still name its own place. */
+/** An automation cannot change a person's choice. */
 export function devicePickAutomationMessage(pick: ResolvedDevicePick, kind: DevicePickKind): string {
   return `Not kept: the person picked ${pick.label} for ${DEVICE_PICK_NOUN[kind]}, ${DEVICE_PICK_SCOPE_PHRASE[pick.scope]}, and an automation doesn't change that. `
-    + "To run one command somewhere else, add `--machine <name>` to that command.";
+    + "Use the saved computer or leave this work for the person.";
 }

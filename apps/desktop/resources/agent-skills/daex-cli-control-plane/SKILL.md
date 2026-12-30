@@ -43,14 +43,15 @@ Say what ran where. For shell checks, ask first and explain why if it is busy,
 low on memory or battery, has `checks: ask`, needs `--clone`, or the work is
 heavy or opens windows. See `references/machines.md`.
 
-For iOS Simulator and Android Emulator use DAEX's device commands. Keep the
-person's saved computer. When only load blocks it, tell them once you'll wait
-and can show other options on request. On `device_pick_cooling` or
-`answerWait.state = cooling`, continue other work. DAEX wakes the chat to
-retry on that computer. Don't poll, schedule a second wake or switch on your
-own. If the person requests a change, show the picker once. If a card is
-already open, let them answer it. Never treat a wake as approval. See
-daex-computer-use `references/other-machines.md`.
+For iPhone, Android and Mac apps, follow the person's explicit choice.
+“Try the simulator on my Mac Studio” means `daex devices use "ios@Mac Studio"`
+when that uniquely identifies a trusted Mac, or `--machine "Mac Studio"` for
+one action. Reuse valid choices across commands and helpers. Let DAEX ask
+once for ambiguity, Ask me or required approval. Closing grants nothing.
+After No wait for an explicit retry or new choice. On `device_pick_cooling`
+or `answerWait.state = cooling`, tell them once you'll wait, continue other
+work and resume there when DAEX wakes the chat. Don't poll or switch on
+your own. See **daex-computer-use** `references/other-machines.md`.
 
 None fits: the lists end with what this account can run on DAEX Cloud. Read
 **daex-cloud**. DAEX's card asks about credits, so don't ask in chat.

@@ -1,16 +1,22 @@
 ---
 name: daex-apple
-description: "Run, preview, test, install on an iPhone, share or ship an iOS, SwiftUI or Expo app: start with `daex apple plan <intent> --ask`, never raw xcodebuild/simctl or a generic run skill. Simulator on Mac or DAEX Cloud iPhone (even Windows/Linux). Find/create lane device, stream, drive by element query, screenshots, recordings, proof, SwiftUI previews."
+description: "Run, preview, test, install on an iPhone, share or ship an iOS, SwiftUI or Expo app: start with `daex apple plan <intent> --text`, never raw xcodebuild/simctl or a generic run skill. Simulator on Mac or DAEX Cloud iPhone (even Windows/Linux). Find/create lane device, stream, drive by element query, screenshots, recordings, proof, SwiftUI previews."
 ---
 
 # DAEX Apple development
 
-Always invoke `"$DAEX_CLI_PATH"` (PowerShell: `& "$env:DAEX_CLI_PATH"`, no `--socket`). Start with `apple plan <preview|test|my-iphone|share|ship> --ask` before choosing a machine, starting a device, spending credits, or distributing, unless they already said how they get builds (below). Omit `--ask` for cost/setup questions and answer in plain words without paths or device IDs. Never open/script Simulator.app, use `--foreground`/`--window`, or capture via `simctl`. Never pick for the user or open a second plan card — a plan-card pick IS approval (don't ask again); on exit 3, check `answerWait.state`. For `"cooling"` or `device_pick_cooling`, follow the busy-computer rule below. `"waiting"` means leave the iPhone work, carry on with the rest of the task, and end with "Waiting for your answer below." when nothing else is left (the answer reaches you by itself); `"closed"` means it was closed unanswered, which is not a No — ask in one line of your reply. Their pick of where iPhone work runs covers every build, run and test, restarts and helpers: use it. If it can't do the job, `devices ask ios --change --why "<reason>"`. Several apps in the repo: `plan` lists them and posts no card. **You** choose from your task with `--path apps/ios` (both apps = one plan each, one at a time); never ask the person which app. Never pass `--device-type` unless the user asked for a model: a plan card may ask it once per project.
+Always invoke `"$DAEX_CLI_PATH"` (PowerShell: `& "$env:DAEX_CLI_PATH"`, no `--socket`). Never open/script Simulator.app, use `--foreground`/`--window`, or capture via `simctl`.
 
-**Busy saved computer.** Tell the person once that you’ll wait for their computer to have room and continue automatically. Offer to show other places if they want. Keep working on anything else. DAEX wakes the chat when ready. Don’t poll, change targets or reopen the card. Only if the person asks to switch, run `devices ask ios --change --why "The selected computer is busy"`.
+**Choose the computer once.** “Run the simulator on my Mac Studio” means use that trusted Mac. If it matches one entry in `daex devices --kind ios --text`, run `daex devices use "ios@Mac Studio"` for ongoing work, or pass `--machine "Mac Studio"` on one action. Respect explicit picks and reuse valid choices for builds, tests, restarts and helpers. See **daex-computer-use** `references/other-machines.md`.
+
+**Plan.** Inspect `apple plan <preview|test|my-iphone|share|ship> --text` unless they already said how they get builds (below). Follow ready steps. For an unresolved choice, Ask me or required approval, add `--ask` once. Never duplicate a card. For several apps choose `--path apps/ios` from the task, one app at a time. Pass `--device-type` only for a requested model. Answer cost/setup questions without paths or device IDs.
+
+On exit 3 check `answerWait.state`. While `waiting`, continue other work until the answer arrives. Closing approves nothing new and keeps any valid prior pick. After **No**, stop iPhone work until an explicit retry or new choice. If the pick can't do the job, use `devices ask ios --change --why "<reason>"`.
+
+**Busy computer.** A read-only `wait` starts no watcher. Follow the plan's wait instruction. On `cooling` or `device_pick_cooling`, tell the person once you'll wait and can show alternatives on request. Continue other work until DAEX wakes the chat. Don't poll or switch. Only on request, show alternatives with `devices ask ios --change --why "The selected computer is busy"`.
 
 ## Golden Loop
-1. **Plan & launch** (`apple plan preview --ask` → run returned steps with its workspace/device/machine flags; `apple launch --follow --open-drawer` for native, **daex-expo** `expo preview` for Expo Go, `apple scaffold --template swiftui MyApp` for new apps, `apple test` for XCTest).
+1. **Plan & launch** (`apple plan preview --text` → run returned steps with its workspace/device/machine flags; `apple launch --follow --open-drawer` for native, **daex-expo** `expo preview` for Expo Go, `apple scaffold --template swiftui MyApp` for new apps, `apple test` for XCTest).
 2. **Observe fast & verify context** (`apple snapshot --no-screenshot` for ~7.5 ms AX-only tree, or `--diff` / `--screenshot`; inspect `webDiagnostics` for Safari).
 3. **Act or batch** (`tap-element`, `fill-element`, `scroll-to --max-steps`, unified `batch` incl. multi-point `drag`/`touchPath`, or multi-step local `do "<clauses>"`).
 4. **Settle & verify** (`apple settle`, `apple watch`, `wait-for-element`, `assert-visible`, `foreground`, `effect:` — sent input alone proves nothing).
@@ -18,7 +24,7 @@ Always invoke `"$DAEX_CLI_PATH"` (PowerShell: `& "$env:DAEX_CLI_PATH"`, no `--so
 
 ```bash
 A="$DAEX_CLI_PATH"
-"$A" apple plan preview --ask --text
+"$A" apple plan preview --text                                        # run the returned launch steps before snapshot
 "$A" apple snapshot --no-screenshot --text                            # fast AX-only; --screenshot or frame for pixels
 "$A" apple tap-element --label "Sign in" --text
 "$A" apple fill-element --identifier email-field --value ada@example.com --text

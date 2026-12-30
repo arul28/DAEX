@@ -53,6 +53,7 @@ import {
 } from "../../../shared/applePlan";
 import { isPlaceholderBundleId, type AscAppRecordLookup, type AscSigningQuestion } from "../appStoreConnect/ascAppRecordLookup";
 import { BRAND } from "../../../shared/brand";
+import { looseMachineNameMatches } from "../../../shared/accountDirectory";
 import { CLOUD_BUILD_CONFIGURATION } from "../../../shared/cloudPhone";
 import { quotePrintedWord } from "../../../shared/shell";
 import { AdeExpectedError } from "../../../shared/expectedError";
@@ -65,6 +66,7 @@ import {
   DEVICE_PLACE_HERE,
   devicePickPriceHolds,
   machinePlace,
+  sameDevicePlace,
   type DevicePickScope,
 } from "../../../shared/devicePicks";
 import type { DevicePickService, WherePlace } from "../devicePicks/devicePickService";
@@ -218,7 +220,10 @@ export type ApplePlanResolverDeps = {
    * a test follows it and asks through it, so both share one card and one
    * pick with everything else that uses an iPhone.
    */
-  where?: Pick<DevicePickService, "resolve" | "ask" | "noteUse" | "isAutomationRun" | "waitForRoom" | "peerWaitGeneration" | "getHoldState"> | null;
+  where?: Pick<DevicePickService, "resolve" | "ask" | "noteUse" | "isAutomationRun" | "waitForRoom" | "peerWaitGeneration" | "getHoldState"> & {
+    /** Previously used free peer, for load-only waits. Never grants permission. */
+    lastAutomaticPeer?: DevicePickService["resolve"];
+  } | null;
   requestChatInput?: CardRequestChatInput | null;
   /** Tells the chat's agent something in DAEX's words (a pick made after it moved on). */
   tellAgent?: ((chatSessionId: string, text: string) => Promise<void>) | null;
@@ -869,12 +874,6 @@ function checkAgainOption(intent: MobilePlanIntent, laneId: string | null | unde
 
 const SETUP_ONLY_WHY = "Nothing can run yet. The card shows how to set up each option; Check again looks again. Wait for the person's pick.";
 
-// An explicit lane already suppresses saved chat routing. Without one,
-// keep the command on this host even if the chat switches devices later.
-function localSimulatorFlags(laneId?: string | null): string[] {
-  return laneId ? laneFlags(laneId) : ["--here"];
-}
-
 function previewOrTestSteps(input: {
   intent: "preview" | "test";
   app: MobilePlanFacts["app"];
@@ -891,7 +890,8 @@ function previewOrTestSteps(input: {
   const isExpo = isExpoGo || input.app.stack === "native-expo";
 
   if (input.target.kind === "local") {
-    const local = localSimulatorFlags(input.laneId);
+    // The lane identifies the source, so pin the selected host separately.
+    const local = ["--here", ...lFlags];
     if (input.intent === "test") {
       const projectFlags = localTestProjectFlags(
         input.app,
@@ -958,6 +958,23 @@ function previewOrTestSteps(input: {
     label: `Build and launch on ${BRAND.CLOUD_NAME} iPhone`,
     argv: [...input.workspaceCli, "apple", "launch", "--machine", "cloud", "--configuration", "Release", ...lFlags, ...pFlags, "--text"],
   }];
+}
+
+/** Resolve against the entire fleet, including offline namesakes. A saved key
+ * must never match a display name, even after the original Mac disappears. */
+function simulatorTarget(options: readonly MobilePlanOption[], value: string): MobilePlanOption | null {
+  const name = value.trim().replace(/^ios@/i, "");
+  const wanted = name.toLowerCase();
+  const byId = (id: string) => options.find((option) => option.id === id) ?? null;
+  if (["here", "local", "local-mac"].includes(wanted)) return byId("local-mac");
+  if (wanted === "cloud" || wanted === DEVICE_PLACE_CLOUD_IPHONE) return byId(DEVICE_PLACE_CLOUD_IPHONE);
+  if (wanted === DEVICE_PLACE_CLOUD_MAC || wanted === DEVICE_PLACE_EXPO_GO) return byId(wanted);
+  const key = wanted.replace(/^(?:machine|peer-mac):/, "");
+  const machines = options.filter((option) => option.id === "local-mac" || option.id.startsWith("peer-mac:"));
+  const matches = machines.filter((option) => option.machineKey?.toLowerCase() === key);
+  if (matches.length || key !== wanted) return matches.length === 1 ? matches[0]! : null;
+  const named = looseMachineNameMatches(machines, name, (option) => [option.label]);
+  return named.length === 1 ? named[0]! : null;
 }
 
 function findMatchingOption(
@@ -1120,9 +1137,10 @@ export function resolveMobilePlan(input: {
   change?: boolean;
   /** The request may post a card: the command that names an app keeps it. */
   ask?: boolean;
-  /** An automation run: nobody is there to ask, so a preview or test takes the best place itself. */
+  /** An automation has nobody to approve a new destination or cost. */
   automation?: boolean;
   targetPreference?: string;
+  previousPeer?: string;
   /** `ship`: the scheme and the configuration to archive, when named. */
   build?: ApplePlanBuild;
   now?: Date;
@@ -1181,10 +1199,10 @@ export function resolveMobilePlan(input: {
       normalizedOptions[firstUsable] = { ...normalizedOptions[firstUsable]!, recommended: true };
     }
 
-    // Headless fallback is ALWAYS $0 or "stop" — NEVER quietly spends.
-    const fallbackOptionId = draft.mode === "wait" || (input.targetPreference && draft.mode === "ask") ? "stop" : resolveFreeFallbackId(intent, normalizedOptions);
+    // A free alternative still needs permission if the selected host cannot run.
+    const fallbackOptionId = draft.mode === "auto" ? resolveFreeFallbackId(intent, normalizedOptions) : "stop";
     let chosen = draft.chosen ?? null;
-    if (!chosen && draft.mode === "ask" && !finalFacts.surface.interactive) {
+    if (!chosen && draft.mode === "ask" && (!finalFacts.surface.interactive || input.automation)) {
       chosen = {
         optionId: fallbackOptionId,
         source: "headless-fallback",
@@ -1569,27 +1587,17 @@ export function resolveMobilePlan(input: {
       supportsSpendConsent,
       ...(draft.notice ? { offlineFallbackNotice: draft.notice } : {}),
     });
-    const named = (value: string): MobilePlanOption | null => {
-      const wanted = value.trim().toLowerCase();
-      const matches = options.filter((option) => wanted === "here" ? option.id === "local-mac"
-        : wanted === "cloud" ? option.id === "cloud-iphone"
-          : [option.machineKey, option.label, option.id].some((name) => name?.toLowerCase() === wanted));
-      return matches.length === 1 ? matches[0]! : null;
-    };
-    const target = input.targetPreference ? named(input.targetPreference) : null;
+    const preferred = input.targetPreference || (input.change ? null : input.previousPeer);
+    const target = preferred ? simulatorTarget(options, preferred) : null;
     const aimed = target && !target.unavailable ? target : null;
-    const runnable = available.filter((option) => option.id !== "expo-go-phone");
     const localOpt = available.find((option) => option.id === "local-mac") ?? null;
-    const savedPref = facts.preferences.resolved.sim_target;
-    const saved = savedPref ? findMatchingOption(available, savedPref.value) : null;
-
-    // Nobody is there to ask: the person's pick if it can run, else the best place there is.
-    if (input.automation && runnable.length) {
-      const top = saved ?? aimed ?? localOpt ?? runnable.find((option) => option.cost.kind === "free") ?? runnable[0]!;
-      return settle({ mode: "auto", why: `Running on ${top.label}.`, top, source: saved ? "saved-pref" : "auto" });
+    const preference = facts.preferences.resolved.sim_target;
+    // Ask me gates even an eligible Mac. The shared picker saves the answer
+    // for this chat, so a later preview or test sees the concrete place.
+    if (input.change || preference?.value === "ask") {
+      return settle({ mode: "ask", why: "Choose where to run your app.", top: aimed });
     }
-    // The person asked to change their pick: show the card.
-    if (input.change) return settle({ mode: "ask", why: "Choose where to run your app.", top: aimed });
+    const savedPref = preference?.value === "automatic" ? undefined : preference;
 
     const peerDecision = (peer: ApplePlanPeerMac) => {
       // Backwards-compatible with direct `resolveMobilePlan` callers that pass `health`
@@ -1618,8 +1626,9 @@ export function resolveMobilePlan(input: {
     // The person's pick, wherever they kept it. Nothing else is chosen for
     // them while it can't be used: the card says what is wrong with it.
     if (savedPref) {
+      const saved = simulatorTarget(options, savedPref.value);
       const pickName = savedTargetDisplayName(savedPref.value, savedPref.label ?? null, facts.fleet.peers);
-      if (saved) {
+      if (saved && !saved.unavailable) {
         const price = applePlanPriceKey(saved.cost);
         // One yes covers this place until its price goes up — except when a free
         // local peer was explicitly turned OFF after the pick or is currently busy
@@ -1632,7 +1641,8 @@ export function resolveMobilePlan(input: {
               const savedAtMs = parseSavedPickAtMs(savedPref.at);
               const savedEval = evaluateSavedPeerPick({
                 decision,
-                savedAtMs,
+                // Settings use epoch zero to distinguish a default from a card approval.
+                savedAtMs: savedAtMs > 0 ? savedAtMs : Number.NaN,
                 nowMs: (input.now ?? new Date()).getTime(),
                 machineName: saved.label,
               });
@@ -1652,14 +1662,14 @@ export function resolveMobilePlan(input: {
         const notice = savedPref.price ? `The price of ${saved.label} changed.` : `${saved.label} uses credits.`;
         return settle({ mode: "ask", why: `${notice} Ask the person again.`, top: saved, notice });
       }
-      const off = findMatchingOption(options, savedPref.value)?.unavailable;
+      const off = saved?.unavailable;
       const notice = off ? `${pickName} isn’t available now (${off.toLowerCase()}).` : `${pickName} isn’t available for this.`;
       return settle({ mode: "ask", why: `${notice} Ask the person where to run it.`, top: aimed, notice });
     }
 
     // Nothing picked. This Mac is the obvious place while it has room: under
     // memory pressure a simulator build makes it worse, so the person chooses.
-    if (localOpt && !hostMemoryTight(facts.host) && (!input.targetPreference || target === localOpt)) {
+    if (localOpt && !hostMemoryTight(facts.host) && (!preferred || target === localOpt)) {
       return settle({ mode: "auto", why: `Running on ${localOpt.label} (free).`, top: localOpt });
     }
     // Zero-nag own local peer Mac: when this computer isn't running locally
@@ -1676,7 +1686,7 @@ export function resolveMobilePlan(input: {
         }))
         .filter((entry): entry is { option: MobilePlanOption; peer: ApplePlanPeerMac } =>
           entry.peer != null && entry.peer.verifiedOwn === true)
-        .filter((entry) => !input.targetPreference || entry.option === target);
+        .filter((entry) => !preferred || entry.option === target);
       for (const { option, peer } of peerOptions) {
         const decision = peerDecision(peer);
         if (decision.allow) {
@@ -1685,6 +1695,9 @@ export function resolveMobilePlan(input: {
             why: decision.load ? `Running on ${option.label} (free, ${decision.load.summary}).` : `Running on ${option.label} (free).`,
             top: option,
           });
+        }
+        if (decision.reason === "busy" && input.previousPeer && sameDevicePlace(input.previousPeer, placeOfOption(option))) {
+          return settle({ mode: "wait", why: `${option.label} is busy${decision.load ? ` (${decision.load.summary})` : ""}.`, top: option });
         }
         if (decision.busy && decision.notice && !busyPeerNotice) {
           busyPeerNotice = decision.notice;
@@ -1699,8 +1712,8 @@ export function resolveMobilePlan(input: {
           ? `${localOpt.label} is low on memory. Choose where to run your app.`
           : intent === "test" ? "Choose where to run your app's tests." : "Choose where to preview your app."),
       top: aimed,
-      ...(input.targetPreference && !aimed
-        ? { notice: `${target?.label ?? input.targetPreference} isn’t available for this${target?.unavailable ? ` (${target.unavailable.toLowerCase()})` : ""}.` }
+      ...(preferred && !aimed
+        ? { notice: `${target?.label ?? "The selected computer"} isn’t available for this${target?.unavailable ? ` (${target.unavailable.toLowerCase()})` : ""}.` }
         : busyPeerNotice ? { notice: busyPeerNotice } : {}),
     });
   }
@@ -2896,9 +2909,6 @@ function nextPlanAskSeq(chatSessionId: string): number {
   return planAskCounter;
 }
 
-/** How many times one request asks again when the person's answer can't run its app. */
-const WHERE_ASK_ROUNDS = 3;
-
 const PICK_SOURCE: Readonly<Record<DevicePickScope, ApplePlanPrefSource>> = {
   chat: "chat-override",
   lane: "lane-default",
@@ -3138,10 +3148,9 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
     rawArgs: ApplePlanRequestArgs & { cwd?: string; projectRoot?: string; outsideFolders?: boolean; livePrice?: boolean },
     /**
      * Internal only: a repriced retry keeps its request's place in the chat's
-     * order, a question asked again counts its rounds, and `anyApp` looks at
-     * the computers alone.
+     * order, and `anyApp` looks at the computers alone.
      */
-    retry?: { askSeq?: number; round?: number; anyApp?: boolean },
+    retry?: { askSeq?: number; anyApp?: boolean },
   ): Promise<TargetedMobilePlan> => {
     // A preview or a test runs where the person said iPhone work runs.
     const where = rawArgs.intent === "preview" || rawArgs.intent === "test" ? deps.where ?? null : null;
@@ -3155,13 +3164,12 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
     // Newest request wins in a chat: an older one still probing never replaces its card.
     const askSeq = rawArgs.ask && chatSessionId ? retry?.askSeq ?? nextPlanAskSeq(chatSessionId) : 0;
 
-    // Wait for a typed answer before consulting saved picks. A refusal
-    // or a request to reopen the card takes precedence over a lane default.
-    // Inventory probes run inside that answer's lookup and never select
-    // a destination. Waiting on their own pending answer would deadlock.
+    // Inventory probes never select a destination.
     const hold = where && chatSessionId && !retry?.anyApp ? await where.getHoldState(chatSessionId, "ios") : null;
     const prefState = deps.prefs.getPreferences({ projectId: deps.projectId, laneId });
     const pick = where?.resolve({ kind: "ios", chatSessionId, laneId }) ?? null;
+    const previousPeer = !pick && chatSessionId && !retry?.anyApp
+      ? where?.lastAutomaticPeer?.({ kind: "ios", chatSessionId, laneId }) : null;
     if (where) {
       if (pick) {
         const pickAtIso = typeof pick.at === "number" && Number.isFinite(pick.at)
@@ -3394,7 +3402,7 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
     const surfaceKind: AppleRequesterSurfaceKind = rawArgs.surface
       ?? (chatSessionId ? "desktop-host" : "headless");
     const canAsk = rawArgs.intent === "preview" || rawArgs.intent === "test" ? where : deps.requestChatInput;
-    const interactive = surfaceKind !== "headless" && Boolean(chatSessionId && canAsk);
+    const interactive = !automation && surfaceKind !== "headless" && Boolean(chatSessionId && canAsk);
 
     const liveHumanHold = deps.hasHumanCloudPhoneHold
       ? deps.hasHumanCloudPhoneHold({ chatSessionId, laneId })
@@ -3560,6 +3568,7 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
       ask: rawArgs.ask === true,
       automation,
       targetPreference: rawArgs.targetPreference,
+      previousPeer: previousPeer?.place,
       build: rawArgs.build,
       now: now(),
     });
@@ -3634,13 +3643,13 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
       ...(laneId ? ["--lane", laneId] : []),
       ...(replayRoot ? ["--project-root", replayRoot] : []),
       ...(replayPath ? ["--path", replayPath] : []),
-      ...(where ? [] : targetFlags(rawArgs.targetPreference)),
+      ...targetFlags(resolved.mode === "wait" && previousPeer ? previousPeer.place : where ? undefined : rawArgs.targetPreference),
       ...buildFlags(rawArgs.build),
       "--ask"].map((word) => quotePrintedWord(word)).join(" ");
 
     // A preview or a test asks through the one "Where should iPhone work run?" card.
     if (rawArgs.intent === "preview" || rawArgs.intent === "test") {
-      if (!where || !chatSessionId || !rawArgs.ask) return resolved;
+      if (!where || !chatSessionId || !rawArgs.ask || !interactive) return resolved;
       const target = { kind: "ios" as const, chatSessionId, laneId };
       const noteChoice = (done: TargetedMobilePlan, scope: DevicePickScope | null) => {
         const option = done.options.find((entry) => entry.id === done.chosen?.optionId);
@@ -3649,12 +3658,13 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
           where.noteUse(target, { place: placeOfOption(option), label: option.label, price: applePlanPriceKey(option.cost), scope });
         }
       };
-      if (resolved.mode === "wait" && pick) {
-        const message = where.waitForRoom(target, pick, resolved.why, resumeCommand, waitGeneration);
+      const waitingFor = pick ?? previousPeer;
+      if (resolved.mode === "wait" && waitingFor) {
+        const message = where.waitForRoom(target, waitingFor, resolved.why, resumeCommand, waitGeneration);
         return { ...resolved, answerWait: { state: "cooling", answerableUntil: null, message } };
       }
       if (resolved.mode === "auto") noteChoice(resolved, resolved.chosen?.source === "saved-pref" ? pick?.scope ?? null : null);
-      if (resolved.mode !== "ask" || !interactive) return resolved;
+      if (resolved.mode !== "ask") return resolved;
       const outcome = await where.ask({
         ...target,
         change: rawArgs.change,
@@ -3682,12 +3692,19 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
       // A saved pick wins over a target hint. Keep the hint on the request so
       // the CLI can verify that this planner understood it after a card too.
       const next = await plan({ ...rawArgs, ask: false, change: false, livePrice: true });
-      if (next.mode !== "auto" || !next.chosen) {
-        const round = (retry?.round ?? 0) + 1;
-        return round < WHERE_ASK_ROUNDS ? await plan({ ...rawArgs, change: false }, { askSeq, round }) : next;
+      // Never open another card or attribute a different route to this answer
+      // if the choice changed, went offline or rose in price during the replan.
+      const selected = next.options.find((option) => option.id === next.chosen?.optionId);
+      if (next.mode !== "auto" || next.chosen?.source !== "saved-pref" || !selected
+        || !sameDevicePlace(placeOfOption(selected), outcome.pick.place)) {
+        if (next.mode === "wait" || next.mode === "block") return next;
+        return {
+          ...next, mode: "ask", chosen: null, fallbackOptionId: "stop",
+          answerWait: { state: "closed", answerableUntil: null, message: "The choice changed or is no longer available. Nothing ran." },
+        };
       }
       noteChoice(next, outcome.pick.scope);
-      const paid = next.options.find((option) => option.id === next.chosen!.optionId)?.cost.requiresSpendConsent === true;
+      const paid = selected.cost.requiresSpendConsent;
       return { ...next, chosen: { optionId: next.chosen.optionId, source: "user-card", remembered: outcome.pick.scope !== "chat", ...(paid ? { creditsConfirmed: true } : {}) } };
     }
 

@@ -228,8 +228,8 @@ export const SETTINGS_TABS: readonly SettingsTab[] = [
   { id: "storage", label: "Disk space", keywords: ["disk", "storage", "space"], group: "projects" },
 
   { id: "simulators", label: "Simulators", description: "What recordings and the phone panes show.", keywords: ["emulators"], group: "more" },
-  { id: "apple", label: "iPhone simulators", description: "Xcode, simulators and their disk space on each Mac.", keywords: ["ios", "ios simulator", "xcode"], group: "more", parent: "simulators" },
-  { id: "android", label: "Android emulators", description: "The Android SDK and emulators on each computer.", keywords: ["android", "android sdk"], group: "more", parent: "simulators" },
+  { id: "apple", label: "iPhone simulators", description: "Where iPhone and Mac app work runs, and Xcode and simulators on each Mac.", keywords: ["ios", "ios simulator", "xcode"], group: "more", parent: "simulators" },
+  { id: "android", label: "Android emulators", description: "Where Android work runs, and the Android SDK and emulators on each computer.", keywords: ["android", "android sdk"], group: "more", parent: "simulators" },
   { id: "advanced", label: "Repair & reset", description: `The service behind ${BRAND.NAME}, the ${BRAND.CLI} command, reports and reset.`, keywords: ["repair", "reset", "advanced", "troubleshooting"], group: "more" },
 ] as const;
 
@@ -1349,12 +1349,34 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     group: "Apple Development",
   },
   {
+    id: "apple.default-computer",
+    label: "Default computer",
+    keywords: ["apple", "ios", "iphone", "simulator", "mac", "windows", "cloud iphone", "default machine", "which computer", "where to run", "ask me", "automatic", "everywhere", "cloud"],
+    tab: "apple",
+    anchor: "apple-default-computer",
+    // The project's or the account's choice, not this computer's.
+    scope: "account-repo",
+    web: "machine",
+    group: "Apple Development",
+  },
+  {
     id: "apple.default-simulator",
     label: "Default simulator",
     keywords: ["apple", "ios", "iphone", "ipad", "simulator", "model", "device type", "default", "new simulator", "sim_model"],
     tab: "apple",
     anchor: "apple-default-simulator",
     // The project's own choice, synced with it (`sim_model`), not this computer's.
+    scope: "account-repo",
+    web: "machine",
+    group: "Apple Development",
+  },
+  {
+    id: "apple.default-mac-computer",
+    label: "Default computer for Mac apps",
+    keywords: ["mac app", "macos", "desktop app", "cloud mac", "default machine", "which computer", "where to run", "ask me", "automatic", "everywhere", "cloud"],
+    tab: "apple",
+    anchor: "mac-default-computer",
+    // The project's or the account's choice, not this computer's.
     scope: "account-repo",
     web: "machine",
     group: "Apple Development",
@@ -1398,6 +1420,17 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     scope: "machine",
     // The web client gets Android in P2 (plan §6).
     web: "hidden",
+    group: "Android devices",
+  },
+  {
+    id: "android.default-computer",
+    label: "Default computer",
+    keywords: ["android", "emulator", "default machine", "which computer", "where to run", "ask me", "automatic", "everywhere", "cloud"],
+    tab: "android",
+    anchor: "android-default-computer",
+    // The project's or the account's choice, not this computer's.
+    scope: "account-repo",
+    web: "machine",
     group: "Android devices",
   },
   {

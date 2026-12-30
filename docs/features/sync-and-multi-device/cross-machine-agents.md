@@ -203,14 +203,13 @@ Sync pauses during Git index changes, merges and rebases.
   `checkRemoteWorkTarget` (blocking private DAEX Cloud lane computers) and
   `authorizeDeviceWork` (device-pick & healthy local-computer checks) before
   forwarding remote work actions, matching `agentMachineBridge.ts`.
-- **Live health & zero-nag local checks.** `machine.health` returns a compact,
-  privacy-safe load snapshot (`memory.level`, CPU %, disk free, battery, active
-  build counts, booted simulators) exposed in `daex machines list` and `daex
-  devices`. Verified non-Cloud local computers auto-allow iOS Simulator and
-  Android Emulator checks when healthy and `machine.checks-allowed.<machineKey>`
-  (account scope `all`, default ON, person-only in Settings › Your computers)
-  is not turned off; busy computers, opted-out computers, `mac_desktop` /
-  `app_control`, and DAEX Cloud always ask.
+- **Health and permissions.** `machine.health` supplies load, disk and battery
+  information to `daex machines list` and `daex devices`. A verified, healthy
+  personal computer can run free simulator or emulator checks when
+  `machine.checks-allowed.<machineKey>` permits it (default on, person-only
+  in Settings › Your computers). [Device choices](devices-and-machines.md)
+  still apply. If load alone blocks a saved computer, wait for it. Mac desktop,
+  App Control and paid work retain their own approvals.
 - **Concurrent commands.** A dev server can run while another session
   prepares a test. The source joins concurrent sync requests for the same
   workspace. Use `--code as-is` to skip preparation on an existing copy.

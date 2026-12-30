@@ -7,6 +7,8 @@ description: "Run/drive local Electron or desktop app (`daex app-control`): laun
 
 Drive Electron apps through their CDP renderer in the background (no cursor, no focus stealing). Always invoke `"$DAEX_CLI_PATH"` (PowerShell: `& "$env:DAEX_CLI_PATH"`). One session per lane; leave chat and lane implicit. Never drive another lane, use `--headless`, type secrets/answer personal prompts, start/repair a brain, install a service, or run `npm install` for DAEX errors.
 
+For Mac app work, put `--mac-app` on launch and each follow-up, before any `--`, to use the saved Mac. If the person names a Mac, use `--machine "Mac Studio"` when it matches one trusted Mac. Keep the selected computer for later commands and helpers. Follow **daex-computer-use** `references/other-machines.md` for ambiguity, Ask me and required approvals. A default grants no desktop access.
+
 ## Golden Loop
 1. **Check, launch or connect** (`status` → reuse existing session, else `launch` or `connect --cdp-port`). Use `--force` only to replace your own lane's session intentionally.
 2. **Observe & verify handle + row context** (`observe --text` / `--diff` / `snapshot --text` — fresh handles verify URL, `timeOrigin`, row/container `context`, and overlay coverage; newest 3 observations kept).

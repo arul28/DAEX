@@ -48,7 +48,7 @@ in `daex devices` and are refused as `--machine` targets for remote borrowing.
 ### Pick a device once per chat
 
 ```bash
-daex devices use "ios@MacBook Pro"
+daex devices use "ios@Mac Studio"
 daex devices use ios@here
 daex devices current --text
 ```
@@ -69,67 +69,57 @@ still names one of the lane's simulators or emulators.
 
 ### Where iPhone, Android and Mac app work runs: the person's pick
 
-One card asks it, "Where should iPhone work run?", and the answer covers
-building, running and testing (`shared/devicePicks.ts`,
-`main/services/devicePicks/`). Android and Mac apps have the same card.
+A choice covers builds, runs and tests of the same kind (`shared/devicePicks.ts`,
+`main/services/devicePicks/`). Helpers follow the chat that started them.
 
-- **Who picks.** Only a person: on the card, on the small line's Change, by
-  switching a tool to another computer in the app, or by typing the answer
-  while the card is open (a typed yes counts for the price the card shows).
-  An agent can only ask: `daex devices ask <ios|android|mac> [--change --why "<reason>"] [--recommend <machine|here|cloud>]`.
-  Its own `daex devices use` is refused when the person picked another place,
-  in an automation too; there, one command can still name a place with `--machine`.
-- **How far it reaches.** This chat, this lane, this project or everywhere;
-  the nearest one wins. The default is the lane, and the chat for Mac apps. A
-  helper follows the chat that started it. Kept in the chat's file, in the
-  project's `apple_plan_preferences` (`sim_target`, `android_target`,
-  `mac_target`) and in the account setting `device-pick:<kind>`. A pick for one
-  chat stays behind when the chat moves to another computer: it asks again there.
-- **What it holds.** The card blocks that one kind of work, never the chat or
-  the text box. Every agent command that starts the work goes through
-  `picks.authorize`: one aimed at another place is refused
-  (`device_pick_elsewhere`), also with `--machine`. It stays open after the
-  turn ends or stops, and the late answer starts the agent's next turn (after
-  a Stop it waits for the person's next message).
-- **When it asks again.** The picked place can't do it, is off or gone, its price went up, or
-  the person pressed Change. Restarts and lower prices don't ask. Closing the
-  card leaves it unanswered. An existing choice still works for the same
-  computer when no new charge is needed. **No** suspends that choice until
-  the person asks to retry or names a new choice.
-  After a restart or the 30-minute answer window, you can still name a computer
-  from the card or give an explicit order to use a newly available one. DAEX
-  checks its current identity and availability. An offered Expo Go choice applies
-  to previews only. The app decides whether it can run in Expo Go.
-  You can quote a free computer's name. Quoted instructions, conflicting
-  destinations and replies to unrelated questions leave the refusal in place.
-  “Show the iPhone picker” requests a fresh card the next time iPhone work needs
-  a choice. A previous paid choice still needs fresh confirmation after **No**.
-- **When it doesn't ask.** An automation, an always-allowed cloud computer,
-  work on the chat's own computer with nothing picked, or iOS Simulator /
-  Android Emulator checks on a verified non-Cloud local computer that has
-  healthy live headroom (`machine.health`: memory `ok`, CPU `< 85%`, `< 2`
-  active builds, not low battery/disk) and has *"Let agents run checks here
-  without asking"* (`machine.checks-allowed.<machineKey>`, default ON, person-only
-  in Settings › Your computers) enabled — unless the person already picked
-  another place or clicked No. Mac app work (`mac_desktop`, `app_control`)
-  and paid Cloud work keep their own consent checks.
-- **When the saved computer is busy.** A first choice can still show the load.
-  After the immediate approval window, if load alone blocks the saved computer,
-  planning and launching both wait. The agent tells the person once and offers
-  to show other places on request. DAEX checks again after 15 seconds, then
-  30 seconds, then once a minute. After ten minutes it checks every five
-  minutes. Once healthy it wakes the chat to retry with
-  normal authorization. A Stop, a new pick or chat teardown cancels the wait.
-  A read-only plan reports `wait` without starting a check loop. A chat plan
-  with `--ask` reports `answerWait.state = cooling`. A direct launch returns
-  `device_pick_cooling`. Neither opens a picker or selects a fallback.
+- **A named computer.** The model interprets “try the simulator on my Mac Studio”
+  in context. It matches one trusted computer in `daex devices --text` and runs
+  `daex devices use "ios@Mac Studio"` for ongoing work or adds
+  `--machine "Mac Studio"` to one action. Android uses `android@<name>`, App
+  Control uses `app@<name>`. For Mac app work, add `--mac-app` to each
+  `app-control` or `screen` command before any `--` to use the Mac default.
+  Other desktop work keeps its own route. DAEX checks the target and permissions. Chat text
+  is never parsed by regex to answer a card, lift a refusal or authorize a charge.
+- **Reuse.** Respect the person's explicit pick, including a switch in the tool
+  or **Change** panel. Keep a valid route across subsequent commands, restarts
+  and helpers. A command flag cannot override a conflicting pick
+  (`device_pick_elsewhere`). If a change is needed, explain why with
+  `daex devices ask ios --change --why "Mac Studio needs Xcode"` (also
+  `android` and `mac`). Don't reopen a picker for an ordinary retry.
+- **Scope.** The closest choice wins in order of chat, lane, project, everywhere.
+  [Default computer](../onboarding-and-settings/README.md#default-computer)
+  sets project and account preferences. Automatic lets DAEX choose. Ask me
+  requests a decision when there is no closer pick. Neither a default nor an
+  agent's route grants permission.
+- **When a decision is needed.** If several computers match, the choice is
+  unclear, Ask me applies or approval is required, let DAEX ask once. A card
+  holds only that kind of work. Continue other tasks while it waits. The card
+  survives the turn and the answer reaches the chat automatically.
+- **Closing and No.** Closing approves nothing new. An existing valid choice
+  can still run without a new charge. **No** suspends that work everywhere
+  for this chat and its helpers. Wait for the person to explicitly retry or
+  change the choice through DAEX. A new message or default alone cannot
+  clear a refusal. Paid work still needs valid approval at the current price.
+- **Free checks.** DAEX can run iOS Simulator and Android Emulator checks on
+  a verified, healthy personal computer with `checks: auto` when allowed by
+  the choices above. The person controls **Let agents run checks here without
+  asking** in Settings › Your computers. Mac desktop and App Control access
+  and DAEX Cloud spending have separate checks.
+- **Busy computers.** When load alone blocks a saved or previously used
+  automatic route, keep it. A read-only plan reports `wait` without starting
+  a watcher. On that plan, `--ask` can start the wait
+  (`answerWait.state = cooling`). A direct launch returns
+  `device_pick_cooling`. Tell the person
+  once and continue other work. DAEX wakes the chat to retry there with
+  normal authorization. Don't poll, switch or reopen the picker on your own.
+  Closing an optional change card keeps the wait. No or Stop ends it.
   Taps, typing and gestures on the selected Mac's simulator can continue
   while a launch waits. The Mac must still belong to the account and allow
   checks. Changing the pick or stopping the chat cancels pending input.
 - **The small line.** "iPhone work runs on Mac Studio · your pick for this
   lane · Change" (`ade_card` variant `device_pick`), one per kind, only when
-  there was another place to run. "Switch now" moves the chat and tells the
-  agent; "Use next time" saves the pick and lets this run finish. Panel:
+  there was another place to run. "Switch now" changes the target and tells the
+  agent. "Use next time" saves the pick and lets this run finish. Panel:
   `chat.getDevicePick` / `chat.setDevicePick`, on the desktop, the web client
   and the iPhone.
 
@@ -192,8 +182,7 @@ it. `daex devices` lists it only when the account has it; otherwise
 `devices use ios@cloud` says why: not on this account yet
 (`ADE_CLOUD_IPHONE_UNAVAILABLE`), or this machine's DAEX predates it (1.2.131).
 It spends DAEX Cloud credits while on and turns off when idle; a Mac of the
-person's spends none, and `here` stays the default on a Mac with nothing picked. Agent guidance is
-in the `daex-apple` skill.
+person's spends none. See the `daex-apple` skill for planning and consent.
 
 ## Rules for anything new
 

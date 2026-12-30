@@ -16,7 +16,7 @@ import { showToast } from "../../app/toast/toastStore";
 import { openExternalUrl } from "../../../lib/openExternal";
 import { confirmRemoval, XCODE_APP_STORE_URL } from "../../apple/AppleRuntimesSection";
 import { readRuntimesUntilGone, showRuntimeRemoval } from "../../apple/appleStorageNotices";
-import { ModernRow, ModernRows, ModernSection, SettingsLead, SettingsMore, SettingsMoreRow, SettingsSelect } from "../primitives";
+import { ModernRow, ModernSection, SettingsLead, SettingsMore, SettingsMoreRow, SettingsSelect } from "../primitives";
 import { SkyWindow } from "../art/SettingsSky";
 import { AppleDevState } from "../art/DevToolsArt";
 import { captureError } from "../../../../shared/sentry/capture";
@@ -24,6 +24,7 @@ import { useSettingsProjectPin } from "../ProjectCopyScope";
 import { appleSimulatorModelChoices } from "../../../../shared/appleRuntimeVersions";
 import { DevToolsSpaceBar, readyTotal, type SpaceSegment } from "./DevToolsSpaceBar";
 import { DevToolRow, DevToolsEmpty, DevToolsListSection, LIST_PREVIEW, ListSkeleton, PartError, RowAction, ShowAll, SizeCell, useDevToolHues } from "./devToolsList";
+import { AppleDefaultsSection } from "./DefaultComputerRow";
 import { captureDevToolsCleanup } from "./devToolsAnalytics";
 import { devToolsSizes, type DevToolsPartSize, type DevToolsStorage, type SimulatorRow } from "./useDevToolsStorage";
 import { BRAND } from "../../../../shared/brand";
@@ -32,9 +33,10 @@ import { BRAND } from "../../../../shared/brand";
  * Settings › iPhone simulators, the machine's half: the Xcode it has, what
  * simulators, runtimes and Xcode's build data cost on its disk, and the safe
  * way to remove each. Every call carries `pin`, the machine the page is on.
- * One row is the project's own: Default simulator (the `sim_model` plan
- * preference, synced with the project), read and saved through this
- * repository's copy on that machine (`useSettingsProjectPin()`).
+ * The Defaults rows are not the machine's: Default simulator (the `sim_model`
+ * plan preference, synced with the project) is read and saved through this
+ * repository's copy on that machine (`useSettingsProjectPin()`), and Default
+ * computer has its own file (`DefaultComputerRow`).
  *
  * Deleting is always the person's, confirmed by name and size; the brain
  * refuses a delete that was not confirmed, and refuses one an agent asks for.
@@ -126,7 +128,7 @@ export function AppleToolsSection({
         </div>
       </ModernSection>
 
-      <DefaultSimulatorBlock storage={storage} machineName={machineName} />
+      <AppleDefaultsSection simulatorRow={<DefaultSimulatorRow storage={storage} machineName={machineName} />} />
       <SimulatorsBlock storage={storage} pin={pin} />
 
       <SettingsMore>
@@ -304,7 +306,7 @@ const AUTOMATIC_MODEL = "";
  * plan preference, synced with the project). A project setting: hidden when
  * the page's machine has no copy of this project to answer it.
  */
-function DefaultSimulatorBlock({ storage, machineName }: { storage: DevToolsStorage; machineName: string }) {
+function DefaultSimulatorRow({ storage, machineName }: { storage: DevToolsStorage; machineName: string }) {
   const pin = useSettingsProjectPin();
   if (!pin) return null;
   return <DefaultSimulatorPicker storage={storage} machineName={machineName} pin={pin} />;
@@ -386,24 +388,20 @@ function DefaultSimulatorPicker({ storage, machineName, pin }: { storage: DevToo
   };
 
   return (
-    <ModernSection group={GROUP} title="New simulators">
-      <ModernRows>
-        <ModernRow
-          anchor="apple-default-simulator"
-          title="Default simulator"
-          hint="New simulators in this project start as this model. Automatic picks the last one used."
-          control={(
-            <SettingsSelect
-              ariaLabel="Default simulator"
-              value={saved?.value ?? AUTOMATIC_MODEL}
-              options={options}
-              disabled={busy || read.state === "loading"}
-              onChange={(value) => void choose(value)}
-            />
-          )}
+    <ModernRow
+      anchor="apple-default-simulator"
+      title="Default simulator"
+      hint="New simulators in this project start as this model. Automatic picks the last one used."
+      control={(
+        <SettingsSelect
+          ariaLabel="Default simulator"
+          value={saved?.value ?? AUTOMATIC_MODEL}
+          options={options}
+          disabled={busy || read.state === "loading"}
+          onChange={(value) => void choose(value)}
         />
-      </ModernRows>
-    </ModernSection>
+      )}
+    />
   );
 }
 

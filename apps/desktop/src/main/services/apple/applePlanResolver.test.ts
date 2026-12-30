@@ -12,6 +12,7 @@ import {
   type MobilePlanFacts,
 } from "../../../shared/applePlan";
 import { openFreshKvDb } from "../../../test/freshKvDb";
+import type { ResolvedDevicePick } from "../../../shared/devicePicks";
 import { detectAppleAppFact } from "./applePlanAppDetect";
 import {
   ApplePlanPreferenceWriteDeniedError,
@@ -581,6 +582,8 @@ describe("applePlanResolver topologies & safety contracts", () => {
     const unpriced = resolveMobilePlan({ intent: "preview", facts });
     expect(unpriced.mode).toBe("ask");
     expect(unpriced.chosen).toBeNull();
+    expect(resolveMobilePlan({ intent: "preview", facts, targetPreference: "cloud", automation: true }))
+      .toMatchObject({ mode: "ask", fallbackOptionId: "stop", chosen: { optionId: "stop" } });
     // An unknown rate is never "the same price", even twice in a row.
     facts.cloudIphone = { ...facts.cloudIphone, ratePerMin: null, rateLabel: null };
     const unknown = resolveMobilePlan({ intent: "preview", facts }).options.find((option) => option.id === "cloud-iphone")!;
@@ -822,6 +825,65 @@ describe("applePlanResolver topologies & safety contracts", () => {
     expect(plan.options.find((option) => option.recommended)?.id).toBe("peer-mac:studio");
   });
 
+  it("keeps a chat's named simulator across test and preview, with one person choice under Ask me and no settings approval grace", async () => {
+    const root = makeTempDir("apple-plan-source-");
+    const project = path.join(root, "apps", "ios", "Demo.xcodeproj");
+    fs.mkdirSync(project, { recursive: true });
+    fs.writeFileSync(path.join(project, "project.pbxproj"), xcodeProjectText({ tests: true }));
+    const epoch = new Date(0).toISOString();
+    const studio = { place: "machine:studio", label: "Mac Studio", at: epoch, scope: "project" as const };
+    let pick: ResolvedDevicePick | null = null;
+    let previous: ResolvedDevicePick | null = null;
+    const peer: RawPeerMacFact = {
+      machineKey: "studio", name: "Mac Studio", online: true, verifiedOwn: true, checksAllowed: true,
+      checksLoaded: true, checksAllowedExplicit: true, healthProbe: { status: "unsupported" },
+    };
+    const ask = vi.fn(async () => {
+      pick = { ...studio, scope: "chat", at: new Date().toISOString() };
+      return { state: "picked" as const, pick };
+    });
+    const resolver = createApplePlanResolver({
+      projectId: "p", projectRoot: root, prefs: createApplePlanPrefsStore({ db: null }),
+      probeHost: async () => ({ platform: "darwin", readiness: "ready", machineName: "MacBook", machineKey: "book" }),
+      probeFleet: async () => [peer, { ...peer, machineKey: "other", online: false }],
+      where: {
+        resolve: () => pick, lastAutomaticPeer: () => previous, ask, noteUse: vi.fn(),
+        getHoldState: async () => null, isAutomationRun: async () => false,
+        peerWaitGeneration: () => 0, waitForRoom: (_target, _pick, message) => message,
+      },
+    });
+    const request = { intent: "test" as const, path: "apps/ios", chatSessionId: "chat", targetPreference: studio.place };
+    const test = await resolver.plan(request);
+    expect(test.chosen).toEqual({ optionId: "peer-mac:studio", source: "auto" });
+    expect(test.options[0]?.steps[0]?.argv).toContain("studio");
+    // Both Macs have the same name, and one is offline. Never infer identity from availability.
+    for (const targetPreference of ["Mac Studio", "machine:other", "machine:MacBook"]) {
+      expect(await resolver.plan({ ...request, targetPreference })).toMatchObject({ mode: "ask", chosen: null, fallbackOptionId: "stop" });
+    }
+    pick = { ...studio, place: "ask", label: "Ask me" };
+    const pending = await resolver.plan(request);
+    expect(pending).toMatchObject({ mode: "ask", chosen: null, fallbackOptionId: "stop" });
+    expect(pending.facts.preferences.offlineFallbackNotice).toBeNull();
+    expect(await resolver.plan({ ...request, ask: true })).toMatchObject({ chosen: { optionId: "peer-mac:studio", source: "user-card" } });
+    expect(await resolver.plan({ ...request, intent: "preview", targetPreference: "here", ask: true }))
+      .toMatchObject({ chosen: { optionId: "peer-mac:studio", source: "saved-pref" } });
+    pick = studio;
+    peer.checksAllowed = false;
+    resolver.invalidateCache();
+    expect(await resolver.plan(request)).toMatchObject({ mode: "ask", chosen: null });
+    peer.checksAllowed = true;
+    peer.healthProbe = { status: "available", health: {
+      at: Date.now(), cpu: { cores: 8, busyPercent: 99 }, memory: { level: "ok", totalBytes: 1e10, availableBytes: 8e9, reasons: [] },
+      disk: null, builds: null, power: null, bootedSimulators: null,
+    } };
+    resolver.invalidateCache();
+    expect(await resolver.plan({ ...request, ask: true })).toMatchObject({ mode: "wait", chosen: null, answerWait: { state: "cooling" } });
+    pick = null;
+    previous = { ...studio, scope: "chat" };
+    expect(await resolver.plan({ ...request, ask: true })).toMatchObject({ mode: "wait", chosen: null, answerWait: { state: "cooling" } });
+    expect(ask).toHaveBeenCalledTimes(1);
+  });
+
   it("ranks multiple Macs smartly, treats personal asleep Macs as offline, and asks cleanly", () => {
     const rawPeers: RawPeerMacFact[] = [
       { machineKey: "asleep-mbp", name: "Asleep MacBook", online: false, isCloudMac: false },
@@ -888,102 +950,28 @@ describe("applePlanResolver topologies & safety contracts", () => {
     expect(asleepOption?.recommended).toBe(false);
   });
 
-  it("asks again when the picked Mac goes offline: never on its own to paid credits, nor to another free Mac", () => {
-    const savedPref = {
-      projectId: "p1",
-      laneId: "lane-1",
-      slot: "sim_target" as const,
-      value: "peer-mac:studio",
-      label: "Mac Studio",
-      updatedAt: "2026-12-11T00:00:00.000Z",
-      updatedBy: "device-picker" as const,
+  it("never replaces an offline saved Mac with a paid phone or another free Mac", () => {
+    const facts = baseFacts();
+    facts.host = {
+      ...facts.host, readiness: "windows", platform: "win32", machineKey: "win-1", machineName: "WinPC",
+      xcodeVersion: null, iosSdkVersion: null, hasLaneSimulator: false, laneSimulatorUdid: null,
     };
+    facts.preferences.resolved.sim_target = { value: "peer-mac:studio", source: "lane-default" };
+    const studio = { machineKey: "studio", name: "Mac Studio", online: false };
+    facts.fleet.peers = rankPeerMacs([studio], null);
+    // Even existing spend consent cannot move this work to Cloud.
+    facts.spendConsent = {
+      ...facts.spendConsent, active: true, scope: "lane", resource: "cloud_iphone",
+      capMinutesPerDay: 60, usedMinutesToday: 0, withinCap: true,
+    };
+    const onlyCloud = resolveMobilePlan({ intent: "preview", facts });
+    expect(onlyCloud).toMatchObject({ mode: "ask", chosen: null, fallbackOptionId: "stop" });
+    expect(onlyCloud.facts.preferences.offlineFallbackNotice).toContain("Mac Studio isn’t available now");
 
-    // Case A: Saved Mac Studio is offline, ONLY Cloud iPhone remains -> MUST ask, NEVER auto-spend!
-    const onlyCloudPlan = resolveMobilePlan({
-      intent: "preview",
-      facts: baseFacts({
-        host: {
-          readiness: "windows",
-          platform: "win32",
-          isCloudHost: false,
-          asleepCloudLinux: false,
-          machineKey: "win-1",
-          machineName: "WinPC",
-          xcodeVersion: null,
-          iosSdkVersion: null,
-          hasLaneSimulator: false,
-          laneSimulatorUdid: null,
-          detail: null,
-        },
-        fleet: {
-          ageMs: 100,
-          stale: false,
-          peers: rankPeerMacs([{ machineKey: "studio", name: "Mac Studio", online: false }], null),
-        },
-        preferences: {
-          chatOverride: { ios: null },
-          laneDefaults: { sim_target: savedPref },
-          projectDefaults: {},
-          resolved: { sim_target: { value: "peer-mac:studio", source: "lane-default" } },
-          offlineFallbackNotice: null,
-        },
-        spendConsent: {
-          // Even if spend consent exists, offline saved FREE Mac must NOT silently start spending!
-          active: true,
-          scope: "lane",
-          resource: "cloud_iphone",
-          capMinutesPerDay: 60,
-          usedMinutesToday: 0,
-          withinCap: true,
-          expiresAt: null,
-          expired: false,
-        },
-      }),
-    });
-
-    expect(onlyCloudPlan.mode).toBe("ask");
-    expect(onlyCloudPlan.chosen).toBeNull();
-    expect(onlyCloudPlan.facts.preferences.offlineFallbackNotice).toContain("Mac Studio isn’t available now");
-    expect(onlyCloudPlan.fallbackOptionId).toBe("stop");
-
-    // Case B: Saved Mac Studio is offline, another FREE Mac (MacBook Pro) is online -> highlighted, never taken.
-    const otherFreePlan = resolveMobilePlan({
-      intent: "preview",
-      facts: baseFacts({
-        host: {
-          readiness: "windows",
-          platform: "win32",
-          isCloudHost: false,
-          asleepCloudLinux: false,
-          machineKey: "win-1",
-          machineName: "WinPC",
-          xcodeVersion: null,
-          iosSdkVersion: null,
-          hasLaneSimulator: false,
-          laneSimulatorUdid: null,
-          detail: null,
-        },
-        fleet: {
-          ageMs: 100,
-          stale: false,
-          peers: rankPeerMacs([
-            { machineKey: "studio", name: "Mac Studio", online: false },
-            { machineKey: "mbp", name: "MacBook Pro", online: true },
-          ], null),
-        },
-        preferences: {
-          chatOverride: { ios: null },
-          laneDefaults: { sim_target: savedPref },
-          projectDefaults: {},
-          resolved: { sim_target: { value: "peer-mac:studio", source: "lane-default" } },
-          offlineFallbackNotice: null,
-        },
-      }),
-    });
-
-    expect(otherFreePlan).toMatchObject({ mode: "ask", chosen: null });
-    expect(otherFreePlan.options.find((option) => option.recommended)?.id).toBe("peer-mac:mbp");
+    facts.fleet.peers = rankPeerMacs([studio, { machineKey: "mbp", name: "MacBook Pro", online: true }], null);
+    const otherFree = resolveMobilePlan({ intent: "preview", facts });
+    expect(otherFree).toMatchObject({ mode: "ask", chosen: null, fallbackOptionId: "stop" });
+    expect(otherFree.options.find((option) => option.recommended)?.id).toBe("peer-mac:mbp");
   });
 
   it("NEVER offers Cloud iPhone takeover while a human holds the phone", () => {
@@ -1426,7 +1414,7 @@ describe("applePlanPrefs synced CRR table, precedence, agent write block, and --
       const lanePreview = await laneResolver.plan({ intent: "preview", laneId: "lane-wt" });
       expect(lanePreview.facts.app.stack).toBe("native-expo");
       // No node_modules yet (a fresh app): the step installs first instead of failing deps_missing.
-      expect(lanePreview.options[0]?.steps[0]?.argv).toEqual(["daex", "expo", "preview", "--lane", "lane-wt", "--install", "--open-drawer", "--text"]);
+      expect(lanePreview.options[0]?.steps[0]?.argv).toEqual(["daex", "expo", "preview", "--here", "--lane", "lane-wt", "--install", "--open-drawer", "--text"]);
 
       const laneShip = await laneResolver.plan({ intent: "ship", laneId: "lane-wt" });
       expect(laneShip.options.find((option) => option.id === "release-local-mac")?.steps[0]?.argv).toEqual([

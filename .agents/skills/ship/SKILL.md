@@ -218,12 +218,12 @@ say what ran where; ask first (`daex chat ask`, naming it and why) only when
 shell approval is needed (`busy`/low-resource, `checks: ask`, `--clone`, heavy
 work, or opens windows there — skills **daex-cli-control-plane**,
 **daex-computer-use**), and while an asked question is unanswered the scenario
-stays `blocked` with that question as its next step. For iPhone/Android device
-proofs, use DAEX's device commands (`daex apple`, `daex android`) and keep the
-person's saved computer: when load alone blocks a saved device
-(`device_pick_cooling` / `answerWait.state = cooling`), do **not** re-ask,
-reopen a picker, or switch targets — note once that you are waiting and continue
-other work while DAEX wakes the chat. Leave for the person only what needs their
+stays `blocked` with that question as its next step. For device proof, honor
+a named trusted computer (`daex devices use "ios@Mac Studio"` or `--machine`
+for one action). Reuse valid picks across proof steps and helpers. Let DAEX
+handle Ask me, ambiguity and approvals. On `device_pick_cooling` or
+`answerWait.state = cooling`, note the wait once and continue other work
+until DAEX wakes the chat. Leave for the person only what needs their
 hands (a keypress no DAEX surface can make, such as a global shortcut on a Mac;
 a permission or password prompt; a clean-host install), as a short concrete list
 in the blocked summary.
@@ -232,8 +232,8 @@ in the blocked summary.
 compile, build, or run `ADETests` for `apps/ios/` (only `ios-testflight.yml`
 archives asynchronously after desktop betas). Never treat green GitHub PR CI as
 iOS verification. Whenever the branch diff touches `apps/ios/`, require a
-passing Xcode build on a Mac (locally, via `daex apple` keeping the saved Mac,
-or via `--machine` on an online Mac), passing `ADETests` suites covering any
+passing Xcode build on the selected Mac (locally, via `daex apple` or
+`--machine`), passing `ADETests` suites covering any
 changed non-UI logic (`Models/`, `Services/`, sync, auth, decoding — falling
 back to full `ADETests` when no narrower suite can be identified), and fresh
 simulator screenshots for changed screens (unless the user explicitly accepts a

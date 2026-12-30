@@ -213,12 +213,12 @@ additional checks apply:
   where; ask first (`daex chat ask`, naming the machine and why) only if a shell
   check hits a `busy`/low-resource machine, `checks: ask`, `--clone`, heavy
   work, or opens windows there (skills **daex-cli-control-plane**,
-  **daex-computer-use**). For iOS/Android device checks, use DAEX's device
-  commands (`daex apple`, `daex android`) and keep the person's saved computer:
-  when load alone blocks a saved device (`device_pick_cooling` /
-  `answerWait.state = cooling`), do not re-ask, reopen a picker, or switch on
-  your own — note once that you are waiting and continue other work while DAEX
-  wakes the chat. Leave for the person only what needs their hands (a keypress
+  **daex-computer-use**). For device checks, honor a named trusted computer
+  (`daex devices use "ios@Mac Studio"` or `--machine` for one action). Reuse
+  valid picks across commands and helpers. Let DAEX handle Ask me, ambiguity
+  and approvals. On `device_pick_cooling` or `answerWait.state = cooling`,
+  note the wait once and continue other work until DAEX wakes the chat.
+  Leave for the person only what needs their hands (a keypress
   no DAEX surface can make, such as a global shortcut on a Mac; a permission or
   password prompt; a clean-host install), as a short concrete list. This changes
   who captures the evidence, never whether the gate blocks without it.

@@ -18,7 +18,7 @@ import {
 import { splitAccountDeviceSettingKey } from "../../../shared/accountSettingsScope";
 import { LANE_SHARE_DEFAULT_RIGHTS_KEY, LANE_SHARE_PERSON_ONLY_MESSAGE } from "../../../shared/laneShareRights";
 import { PASSWORDS_CLOUD_SETTING_KEY } from "../../../shared/types/passwords";
-import { DEVICE_PICK_KINDS, devicePickSettingKey } from "../../../shared/devicePicks";
+import { DEVICE_PICK_KINDS, devicePickSettingKey, legacyDevicePickSettingKey } from "../../../shared/devicePicks";
 import { MACHINE_CHECKS_PERSON_ONLY_MESSAGE, MACHINE_CHECKS_SETTING_PREFIX } from "../../../shared/machineChecksTrust";
 import { AGENT_CLOUD_HOME_FORBIDDEN, AUTOMATION_ACCOUNT_SETTING_PREFIXES } from "../../../shared/automationHome";
 import type { AdeActionDomain } from "./domains";
@@ -532,6 +532,8 @@ export const ADE_ACTION_USER_ONLY: Partial<Record<AdeActionDomain, readonly stri
     "stopGeminiVoice",
     // Where device work runs is the person's pick; an agent asks (`askDevicePick`).
     "setDevicePick",
+    "getDeviceDefaults",
+    "setDeviceDefault",
   ],
   // Granting an outside AI app this computer is the person's call. `ade mcp`
   // in their own terminal reaches the same service through `remoteMcp.call`.
@@ -574,12 +576,13 @@ export function isUserOnlyAdeAction(domain: AdeActionDomain, action: string): bo
  * Account settings only the person changes: the start rights of every new lane
  * share (an agent that raised them would widen the next share a person makes
  * without looking), whether DAEX Cloud computers use the account's Passwords,
- * and where device work runs everywhere (the pick agents are held to).
+ * and where device work runs for a project or everywhere.
  */
 const PERSON_ONLY_ACCOUNT_SETTINGS: ReadonlySet<string> = new Set([
   LANE_SHARE_DEFAULT_RIGHTS_KEY,
   PASSWORDS_CLOUD_SETTING_KEY,
   ...DEVICE_PICK_KINDS.map(devicePickSettingKey),
+  ...DEVICE_PICK_KINDS.map(legacyDevicePickSettingKey),
 ]);
 
 /** Why a caller that is not the person may not make this `account_settings` write, or null when it may. */
@@ -1241,6 +1244,8 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "getDevicePick",
     "askDevicePick",
     "setDevicePick",
+    "getDeviceDefaults",
+    "setDeviceDefault",
     "createSession",
     "deleteSession",
     // Settings › Recently deleted (`ade chat deleted`). Agents may list and

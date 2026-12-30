@@ -348,7 +348,8 @@ export function SettingsSelect<T extends string>({
   style,
 }: {
   value: T;
-  options: readonly { value: T; label: string }[];
+  /** `disabled`: shown dimmed. Its label says why. */
+  options: readonly { value: T; label: string; disabled?: boolean }[];
   onChange: (value: T) => void;
   id?: string;
   disabled?: boolean;
@@ -377,7 +378,7 @@ export function SettingsSelect<T extends string>({
       }}
     >
       {options.map((option) => (
-        <option key={option.value} value={option.value}>{option.label}</option>
+        <option key={option.value} value={option.value} disabled={option.disabled}>{option.label}</option>
       ))}
     </select>
   );

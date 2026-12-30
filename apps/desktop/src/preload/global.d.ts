@@ -13,6 +13,7 @@ import type { ClientUpdateGateState } from "../shared/clientUpdateGate";
 import type { ProviderMachineSettingsSnapshot, ProviderMachineSettingsUpdate, ProviderMachineSettingsUpdateResult } from "../shared/providerMachineSettings";
 import type { ChatDeviceSourcesResult, ChatSetDeviceSourceArgs } from "../shared/types/deviceSources";
 import type { DevicePickKind, DevicePickPanel, DevicePickSetArgs } from "../shared/devicePicks";
+import type { DeviceDefaultSetArgs, DeviceDefaultsPanel } from "../shared/deviceDefaults";
 import type { AccountProjectChangeResult, AccountProjectListResult, AccountProjectMetadata, AccountProjectView } from "../shared/accountProject";
 import type { AccountProjectPublishAnswer } from "../shared/accountProjectPublish";
 import type { AccountCloudLaunchesBridge, CloudLaunchFreeModelResult, CloudLaunchSwitchModelArgs, CloudLaunchSwitchModelResult, CloudRemoteSignInStatus } from "../shared/accountCloudLaunches";
@@ -3313,6 +3314,9 @@ declare global {
           args: DevicePickSetArgs,
           pin?: OpenProjectBinding | null,
         ) => Promise<DevicePickPanel>;
+        /** Settings can target any online copy of the project, without a chat. */
+        getDeviceDefaults?: (args: { kind: DevicePickKind }, pin?: OpenProjectBinding | null) => Promise<DeviceDefaultsPanel>;
+        setDeviceDefault?: (args: DeviceDefaultSetArgs, pin?: OpenProjectBinding | null) => Promise<DeviceDefaultsPanel>;
         /** Whether Claude may run with Full access as root on the chat's machine. */
         getRootFullAccess?: (pin: OpenProjectBinding | null) => Promise<AgentChatRootFullAccessState>;
         /** The person allows (or stops allowing) Full access as root on the chat's machine. */

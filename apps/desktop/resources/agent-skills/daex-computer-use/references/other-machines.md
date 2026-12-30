@@ -4,7 +4,12 @@ You can use any device on any of the person's machines: an iPhone simulator,
 an Android emulator, a screen (Mac, Windows or Linux Desktop), an app under
 App Control.
 
-**iPhone and Android checks on your own local computers ($0).** Start with the device command or `daex apple plan preview --ask`. DAEX can use a verified, healthy computer with `checks: auto` and shows a quiet **Change** line. The first decision can still ask about a busy computer, disabled automatic checks, or cost.
+**Where to run iPhone, Android or Mac app work**
+
+- Read the person's intent in context. “Let's try the simulator on my Mac Studio” means use that computer. Match it to one trusted machine in `daex devices --text`. Run `daex devices use "ios@Mac Studio"` for this chat, or add `--machine "Mac Studio"` to one action. Use `android@<name>` for Android and `app@<name>` for App Control. Interpret the whole request, including polite questions. A mention, quotation or negation alone chooses nothing.
+- Respect explicit picks. Reuse a valid choice for builds, tests, launches, proof and helpers. Keep the returned machine and slot flags. Never switch silently or use a shell to bypass a decision.
+- **Default computer** in Settings can be Automatic, Ask me or a specific computer for this project or everywhere. Automatic can use a healthy, trusted personal computer with `checks: auto` for free device checks. A default grants no access or spending approval.
+- If the target is ambiguous, Ask me applies or DAEX needs approval, let its card ask once. Leave pending work alone. Closing keeps any valid prior choice but approves nothing new. After **No**, stop that work until the person retries or chooses again through DAEX. A named computer never authorizes a new charge.
 
 **A saved computer is busy.** If load alone blocks it, keep that choice. Tell the person once that you'll wait and that they can ask for other options. On `device_pick_cooling` or `answerWait.state = cooling`, continue other work. DAEX wakes the chat to retry there. If they ask to switch, run `daex devices ask ios --change --why "The selected computer is busy"` (use `android` for Android). Closing that optional picker keeps the original wait. A No or Stop ends it. Don't open another card while one is pending. Mac desktop access, lost permissions, unavailable computers and paid work retain their own checks.
 
@@ -17,7 +22,7 @@ daex devices --text                           # every device you can use, plus p
 daex devices --kind screen --text             # desktop screens + read-only viewing, input and streaming summary
 daex machines list --capabilities --text      # read-only per-machine capability summary (--json for structured fields)
 daex devices --kind ios --text                # only iPhones
-daex devices use "ios@MacBook Pro"            # this chat's iPhone is on the MacBook from now on
+daex devices use "ios@Mac Studio"             # when the person requests this Mac for iPhone work
 daex devices current --text                   # what this chat picked
 daex devices use ios@here                     # back to this machine
 ```
@@ -169,7 +174,6 @@ drive a device; other agents hand it work.
 
 ## DAEX Cloud iPhone
 
-For any iOS/iPadOS work across local Macs, peer Macs, or the DAEX Cloud iPhone
-(`ios@cloud`), start with `daex apple plan preview --ask --text` so DAEX picks
-a free Mac when available and asks cleanly before spending credits. See
-**daex-apple** (`references/cloud-iphone.md`) and **daex-expo** for details.
+Use `daex apple plan preview --text` to inspect routes. Use `--ask` only for a
+needed decision or approval. See **daex-apple** (`references/cloud-iphone.md`)
+and **daex-expo** for details.

@@ -3800,6 +3800,9 @@ describe("adeRpcServer", () => {
 
   it("refuses user-only verbs to a CLI process with no chat, and never lists them to it", async () => {
     const fixture = createRuntime();
+    const setDeviceDefault = vi.fn(async () => ({ kind: "ios", project: null, everywhere: null, options: [] }));
+    fixture.runtime.agentChatService.setDeviceDefault = setDeviceDefault;
+    const change = { domain: "chat", action: "setDeviceDefault", args: { kind: "ios", scope: "everywhere", place: "ask" } };
     const deviceDeleteInstalled = vi.fn(async () => ({ ok: true }));
     const deviceDelete = vi.fn(async () => ({ ok: true }));
     fixture.runtime.iosSimulatorService = { deviceDeleteInstalled, deviceDelete };
@@ -3818,6 +3821,8 @@ describe("adeRpcServer", () => {
     const names = (listed.structuredContent?.actions ?? listed.actions ?? []).map((entry: any) => entry.action);
     expect(names).toContain("deviceDelete");
     expect(names).not.toContain("deviceDeleteInstalled");
+    expect((await callTool(shell, "run_ade_action", change)).isError).toBe(true);
+    expect(setDeviceDefault).not.toHaveBeenCalled();
 
     // The desktop's runtime connection is also a process id, and is the device picker.
     const desktop = createAdeRpcRequestHandler({ runtime: fixture.runtime, serverVersion: "test" });
@@ -3833,6 +3838,8 @@ describe("adeRpcServer", () => {
     });
     expect(deleted?.isError).toBeUndefined();
     expect(deviceDeleteInstalled).toHaveBeenCalledTimes(1);
+    expect((await callTool(desktop, "run_ade_action", change)).isError).toBeUndefined();
+    expect(setDeviceDefault).toHaveBeenCalledTimes(1);
   });
 
   it("keeps private trigger reports out of MCP while allowing ordinary usage reads", async () => {

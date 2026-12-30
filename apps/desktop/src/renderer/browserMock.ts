@@ -1,4 +1,5 @@
 import type { AdeCardDevicePick } from "../shared/adeCard";
+import type { DeviceDefaultsPanel } from "../shared/deviceDefaults";
 import type { DevicePickKind, DevicePickPlace, DevicePickScope } from "../shared/devicePicks";
 import type { AgentChatEventEnvelope, PendingInputRequest } from "../shared/types";
 import { isTrackedAgentCliToolType } from "../shared/types/sessions";
@@ -5339,6 +5340,19 @@ const BROWSER_MOCK_DEVICE_PLACES: Record<DevicePickKind, Array<DevicePickPlace &
   ],
 };
 const BROWSER_MOCK_DEVICE_QUESTION = { ios: "Where should iPhone work run?", android: "Where should Android work run?", mac: "Where should Mac app work run?" };
+/** Settings › Default computer in the preview, for each kind of work. */
+const browserMockDeviceDefaults: Record<DevicePickKind, Pick<DeviceDefaultsPanel, "project" | "everywhere">> = {
+  ios: { project: null, everywhere: { place: "machine:mock-mac-studio", label: "Mac Studio", at: "2026-12-01T00:00:00.000Z" } },
+  android: { project: null, everywhere: null },
+  mac: { project: null, everywhere: null },
+};
+const browserMockDeviceDefaultsPanel = (kind: DevicePickKind): DeviceDefaultsPanel => ({
+  kind,
+  ...browserMockDeviceDefaults[kind],
+  options: BROWSER_MOCK_DEVICE_PLACES[kind].map((entry) => ({
+    place: entry.id, label: entry.label, unavailable: entry.unavailable ?? null, price: entry.costKind === "credits" ? entry.costBadge : null,
+  })),
+});
 let browserMockDevicePick: { place: string; label: string; scope: DevicePickScope } = { place: "machine:mock-macbook", label: "MacBook", scope: "lane" };
 
 /**
@@ -12989,6 +13003,12 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         const chosen = BROWSER_MOCK_DEVICE_PLACES[kind].find((entry) => entry.id === place);
         browserMockDevicePick = { place, label: chosen?.label ?? place, scope };
         return { sessionId, kind, question: BROWSER_MOCK_DEVICE_QUESTION[kind], current: browserMockDevicePick, places: BROWSER_MOCK_DEVICE_PLACES[kind], scopes: ["chat", "lane", "project", "everywhere"], defaultScope: scope };
+      },
+      getDeviceDefaults: async ({ kind }: { kind: DevicePickKind }) => browserMockDeviceDefaultsPanel(kind),
+      setDeviceDefault: async ({ kind, scope, place }: { kind: DevicePickKind; scope: "project" | "everywhere"; place: string | null }) => {
+        const label = place === "automatic" ? "Automatic" : place === "ask" ? "Ask me" : BROWSER_MOCK_DEVICE_PLACES[kind].find((entry) => entry.id === place)?.label;
+        browserMockDeviceDefaults[kind][scope] = place ? { place, label: label ?? place, at: new Date().toISOString() } : null;
+        return browserMockDeviceDefaultsPanel(kind);
       },
       respondToInput: async (args?: { requestId?: string; sessionId?: string; itemId?: string }) => {
         const mode = browserMockPendingInputMode();

@@ -545,8 +545,10 @@ const TAB_SECTIONS: Partial<Record<SettingsTabId, readonly TabSection[]>> = {
   // so the page shows for every online computer and never waits on a
   // project's drive.
   simulators: [{ entryIds: "tab", render: () => <SettingsColumn wide><SimulatorsPage /></SettingsColumn>, machine: "machine", machineDomain: "android_emulator", title: "Simulators" }],
-  apple: [{ entryIds: "tab", render: () => <SettingsColumn wide><AppleDevicesSection /></SettingsColumn> }],
-  android: [{ entryIds: "tab", render: () => <SettingsColumn wide><AndroidDevicesSection /></SettingsColumn>, machine: "machine", machineDomain: "android_emulator", title: "Android devices" }],
+  // An online computer serves these pages, but the default rows have their
+  // own project/account scope. A page-wide machine label would misstate it.
+  apple: [{ entryIds: "tab", noWebScope: true, render: () => <SettingsColumn wide><AppleDevicesSection /></SettingsColumn> }],
+  android: [{ entryIds: "tab", noWebScope: true, render: () => <SettingsColumn wide><AndroidDevicesSection /></SettingsColumn>, machine: "machine", machineDomain: "android_emulator", title: "Android devices" }],
   chat: [
     {
       entryIds: "tab",

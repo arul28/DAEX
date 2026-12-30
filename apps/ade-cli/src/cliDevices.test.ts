@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -6,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { formatAccountMachines, parseCliArgs, runCli } from "./cli";
 import { CLOUD_MAC_RUNS_ITS_OWN_SIMULATOR, cloudIphoneCommandRefusal, runDevicesCommand, withChatDeviceChoice } from "./cliDevices";
 import { localTestSocketPath } from "./test/localSocket";
+import { createMachineRemoteConnection, extractMachineTargeting } from "./cliMachineTargeting";
 
 /**
  * `daex devices use` on a DAEX Cloud computer: which choices it keeps. Money
@@ -20,6 +22,7 @@ const CLOUD_LINUX_ID = "abcde12345";
 const ROSTER = [
   { machineKey: "k-here", name: "This cloud computer", online: true, isThisMachine: true, platform: "darwin" },
   { machineKey: "k-studio", name: "Studio", online: true, platform: "darwin" },
+  { machineKey: "k-mini", name: "Mini", online: true, platform: "darwin" },
   { machineKey: "k-other-cloud", name: "Other lane", online: true, platform: "darwin" },
 ];
 
@@ -42,9 +45,10 @@ afterEach(async () => {
 });
 
 /** A brain on a cloud computer; returns the choices it kept. */
-async function startBrain() {
+async function startBrain(sourcesFor?: (kind: unknown) => Record<string, unknown>) {
   const kept: unknown[] = [];
   const builds: Array<Record<string, unknown>> = [];
+  const plans: Array<Record<string, unknown>> = [];
   const deviceCalls: Array<{ action: string; args: unknown }> = [];
   const socketPath = localTestSocketPath(dir, "b.sock");
   const answer = (method: string, params: Record<string, any>): unknown => {
@@ -52,7 +56,19 @@ async function startBrain() {
     if (method === "machines.list") return { state: "ok", machines: ROSTER };
     if (method === "cloud.call") return { result: { machines: [{ machineKey: "k-here" }, { machineKey: "k-other-cloud" }] } };
     if (method === "projects.add") return {};
+    const app = method === "machines.call" ? params.request?.params?.arguments : params.arguments;
+    if (app?.domain === "app_control" && app.action === "getStatus") {
+      deviceCalls.push({ action: app.action, args: { machine: params.machine ?? null, ...app.args } });
+      const status = { domain: app.domain, action: app.action, result: {} };
+      const machine = ROSTER.find((entry) => entry.machineKey === params.machine);
+      return method === "machines.call" ? { machine, result: { structuredContent: status } } : status;
+    }
     const call = method === "ade/actions/call" ? params.arguments ?? {} : {};
+    if (call.domain === "ios_simulator" && call.action === "plan") {
+      plans.push(call.args);
+      // Older planner silently selected this Mac, ignoring the target.
+      return { domain: call.domain, action: call.action, result: { planId: "legacy", mode: "auto", chosen: { optionId: "local-mac" } } };
+    }
     if (call.domain === "cloud_phone" && call.action === "getStatus") {
       return { domain: "cloud_phone", action: "getStatus", result: { access: "on", reason: null } };
     }
@@ -69,7 +85,8 @@ async function startBrain() {
       return { domain: "chat", action: "setDeviceSource", result: { sessionId: "chat-1", sources: {} } };
     }
     if (call.domain === "chat" && call.action === "getDeviceSources") {
-      return { domain: "chat", action: call.action, result: { sessionId: "chat-1", sources: { ios: kept.at(-1) } } };
+      const sources = sourcesFor?.(call.args?.kind) ?? { ios: kept.at(-1) };
+      return { domain: "chat", action: call.action, result: { sessionId: "chat-1", sources } };
     }
     if (call.domain === "cloud_phone" && ["tunnelStart", "tunnelStatus", "tunnelStop", "expoPreview", "expoStatus", "expoStop"].includes(call.action)) {
       deviceCalls.push({ action: call.action, args: call.args });
@@ -96,7 +113,11 @@ async function startBrain() {
     });
   });
   await new Promise<void>((resolve) => server!.listen(socketPath, resolve));
-  return { kept, builds, deviceCalls, socketPath };
+  const route = async (...words: string[]) => {
+    const parsed = parseCliArgs(["--socket", socketPath, "--project-root", dir, ...words]);
+    return extractMachineTargeting((await withChatDeviceChoice(parsed)).parsed);
+  };
+  return { kept, builds, plans, deviceCalls, socketPath, route };
 }
 
 describe("daex devices use on a DAEX Cloud computer", () => {
@@ -124,6 +145,69 @@ describe("daex devices use on a DAEX Cloud computer", () => {
       expect(brain.kept).toEqual([expect.objectContaining(expected)]);
     }
   });
+});
+
+it("carries devices use through local planning and remote follow-ups without accepting a planner that ignored the key", async () => {
+  const brain = await startBrain();
+  process.env.ADE_LANE_ID = "source";
+  const prefix = ["--socket", brain.socketPath, "--project-root", dir];
+  const run = (...words: string[]) => runCli([...prefix, ...words, "--json"]);
+  await run("devices", "use", "ios@Studio");
+  // A tracked CLI helper inherits the root's source through its own session.
+  process.env.ADE_CHAT_SESSION_ID = "tracked-helper";
+  process.env.ADE_ACTIVITY_SESSION_ID = "tracked-helper";
+  await expect(run("apple", "plan", "test", "--path", "apps/ios")).rejects.toThrow(/did not confirm/);
+  await expect(run("expo", "plan", "preview", "--ask", "--machine", "Other Mac")).rejects.toThrow(/did not confirm/);
+  expect(brain.plans).toMatchObject([
+    { intent: "test", path: "apps/ios", targetPreference: "machine:k-studio" },
+    { intent: "preview", ask: true, targetPreference: "Other Mac" },
+  ]);
+  expect(await brain.route("apple", "snapshot", "--lane", "source")).toMatchObject({
+    command: ["apple", "snapshot"], options: { machine: "k-studio", deviceMachineKey: "k-studio" },
+  });
+  expect((await brain.route("apple", "snapshot", "--lane", "elsewhere")).options.machine).toBeFalsy();
+  await expect(run("apple", "launch", "--machine", "Studio", "--machine=cloud")).rejects.toThrow(/only one/);
+  expect(brain.builds).toHaveLength(0);
+  expect(brain.kept).toHaveLength(1);
+});
+
+it("uses the Mac source only on explicit Mac work and consumes routing flags on follow-ups", async () => {
+  // Remote App Control is scoped to a matching checkout, including status.
+  execFileSync("git", ["init", "-q"], { cwd: dir });
+  execFileSync("git", ["remote", "add", "origin", "https://github.com/example/device-project.git"], { cwd: dir });
+  const studio = { kind: "machine", machineKey: "k-studio" };
+  const { route, socketPath, deviceCalls } = await startBrain((kind) => kind === "mac" ? { app: studio, screen: studio } : {});
+  process.env.ADE_LANE_ID = "source";
+  expect(await route("screen", "open", "Demo", "--mac-app", "--lane", "source")).toMatchObject({
+    command: ["screen", "open", "Demo"], options: { machine: "k-studio" },
+  });
+  expect((await route("mac-desktop", "observe")).options.machine).toBe("k-studio");
+  expect((await route("screen", "open", "Xcode.app")).options.machine).toBeFalsy();
+  expect((await route("app", "launch", "--command", "open -a Xcode")).options.machine).toBeFalsy();
+  expect((await route("app", "launch", "--", "npm", "start", "--mac-app")).options.machine).toBeFalsy();
+  const status = (...flags: string[]) => runCli(["--socket", socketPath, "--project-root", dir, "app-control", "status", "--mac-app", ...flags, "--json"]);
+  await status();
+  await status("--here");
+  await status("--machine", "Mini");
+  await expect(status("--here", "--machine", "Studio")).rejects.toThrow(/--here/);
+  expect(deviceCalls).toMatchObject([{ args: { machine: "k-studio" } }, { args: { machine: null } }, { args: { machine: "k-mini" } }]);
+  for (const { args } of deviceCalls) expect(args).not.toHaveProperty("macApp");
+});
+
+it("refuses workspace sync when a saved Android key has disappeared and another computer has that name", async () => {
+  const { route } = await startBrain(() => ({ android: { kind: "machine", machineKey: "Studio" } }));
+  process.env.ADE_LANE_ID = "source";
+  expect((await route("android", "launch", "--machine", "Box")).options.machine).toBe("Box");
+  const { options } = await route("android", "launch", "--lane", "source");
+  expect(options.machine).toBe("Studio");
+  const connection = await createMachineRemoteConnection(options, options.machine!);
+  try {
+    await expect(connection.request("ade/actions/call", {
+      name: "run_ade_action", arguments: { domain: "android_emulator", action: "launch", args: {} },
+    })).rejects.toThrow(/confirm the saved computer/);
+  } finally {
+    connection.close();
+  }
 });
 
 it("routes tunnel and Expo calls to the cloud phone via --machine cloud and the saved device", async () => {

@@ -232,12 +232,12 @@ machines list --projects --capabilities --text`, `daex devices --text`). On a
 `--machine` shell check directly and say what ran where; ask first (`daex chat
 ask`, naming the machine and why) only when a shell check hits a
 `busy`/low-resource machine, `checks: ask`, `--clone`, heavy work, or opens
-windows there (skills **daex-cli-control-plane**, **daex-computer-use**). For
-iPhone/Android device checks, use DAEX's device commands (`daex apple`, `daex
-android`) and keep the person's saved computer: when load alone blocks a saved
-device (`device_pick_cooling` / `answerWait.state = cooling`), do **not**
-re-ask, reopen a picker, or switch on your own — tell the person once that you
-will wait and continue other work while DAEX wakes the chat. Leave for the
+windows there (skills **daex-cli-control-plane**, **daex-computer-use**).
+For device checks, honor a named trusted computer (`daex devices use
+"ios@Mac Studio"` or `--machine` for one action). Reuse valid picks for
+retries and helpers. Let DAEX handle Ask me, ambiguity and approvals.
+On `device_pick_cooling` or `answerWait.state = cooling`, tell them once
+you'll wait and continue other work until DAEX wakes the chat. Leave for the
 person only what needs their hands (a keypress no DAEX surface can make, such
 as a global shortcut on a Mac; a permission or password prompt; a clean-host
 install), as a short concrete list. The evidence rules below apply to that run
@@ -603,10 +603,8 @@ Step 5: Validate what you touched (REQUIRED whenever `apps/ios/` changed — Git
   identified, run the full `ADETests` target and note any uncovered area in the
   report.
 - On Windows or Linux, follow **Another machine before "unverified"**: use
-  `daex apple` (keeping the saved Mac and waiting on `device_pick_cooling` /
-  `answerWait.state = cooling` rather than re-asking or switching on load) or
-  run `--machine` directly on a `healthy` `checks: auto` Mac; only ask when
-  shell approval is required or no saved device exists. If no Mac is reachable,
+  `daex apple` on the selected Mac. Without a saved pick, use a trusted
+  `healthy` Mac with `checks: auto` when DAEX allows it. If no Mac is reachable,
   report Mobile validation as `blocked — iOS changes not compiled on a Mac`,
   never PASS.
 

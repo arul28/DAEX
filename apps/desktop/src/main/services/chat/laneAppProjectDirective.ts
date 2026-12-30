@@ -79,5 +79,5 @@ export function buildLaneAppProjectLine(kind: LaneAppProjectKind, shell: LaneDir
   const cli = laneCliPrefix(shell);
   const what = kind === "expo" ? "an Expo app" : "an iOS app";
   const direct = kind === "expo" ? "`npx expo start`, `xcodebuild`, `xcrun simctl`" : "`xcodebuild`, `xcrun simctl`";
-  return `This lane is ${what}. To run, preview, test, put it on a phone, share or ship it, first run \`${cli} apple plan <preview|test|my-iphone|share|ship> --ask --text\` and let the person pick on the card; their pick is their approval, so never ask again with your own question tool; then run the steps it returns (skill \`daex-apple\`). If a step fails, fix that failure and run the step again; don't plan with --ask again for it. Never start with ${direct} or a generic run skill: they skip the person's choice.`;
+  return `This lane is ${what}. Follow \`daex-apple\`. For “use my Mac Studio”, route to the unique trusted match with \`${cli} devices use "ios@Mac Studio"\` or one action's \`--machine "Mac Studio"\`. Reuse a valid pick for later steps and helpers. Inspect \`${cli} apple plan <preview|test|my-iphone|share|ship> --text\`. Add \`--ask\` only for required decisions, approvals or a plan's wait instruction. Follow the returned steps. Fix and retry failed steps on the same computer. Never start with ${direct} or a generic run skill.`;
 }

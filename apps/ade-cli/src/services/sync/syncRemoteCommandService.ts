@@ -63,6 +63,7 @@ import { normalizeGitHubPrListFilters } from "../../../../desktop/src/shared/git
 import type { JiraIssueListState, LaneJiraIssue } from "../../../../desktop/src/shared/types/jira";
 import type { ChatSetDeviceSourceArgs } from "../../../../desktop/src/shared/types/deviceSources";
 import type { DevicePickKind, DevicePickSetArgs } from "../../../../desktop/src/shared/devicePicks";
+import type { DeviceDefaultSetArgs } from "../../../../desktop/src/shared/deviceDefaults";
 import type {
   LaneLinearIssue,
   LinearIssueCreateInput,
@@ -5958,6 +5959,12 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
   );
   register("chat.setDevicePick", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) =>
     await requireService(args.agentChatService, "Chats are not available on this machine.").setDevicePick((payload ?? {}) as unknown as DevicePickSetArgs),
+  );
+  register("chat.getDeviceDefaults", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) =>
+    await requireService(args.agentChatService, "Chats are not available on this machine.").getDeviceDefaults(payload as { kind: DevicePickKind }),
+  );
+  register("chat.setDeviceDefault", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) =>
+    await requireService(args.agentChatService, "Chats are not available on this machine.").setDeviceDefault(payload as DeviceDefaultSetArgs),
   );
   register("chat.handoff", { viewerAllowed: true, queueable: true }, async (payload) =>
     requireService(args.agentChatService, "Agent chat service not available.").handoffSession(

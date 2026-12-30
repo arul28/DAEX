@@ -7530,6 +7530,11 @@ export function deviceWorkFor(runtime: AdeRuntime): DeviceWork {
     session: (sessionId) => runtime.sessionService?.get(sessionId) ?? null,
     requestChatInput,
     accountSettings: runtime.accountSettingsStore ?? null,
+    accountUserId: () => {
+      const status = runtime.accountAuthService?.getStatus();
+      return status?.signedIn ? status.userId?.trim() || null : null;
+    },
+    repoScope: () => runtime.projectRoot ? accountRepoScopeKey(readGitOriginUrl(runtime.projectRoot)) : null,
     selfKey: () => localMachineKeyOrNull(runtime.logger),
     verifyLocalMachineKey: (machineKey) => verifyOwnLocalMachineKey(runtime, machineKey),
     recheckPeer: async (machineKey, kind) => {

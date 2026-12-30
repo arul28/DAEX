@@ -2,26 +2,21 @@
 
 ## 1. Deterministic planning (`daex apple plan`)
 
-Run before starting a simulator, picking a Mac, spending Cloud iPhone credits, or distributing (first see **How the person gets a build** in SKILL.md):
+Inspect the plan from the app folder (first see **How the person gets a build** in SKILL.md). `daex expo plan` is an alias.
 
 ```bash
-"$DAEX_CLI_PATH" apple plan preview --ask --text    # preview / build / run on simulator
-"$DAEX_CLI_PATH" apple plan test --ask --text       # run XCTest / UI tests
-"$DAEX_CLI_PATH" apple plan my-iphone --ask --text  # run on the person's physical iPhone
-"$DAEX_CLI_PATH" apple plan share --ask --text      # install link (AppDrop) or TestFlight
-"$DAEX_CLI_PATH" apple plan ship --ask --text       # archive and upload to TestFlight
+"$DAEX_CLI_PATH" apple plan preview --text    # preview / build / run on simulator
+"$DAEX_CLI_PATH" apple plan test --text       # run XCTest / UI tests
+"$DAEX_CLI_PATH" apple plan my-iphone --text  # physical iPhone
+"$DAEX_CLI_PATH" apple plan share --text      # install link (AppDrop) or TestFlight
+"$DAEX_CLI_PATH" apple plan ship --ask --text # requested TestFlight upload needs Send
 ```
 
-(`daex expo plan <intent> --ask` is an alias.)
-
 - **How it decides:** checks Xcode, peer Macs, cloud eligibility/rates, app stack, capabilities, ASC teams, and saved choices without waking sleeping Macs. Planning always runs locally (`--here` belongs on actions like `apple launch --here` for a one-time local simulator). Only `my-iphone` scans attached phones.
-- **Consent & waiting rules:**
-  - Follow `auto` (ready $0 route) or the person's pick. For `preview` and `test` the pick answers "Where should iPhone work run?" for every build, run and test in its reach (chat, lane, project or everywhere), helpers and restarts included. It asks again by itself when the place can't do it or its price went up. Only when the place can't do your job: `--change --ask --why "<reason>"`.
-  - For `ask`, pass `--ask` and allow >= 90 s (never pass a shorter `--timeout-ms`). A pick approves that option's steps, publishing included.
-  - On exit 3, check `answerWait.state`. For `cooling`, tell the person you’ll wait for their computer and offer to show alternatives only on request. DAEX wakes this chat automatically. Never poll or open a picker while waiting. `waiting`: leave the card open, continue other work and don't plan again; the answer arrives with the command. `closed`: no answer is coming; ask the person in chat and wait for their reply before planning again.
-  - Stop on **No** or **Not now**, and don't ask again until they write. Without a person, use only `fallbackOptionId` (non-publishing $0 or `stop`). Recheck stale facts with `--plan <planId>`.
+- **Preview and test.** Route a clear request for a trusted Mac with `daex devices use "ios@Mac Studio"` or `--machine "Mac Studio"` on one action. A plan's `--target` inspects a preference. Respect explicit picks and reuse valid routes across builds, tests, helpers and restarts.
+- **Decisions.** Follow a ready plan. For an unresolved choice or required approval, add `--ask` once and allow at least 90 seconds. A computer choice alone never approves spending or publishing. Without a person, use only `fallbackOptionId` (non-publishing $0 or `stop`). Recheck stale facts with `--plan <planId>`.
+- **Waiting.** For a read-only `wait`, follow the plan's instructions to start the wait (`--ask` on that plan). On exit 3 check `answerWait.state`. While `waiting`, leave the card open and continue other work. For `cooling`, tell the person once and follow DAEX's wait instruction. Never poll or change computers on your own. Closing leaves any valid pick intact and grants nothing. After **No** or **Not now**, wait for an explicit retry or new choice.
 - **Cost/setup questions:** omit `--ask` and reply in 2–3 plain sentences (what it does, cost, time). Use plain words ("virtual iPhone", "install link", "Apple's TestFlight app", "your Apple developer account"); never expose lanes, paths, or device IDs.
-- For preview and test, use `--target here` or `--target "<Mac>"` when the person named a machine. The person's own pick wins over it. Omit `--ask` to inspect the plan without opening a card. A question about why the card appeared leaves a previous No in place.
 - **Shipping checklist:** `ship` lists missing TestFlight requirements (Apple account, bundle ID, ASC app, export compliance, icon). A "Fix it for me" click approves that one change only — run its steps, then re-run `apple plan ship --ask`.
 - **Another scheme or configuration:** `apple plan ship --scheme "<name>" --configuration <name> --ask`. Without them the release archives the default scheme with `Release`. Run the printed release command with `--dry-run` in place of `--upload` first: on a Mac it checks that scheme (a cloud release checks it only in its build).
 - **Executing steps:** replace `argv[0]` (`daex`) with `"$DAEX_CLI_PATH"` and preserve workspace, device, machine, and slot flags. A one-time destination needs no `devices use`. A sleeping Cloud Mac bills once awake — check `daex cloud status --text`.

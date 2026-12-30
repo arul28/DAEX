@@ -199,10 +199,10 @@ warnings; using the computer, or "Keep it" in Settings › DAEX Cloud, keeps it.
 ## 6. The DAEX Cloud iPhone
 
 `iphone` is in `daex cloud status` only when the account has the DAEX Cloud
-iPhone. Let `daex apple plan <preview|my-iphone|share|ship|test> --ask --text` handle target
-selection and spend consent (never spend credits silently, and on a DAEX Cloud
-Mac run `daex apple` directly on that Mac's own simulator). One yes covers
-restarts of the same phone; DAEX asks again only when the price goes up.
+iPhone. Follow **daex-apple**. Inspect `daex apple plan <preview|my-iphone|share|ship|test> --text` and
+reuse valid choices. Use `--ask` only when a choice or approval is needed.
+A computer preference never authorizes spending. Let DAEX check any existing
+approval against the current price.
 
 - Read live credit rates and usage from `daex cloud status --text`
   (`pricing.iphone` for the phone and `pricing.computers` or `mac` for a Mac).

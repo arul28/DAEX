@@ -12,13 +12,13 @@ plan, card or question. An install link: `daex apple share --dry-run`, then
 `daex apple share` (**daex-apple**, "How the person gets a build"). Only
 TestFlight always needs `plan ship --ask` and their Send for each upload.
 
-Else first run `daex apple plan <preview|my-iphone|share|ship|test> --ask` from
-the app folder (`daex expo plan` is an alias) and keep the machine, lane and
-path it returns. The choice is the person's: never pick for them. A saved
-choice runs without a card (to change it: `--change --ask`). On exit 3 nothing
-ran: do what the command prints. Explain setup one step at a time (no jargon:
-"virtual iPhone", "install link"). See **daex-apple** for waiting, simulator
-controls and proof. An Expo app tests with Jest or Vitest, not XCTest.
+For simulator work, follow **daex-apple**. “Preview on my Mac Studio” means
+`daex devices use "ios@Mac Studio"` for a unique trusted match or
+`--machine "Mac Studio"` for one action. Inspect `daex expo plan preview --text`
+from the app folder. Reuse valid choices across commands and helpers. Keep
+the returned machine, lane and path. Add `--ask` only for a needed decision
+or approval. On exit 3 follow the command's instructions. Use Jest or Vitest
+for Expo tests.
 
 For "send it to a friend", the install link (AppDrop) works for anyone with an
 iPhone; Expo Go needs the Expo Go app (and DAEX Mobile for one tap). Phone
@@ -86,7 +86,7 @@ needs the whole text, so the old screen cannot pass) or `daex apple screenshot
 
 ## One tap on a physical iPhone
 
-With no way chosen yet, run `daex apple plan my-iphone --ask`. Check `daex apple expo-compat --path apps/mobile`.
+With no way chosen yet, inspect `daex apple plan my-iphone --text` and add `--ask` if a decision is needed. Check `daex apple expo-compat --path apps/mobile`.
 A phone can install only the App Store Expo Go SDK. If the project lags it,
 explain both versions and offer `expo-upgrade`, a development build on a paired
 iPhone or `daex apple share --dry-run` to review AppDrop. An archived SDK
@@ -110,9 +110,8 @@ adding `--phone` when the person only might want it on their phone.
 
 ## Preview on the DAEX Cloud iPhone or another Mac
 
-Run `"$DAEX_CLI_PATH" expo plan preview --ask --text` (alias for `daex apple
-plan preview --ask --text`) before choosing a peer Mac or the DAEX Cloud
-iPhone.
+Keep the chosen computer. A request for a specific computer doesn't approve
+a new charge. Let DAEX collect any required consent.
 
 - **DAEX Cloud iPhone:** `daex expo preview --machine cloud --text` gives Fast
   Refresh over a tunnel on both kinds of phone. It opens Expo Go, or for custom

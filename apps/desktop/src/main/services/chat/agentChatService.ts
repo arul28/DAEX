@@ -1476,6 +1476,7 @@ import {
   type DevicePickPanel,
   type DevicePickSetArgs,
 } from "../../../shared/devicePicks";
+import type { DeviceDefaultsApi, DeviceDefaultSetArgs, DeviceDefaultsPanel } from "../../../shared/deviceDefaults";
 import type { UsageAccount, UsageSnapshot, UsageWindow } from "../../../shared/types/usage";
 import {
   CLAUDE_RESUME_RETURN_OPTIONS,
@@ -8005,8 +8006,8 @@ type ManagedChatSession = {
   ctoReactionFeedback?: CtoReactionFeedbackQueue;
   /** A hand-back note a scout has not read yet, whose turn starts once it is idle (`startHandBackWake`). */
   handBackWakeNote?: string | null;
-  /** Queued messages whose words were already read for a device pick (`notePersonMessage`), by id. */
-  readQueuedSteers: Map<string, string>;
+  /** Queued messages that already ended a dismissal before delivery. */
+  readQueuedSteers: Set<string>;
   /** The person's answer to a card the agent moved on from, whose turn starts once it is idle (`startAnswerWake`). */
   answerWakeNote?: string | null;
   /** CTO only: debounced silent reaction wake timer, reset on each reaction and cancelled on net no-op or new person message. */
@@ -15110,13 +15111,15 @@ function isClaudeStaleSessionError(err: unknown): boolean {
 }
 
 /** What the brain's device picks need from the chats, and the chats from them. */
-export type DevicePickHost = {
+export type DevicePickHost = DeviceDefaultsApi & {
   /** Stop and teardown also cancel outstanding idle peer checks. */
   cancelPeerWaits?(sessionId?: string): void;
   /** The person's pick that covers this chat, or null. A cheap, local read. */
   pickFor(sessionId: string, kind: DevicePickKind): DevicePick | null;
-  /** The person wrote in this chat. `agentSaid`: the agent's last message, which a bare "yes" may answer instead. */
-  onPersonMessage(sessionId: string, text: string, agentSaid?: string | null): void;
+  /** A new turn can end a dismissal. No message content goes to the picker. */
+  onPersonMessage(sessionId: string): void;
+  rootOf(sessionId: string): string;
+  sourceChanged?(sessionId: string, kind: DevicePickKind): void;
   /** The person answered a device card whose asker a restart ended; "no" is a decline and "closed" is a dismissal. */
   answerAfterRestart(sessionId: string, request: PendingInputRequest, answers: Record<string, string[]> | "no" | "closed"): Promise<void>;
   /** What the small line's Change panel shows. */
@@ -35571,19 +35574,18 @@ export function createAgentChatService(args: {
     if (!options.historicalReceipt && storedEvent.type === "user_message") {
       managed.lastUserMessageSequence = sequence;
       if (isPersonAuthoredUserMessage(storedEvent.metadata)) managed.lastPersonMessageSequence = sequence;
-      // Only the person's own words answer their device card: not a guest's, an
-      // outside app's, or a card's answer sent on as a message.
+      // Only a new turn from the person ends a temporary dismissal.
       if (isPersonTypedMessage(storedEvent.metadata)) {
         // A message that waits in the queue counts when it is written. Its
         // delivery, or a retry, is the same words again, and the person may
         // have picked since.
         const { steerId, deliveryState, text } = storedEvent;
-        const read = steerId ? managed.readQueuedSteers.get(steerId) : undefined;
+        const read = steerId && managed.readQueuedSteers.has(steerId);
         if (steerId && deliveryState === "queued") {
-          managed.readQueuedSteers.set(steerId, text);
+          managed.readQueuedSteers.add(steerId);
           if (managed.readQueuedSteers.size > 50) managed.readQueuedSteers.delete(managed.readQueuedSteers.keys().next().value!);
         }
-        if (deliveryState === "queued" ? read !== text : read === undefined) notePersonMessage(managed, text);
+        if (!read && text?.trim()) notePersonMessage(managed.session.id);
       }
     }
     const storedEnvelope: AgentChatEventEnvelope = {
@@ -43095,7 +43097,7 @@ export function createAgentChatService(args: {
       openDeviceCards: new Map(persisted?.openDeviceCards?.map((request) => [request.itemId ?? request.requestId, request])),
       devicePickLines: persisted?.devicePickLines,
       // What still waits in the queue was read when it was written.
-      readQueuedSteers: new Map([...(persisted?.pendingSteers ?? []), ...(persisted?.usageLimitHeldSteers ?? [])].map((steer) => [steer.steerId, steer.text])),
+      readQueuedSteers: new Set([...(persisted?.pendingSteers ?? []), ...(persisted?.usageLimitHeldSteers ?? [])].map((steer) => steer.steerId)),
       manuallyNamed: persisted?.manuallyNamed === true || row.manuallyNamed === true,
       summaryInFlight: false,
       ...(persisted?.cursorSdkForceExpireNextSend === true ? { cursorSdkForceExpireNextSend: true } : {}),
@@ -68265,7 +68267,7 @@ export function createAgentChatService(args: {
       recentConversationEntries: [],
       localPendingInputs: new Map(),
       openDeviceCards: new Map(),
-      readQueuedSteers: new Map(),
+      readQueuedSteers: new Set(),
       asyncQuestions: new Map(),
       httpMcpServers: {},
       ctoToolPacks: new Set<CtoToolPack>(),
@@ -74382,7 +74384,7 @@ export function createAgentChatService(args: {
       recentConversationEntries: [],
       localPendingInputs: new Map(),
       openDeviceCards: new Map(),
-      readQueuedSteers: new Map(),
+      readQueuedSteers: new Set(),
       asyncQuestions: new Map(),
       httpMcpServers: {},
       ctoToolPacks: new Set<CtoToolPack>(),
@@ -119874,9 +119876,24 @@ ${schedule.prompt}`
     return { session: state.session, state, save: () => persistChatState(state, { fsync: true }) };
   };
 
-  const getDeviceSources = (args: { sessionId?: string } | null | undefined): ChatDeviceSourcesResult => {
+  const getDeviceSources = (args: { sessionId?: string; kind?: DevicePickKind } | null | undefined): ChatDeviceSourcesResult => {
     const managed = deviceSourcesSession(args?.sessionId);
-    return { sessionId: managed.session.id, sources: sourcesUnderPicks(managed) };
+    const sources = sourcesUnderPicks(managed);
+    // Mac work is explicitly requested. Other app and screen calls keep their
+    // platform-neutral chat routes even if there is a default Mac.
+    if (args?.kind === "mac") {
+      const pick = devicePickHost?.pickFor(managed.session.id, "mac");
+      if (pick && pick.place !== "ask") {
+        const key = placeMachineKey(pick.place);
+        if (key) sources.app = sources.screen = { kind: "machine", machineKey: key, machineName: pick.label, chosenAt: pick.at };
+        else if (pick.place === DEVICE_PLACE_CLOUD_MAC) sources.app = sources.screen = { kind: "cloud", os: "mac", chosenAt: pick.at };
+        else {
+          delete sources.app;
+          delete sources.screen;
+        }
+      }
+    }
+    return { sessionId: managed.session.id, sources };
   };
 
   /**
@@ -119885,9 +119902,14 @@ ${schedule.prompt}`
    */
   const sourcesUnderPicks = (managed: ReturnType<typeof deviceSourcesSession>): ChatDeviceSources => {
     const sources: ChatDeviceSources = { ...(managed.state.deviceSources ?? {}) };
+    const root = devicePickHost?.rootOf(managed.session.id);
+    const parent = root && root !== managed.session.id ? deviceSourcesSession(root).state.deviceSources : null;
     for (const kind of ["ios", "android"] as const) {
+      // Follow a named personal machine across helpers. A borrowed Cloud
+      // computer belongs to the chat that acquired it.
+      if (parent?.[kind]?.kind === "machine") sources[kind] = parent[kind];
       const pick = devicePickHost?.pickFor(managed.session.id, kind);
-      if (!pick) continue;
+      if (!pick || pick.place === "ask") continue;
       const machineKey = placeMachineKey(pick.place);
       if (machineKey) sources[kind] = { kind: "machine", machineKey, machineName: pick.label, chosenAt: pick.at };
       else if (pick.place === DEVICE_PLACE_CLOUD_IPHONE) sources[kind] = { kind: "cloud", chosenAt: pick.at };
@@ -119909,15 +119931,12 @@ ${schedule.prompt}`
     return { sessionId, kind: args.kind, host: devicePickHost };
   };
 
-  /** The person wrote in a chat: it may answer an open device card. Never in the way of the message itself. */
-  const notePersonMessage = (managed: ManagedChatSession, text: string): void => {
+  const notePersonMessage = (sessionId: string): void => {
     const host = devicePickHost;
-    const sessionId = managed.session.id;
-    if (!host || !text?.trim()) return;
+    if (!host) return;
     queueMicrotask(() => {
       try {
-        const agentSaid = managed.recentConversationEntries.filter((entry) => entry.role === "assistant").at(-1)?.text ?? null;
-        host.onPersonMessage(sessionId, text, agentSaid);
+        host.onPersonMessage(sessionId);
       } catch (error) {
         logger.warn("agent_chat.device_pick_message_failed", { sessionId, error: getErrorMessage(error) });
       }
@@ -119943,8 +119962,14 @@ ${schedule.prompt}`
         ? `Invalid ${BRAND.CLOUD_NAME} source.`
         : "source must be { kind: \"here\" }, { kind: \"machine\", machineKey, machineName } or { kind: \"cloud\" }.");
     }
+    const before = managed.state.deviceSources?.[kind];
     managed.state.deviceSources = Object.keys(next).length ? next : null;
     managed.save();
+    if ((kind === "ios" || kind === "android") && (before?.kind !== chosen?.kind
+      || (before?.kind === "machine" && chosen?.kind === "machine" && before.machineKey !== chosen.machineKey)
+      || (before?.kind === "cloud" && chosen?.kind === "cloud" && before.os !== chosen.os))) {
+      devicePickHost?.sourceChanged?.(managed.session.id, kind);
+    }
     return { sessionId: managed.session.id, sources: sourcesUnderPicks(managed) };
   };
 
@@ -121208,6 +121233,14 @@ ${schedule.prompt}`
     /** Before `setDeviceSource` for an agent (`daex devices use`): throws when the person picked another place for this kind. */
     async refuseDeviceChoiceAgainstPick(args: ChatSetDeviceSourceArgs): Promise<void> {
       await devicePickHost?.refuseAgainstPick({ ...args, sessionId: deviceSourcesSession(args?.sessionId).session.id });
+    },
+    async getDeviceDefaults(args: { kind: DevicePickKind }): Promise<DeviceDefaultsPanel> {
+      if (!devicePickHost) throw new Error("Device defaults are not available here.");
+      return await devicePickHost.getDeviceDefaults(args);
+    },
+    async setDeviceDefault(args: DeviceDefaultSetArgs): Promise<DeviceDefaultsPanel> {
+      if (!devicePickHost) throw new Error("Device defaults are not available here.");
+      return await devicePickHost.setDeviceDefault(args);
     },
     async getDevicePick(args: { sessionId?: string; kind?: DevicePickKind } | null | undefined): Promise<DevicePickPanel> {
       const { sessionId, kind, host } = devicePickCall(args);

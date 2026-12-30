@@ -303,6 +303,7 @@ describe("workspace-synced remote code calls", () => {
         connection.close();
       }
       const forwarded = brain.calls[0]!;
+      expect(forwarded.machine).toBe("k-box");
       const remoteWork = forwarded.request.params.arguments.args.remoteWork;
       expect(remoteWork, `${domain}.${String(rest.action)}`).toMatchObject(expected);
       if (expected.workspaceSync) {
