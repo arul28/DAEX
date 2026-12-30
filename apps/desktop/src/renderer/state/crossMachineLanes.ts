@@ -276,6 +276,7 @@ const FOREIGN_SESSION_LIST_ARGS: ListSessionsArgs = {
   settledLimit: FOREIGN_SETTLED_SESSION_LIMIT,
   includeArchived: false,
   excludeSettledSubagents: true,
+  rollUpFinishedSubagents: true,
 };
 /**
  * The page a brain gets once it has shown it ignores `settledLimit` (more
@@ -2943,6 +2944,7 @@ export async function loadMoreForeignSettledSessions(): Promise<void> {
                   settledLimit: FOREIGN_SETTLED_SESSION_LIMIT,
                   includeArchived: false,
                   excludeSettledSubagents: true,
+                  rollUpFinishedSubagents: true,
                   settledOnly: true,
                   settledBefore: requestedCursor,
                 },

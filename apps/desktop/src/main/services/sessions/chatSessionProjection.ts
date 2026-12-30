@@ -27,7 +27,7 @@ import {
 type ChatProjectionServices = {
   sessionService: {
     list(args?: ListSessionsArgs): TerminalSessionSummary[];
-    get(sessionId: string): TerminalSessionSummary | null;
+    get(sessionId: string, options?: { rollUpFinishedSubagents: boolean }): TerminalSessionSummary | null;
     listMissingSpawnLineageSessionIds?(options?: { includeArchived?: boolean }): string[];
     listHiddenChatIds?(): string[];
     upsertSpawnLineage?(entries: ReadonlyArray<{
@@ -449,7 +449,7 @@ export async function rescueTruncatedSubagentParents(
     || args.status
     || args.chatSessionId?.trim()
     || args.settledOnly
-    || args.workPage
+    || (args.workPage && args.workPage.rescueParents !== true)
     || Boolean(args.settledBefore)
     || sessions.length === 0
   ) {
@@ -517,7 +517,7 @@ export async function rescueTruncatedSubagentParents(
     : effectiveLimit !== null
       ? Math.max(0, effectiveLimit - unsettledCount)
       : null;
-  const maxRescueCount = effectiveLimit === null
+  const maxRescueCount = args.workPage || effectiveLimit === null
     ? MAX_SUBAGENT_PARENT_RESCUE_COUNT
     : Math.min(MAX_SUBAGENT_PARENT_RESCUE_COUNT, Math.max(1, effectiveLimit));
 
@@ -530,7 +530,9 @@ export async function rescueTruncatedSubagentParents(
     for (const [parentId, expectedLaneIds] of frontier) {
       if (visitedParentIds.has(parentId) || sessionById.has(parentId)) continue;
       if (rescuedVisible.length + rawCandidates.length >= maxRescueCount) break;
-      const persisted = services.sessionService.get(parentId);
+      const persisted = services.sessionService.get(parentId, {
+        rollUpFinishedSubagents: args.excludeSettledSubagents === true && args.rollUpFinishedSubagents === true && !laneId,
+      });
       if (!persisted) {
         visitedParentIds.add(parentId);
         continue;
@@ -543,7 +545,7 @@ export async function rescueTruncatedSubagentParents(
       // would only evict a visible row and leave its subagents unnested.
       if (persisted.archivedAt) continue;
       if (allowedToolTypes && (!persisted.toolType || !allowedToolTypes.has(persisted.toolType))) continue;
-      if (persisted.settledAt && maxSettledRescues !== null && rescuedSettledCount >= maxSettledRescues) continue;
+      if (!args.workPage && persisted.settledAt && maxSettledRescues !== null && rescuedSettledCount >= maxSettledRescues) continue;
       if (await agentChatService.getHiddenChatMarker(parentId)) continue;
       rawCandidates.push(persisted);
       if (persisted.settledAt) rescuedSettledCount += 1;
@@ -594,6 +596,9 @@ export async function rescueTruncatedSubagentParents(
   }
 
   if (rescuedVisible.length === 0) return { sessions, allChats };
+
+  // History cursors require the entire creation-ordered prefix, including ties.
+  if (args.workPage) return { sessions: [...sessions, ...rescuedVisible], allChats };
 
   let nextSessions = [...sessions, ...rescuedVisible];
   const protectedIds = new Set<string>(rescuedIds);

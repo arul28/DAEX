@@ -1740,16 +1740,16 @@ describe("createAgentChatService", () => {
 
       it("sends from the machine brain once the test brain hands the chat back, and keeps it there", async () => {
         const { machineBrain, testBrain, sessionId } = await twoBrains();
+        let duringTurn: ReturnType<typeof readPersistedChatState> | undefined;
         const { send } = installClaudeResponseFixture({ sdkSessionId: "sdk-test-brain", responseText: "Continued here." });
-
+        send.mockImplementationOnce(async () => {
+          await testBrain.updateSession({ sessionId, title: "Renamed in the test brain" });
+          duringTurn = readPersistedChatState(sessionId);
+        });
         await machineBrain.runSessionTurn({ sessionId, text: "continue here", timeoutMs: 15_000 });
-
         expect(send).toHaveBeenCalledWith(expect.stringContaining("continue here"));
-        expect(readPersistedChatState(sessionId).runtimeOwner?.socketPath).toBe("/tmp/machine-brain.sock");
-        // The test brain still has the chat loaded; its next save must not
-        // erase the machine brain's claim.
-        await testBrain.updateSession({ sessionId, title: "Renamed in the test brain" });
-        expect(readPersistedChatState(sessionId).runtimeOwner?.socketPath).toBe("/tmp/machine-brain.sock");
+        expect(duringTurn).toMatchObject({ turnState: "running", runtimeOwner: { socketPath: "/tmp/machine-brain.sock" } });
+        expect(readPersistedChatState(sessionId).turnState).toBe("resting");
       });
 
       it("refuses in plain words, starting nothing, while the test brain is still working", async () => {
