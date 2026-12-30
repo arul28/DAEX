@@ -3919,7 +3919,8 @@ export function createSessionService({
      */
     clearStaleLeadDrawings(runsHere: (sessionId: string) => boolean): number {
       const rows = db.all<{ id: string; leadJson: string }>(
-        "select id, lead_json as leadJson from terminal_sessions where lead_json like '%\"generating\":true%'",
+        `select id, lead_json as leadJson from terminal_sessions
+          where lead_json is not null and lead_json like '%"generating":true%'`,
       );
       let cleared = 0;
       for (const row of rows) {
