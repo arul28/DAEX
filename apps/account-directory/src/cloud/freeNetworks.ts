@@ -2,11 +2,11 @@ import { cloudNetworkOf } from "./adPrice";
 import type { GravityEnv } from "./gravity";
 import { requestNetwork } from "./sponsoredConsent";
 import { accountRules, reportCloudFailure, type AccountRow, type CloudDb } from "./store";
-import { clientPrefixHash } from "./unverifiedBackstop";
+import { effectiveClientPrefixHash, isVpsSlash48Asn } from "./unverifiedBackstop";
 
 /**
  * The networks a Free account's own devices come from (`cloud_free_ip_accounts`):
- * the address, or its IPv6 /64, as a keyed hash, kept a week. Two readers:
+ * the address, or its IPv6 /64 (or /48 on routed-`/48` budget VPS ASNs), as a keyed hash, kept a week. Two readers:
  * - `freeAccountLimits`: more than three Free accounts on one network in a
  *   week, with GitHub or a card too, share the small daily bar;
  * - `safety.ts` `blockIp`: the network an owner's block may cover, also from a
@@ -37,7 +37,7 @@ export async function noteFreeNetwork(env: GravityEnv, request: Request, account
   // A deleted account's sign-in token works for up to an hour more; what it used before the deletion is kept already.
   if (account.deleted_at != null || accountRules(account) !== "free") return;
   try {
-    const hash = await clientPrefixHash(env, request);
+    const hash = await effectiveClientPrefixHash(env, request, isVpsSlash48Asn(request));
     if (!hash) return;
     const network = await cloudNetworkOf(env, account.user_id, requestNetwork(request), now);
     if (network === "own") return;

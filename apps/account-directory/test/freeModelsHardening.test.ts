@@ -77,10 +77,17 @@ beforeEach(async () => {
   adCalls = 0;
   inferenceBodies = [];
   inferenceReply = () => sseAnswer();
-  token = await mintToken({ sub: OWNER });
-  burst4Token = await mintToken({ sub: "user_burst_4" });
+  const tokens = new Map<string, string>([
+    [OWNER, await mintToken({ sub: OWNER })],
+    ["user_burst_4", await mintToken({ sub: "user_burst_4" })],
+    ["user_drip_1", await mintToken({ sub: "user_drip_1" })],
+    ["user_normal_open", await mintToken({ sub: "user_normal_open" })],
+    ["user_paid_stale", await mintToken({ sub: "user_paid_stale" })],
+  ]);
+  token = tokens.get(OWNER)!;
+  burst4Token = tokens.get("user_burst_4")!;
   vi.spyOn(Date, "now").mockImplementation(() => clock);
-  harness = buildCloudHarness({ getToken: (caller) => (caller === "user_burst_4" ? burst4Token : token), getClock: () => clock });
+  harness = buildCloudHarness({ getToken: (caller) => tokens.get(caller) ?? token, getClock: () => clock });
   const inner = globalThis.fetch;
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input instanceof Request ? input.url : input);
@@ -489,5 +496,86 @@ describe("Free Models & Gravity Ads hardening", () => {
     }
     expect(harness.row("select free_github_hold, included_milli from cloud_accounts where user_id = 'user_drip_1'")).toEqual({ free_github_hold: "no_github", included_milli: 0 });
     expect(harness.row("select free_github_hold, included_milli from cloud_accounts where user_id = 'user_drip_6'")).toEqual({ free_github_hold: "no_github", included_milli: 0 });
+
+    // 5. Burst-held Free accounts receive `freeGithubGate: "on"` on GET /cloud/account even while global enrollment is `"open"`,
+    // so shipped Desktop/Web/iOS clients immediately show the Connect GitHub UI; normal Free & paid accounts keep `"open"`.
+    const heldRes = await harness.send("user_drip_1", "GET", "/cloud/account");
+    expect(heldRes.status).toBe(200);
+    expect((await heldRes.json() as { freeGithubGate: string; freePlan: { github?: { state: string } } })).toMatchObject({
+      freeGithubGate: "on",
+      freePlan: { github: { state: "no_github" } },
+    });
+    seedAccount(harness, "user_normal_open", { plan: "free", unverified_admitted_at: clock, included_milli: 500_000 });
+    const openRes = await harness.send("user_normal_open", "GET", "/cloud/account");
+    expect(openRes.status).toBe(200);
+    expect((await openRes.json() as { freeGithubGate: string }).freeGithubGate).toBe("open");
+    // A paid account with a stale `free_github_hold` row must NOT get `freeGithubGate: "on"`.
+    seedAccount(harness, "user_paid_stale", { plan: "paid", paid_plan: "plus", stripe_status: "active", free_github_hold: "no_github", included_milli: 5_000_000 });
+    const paidRes = await harness.send("user_paid_stale", "GET", "/cloud/account");
+    expect(paidRes.status).toBe(200);
+    expect((await paidRes.json() as { freeGithubGate: string }).freeGithubGate).toBe("open");
+
+    // 6. VPS/datacenter ASN IPv6 rotation across `/64` subnets inside one `/48` shares a single 4/day unverified bucket
+    // and `/48` `blockIp` block, while residential IPv6 keeps per-`/64` granularity.
+    const { normalizeIpPrefix48String, unverifiedLimit } = await import("../src/cloud/unverifiedBackstop");
+    const { noteFreeNetwork, lastFreeNetwork } = await import("../src/cloud/freeNetworks");
+    expect(normalizeIpPrefix48String("2001:49f0:d0b3:ff01::3")).toBe("v6:2001:49f0:d0b3::/48");
+    expect(normalizeIpPrefix48String("203.0.113.10")).toBeNull();
+    expect(normalizeIpPrefix48String("::ffff:203.0.113.10")).toBeNull();
+    const makeV6Req = (ip: string, asOrganization: string) => {
+      const req = new Request("https://directory.test/cloud/instances", { headers: { "cf-connecting-ip": ip } });
+      Object.defineProperty(req, "cf", { value: { asOrganization } });
+      return req;
+    };
+    for (let i = 0; i < 4; i += 1) {
+      const uid = `user_buyvm_${i}`;
+      seedAccount(harness, uid, { plan: "free", unverified_admitted_at: clock, included_milli: 500_000 });
+      const acct = harness.row("select * from cloud_accounts where user_id = ?", uid) as never;
+      const res = await unverifiedLimit(harness.env, makeV6Req(`2001:49f0:d0b3:ff0${i}::${i + 1}`, "FranTech Solutions"), acct, "cloud_create", clock);
+      if (i < 3) expect(res.refusal).toBeNull();
+      else expect(res.refusal?.status).toBe(429);
+    }
+    const fifthBuyvm = makeV6Req("2001:49f0:d0b3:ff99::42", "FranTech Solutions");
+    expect(await isUnverifiedNetworkFull(harness.env, fifthBuyvm, ownerAcct, clock)).toBe(true);
+    // Blocking one BuyVM account with `blockIp` blocks every `/64` inside that `/48` (even without `request.cf`).
+    await noteFreeNetwork(harness.env, makeV6Req("2001:49f0:d0b3:ff00::4", "FranTech Solutions"), harness.row("select * from cloud_accounts where user_id = 'user_buyvm_0'") as never, clock);
+    const buyvmNetHash = await lastFreeNetwork(harness.env, "user_buyvm_0", "deleted_buyvm_0");
+    expect(buyvmNetHash).toBeTruthy();
+    harness.insert("cloud_blocks", { user_id: "user_buyvm_0", reason: "vps_farm", ip_prefix_hash: buyvmNetHash, created_at: clock });
+    expect(await identityBlocked(harness.env, "user_normal_open", new Request("https://directory.test/cloud/account", { headers: { "cf-connecting-ip": "2001:49f0:d0b3:abcd::9" } }))).toBe(true);
+    expect(await identityBlocked(harness.env, "user_normal_open", new Request("https://directory.test/cloud/account", { headers: { "cf-connecting-ip": "2001:49f0:d0b4:ff00::4" } }))).toBe(false);
+    // Residential IPv6 on different `/64` subnets inside the same `/48` stays completely separate.
+    for (let i = 0; i < 4; i += 1) {
+      const uid = `user_home_v6_${i}`;
+      seedAccount(harness, uid, { plan: "free", unverified_admitted_at: clock, included_milli: 500_000 });
+      const acct = harness.row("select * from cloud_accounts where user_id = ?", uid) as never;
+      const res = await unverifiedLimit(harness.env, makeV6Req(`2601:644:8500:000${i}::1`, "Comcast Cable Communications, LLC"), acct, "cloud_create", clock);
+      expect(res.refusal).toBeNull();
+    }
+    expect(await isUnverifiedNetworkFull(harness.env, makeV6Req("2601:644:8500:0099::1", "Comcast Cable Communications, LLC"), ownerAcct, clock)).toBe(false);
+
+    // 7. A single new sign-up from an IP that already had a blocked account in the last 7 days is immediately auto-held on sign-up #1.
+    const repeatIp = "203.0.113.241";
+    const sendSignup = async (uid: string, createdAt: number) => {
+      const body = JSON.stringify({
+        type: "user.created",
+        timestamp: createdAt,
+        data: { id: uid, created_at: createdAt, email_addresses: [{ email_address: `${uid}@normaldomain.test` }] },
+        event_attributes: { http_request: { client_ip: repeatIp, user_agent: "Mozilla/5.0" } },
+      });
+      const ts = String(Math.floor(Date.now() / 1000));
+      const sig = createHmac("sha256", webhookSecret).update(`msg_${uid}.${ts}.${body}`).digest("base64");
+      await handleSignupAnalyticsRequest(new Request("https://directory.test/webhooks/clerk", {
+        method: "POST",
+        headers: { "svix-id": `msg_${uid}`, "svix-timestamp": ts, "svix-signature": `v1,${sig}` },
+        body,
+      }), harness.env as never);
+    };
+    seedAccount(harness, "user_banned_peer", { plan: "free", unverified_admitted_at: clock, included_milli: 500_000 });
+    await sendSignup("user_banned_peer", clock - 60 * MINUTE);
+    harness.insert("cloud_blocks", { user_id: "user_banned_peer", reason: "reseller_farm", created_at: clock - 30 * MINUTE });
+    seedAccount(harness, "user_repeat_after_ban", { plan: "free", unverified_admitted_at: clock, included_milli: 500_000 });
+    await sendSignup("user_repeat_after_ban", clock);
+    expect(harness.row("select free_github_hold, included_milli from cloud_accounts where user_id = 'user_repeat_after_ban'")).toEqual({ free_github_hold: "no_github", included_milli: 0 });
   });
 });
