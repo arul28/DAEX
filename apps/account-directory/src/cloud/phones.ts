@@ -2139,16 +2139,16 @@ async function startPhone(
       session = null;
       reused = false;
     }
-    if (!session && !unverifiedChecked) {
-      const network = await unverifiedLimit(env, request, context.account, "cloud_create", now, waitUntil);
-      if (network.refusal) return network.refusal;
-    }
     if (!session) {
       const refusal = await newPhoneRefusal(env, context, now, { freeCap: true, waitUntil });
       if (refusal) {
         logCloud("cloud.phone_start_refused", { userId, code: refusal.reason, left: context.usage.left, used: context.usage.used });
         captureCloudPhone(env, waitUntil, userId, { step: "refused", plan, ...(isCompAccount(context.account) ? { comp: true } : {}), reason: refusal.reason }, refusal.reason, now);
         return refusal.answer;
+      }
+      if (!unverifiedChecked) {
+        const network = await unverifiedLimit(env, request, context.account, "cloud_create", now, waitUntil);
+        if (network.refusal) return network.refusal;
       }
       // A live phone in this slot whose provider couldn't answer for now may still be running: ask again, or stop it.
       if (context.liveRowId) {

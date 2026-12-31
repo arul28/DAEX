@@ -26,7 +26,7 @@ import { GIT_ORIGIN } from "../artifacts/contract";
 import { launchOriginOf, UNREADABLE_REQUEST_MESSAGE, badRequest, fail, json, readJson } from "./http";
 import { cloneOriginOf, projectKeysOf } from "./repositoryAddresses";
 import { accountTokenStaleResponse } from "../machineGrants";
-import { isCloudBlocked } from "./blocks";
+import { isCloudBlocked, newWorkRefusal } from "./blocks";
 import { startServerLaunch, type LaunchRouteDeps, type ParsedLaunchRequest } from "./launches";
 import { deleteThroughGate } from "./deleteGate";
 import { cleanupBusy } from "./jobs";
@@ -747,6 +747,9 @@ const TRIGGER_WORDS: Record<CloudAutomationTrigger["kind"], string> = { schedule
  */
 async function startRunLaunch(env: RelayEnv, rule: RuleRow, run: RunRow, deps: AutomationDeps): Promise<void> {
   const { now } = deps;
+  if (await isCloudBlocked(env, rule.user_id)) {
+    return failRun(env, { rule }, run.run_id, "DAEX Cloud is turned off for this account.", now);
+  }
   const spec = specOf(rule);
   if (!spec) return failRun(env, { rule }, run.run_id, "DAEX Cloud can't read this rule. Change it and save it on one of your computers.", now);
   if (needsKeyChoice(spec)) return failRun(env, { rule }, run.run_id, KEY_REQUIRED, now);
@@ -811,7 +814,12 @@ async function startRunLaunch(env: RelayEnv, rule: RuleRow, run: RunRow, deps: A
   };
   // The lane id first: a start the Worker loses is tried again with the same lane.
   await env.DB.prepare("update cloud_automation_runs set lane_id = ?, updated_at = ? where run_id = ?").bind(laneId, now, run.run_id).run();
-  const response = await startServerLaunch(env, rule.user_id, request, { provider: deps.provider, now, createComputer: deps.createComputer });
+  const response = await startServerLaunch(env, rule.user_id, request, {
+    provider: deps.provider,
+    now,
+    createComputer: deps.createComputer,
+    refuseNewLaunch: () => newWorkRefusal(env, rule.user_id, "launch", now),
+  });
   if (response.status === 201 || response.status === 200) {
     const record = await response.json() as CloudLaunchRecord;
     await env.DB.prepare(`

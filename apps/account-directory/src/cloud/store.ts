@@ -557,6 +557,8 @@ const REQUESTS_PER_MINUTE = {
   free_models_seen: 60,
   /** At most one Gravity ad recovery probe per minute while an account is in a sustained no-fill cooldown (`no_fill_streak > 10`). */
   free_models_no_fill_probe: 1,
+  /** Diagnostic ad-block probes (`gravity.ts` `probe:adblock`), D1-backed across isolates without spending the `sponsored` bucket. */
+  adblock_probe: 30,
   /** A bot's copy and the shared shelf (`GET /cloud/bots/...`): each is up to 51 vault reads at the push relay. */
   bot_reads: 60,
   /** Opt-in agent feedback ledger batch uploads (`POST /account/ledger/entries`). */
@@ -596,6 +598,10 @@ const REQUESTS_PER_DAY = {
   /** Texts a person sends their scout, and texts it sends back (`scoutTexts.ts`). */
   scout_texts_in: CLOUD_SCOUT_TEXTS_PER_DAY,
   scout_texts_out: CLOUD_SCOUT_TEXTS_PER_DAY,
+  /** Contact card bursts sent by `scoutTexts.ts` on same-phone updates (3 messages + vCard per send). */
+  scout_texts_cards: 5,
+  /** Manual repo-snapshot refreshes (`repoSnapshots.ts`) so client-triggered forceRefresh cannot spin up unbounded unbilled forks. */
+  repo_snapshot_refresh: 20,
 } as const;
 
 export type CloudRequestBucket = keyof typeof REQUESTS_PER_MINUTE | keyof typeof REQUESTS_PER_HOUR | keyof typeof REQUESTS_PER_DAY;

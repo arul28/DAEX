@@ -380,13 +380,16 @@ async function setUp(request: Request, env: RelayEnv, userId: string, authorizat
   const photo = photoOf(body?.photo);
 
   if (!await takeRequest(env, userId, "scout_texts_setup", now)) return fail("rate_limited", "That's a lot of tries. Wait an hour, then try again.", 429);
-  // The same phone, already texting: the number stays, and the new scout sends its own contact card.
+  // The same phone, already texting: the number stays, and the scout sends a fresh contact card
+  // only when the scout/name/photo actually changed and within the daily card cap.
   if (row?.state === "on" && row.phone_hash === phoneHash) {
     if (row.bot_id !== botId && !await writeSetting(env, authorization, botId, now)) return setupFailed();
-    await env.DB.prepare("update scout_texts set bot_id = ?, set_up_at = ?, sealed = ?, photo = ?, card_due = ?, card_tries = 0, updated_at = ? where user_id = ? and state = 'on'")
-      .bind(botId, row.bot_id === botId ? row.set_up_at : now, sealed, photo ?? (row.bot_id === botId ? row.photo : null), now, now, userId).run();
+    const cardChanged = row.bot_id !== botId || known?.name !== name || (photo != null && photo !== row.photo);
+    const sendFreshCard = cardChanged && await takeRequest(env, userId, "scout_texts_cards", now);
+    await env.DB.prepare("update scout_texts set bot_id = ?, set_up_at = ?, sealed = ?, photo = ?, card_due = ?, card_tries = ?, updated_at = ? where user_id = ? and state = 'on'")
+      .bind(botId, row.bot_id === botId ? row.set_up_at : now, sealed, photo ?? (row.bot_id === botId ? row.photo : null), sendFreshCard ? now : row.card_due, sendFreshCard ? 0 : row.card_tries, now, userId).run();
     const next = await readRow(env, userId);
-    if (next) hold(waitUntil, sendCard(env, next, now));
+    if (next && sendFreshCard) hold(waitUntil, sendCard(env, next, now));
     return json(await stateOf(env, userId, now, next));
   }
 
@@ -625,7 +628,10 @@ async function onText(
   deps?: ScoutTextsWebhookDeps,
 ): Promise<void> {
   const text = content.text.trim();
-  if (row.state === "pending") return await verify(env, row, message, text, now, waitUntil);
+  if (row.state === "pending") {
+    if (!await countOnce(env, `in:${message.id}`, row.user_id, "scout_texts_in", 1, now)) return;
+    return await verify(env, row, message, text, now, waitUntil);
+  }
   const line: PhotonLine = { spaceId: message.spaceId, senderId: message.lineId ?? row.sender_id! };
   // Capitals only: "stop" to a scout means "stop what you're doing".
   if (text === "STOP" || /^unsubscribe$/i.test(text)) {

@@ -228,7 +228,7 @@ async function cachedEmailDomainBlocked(env: CloudDb, userId: string, blocked: R
       where c.user_id = ?1
         and not exists (
           select 1 from cloud_accounts a
-          where a.user_id = ?1 and a.stripe_subscription_id is not null
+          where a.user_id = ?1 and a.stripe_subscription_id is not null and coalesce(a.stripe_status, '') <> 'past_due'
         )
     `).bind(userId).first<{ verified_emails_json: string | null }>();
     if (!row?.verified_emails_json) return false;
@@ -265,7 +265,7 @@ export async function identityBlocked(env: CloudEnv, userId: string, request: Re
   const { hashes, domains } = await blockEmailOf(env, userId);
   if (domains.some((domain) => isDomainBlocked(domain, blockedDomains))) {
     const activeSubscriber = await env.DB.prepare(
-      "select 1 from cloud_accounts where user_id = ? and stripe_subscription_id is not null limit 1",
+      "select 1 from cloud_accounts where user_id = ? and stripe_subscription_id is not null and coalesce(stripe_status, '') <> 'past_due' limit 1",
     ).bind(userId).first();
     if (!activeSubscriber) return true;
   }

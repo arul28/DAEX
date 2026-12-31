@@ -38,11 +38,15 @@ import {
   readForTick,
   readSetting,
   reportCloudFailure,
+  takeRequest,
   type CloudEnv,
 } from "./store";
 import { channelTemplate, isSnapshotBaseCurrent, parseAdeTemplateBuild, readUpdateTargets } from "./updates";
 
 export { REPO_SNAPSHOT_JOB_KIND } from "./repoSnapshotJob";
+
+/** Minimum interval between client-forced refreshes (`lockfileChanged` / `commitsBehind`) on an already-ready snapshot. */
+const SNAPSHOT_FORCE_REFRESH_MIN_INTERVAL_MS = 10 * 60_000;
 
 /**
  * Per-repo warm snapshots on Agent 37, strictly scoped to each DAEX account.
@@ -346,6 +350,8 @@ export async function enqueueRepoSnapshotBuild(
     diskGb: number;
     now: number;
     forceRefresh?: boolean;
+    /** Optional floor between ready refreshes even when `forceRefresh` is set (used by the client HTTP route). */
+    forceRefreshMinIntervalMs?: number;
   },
   deps?: EnqueueSnapshotDeps,
 ): Promise<CloudRepoSnapshotRefreshResult> {
@@ -390,11 +396,12 @@ export async function enqueueRepoSnapshotBuild(
     if (existing.build_job_id || existing.status === "building" || existing.status === "saving") {
       return { queued: false, snapshotId: existing.id, reason: "already_in_flight" };
     }
+    const minIntervalMs = args.forceRefresh ? (args.forceRefreshMinIntervalMs ?? 0) : SNAPSHOT_REFRESH_MIN_INTERVAL_MS;
     if (
       existing.status === "ready"
-      && !args.forceRefresh
+      && minIntervalMs > 0
       && existing.base_template_version === baseTemplateVersion
-      && now - existing.updated_at < SNAPSHOT_REFRESH_MIN_INTERVAL_MS
+      && now - existing.updated_at < minIntervalMs
     ) {
       return { queued: false, snapshotId: existing.id, reason: "recently_built" };
     }
@@ -410,15 +417,17 @@ export async function enqueueRepoSnapshotBuild(
   if (existing) {
     snapshotId = existing.id;
     snapshotName = existing.snapshot_name;
-    // A refresh preserves the last ready revision. A concurrent publish or eviction wins the claim.
-    // The launch that remakes a copy is a use of the repo, also when it could not start from the old copy.
+    // A refresh preserves the last ready revision. A concurrent publish or eviction wins the claim,
+    // and the concurrent-build cap is enforced atomically inside the same statement.
     const claim = await env.DB.prepare(`
       update cloud_repo_snapshots
       set build_job_id = ?, error = null, last_used_at = ?, updated_at = ?
           ${hadPriorReady ? "" : ", status = 'building', base_template_version = ?, channel = ?, disk_gb = ?"}
-      where id = ? and user_id = ? and status = ? and build_job_id is null and ${guard.sql}
+      where id = ? and user_id = ? and status = ? and build_job_id is null
+        and (select count(*) from cloud_repo_snapshots where user_id = ? and (build_job_id is not null or status in ('building', 'saving'))) < ?
+        and ${guard.sql}
     `).bind(jobId, now, now, ...(hadPriorReady ? [] : [baseTemplateVersion, channel, diskGb]),
-      snapshotId, userId, existing.status, ...guard.binds).run();
+      snapshotId, userId, existing.status, userId, SNAPSHOT_MAX_CONCURRENT_BUILDS, ...guard.binds).run();
     if (!claim.meta.changes) return { queued: false, reason: "claim_lost" };
   } else {
     snapshotId = crypto.randomUUID();
@@ -429,7 +438,9 @@ export async function enqueueRepoSnapshotBuild(
           id, user_id, repo_key, setup_fingerprint, instance_type, region, channel,
           snapshot_name, revision, base_template_version, disk_gb, status, build_job_id,
           last_used_at, created_at, updated_at
-        ) select ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 'building', ?, ?, ?, ? where ${guard.sql}
+        ) select ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 'building', ?, ?, ?, ?
+          where (select count(*) from cloud_repo_snapshots where user_id = ? and (build_job_id is not null or status in ('building', 'saving'))) < ?
+            and ${guard.sql}
       `).bind(
         snapshotId,
         userId,
@@ -445,9 +456,11 @@ export async function enqueueRepoSnapshotBuild(
         now,
         now,
         now,
+        userId,
+        SNAPSHOT_MAX_CONCURRENT_BUILDS,
         ...guard.binds,
       ).run();
-      if (!inserted.meta.changes) return { queued: false, reason: "invalid_repo" };
+      if (!inserted.meta.changes) return { queued: false, reason: "too_many_in_flight" };
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       if (!/unique|constraint/i.test(msg)) {
@@ -523,6 +536,7 @@ export async function enqueueRepoSnapshotForComputer(
     setupKey?: string;
     now: number;
     forceRefresh?: boolean;
+    forceRefreshMinIntervalMs?: number;
   },
   deps?: EnqueueSnapshotDeps,
 ): Promise<CloudRepoSnapshotRefreshResult> {
@@ -558,6 +572,7 @@ export async function enqueueRepoSnapshotForComputer(
       diskGb: computer.disk_gb,
       now: args.now,
       forceRefresh: args.forceRefresh,
+      forceRefreshMinIntervalMs: args.forceRefreshMinIntervalMs,
     },
     deps,
   );
@@ -770,6 +785,9 @@ export async function routeRepoSnapshots(
     const commitsBehind = typeof body.commitsBehind === "number" && Number.isFinite(body.commitsBehind) ? body.commitsBehind : 0;
     const lockfileChanged = body.lockfileChanged === true;
     const forceRefresh = lockfileChanged || commitsBehind >= SNAPSHOT_REFRESH_COMMIT_DRIFT;
+    if (!(await takeRequest(env, userId, "repo_snapshot_refresh", deps.now))) {
+      return fail("rate_limited", "Too many snapshot refreshes today. Try again tomorrow.", 429);
+    }
     const result = await enqueueRepoSnapshotForComputer(
       env,
       {
@@ -779,6 +797,7 @@ export async function routeRepoSnapshots(
         setupKey,
         now: deps.now,
         forceRefresh,
+        forceRefreshMinIntervalMs: SNAPSHOT_FORCE_REFRESH_MIN_INTERVAL_MS,
       },
       { provider: deps.provider, jobDeps: deps.jobDeps, waitUntil: deps.waitUntil },
     );

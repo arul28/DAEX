@@ -503,10 +503,14 @@ async function handleSeen(request: Request, env: GravityEnv, userId: string, now
   ).run();
   const account = await loadAccount(env, userId, now);
   if (!refreshed.meta?.changes) {
-    // Brand-new chat_id: bound distinct new chats for Free accounts atomically in a single D1 batch
-    // using `cloud_sponsored_days` (immune to consent-toggle clears, old-chat revisits, `launch:*`
-    // stand-ins, and concurrent races — and a rejected hourly/daily check never consumes the other cap).
-    if (accountRules(account) === "free" && !chatId.startsWith(LAUNCH_VIEWER_PREFIX)) {
+    // Brand-new chat_id: bound distinct new chats atomically in a single D1 batch using
+    // `cloud_sponsored_days` across all plans (immune to consent-toggle clears, old-chat
+    // revisits, `launch:*` stand-ins, and concurrent races — and prevents paid accounts from
+    // looping synthetic chatIds at 60/min to farm account-wide Free Models meter resets).
+    if (!chatId.startsWith(LAUNCH_VIEWER_PREFIX)) {
+      const isFree = accountRules(account) === "free";
+      const seenPerHour = isFree ? FREE_SEEN_CHATS_PER_HOUR : 60;
+      const seenPerDay = isFree ? FREE_SEEN_CHATS_PER_DAY : 150;
       const day = utcDay(now);
       const hourBucket = `fm_seen_chat_h${new Date(now).getUTCHours()}`;
       const [hourRes, , inserted] = await env.DB.batch([
@@ -518,7 +522,7 @@ async function handleSeen(request: Request, env: GravityEnv, userId: string, now
             and coalesce((select count from cloud_sponsored_days where day = ?1 and user_id = ?2 and kind = ?3), 0) < ?5
             and coalesce((select count from cloud_sponsored_days where day = ?1 and user_id = ?2 and kind = 'fm_seen_chat'), 0) < ?6
           on conflict (day, user_id, kind) do update set count = count + 1
-        `).bind(day, userId, hourBucket, chatId, FREE_SEEN_CHATS_PER_HOUR, FREE_SEEN_CHATS_PER_DAY),
+        `).bind(day, userId, hourBucket, chatId, seenPerHour, seenPerDay),
         env.DB.prepare(`
           insert into cloud_sponsored_days (day, user_id, kind, count)
           select ?1, ?2, 'fm_seen_chat', 1 where changes() > 0
@@ -542,20 +546,6 @@ async function handleSeen(request: Request, env: GravityEnv, userId: string, now
           return json({ ok: false });
         }
       }
-    } else {
-      // Written only while the answer is still yes, in the same statement: a no that lands meanwhile wins.
-      const looked = await env.DB.prepare(`
-        insert into cloud_free_model_viewers (user_id, chat_id, ip, ua, device_type, os, os_version, tracking, country, region, seen_at, datacenter)
-        select ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-        where exists (select 1 from cloud_free_model_consent where user_id = ? and ${FREE_YES_STORED_SQL})
-        on conflict (user_id, chat_id) do update set ip = excluded.ip, ua = excluded.ua, device_type = excluded.device_type,
-          os = excluded.os, os_version = excluded.os_version, tracking = excluded.tracking, country = excluded.country,
-          region = excluded.region, seen_at = excluded.seen_at, datacenter = excluded.datacenter
-      `).bind(
-        userId, chatId, ip, ua, device.type, device.os, device.osVersion ?? null, device.tracking ?? null, who.country, who.region, now, datacenter,
-        userId,
-      ).run();
-      if (!looked.meta?.changes) return json({ ok: false });
     }
   }
   // The GitHub rule is settled here too, so an account that never read its state is held before its first call.
@@ -812,7 +802,7 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
   /** Refreshes this chat's `last_at` while a long stream stays open so chat-scoped timed cards remain eligible. */
   const touchChat = (): void => {
     void keep(env.DB.prepare("update cloud_free_model_chats set last_at = max(last_at, ?) where user_id = ? and chat_id = ?")
-      .bind(Date.now(), userId, chatId).run().catch(() => undefined));
+      .bind(Date.now(), userId, chatId).run());
   };
   // Nothing more goes to Gravity or a provider for this call once the person says no, moves to where they must be
   // asked, or turns tracking off, however long an earlier answer took.

@@ -9243,6 +9243,8 @@ describe("ADE Cloud iPhone", () => {
     expect(calls.filter((call) => call === `POST /apps/${BUILD_APP}/builds`)).toHaveLength(0);
     await register(1);
     expect(calls.filter((call) => call === `POST /apps/${BUILD_APP}/builds`)).toHaveLength(1);
+    // An upload_id is single-use: replaying it never submits a second Revyl build.
+    expect((await register(1)).status).toBe(400);
     // A repeat install's lookup is never refused and writes no count.
     expect((await buildCall("build.app_version", { digest: digestOf(APP_UPLOADS_PER_DAY + 1) })).status).toBe(200);
     expect(harness.row("select count(*) as n from cloud_phone_app_uploads where user_id = ?", OWNER)).toEqual({ n: APP_UPLOADS_PER_DAY });
@@ -9250,7 +9252,7 @@ describe("ADE Cloud iPhone", () => {
     // day older than that goes with the next upload.
     clock += 24 * 60 * 60_000;
     expect((await upload(APP_UPLOADS_PER_DAY)).status).toBe(200);
-    await register(1);
+    await register(2);
     expect(calls.filter((call) => call === `POST /apps/${BUILD_APP}/builds`)).toHaveLength(2);
     clock += 24 * 60 * 60_000;
     expect((await upload(APP_UPLOADS_PER_DAY + 1)).status).toBe(200);

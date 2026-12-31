@@ -345,6 +345,8 @@ export type LaneShareInviteEmail = {
   giverLabel: string | null;
   /** ADE's own invite link. The only link in the email. */
   link: string;
+  /** Stable per-delivery idempotency key so retries never send duplicate emails. */
+  idempotencyKey?: string;
 };
 
 const INVITE_SENDER_FALLBACK = "A DAEX user";
@@ -394,7 +396,7 @@ function cleanNameWords(text: string): string {
     .join(" ");
 }
 
-export type DirectEmailOutcome = "sent" | "not_configured" | "failed";
+export type DirectEmailOutcome = "sent" | "not_configured" | "failed" | "refused";
 
 /**
  * A lane share invite to the address the giver typed. Returns what happened,
@@ -428,11 +430,12 @@ export async function sendLaneShareInviteEmail(env: CloudEmailEnv, invite: LaneS
         action: { label: "Open the invite", url: invite.link },
         footer: "DAEX lane share invite, sent because a DAEX user entered this address. Replies to this address aren't read.",
       }),
-    });
+    }, invite.idempotencyKey);
     if (!answer.ok) {
       logEmail("lane_share.email_refused", { status: answer.status, ...answer.refusal });
       // The giver types the address. A recipient validation refusal is not an outage.
-      if (!answer.quotaSpent && answer.status !== 400 && answer.status !== 422) emailDeliveryFailed("invite", deliveryCode(answer.status), false);
+      if (answer.quotaSpent || answer.status === 400 || answer.status === 409 || answer.status === 422) return "refused";
+      emailDeliveryFailed("invite", deliveryCode(answer.status), false);
       return "failed";
     }
     logEmail("lane_share.email_sent", { status: answer.status });

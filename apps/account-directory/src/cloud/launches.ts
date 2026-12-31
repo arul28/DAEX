@@ -1806,7 +1806,7 @@ export async function startServerLaunch(
     on conflict (launch_id) do update set state = 'making', kind = excluded.kind, size_id = excluded.size_id, auto_size = excluded.auto_size,
       project_origin = excluded.project_origin, lane_id = excluded.lane_id, lane_name = excluded.lane_name,
       request_json = excluded.request_json, join_salt = excluded.join_salt, join_hash = excluded.join_hash,
-      updated_at = excluded.updated_at, expires_at = excluded.expires_at,
+      created_at = excluded.created_at, updated_at = excluded.updated_at, expires_at = excluded.expires_at,
       continue_machine_key = excluded.continue_machine_key, continue_chat_id = excluded.continue_chat_id
     where cloud_launches.user_id = excluded.user_id and cloud_launches.state = 'draft'
   `).bind(
@@ -4577,8 +4577,8 @@ export async function expireCloudLaunches(env: CloudEnv, now = Date.now()): Prom
     .bind(now, EXPIRE_PER_TICK).all<Pick<LaunchRow, "launch_id" | "user_id">>()).results ?? [];
   if (rows.length === 0) return 0;
   const bucket = env.CLOUD_CHATS;
+  if (!bucket) return 0;
   for (const row of rows) {
-    if (!bucket) break;
     // Every page: parallel uploads can leave more than the 10 a launch takes, and this is their only cleanup.
     let cursor: string | undefined;
     do {

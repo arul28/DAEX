@@ -63,8 +63,10 @@ export async function handlePutFile(request: Request, env: CloudEnv, userId: str
   const bucket = env.CLOUD_CHATS;
   if (!bucket) return fail("unavailable", "DAEX Cloud can't keep files right now. Start without them.", 503);
   const declared = Number(request.headers.get("content-length") ?? NaN);
-  if (Number.isFinite(declared) && declared > CLOUD_LAUNCH_MAX_FILE_BYTES) return fileTooBig();
-  const reserve = Number.isFinite(declared) ? declared : CLOUD_LAUNCH_MAX_FILE_BYTES;
+  const validDeclared = Number.isInteger(declared);
+  if (validDeclared && declared <= 0) return fail("empty_file", "Empty files can't be attached.", 400);
+  if (validDeclared && declared > CLOUD_LAUNCH_MAX_FILE_BYTES) return fileTooBig();
+  const reserve = validDeclared ? declared : CLOUD_LAUNCH_MAX_FILE_BYTES;
   if (!await insertDraft(env, userId, launchId, reserve, now)) {
     const row = await env.DB.prepare("select user_id, state, expires_at from cloud_launches where launch_id = ?").bind(launchId)
       .first<Pick<LaunchRow, "user_id" | "state" | "expires_at">>();
@@ -90,6 +92,7 @@ export async function handlePutFile(request: Request, env: CloudEnv, userId: str
     }
     const read = await readBoundedBytes(request, reserve);
     if (!read.ok) return fileTooBig();
+    if (read.bytes.byteLength === 0) return fail("empty_file", "Empty files can't be attached.", 400);
     const contentType = shortString(request.headers.get("content-type"), 120) ?? "application/octet-stream";
     // A replacement writes only over the file it read, so two at once can't both give its bytes back.
     const put = await bucket.put(key, read.bytes, { httpMetadata: { contentType }, ...(previous ? { onlyIf: { etagMatches: previous.etag } } : {}) });
@@ -99,7 +102,9 @@ export async function handlePutFile(request: Request, env: CloudEnv, userId: str
     return json({ fileId, sizeBytes: stored }, 201);
   } finally {
     const delta = stored == null ? -reserve : stored - replaced - reserve;
-    await env.DB.prepare("update cloud_launches set draft_bytes = max(0, draft_bytes + ?) where launch_id = ?").bind(delta, launchId).run();
+    if (delta !== 0) {
+      await env.DB.prepare("update cloud_launches set draft_bytes = max(0, draft_bytes + ?) where launch_id = ?").bind(delta, launchId).run();
+    }
   }
 }
 
