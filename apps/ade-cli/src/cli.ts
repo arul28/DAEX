@@ -42100,6 +42100,11 @@ async function runServe(
     await machineDesktopHost.dispose().catch(() => undefined);
     // The dev stores' folder holds a copy of the vault: it goes with the brain.
     if (devAccountStoresDir) fs.rmSync(devAccountStoresDir, { recursive: true, force: true });
+    // Start worker cleanup alongside the other pools, before process.exit
+    // can discard a queued OpenCode tree kill.
+    const openCodeStopped = import("../../desktop/src/main/services/opencode/openCodeServer")
+      .then(({ shutdownOpenCodeServers }) => shutdownOpenCodeServers({ forExit: true }, headlessProjectLogger))
+      .catch(() => undefined);
     try {
       // Scope disposal ends chat sessions, but shared SDK workers and pooled
       // ACP servers outlive sessions on idle timers unless ended here.
@@ -42126,14 +42131,6 @@ async function runServe(
       // Best effort: workers also exit on their own once the IPC channel closes.
     }
     try {
-      // The shared OpenCode server outlives its last chat by an idle timer that
-      // dies with this process, so stop it here or it runs on as an orphan.
-      const { shutdownOpenCodeServers } = await import("../../desktop/src/main/services/opencode/openCodeServer");
-      shutdownOpenCodeServers({}, headlessProjectLogger);
-    } catch {
-      // Best effort: the next start's orphan recovery stops a server left behind.
-    }
-    try {
       const {
         defaultProductAnalyticsStateFile,
         peekSharedProductAnalyticsService,
@@ -42150,6 +42147,7 @@ async function runServe(
     clearSyncRuntimeRpcHandlerFactory?.();
     clearSyncRuntimeRpcHandlerFactory = null;
     clearMachineUpdateRemoteCommands();
+    await openCodeStopped;
   };
 
   const listen = async (

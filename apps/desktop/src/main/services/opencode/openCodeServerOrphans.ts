@@ -8,7 +8,7 @@ import {
   resolveAdeOpenCodeIsolationPaths,
   resolveAdeOpenCodeRuntimeRoot,
 } from "../../../shared/opencodeDataHome";
-import { execFileOffThread, offThreadSpawnEnabled } from "../shared/offThreadSpawn";
+import { execFileOffThread, OffThreadChild, offThreadSpawnEnabled, terminateOffThreadChildTree } from "../shared/offThreadSpawn";
 import { killWindowsProcessTreeAsync, windowsPowerShellCommand } from "../shared/processExecution";
 import {
   parseProcessRows,
@@ -386,7 +386,12 @@ export function isOpenCodeProcessAlive(pid: number): boolean {
   return openCodeProcesses.isProcessAlive(pid);
 }
 
-export function stopChildProcess(proc: ChildProcess): void {
+export function stopChildProcess(proc: ChildProcess | OffThreadChild): void {
+  if (proc instanceof OffThreadChild) {
+    // Queue the kill against this child even if spawn has not returned its PID yet.
+    terminateOffThreadChildTree(proc);
+    return;
+  }
   if ((proc.exitCode ?? null) !== null || (proc.signalCode ?? null) !== null) return;
   if (process.platform === "win32" && proc.pid) {
     // The tree kill first; follow with direct kill if still alive after taskkill settles.
@@ -498,7 +503,7 @@ function pickOpenCodeListenerPid(
   return (nonNode ?? matching[0]!).pid;
 }
 
-export function terminateOpenCodeServerProcesses(proc: ChildProcess, listenerPid: number | null): void {
+export function terminateOpenCodeServerProcesses(proc: ChildProcess | OffThreadChild, listenerPid: number | null): void {
   // Always let `stopChildProcess(proc)` handle `proc` (with full process-group
   // signaling and SIGKILL escalation). Only separately tear down `listenerPid`
   // when a wrapper spawned a distinct listener process and `proc` has not
