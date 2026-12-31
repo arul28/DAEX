@@ -37,6 +37,8 @@ const SIGNUP_BURST_WINDOW_MS = 60 * 60_000;
 /** Rapid sign-ups from one IP/prefix within 15 minutes that immediately auto-hold unverified accounts until GitHub is connected. */
 export const SIGNUP_BURST_HOLD_COUNT = 3;
 const SIGNUP_BURST_HOLD_WINDOW_MS = 15 * 60_000;
+/** Slow-drip sign-ups from one IP/prefix within 24 hours that also auto-hold unverified accounts until GitHub is connected. */
+export const SIGNUP_BURST_DAY_HOLD_COUNT = 6;
 /** Hashed sign-up addresses are kept this long: enough for the daily report and a week of looking back. */
 export const SIGNUP_IP_KEEP_DAYS = 7;
 const SIGNUP_IP_KEY_LABEL = "ade-cloud-signup-ip-hmac-v1";
@@ -147,39 +149,25 @@ export async function recordSignupIp(env: Pick<CloudEnv, "DB" | "CLOUD_CHAT_MAST
 }
 
 /**
- * True when this account was flagged as part of a same-IP/prefix sign-up burst (`>= 3` in 15 min
- * or `>= 5` in 60 min): checks the durable `cloud_signup_burst_holds` table (survives 7-day
- * `cloud_signup_ips` pruning) and falls back to the live `cloud_signup_ips` windows.
+ * True when this account was flagged as part of a same-IP/prefix sign-up burst (`>= 3` in 15 min,
+ * `>= 5` in 60 min, or `>= 6` in 24 h): checks the durable `cloud_signup_burst_holds` table
+ * (survives 7-day `cloud_signup_ips` pruning) and falls back to the exact same sliding-window
+ * rules over `cloud_signup_ips` so middle accounts of a burst are never missed.
  */
 export async function isSignupBurstAccount(env: CloudDb, userId: string): Promise<boolean> {
-  const row = await env.DB.prepare(`
-    select (
-      exists (select 1 from cloud_signup_burst_holds where user_id = ?1)
-      or exists (
-        select 1 from cloud_signup_ips mine
-        where mine.user_id = ?1
-          and (
-            (select count(*) from cloud_signup_ips other
-              where other.ip_hash = mine.ip_hash
-                and other.signed_up_at >= mine.signed_up_at - ?2
-                and other.signed_up_at <= mine.signed_up_at) >= ?3
-            or (select count(*) from cloud_signup_ips other
-              where other.ip_hash = mine.ip_hash
-                and other.signed_up_at >= mine.signed_up_at
-                and other.signed_up_at <= mine.signed_up_at + ?2) >= ?3
-            or (select count(*) from cloud_signup_ips other
-              where other.ip_hash = mine.ip_hash
-                and other.signed_up_at >= mine.signed_up_at - ?4
-                and other.signed_up_at <= mine.signed_up_at) >= ?5
-            or (select count(*) from cloud_signup_ips other
-              where other.ip_hash = mine.ip_hash
-                and other.signed_up_at >= mine.signed_up_at
-                and other.signed_up_at <= mine.signed_up_at + ?4) >= ?5
-          )
-      )
-    ) as burst
-  `).bind(userId, SIGNUP_BURST_HOLD_WINDOW_MS, SIGNUP_BURST_HOLD_COUNT, SIGNUP_BURST_WINDOW_MS, SIGNUP_BURST_PER_IP_HOUR).first<{ burst: number }>();
-  return row?.burst === 1;
+  const held = await env.DB.prepare("select 1 as one from cloud_signup_burst_holds where user_id = ?")
+    .bind(userId).first<{ one: number }>();
+  if (held?.one === 1) return true;
+  const mine = await env.DB.prepare("select ip_hash, signed_up_at from cloud_signup_ips where user_id = ?")
+    .bind(userId).first<{ ip_hash: string; signed_up_at: number }>();
+  if (!mine) return false;
+  const rows = await env.DB.prepare(
+    "select user_id, signed_up_at from cloud_signup_ips where ip_hash = ? and signed_up_at >= ? and signed_up_at <= ? order by signed_up_at",
+  ).bind(mine.ip_hash, mine.signed_up_at - DAY_MS, mine.signed_up_at + DAY_MS).all<{ user_id: string; signed_up_at: number }>();
+  const list = rows.results ?? [];
+  return qualifyingBurstMembers(list, mine.signed_up_at, SIGNUP_BURST_HOLD_WINDOW_MS, SIGNUP_BURST_HOLD_COUNT).length > 0
+    || qualifyingBurstMembers(list, mine.signed_up_at, SIGNUP_BURST_WINDOW_MS, SIGNUP_BURST_PER_IP_HOUR).length > 0
+    || qualifyingBurstMembers(list, mine.signed_up_at, DAY_MS, SIGNUP_BURST_DAY_HOLD_COUNT).length > 0;
 }
 
 /**
@@ -247,11 +235,12 @@ function qualifyingBurstMembers(
 
 /**
  * The owner's sign-up burst alert + automatic unverified hold (README, "ADE Cloud safety"): when
- * sign-ups from this hashed IP/prefix reach {@link SIGNUP_BURST_HOLD_COUNT} (3) in 15 minutes or
- * {@link SIGNUP_BURST_PER_IP_HOUR} (5) in 60 minutes around `signedUpAt`, all unverified Free
- * accounts in every qualifying window are durably held off DAEX Free Models and free credits until
- * they verify a 30+ day GitHub account (or add a card for Free Models / young GitHub). At
- * {@link SIGNUP_BURST_PER_IP_HOUR} in 60 minutes, one owner alert email goes out per hour. Never throws.
+ * sign-ups from this hashed IP/prefix reach {@link SIGNUP_BURST_HOLD_COUNT} (3) in 15 minutes,
+ * {@link SIGNUP_BURST_PER_IP_HOUR} (5) in 60 minutes, or {@link SIGNUP_BURST_DAY_HOLD_COUNT} (6)
+ * in 24 hours around `signedUpAt`, all unverified Free accounts in every qualifying window are
+ * durably held off DAEX Free Models and free credits until they verify a 30+ day GitHub account
+ * (or add a card for Free Models / young GitHub). At {@link SIGNUP_BURST_PER_IP_HOUR} in 60 minutes,
+ * one owner alert email goes out per hour. Never throws.
  */
 export async function alertSignupBurst(
   env: OwnerAlertEnv,
@@ -263,11 +252,12 @@ export async function alertSignupBurst(
   try {
     const rows = await env.DB.prepare(
       "select user_id, signed_up_at from cloud_signup_ips where ip_hash = ? and signed_up_at >= ? and signed_up_at <= ? order by signed_up_at",
-    ).bind(ipHash, signedUpAt - SIGNUP_BURST_WINDOW_MS, signedUpAt + SIGNUP_BURST_WINDOW_MS).all<{ user_id: string; signed_up_at: number }>();
+    ).bind(ipHash, signedUpAt - DAY_MS, signedUpAt + DAY_MS).all<{ user_id: string; signed_up_at: number }>();
     const list = rows.results ?? [];
     const rapidAccounts = qualifyingBurstMembers(list, signedUpAt, SIGNUP_BURST_HOLD_WINDOW_MS, SIGNUP_BURST_HOLD_COUNT);
     const hourAccounts = qualifyingBurstMembers(list, signedUpAt, SIGNUP_BURST_WINDOW_MS, SIGNUP_BURST_PER_IP_HOUR);
-    const heldAccounts = [...new Set([...rapidAccounts, ...hourAccounts])];
+    const dayAccounts = qualifyingBurstMembers(list, signedUpAt, DAY_MS, SIGNUP_BURST_DAY_HOLD_COUNT);
+    const heldAccounts = [...new Set([...rapidAccounts, ...hourAccounts, ...dayAccounts])];
     if (heldAccounts.length === 0) return;
     await holdBurstUnverifiedAccounts(env, heldAccounts, now);
     if (hourAccounts.length < SIGNUP_BURST_PER_IP_HOUR) return;

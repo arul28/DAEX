@@ -522,6 +522,29 @@ export function clientUa(request: Request, device: CloudSponsoredDevice): string
   return /Mozilla\//.test(header) ? header.slice(0, 512) : device.ua ?? (header ? header.slice(0, 512) : null);
 }
 
+/** Obvious CLI / HTTP-library UAs that no legitimate DAEX Desktop, Web, or iOS UI client ever sends. */
+const SCRIPTED_WIRE_UA = /(?:^got(?:\s|\/|\(|$)|\b(?:curl|wget|python-requests|python-httpx|python-urllib|aiohttp|go-http-client|scrapy|postmanruntime|insomnia|httpie|libwww-perl)\b|\b(?:axios|bun)\/)/i;
+/** Node's built-in undici fetch UA — sent by DAEX Desktop Electron main, which ALWAYS pairs it with an Electron/browser `device.ua`. */
+const NODE_WIRE_UA = /^(?:node|undici)(?:\/|\s|$)/i;
+/** Legitimate DAEX app / browser / iOS `device.ua` markers. */
+const REAL_APP_DEVICE_UA = /(?:Mozilla\/|Electron\/|(?:DAEX|ADE)(?:-iOS)?\/|CFNetwork|Darwin)/i;
+
+/**
+ * Returns a short refusal tag when a human-UI ad/viewer/proof request looks like a raw script
+ * scraper (`curl`, `python`, `axios`, or bare `node`/`undici` without a real app `device.ua`),
+ * or `null` for legitimate Desktop, Web, and iOS clients.
+ */
+export function isScriptedAdClient(request: Request, device?: CloudSponsoredDevice | null): string | null {
+  const wireUa = request.headers.get("user-agent")?.trim() ?? "";
+  if (wireUa && SCRIPTED_WIRE_UA.test(wireUa)) return "script_wire_ua";
+  if (device) {
+    const devUa = device.ua?.trim() ?? "";
+    if (devUa && (SCRIPTED_WIRE_UA.test(devUa) || NODE_WIRE_UA.test(devUa))) return "script_device_ua";
+    if (wireUa && NODE_WIRE_UA.test(wireUa) && (!devUa || !REAL_APP_DEVICE_UA.test(devUa))) return "node_missing_device_ua";
+  }
+  return null;
+}
+
 /** Gravity's stable id for the account: never the account id itself. */
 export const gravityUserId = async (userId: string): Promise<string> => `ade_${(await sha256Hex(`ade.gravity.user\0${userId}`)).slice(0, 32)}`;
 /** Gravity's session for one chat, the same for ads and the Index. */
@@ -882,6 +905,11 @@ async function handleSeen(request: Request, env: GravityEnv, userId: string, now
   if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
   const device = readDevice(body.device);
   if (!device) return badRequest("Say which device this is.");
+  const scripted = isScriptedAdClient(request, device);
+  if (scripted) {
+    logCloud("cloud.scripted_ad_request_refused", { userId, route: "sponsored_seen", reason: scripted });
+    return json({ ok: false });
+  }
   const account = await loadAccount(env, userId, now);
   const who = sponsoredRequester(request);
   const country = who.country;
@@ -1129,6 +1157,11 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
   if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
   if (!chatId || !ROW_ID.test(chatId) || !turnId || !ROW_ID.test(turnId) || !device) return badRequest("Name the chat, its reply and the device.");
   const none = (reason: CloudSponsoredNoAdReason, more: Omit<CloudSponsoredAdAnswer, "ad" | "reason"> = {}) => json({ ad: null, reason, ...more } satisfies CloudSponsoredAdAnswer);
+  const scripted = isScriptedAdClient(request, device);
+  if (scripted) {
+    logCloud("cloud.scripted_ad_request_refused", { userId, route: "sponsored_ad", reason: scripted });
+    return none("no_fill");
+  }
   // A turn id under a prefix of the rows this server writes itself (`ask:`, `fmr:`, `msg:`, `prefetch:`, `sidebar:`, the rest):
   // no card, nothing counted, on every ask and whatever the settings, so no reply's proof is read as one of them.
   if (isServerRowId(turnId) || turnId.toLowerCase().startsWith("prefetch:") || turnId.toLowerCase().startsWith(SIDEBAR_KEY_PREFIX)) return none("no_fill");

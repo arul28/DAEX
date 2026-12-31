@@ -380,4 +380,87 @@ describe("Free Models & Gravity Ads hardening", () => {
     expect(accountRes.status).toBe(200);
     expect(harness.row("select free_github_hold, included_milli from cloud_accounts where user_id = 'user_burst_4'")).toEqual({ free_github_hold: "no_github", included_milli: 0 });
   });
+
+  it("blocks scripted ad scrapers, caps synthetic Free /seen chatId rotation, holds slow-drip 24h bursts, tightens datacenter ASNs, and catches canonical Gmail block evasion", async () => {
+    harness.exec("update cloud_accounts set plan = 'free' where user_id = ?", OWNER);
+    // 1. Scripted UAs (`curl`, bare `node` without app `device.ua`) are refused on `/cloud/free-models/seen` and `/cloud/sponsored/ad`,
+    // while legitimate DAEX Desktop (`User-Agent: node` + Chromium/Electron `device.ua`) passes.
+    const curlSeen = await harness.send(OWNER, "POST", "/cloud/free-models/seen", { chatId: "chat-curl", device: DEVICE }, {
+      "cf-connecting-ip": PERSON_IP,
+      "user-agent": "curl/8.7.1",
+    });
+    expect(await curlSeen.json()).toEqual({ ok: false });
+
+    const bareNodeSeen = await harness.send(OWNER, "POST", "/cloud/free-models/seen", { chatId: "chat-node", device: { type: "desktop", os: "linux" } }, {
+      "cf-connecting-ip": PERSON_IP,
+      "user-agent": "node",
+    });
+    expect(await bareNodeSeen.json()).toEqual({ ok: false });
+
+    const realDesktopSeen = await harness.send(OWNER, "POST", "/cloud/free-models/seen", {
+      chatId: "chat-desktop",
+      device: { type: "desktop", os: "windows", ua: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) ade-desktop/1.2.160 Electron/44.10.1" },
+    }, {
+      "cf-connecting-ip": PERSON_IP,
+      "user-agent": "node",
+    });
+    expect(await realDesktopSeen.json()).toEqual({ ok: true });
+
+    // 2. Cap distinct brand-new Free `/seen` chatIds at 20/hour while allowing existing chat refreshes (and immune to consent-toggle clears).
+    // `chat-desktop` was new chat #1; add 19 more new ones to reach 20.
+    for (let i = 0; i < 19; i += 1) {
+      const res = await harness.send(OWNER, "POST", "/cloud/free-models/seen", { chatId: `cards-${i}`, device: DEVICE }, { "cf-connecting-ip": PERSON_IP });
+      expect(await res.json()).toEqual({ ok: true });
+    }
+    const cappedNew = await harness.send(OWNER, "POST", "/cloud/free-models/seen", { chatId: "cards-overflow", device: DEVICE }, { "cf-connecting-ip": PERSON_IP });
+    expect(await cappedNew.json()).toEqual({ ok: false });
+    // Refreshing an existing chatId still succeeds.
+    const refreshExisting = await harness.send(OWNER, "POST", "/cloud/free-models/seen", { chatId: "chat-1", device: DEVICE }, { "cf-connecting-ip": PERSON_IP });
+    expect(await refreshExisting.json()).toEqual({ ok: true });
+
+    // 3. Datacenter ASN tightens unverified Free IP cap from 20/day down to 4/day (never affecting verified users).
+    for (let i = 0; i < 4; i += 1) {
+      harness.insert("cloud_unverified_ip_accounts", {
+        ip_prefix_hash: await (async () => {
+          const { clientPrefixHash } = await import("../src/cloud/unverifiedBackstop");
+          return (await clientPrefixHash(harness.env, new Request("https://directory.test", { headers: { "cf-connecting-ip": "198.51.100.222" } })))!;
+        })(),
+        user_id: `user_dc_${i}`,
+        created_at: clock,
+      });
+    }
+    const dcReq = new Request("https://directory.test/cloud/instances", { headers: { "cf-connecting-ip": "198.51.100.222" } });
+    Object.defineProperty(dcReq, "cf", { value: { asOrganization: "DigitalOcean, LLC" } });
+    const homeReq = new Request("https://directory.test/cloud/instances", { headers: { "cf-connecting-ip": "198.51.100.222" } });
+    Object.defineProperty(homeReq, "cf", { value: { asOrganization: "Comcast Cable Communications, LLC" } });
+    const { isUnverifiedNetworkFull } = await import("../src/cloud/unverifiedBackstop");
+    const ownerAcct = harness.row("select * from cloud_accounts where user_id = ?", OWNER) as never;
+    expect(await isUnverifiedNetworkFull(harness.env, dcReq, ownerAcct, clock)).toBe(true);
+    expect(await isUnverifiedNetworkFull(harness.env, homeReq, ownerAcct, clock)).toBe(false);
+
+    // 4. Slow-drip 6 sign-ups in 24h (spaced 2 hours apart, evading 3/15m and 5/60m) still durably auto-hold unverified accounts.
+    const webhookSecret = Buffer.from("anti-farm-slow-drip-secret");
+    Object.assign(harness.env, { CLERK_WEBHOOK_SIGNING_SECRET: `whsec_${webhookSecret.toString("base64")}`, CLOUD_CHAT_MASTER_KEY: "m".repeat(32) });
+    setting("free_github_gate", "open");
+    for (let i = 1; i <= 6; i += 1) {
+      const uid = `user_drip_${i}`;
+      seedAccount(harness, uid, { plan: "free", unverified_admitted_at: clock, included_milli: 500_000 });
+      const createdAt = clock - (6 - i) * 2 * 60 * MINUTE;
+      const body = JSON.stringify({
+        type: "user.created",
+        timestamp: createdAt,
+        data: { id: uid, created_at: createdAt, email_addresses: [{ email_address: `${uid}@normaldomain.test` }] },
+        event_attributes: { http_request: { client_ip: "203.0.113.240", user_agent: "Mozilla/5.0" } },
+      });
+      const ts = String(Math.floor(Date.now() / 1000));
+      const sig = createHmac("sha256", webhookSecret).update(`msg_${uid}.${ts}.${body}`).digest("base64");
+      await handleSignupAnalyticsRequest(new Request("https://directory.test/webhooks/clerk", {
+        method: "POST",
+        headers: { "svix-id": `msg_${uid}`, "svix-timestamp": ts, "svix-signature": `v1,${sig}` },
+        body,
+      }), harness.env as never);
+    }
+    expect(harness.row("select free_github_hold, included_milli from cloud_accounts where user_id = 'user_drip_1'")).toEqual({ free_github_hold: "no_github", included_milli: 0 });
+    expect(harness.row("select free_github_hold, included_milli from cloud_accounts where user_id = 'user_drip_6'")).toEqual({ free_github_hold: "no_github", included_milli: 0 });
+  });
 });

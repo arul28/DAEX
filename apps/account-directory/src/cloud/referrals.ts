@@ -19,11 +19,12 @@ import {
 import { readClerkUser } from "./email";
 import { UNREADABLE_REQUEST_MESSAGE, fail, json, readJson } from "./http";
 import { isCloudBlocked } from "./blocks";
+import { isUnverifiedFreeAccount } from "./freePlanGithub";
 import { SHOWN_CREDIT_MILLI } from "./plans";
 import { pricingV3Mode } from "./sponsoredSwitch";
 import { AGE_UNKNOWN_MESSAGE, computerPaidAnother, openPromoCode, payPromoQuietly, promoUseOf, promoUsedMessage, readPromoUse, redeemPromoCode } from "./promoCodes";
 import { checkDeviceRateLimit } from "../deviceAuthorization";
-import { GRANT_LANDED_SQL, loadAccount, logCloud, readableAccountCreatedAt, reportCloudFailure, type AccountRow, type CloudEnv } from "./store";
+import { GRANT_LANDED_SQL, accountRules, loadAccount, logCloud, readableAccountCreatedAt, reportCloudFailure, type AccountRow, type CloudEnv } from "./store";
 
 /**
  * The referral program (README, "Referrals and the free plan"), and the one
@@ -287,11 +288,23 @@ export async function rewardReferralIfDue(env: CloudEnv, friendId: string, ctx: 
   // A deleted referrer's rows are re-keyed (`accountDeletion.ts`): the friend is still paid, the referrer isn't.
   const referrerGone = referrerId.startsWith(CLOUD_DELETED_ACCOUNT_PREFIX);
   const [friend] = await Promise.all([loadAccount(env, friendId, ctx.now), referrerGone ? null : loadAccount(env, referrerId, ctx.now)]);
+  // Burst-held or GitHub-held Free accounts keep the referral pending until verified (or upgraded).
+  if (accountRules(friend) === "free" && friend.free_github_hold != null) return "none";
   const shared = await env.DB.prepare(`
     select 1 as shared from cloud_account_computers f
     join cloud_account_computers r on r.computer_hash = f.computer_hash
     where f.user_id = ? and r.user_id = ? limit 1
   `).bind(friendId, referrerId).first();
+  const sameSignupNetwork = !shared && !referrerGone && await isUnverifiedFreeAccount(env, friend)
+    ? await env.DB.prepare(`
+        select 1 as shared from cloud_signup_ips f
+        join cloud_signup_ips r on r.ip_hash = f.ip_hash
+        where f.user_id = ? and r.user_id = ? limit 1
+      `).bind(friendId, referrerId).first()
+    : null;
+  // Unverified friends sharing the referrer's sign-up network wait in `pending` until they verify
+  // GitHub, add a card, or upgrade (stops web-only self-referral farms without punishing roommates).
+  if (sameSignupNetwork) return "none";
   const refusal = friend.free_refused_at != null ? "friend_computer_used" : shared ? "same_computer" : null;
   if (refusal) {
     const result = await env.DB.prepare("update cloud_referrals set state = 'refused', reason = ?, decided_at = ? where friend_user_id = ? and state = 'pending'")
