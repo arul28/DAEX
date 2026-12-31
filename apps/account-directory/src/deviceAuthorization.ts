@@ -18,10 +18,49 @@ const DEVICE_PREVIEW_RATE_LIMIT_MAX_ATTEMPTS = 120;
 const DEVICE_TOKEN_RATE_LIMIT_MAX_ATTEMPTS = 1_200;
 const MAX_TRACKED_PREVIEW_IPS = 4_096;
 const deviceInIsolateRateByIp = new Map<string, { windowStart: number; count: number }>();
+const deviceAppPreviewRateByUser = new Map<string, { windowStart: number; count: number }>();
 
-/** Test hook: clear in-isolate `GET /device` preview and `POST /device/token` IP rate limits. */
+/** Test hook: clear in-isolate `GET /device`, `POST /device/token`, and `GET /device/approve` rate limits. */
 export function resetDevicePreviewRateLimitsForTests(): void {
   deviceInIsolateRateByIp.clear();
+  deviceAppPreviewRateByUser.clear();
+}
+
+function admitInIsolateBucket(
+  store: Map<string, { windowStart: number; count: number }>,
+  key: string,
+  maxAttempts: number,
+  now: number,
+): boolean {
+  let entry = store.get(key);
+  if (!entry || now < entry.windowStart || now - entry.windowStart >= DEVICE_RATE_LIMIT_WINDOW_MS) {
+    if (entry) store.delete(key);
+    if (store.size >= MAX_TRACKED_PREVIEW_IPS) {
+      for (const [k, existing] of store) {
+        if (now < existing.windowStart || now - existing.windowStart >= DEVICE_RATE_LIMIT_WINDOW_MS) {
+          store.delete(k);
+        }
+      }
+      if (store.size >= MAX_TRACKED_PREVIEW_IPS) {
+        const oldest = store.keys().next();
+        if (!oldest.done) store.delete(oldest.value);
+      }
+    }
+    entry = { windowStart: now, count: 0 };
+    store.set(key, entry);
+  }
+  if (entry.count >= maxAttempts) return false;
+  entry.count += 1;
+  return true;
+}
+
+export function admitDeviceInIsolateByKey(
+  bucket: "app_preview",
+  rawKey: string,
+  maxAttempts: number,
+  now: number,
+): boolean {
+  return admitInIsolateBucket(deviceAppPreviewRateByUser, `${bucket}:${rawKey}`, maxAttempts, now);
 }
 
 function admitDeviceInIsolateByIp(
@@ -32,27 +71,7 @@ function admitDeviceInIsolateByIp(
 ): boolean {
   const rawIp = request.headers.get("cf-connecting-ip")?.trim();
   if (!rawIp) return true;
-  const key = `${bucket}:${quotaAddress(rawIp)}`;
-  let entry = deviceInIsolateRateByIp.get(key);
-  if (!entry || now < entry.windowStart || now - entry.windowStart >= DEVICE_RATE_LIMIT_WINDOW_MS) {
-    if (entry) deviceInIsolateRateByIp.delete(key);
-    if (deviceInIsolateRateByIp.size >= MAX_TRACKED_PREVIEW_IPS) {
-      for (const [k, existing] of deviceInIsolateRateByIp) {
-        if (now < existing.windowStart || now - existing.windowStart >= DEVICE_RATE_LIMIT_WINDOW_MS) {
-          deviceInIsolateRateByIp.delete(k);
-        }
-      }
-      if (deviceInIsolateRateByIp.size >= MAX_TRACKED_PREVIEW_IPS) {
-        const oldest = deviceInIsolateRateByIp.keys().next();
-        if (!oldest.done) deviceInIsolateRateByIp.delete(oldest.value);
-      }
-    }
-    entry = { windowStart: now, count: 0 };
-    deviceInIsolateRateByIp.set(key, entry);
-  }
-  if (entry.count >= maxAttempts) return false;
-  entry.count += 1;
-  return true;
+  return admitInIsolateBucket(deviceInIsolateRateByIp, `${bucket}:${quotaAddress(rawIp)}`, maxAttempts, now);
 }
 const DEVICE_AUTHORIZATION_RETENTION_MS = 60 * 60_000;
 // The same 32 characters are spelled out in `apps/web/api/device.ts` (the

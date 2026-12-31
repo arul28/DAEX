@@ -666,6 +666,10 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
       ? ADE_FREE_MODELS_IPHONE_TRACKING_REFUSAL
       : "DAEX couldn't read your account's email when you turned on DAEX Free Models. Turn them off and on again in DAEX.");
   }
+  const day = utcDay(now);
+  // The minute's limits wait, they don't fail the turn: a 429 OpenCode waits out until the window frees.
+  // Checked before paused/slowed throttle writes so paused accounts cannot hammer `serveCards()` unboundedly.
+  if (!(await takeRequest(env, userId, "free_models", now))) return untilNextMinute(refuse("free_models_limit", ACCOUNT_MINUTE_MESSAGE, 429, { scope: "account_minute" }), now);
   // The refused reply still asks for its ad, and that request is what lifts the pause: the chat must
   // read as one these models serve today (`freeModelAdGate`), a new chat's first reply included, and
   // an old one whose last call was more than a day ago too.
@@ -695,9 +699,6 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
           : refuse("free_models_no_cards", SLOWED_MESSAGE, 429, { scope: "slowed" }))
       : refuse("free_models_not_watched", BACKGROUND_SLOWED_MESSAGE, 429, { scope: "slowed" }), now);
   }
-  const day = utcDay(now);
-  // The minute's limits wait, they don't fail the turn: a 429 OpenCode waits out until the window frees.
-  if (!(await takeRequest(env, userId, "free_models", now))) return untilNextMinute(refuse("free_models_limit", ACCOUNT_MINUTE_MESSAGE, 429, { scope: "account_minute" }), now);
   const read = await readBoundedBody(request, MAX_REQUEST_BYTES).catch(() => null);
   if (!read) return refuse("free_models_unavailable", UNREADABLE_REQUEST_MESSAGE, 400);
   if (!read.ok) return refuse("free_models_too_large");

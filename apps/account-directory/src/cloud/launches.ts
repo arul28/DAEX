@@ -1361,12 +1361,6 @@ async function handleStart(request: Request, env: CloudEnv, userId: string, deps
   if (typeof project?.accountProjectId === "string") parsed.project.accountProjectId = project.accountProjectId.trim();
   // The Mac exists only for an account the switch reaches: anyone else hears the plain size refusal.
   if (parsed.os === "mac" && !await macReaches(env, userId)) return badRequest("That size isn't one DAEX Cloud offers.");
-  // A person's chat on an ADE Free Model: the launch says they watch it until the chat reports itself (`freeModels.ts`).
-  if (parsed.chat && isAdeFreeModelId(parsed.chat.modelId) && (!parsed.madeBy || parsed.madeBy.kind === "person")) {
-    await noteFreeModelLaunch(env, userId, request, parsed.launchId, deps.now).catch((error: unknown) => {
-      reportCloudFailure("cloud.free_models.launch_note_failed", { message: error instanceof Error ? error.message : "unknown" });
-    });
-  }
   const retry = body.retry === true;
   let restarted = false;
   if (retry) {
@@ -1683,14 +1677,7 @@ export async function startServerLaunch(
   }
   // A Retry of a chat the person moved to a free model: the request the record holds is what runs.
   if ((options.restarted || options.retry) && existing) {
-    const kept = keepSelectedLaunchRoute(existing, parsed);
-    // The person watches the DAEX Free Model the Retry starts (`freeModels.ts`): its first note may be too old to claim.
-    if (kept !== parsed && isAdeFreeModelId(kept.chat?.modelId) && options.request && (!parsed.madeBy || parsed.madeBy.kind === "person")) {
-      await noteFreeModelLaunch(env, userId, options.request, launchId, now).catch((error: unknown) => {
-        reportCloudFailure("cloud.free_models.launch_note_failed", { message: error instanceof Error ? error.message : "unknown" });
-      });
-    }
-    parsed = kept;
+    parsed = keepSelectedLaunchRoute(existing, parsed);
   }
   // The id finds a computer in the shared provider list, so it can only ever be one account's.
   if (existing && existing.user_id !== userId) return badRequest("That launch id can't be used.");
@@ -2072,6 +2059,13 @@ export async function startServerLaunch(
   const after = (await readLaunch(env, launchId))!;
   // A cancel landed while the computer was being made: it goes now.
   if (after.state === "cancelled" && after.instance_id) await deleteLaunchComputer(env, deps.provider, after, deps.now, CANCEL_DELETE, { owe: true });
+  // A person's chat on a DAEX Free Model: only record the stand-in launch viewer after the launch
+  // passed all validation, rate/network/GitHub gates, and created (or replayed) its cloud computer.
+  if (after.state !== "cancelled" && after.state !== "failed" && parsed.chat && isAdeFreeModelId(parsed.chat.modelId) && person && options.request) {
+    await noteFreeModelLaunch(env, userId, options.request, launchId, now).catch((error: unknown) => {
+      reportCloudFailure("cloud.free_models.launch_note_failed", { message: error instanceof Error ? error.message : "unknown" });
+    });
+  }
   // `createMs`: the provider's create alone (Lane 5's per-repository snapshots measure against it); `msSinceStart`: since the launch began.
   logCloud("cloud.launch_started", {
     userId,
@@ -3929,6 +3923,14 @@ export async function routeLaunches(request: Request, path: string, env: CloudEn
           await linkAdoptedLaunchStatement(env, current.launch_id, adoptedInstance, deps.now).run();
         }
         current = (await ownLaunch(env, userId, launchId)) ?? current;
+        if (adoptedInstance && current.state !== "cancelled" && current.state !== "failed") {
+          const adoptedReq = parseJsonColumn<CloudServerLaunchRequest | null>(current.request_json, null, { launchId: current.launch_id, column: "request_json" });
+          if (adoptedReq?.chat && isAdeFreeModelId(adoptedReq.chat.modelId) && (!adoptedReq.madeBy || adoptedReq.madeBy.kind === "person")) {
+            await noteFreeModelLaunch(env as Parameters<typeof noteFreeModelLaunch>[0], userId, request, current.launch_id, deps.now).catch((error: unknown) => {
+              reportCloudFailure("cloud.free_models.launch_note_failed", { message: error instanceof Error ? error.message : "unknown" });
+            });
+          }
+        }
       }
       const record = recordOf(current, deps.now);
       if (record.request && url.searchParams.get(CLOUD_CONNECTION_FEATURE) !== "1"

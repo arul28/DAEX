@@ -577,6 +577,8 @@ const REQUESTS_PER_MINUTE = {
   referral_redeem: 10,
   /** Timed wake writes (`PUT`/`DELETE /cloud/wake`) before provider ownership checks. */
   cloud_wake: 60,
+  /** Launch start writes (`POST /cloud/launches`) ahead of launch validation and hourly launch caps. */
+  launch_write: 60,
   /** Per-computer reads/brain telemetry callbacks and user-triggered Agent37 actions (`routes.ts` `routeInstance`). */
   instance_read: 300,
   instance_action: 60,
