@@ -110,6 +110,12 @@ struct CloudSponsoredState: Decodable, Equatable {
 /// sponsored cards in the chats that use them, on any plan and any machine. The
 /// account server decides; the phone shows the answer. Absent from the account
 /// while the server's switch or key is off: nothing of them shows.
+/// A non-lock Free Models hold from the server (`no_ads`, `no_ads_slowed`, `network`).
+struct CloudFreeModelsHold: Decodable, Equatable {
+  let reason: String
+  let sentence: String
+}
+
 struct CloudFreeModelsState: Decodable, Equatable {
   /// The ADE model ids the account may pick (`opencode/ade-free/<alias>`).
   let modelIds: [String]
@@ -127,6 +133,8 @@ struct CloudFreeModelsState: Decodable, Equatable {
   /// The Free plan's GitHub rule holds them (`CloudFreeModelsLock`): the rows
   /// stay listed, shown locked, and none is picked. Nil: unlocked.
   let locked: CloudFreeModelsLock?
+  /// Non-lock hold: ad-fill pause/slowdown or crowded unverified network.
+  let hold: CloudFreeModelsHold?
   /// Slowed in the background or slowed/paused without card requests.
   let throttle: String?
   /// What is left of the day's allowance. Nil from a server that doesn't send it.
@@ -138,6 +146,7 @@ struct CloudFreeModelsState: Decodable, Equatable {
   init(
     modelIds: [String], available: Bool, reason: String? = nil, consent: String? = nil,
     format: CloudSponsoredFormat = .belowReply, test: Bool = false, locked: CloudFreeModelsLock? = nil,
+    hold: CloudFreeModelsHold? = nil,
     throttle: String? = nil, usage: CloudFreeModelsUsage? = nil, noBarModelIds: [String]? = nil,
     upgradeModelIds: [String]? = nil, throttleReason: String? = nil
   ) {
@@ -148,6 +157,7 @@ struct CloudFreeModelsState: Decodable, Equatable {
     self.format = format
     self.test = test
     self.locked = locked
+    self.hold = hold
     self.throttle = throttle
     self.usage = usage
     self.noBarModelIds = noBarModelIds
@@ -155,7 +165,7 @@ struct CloudFreeModelsState: Decodable, Equatable {
     self.throttleReason = throttleReason
   }
 
-  private enum CodingKeys: String, CodingKey { case modelIds, available, reason, consent, format, test, locked, throttle, usage, noBarModelIds, upgradeModelIds, throttleReason }
+  private enum CodingKeys: String, CodingKey { case modelIds, available, reason, consent, format, test, locked, hold, throttle, usage, noBarModelIds, upgradeModelIds, throttleReason }
 
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -167,6 +177,7 @@ struct CloudFreeModelsState: Decodable, Equatable {
     format = c.lenient(String.self, forKey: .format).flatMap(CloudSponsoredFormat.init(rawValue:)) ?? .belowReply
     test = c.lenient(Bool.self, forKey: .test) ?? false
     locked = c.lenient(CloudFreeModelsLock.self, forKey: .locked)
+    hold = c.lenient(CloudFreeModelsHold.self, forKey: .hold)
     let throttleRaw = c.lenient(String.self, forKey: .throttle)
     throttle = throttleRaw == Self.slowed || throttleRaw == Self.paused ? throttleRaw : nil
     usage = c.lenient(CloudFreeModelsUsage.self, forKey: .usage)
@@ -213,7 +224,7 @@ struct CloudFreeModelsState: Decodable, Equatable {
     let listedIds = workListedAdeFreeModelIds(modelIds, version: version, current: current)
     return CloudFreeModelsState(
       modelIds: listedIds,
-      available: available, reason: reason, consent: consent, format: format, test: test, locked: locked, throttle: throttle,
+      available: available, reason: reason, consent: consent, format: format, test: test, locked: locked, hold: hold, throttle: throttle,
       noBarModelIds: noBarModelIds?.filter { listedIds.contains($0) },
       upgradeModelIds: upgradeModelIds.map { workListedAdeFreeModelIds($0, version: version, current: nil) },
       throttleReason: throttleReason
@@ -1162,7 +1173,9 @@ final class CloudSponsoredStore: ObservableObject {
         return
       }
       guard resets == resetCount else { return }
-      if pausedRecovery, AccountCloudStore.shared.account?.freeModels?.throttle != nil {
+      if pausedRecovery,
+         let freeModels = AccountCloudStore.shared.account?.freeModels,
+         freeModels.throttle != nil || freeModels.hold != nil {
         SyncMenuSafePublisher.shared.service.refreshCloudServerIfStale(force: true)
       }
     }

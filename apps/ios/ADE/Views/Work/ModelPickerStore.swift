@@ -140,6 +140,9 @@ final class ModelPickerStore: ObservableObject {
         // The account's list is full: these can't land, so don't send them again.
         UserDefaults.standard.set(true, forKey: key)
         return nil
+      } catch AccountModelFavoritesClient.FavoritesError.blocked {
+        // Temporarily blocked: keep migration unmarked so it retries once unblocked.
+        return nil
       } catch {
         return nil
       }
@@ -161,6 +164,10 @@ final class ModelPickerStore: ObservableObject {
       // The account can't take it (the list is full): show its list.
       CrashReporting.breadcrumb("model-picker", message: "favorite refused by the account")
       return try? await accountFavorites.fetch()
+    } catch AccountModelFavoritesClient.FavoritesError.blocked {
+      // Account blocked from syncing favorites: record expected breadcrumb and roll back cleanly.
+      CrashReporting.breadcrumb("model-picker", message: "favorite change blocked by account")
+      return nil
     } catch AccountModelFavoritesClient.FavoritesError.stale {
       // Another account now: nothing was saved; its list comes with the next read.
       return nil

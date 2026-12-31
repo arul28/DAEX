@@ -252,7 +252,19 @@ enum CrashReporting {
         context["category"] = "no_answer"
       }
       context["code"] = change.code
-      expected = change.status == nil || change.code == "verification_required"
+      let expectedCodes: Set<String> = [
+        "verification_required",
+        "unverified_ip_rate_limited",
+        "account_blocked",
+        "rate_limited",
+        "hosted_daily_limit",
+        "hosted_storage_quota_exceeded",
+        "too_many_projects",
+        "free_plan_refused",
+        "github_required",
+        "free_github_hold",
+      ]
+      expected = change.status == nil || change.code.map(expectedCodes.contains) == true
     } else if let copy = error as? PhoneCopyFailure {
       context["category"] = copy.isRefusal ? "refused" : "copy_stopped"
       expected = copy.isRefusal

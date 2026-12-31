@@ -19,6 +19,8 @@ struct AccountModelFavoritesClient {
     case stale
     /// The account refused the change (the list is full): sending it again can't land.
     case refused
+    /// The account is blocked from syncing favorites right now.
+    case blocked
     case server(Int)
     /// No answer, an unreadable one, or a sign-in token that would not refresh. Try again later.
     case transport
@@ -92,7 +94,9 @@ struct AccountModelFavoritesClient {
       return decoded.favorites
     case 403 where Self.errorCode(data) == "account_changed":
       throw FavoritesError.stale
-    case 401, 403:
+    case 403:
+      throw FavoritesError.blocked
+    case 401:
       // Still signed in on this phone: the token would not refresh. Try again later.
       throw FavoritesError.transport
     case 404:
