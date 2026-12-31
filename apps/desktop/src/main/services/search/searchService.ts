@@ -899,9 +899,10 @@ export function createSearchService(deps: SearchServiceDeps) {
       const chatPath = await chatTranscriptPathFor(session);
       const hasChatSource = knownChat || chatPath !== null;
       if (isInvalidated() || chat !== hasChatSource) return;
-      const filePath = chat ? chatPath : await terminalTranscriptPathFor(session);
-      if (isInvalidated()) return;
       const baseLink = sessionDeepLink(session, await envelopeForLane(session.laneId), linkOwnershipNow());
+      if (isInvalidated()) return;
+      // Compression can replace a terminal log with its gzip archive during the link lookup.
+      const filePath = chat ? chatPath : await terminalTranscriptPathFor(session);
       if (isInvalidated()) return;
       const sourceId = `${chat ? "chat" : "term"}:${sessionId}`;
       const kind = chat || isAgentCli(session) ? "chat" : "terminal";
