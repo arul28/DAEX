@@ -301,6 +301,7 @@ import { askAdeFreeModelsUnlock } from "../shared/ModelPicker/AdeFreeModelsUnloc
 import { connectGithubForCloud } from "../../lib/githubConnect";
 import { refreshCloudAccount, useCloudAccount } from "../../state/cloudAccountStore";
 import { useCloudFreeUnlock } from "../settings/cloudDashboard/CloudFreeGithubNotice";
+import { formatCloudFreeGithubDay } from "../../../shared/adeCloud";
 import { classifyProviderFailure, foldTurnFailureRows } from "./turnFailureRows";
 import {
   isUsageLimitTurn,
@@ -5227,7 +5228,7 @@ function renderEvent(
     // Ads are off for the account: the way on is turning them on for this message, or a model without ads.
     const adsOff = freeModelsRefusal === "consent";
     const switchFreeModel = options?.onSwitchFreeModel
-      ? () => options.onSwitchFreeModel!({ withoutDaex: daexDayUsed || adsOff })
+      ? () => options.onSwitchFreeModel!({ withoutDaex: daexDayUsed || adsOff || freeModelsRefusal === "too_large" })
       : options?.onChooseProviderFailureModel;
     const selectFreeModel = options?.onSwitchFreeModel
       ? (modelId: string) => options.onSwitchFreeModel!({ modelId })
@@ -5267,7 +5268,7 @@ function renderEvent(
     const switchModel: TurnFailureAction[] = options?.onChooseProviderFailureModel
       ? [{ label: "Switch model", onClick: options.onChooseProviderFailureModel }]
       : [];
-    if (freeModelsRefusal === "locked" || freeModelsRefusal === "connect_github") {
+    if (freeModelsRefusal === "locked" || freeModelsRefusal === "connect_github" || freeModelsRefusal === "network_limit") {
       return (
         <div className="flex flex-col gap-2">
           <FreeModelsVerificationFailureCard
@@ -5285,9 +5286,31 @@ function renderEvent(
         </div>
       );
     }
+    const terminalFreeModelsOther = freeModelsRefusal === "other" && (
+      event.detail === "free_models_too_large"
+      || event.detail === "free_models_country"
+      || event.detail === "free_models_off"
+      || event.detail === "free_models_unknown_model"
+      || /free_models_(?:too_large|country|off|unknown_model)|account_blocked|turned off for this account|suspended/i.test(`${errorCode ?? ""} ${event.detail ?? ""} ${event.message ?? ""}`)
+    );
     const failureActions = ((): TurnFailureAction[] => {
-      if (freeModelsRefusal === "tracking") return switchModel;
-      if (freeModelsRefusal === "model_day_over" || freeModelsRefusal === "no_ads") return switchModel;
+      if (freeModelsRefusal === "no_ads_all") {
+        return [
+          ...(options?.onSwitchFreeModel
+            ? [{
+                label: "Use OpenCode Zen",
+                icon: <ProviderLogo family="opencode" size={14} />,
+                onClick: () => options.onSwitchFreeModel!({ withoutDaex: true }),
+              }]
+            : []),
+          ...(options?.onOpenModelPicker
+            ? [{ label: "Use my own provider", onClick: () => options.onOpenModelPicker!({ kind: "smart" }) }]
+            : switchModel),
+        ];
+      }
+      if (freeModelsRefusal === "tracking" || freeModelsRefusal === "model_day_over" || freeModelsRefusal === "no_ads" || freeModelsRefusal === "no_cards" || freeModelsRefusal === "other") {
+        return switchModel;
+      }
       // A send the spend cap refused (`agentChatService` refusedBySpendCap).
       if (errorCategory === "budget") return [{ label: "Change spend cap", to: settingsRouteFor("agents.budget") }];
       return [];
@@ -5302,7 +5325,8 @@ function renderEvent(
           repeatCount={envelope.repeatCount ?? 1}
           disabled={Boolean(options?.sessionTurnActive)}
           actions={failureActions}
-          onRetry={options?.onRetryProviderFailure
+          retryLabel={freeModelsRefusal === "no_ads_all" ? "Try again" : undefined}
+          onRetry={!terminalFreeModelsOther && options?.onRetryProviderFailure
             ? () => options.onRetryProviderFailure!(event.turnId ?? null)
             : undefined}
         />
@@ -12315,7 +12339,7 @@ function FreeModelsVerificationFailureCard({
   switchModel,
   onRetry,
 }: {
-  refusal: "locked" | "connect_github";
+  refusal: "locked" | "connect_github" | "network_limit";
   presentation: ChatErrorPresentation;
   mark: React.ReactNode;
   repeatCount: number;
@@ -12324,7 +12348,18 @@ function FreeModelsVerificationFailureCard({
   onRetry?: () => Promise<string | null>;
 }) {
   const account = useCloudAccount(true);
-  const { addCard: addCardForLimit, busy: cardBusy } = useCloudFreeUnlock({ purpose: "limit" });
+  const { addCard: addCardForLimit, busy: limitCardBusy } = useCloudFreeUnlock({ purpose: "limit" });
+  const { addCard: addCardForFreeModels, busy: freeModelsCardBusy } = useCloudFreeUnlock({ purpose: "free-models" });
+  const githubInfo = account?.freePlan?.github ?? null;
+  const youngGithubLogin = githubInfo?.githubLogin?.trim() ? `@${githubInfo.githubLogin.trim().replace(/^@/, "")}` : null;
+  const hasYoungGithub = Boolean(youngGithubLogin && githubInfo?.oldEnoughAt != null);
+  const body = (refusal === "connect_github" || refusal === "network_limit")
+    && hasYoungGithub
+    && githubInfo?.oldEnoughAt != null
+    && presentation.body
+    && !presentation.body.includes(youngGithubLogin!)
+    ? `${presentation.body} ${youngGithubLogin} is old enough on ${formatCloudFreeGithubDay(githubInfo.oldEnoughAt)}.`
+    : presentation.body;
   const actions: TurnFailureAction[] = (() => {
     if (refusal === "locked") {
       const lock = account?.freeModels?.locked ?? null;
@@ -12338,23 +12373,30 @@ function FreeModelsVerificationFailureCard({
           ...switchModel,
         ];
       }
+      const canFallbackCard = lock == null && (account == null || (account.freeModels == null && githubInfo?.canUnlockWithCard !== false) || githubInfo?.canUnlockWithCard === true);
       return [
         { label: "Connect GitHub", icon: <BrandMark brand="github" size={13} />, onClick: () => connectGithubForCloud("free_models", { waitingToast: true }) },
-        ...(lock == null || lock.canUnlockWithCard ? [{ label: "Add a card (no charge)", onClick: () => void askAdeFreeModelsUnlock() }] : []),
+        ...(canFallbackCard
+          ? [{ label: "Add a card (no charge)", disabled: freeModelsCardBusy, onClick: () => void addCardForFreeModels() }]
+          : lock?.canUnlockWithCard
+            ? [{ label: "Add a card (no charge)", onClick: () => void askAdeFreeModelsUnlock() }]
+            : []),
         ...switchModel,
       ];
     }
-    const canCard = account?.freePlan?.github?.canUnlockWithCard === true;
+    const canCard = refusal === "connect_github" && githubInfo?.canUnlockWithCard === true;
     return [
-      { label: "Connect GitHub", icon: <BrandMark brand="github" size={13} />, onClick: () => connectGithubForCloud("free_models", { waitingToast: true }) },
-      ...(canCard ? [{ label: "Add a card (no charge)", disabled: cardBusy, onClick: () => void addCardForLimit() }] : []),
+      hasYoungGithub
+        ? { label: "Switch GitHub account", icon: <BrandMark brand="github" size={13} />, onClick: () => connectGithubForCloud("free_models", { pickAccount: true, waitingToast: true }) }
+        : { label: "Connect GitHub", icon: <BrandMark brand="github" size={13} />, onClick: () => connectGithubForCloud("free_models", { waitingToast: true }) },
+      ...(canCard ? [{ label: "Add a card (no charge)", disabled: limitCardBusy, onClick: () => void addCardForLimit() }] : []),
       ...switchModel,
     ];
   })();
   return (
     <TurnFailureCard
       presentation={presentation}
-      body={presentation.body}
+      body={body}
       mark={mark}
       repeatCount={repeatCount}
       disabled={disabled}

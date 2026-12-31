@@ -39,7 +39,7 @@ import { AppleDeviceLoadingCard } from "./AppleDeviceLoadingCard";
 import { PaneMessage } from "./PaneMessage";
 import { AppleDeviceRail } from "./AppleDeviceRail";
 import { AppleDeviceStage } from "./AppleDeviceStage";
-import { AppleDeviceStatusStrip } from "./AppleDeviceStatusStrip";
+import { AppleDeviceStatusStrip, describeAppleError, type AppleErrorAction } from "./AppleDeviceStatusStrip";
 import { CloudPhoneFact, CloudPhoneStatusCard, CloudPhoneStatusRegion, type CloudPhoneCardAction } from "./CloudPhoneStatusCard";
 import { readAppleViewMode, writeAppleViewMode, type AppleViewMode } from "./appleDeviceState";
 import { useCloudPhoneFrames } from "./useCloudPhoneFrames";
@@ -102,7 +102,7 @@ function readCadence(status: CloudPhoneStatusView | null, failed: boolean): numb
 function useCloudPhoneStatus(pin: OpenProjectBinding | null, hidden: boolean) {
   // The account's phone, as any surface of this window last read it.
   const { status, readAt } = useCloudPhoneLive();
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<unknown>(null);
   // The account's live phone, read from the account server (no pin) when the
   // chat's machine can't answer (asleep, offline): the phone keeps costing, so
   // the pane still offers Stop for it.
@@ -126,7 +126,7 @@ function useCloudPhoneStatus(pin: OpenProjectBinding | null, hidden: boolean) {
       setStranded(null);
     } catch (caught) {
       if (mine !== seq.current) return;
-      setError(caught instanceof Error ? ipcErrorMessage(caught) : String(caught));
+      setError(caught);
       const account = await readAccountPhone();
       if (mine !== seq.current) return;
       // The account server can't answer either: the last phone read decides, so a live one keeps its Stop.
@@ -230,7 +230,7 @@ async function readAccountPhone(): Promise<{ id: string } | null | "unread"> {
  */
 function useCloudPhoneLink(pin: OpenProjectBinding | null, phoneId: string | null, hidden: boolean): {
   link: CloudPhoneView | null;
-  error: string | null;
+  error: unknown;
   /** Fetch a new link for the same phone now, at most once every 10 s. */
   renew: () => void;
   /** Counts the links `renew` brought. A provider may give the same one again, and the view must still retry. */
@@ -238,7 +238,7 @@ function useCloudPhoneLink(pin: OpenProjectBinding | null, phoneId: string | nul
 } {
   const [link, setLink] = useState<CloudPhoneView | null>(null);
   const [renewals, setRenewals] = useState(0);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<unknown>(null);
   const pinRef = useRef(pin);
   pinRef.current = pin;
   const hiddenRef = useRef(hidden);
@@ -284,7 +284,7 @@ function useCloudPhoneLink(pin: OpenProjectBinding | null, phoneId: string | nul
       }, (caught: unknown) => {
         inFlight = false;
         if (cancelled) return;
-        setError(caught instanceof Error ? ipcErrorMessage(caught) : String(caught));
+        setError(caught);
         timer = window.setTimeout(fetchLink, LINK_RETRY_MS);
       });
     };
@@ -336,7 +336,12 @@ function useCloudPhoneControl(pin: OpenProjectBinding | null, hidden: boolean) {
   const pinRef = useRef(pin);
   pinRef.current = pin;
   const readFailure = statusError ?? linkError;
-  const shownReadFailure = readFailure && readFailure !== dismissedRead ? readFailure : null;
+  const readFailureKey = readFailure == null
+    ? null
+    : readFailure instanceof Error
+      ? readFailure.message
+      : String(readFailure);
+  const shownReadFailure = readFailure != null && readFailureKey !== dismissedRead ? readFailure : null;
 
   const run = async (what: "start" | "stop", nextDevice?: CloudPhoneDevice) => {
     const api = window.ade.cloudPhone;
@@ -376,11 +381,11 @@ function useCloudPhoneControl(pin: OpenProjectBinding | null, hidden: boolean) {
     /** What the strip shows first: a failed Start/Stop or capture, else a failed read not dismissed. */
     /** A failed Start/Stop. */
     actionError: error,
-    failure: error ?? (shownReadFailure ? new Error(shownReadFailure) : null),
+    failure: error ?? shownReadFailure,
     /** Dismisses what the strip shows. */
     dismiss: () => {
       setError(null);
-      setDismissedRead(readFailure);
+      setDismissedRead(readFailureKey);
     },
     pinRef,
     /** The pane is parked or off screen. */
@@ -467,7 +472,40 @@ function CloudPhoneStateCard({ control, failure = control.failure }: { control: 
       />
     );
   }
-  if (failure) return <AppleDeviceStatusStrip error={failure} onDismiss={dismiss} />;
+  if (failure) {
+    const described = describeAppleError(failure);
+    if (described.code === "free_github_hold" && githubHold) {
+      return (
+        <CloudFreeGithubHold
+          hold={githubHold}
+          purpose="credits"
+          plusIncludedMilli={account?.catalog?.plans?.plus?.includedMilli ?? null}
+          actions={cloudFreeCreditsHoldActions(githubHold, {
+            addCard: () => void addCard(),
+            cardBusy,
+            connectGithub: () => connectGithubForCloud("tool_gate"),
+            switchGithub: () => connectGithubForCloud("tool_gate", { pickAccount: true }),
+            connecting: githubConnecting,
+            seePlans: openCloudPlanSettings,
+            checkAgain: refreshCloudAccount,
+          })}
+        />
+      );
+    }
+    const handleFailureAction = (action: AppleErrorAction) => {
+      if (action === "connect_github") connectGithubForCloud("tool_gate", { waitingToast: true });
+      else if (action === "add_card") void addCard();
+      else if (action === "see_plans") openCloudPlanSettings();
+    };
+    return (
+      <AppleDeviceStatusStrip
+        error={failure}
+        busyAction={cardBusy ? "add_card" : null}
+        onAction={handleFailureAction}
+        onDismiss={dismiss}
+      />
+    );
+  }
   if (status?.access === "on" && off) {
     const why = phone?.endReason ? cloudPhoneEndedWords(phone.endReason, phone) : null;
     const { rate, note: priceNote } = cloudPhoneCardPrice(control);

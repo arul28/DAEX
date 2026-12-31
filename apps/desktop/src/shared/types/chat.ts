@@ -8654,6 +8654,8 @@ export type DaexVoiceStatusResult = {
   unknown?: boolean;
   signedIn: boolean;
   eligible: boolean;
+  /** Why `eligible` is false, when the server named it (`account_blocked` vs `plan`). */
+  reason?: "account_blocked" | "plan";
   planId: "free" | "plus" | "pro" | "max";
   configured: boolean;
   capped: boolean;
@@ -8683,7 +8685,7 @@ export type DaexVoiceMintSessionResult =
   }
   | {
     ok: false;
-    code: "requires_paid_plan" | "safety_cap" | "not_configured" | "signed_out" | "upstream_failed" | "bad_request" | "byo_key_rejected";
+    code: "requires_paid_plan" | "account_blocked" | "safety_cap" | "not_configured" | "signed_out" | "upstream_failed" | "bad_request" | "byo_key_rejected";
     message: string;
     planId?: "free" | "plus" | "pro" | "max";
   };

@@ -123,6 +123,7 @@ export function useProjectCreation({
   const [pending, setPending] = useState(false);
   const [pendingPhase, setPendingPhase] = useState<"idle" | "creating" | "publishing">("idle");
   const [error, setError] = useState<string | null>(null);
+  const [errorCode, setErrorCode] = useState<string | null>(null);
   const [repoNameTaken, setRepoNameTaken] = useState(false);
   /** GitHub asks the person to approve repository creation: shown in place of `error`. */
   const [githubApproval, setGithubApproval] = useState<GithubRepoApproval | null>(null);
@@ -354,10 +355,12 @@ export function useProjectCreation({
     if (!retainedHere || pending) return;
     setPending(true);
     setError(null);
+    setErrorCode(null);
     setGithubApproval(null);
     try {
       await finishLocalCreation(retainedHere);
     } catch (cause) {
+      setErrorCode(parseCodedErrorMessage(cause).code ?? null);
       setError(failureText(cause) || `${BRAND.NAME} couldn't open the project.`);
     } finally {
       setPending(false);
@@ -520,6 +523,7 @@ export function useProjectCreation({
     setPending(true);
     setPendingPhase("creating");
     setError(null);
+    setErrorCode(null);
     setRepoNameTaken(false);
     setGithubApproval(null);
     try {
@@ -528,7 +532,10 @@ export function useProjectCreation({
       const approval = publishToGithub ? githubRepoApprovalOf(cause, requestedName) : null;
       setGithubApproval(approval);
       setRepoNameTaken(Boolean(!approval && serverless && publishToGithub && isCodedError(cause, "repo_name_taken")));
-      if (!approval) setError(failureText(cause) || `${BRAND.NAME} couldn't create the project.`);
+      if (!approval) {
+        setErrorCode(parseCodedErrorMessage(cause).code ?? null);
+        setError(failureText(cause) || `${BRAND.NAME} couldn't create the project.`);
+      }
     } finally {
       setPending(false);
       setPendingPhase("idle");
@@ -567,6 +574,7 @@ export function useProjectCreation({
     repoNameError: submitAttempted || trimmedName || customRepoSlug ? repoNameError : null,
     ownerError: submitAttempted || owner.trim() ? ownerError : null,
     error,
+    errorCode,
     githubApproval,
     cancel,
     openWithoutGithub: retainedHere && !retainedHere.published && (publishToGithub || retainedHere.storage === "github")

@@ -325,9 +325,11 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
         return uncheckedStatus();
       }
       const data = await response.json() as Partial<DaexVoiceStatusResult>;
+      const reason = data.reason === "account_blocked" || data.reason === "plan" ? data.reason : undefined;
       const normalized = {
         signedIn: true,
         eligible: Boolean(data.eligible),
+        ...(reason ? { reason } : {}),
         planId: normalizePlanId(data.planId),
         configured: Boolean(data.configured),
         capped: Boolean(data.capped),
@@ -607,6 +609,16 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
         const code = typeof body?.error === "string" ? body.error : "upstream_failed";
         const planId = normalizePlanId(body?.planId);
         deps.logger.warn("daex_voice.worker_mint_failed", { status: response.status, code });
+        if (code === "account_blocked") {
+          cachedWorkerStatus = null;
+          recordStartAnalytics(args, "daex_voice", "failed", "refused");
+          return {
+            ok: false,
+            code: "account_blocked",
+            planId,
+            message: "DAEX Voice is turned off for this account. Contact support.",
+          };
+        }
         if (code === "voice_requires_paid_plan") {
           recordStartAnalytics(args, "daex_voice", "failed", "refused");
           return {
@@ -979,9 +991,11 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
         deps.logger.warn("daex_voice.worker_sample_failed", { voice, status: response.status, error: body?.error });
         const kind = response.status === 403 || response.status === 429 ? "user" : "network";
         throw new AdeExpectedError(
-          response.status === 403
-            ? "Voice previews are included on Plus, Pro, and Max plans, or with your own Gemini API key."
-            : sampleRefusalText(response.status),
+          body?.error === "account_blocked"
+            ? "DAEX Voice is turned off for this account. Contact support."
+            : response.status === 403
+              ? "Voice previews are included on Plus, Pro, and Max plans, or with your own Gemini API key."
+              : sampleRefusalText(response.status),
           kind,
         );
       }

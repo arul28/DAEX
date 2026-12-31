@@ -237,13 +237,21 @@ export function FreeModelFailureRecovery({
         onClick: () => onSelectFreeModel(model.id),
       }));
     }
+    if ("kind" in info && info.kind === "request_too_large") {
+      return onOpenModelPicker ? [{
+        label: "Switch model",
+        testId: "free-model-change-model",
+        disabled,
+        onClick: () => onOpenModelPicker({ kind: "smart" }),
+      }] : [];
+    }
     return onTryAnotherFreeModel ? [{
       label: "Try another free model",
       testId: "free-model-try-another",
       disabled,
       onClick: onTryAnotherFreeModel,
     }] : [];
-  }, [routineId, onOpenModelPicker, onTurnAdsOn, docked, planRequired, daexDayUsed, noBarModels, freePlanFallback, disabled, onSelectFreeModel, onTryAnotherFreeModel]);
+  }, [routineId, onOpenModelPicker, onTurnAdsOn, docked, planRequired, daexDayUsed, noBarModels, freePlanFallback, disabled, info, onSelectFreeModel, onTryAnotherFreeModel]);
 
   const openProvidersSettings = (desktopEntryId = "agents.providers") => {
     const binding = scope?.homeBinding ?? scope?.binding ?? null;
@@ -275,6 +283,8 @@ export function FreeModelFailureRecovery({
     openProvidersSettings(provider.desktopEntryId);
   };
 
+  const hideRetry = "kind" in info && (info.kind === "request_too_large" || info.kind === "context_too_long");
+
   return (
     <TurnFailureCard
       testId="free-model-failure-recovery"
@@ -289,7 +299,7 @@ export function FreeModelFailureRecovery({
       disabled={disabled}
       actions={actions}
       retryLabel={routineId ? "Run now" : undefined}
-      onRetry={routineId ? (onRunRoutine ? () => onRunRoutine(routineId) : undefined) : onRetry}
+      onRetry={hideRetry ? undefined : routineId ? (onRunRoutine ? () => onRunRoutine(routineId) : undefined) : onRetry}
       retryTestId="free-model-retry"
       footer={docked ? undefined : (
         <>

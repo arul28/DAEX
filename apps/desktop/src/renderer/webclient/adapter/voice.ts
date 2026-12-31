@@ -64,7 +64,16 @@ export function createManagedVoice(infra: AdapterInfra, account: BrowserAccountC
       if (authorization) authorization.bearer = bearer;
       response = await send(bearer);
     }
-    if (!response.ok) throw new VoiceRefusal(response.status);
+    if (!response.ok) {
+      let code: string | undefined;
+      try {
+        const errBody = await response.json() as { error?: unknown } | null;
+        if (typeof errBody?.error === "string" && errBody.error.trim()) code = errBody.error.trim();
+      } catch {
+        // Non-JSON response body.
+      }
+      throw new VoiceRefusal(response.status, code);
+    }
     const result = await response.json() as T;
     if (!cleanup && route !== "session" && !account.isSessionLeaseCurrent(lease)) throw new Error("Voice account changed.");
     return { result, authorization: { lease, bearer } };
@@ -123,6 +132,14 @@ export function createManagedVoice(infra: AdapterInfra, account: BrowserAccountC
         return { ...result, ok: true, source: "daex" };
       } catch (error) {
         const status = error instanceof VoiceRefusal ? error.status : 0;
+        const refusalCode = error instanceof VoiceRefusal ? error.code : undefined;
+        if (refusalCode === "account_blocked") {
+          return {
+            ok: false,
+            code: "account_blocked",
+            message: "DAEX Voice is turned off for this account. Contact support.",
+          };
+        }
         return {
           ok: false,
           code: status === 401 ? "signed_out" : status === 403 ? "requires_paid_plan" : status === 429 ? "safety_cap" : "upstream_failed",
@@ -169,7 +186,7 @@ export function createManagedVoice(infra: AdapterInfra, account: BrowserAccountC
 }
 
 class VoiceRefusal extends Error {
-  constructor(readonly status: number) {
+  constructor(readonly status: number, readonly code?: string) {
     super("Voice is unavailable. Try again later.");
   }
 }

@@ -4,7 +4,9 @@ import { BRAND } from "../../../shared/brand";
 import { BrandMark } from "../terminals/workToolBrandMarks";
 import { welcomeDisplayPath } from "./projectPathText";
 import { HelpHint } from "../ui/HelpHint";
-import { Banner } from "../ui/notice";
+import { Banner, type NoticeAction } from "../ui/notice";
+import { useCloudAccount } from "../../state/cloudAccountStore";
+import { useCloudFreeUnlock } from "../settings/cloudDashboard/CloudFreeGithubNotice";
 import { CopyDestinationRow } from "./CopyDestinationRow";
 import { GithubRepoApprovalBanner } from "./GithubRepoApprovalBanner";
 import { GithubRepoFields } from "./GithubRepoFields";
@@ -30,6 +32,21 @@ export function NewProjectFields({
   onCancel,
 }: NewProjectFieldsProps) {
   const [folderPickerOpen, setFolderPickerOpen] = useState(false);
+  const isVerificationRefusal = state.errorCode === "verification_required" || state.errorCode === "unverified_ip_rate_limited";
+  const cloudAccount = useCloudAccount(isVerificationRefusal);
+  const { addCard: addCardForProject, busy: cardBusy } = useCloudFreeUnlock({ purpose: "credits" });
+  const canAddCardForVerification = state.errorCode === "verification_required"
+    && cloudAccount?.freePlan?.github?.canUnlockWithCard !== false;
+  const errorActions: NoticeAction[] | undefined = state.openWithoutGithub
+    ? [{ label: "Open without GitHub", onClick: state.openWithoutGithub }]
+    : state.canUseExistingRepo && state.useExistingRepo
+      ? [{ label: "Use existing empty repository", onClick: state.useExistingRepo }]
+      : isVerificationRefusal
+        ? [
+            { label: "Connect GitHub", onClick: () => state.handleConnectGithub() },
+            ...(canAddCardForVerification ? [{ label: "Add a card", variant: "secondary" as const, busy: cardBusy, disabled: cardBusy, onClick: () => void addCardForProject() }] : []),
+          ]
+        : undefined;
   const nameId = useId();
   const nameHintId = useId();
   const publishSwitchId = useId();
@@ -183,19 +200,17 @@ export function NewProjectFields({
             layout="inline"
             model={{
               id: "new-project-error",
-              tone: state.pendingRepoState ? "warning" : "error",
+              tone: state.pendingRepoState || isVerificationRefusal ? "warning" : "error",
               // The folder is there; only GitHub failed.
               title: state.openWithoutGithub ? "The project is ready, but GitHub isn't"
                 : state.pendingRepoState === "unconfirmed" ? "Check GitHub for the repository"
                   : state.pendingRepoState === "not_found" ? "The repository isn't on GitHub"
                     : "Couldn't create the project",
               detail: state.error,
-              ...(state.openWithoutGithub
-                ? { actions: [{ label: "Open without GitHub", onClick: state.openWithoutGithub }] }
-                : state.canUseExistingRepo && state.useExistingRepo
-                  ? { actions: [{ label: "Use existing empty repository", onClick: state.useExistingRepo }] }
-                  : {}),
-              report: state.pendingRepoState ? false : { surface: "new_project", code: "create_failed", technicalDetail: state.error },
+              ...(errorActions ? { actions: errorActions } : {}),
+              report: state.pendingRepoState || isVerificationRefusal || state.errorCode === "account_blocked" || state.errorCode === "rate_limited"
+                ? false
+                : { surface: "new_project", code: "create_failed", technicalDetail: state.error },
             }}
           />
         ) : null}

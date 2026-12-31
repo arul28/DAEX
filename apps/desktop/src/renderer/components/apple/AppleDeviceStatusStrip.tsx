@@ -15,6 +15,9 @@ const ACTION_LABEL = {
   reconnect: "Reconnect",
   reinstall: "How to fix",
   wake: "Wake",
+  connect_github: "Connect GitHub",
+  add_card: "Add a card",
+  see_plans: "See plans",
 } as const;
 
 /** One line at the top of the pane, and the raw text folded behind `Details`. */
@@ -33,12 +36,23 @@ export function AppleDeviceStatusStrip({
 }) {
   const described = describeAppleError(error);
   const action = described.action;
+  const secondaryAction = described.secondaryAction;
   const actions: NoticeAction[] = [];
   if (action && onAction) {
     const isBusy = busyAction === action;
     actions.push({
       label: described.wakeRefused ? "Try again" : ACTION_LABEL[action],
       onClick: () => onAction(action),
+      disabled: isBusy,
+      busy: isBusy,
+    });
+  }
+  if (secondaryAction && onAction) {
+    const isBusy = busyAction === secondaryAction;
+    actions.push({
+      label: ACTION_LABEL[secondaryAction],
+      variant: "secondary",
+      onClick: () => onAction(secondaryAction),
       disabled: isBusy,
       busy: isBusy,
     });

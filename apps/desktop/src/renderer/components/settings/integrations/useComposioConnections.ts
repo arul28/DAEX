@@ -8,6 +8,7 @@ import type {
 import { captureError } from "../../../../shared/sentry/capture";
 import { isExpectedOutcome } from "../../../../shared/sentry/expectedFailure";
 import { isTransientNetworkError } from "../../../../shared/fetchTransportFailure";
+import { extractCodeFromMessage } from "../../../../shared/codedError";
 import { subscribeAccountStatus } from "../../../lib/account";
 import { ipcErrorMessage } from "../../../lib/format";
 import { notifyScopeUpdated } from "./integrationAppShared";
@@ -18,6 +19,7 @@ export type ComposioConnectionsState = {
   connections: ComposioConnectionRecord[];
   remoteCatalog: ComposioCatalogEntry[];
   error: string | null;
+  errorCode: string | null;
   reload: (sync?: boolean) => Promise<void>;
   connect: (args: ComposioConnectInput) => Promise<{ connection: ComposioConnectionRecord; redirectUrl: string } | null>;
   update: (connectionId: string, patch: ComposioConnectionPatch) => Promise<ComposioConnectionRecord | null>;
@@ -31,6 +33,7 @@ export function useComposioConnections(enabled = true): ComposioConnectionsState
   const [connections, setConnections] = useState<ComposioConnectionRecord[]>([]);
   const [remoteCatalog, setRemoteCatalog] = useState<ComposioCatalogEntry[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [errorCode, setErrorCode] = useState<string | null>(null);
 
   const reload = useCallback(async (sync = false) => {
     if (!api) {
@@ -43,9 +46,11 @@ export function useComposioConnections(enabled = true): ComposioConnectionsState
       setConfigured(res.configured);
       setConnections(res.connections);
       setError(null);
+      setErrorCode(null);
       setPhase("ready");
     } catch (failure) {
       setError(ipcErrorMessage(failure) || "Couldn't load connected apps.");
+      setErrorCode(extractCodeFromMessage(failure));
       setPhase("error");
     }
   }, [api]);
@@ -140,6 +145,7 @@ export function useComposioConnections(enabled = true): ComposioConnectionsState
     connections,
     remoteCatalog,
     error,
+    errorCode,
     reload,
     connect,
     update,

@@ -4553,6 +4553,11 @@ function AgentChatComposerImpl({
     if (daexVoiceReady || (codexAuth === "ok" && !voiceHostEligible)) return null;
     if (!daexVoiceStatus.signedIn) return `Sign in to ${BRAND.NAME} to use voice calls.`;
     if (!daexVoiceStatus.eligible) {
+      if (daexVoiceStatus.reason === "account_blocked") {
+        return webVoice
+          ? `${BRAND.NAME} Voice is turned off for this account. Contact support.`
+          : `${BRAND.NAME} Voice is turned off for this account. Contact support, or use ChatGPT or your own Gemini key in Settings → Voice.`;
+      }
       return webVoice
         ? `Voice calls need a paid ${BRAND.NAME} plan.`
         : `Voice calls need a paid ${BRAND.NAME} plan, your own Gemini key, or ChatGPT Plus or Pro. See Settings → Voice.`;

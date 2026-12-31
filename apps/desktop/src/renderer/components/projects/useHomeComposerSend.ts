@@ -10,6 +10,7 @@ import type { HomePickerNewItem, HomePickerSelection } from "../home/homeProject
 import type { CreateProjectInput, CreateProjectResult } from "../../../shared/types";
 import { fetchAccountStatus } from "../../lib/account";
 import { extractCodeFromMessage } from "../../lib/codedError";
+import { connectGithubForCloud } from "../../lib/githubConnect";
 import { arePathsEqual } from "../../lib/pathUtils";
 import { plainErrorText } from "../../lib/plainError";
 import {
@@ -289,7 +290,11 @@ export function useHomeComposerSend(args: {
           navigate("/work");
           return true;
         } catch (error) {
-          setRowError(plainErrorText(error, `${BRAND.NAME} couldn't create the new project.`));
+          const code = extractCodeFromMessage(error);
+          const action: NoticeAction | undefined = code === "verification_required" || code === "unverified_ip_rate_limited"
+            ? { label: "Connect GitHub", onClick: () => connectGithubForCloud("tool_gate", { waitingToast: true }) }
+            : undefined;
+          setRowError(plainErrorText(error, `${BRAND.NAME} couldn't create the new project.`), action);
           return false;
         }
       }

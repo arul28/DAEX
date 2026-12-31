@@ -5,6 +5,7 @@ import { useAppStore } from "../../../state/appStore";
 import { isAdeCloudBinding } from "../../../../shared/adeCloud/binding";
 import { captureError } from "../../../../shared/sentry/capture";
 import { runAccountCall } from "../../../lib/adeCloudAccountRead";
+import { showToast } from "../../app/toast/toastStore";
 import {
   ACCOUNT_MODEL_FAVORITE_ID_MAX,
   ACCOUNT_MODEL_FAVORITES_MAX,
@@ -181,6 +182,7 @@ let syncInFlight: Promise<void> | null = null;
 /** A star while a sync ran: sync once more after it. */
 let syncAgain = false;
 let lastSyncAt = 0;
+let deviceOnlyNoticeShown = false;
 
 type FavoritesState = {
   favorites: string[];
@@ -238,6 +240,7 @@ const useFavoritesStore = create<FavoritesState>((set, get) => {
     knownOwner = owner;
     writeStored(OWNER_KEY, owner);
     if (previous && previous !== owner) {
+      deviceOnlyNoticeShown = false;
       setLocal([], { add: [], remove: [] });
       setFlag(ACCOUNT_SEEDED_KEY);
       setFlag(IMPORTED_KEY);
@@ -260,6 +263,19 @@ const useFavoritesStore = create<FavoritesState>((set, get) => {
       : await runAccountCall({ call: "modelFavorites" });
     // The account changed while the call ran: the answer is the old account's.
     if (owner && await accountUserId() !== owner) return;
+    if (answer && !answer.ok && answer.status === 403) {
+      // Account blocked from syncing favorites: keep local stars on this device, clear pending queue, and tell the person once.
+      const hadPending = sent.add.length > 0 || sent.remove.length > 0;
+      if (hadPending) {
+        for (const id of [...sent.add, ...sent.remove]) settledWhileUnsaved.add(id);
+        setLocal(get().favorites, withoutSent(readPending(), sent));
+        if (!deviceOnlyNoticeShown) {
+          deviceOnlyNoticeShown = true;
+          showToast({ tone: "info", title: "Favorites are saved on this device only", message: "Your account can't sync favorites right now." });
+        }
+      }
+      return;
+    }
     if (answer && !answer.ok && isRefusedChange(answer)) {
       // The adds can't land (a removal never makes the list too long). Drop
       // them, send the removals again, and show the account's list. A refused
