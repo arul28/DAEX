@@ -24819,7 +24819,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       action: action,
       args: ["sessionId": sessionId],
       targetProjectId: scope.projectId,
-      targetProjectRootPath: scope.rootPath
+      targetProjectRootPath: scope.rootPath,
+      queueWhenOffline: false
     )
     try throwIfCommandRefused(raw, fallback: "Could not refresh this chat.")
     struct Reply: Decodable { let refreshed: Bool }
