@@ -7,6 +7,9 @@ import { resolveAdeLayout } from "../../../../desktop/src/shared/adeLayout";
 import { removeTestTree } from "../../test/filesystem";
 import { createDefaultLeadConfig } from "../../../../desktop/src/shared/lead";
 import { SYNC_ROSTER_CHAT_PAGE_MAX, type SyncRosterProject } from "../../../../desktop/src/shared/types";
+import { resolveMachineAdeLayout } from "../projects/machineLayout";
+import { folderIsNotAnswering, readProjectFolderStates } from "../projects/projectFolderPresence";
+import { deriveProjectId, ProjectRegistry } from "../projects/projectRegistry";
 import { buildRosterSnapshot, type RosterProjectRecord, type RosterScopeRegistry } from "./rosterBuilder";
 import {
   createSyncRosterFanout,
@@ -111,6 +114,15 @@ describe("buildRosterSnapshot unbooted disk reads", () => {
     fs.utimesSync(projectB.dbPath, past, past);
     const registry = { list: () => [projectA.record, projectB.record] };
 
+    // A previous registry read returns an empty list after the new roster
+    // has been cached. It must not evict the newer scan's projects.
+    let finishListing!: (records: RosterProjectRecord[]) => void;
+    const delayed = new Promise<RosterProjectRecord[]>((resolve) => { finishListing = resolve; });
+    const older = buildRosterSnapshot({
+      projectRegistry: { ...registry, listForRpc: () => delayed },
+      scopeRegistry: emptyScopeRegistry,
+    });
+
     // Confirm the event loop stays responsive while cold unbooted reads run:
     // `setImmediate` must fire BEFORE `buildRosterSnapshot` resolves.
     let immediateFiredDuringScan = false;
@@ -130,6 +142,9 @@ describe("buildRosterSnapshot unbooted disk reads", () => {
     expect(first).toHaveLength(2);
     expect(first[0]?.lanes.map((lane) => lane.name)).toEqual(["Alpha"]);
 
+    finishListing([]);
+    expect(await older).toEqual([]);
+
     // Second scan with unchanged DB + WAL hits the freshness signature cache
     // and returns the memoized project object without re-opening SQLite.
     const second = await buildRosterSnapshot({
@@ -139,6 +154,31 @@ describe("buildRosterSnapshot unbooted disk reads", () => {
     });
     expect(second[0]).toBe(first[0]);
     expect(second[1]).toBe(first[1]);
+  });
+
+  it("keeps an unavailable project listed without synchronous disk probes and restores its chats on recovery", async () => {
+    const { record, dbPath } = createUnbootedProject("offline");
+    insertChats(dbPath, ["recoverable"]);
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "ade-roster-home-"));
+    tempRoots.push(home);
+    const registry = new ProjectRegistry(resolveMachineAdeLayout({ ADE_HOME: home }));
+    const rootPath = fs.realpathSync.native(record.rootPath);
+    const projectId = deriveProjectId(rootPath);
+    fs.writeFileSync(registry.path, JSON.stringify({ version: 2, projects: [{ ...record, rootPath, projectId }] }));
+    registry.setFolderReadSkip((_, root) => folderIsNotAnswering(root));
+    const scan = () => buildRosterSnapshot({ projectRegistry: registry, scopeRegistry: emptyScopeRegistry });
+
+    // Only the folder probe fails. A second read would reach the real database.
+    vi.spyOn(fs.promises, "stat").mockRejectedValueOnce(Object.assign(new Error("drive offline"), { code: "EIO" }));
+    const stats = vi.spyOn(fs, "statSync");
+    const offline = await scan();
+    expect(offline).toMatchObject([{ projectId, lanes: [], chats: [] }]);
+    expect(stats.mock.calls.some(([file]) => String(file).startsWith(rootPath + path.sep))).toBe(false);
+
+    await readProjectFolderStates([{ rootPath }], { fresh: true });
+    const [restored] = await scan();
+    expect(restored.projectId).toBe(projectId);
+    expect(restored.chats.map((chat) => chat.id)).toEqual(["recoverable"]);
   });
 
   it("reads cold and newly visible chat metadata without synchronous file calls or exposing hidden chats", async () => {

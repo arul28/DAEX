@@ -3,7 +3,9 @@ import { promises as fsp } from "node:fs";
 import path from "node:path";
 import type { DatabaseSync as DatabaseSyncType } from "node:sqlite";
 import { runWithConcurrency } from "../../../../desktop/src/shared/concurrency";
-import { resolveAdeLayout } from "../../../../desktop/src/shared/adeLayout";
+import { ADE_DIR_NAMES } from "../../../../desktop/src/shared/adeDirNames";
+import { resolveAdeLayout, type AdeLayoutPaths } from "../../../../desktop/src/shared/adeLayout";
+import { folderIsNotAnswering } from "../projects/projectFolderPresence";
 import { publicAccountProjectFields } from "../projects/publicProjectRecord";
 import { normalizeGitRemoteIdentity } from "../../../../desktop/src/shared/crossMachineHandoff";
 import { pathKey, pathsEqual } from "../../../../desktop/src/main/services/shared/pathCompare";
@@ -83,6 +85,8 @@ export type RosterProjectRecord = {
 
 export type RosterProjectRegistry = {
   list(): RosterProjectRecord[];
+  /** The Brain probes folders before reading their Git metadata. */
+  listForRpc?(): Promise<RosterProjectRecord[]>;
 };
 
 export type RosterLiveSession = {
@@ -557,11 +561,10 @@ function unexpiredDiskProject(dbPath: string) {
  * the project still appears in the roster (just without rows).
  */
 async function readProjectFromDisk(
-  projectRoot: string,
+  { projectRoot, dbPath }: AdeLayoutPaths,
   current: () => boolean,
   logger?: Pick<Logger, "warn"> | null,
 ): Promise<DiskProjectData> {
-  const dbPath = resolveAdeLayout(projectRoot).dbPath;
   // Check unanswering storage roots BEFORE any async `fsp.stat`/`fsp.open`
   // (which bypass the Brain's `statSync` wrapper) so a hung drive never stalls
   // the roster.
@@ -590,7 +593,7 @@ async function readProjectFromDisk(
   const { dbInode, signature } = freshness;
   const cached = unexpiredDiskProject(dbPath);
   if (signature !== null && cached?.signature === signature) return cached.data;
-  const readResult = await readProjectFromDiskUncached(dbPath, dbInode, projectRoot, logger);
+  const readResult = await readProjectFromDiskUncached(dbPath, dbInode, projectRoot, current, logger);
   if (readResult.kind === "ok") {
     if (!current()) return readResult.data;
     diskProjectCache.set(dbPath, {
@@ -797,12 +800,13 @@ async function readProjectFromDiskUncached(
   dbPath: string,
   dbInode: string,
   projectRoot: string,
+  current: () => boolean,
   logger?: Pick<Logger, "warn"> | null,
 ): Promise<DiskProjectReadResult> {
   try {
     assertStorageAnswering(dbPath);
   } catch (error) {
-    diskDbSchemaCache.delete(dbPath);
+    if (current()) diskDbSchemaCache.delete(dbPath);
     logger?.warn?.("sync_host.roster_project_read_failed", {
       projectRoot,
       error: error instanceof Error ? error.message : String(error),
@@ -821,7 +825,7 @@ async function readProjectFromDiskUncached(
   });
   if (workerResult) {
     if (workerResult.ok) {
-      if (workerResult.schemaVersion !== null) {
+      if (workerResult.schemaVersion !== null && current()) {
         rememberDiskDbSchema(dbPath, dbInode, workerResult.schemaVersion, workerResult.schema);
       }
       const lanes = workerResult.lanes as LaneRow[];
@@ -829,7 +833,7 @@ async function readProjectFromDiskUncached(
       const prWaitingReasonByLaneId = buildPrWaitingReasonMap(workerResult.pullRequests as PullRequestRow[]);
       return { kind: "ok", data: { lanes, chats, prWaitingReasonByLaneId } };
     }
-    diskDbSchemaCache.delete(dbPath);
+    if (current()) diskDbSchemaCache.delete(dbPath);
     logger?.warn?.("sync_host.roster_project_read_failed", {
       projectRoot,
       error: workerResult.error.message,
@@ -837,7 +841,7 @@ async function readProjectFromDiskUncached(
     return { kind: isTransientSqliteBusyError(workerResult.error) ? "busy" : "error" };
   }
 
-  return readProjectFromDiskUncachedSync(dbPath, dbInode, projectRoot, logger);
+  return readProjectFromDiskUncachedSync(dbPath, dbInode, projectRoot, current, logger);
 }
 
 /** Synchronous fallback when worker threads are unavailable. */
@@ -845,6 +849,7 @@ function readProjectFromDiskUncachedSync(
   dbPath: string,
   dbInode: string,
   projectRoot: string,
+  current: () => boolean,
   logger?: Pick<Logger, "warn"> | null,
 ): DiskProjectReadResult {
   let db: DatabaseSyncType | null = null;
@@ -863,11 +868,11 @@ function readProjectFromDiskUncachedSync(
       schema = cachedEntry.schema;
     } else {
       schema = readDbSchema(source);
-      if (schemaVersion !== null) rememberDiskDbSchema(dbPath, dbInode, schemaVersion, schema);
+      if (schemaVersion !== null && current()) rememberDiskDbSchema(dbPath, dbInode, schemaVersion, schema);
     }
     return { kind: "ok", data: readProjectRows(source, schema) };
   } catch (error) {
-    diskDbSchemaCache.delete(dbPath);
+    if (current()) diskDbSchemaCache.delete(dbPath);
     logger?.warn?.("sync_host.roster_project_read_failed", {
       projectRoot,
       error: error instanceof Error ? error.message : String(error),
@@ -988,31 +993,22 @@ const sidecarDirCache = new Map<string, {
 }>();
 let sidecarClockLead: number | null = null;
 
-// Concurrent snapshots still answer their own callers. Only the newest build
-// for both this project and this folder can publish shared cache entries.
-const activeScans = new Map<string, symbol>();
+// Registry reads can finish out of order. Each snapshot still answers its
+// caller, but only the newest successful listing can update or prune caches.
+let nextRosterScan = 0;
+let latestRosterScan = 0;
 
-function beginRosterScan(record: RosterProjectRecord) {
+function acceptRosterScan(scan: number): void {
+  if (scan < latestRosterScan) return;
+  latestRosterScan = scan;
   const clockLead = Date.now() - performance.now();
   if (sidecarClockLead !== null && clockLead < sidecarClockLead - 500) {
     diskProjectCache.clear();
     sidecarCache.clear();
     sidecarDirCache.clear();
     unbootedProjectMemo.clear();
-    activeScans.clear();
   }
   sidecarClockLead = clockLead;
-  const keys = [`project:${record.projectId}`, `root:${pathKey(record.rootPath)}`];
-  const token = Symbol();
-  for (const key of keys) activeScans.set(key, token);
-  return {
-    current: () => keys.every((key) => activeScans.get(key) === token),
-    finish() {
-      for (const key of keys) {
-        if (activeScans.get(key) === token) activeScans.delete(key);
-      }
-    },
-  };
 }
 
 type SidecarFolderStat = {
@@ -1388,12 +1384,10 @@ async function buildRosterProject(
   record: RosterProjectRecord,
   current: () => boolean,
   scopeRegistry: RosterScopeRegistry,
+  activeDbPaths: Set<string>,
   logger?: Pick<Logger, "warn"> | null,
   account: RosterAccountFields = {},
 ): Promise<SyncRosterProject> {
-  // A refused project is listed without rows: reading its database and chat
-  // folder here, on the brain's thread, is the freeze it was refused for.
-  const refused = scopeRegistry.isOpenBlocked(record.projectId);
   let bootedPromise: Promise<RosterBootedScope> | null = null;
   try {
     bootedPromise = scopeRegistry.getIfBooted(record.projectId);
@@ -1411,16 +1405,29 @@ async function buildRosterProject(
         ),
       ])
     : null;
-  // A booted project answers from the database it already holds open; the
-  // file read stays for every other project, and for a failed live read.
-  const liveDb = refused ? null : scope?.runtime.db ?? null;
-  const disk = refused
-    ? emptyDiskProject()
-    : (liveDb ? readProjectFromLiveDb(liveDb, logger) : null) ?? await readProjectFromDisk(record.rootPath, current, logger);
-  const chatSessionsDir = resolveAdeLayout(record.rootPath).chatSessionsDir;
+  // Even choosing between .daex and .ade probes the disk synchronously.
+  // Keep an unavailable project listed, and let an open scope report live work.
+  const skipFolder = scopeRegistry.isOpenBlocked(record.projectId)
+    || (!scope && folderIsNotAnswering(record.rootPath));
+  const layout = skipFolder ? null : resolveAdeLayout(record.rootPath);
+  if (layout) {
+    activeDbPaths.add(layout.dbPath);
+  } else if (current()) {
+    // A second snapshot can reconnect before this one finishes. Evict now
+    // so SQLITE_BUSY cannot serve pre-disconnect rows. Probe neither spelling.
+    for (const name of ADE_DIR_NAMES) {
+      const dbPath = path.join(record.rootPath, name, "ade.db");
+      diskProjectCache.delete(dbPath);
+      diskDbSchemaCache.delete(dbPath);
+    }
+  }
+  const liveDb = scope?.runtime.db;
+  const disk = layout
+    ? (liveDb ? readProjectFromLiveDb(liveDb, logger) : null) ?? await readProjectFromDisk(layout, current, logger)
+    : emptyDiskProject();
   // The link is part of the key: a sign-out must drop it from a memoized row.
   const recordKey = rosterRecordKey(record, account);
-  const sidecarFolderStat = refused ? null : await readSidecarFolderStat(chatSessionsDir);
+  const sidecarFolderStat = layout ? await readSidecarFolderStat(layout.chatSessionsDir) : null;
   const nowMs = Date.now();
   const sidecarFolderIdentity = sidecarFolderStat?.identity ?? null;
   const memo = unbootedProjectMemo.get(record.projectId);
@@ -1471,8 +1478,8 @@ async function buildRosterProject(
   // `listRosterLiveSessions`). Unbooted projects, CLI rows, and legacy test
   // stubs without `sidecarResolved` still read their sidecars identically.
   const rowsNeedingSidecars = visibleRows.filter((row) => liveBySessionId.get(row.id)?.sidecarResolved !== true);
-  const sidecarBySessionId = rowsNeedingSidecars.length > 0
-    ? await readProjectSidecars(chatSessionsDir, sidecarFolderStat, rowsNeedingSidecars, current)
+  const sidecarBySessionId = layout && rowsNeedingSidecars.length > 0
+    ? await readProjectSidecars(layout.chatSessionsDir, sidecarFolderStat, rowsNeedingSidecars, current)
     : new Map<string, Sidecar | null>();
   const identitySessionIds = new Set<string>();
   for (const row of visibleRows) {
@@ -1827,8 +1834,13 @@ export function createForeignChatTranscriptResolver(args: {
  * most-recently-opened first.
  */
 export async function buildRosterSnapshot(args: BuildRosterSnapshotArgs): Promise<SyncRosterProject[]> {
-  const records = args.projectRegistry
-    .list()
+  const scan = ++nextRosterScan;
+  const registered = args.projectRegistry.listForRpc
+    ? await args.projectRegistry.listForRpc()
+    : args.projectRegistry.list();
+  acceptRosterScan(scan);
+  const current = () => latestRosterScan === scan;
+  const records = registered
     .filter(
       (record) =>
         record.catalogVisibility === "recent" ||
@@ -1846,13 +1858,13 @@ export async function buildRosterSnapshot(args: BuildRosterSnapshotArgs): Promis
   // Yield between projects so even a cold scan over many unbooted projects
   // never starves Brain RPCs or heartbeat timers in one event-loop turn.
   const projects: SyncRosterProject[] = [];
+  const activeDbPaths = new Set<string>();
   for (let index = 0; index < records.length; index += 1) {
     if (index > 0) await new Promise<void>((resolve) => setImmediate(resolve));
     const record = records[index]!;
     const account = publicAccountProjectFields(record, readAccountUserId);
-    const scan = beginRosterScan(record);
-    const building = buildRosterProject(record, scan.current, args.scopeRegistry, args.logger, account);
-    const project = await building.finally(scan.finish).catch((error) => {
+    const building = buildRosterProject(record, current, args.scopeRegistry, activeDbPaths, args.logger, account);
+    const project = await building.catch((error) => {
       args.logger?.warn?.("sync_host.roster_project_build_failed", {
         projectId: record.projectId,
         error: error instanceof Error ? error.message : String(error),
@@ -1874,10 +1886,8 @@ export async function buildRosterSnapshot(args: BuildRosterSnapshotArgs): Promis
     });
     projects.push(project);
   }
-  // Prune cache entries for projects no longer in the roster (or expired)
-  // without evicting entries that belong to the current roster scan.
-  if (diskProjectCache.size > records.length || diskDbSchemaCache.size > records.length) {
-    const activeDbPaths = new Set(records.map((record) => resolveAdeLayout(record.rootPath).dbPath));
+  // Prune using only layouts already resolved by this snapshot.
+  if (current() && (diskProjectCache.size > activeDbPaths.size || diskDbSchemaCache.size > activeDbPaths.size)) {
     const pruneNow = Date.now();
     for (const [dbPath, entry] of diskProjectCache) {
       if (!activeDbPaths.has(dbPath) || pruneNow >= entry.expiresAt) {
