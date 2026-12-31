@@ -46,7 +46,12 @@ export const FREE_MODELS_ADS_OFF_TITLE = "Ads are off";
 /** Under the card, when a retry stopped because ads are still off. */
 export const FREE_MODELS_ADS_OFF_RETRY_MESSAGE = "Ads are still off, so the message was not sent.";
 
-const LOCKED = [/free_models_locked/, /to unlock (?:ADE|DAEX) Free Models/i];
+const LOCKED = [
+  /free_models_locked/,
+  /to unlock (?:ADE|DAEX) Free Models/i,
+  /(?:ADE|DAEX) Free Models (?:need a GitHub account|are locked|unlock (?:on |when |once ))/i,
+  /already unlocked (?:ADE|DAEX) Free Models/i,
+];
 const NO_CARDS = [/free_models_no_cards/, /(?:ADE|DAEX) Free Models are paid for by the (?:sponsored cards|ads)/i];
 /** The server's sentence for the full day (`DAY_USED_MESSAGE`); the minute's limits carry the same code. */
 const USED_UP = /used today's (?:ADE|DAEX) Free Models/i;
@@ -107,7 +112,9 @@ export function adeFreeModelsRefusalPresentation(refusal: AdeFreeModelsRefusal, 
     case "locked":
       return {
         title: `${BRAND.NAME} Free Models are locked`,
-        body: "Add a card (no charge) to unlock them. This chat is kept; retry once they're unlocked.",
+        body: message && !/Check your account in (?:ADE|DAEX) for details/i.test(message)
+          ? message
+          : "Connect a GitHub account (at least 30 days old) or add a card (no charge) to unlock them. This chat is kept; retry once they're unlocked.",
         technicalDetail,
       };
     case "no_cards":

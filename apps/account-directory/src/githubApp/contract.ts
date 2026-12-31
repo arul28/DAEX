@@ -119,6 +119,11 @@ export type GithubAppSignInStartRequest = {
   /** Web only: must start with `WEB_CLIENT_ORIGIN + "/"`. Ignored for other clients. */
   returnTo?: string;
   /**
+   * True when switching GitHub accounts (e.g. from a `github_used` or `github_too_new` hold):
+   * forces `oauth_reauth` with `prompt=select_account` so GitHub lets the person pick a different account.
+   */
+  pickAccount?: boolean;
+  /**
    * `install`: GitHub's Install & Authorize page. `authorize`: the sign-in
    * only. `auto`: the server installs unless the account's grant already
    * reaches an installation of the App. Left out: `authorize`, what a client

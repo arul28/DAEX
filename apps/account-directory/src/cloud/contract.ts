@@ -1723,16 +1723,20 @@ export const CLOUD_CONNECT_GITHUB_TITLE = "Connect GitHub to get your free cloud
  * names no number of credits (`plusCreditsWords`); `plusIncludedMilli` is kept
  * for callers that still pass it.
  */
-export function cloudFreeGithubSentence(state: CloudFreePlanGithubState, facts: { oldEnoughAt: number | null; plusIncludedMilli: number }): string | null {
+export function cloudFreeGithubSentence(
+  state: CloudFreePlanGithubState,
+  facts: { oldEnoughAt: number | null; plusIncludedMilli: number; githubLogin?: string | null },
+): string | null {
+  const login = facts.githubLogin?.trim() ? `@${facts.githubLogin.trim().replace(/^@/, "")}` : null;
   switch (state) {
     case "no_github":
       return `${CLOUD_CONNECT_GITHUB_TITLE}.`;
     case "too_new":
       return facts.oldEnoughAt != null
-        ? `Your GitHub account is new, so free credits start on ${formatCloudFreeGithubDay(facts.oldEnoughAt)}. Add a card (no charge) to start now.`
-        : "Your GitHub account is new, so free credits start when it is 30 days old. Add a card (no charge) to start now.";
+        ? `${login ? `GitHub account ${login}` : "Your GitHub account"} is under 30 days old, so free credits start on ${formatCloudFreeGithubDay(facts.oldEnoughAt)}. Add a card (no charge) to start now, or switch to another GitHub account.`
+        : `${login ? `GitHub account ${login}` : "Your GitHub account"} is under 30 days old, so free credits start when it is 30 days old. Add a card (no charge) to start now, or switch to another GitHub account.`;
     case "used":
-      return `This GitHub account already has a free plan on another DAEX account. ${plusCreditsWords(facts.plusIncludedMilli, null)}`;
+      return `${login ? `GitHub account ${login}` : "This GitHub account"} already unlocked a free plan on another DAEX account. Switch to a different GitHub account (at least 30 days old) or pick a paid plan.`;
     case "checking":
       return "DAEX couldn't check your GitHub account just now. It tries again in a few minutes.";
     default:

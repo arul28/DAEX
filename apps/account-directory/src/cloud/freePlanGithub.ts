@@ -707,7 +707,7 @@ export async function freePlanGithubOf(env: CloudEnv, account: AccountRow): Prom
     oldEnoughAt,
     canUnlockWithCard: state === "too_new",
     githubLogin: facts?.github_login ?? null,
-    sentence: cloudFreeGithubSentence(state, { oldEnoughAt, plusIncludedMilli: CLOUD_PLANS.plus.includedMilli }),
+    sentence: cloudFreeGithubSentence(state, { oldEnoughAt, plusIncludedMilli: CLOUD_PLANS.plus.includedMilli, githubLogin: facts?.github_login ?? null }),
   };
 }
 
@@ -768,21 +768,26 @@ export async function freeModelsLockOf(env: CloudEnv, account: AccountRow): Prom
     githubLogin: facts?.github_login ?? null,
     // A check still running clears on its own.
     canUnlockWithCard: reason !== "checking",
-    sentence: freeModelsLockSentence(reason, oldEnoughAt),
+    sentence: freeModelsLockSentence(reason, oldEnoughAt, facts?.github_login ?? null),
   };
 }
 
 /** The one sentence for each reason ADE Free Models are locked. */
-export function freeModelsLockSentence(reason: CloudFreeModelsLock["reason"], oldEnoughAt: number | null = null): string {
+export function freeModelsLockSentence(
+  reason: CloudFreeModelsLock["reason"],
+  oldEnoughAt: number | null = null,
+  githubLogin: string | null = null,
+): string {
+  const login = githubLogin?.trim() ? `@${githubLogin.trim().replace(/^@/, "")}` : null;
   switch (reason) {
     case "no_github":
       return "DAEX Free Models need a GitHub account at least 30 days old, or a payment card. Connect GitHub, or add a card (no charge) to unlock them.";
     case "too_new":
       return oldEnoughAt != null
-        ? `Your GitHub account is new, so DAEX Free Models unlock on ${formatCloudFreeGithubDay(oldEnoughAt)}. Add a card (no charge) to unlock them now.`
-        : "Your GitHub account is new, so DAEX Free Models unlock when it is 30 days old. Add a card (no charge) to unlock them now.";
+        ? `${login ? `GitHub account ${login}` : "Your GitHub account"} is under 30 days old, so DAEX Free Models unlock on ${formatCloudFreeGithubDay(oldEnoughAt)}. Switch to another GitHub account or add a card (no charge) to unlock them now.`
+        : `${login ? `GitHub account ${login}` : "Your GitHub account"} is under 30 days old, so DAEX Free Models unlock when it is 30 days old. Switch to another GitHub account or add a card (no charge) to unlock them now.`;
     case "used":
-      return "This GitHub account already unlocked DAEX Free Models on another DAEX account. Add a card (no charge) to unlock them here.";
+      return `${login ? `GitHub account ${login}` : "This GitHub account"} already unlocked DAEX Free Models on another DAEX account. Switch to a different GitHub account or add a card (no charge) to unlock them here.`;
     case "checking":
       return "Checking your GitHub account… DAEX Free Models unlock once that's done.";
   }

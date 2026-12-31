@@ -1901,7 +1901,7 @@ struct WorkTurnErrorBlockView: View, Equatable {
   }
 
   private var authAction: WorkTurnErrorAuthAction? {
-    if card.offersGitHubConnect { return .connectGitHub }
+    if card.offersGitHubConnect { return canSignIn ? .signIn : .connectGitHub }
     return workTurnErrorAuthAction(
       title: card.title,
       body: card.body ?? "",
@@ -1999,11 +1999,11 @@ struct WorkTurnErrorBlockView: View, Equatable {
           }
           if !usesWideBody {
             if let instruction {
-              Text(instruction)
-                .font(.footnote)
-                .foregroundStyle(ADEColor.textSecondary)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.top, 3)
+              WorkTurnErrorInstructionText(
+                fallback: instruction,
+                isFreeModelsLocked: card.freeModelRefusal == .locked
+              )
+              .padding(.top, 3)
             }
             cardButtons
               .padding(.top, 11)
@@ -2131,7 +2131,10 @@ struct WorkTurnErrorBlockView: View, Equatable {
     WorkPillWrapLayout(spacing: 12, lineSpacing: 4, wrapsBeforeCutting: true) {
       switch authAction {
       case .connectGitHub:
-        WorkTurnErrorConnectGitHubButton(customAction: onConnectGitHub)
+        WorkTurnErrorConnectGitHubButton(
+          customAction: onConnectGitHub,
+          isFreeModelsLocked: card.freeModelRefusal == .locked
+        )
       case .signIn:
         if let onSignIn {
           pill("Sign in", identifier: "Work.TurnError.SignIn", prominent: true, action: onSignIn)
@@ -2315,21 +2318,65 @@ struct WorkTurnErrorBlockView: View, Equatable {
   }
 }
 
+private struct WorkTurnErrorInstructionText: View {
+  let fallback: String
+  let isFreeModelsLocked: Bool
+  @ObservedObject private var cloudStore = AccountCloudStore.shared
+
+  private var resolvedText: String {
+    guard isFreeModelsLocked, let lock = cloudStore.account?.freeModels?.locked else { return fallback }
+    return lock.reason == CloudFreeModelsLock.checking
+      ? "Checking your GitHub account. \(Brand.name) Free Models unlock once that's done."
+      : lock.reasonLine
+  }
+
+  var body: some View {
+    Text(resolvedText)
+      .font(.footnote)
+      .foregroundStyle(ADEColor.textSecondary)
+      .fixedSize(horizontal: false, vertical: true)
+  }
+}
+
 /// Isolated GitHub connect pill so non-GitHub error blocks never observe
 /// `GitHubAccountConnection.shared`.
 private struct WorkTurnErrorConnectGitHubButton: View {
   var customAction: (() -> Void)? = nil
+  var isFreeModelsLocked: Bool = false
   @ObservedObject private var github = GitHubAccountConnection.shared
+  @ObservedObject private var cloudStore = AccountCloudStore.shared
   @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+  private var shouldSwitch: Bool {
+    guard let account = cloudStore.account else { return false }
+    if account.hasSwitchableGitHubHold { return true }
+    let lockReason = account.freeModels?.locked?.reason
+    return lockReason == CloudFreeModelsLock.used || lockReason == CloudFreeModelsLock.tooNew
+  }
+
+  private var isCheckingFreeModelsLock: Bool {
+    isFreeModelsLocked
+      && cloudStore.account?.freeModels?.locked?.reason == CloudFreeModelsLock.checking
+      && !shouldSwitch
+      && github.state.isConnected
+  }
 
   var body: some View {
     Button {
       ADEHaptics.light()
-      if let customAction {
+      if isCheckingFreeModelsLock {
+        Task { @MainActor in
+          await SyncMenuSafePublisher.shared.service.refreshCloudServerInstances()
+        }
+      } else if let customAction {
         customAction()
       } else {
         Task { @MainActor in
-          await github.connect()
+          if shouldSwitch {
+            await github.switchAccount()
+          } else {
+            await github.connect()
+          }
           if github.state.isConnected {
             await SyncMenuSafePublisher.shared.service.refreshCloudServerInstances()
           }
@@ -2341,12 +2388,20 @@ private struct WorkTurnErrorConnectGitHubButton: View {
           ProgressView()
             .controlSize(.mini)
             .tint(.white)
+        } else if isCheckingFreeModelsLock {
+          Image(systemName: "arrow.clockwise")
+            .font(.system(size: 13, weight: .semibold))
+            .accessibilityHidden(true)
         } else {
           Image("ProviderGitHub").renderingMode(.template).resizable().scaledToFit()
             .frame(width: 14, height: 14)
             .accessibilityHidden(true)
         }
-        Text(github.connecting ? "Connecting…" : "Connect GitHub")
+        Text(
+          isCheckingFreeModelsLock
+            ? "Check again"
+            : (github.connecting ? (shouldSwitch ? "Switching…" : "Connecting…") : (shouldSwitch ? "Switch GitHub account" : "Connect GitHub"))
+        )
       }
     }
     .buttonStyle(ADEKitButtonStyle(prominent: true, adaptive: dynamicTypeSize.isAccessibilitySize))

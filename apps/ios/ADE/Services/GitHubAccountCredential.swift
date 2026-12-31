@@ -708,7 +708,7 @@ final class GitHubAccountConnection: ObservableObject {
   /// Starts the GitHub sign-in in the web sheet and waits for its end.
   /// Pass `ephemeralSession: true` when switching accounts so Safari does not
   /// immediately reuse cookies from the currently held GitHub account.
-  func connect(forCloudLaunch: Bool = false, mode: ConnectMode = .auto, ephemeralSession: Bool = false) async {
+  func connect(forCloudLaunch: Bool = false, mode: ConnectMode = .auto, ephemeralSession: Bool = false, pickAccount: Bool = false) async {
     guard !connecting else { return }
     connecting = true
     offersSignInInstead = false
@@ -719,7 +719,9 @@ final class GitHubAccountConnection: ObservableObject {
     let requestedUserId = userId
     let authorizeURL: URL
     let start: GitHubAppSignInStartAnswer
-    switch await call("POST", path: "github/app/sign-in", body: ["client": "ios", "mode": mode.rawValue, "clientScheme": Self.clientScheme]) {
+    var body: [String: Any] = ["client": "ios", "mode": mode.rawValue, "clientScheme": Self.clientScheme]
+    if pickAccount { body["pickAccount"] = true }
+    switch await call("POST", path: "github/app/sign-in", body: body) {
     case .failure(.accountChanged):
       return
     case .failure(let failure):
@@ -762,7 +764,7 @@ final class GitHubAccountConnection: ObservableObject {
   /// Opens a fresh private GitHub auth sheet so the person can sign in with a
   /// different GitHub account (used when the current one is `too_new` or `used`).
   func switchAccount(forCloudLaunch: Bool = false) async {
-    await connect(forCloudLaunch: forCloudLaunch, mode: .auto, ephemeralSession: true)
+    await connect(forCloudLaunch: forCloudLaunch, mode: .authorize, ephemeralSession: true, pickAccount: true)
   }
 
   /// `ade://github/connected?signIn=…&status=…` reached the app outside the
@@ -834,11 +836,59 @@ final class GitHubAccountConnection: ObservableObject {
       await refreshStatus(force: true)
       let shouldPromptCloudLaunch = wantsCloudLaunch
         || AccountCloudStore.shared.account?.needsGitHubForFreeCredits == true
+      let expectedUserId = userId
       await SyncService.shared?.refreshCloudServerInstances()
-      if shouldPromptCloudLaunch,
-         let freshAccount = AccountCloudStore.shared.account,
-         cloudFreeGithubHoldLine(freshAccount) == nil {
-        cloudLaunchReadyAfterConnect = true
+      guard expectedUserId != nil, userId == expectedUserId else { return }
+      let freshAccount: CloudPhoneAccount?
+      if let sync = SyncService.shared, let client = await sync.cloudServerClient() {
+        freshAccount = await AccountCloudStore.shared.readAccountForPage(client)
+      } else {
+        freshAccount = nil
+      }
+      guard userId == expectedUserId else { return }
+      if let freshAccount, AccountCloudStore.shared.account == freshAccount {
+        if let holdLine = cloudFreeGithubHoldLine(freshAccount),
+           let state = freshAccount.freePlan?.github?.state,
+           state != "no_github" {
+          let rawLogin = freshAccount.freePlan?.github?.githubLogin ?? self.state.login
+          let atLogin = rawLogin?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            ? "@\(rawLogin!.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "^@", with: "", options: .regularExpression))"
+            : nil
+          let title: String
+          switch state {
+          case "used":
+            title = atLogin.map { "GitHub \($0) is already used on another account" }
+              ?? "This GitHub account is already used on another account"
+          case "too_new":
+            title = atLogin.map { "GitHub \($0) is under 30 days old" }
+              ?? "This GitHub account is under 30 days old"
+          default:
+            title = "Checking your GitHub account"
+          }
+          CloudLaneActions.shared.toast = ADEToastMessage(
+            text: title,
+            kind: .info,
+            detail: "GitHub is linked for repositories. \(holdLine)"
+          )
+        } else if let lock = freshAccount.freeModels?.locked,
+                  lock.reason != CloudFreeModelsLock.noGithub {
+          let rawLogin = lock.githubLogin ?? self.state.login
+          let atLogin = rawLogin?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            ? "@\(rawLogin!.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "^@", with: "", options: .regularExpression))"
+            : nil
+          let title = lock.reason == CloudFreeModelsLock.used
+            ? (atLogin.map { "GitHub \($0) is already used on another account" } ?? "This GitHub account is already used on another account")
+            : lock.reason == CloudFreeModelsLock.tooNew
+              ? (atLogin.map { "GitHub \($0) is under 30 days old" } ?? "This GitHub account is under 30 days old")
+              : "Checking your GitHub account"
+          CloudLaneActions.shared.toast = ADEToastMessage(
+            text: title,
+            kind: .info,
+            detail: "GitHub is linked for repositories. \(lock.reasonLine)"
+          )
+        } else if shouldPromptCloudLaunch {
+          cloudLaunchReadyAfterConnect = true
+        }
       }
     case "failed":
       problem = read?.resultCode == "denied" ? nil : "GitHub did not finish the sign-in. Try again."

@@ -4,7 +4,7 @@ import { tip, upstreamUrl } from "./gitProxy";
 import { changeHostedDeletion, createHostedProject, hostedDailyLimitReached, reserveHostedProject, readAccountProjectsCursor, readProject } from "../accountProjects/store";
 import { captureArtifactsEvent, type CloudWaitUntil } from "../cloud/analytics";
 import { accountBlocked, isCloudBlockedForRequest } from "../cloud/blocks";
-import { settleFreePlanGithub, isUnverifiedFreeAccount } from "../cloud/freePlanGithub";
+import { freePlanGithubOf, settleFreePlanGithub, isUnverifiedFreeAccount } from "../cloud/freePlanGithub";
 import { fail, json } from "../cloud/http";
 import { utcDay } from "../cloud/plans";
 import { readCloudSettings } from "../cloud/settings";
@@ -65,9 +65,17 @@ async function create(request: Request, env: CloudEnv, userId: string, body: Rec
   if (previous) return previous;
   let account = await loadAccount(env, userId, now);
   if (await settleFreePlanGithub(env, account, { now, waitUntil })) account = await loadAccount(env, userId, now);
-  if (accountRules(account) === "free" && (account.free_refused_at != null || account.free_github_hold != null ||
-    (await isUnverifiedFreeAccount(env, account) && (await readCloudSettings(env)).free_github_gate !== "open"))) {
-    return fail("verification_required", "Connect GitHub or add a card before creating a project.", 403);
+  if (accountRules(account) === "free") {
+    if (account.free_refused_at != null) {
+      return fail("verification_required", "This computer already used another account's free credits. Pick a paid plan or use another computer to create a project.", 403);
+    }
+    if (account.free_github_hold != null && (account.free_github_hold === "github_used" || await isUnverifiedFreeAccount(env, account))) {
+      const hold = await freePlanGithubOf(env, account);
+      return fail("verification_required", hold.sentence ?? "Connect GitHub or add a card before creating a project.", 403);
+    }
+    if (await isUnverifiedFreeAccount(env, account) && (await readCloudSettings(env)).free_github_gate !== "open") {
+      return fail("verification_required", "Connect GitHub or add a card before creating a project.", 403);
+    }
   }
   const limit = await unverifiedLimit(env, request, account, "hosted_create", now, waitUntil);
   if (limit.refusal) return limit.refusal;

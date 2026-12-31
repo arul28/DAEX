@@ -6,14 +6,14 @@ import type {
   GitHubAccountAppSetupAction,
   GitHubAccountAppSignInReadResult,
 } from "../../shared/types";
-import { cloudFreePlanOf } from "../../shared/adeCloud";
+import { cloudFreePlanOf, formatCloudFreeGithubDay } from "../../shared/adeCloud";
 import type { GithubConnectEntrySurface } from "../../shared/githubConnectFunnel";
 import { GITHUB_APP_INSTALL_URL } from "../../shared/github/githubAppIdentity";
 import { registerAccountOwnedCache } from "../state/accountOwnedCaches";
 import { refreshCloudAccountNow } from "../state/cloudAccountStore";
 import { clearGithubCloudConnectIntent, hasGithubCloudConnectIntent, setGithubCloudReady } from "./githubCloudReturn";
 import { refreshAccountGithubRepositoriesDetailed } from "./useAccountGithubReads";
-import { openExternalUrl } from "./openExternal";
+import { navigateToAppTarget, openExternalUrl } from "./openExternal";
 import { captureError, captureProblem } from "../../shared/sentry/capture";
 import { isTransientNetworkError } from "../../shared/fetchTransportFailure";
 import { READABLE_TOAST_DURATION_MS, dismissToast, showToast } from "../components/app/toast/toastStore";
@@ -325,7 +325,7 @@ export type GithubAccountAppSignInStartOutcome = "started" | "in_progress" | "fa
  */
 export async function startGithubAccountAppSignIn(
   onDone: () => void,
-  options: { mode?: "auto" | "install" | "authorize" } = {},
+  options: { mode?: "auto" | "install" | "authorize"; pickAccount?: boolean } = {},
 ): Promise<GithubAccountAppSignInStartOutcome> {
   const api = accountAppApi();
   if (store.phase.kind === "starting" || store.phase.kind === "waiting") return "in_progress";
@@ -342,7 +342,10 @@ export async function startGithubAccountAppSignIn(
   grantBefore = before?.connected ? before.connectedAt : null;
   // `auto`: the account server picks GitHub's Install & Authorize for a first connect (no mode is the old sign-in only).
   let startThrew = false;
-  const result = await api.start({ mode: options.mode ?? "auto" }).catch((error: unknown) => {
+  const result = await api.start({
+    mode: options.pickAccount ? "authorize" : (options.mode ?? "auto"),
+    ...(options.pickAccount ? { pickAccount: true } : {}),
+  }).catch((error: unknown) => {
     startThrew = true;
     reportGithubConnectError("start_threw", error);
     return {
@@ -512,11 +515,16 @@ export async function finishGithubConnect(input: {
   // Await `refreshGithubAccountApp()` BEFORE refreshing repositories so
   // `onGrantChanged("connected")` clears any cached negative `"not_connected"`
   // credential state before the direct GitHub read executes.
-  const [, freshAccount] = await Promise.all([
+  const [, firstAccount] = await Promise.all([
     refreshGithubAccountApp().catch(() => null),
     // No cloud account (no access, signed out) is a state, not a failure.
     readAfterGrant("account_refresh_failed", refreshCloudAccountNow),
   ]);
+  if (store.generation !== generation) return;
+  // `list()` coalesces concurrent reads while no cloud write bumped the epoch,
+  // so `firstAccount` may come from a read started before the new GitHub grant.
+  // Once settled, a follow-up read is guaranteed to start strictly post-grant.
+  const freshAccount = (await readAfterGrant("account_refresh_failed", refreshCloudAccountNow)) ?? firstAccount;
   if (store.generation !== generation) return;
   let reposCount: number | null = null;
   if (window.ade?.githubDirect) {
@@ -555,6 +563,64 @@ export async function finishGithubConnect(input: {
   }
   if (input.setupAction === "request") {
     showOrgApprovalToast(true);
+    return;
+  }
+  const freeModelsLock = freshAccount?.rules === "free" ? (freshAccount.freeModels?.locked ?? null) : null;
+  const heldReason = stillHeld
+    ? hold.state
+    : (freeModelsLock && freeModelsLock.reason !== "no_github" ? freeModelsLock.reason : null);
+  if (heldReason && heldReason !== "no_github") {
+    const rawLogin = hold?.githubLogin ?? freeModelsLock?.githubLogin ?? store.status?.githubLogin ?? null;
+    const atLogin = rawLogin?.trim() ? `@${rawLogin.trim().replace(/^@/, "")}` : null;
+    const oldEnoughAt = hold?.oldEnoughAt ?? freeModelsLock?.oldEnoughAt ?? null;
+    const switchAction = {
+      label: "Switch GitHub account",
+      variant: "primary" as const,
+      onClick: () => {
+        void import("./githubConnect").then(({ connectGithubForCloud }) => {
+          connectGithubForCloud(input.settled?.entry ?? "settings", { pickAccount: true, waitingToast: true });
+        });
+      },
+    };
+    const openCloudAction = {
+      label: "View free plan status",
+      variant: "secondary" as const,
+      onClick: () => navigateToAppTarget({ kind: "settings", entryId: "integrations.ade-cloud", machineId: null }),
+    };
+    const isRefused = freshAccount?.freePlan?.state === "refused";
+    if (heldReason === "used") {
+      showToast({
+        tone: "warning",
+        title: atLogin ? `GitHub ${atLogin} is already used on another account` : "This GitHub account is already used on another account",
+        message: stillHeld
+          ? `GitHub is linked for repositories, but each GitHub account can only unlock one ${BRAND.NAME} Free plan. Switch to a different GitHub account (at least 30 days old), or pick a paid plan.`
+          : `GitHub is linked for repositories, but each GitHub account can only unlock one ${BRAND.NAME} Free plan. Switch to a different GitHub account (at least 30 days old), add a card (no charge) for Free Models, or pick a paid plan.`,
+        actions: [switchAction, openCloudAction],
+        durationMs: READABLE_TOAST_DURATION_MS,
+      });
+      return;
+    }
+    if (heldReason === "too_new") {
+      showToast({
+        tone: "info",
+        title: atLogin ? `GitHub ${atLogin} is under 30 days old` : "This GitHub account is under 30 days old",
+        message: isRefused
+          ? "GitHub is linked for repositories. This computer already used another account's free plan, so free credits aren't available here."
+          : oldEnoughAt != null
+            ? `GitHub is linked for repositories. Free credits unlock on ${formatCloudFreeGithubDay(oldEnoughAt)} — or switch GitHub accounts or add a card (no charge) to start now.`
+            : "GitHub is linked for repositories. Free credits unlock when it is 30 days old — or switch GitHub accounts or add a card (no charge) to start now.",
+        actions: isRefused ? [openCloudAction] : [switchAction, openCloudAction],
+        durationMs: READABLE_TOAST_DURATION_MS,
+      });
+      return;
+    }
+    showToast({
+      tone: "info",
+      title: atLogin ? `Checking GitHub ${atLogin}` : "Checking your GitHub account",
+      message: `GitHub is linked for repositories. ${BRAND.NAME} is checking whether it qualifies for your free plan and will update your status in a moment.`,
+      actions: [switchAction, openCloudAction],
+      durationMs: READABLE_TOAST_DURATION_MS,
+    });
     return;
   }
   const noRepos = reposCount === 0;

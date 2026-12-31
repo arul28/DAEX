@@ -538,7 +538,16 @@ struct CloudHero: View {
         + (used > 0 ? " \(words.number(used)) extra \(words.unit) this month." : "")
     }
     guard account.freeRulesApply, freeHoursHeld(account) else { return nil }
-    let wait = "cloud computers wait until the free plan's check clears."
+    let wait: String
+    if account.freePlan?.state == "refused" {
+      wait = "this computer already used another account's \(words.free)."
+    } else if account.freePlan?.github?.state == "used" {
+      wait = "switch to another GitHub account to continue."
+    } else if account.freePlan?.github?.state == "checking" {
+      wait = "cloud computers wait until the GitHub check finishes."
+    } else {
+      wait = "cloud computers wait until your GitHub account is 30 days old."
+    }
     return (account.earnedHours?.leftMilli ?? 0) > 0
       ? "\(lead) bonus \(words.unit) run them first; then \(wait)"
       : "\(lead) \(wait)"

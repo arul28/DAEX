@@ -10,8 +10,11 @@ struct WorkNewChatMachineOption: Identifiable, Equatable {
   /// server's sentence. The option still shows; it is off for new work.
   var refusal: String? = nil
   /// True when the refusal is specifically the free-plan GitHub hold: tapping
-  /// the row connects GitHub directly instead of leaving a dead-end disabled row.
+  /// the row connects or switches GitHub directly instead of leaving a dead-end disabled row.
   var needsGitHubForFreeCredits: Bool = false
+  /// True when `needsGitHubForFreeCredits` is caused by a connected GitHub account
+  /// that is `used` or `too_new` (so tapping must open the account switcher).
+  var switchesGitHubForFreeCredits: Bool = false
   var isCloud: Bool { machineKey == ADECloudMachine.id }
   var id: String { machineKey ?? workOpenCheckoutFilterId }
 }
@@ -43,6 +46,7 @@ func workNewChatCloudOption(
 ) -> WorkNewChatMachineOption {
   let refusal = projectRefusal ?? store.startRefusal(.unknown)
   let needsGitHub = projectRefusal == nil && store.isBlockedByFreeCreditsGitHubHold(.unknown)
+  let switchesGitHub = needsGitHub && store.account?.hasSwitchableGitHubHold == true
   return WorkNewChatMachineOption(
     machineKey: ADECloudMachine.id,
     name: ADECloudMachine.name,
@@ -50,7 +54,8 @@ func workNewChatCloudOption(
     isLive: true,
     // The size is not picked yet: only what stops every size turns the pick off.
     refusal: refusal,
-    needsGitHubForFreeCredits: needsGitHub
+    needsGitHubForFreeCredits: needsGitHub,
+    switchesGitHubForFreeCredits: switchesGitHub
   )
 }
 
@@ -317,12 +322,18 @@ struct WorkNewChatMachineDropdown: View {
                 Button {
                   onSelect(option)
                   Task { @MainActor in
-                    await GitHubAccountConnection.shared.connect(forCloudLaunch: true)
+                    if option.switchesGitHubForFreeCredits {
+                      await GitHubAccountConnection.shared.switchAccount(forCloudLaunch: true)
+                    } else {
+                      await GitHubAccountConnection.shared.connect(forCloudLaunch: true)
+                    }
                   }
                 } label: {
                   Label {
                     Text(option.name)
-                    Text("Tap to connect GitHub for free cloud computers")
+                    Text(option.switchesGitHubForFreeCredits
+                      ? "Tap to switch GitHub account for free cloud computers"
+                      : "Tap to connect GitHub for free cloud computers")
                   } icon: {
                     Image(systemName: option.symbol)
                   }
