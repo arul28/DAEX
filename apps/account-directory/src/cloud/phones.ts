@@ -41,7 +41,7 @@ import { spendStatements, evaluateUnverifiedSpendBackstop, unverifiedLimit } fro
  */
 
 import { handleMacWebhook } from "./macProvider";
-import { isCloudBlocked, sendOwnerAlert } from "./blocks";
+import { accountBlocked, isCloudBlocked, sendOwnerAlert } from "./blocks";
 import { PHONE_CREDIT_MILLI_PER_MINUTE, accountWithUnsettledPhones, phoneBilledSecondsSql, phoneChargeSql, phoneCreditMilliOf, phoneRateOf, phoneSeconds, shownPhoneMinutes, unsettledPhoneMilli, wholePhoneMinutes } from "./credits";
 import { PHONE_MILLI_PER_MINUTE_V3 } from "./plans";
 import { settlePhoneAtEnd } from "./adPrice";
@@ -435,14 +435,21 @@ async function updatePhone(env: CloudEnv, session: PhoneSession, now: number): P
     ],
   });
   if (!saved) return null;
-  // Enforce entitlement & max_phones on webhook-recovered live sessions while keeping their billing row intact (#12).
+  // Enforce block status, entitlement & max_phones on webhook-recovered live sessions while keeping their billing row intact (#12).
   if (phoneFacts(session, now).state === "live") {
-    const [access, liveCountRow] = await Promise.all([
+    const [blocked, access, liveCountRow] = await Promise.all([
+      isCloudBlocked(env, userId),
       phoneAccess(env, userId),
       env.DB.prepare("select count(*) as cnt from cloud_phones where user_id = ? and state = 'live'").bind(userId).first<{ cnt: number }>(),
     ]);
-    if (access.access !== "on" || Number(liveCountRow?.cnt ?? 0) > access.maxPhones) {
-      await stopPhone(env, userId, session.id, now, access.access !== "on" ? "access_removed" : "phone_limit_reached");
+    if (blocked || access.access !== "on" || Number(liveCountRow?.cnt ?? 0) > access.maxPhones) {
+      const stopWhy = blocked ? "account_blocked" : access.access !== "on" ? "access_removed" : "phone_limit_reached";
+      const stopped = await stopPhone(env, userId, session.id, now, stopWhy);
+      if (!stopped && blocked) {
+        // Ensure the 1-minute stopPhonesDue cron retries immediately on transient provider failure.
+        await env.DB.prepare("update cloud_phones set stop_at = min(coalesce(stop_at, ?), ?), updated_at = ? where phone_id = ? and state = 'live'")
+          .bind(now, now, now, session.id).run();
+      }
     }
   }
   logCloud("cloud.phone_recovered", { userId, phoneId: session.id, slot });
@@ -615,7 +622,13 @@ async function stopPhone(env: CloudEnv, userId: string, phoneId: string, now: nu
 /** Stops every live phone of an account (a block, a removal from the beta, a deletion). */
 export async function stopAccountPhones(env: CloudEnv, userId: string, now: number, why: string): Promise<void> {
   const live = await env.DB.prepare("select phone_id from cloud_phones where user_id = ? and state = 'live'").bind(userId).all<{ phone_id: string }>();
-  for (const { phone_id: phoneId } of live.results ?? []) await stopPhone(env, userId, phoneId, now, why);
+  for (const { phone_id: phoneId } of live.results ?? []) {
+    const stopped = await stopPhone(env, userId, phoneId, now, why);
+    if (!stopped) {
+      await env.DB.prepare("update cloud_phones set stop_at = min(coalesce(stop_at, ?), ?), updated_at = ? where phone_id = ? and state = 'live'")
+        .bind(now, now, now, phoneId).run();
+    }
+  }
 }
 
 /** The credits the period's phones used (thousandths), a running one's time so far included. Rows from before credits count none. */
@@ -1571,6 +1584,7 @@ const PHONE_EXTEND_CLAIM_MS = 60_000;
  * account's effective credit ceiling.
  */
 async function extendPhone(request: Request, env: CloudEnv, userId: string, now: number): Promise<Response> {
+  if (await isCloudBlocked(env, userId)) return accountBlocked();
   const body = await readJson(request);
   if (!body) return fail("bad_request", "That request could not be read.", 400);
   const slot = normalizeCloudPhoneSlot(body.slot);
@@ -1952,6 +1966,7 @@ async function startPhone(
   maxPhones: number,
   waitUntil?: CloudWaitUntil,
 ): Promise<Response> {
+  if (await isCloudBlocked(env, userId)) return accountBlocked();
   const plan = planIdOf(context.account);
   const slot = context.slot;
   const strict = body.strictProvider === true;

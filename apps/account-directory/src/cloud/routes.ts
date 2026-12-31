@@ -3643,6 +3643,8 @@ function writeBucketOf(path: string, method: string): CloudRequestBucket | null 
   if (method === "GET" || method === "HEAD" || method === "OPTIONS") return null;
   if ([CLOUD_PATHS.sessions, CLOUD_PATHS.git, CLOUD_PATHS.mentions, CLOUD_PATHS.capsules, CLOUD_PATHS.backups].some((route) => path.startsWith(`${route}/`))) return "uploads";
   if (path === CLOUD_PATHS.prProof || LAUNCH_FILE_ROUTE.test(path) || CHAT_PROOF_ROUTE.test(path)) return "uploads";
+  // Saved-chat writes share the generous uploads budget (1,200/min); queued chat messages enforce their own dedicated limiter.
+  if (path.startsWith(`${CLOUD_PATHS.chats}/`) && !chatMessagesRouteOf(path)) return "uploads";
   if (path === CLOUD_EDGE_PATHS.limits || EVENT_WAKES_ROUTE.test(path) || PR_WAKES_ROUTE.test(path) || path.startsWith(`${CLOUD_PATHS.snapshots}/`)) return "settings";
   return null;
 }

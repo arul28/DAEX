@@ -1,3 +1,4 @@
+import { ACCOUNT_BLOCKED_MESSAGE, isCloudBlocked } from "./blocks";
 import type { CloudUpdateChannel } from "./contract";
 import {
   registerJobKind,
@@ -305,6 +306,9 @@ async function stepFork(env: CloudEnv, job: JobRow, ctx: JobContext, params: Sna
   }
 
   if (!fork) {
+    if (await isCloudBlocked(env, job.user_id)) {
+      return { kind: "fail", error: ACCOUNT_BLOCKED_MESSAGE, code: "account_blocked", refused: true };
+    }
     const forkName = `snap-${params.snapshotId.slice(0, 8)}`;
     try {
       fork = await ctx.provider.forkInstance(params.sourceInstanceId, {
