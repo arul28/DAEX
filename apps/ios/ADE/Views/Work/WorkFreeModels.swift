@@ -283,6 +283,7 @@ func workAdeFreeDayIsUsed(_ message: String) -> Bool {
 enum WorkAdeFreeHeldRefusal: String {
   case noAds = "free_models_no_ads"
   case connectGitHub = "free_models_connect_github"
+  case locked = "free_models_locked"
   case modelDayOver = "free_models_limit"
   case planRequired = "free_models_plan_required"
   /// Ads are off for the account: a no, or no yes yet where one is needed first.
@@ -294,6 +295,7 @@ enum WorkAdeFreeHeldRefusal: String {
     case .consent: return "Ads are off"
     case .noAds: return "This model needs ads"
     case .connectGitHub: return "Free model limit reached"
+    case .locked: return "\(Brand.name) Free Models are locked"
     case .planRequired: return "Included with \(Brand.name) Plus"
     case .modelDayOver: return "Daily free limit reached"
     }
@@ -319,6 +321,10 @@ func workAdeFreeHeldRefusal(message: String, detail: String?) -> WorkAdeFreeHeld
   if carries(.planRequired) || message.contains("This free model is included with \(Brand.name) Plus") { return .planRequired }
   if carries(.noAds) { return .noAds }
   if carries(.connectGitHub) { return .connectGitHub }
+  if carries(.locked)
+    || message.range(of: "to unlock (ADE|DAEX) Free Models|(ADE|DAEX) Free Models (need a GitHub account|are locked|unlock (on |when |once ))|already unlocked (ADE|DAEX) Free Models", options: [.regularExpression, .caseInsensitive]) != nil {
+    return .locked
+  }
   if message.localizedCaseInsensitiveContains("used today's allowance for this model") { return .modelDayOver }
   if carries(.modelDayOver), message.localizedCaseInsensitiveContains("daily free limit reached") { return .modelDayOver }
   let dayOver = message.range(of: "(comes back|resets) \(workAdeFreeResetWords)", options: [.regularExpression, .caseInsensitive]) != nil
@@ -1649,13 +1655,15 @@ struct WorkFreeModelsLockSheet: View {
                 .accessibilityIdentifier("Work.FreeModelsLock.SignInProvider")
             }
             if canSwitchGithub && lock.reason == CloudFreeModelsLock.used {
-              WorkSponsoredCTA(title: github.connecting ? "Switching…" : "Switch GitHub account", primary: false) { switchGitHub() }
+              WorkSponsoredCTA(title: github.connecting ? "Switching…" : "Switch GitHub account", primary: true) { switchGitHub() }
                 .disabled(github.connecting)
                 .accessibilityIdentifier("Work.FreeModelsLock.SwitchGitHub")
             }
             WorkSponsoredCTA(
               title: "OK",
-              primary: lock.reason != CloudFreeModelsLock.noGithub && lock.reason != CloudFreeModelsLock.tooNew
+              primary: lock.reason != CloudFreeModelsLock.noGithub
+                && lock.reason != CloudFreeModelsLock.tooNew
+                && !(canSwitchGithub && lock.reason == CloudFreeModelsLock.used)
             ) { onDone() }
               .accessibilityIdentifier("Work.FreeModelsLock.OK")
           }
@@ -1735,11 +1743,12 @@ struct WorkFreeModelsLockSheet: View {
 struct WorkFreeModelsChatNotice: View {
   let state: CloudFreeModelsState
   @ObservedObject private var store = CloudSponsoredStore.shared
+  @State private var unlockSheetOpen = false
 
-  private enum Action { case allowTracking, openSettings }
+  private enum Action { case unlock, allowTracking, openSettings }
 
   private var line: (symbol: String, text: String, action: Action?)? {
-    if let lock = state.locked { return ("lock.fill", lock.chatLine, nil) }
+    if let lock = state.locked { return ("lock.fill", lock.chatLine, lock.isChecking ? nil : .unlock) }
     // Tracking only matters once the person said yes to these models: before that the sheet asks.
     if state.granted {
       if store.tracking == CloudSponsoredTracking.notDetermined {
@@ -1770,11 +1779,11 @@ struct WorkFreeModelsChatNotice: View {
           .fixedSize(horizontal: false, vertical: true)
         if let action = line.action {
           Spacer(minLength: 4)
-          Button(action == .allowTracking ? "Allow" : "Settings") { run(action) }
+          Button(action == .unlock ? "Unlock" : action == .allowTracking ? "Allow" : "Settings") { run(action) }
             .font(.system(size: 12, weight: .semibold))
             .foregroundStyle(ADEColor.accent)
             .buttonStyle(.plain)
-            .accessibilityIdentifier("Work.FreeModels.ChatNotice.Tracking")
+            .accessibilityIdentifier(action == .unlock ? "Work.FreeModels.ChatNotice.Unlock" : "Work.FreeModels.ChatNotice.Tracking")
         }
       }
       .frame(maxWidth: .infinity, alignment: .leading)
@@ -1783,11 +1792,18 @@ struct WorkFreeModelsChatNotice: View {
       // One element to read; with a button, the button stays its own control.
       .accessibilityElement(children: line.action == nil ? .combine : .contain)
       .accessibilityIdentifier("Work.FreeModels.ChatNotice")
+      .sheet(isPresented: $unlockSheetOpen) {
+        if let lock = state.locked {
+          WorkFreeModelsLockSheet(lock: lock, modelName: "\(Brand.name) Free Models", onDone: { unlockSheetOpen = false })
+        }
+      }
     }
   }
 
   private func run(_ action: Action) {
     switch action {
+    case .unlock:
+      unlockSheetOpen = true
     case .allowTracking:
       Task { @MainActor in await store.askTrackingOnce() }
     case .openSettings:

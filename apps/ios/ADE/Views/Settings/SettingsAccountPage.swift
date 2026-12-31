@@ -421,6 +421,17 @@ struct SettingsAccountPage: View {
       ) {
         ADESettingsRows {
           githubAccountRow
+          if github.state.isConnected,
+             let cloudAccount = cloudStore.account,
+             cloudAccount.hasSwitchableGitHubHold,
+             let holdLine = cloudFreeGithubHoldLine(cloudAccount) {
+            SettingsInlineNotice(
+              message: holdLine,
+              tone: .warn,
+              actionTitle: github.connecting ? "Switching…" : "Switch GitHub account",
+              action: { Task { await github.switchAccount() } }
+            )
+          }
           if github.cloudLaunchReadyAfterConnect,
              github.state.isConnected,
              let cloudAccount = cloudStore.account,
@@ -457,9 +468,14 @@ struct SettingsAccountPage: View {
       ADESettingsLoadingRow(title: "Checking GitHub…")
     case .connected(let login):
       ADESettingsRow(title: streamerMode ? "GitHub connected" : "Connected as @\(login)", symbol: "checkmark.seal", tint: .green) {
-        Button(githubDisconnecting ? "Disconnecting…" : "Disconnect") { confirmGitHubDisconnect = true }
-          .buttonStyle(ADEKitButtonStyle())
-          .disabled(githubDisconnecting)
+        HStack(spacing: 8) {
+          Button(github.connecting ? "Switching…" : "Switch") { Task { await github.switchAccount() } }
+            .buttonStyle(ADEKitButtonStyle())
+            .disabled(github.connecting || githubDisconnecting)
+          Button(githubDisconnecting ? "Disconnecting…" : "Disconnect") { confirmGitHubDisconnect = true }
+            .buttonStyle(ADEKitButtonStyle())
+            .disabled(githubDisconnecting || github.connecting)
+        }
       }
     case .needsReauth:
       githubConnectRow(

@@ -307,20 +307,25 @@ struct CloudFreeModelsLock: Decodable, Equatable {
   /// words only (`cloudCardElsewhereLine`). An unknown reason shows the
   /// server's sentence.
   var reasonLine: String {
+    let trimmedLogin = githubLogin?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let atLogin = (trimmedLogin?.isEmpty == false) ? "@\(trimmedLogin!.replacingOccurrences(of: "^@", with: "", options: .regularExpression))" : nil
     switch reason {
     case Self.noGithub:
       return "To unlock these models, connect a GitHub account at least 30 days old."
     case Self.tooNew:
+      let who = atLogin.map { "GitHub account \($0)" } ?? "Your GitHub account"
       if let oldEnoughAt {
-        return "Your GitHub account is new, so \(Brand.name) Free Models unlock on \(cloudFreeGithubDay(oldEnoughAt))."
+        return "\(who) is under 30 days old, so \(Brand.name) Free Models unlock on \(cloudFreeGithubDay(oldEnoughAt)). Switch to another GitHub account to unlock now."
       }
-      return "Your GitHub account is new, so \(Brand.name) Free Models unlock when it is 30 days old."
+      return "\(who) is under 30 days old, so \(Brand.name) Free Models unlock when it is 30 days old. Switch to another GitHub account to unlock now."
     case Self.used:
-      return "This GitHub account already unlocked \(Brand.name) Free Models on another \(Brand.name) account."
+      let who = atLogin.map { "GitHub account \($0)" } ?? "This GitHub account"
+      return "\(who) already unlocked \(Brand.name) Free Models on another \(Brand.name) account. Switch to a different GitHub account (at least 30 days old)."
     case Self.checking:
       return "\(Brand.name) Free Models unlock once that's done."
     default:
-      return sentence.isEmpty ? "\(Brand.name) Free Models are locked for this account." : sentence
+      let safe = sentence.isEmpty ? nil : cloudPhoneWords(sentence)
+      return safe ?? "\(Brand.name) Free Models are locked for this account."
     }
   }
 
@@ -331,7 +336,7 @@ struct CloudFreeModelsLock: Decodable, Equatable {
 
   /// One line for the chat that runs one (its next request is refused).
   var chatLine: String {
-    isChecking ? "Checking your GitHub account…" : canUnlockWithCard ? "\(Brand.name) Free Models are locked. \(cloudCardElsewhereLine)" : reasonLine
+    isChecking ? "Checking your GitHub account…" : reasonLine
   }
 }
 

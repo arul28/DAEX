@@ -408,10 +408,14 @@ extension HubInlineComposer {
       let change = error as? AccountProjectsClient.ChangeError
       // Clear pending state on any definitive rejection so retries never carry over stale state.
       if change?.unconfirmed != true { HubNewProjectRequest.clearAll() }
-      errorMessage = change?.message ?? SyncUserFacingError.message(for: error)
-      // The account must connect GitHub or add a card first: the server's
-      // sentence shows with the control that connects GitHub.
-      if change?.code == "verification_required" { errorIsGitHubHold = true }
+      if change?.code == "verification_required" {
+        errorIsGitHubHold = true
+        errorMessage = AccountCloudStore.shared.account.flatMap(cloudFreeGithubHoldLine)
+          ?? cloudPhoneWords(change?.message)
+          ?? "Connect a GitHub account (at least 30 days old) before creating a project."
+      } else {
+        errorMessage = change?.message ?? SyncUserFacingError.message(for: error)
+      }
       // The answer was lost: the project may exist. The fresh list then moves
       // the destination to it, so the next send does not make a second one.
       holdsDestination = false

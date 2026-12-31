@@ -327,6 +327,21 @@ struct WorkNewChatMachineDropdown: View {
                     Image(systemName: option.symbol)
                   }
                 }
+              } else if option.refusal != nil,
+                        AccountCloudStore.shared.account?.hasSwitchableGitHubHold == true {
+                Button {
+                  onSelect(option)
+                  Task { @MainActor in
+                    await GitHubAccountConnection.shared.switchAccount(forCloudLaunch: true)
+                  }
+                } label: {
+                  Label {
+                    Text(option.name)
+                    Text("Tap to switch GitHub account for free cloud computers")
+                  } icon: {
+                    Image(systemName: option.symbol)
+                  }
+                }
               } else {
                 Button {
                   onSelect(option)

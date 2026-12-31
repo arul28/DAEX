@@ -1355,13 +1355,25 @@ async function freeGateClosed(env: CloudEnv, account: AccountRow): Promise<boole
 async function newPhoneRefusal(env: CloudEnv, context: PhoneContext, now: number, { freeCap, waitUntil }: { freeCap: boolean; waitUntil?: CloudWaitUntil }): Promise<{ reason: string; answer: Response } | null> {
   if (env.CLOUD_PHONES_PAUSED?.trim() === "1") return { reason: "paused", answer: fail("phone_paused", "New DAEX Cloud iPhones are paused for a moment. Try again soon.", 503) };
   if (await freeGateClosed(env, context.account)) {
+    if (context.account.free_github_hold != null && (context.account.free_github_hold === "github_used" || await isUnverifiedFreeAccount(env, context.account))) {
+      const hold = await freePlanGithubOf(env, context.account);
+      return { reason: "free_github_hold", answer: fail("free_github_hold", hold.sentence ?? "This account's free plan is on hold.", 403) };
+    }
     return { reason: "github_required", answer: fail("github_required", "Connect GitHub or add a card to start a cloud iPhone.", 403) };
   }
   if (freeCap && await freeCapRefuses(env, context.account, now, waitUntil)) {
     return { reason: "free_cap", answer: fail("phone_unavailable", "The DAEX Cloud iPhone can't start right now. Try again soon.", 503) };
   }
   const credits = startRefusal(context);
-  return credits ? { reason: credits.code, answer: fail(credits.code, credits.message, 402, { minutes: minutesOf(context.usage) }) } : null;
+  if (credits) {
+    if (accountRules(context.account) === "free" && context.account.free_github_hold != null
+        && (context.account.free_github_hold === "github_used" || await isUnverifiedFreeAccount(env, context.account))) {
+      const hold = await freePlanGithubOf(env, context.account);
+      return { reason: "free_github_hold", answer: fail("free_github_hold", hold.sentence ?? "This account's free plan is on hold.", 403) };
+    }
+    return { reason: credits.code, answer: fail(credits.code, credits.message, 402, { minutes: minutesOf(context.usage) }) };
+  }
+  return null;
 }
 
 /**
@@ -2858,7 +2870,7 @@ async function deviceBuildAllowance(
     if (account.free_refused_at != null) {
       return { refusal: fail("free_plan_refused", CLOUD_NO_FREE_PLAN_WAY_OUT.trim(), 403) };
     }
-    if (account.free_github_hold != null) {
+    if (account.free_github_hold != null && (account.free_github_hold === "github_used" || await isUnverifiedFreeAccount(env, account))) {
       const hold = await freePlanGithubOf(env, account);
       return { refusal: fail("free_github_hold", hold.sentence ?? "This account's free plan is on hold.", 403) };
     }

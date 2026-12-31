@@ -414,7 +414,7 @@ final class AccountCloudStore: ObservableObject {
   func isBlockedByFreeCreditsGitHubHold(_ size: CloudStartSize) -> Bool {
     let isAccountBlocked = access.map { $0.readOnly || !$0.enabled } ?? false
     return !isAccountBlocked
-      && account?.needsGitHubForFreeCredits == true
+      && account?.hasActionableGitHubHoldForFreeCredits == true
       && startRefusal(size) != nil
   }
 
@@ -1325,6 +1325,6 @@ enum CloudFreeGithubHoldSnapshot {
 /// sends) of an account the GitHub rule holds: the hold in the phone's words,
 /// instead of the server's "out of credits". Nil for every other refusal.
 func cloudFreeGithubHoldRefusal(code: String) -> String? {
-  guard code == "out_of_hours" || code == "free_github_hold" else { return nil }
+  guard code == "out_of_hours" || code == "free_github_hold" || code == "github_required" else { return nil }
   return CloudFreeGithubHoldSnapshot.current
 }

@@ -456,6 +456,7 @@ export function logGithubApp(args: {
     | "github_app.abandoned_confirms_dropped"
     | "github_app.account_lookup_failed"
     | "github_app.account_age_save_failed"
+    | "github_app.free_claim_check_failed"
     | "github_app.install_requested"
     | "github_app.installed_elsewhere"
     | "github_app.sign_in_update_reauth"
@@ -478,6 +479,7 @@ export function logGithubApp(args: {
     || event === "github_app.refresh_unpersisted_dropped"
     || event === "github_app.account_lookup_failed"
     || event === "github_app.account_age_save_failed"
+    || event === "github_app.free_claim_check_failed"
     || event === "github_app.account_auth_failed";
   (failed ? console.error : console.log)(JSON.stringify(line));
   // Worker logs keep one request in ten, so a failed sign-in can leave no

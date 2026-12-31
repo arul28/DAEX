@@ -292,14 +292,15 @@ async function handleSignInStart(request: Request, env: GithubAppEnv, rt: Github
   // a `redirect_uri`. A Worker that names it (`GITHUB_APP_INSTALL_CALLBACK_ORIGIN`,
   // any of its hostnames: they share this database) expects the callback there;
   // a Worker that doesn't (a dev Worker sharing the App) only signs in.
+  const pickAccount = body.pickAccount === true;
   const installCallback = installCallbackOrigin(env);
-  const connectMode: GithubAppConnectMode = !installCallback || requested === "authorize"
+  const connectMode: GithubAppConnectMode = pickAccount || !installCallback || requested === "authorize"
     ? "oauth_reauth"
     : requested === "install" ? "install_and_auth" : await autoConnectMode(rt, userId, now);
 
   // The callback this sign-in expects: the install page's is the App's first callback URL.
   const callbackOrigin = connectMode === "install_and_auth" && installCallback ? installCallback : new URL(request.url).origin;
-  const response: GithubAppSignInStartResponse = await openSignIn(rt, { userId, client, returnTo, connectMode, requested, callbackOrigin, now });
+  const response: GithubAppSignInStartResponse = await openSignIn(rt, { userId, client, returnTo, connectMode, requested, pickAccount, callbackOrigin, now });
   captureGithubAppConnect(env, waitUntil, userId, { step: "started", client, connectMode }, response.signInId, now);
   return json(response, 201);
 }
@@ -813,7 +814,29 @@ async function saveSignIn(
   const location = clientReturn(row, "ok");
   if (location) return redirect(location, how.redirectStatus);
   const account = how.account !== undefined ? how.account : await clerkUserOrNull(env, row.user_id);
-  return connectedPage({ githubLogin: user.login, adeAccount: maskEmail(account?.emails[0]) }, replacedLogin, row.setup_action === "request", rt.app.name);
+  let freePlanNote: string | null = null;
+  if (rt.app.name === "app") {
+    const conflict = await rt.db.prepare(`
+      select c.user_id as holder
+      from cloud_free_github_claims c
+      where c.github_user_id = ?1
+        and c.user_id <> ?2
+        and not exists (select 1 from cloud_free_github_claims own where own.user_id = ?2)
+        and not exists (
+          select 1 from cloud_accounts a
+          where a.user_id = ?2
+            and (a.plan <> 'free' or a.comp_plan is not null or a.free_github_exempt = 1 or a.stripe_subscription_id is not null)
+        )
+      limit 1
+    `).bind(user.id, row.user_id).first<{ holder: string }>().catch((error: unknown) => {
+      logSignInApp(rt, { event: "github_app.free_claim_check_failed", userId: row.user_id, message: error instanceof Error ? error.message : "unknown" });
+      return null;
+    });
+    if (conflict) {
+      freePlanNote = `Note: GitHub @${user.login} already unlocked a free plan on another DAEX account, so it won't unlock free credits or DAEX Free Models here. Switch to a different GitHub account in DAEX or pick a paid plan.`;
+    }
+  }
+  return connectedPage({ githubLogin: user.login, adeAccount: maskEmail(account?.emails[0]) }, replacedLogin, row.setup_action === "request", rt.app.name, freePlanNote);
 }
 
 // ---------------------------------------------------------------------------

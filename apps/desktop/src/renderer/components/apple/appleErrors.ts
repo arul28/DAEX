@@ -208,6 +208,8 @@ export function makeAppleWakeRefusalError(message: string): Error & { code: stri
   return err;
 }
 
+const CLOUD_VERIFICATION_CODES = new Set(["github_required", "free_github_hold", "free_plan_refused", "unverified_ip_rate_limited"]);
+
 /**
  * One sentence for the strip, the raw text for `Details`, and the button that
  * would help. Never throws and never returns an empty sentence.
@@ -218,6 +220,13 @@ export function describeAppleError(error: unknown): AppleErrorDescription {
   const code = codeOf(error);
   if (code === APPLE_WAKE_REFUSAL_CODE) {
     return { sentence: stripped || "Couldn’t wake the computer just now.", detail, notice: true, action: "wake", wakeRefused: true };
+  }
+  if (CLOUD_VERIFICATION_CODES.has(code)) {
+    return {
+      sentence: stripped || "Connect a GitHub account (at least 30 days old) or add a card in Settings to continue.",
+      detail,
+      notice: true,
+    };
   }
   const haystack = `${code} ${stripped}`;
   for (const rule of RULES) {

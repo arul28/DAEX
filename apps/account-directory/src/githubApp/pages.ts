@@ -103,7 +103,13 @@ const APPROVAL_PENDING_NOTE = "Your organization's owners need to approve DAEX f
 const REQUEST_SENT_NOTE = "Your organization's owners need to approve DAEX for GitHub. Nothing is connected yet: once they approve, connect GitHub again in DAEX.";
 
 /** Desktop and CLI: the grant is saved. `replacedLogin`: the account was connected to another GitHub user before. */
-export function connectedPage(identity: PageIdentity, replacedLogin: string | null, approvalPending = false, use: PageUse = "app"): Response {
+export function connectedPage(
+  identity: PageIdentity,
+  replacedLogin: string | null,
+  approvalPending = false,
+  use: PageUse = "app",
+  freePlanNote: string | null = null,
+): Response {
   const disconnect = use === "upstream"
     ? "disconnect GitHub on any Upstream issue in DAEX"
     : use === "copilot"
@@ -113,6 +119,7 @@ export function connectedPage(identity: PageIdentity, replacedLogin: string | nu
     ? `<p class="note">This replaced GitHub @${escapeHtml(replacedLogin)}. If you did not want that, ${disconnect} and connect again.</p>`
     : "";
   const approval = approvalPending ? `<p class="note">${APPROVAL_PENDING_NOTE}</p>` : "";
+  const freePlan = freePlanNote ? `<p class="note">${escapeHtml(freePlanNote)}</p>` : "";
   const document = brandDocument({
     title: use === "copilot" ? "GitHub Copilot is connected" : "GitHub is connected",
     card: `<p class="sub">${use === "upstream"
@@ -125,6 +132,7 @@ ${identityChain({
     ade: { label: ADE_LABEL, value: identity.adeAccount ?? "Your DAEX account", dim: !identity.adeAccount },
     state: "linked",
   })}
+${freePlan}
 ${replaced}
 ${approval}
 <p class="stop"><strong>Not you?</strong> ${disconnect[0]!.toUpperCase()}${disconnect.slice(1)}.</p>`,

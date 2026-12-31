@@ -6,14 +6,14 @@ import type {
   GitHubAccountAppSetupAction,
   GitHubAccountAppSignInReadResult,
 } from "../../shared/types";
-import { cloudFreePlanOf } from "../../shared/adeCloud";
+import { cloudFreePlanOf, formatCloudFreeGithubDay } from "../../shared/adeCloud";
 import type { GithubConnectEntrySurface } from "../../shared/githubConnectFunnel";
 import { GITHUB_APP_INSTALL_URL } from "../../shared/github/githubAppIdentity";
 import { registerAccountOwnedCache } from "../state/accountOwnedCaches";
 import { refreshCloudAccountNow } from "../state/cloudAccountStore";
 import { clearGithubCloudConnectIntent, hasGithubCloudConnectIntent, setGithubCloudReady } from "./githubCloudReturn";
 import { refreshAccountGithubRepositoriesDetailed } from "./useAccountGithubReads";
-import { openExternalUrl } from "./openExternal";
+import { navigateToAppTarget, openExternalUrl } from "./openExternal";
 import { captureError, captureProblem } from "../../shared/sentry/capture";
 import { isTransientNetworkError } from "../../shared/fetchTransportFailure";
 import { READABLE_TOAST_DURATION_MS, dismissToast, showToast } from "../components/app/toast/toastStore";
@@ -325,7 +325,7 @@ export type GithubAccountAppSignInStartOutcome = "started" | "in_progress" | "fa
  */
 export async function startGithubAccountAppSignIn(
   onDone: () => void,
-  options: { mode?: "auto" | "install" | "authorize" } = {},
+  options: { mode?: "auto" | "install" | "authorize"; pickAccount?: boolean } = {},
 ): Promise<GithubAccountAppSignInStartOutcome> {
   const api = accountAppApi();
   if (store.phase.kind === "starting" || store.phase.kind === "waiting") return "in_progress";
@@ -342,7 +342,10 @@ export async function startGithubAccountAppSignIn(
   grantBefore = before?.connected ? before.connectedAt : null;
   // `auto`: the account server picks GitHub's Install & Authorize for a first connect (no mode is the old sign-in only).
   let startThrew = false;
-  const result = await api.start({ mode: options.mode ?? "auto" }).catch((error: unknown) => {
+  const result = await api.start({
+    mode: options.pickAccount ? "authorize" : (options.mode ?? "auto"),
+    ...(options.pickAccount ? { pickAccount: true } : {}),
+  }).catch((error: unknown) => {
     startThrew = true;
     reportGithubConnectError("start_threw", error);
     return {
@@ -555,6 +558,58 @@ export async function finishGithubConnect(input: {
   }
   if (input.setupAction === "request") {
     showOrgApprovalToast(true);
+    return;
+  }
+  const freeModelsLock = freshAccount?.rules === "free" ? (freshAccount.freeModels?.locked ?? null) : null;
+  const heldReason = stillHeld
+    ? hold.state
+    : (freeModelsLock && freeModelsLock.reason !== "no_github" ? freeModelsLock.reason : null);
+  if (heldReason && heldReason !== "no_github") {
+    const rawLogin = hold?.githubLogin ?? freeModelsLock?.githubLogin ?? store.status?.githubLogin ?? null;
+    const atLogin = rawLogin?.trim() ? `@${rawLogin.trim().replace(/^@/, "")}` : null;
+    const oldEnoughAt = hold?.oldEnoughAt ?? freeModelsLock?.oldEnoughAt ?? null;
+    const switchAction = {
+      label: "Switch GitHub account",
+      variant: "primary" as const,
+      onClick: () => {
+        void import("./githubConnect").then(({ connectGithubForCloud }) => {
+          connectGithubForCloud(input.settled?.entry ?? "settings", { pickAccount: true, waitingToast: true });
+        });
+      },
+    };
+    const openCloudAction = {
+      label: "View free plan status",
+      variant: "secondary" as const,
+      onClick: () => navigateToAppTarget({ kind: "settings", entryId: "cloud", machineId: null }),
+    };
+    if (heldReason === "used") {
+      showToast({
+        tone: "warning",
+        title: atLogin ? `GitHub ${atLogin} is already used on another account` : "This GitHub account is already used on another account",
+        message: `GitHub is linked for repositories, but each GitHub account can only unlock one ${BRAND.NAME} Free plan. Switch to a different GitHub account (at least 30 days old), or add a card / pick a paid plan.`,
+        actions: [switchAction, openCloudAction],
+        durationMs: READABLE_TOAST_DURATION_MS,
+      });
+      return;
+    }
+    if (heldReason === "too_new") {
+      showToast({
+        tone: "info",
+        title: atLogin ? `GitHub ${atLogin} is under 30 days old` : "This GitHub account is under 30 days old",
+        message: oldEnoughAt != null
+          ? `GitHub is linked for repositories. Free credits unlock on ${formatCloudFreeGithubDay(oldEnoughAt)} — or switch GitHub accounts or add a card (no charge) to start now.`
+          : "GitHub is linked for repositories. Free credits unlock when it is 30 days old — or switch GitHub accounts or add a card (no charge) to start now.",
+        actions: [switchAction, openCloudAction],
+        durationMs: READABLE_TOAST_DURATION_MS,
+      });
+      return;
+    }
+    showToast({
+      tone: "info",
+      title: "Checking your GitHub account",
+      message: `GitHub is linked for repositories. ${BRAND.NAME} is verifying it for your free plan and will unlock automatically in a moment.`,
+      durationMs: READABLE_TOAST_DURATION_MS,
+    });
     return;
   }
   const noRepos = reposCount === 0;

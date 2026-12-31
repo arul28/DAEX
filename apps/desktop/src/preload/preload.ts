@@ -15469,7 +15469,12 @@ const adeBridge = {
     // go to this window's main process (registerGithubAccountAppIpc.ts).
     getAccountAppStatus: bindInvoke<GitHubAccountAppAccountStatus>(IPC.githubGetAccountAppStatus),
     startAccountAppSignIn: async (args?: GitHubAccountAppSignInStartArgs): Promise<GitHubAccountAppSignInStartResult> =>
-      ipcRenderer.invoke(IPC.githubStartAccountAppSignIn, args?.mode ? { mode: args.mode } : undefined),
+      ipcRenderer.invoke(
+        IPC.githubStartAccountAppSignIn,
+        args?.mode || args?.pickAccount
+          ? { ...(args.mode ? { mode: args.mode } : {}), ...(args.pickAccount ? { pickAccount: true } : {}) }
+          : undefined,
+      ),
     readAccountAppSignIn: async (args: { signInId: string }): Promise<GitHubAccountAppSignInReadResult> => {
       const result = await ipcRenderer.invoke(IPC.githubReadAccountAppSignIn, args) as GitHubAccountAppSignInReadResult;
       if (result.ok && result.status === "done") {

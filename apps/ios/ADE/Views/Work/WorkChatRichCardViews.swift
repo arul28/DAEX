@@ -1893,8 +1893,16 @@ struct WorkTurnErrorBlockView: View, Equatable {
   }
 
   private var friendlyContent: WorkFriendlyTurnErrorContent {
-    workFriendlyTurnErrorContent(
-      body: card.body ?? workUnfinishedTurnFallbackBody,
+    let rawBody: String
+    if card.freeModelRefusal == .locked,
+       let reasonLine = AccountCloudStore.shared.account?.freeModels?.locked?.reasonLine
+    {
+      rawBody = reasonLine
+    } else {
+      rawBody = card.body ?? workUnfinishedTurnFallbackBody
+    }
+    return workFriendlyTurnErrorContent(
+      body: rawBody,
       technicalDetail: card.technicalDetail,
       category: resolvedCategory
     )
@@ -2320,7 +2328,15 @@ struct WorkTurnErrorBlockView: View, Equatable {
 private struct WorkTurnErrorConnectGitHubButton: View {
   var customAction: (() -> Void)? = nil
   @ObservedObject private var github = GitHubAccountConnection.shared
+  @ObservedObject private var cloudStore = AccountCloudStore.shared
   @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+  private var shouldSwitch: Bool {
+    guard let account = cloudStore.account else { return false }
+    if account.hasSwitchableGitHubHold { return true }
+    let lockReason = account.freeModels?.locked?.reason
+    return lockReason == CloudFreeModelsLock.used || lockReason == CloudFreeModelsLock.tooNew
+  }
 
   var body: some View {
     Button {
@@ -2329,7 +2345,11 @@ private struct WorkTurnErrorConnectGitHubButton: View {
         customAction()
       } else {
         Task { @MainActor in
-          await github.connect()
+          if shouldSwitch {
+            await github.switchAccount()
+          } else {
+            await github.connect()
+          }
           if github.state.isConnected {
             await SyncMenuSafePublisher.shared.service.refreshCloudServerInstances()
           }
@@ -2346,7 +2366,7 @@ private struct WorkTurnErrorConnectGitHubButton: View {
             .frame(width: 14, height: 14)
             .accessibilityHidden(true)
         }
-        Text(github.connecting ? "Connecting…" : "Connect GitHub")
+        Text(github.connecting ? (shouldSwitch ? "Switching…" : "Connecting…") : (shouldSwitch ? "Switch GitHub account" : "Connect GitHub"))
       }
     }
     .buttonStyle(ADEKitButtonStyle(prominent: true, adaptive: dynamicTypeSize.isAccessibilitySize))

@@ -43,6 +43,15 @@ import {
   type GithubAccountAppSignInPhase,
 } from "../../lib/useGithubAccountApp";
 import { connectGithubForCloud } from "../../lib/githubConnect";
+import { refreshCloudAccount, useCloudAccount } from "../../state/cloudAccountStore";
+import {
+  CloudFreeGithubHold,
+  cloudFreeCreditsHoldActions,
+  freeModelsLockHold,
+  freePlanGithubHold,
+  useCloudFreeUnlock,
+} from "../settings/cloudDashboard/CloudFreeGithubNotice";
+import { openCloudPlanSettings } from "../remoteTargets/openCloudPlanSettings";
 import { isGithubServiceUnavailable } from "../../../shared/githubServiceHealth";
 import { plainErrorText } from "../../lib/plainError";
 import { BRAND } from "../../../shared/brand";
@@ -388,11 +397,14 @@ export function GitHubAppInstallPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loadStatus, onAccountAppChanged, pinKey]);
 
-  const startAccountSignIn = useCallback(() => {
+  const startAccountSignIn = useCallback((pickAccount = false) => {
     setDeviceMessage(null);
     setDeviceError(null);
-    connectGithubForCloud("settings", { onDone: accountSignInDone });
+    connectGithubForCloud("settings", { onDone: accountSignInDone, ...(pickAccount ? { pickAccount: true } : {}) });
   }, [accountSignInDone]);
+  const cloudAccount = useCloudAccount(true);
+  const freeCreditsHold = useAccountFlow && accountAppUi.connected ? freePlanGithubHold(cloudAccount) : null;
+  const { busy: cardUnlockBusy, addCard: startCardUnlock } = useCloudFreeUnlock({ purpose: freeCreditsHold ? "credits" : "free-models" });
   const signInInstead = useCallback(() => {
     void restartGithubAccountAppSignInAsAuthorize(accountSignInDone);
   }, [accountSignInDone]);
@@ -519,7 +531,18 @@ export function GitHubAppInstallPanel({
       </button>
     )
   ) : null;
-  // The account's sign-in: one control, behind a confirm (it stops every computer of the account).
+  // The account's sign-in: switch or disconnect (disconnect stops every computer of the account).
+  const accountSwitchControl = useAccountFlow && accountAppUi.connected ? (
+    <button
+      type="button"
+      style={compact ? secondaryBtnStyle : undefined}
+      {...(compact ? {} : { className: "ade-modern-btn" })}
+      onClick={() => startAccountSignIn(true)}
+      disabled={authBusy || disconnecting}
+    >
+      {accountFlowBusy ? "Waiting for GitHub" : "Switch GitHub account"}
+    </button>
+  ) : null;
   const accountDisconnectControl = useAccountFlow && accountAppUi.connected ? (
     <button
       type="button"
@@ -532,6 +555,26 @@ export function GitHubAppInstallPanel({
     </button>
   ) : null;
   const disconnectControl = useAccountFlow ? accountDisconnectControl : legacyDisconnectControl;
+  const freeModelsHold = useAccountFlow && accountAppUi.connected && !freeCreditsHold && cloudAccount?.freeModels?.locked
+    ? freeModelsLockHold(cloudAccount.freeModels.locked)
+    : null;
+  const activeFreeHold = freeCreditsHold ?? (freeModelsHold && freeModelsHold.reason !== "no_github" ? freeModelsHold : null);
+  const freeHoldNotice = !compact && activeFreeHold && activeFreeHold.reason !== "no_github" ? (
+    <CloudFreeGithubHold
+      hold={activeFreeHold}
+      purpose={freeCreditsHold ? "credits" : "free-models"}
+      plusIncludedMilli={cloudAccount?.catalog?.plans?.plus?.includedMilli ?? null}
+      actions={cloudFreeCreditsHoldActions(activeFreeHold, {
+        addCard: () => void startCardUnlock(),
+        cardBusy: cardUnlockBusy,
+        connectGithub: () => startAccountSignIn(false),
+        switchGithub: () => startAccountSignIn(true),
+        connecting: accountFlowBusy,
+        seePlans: openCloudPlanSettings,
+        checkAgain: refreshCloudAccount,
+      })}
+    />
+  ) : null;
   const accountFlowNotes = useAccountFlow ? accountFlowPhaseNote(accountPhase, compact, signInInstead) : null;
   // This machine's own sign-in is a different GitHub user than the account's:
   // ADE keeps this machine's and asks (decision C4).
@@ -764,15 +807,17 @@ export function GitHubAppInstallPanel({
                 <p className="ade-ig-note">Live updates stop on this machine until you authorize again.</p>
               ) : null}
               {loginMismatchNotice}
+              {freeHoldNotice}
               {deviceBlock}
               {accountFlowNotes}
               {deviceMessage ? <p className="ade-ig-note">{deviceMessage}</p> : null}
               {deviceError ? (
                 <Banner layout="inline" model={{ id: "github-app-auth-error", tone: "error", title: "GitHub authorization didn't finish", detail: deviceError }} />
               ) : null}
-              {!accountChecking && (accountCta || disconnectControl) ? (
+              {!accountChecking && (accountCta || accountSwitchControl || disconnectControl) ? (
                 <div className="ade-ig-step-actions">
                   {accountCta}
+                  {accountSwitchControl}
                   {disconnectControl}
                 </div>
               ) : null}

@@ -28,7 +28,9 @@ export function cloudFreeGithubHeroLine(github: CloudFreePlanGithub): string | n
         ? `Free credits start ${formatCloudFreeGithubDay(github.oldEnoughAt)}.`
         : `Free credits start when your GitHub account is ${CLOUD_FREE_GITHUB_MIN_AGE_DAYS} days old.`;
     case "used":
-      return "No free credits on this account yet.";
+      return github.githubLogin?.trim()
+        ? `GitHub @${github.githubLogin.trim().replace(/^@/, "")} already has a free plan.`
+        : "This GitHub account already has a free plan.";
     case "checking":
       return "Checking your GitHub account for free credits.";
     default:
@@ -90,18 +92,22 @@ export function freeModelsLockHold(lock: CloudFreeModelsLock): CloudFreeGithubHo
 
 /** The hold's title: what is held and why, in a few words. */
 export function cloudFreeGithubHoldTitle(hold: CloudFreeGithubHoldFacts, purpose: CloudFreeGithubHoldPurpose): string {
-  const who = hold.githubLogin ? `Your GitHub account ${hold.githubLogin}` : "Your GitHub account";
+  const atLogin = hold.githubLogin?.trim() ? `@${hold.githubLogin.trim().replace(/^@/, "")}` : null;
   switch (hold.reason) {
     case "no_github":
       return purpose === "credits"
         ? CLOUD_CONNECT_GITHUB_TITLE
         : hold.canUnlockWithCard
-          ? `${BRAND.NAME} Free Models: add GitHub or a card`
+          ? `${BRAND.NAME} Free Models: connect GitHub or add a card`
           : `Connect GitHub to unlock ${BRAND.NAME} Free Models`;
     case "too_new":
-      return `${who} is new`;
+      return atLogin ? `GitHub ${atLogin} is under 30 days old` : "Your GitHub account is under 30 days old";
     case "used":
-      return purpose === "credits" ? "This GitHub account already has a free plan" : "This GitHub account is already in use";
+      return atLogin
+        ? `GitHub ${atLogin} is already used on another account`
+        : purpose === "credits"
+          ? "This GitHub account already has a free plan"
+          : "This GitHub account is already used on another account";
     case "checking":
       return "Checking your GitHub account…";
   }
@@ -128,12 +134,12 @@ export function cloudFreeGithubHoldDetail(hold: CloudFreeGithubHoldFacts, purpos
       ? `${BRAND.NAME} Free Models unlock once the check is done. It runs again in a few minutes.`
       : `Add a card (no charge) to unlock ${BRAND.NAME} Free Models.`;
   }
-  return cloudFreeGithubSentence(hold.reason, { oldEnoughAt: hold.oldEnoughAt, plusIncludedMilli: plusIncludedMilli ?? 0 }) ?? "";
+  return cloudFreeGithubSentence(hold.reason, { oldEnoughAt: hold.oldEnoughAt, plusIncludedMilli: plusIncludedMilli ?? 0, githubLogin: hold.githubLogin }) ?? "";
 }
 
-/** Only a GitHub account whose free plan is someone else's warns; connecting GitHub, a new account or a check that runs again reads calm. */
-export function cloudFreeGithubHoldTone(hold: CloudFreeGithubHoldFacts, purpose: CloudFreeGithubHoldPurpose): "warning" | "info" {
-  return hold.reason === "used" && purpose === "credits" ? "warning" : "info";
+/** A GitHub account already claimed on another DAEX account warns across both credits and Free Models; connecting GitHub, a new account, or a check reads calm. */
+export function cloudFreeGithubHoldTone(hold: CloudFreeGithubHoldFacts, _purpose: CloudFreeGithubHoldPurpose): "warning" | "info" {
+  return hold.reason === "used" ? "warning" : "info";
 }
 
 /** The detail under `CLOUD_CONNECT_GITHUB_TITLE`. */
@@ -237,9 +243,13 @@ export function cloudFreeCreditsHoldActions(hold: CloudFreeGithubHoldFacts, hand
   addCard: () => void;
   cardBusy: boolean;
   connectGithub: () => void;
+  /** Switches to a different GitHub account (`pickAccount: true`); defaults to `connectGithub` when omitted. */
+  switchGithub?: () => void;
   /** A connect is open on GitHub: the button says where to finish, and brings back its Cancel and Sign in instead. */
   connecting?: boolean;
   seePlans: () => void;
+  /** Omit the "See plans" button when already rendered inside the Plans section. */
+  hideSeePlans?: boolean;
   checkAgain: () => void;
 }): NoticeAction[] {
   const actions: NoticeAction[] = [];
@@ -259,12 +269,12 @@ export function cloudFreeCreditsHoldActions(hold: CloudFreeGithubHoldFacts, hand
   if (hold.reason === "too_new" || hold.reason === "used") {
     actions.push({
       label: handlers.connecting ? "Finish on GitHub…" : "Switch GitHub account",
-      variant: "secondary",
+      variant: hold.reason === "used" && !hold.canUnlockWithCard ? "primary" : "secondary",
       icon: <GithubLogo />,
-      onClick: handlers.connectGithub,
+      onClick: handlers.switchGithub ?? handlers.connectGithub,
     });
   }
-  if (hold.reason === "used") actions.push({ label: "See plans", variant: "secondary", onClick: handlers.seePlans });
+  if (hold.reason === "used" && !handlers.hideSeePlans) actions.push({ label: "See plans", variant: "secondary", onClick: handlers.seePlans });
   if (hold.reason === "checking") actions.push({ label: "Check again", variant: "secondary", onClick: handlers.checkAgain });
   return actions;
 }
@@ -291,8 +301,10 @@ export function CloudFreeGithubNotice({ account, onChanged }: { account: CloudAc
         addCard: () => void addCard(),
         cardBusy: busy,
         connectGithub: () => connectGithubForCloud("cloud_dashboard"),
+        switchGithub: () => connectGithubForCloud("cloud_dashboard", { pickAccount: true }),
         connecting,
         seePlans: toPlans,
+        hideSeePlans: true,
         checkAgain: onChanged,
       })}
     />

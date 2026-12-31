@@ -241,6 +241,35 @@ describe("GitHub App sign-in", () => {
     expect(await read.json()).toMatchObject({ status: "done", resultCode: "ok" });
   });
 
+  it("pickAccount forces oauth_reauth with prompt=select_account and surfaces a free-plan conflict note only for Free accounts", async () => {
+    Object.assign(env, { GITHUB_APP_INSTALL_URL: `${WEB}/apps/daex-test/installations/new` });
+    const started = await call("POST", "/github/app/sign-in", { client: "desktop", mode: "auto", pickAccount: true });
+    expect(started.status).toBe(201);
+    const { authorizeUrl, connectMode } = await started.json() as { authorizeUrl: string; connectMode: string };
+    const parsed = new URL(authorizeUrl);
+    expect(connectMode).toBe("oauth_reauth");
+    expect(parsed.pathname).toBe("/login/oauth/authorize");
+    expect(parsed.searchParams.get("prompt")).toBe("select_account");
+
+    // Another DAEX user already claimed GitHub id 4242 on the free plan.
+    db.raw.prepare("insert into cloud_free_github_claims (github_user_id, user_id, claimed_at) values (?, ?, ?)")
+      .run(4242, "user_other", Date.now());
+    const page = await toConfirmPage();
+    const connected = await confirmForm({ signIn: page.signInId, confirm: page.confirm, choice: "connect" });
+    expect(connected.status).toBe(200);
+    const freeHtml = await connected.text();
+    expect(freeHtml).toContain("already unlocked a free plan on another DAEX account");
+
+    // Paid account connecting the same GitHub does not get the Free-plan hold note.
+    const now = Date.now();
+    db.raw.prepare("insert into cloud_accounts (user_id, plan, included_milli, used_milli, period_start, period_end, created_at, updated_at) values (?, 'pro', 2000000, 0, ?, ?, ?, ?)")
+      .run(userId, now, now + 86_400_000, now, now);
+    const paidPage = await toConfirmPage();
+    const paidConnected = await confirmForm({ signIn: paidPage.signInId, confirm: paidPage.confirm, choice: "connect" });
+    expect(paidConnected.status).toBe(200);
+    expect(await paidConnected.text()).not.toContain("already unlocked a free plan on another DAEX account");
+  });
+
   // GitHub answers as user 4242. The page protects an account from a forwarded link, so it may go only when
   // Clerk already verified that very GitHub user for this account.
   it.each([

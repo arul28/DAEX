@@ -1672,6 +1672,10 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
   if ((!isMove || size.tier !== "small") && await isUnverifiedFreeAccount(env, account)) {
     if ((isMove || clientMetadata.ade_made_by_agent === "automation" || isProduction(env) || account.unverified_admitted_at != null)
         && (await readCloudSettings(env)).free_github_gate !== "open") {
+      if (account.free_github_hold != null) {
+        const hold = await freePlanGithubOf(env, account);
+        return refused(fail("free_github_hold", hold.sentence ?? "This account's free plan is on hold.", 403));
+      }
       return refused(fail("github_required", "Connect GitHub or add a card to start a new computer.", 403));
     }
     if (soft && (size.tier !== "small" || computers.length >= 1)) {
@@ -1972,6 +1976,10 @@ async function planFork(
   const soft = network?.soft ?? await tightUnverifiedCreates(env, account.user_id, now);
   if (await isUnverifiedFreeAccount(env, account)) {
     if ((isProduction(env) || account.unverified_admitted_at != null) && (await readCloudSettings(env)).free_github_gate !== "open") {
+      if (account.free_github_hold != null) {
+        const hold = await freePlanGithubOf(env, account);
+        return no(fail("free_github_hold", hold.sentence ?? "This account's free plan is on hold.", 403));
+      }
       return no(fail("github_required", "Connect GitHub or add a card to start a new computer.", 403));
     }
     if (soft && (size.tier !== "small" || computers.length >= 1)) {
@@ -3115,6 +3123,10 @@ async function tierChangeRefusal(env: CloudEnv, account: AccountRow, size: Cloud
   const network = request ? await unverifiedLimit(env, request, account, "cloud_create", now, waitUntil) : null;
   if (network?.refusal) return network.refusal;
   if (await isUnverifiedFreeAccount(env, account) && (await readCloudSettings(env)).free_github_gate !== "open") {
+    if (account.free_github_hold != null) {
+      const hold = await freePlanGithubOf(env, account);
+      return fail("free_github_hold", hold.sentence ?? "This account's free plan is on hold.", 403);
+    }
     return fail("github_required", "Connect GitHub or add a card to use a larger computer.", 403);
   }
   if (network?.soft ?? await tightUnverifiedCreates(env, account.user_id, now)) {
@@ -4356,6 +4368,10 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
       const network = await unverifiedLimit(env, request, account, "cloud_create", now, waitUntil);
       if (network.refusal) return network.refusal;
       if (await isUnverifiedFreeAccount(env, account) && (await readCloudSettings(env)).free_github_gate !== "open") {
+        if (account.free_github_hold != null) {
+          const hold = await freePlanGithubOf(env, account);
+          return fail("free_github_hold", hold.sentence ?? "This account's free plan is on hold.", 403);
+        }
         return fail("github_required", "Connect GitHub or add a card to run cloud automations.", 403);
       }
     }

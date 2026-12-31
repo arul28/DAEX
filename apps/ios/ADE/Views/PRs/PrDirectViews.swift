@@ -196,18 +196,27 @@ struct GitHubSignInInsteadButton: View {
 /// live PR, Issue, or Git action fails with a GitHub authentication error.
 struct GitHubAuthRecoveryControls: View {
   @ObservedObject private var connection = GitHubAccountConnection.shared
+  @ObservedObject private var cloudStore = AccountCloudStore.shared
   var forCloudLaunch: Bool = false
   var showHostCliHintWhenConnected: Bool = false
   var connectAccessibilityIdentifier: String = "GitHub.AuthRecovery.Connect"
   var onConnected: (@MainActor () async -> Void)? = nil
   var onRetry: (() -> Void)? = nil
 
+  private var shouldSwitch: Bool {
+    forCloudLaunch && cloudStore.account?.hasSwitchableGitHubHold == true
+  }
+
   var body: some View {
     VStack(alignment: .leading, spacing: 6) {
       HStack(spacing: 8) {
         Button {
           Task { @MainActor in
-            await connection.connect(forCloudLaunch: forCloudLaunch)
+            if shouldSwitch {
+              await connection.switchAccount(forCloudLaunch: forCloudLaunch)
+            } else {
+              await connection.connect(forCloudLaunch: forCloudLaunch)
+            }
             if connection.state.isConnected && connection.problem == nil {
               await onConnected?()
             }
@@ -223,7 +232,7 @@ struct GitHubAuthRecoveryControls: View {
                 .aspectRatio(contentMode: .fit)
                 .frame(width: 13, height: 13)
             }
-            Text(connection.connecting ? "Connecting…" : "Connect GitHub")
+            Text(connection.connecting ? (shouldSwitch ? "Switching…" : "Connecting…") : (shouldSwitch ? "Switch GitHub account" : "Connect GitHub"))
           }
         }
         .buttonStyle(ADEKitButtonStyle(prominent: true, brand: ADEColor.accentDeep))
