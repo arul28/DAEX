@@ -464,6 +464,7 @@ extension WorkChatSessionView {
       WorkChatMessageBubble(
         message: withAssistantReactionOverride(message),
         isStreaming: message.id == streamingAssistantMessageId,
+        refreshDisabled: isStreamingTurn || sessionStatus == "active" || sessionStatus == "ended",
         onRunUnprocessed: onRunUnprocessedMessage,
         onEditUnprocessed: onEditUnprocessedMessage,
         onDismissUnprocessed: onDismissUnprocessedMessage,

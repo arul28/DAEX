@@ -2291,6 +2291,7 @@ struct WorkStructuredQuestionCard: View {
       sharedFreeform: isPaged ? "" : (freeformByQuestion[question.questionId] ?? ""),
       isPaged: isPaged
     )
+    guard Set(questions.map(\.questionId)).count == questions.count else { return nil }
     let complete = questions.allSatisfy { $0.canStayEmpty || payload.answers[$0.questionId] != nil }
     guard (complete && !payload.answers.isEmpty) || (!isPaged && payload.sharedFreeform != nil) else { return nil }
     return payload

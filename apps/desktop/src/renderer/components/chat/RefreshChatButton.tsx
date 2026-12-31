@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import { ArrowClockwise, Check } from "@phosphor-icons/react";
+import { plainErrorText } from "../../lib/plainError";
 import { isAdeAvailable } from "../../lib/adeAvailability";
 import { awakeSessionPin } from "../../state/cloudSavedChatsSync";
 import { useAgentChatApi, useChatPaneScope } from "./agentChatApi";
@@ -17,7 +18,7 @@ export function RefreshChatButton({ sessionId, active }: { sessionId: string; ac
   if (!isAdeAvailable(call) || scope?.kind === "lane_share_guest") return null;
 
   const refresh = async () => {
-    if (busy || active) return;
+    if (busy || active || outcome) return;
     setBusy(true);
     setError(undefined);
     try {
@@ -25,7 +26,7 @@ export function RefreshChatButton({ sessionId, active }: { sessionId: string; ac
         call({ sessionId }, scope ? target : await awakeSessionPin(target, sessionId)));
       setOutcome(result.refreshed ? "Chat refreshed. Tools load on your next message." : "No pending integration changes.");
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Could not refresh this chat.");
+      setError(plainErrorText(cause, "Could not refresh this chat."));
     } finally {
       setBusy(false);
     }
@@ -33,20 +34,18 @@ export function RefreshChatButton({ sessionId, active }: { sessionId: string; ac
 
   return (
     <div className="mt-2 flex flex-wrap items-center gap-2 font-sans text-xs text-fg/70" data-thread-comment-ignore>
-      {outcome ? (
-        <span role="status" className="inline-flex items-center gap-1.5"><Check size={14} aria-hidden />{outcome}</span>
-      ) : (
-        <button
-          type="button"
-          className="inline-flex items-center gap-1.5 rounded-lg border border-border/50 bg-surface-raised px-3 py-1.5 font-medium text-fg transition-colors enabled:hover:bg-fg/10 focus-visible:ring-2 focus-visible:ring-fg/30 disabled:opacity-50"
-          title={active ? "Wait for this turn to finish" : "Keep the conversation and reload integrations on your next message"}
-          disabled={busy || active}
-          onClick={refresh}
-        >
-          <ArrowClockwise size={14} className={busy ? "animate-spin" : undefined} aria-hidden />
-          {busy ? "Refreshing…" : "Refresh chat"}
-        </button>
-      )}
+      <button
+        type="button"
+        className="inline-flex items-center gap-1.5 rounded-lg border border-border/50 bg-surface-raised px-3 py-1.5 font-medium text-fg transition-colors focus-visible:ring-2 focus-visible:ring-fg/30 aria-disabled:opacity-70 [@media(pointer:coarse)]:min-h-11"
+        title={active ? "Wait for this turn to finish" : "Keep the conversation and reload integrations on your next message"}
+        aria-label={active ? "Refresh chat after this turn finishes" : undefined}
+        aria-disabled={busy || active || !!outcome}
+        onClick={refresh}
+      >
+        {outcome ? <Check size={14} aria-hidden /> : <ArrowClockwise size={14} className={busy ? "animate-spin" : undefined} aria-hidden />}
+        {busy ? "Refreshing…" : outcome ? "Up to date" : "Refresh chat"}
+      </button>
+      <span role="status">{outcome}</span>
       {error ? <span role="alert">{error}</span> : null}
     </div>
   );

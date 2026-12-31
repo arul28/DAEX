@@ -1,3 +1,4 @@
+import { mcpLocalAddressHint } from "../settings/mcp/mcpChatsPickUp";
 import { useCallback, useState } from "react";
 import { ArrowSquareOut, Copy, Plugs, SpinnerGap } from "@phosphor-icons/react";
 import type { PendingInputRequest } from "../../../shared/types";
@@ -191,6 +192,7 @@ export function McpServerRequestComposer({
           </span>
         ) : null}
       </McpRunsLine>
+      {mcpLocalAddressHint(server.url) ? <PromptCardFact>{mcpLocalAddressHint(server.url)}</PromptCardFact> : null}
       {asked.length || copied.length ? (
         <div className="ade-pc-row" data-fields={asked.length}>
           {asked.length ? (

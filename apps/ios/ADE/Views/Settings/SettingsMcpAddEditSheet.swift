@@ -221,6 +221,13 @@ struct SettingsMcpAddEditSheet: View {
         .keyboardType(.URL)
         .textInputAutocapitalization(.never)
         .autocorrectionDisabled(true)
+        if let host = URL(string: url.trimmingCharacters(in: .whitespacesAndNewlines))?.host?.lowercased(),
+           ApiConnectionValidation.isLoopbackHost(host) || host.hasSuffix(".localhost")
+             || host == "0.0.0.0" || host.range(of: #"^127(\.[0-9]{1,3}){3}$"#, options: .regularExpression) != nil {
+          Text("Each computer connects to itself at this address. Select only computers running this server.")
+            .font(.footnote)
+            .foregroundStyle(ADEColor.textSecondary)
+        }
       }
       .padding(.horizontal, ADEKit.inset)
       .padding(.vertical, 11)

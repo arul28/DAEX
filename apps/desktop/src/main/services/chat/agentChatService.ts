@@ -1985,6 +1985,7 @@ import {
   retractedMessageIds,
   steerReachedModel,
   type UserMessageChatEvent,
+  assistantRefreshOffer,
 } from "../../../shared/chatTranscript";
 import {
   backgroundWorkFromSummary,
@@ -11316,7 +11317,8 @@ function endsPreviewTextBlock(event: AgentChatEvent): boolean {
     || event.type === "step_boundary";
 }
 
-function normalizePreview(text: string, maxChars = 220): string | null {
+function normalizePreview(candidate: string, maxChars = 220): string | null {
+  const { text } = assistantRefreshOffer(candidate, true);
   let end = text.length;
   while (end > 0) {
     const start = text.lastIndexOf("\n", end - 1) + 1;

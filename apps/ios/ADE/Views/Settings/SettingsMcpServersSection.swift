@@ -61,7 +61,7 @@ private struct SettingsMcpServersSection: View {
   var body: some View {
     ADESettingsSection(
       "MCP servers",
-      hint: "Direct MCP servers for your projects, synced across your selected computers and \(Brand.cloudName). Works even when your computers are asleep.",
+      hint: "Choose which computers and projects can use each server. Each computer must be able to reach it.",
       symbol: "puzzlepiece.extension",
       tint: .violet,
       trailing: {

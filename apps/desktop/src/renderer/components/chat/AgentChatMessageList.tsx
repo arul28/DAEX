@@ -116,7 +116,7 @@ import { canHostMcpApps, McpAppCard } from "./McpAppFrame";
 import { MCP_APP_CARD_VARIANT } from "../../../shared/mcpApp";
 import { latestScenePreviewOutput, ScenePreviewThumb } from "./ScenePreviewThumb";
 import { SCENE_FENCE_LANGUAGE } from "../../../shared/chatScene";
-import { userMessageStartsTurn } from "../../../shared/chatTranscript";
+import { assistantRefreshOffer, userMessageStartsTurn } from "../../../shared/chatTranscript";
 import { MarkdownBlock } from "./chatMarkdownBlock";
 import { RefreshChatButton } from "./RefreshChatButton";
 import { ChatRowRenderBoundary } from "./ChatRenderBoundary";
@@ -3351,6 +3351,7 @@ function renderEvent(
      * Copy float into the gap above that line instead of reserving a strip.
      */
     turnEndText?: boolean;
+    latestReply?: boolean;
     /** Interrupt-receipt identities whose queued messages already ran → collapse. */
     staleInterruptReceipts?: Set<string>;
     /** True when a host is listening for `ade:chat:open-info` (see the registry). */
@@ -3807,11 +3808,8 @@ function renderEvent(
     // and Copy takes the same text the row shows.
     // An assistant may offer this single action on its own final line. No
     // links, user text, tool output or model-supplied targets are executable.
-    const refresh = !options?.sideChatTranscript && event.text.slice(-48).includes("[[refresh-chat]]")
-      ? /(?:^|\r?\n)\[\[refresh-chat\]\][\r\n]*$/.exec(event.text)
-      : null;
-    const shownText = options?.sideChatTranscript ? sideChatSendBlocksToMarkdown(event.text)
-      : refresh ? event.text.slice(0, refresh.index).trimEnd() : event.text;
+    const reply = assistantRefreshOffer(event.text, options?.turnActive);
+    const shownText = options?.sideChatTranscript ? sideChatSendBlocksToMarkdown(reply.text) : reply.text;
     // Null for a reply with no id to name it by: it takes no reaction.
     const reactKey = assistantMessageReactionKey(event);
     return (
@@ -3913,7 +3911,7 @@ function renderEvent(
               ? undefined
               : envelope.sceneScopeKey ?? envelope.key}
           />
-          {refresh && options?.sessionId && !options.turnActive && !options.sessionEnded ? (
+          {reply.offer && options?.latestReply && !options.sideChatTranscript && options.sessionId && !options.turnActive && !options.sessionEnded ? (
             <RefreshChatButton key={options.sessionId} sessionId={options.sessionId} active={!!options.sessionTurnActive} />
           ) : null}
           {/* A finished turn's last reply: an inline sponsored line may end it (ADE Cloud chats only). */}
@@ -5901,7 +5899,7 @@ function DoneTurnDivider({
     <span className="inline-flex shrink-0 items-center gap-2">
         {assistantTurnCopyText?.trim() ? (
         <MessageCopyButton
-          value={assistantTurnCopyText}
+          value={assistantRefreshOffer(assistantTurnCopyText).text}
           label="Copy turn"
           title="Copy whole turn"
           iconOnly
@@ -6260,6 +6258,7 @@ type EventRowProps = SpawnedChatProviderProps & {
   assistantTurnCopyText?: string | null;
   interimText?: boolean;
   turnEndText?: boolean;
+  latestReply?: boolean;
   staleInterruptReceipts?: Set<string>;
   onCancelQueuedMessage?: (uuid: string) => void;
   onRestoreCancelledQueue?: (recoveryId: string) => Promise<boolean>;
@@ -6361,6 +6360,7 @@ function EventRowContent({
   assistantTurnCopyText,
   interimText,
   turnEndText,
+  latestReply,
   staleInterruptReceipts,
   onCancelQueuedMessage,
   onRestoreCancelledQueue,
@@ -6511,6 +6511,7 @@ function EventRowContent({
             onScrollToRowKey,
             interimText,
             turnEndText,
+            latestReply,
             staleInterruptReceipts,
             onCancelQueuedMessage,
             onRestoreCancelledQueue,
@@ -8647,6 +8648,7 @@ function AgentChatMessageListMain({
   // turn fold is omitted. Per-message copy remains available on any text row
   // that the reader reveals by opening the fold.
   const previousAssistantTurnCopyRef = useRef<Map<string, AssistantTurnCopyInfo>>(new Map());
+  const latestReplyKey = useMemo(() => rows.findLast((row) => row.event.type === "text")?.key, [rows]);
   const assistantTurnCopyStateRef = useRef<{
     inputRows: readonly TranscriptRenderEnvelope[];
     compactOnlyTurnIds: Set<string>;
@@ -11886,6 +11888,7 @@ function AgentChatMessageListMain({
           assistantTurnCopyText={assistantTurnCopyText}
           interimText={interimText}
           turnEndText={turnEndText}
+          latestReply={envelope.key === latestReplyKey}
           staleInterruptReceipts={staleInterruptReceipts}
           onCancelQueuedMessage={onCancelQueuedMessage}
           onRestoreCancelledQueue={onRestoreCancelledQueue}
@@ -11979,6 +11982,7 @@ function AgentChatMessageListMain({
         assistantTurnCopyText={assistantTurnCopyText}
         interimText={interimText}
         turnEndText={turnEndText}
+        latestReply={envelope.key === latestReplyKey}
         staleInterruptReceipts={staleInterruptReceipts}
         onCancelQueuedMessage={onCancelQueuedMessage}
         onRestoreCancelledQueue={onRestoreCancelledQueue}
@@ -11993,7 +11997,7 @@ function AgentChatMessageListMain({
         turnWorkInFold={turnWorkInFold}
       />
     );
-  }, [activeTurnId, quietTurnId, foldedTurnEndKeys, openTurnFolds, toggleTurnFold, anchoredRowKey, assistantLabel, assistantTurnCopyByTurnId, interimTextRowKeys, turnEndTextRowKeys, checkpointDiffTurnIds, surfaceMode, surfaceProfile, turnModelState, handleApproval, rowMeasure, observeRow, openWorkspacePath, handleNavigateSuggestion, handleReviewChanges, sessionModelDescriptor, onQuietTurnRecovery, onRecoverContinuity, isScoutContinuity, onRetryProviderFailure, retriesOnAdeFreeModel, onChooseProviderFailureModel, onOpenModelPicker, onSwitchFreeModel, onRunUnprocessedMessage, onEditUnprocessedMessage, onDismissUnprocessedMessage, onReactToMessage, handleOpenReactionMenu, handleJumpToReplyTarget, replyToShownRowKeys, replyToJumpPending, replyToUnavailableRowKey, ctoTurnChips, ctoTurnTrackedSpawns, ctoStallNudgeOutcomes, onInsertDraft, onRevealChatTerminal, onRewindFiles, turnDiffSummaries, respondingApprovalIds, pendingApprovalIds, resolvedInputStates, resolvedInputAnswers, laneId, sessionId, sessionProvider, resolveSpawnedChatProvider, resolveSpawnedChatTitle, sessionTurnActive, sessionEnded, usageLimitResumeActive, usageLimitResumeTurnId, usageLimitResumeResetAtMs, runtimeName, rowRuntimePin, jiraIssueSnapshotsById, rowScrollToRowKey, forkHistoryDividerRowKey, staleInterruptReceipts, settledQueueRecoveryIds, sentSubagentAnswers, onCancelQueuedMessage, onRestoreCancelledQueue, onStopSubagent, transcriptToolActivity, turnEndDurationByRowKey, turnProofByRowKey, scheduledWorkByTurnEndKey, wakeTurnFoldIdByTurnEndKey, wakeChainByAnchorKey, inlineProofByRowKey, onOpenProofDrawer, turnSourcesByTurnId, onOpenTurnSources, onForkFromTurn, pacedTextRowKey, liveThinkingDrawnKey, compactOnlyTurnIds]);
+  }, [activeTurnId, quietTurnId, foldedTurnEndKeys, openTurnFolds, toggleTurnFold, anchoredRowKey, assistantLabel, assistantTurnCopyByTurnId, interimTextRowKeys, turnEndTextRowKeys, latestReplyKey, checkpointDiffTurnIds, surfaceMode, surfaceProfile, turnModelState, handleApproval, rowMeasure, observeRow, openWorkspacePath, handleNavigateSuggestion, handleReviewChanges, sessionModelDescriptor, onQuietTurnRecovery, onRecoverContinuity, isScoutContinuity, onRetryProviderFailure, retriesOnAdeFreeModel, onChooseProviderFailureModel, onOpenModelPicker, onSwitchFreeModel, onRunUnprocessedMessage, onEditUnprocessedMessage, onDismissUnprocessedMessage, onReactToMessage, handleOpenReactionMenu, handleJumpToReplyTarget, replyToShownRowKeys, replyToJumpPending, replyToUnavailableRowKey, ctoTurnChips, ctoTurnTrackedSpawns, ctoStallNudgeOutcomes, onInsertDraft, onRevealChatTerminal, onRewindFiles, turnDiffSummaries, respondingApprovalIds, pendingApprovalIds, resolvedInputStates, resolvedInputAnswers, laneId, sessionId, sessionProvider, resolveSpawnedChatProvider, resolveSpawnedChatTitle, sessionTurnActive, sessionEnded, usageLimitResumeActive, usageLimitResumeTurnId, usageLimitResumeResetAtMs, runtimeName, rowRuntimePin, jiraIssueSnapshotsById, rowScrollToRowKey, forkHistoryDividerRowKey, staleInterruptReceipts, settledQueueRecoveryIds, sentSubagentAnswers, onCancelQueuedMessage, onRestoreCancelledQueue, onStopSubagent, transcriptToolActivity, turnEndDurationByRowKey, turnProofByRowKey, scheduledWorkByTurnEndKey, wakeTurnFoldIdByTurnEndKey, wakeChainByAnchorKey, inlineProofByRowKey, onOpenProofDrawer, turnSourcesByTurnId, onOpenTurnSources, onForkFromTurn, pacedTextRowKey, liveThinkingDrawnKey, compactOnlyTurnIds]);
 
   // Compute the bottom spacer height for virtualized mode.
   const bottomSpacerHeight = useMemo(() => {

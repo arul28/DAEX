@@ -297,6 +297,7 @@ private func workCombineTimelineEntryRowSignature(_ timelineEntry: WorkTimelineE
     // already in this hash. Its shape is enough to separate two previews of
     // the same message — no need to hash the rendered text, which is
     // O(message) on every refresh.
+    hasher.combine(preview.offersRefresh)
     hasher.combine(preview.totalLineCount)
     hasher.combine(preview.usesMonospacedRendering)
   }
@@ -567,8 +568,14 @@ func workTimelineRenderEntries(
     )
     // The completed reply owns one refresh button, even for the newest
     // message, which is normally rendered one markdown block per row.
-    guard shouldSplitAssistantMessage, !preview.offersRefresh || message.id == streamingAssistantMessageId else {
+    let showRefresh = preview.offersRefresh && message.id == splitAssistantMessageId
+      && message.id != streamingAssistantMessageId
+    guard shouldSplitAssistantMessage, !showRefresh else {
       var updatedMessage = message
+      if preview.offersRefresh {
+        updatedMessage.assistantPreview = preview
+        updatedMessage.assistantPreview?.offersRefresh = showRefresh
+      }
       updatedMessage.replyTo = shownReplyTo
       let updatedEntry = WorkTimelineEntry(
         id: entry.id,

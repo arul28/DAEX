@@ -95,6 +95,18 @@ function VendorAccountCard({
     void savePatch({ label: trimmed });
   };
 
+  const handleSignOut = async () => {
+    setBusy(true);
+    try {
+      const error = await registry.signOut(server.name);
+      showToast(error
+        ? { tone: "error", title: `Couldn't sign out of ${shownLabel}`, message: error }
+        : { tone: "success", title: `Signed out of ${shownLabel}`, message: MCP_CHATS_PICK_UP });
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleDisconnect = async () => {
     const displayName = server.label || server.name;
     const ok = await confirmDialog({
@@ -142,6 +154,10 @@ function VendorAccountCard({
                 {status.kind === "sign-in-expired" ? "Sign in again" : "Sign in"}
               </Button>
             ) : null}
+            {!isWeb && !signingIn && registry.check?.signIns.get(server.name)?.state === "valid" ? (
+              <Button size="sm" variant="ghost" casing="sentence" disabled={editingAccess || busy || registry.phase !== "ready"}
+                onClick={() => void handleSignOut()}>Sign out</Button>
+            ) : null}
             {!isWeb && state === "on" && server.transport !== "stdio" && (status.kind === "failed" || status.kind === "connected") ? (
               <Button
                 size="sm"
@@ -172,6 +188,11 @@ function VendorAccountCard({
         )}
       />
 
+      {!isWeb && state === "on" && (status.kind === "missing-key" || status.kind === "command-missing") ? (
+        <p className="ade-mcp-dlg-hint">{status.kind === "missing-key"
+          ? "Choose Edit connection to add the missing key. Chats skip this server until you do."
+          : "Install the command on this computer or choose Edit connection to correct its path."}</p>
+      ) : null}
       <ModernRows>
         <McpAccessEditor server={server} onDraftChange={setEditingAccess} registry={registry} scopes={scopes} disabled={busy || signingIn} readOnly={isWeb} />
         <ModernRow

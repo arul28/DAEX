@@ -649,6 +649,7 @@ struct WorkChatMessageBubble: View, Equatable {
   static func == (lhs: WorkChatMessageBubble, rhs: WorkChatMessageBubble) -> Bool {
     lhs.message == rhs.message
       && lhs.isStreaming == rhs.isStreaming
+      && lhs.refreshDisabled == rhs.refreshDisabled
       && lhs.maxUserBubbleWidth == rhs.maxUserBubbleWidth
       && lhs.userSegment == rhs.userSegment
   }
@@ -658,6 +659,7 @@ struct WorkChatMessageBubble: View, Equatable {
   /// Switches its markdown block parsing to the bounded streaming parser so
   /// each delta re-parses only the visible preview instead of the full message.
   var isStreaming: Bool = false
+  var refreshDisabled: Bool = true
   /// A fixed cap for a surface that draws one bubble on its own. The thread
   /// leaves it nil: its bubbles take their share of the row
   /// (`WorkUserMessageRowLayout`).
@@ -894,7 +896,7 @@ struct WorkChatMessageBubble: View, Equatable {
         onReact: rendersPerBlockReactions ? nil : reactPicker
       )
       if preview.offersRefresh && !isStreaming {
-        WorkRefreshChatButton().id(message.id)
+        WorkRefreshChatButton().disabled(refreshDisabled).id(message.id)
       }
     }
     .frame(maxWidth: .infinity, alignment: .leading)
@@ -1730,7 +1732,8 @@ private struct WorkRefreshChatButton: View {
   var body: some View {
     if let outcome {
       Label(outcome, systemImage: "checkmark").font(.callout).foregroundStyle(.secondary)
-    } else if let sessionId, let service = syncReference.service {
+    } else if let sessionId, let service = syncReference.service,
+              service.supportsChatRemoteAction("chat.refreshIntegrations", sessionId: sessionId) {
       Button {
         guard !busy else { return }
         busy = true
@@ -1743,11 +1746,13 @@ private struct WorkRefreshChatButton: View {
           } catch {
             failure = error.localizedDescription
           }
+          UIAccessibility.post(notification: .announcement, argument: outcome ?? failure)
         }
       } label: {
         Label(busy ? "Refreshing…" : "Refresh chat", systemImage: "arrow.clockwise")
       }
       .buttonStyle(.bordered)
+      .controlSize(.large)
       .disabled(busy)
       if let failure { Text(failure).font(.callout).foregroundStyle(.secondary) }
     }
@@ -1859,11 +1864,13 @@ func workAssistantMessagePreview(
   // Its target always comes from the transcript, never from message text.
   let marker = "[[refresh-chat]]"
   var offersRefresh = false
-  if markdown.suffix(48).contains(marker) {
-    let trimmed = markdown.trimmingCharacters(in: .newlines)
-    if trimmed == marker || trimmed.hasSuffix("\n" + marker) || trimmed.hasSuffix("\r\n" + marker) {
-      offersRefresh = true
-      markdown = String(trimmed.dropLast(marker.count)).trimmingCharacters(in: .newlines)
+  if markdown.suffix(64).contains("[[") {
+    let trimmed = markdown.trimmingCharacters(in: .whitespacesAndNewlines)
+    let lineStart = trimmed.lastIndex(where: { $0.isNewline }).map { trimmed.index(after: $0) } ?? trimmed.startIndex
+    let line = trimmed[lineStart...].trimmingCharacters(in: .whitespaces)
+    if line.hasPrefix("[[ref") && marker.hasPrefix(line) {
+      offersRefresh = line == marker
+      markdown = String(trimmed[..<lineStart]).trimmingCharacters(in: .newlines)
       classification = nil
       knownLineCount = nil
       knownCharacterCount = nil

@@ -3453,11 +3453,12 @@ declare global {
           args: AgentChatControlSubagentArgs,
           pin: OpenProjectBinding,
         ) => Promise<AgentChatControlSubagentResult>;
-        /** Stop the provider process, keep the conversation; the next message starts fresh. */
+        /** Release stale integrations only while idle, without starting a turn. */
         refreshIntegrations: (
           args: { sessionId: string },
           pin: OpenProjectBinding,
         ) => Promise<{ refreshed: boolean }>;
+        /** Stop the provider process, keep the conversation; the next message starts fresh. */
         restartSession: (
           args: AgentChatRestartSessionArgs,
           pin: OpenProjectBinding,

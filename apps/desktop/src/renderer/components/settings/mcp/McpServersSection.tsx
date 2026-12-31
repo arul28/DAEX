@@ -35,7 +35,7 @@ import { ModernPage, ModernRow, ModernRows, ModernSection } from "../primitives/
 import { SettingsSubPageHeader } from "../primitives/SettingsHeaderActions";
 import { SolidLogo } from "../providers/ProviderHero";
 import { IntegrationScopeRows } from "../integrations/integrationAppShared";
-import { MCP_CHATS_PICK_UP } from "./mcpChatsPickUp";
+import { MCP_CHATS_PICK_UP, mcpLocalAddressHint } from "./mcpChatsPickUp";
 import type { IntegrationsPageId } from "../integrations/IntegrationsHome";
 import type { IntegrationScopesState } from "../integrations/useIntegrationScopes";
 import { mcpCatalogueBrand } from "./mcpCatalogueBrand";
@@ -388,7 +388,7 @@ export function McpServersSection({
           if (!next && !importBusy) setImporting(null);
         }}
         title={importing ? `Import ${importing.name}` : "Import MCP server"}
-        description="Select which computers receive credentials and which projects can use the tools."
+        description="This creates a separate connection in DAEX. The original stays in its app."
         size="sm"
         dismissible={!importBusy}
         testId="mcp-import-dialog"
@@ -415,6 +415,7 @@ export function McpServersSection({
               </div>
               <div className="ade-mcp-target" title={mcpServerTargetLine(importing)}>{mcpServerTargetLine(importing)}</div>
               <McpSecretWarnings server={importing} compact />
+              {mcpLocalAddressHint(importing.url) ? <p className="ade-mcp-dlg-hint">{mcpLocalAddressHint(importing.url)}</p> : null}
             </div>
 
             <ModernRows>
