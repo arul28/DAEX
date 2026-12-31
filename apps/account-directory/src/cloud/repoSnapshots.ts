@@ -460,7 +460,12 @@ export async function enqueueRepoSnapshotBuild(
         SNAPSHOT_MAX_CONCURRENT_BUILDS,
         ...guard.binds,
       ).run();
-      if (!inserted.meta.changes) return { queued: false, reason: "too_many_in_flight" };
+      if (!inserted.meta.changes) {
+        const activeNow = await env.DB.prepare(
+          "select count(*) as n from cloud_repo_snapshots where user_id = ? and (build_job_id is not null or status in ('building', 'saving'))",
+        ).bind(userId).first<{ n: number }>();
+        return { queued: false, reason: (activeNow?.n ?? 0) >= SNAPSHOT_MAX_CONCURRENT_BUILDS ? "too_many_in_flight" : "invalid_repo" };
+      }
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       if (!/unique|constraint/i.test(msg)) {

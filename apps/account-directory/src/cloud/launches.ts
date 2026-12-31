@@ -1511,7 +1511,7 @@ async function restartFailedLaunch(env: CloudEnv, userId: string, parsed: Parsed
         + (case when sign_in_free_opened_at / 86400000 = cast(?1 as integer) / 86400000 and sign_in_charged_at is null then 1 else 0 end),
       prior_wait_day = cast(?1 as integer) / 86400000,
       sign_in_free_at = null, sign_in_used_at = null, sign_in_free_opened_at = null, sign_in_charged_at = null,
-      computer_used_at = null, snapshot_info_json = null, updated_at = ?1
+      computer_used_at = null, snapshot_info_json = null, created_at = ?1, updated_at = ?1
     where launch_id = ? and user_id = ? and state = 'retrying'
   `).bind(deps.now, launchId, userId).run();
   if ((released.meta?.changes ?? 0) !== 1) return null;

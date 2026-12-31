@@ -1293,19 +1293,30 @@ async function routeAppUpload(env: CloudEnv, workspace: WorkspaceRow, app: strin
   if (action !== "build.app_register") return fail("bad_request", `${action} isn't a cloud iPhone action.`, 400);
   const upload = stringArg(args.upload_id);
   if (!upload || !UUID.test(upload)) return fail("bad_request", "upload_id is the id build.app_upload answered.", 400);
-  // Atomically consume the session `build.app_upload` gave this app so a single upload_id
-  // can never be replayed to submit unlimited Revyl builds.
+  // Atomically claim the session `build.app_upload` gave this app with a per-registration
+  // marker (not a UUID, so no replay can match it) so overlapping uploads/registrations for
+  // the same digest can never overwrite each other's slot on transient restore.
+  const claimToken = `reg:${crypto.randomUUID()}`;
   const consumed = await env.DB.prepare(
-    "update cloud_phone_app_uploads set upload_id = null where user_id = ? and digest = ? and upload_id = ? returning day",
-  ).bind(workspace.user_id, digest, upload).first<{ day: string }>();
+    "update cloud_phone_app_uploads set upload_id = ? where user_id = ? and digest = ? and upload_id = ? returning day",
+  ).bind(claimToken, workspace.user_id, digest, upload).first<{ day: string }>();
   if (!consumed) return fail("bad_request", "upload_id is the id build.app_upload answered for this app.", 400);
   const restoreUploadId = async (): Promise<void> => {
     try {
       await env.DB.prepare(
-        "update cloud_phone_app_uploads set upload_id = ? where user_id = ? and day = ? and digest = ? and upload_id is null",
-      ).bind(upload, workspace.user_id, consumed.day, digest).run();
+        "update cloud_phone_app_uploads set upload_id = ? where user_id = ? and day = ? and digest = ? and upload_id = ?",
+      ).bind(upload, workspace.user_id, consumed.day, digest, claimToken).run();
     } catch {
       logCloud("cloud.phone_revyl_app_upload_rollback_failed", { userId: workspace.user_id, action: "build.app_register" });
+    }
+  };
+  const clearClaimToken = async (): Promise<void> => {
+    try {
+      await env.DB.prepare(
+        "update cloud_phone_app_uploads set upload_id = null where user_id = ? and day = ? and digest = ? and upload_id = ?",
+      ).bind(workspace.user_id, consumed.day, digest, claimToken).run();
+    } catch {
+      logCloud("cloud.phone_revyl_app_upload_rollback_failed", { userId: workspace.user_id, action: "build.app_register_clear" });
     }
   };
   let created: { status: number; body: Record<string, unknown> | null };
@@ -1315,11 +1326,12 @@ async function routeAppUpload(env: CloudEnv, workspace: WorkspaceRow, app: strin
       timeoutMs: SLOW_REQUEST_TIMEOUT_MS,
     });
   } catch (error) {
-    // Restore upload_id on transient network/timeout failure only if no newer upload replaced it.
+    // Restore upload_id on transient network/timeout failure only while this registration still owns the slot.
     await restoreUploadId();
     throw error;
   }
   if (created.status >= 500 || created.status === 429) await restoreUploadId();
+  else await clearClaimToken();
   if (created.status >= 300) return passed(created);
   const id = created.body?.id;
   if (typeof id !== "string" || !UUID.test(id)) {

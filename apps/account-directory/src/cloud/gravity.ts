@@ -1132,7 +1132,7 @@ const ADBLOCK_PROBE_PER_MINUTE = 30;
 const ADBLOCK_PROBE_CACHE_LIMIT = 2_000;
 const adBlockProbeWindows = new Map<string, { window: number; count: number }>();
 
-/** In-memory per-isolate pre-check for `probe:adblock` paired with the D1 `adblock_probe` bucket in `handleAd`. */
+/** In-memory per-isolate rate check for `probe:adblock` so diagnostic probes stay bounded with zero D1 writes. */
 function takeAdBlockProbe(userId: string, now: number): boolean {
   const window = Math.floor(now / ADBLOCK_PROBE_WINDOW_MS);
   const current = adBlockProbeWindows.get(userId);
@@ -1160,7 +1160,7 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
       logCloud("cloud.scripted_ad_request_refused", { userId, route: "sponsored_ad_probe", reason: probeScripted });
       return json({ ad: null, reason: "no_fill" } satisfies CloudSponsoredAdAnswer);
     }
-    if (!takeAdBlockProbe(userId, now) || !await takeRequest(env, userId, "adblock_probe", now)) return tooManyRequests();
+    if (!takeAdBlockProbe(userId, now)) return tooManyRequests();
     return json({ ad: null, reason: "no_fill" } satisfies CloudSponsoredAdAnswer);
   }
   if (!await takeRequest(env, userId, "sponsored", now)) return tooManyRequests();
@@ -1853,7 +1853,7 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
     return none("limit");
   }
   if (ask.stillYes && !(await ask.stillYes())) {
-    if (isPrefetch && retry) {
+    if (retry) {
       if (tookOver) await releaseTurn(env, userId, chatId, storedTurnId, claimedAt, { retry: true });
       else if (sendAt != null) await restoreSendNoFill(env, userId, chatId, storedTurnId, claimedAt, sendAt, sendDeferredTargets);
     } else {

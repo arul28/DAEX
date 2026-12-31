@@ -830,8 +830,8 @@ async function startRunLaunch(env: RelayEnv, rule: RuleRow, run: RunRow, deps: A
     return;
   }
   if (response.status === 409) return; // A create still in flight: the cron's retry finds it.
-  if (response.status === 503) {
-    // ADE Cloud can't make computers right now (no provider, no capacity): not this run's fault.
+  if (response.status === 503 || response.status === 429) {
+    // ADE Cloud can't make computers right now (no provider, no capacity, or hourly launch cap): wait and retry.
     await response.body?.cancel().catch(() => {});
     return waitOrGiveUp("unavailable");
   }

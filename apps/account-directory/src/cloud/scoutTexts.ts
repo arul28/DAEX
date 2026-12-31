@@ -383,13 +383,15 @@ async function setUp(request: Request, env: RelayEnv, userId: string, authorizat
   // The same phone, already texting: the number stays, and the scout sends a fresh contact card
   // only when the scout/name/photo actually changed and within the daily card cap.
   if (row?.state === "on" && row.phone_hash === phoneHash) {
-    if (row.bot_id !== botId && !await writeSetting(env, authorization, botId, now)) return setupFailed();
     const cardChanged = row.bot_id !== botId || known?.name !== name || (photo != null && photo !== row.photo);
-    const sendFreshCard = cardChanged && await takeRequest(env, userId, "scout_texts_cards", now);
+    if (cardChanged && !await takeRequest(env, userId, "scout_texts_cards", now)) {
+      return fail("rate_limited", "That's a lot of contact card updates today. Try again tomorrow.", 429);
+    }
+    if (row.bot_id !== botId && !await writeSetting(env, authorization, botId, now)) return setupFailed();
     await env.DB.prepare("update scout_texts set bot_id = ?, set_up_at = ?, sealed = ?, photo = ?, card_due = ?, card_tries = ?, updated_at = ? where user_id = ? and state = 'on'")
-      .bind(botId, row.bot_id === botId ? row.set_up_at : now, sealed, photo ?? (row.bot_id === botId ? row.photo : null), sendFreshCard ? now : row.card_due, sendFreshCard ? 0 : row.card_tries, now, userId).run();
+      .bind(botId, row.bot_id === botId ? row.set_up_at : now, sealed, photo ?? (row.bot_id === botId ? row.photo : null), cardChanged ? now : row.card_due, cardChanged ? 0 : row.card_tries, now, userId).run();
     const next = await readRow(env, userId);
-    if (next && sendFreshCard) hold(waitUntil, sendCard(env, next, now));
+    if (next && cardChanged) hold(waitUntil, sendCard(env, next, now));
     return json(await stateOf(env, userId, now, next));
   }
 
@@ -545,7 +547,7 @@ async function mark(env: CloudEnv, id: string, userId: string, kind: "text" | "v
   return (result.meta?.changes ?? 0) > 0;
 }
 /** Counts one text against the day. A retry of the same text is not a second one. */
-async function countOnce(env: CloudEnv, id: string, userId: string, bucket: "scout_texts_in" | "scout_texts_out", amount: number, now: number): Promise<boolean> {
+async function countOnce(env: CloudEnv, id: string, userId: string, bucket: "scout_texts_in" | "scout_texts_out" | "scout_texts_verify", amount: number, now: number): Promise<boolean> {
   if (!await mark(env, id, userId, "limit", now) || await takeRequest(env, userId, bucket, now, amount)) return true;
   await unmark(env, id);
   return false;
@@ -629,7 +631,10 @@ async function onText(
 ): Promise<void> {
   const text = content.text.trim();
   if (row.state === "pending") {
-    if (!await countOnce(env, `in:${message.id}`, row.user_id, "scout_texts_in", 1, now)) return;
+    if (!await countOnce(env, `in:${message.id}`, row.user_id, "scout_texts_verify", 1, now)) {
+      await noteProblem(env, row.user_id, "limit", now);
+      return;
+    }
     return await verify(env, row, message, text, now, waitUntil);
   }
   const line: PhotonLine = { spaceId: message.spaceId, senderId: message.lineId ?? row.sender_id! };

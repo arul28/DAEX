@@ -1,5 +1,5 @@
 import { UNREADABLE_REQUEST_MESSAGE, fail, json } from "../cloud/http";
-import { sendLaneShareInviteEmail } from "../cloud/email";
+import { deliverLaneShareInviteEmail } from "../cloud/email";
 import { clerkUserIdsFor } from "../cloud/phoneBeta";
 import { boundedDisplayText } from "../../../worker-common/src/displayText";
 import { logLaneShare } from "../logging";
@@ -124,7 +124,7 @@ async function deliverInvite(
   }
   // No project or lane label: they are the giver's free text, and an email
   // to an address the giver typed must not carry the giver's words.
-  const outcome = await sendLaneShareInviteEmail(env, {
+  const outcome = await deliverLaneShareInviteEmail(env, {
     to: row.receiver_email,
     giverLabel: row.giver_label,
     link: laneShareInviteLink(row.id),
