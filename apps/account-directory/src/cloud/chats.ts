@@ -388,6 +388,32 @@ async function handlePutPart(request: Request, env: CloudEnv, userId: string, ma
     return fail("account_full", "This account's saved chats are full. Delete some chats to save new ones.", 413);
   }
 
+  // For any growing part write on an existing saved chat (replace or append),
+  // reserve the positive delta atomically in D1 before touching R2 so a cap
+  // rejection never overwrites a live object or leaves an uncounted orphan.
+  const reserveExistingDelta = Boolean(existing && sealed && delta > 0);
+  if (reserveExistingDelta) {
+    const reserved = await env.DB.prepare(`
+      update cloud_chat_copies set bytes = bytes + ?, updated_at = ?
+      where user_id = ? and machine_key = ? and chat_id = ? and r2_key = ? and last_seq = ?
+        and (select coalesce(sum(bytes), 0) from cloud_chat_copies where user_id = ?) + ? <= ?
+    `).bind(
+      delta, now,
+      userId, machineKey, chatId, prefix, lastSeq,
+      userId, delta, CLOUD_CHAT_MAX_ACCOUNT_BYTES,
+    ).run();
+    if ((reserved.meta?.changes ?? 0) !== 1) {
+      const current = await env.DB.prepare("select r2_key, last_seq from cloud_chat_copies where user_id = ? and machine_key = ? and chat_id = ?")
+        .bind(userId, machineKey, chatId).first<{ r2_key: string; last_seq: number }>();
+      if (current && current.r2_key === prefix && current.last_seq === lastSeq && await accountBytes(env, userId) + delta > CLOUD_CHAT_MAX_ACCOUNT_BYTES) {
+        logCloud("cloud.chat_account_full", { userId, machineKey, chatId, limitBytes: CLOUD_CHAT_MAX_ACCOUNT_BYTES });
+        return fail("account_full", "This account's saved chats are full. Delete some chats to save new ones.", 413);
+      }
+      logCloud("cloud.chat_part_conflict", { userId, machineKey, chatId, seq, lastSeq, changed: true });
+      return fail("sequence_conflict", "This chat's saved copy changed while that part was saved.", 409);
+    }
+  }
+
   // A new copy's prefix is recorded before its first part goes up, and the insert that publishes it
   // clears the record: a save that dies in between leaves parts the tick finds.
   const newPrefix = existing ? null : { key: prefix, exact: false };
@@ -396,6 +422,10 @@ async function handlePutPart(request: Request, env: CloudEnv, userId: string, ma
     try {
       await bucket.put(key, sealed, { customMetadata: { digest } });
     } catch (error) {
+      if (reserveExistingDelta) {
+        await env.DB.prepare("update cloud_chat_copies set bytes = max(0, bytes - ?) where user_id = ? and machine_key = ? and chat_id = ? and r2_key = ?")
+          .bind(delta, userId, machineKey, chatId, prefix).run().catch(() => {});
+      }
       partWriteFailed(error, !existing ? "create" : seq === lastSeq ? "replace" : "append");
       throw error;
     }
@@ -466,8 +496,9 @@ async function handlePutPart(request: Request, env: CloudEnv, userId: string, ma
   // The row this part was read against, and only it: a copy deleted or made again since takes
   // nothing of this part. The computer then starts its copy over. Re-check the account byte cap
   // atomically inside the write so concurrent distinct saves cannot overshoot it.
+  const remainingDelta = reserveExistingDelta ? 0 : delta;
   const fitsAccountCapSql = "(? <= 0 or (select coalesce(sum(bytes), 0) from cloud_chat_copies where user_id = ?) + ? <= ?)";
-  const fitsAccountCapBinds = [delta, userId, delta, CLOUD_CHAT_MAX_ACCOUNT_BYTES];
+  const fitsAccountCapBinds = [remainingDelta, userId, remainingDelta, CLOUD_CHAT_MAX_ACCOUNT_BYTES];
   const written = existing
     ? await env.DB.prepare(`
       update cloud_chat_copies set
@@ -477,7 +508,7 @@ async function handlePutPart(request: Request, env: CloudEnv, userId: string, ma
         settled_at = case when ? = 1 then ? else settled_at end
       where user_id = ? and machine_key = ? and chat_id = ? and r2_key = ? and ${fitsAccountCapSql}
     `).bind(
-      instanceId, row.projectKey, row.laneId, summary, lastActivityMs, row.lastSeq, delta, now,
+      instanceId, row.projectKey, row.laneId, summary, lastActivityMs, row.lastSeq, remainingDelta, now,
       rowInput.parentChatId !== undefined ? 1 : 0, rowInput.parentChatId ?? null, rowInput.spawnKind !== undefined ? 1 : 0, rowInput.spawnKind ?? null,
       hasSettledAt ? 1 : 0, settledAtMs,
       userId, machineKey, chatId, prefix, ...fitsAccountCapBinds,
@@ -489,7 +520,7 @@ async function handlePutPart(request: Request, env: CloudEnv, userId: string, ma
         select ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? where ${unclaimedUpload(prefix).sql} and ${fitsAccountCapSql}
         on conflict (user_id, machine_key, chat_id) do nothing
       `).bind(
-        userId, machineKey, chatId, instanceId, row.projectKey, row.laneId, summary, prefix, lastActivityMs, row.lastSeq, delta, now,
+        userId, machineKey, chatId, instanceId, row.projectKey, row.laneId, summary, prefix, lastActivityMs, row.lastSeq, remainingDelta, now,
         rowInput.parentChatId ?? null, rowInput.spawnKind ?? null, hasSettledAt ? settledAtMs : null, ...unclaimedUpload(prefix).binds, ...fitsAccountCapBinds,
       ),
       publishedStatement(env, prefix, {
@@ -501,16 +532,17 @@ async function handlePutPart(request: Request, env: CloudEnv, userId: string, ma
     if (newPrefix) {
       // Never published: no row reads the new prefix.
       await sweep(env, [newPrefix]);
+      // Report account_full only when no concurrent save created this chat row first.
+      const createdByOther = await env.DB.prepare("select 1 as one from cloud_chat_copies where user_id = ? and machine_key = ? and chat_id = ?")
+        .bind(userId, machineKey, chatId).first();
+      if (!createdByOther && remainingDelta > 0 && await accountBytes(env, userId) + remainingDelta > CLOUD_CHAT_MAX_ACCOUNT_BYTES) {
+        logCloud("cloud.chat_account_full", { userId, machineKey, chatId, limitBytes: CLOUD_CHAT_MAX_ACCOUNT_BYTES });
+        return fail("account_full", "This account's saved chats are full. Delete some chats to save new ones.", 413);
+      }
     } else {
-      // The part goes unless a live row still reads its prefix and includes this seq
-      // (a move took the copy, or an in-place replace on lastSeq lost the write).
-      const kept = await env.DB.prepare("select last_seq from cloud_chat_copies where user_id = ? and r2_key = ?")
-        .bind(userId, prefix).first<{ last_seq: number }>();
-      if (!kept || kept.last_seq < seq) await bucket.delete(key);
-    }
-    if (delta > 0 && await accountBytes(env, userId) + delta > CLOUD_CHAT_MAX_ACCOUNT_BYTES) {
-      logCloud("cloud.chat_account_full", { userId, machineKey, chatId, limitBytes: CLOUD_CHAT_MAX_ACCOUNT_BYTES });
-      return fail("account_full", "This account's saved chats are full. Delete some chats to save new ones.", 413);
+      // The part goes unless a row still reads its prefix (a move took the copy, parts and all).
+      const kept = await env.DB.prepare("select 1 as kept from cloud_chat_copies where user_id = ? and r2_key = ?").bind(userId, prefix).first();
+      if (!kept) await bucket.delete(key);
     }
     logCloud("cloud.chat_part_conflict", { userId, machineKey, chatId, seq, lastSeq, changed: true });
     return fail("sequence_conflict", "This chat's saved copy changed while that part was saved.", 409);
