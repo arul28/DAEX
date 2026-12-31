@@ -428,8 +428,8 @@ struct SettingsAccountPage: View {
             SettingsInlineNotice(
               message: holdLine,
               tone: .warn,
-              actionTitle: github.connecting ? "Switching…" : "Switch GitHub account",
-              action: { Task { await github.switchAccount() } }
+              actionTitle: githubDisconnecting ? nil : (github.connecting ? "Switching…" : "Switch GitHub account"),
+              action: githubDisconnecting ? nil : { Task { await github.switchAccount() } }
             )
           }
           if github.cloudLaunchReadyAfterConnect,

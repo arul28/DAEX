@@ -580,8 +580,9 @@ export async function finishGithubConnect(input: {
     const openCloudAction = {
       label: "View free plan status",
       variant: "secondary" as const,
-      onClick: () => navigateToAppTarget({ kind: "settings", entryId: "cloud", machineId: null }),
+      onClick: () => navigateToAppTarget({ kind: "settings", entryId: "integrations.ade-cloud", machineId: null }),
     };
+    const isRefused = freshAccount?.freePlan?.state === "refused";
     if (heldReason === "used") {
       showToast({
         tone: "warning",
@@ -598,18 +599,21 @@ export async function finishGithubConnect(input: {
       showToast({
         tone: "info",
         title: atLogin ? `GitHub ${atLogin} is under 30 days old` : "This GitHub account is under 30 days old",
-        message: oldEnoughAt != null
-          ? `GitHub is linked for repositories. Free credits unlock on ${formatCloudFreeGithubDay(oldEnoughAt)} — or switch GitHub accounts or add a card (no charge) to start now.`
-          : "GitHub is linked for repositories. Free credits unlock when it is 30 days old — or switch GitHub accounts or add a card (no charge) to start now.",
-        actions: [switchAction, openCloudAction],
+        message: isRefused
+          ? "GitHub is linked for repositories. This computer already used another account's free plan, so free credits aren't available here."
+          : oldEnoughAt != null
+            ? `GitHub is linked for repositories. Free credits unlock on ${formatCloudFreeGithubDay(oldEnoughAt)} — or switch GitHub accounts or add a card (no charge) to start now.`
+            : "GitHub is linked for repositories. Free credits unlock when it is 30 days old — or switch GitHub accounts or add a card (no charge) to start now.",
+        actions: isRefused ? [openCloudAction] : [switchAction, openCloudAction],
         durationMs: READABLE_TOAST_DURATION_MS,
       });
       return;
     }
     showToast({
       tone: "info",
-      title: "Checking your GitHub account",
-      message: `GitHub is linked for repositories. ${BRAND.NAME} is verifying it for your free plan and will unlock automatically in a moment.`,
+      title: atLogin ? `Checking GitHub ${atLogin}` : "Checking your GitHub account",
+      message: `GitHub is linked for repositories. ${BRAND.NAME} is checking whether it qualifies for your free plan and will update your status in a moment.`,
+      actions: [switchAction, openCloudAction],
       durationMs: READABLE_TOAST_DURATION_MS,
     });
     return;

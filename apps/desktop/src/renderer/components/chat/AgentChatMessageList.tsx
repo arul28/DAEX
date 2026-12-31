@@ -12310,7 +12310,7 @@ function FreeModelsVerificationFailureCard({
   onRetry?: () => Promise<string | null>;
 }) {
   const account = useCloudAccount(true);
-  const { addCard: addCardForLimit } = useCloudFreeUnlock({ purpose: "limit" });
+  const { addCard: addCardForLimit, busy: cardBusy } = useCloudFreeUnlock({ purpose: "limit" });
   const actions: TurnFailureAction[] = (() => {
     if (refusal === "locked") {
       const lock = account?.freeModels?.locked ?? null;
@@ -12333,7 +12333,7 @@ function FreeModelsVerificationFailureCard({
     const canCard = account?.freePlan?.github?.canUnlockWithCard === true;
     return [
       { label: "Connect GitHub", icon: <BrandMark brand="github" size={13} />, onClick: () => connectGithubForCloud("free_models", { waitingToast: true }) },
-      ...(canCard ? [{ label: "Add a card (no charge)", onClick: () => void addCardForLimit() }] : []),
+      ...(canCard ? [{ label: "Add a card (no charge)", disabled: cardBusy, onClick: () => void addCardForLimit() }] : []),
       ...switchModel,
     ];
   })();

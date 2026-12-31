@@ -818,7 +818,8 @@ async function saveSignIn(
   if (rt.app.name === "app") {
     const conflict = await rt.db.prepare(`
       select c.user_id as holder,
-        (select a.free_card_unlocked_at from cloud_accounts a where a.user_id = ?2 limit 1) as card_unlocked_at
+        (select a.free_card_unlocked_at from cloud_accounts a where a.user_id = ?2 limit 1) as card_unlocked_at,
+        (select a.stripe_subscription_id from cloud_accounts a where a.user_id = ?2 limit 1) as stripe_subscription_id
       from cloud_free_github_claims c
       where c.github_user_id = ?1
         and c.user_id <> ?2
@@ -834,12 +835,12 @@ async function saveSignIn(
             )
         )
       limit 1
-    `).bind(user.id, row.user_id).first<{ holder: string; card_unlocked_at: number | null }>().catch((error: unknown) => {
+    `).bind(user.id, row.user_id).first<{ holder: string; card_unlocked_at: number | null; stripe_subscription_id: string | null }>().catch((error: unknown) => {
       logSignInApp(rt, { event: "github_app.free_claim_check_failed", userId: row.user_id, message: error instanceof Error ? error.message : "unknown" });
       return null;
     });
     if (conflict) {
-      freePlanNote = conflict.card_unlocked_at != null
+      freePlanNote = conflict.card_unlocked_at != null || conflict.stripe_subscription_id != null
         ? `Note: GitHub @${user.login} already unlocked a free plan on another DAEX account, so it won't unlock free cloud credits here. Switch to a different GitHub account in DAEX or pick a paid plan.`
         : `Note: GitHub @${user.login} already unlocked a free plan on another DAEX account, so it won't unlock free credits or DAEX Free Models here. Switch to a different GitHub account in DAEX or pick a paid plan.`;
     }

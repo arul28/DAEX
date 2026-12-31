@@ -65,13 +65,17 @@ func cloudFreeGithubLine(_ account: CloudPhoneAccount) -> String? {
     return "Free cloud computers are available after GitHub verification."
   case "too_new":
     let who = atLogin.map { "GitHub account \($0)" } ?? "Your GitHub account"
+    let refused = account.freePlan?.state == "refused"
+    let switchHint = refused ? "" : " Switch to another GitHub account to start now."
     if let at = github.oldEnoughAt {
-      return "\(who) is under 30 days old, so \(words.free) start on \(cloudFreeGithubDay(at)). Switch to another GitHub account to start now."
+      return "\(who) is under 30 days old, so \(words.free) start on \(cloudFreeGithubDay(at)).\(switchHint)"
     }
-    return "\(who) is under 30 days old, so \(words.free) start when it is 30 days old. Switch to another GitHub account to start now."
+    return "\(who) is under 30 days old, so \(words.free) start when it is 30 days old.\(switchHint)"
   case "used":
     let who = atLogin.map { "GitHub account \($0)" } ?? "This GitHub account"
-    return "\(who) already unlocked a free plan on another \(Brand.name) account, so the free plan has no \(words.unit) here. Switch to a different GitHub account (at least 30 days old)."
+    let refused = account.freePlan?.state == "refused"
+    let switchHint = refused ? "" : " Switch to a different GitHub account (at least 30 days old)."
+    return "\(who) already unlocked a free plan on another \(Brand.name) account, so the free plan has no \(words.unit) here.\(switchHint)"
   case "checking":
     return "\(Brand.name) couldn't check your GitHub account just now. It tries again in a few minutes."
   default:
@@ -354,6 +358,10 @@ func cloudPhoneWords(_ message: String?) -> String? {
     of: #"^Cloud iOS builds need a GitHub account[^.]*\. Connect GitHub or add a card in Settings\.$"#,
     with: "Cloud builds aren’t available here right now. Try again later or build on a Mac.",
     options: .regularExpression
+  ).replacingOccurrences(
+    of: #"(switch to [^.,!?]*github account),?\s+or add a card(?:\s*\(no charge\))?"#,
+    with: "$1",
+    options: [.regularExpression, .caseInsensitive]
   ).replacingOccurrences(
     of: #"connect github,?\s+or add a card(?:\s*\(no charge\))?"#,
     with: "Connect GitHub",

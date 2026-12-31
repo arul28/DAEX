@@ -1797,6 +1797,9 @@ struct WorkFreeModelsChatNotice: View {
           WorkFreeModelsLockSheet(lock: lock, modelName: "\(Brand.name) Free Models", onDone: { unlockSheetOpen = false })
         }
       }
+      .onChange(of: state.locked == nil) { _, cleared in
+        if cleared { unlockSheetOpen = false }
+      }
     }
   }
 

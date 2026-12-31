@@ -1893,23 +1893,15 @@ struct WorkTurnErrorBlockView: View, Equatable {
   }
 
   private var friendlyContent: WorkFriendlyTurnErrorContent {
-    let rawBody: String
-    if card.freeModelRefusal == .locked,
-       let reasonLine = AccountCloudStore.shared.account?.freeModels?.locked?.reasonLine
-    {
-      rawBody = reasonLine
-    } else {
-      rawBody = card.body ?? workUnfinishedTurnFallbackBody
-    }
-    return workFriendlyTurnErrorContent(
-      body: rawBody,
+    workFriendlyTurnErrorContent(
+      body: card.body ?? workUnfinishedTurnFallbackBody,
       technicalDetail: card.technicalDetail,
       category: resolvedCategory
     )
   }
 
   private var authAction: WorkTurnErrorAuthAction? {
-    if card.offersGitHubConnect { return .connectGitHub }
+    if card.offersGitHubConnect { return canSignIn ? .signIn : .connectGitHub }
     return workTurnErrorAuthAction(
       title: card.title,
       body: card.body ?? "",
@@ -2007,11 +1999,11 @@ struct WorkTurnErrorBlockView: View, Equatable {
           }
           if !usesWideBody {
             if let instruction {
-              Text(instruction)
-                .font(.footnote)
-                .foregroundStyle(ADEColor.textSecondary)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.top, 3)
+              WorkTurnErrorInstructionText(
+                fallback: instruction,
+                isFreeModelsLocked: card.freeModelRefusal == .locked
+              )
+              .padding(.top, 3)
             }
             cardButtons
               .padding(.top, 11)
@@ -2139,7 +2131,10 @@ struct WorkTurnErrorBlockView: View, Equatable {
     WorkPillWrapLayout(spacing: 12, lineSpacing: 4, wrapsBeforeCutting: true) {
       switch authAction {
       case .connectGitHub:
-        WorkTurnErrorConnectGitHubButton(customAction: onConnectGitHub)
+        WorkTurnErrorConnectGitHubButton(
+          customAction: onConnectGitHub,
+          isFreeModelsLocked: card.freeModelRefusal == .locked
+        )
       case .signIn:
         if let onSignIn {
           pill("Sign in", identifier: "Work.TurnError.SignIn", prominent: true, action: onSignIn)
@@ -2323,10 +2318,27 @@ struct WorkTurnErrorBlockView: View, Equatable {
   }
 }
 
+private struct WorkTurnErrorInstructionText: View {
+  let fallback: String
+  let isFreeModelsLocked: Bool
+  @ObservedObject private var cloudStore = AccountCloudStore.shared
+
+  var body: some View {
+    let text = isFreeModelsLocked
+      ? (cloudStore.account?.freeModels?.locked?.reasonLine ?? fallback)
+      : fallback
+    Text(text)
+      .font(.footnote)
+      .foregroundStyle(ADEColor.textSecondary)
+      .fixedSize(horizontal: false, vertical: true)
+  }
+}
+
 /// Isolated GitHub connect pill so non-GitHub error blocks never observe
 /// `GitHubAccountConnection.shared`.
 private struct WorkTurnErrorConnectGitHubButton: View {
   var customAction: (() -> Void)? = nil
+  var isFreeModelsLocked: Bool = false
   @ObservedObject private var github = GitHubAccountConnection.shared
   @ObservedObject private var cloudStore = AccountCloudStore.shared
   @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -2339,7 +2351,8 @@ private struct WorkTurnErrorConnectGitHubButton: View {
   }
 
   private var isCheckingFreeModelsLock: Bool {
-    cloudStore.account?.freeModels?.locked?.reason == CloudFreeModelsLock.checking
+    isFreeModelsLocked
+      && cloudStore.account?.freeModels?.locked?.reason == CloudFreeModelsLock.checking
       && !shouldSwitch
       && github.state.isConnected
   }

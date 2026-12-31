@@ -1672,7 +1672,7 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
   if ((!isMove || size.tier !== "small") && await isUnverifiedFreeAccount(env, account)) {
     if ((isMove || clientMetadata.ade_made_by_agent === "automation" || isProduction(env) || account.unverified_admitted_at != null)
         && (await readCloudSettings(env)).free_github_gate !== "open") {
-      if (account.free_github_hold != null) {
+      if (account.free_github_hold != null && account.free_github_hold !== "no_github") {
         const hold = await freePlanGithubOf(env, account);
         return refused(fail("free_github_hold", hold.sentence ?? "This account's free plan is on hold.", 403));
       }
@@ -4368,7 +4368,7 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
       const network = await unverifiedLimit(env, request, account, "cloud_create", now, waitUntil);
       if (network.refusal) return network.refusal;
       if (await isUnverifiedFreeAccount(env, account) && (await readCloudSettings(env)).free_github_gate !== "open") {
-        if (account.free_github_hold != null) {
+        if (account.free_github_hold != null && account.free_github_hold !== "no_github") {
           const hold = await freePlanGithubOf(env, account);
           return fail("free_github_hold", hold.sentence ?? "This account's free plan is on hold.", 403);
         }

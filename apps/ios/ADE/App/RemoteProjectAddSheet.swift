@@ -852,7 +852,12 @@ struct RemoteProjectAddSheet: View {
   private func changeMessage(_ error: Error) -> String {
     if let change = error as? AccountProjectsClient.ChangeError {
       if change.code == "verification_required" {
-        return AccountCloudStore.shared.account.flatMap(cloudFreeGithubHoldLine)
+        let account = AccountCloudStore.shared.account
+        if account?.freePlan?.state == "refused" {
+          return cloudPhoneWords(change.message)
+            ?? "This computer already used another account's free plan."
+        }
+        return account.flatMap(cloudFreeGithubHoldLine)
           ?? cloudPhoneWords(change.message)
           ?? "Connect a GitHub account (at least 30 days old) before creating a project."
       }
