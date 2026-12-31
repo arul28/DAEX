@@ -28,8 +28,8 @@ import { suffixedKv } from "./ctoStallJudgeHost";
  *   holds only its own chats' events, so a chat on another machine cannot be
  *   followed (the tool says so).
  * - No double notice: the CTO's own thread is never followed, and a chat
- *   whose parent is this CTO (one it started, or an orphan relinked to it)
- *   already reports each turn (`cto_child_report`, `ctoOrphanReports.ts`) and
+ *   whose parent is this CTO
+ *   already reports each turn (`cto_child_report`) and
  *   its cards (the stall judge). For such a chat a follow leaves out turn
  *   ends, questions and their answers; its notices, proof, usage limits,
  *   deletion and PR changes still come.
