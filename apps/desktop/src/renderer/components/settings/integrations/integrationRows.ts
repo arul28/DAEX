@@ -138,7 +138,7 @@ export function matchesIntegrationQuery(query: string, ...fields: Array<string |
  * server, or a list read from the web where nothing is checked). Shown
  * without a check mark: only a real handshake earns "Connected".
  */
-export type RowStatusKind = "connected" | "attention" | "waiting" | "unavailable" | "on" | "idle";
+export type RowStatusKind = "connected" | "attention" | "waiting" | "unavailable" | "on" | "off" | "idle";
 
 export type UnifiedRowIcon =
   | { kind: "builtin"; id: IntegrationId }
@@ -455,9 +455,11 @@ export function buildUnifiedIntegrationRows({
   const mcpStatus = (all: readonly McpRegistryServer[], here: readonly McpRegistryServer[]): ReturnType<typeof registryRowStatus> => {
     // Web can't test this computer's access, so it goes by the account switch.
     const shown = isWeb ? all.filter((s) => s.enabled) : here;
-    return shown.length || !all.length
-      ? registryRowStatus(shown, registry, isWeb)
-      : { statusKind: "on", statusLabel: all.some((s) => s.enabled) ? "Off here" : "Turned off" };
+    if (shown.length || !all.length) return registryRowStatus(shown, registry, isWeb);
+    // Keep saved connections discoverable without counting disabled ones as ready.
+    return all.some((s) => s.enabled)
+      ? { statusKind: "on", statusLabel: "Off here" }
+      : { statusKind: "off", statusLabel: "Turned off" };
   };
 
   // 4. Direct vendor connections (Sentry, Supabase, Stripe, Notion, Trello, …)

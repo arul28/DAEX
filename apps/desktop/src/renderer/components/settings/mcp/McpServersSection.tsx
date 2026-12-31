@@ -579,7 +579,7 @@ function WhoGetsThem() {
   );
 
   return (
-    <ModernSection group="In your account" title="Who gets them" hint="Chats pick up a change on your next message. Restart open terminals to pick it up.">
+    <ModernSection group="In your account" title="Who gets them" hint={MCP_CHATS_PICK_UP}>
       <ModernRows>
         {groups.all.length ? <ModernRow title={logos(groups.all)} hint="Every server that is on (stdio, HTTP, and SSE, including signed-in servers)." /> : null}
         {groups.partial.map((entry) => (

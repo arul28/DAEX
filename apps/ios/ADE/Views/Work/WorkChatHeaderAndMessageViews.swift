@@ -1743,8 +1743,15 @@ private struct WorkRefreshChatButton: View {
           do {
             let refreshed = try await service.refreshChatIntegrations(sessionId: sessionId)
             outcome = refreshed ? "Chat refreshed. Tools load on your next message." : "No pending integration changes."
+          } catch is CancellationError {
+            return
           } catch {
-            failure = error.localizedDescription
+            let message = error.localizedDescription
+            if !message.contains("Wait for this chat to finish its work")
+                && !message.contains("Cursor Cloud keeps the integrations it started with") {
+              CrashReporting.capture(error, context: ["area": "chat.refresh_integrations"], withText: false)
+            }
+            failure = message
           }
           UIAccessibility.post(notification: .announcement, argument: outcome ?? failure)
         }
@@ -1867,8 +1874,10 @@ func workAssistantMessagePreview(
   // Its target always comes from the transcript, never from message text.
   let marker = "[[refresh-chat]]"
   var offersRefresh = false
-  if markdown.suffix(64).contains("[[") {
-    let trimmed = markdown.trimmingCharacters(in: .whitespacesAndNewlines)
+  // Walk back over whitespace without copying the growing reply on every token.
+  if let end = markdown.lastIndex(where: { !$0.isWhitespace }),
+     markdown[...end].suffix(marker.count).contains("[[") {
+    let trimmed = markdown[...end]
     let lineStart = trimmed.lastIndex(where: { $0.isNewline }).map { trimmed.index(after: $0) } ?? trimmed.startIndex
     let line = trimmed[lineStart...].trimmingCharacters(in: .whitespaces)
     if line == marker || (streaming && line.hasPrefix("[[ref") && marker.hasPrefix(line)) {

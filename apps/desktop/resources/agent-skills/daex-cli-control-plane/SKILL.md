@@ -642,7 +642,8 @@ project uses in Settings › Your projects. If more than one tool has the same
 import name, let them choose the source in Settings › Integrations.
 
 When the user named the server, raise the card at once. When it was your own
-idea, ask in words first. Changes load automatically on the next idle turn.
+idea, ask in words first. Changes load on the next idle turn, except in
+Cursor Cloud, where the person needs a new chat. Never offer refresh there.
 When the person wants a tool this chat lacks, check `daex mcp servers --text`
 and `daex actions run mcp_registry.chatStatus --arg chatSessionId="$DAEX_CHAT_SESSION_ID"` (PowerShell uses `chatSessionId=$env:DAEX_CHAT_SESSION_ID`).
 Only if that server is in `missing` or `changed`, explain why and put
@@ -654,7 +655,7 @@ To remove a server the user asks to drop, run
 `daex mcp servers remove <name> --reason "…"`: a card asks them, and on yes the
 server, its saved values and its sign-in are removed from their account. If
 the receipt says the values were not removed, tell them and link
-ade://settings/mcp.servers. The next idle turn drops its tools. (`daex mcp remove` is for apps connected to DAEX,
+ade://settings/mcp.servers. The next idle turn drops its tools. Cursor Cloud requires a new chat. (`daex mcp remove` is for apps connected to DAEX,
 not these servers.) GitHub, Linear and Jira are DAEX integrations: to
 disconnect one, link ade://settings/integrations.github (or `.linear`,
 `.jira`); the user presses Disconnect there.

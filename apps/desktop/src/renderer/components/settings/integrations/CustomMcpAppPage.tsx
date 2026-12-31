@@ -237,6 +237,7 @@ export function CustomMcpAppPage({
   const ready = !isWeb && registry.phase === "ready";
   const remote = server.transport !== "stdio";
   const target = mcpServerTargetLine(server);
+  const removalDetail = `Removes ${server.label || server.name} and its saved credentials from your ${BRAND.NAME} account on every computer. ${MCP_CHATS_PICK_UP}`;
 
   const savePatch = async (patch: Partial<McpRegistryServer>) => {
     setBusy(true);
@@ -545,13 +546,13 @@ export function CustomMcpAppPage({
       {!isWeb ? (
         <IntegrationDangerZone
           title={`Remove ${server.label || server.name}`}
-          detail={`Removes ${server.label || server.name} and its saved credentials from your ${BRAND.NAME} account on every computer. Running chats stop using it on your next message.`}
+          detail={removalDetail}
           actionLabel="Remove"
           busy={busy}
           disabled={editingAccess || signingIn || !ready}
           confirm={{
             title: `Remove ${server.label || server.name}?`,
-            message: `Removes ${server.label || server.name} and its saved credentials from your ${BRAND.NAME} account on every computer. Running chats stop using it on your next message.`,
+            message: removalDetail,
             confirmLabel: "Remove",
           }}
           onConfirm={removeServer}

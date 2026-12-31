@@ -1,6 +1,8 @@
 import React, { useState } from "react";
 import { ArrowClockwise, Check } from "@phosphor-icons/react";
-import { plainErrorText } from "../../lib/plainError";
+import { captureProblem } from "../../../shared/sentry/capture";
+import { plainError } from "../../lib/plainError";
+import { isConnectionTroubleText } from "../../lib/format";
 import { isAdeAvailable } from "../../lib/adeAvailability";
 import { awakeSessionPin } from "../../state/cloudSavedChatsSync";
 import { useAgentChatApi, useChatPaneScope } from "./agentChatApi";
@@ -26,7 +28,17 @@ export function RefreshChatButton({ sessionId, active }: { sessionId: string; ac
         call({ sessionId }, scope ? target : await awakeSessionPin(target, sessionId)));
       setOutcome(result.refreshed ? "Chat refreshed. Tools load on your next message." : "No pending integration changes.");
     } catch (cause) {
-      setError(plainErrorText(cause, "Could not refresh this chat."));
+      const { text, next } = plainError(cause, { fallback: "Could not refresh this chat." });
+      if (next !== "update" && !isConnectionTroubleText(text)
+        && !text.includes("Wait for this chat to finish its work")
+        && !text.includes("Cursor Cloud keeps the integrations it started with")) {
+        captureProblem("Chat integration refresh failed", {
+          fingerprint: ["chat", "refresh_integrations"],
+          level: "warning",
+          tags: { errorType: cause instanceof Error ? cause.name : typeof cause },
+        });
+      }
+      setError(text);
     } finally {
       setBusy(false);
     }

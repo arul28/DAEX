@@ -577,8 +577,8 @@ export function retractedMessageIds(envelopes: readonly AgentChatEventEnvelope[]
  * Keep the control text out of previews, copies and streaming markdown. */
 export function assistantRefreshOffer(text: string, streaming = false) {
   const marker = "[[refresh-chat]]";
-  if (text.slice(-64).includes("[[")) {
-    const end = text.trimEnd();
+  const end = text.trimEnd();
+  if (end.slice(-marker.length).includes("[[")) {
     const start = end.lastIndexOf("\n") + 1;
     const line = end.slice(start).trimStart();
     if (line === marker || (streaming && line.startsWith("[[") && marker.startsWith(line))) {

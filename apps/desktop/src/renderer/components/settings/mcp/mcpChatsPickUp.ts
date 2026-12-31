@@ -1,6 +1,6 @@
 import { parseLoopbackUrl } from "../../../../shared/remoteLoopbackUrl";
 
-export const MCP_CHATS_PICK_UP = "Idle chats pick up changes on your next message. Relaunch open CLIs to update them.";
+export const MCP_CHATS_PICK_UP = "Idle chats update on your next message. For Cursor Cloud, start a new chat. Relaunch open provider terminals.";
 
 export function mcpLocalAddressHint(url?: string): string | null {
   return parseLoopbackUrl(url)

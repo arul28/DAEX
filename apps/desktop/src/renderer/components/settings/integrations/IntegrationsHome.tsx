@@ -628,7 +628,7 @@ export function IntegrationsHome({
                       <i className="ade-ig-dot" data-tone="warn" aria-hidden />
                       <span>{row.statusLabel ?? "Needs attention"}</span>
                     </span>
-                  ) : row.statusKind === "waiting" || row.statusKind === "unavailable" || row.statusKind === "on" ? (
+                  ) : row.statusKind === "waiting" || row.statusKind === "unavailable" || row.statusKind === "on" || row.statusKind === "off" ? (
                     <span className="ade-ca-row-waiting">
                       {row.statusKind === "waiting" ? <i className="ade-ig-dot" data-tone="checking" aria-hidden /> : null}
                       <span>{row.statusLabel ?? "Waiting…"}</span>
