@@ -357,6 +357,58 @@ describe("OpenCode server diagnostics", () => {
     }
   });
 
+  it.each(["exit", "timeout"])("waits for Windows tree kills through %s, including a closing lease and a spawn without a PID", async (result) => {
+    vi.stubEnv("ADE_DISABLE_OFF_THREAD_SPAWN", "0");
+    const closingKill = vi.fn(() => true);
+    const startingKill = vi.fn(() => true);
+    const closing = new OffThreadSpawn.OffThreadChild(closingKill, 1, () => {});
+    const starting = new OffThreadSpawn.OffThreadChild(startingKill, 2, () => {});
+    let started!: () => void;
+    const spawning = new Promise<void>((resolve) => { started = resolve; });
+    vi.mocked(OffThreadSpawn.spawnOffThread).mockImplementationOnce((_command, args) => {
+      const port = args.join(" ").match(/--port=(\d+)/)?.[1];
+      queueMicrotask(() => {
+        closing.handle({ type: "spawned", id: 1, pid: 51519 });
+        closing.stdout.write(`server listening on http://127.0.0.1:${port}\n`);
+      });
+      return closing;
+    }).mockImplementationOnce(() => {
+      started();
+      return starting;
+    });
+    const acquire = (key: string) => acquireOpenCodeServer({
+      profile: { key, isolated: false, shared: false }, ownerKind: "chat",
+    });
+    const lease = await acquire("worker-closing");
+    lease.release({ stopIfUnused: true });
+    expect(closingKill).toHaveBeenCalledWith("SIGKILL", true);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const acquisition = expect(acquire("worker-starting")).rejects.toThrow();
+      await spawning;
+      const drained = vi.fn();
+      const stopping = openCodeServer.shutdownOpenCodeServers().then(drained);
+      expect(startingKill).toHaveBeenCalledWith("SIGKILL", true);
+      expect(closingKill).toHaveBeenCalledTimes(1);
+      starting.handle({ type: "close", id: 2, code: null, signal: "SIGKILL" });
+      await acquisition;
+      await vi.advanceTimersByTimeAsync(0);
+      expect(drained).not.toHaveBeenCalled();
+      if (result === "timeout") {
+        await vi.advanceTimersByTimeAsync(1_000);
+        const registry = path.join(resolveAdeOpenCodeIsolationPaths().runtimeDir, "servers");
+        expect(fs.existsSync(path.join(registry, "51519.json"))).toBe(true);
+      } else {
+        closing.handle({ type: "exit", id: 1, code: null, signal: "SIGKILL" });
+      }
+      await stopping;
+      expect(drained).toHaveBeenCalledTimes(1);
+    } finally {
+      closing.handle({ type: "exit", id: 1, code: null, signal: "SIGKILL" });
+      vi.useRealTimers();
+    }
+  });
+
   it("does not kill an unidentified Windows registry PID", async () => {
     const paths = resolveAdeOpenCodeIsolationPaths();
     const configFile = path.join(paths.root, "config-ade", "unidentified-server.json");

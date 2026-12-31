@@ -11553,10 +11553,10 @@ app.whenReady().then(async () => {
     if (isProjectWindow(window)) lastFocusedAdeWindowId = window.id;
   });
 
-  const shutdownOpenCodeServersBestEffort = (): void => {
+  const shutdownOpenCodeServersBestEffort = async (): Promise<void> => {
     try {
       const { shutdownOpenCodeServers } = require("./services/opencode/openCodeServer");
-      shutdownOpenCodeServers();
+      await shutdownOpenCodeServers({ forExit: true });
     } catch {
       // ignore if module not loaded
     }
@@ -11717,7 +11717,7 @@ app.whenReady().then(async () => {
       }
     }
 
-    shutdownOpenCodeServersBestEffort();
+    void shutdownOpenCodeServersBestEffort();
     // Pooled ACP processes (Antigravity, Grok, Kimi, Devin) and one-shot ACP
     // connections survive past chat teardown on a 60 s idle timer unless killed here.
     void import("./services/chat/acpHost/acpSessionPool")
@@ -11992,6 +11992,7 @@ app.whenReady().then(async () => {
         };
         await Promise.all([
           finalPart("analytics", () => settledWithin(productAnalyticsService.shutdown(), 1_000, undefined)),
+          finalPart("opencode", shutdownOpenCodeServersBestEffort),
           finalPart("runtime_drain_and_stop", async () => {
             if (!autoUpdateService.isInstallQuitArmed()) {
               await settledWithin(localRuntimePool.notifyDesktopQuitting(500), 600, undefined);

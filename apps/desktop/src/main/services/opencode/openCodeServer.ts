@@ -268,6 +268,10 @@ const serverEntries = new Map<string, OpenCodeServerEntry>();
 const inFlightEntries = new Map<string, Promise<OpenCodeServerEntry>>();
 const protectedLaunchPorts = new Set<number>();
 const activeManagedPids = new Set<number>();
+// Leases miss both ends of the lifetime: a spawn without a PID and a server
+// whose last lease already queued a kill on the worker.
+const workerServers = new Map<OffThreadChild, Promise<void>>();
+let exiting = false;
 
 async function findAvailablePort(): Promise<number> {
   return await new Promise<number>((resolve, reject) => {
@@ -729,6 +733,10 @@ async function launchOpenCodeServer(args: OpenCodeServerLaunchArgs): Promise<Ope
     if (proc.exitCode !== null || proc.signalCode !== null) resolve();
     else proc.once("exit", () => resolve());
   });
+  let finishWorker: (() => void) | undefined;
+  if (proc instanceof OffThreadChild) {
+    workerServers.set(proc, new Promise<void>((resolve) => { finishWorker = resolve; }));
+  }
   const exitHandlers: Array<(error: Error) => void> = [];
   /** Set when the server exits after it started, for a handler added later. */
   let exitError: Error | null = null;
@@ -854,6 +862,10 @@ async function launchOpenCodeServer(args: OpenCodeServerLaunchArgs): Promise<Ope
     };
 
     const clearProcess = () => {
+      if (proc instanceof OffThreadChild) {
+        workerServers.delete(proc);
+        finishWorker?.();
+      }
       releaseInstall();
       if (proc.pid) activeManagedPids.delete(proc.pid);
       if (trackedListenerPid != null) activeManagedPids.delete(trackedListenerPid);
@@ -868,6 +880,11 @@ async function launchOpenCodeServer(args: OpenCodeServerLaunchArgs): Promise<Ope
       if (proc.pid) removeManagedServerRecord(proc.pid, { keepConfig: !handedOver });
       if (!handedOver) {
         cleanupStartup();
+        // Windows taskkill can report a numeric exit without a signal.
+        if (exiting && proc instanceof OffThreadChild && proc.killed) {
+          reject(markExpected(new OpenCodeLaunchError({ kind: "unknown", message: "OpenCode is shutting down." }), "environment"));
+          return;
+        }
         let message = `Server exited with code ${code}`;
         if (output.trim()) message += `\nServer output: ${output}`;
         reject(new Error(message));
@@ -905,6 +922,8 @@ async function launchOpenCodeServerWithRetry(
   for (;;) {
     attempts += 1;
     const port = await findAvailablePort();
+    // Shutdown can start during a download, port allocation or retry.
+    if (exiting) throw markExpected(new Error("OpenCode is shutting down."), "environment");
     protectedLaunchPorts.add(port);
     const startTimeoutMs = slowStartRetried ? OPEN_CODE_SERVER_SLOW_START_TIMEOUT_MS : OPEN_CODE_SERVER_START_TIMEOUT_MS;
     try {
@@ -1504,7 +1523,8 @@ export function syncRunningOpenCodeServerApiConnections(
 
 registerApiConnectionServerSync(syncRunningOpenCodeServerApiConnections);
 
-export function shutdownOpenCodeServers(filter: { key?: string } = {}, logger?: Logger | null): void {
+export async function shutdownOpenCodeServers(filter: { key?: string; forExit?: boolean } = {}, logger?: Logger | null): Promise<void> {
+  if (filter.forExit && !filter.key) exiting = true;
   for (const entry of [...serverEntries.values()]) {
     if (filter.key && entry.key !== filter.key) continue;
     closeEntry(entry, "shutdown", logger);
@@ -1514,6 +1534,24 @@ export function shutdownOpenCodeServers(filter: { key?: string } = {}, logger?: 
   for (const [key, pending] of inFlightEntries) {
     if (filter.key && key !== filter.key) continue;
     void pending.then((entry) => closeEntry(entry, "shutdown", logger), () => {});
+  }
+  if (filter.key || !workerServers.size) return;
+
+  // process.exit can discard a queued kill. Give the worker one shared
+  // deadline to stop the trees by child identity, never by a cached PID.
+  // A timeout or worker failure leaves the registry for orphan recovery.
+  const pending = [...workerServers];
+  for (const [child] of pending) {
+    if (!child.killed) stopChildProcess(child);
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      Promise.all(pending.map(([, finished]) => finished)),
+      new Promise<void>((resolve) => { timer = setTimeout(resolve, 1_000); }),
+    ]);
+  } finally {
+    clearTimeout(timer);
   }
 }
 
