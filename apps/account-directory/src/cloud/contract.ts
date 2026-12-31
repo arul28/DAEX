@@ -439,6 +439,13 @@ export const CLOUD_PATHS = {
 } as const;
 
 /**
+ * An ADE model registry id, as the desktop sends it: OpenCode and Pi ids carry
+ * the provider's own model name `encodeURIComponent`-escaped
+ * (`opencode/openrouter/anthropic%2Fclaude-…`), so that alphabet too.
+ */
+export const CLOUD_MODEL_ID = /^[A-Za-z0-9_.:/%!~*'()-]{1,300}$/;
+
+/**
  * The query field a client sends on `GET /cloud/models` when it knows free
  * models (their Free page, the DAEX Free Models consent): `?freeModels=1`.
  * Without it the list has no free rows, as for an app released before them.

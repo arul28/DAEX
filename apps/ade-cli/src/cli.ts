@@ -5816,10 +5816,9 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
   Every model this machine can run (the models each harness lists), joined
   with its model registry profile: Intelligence Index and every per-eval
   score, domain and personality indices, modalities, license, speed, list
-  prices, Coding Agent Index rows and linked speech leaderboard rows. Each
-  model says how you reach it: the harness, and who bills it (a plan, a
-  metered channel, or free). Read-only: it starts nothing. Registry data is
-  based on Artificial Analysis (artificialanalysis.ai).
+  prices and Coding Agent Index rows. Each model lists its harness and
+  billing method (plan, metered or free). This read starts nothing.
+  Registry data is based on Artificial Analysis (artificialanalysis.ai).
 
     $ daex models catalog --text                    One line per model, best Intelligence Index first
     $ daex models catalog --provider opencode --text One harness
