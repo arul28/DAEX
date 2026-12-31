@@ -50,7 +50,8 @@ import {
   type SponsoredRequester,
 } from "./sponsoredConsent";
 import { noteSmallLook, smallFreeFrom, smallLookNetwork, smallStateOf, syncSmallRates } from "./sponsoredSmall";
-import { noFillStatement, noteRealFill, readFreeModelMeter, throttleOf } from "./freeModelsMeter";
+import { noAdsHere, noFillCooldownMs, noFillCooldownRemainingMs, noFillStatement, noteCardAsked, noteRealFill, readFreeModelMeter, throttleOf } from "./freeModelsMeter";
+import { isUnverifiedNetworkFull } from "./unverifiedBackstop";
 import type { CloudWaitUntil } from "./analytics";
 import { fallbackMode, gravitySwitches, inferenceReaches, inferenceSwitch, isTester, pricingV3Mode, pricingV3Reaches, switchReaches, type Switches } from "./sponsoredSwitch";
 import { AD_COPIES_SQL, adCopyPlace, adsOnHere, adsOnOf, cloudNetworkOf, isServerRowId, markNoticeShown, NOTICE_KEY_PREFIX, toldHere, countAdProof, nextProofDayAt, noteCloudNetworkProof, noteSendCardRequest, noteUnverified, syncAccountPrices, startMeterOverOnce, turnRequestTargets, type ProofAnswer, type ProofTargets } from "./adPrice";
@@ -1325,6 +1326,42 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
   /** A DAEX Free Models chat's card request answered with no ad is one more in a row (`no_fill_streak`); Gravity failing to answer is nobody's. */
   const noFillOf = (answer: CloudSponsoredAdAnswer) => free && live && !answer.ad && answer.reason !== "unavailable" && answer.reason !== "consent"
     ? (saved: { sql: string; binds: unknown[] }) => [noFillStatement(env, userId, now, saved)] : undefined;
+  let freeMeterCache: Promise<Awaited<ReturnType<typeof readFreeModelMeter>>> | undefined;
+  const getFreeMeter = () => (freeMeterCache ??= free && live ? readFreeModelMeter(env, userId) : Promise.resolve(null));
+  /**
+   * Read-only suppression check for live Free Models chats when the account is in a
+   * progressive no-fill cooldown (`no_fill_streak > 10`), is prefetching while already at zero-fill,
+   * or is on an unverified network that already hit its hard limit. Writes nothing.
+   */
+  const freeAdSuppressedReadOnly = async (): Promise<{ suppressed: false; meter: Awaited<ReturnType<typeof readFreeModelMeter>>; cooldown: number } | { suppressed: true; retryInMs: number }> => {
+    if (!free || !live) return { suppressed: false, meter: null, cooldown: 0 };
+    const meter = await getFreeMeter();
+    if (isPrefetch && noAdsHere(meter)) return { suppressed: true, retryInMs: 5 * 60_000 };
+    const cooldown = noFillCooldownMs(meter?.no_fill_streak ?? 0);
+    if (cooldown > 0) {
+      const cooldownMs = await noFillCooldownRemainingMs(env, userId, meter, now);
+      if (cooldownMs > 0) return { suppressed: true, retryInMs: cooldownMs };
+    }
+    if (await isUnverifiedNetworkFull(env, request, account, now)) return { suppressed: true, retryInMs: 60 * 60_000 };
+    return { suppressed: false, meter, cooldown };
+  };
+  /**
+   * Atomic 1/min burst gate whenever `noAdsHere(meter)` (`no_fill_streak >= 10`) holds, so concurrent
+   * requests cannot stampede Gravity Ads before the first response records `no_fill`.
+   */
+  const takeNoFillProbe = async (meter: Awaited<ReturnType<typeof readFreeModelMeter>>, cooldown: number): Promise<{ ok: true } | { ok: false; retryInMs: number }> => {
+    if (!free || !live || !noAdsHere(meter)) return { ok: true };
+    if (await takeRequest(env, userId, "free_models_no_fill_probe", now)) return { ok: true };
+    return { ok: false, retryInMs: Math.max(cooldown, 60_000) };
+  };
+  const recordCardAsked = async (): Promise<void> => {
+    if (!free || isPrefetch) return;
+    try {
+      await noteCardAsked(env, userId, now);
+    } catch (error) {
+      reportCloudFailure("cloud.sponsored.card_event_failed", { message: error instanceof Error ? error.message : "unknown", onCloudComputer: cloudInstanceId != null });
+    }
+  };
   if (timed) {
     // The turn's own card request (the ask sent with its message: its mark, or its turn row), kept by this server
     // in the last `TIMED_TURN_MS`, and no reply's-end proof of it yet. A turn no ask was sent with (an older app,
@@ -1352,6 +1389,12 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
     const named: ProofTargets = linkedLivePhone ? { ...baseNamed, phoneId: linkedLivePhone } : baseNamed;
     // Outside DAEX Free Models (whose meter the card starts over), a card that backs nothing is not asked for.
     if (!free && !named.instanceId && !named.phoneId) return none("not_cloud");
+    const suppressedTimed = await freeAdSuppressedReadOnly();
+    if (suppressedTimed.suppressed) {
+      await recordCardAsked();
+      await countLater(env, now, userId, ["fm_ad_suppressed"], waitUntil);
+      return none("too_soon", { retryInMs: suppressedTimed.retryInMs });
+    }
     // Answered within the apps' wait: a request whose reads ran long asks nothing, and the app asks again soon.
     if (Date.now() + ASK_COST_MS > now + ANSWER_BY_MS) return none("unavailable", { retryInMs: CARD_RETRY_MS });
     // The slot, by this server's clock: none sooner than the setting's minutes after the chat's last card request
@@ -1364,6 +1407,13 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
     if (!(await claimCardSlot(env, slot, now))) {
       if (!(await timedTurnOf(env, userId, chatId, turnId, now))) return none("no_turn");
       return none("too_soon", { retryInMs: await slotRetryInMs(env, slot, now) });
+    }
+    const probeTimed = await takeNoFillProbe(suppressedTimed.meter, suppressedTimed.cooldown);
+    if (!probeTimed.ok) {
+      await releaseCardSlot(env, userId, chatId, key);
+      await recordCardAsked();
+      await countLater(env, now, userId, ["fm_ad_suppressed"], waitUntil);
+      return none("too_soon", { retryInMs: probeTimed.retryInMs });
     }
     // The day's timed requests (`card_request`). Refused, no request goes: no proof, no mark, no meter start over,
     // until the next UTC day. Nothing of the slot is kept, so the ask at midnight UTC is never refused for this one.
@@ -1382,9 +1432,18 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
       return none("unavailable", { retryInMs: CARD_RETRY_MS, proved: false });
     }
     // Only then a DAEX Free Models chat's meter starts over, once per slot (`fmr:timed:<ms>`), so it never starts
-    // over for a request that never went. One that fails twice loses only the start over (the owner hears of it).
-    if (free) await twice(() => startMeterOverOnce(env, userId, chatId, key, now), "cloud.sponsored.card_event_failed");
+    // over for a request that never went. When the account is already in a zero-fill streak (`noAdsHere`), wait
+    // for Gravity's answer so another `no_fill` cannot keep resetting the meter indefinitely.
+    const deferTimedMeterReset = free != null && live && noAdsHere(await getFreeMeter());
+    if (free && !deferTimedMeterReset) await twice(() => startMeterOverOnce(env, userId, chatId, key, now), "cloud.sponsored.card_event_failed");
     const answer = await askGravity(env, request, { ...ask, kind: "card" }, now, waitUntil) ?? { ad: null, reason: "unavailable" as const };
+    if (deferTimedMeterReset) {
+      if (answer.ad != null || answer.reason === "unavailable") {
+        await twice(() => startMeterOverOnce(env, userId, chatId, key, now), "cloud.sponsored.card_event_failed");
+      } else {
+        await recordCardAsked();
+      }
+    }
     // Counted as a turn's own request is (below): a turn that runs for hours asks only here.
     await saveTurn(env, userId, chatId, key, now, answer, { freeModels: free != null, withIt: noFillOf(answer) });
     return json({ ...answer, key } satisfies CloudSponsoredAdAnswer);
@@ -1467,8 +1526,12 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
    * send's no card, or a kept answer read), for a send that went before the chat was one of these.
    * Never started over by a quiet background prefetch.
    */
-  const meterStartsOver = async (): Promise<void> => {
+  const meterStartsOver = async (allowWhenNoAds = false): Promise<void> => {
     if (!free || isPrefetch) return;
+    if (!allowWhenNoAds && live && noAdsHere(await getFreeMeter())) {
+      await recordCardAsked();
+      return;
+    }
     try {
       await startMeterOverOnce(env, userId, chatId, turnId, now);
     } catch (error) {
@@ -1476,9 +1539,9 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
     }
   };
   /** This ask read the answer of the turn's request made at `at`: its card request, and at the reply's end the meter's. */
-  const keptCard = async (at: number, prefetched?: boolean, prefetchTargets?: PrefetchTargets, deferredSendTargets?: boolean): Promise<void> => {
+  const keptCard = async (at: number, prefetched?: boolean, prefetchTargets?: PrefetchTargets, deferredSendTargets?: boolean, filledAd = false): Promise<void> => {
     await backCard({ at, prefetched, prefetchTargets, deferredSendTargets });
-    if (!atSend) await meterStartsOver();
+    if (!atSend) await meterStartsOver(filledAd);
   };
   let stored = await readTurn(env, userId, chatId, storedTurnId, placementId, format, now);
   // A request for this reply still out (the send's ask, or another screen's): its answer, once in.
@@ -1523,33 +1586,50 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
    */
   // After the send's no card: when the send's request was made (the turn's request behind this ask).
   let sendAt: number | null = null;
-  const takeRetry = async (found: StoredTurn): Promise<{ took: number; over: boolean; sendAt: number | null } | { found: StoredTurn | null } | { late: true }> => {
+  let sendDeferredTargets = false;
+  const takeRetry = async (found: StoredTurn): Promise<{ took: number; over: boolean; sendAt: number | null; sendDeferred: boolean } | { found: StoredTurn | null } | { late: true }> => {
     if (late()) {
       // The send's request went: this ask read its no card.
-      if (found.state === "send_no_fill") await keptCard(found.claimedAt);
+      if (found.state === "send_no_fill") await keptCard(found.claimedAt, found.prefetched, found.prefetchTargets, found.deferredSendTargets);
       return { late: true };
     }
     const claimAt = Date.now();
     const from = found.state === "send_no_fill" ? "send_no_fill" : "pending";
-    if (await claimRetry(env, userId, chatId, storedTurnId, format, placementId, claimAt, from)) return { took: claimAt, over: from === "pending", sendAt: from === "send_no_fill" ? found.claimedAt : null };
+    if (await claimRetry(env, userId, chatId, storedTurnId, format, placementId, claimAt, from)) return { took: claimAt, over: from === "pending", sendAt: from === "send_no_fill" ? found.claimedAt : null, sendDeferred: from === "send_no_fill" && found.deferredSendTargets === true };
     // The dead first claim answered meanwhile with the send's no card: that one, once, never as a dead claim.
     if (from === "pending") {
       const again = await readTurn(env, userId, chatId, storedTurnId, placementId, format, now);
-      if (again?.state === "send_no_fill" && await claimRetry(env, userId, chatId, storedTurnId, format, placementId, claimAt, "send_no_fill")) return { took: claimAt, over: false, sendAt: again.claimedAt };
+      if (again?.state === "send_no_fill" && await claimRetry(env, userId, chatId, storedTurnId, format, placementId, claimAt, "send_no_fill")) return { took: claimAt, over: false, sendAt: again.claimedAt, sendDeferred: again.deferredSendTargets === true };
     }
     return { found: await whenAnswered() };
   };
+  if (!stored || mayRetry(stored)) {
+    const suppressed = await freeAdSuppressedReadOnly();
+    const probe = suppressed.suppressed ? null : await takeNoFillProbe(suppressed.meter, suppressed.cooldown);
+    if (suppressed.suppressed || (probe && !probe.ok)) {
+      await recordCardAsked();
+      await countLater(env, now, userId, ["fm_ad_suppressed"], waitUntil);
+      // A concurrent loser of the 1/min recovery probe on an unclaimed turn must return retryable
+      // `unavailable` so a second screen, reload, or send/reply race does not cache terminal `no_fill`
+      // before the winning probe finishes saving a recovery ad.
+      if (!suppressed.suppressed && !stored) return none("unavailable");
+      if (!atSend && !isPrefetch && stored?.state === "send_no_fill") {
+        await keptCard(stored.claimedAt, stored.prefetched, stored.prefetchTargets, stored.deferredSendTargets);
+      }
+      return none("no_fill");
+    }
+  }
   if (stored && mayRetry(stored)) {
     const taken = await takeRetry(stored);
     if ("late" in taken) return none("unavailable");
-    if ("took" in taken) ({ took: retryAt, over: tookOver, sendAt } = taken);
+    if ("took" in taken) ({ took: retryAt, over: tookOver, sendAt, sendDeferred: sendDeferredTargets } = taken);
     else {
       stored = taken.found;
       // If a competing quiet prefetch failed and restored `send_no_fill` while we waited, retry once on this visible request.
       if (!isPrefetch && stored?.state === "send_no_fill" && mayRetry(stored)) {
         const retried = await takeRetry(stored);
         if ("late" in retried) return none("unavailable");
-        if ("took" in retried) ({ took: retryAt, over: tookOver, sendAt } = retried);
+        if ("took" in retried) ({ took: retryAt, over: tookOver, sendAt, sendDeferred: sendDeferredTargets } = retried);
         else stored = retried.found;
       }
     }
@@ -1607,12 +1687,12 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
         reportCloudFailure("cloud.sponsored.shown_failed", { message: error instanceof Error ? error.message : "unknown" });
         return none("unavailable");
       }
-      await keptCard(found.claimedAt, found.prefetched, found.prefetchTargets, found.deferredSendTargets);
+      await keptCard(found.claimedAt, found.prefetched, found.prefetchTargets, found.deferredSendTargets, true);
       if (found.firstShow && !free && lookUnder) await noteCardRequest(env, account, request, who, { chatId, turnId, instanceId: cloudInstanceId }, lookUnder, now, waitUntil);
       return json(found.answer);
     }
     // A request went for this turn at its claim: its answer, read here, makes this ask a card request then.
-    await keptCard(found.claimedAt, found.prefetched, found.prefetchTargets, found.deferredSendTargets);
+    await keptCard(found.claimedAt, found.prefetched, found.prefetchTargets, found.deferredSendTargets, found.state === "answer" && found.answer.ad != null);
     if (found.hidden || found.state === "retrying") return none("no_fill");
     return found.state === "answer" ? kept(found) : none("no_fill");
   };
@@ -1663,13 +1743,13 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
           if (!isPrefetch && taken.found?.state === "send_no_fill" && mayRetry(taken.found)) {
             const retried = await takeRetry(taken.found);
             if ("late" in retried) return none("unavailable");
-            if ("took" in retried) ({ took: retryAt, over: tookOver, sendAt } = retried);
+            if ("took" in retried) ({ took: retryAt, over: tookOver, sendAt, sendDeferred: sendDeferredTargets } = retried);
             else return keptOf(retried.found);
           } else {
             return keptOf(taken.found);
           }
         } else {
-          ({ took: retryAt, over: tookOver, sendAt } = taken);
+          ({ took: retryAt, over: tookOver, sendAt, sendDeferred: sendDeferredTargets } = taken);
         }
       }
     }
@@ -1704,7 +1784,7 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
     if (retry) {
       if (isPrefetch) {
         if (tookOver) await releaseTurn(env, userId, chatId, storedTurnId, claimedAt, { retry: true });
-        else if (sendAt != null) await restoreSendNoFill(env, userId, chatId, storedTurnId, claimedAt, sendAt);
+        else if (sendAt != null) await restoreSendNoFill(env, userId, chatId, storedTurnId, claimedAt, sendAt, sendDeferredTargets);
         return none("limit");
       }
       // A takeover of a dead first claim that the limits refused: no request went for this turn, so it keeps
@@ -1714,7 +1794,7 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
         return none("limit");
       }
       // After the send's no card, that request stands behind this ask.
-      if (!tookOver && sendAt != null) await keptCard(sendAt);
+      if (!tookOver && sendAt != null) await keptCard(sendAt, undefined, undefined, sendDeferredTargets);
       await saveTurn(env, userId, chatId, storedTurnId, claimedAt, { ad: null, reason: "no_fill" });
       return none("no_fill");
     }
@@ -1732,10 +1812,12 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
   const replyAsk: GravityAsk = { ...ask, kind: retry ? "retry" : "reply" };
   const answer = await askGravity(env, request, replyAsk, now, waitUntil);
   if (!answer) {
+    // Gravity failing to answer is never the user's fault: still reset the meter even during a no-fill streak.
+    await meterStartsOver(true);
     // A quiet prefetch retry never poisons the visible reply's retry: restore `send_no_fill` or release stale takeover.
     if (isPrefetch && retry) {
       if (tookOver) await releaseTurn(env, userId, chatId, storedTurnId, claimedAt, { retry: true });
-      else if (sendAt != null) await restoreSendNoFill(env, userId, chatId, storedTurnId, claimedAt, sendAt);
+      else if (sendAt != null) await restoreSendNoFill(env, userId, chatId, storedTurnId, claimedAt, sendAt, sendDeferredTargets);
       return none("unavailable");
     }
     // A second one was the turn's last: no card is kept. A first claim goes, so a later ask may try
@@ -1747,16 +1829,18 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
     // A DAEX Free Models chat keeps it as no card (the send's: the reply's end may ask once more), so asking
     // this turn again never starts the meter over again. Any other first claim goes, so a later ask may try.
     if (free && !isPrefetch) {
-      if (!(await saveTurn(env, userId, chatId, storedTurnId, claimedAt, { ad: null, reason: "no_fill" }, { fromSend: atSend }))) return keptOf(await readTurn(env, userId, chatId, storedTurnId, placementId, format, now));
+      if (!(await saveTurn(env, userId, chatId, storedTurnId, claimedAt, { ad: null, reason: "no_fill" }, { fromSend: atSend, deferredSendTargets: atSend && !free.verifiedChat }))) return keptOf(await readTurn(env, userId, chatId, storedTurnId, placementId, format, now));
       return none("no_fill");
     }
     await releaseTurn(env, userId, chatId, storedTurnId, claimedAt);
     return none("unavailable");
   }
+  // A real ad arrived: reset the meter now if it was deferred while `noAdsHere` held.
+  if (answer.ad) await meterStartsOver(true);
   // A background prefetch that got no card releases its claim (or restores `send_no_fill` on a quiet retry):
   // never poison `prefetch:latest` for 24h or consume the visible open's retry on a no-fill warm-up.
   if (isPrefetch && !answer.ad) {
-    if (retry && !tookOver && sendAt != null) await restoreSendNoFill(env, userId, chatId, storedTurnId, claimedAt, sendAt);
+    if (retry && !tookOver && sendAt != null) await restoreSendNoFill(env, userId, chatId, storedTurnId, claimedAt, sendAt, sendDeferredTargets);
     else await releaseTurn(env, userId, chatId, storedTurnId, claimedAt, { retry: tookOver });
     return json(answer);
   }
@@ -1957,6 +2041,13 @@ export async function askFreeModelCoverage(
   waitUntil?: CloudWaitUntil,
 ): Promise<boolean> {
   const { userId, chatId, watcher, live } = input;
+  if (live) {
+    const meter = await readFreeModelMeter(env, userId);
+    if (noAdsHere(meter)) {
+      await countLater(env, now, userId, ["fm_ad_suppressed"], waitUntil);
+      return false;
+    }
+  }
   const os = CLOUD_SPONSORED_OSES.find((entry) => entry === watcher.os) ?? "other";
   const device: CloudSponsoredDevice = {
     type: os === "ios" || os === "android" ? "mobile" : "desktop",

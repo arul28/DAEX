@@ -555,6 +555,8 @@ const REQUESTS_PER_MINUTE = {
   free_models_slowed: 2,
   /** ADE Free Models' answer and "this chat is open" notes: a few per open chat and minute. */
   free_models_seen: 60,
+  /** At most one Gravity ad recovery probe per minute while an account is in a sustained no-fill cooldown (`no_fill_streak > 10`). */
+  free_models_no_fill_probe: 1,
   /** A bot's copy and the shared shelf (`GET /cloud/bots/...`): each is up to 51 vault reads at the push relay. */
   bot_reads: 60,
   /** Opt-in agent feedback ledger batch uploads (`POST /account/ledger/entries`). */

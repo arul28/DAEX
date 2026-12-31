@@ -46,9 +46,14 @@ import type { CloudDb } from "./store";
 // (`askFreeModelCoverage`) adds none: it says little of the person's network, and only Gravity's models make one.
 // One real ad, for any request of the account, sets it back to 0,
 // so a person who gets ads, on a VPN or not, never gets near the line. At
-// `NO_FILL_PAUSE_STREAK` the models only DAEX's own key runs are refused
-// (`free_models_no_ads`) until a real ad; Gravity's models go on, and each of
-// their turns asks again. Gravity failing to answer counts as nothing.
+// `NO_FILL_PAUSE_STREAK` (10) the models only DAEX's own key runs are refused
+// (`free_models_no_ads`), further `no_fill`/limit responses stop resetting the
+// meter, background prefetches and server coverage calls stop, and Gravity ad
+// requests enter a progressive cooldown (5 min at 11..19, 15 min at 20+) with
+// an atomic 1/min probe gate (`free_models_no_fill_probe`). At
+// `GRAVITY_NO_FILL_PAUSE_STREAK` (25) even Gravity's models move to a smaller
+// daily cap (`GRAVITY_ZERO_FILL_DAILY_CALLS`). Gravity failing to answer counts
+// as nothing.
 
 /**
  * A meter with no call going through for this long starts over by itself: a
@@ -76,6 +81,21 @@ const PAUSE_AFTER_OWN_KEY_MICROS = 1_000_000;
 const CARD_COVERS_MS = 45 * 60_000;
 /** Card requests in a row with no ad to show that pause the models only DAEX's own key runs (`free_models_no_ads`). */
 const NO_FILL_PAUSE_STREAK = 10;
+/** Sustained no-fill streak where even Gravity-hosted models move to a tighter daily cap (`GRAVITY_ZERO_FILL_DAILY_CALLS`). */
+export const GRAVITY_NO_FILL_PAUSE_STREAK = 25;
+/** Daily Gravity-hosted calls allowed while an account is in sustained zero-fill (`no_fill_streak >= 25`). */
+export const GRAVITY_ZERO_FILL_DAILY_CALLS = 200;
+
+/**
+ * Progressive cooldown between Gravity ad calls once `no_fill_streak` exceeds `NO_FILL_PAUSE_STREAK` (10).
+ * Keeps zero-fill connections from spamming Gravity Ads every few minutes while still probing periodically
+ * so a user who turns off a VPN or ad blocker recovers automatically on the next probe.
+ */
+export function noFillCooldownMs(streak: number): number {
+  if (streak <= NO_FILL_PAUSE_STREAK) return 0;
+  if (streak < 20) return 5 * 60_000;
+  return 15 * 60_000;
+}
 
 export type FreeModelMeter = {
   card_at: number | null;
@@ -109,6 +129,28 @@ export function throttleOf(meter: Pick<FreeModelMeter, "card_at" | "calls" | "in
 /** Whether the account's network gets no ads, so the models only DAEX's own key runs wait for one. A quiet day doesn't end it: only a real ad does. */
 export const noAdsHere = (meter: Pick<FreeModelMeter, "no_fill_streak"> | null): boolean => (meter?.no_fill_streak ?? 0) >= NO_FILL_PAUSE_STREAK;
 
+/** Whether the account's connection has sustained zero ad fill, capping Gravity-hosted models too until a real ad arrives. */
+export const sustainedZeroFill = (meter: Pick<FreeModelMeter, "no_fill_streak"> | null): boolean => (meter?.no_fill_streak ?? 0) >= GRAVITY_NO_FILL_PAUSE_STREAK;
+
+/**
+ * Remaining cooldown in milliseconds before this account may send another Gravity ad request, or 0 if ready.
+ * Only queries `cloud_sponsored_turns` once `no_fill_streak` is strictly above `NO_FILL_PAUSE_STREAK` (10).
+ */
+export async function noFillCooldownRemainingMs(
+  env: CloudDb,
+  userId: string,
+  meter: Pick<FreeModelMeter, "no_fill_streak"> | null,
+  now: number,
+): Promise<number> {
+  const cooldown = noFillCooldownMs(meter?.no_fill_streak ?? 0);
+  if (cooldown <= 0) return 0;
+  const row = await env.DB.prepare(
+    "select max(created_at) as last_at from cloud_sponsored_turns where user_id = ? and ad_json is null and reason in ('no_fill', 'no_fill_send', 'no_fill_send_deferred')",
+  ).bind(userId).first<{ last_at: number | null }>();
+  if (row?.last_at == null) return 0;
+  return Math.max(0, row.last_at + cooldown - now);
+}
+
 /** A turn's card request, or a timed one, that Gravity answered with no ad, while `guard` holds. The meter's clock stays: this is no model call. */
 export function noFillStatement(env: CloudDb, userId: string, now: number, guard: { sql: string; binds: readonly unknown[] }): D1PreparedStatement {
   return env.DB.prepare(`
@@ -120,6 +162,19 @@ export function noFillStatement(env: CloudDb, userId: string, now: number, guard
 /** A real ad came for the account: the streak is over. Writes nothing while there is none. */
 export async function noteRealFill(env: CloudDb, userId: string): Promise<void> {
   await env.DB.prepare("update cloud_free_model_meters set no_fill_streak = 0 where user_id = ? and no_fill_streak > 0").bind(userId).run();
+}
+
+/**
+ * Records that the user's app asked for a card without resetting accumulated call/token counters.
+ * Used while `noAdsHere` defers meter resets so a quiet-day rollover (`card_at = null`) still
+ * distinguishes an account asking for ads on a zero-fill connection from one that never asks.
+ */
+export async function noteCardAsked(env: CloudDb, userId: string, now: number): Promise<void> {
+  await env.DB.prepare(`
+    insert into cloud_free_model_meters (user_id, calls, input_tokens, since_at, updated_at, card_at)
+    values (?, 0, 0, ?, ?, ?)
+    on conflict (user_id) do update set card_at = excluded.card_at
+  `).bind(userId, now, now, now).run();
 }
 
 /**
