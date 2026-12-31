@@ -226,6 +226,8 @@ requires `outcome = completed`. Timestamps measure when the turn settled.
 | Do samples help? | ADE - Zero-GitHub onboarding & Artifacts health | Compare full-day rows for the first assigned empty Home per person in the window. The 24-hour funnel requires an attempt after exposure and a run after the attempt. Sample selections measure inserts, not sends. Home blocks show reasons. |
 | Who returns and pays? | ADE · Retention & churn | Compare days 1–7 with exact day 7. The Cloud table counts each account once by its last observed plan and counts changes by destination. Stripe is authoritative for current subscribers. |
 | Which traffic drives failures? | ADE · Agent turns (LLM analytics) and ADE · Triage | Compare user and scheduled turns by OpenCode source, then check affected people by error kind. Triage also shows Free Models usage, refusals, daily milestones, Cloud saves, restores, cleanup and resource pressure. |
+| Where are abuse, bans, or rate-limit hotspots? | ADE · Abuse, Bans & Guardrails | Tracks daily `ade_cloud_safety` signals, GitHub holds/claims/unlocks, signup bursts and burst holds, blocked email domains and blocked-route attempts, scripted ad scrapers, synthetic chat caps, per-bucket rate-limit crossings, and standalone build allowance hits. |
+| How are Free Models ad fill, zero-fill pauses, and fallback spend trending? | ADE · Free Models, Ad Fill & Cost Hotspots | Tracks Free Models refusal breakdowns by code/scope/country/upstream, daily allowance bar pressure by model, authoritative daily D1 ad-fill rates and paid-fallback USD (`ade_free_models_day`), plus zero-fill cooldown/pause/recovery and spend-cap alerts. |
 
 ### Reading the cohorts
 

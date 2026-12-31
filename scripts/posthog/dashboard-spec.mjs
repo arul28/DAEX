@@ -67,6 +67,7 @@ export const EVENTS = Object.freeze({
   ARTIFACTS: "ade_artifacts",
   FREE_MODELS_REFUSED: "ade_free_models_refused",
   FREE_MODELS_BAR: "ade_free_models_bar",
+  FREE_MODELS_DAY: "ade_free_models_day",
   JEV_BONUS: "ade_jev_bonus",
   DAEX_VOICE: "ade_daex_voice",
   UPDATE_CONTROL: "ade_update_control",
@@ -232,6 +233,19 @@ export const PROPERTIES = Object.freeze({
   ACTIVE_ACCOUNT_COUNT: "active_account_count",
   OPERATION: "operation",
   HTTP_STATUS: "http_status",
+  BUCKET: "bucket",
+  COUNTRY: "country",
+  UPSTREAM: "upstream",
+  ACTIVITY_DAY: "activity_day",
+  REQUESTS: "requests",
+  GRAVITY_CALLS: "gravity_calls",
+  FALLBACK_CALLS: "fallback_calls",
+  FALLBACK_MICROS: "fallback_micros",
+  AD_FILLED: "ad_filled",
+  AD_REQUESTS: "ad_requests",
+  AD_SUPPRESSED: "ad_suppressed",
+  ZERO_FILL_STREAK_10: "zero_fill_streak_10",
+  ZERO_FILL_STREAK_25: "zero_fill_streak_25",
 });
 
 /**
@@ -449,7 +463,7 @@ const NON_APP_EVENTS = Object.freeze([
   EVENTS.CLOUD_BUILD_ALLOWANCE_HIT,
   EVENTS.ARTIFACTS, EVENTS.SCOUT_TEXTS, EVENTS.UPSTREAM_TASK,
   EVENTS.GITHUB_APP_CONNECT,
-  EVENTS.FREE_MODELS_REFUSED, EVENTS.FREE_MODELS_BAR, EVENTS.JEV_BONUS,
+  EVENTS.FREE_MODELS_REFUSED, EVENTS.FREE_MODELS_BAR, EVENTS.FREE_MODELS_DAY, EVENTS.JEV_BONUS,
 ]);
 
 /** The desktop "Star ADE on GitHub" pill's facts. */
@@ -2442,6 +2456,270 @@ export const dashboardSpec = Object.freeze({
                   "unverified_ip_rate_limited",
                   "unverified_backstop_warn",
                   "unverified_backstop_tripped",
+                ]),
+              ],
+            })],
+            breakdown: PROPERTIES.STEP,
+            dateFrom: "-30d",
+            interval: "day",
+            display: "ActionsBarValue",
+          }),
+        ),
+      ],
+    },
+    {
+      key: "abuse-guardrails",
+      name: "ADE · Abuse, Bans & Guardrails",
+      description: "Live account blocks, signup bursts, domain/IP holds, GitHub verification, scripted scrapers, and per-bucket rate-limit hotspots.",
+      insights: [
+        insight(
+          "guardrails-safety-signals-daily",
+          "Daily safety & guardrail signals",
+          "All server-side ade_cloud_safety signals by UTC day and step over the last 30 days (1 bounded event per account/step/key/hour).",
+          hogqlTable(`
+            SELECT
+              toDate(timestamp, 'UTC') AS day,
+              properties.step AS step,
+              count() AS reports,
+              count(DISTINCT if(distinct_id != 'ade-cloud-server', distinct_id, null)) AS accounts
+            FROM events
+            WHERE event = 'ade_cloud_safety'
+              AND timestamp >= now() - INTERVAL 30 DAY
+              AND {filters}
+            GROUP BY day, step
+            ORDER BY day DESC, reports DESC
+            LIMIT 200
+          `),
+        ),
+        insight(
+          "guardrails-github-holds-releases",
+          "GitHub holds, claims & card unlocks",
+          "Free-plan GitHub verification transitions (holds, claims, releases, card unlocks) over the last 30 days.",
+          trends({
+            series: [eventNode(EVENTS.CLOUD_FREE_PLAN, "GitHub & card transitions", {
+              properties: [
+                eventProperty(PROPERTIES.STEP, [
+                  "github_missing",
+                  "github_too_new",
+                  "github_used",
+                  "github_check_failed",
+                  "github_claimed",
+                  "github_released",
+                  "card_unlocked",
+                  "card_refused",
+                ]),
+              ],
+            })],
+            breakdown: PROPERTIES.STEP,
+            dateFrom: "-30d",
+            interval: "day",
+            display: "ActionsBarValue",
+          }),
+        ),
+        insight(
+          "guardrails-bursts-and-blocks",
+          "Signup bursts, domain blocks & blocked-route hits",
+          "Signup bursts, automatic burst credit holds, blocked email domains, manual blocks, and blocked-account write attempts over the last 30 days.",
+          hogqlTable(`
+            SELECT
+              toDate(timestamp, 'UTC') AS day,
+              properties.step AS step,
+              ifNull(properties.operation, 'none') AS operation,
+              count() AS reports,
+              count(DISTINCT if(distinct_id != 'ade-cloud-server', distinct_id, null)) AS accounts
+            FROM events
+            WHERE event = 'ade_cloud_safety'
+              AND properties.step IN (
+                'signup_burst',
+                'burst_hold',
+                'blocked',
+                'blocked_email_domain',
+                'blocked_route_hit',
+                'blocked_returned',
+                'unverified_ip_rate_limited'
+              )
+              AND timestamp >= now() - INTERVAL 30 DAY
+              AND {filters}
+            GROUP BY day, step, operation
+            ORDER BY day DESC, reports DESC
+            LIMIT 200
+          `),
+        ),
+        insight(
+          "guardrails-rate-limit-hotspots",
+          "Rate-limit hotspots by bucket & operation",
+          "Per-bucket D1 rate-limit crossings (bucket_rate_limited) and hourly create/launch caps (rate_limited) over the last 14 days.",
+          hogqlTable(`
+            SELECT
+              ifNull(properties.bucket, ifNull(properties.operation, 'unknown')) AS bucket,
+              properties.step AS step,
+              count() AS hour_crossings,
+              count(DISTINCT if(distinct_id != 'ade-cloud-server', distinct_id, null)) AS accounts
+            FROM events
+            WHERE event = 'ade_cloud_safety'
+              AND properties.step IN ('bucket_rate_limited', 'rate_limited')
+              AND timestamp >= now() - INTERVAL 14 DAY
+              AND {filters}
+            GROUP BY bucket, step
+            ORDER BY hour_crossings DESC, accounts DESC
+            LIMIT 100
+          `),
+        ),
+        insight(
+          "guardrails-scrapers-and-synthetic-caps",
+          "Scripted ad scrapers, synthetic chat caps & cloud-network ads",
+          "Non-browser ad scraper refusals, synthetic Free Models chatId cap hits, and ad requests from cloud-computer networks over the last 30 days.",
+          trends({
+            series: [eventNode(EVENTS.CLOUD_SAFETY, "Ad & scraper guardrails", {
+              properties: [
+                eventProperty(PROPERTIES.STEP, [
+                  "scripted_ad_scraper",
+                  "synthetic_chat_cap",
+                  "ad_cloud_request",
+                  "ad_cloud_network",
+                  "small_cloud_look",
+                ]),
+              ],
+            })],
+            breakdown: PROPERTIES.STEP,
+            dateFrom: "-30d",
+            interval: "day",
+            display: "ActionsBarValue",
+          }),
+        ),
+        insight(
+          "guardrails-build-allowance-hits",
+          "Standalone iOS build allowance hits",
+          "Free and paid accounts hitting monthly standalone device-build allowances (cloud_build_allowance_hit) over the last 30 days.",
+          trends({
+            series: [eventNode(EVENTS.CLOUD_BUILD_ALLOWANCE_HIT, "Build allowance hits")],
+            breakdowns: [PROPERTIES.PLAN, PROPERTIES.KIND],
+            dateFrom: "-30d",
+            interval: "day",
+            display: "ActionsBarValue",
+          }),
+        ),
+      ],
+    },
+    {
+      key: "free-models-hotspots",
+      name: "ADE · Free Models, Ad Fill & Cost Hotspots",
+      description: "Free Models refusal hotspots by code/scope/country, daily allowance bar pressure, real ad-fill rates, zero-fill pauses/recoveries, and paid-fallback spend.",
+      insights: [
+        insight(
+          "free-models-refusals-by-code-scope-country",
+          "Free Models refusals by code, scope & country",
+          "Capped refusal exposure (ade_free_models_refused) broken down by code, scope, HTTP status, upstream, and viewer country over the last 14 days.",
+          hogqlTable(`
+            SELECT
+              properties.code AS code,
+              properties.scope AS scope,
+              toInt(properties.http_status) AS http_status,
+              ifNull(properties.upstream, 'none') AS upstream,
+              ifNull(properties.country, 'unknown') AS country,
+              count(DISTINCT distinct_id) AS accounts,
+              count() AS capped_reports
+            FROM events
+            WHERE event = 'ade_free_models_refused'
+              AND timestamp >= now() - INTERVAL 14 DAY
+              AND {filters}
+            GROUP BY code, scope, http_status, upstream, country
+            ORDER BY accounts DESC, capped_reports DESC
+            LIMIT 100
+          `),
+        ),
+        insight(
+          "free-models-bar-pressure-by-model",
+          "Daily allowance bar pressure by top model",
+          "Distinct accounts reaching 50%, 80%, and 100% of their daily Free Models bar by top model over the last 14 days.",
+          hogqlTable(`
+            SELECT
+              toDate(timestamp, 'UTC') AS day,
+              ifNull(properties.top_model, 'unknown') AS model,
+              count(DISTINCT if(toInt(properties.percent_used) = 50, distinct_id, null)) AS reached_50,
+              count(DISTINCT if(toInt(properties.percent_used) = 80, distinct_id, null)) AS reached_80,
+              count(DISTINCT if(toInt(properties.percent_used) = 100, distinct_id, null)) AS reached_100
+            FROM events
+            WHERE event = 'ade_free_models_bar'
+              AND timestamp >= now() - INTERVAL 14 DAY
+              AND {filters}
+            GROUP BY day, model
+            ORDER BY day DESC, reached_100 DESC
+            LIMIT 100
+          `),
+        ),
+        insight(
+          "free-models-daily-ad-fill",
+          "Daily Free Models ad-fill rate & suppression",
+          "Authoritative daily D1 Free Models ad fills, requests, suppressed cooldown hits, and zero-fill streak populations (ade_free_models_day) over the last 30 days.",
+          hogqlTable(`
+            SELECT
+              day,
+              ad_filled,
+              ad_requests,
+              ad_suppressed,
+              round(100.0 * ad_filled / nullIf(ad_requests, 0), 2) AS fill_pct,
+              streak_10_accounts,
+              streak_25_accounts
+            FROM (
+              SELECT
+                properties.activity_day AS day,
+                argMax(toInt(properties.ad_filled), timestamp) AS ad_filled,
+                argMax(toInt(properties.ad_requests), timestamp) AS ad_requests,
+                argMax(toInt(properties.ad_suppressed), timestamp) AS ad_suppressed,
+                argMax(toInt(properties.zero_fill_streak_10), timestamp) AS streak_10_accounts,
+                argMax(toInt(properties.zero_fill_streak_25), timestamp) AS streak_25_accounts
+              FROM events
+              WHERE event = 'ade_free_models_day'
+                AND timestamp >= now() - INTERVAL 31 DAY
+                AND {filters}
+              GROUP BY day
+            )
+            ORDER BY day DESC
+            LIMIT 31
+          `),
+        ),
+        insight(
+          "free-models-daily-fallback-spend",
+          "Daily Free Models volume & paid-fallback USD",
+          "Authoritative daily Free Models total requests, Gravity calls, paid-fallback calls, and settled fallback USD (ade_free_models_day) over the last 30 days.",
+          hogqlTable(`
+            SELECT
+              day,
+              requests,
+              gravity_calls,
+              fallback_calls,
+              round(fallback_micros / 1000000.0, 4) AS fallback_usd
+            FROM (
+              SELECT
+                properties.activity_day AS day,
+                argMax(toInt(properties.requests), timestamp) AS requests,
+                argMax(toInt(properties.gravity_calls), timestamp) AS gravity_calls,
+                argMax(toInt(properties.fallback_calls), timestamp) AS fallback_calls,
+                argMax(toInt(properties.fallback_micros), timestamp) AS fallback_micros
+              FROM events
+              WHERE event = 'ade_free_models_day'
+                AND timestamp >= now() - INTERVAL 31 DAY
+                AND {filters}
+              GROUP BY day
+            )
+            ORDER BY day DESC
+            LIMIT 31
+          `),
+        ),
+        insight(
+          "free-models-zero-fill-and-spend-alerts",
+          "Zero-fill cooldowns, pauses, recoveries & spend alerts",
+          "Zero-fill enforcement transitions (cooldown, sustained pause, recovery) and paid-fallback spend cap alerts (ade_cloud_safety) over the last 30 days.",
+          trends({
+            series: [eventNode(EVENTS.CLOUD_SAFETY, "Zero-fill & fallback alerts", {
+              properties: [
+                eventProperty(PROPERTIES.STEP, [
+                  "zero_fill_cooldown",
+                  "zero_fill_sustained_pause",
+                  "zero_fill_recovered",
+                  "fallback_spend_warn",
+                  "fallback_hard_cap",
                 ]),
               ],
             })],

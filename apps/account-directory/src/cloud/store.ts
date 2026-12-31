@@ -663,6 +663,14 @@ const requestLimitOf = (bucket: CloudRequestBucket): { limit: number; windowMs: 
  * is within the bucket's limit. One row per account and bucket
  * (`cloud_request_windows`); a new window resets it.
  */
+/** Optional hook registered by `analytics.ts` (keeps `store.ts` free of circular imports) to emit 1/user/bucket/hour PostHog telemetry on rate-limit crossings. */
+let onRateLimitExceeded: ((env: CloudDb, userId: string, bucket: CloudRequestBucket, now: number) => void) | null = null;
+export function registerRateLimitTelemetry(
+  handler: (env: CloudDb, userId: string, bucket: CloudRequestBucket, now: number) => void,
+): void {
+  onRateLimitExceeded = handler;
+}
+
 export async function takeRequest(env: CloudDb, userId: string, bucket: CloudRequestBucket, now: number, amount = 1): Promise<boolean> {
   const { limit, windowMs } = requestLimitOf(bucket);
   const add = Math.max(1, Math.floor(amount));
@@ -677,7 +685,10 @@ export async function takeRequest(env: CloudDb, userId: string, bucket: CloudReq
   const count = row?.count ?? add;
   if (count <= limit) return true;
   // Once a window per bucket, at the first refused request.
-  if (count - add < limit + 1) logCloud("cloud.rate_limited", { bucket });
+  if (count - add < limit + 1) {
+    logCloud("cloud.rate_limited", { bucket });
+    onRateLimitExceeded?.(env, userId, bucket, now);
+  }
   return false;
 }
 
@@ -702,6 +713,7 @@ export async function takeCappedRequest(env: CloudDb, userId: string, bucket: Cl
   `).bind(userId, bucket, windowStart, add, limit).first<{ count: number }>();
   if (row) return true;
   logCloud("cloud.rate_limited", { bucket });
+  onRateLimitExceeded?.(env, userId, bucket, now);
   return false;
 }
 

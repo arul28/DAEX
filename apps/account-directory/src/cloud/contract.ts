@@ -1732,11 +1732,14 @@ export const CLOUD_CONNECT_GITHUB_TITLE = "Connect GitHub to get your free cloud
  */
 export function cloudFreeGithubSentence(
   state: CloudFreePlanGithubState,
-  facts: { oldEnoughAt: number | null; plusIncludedMilli: number; githubLogin?: string | null },
+  facts: { oldEnoughAt: number | null; plusIncludedMilli: number; githubLogin?: string | null; purpose?: "computers" | "build" | "phone" | "project" },
 ): string | null {
   const login = facts.githubLogin?.trim() ? `@${facts.githubLogin.trim().replace(/^@/, "")}` : null;
   switch (state) {
     case "no_github":
+      if (facts.purpose === "build") return "Connect GitHub or add a card to start a cloud build.";
+      if (facts.purpose === "phone") return "Connect GitHub or add a card to start a cloud iPhone.";
+      if (facts.purpose === "project") return "Connect GitHub or add a card to create a project.";
       return `${CLOUD_CONNECT_GITHUB_TITLE}.`;
     case "too_new":
       return facts.oldEnoughAt != null
@@ -2797,6 +2800,10 @@ export const CLOUD_REFUSAL_CODES = {
   computer_busy: 409,
   creates_paused: 503,
   rate_limited: 429,
+  github_required: 403,
+  free_github_hold: 403,
+  free_plan_refused: 403,
+  unverified_ip_rate_limited: 429,
   needs_paid_plan: 403,
   disk_limit: 403,
   over_plan_limits: 403,
@@ -6806,6 +6813,11 @@ export type CloudFreeModelsState = {
   test: boolean;
   /** Absent: unlocked. */
   locked?: CloudFreeModelsLock;
+  /**
+   * Optional pre-send hold notice (sustained zero ad fill or crowded unverified network) so
+   * composers and pickers can warn before sending. Absent on older servers or when clear.
+   */
+  hold?: CloudFreeModelsHold;
   /** Absent: running normally. */
   throttle?: CloudFreeModelsThrottle;
   /**
@@ -6863,6 +6875,10 @@ export type CloudFreeModelsLock = {
  */
 export type CloudFreeModelsThrottle = "slowed" | "paused";
 export type CloudFreeModelsThrottleReason = "no_cards" | "background";
+export type CloudFreeModelsHold = {
+  reason: "no_ads" | "no_ads_slowed" | "network";
+  sentence: string;
+};
 /** `PUT /cloud/free-models/consent`. */
 export type CloudFreeModelsConsentRequest = {
   consent: CloudSponsoredConsent;

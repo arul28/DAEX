@@ -11996,21 +11996,21 @@ describe("ADE Free Models", () => {
     const gravityAnswers = (status: number, code: string) => () => new Response(JSON.stringify({ error: { code, message: "no" } }), { status, headers: { "content-type": "application/json" } });
 
     it.each<[string, () => void, number, string, Row]>([
-      ["paused: no card asked for in too long", () => { harness.insert("cloud_free_model_meters", { user_id: OWNER, calls: 400, input_tokens: 0, since_at: NOW - HOUR, updated_at: NOW }); }, 403, "free_models_no_cards", { scope: "paused" }],
+      ["paused: no card asked for in too long", () => { harness.insert("cloud_free_model_meters", { user_id: OWNER, calls: 400, input_tokens: 0, since_at: NOW - HOUR, updated_at: NOW }); }, 403, "free_models_no_cards", { scope: "paused", country: "US" }],
       ["slowed past its 2 calls a minute", () => {
         harness.insert("cloud_free_model_meters", { user_id: OWNER, calls: 200, card_at: NOW - HOUR, input_tokens: 0, since_at: NOW - HOUR, updated_at: NOW });
         harness.insert("cloud_request_windows", { user_id: OWNER, bucket: "free_models_slowed", window_start: minute, count: 2 });
-      }, 429, "free_models_no_cards", { scope: "slowed" }],
-      ["the account's minute", () => { harness.insert("cloud_request_windows", { user_id: OWNER, bucket: "free_models", window_start: minute, count: 100 }); }, 429, "free_models_limit", { scope: "account_minute" }],
-      ["every account's minute together", () => { harness.insert("cloud_request_windows", { user_id: "*", bucket: "free_models_all", window_start: minute, count: 550 }); }, 429, "free_models_limit", { scope: "global_minute" }],
-      ["the account's day", () => { setting("free_models_gravity_weight_pct", "10"); harness.insert("cloud_free_model_spend", { day: new Date(NOW).toISOString().slice(0, 10), user_id: OWNER, micros: 6_000_000, calls: 9 }); }, 403, "free_models_limit", { scope: "daily" }],
-      ["Gravity is busy", () => { upstream = gravityAnswers(429, "provider_rate_limited"); }, 429, "provider_rate_limited", { scope: "upstream", upstream: "gravity" }],
-      ["the person's limit at Gravity", () => { upstream = gravityAnswers(429, "rate_limit_error"); }, 403, "free_models_limit", { scope: "upstream", upstream: "gravity" }],
-      ["Gravity fails", () => { upstream = gravityAnswers(503, "upstream_error"); }, 424, "free_models_unavailable", { scope: "upstream", upstream: "gravity" }],
+      }, 429, "free_models_no_cards", { scope: "slowed", country: "US" }],
+      ["the account's minute", () => { harness.insert("cloud_request_windows", { user_id: OWNER, bucket: "free_models", window_start: minute, count: 100 }); }, 429, "free_models_limit", { scope: "account_minute", country: "US" }],
+      ["every account's minute together", () => { harness.insert("cloud_request_windows", { user_id: "*", bucket: "free_models_all", window_start: minute, count: 550 }); }, 429, "free_models_limit", { scope: "global_minute", country: "US" }],
+      ["the account's day", () => { setting("free_models_gravity_weight_pct", "10"); harness.insert("cloud_free_model_spend", { day: new Date(NOW).toISOString().slice(0, 10), user_id: OWNER, micros: 6_000_000, calls: 9 }); }, 403, "free_models_limit", { scope: "daily", country: "US" }],
+      ["Gravity is busy", () => { upstream = gravityAnswers(429, "provider_rate_limited"); }, 429, "provider_rate_limited", { scope: "upstream", upstream: "gravity", country: "US" }],
+      ["the person's limit at Gravity", () => { upstream = gravityAnswers(429, "rate_limit_error"); }, 403, "free_models_limit", { scope: "upstream", upstream: "gravity", country: "US" }],
+      ["Gravity fails", () => { upstream = gravityAnswers(503, "upstream_error"); }, 424, "free_models_unavailable", { scope: "upstream", upstream: "gravity", country: "US" }],
       ["a held Free account (the GitHub rule)", () => { harness.exec("update cloud_accounts set plan = 'free', free_github_hold = 'github_too_new'"); }, 403, "free_models_locked", { scope: "gate", plan: "free" }],
       ["no yes to the sheet", () => { harness.exec("delete from cloud_free_model_consent"); }, 403, "free_models_consent", { scope: "gate" }],
       ["nobody watching the chat", () => { harness.exec("update cloud_free_model_viewers set seen_at = ?", NOW - 16 * 60_000); }, 403, "free_models_not_watched", { scope: "gate" }],
-      ["watched from outside the supported countries", () => { harness.exec("update cloud_free_model_viewers set country = 'BR'"); }, 403, "free_models_country", { scope: "gate" }],
+      ["watched from outside the supported countries", () => { harness.exec("update cloud_free_model_viewers set country = 'BR'"); }, 403, "free_models_country", { scope: "gate", country: "BR" }],
     ])("%s: one event with the closed code and scope, nothing else", async (_label, arrange, status, code, expected) => {
       arrange();
       expect(await refusedCall()).toEqual([status, code]);

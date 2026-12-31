@@ -1,6 +1,6 @@
 import { signupBurstAlarms, sustainedCpuAlarms } from "./abuseSignals";
 import { smallCloudLookAlarms } from "./sponsoredSmall";
-import { captureCloudSafety, type CloudSafetyStep, type CloudWaitUntil } from "./analytics";
+import { captureCloudSafety, captureFreeModelsDay, type CloudSafetyStep, type CloudWaitUntil } from "./analytics";
 import { blockCommand, sendOwnerAlert } from "./blocks";
 import { deletedAccountKey } from "./deletedAccount";
 import { CLOUD_DELETED_ACCOUNT_PREFIX, type CloudPlanId } from "./contract";
@@ -745,6 +745,46 @@ export async function runDailyCostReport(env: CloudEnv, day: string): Promise<vo
     reportCloudFailure("cloud.all_costs_report_failed", { message: error instanceof Error ? error.message : "unknown" });
     return [] as string[];
   });
+  // Emit one fleet-wide Free Models & ad-fill daily summary to PostHog (`ade_free_models_day`) from authoritative D1 totals.
+  try {
+    const [sponsoredCounts, fallbackDay, streakCounts] = await env.DB.batch([
+      env.DB.prepare(`
+        select
+          coalesce(sum(case when kind = 'fm_request' then count else 0 end), 0) as requests,
+          coalesce(sum(case when kind = 'fm_gravity' then count else 0 end), 0) as gravity_calls,
+          coalesce(sum(case when kind = 'fm_ad_fill' then count else 0 end), 0) as ad_filled,
+          coalesce(sum(case when kind = 'fm_ad' then count else 0 end), 0) as ad_requests,
+          coalesce(sum(case when kind = 'fm_ad_suppressed' then count else 0 end), 0) as ad_suppressed
+        from cloud_sponsored_days where day = ? and user_id <> ?
+      `).bind(day, ALL),
+      env.DB.prepare(`
+        select coalesce(calls, 0) as fallback_calls, coalesce(micros, 0) as fallback_micros
+        from cloud_free_model_spend where day = ? and user_id = ?
+      `).bind(day, ALL),
+      env.DB.prepare(`
+        select
+          coalesce(sum(case when no_fill_streak >= 10 then 1 else 0 end), 0) as streak_10,
+          coalesce(sum(case when no_fill_streak >= 25 then 1 else 0 end), 0) as streak_25
+        from cloud_free_model_meters
+      `),
+    ]);
+    const sc = (sponsoredCounts.results?.[0] ?? {}) as Record<string, number | undefined>;
+    const fb = (fallbackDay.results?.[0] ?? {}) as Record<string, number | undefined>;
+    const st = (streakCounts.results?.[0] ?? {}) as Record<string, number | undefined>;
+    captureFreeModelsDay(env, undefined, day, {
+      requests: Number(sc.requests ?? 0),
+      gravityCalls: Number(sc.gravity_calls ?? 0),
+      fallbackCalls: Number(fb.fallback_calls ?? 0),
+      fallbackMicros: Number(fb.fallback_micros ?? 0),
+      adFilled: Number(sc.ad_filled ?? 0),
+      adRequests: Number(sc.ad_requests ?? 0),
+      adSuppressed: Number(sc.ad_suppressed ?? 0),
+      zeroFillStreak10: Number(st.streak_10 ?? 0),
+      zeroFillStreak25: Number(st.streak_25 ?? 0),
+    }, Date.now());
+  } catch (error) {
+    reportCloudFailure("cloud.free_models_day_analytics_failed", { message: error instanceof Error ? error.message : "unknown" });
+  }
   logCloud("cloud.daily_cost_report", { day, accounts: rows.length, dayCostMicros: dayCost, dayIncomeMicros: dayIncome, alarms: alarms.length });
   if (rows.length === 0 && alarms.length === 0 && !safety.active && sponsored.length === 0 && !voiceLine) return;
 

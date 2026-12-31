@@ -8,7 +8,7 @@ import {
 } from "./contract";
 import { UUID_PATTERN, fail, json, shortString } from "./http";
 import { launchAttachmentsOf, type LaunchRow } from "./launches";
-import { logCloud, parseJsonColumn, type CloudEnv } from "./store";
+import { logCloud, parseJsonColumn, reportCloudFailure, type CloudEnv } from "./store";
 import { readBoundedBytes } from "../sinkUtils";
 
 /**
@@ -84,7 +84,13 @@ export async function handlePutFile(request: Request, env: CloudEnv, userId: str
   let replaced = 0;
   let stored: number | null = null;
   try {
-    const listed = await bucket.list({ prefix: r2PrefixOf(userId, launchId), limit: CLOUD_LAUNCH_MAX_FILES + 1 });
+    let listed: R2Objects;
+    try {
+      listed = await bucket.list({ prefix: r2PrefixOf(userId, launchId), limit: CLOUD_LAUNCH_MAX_FILES + 1 });
+    } catch (error) {
+      reportCloudFailure("cloud.launch_files.r2_list_failed", { userId, message: error instanceof Error ? error.message.slice(0, 160) : "unknown" }, "launch-files");
+      throw error;
+    }
     const key = r2KeyOf(userId, launchId, fileId);
     const previous = listed.objects.find((object) => object.key === key);
     if (listed.objects.length >= CLOUD_LAUNCH_MAX_FILES && !previous) {
@@ -95,7 +101,13 @@ export async function handlePutFile(request: Request, env: CloudEnv, userId: str
     if (read.bytes.byteLength === 0) return fail("empty_file", "Empty files can't be attached.", 400);
     const contentType = shortString(request.headers.get("content-type"), 120) ?? "application/octet-stream";
     // A replacement writes only over the file it read, so two at once can't both give its bytes back.
-    const put = await bucket.put(key, read.bytes, { httpMetadata: { contentType }, ...(previous ? { onlyIf: { etagMatches: previous.etag } } : {}) });
+    let put: R2Object | null;
+    try {
+      put = await bucket.put(key, read.bytes, { httpMetadata: { contentType }, ...(previous ? { onlyIf: { etagMatches: previous.etag } } : {}) });
+    } catch (error) {
+      reportCloudFailure("cloud.launch_files.r2_put_failed", { userId, message: error instanceof Error ? error.message.slice(0, 160) : "unknown" }, "launch-files");
+      throw error;
+    }
     if (!put) return fail("file_changed", "This file was sent again at the same time. Send it once more.", 409);
     replaced = previous?.size ?? 0;
     stored = read.bytes.byteLength;
@@ -114,7 +126,15 @@ export async function handleGetFile(env: CloudEnv, row: LaunchRow, fileId: strin
   // A started launch serves the files its first message (or CLI launch) names.
   // A draft serves any of its files to its owner: a queued chat message names its files there.
   const named = row.state === "draft" || launchAttachmentsOf(request).some((file) => file.fileId === fileId);
-  const object = named && env.CLOUD_CHATS ? await env.CLOUD_CHATS.get(r2KeyOf(row.user_id, row.launch_id, fileId)) : null;
+  let object: R2ObjectBody | null = null;
+  if (named && env.CLOUD_CHATS) {
+    try {
+      object = await env.CLOUD_CHATS.get(r2KeyOf(row.user_id, row.launch_id, fileId));
+    } catch (error) {
+      reportCloudFailure("cloud.launch_files.r2_get_failed", { userId: row.user_id, message: error instanceof Error ? error.message.slice(0, 160) : "unknown" }, "launch-files");
+      throw error;
+    }
+  }
   if (!object) return notFound();
   return new Response(object.body, {
     status: 200,
