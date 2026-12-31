@@ -592,8 +592,10 @@ const REQUESTS_PER_MINUTE = {
   jev_bonus: 60,
   /** Per-minute burst cap for DAEX Voice session/sample mints (`POST /voice/session`, `/voice/sample`). */
   voice_calls: 20,
-  /** Per-minute burst cap for DAEX Voice status, WebRTC signaling, revoke, and usage routes. */
+  /** Per-minute burst cap for DAEX Voice status and WebRTC signaling routes. */
   voice_aux: 60,
+  /** Separate per-minute burst cap for DAEX Voice cleanup routes (`/voice/revoke`, `/voice/usage`) so status/signaling traffic cannot starve hang-up cleanup. */
+  voice_cleanup: 60,
   /** Account project list writes (`POST /account/projects`, `/copies`, `/metadata`, `/remove`). */
   account_projects_write: 120,
   /** Hosted git proxy requests (`gitProxy.ts`): normal operations vs blocked 30-day read-only recovery grace. */

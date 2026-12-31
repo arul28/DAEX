@@ -2840,9 +2840,10 @@ export const CLOUD_PLAN_PAST_DUE_SENTENCE = "DAEX Cloud suspended this computer 
 /**
  * The GET routes a blocked account still reads (`readOnly`): everything it
  * can look at, nothing that wakes, makes or sends. A path matches when it is
- * one of these or starts with one plus `/`. The Linear and Jira reads are
- * POST routes that use the account's own credentials, so a blocked account
- * can not use them.
+ * one of these or starts with one plus `/`, except launch attachment downloads
+ * (`GET /cloud/launches/:id/files/:file`), which stay blocked while launch
+ * status metadata remains readable. The Linear and Jira reads are POST routes
+ * that use the account's own credentials, so a blocked account can not use them.
  */
 export const CLOUD_BLOCKED_READ_ROUTES = [
   "/cloud/account",

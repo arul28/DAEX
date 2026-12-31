@@ -574,7 +574,7 @@ export async function handleDaexVoiceRequest(
       return finish(json({ error: DAEX_VOICE_ERRORS.notConfigured }, 503), "not_configured");
     }
     try {
-      if (!await takeRequest(env, caller, "voice_aux", requestStartMs)) {
+      if (!await takeRequest(env, caller, "voice_cleanup", requestStartMs)) {
         return finish(json({ error: DAEX_VOICE_ERRORS.safetyCap }, 429, { "retry-after": "60" }), "user_call_cap");
       }
     } catch {
@@ -647,7 +647,7 @@ export async function handleDaexVoiceRequest(
   // lapsed during it. The plan is read for the log and analytics only.
   if (pathname === USAGE_PATH) {
     try {
-      if (!await takeRequest(env, caller, "voice_aux", requestStartMs)) {
+      if (!await takeRequest(env, caller, "voice_cleanup", requestStartMs)) {
         return finish(json({ error: DAEX_VOICE_ERRORS.safetyCap }, 429, { "retry-after": "60" }), "user_call_cap");
       }
     } catch {
