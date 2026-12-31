@@ -5,10 +5,10 @@ import { changeHostedDeletion, createHostedProject, hostedDailyLimitReached, res
 import { captureArtifactsEvent, type CloudWaitUntil } from "../cloud/analytics";
 import { accountBlocked, isCloudBlockedForRequest } from "../cloud/blocks";
 import { freePlanGithubOf, settleFreePlanGithub, isUnverifiedFreeAccount } from "../cloud/freePlanGithub";
-import { fail, json } from "../cloud/http";
+import { fail, json, tooManyRequests } from "../cloud/http";
 import { utcDay } from "../cloud/plans";
 import { readCloudSettings } from "../cloud/settings";
-import { accountRules, loadAccount, planIdOf, reportCloudFailure, type CloudEnv } from "../cloud/store";
+import { accountRules, loadAccount, planIdOf, reportCloudFailure, takeRequest, type CloudEnv } from "../cloud/store";
 import { unverifiedLimit } from "../cloud/unverifiedBackstop";
 import { artifacts, artifactsGitHost, deleteRepository, remoteUrl } from "./binding";
 import { CREATION_GRACE_MS, FIRST_COMMIT, GRACE_MS, validHostedRequestId, type HostedAction, type HostedStatus } from "./contract";
@@ -192,6 +192,9 @@ export async function handleHosted(request: Request, env: CloudEnv, userId: stri
   }
   if (!artifacts(env) || env.ARTIFACTS_NAMESPACE !== row.namespace) return unavailable();
   if (action === "publish-direct") {
+    if (!await takeRequest(env, userId, "hosted_publish", now)) {
+      return tooManyRequests("Too many publish requests from this account in the last hour. Try again later.");
+    }
     if (row.state === "pending_delete" || !await env.DB.prepare(`select 1 from account_projects
       where user_id = ? and id = ? and host in ('daex','github.com') and removed_at is null`).bind(userId, id).first()) {
       return fail("publish_conflict", "Only active DAEX projects can be published.", 409);

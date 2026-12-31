@@ -565,6 +565,31 @@ const REQUESTS_PER_MINUTE = {
   upstream_reads: 90,
   /** Issues one account starts in DAEX Upstream. */
   upstream_starts: 20,
+  /** Billing portal, checkout, free unlock, cleanup, and extra-hours routes (`routes.ts`). */
+  billing: 20,
+  /** Cloud iPhone reads (`GET /cloud/phone/*`), lifecycle writes (`POST`/`DELETE`), and high-frequency Revyl driver calls (`POST /cloud/phone/call`). */
+  phone_read: 180,
+  phone_write: 120,
+  phone_call: 360,
+  /** First-agent-run Gravity conversion reports (`POST /cloud/first-agent-run`). */
+  first_agent_run: 30,
+  /** Referral and promo code redemption attempts (`POST /cloud/referrals/redeem`), durable across isolates. */
+  referral_redeem: 10,
+  /** Timed wake writes (`PUT`/`DELETE /cloud/wake`) before provider ownership checks. */
+  cloud_wake: 60,
+  /** Per-computer reads/brain telemetry callbacks and user-triggered Agent37 actions (`routes.ts` `routeInstance`). */
+  instance_read: 300,
+  instance_action: 60,
+  /** Account vault proxy reads (`sign-ins`, `account-secrets`, `cto`). */
+  vault_reads: 120,
+  /** Composio Platform routes (`composio/routes.ts`): reads, writes, and MCP tool gateway. */
+  composio_read: 120,
+  composio_write: 60,
+  composio_mcp: 120,
+  /** Per-minute burst cap for Jev bonus (`POST /jev/systemone`) alongside daily account/fleet caps. */
+  jev_bonus: 60,
+  /** Per-minute burst cap for DAEX Voice session/sample mints (`POST /voice/session`, `/voice/sample`). */
+  voice_calls: 20,
 } as const;
 
 /** Requests one account may make in an hour, per bucket (`takeRequest`). */
@@ -585,6 +610,8 @@ const REQUESTS_PER_HOUR = {
   credit_warnings: 4,
   /** Setting up texting with a scout (`scoutTexts.ts`): each new phone takes one of a few seats at Photon. */
   scout_texts_setup: 10,
+  /** Direct GitHub publication of hosted DAEX repositories (`artifacts/hostedRepos.ts`). */
+  hosted_publish: 20,
 } as const;
 
 /** Counts one account may run in a UTC day, per bucket (`takeRequest`). */

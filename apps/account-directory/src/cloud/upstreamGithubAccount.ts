@@ -17,7 +17,7 @@ import { trustedWebClientOrigins } from "../trustedOrigin";
 import { readVaultGit, type RelayEnv } from "./accountVault";
 import { CLOUD_PATHS, type CloudUpstreamGithub, type CloudUpstreamGithubSignIn, type CloudUpstreamGithubStart, type CloudUpstreamGithubStarted } from "./contract";
 import { badRequest, fail, json, readJson, tooManyRequests } from "./http";
-import type { CloudEnv } from "./store";
+import { takeRequest, type CloudEnv } from "./store";
 import { isUpstreamRepo } from "./upstreamRules";
 
 /** Every route under `CLOUD_PATHS.upstreamGithub`. `hasTask`: the account has a task in this project that is not over. */
@@ -27,6 +27,7 @@ export async function routeUpstreamGithub(
   const route = `${request.method} ${path}`;
   const rt = await githubAppRuntime(env as GithubAppEnv, UPSTREAM_GITHUB_APP);
   if (route === `GET ${CLOUD_PATHS.upstreamGithub}`) {
+    if (!await takeRequest(env, userId, "upstream_reads", now)) return tooManyRequests();
     const [git, grant] = await Promise.all([readVaultGit(env as RelayEnv, request.headers.get("authorization")), rt ? loadGrant(rt, userId) : null]);
     const state: CloudUpstreamGithub["state"] = git === "ok" ? "own"
       : grant ? (grant.state === "active" ? "connected" : "ended")
@@ -51,12 +52,17 @@ export async function routeUpstreamGithub(
       const read = await readSignIn(rt, userId, url.searchParams.get("id") ?? "", now);
       return read ? json({ status: read.status, denied: read.resultCode === "denied" } satisfies CloudUpstreamGithubSignIn) : fail("not_found", "That sign-in is not there any more.", 404);
     }
-    case `DELETE ${CLOUD_PATHS.upstreamGithub}`:
-      // A GitHub page that is still open does not connect the account again. The sweep deletes a token that one holds.
-      await env.DB.prepare(`update ${rt.app.signIns} set status = 'expired', confirm_hash = null where user_id = ? and status in ('pending', 'confirming')`).bind(userId).run();
-      return handleDisconnect(rt, userId);
+    case `DELETE ${CLOUD_PATHS.upstreamGithub}`: {
+      const response = await handleDisconnect(rt, userId, now);
+      if (response.ok) {
+        // A GitHub page that is still open does not connect the account again. The sweep deletes a token that one holds.
+        await env.DB.prepare(`update ${rt.app.signIns} set status = 'expired', confirm_hash = null where user_id = ? and status in ('pending', 'confirming')`).bind(userId).run();
+      }
+      return response;
+    }
     case `POST ${CLOUD_PATHS.upstreamGithubToken}`: {
       if (request.headers.has("origin")) return fail("origin_not_allowed", "Only a computer can ask for this.", 403);
+      if (!await takeRequest(env, userId, "upstream_reads", now)) return tooManyRequests();
       const body = await readJson(request);
       if (typeof body?.repo !== "string" || !isUpstreamRepo(body.repo)) return badRequest("Name the project.");
       return await hasTask(body.repo) ? answerToken(rt, userId, body, now) : githubNotConnected();

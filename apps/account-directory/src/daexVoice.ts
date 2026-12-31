@@ -15,8 +15,9 @@ import {
 } from "../../desktop/src/shared/daexVoiceProtocol";
 import { authenticate, type CallerTokenEnv, type CallerTokenFailureReason } from "./callerToken";
 import { captureDaexVoice, type CloudWaitUntil } from "./cloud/analytics";
+import { isCloudBlocked } from "./cloud/blocks";
 import type { CloudPlanId } from "./cloud/contract";
-import { isCompAccount, limitsPlanIdOf, type AccountRow } from "./cloud/store";
+import { isCompAccount, limitsPlanIdOf, takeRequest, type AccountRow } from "./cloud/store";
 import {
   claimCallSlot,
   cleanupVoiceUsageDays,
@@ -150,6 +151,7 @@ export const DAEX_VOICE_ERRORS = {
 type VoiceReason =
   | CallerTokenFailureReason
   | "machine_signed_out"
+  | "account_blocked"
   | "method_not_allowed"
   | "not_found"
   | "not_configured"
@@ -701,9 +703,22 @@ export async function handleDaexVoiceRequest(
   if (plan === "free") {
     return finish(json({ error: DAEX_VOICE_ERRORS.requiresPaidPlan, planId: plan }, 403), "requires_paid_plan");
   }
-
+  try {
+    if (await isCloudBlocked(env, caller)) {
+      return finish(json({ error: "account_blocked" }, 403), "account_blocked");
+    }
+  } catch {
+    return finish(json({ error: DAEX_VOICE_ERRORS.upstreamFailed }, 503), "budget_unavailable");
+  }
   if (!apiKey || !apiBase) {
     return finish(json({ error: DAEX_VOICE_ERRORS.notConfigured }, 503), "not_configured");
+  }
+  try {
+    if (!await takeRequest(env, caller, "voice_calls", requestStartMs)) {
+      return finish(json({ error: DAEX_VOICE_ERRORS.safetyCap }, 429, { "retry-after": "60" }), "user_call_cap");
+    }
+  } catch {
+    return finish(json({ error: DAEX_VOICE_ERRORS.upstreamFailed }, 503), "budget_unavailable");
   }
 
   if (pathname === SAMPLE_PATH) {

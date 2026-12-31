@@ -3405,9 +3405,15 @@ const instanceRoutes: Record<string, (request: Request, env: CloudEnv, computer:
   },
 };
 
+const INSTANCE_TELEMETRY_ACTIONS = new Set(["activity", "disk-usage", "booted", "cpu-report", "idle"]);
+
 async function routeInstance(request: Request, env: CloudEnv, provider: CloudProvider, userId: string, instanceId: string, action: string | undefined, ctx: CloudRequestContext): Promise<Response> {
   const { now } = ctx;
   if (!CLOUD_INSTANCE_ID.test(instanceId)) return notFound();
+  const instanceBucket = request.method === "GET" || (action !== undefined && INSTANCE_TELEMETRY_ACTIONS.has(action))
+    ? "instance_read"
+    : "instance_action";
+  if (!await takeRequest(env, userId, instanceBucket, now)) return tooManyRequests();
   const computer = await ownedComputer(env, userId, instanceId);
   // A launch's Mac that waits only for its delete (`deleteLaunchComputer`) is gone for the person: its own read
   // answers as the list does, so a client holding it from an earlier list lets it go at once.
@@ -3538,6 +3544,7 @@ async function routeCheckout(
 async function routeBilling(request: Request, url: URL, path: string, env: CloudEnv, userId: string, { now, waitUntil }: CloudRequestContext): Promise<Response | null> {
   if (!BILLING_PATHS.has(path)) return null;
   if (request.method !== "POST") return notFound();
+  if (!await takeRequest(env, userId, "billing", now)) return tooManyRequests();
   const offers = cloudOffers(env);
   try {
     // The desktop sends the portal no body, which reads as `{}`.
@@ -4144,6 +4151,7 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
     });
   }
   if (isCloudWakeRequest(url)) {
+    if (!await takeRequest(env, caller.userId, "cloud_wake", Date.now())) return tooManyRequests();
     // Scheduled work is refused at 0 hours; a timed wake would break the stop.
     if (request.method === "PUT") {
       const accountBlock = await blockedNow(env, caller.userId);
@@ -4213,13 +4221,20 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
         : undefined,
     });
   }
-  // The ADE Cloud iPhone: no computer, so no provider (`phones.ts`). A chat link is a write of its own bucket.
-  if (path === CLOUD_PATHS.phoneChat && request.method === "POST" && !await takeRequest(env, caller.userId, "phone_chat", now)) return tooManyRequests();
+  // The ADE Cloud iPhone: no computer, so no provider (`phones.ts`). Chat links and Revyl driver polls have their own buckets.
+  if (path === CLOUD_PATHS.phoneChat && request.method === "POST") {
+    if (!await takeRequest(env, caller.userId, "phone_chat", now)) return tooManyRequests();
+  } else if (path === CLOUD_PATHS.phoneCall && request.method === "POST") {
+    if (!await takeRequest(env, caller.userId, "phone_call", now)) return tooManyRequests();
+  } else if (path === CLOUD_PATHS.phone || path.startsWith(`${CLOUD_PATHS.phone}/`)) {
+    if (!await takeRequest(env, caller.userId, request.method === "GET" ? "phone_read" : "phone_write", now)) return tooManyRequests();
+  }
   const phone = await routePhone(request, path, env, caller.userId, now, waitUntil);
   if (phone) return phone;
   const referrals = await routeReferrals(request, path, env, caller.userId, ctx);
   if (referrals) return referrals;
   // A first agent run, for a Gravity ad that brought the account (`gravityAdvertiser.ts`): one row write, no provider.
+  if (path === CLOUD_PATHS.firstAgentRun && !await takeRequest(env, caller.userId, "first_agent_run", now)) return tooManyRequests();
   const firstAgentRun = await routeFirstAgentRun(request, path, env, caller.userId, waitUntil);
   if (firstAgentRun) return firstAgentRun;
   const surveyRewards = await routeSurveyRewards(request, path, env, caller.userId, ctx);
@@ -4326,11 +4341,20 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
   if (path === CLOUD_PATHS.laneArchive) return routeLaneArchiveAsks(request, env, caller.userId);
   if (path.startsWith(`${CLOUD_PATHS.laneArchive}/`)) return routeLaneArchive(request, path, env, provider, caller.userId, now);
   // The account vault's ADE Cloud sign-ins, for the web (status only), and the model list: no provider needed.
-  if (path === CLOUD_PATHS.signIns || path.startsWith(`${CLOUD_PATHS.signIns}/`)) return routeAccountSignIns(request, path, env, now);
+  if (path === CLOUD_PATHS.signIns || path.startsWith(`${CLOUD_PATHS.signIns}/`)) {
+    if (!await takeRequest(env, caller.userId, "vault_reads", now)) return tooManyRequests();
+    return routeAccountSignIns(request, path, env, now);
+  }
   // Account data and integrations with no computer; no provider needed.
   if (path === CLOUD_EDGE_PATHS.limits) return routeCloudAlwaysAllow(request, env);
-  if (path === CLOUD_EDGE_PATHS.accountSecrets) return routeAccountSecrets(request, url, env, caller.userId);
-  if (path === CLOUD_EDGE_PATHS.cto) return routeCtoCopy(request, url, env, caller.userId);
+  if (path === CLOUD_EDGE_PATHS.accountSecrets) {
+    if (!await takeRequest(env, caller.userId, "vault_reads", now)) return tooManyRequests();
+    return routeAccountSecrets(request, url, env, caller.userId);
+  }
+  if (path === CLOUD_EDGE_PATHS.cto) {
+    if (!await takeRequest(env, caller.userId, "vault_reads", now)) return tooManyRequests();
+    return routeCtoCopy(request, url, env, caller.userId);
+  }
   // DAEX Scouts: a bot's memory copy and the shared shelf, from the account vault with the caller's bearer; nothing wakes.
   const botCopy = BOT_COPY_ROUTE.exec(path);
   if (path === CLOUD_EDGE_PATHS.botsShelf || botCopy) {

@@ -24,7 +24,7 @@ import { SHOWN_CREDIT_MILLI } from "./plans";
 import { pricingV3Mode } from "./sponsoredSwitch";
 import { AGE_UNKNOWN_MESSAGE, computerPaidAnother, openPromoCode, payPromoQuietly, promoUseOf, promoUsedMessage, readPromoUse, redeemPromoCode } from "./promoCodes";
 import { checkDeviceRateLimit } from "../deviceAuthorization";
-import { GRANT_LANDED_SQL, accountRules, loadAccount, logCloud, readableAccountCreatedAt, reportCloudFailure, type AccountRow, type CloudEnv } from "./store";
+import { GRANT_LANDED_SQL, accountRules, loadAccount, logCloud, readableAccountCreatedAt, reportCloudFailure, takeRequest, type AccountRow, type CloudEnv } from "./store";
 
 /**
  * The referral program (README, "Referrals and the free plan"), and the one
@@ -164,22 +164,6 @@ const REFUSALS: Record<CloudInviteRefusalReason, { status: number; message: stri
   computer_used: { status: 403, message: "This computer already got free credits" },
 };
 
-/** Codes one account may try in a minute: enough for typos, too few to guess codes. */
-const REDEEM_TRIES_PER_MINUTE = 10;
-const REDEEM_WINDOW_MS = 60_000;
-const redeemTries = new Map<string, { at: number; count: number }>();
-
-function admitRedeemTry(userId: string, now: number): boolean {
-  const entry = redeemTries.get(userId);
-  if (!entry || now - entry.at >= REDEEM_WINDOW_MS) {
-    redeemTries.set(userId, { at: now, count: 1 });
-    if (redeemTries.size > 10_000) redeemTries.clear();
-    return true;
-  }
-  entry.count += 1;
-  return entry.count <= REDEEM_TRIES_PER_MINUTE;
-}
-
 function refused(env: CloudEnv, userId: string, reason: CloudInviteRefusalReason, ctx: Ctx, sentence?: string): Response {
   logCloud("cloud.referral.code_refused", { userId, reason });
   captureCloudReferral(env, ctx.waitUntil, userId, { step: "code_entered", result: "refused", reason }, reason, ctx.now);
@@ -202,7 +186,7 @@ async function redeemPromo(env: CloudEnv, userId: string, code: string, ctx: Ctx
 async function redeem(request: Request, env: CloudEnv, userId: string, ctx: Ctx): Promise<Response> {
   const body = await readJson(request);
   if (!body) return fail("bad_request", UNREADABLE_REQUEST_MESSAGE, 400);
-  if (!admitRedeemTry(userId, ctx.now)) return refused(env, userId, "rate_limited", ctx);
+  if (!await takeRequest(env, userId, "referral_redeem", ctx.now)) return refused(env, userId, "rate_limited", ctx);
   const entered = parseCloudCode(body.code);
   if (!entered) return refused(env, userId, "invalid_code", ctx);
   if (entered.kind === "promo") return redeemPromo(env, userId, entered.code, ctx);

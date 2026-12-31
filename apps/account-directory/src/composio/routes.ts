@@ -14,8 +14,9 @@
  */
 
 import { authenticate } from "../callerToken";
-import { badRequest, fail, json, readJson, shortString } from "../cloud/http";
-import { reportCloudFailure } from "../cloud/store";
+import { accountBlocked, isCloudBlocked } from "../cloud/blocks";
+import { badRequest, fail, json, readJson, shortString, tooManyRequests } from "../cloud/http";
+import { reportCloudFailure, takeRequest } from "../cloud/store";
 import { refuseSignedOutMachine } from "../machineGrants";
 import { matchTrustedWebClientOrigin, trustedWebClientOrigins } from "../trustedOrigin";
 import {
@@ -210,6 +211,17 @@ export async function handleComposioRequest(request: Request, env: ComposioEnv):
 
   const signedOut = await refuseSignedOutMachine(request, userId, env, { tokenIssuedAtMs });
   if (signedOut) return withCors(signedOut, corsOrigin);
+
+  if (await isCloudBlocked(env, userId)) return withCors(accountBlocked(), corsOrigin);
+
+  const rateBucket = route.kind === "mcp"
+    ? "composio_mcp"
+    : request.method === "GET"
+      ? "composio_read"
+      : "composio_write";
+  if (!await takeRequest(env, userId, rateBucket, Date.now())) {
+    return withCors(tooManyRequests(), corsOrigin);
+  }
 
   try {
     const response = await dispatchRoute(route, request, url, env, userId);
