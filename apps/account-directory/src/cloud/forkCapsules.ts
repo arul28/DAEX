@@ -103,6 +103,37 @@ async function accountBytes(env: CloudEnv, userId: string, except: { machineKey:
   return row?.total ?? 0;
 }
 
+/** Releases a rejected pending capsule upload and sweeps its R2 parts while preserving any committed capsule or newer upload. */
+async function releasePendingUpload(
+  env: CloudEnv,
+  userId: string,
+  machineKey: string,
+  chatId: string,
+  pending: string,
+  now: number,
+): Promise<void> {
+  const target = partsOf(pending);
+  const guard = {
+    sql: "exists (select 1 from cloud_fork_capsules where user_id = ? and machine_key = ? and chat_id = ? and pending_r2_key = ?)",
+    binds: [userId, machineKey, chatId, pending],
+  };
+  const cleared = await env.DB.batch([
+    sweepStatement(env, userId, target, now, guard),
+    env.DB.prepare(`
+      update cloud_fork_capsules
+      set pending_r2_key = null, pending_parts = 0, pending_bytes = 0, pending_instance_id = null, updated_at = ?
+      where user_id = ? and machine_key = ? and chat_id = ? and pending_r2_key = ? and committed_at is not null
+    `).bind(now, userId, machineKey, chatId, pending),
+    env.DB.prepare(`
+      delete from cloud_fork_capsules
+      where user_id = ? and machine_key = ? and chat_id = ? and pending_r2_key = ? and committed_at is null
+    `).bind(userId, machineKey, chatId, pending),
+  ]);
+  if (((cleared[1]?.meta?.changes ?? 0) + (cleared[2]?.meta?.changes ?? 0)) > 0) {
+    await sweep(env, [target]);
+  }
+}
+
 function manifestOf(row: CapsuleRow): CloudCapsuleManifest {
   return {
     machineKey: row.machine_key,
@@ -196,6 +227,7 @@ async function handlePutPart(request: Request, env: CloudEnv, bucket: R2Bucket, 
     userKeys(env, userId, now),
   ]);
   if (usedBytes + bytesAfter > CLOUD_CAPSULE_MAX_ACCOUNT_BYTES) {
+    await releasePendingUpload(env, userId, machineKey, chatId, upload.prefix, now);
     logCloud("cloud.capsule_account_full", { userId, limitBytes: CLOUD_CAPSULE_MAX_ACCOUNT_BYTES });
     return accountFull();
   }
@@ -268,12 +300,16 @@ async function handleCommit(request: Request, env: CloudEnv, bucket: R2Bucket, u
   }
   const total = headSizes.reduce<number>((sum, size) => sum + (size ?? 0), 0);
   if (total > CLOUD_CAPSULE_MAX_BYTES) return tooLarge();
-  if (usedBytes + total > CLOUD_CAPSULE_MAX_ACCOUNT_BYTES) return accountFull();
+  if (usedBytes + total > CLOUD_CAPSULE_MAX_ACCOUNT_BYTES) {
+    await releasePendingUpload(env, userId, machineKey, chatId, pending, now);
+    return accountFull();
+  }
   // One write switches the capsule to the new parts, and records the capsule it replaced to sweep;
-  // the older capsule read until here.
+  // the older capsule read until here. Re-check the account byte cap atomically inside the commit
+  // so concurrent distinct commits cannot overshoot it.
   const replacedParts = row.r2_key !== pending ? partsOf(row.r2_key) : null;
-  const commitWhere = "user_id = ? and machine_key = ? and chat_id = ? and r2_key = ? and pending_r2_key = ? and pending_parts = ?";
-  const commitBinds = [userId, machineKey, chatId, row.r2_key, pending, parts];
+  const commitWhere = "user_id = ? and machine_key = ? and chat_id = ? and r2_key = ? and pending_r2_key = ? and pending_parts = ? and (select coalesce(sum(bytes), 0) from cloud_fork_capsules where user_id = ? and not (machine_key = ? and chat_id = ?)) + ? <= ?";
+  const commitBinds = [userId, machineKey, chatId, row.r2_key, pending, parts, userId, machineKey, chatId, total, CLOUD_CAPSULE_MAX_ACCOUNT_BYTES];
   const results = await env.DB.batch([
     ...(replacedParts ? [sweepStatement(env, userId, replacedParts, now, { sql: `exists (select 1 from cloud_fork_capsules where ${commitWhere})`, binds: commitBinds })] : []),
     env.DB.prepare(`
@@ -283,7 +319,14 @@ async function handleCommit(request: Request, env: CloudEnv, bucket: R2Bucket, u
       where ${commitWhere}
     `).bind(provider, transportKind, laneId, sessionKind, total, now, now, ...commitBinds),
   ]);
-  if ((results[results.length - 1]?.meta?.changes ?? 0) !== 1) return fail("capsule_incomplete", "This saved session copy changed while it was committed. Upload it again from part 1.", 409);
+  if ((results[results.length - 1]?.meta?.changes ?? 0) !== 1) {
+    if (await accountBytes(env, userId, { machineKey, chatId }) + total > CLOUD_CAPSULE_MAX_ACCOUNT_BYTES) {
+      await releasePendingUpload(env, userId, machineKey, chatId, pending, now);
+      logCloud("cloud.capsule_account_full", { userId, limitBytes: CLOUD_CAPSULE_MAX_ACCOUNT_BYTES });
+      return accountFull();
+    }
+    return fail("capsule_incomplete", "This saved session copy changed while it was committed. Upload it again from part 1.", 409);
+  }
   // The capsule it replaced: its parts go only now. Parts past the count are from an older, longer upload.
   const [listed] = await Promise.all([
     bucket.list({ prefix: `${pending}part/`, limit: 1000 }),

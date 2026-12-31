@@ -335,6 +335,7 @@ export type NewWork = "create" | "move" | "copy" | "launch";
  */
 export async function newWorkRefusal(env: CloudEnv, userId: string, what: NewWork, now: number, waitUntil?: CloudWaitUntil): Promise<Response | null> {
   if (await deletionRecorded(env, userId)) return fail("not_found", ACCOUNT_DELETED_MESSAGE, 404);
+  if (await isCloudBlocked(env, userId)) return accountBlocked();
   if (what !== "move" && createsPaused(env)) {
     captureCloudSafety(env, waitUntil, userId, "creates_paused", what, now);
     return fail("creates_paused", CREATES_PAUSED_MESSAGE, 503);

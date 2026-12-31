@@ -408,21 +408,27 @@ async function handlePut(request: Request, env: CloudEnv, bucket: R2Bucket, user
       await bucket.put(key, sealed);
     }
     const published = publishedStatement(env, key, rowWithObject(userId, machineKey, sessionId, key));
+    // Re-check the account byte cap atomically inside the write so concurrent
+    // distinct session saves cannot overshoot CLOUD_SESSION_MAX_ACCOUNT_BYTES.
+    const fitsCap = {
+      sql: "(select coalesce(sum(bytes), 0) from cloud_session_copies where user_id = ? and not (machine_key = ? and session_id = ?)) + ? <= ?",
+      binds: [userId, machineKey, sessionId, sealed.byteLength, CLOUD_SESSION_MAX_ACCOUNT_BYTES],
+    };
     if (existing) {
       // This save's object replaces the one read, and that one is recorded to sweep, in one write:
       // both hold to the same conditions, so a refused update records nothing.
       const row = rowWithObject(userId, machineKey, sessionId, existing.r2_key);
-      const replaces = { sql: `${row.sql} and ${unclaimed.sql}`, binds: [...row.binds, ...unclaimed.binds] };
+      const replaces = { sql: `${row.sql} and ${unclaimed.sql} and ${fitsCap.sql}`, binds: [...row.binds, ...unclaimed.binds, ...fitsCap.binds] };
       const results = await env.DB.batch([
         sweepStatement(env, userId, objectOf(existing.r2_key), now, replaces),
         env.DB.prepare(`
           update cloud_session_copies set
             instance_id = ?, project_key = coalesce(?, project_key), lane_id = coalesce(?, lane_id), kind = ?, parent_chat_id = coalesce(?, parent_chat_id),
             summary_sealed = ?, r2_key = ?, bytes = ?, line_count = ?, last_activity_at = coalesce(?, last_activity_at), updated_at = ?
-          where user_id = ? and machine_key = ? and session_id = ? and r2_key = ? and ${unclaimed.sql}
+          where user_id = ? and machine_key = ? and session_id = ? and r2_key = ? and ${unclaimed.sql} and ${fitsCap.sql}
         `).bind(
           computer.instance_id, input.projectKey, input.laneId, input.kind, input.parentChatId, summary, key, sealed.byteLength, copy.lines, lastActivity, now,
-          userId, machineKey, sessionId, existing.r2_key, ...unclaimed.binds,
+          userId, machineKey, sessionId, existing.r2_key, ...unclaimed.binds, ...fitsCap.binds,
         ),
         published,
       ]);
@@ -432,11 +438,11 @@ async function handlePut(request: Request, env: CloudEnv, bucket: R2Bucket, user
       const [inserted] = await env.DB.batch([
         env.DB.prepare(`
           insert into cloud_session_copies (user_id, machine_key, session_id, instance_id, project_key, lane_id, kind, parent_chat_id, summary_sealed, r2_key, bytes, line_count, last_activity_at, updated_at)
-          select ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? where ${unclaimed.sql}
+          select ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? where ${unclaimed.sql} and ${fitsCap.sql}
           on conflict (user_id, machine_key, session_id) do nothing
         `).bind(
           userId, machineKey, sessionId, computer.instance_id, input.projectKey, input.laneId, input.kind, input.parentChatId, summary, key,
-          sealed.byteLength, copy.lines, lastActivity, now, ...unclaimed.binds,
+          sealed.byteLength, copy.lines, lastActivity, now, ...unclaimed.binds, ...fitsCap.binds,
         ),
         published,
       ]);
@@ -446,6 +452,13 @@ async function handlePut(request: Request, env: CloudEnv, bucket: R2Bucket, user
   if (!written) {
     // Never published: no row reads it.
     await sweep(env, [objectOf(key)]);
+    const otherTotal = await env.DB.prepare(
+      "select coalesce(sum(bytes), 0) as total from cloud_session_copies where user_id = ? and not (machine_key = ? and session_id = ?)",
+    ).bind(userId, machineKey, sessionId).first<{ total: number }>();
+    if ((otherTotal?.total ?? 0) + sealed.byteLength > CLOUD_SESSION_MAX_ACCOUNT_BYTES) {
+      logCloud("cloud.session_account_full", { userId, limitBytes: CLOUD_SESSION_MAX_ACCOUNT_BYTES });
+      return fail("account_full", "This account's saved sessions are full. Delete some to save new ones.", 413);
+    }
     return fail("session_changed", "This session's saved copy changed while it was saved. Try again.", 409);
   }
   // An edit that came while this save was on its way: the save wrote what it read before.

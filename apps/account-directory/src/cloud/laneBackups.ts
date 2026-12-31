@@ -140,15 +140,23 @@ async function readLiveRow(env: CloudDb, userId: string, machineKey: string, lan
 }
 
 /**
+ * Bytes already spoken for by the account's OTHER lanes. Each lane counts the
+ * larger of its live committed backup (when not deleted) and its in-flight
+ * upload, so replacing a large committed backup never double-counts it as 2x.
+ */
+const OTHER_LANES_BYTES_SQL = `select coalesce(sum(max(
+  case when deleted_lane_id is null then bundle_bytes + patch_bytes else 0 end,
+  case when pending_upload_id is not null then pending_bytes else 0 end
+)), 0) from cloud_lane_backups where user_id = ? and not (machine_key = ? and lane_id = ?)`;
+
+/**
  * Whether `bytes` more fit in the account, except this lane's own. The copies of deleted lanes don't count: they make
  * room, but only once the new upload is whole (`makeRoom`). One that is too large or stops part way takes no undo.
  */
 async function fitsAccount(env: CloudEnv, userId: string, bytes: number, except: { machineKey: string; laneId: string }): Promise<boolean> {
-  const row = await env.DB.prepare(`
-    select coalesce(sum(case when deleted_lane_id is null then bundle_bytes + patch_bytes else 0 end), 0) + coalesce(sum(case when pending_upload_id is not null then pending_bytes else 0 end), 0) as total
-    from cloud_lane_backups where user_id = ? and not (machine_key = ? and lane_id = ?)
-  `).bind(userId, except.machineKey, except.laneId).first<{ total: number }>();
-  return (row?.total ?? 0) + bytes <= CLOUD_BACKUP_MAX_ACCOUNT_BYTES;
+  const row = await env.DB.prepare(`${OTHER_LANES_BYTES_SQL}`).bind(userId, except.machineKey, except.laneId).first<Record<string, number>>();
+  const total = row ? Number(Object.values(row)[0] ?? 0) : 0;
+  return total + bytes <= CLOUD_BACKUP_MAX_ACCOUNT_BYTES;
 }
 
 /** After a commit: over the account's limit, the lane deleted first loses its copies first. A failure leaves it to the next commit. */
@@ -291,17 +299,30 @@ async function handleStart(request: Request, env: CloudEnv, userId: string, mach
   const uploadId = [...crypto.getRandomValues(new Uint8Array(16))].map((byte) => byte.toString(16).padStart(2, "0")).join("");
   const sealedFacts = await sealJson(keys, factsAad(userId, machineKey, laneId), facts);
   // Never over another upload that started meanwhile (a copied computer keeps its machine key): nothing would delete that one's parts.
+  // Enforce the account byte cap atomically at reservation time so concurrent starts cannot mutually overshoot and deadlock at commit.
   const begun = await env.DB.prepare(`
     insert into cloud_lane_backups (user_id, machine_key, lane_id, instance_id, pending_upload_id, pending_bytes, pending_bundle_bytes, pending_patch_bytes, pending_fingerprint, pending_facts_sealed, pending_at, updated_at)
-    values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    select ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+    where (${OTHER_LANES_BYTES_SQL}) + ? <= ?
     on conflict (user_id, machine_key, lane_id) do update set
       pending_upload_id = excluded.pending_upload_id, pending_bytes = excluded.pending_bytes,
       pending_bundle_bytes = excluded.pending_bundle_bytes, pending_patch_bytes = excluded.pending_patch_bytes,
       pending_fingerprint = excluded.pending_fingerprint, pending_facts_sealed = excluded.pending_facts_sealed,
       pending_at = excluded.pending_at, updated_at = excluded.updated_at
     where cloud_lane_backups.pending_upload_id is null
-  `).bind(userId, machineKey, laneId, computer.instance_id, uploadId, total, bundleBytes, patchBytes, fingerprint, sealedFacts, now, now).run();
-  if ((begun.meta?.changes ?? 0) !== 1) return uploadGone();
+      and (${OTHER_LANES_BYTES_SQL}) + ? <= ?
+  `).bind(
+    userId, machineKey, laneId, computer.instance_id, uploadId, total, bundleBytes, patchBytes, fingerprint, sealedFacts, now, now,
+    userId, machineKey, laneId, total, CLOUD_BACKUP_MAX_ACCOUNT_BYTES,
+    userId, machineKey, laneId, total, CLOUD_BACKUP_MAX_ACCOUNT_BYTES,
+  ).run();
+  if ((begun.meta?.changes ?? 0) !== 1) {
+    if (!await fitsAccount(env, userId, total, { machineKey, laneId })) {
+      logCloud("cloud.backup_account_full", { userId, limitBytes: CLOUD_BACKUP_MAX_ACCOUNT_BYTES });
+      return accountFull();
+    }
+    return uploadGone();
+  }
   return json({ uploadId, partBytes: CLOUD_BACKUP_MAX_PART_BYTES });
 }
 
@@ -385,8 +406,12 @@ async function handleCommit(request: Request, env: CloudEnv, userId: string, mac
     || bundleBytes !== row.pending_bundle_bytes || patchBytes !== (row.pending_patch_bytes ?? 0)) {
     return fail("backup_incomplete", "Some parts of this lane's saved work are missing. Upload it again.", 409);
   }
-  if (bundleBytes + patchBytes > CLOUD_BACKUP_MAX_BYTES) return tooLarge();
-  if (!await fitsAccount(env, userId, bundleBytes + patchBytes, { machineKey, laneId })) return accountFull();
+  const totalBytes = bundleBytes + patchBytes;
+  if (totalBytes > CLOUD_BACKUP_MAX_BYTES) return tooLarge();
+  if (!await fitsAccount(env, userId, totalBytes, { machineKey, laneId })) {
+    await dropPendingUpload(env, row, null);
+    return accountFull();
+  }
   // Parts past the counts (a retry that sent fewer) are not part of the backup.
   const extra = listed.objects.map((object) => object.key).filter((key) => {
     const [kind, part] = key.slice(prefix.length).split("/");
@@ -394,8 +419,13 @@ async function handleCommit(request: Request, env: CloudEnv, userId: string, mac
     return !(kind === "bundle" && n >= 1 && n <= bundleParts) && !(kind === "patch" && n >= 1 && n <= patchParts);
   });
   if (extra.length) await bucket.delete(extra);
-  // The backup it replaces goes only now that the new one is whole.
-  const replacing = { sql: "user_id = ? and machine_key = ? and lane_id = ? and pending_upload_id = ? and upload_id is ?", binds: [userId, machineKey, laneId, uploadId, row.upload_id] };
+  // The backup it replaces goes only now that the new one is whole. Re-check the
+  // account byte cap atomically inside the commit so concurrent lane commits cannot overshoot it.
+  const replacing = {
+    sql: `user_id = ? and machine_key = ? and lane_id = ? and pending_upload_id = ? and upload_id is ?
+      and (${OTHER_LANES_BYTES_SQL}) + ? <= ?`,
+    binds: [userId, machineKey, laneId, uploadId, row.upload_id, userId, machineKey, laneId, totalBytes, CLOUD_BACKUP_MAX_ACCOUNT_BYTES],
+  };
   const committed = await letGoOfUploads<BackupRow>(env, userId, row.upload_id ? [uploadObjects(row, row.upload_id)] : [], replacing, env.DB.prepare(`
     update cloud_lane_backups set
       instance_id = ?, upload_id = pending_upload_id, r2_prefix = ?, fingerprint = pending_fingerprint, facts_sealed = pending_facts_sealed,
@@ -408,7 +438,13 @@ async function handleCommit(request: Request, env: CloudEnv, userId: string, mac
     returning *
   `).bind(computer.instance_id, prefix, bundleBytes, patchBytes, bundleParts, patchParts, now, now, ...replacing.binds));
   const committedRow = committed?.rows[0];
-  if (!committedRow) return uploadGone();
+  if (!committedRow) {
+    if (!await fitsAccount(env, userId, totalBytes, { machineKey, laneId })) {
+      await dropPendingUpload(env, row, null);
+      return accountFull();
+    }
+    return uploadGone();
+  }
   const [replacedResult, keys] = await Promise.all([
     env.DB.prepare("select * from cloud_lane_backups where user_id = ? and lane_id = ? and machine_key <> ? and restored_by_machine_key = ?")
       .bind(userId, laneId, machineKey, machineKey).all<BackupRow>(),
