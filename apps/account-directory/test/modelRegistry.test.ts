@@ -178,14 +178,18 @@ describe("models.dev prices", () => {
     });
   });
 
-  it("lists only the models OpenCode sells now, and still prices the ones it stopped selling", () => {
-    const apiJson = { ...(JSON.parse(MODELS_DEV) as object), ...OPENCODE_MODELS_DEV };
+  it("lists only the live models OpenCode and GitHub Copilot offer now, and still prices the ones they stopped offering", () => {
+    const apiJson = { ...(JSON.parse(MODELS_DEV) as object), ...LISTING_MODELS_DEV };
     expect(parseModelsDevListings(apiJson)).toEqual({
       opencode: { "big-pickle": { name: "Big Pickle" } },
       "opencode-go": {
         "glm-5.4": { name: "GLM-5.4", efforts: ["low", "high", "max"] },
         "glm-5.4-fast": { name: "GLM-5.4 Fast", efforts: ["low", "high", "max"] },
         "subq-savant-1.5": { name: "SubQ Savant 1.5", beta: true },
+      },
+      "github-copilot": {
+        "claude-opus-5.6": { name: "Claude Opus 5.6", efforts: ["low", "high", "max"] },
+        "gpt-6.3-astra": { name: "GPT-6.3 Astra", beta: true },
       },
     });
     expect(parseModelsDevPrices(apiJson)["opencode-go"]).toHaveProperty("kimi-k2");
@@ -213,8 +217,8 @@ function syntheticModelsPage(count: number, tag = "a"): string {
   return `<script>self.__next_f.push([1,${JSON.stringify(`3:${JSON.stringify(records)}\n`)}])</script>`;
 }
 
-/** Two channels as models.dev writes them: one model of each status, a `toggle` beside the efforts, and a `-fast` model. */
-const OPENCODE_MODELS_DEV = (() => {
+/** Three channels as models.dev writes them: one model of each status, a `toggle` beside the efforts, and a `-fast` model. */
+const LISTING_MODELS_DEV = (() => {
   const model = (name: string, extra: object = {}) => ({ name, cost: { input: 1, output: 3 }, ...extra });
   const efforts = { reasoning_options: [{ type: "toggle" }, { type: "effort", values: ["low", " High", "max", "max"] }] };
   return {
@@ -226,6 +230,14 @@ const OPENCODE_MODELS_DEV = (() => {
         "kimi-k2": model("Kimi K2", { status: "deprecated", ...efforts }),
         "next-model": model("Next Model", { status: "alpha" }),
         "subq-savant-1.5": model("SubQ Savant 1.5", { status: "beta" }),
+      },
+    },
+    "github-copilot": {
+      models: {
+        "claude-opus-5.6": model("Claude Opus 5.6", efforts),
+        "gpt-6.3-astra": model("GPT-6.3 Astra", { status: "beta" }),
+        "old-model": model("Old Model", { status: "deprecated" }),
+        "preview-alpha": model("Preview Alpha", { status: "alpha" }),
       },
     },
   };
@@ -322,10 +334,10 @@ describe("refreshModelRegistry", () => {
 
   it("keeps the previous prices and listings when models.dev fails", async () => {
     const env = makeEnv();
-    const modelsDev = JSON.stringify({ ...(JSON.parse(MODELS_DEV) as object), ...OPENCODE_MODELS_DEV });
+    const modelsDev = JSON.stringify({ ...(JSON.parse(MODELS_DEV) as object), ...LISTING_MODELS_DEV });
     await refreshModelRegistry(env, { now: () => NOW, fetchImpl: sources({ modelsDev }).fetchImpl });
     const before = newest(env);
-    expect(Object.keys(before.listings ?? {})).toEqual(["opencode", "opencode-go"]);
+    expect(Object.keys(before.listings ?? {})).toEqual(["opencode", "opencode-go", "github-copilot"]);
 
     await refreshModelRegistry(env, { now: () => NOW + HOUR_MS, fetchImpl: sources({ modelsDev: "{not json" }).fetchImpl });
     const after = newest(env);

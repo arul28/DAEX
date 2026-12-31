@@ -780,7 +780,7 @@ export function parseModelsDevPrices(apiJson: unknown): Record<string, Record<st
 }
 
 /** The channels whose live models the snapshot lists: `GET /cloud/models` offers them before a computer exists. */
-const LISTING_CHANNELS = ["opencode", "opencode-go"] as const;
+const LISTING_CHANNELS = ["opencode", "opencode-go", "github-copilot"] as const;
 /** Models that a live OpenCode does not list either. A `beta` model it does. */
 const UNLISTED_STATUSES: ReadonlySet<string | null> = new Set(["deprecated", "alpha"]);
 
@@ -794,10 +794,10 @@ function modelsDevEfforts(model: JsonObject): string[] {
 }
 
 /**
- * The models OpenCode Go and OpenCode Zen sell now, by channel, then by the
- * channel's own model id. A channel models.dev dropped is absent from the
- * result; the caller keeps its previous list. A channel that sells no live
- * model is there and empty, so its previous models go.
+ * The live models offered by OpenCode Go, OpenCode Zen, and GitHub Copilot, by
+ * channel, then by the channel's own model id. A channel models.dev dropped is
+ * absent from the result; the caller keeps its previous list. A channel that
+ * offers no live model is there and empty, so its previous models go.
  */
 export function parseModelsDevListings(apiJson: unknown): Record<string, Record<string, ModelRegistryListing>> {
   const listings: Record<string, Record<string, ModelRegistryListing>> = {};

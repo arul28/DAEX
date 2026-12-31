@@ -252,10 +252,10 @@ export type ModelRegistrySnapshot = {
    */
   prices: Record<string, Record<string, ModelRegistryPrice>>;
   /**
-   * The models a channel sells now, by channel (`opencode`, `opencode-go`),
-   * then by the channel's own model id. `prices` also keeps the models it
-   * stopped selling, so a caller that offers models reads this instead. Absent
-   * before 2026-12-24.
+   * The models a channel sells now, by channel (`opencode`, `opencode-go`,
+   * `github-copilot`), then by the channel's own model id. `prices` also keeps
+   * the models it stopped selling, so a caller that offers models reads this
+   * instead. Absent before 2026-12-24.
    */
   listings?: Record<string, Record<string, ModelRegistryListing>>;
 };
