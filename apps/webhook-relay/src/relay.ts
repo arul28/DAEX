@@ -56,6 +56,7 @@ export { verifyAccountToken } from "./auth";
 export { signLinearWebhookBody } from "./linearEvents";
 export { signCursorWebhookBody } from "./cursorEvents";
 export { signGitHubWebhookBody } from "./shared";
+export { resetWebhookIpRateLimitsForTests } from "./ipRateLimit";
 
 const GITHUB_REST_API_VERSION = "2026-03-10";
 
