@@ -1615,10 +1615,10 @@ export class BrowserAccountClient {
   }
 
   /** Takes a project off the account's list, as the desktop's `project.accountRemove`. */
-  async removeAccountProject(projectId: string): Promise<AccountProjectChangeResult> {
+  async removeAccountProject(projectId: string, confirmHostedDeletion = false): Promise<AccountProjectChangeResult> {
     const { ACCOUNT_PROJECT_ID_PATTERN, accountProjectRemovePath } = await import("../../../shared/accountProject");
     if (!ACCOUNT_PROJECT_ID_PATTERN.test(projectId)) return { ok: false, code: "not_found", message: "That project is not on your account." };
-    return await this.changeAccountProject({ path: accountProjectRemovePath(projectId) });
+    return await this.changeAccountProject({ path: accountProjectRemovePath(projectId), body: { confirmHostedDeletion } });
   }
 
   private async changeAccountProject(request: { path: string; body?: Record<string, unknown> }): Promise<AccountProjectChangeResult> {

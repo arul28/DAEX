@@ -525,7 +525,7 @@ export type AccountBridge = {
   projectRequest(path: "/account/projects/hosted", body: HostedCreateRequest): Promise<unknown>;
   projectRequest(path: string, body: object): Promise<unknown>;
   addAccountProject(origin: string): Promise<AccountProjectChangeResult>;
-  removeAccountProject(projectId: string): Promise<AccountProjectChangeResult>;
+  removeAccountProject(projectId: string, confirmHostedDeletion?: boolean): Promise<AccountProjectChangeResult>;
   /** Publishes a DAEX-hosted project to GitHub through the account server, with no computer (`accountProjectPublish.ts`). */
   publishAccountProject(projectId: string, input: unknown): Promise<AccountProjectPublishAnswer>;
   directoryBaseUrl(): string | null;
@@ -1004,11 +1004,11 @@ export function createAccountBridge(options: AccountBridgeOptions): AccountBridg
       return await changeAccountProject({ method: "POST", path: ACCOUNT_PROJECT_PATHS.root, body: { ...request } });
     },
 
-    removeAccountProject: async (projectId) => {
+    removeAccountProject: async (projectId, confirmHostedDeletion = false) => {
       if (!ACCOUNT_PROJECT_ID_PATTERN.test(projectId)) {
         return { ok: false, code: "not_found", message: "That project is not on your account." };
       }
-      return await changeAccountProject({ method: "POST", path: accountProjectRemovePath(projectId) });
+      return await changeAccountProject({ method: "POST", path: accountProjectRemovePath(projectId), body: { confirmHostedDeletion } });
     },
 
     publishAccountProject: async (projectId, input) => {

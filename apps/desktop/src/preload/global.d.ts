@@ -1775,7 +1775,7 @@ declare global {
         accountMetadata?: (id: string, patch: AccountProjectMetadata) => Promise<AccountProjectView>;
         accountAdd?: (origin: string) => Promise<AccountProjectChangeResult>;
         /** Removes a project from the account's project list (S13). Folders on machines stay. Desktop only. */
-        accountRemove?: (projectId: string) => Promise<AccountProjectChangeResult>;
+        accountRemove?: (projectId: string, confirmHostedDeletion?: boolean) => Promise<AccountProjectChangeResult>;
         /** Publishes a DAEX-hosted project to GitHub through the account server, with no computer. Desktop only: on the web `github.publishCurrentProject` does it. */
         accountPublish?: (projectId: string, input: PublishProjectInput) => Promise<AccountProjectPublishAnswer>;
         findForRepo: (args: {

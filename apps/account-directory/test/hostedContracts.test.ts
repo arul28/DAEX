@@ -203,7 +203,7 @@ it("isolates project credentials, freezes writes and keeps the original project 
   expect(await (await call(path + "publish/freeze", { moveId })).json()).toMatchObject({
     sourceManifest: { [main]: oid }, privateSaveRefs: [],
   });
-  expect((await call(path + "remove", {})).status).toBe(409);
+  expect((await call(path + "remove", { confirmHostedDeletion: true })).status).toBe(409);
   expect(rows("select removed_at from account_projects where id = ?", project.id)).toEqual([{ removed_at: null }]);
   expect(rows("select state from daex_hosted_repos where project_id = ?", project.id)).toEqual([{ state: "frozen_for_publish" }]);
   expect((await info()).status).toBe(401);
@@ -985,7 +985,15 @@ it("removing a hosted project stops writes, preserves the cleanup deadline on re
   await token("read");
   expect((await call(path + "publish/start", { targetOwner: "owner", targetName: "target" })).ok).toBe(true);
   exec("insert into daex_hosted_cleanup(project_id, failures) values (?, 1)", project.id);
-  const remove = () => call(path + "remove", {}, true);
+  // A legacy client only warned about list removal.
+  for (const body of [{}, { confirmHostedDeletion: "true" }]) {
+    const legacy = await call(path + "remove", body, true);
+    expect(legacy.status).toBe(409);
+    expect(await legacy.json()).toMatchObject({ error: { code: "hosted_confirmation_required" } });
+  }
+  expect(rows("select state, delete_after_at from daex_hosted_repos")).toEqual([{ state: "active", delete_after_at: null }]);
+  expect(rows("select removed_at from account_projects where id = ?", project.id)).toEqual([{ removed_at: null }]);
+  const remove = () => call(path + "remove", { confirmHostedDeletion: true }, true);
   const removed = await remove();
   expect(removed.status).toBe(200);
   const { project: { removedAt } } = await removed.json() as { project: { removedAt: number } };

@@ -76,6 +76,7 @@ export type IdentityInput = {
 
 export class HostedProjectMissingError extends Error {}
 export class HostedProjectConflictError extends Error {}
+export class HostedConfirmationRequiredError extends Error {}
 
 export class AccountProjectLimitError extends Error {
   constructor(readonly limit: "live_projects" | "project_rows") {
@@ -642,12 +643,20 @@ export async function removeProject(
   userId: string,
   projectId: string,
   now: number,
+  confirmHostedDeletion: boolean,
 ): Promise<string | null> {
   return withRetry(async () => {
     const plan = new Plan(db, userId, await loadSnapshot(db, userId, null), now);
     const project = plan.follow(plan.snapshot.projects.get(projectId));
     if (!project) return null;
     if (project.host === "daex") {
+      // Older clients only offered to hide a list entry. Recheck the resolved
+      // project on every retry, including after an alias or catalog change.
+      if (!confirmHostedDeletion) {
+        if (project.removed_at != null) return project.id;
+        throw new HostedConfirmationRequiredError();
+      }
+      if (project.id !== projectId) throw new HostedProjectConflictError();
       planHostedDeletion(plan, project.id, "remove", now + GRACE_MS);
       // A publish can freeze without advancing the catalog cursor. If it won
       // the race, rolling back keeps the project live when that move thaws.

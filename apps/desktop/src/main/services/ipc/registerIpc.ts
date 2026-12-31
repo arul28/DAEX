@@ -14927,8 +14927,8 @@ export function registerIpc({
     metadata.update({ id: arg.id }, arg.patch));
   handle(IPC.projectAccountAdd, async (_event, arg: { origin?: unknown } = {}): Promise<AccountProjectChangeResult> =>
     accountBridge.addAccountProject(typeof arg?.origin === "string" ? arg.origin.trim().slice(0, 2048) : ""));
-  handle(IPC.projectAccountRemove, async (_event, arg: { projectId?: unknown } = {}): Promise<AccountProjectChangeResult> =>
-    accountBridge.removeAccountProject(typeof arg?.projectId === "string" ? arg.projectId.trim() : ""));
+  handle(IPC.projectAccountRemove, async (_event, arg: { projectId?: unknown; confirmHostedDeletion?: unknown } = {}): Promise<AccountProjectChangeResult> =>
+    accountBridge.removeAccountProject(typeof arg?.projectId === "string" ? arg.projectId.trim() : "", arg?.confirmHostedDeletion === true));
   handle(IPC.projectAccountPublish, async (_event, arg: { projectId?: unknown; input?: unknown } = {}): Promise<AccountProjectPublishAnswer> =>
     accountBridge.publishAccountProject(typeof arg?.projectId === "string" ? arg.projectId.trim() : "", arg?.input));
 

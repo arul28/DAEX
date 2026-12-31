@@ -174,6 +174,7 @@ export function RemoveProjectDialog({
 }) {
   const { projectName, repoKey, current, copies, accountProjectId, onRemoveFromList } = target;
   const accountProject = useAccountProjectList().projects.find((project) => project.id === accountProjectId);
+  const hosted = accountProject ? accountProjectStorageKind(accountProject) === "daex" : isDaexHostedRemote(repoKey);
   const canLeaveAccount = accountProjectId != null && typeof window.ade?.project?.accountRemove === "function";
   const [scope, setScope] = useState<Scope>(onRemoveFromList ? "list" : current ? "this" : "account");
   const [accountStep, setAccountStep] = useState<AccountStep>({ kind: "idle" });
@@ -297,7 +298,7 @@ export function RemoveProjectDialog({
     const accountRemove = window.ade?.project?.accountRemove;
     if (scope === "account" && accountProjectId && typeof accountRemove === "function") {
       setAccountStep({ kind: "running" });
-      const answer = await accountRemove(accountProjectId).catch((error: unknown) => ({
+      const answer = await accountRemove(accountProjectId, hosted).catch((error: unknown) => ({
         ok: false as const,
         code: "unavailable",
         message: extractError(error),
@@ -421,7 +422,7 @@ export function RemoveProjectDialog({
           {scope === "account" ? (
             <AccountRow
               first
-              hosted={accountProject ? accountProjectStorageKind(accountProject) === "daex" : isDaexHostedRemote(repoKey)}
+              hosted={hosted}
               step={accountStep}
               offlineCount={rows.filter((copy) => !copy.machine.online).length}
               noComputers={rows.length === 0}

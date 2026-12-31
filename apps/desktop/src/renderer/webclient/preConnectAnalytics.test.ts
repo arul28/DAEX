@@ -207,6 +207,7 @@ describe("preConnectAnalytics human-interaction gate", () => {
     });
     capture("failed", "timeout");
     capture("failed", "private error");
+    mod.resetWebClientAnalyticsIdentity();
     capture("completed", "network");
     dispatch("pagehide", { isTrusted: true });
     expect(send).toHaveBeenCalledOnce();
@@ -215,6 +216,10 @@ describe("preConnectAnalytics human-interaction gate", () => {
     const { batch } = JSON.parse(payload);
     expect(batch.map(({ properties }: { properties: Record<string, string> }) => [properties.outcome, properties.reason]))
       .toEqual([["failed", "timeout"], ["failed", "unknown"], ["completed", undefined]]);
+    // The next sign-in can claim the browser's anonymous ID, never this event.
+    expect(mod.webSignupAnonId()).toBeNull();
+    expect(batch[2].properties.distinct_id).toBeTruthy();
+    expect(batch[2].properties.$session_id).toBeUndefined();
     localStorage.setItem("ade:web-product-analytics-enabled", "false");
     capture("failed", "network");
     dispatch("pagehide", { isTrusted: true });

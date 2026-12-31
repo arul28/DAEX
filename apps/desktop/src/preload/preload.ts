@@ -7368,8 +7368,8 @@ const adeBridge = {
       ipcRenderer.invoke(IPC.projectAccountMetadata, { id, patch }),
     accountAdd: async (origin: string): Promise<AccountProjectChangeResult> =>
       ipcRenderer.invoke(IPC.projectAccountAdd, { origin }),
-    accountRemove: async (projectId: string): Promise<AccountProjectChangeResult> =>
-      ipcRenderer.invoke(IPC.projectAccountRemove, { projectId }),
+    accountRemove: async (projectId: string, confirmHostedDeletion = false): Promise<AccountProjectChangeResult> =>
+      ipcRenderer.invoke(IPC.projectAccountRemove, { projectId, confirmHostedDeletion }),
     // The account server publishes the project: no computer, so no pin.
     accountPublish: async (projectId: string, input: PublishProjectInput): Promise<AccountProjectPublishAnswer> =>
       ipcRenderer.invoke(IPC.projectAccountPublish, { projectId, input }),

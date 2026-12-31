@@ -660,7 +660,7 @@ struct HubRemoveProjectsSheet: View {
         }
         accountSteps[project.id] = .running
         do {
-          try await AccountProjectStore.shared.remove(projectId: project.id)
+          try await AccountProjectStore.shared.remove(projectId: project.id, confirmHostedDeletion: project.storageKind == "daex")
           accountSteps[project.id] = .done
           accountRemoved += 1
         } catch let error as AccountProjectsClient.ChangeError where error.unconfirmed {
