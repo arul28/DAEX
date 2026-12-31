@@ -18,6 +18,7 @@
 import { authenticate, type CallerTokenEnv } from "../callerToken";
 import { fail, json, readJson, withNoStoreCorsHeaders } from "../cloud/http";
 import { refuseSignedOutMachine, requestMachineKey } from "../machineGrants";
+import { quotaAddress } from "../sinkUtils";
 import { matchTrustedWebClientOrigin, type WebClientOriginEnv } from "../trustedOrigin";
 import { handleUpdatesAdminRequest, type UpdatesAdminOptions } from "./adminRoutes";
 import {
@@ -76,6 +77,42 @@ import {
 } from "./upstreamFeedCache";
 
 export const UPDATES_PATH_PREFIX = "/updates";
+
+const UPDATES_PUBLIC_RATE_WINDOW_MS = 60_000;
+const UPDATES_PUBLIC_RATE_LIMIT_PER_MIN = 600;
+const MAX_TRACKED_UPDATES_IPS = 4_096;
+const updatesPublicRateByIp = new Map<string, { windowStart: number; count: number }>();
+
+/** Test hook: clear in-isolate `/updates` public feed/manifest IP rate limits. */
+export function resetUpdatesPublicRateLimitsForTests(): void {
+  updatesPublicRateByIp.clear();
+}
+
+function admitUpdatesPublicByIp(request: Request, now: number): boolean {
+  const rawIp = request.headers.get("cf-connecting-ip")?.trim();
+  if (!rawIp) return true;
+  const ip = quotaAddress(rawIp);
+  let entry = updatesPublicRateByIp.get(ip);
+  if (!entry || now < entry.windowStart || now - entry.windowStart >= UPDATES_PUBLIC_RATE_WINDOW_MS) {
+    if (entry) updatesPublicRateByIp.delete(ip);
+    if (updatesPublicRateByIp.size >= MAX_TRACKED_UPDATES_IPS) {
+      for (const [k, existing] of updatesPublicRateByIp) {
+        if (now < existing.windowStart || now - existing.windowStart >= UPDATES_PUBLIC_RATE_WINDOW_MS) {
+          updatesPublicRateByIp.delete(k);
+        }
+      }
+      if (updatesPublicRateByIp.size >= MAX_TRACKED_UPDATES_IPS) {
+        const oldest = updatesPublicRateByIp.keys().next();
+        if (!oldest.done) updatesPublicRateByIp.delete(oldest.value);
+      }
+    }
+    entry = { windowStart: now, count: 0 };
+    updatesPublicRateByIp.set(ip, entry);
+  }
+  if (entry.count >= UPDATES_PUBLIC_RATE_LIMIT_PER_MIN) return false;
+  entry.count += 1;
+  return true;
+}
 
 export type UpdatesEnv = CallerTokenEnv & WebClientOriginEnv & {
   DB: D1Database;
@@ -313,6 +350,11 @@ async function handleFeedRequest(
   if (request.method !== "GET" && request.method !== "HEAD") {
     return withNoStoreCorsHeaders(fail("bad_request", "That method isn't allowed here.", 405), false, corsOrigin);
   }
+  if (!admitUpdatesPublicByIp(request, options.now ?? Date.now())) {
+    const limited = fail("rate_limited", "Too many update checks. Try again shortly.", 429);
+    limited.headers.set("retry-after", "60");
+    return withNoStoreCorsHeaders(limited, false, corsOrigin);
+  }
   const spec = feedFileSpecFor(filename);
   if (!spec) {
     return withNoStoreCorsHeaders(fail("not_found", "Unknown update feed file.", 404), false, corsOrigin);
@@ -496,6 +538,12 @@ async function handleManifestRequest(
   if (request.method !== "GET") {
     return withNoStoreCorsHeaders(fail("bad_request", "That method isn't allowed here.", 405), false, corsOrigin);
   }
+  const now = options.now ?? Date.now();
+  if (!admitUpdatesPublicByIp(request, now)) {
+    const limited = fail("rate_limited", "Too many update checks. Try again shortly.", 429);
+    limited.headers.set("retry-after", "60");
+    return withNoStoreCorsHeaders(limited, false, corsOrigin);
+  }
   const appId = normalizeAppId(url.searchParams.get("appId"));
   if (!appId) return withNoStoreCorsHeaders(fail("bad_request", "Invalid appId.", 400), false, corsOrigin);
   const platform = normalizePlatform(url.searchParams.get("platform"), ALL_PLATFORMS);
@@ -509,7 +557,6 @@ async function handleManifestRequest(
   const auth = await authenticateOptional(request, env);
   if (!auth.ok) return withNoStoreCorsHeaders(auth.response, true, corsOrigin);
 
-  const now = options.now ?? Date.now();
   const accountTrackInfo = auth.authenticated
     ? await resolveEffectiveAccountTrack(env.DB, auth.userId, {
       fallbackTrack: options.resolveFallbackTrack ? () => options.resolveFallbackTrack!(auth.userId, now) : undefined,

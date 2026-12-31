@@ -32,6 +32,13 @@ import { constantTimeEqual, sha256Hex, toHex } from "../../worker-common/src/cry
 import { customHookFacts, wakeCloudComputersForTopics } from "./cloudEventWakes";
 import { pruneEventsAfterDelivery, retentionCutoff } from "./eventRetention";
 import { bytesToBinary, parseHookEmailAddress, parseInboundEmail } from "./inboundEmail";
+import {
+  admitWebhookByKey,
+  isWebhookDistinctTargetsThrottled,
+  isWebhookTargetThrottled,
+  noteWebhookDistinctTargetFailure,
+  noteWebhookTargetFailure,
+} from "./ipRateLimit";
 
 export const MAX_CUSTOM_HOOK_BODY_BYTES = 1024 * 1024;
 const MAX_CUSTOM_HOOK_REGISTRATION_BYTES = 8 * 1024;
@@ -42,6 +49,9 @@ const MAX_HOOKS_PER_ACCOUNT = 100;
 const MIN_HOOK_TOKEN_LENGTH = 32;
 const MAX_HOOK_TOKEN_LENGTH = 128;
 const HOOK_ID_PATTERN = /^[a-z0-9][a-z0-9-]{7,63}$/;
+const CUSTOM_HOOK_PER_HOOK_IP_LIMIT_PER_MIN = 300;
+const CUSTOM_HOOK_NOTFOUND_PER_HOOK_LIMIT_PER_MIN = 30;
+const CUSTOM_HOOK_NOTFOUND_DISTINCT_IDS_PER_MIN = 30;
 const ACCEPTED_METHODS = new Set(["GET", "POST", "PUT", "PATCH"]);
 /** Never stored or forwarded: transport, proxy and cookie headers. */
 const DROPPED_HEADER_PREFIXES = ["cf-", "x-forwarded-", "proxy-"];
@@ -349,7 +359,18 @@ export async function handleCustomHookDelivery(
   ctx?: ExecutionContext,
 ): Promise<Response> {
   if (!ACCEPTED_METHODS.has(request.method)) return text("not found", 404);
-  const notFound = () => json({ ok: false, error: "not_found" }, { status: 404 });
+  if (
+    isWebhookDistinctTargetsThrottled(request, "hooks:notfound-ids", CUSTOM_HOOK_NOTFOUND_DISTINCT_IDS_PER_MIN)
+    || isWebhookTargetThrottled(request, "hooks:notfound", route.hookId, CUSTOM_HOOK_NOTFOUND_PER_HOOK_LIMIT_PER_MIN)
+    || !admitWebhookByKey(request, "hooks:id", route.hookId, CUSTOM_HOOK_PER_HOOK_IP_LIMIT_PER_MIN)
+  ) {
+    return json({ ok: false, error: "rate_limited" }, { status: 429, headers: { "retry-after": "60" } });
+  }
+  const notFound = () => {
+    noteWebhookTargetFailure(request, "hooks:notfound", route.hookId);
+    noteWebhookDistinctTargetFailure(request, "hooks:notfound-ids", route.hookId);
+    return json({ ok: false, error: "not_found" }, { status: 404 });
+  };
   const hook = await findHookByToken(env, route);
   if (!hook) return notFound();
 

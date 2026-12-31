@@ -7,6 +7,7 @@ import {
   contentLengthExceedsLimit,
   type CursorRow,
   encoder,
+  evictExpiredCacheEntries,
   isRecord,
   json,
   pageStartSql,
@@ -27,6 +28,14 @@ import { linearAgentMemberAccountMatches, routeLinearAgentSessionEvent, subscrib
 import { linearEventFacts, wakeCloudComputersForTopics } from "./cloudEventWakes";
 import { pruneEventsAfterDelivery } from "./eventRetention";
 import { linearWebReturnPage } from "../../desktop/src/shared/linearWebSignIn";
+import {
+  admitWebhookByKey,
+  isWebhookDistinctTargetsThrottled,
+  isWebhookTargetThrottled,
+  noteWebhookDistinctTargetFailure,
+  noteWebhookTargetFailure,
+  registerWebhookRateLimitReset,
+} from "./ipRateLimit";
 
 type LinearEventRow = {
   event_seq: number;
@@ -47,7 +56,41 @@ const MAX_LINEAR_WEBHOOK_BODY_BYTES = 1024 * 1024;
 const MAX_LINEAR_REGISTRATION_BODY_BYTES = 16 * 1024;
 const MAX_LINEAR_WEBHOOK_SECRET_LENGTH = 512;
 const LINEAR_WEBHOOK_REPLAY_WINDOW_MS = 60_000;
+const LINEAR_WEBHOOK_ORG_IP_LIMIT_PER_MIN = 600;
+const LINEAR_WEBHOOK_SIGFAIL_PER_ORG_LIMIT_PER_MIN = 30;
+const LINEAR_WEBHOOK_SIGFAIL_DISTINCT_ORGS_PER_MIN = 30;
+const MAX_TRACKED_UNREGISTERED_APP_BODIES = 2_048;
+const MAX_LINEAR_AUTHORITY_CACHE_ENTRIES = 1_000;
+const recentUnregisteredAppBodies = new Map<string, number>();
 const linearWebhookAuthorityByTokenHash = new Map<string, { expiresAt: number }>();
+
+registerWebhookRateLimitReset(() => {
+  recentUnregisteredAppBodies.clear();
+  linearWebhookAuthorityByTokenHash.clear();
+});
+
+function hasRecentUnregisteredAppBody(key: string, now: number): boolean {
+  const seenAt = recentUnregisteredAppBodies.get(key);
+  if (seenAt == null) return false;
+  if (now - seenAt > LINEAR_WEBHOOK_REPLAY_WINDOW_MS * 2) {
+    recentUnregisteredAppBodies.delete(key);
+    return false;
+  }
+  return true;
+}
+
+function recordUnregisteredAppBody(key: string, now: number): void {
+  if (recentUnregisteredAppBodies.size >= MAX_TRACKED_UNREGISTERED_APP_BODIES) {
+    for (const [k, ts] of recentUnregisteredAppBodies) {
+      if (now - ts > LINEAR_WEBHOOK_REPLAY_WINDOW_MS * 2) recentUnregisteredAppBodies.delete(k);
+    }
+    if (recentUnregisteredAppBodies.size >= MAX_TRACKED_UNREGISTERED_APP_BODIES) {
+      const oldest = recentUnregisteredAppBodies.keys().next();
+      if (!oldest.done) recentUnregisteredAppBodies.delete(oldest.value);
+    }
+  }
+  recentUnregisteredAppBodies.set(key, now);
+}
 export async function signLinearWebhookBody(secret: string, body: string | BufferSource): Promise<string> {
   const key = await crypto.subtle.importKey(
     "raw",
@@ -124,6 +167,7 @@ async function verifyLinearWebhookAuthority(
     };
   }
   linearWebhookAuthorityByTokenHash.set(tokenHash, { expiresAt: Date.now() + 5 * 60_000 });
+  evictExpiredCacheEntries(linearWebhookAuthorityByTokenHash, MAX_LINEAR_AUTHORITY_CACHE_ENTRIES);
   return { authorized: true };
 }
 
@@ -243,6 +287,9 @@ export function handleLinearOAuthCallback(request: Request): Response {
 
 export async function handleLinearWebhook(request: Request, env: RelayEnv, ctx?: ExecutionContext): Promise<Response> {
   if (request.method !== "POST") return text("method not allowed", 405);
+  if (isWebhookDistinctTargetsThrottled(request, "linear:sigfail-orgs", LINEAR_WEBHOOK_SIGFAIL_DISTINCT_ORGS_PER_MIN)) {
+    return json({ ok: false, error: "rate limited" }, { status: 429, headers: { "retry-after": "60" } });
+  }
   if (contentLengthExceedsLimit(request.headers, MAX_LINEAR_WEBHOOK_BODY_BYTES)) {
     return json({ ok: false, error: "payload too large" }, { status: 413 });
   }
@@ -264,6 +311,12 @@ export async function handleLinearWebhook(request: Request, env: RelayEnv, ctx?:
 
   const organizationId = readString(payload, "organizationId");
   if (!organizationId) return json({ ok: false, error: "organizationId is required" }, { status: 400 });
+  if (
+    isWebhookTargetThrottled(request, "linear:sigfail", organizationId, LINEAR_WEBHOOK_SIGFAIL_PER_ORG_LIMIT_PER_MIN)
+    || !admitWebhookByKey(request, "linear:org", organizationId, LINEAR_WEBHOOK_ORG_IP_LIMIT_PER_MIN)
+  ) {
+    return json({ ok: false, error: "rate limited" }, { status: 429, headers: { "retry-after": "60" } });
+  }
   const organization = await env.DB
     .prepare("select webhook_secret, account_id from linear_organizations where org_id = ? limit 1")
     .bind(organizationId)
@@ -291,6 +344,8 @@ export async function handleLinearWebhook(request: Request, env: RelayEnv, ctx?:
     }
   }
   if (!signedByOrganization && !signedByApp) {
+    noteWebhookTargetFailure(request, "linear:sigfail", organizationId);
+    noteWebhookDistinctTargetFailure(request, "linear:sigfail-orgs", organizationId);
     // Which secret was tried and missed, never the secrets or secret-derived hashes.
     console.warn("linear_webhook.signature_rejected", {
       organizationId,
@@ -320,12 +375,19 @@ export async function handleLinearWebhook(request: Request, env: RelayEnv, ctx?:
   if (!eventType || !action) {
     return json({ ok: false, error: "event type and action are required" }, { status: 400 });
   }
-  const eventId = request.headers.get("linear-delivery")?.trim() || `sha256:${await sha256Hex(body)}`;
+  const bodyHash = await sha256Hex(body);
+  const eventId = request.headers.get("linear-delivery")?.trim() || `sha256:${bodyHash}`;
+  const unregisteredAppKey = signedByApp && !organization ? `${organizationId}:${bodyHash}` : null;
+  const nowMs = Date.now();
+  if (unregisteredAppKey && hasRecentUnregisteredAppBody(unregisteredAppKey, nowMs)) {
+    return json({ ok: true, duplicate: true, eventId });
+  }
   const existing = await env.DB
     .prepare("select event_id from linear_events where org_id = ? and event_id = ? limit 1")
     .bind(organizationId, eventId)
     .first<{ event_id: string }>();
   if (existing) return json({ ok: true, duplicate: true, eventId });
+  if (unregisteredAppKey) recordUnregisteredAppBody(unregisteredAppKey, nowMs);
 
   const receivedAt = new Date().toISOString();
 

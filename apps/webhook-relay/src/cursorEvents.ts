@@ -26,6 +26,13 @@ import { constantTimeEqual, sha256Hex } from "../../worker-common/src/crypto";
 import { authenticateAccount, readBearerToken } from "./auth";
 import { pruneEventsAfterDelivery } from "./eventRetention";
 import { logCloudflareTransient } from "../../worker-common/src/cloudflareTransient";
+import {
+  admitWebhookByKey,
+  isWebhookDistinctTargetsThrottled,
+  isWebhookTargetThrottled,
+  noteWebhookDistinctTargetFailure,
+  noteWebhookTargetFailure,
+} from "./ipRateLimit";
 
 type CursorCloudEventRow = {
   event_seq: number;
@@ -48,6 +55,10 @@ const MAX_CURSOR_REGISTRATION_BODY_BYTES = 16 * 1024;
 const MAX_CURSOR_WEBHOOK_SECRET_LENGTH = 512;
 const MIN_CURSOR_WEBHOOK_SECRET_LENGTH = 32;
 const CURSOR_WEBHOOK_REPLAY_WINDOW_MS = 5 * 60_000;
+const CURSOR_WEBHOOK_TARGET_IP_LIMIT_PER_MIN = 600;
+const CURSOR_WEBHOOK_SIGFAIL_SID_LIMIT_PER_MIN = 30;
+const CURSOR_WEBHOOK_SIGFAIL_LEGACY_LIMIT_PER_MIN = 60;
+const CURSOR_WEBHOOK_SIGFAIL_DISTINCT_SIDS_PER_MIN = 30;
 const CURSOR_ENV_SECRET_ID = "env";
 /** Stored events one secret keeps; older ones go first. */
 const MAX_CURSOR_STORED_EVENTS_PER_SECRET = 500;
@@ -400,6 +411,16 @@ export async function handleCursorRegister(request: Request, env: RelayEnv): Pro
 
 export async function handleCursorWebhook(request: Request, env: RelayEnv, ctx?: ExecutionContext): Promise<Response> {
   if (request.method !== "POST") return text("method not allowed", 405);
+  const secretId = new URL(request.url).searchParams.get("sid")?.trim() || null;
+  const targetKey = secretId ?? "legacy";
+  const sigFailLimit = secretId ? CURSOR_WEBHOOK_SIGFAIL_SID_LIMIT_PER_MIN : CURSOR_WEBHOOK_SIGFAIL_LEGACY_LIMIT_PER_MIN;
+  if (
+    (secretId && isWebhookDistinctTargetsThrottled(request, "cursor:sigfail-sids", CURSOR_WEBHOOK_SIGFAIL_DISTINCT_SIDS_PER_MIN))
+    || isWebhookTargetThrottled(request, "cursor:sigfail", targetKey, sigFailLimit)
+    || !admitWebhookByKey(request, "cursor:sid", targetKey, CURSOR_WEBHOOK_TARGET_IP_LIMIT_PER_MIN)
+  ) {
+    return json({ ok: false, error: "rate limited" }, { status: 429, headers: { "retry-after": "60" } });
+  }
   if (contentLengthExceedsLimit(request.headers, MAX_CURSOR_WEBHOOK_BODY_BYTES)) {
     return json({ ok: false, error: "payload too large" }, { status: 413 });
   }
@@ -411,11 +432,14 @@ export async function handleCursorWebhook(request: Request, env: RelayEnv, ctx?:
 
   const signature = request.headers.get("x-webhook-signature")?.trim() ?? "";
   if (!hasValidGitHubSignatureShape(signature)) {
+    noteWebhookTargetFailure(request, "cursor:sigfail", targetKey);
+    if (secretId) noteWebhookDistinctTargetFailure(request, "cursor:sigfail-sids", secretId);
     return json({ ok: false, error: "signature mismatch" }, { status: 401 });
   }
-  const secretId = new URL(request.url).searchParams.get("sid")?.trim() || null;
   const matchedSecret = await matchCursorWebhookSecret(env, body, signature, secretId);
   if (!matchedSecret) {
+    noteWebhookTargetFailure(request, "cursor:sigfail", targetKey);
+    if (secretId) noteWebhookDistinctTargetFailure(request, "cursor:sigfail-sids", secretId);
     return json({ ok: false, error: "signature mismatch" }, { status: 401 });
   }
 

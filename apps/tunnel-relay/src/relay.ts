@@ -401,32 +401,138 @@ async function handleAccountMcp(
 
 const DEFAULT_CLAIM_RATE_LIMIT_PER_MIN = 30;
 const CLAIM_RATE_WINDOW_MS = 60_000;
+const PUBLIC_TUNNEL_RATE_LIMIT_PER_MIN = 600;
+const PUBLIC_EXPO_RATE_LIMIT_PER_MIN = 1_200;
+const PUBLIC_MCP_TARGET_RATE_LIMIT_PER_MIN = 600;
+const PUBLIC_MCP_NOTFOUND_DISTINCT_PER_MIN = 60;
 const MAX_TRACKED_CLAIM_IPS = 4_096;
+const MAX_TRACKED_MCP_MISS_TARGETS = 128;
 const claimRateByIp = new Map<string, { windowStart: number; count: number }>();
+const publicRouteRateByKey = new Map<string, { windowStart: number; count: number }>();
+const mcpNotFoundByIp = new Map<string, { windowStart: number; targets: Set<string> }>();
 
-/** Test hook: clear in-isolate `/claim` rate-limit buckets. */
-export function resetTunnelClaimRateLimitsForTests(): void {
-  claimRateByIp.clear();
+const IPV6_HEXTET = /^[0-9a-f]{1,4}$/;
+const IPV4_DOTTED = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
+
+function normalizeQuotaIp(address: string): string {
+  const bare = address.trim().toLowerCase().split("%")[0]!;
+  if (!bare.includes(":")) return bare;
+  const halves = bare.split("::");
+  if (halves.length > 2) return bare;
+  const split = (part: string): string[] => (part ? part.split(":") : []);
+  const head = split(halves[0]!);
+  const tail = halves.length === 2 ? split(halves[1]!) : [];
+  const last = halves.length === 2 ? tail : head;
+  const dotted = last.length ? IPV4_DOTTED.exec(last[last.length - 1]!) : null;
+  const trailing: number[] = [];
+  if (dotted) {
+    const octets = dotted.slice(1).map(Number);
+    if (octets.some((octet) => octet > 255)) return bare;
+    last.pop();
+    trailing.push((octets[0]! << 8) | octets[1]!, (octets[2]! << 8) | octets[3]!);
+  }
+  const written = head.length + tail.length + trailing.length;
+  const missing = 8 - written;
+  if (halves.length === 1 ? missing !== 0 : missing < 1) return bare;
+  const parts = [...head, ...new Array<string>(halves.length === 2 ? missing : 0).fill("0"), ...tail];
+  if (!parts.every((part) => IPV6_HEXTET.test(part))) return bare;
+  const groups = [...parts.map((part) => parseInt(part, 16)), ...trailing];
+  return `${groups.slice(0, 4).map((group) => group.toString(16)).join(":")}::/64`;
 }
 
-function admitClaimByIp(request: Request, env: TunnelRelayEnv): boolean {
-  const ip = request.headers.get("cf-connecting-ip")?.trim();
-  if (!ip) return true;
-  const parsed = Number(env.CLAIM_RATE_LIMIT_PER_MIN);
-  const limit = Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : DEFAULT_CLAIM_RATE_LIMIT_PER_MIN;
-  const now = Date.now();
-  let entry = claimRateByIp.get(ip);
-  if (!entry || now - entry.windowStart >= CLAIM_RATE_WINDOW_MS) {
-    if (!entry && claimRateByIp.size >= MAX_TRACKED_CLAIM_IPS) {
-      const oldest = claimRateByIp.keys().next();
-      if (!oldest.done) claimRateByIp.delete(oldest.value);
+function sweepExpiredEntries<T extends { windowStart: number }>(map: Map<string, T>, now: number): void {
+  for (const [key, entry] of map) {
+    if (now < entry.windowStart || now - entry.windowStart >= CLAIM_RATE_WINDOW_MS) {
+      map.delete(key);
+    }
+  }
+}
+
+/** Test hook: clear in-isolate `/claim` and public-route rate-limit buckets. */
+export function resetTunnelClaimRateLimitsForTests(): void {
+  claimRateByIp.clear();
+  publicRouteRateByKey.clear();
+  mcpNotFoundByIp.clear();
+}
+
+function admitBucketKey(
+  map: Map<string, { windowStart: number; count: number }>,
+  key: string,
+  limit: number,
+  now = Date.now(),
+): boolean {
+  let entry = map.get(key);
+  if (!entry || now < entry.windowStart || now - entry.windowStart >= CLAIM_RATE_WINDOW_MS) {
+    if (entry) map.delete(key);
+    if (map.size >= MAX_TRACKED_CLAIM_IPS) {
+      sweepExpiredEntries(map, now);
+      if (map.size >= MAX_TRACKED_CLAIM_IPS) {
+        const oldest = map.keys().next();
+        if (!oldest.done) map.delete(oldest.value);
+      }
     }
     entry = { windowStart: now, count: 0 };
-    claimRateByIp.set(ip, entry);
+    map.set(key, entry);
   }
   if (entry.count >= limit) return false;
   entry.count += 1;
   return true;
+}
+
+function admitPublicRouteByIp(
+  request: Request,
+  bucket: "tunnel" | "expo" | "mcp" | "mcp-account",
+  limit: number,
+  targetKey?: string,
+): boolean {
+  const rawIp = request.headers.get("cf-connecting-ip")?.trim();
+  if (!rawIp) return true;
+  const ip = normalizeQuotaIp(rawIp);
+  const key = targetKey ? `${bucket}:${ip}:${targetKey}` : `${bucket}:${ip}`;
+  return admitBucketKey(publicRouteRateByKey, key, limit);
+}
+
+function isMcpNotFoundThrottled(request: Request, now = Date.now()): boolean {
+  const rawIp = request.headers.get("cf-connecting-ip")?.trim();
+  if (!rawIp) return false;
+  const ip = normalizeQuotaIp(rawIp);
+  const entry = mcpNotFoundByIp.get(ip);
+  if (!entry) return false;
+  if (now < entry.windowStart || now - entry.windowStart >= CLAIM_RATE_WINDOW_MS) {
+    mcpNotFoundByIp.delete(ip);
+    return false;
+  }
+  return entry.targets.size >= PUBLIC_MCP_NOTFOUND_DISTINCT_PER_MIN;
+}
+
+function noteMcpNotFound(request: Request, targetKey: string, now = Date.now()): void {
+  const rawIp = request.headers.get("cf-connecting-ip")?.trim();
+  if (!rawIp) return;
+  const ip = normalizeQuotaIp(rawIp);
+  let entry = mcpNotFoundByIp.get(ip);
+  if (!entry || now < entry.windowStart || now - entry.windowStart >= CLAIM_RATE_WINDOW_MS) {
+    if (entry) mcpNotFoundByIp.delete(ip);
+    if (mcpNotFoundByIp.size >= MAX_TRACKED_CLAIM_IPS) {
+      sweepExpiredEntries(mcpNotFoundByIp, now);
+      if (mcpNotFoundByIp.size >= MAX_TRACKED_CLAIM_IPS) {
+        const oldest = mcpNotFoundByIp.keys().next();
+        if (!oldest.done) mcpNotFoundByIp.delete(oldest.value);
+      }
+    }
+    entry = { windowStart: now, targets: new Set<string>() };
+    mcpNotFoundByIp.set(ip, entry);
+  }
+  if (entry.targets.size < MAX_TRACKED_MCP_MISS_TARGETS) {
+    entry.targets.add(targetKey);
+  }
+}
+
+function admitClaimByIp(request: Request, env: TunnelRelayEnv): boolean {
+  const rawIp = request.headers.get("cf-connecting-ip")?.trim();
+  if (!rawIp) return true;
+  const parsed = Number(env.CLAIM_RATE_LIMIT_PER_MIN);
+  const limit = Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : DEFAULT_CLAIM_RATE_LIMIT_PER_MIN;
+  return admitBucketKey(claimRateByIp, normalizeQuotaIp(rawIp), limit);
 }
 
 /**
@@ -472,6 +578,13 @@ async function routeRequest(request: Request, env: TunnelRelayEnv, ctx?: WaitUnt
     request = new Request(request, { headers });
   }
   if (route.kind === "guest") {
+    if (!admitPublicRouteByIp(request, "tunnel", PUBLIC_TUNNEL_RATE_LIMIT_PER_MIN)) {
+      logTunnel("public_route_rate_limited", { kind: route.kind });
+      return jsonResponse(
+        { ok: false, error: "rate limited" },
+        { status: 429, headers: { "retry-after": "60" } },
+      );
+    }
     const secret = env.GUEST_RELAY_ADMISSION_SECRET?.trim();
     if (!secret) {
       if (request.headers.get("upgrade")?.toLowerCase() === "websocket") tunnelFailure("guest_unconfigured");
@@ -515,10 +628,29 @@ async function routeRequest(request: Request, env: TunnelRelayEnv, ctx?: WaitUnt
   if (isMcpRoute(route) && request.redirect !== "manual") {
     request = new Request(request, { redirect: "manual" });
   }
-  if (route.kind === "mcp-account") return await handleAccountMcp(request, env, route.accountKey, ctx);
+  if (route.kind === "mcp-account") {
+    if (
+      isMcpNotFoundThrottled(request)
+      || !admitPublicRouteByIp(request, "mcp-account", PUBLIC_MCP_TARGET_RATE_LIMIT_PER_MIN, route.accountKey)
+    ) {
+      logTunnel("public_route_rate_limited", { kind: route.kind });
+      return mcpErrorResponse(429, "rate_limited", "Too many requests. Try again shortly.", { "retry-after": "60" });
+    }
+    const response = await handleAccountMcp(request, env, route.accountKey, ctx);
+    if (response.status === 404) noteMcpNotFound(request, `a:${route.accountKey}`);
+    return response;
+  }
   if (route.kind === "mcp") {
+    if (
+      isMcpNotFoundThrottled(request)
+      || !admitPublicRouteByIp(request, "mcp", PUBLIC_MCP_TARGET_RATE_LIMIT_PER_MIN, route.machineKey)
+    ) {
+      logTunnel("public_route_rate_limited", { kind: route.kind });
+      return mcpErrorResponse(429, "rate_limited", "Too many requests. Try again shortly.", { "retry-after": "60" });
+    }
     const machineKey = await resolveMcpEndpoint(env, route.machineKey);
     if (!machineKey) {
+      noteMcpNotFound(request, `m:${route.machineKey}`);
       return mcpErrorResponse(404, "ade_mcp_off", MCP_MACHINE_OFF_DESCRIPTION);
     }
     // An MCP call is forwarded to the brain and may run a tool or open a
@@ -531,6 +663,20 @@ async function routeRequest(request: Request, env: TunnelRelayEnv, ctx?: WaitUnt
   // Durable Objects so an internet caller cannot mint unbounded SQLite DO instances.
   if (route.kind === "claim" && !admitClaimByIp(request, env)) {
     logTunnel("claim_rate_limited", { machineKeyPrefix: route.machineKey.slice(0, 8) });
+    return jsonResponse(
+      { ok: false, error: "rate limited" },
+      { status: 429, headers: { "retry-after": "60" } },
+    );
+  }
+  if ((route.kind === "prewarm" || route.kind === "connect") && !admitPublicRouteByIp(request, "tunnel", PUBLIC_TUNNEL_RATE_LIMIT_PER_MIN)) {
+    logTunnel("public_route_rate_limited", { kind: route.kind, machineKeyPrefix: route.machineKey.slice(0, 8) });
+    return jsonResponse(
+      { ok: false, error: "rate limited" },
+      { status: 429, headers: { "retry-after": "60" } },
+    );
+  }
+  if (route.kind === "expo" && !admitPublicRouteByIp(request, "expo", PUBLIC_EXPO_RATE_LIMIT_PER_MIN, route.machineKey)) {
+    logTunnel("public_route_rate_limited", { kind: route.kind, machineKeyPrefix: route.machineKey.slice(0, 8) });
     return jsonResponse(
       { ok: false, error: "rate limited" },
       { status: 429, headers: { "retry-after": "60" } },

@@ -439,4 +439,59 @@ describe("Linear webhook relay", () => {
 
     expect(env.DB.events.map((event) => event.event_id)).toEqual(["delivery-current"]);
   });
+
+  it("dedupes replayed unregistered app-signed bodies and scopes signature-failure throttles per org", async () => {
+    const { resetWebhookIpRateLimitsForTests } = await import("../src/relay");
+    resetWebhookIpRateLimitsForTests();
+    const env = makeEnv();
+    (env as { LINEAR_APP_WEBHOOK_SECRET?: string }).LINEAR_APP_WEBHOOK_SECRET = "app-signing-secret";
+
+    const payload = linearPayload({ organizationId: "org-unreg-replay" });
+    const first = await handleRequest(
+      await linearWebhookRequest(payload, { delivery: "app-replay-1", secret: "app-signing-secret" }),
+      env,
+    );
+    expect(first.status).toBe(200);
+    expect(await first.json()).toEqual({ ok: true, duplicate: false, eventId: "app-replay-1" });
+
+    // Replaying the identical signed body with a forged linear-delivery header dedupes cleanly.
+    const replayed = await handleRequest(
+      await linearWebhookRequest(payload, { delivery: "app-replay-mutated", secret: "app-signing-secret" }),
+      env,
+    );
+    expect(replayed.status).toBe(200);
+    expect(await replayed.json()).toEqual({ ok: true, duplicate: true, eventId: "app-replay-mutated" });
+    expect(env.DB.events).toHaveLength(1);
+
+    // 30 signature failures for org-bad on a shared provider IP throttle org-bad without blocking org-good.
+    const sharedIp = "2001:db8:abcd:1234::1";
+    for (let i = 0; i < 30; i += 1) {
+      const req = await linearWebhookRequest(linearPayload({ organizationId: "org-bad" }), {
+        delivery: `bad-${i}`,
+        secret: "wrong-secret",
+      });
+      const headers = new Headers(req.headers);
+      headers.set("cf-connecting-ip", `2001:db8:abcd:1234::${i + 2}`);
+      const res = await handleRequest(new Request(req, { headers }), env);
+      expect(res.status).toBe(401);
+    }
+    const throttledBadReq = await linearWebhookRequest(linearPayload({ organizationId: "org-bad" }), {
+      delivery: "bad-31",
+      secret: "wrong-secret",
+    });
+    const throttledHeaders = new Headers(throttledBadReq.headers);
+    throttledHeaders.set("cf-connecting-ip", sharedIp);
+    const throttledBad = await handleRequest(new Request(throttledBadReq, { headers: throttledHeaders }), env);
+    expect(throttledBad.status).toBe(429);
+
+    const validOtherOrgReq = await linearWebhookRequest(linearPayload({ organizationId: "org-good" }), {
+      delivery: "good-1",
+      secret: "app-signing-secret",
+    });
+    const validHeaders = new Headers(validOtherOrgReq.headers);
+    validHeaders.set("cf-connecting-ip", sharedIp);
+    const validOtherOrg = await handleRequest(new Request(validOtherOrgReq, { headers: validHeaders }), env);
+    expect(validOtherOrg.status).toBe(200);
+    resetWebhookIpRateLimitsForTests();
+  });
 });

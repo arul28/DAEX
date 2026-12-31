@@ -515,7 +515,7 @@ export async function handleAccountLedgerRequest(
   }
   const userId = auth.userId;
 
-  const signedOut = await refuseSignedOutMachine(request, userId, env);
+  const signedOut = await refuseSignedOutMachine(request, userId, env, { tokenIssuedAtMs: auth.tokenIssuedAtMs });
   if (signedOut) return signedOut;
 
   if (path === STATUS_PATH) {
