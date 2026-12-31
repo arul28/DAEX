@@ -155,7 +155,7 @@ export async function unverifiedLimit(
   const datacenter = options?.datacenter ?? isDatacenterAsn(request);
   let hash = await effectiveClientPrefixHash(env, request, datacenter);
   if (!hash) {
-    logCloud("cloud.unverified_ip_missing", { kind });
+    logCloud("cloud.unverified_ip_missing", { operation: kind });
     // A single shared bucket bounds missing or malformed IPs even during open enrollment.
     hash = await workerKeyedHash(env, "ade-cloud-unverified-ip-v1", "unknown");
   }
@@ -180,7 +180,7 @@ export async function unverifiedLimit(
   const dailyAccountCap = datacenter ? DATACENTER_UNVERIFIED_DAILY_ACCOUNTS : UNVERIFIED_DAILY_ACCOUNTS;
   const hard = day >= dailyAccountCap || Number(window.results[0].count) > HOURLY_CAP[kind];
   if (hard) {
-    logCloud("cloud.unverified_ip_rate_limited", { kind, ...(datacenter ? { datacenter: true } : {}) });
+    logCloud("cloud.unverified_ip_rate_limited", { operation: kind, ...(datacenter ? { datacenter: true } : {}) });
     captureCloudSafety(env, waitUntil, await deletionRecorded(env, account.user_id) ? gone : account.user_id, "unverified_ip_rate_limited", kind, now, { operation: kind });
   }
   // A fresh network cannot undo a prior restriction or a recent global trip. Require 2+ unverified

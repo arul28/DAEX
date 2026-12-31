@@ -35,7 +35,7 @@ import { runScoutTextsCron } from "./cloud/scoutTexts";
 import { runBotComputerReleases } from "./cloud/botComputerRelease";
 import { createComputerProvider } from "./cloud/computerProvider";
 import { handleCloudBillingPublicRequest, isCloudBillingPublicRequest, reportExtraHours } from "./cloud/billing";
-import type { CloudEnv } from "./cloud/store";
+import { reportOutage, type CloudEnv } from "./cloud/store";
 import * as Sentry from "@sentry/cloudflare";
 import { handleRequest } from "./directory";
 import { scheduledTaskFailed } from "./operationalFailures";
@@ -229,6 +229,9 @@ export default Sentry.withSentry(sentryOptions, {
       return response;
     } catch (error) {
       if (error instanceof BlockLookupUnavailable) {
+        const outage = reportOutage(env, "cloud.clerk_identity_lookup_unavailable", { path: scrubString(new URL(request.url).pathname) }, Date.now(), { key: "clerk_identity_lookup", windowMs: 15 * 60_000 });
+        if (ctx) ctx.waitUntil(outage);
+        else await outage;
         reportRequest(workerEnv, ctx, WORKER_NAME, request, 503, startedAt);
         return Response.json({ error: { code: "identity_unavailable", message: error.message } }, {
           status: 503, headers: { "retry-after": "5", "cache-control": "no-store" },

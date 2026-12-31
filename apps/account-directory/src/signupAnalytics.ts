@@ -50,7 +50,7 @@ import { accountDistinctId, uuidFromSeed } from "./sinkUtils";
 import { verifyWebhookSignature } from "./webhookSignature";
 import { handleClerkEmailCreated } from "./newDeviceEmail";
 import { scheduleWelcomeEmail } from "./welcomeEmail";
-import type { CloudWaitUntil } from "./cloud/analytics";
+import { captureCloudSafety, type CloudWaitUntil } from "./cloud/analytics";
 import { queueGravityConversion, recordGravityOrganicSignup, recordGravitySignupAttribution, reportWaitingFirstAgentRuns, type GravityAdvertiserEnv } from "./cloud/gravityAdvertiser";
 import { redeemCodeAtSignUp } from "./cloud/promoCodes";
 import { parseClerkUserData } from "./laneShares/clerkAccount";
@@ -466,6 +466,7 @@ export async function handleSignupAnalyticsRequest(
             `).bind(listedAs, `blocked_email_domain:${domain}`, now).run();
             forgetNotBlocked(updatedUserId);
             logCloud("cloud.blocked_email_domain_update", { userId: updatedUserId, domain });
+            captureCloudSafety(env, waitUntil, updatedUserId, "blocked_email_domain", "update", now, { operation: "signup" });
           }
         } catch (error) {
           reportCloudFailure("cloud.blocked_email_domain_write_failed", { userId: updatedUserId, message: error instanceof Error ? error.message : "unknown" }, "signup");
@@ -540,6 +541,7 @@ export async function handleSignupAnalyticsRequest(
           `).bind(signedUpAs, `blocked_email_domain:${blockedDomain}`, now).run();
           forgetNotBlocked(userId);
           logCloud("cloud.blocked_email_domain_signup", { userId, domain: blockedDomain });
+          captureCloudSafety(env, waitUntil, userId, "blocked_email_domain", "signup", now, { operation: "signup" });
         }
       } catch (error) {
         reportCloudFailure("cloud.blocked_email_domain_write_failed", { userId, message: error instanceof Error ? error.message : "unknown" }, "signup");

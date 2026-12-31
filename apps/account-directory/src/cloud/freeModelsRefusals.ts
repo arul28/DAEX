@@ -28,7 +28,7 @@ const MESSAGES: Record<CloudFreeModelsErrorCode, string> = {
   free_models_not_watched: "DAEX Free Models run only while you have this chat open in DAEX. Open the chat to continue.",
   free_models_limit: "You've used DAEX Free Models a lot in a short time. Try again in a minute.",
   free_models_unknown_model: "That isn't one of the DAEX Free Models.",
-  free_models_too_large: "This request is too large for DAEX Free Models (8 MB of text at most).",
+  free_models_too_large: "This chat is too large for DAEX Free Models. Compact it, start a new chat, or reduce attachment size.",
   free_models_unavailable: "DAEX Free Models couldn't answer just now. Try again soon.",
   free_models_locked: "DAEX Free Models are locked. Check your account in DAEX for details.",
   // Its opening words are how older apps know this refusal (`adeFreeModelsRefusal.ts`, the iPhone's `CloudSponsored.swift`): keep them.
@@ -109,9 +109,9 @@ export const FLEET_DAY_USED_ALL_MODELS_MESSAGE = "DAEX has given out all of toda
 /** `free_models_connect_github` where every model runs on DAEX's own key, so there is no DeepSeek or GLM to switch to. */
 export const CONNECT_GITHUB_ALL_MODELS_MESSAGE = "You've used the smaller daily limit for these models. It resets at midnight UTC. Connect a GitHub account at least 30 days old in Settings to raise it, or switch to another provider you already have an account for.";
 /** Too many unverified accounts or calls on one network (`unverifiedLimit`). */
-export const NETWORK_LIMIT_MESSAGE = "This network has reached its limit for unverified accounts. Connect a GitHub account at least 30 days old in Settings to keep using this model, or switch to another provider you already have an account for.";
+export const NETWORK_LIMIT_MESSAGE = "This network has reached its limit for unverified DAEX Free Models accounts. Connect a GitHub account at least 30 days old in Settings to keep using DAEX Free Models, or switch to another provider you already have an account for.";
 /** Every Free Model paused because the account's connection has sustained zero ad fill (`noAdsHere` / `sustainedZeroFill`). */
-export const NO_ADS_ALL_MODELS_MESSAGE = "We can't serve ads on this connection right now, so DAEX Free Models are paused. Turn off a VPN or ad blocker and try again in a few minutes, or switch to another provider you already have an account for.";
+export const NO_ADS_ALL_MODELS_MESSAGE = "We can't serve ads on this connection right now, so DAEX Free Models are paused. Turn off a VPN or ad blocker and try again in about 15 minutes, or switch to another provider you already have an account for.";
 /** Gravity-hosted models slowed after 200 calls with zero ad fill (`noAdsHere` + slowed meter). */
 export const NO_ADS_SLOWED_MESSAGE = "Running slower because ads aren't loading on this connection. Turn off a VPN or ad blocker to return to full speed.";
 /** The turn's own ad request is still with Gravity: its answer decides a `free_models_no_ads`. */

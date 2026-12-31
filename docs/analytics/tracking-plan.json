@@ -1202,14 +1202,15 @@
       ],
       "owner": "apps/account-directory/src/cloud/analytics.ts",
       "source": "server",
-      "purpose": "A DAEX Cloud safety signal: first chat, free-cap thresholds and refusals, owner blocks, reused cards, rate limits, paused creates, sign-up bursts, ad and Small network checks, free_github_gate_admitted, unverified_ip_rate_limited (with operation: hosted_create | cloud_create | free_model_turn), and unverified_backstop_warn ($25) / unverified_backstop_tripped ($50) with spend_micros and active_account_count. Owner-wide thresholds use the server's own distinct id.",
+      "purpose": "A DAEX Cloud safety or guardrail signal (1/account/step/key/hour via deterministic UUID): first chat, free-cap thresholds and refusals, owner blocks/unblocks, blocked route hits, blocked email domain signups/updates, reused cards, hourly and per-bucket rate limits (bucket_rate_limited with bucket), paused creates, sign-up bursts and burst_hold credit removals, scripted_ad_scraper and synthetic_chat_cap refusals, zero_fill_cooldown / zero_fill_sustained_pause / zero_fill_recovered, fallback_spend_warn / fallback_hard_cap, ad and Small network checks, free_github_gate_admitted, unverified_ip_rate_limited, and unverified_backstop_warn ($25) / unverified_backstop_tripped ($50). Owner-wide thresholds use the server's own distinct id.",
       "properties": [
         "client",
         "is_internal",
         "step",
         "spend_micros",
         "active_account_count",
-        "operation"
+        "operation",
+        "bucket"
       ]
     },
     {
@@ -1316,7 +1317,30 @@
         "http_status",
         "scope",
         "upstream",
-        "plan"
+        "plan",
+        "country"
+      ]
+    },
+    {
+      "name": "ade_free_models_day",
+      "platforms": [
+        "server"
+      ],
+      "owner": "apps/account-directory/src/cloud/analytics.ts",
+      "source": "server",
+      "purpose": "One fleet-wide DAEX Free Models & ad-fill daily summary emitted once per completed UTC day from authoritative D1 totals (apps/account-directory/src/cloud/costReport.ts): total requests, Gravity inference calls, paid-fallback calls and settled micro-dollars, ad fills/requests/suppressions, and accounts at zero-fill streaks >=10 and >=25.",
+      "properties": [
+        "client",
+        "activity_day",
+        "requests",
+        "gravity_calls",
+        "fallback_calls",
+        "fallback_micros",
+        "ad_filled",
+        "ad_requests",
+        "ad_suppressed",
+        "zero_fill_streak_10",
+        "zero_fill_streak_25"
       ]
     },
     {

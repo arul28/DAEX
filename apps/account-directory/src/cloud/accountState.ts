@@ -184,7 +184,7 @@ export async function buildAccountState(
       reportCloudFailure("cloud.ad_price.state_failed", { userId, message: error instanceof Error ? error.message : "unknown" });
       return undefined;
     }),
-    freeModelsAccountState(env, account, who, now).catch((error: unknown) => {
+    freeModelsAccountState(env, account, who, now, request ?? undefined).catch((error: unknown) => {
       reportCloudFailure("cloud.free_models.state_failed", { userId, message: error instanceof Error ? error.message : "unknown" });
       return undefined;
     }),

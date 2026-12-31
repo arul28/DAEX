@@ -52,7 +52,7 @@ import {
 import { noteSmallLook, smallFreeFrom, smallLookNetwork, smallStateOf, syncSmallRates } from "./sponsoredSmall";
 import { noAdsHere, noFillCooldownMs, noFillCooldownRemainingMs, noFillStatement, noteCardAsked, noteRealFill, readFreeModelMeter, throttleOf } from "./freeModelsMeter";
 import { isUnverifiedNetworkFull } from "./unverifiedBackstop";
-import type { CloudWaitUntil } from "./analytics";
+import { captureCloudSafety, type CloudWaitUntil } from "./analytics";
 import { fallbackMode, gravitySwitches, inferenceReaches, inferenceSwitch, isTester, pricingV3Mode, pricingV3Reaches, switchReaches, type Switches } from "./sponsoredSwitch";
 import { AD_COPIES_SQL, adCopyPlace, adsOnHere, adsOnOf, cloudNetworkOf, isServerRowId, markNoticeShown, NOTICE_KEY_PREFIX, toldHere, countAdProof, nextProofDayAt, noteCloudNetworkProof, noteSendCardRequest, noteUnverified, syncAccountPrices, startMeterOverOnce, turnRequestTargets, type ProofAnswer, type ProofTargets } from "./adPrice";
 import { PHONES_AND_BUILDS_SQL } from "./credits";
@@ -913,6 +913,7 @@ async function handleSeen(request: Request, env: GravityEnv, userId: string, now
   const scripted = isScriptedAdClient(request, device);
   if (scripted) {
     logCloud("cloud.scripted_ad_request_refused", { userId, route: "sponsored_seen", reason: scripted });
+    captureCloudSafety(env, undefined, userId, "scripted_ad_scraper", "sponsored_seen", now, { operation: "gravity" });
     return json({ ok: false });
   }
   const account = await loadAccount(env, userId, now);
@@ -1161,6 +1162,7 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
     const probeScripted = isScriptedAdClient(request, device);
     if (probeScripted) {
       logCloud("cloud.scripted_ad_request_refused", { userId, route: "sponsored_ad_probe", reason: probeScripted });
+      captureCloudSafety(env, waitUntil, userId, "scripted_ad_scraper", "sponsored_ad_probe", now, { operation: "gravity" });
       return json({ ad: null, reason: "no_fill" } satisfies CloudSponsoredAdAnswer);
     }
     return json({ ad: null, reason: "no_fill" } satisfies CloudSponsoredAdAnswer);
@@ -1172,6 +1174,7 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
   const scripted = isScriptedAdClient(request, device);
   if (scripted) {
     logCloud("cloud.scripted_ad_request_refused", { userId, route: "sponsored_ad", reason: scripted });
+    captureCloudSafety(env, waitUntil, userId, "scripted_ad_scraper", "sponsored_ad", now, { operation: "gravity" });
     return none("no_fill");
   }
   // A turn id under a prefix of the rows this server writes itself (`ask:`, `fmr:`, `msg:`, `prefetch:`, `sidebar:`, the rest):
@@ -1439,6 +1442,7 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
     if (suppressedTimed.suppressed) {
       await recordCardAsked();
       await countLater(env, now, userId, ["fm_ad_suppressed"], waitUntil);
+      captureCloudSafety(env, waitUntil, userId, "zero_fill_cooldown", "timed", now, { operation: "gravity" });
       return none("too_soon", { retryInMs: suppressedTimed.retryInMs });
     }
     // Answered within the apps' wait: a request whose reads ran long asks nothing, and the app asks again soon.
@@ -1659,6 +1663,7 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
     if (suppressed.suppressed || (probe && !probe.ok)) {
       await recordCardAsked();
       await countLater(env, now, userId, ["fm_ad_suppressed"], waitUntil);
+      if (suppressed.suppressed) captureCloudSafety(env, waitUntil, userId, "zero_fill_cooldown", "ad", now, { operation: "gravity" });
       // A concurrent loser of the 1/min recovery probe on an unclaimed turn must return retryable
       // `unavailable` so a second screen, reload, or send/reply race does not cache terminal `no_fill`
       // before the winning probe finishes saving a recovery ad.
@@ -2058,14 +2063,18 @@ async function askGravity(env: GravityEnv, request: Request, ask: GravityAsk, no
   }
   if (ad) await countLater(env, now, userId, askCounts(ask).fill, waitUntil);
   // A real ad, for any chat and any kind of request: this account's network gets ads (`freeModelsMeter.ts`).
-  if (ad && live) await noteFill(() => noteRealFill(env, userId));
+  if (ad && live) {
+    const recovered = await noteFill(() => noteRealFill(env, userId));
+    if (recovered) captureCloudSafety(env, waitUntil, userId, "zero_fill_recovered", "gravity", now, { operation: "gravity" });
+  }
   return ad ? { ad } : { ad: null, reason: "no_fill" };
 }
 
 /** The end of a no-ads streak (`freeModelsMeter.ts`): a failed write never costs the person their card. */
-async function noteFill(write: () => Promise<void>): Promise<void> {
-  await write().catch((error: unknown) => {
+async function noteFill(write: () => Promise<boolean>): Promise<boolean> {
+  return write().catch((error: unknown) => {
     reportCloudFailure("cloud.free_models.fill_note_failed", { message: error instanceof Error ? error.message : "unknown" });
+    return false;
   });
 }
 

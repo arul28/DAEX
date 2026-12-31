@@ -280,6 +280,9 @@ async function alertSpend(env: GravityEnv, day: string, micros: number, warnMicr
     subject: `DAEX Free Models: DAEX's own key spent ${dollars(warnMicros)} today`,
     reason: `Every account together passed the amount set in \`free_models_fallback_daily_usd\`. Nobody is stopped yet: calls on DAEX's own key stop for the day at ${dollars(hardMicros)} (\`free_models_fallback_hard_daily_usd\`). Check the OpenRouter balance.`,
     counts: { Day: day, Spent: dollars(micros), "Warn at": dollars(warnMicros), "Stops at": dollars(hardMicros) },
+    step: "fallback_spend_warn",
+    safetyExtra: { spendMicros: micros, operation: "free_models" },
+    sentryTags: { surface: "free_models", alert: "fallback_spend_warn" },
   }, now, waitUntil);
 }
 
@@ -299,6 +302,9 @@ async function alertHardCap(env: GravityEnv, settings: CloudSettings, now: numbe
       Limit: dollars(cap),
       ...(higher.length ? { "Raise it": `node apps/account-directory/scripts/cloud-owner.mjs settings free_models_fallback_hard_daily_usd <${higher.join("|")}>` } : {}),
     },
+    step: "fallback_hard_cap",
+    safetyExtra: { spendMicros: cap, operation: "free_models" },
+    sentryTags: { surface: "free_models", alert: "fallback_hard_cap" },
   }, now, waitUntil);
 }
 
