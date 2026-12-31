@@ -674,6 +674,16 @@ export async function refundRequest(env: CloudDb, userId: string, bucket: CloudR
   ).bind(sub, userId, bucket, windowStart).run();
 }
 
+/** Read-only check for whether the account still has room in `bucket` for the current window. */
+export async function hasRequestRoom(env: CloudDb, userId: string, bucket: CloudRequestBucket, now: number): Promise<boolean> {
+  const { limit, windowMs } = requestLimitOf(bucket);
+  const windowStart = Math.floor(now / windowMs) * windowMs;
+  const row = await env.DB.prepare(
+    "select count from cloud_request_windows where user_id = ? and bucket = ? and window_start = ?",
+  ).bind(userId, bucket, windowStart).first<{ count: number }>();
+  return (row?.count ?? 0) < limit;
+}
+
 /** One Sentry issue per failure kind and isolate an hour: these repeat each tick while the cause lasts. */
 const FAILURE_REPORT_INTERVAL_MS = 60 * 60_000;
 const lastFailureReport = new Map<string, number>();

@@ -30,10 +30,10 @@
  *   account later finishes another person-started agent turn at least
  *   `SECOND_DAY_RETURN_MIN_GAP_MS` (20 hours) after `first_agent_run_at`,
  *   reported once through the same route so ads can be scored by retention.
- * Nothing is reported for an account that turned ads off (its
- * `cloud_sponsored_consent` is `declined`: under US state law that is its
- * "sale/sharing" opt-out), for an internal account, or once the click is
- * older than `GRAVITY_ATTRIBUTION_MAX_AGE_MS`.
+ * Nothing is reported for an account that turned ads off (either
+ * `cloud_sponsored_consent` or `cloud_free_model_consent` is `declined`: under
+ * US state law that is its "sale/sharing" opt-out), for an internal account, or
+ * once the click is older than `GRAVITY_ATTRIBUTION_MAX_AGE_MS`.
  *
  * Delivery: each conversion is a row in `ad_conversion_outbox` (key
  * `<event_name>:<event_id>`, so a repeated report is a no-op), sent at once
@@ -213,11 +213,15 @@ export async function recordGravityOrganicSignup(
   if (inserted.meta?.changes) logCloud("cloud.gravity_advertiser.organic_kept", {});
 }
 
-/** Turning ads off is the account's "sale/sharing" opt-out (privacy policy, Ads section): nothing more goes to Gravity. */
+/** Turning ads off (on either sponsored ads or DAEX Free Models) is the account's "sale/sharing" opt-out: nothing more goes to Gravity. */
 async function optedOut(env: Pick<GravityAdvertiserEnv, "DB">, userId: string): Promise<boolean> {
-  const row = await env.DB.prepare("select consent from cloud_sponsored_consent where user_id = ?")
-    .bind(userId).first<{ consent: string }>();
-  return row?.consent === "declined";
+  const row = await env.DB.prepare(`
+    select 1 as hit from cloud_sponsored_consent where user_id = ?1 and consent = 'declined'
+    union all
+    select 1 as hit from cloud_free_model_consent where user_id = ?1 and consent = 'declined'
+    limit 1
+  `).bind(userId).first<{ hit: number }>();
+  return row != null;
 }
 
 type FoundAttribution = {
@@ -506,6 +510,7 @@ async function queueMissedFirstPaidPlans(env: GravityAdvertiserEnv, nowMs: numbe
     select a.user_id, c.paid_plan from ad_attributions a join cloud_accounts c on c.user_id = a.user_id
     where a.subscribed_at is null and a.captured_at >= ? and c.plan = 'paid'
       and not exists (select 1 from cloud_sponsored_consent s where s.user_id = a.user_id and s.consent = 'declined')
+      and not exists (select 1 from cloud_free_model_consent f where f.user_id = a.user_id and f.consent = 'declined')
     limit 10
   `).bind(nowMs - GRAVITY_ATTRIBUTION_MAX_AGE_MS).all<{ user_id: string; paid_plan: string | null }>()).results ?? [];
   for (const row of missed) {

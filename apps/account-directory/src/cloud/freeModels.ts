@@ -113,7 +113,7 @@ import {
 } from "./freeModelsRefusals";
 import { estimatedInputTokens, fitAttachments, lastUserText, textOnly } from "./freeModelsContent";
 import { readRefusal, relayHeaders, relayPlain, startedStream, tokenCount, usageReader, watchedStream, type UpstreamRefusal } from "./freeModelsStream";
-import { accountRules, isCompAccount, isProduction, loadAccount, logCloud, planIdOf, reportCloudFailure, takeRequest, type AccountRow } from "./store";
+import { accountRules, hasRequestRoom, isCompAccount, isProduction, loadAccount, logCloud, planIdOf, refundRequest, reportCloudFailure, takeRequest, type AccountRow } from "./store";
 
 /**
  * ADE Free Models: Gravity's hosted models (inference.trygravity.ai) and a
@@ -781,7 +781,9 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
   const takeGravity = async (): Promise<"ok" | "minute" | "day"> => {
     if (!(await hasGravityRoom(env, day, userId, meter))) return "day";
     if (!(await takeRequest(env, ALL, "free_models_all", now))) return "minute";
-    return (await countUnder(env, day, userId, "fm_gravity", gravityDailyLimit)) ? "ok" : "day";
+    if (await countUnder(env, day, userId, "fm_gravity", gravityDailyLimit)) return "ok";
+    await refundRequest(env, ALL, "free_models_all", now);
+    return "day";
   };
 
   // Room for the fields this server adds to the call.
@@ -936,11 +938,14 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
     if (upstream.status === 403) {
       refused = await readRefusal(upstream);
       const watcher = { ip: viewer.ip, ua: viewer.ua, os: viewer.os, tracking: viewer.tracking, country: viewer.country };
-      // The minute first: with no room for the second call, no card request goes for it either.
-      if (isUncovered(refused)) minuteFull = !(await takeRequest(env, ALL, "free_models_all", now));
-      if (isUncovered(refused) && !minuteFull) {
+      // Check per-account cover room before consuming the shared global minute so an exhausted
+      // account cannot burn fleet-wide Gravity capacity on repeated uncovered 403s.
+      const canCover = isUncovered(refused) && await hasRequestRoom(env, userId, "free_models_cover", now);
+      if (canCover) minuteFull = !(await takeRequest(env, ALL, "free_models_all", now));
+      if (canCover && !minuteFull) {
         const covered = await coverCall(env, { userId, chatId, watcher, emailHash, text: lastUserText(body.messages), live: inference.live, settings, stillYes: yesNow }, now, waitUntil);
         const endedSince = await stopped();
+        if (endedSince || !covered) await refundRequest(env, ALL, "free_models_all", now);
         if (endedSince) return endedSince;
         if (covered) {
           upstream = await askGravityModel();

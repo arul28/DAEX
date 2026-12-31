@@ -145,6 +145,16 @@ export async function releaseHold(env: GravityEnv, hold: AllowanceHold): Promise
   await env.DB.prepare("delete from cloud_free_model_holds where id = ?").bind(hold.id).run();
 }
 
+/**
+ * The call may have done its work, its answer was lost, and the upstream gave
+ * no record id to look up later: the hold stays at its full ceiling so the
+ * account's own bar bears the same cost the fleet cap holds (preventing an
+ * account from exhausting the shared fleet cap via aborted plain calls).
+ */
+export async function forfeitHold(env: GravityEnv, hold: AllowanceHold): Promise<void> {
+  await env.DB.prepare("update cloud_free_model_holds set micros = max(micros, most_micros) where id = ?").bind(hold.id).run();
+}
+
 /** The call ended without its cost: its hold stays, at the best guess, until the upstream's record of the answer says what it was. */
 export async function parkHold(env: GravityEnv, hold: AllowanceHold, alias: string, generationId: string | null, guessMicros: number, now: number): Promise<void> {
   await env.DB.prepare("update cloud_free_model_holds set micros = ?, alias = ?, generation_id = ?, stopped_at = ? where id = ?")
