@@ -4,11 +4,11 @@ import { ArrowClockwise, CaretLeft, CaretRight, MagnifyingGlass, Plugs, Plus } f
 import { REGISTRY_MCP_PROVIDER_IDS, registryMcpSupport } from "../../../../shared/callerMcpServers";
 import { matchMcpCatalogue } from "../../../../shared/mcpCatalogue";
 import {
+  MCP_REGISTRY_LIMITS,
   MCP_TRANSPORT_LABEL,
   mcpRegistryState,
   nextUniqueMcpServerName,
   sameMcpServerTarget,
-  isValidMcpRegistryName,
   type McpRegistryServer,
 } from "../../../../shared/mcpRegistry";
 import {
@@ -24,7 +24,7 @@ import {
 import type { McpConfigProvider, McpFoundServer } from "../../../../shared/types/mcpRegistry";
 import { BRAND } from "../../../../shared/brand";
 import { flashRowHighlight } from "../../../lib/flashRowHighlight";
-import { plainErrorText } from "../../../lib/plainError";
+import { isImeComposing } from "../../../lib/imeComposition";
 import { READABLE_TOAST_DURATION_MS, showToast } from "../../app/toast/toastStore";
 import { ProviderLogo } from "../../shared/ProviderLogos";
 import { Button } from "../../ui/Button";
@@ -35,12 +35,15 @@ import { ModernPage, ModernRow, ModernRows, ModernSection } from "../primitives/
 import { SettingsSubPageHeader } from "../primitives/SettingsHeaderActions";
 import { SolidLogo } from "../providers/ProviderHero";
 import { IntegrationScopeRows } from "../integrations/integrationAppShared";
+import { MCP_CHATS_PICK_UP, mcpLocalAddressHint } from "./mcpChatsPickUp";
 import type { IntegrationsPageId } from "../integrations/IntegrationsHome";
 import type { IntegrationScopesState } from "../integrations/useIntegrationScopes";
 import { mcpCatalogueBrand } from "./mcpCatalogueBrand";
 import { McpSecretWarnings, mcpServerHoldsPlainSecret } from "./McpSecretWarnings";
 import { McpProjectExceptions, useMcpAccountChoice } from "./McpConnectionAccess";
+import { McpRegistryUnavailableBanner } from "./McpRegistryUnavailableBanner";
 import { McpServerDialog } from "./McpServerDialog";
+import { isMcpServerNameTaken, validateServerName } from "./mcpServerForm";
 import { useMcpSignIn } from "./mcpSignIn";
 import { launchScopeFromContext, type McpRegistryApi } from "./useMcpRegistry";
 import {
@@ -151,9 +154,8 @@ export function McpServersSection({
     server: proposed, index: registry.index, scopes, projects: importProjects,
     where: importWhere, disabled: importBusy, label: importName.trim(),
   });
-  const canImport = isValidMcpRegistryName(importName.trim())
-    && !registry.servers.some((s) => s.name.toLowerCase() === importName.trim().toLowerCase())
-    && !review.needsConfirmation;
+  const importNameError = importing ? validateServerName(importName.trim(), registry.servers.map((s) => s.name)) : null;
+  const canImport = !importNameError && !review.needsConfirmation;
   const [importError, setImportError] = useState<string | null>(null);
 
   const { signingIn, signIn: handleSignIn } = useMcpSignIn({ signIn: registry.signIn });
@@ -196,7 +198,7 @@ export function McpServersSection({
   const openImportDialog = (server: McpFoundServer) => {
     setImportError(null);
     const names = registry.servers.map((s) => s.name);
-    setImportName(names.includes(server.name) ? nextUniqueMcpServerName(server.name, server.providers[0], names) : server.name);
+    setImportName(isMcpServerNameTaken(server.name, names) ? nextUniqueMcpServerName(server.name, server.providers[0], names) : server.name);
     setImportWhere(scopes.defaultWhereForNewConnection());
     const additional = registry.servers.some((s) => sameMcpServerTarget(s, server));
     setImportProjects(additional && scopes.currentProject
@@ -227,7 +229,7 @@ export function McpServersSection({
           message: "Its arguments or URL look like they hold a secret. That part syncs as plain text. Edit it to move the secret.",
           durationMs: READABLE_TOAST_DURATION_MS,
         }
-      : { tone: "success", title: `Imported ${importedServer.name}`, message: "New chats get it within the scope you chose." });
+      : { tone: "success", title: `Imported ${importedServer.name}`, message: MCP_CHATS_PICK_UP });
   };
 
   return (
@@ -250,22 +252,7 @@ export function McpServersSection({
         )}
       />
       <ModernPage>
-        {registry.phase === "unavailable" ? (
-          <Banner
-            layout="inline"
-            model={{
-              id: "mcp-registry-unavailable",
-              tone: "warning",
-              title: "MCP servers can't be changed right now",
-              detail: `${plainErrorText(registry.message, `${BRAND.NAME}'s background service did not answer.`)} The list below is the copy saved on this computer.`,
-              actions: [{
-                label: registry.reloading ? "Trying again…" : "Try again",
-                busy: registry.reloading,
-                onClick: () => void registry.reload(true),
-              }],
-            }}
-          />
-        ) : null}
+        <McpRegistryUnavailableBanner registry={registry} />
 
         <section
           id="mcp-servers"
@@ -387,7 +374,7 @@ export function McpServersSection({
             showToast({
               tone: "success",
               title: `Added ${server.name}`,
-              message: "New chats get it within the scope you chose.",
+              message: MCP_CHATS_PICK_UP,
             });
             setAdding(false);
             return null;
@@ -401,7 +388,7 @@ export function McpServersSection({
           if (!next && !importBusy) setImporting(null);
         }}
         title={importing ? `Import ${importing.name}` : "Import MCP server"}
-        description="Select which computers receive credentials and which projects can use the tools."
+        description="This creates a separate connection in DAEX. The original stays in its app."
         size="sm"
         dismissible={!importBusy}
         testId="mcp-import-dialog"
@@ -428,12 +415,20 @@ export function McpServersSection({
               </div>
               <div className="ade-mcp-target" title={mcpServerTargetLine(importing)}>{mcpServerTargetLine(importing)}</div>
               <McpSecretWarnings server={importing} compact />
+              {mcpLocalAddressHint(importing.url) ? <p className="ade-mcp-dlg-hint">{mcpLocalAddressHint(importing.url)}</p> : null}
             </div>
 
             <ModernRows>
-              <ModernRow title="Connection name" hint="Unique name agents use for these tools."
-                control={<input className="kit-input" aria-label="Connection name" data-ph-mask="" maxLength={64} value={importName}
-                  disabled={importBusy} onChange={(e) => setImportName(e.target.value)} />} />
+              <ModernRow title="Connection name"
+                hint={<span id="mcp-import-name-hint" role={importNameError ? "alert" : undefined}
+                  className={importNameError ? "ade-mcp-dlg-field-error" : undefined}>
+                  {importNameError ?? "Unique name agents use for these tools."}
+                </span>}
+                control={<input className="kit-input" aria-label="Connection name" data-ph-mask="" maxLength={MCP_REGISTRY_LIMITS.maxNameLength} value={importName}
+                  spellCheck={false} autoCapitalize="off" autoCorrect="off"
+                  aria-invalid={importNameError ? true : undefined} aria-describedby="mcp-import-name-hint"
+                  disabled={importBusy} onChange={(e) => { setImportName(e.target.value); setImportError(null); }}
+                  onKeyDown={(e) => { if (e.key === "Enter" && !isImeComposing(e)) void confirmImport(); }} />} />
               <IntegrationScopeRows
                 where={importWhere}
                 onChangeWhere={setImportWhere}
@@ -545,7 +540,7 @@ function CompactServerRow({
           {signingIn ? "Cancel sign-in" : "Sign in"}
         </button>
       ) : null}
-      <button type="button" className="ade-mcp-list-open-caret" aria-label={`Open ${server.label || server.name}`} onClick={onOpen}>
+      <button type="button" className="ade-mcp-list-open-caret" tabIndex={-1} aria-hidden onClick={onOpen}>
         <CaretRight size={13} className="ade-mcp-list-caret" aria-hidden />
       </button>
     </div>
@@ -584,7 +579,7 @@ function WhoGetsThem() {
   );
 
   return (
-    <ModernSection group="In your account" title="Who gets them" hint="Chats started after a change. A chat that is already running keeps what it started with.">
+    <ModernSection group="In your account" title="Who gets them" hint={MCP_CHATS_PICK_UP}>
       <ModernRows>
         {groups.all.length ? <ModernRow title={logos(groups.all)} hint="Every server that is on (stdio, HTTP, and SSE, including signed-in servers)." /> : null}
         {groups.partial.map((entry) => (

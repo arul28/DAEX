@@ -3799,6 +3799,7 @@ export type SyncRemoteCommandAction =
   | "chat.stopTask"
   | "chat.backgroundCommand"
   | "chat.restartSession"
+  | "chat.refreshIntegrations"
   | "chat.recoverCodexTurn"
   | "chat.recoverTurn"
   | "chat.resolveUnprocessedMessage"

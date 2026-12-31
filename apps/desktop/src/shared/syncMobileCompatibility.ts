@@ -216,6 +216,7 @@ export const MOBILE_SYNC_OPTIONAL_REMOTE_COMMAND_ACTIONS = [
   "prs.setAssignees",
   // Restart agent session. Optional: an older host simply lacks it.
   "chat.restartSession",
+  "chat.refreshIntegrations",
   // Session menu "Hand off ▸ Auto handoff…". Optional: the phone hides the
   // item unless all three are advertised, and an older host simply omits them.
   "automations.list",

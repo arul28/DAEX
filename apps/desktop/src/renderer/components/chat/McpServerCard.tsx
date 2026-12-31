@@ -1,3 +1,4 @@
+import { mcpLocalAddressHint } from "../settings/mcp/mcpChatsPickUp";
 import { useCallback, useState } from "react";
 import { ArrowSquareOut, Copy, Plugs, SpinnerGap } from "@phosphor-icons/react";
 import type { PendingInputRequest } from "../../../shared/types";
@@ -125,7 +126,7 @@ export function McpServerRequestComposer({
         if (homePin?.kind === "remote") await window.ade.accountSettings?.sync();
         if (cancelled) return;
         const result = await signInToMcpServer(server);
-        if (result.ok) showToast({ tone: "success", title: `Signed in to ${name}`, message: "Refresh this chat to load the tools." });
+        if (result.ok) showToast({ tone: "success", title: `Signed in to ${name}`, message: "This chat gets the tools on your next message." });
         else if (!result.cancelled) showToast({ tone: "error", title: `Finish connecting ${name} in Integrations`, message: result.message });
       } finally {
         dismissToast(id);
@@ -191,6 +192,7 @@ export function McpServerRequestComposer({
           </span>
         ) : null}
       </McpRunsLine>
+      {mcpLocalAddressHint(server.url) ? <PromptCardFact>{mcpLocalAddressHint(server.url)}</PromptCardFact> : null}
       {asked.length || copied.length ? (
         <div className="ade-pc-row" data-fields={asked.length}>
           {asked.length ? (
@@ -218,6 +220,9 @@ export function McpServerRequestComposer({
             </PromptCardChip>
           ) : null}
         </div>
+      ) : null}
+      {asked.length ? (
+        <PromptCardFact>You can add a missing value later in Settings. Agents can't use this server until every value is saved.</PromptCardFact>
       ) : null}
       {access && choices ? (
         <details className="ade-pc-mcp-access" open={access.additional || access.restricted}>
@@ -247,6 +252,9 @@ export function McpServerRequestComposer({
           ) : null}
         </details>
       ) : <PromptCardFact>All projects · All computers and {BRAND.CLOUD_NAME}</PromptCardFact>}
+      {needsConfirmation ? (
+        <PromptCardFact>To add this account, allow multiple accounts or choose this project under Change access.</PromptCardFact>
+      ) : null}
       <div className="ade-pc-actions">
         <button
           type="button"

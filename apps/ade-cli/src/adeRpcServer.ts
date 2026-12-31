@@ -5397,6 +5397,7 @@ const CHAT_ACTION_SCOPE = new Map<string, "mesh" | "self">([
   ["controlSubagent", "mesh"],
   // Tears down the target's runtime after its turn (or at once with stopFirst).
   ["restartSession", "mesh"],
+  ["refreshIntegrations", "self"],
   ["holdBackgroundWork", "mesh"],
   ["restoreCancelledQueue", "mesh"],
   ["sendMessage", "self"],

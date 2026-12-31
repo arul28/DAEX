@@ -24809,6 +24809,24 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     )
   }
 
+  /// Refresh only this chat's stale integrations. Never fall back to a full restart.
+  func refreshChatIntegrations(sessionId: String) async throws -> Bool {
+    try await wakeCloudComputerForChat(sessionId: sessionId)
+    let scope = chatCommandScope(for: sessionId)
+    let action = chatActionName("chat.refreshIntegrations", sessionId: sessionId)
+    try requireInvokableRemoteAction(action, targetProjectId: scope.projectId)
+    let raw = try await sendCommand(
+      action: action,
+      args: ["sessionId": sessionId],
+      targetProjectId: scope.projectId,
+      targetProjectRootPath: scope.rootPath,
+      queueWhenOffline: false
+    )
+    try throwIfCommandRefused(raw, fallback: "Could not refresh this chat.")
+    struct Reply: Decodable { let refreshed: Bool }
+    return try decode(raw, as: Reply.self).refreshed
+  }
+
   /// `chat.restartSession`: stop the chat's provider process and keep the
   /// conversation. The host refuses mid-turn with "A turn is running…" unless
   /// `stopFirst` is set; callers confirm and retry.

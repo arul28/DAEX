@@ -10861,6 +10861,8 @@ const adeBridge = {
       agentChatSummaryCache.clear();
       return result;
     },
+    refreshIntegrations: (args: { sessionId: string }, pin: OpenProjectBinding) =>
+      callPinnedRuntimeAction<{ refreshed: boolean }>(pin, "chat", "refreshIntegrations", { args }),
     restartSession: async (
       args: AgentChatRestartSessionArgs,
       pin?: OpenProjectBinding | null,
