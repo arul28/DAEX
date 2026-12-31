@@ -706,7 +706,7 @@ export type SyncShared = {
   /** Wait for any pass currently in flight before mutating shared state/applied files. */
   drainInFlight(): Promise<void>;
   /** Persist `applied.json` and refresh `appliedLoginHashes` in lockstep. */
-  saveApplied(state: AppliedStateFile): void;
+  saveApplied(state: AppliedStateFile): boolean;
   metaFor(vault: ProviderLoginVault, row: VaultRow): LoginMeta;
   signInsFromVault(vault: ProviderLoginVault | null, origin12: string | null, setting: CloudSetting, deviceId?: string | null, withOffHere?: boolean): ProviderLoginSignIn[];
   originOf(row: VaultRow, origin12: string | null): ProviderLoginOrigin;
@@ -928,8 +928,10 @@ export function createSyncShared(deps: ProviderLoginSyncDeps): SyncShared {
       s.appliedLoginHashes = new Set(Object.values(state.applied).flatMap((entry) => entry.provider === "opencode" ? [] : entry.loginHashes ?? []));
       try {
         writeAppliedState(deps.adeDir, state);
+        return true;
       } catch (error) {
         deps.logger.warn("provider_login.applied_write_failed", { code: (error as NodeJS.ErrnoException)?.code ?? null });
+        return false;
       }
     },
     metaFor,

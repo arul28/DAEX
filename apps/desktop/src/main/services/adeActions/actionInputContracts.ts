@@ -676,7 +676,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
     },
     getModelCatalog: {
       description:
-        "List every model this machine can run with its full model registry profile: Intelligence Index and every per-eval score, domain and personality indices, modalities, license, speed, list prices, Coding Agent Index rows and linked speech leaderboard rows, plus the harness and who bills it (plan, metered, free). Registry data is based on Artificial Analysis (artificialanalysis.ai).",
+        "List every model this machine can run with its full model registry profile: Intelligence Index and every per-eval score, domain and personality indices, modalities, license, speed, list prices and Coding Agent Index rows, plus the harness and who bills it (plan, metered, free). Registry data is based on Artificial Analysis (artificialanalysis.ai).",
       input: "object { provider?: \"claude\" | \"codex\" | \"opencode\" | \"cursor\" }",
       example: "daex models catalog --text",
     },
