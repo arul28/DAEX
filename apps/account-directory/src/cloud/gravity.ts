@@ -1044,7 +1044,7 @@ export async function freeModelAdGate(
     }
     if (!yesNamesOtherProviders(consent)) return { reason: "consent" };
   }
-  return { live: inference.live, emailHash: consent.email_hash, usage: chat ? modelUsageOf(chat.last_usage_json) : null, verifiedChat: chat != null };
+  return { live: inference.live, emailHash: consent.email_hash, usage: chat ? modelUsageOf(chat.last_usage_json) : null, verifiedChat: chat != null && chat.requests > 0 };
 }
 
 /** A read started before the request knows it needs it: its result, or the error it failed with. */
