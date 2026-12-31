@@ -11637,10 +11637,21 @@ export function createPrService({
   const withGithubStackMemberships = (summaries: PrSummary[]): PrSummary[] => {
     if (summaries.length === 0) return summaries;
     const memberships = githubStackStore.membershipsByPr();
-    return withChatSessionLinks(summaries).map((summary) => {
+    const linked = withChatSessionLinks(summaries);
+    if (memberships.size === 0) return linked.map((summary) => ({ ...summary, stack: null }));
+    // Alias resolution checks the account file. Share that work only within this
+    // list so the next refresh sees repository renames and expired proofs.
+    const canonicalByRepo = new Map<string, GitHubRepoRef>();
+    return linked.map((summary) => {
       const direct = memberships.get(repoPrKey(summary.repoOwner, summary.repoName, summary.githubPrNumber));
       if (direct) return { ...summary, stack: direct };
-      const canonical = canonicalRepoFor({ owner: summary.repoOwner, name: summary.repoName });
+      const repo = { owner: summary.repoOwner, name: summary.repoName };
+      const key = repoRefKey(repo);
+      let canonical = key ? canonicalByRepo.get(key) : undefined;
+      if (!canonical) {
+        canonical = canonicalRepoFor(repo);
+        if (key) canonicalByRepo.set(key, canonical);
+      }
       return {
         ...summary,
         stack: memberships.get(repoPrKey(canonical.owner, canonical.name, summary.githubPrNumber)) ?? null,
