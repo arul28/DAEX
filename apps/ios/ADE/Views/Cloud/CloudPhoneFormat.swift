@@ -355,16 +355,12 @@ func cloudPhoneWords(_ message: String?) -> String? {
   // Preserve the non-billing GitHub remedy when a server refusal offers
   // "Connect GitHub or add a card …" before stripping purchase sentences.
   let rewritten = message.replacingOccurrences(
-    of: #"^Cloud iOS builds need a GitHub account[^.]*\. Connect GitHub or add a card in Settings\.$"#,
-    with: "Cloud builds aren’t available here right now. Try again later or build on a Mac.",
-    options: .regularExpression
-  ).replacingOccurrences(
     of: #"(switch to [^.,!?]*github account),?\s+or add a card(?:\s*\(no charge\))?"#,
     with: "$1",
     options: [.regularExpression, .caseInsensitive]
   ).replacingOccurrences(
-    of: #"connect github,?\s+or add a card(?:\s*\(no charge\))?"#,
-    with: "Connect GitHub",
+    of: #"(connect github),?\s+or add a card(?:\s*\(no charge\))?"#,
+    with: "$1",
     options: [.regularExpression, .caseInsensitive]
   ).replacingOccurrences(
     of: #",?\s+or a payment card"#,
@@ -1109,6 +1105,15 @@ extension CloudPhoneAccount {
   var hasSwitchableGitHubHold: Bool {
     freeRulesApply && freePlan?.state != "refused"
       && (freePlan?.github?.state == "used" || freePlan?.github?.state == "too_new")
+  }
+
+  /// True when an admitted account has a linked GitHub login that is still under 30 days old
+  /// (`oldEnoughAt != nil`), so verification/network limits require switching to another GitHub account.
+  var hasYoungGitHubLogin: Bool {
+    guard let gh = freePlan?.github,
+          let login = gh.githubLogin?.trimmingCharacters(in: .whitespacesAndNewlines),
+          !login.isEmpty else { return false }
+    return gh.oldEnoughAt != nil
   }
 
   /// True when connecting or switching GitHub is the direct recovery action for held free credits.

@@ -39,7 +39,7 @@ enum CloudRefusalCode {
     "computer_limit", "outside_agent_free_plan", "phone_needs_update", "phone_cant",
     "phone_busy", "phone_credits_out", "phone_not_on_account",
     // A held Free account's refusal, should a server send it apart from `out_of_hours`.
-    "free_github_hold",
+    "free_github_hold", "github_required", "free_plan_refused", "unverified_ip_rate_limited",
     // A cancel that went through while its computer's delete waits: the
     // server deletes it later (`CLOUD_LAUNCH_DELETE_OWED`).
     "computer_delete_owed",
@@ -1742,6 +1742,7 @@ func cloudServerFailure(status: Int, body: Data) -> CloudServerClient.Failure {
     return .refused(code: code, message: message ?? "\(Brand.cloudName) can't do that right now.", github: github)
   }
   if status == 403 { return message.map { .refused(code: code ?? "forbidden", message: $0) } ?? .unauthorized }
+  if status == 429 { return .refused(code: code ?? "rate_limited", message: message ?? "Too many requests right now. Try again in a moment.") }
   return .server(status, message: message)
 }
 
@@ -1766,7 +1767,7 @@ struct CloudGitHubRefusalAction: Equatable {
     }
   }
 
-  static let codes: Set<String> = ["github_app_not_installed", "git_credential_missing"]
+  static let codes: Set<String> = ["github_app_not_installed", "git_credential_missing", "github_required", "free_github_hold", "unverified_ip_rate_limited"]
 
   init(label: String, kind: Kind) {
     self.label = label
@@ -1781,6 +1782,7 @@ struct CloudGitHubRefusalAction: Equatable {
   /// Nil for a refusal that isn't about GitHub access.
   init?(code: String, reason: String?, installUrl: String?, actionLabel: String?) {
     guard Self.codes.contains(code) else { return nil }
+    if code == "free_github_hold" && reason == "checking" { return nil }
     let parsedURL = installUrl
       .flatMap { URL(string: $0) }
       .flatMap { $0.scheme == "https" && $0.host == "github.com" ? $0 : nil }

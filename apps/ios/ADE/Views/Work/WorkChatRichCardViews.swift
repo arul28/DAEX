@@ -2001,7 +2001,8 @@ struct WorkTurnErrorBlockView: View, Equatable {
             if let instruction {
               WorkTurnErrorInstructionText(
                 fallback: instruction,
-                isFreeModelsLocked: card.freeModelRefusal == .locked
+                isFreeModelsLocked: card.freeModelRefusal == .locked,
+                isGitHubRefusal: card.freeModelRefusal == .connectGitHub || card.freeModelRefusal == .networkLimit
               )
               .padding(.top, 3)
             }
@@ -2064,9 +2065,13 @@ struct WorkTurnErrorBlockView: View, Equatable {
     }
   }
 
-  /// The mark the held model wears in the picker.
+  /// The mark the held model wears in the picker (gift icon when all DAEX Free Models are paused/locked).
   private var makerKey: String? {
-    guard card.offersModelSwitch, let label = card.turnModelLabel ?? fallbackModelLabel else { return nil }
+    guard card.offersModelSwitch,
+          card.freeModelRefusal != .noAdsAll,
+          card.freeModelRefusal != .locked,
+          card.freeModelRefusal != .tooLarge,
+          let label = card.turnModelLabel ?? fallbackModelLabel else { return nil }
     return workAdeFreeModels.first { $0.displayName == label }?.maker.logoKey
   }
 
@@ -2168,12 +2173,25 @@ struct WorkTurnErrorBlockView: View, Equatable {
           if let onSwitchModel {
             link("Other models", identifier: "Work.TurnError.SwitchModel", disabled: retryDisabled, action: onSwitchModel)
           }
-        } else if let onRetry {
-          link("Retry", identifier: "Work.TurnError.Retry", disabled: retryDisabled, action: onRetry)
+        } else if !hidesRetryForRefusal, let onRetry {
+          link(card.freeModelRefusal == .noAdsAll ? "Try again" : "Retry", identifier: "Work.TurnError.Retry", disabled: retryDisabled, action: onRetry)
         }
         if !details.isEmpty { detailsLink }
       }
     }
+  }
+
+  /// Terminal refusals where retrying the same request cannot succeed.
+  private var hidesRetryForRefusal: Bool {
+    if card.freeModelRefusal == .tooLarge { return true }
+    if card.freeModelRefusal == .other {
+      let combined = [card.body ?? "", card.technicalDetail ?? ""].joined(separator: " ")
+      return combined.range(
+        of: "free_models_(too_large|country|off|unknown_model)|account_blocked|turned off for this account|suspended",
+        options: [.regularExpression, .caseInsensitive]
+      ) != nil
+    }
+    return false
   }
 
   /// Turn ads on replaces Retry: a retry alone would stop on the same refusal.
@@ -2321,13 +2339,26 @@ struct WorkTurnErrorBlockView: View, Equatable {
 private struct WorkTurnErrorInstructionText: View {
   let fallback: String
   let isFreeModelsLocked: Bool
+  let isGitHubRefusal: Bool
   @ObservedObject private var cloudStore = AccountCloudStore.shared
 
   private var resolvedText: String {
-    guard isFreeModelsLocked, let lock = cloudStore.account?.freeModels?.locked else { return fallback }
-    return lock.reason == CloudFreeModelsLock.checking
-      ? "Checking your GitHub account. \(Brand.name) Free Models unlock once that's done."
-      : lock.reasonLine
+    if isFreeModelsLocked, let lock = cloudStore.account?.freeModels?.locked {
+      return lock.reason == CloudFreeModelsLock.checking
+        ? "Checking your GitHub account. \(Brand.name) Free Models unlock once that's done."
+        : lock.reasonLine
+    }
+    if isGitHubRefusal,
+       let gh = cloudStore.account?.freePlan?.github,
+       let rawLogin = gh.githubLogin?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !rawLogin.isEmpty,
+       let oldEnoughAt = gh.oldEnoughAt {
+      let atLogin = "@\(rawLogin.replacingOccurrences(of: "^@", with: "", options: .regularExpression))"
+      if !fallback.contains(atLogin) {
+        return "\(fallback) \(atLogin) is old enough on \(cloudDate(oldEnoughAt))."
+      }
+    }
+    return fallback
   }
 
   var body: some View {
@@ -2351,7 +2382,14 @@ private struct WorkTurnErrorConnectGitHubButton: View {
     guard let account = cloudStore.account else { return false }
     if account.hasSwitchableGitHubHold { return true }
     let lockReason = account.freeModels?.locked?.reason
-    return lockReason == CloudFreeModelsLock.used || lockReason == CloudFreeModelsLock.tooNew
+    if lockReason == CloudFreeModelsLock.used || lockReason == CloudFreeModelsLock.tooNew { return true }
+    if let gh = account.freePlan?.github,
+       let login = gh.githubLogin?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !login.isEmpty,
+       gh.oldEnoughAt != nil {
+      return true
+    }
+    return false
   }
 
   private var isCheckingFreeModelsLock: Bool {

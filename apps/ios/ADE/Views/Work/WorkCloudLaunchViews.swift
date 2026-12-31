@@ -757,14 +757,19 @@ struct WorkCloudLaunchSetupCard: View {
         VStack(alignment: .leading, spacing: 6) {
           switch github.kind {
           case .connectOAuth:
+            let switchesGitHub = AccountCloudStore.shared.account.map { $0.hasSwitchableGitHubHold || $0.hasYoungGitHubLogin } == true
             WorkChatLaunchCapsuleButton(
-              title: accountGitHub.connecting ? "Connecting…" : github.label,
+              title: accountGitHub.connecting ? "Connecting…" : (switchesGitHub ? "Switch GitHub account" : github.label),
               symbol: "link",
               primary: true,
               busy: accountGitHub.connecting
             ) {
               Task { @MainActor in
-                await accountGitHub.connect(forCloudLaunch: true)
+                if switchesGitHub {
+                  await accountGitHub.switchAccount(forCloudLaunch: true)
+                } else {
+                  await accountGitHub.connect(forCloudLaunch: true)
+                }
               }
             }
             .disabled(accountGitHub.connecting)

@@ -108,7 +108,9 @@ final class VoiceCallSession: ObservableObject, Identifiable {
     let ready = status?.ready ?? true
     let plan = resolveVoiceEngine(preferences.engine, daexReady: ready, codexReady: true)
     try Task.checkCancellation()
-    guard let primary = plan.primary else { throw VoiceAccountClient.Refusal.needsPlan }
+    guard let primary = plan.primary else {
+      throw status?.isAccountBlocked == true ? VoiceAccountClient.Refusal.accountBlocked : VoiceAccountClient.Refusal.needsPlan
+    }
     do {
       try await open(primary, fallbackFrom: nil)
     } catch {
@@ -117,7 +119,9 @@ final class VoiceCallSession: ObservableObject, Identifiable {
       guard let fallback = plan.fallback else {
         // Only ChatGPT was tried: say why DAEX's own voice wasn't, too.
         guard primary == .codex, preferences.engine != .codex, let status, !status.ready else { throw error }
-        let own = !status.eligible ? "needs a paid plan" : status.capped ? "is busy right now" : "isn't available right now"
+        let own = status.isAccountBlocked
+          ? "is turned off for this account"
+          : !status.eligible ? "needs a paid plan" : status.capped ? "is busy right now" : "isn't available right now"
         throw VoicePeer.Failure(message: "\(Brand.name) Voice \(own). \(sentence(for: error))")
       }
       do {
