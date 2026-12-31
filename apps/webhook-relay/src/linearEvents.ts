@@ -388,7 +388,7 @@ export async function handleLinearWebhook(request: Request, env: RelayEnv, ctx?:
   // Serialize concurrent copies of the same unregistered app-signed body in this
   // isolate, and only record completion after durable persistence succeeds so a
   // failed write never causes Linear's retry to be acked as a duplicate.
-  let resolveInFlight: ((persisted: boolean) => void) | null = null;
+  let resolveInFlight: ((persisted: boolean) => void) | undefined;
   if (unregisteredAppKey) {
     for (;;) {
       if (hasRecentUnregisteredAppBody(unregisteredAppKey, Date.now())) {
@@ -451,7 +451,7 @@ export async function handleLinearWebhook(request: Request, env: RelayEnv, ctx?:
   } finally {
     if (unregisteredAppKey) {
       inFlightUnregisteredAppBodies.delete(unregisteredAppKey);
-      resolveInFlight?.(persistedUnregistered);
+      if (resolveInFlight) (resolveInFlight as (persisted: boolean) => void)(persistedUnregistered);
     }
   }
   // Linear retries unless it sees a 2xx within 5 s, and the first agent
