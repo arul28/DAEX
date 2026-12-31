@@ -128,7 +128,10 @@ export async function recordSignupIp(env: Pick<CloudEnv, "DB" | "CLOUD_CHAT_MAST
     return null;
   }
   try {
-    const normalized = normalizeIpPrefixString(ip) ?? ip;
+    // Keep bare IPv4 identical to pre-deploy hashes so bursts straddling deploy stay linked,
+    // while normalizing IPv6 to its `/64` prefix so rotating the low 64 bits cannot dodge detection.
+    const prefix = normalizeIpPrefixString(ip);
+    const normalized = prefix ? (prefix.startsWith("v4:") ? prefix.slice(3) : prefix) : ip;
     const hash = await workerKeyedHash(env, SIGNUP_IP_KEY_LABEL, normalized);
     await env.DB.prepare(`
       insert into cloud_signup_ips (user_id, ip_hash, signed_up_at)
@@ -216,41 +219,68 @@ async function holdBurstUnverifiedAccounts(env: CloudDb, accounts: readonly stri
 }
 
 /**
+ * Finds the union of accounts belonging to any qualifying sliding window (`>= count` sign-ups
+ * within `windowMs`) that spans `anchorAt`, so delayed or out-of-order webhooks still catch every
+ * member (including middle accounts) of the burst.
+ */
+function qualifyingBurstMembers(
+  rows: ReadonlyArray<{ user_id: string; signed_up_at: number }>,
+  anchorAt: number,
+  windowMs: number,
+  threshold: number,
+): string[] {
+  const members = new Set<string>();
+  let end = 0;
+  for (let start = 0; start < rows.length; start += 1) {
+    const startAt = rows[start]!.signed_up_at;
+    if (startAt > anchorAt) break;
+    if (end < start) end = start;
+    while (end + 1 < rows.length && rows[end + 1]!.signed_up_at - startAt <= windowMs) end += 1;
+    const endAt = rows[end]!.signed_up_at;
+    if (endAt < anchorAt) continue;
+    if (end - start + 1 >= threshold) {
+      for (let i = start; i <= end; i += 1) members.add(rows[i]!.user_id);
+    }
+  }
+  return [...members];
+}
+
+/**
  * The owner's sign-up burst alert + automatic unverified hold (README, "ADE Cloud safety"): when
  * sign-ups from this hashed IP/prefix reach {@link SIGNUP_BURST_HOLD_COUNT} (3) in 15 minutes or
- * {@link SIGNUP_BURST_PER_IP_HOUR} (5) in 60 minutes, all unverified Free accounts in the burst
- * are durably held off DAEX Free Models and free credits until they verify a 30+ day GitHub account
- * (or add a card for Free Models / young GitHub). At {@link SIGNUP_BURST_PER_IP_HOUR} in 60 minutes,
- * one owner alert email goes out per hour. Never throws.
+ * {@link SIGNUP_BURST_PER_IP_HOUR} (5) in 60 minutes around `signedUpAt`, all unverified Free
+ * accounts in every qualifying window are durably held off DAEX Free Models and free credits until
+ * they verify a 30+ day GitHub account (or add a card for Free Models / young GitHub). At
+ * {@link SIGNUP_BURST_PER_IP_HOUR} in 60 minutes, one owner alert email goes out per hour. Never throws.
  */
 export async function alertSignupBurst(
   env: OwnerAlertEnv,
   userId: string,
   ipHash: string,
   now: number,
-  options: { skipEmail?: boolean } = {},
+  signedUpAt: number = now,
 ): Promise<void> {
   try {
-    const rows = await env.DB.prepare("select user_id, signed_up_at from cloud_signup_ips where ip_hash = ? and signed_up_at > ? order by signed_up_at")
-      .bind(ipHash, now - SIGNUP_BURST_WINDOW_MS).all<{ user_id: string; signed_up_at: number }>();
-    const hourAccounts = (rows.results ?? []).map((row) => row.user_id);
-    const rapidAccounts = (rows.results ?? []).filter((row) => row.signed_up_at > now - SIGNUP_BURST_HOLD_WINDOW_MS).map((row) => row.user_id);
-    const rapidBurst = rapidAccounts.length >= SIGNUP_BURST_HOLD_COUNT;
-    const hourBurst = hourAccounts.length >= SIGNUP_BURST_PER_IP_HOUR;
-    if (!rapidBurst && !hourBurst) return;
-    const accounts = hourBurst ? hourAccounts : rapidAccounts;
-    await holdBurstUnverifiedAccounts(env, accounts, now);
-    if (!hourBurst || options.skipEmail) return;
+    const rows = await env.DB.prepare(
+      "select user_id, signed_up_at from cloud_signup_ips where ip_hash = ? and signed_up_at >= ? and signed_up_at <= ? order by signed_up_at",
+    ).bind(ipHash, signedUpAt - SIGNUP_BURST_WINDOW_MS, signedUpAt + SIGNUP_BURST_WINDOW_MS).all<{ user_id: string; signed_up_at: number }>();
+    const list = rows.results ?? [];
+    const rapidAccounts = qualifyingBurstMembers(list, signedUpAt, SIGNUP_BURST_HOLD_WINDOW_MS, SIGNUP_BURST_HOLD_COUNT);
+    const hourAccounts = qualifyingBurstMembers(list, signedUpAt, SIGNUP_BURST_WINDOW_MS, SIGNUP_BURST_PER_IP_HOUR);
+    const heldAccounts = [...new Set([...rapidAccounts, ...hourAccounts])];
+    if (heldAccounts.length === 0) return;
+    await holdBurstUnverifiedAccounts(env, heldAccounts, now);
+    if (hourAccounts.length < SIGNUP_BURST_PER_IP_HOUR) return;
     const prefix = `signup_burst:${ipHash}:`;
     if (await alertedSince(env, prefix, now - SIGNUP_BURST_WINDOW_MS)) return;
     await sendOwnerAlert(env, {
       key: `${prefix}${Math.floor(now / SIGNUP_BURST_WINDOW_MS)}`,
       kind: "signup_burst",
       userId,
-      subject: `DAEX: ${accounts.length} sign-ups from one address in an hour`,
-      reason: `${accounts.length} accounts signed up from one IP address in the last hour (alarm at ${SIGNUP_BURST_PER_IP_HOUR}). Unverified Free accounts in this burst were automatically locked out of DAEX Free Models and free credits until they connect a 30-day GitHub account. The facts below are about the newest; block any of them with the same command and its id.${accounts.some((id) => id.startsWith(CLOUD_DELETED_ACCOUNT_PREFIX)) ? ` An id that starts with "${CLOUD_DELETED_ACCOUNT_PREFIX}" is an account deleted since: blocking it covers the GitHub account and cards it used.` : ""}`,
-      counts: { "Sign-ups in the last hour from this address": accounts.length },
-      more: accounts.slice(-20),
+      subject: `DAEX: ${hourAccounts.length} sign-ups from one address in an hour`,
+      reason: `${hourAccounts.length} accounts signed up from one IP address in the last hour (alarm at ${SIGNUP_BURST_PER_IP_HOUR}). Unverified Free accounts in this burst were automatically locked out of DAEX Free Models and free credits until they connect a 30-day GitHub account. The facts below are about the newest; block any of them with the same command and its id.${hourAccounts.some((id) => id.startsWith(CLOUD_DELETED_ACCOUNT_PREFIX)) ? ` An id that starts with "${CLOUD_DELETED_ACCOUNT_PREFIX}" is an account deleted since: blocking it covers the GitHub account and cards it used.` : ""}`,
+      counts: { "Sign-ups in the last hour from this address": hourAccounts.length },
+      more: hourAccounts.slice(-20),
       step: "signup_burst",
       abuse: true,
     }, now);

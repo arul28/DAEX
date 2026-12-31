@@ -1110,9 +1110,10 @@ Reopening clears missing and young GitHub holds on the next check.
     and lists its GitHub id and cards. `{githubUserId}`, `{cardFingerprint}`,
     or `{emailDomain}` blocks an identity or email domain alone (`blocked_email_domains`
     in `cloud_settings`, defaulting to `["dzapi.top"]`; sign-ups or email updates
-    from blocked domains or subdomains are auto-blocked by account and email hash
-    without auto-banning shared IPs, and skip welcome emails, promo codes, and
-    Gravity conversion reporting). It is safe to repeat.
+    from blocked domains or subdomains are auto-blocked by account without
+    auto-banning shared IPs or forcing per-request Clerk lookups, cancel any
+    active Stripe subscription on update, and skip welcome emails, promo codes,
+    and Gravity conversion reporting). It is safe to repeat.
   - `POST /cloud/owner/unblock` with the same keys gives back `allow-all` (or
     removes an `{emailDomain}` from `blocked_email_domains`); the
     computers stay stopped. An identity unblock never unblocks an account.

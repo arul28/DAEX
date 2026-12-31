@@ -38,8 +38,8 @@
 
 import { signOutRelayMachine, type RelayAccountPurgeEnv } from "./activityRelay";
 import { alertSignupBurst, recordSignupIp, signupClientIp, signupUserAgent } from "./cloud/abuseSignals";
+import { cancelAccountSubscription } from "./cloud/billing";
 import { emailDomainOf, forgetNotBlocked, isDomainBlocked, readBlockedEmailDomains } from "./cloud/blocks";
-import { workerKeyedHash } from "./cloud/freePlan";
 import { eraseAccountData, recordAccountErasure } from "./accountErasure";
 import type { GithubAppEnv } from "./githubApp/grants";
 import { revokeSessionGrants, type MachineGrantRevokeEnv } from "./machineGrants";
@@ -448,14 +448,22 @@ export async function handleSignupAnalyticsRequest(
           if (matched) {
             const domain = emailDomainOf(matched);
             const listedAs = updatedGone ? await deletedAccountKey(updatedUserId) : updatedUserId;
-            const emailHash = env.CLOUD_CHAT_MASTER_KEY?.trim()
-              ? await workerKeyedHash({ CLOUD_CHAT_MASTER_KEY: env.CLOUD_CHAT_MASTER_KEY } as CloudEnv, "ade-cloud-block-email-v1", matched)
-              : null;
+            const now = Date.now();
+            if (!updatedGone) {
+              const acct = await env.DB.prepare(
+                "select user_id, stripe_subscription_id, stripe_customer_id from cloud_accounts where user_id = ?",
+              ).bind(updatedUserId).first<{ user_id: string; stripe_subscription_id: string | null; stripe_customer_id: string | null }>();
+              if (acct && (acct.stripe_subscription_id || acct.stripe_customer_id)) {
+                await cancelAccountSubscription({ ...env, DB: env.DB } as CloudEnv, acct, now, "blocked_account");
+              }
+            }
+            // Leave `email_hash` null so automatic domain blocks never force per-request Clerk
+            // lookups in `identityBlocked` (domain blocks are enforced locally without Clerk API calls).
             await env.DB.prepare(`
               insert into cloud_blocks (user_id, reason, email_hash, ip_prefix_hash, created_at)
-              select ?1, ?2, ?3, null, ?4
+              select ?1, ?2, null, null, ?3
               where not exists (select 1 from cloud_blocks where user_id = ?1)
-            `).bind(listedAs, `blocked_email_domain:${domain}`, emailHash, Date.now()).run();
+            `).bind(listedAs, `blocked_email_domain:${domain}`, now).run();
             forgetNotBlocked(updatedUserId);
             logCloud("cloud.blocked_email_domain_update", { userId: updatedUserId, domain });
           }
@@ -523,14 +531,13 @@ export async function handleSignupAnalyticsRequest(
         if (matched) {
           blockedDomain = emailDomainOf(matched);
           const now = Date.now();
-          const emailHash = env.CLOUD_CHAT_MASTER_KEY?.trim()
-            ? await workerKeyedHash({ CLOUD_CHAT_MASTER_KEY: env.CLOUD_CHAT_MASTER_KEY } as CloudEnv, "ade-cloud-block-email-v1", matched)
-            : null;
+          // Leave `email_hash` and `ip_prefix_hash` null: domain blocks are enforced locally at
+          // zero Clerk API cost and must never auto-ban shared IPs or force per-request Clerk lookups.
           await env.DB.prepare(`
             insert into cloud_blocks (user_id, reason, email_hash, ip_prefix_hash, created_at)
-            select ?1, ?2, ?3, null, ?4
+            select ?1, ?2, null, null, ?3
             where not exists (select 1 from cloud_blocks where user_id = ?1)
-          `).bind(signedUpAs, `blocked_email_domain:${blockedDomain}`, emailHash, now).run();
+          `).bind(signedUpAs, `blocked_email_domain:${blockedDomain}`, now).run();
           forgetNotBlocked(userId);
           logCloud("cloud.blocked_email_domain_signup", { userId, domain: blockedDomain });
         }
@@ -558,9 +565,8 @@ export async function handleSignupAnalyticsRequest(
     // Worker's own: its address and user agent are not the person's. That sign-in records the person's own
     // address itself (`githubApp/accountAuthRoutes.ts`): recorded here, every such account would share one.
     const ipHash = madeHere ? null : await recordSignupIp({ DB: env.DB, CLOUD_CHAT_MASTER_KEY: env.CLOUD_CHAT_MASTER_KEY }, signedUpAs, rawSignupIp, createdAtMs);
-    // Always evaluate burst holds (even when this signup was on a blocked domain, so co-burst non-blocked
-    // accounts from the same IP are still held); suppress duplicate owner email for already-blocked domains.
-    if (ipHash) await alertSignupBurst({ ...env, DB: env.DB }, signedUpAs, ipHash, Date.now(), { skipEmail: blockedDomain != null });
+    // Always evaluate burst holds and deduplicated hourly owner alerts against the recorded signup time.
+    if (ipHash) await alertSignupBurst({ ...env, DB: env.DB }, signedUpAs, ipHash, Date.now(), createdAtMs);
     // The promo code an ad's link carried through this sign-up (`cloud/promoCodes.ts`). A refusal is an answer; only a
     // failed write asks Clerk to deliver again, after which every step above repeats safely.
     const signupCode = signupMetadata(payload.data).daex_signup_code;

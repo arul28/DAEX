@@ -334,12 +334,11 @@ describe("Free Models & Gravity Ads hardening", () => {
       }), harness.env as never);
     };
 
-    // 1. Default blocked domain (`dzapi.top`) is auto-blocked at `user.created` with email hash (no automatic shared IP ban) and skips welcome email.
+    // 1. Default blocked domain (`dzapi.top`) is auto-blocked at `user.created` without email_hash (avoiding per-request Clerk lookups) or automatic shared IP ban, and skips welcome email.
     const dzRes = await sendSignupWebhook("user_dz_bot_1", "abc@dzapi.top", "203.0.113.200");
     expect(dzRes.status).toBe(503); // No PostHog token configured, but block + DB steps ran before PostHog capture.
     const dzBlock = harness.row("select user_id, reason, email_hash, ip_prefix_hash from cloud_blocks where user_id = 'user_dz_bot_1'");
-    expect(dzBlock).toMatchObject({ user_id: "user_dz_bot_1", reason: "blocked_email_domain:dzapi.top", ip_prefix_hash: null });
-    expect(dzBlock.email_hash).toBeTruthy();
+    expect(dzBlock).toEqual({ user_id: "user_dz_bot_1", reason: "blocked_email_domain:dzapi.top", email_hash: null, ip_prefix_hash: null });
     expect(harness.rows("select * from welcome_emails where user_id = 'user_dz_bot_1'")).toEqual([]);
 
     // 2. Owner can dynamically block and unblock email domains via `/cloud/owner/block` and `/cloud/owner/unblock`, and `user.updated` catches post-signup domain changes.

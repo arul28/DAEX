@@ -111,24 +111,48 @@ export async function readBlockedEmailDomains(env: CloudDb): Promise<{ domains: 
   return { domains, explicit };
 }
 
-/** Adds or removes one blocked email domain in `cloud_settings` and clears the isolate cache. */
+/** Adds or removes one blocked email domain in `cloud_settings` using optimistic CAS so concurrent updates never clobber each other. */
 export async function setBlockedEmailDomain(env: CloudDb, rawDomain: string, blocked: boolean, now: number): Promise<{ domain: string; domains: string[]; changed: boolean } | null> {
   const domain = normalizeEmailDomain(rawDomain);
   if (!domain) return null;
-  blockedDomainsCache.delete(env.DB);
-  const current = await readBlockedEmailDomains(env);
-  const next = new Set(current.domains);
-  const had = next.has(domain);
-  if (blocked) next.add(domain);
-  else next.delete(domain);
-  const sorted = [...next].sort();
-  await env.DB.prepare(`
-    insert into cloud_settings (key, value, updated_at) values (?, ?, ?)
-    on conflict (key) do update set value = excluded.value, updated_at = excluded.updated_at
-  `).bind(BLOCKED_EMAIL_DOMAINS_KEY, JSON.stringify(sorted), now).run();
-  blockedDomainsCache.set(env.DB, { domains: new Set(sorted), explicit: true, until: now + NOT_BLOCKED_TTL_MS });
-  notBlockedUntil.clear();
-  return { domain, domains: sorted, changed: blocked ? !had : had };
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    blockedDomainsCache.delete(env.DB);
+    const existing = await env.DB.prepare("select value from cloud_settings where key = ?").bind(BLOCKED_EMAIL_DOMAINS_KEY).first<{ value: string }>();
+    let currentList: string[];
+    if (existing?.value != null) {
+      try {
+        const parsed = JSON.parse(existing.value) as unknown;
+        if (!Array.isArray(parsed)) throw new Error("not an array");
+        currentList = parsed.map(normalizeEmailDomain).filter((d): d is string => d !== null);
+      } catch (error) {
+        reportCloudFailure("cloud.blocked_email_domains_unreadable", { message: error instanceof Error ? error.message : "unknown" });
+        currentList = [...DEFAULT_BLOCKED_EMAIL_DOMAINS];
+      }
+    } else {
+      currentList = [...DEFAULT_BLOCKED_EMAIL_DOMAINS];
+    }
+    const next = new Set(currentList);
+    const had = next.has(domain);
+    if (blocked) next.add(domain);
+    else next.delete(domain);
+    const sorted = [...next].sort();
+    const serialized = JSON.stringify(sorted);
+    let written = false;
+    if (existing?.value == null) {
+      const inserted = await env.DB.prepare("insert or ignore into cloud_settings (key, value, updated_at) values (?, ?, ?)")
+        .bind(BLOCKED_EMAIL_DOMAINS_KEY, serialized, now).run();
+      written = (inserted.meta?.changes ?? 0) === 1;
+    } else {
+      const updated = await env.DB.prepare("update cloud_settings set value = ?, updated_at = ? where key = ? and value = ?")
+        .bind(serialized, now, BLOCKED_EMAIL_DOMAINS_KEY, existing.value).run();
+      written = (updated.meta?.changes ?? 0) === 1;
+    }
+    if (!written) continue;
+    blockedDomainsCache.set(env.DB, { domains: new Set(sorted), explicit: true, until: now + NOT_BLOCKED_TTL_MS });
+    notBlockedUntil.clear();
+    return { domain, domains: sorted, changed: blocked ? !had : had };
+  }
+  throw new Error("blocked_email_domains_concurrent_update");
 }
 
 export class BlockLookupUnavailable extends Error {
@@ -167,12 +191,23 @@ export async function blockEmailOf(env: CloudEnv, userId: string): Promise<{ has
 
 export const blockEmailHash = async (env: CloudEnv, userId: string): Promise<string | null> => (await blockEmailOf(env, userId)).hash;
 
-/** Checks the D1 Clerk account cache (`lane_share_clerk_cache`, populated by webhooks) for any blocked domain — zero Clerk API calls. */
+/**
+ * Checks the D1 Clerk account cache (`lane_share_clerk_cache`, populated by webhooks) for any
+ * blocked domain — zero Clerk API calls. Skips active paid subscribers so a runtime domain rule
+ * never traps a paying customer in a renewing subscription without canceling it first.
+ */
 async function cachedEmailDomainBlocked(env: CloudDb, userId: string, blocked: ReadonlySet<string>): Promise<boolean> {
   if (blocked.size === 0) return false;
   try {
-    const row = await env.DB.prepare("select verified_emails_json from lane_share_clerk_cache where user_id = ?")
-      .bind(userId).first<{ verified_emails_json: string | null }>();
+    const row = await env.DB.prepare(`
+      select c.verified_emails_json
+      from lane_share_clerk_cache c
+      where c.user_id = ?1
+        and not exists (
+          select 1 from cloud_accounts a
+          where a.user_id = ?1 and a.stripe_subscription_id is not null
+        )
+    `).bind(userId).first<{ verified_emails_json: string | null }>();
     if (!row?.verified_emails_json) return false;
     const parsed = JSON.parse(row.verified_emails_json) as unknown;
     return Array.isArray(parsed) && parsed.some((entry) => typeof entry === "string" && isDomainBlocked(emailDomainOf(entry), blocked));
