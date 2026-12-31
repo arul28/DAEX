@@ -653,7 +653,14 @@ import {
 } from "./services/projects/accountProjectSelector";
 import { createGithubRepoLookup, type GithubApiRequest } from "./services/projects/githubRepoLookup";
 import { createSavedGithubHeaderSweep } from "./services/github/savedGithubHeaderCleanup";
-import { FOLDER_PROBE_COMMAND, folderIsNotAnswering, readProjectFolderMarks, readProjectFolderStates } from "./services/projects/projectFolderPresence";
+import {
+  FOLDER_PROBE_COMMAND,
+  configureFolderProbeLogger,
+  folderIsNotAnswering,
+  readProjectFolderMarks,
+  readProjectFolderStates,
+  runFolderProbeBatch,
+} from "./services/projects/projectFolderPresence";
 import { isDevTestMachineHome, isDevTestMachineProcess } from "./services/sync/devTestMachine";
 import type { SyncProjectCatalogListOptions, SyncProjectCatalogProvider } from "./services/sync/syncHostService";
 import { createBrainHomeRegistry, describeOtherBrains, readLinuxThreadGroupId } from "./services/runtime/brainHomeRegistry";
@@ -36861,6 +36868,7 @@ async function runServe(
   installSyncFsCallTracker({ warn: (event, meta) => headlessProjectLogger.warn(event, meta) });
   const projectRootAccessMonitor = await import("./services/projects/projectRootAccessMonitor");
   projectRootAccessMonitor.configureProjectRootAccessMonitor({ logger: headlessProjectLogger });
+  configureFolderProbeLogger(headlessProjectLogger);
   // Started below for the machine brain only; the watchdog's five-minute sample drives it.
   let resourcePressureMonitor: { tick: () => Promise<void> } | null = null;
   // The open projects the simulators' low-memory pass reaches; set once the scope registry exists.
@@ -54456,11 +54464,10 @@ async function main(): Promise<void> {
       // refuses (the WorktreeCreate one) exits non-zero.
       process.exit(hookExitCode);
     }
-    // The standalone executable ignores Node's -e. Check just this folder
-    // in the isolated child, without opening a project or starting a brain.
+    // Standalone executables ignore Node's -e. Use the same private batch
+    // reader without opening a project or starting a brain.
     if (process.argv[2] === FOLDER_PROBE_COMMAND) {
-      const root = process.env.ADE_PROBE_FOLDER;
-      process.exitCode = root && (await fs.promises.stat(root).catch(() => null))?.isDirectory() ? 0 : 1;
+      await runFolderProbeBatch(fs.promises.stat);
       return;
     }
     // The proxy supervisor's synchronous health probe on the standalone runtime.

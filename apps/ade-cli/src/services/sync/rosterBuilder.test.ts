@@ -25,6 +25,7 @@ const tempRoots: string[] = [];
 
 afterEach(async () => {
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   while (tempRoots.length > 0) {
     const dir = tempRoots.pop();
     if (dir) await removeTestTree(dir);
@@ -184,6 +185,16 @@ describe("buildRosterSnapshot unbooted disk reads", () => {
     // Only previously visible work may survive a failure. An archived
     // session can still have a live runtime which reports activity.
     insertChats(dbPath, ["identity", "side"]);
+    vi.stubEnv("ADE_HOME", home);
+    vi.stubEnv("DAEX_CLOUD_INSTANCE_ID", "abcdefghij");
+    const { DatabaseSync } = loadNodeSqlite();
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec("update terminal_sessions set chat_session_id = id where id = 'recoverable'");
+      db.prepare("insert into lanes (id, name, lane_type, worktree_path, status) values ('cloud', 'Cloud', 'worktree', ?, 'active')").run(home);
+    } finally {
+      db.close();
+    }
     const eventBuffer = createEventBuffer();
     const listSessions = vi.fn(async () => [
       { sessionId: "recoverable", status: "active" as const, sidecarResolved: true as const },
@@ -191,9 +202,10 @@ describe("buildRosterSnapshot unbooted disk reads", () => {
       { sessionId: "side", status: "active" as const, sidecarResolved: true as const, sideChatParentSessionId: "recoverable" },
     ]);
     let awaitingInput = false;
+    let sourceLane = "lane-1";
     const runtime = { eventBuffer, agentChatService: {
       listSessions,
-      getRosterWorkInMemory: () => ({ laneId: "lane-1", awaitingInput, lastActivityAt: "2026-01-01T00:00:00Z" }),
+      getRosterWorkInMemory: () => ({ laneId: sourceLane, awaitingInput, lastActivityAt: "2026-01-01T00:00:00Z" }),
     } };
     const open = () => buildRosterSnapshot({
       projectRegistry: registry,
@@ -205,7 +217,11 @@ describe("buildRosterSnapshot unbooted disk reads", () => {
     await readProjectFolderStates([{ rootPath }], { fresh: true });
     asyncStats.mockClear();
     listSessions.mockClear();
-    expect(await open()).toMatchObject([{ booted: true, runningCount: 1, chats: [{ id: "recoverable", status: "running" }] }]);
+    expect(await open()).toMatchObject([{ booted: true, runningCount: 1,
+      chats: [{ id: "recoverable", chatSessionId: "recoverable", laneId: "cloud", status: "running" }] }]);
+    sourceLane = "cloud";
+    expect((await open())[0]?.chats).toEqual([]);
+    sourceLane = "lane-1";
     awaitingInput = true;
     expect(await open()).toMatchObject([{ runningCount: 0, attentionCount: 1, chats: [{ status: "awaiting" }] }]);
     eventBuffer.push({ timestamp: new Date().toISOString(), category: "runtime",
@@ -254,7 +270,14 @@ describe("buildRosterSnapshot unbooted disk reads", () => {
 
     // A blocked parent probe leaves the local drive reachable via a real
     // child. Only the mocked parent sees the synthetic drive.
-    const local = { rootPath: os.tmpdir() };
+    const local = { rootPath: fs.mkdtempSync(path.join(os.tmpdir(), "ade-roster-batch-")) };
+    tempRoots.push(local.rootPath);
+    const folders = Array.from({ length: 12 }, (_, i) => {
+      const rootPath = path.join(local.rootPath, "project " + i);
+      fs.mkdirSync(rootPath);
+      return { rootPath };
+    });
+    folders.push({ rootPath: path.join(local.rootPath, "missing") });
     const remote = process.platform === "win32" && local.rootPath.toUpperCase().startsWith("Q:")
       ? { rootPath: "R:\\offline" } : stalled[0];
     let unblock!: () => void;
@@ -265,9 +288,10 @@ describe("buildRosterSnapshot unbooted disk reads", () => {
     });
     const hanging = readProjectFolderStates([remote], { fresh: true });
     try {
-      const checkLocal = () => readProjectFolderStates([local], { fresh: true, budgetMs: 3_000 });
-      expect(await Promise.all([checkLocal(), checkLocal()])).toEqual([["present"], ["present"]]);
-      expect(await checkLocal()).toEqual(["present"]);
+      const checkLocal = () => readProjectFolderStates(folders, { fresh: true, budgetMs: 3_000 });
+      const expected = [...Array(12).fill("present"), "unknown"];
+      expect(await Promise.all([checkLocal(), checkLocal()])).toEqual([expected, expected]);
+      expect(await checkLocal()).toEqual(expected);
       expect(fs.promises.stat).toHaveBeenCalledTimes(1);
     } finally {
       unblock();

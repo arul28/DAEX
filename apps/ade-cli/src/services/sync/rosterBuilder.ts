@@ -1413,7 +1413,7 @@ type LiveVisibility = {
   service?: RosterAgentChatService;
   revision: number;
   project?: SyncRosterProject;
-  eligible: Set<string>;
+  sourceLanes: Map<string, string>;
 };
 const liveVisibility = new WeakMap<RosterBootedScope["runtime"], LiveVisibility>();
 
@@ -1421,17 +1421,17 @@ function trackVisibility(runtime: RosterBootedScope["runtime"]): LiveVisibility 
   if (!runtime.eventBuffer || !runtime.agentChatService?.getRosterWorkInMemory) return;
   const existing = liveVisibility.get(runtime);
   if (existing) return existing;
-  const state: LiveVisibility = { revision: 0, eligible: new Set() };
+  const state: LiveVisibility = { revision: 0, sourceLanes: new Map() };
   runtime.eventBuffer.subscribe(({ category, payload }) => {
     if (category !== "runtime") return;
     if (payload.type === "terminal_session_changed") {
       const id = (payload.event as { sessionId?: string } | undefined)?.sessionId;
-      if (!id || id === SESSIONS_INVALIDATED_SESSION_ID) state.eligible.clear();
-      else state.eligible.delete(id);
+      if (!id || id === SESSIONS_INVALIDATED_SESSION_ID) state.sourceLanes.clear();
+      else state.sourceLanes.delete(id);
     } else if (payload.type === "lane_lifecycle_event" || payload.type === "lane_delete_event") {
-      state.eligible.clear();
+      state.sourceLanes.clear();
     } else return;
-    if (!state.eligible.size) state.project = undefined;
+    if (!state.sourceLanes.size) state.project = undefined;
     state.revision++;
   });
   liveVisibility.set(runtime, state);
@@ -1449,13 +1449,14 @@ function reportLiveWork(
     || previous.githubRepoId !== project.githubRepoId) return project;
   const lanes = new Set<string>();
   for (const chat of previous.chats) {
-    if (!state.eligible.has(chat.id)) continue;
+    const sourceLane = state.sourceLanes.get(chat.id);
+    if (!sourceLane) continue;
     const work = service.getRosterWorkInMemory(chat.id);
-    if (!work || work.laneId !== chat.laneId) continue;
+    if (!work || work.laneId !== sourceLane) continue;
     lanes.add(chat.laneId);
-    const { id, laneId, title, toolType, snoozedAt, snoozedUntil, spawnKind, orchestrationParentSessionId } = chat;
+    const { id, laneId, chatSessionId, title, toolType, snoozedAt, snoozedUntil, spawnKind, orchestrationParentSessionId } = chat;
     project.chats.push(withoutNullFields({
-      id, laneId, title, toolType, snoozedAt, snoozedUntil, spawnKind, orchestrationParentSessionId,
+      id, laneId, chatSessionId, title, toolType, snoozedAt, snoozedUntil, spawnKind, orchestrationParentSessionId,
       status: work.awaitingInput ? "awaiting" as const : "running" as const,
       awaitingInput: work.awaitingInput, lastActivityAt: work.lastActivityAt,
     }));
@@ -1610,6 +1611,7 @@ async function buildRosterProject(
   const ownLanes = mainCheckout ? disk.lanes.filter((lane) => (lane.lane_type ?? "").trim() !== "primary") : [];
   const listedLaneId = (laneId: string) => (ownLanes.length === 1 && visibleLaneIds.has(ownLanes[0]!.id) && laneId === mainCheckout?.id ? ownLanes[0]!.id : laneId);
 
+  const sourceLanes = new Map<string, string>();
   const chats: RosterChat[] = [];
   let runningCount = 0;
   let attentionCount = 0;
@@ -1758,6 +1760,11 @@ async function buildRosterProject(
     const limit = (restingPrWatch || (status === "failed" && live?.activePrWatch)) ? live?.usageLimitResume : null;
     const workGroup = parseSessionWorkGroupJson(row.work_group_json);
     const lead = parseSessionLeadConfigJson(row.lead_json);
+    // A main-checkout chat may be displayed under a different Cloud lane.
+    // Compare live work with the source lane, keeping the published placement.
+    if (visibility && live?.sidecarResolved && !normalizedParentSessionId(row) && isRosterTopLevelToolType(row.tool_type)) {
+      sourceLanes.set(row.id, row.lane_id);
+    }
     chats.push(withoutNullFields({
       id: row.id,
       laneId: listedLaneId(row.lane_id),
@@ -1840,8 +1847,7 @@ async function buildRosterProject(
     if (visibility && visibility.revision === revision) {
       visibility.service = service ?? undefined;
       visibility.project = result;
-      visibility.eligible = new Set(chats.filter((chat) => liveBySessionId.get(chat.id)?.sidecarResolved === true
-        && !chat.chatSessionId && isRosterTopLevelToolType(chat.toolType)).map((chat) => chat.id));
+      visibility.sourceLanes = sourceLanes;
     }
     return result;
   }

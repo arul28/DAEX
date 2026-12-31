@@ -187,80 +187,190 @@ function answerWithin(entry: PresenceEntry, budgetMs: number): ProjectFolderStat
   return entry.state;
 }
 
-// When the libuv probe stalls, check other volumes in disposable
-// processes. Only a positive answer is usable: never prune on a child failure.
+// Node runs this same self-contained function with -e. Only indexes and
+// error codes travel back. A child can confirm presence, never deletion.
 export const FOLDER_PROBE_COMMAND = "__ade-folder-probe";
 
-function isolatedFolderProbe(rootPath: string): Promise<ProjectFolderState> {
+export async function runFolderProbeBatch(stat: typeof fs.promises.stat): Promise<void> {
+  try {
+    let input = "";
+    for await (const chunk of process.stdin.setEncoding("utf8")) {
+      input += chunk;
+      if (input.length > 1024 * 1024) throw new Error("Oversize folder batch");
+    }
+    const roots: unknown = JSON.parse(input);
+    if (!Array.isArray(roots) || roots.length > 512 || !roots.every((root) => typeof root === "string")) {
+      throw new Error("Invalid folder batch");
+    }
+    await Promise.all(roots.map(async (root, index) => {
+      let result = "unknown";
+      try {
+        if ((await stat(root)).isDirectory()) result = "present";
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code !== "ENOENT" && code !== "ENOTDIR") result = code ?? "error";
+      }
+      // Flush individual answers even when a sibling hangs or the CLI exits.
+      await new Promise<void>((resolve, reject) => {
+        process.stdout.write(index + " " + result + "\n", (error) => error ? reject(error) : resolve());
+      });
+    }));
+  } catch {
+    // The parent reports failure. Never print input or a path-bearing error.
+    process.exitCode = 1;
+  }
+}
+
+type ProbeLogger = { warn(event: string, meta: Record<string, unknown>): void };
+let probeLogger: ProbeLogger | undefined;
+export function configureFolderProbeLogger(logger: ProbeLogger): void {
+  probeLogger = logger;
+}
+
+const nextWarning = new Map<string, number>();
+function warnProbe(stage: "spawn" | "stat" | "child", code?: string): void {
+  const now = Date.now();
+  if (!probeLogger || now < (nextWarning.get(stage) ?? 0)) return;
+  nextWarning.set(stage, now + 60_000);
+  const reason = code && ["ENOENT", "EACCES", "EPERM", "EIO", "EAGAIN", "EMFILE", "ENFILE", "ENOMEM", "ETIMEDOUT"].includes(code)
+    ? code : "other";
+  probeLogger.warn("project_folder.probe_failed", { stage, reason });
+}
+
+type PendingProbe = {
+  root: string;
+  volume: string;
+  group: string;
+  ready: boolean;
+  take(): void;
+  resolve(state: ProjectFolderState): void;
+};
+
+async function isolatedFolderProbes(batch: PendingProbe[]): Promise<void> {
   const args = isEmbeddedAdeRuntime()
     ? [FOLDER_PROBE_COMMAND]
-    : ["-e", "process.exitCode = require('node:fs').statSync(process.env.ADE_PROBE_FOLDER, {throwIfNoEntry:false})?.isDirectory() ? 0 : 1"];
-  return new Promise<ProjectFolderState>((resolve) => {
-    const child = spawnOffThread(process.execPath, args, {
-      envPatch: { ELECTRON_RUN_AS_NODE: "1", NODE_OPTIONS: undefined, ADE_PROBE_FOLDER: rootPath },
-    });
-    // Keep the slot through actual exit even after the caller's deadline.
-    // A late positive answer is useful on the next list, especially on Windows.
-    const timer = setTimeout(() => child.kill("SIGKILL"), 1_500);
-    const finish = (code: number | null) => {
-      clearTimeout(timer);
-      resolve(code === 0 ? "present" : "unknown");
-    };
-    child.once("close", finish);
-    child.once("error", () => finish(null));
-  });
-}
-
-// Never abandon a stat that still holds a libuv worker. Use one of the
-// default four so two root monitors can stall and leave one worker free.
-let pooledVolume: string | null = null;
-const waitingProbes = new Set<() => void>();
-const isolatedVolumes = new Set<string>();
-type ProbeSlot = "pool" | "isolated";
-
-function acquireProbe(volume: string): Promise<ProbeSlot | null> {
-  return new Promise((resolve) => {
-    let allowIsolation = false;
-    const admit = (slot: ProbeSlot | null) => {
-      waitingProbes.delete(tryStart);
-      clearTimeout(slow);
-      clearTimeout(expiry);
-      if (slot === "pool") pooledVolume = volume;
-      if (slot === "isolated") isolatedVolumes.add(volume);
-      resolve(slot);
-    };
-    const tryStart = () => {
-      if (pooledVolume === volume || isolatedVolumes.has(volume)) return;
-      if (pooledVolume === null) admit("pool");
-      else if (allowIsolation && isolatedVolumes.size < 2) admit("isolated");
-    };
-    const slow = setTimeout(() => {
-      allowIsolation = true;
-      tryStart();
-    }, FOLDER_ANSWER_MS);
-    const expiry = setTimeout(() => admit(null), FOLDER_CHECK_BUDGET_MS);
-    waitingProbes.add(tryStart);
-    tryStart();
-  });
-}
-
-async function probeFolder(rootPath: string): Promise<ProjectFolderState> {
-  const volume = pathKey(volumeOf(rootPath));
-  const slot = await acquireProbe(volume);
-  if (!slot) return "unknown";
+    : ["-e", "(" + runFolderProbeBatch.toString() + ")(require('node:fs').promises.stat)"];
   try {
-    if (slot === "isolated") return await isolatedFolderProbe(rootPath);
-    return (await fs.promises.stat(rootPath)).isDirectory() ? "present" : "gone";
+    const child = spawnOffThread(process.execPath, args, {
+      envPatch: {
+        ELECTRON_RUN_AS_NODE: "1", NODE_OPTIONS: undefined,
+        ADE_CLI_NO_DELEGATE: "1", DAEX_CLI_NO_DELEGATE: "1",
+      },
+    });
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(() => child.kill("SIGKILL"), 1_500);
+      let pending = "";
+      child.stdout.on("data", (chunk: Buffer) => {
+        const lines = (pending + chunk.toString("utf8")).split("\n");
+        pending = lines.pop() ?? "";
+        for (const line of lines) {
+          const match = /^(\d+) (\w+)$/.exec(line);
+          if (!match) continue;
+          const probe = batch[Number(match[1])];
+          if (!probe) continue;
+          if (match[2] !== "present" && match[2] !== "unknown") warnProbe("stat", match[2]);
+          probe.resolve(match[2] === "present" ? "present" : "unknown");
+        }
+      });
+      child.once("error", (error: NodeJS.ErrnoException) => {
+        clearTimeout(timer);
+        warnProbe("spawn", error.code);
+        resolve();
+      });
+      child.once("close", (code: number | null) => {
+        clearTimeout(timer);
+        if (code !== 0) warnProbe("child", code === null ? "ETIMEDOUT" : undefined);
+        resolve();
+      });
+      child.stdin.end(JSON.stringify(batch.map((probe) => probe.root)));
+    });
   } catch (error) {
-    return slot === "pool" && isMissing(error as NodeJS.ErrnoException) ? await absentFolderState(rootPath) : "unknown";
+    warnProbe("spawn", (error as NodeJS.ErrnoException).code);
   } finally {
-    if (slot === "isolated") isolatedVolumes.delete(volume);
-    else pooledVolume = null;
-    for (const start of waitingProbes) {
-      start();
-      if (pooledVolume !== null && isolatedVolumes.size >= 2) break;
+    for (const probe of batch) probe.resolve("unknown");
+  }
+}
+
+// Reserve one parent worker even if two root monitors stall. Keep each
+// volume reserved until its OS request or child actually finishes.
+const waitingProbes = new Set<PendingProbe>();
+const busyVolumes = new Set<string>();
+let poolBusy = false;
+let children = 0;
+
+async function pooledProbe(root: string): Promise<ProjectFolderState> {
+  try {
+    return (await fs.promises.stat(root)).isDirectory() ? "present" : "gone";
+  } catch (error) {
+    if (isMissing(error as NodeJS.ErrnoException)) return absentFolderState(root);
+    warnProbe("stat", (error as NodeJS.ErrnoException).code);
+    return "unknown";
+  }
+}
+
+function dispatchProbes(): void {
+  for (const first of waitingProbes) {
+    if (poolBusy && children >= 2) break;
+    if (busyVolumes.has(first.volume)) continue;
+    if (!poolBusy) {
+      first.take();
+      poolBusy = true;
+      busyVolumes.add(first.volume);
+      void pooledProbe(first.root).then(first.resolve).finally(() => {
+        busyVolumes.delete(first.volume);
+        poolBusy = false;
+        dispatchProbes();
+      });
+    } else if (first.ready) {
+      // Take siblings together before their individual timers fire. One
+      // process per folder would exhaust the deadline on healthy drives.
+      const batch: PendingProbe[] = [];
+      let size = 2;
+      for (const probe of waitingProbes) {
+        if (probe.group !== first.group || busyVolumes.has(probe.volume)) continue;
+        size += JSON.stringify(probe.root).length + 1;
+        if (size > 1024 * 1024 || batch.length >= 512) break;
+        probe.take();
+        batch.push(probe);
+      }
+      if (!batch.length) continue;
+      children++;
+      for (const probe of batch) busyVolumes.add(probe.volume);
+      void isolatedFolderProbes(batch).finally(() => {
+        for (const probe of batch) busyVolumes.delete(probe.volume);
+        children--;
+        dispatchProbes();
+      });
     }
   }
+}
+
+function probeFolder(root: string): Promise<ProjectFolderState> {
+  const device = volumeOf(root);
+  const volume = pathKey(device);
+  // For ordinary Unix paths volumeOf returns the path itself. They can
+  // share an overflow process without changing their admission keys.
+  const group = process.platform !== "win32" && device === root && !volumeRoots(root).length ? "" : volume;
+  return new Promise((resolve) => {
+    const probe: PendingProbe = {
+      root, volume, group, resolve, ready: false,
+      take() {
+        waitingProbes.delete(probe);
+        clearTimeout(slow);
+        clearTimeout(expiry);
+      },
+    };
+    const slow = setTimeout(() => {
+      probe.ready = true;
+      dispatchProbes();
+    }, FOLDER_ANSWER_MS);
+    const expiry = setTimeout(() => {
+      probe.take();
+      resolve("unknown");
+    }, FOLDER_CHECK_BUDGET_MS);
+    waitingProbes.add(probe);
+    dispatchProbes();
+  });
 }
 
 function startCheck(rootPath: string): PresenceEntry {
