@@ -4435,6 +4435,7 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
     if (instanceRoute) {
       if (instanceRoute.action === "sign-ins") {
         if (!CLOUD_INSTANCE_ID.test(instanceRoute.instanceId)) return notFound();
+        if (!await takeRequest(env, caller.userId, request.method === "GET" ? "instance_read" : "instance_action", now)) return tooManyRequests();
         const computer = await ownedComputer(env, caller.userId, instanceRoute.instanceId);
         if (!computer) return notFound();
         // A status poll (`GET`) reads without waking or cancelling idle cleanup; only `POST` starts/submits sign-in.

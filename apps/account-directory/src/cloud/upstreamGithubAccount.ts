@@ -52,14 +52,11 @@ export async function routeUpstreamGithub(
       const read = await readSignIn(rt, userId, url.searchParams.get("id") ?? "", now);
       return read ? json({ status: read.status, denied: read.resultCode === "denied" } satisfies CloudUpstreamGithubSignIn) : fail("not_found", "That sign-in is not there any more.", 404);
     }
-    case `DELETE ${CLOUD_PATHS.upstreamGithub}`: {
-      const response = await handleDisconnect(rt, userId, now);
-      if (response.ok) {
-        // A GitHub page that is still open does not connect the account again. The sweep deletes a token that one holds.
+    case `DELETE ${CLOUD_PATHS.upstreamGithub}`:
+      return handleDisconnect(rt, userId, now, async () => {
+        // Rate-limited first in handleDisconnect; expire pending sign-ins before removing the grant so an open confirm page cannot restore it.
         await env.DB.prepare(`update ${rt.app.signIns} set status = 'expired', confirm_hash = null where user_id = ? and status in ('pending', 'confirming')`).bind(userId).run();
-      }
-      return response;
-    }
+      });
     case `POST ${CLOUD_PATHS.upstreamGithubToken}`: {
       if (request.headers.has("origin")) return fail("origin_not_allowed", "Only a computer can ask for this.", 403);
       if (!await takeRequest(env, userId, "upstream_reads", now)) return tooManyRequests();
