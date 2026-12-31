@@ -377,7 +377,7 @@ export async function handleLinearWebhook(request: Request, env: RelayEnv, ctx?:
     return json({ ok: false, error: "stale webhook timestamp" }, { status: 401 });
   }
 
-  const eventType = request.headers.get("linear-event")?.trim() || readString(payload, "type");
+  const eventType = readString(payload, "type") || request.headers.get("linear-event")?.trim();
   const action = readString(payload, "action");
   if (!eventType || !action) {
     return json({ ok: false, error: "event type and action are required" }, { status: 400 });
@@ -408,12 +408,14 @@ export async function handleLinearWebhook(request: Request, env: RelayEnv, ctx?:
   let agentRoute: Awaited<ReturnType<typeof routeLinearAgentSessionEvent>> | null = null;
   try {
     const existing = await env.DB
-      .prepare("select event_id from linear_events where org_id = ? and event_id = ? limit 1")
+      .prepare("select body from linear_events where org_id = ? and event_id = ? limit 1")
       .bind(organizationId, eventId)
-      .first<{ event_id: string }>();
+      .first<{ body: string }>();
     if (existing) {
-      persistedUnregistered = true;
-      if (unregisteredAppKey) recordUnregisteredAppBody(unregisteredAppKey, Date.now());
+      if (unregisteredAppKey && existing.body === rawBody) {
+        persistedUnregistered = true;
+        recordUnregisteredAppBody(unregisteredAppKey, Date.now());
+      }
       return json({ ok: true, duplicate: true, eventId });
     }
 
@@ -426,7 +428,7 @@ export async function handleLinearWebhook(request: Request, env: RelayEnv, ctx?:
     agentRoute = eventType === "AgentSessionEvent"
       ? await routeLinearAgentSessionEvent(env, organizationId, action, payload, receivedAt)
       : null;
-    await env.DB
+    const inserted = await env.DB
       .prepare(`
         insert or ignore into linear_events(org_id, event_id, event_type, action, received_at, body, account_id, routed_account_id)
         values (?, ?, ?, ?, ?, ?,
@@ -446,8 +448,22 @@ export async function handleLinearWebhook(request: Request, env: RelayEnv, ctx?:
         agentRoute?.routed ? agentRoute.accountId : null,
       )
       .run();
-    persistedUnregistered = true;
-    if (unregisteredAppKey) recordUnregisteredAppBody(unregisteredAppKey, Date.now());
+    if (unregisteredAppKey) {
+      const insertedChanges = (inserted as { meta?: { changes?: number } } | null)?.meta?.changes;
+      if (insertedChanges === undefined || insertedChanges > 0) {
+        persistedUnregistered = true;
+        recordUnregisteredAppBody(unregisteredAppKey, Date.now());
+      } else {
+        const stored = await env.DB
+          .prepare("select body from linear_events where org_id = ? and event_id = ? limit 1")
+          .bind(organizationId, eventId)
+          .first<{ body: string }>();
+        if (stored?.body === rawBody) {
+          persistedUnregistered = true;
+          recordUnregisteredAppBody(unregisteredAppKey, Date.now());
+        }
+      }
+    }
   } finally {
     if (unregisteredAppKey) {
       inFlightUnregisteredAppBodies.delete(unregisteredAppKey);

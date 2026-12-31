@@ -410,7 +410,8 @@ const MAX_TRACKED_CLAIM_IPS = 4_096;
 const MAX_TRACKED_MCP_MISS_TARGETS = 128;
 const KNOWN_MCP_ACCOUNT_TTL_MS = 15 * 60_000;
 const claimRateByIp = new Map<string, { windowStart: number; count: number }>();
-const publicRouteRateByKey = new Map<string, { windowStart: number; count: number }>();
+const aggregateRouteRateByIp = new Map<string, { windowStart: number; count: number }>();
+const targetRouteRateByKey = new Map<string, { windowStart: number; count: number }>();
 const mcpNotFoundByIp = new Map<string, { windowStart: number; targets: Set<string> }>();
 const knownMcpAccounts = new Map<string, number>();
 
@@ -454,23 +455,26 @@ function sweepExpiredEntries<T extends { windowStart: number }>(map: Map<string,
 /** Test hook: clear in-isolate `/claim` and public-route rate-limit buckets. */
 export function resetTunnelClaimRateLimitsForTests(): void {
   claimRateByIp.clear();
-  publicRouteRateByKey.clear();
+  aggregateRouteRateByIp.clear();
+  targetRouteRateByKey.clear();
   mcpNotFoundByIp.clear();
   knownMcpAccounts.clear();
 }
 
 function isKnownMcpAccount(accountKey: string, now = Date.now()): boolean {
-  const exp = knownMcpAccounts.get(accountKey);
+  const canonical = accountKey.toLowerCase();
+  const exp = knownMcpAccounts.get(canonical);
   if (exp == null) return false;
   if (now >= exp) {
-    knownMcpAccounts.delete(accountKey);
+    knownMcpAccounts.delete(canonical);
     return false;
   }
   return true;
 }
 
 function markKnownMcpAccount(accountKey: string, now = Date.now()): void {
-  if (knownMcpAccounts.has(accountKey)) knownMcpAccounts.delete(accountKey);
+  const canonical = accountKey.toLowerCase();
+  if (knownMcpAccounts.has(canonical)) knownMcpAccounts.delete(canonical);
   if (knownMcpAccounts.size >= MAX_CACHED_ENDPOINTS) {
     for (const [k, exp] of knownMcpAccounts) {
       if (now >= exp) knownMcpAccounts.delete(k);
@@ -480,7 +484,7 @@ function markKnownMcpAccount(accountKey: string, now = Date.now()): void {
       if (!oldest.done) knownMcpAccounts.delete(oldest.value);
     }
   }
-  knownMcpAccounts.set(accountKey, now + KNOWN_MCP_ACCOUNT_TTL_MS);
+  knownMcpAccounts.set(canonical, now + KNOWN_MCP_ACCOUNT_TTL_MS);
 }
 
 function admitBucketKey(
@@ -516,8 +520,10 @@ function admitPublicRouteByIp(
   const rawIp = request.headers.get("cf-connecting-ip")?.trim();
   if (!rawIp) return true;
   const ip = normalizeQuotaIp(rawIp);
-  const key = targetKey ? `${bucket}:${ip}:${targetKey}` : `${bucket}:${ip}`;
-  return admitBucketKey(publicRouteRateByKey, key, limit);
+  if (targetKey) {
+    return admitBucketKey(targetRouteRateByKey, `${bucket}:${ip}:${targetKey.toLowerCase()}`, limit);
+  }
+  return admitBucketKey(aggregateRouteRateByIp, `${bucket}:${ip}`, limit);
 }
 
 function isMcpNotFoundThrottled(request: Request, now = Date.now()): boolean {
@@ -551,7 +557,7 @@ function noteMcpNotFound(request: Request, targetKey: string, now = Date.now()):
     mcpNotFoundByIp.set(ip, entry);
   }
   if (entry.targets.size < MAX_TRACKED_MCP_MISS_TARGETS) {
-    entry.targets.add(targetKey);
+    entry.targets.add(targetKey.toLowerCase());
   }
 }
 
@@ -667,11 +673,14 @@ async function routeRequest(request: Request, env: TunnelRelayEnv, ctx?: WaitUnt
     }
     const response = await handleAccountMcp(request, env, route.accountKey, ctx);
     if (response.status === 404) noteMcpNotFound(request, `a:${route.accountKey}`);
-    else markKnownMcpAccount(route.accountKey);
+    else if (response.status !== 400 && response.status !== 405 && response.status !== 413) {
+      markKnownMcpAccount(route.accountKey);
+    }
     return response;
   }
   if (route.kind === "mcp") {
-    const knownEndpoint = endpointCache.has(route.machineKey);
+    const canonicalKey = route.machineKey.toLowerCase();
+    const knownEndpoint = endpointCache.has(canonicalKey) || endpointCache.has(route.machineKey);
     if (
       (!knownEndpoint && isMcpNotFoundThrottled(request))
       || !admitPublicRouteByIp(request, "mcp", PUBLIC_MCP_TARGET_RATE_LIMIT_PER_MIN, route.machineKey)

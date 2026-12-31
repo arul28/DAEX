@@ -962,9 +962,8 @@ async function handleDeviceToken(
     & Pick<DeviceAuthorizationRequestOptions, "mintPairingGrant" | "escrowGrant" | "revokeEarlySessionGrant">,
 ): Promise<Response> {
   if (request.method !== "POST") return new Response("method not allowed", { status: 405 });
-  const now = options.now();
   // Gate token polling in-isolate (zero D1 writes on polling or invalid-code floods).
-  if (!admitDeviceInIsolateByIp(request, "token", DEVICE_TOKEN_RATE_LIMIT_MAX_ATTEMPTS, now)) {
+  if (!admitDeviceInIsolateByIp(request, "token", DEVICE_TOKEN_RATE_LIMIT_MAX_ATTEMPTS, options.now())) {
     return json(
       { error: "rate_limited", error_description: "Too many device token requests. Try again shortly." },
       { status: 429, headers: { "retry-after": String(DEVICE_RATE_LIMIT_WINDOW_MS / 1000) } },
@@ -983,6 +982,7 @@ async function handleDeviceToken(
     return json({ error: "invalid_grant" }, { status: 401 });
   }
 
+  const now = options.now();
   if (isDeviceAuthorizationExpired(row, now)) {
     await env.DB.prepare(`
       update device_authorizations
