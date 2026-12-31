@@ -1369,7 +1369,7 @@ async function newPhoneRefusal(env: CloudEnv, context: PhoneContext, now: number
   if (env.CLOUD_PHONES_PAUSED?.trim() === "1") return { reason: "paused", answer: fail("phone_paused", "New DAEX Cloud iPhones are paused for a moment. Try again soon.", 503) };
   if (await freeGateClosed(env, context.account)) {
     if (context.account.free_github_hold != null && (context.account.free_github_hold === "github_used" || await isUnverifiedFreeAccount(env, context.account))) {
-      const hold = await freePlanGithubOf(env, context.account);
+      const hold = await freePlanGithubOf(env, context.account, "phone");
       return { reason: "free_github_hold", answer: fail("free_github_hold", hold.sentence ?? "This account's free plan is on hold.", 403) };
     }
     return { reason: "github_required", answer: fail("github_required", "Connect GitHub or add a card to start a cloud iPhone.", 403) };
@@ -1381,7 +1381,7 @@ async function newPhoneRefusal(env: CloudEnv, context: PhoneContext, now: number
   if (credits) {
     if (accountRules(context.account) === "free" && context.account.free_github_hold != null
         && (context.account.free_github_hold === "github_used" || await isUnverifiedFreeAccount(env, context.account))) {
-      const hold = await freePlanGithubOf(env, context.account);
+      const hold = await freePlanGithubOf(env, context.account, "phone");
       return { reason: "free_github_hold", answer: fail("free_github_hold", hold.sentence ?? "This account's free plan is on hold.", 403) };
     }
     return { reason: credits.code, answer: fail(credits.code, credits.message, 402, { minutes: minutesOf(context.usage) }) };
@@ -2886,7 +2886,7 @@ async function deviceBuildAllowance(
       return { refusal: fail("free_plan_refused", CLOUD_NO_FREE_PLAN_WAY_OUT.trim(), 403) };
     }
     if (account.free_github_hold != null && (account.free_github_hold === "github_used" || await isUnverifiedFreeAccount(env, account))) {
-      const hold = await freePlanGithubOf(env, account);
+      const hold = await freePlanGithubOf(env, account, "build");
       return { refusal: fail("free_github_hold", hold.sentence ?? "This account's free plan is on hold.", 403) };
     }
     // Zero-credit device builds (`build.release` / `build.unsigned_ipa`) always require GitHub or a card on Free,

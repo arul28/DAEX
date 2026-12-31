@@ -4,7 +4,7 @@ import type { CloudBackupFailurePhase, CloudRestoreResult, CloudFreeModelsErrorC
 import { isDeletedAccountKey } from "./deletedAccount";
 import type { GithubAppClientKind, GithubAppClientReturnStatus, GithubAppConnectMode, GithubAppSetupAction } from "../githubApp/contract";
 import { readClerkUser } from "./email";
-import { admitThrottledReport, logCloud, reportOutage, sendCloudFailure, type CloudDb, type CloudEnv } from "./store";
+import { admitThrottledReport, logCloud, registerRateLimitTelemetry, reportOutage, sendCloudFailure, type CloudDb, type CloudEnv } from "./store";
 
 /**
  * ADE Cloud's server-side product analytics (docs/logging.md, "ADE Cloud
@@ -139,6 +139,9 @@ async function sendAccountEvent(
 let runtimeWaitUntil: CloudWaitUntil;
 export function holdAnalyticsWith(waitUntil: NonNullable<CloudWaitUntil>): void {
   runtimeWaitUntil = waitUntil;
+  registerRateLimitTelemetry((env, userId, bucket, now) => {
+    captureCloudSafety(env as AnalyticsEnv, undefined, userId === "*" ? null : userId, "bucket_rate_limited", bucket, now, { bucket });
+  });
 }
 
 function hold(waitUntil: CloudWaitUntil, work: Promise<void>): void {
@@ -655,13 +658,28 @@ export type CloudSafetyStep =
   | "blocked" | "unblocked" | "card_reused" | "blocked_returned"
   | "rate_limited" | "creates_paused" | "signup_burst" | "small_cloud_look" | "ad_cloud_request" | "ad_cloud_network"
   | "unverified_backstop_warn" | "unverified_backstop_tripped"
-  | "free_github_gate_admitted" | "unverified_ip_rate_limited";
+  | "free_github_gate_admitted" | "unverified_ip_rate_limited"
+  | "burst_hold" | "blocked_email_domain" | "blocked_route_hit"
+  | "scripted_ad_scraper" | "synthetic_chat_cap" | "bucket_rate_limited"
+  | "zero_fill_cooldown" | "zero_fill_sustained_pause" | "zero_fill_recovered"
+  | "fallback_spend_warn" | "fallback_hard_cap";
+
+export type CloudSafetyOperation =
+  | "hosted_create" | "cloud_create" | "free_model_turn"
+  | "cloud_launch" | "cloud" | "automation" | "phone_build"
+  | "account_projects" | "git_proxy" | "voice" | "surveys" | "updates"
+  | "ad_proof" | "gravity" | "free_models" | "signup" | "secondary_account";
 
 export type CloudSafetyExtra = {
   spendMicros?: number;
   activeAccountCount?: number;
-  operation?: "hosted_create" | "cloud_create" | "free_model_turn";
+  operation?: CloudSafetyOperation;
+  bucket?: string;
 };
+
+/** In-isolate hourly dedup for `captureCloudSafety` so busy minutes or retry floods never emit redundant PostHog fetches. */
+const safetySent = new Set<string>();
+const SAFETY_SENT_MAX = 1_000;
 
 /** One `ade_cloud_safety` per account (or the server), step, `key` (hashed into the uuid, never sent) and hour. */
 export function captureCloudSafety(
@@ -675,19 +693,25 @@ export function captureCloudSafety(
 ): void {
   if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
   const bucket = Math.floor(now / HOUR_MS) * HOUR_MS;
+  const dedupKey = `${userId ?? SERVER_DISTINCT_ID}:${step}:${key}:${bucket}`;
+  if (safetySent.has(dedupKey)) return;
+  if (safetySent.size >= SAFETY_SENT_MAX) safetySent.clear();
+  safetySent.add(dedupKey);
   // A deleted account's key is no person: its event counts for nobody.
   const person = userId && isDeletedAccountKey(userId) ? null : userId;
   hold(waitUntil, (async () => {
     await sendAccountEvent(env, person, {
       event: "ade_cloud_safety",
-      uuid: await uuidFromSeed(`ade-cloud-safety-v1:${userId ?? SERVER_DISTINCT_ID}:${step}:${key}:${bucket}`),
-      timestamp: new Date(now).toISOString(),
+      uuid: await uuidFromSeed(`ade-cloud-safety-v1:${dedupKey}`),
+      // The bucket's own time: PostHog drops a repeat across isolates by its uuid and its time.
+      timestamp: new Date(bucket).toISOString(),
       properties: {
         client: "account",
         step,
         ...(extra?.spendMicros != null && Number.isFinite(extra.spendMicros) ? { spend_micros: Math.max(0, Math.round(extra.spendMicros)) } : {}),
         ...(extra?.activeAccountCount != null && Number.isFinite(extra.activeAccountCount) ? { active_account_count: Math.max(0, Math.round(extra.activeAccountCount)) } : {}),
         ...(extra?.operation ? { operation: extra.operation } : {}),
+        ...(extra?.bucket ? { bucket: extra.bucket } : {}),
         ...(person ? {} : { $process_person_profile: false }),
         $geoip_disable: true,
       },
@@ -847,6 +871,8 @@ export type FreeModelsRefusalEvent = {
   /** The account's plan when the refusal read it (`planIdOf`); absent before that read. */
   plan?: CloudPlanId;
   comp?: boolean;
+  /** Closed ISO-3166 alpha-2 viewer country or `"unknown"`; never raw IPs. */
+  country?: string;
 };
 
 /** Events one account sends a UTC day for one code and scope: enough to say which refusal fired, never a retry loop's every call. */
@@ -894,6 +920,53 @@ export function captureFreeModelsRefusal(
         ...(event.upstream ? { upstream: event.upstream } : {}),
         ...(event.plan ? { plan: event.plan } : {}),
         ...(event.comp ? { comp: true } : {}),
+        ...(event.country ? { country: event.country } : {}),
+        $geoip_disable: true,
+      },
+    });
+  })());
+}
+
+/** One fleet-wide Free Models & ad-fill daily summary emitted once per completed UTC day (`costReport.ts`). */
+export type FreeModelsDaySummary = {
+  requests: number;
+  gravityCalls: number;
+  fallbackCalls: number;
+  fallbackMicros: number;
+  adFilled: number;
+  adRequests: number;
+  adSuppressed: number;
+  zeroFillStreak10: number;
+  zeroFillStreak25: number;
+};
+
+export function captureFreeModelsDay(
+  env: AnalyticsEnv,
+  waitUntil: CloudWaitUntil,
+  day: string,
+  summary: FreeModelsDaySummary,
+  now: number,
+): void {
+  if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
+  const nonNeg = (n: number) => (Number.isFinite(n) ? Math.max(0, Math.round(n)) : 0);
+  hold(waitUntil, (async () => {
+    await sendAccountEvent(env, null, {
+      event: "ade_free_models_day",
+      uuid: await uuidFromSeed(`ade-free-models-day-v1:${day}`),
+      timestamp: `${day}T12:00:00.000Z`,
+      properties: {
+        client: "account",
+        activity_day: day,
+        requests: nonNeg(summary.requests),
+        gravity_calls: nonNeg(summary.gravityCalls),
+        fallback_calls: nonNeg(summary.fallbackCalls),
+        fallback_micros: nonNeg(summary.fallbackMicros),
+        ad_filled: nonNeg(summary.adFilled),
+        ad_requests: nonNeg(summary.adRequests),
+        ad_suppressed: nonNeg(summary.adSuppressed),
+        zero_fill_streak_10: nonNeg(summary.zeroFillStreak10),
+        zero_fill_streak_25: nonNeg(summary.zeroFillStreak25),
+        $process_person_profile: false,
         $geoip_disable: true,
       },
     });

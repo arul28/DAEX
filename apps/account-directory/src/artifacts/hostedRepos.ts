@@ -70,7 +70,7 @@ async function create(request: Request, env: CloudEnv, userId: string, body: Rec
       return fail("verification_required", "This computer already used another account's free credits. Pick a paid plan or use another computer to create a project.", 403);
     }
     if (account.free_github_hold != null && (account.free_github_hold === "github_used" || await isUnverifiedFreeAccount(env, account))) {
-      const hold = await freePlanGithubOf(env, account);
+      const hold = await freePlanGithubOf(env, account, "project");
       return fail("verification_required", hold.sentence ?? "Connect GitHub or add a card before creating a project.", 403);
     }
     if (await isUnverifiedFreeAccount(env, account) && (await readCloudSettings(env)).free_github_gate !== "open") {

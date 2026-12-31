@@ -1,6 +1,7 @@
 import { deletedAccountKey, DELETION_RECORDED_SQL } from "./deletedAccount";
 import { CLOUD_DELETED_ACCOUNT_PREFIX, type CloudSustainedCpuReport } from "./contract";
 import { workerKeyedHash } from "./freePlan";
+import { captureCloudSafety } from "./analytics";
 import { alertedSince, sendOwnerAlert, type OwnerAlertEnv } from "./blocks";
 import { normalizeIpPrefixString } from "./unverifiedBackstop";
 import { logCloud, reportCloudFailure, type CloudDb, type CloudEnv, type ComputerRow } from "./store";
@@ -214,10 +215,17 @@ async function holdBurstUnverifiedAccounts(env: CloudDb, accounts: readonly stri
         and stripe_subscription_id is null
         and (free_github_hold is null or (free_github_hold = 'no_github' and (unverified_admitted_at is not null or included_milli > 0)))
         and not exists (select 1 from cloud_free_github_claims c where c.user_id = cloud_accounts.user_id)
+      returning user_id
     `).bind(now, idsJson),
   ]);
-  const held = updated?.meta?.changes ?? 0;
-  if (held > 0) logCloud("cloud.signup_burst_held", { accounts: liveIds.length, held });
+  const heldIds = ((updated?.results ?? []) as Array<{ user_id: string }>).map((row) => row.user_id);
+  const held = heldIds.length;
+  if (held > 0) {
+    logCloud("cloud.signup_burst_held", { accounts: liveIds.length, held });
+    for (const id of heldIds) {
+      captureCloudSafety(env as OwnerAlertEnv, undefined, id, "burst_hold", "signup_burst", now, { operation: "signup" });
+    }
+  }
   return held;
 }
 
@@ -284,7 +292,7 @@ export async function alertSignupBurst(
       kind: "signup_burst",
       userId,
       subject: `DAEX: ${hourAccounts.length} sign-ups from one address in an hour`,
-      reason: `${hourAccounts.length} accounts signed up from one IP address in the last hour (alarm at ${SIGNUP_BURST_PER_IP_HOUR}). Unverified Free accounts in this burst were automatically locked out of DAEX Free Models and free credits until they connect a 30-day GitHub account. The facts below are about the newest; block any of them with the same command and its id.${hourAccounts.some((id) => id.startsWith(CLOUD_DELETED_ACCOUNT_PREFIX)) ? ` An id that starts with "${CLOUD_DELETED_ACCOUNT_PREFIX}" is an account deleted since: blocking it covers the GitHub account and cards it used.` : ""}`,
+      reason: `${hourAccounts.length} accounts signed up from one IP address in the last hour (alarm at ${SIGNUP_BURST_PER_IP_HOUR}). Unverified Free accounts in this burst were automatically locked out of DAEX Free Models and free credits until they connect a 30-day GitHub account (or add a card for Free Models / open admission). The facts below are about the newest; block any of them with the same command and its id.${hourAccounts.some((id) => id.startsWith(CLOUD_DELETED_ACCOUNT_PREFIX)) ? ` An id that starts with "${CLOUD_DELETED_ACCOUNT_PREFIX}" is an account deleted since: blocking it covers the GitHub account and cards it used.` : ""}`,
       counts: { "Sign-ups in the last hour from this address": hourAccounts.length },
       more: hourAccounts.slice(-20),
       step: "signup_burst",

@@ -8,12 +8,13 @@ import {
 } from "../../../desktop/src/shared/adeFreeModels";
 import { readBoundedBody } from "../sinkUtils";
 import { sha256Hex } from "../../../worker-common/src/crypto";
-import { captureFreeModelsRefusal, type CloudWaitUntil, type FreeModelsRefusalCode, type FreeModelsRefusalEvent } from "./analytics";
+import { captureCloudSafety, captureFreeModelsRefusal, type CloudWaitUntil, type FreeModelsRefusalCode, type FreeModelsRefusalEvent } from "./analytics";
 import {
   CLOUD_FREE_MODELS_CHAT_HEADER,
   CLOUD_FREE_MODELS_TERMS_VERSION,
   CLOUD_PATHS,
   type CloudFreeModelsErrorCode,
+  type CloudFreeModelsHold,
   type CloudFreeModelsState,
   type CloudSponsoredConsent,
 } from "./contract";
@@ -315,13 +316,24 @@ async function stateOf(env: GravityEnv, account: AccountRow, who: SponsoredReque
   const visibleForPlan = freePlan ? allVisible.filter((model) => !model.paidOnly) : allVisible;
   const upgradeModelIds = freePlan ? allVisible.filter((model) => model.paidOnly).map((model) => model.id) : [];
   const rawThrottle = throttleOf(meter, now);
+  const zeroFillActive = noAdsHere(meter) && meter?.card_at != null;
   // Don't report `no_cards` ("no ad was asked for") when the client did ask for ads and Gravity returned zero fill.
-  const throttle = rawThrottle && !(noAdsHere(meter) && meter?.card_at != null) ? rawThrottle : null;
-  const [noBar, background, format] = await Promise.all([
-    available && !outsideInference && fallbackMode(env, settings) !== "only" && Number(settings.free_models_gravity_weight_pct) === 0 && hasGravityRoom(env, bar.day, userId, meter),
-    available && !throttle && hasBackgroundTurn(env, userId, now),
+  const throttle = rawThrottle && !zeroFillActive ? rawThrottle : null;
+  const needNoBar = available && !outsideInference && fallbackMode(env, settings) !== "only" && Number(settings.free_models_gravity_weight_pct) === 0;
+  const needGravityRoom = needNoBar || (available && !locked && sustainedZeroFill(meter));
+  const [gravityHasRoom, background, format] = await Promise.all([
+    needGravityRoom ? hasGravityRoom(env, bar.day, userId, meter) : Promise.resolve(true),
+    available && !rawThrottle && hasBackgroundTurn(env, userId, now),
     sponsoredFormatOf(env, userId, settings, now, available),
   ]);
+  const noBar = needNoBar && gravityHasRoom;
+  const hold: CloudFreeModelsHold | undefined = !available || locked
+    ? undefined
+    : (zeroFillActive && rawThrottle === "paused") || (sustainedZeroFill(meter) && !gravityHasRoom) || (outsideInference && noAdsHere(meter))
+      ? { reason: "no_ads", sentence: NO_ADS_ALL_MODELS_MESSAGE }
+      : zeroFillActive && rawThrottle === "slowed"
+        ? { reason: "no_ads_slowed", sentence: NO_ADS_SLOWED_MESSAGE }
+        : undefined;
   const noBarModelIds = noBar ? visibleForPlan.filter((model) => GRAVITY_MODELS[model.alias]).map((model) => model.id) : [];
   // Fallback-only countries require terms naming other providers (v2+).
   const shownConsent = outsideInference && available && consent?.consent === "granted" && !yesNamesOtherProviders(consent)
@@ -338,6 +350,7 @@ async function stateOf(env: GravityEnv, account: AccountRow, who: SponsoredReque
     format,
     test: !inference.live,
     ...(locked ? { locked } : {}),
+    ...(hold ? { hold } : {}),
     ...(throttle ? { throttle, throttleReason: "no_cards" as const }
       : background ? { throttle: "slowed" as const, throttleReason: "background" as const } : {}),
     usage: usageOfBar(bar),
@@ -478,6 +491,7 @@ async function handleSeen(request: Request, env: GravityEnv, userId: string, now
   const scripted = isScriptedAdClient(request, device);
   if (scripted) {
     logCloud("cloud.scripted_ad_request_refused", { userId, route: "free_models_seen", reason: scripted });
+    captureCloudSafety(env, waitUntil, userId, "scripted_ad_scraper", "free_models_seen", now, { operation: "free_models" });
     return json({ ok: false });
   }
   const ip = clientIp(request);
@@ -543,6 +557,7 @@ async function handleSeen(request: Request, env: GravityEnv, userId: string, now
         ).bind(userId, chatId).first<{ one: number }>();
         if (!existsNow) {
           logCloud("cloud.free_models.seen_chat_cap", { userId });
+          captureCloudSafety(env, waitUntil, userId, "synthetic_chat_cap", "free_models_seen", now, { operation: "free_models" });
           return json({ ok: false });
         }
       }
@@ -579,14 +594,15 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
     waitUntil(settled);
     return Promise.resolve();
   };
-  // The plan, once the account row is read: the refusal event carries it.
+  // The plan and viewer country, once read: the refusal event carries them.
   let plan: FreeModelsRefusalEvent["plan"];
   let comp = false;
+  let viewerCountry: string | undefined;
   /** `ade_free_models_refused` for a 403, 424 or 429 (`captureFreeModelsRefusal`), after the answer. */
   const note = (code: FreeModelsRefusalCode, status: number, detail?: RefusalDetail): void => {
     if (status !== 403 && status !== 424 && status !== 429) return;
     captureFreeModelsRefusal(env, waitUntil, userId, {
-      code, httpStatus: status, scope: detail?.scope ?? defaultScope(code, status), upstream: detail?.upstream, plan, ...(comp ? { comp: true } : {}),
+      code, httpStatus: status, scope: detail?.scope ?? defaultScope(code, status), upstream: detail?.upstream, plan, ...(comp ? { comp: true } : {}), ...(viewerCountry ? { country: viewerCountry } : {}),
     }, now);
   };
   const refuse: Refuse = (code, message, status = STATUS[code], detail) => {
@@ -610,7 +626,10 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
   if (freeModelsHoldOf(account) || (await isUnverifiedFreeAccount(env, account) &&
       (account.free_refused_at != null || (isProduction(env) && settings.free_github_gate !== "open" && account.unverified_admitted_at == null)))) {
     const lock = await freeModelsLockOf(env, account);
-    return refuse("free_models_locked", lock?.sentence);
+    const refusalMessage = lock?.sentence ?? (account.free_refused_at != null
+      ? "This computer already used another account's free plan. Add a card (no charge) or pick a paid plan to use DAEX Free Models."
+      : undefined);
+    return refuse("free_models_locked", refusalMessage);
   }
   const consent = await readFreeConsent(env, userId);
   if (!storedFreeYes(consent)) return refuse("free_models_consent");
@@ -632,6 +651,7 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
   }
   const watchState = watched(viewer, chat, now);
   if (!viewer?.ip || watchState === "unwatched") return refuse("free_models_not_watched");
+  viewerCountry = viewer.country && /^[A-Z]{2}$/.test(viewer.country) ? viewer.country : "unknown";
   // Where the person is, from their device: a yes saved without asking holds only where these models start on. No
   // Global Privacy Control is read here: the call comes from the chat's machine, and a record exists only after a yes
   // that held on the person's device.
@@ -686,6 +706,7 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
     }
     if (throttle === "paused") {
       await serveCards();
+      if (zeroFillThrottled) captureCloudSafety(env, waitUntil, userId, "zero_fill_sustained_pause", "throttle", now, { operation: "free_models" });
       return zeroFillThrottled
         ? refuse("free_models_no_ads", NO_ADS_ALL_MODELS_MESSAGE)
         : refuse("free_models_no_cards");
@@ -734,6 +755,7 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
   if (zeroFillCapped && !(await hasGravityRoom(env, day, userId, meter))) {
     if (await cardRequestOut(env, userId, chatId, now)) return retryAfter(refuse("free_models_no_ads", AD_CHECK_MESSAGE, 429), AD_CHECK_WAIT_SECONDS * 1000);
     await serveCards();
+    captureCloudSafety(env, waitUntil, userId, "zero_fill_sustained_pause", "gravity_cap", now, { operation: "free_models" });
     return refuse("free_models_no_ads", NO_ADS_ALL_MODELS_MESSAGE);
   }
   // DAEX pays for it, and no ad has come for ten of this account's card requests in a row: it waits for a real one.
@@ -741,7 +763,7 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
     // The turn's own ad request may be the one that ends it: the call comes again in a moment.
     if (await cardRequestOut(env, userId, chatId, now)) return retryAfter(refuse("free_models_no_ads", AD_CHECK_MESSAGE, 429), AD_CHECK_WAIT_SECONDS * 1000);
     await serveCards();
-    return refuse("free_models_no_ads");
+    return refuse("free_models_no_ads", fallbackOnlyCountry ? NO_ADS_ALL_MODELS_MESSAGE : undefined);
   }
   const bar = await readFreeModelsBar(env, userId, settings, now);
   const isBarEmpty = barEmpty(bar);

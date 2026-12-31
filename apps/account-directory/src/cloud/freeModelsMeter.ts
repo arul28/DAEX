@@ -159,9 +159,14 @@ export function noFillStatement(env: CloudDb, userId: string, now: number, guard
   `).bind(userId, now, now, ...guard.binds);
 }
 
-/** A real ad came for the account: the streak is over. Writes nothing while there is none. */
-export async function noteRealFill(env: CloudDb, userId: string): Promise<void> {
-  await env.DB.prepare("update cloud_free_model_meters set no_fill_streak = 0 where user_id = ? and no_fill_streak > 0").bind(userId).run();
+/** A real ad came for the account: the streak is over. Returns true when a no-ads streak (`>= 10`) just recovered. */
+export async function noteRealFill(env: CloudDb, userId: string): Promise<boolean> {
+  const previous = await env.DB.prepare("select no_fill_streak from cloud_free_model_meters where user_id = ? and no_fill_streak > 0")
+    .bind(userId).first<{ no_fill_streak: number }>();
+  if (!previous) return false;
+  const res = await env.DB.prepare("update cloud_free_model_meters set no_fill_streak = 0 where user_id = ? and no_fill_streak > 0")
+    .bind(userId).run();
+  return (res.meta?.changes ?? 0) > 0 && previous.no_fill_streak >= NO_FILL_PAUSE_STREAK;
 }
 
 /**
