@@ -1280,6 +1280,38 @@ export const MODEL_REGISTRY: ModelDescriptor[] = [
     isCliWrapped: true,
   },
   {
+    id: "qwen/qwen4-max",
+    shortId: "qwen4-max",
+    aliases: ["qwen4-max"],
+    displayName: "Qwen4 Max",
+    family: "qwen",
+    authTypes: ["cli-subscription"],
+    contextWindow: 1_000_000,
+    maxOutputTokens: 65_536,
+    capabilities: ALL_CAPS,
+    color: "#5B3EE8",
+    providerRoute: "qwen-acp",
+    providerModelId: "qwen4-max",
+    cliCommand: "qwen",
+    isCliWrapped: true,
+  },
+  {
+    id: "qwen/qwen4-35b-a3b",
+    shortId: "qwen4-35b-a3b",
+    aliases: ["qwen4-35b-a3b"],
+    displayName: "Qwen4 35B-A3B",
+    family: "qwen",
+    authTypes: ["cli-subscription"],
+    contextWindow: 1_000_000,
+    maxOutputTokens: 65_536,
+    capabilities: ALL_CAPS,
+    color: "#5B3EE8",
+    providerRoute: "qwen-acp",
+    providerModelId: "qwen4-35b-a3b",
+    cliCommand: "qwen",
+    isCliWrapped: true,
+  },
+  {
     id: "qwen/qwen3.7-plus",
     shortId: "qwen3.7-plus",
     aliases: ["qwen3.7-plus", "qwen3-7-plus"],
@@ -1634,6 +1666,8 @@ let dynamicPiById = new Map<string, ModelDescriptor>();
 let dynamicPiByAlias = new Map<string, ModelDescriptor>();
 /** Live-discovered ACP models, one map per provider group. Curated rows win. */
 const dynamicAcpByProvider = new Map<LiveModelProviderGroup, Map<string, ModelDescriptor>>();
+// Qwen settings and persisted reports need provider order across the curated/live split.
+const qwenReport = new Map<string, ModelDescriptor>();
 let dynamicAcpByAlias = new Map<string, ModelDescriptor>();
 /**
  * Live ACP reports of models the registry already curates, per provider, keyed
@@ -2842,10 +2876,14 @@ function replaceLiveModelDescriptors(
   const next = new Map<string, ModelDescriptor>();
   const reports = new Map<string, ModelDescriptor>();
   const expectedRoute = ACP_GROUP_METADATA[provider].providerRoute;
+  if (provider === "qwen") qwenReport.clear();
   for (const descriptor of descriptors) {
     if (next.size >= ACP_DYNAMIC_MODEL_LIMIT) break;
     if (descriptor.providerRoute !== expectedRoute) continue;
     const curated = curatedAcpRowForLiveModel(provider, descriptor);
+    if (provider === "qwen" && (!curated || !reports.has(curated.id))) {
+      qwenReport.set(curated?.id ?? descriptor.id, descriptor);
+    }
     if (curated) {
       if (!reports.has(curated.id)) reports.set(curated.id, descriptor);
       continue;
@@ -2889,6 +2927,7 @@ export function hasLiveAcpModelCatalog(provider: LiveModelProviderGroup): boolea
 
 /** Every live report for a provider as it arrived, curated or not. What a persisted catalog stores. */
 export function getLiveAcpModelDescriptors(provider: AcpModelProviderGroup): ModelDescriptor[] {
+  if (provider === "qwen") return [...qwenReport.values()];
   return [
     ...(liveAcpReportsByProvider.get(provider)?.values() ?? []),
     ...getDynamicAcpModelDescriptors(provider),
@@ -2934,7 +2973,7 @@ export function mergeDynamicAcpModelDescriptors(
   descriptors: ModelDescriptor[],
 ): void {
   // Uncurated models first, as before: at the size cap they are the ones kept.
-  const existing = [
+  const existing = provider === "qwen" ? getLiveAcpModelDescriptors(provider) : [
     ...getDynamicAcpModelDescriptors(provider),
     ...(liveAcpReportsByProvider.get(provider)?.values() ?? []),
   ];
@@ -4065,12 +4104,9 @@ function pickDefaultModelForProvider(
   // row is already the one ADE wants selected. Restating a preference here
   // would be a second place to keep in step with the list itself.
   if (provider === "qwen") {
-    // Custom models the Qwen CLI already has (a local OpenAI-compatible
-    // server, OpenRouter, DashScope) outrank the curated Alibaba rows, because
-    // those curated ids 502 on a proxy that does not serve them.
-    const discovered = getDynamicAcpModelDescriptors("qwen")[0];
-    if (discovered) return models.find((model) => model.id === discovered.id) ?? models[0];
-    return models[0];
+    // A configured model keeps its priority when it joins the bundled catalog.
+    const first = qwenReport.keys().next().value;
+    return models.find((model) => model.id === first) ?? models[0];
   }
   if (provider === "copilot") return models.find((model) => model.providerModelId === "auto") ?? models[0];
   if (provider === "kimi" || provider === "grok" || provider === "devin" || provider === "antigravity") {
