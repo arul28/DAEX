@@ -3721,7 +3721,7 @@ function launchDepsFor(request: Request, env: CloudEnv, userId: string, provider
     },
     signInExtras: async () => {
       const account = await loadAccount(env, userId, ctx.now);
-      const free = await freeModelsAccountState(env as GravityEnv, account, sponsoredRequester(request), ctx.now);
+      const free = await freeModelsAccountState(env as GravityEnv, account, sponsoredRequester(request), ctx.now, request);
       const gate = freeModelGateOf(free);
       // A computer of the person's own: a machine of the account that is not one of its cloud computers.
       const own = await env.DB.prepare(`
@@ -3736,7 +3736,7 @@ function launchDepsFor(request: Request, env: CloudEnv, userId: string, provider
     },
     freeModelGate: async () => {
       const account = await loadAccount(env, userId, ctx.now);
-      return freeModelGateOf(await freeModelsAccountState(env as GravityEnv, account, sponsoredRequester(request), ctx.now));
+      return freeModelGateOf(await freeModelsAccountState(env as GravityEnv, account, sponsoredRequester(request), ctx.now, request));
     },
     cloudKeyVersion: async (provider, explicit) => (await eligibleCloudKey(env, request.headers.get("authorization"), provider, explicit))?.keyVersion,
     cloudNativeKeyAllowed: async (harness, version, explicit) => {

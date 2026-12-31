@@ -72,9 +72,9 @@ const MINUTE_MS = 60_000;
 type AnalyticsEnv = Pick<CloudEnv, "POSTHOG_PROJECT_TOKEN" | "POSTHOG_HOST" | "CLERK_SECRET_KEY">;
 
 /** One event to PostHog's capture API; nothing without a token. Throws when PostHog can't be reached. */
-export async function sendAnalyticsEvent(env: AnalyticsEnv, body: Record<string, unknown>): Promise<void> {
+export async function sendAnalyticsEvent(env: AnalyticsEnv, body: Record<string, unknown>): Promise<boolean> {
   const token = env.POSTHOG_PROJECT_TOKEN?.trim();
-  if (!token) return;
+  if (!token) return true;
   const host = (env.POSTHOG_HOST?.trim() || "https://us.i.posthog.com").replace(/\/+$/, "");
   const response = await fetch(`${host}/i/v0/e/`, {
     method: "POST",
@@ -82,7 +82,11 @@ export async function sendAnalyticsEvent(env: AnalyticsEnv, body: Record<string,
     body: JSON.stringify({ api_key: token, ...body }),
     signal: AbortSignal.timeout(CAPTURE_TIMEOUT_MS),
   });
-  if (!response.ok) logCloud("cloud.analytics_capture_failed", { status: response.status });
+  if (!response.ok) {
+    logCloud("cloud.analytics_capture_failed", { status: response.status });
+    return false;
+  }
+  return true;
 }
 
 /** The distinct id for an owner-wide event that belongs to no account (a cap threshold). */
@@ -123,9 +127,9 @@ async function sendAccountEvent(
   env: AnalyticsEnv,
   userId: string | null,
   event: { event: string; uuid: string; timestamp: string; properties: Record<string, unknown> },
-): Promise<void> {
+): Promise<boolean> {
   const internal = userId ? await isInternalAccount(env, userId) : null;
-  await sendAnalyticsEvent(env, {
+  return sendAnalyticsEvent(env, {
     ...event,
     distinct_id: userId ? await accountDistinctId(userId) : SERVER_DISTINCT_ID,
     properties: { ...event.properties, ...(internal === null ? {} : { is_internal: internal }) },
@@ -700,22 +704,28 @@ export function captureCloudSafety(
   // A deleted account's key is no person: its event counts for nobody.
   const person = userId && isDeletedAccountKey(userId) ? null : userId;
   hold(waitUntil, (async () => {
-    await sendAccountEvent(env, person, {
-      event: "ade_cloud_safety",
-      uuid: await uuidFromSeed(`ade-cloud-safety-v1:${dedupKey}`),
-      // The bucket's own time: PostHog drops a repeat across isolates by its uuid and its time.
-      timestamp: new Date(bucket).toISOString(),
-      properties: {
-        client: "account",
-        step,
-        ...(extra?.spendMicros != null && Number.isFinite(extra.spendMicros) ? { spend_micros: Math.max(0, Math.round(extra.spendMicros)) } : {}),
-        ...(extra?.activeAccountCount != null && Number.isFinite(extra.activeAccountCount) ? { active_account_count: Math.max(0, Math.round(extra.activeAccountCount)) } : {}),
-        ...(extra?.operation ? { operation: extra.operation } : {}),
-        ...(extra?.bucket ? { bucket: extra.bucket } : {}),
-        ...(person ? {} : { $process_person_profile: false }),
-        $geoip_disable: true,
-      },
-    });
+    try {
+      const ok = await sendAccountEvent(env, person, {
+        event: "ade_cloud_safety",
+        uuid: await uuidFromSeed(`ade-cloud-safety-v1:${dedupKey}`),
+        // The bucket's own time: PostHog drops a repeat across isolates by its uuid and its time.
+        timestamp: new Date(bucket).toISOString(),
+        properties: {
+          client: "account",
+          step,
+          ...(extra?.spendMicros != null && Number.isFinite(extra.spendMicros) ? { spend_micros: Math.max(0, Math.round(extra.spendMicros)) } : {}),
+          ...(extra?.activeAccountCount != null && Number.isFinite(extra.activeAccountCount) ? { active_account_count: Math.max(0, Math.round(extra.activeAccountCount)) } : {}),
+          ...(extra?.operation ? { operation: extra.operation } : {}),
+          ...(extra?.bucket ? { bucket: extra.bucket } : {}),
+          ...(person ? {} : { $process_person_profile: false }),
+          $geoip_disable: true,
+        },
+      });
+      if (!ok) safetySent.delete(dedupKey);
+    } catch (error) {
+      safetySent.delete(dedupKey);
+      throw error;
+    }
   })());
 }
 

@@ -1663,7 +1663,7 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
     if (suppressed.suppressed || (probe && !probe.ok)) {
       await recordCardAsked();
       await countLater(env, now, userId, ["fm_ad_suppressed"], waitUntil);
-      captureCloudSafety(env, waitUntil, userId, "zero_fill_cooldown", "ad", now, { operation: "gravity" });
+      if (suppressed.suppressed) captureCloudSafety(env, waitUntil, userId, "zero_fill_cooldown", "ad", now, { operation: "gravity" });
       // A concurrent loser of the 1/min recovery probe on an unclaimed turn must return retryable
       // `unavailable` so a second screen, reload, or send/reply race does not cache terminal `no_fill`
       // before the winning probe finishes saving a recovery ad.

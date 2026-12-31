@@ -1,4 +1,4 @@
-import { isDatacenterAsn, unverifiedLimit } from "./unverifiedBackstop";
+import { isDatacenterAsn, isUnverifiedNetworkFull, unverifiedLimit } from "./unverifiedBackstop";
 import {
   ADE_FREE_MODELS,
   ADE_FREE_MODELS_IPHONE_TRACKING_REFUSAL,
@@ -259,13 +259,13 @@ export async function routeFreeModels(request: Request, path: string, env: Gravi
  * The account state's `freeModels`: undefined while the switch doesn't reach
  * this account (or a key is missing), so a client shows none of them.
  */
-export async function freeModelsAccountState(env: GravityEnv, account: AccountRow, who: SponsoredRequester, now: number): Promise<CloudFreeModelsState | undefined> {
+export async function freeModelsAccountState(env: GravityEnv, account: AccountRow, who: SponsoredRequester, now: number, request?: Request): Promise<CloudFreeModelsState | undefined> {
   // No key: no read at all (the account state is polled).
   if (!env.GRAVITY_INFERENCE_KEY?.trim() || !env.GRAVITY_API_KEY?.trim()) return undefined;
   const settings = await readCloudSettings(env);
   const inference = await inferenceSwitch(env, settings);
   if (!(await inferenceReaches(env, account.user_id, inference))) return undefined;
-  return stateOf(env, account, who, now, inference, settings);
+  return stateOf(env, account, who, now, inference, settings, request);
 }
 
 /** Whether the models only DAEX's own key runs reach this account (`free_models_own_key`, and the key's own switch on). */
@@ -294,7 +294,7 @@ export async function offeredFreeModels(
  * answer: a client shows the rows locked, or a calm notice, and never
  * decides either itself.
  */
-async function stateOf(env: GravityEnv, account: AccountRow, who: SponsoredRequester, now: number, inference: InferenceSwitch, settings: CloudSettings): Promise<CloudFreeModelsState> {
+async function stateOf(env: GravityEnv, account: AccountRow, who: SponsoredRequester, now: number, inference: InferenceSwitch, settings: CloudSettings, request?: Request): Promise<CloudFreeModelsState> {
   const userId = account.user_id;
   // A browser's Global Privacy Control from the US opts the whole account out.
   const consent = await honorFreeGpc(env, userId, await readFreeConsent(env, userId), who, now);
@@ -321,19 +321,23 @@ async function stateOf(env: GravityEnv, account: AccountRow, who: SponsoredReque
   const throttle = rawThrottle && !zeroFillActive ? rawThrottle : null;
   const needNoBar = available && !outsideInference && fallbackMode(env, settings) !== "only" && Number(settings.free_models_gravity_weight_pct) === 0;
   const needGravityRoom = needNoBar || (available && !locked && sustainedZeroFill(meter));
-  const [gravityHasRoom, background, format] = await Promise.all([
+  const checkNetworkFull = available && !locked && Boolean(request) && !(zeroFillActive && rawThrottle === "paused") && !(outsideInference && noAdsHere(meter));
+  const [gravityHasRoom, background, format, networkFull] = await Promise.all([
     needGravityRoom ? hasGravityRoom(env, bar.day, userId, meter) : Promise.resolve(true),
     available && !rawThrottle && hasBackgroundTurn(env, userId, now),
     sponsoredFormatOf(env, userId, settings, now, available),
+    checkNetworkFull && request ? isUnverifiedNetworkFull(env, request, account, now) : Promise.resolve(false),
   ]);
   const noBar = needNoBar && gravityHasRoom;
   const hold: CloudFreeModelsHold | undefined = !available || locked
     ? undefined
     : (zeroFillActive && rawThrottle === "paused") || (sustainedZeroFill(meter) && !gravityHasRoom) || (outsideInference && noAdsHere(meter))
       ? { reason: "no_ads", sentence: NO_ADS_ALL_MODELS_MESSAGE }
-      : zeroFillActive && rawThrottle === "slowed"
-        ? { reason: "no_ads_slowed", sentence: NO_ADS_SLOWED_MESSAGE }
-        : undefined;
+      : networkFull
+        ? { reason: "network", sentence: NETWORK_LIMIT_MESSAGE }
+        : zeroFillActive && rawThrottle === "slowed"
+          ? { reason: "no_ads_slowed", sentence: NO_ADS_SLOWED_MESSAGE }
+          : undefined;
   const noBarModelIds = noBar ? visibleForPlan.filter((model) => GRAVITY_MODELS[model.alias]).map((model) => model.id) : [];
   // Fallback-only countries require terms naming other providers (v2+).
   const shownConsent = outsideInference && available && consent?.consent === "granted" && !yesNamesOtherProviders(consent)
@@ -455,7 +459,7 @@ async function handleConsent(request: Request, env: GravityEnv, userId: string, 
   // Answered with the lock as it is now: the yes may come before or after the card.
   const account = await loadAccount(env, userId, now);
   await settleForFreeModels(env, account, { now, waitUntil: waitUntilOr(waitUntil) });
-  return json(await stateOf(env, account, who, now, inference, settings));
+  return json(await stateOf(env, account, who, now, inference, settings, request));
 }
 
 const waitUntilOr = (waitUntil?: CloudWaitUntil): CloudWaitUntil => waitUntil ?? ((work) => { void work; });
