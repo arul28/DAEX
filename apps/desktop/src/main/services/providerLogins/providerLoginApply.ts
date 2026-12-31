@@ -72,7 +72,15 @@ export type AppliedEntry = {
   kimiConfig?: { path: string };
   /** Only auth.type is ours. Restore the prior OAuth selector on removal. */
   antigravity?: { path: string; previousType?: "oauth-personal" | "oauth-business"; createdAuth: boolean };
-  qwen?: { path: string; partHash: string; envKeys: string[]; wroteProviders: boolean; keyModelsVersion?: number };
+  qwen?: {
+    path: string;
+    partHash: string;
+    /** An interrupted replacement owns exactly the before and after settings blocks. */
+    pendingPartHash?: string;
+    envKeys: string[];
+    wroteProviders: boolean;
+    keyModelsVersion?: number;
+  };
   /** Old row identifiers only. Never open, update or remove the OpenCode store from sync. */
   openCode?: OpenCodeAppliedRow;
   openCodeLeft?: OpenCodeAppliedRow[];
@@ -135,7 +143,13 @@ export function readAppliedState(adeDir: string): AppliedStateFile | null {
 export function writeAppliedState(adeDir: string, state: AppliedStateFile): void {
   const filePath = appliedStatePath(adeDir);
   fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
-  writeFileAtomic(filePath, `${JSON.stringify(state)}\n`, { mode: 0o600 });
+  // A failed replacement must leave the prior ownership record intact.
+  const qwen = state.applied.qwen;
+  writeFileAtomic(filePath, `${JSON.stringify(state)}\n`, {
+    mode: 0o600,
+    renameOnly: qwen?.source === "key:qwen",
+    fsync: qwen?.qwen?.pendingPartHash != null,
+  });
 }
 
 // ── writing ───────────────────────────────────────────────────────────
@@ -248,7 +262,7 @@ export function appliedEntryState(entry: AppliedEntry): AppliedEntryState {
     const current = readJsonObject(entry.qwen.path);
     if (current === "unreadable") return "unreadable";
     if (current === "missing") missing = true;
-    else if (qwenPartHash(qwenPartOf(current, entry.qwen.envKeys)) !== entry.qwen.partHash) return "changed";
+    else if (!ownsQwenPart(entry.qwen, qwenPartHash(qwenPartOf(current, entry.qwen.envKeys)))) return "changed";
   }
   return missing ? "missing" : "present";
 }
@@ -369,6 +383,10 @@ function qwenPartOf(settings: Record<string, unknown>, envKeys?: readonly string
 }
 
 const qwenPartHash = (part: QwenPart): string => shortHash(JSON.stringify(part));
+
+function ownsQwenPart(qwen: NonNullable<AppliedEntry["qwen"]>, hash: string): boolean {
+  return hash === qwen.partHash || hash === qwen.pendingPartHash;
+}
 
 // ── the readback that tells capture "this file is the account's" ──────
 
@@ -773,7 +791,14 @@ const QWEN_KEY_MODELS = [
  * person's later edit stays and a removed key leaves only ADE's part. A
  * default model is set only where the file names none.
  */
-export function applyQwenKey(source: string, token: string, ctx: CarryContext, previous: AppliedEntry | null, now: number): ApplyResult {
+export function applyQwenKey(
+  source: string,
+  token: string,
+  ctx: CarryContext,
+  previous: AppliedEntry | null,
+  now: number,
+  savePending: (entry: AppliedEntry) => boolean,
+): ApplyResult {
   const dir = carryRootDir("qwenHome", ctx);
   if (!dir) return { ok: false, reason: "refused_path" };
   const abs = path.join(dir, "settings.json");
@@ -788,6 +813,18 @@ export function applyQwenKey(source: string, token: string, ctx: CarryContext, p
   const model = isRecord(target.model) ? target.model : null;
   if (typeof model?.name !== "string" || !model.name.trim()) target.model = { ...(model ?? {}), name: QWEN_KEY_MODEL.id };
   const envKeys = [QWEN_KEY_MODEL.envKey];
+  const partHash = qwenPartHash(qwenPartOf(target, envKeys));
+  const prior = previous?.qwen;
+  if (previous?.source === source && prior?.wroteProviders && current !== "missing") {
+    // Persist both possibilities before replacing managed settings. On a retry the
+    // actual file may already match the pending hash from an interrupted write.
+    const currentHash = qwenPartHash(qwenPartOf(current, prior.envKeys));
+    if (prior.path !== abs || !ownsQwenPart(prior, currentHash)) return { ok: false, reason: "refused_path" };
+    if (currentHash !== partHash && !savePending({
+      ...previous,
+      qwen: { ...prior, partHash: currentHash, pendingPartHash: partHash },
+    })) return { ok: false, reason: "write_failed" };
+  }
   try {
     writePrivateFileAtomic(abs, encodeJson(target));
   } catch (error) {
@@ -804,7 +841,7 @@ export function applyQwenKey(source: string, token: string, ctx: CarryContext, p
       renewalSafe: true,
       files: [],
       loginHashes: readBackLoginHashes("qwen", null, ctx),
-      qwen: { path: abs, partHash: qwenPartHash(qwenPartOf(target, envKeys)), envKeys, wroteProviders: true, keyModelsVersion: QWEN_KEY_MODELS_VERSION },
+      qwen: { path: abs, partHash, envKeys, wroteProviders: true, keyModelsVersion: QWEN_KEY_MODELS_VERSION },
       appliedAt: now,
     },
   };
@@ -955,7 +992,7 @@ export async function removeApplied(entry: AppliedEntry, homeDir?: string, adeDi
   if (entry.qwen) {
     const current = readJsonObject(entry.qwen.path);
     if (isRecord(current)) {
-      if (qwenPartHash(qwenPartOf(current, entry.qwen.envKeys)) !== entry.qwen.partHash) {
+      if (!ownsQwenPart(entry.qwen, qwenPartHash(qwenPartOf(current, entry.qwen.envKeys)))) {
         kept += 1;
       } else {
         const next = { ...current };

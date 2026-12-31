@@ -854,7 +854,7 @@ export function createApplyPass(s: SyncShared) {
       // Upgrade only an intact settings block installed from a saved Cloud key.
       const refreshQwenModels = want.kind === "key" && want.provider === "qwen"
         && haveDiskState === "present" && have?.qwen?.wroteProviders
-        && (have.qwen.keyModelsVersion ?? 1) < QWEN_KEY_MODELS_VERSION;
+        && (have.qwen.pendingPartHash != null || (have.qwen.keyModelsVersion ?? 1) < QWEN_KEY_MODELS_VERSION);
       if (
         have
         && !refreshQwenModels
@@ -903,7 +903,10 @@ export function createApplyPass(s: SyncShared) {
       let result: Awaited<ReturnType<typeof applySignIn>>;
       if (want.kind === "key") {
         result = want.provider === "qwen"
-          ? applyQwenKey(wantSource, want.token, ctx, have, now())
+          ? applyQwenKey(wantSource, want.token, ctx, have, now(), (pending) => s.saveApplied({
+            ...state,
+            applied: { ...state.applied, [place]: pending },
+          }))
           : { ok: false, reason: "refused_path" };
       } else {
         const payload = readProviderLoginPayload(vault.get(ACCOUNT_SCOPE_ALL, PROVIDER_LOGIN_VAULT_KIND, want.key));
