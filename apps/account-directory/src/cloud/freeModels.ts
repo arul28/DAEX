@@ -669,23 +669,22 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
   const fallbackOnly = !gravityModel || fallbackOnlyCountry;
   // Version-1 consent named only Gravity; routing chat content to OpenRouter/other providers requires version 2+.
   if (fallbackOnly && !yesNamesOtherProviders(consent)) return refuse("free_models_consent");
+  // A 403 in OpenAI's shape: OpenCode would send a bare 429 again and again.
+  // Account-wide restrictions run before own-key switch advice so we never tell a user to switch
+  // to another Free Model when every Free Model is also blocked.
+  if (networkFull) return refuse("free_models_connect_github", NETWORK_LIMIT_MESSAGE, undefined, { scope: "network" });
+  const zeroFillCapped = sustainedZeroFill(meter);
+  if (zeroFillCapped && !(await hasGravityRoom(env, day, userId, meter))) {
+    if (await cardRequestOut(env, userId, chatId, now)) return retryAfter(refuse("free_models_no_ads", AD_CHECK_MESSAGE, 429), AD_CHECK_WAIT_SECONDS * 1000);
+    await serveCards();
+    return refuse("free_models_no_ads", NO_ADS_ALL_MODELS_MESSAGE);
+  }
   // DAEX pays for it, and no ad has come for ten of this account's card requests in a row: it waits for a real one.
   if (fallbackOnly && noAdsHere(meter)) {
     // The turn's own ad request may be the one that ends it: the call comes again in a moment.
     if (await cardRequestOut(env, userId, chatId, now)) return retryAfter(refuse("free_models_no_ads", AD_CHECK_MESSAGE, 429), AD_CHECK_WAIT_SECONDS * 1000);
     await serveCards();
     return refuse("free_models_no_ads");
-  }
-  // A 403 in OpenAI's shape: OpenCode would send a bare 429 again and again.
-  // Applies to all Free Models (Gravity-hosted and own-key) so crowded unverified networks
-  // must verify GitHub or add a card before continuing.
-  if (networkFull) return refuse("free_models_connect_github", NETWORK_LIMIT_MESSAGE, undefined, { scope: "network" });
-  // Sustained zero-fill (`no_fill_streak >= 25`) caps even Gravity-hosted models at a smaller daily limit until a real ad arrives.
-  const zeroFillCapped = !fallbackOnly && sustainedZeroFill(meter);
-  if (zeroFillCapped && !(await hasGravityRoom(env, day, userId, meter))) {
-    if (await cardRequestOut(env, userId, chatId, now)) return retryAfter(refuse("free_models_no_ads", AD_CHECK_MESSAGE, 429), AD_CHECK_WAIT_SECONDS * 1000);
-    await serveCards();
-    return refuse("free_models_no_ads", NO_ADS_ALL_MODELS_MESSAGE);
   }
   const bar = await readFreeModelsBar(env, userId, settings, now);
   const isBarEmpty = barEmpty(bar);

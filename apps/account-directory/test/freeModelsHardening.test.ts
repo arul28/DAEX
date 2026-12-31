@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CLOUD_FREE_MODELS_TERMS_VERSION, CLOUD_PRICING_HEADER, CLOUD_PRICING_VERSION } from "../src/cloud/contract";
 import { GRAVITY_NO_FILL_PAUSE_STREAK, GRAVITY_ZERO_FILL_DAILY_CALLS } from "../src/cloud/freeModelsMeter";
 import { handleCloudRequest } from "../src/cloud/routes";
-import { buildCloudHarness, MINUTE, NOW, OWNER, seedAccount, type Harness, type Row } from "./cloudAccountHarness";
+import { buildCloudHarness, INSTANCE, MINUTE, NOW, OWNER, seedAccount, seedComputer, type Harness, type Row } from "./cloudAccountHarness";
 import { mintToken } from "./jwks";
 
 /**
@@ -149,22 +149,60 @@ describe("Free Models & Gravity Ads hardening", () => {
     harness.exec("update cloud_free_model_meters set calls = 400 where user_id = ?", OWNER);
     const zeroFillPaused = await chat();
     expect([zeroFillPaused.status, ((await zeroFillPaused.json()) as { error: Row }).error.code]).toEqual([403, "free_models_no_ads"]);
+
+    // After a quiet-day reset clears `card_at` while keeping `no_fill_streak >= 10`, a suppressed ad ask restores `card_at` without resetting `calls`,
+    // so 40 calls stay under the 200/400 thresholds instead of triggering the 15/40 no-card pause.
+    harness.exec("update cloud_free_model_meters set calls = 40, card_at = null where user_id = ?", OWNER);
+    expect(await (await askAd("turn-quiet-day-ask")).json()).toEqual({ ad: null, reason: "no_fill" });
+    expect(harness.row("select calls, card_at from cloud_free_model_meters where user_id = ?", OWNER)).toEqual({ calls: 40, card_at: clock });
+    expect((await chat()).status).toBe(200);
     harness.exec("update cloud_free_model_meters set calls = 351 where user_id = ?", OWNER);
 
-    // After 5 minutes elapse, a parallel burst of 4 turns sends AT MOST 1 probe to Gravity (atomic rate bucket) and still does NOT reset the meter on no_fill.
+    // After 5 minutes elapse, a parallel burst of 4 turns sends AT MOST 1 probe to Gravity (atomic rate bucket),
+    // losers on unclaimed turns return retryable `unavailable` (never terminal `no_fill`), and meter still does NOT reset.
     clock += 5 * MINUTE;
     harness.exec("update cloud_free_model_viewers set seen_at = ?", clock);
-    await Promise.all(["burst-1", "burst-2", "burst-3", "burst-4"].map((id) => askAd(id)));
+    Object.assign(harness.env, { PRICING_V3: "all" });
+    setting("pricing_v3", "all");
+    seedComputer(harness, { status: "running", awake_since: NOW });
+    harness.insert("cloud_chat_copies", {
+      user_id: OWNER, machine_key: "mk-1", chat_id: "chat-1", instance_id: INSTANCE, r2_key: "chats/1", updated_at: clock,
+    });
+    const burstResponses = await Promise.all(["burst-1", "burst-2", "burst-3", "burst-4"].map(async (id) => ({
+      id,
+      body: (await (await askAd(id, { instanceId: INSTANCE })).json()) as { ad: Row | null; reason?: string },
+    })));
     expect(adCalls).toBe(1);
+    expect(burstResponses.filter((r) => r.body.reason === "unavailable")).toHaveLength(3);
     expect(harness.row("select calls, no_fill_streak from cloud_free_model_meters where user_id = ?", OWNER)).toEqual({ calls: 351, no_fill_streak: 12 });
 
-    // A reply-end ask on the sent `no_fill_send` turn is suppressed from calling Gravity again, yet still records `#end:` / Pricing v3 backing without resetting the meter.
-    const sentRow = harness.row("select turn_id from cloud_sponsored_turns where user_id = ? and reason = 'no_fill_send' order by created_at desc limit 1", OWNER);
+    // A reply-end ask on the sent `no_fill_send` turn is suppressed from calling Gravity again, yet still writes the Pricing v3 reply proof for the cloud computer without resetting the meter.
+    const sentRow = harness.row("select turn_id from cloud_sponsored_turns where user_id = ? and reason in ('no_fill_send', 'no_fill_send_deferred') order by created_at desc limit 1", OWNER);
     expect(sentRow?.turn_id).toBeTruthy();
-    const replyEndSuppressed = await askAd(String(sentRow.turn_id), { phase: undefined });
+    const replyEndSuppressed = await askAd(String(sentRow.turn_id), { phase: undefined, instanceId: INSTANCE });
     expect(await replyEndSuppressed.json()).toEqual({ ad: null, reason: "no_fill" });
     expect(adCalls).toBe(1);
     expect(harness.row("select calls from cloud_free_model_meters where user_id = ?", OWNER).calls).toBe(351);
+    expect(harness.row("select instance_id from cloud_ad_proofs where user_id = ? and chat_id = 'chat-1' and turn_id = ? and kind = 'reply'", OWNER, String(sentRow.turn_id))).toEqual({ instance_id: INSTANCE });
+
+    // Deferred-target new cloud chat (Send before first inference -> `no_fill_send_deferred` -> inference verifies chat -> suppressed reply-end still backs the cloud computer).
+    clock += 6 * MINUTE;
+    harness.exec("update cloud_free_model_viewers set seen_at = ?", clock);
+    harness.insert("cloud_free_model_viewers", {
+      user_id: OWNER, chat_id: "chat-deferred", ip: PERSON_IP, ua: "ADE/1.2.160", device_type: "desktop", os: "macos", country: "US", seen_at: clock,
+    });
+    const deferredSend = await askAd("turn-deferred", { chatId: "chat-deferred", instanceId: INSTANCE, freeModels: true });
+    expect(await deferredSend.json()).toEqual({ ad: null, reason: "no_fill" });
+    expect(harness.row("select reason from cloud_sponsored_turns where user_id = ? and chat_id = 'chat-deferred' and turn_id = 'turn-deferred'", OWNER)).toEqual({ reason: "no_fill_send_deferred" });
+    harness.insert("cloud_free_model_chats", {
+      user_id: OWNER, chat_id: "chat-deferred", first_at: clock, last_at: clock, requests: 1, last_model: "deepseek-v4.1-flash",
+    });
+    harness.insert("cloud_chat_copies", {
+      user_id: OWNER, machine_key: "mk-1", chat_id: "chat-deferred", instance_id: INSTANCE, r2_key: "chats/deferred", updated_at: clock,
+    });
+    const deferredReply = await askAd("turn-deferred", { chatId: "chat-deferred", phase: undefined, instanceId: INSTANCE, freeModels: true });
+    expect(await deferredReply.json()).toEqual({ ad: null, reason: "no_fill" });
+    expect(harness.row("select instance_id from cloud_ad_proofs where user_id = ? and chat_id = 'chat-deferred' and turn_id = 'turn-deferred' and kind = 'reply'", OWNER)).toEqual({ instance_id: INSTANCE });
 
     // Exhausting daily ad quota (`fm_ad` = 400) while `noAdsHere` holds does NOT reset the meter via `DAILY_LIMITED`.
     clock += 6 * MINUTE;
@@ -195,6 +233,11 @@ describe("Free Models & Gravity Ads hardening", () => {
     expect([paused.status, pausedBody.error.code]).toEqual([403, "free_models_no_ads"]);
     expect(pausedBody.error.message.toLowerCase()).not.toContain("switch to another free model");
     expect(pausedBody.error.message.toLowerCase()).toContain("vpn");
+    // Own-key models also receive `NO_ADS_ALL_MODELS_MESSAGE` (not "switch to another free model") once Gravity is exhausted.
+    const ownKeyPaused = await chat({ model: "ade-free/minimax-m3.1-flash" });
+    const ownKeyPausedBody = await ownKeyPaused.json() as { error: { code: string; message: string } };
+    expect([ownKeyPaused.status, ownKeyPausedBody.error.code]).toEqual([403, "free_models_no_ads"]);
+    expect(ownKeyPausedBody.error.message.toLowerCase()).not.toContain("switch to another free model");
 
     // 2. Crowded unverified network (20+ unverified Free accounts on one IP in 24h) blocks Gravity Inference AND suppresses Gravity Ads.
     setting("free_github_gate", "open");

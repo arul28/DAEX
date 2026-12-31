@@ -145,7 +145,7 @@ export async function noFillCooldownRemainingMs(
   const cooldown = noFillCooldownMs(meter?.no_fill_streak ?? 0);
   if (cooldown <= 0) return 0;
   const row = await env.DB.prepare(
-    "select max(created_at) as last_at from cloud_sponsored_turns where user_id = ? and ad_json is null and reason in ('no_fill', 'no_fill_send', 'pending', 'pending_retry')",
+    "select max(created_at) as last_at from cloud_sponsored_turns where user_id = ? and ad_json is null and reason in ('no_fill', 'no_fill_send', 'no_fill_send_deferred')",
   ).bind(userId).first<{ last_at: number | null }>();
   if (row?.last_at == null) return 0;
   return Math.max(0, row.last_at + cooldown - now);
@@ -162,6 +162,19 @@ export function noFillStatement(env: CloudDb, userId: string, now: number, guard
 /** A real ad came for the account: the streak is over. Writes nothing while there is none. */
 export async function noteRealFill(env: CloudDb, userId: string): Promise<void> {
   await env.DB.prepare("update cloud_free_model_meters set no_fill_streak = 0 where user_id = ? and no_fill_streak > 0").bind(userId).run();
+}
+
+/**
+ * Records that the user's app asked for a card without resetting accumulated call/token counters.
+ * Used while `noAdsHere` defers meter resets so a quiet-day rollover (`card_at = null`) still
+ * distinguishes an account asking for ads on a zero-fill connection from one that never asks.
+ */
+export async function noteCardAsked(env: CloudDb, userId: string, now: number): Promise<void> {
+  await env.DB.prepare(`
+    insert into cloud_free_model_meters (user_id, calls, input_tokens, since_at, updated_at, card_at)
+    values (?, 0, 0, ?, ?, ?)
+    on conflict (user_id) do update set card_at = excluded.card_at
+  `).bind(userId, now, now, now).run();
 }
 
 /**
