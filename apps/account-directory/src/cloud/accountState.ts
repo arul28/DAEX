@@ -24,6 +24,7 @@ import { readSummaryRow, referralSummary } from "./referrals";
 import { periodBuildPhones } from "./phoneBuildMeter";
 import { periodPhones, phoneAccess, phoneAccessConfigured, phoneAccountStateFrom, type PhoneRow } from "./phones";
 import {
+  accountRules,
   cloudOffers,
   computerLimitOf,
   computerLimitPlanOf,
@@ -238,7 +239,12 @@ export async function buildAccountState(
     : undefined;
   return {
     ...(upstream ? { upstream: { ...upstream, credits: upstreamCredits } } : {}),
-    freeGithubGate: settings?.free_github_gate ?? "on",
+    // A burst-held Free account is individually under the GitHub gate even when global enrollment is open,
+    // so shipped Desktop/Web/iOS clients immediately surface the Connect GitHub action. Guarded on real
+    // `accountRules(account) === "free"` so a paid account using `test_plan = 'free'` with a stale hold is unaffected.
+    freeGithubGate: accountRules(account) === "free" && (freeGithub?.state === "no_github" || account.free_github_hold === "no_github")
+      ? "on"
+      : (settings?.free_github_gate ?? "on"),
     ...(pricing && knowsV3 ? { pricing } : {}),
     ...(sponsored ? { sponsored } : {}),
     ...(freeModels ? { freeModels } : {}),

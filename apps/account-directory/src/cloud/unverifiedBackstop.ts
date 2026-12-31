@@ -33,41 +33,102 @@ const DATACENTER_UNVERIFIED_DAILY_ACCOUNTS = 4;
  * Pure VPS / cloud / hosting AS organizations (via Cloudflare's free `request.cf.asOrganization`).
  * Explicitly excludes consumer ISPs, mobile carriers, universities, corporate office NATs, and
  * consumer privacy VPN backbone ASNs. Never used to hard-block verified, card-unlocked, or paid
- * users — only tightens unverified Free limits when multiple unverified accounts share the IP.
+ * users — only tightens unverified Free limits (`unverifiedLimit` / `isUnverifiedNetworkFull`,
+ * grouping IPv6 by `/48`).
  */
 const DATACENTER_AS_ORG = /\b(?:digitalocean|hetzner|ovh|vultr|choopa|constant company|amazon data services|google cloud|linode|akamai connected cloud|frantech|buyvm|contabo|leaseweb|scaleway|online s\.a\.s|alibaba|aliyun|tencent cloud|hostinger|kamatera|upcloud|equinix|packet host|stark industries|aeza|colocrossing|racknerd|hyonix|clawcloud|hostwinds|ramnode|it7 networks|bandwagon|dmit|virmach)\b/i;
 
+/**
+ * Budget single-tenant VPS hosts that routinely allocate an entire routed IPv6 `/48` (65,536 `/64`
+ * subnets) to one cheap VPS instance. Scoped separately from multi-tenant clouds (AWS, GCP, DO,
+ * Hetzner, OVH, etc.) so `freeNetworks.ts` / `blockIp` `/48` records cannot collaterally impact
+ * unrelated customers sharing a cloud region's `/48`.
+ */
+const VPS_SLASH48_AS_ORG = /\b(?:frantech|buyvm|contabo|stark industries|aeza|colocrossing|racknerd|hyonix|clawcloud|hostwinds|ramnode|it7 networks|bandwagon|dmit|virmach)\b/i;
+
+function cfAsOrganization(request: Request): string {
+  const cf = (request as Request & { cf?: { asOrganization?: unknown } }).cf;
+  return typeof cf?.asOrganization === "string" ? cf.asOrganization.trim() : "";
+}
+
 /** True when Cloudflare identifies the caller's ASN as a pure VPS/cloud/hosting datacenter. */
 export function isDatacenterAsn(request: Request): boolean {
-  const cf = (request as Request & { cf?: { asOrganization?: unknown } }).cf;
-  const org = typeof cf?.asOrganization === "string" ? cf.asOrganization.trim() : "";
+  const org = cfAsOrganization(request);
   return Boolean(org && DATACENTER_AS_ORG.test(org));
 }
 
-/** Canonicalizes a raw IPv4 or IPv6 string to an IPv4 address (`v4:...`) or IPv6 `/64` prefix (`v6:...::/64`), or null if invalid. */
-export function normalizeIpPrefixString(raw: string): string | null {
-  const ip = raw.trim();
-  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(ip) && ip.split(".").every((n) => Number(n) <= 255)) return "v4:" + ip.split(".").map(Number).join(".");
+/** True when Cloudflare identifies the caller's ASN as a budget VPS host that assigns routed `/48`s per VPS. */
+export function isVpsSlash48Asn(request: Request): boolean {
+  const org = cfAsOrganization(request);
+  return Boolean(org && VPS_SLASH48_AS_ORG.test(org));
+}
+
+function parseIpv6Parts(ip: string): string[] | null {
   if (!ip.includes(":") || !/^[a-f0-9:.]+$/i.test(ip)) return null;
   // URL validates and canonicalizes embedded IPv4 and the compressed zero run.
   let canonical: string;
   try { canonical = new URL("https://[" + ip + "]").hostname.slice(1, -1); } catch { return null; }
   const [head, tail] = canonical.split("::").map((side) => side ? side.split(":") : []);
   const parts: string[] = tail ? [...head, ...Array(8 - head.length - tail.length).fill("0"), ...tail] : head;
+  return parts.length === 8 ? parts : null;
+}
+
+/** Canonicalizes a raw IPv4 or IPv6 string to an IPv4 address (`v4:...`) or IPv6 `/64` prefix (`v6:...::/64`), or null if invalid. */
+export function normalizeIpPrefixString(raw: string): string | null {
+  const ip = raw.trim();
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(ip) && ip.split(".").every((n) => Number(n) <= 255)) return "v4:" + ip.split(".").map(Number).join(".");
+  const parts = parseIpv6Parts(ip);
+  if (!parts) return null;
   if (parts.slice(0, 6).join(":") === "0:0:0:0:0:ffff") {
     return "v4:" + parts.slice(6).map((part) => parseInt(part, 16)).flatMap((n) => [n >> 8, n & 255]).join(".");
   }
   return "v6:" + parts.slice(0, 4).join(":") + "::/64";
 }
 
+/**
+ * Canonicalizes a native IPv6 address to its `/48` prefix (`v6:...::/48`) for VPS/datacenter ASN
+ * grouping and blocking (a single VPS typically receives a routed `/48` = 65,536 `/64` subnets).
+ * Returns null for IPv4, IPv4-mapped IPv6, or invalid addresses.
+ */
+export function normalizeIpPrefix48String(raw: string): string | null {
+  const parts = parseIpv6Parts(raw.trim());
+  if (!parts || parts.slice(0, 6).join(":") === "0:0:0:0:0:ffff") return null;
+  return "v6:" + parts.slice(0, 3).join(":") + "::/48";
+}
+
+function rawClientIp(request: Request, env: Pick<CloudEnv, "SENTRY_ENVIRONMENT" | "CLOUD_ENVIRONMENT">): string {
+  return (request.headers.get("cf-connecting-ip") || (!isProduction(env) && env.CLOUD_ENVIRONMENT !== "production" && request.headers.get("x-forwarded-for")?.split(",")[0]) || "").trim();
+}
+
 export function normalizeClientIpPrefix(request: Request, env: Pick<CloudEnv, "SENTRY_ENVIRONMENT" | "CLOUD_ENVIRONMENT">): string | null {
-  const ip = (request.headers.get("cf-connecting-ip") || (!isProduction(env) && env.CLOUD_ENVIRONMENT !== "production" && request.headers.get("x-forwarded-for")?.split(",")[0]) || "").trim();
-  return normalizeIpPrefixString(ip);
+  return normalizeIpPrefixString(rawClientIp(request, env));
+}
+
+export function normalizeClientIpPrefix48(request: Request, env: Pick<CloudEnv, "SENTRY_ENVIRONMENT" | "CLOUD_ENVIRONMENT">): string | null {
+  return normalizeIpPrefix48String(rawClientIp(request, env));
 }
 
 export async function clientPrefixHash(env: CloudEnv, request: Request) {
   const prefix = normalizeClientIpPrefix(request, env);
   return prefix ? workerKeyedHash(env, "ade-cloud-unverified-ip-v1", prefix) : null;
+}
+
+export async function clientPrefix48Hash(env: CloudEnv, request: Request) {
+  const prefix = normalizeClientIpPrefix48(request, env);
+  return prefix ? workerKeyedHash(env, "ade-cloud-unverified-ip-v1", prefix) : null;
+}
+
+/**
+ * Keyed hash of the caller's network prefix: IPv6 `/48` when on a pure VPS/datacenter ASN so
+ * rotating across `/64` subnets inside one VPS allocation shares one bucket; IPv4 or IPv6 `/64`
+ * everywhere else so residential ISPs keep per-household granularity.
+ */
+export async function effectiveClientPrefixHash(env: CloudEnv, request: Request, datacenter: boolean): Promise<string | null> {
+  if (datacenter) {
+    const hash48 = await clientPrefix48Hash(env, request);
+    if (hash48) return hash48;
+  }
+  return clientPrefixHash(env, request);
 }
 
 /**
@@ -91,7 +152,8 @@ export async function unverifiedLimit(
   const none = { refusal: null, soft: false };
   if (kind !== "free_model_turn") await noteFreeNetwork(env as GravityEnv, request, account, now);
   if (!(await isUnverifiedFreeAccount(env, account))) return none;
-  let hash = await clientPrefixHash(env, request);
+  const datacenter = options?.datacenter ?? isDatacenterAsn(request);
+  let hash = await effectiveClientPrefixHash(env, request, datacenter);
   if (!hash) {
     logCloud("cloud.unverified_ip_missing", { kind });
     // A single shared bucket bounds missing or malformed IPs even during open enrollment.
@@ -115,7 +177,6 @@ export async function unverifiedLimit(
     env.DB.prepare("select count from cloud_unverified_ip_windows where ip_prefix_hash = ? and window_hour = ? and kind = ?").bind(hash, hour, kind),
   ]);
   const { week, day } = counts.results[0] as { week: number; day: number };
-  const datacenter = options?.datacenter ?? isDatacenterAsn(request);
   const dailyAccountCap = datacenter ? DATACENTER_UNVERIFIED_DAILY_ACCOUNTS : UNVERIFIED_DAILY_ACCOUNTS;
   const hard = day >= dailyAccountCap || Number(window.results[0].count) > HOURLY_CAP[kind];
   if (hard) {
@@ -140,7 +201,8 @@ export async function isUnverifiedNetworkFull(
   now: number,
 ): Promise<boolean> {
   if (!(await isUnverifiedFreeAccount(env, account))) return false;
-  const hash = (await clientPrefixHash(env, request)) ?? (await workerKeyedHash(env, "ade-cloud-unverified-ip-v1", "unknown"));
+  const datacenter = isDatacenterAsn(request);
+  const hash = (await effectiveClientPrefixHash(env, request, datacenter)) ?? (await workerKeyedHash(env, "ade-cloud-unverified-ip-v1", "unknown"));
   const hour = Math.floor(now / HOUR);
   const [counts, window] = await env.DB.batch<Record<string, number>>([
     env.DB.prepare("select count(*) as day from cloud_unverified_ip_accounts where ip_prefix_hash = ? and created_at >= ?").bind(hash, now - DAY),
@@ -148,7 +210,7 @@ export async function isUnverifiedNetworkFull(
   ]);
   const day = Number(counts.results[0]?.day ?? 0);
   const hourly = Number(window.results[0]?.count ?? 0);
-  const dailyAccountCap = isDatacenterAsn(request) ? DATACENTER_UNVERIFIED_DAILY_ACCOUNTS : UNVERIFIED_DAILY_ACCOUNTS;
+  const dailyAccountCap = datacenter ? DATACENTER_UNVERIFIED_DAILY_ACCOUNTS : UNVERIFIED_DAILY_ACCOUNTS;
   return day >= dailyAccountCap || hourly > HOURLY_CAP.free_model_turn;
 }
 

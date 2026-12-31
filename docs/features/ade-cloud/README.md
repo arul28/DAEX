@@ -2620,9 +2620,14 @@ behind each new proof or meter reset.
 `free_github_gate` is the safety switch (`on` or `open`; default in code is
 `on`, production runs `open`). With `open`, a Free account needs only a DAEX
 account — no GitHub and no card — for cloud computers of every size, Cloud
-Macs, cloud iPhones, DAEX-hosted projects, automations, DAEX Free Models,
-no-Mac install links (cloud unsigned `.ipa` builds) and cloud TestFlight
-releases. Clients suppress the `no_github` prompt.
+Macs, live cloud iPhones, DAEX-hosted projects, automations, and DAEX Free
+Models. Zero-credit cloud device builds (no-Mac install links / `build.unsigned_ipa`
+and cloud TestFlight releases / `build.release`) always require a verified 30+
+day GitHub account or a card on file on Free (`403 github_required`), even when
+`free_github_gate` is `open`. Clients suppress the `no_github` prompt while
+`freeGithubGate` is `open`, except for accounts individually burst-held with
+`free_github_hold = 'no_github'`, which receive `freeGithubGate: "on"` so
+shipped Desktop/Web/iOS clients immediately surface the Connect GitHub UI.
 
 - **Too-new GitHub = no GitHub.** While `free_github_gate` is `open`, a GitHub
   account younger than 30 days (App-grant or Clerk sign-in) and a Clerk GitHub
@@ -2665,15 +2670,19 @@ releases. Clients suppress the `no_github` prompt.
   (`node scripts/cloud-owner.mjs set free_github_gate open` writes the same
   switch.)
 
-The limiter groups requests by keyed hash of IPv4 address or IPv6 /64.
+The limiter groups requests by keyed hash of IPv4 address or IPv6 /64 (or IPv6
+/48 on pure VPS/datacenter ASNs so rotating across /64 subnets inside one VPS
+allocation shares one bucket; `cloud_free_ip_accounts` / `blockIp` restricts
+/48 grouping to routed-`/48` budget VPS ASNs so multi-tenant cloud regions stay
+/64 for verified/paid users).
 If more than three unverified accounts use a network in seven days, each
 can create only one Small computer, and each has the $0.50 daily bar below. A
 backstop trip does both to every such account for 24 hours. At 20 accounts in
-24 hours, the server refuses new hosted projects, new computers, cloud iPhones,
-automations, cloud device builds and calls on DAEX's own model key. A network
-also gets at most 10 cloud creation requests (computers, iPhones, automations
-and cloud device build starts), 15 hosted project creation requests and 1,500
-model calls per hour, all its unverified accounts together.
+24 hours (4 on datacenter ASNs), the server refuses new hosted projects, new
+computers, cloud iPhones, automations, and calls on DAEX's own model key. A
+network also gets at most 10 cloud creation requests (computers, iPhones,
+simulator builds, and automations), 15 hosted project creation requests and
+1,500 model calls per hour, all its unverified accounts together.
 
 On DAEX Free Models an unverified Free account may use $0.50 a UTC day of
 DAEX's own key (including Muse, MiniMax, Luna and Haiku), regardless of ads.

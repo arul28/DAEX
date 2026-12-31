@@ -2849,8 +2849,6 @@ async function deviceBuildAllowance(
   let account = await loadAccount(env, userId, now);
   if (startRequest) {
     account = await settleStartAccount(env, account, startRequest, now, waitUntil);
-    const network = await unverifiedLimit(env, startRequest, account, "cloud_create", now, waitUntil);
-    if (network.refusal) return { refusal: network.refusal };
   } else if (await settleFreePlanGithub(env, account, { now, waitUntil })) {
     account = await loadAccount(env, userId, now);
   }
@@ -2864,9 +2862,15 @@ async function deviceBuildAllowance(
       const hold = await freePlanGithubOf(env, account);
       return { refusal: fail("free_github_hold", hold.sentence ?? "This account's free plan is on hold.", 403) };
     }
-    if (await freeGateClosed(env, account)) {
+    // Zero-credit device builds (`build.release` / `build.unsigned_ipa`) always require GitHub or a card on Free,
+    // even when global enrollment is open, while live Cloud iPhone simulators stay open on Day 1.
+    if (await isUnverifiedFreeAccount(env, account)) {
       return { refusal: fail("github_required", "Connect GitHub or add a card to start a cloud build.", 403) };
     }
+  }
+  if (startRequest) {
+    const network = await unverifiedLimit(env, startRequest, account, "cloud_create", now, waitUntil);
+    if (network.refusal) return { refusal: network.refusal };
   }
   const limitMicros = deviceBuildLimitMicros(CLOUD_PLANS[plan].priceUsd);
   // A build that ended with nobody following it still holds all it was granted: settled first, so the next one gets

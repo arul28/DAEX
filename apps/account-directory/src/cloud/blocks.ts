@@ -1,6 +1,6 @@
 import { ACCOUNT_DELETED_MESSAGE, deletedAccountKey, deletedKeyOf, deletionRecorded, isDeletedAccountKey } from "./deletedAccount";
 import { workerKeyedHash } from "./freePlan";
-import { clientPrefixHash } from "./unverifiedBackstop";
+import { clientPrefix48Hash, clientPrefixHash } from "./unverifiedBackstop";
 import { sha256Hex } from "../../../worker-common/src/crypto";
 import { trustedHttpsOrigin } from "../trustedOrigin";
 import { captureCloudSafety, type CloudSafetyExtra, type CloudSafetyStep, type CloudWaitUntil } from "./analytics";
@@ -248,10 +248,17 @@ async function cachedEmailDomainBlocked(env: CloudDb, userId: string, blocked: R
 // are checked against the local D1 Clerk cache with zero Clerk API calls and also
 // verified whenever Clerk is already consulted for an email block.
 export async function identityBlocked(env: CloudEnv, userId: string, request: Request): Promise<boolean> {
-  const hash = await clientPrefixHash(env, request);
+  const [hash, hash48] = await Promise.all([clientPrefixHash(env, request), clientPrefix48Hash(env, request)]);
   // A shared network is a temporary signal. The identity block itself persists.
-  if (hash && await env.DB.prepare("select 1 from cloud_blocks where ip_prefix_hash = ? and created_at > ? limit 1")
-    .bind(hash, Date.now() - 7 * DAY_MS).first()) return true;
+  // Checking `/48` alongside `/64` only matches rows explicitly recorded for a blocked VPS/datacenter ASN.
+  const since = Date.now() - 7 * DAY_MS;
+  if (hash && hash48 && hash48 !== hash) {
+    if (await env.DB.prepare("select 1 from cloud_blocks where ip_prefix_hash in (?, ?) and created_at > ? limit 1")
+      .bind(hash, hash48, since).first()) return true;
+  } else if (hash) {
+    if (await env.DB.prepare("select 1 from cloud_blocks where ip_prefix_hash = ? and created_at > ? limit 1")
+      .bind(hash, since).first()) return true;
+  }
   const { domains: blockedDomains } = await readBlockedEmailDomains(env);
   if (await cachedEmailDomainBlocked(env, userId, blockedDomains)) return true;
   if (!env.CLERK_SECRET_KEY || !await env.DB.prepare("select 1 from cloud_blocks where email_hash is not null limit 1").first()) return false;

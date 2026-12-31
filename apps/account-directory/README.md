@@ -962,9 +962,11 @@ new phones (503 `phone_paused`) while running ones finish. The feature doc is
   migration `0170_cloud_phone_build_metering.sql`). Deploy the migration before the
   Worker. The start needs `buildCredits: true`, else 409 `phone_needs_update`.
   Install links and TestFlight builds (`build.unsigned_ipa`, `build.release`)
-  use no credits. They have a monthly allowance of their own
-  (`deviceBuildLimitMicros`); past it, 503 `phone_busy` with `reason:
-  "cloud_build_allowance"` and one `cloud_build_allowance_hit` in Sentry and PostHog.
+  use no credits and require a verified 30+ day GitHub account or a card on
+  file on Free even when `free_github_gate=open` (403 `github_required`). They
+  have a monthly allowance of their own (`deviceBuildLimitMicros`); past it,
+  503 `phone_busy` with `reason: "cloud_build_allowance"` and one
+  `cloud_build_allowance_hit` in Sentry and PostHog.
 - The phone draws from the account's credits at one a minute (`credits.ts`):
   the plan's, then earned ones, then any minute while extra credits (the
   extra-hours switch) are on. Each phone is a `cloud_phones` row (label
@@ -1217,9 +1219,16 @@ Reopening clears missing and young GitHub holds on the next check.
     accounts (`cloud_signup_burst_holds`, migration `0175`) and automatically
     locks unverified Free accounts in the burst (`free_github_hold = 'no_github'`,
     `included_milli = 0`, stripping DAEX Free Models and free credits until they
-    connect a 30+ day GitHub account; verified, card-unlocked, exempt, and paid
-    accounts stay untouched); reaching 5 in an hour also sends the owner alert
-    email (at most once per hour per address)
+    connect a 30+ day GitHub account, and returning `freeGithubGate: "on"` on
+    `GET /cloud/account` so shipped clients surface the GitHub hold immediately;
+    verified, card-unlocked, exempt, and paid accounts stay untouched); reaching
+    5 in an hour also sends the owner alert email (at most once per hour per
+    address). Pure VPS/datacenter ASNs normalize IPv6 traffic to `/48` across
+    unverified network limits (`unverifiedLimit` / `isUnverifiedNetworkFull`),
+    and routed-`/48` budget VPS ASNs (e.g. FranTech/BuyVM) also group and block
+    at `/48` in `cloud_free_ip_accounts` / `blockIp` so rotating across `/64`
+    subnets inside one VPS allocation shares one bucket and block while
+    multi-tenant clouds and residential IPv6 stay `/64` for verified/paid users.
   - free use at 50%, 80% and 100% of the cap (once each a month per cap value)
   - DAEX's own model key past its daily warning, and at its hard daily cap
   - a card used again for a free unlock

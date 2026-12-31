@@ -693,10 +693,12 @@ daex apple launch --machine cloud   # one command on the phone
   - **Team and bundle id:** `--team`, else the app target's
     `DEVELOPMENT_TEAM` (Expo: `ios.appleTeamId`); with neither the step fails
     with what to set. `--bundle-id` is a check, never a rename.
-  - **Money and limits:** Free and paid plans (no GitHub and no card needed on
-    Free while `free_github_gate` is `open`; `GET /cloud/phone` exposes
-    `freeSignedRelease: true` so clients don't offer Free cloud releases to
-    older servers). No phone and no credits. Shares one monthly build
+  - **Money and limits:** Free and paid plans (on Free, zero-credit device
+    builds require a verified 30+ day GitHub account or a card on file even
+    when `free_github_gate` is `open`, while live Cloud iPhone simulators stay
+    open on Day 1; `GET /cloud/phone` exposes `freeSignedRelease: true` so
+    clients don't offer Free cloud releases to older servers). No phone and no
+    credits. Shares one monthly build
     allowance (`deviceBuildAllowance` in `phones.ts`; `standaloneAllowance` counts only rows of
     `kind` `release` and `unsigned_ipa`, never a simulator build or a phone) with no-Mac install links
     (`build.unsigned_ipa`): `deviceBuildLimitMicros(CLOUD_PLANS[plan].priceUsd)`, the plan's price and
@@ -706,9 +708,11 @@ daex apple launch --machine cloud   # one command on the phone
     (`cloud_phone_builds`), capped at `Math.min(REVYL_BUILD_MAX_SECONDS (1,800 s / 30 min), budget.perConsumerSeconds)`
     (user copy says "usually under 30 minutes", then about 5 to 30 minutes for
     Apple to process TestFlight uploads). On
-    Free, `deviceBuildAllowance` also enforces `unverifiedLimit` (`cloud_create`),
-    `free_refused_at` (403 `free_plan_refused`), `free_github_hold` (403
-    `free_github_hold`) and `freeGateClosed` (403 `github_required`). Past
+    Free, `deviceBuildAllowance` enforces `free_refused_at` (403
+    `free_plan_refused`), `free_github_hold` (403 `free_github_hold`), and
+    `isUnverifiedFreeAccount` (403 `github_required`) before `unverifiedLimit`
+    (`cloud_create`, so rejected unverified device-build attempts never burn
+    the network's hourly quota). Past
     the monthly limit, 503 `phone_busy` (`reason: "cloud_build_allowance"`) says that install links and
     TestFlight builds are paused for now, that a Mac can still build, and that the Cloud iPhone and
     chats still work. It sends one Sentry warning and one PostHog event, both named `cloud_build_allowance_hit`.
