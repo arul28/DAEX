@@ -1233,6 +1233,7 @@ describe("ADE Cloud account", () => {
     }],
     ["deleting your own account in the app removes its data within a minute with no webhook from Clerk; a delete Clerk refuses records and removes nothing", async () => {
       seedComputer(harness);
+      for (const user of [OWNER, OTHER]) harness.insert("clerk_session_checks", { user_id: user, clerk_session_id: "session" });
       harness.insert("machines", { user_id: OWNER, machine_key: "key-desk", name: "Studio", last_seen_at: NOW - DAY });
       const env = { ...(harness.env as unknown as AccountSelfDeleteEnv), CLERK_SECRET_KEY: "sk_test_clerk" };
       const selfDelete = (clerkStatus: number) => handleAccountSelfDeleteRequest(
@@ -1241,16 +1242,15 @@ describe("ADE Cloud account", () => {
         (async () => new Response(null, { status: clerkStatus })) as unknown as typeof fetch,
       );
       const cron = async (at: number) => { clock = NOW + at; await runAccountErasureRepeats(clerkDeletionEnv(), clock); };
-
-      expect((await selfDelete(503)).status).toBe(502);
+      for (const status of [403, 429, 503]) expect((await selfDelete(status)).status).toBe(502);
       await cron(60_000);
       expect(harness.rows("select user_id from account_erasures")).toEqual([]);
       expect(harness.rows("select machine_key from machines")).toEqual([{ machine_key: "key-desk" }]);
       expect(computer(harness).deleted_at).toBeNull();
-
       clock = NOW;
       expect((await selfDelete(200)).status).toBe(200);
       await cron(60_000);
+      expect(harness.rows("select user_id from clerk_session_checks")).toEqual([{ user_id: OTHER }]);
       expect(harness.rows("select machine_key from machines")).toEqual([]);
       expect(computer(harness).deleted_at).toBe(NOW + 60_000);
       // That first run was the deletion itself: the repeats keep the webhook's times, the first 15 minutes after.

@@ -421,9 +421,14 @@ struct HubRemoveProjectsSheet: View {
     var tone: ADEKitTone = .neutral
     switch step {
     case .idle:
-      lines = [single
-        ? "Your project list forgets it. Lanes and chats come back if you add it again."
-        : "Your project list forgets \(project.name). Lanes and chats come back if you add it again."]
+      if project.storageKind == "daex" {
+        tone = .warn
+        lines = ["Your private project on \(Brand.name) becomes read-only immediately. Restore it within 30 days or \(Brand.name) deletes it automatically."]
+      } else {
+        lines = [single
+          ? "Your project list forgets it. Lanes and chats come back if you add it again."
+          : "Your project list forgets \(project.name). Lanes and chats come back if you add it again."]
+      }
       let projectTargets = targets.filter { $0.item.accountProject?.id == project.id }
       // One computer can hold two folders of a project: count computers.
       let offline = Set(projectTargets.filter { !isReachable($0.copy.phoneKey) }.map(\.copy.computerKey)).count

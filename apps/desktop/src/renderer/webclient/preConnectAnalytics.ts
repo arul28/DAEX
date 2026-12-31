@@ -37,6 +37,7 @@
  * answers, and is dropped anywhere else), and never after daex.dev passed this
  * browser's analytics-off or GPC along (`?daex_gm=0`).
  */
+import { accountDeleteAnalyticsProperties } from "../../shared/accountDelete";
 import {
   decodeGravityAttribution,
   encodeGravityAttribution,
@@ -804,8 +805,9 @@ function webGithubConnectProps(extra: Record<string, string> | undefined): Recor
   return out;
 }
 
-const WEB_DIRECT_FEATURES = new Set(["home", "onboarding", "projects", "artifacts"]);
+const WEB_DIRECT_FEATURES = new Set(["home", "onboarding", "projects", "artifacts", "account"]);
 const WEB_DIRECT_ACTIONS = new Set([
+  "delete_account",
   "home_landing_seen",
   "home_sample_prompt_used",
   "home_prompt_attempted",
@@ -870,6 +872,14 @@ export function tryCaptureWebDirectFeature(input: Omit<ProductAnalyticsCapture, 
   const feature = typeof input.properties.feature === "string" ? input.properties.feature : "";
   const action = typeof input.properties.action === "string" ? input.properties.action : "";
   if (!WEB_DIRECT_FEATURES.has(feature) || !WEB_DIRECT_ACTIONS.has(action)) return false;
+  if (feature === "account" || action === "delete_account") {
+    const deletion = accountDeleteAnalyticsProperties(input.properties);
+    if (!deletion) return false;
+    // Keep retries distinct under the daily budget, with one fixed key in local storage.
+    void enqueue("ade_feature_used", "web_direct:account:delete_account", 0,
+      { ...deletion, source: "web_pre_connect" }, currentUserId).catch(() => undefined);
+    return true;
+  }
   const sanitized: Record<string, string | number | boolean> = {
     feature,
     action,

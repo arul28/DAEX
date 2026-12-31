@@ -14902,9 +14902,13 @@ export function registerIpc({
 
   // The person deletes their own account (Settings › Account). Account level:
   // no pin. The token stays in main; the account server removes the rest.
-  handle(IPC.accountDelete, async (): Promise<AdeAccountStatus> => {
+  handle(IPC.accountDelete, async (_event, expectedUserId?: string | null): Promise<AdeAccountStatus> => {
+    // Older windows sent no argument. Pin their current account before any await.
+    const owner = expectedUserId === undefined ? accountBridge.status().userId : expectedUserId;
     await endVoiceCallsBeforeSignOut();
-    const status = await accountBridge.deleteAccount();
+    const status = await accountBridge.deleteAccount(owner);
+    // Another account signed in before the directory confirmed deletion.
+    if (status.signedIn) return status;
     clearAllRemoteArtifactImageCaches();
     setActiveAccountSettingsCacheOwner(null, harnessPresetsAdeDir);
     clearComposioActiveCache(harnessPresetsAdeDir);

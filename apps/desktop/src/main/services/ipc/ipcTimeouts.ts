@@ -4,6 +4,7 @@ import { BOTS_CALL_WRITE_TIMEOUT_MS, botsCallRpcTimeoutMs } from "../bots/botCal
 import { BOTS_CALL_NON_WAKING_METHODS } from "../adeActions/actionPolicy";
 import { MCP_SIGN_IN_TIMEOUT_MS } from "../mcp/mcpOAuth";
 import { IPC } from "../../../shared/ipc";
+import { ACCOUNT_DELETE_TIMEOUT_MS } from "../../../shared/accountDelete";
 import { ACCOUNT_PUBLISH_REQUEST_TIMEOUT_MS } from "../../../shared/accountProjectPublish";
 import { actionWaitsWhileRunning, chatWriteDedupeId, isReplaySafeAdeAction } from "../../../shared/adeActionAccess";
 import {
@@ -294,6 +295,9 @@ export function ipcInvokeTimeoutMs(channel: string, args: readonly unknown[] = [
   // queries the account directory (with 401 retry), which after sleep/wake can
   // exceed the 30 s default IPC timer (`ADE-DESKTOP-7F`).
   if (channel === IPC.accountListMachines) return CLOUD_LIST_MACHINES_IPC_TIMEOUT_MS;
+  // The directory timer starts after token acquisition. Leave it time to
+  // report its own timeout, or to finish signing out after a successful delete.
+  if (channel === IPC.accountDelete) return ACCOUNT_DELETE_TIMEOUT_MS + 30_000;
   // Scout (`bots.call` / `bots.adoptChat`) routes directly to the scout's home
   // without registering a project: never pad it with the 4.5-minute project
   // setup budget. Size each IPC timer monotonically above connect + inner RPC

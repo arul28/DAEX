@@ -455,6 +455,23 @@ const NON_APP_EVENTS = Object.freeze([
 /** The desktop "Star ADE on GitHub" pill's facts. */
 const STAR_PROMPT = eventProperty(PROPERTIES.FEATURE, "star_prompt");
 
+function accountDeletionAttempts(failedOnly = false) {
+  const properties = [
+    eventProperty(PROPERTIES.FEATURE, "account"),
+    eventProperty(PROPERTIES.ACTION, "delete_account"),
+    eventProperty(PROPERTIES.OUTCOME, failedOnly ? "failed" : ["completed", "failed"]),
+  ];
+  return trends({
+    series: [
+      eventNode(EVENTS.FEATURE_USED, "Desktop and web", { properties }),
+      eventNode(EVENTS.MOBILE_FEATURE_USED, "iOS", { properties }),
+    ],
+    interval: "day",
+    dateFrom: "-30d",
+    breakdowns: [PROPERTIES.CLIENT, failedOnly ? PROPERTIES.REASON : PROPERTIES.OUTCOME],
+  });
+}
+
 function trends({
   series,
   interval = "week",
@@ -1771,6 +1788,18 @@ export const dashboardSpec = Object.freeze({
             query.source.breakdownFilter = { breakdown: PROPERTIES.VARIANT, breakdown_type: "event" };
             return query;
           })(),
+        ),
+        insight(
+          "account-deletion-outcomes",
+          "Account deletion attempts by outcome",
+          "Daily attempts by client and reported outcome. A person can retry after a lost response. The weekly Clerk webhook chart counts actual deletions.",
+          accountDeletionAttempts(),
+        ),
+        insight(
+          "account-deletion-failures",
+          "Account deletion failures by reason",
+          "Daily failed attempts by client and failure reason. A timeout means the client did not receive confirmation. Deletion may still have succeeded.",
+          accountDeletionAttempts(true),
         ),
         insight(
           "weekly-account-deletions",

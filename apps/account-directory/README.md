@@ -1806,7 +1806,7 @@ GitHub repository. A copy is one folder of that repository on one machine.
 | `GET /account/projects?since=<cursor>` | phone, web, brain | Projects that changed after `since`. No `since`, or an old one, gives the whole list with `reset: true`. |
 | `GET /account/projects/changes?since=<cursor>` | phone, web, brain | Waits for a change. It answers `{ cursor }` at once when the cursor is not `since` or a change comes, else after 45 s. |
 | `POST /account/projects` | phone, web, brain | An explicit add. It returns the existing project when the account has it, and brings back a removed one. |
-| `POST /account/projects/:id/remove` | phone, web, brain | Removes the project. The row stays as a tombstone. The machines keep their folders. |
+| `POST /account/projects/:id/remove` | phone, web, brain | Removes the project from the list and keeps a tombstone. Local folders stay in place. For an unpublished DAEX-hosted repository, writes stop immediately and the owner has 30 days to restore it before automatic deletion. |
 | `PUT /account/projects/copies` | brain only | Replaces all copies of one machine in one request. A browser Origin is refused. |
 
 Every route takes the account token, and every statement names the caller's

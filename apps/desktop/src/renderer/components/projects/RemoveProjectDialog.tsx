@@ -1,5 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { CheckCircle, CircleDashed, CircleNotch, CloudSlash, Desktop, Question, Trash, UserCircle, Warning, XCircle } from "@phosphor-icons/react";
+import { accountProjectStorageKind } from "../../../shared/accountProject";
+import { isDaexHostedRemote } from "../../../shared/codeHost";
 import {
   liveSessionCount,
   summarizeCopyWork,
@@ -12,6 +14,7 @@ import { isRemoteOutcomeUnknownError } from "../../../shared/runtimeErrors";
 import { extractError } from "../../lib/format";
 import { Dialog } from "../ui/dialog/Dialog";
 import { noteAccountProjectChange } from "../../state/accountProjectListClient";
+import { useAccountProjectList } from "../../state/accountProjectListStore";
 import { COLORS, MONO_FONT, SANS_FONT } from "../lanes/laneDesignTokens";
 import type { CopyMachine } from "./projectCopies";
 import { useCopyJobs, watchCopyJobs } from "./projectCopyJobs";
@@ -170,6 +173,7 @@ export function RemoveProjectDialog({
   onRemoved: (result: RemoveProjectResult) => void;
 }) {
   const { projectName, repoKey, current, copies, accountProjectId, onRemoveFromList } = target;
+  const accountProject = useAccountProjectList().projects.find((project) => project.id === accountProjectId);
   const canLeaveAccount = accountProjectId != null && typeof window.ade?.project?.accountRemove === "function";
   const [scope, setScope] = useState<Scope>(onRemoveFromList ? "list" : current ? "this" : "account");
   const [accountStep, setAccountStep] = useState<AccountStep>({ kind: "idle" });
@@ -417,6 +421,7 @@ export function RemoveProjectDialog({
           {scope === "account" ? (
             <AccountRow
               first
+              hosted={accountProject ? accountProjectStorageKind(accountProject) === "daex" : isDaexHostedRemote(repoKey)}
               step={accountStep}
               offlineCount={rows.filter((copy) => !copy.machine.online).length}
               noComputers={rows.length === 0}
@@ -489,18 +494,22 @@ function ChoiceRow({
 /** The account's part of "From my account": its own row, above the computers. */
 function AccountRow({
   first,
+  hosted,
   step,
   offlineCount,
   noComputers,
 }: {
   first: boolean;
+  hosted: boolean;
   step: AccountStep;
   offlineCount: number;
   noComputers: boolean;
 }) {
   let glyph: React.ReactNode = <UserCircle size={14} weight="regular" aria-hidden />;
   let line: { text: string; tone?: "danger" } = {
-    text: "Your project list forgets it. Lanes and chats come back if you add it again.",
+    text: hosted
+      ? `Your private project on ${BRAND.NAME} becomes read-only immediately. Restore it within 30 days or ${BRAND.NAME} deletes it automatically.`
+      : "Your project list forgets it. Lanes and chats come back if you add it again.",
   };
   if (step.kind === "running") {
     glyph = <CircleNotch size={13} weight="bold" className="animate-spin" aria-hidden />;

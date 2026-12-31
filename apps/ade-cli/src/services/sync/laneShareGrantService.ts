@@ -48,8 +48,8 @@ export type LaneShareGrantErrorCode =
   | "invalid_response";
 
 export class LaneShareGrantError extends Error {
-  constructor(readonly code: LaneShareGrantErrorCode, message: string) {
-    super(message);
+  constructor(readonly code: LaneShareGrantErrorCode, message: string, options?: ErrorOptions) {
+    super(message, options);
     this.name = "LaneShareGrantError";
   }
 }
@@ -273,7 +273,7 @@ export function resolveLaneShareDirectoryBase(access: Pick<LaneShareDirectoryAcc
 export async function sendLaneShareDirectoryRequest(
   access: LaneShareDirectoryAccess,
   baseUrl: string,
-  request: { method: "GET" | "POST" | "PATCH" | "PUT"; path: string; body?: Record<string, unknown> },
+  request: { method: "GET" | "POST" | "PATCH" | "PUT"; path: string; body?: Record<string, unknown>; timeoutMs?: number },
 ): Promise<{ status: number; body: unknown }> {
   let token: string | null;
   try {
@@ -284,7 +284,7 @@ export async function sendLaneShareDirectoryRequest(
   if (!token) throw new LaneShareGrantError("signed_out", `This machine is not signed in to a ${BRAND.NAME} account.`);
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), request.timeoutMs ?? REQUEST_TIMEOUT_MS);
   timer.unref?.();
   const correlationId = createAccountDirectoryCorrelationId();
   const send = (accessToken: string): Promise<Response> =>
@@ -316,12 +316,15 @@ export async function sendLaneShareDirectoryRequest(
       }
     } catch (error) {
       if (error instanceof LaneShareGrantError) throw error;
-      throw markExpected(new LaneShareGrantError("unavailable", "The account directory could not be reached."), "network");
+      throw markExpected(new LaneShareGrantError("unavailable", "The account directory could not be reached.", { cause: error }), "network");
     }
     let body: unknown;
     try {
       body = await readBoundedAccountDirectoryJson(response);
     } catch {
+      if (controller.signal.aborted) {
+        throw markExpected(new LaneShareGrantError("unavailable", "The account directory timed out.", { cause: controller.signal.reason }), "network");
+      }
       body = undefined;
       // A failed cancel only leaves the body to the garbage collector.
       await response.body?.cancel().catch(() => {});

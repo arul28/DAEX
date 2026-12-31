@@ -1,4 +1,5 @@
 import { encodeCodedErrorMessage, parseCodedErrorMessage } from "../../../shared/codedError";
+import { ACCOUNT_DELETE_TIMEOUT_MS, accountDeleteResponseError, accountDeleteTransportError } from "../../../shared/accountDelete";
 import { fetchDevTestSessionToken } from "./devTestSession";
 import { createProjectChangeWatch } from "./projectChangeWatch";
 import {
@@ -870,19 +871,20 @@ export class BrowserAccountClient {
    * browser out. Throws a sentence to show when the account was not deleted;
    * the session stays then.
    */
-  async deleteAccount(): Promise<BrowserAccountSnapshot> {
+  async deleteAccount(userId = this.sessionUserId()): Promise<BrowserAccountSnapshot> {
+    if (!userId || userId !== this.sessionUserId()) throw accountDeleteTransportError({ code: "signed_out" });
     let answer: { status: number; body: unknown };
     try {
-      answer = await this.allowedDirectoryRequest({ method: "POST", path: ACCOUNT_DELETE_PATH, body: { confirm: "delete" } });
+      answer = await this.allowedDirectoryRequest(
+        { method: "POST", path: ACCOUNT_DELETE_PATH, body: { confirm: "delete" } },
+        { timeoutMs: ACCOUNT_DELETE_TIMEOUT_MS },
+      );
     } catch (cause) {
-      if (parseCodedErrorMessage(cause).code === "signed_out") throw new Error(`Sign in to ${BRAND.NAME} to delete your account.`);
-      throw new Error(`${BRAND.NAME} couldn't reach your account. Check your connection and try again.`);
+      throw accountDeleteTransportError(cause);
     }
-    const body = answer.body && typeof answer.body === "object" ? answer.body as Record<string, unknown> : {};
-    if (answer.status < 200 || answer.status >= 300 || body.deleted !== true) {
-      const error = body.error && typeof body.error === "object" ? body.error as Record<string, unknown> : {};
-      throw new Error(typeof error.message === "string" && error.message.trim() ? error.message : "Your account was not deleted. Try again.");
-    }
+    const refusal = accountDeleteResponseError(answer);
+    if (refusal) throw refusal;
+    if (this.sessionUserId() !== userId) return this.getSnapshot();
     return await this.signOut();
   }
 
@@ -1712,18 +1714,22 @@ export class BrowserAccountClient {
     const config = this.config;
     if (!config) throw new Error(encodeCodedErrorMessage("no_directory", "Account sign-in isn't configured for this web client."));
     const signedOut = () => new Error(encodeCodedErrorMessage("signed_out", `Sign in to your ${BRAND.NAME} account.`));
+    const sentFor = this.sessionUserId();
     let token: string;
     try {
       token = await this.getAccessToken();
     } catch {
       throw signedOut();
     }
+    // getAccessToken can finish with a different account if the person switched during refresh.
+    if (request.path === ACCOUNT_DELETE_PATH && (!sentFor || this.sessionUserId() !== sentFor)) throw signedOut();
     const conditionalEligible = request.method === "GET" && request.path === CLOUD_ACCOUNT_PATH;
     const isMutation = request.method !== "GET";
     if (isMutation) {
       this.invalidateBootstrapCloudSeed();
     }
     const requestUrl = `${config.directoryBaseUrl}${request.path}`;
+    let deletionTimer: ReturnType<typeof setTimeout> | undefined;
     const send = async (accessToken: string): Promise<{
       response: Response;
       subject: string | null;
@@ -1758,10 +1764,11 @@ export class BrowserAccountClient {
         });
         return { response, subject, startEpoch, lookup };
       } finally {
-        clearTimeout(timer);
+        // The deletion isn't confirmed until we finish reading the response body.
+        if (request.path === ACCOUNT_DELETE_PATH) deletionTimer = timer;
+        else clearTimeout(timer);
       }
     };
-    const sentFor = this.sessionUserId();
     try {
       let attempt: {
         response: Response;
@@ -1772,6 +1779,7 @@ export class BrowserAccountClient {
       try {
         attempt = await send(token);
         if (attempt.response.status === 401) {
+          clearTimeout(deletionTimer);
           await attempt.response.body?.cancel().catch(() => undefined);
           let refreshed: string;
           try {
@@ -1795,7 +1803,8 @@ export class BrowserAccountClient {
       let body: unknown;
       try {
         body = await readBoundedAccountDirectoryJson(response);
-      } catch {
+      } catch (cause) {
+        if (request.path === ACCOUNT_DELETE_PATH && isAbortError(cause)) throw cause;
         body = undefined;
         await response.body?.cancel().catch(() => undefined);
       }
@@ -1804,6 +1813,7 @@ export class BrowserAccountClient {
       }
       return { status: response.status, body };
     } finally {
+      clearTimeout(deletionTimer);
       if (isMutation) {
         this.invalidateBootstrapCloudSeed();
       }

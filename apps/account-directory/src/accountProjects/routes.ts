@@ -33,6 +33,7 @@ import {
 } from "./contract";
 import {
   AccountProjectLimitError,
+  HostedProjectConflictError,
   HostedProjectMissingError,
   addProject,
   listProjects,
@@ -229,6 +230,7 @@ async function routeRequest(request: Request, env: AccountProjectEnv, route: Rou
       reportCloudFailure("account_projects.block_lookup_unavailable", { surface: "worker", component: "account-projects" });
       return fail("unavailable", "DAEX can't check your account right now. Try again soon.", 503);
     }
+    if (error instanceof HostedProjectConflictError) return fail("state_conflict", "This project changed. Refresh and try again.", 409);
     if (error instanceof HostedProjectMissingError) return badRequest("Create a new project through the hosted project endpoint.");
     if (error instanceof AccountProjectLimitError) {
       logAccountProject({ event: "account_project.refused", userId, code: error.limit });

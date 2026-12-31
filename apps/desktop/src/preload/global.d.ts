@@ -5824,7 +5824,7 @@ declare global {
          * project list), then signs out. Rejects with a sentence to show when
          * the account was not deleted.
          */
-        deleteAccount: () => Promise<AdeAccountStatus>;
+        deleteAccount: (expectedUserId?: string | null) => Promise<AdeAccountStatus>;
         listMachines: () => Promise<AdeAccountMachinesResult>;
         getMachineInventory?: (
           machineKey?: string,

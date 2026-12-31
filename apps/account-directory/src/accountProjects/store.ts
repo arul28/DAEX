@@ -1,3 +1,4 @@
+import { GRACE_MS } from "../artifacts/contract";
 import {
   ACCOUNT_PROJECT_MAX_ALIASES_PER_PROJECT,
   ACCOUNT_PROJECT_MAX_COPIES,
@@ -74,6 +75,7 @@ export type IdentityInput = {
 };
 
 export class HostedProjectMissingError extends Error {}
+export class HostedProjectConflictError extends Error {}
 
 export class AccountProjectLimitError extends Error {
   constructor(readonly limit: "live_projects" | "project_rows") {
@@ -645,8 +647,23 @@ export async function removeProject(
     const plan = new Plan(db, userId, await loadSnapshot(db, userId, null), now);
     const project = plan.follow(plan.snapshot.projects.get(projectId));
     if (!project) return null;
+    if (project.host === "daex") {
+      planHostedDeletion(plan, project.id, "remove", now + GRACE_MS);
+      // A publish can freeze without advancing the catalog cursor. If it won
+      // the race, rolling back keeps the project live when that move thaws.
+      plan.statements.push(db.prepare(`insert into account_project_state (user_id, updated_at)
+        select ?, 0 where exists (select 1 from daex_hosted_repos
+          where user_id = ? and project_id = ? and state not in ('pending_delete', 'deleted'))`)
+        .bind(userId, userId, project.id));
+    }
     plan.remove(project);
-    await plan.commit();
+    await plan.commit().catch(async (error) => {
+      // A moved cursor is a normal catalog race. Let withRetry rebuild that plan.
+      if (project.host === "daex" && isUniqueViolation(error) && await readAccountProjectsCursor(db, userId) === plan.snapshot.seq) {
+        throw new HostedProjectConflictError();
+      }
+      throw error;
+    });
     return project.id;
   });
 }
@@ -998,10 +1015,12 @@ export async function createHostedProject(db: D1Database, userId: string, input:
   });
 }
 
-export async function changeHostedDeletion(db: D1Database, userId: string, id: string, restore: boolean, now: number, deadline: number) {
-  const plan = new Plan(db, userId, await loadSnapshot(db, userId, null), now);
-  const row = plan.snapshot.projects.get(id);
-  if (!row || row.host !== "daex") return false;
+function planHostedDeletion(plan: Plan, id: string, action: "remove" | "delete" | "restore", deadline: number) {
+  const { db, userId, now } = plan;
+  const restore = action === "restore";
+  // A catalog removal can repeat a pending deletion. Keep its deadline and any
+  // cleanup claim unless this batch actually changed the repository's state.
+  const cleanupGuard = action === "remove" ? " and changes() = 1" : "";
   plan.statements.push(
     db.prepare(`update daex_hosted_repos set state = ?, delete_after_at = ?, updated_at = ?
       where user_id = ? and project_id = ? and hard_locked_at is null
@@ -1011,11 +1030,18 @@ export async function changeHostedDeletion(db: D1Database, userId: string, id: s
       and not exists (select 1 from account_erasures e where e.user_id = daex_hosted_repos.user_id)
       and not exists (select 1 from cloud_blocks b where b.user_id = daex_hosted_repos.user_id)`)
       .bind(restore ? "active" : "pending_delete", restore ? null : deadline, now, userId, id, restore ? "pending_delete" : "active", Number(restore)),
-    requireChange(plan),
-    db.prepare("delete from daex_hosted_cleanup where project_id = ?").bind(id),
+    ...(action === "remove" ? [] : [requireChange(plan)]),
+    db.prepare(`delete from daex_hosted_cleanup where project_id = ?${cleanupGuard}`).bind(id),
     db.prepare("update daex_git_tokens set revoked_at = ? where project_id = ? and scope = 'write' and revoked_at is null").bind(now, id),
     db.prepare("update daex_hosted_repo_publish_moves set state = 'aborted', updated_at = ? where project_id = ? and state = 'checking'").bind(now, id),
   );
+}
+
+export async function changeHostedDeletion(db: D1Database, userId: string, id: string, restore: boolean, now: number, deadline: number) {
+  const plan = new Plan(db, userId, await loadSnapshot(db, userId, null), now);
+  const row = plan.snapshot.projects.get(id);
+  if (!row || row.host !== "daex") return false;
+  planHostedDeletion(plan, id, restore ? "restore" : "delete", deadline);
   if (restore) plan.revive(row);
   else plan.remove(row);
   return plan.commit().catch((error) => { if (isUniqueViolation(error)) return false; throw error; });

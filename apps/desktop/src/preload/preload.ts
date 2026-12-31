@@ -15735,8 +15735,8 @@ const adeBridge = {
     signOut: (): Promise<AdeAccountStatus> =>
       ipcRenderer.invoke(IPC.accountSignOut),
     // Account level, no pin: main deletes the account with its own token.
-    deleteAccount: (): Promise<AdeAccountStatus> =>
-      ipcRenderer.invoke(IPC.accountDelete),
+    deleteAccount: (expectedUserId?: string | null): Promise<AdeAccountStatus> =>
+      ipcRenderer.invoke(IPC.accountDelete, expectedUserId),
     listMachines: (): Promise<AdeAccountMachinesResult> =>
       ipcRenderer.invoke(IPC.accountListMachines),
     getMachineInventory: async (
