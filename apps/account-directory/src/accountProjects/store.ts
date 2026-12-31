@@ -1008,7 +1008,8 @@ export async function changeHostedDeletion(db: D1Database, userId: string, id: s
       and (state = ? or (? and state = 'active' and exists (
         select 1 from account_projects p where p.id = project_id and p.removed_at is not null)))
       and not exists (select 1 from daex_hosted_cleanup c where c.project_id = daex_hosted_repos.project_id and c.claimed_at is not null)
-      and not exists (select 1 from account_erasures e where e.user_id = daex_hosted_repos.user_id)`)
+      and not exists (select 1 from account_erasures e where e.user_id = daex_hosted_repos.user_id)
+      and not exists (select 1 from cloud_blocks b where b.user_id = daex_hosted_repos.user_id)`)
       .bind(restore ? "active" : "pending_delete", restore ? null : deadline, now, userId, id, restore ? "pending_delete" : "active", Number(restore)),
     requireChange(plan),
     db.prepare("delete from daex_hosted_cleanup where project_id = ?").bind(id),

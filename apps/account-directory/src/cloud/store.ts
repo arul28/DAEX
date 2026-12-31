@@ -592,6 +592,21 @@ const REQUESTS_PER_MINUTE = {
   jev_bonus: 60,
   /** Per-minute burst cap for DAEX Voice session/sample mints (`POST /voice/session`, `/voice/sample`). */
   voice_calls: 20,
+  /** Per-minute burst cap for DAEX Voice status and WebRTC signaling routes. */
+  voice_aux: 60,
+  /** Separate per-minute burst cap for DAEX Voice cleanup routes (`/voice/revoke`, `/voice/usage`) so status/signaling traffic cannot starve hang-up cleanup. */
+  voice_cleanup: 60,
+  /** Account project list writes (`POST /account/projects`, `/copies`, `/metadata`, `/remove`). */
+  account_projects_write: 120,
+  /** Hosted git proxy requests (`gitProxy.ts`): normal operations vs blocked 30-day read-only recovery grace. */
+  hosted_git_ops: 120,
+  hosted_git_grace: 20,
+  /** Launch attachment downloads (`GET /cloud/launches/:id/files/:file`, up to 25 MiB each). */
+  launch_file_reads: 120,
+  /** In-app survey offer and event POSTs (`surveys/routes.ts`). */
+  surveys: 30,
+  /** Traffic Cop update health check-ins (`POST /updates/health`) alongside the 50/hour row cap. */
+  updates_health: 60,
 } as const;
 
 /** Requests one account may make in an hour, per bucket (`takeRequest`). */

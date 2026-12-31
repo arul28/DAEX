@@ -4,10 +4,11 @@ import { HOSTED_ACTIONS, HOSTED_PATH, type HostedAction } from "../artifacts/con
 import { handleHosted } from "../artifacts/hostedRepos";
 import { waitForRegistration } from "../artifacts/tokens";
 import type { CloudWaitUntil } from "../cloud/analytics";
-import { reportCloudFailure, type CloudEnv } from "../cloud/store";
+import { BlockLookupUnavailable, accountBlocked, isCloudBlockedForRequest } from "../cloud/blocks";
+import { reportCloudFailure, takeRequest, type CloudEnv } from "../cloud/store";
 import { authenticate } from "../callerToken";
 import { refuseSignedOutMachine } from "../machineGrants";
-import { UNREADABLE_REQUEST_MESSAGE, fail, json } from "../cloud/http";
+import { UNREADABLE_REQUEST_MESSAGE, fail, json, tooManyRequests } from "../cloud/http";
 import { upstreamReposOfComputer } from "../cloud/upstream";
 import { parseMachineKey, parseRepoKey } from "../laneShares/shareRows";
 import { logAccountProject } from "../logging";
@@ -180,6 +181,10 @@ async function routeRequest(request: Request, env: AccountProjectEnv, route: Rou
   const now = Date.now();
   const waitUntil: CloudWaitUntil = ctx && ((promise) => ctx.waitUntil(promise));
   try {
+    if (route.kind !== "hosted" && request.method !== "GET") {
+      if (await isCloudBlockedForRequest(env, userId, request)) return accountBlocked();
+      if (!await takeRequest(env, userId, "account_projects_write", now)) return tooManyRequests();
+    }
     if (request.method === "GET" && (route.kind === "collection" || route.kind === "changes")
       && await env.DB.prepare("select 1 from account_erasures where user_id = ?").bind(userId).first()) return notFound();
     switch (route.kind) {
@@ -220,6 +225,10 @@ async function routeRequest(request: Request, env: AccountProjectEnv, route: Rou
         return await handleRemove(env, userId, route.id, now, waitUntil);
     }
   } catch (error) {
+    if (error instanceof BlockLookupUnavailable) {
+      reportCloudFailure("account_projects.block_lookup_unavailable", { surface: "worker", component: "account-projects" });
+      return fail("unavailable", "DAEX can't check your account right now. Try again soon.", 503);
+    }
     if (error instanceof HostedProjectMissingError) return badRequest("Create a new project through the hosted project endpoint.");
     if (error instanceof AccountProjectLimitError) {
       logAccountProject({ event: "account_project.refused", userId, code: error.limit });
