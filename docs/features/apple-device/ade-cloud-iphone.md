@@ -694,7 +694,8 @@ daex apple launch --machine cloud   # one command on the phone
     `DEVELOPMENT_TEAM` (Expo: `ios.appleTeamId`); with neither the step fails
     with what to set. `--bundle-id` is a check, never a rename.
   - **Money and limits:** Free and paid plans (on Free, zero-credit device
-    builds require a verified 30+ day GitHub account or a card on file even
+    builds require a verified 30+ day GitHub account, a card on file, or a
+    grandfathered `free_github_exempt` exemption even
     when `free_github_gate` is `open`, while live Cloud iPhone simulators stay
     open on Day 1; `GET /cloud/phone` exposes `freeSignedRelease: true` so
     clients don't offer Free cloud releases to older servers). No phone and no

@@ -36,7 +36,7 @@ const DATACENTER_UNVERIFIED_DAILY_ACCOUNTS = 4;
  * users — only tightens unverified Free limits (`unverifiedLimit` / `isUnverifiedNetworkFull`,
  * grouping IPv6 by `/48`).
  */
-const DATACENTER_AS_ORG = /\b(?:digitalocean|hetzner|ovh|vultr|choopa|constant company|amazon data services|google cloud|linode|akamai connected cloud|frantech|buyvm|contabo|leaseweb|scaleway|online s\.a\.s|alibaba|aliyun|tencent cloud|hostinger|kamatera|upcloud|equinix|packet host|stark industries|aeza|colocrossing|racknerd|hyonix|clawcloud|hostwinds|ramnode|it7 networks|bandwagon|dmit|virmach)\b/i;
+const DATACENTER_AS_ORG = /\b(?:digitalocean|hetzner|ovh|vultr|choopa|constant company|amazon data services|google cloud|linode|akamai connected cloud|frantech|buyvm|contabo|leaseweb|scaleway|online s\.a\.s|alibaba|aliyun|tencent cloud|hostinger|kamatera|upcloud|equinix|packet host|stark industries|aeza|colocrossing|racknerd|hyonix|clawcloud|hostwinds|ramnode|it7 networks|bandwagon|dmit|virmach|onlyservers|packet star)\b/i;
 
 /**
  * Budget single-tenant VPS hosts that routinely allocate an entire routed IPv6 `/48` (65,536 `/64`
@@ -44,7 +44,7 @@ const DATACENTER_AS_ORG = /\b(?:digitalocean|hetzner|ovh|vultr|choopa|constant c
  * Hetzner, OVH, etc.) so `freeNetworks.ts` / `blockIp` `/48` records cannot collaterally impact
  * unrelated customers sharing a cloud region's `/48`.
  */
-const VPS_SLASH48_AS_ORG = /\b(?:frantech|buyvm|contabo|stark industries|aeza|colocrossing|racknerd|hyonix|clawcloud|hostwinds|ramnode|it7 networks|bandwagon|dmit|virmach)\b/i;
+const VPS_SLASH48_AS_ORG = /\b(?:frantech|buyvm|contabo|stark industries|aeza|colocrossing|racknerd|hyonix|clawcloud|hostwinds|ramnode|it7 networks|bandwagon|dmit|virmach|onlyservers|packet star)\b/i;
 
 function cfAsOrganization(request: Request): string {
   const cf = (request as Request & { cf?: { asOrganization?: unknown } }).cf;

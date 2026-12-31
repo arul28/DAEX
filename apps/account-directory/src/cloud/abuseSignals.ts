@@ -148,11 +148,25 @@ export async function recordSignupIp(env: Pick<CloudEnv, "DB" | "CLOUD_CHAT_MAST
   }
 }
 
+/** True when another account that signed up from `ipHash` in the last `SIGNUP_IP_KEEP_DAYS` is currently blocked. */
+async function hasBlockedSignupFromIp(env: CloudDb, ipHash: string, anchorAt: number): Promise<boolean> {
+  const cutoff = anchorAt - SIGNUP_IP_KEEP_DAYS * DAY_MS;
+  const row = await env.DB.prepare(`
+    select 1 as one
+    from cloud_signup_ips s
+    join cloud_blocks b on b.user_id = s.user_id
+    where s.ip_hash = ?1 and s.signed_up_at >= ?2 and b.created_at >= ?2
+    limit 1
+  `).bind(ipHash, cutoff).first<{ one: number }>();
+  return row?.one === 1;
+}
+
 /**
  * True when this account was flagged as part of a same-IP/prefix sign-up burst (`>= 3` in 15 min,
- * `>= 5` in 60 min, or `>= 6` in 24 h): checks the durable `cloud_signup_burst_holds` table
- * (survives 7-day `cloud_signup_ips` pruning) and falls back to the exact same sliding-window
- * rules over `cloud_signup_ips` so middle accounts of a burst are never missed.
+ * `>= 5` in 60 min, or `>= 6` in 24 h) or signed up from an IP/prefix with a recently blocked
+ * account: checks the durable `cloud_signup_burst_holds` table (survives 7-day `cloud_signup_ips`
+ * pruning) and falls back to the exact same sliding-window rules over `cloud_signup_ips` so middle
+ * accounts of a burst are never missed.
  */
 export async function isSignupBurstAccount(env: CloudDb, userId: string): Promise<boolean> {
   const held = await env.DB.prepare("select 1 as one from cloud_signup_burst_holds where user_id = ?")
@@ -161,6 +175,7 @@ export async function isSignupBurstAccount(env: CloudDb, userId: string): Promis
   const mine = await env.DB.prepare("select ip_hash, signed_up_at from cloud_signup_ips where user_id = ?")
     .bind(userId).first<{ ip_hash: string; signed_up_at: number }>();
   if (!mine) return false;
+  if (await hasBlockedSignupFromIp(env, mine.ip_hash, mine.signed_up_at)) return true;
   const rows = await env.DB.prepare(
     "select user_id, signed_up_at from cloud_signup_ips where ip_hash = ? and signed_up_at >= ? and signed_up_at <= ? order by signed_up_at",
   ).bind(mine.ip_hash, mine.signed_up_at - DAY_MS, mine.signed_up_at + DAY_MS).all<{ user_id: string; signed_up_at: number }>();
@@ -257,7 +272,8 @@ export async function alertSignupBurst(
     const rapidAccounts = qualifyingBurstMembers(list, signedUpAt, SIGNUP_BURST_HOLD_WINDOW_MS, SIGNUP_BURST_HOLD_COUNT);
     const hourAccounts = qualifyingBurstMembers(list, signedUpAt, SIGNUP_BURST_WINDOW_MS, SIGNUP_BURST_PER_IP_HOUR);
     const dayAccounts = qualifyingBurstMembers(list, signedUpAt, DAY_MS, SIGNUP_BURST_DAY_HOLD_COUNT);
-    const heldAccounts = [...new Set([...rapidAccounts, ...hourAccounts, ...dayAccounts])];
+    const blockedPeer = await hasBlockedSignupFromIp(env, ipHash, signedUpAt);
+    const heldAccounts = [...new Set([...rapidAccounts, ...hourAccounts, ...dayAccounts, ...(blockedPeer ? [userId] : [])])];
     if (heldAccounts.length === 0) return;
     await holdBurstUnverifiedAccounts(env, heldAccounts, now);
     if (hourAccounts.length < SIGNUP_BURST_PER_IP_HOUR) return;

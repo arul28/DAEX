@@ -2622,8 +2622,9 @@ behind each new proof or meter reset.
 account — no GitHub and no card — for cloud computers of every size, Cloud
 Macs, live cloud iPhones, DAEX-hosted projects, automations, and DAEX Free
 Models. Zero-credit cloud device builds (no-Mac install links / `build.unsigned_ipa`
-and cloud TestFlight releases / `build.release`) always require a verified 30+
-day GitHub account or a card on file on Free (`403 github_required`), even when
+and cloud TestFlight releases / `build.release`) require a verified 30+
+day GitHub account, a card on file, or a grandfathered `free_github_exempt`
+exemption on Free (`403 github_required`), even when
 `free_github_gate` is `open`. Clients suppress the `no_github` prompt while
 `freeGithubGate` is `open`, except for accounts individually burst-held with
 `free_github_hold = 'no_github'`, which receive `freeGithubGate: "on"` so

@@ -553,5 +553,29 @@ describe("Free Models & Gravity Ads hardening", () => {
       expect(res.refusal).toBeNull();
     }
     expect(await isUnverifiedNetworkFull(harness.env, makeV6Req("2601:644:8500:0099::1", "Comcast Cable Communications, LLC"), ownerAcct, clock)).toBe(false);
+
+    // 7. A single new sign-up from an IP that already had a blocked account in the last 7 days is immediately auto-held on sign-up #1.
+    const repeatIp = "203.0.113.241";
+    const sendSignup = async (uid: string, createdAt: number) => {
+      const body = JSON.stringify({
+        type: "user.created",
+        timestamp: createdAt,
+        data: { id: uid, created_at: createdAt, email_addresses: [{ email_address: `${uid}@normaldomain.test` }] },
+        event_attributes: { http_request: { client_ip: repeatIp, user_agent: "Mozilla/5.0" } },
+      });
+      const ts = String(Math.floor(Date.now() / 1000));
+      const sig = createHmac("sha256", webhookSecret).update(`msg_${uid}.${ts}.${body}`).digest("base64");
+      await handleSignupAnalyticsRequest(new Request("https://directory.test/webhooks/clerk", {
+        method: "POST",
+        headers: { "svix-id": `msg_${uid}`, "svix-timestamp": ts, "svix-signature": `v1,${sig}` },
+        body,
+      }), harness.env as never);
+    };
+    seedAccount(harness, "user_banned_peer", { plan: "free", unverified_admitted_at: clock, included_milli: 500_000 });
+    await sendSignup("user_banned_peer", clock - 60 * MINUTE);
+    harness.insert("cloud_blocks", { user_id: "user_banned_peer", reason: "reseller_farm", created_at: clock - 30 * MINUTE });
+    seedAccount(harness, "user_repeat_after_ban", { plan: "free", unverified_admitted_at: clock, included_milli: 500_000 });
+    await sendSignup("user_repeat_after_ban", clock);
+    expect(harness.row("select free_github_hold, included_milli from cloud_accounts where user_id = 'user_repeat_after_ban'")).toEqual({ free_github_hold: "no_github", included_milli: 0 });
   });
 });

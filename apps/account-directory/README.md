@@ -962,8 +962,9 @@ new phones (503 `phone_paused`) while running ones finish. The feature doc is
   migration `0170_cloud_phone_build_metering.sql`). Deploy the migration before the
   Worker. The start needs `buildCredits: true`, else 409 `phone_needs_update`.
   Install links and TestFlight builds (`build.unsigned_ipa`, `build.release`)
-  use no credits and require a verified 30+ day GitHub account or a card on
-  file on Free even when `free_github_gate=open` (403 `github_required`). They
+  use no credits and require a verified 30+ day GitHub account, a card on
+  file, or a grandfathered `free_github_exempt` exemption on Free even when
+  `free_github_gate=open` (403 `github_required`). They
   have a monthly allowance of their own (`deviceBuildLimitMicros`); past it,
   503 `phone_busy` with `reason: "cloud_build_allowance"` and one
   `cloud_build_allowance_hit` in Sentry and PostHog.
@@ -1217,7 +1218,9 @@ Reopening clears missing and young GitHub holds on the next check.
     sign-in made is counted when its browser takes the sign-in, since Clerk saw
     only this Worker's address). Reaching any threshold durably flags the
     accounts (`cloud_signup_burst_holds`, migration `0175`) and automatically
-    locks unverified Free accounts in the burst (`free_github_hold = 'no_github'`,
+    locks unverified Free accounts in the burst — or any new unverified Free
+    sign-up from an IP/prefix that already had a blocked account in the last 7
+    days — (`free_github_hold = 'no_github'`,
     `included_milli = 0`, stripping DAEX Free Models and free credits until they
     connect a 30+ day GitHub account, and returning `freeGithubGate: "on"` on
     `GET /cloud/account` so shipped clients surface the GitHub hold immediately;
