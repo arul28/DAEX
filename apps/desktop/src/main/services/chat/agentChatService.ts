@@ -3947,6 +3947,8 @@ type PersistedChatState = OpenCodeLaunchPin & {
   inheritedUnattended?: true;
   /** Only a host-identified MCP launch without any other unattended origin. */
   mcpStartedWork?: true;
+  /** A deliberate assignment supersedes legacy notices. A restored peer may have no local parent copy. */
+  parentLinkOrigin?: "assigned" | "restored_elsewhere";
   automationId?: string | null;
   automationRunId?: string | null;
   capabilityMode?: CtoCapabilityMode;
@@ -7474,6 +7476,7 @@ type ForkLaneNaming = {
 
 type ManagedChatSession = {
   mcpStartedWork?: true;
+  parentLinkOrigin?: PersistedChatState["parentLinkOrigin"];
   openingKeyVersion?: string;
   /** Only the first launch of an eligible new chat may choose a stored Copilot token. */
   allowAutomaticCopilotPat?: boolean;
@@ -30131,6 +30134,7 @@ export function createAgentChatService(args: {
         : {}),
       ...(managed.session.inheritedUnattended ? { inheritedUnattended: true as const } : {}),
       ...(managed.mcpStartedWork ? { mcpStartedWork: true as const } : {}),
+      ...(managed.parentLinkOrigin ? { parentLinkOrigin: managed.parentLinkOrigin } : {}),
       ...(managed.session.automationId ? { automationId: managed.session.automationId } : {}),
       ...(managed.session.automationRunId ? { automationRunId: managed.session.automationRunId } : {}),
       ...(managed.session.capabilityMode ? { capabilityMode: managed.session.capabilityMode } : {}),
@@ -31104,6 +31108,8 @@ export function createAgentChatService(args: {
           : {}),
         ...(record.inheritedUnattended === true ? { inheritedUnattended: true as const } : {}),
         ...(record.mcpStartedWork === true ? { mcpStartedWork: true as const } : {}),
+        ...(record.parentLinkOrigin === "assigned" || record.parentLinkOrigin === "restored_elsewhere"
+          ? { parentLinkOrigin: record.parentLinkOrigin } : {}),
         ...(typeof record.automationId === "string" && record.automationId.trim().length
           ? { automationId: record.automationId.trim() }
           : {}),
@@ -43620,6 +43626,7 @@ export function createAgentChatService(args: {
 
     const managed: ManagedChatSession = {
       mcpStartedWork: persisted?.mcpStartedWork,
+      parentLinkOrigin: persisted?.parentLinkOrigin,
       session: {
         id: sessionId,
         laneId: row.laneId,
@@ -43985,7 +43992,7 @@ export function createAgentChatService(args: {
     // Old versions adopted surviving children into another chat. Only undo
     // that exact link. A moved parent has no openSessionId and remains live.
     const parentAtLoad = managed.session.orchestrationParentSessionId;
-    if (parentAtLoad && !liveForeignChatRuntimeOwner(sessionId, persisted) && !chatMoveLock(sessionId)) {
+    if (parentAtLoad && !managed.parentLinkOrigin && !liveForeignChatRuntimeOwner(sessionId, persisted) && !chatMoveLock(sessionId)) {
       for (let i = transcriptHydration.transcriptEvents.length - 1; i >= 0; i--) {
         const event = transcriptHydration.transcriptEvents[i]!.event;
         if (event.type !== "system_notice") continue;
@@ -69421,7 +69428,11 @@ export function createAgentChatService(args: {
   ): void => {
     if (child.deleted || child.session.orchestrationParentSessionId?.trim() !== parentSessionId
       || deleteCascade.isGoingWithParent(child.session.id)
-      || (reason !== "legacy_relink" && !parentGoneForGood(parentSessionId))) return;
+      || isCrossMachineMovedCopy(parentSessionId)) return;
+    // A remote deletion receipt outranks the cached return address. A local
+    // lookup miss alone proves nothing about a peer restored without its parent.
+    if (reason !== "legacy_relink" && reason !== "external_parent_gone"
+      && (child.parentLinkOrigin === "restored_elsewhere" || !parentGoneForGood(parentSessionId))) return;
     setParent({ sessionId: child.session.id, parentSessionId: null });
     logger.info("agent_chat.spawn_completion_parent_gone", {
       childSessionId: child.session.id,
@@ -69440,7 +69451,7 @@ export function createAgentChatService(args: {
 
   // A put-away chat still owns its children. An external parent may be asleep.
   const parentGoneForGood = (sessionId: string): boolean =>
-    !parentSessionReachableHere(sessionId) && !externalParentReachable(sessionId);
+    !parentSessionReachableHere(sessionId) && !externalChatContext(sessionId);
 
   const isCrossMachineMovedCopy = (id: string): boolean => {
     const move = readCrossMachineMove(id)?.record;
@@ -69528,6 +69539,7 @@ export function createAgentChatService(args: {
     if (moved && moved.movedChatId !== child.session.id) {
       const cardsBefore = openChildCards();
       child.session.orchestrationParentSessionId = moved.movedChatId;
+      child.parentLinkOrigin = "assigned";
       persistChatState(child);
       moveChildCards(cardsBefore);
       emitSpawnKindMeta(child, { withParent: true });
@@ -69657,7 +69669,12 @@ export function createAgentChatService(args: {
   const reconcileOrphanedSubagent = (managed: ManagedChatSession): void => {
     const parent = managed.session.orchestrationParentSessionId?.trim();
     if (!parent || parent === managed.session.id || managed.deleted || managed.closing
-      || deleteCascade.isGoingWithParent(managed.session.id) || !parentGoneForGood(parent)) return;
+      || deleteCascade.isGoingWithParent(managed.session.id)) return;
+    if (managed.parentLinkOrigin === "restored_elsewhere" && parentSessionReachableHere(parent)) {
+      managed.parentLinkOrigin = "assigned";
+      persistChatState(managed);
+    }
+    if (!parentGoneForGood(parent)) return;
     if (!followMovedParent(managed, parent)) noteUnreachableParent(managed, parent, "parent_missing");
   };
 
@@ -69920,6 +69937,7 @@ export function createAgentChatService(args: {
       delete session.launchedBySessionId;
     }
     if (managed) {
+      managed.parentLinkOrigin = nextParent ? "assigned" : undefined;
       persistChatState(managed);
       if (previousParent && previousParent !== nextParent) {
         parentWakes.withdraw(previousParent, childId);
@@ -79396,12 +79414,14 @@ export function createAgentChatService(args: {
       if (!reused && restoreArgs.statusNote) sessionService.setStatusNote(sessionId, restoreArgs.statusNote);
       const parentId = reused || restoreArgs.identity ? "" : restoreArgs.parentChatId?.trim() ?? "";
       if (parentId && parentId !== sessionId) {
-        // Still under the chat that started it. It reports there only when that chat is within reach: a
-        // report with nobody to take it would go to the CTO, which knows nothing of this chat.
-        const own = ensureManagedSession(sessionId).session;
+        // A parent omitted from the restore is elsewhere, not known deleted.
+        const restored = ensureManagedSession(sessionId);
+        const own = restored.session;
+        const reachable = parentSessionReachableHere(parentId) || externalParentReachable(parentId);
+        restored.parentLinkOrigin = reachable ? "assigned" : "restored_elsewhere";
         own.orchestrationParentSessionId = parentId;
         own.spawnKind = restoreArgs.spawnKind === "subagent" && !isAdeFreeModelId(descriptor.id)
-          && (parentSessionReachableHere(parentId) || externalParentReachable(parentId)) ? "subagent" : "peer";
+          && reachable ? "subagent" : "peer";
         // The person took it over: it stays out of the Lead's crew here too. So does one whose copy, from an
         // older computer, doesn't say: only its capsule may still know.
         if (restoreArgs.spawnKind !== "subagent") {
@@ -94824,6 +94844,18 @@ export function createAgentChatService(args: {
       refuseIfChatEnded();
       if (refusal) throw new AdeExpectedError(refusal, "user");
     }
+    // Inline dispatch bypasses sendMessage. Restore inheritance only once
+    // the provider takes an outside instruction, never on a refused steer.
+    const outsideSteer = mcpWorkTurn(managed, expandedArgs, !isAdeCloudComputer()) === "unattended";
+    const acceptOutsideSteer = (): void => {
+      if (!outsideSteer || managed.session.inheritedUnattended || managed.deleted) return;
+      managed.session.inheritedUnattended = true;
+      persistChatState(managed);
+    };
+    if (outsideSteer) {
+      const accepted = options?.onAcceptedDispatch;
+      options = { ...options, onAcceptedDispatch: () => { acceptOutsideSteer(); accepted?.(); } };
+    }
     assertUsageLimitReleased(managed, options?.releasingHeldSteer);
     assertContinuityDispatchAllowed(managed);
     // After the last await above: the turn the caller named is still the one.
@@ -96050,6 +96082,7 @@ export function createAgentChatService(args: {
         }
         throw error;
       }
+      acceptOutsideSteer();
       if (midTask.wrapped && runtime.activeTurnId === deliveredTurnId) grantCtoMidTaskReply(managed);
       return { steerId, queued: false };
     }
@@ -96182,6 +96215,7 @@ export function createAgentChatService(args: {
             ...(sentByUser === true ? { sentByUser: true } : {}),
           };
           await dispatchClaudeSteerMessage(managed, runtime, immediateSteer, dispatchMode);
+          acceptOutsideSteer();
           if (claudeMidTask.wrapped && dispatchMode === "inline") grantCtoMidTaskReply(managed);
           return { steerId, queued: false };
         }
@@ -123280,7 +123314,7 @@ ${schedule.prompt}`
             });
           }
         } else if (current === input.parentSessionId) {
-          noteUnreachableParent(child, current, "parent_missing");
+          noteUnreachableParent(child, current, "external_parent_gone");
         }
         return;
       }

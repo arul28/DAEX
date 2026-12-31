@@ -51,7 +51,10 @@ export function isUnattendedSession(
       // Orphan recovery can redirect reports to the project Scout long after
       // launch. Only ignore that reporting edge, never a launch, side chat or
       // inherited restriction. Another path may still reach this same Scout.
-      if (parent && current.surface === "work" && id !== launcher && id !== sideParent
+      // Saved chats before surfaces have a provider. A bare launch request
+      // with just a parent id has no existing reporting relationship.
+      const workChat = current.surface === "work" || (current.surface == null && !!current.provider);
+      if (parent && workChat && id !== launcher && id !== sideParent
         && isLocalScoutChat(parent, localScoutChats)) continue;
       seen.add(id);
       if (parent) pending.push(parent);
@@ -81,7 +84,7 @@ export function isLocalScoutChat(session: Lineage, local: boolean): boolean {
 export function isAgentOrAutomationSend(sent: RefusedSend | null): boolean {
   const metadata = sent?.metadata;
   return Boolean(sent?.runtimeActor?.kind === "agent" || sent?.runtimeActor?.remoteMcp || metadata?.agentRelay
-    || metadata?.spawnDispatch || metadata?.automationRun);
+    || metadata?.remoteMcp || metadata?.spawnDispatch || metadata?.automationRun);
 }
 
 /** Only the host's MCP launch stamp and a new owner message can change this
@@ -94,7 +97,7 @@ export function mcpWorkTurn(
 ): "owner" | "unattended" | null {
   if (!managed.mcpStartedWork || !sent) return null;
   const { session } = managed;
-  if (!local || sent.runtimeActor || sent.metadata?.remoteMcp || isAgentOrAutomationSend(sent)) return "unattended";
+  if (!local || sent.runtimeActor || isAgentOrAutomationSend(sent)) return "unattended";
   if (sent.sentByUser !== true || !isNewWritingOfPerson(sent.metadata) || session.surface !== "work"
     || session.orchestrationParentSessionId || session.launchedBySessionId || session.sideChatParentSessionId
     || session.identityKey || session.automationId || session.automationRunId) return null;

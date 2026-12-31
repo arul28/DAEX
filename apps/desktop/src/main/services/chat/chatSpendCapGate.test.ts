@@ -48,6 +48,8 @@ describe("unattended Claude and Codex turns without a spend cap", () => {
       // A lane deletion can redirect an existing review's reports to the project Scout.
       const review = { provider, surface: "work", orchestrationParentSessionId: "scout" } as const;
       expect(await turn(review, { text: "Continue" })).toBeNull();
+      expect(await turn({ ...review, surface: undefined }, { text: "Continue" })).toBeNull();
+      expect(await turn(review, { text: "Continue", metadata: { remoteMcp: { connectionId: "app", label: "App" } } })).toBeTruthy();
       expect(await turn({ ...review, spawnKind: "peer", reportingTakenOver: true })).toBeNull();
       expect(await turn({ ...review, inheritedUnattended: true })).toBeTruthy();
       expect(await turn({ ...review, automationRunId: "run" })).toBeTruthy();
