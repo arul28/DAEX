@@ -264,6 +264,7 @@ jobs:
         run: >-
           cd apps/desktop && npx vitest run
           src/main/services/prs/prAsync.test.ts
+          src/main/services/search/searchService.test.ts
           src/main/services/state/kvDb.test.ts
           src/main/services/state/kvDb.migrations.test.ts
           src/main/services/state/kvDb.rebuildRecovery.test.ts

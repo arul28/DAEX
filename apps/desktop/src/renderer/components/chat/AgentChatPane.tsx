@@ -11381,6 +11381,9 @@ function AgentChatPaneContent({
       || null;
     return { parentId, parentTitle };
   }, [effectiveSelectedSession?.orchestrationParentSessionId, effectiveSelectedSession?.sessionId, sessions, sessionTitleById]);
+  const parentRemoved = useMemo(() => !spawnLineage && selectedEventsForDisplay.some(({ sessionId, event }) =>
+    sessionId === renderedSessionId && event.type === "system_notice" && event.status === "spawn_parent_gone"
+  ), [spawnLineage, selectedEventsForDisplay, renderedSessionId]);
   const reportingParentBotId = effectiveSelectedSession?.parentBotId;
   const reportingParentBot = useBot(reportingParentBotId);
   const reportingTo = useMemo((): {
@@ -16253,6 +16256,11 @@ function AgentChatPaneContent({
         if (meta.spawnKind !== undefined) summaryPatch.spawnKind = meta.spawnKind;
         if (meta.orchestrationParentSessionId !== undefined) {
           summaryPatch.orchestrationParentSessionId = meta.orchestrationParentSessionId ?? undefined;
+          if (meta.orchestrationParentSessionId === null) {
+            summaryPatch.spawnKind = undefined;
+            summaryPatch.parentIdentityKey = undefined;
+            summaryPatch.parentBotId = undefined;
+          }
         }
         if (meta.sideChatSessionId !== undefined) {
           summaryPatch.sideChatSessionId = meta.sideChatSessionId ?? undefined;
@@ -31729,6 +31737,7 @@ function AgentChatPaneContent({
     return { label: reportingTo.label, title: reportingTo.title, onBack: openReportingParent, reporting: true };
   })();
   const headerBackAction = cachedForRender(headerSlotCacheRef.current, "leading", [
+    parentRemoved,
     subagentView,
     teamBoard.open,
     reportingTo,
@@ -31767,6 +31776,10 @@ function AgentChatPaneContent({
         : <ArrowLeft size={12} weight="bold" aria-hidden className="shrink-0" />}
       <span className="min-w-0 truncate">{headerBack.label}</span>
     </button>
+  ) : parentRemoved ? (
+    <span className="truncate px-2 text-[11px] text-muted-fg" title="This chat now works independently.">
+      Parent chat removed
+    </span>
   ) : null);
   const headerTitleAccessory = cachedForRender(headerSlotCacheRef.current, "title", [
     selectedSessionId,
@@ -32108,7 +32121,7 @@ function AgentChatPaneContent({
       onDismiss={() => compactFirst.setChoice({ sessionId: selectedSessionId, value: false, dismissed: true })}
     />
   ) : null;
-  // A registry server this chat's running agent did not start with.
+  // Sign-in prompts for this chat’s integrations.
   const mcpRefreshChip = composerSessionId && !parallelChatMode ? (
     <McpRefreshChip
       sessionId={composerSessionId}

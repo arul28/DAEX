@@ -44,6 +44,19 @@ describe("unattended Claude and Codex turns without a spend cap", () => {
       expect(await turn(scout)).toBeNull();
       expect(await turn({ ...scout, automationId: "rule" })).toBeTruthy();
       expect(await turn({ ...scout, inheritedUnattended: true })).toBeTruthy();
+
+      // A lane deletion can redirect an existing review's reports to the project Scout.
+      const review = { provider, surface: "work", orchestrationParentSessionId: "scout" } as const;
+      expect(await turn(review, { text: "Continue" })).toBeNull();
+      expect(await turn({ ...review, surface: undefined }, { text: "Continue" })).toBeNull();
+      expect(await turn(review, { text: "Continue", metadata: { remoteMcp: { connectionId: "app", label: "App" } } })).toBeTruthy();
+      expect(await turn({ ...review, spawnKind: "peer", reportingTakenOver: true })).toBeNull();
+      expect(await turn({ ...review, inheritedUnattended: true })).toBeTruthy();
+      expect(await turn({ ...review, automationRunId: "run" })).toBeTruthy();
+      expect(await turn({ ...review, launchedBySessionId: "scout" })).toBeTruthy();
+      expect(await turn({ ...review, sideChatParentSessionId: "child" })).toBeTruthy();
+      expect(await turn(review, { text: "Continue", metadata: { agentRelay: { fromSessionId: "helper" } } })).toBeTruthy();
+      expect(await turn(review, { text: "Run", metadata: { automationRun: { name: "Report", automationId: "rule" } } })).toBeTruthy();
     }
   });
 
@@ -84,6 +97,7 @@ describe("unattended Claude and Codex turns without a spend cap", () => {
       { provider: "codex", surface: "automation" },
       { provider: "codex", surface: "work", automationRunId: "run" },
       { provider: "codex", identityKey: "cto" },
+      { provider: "codex", surface: "work", orchestrationParentSessionId: "scout" },
       { provider: "codex", orchestrationParentSessionId: "child" },
     ] as const) {
       expect(await turn(fields)).toBe(UNATTENDED_CODEX_NOTICE);

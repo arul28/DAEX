@@ -6,7 +6,7 @@ type McpMentionState = McpRegistryState | "needs-sign-in" | (string & {});
 const STATE_LABEL: Record<string, string> = {
   on: "On",
   "off-account": "Off in account settings",
-  "off-machine": "Off on this machine",
+  "off-machine": "Off on this computer",
   "off-project": "Off in this project",
   "needs-sign-in": "Needs sign-in",
 };
@@ -34,7 +34,7 @@ export function McpMentionCardBody({
       <div className="mt-1 flex gap-2 text-[11px] text-fg/60">
         <span>{STATE_LABEL[state] ?? state}</span>
         <span className="uppercase">{transport}</span>
-        {toolCount != null ? <span>{toolCount} tools</span> : null}
+        {toolCount != null ? <span>{toolCount} {toolCount === 1 ? "tool" : "tools"}</span> : null}
       </div>
       {toolNames.length ? <div className="mt-1 line-clamp-3 text-[11px] text-fg/65">{toolNames.slice(0, 8).join(", ")}</div> : null}
       {lastError ? (

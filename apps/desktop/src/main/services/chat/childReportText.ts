@@ -209,20 +209,14 @@ function buildKeyFactsBlock(
   return [KEY_FACTS_HEADER, ...lines].join("\n");
 }
 
-/**
- * What a woken parent reads for one child turn: who finished, why it hears
- * from this chat when the child was relinked, then the report. The one place
- * this text is built, so a relink never edits a finished string.
- */
+/** What a woken parent reads for one child turn. */
 export function composeChildWakeText(args: {
   childTitle: string;
   childSessionId: string;
-  relinkNote?: string | null;
   summary: string;
 }): string {
   return [
     `Your subagent "${args.childTitle}" (${args.childSessionId}) finished a turn.`,
-    ...(args.relinkNote ? [args.relinkNote] : []),
     "",
     args.summary,
   ].join("\n");

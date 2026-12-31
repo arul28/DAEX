@@ -55,6 +55,17 @@ deploy-web.yml). Signed-out `web_client_boot` / `web_pre_connect` landings stay
 in the web onboarding funnel and are excluded from product active-user
 MAU/WAU/DAU charts. `app.daex.dev` / `app.ade-app.dev` also runs privacy-masked Session Replay (`sessionReplay.ts`) through its `/_t/*` proxy (`/_t/array/<token>/config`, `/_t/flags/`, `/_t/s/`) with the same masking rules as desktop, honoring opt-out, Do Not Track, internal markers (`?ade_internal=1` / `?ade_no_replay=1`), and the human-interaction gate. While replay is active, Desktop (`analytics.setReplaySessionId` IPC → `productAnalyticsService.ts`), hosted web (`preConnectAnalytics.ts` and connected `adapter/analytics.ts`), and `daex.dev` (`marketingReplay.ts` → `marketingAnalyticsBrowser.ts`) attach PostHog's active replay `$session_id` to custom events so PostHog links events to recordings, omitting and clearing it whenever replay is off, opted out, or reset on sign-out. Signed-out events stay personless (`$process_person_profile: false`) across desktop, iOS, hosted web, and the marketing site; once signed in (`ade_user_<hash>`), clients omit `$process_person_profile: false` so PostHog processes person profiles and cohorts. The marketing site hands its anonymous distinct id to the web app via `?daex_aid=` (stripped immediately from the URL, validated as a random token, never PII) so `$identify` on web sign-in and `user.created` can stitch pre-sign-up visits to the account.
 
+For account deletion, filter both `ade_feature_used` (desktop and web) and
+`ade_mobile_feature_used` (iOS) to `feature = account` and
+`action = delete_account`. Each confirmed attempt reports one `outcome`,
+`completed` or `failed`, subject to consent and budgets. A failure carries
+only a closed `reason` of `signed_out`, `unauthorized`, `refused`, `network`,
+`timeout`, `unknown`, or `unavailable` (desktop and web only). The web client
+can send the event through `/_t/batch/` with no connected computer. The
+event excludes the confirmation text, account details and error messages.
+The **Retention & churn** dashboard separates these attempts from
+`ade_account_deleted`, which Clerk confirms even if the client timed out.
+
 `ade_signed_up` carries `signup_surface` (`desktop`, `ios`, `web_client`,
 `site`, `cli`, `unknown`) and `signup_source` (the first touch: `google`,
 `bing`, `chatgpt`, `perplexity`, `claude`, `producthunt`, `github`, `x`,
@@ -215,6 +226,8 @@ requires `outcome = completed`. Timestamps measure when the turn settled.
 | Do samples help? | ADE - Zero-GitHub onboarding & Artifacts health | Compare full-day rows for the first assigned empty Home per person in the window. The 24-hour funnel requires an attempt after exposure and a run after the attempt. Sample selections measure inserts, not sends. Home blocks show reasons. |
 | Who returns and pays? | ADE · Retention & churn | Compare days 1–7 with exact day 7. The Cloud table counts each account once by its last observed plan and counts changes by destination. Stripe is authoritative for current subscribers. |
 | Which traffic drives failures? | ADE · Agent turns (LLM analytics) and ADE · Triage | Compare user and scheduled turns by OpenCode source, then check affected people by error kind. Triage also shows Free Models usage, refusals, daily milestones, Cloud saves, restores, cleanup and resource pressure. |
+| Where are abuse, bans, or rate-limit hotspots? | ADE · Abuse, Bans & Guardrails | Tracks daily `ade_cloud_safety` signals, GitHub holds/claims/unlocks, signup bursts and burst holds, blocked email domains and blocked-route attempts, scripted ad scrapers, synthetic chat caps, per-bucket rate-limit crossings, and standalone build allowance hits. |
+| How are Free Models ad fill, zero-fill pauses, and fallback spend trending? | ADE · Free Models, Ad Fill & Cost Hotspots | Tracks Free Models refusal breakdowns by code/scope/country/upstream, daily allowance bar pressure by model, authoritative daily D1 ad-fill rates and paid-fallback USD (`ade_free_models_day`), plus zero-fill cooldown/pause/recovery and spend-cap alerts. |
 
 ### Reading the cohorts
 

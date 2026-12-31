@@ -52,6 +52,7 @@ export const PERSONAL_CHAT_ACTIONS = [
   "moveSteer",
   "dispatchSteer",
   "cancelDispatchedSteer",
+  "refreshIntegrations",
   "interrupt",
   "interruptWithQueueMode",
   "stopTask",
@@ -162,6 +163,7 @@ export type PersonalChatCallArgs =
   | { action: "editSteer"; args: AgentChatEditSteerArgs }
   | { action: "moveSteer"; args: AgentChatMoveSteerArgs }
   | { action: "dispatchSteer"; args: AgentChatDispatchSteerArgs }
+  | { action: "refreshIntegrations"; args: { sessionId: string } }
   | { action: "cancelDispatchedSteer"; args: AgentChatCancelDispatchedSteerArgs }
   | { action: "interrupt"; args: AgentChatInterruptArgs }
   | { action: "interruptWithQueueMode"; args: AgentChatInterruptArgs }

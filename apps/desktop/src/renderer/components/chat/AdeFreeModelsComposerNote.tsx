@@ -3,6 +3,7 @@ import { formatCloudFreeGithubDay } from "../../../shared/adeCloud";
 import { memo, type CSSProperties } from "react";
 import { Gift, GithubLogo, PauseCircle } from "@phosphor-icons/react";
 import { isCssZoomedBrowserSurface } from "../../lib/webClientMode";
+import { connectGithubForCloud } from "../../lib/githubConnect";
 import { useCloudAccount } from "../../state/cloudAccountStore";
 import { useSponsoredAdBlocker } from "../../state/sponsoredAdBlocker";
 import { askAdeFreeModelsUnlock } from "../shared/ModelPicker/AdeFreeModelsUnlockDialog";
@@ -28,7 +29,7 @@ import "./providerSignInSlot.css";
 const THROTTLE_WHY = `no ad was asked for during a long stretch of work, and ads pay for ${BRAND.NAME} Free Models.`;
 
 type Note = {
-  kind: "locked" | "checking" | "paused" | "slowed";
+  kind: "locked" | "checking" | "paused" | "slowed" | "network";
   long: string;
   short: string;
   buttonLabel?: string;
@@ -40,9 +41,11 @@ export const AdeFreeModelsComposerNote = memo(function AdeFreeModelsComposerNote
   /** False on a sessionless draft (where `SponsoredReplySlot` renders no replacement card). */
   hasSession?: boolean;
 }) {
-  const freeModels = useCloudAccount(active)?.freeModels ?? null;
+  const account = useCloudAccount(active);
+  const freeModels = account?.freeModels ?? null;
   const adBlocker = useSponsoredAdBlocker();
   if (!active || !freeModels) return null;
+  const hasYoungGithub = Boolean(account?.freePlan?.github?.githubLogin?.trim() && account?.freePlan?.github?.oldEnoughAt != null);
   // On Web when the inline ad-blocker recovery card (or its calm confirmation) is rendered for this chat, avoid stacking a redundant no_cards throttle strip.
   const adBlockerCardActive = hasSession && (adBlocker.detected || Boolean(adBlocker.recoveredNote)) && isCssZoomedBrowserSurface();
   let note: Note | null = null;
@@ -82,6 +85,27 @@ export const AdeFreeModelsComposerNote = memo(function AdeFreeModelsComposerNote
         buttonLabel: "Unlock",
       };
     }
+  } else if (freeModels.hold && !adBlockerCardActive) {
+    if (freeModels.hold.reason === "network") {
+      note = {
+        kind: "network",
+        long: freeModels.hold.sentence,
+        short: hasYoungGithub ? "This network's free limit is reached. Switch GitHub." : "This network's free limit is reached. Connect GitHub.",
+        buttonLabel: hasYoungGithub ? "Switch GitHub account" : "Connect GitHub",
+      };
+    } else if (freeModels.hold.reason === "no_ads") {
+      note = {
+        kind: "paused",
+        long: freeModels.hold.sentence,
+        short: `${BRAND.NAME} Free Models are paused on this connection.`,
+      };
+    } else {
+      note = {
+        kind: "slowed",
+        long: freeModels.hold.sentence,
+        short: `${BRAND.NAME} Free Models are slowed while ads aren't loading.`,
+      };
+    }
   } else if (freeModels.throttle === "paused" && !adBlockerCardActive) {
     note = { kind: "paused", long: `Paused: ${THROTTLE_WHY} Send a message with this chat on screen: the ad it asks for brings them back.`, short: "Paused. Send with this chat on screen to bring them back." };
   } else if (freeModels.throttle === "slowed" && freeModels.throttleReason !== "background" && !adBlockerCardActive) {
@@ -89,8 +113,8 @@ export const AdeFreeModelsComposerNote = memo(function AdeFreeModelsComposerNote
   }
   if (!note) return null;
   // Theme status tokens: warn when the next request is refused, accent when informational/slowed.
-  const strong = note.kind === "paused" || note.kind === "locked";
-  const Icon = note.kind === "locked" || note.kind === "checking"
+  const strong = note.kind === "paused" || note.kind === "locked" || note.kind === "network";
+  const Icon = note.kind === "locked" || note.kind === "checking" || note.kind === "network"
     ? GithubLogo
     : note.kind === "paused"
       ? PauseCircle
@@ -115,6 +139,10 @@ export const AdeFreeModelsComposerNote = memo(function AdeFreeModelsComposerNote
       {note.kind === "locked" ? (
         <button type="button" className="kit-btn ade-psi-button" data-size="sm" onClick={() => void askAdeFreeModelsUnlock()}>
           {note.buttonLabel ?? "Unlock"}
+        </button>
+      ) : note.kind === "network" ? (
+        <button type="button" className="kit-btn ade-psi-button" data-size="sm" onClick={() => connectGithubForCloud("free_models", { waitingToast: true, ...(hasYoungGithub ? { pickAccount: true } : {}) })}>
+          {note.buttonLabel ?? "Connect GitHub"}
         </button>
       ) : null}
     </div>

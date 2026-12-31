@@ -87,6 +87,7 @@ enum ADEAnalyticsScreen: String, CaseIterable {
 }
 
 enum ADEAnalyticsFeature: String, CaseIterable {
+  case account
   case deepLink = "deep_link"
   case pairing
   case pushNotification = "push_notification"
@@ -125,6 +126,12 @@ enum ADEAnalyticsFeature: String, CaseIterable {
   /// A "What's new" page that opened by itself was read, or the person opened
   /// them all from Settings. See `ADEAnalyticsWhatsNewAction`.
   case whatsNew = "whats_new"
+}
+
+enum ADEAnalyticsAccountDeleteFailure: String {
+  static let action = "delete_account"
+  case signedOut = "signed_out"
+  case unauthorized, refused, network, timeout, unknown
 }
 
 /// The desktop's words (`whatsNewAnalytics.ts`), and one the phone adds:
@@ -746,6 +753,16 @@ final class DirectPostHogProductAnalyticsSink: ProductAnalyticsSink {
       return ["screen": screen]
 
     case .featureUsed:
+      if properties["feature"] as? String == ADEAnalyticsFeature.account.rawValue {
+        guard properties["action"] as? String == ADEAnalyticsAccountDeleteFailure.action,
+              let outcome = properties["outcome"] as? String,
+              outcome == "completed" || outcome == "failed" else { return nil }
+        var result = ["feature": ADEAnalyticsFeature.account.rawValue, "action": ADEAnalyticsAccountDeleteFailure.action, "outcome": outcome]
+        if outcome == "failed" {
+          result["reason"] = enumString("reason", as: ADEAnalyticsAccountDeleteFailure.self) ?? ADEAnalyticsAccountDeleteFailure.unknown.rawValue
+        }
+        return result
+      }
       // The invite funnel: its own action and outcome words, from closed lists.
       if properties["feature"] as? String == ADEAnalyticsFeature.cloudInvite.rawValue {
         guard let action = enumString("action", as: ADEAnalyticsInviteAction.self),
@@ -1321,6 +1338,17 @@ final class ProductAnalytics {
       ],
       foregroundDeduplicationKey: "whats_new:opened"
     )
+  }
+
+  /// Capture each confirmed attempt once, including retries in this foreground session.
+  func captureAccountDeletion(failure: ADEAnalyticsAccountDeleteFailure? = nil) {
+    var properties = [
+      "feature": ADEAnalyticsFeature.account.rawValue,
+      "action": ADEAnalyticsAccountDeleteFailure.action,
+      "outcome": failure == nil ? "completed" : "failed",
+    ]
+    if let failure { properties["reason"] = failure.rawValue }
+    capture(.featureUsed, properties: properties)
   }
 
   /// A machine action in Settings › Machines (`feature: machines`), once per

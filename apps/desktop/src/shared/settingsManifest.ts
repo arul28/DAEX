@@ -305,7 +305,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   {
     id: "account.profile",
     label: "Your account",
-    keywords: ["profile", "sign in", "sign out", "log out", "email", "avatar", "identity", "account", "google", "apple", "which account"],
+    keywords: ["profile", "sign in", "sign out", "log out", "email", "avatar", "identity", "account", "google", "apple", "which account", "delete account", "remove account", "delete my account", "close account"],
     tab: "general",
     anchor: "account-profile",
     scope: "account",
@@ -315,7 +315,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   {
     id: "account.sign-out",
     label: "Sign out of this computer",
-    keywords: ["log out", "sign out", "leave", "switch account", "delete account", "remove account", "delete my account", "close account"],
+    keywords: ["log out", "sign out", "leave", "switch account"],
     tab: "general",
     anchor: "account-sign-out",
     scope: "account",

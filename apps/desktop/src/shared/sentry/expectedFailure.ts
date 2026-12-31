@@ -413,6 +413,15 @@ const EXPECTED_OUTCOME_CODES: ReadonlySet<string> = new Set([
   "free_models_off",
   "free_models_too_large",
   "free_models_unknown_model",
+  // Account-level blocks, rate limits, and verification/upload refusals.
+  "account_blocked",
+  "rate_limited",
+  "github_required",
+  "free_github_hold",
+  "free_plan_refused",
+  "unverified_ip_rate_limited",
+  "verification_required",
+  "app_upload_limit",
 ]);
 
 /**

@@ -5897,6 +5897,7 @@ const CLOUD_PHONE_EXPECTED_CODES: ReadonlySet<string> = new Set([
   "device_build", "build_not_found", CLOUD_ACCESS_REFUSED,
   // Account-level verification/hold/rate-limit refusals: shown to the person as their sentence, never Sentry errors.
   "github_required", "free_github_hold", "free_plan_refused", "unverified_ip_rate_limited",
+  "account_blocked", "rate_limited", "app_upload_limit",
   // The phone can't do what was asked (`cloudPhoneLacks`), or this DAEX is too
   // old to drive it: an answer with its own sentence, not a defect.
   "phone_lacks", "phone_needs_update",
@@ -7355,7 +7356,7 @@ function mcpRegistryDeps(runtime: AdeRuntime): McpServerRequestDeps {
  * the MCP server card in the caller's own chat and saves the server the way
  * Settings › Integrations › MCP servers does, on the machine that runs the chat.
  * `remove` asks the same way before it takes one out. `chatStatus` says which
- * servers a chat's running agent lacks or still has (the "Refresh chat" chip).
+ * servers a chat's running agent lacks or still has (the inline Refresh chat action).
  */
 function buildMcpRegistryDomainService(runtime: AdeRuntime): OpaqueService {
   const agentChatService = runtime.agentChatService;

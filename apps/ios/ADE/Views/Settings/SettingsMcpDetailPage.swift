@@ -61,7 +61,18 @@ struct SettingsMcpDetailPage: View {
         detailBody(server)
       } else {
         ADESettingsPage(title: serverName) {
-          ADESettingsNotice(message: "\(serverName) is no longer in your account.", tone: .neutral)
+          switch store.phase {
+          case .loading:
+            ADESettingsRows { ADESettingsLoadingRow(title: "Loading \(serverName)…") }
+          case .failed(let message):
+            ADESettingsNotice(message: message, actionTitle: "Retry", action: {
+              Task { await store.load() }
+            })
+          case .signedOut:
+            ADESettingsNotice(message: "Sign in to your \(Brand.name) account to manage this server.", tone: .neutral)
+          case .ready:
+            ADESettingsNotice(message: "\(serverName) is no longer in your account.", tone: .neutral)
+          }
         }
       }
     }
@@ -510,7 +521,7 @@ struct SettingsMcpDetailPage: View {
             )
             ADESettingsRow(
               title: pair.name,
-              hint: saved ? "\(pair.field.label) · Saved in encrypted vault" : "\(pair.field.label) · Missing value",
+              hint: saved ? "\(pair.field.label) · Saved in encrypted vault" : "\(pair.field.label) · Missing. Agents can’t use this server until you set it.",
               symbol: saved ? "lock.fill" : "exclamationmark.triangle.fill",
               tint: saved ? .green : .amber
             ) {
@@ -546,6 +557,7 @@ struct SettingsMcpDetailPage: View {
         ADESettingsSection(target.field.label, hint: vaultScopeHint) {
           ADESettingsRows {
             SecureField("Paste secret value", text: $secretDraftValue)
+              .accessibilityLabel("Value of \(target.name)")
               .font(.adeMono(14))
               .textInputAutocapitalization(.never)
               .autocorrectionDisabled(true)
@@ -558,6 +570,7 @@ struct SettingsMcpDetailPage: View {
       .toolbar {
         ToolbarItem(placement: .cancellationAction) {
           Button("Cancel") { secretEditor = nil }
+            .disabled(store.saving)
         }
         ToolbarItem(placement: .confirmationAction) {
           Button(store.saving ? "Saving…" : "Save") {
@@ -580,5 +593,6 @@ struct SettingsMcpDetailPage: View {
       }
     }
     .presentationDetents([.medium])
+    .interactiveDismissDisabled(store.saving)
   }
 }

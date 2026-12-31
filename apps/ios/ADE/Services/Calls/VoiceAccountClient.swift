@@ -14,6 +14,7 @@ struct VoiceAccountClient {
   enum Refusal: LocalizedError, Equatable {
     case signedOut
     case needsPlan
+    case accountBlocked
     case busy
     case unavailable
 
@@ -21,6 +22,7 @@ struct VoiceAccountClient {
       switch self {
       case .signedOut: return "Sign in to \(Brand.name) to use voice calls."
       case .needsPlan: return "\(Brand.name) Voice needs a paid plan."
+      case .accountBlocked: return "\(Brand.name) Voice is turned off for this account. Contact support."
       case .busy: return "Voice is busy. Try again later."
       case .unavailable: return "Couldn't start voice. Check your connection and try again."
       }
@@ -31,8 +33,10 @@ struct VoiceAccountClient {
     var eligible: Bool
     var configured: Bool
     var capped: Bool
+    var reason: String? = nil
 
     var ready: Bool { eligible && configured && !capped }
+    var isAccountBlocked: Bool { reason == "account_blocked" }
   }
 
   /// The account a call belongs to. A report must reach the account that made
@@ -55,7 +59,8 @@ struct VoiceAccountClient {
     return Status(
       eligible: object["eligible"] as? Bool ?? false,
       configured: object["configured"] as? Bool ?? false,
-      capped: object["capped"] as? Bool ?? false
+      capped: object["capped"] as? Bool ?? false,
+      reason: object["reason"] as? String
     )
   }
 
@@ -156,9 +161,11 @@ struct VoiceAccountClient {
     }
     guard (200..<300).contains(status) else {
       if route == "usage" || route == "revoke" { throw StatusError(status: status) }
+      let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+      let errorCode = (object?["error"] as? String) ?? (object?["error"] as? [String: Any])?["code"] as? String
       switch status {
       case 401: throw Refusal.signedOut
-      case 403: throw Refusal.needsPlan
+      case 403: throw errorCode == "account_blocked" ? Refusal.accountBlocked : Refusal.needsPlan
       case 429: throw Refusal.busy
       default: throw Refusal.unavailable
       }

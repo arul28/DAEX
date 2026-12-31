@@ -163,6 +163,8 @@ export type AutomationDeps = {
   provider: CloudProvider | null;
   now: number;
   createComputer: LaunchRouteDeps["createComputer"];
+  /** Optional unverified-network / GitHub gate checked only when registering an enabled automation (disabling always stays allowed). */
+  checkRegisterGate?: () => Promise<Response | null>;
 };
 
 const notFound = () => fail("not_found", "DAEX Cloud has no such automation.", 404);
@@ -514,12 +516,23 @@ async function vaultColumns(git: VaultGit, origin: string, existing: RuleRow | n
   return { git_ok: gitOk, repo_visibility: visibility };
 }
 
-async function handleRegister(request: Request, env: RelayEnv, userId: string, ruleId: string, now: number): Promise<Response> {
+async function handleRegister(
+  request: Request,
+  env: RelayEnv,
+  userId: string,
+  ruleId: string,
+  now: number,
+  checkRegisterGate?: () => Promise<Response | null>,
+): Promise<Response> {
   const body = await readJson(request);
   if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
   const registration = parseRegistration(body);
   if (typeof registration === "string") return badRequest(registration);
   if (isAdeFreeModelId(registration.spec.chat.modelId)) return badRequest(FREE_MODEL_AUTOMATION_REFUSAL);
+  if (registration.enabled && checkRegisterGate) {
+    const refusal = await checkRegisterGate();
+    if (refusal) return refusal;
+  }
   const selected = registration.spec.chat;
   if (registration.enabled && selected.credentialId && (selected.provider === "claude" || selected.provider === "codex" || selected.provider === "antigravity")
     && !await hasSavedCloudSignInKey(env, request.headers.get("authorization"), selected.provider, true).catch(() => false)) {
@@ -1238,7 +1251,7 @@ export async function routeAutomations(request: Request, url: URL, path: string,
   const ruleId = decodedSegment(rawId);
   if (!ruleId || !RULE_ID.test(ruleId) || rest.length) return notFound();
   if (action === undefined) {
-    if (request.method === "PUT") return await handleRegister(request, env, userId, ruleId, deps.now);
+    if (request.method === "PUT") return await handleRegister(request, env, userId, ruleId, deps.now, deps.checkRegisterGate);
     if (request.method === "DELETE") {
       // `through`: a brain releasing what it saw (a rule deleted, or homed on a computer) never takes a newer save with it.
       const through = multilineShortString(url.searchParams.get("through"), 64);

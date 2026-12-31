@@ -15,6 +15,7 @@ function bucketLabels(table: BucketTable, ...extra: string[]): Set<string> {
 }
 import { isMeaningfulUsageAction } from "../usage/usageStatsStore";
 import { ACCOUNT_MACHINE_REFUSAL_CODES } from "../../../shared/accountMachineRefusal";
+import { accountDeleteAnalyticsProperties } from "../../../shared/accountDelete";
 import { UPDATE_BLOCK_CAUSES } from "../../../shared/updateBlock";
 import { ACCOUNT_PUBLISH_FAILURE_CAUSES, AUTO_UPDATE_INSTALL_ABORT_REASONS, PENDING_INSTALL_HANDOFF_STEPS } from "../../../shared/types";
 import {
@@ -442,6 +443,7 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   "machine_unforgotten",
   "this_computer_removed",
   "signed_out_removed",
+  "delete_account",
   // The person shares this computer's gh sign-in with the account, or takes it
   // off, from Settings › GitHub (feature "connections"), once the vault accepts
   // it: outcome completed only. The background sync never records these. Never
@@ -1125,7 +1127,7 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     "keyboard",
     // The ADE account sign-in funnel (action "sign_in").
     "account_sign_in",
-    // The account's own lifecycle on this computer (action "signed_out_removed").
+    // The account's own lifecycle on this computer (signed_out_removed, delete_account).
     "account",
     // The desktop "Star ADE on GitHub" pill.
     "star_prompt",
@@ -1631,6 +1633,11 @@ export function sanitizeProductAnalyticsProperties(
 ): Record<string, string | number | boolean> {
   const sanitized: Record<string, string | number | boolean> = {};
   if (!properties || typeof properties !== "object" || Array.isArray(properties)) return sanitized;
+  if (event === "ade_feature_used" && typeof properties.action === "string" && properties.action.trim() === "delete_account") {
+    const deletion = accountDeleteAnalyticsProperties(properties);
+    if (deletion && properties.source === "renderer_route") deletion.source = properties.source;
+    return deletion ?? {};
+  }
   let visited = 0;
   for (const key in properties) {
     if (!Object.prototype.hasOwnProperty.call(properties, key)) continue;

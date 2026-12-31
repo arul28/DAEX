@@ -572,3 +572,18 @@ export function retractedMessageIds(envelopes: readonly AgentChatEventEnvelope[]
   }
   return ids;
 }
+
+/** Only a standalone final line in an assistant reply can offer this action.
+ * Keep the control text out of previews, copies and streaming markdown. */
+export function assistantRefreshOffer(text: string, streaming = false) {
+  const marker = "[[refresh-chat]]";
+  const end = text.trimEnd();
+  if (end.slice(-marker.length).includes("[[")) {
+    const start = end.lastIndexOf("\n") + 1;
+    const line = end.slice(start).trimStart();
+    if (line === marker || (streaming && line.startsWith("[[") && marker.startsWith(line))) {
+      return { text: end.slice(0, start).trimEnd(), offer: line === marker };
+    }
+  }
+  return { text, offer: false };
+}

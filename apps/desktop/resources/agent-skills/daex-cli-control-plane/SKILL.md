@@ -617,7 +617,7 @@ To make a message arrive later *as the user* (it shows in their Drafts), use
 
 ### MCP servers
 
-A chat keeps the MCP servers it started with. To get a new one, ask the user:
+To add an MCP server, ask the user:
 `daex mcp servers add <name> --reason "…"` shows a card in the chat, and the
 user approves it in every permission mode. Never ask for a key in chat.
 
@@ -642,17 +642,20 @@ project uses in Settings › Your projects. If more than one tool has the same
 import name, let them choose the source in Settings › Integrations.
 
 When the user named the server, raise the card at once. When it was your own
-idea, ask in words first. A server the user adds reaches this chat only after
-they press **Refresh chat** above the composer; ask them to. If a server says it
-needs a sign-in, tell them to press **Sign in** on its row at
-ade://settings/mcp.servers, then **Refresh chat**.
+idea, ask in words first. Changes load on the next idle turn, except in
+Cursor Cloud, where the person needs a new chat. Never offer refresh there.
+When the person wants a tool this chat lacks, check `daex mcp servers --text`
+and `daex actions run mcp_registry.chatStatus --arg chatSessionId="$DAEX_CHAT_SESSION_ID"` (PowerShell uses `chatSessionId=$env:DAEX_CHAT_SESSION_ID`).
+Only if that server is in `missing` or `changed`, explain why and put
+`[[refresh-chat]]` alone on the final line of your reply, without backticks.
+The person can refresh this chat without starting a turn. For `needsSignIn`,
+use the existing Sign in card. Provider terminals require a relaunch instead.
 
 To remove a server the user asks to drop, run
 `daex mcp servers remove <name> --reason "…"`: a card asks them, and on yes the
 server, its saved values and its sign-in are removed from their account. If
 the receipt says the values were not removed, tell them and link
-ade://settings/mcp.servers. Its tools stay in this chat until they press
-**Refresh chat**. (`daex mcp remove` is for apps connected to DAEX,
+ade://settings/mcp.servers. The next idle turn drops its tools. Cursor Cloud requires a new chat. (`daex mcp remove` is for apps connected to DAEX,
 not these servers.) GitHub, Linear and Jira are DAEX integrations: to
 disconnect one, link ade://settings/integrations.github (or `.linear`,
 `.jira`); the user presses Disconnect there.

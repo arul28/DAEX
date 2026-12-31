@@ -343,14 +343,17 @@ async function putAccountChoice(
   });
   if (!response.ok) {
     let detail = `HTTP ${response.status}`;
+    let code: string | null = null;
     try {
       const errBody = asRecord(await response.json());
-      const msg = stringOrNull(errBody?.message) ?? stringOrNull(errBody?.error);
+      const nested = asRecord(errBody?.error);
+      const msg = stringOrNull(nested?.message) ?? stringOrNull(errBody?.message) ?? stringOrNull(errBody?.error);
+      code = stringOrNull(nested?.code) ?? stringOrNull(errBody?.code) ?? stringOrNull(errBody?.error);
       if (msg) detail = msg;
     } catch {
       // Non-JSON error response.
     }
-    throw Object.assign(new Error(detail), { status: response.status });
+    throw Object.assign(new Error(detail), { status: response.status, ...(code ? { code } : {}) });
   }
   return asRecord(await response.json());
 }
@@ -403,7 +406,7 @@ export async function reportTrafficCopUpdateHealth(args: {
   appId?: string;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
-}): Promise<{ ok: boolean; status: number }> {
+}): Promise<{ ok: boolean; status: number; code?: string }> {
   const base = normalizeTrafficCopBaseUrl(args.baseUrl);
   if (!base) throw new Error("traffic_cop_no_base_url");
   const response = await (args.fetchImpl ?? fetch)(`${base}/updates/health`, {
@@ -421,8 +424,19 @@ export async function reportTrafficCopUpdateHealth(args: {
     redirect: "error",
     signal: AbortSignal.timeout(args.timeoutMs ?? TRAFFIC_COP_TIMEOUT_MS),
   });
-  await response.body?.cancel().catch(() => undefined);
-  return { ok: response.ok, status: response.status };
+  let code: string | null = null;
+  if (!response.ok) {
+    try {
+      const errBody = asRecord(await response.json());
+      const nested = asRecord(errBody?.error);
+      code = stringOrNull(nested?.code) ?? stringOrNull(errBody?.code) ?? stringOrNull(errBody?.error);
+    } catch {
+      // Non-JSON error response.
+    }
+  } else {
+    await response.body?.cancel().catch(() => undefined);
+  }
+  return { ok: response.ok, status: response.status, ...(code ? { code } : {}) };
 }
 
 export type TrafficCopManifestFetchResult =

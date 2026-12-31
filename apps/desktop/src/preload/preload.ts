@@ -7368,8 +7368,8 @@ const adeBridge = {
       ipcRenderer.invoke(IPC.projectAccountMetadata, { id, patch }),
     accountAdd: async (origin: string): Promise<AccountProjectChangeResult> =>
       ipcRenderer.invoke(IPC.projectAccountAdd, { origin }),
-    accountRemove: async (projectId: string): Promise<AccountProjectChangeResult> =>
-      ipcRenderer.invoke(IPC.projectAccountRemove, { projectId }),
+    accountRemove: async (projectId: string, confirmHostedDeletion = false): Promise<AccountProjectChangeResult> =>
+      ipcRenderer.invoke(IPC.projectAccountRemove, { projectId, confirmHostedDeletion }),
     // The account server publishes the project: no computer, so no pin.
     accountPublish: async (projectId: string, input: PublishProjectInput): Promise<AccountProjectPublishAnswer> =>
       ipcRenderer.invoke(IPC.projectAccountPublish, { projectId, input }),
@@ -10861,6 +10861,8 @@ const adeBridge = {
       agentChatSummaryCache.clear();
       return result;
     },
+    refreshIntegrations: (args: { sessionId: string }, pin: OpenProjectBinding) =>
+      callPinnedRuntimeAction<{ refreshed: boolean }>(pin, "chat", "refreshIntegrations", { args }),
     restartSession: async (
       args: AgentChatRestartSessionArgs,
       pin?: OpenProjectBinding | null,
@@ -15735,8 +15737,8 @@ const adeBridge = {
     signOut: (): Promise<AdeAccountStatus> =>
       ipcRenderer.invoke(IPC.accountSignOut),
     // Account level, no pin: main deletes the account with its own token.
-    deleteAccount: (): Promise<AdeAccountStatus> =>
-      ipcRenderer.invoke(IPC.accountDelete),
+    deleteAccount: (expectedUserId?: string | null): Promise<AdeAccountStatus> =>
+      ipcRenderer.invoke(IPC.accountDelete, expectedUserId),
     listMachines: (): Promise<AdeAccountMachinesResult> =>
       ipcRenderer.invoke(IPC.accountListMachines),
     getMachineInventory: async (

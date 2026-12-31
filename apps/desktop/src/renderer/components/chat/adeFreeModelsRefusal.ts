@@ -36,10 +36,10 @@ import type { ChatErrorPresentation } from "../../../shared/chatErrorPresentatio
  * - `other`: any other `free_models_*` refusal (turned off, a country, the
  *   busy limit…): the server's own sentence, under a short title.
  */
-export type AdeFreeModelsRefusal = "consent" | "tracking" | "locked" | "no_cards" | "no_ads" | "connect_github" | "used_up" | "metered_day_used" | "model_day_over" | "plan_required" | "other";
+export type AdeFreeModelsRefusal = "consent" | "tracking" | "locked" | "no_cards" | "no_ads" | "no_ads_all" | "connect_github" | "network_limit" | "used_up" | "metered_day_used" | "model_day_over" | "plan_required" | "too_large" | "other";
 
 /** Whether an ad shown now can end the refusal, so its failed turn still asks for one (`sponsoredTurn.ts`). */
-export const adeFreeModelsRefusalWantsAd = (refusal: AdeFreeModelsRefusal | null): boolean => refusal === "no_cards" || refusal === "no_ads";
+export const adeFreeModelsRefusalWantsAd = (refusal: AdeFreeModelsRefusal | null): boolean => refusal === "no_cards" || refusal === "no_ads" || refusal === "no_ads_all";
 
 /** The recovery card's title, in a thread and above the prompt box. */
 export const FREE_MODELS_ADS_OFF_TITLE = "Ads are off";
@@ -60,9 +60,22 @@ const METERED_DAY_USED = /used today's allowance for this model/i;
 /** Its sentences for a day over for some models only (`FLEET_DAY_USED_MESSAGE`, `FLEET_DAY_USED_ALL_MODELS_MESSAGE`, `GRAVITY_DAY_USED_MESSAGE`). */
 const MODEL_DAY_OVER = /(comes back|resets) at midnight UTC/i;
 
+const NO_ADS_SENTENCE = /(?:can't|unable to) serve ads on this connection|ads aren't loading on this connection/i;
+const NO_ADS_ALL_SENTENCE = /so (?:ADE|DAEX) Free Models are paused/i;
+const NETWORK_LIMIT_SENTENCE = /network has reached its limit for unverified (?:(?:ADE|DAEX) Free Models )?accounts|unverified accounts are using this network/i;
+const CONNECT_GITHUB_SENTENCE = /used the smaller daily limit for (?:this model|these models)/i;
+const TOO_LARGE_SENTENCE = /free_models_too_large|too (?:long|large) for (?:ADE|DAEX) Free Models/i;
+
 export function adeFreeModelsRefusalOf(...texts: Array<string | null | undefined>): AdeFreeModelsRefusal | null {
   const text = texts.filter((part): part is string => typeof part === "string" && part.length > 0).join("\n");
   if (!text) return null;
+  // Recover ad-fill and network/GitHub limits even when OpenCode drops the code and the sentence omits "Free Models".
+  if (text.includes(ADE_FREE_MODELS_NO_ADS_CODE) || NO_ADS_SENTENCE.test(text)) {
+    return NO_ADS_ALL_SENTENCE.test(text) ? "no_ads_all" : "no_ads";
+  }
+  if (NETWORK_LIMIT_SENTENCE.test(text)) return "network_limit";
+  if (text.includes(ADE_FREE_MODELS_CONNECT_GITHUB_CODE) || CONNECT_GITHUB_SENTENCE.test(text)) return "connect_github";
+  if (TOO_LARGE_SENTENCE.test(text)) return "too_large";
   if (!/free.?models/i.test(text)) {
     // OpenCode may forward the server's partial-exhaustion sentence without the `free_models_limit` code.
     if (METERED_DAY_USED.test(text) && MODEL_DAY_OVER.test(text)) return "metered_day_used";
@@ -74,8 +87,6 @@ export function adeFreeModelsRefusalOf(...texts: Array<string | null | undefined
     || /Turn on (?:ADE|DAEX) Free Models (?:in (?:ADE|DAEX) )?first/i.test(text)) return "consent";
   if (LOCKED.some((pattern) => pattern.test(text))) return "locked";
   if (NO_CARDS.some((pattern) => pattern.test(text))) return "no_cards";
-  if (text.includes(ADE_FREE_MODELS_NO_ADS_CODE)) return "no_ads";
-  if (text.includes(ADE_FREE_MODELS_CONNECT_GITHUB_CODE)) return "connect_github";
   if (text.includes(ADE_FREE_MODELS_PLAN_REQUIRED_CODE)) return "plan_required";
   if (USED_UP.test(text)) return "used_up";
   if (METERED_DAY_USED.test(text)) return "metered_day_used";
@@ -125,10 +136,19 @@ export function adeFreeModelsRefusalPresentation(refusal: AdeFreeModelsRefusal, 
       };
     // The server's own sentence says what happened and names the way out.
     case "no_ads":
-    case "connect_github": {
-      const code = refusal === "no_ads" ? ADE_FREE_MODELS_NO_ADS_CODE : ADE_FREE_MODELS_CONNECT_GITHUB_CODE;
+    case "no_ads_all":
+    case "connect_github":
+    case "network_limit": {
+      const code = refusal === "no_ads" || refusal === "no_ads_all" ? ADE_FREE_MODELS_NO_ADS_CODE : ADE_FREE_MODELS_CONNECT_GITHUB_CODE;
       const held = adeFreeModelsHeldPresentation({ code, message });
-      return { title: held?.title ?? "", body: message, technicalDetail };
+      const fallbackTitle = refusal === "no_ads_all"
+        ? `${BRAND.NAME} Free Models are paused`
+        : refusal === "network_limit"
+          ? "This network's free limit is reached"
+          : refusal === "no_ads"
+            ? "This model needs ads"
+            : "Free model limit reached";
+      return { title: held?.title || fallbackTitle, body: message, technicalDetail };
     }
     case "model_day_over":
       // The reset in the person's own time, as the day's card above says it.
@@ -141,6 +161,12 @@ export function adeFreeModelsRefusalPresentation(refusal: AdeFreeModelsRefusal, 
         technicalDetail,
       };
     }
+    case "too_large":
+      return {
+        title: `This chat is too long for ${BRAND.NAME} Free Models`,
+        body: message || "Compact it, start a new chat, or switch to your own provider.",
+        technicalDetail,
+      };
     case "other":
       return message
         ? { title: `${BRAND.NAME} Free Models can't answer right now`, body: message, technicalDetail }

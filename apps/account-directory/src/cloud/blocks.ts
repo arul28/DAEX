@@ -6,7 +6,7 @@ import { trustedHttpsOrigin } from "../trustedOrigin";
 import { captureCloudSafety, type CloudSafetyExtra, type CloudSafetyStep, type CloudWaitUntil } from "./analytics";
 import { lookupClerkUser, sendCloudEmail, type CloudEmailEnv } from "./email";
 import { fail } from "./http";
-import { compPlanOf, planIdOf, reportCloudAbuse, reportCloudFailure, type AccountRow, type CloudDb, type CloudEnv } from "./store";
+import { compPlanOf, logCloud, planIdOf, reportCloudAbuse, reportCloudFailure, type AccountRow, type CloudDb, type CloudEnv } from "./store";
 
 /**
  * The reads and refusals of ADE Cloud's safety rules (README, "ADE Cloud
@@ -367,10 +367,12 @@ async function launchRateRefusal(env: CloudEnv, userId: string, now: number, wai
 
 /** Saved once per account, kind and hour: a client retrying in a loop must not write a row per try. */
 async function rateLimited(env: CloudEnv, userId: string, what: "creates" | "launches", count: number, now: number, waitUntil: CloudWaitUntil): Promise<void> {
-  captureCloudSafety(env, waitUntil, userId, "rate_limited", what, now);
-  // A record, not an email: it never gets `sent_at`, so it is never taken over.
+  captureCloudSafety(env, waitUntil, userId, "rate_limited", what, now, {
+    operation: what === "launches" ? "cloud_launch" : "cloud_create",
+  });
+  // A record, not an email: ordinary hourly rate limits stay in logs & PostHog (not Sentry error alerts).
   const claimed = await claimAlertKey(env, await alertKeysOf(`rate_limited:${what}:${userId}:${Math.floor(now / HOUR_MS)}`, userId), "rate_limited", userId, now, false);
-  if (claimed) await reportCloudAbuse(env, "rate_limited", userId, { what, count }, now);
+  if (claimed) logCloud("cloud.hourly_rate_limited", { userId, operation: what, count });
 }
 
 /* ---- One free unlock per card ---- */

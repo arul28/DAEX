@@ -4,6 +4,7 @@ import { runInCapturedIpcCall } from "../../sentry/ipcCallScope";
 import { createAccountSettingsSyncService } from "./accountSettingsSync";
 import { createAccountVaultBridge } from "./accountVaultBridge";
 import { AdeExpectedError } from "../../../shared/expectedError";
+import { accountDeleteFailureReason, stripElectronErrorWrapper } from "../../../shared/codedError";
 import { EncryptedFileCredentialStore } from "../../../../../ade-cli/src/services/credentials/credentialStore";
 import {
   createAccountBridge,
@@ -726,6 +727,41 @@ it("reports only delegated account failures once without exposing arguments or c
     active.mockRestore();
     capture.mockRestore();
   }
+});
+
+describe("accountBridge.deleteAccount", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    session.userId = "user_1";
+  });
+
+  it("never retries a deletion with another account's credentials", async () => {
+    const send = vi.fn(async () => {
+      session.userId = "user_2";
+      return new Response(null, { status: 401 });
+    });
+    vi.stubGlobal("fetch", send);
+    const bridge = createAccountBridge({});
+    await expect(bridge.deleteAccount("user_1")).rejects.toMatchObject({ code: "account_delete_signed_out" });
+    await expect(bridge.deleteAccount("user_1")).rejects.toMatchObject({ code: "account_delete_signed_out" });
+    expect(send).toHaveBeenCalledOnce();
+  });
+
+  it("waits past the ordinary mutation deadline and preserves the timeout reason through Electron", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("fetch", (_url: string, { signal }: RequestInit) => new Promise((_resolve, reject) => {
+      signal!.addEventListener("abort", () => reject(signal!.reason), { once: true });
+    }));
+    const failure = vi.fn((cause: Error) => new Error(`Error invoking remote method 'ade.account.delete': Error: ${cause.message}`));
+    const pending = createAccountBridge({}).deleteAccount(session.userId).catch(failure);
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(failure).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    const result = await pending;
+    expect(accountDeleteFailureReason(result)).toBe("timeout");
+    expect(stripElectronErrorWrapper((result as Error).message)).not.toContain("account_delete_");
+  });
 });
 
 describe("accountBridge.publishAccountProject", () => {

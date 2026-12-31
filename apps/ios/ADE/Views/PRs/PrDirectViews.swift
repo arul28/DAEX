@@ -204,7 +204,8 @@ struct GitHubAuthRecoveryControls: View {
   var onRetry: (() -> Void)? = nil
 
   private var shouldSwitch: Bool {
-    forCloudLaunch && cloudStore.account?.hasSwitchableGitHubHold == true
+    guard forCloudLaunch, let account = cloudStore.account else { return false }
+    return account.hasSwitchableGitHubHold || account.hasYoungGitHubLogin
   }
 
   var body: some View {

@@ -7,7 +7,7 @@ import type { McpServerDefinition } from "../../../../shared/mcpServerImport";
 import { ModernRows, roveButtons } from "../primitives";
 import { McpSecretWarnings } from "./McpSecretWarnings";
 import { mcpServerTargetLine } from "./mcpServerStatus";
-import { countLabel, type FieldRow, type FieldValidationResult } from "./mcpServerForm";
+import { countLabel, isMcpServerNameTaken, type FieldRow, type FieldValidationResult } from "./mcpServerForm";
 
 const SNIPPET_PLACEHOLDER = `{
   "mcpServers": {
@@ -113,7 +113,7 @@ export function SnippetImportPanel({
             {snippetFieldSummary(chosenServer) ? (
               <span className="kit-tag">{snippetFieldSummary(chosenServer)}</span>
             ) : null}
-            {chosenServer.name && existingNames.includes(chosenServer.name) ? (
+            {chosenServer.name && isMcpServerNameTaken(chosenServer.name, existingNames) ? (
               <span className="kit-tag" data-tone="warn">Already exists</span>
             ) : null}
             {chosenServer.name && isReservedDaexMcpServerName(chosenServer.name) ? (
@@ -149,7 +149,7 @@ export function SnippetImportPanel({
                 const checked = selectedIndex === index;
                 const target = mcpServerTargetLine(def);
                 const fieldMeta = snippetFieldSummary(def);
-                const nameExists = Boolean(def.name && existingNames.includes(def.name));
+                const nameExists = Boolean(def.name && isMcpServerNameTaken(def.name, existingNames));
                 const nameReserved = Boolean(def.name && isReservedDaexMcpServerName(def.name));
                 return (
                   <button

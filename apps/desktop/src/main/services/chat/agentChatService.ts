@@ -670,7 +670,6 @@ import { setBounded } from "../../../shared/boundedMap";
 import { createPerKeyThrottle } from "../device/deviceMaintenance";
 import { createScoutWakeChain, MAX_UNATTENDED_SCOUT_WAKES } from "../cto/scoutWakeChain";
 import { boundChildReport, composeChildWakeText } from "./childReportText";
-import { createChildAncestry, relinkedReportNote, type LiveAncestor, type RelinkTarget } from "./childAncestry";
 import { createChatDeleteCascade } from "./chatDeleteCascade";
 import { ensureSpawnLineageIndexed } from "../sessions/chatSessionProjection";
 import {
@@ -1985,6 +1984,7 @@ import {
   retractedMessageIds,
   steerReachedModel,
   type UserMessageChatEvent,
+  assistantRefreshOffer,
 } from "../../../shared/chatTranscript";
 import {
   backgroundWorkFromSummary,
@@ -2021,9 +2021,8 @@ import { ChatWakeDeferredError, createChatWaitRegistry, isChatWakeDeferredError,
 import { createCtoStallJudgeHost, type CtoStallJudgeHost } from "../cto/ctoStallJudgeHost";
 import { bindFollowTools, createCtoChatFollows, type CtoChatFollows } from "../cto/ctoChatFollows";
 import type { CtoFollowChatsDeps } from "../ai/tools/ctoFollowTools";
-import { createCtoOrphanReportRouter, newestRelinkParent, relinkScoutSession } from "../cto/ctoOrphanReports";
 import type { BotHostPort } from "./botHostPort";
-import { botBrainPreferencesUseApiKey, ctoBotScopeFor, readActivityLine } from "../../../shared/botRegistry";
+import { botBrainPreferencesUseApiKey, readActivityLine } from "../../../shared/botRegistry";
 import { ctoStepWords, ctoToolBaseName } from "../../../renderer/components/chat/cto/ctoToolWords";
 import { ctoChildReportDelivered } from "../cto/ctoChildReports";
 import { createChatWebhookRegistry, type ChatWebhookRegistry } from "./chatWebhookRegistry";
@@ -2466,7 +2465,7 @@ import type { ModelRouterService } from "../router/modelRouterService";
 import { scheduleTurnUsageFollowUps } from "../usage/turnUsageReconcilers";
 import { noteSpendCapAmendment, noteSpendCapTurn } from "../usage/spendCapAccount";
 import { claudeUnattendedRouteAllowed, claudeUnattendedRouteAllowedSync, hasClaudeOAuthToken, unattendedSubscriptionRefusal, unattendedSubscriptionTurnRefusal } from "../bots/unattendedClaude";
-import { createChatSpendCapGate, isAgentOrAutomationSend, isLocalScoutChat, isUnattendedSession, type ChatSpendCapCheck } from "./chatSpendCapGate";
+import { createChatSpendCapGate, isAgentOrAutomationSend, isLocalScoutChat, isUnattendedSession, mcpWorkTurn, type ChatSpendCapCheck } from "./chatSpendCapGate";
 import { noteCopilotCreditsSpent } from "../usage/extraProviderQuota";
 import { findUsageAccount, usageAccountId, usageAccountIdForInstance } from "../usage/usageAccountId";
 import {
@@ -3947,6 +3946,10 @@ type PersistedChatState = OpenCodeLaunchPin & {
   surface?: AgentChatSurface;
   personalProfile?: AgentChatPersonalProfile;
   inheritedUnattended?: true;
+  /** Only a host-identified MCP launch without any other unattended origin. */
+  mcpStartedWork?: true;
+  /** A deliberate assignment supersedes legacy notices. A restored peer may have no local parent copy. */
+  parentLinkOrigin?: "assigned" | "restored_elsewhere";
   automationId?: string | null;
   automationRunId?: string | null;
   capabilityMode?: CtoCapabilityMode;
@@ -7473,6 +7476,8 @@ type ForkLaneNaming = {
 };
 
 type ManagedChatSession = {
+  mcpStartedWork?: true;
+  parentLinkOrigin?: PersistedChatState["parentLinkOrigin"];
   openingKeyVersion?: string;
   /** Only the first launch of an eligible new chat may choose a stored Copilot token. */
   allowAutomaticCopilotPat?: boolean;
@@ -7545,11 +7550,6 @@ type ManagedChatSession = {
    */
   fallbackChainHeldReportTurnId?: string | null;
   fallbackChainHeldReportStatus?: "interrupted" | "failed" | null;
-  /**
-   * Set when the child was relinked to a live ancestor: the line its next
-   * report opens with, so the ancestor knows why it hears from this chat.
-   */
-  pendingRelinkNote?: string | null;
   /**
    * The provider turn id of the chat's latest `done`, whatever its status.
    * Codex `thread/sample` must name it (`codexThreadSample.ts`).
@@ -11316,7 +11316,8 @@ function endsPreviewTextBlock(event: AgentChatEvent): boolean {
     || event.type === "step_boundary";
 }
 
-function normalizePreview(text: string, maxChars = 220): string | null {
+function normalizePreview(candidate: string, maxChars = 220): string | null {
+  const { text } = assistantRefreshOffer(candidate, true);
   let end = text.length;
   while (end > 0) {
     const start = text.lastIndexOf("\n", end - 1) + 1;
@@ -14330,18 +14331,14 @@ function hydrateSpawnLineageFields(
   return out;
 }
 
-/**
- * Collect spawn-lineage fields from a live session or persisted state, falling
- * back from live to persisted when the live value is absent.  Returns a spread-
- * ready partial.
- */
+/** A live chat owns the whole link. Falling back per field can resurrect a deleted parent. */
 function collectSpawnLineageFields(
   live: SpawnLineageFieldSource | null | undefined,
   persisted: SpawnLineageFieldSource | null | undefined,
 ): Partial<PersistedChatState> {
   const out: Partial<PersistedChatState> = {};
   for (const key of SPAWN_LINEAGE_FIELD_NAMES) {
-    const value = (live as Record<string, unknown>)?.[key] ?? (persisted as Record<string, unknown>)?.[key];
+    const value = (live ?? persisted)?.[key];
     if (value != null) (out as Record<string, unknown>)[key] = value;
   }
   return out;
@@ -16329,7 +16326,7 @@ export function createAgentChatService(args: {
    * runtime epoch they were read in. A teardown bumps the epoch, so the next
    * launch records afresh and a stale record reads as "nothing missing".
    * In memory only: a chat with no live runtime gets every server on its next
-   * launch anyway. Read by `mcpRegistryChatStatus` (the "Refresh chat" chip).
+   * launch anyway. Read by `mcpRegistryChatStatus` (the inline Refresh chat action).
    */
   const mcpRegistryLaunchedBySession = new WeakMap<ManagedChatSession, McpLaunchRecord>();
 
@@ -16581,17 +16578,22 @@ export function createAgentChatService(args: {
 
   /**
    * True when an OAuth access token for a server this runtime already carries
-   * was silently rotated in the background. `mcpRegistryChatStatus` stays quiet
+   * rotated, expired or was signed out. `mcpRegistryChatStatus` stays quiet
    * (no "Integration changed" chip), while `refreshIntegrationsBeforeTurn` can
    * silently restart an idle static-header runtime so the next turn gets the
-   * fresh Bearer token.
+   * current credentials.
    */
-  const hasRotatedMcpCredentials = (managed: ManagedChatSession): boolean => {
+  const hasStaleMcpCredentials = (managed: ManagedChatSession): boolean => {
     const launched = mcpRegistryLaunchedBySession.get(managed);
     if (!launched || launched.epoch !== runtimeTeardownEpoch(managed)) return false;
     const registry = registryMcpServersForChat(managed);
     if (!registry) return false;
     const callerOwns = (name: string) => Object.hasOwn(managed.session.mcpServers ?? {}, name);
+    // A signed-out server is reported as needing sign-in, never as removed.
+    // Drop its old static header once, only if we supplied it to this runtime.
+    if (registry.registryReadable && registry.withheld.some((name) =>
+      !callerOwns(name) && launched.passed.has(name) && launched.targets.get(name)?.credential
+    )) return true;
     for (const [name, server] of Object.entries(registry.servers)) {
       if (callerOwns(name) || !launched.passed.has(name)) continue;
       const launchedTarget = launched.targets.get(name);
@@ -16604,29 +16606,37 @@ export function createAgentChatService(args: {
     return false;
   };
 
-  /**
-   * A message is about to start a turn in an idle chat whose agent runs an
-   * older list of integrations (or a silently-rotated OAuth token): its process
-   * ends here, so this turn starts one with the current list and resumes the
-   * conversation. Checked only when a turn starts, so a new integration wakes
-   * no idle chat. A chat with a turn, background jobs or an open question keeps
-   * its process; the composer's "Refresh chat" stays the manual way.
-   */
+  // Shared by automatic pre-turn refresh and the inline button. Check and
+  // release synchronously on the chat's host, even for an old or repeated tap.
+  // Never send a message, wake a model, or interrupt work to refresh tools.
+  const refreshIdleIntegrations = (managed: ManagedChatSession, manual: boolean): boolean => {
+    if (!managed.runtime) return false;
+    if (cursorSessionRunsInCloud(managed.session)) {
+      if (manual) throw new Error("Cursor Cloud keeps the integrations it started with.");
+      return false;
+    }
+    if (loginRestartBusy(managed) || totalBackgroundWork(runtimeBackgroundWork(managed.runtime)) > 0) {
+      if (manual) throw new Error("Wait for this chat to finish its work and any open questions, then try again.");
+      return false;
+    }
+    const { missing, removed } = mcpRegistryChatStatus(managed.session.id);
+    const credentialsStale = !missing.length && !removed.length && hasStaleMcpCredentials(managed);
+    if (!missing.length && !removed.length && !credentialsStale) return false;
+    // A click must stay idle. Leave any cleanup note for the next user message.
+    teardownRuntime(managed, "restart", { suppressBackgroundLossWake: true });
+    logger.info("agent_chat.integrations_refreshed", {
+      sessionId: managed.session.id,
+      provider: managed.session.provider,
+      added: missing.length,
+      removed: removed.length,
+      ...(credentialsStale ? { credentialsStale: true } : {}),
+    });
+    return true;
+  };
+
   const refreshIntegrationsBeforeTurn = (managed: ManagedChatSession): void => {
-    if (!managed.runtime || cursorSessionRunsInCloud(managed.session)) return;
-    if (loginRestartBusy(managed) || totalBackgroundWork(runtimeBackgroundWork(managed.runtime)) > 0) return;
     try {
-      const { missing, removed } = mcpRegistryChatStatus(managed.session.id);
-      const credentialsRotated = !missing.length && !removed.length && hasRotatedMcpCredentials(managed);
-      if (!missing.length && !removed.length && !credentialsRotated) return;
-      teardownRuntime(managed, "restart", { backgroundLossTurnImminent: true });
-      logger.info("agent_chat.integrations_refreshed", {
-        sessionId: managed.session.id,
-        provider: managed.session.provider,
-        added: missing.length,
-        removed: removed.length,
-        ...(credentialsRotated ? { credentialsRotated: true } : {}),
-      });
+      refreshIdleIntegrations(managed, false);
     } catch (error) {
       // The turn runs on the list it has.
       logger.warn("agent_chat.integrations_refresh_failed", { sessionId: managed.session.id, error: getErrorMessage(error) });
@@ -30138,6 +30148,8 @@ export function createAgentChatService(args: {
         ? { personalProfile: managed.session.personalProfile }
         : {}),
       ...(managed.session.inheritedUnattended ? { inheritedUnattended: true as const } : {}),
+      ...(managed.mcpStartedWork ? { mcpStartedWork: true as const } : {}),
+      ...(managed.parentLinkOrigin ? { parentLinkOrigin: managed.parentLinkOrigin } : {}),
       ...(managed.session.automationId ? { automationId: managed.session.automationId } : {}),
       ...(managed.session.automationRunId ? { automationRunId: managed.session.automationRunId } : {}),
       ...(managed.session.capabilityMode ? { capabilityMode: managed.session.capabilityMode } : {}),
@@ -31110,6 +31122,9 @@ export function createAgentChatService(args: {
           ? { personalProfile: normalizePersonalProfile(record.personalProfile)! }
           : {}),
         ...(record.inheritedUnattended === true ? { inheritedUnattended: true as const } : {}),
+        ...(record.mcpStartedWork === true ? { mcpStartedWork: true as const } : {}),
+        ...(record.parentLinkOrigin === "assigned" || record.parentLinkOrigin === "restored_elsewhere"
+          ? { parentLinkOrigin: record.parentLinkOrigin } : {}),
         ...(typeof record.automationId === "string" && record.automationId.trim().length
           ? { automationId: record.automationId.trim() }
           : {}),
@@ -36251,15 +36266,19 @@ export function createAgentChatService(args: {
     return row?.inheritedUnattended || row?.resumeMetadata?.inheritedUnattended
       ? { inheritedUnattended: true as const } : null;
   };
+  // Use the same reporting rules for new descendants, handoffs and route changes
+  // as for a turn. A launch request has no existing Work surface to relink.
+  const hasUnattendedLineage = (session: Parameters<typeof isUnattendedSession>[0]): boolean =>
+    isUnattendedSession(session, lookupChatAncestor, !isAdeCloudComputer());
   // Keep automation provenance portable even when a parent stays behind.
   // A person's own Scout instead follows the rules of its current computer.
   const carriesUnattendedWork = (session: AgentChatSession | PersistedChatState): boolean =>
-    !isLocalScoutChat(session, true) && isUnattendedSession(session, lookupChatAncestor);
+    !isLocalScoutChat(session, true) && hasUnattendedLineage(session);
   const isUnattendedActor = (actor: AgentChatRuntimeActor | null | undefined): boolean =>
     actor?.kind === "cto"
     || (actor?.kind === "agent"
       && Boolean(actor.chatSessionId?.trim())
-      && isUnattendedSession({ launchedBySessionId: actor.chatSessionId!.trim() }, lookupChatAncestor));
+      && hasUnattendedLineage({ launchedBySessionId: actor.chatSessionId!.trim() }));
 
   /** The spend cap's check before a turn starts (`chatSpendCapGate.ts`). */
   const spendCap = createChatSpendCapGate<ManagedChatSession>({
@@ -42876,10 +42895,10 @@ export function createAgentChatService(args: {
       /** Overrides the cause derived from the reason when background work is lost. */
       backgroundLossCause?: BackgroundLossCause;
       /**
-       * A send is about to run a turn, which carries the loss note: report the
-       * loss without scheduling a wake that would race that send.
+       * Leave any loss note for the next turn. A wake would race a pending
+       * send or start a turn during a manual integration refresh.
        */
-      backgroundLossTurnImminent?: boolean;
+      suppressBackgroundLossWake?: boolean;
       /**
        * Codex: the process is already dead, found by a caller before its exit
        * event. Either way the turn it never finished ends as interrupted once,
@@ -43124,7 +43143,7 @@ export function createAgentChatService(args: {
       if (preserveProviderResumeState) persistChatState(managed);
       reportLostBackgroundWork(managed, lostBackgroundWork, {
         cause: lossCause,
-        waiting: waitingOnBackgroundWork && options?.backgroundLossTurnImminent !== true,
+        waiting: waitingOnBackgroundWork && options?.suppressBackgroundLossWake !== true,
       });
       cancelClaudeWarmup(managed, runtime, "teardown");
       try { runtime.query?.close(); } catch { /* ignore */ }
@@ -43285,7 +43304,7 @@ export function createAgentChatService(args: {
       rt.interrupted = true;
       endAcpBackgroundWork(managed, rt, {
         cause: lossCause,
-        waiting: !rt.busy && options?.backgroundLossTurnImminent !== true,
+        waiting: !rt.busy && options?.suppressBackgroundLossWake !== true,
       });
       // A shutdown keeps the queue (saved below), as Pi's does.
       if (openCodeReason !== "shutdown") cancelQueuedSteers(managed, rt, "interrupted");
@@ -43621,6 +43640,8 @@ export function createAgentChatService(args: {
     // reconstruction, builds a minimal record that carries no verdict at all.
 
     const managed: ManagedChatSession = {
+      mcpStartedWork: persisted?.mcpStartedWork,
+      parentLinkOrigin: persisted?.parentLinkOrigin,
       session: {
         id: sessionId,
         laneId: row.laneId,
@@ -43982,6 +44003,19 @@ export function createAgentChatService(args: {
       managed.awaitingInputAtLoad = false;
       managed.awaitingInputAtLoadItemIds = undefined;
       managed.awaitingInputAtLoadPersistentItemIds = undefined;
+    }
+    // Old versions adopted surviving children into another chat. Only undo
+    // that exact link. A moved parent has no openSessionId and remains live.
+    const parentAtLoad = managed.session.orchestrationParentSessionId;
+    if (parentAtLoad && !managed.parentLinkOrigin && !liveForeignChatRuntimeOwner(sessionId, persisted) && !chatMoveLock(sessionId)) {
+      for (let i = transcriptHydration.transcriptEvents.length - 1; i >= 0; i--) {
+        const event = transcriptHydration.transcriptEvents[i]!.event;
+        if (event.type !== "system_notice") continue;
+        if (event.status === "spawn_parent_gone") break;
+        if (event.status !== "spawn_parent_relinked") continue;
+        if (event.openSessionId === parentAtLoad) noteUnreachableParent(managed, parentAtLoad, "legacy_relink");
+        break;
+      }
     }
     if (managed.deferredChildNotes?.length && !managed.awaitingInputAtLoad && continueAfterThisRestart()) {
       scheduleChildNotes(managed);
@@ -69391,14 +69425,6 @@ export function createAgentChatService(args: {
       || message === `Chat session '${parentSessionId}' was not found.`;
   };
 
-  const childHasNoticeStatus = (child: ManagedChatSession, status: string): boolean =>
-    mergeEnvelopeStreams(
-      readTranscriptEnvelopes(child),
-      eventHistoryBySession.get(child.session.id) ?? [],
-    ).some((envelope) =>
-      envelope.event.type === "system_notice" && envelope.event.status === status
-    );
-
   /**
    * Only a delivery-failure notice for this child turn counts: each failed
    * turn needs its own, because a later end report for that turn is allowed
@@ -69415,8 +69441,14 @@ export function createAgentChatService(args: {
     parentSessionId: string,
     reason: string,
   ): void => {
-    reconcileOrphanedSubagent(child, { lastReportUndelivered: true });
-    if (child.deleted || childHasNoticeStatus(child, "spawn_parent_gone")) return;
+    if (child.deleted || child.session.orchestrationParentSessionId?.trim() !== parentSessionId
+      || deleteCascade.isGoingWithParent(child.session.id)
+      || isCrossMachineMovedCopy(parentSessionId)) return;
+    // A remote deletion receipt outranks the cached return address. A local
+    // lookup miss alone proves nothing about a peer restored without its parent.
+    if (reason !== "legacy_relink" && reason !== "external_parent_gone"
+      && (child.parentLinkOrigin === "restored_elsewhere" || !parentGoneForGood(parentSessionId))) return;
+    setParent({ sessionId: child.session.id, parentSessionId: null });
     logger.info("agent_chat.spawn_completion_parent_gone", {
       childSessionId: child.session.id,
       parentSessionId,
@@ -69432,57 +69464,9 @@ export function createAgentChatService(args: {
     });
   };
 
-  // --- Nearest live ancestor ------------------------------------------------
-  //
-  // A subagent whose parent is gone for good reports to the nearest live chat
-  // above it, else the project's CTO (`childAncestry.ts`).
-
-  /** A parent that would see the report now: here and not put away, or elsewhere and still known. */
-  const ancestorTakesReports = (sessionId: string): boolean => {
-    if (externalParentReachable(sessionId) && !parentSessionReachableHere(sessionId)) return true;
-    if (!parentSessionReachableHere(sessionId)) return false;
-    return !sessionService.get(sessionId)?.archivedAt;
-  };
-
-  /** Deleted, or never a chat: nothing here or elsewhere takes its reports. Put away is not gone. */
+  // A put-away chat still owns its children. An external parent may be asleep.
   const parentGoneForGood = (sessionId: string): boolean =>
-    !parentSessionReachableHere(sessionId) && !externalParentReachable(sessionId);
-
-  const childAncestry = createChildAncestry({
-    linksFilePath: path.join(resolveAdeLayout(projectRoot).chatSessionsDir, "deleted-parent-links.json"),
-    takesReports: ancestorTakesReports,
-    ownParentOf: (sessionId) =>
-      (managedSessions.get(sessionId)?.session ?? readPersistedState(sessionId))?.orchestrationParentSessionId?.trim() || "",
-    titleOf: (sessionId) => sessionService.get(sessionId)?.title?.trim() || "",
-    // Rare (a child with nothing live above it): loaded chats first, the
-    // session list only when no loaded chat is the CTO. With scouts here, the
-    // one scout `relinkScoutSession` picks for this child, or none.
-    ctoCandidates: function* () {
-      if (relinkingChild && botServices && botServices.list().length > 0) {
-        const picked = pickRelinkScoutSession(relinkingChild);
-        if (picked) yield picked;
-        return;
-      }
-      yield* allCtoThreadIds();
-    },
-    logger,
-  });
-
-  /** Every CTO thread here, loaded ones first, then the saved rows. */
-  function* allCtoThreadIds(): Generator<string> {
-    for (const managed of managedSessions.values()) {
-      if (!managed.deleted && managed.session.identityKey === "cto") yield managed.session.id;
-    }
-    try {
-      for (const row of sessionService.list({ limit: 500, toolTypes: CHAT_SESSION_TOOL_TYPES })) {
-        if (isChatToolType(row.toolType) && sessionIdentityKeyNow(row.id) === "cto") yield row.id;
-      }
-    } catch (error) {
-      logger.warn("agent_chat.cto_fallback_lookup_failed", {
-        error: error instanceof Error ? error.message : String(error),
-      });
-    }
-  }
+    !parentSessionReachableHere(sessionId) && !externalChatContext(sessionId);
 
   const isCrossMachineMovedCopy = (id: string): boolean => {
     const move = readCrossMachineMove(id)?.record;
@@ -69553,9 +69537,6 @@ export function createAgentChatService(args: {
     logger,
   });
 
-  /** The child `relinkToLiveAncestor` is relinking, while it asks the ancestry (a synchronous call). */
-  let relinkingChild: { childSessionId: string; goneParentSessionId: string } | null = null;
-
   /** The scout a CTO thread is, loaded or saved. */
   const scoutIdOfThread = (sessionId: string): BotId | null => {
     const trimmed = sessionId.trim();
@@ -69564,78 +69545,19 @@ export function createAgentChatService(args: {
     return session?.identityKey === "cto" ? scoutIdOfSession({ identityKey: "cto", botId: session.botId }) : null;
   };
 
-  /**
-   * DAEX Scouts: where an orphan with nothing live above it reports, among
-   * the scouts hosted here (`relinkScoutSession`): a scout on its ancestry,
-   * else its project's CTO, else a scout whose project note is its project.
-   */
-  const pickRelinkScoutSession = (relink: { childSessionId: string; goneParentSessionId: string }): string | null => {
-    const projectSet = projectCtoBotSet();
-    // A chat here belongs to this runtime's project; the bots scope serves none.
-    const chatProjectScope = projectSet?.host.kind === "project"
-      ? ctoBotScopeFor({ origin: projectSet.host.origin }) ?? `project:${projectSet.host.projectId}`
-      : null;
-    const scopeOfNote = (note: BotProjectNote): string | null => (note ? ctoBotScopeFor({ origin: note.origin }) : null);
-    const scouts: Array<{ botId: BotId; sessionId: string; projectScope: string | null }> = [];
-    const seenBots = new Set<string>();
-    for (const sessionId of allCtoThreadIds()) {
-      const botId = scoutIdOfThread(sessionId);
-      if (!botId || seenBots.has(botId)) continue;
-      const set = botServices?.get(botId) ?? null;
-      // A deleted project CTO keeps its thread here but takes no reports.
-      if (!set || botRegistryNow()?.deleted.some((gone) => gone.id === botId)) continue;
-      seenBots.add(botId);
-      scouts.push({
-        botId,
-        sessionId,
-        projectScope: set.host.kind === "project" ? chatProjectScope : scopeOfNote(scoutProjectNote(botId)),
-      });
-    }
-    // The project's CTO first, so step 3 of the pick (a project match) finds it before a scout named for the same project.
-    scouts.sort((left, right) => Number(right.botId === projectSet?.botId) - Number(left.botId === projectSet?.botId));
-    // Scouts on the orphan's ancestry, nearest first, through the parents still recorded.
-    const ancestorBotIds: BotId[] = [];
-    const walked = new Set<string>([relink.childSessionId]);
-    let cursor: string | null = relink.goneParentSessionId;
-    for (let steps = 0; cursor && !walked.has(cursor) && steps < 64; steps += 1) {
-      walked.add(cursor);
-      const botId = scoutIdOfThread(cursor);
-      if (botId && !ancestorBotIds.includes(botId)) ancestorBotIds.push(botId);
-      cursor = (managedSessions.get(cursor)?.session ?? readPersistedState(cursor))?.orchestrationParentSessionId?.trim() || null;
-    }
-    return relinkScoutSession({ scouts, chatProjectScope, ancestorBotIds });
-  };
-
-  const liveAncestorFor = (child: ManagedChatSession, goneParentSessionId: string): LiveAncestor | null => {
-    relinkingChild = { childSessionId: child.session.id, goneParentSessionId };
-    try {
-      return childAncestry.nearestLiveAncestor(goneParentSessionId, child.session.id);
-    } finally {
-      relinkingChild = null;
-    }
-  };
-
-  /**
-   * Point a child whose parent is gone for good at its nearest live ancestor
-   * (or the project's CTO), so this report and every later one go there. The
-   * child stays a subagent and gets one quiet line saying where its reports
-   * go now. Null when nothing takes them. `movedChat`: the gone parent was the
-   * old copy of a chat that moved to another machine, and the child reports
-   * to that chat there, its own parent still (no "is gone" note).
-   */
-  const relinkToLiveAncestor = (
+  /** Only a move continues the same relationship. Deleting a parent ends it. */
+  const followMovedParent = (
     child: ManagedChatSession,
     goneParentSessionId: string,
-  ): RelinkTarget | null => {
+  ): string | null => {
     const moved = getExternalParentRouter() ? movedChatOfDeletedCopy(goneParentSessionId) : null;
     if (moved && moved.movedChatId !== child.session.id) {
       const cardsBefore = openChildCards();
       child.session.orchestrationParentSessionId = moved.movedChatId;
+      child.parentLinkOrigin = "assigned";
       persistChatState(child);
       moveChildCards(cardsBefore);
       emitSpawnKindMeta(child, { withParent: true });
-      // No `openSessionId`: the chat is on another machine, and a relink line
-      // without one adds no "is gone" note to the next report.
       emitChatEvent(child, {
         type: "system_notice",
         noticeKind: "info",
@@ -69648,34 +69570,9 @@ export function createAgentChatService(args: {
         parentSessionId: moved.movedChatId,
         movedChat: true,
       });
-      return { sessionId: moved.movedChatId, goneTitle: "", movedChat: true };
+      return moved.movedChatId;
     }
-    const ancestor = liveAncestorFor(child, goneParentSessionId);
-    if (!ancestor) return null;
-    const cardsBefore = openChildCards();
-    child.session.orchestrationParentSessionId = ancestor.sessionId;
-    child.pendingRelinkNote = relinkedReportNote(ancestor.goneTitle);
-    persistChatState(child);
-    moveChildCards(cardsBefore);
-    emitSpawnKindMeta(child, { withParent: true });
-    // The CTO thread's own title is an internal one; people know it by the
-    // scout's name ("CTO" for a project's CTO with no name).
-    const ancestorTitle = sessionIdentityKeyNow(ancestor.sessionId) === "cto"
-      ? (botServices ? scoutName(scoutIdOfThread(ancestor.sessionId)) : "CTO")
-      : sessionService.get(ancestor.sessionId)?.title?.trim() || "the chat above it";
-    emitChatEvent(child, {
-      type: "system_notice",
-      noticeKind: "info",
-      status: "spawn_parent_relinked",
-      message: `The chat that started this one is gone. It reports to "${ancestorTitle}" now.`,
-      openSessionId: ancestor.sessionId,
-    });
-    logger.info("agent_chat.spawn_parent_relinked", {
-      childSessionId: child.session.id,
-      previousParentSessionId: goneParentSessionId,
-      parentSessionId: ancestor.sessionId,
-    });
-    return ancestor;
+    return null;
   };
 
   const emitSpawnKindMeta = (managed: ManagedChatSession, options?: { withParent?: boolean }): void => {
@@ -69724,7 +69621,7 @@ export function createAgentChatService(args: {
   }: {
     sessionId: string;
     spawnKind: AgentChatSpawnKind;
-    source: "takeover" | "parent_release" | "promote" | "parent_dispatch" | "orphan";
+    source: "takeover" | "parent_release" | "promote" | "parent_dispatch";
   }): AgentChatSession => {
     const managed = ensureManagedSession(sessionId);
     const parentSessionId = managed.session.orchestrationParentSessionId?.trim() || "";
@@ -69743,7 +69640,7 @@ export function createAgentChatService(args: {
     const previous = managed.session.spawnKind;
     delete managed.quietReport;
     delete managed.alertParent;
-    if (source === "takeover" || source === "orphan") {
+    if (source === "takeover") {
       managed.session.subagentTakeoverPromptShownAt = managed.session.subagentTakeoverPromptShownAt ?? nowIso();
     }
     tryRestoreLoadedWaitIdsSync(managed);
@@ -69784,99 +69681,16 @@ export function createAgentChatService(args: {
     return managed.session;
   };
 
-  /**
-   * An orphan with no news: it rests after a finished turn, waits on nobody
-   * and has nothing armed to go on. A turn that ends with the parent gone
-   * relinks the child itself (`reportChildSpawnEnded`), so one still pointing
-   * at the gone parent reported its last turn while the parent was here.
-   */
-  const orphanRestsReported = (
-    managed: ManagedChatSession,
-    transcript?: AgentChatEventEnvelope[],
-  ): boolean => {
-    const { id, status } = managed.session;
-    if (status !== "idle" || runtimeMidTurn(managed)) return false;
-    // Not `hasLivePendingInput`: an async question outlives its turn and still needs the person.
-    if (collectPendingInputRequests(managed).length > 0) return false;
-    if (totalBackgroundWork(runtimeBackgroundWork(managed.runtime ?? null)) > 0) return false;
-    if (managed.usageLimitResume || managed.fallbackChainHeldReportTurnId || reportContinuation(id)) return false;
-    const row = sessionService.get(id);
-    if (!row || row.attentionRequestedAt || row.lastTurnFailedAt) return false;
-    const history = mergeEnvelopeStreams(transcript ?? readTranscriptEnvelopes(managed), eventHistoryBySession.get(id) ?? []);
-    for (let index = history.length - 1; index >= 0; index -= 1) {
-      const event = history[index]!.event;
-      // A message no turn answered yet.
-      if (event.type === "user_message") return false;
-      if (event.type === "done") {
-        return event.status === "completed" && !childHasDeliveryFailureNotice(managed, event.turnId, history);
-      }
+  const reconcileOrphanedSubagent = (managed: ManagedChatSession): void => {
+    const parent = managed.session.orchestrationParentSessionId?.trim();
+    if (!parent || parent === managed.session.id || managed.deleted || managed.closing
+      || deleteCascade.isGoingWithParent(managed.session.id)) return;
+    if (managed.parentLinkOrigin === "restored_elsewhere" && parentSessionReachableHere(parent)) {
+      managed.parentLinkOrigin = "assigned";
+      persistChatState(managed);
     }
-    return false;
-  };
-
-  /** Orphans being settled now. */
-  const settlingOrphans = new Set<string>();
-
-  /**
-   * A finished orphan that would go to the CTO is filed away instead: the CTO
-   * did not start it, and everything it said was already reported. It is
-   * relinked if it ever runs again. One the person took back out of Settled
-   * is not filed a second time.
-   */
-  const settleReportedOrphan = (managed: ManagedChatSession, goneParentSessionId: string): boolean => {
-    const { id } = managed.session;
-    if (settlingOrphans.has(id)) return true;
-    if (sessionService.get(id)?.settleOverride === "active") return false;
-    if (getExternalParentRouter() && movedChatOfDeletedCopy(goneParentSessionId)) return false;
-    const ancestor = liveAncestorFor(managed, goneParentSessionId);
-    if (!ancestor || sessionIdentityKeyNow(ancestor.sessionId) !== "cto") return false;
-    settlingOrphans.add(id);
-    void Promise.resolve(sessionService.settleSession(id, { source: "operator" }))
-      .then(
-        (settled) => logger.info("agent_chat.reported_orphan_settled", { sessionId: id, goneParentSessionId, settled }),
-        (error: unknown) => logger.warn("agent_chat.reported_orphan_settle_failed", { sessionId: id, error: getErrorMessage(error) }),
-      )
-      .finally(() => settlingOrphans.delete(id));
-    return true;
-  };
-
-  const reconcileOrphanedSubagent = (
-    managed: ManagedChatSession,
-    options: { lastReportUndelivered?: boolean; transcript?: AgentChatEventEnvelope[] } = {},
-  ): void => {
-    // A listing can resume while deleteSession is still draining the chat.
-    if (managed.deleted) return;
-    const parentSessionId = managed.session.orchestrationParentSessionId?.trim() || "";
-    if (!parentSessionId || parentSessionId === managed.session.id) return;
-    if (managed.session.spawnKind !== "subagent") return;
-    if (parentSessionReachableHere(parentSessionId)) return;
-    // A parent in another project or on another machine is not an orphan's
-    // parent: the brain's router still reaches it (`externalChats`).
-    if (externalParentReachable(parentSessionId)) return;
-    // On its way out with the parent, or filed away already.
-    if (deleteCascade.isGoingWithParent(managed.session.id)) return;
-    if (sessionService.get(managed.session.id)?.settledAt) return;
-    const reported = !options.lastReportUndelivered && orphanRestsReported(managed, options.transcript);
-    if (reported && settleReportedOrphan(managed, parentSessionId)) return;
-    // The nearest live chat above the gone parent (or the project's CTO)
-    // takes its reports; only a child with nobody left above it stops
-    // reporting.
-    const relinked = relinkToLiveAncestor(managed, parentSessionId);
-    if (relinked) {
-      // The old parent heard its last turn, so the stall judge does not wake the CTO for it.
-      if (reported) {
-        ctoKitFor(ctoKitKeyOfCtoSession(relinked.sessionId))?.host.noteChildReportDelivered({
-          ctoSessionId: relinked.sessionId,
-          childSessionId: managed.session.id,
-        });
-      }
-      return;
-    }
-    applySpawnKindChange({
-      sessionId: managed.session.id,
-      spawnKind: "peer",
-      source: "orphan",
-    });
+    if (!parentGoneForGood(parent)) return;
+    if (!followMovedParent(managed, parent)) noteUnreachableParent(managed, parent, "parent_missing");
   };
 
   // Only use existing, independently armed DAEX-guaranteed continuations (PR
@@ -70125,9 +69939,7 @@ export function createAgentChatService(args: {
         if (seen.has(cursor)) break;
         seen.add(cursor);
       }
-      // A chat whose old parent is gone was demoted to a peer when it was
-      // orphaned, so relinking it makes it a subagent again unless asked
-      // otherwise. A live link keeps the kind the person chose.
+      // A live link keeps the kind the person chose.
       const nextSpawnKind = spawnKind ?? (previousParentLive ? previousSpawnKind : null) ?? "subagent";
       // A chat on an ADE Free Model never reports to a parent (`chatReportsToParent`).
       if (nextSpawnKind === "subagent" && isAdeFreeModelId(session.modelId)) {
@@ -70140,7 +69952,12 @@ export function createAgentChatService(args: {
       delete session.launchedBySessionId;
     }
     if (managed) {
+      managed.parentLinkOrigin = nextParent ? "assigned" : undefined;
       persistChatState(managed);
+      if (previousParent && previousParent !== nextParent) {
+        parentWakes.withdraw(previousParent, childId);
+        ctoChildReportWakes.withdraw(previousParent, childId);
+      }
     } else {
       cliReportRequests.delete(childId);
       session.reportingTakenOver = takeover || (session.spawnKind === "peer" && session.reportingTakenOver === true);
@@ -72761,29 +72578,6 @@ export function createAgentChatService(args: {
   };
 
   /**
-   * The child was relinked to `parentSessionId` after its last finished turn:
-   * its newest relink line names that parent, and no other turn ended since.
-   */
-  const relinkedSinceLastReport = (
-    history: readonly AgentChatEventEnvelope[],
-    parentSessionId: string,
-    turnId: string,
-  ): boolean => newestRelinkParent(history, turnId) === parentSessionId;
-
-  // A chat relinked to the CTO because the chat that started it is gone wakes
-  // the CTO only for a failed turn or a PR event (`cto/ctoOrphanReports.ts`).
-  const routeCtoOrphanReportFor = createCtoOrphanReportRouter({
-    isCto: (sessionId) => sessionIdentityKeyNow(sessionId) === "cto",
-    prForLane: (laneId) => prService?.getForLane(laneId) ?? null,
-    logger,
-  });
-  const routeCtoOrphanReport = (
-    child: ManagedChatSession,
-    wake: ExternalParentWake,
-    readHistory: () => readonly AgentChatEventEnvelope[],
-  ): ExternalParentWake => routeCtoOrphanReportFor(child.session, wake, readHistory);
-
-  /**
    * A failed child turn, as its parent reads it: the real error (not "Turn
    * failed."), a closed `failureKind`, and for a usage limit or a sign-in
    * failure where this provider's other accounts stand, here or on another
@@ -72931,22 +72725,14 @@ export function createAgentChatService(args: {
       }
     }
 
-    // A subagent whose parent was deleted reports to the nearest live chat
-    // above it instead (else the project's CTO), and keeps reporting there.
-    // A put-away (archived) parent is not gone: it still gets the report and
-    // keeps its children, so unarchiving it brings nothing back to fix. A chat
-    // being deleted itself is not relinked on its way out.
-    if (spawnKind === "subagent" && source !== "delete" && !deleteCascade.isGoingWithParent(childSessionId) && parentGoneForGood(parentSessionId)) {
-      const ancestor = relinkToLiveAncestor(child, parentSessionId);
-      if (ancestor) parentSessionId = ancestor.sessionId;
+    if (source !== "delete" && !deleteCascade.isGoingWithParent(childSessionId) && parentGoneForGood(parentSessionId)) {
+      const moved = followMovedParent(child, parentSessionId);
+      if (!moved) {
+        noteUnreachableParent(child, parentSessionId, "parent_missing");
+        return;
+      }
+      parentSessionId = moved;
     }
-    // Relinked now or earlier (an orphan repair when the chat list loaded):
-    // the first report to the new parent says why it hears from this chat.
-    // The note lives in memory; after a restart the child's own relink line
-    // says the same, without the gone chat's title.
-    let relinkNote = child.pendingRelinkNote ?? null;
-    child.pendingRelinkNote = null;
-
     // A parent outside this chat service (another project, the personal
     // scope, another machine) is the brain's router's to reach, when one is
     // installed. Without one it is gone, as before.
@@ -72978,9 +72764,6 @@ export function createAgentChatService(args: {
       source,
     });
     if (!resolvedTurnId) return;
-    if (!relinkNote && spawnKind === "subagent" && relinkedSinceLastReport(readChildHistory(), parentSessionId, resolvedTurnId)) {
-      relinkNote = relinkedReportNote("");
-    }
     const deliveryKey = spawnDeliveryKey(parentSessionId, childSessionId, resolvedTurnId);
     if (spawnCompletionDeliveriesInFlight.has(deliveryKey)) return;
 
@@ -73058,7 +72841,6 @@ export function createAgentChatService(args: {
     const isCompletedUnblockedSubagentTurn = source === "done"
       && resultStatus === "completed"
       && spawnKind === "subagent"
-      && !relinkNote
       && !raisedHandAnnotation
       && !childRow?.attentionRequestedAt
       && child.asyncQuestions.size === 0
@@ -73099,9 +72881,9 @@ export function createAgentChatService(args: {
       : summary;
     if (alertArmed) spawnCompletion.alertParent = true;
     if (effectiveSummary !== summary) spawnCompletion.summary = effectiveSummary;
-    const wakeText = composeChildWakeText({ childTitle, childSessionId, relinkNote, summary: effectiveSummary });
+    const wakeText = composeChildWakeText({ childTitle, childSessionId, summary: effectiveSummary });
     const ctoPrNumber = takenOver ? null : readChildPullRequestNumber(child.session.completion, summary);
-    const wake = routeCtoOrphanReport(child, {
+    const wake: ExternalParentWake = {
       parentSessionId,
       childSessionId,
       childTitle,
@@ -73114,7 +72896,7 @@ export function createAgentChatService(args: {
       childProjectRoot: projectRoot,
       ...(stoppedByParent || quietProgress ? { routeQuietly: true } : {}),
       ...(ctoPrNumber != null ? { ctoPrNumber } : {}),
-    }, readChildHistory);
+    };
     const router = getExternalParentRouter();
     if (spawnCompletion.restartCut && !wake.routeQuietly && spawnKind === "subagent"
       && (options?.startupReport || restartStartupIds.has(childSessionId))
@@ -75081,6 +74863,10 @@ export function createAgentChatService(args: {
     }
 
     let managed: ManagedChatSession = {
+      ...(runtimeActor?.kind === "cto" && runtimeActor.remoteMcp && !isAdeCloudComputer()
+        && !inheritedUnattended && !identityKey && !automationId && !automationRunId
+        && !normalizedParentSessionId && !requestedLaunchedBySessionId && !recoveredFromSessionId
+        && (surface ?? "work") === "work" ? { mcpStartedWork: true as const } : {}),
       allowAutomaticCopilotPat: effectiveProvider === "copilot" && mayPickKey && !trimmedPresetId
         && !effectiveCredentialId && requestedGithubUserId == null && !requestedInstanceId?.trim(),
       session: {
@@ -75169,10 +74955,10 @@ export function createAgentChatService(args: {
         ...(surface === "personal" && normalizePersonalProfile(requestedPersonalProfile)
           ? { personalProfile: normalizePersonalProfile(requestedPersonalProfile)! }
           : {}),
-        ...(inheritedUnattended || isUnattendedActor(runtimeActor) || isUnattendedSession({
+        ...(inheritedUnattended || isUnattendedActor(runtimeActor) || hasUnattendedLineage({
           orchestrationParentSessionId: requestedOrchestrationParentSessionId,
           launchedBySessionId: requestedLaunchedBySessionId ?? undefined,
-        }, lookupChatAncestor) ? { inheritedUnattended: true as const } : {}),
+        }) ? { inheritedUnattended: true as const } : {}),
         automationId: automationId?.trim() ? automationId.trim() : null,
         automationRunId: automationRunId?.trim() ? automationRunId.trim() : null,
         capabilityMode,
@@ -76185,7 +75971,7 @@ export function createAgentChatService(args: {
         args.automationId?.trim()
         || args.automationRunId?.trim()
         || isUnattendedActor(args.runtimeActor)
-        || isUnattendedSession({ orchestrationParentSessionId: row.resumeMetadata?.orchestrationParentSessionId }, lookupChatAncestor)
+        || hasUnattendedLineage({ orchestrationParentSessionId: row.resumeMetadata?.orchestrationParentSessionId })
       ) {
         const importedManaged = ensureManagedSession(imported.chatSessionId);
         if (args.automationId?.trim()) importedManaged.session.automationId = args.automationId.trim();
@@ -76237,7 +76023,7 @@ export function createAgentChatService(args: {
       surface: args.automationId ? "automation" : "work",
       automationId: args.automationId,
       automationRunId: args.automationRunId,
-      ...(isUnattendedSession({ orchestrationParentSessionId: row.resumeMetadata?.orchestrationParentSessionId }, lookupChatAncestor)
+      ...(hasUnattendedLineage({ orchestrationParentSessionId: row.resumeMetadata?.orchestrationParentSessionId })
         ? { inheritedUnattended: true as const } : {}),
     }, undefined, recheckHandoff);
     if (attempt) {
@@ -76496,7 +76282,7 @@ export function createAgentChatService(args: {
     }
     if (recoveryFork) {
       confirmedOpenCodeReconnect(recoveryFor(managed), args, true);
-      if (targetProvider !== "opencode" || targetDescriptor.id !== baseId || isUnattendedSession(managed.session, lookupChatAncestor)
+      if (targetProvider !== "opencode" || targetDescriptor.id !== baseId || hasUnattendedLineage(managed.session)
         || managed.session.sideChatParentSessionId || reconnectingOpenCode.has(sourceId)) {
         throw new AdeExpectedError("Choose the same OpenCode model and a Console key for this fork.", "user");
       }
@@ -76808,7 +76594,7 @@ export function createAgentChatService(args: {
       surface: args.automationId ? "automation" : managed.session.surface,
       automationId: args.automationId ?? managed.session.automationId,
       automationRunId: args.automationRunId ?? managed.session.automationRunId,
-      ...(isUnattendedSession(managed.session, lookupChatAncestor) ? { inheritedUnattended: true as const } : {}),
+      ...(hasUnattendedLineage(managed.session) ? { inheritedUnattended: true as const } : {}),
     });
 
     const createdManaged = ensureManagedSession(created.id);
@@ -77016,7 +76802,7 @@ export function createAgentChatService(args: {
     sideChatAnsweringFor,
   } = createSideChatService({
     logger,
-    isUnattended: (managed, actor) => isUnattendedSession(managed.session, lookupChatAncestor) || isUnattendedActor(actor),
+    isUnattended: (managed, actor) => hasUnattendedLineage(managed.session) || isUnattendedActor(actor),
     loadedSession: (sessionId: string) => managedSessions.get(sessionId),
     ensureManagedSession: (sessionId) => ensureManagedSession(sessionId),
     sessionRowExists: (sessionId) => sessionService.get(sessionId) != null,
@@ -78528,10 +78314,10 @@ export function createAgentChatService(args: {
 
   const cliMoveRoute = (row: TerminalSessionSummary): CliSessionRoute => {
     const route = cliSessionRoute(row);
-    if (isUnattendedSession({
+    if (hasUnattendedLineage({
       orchestrationParentSessionId: row.orchestrationParentSessionId ?? row.resumeMetadata?.orchestrationParentSessionId,
       launchedBySessionId: row.launchedBySessionId ?? row.resumeMetadata?.launchedBySessionId,
-    }, lookupChatAncestor)) route.inheritedUnattended = true;
+    })) route.inheritedUnattended = true;
     return route;
   };
 
@@ -79643,12 +79429,14 @@ export function createAgentChatService(args: {
       if (!reused && restoreArgs.statusNote) sessionService.setStatusNote(sessionId, restoreArgs.statusNote);
       const parentId = reused || restoreArgs.identity ? "" : restoreArgs.parentChatId?.trim() ?? "";
       if (parentId && parentId !== sessionId) {
-        // Still under the chat that started it. It reports there only when that chat is within reach: a
-        // report with nobody to take it would go to the CTO, which knows nothing of this chat.
-        const own = ensureManagedSession(sessionId).session;
+        // A parent omitted from the restore is elsewhere, not known deleted.
+        const restored = ensureManagedSession(sessionId);
+        const own = restored.session;
+        const reachable = parentSessionReachableHere(parentId) || externalParentReachable(parentId);
+        restored.parentLinkOrigin = reachable ? "assigned" : "restored_elsewhere";
         own.orchestrationParentSessionId = parentId;
         own.spawnKind = restoreArgs.spawnKind === "subagent" && !isAdeFreeModelId(descriptor.id)
-          && (parentSessionReachableHere(parentId) || externalParentReachable(parentId)) ? "subagent" : "peer";
+          && reachable ? "subagent" : "peer";
         // The person took it over: it stays out of the Lead's crew here too. So does one whose copy, from an
         // older computer, doesn't say: only its capsule may still know.
         if (restoreArgs.spawnKind !== "subagent") {
@@ -93533,6 +93321,7 @@ export function createAgentChatService(args: {
       if (renamed !== args.text) args = { ...args, text: renamed };
     }
     await accountSwitchesInFlight.get(args.sessionId)?.catch(() => undefined);
+    reconcileOrphanedSubagent(managed);
     // Another agent's message into an idle scout thread counts toward its
     // wake chain here as surely as through `messageSession`. A held steer
     // being released was accepted when it was sent, and a rerun is the
@@ -94011,7 +93800,7 @@ export function createAgentChatService(args: {
         // Whatever was built while the route could not be resolved carries the
         // harness's own sign-in; it never serves a turn.
         if (managed.launchRouteFellBack && managed.runtime) {
-          teardownRuntime(managed, "restart", { backgroundLossTurnImminent: true });
+          teardownRuntime(managed, "restart", { suppressBackgroundLossWake: true });
         }
         managed.launchRouteFellBack = false;
         // A card's hidden answer writes no failed turn: its card stays open
@@ -94085,7 +93874,7 @@ export function createAgentChatService(args: {
     // profile; a fresh turn starts a new one (a steer above stays on it).
     if (managed.profileRestartPending && !runtimeMidTurn(managed) && managed.session.status !== "active") {
       managed.profileRestartPending = false;
-      if (managed.runtime) teardownRuntime(managed, "restart", { backgroundLossTurnImminent: true });
+      if (managed.runtime) teardownRuntime(managed, "restart", { suppressBackgroundLossWake: true });
     }
     // MCP servers queued mid-turn whose turn ended without a `done` (a
     // crashed or torn-down runtime) go in before this turn launches.
@@ -94147,6 +93936,11 @@ export function createAgentChatService(args: {
       });
     leadReports.accepted = true;
     if (!prepared) return;
+    // Change what newly launched children inherit only after the send passed
+    // every refusal, including the spend cap.
+    const mcpTurn = mcpWorkTurn(managed, args, !isAdeCloudComputer());
+    if (mcpTurn === "owner") delete managed.session.inheritedUnattended;
+    else if (mcpTurn === "unattended") managed.session.inheritedUnattended = true;
     if (options?.recheckHandoff) prepared.recheckHandoff = options.recheckHandoff;
     prepared.managed.acceptedSends = (prepared.managed.acceptedSends ?? 0) + 1;
     clearUserTurnMarkers();
@@ -95064,6 +94858,18 @@ export function createAgentChatService(args: {
       const refusal = await spendCap.unattendedRefusal(managed, expandedArgs);
       refuseIfChatEnded();
       if (refusal) throw new AdeExpectedError(refusal, "user");
+    }
+    // Inline dispatch bypasses sendMessage. Restore inheritance only once
+    // the provider takes an outside instruction, never on a refused steer.
+    const outsideSteer = mcpWorkTurn(managed, expandedArgs, !isAdeCloudComputer()) === "unattended";
+    const acceptOutsideSteer = (): void => {
+      if (!outsideSteer || managed.session.inheritedUnattended || managed.deleted) return;
+      managed.session.inheritedUnattended = true;
+      persistChatState(managed);
+    };
+    if (outsideSteer) {
+      const accepted = options?.onAcceptedDispatch;
+      options = { ...options, onAcceptedDispatch: () => { acceptOutsideSteer(); accepted?.(); } };
     }
     assertUsageLimitReleased(managed, options?.releasingHeldSteer);
     assertContinuityDispatchAllowed(managed);
@@ -96291,6 +96097,7 @@ export function createAgentChatService(args: {
         }
         throw error;
       }
+      acceptOutsideSteer();
       if (midTask.wrapped && runtime.activeTurnId === deliveredTurnId) grantCtoMidTaskReply(managed);
       return { steerId, queued: false };
     }
@@ -96423,6 +96230,7 @@ export function createAgentChatService(args: {
             ...(sentByUser === true ? { sentByUser: true } : {}),
           };
           await dispatchClaudeSteerMessage(managed, runtime, immediateSteer, dispatchMode);
+          acceptOutsideSteer();
           if (claudeMidTask.wrapped && dispatchMode === "inline") grantCtoMidTaskReply(managed);
           return { steerId, queued: false };
         }
@@ -101754,10 +101562,9 @@ export function createAgentChatService(args: {
     } else if (!readOnly) {
       const persistedParent = persisted?.orchestrationParentSessionId?.trim() || "";
       if (
-        persisted?.spawnKind === "subagent"
+        persisted?.spawnKind
         && persistedParent
         && persistedParent !== row.id
-        && !row.settledAt
         && !scope.parentChatExists(persistedParent)
       ) {
         const repaired = await repairColdOrphan(row.id, persistedParent);
@@ -102168,8 +101975,8 @@ export function createAgentChatService(args: {
         : {}),
       // Older child chats can inherit the restriction only through a parent.
       // Match the host's reconnect check before offering the key picker.
-      ...((liveSession?.inheritedUnattended || persisted?.inheritedUnattended
-        || (openCodeRecovery && chainSource && isUnattendedSession(chainSource, lookupChatAncestor)))
+      ...(((liveSession ?? persisted)?.inheritedUnattended
+        || (openCodeRecovery && chainSource && hasUnattendedLineage(chainSource)))
         ? { inheritedUnattended: true as const } : {}),
       automationId: liveSession?.automationId ?? persisted?.automationId ?? null,
       automationRunId: liveSession?.automationRunId ?? persisted?.automationRunId ?? null,
@@ -102286,7 +102093,7 @@ export function createAgentChatService(args: {
       ...attachmentRootsField(liveSession?.attachmentRoots ?? persisted?.attachmentRoots),
       ...collectSpawnLineageFields(liveSession, persisted),
       ...(() => {
-        const parentId = (liveSession?.orchestrationParentSessionId ?? persisted?.orchestrationParentSessionId)?.trim();
+        const parentId = (liveSession ?? persisted)?.orchestrationParentSessionId?.trim();
         if (!parentId) return {};
         const reachable = scope.parentChatExists(parentId);
         return { orchestrationParentReachable: reachable, ...(reachable ? scope.parentIdentity(parentId) : {}) };
@@ -102357,7 +102164,6 @@ export function createAgentChatService(args: {
         reconcileOrphanedSubagent(live);
         continue;
       }
-      if (row.settledAt) continue;
       let lineage: ReturnType<typeof persistedSpawnLineage>;
       try {
         lineage = persistedSpawnLineage(row.id);
@@ -102366,7 +102172,7 @@ export function createAgentChatService(args: {
         continue;
       }
       const { parentId, spawnKind } = lineage;
-      if (spawnKind !== "subagent" || !parentId || parentId === row.id || parentSessionReachableHere(parentId)) continue;
+      if (!spawnKind || !parentId || parentId === row.id || parentSessionReachableHere(parentId)) continue;
       await repairColdOrphan(row.id, parentId);
       assertChatSummaryActive();
     }
@@ -102729,7 +102535,7 @@ export function createAgentChatService(args: {
         provider,
         model,
         openCodeRecovery,
-        ...(openCodeRecovery && source && isUnattendedSession(source, lookupChatAncestor)
+        ...(openCodeRecovery && source && hasUnattendedLineage(source)
           ? { inheritedUnattended: true as const } : {}),
         lastActivityAt: liveSession?.lastActivityAt ?? persisted?.lastActivityAt ?? persisted?.updatedAt ?? row.endedAt ?? row.startedAt,
         ...(row.startedAt ? { startedAt: row.startedAt } : {}),
@@ -108015,7 +107821,7 @@ export function createAgentChatService(args: {
         const refusal = await cloudSubscriptionRefusal(provider, presetId ?? "", credentialId ?? "", target.instanceId);
         if (refusal) return refusal;
       }
-      if (isLocalScoutChat(managed.session, !isAdeCloudComputer()) || !isUnattendedSession(managed.session, lookupChatAncestor)) return null;
+      if (isLocalScoutChat(managed.session, !isAdeCloudComputer()) || !hasUnattendedLineage(managed.session)) return null;
       const plan = directPlan ?? (presetId || credentialId
         ? resolveLaunchBrain({ provider, presetId, credentialId, mode: "chat", model: target.modelId }, { writeConfig: false })
         : null);
@@ -111615,19 +111421,6 @@ export function createAgentChatService(args: {
     // ignores deleted sessions so late provider events cannot recreate lineage
     // after deletion.
     const tombstoned = managedSessions.get(trimmedSessionId);
-    // Its state file goes below, and with it the only record of its own
-    // parent. The link (its parent, "" for a top-level chat, and its title)
-    // lets its children report past it and tell the new parent who is gone.
-    const ownParent = (tombstoned?.session ?? readPersistedState(trimmedSessionId))
-      ?.orchestrationParentSessionId?.trim() || "";
-    try {
-      childAncestry.rememberDeleted(trimmedSessionId, ownParent === trimmedSessionId ? "" : ownParent, existing.title?.trim() || "");
-    } catch (error) {
-      logger.warn("agent_chat.deleted_parent_link_failed", {
-        sessionId: trimmedSessionId,
-        error: error instanceof Error ? error.message : String(error),
-      });
-    }
     reportChildSpawnEnded(trimmedSessionId, "interrupted", "delete");
 
     // Flush any queued coalesced metadata write BEFORE tombstoning the session
@@ -112631,10 +112424,10 @@ export function createAgentChatService(args: {
     const eligible = (row: TerminalSessionSummary) => {
       if (typeof reason === "object") {
         const parentId = reason.orphanParentId;
-        if (row.settledAt || deleteCascade.isGoingWithParent(sessionId) || chatMoveLock(sessionId)
+        if (deleteCascade.isGoingWithParent(sessionId) || chatMoveLock(sessionId)
           || parentSessionReachableHere(parentId) || externalParentReachable(parentId)) return false;
         const state = readPersistedStateReadOnly(sessionId);
-        return state?.spawnKind === "subagent" && state.orchestrationParentSessionId?.trim() === parentId
+        return !!state?.spawnKind && state.orchestrationParentSessionId?.trim() === parentId
           && chatAutoAdoptable(sessionId, state, { quiet: true });
       }
       if (reason === "detached") return row.status === "detached";
@@ -112703,8 +112496,7 @@ export function createAgentChatService(args: {
       if (typeof reason === "object" && !serviceDisposed && !signal?.aborted
         && managedSessions.get(sessionId) === managed && !managed.deleted && !managed.closing
         && managed.session.orchestrationParentSessionId?.trim() === reason.orphanParentId) {
-        const transcript = "file" in preloaded ? preloaded.file?.envelopes.filter(isParentVisibleTranscriptEnvelope) : undefined;
-        reconcileOrphanedSubagent(managed, { transcript: transcript ?? [] });
+        reconcileOrphanedSubagent(managed);
       }
       return managed;
     }
@@ -113608,7 +113400,7 @@ export function createAgentChatService(args: {
       if (managedSessions.get(id) !== managed || managed.deleted || managed.closed || session.modelId !== baseId
         || managed.awaitingInputAtLoad || (session.surface ?? "work") !== "work"
         || originalRuntime !== managed.runtime || originalId !== resumeId() || session.sideChatParentSessionId
-        || isUnattendedSession(session, lookupChatAncestor) || hasTurnStartInFlight(id)
+        || hasUnattendedLineage(session) || hasTurnStartInFlight(id)
         || runtimeMidTurn(managed) || hasLivePendingInput(managed) || accountSwitchesInFlight.has(id)
         || resolveHandoffBlockedReason(managed) || managed.usageLimitHeldSteers?.length
         || (managed.runtime && (managed.runtime.kind !== "opencode" || managed.runtime.pendingSteers.length))
@@ -113762,7 +113554,7 @@ export function createAgentChatService(args: {
     const sourceGithubAtPick = managed.session.githubUserId;
     const explicitPayer = update.connection !== undefined || explicitOpenCode || update.cloudApiKey !== undefined;
     const cannotChangePayer = () => Boolean(runtimeActor || managed.session.sideChatParentSessionId
-      || isUnattendedSession(managed.session, lookupChatAncestor) || accountSwitchesInFlight.has(sessionId)
+      || hasUnattendedLineage(managed.session) || accountSwitchesInFlight.has(sessionId)
       || hasTurnStartInFlight(sessionId) || runtimeMidTurn(managed) || hasLivePendingInput(managed)
       || resolveHandoffBlockedReason(managed));
     if (update.cloudKeyVersion !== undefined && update.cloudApiKey === undefined) {
@@ -122977,6 +122769,10 @@ ${schedule.prompt}`
     },
     restartProviderRuntimesWhenIdle,
     countTurnsOfProvider,
+    refreshIntegrations: async ({ sessionId }: { sessionId: string }) => {
+      const managed = managedSessions.get(sessionId);
+      return { refreshed: !!managed && !managed.deleted && refreshIdleIntegrations(managed, true) };
+    },
     mcpRegistryChatStatus,
     waitFor: chatWaitRegistry.waitFor,
     ...eventWaitApi,
@@ -123517,86 +123313,31 @@ ${schedule.prompt}`
       parentMachineName?: string | null;
       childTurnId: string | null;
       reason: ExternalWakeUndeliveredReason;
-      /** The undelivered report, when the parent was a chat here: it goes up to a live ancestor. */
+      /** Only the same parent on its new machine may receive this pending report. */
       wake?: ExternalParentWake;
     }): void => {
       const child = managedSessions.get(input.childSessionId) ?? (() => {
         try { return ensureManagedSession(input.childSessionId); } catch { return null; }
       })();
       if (!child || child.deleted || deleteCascade.isGoingWithParent(input.childSessionId)) return;
-      const router = getExternalParentRouter();
-      if (
-        input.reason === "parent_gone"
-        && input.wake
-        && !input.wake.notice
-        && child.session.spawnKind === "subagent"
-        && router
-        && parentGoneForGood(input.parentSessionId)
-      ) {
-        // Deleted between the child's turn end and the delivery. A child still
-        // pointing at it is relinked now. One already pointing elsewhere (the
-        // chat list's orphan repair relinked it meanwhile, or the person set a
-        // new parent) gives this report to the chat it reports to now, rather
-        // than dropping it.
-        const current = child.session.orchestrationParentSessionId?.trim() || "";
-        const target: RelinkTarget | null = current === input.parentSessionId
-          ? relinkToLiveAncestor(child, input.parentSessionId)
-          : current && current !== child.session.id && ancestorTakesReports(current)
-            ? { sessionId: current, goneTitle: childAncestry.goneTitleOf(input.parentSessionId) }
-            : null;
-        if (target) {
-          // This report carries the note itself; the next one needs none.
-          child.pendingRelinkNote = null;
-          // Relinked to the CTO: an orphan's turn wakes it only for a failure or a PR event.
-          const wake = routeCtoOrphanReport(child, {
-            ...input.wake,
-            parentSessionId: target.sessionId,
-            wakeText: composeChildWakeText({
-              childTitle: input.wake.childTitle,
-              childSessionId: input.wake.childSessionId,
-              // The moved chat is still this child's own parent: nothing is gone for it.
-              relinkNote: target.movedChat ? null : relinkedReportNote(target.goneTitle),
-              summary: input.wake.summary,
-            }),
-          }, () => mergeEnvelopeStreams(readTranscriptEnvelopes(child), eventHistoryBySession.get(child.session.id) ?? []));
-          const targetHere = parentChatStillExists(target.sessionId);
-          const routed = targetHere ? router.queueLocal?.(wake) ?? false : router.route(wake);
-          if (!routed && targetHere) {
-            // The outbox could not take it (its write failed): deliver it
-            // directly, as with no router, rather than lose it.
-            const { childProjectRoot: _root, ...payload } = wake;
-            deliverChildCompletionToParent({
-              ...payload,
-              ctoPrNumber: wake.ctoPrNumber ?? null,
-              onParentGone: (reason) => logger.warn("agent_chat.spawn_relinked_report_unrouted", {
-                childSessionId: child.session.id,
-                parentSessionId: target.sessionId,
-                childTurnId: input.childTurnId,
-                reason,
-              }),
-              onDeliveryFailed: (lastError) => logger.warn("agent_chat.spawn_relinked_report_unrouted", {
-                childSessionId: child.session.id,
-                parentSessionId: target.sessionId,
-                childTurnId: input.childTurnId,
-                error: lastError instanceof Error ? lastError.message : String(lastError),
-              }),
-            });
-          } else if (!routed) {
-            // The child already points at a live chat, so no "parent gone"
-            // line and no demotion; only this one report is lost.
+      const current = child.session.orchestrationParentSessionId?.trim();
+      if (input.reason === "parent_gone") {
+        const router = getExternalParentRouter();
+        const moved = router && movedChatOfDeletedCopy(input.parentSessionId);
+        if (moved && (current === input.parentSessionId || current === moved.movedChatId)) {
+          if (current === input.parentSessionId && !followMovedParent(child, current)) return;
+          if (input.wake && !input.wake.notice && child.session.spawnKind === "subagent"
+            && !router.route({ ...input.wake, parentSessionId: moved.movedChatId })) {
             logger.warn("agent_chat.spawn_relinked_report_unrouted", {
-              childSessionId: child.session.id,
-              parentSessionId: target.sessionId,
-              childTurnId: input.childTurnId,
+              childSessionId: child.session.id, parentSessionId: moved.movedChatId, childTurnId: input.childTurnId,
             });
           }
-          return;
+        } else if (current === input.parentSessionId) {
+          noteUnreachableParent(child, current, "external_parent_gone");
         }
-      }
-      if (input.reason === "parent_gone") {
-        noteUnreachableParent(child, input.parentSessionId, "parent_missing");
         return;
       }
+      if (current !== input.parentSessionId) return;
       // A peer chat does not report back to its parent ("Nobody waits for your
       // result"); a quiet card close that gave up while the parent's machine
       // slept needs no warning banner in the peer's transcript.

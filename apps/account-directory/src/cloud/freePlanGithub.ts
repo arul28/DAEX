@@ -435,7 +435,17 @@ async function applyHold(env: CloudEnv, account: AccountRow, next: FreeGithubHol
         warned_zero_at = null, hours_restored_at = case when warned_zero_at is not null then ? else hours_restored_at end, updated_at = ?
       where user_id = ? and free_github_hold is not null
     `).bind(FREE_INCLUDED_MILLI, now, now, account.user_id).run();
-  if ((result.meta.changes ?? 0) !== 1) return false;
+  if ((result.meta.changes ?? 0) !== 1) {
+    const previousHold = account.free_github_hold ?? null;
+    const fresh = await env.DB.prepare("select free_github_hold, included_milli from cloud_accounts where user_id = ?")
+      .bind(account.user_id).first<{ free_github_hold: string | null; included_milli: number }>();
+    if (fresh) {
+      account.free_github_hold = fresh.free_github_hold;
+      account.included_milli = fresh.included_milli;
+      return fresh.free_github_hold !== previousHold;
+    }
+    return false;
+  }
   account.free_github_hold = next;
   logCloud(next ? "cloud.free_plan.github_held" : "cloud.free_plan.github_released", { userId: account.user_id, hold: next });
   captureCloudFreePlan(env, waitUntil, account.user_id, next ? STEP_OF[next] : "github_released", null, now);
@@ -692,22 +702,40 @@ async function readHoldDetails(env: CloudEnv, account: AccountRow): Promise<{ gi
  * call). `ok` for a paid plan (as the person sees it: the account test tool's
  * plan too, `shownRulesOf`), an exempt account, or one admitted or verified.
  */
-export async function freePlanGithubOf(env: CloudEnv, account: AccountRow): Promise<CloudFreePlanGithub> {
+export async function freePlanGithubOf(
+  env: CloudEnv,
+  account: AccountRow,
+  purpose?: "computers" | "build" | "phone" | "project",
+): Promise<CloudFreePlanGithub> {
   const hold = holdOf(account);
   if (!hold || shownRulesOf(account) !== "free") {
     const canUnlockWithCard = !hold && shownRulesOf(account) === "free"
       && (settledCardOffer.get(account) ?? await canUnlockFreeWithCard(env, account));
-    return { state: "ok", oldEnoughAt: null, canUnlockWithCard, githubLogin: null, sentence: null };
+    let githubLogin: string | null = null;
+    let oldEnoughAt: number | null = null;
+    if (canUnlockWithCard) {
+      const facts = await readHoldDetails(env, account);
+      if (facts.github_created_at != null && Date.now() - facts.github_created_at < CLOUD_FREE_GITHUB_MIN_AGE_MS) {
+        githubLogin = facts.github_login;
+        oldEnoughAt = facts.github_created_at + CLOUD_FREE_GITHUB_MIN_AGE_MS;
+      }
+    }
+    return { state: "ok", oldEnoughAt, canUnlockWithCard, githubLogin, sentence: null };
   }
   const state = STATE_OF[hold];
   const facts = state === "too_new" || state === "used" ? await readHoldDetails(env, account) : null;
   const oldEnoughAt = state === "too_new" && facts?.github_created_at != null ? facts.github_created_at + CLOUD_FREE_GITHUB_MIN_AGE_MS : null;
+  const burstCardUnlock = state === "no_github"
+    && account.free_refused_at == null
+    && (await readCloudSettings(env)).free_github_gate === "open"
+    && await isSignupBurstAccount(env, account.user_id)
+    && !await isCloudBlocked(env, account.user_id);
   return {
     state,
     oldEnoughAt,
-    canUnlockWithCard: state === "too_new",
+    canUnlockWithCard: state === "too_new" || burstCardUnlock,
     githubLogin: facts?.github_login ?? null,
-    sentence: cloudFreeGithubSentence(state, { oldEnoughAt, plusIncludedMilli: CLOUD_PLANS.plus.includedMilli, githubLogin: facts?.github_login ?? null }),
+    sentence: cloudFreeGithubSentence(state, { oldEnoughAt, plusIncludedMilli: CLOUD_PLANS.plus.includedMilli, githubLogin: facts?.github_login ?? null, purpose }),
   };
 }
 

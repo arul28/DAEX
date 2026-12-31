@@ -30,6 +30,7 @@ export type AccountSelfDeleteEnv = CallerTokenEnv & WebClientOriginEnv & {
 const CLERK_BACKEND_API_URL = "https://api.clerk.com/v1";
 const CLERK_TIMEOUT_MS = 15_000;
 const MAX_BODY_BYTES = 1_024;
+const ALLOWED_REQUEST_HEADERS = new Set(["authorization", "content-type", "x-ade-correlation-id"]);
 
 export function isAccountSelfDeleteRequest(url: URL): boolean {
   return url.pathname.replace(/\/+$/, "") === ACCOUNT_DELETE_PATH;
@@ -52,11 +53,16 @@ export async function handleAccountSelfDeleteRequest(
 
   if (request.method === "OPTIONS") {
     if (!corsOrigin) return fail("origin_not_allowed", "This origin can't delete accounts.", 403);
+    const requestedHeaders = (request.headers.get("access-control-request-headers") ?? "")
+      .split(",").map((header) => header.trim().toLowerCase()).filter(Boolean);
+    if (requestedHeaders.some((header) => !ALLOWED_REQUEST_HEADERS.has(header))) {
+      return fail("origin_not_allowed", "Those headers aren't allowed.", 403);
+    }
     return new Response(null, {
       status: 204,
       headers: {
         "access-control-allow-origin": corsOrigin,
-        "access-control-allow-headers": "authorization, content-type",
+        "access-control-allow-headers": [...ALLOWED_REQUEST_HEADERS].join(", "),
         "access-control-allow-methods": "POST, OPTIONS",
         "access-control-max-age": "600",
         vary: "Origin",
@@ -102,15 +108,15 @@ export async function handleAccountSelfDeleteRequest(
   }
   if (status !== 200 && status !== 404) {
     console.warn("account.self_delete_failed", JSON.stringify({ status }));
-    if (status === 0 || status >= 500) reportOperationalFailure("account.self_delete_failed");
+    reportOperationalFailure("account.self_delete_failed");
     return withCors(fail("unavailable", "DAEX couldn't delete your account. Try again in a minute.", 502));
   }
   try {
     const now = Date.now();
     await recordAccountErasure(env.DB, caller.userId, now, now);
-  } catch (error) {
+  } catch {
     // Clerk deleted the user; a retry gets its 404 and records the deletion then.
-    reportCloudFailure("account.erasure_record_failed", { userId: caller.userId, message: error instanceof Error ? error.message : "unknown" });
+    reportCloudFailure("account.erasure_record_failed");
     return withCors(fail("unavailable", "DAEX couldn't finish deleting your account. Try again in a minute.", 502));
   }
   console.info("account.self_deleted", JSON.stringify({ alreadyGone: status === 404 }));
