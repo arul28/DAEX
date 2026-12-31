@@ -41,7 +41,7 @@ import { spendStatements, evaluateUnverifiedSpendBackstop, unverifiedLimit } fro
  */
 
 import { handleMacWebhook } from "./macProvider";
-import { isCloudBlocked, sendOwnerAlert } from "./blocks";
+import { accountBlocked, isCloudBlocked, sendOwnerAlert } from "./blocks";
 import { PHONE_CREDIT_MILLI_PER_MINUTE, accountWithUnsettledPhones, phoneBilledSecondsSql, phoneChargeSql, phoneCreditMilliOf, phoneRateOf, phoneSeconds, shownPhoneMinutes, unsettledPhoneMilli, wholePhoneMinutes } from "./credits";
 import { PHONE_MILLI_PER_MINUTE_V3 } from "./plans";
 import { settlePhoneAtEnd } from "./adPrice";
@@ -435,14 +435,21 @@ async function updatePhone(env: CloudEnv, session: PhoneSession, now: number): P
     ],
   });
   if (!saved) return null;
-  // Enforce entitlement & max_phones on webhook-recovered live sessions while keeping their billing row intact (#12).
+  // Enforce block status, entitlement & max_phones on webhook-recovered live sessions while keeping their billing row intact (#12).
   if (phoneFacts(session, now).state === "live") {
-    const [access, liveCountRow] = await Promise.all([
+    const [blocked, access, liveCountRow] = await Promise.all([
+      isCloudBlocked(env, userId),
       phoneAccess(env, userId),
       env.DB.prepare("select count(*) as cnt from cloud_phones where user_id = ? and state = 'live'").bind(userId).first<{ cnt: number }>(),
     ]);
-    if (access.access !== "on" || Number(liveCountRow?.cnt ?? 0) > access.maxPhones) {
-      await stopPhone(env, userId, session.id, now, access.access !== "on" ? "access_removed" : "phone_limit_reached");
+    if (blocked || access.access !== "on" || Number(liveCountRow?.cnt ?? 0) > access.maxPhones) {
+      const stopWhy = blocked ? "account_blocked" : access.access !== "on" ? "access_removed" : "phone_limit_reached";
+      const stopped = await stopPhone(env, userId, session.id, now, stopWhy);
+      if (!stopped && blocked) {
+        // Ensure the 1-minute stopPhonesDue cron retries immediately on transient provider failure.
+        await env.DB.prepare("update cloud_phones set stop_at = min(coalesce(stop_at, ?), ?), updated_at = ? where phone_id = ? and state = 'live'")
+          .bind(now, now, now, session.id).run();
+      }
     }
   }
   logCloud("cloud.phone_recovered", { userId, phoneId: session.id, slot });
@@ -615,7 +622,13 @@ async function stopPhone(env: CloudEnv, userId: string, phoneId: string, now: nu
 /** Stops every live phone of an account (a block, a removal from the beta, a deletion). */
 export async function stopAccountPhones(env: CloudEnv, userId: string, now: number, why: string): Promise<void> {
   const live = await env.DB.prepare("select phone_id from cloud_phones where user_id = ? and state = 'live'").bind(userId).all<{ phone_id: string }>();
-  for (const { phone_id: phoneId } of live.results ?? []) await stopPhone(env, userId, phoneId, now, why);
+  for (const { phone_id: phoneId } of live.results ?? []) {
+    const stopped = await stopPhone(env, userId, phoneId, now, why);
+    if (!stopped) {
+      await env.DB.prepare("update cloud_phones set stop_at = min(coalesce(stop_at, ?), ?), updated_at = ? where phone_id = ? and state = 'live'")
+        .bind(now, now, now, phoneId).run();
+    }
+  }
 }
 
 /** The credits the period's phones used (thousandths), a running one's time so far included. Rows from before credits count none. */
@@ -1355,13 +1368,25 @@ async function freeGateClosed(env: CloudEnv, account: AccountRow): Promise<boole
 async function newPhoneRefusal(env: CloudEnv, context: PhoneContext, now: number, { freeCap, waitUntil }: { freeCap: boolean; waitUntil?: CloudWaitUntil }): Promise<{ reason: string; answer: Response } | null> {
   if (env.CLOUD_PHONES_PAUSED?.trim() === "1") return { reason: "paused", answer: fail("phone_paused", "New DAEX Cloud iPhones are paused for a moment. Try again soon.", 503) };
   if (await freeGateClosed(env, context.account)) {
+    if (context.account.free_github_hold != null && (context.account.free_github_hold === "github_used" || await isUnverifiedFreeAccount(env, context.account))) {
+      const hold = await freePlanGithubOf(env, context.account);
+      return { reason: "free_github_hold", answer: fail("free_github_hold", hold.sentence ?? "This account's free plan is on hold.", 403) };
+    }
     return { reason: "github_required", answer: fail("github_required", "Connect GitHub or add a card to start a cloud iPhone.", 403) };
   }
   if (freeCap && await freeCapRefuses(env, context.account, now, waitUntil)) {
     return { reason: "free_cap", answer: fail("phone_unavailable", "The DAEX Cloud iPhone can't start right now. Try again soon.", 503) };
   }
   const credits = startRefusal(context);
-  return credits ? { reason: credits.code, answer: fail(credits.code, credits.message, 402, { minutes: minutesOf(context.usage) }) } : null;
+  if (credits) {
+    if (accountRules(context.account) === "free" && context.account.free_github_hold != null
+        && (context.account.free_github_hold === "github_used" || await isUnverifiedFreeAccount(env, context.account))) {
+      const hold = await freePlanGithubOf(env, context.account);
+      return { reason: "free_github_hold", answer: fail("free_github_hold", hold.sentence ?? "This account's free plan is on hold.", 403) };
+    }
+    return { reason: credits.code, answer: fail(credits.code, credits.message, 402, { minutes: minutesOf(context.usage) }) };
+  }
+  return null;
 }
 
 /**
@@ -1559,6 +1584,7 @@ const PHONE_EXTEND_CLAIM_MS = 60_000;
  * account's effective credit ceiling.
  */
 async function extendPhone(request: Request, env: CloudEnv, userId: string, now: number): Promise<Response> {
+  if (await isCloudBlocked(env, userId)) return accountBlocked();
   const body = await readJson(request);
   if (!body) return fail("bad_request", "That request could not be read.", 400);
   const slot = normalizeCloudPhoneSlot(body.slot);
@@ -1940,6 +1966,7 @@ async function startPhone(
   maxPhones: number,
   waitUntil?: CloudWaitUntil,
 ): Promise<Response> {
+  if (await isCloudBlocked(env, userId)) return accountBlocked();
   const plan = planIdOf(context.account);
   const slot = context.slot;
   const strict = body.strictProvider === true;
@@ -2127,16 +2154,16 @@ async function startPhone(
       session = null;
       reused = false;
     }
-    if (!session && !unverifiedChecked) {
-      const network = await unverifiedLimit(env, request, context.account, "cloud_create", now, waitUntil);
-      if (network.refusal) return network.refusal;
-    }
     if (!session) {
       const refusal = await newPhoneRefusal(env, context, now, { freeCap: true, waitUntil });
       if (refusal) {
         logCloud("cloud.phone_start_refused", { userId, code: refusal.reason, left: context.usage.left, used: context.usage.used });
         captureCloudPhone(env, waitUntil, userId, { step: "refused", plan, ...(isCompAccount(context.account) ? { comp: true } : {}), reason: refusal.reason }, refusal.reason, now);
         return refusal.answer;
+      }
+      if (!unverifiedChecked) {
+        const network = await unverifiedLimit(env, request, context.account, "cloud_create", now, waitUntil);
+        if (network.refusal) return network.refusal;
       }
       // A live phone in this slot whose provider couldn't answer for now may still be running: ask again, or stop it.
       if (context.liveRowId) {
@@ -2858,7 +2885,7 @@ async function deviceBuildAllowance(
     if (account.free_refused_at != null) {
       return { refusal: fail("free_plan_refused", CLOUD_NO_FREE_PLAN_WAY_OUT.trim(), 403) };
     }
-    if (account.free_github_hold != null) {
+    if (account.free_github_hold != null && (account.free_github_hold === "github_used" || await isUnverifiedFreeAccount(env, account))) {
       const hold = await freePlanGithubOf(env, account);
       return { refusal: fail("free_github_hold", hold.sentence ?? "This account's free plan is on hold.", 403) };
     }

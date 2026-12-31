@@ -1,3 +1,4 @@
+import { deletedAccountKey } from "./deletedAccount";
 import { CloudProviderError, type CloudProvider } from "./provider";
 import type { CreateComputerExtras, CreateComputerOutcome } from "./createOutcome";
 import { SAVED_DELETE_CLAIM_STALE_MS, logCloud, reportCloudFailure, type CloudEnv, type ComputerRow } from "./store";
@@ -276,6 +277,29 @@ export async function runJob(env: CloudEnv, jobId: string, deps: CloudJobDeps, o
           : { attempts, nextAt: now + UNDO_RETRY_MS, release: true });
         released = true;
         return;
+      }
+      // A blocked account's live job never runs another forward step: route
+      // cancellable steps to UNDO_STEP so temporary target computers or snapshot
+      // forks are cleaned up, and end post-handoff non-cancellable steps directly
+      // so undo never deletes a computer that already holds the landed lane.
+      const blocked = await env.DB.prepare("select 1 as one from cloud_blocks where user_id in (?, ?) limit 1")
+        .bind(job.user_id, await deletedAccountKey(job.user_id)).first<{ one: number }>();
+      if (blocked != null) {
+        const canUndo = kind.cancellable(job.step);
+        await writeJob(env, jobId, leaseId, now, {
+          patch: kind.failed(job, "DAEX Cloud is turned off for this account. Contact DAEX support if you think this is a mistake."),
+          step: canUndo ? UNDO_STEP : END_STEP,
+          attempts: 0,
+          nextAt: now,
+          clearCancel: true,
+          ...(canUndo ? {} : { release: true }),
+        });
+        logCloud("cloud.job_blocked", { jobId, job: job.kind, step: job.step, undo: canUndo });
+        if (!canUndo) {
+          released = true;
+          return;
+        }
+        continue;
       }
       // A cancel asked for since the last step: done now, if the step still allows it.
       if (job.cancel_requested_at != null) {

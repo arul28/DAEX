@@ -111,7 +111,8 @@ export function registerGithubAccountAppIpc(args: {
 
   handle(IPC.githubStartAccountAppSignIn, async (input?: GitHubAccountAppSignInStartArgs): Promise<GitHubAccountAppSignInStartResult> => {
     const mode = input?.mode === "auto" || input?.mode === "install" || input?.mode === "authorize" ? input.mode : undefined;
-    const answer = await client.startSignIn({ mode });
+    const pickAccount = input?.pickAccount === true;
+    const answer = await client.startSignIn({ mode, ...(pickAccount ? { pickAccount: true } : {}) });
     if (!answer.ok) {
       args.logger.info("github.account_app_sign_in_not_started", { error: answer.error });
       return { ok: false, error: answer.error, message: answer.message };

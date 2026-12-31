@@ -6728,6 +6728,9 @@ func eventCard(
         switch held {
         case .modelDayOver: body = "Resets at \(workAdeFreeResetTime(workAdeFreeNextReset(after: date)))."
         case .consent: body = "Ads pay for \(Brand.name) Free Models. Turn ads on to resend this message, or switch models."
+        case .locked:
+          body = cloudPhoneWords(message)
+            ?? "To unlock these models, connect a GitHub account at least 30 days old."
         default: body = workAdeFreeLocalReset(cloudPhoneWords(message) ?? held.title, at: date)
         }
         var card = WorkEventCardModel(
@@ -6744,9 +6747,9 @@ func eventCard(
           nextAction: nil
         )
         card.offersModelSwitch = true
-        card.offersGitHubConnect = held == .connectGitHub
+        card.offersGitHubConnect = held == .connectGitHub || held == .locked
         card.freeModelRefusal = held
-        card.errorCategory = held == .planRequired || held == .consent ? "configuration" : "rate_limit"
+        card.errorCategory = held == .planRequired || held == .consent || held == .locked ? "configuration" : "rate_limit"
         return card
       }
       // Title, next action and the technical fold are already resolved on the

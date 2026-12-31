@@ -9243,6 +9243,8 @@ describe("ADE Cloud iPhone", () => {
     expect(calls.filter((call) => call === `POST /apps/${BUILD_APP}/builds`)).toHaveLength(0);
     await register(1);
     expect(calls.filter((call) => call === `POST /apps/${BUILD_APP}/builds`)).toHaveLength(1);
+    // An upload_id is single-use: replaying it never submits a second Revyl build.
+    expect((await register(1)).status).toBe(400);
     // A repeat install's lookup is never refused and writes no count.
     expect((await buildCall("build.app_version", { digest: digestOf(APP_UPLOADS_PER_DAY + 1) })).status).toBe(200);
     expect(harness.row("select count(*) as n from cloud_phone_app_uploads where user_id = ?", OWNER)).toEqual({ n: APP_UPLOADS_PER_DAY });
@@ -9250,7 +9252,7 @@ describe("ADE Cloud iPhone", () => {
     // day older than that goes with the next upload.
     clock += 24 * 60 * 60_000;
     expect((await upload(APP_UPLOADS_PER_DAY)).status).toBe(200);
-    await register(1);
+    await register(2);
     expect(calls.filter((call) => call === `POST /apps/${BUILD_APP}/builds`)).toHaveLength(2);
     clock += 24 * 60 * 60_000;
     expect((await upload(APP_UPLOADS_PER_DAY + 1)).status).toBe(200);
@@ -12081,6 +12083,8 @@ describe("ADE Free Models", () => {
   });
 
   it("a person's ADE Cloud launch counts as watching its first chat until that chat reports itself; an automation's launch never does", async () => {
+    harness.env.CLOUD_LAUNCH_JOIN_KEY = "join-test-key";
+    harness.insert("cloud_settings", { key: "template_version", value: "ade@3", updated_at: NOW });
     harness.exec("delete from cloud_free_model_viewers");
     const launch = (launchId: string, madeBy?: Row) => fromPerson("POST", "/cloud/launches", {
       launchId, kind: "chat", sizeId: "small", project: { origin: "https://github.com/Acme/Widgets.git" },
@@ -12093,7 +12097,7 @@ describe("ADE Free Models", () => {
     // A chat named like a launch's stand-in, in any case, is refused: it can never stand in for a launch.
     expect((await fromPerson("POST", "/cloud/free-models/seen", { chatId: "LAUNCH:0b7c2f4e", device: DEVICE })).status).toBe(400);
     expect(((await (await chat({}, { "x-ade-chat-id": "chat-new" })).json()) as { error: Row }).error.code).toBe("free_models_not_watched");
-    await launch("0b7c2f4e-9a51-4d0e-8c1a-3f6b2d9e7a10");
+    expect((await launch("0b7c2f4e-9a51-4d0e-8c1a-3f6b2d9e7a10")).status).toBe(201);
     // The send can race ahead of /seen and the first model call. It must not consume the launch viewer.
     const sent = await fromPerson("POST", "/cloud/sponsored/ad", {
       instanceId: null, chatId: "chat-new", turnId: "turn-1", phase: "send", device: DEVICE, messages: [{ role: "user", content: "Hi." }],

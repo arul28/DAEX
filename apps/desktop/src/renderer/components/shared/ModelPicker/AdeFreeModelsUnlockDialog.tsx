@@ -90,6 +90,7 @@ function AdeFreeModelsUnlockDialog({ onDone }: { onDone: (state: CloudFreeModels
   // In place: GitHub's page opens, the sheet stays, and the connect's own
   // account read unlocks the models and picks the one asked for.
   const connectGithub = () => connectGithubForCloud("free_models");
+  const switchGithub = () => connectGithubForCloud("free_models", { pickAccount: true });
 
   const hold = lock ? freeModelsLockHold(lock) : null;
   const checking = hold?.reason === "checking";
@@ -111,7 +112,8 @@ function AdeFreeModelsUnlockDialog({ onDone }: { onDone: (state: CloudFreeModels
           variant: "link" as const,
           onClick: () => {
             cancelGithubAccountAppSignIn();
-            connectGithub();
+            if (hold.reason === "used" || hold.reason === "too_new") switchGithub();
+            else connectGithub();
           },
         }]
         : []),
@@ -127,12 +129,16 @@ function AdeFreeModelsUnlockDialog({ onDone }: { onDone: (state: CloudFreeModels
   } else if (checking) {
     actions = [checkAgain, notNow];
   } else {
-    // Give GitHub and payment card equal footing without auto-focusing a GitHub wall.
-    const github = hold.reason === "no_github";
-    const both = github && hold.canUnlockWithCard;
+    // Give GitHub (connect or switch) and payment card equal footing without auto-focusing a GitHub wall.
+    const connect = hold.reason === "no_github";
+    const canSwitch = hold.reason === "used" || hold.reason === "too_new";
+    const both = (connect || canSwitch) && hold.canUnlockWithCard;
     actions = [
-      ...(github
+      ...(connect
         ? [{ label: "Connect GitHub", variant: both ? "secondary" as const : "primary" as const, icon: <GithubLogo />, onClick: connectGithub }]
+        : []),
+      ...(canSwitch
+        ? [{ label: "Switch GitHub account", variant: both ? "secondary" as const : "primary" as const, icon: <GithubLogo />, onClick: switchGithub }]
         : []),
       ...(hold.canUnlockWithCard
         ? [{ label: "Add a card (no charge)", variant: both ? "secondary" as const : "primary" as const, icon: <CreditCard />, busy, onClick: startCard }]
@@ -168,7 +174,9 @@ function AdeFreeModelsUnlockDialog({ onDone }: { onDone: (state: CloudFreeModels
               icon: <GithubLogo />,
               busy: true,
               title: "Finish on GitHub",
-              detail: `Pick your repositories and authorize ${BRAND.NAME} for GitHub in your browser. This moves on by itself.`,
+              detail: installing
+                ? `Pick your repositories and authorize ${BRAND.NAME} for GitHub in your browser. This moves on by itself.`
+                : "Finish signing in to GitHub in your browser. This moves on by itself.",
               report: false,
             }}
           />

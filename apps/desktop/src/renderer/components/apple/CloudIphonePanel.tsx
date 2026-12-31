@@ -14,7 +14,15 @@ import {
 } from "../../../shared/cloudPhone";
 import { cloudUnitWords, type CloudUnitWords } from "../../../shared/cloudUnitWords";
 import { cloudPhonePriceWords } from "../../../shared/cloudAdPriceWords";
-import { useCloudAccount } from "../../state/cloudAccountStore";
+import { refreshCloudAccount, useCloudAccount } from "../../state/cloudAccountStore";
+import { connectGithubForCloud } from "../../lib/githubConnect";
+import { useGithubAccountApp } from "../../lib/useGithubAccountApp";
+import {
+  CloudFreeGithubHold,
+  cloudFreeCreditsHoldActions,
+  freePlanGithubHold,
+  useCloudFreeUnlock,
+} from "../settings/cloudDashboard/CloudFreeGithubNotice";
 import { ipcErrorMessage } from "../../lib/format";
 import { isAdeAvailable } from "../../lib/adeAvailability";
 import { usePaneOffScreen } from "../../lib/parkedSurface";
@@ -440,6 +448,10 @@ function CloudPhoneStrip(props: { control: CloudPhoneControl; failure?: unknown 
 /** A failure, else the phone's state, its numbers and what to do about it. */
 function CloudPhoneStateCard({ control, failure = control.failure }: { control: CloudPhoneControl; failure?: unknown }) {
   const { status, phone, stranded, minutes, words, off, busy, run, dismiss } = control;
+  const account = useCloudAccount(true);
+  const githubHold = freePlanGithubHold(account);
+  const { busy: cardBusy, addCard } = useCloudFreeUnlock({ purpose: "credits" });
+  const { connecting: githubConnecting } = useGithubAccountApp();
   // A live phone this pane can't reach through its computer still costs: never without Stop.
   if (stranded) {
     return (
@@ -461,6 +473,26 @@ function CloudPhoneStateCard({ control, failure = control.failure }: { control: 
     const { rate, note: priceNote } = cloudPhoneCardPrice(control);
     const usedUp = minutes != null && minutes.left <= 0;
     const facts = minutes ? <CloudPhoneCreditsFact minutesLeft={minutes.left} words={words} /> : null;
+    // A GitHub hold on the free plan's credits (e.g. burst-held, github_used, too_new):
+    // show the exact hold and recovery actions instead of "credits used up".
+    if (githubHold && usedUp && !control.extraOn) {
+      return (
+        <CloudFreeGithubHold
+          hold={githubHold}
+          purpose="credits"
+          plusIncludedMilli={account?.catalog?.plans?.plus?.includedMilli ?? null}
+          actions={cloudFreeCreditsHoldActions(githubHold, {
+            addCard: () => void addCard(),
+            cardBusy,
+            connectGithub: () => connectGithubForCloud("tool_gate"),
+            switchGithub: () => connectGithubForCloud("tool_gate", { pickAccount: true }),
+            connecting: githubConnecting,
+            seePlans: openCloudPlanSettings,
+            checkAgain: refreshCloudAccount,
+          })}
+        />
+      );
+    }
     // With the credits used up, Start could only fail: the card says when
     // they come back and offers the way to add more instead.
     if (usedUp && !control.extraOn) {

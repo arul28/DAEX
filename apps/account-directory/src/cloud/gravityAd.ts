@@ -1,6 +1,6 @@
 import type { ModelUsage } from "@gravity-ai/api";
 import { isGravityUrl, type CloudPaidPlanId, type CloudSponsoredAd, type CloudSponsoredGravityAd, type CloudSponsoredPick, type CloudSponsoredRenderer, type CloudSponsoredSurface } from "./contract";
-import { boughtPlanIdOf, type AccountRow } from "./store";
+import { boughtPlanIdOf, reportCloudFailure, type AccountRow } from "./store";
 
 // Gravity's answers in DAEX's shapes (`gravity.ts` asks, this module reads):
 // an ad as a card (the checked links and copy, the design for Gravity's own
@@ -153,10 +153,52 @@ function withRowSpacers(node: unknown, draws: (node: Record<string, unknown>) =>
 const FAVICON_MAX_BYTES = 24_000;
 /** Tight timeout so a slow advertiser icon host never stalls a card draw. */
 export const FAVICON_TIMEOUT_MS = 400;
+const FAVICON_MAX_REDIRECTS = 3;
 const FAVICON_TYPES = /^image\/(png|jpeg|gif|webp|x-icon|vnd\.microsoft\.icon)$/;
 const FAVICON_CACHE_MAX = 200;
 const FAVICON_CACHE_TTL_MS = 60 * 60_000;
 const faviconCache = new Map<string, { value: string | null; at: number }>();
+
+/**
+ * True only for a public HTTPS URL safe for server-side favicon fetch: rejects
+ * non-HTTPS schemes, embedded credentials, non-default ports, local/internal
+ * hostnames, and private/loopback/link-local IP literals.
+ */
+function isPublicHttpsUrl(value: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "https:" || parsed.username || parsed.password) return false;
+  if (parsed.port && parsed.port !== "443") return false;
+  const host = parsed.hostname.toLowerCase().replace(/\.+$/, "");
+  // Reject raw IPv6 literals (including IPv4-compatible/NAT64/6to4 forms); public HTTPS advertiser favicons use DNS hostnames.
+  if (host.startsWith("[")) return false;
+  if (!host || !host.includes(".")) return false;
+  if (
+    host === "localhost"
+    || host.endsWith(".localhost")
+    || host.endsWith(".local")
+    || host.endsWith(".internal")
+    || host.endsWith(".home.arpa")
+  ) return false;
+  // URL parser normalizes decimal/hex/octal IPv4 literals into dotted-quad form.
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (ipv4) {
+    const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
+    if (
+      a === 0 || a === 10 || a === 127 || a >= 224
+      || (a === 100 && b >= 64 && b <= 127)
+      || (a === 169 && b === 254)
+      || (a === 172 && b >= 16 && b <= 31)
+      || (a === 192 && b === 168)
+      || (a === 198 && (b === 18 || b === 19))
+    ) return false;
+  }
+  return true;
+}
 
 /**
  * The ad's icon as a `data:` image, for Gravity's web renderer: the desktop
@@ -179,14 +221,43 @@ export async function inlineFavicon(url: string): Promise<string | null> {
     }
     return value;
   };
+  if (!isPublicHttpsUrl(url)) return null;
   try {
-    const response = await fetch(url, {
-      redirect: "follow",
-      signal: AbortSignal.timeout(FAVICON_TIMEOUT_MS),
-      cf: { cacheTtl: 86_400, cacheEverything: true },
-    } as RequestInit);
+    const signal = AbortSignal.timeout(FAVICON_TIMEOUT_MS);
+    let current = url;
+    let response: Response | null = null;
+    for (let hops = 0; hops <= FAVICON_MAX_REDIRECTS; hops += 1) {
+      response = await fetch(current, {
+        redirect: "manual",
+        signal,
+        cf: { cacheTtl: 86_400, cacheEverything: true },
+      } as RequestInit);
+      if (response.status === 301 || response.status === 302 || response.status === 303 || response.status === 307 || response.status === 308) {
+        const location = response.headers.get("location");
+        await response.body?.cancel().catch((error: unknown) => {
+          reportCloudFailure("cloud.sponsored.favicon_cancel_failed", { message: error instanceof Error ? error.message : "unknown" });
+        });
+        if (!location || hops === FAVICON_MAX_REDIRECTS) return remember(null);
+        let next: string;
+        try {
+          next = new URL(location, current).toString();
+        } catch {
+          return remember(null);
+        }
+        if (!isPublicHttpsUrl(next)) return remember(null);
+        current = next;
+        continue;
+      }
+      break;
+    }
+    if (!response) return remember(null);
     const type = (response.headers.get("content-type") ?? "").split(";")[0]!.trim().toLowerCase();
-    if (!response.ok || !FAVICON_TYPES.test(type) || !response.body) return remember(null);
+    if (!response.ok || !FAVICON_TYPES.test(type) || !response.body) {
+      await response.body?.cancel().catch((error: unknown) => {
+        reportCloudFailure("cloud.sponsored.favicon_cancel_failed", { message: error instanceof Error ? error.message : "unknown" });
+      });
+      return remember(null);
+    }
     if (Number(response.headers.get("content-length") ?? 0) > FAVICON_MAX_BYTES) {
       await response.body.cancel();
       return remember(null);

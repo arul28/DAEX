@@ -113,7 +113,7 @@ import {
 } from "./freeModelsRefusals";
 import { estimatedInputTokens, fitAttachments, lastUserText, textOnly } from "./freeModelsContent";
 import { readRefusal, relayHeaders, relayPlain, startedStream, tokenCount, usageReader, watchedStream, type UpstreamRefusal } from "./freeModelsStream";
-import { accountRules, isCompAccount, isProduction, loadAccount, logCloud, planIdOf, reportCloudFailure, takeRequest, type AccountRow } from "./store";
+import { accountRules, hasRequestRoom, isCompAccount, isProduction, loadAccount, logCloud, planIdOf, refundRequest, reportCloudFailure, takeCappedRequest, takeRequest, type AccountRow } from "./store";
 
 /**
  * ADE Free Models: Gravity's hosted models (inference.trygravity.ai) and a
@@ -503,10 +503,14 @@ async function handleSeen(request: Request, env: GravityEnv, userId: string, now
   ).run();
   const account = await loadAccount(env, userId, now);
   if (!refreshed.meta?.changes) {
-    // Brand-new chat_id: bound distinct new chats for Free accounts atomically in a single D1 batch
-    // using `cloud_sponsored_days` (immune to consent-toggle clears, old-chat revisits, `launch:*`
-    // stand-ins, and concurrent races — and a rejected hourly/daily check never consumes the other cap).
-    if (accountRules(account) === "free" && !chatId.startsWith(LAUNCH_VIEWER_PREFIX)) {
+    // Brand-new chat_id: bound distinct new chats atomically in a single D1 batch using
+    // `cloud_sponsored_days` across all plans (immune to consent-toggle clears, old-chat
+    // revisits, `launch:*` stand-ins, and concurrent races — and prevents paid accounts from
+    // looping synthetic chatIds at 60/min to farm account-wide Free Models meter resets).
+    if (!chatId.startsWith(LAUNCH_VIEWER_PREFIX)) {
+      const isFree = accountRules(account) === "free";
+      const seenPerHour = isFree ? FREE_SEEN_CHATS_PER_HOUR : 60;
+      const seenPerDay = isFree ? FREE_SEEN_CHATS_PER_DAY : 150;
       const day = utcDay(now);
       const hourBucket = `fm_seen_chat_h${new Date(now).getUTCHours()}`;
       const [hourRes, , inserted] = await env.DB.batch([
@@ -518,7 +522,7 @@ async function handleSeen(request: Request, env: GravityEnv, userId: string, now
             and coalesce((select count from cloud_sponsored_days where day = ?1 and user_id = ?2 and kind = ?3), 0) < ?5
             and coalesce((select count from cloud_sponsored_days where day = ?1 and user_id = ?2 and kind = 'fm_seen_chat'), 0) < ?6
           on conflict (day, user_id, kind) do update set count = count + 1
-        `).bind(day, userId, hourBucket, chatId, FREE_SEEN_CHATS_PER_HOUR, FREE_SEEN_CHATS_PER_DAY),
+        `).bind(day, userId, hourBucket, chatId, seenPerHour, seenPerDay),
         env.DB.prepare(`
           insert into cloud_sponsored_days (day, user_id, kind, count)
           select ?1, ?2, 'fm_seen_chat', 1 where changes() > 0
@@ -542,20 +546,6 @@ async function handleSeen(request: Request, env: GravityEnv, userId: string, now
           return json({ ok: false });
         }
       }
-    } else {
-      // Written only while the answer is still yes, in the same statement: a no that lands meanwhile wins.
-      const looked = await env.DB.prepare(`
-        insert into cloud_free_model_viewers (user_id, chat_id, ip, ua, device_type, os, os_version, tracking, country, region, seen_at, datacenter)
-        select ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-        where exists (select 1 from cloud_free_model_consent where user_id = ? and ${FREE_YES_STORED_SQL})
-        on conflict (user_id, chat_id) do update set ip = excluded.ip, ua = excluded.ua, device_type = excluded.device_type,
-          os = excluded.os, os_version = excluded.os_version, tracking = excluded.tracking, country = excluded.country,
-          region = excluded.region, seen_at = excluded.seen_at, datacenter = excluded.datacenter
-      `).bind(
-        userId, chatId, ip, ua, device.type, device.os, device.osVersion ?? null, device.tracking ?? null, who.country, who.region, now, datacenter,
-        userId,
-      ).run();
-      if (!looked.meta?.changes) return json({ ok: false });
     }
   }
   // The GitHub rule is settled here too, so an account that never read its state is held before its first call.
@@ -619,7 +609,8 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
   }
   if (freeModelsHoldOf(account) || (await isUnverifiedFreeAccount(env, account) &&
       (account.free_refused_at != null || (isProduction(env) && settings.free_github_gate !== "open" && account.unverified_admitted_at == null)))) {
-    return refuse("free_models_locked");
+    const lock = await freeModelsLockOf(env, account);
+    return refuse("free_models_locked", lock?.sentence);
   }
   const consent = await readFreeConsent(env, userId);
   if (!storedFreeYes(consent)) return refuse("free_models_consent");
@@ -675,6 +666,10 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
       ? ADE_FREE_MODELS_IPHONE_TRACKING_REFUSAL
       : "DAEX couldn't read your account's email when you turned on DAEX Free Models. Turn them off and on again in DAEX.");
   }
+  const day = utcDay(now);
+  // The minute's limits wait, they don't fail the turn: a 429 OpenCode waits out until the window frees.
+  // Checked before paused/slowed throttle writes so paused accounts cannot hammer `serveCards()` unboundedly.
+  if (!(await takeRequest(env, userId, "free_models", now))) return untilNextMinute(refuse("free_models_limit", ACCOUNT_MINUTE_MESSAGE, 429, { scope: "account_minute" }), now);
   // The refused reply still asks for its ad, and that request is what lifts the pause: the chat must
   // read as one these models serve today (`freeModelAdGate`), a new chat's first reply included, and
   // an old one whose last call was more than a day ago too.
@@ -704,9 +699,6 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
           : refuse("free_models_no_cards", SLOWED_MESSAGE, 429, { scope: "slowed" }))
       : refuse("free_models_not_watched", BACKGROUND_SLOWED_MESSAGE, 429, { scope: "slowed" }), now);
   }
-  const day = utcDay(now);
-  // The minute's limits wait, they don't fail the turn: a 429 OpenCode waits out until the window frees.
-  if (!(await takeRequest(env, userId, "free_models", now))) return untilNextMinute(refuse("free_models_limit", ACCOUNT_MINUTE_MESSAGE, 429, { scope: "account_minute" }), now);
   const read = await readBoundedBody(request, MAX_REQUEST_BYTES).catch(() => null);
   if (!read) return refuse("free_models_unavailable", UNREADABLE_REQUEST_MESSAGE, 400);
   if (!read.ok) return refuse("free_models_too_large");
@@ -789,8 +781,10 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
   const gravityDailyLimit = zeroFillCapped ? GRAVITY_ZERO_FILL_DAILY_CALLS : GRAVITY_DAILY_REQUESTS;
   const takeGravity = async (): Promise<"ok" | "minute" | "day"> => {
     if (!(await hasGravityRoom(env, day, userId, meter))) return "day";
-    if (!(await takeRequest(env, ALL, "free_models_all", now))) return "minute";
-    return (await countUnder(env, day, userId, "fm_gravity", gravityDailyLimit)) ? "ok" : "day";
+    if (!(await takeCappedRequest(env, ALL, "free_models_all", now))) return "minute";
+    if (await countUnder(env, day, userId, "fm_gravity", gravityDailyLimit)) return "ok";
+    await refundRequest(env, ALL, "free_models_all", now);
+    return "day";
   };
 
   // Room for the fields this server adds to the call.
@@ -811,7 +805,7 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
   /** Refreshes this chat's `last_at` while a long stream stays open so chat-scoped timed cards remain eligible. */
   const touchChat = (): void => {
     void keep(env.DB.prepare("update cloud_free_model_chats set last_at = max(last_at, ?) where user_id = ? and chat_id = ?")
-      .bind(Date.now(), userId, chatId).run().catch(() => undefined));
+      .bind(Date.now(), userId, chatId).run());
   };
   // Nothing more goes to Gravity or a provider for this call once the person says no, moves to where they must be
   // asked, or turns tracking off, however long an earlier answer took.
@@ -945,11 +939,14 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
     if (upstream.status === 403) {
       refused = await readRefusal(upstream);
       const watcher = { ip: viewer.ip, ua: viewer.ua, os: viewer.os, tracking: viewer.tracking, country: viewer.country };
-      // The minute first: with no room for the second call, no card request goes for it either.
-      if (isUncovered(refused)) minuteFull = !(await takeRequest(env, ALL, "free_models_all", now));
-      if (isUncovered(refused) && !minuteFull) {
+      // Check per-account cover room before consuming the shared global minute so an exhausted
+      // account cannot burn fleet-wide Gravity capacity on repeated uncovered 403s.
+      const canCover = isUncovered(refused) && await hasRequestRoom(env, userId, "free_models_cover", now);
+      if (canCover) minuteFull = !(await takeCappedRequest(env, ALL, "free_models_all", now));
+      if (canCover && !minuteFull) {
         const covered = await coverCall(env, { userId, chatId, watcher, emailHash, text: lastUserText(body.messages), live: inference.live, settings, stillYes: yesNow }, now, waitUntil);
         const endedSince = await stopped();
+        if (endedSince || !covered) await refundRequest(env, ALL, "free_models_all", now);
         if (endedSince) return endedSince;
         if (covered) {
           upstream = await askGravityModel();
@@ -1075,7 +1072,14 @@ export async function noteFreeModelLaunch(env: GravityEnv, userId: string, reque
  */
 async function claimLaunchViewer(env: GravityEnv, userId: string, chatId: string, now: number): Promise<boolean> {
   const launch = await env.DB.prepare(`
-    select chat_id from cloud_free_model_viewers where user_id = ? and chat_id glob 'launch:*' and seen_at >= ? order by seen_at desc limit 1
+    select v.chat_id from cloud_free_model_viewers v
+    where v.user_id = ? and v.chat_id glob 'launch:*' and v.seen_at >= ?
+      and exists (
+        select 1 from cloud_launches l
+        where l.user_id = v.user_id and l.launch_id = substr(v.chat_id, 8)
+          and l.instance_id is not null and l.state not in ('draft', 'failed', 'cancelled')
+      )
+    order by v.seen_at desc limit 1
   `).bind(userId, now - LAUNCH_CLAIM_MS).first<{ chat_id: string }>();
   if (!launch) return false;
   // From the claim on, the usual windows run: the chat's own reports keep it watched.

@@ -18,6 +18,7 @@
 import { authenticate, type CallerTokenEnv } from "../callerToken";
 import { fail, json, readJson, withNoStoreCorsHeaders } from "../cloud/http";
 import { refuseSignedOutMachine, requestMachineKey } from "../machineGrants";
+import { quotaAddress } from "../sinkUtils";
 import { matchTrustedWebClientOrigin, type WebClientOriginEnv } from "../trustedOrigin";
 import { handleUpdatesAdminRequest, type UpdatesAdminOptions } from "./adminRoutes";
 import {
@@ -77,6 +78,42 @@ import {
 
 export const UPDATES_PATH_PREFIX = "/updates";
 
+const UPDATES_PUBLIC_RATE_WINDOW_MS = 60_000;
+const UPDATES_PUBLIC_RATE_LIMIT_PER_MIN = 600;
+const MAX_TRACKED_UPDATES_IPS = 4_096;
+const updatesPublicRateByIp = new Map<string, { windowStart: number; count: number }>();
+
+/** Test hook: clear in-isolate `/updates` public feed/manifest IP rate limits. */
+export function resetUpdatesPublicRateLimitsForTests(): void {
+  updatesPublicRateByIp.clear();
+}
+
+function admitUpdatesPublicByIp(request: Request, now: number): boolean {
+  const rawIp = request.headers.get("cf-connecting-ip")?.trim();
+  if (!rawIp) return true;
+  const ip = quotaAddress(rawIp);
+  let entry = updatesPublicRateByIp.get(ip);
+  if (!entry || now < entry.windowStart || now - entry.windowStart >= UPDATES_PUBLIC_RATE_WINDOW_MS) {
+    if (entry) updatesPublicRateByIp.delete(ip);
+    if (updatesPublicRateByIp.size >= MAX_TRACKED_UPDATES_IPS) {
+      for (const [k, existing] of updatesPublicRateByIp) {
+        if (now < existing.windowStart || now - existing.windowStart >= UPDATES_PUBLIC_RATE_WINDOW_MS) {
+          updatesPublicRateByIp.delete(k);
+        }
+      }
+      if (updatesPublicRateByIp.size >= MAX_TRACKED_UPDATES_IPS) {
+        const oldest = updatesPublicRateByIp.keys().next();
+        if (!oldest.done) updatesPublicRateByIp.delete(oldest.value);
+      }
+    }
+    entry = { windowStart: now, count: 0 };
+    updatesPublicRateByIp.set(ip, entry);
+  }
+  if (entry.count >= UPDATES_PUBLIC_RATE_LIMIT_PER_MIN) return false;
+  entry.count += 1;
+  return true;
+}
+
 export type UpdatesEnv = CallerTokenEnv & WebClientOriginEnv & {
   DB: D1Database;
   CLOUD_OWNER_TOKEN?: string;
@@ -111,6 +148,17 @@ export type UpdatesRequestOptions = UpdatesAdminOptions & {
    * Absent or null: such check-ins do not count toward shared decisions.
    */
   resolveUpstreamVersion?: (appId: string, track: UpdateTrack) => Promise<string | null>;
+  /**
+   * Optional host check refusing account-scoped update writes (`PUT /updates/track`,
+   * `PUT /updates/install-timing`, `POST /updates/health`) for blocked accounts so
+   * blocked accounts cannot write D1 state or feed auto-brake decisions.
+   */
+  isAccountBlocked?: (userId: string) => Promise<boolean>;
+  /**
+   * Optional host per-account write rate limiter for Traffic Cop account writes
+   * (`settings` for track/install-timing, `health` for health check-ins).
+   */
+  admitAccountWrite?: (userId: string, kind: "settings" | "health", now: number) => Promise<boolean>;
   /**
    * A machine newly reporting a failed or rolled-back update, with the ring it
    * is in: closed fields only, never a machine, an account or a path. The DAEX
@@ -313,6 +361,11 @@ async function handleFeedRequest(
   if (request.method !== "GET" && request.method !== "HEAD") {
     return withNoStoreCorsHeaders(fail("bad_request", "That method isn't allowed here.", 405), false, corsOrigin);
   }
+  if (!admitUpdatesPublicByIp(request, options.now ?? Date.now())) {
+    const limited = fail("rate_limited", "Too many update checks. Try again shortly.", 429);
+    limited.headers.set("retry-after", "60");
+    return withNoStoreCorsHeaders(limited, false, corsOrigin);
+  }
   const spec = feedFileSpecFor(filename);
   if (!spec) {
     return withNoStoreCorsHeaders(fail("not_found", "Unknown update feed file.", 404), false, corsOrigin);
@@ -496,6 +549,12 @@ async function handleManifestRequest(
   if (request.method !== "GET") {
     return withNoStoreCorsHeaders(fail("bad_request", "That method isn't allowed here.", 405), false, corsOrigin);
   }
+  const now = options.now ?? Date.now();
+  if (!admitUpdatesPublicByIp(request, now)) {
+    const limited = fail("rate_limited", "Too many update checks. Try again shortly.", 429);
+    limited.headers.set("retry-after", "60");
+    return withNoStoreCorsHeaders(limited, false, corsOrigin);
+  }
   const appId = normalizeAppId(url.searchParams.get("appId"));
   if (!appId) return withNoStoreCorsHeaders(fail("bad_request", "Invalid appId.", 400), false, corsOrigin);
   const platform = normalizePlatform(url.searchParams.get("platform"), ALL_PLATFORMS);
@@ -509,7 +568,6 @@ async function handleManifestRequest(
   const auth = await authenticateOptional(request, env);
   if (!auth.ok) return withNoStoreCorsHeaders(auth.response, true, corsOrigin);
 
-  const now = options.now ?? Date.now();
   const accountTrackInfo = auth.authenticated
     ? await resolveEffectiveAccountTrack(env.DB, auth.userId, {
       fallbackTrack: options.resolveFallbackTrack ? () => options.resolveFallbackTrack!(auth.userId, now) : undefined,
@@ -810,10 +868,16 @@ async function handleSetTrackRequest(
     if (request.method !== "PUT") return fail("bad_request", "That method isn't allowed here.", 405);
     const auth = await authenticateRequired(request, env);
     if (!auth.ok) return auth.response;
+    const now = options.now ?? Date.now();
+    if (options.isAccountBlocked && await options.isAccountBlocked(auth.userId)) {
+      return fail("account_blocked", "This account cannot change update settings.", 403);
+    }
+    if (options.admitAccountWrite && !await options.admitAccountWrite(auth.userId, "settings", now)) {
+      return fail("rate_limited", "Too many update setting requests. Try again soon.", 429);
+    }
     const body = await readJson(request);
     const track = normalizeTrack(body?.track);
     if (!track) return fail("bad_request", "track must be 'stable' or 'beta'.", 400);
-    const now = options.now ?? Date.now();
     const saved = await setAccountUpdateTrack(env.DB, auth.userId, track, now);
     options.onControlEvent?.(auth.userId, { action: "track_changed", track: saved.track }, saved.track, now);
     return json({ ok: true, track: saved.track, updatedAt: saved.updatedAt });
@@ -831,9 +895,16 @@ async function handleSetInstallTimingRequest(
     if (request.method !== "PUT") return fail("bad_request", "That method isn't allowed here.", 405);
     const auth = await authenticateRequired(request, env);
     if (!auth.ok) return auth.response;
+    const now = options.now ?? Date.now();
+    if (options.isAccountBlocked && await options.isAccountBlocked(auth.userId)) {
+      return fail("account_blocked", "This account cannot change update settings.", 403);
+    }
+    if (options.admitAccountWrite && !await options.admitAccountWrite(auth.userId, "settings", now)) {
+      return fail("rate_limited", "Too many update setting requests. Try again soon.", 429);
+    }
     const installTiming = normalizeInstallTiming((await readJson(request))?.installTiming);
     if (!installTiming) return fail("bad_request", `installTiming must be one of: ${INSTALL_TIMINGS.join(", ")}.`, 400);
-    const saved = await setAccountInstallTiming(env.DB, auth.userId, installTiming, options.now ?? Date.now());
+    const saved = await setAccountInstallTiming(env.DB, auth.userId, installTiming, now);
     return json({ ok: true, installTiming: saved.installTiming, updatedAt: saved.updatedAt });
   };
   return withNoStoreCorsHeaders(await inner(), true, corsOrigin);
@@ -855,6 +926,13 @@ async function handleHealthReportRequest(
     if (request.method !== "POST") return fail("bad_request", "That method isn't allowed here.", 405);
     const auth = await authenticateRequired(request, env);
     if (!auth.ok) return auth.response;
+    const now = options.now ?? Date.now();
+    if (options.isAccountBlocked && await options.isAccountBlocked(auth.userId)) {
+      return fail("account_blocked", "This account cannot report update health.", 403);
+    }
+    if (options.admitAccountWrite && !await options.admitAccountWrite(auth.userId, "health", now)) {
+      return fail("rate_limited", "Too many health check-ins from this account. Try again later.", 429);
+    }
     const machineKey = requestMachineKey(request);
     if (!machineKey) return fail("machine_key_required", "Health check-ins need this computer's machine key.", 400);
     const body = await readJson(request);
@@ -872,7 +950,6 @@ async function handleHealthReportRequest(
       options.onFailure?.("updates.health_unknown_machine", { code: "unknown_machine", platform: input.platform, track: input.track });
       return fail("unknown_machine", "This computer isn't registered to your account yet.", 403);
     }
-    const now = options.now ?? Date.now();
     const [machineHash, accountHash, ringName] = await Promise.all([
       machineHashFor(input.appId, auth.userId, machineKey),
       accountHashFor(input.appId, auth.userId),

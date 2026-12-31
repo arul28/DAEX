@@ -337,8 +337,12 @@ struct RemoteProjectAddSheet: View {
                 .buttonStyle(ADEKitButtonStyle(wide: true, adaptive: true))
                 .disabled(isSubmitting)
                 .accessibilityIdentifier("Project.Create.CheckRepository")
-              } else if screen == .create, needsVerification, !accountGitHub.state.isConnected {
-                GitHubAuthRecoveryControls(connectAccessibilityIdentifier: "Project.Create.ConnectGitHub")
+              } else if screen == .create, needsVerification,
+                        !accountGitHub.state.isConnected || AccountCloudStore.shared.account?.hasSwitchableGitHubHold == true {
+                GitHubAuthRecoveryControls(
+                  forCloudLaunch: true,
+                  connectAccessibilityIdentifier: "Project.Create.ConnectGitHub"
+                )
                   .frame(maxWidth: .infinity, alignment: .leading)
               }
             }
@@ -846,7 +850,20 @@ struct RemoteProjectAddSheet: View {
   }
 
   private func changeMessage(_ error: Error) -> String {
-    (error as? AccountProjectsClient.ChangeError)?.message ?? SyncUserFacingError.message(for: error)
+    if let change = error as? AccountProjectsClient.ChangeError {
+      if change.code == "verification_required" {
+        let account = AccountCloudStore.shared.account
+        if account?.freePlan?.state == "refused" {
+          return cloudPhoneWords(change.message)
+            ?? "This computer already used another account's free plan."
+        }
+        return account.flatMap(cloudFreeGithubHoldLine)
+          ?? cloudPhoneWords(change.message)
+          ?? "Connect a GitHub account (at least 30 days old) before creating a project."
+      }
+      return change.message
+    }
+    return SyncUserFacingError.message(for: error)
   }
 
   // MARK: Success

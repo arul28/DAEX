@@ -565,6 +565,48 @@ const REQUESTS_PER_MINUTE = {
   upstream_reads: 90,
   /** Issues one account starts in DAEX Upstream. */
   upstream_starts: 20,
+  /** Billing portal, checkout, free unlock, cleanup, and extra-hours routes (`routes.ts`). */
+  billing: 20,
+  /** Cloud iPhone reads (`GET /cloud/phone/*`), lifecycle writes (`POST`/`DELETE`), and high-frequency Revyl driver calls (`POST /cloud/phone/call`). */
+  phone_read: 180,
+  phone_write: 120,
+  phone_call: 360,
+  /** First-agent-run Gravity conversion reports (`POST /cloud/first-agent-run`). */
+  first_agent_run: 30,
+  /** Referral and promo code redemption attempts (`POST /cloud/referrals/redeem`), durable across isolates. */
+  referral_redeem: 10,
+  /** Timed wake writes (`PUT`/`DELETE /cloud/wake`) before provider ownership checks. */
+  cloud_wake: 60,
+  /** Launch start writes (`POST /cloud/launches`) ahead of launch validation and hourly launch caps. */
+  launch_write: 60,
+  /** Per-computer reads/brain telemetry callbacks and user-triggered Agent37 actions (`routes.ts` `routeInstance`). */
+  instance_read: 300,
+  instance_action: 60,
+  /** Account vault proxy reads (`sign-ins`, `account-secrets`, `cto`). */
+  vault_reads: 120,
+  /** Composio Platform routes (`composio/routes.ts`): reads, writes, and MCP tool gateway. */
+  composio_read: 120,
+  composio_write: 60,
+  composio_mcp: 120,
+  /** Per-minute burst cap for Jev bonus (`POST /jev/systemone`) alongside daily account/fleet caps. */
+  jev_bonus: 60,
+  /** Per-minute burst cap for DAEX Voice session/sample mints (`POST /voice/session`, `/voice/sample`). */
+  voice_calls: 20,
+  /** Per-minute burst cap for DAEX Voice status and WebRTC signaling routes. */
+  voice_aux: 60,
+  /** Separate per-minute burst cap for DAEX Voice cleanup routes (`/voice/revoke`, `/voice/usage`) so status/signaling traffic cannot starve hang-up cleanup. */
+  voice_cleanup: 60,
+  /** Account project list writes (`POST /account/projects`, `/copies`, `/metadata`, `/remove`). */
+  account_projects_write: 120,
+  /** Hosted git proxy requests (`gitProxy.ts`): normal operations vs blocked 30-day read-only recovery grace. */
+  hosted_git_ops: 120,
+  hosted_git_grace: 20,
+  /** Launch attachment downloads (`GET /cloud/launches/:id/files/:file`, up to 25 MiB each). */
+  launch_file_reads: 120,
+  /** In-app survey offer and event POSTs (`surveys/routes.ts`). */
+  surveys: 30,
+  /** Traffic Cop update health check-ins (`POST /updates/health`) alongside the 50/hour row cap. */
+  updates_health: 60,
 } as const;
 
 /** Requests one account may make in an hour, per bucket (`takeRequest`). */
@@ -585,6 +627,8 @@ const REQUESTS_PER_HOUR = {
   credit_warnings: 4,
   /** Setting up texting with a scout (`scoutTexts.ts`): each new phone takes one of a few seats at Photon. */
   scout_texts_setup: 10,
+  /** Direct GitHub publication of hosted DAEX repositories (`artifacts/hostedRepos.ts`). */
+  hosted_publish: 20,
 } as const;
 
 /** Counts one account may run in a UTC day, per bucket (`takeRequest`). */
@@ -596,6 +640,12 @@ const REQUESTS_PER_DAY = {
   /** Texts a person sends their scout, and texts it sends back (`scoutTexts.ts`). */
   scout_texts_in: CLOUD_SCOUT_TEXTS_PER_DAY,
   scout_texts_out: CLOUD_SCOUT_TEXTS_PER_DAY,
+  /** Pending setup code verification texts (`scoutTexts.ts`), separate from `scout_texts_in` so a spent day still lets setup finish. */
+  scout_texts_verify: 20,
+  /** Contact card bursts sent by `scoutTexts.ts` on same-phone updates (3 messages + vCard per send). */
+  scout_texts_cards: 5,
+  /** Manual repo-snapshot refreshes (`repoSnapshots.ts`) so client-triggered forceRefresh cannot spin up unbounded unbilled forks. */
+  repo_snapshot_refresh: 20,
 } as const;
 
 export type CloudRequestBucket = keyof typeof REQUESTS_PER_MINUTE | keyof typeof REQUESTS_PER_HOUR | keyof typeof REQUESTS_PER_DAY;
@@ -629,6 +679,50 @@ export async function takeRequest(env: CloudDb, userId: string, bucket: CloudReq
   // Once a window per bucket, at the first refused request.
   if (count - add < limit + 1) logCloud("cloud.rate_limited", { bucket });
   return false;
+}
+
+/**
+ * Like `takeRequest`, but increments the counter only when admitted so a
+ * subsequent `refundRequest` restores the exact slot even when concurrent
+ * callers hit the ceiling and are refused.
+ */
+export async function takeCappedRequest(env: CloudDb, userId: string, bucket: CloudRequestBucket, now: number, amount = 1): Promise<boolean> {
+  const { limit, windowMs } = requestLimitOf(bucket);
+  const add = Math.max(1, Math.floor(amount));
+  if (add > limit) return false;
+  const windowStart = Math.floor(now / windowMs) * windowMs;
+  const row = await env.DB.prepare(`
+    insert into cloud_request_windows (user_id, bucket, window_start, count) values (?1, ?2, ?3, ?4)
+    on conflict (user_id, bucket) do update set
+      count = case when cloud_request_windows.window_start = excluded.window_start then cloud_request_windows.count + excluded.count else excluded.count end,
+      window_start = excluded.window_start
+    where cloud_request_windows.window_start <> excluded.window_start
+       or cloud_request_windows.count + excluded.count <= ?5
+    returning count
+  `).bind(userId, bucket, windowStart, add, limit).first<{ count: number }>();
+  if (row) return true;
+  logCloud("cloud.rate_limited", { bucket });
+  return false;
+}
+
+/** Gives back `amount` requests in the current window when a checked action failed before taking effect. */
+export async function refundRequest(env: CloudDb, userId: string, bucket: CloudRequestBucket, now: number, amount = 1): Promise<void> {
+  const { windowMs } = requestLimitOf(bucket);
+  const sub = Math.max(1, Math.floor(amount));
+  const windowStart = Math.floor(now / windowMs) * windowMs;
+  await env.DB.prepare(
+    "update cloud_request_windows set count = max(0, count - ?) where user_id = ? and bucket = ? and window_start = ?",
+  ).bind(sub, userId, bucket, windowStart).run();
+}
+
+/** Read-only check for whether the account still has room in `bucket` for the current window. */
+export async function hasRequestRoom(env: CloudDb, userId: string, bucket: CloudRequestBucket, now: number): Promise<boolean> {
+  const { limit, windowMs } = requestLimitOf(bucket);
+  const windowStart = Math.floor(now / windowMs) * windowMs;
+  const row = await env.DB.prepare(
+    "select count from cloud_request_windows where user_id = ? and bucket = ? and window_start = ?",
+  ).bind(userId, bucket, windowStart).first<{ count: number }>();
+  return (row?.count ?? 0) < limit;
 }
 
 /** One Sentry issue per failure kind and isolate an hour: these repeat each tick while the cause lasts. */

@@ -57,17 +57,25 @@ struct CloudHoursNote: Hashable {
 func cloudFreeGithubLine(_ account: CloudPhoneAccount) -> String? {
   guard let github = account.freePlan?.github, let state = github.state else { return nil }
   let words = CloudBalanceWords(account)
+  let trimmedLogin = github.githubLogin?.trimmingCharacters(in: .whitespacesAndNewlines)
+  let atLogin = (trimmedLogin?.isEmpty == false) ? "@\(trimmedLogin!.replacingOccurrences(of: "^@", with: "", options: .regularExpression))" : nil
   switch state {
   case "no_github":
     guard account.needsGitHubForFreeCredits else { return nil }
     return "Free cloud computers are available after GitHub verification."
   case "too_new":
+    let who = atLogin.map { "GitHub account \($0)" } ?? "Your GitHub account"
+    let refused = account.freePlan?.state == "refused"
+    let switchHint = refused ? "" : " Switch to another GitHub account to start now."
     if let at = github.oldEnoughAt {
-      return "Your GitHub account is new, so \(words.free) start on \(cloudFreeGithubDay(at))."
+      return "\(who) is under 30 days old, so \(words.free) start on \(cloudFreeGithubDay(at)).\(switchHint)"
     }
-    return "Your GitHub account is new, so \(words.free) start when it is 30 days old."
+    return "\(who) is under 30 days old, so \(words.free) start when it is 30 days old.\(switchHint)"
   case "used":
-    return "This GitHub account already gives another \(Brand.name) account its \(words.free), so the free plan has no \(words.unit) here."
+    let who = atLogin.map { "GitHub account \($0)" } ?? "This GitHub account"
+    let refused = account.freePlan?.state == "refused"
+    let switchHint = refused ? "" : " Switch to a different GitHub account (at least 30 days old)."
+    return "\(who) already unlocked a free plan on another \(Brand.name) account, so the free plan has no \(words.unit) here.\(switchHint)"
   case "checking":
     return "\(Brand.name) couldn't check your GitHub account just now. It tries again in a few minutes."
   default:
@@ -351,8 +359,16 @@ func cloudPhoneWords(_ message: String?) -> String? {
     with: "Cloud builds aren’t available here right now. Try again later or build on a Mac.",
     options: .regularExpression
   ).replacingOccurrences(
-    of: #"connect github or add a card"#,
+    of: #"(switch to [^.,!?]*github account),?\s+or add a card(?:\s*\(no charge\))?"#,
+    with: "$1",
+    options: [.regularExpression, .caseInsensitive]
+  ).replacingOccurrences(
+    of: #"connect github,?\s+or add a card(?:\s*\(no charge\))?"#,
     with: "Connect GitHub",
+    options: [.regularExpression, .caseInsensitive]
+  ).replacingOccurrences(
+    of: #",?\s+or a payment card"#,
+    with: "",
     options: [.regularExpression, .caseInsensitive]
   )
   let purchase = [
@@ -1087,6 +1103,17 @@ extension CloudPhoneAccount {
   var needsGitHubForFreeCredits: Bool {
     freeGithubGate != "open" && freeRulesApply && hours.leftMilli <= 0
       && freePlan?.state != "refused" && freePlan?.github?.state == "no_github"
+  }
+
+  /// True when the connected GitHub account is held (`used` or `too_new`) and switching GitHub accounts can lift it.
+  var hasSwitchableGitHubHold: Bool {
+    freeRulesApply && freePlan?.state != "refused"
+      && (freePlan?.github?.state == "used" || freePlan?.github?.state == "too_new")
+  }
+
+  /// True when connecting or switching GitHub is the direct recovery action for held free credits.
+  var hasActionableGitHubHoldForFreeCredits: Bool {
+    needsGitHubForFreeCredits || (hasSwitchableGitHubHold && hours.leftMilli <= 0)
   }
 
   /// The period total stays constant as invite credits are spent.

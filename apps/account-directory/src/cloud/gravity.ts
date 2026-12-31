@@ -730,10 +730,13 @@ const readTurnStartedAt = (value: unknown): number | null =>
  * `stoppedTurnCheck`, the turn's `cloud_sponsored_turns` row is no start: a
  * prefetch writes it at the reply's end.
  */
-async function turnBeganAt(env: GravityEnv, userId: string, chatId: string, turn: RecentEndedTurn): Promise<number | null> {
+async function turnBeganAt(env: GravityEnv, userId: string, chatId: string, turn: RecentEndedTurn, now: number): Promise<number | null> {
   const mark = await env.DB.prepare("select min(at) as at from cloud_ad_proofs where user_id = ? and chat_id = ? and turn_id = ? and kind = 'reply'")
     .bind(userId, chatId, `ask:${turn.turnId}`).first<{ at: number | null }>();
-  const starts = [mark?.at, turn.startedAt].filter((at): at is number => typeof at === "number" && Number.isFinite(at));
+  const clampedClient = typeof turn.startedAt === "number" && Number.isFinite(turn.startedAt)
+    ? Math.max(now - RECENT_PHONE_END_MS, Math.min(now + STOPPED_SEND_SKEW_MS, turn.startedAt))
+    : null;
+  const starts = [mark?.at, clampedClient].filter((at): at is number => typeof at === "number" && Number.isFinite(at));
   return starts.length ? Math.min(...starts) : null;
 }
 
@@ -782,7 +785,7 @@ async function ownEligiblePhone(
   if (!row) return null;
   const live = row.state === "live";
   if (!live && row.ended_at != null) {
-    const began = await turnBeganAt(env, userId, chatId, recentEnded);
+    const began = await turnBeganAt(env, userId, chatId, recentEnded, now);
     // The app's clock against this server's: the same allowance a stopped turn gets.
     if (began != null && began > row.ended_at + STOPPED_SEND_SKEW_MS) return null;
   }
@@ -1017,10 +1020,12 @@ export async function freeModelAdGate(
             and exists (
               select 1 from cloud_free_model_viewers v
               where v.user_id = ?1 and v.chat_id glob 'launch:*' and v.seen_at >= ?5
-                and (?6 is null or (?8 and exists (
+                and exists (
                   select 1 from cloud_launches l
-                  where l.user_id = ?1 and l.launch_id = substr(v.chat_id, 8) and l.instance_id = ?6
-                )))
+                  where l.user_id = ?1 and l.launch_id = substr(v.chat_id, 8)
+                    and l.instance_id is not null and l.state not in ('draft', 'failed', 'cancelled')
+                    and (?6 is null or (?8 and l.instance_id = ?6))
+                )
             )
         ) as hit
       `).bind(userId, chatId, now - TURN_TTL_MS, reportedOpen ? 1 : 0, now - LAUNCH_CLAIM_MS, instanceId ?? null, phoneId ?? null, freeModelsHint ? 1 : 0).first<{ hit: number }>(),
@@ -1041,7 +1046,7 @@ export async function freeModelAdGate(
     }
     if (!yesNamesOtherProviders(consent)) return { reason: "consent" };
   }
-  return { live: inference.live, emailHash: consent.email_hash, usage: chat ? modelUsageOf(chat.last_usage_json) : null, verifiedChat: chat != null };
+  return { live: inference.live, emailHash: consent.email_hash, usage: chat ? modelUsageOf(chat.last_usage_json) : null, verifiedChat: chat != null && chat.requests > 0 };
 }
 
 /** A read started before the request knows it needs it: its result, or the error it failed with. */
@@ -1153,6 +1158,11 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
   const device = readDevice(body?.device);
   if (turnId === "probe:adblock") {
     if (!takeAdBlockProbe(userId, now)) return tooManyRequests();
+    const probeScripted = isScriptedAdClient(request, device);
+    if (probeScripted) {
+      logCloud("cloud.scripted_ad_request_refused", { userId, route: "sponsored_ad_probe", reason: probeScripted });
+      return json({ ad: null, reason: "no_fill" } satisfies CloudSponsoredAdAnswer);
+    }
     return json({ ad: null, reason: "no_fill" } satisfies CloudSponsoredAdAnswer);
   }
   if (!await takeRequest(env, userId, "sponsored", now)) return tooManyRequests();
@@ -1404,16 +1414,17 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
     // plus a live Cloud iPhone linked to this chat mid-turn (`cloud_phone_chats`).
     const turn = await timedTurnOf(env, userId, chatId, turnId, now);
     if (!turn) return none("no_turn");
-    // With Pricing v3 off, verify THIS specific Free Models chat is actually still active
-    // (recent inference start/heartbeat/finish or Send row within the 45-minute card cover window;
-    // long-running streams refresh `cloud_free_model_chats.last_at` every 15 minutes while open)
-    // so a completed or abandoned turn cannot keep claiming timed cards indefinitely.
-    if (free && !v3) {
+    // Verify THIS specific Free Models chat is actually still active (recent inference
+    // start/heartbeat/finish, Send row, or live viewer heartbeat under Pricing v3 within
+    // the 45-minute card cover window) so an abandoned turn cannot keep claiming timed
+    // cards/meter resets for 12 hours.
+    if (free) {
       const freshCutoff = now - 45 * 60_000;
       const activeChat = await env.DB.prepare(`
         select
           exists (select 1 from cloud_free_model_chats where user_id = ?1 and chat_id = ?2 and last_at >= ?3)
-          or exists (select 1 from cloud_sponsored_turns where user_id = ?1 and chat_id = ?2 and turn_id = ?4 and created_at >= ?3) as active
+          or exists (select 1 from cloud_sponsored_turns where user_id = ?1 and chat_id = ?2 and turn_id = ?4 and created_at >= ?3)
+          ${v3 ? "or exists (select 1 from cloud_free_model_viewers where user_id = ?1 and chat_id = ?2 and seen_at >= ?3)" : ""} as active
       `).bind(userId, chatId, freshCutoff, turnId).first<{ active: number }>();
       if (!activeChat?.active) return none("no_turn");
     }
@@ -1455,6 +1466,10 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
     if (!(await reserveRequest(env, now, userId, cardRequests(settings), live))) {
       await releaseCardSlot(env, userId, chatId, key);
       return none("limit", { retryInMs: nextProofDayAt(now) - now });
+    }
+    if (ask.stillYes && !(await ask.stillYes())) {
+      await releaseCardSlot(env, userId, chatId, key);
+      return none("consent");
     }
     // The request goes. Its proof is written before the partner is asked (`writeCardProof`): it backs the turn's
     // own targets as a reply's does, whatever the partner answers. One that left no row gives the slot back and
@@ -1838,6 +1853,15 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
     if (free && limited && !isPrefetch) await saveTurn(env, userId, chatId, storedTurnId, claimedAt, { ad: null, reason: "limit" });
     else await releaseTurn(env, userId, chatId, storedTurnId, claimedAt);
     return none("limit");
+  }
+  if (ask.stillYes && !(await ask.stillYes())) {
+    if (retry) {
+      if (tookOver) await releaseTurn(env, userId, chatId, storedTurnId, claimedAt, { retry: true });
+      else if (sendAt != null) await restoreSendNoFill(env, userId, chatId, storedTurnId, claimedAt, sendAt, sendDeferredTargets);
+    } else {
+      await releaseTurn(env, userId, chatId, storedTurnId, claimedAt);
+    }
+    return none("consent");
   }
   // The request goes: this ask is a card request (a second one too, with the reply's own text).
   await backCard(null);

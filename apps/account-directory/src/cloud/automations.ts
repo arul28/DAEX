@@ -26,7 +26,7 @@ import { GIT_ORIGIN } from "../artifacts/contract";
 import { launchOriginOf, UNREADABLE_REQUEST_MESSAGE, badRequest, fail, json, readJson } from "./http";
 import { cloneOriginOf, projectKeysOf } from "./repositoryAddresses";
 import { accountTokenStaleResponse } from "../machineGrants";
-import { isCloudBlocked } from "./blocks";
+import { isCloudBlocked, newWorkRefusal } from "./blocks";
 import { startServerLaunch, type LaunchRouteDeps, type ParsedLaunchRequest } from "./launches";
 import { deleteThroughGate } from "./deleteGate";
 import { cleanupBusy } from "./jobs";
@@ -747,6 +747,9 @@ const TRIGGER_WORDS: Record<CloudAutomationTrigger["kind"], string> = { schedule
  */
 async function startRunLaunch(env: RelayEnv, rule: RuleRow, run: RunRow, deps: AutomationDeps): Promise<void> {
   const { now } = deps;
+  if (await isCloudBlocked(env, rule.user_id)) {
+    return failRun(env, { rule }, run.run_id, "DAEX Cloud is turned off for this account.", now);
+  }
   const spec = specOf(rule);
   if (!spec) return failRun(env, { rule }, run.run_id, "DAEX Cloud can't read this rule. Change it and save it on one of your computers.", now);
   if (needsKeyChoice(spec)) return failRun(env, { rule }, run.run_id, KEY_REQUIRED, now);
@@ -811,7 +814,12 @@ async function startRunLaunch(env: RelayEnv, rule: RuleRow, run: RunRow, deps: A
   };
   // The lane id first: a start the Worker loses is tried again with the same lane.
   await env.DB.prepare("update cloud_automation_runs set lane_id = ?, updated_at = ? where run_id = ?").bind(laneId, now, run.run_id).run();
-  const response = await startServerLaunch(env, rule.user_id, request, { provider: deps.provider, now, createComputer: deps.createComputer });
+  const response = await startServerLaunch(env, rule.user_id, request, {
+    provider: deps.provider,
+    now,
+    createComputer: deps.createComputer,
+    refuseNewLaunch: () => newWorkRefusal(env, rule.user_id, "launch", now),
+  });
   if (response.status === 201 || response.status === 200) {
     const record = await response.json() as CloudLaunchRecord;
     await env.DB.prepare(`
@@ -827,7 +835,11 @@ async function startRunLaunch(env: RelayEnv, rule: RuleRow, run: RunRow, deps: A
     await response.body?.cancel().catch(() => {});
     return waitOrGiveUp("unavailable");
   }
-  const refusal = await response.json().catch(() => null) as { error?: { message?: unknown } } | null;
+  const refusal = await response.json().catch(() => null) as { error?: { code?: unknown; message?: unknown } } | null;
+  if (response.status === 429 && refusal?.error?.code === "rate_limited") {
+    // Hourly launch cap is temporary: let the cron retry once the window clears, while other 429s (unverified cap) still fail immediately.
+    return waitOrGiveUp("unavailable");
+  }
   const message = typeof refusal?.error?.message === "string" ? refusal.error.message : "DAEX Cloud couldn't make this run's computer.";
   await failRun(env, { rule }, run.run_id, message, now, { email: true });
 }
@@ -863,22 +875,40 @@ async function triggerRun(env: RelayEnv, rule: RuleRow, trigger: TriggerFacts, d
   await pruneRuns(env, rule.user_id, rule.rule_id, now);
 
   // The storm stop: past the rule's runs an hour, the rule pauses and the person hears once.
-  const lastHour = await env.DB.prepare("select count(*) as count from cloud_automation_runs where user_id = ? and rule_id = ? and created_at > ? and state <> 'skipped'")
-    .bind(rule.user_id, rule.rule_id, now - 60 * 60_000).first<{ count: number }>();
-  if ((lastHour?.count ?? 0) >= rule.max_runs_per_hour) {
-    const paused = await env.DB.prepare("update cloud_automations set enabled = 0, paused_reason = 'storm', paused_at = ?, updated_at = ? where user_id = ? and rule_id = ? and enabled = 1")
-      .bind(now, now, rule.user_id, rule.rule_id).run();
+  const hourAgo = now - 60 * 60_000;
+  const stormCount = async (): Promise<number> => {
+    const row = await env.DB.prepare("select count(*) as count from cloud_automation_runs where user_id = ? and rule_id = ? and created_at > ? and state <> 'skipped'")
+      .bind(rule.user_id, rule.rule_id, hourAgo).first<{ count: number }>();
+    return row?.count ?? 0;
+  };
+  const pauseOnStorm = async (): Promise<RunRow> => {
+    if (trigger.deliveryId) {
+      const seen = await readDelivery(env, rule, trigger.deliveryId);
+      if (seen) return seen;
+    }
+    const paused = await env.DB.prepare(`
+      update cloud_automations set enabled = 0, paused_reason = 'storm', paused_at = ?, updated_at = ?
+      where user_id = ? and rule_id = ? and enabled = 1
+        and (? is null or not exists (select 1 from cloud_automation_runs where user_id = ? and rule_id = ? and delivery_id = ?))
+    `).bind(now, now, rule.user_id, rule.rule_id, trigger.deliveryId ?? null, rule.user_id, rule.rule_id, trigger.deliveryId ?? null).run();
     if ((paused.meta?.changes ?? 0) === 1) {
       logCloud("cloud.automation_storm_paused", { userId: rule.user_id, ruleId: rule.rule_id });
       await tell(env, rule, `"${rule.name}" is paused`, `It started ${rule.max_runs_per_hour} runs in an hour on DAEX Cloud, so DAEX paused it. Turn the rule off and on again to start it again.`, now, true);
+    } else if (trigger.deliveryId) {
+      const seen = await readDelivery(env, rule, trigger.deliveryId);
+      if (seen) return seen;
     }
     return await recordSkipped(env, rule, trigger, `Paused: it started ${rule.max_runs_per_hour} runs in an hour.`, now);
-  }
+  };
+  if (await stormCount() >= rule.max_runs_per_hour) return await pauseOnStorm();
 
-  // One at a time: this one starts only when no run of the rule is starting or running.
+  const stormSql = "and (select count(*) from cloud_automation_runs where user_id = ? and rule_id = ? and created_at > ? and state <> 'skipped') < ?";
+  const stormBinds = [rule.user_id, rule.rule_id, hourAgo, rule.max_runs_per_hour] as const;
+
+  // One at a time: this one starts only when no run of the rule is starting or running, and the storm cap still has room.
   if (!notBefore) {
-    const started = await insert("starting", `where not exists (select 1 from cloud_automation_runs where user_id = ? and rule_id = ? and state in ${ACTIVE_STATES})`)
-      .bind(...values("starting"), rule.user_id, rule.rule_id).run();
+    const started = await insert("starting", `where not exists (select 1 from cloud_automation_runs where user_id = ? and rule_id = ? and state in ${ACTIVE_STATES}) ${stormSql}`)
+      .bind(...values("starting"), rule.user_id, rule.rule_id, ...stormBinds).run();
     if ((started.meta?.changes ?? 0) === 1) {
       const run = await written();
       try {
@@ -891,9 +921,10 @@ async function triggerRun(env: RelayEnv, rule: RuleRow, trigger: TriggerFacts, d
     }
   }
   // One waits, the rest are recorded as skipped.
-  const queued = await insert("queued", `where not exists (select 1 from cloud_automation_runs where user_id = ? and rule_id = ? and state = 'queued')`)
-    .bind(...values("queued"), rule.user_id, rule.rule_id).run();
+  const queued = await insert("queued", `where not exists (select 1 from cloud_automation_runs where user_id = ? and rule_id = ? and state = 'queued') ${stormSql}`)
+    .bind(...values("queued"), rule.user_id, rule.rule_id, ...stormBinds).run();
   if ((queued.meta?.changes ?? 0) === 1) return await written();
+  if (await stormCount() >= rule.max_runs_per_hour) return await pauseOnStorm();
   return await recordSkipped(env, rule, trigger, notBefore
     ? "Another delivery was already waiting for the rule to finish moving to DAEX Cloud."
     : "Another run of this rule was already running, and one was waiting.", now);

@@ -63,7 +63,7 @@ import {
   type CloudMacStateName,
   type CloudMacViewLink,
 } from "./contract";
-import { sendOwnerAlert } from "./blocks";
+import { ACCOUNT_BLOCKED_MESSAGE, isCloudBlocked, sendOwnerAlert } from "./blocks";
 import { macMode, macReaches } from "./macSwitch";
 import { readCloudSettings } from "./settings";
 import { MAC_MILLI_PER_MINUTE, cloudSizeFor, isMacRow, isMeteredStatus } from "./plans";
@@ -517,6 +517,9 @@ function limitsFor(minutes: number) {
  */
 /** `reason`: who asked (a person's start, an exec, a chat message), for the power log; without one, the action's own word. */
 export async function startMac(env: CloudEnv, row: ComputerRow, now: number, macId = row.instance_id, { retry = false, reason }: { retry?: boolean; reason?: string } = {}): Promise<string> {
+  if (await isCloudBlocked(env, row.user_id)) {
+    throw new CloudProviderError(ACCOUNT_BLOCKED_MESSAGE, "account_blocked", 403);
+  }
   if (row.mac_session_id && !retry) {
     const current = await readSession(env, row.mac_session_id);
     if (current !== "unreadable" && current && isLiveSession(current) && current.state !== "stopping") {
@@ -1207,11 +1210,24 @@ export async function runMacTick(env: CloudEnv, now: number): Promise<void> {
     }
     return answer;
   };
+  const blockedCache = new Map<string, Promise<boolean>>();
+  const isBlocked = (userId: string): Promise<boolean> => {
+    let answer = blockedCache.get(userId);
+    if (!answer) {
+      answer = isCloudBlocked(env, userId);
+      blockedCache.set(userId, answer);
+    }
+    return answer;
+  };
   const processRow = async (row: ComputerRow): Promise<void> => {
     try {
       if (!await reaches(row.user_id)) {
         // The switch went back: the Mac stops, its drive stays under the normal cleanup clock, nothing bills after.
         await stopMac(env, row, now, "mac_switch_off");
+        return;
+      }
+      if (await isBlocked(row.user_id)) {
+        await stopMac(env, row, now, "account_blocked");
         return;
       }
       if (!row.mac_session_id) {
@@ -1265,6 +1281,7 @@ async function syncAndExtendMac(env: CloudEnv, row: ComputerRow, now: number, re
  * claim this deadline before dispatch and reconcile on the next session GET.
  */
 async function extendMac(env: CloudEnv, row: ComputerRow, sessionId: string, deadline: number, now: number): Promise<void> {
+  if (await isCloudBlocked(env, row.user_id)) return;
   const remaining = Math.ceil((deadline - now) / 60_000);
   const minutes = Math.min(MAC_RUN_MINUTES, await macCreditMinutesLeft(env, row.user_id, now, Boolean(row.upstream)) - remaining);
   if (!Number.isSafeInteger(minutes) || minutes < 1) return;
@@ -1468,7 +1485,7 @@ export async function handleMacWebhook(env: CloudEnv, type: string, data: Record
  * the start then). A tick that tries at the same time is safe (`startMac`).
  */
 async function retryHeldStart(env: CloudEnv, row: ComputerRow, now: number): Promise<void> {
-  if (now > macHoldEndsAt(row, now) || !await macReaches(env, row.user_id)) return;
+  if (now > macHoldEndsAt(row, now) || !await macReaches(env, row.user_id) || await isCloudBlocked(env, row.user_id)) return;
   await startMac(env, row, now, row.instance_id, { retry: true, reason: "start_watch_retry" });
 }
 

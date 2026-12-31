@@ -1672,6 +1672,10 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
   if ((!isMove || size.tier !== "small") && await isUnverifiedFreeAccount(env, account)) {
     if ((isMove || clientMetadata.ade_made_by_agent === "automation" || isProduction(env) || account.unverified_admitted_at != null)
         && (await readCloudSettings(env)).free_github_gate !== "open") {
+      if (account.free_github_hold != null && account.free_github_hold !== "no_github") {
+        const hold = await freePlanGithubOf(env, account);
+        return refused(fail("free_github_hold", hold.sentence ?? "This account's free plan is on hold.", 403));
+      }
       return refused(fail("github_required", "Connect GitHub or add a card to start a new computer.", 403));
     }
     if (soft && (size.tier !== "small" || computers.length >= 1)) {
@@ -1972,6 +1976,10 @@ async function planFork(
   const soft = network?.soft ?? await tightUnverifiedCreates(env, account.user_id, now);
   if (await isUnverifiedFreeAccount(env, account)) {
     if ((isProduction(env) || account.unverified_admitted_at != null) && (await readCloudSettings(env)).free_github_gate !== "open") {
+      if (account.free_github_hold != null) {
+        const hold = await freePlanGithubOf(env, account);
+        return no(fail("free_github_hold", hold.sentence ?? "This account's free plan is on hold.", 403));
+      }
       return no(fail("github_required", "Connect GitHub or add a card to start a new computer.", 403));
     }
     if (soft && (size.tier !== "small" || computers.length >= 1)) {
@@ -3115,6 +3123,10 @@ async function tierChangeRefusal(env: CloudEnv, account: AccountRow, size: Cloud
   const network = request ? await unverifiedLimit(env, request, account, "cloud_create", now, waitUntil) : null;
   if (network?.refusal) return network.refusal;
   if (await isUnverifiedFreeAccount(env, account) && (await readCloudSettings(env)).free_github_gate !== "open") {
+    if (account.free_github_hold != null) {
+      const hold = await freePlanGithubOf(env, account);
+      return fail("free_github_hold", hold.sentence ?? "This account's free plan is on hold.", 403);
+    }
     return fail("github_required", "Connect GitHub or add a card to use a larger computer.", 403);
   }
   if (network?.soft ?? await tightUnverifiedCreates(env, account.user_id, now)) {
@@ -3393,9 +3405,15 @@ const instanceRoutes: Record<string, (request: Request, env: CloudEnv, computer:
   },
 };
 
+const INSTANCE_TELEMETRY_ACTIONS = new Set(["activity", "disk-usage", "booted", "cpu-report", "idle"]);
+
 async function routeInstance(request: Request, env: CloudEnv, provider: CloudProvider, userId: string, instanceId: string, action: string | undefined, ctx: CloudRequestContext): Promise<Response> {
   const { now } = ctx;
   if (!CLOUD_INSTANCE_ID.test(instanceId)) return notFound();
+  const instanceBucket = request.method === "GET" || (action !== undefined && INSTANCE_TELEMETRY_ACTIONS.has(action))
+    ? "instance_read"
+    : "instance_action";
+  if (!await takeRequest(env, userId, instanceBucket, now)) return tooManyRequests();
   const computer = await ownedComputer(env, userId, instanceId);
   // A launch's Mac that waits only for its delete (`deleteLaunchComputer`) is gone for the person: its own read
   // answers as the list does, so a client holding it from an earlier list lets it go at once.
@@ -3526,6 +3544,7 @@ async function routeCheckout(
 async function routeBilling(request: Request, url: URL, path: string, env: CloudEnv, userId: string, { now, waitUntil }: CloudRequestContext): Promise<Response | null> {
   if (!BILLING_PATHS.has(path)) return null;
   if (request.method !== "POST") return notFound();
+  if (!await takeRequest(env, userId, "billing", now)) return tooManyRequests();
   const offers = cloudOffers(env);
   try {
     // The desktop sends the portal no body, which reads as `{}`.
@@ -3607,6 +3626,7 @@ function withCors(response: Response, origin: string): Response {
 /** A blocked account's GET of a route it may still read (CONTRACTS 4). */
 function blockedMayRead(method: string, path: string): boolean {
   if (method !== "GET") return false;
+  if (LAUNCH_FILE_ROUTE.test(path)) return false;
   return CLOUD_BLOCKED_READ_ROUTES.some((route) => path === route || path.startsWith(`${route}/`));
 }
 
@@ -3624,6 +3644,9 @@ function writeBucketOf(path: string, method: string): CloudRequestBucket | null 
   if (method === "GET" || method === "HEAD" || method === "OPTIONS") return null;
   if ([CLOUD_PATHS.sessions, CLOUD_PATHS.git, CLOUD_PATHS.mentions, CLOUD_PATHS.capsules, CLOUD_PATHS.backups].some((route) => path.startsWith(`${route}/`))) return "uploads";
   if (path === CLOUD_PATHS.prProof || LAUNCH_FILE_ROUTE.test(path) || CHAT_PROOF_ROUTE.test(path)) return "uploads";
+  // Saved-chat writes share the generous uploads budget (1,200/min); queued chat messages enforce their own dedicated limiter.
+  if (path.startsWith(`${CLOUD_PATHS.chats}/`) && !chatMessagesRouteOf(path)) return "uploads";
+  if (path === CLOUD_PATHS.launches && method === "POST") return "launch_write";
   if (path === CLOUD_EDGE_PATHS.limits || EVENT_WAKES_ROUTE.test(path) || PR_WAKES_ROUTE.test(path) || path.startsWith(`${CLOUD_PATHS.snapshots}/`)) return "settings";
   return null;
 }
@@ -4132,6 +4155,7 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
     });
   }
   if (isCloudWakeRequest(url)) {
+    if (!await takeRequest(env, caller.userId, "cloud_wake", Date.now())) return tooManyRequests();
     // Scheduled work is refused at 0 hours; a timed wake would break the stop.
     if (request.method === "PUT") {
       const accountBlock = await blockedNow(env, caller.userId);
@@ -4165,6 +4189,9 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
   const provider = providerFor(env, waitUntil);
   const now = Date.now();
   const ctx: CloudRequestContext = { now, waitUntil };
+  // Enforce write buckets before preloading/settling account state so flooded launch/upload POSTs reject cheaply.
+  const writeBucket = writeBucketOf(path, request.method);
+  if (writeBucket && !await takeRequest(env, caller.userId, writeBucket, now)) return tooManyRequests();
   // One free plan per computer (`freePlan.ts`) and per GitHub account (`freePlanGithub.ts`): settled before the request's own hours check.
   const freePlanMoment = freePlanMomentOf(request.method, path);
   let preloadedAccount: AccountRow | undefined;
@@ -4201,13 +4228,20 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
         : undefined,
     });
   }
-  // The ADE Cloud iPhone: no computer, so no provider (`phones.ts`). A chat link is a write of its own bucket.
-  if (path === CLOUD_PATHS.phoneChat && request.method === "POST" && !await takeRequest(env, caller.userId, "phone_chat", now)) return tooManyRequests();
+  // The ADE Cloud iPhone: no computer, so no provider (`phones.ts`). Chat links and Revyl driver polls have their own buckets.
+  if (path === CLOUD_PATHS.phoneChat && request.method === "POST") {
+    if (!await takeRequest(env, caller.userId, "phone_chat", now)) return tooManyRequests();
+  } else if (path === CLOUD_PATHS.phoneCall && request.method === "POST") {
+    if (!await takeRequest(env, caller.userId, "phone_call", now)) return tooManyRequests();
+  } else if (path === CLOUD_PATHS.phone || path.startsWith(`${CLOUD_PATHS.phone}/`)) {
+    if (!await takeRequest(env, caller.userId, request.method === "GET" ? "phone_read" : "phone_write", now)) return tooManyRequests();
+  }
   const phone = await routePhone(request, path, env, caller.userId, now, waitUntil);
   if (phone) return phone;
   const referrals = await routeReferrals(request, path, env, caller.userId, ctx);
   if (referrals) return referrals;
   // A first agent run, for a Gravity ad that brought the account (`gravityAdvertiser.ts`): one row write, no provider.
+  if (path === CLOUD_PATHS.firstAgentRun && !await takeRequest(env, caller.userId, "first_agent_run", now)) return tooManyRequests();
   const firstAgentRun = await routeFirstAgentRun(request, path, env, caller.userId, waitUntil);
   if (firstAgentRun) return firstAgentRun;
   const surveyRewards = await routeSurveyRewards(request, path, env, caller.userId, ctx);
@@ -4239,8 +4273,6 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
   const upstream = await routeUpstream(request, url, path, env, caller.userId, now, waitUntil);
   if (upstream) return upstream;
   // ADE without a computer: rows and R2 only; a send wakes or launches through the provider.
-  const writeBucket = writeBucketOf(path, request.method);
-  if (writeBucket && !await takeRequest(env, caller.userId, writeBucket, now)) return tooManyRequests();
   if (path === CLOUD_PATHS.projectsOverview) {
     return request.method === "GET" ? handleProjectOverview(url, env, caller.userId, now, request) : notFound();
   }
@@ -4314,11 +4346,20 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
   if (path === CLOUD_PATHS.laneArchive) return routeLaneArchiveAsks(request, env, caller.userId);
   if (path.startsWith(`${CLOUD_PATHS.laneArchive}/`)) return routeLaneArchive(request, path, env, provider, caller.userId, now);
   // The account vault's ADE Cloud sign-ins, for the web (status only), and the model list: no provider needed.
-  if (path === CLOUD_PATHS.signIns || path.startsWith(`${CLOUD_PATHS.signIns}/`)) return routeAccountSignIns(request, path, env, now);
+  if (path === CLOUD_PATHS.signIns || path.startsWith(`${CLOUD_PATHS.signIns}/`)) {
+    if (!await takeRequest(env, caller.userId, "vault_reads", now)) return tooManyRequests();
+    return routeAccountSignIns(request, path, env, now);
+  }
   // Account data and integrations with no computer; no provider needed.
   if (path === CLOUD_EDGE_PATHS.limits) return routeCloudAlwaysAllow(request, env);
-  if (path === CLOUD_EDGE_PATHS.accountSecrets) return routeAccountSecrets(request, url, env, caller.userId);
-  if (path === CLOUD_EDGE_PATHS.cto) return routeCtoCopy(request, url, env, caller.userId);
+  if (path === CLOUD_EDGE_PATHS.accountSecrets) {
+    if (!await takeRequest(env, caller.userId, "vault_reads", now)) return tooManyRequests();
+    return routeAccountSecrets(request, url, env, caller.userId);
+  }
+  if (path === CLOUD_EDGE_PATHS.cto) {
+    if (!await takeRequest(env, caller.userId, "vault_reads", now)) return tooManyRequests();
+    return routeCtoCopy(request, url, env, caller.userId);
+  }
   // DAEX Scouts: a bot's memory copy and the shared shelf, from the account vault with the caller's bearer; nothing wakes.
   const botCopy = BOT_COPY_ROUTE.exec(path);
   if (path === CLOUD_EDGE_PATHS.botsShelf || botCopy) {
@@ -4356,6 +4397,10 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
       const network = await unverifiedLimit(env, request, account, "cloud_create", now, waitUntil);
       if (network.refusal) return network.refusal;
       if (await isUnverifiedFreeAccount(env, account) && (await readCloudSettings(env)).free_github_gate !== "open") {
+        if (account.free_github_hold != null && account.free_github_hold !== "no_github") {
+          const hold = await freePlanGithubOf(env, account);
+          return fail("free_github_hold", hold.sentence ?? "This account's free plan is on hold.", 403);
+        }
         return fail("github_required", "Connect GitHub or add a card to run cloud automations.", 403);
       }
     }
@@ -4395,6 +4440,7 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
     if (instanceRoute) {
       if (instanceRoute.action === "sign-ins") {
         if (!CLOUD_INSTANCE_ID.test(instanceRoute.instanceId)) return notFound();
+        if (!await takeRequest(env, caller.userId, request.method === "GET" ? "instance_read" : "instance_action", now)) return tooManyRequests();
         const computer = await ownedComputer(env, caller.userId, instanceRoute.instanceId);
         if (!computer) return notFound();
         // A status poll (`GET`) reads without waking or cancelling idle cleanup; only `POST` starts/submits sign-in.
