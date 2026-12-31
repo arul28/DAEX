@@ -1309,7 +1309,7 @@ describe("searchService exact session filters", () => {
     fs.rmSync(root, { recursive: true, force: true });
   });
 
-  it("prefers live session metadata without double-counting an indexed row", async () => {
+  it("prefers live metadata without double-counting and hides archived chats across index cleanup", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-search-session-live-"));
     const session = makeSession({
       id: "indexed-chat",
@@ -1338,6 +1338,14 @@ describe("searchService exact session filters", () => {
       title: "Live reliability title",
     });
     expect(result.totalByKind.chat).toBe(1);
+
+    session.archivedAt = NOW.toISOString();
+    const exact = () => service.query({ query: `session:${session.id}` });
+    const empty = { results: [], totalByKind: {}, nextCursor: null };
+    expect(await exact()).toEqual(empty);
+    service.notifySessionChanged(session.id, "meta-updated");
+    await service.processPendingNow();
+    expect(await exact()).toEqual(empty);
     service.dispose();
     fs.rmSync(root, { recursive: true, force: true });
   });

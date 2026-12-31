@@ -2091,43 +2091,45 @@ export function createSearchService(deps: SearchServiceDeps) {
 
     const scopeChatSessionId = args.callerScope?.chatSessionId?.trim() || null;
     const excludeSessionContent = args.callerScope?.excludeSessionContent === true;
+    // `session:<id>` is also an exact lookup contract, not merely an FTS
+    // filter. Resolve the owning session directly so a newly-created chat is
+    // findable before the background indexer has written its metadata row.
+    const session = parsed.sessionId && matchAll && !excludeSessionContent
+      ? await resolveSession(parsed.sessionId)
+      : null;
+    if (disposed) return { results: [], totalByKind: {}, nextCursor: null };
     const { candidates: ftsCandidates, totals } = queryFtsCandidates(all, parsed, kinds, {
       laneId,
       sessionId: parsed.sessionId,
+      sessionArchived: !!session?.archivedAt,
       scopeChatSessionId,
       excludeSessionContent,
     }, args.allProjects ? { includeExactTotals: false } : undefined);
 
     const delegated: Candidate[] = [];
-    // `session:<id>` is also an exact lookup contract, not merely an FTS
-    // filter. Resolve the owning session directly so a newly-created chat is
-    // findable before the background indexer has written its metadata row.
-    if (parsed.sessionId && matchAll && !excludeSessionContent) {
-      const session = await resolveSession(parsed.sessionId);
-      if (session) {
-        const kind: "chat" | "terminal" = isAgentCli(session) || (await isChatSession(session)) ? "chat" : "terminal";
-        const scopeAllowsSession = !scopeChatSessionId
-          || session.id === scopeChatSessionId
-          || session.chatSessionId === scopeChatSessionId;
-        const laneMatches = !laneId || session.laneId === laneId;
-        const kindMatches = kinds.includes(kind);
-        const sinceMatches = !parsed.sinceIso || sessionUpdatedAt(session) >= parsed.sinceIso;
-        if (scopeAllowsSession && laneMatches && kindMatches && sinceMatches) {
-          delegated.push({
-            docId: `${kind === "chat" && !isAgentCli(session) ? "chat" : "term"}:${session.id}:meta`,
-            kind,
-            title: session.title,
-            rankTitle: session.title,
-            laneId: session.laneId || null,
-            laneName: session.laneName || null,
-            sessionId: session.id,
-            deepLink: sessionDeepLink(session, await envelopeForLane(session.laneId), linkOwnershipNow()),
-            updatedAt: sessionUpdatedAt(session),
-            bm25: 0,
-            snippet: (session.summary || session.lastOutputPreview || session.goal || session.title).slice(0, 240),
-            matchRanges: [],
-          });
-        }
+    if (session && !session.archivedAt) {
+      const kind: "chat" | "terminal" = isAgentCli(session) || (await isChatSession(session)) ? "chat" : "terminal";
+      const scopeAllowsSession = !scopeChatSessionId
+        || session.id === scopeChatSessionId
+        || session.chatSessionId === scopeChatSessionId;
+      const laneMatches = !laneId || session.laneId === laneId;
+      const kindMatches = kinds.includes(kind);
+      const sinceMatches = !parsed.sinceIso || sessionUpdatedAt(session) >= parsed.sinceIso;
+      if (scopeAllowsSession && laneMatches && kindMatches && sinceMatches) {
+        delegated.push({
+          docId: `${kind === "chat" && !isAgentCli(session) ? "chat" : "term"}:${session.id}:meta`,
+          kind,
+          title: session.title,
+          rankTitle: session.title,
+          laneId: session.laneId || null,
+          laneName: session.laneName || null,
+          sessionId: session.id,
+          deepLink: sessionDeepLink(session, await envelopeForLane(session.laneId), linkOwnershipNow()),
+          updatedAt: sessionUpdatedAt(session),
+          bm25: 0,
+          snippet: (session.summary || session.lastOutputPreview || session.goal || session.title).slice(0, 240),
+          matchRanges: [],
+        });
       }
     }
     if (!parsed.sessionId) {
