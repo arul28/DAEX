@@ -1020,10 +1020,12 @@ export async function freeModelAdGate(
             and exists (
               select 1 from cloud_free_model_viewers v
               where v.user_id = ?1 and v.chat_id glob 'launch:*' and v.seen_at >= ?5
-                and (?6 is null or (?8 and exists (
+                and exists (
                   select 1 from cloud_launches l
-                  where l.user_id = ?1 and l.launch_id = substr(v.chat_id, 8) and l.instance_id = ?6
-                )))
+                  where l.user_id = ?1 and l.launch_id = substr(v.chat_id, 8)
+                    and l.instance_id is not null and l.state not in ('draft', 'failed', 'cancelled')
+                    and (?6 is null or (?8 and l.instance_id = ?6))
+                )
             )
         ) as hit
       `).bind(userId, chatId, now - TURN_TTL_MS, reportedOpen ? 1 : 0, now - LAUNCH_CLAIM_MS, instanceId ?? null, phoneId ?? null, freeModelsHint ? 1 : 0).first<{ hit: number }>(),

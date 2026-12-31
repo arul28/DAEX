@@ -3645,6 +3645,7 @@ function writeBucketOf(path: string, method: string): CloudRequestBucket | null 
   if (path === CLOUD_PATHS.prProof || LAUNCH_FILE_ROUTE.test(path) || CHAT_PROOF_ROUTE.test(path)) return "uploads";
   // Saved-chat writes share the generous uploads budget (1,200/min); queued chat messages enforce their own dedicated limiter.
   if (path.startsWith(`${CLOUD_PATHS.chats}/`) && !chatMessagesRouteOf(path)) return "uploads";
+  if (path === CLOUD_PATHS.launches && method === "POST") return "launch_write";
   if (path === CLOUD_EDGE_PATHS.limits || EVENT_WAKES_ROUTE.test(path) || PR_WAKES_ROUTE.test(path) || path.startsWith(`${CLOUD_PATHS.snapshots}/`)) return "settings";
   return null;
 }
@@ -4187,6 +4188,9 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
   const provider = providerFor(env, waitUntil);
   const now = Date.now();
   const ctx: CloudRequestContext = { now, waitUntil };
+  // Enforce write buckets before preloading/settling account state so flooded launch/upload POSTs reject cheaply.
+  const writeBucket = writeBucketOf(path, request.method);
+  if (writeBucket && !await takeRequest(env, caller.userId, writeBucket, now)) return tooManyRequests();
   // One free plan per computer (`freePlan.ts`) and per GitHub account (`freePlanGithub.ts`): settled before the request's own hours check.
   const freePlanMoment = freePlanMomentOf(request.method, path);
   let preloadedAccount: AccountRow | undefined;
@@ -4268,8 +4272,6 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
   const upstream = await routeUpstream(request, url, path, env, caller.userId, now, waitUntil);
   if (upstream) return upstream;
   // ADE without a computer: rows and R2 only; a send wakes or launches through the provider.
-  const writeBucket = writeBucketOf(path, request.method);
-  if (writeBucket && !await takeRequest(env, caller.userId, writeBucket, now)) return tooManyRequests();
   if (path === CLOUD_PATHS.projectsOverview) {
     return request.method === "GET" ? handleProjectOverview(url, env, caller.userId, now, request) : notFound();
   }

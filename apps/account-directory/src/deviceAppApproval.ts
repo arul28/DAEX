@@ -13,6 +13,7 @@ import {
   DEVICE_RATE_LIMIT_WINDOW_MS,
   OTHER_ACCOUNTS_COMPUTER,
   admitApprovalAttempt,
+  admitDeviceInIsolateByKey,
   approvalOfAccount,
   claimForClerkSignIn,
   clerkOAuthConfig,
@@ -130,9 +131,12 @@ export async function handleDeviceAppApprovalRequest(
 /**
  * `GET /device/approve?user_code=`: names the computer, so the app can ask
  * before anything changes, and reports the state, so the app can tell when the
- * sign-in it opened has finished. Not rate limited, like the browser page: it
- * changes nothing, and the app repeats it while its sign-in sheet is open.
+ * sign-in it opened has finished. Bounded in-isolate per authenticated user
+ * (120/min, zero D1 writes) to stop user-code oracle / D1-amplification loops
+ * without ever slowing a legitimate phone polling the sheet.
  */
+const APP_APPROVAL_READ_RATE_LIMIT = 120;
+
 async function readAppApproval(
   request: Request,
   callerUserId: string,
@@ -141,7 +145,14 @@ async function readAppApproval(
 ): Promise<Response> {
   const userCode = normalizeUserCode(new URL(request.url).searchParams.get("user_code") ?? "");
   if (!userCode) return userCodeRequired();
-  const found = await lookUpForApp(env, userCode, options.now());
+  const now = options.now();
+  if (!admitDeviceInIsolateByKey("app_preview", callerUserId, APP_APPROVAL_READ_RATE_LIMIT, now)) {
+    return json(
+      { error: "rate_limited" },
+      { status: 429, headers: { "retry-after": String(DEVICE_RATE_LIMIT_WINDOW_MS / 1000) } },
+    );
+  }
+  const found = await lookUpForApp(env, userCode, now);
   if (!found.row) return appLookupRefusal(found.state);
   const refusal = await refuseOtherAccount(env, userCode, callerUserId);
   if (refusal) return refusal;

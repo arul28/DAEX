@@ -666,6 +666,10 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
       ? ADE_FREE_MODELS_IPHONE_TRACKING_REFUSAL
       : "DAEX couldn't read your account's email when you turned on DAEX Free Models. Turn them off and on again in DAEX.");
   }
+  const day = utcDay(now);
+  // The minute's limits wait, they don't fail the turn: a 429 OpenCode waits out until the window frees.
+  // Checked before paused/slowed throttle writes so paused accounts cannot hammer `serveCards()` unboundedly.
+  if (!(await takeRequest(env, userId, "free_models", now))) return untilNextMinute(refuse("free_models_limit", ACCOUNT_MINUTE_MESSAGE, 429, { scope: "account_minute" }), now);
   // The refused reply still asks for its ad, and that request is what lifts the pause: the chat must
   // read as one these models serve today (`freeModelAdGate`), a new chat's first reply included, and
   // an old one whose last call was more than a day ago too.
@@ -695,9 +699,6 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
           : refuse("free_models_no_cards", SLOWED_MESSAGE, 429, { scope: "slowed" }))
       : refuse("free_models_not_watched", BACKGROUND_SLOWED_MESSAGE, 429, { scope: "slowed" }), now);
   }
-  const day = utcDay(now);
-  // The minute's limits wait, they don't fail the turn: a 429 OpenCode waits out until the window frees.
-  if (!(await takeRequest(env, userId, "free_models", now))) return untilNextMinute(refuse("free_models_limit", ACCOUNT_MINUTE_MESSAGE, 429, { scope: "account_minute" }), now);
   const read = await readBoundedBody(request, MAX_REQUEST_BYTES).catch(() => null);
   if (!read) return refuse("free_models_unavailable", UNREADABLE_REQUEST_MESSAGE, 400);
   if (!read.ok) return refuse("free_models_too_large");
@@ -1071,7 +1072,14 @@ export async function noteFreeModelLaunch(env: GravityEnv, userId: string, reque
  */
 async function claimLaunchViewer(env: GravityEnv, userId: string, chatId: string, now: number): Promise<boolean> {
   const launch = await env.DB.prepare(`
-    select chat_id from cloud_free_model_viewers where user_id = ? and chat_id glob 'launch:*' and seen_at >= ? order by seen_at desc limit 1
+    select v.chat_id from cloud_free_model_viewers v
+    where v.user_id = ? and v.chat_id glob 'launch:*' and v.seen_at >= ?
+      and exists (
+        select 1 from cloud_launches l
+        where l.user_id = v.user_id and l.launch_id = substr(v.chat_id, 8)
+          and l.instance_id is not null and l.state not in ('draft', 'failed', 'cancelled')
+      )
+    order by v.seen_at desc limit 1
   `).bind(userId, now - LAUNCH_CLAIM_MS).first<{ chat_id: string }>();
   if (!launch) return false;
   // From the claim on, the usual windows run: the chat's own reports keep it watched.
