@@ -22,6 +22,7 @@ import {
 } from "../../../shared/types/iosSimulator";
 import { BRAND } from "../../../shared/brand";
 import { PRODUCT_NAME_PATTERN } from "../../../shared/brandNames";
+import { parseCodedErrorMessage, withoutRefusalCode } from "../../../shared/codedError";
 
 /**
  * Every helper, `simctl`, registry and IPC failure the Apple pane can meet,
@@ -34,15 +35,18 @@ import { PRODUCT_NAME_PATTERN } from "../../../shared/brandNames";
  * `String(error)` never reaches JSX from anywhere in the pane.
  */
 
-export type AppleErrorAction = "start" | "reconnect" | "reinstall" | "wake";
+export type AppleErrorAction = "start" | "reconnect" | "reinstall" | "wake" | "connect_github" | "add_card" | "see_plans";
 
 export type AppleErrorDescription = {
   sentence: string;
   detail: string;
   action?: AppleErrorAction;
+  secondaryAction?: AppleErrorAction;
   wakeRefused?: boolean;
   /** Calm non-error notice (e.g. a sleeping cloud computer): render without red error chrome or Report. */
   notice?: boolean;
+  /** Account-level refusal code, when parsed from the error or IPC message. */
+  code?: string;
 };
 
 export const APPLE_GENERIC_ERROR_SENTENCE = "Something went wrong with the simulator.";
@@ -208,7 +212,7 @@ export function makeAppleWakeRefusalError(message: string): Error & { code: stri
   return err;
 }
 
-const CLOUD_VERIFICATION_CODES = new Set(["github_required", "free_github_hold", "free_plan_refused", "unverified_ip_rate_limited"]);
+const CLOUD_VERIFICATION_CODES = new Set(["github_required", "free_github_hold", "free_plan_refused", "unverified_ip_rate_limited", "account_blocked", "rate_limited"]);
 
 /**
  * One sentence for the strip, the raw text for `Details`, and the button that
@@ -216,19 +220,37 @@ const CLOUD_VERIFICATION_CODES = new Set(["github_required", "free_github_hold",
  */
 export function describeAppleError(error: unknown): AppleErrorDescription {
   const detail = rawMessage(error);
-  const stripped = stripIpcPrefix(detail);
-  const code = codeOf(error);
+  const strippedRaw = stripIpcPrefix(detail);
+  const detailsCode = / Details: \{"code":"([\w.-]+)"\}$/.exec(strippedRaw)?.[1] ?? "";
+  const stripped = strippedRaw.replace(/ Details: \{"code":"[\w.-]+"\}$/, "").trim();
+  const parsed = parseCodedErrorMessage(stripped);
+  const parsedRefusalCode = parsed.code && CLOUD_VERIFICATION_CODES.has(parsed.code) ? parsed.code : "";
+  const code = codeOf(error) || detailsCode || parsedRefusalCode || "";
+  const message = withoutRefusalCode(stripped);
   if (code === APPLE_WAKE_REFUSAL_CODE) {
-    return { sentence: stripped || "Couldn’t wake the computer just now.", detail, notice: true, action: "wake", wakeRefused: true };
+    return { sentence: message || "Couldn’t wake the computer just now.", detail, notice: true, action: "wake", wakeRefused: true };
   }
   if (CLOUD_VERIFICATION_CODES.has(code)) {
+    const action: AppleErrorAction | undefined =
+      code === "github_required" || code === "unverified_ip_rate_limited" || code === "free_github_hold"
+        ? "connect_github"
+        : code === "free_plan_refused"
+          ? "see_plans"
+          : undefined;
+    const secondaryAction: AppleErrorAction | undefined =
+      code === "github_required" || code === "free_github_hold"
+        ? "add_card"
+        : undefined;
     return {
-      sentence: stripped || "Connect a GitHub account (at least 30 days old) or add a card in Settings to continue.",
+      sentence: message || "Connect a GitHub account (at least 30 days old) or add a card in Settings to continue.",
       detail,
       notice: true,
+      code,
+      ...(action ? { action } : {}),
+      ...(secondaryAction ? { secondaryAction } : {}),
     };
   }
-  const haystack = `${code} ${stripped}`;
+  const haystack = `${code} ${message}`;
   for (const rule of RULES) {
     if (rule.test(haystack)) {
       return {

@@ -11,7 +11,7 @@ import {
   type CloudFreePlanGithub,
 } from "../../../../shared/adeCloud";
 import { ipcErrorMessage } from "../../../lib/format";
-import { refreshCloudAccount } from "../../../state/cloudAccountStore";
+import { cloudAccountGeneration, refreshCloudAccount, refreshCloudAccountNow } from "../../../state/cloudAccountStore";
 import { showToast } from "../../app/toast/toastStore";
 import { Banner, type NoticeAction } from "../../ui/notice";
 import { BRAND } from "../../../../shared/brand";
@@ -210,12 +210,24 @@ export function useCloudFreeUnlock({ purpose, toast = true, onUnlocked }: {
       return "failed";
     }
     setBusy(true);
+    const startGen = cloudAccountGeneration();
     try {
       const result = await open();
+      if (cloudAccountGeneration() !== startGen) return "failed";
       if (result?.unlocked) {
-        if (toast) showToast({ tone: "success", title: purpose === "limit" ? "Daily limit raised" : `${what} are on`, message: "The card already on file counts. You weren't charged." });
-        refreshCloudAccount();
-        onUnlocked?.();
+        const fresh = await refreshCloudAccountNow().catch(() => null);
+        if (cloudAccountGeneration() !== startGen) return "failed";
+        if (!fresh) refreshCloudAccount();
+        const confirmed = fresh != null
+          && (purpose === "credits" ? !freePlanGithubHold(fresh)
+            : purpose === "free-models" ? !fresh.freeModels?.locked
+              : true);
+        if (toast) {
+          showToast(confirmed
+            ? { tone: "success", title: purpose === "limit" ? "Daily limit raised" : `${what} are on`, message: "The card already on file counts. You weren't charged." }
+            : { tone: "info", title: "Card saved", message: "Your card is on file. Check your account hold details to finish unlocking." });
+        }
+        if (confirmed) onUnlocked?.();
         return "unlocked";
       }
       if (result?.opened) {

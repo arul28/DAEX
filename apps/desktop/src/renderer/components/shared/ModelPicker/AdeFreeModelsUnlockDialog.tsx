@@ -3,7 +3,7 @@ import { BRAND } from "../../../../shared/brand";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { CreditCard, GithubLogo, LockSimple } from "@phosphor-icons/react";
 import type { CloudFreeModelsState } from "../../../../shared/adeCloud";
-import { refreshCloudAccount, useCloudAccount } from "../../../state/cloudAccountStore";
+import { refreshCloudAccount, refreshCloudAccountNow, useCloudAccount } from "../../../state/cloudAccountStore";
 import { CloudFreeGithubHold, freeModelsLockHold, useCloudFreeUnlock } from "../../settings/cloudDashboard/CloudFreeGithubNotice";
 import { connectGithubForCloud, restartGithubConnectAsSignIn } from "../../../lib/githubConnect";
 import { cancelGithubAccountAppSignIn, useGithubAccountApp } from "../../../lib/useGithubAccountApp";
@@ -48,15 +48,31 @@ function AdeFreeModelsUnlockDialog({ onDone }: { onDone: (state: CloudFreeModels
     onDone(state);
   }, [onDone]);
 
+  /** Wait until our initial fresh read settles before closing on a cached unlocked state. */
+  const [refreshed, setRefreshed] = useState(false);
+  const retryRead = useCallback(() => {
+    setRefreshed(false);
+    void refreshCloudAccountNow()
+      .catch(() => null)
+      .finally(() => setRefreshed(true));
+  }, []);
   // The copy the picker read may be old (a card saved on another device): read it once on open.
   useEffect(() => {
-    refreshCloudAccount();
+    let cancelled = false;
+    void refreshCloudAccountNow()
+      .catch(() => null)
+      .finally(() => {
+        if (!cancelled) setRefreshed(true);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   // Unlocked (here, in the browser, on another device, or the GitHub check came through): go on.
   useEffect(() => {
-    if (freeModels && !freeModels.locked) finish(freeModels);
-  }, [finish, freeModels]);
+    if (refreshed && freeModels && !freeModels.locked) finish(freeModels);
+  }, [finish, freeModels, refreshed]);
 
   // Waiting on the browser: the window coming back is the likely moment, and a light poll covers the rest.
   useEffect(() => {
@@ -95,10 +111,10 @@ function AdeFreeModelsUnlockDialog({ onDone }: { onDone: (state: CloudFreeModels
   const hold = lock ? freeModelsLockHold(lock) : null;
   const checking = hold?.reason === "checking";
   const notNow: DialogAction = { label: "Not now", variant: "secondary", onClick: () => finish(null) };
-  const checkAgain: DialogAction = { label: "Check again", variant: "secondary", onClick: refreshCloudAccount };
+  const checkAgain: DialogAction = { label: "Check again", variant: "secondary", onClick: hold ? refreshCloudAccount : retryRead };
   let actions: DialogAction[];
   if (!hold) {
-    actions = [notNow];
+    actions = refreshed ? [checkAgain, notNow] : [notNow];
   } else if (githubWaiting) {
     // Only once GitHub's page is open: a start still on its way can't be replaced (its answer would land after).
     const opened = github.phase.kind === "waiting";
@@ -162,7 +178,13 @@ function AdeFreeModelsUnlockDialog({ onDone }: { onDone: (state: CloudFreeModels
       {/* One box whatever the state, so the sheet doesn't jump between them. */}
       <div className="min-h-[76px]" aria-live="polite">
         {!hold ? (
-          <Banner layout="inline" announce={false} model={{ id: "ade-free-models-unlock-reading", tone: "info", busy: true, title: "Checking your account…", report: false }} />
+          <Banner
+            layout="inline"
+            announce={false}
+            model={refreshed
+              ? { id: "ade-free-models-unlock-unread", tone: "warning", title: "Couldn't check your account right now.", detail: "Check your connection and try again.", report: false }
+              : { id: "ade-free-models-unlock-reading", tone: "info", busy: true, title: "Checking your account…", report: false }}
+          />
         ) : githubWaiting ? (
           <Banner
             layout="inline"

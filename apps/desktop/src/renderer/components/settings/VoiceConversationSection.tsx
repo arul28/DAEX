@@ -426,6 +426,7 @@ export function VoiceConversationSection({ dictation, moreLines }: { dictation: 
       if (daexStatus.configured && daexStatus.capped) return "busy" as const;
       if (web && !daexStatus.configured) return "unavailable" as const;
     }
+    if (daexStatus.signedIn && daexStatus.reason === "account_blocked") return "blocked" as const;
     return "setup" as const;
   })();
   const fact = {
@@ -435,6 +436,7 @@ export function VoiceConversationSection({ dictation, moreLines }: { dictation: 
     unknown: "Couldn't check your plan",
     busy: "Voice calls are busy",
     unavailable: "Voice calls aren't available now",
+    blocked: `${BRAND.NAME} voice is turned off`,
     setup: "Voice calls need setup",
   }[callState];
 
@@ -461,6 +463,12 @@ export function VoiceConversationSection({ dictation, moreLines }: { dictation: 
       return say(codexReady
         ? `Calls use ChatGPT (Codex) until ${BRAND.NAME} can check your plan.`
         : `${BRAND.NAME} tries again by itself.`);
+    }
+    if (daexStatus?.signedIn && daexStatus.reason === "account_blocked") {
+      if (web) return say(`${BRAND.NAME} Voice is turned off for this account. Contact support.`);
+      return say(codexReady
+        ? `${BRAND.NAME} Voice is turned off for this account. Calls use ChatGPT (Codex) for now.`
+        : `${BRAND.NAME} Voice is turned off for this account. Contact support, or use ChatGPT or your own Gemini key.`);
     }
     if (isAuto && !daexStatus.eligible) {
       if (codexReady) return say("Calls use your ChatGPT sign-in, with no workspace lookups or preview watch.", daexStatus.signedIn);

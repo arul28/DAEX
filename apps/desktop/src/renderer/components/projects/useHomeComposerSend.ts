@@ -10,6 +10,9 @@ import type { HomePickerNewItem, HomePickerSelection } from "../home/homeProject
 import type { CreateProjectInput, CreateProjectResult } from "../../../shared/types";
 import { fetchAccountStatus } from "../../lib/account";
 import { extractCodeFromMessage } from "../../lib/codedError";
+import { connectGithubForCloud } from "../../lib/githubConnect";
+import { cloudAccountNow } from "../../state/cloudAccountStore";
+import { openCloudPlanSettings } from "../remoteTargets/openCloudPlanSettings";
 import { arePathsEqual } from "../../lib/pathUtils";
 import { plainErrorText } from "../../lib/plainError";
 import {
@@ -289,7 +292,28 @@ export function useHomeComposerSend(args: {
           navigate("/work");
           return true;
         } catch (error) {
-          setRowError(plainErrorText(error, `${BRAND.NAME} couldn't create the new project.`));
+          const code = extractCodeFromMessage(error);
+          const message = plainErrorText(error, `${BRAND.NAME} couldn't create the new project.`);
+          let action: NoticeAction | undefined;
+          if (code === "verification_required" || code === "unverified_ip_rate_limited") {
+            const account = cloudAccountNow();
+            const isDeviceCreditRefusal = code === "verification_required" && (
+              account?.freePlan?.state === "refused"
+              || /another account already used this computer|paid plan|another computer/i.test(message)
+            );
+            if (isDeviceCreditRefusal) {
+              action = { label: "See plans", onClick: openCloudPlanSettings };
+            } else {
+              const gh = account?.freePlan?.github;
+              const shouldSwitch = gh?.state === "too_new"
+                || gh?.state === "used"
+                || Boolean(gh?.githubLogin?.trim() && gh?.oldEnoughAt != null);
+              action = shouldSwitch
+                ? { label: "Switch GitHub account", onClick: () => connectGithubForCloud("tool_gate", { pickAccount: true, waitingToast: true }) }
+                : { label: "Connect GitHub", onClick: () => connectGithubForCloud("tool_gate", { waitingToast: true }) };
+            }
+          }
+          setRowError(message, action);
           return false;
         }
       }

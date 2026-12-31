@@ -574,28 +574,38 @@ export function IntegrationsHome({
         </div>
       ) : null}
 
-      {composio.phase === "error" && composio.error ? (
-        <Banner
-          layout="inline"
-          model={{
-            id: "composio-load-error",
-            tone: "warning",
-            title: composio.error,
-            actions: [{ label: "Retry", variant: "secondary", onClick: () => void composio.reload(true) }],
-          }}
-        />
-      ) : null}
+      {composio.phase === "error" && composio.error ? (() => {
+        const isAccountBlocked = composio.errorCode === "account_blocked"
+          || /turned off for this account|suspended/i.test(composio.error);
+        const isPolicy = isAccountBlocked || composio.errorCode === "rate_limited";
+        return (
+          <Banner
+            layout="inline"
+            model={{
+              id: "composio-load-error",
+              tone: "warning",
+              title: composio.error,
+              ...(!isAccountBlocked
+                ? { actions: [{ label: "Retry", variant: "secondary", onClick: () => void composio.reload(true) }] }
+                : {}),
+              ...(isPolicy ? { report: false } : {}),
+            }}
+          />
+        );
+      })() : null}
 
       {shownGroups.length === 0 ? (
-        <div className="ade-ca-empty">
-          {needle
-            ? `No apps match "${query.trim()}".`
-            : activeTab === "connected" && connectedFilter === "here"
-              ? "No connected apps are active on this computer and project."
-              : activeTab === "connected"
-                ? "No apps connected yet. Pick one from Popular to connect it."
-                : "No apps here yet."}
-        </div>
+        composio.phase === "error" ? null : (
+          <div className="ade-ca-empty">
+            {needle
+              ? `No apps match "${query.trim()}".`
+              : activeTab === "connected" && connectedFilter === "here"
+                ? "No connected apps are active on this computer and project."
+                : activeTab === "connected"
+                  ? "No apps connected yet. Pick one from Popular to connect it."
+                  : "No apps here yet."}
+          </div>
+        )
       ) : (
         shownGroups.map((group) => (
           <section key={group.label ?? "apps"} className="ade-ca-group">

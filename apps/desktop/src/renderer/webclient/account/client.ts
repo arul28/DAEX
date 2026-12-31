@@ -1,4 +1,4 @@
-import { encodeCodedErrorMessage, parseCodedErrorMessage } from "../../../shared/codedError";
+import { codedError, encodeCodedErrorMessage, parseCodedErrorMessage, withRefusalCode } from "../../../shared/codedError";
 import { ACCOUNT_DELETE_TIMEOUT_MS, accountDeleteResponseError, accountDeleteTransportError } from "../../../shared/accountDelete";
 import { fetchDevTestSessionToken } from "./devTestSession";
 import { createProjectChangeWatch } from "./projectChangeWatch";
@@ -1588,7 +1588,12 @@ export class BrowserAccountClient {
     const response = await this.allowedDirectoryRequest({ method: "POST", path, body: { ...body } },
       path === "/account/projects/hosted" ? { timeoutMs: CLOUD_REQUEST_TIMEOUT_MS } : {});
     if (response.status < 200 || response.status >= 300) {
-      throw new Error((response.body as { error?: { message?: string } })?.error?.message ?? "Check your account and try again.");
+      const errObj = (response.body as { error?: { code?: unknown; message?: unknown } } | null)?.error;
+      const message = typeof errObj?.message === "string" && errObj.message.trim()
+        ? errObj.message.trim()
+        : "Check your account and try again.";
+      const code = typeof errObj?.code === "string" && errObj.code.trim() ? errObj.code.trim() : null;
+      throw code ? codedError(withRefusalCode(code, message), code) : new Error(message);
     }
     return response.body;
   }

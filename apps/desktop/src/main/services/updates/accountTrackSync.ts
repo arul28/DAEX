@@ -141,7 +141,17 @@ export async function switchDesktopUpdateTrack(args: {
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      args.logger.warn("autoUpdate.account_track_update_failed", { track: target, error: message });
+      const code = error && typeof error === "object" && typeof (error as { code?: unknown }).code === "string"
+        ? (error as { code: string }).code
+        : null;
+      args.logger.warn("autoUpdate.account_track_update_failed", { track: target, error: message, ...(code ? { code } : {}) });
+      if (code === "account_blocked" || code === "rate_limited") {
+        return {
+          ok: false,
+          target,
+          reason: message || `${BRAND.NAME} couldn't update your account's update track right now.`,
+        };
+      }
       reportAccountUpdateChoiceFailure(error, { baseUrl: accountContext.baseUrl, step: "account_track_switch" });
       return {
         ok: false,

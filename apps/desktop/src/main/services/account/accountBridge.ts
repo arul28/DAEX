@@ -1,5 +1,5 @@
 import type { HostedCreateRequest } from "../../../shared/projectCopyPlan";
-import { ACCOUNT_DELETE_CODES, encodeCodedErrorMessage } from "../../../shared/codedError";
+import { ACCOUNT_DELETE_CODES, codedError, encodeCodedErrorMessage, withRefusalCode } from "../../../shared/codedError";
 import { ACCOUNT_DELETE_TIMEOUT_MS, accountDeleteResponseError, accountDeleteTransportError } from "../../../shared/accountDelete";
 // Main-process bridge for the machine-owned ADE account (Clerk identity, #815).
 //
@@ -994,7 +994,12 @@ export function createAccountBridge(options: AccountBridgeOptions): AccountBridg
       const answer = await sendLaneShareDirectoryRequest(laneShareDirectoryAccess, resolveLaneShareDirectoryBase(laneShareDirectoryAccess),
         { method: "POST", path, body: { ...body } });
       if (answer.status < 200 || answer.status >= 300) {
-        throw new Error((answer.body as { error?: { message?: string } })?.error?.message ?? "Check your account and try again.");
+        const errObj = (answer.body as { error?: { code?: unknown; message?: unknown } } | null)?.error;
+        const message = typeof errObj?.message === "string" && errObj.message.trim()
+          ? errObj.message.trim()
+          : "Check your account and try again.";
+        const code = typeof errObj?.code === "string" && errObj.code.trim() ? errObj.code.trim() : null;
+        throw code ? codedError(withRefusalCode(code, message), code) : new Error(message);
       }
       return answer.body;
     },
