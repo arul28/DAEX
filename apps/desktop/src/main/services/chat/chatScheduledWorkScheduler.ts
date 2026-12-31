@@ -723,12 +723,23 @@ export function createChatScheduledWorkScheduler(
       : { ...schedule }
   );
 
+  // Reading the global pause rebuilds project config. Never reuse it across the async shared-state load.
+  const globalPauseForPass = () => {
+    let paused: boolean | undefined;
+    return () => (paused ??= options.isGlobalPaused());
+  };
+
   /** As stored: without the wait for Resume, which is this computer's own. */
-  const storedSchedule = (schedule: ChatScheduledWorkRecord): ChatScheduledWorkRecord => (
-    schedule.status === "paused" && waitingIds.has(schedule.id) && !isPausedForEveryone(schedule)
-      ? { ...schedule, status: "scheduled" }
-      : { ...schedule }
-  );
+  const storedSchedules = (): ChatScheduledWorkRecord[] => {
+    const globalPause = globalPauseForPass();
+    return [...schedules.values()]
+      .sort((left, right) => left.createdAt - right.createdAt || left.id.localeCompare(right.id))
+      .map((schedule) => (
+        schedule.status === "paused" && waitingIds.has(schedule.id) && !isPausedForEveryone(schedule, globalPause)
+          ? { ...schedule, status: "scheduled" }
+          : { ...schedule }
+      ));
+  };
 
   const storedSessionPauses = (): Pick<ChatScheduledWorkState, "pausedSessionIds" | "sessionPauseChanges"> => ({
     pausedSessionIds: [...pausedSessionIds].sort(),
@@ -737,9 +748,7 @@ export function createChatScheduledWorkScheduler(
 
   const stateSnapshot = (): ChatScheduledWorkState => ({
     version: 1,
-    schedules: [...schedules.values()]
-      .sort((left, right) => left.createdAt - right.createdAt || left.id.localeCompare(right.id))
-      .map(storedSchedule),
+    schedules: storedSchedules(),
     ...storedSessionPauses(),
     ...(unattendedLedgers.size > 0
       ? {
@@ -867,9 +876,10 @@ export function createChatScheduledWorkScheduler(
         takeNewerZenLimit(row, sharedRow);
       }
     }
+    const globalPause = globalPauseForPass();
     for (const row of rows.values()) {
       if (row.status === "scheduled" || row.status === "paused") {
-        row.status = isPausedForEveryone(row) ? "paused" : "scheduled";
+        row.status = isPausedForEveryone(row, globalPause) ? "paused" : "scheduled";
       }
     }
     for (const old of oldTerminalRows(rows.values())) rows.delete(old.id);
@@ -918,8 +928,9 @@ export function createChatScheduledWorkScheduler(
     timers.clearTimeout(handle);
   };
 
-  const isPausedForEveryone = (schedule: ChatScheduledWorkRecord): boolean => (
-    schedule.pausedFlag || pausedSessionIds.has(schedule.sessionId) || options.isGlobalPaused()
+  const readGlobalPause = () => options.isGlobalPaused();
+  const isPausedForEveryone = (schedule: ChatScheduledWorkRecord, globalPause = readGlobalPause): boolean => (
+    schedule.pausedFlag || pausedSessionIds.has(schedule.sessionId) || globalPause()
   );
 
   const isEffectivelyPaused = (schedule: ChatScheduledWorkRecord): boolean => (
@@ -1692,7 +1703,7 @@ export function createChatScheduledWorkScheduler(
       const nextStatus = isEffectivelyPaused(schedule) ? "paused" : "scheduled";
       if (nextStatus !== schedule.status) {
         schedule.status = nextStatus;
-        // The wait for Resume is not stored, so it needs no write (`storedSchedule`).
+        // The wait for Resume is not stored, so it needs no write (`storedSchedules`).
         if (nextStatus === "scheduled" || isPausedForEveryone(schedule)) await persist();
         await emitTransition(schedule, nextStatus);
       }
