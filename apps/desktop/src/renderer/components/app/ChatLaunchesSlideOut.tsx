@@ -114,7 +114,7 @@ const LaunchRow = React.memo(function LaunchRow({ launch, alone }: { launch: Cha
   const [expanded, setExpanded] = useState(attentionKey != null);
   const succeeded = isChatLaunchSucceeded(launch);
   useEffect(() => {
-    setExpanded(attentionKey != null);
+    if (attentionKey != null) setExpanded(true);
   }, [attentionKey]);
   const railStages = useMemo(() => launchRailStages(chatLaunchMilestones(launch)), [launch]);
   // A chat that waits for a sign-in opens before its session exists: its pane has the sign-in step.

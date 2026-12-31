@@ -557,21 +557,26 @@ export function queueChatLaunchMessage(
     attachments?: AgentChatFileRef[];
     contextAttachments?: AgentChatContextAttachment[];
   },
-  options: { attachmentOwner?: OpenProjectBinding | null } = {},
+  options: {
+    attachmentOwner?: OpenProjectBinding | null;
+    /** Per-file owners captured by the originating draft pane so warm projects cannot overwrite them before enqueue. */
+    attachmentOwnersByPath?: ReadonlyMap<string, OpenProjectBinding>;
+  } = {},
 ): Promise<{ issueContextKept: boolean }> {
   const clientSendId = newClientSendId();
   const optimisticId = `local:${clientSendId}`;
   const queued = toQueuedMessage(message, { id: optimisticId, createdAt: new Date().toISOString() });
   const localRecord = getChatLaunchLocalRecord(launchId);
   const capturedOwner = options.attachmentOwner ?? localRecord?.attachmentOwner ?? localRecord?.pin ?? null;
-  // Capture per-attachment ownership once at enqueue time so preview and upload
-  // agree even if another warm project stages the same path while this send waits.
+  // Capture per-file ownership once at enqueue time: prefer the originating
+  // draft's per-file binding, then the file's recorded staging machine, then
+  // the draft-wide fallback, and freeze it across async waits.
   const capturedOwnersByPath = new Map<string, OpenProjectBinding>();
   if (queued.attachments?.length) {
     const owners: Array<{ path: string; owner: OpenProjectBinding }> = [];
     for (const file of queued.attachments) {
       if (file.type === "image-url") continue;
-      const owner = options.attachmentOwner ?? attachmentMachine(file.path) ?? capturedOwner;
+      const owner = options.attachmentOwnersByPath?.get(file.path) ?? attachmentMachine(file.path) ?? capturedOwner;
       if (owner) {
         capturedOwnersByPath.set(file.path, owner);
         owners.push({ path: file.path, owner });
@@ -591,7 +596,6 @@ export function queueChatLaunchMessage(
     );
     const attachmentSources = isCloudLaunch && fields.attachments?.length
       ? await resolveCloudLaunchAttachmentSources(fields.attachments, capturedOwner, {
-        authoritativeOwner: options.attachmentOwner ?? null,
         authoritativeOwnersByPath: capturedOwnersByPath,
       })
       : null;

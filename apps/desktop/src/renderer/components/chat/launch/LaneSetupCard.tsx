@@ -335,7 +335,7 @@ const StageRow = React.memo(function StageRow({
         compact={compact}
         cloud={cloud}
         mark={background ? BACKGROUND_MARK : undefined}
-        trailing={<StageDuration stage={stage} className="min-w-[3rem] shrink-0 text-right text-fg/50" />}
+        trailing={background ? null : <StageDuration stage={stage} className="min-w-[3rem] shrink-0 text-right text-fg/50" />}
       />
       {stageError ? (
         <StageErrorCallout

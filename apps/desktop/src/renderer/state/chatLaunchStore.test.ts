@@ -426,9 +426,16 @@ describe("chat launch stand-ins", () => {
     registerChatLaunchLocalRecord("c1", { args: { ...launch, attachments: [{ path: sharedPath, type: "image" }] }, pin: BINDING_B, attachmentOwner: BINDING_A, draftSnapshot: null, cli: null });
     registerChatLaunchLocalRecord("c2", { args: { ...launch, launchId: "c2", attachments: [{ path: sharedPath, type: "image" }] }, pin: BINDING_A, attachmentOwner: BINDING_B, draftSnapshot: null, cli: null });
     applyChatLaunchSnapshot(BINDING_B, optimistic("c1", { cloud, sequence: 1 }));
-    // Another warm project overwrites BOTH the renderer-global machine map AND cached draft bytes for the same path.
+    // Pre-enqueue collision + mixed-machine draft:
+    // - `sharedPath` was captured by project A's draft pane on REMOTE_A, then project B
+    //   overwrote both the global machine map AND cached bytes BEFORE enqueue;
+    // - `mixedPath` was staged on REMOTE_A without a map override while fallback is REMOTE_B;
+    // - `fallbackPath` has no per-file entry and falls back to draft-wide REMOTE_B.
+    const mixedPath = "C:\\Users\\Dev\\project\\.ade\\attachments\\mixed.png";
+    const fallbackPath = "C:\\Users\\Dev\\project\\.ade\\attachments\\fallback.png";
     rememberAttachmentMachine(sharedPath, REMOTE_B);
     rememberDraftAttachmentSource(sharedPath, { kind: "bytes", data: "cHJvamVjdC1iLWJ5dGVz", filename: "wrong.png" });
+    rememberAttachmentMachine(mixedPath, REMOTE_A);
     let resolveQueue!: (snapshot: ChatLaunchSnapshot) => void;
     let markQueueCalled!: () => void;
     let capturedClientSendId = "";
@@ -447,22 +454,38 @@ describe("chat launch stand-ins", () => {
     try {
       const pending = queueChatLaunchMessage(
         "c1",
-        { text: "Queued", attachments: [{ path: sharedPath, type: "image" }] },
-        { attachmentOwner: REMOTE_A },
+        {
+          text: "Queued",
+          attachments: [
+            { path: sharedPath, type: "image" },
+            { path: mixedPath, type: "image" },
+            { path: fallbackPath, type: "image" },
+          ],
+        },
+        {
+          attachmentOwner: REMOTE_B,
+          attachmentOwnersByPath: new Map([[sharedPath, REMOTE_A]]),
+        },
       );
       const optimisticId = getChatLaunchEntry("c1")?.snapshot.queuedMessages[0]?.id;
       expect(optimisticId?.startsWith("local:")).toBe(true);
-      // Opening prompt keeps BINDING_A; queued message uses REMOTE_A (never colliding REMOTE_B).
+      // Opening prompt keeps BINDING_A; queued files keep their exact per-file owners.
       expect(cloudLaunchAttachmentOwner("c1", sharedPathLower, "launch-prompt:c1")).toEqual(BINDING_A);
       expect(cloudLaunchAttachmentOwner("c1", sharedPath, `launch-queued:${optimisticId}`)).toEqual(REMOTE_A);
+      expect(cloudLaunchAttachmentOwner("c1", mixedPath, `launch-queued:${optimisticId}`)).toEqual(REMOTE_A);
+      expect(cloudLaunchAttachmentOwner("c1", fallbackPath, `launch-queued:${optimisticId}`)).toEqual(REMOTE_B);
       expect(cloudLaunchAttachmentOwner("c2", sharedPath, "launch-prompt:c2")).toEqual(BINDING_B);
 
       await queueCalled;
-      // Upload skips project B's cached bytes and resolves to project A's remote binding.
+      // Upload skips project B's colliding cached bytes for sharedPath and resolves each file to its true owner.
       expect(queueMessage).toHaveBeenCalledWith(
         expect.objectContaining({ launchId: "c1", text: "Queued" }),
         BINDING_B,
-        { [sharedPath]: { kind: "remote", targetId: "t1", projectId: "p1", rootPath: "/p1" } },
+        {
+          [sharedPath]: { kind: "remote", targetId: "t1", projectId: "p1", rootPath: "/p1" },
+          [mixedPath]: { kind: "remote", targetId: "t1", projectId: "p1", rootPath: "/p1" },
+          [fallbackPath]: { kind: "remote", targetId: "t2", projectId: "p2", rootPath: "/p2" },
+        },
       );
       expect(capturedClientSendId).not.toBe("");
       // Host response includes BOTH a concurrent message from another window and our send.
@@ -519,6 +542,7 @@ describe("chat launch stand-ins", () => {
       expect(cloudLaunchAttachmentOwner("c1", rejectedPath, `launch-queued:${rejectedId}`)).toBeNull();
     } finally {
       forgetDraftAttachmentSource(sharedPath);
+      forgetDraftAttachmentSource("C:\\Users\\Dev\\project\\.ade\\attachments\\mixed.png");
       forgetDraftAttachmentSource("C:\\Users\\Dev\\project\\.ade\\attachments\\deferred.png");
       (window as unknown as { ade?: unknown }).ade = prevAde;
     }

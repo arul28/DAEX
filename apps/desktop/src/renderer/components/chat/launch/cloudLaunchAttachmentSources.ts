@@ -38,7 +38,6 @@ export async function resolveCloudLaunchAttachmentSources(
   attachments: readonly AgentChatFileRef[] | undefined,
   fallbackOwner: OpenProjectBinding | null = null,
   options: {
-    authoritativeOwner?: OpenProjectBinding | null;
     authoritativeOwnersByPath?: ReadonlyMap<string, OpenProjectBinding>;
   } = {},
 ): Promise<Record<string, CloudLaneLaunchAttachmentSource> | null> {
@@ -60,7 +59,7 @@ export async function resolveCloudLaunchAttachmentSources(
       }
       continue;
     }
-    const authoritative = options.authoritativeOwnersByPath?.get(file.path) ?? options.authoritativeOwner ?? null;
+    const authoritative = options.authoritativeOwnersByPath?.get(file.path) ?? null;
     const recordedMachine = attachmentMachine(file.path);
     const source = !authoritative || recordedMachine?.key === authoritative.key
       ? draftAttachmentSource(file.path)
