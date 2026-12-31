@@ -272,3 +272,4 @@ jobs:
           src/main/services/sync/deviceRegistryService.test.ts
           src/main/services/sync/syncHostService.test.ts
           src/main/services/sync/syncService.test.ts
+          src/shared/cloudApiClient.test.ts
