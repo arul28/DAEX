@@ -1,8 +1,11 @@
+import { createHmac } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { pruneSignupIps } from "../src/cloud/abuseSignals";
 import { CLOUD_FREE_MODELS_TERMS_VERSION, CLOUD_PRICING_HEADER, CLOUD_PRICING_VERSION } from "../src/cloud/contract";
 import { GRAVITY_NO_FILL_PAUSE_STREAK, GRAVITY_ZERO_FILL_DAILY_CALLS } from "../src/cloud/freeModelsMeter";
 import { handleCloudRequest } from "../src/cloud/routes";
-import { buildCloudHarness, INSTANCE, MINUTE, NOW, OWNER, seedAccount, seedComputer, type Harness, type Row } from "./cloudAccountHarness";
+import { handleSignupAnalyticsRequest } from "../src/signupAnalytics";
+import { buildCloudHarness, DAY, INSTANCE, MINUTE, NOW, OWNER, seedAccount, seedComputer, type Harness, type Row } from "./cloudAccountHarness";
 import { mintToken } from "./jwks";
 
 /**
@@ -14,6 +17,7 @@ import { mintToken } from "./jwks";
 
 let clock = NOW;
 let token = "";
+let burst4Token = "";
 let harness: Harness;
 const originalFetch = globalThis.fetch;
 
@@ -74,8 +78,9 @@ beforeEach(async () => {
   inferenceBodies = [];
   inferenceReply = () => sseAnswer();
   token = await mintToken({ sub: OWNER });
+  burst4Token = await mintToken({ sub: "user_burst_4" });
   vi.spyOn(Date, "now").mockImplementation(() => clock);
-  harness = buildCloudHarness({ getToken: () => token, getClock: () => clock });
+  harness = buildCloudHarness({ getToken: (caller) => (caller === "user_burst_4" ? burst4Token : token), getClock: () => clock });
   const inner = globalThis.fetch;
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input instanceof Request ? input.url : input);
@@ -303,5 +308,76 @@ describe("Free Models & Gravity Ads hardening", () => {
       status: 400,
       reasonClass: "context",
     });
+  });
+
+  it("auto-blocks sign-ups from blocked email domains, supports owner domain block/unblock, and auto-holds unverified burst sign-ups", async () => {
+    const webhookSecret = Buffer.from("clerk-webhook-secret-for-hardening");
+    const masterKey = Buffer.alloc(32, 9).toString("base64");
+    Object.assign(harness.env, {
+      CLERK_WEBHOOK_SIGNING_SECRET: `whsec_${webhookSecret.toString("base64")}`,
+      CLOUD_CHAT_MASTER_KEY: masterKey,
+      CLOUD_OWNER_TOKEN: "owner-secret-token",
+    });
+    const sendSignupWebhook = (userId: string, email: string, clientIp: string, createdAt = clock) => {
+      const body = JSON.stringify({
+        type: "user.created",
+        timestamp: createdAt,
+        data: { id: userId, created_at: createdAt, email_addresses: [{ email_address: email }] },
+        event_attributes: { http_request: { client_ip: clientIp, user_agent: "Mozilla/5.0" } },
+      });
+      const timestamp = String(Math.floor(Date.now() / 1000));
+      const signature = createHmac("sha256", webhookSecret).update(`msg_${userId}.${timestamp}.${body}`).digest("base64");
+      return handleSignupAnalyticsRequest(new Request("https://directory.test/webhooks/clerk", {
+        method: "POST",
+        headers: { "svix-id": `msg_${userId}`, "svix-timestamp": timestamp, "svix-signature": `v1,${signature}` },
+        body,
+      }), harness.env as never);
+    };
+
+    // 1. Default blocked domain (`dzapi.top`) is auto-blocked at `user.created` without email_hash (avoiding per-request Clerk lookups) or automatic shared IP ban, and skips welcome email.
+    const dzRes = await sendSignupWebhook("user_dz_bot_1", "abc@dzapi.top", "203.0.113.200");
+    expect(dzRes.status).toBe(503); // No PostHog token configured, but block + DB steps ran before PostHog capture.
+    const dzBlock = harness.row("select user_id, reason, email_hash, ip_prefix_hash from cloud_blocks where user_id = 'user_dz_bot_1'");
+    expect(dzBlock).toEqual({ user_id: "user_dz_bot_1", reason: "blocked_email_domain:dzapi.top", email_hash: null, ip_prefix_hash: null });
+    expect(harness.rows("select * from welcome_emails where user_id = 'user_dz_bot_1'")).toEqual([]);
+
+    // 2. Owner can dynamically block and unblock email domains via `/cloud/owner/block` and `/cloud/owner/unblock`, and `user.updated` catches post-signup domain changes.
+    const ownerPost = (path: string, body: Row) => handleCloudRequest(new Request(`https://directory.test${path}`, {
+      method: "POST",
+      headers: { authorization: "Bearer owner-secret-token", "content-type": "application/json" },
+      body: JSON.stringify(body),
+    }), harness.env);
+    const added = await (await ownerPost("/cloud/owner/block", { emailDomain: "*@throwaway.xyz", reason: "reseller farm" })).json() as { ok: boolean; blockedDomains: string[] };
+    expect(added).toMatchObject({ ok: true, blockedDomains: ["dzapi.top", "throwaway.xyz"] });
+    await sendSignupWebhook("user_xyz_bot", "bot@sub.throwaway.xyz", "203.0.113.201");
+    expect(harness.row("select reason from cloud_blocks where user_id = 'user_xyz_bot'")).toEqual({ reason: "blocked_email_domain:sub.throwaway.xyz" });
+    const removed = await (await ownerPost("/cloud/owner/unblock", { emailDomain: "throwaway.xyz" })).json() as { ok: boolean; blockedDomains: string[] };
+    expect(removed).toMatchObject({ ok: true, blockedDomains: ["dzapi.top"] });
+
+    // 3. Three sign-ups from one IPv6 `/64` prefix within 15 minutes (even rotating the low 64 bits!) durably auto-hold ALL unverified
+    // Free accounts in the burst (stripping Free Models + free credits), while preserving GitHub-verified accounts and existing `github_too_new` holds.
+    setting("free_github_gate", "open");
+    seedAccount(harness, "user_burst_1", { plan: "free", unverified_admitted_at: clock, included_milli: 500_000 });
+    harness.insert("cloud_free_github_claims", { github_user_id: 9001, user_id: "user_burst_1", claimed_at: clock });
+    seedAccount(harness, "user_burst_2", { plan: "free", unverified_admitted_at: clock, included_milli: 500_000 });
+    seedAccount(harness, "user_burst_3", { plan: "free", unverified_admitted_at: null, included_milli: 500_000 });
+    await sendSignupWebhook("user_burst_1", "u1@normaldomain.test", "2001:db8:cafe:1::1", clock + 1_000);
+    await sendSignupWebhook("user_burst_2", "u2@normaldomain.test", "2001:db8:cafe:1::2", clock + 2_000);
+    // Before #3: unverified burst_2 still has admission and credits.
+    expect(harness.row("select free_github_hold, included_milli from cloud_accounts where user_id = 'user_burst_2'")).toEqual({ free_github_hold: null, included_milli: 500_000 });
+    // #3 arrives within 15 min on the same IPv6 /64 -> burst triggers and retroactively strips unverified admission + credits from #2 and #3, keeping GitHub-verified #1 intact.
+    await sendSignupWebhook("user_burst_3", "u3@normaldomain.test", "2001:db8:cafe:1::3", clock + 3_000);
+    expect(harness.row("select free_github_hold, included_milli, unverified_admitted_at from cloud_accounts where user_id = 'user_burst_1'")).toEqual({ free_github_hold: null, included_milli: 500_000, unverified_admitted_at: clock });
+    expect(harness.row("select free_github_hold, included_milli, unverified_admitted_at from cloud_accounts where user_id = 'user_burst_2'")).toEqual({ free_github_hold: "no_github", included_milli: 0, unverified_admitted_at: null });
+    expect(harness.row("select free_github_hold, included_milli, unverified_admitted_at from cloud_accounts where user_id = 'user_burst_3'")).toEqual({ free_github_hold: "no_github", included_milli: 0, unverified_admitted_at: null });
+
+    // Even 8 days later after `pruneSignupIps` deletes `cloud_signup_ips`, durable `cloud_signup_burst_holds` keeps burst accounts held on settle!
+    await sendSignupWebhook("user_burst_4", "u4@normaldomain.test", "2001:db8:cafe:1::4", clock + 4_000);
+    await pruneSignupIps(harness.env, clock + 8 * DAY);
+    expect(harness.rows("select * from cloud_signup_ips")).toEqual([]);
+    seedAccount(harness, "user_burst_4", { plan: "free", unverified_admitted_at: null, included_milli: 500_000 });
+    const accountRes = await harness.send("user_burst_4", "GET", "/cloud/account", undefined, { "cf-connecting-ip": "198.51.100.88" });
+    expect(accountRes.status).toBe(200);
+    expect(harness.row("select free_github_hold, included_milli from cloud_accounts where user_id = 'user_burst_4'")).toEqual({ free_github_hold: "no_github", included_milli: 0 });
   });
 });

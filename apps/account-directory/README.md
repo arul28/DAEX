@@ -1107,9 +1107,15 @@ Reopening clears missing and young GitHub holds on the next check.
   - `POST /cloud/owner/block {userId, reason}` sets each computer to the
     provider's `deny-all` network policy, stops it, deletes its timed wakes,
     cancels the subscription at once (`prorate=false`, `invoice_now=false`),
-    and lists its GitHub id and cards. `{githubUserId}` or `{cardFingerprint}`
-    blocks an identity alone. It is safe to repeat.
-  - `POST /cloud/owner/unblock` with the same keys gives back `allow-all`; the
+    and lists its GitHub id and cards. `{githubUserId}`, `{cardFingerprint}`,
+    or `{emailDomain}` blocks an identity or email domain alone (`blocked_email_domains`
+    in `cloud_settings`, defaulting to `["dzapi.top"]`; sign-ups or email updates
+    from blocked domains or subdomains are auto-blocked by account without
+    auto-banning shared IPs or forcing per-request Clerk lookups, cancel any
+    active Stripe subscription on update, and skip welcome emails, promo codes,
+    and Gravity conversion reporting). It is safe to repeat.
+  - `POST /cloud/owner/unblock` with the same keys gives back `allow-all` (or
+    removes an `{emailDomain}` from `blocked_email_domains`); the
     computers stay stopped. An identity unblock never unblocks an account.
   - The minute tick stops any running computer of a blocked account and sets
     `deny-all` again where it didn't land (`network_denied_at`; stopped ones
@@ -1202,10 +1208,17 @@ Reopening clears missing and young GitHub holds on the next check.
   `cloud_owner_alerts` keys each event, so one event sends one email (a failed
   send gives the key back). Each names the account, plan, ages, GitHub login,
   reason, counts and the `curl` that blocks it. The alerts:
-  - a sign-up burst from one hashed IP (`SIGNUP_BURST_PER_IP_HOUR`, on each
-    Clerk `user.created`; an account DAEX's one-step GitHub sign-in made is
-    counted when its browser takes the sign-in, since Clerk saw only this
-    Worker's address)
+  - a sign-up burst from one hashed IP/prefix (`SIGNUP_BURST_HOLD_COUNT` = 3 in
+    15 minutes or `SIGNUP_BURST_PER_IP_HOUR` = 5 in an hour, normalized to IPv4
+    or IPv6 `/64` on each Clerk `user.created`; an account DAEX's one-step GitHub
+    sign-in made is counted when its browser takes the sign-in, since Clerk saw
+    only this Worker's address). Reaching either threshold durably flags the
+    accounts (`cloud_signup_burst_holds`, migration `0175`) and automatically
+    locks unverified Free accounts in the burst (`free_github_hold = 'no_github'`,
+    `included_milli = 0`, stripping DAEX Free Models and free credits until they
+    connect a 30+ day GitHub account; verified, card-unlocked, exempt, and paid
+    accounts stay untouched); reaching 5 in an hour also sends the owner alert
+    email (at most once per hour per address)
   - free use at 50%, 80% and 100% of the cap (once each a month per cap value)
   - DAEX's own model key past its daily warning, and at its hard daily cap
   - a card used again for a free unlock
