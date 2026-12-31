@@ -3,7 +3,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   AA_CODING_AGENTS_URL,
   AA_LEADERBOARD_URL,
-  AA_MEDIA_URLS,
   AA_MODELS_URL,
   handleModelRegistryRequest,
   MIN_AA_MODELS,
@@ -34,15 +33,9 @@ const MODELS_PAGE = fixture("aa-models-page.html");
 const AGENTS_PAGE = fixture("aa-coding-agents-page.html");
 const MODELS_DEV = fixture("models-dev.json");
 const LEADERBOARD_PAGE = fixture("aa-leaderboard-page.html");
-const MEDIA_PAGES = {
-  "text-to-speech": fixture("aa-text-to-speech-page.html"),
-  "speech-to-text": fixture("aa-speech-to-text-page.html"),
-  "speech-to-speech": fixture("aa-speech-to-speech-page.html"),
-};
 /** Rows the leaderboard fixture lists that no synthetic record page carries. */
 const LEADERBOARD_ONLY = 7;
-/** Leaderboard, records, agents, three speech leaderboards, models.dev. */
-const REFRESH_FETCHES = 7;
+const REFRESH_URLS = [AA_LEADERBOARD_URL, AA_MODELS_URL, AA_CODING_AGENTS_URL, MODELS_DEV_URL];
 
 const NOW = Date.UTC(2026, 8, 29, 12, 0, 0);
 const HOUR_MS = 3_600_000;
@@ -251,9 +244,6 @@ function sources(overrides: Partial<Record<"models" | "leaderboard" | "agents" |
     [AA_CODING_AGENTS_URL]: overrides.agents ?? AGENTS_PAGE,
     [MODELS_DEV_URL]: overrides.modelsDev ?? MODELS_DEV,
     [AA_LEADERBOARD_URL]: overrides.leaderboard ?? LEADERBOARD_PAGE,
-    [AA_MEDIA_URLS["text-to-speech"]]: MEDIA_PAGES["text-to-speech"],
-    [AA_MEDIA_URLS["speech-to-text"]]: MEDIA_PAGES["speech-to-text"],
-    [AA_MEDIA_URLS["speech-to-speech"]]: MEDIA_PAGES["speech-to-speech"],
   };
   const calls: string[] = [];
   const fetchImpl = (async (input: RequestInfo | URL) => {
@@ -291,8 +281,8 @@ describe("refreshModelRegistry", () => {
     expect(snapshot.sources).toEqual({
       artificialAnalysis: { fetchedAt: new Date(NOW).toISOString(), ok: true },
       modelsDev: { fetchedAt: new Date(NOW).toISOString(), ok: true },
-      media: { fetchedAt: new Date(NOW).toISOString(), ok: true },
     });
+    expect(snapshot.media).toEqual([]);
     expect(Object.keys(snapshot.prices).sort()).toEqual(["anthropic", "openai"]);
   });
 
@@ -375,7 +365,7 @@ describe("runModelRegistryCron", () => {
     const env = makeEnv();
     const first = sources();
     expect(await runModelRegistryCron(env, { now: () => NOW, fetchImpl: first.fetchImpl })).toMatchObject({ ran: true });
-    expect(first.calls).toHaveLength(REFRESH_FETCHES);
+    expect(first.calls.sort()).toEqual([...REFRESH_URLS].sort());
 
     const early = sources();
     expect(await runModelRegistryCron(env, { now: () => NOW + 23 * HOUR_MS, fetchImpl: early.fetchImpl }))
@@ -402,7 +392,7 @@ describe("runModelRegistryCron", () => {
     }
     // Each one stores the other sources' data, but only the wait ends the next.
     expect(ran).toEqual([1, 11, 31]);
-    expect(down.calls).toHaveLength(3 * REFRESH_FETCHES);
+    expect(down.calls).toHaveLength(3 * REFRESH_URLS.length);
 
     const up = (minute: number) => runModelRegistryCron(env, { now: () => NOW + minute * 60_000, fetchImpl: sources().fetchImpl });
     expect(await up(71)).toMatchObject({ ran: true, result: { stored: true } });
@@ -419,7 +409,7 @@ describe("runModelRegistryCron", () => {
     ]);
     expect(results.filter((result) => result.ran)).toHaveLength(1);
     expect(results).toContainEqual({ ran: false, reason: "claimed" });
-    expect(shared.calls).toHaveLength(REFRESH_FETCHES);
+    expect(shared.calls).toHaveLength(REFRESH_URLS.length);
     expect(env.DB.modelRegistrySnapshots).toHaveLength(1);
   });
 

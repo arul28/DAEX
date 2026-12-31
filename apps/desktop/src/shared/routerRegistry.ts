@@ -4,9 +4,8 @@
  *
  * A Worker cron rebuilds one snapshot a day from public sources:
  * - Artificial Analysis (artificialanalysis.ai): quality, speed, and price for
- *   each model and effort level with every per-eval score it publishes, the
- *   Coding Agent Index (harness × model), and the speech leaderboards.
- * - models.dev: per-token prices for each channel ADE bills through.
+ *   each model and effort level, plus the Coding Agent Index (harness × model).
+ * - models.dev: channel prices and Cloud model listings for OpenCode and Copilot.
  *
  * ADE's router reads the snapshot to rate every route (harness × model ×
  * effort) it can run. The route is only offered to signed-in ADE accounts: the
@@ -147,56 +146,6 @@ export const MODEL_REGISTRY_EVALS = {
   opennessIndex: "AA Openness Index, 0 to 100",
 } as const;
 
-export type ModelRegistryMediaKind = "text-to-speech" | "speech-to-text" | "speech-to-speech";
-
-/**
- * One row of an Artificial Analysis speech leaderboard: a speech model as one
- * host serves it. Speech models are mostly not LLMs, so a row stands on its
- * own; `modelSlug` links it to an LLM variant only when the names match
- * exactly.
- */
-export type ModelRegistryMediaRow = {
-  kind: ModelRegistryMediaKind;
-  /** Artificial Analysis's id for the host + model pair. */
-  id: string;
-  model: string;
-  host: string | null;
-  releaseDate: string | null;
-  openWeights: boolean | null;
-  /** The LLM variant whose name or short name is exactly `model`; null otherwise. */
-  modelSlug: string | null;
-  /** By the keys in `MODEL_REGISTRY_MEDIA_SCORES` for the row's kind. Absent when unmeasured. */
-  scores: Record<string, number>;
-};
-
-/** The keys of `ModelRegistryMediaRow.scores` for each kind, with units. */
-export const MODEL_REGISTRY_MEDIA_SCORES = {
-  "text-to-speech": {
-    qualityElo: "Speech Arena quality, Elo",
-    pricePer1mCharacters: "USD per million characters",
-    charactersPerSecond: "median characters generated per second",
-    generationSeconds: "median seconds to generate the benchmark passage",
-  },
-  "speech-to-text": {
-    werIndex: "AA-WER index, word error rate, lower is better",
-    aaSttWer: "AA-STT dataset word error rate, lower is better",
-    voxPopuliWer: "VoxPopuli word error rate, lower is better",
-    earnings22Wer: "Earnings-22 word error rate, lower is better",
-    pricePer1kMinutes: "USD per 1,000 minutes of audio",
-    speedFactor: "median seconds of audio transcribed per second",
-  },
-  "speech-to-speech": {
-    qualityIndex: "Speech-to-speech quality index, 0 to 100",
-    bigBenchAudio: "Big Bench Audio (reasoning over speech), fraction",
-    fullDuplexBench: "Full-Duplex-Bench (turn taking, interruptions), fraction",
-    tauVoice: "τ-Voice (voice agent tasks), fraction",
-    timeToFirstAudioSeconds: "seconds to the first audio",
-    costPerHourInputAudio: "USD per hour of input audio, measured",
-    pricePerHourInput: "USD per hour of input audio, list",
-    pricePerHourOutput: "USD per hour of output audio, list",
-  },
-} as const;
-
 /** One Coding Agent Index row: a harness running a model (or a model pair). */
 export type ModelRegistryAgentRow = {
   id: string;
@@ -238,13 +187,13 @@ export type ModelRegistrySnapshot = {
   sources: {
     artificialAnalysis: ModelRegistrySourceStatus;
     modelsDev: ModelRegistrySourceStatus;
-    /** The speech leaderboards; absent before 2026-10-20. */
+    /** Legacy source status in cached v1 snapshots only. */
     media?: ModelRegistrySourceStatus;
   };
   models: ModelRegistryModel[];
   agents: ModelRegistryAgentRow[];
-  /** Speech leaderboard rows; absent before 2026-10-20. */
-  media?: ModelRegistryMediaRow[];
+  /** Legacy v1 field. New snapshots write an empty array. */
+  media?: unknown[];
   /**
    * Per-token prices by channel, then by the channel's own model id. Channels:
    * `anthropic`, `openai`, `opencode` (OpenCode Zen), `opencode-go`,

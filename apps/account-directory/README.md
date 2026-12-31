@@ -363,31 +363,28 @@ app and this Worker both import. It names each field and its units.
 - `agents`: every Coding Agent Index row (harness × model). `modelSlug` names
   a variant only on an exact name match or the row's `hostModelSlug`; pairs
   and unknown names are `null`, never guessed.
-- `media`: the three speech leaderboards, scores in
-  `MODEL_REGISTRY_MEDIA_SCORES`. `modelSlug` names an LLM only on an exact
-  name match.
+- `media` remains an empty array for older clients. New snapshots drop
+  cached speech scores and their optional source status.
 - `prices`: models.dev per-token prices for each channel in
   `MODEL_REGISTRY_PRICE_CHANNELS`, with context tiers. It keeps the models a
   channel stopped selling.
-- `listings`: the models OpenCode Go and OpenCode Zen sell now, with their
-  names and effort levels. A `deprecated` or `alpha` model is not in it, as a
-  running OpenCode does not list it; a `beta` one is. A channel with no live
-  model is there and empty. `GET /cloud/models` reads this.
-- `sources`: per source (`artificialAnalysis`, `modelsDev`, `media`), the
-  last read and whether it worked.
+- `listings` gives `GET /cloud/models` model names and effort levels for
+  OpenCode Go, OpenCode Zen and GitHub Copilot. It excludes deprecated and
+  alpha models and includes beta models. An empty channel clears its list.
+- `sources` records the last read and outcome for Artificial Analysis and
+  models.dev.
 
 **Rules:**
 
 - **Compatibility.** Every field past the first schema is optional, and
   `schemaVersion` stays 1. Bump `MODEL_REGISTRY_SCHEMA_VERSION` only for a
   change an older desktop would misread: it refuses any other version.
-- **Sources.** Artificial Analysis has no API. A refresh reads
-  `/leaderboards/models`, one model page, `/agents/coding-agents` and the three
-  speech leaderboards (six fetches), with the user agent
-  `DAEX model registry (+https://daex.dev)`. A leaderboard row's effort
-  comes from the previous snapshot's slug, else the name, else none. Prices
-  come from `https://models.dev/api.json`. Anything that shows the data
-  carries `MODEL_REGISTRY_AA_ATTRIBUTION`.
+- **Sources.** The Worker reads up to three Artificial Analysis pages per
+  refresh with the user agent `DAEX model registry (+https://daex.dev)`.
+  It gets variants and families from `/leaderboards/models`, detailed profiles
+  from one model page and harness scores from `/agents/coding-agents`. It
+  reads prices and Cloud listings from `https://models.dev/api.json`.
+  Displays of benchmark data carry `MODEL_REGISTRY_AA_ATTRIBUTION`.
 - **Terms.** Artificial Analysis terms restrict automated collection; the
   owner accepted this risk. Set `MODEL_REGISTRY_REFRESH=0` to stop collection
   at once. Serving continues from stored snapshots.
@@ -398,12 +395,14 @@ app and this Worker both import. It names each field and its units.
   per failure up to 24 hours (`failures`).
 - **Failure isolation.** A source that fails (HTTP error, fewer than 100
   variants, no agent rows, bad JSON, no channel) keeps its previous data with
-  `ok: false` and the reason. The model page, the agents page and each speech
-  leaderboard fail apart. Nothing is stored when both Artificial Analysis and
-  models.dev fail. Each refresh logs `model_registry_refresh` with counts; a
-  parser break shows as `artificialAnalysisError` or `mediaError`. A partial
-  refresh counts as the day's refresh.
-- **Size.** A snapshot is under 1 MB; the Worker refuses one over 1.9 MB
+  `ok: false` and the reason. If the agent page fails, the new model data
+  still applies. With no previous model data, the first snapshot requires
+  enough Artificial Analysis variants. Later refreshes can update prices and
+  listings even when those pages fail. If both sources fail, nothing is
+  stored. The `model_registry_refresh` log includes counts and any
+  `artificialAnalysisError` or `modelsDevError`. A partial refresh counts
+  as the day's refresh.
+- **Size.** The Worker refuses snapshots over 1.9 MB
   (D1's row cap is 2 MB). Seven are kept. `limits.cpu_ms` stays unset.
 - **Migration** `0013_model_registry.sql`. Until the first refresh (at most a
   minute after a deploy with `MODEL_REGISTRY_REFRESH` on), the route answers
