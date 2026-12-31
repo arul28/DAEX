@@ -1072,7 +1072,14 @@ export async function noteFreeModelLaunch(env: GravityEnv, userId: string, reque
  */
 async function claimLaunchViewer(env: GravityEnv, userId: string, chatId: string, now: number): Promise<boolean> {
   const launch = await env.DB.prepare(`
-    select chat_id from cloud_free_model_viewers where user_id = ? and chat_id glob 'launch:*' and seen_at >= ? order by seen_at desc limit 1
+    select v.chat_id from cloud_free_model_viewers v
+    where v.user_id = ? and v.chat_id glob 'launch:*' and v.seen_at >= ?
+      and exists (
+        select 1 from cloud_launches l
+        where l.user_id = v.user_id and l.launch_id = substr(v.chat_id, 8)
+          and l.instance_id is not null and l.state not in ('draft', 'failed', 'cancelled')
+      )
+    order by v.seen_at desc limit 1
   `).bind(userId, now - LAUNCH_CLAIM_MS).first<{ chat_id: string }>();
   if (!launch) return false;
   // From the claim on, the usual windows run: the chat's own reports keep it watched.

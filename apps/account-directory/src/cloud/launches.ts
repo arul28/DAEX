@@ -1880,6 +1880,18 @@ export async function startServerLaunch(
   // (`adProof.ts`), under the launch id or the saved chat or CLI's own id on continuation.
   // The app's later `/sent` of the same message is a repeat.
   const person = !parsed.madeBy || parsed.madeBy.kind === "person";
+  // A person's chat on a DAEX Free Model: record the launching device's stand-in viewer once
+  // the launch has passed validation and claimed its `cloud_launches` row (before `createAt`, so
+  // timed-out starts adopted later by cron or polling still preserve the launching device's IP/UA).
+  // `claimLaunchViewer` and `freeModelAdGate` only honor it once `instance_id` is linked, and any
+  // refused/cancelled/failed create deletes it below.
+  const launchViewerChatId = `launch:${launchId}`;
+  const isPersonFreeModelChat = Boolean(parsed.chat && isAdeFreeModelId(parsed.chat.modelId) && person && options.request);
+  if (isPersonFreeModelChat && options.request) {
+    await noteFreeModelLaunch(env, userId, options.request, launchId, now).catch((error: unknown) => {
+      reportCloudFailure("cloud.free_models.launch_note_failed", { message: error instanceof Error ? error.message : "unknown" });
+    });
+  }
   let adProof: FirstMessageProof | undefined;
   if (opening && person && options.request && (opening.prompt.trim() || opening.attachments?.length)) {
     // A continuation moves to a new computer. Check the saved kind across
@@ -2039,19 +2051,26 @@ export async function startServerLaunch(
     // sent again once the reason is gone. A create still in flight keeps it.
     if (outcome.kind === "refused") {
       // One batch, messages first: they go only while the launch is still this unmade start.
+      const dropLaunchViewer = isPersonFreeModelChat
+        ? [env.DB.prepare("delete from cloud_free_model_viewers where user_id = ? and chat_id = ?").bind(userId, launchViewerChatId)]
+        : [];
       if (existing?.state === "draft") {
         // Its first message goes too; the next start writes its own.
         await env.DB.batch([
           refusedStartMessagesStatement(env, launchId, "first"),
           env.DB.prepare("update cloud_launches set state = 'draft', expires_at = ?, updated_at = ? where launch_id = ? and state = 'making' and instance_id is null")
             .bind(existing.expires_at, now, launchId),
+          ...dropLaunchViewer,
         ]);
       } else if (!options.retry || !existing) {
         // Its messages go with it; the same start sent again writes them again.
         await env.DB.batch([
           refusedStartMessagesStatement(env, launchId, "all"),
           env.DB.prepare("delete from cloud_launches where launch_id = ? and state = 'making' and instance_id is null").bind(launchId),
+          ...dropLaunchViewer,
         ]);
+      } else if (dropLaunchViewer.length) {
+        await env.DB.batch(dropLaunchViewer);
       }
     }
     return createAnswerOf(outcome);
@@ -2059,11 +2078,9 @@ export async function startServerLaunch(
   const after = (await readLaunch(env, launchId))!;
   // A cancel landed while the computer was being made: it goes now.
   if (after.state === "cancelled" && after.instance_id) await deleteLaunchComputer(env, deps.provider, after, deps.now, CANCEL_DELETE, { owe: true });
-  // A person's chat on a DAEX Free Model: only record the stand-in launch viewer after the launch
-  // passed all validation, rate/network/GitHub gates, and created (or replayed) its cloud computer.
-  if (after.state !== "cancelled" && after.state !== "failed" && parsed.chat && isAdeFreeModelId(parsed.chat.modelId) && person && options.request) {
-    await noteFreeModelLaunch(env, userId, options.request, launchId, now).catch((error: unknown) => {
-      reportCloudFailure("cloud.free_models.launch_note_failed", { message: error instanceof Error ? error.message : "unknown" });
+  if (isPersonFreeModelChat && (after.state === "cancelled" || after.state === "failed")) {
+    await env.DB.prepare("delete from cloud_free_model_viewers where user_id = ? and chat_id = ?").bind(userId, launchViewerChatId).run().catch((error: unknown) => {
+      reportCloudFailure("cloud.free_models.launch_note_cleanup_failed", { message: error instanceof Error ? error.message : "unknown" });
     });
   }
   // `createMs`: the provider's create alone (Lane 5's per-repository snapshots measure against it); `msSinceStart`: since the launch began.
@@ -3923,14 +3940,6 @@ export async function routeLaunches(request: Request, path: string, env: CloudEn
           await linkAdoptedLaunchStatement(env, current.launch_id, adoptedInstance, deps.now).run();
         }
         current = (await ownLaunch(env, userId, launchId)) ?? current;
-        if (adoptedInstance && current.state !== "cancelled" && current.state !== "failed") {
-          const adoptedReq = parseJsonColumn<CloudServerLaunchRequest | null>(current.request_json, null, { launchId: current.launch_id, column: "request_json" });
-          if (adoptedReq?.chat && isAdeFreeModelId(adoptedReq.chat.modelId) && (!adoptedReq.madeBy || adoptedReq.madeBy.kind === "person")) {
-            await noteFreeModelLaunch(env as Parameters<typeof noteFreeModelLaunch>[0], userId, request, current.launch_id, deps.now).catch((error: unknown) => {
-              reportCloudFailure("cloud.free_models.launch_note_failed", { message: error instanceof Error ? error.message : "unknown" });
-            });
-          }
-        }
       }
       const record = recordOf(current, deps.now);
       if (record.request && url.searchParams.get(CLOUD_CONNECTION_FEATURE) !== "1"
