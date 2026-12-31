@@ -1215,8 +1215,8 @@ export function createFederatedWebAdapter({
     async accountAdd(origin: string) {
       return await accountClient.addAccountProject(origin);
     },
-    async accountRemove(projectId: string) {
-      return await accountClient.removeAccountProject(projectId);
+    async accountRemove(projectId: string, confirmHostedDeletion = false) {
+      return await accountClient.removeAccountProject(projectId, confirmHostedDeletion);
     },
     // A connected machine read a changed list from the account: read it too.
     onAccountListChanged(cb: () => void) {

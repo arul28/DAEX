@@ -278,6 +278,7 @@ export async function forgetDeletedAccountComputers(env: Pick<CloudEnv, "DB">, u
     // grant of a user it deletes, so they go without a revoke call.
     env.DB.prepare("delete from forgotten_machines where user_id = ?").bind(userId),
     env.DB.prepare("delete from machine_grants where user_id = ?").bind(userId),
+    env.DB.prepare("delete from clerk_session_checks where user_id = ?").bind(userId),
     env.DB.prepare("delete from cloud_jobs where user_id = ?").bind(userId),
     env.DB.prepare("delete from jev_bonus_days where user_id = ?").bind(userId),
     ...voiceAccountDeletionStatements(env.DB, userId),
