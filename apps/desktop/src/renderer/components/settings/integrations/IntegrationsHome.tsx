@@ -44,6 +44,8 @@ import { SolidLogo } from "../providers/ProviderHero";
 import { useMcpSignIn } from "../mcp/mcpSignIn";
 import type { McpRegistryApi } from "../mcp/useMcpRegistry";
 import { mcpCatalogueBrand } from "../mcp/mcpCatalogueBrand";
+import { MCP_CHATS_PICK_UP } from "../mcp/mcpChatsPickUp";
+import { McpRegistryUnavailableBanner } from "../mcp/McpRegistryUnavailableBanner";
 import { McpServerDialog } from "../mcp/McpServerDialog";
 import { showToast } from "../../app/toast/toastStore";
 import { requirePin } from "../../../state/repositoryScope";
@@ -659,6 +661,9 @@ export function IntegrationsHome({
         ))
       )}
 
+      {/* Beside the button it explains: "Add a custom connector" is off until the registry answers. */}
+      {!isWeb ? <McpRegistryUnavailableBanner registry={registry} /> : null}
+
       {!isWeb ? (
         <div className="ade-ca-footer">
           {registry.found.length > 0 ? (
@@ -671,7 +676,8 @@ export function IntegrationsHome({
               <DownloadSimple size={14} weight="bold" />
               Import {registry.found.length} from your other tools
             </button>
-          ) : servers.length > 0 ? (
+          ) : null}
+          {servers.length > 0 ? (
             <button
               type="button"
               className="ade-ca-footer-btn"
@@ -706,7 +712,7 @@ export function IntegrationsHome({
           onSave={async (server, secrets, choice) => {
             const error = await registry.saveServer(server, secrets, "create", { choice });
             if (error) return error;
-            showToast({ tone: "success", title: `Added ${server.name}`, message: "New chats get it within the scope you chose." });
+            showToast({ tone: "success", title: `Added ${server.name}`, message: MCP_CHATS_PICK_UP });
             setAddingOwn(false);
             return null;
           }}

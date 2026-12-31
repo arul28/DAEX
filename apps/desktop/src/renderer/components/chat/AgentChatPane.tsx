@@ -31844,7 +31844,7 @@ function AgentChatPaneContent({
       onDismiss={() => compactFirst.setChoice({ sessionId: selectedSessionId, value: false, dismissed: true })}
     />
   ) : null;
-  // A registry server this chat's running agent did not start with.
+  // Sign-in prompts for this chat’s integrations.
   const mcpRefreshChip = composerSessionId && !parallelChatMode ? (
     <McpRefreshChip
       sessionId={composerSessionId}

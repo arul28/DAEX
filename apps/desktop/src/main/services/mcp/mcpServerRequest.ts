@@ -83,14 +83,14 @@ import type { createMcpRegistryService, McpRegistryVault } from "./mcpRegistrySe
 import type { ProviderMcpScan } from "./mcpProviderConfigScan";
 
 /** What the agent is told once the server is out. */
-const MCP_SERVER_REMOVED_NEXT = "Removed from the person's account. This chat still has its tools until the person presses Refresh chat; ask them to.";
+const MCP_SERVER_REMOVED_NEXT = "Removed from the person's account. This chat drops its tools before the next idle turn.";
 
 const MCP_SERVER_REMOVE_QUESTION_ID = "mcp_server_remove";
 const MCP_SERVER_REMOVE_VALUE = "remove";
 const MCP_SERVER_KEEP_VALUE = "keep";
 
 /** What the agent is told once the server is in. */
-const MCP_SERVER_ADDED_NEXT = "Added. Ask the person to press Refresh chat to load its tools.";
+const MCP_SERVER_ADDED_NEXT = "Added. This chat loads the tools on the next idle turn. If the person needs them now, check mcp_registry.chatStatus.";
 
 /** The account settings calls this module makes. A runtime's `accountSettingsStore` satisfies it. */
 export type McpRegistrySettingsStore = {

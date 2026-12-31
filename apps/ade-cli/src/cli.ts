@@ -6390,8 +6390,8 @@ ${ASC_HELP}`,
 
   When to ask: if the person named the server ("add the GitHub MCP"), raise
   the card at once. If it was your own idea, ask in words first and raise the
-  card only after they say yes. Your own chat picks up an added or removed
-  server only after the person presses Refresh chat; ask them to.
+  card only after they say yes. Chats pick up changes on the next idle turn.
+  Running provider terminals need to be relaunched.
 `,
   linear: `${ADE_BANNER}
   Linear workflows

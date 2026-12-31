@@ -48,7 +48,7 @@ changes or check whether a connection works on a particular computer.
   names and URLs only).
 - `main/services/mcp/mcpLaunchRecord.ts`: what a chat's runtime was started
   with per registry server (target and credential fingerprint, the names the
-  provider runs it under), for the "Refresh chat" and "needs sign-in" chips.
+  provider runs it under), for refresh and sign-in checks.
 - `main/services/shared/esmWithCjsFallback.ts`: loads the MCP SDK in packaged
   Electron (ESM `import()`, falling back to the bundle's own `require`, which
   in a fast-update layer is the boot shim's locked require; never a require
@@ -96,8 +96,8 @@ changes or check whether a connection works on a particular computer.
   returns `409` without applying either edit. Older relays allow reading
   settings. The phone waits for relay support before writing them.
   Vault changes remain separate and narrow computer access before widening it.
-- `renderer/components/chat/McpRefreshChip.tsx`: the chat's "Refresh chat"
-  and "<server> needs sign-in · Sign in" chips.
+- `renderer/components/chat/McpRefreshChip.tsx` shows sign-in and CLI availability.
+  `RefreshChatButton.tsx` handles the inline **Refresh chat** action.
 
 ## The data
 
@@ -274,8 +274,7 @@ the chat's machine and write the account-wide list (`mcpServerRequest.ts`).
   another machine replaced the server under that name meanwhile, nothing is
   removed.
 
-The chat gets the change with its next message (see below), or at once when
-the person presses **Refresh chat**.
+The chat loads changes on the next idle turn (see below).
 
 ## Browser sign-in
 
@@ -376,11 +375,16 @@ the conversation (`refreshIntegrationsBeforeTurn`). Nothing polls, and a new
 integration wakes no idle chat. It is the same for every provider's chats, and
 for scouts and personal chats (their one server is `daex-apps`). A provider's
 own CLI in a terminal, and a cloud run of Cursor or Devin, keep the list they
-started with. Until that message, the chat shows **New integration added ·
-Refresh chat**, **Integration changed · Refresh chat**, or **Integration
-removed · Refresh chat** (`McpRefreshChip.tsx`, from `mcp_registry.chatStatus`
-on the chat's machine); pressing it restarts the agent session now and keeps
-the conversation. Its X hides it for this chat until the list changes again.
+started with.
+
+When a requested tool is missing, the agent can check `mcp_registry.chatStatus`.
+For a pending change, a standalone final line of `[[refresh-chat]]` in an
+assistant reply offers **Refresh chat** on desktop, web and iPhone. The button
+uses the viewing chat’s own machine and session. Its `chat.refreshIntegrations`
+action rechecks the current list and releases only a stale, idle runtime.
+The conversation stays intact. No message is sent and no model turn starts.
+The next message loads the updated tools. Sign-in prompts remain separate.
+
 Silent OAuth token renewals keep the launch's stable `signInKey` (`signedInAt ?? clientId`)
 without triggering a change, expired/withheld OAuth servers stay in `needsSignIn`
 rather than `removed`, and `composio-active.json` uses atomic writes plus a

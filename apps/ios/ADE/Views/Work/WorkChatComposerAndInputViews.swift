@@ -2099,10 +2099,14 @@ struct WorkStructuredQuestionCard: View {
     return q.acceptsText && !freeform.isEmpty
   }
 
+  private func needsAnswer(_ q: WorkPendingQuestion) -> Bool {
+    !q.canStayEmpty && !isQuestionAnswered(q)
+  }
+
   /// The first question without an answer, once the person is on the last one.
   private var skippedPage: Int? {
     guard isPaged, currentPage == question.questions.count - 1 else { return nil }
-    return question.questions.firstIndex { !isQuestionAnswered($0) && $0.questionId != activeQuestion.questionId }
+    return question.questions.firstIndex { needsAnswer($0) && $0.questionId != activeQuestion.questionId }
   }
 
   private func show(_ page: Int) {
@@ -2221,7 +2225,7 @@ struct WorkStructuredQuestionCard: View {
         .accessibilityLabel("Next question")
       } else if let skippedPage {
         // Short, so the row stays one row.
-        let left = question.questions.filter { !isQuestionAnswered($0) }.count
+        let left = question.questions.filter(needsAnswer).count
         Button("\(left) left") { show(skippedPage) }
           .buttonStyle(WorkPromptButtonStyle(kind: .primary, wide: wide))
           .disabled(busy)
@@ -2287,7 +2291,8 @@ struct WorkStructuredQuestionCard: View {
       sharedFreeform: isPaged ? "" : (freeformByQuestion[question.questionId] ?? ""),
       isPaged: isPaged
     )
-    guard payload.answers.count == questions.count || (!isPaged && payload.sharedFreeform != nil) else { return nil }
+    let complete = questions.allSatisfy { $0.canStayEmpty || payload.answers[$0.questionId] != nil }
+    guard (complete && !payload.answers.isEmpty) || (!isPaged && payload.sharedFreeform != nil) else { return nil }
     return payload
   }
 

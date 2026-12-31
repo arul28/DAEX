@@ -12432,6 +12432,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         editSteer: undefined, cancelDispatchedSteer: { cancelled: false },
         interrupt: { mode: "stop_and_clear", cancelledQueuedCount: 0 }, stopTask: { sessionId: "", taskId: "", stopped: false },
         backgroundCommand: { sessionId: "", itemId: "", moved: false },
+        refreshIntegrations: { refreshed: false },
         restartSession: { sessionId: "", restarted: true, stoppedTurn: false, backgroundJobsStopped: 0 },
         restoreCancelledQueue: { restored: false, restoredCount: 0 }, approve: undefined, dismissPendingInput: undefined,
         launchDefaults: null, models: [], archive: undefined, unarchive: undefined, delete: undefined,

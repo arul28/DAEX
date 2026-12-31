@@ -25,9 +25,11 @@ import { SolidLogo } from "../providers/ProviderHero";
 import { mcpCatalogueBrand } from "../mcp/mcpCatalogueBrand";
 import { McpAccountSetup } from "../mcp/McpAccountSetup";
 import { McpAccessEditor } from "../mcp/McpConnectionAccess";
+import { McpRegistryUnavailableBanner } from "../mcp/McpRegistryUnavailableBanner";
 import { McpServerDialog } from "../mcp/McpServerDialog";
 import { useMcpSignIn } from "../mcp/mcpSignIn";
 import { launchScopeFromContext, type McpRegistryApi } from "../mcp/useMcpRegistry";
+import { MCP_CHATS_PICK_UP } from "../mcp/mcpChatsPickUp";
 import { mcpServerStatus, mcpAccountStatus, mcpStatusWantsSignIn } from "../mcp/mcpServerStatus";
 import type { IntegrationScopesState } from "./useIntegrationScopes";
 import "./integrationPage.css";
@@ -50,7 +52,8 @@ function VendorAccountCard({
   scopes: IntegrationScopesState;
   isWeb: boolean;
 }) {
-  const [label, setLabel] = useState(server.label || (server.name === entry.id ? entry.name : server.name));
+  const shownLabel = server.label || (server.name === entry.id ? entry.name : server.name);
+  const [label, setLabel] = useState(shownLabel);
   const [busy, setBusy] = useState(false);
   const [editingAccess, setEditingAccess] = useState(false);
   const [editing, setEditing] = useState<McpRegistryServer | null>(null);
@@ -58,8 +61,8 @@ function VendorAccountCard({
   const signingIn = signingInName === server.name;
 
   useEffect(() => {
-    setLabel(server.label || (server.name === entry.id ? entry.name : server.name));
-  }, [entry.id, entry.name, server.label, server.name]);
+    setLabel(shownLabel);
+  }, [shownLabel]);
 
   const state = mcpRegistryState(server, registry.off, launchScopeFromContext(registry.context));
 
@@ -79,6 +82,7 @@ function VendorAccountCard({
       const err = await registry.saveServer(next, [], "edit", { original: server });
       if (err) {
         showToast({ tone: "error", title: `Couldn't update ${entry.name}`, message: err });
+        setLabel(shownLabel);
       }
     } finally {
       setBusy(false);
@@ -87,8 +91,7 @@ function VendorAccountCard({
 
   const commitLabel = () => {
     const trimmed = label.trim();
-    const current = server.label || (server.name === entry.id ? entry.name : server.name);
-    if (!trimmed || trimmed === current) { setLabel(current); return; }
+    if (!trimmed || trimmed === shownLabel) { setLabel(shownLabel); return; }
     void savePatch({ label: trimmed });
   };
 
@@ -133,7 +136,7 @@ function VendorAccountCard({
                 size="sm"
                 variant="outline"
                 casing="sentence"
-                disabled={busy || signingIn}
+                disabled={busy || signingIn || registry.phase !== "ready"}
                 onClick={() => void signInWithToast(server)}
               >
                 {status.kind === "sign-in-expired" ? "Sign in again" : "Sign in"}
@@ -183,8 +186,10 @@ function VendorAccountCard({
           onClose={() => setEditing(null)}
           onSave={async (next, secrets) => {
             const err = await registry.saveServer(next, secrets, "edit", { original: editing });
-            if (!err) setEditing(null);
-            return err;
+            if (err) return err;
+            showToast({ tone: "success", title: `Saved ${next.label || next.name}`, message: MCP_CHATS_PICK_UP });
+            setEditing(null);
+            return null;
           }} />
       ) : null}
     </section>
@@ -249,9 +254,7 @@ export function VendorMcpAppPage({
         />
       ) : null}
 
-      {registry.message ? (
-        <Banner layout="inline" model={{ id: "vendor-load-error", tone: "warning", title: registry.message }} />
-      ) : null}
+      <McpRegistryUnavailableBanner registry={registry} />
       {registry.phase === "loading" && !accounts.length ? (
         <p role="status">Loading connections…</p>
       ) : accounts.length ? (

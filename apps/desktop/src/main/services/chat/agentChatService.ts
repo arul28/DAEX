@@ -16329,7 +16329,7 @@ export function createAgentChatService(args: {
    * runtime epoch they were read in. A teardown bumps the epoch, so the next
    * launch records afresh and a stale record reads as "nothing missing".
    * In memory only: a chat with no live runtime gets every server on its next
-   * launch anyway. Read by `mcpRegistryChatStatus` (the "Refresh chat" chip).
+   * launch anyway. Read by `mcpRegistryChatStatus` (the inline Refresh chat action).
    */
   const mcpRegistryLaunchedBySession = new WeakMap<ManagedChatSession, McpLaunchRecord>();
 
@@ -16604,29 +16604,37 @@ export function createAgentChatService(args: {
     return false;
   };
 
-  /**
-   * A message is about to start a turn in an idle chat whose agent runs an
-   * older list of integrations (or a silently-rotated OAuth token): its process
-   * ends here, so this turn starts one with the current list and resumes the
-   * conversation. Checked only when a turn starts, so a new integration wakes
-   * no idle chat. A chat with a turn, background jobs or an open question keeps
-   * its process; the composer's "Refresh chat" stays the manual way.
-   */
+  // Shared by automatic pre-turn refresh and the inline button. Check and
+  // release synchronously on the chat's host, even for an old or repeated tap.
+  // Never send a message, wake a model, or interrupt work to refresh tools.
+  const refreshIdleIntegrations = (managed: ManagedChatSession, manual: boolean): boolean => {
+    if (!managed.runtime) return false;
+    if (cursorSessionRunsInCloud(managed.session)) {
+      if (manual) throw new Error("Cursor Cloud keeps the integrations it started with.");
+      return false;
+    }
+    if (loginRestartBusy(managed) || totalBackgroundWork(runtimeBackgroundWork(managed.runtime)) > 0) {
+      if (manual) throw new Error("Wait for this chat to finish its work and any open questions, then try again.");
+      return false;
+    }
+    const { missing, removed } = mcpRegistryChatStatus(managed.session.id);
+    const credentialsRotated = !missing.length && !removed.length && hasRotatedMcpCredentials(managed);
+    if (!missing.length && !removed.length && !credentialsRotated) return false;
+    // A click must stay idle. Leave any cleanup note for the next user message.
+    teardownRuntime(managed, "restart", { suppressBackgroundLossWake: true });
+    logger.info("agent_chat.integrations_refreshed", {
+      sessionId: managed.session.id,
+      provider: managed.session.provider,
+      added: missing.length,
+      removed: removed.length,
+      ...(credentialsRotated ? { credentialsRotated: true } : {}),
+    });
+    return true;
+  };
+
   const refreshIntegrationsBeforeTurn = (managed: ManagedChatSession): void => {
-    if (!managed.runtime || cursorSessionRunsInCloud(managed.session)) return;
-    if (loginRestartBusy(managed) || totalBackgroundWork(runtimeBackgroundWork(managed.runtime)) > 0) return;
     try {
-      const { missing, removed } = mcpRegistryChatStatus(managed.session.id);
-      const credentialsRotated = !missing.length && !removed.length && hasRotatedMcpCredentials(managed);
-      if (!missing.length && !removed.length && !credentialsRotated) return;
-      teardownRuntime(managed, "restart", { backgroundLossTurnImminent: true });
-      logger.info("agent_chat.integrations_refreshed", {
-        sessionId: managed.session.id,
-        provider: managed.session.provider,
-        added: missing.length,
-        removed: removed.length,
-        ...(credentialsRotated ? { credentialsRotated: true } : {}),
-      });
+      refreshIdleIntegrations(managed, false);
     } catch (error) {
       // The turn runs on the list it has.
       logger.warn("agent_chat.integrations_refresh_failed", { sessionId: managed.session.id, error: getErrorMessage(error) });
@@ -42876,10 +42884,10 @@ export function createAgentChatService(args: {
       /** Overrides the cause derived from the reason when background work is lost. */
       backgroundLossCause?: BackgroundLossCause;
       /**
-       * A send is about to run a turn, which carries the loss note: report the
-       * loss without scheduling a wake that would race that send.
+       * Leave any loss note for the next turn. A wake would race a pending
+       * send or start a turn during a manual integration refresh.
        */
-      backgroundLossTurnImminent?: boolean;
+      suppressBackgroundLossWake?: boolean;
       /**
        * Codex: the process is already dead, found by a caller before its exit
        * event. Either way the turn it never finished ends as interrupted once,
@@ -43124,7 +43132,7 @@ export function createAgentChatService(args: {
       if (preserveProviderResumeState) persistChatState(managed);
       reportLostBackgroundWork(managed, lostBackgroundWork, {
         cause: lossCause,
-        waiting: waitingOnBackgroundWork && options?.backgroundLossTurnImminent !== true,
+        waiting: waitingOnBackgroundWork && options?.suppressBackgroundLossWake !== true,
       });
       cancelClaudeWarmup(managed, runtime, "teardown");
       try { runtime.query?.close(); } catch { /* ignore */ }
@@ -43285,7 +43293,7 @@ export function createAgentChatService(args: {
       rt.interrupted = true;
       endAcpBackgroundWork(managed, rt, {
         cause: lossCause,
-        waiting: !rt.busy && options?.backgroundLossTurnImminent !== true,
+        waiting: !rt.busy && options?.suppressBackgroundLossWake !== true,
       });
       // A shutdown keeps the queue (saved below), as Pi's does.
       if (openCodeReason !== "shutdown") cancelQueuedSteers(managed, rt, "interrupted");
@@ -94011,7 +94019,7 @@ export function createAgentChatService(args: {
         // Whatever was built while the route could not be resolved carries the
         // harness's own sign-in; it never serves a turn.
         if (managed.launchRouteFellBack && managed.runtime) {
-          teardownRuntime(managed, "restart", { backgroundLossTurnImminent: true });
+          teardownRuntime(managed, "restart", { suppressBackgroundLossWake: true });
         }
         managed.launchRouteFellBack = false;
         // A card's hidden answer writes no failed turn: its card stays open
@@ -94085,7 +94093,7 @@ export function createAgentChatService(args: {
     // profile; a fresh turn starts a new one (a steer above stays on it).
     if (managed.profileRestartPending && !runtimeMidTurn(managed) && managed.session.status !== "active") {
       managed.profileRestartPending = false;
-      if (managed.runtime) teardownRuntime(managed, "restart", { backgroundLossTurnImminent: true });
+      if (managed.runtime) teardownRuntime(managed, "restart", { suppressBackgroundLossWake: true });
     }
     // MCP servers queued mid-turn whose turn ended without a `done` (a
     // crashed or torn-down runtime) go in before this turn launches.
@@ -122977,6 +122985,10 @@ ${schedule.prompt}`
     },
     restartProviderRuntimesWhenIdle,
     countTurnsOfProvider,
+    refreshIntegrations: async ({ sessionId }: { sessionId: string }) => {
+      const managed = managedSessions.get(sessionId);
+      return { refreshed: !!managed && !managed.deleted && refreshIdleIntegrations(managed, true) };
+    },
     mcpRegistryChatStatus,
     waitFor: chatWaitRegistry.waitFor,
     ...eventWaitApi,

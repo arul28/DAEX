@@ -76,7 +76,8 @@ private struct SettingsMcpServersSection: View {
         }
       }
     ) {
-      if let error = store.errorMessage {
+      // A failed load draws its own notice below.
+      if store.phase == .ready, let error = store.errorMessage {
         ADESettingsNotice(message: error, actionTitle: "Retry", action: {
           Task { await store.load() }
         })
@@ -171,6 +172,7 @@ private struct SettingsMcpServersSection: View {
       Image(systemName: "magnifyingglass")
         .font(.system(size: 15))
         .foregroundStyle(ADEColor.textMuted)
+        .accessibilityHidden(true)
       TextField("Filter MCP servers", text: $searchQuery)
         .font(.system(size: 15))
         .textInputAutocapitalization(.never)

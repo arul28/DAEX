@@ -30,7 +30,11 @@ struct SettingsMcpAddEditSheet: View {
     let id = UUID()
     var name: String
     var value: String
-    var alreadySaved: Bool = false
+    /// The field name whose value the vault holds. A renamed row needs its own value.
+    var savedName: String?
+    var alreadySaved: Bool {
+      savedName != nil && name.trimmingCharacters(in: .whitespacesAndNewlines) == savedName
+    }
   }
 
   @State private var mode: Mode
@@ -53,6 +57,9 @@ struct SettingsMcpAddEditSheet: View {
   @State private var otherTransportRows: [SecretFieldRow] = []
   @State private var confirmDestination = false
   @State private var errorMessage: String?
+  /// Counts refused saves, so the same reason twice still scrolls into view.
+  @State private var errorAttempt = 0
+  private static let errorAnchor = "mcp-form-error"
 
   @State private var confirmAccounts = false
   @State private var reviewedProject: McpProjectSnapshot?
@@ -117,7 +124,7 @@ struct SettingsMcpAddEditSheet: View {
       _projectsScope = State(initialValue: .all)
       let existingNames = base.transport == .stdio ? base.envNames : base.headerNames
       _secretRows = State(initialValue: existingNames.map {
-        SecretFieldRow(name: $0, value: "", alreadySaved: false)
+        SecretFieldRow(name: $0, value: "")
       })
       self.suggestedLabelPlaceholder = placeholder
       self.autoNameBase = stem
@@ -137,7 +144,7 @@ struct SettingsMcpAddEditSheet: View {
         let key = McpRegistryServerItem.vaultSecretKey(
           server: server.vaultSlot, field: server.transport == .stdio ? .env : .header, name: fieldName
         )
-        return SecretFieldRow(name: fieldName, value: "", alreadySaved: store.vaultKeys.contains(key))
+        return SecretFieldRow(name: fieldName, value: "", savedName: store.vaultKeys.contains(key) ? fieldName : nil)
       })
       self.suggestedLabelPlaceholder = "Work, Personal"
       self.autoNameBase = nil
@@ -177,6 +184,7 @@ struct SettingsMcpAddEditSheet: View {
           .font(.system(size: 12.5, weight: .medium))
           .foregroundStyle(ADEColor.textSecondary)
         TextField("e.g. npx, uvx, node", text: $command)
+          .accessibilityLabel("Command")
           .font(.adeMono(14))
           .textInputAutocapitalization(.never)
           .autocorrectionDisabled(true)
@@ -189,6 +197,7 @@ struct SettingsMcpAddEditSheet: View {
           .font(.system(size: 12.5, weight: .medium))
           .foregroundStyle(ADEColor.textSecondary)
         TextField("-y\n@upstash/context7-mcp@latest", text: $argsText, axis: .vertical)
+          .accessibilityLabel("Arguments, one per line")
           .font(.adeMono(13.5))
           .lineLimit(2...5)
           .textInputAutocapitalization(.never)
@@ -206,6 +215,7 @@ struct SettingsMcpAddEditSheet: View {
           text: $url,
           prompt: Text(verbatim: "https://mcp.example.com/mcp").foregroundStyle(ADEColor.textMuted)
         )
+        .accessibilityLabel("Server URL")
         .font(.adeMono(14))
         .foregroundStyle(ADEColor.textPrimary)
         .keyboardType(.URL)
@@ -254,10 +264,12 @@ struct SettingsMcpAddEditSheet: View {
 
   var body: some View {
     NavigationStack {
+      ScrollViewReader { proxy in
       ScrollView {
         VStack(alignment: .leading, spacing: ADEKit.sectionGap) {
           if let errorMessage {
             ADESettingsNotice(message: errorMessage, tone: .crit)
+              .id(Self.errorAnchor)
           }
 
           if let base = mode.baseAccount {
@@ -276,6 +288,7 @@ struct SettingsMcpAddEditSheet: View {
                   .font(.system(size: 12.5, weight: .medium))
                   .foregroundStyle(ADEColor.textSecondary)
                 TextField(suggestedLabelPlaceholder, text: $accountLabel)
+                  .accessibilityLabel(mode.baseAccount == nil ? "Account label, optional" : "Account label")
                   .font(.system(size: 15))
                   .autocorrectionDisabled(true)
                   .onChange(of: accountLabel) { _, nextLabel in
@@ -296,6 +309,7 @@ struct SettingsMcpAddEditSheet: View {
                   .font(.system(size: 12.5, weight: .medium))
                   .foregroundStyle(ADEColor.textSecondary)
                 TextField("e.g. sentry, higgsfield, context7", text: $name)
+                  .accessibilityLabel(mode.baseAccount == nil ? "Server ID" : "Tool name")
                   .font(.adeMono(14))
                   .textInputAutocapitalization(.never)
                   .autocorrectionDisabled(true)
@@ -404,6 +418,7 @@ struct SettingsMcpAddEditSheet: View {
                         transport == .stdio ? "API_KEY" : "Authorization",
                         text: $row.name
                       )
+                      .accessibilityLabel(transport == .stdio ? "Variable name" : "Header name")
                       .font(.adeMono(13.5))
                       .textInputAutocapitalization(.never)
                       .autocorrectionDisabled(true)
@@ -412,7 +427,8 @@ struct SettingsMcpAddEditSheet: View {
                       } label: {
                         Image(systemName: "minus.circle.fill")
                           .foregroundStyle(ADEColor.textMuted)
-                          .frame(width: 32, height: 32)
+                          .frame(width: 44, height: 44)
+                          .contentShape(Rectangle())
                       }
                       .buttonStyle(.plain)
                       .accessibilityLabel("Remove \(row.name.isEmpty ? "field" : row.name)")
@@ -421,6 +437,8 @@ struct SettingsMcpAddEditSheet: View {
                       row.alreadySaved ? "Saved — enter to replace" : "Secret value",
                       text: $row.value
                     )
+                    .accessibilityLabel("Value of \(row.name.isEmpty ? "this field" : row.name)")
+                    .accessibilityHint(row.alreadySaved ? "Saved. Leave empty to keep the saved value." : "")
                     .font(.adeMono(13.5))
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled(true)
@@ -438,7 +456,15 @@ struct SettingsMcpAddEditSheet: View {
         .padding(.top, 12)
         .padding(.bottom, 32)
       }
+      // The form is long: a refused save must not leave its reason off screen.
+      .onChange(of: errorAttempt) { _, _ in
+        guard let errorMessage else { return }
+        withAnimation { proxy.scrollTo(Self.errorAnchor, anchor: .top) }
+        UIAccessibility.post(notification: .announcement, argument: errorMessage)
+      }
+      }
       .background(ADEColor.pageBackground.ignoresSafeArea())
+      .interactiveDismissDisabled(store.saving)
       .alert("Use saved credentials here?", isPresented: $confirmDestination) {
         Button("Use saved values") { Task { await submit(allowSavedValues: true) } }
         Button("Cancel", role: .cancel) {}
@@ -474,6 +500,7 @@ struct SettingsMcpAddEditSheet: View {
       .toolbar {
         ToolbarItem(placement: .cancellationAction) {
           Button("Cancel") { dismiss() }
+            .disabled(store.saving)
         }
         ToolbarItem(placement: .confirmationAction) {
           Button(store.saving ? "Saving…" : "Save") {
@@ -486,8 +513,19 @@ struct SettingsMcpAddEditSheet: View {
   }
 
   private func submit(confirmed: Bool = false, keepOthers: Bool = false, allowSavedValues: Bool = false) async {
+    errorMessage = nil
+    await validateAndSave(confirmed: confirmed, keepOthers: keepOthers, allowSavedValues: allowSavedValues)
+    if errorMessage != nil { errorAttempt += 1 }
+  }
+
+  private func validateAndSave(confirmed: Bool, keepOthers: Bool, allowSavedValues: Bool) async {
     let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
     let trimmedLabel = accountLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+    // Same rule as desktop: names that differ only by case read as one server.
+    if mode.isNew, let taken = store.servers.first(where: { $0.name.caseInsensitiveCompare(trimmedName) == .orderedSame }) {
+      errorMessage = "You already have a server named \(taken.name)."
+      return
+    }
     guard trimmedLabel.utf16.count <= 80 else {
       errorMessage = "Use a shorter account label (up to 80 characters)."
       return

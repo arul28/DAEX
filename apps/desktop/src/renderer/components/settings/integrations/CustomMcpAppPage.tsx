@@ -31,6 +31,8 @@ import { IntegrationDangerZone } from "./IntegrationChrome";
 import { McpAccessEditor } from "../mcp/McpConnectionAccess";
 import { McpAccountSetup } from "../mcp/McpAccountSetup";
 import { McpSecretWarnings } from "../mcp/McpSecretWarnings";
+import { MCP_CHATS_PICK_UP } from "../mcp/mcpChatsPickUp";
+import { McpRegistryUnavailableBanner } from "../mcp/McpRegistryUnavailableBanner";
 import { McpServerDialog } from "../mcp/McpServerDialog";
 import { useMcpSignIn } from "../mcp/mcpSignIn";
 import { launchScopeFromContext, type McpRegistryApi } from "../mcp/useMcpRegistry";
@@ -117,7 +119,7 @@ function SecretValueRow({
       title={<span className="ade-modern-code">{name}</span>}
       hint={saved === null ? "Check this credential in Integrations on your computer." : saved
         ? `Saved encrypted in your ${BRAND.NAME} vault.`
-        : `Missing on this computer. ${field === "header" ? "Header" : "Variable"} will be omitted until saved.`}
+        : `Missing on this computer. Agents here can't use this server until you save this ${field === "header" ? "header" : "variable"}.`}
       control={saved === null ? <span className="kit-tag">Not checked</span> : editing ? (
         <div className="ade-mcp-secret">
           <input
@@ -215,10 +217,13 @@ export function CustomMcpAppPage({
     return (
       <div className="ade-ig-page ade-app-page">
         <SettingsSubPageHeader title={serverName} backLabel="Back to Integrations" />
+        <McpRegistryUnavailableBanner registry={registry} />
         <div className="ade-mcp-empty">
           {registry.phase === "loading"
             ? "Loading…"
-            : `No MCP server named "${serverName}" was found in your account.`}
+            : registry.phase === "unavailable"
+              ? `Your servers will show here once ${BRAND.NAME} can read them.`
+              : `No MCP server named "${serverName}" was found in your account.`}
         </div>
         {!isWeb ? <div className="ade-app-footer-row">
           <button type="button" className="ade-app-inline-link" onClick={onOpenAllMcp}>
@@ -240,7 +245,7 @@ export function CustomMcpAppPage({
       const err = await registry.saveServer(next, [], "edit", { original: server });
       if (err) {
         showToast({ tone: "error", title: `Couldn't update ${server.label || server.name}`, message: err });
-        return;
+        setLabel(server.label || server.name);
       }
     } finally {
       setBusy(false);
@@ -299,7 +304,7 @@ export function CustomMcpAppPage({
     !isWeb
     && remote
     && server.enabled
-    && (signingIn || signIn?.state === "valid" || wantsSignIn || state === "off-machine");
+    && (signingIn || signIn?.state === "valid" || wantsSignIn);
 
   return (
     <div className="ade-ig-page ade-app-page" data-testid={`custom-mcp-page-${server.name}`}>
@@ -340,6 +345,8 @@ export function CustomMcpAppPage({
         />
       ) : null}
 
+      <McpRegistryUnavailableBanner registry={registry} />
+
       {state === "on" && status?.kind === "failed" ? (
         <Banner
           layout="inline"
@@ -358,7 +365,7 @@ export function CustomMcpAppPage({
         />
       ) : null}
 
-      {commandMissing ? (
+      {state === "on" && commandMissing ? (
         <Banner
           layout="inline"
           model={{
@@ -538,13 +545,13 @@ export function CustomMcpAppPage({
       {!isWeb ? (
         <IntegrationDangerZone
           title={`Remove ${server.label || server.name}`}
-          detail={`Removes ${server.label || server.name} and its saved credentials from your ${BRAND.NAME} account on every computer. Running chats keep it.`}
+          detail={`Removes ${server.label || server.name} and its saved credentials from your ${BRAND.NAME} account on every computer. Running chats stop using it on your next message.`}
           actionLabel="Remove"
           busy={busy}
           disabled={editingAccess || signingIn || !ready}
           confirm={{
             title: `Remove ${server.label || server.name}?`,
-            message: `Removes ${server.label || server.name} and its saved credentials from your ${BRAND.NAME} account on every computer. Running chats keep it.`,
+            message: `Removes ${server.label || server.name} and its saved credentials from your ${BRAND.NAME} account on every computer. Running chats stop using it on your next message.`,
             confirmLabel: "Remove",
           }}
           onConfirm={removeServer}
@@ -576,7 +583,7 @@ export function CustomMcpAppPage({
           onSave={async (nextServer, secrets) => {
             const err = await registry.saveServer(nextServer, secrets, "edit", { original: editingDialog });
             if (err) return err;
-            showToast({ tone: "success", title: `Saved ${nextServer.label || nextServer.name}`, message: "New chats pick this up automatically." });
+            showToast({ tone: "success", title: `Saved ${nextServer.label || nextServer.name}`, message: MCP_CHATS_PICK_UP });
             setEditingDialog(null);
             return null;
           }}

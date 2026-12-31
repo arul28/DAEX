@@ -118,6 +118,7 @@ import { latestScenePreviewOutput, ScenePreviewThumb } from "./ScenePreviewThumb
 import { SCENE_FENCE_LANGUAGE } from "../../../shared/chatScene";
 import { userMessageStartsTurn } from "../../../shared/chatTranscript";
 import { MarkdownBlock } from "./chatMarkdownBlock";
+import { RefreshChatButton } from "./RefreshChatButton";
 import { ChatRowRenderBoundary } from "./ChatRenderBoundary";
 import {
   extractTypedUserPreviewText,
@@ -3804,7 +3805,13 @@ function renderEvent(
   if (event.type === "text") {
     // In a side chat, a send block reads as a "Sent to the main chat" note,
     // and Copy takes the same text the row shows.
-    const shownText = options?.sideChatTranscript ? sideChatSendBlocksToMarkdown(event.text) : event.text;
+    // An assistant may offer this single action on its own final line. No
+    // links, user text, tool output or model-supplied targets are executable.
+    const refresh = !options?.sideChatTranscript && event.text.slice(-48).includes("[[refresh-chat]]")
+      ? /(?:^|\r?\n)\[\[refresh-chat\]\][\r\n]*$/.exec(event.text)
+      : null;
+    const shownText = options?.sideChatTranscript ? sideChatSendBlocksToMarkdown(event.text)
+      : refresh ? event.text.slice(0, refresh.index).trimEnd() : event.text;
     // Null for a reply with no id to name it by: it takes no reaction.
     const reactKey = assistantMessageReactionKey(event);
     return (
@@ -3906,6 +3913,9 @@ function renderEvent(
               ? undefined
               : envelope.sceneScopeKey ?? envelope.key}
           />
+          {refresh && options?.sessionId && !options.turnActive && !options.sessionEnded ? (
+            <RefreshChatButton key={options.sessionId} sessionId={options.sessionId} active={!!options.sessionTurnActive} />
+          ) : null}
           {/* A finished turn's last reply: an inline sponsored line may end it (ADE Cloud chats only). */}
           {options?.turnEndText && event.turnId ? <SponsoredInlineOutlet turnId={event.turnId} /> : null}
           {/* Hover actions sit in their own line under the prose, never on it:

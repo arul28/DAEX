@@ -26,6 +26,7 @@ import type { RepositoryCopySources } from "../../../state/useRepositoryCopies";
 import { showToast } from "../../app/toast/toastStore";
 import { MachineAvatar, machineFormFactor, machinePlatform } from "../../remoteTargets/MachineIdentity";
 import { ModernRows, ModernSection } from "../primitives";
+import { MCP_CHATS_PICK_UP } from "../mcp/mcpChatsPickUp";
 import { mcpCatalogueBrand } from "../mcp/mcpCatalogueBrand";
 import type { McpSettingsIndex, useProjectMcpSettings } from "../mcp/mcpProjectSettings";
 import type { ProjectEntry } from "./projectEntries";
@@ -150,7 +151,7 @@ export function ProjectConnections({ entry, sources, settings, webMode }: {
       await save(keys, draft.access, draft.original);
       setDraft(null);
       setProblem(null);
-      showToast({ tone: "success", title: `Updated connections for ${entry.name}`, message: "Refresh running chats to pick up the change." });
+      showToast({ tone: "success", title: `Updated connections for ${entry.name}`, message: MCP_CHATS_PICK_UP });
     } catch (error) {
       if (!(error instanceof Error && error.message === MCP_EDIT_CONFLICT)) {
         captureProblem("mcp_project_write_failed", { fingerprint: ["mcp_registry", "project_write"] });

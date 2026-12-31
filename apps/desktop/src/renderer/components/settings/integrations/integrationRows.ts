@@ -452,10 +452,13 @@ export function buildUnifiedIntegrationRows({
     projectKeys: registry.context.projectKeys ?? scopes.currentProjectKeys,
     projectAccess: registry.context.projectAccess,
   }) === "on";
-  const mcpStatus = (all: readonly McpRegistryServer[], here: readonly McpRegistryServer[]): ReturnType<typeof registryRowStatus> =>
-    here.length || !all.length || isWeb
-      ? registryRowStatus(isWeb ? all.filter((s) => s.enabled) : here, registry, isWeb)
+  const mcpStatus = (all: readonly McpRegistryServer[], here: readonly McpRegistryServer[]): ReturnType<typeof registryRowStatus> => {
+    // Web can't test this computer's access, so it goes by the account switch.
+    const shown = isWeb ? all.filter((s) => s.enabled) : here;
+    return shown.length || !all.length
+      ? registryRowStatus(shown, registry, isWeb)
       : { statusKind: "on", statusLabel: all.some((s) => s.enabled) ? "Off here" : "Turned off" };
+  };
 
   // 4. Direct vendor connections (Sentry, Supabase, Stripe, Notion, Trello, …)
   for (const entry of MCP_CATALOGUE) {

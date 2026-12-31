@@ -436,11 +436,8 @@ export function McpServerDialog({
       .map((field) => ({ ...field, name: field.name.trim() }))
       .filter((field) => field.name.length > 0);
 
-    if (confirmRequired) {
-      setSubmitError(needsDestinationApproval ? "Review where the saved values will be sent."
-        : "Review the other connection before adding this account.");
-      return;
-    }
+    // The footer already says which choice is missing.
+    if (confirmRequired) return;
     const editingMetadata = preserveEditingMetadata(editing);
     const includeWhere = !isEditing && where.mode !== "everywhere";
     const includeProjects = !isEditing && (projects.mode !== "all" || projects.personalChats === false);
@@ -553,7 +550,11 @@ export function McpServerDialog({
 
   const footerValidationHint = isJsonMode
     ? (jsonAttempted ? jsonProblem : null)
-    : editProblem ?? (submitAttempted && firstFormProblem ? firstFormProblem.message : null);
+    : editProblem
+      ?? (submitAttempted && firstFormProblem ? firstFormProblem.message : null)
+      ?? (firstFormProblem || !confirmRequired ? null
+        : needsDestinationApproval ? "Confirm above where the saved values go."
+          : "Choose above how to use this account with your other accounts.");
 
   const primaryActionLabel = isJsonMode
     ? (parsedServers.length > 1 && selectedSnippetIndex !== null ? "Use selected" : "Fill form")

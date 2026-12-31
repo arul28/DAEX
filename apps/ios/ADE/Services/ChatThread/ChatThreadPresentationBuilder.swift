@@ -565,7 +565,9 @@ func workTimelineRenderEntries(
       || message.id == splitAssistantMessageId
       || preview.totalCharacterCount >= workAssistantSplitCharacterThreshold
     )
-    guard shouldSplitAssistantMessage else {
+    // The completed reply owns one refresh button, even for the newest
+    // message, which is normally rendered one markdown block per row.
+    guard shouldSplitAssistantMessage, !preview.offersRefresh || message.id == streamingAssistantMessageId else {
       var updatedMessage = message
       updatedMessage.replyTo = shownReplyTo
       let updatedEntry = WorkTimelineEntry(

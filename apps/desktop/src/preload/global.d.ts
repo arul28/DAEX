@@ -3454,6 +3454,10 @@ declare global {
           pin: OpenProjectBinding,
         ) => Promise<AgentChatControlSubagentResult>;
         /** Stop the provider process, keep the conversation; the next message starts fresh. */
+        refreshIntegrations: (
+          args: { sessionId: string },
+          pin: OpenProjectBinding,
+        ) => Promise<{ refreshed: boolean }>;
         restartSession: (
           args: AgentChatRestartSessionArgs,
           pin: OpenProjectBinding,

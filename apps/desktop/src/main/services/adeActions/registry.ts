@@ -7355,7 +7355,7 @@ function mcpRegistryDeps(runtime: AdeRuntime): McpServerRequestDeps {
  * the MCP server card in the caller's own chat and saves the server the way
  * Settings › Integrations › MCP servers does, on the machine that runs the chat.
  * `remove` asks the same way before it takes one out. `chatStatus` says which
- * servers a chat's running agent lacks or still has (the "Refresh chat" chip).
+ * servers a chat's running agent lacks or still has (the inline Refresh chat action).
  */
 function buildMcpRegistryDomainService(runtime: AdeRuntime): OpaqueService {
   const agentChatService = runtime.agentChatService;

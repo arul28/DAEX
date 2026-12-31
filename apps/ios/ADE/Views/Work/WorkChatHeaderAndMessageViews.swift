@@ -893,6 +893,9 @@ struct WorkChatMessageBubble: View, Equatable {
         rendersPerBlockReactions ? WorkAssistantReactionInfo() : assistantReactionInfo,
         onReact: rendersPerBlockReactions ? nil : reactPicker
       )
+      if preview.offersRefresh && !isStreaming {
+        WorkRefreshChatButton().id(message.id)
+      }
     }
     .frame(maxWidth: .infinity, alignment: .leading)
     .accessibilityElement(children: .contain)
@@ -1717,13 +1720,44 @@ func workBlendColors(_ a: UIColor, _ b: UIColor, _ fraction: Double) -> UIColor 
 /// Ceiling on the text an accessibility label carries for one message.
 let workChatAccessibilityPreviewLimit = 800
 
-/// The whole assistant message plus the facts the rows render from.
-///
-/// There is no "visible vs total" axis and no anchor: assistant answers render
-/// whole, so `text` IS the message. (Tool output still truncates — that lives in
-/// `WorkOutputViewerScreen`/`WorkChatRichCardViews` and is a separate path.)
+private struct WorkRefreshChatButton: View {
+  @Environment(\.workSyncService) private var syncReference
+  @Environment(\.workChatSessionId) private var sessionId
+  @State private var busy = false
+  @State private var outcome: String?
+  @State private var failure: String?
+
+  var body: some View {
+    if let outcome {
+      Label(outcome, systemImage: "checkmark").font(.callout).foregroundStyle(.secondary)
+    } else if let sessionId, let service = syncReference.service {
+      Button {
+        guard !busy else { return }
+        busy = true
+        failure = nil
+        Task { @MainActor in
+          defer { busy = false }
+          do {
+            let refreshed = try await service.refreshChatIntegrations(sessionId: sessionId)
+            outcome = refreshed ? "Chat refreshed. Tools load on your next message." : "No pending integration changes."
+          } catch {
+            failure = error.localizedDescription
+          }
+        }
+      } label: {
+        Label(busy ? "Refreshing…" : "Refresh chat", systemImage: "arrow.clockwise")
+      }
+      .buttonStyle(.bordered)
+      .disabled(busy)
+      if let failure { Text(failure).font(.callout).foregroundStyle(.secondary) }
+    }
+  }
+}
+
+/// The full assistant prose and its optional native action, cached together.
 struct WorkAssistantMessagePreview: Equatable {
   let text: String
+  var offersRefresh = false
   /// Classification of the complete authoritative message. Cached with the
   /// preview so streaming rows do not rescan a growing answer several times
   /// per render.
@@ -1821,6 +1855,21 @@ func workAssistantMessagePreview(
   var knownLineCount = knownLineCount
   var knownCharacterCount = knownCharacterCount
   var knownMarkdownHasCarriageReturn = knownMarkdownHasCarriageReturn
+  // Only the fixed final line of an assistant reply can offer the action.
+  // Its target always comes from the transcript, never from message text.
+  let marker = "[[refresh-chat]]"
+  var offersRefresh = false
+  if markdown.suffix(48).contains(marker) {
+    let trimmed = markdown.trimmingCharacters(in: .newlines)
+    if trimmed == marker || trimmed.hasSuffix("\n" + marker) || trimmed.hasSuffix("\r\n" + marker) {
+      offersRefresh = true
+      markdown = String(trimmed.dropLast(marker.count)).trimmingCharacters(in: .newlines)
+      classification = nil
+      knownLineCount = nil
+      knownCharacterCount = nil
+      knownMarkdownHasCarriageReturn = nil
+    }
+  }
   if workSideChatTextHasSendBlock(markdown) {
     markdown = workSideChatSendBlocksToMarkdown(markdown)
     classification = nil
@@ -1838,6 +1887,7 @@ func workAssistantMessagePreview(
   guard !normalized.isEmpty else {
     return WorkAssistantMessagePreview(
       text: markdown,
+      offersRefresh: offersRefresh,
       usesMonospacedRendering: false,
       totalLineCount: 0,
       totalCharacterCount: 0
@@ -1849,6 +1899,7 @@ func workAssistantMessagePreview(
   let totalCharacterCount = knownCharacterCount ?? normalized.count
   return WorkAssistantMessagePreview(
     text: markdown,
+    offersRefresh: offersRefresh,
     usesMonospacedRendering: usesMonospacedPreview,
     totalLineCount: totalLineCount,
     totalCharacterCount: totalCharacterCount
