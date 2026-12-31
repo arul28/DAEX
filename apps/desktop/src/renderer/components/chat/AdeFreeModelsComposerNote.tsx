@@ -41,9 +41,11 @@ export const AdeFreeModelsComposerNote = memo(function AdeFreeModelsComposerNote
   /** False on a sessionless draft (where `SponsoredReplySlot` renders no replacement card). */
   hasSession?: boolean;
 }) {
-  const freeModels = useCloudAccount(active)?.freeModels ?? null;
+  const account = useCloudAccount(active);
+  const freeModels = account?.freeModels ?? null;
   const adBlocker = useSponsoredAdBlocker();
   if (!active || !freeModels) return null;
+  const hasYoungGithub = Boolean(account?.freePlan?.github?.githubLogin?.trim() && account?.freePlan?.github?.oldEnoughAt != null);
   // On Web when the inline ad-blocker recovery card (or its calm confirmation) is rendered for this chat, avoid stacking a redundant no_cards throttle strip.
   const adBlockerCardActive = hasSession && (adBlocker.detected || Boolean(adBlocker.recoveredNote)) && isCssZoomedBrowserSurface();
   let note: Note | null = null;
@@ -88,8 +90,8 @@ export const AdeFreeModelsComposerNote = memo(function AdeFreeModelsComposerNote
       note = {
         kind: "network",
         long: freeModels.hold.sentence,
-        short: "This network's free limit is reached. Connect GitHub.",
-        buttonLabel: "Connect GitHub",
+        short: hasYoungGithub ? "This network's free limit is reached. Switch GitHub." : "This network's free limit is reached. Connect GitHub.",
+        buttonLabel: hasYoungGithub ? "Switch GitHub account" : "Connect GitHub",
       };
     } else if (freeModels.hold.reason === "no_ads") {
       note = {
@@ -139,7 +141,7 @@ export const AdeFreeModelsComposerNote = memo(function AdeFreeModelsComposerNote
           {note.buttonLabel ?? "Unlock"}
         </button>
       ) : note.kind === "network" ? (
-        <button type="button" className="kit-btn ade-psi-button" data-size="sm" onClick={() => connectGithubForCloud("free_models", { waitingToast: true })}>
+        <button type="button" className="kit-btn ade-psi-button" data-size="sm" onClick={() => connectGithubForCloud("free_models", { waitingToast: true, ...(hasYoungGithub ? { pickAccount: true } : {}) })}>
           {note.buttonLabel ?? "Connect GitHub"}
         </button>
       ) : null}

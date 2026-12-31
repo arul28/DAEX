@@ -452,10 +452,16 @@ function CloudPhoneStrip(props: { control: CloudPhoneControl; failure?: unknown 
 
 /** A failure, else the phone's state, its numbers and what to do about it. */
 function CloudPhoneStateCard({ control, failure = control.failure }: { control: CloudPhoneControl; failure?: unknown }) {
-  const { status, phone, stranded, minutes, words, off, busy, run, dismiss } = control;
+  const { status, phone, stranded, minutes, words, off, busy, run, dismiss, refresh } = control;
   const account = useCloudAccount(true);
   const githubHold = freePlanGithubHold(account);
-  const { busy: cardBusy, addCard } = useCloudFreeUnlock({ purpose: "credits" });
+  const { busy: cardBusy, addCard } = useCloudFreeUnlock({
+    purpose: "credits",
+    onUnlocked: () => {
+      dismiss();
+      void refresh();
+    },
+  });
   const { connecting: githubConnecting } = useGithubAccountApp();
   // A live phone this pane can't reach through its computer still costs: never without Stop.
   if (stranded) {

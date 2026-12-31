@@ -256,6 +256,17 @@ export function useProjectCreation({
     connectGithubForCloud("repo_picker");
   }, [accountStatus.userId, customRepoSlug, description, name, owner, targetId, visibility]);
 
+  /** Connects or switches GitHub for account verification without flipping a private DAEX project to GitHub publish. */
+  const handleVerifyGithub = useCallback((options?: { pickAccount?: boolean }) => {
+    if (!targetId) {
+      keepGithubReturnForm(accountStatus.userId, {
+        kind: "new-project",
+        form: { name, repoSlug: customRepoSlug, owner, description, isPrivate: visibility === "private" },
+      });
+    }
+    connectGithubForCloud("tool_gate", { waitingToast: true, ...(options?.pickAccount ? { pickAccount: true } : {}) });
+  }, [accountStatus.userId, customRepoSlug, description, name, owner, targetId, visibility]);
+
   const setPublishToGithub = useCallback((next: boolean) => {
     if (next && !githubConnected) {
       handleConnectGithub();
@@ -558,6 +569,7 @@ export function useProjectCreation({
     githubConnected,
     githubWriteLogin,
     handleConnectGithub,
+    handleVerifyGithub,
     owner,
     setOwner,
     visibility,

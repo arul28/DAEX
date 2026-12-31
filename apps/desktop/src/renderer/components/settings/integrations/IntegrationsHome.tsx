@@ -574,21 +574,25 @@ export function IntegrationsHome({
         </div>
       ) : null}
 
-      {composio.phase === "error" && composio.error ? (
-        <Banner
-          layout="inline"
-          model={{
-            id: "composio-load-error",
-            tone: "warning",
-            title: composio.error,
-            ...(composio.errorCode !== "account_blocked"
-              && composio.errorCode !== "rate_limited"
-              && !/turned off for this account|suspended/i.test(composio.error)
-              ? { actions: [{ label: "Retry", variant: "secondary", onClick: () => void composio.reload(true) }] }
-              : { report: false }),
-          }}
-        />
-      ) : null}
+      {composio.phase === "error" && composio.error ? (() => {
+        const isAccountBlocked = composio.errorCode === "account_blocked"
+          || /turned off for this account|suspended/i.test(composio.error);
+        const isPolicy = isAccountBlocked || composio.errorCode === "rate_limited";
+        return (
+          <Banner
+            layout="inline"
+            model={{
+              id: "composio-load-error",
+              tone: "warning",
+              title: composio.error,
+              ...(!isAccountBlocked
+                ? { actions: [{ label: "Retry", variant: "secondary", onClick: () => void composio.reload(true) }] }
+                : {}),
+              ...(isPolicy ? { report: false } : {}),
+            }}
+          />
+        );
+      })() : null}
 
       {shownGroups.length === 0 ? (
         composio.phase === "error" ? null : (

@@ -927,9 +927,9 @@ export function createWebCloudNamespace(
       // This browser is the web surface: its own Gravity placements.
       return api.sponsoredAd({ ...input, surface: "web" })
         .then((answer) => {
-          // Clear browser ad-block detection once the ad endpoint succeeds with a live fill or legitimate no_fill;
-          // unavailable answers do not clear it, and Beacon blocks remain gated inside clearAdBlockDetected().
-          if (input.turnId !== "probe:adblock" && (answer.ad || answer.reason === "no_fill")) clearAdBlockDetected();
+          // Clear browser ad-origin detection once the endpoint returns any valid non-unavailable answer
+          // (live ad, no_fill, too_soon, etc.); beacon blocks remain gated inside clearAdBlockDetected().
+          if (input.turnId !== "probe:adblock" && answer.reason !== "unavailable") clearAdBlockDetected();
           return answer;
         })
         .catch((error: unknown) => {

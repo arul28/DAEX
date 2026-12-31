@@ -103,9 +103,11 @@ export function useComposioConnections(enabled = true): ComposioConnectionsState
       const started = await api.connect({ ...args, openBrowser: true });
       setConnections((prev) => [...prev.filter((c) => c.id !== started.connection.id), started.connection]);
       setError(null);
+      setErrorCode(null);
       return started;
     } catch (failure) {
       setError(ipcErrorMessage(failure) || "Could not start app connection.");
+      setErrorCode(extractCodeFromMessage(failure));
       return null;
     }
   }, [api]);
@@ -116,12 +118,14 @@ export function useComposioConnections(enabled = true): ComposioConnectionsState
       const res = await api.update({ connectionId, ...patch });
       setConnections((prev) => prev.map((c) => (c.id === connectionId ? res.connection : c)));
       setError(null);
+      setErrorCode(null);
       if (patch.where !== undefined || patch.projects !== undefined) {
         notifyScopeUpdated();
       }
       return res.connection;
     } catch (failure) {
       setError(ipcErrorMessage(failure) || "Could not update connection settings.");
+      setErrorCode(extractCodeFromMessage(failure));
       return null;
     }
   }, [api]);
@@ -132,9 +136,11 @@ export function useComposioConnections(enabled = true): ComposioConnectionsState
       await api.disconnect(connectionId);
       setConnections((prev) => prev.filter((c) => c.id !== connectionId));
       setError(null);
+      setErrorCode(null);
       return true;
     } catch (failure) {
       setError(ipcErrorMessage(failure) || "Could not disconnect app.");
+      setErrorCode(extractCodeFromMessage(failure));
       return false;
     }
   }, [api]);

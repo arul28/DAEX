@@ -7,6 +7,7 @@ import { HelpHint } from "../ui/HelpHint";
 import { Banner, type NoticeAction } from "../ui/notice";
 import { useCloudAccount } from "../../state/cloudAccountStore";
 import { useCloudFreeUnlock } from "../settings/cloudDashboard/CloudFreeGithubNotice";
+import { openCloudPlanSettings } from "../remoteTargets/openCloudPlanSettings";
 import { CopyDestinationRow } from "./CopyDestinationRow";
 import { GithubRepoApprovalBanner } from "./GithubRepoApprovalBanner";
 import { GithubRepoFields } from "./GithubRepoFields";
@@ -35,18 +36,32 @@ export function NewProjectFields({
   const isVerificationRefusal = state.errorCode === "verification_required" || state.errorCode === "unverified_ip_rate_limited";
   const cloudAccount = useCloudAccount(isVerificationRefusal);
   const { addCard: addCardForProject, busy: cardBusy } = useCloudFreeUnlock({ purpose: "credits" });
+  const isDeviceCreditRefusal = state.errorCode === "verification_required" && (
+    cloudAccount?.freePlan?.state === "refused"
+    || /another account already used this computer|paid plan|another computer/i.test(state.error ?? "")
+  );
+  const githubHoldState = cloudAccount?.freePlan?.github?.state;
+  const shouldSwitchGithub = githubHoldState === "too_new"
+    || githubHoldState === "used"
+    || Boolean(cloudAccount?.freePlan?.github?.githubLogin?.trim() && cloudAccount?.freePlan?.github?.oldEnoughAt != null);
   const canAddCardForVerification = state.errorCode === "verification_required"
+    && !isDeviceCreditRefusal
     && cloudAccount?.freePlan?.github?.canUnlockWithCard !== false;
   const errorActions: NoticeAction[] | undefined = state.openWithoutGithub
     ? [{ label: "Open without GitHub", onClick: state.openWithoutGithub }]
     : state.canUseExistingRepo && state.useExistingRepo
       ? [{ label: "Use existing empty repository", onClick: state.useExistingRepo }]
-      : isVerificationRefusal
-        ? [
-            { label: "Connect GitHub", onClick: () => state.handleConnectGithub() },
-            ...(canAddCardForVerification ? [{ label: "Add a card", variant: "secondary" as const, busy: cardBusy, disabled: cardBusy, onClick: () => void addCardForProject() }] : []),
-          ]
-        : undefined;
+      : isDeviceCreditRefusal
+        ? [{ label: "See plans", onClick: openCloudPlanSettings }]
+        : isVerificationRefusal
+          ? [
+              {
+                label: shouldSwitchGithub ? "Switch GitHub account" : "Connect GitHub",
+                onClick: () => state.handleVerifyGithub(shouldSwitchGithub ? { pickAccount: true } : undefined),
+              },
+              ...(canAddCardForVerification ? [{ label: "Add a card", variant: "secondary" as const, busy: cardBusy, disabled: cardBusy, onClick: () => void addCardForProject() }] : []),
+            ]
+          : undefined;
   const nameId = useId();
   const nameHintId = useId();
   const publishSwitchId = useId();

@@ -183,8 +183,10 @@ let syncInFlight: Promise<void> | null = null;
 let syncAgain = false;
 let lastSyncAt = 0;
 let deviceOnlyNoticeShown = false;
-/** Account userId for which PUT /account/model-favorites returned 403 in this session. */
+/** Account userId and cooldown deadline after a 403 PUT refusal so blocked accounts don't hammer PUT every 15s while unblocked accounts recover automatically. */
 let syncRefusedOwner: string | null = null;
+let syncRefusedUntil = 0;
+const SYNC_REFUSED_COOLDOWN_MS = 5 * 60_000;
 
 type FavoritesState = {
   favorites: string[];
@@ -244,6 +246,7 @@ const useFavoritesStore = create<FavoritesState>((set, get) => {
     if (previous && previous !== owner) {
       deviceOnlyNoticeShown = false;
       syncRefusedOwner = null;
+      syncRefusedUntil = 0;
       setLocal([], { add: [], remove: [] });
       setFlag(ACCOUNT_SEEDED_KEY);
       setFlag(IMPORTED_KEY);
@@ -261,7 +264,8 @@ const useFavoritesStore = create<FavoritesState>((set, get) => {
     // At most one list's worth each way per call; the rest goes with the next one.
     const queued = readPending();
     const sent: Pending = { add: queued.add.slice(0, ACCOUNT_MODEL_FAVORITES_MAX), remove: queued.remove.slice(0, ACCOUNT_MODEL_FAVORITES_MAX) };
-    const shouldWrite = (sent.add.length > 0 || sent.remove.length > 0) && (!owner || syncRefusedOwner !== owner);
+    const inRefusedCooldown = Boolean(owner && syncRefusedOwner === owner && Date.now() < syncRefusedUntil);
+    const shouldWrite = (sent.add.length > 0 || sent.remove.length > 0) && !inRefusedCooldown;
     const answer = shouldWrite
       ? await runAccountCall({ call: "changeModelFavorites", add: sent.add, remove: sent.remove, ...(owner ? { account: owner } : {}) })
       : await runAccountCall({ call: "modelFavorites" });
@@ -269,8 +273,11 @@ const useFavoritesStore = create<FavoritesState>((set, get) => {
     if (owner && await accountUserId() !== owner) return;
     if (answer && !answer.ok && answer.status === 403) {
       // Account blocked from syncing favorites: keep local edits in `pending` so subsequent GET refreshes
-      // merge them via `withPending`, stop repeating PUTs for this account in this session, and inform once.
-      if (owner) syncRefusedOwner = owner;
+      // merge them via `withPending`, back off PUTs for a cooldown window, and inform once.
+      if (owner) {
+        syncRefusedOwner = owner;
+        syncRefusedUntil = Date.now() + SYNC_REFUSED_COOLDOWN_MS;
+      }
       if (shouldWrite && !deviceOnlyNoticeShown) {
         deviceOnlyNoticeShown = true;
         showToast({ tone: "info", title: "Favorites are saved on this device only", message: "Your account can't sync favorites right now." });
@@ -299,6 +306,11 @@ const useFavoritesStore = create<FavoritesState>((set, get) => {
     if (!answer || !answer.ok || !answer.result) return;
     // Only clear `sent` when we actually wrote them; when writes are paused (403), keep `pending` intact
     // so `withPending` preserves local device-only stars across subsequent GET refreshes.
+    if (shouldWrite) {
+      syncRefusedOwner = null;
+      syncRefusedUntil = 0;
+      deviceOnlyNoticeShown = false;
+    }
     const left = shouldWrite
       ? (() => {
           for (const id of [...sent.add, ...sent.remove]) settledWhileUnsaved.add(id);

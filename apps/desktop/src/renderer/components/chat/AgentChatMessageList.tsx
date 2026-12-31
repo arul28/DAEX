@@ -5248,6 +5248,7 @@ function renderEvent(
             mark={failureMark}
             daexDayUsed={daexDayUsed}
             planRequired={planRequired}
+            stillOnAdeFreeModel={options?.retriesOnAdeFreeModel}
             onTurnAdsOn={adsOff && options?.retriesOnAdeFreeModel && options.onRetryProviderFailure
               ? () => options.onRetryProviderFailure!(event.turnId ?? null, undefined, true)
               : undefined}
@@ -12384,7 +12385,7 @@ function FreeModelsVerificationFailureCard({
         ...switchModel,
       ];
     }
-    const canCard = refusal === "connect_github" && githubInfo?.canUnlockWithCard === true;
+    const canCard = githubInfo?.canUnlockWithCard === true;
     return [
       hasYoungGithub
         ? { label: "Switch GitHub account", icon: <BrandMark brand="github" size={13} />, onClick: () => connectGithubForCloud("free_models", { pickAccount: true, waitingToast: true }) }
