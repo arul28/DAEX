@@ -2323,11 +2323,15 @@ private struct WorkTurnErrorInstructionText: View {
   let isFreeModelsLocked: Bool
   @ObservedObject private var cloudStore = AccountCloudStore.shared
 
+  private var resolvedText: String {
+    guard isFreeModelsLocked, let lock = cloudStore.account?.freeModels?.locked else { return fallback }
+    return lock.reason == CloudFreeModelsLock.checking
+      ? "Checking your GitHub account. \(Brand.name) Free Models unlock once that's done."
+      : lock.reasonLine
+  }
+
   var body: some View {
-    let text = isFreeModelsLocked
-      ? (cloudStore.account?.freeModels?.locked?.reasonLine ?? fallback)
-      : fallback
-    Text(text)
+    Text(resolvedText)
       .font(.footnote)
       .foregroundStyle(ADEColor.textSecondary)
       .fixedSize(horizontal: false, vertical: true)

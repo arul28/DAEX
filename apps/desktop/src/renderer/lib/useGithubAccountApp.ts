@@ -515,11 +515,16 @@ export async function finishGithubConnect(input: {
   // Await `refreshGithubAccountApp()` BEFORE refreshing repositories so
   // `onGrantChanged("connected")` clears any cached negative `"not_connected"`
   // credential state before the direct GitHub read executes.
-  const [, freshAccount] = await Promise.all([
+  const [, firstAccount] = await Promise.all([
     refreshGithubAccountApp().catch(() => null),
     // No cloud account (no access, signed out) is a state, not a failure.
     readAfterGrant("account_refresh_failed", refreshCloudAccountNow),
   ]);
+  if (store.generation !== generation) return;
+  // `list()` coalesces concurrent reads while no cloud write bumped the epoch,
+  // so `firstAccount` may come from a read started before the new GitHub grant.
+  // Once settled, a follow-up read is guaranteed to start strictly post-grant.
+  const freshAccount = (await readAfterGrant("account_refresh_failed", refreshCloudAccountNow)) ?? firstAccount;
   if (store.generation !== generation) return;
   let reposCount: number | null = null;
   if (window.ade?.githubDirect) {

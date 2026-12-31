@@ -836,14 +836,17 @@ final class GitHubAccountConnection: ObservableObject {
       await refreshStatus(force: true)
       let shouldPromptCloudLaunch = wantsCloudLaunch
         || AccountCloudStore.shared.account?.needsGitHubForFreeCredits == true
+      let expectedUserId = userId
       await SyncService.shared?.refreshCloudServerInstances()
+      guard expectedUserId != nil, userId == expectedUserId else { return }
       let freshAccount: CloudPhoneAccount?
       if let sync = SyncService.shared, let client = await sync.cloudServerClient() {
         freshAccount = await AccountCloudStore.shared.readAccountForPage(client)
       } else {
         freshAccount = nil
       }
-      if let freshAccount {
+      guard userId == expectedUserId else { return }
+      if let freshAccount, AccountCloudStore.shared.account == freshAccount {
         if let holdLine = cloudFreeGithubHoldLine(freshAccount),
            let state = freshAccount.freePlan?.github?.state,
            state != "no_github" {
