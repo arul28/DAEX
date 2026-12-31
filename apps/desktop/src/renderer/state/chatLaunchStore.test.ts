@@ -21,6 +21,7 @@ import {
   launchBackgroundSetup,
   markChatLaunchStartFailed,
   noteChatLaunchSourceRead,
+  registerChatLaunchLocalRecord,
   resetChatLaunchStartFailure,
   resetChatLaunchStoreForTests,
   setChatLaunchPendingWorkGroup,
@@ -32,7 +33,14 @@ import {
 } from "./chatLaunchStore";
 import { createChatLaunchEventCoalescer } from "./useChatLaunchSync";
 import { foundLaunchSnapshot } from "../../shared/cloudChatLaunchFound";
-import { adoptBrainLaunchSnapshot } from "../../shared/cloudLaunchCard";
+import { adoptBrainLaunchSnapshot, newCloudLaunchState } from "../../shared/cloudLaunchCard";
+import { cloudLaunchAttachmentOwner } from "../components/chat/launch/cloudLaunchAttachmentSources";
+import { queueChatLaunchMessage } from "../components/chat/launch/chatLaunchActions";
+import {
+  forgetDraftAttachmentSource,
+  rememberAttachmentMachine,
+  rememberDraftAttachmentSource,
+} from "../components/chat/draftAttachmentSources";
 import { createDefaultLeadConfig } from "../../shared/lead";
 import {
   buildChatLaunchThreadEvents,
@@ -392,6 +400,133 @@ describe("chat launch stand-ins", () => {
     ];
     const replaced = buildChatLaunchThreadEvents({ ...snapshot, agentStarted: true }, real);
     expect(replaced).toEqual(real);
+  });
+
+  it("keeps a cloud launch's own files scoped per launch without cross-project bleed or real-message override", async () => {
+    const attachments = [{ path: "ade-held:1/shot.png", type: "image" as const }];
+    const copies = [{ path: "/home/node/p/.ade/attachments/launch-c1/f-1/shot.png", type: "image" as const }];
+    const sharedPath = "C:\\Users\\Dev\\project\\.ade\\attachments\\shot.png";
+    const sharedPathLower = "c:/users/dev/project/.ade/attachments/shot.png";
+    const REMOTE_A: OpenProjectBinding = { kind: "remote", key: "remote:t1:p1", targetId: "t1", runtimeName: "Mac A", projectId: "p1", rootPath: "/p1", displayName: "p1" };
+    const REMOTE_B: OpenProjectBinding = { kind: "remote", key: "remote:t2:p2", targetId: "t2", runtimeName: "Mac B", projectId: "p2", rootPath: "/p2", displayName: "p2" };
+    const launch = { kind: "chat" as const, mode: "foreground" as const, launchId: "c1", laneId: "lane-c1", laneName: "Shot", prompt: "Look", cloud: { sizeId: "standard" }, attachments };
+    const cloud = newCloudLaunchState({ sizeId: "standard" }, "");
+    const promptOf = (overrides: Partial<ChatLaunchSnapshot>) => (
+      buildChatLaunchThreadEvents(optimistic("c1", { cloud, prompt: { text: "Look", displayText: null, attachments: copies }, ...overrides }), [])[0]?.event
+    );
+    // Another window's launch: only the snapshot's paths are known.
+    expect(promptOf({})).toMatchObject({ attachments: copies });
+
+    registerChatLaunchLocalRecord("c1", { args: launch, pin: BINDING_B, attachmentOwner: BINDING_A, draftSnapshot: null, cli: null });
+    expect(promptOf({})).toMatchObject({ attachments, metadata: { launchPromptPending: true } });
+    expect(promptOf({ agentStarted: true })).toMatchObject({ attachments, metadata: { launchPromptPending: false } });
+    expect(promptOf({ agentStarted: true, phase: "completed" })).toMatchObject({ attachments: copies });
+
+    // Two warm cloud launches stage the exact same path on different machines; each keeps its own owner.
+    registerChatLaunchLocalRecord("c1", { args: { ...launch, attachments: [{ path: sharedPath, type: "image" }] }, pin: BINDING_B, attachmentOwner: BINDING_A, draftSnapshot: null, cli: null });
+    registerChatLaunchLocalRecord("c2", { args: { ...launch, launchId: "c2", attachments: [{ path: sharedPath, type: "image" }] }, pin: BINDING_A, attachmentOwner: BINDING_B, draftSnapshot: null, cli: null });
+    applyChatLaunchSnapshot(BINDING_B, optimistic("c1", { cloud, sequence: 1 }));
+    // Another warm project overwrites BOTH the renderer-global machine map AND cached draft bytes for the same path.
+    rememberAttachmentMachine(sharedPath, REMOTE_B);
+    rememberDraftAttachmentSource(sharedPath, { kind: "bytes", data: "cHJvamVjdC1iLWJ5dGVz", filename: "wrong.png" });
+    let resolveQueue!: (snapshot: ChatLaunchSnapshot) => void;
+    let markQueueCalled!: () => void;
+    let capturedClientSendId = "";
+    const queueCalled = new Promise<void>((resolve) => {
+      markQueueCalled = resolve;
+    });
+    const queueMessage = vi.fn((args: { clientSendId?: string }) => {
+      capturedClientSendId = args.clientSendId ?? "";
+      markQueueCalled();
+      return new Promise<ChatLaunchSnapshot>((resolve) => {
+        resolveQueue = resolve;
+      });
+    });
+    const prevAde = (window as unknown as { ade?: unknown }).ade;
+    (window as unknown as { ade: unknown }).ade = { chatLaunch: { queueMessage } };
+    try {
+      const pending = queueChatLaunchMessage(
+        "c1",
+        { text: "Queued", attachments: [{ path: sharedPath, type: "image" }] },
+        { attachmentOwner: REMOTE_A },
+      );
+      const optimisticId = getChatLaunchEntry("c1")?.snapshot.queuedMessages[0]?.id;
+      expect(optimisticId?.startsWith("local:")).toBe(true);
+      // Opening prompt keeps BINDING_A; queued message uses REMOTE_A (never colliding REMOTE_B).
+      expect(cloudLaunchAttachmentOwner("c1", sharedPathLower, "launch-prompt:c1")).toEqual(BINDING_A);
+      expect(cloudLaunchAttachmentOwner("c1", sharedPath, `launch-queued:${optimisticId}`)).toEqual(REMOTE_A);
+      expect(cloudLaunchAttachmentOwner("c2", sharedPath, "launch-prompt:c2")).toEqual(BINDING_B);
+
+      await queueCalled;
+      // Upload skips project B's cached bytes and resolves to project A's remote binding.
+      expect(queueMessage).toHaveBeenCalledWith(
+        expect.objectContaining({ launchId: "c1", text: "Queued" }),
+        BINDING_B,
+        { [sharedPath]: { kind: "remote", targetId: "t1", projectId: "p1", rootPath: "/p1" } },
+      );
+      expect(capturedClientSendId).not.toBe("");
+      // Host response includes BOTH a concurrent message from another window and our send.
+      resolveQueue(optimistic("c1", {
+        cloud,
+        sequence: 2,
+        queuedMessages: [
+          { id: "other-window-q", text: "From other window", createdAt: "2026-09-22T10:00:01.000Z", attachments: [{ path: sharedPath, type: "image" }] },
+          { id: capturedClientSendId, text: "Queued", createdAt: "2026-09-22T10:00:02.000Z", attachments: [{ path: sharedPath, type: "image" }] },
+        ],
+      }));
+      await pending;
+      expect(cloudLaunchAttachmentOwner("c1", sharedPath, `launch-queued:${optimisticId}`)).toBeNull();
+      expect(cloudLaunchAttachmentOwner("c1", sharedPath, "launch-queued:other-window-q")).toBeNull();
+      expect(cloudLaunchAttachmentOwner("c1", sharedPath, `launch-queued:${capturedClientSendId}`)).toEqual(REMOTE_A);
+
+      // A queued send without an explicit attachmentOwner still freezes its enqueue-time
+      // owner across an async wait even when another project overwrites the path mid-flight.
+      const deferredPath = "C:\\Users\\Dev\\project\\.ade\\attachments\\deferred.png";
+      rememberAttachmentMachine(deferredPath, REMOTE_A);
+      insertOptimisticChatLaunch(BINDING_B, optimistic("c2", { cloud, sequence: 0 }));
+      queueMessage.mockResolvedValueOnce(optimistic("c2", {
+        cloud,
+        sequence: 1,
+        queuedMessages: [{ id: "deferred-host-q", text: "Deferred", createdAt: "2026-09-22T10:00:03.000Z", attachments: [{ path: deferredPath, type: "image" }] }],
+      }));
+      const deferredPending = queueChatLaunchMessage("c2", {
+        text: "Deferred",
+        attachments: [{ path: deferredPath, type: "image" }],
+      });
+      // Overwrite the global map and cached bytes BEFORE host acceptance unblocks the send.
+      rememberAttachmentMachine(deferredPath, REMOTE_B);
+      rememberDraftAttachmentSource(deferredPath, { kind: "bytes", data: "b3ZlcndyaXR0ZW4=", filename: "overwritten.png" });
+      applyChatLaunchSnapshot(BINDING_B, optimistic("c2", { cloud, sequence: 1 }));
+      await deferredPending;
+      expect(queueMessage).toHaveBeenLastCalledWith(
+        expect.objectContaining({ launchId: "c2", text: "Deferred" }),
+        BINDING_B,
+        { [deferredPath]: { kind: "remote", targetId: "t1", projectId: "p1", rootPath: "/p1" } },
+      );
+
+      // A rejected queue send removes its optimistic attachment owner instead of leaking it.
+      queueMessage.mockRejectedValueOnce(new Error("rejected"));
+      const rejectedPath = "/queued/fail.png";
+      const rejectedSend = queueChatLaunchMessage(
+        "c1",
+        { text: "Fail", attachments: [{ path: rejectedPath, type: "image" }] },
+        { attachmentOwner: REMOTE_B },
+      );
+      const rejectedId = getChatLaunchEntry("c1")?.snapshot.queuedMessages.find((entry) => entry.id.startsWith("local:"))?.id;
+      expect(cloudLaunchAttachmentOwner("c1", rejectedPath, `launch-queued:${rejectedId}`)).toEqual(REMOTE_B);
+      await expect(rejectedSend).rejects.toThrow("rejected");
+      expect(getChatLaunchEntry("c1")?.snapshot.queuedMessages.map((entry) => entry.id)).toEqual(["other-window-q", capturedClientSendId]);
+      expect(cloudLaunchAttachmentOwner("c1", rejectedPath, `launch-queued:${rejectedId}`)).toBeNull();
+    } finally {
+      forgetDraftAttachmentSource(sharedPath);
+      forgetDraftAttachmentSource("C:\\Users\\Dev\\project\\.ade\\attachments\\deferred.png");
+      (window as unknown as { ade?: unknown }).ade = prevAde;
+    }
+
+    // Real post-start transcript messages and unrelated paths always read from the chat's machine.
+    expect(cloudLaunchAttachmentOwner("c1", sharedPath, null)).toBeNull();
+    expect(cloudLaunchAttachmentOwner("c1", copies[0]!.path, "launch-prompt:c1")).toBeNull();
+    expect(cloudLaunchAttachmentOwner("other", sharedPath, "launch-prompt:other")).toBeNull();
   });
 
   it("keeps undelivered queued messages after the agent started, the failed one as failed-to-send", () => {

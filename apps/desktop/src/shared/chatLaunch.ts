@@ -16,6 +16,7 @@ import type {
   ChatLaunchStageId,
   ChatLaunchStageStatus,
 } from "./types/chatLaunch";
+import { stripAttachmentTokens } from "./attachmentLabels";
 import { BRAND } from "./brand";
 import { normalizeSessionLeadConfig } from "./lead";
 import { normalizeSessionWorkGroup } from "./workGroups";
@@ -168,8 +169,9 @@ function chatLaunchStageIds(args: { includeCloud?: boolean; includeFetch: boolea
     && (id !== "environment" || args.includeEnvironment));
 }
 
+/** A title from prompt text: one line, without its `[Image #1]` attachment tokens. Empty when the prompt was only those. */
 function clipLaunchTitle(text: string, max: number): string {
-  const trimmed = text.trim().replace(/\s+/g, " ");
+  const trimmed = stripAttachmentTokens(text).trim().replace(/\s+/g, " ");
   return trimmed.length > max ? `${trimmed.slice(0, max - 1)}…` : trimmed;
 }
 
@@ -260,7 +262,7 @@ export function createChatLaunchSnapshot(args: {
     baseRef: null,
     worktreePath: null,
     templateName: args.templateName ?? null,
-    title: launch.title?.trim() || clipLaunchTitle(launch.displayPrompt?.trim() || prompt || "New chat", 80) || "New chat",
+    title: launch.title?.trim() || clipLaunchTitle(launch.displayPrompt?.trim() || prompt, 80) || "New chat",
     prompt: {
       text: chat?.message.text ?? prompt,
       displayText: launch.displayPrompt ?? chat?.message.displayText ?? null,
@@ -337,9 +339,9 @@ function chatLaunchStageActiveLabel(
 ): string {
   switch (id) {
     case "computer":
-      return "Making computer";
+      return "Setting up cloud workspace";
     case "join":
-      return "Joining your account";
+      return "Connecting cloud workspace";
     case "clone":
       return "Cloning repository";
     case "fetch":
@@ -413,11 +415,186 @@ export function chatLaunchHasWarnings(launch: Pick<ChatLaunchSnapshot, "stages">
   return launch.stages.some((stage) => stage.status === "warning" || stage.status === "failed");
 }
 
-function chatLaunchActiveStage(launch: Pick<ChatLaunchSnapshot, "stages">): ChatLaunchStage | null {
-  return launch.stages.find((stage) => stage.status === "running")
+function chatLaunchActiveStage(launch: Pick<ChatLaunchSnapshot, "kind" | "stages">): ChatLaunchStage | null {
+  return launch.stages.find((stage) => stage.status === "running" && !isEnvironmentInBackground(stage, launch.kind))
     ?? launch.stages.find((stage) => stage.status === "failed")
     ?? launch.stages.find((stage) => stage.status === "pending")
+    ?? launch.stages.find((stage) => stage.status === "running")
     ?? null;
+}
+
+/**
+ * The setup's blocking steps are over and only background steps still run:
+ * nothing waits for it any more. An ADE Cloud launch's record carries no
+ * steps, only the host's sentence (`runBackgroundSetup` in chatLaunchService).
+ * A lane-only launch starts no agent, so the host never detaches its setup.
+ */
+export function isEnvironmentInBackground(
+  stage: Pick<ChatLaunchStage, "id" | "status" | "steps" | "detail">,
+  kind?: ChatLaunchKind,
+): boolean {
+  if (kind === "lane" || stage.id !== "environment" || stage.status !== "running") return false;
+  const steps = stage.steps ?? [];
+  if (steps.some((step) => step.phase === "background")) {
+    return steps.every((step) => step.phase === "background" || step.status === "completed" || step.status === "skipped");
+  }
+  return /\bcontinues? in the background\b/i.test(stage.detail ?? "");
+}
+
+/** What a setup in the background is doing, never the host's raw "Template: 1 step(s) continue…" sentence. */
+function environmentBackgroundText(stage: Pick<ChatLaunchStage, "steps" | "detail">): string {
+  const background = stage.steps?.filter((step) => step.phase === "background") ?? [];
+  const installs = background.length
+    ? background.some((step) => step.kind === "dependencies" || /\b(install|packages?|dependenc|deps)/i.test(step.label))
+    : /\b(install|packages?|dependenc|deps)/i.test(stage.detail ?? "");
+  return installs ? "Installing packages in background" : "Running in background";
+}
+
+const cleanTemplateName = (name: string | null | undefined): string | null =>
+  name?.replace(/\s*\(auto-background\)/gi, "").trim() || null;
+
+/**
+ * The stages worth a row. A stage a DAEX Cloud launch skipped without a word is
+ * one this app guessed and the computer never had (the fetch, on a fresh
+ * clone), so it has none. A launch that was stopped keeps every row: there
+ * "skipped" says what never ran.
+ */
+export function chatLaunchVisibleStages(launch: Pick<ChatLaunchSnapshot, "stages" | "phase" | "cloud">): ChatLaunchStage[] {
+  if (!launch.cloud || launch.phase === "cancelled" || launch.cloud.computerGone) return launch.stages;
+  return launch.stages.filter((stage) => stage.status !== "skipped" || Boolean(stage.detail?.trim() || stage.error?.trim()));
+}
+
+export type ChatLaunchMilestoneId = "workspace" | "repository" | "environment" | "agent";
+
+/** One of the few steps a person follows; the stages behind it are in the card's Details. */
+export type ChatLaunchMilestone = {
+  id: ChatLaunchMilestoneId;
+  status: ChatLaunchStageStatus;
+  label: string;
+  detail: string | null;
+  /** The running stage's own percent, for the row. */
+  percent: number | null;
+  /** How much of the milestone is over, 0 to 100, for the rail. */
+  progress: number;
+  error: string | null;
+  startedAt: string | null;
+  endedAt: string | null;
+  /** The environment only: it goes on, and nothing waits for it. */
+  background: boolean;
+};
+
+const MILESTONE_STAGES: ReadonlyArray<readonly [ChatLaunchMilestoneId, readonly ChatLaunchStageId[]]> = [
+  ["workspace", ["computer", "join"]],
+  ["repository", ["clone", "fetch", "checkout"]],
+  ["environment", ["environment"]],
+  ["agent", ["agent"]],
+];
+
+function milestoneStatus(stages: readonly ChatLaunchStage[], phase: ChatLaunchPhase): ChatLaunchStageStatus {
+  const has = (status: ChatLaunchStageStatus) => stages.some((stage) => stage.status === status);
+  if (has("failed")) return "failed";
+  if (has("running")) return "running";
+  if (has("pending")) {
+    // Between two of its stages the milestone still runs.
+    return stages.every((stage) => stage.status === "pending") || phase === "failed" ? "pending" : "running";
+  }
+  if (has("warning")) return "warning";
+  if (has("skipped") && (phase === "cancelled" || !has("done"))) return "skipped";
+  return "done";
+}
+
+function milestoneLabel(id: ChatLaunchMilestoneId, running: boolean, kind: ChatLaunchKind): string {
+  switch (id) {
+    case "workspace":
+      return running ? "Setting up cloud workspace" : "Cloud workspace";
+    case "repository":
+      return running ? "Preparing repository" : "Repository";
+    case "environment":
+      return running ? "Setting up environment" : "Environment";
+    case "agent":
+      if (kind === "cli") return running ? "Starting CLI session" : "CLI session";
+      return running ? "Starting agent" : "Agent";
+  }
+}
+
+function milestoneDetail(
+  id: ChatLaunchMilestoneId,
+  status: ChatLaunchStageStatus,
+  stages: readonly ChatLaunchStage[],
+  current: ChatLaunchStage | null,
+  launch: Pick<ChatLaunchSnapshot, "kind" | "stages" | "templateName" | "cloud">,
+): string | null {
+  const said = (stageId: ChatLaunchStageId) => stages.find((stage) => stage.id === stageId)?.detail?.trim() || null;
+  const context = { kind: launch.kind, templateName: launch.templateName };
+  switch (id) {
+    case "workspace":
+      if (status === "running" && current?.id === "join") {
+        // The card's own notice has the approval link and its words.
+        return launch.cloud?.approvalUrl ? "Waiting for your approval" : said("join") ?? said("computer");
+      }
+      return said("computer");
+    case "repository": {
+      if (status === "pending") return null;
+      if (status === "failed") return current ? chatLaunchStageLabel(current.id, context) : null;
+      if (status === "running" && current) {
+        const copy = chatLaunchCopyText(current, launch.stages);
+        if (copy) return copy;
+        if (current.id === "clone") return said("clone") ?? chatLaunchStageActiveLabel("clone", context);
+        if (current.id === "fetch") return said("fetch") ?? chatLaunchStageActiveLabel("fetch", context);
+        return chatLaunchStageActiveLabel(current.id, context);
+      }
+      if (status === "warning") return stages.find((stage) => stage.status === "warning")?.detail?.trim() || null;
+      return said("clone") ?? said("checkout") ?? said("fetch");
+    }
+    case "environment": {
+      const running = current?.steps?.find((step) => step.status === "running")?.label;
+      return (status === "running" ? running : null) || cleanTemplateName(said("environment")) || cleanTemplateName(launch.templateName);
+    }
+    case "agent":
+      return launch.cloud?.signIn && status !== "done" && status !== "failed" ? "Waiting for sign-in" : said("agent");
+  }
+}
+
+/**
+ * The launch as the setup card, its rail and the slide-out show it: the cloud
+ * workspace (a DAEX Cloud launch only), the repository, the environment (only
+ * when there is one) and the agent.
+ */
+export function chatLaunchMilestones(
+  launch: Pick<ChatLaunchSnapshot, "kind" | "phase" | "stages" | "templateName" | "cloud">,
+): ChatLaunchMilestone[] {
+  const visible = chatLaunchVisibleStages(launch);
+  return MILESTONE_STAGES.flatMap(([id, stageIds]) => {
+    const stages = visible.filter((stage) => stageIds.includes(stage.id));
+    if (stages.length === 0) return [];
+    const status = milestoneStatus(stages, launch.phase);
+    const background = stages.some((stage) => isEnvironmentInBackground(stage, launch.kind));
+    const current = stages.find((stage) => stage.status === "failed")
+      ?? stages.find((stage) => stage.status === "running")
+      ?? stages.find((stage) => stage.status === "pending")
+      ?? null;
+    const percent = status === "running" ? current?.percent ?? null : null;
+    const steps = id === "environment" && status === "running" ? current?.steps ?? [] : [];
+    const over = steps.length > 0
+      ? steps.filter((step) => step.status === "completed" || step.status === "skipped").length / steps.length
+      : stages.filter((stage) => FINISHED_STAGE_STATUSES.includes(stage.status)).length;
+    const settled = status !== "running" && status !== "pending";
+    const errorStage = stages.find((stage) => stage.status === "failed" && stage.error?.trim())
+      ?? stages.find((stage) => stage.status === "warning" && stage.error?.trim())
+      ?? null;
+    return [{
+      id,
+      status,
+      label: background ? "Environment" : milestoneLabel(id, status === "running", launch.kind),
+      detail: background ? environmentBackgroundText(stages[0]!) : milestoneDetail(id, status, stages, current, launch),
+      percent,
+      progress: Math.round(((over + (percent ?? 0) / 100) / stages.length) * 100),
+      error: errorStage?.error?.trim() || null,
+      startedAt: stages.find((stage) => stage.startedAt)?.startedAt ?? null,
+      endedAt: settled ? stages.reduce<string | null>((last, stage) => stage.endedAt ?? last, null) : null,
+      background,
+    }];
+  });
 }
 
 /** A cancel's confirm, on every screen, when someone used the launch's computer (`computerInUse`): that work goes with it. */
@@ -453,23 +630,16 @@ export function chatLaunchStatusLine(launch: ChatLaunchSnapshot): string {
   // "Confirm in the window that opened": the one stage that can wait on the person.
   if (active.id === "join" && active.status === "running" && active.detail?.trim()) return `${label} · ${active.detail.trim()}`;
   if (active.id === "environment") {
+    if (isEnvironmentInBackground(active, launch.kind)) return environmentBackgroundText(active);
     const step = active.steps?.find((entry) => entry.status === "running");
     if (step) return `${label} · ${step.label}`;
     // Between runs, what the host is doing about it ("…ADE is moving this computer to Medium").
     const detail = active.detail?.trim();
-    if (detail && detail !== launch.templateName?.trim()) return `${label} · ${detail}`;
+    if (detail && cleanTemplateName(detail) !== cleanTemplateName(launch.templateName)) return `${label} · ${detail}`;
   }
   // A computer bigger than the size asked for says why ("Medium: this repo's setup needed more than 4 GB before.").
   if (active.id === "computer" && launch.cloud?.sizeNote?.trim()) return `${label} · ${launch.cloud.sizeNote.trim()}`;
   return label;
-}
-
-/** Stages finished (done/skipped/warning) over stages shown, for compact progress rails. */
-export function chatLaunchProgress(launch: Pick<ChatLaunchSnapshot, "stages">): { done: number; total: number } {
-  const total = launch.stages.length;
-  const done = launch.stages.filter((stage) =>
-    stage.status === "done" || stage.status === "skipped" || stage.status === "warning").length;
-  return { done, total };
 }
 
 /** Apply an incoming snapshot only if it is newer than the one held. */
@@ -570,13 +740,13 @@ export function buildLaneSetupCard(snapshot: ChatLaunchSnapshot, nowMs: number):
   const context = { kind: snapshot.kind, templateName: snapshot.templateName };
   // Its open steps read "skipped", so the cancel decides before the steps do.
   const cancelled = snapshot.phase === "cancelled";
-  const rows: AdeCardRow[] = snapshot.stages.map((stage) => {
+  const rows: AdeCardRow[] = chatLaunchVisibleStages(snapshot).map((stage) => {
     const duration = formatChatLaunchDuration(chatLaunchStageDurationMs(stage, nowMs));
     // A warning keeps its detail ("Fetch timed out; using …") and adds why it warns.
     const copyText = chatLaunchCopyText(stage, snapshot.stages);
     const text = stage.status === "warning" && stage.error && stage.detail
       ? `${stage.detail} — ${stage.error}`
-      : stage.error ?? (copyText ? null : stage.detail);
+      : stage.error ?? (copyText ? null : isEnvironmentInBackground(stage, snapshot.kind) ? environmentBackgroundText(stage) : stage.detail);
     // The card keeps no steps, so what they left out goes here.
     const notes = stage.steps?.map((step) => step.note) ?? [];
     const detail = [...notes, text, stage.status === "running" ? null : duration || null]

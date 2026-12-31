@@ -8674,9 +8674,10 @@ struct LaneEnvInitStep: Codable, Equatable, Identifiable {
   var error: String?
   var durationMs: Int?
   var stepId: String? = nil
+  var phase: String? = nil
 
   enum CodingKeys: String, CodingKey {
-    case kind, label, status, error, durationMs
+    case kind, label, status, error, durationMs, phase
     case stepId = "id"
   }
 }

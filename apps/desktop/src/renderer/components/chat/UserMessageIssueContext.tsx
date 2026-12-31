@@ -17,6 +17,7 @@ export function UserMessageIssueContext({
   mode,
   sessionId,
   accepted = false,
+  launchMessageId = null,
 }: {
   attachments: AgentChatFileRef[];
   contextAttachments: AgentChatContextAttachment[];
@@ -25,6 +26,8 @@ export function UserMessageIssueContext({
   sessionId?: string | null;
   /** The message reached the agent; image previews show a small check. */
   accepted?: boolean;
+  /** Synthetic launch message id (`launch-prompt:*` / `launch-queued:*`), null for real transcript messages. */
+  launchMessageId?: string | null;
 }) {
   // The machine that owns this chat, so attachment previews read from it.
   // Taken from the chat's runtime scope rather than a prop: this renders inside
@@ -82,6 +85,7 @@ export function UserMessageIssueContext({
         machinePin={machinePin}
         mode={mode}
         accepted={accepted}
+        launchMessageId={launchMessageId}
         className="mt-1 px-0 py-0"
         onOpenContext={(attachment) => {
           if (attachment.type === "linear_issue") {

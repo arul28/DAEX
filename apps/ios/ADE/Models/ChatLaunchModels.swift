@@ -17,6 +17,7 @@ import Foundation
 enum ChatLaunchKind: String, Codable, Equatable {
   case chat
   case cli
+  case lane
 
   init(from decoder: Decoder) throws {
     let raw = try decoder.singleValueContainer().decode(String.self)

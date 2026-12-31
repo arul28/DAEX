@@ -30,22 +30,24 @@ struct WorkLaneSetupTranscriptCard: View {
   }
 
   private func liveCard(_ snapshot: ChatLaunchSnapshot) -> some View {
-    WorkLaneSetupCompactCard(
+    let stages = chatLaunchVisibleStages(snapshot)
+    return WorkLaneSetupCompactCard(
       title: chatLaunchCardTitle(snapshot),
       laneName: snapshot.laneName,
       phaseStatus: WorkChatLaunchTone.phaseStatus(snapshot),
-      rows: snapshot.stages.map { stage in
-        WorkLaneSetupCompactRow(
+      rows: stages.map { stage in
+        let background = chatLaunchIsEnvironmentInBackground(stage, kind: snapshot.kind)
+        return WorkLaneSetupCompactRow(
           symbol: chatLaunchStageSymbol(stage.id, kind: snapshot.kind, templateName: snapshot.templateName),
-          status: stage.status,
+          status: background ? .done : stage.status,
           label: chatLaunchStageLabel(stage.id, kind: snapshot.kind, templateName: snapshot.templateName),
-          detail: stage.detail?.trimmingCharacters(in: .whitespacesAndNewlines),
+          detail: background ? chatLaunchEnvironmentBackgroundText(stage) : stage.detail?.trimmingCharacters(in: .whitespacesAndNewlines),
           percent: stage.id == .checkout && stage.status == .running ? stage.percent : nil,
-          startedAt: stage.startedAt,
-          endedAt: stage.endedAt
+          startedAt: background ? nil : stage.startedAt,
+          endedAt: background ? nil : stage.endedAt
         )
       },
-      rail: chatLaunchRailSegments(snapshot.stages)
+      rail: chatLaunchRailSegments(snapshot)
     )
   }
 
@@ -87,10 +89,11 @@ func workLaneSetupPayloadPhaseStatus(_ card: WorkAdeCardModel) -> ChatLaunchStag
 /// Whether the live snapshot describes the same stages as the card, matched
 /// by each row's `key` (its stage id).
 func workLaneSetupCardMatchesSnapshot(_ card: WorkAdeCardModel, _ snapshot: ChatLaunchSnapshot) -> Bool {
-  guard !snapshot.stages.isEmpty else { return false }
+  let stages = chatLaunchVisibleStages(snapshot)
+  guard !stages.isEmpty else { return false }
   if card.rows.isEmpty { return true }
   // Every lane_setup row carries its stage id as `key`.
-  return card.rows.map(\.key) == snapshot.stages.map { Optional($0.id.rawValue) }
+  return card.rows.map(\.key) == stages.map { Optional($0.id.rawValue) }
 }
 
 /// The host's card title, or "" when it sent none (the card model substitutes

@@ -11,11 +11,14 @@ import {
   noteChatLaunchPromptRestored,
   recordChatLaunchAcceptedHeldPaths,
   removeChatLaunch,
+  removeChatLaunchQueuedAttachmentOwners,
   removeOptimisticQueuedMessage,
   registerChatLaunchLocalRecord,
   resetChatLaunchStartFailure,
   setChatLaunchCopyStep,
+  setChatLaunchQueuedAttachmentOwners,
   setChatLaunchWakeWait,
+  transferChatLaunchQueuedAttachmentOwners,
 } from "../../../state/chatLaunchStore";
 import {
   isUnavailableOnConnectedHostMessage,
@@ -48,6 +51,7 @@ import { CLOUD_COMPUTER_SIGNED_OUT_CONNECT } from "../../../../shared/cloudMac";
 import { BRAND } from "../../../../shared/brand";
 import type { ChatLaunchCopyFirst, ChatLaunchLocalRecord } from "../../../state/chatLaunchStore";
 import { resolveCloudLaunchAttachmentSources } from "./cloudLaunchAttachmentSources";
+import { attachmentMachine } from "../draftAttachmentSources";
 import { keepUpstreamMessage } from "../../upstream/upstreamMessages";
 
 /**
@@ -558,21 +562,57 @@ export function queueChatLaunchMessage(
   const clientSendId = newClientSendId();
   const optimisticId = `local:${clientSendId}`;
   const queued = toQueuedMessage(message, { id: optimisticId, createdAt: new Date().toISOString() });
+  const localRecord = getChatLaunchLocalRecord(launchId);
+  const capturedOwner = options.attachmentOwner ?? localRecord?.attachmentOwner ?? localRecord?.pin ?? null;
+  // Capture per-attachment ownership once at enqueue time so preview and upload
+  // agree even if another warm project stages the same path while this send waits.
+  const capturedOwnersByPath = new Map<string, OpenProjectBinding>();
+  if (queued.attachments?.length) {
+    const owners: Array<{ path: string; owner: OpenProjectBinding }> = [];
+    for (const file of queued.attachments) {
+      if (file.type === "image-url") continue;
+      const owner = options.attachmentOwner ?? attachmentMachine(file.path) ?? capturedOwner;
+      if (owner) {
+        capturedOwnersByPath.set(file.path, owner);
+        owners.push({ path: file.path, owner });
+      }
+    }
+    if (localRecord?.args.cloud) setChatLaunchQueuedAttachmentOwners(launchId, optimisticId, owners);
+  }
   appendOptimisticQueuedMessage(launchId, queued);
   const send = async (): Promise<{ issueContextKept: boolean }> => {
     await whenHostAccepted(launchId);
     const { id: _id, createdAt: _createdAt, ...fields } = queued;
     const pin = requireChatPin(pinFor(launchId));
-    const isCloudLaunch = getChatLaunchEntry(launchId)?.snapshot.cloud != null;
+    const entryBefore = getChatLaunchEntry(launchId);
+    const isCloudLaunch = entryBefore?.snapshot.cloud != null;
+    const knownHostIds = new Set(
+      (entryBefore?.snapshot.queuedMessages ?? []).map((entry) => entry.id).filter((id) => !id.startsWith("local:")),
+    );
     const attachmentSources = isCloudLaunch && fields.attachments?.length
-      ? await resolveCloudLaunchAttachmentSources(fields.attachments, options.attachmentOwner ?? null)
+      ? await resolveCloudLaunchAttachmentSources(fields.attachments, capturedOwner, {
+        authoritativeOwner: options.attachmentOwner ?? null,
+        authoritativeOwnersByPath: capturedOwnersByPath,
+      })
       : null;
     const snapshot = attachmentSources
       ? await window.ade.chatLaunch.queueMessage({ launchId, ...fields, clientSendId }, pin, attachmentSources)
       : await window.ade.chatLaunch.queueMessage({ launchId, ...fields, clientSendId }, pin);
     // An older host answers an unknown launch with null instead of throwing.
     if (!snapshot) throw new Error(LAUNCH_NOT_FOUND_MESSAGE);
-    // The host's copy (its own id) replaces the stand-in.
+    // The host's copy replaces the stand-in: correlate strictly by `clientSendId`
+    // (or a single unambiguous newly added entry for older hosts); never fan out
+    // our attachment owners onto concurrent sends from another window.
+    const matchedHostId = snapshot.queuedMessages.some((entry) => entry.id === clientSendId)
+      ? clientSendId
+      : (() => {
+        const added = snapshot.queuedMessages.filter(
+          (entry) => !entry.id.startsWith("local:") && !knownHostIds.has(entry.id),
+        );
+        return added.length === 1 && added[0]!.text === queued.text ? added[0]!.id : null;
+      })();
+    if (matchedHostId) transferChatLaunchQueuedAttachmentOwners(launchId, optimisticId, matchedHostId);
+    else removeChatLaunchQueuedAttachmentOwners(launchId, optimisticId);
     removeOptimisticQueuedMessage(launchId, optimisticId);
     if (isCloudLaunch && fields.attachments?.length) {
       recordChatLaunchAcceptedHeldPaths(launchId, fields.attachments);
@@ -589,6 +629,7 @@ export function queueChatLaunchMessage(
     if (queueChains.get(launchId) === tail) queueChains.delete(launchId);
   });
   return delivery.catch((error: unknown) => {
+    removeChatLaunchQueuedAttachmentOwners(launchId, optimisticId);
     removeOptimisticQueuedMessage(launchId, optimisticId);
     throw error;
   });

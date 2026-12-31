@@ -51,16 +51,18 @@ func workCloudLaunchCancelMessage(_ entry: AccountCloudLaunchStore.Entry) -> Str
   return workCloudLaunchCancelDeletesUsedWork(entry) ? "\(base) \(workCloudLaunchInUseCancelNote)" : base
 }
 
-/// The row and page title: the first line of the message, else the lane.
+/// The row and page title: the first line of the message (without `[Image #k]` / `[File #k: …]` tokens), else the lane.
 func workCloudLaunchTitle(_ entry: AccountCloudLaunchStore.Entry) -> String {
-  let firstLine = entry.prompt
+  let cleaned = WorkAttachmentTokenGrammar.stripTokens(in: entry.prompt)
+  let firstLine = cleaned
     .split(whereSeparator: \.isNewline)
-    .first
-    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
+    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+    .first(where: { !$0.isEmpty }) ?? ""
   if !firstLine.isEmpty {
-    return firstLine.count > workCloudLaunchTitleLimit
-      ? String(firstLine.prefix(workCloudLaunchTitleLimit)) + "…"
-      : firstLine
+    let normalized = firstLine.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+    return normalized.count > workCloudLaunchTitleLimit
+      ? String(normalized.prefix(workCloudLaunchTitleLimit)) + "…"
+      : normalized
   }
   if let lane = nonEmptyTrimmed(entry.record?.laneName) ?? entry.laneName { return lane }
   return entry.isLane ? "New computer" : "New chat"
@@ -736,7 +738,7 @@ struct WorkCloudLaunchSetupCard: View {
             .padding(.top, 2)
           Text(cloudFirstLaunchSnapshotNotice)
             .font(.caption)
-            .foregroundStyle(ADEColor.textSecondary)
+            .foregroundStyle(ADEColor.textMuted)
             .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.top, 8)
@@ -1019,7 +1021,13 @@ struct WorkCloudLaunchSetupCard: View {
   @ViewBuilder
   private var setupLine: some View {
     if let setup = steps.setup {
-      stepLine("wrench.and.screwdriver", workCloudLaunchSetupLabel, setup)
+      let backgroundDetail: String? = {
+        guard steps.setupBackground else { return nil }
+        let raw = record?.stages.first(where: { $0.id == "environment" })?.detail ?? ""
+        let installs = raw.range(of: #"\b(install|packages?|dependenc|deps)"#, options: [.regularExpression, .caseInsensitive]) != nil
+        return installs ? "Installing packages in background" : "Running in background"
+      }()
+      stepLine("wrench.and.screwdriver", workCloudLaunchSetupLabel, setup, detail: backgroundDetail)
       WorkChatLaunchHairline()
     }
   }

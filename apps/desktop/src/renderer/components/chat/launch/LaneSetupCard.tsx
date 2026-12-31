@@ -1,5 +1,5 @@
 import { AddProjectSecretDialog } from "../ProjectSecretCard";
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import {
   ArrowClockwise,
@@ -22,7 +22,6 @@ import {
   TerminalWindow,
   Trash,
   UserCirclePlus,
-  Warning,
   Wrench,
   X,
   type Icon,
@@ -39,28 +38,28 @@ import {
   CHAT_LAUNCH_LANE_DELETED_TITLE,
   CHAT_LAUNCH_REFUSED_TITLE,
   CLOUD_LAUNCH_IN_USE_CANCEL_NOTE,
-  LANE_SETUP_CARD_TEMPLATE_METRIC,
   chatLaunchCopyText,
   chatLaunchErrorMessage,
   chatLaunchHasWarnings,
+  chatLaunchMilestones,
   chatLaunchStageDurationMs,
   chatLaunchStartedAt,
   chatLaunchStageLabel,
+  chatLaunchVisibleStages,
   formatChatLaunchDuration,
   isChatLaunchLaneDeleted,
   isChatLaunchRefused,
+  isEnvironmentInBackground,
+  type ChatLaunchMilestone,
+  type ChatLaunchMilestoneId,
 } from "../../../../shared/chatLaunch";
 import {
   CLOUD_FIRST_LAUNCH_SNAPSHOT_NOTICE,
-  CLOUD_WARM_SNAPSHOT_LABEL,
-  isWarmSnapshotLaunch,
   shouldShowFirstLaunchSnapshotNotice,
 } from "../../../../shared/accountCloudLaunches";
 import { cn } from "../../ui/cn";
 import { Banner } from "../../ui/notice";
-import { BranchIcon, LaneIcon } from "../../ui/vcsIcons";
 import { confirmDialog } from "../../ui/dialog";
-import { LaneNamingLabel } from "../../terminals/LaneNamingLabel";
 import { STANDARD_EASE } from "../../../lib/motion";
 import { openUrlInAdeBrowser } from "../../../lib/openExternal";
 import { getChatLaunchEntry, useChatLaunchHostReady } from "../../../state/chatLaunchStore";
@@ -71,26 +70,29 @@ import {
   retryChatLaunch,
   startChatLaunchNow,
 } from "./chatLaunchActions";
-import { LaunchProgressRail } from "./LaunchProgressRail";
 import { useLaunchDurationText } from "./launchClock";
-import { CloudMark } from "../../remoteTargets/cloudBrand";
 import {
-  Chip,
-  CloudDrift,
-  PHASE_TILE_TONE,
   StageErrorCallout,
   StageLine,
   StatusMark,
-  StepCardHeader,
+  STEP_CARD_FRAME_CLASS,
   TextAction,
   copyStepCardDetails,
   normalizeStatus,
-  stepCardFrameClass,
 } from "./stepCardParts";
 import { CLOUD_COMPUTER_LIMIT_CODE } from "../../../../shared/adeCloud";
 import { openCloudComputerLimitCard } from "../../cloudLane/CloudComputerLimitCard";
-import { ClaudeSignInReceipt, CloudSignInStep } from "./CloudSignInStep";
+import { ClaudeSignInReceipt } from "./CloudSignInStep";
+import {
+  CompactSignIn,
+  DetailsList,
+  LaneSetupHeader,
+  LaunchSignInStep,
+  ReadySummary,
+} from "./LaneSetupHeader";
 import { BRAND } from "../../../../shared/brand";
+
+export { LaunchAgentMark, launchProviderId } from "./LaneSetupHeader";
 
 /** A launch's own error text without Electron's wrapper; the raw text when the wrapper was all there was. */
 export function launchErrorText(raw: string): string {
@@ -98,10 +100,17 @@ export function launchErrorText(raw: string): string {
 }
 
 /**
- * The lane setup card: a header (phase tile, title, lane + base chips, live
- * elapsed), the shared segmented progress rail, then one row per stage the
- * host reports — `[stage icon] label  detail ........ duration [status]` —
- * with the environment's own steps nested underneath, then small text actions.
+ * The lane setup card: a header on the night sky (mark, title, then the lane,
+ * its repository and the computer's size in one line, live elapsed) that ends
+ * in the shared segmented progress rail, then one row per milestone
+ * (`chatLaunchMilestones`: cloud workspace, repository, environment, agent),
+ * then small text actions. Details opens the full record: one row per stage the
+ * host reports, with its time, and the environment's own steps underneath.
+ *
+ * While a cloud launch waits for a provider sign-in, that is the one thing to
+ * do: finished milestones fold into one line, and the sign-in step follows. In
+ * the slide-out it is one button, which opens the chat (or, for a launch with
+ * no chat yet, the same step in a dialog).
  *
  * Rendered in three places from the same snapshot: under the prompt bubble of
  * a chat whose lane is still being set up (`variant="thread"`), inside a row
@@ -112,9 +121,9 @@ export function launchErrorText(raw: string): string {
  * Colour carries status everywhere: running is ADE violet, done is emerald,
  * warning and failure are amber — never red (house rule in `shared/adeCard.ts`).
  *
- * Render cost: stage rows are memoized and the store keeps unchanged stage
- * objects across snapshots, so a checkout percent tick re-renders the card
- * shell, the rail and the checkout row only. Durations read the shared
+ * Render cost: milestone rows are memoized on their values and stage rows on
+ * their stage (the store keeps unchanged stage objects across snapshots), so a
+ * checkout percent tick re-renders the card shell, the rail and that row only. Durations read the shared
  * launch clock (`launchClock.ts`) and re-render just their own text.
  */
 
@@ -142,6 +151,19 @@ export function launchStageIcon(id: ChatLaunchStageId, context: { kind: ChatLaun
   }
 }
 
+function milestoneIcon(id: ChatLaunchMilestoneId, kind: ChatLaunchKind): Icon {
+  switch (id) {
+    case "workspace":
+      return Cloud;
+    case "repository":
+      return Files;
+    case "environment":
+      return Stack;
+    case "agent":
+      return launchStageIcon("agent", { kind });
+  }
+}
+
 const ENV_STEP_ICON: Record<LaneEnvInitStep["kind"], Icon> = {
   "env-files": Key,
   docker: ShippingContainer,
@@ -154,7 +176,7 @@ const ENV_STEP_ICON: Record<LaneEnvInitStep["kind"], Icon> = {
 
 /* ── Durations ──────────────────────────────────────────────────────────── */
 
-function StageDuration({ stage, className }: { stage: ChatLaunchStage; className?: string }) {
+function StageDuration({ stage, className }: { stage: Pick<ChatLaunchStage, "status" | "startedAt" | "endedAt">; className?: string }) {
   const live = stage.status === "running" && Boolean(stage.startedAt) && !stage.endedAt;
   const text = useLaunchDurationText(stage.startedAt, stage.endedAt, live);
   return (
@@ -162,12 +184,6 @@ function StageDuration({ stage, className }: { stage: ChatLaunchStage; className
       {text}
     </span>
   );
-}
-
-function LaunchElapsed({ snapshot, className }: { snapshot: ChatLaunchSnapshot; className?: string }) {
-  const live = !snapshot.endedAt && (snapshot.phase === "running" || snapshot.phase === "awaiting-client");
-  const text = useLaunchDurationText(chatLaunchStartedAt(snapshot), snapshot.endedAt, live);
-  return <span className={cn("shrink-0 tabular-nums", className)} data-testid="lane-setup-elapsed">{text}</span>;
 }
 
 function launchDurationMs(snapshot: ChatLaunchSnapshot, nowMs: number): number | null {
@@ -194,7 +210,8 @@ export function laneSetupTitle(snapshot: ChatLaunchSnapshot, nowMs = Date.now())
       return "Starting CLI session…";
     default:
       if (snapshot.cloud?.checking) return "Checking the lane…";
-      return "Setting up lane…";
+      if (snapshot.cloud?.signIn) return `Waiting for ${snapshot.cloud.signIn.label} sign-in`;
+      return snapshot.cloud ? `Setting up ${BRAND.CLOUD_NAME} lane…` : "Setting up lane…";
   }
 }
 
@@ -226,7 +243,9 @@ export function laneSetupActions(snapshot: ChatLaunchSnapshot): LaneSetupActions
   const failedStage = snapshot.stages.find((stage) => stage.status === "failed") ?? null;
   return {
     cancel: running && !snapshot.agentStarted,
-    startNow: running && !snapshot.agentStarted && environment?.status === "running",
+    // Start now skips the wait for the setup, so it needs one: not for a sign-in, and not once the setup went to the background.
+    startNow: running && !snapshot.agentStarted && !snapshot.cloud?.signIn
+      && environment?.status === "running" && !isEnvironmentInBackground(environment, snapshot.kind),
     retry: failed && !snapshot.cloud?.retryRefused && !snapshot.cloud?.retainedCliSignIn,
     startAnyway: failed && !snapshot.cloud?.computerGone && snapshot.laneCreated && failedStage?.id === "environment",
     delete: failed,
@@ -240,7 +259,8 @@ const EnvironmentSteps = React.memo(function EnvironmentSteps({ steps, compact }
   return (
     <ul
       className={cn(
-        "mb-1.5 ml-[9px] space-y-px border-l border-fg/[0.07] pl-[17px]",
+        "mb-1.5 space-y-px border-l border-fg/[0.07]",
+        compact ? "ml-[9px] pl-[17px]" : "ml-[19px] pl-[31px]",
         compact ? "text-[10.5px]" : "text-[length:calc(var(--chat-font-size)*11/14)]",
       )}
     >
@@ -287,7 +307,6 @@ const StageRow = React.memo(function StageRow({
   kind,
   templateName,
   compact,
-  showSteps,
   cloud,
   copyText,
 }: {
@@ -295,110 +314,107 @@ const StageRow = React.memo(function StageRow({
   kind: ChatLaunchKind;
   templateName: string | null;
   compact: boolean;
-  showSteps: boolean;
   cloud: boolean;
   /** The project copy to the person's own computer says itself in one line. */
   copyText: string | null;
 }) {
   const context = { kind, templateName };
-  const detail = copyText ? null : stage.detail?.trim() || null;
+  const background = isEnvironmentInBackground(stage, kind);
+  // The steps under the row say what a background setup does; the host's sentence is a log line.
+  const detail = copyText ? null : background ? "Running in background" : stage.detail?.trim() || null;
   const percent = (stage.id === "checkout" || stage.id === "clone") && stage.status === "running" ? stage.percent : null;
+  const stageError = (stage.status === "failed" || stage.status === "warning") ? stage.error?.trim() || null : null;
   return (
     <li data-testid="lane-setup-stage" data-stage-id={stage.id} data-stage-status={stage.status}>
       <StageLine
         icon={launchStageIcon(stage.id, context)}
-        status={stage.status}
+        status={background ? "done" : stage.status}
         label={copyText ?? chatLaunchStageLabel(stage.id, context)}
         detail={detail}
         percent={percent}
         compact={compact}
         cloud={cloud}
-        trailing={<StageDuration stage={stage} className="min-w-[3rem] shrink-0 text-right text-fg/35" />}
+        mark={background ? BACKGROUND_MARK : undefined}
+        trailing={<StageDuration stage={stage} className="min-w-[3rem] shrink-0 text-right text-fg/50" />}
       />
-      {(stage.status === "failed" || stage.status === "warning") && stage.error ? (
+      {stageError ? (
         <StageErrorCallout
-          error={launchErrorText(stage.error)}
+          error={launchErrorText(stageError)}
           compact={compact}
           className={compact ? "text-[10.5px]" : "text-[length:calc(var(--chat-font-size)*11/14)]"}
         />
       ) : null}
-      {stage.id === "environment" && showSteps && stage.steps?.length ? (
+      {stage.id === "environment" && stage.steps?.length ? (
         <EnvironmentSteps steps={stage.steps} compact={compact} />
       ) : null}
     </li>
   );
 });
 
-function DetailsList({ snapshot, compact }: { snapshot: ChatLaunchSnapshot; compact: boolean }) {
-  const rows: Array<[string, string, boolean?]> = [];
-  if (snapshot.branchRef) rows.push(["Branch", snapshot.branchRef.replace(/^refs\/heads\//, ""), true]);
-  if (snapshot.baseRef) rows.push(["Base", snapshot.baseRef, true]);
-  if (snapshot.worktreePath) rows.push(["Worktree", snapshot.worktreePath, true]);
-  if (snapshot.templateName) rows.push([LANE_SETUP_CARD_TEMPLATE_METRIC, snapshot.templateName]);
-  if (snapshot.error) rows.push(["Error", launchErrorText(snapshot.error)]);
-  if (rows.length === 0) return null;
+/** A milestone that goes on while nothing waits for it: a still dot, not a spinner. */
+const BACKGROUND_MARK = (
+  <span className="grid h-4 w-4 shrink-0 place-items-center" data-launch-glyph="background" aria-hidden>
+    <span className="h-1.5 w-1.5 rounded-full bg-fg/30" />
+  </span>
+);
+
+const MilestoneRow = React.memo(function MilestoneRow({
+  milestone,
+  kind,
+  compact,
+  cloud,
+}: {
+  milestone: ChatLaunchMilestone;
+  kind: ChatLaunchKind;
+  compact: boolean;
+  cloud: boolean;
+}) {
+  const { status, background, error } = milestone;
   return (
-    <dl
-      data-testid="lane-setup-details"
-      className={cn(
-        "mt-2 grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 rounded-md border border-fg/[0.05] bg-black/[0.12] px-2.5 py-2",
-        compact ? "text-[10.5px]" : "text-[length:calc(var(--chat-font-size)*11/14)]",
-      )}
+    <li
+      data-testid="lane-setup-milestone"
+      data-milestone-id={milestone.id}
+      data-milestone-status={background ? "background" : status}
     >
-      {rows.map(([label, value, mono]) => (
-        <React.Fragment key={label}>
-          <dt className="text-fg/35">{label}</dt>
-          <dd className={cn("min-w-0 truncate", label === "Error" ? "text-amber-200/80" : "text-fg/60", mono && "font-mono")} title={value}>
-            {value}
-          </dd>
-        </React.Fragment>
-      ))}
-    </dl>
+      <StageLine
+        icon={milestoneIcon(milestone.id, kind)}
+        status={background ? "done" : status}
+        label={milestone.label}
+        detail={milestone.detail}
+        percent={milestone.percent}
+        compact={compact}
+        cloud={cloud}
+        mark={background ? BACKGROUND_MARK : undefined}
+        trailing={background ? null : <StageDuration stage={milestone} className="min-w-[3rem] shrink-0 text-right text-fg/50" />}
+      />
+      {error ? (
+        <StageErrorCallout
+          error={launchErrorText(error)}
+          compact={compact}
+          className={compact ? "text-[10.5px]" : "text-[length:calc(var(--chat-font-size)*11/14)]"}
+        />
+      ) : null}
+    </li>
   );
-}
+}, (a, b) => a.kind === b.kind && a.compact === b.compact && a.cloud === b.cloud
+  && (Object.keys(a.milestone) as Array<keyof ChatLaunchMilestone>).every((key) => a.milestone[key] === b.milestone[key]));
 
-
-function CardHeader({ snapshot, metaSize }: { snapshot: ChatLaunchSnapshot; metaSize: string }) {
-  const failed = snapshot.phase === "failed";
-  const cloud = snapshot.cloud != null;
-  const base = snapshot.baseRef ?? (snapshot.branchRef ? snapshot.branchRef.replace(/^refs\/heads\//, "") : null);
-  const makingComputer = cloud && snapshot.stages.some((stage) => stage.id === "computer" && stage.status === "running");
-  // Running ADE Cloud launches wear the blue; failed stays amber, done green.
-  const tileTone = cloud && (snapshot.phase === "running" || snapshot.phase === "awaiting-client")
-    ? "adec-tile"
-    : PHASE_TILE_TONE[snapshot.phase];
+/** The full record: every stage the host reports, with its time and steps. */
+function StageList({ snapshot, compact }: { snapshot: ChatLaunchSnapshot; compact: boolean }) {
   return (
-    <StepCardHeader
-      backdrop={makingComputer ? <CloudDrift /> : null}
-      tileTone={tileTone}
-      tileIcon={failed ? <Warning size={13} weight="bold" /> : cloud ? <CloudMark size={13} bold /> : <LaneIcon size={13} weight="bold" />}
-      title={laneSetupTitle(snapshot)}
-      titleTestId="lane-setup-title"
-      failed={failed}
-      // A refused launch made nothing, so it has no time to show.
-      trailing={isChatLaunchRefused(snapshot) ? null : <LaunchElapsed snapshot={snapshot} className={cn("ml-auto text-fg/38", metaSize)} />}
-      metaSize={metaSize}
-      chips={(
-        <>
-          <Chip title={snapshot.laneName}>
-            <LaneIcon size={10} className="text-violet-300/80" />
-            <span className="min-w-0 truncate"><LaneNamingLabel laneName={snapshot.laneName} naming={snapshot.laneNaming} /></span>
-          </Chip>
-          {base ? (
-            <Chip title={base} mono>
-              <BranchIcon size={10} className="text-fg/40" />
-              <span className="min-w-0 truncate">{base}</span>
-            </Chip>
-          ) : null}
-          {isWarmSnapshotLaunch(snapshot.cloud?.snapshot) ? (
-            <Chip title={CLOUD_WARM_SNAPSHOT_LABEL}>
-              <Lightning size={10} weight="fill" className="text-fg/55" />
-              <span data-testid="lane-setup-warm-snapshot">{CLOUD_WARM_SNAPSHOT_LABEL}</span>
-            </Chip>
-          ) : null}
-        </>
-      )}
-    />
+    <ul className={cn("mt-1.5 border-t border-fg/[0.06]", compact ? "divide-y divide-fg/[0.045]" : "ade-lsc-rows")} aria-label="All setup stages">
+      {chatLaunchVisibleStages(snapshot).map((stage) => (
+        <StageRow
+          key={stage.id}
+          stage={stage}
+          kind={snapshot.kind}
+          templateName={snapshot.templateName}
+          compact={compact}
+          cloud={snapshot.cloud != null}
+          copyText={chatLaunchCopyText(stage, snapshot.stages)}
+        />
+      ))}
+    </ul>
   );
 }
 
@@ -410,6 +426,7 @@ export function LaneSetupCard({
   className,
   onOpen,
   showTitle = true,
+  inlineTerminalSignIn = false,
 }: {
   snapshot: ChatLaunchSnapshot;
   variant?: LaneSetupCardVariant;
@@ -417,12 +434,15 @@ export function LaneSetupCard({
   /** Slide-out only: open the chat / CLI session once it exists. */
   onOpen?: (() => void) | null;
   showTitle?: boolean;
+  /** Render Claude/Codex/terminal sign-in inline when mounted outside a pane with a composer slot (e.g. CloudCliLaunchCard). */
+  inlineTerminalSignIn?: boolean;
 }) {
   const compact = variant === "compact";
   const reduceMotion = useReducedMotion();
   const hostReady = useChatLaunchHostReady(snapshot.launchId);
   const [detailsOpen, setDetailsOpen] = useState(false);
-  const [expandedPendingKey, setExpandedPendingKey] = useState<string | null>(null);
+  const [readyOpen, setReadyOpen] = useState(false);
+  const milestones = useMemo(() => chatLaunchMilestones(snapshot), [snapshot]);
   const [busy, setBusy] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -447,12 +467,9 @@ export function LaneSetupCard({
       `What happened: ${chatLaunchErrorMessage(failedStage?.error?.trim() || snapshot.error?.trim() || "", "Setup stopped.")}`,
     ], "launch details");
   };
-  const envStage = snapshot.stages.find((stage) => stage.id === "environment");
-  const showEnvSteps = Boolean(detailsOpen || envStage?.status === "running" || envStage?.status === "failed");
   const { binding: secretPin } = useChatRuntimeScope();
   const [addingSecrets, setAddingSecrets] = useState(false);
   const needsInput = failed && [snapshot.error, ...snapshot.stages.map((s) => s.error)].some((error) => error?.includes("Needs you"));
-  const hasDetails = Boolean(snapshot.branchRef || snapshot.baseRef || snapshot.worktreePath || snapshot.templateName || (snapshot.error && !refused));
 
   const run = (name: string, action: () => Promise<void>) => {
     if (busy) return;
@@ -539,21 +556,24 @@ export function LaneSetupCard({
   const signIn = !failed && snapshot.phase !== "cancelled" ? snapshot.cloud?.signIn ?? null : null;
   const textSize = compact ? "text-[11.5px]" : "text-[length:calc(var(--chat-font-size)*12/14)]";
   const metaSize = compact ? "text-[10.5px]" : "text-[length:calc(var(--chat-font-size)*11/14)]";
-  // In compact failure panels (the corner slide-out), collapse untouched trailing
-  // pending stages by default so the failed step, its error and Retry/Cancel stay
-  // immediately visible without scrolling. Keyed on launch id + attempt timestamp
-  // so a reused card or retry collapses cleanly without an effect.
-  const canFoldPending = compact && failed && !refused;
-  const pendingFoldKey = `${snapshot.launchId}:${snapshot.startedAt}:${snapshot.endedAt ?? ""}`;
-  const showPendingInCompact = expandedPendingKey === pendingFoldKey;
-  const pendingStageCount = canFoldPending
-    ? snapshot.stages.reduce((count, stage) => count + (stage.status === "pending" ? 1 : 0), 0)
-    : 0;
-  const visibleStages = pendingStageCount > 0 && !showPendingInCompact
-    ? snapshot.stages.filter((stage) => stage.status !== "pending")
-    : snapshot.stages;
-  const showActions = hasDetails || (envStage?.steps?.length ?? 0) > 0 || Boolean(onOpen) || failureFix != null
-    || actions.startNow || actions.retry || actions.startAnyway || actions.delete || actions.cancel;
+  // Inside a chat pane, AgentChatPane renders Claude/Codex/terminal sign-in once above the composer;
+  // standalone panes without a composer (CloudCliLaunchCard) pass `inlineTerminalSignIn`.
+  const composerSignIn = !inlineTerminalSignIn && signIn != null
+    && (signIn.provider === "claude" || signIn.provider === "codex" || signIn.kind === "terminal");
+  const compactSignIn = compact ? signIn : null;
+  const threadSignIn = compact || composerSignIn ? null : signIn;
+  const framed = !compact || showTitle;
+  const ready = signIn && !compact ? milestones.filter(({ id, status }) => id !== "agent" && status === "done") : [];
+  const rows = compactSignIn
+    // The rail over the row has the progress; the slide-out keeps to the one thing to do.
+    ? []
+    : milestones.filter((milestone) => {
+      // The slide-out's failed row leads with what failed, not with what never ran.
+      if (compact && failed) return milestone.status !== "pending";
+      if (milestone.id === "agent") return threadSignIn == null;
+      return readyOpen || !ready.includes(milestone);
+    });
+  const showActions = !refused || Boolean(onOpen) || failureFix != null || actions.retry || actions.delete;
 
   return (
     <div
@@ -563,19 +583,16 @@ export function LaneSetupCard({
       className={cn(
         "font-sans",
         textSize,
-        compact
-          ? "w-full"
-          : stepCardFrameClass(failed),
+        framed ? STEP_CARD_FRAME_CLASS : "w-full",
         className,
       )}
+      data-failed={failed || undefined}
     >
       {showTitle ? (
-        <>
-          <CardHeader snapshot={snapshot} metaSize={metaSize} />
-          {refused ? null : <LaunchProgressRail stages={snapshot.stages} cloud={cloudLaunch} className="mb-1 mt-3" />}
-        </>
+        <LaneSetupHeader snapshot={snapshot} title={laneSetupTitle(snapshot)} milestones={milestones} />
       ) : null}
 
+      <div className={framed ? "ade-lsc-body" : undefined}>
       {needsInput ? <>
         <button className="kit-btn" type="button" onClick={() => setAddingSecrets(true)}>Add secrets</button>
         <AddProjectSecretDialog open={addingSecrets} onOpenChange={setAddingSecrets} pin={secretPin} onSaved={() => setAddingSecrets(false)} />
@@ -586,39 +603,15 @@ export function LaneSetupCard({
         </div>
       ) : (
         <>
-          <ul className="divide-y divide-fg/[0.045]" aria-label="Lane setup stages">
-            {visibleStages.map((stage) => (
-              <StageRow
-                key={stage.id}
-                stage={stage}
-                kind={snapshot.kind}
-                templateName={snapshot.templateName}
-                compact={compact}
-                showSteps={showEnvSteps}
-                cloud={cloudLaunch}
-                copyText={chatLaunchCopyText(stage, snapshot.stages)}
-              />
-            ))}
-          </ul>
-          {pendingStageCount > 0 ? (
-            <button
-              type="button"
-              onClick={() => setExpandedPendingKey((current) => (current === pendingFoldKey ? null : pendingFoldKey))}
-              className={cn(
-                "mt-0.5 inline-flex items-center gap-1 rounded px-1 py-0.5 text-fg/40 transition-colors hover:bg-fg/[0.04] hover:text-fg/70",
-                metaSize,
-              )}
-            >
-              <CaretRight
-                size={9}
-                weight="bold"
-                aria-hidden
-                className={cn("transition-transform duration-150", showPendingInCompact && "rotate-90")}
-              />
-              {showPendingInCompact
-                ? "Hide remaining steps"
-                : `${pendingStageCount} remaining ${pendingStageCount === 1 ? "step" : "steps"}`}
-            </button>
+          {ready.length > 0 ? (
+            <ReadySummary snapshot={snapshot} milestones={ready} expanded={readyOpen} onToggle={() => setReadyOpen((open) => !open)} />
+          ) : null}
+          {rows.length > 0 ? (
+            <ul className={compact ? "divide-y divide-fg/[0.045]" : "ade-lsc-rows"} aria-label="Lane setup steps">
+              {rows.map((milestone) => (
+                <MilestoneRow key={milestone.id} milestone={milestone} kind={snapshot.kind} compact={compact} cloud={cloudLaunch} />
+              ))}
+            </ul>
           ) : null}
         </>
       )}
@@ -652,20 +645,8 @@ export function LaneSetupCard({
       {snapshot.phase === "running" && (snapshot.cloud?.signedInProvider || snapshot.cloud?.claudeSignedIn) && !signIn && (
         <ClaudeSignInReceipt provider={snapshot.cloud.signedInProvider ?? "claude"} />
       )}
-      {signIn && (variant !== "thread" || (signIn.provider !== "claude" && signIn.provider !== "codex" && signIn.kind !== "terminal")) ? (
-        <CloudSignInStep
-          signIn={signIn}
-          cli={snapshot.kind === "cli"}
-          instanceId={snapshot.cloud?.instanceId ?? null}
-          machineKey={snapshot.cloud?.machineKey}
-          launchId={snapshot.launchId}
-          currentModelId={snapshot.modelId ?? null}
-          cloudOs={snapshot.cloud?.os ?? null}
-          testId="lane-setup-sign-in"
-          className="mt-1.5"
-          metaClassName={metaSize}
-        />
-      ) : null}
+      {compactSignIn ? <CompactSignIn snapshot={snapshot} signIn={compactSignIn} onOpen={onOpen ?? null} /> : null}
+      {threadSignIn ? <LaunchSignInStep snapshot={snapshot} signIn={threadSignIn} className="mt-1.5" metaClassName={metaSize} /> : null}
 
       {approvalUrl ? (
         <Banner
@@ -688,16 +669,6 @@ export function LaneSetupCard({
         />
       ) : null}
 
-      {cloudLaunch && !refused && !failed && snapshot.phase !== "cancelled" && shouldShowFirstLaunchSnapshotNotice(snapshot.cloud?.snapshot) ? (
-        <p
-          data-testid="lane-setup-snapshot-notice"
-          className={cn("mt-2 flex items-start gap-1.5 leading-snug text-fg/60", metaSize)}
-        >
-          <Lightning size={12} weight="fill" aria-hidden className="mt-0.5 shrink-0 text-fg/45" />
-          <span>{CLOUD_FIRST_LAUNCH_SNAPSHOT_NOTICE}</span>
-        </p>
-      ) : null}
-
       {gitWarning ? (
         <Banner
           layout="inline"
@@ -716,7 +687,8 @@ export function LaneSetupCard({
             transition={{ duration: 0.18, ease: STANDARD_EASE }}
             className="overflow-hidden"
           >
-            <DetailsList snapshot={snapshot} compact={compact} />
+            <StageList snapshot={snapshot} compact={compact} />
+            <DetailsList snapshot={snapshot} compact={compact} errorText={snapshot.error ? launchErrorText(snapshot.error) : null} />
           </motion.div>
         ) : null}
       </AnimatePresence>
@@ -738,20 +710,31 @@ export function LaneSetupCard({
       ) : null}
 
       {showActions ? (
-        <div className={cn("mt-1 flex min-w-0 flex-wrap items-center gap-x-1 gap-y-1 border-t border-fg/[0.05] pt-1.5 px-0", !compact && "-mx-1.5", metaSize)}>
-          {hasDetails || (envStage?.steps?.length ?? 0) > 0 ? (
-            <TextAction onClick={() => setDetailsOpen((open) => !open)} testId="lane-setup-details-toggle">
-              <CaretRight
-                size={10}
-                weight="bold"
-                aria-hidden
-                className={cn("transition-transform duration-150", detailsOpen && "rotate-90")}
-              />
+        <div className={cn(compact ? "mt-1.5 flex min-w-0 flex-wrap items-center gap-1" : "ade-lsc-foot", metaSize)}>
+          {!refused ? (
+            <button
+              type="button"
+              className={compact ? "inline-flex items-center gap-1 rounded-md py-0.5 pr-1.5 text-fg/60 transition-colors hover:text-fg" : "ade-lsc-details"}
+              aria-expanded={detailsOpen}
+              onClick={() => setDetailsOpen((open) => !open)}
+              data-testid="lane-setup-details-toggle"
+            >
+              <CaretRight size={10} weight="bold" aria-hidden className={cn("shrink-0 transition-transform duration-150", detailsOpen && "rotate-90")} />
               Details
-            </TextAction>
+            </button>
+          ) : null}
+          {!compact && cloudLaunch && !failed && snapshot.phase !== "cancelled" && shouldShowFirstLaunchSnapshotNotice(snapshot.cloud?.snapshot) ? (
+            <span
+              data-testid="lane-setup-snapshot-notice"
+              title={CLOUD_FIRST_LAUNCH_SNAPSHOT_NOTICE}
+              className="ml-3 inline-flex min-w-0 items-center gap-1 text-fg/50"
+            >
+              <Lightning size={10} weight="fill" aria-hidden className="shrink-0" />
+              <span className="min-w-0 truncate">Next launch here will be faster</span>
+            </span>
           ) : null}
           <span className="ml-auto" aria-hidden />
-          {onOpen ? (
+          {onOpen && !compactSignIn ? (
             <TextAction tone="primary" onClick={onOpen} testId="lane-setup-open">
               <ArrowSquareOut size={11} weight="bold" aria-hidden />
               Open
@@ -824,6 +807,7 @@ export function LaneSetupCard({
           ) : null}
         </div>
       ) : null}
+      </div>
     </div>
   );
 }

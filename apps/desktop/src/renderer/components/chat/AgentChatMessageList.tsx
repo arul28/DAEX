@@ -183,6 +183,7 @@ import {
   type UserMessageStatus,
   type UserMessageStatusTone,
 } from "../../../shared/chatUserMessageStatus";
+import { LAUNCH_PROMPT_PENDING_METADATA_KEY } from "./launch/chatLaunchSynthetic";
 import { formatLegacyProviderRetryActivityDetail } from "../../../shared/providerRetryPresentation";
 import { logRendererDebugEvent } from "../../lib/debugLog";
 import { isHostResumedNoticeEvent, isHostSleepNoticeEvent } from "../../../shared/hostSleepNotice";
@@ -1248,11 +1249,18 @@ const IOS_SIMULATOR_CONTEXT_PREFIX = "Selected iOS simulator context:";
  * Whether a user message's attachments reached the agent. Only a state that
  * proves delivery counts: `processed`, `delivered` or `inline`. A message with
  * no delivery state predates the field and was delivered. `accepted` ("Steering…",
- * not read yet), `queued`, `unprocessed` and `failed` do not get the check.
+ * not read yet), `queued`, `unprocessed` and `failed` do not get the check,
+ * nor does a launch's opening prompt before its agent starts.
  */
 function userMessageAttachmentsAccepted(event: Extract<AgentChatEvent, { type: "user_message" }>): boolean {
+  if (event.metadata?.[LAUNCH_PROMPT_PENDING_METADATA_KEY] === true) return false;
   const state = event.deliveryState;
   return state === undefined || state === "processed" || state === "delivered" || state === "inline";
+}
+
+function syntheticLaunchMessageId(event: Extract<AgentChatEvent, { type: "user_message" }>): string | null {
+  const id = event.messageId;
+  return id && (id.startsWith("launch-prompt:") || id.startsWith("launch-queued:")) ? id : null;
 }
 
 function UserMessageSendConfirmations({
@@ -3587,6 +3595,7 @@ function renderEvent(
                 mode={options?.surfaceMode ?? "standard"}
                 sessionId={options?.sessionId}
                 accepted={userMessageAttachmentsAccepted(event)}
+                launchMessageId={syntheticLaunchMessageId(event)}
               />
             </div>
           ) : null}
@@ -3759,6 +3768,7 @@ function renderEvent(
                 mode={options?.surfaceMode ?? "standard"}
                 sessionId={options?.sessionId}
                 accepted={userMessageAttachmentsAccepted(event)}
+                launchMessageId={syntheticLaunchMessageId(event)}
               />
             </div>
           ) : null}
