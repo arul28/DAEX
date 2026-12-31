@@ -438,6 +438,9 @@ struct WorkPendingQuestion: Identifiable, Hashable {
 
   var id: String { questionId }
   var acceptsText: Bool { allowsFreeform || options.isEmpty }
+  /// A value on DAEX's MCP server card: "Leave empty to add it later in Settings."
+  /// Ids from `mcpServerSecretQuestionId` (desktop `shared/mcpServerRequest.ts`).
+  var canStayEmpty: Bool { isSecret && questionId.hasPrefix("mcp_secret_") }
 
   func validSelections(_ selected: Set<String>) -> Set<String> {
     guard !selected.isEmpty else { return [] }

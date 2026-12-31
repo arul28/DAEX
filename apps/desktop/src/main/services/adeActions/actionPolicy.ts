@@ -1311,6 +1311,7 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "messageSubagent",
     "controlSubagent",
     "restartSession",
+    "refreshIntegrations",
     "waitFor",
     "createEventWait", "listEventWaits", "cancelEventWait",
     "armWait",

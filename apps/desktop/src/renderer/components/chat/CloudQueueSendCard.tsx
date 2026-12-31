@@ -6,7 +6,7 @@ import { Banner } from "../ui/notice";
 import { CloudSignInStep } from "./launch/CloudSignInStep";
 import { CloudSignInCodeField, CopyHiddenCloudCode } from "./launch/CloudSignInCodeField";
 import { useStreamerMode } from "../../lib/streamerMode";
-import { cloudSignInStepWords } from "../../../shared/cloudSignInStep";
+import { cloudSignInStepWords, isCloudSignInVerifying } from "../../../shared/cloudSignInStep";
 import { BRAND } from "../../../shared/brand";
 
 /** A message this pane queued for an ADE Cloud chat whose computer was asleep, gone, or moving or changing size. */
@@ -135,11 +135,16 @@ export function CloudQueueSendCard({
   if (signIn && (signIn.provider === "claude" || signIn.kind === "terminal")) {
     return <CloudSignInStep signIn={signIn} instanceId={record?.instanceId ?? null} machineKey={record?.machineKey} launchId={null} onChanged={read} />;
   }
-  const words = signIn ? cloudSignInStepWords(signIn, Date.now(), streamerMode) : null;
-  const signInLine = words ? [signIn?.kind === "api_key" || signIn?.kind === "desktop" ? null : words.instruction, words.timeLeft, words.charge].filter(Boolean).join(" ") : "";
+  const words = signIn ? cloudSignInStepWords(signIn, streamerMode) : null;
+  const verifying = signIn != null && isCloudSignInVerifying(signIn);
+  const signInLine = verifying
+    ? [`Waiting for ${signIn.label} to confirm your code.`, words?.charge].filter(Boolean).join(" ")
+    : words
+      ? [signIn?.kind === "api_key" || signIn?.kind === "desktop" ? null : words.instruction, words.charge].filter(Boolean).join(" ")
+      : "";
   const actions = [
     ...(failed ? [{ label: "Put back", onClick: () => { onRestore(send.text); onDone(); } }] : []),
-    ...(signIn?.url ? [{ label: "Open sign-in", onClick: () => openExternalUrl(signIn.url!) }] : []),
+    ...(signIn?.url ? [{ label: verifying ? "Open sign-in again" : "Open sign-in", onClick: () => openExternalUrl(signIn.url!) }] : []),
     ...(approval ? [{ label: "Confirm", onClick: () => openExternalUrl(approval.url) }] : []),
   ];
   return (
@@ -148,9 +153,9 @@ export function CloudQueueSendCard({
       style={style}
       model={{
         id: "chat-cloud-continue",
-        tone: failed ? "error" : signIn || approval ? "warning" : started ? "success" : "info",
-        busy: !failed && !started && !signIn && !approval,
-        title: launchTitle(record, words?.reason ?? null),
+        tone: failed ? "error" : signIn || approval ? (verifying ? "info" : "warning") : started ? "success" : "info",
+        busy: verifying || (!failed && !started && !signIn && !approval),
+        title: verifying ? "Verifying sign-in…" : launchTitle(record, words?.reason ?? null),
         detail: failed
           ? "Your message wasn't sent. Put it back in the box to send it again."
           : started

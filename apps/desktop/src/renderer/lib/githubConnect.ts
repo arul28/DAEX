@@ -118,13 +118,15 @@ export function connectGithubForCloud(
   options: {
     onDone?: () => void;
     mode?: "auto" | "authorize";
+    /** True when switching GitHub accounts so GitHub prompts to choose another account (`prompt=select_account`). */
+    pickAccount?: boolean;
     /** The same connect again ("Sign in instead" after coming back): not a new start in the funnel. */
     continueFlow?: boolean;
     /** Says where to finish even for an `entry` whose sheet does (`free_models` from a chat's line has no sheet). */
     waitingToast?: boolean;
   } = {},
 ): void {
-  const { onDone, mode, continueFlow, waitingToast = entry !== "settings" && entry !== "free_models" } = options;
+  const { onDone, mode, pickAccount, continueFlow, waitingToast = entry !== "settings" && entry !== "free_models" } = options;
   if (githubConnectInProgress()) {
     showWaitingToast(onDone);
     return;
@@ -142,7 +144,7 @@ export function connectGithubForCloud(
   void startGithubAccountAppSignIn(() => {
     refreshCloudAccount();
     onDone?.();
-  }, { mode }).then((outcome) => {
+  }, { mode: pickAccount ? "authorize" : mode, pickAccount }).then((outcome) => {
     if (outcome === "started") {
       // Settings › GitHub and the Free Models sheet show their own waiting state.
       if (!isWebClientMode() && waitingToast) showWaitingToast(onDone);

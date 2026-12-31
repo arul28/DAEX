@@ -439,6 +439,13 @@ export const CLOUD_PATHS = {
 } as const;
 
 /**
+ * An ADE model registry id, as the desktop sends it: OpenCode and Pi ids carry
+ * the provider's own model name `encodeURIComponent`-escaped
+ * (`opencode/openrouter/anthropic%2Fclaude-…`), so that alphabet too.
+ */
+export const CLOUD_MODEL_ID = /^[A-Za-z0-9_.:/%!~*'()-]{1,300}$/;
+
+/**
  * The query field a client sends on `GET /cloud/models` when it knows free
  * models (their Free page, the DAEX Free Models consent): `?freeModels=1`.
  * Without it the list has no free rows, as for an app released before them.
@@ -1723,16 +1730,23 @@ export const CLOUD_CONNECT_GITHUB_TITLE = "Connect GitHub to get your free cloud
  * names no number of credits (`plusCreditsWords`); `plusIncludedMilli` is kept
  * for callers that still pass it.
  */
-export function cloudFreeGithubSentence(state: CloudFreePlanGithubState, facts: { oldEnoughAt: number | null; plusIncludedMilli: number }): string | null {
+export function cloudFreeGithubSentence(
+  state: CloudFreePlanGithubState,
+  facts: { oldEnoughAt: number | null; plusIncludedMilli: number; githubLogin?: string | null; purpose?: "computers" | "build" | "phone" | "project" },
+): string | null {
+  const login = facts.githubLogin?.trim() ? `@${facts.githubLogin.trim().replace(/^@/, "")}` : null;
   switch (state) {
     case "no_github":
+      if (facts.purpose === "build") return "Connect GitHub or add a card to start a cloud build.";
+      if (facts.purpose === "phone") return "Connect GitHub or add a card to start a cloud iPhone.";
+      if (facts.purpose === "project") return "Connect GitHub or add a card to create a project.";
       return `${CLOUD_CONNECT_GITHUB_TITLE}.`;
     case "too_new":
       return facts.oldEnoughAt != null
-        ? `Your GitHub account is new, so free credits start on ${formatCloudFreeGithubDay(facts.oldEnoughAt)}. Add a card (no charge) to start now.`
-        : "Your GitHub account is new, so free credits start when it is 30 days old. Add a card (no charge) to start now.";
+        ? `${login ? `GitHub account ${login}` : "Your GitHub account"} is under 30 days old, so free credits start on ${formatCloudFreeGithubDay(facts.oldEnoughAt)}. Add a card (no charge) to start now, or switch to another GitHub account.`
+        : `${login ? `GitHub account ${login}` : "Your GitHub account"} is under 30 days old, so free credits start when it is 30 days old. Add a card (no charge) to start now, or switch to another GitHub account.`;
     case "used":
-      return `This GitHub account already has a free plan on another DAEX account. ${plusCreditsWords(facts.plusIncludedMilli, null)}`;
+      return `${login ? `GitHub account ${login}` : "This GitHub account"} already unlocked a free plan on another DAEX account. Switch to a different GitHub account (at least 30 days old) or pick a paid plan.`;
     case "checking":
       return "DAEX couldn't check your GitHub account just now. It tries again in a few minutes.";
     default:
@@ -2786,6 +2800,10 @@ export const CLOUD_REFUSAL_CODES = {
   computer_busy: 409,
   creates_paused: 503,
   rate_limited: 429,
+  github_required: 403,
+  free_github_hold: 403,
+  free_plan_refused: 403,
+  unverified_ip_rate_limited: 429,
   needs_paid_plan: 403,
   disk_limit: 403,
   over_plan_limits: 403,
@@ -2836,9 +2854,10 @@ export const CLOUD_PLAN_PAST_DUE_SENTENCE = "DAEX Cloud suspended this computer 
 /**
  * The GET routes a blocked account still reads (`readOnly`): everything it
  * can look at, nothing that wakes, makes or sends. A path matches when it is
- * one of these or starts with one plus `/`. The Linear and Jira reads are
- * POST routes that use the account's own credentials, so a blocked account
- * can not use them.
+ * one of these or starts with one plus `/`, except launch attachment downloads
+ * (`GET /cloud/launches/:id/files/:file`), which stay blocked while launch
+ * status metadata remains readable. The Linear and Jira reads are POST routes
+ * that use the account's own credentials, so a blocked account can not use them.
  */
 export const CLOUD_BLOCKED_READ_ROUTES = [
   "/cloud/account",
@@ -6794,6 +6813,11 @@ export type CloudFreeModelsState = {
   test: boolean;
   /** Absent: unlocked. */
   locked?: CloudFreeModelsLock;
+  /**
+   * Optional pre-send hold notice (sustained zero ad fill or crowded unverified network) so
+   * composers and pickers can warn before sending. Absent on older servers or when clear.
+   */
+  hold?: CloudFreeModelsHold;
   /** Absent: running normally. */
   throttle?: CloudFreeModelsThrottle;
   /**
@@ -6851,6 +6875,10 @@ export type CloudFreeModelsLock = {
  */
 export type CloudFreeModelsThrottle = "slowed" | "paused";
 export type CloudFreeModelsThrottleReason = "no_cards" | "background";
+export type CloudFreeModelsHold = {
+  reason: "no_ads" | "no_ads_slowed" | "network";
+  sentence: string;
+};
 /** `PUT /cloud/free-models/consent`. */
 export type CloudFreeModelsConsentRequest = {
   consent: CloudSponsoredConsent;

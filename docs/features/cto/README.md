@@ -45,7 +45,7 @@ to the scout's machine or start work (`cto.ensureSession`, `cto.getState`, and
 | `.../cto/ctoStory.ts`, `ctoStoryUpdater.ts` | [The story so far](#the-story-so-far): pure planning and the background updater. |
 | `.../cto/ctoAccountCopyService.ts`, `ctoArchiveCopy.ts`, `ctoArchiveCopySync.ts` | The account copy (vault kind `cto_copy`), `homeGate`, and the archive inside the copy. |
 | `.../cto/ctoStallJudge.ts`, `ctoStallJudgeHost.ts`, `ctoSpawnGuard.ts`, `ctoChildReports.ts`, `ctoRemoteChildren.ts` | [Stuck children](#stuck-children-and-waiting-on-you), CTO spawn/lane guardrails, "Waiting on you", and the record of chats the CTO started on other machines. |
-| `.../cto/ctoOrphanReports.ts` | [Reports from a chat the CTO did not start](#reports-from-a-chat-the-cto-did-not-start). |
+| `.../cto/ctoChildReports.ts` | [Reports from a chat the CTO did not start](#reports-from-a-chat-the-cto-did-not-start). |
 | `.../cto/ctoChatFollows.ts`, `apps/desktop/src/main/services/ai/tools/ctoFollowTools.ts` | [Following chats it did not start](#following-chats-it-did-not-start) (`followChat`). |
 | `.../cto/ctoPromptContent.ts`, `ctoLivePullRequests.ts` | The capability manifest and opening turn; open PRs for the project status. |
 | `.../cto/linear*.ts`, `issueTracker.ts` | Linear plumbing the CTO tools call ([Linear integration](../linear-integration/README.md)). |
@@ -533,16 +533,10 @@ for the line itself.
 
 ### Reports from a chat the CTO did not start
 
-Deleting a chat deletes its subagents with it. A subagent that is still there
-after its parent went reports to the nearest live chat above it, else to the
-project's CTO, and its relink line names that chat. One that had already
-reported its last turn is settled instead of going to the CTO. When the CTO is
-that chat, only a failed turn or a PR event wakes it: a PR opened, its checks
-failed (once per head commit), or it merged, each once per chat
-(`ctoOrphanReports.ts`, in memory, so a restart may repeat one). Every other
-turn leaves the quiet `spawn_completed` line with `ctoQuiet: "orphan"`, which
-the CTO can read later. Chats the CTO started itself still wake it after every
-turn. A chat with no parent at all never reports.
+A chat that survives deletion of its parent works independently. Neither the
+project Scout nor another ancestor receives its reports. A parent moved to
+another computer keeps its children. Explicitly assigned children still report
+to their chosen parent.
 
 ### Other scouts
 

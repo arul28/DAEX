@@ -8,6 +8,9 @@ import { Banner } from "../../ui/notice";
 const notReady = "The computer isn't ready for the code yet. Try again in a moment.";
 const refused = "The code didn't work. Open the sign-in page again for a new one.";
 
+/** What the computer said to a sent code (`accepted`: the sign-in took it; `pending`: no verdict yet). */
+export type CloudSignInCodeSent = "accepted" | "pending";
+
 /** Give a hidden device code a copy target without putting its value into a notice. */
 export function CopyHiddenCloudCode({ code }: { code: string }) {
   const { copy, isCopied } = useCopyToClipboard();
@@ -24,9 +27,10 @@ export function CopyHiddenCloudCode({ code }: { code: string }) {
  * ADE Cloud computer the launch made, never this window's machine: the
  * account server runs it on that computer, chosen by its instance id
  * (`POST /cloud/instances/:id/sign-ins/:job/code`), on desktop and web alike.
- * The box stays after a send and reads "Checking the code…" while the
- * computer reads its verdict (`verdict` on the answer, from a DAEX that
- * reports one; an older computer answers `pending`). A refused code shows
+ * It reads "Checking the code…" while the computer reads its verdict
+ * (`verdict` on the answer, from a DAEX that reports one; an older computer
+ * answers `pending`), and `onSent` gets that verdict: the launch's step then
+ * shows its own "Verifying sign-in…" in the box's place. A refused code shows
  * the reason, and the field stays. Callers key it on the job and its link,
  * so a new link (a restart) starts it fresh.
  */
@@ -34,6 +38,7 @@ export function CloudSignInCodeField({
   jobId,
   instanceId,
   className,
+  sendClassName = "kit-btn kit-btn-primary",
   onSent,
   onCodeActivity,
 }: {
@@ -41,8 +46,10 @@ export function CloudSignInCodeField({
   /** The ADE Cloud computer the launch made. */
   instanceId: string | null;
   className?: string;
+  /** The Send button's own look: the provider's, inside its card. */
+  sendClassName?: string;
   /** The computer took the code (the caller reads the launch again). */
-  onSent?: () => void;
+  onSent?: (outcome: CloudSignInCodeSent) => void;
   /** Reports whether the person has pasted/typed or sent a code for this sign-in step. */
   onCodeActivity?: (active: boolean) => void;
 }) {
@@ -50,8 +57,7 @@ export function CloudSignInCodeField({
   const [value, setValue] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  /** After a send: what the computer answered (`accepted`: the sign-in took it; `pending`: no verdict yet). */
-  const [sent, setSent] = useState<"accepted" | "pending" | null>(null);
+  const [sent, setSent] = useState<CloudSignInCodeSent | null>(null);
 
   const send = async () => {
     const code = value.trim();
@@ -68,9 +74,10 @@ export function CloudSignInCodeField({
         return;
       }
       setValue("");
-      setSent(answer.state === "done" || answer.verdict === "accepted" ? "accepted" : "pending");
+      const outcome = answer.state === "done" || answer.verdict === "accepted" ? "accepted" : "pending";
+      setSent(outcome);
       onCodeActivity?.(true);
-      onSent?.();
+      onSent?.(outcome);
     } catch (cause) {
       setError(extractError(cause));
       onCodeActivity?.(false);
@@ -105,7 +112,7 @@ export function CloudSignInCodeField({
             if (event.key === "Enter") void send();
           }}
         />
-        <button type="button" className="kit-btn kit-btn-primary" data-size="sm" disabled={busy || !value.trim()} onClick={() => void send()}>
+        <button type="button" className={sendClassName} data-size="sm" disabled={busy || !value.trim()} onClick={() => void send()}>
           {busy ? "Checking…" : "Send code"}
         </button>
       </div>

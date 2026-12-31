@@ -1,12 +1,12 @@
 import { ACCOUNT_DELETED_MESSAGE, deletedAccountKey, deletedKeyOf, deletionRecorded, isDeletedAccountKey } from "./deletedAccount";
 import { workerKeyedHash } from "./freePlan";
-import { clientPrefixHash } from "./unverifiedBackstop";
+import { clientPrefix48Hash, clientPrefixHash } from "./unverifiedBackstop";
 import { sha256Hex } from "../../../worker-common/src/crypto";
 import { trustedHttpsOrigin } from "../trustedOrigin";
 import { captureCloudSafety, type CloudSafetyExtra, type CloudSafetyStep, type CloudWaitUntil } from "./analytics";
 import { lookupClerkUser, sendCloudEmail, type CloudEmailEnv } from "./email";
 import { fail } from "./http";
-import { compPlanOf, planIdOf, reportCloudAbuse, reportCloudFailure, type AccountRow, type CloudDb, type CloudEnv } from "./store";
+import { compPlanOf, logCloud, planIdOf, reportCloudAbuse, reportCloudFailure, type AccountRow, type CloudDb, type CloudEnv } from "./store";
 
 /**
  * The reads and refusals of ADE Cloud's safety rules (README, "ADE Cloud
@@ -50,20 +50,140 @@ const NOT_BLOCKED_TTL_MS = 30_000;
 const NOT_BLOCKED_MAX = 10_000;
 const notBlockedUntil = new Map<string, number>();
 
+/** `cloud_settings` key storing JSON array of blocked email domains (lowercase hostnames). */
+export const BLOCKED_EMAIL_DOMAINS_KEY = "blocked_email_domains";
+/** Domains blocked by default before any owner override row is written in `cloud_settings`. */
+export const DEFAULT_BLOCKED_EMAIL_DOMAINS = ["dzapi.top"] as const;
+const EMAIL_DOMAIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+
+/** Normalizes a domain (or `*@domain` / `@domain`) to a lowercase hostname, or null if invalid. */
+export function normalizeEmailDomain(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const cleaned = raw.trim().toLowerCase().replace(/^\*@|^@/, "").replace(/\.+$/, "");
+  if (!cleaned || cleaned.length > 253 || !EMAIL_DOMAIN_RE.test(cleaned)) return null;
+  return cleaned;
+}
+
+/** Extracts the lowercase domain of an email address, or null if malformed. */
+export function emailDomainOf(email: string | null | undefined): string | null {
+  if (!email) return null;
+  const at = email.lastIndexOf("@");
+  if (at <= 0 || at >= email.length - 1) return null;
+  return normalizeEmailDomain(email.slice(at + 1));
+}
+
+/** True when `domain` matches any blocked domain or is a subdomain of one. */
+export function isDomainBlocked(domain: string | null | undefined, blocked: ReadonlySet<string>): boolean {
+  if (!domain || blocked.size === 0) return false;
+  for (const entry of blocked) {
+    if (domain === entry || domain.endsWith(`.${entry}`)) return true;
+  }
+  return false;
+}
+
+type DomainCache = { domains: Set<string>; explicit: boolean; until: number };
+const blockedDomainsCache = new WeakMap<D1Database, DomainCache>();
+
+/** Reads blocked email domains from `cloud_settings` (cached 30s per DB handle); falls back to `DEFAULT_BLOCKED_EMAIL_DOMAINS` when unset. */
+export async function readBlockedEmailDomains(env: CloudDb): Promise<{ domains: Set<string>; explicit: boolean }> {
+  const now = Date.now();
+  const cached = blockedDomainsCache.get(env.DB);
+  if (cached && cached.until > now) return { domains: cached.domains, explicit: cached.explicit };
+  const row = await env.DB.prepare("select value from cloud_settings where key = ?")
+    .bind(BLOCKED_EMAIL_DOMAINS_KEY).first<{ value: string }>();
+  let list: string[];
+  let explicit = false;
+  if (row?.value != null) {
+    explicit = true;
+    try {
+      const parsed = JSON.parse(row.value) as unknown;
+      if (!Array.isArray(parsed)) throw new Error("not an array");
+      list = parsed.map(normalizeEmailDomain).filter((d): d is string => d !== null);
+    } catch (error) {
+      reportCloudFailure("cloud.blocked_email_domains_unreadable", { message: error instanceof Error ? error.message : "unknown" });
+      list = [...DEFAULT_BLOCKED_EMAIL_DOMAINS];
+    }
+  } else {
+    list = [...DEFAULT_BLOCKED_EMAIL_DOMAINS];
+  }
+  const domains = new Set(list);
+  blockedDomainsCache.set(env.DB, { domains, explicit, until: now + NOT_BLOCKED_TTL_MS });
+  return { domains, explicit };
+}
+
+/** Adds or removes one blocked email domain in `cloud_settings` using optimistic CAS so concurrent updates never clobber each other. */
+export async function setBlockedEmailDomain(env: CloudDb, rawDomain: string, blocked: boolean, now: number): Promise<{ domain: string; domains: string[]; changed: boolean } | null> {
+  const domain = normalizeEmailDomain(rawDomain);
+  if (!domain) return null;
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    blockedDomainsCache.delete(env.DB);
+    const existing = await env.DB.prepare("select value from cloud_settings where key = ?").bind(BLOCKED_EMAIL_DOMAINS_KEY).first<{ value: string }>();
+    let currentList: string[];
+    if (existing?.value != null) {
+      try {
+        const parsed = JSON.parse(existing.value) as unknown;
+        if (!Array.isArray(parsed)) throw new Error("not an array");
+        currentList = parsed.map(normalizeEmailDomain).filter((d): d is string => d !== null);
+      } catch (error) {
+        reportCloudFailure("cloud.blocked_email_domains_unreadable", { message: error instanceof Error ? error.message : "unknown" });
+        currentList = [...DEFAULT_BLOCKED_EMAIL_DOMAINS];
+      }
+    } else {
+      currentList = [...DEFAULT_BLOCKED_EMAIL_DOMAINS];
+    }
+    const next = new Set(currentList);
+    const had = next.has(domain);
+    if (blocked) next.add(domain);
+    else next.delete(domain);
+    const sorted = [...next].sort();
+    const serialized = JSON.stringify(sorted);
+    let written = false;
+    if (existing?.value == null) {
+      const inserted = await env.DB.prepare("insert or ignore into cloud_settings (key, value, updated_at) values (?, ?, ?)")
+        .bind(BLOCKED_EMAIL_DOMAINS_KEY, serialized, now).run();
+      written = (inserted.meta?.changes ?? 0) === 1;
+    } else {
+      const updated = await env.DB.prepare("update cloud_settings set value = ?, updated_at = ? where key = ? and value = ?")
+        .bind(serialized, now, BLOCKED_EMAIL_DOMAINS_KEY, existing.value).run();
+      written = (updated.meta?.changes ?? 0) === 1;
+    }
+    if (!written) continue;
+    blockedDomainsCache.set(env.DB, { domains: new Set(sorted), explicit: true, until: now + NOT_BLOCKED_TTL_MS });
+    notBlockedUntil.clear();
+    return { domain, domains: sorted, changed: blocked ? !had : had };
+  }
+  throw new Error("blocked_email_domains_concurrent_update");
+}
+
 export class BlockLookupUnavailable extends Error {
   constructor() {
     super("Account verification is temporarily unavailable.");
   }
 }
 
-const emailHashes = new Map<string, { hash: string; until: number }>();
+const emailHashes = new Map<string, { hash: string; hashes: string[]; domains: string[]; until: number }>();
 
-/** The account's email as the block list keeps it (null without one), and whether Clerk has no such account. */
-export async function blockEmailOf(env: CloudEnv, userId: string): Promise<{ hash: string | null; missing: boolean }> {
-  if (isDeletedAccountKey(userId)) return { hash: null, missing: true };
-  if (!env.CLERK_SECRET_KEY?.trim()) return { hash: null, missing: false };
+/** Canonicalizes Gmail/Googlemail addresses (strips `+tag` and local-part dots) so banned Gmail accounts cannot evade blocks via alias tricks. */
+function canonicalGmailOf(email: string): string | null {
+  const lower = email.trim().toLowerCase();
+  const at = lower.lastIndexOf("@");
+  if (at <= 0) return null;
+  let local = lower.slice(0, at);
+  let domain = lower.slice(at + 1);
+  if (domain === "googlemail.com") domain = "gmail.com";
+  if (domain !== "gmail.com") return null;
+  const plus = local.indexOf("+");
+  if (plus > 0) local = local.slice(0, plus);
+  local = local.replace(/\./g, "");
+  return local ? `${local}@gmail.com` : null;
+}
+
+/** The account's primary email hash (canonical for Gmail), all verified exact + canonical email hashes + domains, and whether Clerk has no such account. */
+export async function blockEmailOf(env: CloudEnv, userId: string): Promise<{ hash: string | null; hashes: string[]; domains: string[]; missing: boolean }> {
+  if (isDeletedAccountKey(userId)) return { hash: null, hashes: [], domains: [], missing: true };
+  if (!env.CLERK_SECRET_KEY?.trim()) return { hash: null, hashes: [], domains: [], missing: false };
   const cached = emailHashes.get(userId);
-  if (cached && cached.until > Date.now()) return { hash: cached.hash, missing: false };
+  if (cached && cached.until > Date.now()) return { hash: cached.hash, hashes: cached.hashes, domains: cached.domains, missing: false };
   let lookup;
   try {
     lookup = await lookupClerkUser(env, userId);
@@ -71,26 +191,90 @@ export async function blockEmailOf(env: CloudEnv, userId: string): Promise<{ has
     throw new BlockLookupUnavailable();
   }
   if (lookup.kind === "unavailable") throw new BlockLookupUnavailable();
-  const email = lookup.kind === "found" ? lookup.user.email?.trim().toLowerCase() : null;
-  if (!email) return { hash: null, missing: lookup.kind === "missing" };
-  const hash = await workerKeyedHash(env, "ade-cloud-block-email-v1", email);
+  const primary = lookup.kind === "found" ? lookup.user.email?.trim().toLowerCase() ?? null : null;
+  const allEmails = lookup.kind === "found"
+    ? [...new Set([primary, ...lookup.user.emails.map((e) => e.trim().toLowerCase())].filter((e): e is string => Boolean(e)))]
+    : [];
+  if (allEmails.length === 0) return { hash: null, hashes: [], domains: [], missing: lookup.kind === "missing" };
+  const primaryCanonical = canonicalGmailOf(allEmails[0]!) ?? allEmails[0]!;
+  const hashInputs = [...new Set([
+    primaryCanonical,
+    ...allEmails.flatMap((addr) => {
+      const canonical = canonicalGmailOf(addr);
+      return canonical && canonical !== addr ? [canonical, addr] : [addr];
+    }),
+  ])];
+  const hashes = await Promise.all(hashInputs.map((addr) => workerKeyedHash(env, "ade-cloud-block-email-v1", addr)));
+  const domains = [...new Set(allEmails.map(emailDomainOf).filter((d): d is string => d !== null))];
+  const primaryHash = hashes[0]!;
   if (emailHashes.size >= NOT_BLOCKED_MAX) emailHashes.clear();
-  emailHashes.set(userId, { hash, until: Date.now() + NOT_BLOCKED_TTL_MS });
-  return { hash, missing: false };
+  emailHashes.set(userId, { hash: primaryHash, hashes, domains, until: Date.now() + NOT_BLOCKED_TTL_MS });
+  return { hash: primaryHash, hashes, domains, missing: false };
 }
 
 export const blockEmailHash = async (env: CloudEnv, userId: string): Promise<string | null> => (await blockEmailOf(env, userId)).hash;
 
+/**
+ * Checks the D1 Clerk account cache (`lane_share_clerk_cache`, populated by webhooks) for any
+ * blocked domain — zero Clerk API calls. Skips active paid subscribers so a runtime domain rule
+ * never traps a paying customer in a renewing subscription without canceling it first.
+ */
+async function cachedEmailDomainBlocked(env: CloudDb, userId: string, blocked: ReadonlySet<string>): Promise<boolean> {
+  if (blocked.size === 0) return false;
+  try {
+    const row = await env.DB.prepare(`
+      select c.verified_emails_json
+      from lane_share_clerk_cache c
+      where c.user_id = ?1
+        and not exists (
+          select 1 from cloud_accounts a
+          where a.user_id = ?1 and a.stripe_subscription_id is not null
+        )
+    `).bind(userId).first<{ verified_emails_json: string | null }>();
+    if (!row?.verified_emails_json) return false;
+    const parsed = JSON.parse(row.verified_emails_json) as unknown;
+    return Array.isArray(parsed) && parsed.some((entry) => typeof entry === "string" && isDomainBlocked(emailDomainOf(entry), blocked));
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "unknown";
+    if (!/no such table/i.test(message)) {
+      reportCloudFailure("cloud.blocked_email_domain_cache_failed", { userId, message });
+    }
+    return false;
+  }
+}
+
 // Never reuse an allow decision for an IP on a different network. Avoid a Clerk
-// round trip entirely until the owner has recorded an email block.
+// round trip entirely until the owner has recorded an email block; blocked domains
+// are checked against the local D1 Clerk cache with zero Clerk API calls and also
+// verified whenever Clerk is already consulted for an email block.
 export async function identityBlocked(env: CloudEnv, userId: string, request: Request): Promise<boolean> {
-  const hash = await clientPrefixHash(env, request);
+  const [hash, hash48] = await Promise.all([clientPrefixHash(env, request), clientPrefix48Hash(env, request)]);
   // A shared network is a temporary signal. The identity block itself persists.
-  if (hash && await env.DB.prepare("select 1 from cloud_blocks where ip_prefix_hash = ? and created_at > ? limit 1")
-    .bind(hash, Date.now() - 7 * DAY_MS).first()) return true;
+  // Checking `/48` alongside `/64` only matches rows explicitly recorded for a blocked VPS/datacenter ASN.
+  const since = Date.now() - 7 * DAY_MS;
+  if (hash && hash48 && hash48 !== hash) {
+    if (await env.DB.prepare("select 1 from cloud_blocks where ip_prefix_hash in (?, ?) and created_at > ? limit 1")
+      .bind(hash, hash48, since).first()) return true;
+  } else if (hash) {
+    if (await env.DB.prepare("select 1 from cloud_blocks where ip_prefix_hash = ? and created_at > ? limit 1")
+      .bind(hash, since).first()) return true;
+  }
+  const { domains: blockedDomains } = await readBlockedEmailDomains(env);
+  if (await cachedEmailDomainBlocked(env, userId, blockedDomains)) return true;
   if (!env.CLERK_SECRET_KEY || !await env.DB.prepare("select 1 from cloud_blocks where email_hash is not null limit 1").first()) return false;
-  const email = await blockEmailHash(env, userId);
-  return !!email && !!await env.DB.prepare("select 1 from cloud_blocks where email_hash = ? limit 1").bind(email).first();
+  const { hashes, domains } = await blockEmailOf(env, userId);
+  if (domains.some((domain) => isDomainBlocked(domain, blockedDomains))) {
+    const activeSubscriber = await env.DB.prepare(
+      "select 1 from cloud_accounts where user_id = ? and stripe_subscription_id is not null limit 1",
+    ).bind(userId).first();
+    if (!activeSubscriber) return true;
+  }
+  if (hashes.length === 0) return false;
+  if (hashes.length === 1) {
+    return !!await env.DB.prepare("select 1 from cloud_blocks where email_hash = ? limit 1").bind(hashes[0]).first();
+  }
+  return !!await env.DB.prepare("select 1 from cloud_blocks where email_hash in (select value from json_each(?)) limit 1")
+    .bind(JSON.stringify(hashes)).first();
 }
 
 export async function isCloudBlockedForRequest(env: CloudEnv, userId: string, request?: Request): Promise<boolean> {
@@ -151,6 +335,7 @@ export type NewWork = "create" | "move" | "copy" | "launch";
  */
 export async function newWorkRefusal(env: CloudEnv, userId: string, what: NewWork, now: number, waitUntil?: CloudWaitUntil): Promise<Response | null> {
   if (await deletionRecorded(env, userId)) return fail("not_found", ACCOUNT_DELETED_MESSAGE, 404);
+  if (await isCloudBlocked(env, userId)) return accountBlocked();
   if (what !== "move" && createsPaused(env)) {
     captureCloudSafety(env, waitUntil, userId, "creates_paused", what, now);
     return fail("creates_paused", CREATES_PAUSED_MESSAGE, 503);
@@ -182,10 +367,12 @@ async function launchRateRefusal(env: CloudEnv, userId: string, now: number, wai
 
 /** Saved once per account, kind and hour: a client retrying in a loop must not write a row per try. */
 async function rateLimited(env: CloudEnv, userId: string, what: "creates" | "launches", count: number, now: number, waitUntil: CloudWaitUntil): Promise<void> {
-  captureCloudSafety(env, waitUntil, userId, "rate_limited", what, now);
-  // A record, not an email: it never gets `sent_at`, so it is never taken over.
+  captureCloudSafety(env, waitUntil, userId, "rate_limited", what, now, {
+    operation: what === "launches" ? "cloud_launch" : "cloud_create",
+  });
+  // A record, not an email: ordinary hourly rate limits stay in logs & PostHog (not Sentry error alerts).
   const claimed = await claimAlertKey(env, await alertKeysOf(`rate_limited:${what}:${userId}:${Math.floor(now / HOUR_MS)}`, userId), "rate_limited", userId, now, false);
-  if (claimed) await reportCloudAbuse(env, "rate_limited", userId, { what, count }, now);
+  if (claimed) logCloud("cloud.hourly_rate_limited", { userId, operation: what, count });
 }
 
 /* ---- One free unlock per card ---- */

@@ -14902,9 +14902,13 @@ export function registerIpc({
 
   // The person deletes their own account (Settings › Account). Account level:
   // no pin. The token stays in main; the account server removes the rest.
-  handle(IPC.accountDelete, async (): Promise<AdeAccountStatus> => {
+  handle(IPC.accountDelete, async (_event, expectedUserId?: string | null): Promise<AdeAccountStatus> => {
+    // Older windows sent no argument. Pin their current account before any await.
+    const owner = expectedUserId === undefined ? accountBridge.status().userId : expectedUserId;
     await endVoiceCallsBeforeSignOut();
-    const status = await accountBridge.deleteAccount();
+    const status = await accountBridge.deleteAccount(owner);
+    // Another account signed in before the directory confirmed deletion.
+    if (status.signedIn) return status;
     clearAllRemoteArtifactImageCaches();
     setActiveAccountSettingsCacheOwner(null, harnessPresetsAdeDir);
     clearComposioActiveCache(harnessPresetsAdeDir);
@@ -14923,8 +14927,8 @@ export function registerIpc({
     metadata.update({ id: arg.id }, arg.patch));
   handle(IPC.projectAccountAdd, async (_event, arg: { origin?: unknown } = {}): Promise<AccountProjectChangeResult> =>
     accountBridge.addAccountProject(typeof arg?.origin === "string" ? arg.origin.trim().slice(0, 2048) : ""));
-  handle(IPC.projectAccountRemove, async (_event, arg: { projectId?: unknown } = {}): Promise<AccountProjectChangeResult> =>
-    accountBridge.removeAccountProject(typeof arg?.projectId === "string" ? arg.projectId.trim() : ""));
+  handle(IPC.projectAccountRemove, async (_event, arg: { projectId?: unknown; confirmHostedDeletion?: unknown } = {}): Promise<AccountProjectChangeResult> =>
+    accountBridge.removeAccountProject(typeof arg?.projectId === "string" ? arg.projectId.trim() : "", arg?.confirmHostedDeletion === true));
   handle(IPC.projectAccountPublish, async (_event, arg: { projectId?: unknown; input?: unknown } = {}): Promise<AccountProjectPublishAnswer> =>
     accountBridge.publishAccountProject(typeof arg?.projectId === "string" ? arg.projectId.trim() : "", arg?.input));
 

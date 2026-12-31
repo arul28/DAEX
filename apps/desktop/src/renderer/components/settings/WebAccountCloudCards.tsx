@@ -252,6 +252,7 @@ export function WebMcpServersCard() {
         {cloudActiveCount > 0 ? <span className="kit-card-head-count">{cloudActiveCount}</span> : null}
       </header>
       <div className="kit-card-body">
+        {read.state === "loading" ? <p className="adecd-lead" role="status">Loading MCP servers…</p> : null}
         {read.state === "failed" ? <ReadFailed id="web-mcp-servers-read" onRetry={reload} /> : null}
         {read.state === "ready" && rows.length === 0 ? (
           <p className="adecd-lead">

@@ -37,6 +37,7 @@
  * answers, and is dropped anywhere else), and never after daex.dev passed this
  * browser's analytics-off or GPC along (`?daex_gm=0`).
  */
+import { accountDeleteAnalyticsProperties } from "../../shared/accountDelete";
 import {
   decodeGravityAttribution,
   encodeGravityAttribution,
@@ -468,6 +469,7 @@ function flush(): void {
   if (activeReplayId) {
     const isCurrentlySignedIn = currentUserId != null;
     for (const item of batch) {
+      if (item.properties.action === "delete_account") continue;
       if (item.properties.$session_id == null && item.properties.signed_in === isCurrentlySignedIn) {
         item.properties.$session_id = activeReplayId;
       }
@@ -519,7 +521,7 @@ function pushQueuedEvent(entry: PendingCapture, distinctId: string): void {
   const version = webClientVersion();
   const releaseChannel = resolveReleaseChannel({ env: {}, packaged: import.meta.env.PROD, version });
   const userAgent = typeof navigator === "undefined" ? "" : navigator.userAgent.slice(0, 512);
-  const replaySessionId = getActiveWebReplaySessionId();
+  const replaySessionId = entry.properties.action === "delete_account" ? null : getActiveWebReplaySessionId();
   queue.push({
     event: entry.event,
     uuid: crypto.randomUUID(),
@@ -554,7 +556,9 @@ async function admit(entry: PendingCapture): Promise<void> {
   if (!entry.userId) {
     // Anonymous events enqueue synchronously so a sign-in click that navigates
     // immediately still flushes them on `pagehide`.
-    const distinctId = anonymousId();
+    // Sign-out rotates the browser ID before completion. Never let a later
+    // sign-in claim that event via $identify, even on a delayed fallback.
+    const distinctId = entry.properties.action === "delete_account" ? `adeweb_${randomId()}` : anonymousId();
     if (!distinctId) return;
     pushQueuedEvent(entry, distinctId);
     return;
@@ -804,8 +808,9 @@ function webGithubConnectProps(extra: Record<string, string> | undefined): Recor
   return out;
 }
 
-const WEB_DIRECT_FEATURES = new Set(["home", "onboarding", "projects", "artifacts"]);
+const WEB_DIRECT_FEATURES = new Set(["home", "onboarding", "projects", "artifacts", "account"]);
 const WEB_DIRECT_ACTIONS = new Set([
+  "delete_account",
   "home_landing_seen",
   "home_sample_prompt_used",
   "home_prompt_attempted",
@@ -870,6 +875,14 @@ export function tryCaptureWebDirectFeature(input: Omit<ProductAnalyticsCapture, 
   const feature = typeof input.properties.feature === "string" ? input.properties.feature : "";
   const action = typeof input.properties.action === "string" ? input.properties.action : "";
   if (!WEB_DIRECT_FEATURES.has(feature) || !WEB_DIRECT_ACTIONS.has(action)) return false;
+  if (feature === "account" || action === "delete_account") {
+    const deletion = accountDeleteAnalyticsProperties(input.properties);
+    if (!deletion) return false;
+    // Keep retries distinct under the daily budget, with one fixed key in local storage.
+    void enqueue("ade_feature_used", "web_direct:account:delete_account", 0,
+      { ...deletion, source: "web_pre_connect" }, deletion.outcome === "completed" ? null : currentUserId).catch(() => undefined);
+    return true;
+  }
   const sanitized: Record<string, string | number | boolean> = {
     feature,
     action,

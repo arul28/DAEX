@@ -733,6 +733,7 @@ export function CloudToolGate({
           addCard: () => void addCard(),
           cardBusy,
           connectGithub: () => connectGithubForCloud("tool_gate"),
+          switchGithub: () => connectGithubForCloud("tool_gate", { pickAccount: true }),
           connecting: githubConnecting,
           seePlans: openCloudPlanSettings,
           checkAgain: refresh,

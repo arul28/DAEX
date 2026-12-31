@@ -992,6 +992,8 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
         return await chat.moveSteer({ ...args, sessionId } as never);
       case "dispatchSteer":
         return await chat.dispatchSteer({ ...args, sessionId } as never);
+      case "refreshIntegrations":
+        return await chat.refreshIntegrations({ sessionId });
       case "cancelDispatchedSteer":
         return await chat.cancelDispatchedSteer({ ...args, sessionId } as never);
       case "stopTask":

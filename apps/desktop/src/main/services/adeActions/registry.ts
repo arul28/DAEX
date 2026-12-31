@@ -5860,7 +5860,12 @@ export function buildCloudUnsignedIpaForRuntime(
   // Enforce the same plan-mode guard as `cloud_phone.buildUnsignedIpa` so a
   // plan-mode agent calling `ios_simulator.shareApp` cannot upload source or trigger remote builds.
   cloudPhonePlanGuard(runtime)(chatSessionId ? { approval: { chatSessionId } } : {});
-  return cloudPhoneServiceFor(runtime).buildUnsignedIpa(buildArgs, { projectRoot: runtime.projectRoot ?? args.root });
+  return cloudPhoneServiceFor(runtime)
+    .buildUnsignedIpa(buildArgs, { projectRoot: runtime.projectRoot ?? args.root })
+    .catch((error: unknown) => {
+      reportCloudPhoneFailure("buildUnsignedIpa", error);
+      throw error;
+    });
 }
 
 /**
@@ -5890,6 +5895,9 @@ const CLOUD_PHONE_EXPECTED_CODES: ReadonlySet<string> = new Set([
   "phone_credits_out", "phone_not_on_account", "phone_paused", "spend_cap_reached",
   "phone_not_running", "phone_running", "phone_at_longest", "no_account", "declined", "bad_request", "out_path_outside_root",
   "device_build", "build_not_found", CLOUD_ACCESS_REFUSED,
+  // Account-level verification/hold/rate-limit refusals: shown to the person as their sentence, never Sentry errors.
+  "github_required", "free_github_hold", "free_plan_refused", "unverified_ip_rate_limited",
+  "account_blocked", "rate_limited", "app_upload_limit",
   // The phone can't do what was asked (`cloudPhoneLacks`), or this DAEX is too
   // old to drive it: an answer with its own sentence, not a defect.
   "phone_lacks", "phone_needs_update",
@@ -7348,7 +7356,7 @@ function mcpRegistryDeps(runtime: AdeRuntime): McpServerRequestDeps {
  * the MCP server card in the caller's own chat and saves the server the way
  * Settings › Integrations › MCP servers does, on the machine that runs the chat.
  * `remove` asks the same way before it takes one out. `chatStatus` says which
- * servers a chat's running agent lacks or still has (the "Refresh chat" chip).
+ * servers a chat's running agent lacks or still has (the inline Refresh chat action).
  */
 function buildMcpRegistryDomainService(runtime: AdeRuntime): OpaqueService {
   const agentChatService = runtime.agentChatService;

@@ -432,14 +432,29 @@ export const ADE_FREE_MODELS_CONNECT_GITHUB_REFUSAL =
 export const ADE_FREE_MODELS_PLAN_REQUIRED_REFUSAL =
   `This free model is included with ${BRAND.NAME} Plus, Pro, and Max plans. Upgrade to unlock it along with 2× the daily allowance, or switch to another ${BRAND.NAME} Free Model.`;
 
+const FREE_MODELS_NO_ADS_SENTENCE = /(?:can't|unable to) serve ads on this connection|ads aren't loading on this connection/i;
+const FREE_MODELS_NO_ADS_ALL_SENTENCE = /so (?:ADE|DAEX) Free Models are paused/i;
+const FREE_MODELS_NETWORK_LIMIT_SENTENCE = /network has reached its limit for unverified (?:(?:ADE|DAEX) Free Models )?accounts|unverified accounts are using this network/i;
+const FREE_MODELS_CONNECT_GITHUB_SENTENCE = /network has reached its limit for unverified (?:(?:ADE|DAEX) Free Models )?accounts|unverified accounts are using this network|used the smaller daily limit for (?:this model|these models)/i;
+
 /**
  * The card the host sends for a refusal of one model, for the clients that
  * draw a title and the server's sentence under it (desktop, web and the
  * iPhone, older ones too). Null for the others.
  */
 export function adeFreeModelsHeldPresentation(refusal: AdeFreeModelsServerRefusal): ChatErrorPresentation | null {
-  if (refusal.code === ADE_FREE_MODELS_NO_ADS_CODE) return { title: "This model needs ads", body: refusal.message };
-  if (refusal.code === ADE_FREE_MODELS_CONNECT_GITHUB_CODE) return { title: "Free model limit reached", body: refusal.message };
+  if (refusal.code === ADE_FREE_MODELS_NO_ADS_CODE) {
+    return {
+      title: FREE_MODELS_NO_ADS_ALL_SENTENCE.test(refusal.message) ? `${BRAND.NAME} Free Models are paused` : "This model needs ads",
+      body: refusal.message,
+    };
+  }
+  if (refusal.code === ADE_FREE_MODELS_CONNECT_GITHUB_CODE) {
+    return {
+      title: FREE_MODELS_NETWORK_LIMIT_SENTENCE.test(refusal.message) ? "This network's free limit is reached" : "Free model limit reached",
+      body: refusal.message,
+    };
+  }
   if (refusal.code === ADE_FREE_MODELS_PLAN_REQUIRED_CODE) return { title: `Included with ${BRAND.NAME} Plus`, body: refusal.message };
   return null;
 }
@@ -457,8 +472,14 @@ function errorTexts(value: unknown, seen = new Set<unknown>()): string[] {
   seen.add(value);
   const record = value as Record<string, unknown>;
   const response = record.response && typeof record.response === "object" ? record.response as Record<string, unknown> : null;
+  const responseBodyTexts = typeof response?.body === "string"
+    ? (response.body.trim() ? [response.body.trim()] : [])
+    : response?.body && typeof response.body === "object"
+      ? errorTexts(response.body, seen)
+      : [];
   return [
-    ...[record.message, record.responseBody, response?.body].flatMap((text) => (typeof text === "string" && text.trim() ? [text.trim()] : [])),
+    ...[record.code, record.message, record.responseBody].flatMap((text) => (typeof text === "string" && text.trim() ? [text.trim()] : [])),
+    ...responseBodyTexts,
     ...errorTexts(record.data, seen),
     ...errorTexts(record.cause, seen),
     ...errorTexts(record.error, seen),
@@ -496,6 +517,10 @@ export function adeFreeModelsRefusalOfError(error: unknown): AdeFreeModelsServer
     else if (!text.startsWith("{")) plain ??= text;
   }
   const sentence = message ?? plain;
+  if (!code && sentence) {
+    if (FREE_MODELS_NO_ADS_SENTENCE.test(sentence)) code = ADE_FREE_MODELS_NO_ADS_CODE;
+    else if (FREE_MODELS_CONNECT_GITHUB_SENTENCE.test(sentence)) code = ADE_FREE_MODELS_CONNECT_GITHUB_CODE;
+  }
   return code && sentence ? { code, message: sentence } : null;
 }
 

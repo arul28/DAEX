@@ -442,7 +442,7 @@ describe("DAEX Cloud automation trust boundaries over RPC", () => {
         expect(res?.isError, `${label} object ${action}: ${JSON.stringify(res)}`).toBeUndefined();
         const seenCreate = readSeenCreate(action);
         expect(seenCreate.lead?.avatar, `${label} ${action} plain lead`).toEqual({ ...lead.avatar, prompt: undefined, generating: undefined, autoUpgradedAt: expect.any(String) });
-        if (expectActor) expect(seenCreate.runtimeActor, `${label} ${action} actor stamped`).toEqual({ kind: "cto" });
+        if (expectActor) expect(seenCreate.runtimeActor, `${label} ${action} actor stamped`).toEqual({ kind: "cto", remoteMcp: true });
       }
       const createAndSendObj = await runAction(handler, { domain: "chat", action: "createSessionAndSend", args: payloads.createSessionAndSend });
       const createAndSendPos = await runAction(handler, { domain: "chat", action: "createSessionAndSend", argsList: [payloads.createSessionAndSend] });

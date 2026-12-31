@@ -649,6 +649,7 @@ struct WorkChatMessageBubble: View, Equatable {
   static func == (lhs: WorkChatMessageBubble, rhs: WorkChatMessageBubble) -> Bool {
     lhs.message == rhs.message
       && lhs.isStreaming == rhs.isStreaming
+      && lhs.refreshDisabled == rhs.refreshDisabled
       && lhs.maxUserBubbleWidth == rhs.maxUserBubbleWidth
       && lhs.userSegment == rhs.userSegment
   }
@@ -658,6 +659,7 @@ struct WorkChatMessageBubble: View, Equatable {
   /// Switches its markdown block parsing to the bounded streaming parser so
   /// each delta re-parses only the visible preview instead of the full message.
   var isStreaming: Bool = false
+  var refreshDisabled: Bool = true
   /// A fixed cap for a surface that draws one bubble on its own. The thread
   /// leaves it nil: its bubbles take their share of the row
   /// (`WorkUserMessageRowLayout`).
@@ -861,7 +863,7 @@ struct WorkChatMessageBubble: View, Equatable {
             .workAssistantMessageContextMenu(
               messageId: message.id,
               block: block,
-              onCopy: { UIPasteboard.general.string = message.markdown },
+              onCopy: { UIPasteboard.general.string = preview.text },
               onOpenFullOutput: onOpenFullOutput,
               linkTexts: block.kind.inlineTexts,
               reaction: assistantReactionInfo,
@@ -883,7 +885,7 @@ struct WorkChatMessageBubble: View, Equatable {
       .frame(maxWidth: .infinity, alignment: .leading)
       .workAssistantMessageContextMenu(
         messageId: message.id,
-        onCopy: { UIPasteboard.general.string = message.markdown },
+        onCopy: { UIPasteboard.general.string = preview.text },
         onOpenFullOutput: onOpenFullOutput,
         linkTexts: [preview.text],
         reaction: assistantReactionInfo,
@@ -893,6 +895,9 @@ struct WorkChatMessageBubble: View, Equatable {
         rendersPerBlockReactions ? WorkAssistantReactionInfo() : assistantReactionInfo,
         onReact: rendersPerBlockReactions ? nil : reactPicker
       )
+      if preview.offersRefresh && !isStreaming {
+        WorkRefreshChatButton().disabled(refreshDisabled).id(message.id)
+      }
     }
     .frame(maxWidth: .infinity, alignment: .leading)
     .accessibilityElement(children: .contain)
@@ -1048,7 +1053,7 @@ struct WorkChatMessageBubble: View, Equatable {
   /// here would be a second, disagreeing source of truth — and O(message) on the
   /// main thread for every body pass.
   private var assistantPreview: WorkAssistantMessagePreview {
-    message.assistantPreview ?? workAssistantMessagePreview(message.markdown)
+    message.assistantPreview ?? workAssistantMessagePreview(message.markdown, streaming: isStreaming)
   }
 
   private var userMessageAccessibilityLabel: String {
@@ -1717,13 +1722,54 @@ func workBlendColors(_ a: UIColor, _ b: UIColor, _ fraction: Double) -> UIColor 
 /// Ceiling on the text an accessibility label carries for one message.
 let workChatAccessibilityPreviewLimit = 800
 
-/// The whole assistant message plus the facts the rows render from.
-///
-/// There is no "visible vs total" axis and no anchor: assistant answers render
-/// whole, so `text` IS the message. (Tool output still truncates — that lives in
-/// `WorkOutputViewerScreen`/`WorkChatRichCardViews` and is a separate path.)
+private struct WorkRefreshChatButton: View {
+  @Environment(\.workSyncService) private var syncReference
+  @Environment(\.workChatSessionId) private var sessionId
+  @State private var busy = false
+  @State private var outcome: String?
+  @State private var failure: String?
+
+  var body: some View {
+    if let outcome {
+      Label(outcome, systemImage: "checkmark").font(.callout).foregroundStyle(.secondary)
+    } else if let sessionId, let service = syncReference.service,
+              service.supportsChatRemoteAction("chat.refreshIntegrations", sessionId: sessionId) {
+      Button {
+        guard !busy else { return }
+        busy = true
+        failure = nil
+        Task { @MainActor in
+          defer { busy = false }
+          do {
+            let refreshed = try await service.refreshChatIntegrations(sessionId: sessionId)
+            outcome = refreshed ? "Chat refreshed. Tools load on your next message." : "No pending integration changes."
+          } catch is CancellationError {
+            return
+          } catch {
+            let message = error.localizedDescription
+            if !message.contains("Wait for this chat to finish its work")
+                && !message.contains("Cursor Cloud keeps the integrations it started with") {
+              CrashReporting.capture(error, context: ["area": "chat.refresh_integrations"], withText: false)
+            }
+            failure = message
+          }
+          UIAccessibility.post(notification: .announcement, argument: outcome ?? failure)
+        }
+      } label: {
+        Label(busy ? "Refreshing…" : "Refresh chat", systemImage: "arrow.clockwise")
+      }
+      .buttonStyle(.bordered)
+      .controlSize(.large)
+      .disabled(busy)
+      if let failure { Text(failure).font(.callout).foregroundStyle(.secondary) }
+    }
+  }
+}
+
+/// The full assistant prose and its optional native action, cached together.
 struct WorkAssistantMessagePreview: Equatable {
   let text: String
+  var offersRefresh = false
   /// Classification of the complete authoritative message. Cached with the
   /// preview so streaming rows do not rescan a growing answer several times
   /// per render.
@@ -1772,9 +1818,10 @@ final class WorkAssistantPreviewCache {
 
   func preview(
     for message: WorkChatMessage,
-    classification: Bool? = nil
+    classification: Bool? = nil,
+    streaming: Bool = false
   ) -> WorkAssistantMessagePreview {
-    let identity = identity(for: message)
+    let identity = identity(for: message) + (streaming ? ":streaming" : "")
     let entry: Entry
     if let existing = entries[message.id], existing.identity == identity {
       entry = existing
@@ -1789,7 +1836,8 @@ final class WorkAssistantPreviewCache {
       classification: classification ?? message.markdownMonospacedClassifier?.usesMonospacedRendering,
       knownLineCount: message.markdownLineCount,
       knownCharacterCount: message.markdownCharacterCount,
-      knownMarkdownHasCarriageReturn: message.markdownHasCarriageReturn
+      knownMarkdownHasCarriageReturn: message.markdownHasCarriageReturn,
+      streaming: streaming
     )
     entry.preview = preview
     return preview
@@ -1811,7 +1859,8 @@ func workAssistantMessagePreview(
   classification: Bool? = nil,
   knownLineCount: Int? = nil,
   knownCharacterCount: Int? = nil,
-  knownMarkdownHasCarriageReturn: Bool? = nil
+  knownMarkdownHasCarriageReturn: Bool? = nil,
+  streaming: Bool = false
 ) -> WorkAssistantMessagePreview {
   // A side chat's `<send_to_main>` blocks draw as a "Sent to the main chat"
   // note, never as raw tags (desktop `sideChatSendBlocksToMarkdown`). The
@@ -1821,6 +1870,25 @@ func workAssistantMessagePreview(
   var knownLineCount = knownLineCount
   var knownCharacterCount = knownCharacterCount
   var knownMarkdownHasCarriageReturn = knownMarkdownHasCarriageReturn
+  // Only the fixed final line of an assistant reply can offer the action.
+  // Its target always comes from the transcript, never from message text.
+  let marker = "[[refresh-chat]]"
+  var offersRefresh = false
+  // Walk back over whitespace without copying the growing reply on every token.
+  if let end = markdown.lastIndex(where: { !$0.isWhitespace }),
+     markdown[...end].suffix(marker.count).contains("[[") {
+    let trimmed = markdown[...end]
+    let lineStart = trimmed.lastIndex(where: { $0.isNewline }).map { trimmed.index(after: $0) } ?? trimmed.startIndex
+    let line = trimmed[lineStart...].trimmingCharacters(in: .whitespaces)
+    if line == marker || (streaming && line.hasPrefix("[[ref") && marker.hasPrefix(line)) {
+      offersRefresh = line == marker
+      markdown = String(trimmed[..<lineStart]).trimmingCharacters(in: .newlines)
+      classification = nil
+      knownLineCount = nil
+      knownCharacterCount = nil
+      knownMarkdownHasCarriageReturn = nil
+    }
+  }
   if workSideChatTextHasSendBlock(markdown) {
     markdown = workSideChatSendBlocksToMarkdown(markdown)
     classification = nil
@@ -1838,6 +1906,7 @@ func workAssistantMessagePreview(
   guard !normalized.isEmpty else {
     return WorkAssistantMessagePreview(
       text: markdown,
+      offersRefresh: offersRefresh,
       usesMonospacedRendering: false,
       totalLineCount: 0,
       totalCharacterCount: 0
@@ -1849,6 +1918,7 @@ func workAssistantMessagePreview(
   let totalCharacterCount = knownCharacterCount ?? normalized.count
   return WorkAssistantMessagePreview(
     text: markdown,
+    offersRefresh: offersRefresh,
     usesMonospacedRendering: usesMonospacedPreview,
     totalLineCount: totalLineCount,
     totalCharacterCount: totalCharacterCount

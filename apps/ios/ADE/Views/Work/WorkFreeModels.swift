@@ -281,21 +281,33 @@ func workAdeFreeDayIsUsed(_ message: String) -> Bool {
 /// A refusal of one DAEX Free Model while others run (`adeFreeModelsRefusal.ts`),
 /// by the server's code for ad delivery, verification, plan or usage limits.
 enum WorkAdeFreeHeldRefusal: String {
+  case noCards = "free_models_no_cards"
   case noAds = "free_models_no_ads"
+  case noAdsAll = "free_models_no_ads_all"
   case connectGitHub = "free_models_connect_github"
+  case networkLimit = "free_models_network_limit"
+  case locked = "free_models_locked"
   case modelDayOver = "free_models_limit"
   case planRequired = "free_models_plan_required"
+  case tooLarge = "free_models_too_large"
+  case other = "free_models_other"
   /// Ads are off for the account: a no, or no yes yet where one is needed first.
   case consent = "free_models_consent"
 
-  /// The card's title; the first two are the host's too (`adeFreeModelsHeldPresentation`).
+  /// The card's title; mirrored from `adeFreeModelsHeldPresentation`.
   var title: String {
     switch self {
     case .consent: return "Ads are off"
+    case .noCards: return "\(Brand.name) Free Models are paused"
     case .noAds: return "This model needs ads"
+    case .noAdsAll: return "\(Brand.name) Free Models are paused"
     case .connectGitHub: return "Free model limit reached"
+    case .networkLimit: return "This network's free limit is reached"
+    case .locked: return "\(Brand.name) Free Models are locked"
     case .planRequired: return "Included with \(Brand.name) Plus"
     case .modelDayOver: return "Daily free limit reached"
+    case .tooLarge: return "This chat is too long for \(Brand.name) Free Models"
+    case .other: return "\(Brand.name) Free Models can't answer right now"
     }
   }
 }
@@ -304,11 +316,15 @@ enum WorkAdeFreeHeldRefusal: String {
 /// code too, so only the server's sentence tells a day that is over
 /// (`FLEET_DAY_USED_MESSAGE`, `FLEET_DAY_USED_ALL_MODELS_MESSAGE`, `GRAVITY_DAY_USED_MESSAGE`).
 func workAdeFreeHeldRefusal(message: String, detail: String?) -> WorkAdeFreeHeldRefusal? {
-  func carries(_ refusal: WorkAdeFreeHeldRefusal) -> Bool {
-    message.contains(refusal.rawValue) || detail?.contains(refusal.rawValue) == true
+  let combined = [message, detail ?? ""].joined(separator: "\n")
+  func carries(_ code: String) -> Bool {
+    message.contains(code) || detail?.contains(code) == true
+  }
+  func matches(_ pattern: String) -> Bool {
+    combined.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
   }
   if workAdeFreeDayIsUsed(message) { return .modelDayOver }
-  if carries(.consent) {
+  if carries(WorkAdeFreeHeldRefusal.consent.rawValue) {
     // The same code also says that tracking is off on the watching iPhone, or that the
     // account's email couldn't be read. Turning ads on fixes neither: the host's words stand.
     let otherCause = [message, detail ?? ""].contains {
@@ -316,13 +332,41 @@ func workAdeFreeHeldRefusal(message: String, detail: String?) -> WorkAdeFreeHeld
     }
     return otherCause ? nil : .consent
   }
-  if carries(.planRequired) || message.contains("This free model is included with \(Brand.name) Plus") { return .planRequired }
-  if carries(.noAds) { return .noAds }
-  if carries(.connectGitHub) { return .connectGitHub }
+  if carries(WorkAdeFreeHeldRefusal.planRequired.rawValue) || message.contains("This free model is included with \(Brand.name) Plus") { return .planRequired }
+  if carries(WorkAdeFreeHeldRefusal.noAds.rawValue)
+    || matches("(can't|unable to) serve ads on this connection|ads aren't loading on this connection") {
+    return matches("so (ADE|DAEX) Free Models are paused") ? .noAdsAll : .noAds
+  }
+  if matches("network has reached its limit for unverified ((ADE|DAEX) Free Models )?accounts|unverified accounts are using this network") {
+    return .networkLimit
+  }
+  if carries(WorkAdeFreeHeldRefusal.connectGitHub.rawValue)
+    || matches("used the smaller daily limit for (this model|these models)") {
+    return .connectGitHub
+  }
+  if carries(WorkAdeFreeHeldRefusal.locked.rawValue)
+    || matches("to unlock (ADE|DAEX) Free Models|(ADE|DAEX) Free Models (need a GitHub account|are locked|unlock (on |when |once ))|already unlocked (ADE|DAEX) Free Models") {
+    return .locked
+  }
+  if carries(WorkAdeFreeHeldRefusal.noCards.rawValue)
+    || matches("(ADE|DAEX) Free Models are paid for by the (sponsored cards|ads)") {
+    return .noCards
+  }
+  if carries(WorkAdeFreeHeldRefusal.tooLarge.rawValue)
+    || matches("too (long|large) for (ADE|DAEX) Free Models") {
+    return .tooLarge
+  }
   if message.localizedCaseInsensitiveContains("used today's allowance for this model") { return .modelDayOver }
-  if carries(.modelDayOver), message.localizedCaseInsensitiveContains("daily free limit reached") { return .modelDayOver }
+  if carries(WorkAdeFreeHeldRefusal.modelDayOver.rawValue), message.localizedCaseInsensitiveContains("daily free limit reached") { return .modelDayOver }
   let dayOver = message.range(of: "(comes back|resets) \(workAdeFreeResetWords)", options: [.regularExpression, .caseInsensitive]) != nil
-  return carries(.modelDayOver) && dayOver ? .modelDayOver : nil
+  if carries(WorkAdeFreeHeldRefusal.modelDayOver.rawValue) {
+    // Minute limits share `free_models_limit`; leave non-day-over ones on the standard rate-limit card.
+    return dayOver ? .modelDayOver : nil
+  }
+  if matches("\\bfree_models_[a-z_]+\\b") {
+    return .other
+  }
+  return nil
 }
 
 /// How the server's sentences say the reset.
@@ -1649,13 +1693,15 @@ struct WorkFreeModelsLockSheet: View {
                 .accessibilityIdentifier("Work.FreeModelsLock.SignInProvider")
             }
             if canSwitchGithub && lock.reason == CloudFreeModelsLock.used {
-              WorkSponsoredCTA(title: github.connecting ? "Switching…" : "Switch GitHub account", primary: false) { switchGitHub() }
+              WorkSponsoredCTA(title: github.connecting ? "Switching…" : "Switch GitHub account", primary: true) { switchGitHub() }
                 .disabled(github.connecting)
                 .accessibilityIdentifier("Work.FreeModelsLock.SwitchGitHub")
             }
             WorkSponsoredCTA(
               title: "OK",
-              primary: lock.reason != CloudFreeModelsLock.noGithub && lock.reason != CloudFreeModelsLock.tooNew
+              primary: lock.reason != CloudFreeModelsLock.noGithub
+                && lock.reason != CloudFreeModelsLock.tooNew
+                && !(canSwitchGithub && lock.reason == CloudFreeModelsLock.used)
             ) { onDone() }
               .accessibilityIdentifier("Work.FreeModelsLock.OK")
           }
@@ -1735,11 +1781,21 @@ struct WorkFreeModelsLockSheet: View {
 struct WorkFreeModelsChatNotice: View {
   let state: CloudFreeModelsState
   @ObservedObject private var store = CloudSponsoredStore.shared
+  @ObservedObject private var cloudStore = AccountCloudStore.shared
+  @ObservedObject private var github = GitHubAccountConnection.shared
+  @State private var unlockSheetOpen = false
 
-  private enum Action { case allowTracking, openSettings }
+  private enum Action { case unlock, allowTracking, openSettings, connectGitHub }
+
+  private var shouldSwitchGitHub: Bool {
+    guard let gh = cloudStore.account?.freePlan?.github else { return false }
+    if gh.state == "used" || gh.state == "too_new" { return true }
+    let login = gh.githubLogin?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    return !login.isEmpty && gh.oldEnoughAt != nil
+  }
 
   private var line: (symbol: String, text: String, action: Action?)? {
-    if let lock = state.locked { return ("lock.fill", lock.chatLine, nil) }
+    if let lock = state.locked { return ("lock.fill", lock.chatLine, lock.isChecking ? nil : .unlock) }
     // Tracking only matters once the person said yes to these models: before that the sheet asks.
     if state.granted {
       if store.tracking == CloudSponsoredTracking.notDetermined {
@@ -1747,6 +1803,26 @@ struct WorkFreeModelsChatNotice: View {
       }
       if store.tracking != CloudSponsoredTracking.authorized {
         return ("hand.raised.slash", CloudFreeModelsState.trackingOffLine, .openSettings)
+      }
+    }
+    if let hold = state.hold {
+      let fallback: String
+      switch hold.reason {
+      case "network":
+        fallback = "This network has reached its limit for unverified accounts. Connect GitHub to continue."
+      case "no_ads":
+        fallback = "\(Brand.name) Free Models are paused because ads aren't loading on this connection."
+      default:
+        fallback = "Running slower because ads aren't loading on this connection."
+      }
+      let text = cloudPhoneWords(hold.sentence) ?? fallback
+      switch hold.reason {
+      case "network":
+        return ("network.slash", text, .connectGitHub)
+      case "no_ads":
+        return ("pause.circle", text, nil)
+      default:
+        return ("clock", text, nil)
       }
     }
     if state.throttle == CloudFreeModelsState.paused { return ("pause.circle", CloudFreeModelsState.pausedLine, nil) }
@@ -1757,24 +1833,46 @@ struct WorkFreeModelsChatNotice: View {
     return nil
   }
 
+  private func actionLabel(_ action: Action) -> String {
+    switch action {
+    case .unlock: return "Unlock"
+    case .allowTracking: return "Allow"
+    case .openSettings: return "Settings"
+    case .connectGitHub: return shouldSwitchGitHub ? "Switch GitHub" : "Connect GitHub"
+    }
+  }
+
   var body: some View {
     if let line {
-      HStack(alignment: .firstTextBaseline, spacing: 6) {
-        Image(systemName: line.symbol)
-          .font(.system(size: 10.5, weight: .medium))
-          .foregroundStyle(ADEColor.textMuted)
-          .accessibilityHidden(true)
-        Text(line.text)
-          .font(.system(size: 12))
-          .foregroundStyle(ADEColor.textSecondary)
-          .fixedSize(horizontal: false, vertical: true)
-        if let action = line.action {
-          Spacer(minLength: 4)
-          Button(action == .allowTracking ? "Allow" : "Settings") { run(action) }
-            .font(.system(size: 12, weight: .semibold))
-            .foregroundStyle(ADEColor.accent)
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("Work.FreeModels.ChatNotice.Tracking")
+      VStack(alignment: .leading, spacing: 4) {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+          Image(systemName: line.symbol)
+            .font(.system(size: 10.5, weight: .medium))
+            .foregroundStyle(ADEColor.textMuted)
+            .accessibilityHidden(true)
+          Text(line.text)
+            .font(.system(size: 12))
+            .foregroundStyle(ADEColor.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+          if let action = line.action {
+            Spacer(minLength: 4)
+            Button(actionLabel(action)) { run(action) }
+              .font(.system(size: 12, weight: .semibold))
+              .foregroundStyle(ADEColor.accent)
+              .buttonStyle(.plain)
+              .disabled(action == .connectGitHub && github.connecting)
+              .accessibilityIdentifier(
+                action == .unlock ? "Work.FreeModels.ChatNotice.Unlock"
+                  : action == .connectGitHub ? "Work.FreeModels.ChatNotice.ConnectGitHub"
+                  : "Work.FreeModels.ChatNotice.Tracking"
+              )
+          }
+        }
+        if line.action == .connectGitHub, let problem = github.problem {
+          Text(problem)
+            .font(.caption)
+            .foregroundStyle(ADEColor.dangerText)
+            .fixedSize(horizontal: false, vertical: true)
         }
       }
       .frame(maxWidth: .infinity, alignment: .leading)
@@ -1783,15 +1881,36 @@ struct WorkFreeModelsChatNotice: View {
       // One element to read; with a button, the button stays its own control.
       .accessibilityElement(children: line.action == nil ? .combine : .contain)
       .accessibilityIdentifier("Work.FreeModels.ChatNotice")
+      .sheet(isPresented: $unlockSheetOpen) {
+        if let lock = state.locked {
+          WorkFreeModelsLockSheet(lock: lock, modelName: "\(Brand.name) Free Models", onDone: { unlockSheetOpen = false })
+        }
+      }
+      .onChange(of: state.locked == nil) { _, cleared in
+        if cleared { unlockSheetOpen = false }
+      }
     }
   }
 
   private func run(_ action: Action) {
     switch action {
+    case .unlock:
+      unlockSheetOpen = true
     case .allowTracking:
       Task { @MainActor in await store.askTrackingOnce() }
     case .openSettings:
       if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
+    case .connectGitHub:
+      Task { @MainActor in
+        if shouldSwitchGitHub {
+          await github.switchAccount()
+        } else {
+          await github.connect()
+        }
+        if github.state.isConnected {
+          await SyncMenuSafePublisher.shared.service.refreshCloudServerInstances()
+        }
+      }
     }
   }
 }

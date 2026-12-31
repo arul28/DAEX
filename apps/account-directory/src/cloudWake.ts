@@ -92,14 +92,13 @@ export async function handleCloudWakeRequest(
     .bind(userId, instanceId).first<{ provider: string | null }>();
   const mac = isMacRow(owned);
   if (mac ? url !== MAC_WAKE_URL : !WAKE_URL.test(url)) return json({ error: "bad_request" }, 400);
-  const count = await env.DB.prepare("select count(*) as n from cloud_wakes where user_id = ? and instance_id != ?")
-    .bind(userId, instanceId).first<{ n: number }>();
-  if ((count?.n ?? 0) >= MAX_PER_ACCOUNT) return json({ error: "too_many" }, 429);
-  await env.DB.prepare(`
+  const saved = await env.DB.prepare(`
     insert into cloud_wakes (user_id, instance_id, wake_url, wake_at, updated_at)
-    values (?, ?, ?, ?, ?)
+    select ?, ?, ?, ?, ?
+    where (select count(*) from cloud_wakes where user_id = ? and instance_id != ?) < ?
     on conflict (user_id, instance_id) do update set wake_url = excluded.wake_url, wake_at = excluded.wake_at, updated_at = excluded.updated_at
-  `).bind(userId, instanceId, url, at, now).run();
+  `).bind(userId, instanceId, url, at, now, userId, instanceId, MAX_PER_ACCOUNT).run();
+  if ((saved.meta?.changes ?? 0) !== 1) return json({ error: "too_many" }, 429);
   return json({ ok: true, wakeAt: at - (mac ? CLOUD_MAC_WAKE_LEAD_MS : CLOUD_WAKE_LEAD_MS) }, 200);
 }
 

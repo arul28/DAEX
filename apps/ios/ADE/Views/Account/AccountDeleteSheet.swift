@@ -7,7 +7,7 @@ private let accountDeleteLog = Logger(subsystem: "com.ade.ios", category: "Accou
 // person deletes their own ADE account from the phone: `POST /account/delete`
 // with `{ "confirm": "delete" }` (`clientMinimumContract.ts`). The server asks
 // Clerk to delete the user, and Clerk's `user.deleted` webhook removes
-// everything ADE holds for it. After the 200 the phone signs out.
+// everything DAEX holds for it. The phone signs out after an explicit confirmation.
 
 /// Why a deletion did not go through, in words for the person.
 enum AccountDeletionError: LocalizedError, Equatable {
@@ -17,6 +17,17 @@ enum AccountDeletionError: LocalizedError, Equatable {
   case unauthorized
   case refused(String)
   case transport
+  case timeout
+
+  var failureReason: ADEAnalyticsAccountDeleteFailure {
+    switch self {
+    case .notSignedIn: return .signedOut
+    case .unauthorized: return .unauthorized
+    case .refused: return .refused
+    case .transport: return .network
+    case .timeout: return .timeout
+    }
+  }
 
   var errorDescription: String? {
     switch self {
@@ -28,12 +39,18 @@ enum AccountDeletionError: LocalizedError, Equatable {
       return message
     case .transport:
       return "\(Brand.name) couldn’t reach the account server. Check the connection, then try again."
+    case .timeout:
+      return "\(Brand.name) timed out waiting for your account server. Try again in a moment."
     }
   }
 }
 
 /// One `POST /account/delete`, retried once with a fresh token on a 401.
 struct AccountDeletionClient {
+  private struct Confirmation: Decodable {
+    let deleted: Bool
+  }
+
   var baseURL: URL
   var session: URLSession = .adeAccount
 
@@ -44,6 +61,9 @@ struct AccountDeletionClient {
     }
     switch status {
     case 200..<300:
+      guard (try? JSONDecoder().decode(Confirmation.self, from: data))?.deleted == true else {
+        throw AccountDeletionError.refused("\(Brand.name) couldn’t confirm that your account was deleted. Try again in a minute.")
+      }
       return
     case 401:
       throw AccountDeletionError.unauthorized
@@ -73,6 +93,8 @@ struct AccountDeletionClient {
       return (data, http.statusCode)
     } catch let error as AccountDeletionError {
       throw error
+    } catch let error as URLError where error.code == .timedOut {
+      throw AccountDeletionError.timeout
     } catch {
       throw AccountDeletionError.transport
     }
@@ -82,14 +104,26 @@ struct AccountDeletionClient {
 extension AccountService {
   /// Deletes the signed-in account on the server, then signs this phone out.
   func deleteAccount() async throws {
-    guard isSignedIn,
-          let baseURL = AccountConfig.directoryBaseURL,
-          let session = await pairingSession() else { throw AccountDeletionError.notSignedIn }
-    try await AccountDeletionClient(baseURL: baseURL).delete(token: session.token) { [weak self] in
-      guard let self, self.isPairingCommitAuthorized(session.authorization) else { return nil }
-      return try? await self.freshRelaySession(expectedAuthorization: session.authorization).token
+    let authorization = currentPairingAuthorization
+    do {
+      guard let authorization,
+            let baseURL = AccountConfig.directoryBaseURL,
+            let session = await pairingSession(),
+            session.authorization == authorization else { throw AccountDeletionError.notSignedIn }
+      try await AccountDeletionClient(baseURL: baseURL).delete(token: session.token) { [weak self] in
+        guard let self, self.isPairingCommitAuthorized(authorization) else { return nil }
+        return try? await self.freshRelaySession(expectedAuthorization: authorization).token
+      }
+      // Another sign-in must receive neither the sign-out nor the previous account's analytics.
+      guard isPairingCommitAuthorized(authorization) else { return }
+    } catch {
+      // Dismiss a stale confirmation instead of offering Retry against the new account.
+      guard authorization == currentPairingAuthorization else { return }
+      ProductAnalytics.shared.captureAccountDeletion(failure: (error as? AccountDeletionError)?.failureReason ?? .unknown)
+      throw error
     }
     accountDeleteLog.notice("account deleted; signing out")
+    ProductAnalytics.shared.captureAccountDeletion()
     ProductAnalytics.shared.flush()
     await signOut()
   }

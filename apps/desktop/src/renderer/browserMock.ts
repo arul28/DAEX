@@ -1967,6 +1967,7 @@ function browserMockFlag(name: string): boolean {
  * `?mockConnectableMachine`, read once at load: the hash route bridge drops
  * the query on its first navigation, and build-box must stay listed after it.
  */
+const MOCK_NEW_INTEGRATION = browserMockFlag("mockNewIntegration");
 const MOCK_CONNECTABLE_MACHINE = browserMockFlag("mockConnectableMachine");
 const MOCK_APP_STORE_CARD = browserMockFlag("mockAppStoreCard");
 const MOCK_APP_STORE_OFF = browserMockFlag("mockAppStoreOff");
@@ -3705,7 +3706,7 @@ const BUILTIN_MOCK_SESSIONS: any[] = [
     manuallyNamed: false,
     goal: "Polish Run and Work browser mocks",
     toolType: "claude-chat",
-    title: "Claude · Browser preview parity",
+    title: MOCK_NEW_INTEGRATION ? "Release notes" : "Claude · Browser preview parity",
     status: "running",
     startedAt: oneHourAgo,
     endedAt: null,
@@ -5691,7 +5692,18 @@ function browserMockAppStoreCardEvents(sessionId: string): any[] {
   return events;
 }
 
+const mockRefreshAt = Date.now() - 60_000;
+
 function getMockChatTranscriptEvents(sessionId: string): any[] {
+  if (MOCK_NEW_INTEGRATION && sessionId === "mock-session-claude-1") {
+    const turnId = "mock-refresh";
+    const at = (seconds: number) => new Date(mockRefreshAt + seconds * 1000).toISOString();
+    return [
+      { sessionId, timestamp: at(0), sequence: 1, event: { type: "user_message", text: "Can you check the release notes in Notion?", turnId } },
+      { sessionId, timestamp: at(1), sequence: 2, event: { type: "text", text: "Notion is connected, but this chat started before you added it. Refresh this chat to load its tools on your next message.\n\n[[refresh-chat]]", turnId } },
+      { sessionId, timestamp: at(2), sequence: 3, event: { type: "done", status: "completed", turnId } },
+    ];
+  }
   const events = ADE_DB_CHAT_TRANSCRIPTS[sessionId]?.events;
   const base = Array.isArray(events)
     ? events.filter((entry) => entry?.sessionId === sessionId && entry?.event)
@@ -9457,7 +9469,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           const params = new URLSearchParams(window.location.search);
           const needsSignIn = (params.get("mockMcpSignIn") ?? "").split(",").filter(Boolean);
           return {
-            missing: browserMockFlag("mockNewIntegration") ? ["Notion"] : [],
+            missing: MOCK_NEW_INTEGRATION ? ["Notion"] : [],
             changed: [],
             removed: [],
             needsSignIn,
@@ -12085,7 +12097,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
             // `?mockScoutPrLinks`: the CTO scout started two of the project's chats.
             case "chat.listChildren": if (botId === BROWSER_MOCK_BOT_IDS.cto && BROWSER_MOCK_SCOUT_PR_LINKS) {
               return [
-                { sessionId: "mock-session-claude-1", title: "Claude · Browser preview parity", provider: "claude", model: "opus", status: "active", statusNote: "Polishing the browser mocks", startedAt: minutesAgo(50), lastActivityAt: minutesAgo(1), laneId: "lane-main", parentSessionId: `${botId}-chat` },
+                { sessionId: "mock-session-claude-1", title: MOCK_NEW_INTEGRATION ? "Release notes" : "Claude · Browser preview parity", provider: "claude", model: "opus", status: "active", statusNote: "Polishing the browser mocks", startedAt: minutesAgo(50), lastActivityAt: minutesAgo(1), laneId: "lane-main", parentSessionId: `${botId}-chat` },
                 { sessionId: "mock-session-codex-1", title: "Codex · Fix the token refresh that signs people out after the laptop sleeps overnight", provider: "codex", model: "gpt-5", status: "active", awaitingInput: true, statusNote: "Wants a decision on the token refresh", startedAt: minutesAgo(70), lastActivityAt: minutesAgo(5), laneId: "lane-auth", parentSessionId: `${botId}-chat` },
               ];
             }
@@ -12432,6 +12444,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         editSteer: undefined, cancelDispatchedSteer: { cancelled: false },
         interrupt: { mode: "stop_and_clear", cancelledQueuedCount: 0 }, stopTask: { sessionId: "", taskId: "", stopped: false },
         backgroundCommand: { sessionId: "", itemId: "", moved: false },
+        refreshIntegrations: { refreshed: false },
         restartSession: { sessionId: "", restarted: true, stoppedTurn: false, backgroundJobsStopped: 0 },
         restoreCancelledQueue: { restored: false, restoredCount: 0 }, approve: undefined, dismissPendingInput: undefined,
         launchDefaults: null, models: [], archive: undefined, unarchive: undefined, delete: undefined,

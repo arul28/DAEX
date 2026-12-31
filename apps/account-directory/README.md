@@ -363,31 +363,30 @@ app and this Worker both import. It names each field and its units.
 - `agents`: every Coding Agent Index row (harness × model). `modelSlug` names
   a variant only on an exact name match or the row's `hostModelSlug`; pairs
   and unknown names are `null`, never guessed.
-- `media`: the three speech leaderboards, scores in
-  `MODEL_REGISTRY_MEDIA_SCORES`. `modelSlug` names an LLM only on an exact
-  name match.
+- `media` remains an empty array for older clients. New snapshots drop
+  cached speech scores and their optional source status.
 - `prices`: models.dev per-token prices for each channel in
   `MODEL_REGISTRY_PRICE_CHANNELS`, with context tiers. It keeps the models a
   channel stopped selling.
-- `listings`: the models OpenCode Go and OpenCode Zen sell now, with their
-  names and effort levels. A `deprecated` or `alpha` model is not in it, as a
-  running OpenCode does not list it; a `beta` one is. A channel with no live
-  model is there and empty. `GET /cloud/models` reads this.
-- `sources`: per source (`artificialAnalysis`, `modelsDev`, `media`), the
-  last read and whether it worked.
+- `listings` gives `GET /cloud/models` model names for OpenCode Go, OpenCode
+  Zen and GitHub Copilot. OpenCode also uses the listed effort levels. Copilot
+  relies on the signed-in SDK for effort levels and account availability.
+  Listings exclude deprecated and alpha models and include beta models.
+  An empty channel clears its list.
+- `sources` records the last read and outcome for Artificial Analysis and
+  models.dev.
 
 **Rules:**
 
 - **Compatibility.** Every field past the first schema is optional, and
   `schemaVersion` stays 1. Bump `MODEL_REGISTRY_SCHEMA_VERSION` only for a
   change an older desktop would misread: it refuses any other version.
-- **Sources.** Artificial Analysis has no API. A refresh reads
-  `/leaderboards/models`, one model page, `/agents/coding-agents` and the three
-  speech leaderboards (six fetches), with the user agent
-  `DAEX model registry (+https://daex.dev)`. A leaderboard row's effort
-  comes from the previous snapshot's slug, else the name, else none. Prices
-  come from `https://models.dev/api.json`. Anything that shows the data
-  carries `MODEL_REGISTRY_AA_ATTRIBUTION`.
+- **Sources.** The Worker reads up to three Artificial Analysis pages per
+  refresh with the user agent `DAEX model registry (+https://daex.dev)`.
+  It gets variants and families from `/leaderboards/models`, detailed profiles
+  from one model page and harness scores from `/agents/coding-agents`. It
+  reads prices and Cloud listings from `https://models.dev/api.json`.
+  Displays of benchmark data carry `MODEL_REGISTRY_AA_ATTRIBUTION`.
 - **Terms.** Artificial Analysis terms restrict automated collection; the
   owner accepted this risk. Set `MODEL_REGISTRY_REFRESH=0` to stop collection
   at once. Serving continues from stored snapshots.
@@ -398,12 +397,14 @@ app and this Worker both import. It names each field and its units.
   per failure up to 24 hours (`failures`).
 - **Failure isolation.** A source that fails (HTTP error, fewer than 100
   variants, no agent rows, bad JSON, no channel) keeps its previous data with
-  `ok: false` and the reason. The model page, the agents page and each speech
-  leaderboard fail apart. Nothing is stored when both Artificial Analysis and
-  models.dev fail. Each refresh logs `model_registry_refresh` with counts; a
-  parser break shows as `artificialAnalysisError` or `mediaError`. A partial
-  refresh counts as the day's refresh.
-- **Size.** A snapshot is under 1 MB; the Worker refuses one over 1.9 MB
+  `ok: false` and the reason. If the agent page fails, the new model data
+  still applies. With no previous model data, the first snapshot requires
+  enough Artificial Analysis variants. Later refreshes can update prices and
+  listings even when those pages fail. If both sources fail, nothing is
+  stored. The `model_registry_refresh` log includes counts and any
+  `artificialAnalysisError` or `modelsDevError`. A partial refresh counts
+  as the day's refresh.
+- **Size.** The Worker refuses snapshots over 1.9 MB
   (D1's row cap is 2 MB). Seven are kept. `limits.cpu_ms` stays unset.
 - **Migration** `0013_model_registry.sql`. Until the first refresh (at most a
   minute after a deploy with `MODEL_REGISTRY_REFRESH` on), the route answers
@@ -962,9 +963,12 @@ new phones (503 `phone_paused`) while running ones finish. The feature doc is
   migration `0170_cloud_phone_build_metering.sql`). Deploy the migration before the
   Worker. The start needs `buildCredits: true`, else 409 `phone_needs_update`.
   Install links and TestFlight builds (`build.unsigned_ipa`, `build.release`)
-  use no credits. They have a monthly allowance of their own
-  (`deviceBuildLimitMicros`); past it, 503 `phone_busy` with `reason:
-  "cloud_build_allowance"` and one `cloud_build_allowance_hit` in Sentry and PostHog.
+  use no credits and require a verified 30+ day GitHub account, a card on
+  file, or a grandfathered `free_github_exempt` exemption on Free even when
+  `free_github_gate=open` (403 `github_required`). They
+  have a monthly allowance of their own (`deviceBuildLimitMicros`); past it,
+  503 `phone_busy` with `reason: "cloud_build_allowance"` and one
+  `cloud_build_allowance_hit` in Sentry and PostHog.
 - The phone draws from the account's credits at one a minute (`credits.ts`):
   the plan's, then earned ones, then any minute while extra credits (the
   extra-hours switch) are on. Each phone is a `cloud_phones` row (label
@@ -1107,9 +1111,15 @@ Reopening clears missing and young GitHub holds on the next check.
   - `POST /cloud/owner/block {userId, reason}` sets each computer to the
     provider's `deny-all` network policy, stops it, deletes its timed wakes,
     cancels the subscription at once (`prorate=false`, `invoice_now=false`),
-    and lists its GitHub id and cards. `{githubUserId}` or `{cardFingerprint}`
-    blocks an identity alone. It is safe to repeat.
-  - `POST /cloud/owner/unblock` with the same keys gives back `allow-all`; the
+    and lists its GitHub id and cards. `{githubUserId}`, `{cardFingerprint}`,
+    or `{emailDomain}` blocks an identity or email domain alone (`blocked_email_domains`
+    in `cloud_settings`, defaulting to `["dzapi.top"]`; sign-ups or email updates
+    from blocked domains or subdomains are auto-blocked by account without
+    auto-banning shared IPs or forcing per-request Clerk lookups, cancel any
+    active Stripe subscription on update, and skip welcome emails, promo codes,
+    and Gravity conversion reporting). It is safe to repeat.
+  - `POST /cloud/owner/unblock` with the same keys gives back `allow-all` (or
+    removes an `{emailDomain}` from `blocked_email_domains`); the
     computers stay stopped. An identity unblock never unblocks an account.
   - The minute tick stops any running computer of a blocked account and sets
     `deny-all` again where it didn't land (`network_denied_at`; stopped ones
@@ -1202,10 +1212,27 @@ Reopening clears missing and young GitHub holds on the next check.
   `cloud_owner_alerts` keys each event, so one event sends one email (a failed
   send gives the key back). Each names the account, plan, ages, GitHub login,
   reason, counts and the `curl` that blocks it. The alerts:
-  - a sign-up burst from one hashed IP (`SIGNUP_BURST_PER_IP_HOUR`, on each
-    Clerk `user.created`; an account DAEX's one-step GitHub sign-in made is
-    counted when its browser takes the sign-in, since Clerk saw only this
-    Worker's address)
+  - a sign-up burst from one hashed IP/prefix (`SIGNUP_BURST_HOLD_COUNT` = 3 in
+    15 minutes, `SIGNUP_BURST_PER_IP_HOUR` = 5 in an hour, or
+    `SIGNUP_BURST_DAY_HOLD_COUNT` = 6 in 24 hours, normalized to bare IPv4
+    or IPv6 `/64` on each Clerk `user.created`; an account DAEX's one-step GitHub
+    sign-in made is counted when its browser takes the sign-in, since Clerk saw
+    only this Worker's address). Reaching any threshold durably flags the
+    accounts (`cloud_signup_burst_holds`, migration `0175`) and automatically
+    locks unverified Free accounts in the burst — or any new unverified Free
+    sign-up from an IP/prefix that already had a blocked account in the last 7
+    days — (`free_github_hold = 'no_github'`,
+    `included_milli = 0`, stripping DAEX Free Models and free credits until they
+    connect a 30+ day GitHub account, and returning `freeGithubGate: "on"` on
+    `GET /cloud/account` so shipped clients surface the GitHub hold immediately;
+    verified, card-unlocked, exempt, and paid accounts stay untouched); reaching
+    5 in an hour also sends the owner alert email (at most once per hour per
+    address). Pure VPS/datacenter ASNs normalize IPv6 traffic to `/48` across
+    unverified network limits (`unverifiedLimit` / `isUnverifiedNetworkFull`),
+    and routed-`/48` budget VPS ASNs (e.g. FranTech/BuyVM) also group and block
+    at `/48` in `cloud_free_ip_accounts` / `blockIp` so rotating across `/64`
+    subnets inside one VPS allocation shares one bucket and block while
+    multi-tenant clouds and residential IPv6 stay `/64` for verified/paid users.
   - free use at 50%, 80% and 100% of the cap (once each a month per cap value)
   - DAEX's own model key past its daily warning, and at its hard daily cap
   - a card used again for a free unlock
@@ -1280,7 +1307,7 @@ headers `authorization, content-type`.
 | `GET /cloud/sign-ins` | web | What the account vault holds for ADE Cloud: saved or not, never a value. |
 | `PUT /cloud/sign-ins/:id` | web | Saves a supported API key (`{ key }`) to the account vault. For `claude` the server returns 410. |
 | `DELETE /cloud/sign-ins/:id` | web | Removes the key. For `claude` this purges legacy entries. |
-| `GET /cloud/models` | web, phone | Models per provider with a default, for a picker before any computer exists. OpenCode's are the live ones of the newest [model registry](#model-registry) snapshot (`listings`). |
+| `GET /cloud/models` | web, phone | Models per provider with a default, for a picker before any computer exists. OpenCode and GitHub Copilot use the newest [model registry](#model-registry) snapshot (`listings`). |
 | `PUT /cloud/launches/:id/files/:file` | web, phone, desktop | A file for a launch or a queued message (`src/cloud/launchFiles.ts`, at most 10 of 25 MB per draft). An account holds at most 300 open drafts and 2 GB in them; the upload reserves its size before its body is read (migration 0068). 429 `uploads_full` past either, 410 `files_expired` for an expired draft. |
 
 The launch flow (files, start, Git check, join, run, sign-in, queued
@@ -1780,7 +1807,7 @@ GitHub repository. A copy is one folder of that repository on one machine.
 | `GET /account/projects?since=<cursor>` | phone, web, brain | Projects that changed after `since`. No `since`, or an old one, gives the whole list with `reset: true`. |
 | `GET /account/projects/changes?since=<cursor>` | phone, web, brain | Waits for a change. It answers `{ cursor }` at once when the cursor is not `since` or a change comes, else after 45 s. |
 | `POST /account/projects` | phone, web, brain | An explicit add. It returns the existing project when the account has it, and brings back a removed one. |
-| `POST /account/projects/:id/remove` | phone, web, brain | Removes the project. The row stays as a tombstone. The machines keep their folders. |
+| `POST /account/projects/:id/remove` | phone, web, brain | Removes the project from the list and keeps a tombstone. Local folders stay in place. For an unpublished DAEX-hosted repository, the client must send `{"confirmHostedDeletion":true}` after showing the retention warning. Otherwise the server returns 409 for a live project. On confirmation, writes stop immediately and the owner has 30 days to restore it before automatic deletion. |
 | `PUT /account/projects/copies` | brain only | Replaces all copies of one machine in one request. A browser Origin is refused. |
 
 Every route takes the account token, and every statement names the caller's

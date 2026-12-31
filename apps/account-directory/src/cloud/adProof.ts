@@ -1,7 +1,7 @@
-import type { CloudWaitUntil } from "./analytics";
+import { captureCloudSafety, type CloudWaitUntil } from "./analytics";
 import { PERSON_START_PREFIX, UNSAVED_CHAT_WINDOW_MS, adContextFor, adCopyPlace, adsOnHere, cloudNetworkOf, computerRatesMilli, countAdProof, countStoredFirstProof, firstMessageRoom, messageTurnIds, noteCloudNetworkProof, noteUnverified, readFirstProof, repeatOfCountedMessage, type ProofAnswer } from "./adPrice";
 import type { CloudAdProofAnswer } from "./contract";
-import { blockedReason, freeModelAdGate, honorGpc, ownCloudComputer, ownLivePhone, type GravityEnv } from "./gravity";
+import { blockedReason, freeModelAdGate, honorGpc, isScriptedAdClient, ownCloudComputer, ownLivePhone, type GravityEnv } from "./gravity";
 import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, badRequest, fail, json, knowsPricingV3, readJson, shortString } from "./http";
 import { isMeteredStatus, isRestingStatus, type CloudSize, type V3Rate } from "./plans";
 import { borrowedComputerAdPlace, chatHasOwnCloudComputer } from "./runnerComputers";
@@ -9,7 +9,7 @@ import { resolveVerifiedRunnerTarget } from "./runnerMembership";
 import { readCloudSettings } from "./settings";
 import { readConsent, requestNetwork, sponsoredRequester } from "./sponsoredConsent";
 import { adTerms, pricingV3Mode, pricingV3Reaches } from "./sponsoredSwitch";
-import { loadAccount, reportCloudFailure, type AccountRow, type ComputerRow } from "./store";
+import { loadAccount, logCloud, reportCloudFailure, type AccountRow, type ComputerRow } from "./store";
 
 export { UNSAVED_CHAT_PROOFS_A_DAY } from "./adPrice";
 
@@ -146,6 +146,12 @@ async function proveSent(
  */
 export async function handleSent(request: Request, env: GravityEnv, userId: string, now: number, waitUntil?: CloudWaitUntil): Promise<Response> {
   if (!(await v3ForSent(env, userId, now))) return notFound();
+  const scripted = isScriptedAdClient(request);
+  if (scripted) {
+    logCloud("cloud.scripted_ad_request_refused", { userId, route: "sponsored_sent", reason: scripted });
+    captureCloudSafety(env, waitUntil, userId, "scripted_ad_scraper", "sponsored_sent", now, { operation: "ad_proof" });
+    return json({ counted: false, reason: "not_cloud" } satisfies CloudAdProofAnswer);
+  }
   const body = await readJson(request);
   if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
   const ids = proofIds(body.chatId, body.messageId);
@@ -177,6 +183,12 @@ export const PERSON_START_GRACE_MS = 2 * 60_000;
 export async function handleStarted(request: Request, env: GravityEnv, userId: string, now: number, waitUntil?: CloudWaitUntil): Promise<Response> {
   // A press is rare (never one per message): the setting is read fresh, not from `/sent`'s isolate copy.
   if (!(await pricingV3Reaches(env, userId, await pricingV3Mode(env)))) return notFound();
+  const scripted = isScriptedAdClient(request);
+  if (scripted) {
+    logCloud("cloud.scripted_ad_request_refused", { userId, route: "sponsored_started", reason: scripted });
+    captureCloudSafety(env, waitUntil, userId, "scripted_ad_scraper", "sponsored_started", now, { operation: "ad_proof" });
+    return json({ counted: false, reason: "not_cloud" } satisfies CloudAdProofAnswer);
+  }
   const body = await readJson(request);
   if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
   const startId = shortString(body.startId, 120);

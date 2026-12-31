@@ -30,6 +30,8 @@ const PENDING_RETRY = "pending_retry";
  * reader takes it as no card.
  */
 const SEND_NO_FILL = "no_fill_send";
+/** Same as `SEND_NO_FILL`, for a brand-new Free Models chat whose Send preceded first inference (`verifiedChat === false`). */
+const SEND_NO_FILL_DEFERRED = "no_fill_send_deferred";
 /**
  * A filled `phase: "send"` card saved before a brand-new DAEX Free Models chat
  * had its first server-recorded inference (`verifiedChat === false`): target
@@ -126,7 +128,7 @@ export async function readTurn(env: GravityEnv, userId: string, chatId: string, 
   const noFill: CloudSponsoredAdAnswer = { ad: null, reason: "no_fill" };
   const { prefetched, prefetchTargets } = decodePrefetchReason(row.reason);
   const prefetchMeta = prefetched ? { prefetched: true as const, ...(prefetchTargets ? { prefetchTargets } : {}) } : {};
-  const isDeferredSend = row.reason === SEND_DEFERRED_TARGETS;
+  const isDeferredSend = row.reason === SEND_DEFERRED_TARGETS || row.reason === SEND_NO_FILL_DEFERRED;
   const deferredMeta = isDeferredSend ? { deferredSendTargets: true as const } : {};
   if (row.hidden_at != null) {
     // Hidden prefetched rows authorize proof only for the placement that actually claimed display ownership (`shown_by === placementId`),
@@ -138,7 +140,7 @@ export async function readTurn(env: GravityEnv, userId: string, chatId: string, 
   }
   if (!row.ad_json && row.reason === PENDING_TURN) return { answer: noFill, state: "pending", claimedAt };
   if (!row.ad_json && row.reason === PENDING_RETRY) return { answer: noFill, state: "retrying", claimedAt };
-  if (!row.ad_json && row.reason === SEND_NO_FILL) return { answer: noFill, state: "send_no_fill", claimedAt };
+  if (!row.ad_json && (row.reason === SEND_NO_FILL || row.reason === SEND_NO_FILL_DEFERRED)) return { answer: noFill, state: "send_no_fill", claimedAt, ...deferredMeta };
   const here = row.placement_id === placementId;
   if (!row.ad_json) {
     return { answer: here ? { ad: null, reason: (row.reason || "no_fill") as CloudSponsoredNoAdReason } : noFill, state: "answer", claimedAt };
@@ -250,7 +252,9 @@ export async function cardRequestOut(env: GravityEnv, userId: string, chatId: st
 export async function saveTurn(env: GravityEnv, userId: string, chatId: string, turnId: string, claimedAt: number, answer: CloudSponsoredAdAnswer, { fromSend = false, fromPrefetch = false, deferredSendTargets = false, prefetchTargets, sessionChatId, freeModels = false, withIt }: { fromSend?: boolean; fromPrefetch?: boolean; deferredSendTargets?: boolean; prefetchTargets?: PrefetchTargets; sessionChatId?: string; freeModels?: boolean; withIt?: (saved: { sql: string; binds: unknown[] }) => D1PreparedStatement[] } = {}): Promise<boolean> {
   const reason = answer.ad
     ? (fromPrefetch ? encodePrefetchReason(prefetchTargets, freeModels) : fromSend && deferredSendTargets ? SEND_DEFERRED_TARGETS : freeModels ? FREE_MODELS_AD : null)
-    : fromSend && (answer.reason ?? "no_fill") === "no_fill" ? SEND_NO_FILL : answer.reason ?? "no_fill";
+    : fromSend && (answer.reason ?? "no_fill") === "no_fill"
+      ? (deferredSendTargets ? SEND_NO_FILL_DEFERRED : SEND_NO_FILL)
+      : answer.reason ?? "no_fill";
   const save = env.DB.prepare(`
     update cloud_sponsored_turns set ad_json = ?, reason = ?, session_chat_id = ?
     where user_id = ? and chat_id = ? and turn_id = ? and created_at = ? and ad_json is null and reason in (?, ?)
@@ -276,11 +280,11 @@ export async function claimRetry(env: GravityEnv, userId: string, chatId: string
   const claim = await env.DB.prepare(`
     update cloud_sponsored_turns set reason = ?, created_at = ?, format = ?, placement_id = ?, hidden_at = null, shown_by = ''
     where user_id = ? and chat_id = ? and turn_id = ? and ad_json is null
-      and ${from === "send_no_fill" ? "reason = ?" : "reason = ? and created_at < ?"}
+      and ${from === "send_no_fill" ? "reason in (?, ?)" : "reason = ? and created_at < ?"}
   `).bind(
     PENDING_RETRY, now, format, placementId,
     userId, chatId, turnId,
-    ...(from === "send_no_fill" ? [SEND_NO_FILL] : [PENDING_TURN, now - STALE_CLAIM_MS]),
+    ...(from === "send_no_fill" ? [SEND_NO_FILL, SEND_NO_FILL_DEFERRED] : [PENDING_TURN, now - STALE_CLAIM_MS]),
   ).run();
   return (claim.meta?.changes ?? 0) === 1;
 }
@@ -302,11 +306,11 @@ export async function releaseTurn(env: GravityEnv, userId: string, chatId: strin
  * retry (`claimRetry` from `send_no_fill`) could not fill, so the later
  * visible reply open still retains its one Gravity retry.
  */
-export async function restoreSendNoFill(env: GravityEnv, userId: string, chatId: string, turnId: string, claimedAt: number, sendAt: number): Promise<void> {
+export async function restoreSendNoFill(env: GravityEnv, userId: string, chatId: string, turnId: string, claimedAt: number, sendAt: number, deferredSendTargets = false): Promise<void> {
   await env.DB.prepare(`
     update cloud_sponsored_turns set reason = ?, created_at = ?, ad_json = null
     where user_id = ? and chat_id = ? and turn_id = ? and reason = ? and created_at = ? and ad_json is null
-  `).bind(SEND_NO_FILL, sendAt, userId, chatId, turnId, PENDING_RETRY, claimedAt).run();
+  `).bind(deferredSendTargets ? SEND_NO_FILL_DEFERRED : SEND_NO_FILL, sendAt, userId, chatId, turnId, PENDING_RETRY, claimedAt).run();
 }
 
 /**
@@ -417,7 +421,7 @@ export async function claimPrefetchedLatest(
   if (replaceSendNoFill) {
     const clearSendNoFillStmt = env.DB.prepare(`
       delete from cloud_sponsored_turns
-      where user_id = ? and chat_id = ? and turn_id = ? and ad_json is null and reason = ?
+      where user_id = ? and chat_id = ? and turn_id = ? and ad_json is null and reason in (?, ?)
         and exists (
           select 1 from cloud_sponsored_turns as p
           where p.user_id = ? and p.chat_id = ? and p.turn_id = ?
@@ -426,7 +430,7 @@ export async function claimPrefetchedLatest(
             and (coalesce(p.format, 'below_reply') = ? or (? <> 'inline' and coalesce(p.format, 'below_reply') <> 'inline'))
         )
     `).bind(
-      userId, chatId, turnId, SEND_NO_FILL,
+      userId, chatId, turnId, SEND_NO_FILL, SEND_NO_FILL_DEFERRED,
       userId, chatId, PREFETCH_LATEST_TURN_ID, minCreatedAt, format, format,
     );
     const [, promoted] = await env.DB.batch([clearSendNoFillStmt, promoteStmt]);

@@ -187,6 +187,7 @@ jobs:
           src/main/services/chat/piSdkPool.test.ts
           src/main/services/adeCloud/cloudPhonePack.test.ts
           src/main/services/appControl/appControlLaunchCommand.test.ts
+          src/main/services/opencode/openCodeServer.test.ts
           src/main/services/shared/offThreadSpawn.test.ts
           src/main/services/shared/processExecution.test.ts
           src/main/services/ai/cliExecutableResolver.test.ts
@@ -263,6 +264,7 @@ jobs:
         run: >-
           cd apps/desktop && npx vitest run
           src/main/services/prs/prAsync.test.ts
+          src/main/services/search/searchService.test.ts
           src/main/services/state/kvDb.test.ts
           src/main/services/state/kvDb.migrations.test.ts
           src/main/services/state/kvDb.rebuildRecovery.test.ts

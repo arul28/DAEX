@@ -776,6 +776,10 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
         false,
       );
     },
+    refreshIntegrations: async (args, pin) => {
+      guardPin("refreshIntegrations", pin);
+      return await callRequiredMutation<{ refreshed: boolean }>("chat.refreshIntegrations", args);
+    },
     restartSession: async (args: unknown, pin?: RuntimePinArg) => {
       guardPin("restartSession", pin);
       // A host without the action must fail loudly, not report "not restarted".

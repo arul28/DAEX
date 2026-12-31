@@ -60,6 +60,7 @@ import {
   CLOUD_LAUNCH_SIGN_IN_TIMED_OUT_KEPT,
   LEGACY_CLOUD_LAUNCH_SIGN_IN_TIMED_OUT,
   CLOUD_SIGN_IN_END_GRACE_MS,
+  CLOUD_MODEL_ID as MODEL_ID,
   CLOUD_PATHS,
   cloudAutoSizeSentence,
   cloudAutoSizeStepTo,
@@ -95,7 +96,7 @@ import {
   cloudLaneColorOf,
   cloudRemoteSignInOf,
 } from "./contract";
-import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, UUID_PATTERN, badRequest, clippedText, fail, githubOriginOf, launchOriginOf, json, readJson, shortString } from "./http";
+import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, UUID_PATTERN, badRequest, clippedText, fail, githubOriginOf, launchOriginOf, json, readJson, shortString, tooManyRequests } from "./http";
 export { githubOriginOf, launchOriginOf };
 import { cloneOriginOf, hostedRepoGuard, projectKeysOf } from "./repositoryAddresses";
 import { LEGACY_SIZE_MESSAGE, WAKE_PORT, askedSize, cloudSizeFor, cloudSizeForTier, isLegacySize, isRestingStatus, launchSizeFields, launchSizeOf, sizeFactsOf, sizeKeyOf, sizeOfKey, type CloudSize } from "./plans";
@@ -130,6 +131,7 @@ import {
   readSetting,
   reportCloudFailure,
   stripeRules,
+  takeRequest,
   type CloudEnv,
   type ComputerRow,
 } from "./store";
@@ -326,12 +328,6 @@ export type LaunchRouteDeps = {
 const UUID = UUID_PATTERN;
 /** `AgentChatPermissionMode` (the desktop's chat types): the modes a chat on the computer accepts. */
 const CHAT_PERMISSION_MODES: ReadonlySet<string> = new Set(["default", "auto", "plan", "edit", "full-auto", "config-toml"]);
-/**
- * An ADE model registry id, as the desktop sends it: OpenCode and Pi ids carry
- * the provider's own model name `encodeURIComponent`-escaped
- * (`opencode/openrouter/anthropic%2Fclaude-…`), so that alphabet too.
- */
-const MODEL_ID = /^[A-Za-z0-9_.:/%!~*'()-]{1,300}$/;
 const STAGE_ID = /^[a-z][a-z0-9_-]{0,39}$/;
 const STAGE_STATUSES: ReadonlySet<CloudLaunchStageStatus> = new Set(["pending", "running", "done", "failed", "skipped", "warning"]);
 /** Branch names: what git allows that is safe to carry, at a sane length. */
@@ -1359,12 +1355,6 @@ async function handleStart(request: Request, env: CloudEnv, userId: string, deps
     parsed.project = { origin: canonicalOrigin };
   }
   if (typeof project?.accountProjectId === "string") parsed.project.accountProjectId = project.accountProjectId.trim();
-  // A person's chat on an ADE Free Model: the launch says they watch it until the chat reports itself (`freeModels.ts`).
-  if (parsed.chat && isAdeFreeModelId(parsed.chat.modelId) && (!parsed.madeBy || parsed.madeBy.kind === "person")) {
-    await noteFreeModelLaunch(env, userId, request, parsed.launchId, deps.now).catch((error: unknown) => {
-      reportCloudFailure("cloud.free_models.launch_note_failed", { message: error instanceof Error ? error.message : "unknown" });
-    });
-  }
   // The Mac exists only for an account the switch reaches: anyone else hears the plain size refusal.
   if (parsed.os === "mac" && !await macReaches(env, userId)) return badRequest("That size isn't one DAEX Cloud offers.");
   const retry = body.retry === true;
@@ -1511,7 +1501,7 @@ async function restartFailedLaunch(env: CloudEnv, userId: string, parsed: Parsed
         + (case when sign_in_free_opened_at / 86400000 = cast(?1 as integer) / 86400000 and sign_in_charged_at is null then 1 else 0 end),
       prior_wait_day = cast(?1 as integer) / 86400000,
       sign_in_free_at = null, sign_in_used_at = null, sign_in_free_opened_at = null, sign_in_charged_at = null,
-      computer_used_at = null, snapshot_info_json = null, updated_at = ?1
+      computer_used_at = null, snapshot_info_json = null, created_at = ?1, updated_at = ?1
     where launch_id = ? and user_id = ? and state = 'retrying'
   `).bind(deps.now, launchId, userId).run();
   if ((released.meta?.changes ?? 0) !== 1) return null;
@@ -1683,14 +1673,7 @@ export async function startServerLaunch(
   }
   // A Retry of a chat the person moved to a free model: the request the record holds is what runs.
   if ((options.restarted || options.retry) && existing) {
-    const kept = keepSelectedLaunchRoute(existing, parsed);
-    // The person watches the DAEX Free Model the Retry starts (`freeModels.ts`): its first note may be too old to claim.
-    if (kept !== parsed && isAdeFreeModelId(kept.chat?.modelId) && options.request && (!parsed.madeBy || parsed.madeBy.kind === "person")) {
-      await noteFreeModelLaunch(env, userId, options.request, launchId, now).catch((error: unknown) => {
-        reportCloudFailure("cloud.free_models.launch_note_failed", { message: error instanceof Error ? error.message : "unknown" });
-      });
-    }
-    parsed = kept;
+    parsed = keepSelectedLaunchRoute(existing, parsed);
   }
   // The id finds a computer in the shared provider list, so it can only ever be one account's.
   if (existing && existing.user_id !== userId) return badRequest("That launch id can't be used.");
@@ -1806,7 +1789,7 @@ export async function startServerLaunch(
     on conflict (launch_id) do update set state = 'making', kind = excluded.kind, size_id = excluded.size_id, auto_size = excluded.auto_size,
       project_origin = excluded.project_origin, lane_id = excluded.lane_id, lane_name = excluded.lane_name,
       request_json = excluded.request_json, join_salt = excluded.join_salt, join_hash = excluded.join_hash,
-      updated_at = excluded.updated_at, expires_at = excluded.expires_at,
+      created_at = excluded.created_at, updated_at = excluded.updated_at, expires_at = excluded.expires_at,
       continue_machine_key = excluded.continue_machine_key, continue_chat_id = excluded.continue_chat_id
     where cloud_launches.user_id = excluded.user_id and cloud_launches.state = 'draft'
   `).bind(
@@ -1893,6 +1876,18 @@ export async function startServerLaunch(
   // (`adProof.ts`), under the launch id or the saved chat or CLI's own id on continuation.
   // The app's later `/sent` of the same message is a repeat.
   const person = !parsed.madeBy || parsed.madeBy.kind === "person";
+  // A person's chat on a DAEX Free Model: record the launching device's stand-in viewer once
+  // the launch has passed validation and claimed its `cloud_launches` row (before `createAt`, so
+  // timed-out starts adopted later by cron or polling still preserve the launching device's IP/UA).
+  // `claimLaunchViewer` and `freeModelAdGate` only honor it once `instance_id` is linked, and any
+  // refused/cancelled/failed create deletes it below.
+  const launchViewerChatId = `launch:${launchId}`;
+  const isPersonFreeModelChat = Boolean(parsed.chat && isAdeFreeModelId(parsed.chat.modelId) && person && options.request);
+  if (isPersonFreeModelChat && options.request) {
+    await noteFreeModelLaunch(env, userId, options.request, launchId, now).catch((error: unknown) => {
+      reportCloudFailure("cloud.free_models.launch_note_failed", { message: error instanceof Error ? error.message : "unknown" });
+    });
+  }
   let adProof: FirstMessageProof | undefined;
   if (opening && person && options.request && (opening.prompt.trim() || opening.attachments?.length)) {
     // A continuation moves to a new computer. Check the saved kind across
@@ -2052,19 +2047,26 @@ export async function startServerLaunch(
     // sent again once the reason is gone. A create still in flight keeps it.
     if (outcome.kind === "refused") {
       // One batch, messages first: they go only while the launch is still this unmade start.
+      const dropLaunchViewer = isPersonFreeModelChat
+        ? [env.DB.prepare("delete from cloud_free_model_viewers where user_id = ? and chat_id = ?").bind(userId, launchViewerChatId)]
+        : [];
       if (existing?.state === "draft") {
         // Its first message goes too; the next start writes its own.
         await env.DB.batch([
           refusedStartMessagesStatement(env, launchId, "first"),
           env.DB.prepare("update cloud_launches set state = 'draft', expires_at = ?, updated_at = ? where launch_id = ? and state = 'making' and instance_id is null")
             .bind(existing.expires_at, now, launchId),
+          ...dropLaunchViewer,
         ]);
       } else if (!options.retry || !existing) {
         // Its messages go with it; the same start sent again writes them again.
         await env.DB.batch([
           refusedStartMessagesStatement(env, launchId, "all"),
           env.DB.prepare("delete from cloud_launches where launch_id = ? and state = 'making' and instance_id is null").bind(launchId),
+          ...dropLaunchViewer,
         ]);
+      } else if (dropLaunchViewer.length) {
+        await env.DB.batch(dropLaunchViewer);
       }
     }
     return createAnswerOf(outcome);
@@ -2072,6 +2074,11 @@ export async function startServerLaunch(
   const after = (await readLaunch(env, launchId))!;
   // A cancel landed while the computer was being made: it goes now.
   if (after.state === "cancelled" && after.instance_id) await deleteLaunchComputer(env, deps.provider, after, deps.now, CANCEL_DELETE, { owe: true });
+  if (isPersonFreeModelChat && (after.state === "cancelled" || after.state === "failed")) {
+    await env.DB.prepare("delete from cloud_free_model_viewers where user_id = ? and chat_id = ?").bind(userId, launchViewerChatId).run().catch((error: unknown) => {
+      reportCloudFailure("cloud.free_models.launch_note_cleanup_failed", { message: error instanceof Error ? error.message : "unknown" });
+    });
+  }
   // `createMs`: the provider's create alone (Lane 5's per-repository snapshots measure against it); `msSinceStart`: since the launch began.
   logCloud("cloud.launch_started", {
     userId,
@@ -3906,6 +3913,7 @@ export async function routeLaunches(request: Request, path: string, env: CloudEn
   if (action === "files" && rest.length === 1) {
     if (request.method === "PUT") return handlePutFile(request, env, userId, launchId, rest[0]!, deps.now);
     if (request.method === "GET") {
+      if (!await takeRequest(env, userId, "launch_file_reads", deps.now)) return tooManyRequests();
       const row = await ownLaunch(env, userId, launchId);
       return row ? handleGetFile(env, row, rest[0]!) : notFound();
     }
@@ -4577,8 +4585,8 @@ export async function expireCloudLaunches(env: CloudEnv, now = Date.now()): Prom
     .bind(now, EXPIRE_PER_TICK).all<Pick<LaunchRow, "launch_id" | "user_id">>()).results ?? [];
   if (rows.length === 0) return 0;
   const bucket = env.CLOUD_CHATS;
+  if (!bucket) return 0;
   for (const row of rows) {
-    if (!bucket) break;
     // Every page: parallel uploads can leave more than the 10 a launch takes, and this is their only cleanup.
     let cursor: string | undefined;
     do {

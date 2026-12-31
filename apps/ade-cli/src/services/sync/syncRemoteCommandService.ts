@@ -6840,6 +6840,11 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
     const result = await requireService(args.agentChatService, "Agent chat service not available.").interrupt(parseAgentChatInterruptArgs(payload));
     return { ...result, ok: true };
   });
+  register("chat.refreshIntegrations", { viewerAllowed: true, queueable: false }, async (payload) => {
+    const result = await requireService(args.agentChatService, "Agent chat service not available.")
+      .refreshIntegrations({ sessionId: requireString(payload.sessionId, "chat.refreshIntegrations requires sessionId.") });
+    return { ...result, ok: true };
+  });
   register("chat.restartSession", { viewerAllowed: true, queueable: false }, async (payload) => {
     const result = await requireService(args.agentChatService, "Agent chat service not available.")
       .restartSession({

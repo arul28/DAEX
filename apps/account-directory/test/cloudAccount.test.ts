@@ -1233,6 +1233,7 @@ describe("ADE Cloud account", () => {
     }],
     ["deleting your own account in the app removes its data within a minute with no webhook from Clerk; a delete Clerk refuses records and removes nothing", async () => {
       seedComputer(harness);
+      for (const user of [OWNER, OTHER]) harness.insert("clerk_session_checks", { user_id: user, clerk_session_id: "session" });
       harness.insert("machines", { user_id: OWNER, machine_key: "key-desk", name: "Studio", last_seen_at: NOW - DAY });
       const env = { ...(harness.env as unknown as AccountSelfDeleteEnv), CLERK_SECRET_KEY: "sk_test_clerk" };
       const selfDelete = (clerkStatus: number) => handleAccountSelfDeleteRequest(
@@ -1241,16 +1242,15 @@ describe("ADE Cloud account", () => {
         (async () => new Response(null, { status: clerkStatus })) as unknown as typeof fetch,
       );
       const cron = async (at: number) => { clock = NOW + at; await runAccountErasureRepeats(clerkDeletionEnv(), clock); };
-
-      expect((await selfDelete(503)).status).toBe(502);
+      for (const status of [403, 429, 503]) expect((await selfDelete(status)).status).toBe(502);
       await cron(60_000);
       expect(harness.rows("select user_id from account_erasures")).toEqual([]);
       expect(harness.rows("select machine_key from machines")).toEqual([{ machine_key: "key-desk" }]);
       expect(computer(harness).deleted_at).toBeNull();
-
       clock = NOW;
       expect((await selfDelete(200)).status).toBe(200);
       await cron(60_000);
+      expect(harness.rows("select user_id from clerk_session_checks")).toEqual([{ user_id: OTHER }]);
       expect(harness.rows("select machine_key from machines")).toEqual([]);
       expect(computer(harness).deleted_at).toBe(NOW + 60_000);
       // That first run was the deletion itself: the repeats keep the webhook's times, the first 15 minutes after.
@@ -8346,8 +8346,9 @@ describe("ADE Cloud iPhone", () => {
    * An account on the beta list (`pick`: the tester's own provider pick, `auto` for the fixed order;
    * `none`: not on it), paid unless `free`, both providers set up.
    */
-  function seedPhoneTester(pick: "nomac" | "revyl" | "auto" | "none", revylSwitch: "on" | "off", { free = false }: { free?: boolean } = {}): void {
+  function seedPhoneTester(pick: "nomac" | "revyl" | "auto" | "none", revylSwitch: "on" | "off", { free = false, verified = false }: { free?: boolean; verified?: boolean } = {}): void {
     seedPhoneAccount(free ? { plan: "free", stripe_status: null, stripe_subscription_id: null } : {});
+    if (free && verified) harness.insert("cloud_free_github_claims", { github_user_id: 42, user_id: OWNER, claimed_at: clock });
     harness.env.CLOUD_PHONE_ACCESS = "beta";
     harness.env.REVYL_PARTNER_API_KEY = "rvl_test";
     harness.env.CLOUD_PHONE_REVYL = revylSwitch;
@@ -9242,6 +9243,8 @@ describe("ADE Cloud iPhone", () => {
     expect(calls.filter((call) => call === `POST /apps/${BUILD_APP}/builds`)).toHaveLength(0);
     await register(1);
     expect(calls.filter((call) => call === `POST /apps/${BUILD_APP}/builds`)).toHaveLength(1);
+    // An upload_id is single-use: replaying it never submits a second Revyl build.
+    expect((await register(1)).status).toBe(400);
     // A repeat install's lookup is never refused and writes no count.
     expect((await buildCall("build.app_version", { digest: digestOf(APP_UPLOADS_PER_DAY + 1) })).status).toBe(200);
     expect(harness.row("select count(*) as n from cloud_phone_app_uploads where user_id = ?", OWNER)).toEqual({ n: APP_UPLOADS_PER_DAY });
@@ -9249,7 +9252,7 @@ describe("ADE Cloud iPhone", () => {
     // day older than that goes with the next upload.
     clock += 24 * 60 * 60_000;
     expect((await upload(APP_UPLOADS_PER_DAY)).status).toBe(200);
-    await register(1);
+    await register(2);
     expect(calls.filter((call) => call === `POST /apps/${BUILD_APP}/builds`)).toHaveLength(2);
     clock += 24 * 60 * 60_000;
     expect((await upload(APP_UPLOADS_PER_DAY + 1)).status).toBe(200);
@@ -9308,7 +9311,7 @@ describe("ADE Cloud iPhone", () => {
     { name: "a key that is off for DAEX Cloud says so", free: false, key: ASC_KEY, where: "one_mac" as const, status: 409, code: "appstore_off_in_cloud" },
     { name: "another app's source is refused", free: false, key: ASC_KEY, status: 400, code: "bad_request", source: "org/x/build-sources/us-east-1/00000000-0000-4000-8000-000000000000/a.tar.gz" },
   ])("a signed release that can't run claims nothing and reaches no runner: $name", async ({ free, key, where, status, code, source }) => {
-    seedPhoneTester("auto", "on", { free });
+    seedPhoneTester("auto", "on", { free, verified: free });
     appStoreVault(key, where);
     const secrets = new Map<string, { key: string; value: string }>();
     const calls = revylBuildNetwork({ start: 200, job: "running", secrets });
@@ -9418,7 +9421,7 @@ describe("ADE Cloud iPhone", () => {
   });
 
   it("a release whose start was lost gives up its key and counts only its grant, even when the next build is refused", async () => {
-    seedPhoneTester("auto", "on", { free: true });
+    seedPhoneTester("auto", "on", { free: true, verified: true });
     appStoreVault(ASC_KEY);
     // 180 s of the month's 10,000 are left.
     for (const seconds of [1800, 1800, 1800, 1800, 1800, 820]) {
@@ -9435,7 +9438,7 @@ describe("ADE Cloud iPhone", () => {
   });
 
   it("a release that ends with the app closed gives up its key at the next check, and a failed delete is tried again", async () => {
-    seedPhoneTester("auto", "on", { free: true });
+    seedPhoneTester("auto", "on", { free: true, verified: true });
     appStoreVault(ASC_KEY);
     const secrets = new Map<string, { key: string; value: string }>();
     revylBuildNetwork({ start: 200, job: "running", secrets });
@@ -9456,7 +9459,7 @@ describe("ADE Cloud iPhone", () => {
   });
 
   it("a finished build nobody followed doesn't shorten the next one", async () => {
-    seedPhoneTester("auto", "on", { free: true });
+    seedPhoneTester("auto", "on", { free: true, verified: true });
     // 31 minutes left; the first build was granted 30 and ran one.
     for (const seconds of [1800, 1800, 1800, 1800, 940]) {
       harness.insert("cloud_phone_builds", { id: crypto.randomUUID(), user_id: OWNER, provider: "revyl", started_at: clock - HOUR, ended_at: clock - MINUTE, seconds, kind: "release" });
@@ -9485,16 +9488,15 @@ describe("ADE Cloud iPhone", () => {
   const deviceBuildSpent = async () => (await standaloneAllowance(harness.env, OWNER, PERIOD, clock, 10_000_000)).spentMicros;
   const installLink = () => buildCall("build.unsigned_ipa", { source_key: `org/x/build-sources/${BUILD_APP}/a.tar.gz`, cache_key: "proj-1" });
 
-  it("an unverified Free install link counts one start and its runner time reaches the daily safety totals once", async () => {
-    seedPhoneTester("auto", "on", { free: true });
+  it("an unverified Free simulator build counts one start and its runner time reaches the daily safety totals once", async () => {
+    seedPhoneTester("revyl", "on", { free: true });
     revylBuildNetwork({ start: 200, job: "success", durationMs: MINUTE });
-    expect((await buildCall("build.upload_url", { file_size: 1000, unsigned_ipa: true })).status).toBe(200);
-    expect((await installLink()).status).toBe(200);
+    expect((await buildCall("build.upload_url", { file_size: 1000 })).status).toBe(200);
+    expect((await buildCall("build.start", { source_key: `org/x/build-sources/${BUILD_APP}/a.tar.gz`, cache_key: "proj-1" })).status).toBe(200);
     clock += MINUTE;
     await buildCall("build.logs", { job: BUILD_JOB });
     expect((await buildCall("build.status", { job: BUILD_JOB })).status).toBe(200);
     expect(harness.rows("select count from cloud_unverified_ip_windows where kind = 'cloud_create'")).toEqual([{ count: 1 }]);
-    expect(await deviceBuildSpent()).toBe(60_000);
     // Its cost is on the unverified total as it ends, not a day later.
     expect((await unverifiedSummary(harness.env, clock)).breakdown.revyl).toBe(60_000);
     // The daily import reads yesterday and retries the two previous days.
@@ -9515,7 +9517,7 @@ describe("ADE Cloud iPhone", () => {
     { plan: "Free", limitSeconds: 10_000 },
     { plan: "Plus", limitSeconds: 10_000 },
   ])("a $plan release reserves only what install links left and both stop at the shared limit", async ({ plan, limitSeconds }) => {
-    seedPhoneTester("auto", "on", { free: plan === "Free" });
+    seedPhoneTester("auto", "on", { free: plan === "Free", verified: plan === "Free" });
     if (plan === "Plus") harness.exec("update cloud_accounts set paid_plan = 'plus' where user_id = ?", OWNER);
     harness.exec("update cloud_accounts set used_milli = included_milli where user_id = ?", OWNER);
     appStoreVault(ASC_KEY);
@@ -9539,7 +9541,7 @@ describe("ADE Cloud iPhone", () => {
     expect((await buildCall("build.status", { job: BUILD_JOB })).status).toBe(200);
     expect(state.secrets.size).toBe(0);
     expect(await deviceBuildSpent()).toBe(limitSeconds * 1000);
-    expect(harness.rows("select count from cloud_unverified_ip_windows where kind = 'cloud_create'")).toEqual(plan === "Free" ? [{ count: 2 }] : []);
+    expect(harness.rows("select count from cloud_unverified_ip_windows where kind = 'cloud_create'")).toEqual([]);
     for (const attempt of [
       () => buildCall("build.upload_url", { file_size: 1000, release: true }),
       () => buildCall("build.upload_url", { file_size: 1000, unsigned_ipa: true }),
@@ -9554,6 +9556,7 @@ describe("ADE Cloud iPhone", () => {
   it.each([
     { reason: "computer", code: "free_plan_refused" },
     { reason: "GitHub", code: "free_github_hold" },
+    { reason: "unverified even when gate is open", code: "github_required" },
     { reason: "closed gate after admission", code: "github_required" },
   ])("both device builds still refuse Free for $reason", async ({ reason, code }) => {
     seedPhoneTester("auto", "on", { free: true });
@@ -9561,29 +9564,27 @@ describe("ADE Cloud iPhone", () => {
     else if (reason === "GitHub") harness.exec("update cloud_accounts set free_github_hold = 'github_used' where user_id = ?", OWNER);
     else {
       harness.exec("update cloud_accounts set unverified_admitted_at = ? where user_id = ?", clock, OWNER);
-      harness.exec("update cloud_settings set value = 'on' where key = 'free_github_gate'");
+      harness.exec("update cloud_settings set value = ? where key = 'free_github_gate'", reason === "closed gate after admission" ? "on" : "open");
     }
     const calls = revylBuildNetwork({ start: 200, job: "running" });
-    for (const start of [installLink, release]) {
-      const refused = await start();
-      expect([refused.status, await errorCode(refused)]).toEqual([403, code]);
+    for (const start of [() => buildCall("build.upload_url", { file_size: 1000, unsigned_ipa: true }), () => buildCall("build.upload_url", { file_size: 1000, release: true }), installLink, release]) {
+      const refused = await start(); expect([refused.status, await errorCode(refused)]).toEqual([403, code]);
     }
     expect(calls).toEqual([]);
   });
 
-  it("device builds share the cloud iPhone network limit and refuse starts before contacting the runner", async () => {
+  it("simulator builds share the cloud iPhone network limit and refuse starts before contacting the runner", async () => {
     seedPhoneTester("auto", "on", { free: true });
-    // Start a phone on the same network and fill its hourly window.
     phoneStartNetwork("ok");
     const headers = { "cf-connecting-ip": "192.0.2.7" };
     expect((await harness.send(OWNER, "POST", "/cloud/phone", {}, headers)).status).toBe(200);
-    harness.exec("update cloud_unverified_ip_windows set count = 10 where kind = 'cloud_create'");
+    harness.exec("update cloud_phones set state = 'ended' where user_id = ?", OWNER); harness.exec("update cloud_phone_beta set provider = 'revyl' where user_id = ?", OWNER);
     const calls = revylBuildNetwork({ start: 200, job: "running" });
-    for (const action of ["build.unsigned_ipa", "build.release"]) {
-      const refused = await harness.send(OWNER, "POST", "/cloud/phone/call", { action, body: { source_key: `org/x/build-sources/${BUILD_APP}/a.tar.gz` } }, headers);
-      expect([refused.status, await errorCode(refused)]).toEqual([429, "unverified_ip_rate_limited"]);
-    }
-    expect(calls).toEqual([]);
+    expect((await buildCall("build.upload_url", { file_size: 1000 })).status).toBe(200);
+    harness.exec("update cloud_unverified_ip_windows set count = 10 where kind = 'cloud_create'");
+    const refused = await harness.send(OWNER, "POST", "/cloud/phone/call", { action: "build.start", buildCredits: true, providers: ["nomac", "revyl"], body: { source_key: `org/x/build-sources/${BUILD_APP}/a.tar.gz`, cache_key: "proj-1" } }, headers);
+    expect([refused.status, await errorCode(refused)]).toEqual([429, "unverified_ip_rate_limited"]);
+    expect(calls.filter((call) => call === "POST /apps/remote")).toEqual([]);
   });
 
   it("device builds honor the owner's monthly free-use cap for free accounts but never block paid accounts", async () => {
@@ -11995,21 +11996,21 @@ describe("ADE Free Models", () => {
     const gravityAnswers = (status: number, code: string) => () => new Response(JSON.stringify({ error: { code, message: "no" } }), { status, headers: { "content-type": "application/json" } });
 
     it.each<[string, () => void, number, string, Row]>([
-      ["paused: no card asked for in too long", () => { harness.insert("cloud_free_model_meters", { user_id: OWNER, calls: 400, input_tokens: 0, since_at: NOW - HOUR, updated_at: NOW }); }, 403, "free_models_no_cards", { scope: "paused" }],
+      ["paused: no card asked for in too long", () => { harness.insert("cloud_free_model_meters", { user_id: OWNER, calls: 400, input_tokens: 0, since_at: NOW - HOUR, updated_at: NOW }); }, 403, "free_models_no_cards", { scope: "paused", country: "US" }],
       ["slowed past its 2 calls a minute", () => {
         harness.insert("cloud_free_model_meters", { user_id: OWNER, calls: 200, card_at: NOW - HOUR, input_tokens: 0, since_at: NOW - HOUR, updated_at: NOW });
         harness.insert("cloud_request_windows", { user_id: OWNER, bucket: "free_models_slowed", window_start: minute, count: 2 });
-      }, 429, "free_models_no_cards", { scope: "slowed" }],
-      ["the account's minute", () => { harness.insert("cloud_request_windows", { user_id: OWNER, bucket: "free_models", window_start: minute, count: 100 }); }, 429, "free_models_limit", { scope: "account_minute" }],
-      ["every account's minute together", () => { harness.insert("cloud_request_windows", { user_id: "*", bucket: "free_models_all", window_start: minute, count: 550 }); }, 429, "free_models_limit", { scope: "global_minute" }],
-      ["the account's day", () => { setting("free_models_gravity_weight_pct", "10"); harness.insert("cloud_free_model_spend", { day: new Date(NOW).toISOString().slice(0, 10), user_id: OWNER, micros: 6_000_000, calls: 9 }); }, 403, "free_models_limit", { scope: "daily" }],
-      ["Gravity is busy", () => { upstream = gravityAnswers(429, "provider_rate_limited"); }, 429, "provider_rate_limited", { scope: "upstream", upstream: "gravity" }],
-      ["the person's limit at Gravity", () => { upstream = gravityAnswers(429, "rate_limit_error"); }, 403, "free_models_limit", { scope: "upstream", upstream: "gravity" }],
-      ["Gravity fails", () => { upstream = gravityAnswers(503, "upstream_error"); }, 424, "free_models_unavailable", { scope: "upstream", upstream: "gravity" }],
+      }, 429, "free_models_no_cards", { scope: "slowed", country: "US" }],
+      ["the account's minute", () => { harness.insert("cloud_request_windows", { user_id: OWNER, bucket: "free_models", window_start: minute, count: 100 }); }, 429, "free_models_limit", { scope: "account_minute", country: "US" }],
+      ["every account's minute together", () => { harness.insert("cloud_request_windows", { user_id: "*", bucket: "free_models_all", window_start: minute, count: 550 }); }, 429, "free_models_limit", { scope: "global_minute", country: "US" }],
+      ["the account's day", () => { setting("free_models_gravity_weight_pct", "10"); harness.insert("cloud_free_model_spend", { day: new Date(NOW).toISOString().slice(0, 10), user_id: OWNER, micros: 6_000_000, calls: 9 }); }, 403, "free_models_limit", { scope: "daily", country: "US" }],
+      ["Gravity is busy", () => { upstream = gravityAnswers(429, "provider_rate_limited"); }, 429, "provider_rate_limited", { scope: "upstream", upstream: "gravity", country: "US" }],
+      ["the person's limit at Gravity", () => { upstream = gravityAnswers(429, "rate_limit_error"); }, 403, "free_models_limit", { scope: "upstream", upstream: "gravity", country: "US" }],
+      ["Gravity fails", () => { upstream = gravityAnswers(503, "upstream_error"); }, 424, "free_models_unavailable", { scope: "upstream", upstream: "gravity", country: "US" }],
       ["a held Free account (the GitHub rule)", () => { harness.exec("update cloud_accounts set plan = 'free', free_github_hold = 'github_too_new'"); }, 403, "free_models_locked", { scope: "gate", plan: "free" }],
       ["no yes to the sheet", () => { harness.exec("delete from cloud_free_model_consent"); }, 403, "free_models_consent", { scope: "gate" }],
       ["nobody watching the chat", () => { harness.exec("update cloud_free_model_viewers set seen_at = ?", NOW - 16 * 60_000); }, 403, "free_models_not_watched", { scope: "gate" }],
-      ["watched from outside the supported countries", () => { harness.exec("update cloud_free_model_viewers set country = 'BR'"); }, 403, "free_models_country", { scope: "gate" }],
+      ["watched from outside the supported countries", () => { harness.exec("update cloud_free_model_viewers set country = 'BR'"); }, 403, "free_models_country", { scope: "gate", country: "BR" }],
     ])("%s: one event with the closed code and scope, nothing else", async (_label, arrange, status, code, expected) => {
       arrange();
       expect(await refusedCall()).toEqual([status, code]);
@@ -12082,6 +12083,8 @@ describe("ADE Free Models", () => {
   });
 
   it("a person's ADE Cloud launch counts as watching its first chat until that chat reports itself; an automation's launch never does", async () => {
+    harness.env.CLOUD_LAUNCH_JOIN_KEY = "join-test-key";
+    harness.insert("cloud_settings", { key: "template_version", value: "ade@3", updated_at: NOW });
     harness.exec("delete from cloud_free_model_viewers");
     const launch = (launchId: string, madeBy?: Row) => fromPerson("POST", "/cloud/launches", {
       launchId, kind: "chat", sizeId: "small", project: { origin: "https://github.com/Acme/Widgets.git" },
@@ -12094,7 +12097,7 @@ describe("ADE Free Models", () => {
     // A chat named like a launch's stand-in, in any case, is refused: it can never stand in for a launch.
     expect((await fromPerson("POST", "/cloud/free-models/seen", { chatId: "LAUNCH:0b7c2f4e", device: DEVICE })).status).toBe(400);
     expect(((await (await chat({}, { "x-ade-chat-id": "chat-new" })).json()) as { error: Row }).error.code).toBe("free_models_not_watched");
-    await launch("0b7c2f4e-9a51-4d0e-8c1a-3f6b2d9e7a10");
+    expect((await launch("0b7c2f4e-9a51-4d0e-8c1a-3f6b2d9e7a10")).status).toBe(201);
     // The send can race ahead of /seen and the first model call. It must not consume the launch viewer.
     const sent = await fromPerson("POST", "/cloud/sponsored/ad", {
       instanceId: null, chatId: "chat-new", turnId: "turn-1", phase: "send", device: DEVICE, messages: [{ role: "user", content: "Hi." }],

@@ -1,6 +1,8 @@
 import { readRecord } from "../../../../shared/guards";
 import type { AuthTerminalProvider, PendingInputRequest } from "../../../../shared/types";
+import { providerBrand } from "../../settings/providers/providerBrand";
 import { ProviderCardFrame } from "../providerCardFrame";
+import "../providerSignInCard.css";
 import { useEffect, type ReactNode, useState, useSyncExternalStore } from "react";
 import { ProviderTerminalSignInSheet } from "../../settings/providers/ClaudeTerminalSignInSheet";
 import { machineScopePin } from "../../../../shared/machineScope";
@@ -10,25 +12,25 @@ import { refreshCloudMachines, subscribeCloudMachinesSnapshot, watchedCloudMachi
 import { useCloudComputerName } from "../../remoteTargets/useCloudComputerName";
 import { adeCloudCloudComputersNow, adeCloudInstanceIdForMachine, useAdeCloudLaneComputers } from "../../../state/adeCloudLaneIndex";
 import { BRAND } from "../../../../shared/brand";
-import { CheckCircle, CircleNotch, Clock, Key, Moon } from "@phosphor-icons/react";
+import { ArrowSquareOut, Check, CheckCircle, Clock, Moon } from "@phosphor-icons/react";
 import { connectMachine } from "../../../lib/machineConnect";
-import { ONLY_CLOUD, ProviderApiKeySheet } from "../../settings/providers/keys/ProviderApiKeySheet";
-import { useCloudKeyStatus } from "../useCloudChatRecovery";
-import { accountReadStamp, isAccountReadCurrent } from "../../../state/accountScopedStorage";
 import { wakeUsesCredits } from "../../settings/providers/cloud/CloudProviderSignInSheet";
 import { confirmDialog } from "../../ui/dialog/confirm";
 import { useStreamerMode } from "../../../lib/streamerMode";
-import { isAdeFreeModelId } from "../../../../shared/adeFreeModels";
-import { CLOUD_SIGN_IN_FREE_MODEL_NOTE, CLOUD_SIGN_IN_ZEN_MODEL_NOTE, cloudSignInStepWords, isCloudSignInRestart, type CloudSignInStepFacts, type CloudSignInStepWords } from "../../../../shared/cloudSignInStep";
+import { ADE_FREE_OPENCODE_PROVIDER_ID, isAdeFreeModelId } from "../../../../shared/adeFreeModels";
+import { CLOUD_SIGN_IN_FREE_MODEL_NOTE, CLOUD_SIGN_IN_ZEN_MODEL_NOTE, cloudSignInStepWords, isCloudSignInRestart, isCloudSignInVerifying, type CloudSignInStepFacts, type CloudSignInStepWords } from "../../../../shared/cloudSignInStep";
 import { isFreeModelId } from "../../../../shared/freeModels";
 import { getModelById } from "../../../../shared/modelRegistry";
 import { extractError } from "../../../lib/format";
+import { openExternalUrl } from "../../../lib/openExternal";
 import { useTicker } from "../../../lib/ticker";
 import { useCloudAccount } from "../../../state/cloudAccountStore";
 import { askAdeFreeModelsConsentAnswer, toastFreeModelsAdsOff } from "../../shared/ModelPicker/AdeFreeModelsConsentDialog";
+import { ProviderLogo } from "../../shared/ProviderLogos";
 import { cn } from "../../ui/cn";
 import { Banner, NoticeCloseButton } from "../../ui/notice";
-import { CloudSignInCodeField, CopyHiddenCloudCode } from "./CloudSignInCodeField";
+import { CloudSignInCodeField, CopyHiddenCloudCode, type CloudSignInCodeSent } from "./CloudSignInCodeField";
+import { SpinnerRing } from "./stepCardParts";
 import { CloudSignInModelSwitcher, type CloudSignInModelChoice } from "./CloudSignInModelSwitcher";
 
 const CLOUD_LINUX_SIGN_IN_WAIT_MS = 15 * 60_000;
@@ -42,6 +44,8 @@ export const CLOUD_MAC_SIGN_IN_NUDGE_AFTER_MS = 3 * 60_000;
  * computer never read it, or the new model needs this same provider's key.
  */
 const SWITCH_PICKUP_MS = 90_000;
+/** A sent code reads as being checked this long at most, unless the computer says that it still is. */
+const CODE_CHECK_MS = 90_000;
 
 export type CloudSignInStepProps = {
   cli?: boolean;
@@ -124,10 +128,12 @@ function isStillOldSignIn(from: CloudSignInStepFacts, now: CloudSignInStepFacts)
 }
 
 /**
- * A cloud start's provider sign-in step: what to do, what changed, the time
- * left, what the wait costs (the server's sentence), the pasted-code box, the
- * 3-5 minute stuck-sign-in nudge, and the ways out (1-click free model +
- * full model/provider switcher). The same on the desktop launch card, the web
+ * A cloud start's provider sign-in step, in the provider's own card (its
+ * banner and logo, `ProviderCardFrame`): open the page, then
+ * enter or paste its code; what changed, and the time left. Once the code went,
+ * the same card says that the computer checks it, until the chat starts or the
+ * computer asks again. In the card's foot, the 3-5 minute stuck-sign-in nudge and
+ * the ways out (1-click free model + full model/provider switcher). The same on the desktop launch card, the web
  * setup card and the queued message card (`launchId` null: no switcher there).
  *
  * Every call here is an account call: the code goes by the computer's
@@ -182,6 +188,26 @@ function SwitchedNotice({ switched, testId, className, metaClassName }: CloudSig
   );
 }
 
+/** One thing to do: its number (none when it is the only one), its words and its button. `field` goes under the words. */
+function SignInStepLine({ mark, done = false, label, status = false, field, children }: {
+  mark: ReactNode | null;
+  done?: boolean;
+  label: string;
+  /** Said aloud as it changes. */
+  status?: boolean;
+  field?: ReactNode;
+  children?: ReactNode;
+}) {
+  return (
+    <li className="ade-csi-step" data-plain={mark == null ? "" : undefined} data-done={done ? "" : undefined}>
+      {mark == null ? null : <span className="ade-csi-mark" data-done={done ? "" : undefined} aria-hidden>{done ? <Check size={12} weight="bold" /> : mark}</span>}
+      <span className="ade-csi-label" role={status ? "status" : undefined}>{label}</span>
+      <span className="inline-flex items-center">{children}</span>
+      {field ? <div className="ade-csi-field">{field}</div> : null}
+    </li>
+  );
+}
+
 function CloudSignInStepBody({
   cli = false,
   signIn,
@@ -202,22 +228,21 @@ function CloudSignInStepBody({
   switchedAtMs: number;
   onSwitched: (choice: CloudSignInModelChoice) => void;
 }) {
-  // Keep ticking on the shared minute channel while waiting on a launch so the
-  // countdown AND the 3-5 minute nudge both update with zero extra timers.
-  const now = useTicker(signIn.kind === "terminal" ? 1000 : 60_000, signIn.expiresAt != null || launchId != null);
-  const streamerMode = useStreamerMode();
-  const words = cloudSignInStepWords(signIn, now, streamerMode);
-  const detail = words.detail ?? "";
-  const meta = [words.timeLeft, words.charge].filter(Boolean).join(" ");
-
   const terminal = signIn.kind === "terminal" || signIn.provider === "claude" || signIn.provider === "codex";
   const terminalProvider: AuthTerminalProvider = signIn.provider === "codex" ? "codex" : "claude";
   const [signedIn, setSignedIn] = useState(false);
   const [mountedAt] = useState(() => Date.now());
   const [codeActive, setCodeActive] = useState(false);
+  const [openedUrl, setOpenedUrl] = useState<string | null>(null);
   const [nudgeDismissed, setNudgeDismissed] = useState(false);
   const [wakingComputer, setWakingComputer] = useState(false);
   const [wakeError, setWakeError] = useState<string | null>(null);
+  const [sent, setSent] = useState<{ outcome: CloudSignInCodeSent; atMs: number; url: string | null; reason: string | null } | null>(null);
+  // Keep ticking on the shared channel only while non-terminal sign-in needs the
+  // 3-5 minute nudge or the local post-send check window; terminal renders no timer.
+  const now = useTicker(sent !== null ? 15_000 : 60_000, !terminal && (Boolean(launchId) || sent !== null));
+  const streamerMode = useStreamerMode();
+  const words = cloudSignInStepWords(signIn, streamerMode);
   const laneComputers = useAdeCloudLaneComputers();
   const cloudSnapshot = useSyncExternalStore(subscribeCloudMachinesSnapshot, watchedCloudMachines, watchedCloudMachines);
   const cloudMachine = cloudSnapshot?.state === "ok"
@@ -264,15 +289,23 @@ function CloudSignInStepBody({
       setWakingComputer(false);
     }
   };
-  const showGeminiKeyOption = signIn.provider === "antigravity" && !cli && !computerAsleep;
+  const computerChecks = isCloudSignInVerifying(signIn);
+  // From the send until the launch's next read shows what the computer makes of it. A new link or a refusal ends it.
+  const justSent = sent !== null && sent.url === signIn.url && sent.reason === signIn.reason && now - sent.atMs < CODE_CHECK_MS;
+  const verifying = !computerAsleep && (computerChecks || justSent);
+  useEffect(() => {
+    // The computer's own word counts from here, so the box is back at once when it asks for a code again.
+    if (computerChecks) setSent(null);
+  }, [computerChecks]);
 
+  const pastes = signIn.needsPastedCode === true && Boolean(signIn.jobId) && !computerAsleep;
   const totalWaitMs = cloudOs === "mac" ? CLOUD_MAC_SIGN_IN_WAIT_MS : CLOUD_LINUX_SIGN_IN_WAIT_MS;
   const thresholdMs = nudgeAfterMs ?? (cloudOs === "mac" ? CLOUD_MAC_SIGN_IN_NUDGE_AFTER_MS : CLOUD_SIGN_IN_NUDGE_AFTER_MS);
   const waitStartedAt = Math.max(switchedAtMs, signIn.expiresAt != null
     ? Math.min(mountedAt, signIn.expiresAt - totalWaitMs)
     : mountedAt);
   const elapsedMs = Math.max(0, now - waitStartedAt);
-  const showWaitNudge = !terminal && Boolean(launchId) && !codeActive && !nudgeDismissed && elapsedMs >= thresholdMs;
+  const showWaitNudge = !terminal && Boolean(launchId) && !codeActive && !verifying && !nudgeDismissed && elapsedMs >= thresholdMs;
 
   if (signedIn) return <ClaudeSignInReceipt provider={terminalProvider} />;
   if (terminal) {
@@ -287,83 +320,163 @@ function CloudSignInStepBody({
         testId={testId}
         className={className}
         metaClassName={metaClassName}
-        description={[words.timeLeft, words.charge].filter(Boolean).join(" · ")}
+        description={words.charge ?? undefined}
         onSignedIn={() => { setSignedIn(true); onChanged?.(); }}
       >
         {launchId && <CloudSignInModelSwitcher cli={cli} launchId={launchId} currentModelId={currentModelId} onSwitched={onSwitched} />}
       </CloudClaudeSignIn>
     );
   }
+  const brandId = signIn.provider ?? signIn.label.toLowerCase();
+  const brand = providerBrand(brandId);
+  const neutral = brand.neutral ? "true" : undefined;
+  // A brand whose banner is only a gradient shows its mark there too.
+  const bannerMark = brand.logo.kind === "solid" && !brand.bannerArt && !brand.banner.backgroundImage ? brand.logo : null;
+  const pageOpened = Boolean(signIn.url && openedUrl === signIn.url);
+  const reasonIsInstruction = !signIn.userCode && (signIn.kind === "api_key" || signIn.kind === "desktop");
+  const recoveryReason = !verifying && words.reason && !reasonIsInstruction ? words.reason : null;
+  const numbered = Boolean(signIn.userCode) || pastes;
   return (
-    <div className={cn("flex flex-col gap-2 pb-1", className)} data-testid={testId}>
-      <Banner
-        layout="inline"
-        model={{
-          id: testId ?? "cloud-sign-in-step",
-          tone: "info",
-          title: words.title,
-          ...(detail ? { detail } : {}),
-          extra: streamerMode && signIn.userCode ? <CopyHiddenCloudCode code={signIn.userCode} /> : undefined,
-          ...(signIn.url ? { actions: [{ label: "Open sign-in", href: signIn.url }] } : {}),
-        }}
-      />
-      {computerAsleep ? (
-        <div className={cn("flex flex-col gap-1.5", metaClassName)} data-testid="cloud-sign-in-wake-computer">
-          <div className="flex flex-wrap items-center gap-2 text-muted-fg">
-            <Moon size={13} weight="fill" aria-hidden />
-            <span>{knownName || "This cloud computer"} went to sleep.</span>
-            <button
-              type="button"
-              className="kit-btn kit-btn-primary"
-              data-size="sm"
-              disabled={wakingComputer}
-              onClick={() => void wakeCloudComputer()}
+    <div className={cn("ade-csi pb-1", className)}>
+      <ProviderCardFrame
+        brandId={brandId}
+        provider={brandId}
+        signInCard
+        testId={testId ?? "cloud-sign-in"}
+        heading={verifying ? "Verifying sign-in…" : `Sign in to ${signIn.label}`}
+        tools={(
+          <>
+            {bannerMark ? <span className="ade-csi-art" style={{ color: bannerMark.face }} aria-hidden>{bannerMark.mark(116)}</span> : null}
+            <span className="ade-psc-place"><span>{`Your ${cli ? "session" : "chat"} starts as soon as you're in`}</span></span>
+          </>
+        )}
+      >
+        <p role="status" className={recoveryReason ? cn("m-0 leading-snug text-warning", metaClassName) : "sr-only"}>
+          {recoveryReason ?? ""}
+        </p>
+        {verifying ? (
+          <ol className="ade-csi-steps" data-testid="cloud-sign-in-verifying">
+            <SignInStepLine mark={1} done label="Code sent" />
+            <SignInStepLine
+              mark={<SpinnerRing size={14} />}
+              status
+              label={justSent && sent.outcome === "accepted" ? "Code accepted. Starting the chat…" : `Waiting for ${signIn.label} to confirm it`}
             >
-              {wakingComputer ? "Waking computer…" : "Wake computer"}
-            </button>
+              {signIn.needsPastedCode ? (
+                <button type="button" className="ade-psc-ghost" data-edge="end" onClick={() => { setSent(null); setCodeActive(false); }}>Enter another code</button>
+              ) : signIn.url ? (
+                <button type="button" className="ade-psc-ghost" data-edge="end" onClick={() => openExternalUrl(signIn.url!)}>Open sign-in again</button>
+              ) : null}
+            </SignInStepLine>
+          </ol>
+        ) : (
+          <>
+            {words.reason && reasonIsInstruction ? (
+              <p className={cn("ade-icc-reason m-0", metaClassName)}>
+                {words.reason}
+              </p>
+            ) : null}
+            <ol className="ade-csi-steps empty:hidden">
+              {signIn.url ? (
+                <SignInStepLine mark={numbered ? 1 : null} done={numbered && pageOpened} label="Open the sign-in page">
+                  {pastes && pageOpened ? (
+                    <button type="button" className="ade-psc-ghost" data-edge="end" onClick={() => openExternalUrl(signIn.url!)}>
+                      Open again
+                      <ArrowSquareOut size={13} aria-hidden />
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="ade-icc-primary ade-icc-primary-brand ade-psc-primary"
+                      data-neutral={neutral}
+                      onClick={() => { setOpenedUrl(signIn.url ?? null); openExternalUrl(signIn.url!); }}
+                    >
+                      Open sign-in
+                      <ArrowSquareOut size={14} weight="bold" aria-hidden />
+                    </button>
+                  )}
+                </SignInStepLine>
+              ) : (signIn.kind === "url_paste" || signIn.kind === "device") && !words.reason && !signIn.userCode ? (
+                <SignInStepLine mark={<SpinnerRing size={14} />} status label="Getting the sign-in link…" />
+              ) : null}
+              {signIn.userCode ? (
+                <SignInStepLine mark={signIn.url ? 2 : null} label="Enter this code there">
+                  <span className="ade-csi-code">
+                    {streamerMode ? null : <span aria-label="Sign-in code">{signIn.userCode}</span>}
+                    <CopyHiddenCloudCode code={signIn.userCode} />
+                  </span>
+                </SignInStepLine>
+              ) : null}
+              {pastes ? (
+                <SignInStepLine
+                  mark={signIn.url ? 2 : null}
+                  label="Paste the code it shows"
+                  field={(
+                    <CloudSignInCodeField
+                      // A new link (a restart after a refused or expired code) starts the box fresh.
+                      key={`${signIn.jobId}:${signIn.url ?? ""}`}
+                      jobId={signIn.jobId!}
+                      instanceId={instanceId}
+                      className={metaClassName}
+                      sendClassName="ade-icc-primary ade-csi-send"
+                      onCodeActivity={setCodeActive}
+                      onSent={(outcome) => {
+                        setSent({ outcome, atMs: Date.now(), url: signIn.url, reason: signIn.reason });
+                        // The check is on screen now; if it ends with no word, the stuck-sign-in tip may show again.
+                        setCodeActive(false);
+                        onChanged?.();
+                      }}
+                    />
+                  )}
+                />
+              ) : null}
+            </ol>
+          </>
+        )}
+        {words.charge ? <p className={cn("m-0 text-muted-fg", metaClassName)}>{words.charge}</p> : null}
+        {computerAsleep ? (
+          <div className={cn("flex flex-col gap-1.5", metaClassName)} data-testid="cloud-sign-in-wake-computer">
+            <div className="flex flex-wrap items-center gap-2 text-muted-fg">
+              <Moon size={13} weight="fill" aria-hidden />
+              <span>{knownName || "This cloud computer"} went to sleep.</span>
+              <button
+                type="button"
+                className="kit-btn kit-btn-primary"
+                data-size="sm"
+                disabled={wakingComputer}
+                onClick={() => void wakeCloudComputer()}
+              >
+                {wakingComputer ? "Waking computer…" : "Wake computer"}
+              </button>
+            </div>
+            {wakeError ? (
+              <Banner
+                layout="inline"
+                model={{
+                  id: `cloud-sign-in-wake-error-${instanceId ?? signIn.provider}`,
+                  tone: "error",
+                  report: false,
+                  title: wakeError,
+                }}
+              />
+            ) : null}
           </div>
-          {wakeError ? (
-            <Banner
-              layout="inline"
-              model={{
-                id: `cloud-sign-in-wake-error-${instanceId ?? signIn.provider}`,
-                tone: "error",
-                report: false,
-                title: wakeError,
-              }}
-            />
-          ) : null}
-        </div>
-      ) : null}
-      {signIn.needsPastedCode && signIn.jobId && !computerAsleep ? (
-        <CloudSignInCodeField
-          // A new link (a restart after a refused or expired code) starts the box fresh.
-          key={`${signIn.jobId}:${signIn.url ?? ""}`}
-          jobId={signIn.jobId}
-          instanceId={instanceId}
-          className={metaClassName}
-          onCodeActivity={setCodeActive}
-          onSent={onChanged}
-        />
-      ) : null}
-      {showGeminiKeyOption && launchId && currentModelId ? (
-        <CloudAntigravityKeyOption className={metaClassName} launchId={launchId} modelId={currentModelId} onSwitched={onSwitched} />
-      ) : null}
-      {meta ? <p className={cn("text-muted-fg", metaClassName)}>{meta}</p> : null}
-      {launchId ? (
-        <CloudSignInWayOuts
-          cli={cli}
-          signIn={signIn}
-          words={words}
-          launchId={launchId}
-          currentModelId={currentModelId}
-          nudge={showWaitNudge}
-          onDismissNudge={() => setNudgeDismissed(true)}
-          className={metaClassName}
-          onSwitched={onSwitched}
-        />
-      ) : null}
-      {words.ownComputer ? <p className={cn("text-muted-fg", metaClassName)}>{words.ownComputer}</p> : null}
+        ) : null}
+        {words.ownComputer ? <p className={cn("m-0 text-muted-fg", metaClassName)}>{words.ownComputer}</p> : null}
+        {launchId ? (
+          <CloudSignInWayOuts
+            cli={cli}
+            signIn={signIn}
+            words={words}
+            launchId={launchId}
+            currentModelId={currentModelId}
+            nudge={showWaitNudge}
+            onDismissNudge={() => setNudgeDismissed(true)}
+            className={metaClassName}
+            onSwitched={onSwitched}
+          />
+        ) : null}
+      </ProviderCardFrame>
     </div>
   );
 }
@@ -399,7 +512,7 @@ function CloudSignInWayOuts({
   const [freeModelError, setFreeModelError] = useState<string | null>(null);
 
   return (
-    <div className={cn("mt-1 flex flex-col gap-2", className)}>
+    <div className={cn("ade-csi-foot", className)}>
       {nudge ? (
         <div data-testid="cloud-sign-in-nudge" className="flex items-start gap-1.5 leading-snug text-muted-fg">
           <Clock size={12} weight="fill" aria-hidden className="mt-0.5 shrink-0" />
@@ -407,12 +520,16 @@ function CloudSignInWayOuts({
           <NoticeCloseButton onClick={onDismissNudge} label="Dismiss tip" size={18} />
         </div>
       ) : null}
-      <div className="flex flex-wrap items-start gap-2">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="mr-auto whitespace-nowrap text-fg/55">
+          {freeModel && freeModelNote ? freeModelNote : "Or switch model"}
+        </span>
         {freeModel ? (
           <FreeModelWayOut
             launchId={launchId}
             modelId={adsDeclined ? null : freeModel.modelId}
-            label={adsDeclined ? "Start with a free model instead" : words.freeModelButton!}
+            iconFamily={!adsDeclined && isAdeFreeModelId(freeModel.modelId) ? ADE_FREE_OPENCODE_PROVIDER_ID : "opencode"}
+            label="Start with a free model instead"
             emphasize={nudge}
             onError={setFreeModelError}
             onMoved={() => onSwitched({ modelId: freeModel.modelId, label: freeModel.label, declined: adsDeclined })}
@@ -441,7 +558,6 @@ function CloudSignInWayOuts({
           }}
         />
       ) : null}
-      {freeModel && freeModelNote ? <p className="text-muted-fg">{freeModelNote}</p> : null}
     </div>
   );
 }
@@ -453,6 +569,7 @@ function CloudSignInWayOuts({
 function FreeModelWayOut({
   launchId,
   modelId,
+  iconFamily,
   label,
   emphasize,
   onError,
@@ -461,6 +578,7 @@ function FreeModelWayOut({
   launchId: string;
   /** The free model `label` names, so no other one starts; null when it names none. */
   modelId: string | null;
+  iconFamily: string;
   label: string;
   emphasize: boolean;
   onError: (message: string | null) => void;
@@ -501,79 +619,15 @@ function FreeModelWayOut({
   return (
     <button
       type="button"
-      className={cn("kit-btn", emphasize && "kit-btn-primary")}
+      className={cn("kit-btn inline-flex items-center gap-1.5 whitespace-nowrap", emphasize && "kit-btn-primary")}
       data-size="sm"
       data-testid="cloud-sign-in-free-model"
       disabled={busy}
       onClick={() => void move()}
     >
-      {busy ? "Switching…" : label}
+      <ProviderLogo family={iconFamily} size={14} className="shrink-0" />
+      <span>{busy ? "Switching…" : label}</span>
     </button>
-  );
-}
-
-/** Saving a key only changes future defaults. This launch needs its own confirmation. */
-function CloudAntigravityKeyOption({ className, launchId, modelId, onSwitched }: {
-  className?: string;
-  launchId: string;
-  modelId: string;
-  onSwitched: (choice: CloudSignInModelChoice) => void;
-}) {
-  const keys = useCloudKeyStatus(launchId);
-  const status = keys.antigravity;
-  const usable = status === "saved" || status === "manual";
-  const [editing, setEditing] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const switchToGeminiKey = async () => {
-    if (busy || !usable) return;
-    const stamp = accountReadStamp();
-    setError(null);
-    setBusy(true);
-    try {
-      if (!await confirmDialog({
-        title: "Use your Gemini API key?",
-        message: "This sends the waiting prompt now. Google bills API usage separately from your subscription.",
-        confirmLabel: "Switch and send",
-      }) || !isAccountReadCurrent(stamp)) return;
-      const reply = await window.ade.cloud?.launchSwitchModel?.({
-        launchId, provider: "antigravity", modelId, credentialId: "default", expectedCloudKeyVersion: keys.versions?.antigravity,
-      });
-      if (!isAccountReadCurrent(stamp)) return;
-      if (!reply?.ok) {
-        setError(reply?.message ?? "Update DAEX to switch this chat to your Gemini key.");
-        keys.refresh();
-        return;
-      }
-      onSwitched({ modelId, label: "Gemini API key", declined: false });
-    } catch (cause) {
-      if (isAccountReadCurrent(stamp)) setError(extractError(cause));
-    } finally {
-      setBusy(false);
-    }
-  };
-  return (
-    <div className={cn("flex flex-col items-start gap-1.5", className)}>
-      <button type="button" data-testid="cloud-sign-in-antigravity-key-toggle"
-        aria-haspopup={status === "unknown" ? undefined : "dialog"}
-        disabled={busy || status === "loading"}
-        onClick={() => {
-          if (usable) void switchToGeminiKey();
-          else if (status === "unknown") keys.refresh();
-          else setEditing(keys.readKey);
-        }}
-        className="inline-flex items-center gap-1 text-muted-fg underline-offset-2 hover:text-fg hover:underline">
-        <Key size={12} aria-hidden />
-        {busy ? "Switching…" : status === "loading" ? "Checking Gemini key…" : usable ? "Use Gemini API key · Billed separately"
-          : status === "unknown" ? "Check for Gemini key again" : status === "absent" ? "Add Gemini API key" : "Manage Gemini API key"}
-      </button>
-      {status === "rejected" && <p role="status">Google rejected the key. Test or replace it in Providers.</p>}
-      {error && <p role="alert">{error}</p>}
-      {editing && editing === keys.readKey && (
-        <ProviderApiKeySheet provider="antigravity-gemini" defaultWhere={ONLY_CLOUD} open
-          onClose={() => { setEditing(null); keys.refresh(); }} />
-      )}
-    </div>
   );
 }
 
@@ -679,7 +733,7 @@ export function CloudClaudeSignIn({ provider = "claude", instanceId, machineKey:
           {error ? <span role="alert">Couldn’t connect. Try again.</span>
             : waitingForComputer ? (
               <span role="status" className="inline-flex items-center gap-1.5 text-xs text-muted-fg">
-                <CircleNotch size={13} className="animate-spin motion-reduce:animate-none" />
+                <SpinnerRing size={13} />
                 {waking ? "Waking" : "Connecting to"} {computerName}…
               </span>
             ) : null}

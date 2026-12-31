@@ -216,6 +216,7 @@ enum WorkChatScrollTrace {
 /// Launch-argument configuration for the scroll bench.
 struct WorkChatScrollBenchOptions {
   var transcriptPath: String?
+  var supportsRefresh = false
   /// Keep only the newest N envelopes. 0 = the whole file.
   var limit: Int = 0
   /// Hold back the newest N envelopes and append them on a timer, imitating a
@@ -251,6 +252,7 @@ struct WorkChatScrollBenchOptions {
     }
     var options = WorkChatScrollBenchOptions()
     options.transcriptPath = value("-adeBenchTranscript")
+    options.supportsRefresh = arguments.contains("-adeBenchRefreshChat")
     options.limit = value("-adeBenchLimit").flatMap(Int.init) ?? 0
     options.streamCount = value("-adeBenchStream").flatMap(Int.init) ?? 0
     options.streamIntervalMs = value("-adeBenchStreamIntervalMs").flatMap(Int.init) ?? 120
@@ -332,6 +334,9 @@ struct WorkChatScrollBenchScreen: View {
     .task {
       guard !didLoad else { return }
       didLoad = true
+      if options.supportsRefresh {
+        WorkPreviewData.syncService.seedRemoteCommandActionsForPreview(["chat.refreshIntegrations"])
+      }
       loadTranscript()
     }
   }
@@ -340,6 +345,7 @@ struct WorkChatScrollBenchScreen: View {
   private var content: some View {
     if let thread {
       chatView(thread)
+        .environment(\.workSyncService, WorkSyncServiceReference(options.supportsRefresh ? WorkPreviewData.syncService : nil))
     } else {
       VStack(spacing: 12) {
         Text("Scroll bench")
@@ -424,13 +430,14 @@ struct WorkChatScrollBenchScreen: View {
     )
     // `-adeBenchCompactComposer`: the CTO's composer configuration.
     view.compactComposer = options.compactComposer
+    if options.supportsRefresh && held.isEmpty { view.resolvedSessionStatus = "idle" }
     // The real thread header, so the bench measures the transcript under the
     // same top chrome the app draws.
     return view
       .environment(\.workChatComposerMachineName, options.fullControls ? "MacBook Pro" : nil)
       .workSessionNavigationChrome(
       mode: .pushedDetail,
-      title: "Scroll bench",
+      title: options.supportsRefresh ? "Release notes" : "Scroll bench",
       subtitle: workChatHeaderSubtitle(machineName: "MacBook Pro")
     ) {
       ADEMenu {

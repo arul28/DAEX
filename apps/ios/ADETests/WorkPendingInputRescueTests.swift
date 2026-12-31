@@ -931,7 +931,7 @@ final class WorkEmptyThreadBackfillAndModelPickerTests: XCTestCase {
     )
     XCTAssertEqual(
       cloudPhoneWords("Cloud iOS builds need a GitHub account at least 30 days old, a payment card, or a paid plan. Connect GitHub or add a card in Settings."),
-      "Cloud builds aren’t available here right now. Try again later or build on a Mac."
+      "Connect GitHub in Settings."
     )
     XCTAssertEqual(
       cloudPhoneWords("You've reached this month's free build limit. It resets on January 1. You can build on a Mac until then. You can also switch to Pro or Max."),

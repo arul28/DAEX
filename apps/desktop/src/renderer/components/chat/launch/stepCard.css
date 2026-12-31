@@ -1,0 +1,223 @@
+/*
+ * The step cards: a lane being set up (`LaneSetupCard`), a cloud lane changing
+ * size (`CloudLaneJobCard`) and the Launches slide-out. One frame: a band of
+ * the DAEX night sky, as the prompt cards have (`promptCard.css`), with the
+ * mark, the title and one line of facts, and the theme's own card under it.
+ * The band is night in both themes, so its ink is white in both.
+ *
+ * One left column holds every mark (the header's, a row's, the Details caret),
+ * so all the words start on one line.
+ */
+.ade-lsc {
+  --lsc-pad: 16px;
+  --lsc-mark: 38px;
+  --lsc-gap: 12px;
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  border: 1px solid color-mix(in srgb, var(--adec-400) 28%, var(--color-border));
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--adec-600) 4%, var(--color-card));
+}
+.ade-lsc[data-failed] { border-color: color-mix(in srgb, var(--color-warning) 34%, var(--color-border)); }
+.ade-lsc-body { padding: 6px var(--lsc-pad) 8px; }
+
+/* ── The band ── */
+.ade-lsc-band {
+  --color-fg: #fff;
+  --color-card-fg: #fff;
+  --color-muted-fg: rgba(255, 255, 255, 0.8);
+  --kit-text-3: rgba(255, 255, 255, 0.8);
+  position: relative;
+  isolation: isolate;
+  display: flex;
+  align-items: center;
+  gap: var(--lsc-gap, 12px);
+  min-height: 66px;
+  padding: 11px var(--lsc-pad, 16px) 13px;
+  background: #17123f;
+  color: #fff;
+}
+.ade-lsc-sky { position: absolute; inset: 0; z-index: -1; overflow: hidden; }
+.ade-lsc-sky > img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: 50% 76%;
+  filter: brightness(1.16) saturate(1.08);
+}
+/* Dark where the words are, and a thin light along the top edge. */
+.ade-lsc-sky::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, rgba(19, 14, 54, 0.82), rgba(19, 14, 54, 0.6) 46%, rgba(19, 14, 54, 0.22));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16);
+}
+/* Setup stopped: the light goes out of the sky. */
+.ade-lsc[data-failed] .ade-lsc-sky > img { filter: saturate(0.35) brightness(0.8); }
+
+.ade-lsc-mark { position: relative; display: grid; place-items: center; flex: none; width: var(--lsc-mark, 38px); height: var(--lsc-mark, 38px); }
+.ade-lsc-mark .adec-logo { filter: drop-shadow(0 4px 8px rgba(8, 4, 34, 0.6)); }
+/* A mark with no art of its own (a plain lane) stands on glass. */
+.ade-lsc-glass { display: grid; place-items: center; width: 36px; height: 36px; border-radius: 11px; background: rgba(255, 255, 255, 0.14); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.2); color: #fff; }
+.ade-lsc-badge {
+  position: absolute;
+  right: -4px;
+  bottom: -4px;
+  display: grid;
+  place-items: center;
+  min-width: 17px;
+  height: 17px;
+  border-radius: 999px;
+  background: var(--color-card);
+}
+/* The cloud is wider than it is tall, and stands clear of the tile. */
+.ade-lsc-badge[data-cloud] { right: -7px; bottom: -5px; width: 23px; height: 18px; }
+.ade-lsc-band .ade-lsc-badge { background: #241b52; color: #ffd58a; }
+
+.ade-lsc-words { flex: 1 1 auto; min-width: 0; }
+.ade-lsc-title { overflow: hidden; font-size: calc(var(--chat-font-size, 14px) * 14.5 / 14); font-weight: 650; line-height: 1.35; letter-spacing: -0.01em; text-overflow: ellipsis; white-space: nowrap; }
+.ade-lsc-words :is(.ade-lsc-title, .ade-lsc-meta) { text-shadow: 0 1px 3px rgba(8, 4, 34, 0.6); }
+.ade-lsc[data-failed] .ade-lsc-band .ade-lsc-title { color: #ffd58a; }
+.ade-lsc-meta { display: flex; align-items: center; min-width: 0; margin-top: 2px; color: rgba(255, 255, 255, 0.8); font-size: calc(var(--chat-font-size, 14px) * 12 / 14); line-height: 1.35; }
+.ade-lsc-meta > * { display: inline-flex; align-items: center; flex: 0 1 auto; gap: 5px; min-width: 0; white-space: nowrap; }
+.ade-lsc-meta > *:not(:first-child) { flex-shrink: 3; }
+.ade-lsc-meta > * + *::before { content: "\00b7"; flex: none; margin: 0 3px 0 8px; opacity: 0.6; }
+.ade-lsc-end { display: inline-flex; align-items: center; flex: none; gap: 8px; }
+.ade-lsc-time {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  background: rgba(12, 8, 40, 0.5);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.16);
+  color: rgba(255, 255, 255, 0.92);
+  font-size: calc(var(--chat-font-size, 14px) * 11.5 / 14);
+  font-weight: 550;
+  font-variant-numeric: tabular-nums;
+}
+.ade-lsc-time:empty { display: none; }
+
+/* The rail is the seam between the sky and the steps. */
+.ade-lsc-band > .ade-lsc-rail { position: absolute; inset: auto 0 0; gap: 2px; background: #0d0929; }
+.ade-lsc-rail > span { border-radius: 0; background-color: #342c63; }
+.ade-lsc-rail > span > span { border-radius: 0; }
+.ade-lsc-rail .adec-rail-fill { background-color: var(--adec-300); }
+
+/* The light theme darkens these hues for white paper; the band is night in both. */
+.ade-lsc-band > .ade-lsc-rail { --color-emerald-400: oklch(76.5% 0.177 163.223); --color-amber-300: oklch(87.9% 0.169 91.605); --color-amber-400: oklch(82.8% 0.189 84.429); --color-violet-400: oklch(70.2% 0.183 293.541); }
+/* The drift of cloud stays inside the band. */
+.ade-lsc-band > .adec-drift { inset: 0; height: auto; }
+
+/* ── The rows ── */
+.ade-lsc-slot { display: grid; place-items: center; flex: none; width: var(--lsc-mark); }
+.ade-lsc-line { display: flex; align-items: center; gap: var(--lsc-gap); min-width: 0; min-height: 36px; }
+/* A rule starts where the words do. */
+.ade-lsc-rows > * + * { position: relative; }
+.ade-lsc-rows > * + *::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto calc(var(--lsc-mark) + var(--lsc-gap));
+  height: 1px;
+  background: color-mix(in srgb, var(--color-fg) 6%, transparent);
+}
+.ade-lsc-foot {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+  margin: 6px calc(var(--lsc-pad) * -1) -8px;
+  padding: 6px 10px 6px var(--lsc-pad);
+  border-top: 1px solid color-mix(in srgb, var(--color-fg) 7%, transparent);
+  background: color-mix(in srgb, var(--color-fg) 2%, transparent);
+}
+.ade-lsc-details { display: inline-flex; align-items: center; gap: 5px; height: 24px; padding: 0 4px 0 0; border-radius: 6px; color: color-mix(in srgb, var(--color-fg) 62%, transparent); transition: color 140ms ease; }
+.ade-lsc-details:hover { color: var(--color-fg); }
+
+/* ── The Launches slide-out (rendered inside `ToastCard` with a custom header) ── */
+.ade-lsc.ade-lsc-float { --lsc-pad: 14px; --lsc-mark: 36px; border-radius: 16px; border-color: color-mix(in srgb, var(--adec-400) 28%, var(--color-border)); background: color-mix(in srgb, var(--adec-600) 4%, var(--color-card)); box-shadow: var(--shadow-float); font-family: var(--font-sans); color: var(--color-fg); pointer-events: auto; }
+.ade-lsc.ade-lsc-float[data-failed] { border-color: color-mix(in srgb, var(--color-warning) 34%, var(--color-border)); }
+.ade-lsc-float > .ade-lsc-band { min-height: 54px; padding-block: 9px; }
+.ade-lsc-float .ade-lsc-title { font-size: 14px; }
+.ade-lsc-float .ade-notice-close:hover { background: rgba(255, 255, 255, 0.16) !important; }
+.ade-lsc-list { max-height: min(60vh, 420px); overflow-y: auto; overscroll-behavior: contain; }
+.ade-lsc-launch { padding: 12px var(--lsc-pad); }
+.ade-lsc-launch + .ade-lsc-launch { border-top: 1px solid color-mix(in srgb, var(--color-fg) 7%, transparent); }
+
+/* The slide-out's one thing to do, on the provider's own banner. */
+.ade-lsc-sign-in {
+  --color-fg: #fff;
+  --color-bg: #101014;
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding: 8px 8px 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--ig-accent) 44%, transparent);
+  border-radius: 11px;
+  background-origin: border-box;
+  overflow: hidden;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  color: #fff;
+}
+.ade-lsc-sign-in[data-light="true"] { --color-fg: #10151c; --color-bg: #fff; color: #10151c; }
+.ade-lsc-sign-in .ade-sis-logo > .ade-pv-mark3d { width: 100%; height: 100%; }
+.ade-lsc-sign-in > b { flex: 1 1 auto; min-width: 0; overflow: hidden; font-size: 13px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.ade-lsc-sign-in > .ade-icc-primary.ade-psc-primary { height: 30px; padding: 0 12px; border-radius: 8px; font-size: 12.5px; }
+
+/* ── A cloud start's sign-in (`CloudSignInStep`), in the provider's frame ── */
+/* It lies in a card of its own there, so it draws an edge and casts no glow. */
+.ade-csi > .ade-icc { margin: 0; box-shadow: 0 0 0 1px color-mix(in srgb, var(--ig-accent) 40%, transparent); }
+.ade-csi > .ade-icc:not([data-light="true"]) .ade-icc-banner-shade.ade-icc-banner-shade { background: linear-gradient(90deg, rgba(0, 0, 0, 0.26), transparent 60%); }
+/* A brand with no picture of its own: its mark, large, running off the banner. */
+.ade-csi-art { position: absolute; top: 50%; right: 20px; display: grid; line-height: 0; transform: translateY(-29%); opacity: 0.55; pointer-events: none; }
+@container (max-width: 480px) { .ade-csi-art { display: none; } }
+.ade-csi-steps { display: flex; flex-direction: column; gap: 12px; margin: 0; padding: 0; list-style: none; }
+/* The marks stand under the banner's logo, the words under its title. */
+.ade-csi-step { position: relative; display: grid; grid-template-columns: 39px minmax(0, 1fr) auto; align-items: center; column-gap: 12px; min-height: 34px; }
+.ade-csi-step[data-plain] { grid-template-columns: minmax(0, 1fr) auto; }
+.ade-csi-mark {
+  justify-self: center;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--ig-accent) 20%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ig-accent) 48%, transparent);
+  color: color-mix(in srgb, var(--ig-accent) 45%, var(--color-fg));
+  font-size: 12px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+.ade-csi-mark[data-done] { background: color-mix(in srgb, var(--color-success) 16%, transparent); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--color-success) 40%, transparent); color: var(--color-success); }
+/* The line from one step to the next. */
+.ade-csi-step:not([data-plain]):not(:last-child)::before {
+  content: "";
+  position: absolute;
+  left: 19px;
+  top: calc(50% + 16px);
+  bottom: calc(-50% + 8px);
+  width: 1px;
+  max-height: 14px;
+  background: color-mix(in srgb, var(--color-fg) 16%, transparent);
+}
+.ade-csi-label { min-width: 0; font-size: 13px; font-weight: 550; color: var(--color-fg); }
+.ade-csi-step[data-done] .ade-csi-label { color: color-mix(in srgb, var(--color-fg) 62%, transparent); }
+.ade-csi-field { grid-column: 2 / -1; margin-top: 6px; min-width: 0; }
+.ade-csi-field .kit-input { height: 34px; border-radius: 10px; font-size: 13px; }
+.ade-csi-send.ade-icc-primary { height: 34px; border-radius: 10px; font-size: 13px; font-weight: 600; }
+.ade-csi-code { display: inline-flex; align-items: center; gap: 8px; }
+.ade-csi-code > [aria-label] { padding: 5px 11px; border-radius: 9px; background: color-mix(in srgb, var(--color-fg) 6%, transparent); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--color-fg) 10%, transparent); font-family: var(--font-mono, ui-monospace, monospace); font-size: 15px; font-weight: 650; letter-spacing: 0.1em; user-select: all; }
+/* The other ways on: the frame's own foot. */
+.ade-csi-foot { display: flex; flex-direction: column; gap: 8px; margin: 2px -16px -14px; padding: 11px 16px; border-top: 1px solid color-mix(in srgb, var(--color-fg) 8%, transparent); background: color-mix(in srgb, var(--color-fg) 2.5%, transparent); }
+
+@container (max-width: 480px) {
+  .ade-csi-step { grid-template-columns: 24px minmax(0, 1fr) auto; }
+  .ade-csi-step:not([data-plain]):not(:last-child)::before { left: 12px; }
+}

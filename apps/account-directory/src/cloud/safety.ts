@@ -5,7 +5,7 @@ import { stopAccountMacs } from "./macProvider";
 import { deletedAccountKey, deletedKeyOf } from "./deletedAccount";
 import { captureCloudSafety, type CloudWaitUntil } from "./analytics";
 import { cancelAccountSubscription, savedCardFingerprints } from "./billing";
-import { blockEmailOf, blockedUsersAmong, forgetNotBlocked, isCloudBlocked } from "./blocks";
+import { blockEmailOf, blockedUsersAmong, forgetNotBlocked, isCloudBlocked, normalizeEmailDomain, setBlockedEmailDomain } from "./blocks";
 import { constantTimeEqual, sha256Hex } from "../../../worker-common/src/crypto";
 import { lastFreeNetwork } from "./freeNetworks";
 import { fail, json, readJson } from "./http";
@@ -259,6 +259,13 @@ export async function blockAccount(env: CloudEnv, provider: CloudProvider | null
   await env.DB.prepare("delete from cloud_pr_wakes where user_id = ?").bind(userId).run();
   await env.DB.prepare("delete from cloud_pr_wake_state where user_id = ?").bind(userId).run();
   await env.DB.prepare("delete from cloud_pr_wake_limits where user_id = ?").bind(userId).run();
+  // Pull any live background cloud jobs (moves, frees, repo snapshots) forward
+  // immediately so the runner sees the block and runs their undo cleanup.
+  await env.DB.prepare(`
+    update cloud_jobs
+    set next_at = min(next_at, ?)
+    where user_id = ? and state not in ('done', 'failed', 'cancelled') and step <> 'end'
+  `).bind(now, userId).run();
 
   const computers = (await listComputers(env, userId)).filter((computer) => !isPendingId(computer.instance_id));
   let stopped = 0;
@@ -407,7 +414,9 @@ export async function handleCloudOwnerRequest(request: Request, env: CloudEnv, p
   const userId = textField(body.userId, 200);
   const githubUserId = typeof body.githubUserId === "number" && Number.isSafeInteger(body.githubUserId) && body.githubUserId > 0 ? body.githubUserId : null;
   const cardFingerprint = textField(body.cardFingerprint, 100);
-  if (!userId && githubUserId == null && !cardFingerprint) return fail("bad_request", "Name a userId, githubUserId or cardFingerprint.", 400);
+  const emailDomain = body.emailDomain !== undefined ? normalizeEmailDomain(body.emailDomain) : null;
+  if (body.emailDomain !== undefined && !emailDomain) return fail("bad_request", "That emailDomain isn't valid.", 400);
+  if (!userId && githubUserId == null && !cardFingerprint && !emailDomain) return fail("bad_request", "Name a userId, githubUserId, cardFingerprint or emailDomain.", 400);
   const { provider, now, waitUntil } = deps;
 
   if (path === OWNER_UNBLOCK_PATH) {
@@ -415,7 +424,8 @@ export async function handleCloudOwnerRequest(request: Request, env: CloudEnv, p
     let identities = 0;
     if (githubUserId != null) identities += await unblockIdentity(env, "github_user_id", githubUserId);
     if (cardFingerprint) identities += await unblockIdentity(env, "card_fingerprint", cardFingerprint);
-    return json({ ok: true, account, identitiesRemoved: identities });
+    const domainResult = emailDomain ? await setBlockedEmailDomain(env, emailDomain, false, now) : null;
+    return json({ ok: true, account, identitiesRemoved: identities, ...(domainResult ? { emailDomain: domainResult.domain, blockedDomains: domainResult.domains } : {}) });
   }
 
   const reason = textField(body.reason, MAX_REASON) ?? "owner";
@@ -425,5 +435,9 @@ export async function handleCloudOwnerRequest(request: Request, env: CloudEnv, p
     await blockRowStatement(env, { userId: null, githubUserId, card: cardFingerprint, reason, now }).run();
     await reportCloudAbuse(env, "identity_blocked", null, { github: githubUserId != null, card: cardFingerprint != null, reason }, now);
   }
-  return json({ ok: true, account });
+  const domainResult = emailDomain ? await setBlockedEmailDomain(env, emailDomain, true, now) : null;
+  if (domainResult?.changed) {
+    await reportCloudAbuse(env, "email_domain_blocked", null, { domain: domainResult.domain, reason }, now);
+  }
+  return json({ ok: true, account, ...(domainResult ? { emailDomain: domainResult.domain, blockedDomains: domainResult.domains } : {}) });
 }

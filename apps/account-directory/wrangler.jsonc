@@ -325,8 +325,8 @@
     "USAGE_RESEARCH_RETENTION_DAYS": "180",
     "USAGE_RESEARCH_STORAGE_CEILING_MB": "4096",
     // Model registry refresh (`GET /router/registry`, README, "Model
-    // registry"). The cron fetches two Artificial Analysis pages and models.dev
-    // once a day. Artificial Analysis terms restrict automated collection; the
+    // registry"). A daily refresh reads models.dev and up to three pages
+    // from Artificial Analysis. Artificial Analysis terms restrict automated collection; the
     // owner accepted that risk for the router. `0` stops every fetch at once,
     // and the stored snapshots keep serving. Unset means on.
     "MODEL_REGISTRY_REFRESH": "1",

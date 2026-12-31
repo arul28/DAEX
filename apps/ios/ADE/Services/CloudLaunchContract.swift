@@ -366,9 +366,8 @@ struct CloudLaunchSnapshotInfo: Decodable, Equatable {
   }
 }
 
-/// First-launch free-snapshot notice (`CLOUD_FIRST_LAUNCH_SNAPSHOT_NOTICE` in contract.ts).
-let cloudFirstLaunchSnapshotNotice =
-  "Next time in this repo will be much faster — \(Brand.name) is saving a warm snapshot to your account for free."
+/// First-launch free-snapshot notice (`LaneSetupCard` on desktop).
+let cloudFirstLaunchSnapshotNotice = "Next launch here will be faster"
 /// Warm snapshot label (`CLOUD_WARM_SNAPSHOT_LABEL` in contract.ts).
 let cloudWarmSnapshotLabel = "Warm snapshot"
 

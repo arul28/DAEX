@@ -654,7 +654,14 @@ import {
 } from "./services/projects/accountProjectSelector";
 import { createGithubRepoLookup, type GithubApiRequest } from "./services/projects/githubRepoLookup";
 import { createSavedGithubHeaderSweep } from "./services/github/savedGithubHeaderCleanup";
-import { folderIsNotAnswering, readProjectFolderMarks, readProjectFolderStates } from "./services/projects/projectFolderPresence";
+import {
+  FOLDER_PROBE_COMMAND,
+  configureFolderProbeLogger,
+  folderIsNotAnswering,
+  readProjectFolderMarks,
+  readProjectFolderStates,
+  runFolderProbeBatch,
+} from "./services/projects/projectFolderPresence";
 import { isDevTestMachineHome, isDevTestMachineProcess } from "./services/sync/devTestMachine";
 import type { SyncProjectCatalogListOptions, SyncProjectCatalogProvider } from "./services/sync/syncHostService";
 import { createBrainHomeRegistry, describeOtherBrains, readLinuxThreadGroupId } from "./services/runtime/brainHomeRegistry";
@@ -5826,10 +5833,9 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
   Every model this machine can run (the models each harness lists), joined
   with its model registry profile: Intelligence Index and every per-eval
   score, domain and personality indices, modalities, license, speed, list
-  prices, Coding Agent Index rows and linked speech leaderboard rows. Each
-  model says how you reach it: the harness, and who bills it (a plan, a
-  metered channel, or free). Read-only: it starts nothing. Registry data is
-  based on Artificial Analysis (artificialanalysis.ai).
+  prices and Coding Agent Index rows. Each model lists its harness and
+  billing method (plan, metered or free). This read starts nothing.
+  Registry data is based on Artificial Analysis (artificialanalysis.ai).
 
     $ daex models catalog --text                    One line per model, best Intelligence Index first
     $ daex models catalog --provider opencode --text One harness
@@ -6400,8 +6406,8 @@ ${ASC_HELP}`,
 
   When to ask: if the person named the server ("add the GitHub MCP"), raise
   the card at once. If it was your own idea, ask in words first and raise the
-  card only after they say yes. Your own chat picks up an added or removed
-  server only after the person presses Refresh chat; ask them to.
+  card only after they say yes. Chats pick up changes on the next idle turn.
+  Start a new chat in Cursor Cloud. Relaunch open provider terminals.
 `,
   linear: `${ADE_BANNER}
   Linear workflows
@@ -36891,6 +36897,7 @@ async function runServe(
   installSyncFsCallTracker({ warn: (event, meta) => headlessProjectLogger.warn(event, meta) });
   const projectRootAccessMonitor = await import("./services/projects/projectRootAccessMonitor");
   projectRootAccessMonitor.configureProjectRootAccessMonitor({ logger: headlessProjectLogger });
+  configureFolderProbeLogger(headlessProjectLogger);
   // Started below for the machine brain only; the watchdog's five-minute sample drives it.
   let resourcePressureMonitor: { tick: () => Promise<void> } | null = null;
   // The open projects the simulators' low-memory pass reaches; set once the scope registry exists.
@@ -42130,6 +42137,11 @@ async function runServe(
     await machineDesktopHost.dispose().catch(() => undefined);
     // The dev stores' folder holds a copy of the vault: it goes with the brain.
     if (devAccountStoresDir) fs.rmSync(devAccountStoresDir, { recursive: true, force: true });
+    // Start worker cleanup alongside the other pools, before process.exit
+    // can discard a queued OpenCode tree kill.
+    const openCodeStopped = import("../../desktop/src/main/services/opencode/openCodeServer")
+      .then(({ shutdownOpenCodeServers }) => shutdownOpenCodeServers({ forExit: true }, headlessProjectLogger))
+      .catch(() => undefined);
     try {
       // Scope disposal ends chat sessions, but shared SDK workers and pooled
       // ACP servers outlive sessions on idle timers unless ended here.
@@ -42156,14 +42168,6 @@ async function runServe(
       // Best effort: workers also exit on their own once the IPC channel closes.
     }
     try {
-      // The shared OpenCode server outlives its last chat by an idle timer that
-      // dies with this process, so stop it here or it runs on as an orphan.
-      const { shutdownOpenCodeServers } = await import("../../desktop/src/main/services/opencode/openCodeServer");
-      shutdownOpenCodeServers({}, headlessProjectLogger);
-    } catch {
-      // Best effort: the next start's orphan recovery stops a server left behind.
-    }
-    try {
       const {
         defaultProductAnalyticsStateFile,
         peekSharedProductAnalyticsService,
@@ -42180,6 +42184,7 @@ async function runServe(
     clearSyncRuntimeRpcHandlerFactory?.();
     clearSyncRuntimeRpcHandlerFactory = null;
     clearMachineUpdateRemoteCommands();
+    await openCodeStopped;
   };
 
   const listen = async (
@@ -54492,6 +54497,12 @@ async function main(): Promise<void> {
       // Claude waits on nothing from it, so end it here. Only a guard that
       // refuses (the WorktreeCreate one) exits non-zero.
       process.exit(hookExitCode);
+    }
+    // Standalone executables ignore Node's -e. Use the same private batch
+    // reader without opening a project or starting a brain.
+    if (process.argv[2] === FOLDER_PROBE_COMMAND) {
+      await runFolderProbeBatch(fs.promises.stat);
+      return;
     }
     // The proxy supervisor's synchronous health probe on the standalone runtime.
     if (process.argv[2] === PROXY_HEALTH_PROBE_COMMAND) {

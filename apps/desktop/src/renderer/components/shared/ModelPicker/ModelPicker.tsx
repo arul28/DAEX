@@ -443,8 +443,10 @@ export const ModelPicker = memo(function ModelPicker({
     const line = reason === "checking"
       ? "Checking your GitHub account..."
       : reason === "no_github"
-        ? (locked?.canUnlockWithCard ? "Add GitHub or a card to unlock" : "Connect GitHub to unlock")
-        : "Add a card to unlock";
+        ? (locked?.canUnlockWithCard ? "Connect GitHub or add a card to unlock" : "Connect GitHub to unlock")
+        : locked?.canUnlockWithCard
+          ? "Switch GitHub or add a card to unlock"
+          : "Switch GitHub account to unlock";
     return { line, dimmed: false };
   }, [adeFreeBlocked, adeFreeLocked, adeFreeState?.locked]);
   /**

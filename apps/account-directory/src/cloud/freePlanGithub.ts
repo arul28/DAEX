@@ -12,6 +12,7 @@ import {
 import { lookupClerkUser, type ClerkGithubAccount } from "./email";
 import { CLOUD_PLANS, FREE_INCLUDED_MILLI } from "./plans";
 import { readCloudSettings } from "./settings";
+import { isSignupBurstAccount } from "./abuseSignals";
 import { isCloudBlocked, sendOwnerAlert } from "./blocks";
 import { PAID_RULES_SQL, accountRules, isProduction, loadAccount, logCloud, reportCloudFailure, shownRulesOf, type AccountRow, type CloudEnv } from "./store";
 
@@ -434,7 +435,17 @@ async function applyHold(env: CloudEnv, account: AccountRow, next: FreeGithubHol
         warned_zero_at = null, hours_restored_at = case when warned_zero_at is not null then ? else hours_restored_at end, updated_at = ?
       where user_id = ? and free_github_hold is not null
     `).bind(FREE_INCLUDED_MILLI, now, now, account.user_id).run();
-  if ((result.meta.changes ?? 0) !== 1) return false;
+  if ((result.meta.changes ?? 0) !== 1) {
+    const previousHold = account.free_github_hold ?? null;
+    const fresh = await env.DB.prepare("select free_github_hold, included_milli from cloud_accounts where user_id = ?")
+      .bind(account.user_id).first<{ free_github_hold: string | null; included_milli: number }>();
+    if (fresh) {
+      account.free_github_hold = fresh.free_github_hold;
+      account.included_milli = fresh.included_milli;
+      return fresh.free_github_hold !== previousHold;
+    }
+    return false;
+  }
   account.free_github_hold = next;
   logCloud(next ? "cloud.free_plan.github_held" : "cloud.free_plan.github_released", { userId: account.user_id, hold: next });
   captureCloudFreePlan(env, waitUntil, account.user_id, next ? STEP_OF[next] : "github_released", null, now);
@@ -449,7 +460,10 @@ async function claimGithub(env: CloudEnv, account: AccountRow, githubUserId: num
   `).bind(githubUserId, account.user_id, ctx.now).run();
   const holder = await env.DB.prepare("select user_id from cloud_free_github_claims where github_user_id = ?").bind(githubUserId).first<{ user_id: string }>();
   const won = holder?.user_id === account.user_id;
-  if (won) settledCardOffer.set(account, false);
+  if (won) {
+    settledCardOffer.set(account, false);
+    await env.DB.prepare("delete from cloud_signup_burst_holds where user_id = ?").bind(account.user_id).run();
+  }
   if (won && (inserted.meta.changes ?? 0) === 1) {
     logCloud("cloud.free_plan.github_claimed", { userId: account.user_id });
     captureCloudFreePlan(env, ctx.waitUntil, account.user_id, "github_claimed", null, ctx.now);
@@ -540,7 +554,9 @@ async function withoutGithub(env: CloudEnv, account: AccountRow, ctx: Ctx, hold:
   if (account.free_github_exempt === 1) return applyHold(env, account, null, ctx);
   // Disconnecting a used GitHub account clears nothing; an unused young one in its place follows the rules below.
   if (hold === "no_github" && account.free_github_hold === "github_used") return false;
-  if (account.free_refused_at == null && (await readCloudSettings(env)).free_github_gate === "open"
+  const gateOpen = (await readCloudSettings(env)).free_github_gate === "open";
+  const burst = !cardOnFile(account) && await isSignupBurstAccount(env, account.user_id);
+  if (account.free_refused_at == null && gateOpen && !burst
       && !await isCloudBlocked(env, account.user_id)) {
     settledCardOffer.set(account, verifiedByClaimOnly(account));
     if (account.unverified_admitted_at == null) {
@@ -555,8 +571,12 @@ async function withoutGithub(env: CloudEnv, account: AccountRow, ctx: Ctx, hold:
   }
   // A card lifts the age hold even with admission closed, without claiming a young identity.
   if (hold === "github_too_new" && cardOnFile(account)) return applyHold(env, account, null, ctx);
-  // Closing admission cannot zero a running computer's hours. New creates recheck the switch.
-  if (account.unverified_admitted_at != null && account.free_github_hold == null) return false;
+  // Closing admission cannot zero a running computer's hours. Burst-flagged accounts are stripped immediately.
+  if (!burst && account.unverified_admitted_at != null && account.free_github_hold == null) return false;
+  if (burst && account.unverified_admitted_at != null) {
+    await env.DB.prepare("update cloud_accounts set unverified_admitted_at = null where user_id = ?").bind(account.user_id).run();
+    account.unverified_admitted_at = null;
+  }
   return applyHold(env, account, hold, ctx);
 }
 
@@ -682,22 +702,40 @@ async function readHoldDetails(env: CloudEnv, account: AccountRow): Promise<{ gi
  * call). `ok` for a paid plan (as the person sees it: the account test tool's
  * plan too, `shownRulesOf`), an exempt account, or one admitted or verified.
  */
-export async function freePlanGithubOf(env: CloudEnv, account: AccountRow): Promise<CloudFreePlanGithub> {
+export async function freePlanGithubOf(
+  env: CloudEnv,
+  account: AccountRow,
+  purpose?: "computers" | "build" | "phone" | "project",
+): Promise<CloudFreePlanGithub> {
   const hold = holdOf(account);
   if (!hold || shownRulesOf(account) !== "free") {
     const canUnlockWithCard = !hold && shownRulesOf(account) === "free"
       && (settledCardOffer.get(account) ?? await canUnlockFreeWithCard(env, account));
-    return { state: "ok", oldEnoughAt: null, canUnlockWithCard, githubLogin: null, sentence: null };
+    let githubLogin: string | null = null;
+    let oldEnoughAt: number | null = null;
+    if (canUnlockWithCard) {
+      const facts = await readHoldDetails(env, account);
+      if (facts.github_created_at != null && Date.now() - facts.github_created_at < CLOUD_FREE_GITHUB_MIN_AGE_MS) {
+        githubLogin = facts.github_login;
+        oldEnoughAt = facts.github_created_at + CLOUD_FREE_GITHUB_MIN_AGE_MS;
+      }
+    }
+    return { state: "ok", oldEnoughAt, canUnlockWithCard, githubLogin, sentence: null };
   }
   const state = STATE_OF[hold];
   const facts = state === "too_new" || state === "used" ? await readHoldDetails(env, account) : null;
   const oldEnoughAt = state === "too_new" && facts?.github_created_at != null ? facts.github_created_at + CLOUD_FREE_GITHUB_MIN_AGE_MS : null;
+  const burstCardUnlock = state === "no_github"
+    && account.free_refused_at == null
+    && (await readCloudSettings(env)).free_github_gate === "open"
+    && await isSignupBurstAccount(env, account.user_id)
+    && !await isCloudBlocked(env, account.user_id);
   return {
     state,
     oldEnoughAt,
-    canUnlockWithCard: state === "too_new",
+    canUnlockWithCard: state === "too_new" || burstCardUnlock,
     githubLogin: facts?.github_login ?? null,
-    sentence: cloudFreeGithubSentence(state, { oldEnoughAt, plusIncludedMilli: CLOUD_PLANS.plus.includedMilli }),
+    sentence: cloudFreeGithubSentence(state, { oldEnoughAt, plusIncludedMilli: CLOUD_PLANS.plus.includedMilli, githubLogin: facts?.github_login ?? null, purpose }),
   };
 }
 
@@ -758,21 +796,26 @@ export async function freeModelsLockOf(env: CloudEnv, account: AccountRow): Prom
     githubLogin: facts?.github_login ?? null,
     // A check still running clears on its own.
     canUnlockWithCard: reason !== "checking",
-    sentence: freeModelsLockSentence(reason, oldEnoughAt),
+    sentence: freeModelsLockSentence(reason, oldEnoughAt, facts?.github_login ?? null),
   };
 }
 
 /** The one sentence for each reason ADE Free Models are locked. */
-export function freeModelsLockSentence(reason: CloudFreeModelsLock["reason"], oldEnoughAt: number | null = null): string {
+export function freeModelsLockSentence(
+  reason: CloudFreeModelsLock["reason"],
+  oldEnoughAt: number | null = null,
+  githubLogin: string | null = null,
+): string {
+  const login = githubLogin?.trim() ? `@${githubLogin.trim().replace(/^@/, "")}` : null;
   switch (reason) {
     case "no_github":
       return "DAEX Free Models need a GitHub account at least 30 days old, or a payment card. Connect GitHub, or add a card (no charge) to unlock them.";
     case "too_new":
       return oldEnoughAt != null
-        ? `Your GitHub account is new, so DAEX Free Models unlock on ${formatCloudFreeGithubDay(oldEnoughAt)}. Add a card (no charge) to unlock them now.`
-        : "Your GitHub account is new, so DAEX Free Models unlock when it is 30 days old. Add a card (no charge) to unlock them now.";
+        ? `${login ? `GitHub account ${login}` : "Your GitHub account"} is under 30 days old, so DAEX Free Models unlock on ${formatCloudFreeGithubDay(oldEnoughAt)}. Switch to another GitHub account or add a card (no charge) to unlock them now.`
+        : `${login ? `GitHub account ${login}` : "Your GitHub account"} is under 30 days old, so DAEX Free Models unlock when it is 30 days old. Switch to another GitHub account or add a card (no charge) to unlock them now.`;
     case "used":
-      return "This GitHub account already unlocked DAEX Free Models on another DAEX account. Add a card (no charge) to unlock them here.";
+      return `${login ? `GitHub account ${login}` : "This GitHub account"} already unlocked DAEX Free Models on another DAEX account. Switch to a different GitHub account or add a card (no charge) to unlock them here.`;
     case "checking":
       return "Checking your GitHub account… DAEX Free Models unlock once that's done.";
   }

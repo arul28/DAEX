@@ -17,13 +17,15 @@ import {
   type CloudReferralSummary,
 } from "./contract";
 import { readClerkUser } from "./email";
+import { ACCOUNT_DELETED_MESSAGE, DELETION_RECORDED_SQL, deletionRecorded } from "./deletedAccount";
 import { UNREADABLE_REQUEST_MESSAGE, fail, json, readJson } from "./http";
 import { isCloudBlocked } from "./blocks";
+import { isUnverifiedFreeAccount } from "./freePlanGithub";
 import { SHOWN_CREDIT_MILLI } from "./plans";
 import { pricingV3Mode } from "./sponsoredSwitch";
 import { AGE_UNKNOWN_MESSAGE, computerPaidAnother, openPromoCode, payPromoQuietly, promoUseOf, promoUsedMessage, readPromoUse, redeemPromoCode } from "./promoCodes";
 import { checkDeviceRateLimit } from "../deviceAuthorization";
-import { GRANT_LANDED_SQL, loadAccount, logCloud, readableAccountCreatedAt, reportCloudFailure, type AccountRow, type CloudEnv } from "./store";
+import { GRANT_LANDED_SQL, accountRules, loadAccount, logCloud, readableAccountCreatedAt, reportCloudFailure, takeRequest, type AccountRow, type CloudEnv } from "./store";
 
 /**
  * The referral program (README, "Referrals and the free plan"), and the one
@@ -71,18 +73,22 @@ function randomCode(): string {
   return [...bytes].map((byte) => CLOUD_INVITE_ALPHABET[byte % CLOUD_INVITE_ALPHABET.length]).join("");
 }
 
-/** The account's invite code, made on first use. A clash with another account's code tries a new one. */
-export async function ensureInviteCode(env: CloudEnv, userId: string, now: number): Promise<string> {
-  const existing = await env.DB.prepare("select code from cloud_invite_codes where user_id = ?").bind(userId).first<{ code: string }>();
-  if (existing) return existing.code;
-  for (let attempt = 0; attempt < CODE_ATTEMPTS; attempt += 1) {
+/** A deleted account has no code. A clash with another account's code tries a new one. */
+export async function ensureInviteCode(env: CloudEnv, userId: string, now: number): Promise<string | null> {
+  const read = () => env.DB.prepare(`
+    select (select code from cloud_invite_codes where user_id = ?1) as code where not ${DELETION_RECORDED_SQL}
+  `).bind(userId).first<{ code: string | null }>();
+  let row = await read();
+  for (let attempt = 0; row && !row.code && attempt < CODE_ATTEMPTS; attempt += 1) {
     // `do nothing` on either key: a second request making this account's code at once keeps the first.
-    await env.DB.prepare("insert into cloud_invite_codes (user_id, code, created_at) values (?, ?, ?) on conflict do nothing")
-      .bind(userId, randomCode(), now).run();
-    const made = await env.DB.prepare("select code from cloud_invite_codes where user_id = ?").bind(userId).first<{ code: string }>();
-    if (made) return made.code;
+    await env.DB.prepare(`
+      insert into cloud_invite_codes (user_id, code, created_at)
+      select ?1, ?2, ?3 where not ${DELETION_RECORDED_SQL} on conflict do nothing
+    `).bind(userId, randomCode(), now).run();
+    row = await read();
   }
-  throw new Error("invite_code_unavailable");
+  if (row && !row.code) throw new Error("invite_code_unavailable");
+  return row?.code ?? null;
 }
 
 const REFERRAL_CREATED_AT_SCOPE = {
@@ -120,8 +126,9 @@ export async function readSummaryRow(env: CloudEnv, userId: string): Promise<Sum
 }
 
 /** The account's referral summary; `row` when the caller already read it. */
-export async function referralSummary(env: CloudEnv, account: AccountRow, now: number, row?: SummaryRow): Promise<CloudReferralSummary> {
+export async function referralSummary(env: CloudEnv, account: AccountRow, now: number, row?: SummaryRow): Promise<CloudReferralSummary | null> {
   const [code, facts] = await Promise.all([ensureInviteCode(env, account.user_id, now), row ? Promise.resolve(row) : readSummaryRow(env, account.user_id)]);
+  if (!code) return null;
   const hasReferrer = facts.referred_state != null;
   const promo = facts.promo_code ? promoUseOf({ code: facts.promo_code, milli: facts.promo_milli ?? 0, state: facts.promo_state ?? "pending" }) : null;
   // Clerk is asked only while the answer can matter: no code of either kind yet.
@@ -149,6 +156,13 @@ export async function referralSummary(env: CloudEnv, account: AccountRow, now: n
 
 /* ---- Redeem ---- */
 
+const accountDeleted = () => fail("not_found", ACCOUNT_DELETED_MESSAGE, 404);
+
+// An erasure can be waiting on provider cleanup while the code still exists.
+const INVITE_OWNER_SQL = `select i.user_id from cloud_invite_codes i where i.code = ?
+  and not exists (select 1 from account_erasures e where e.user_id = i.user_id)
+  and not exists (select 1 from cloud_accounts a where a.user_id = i.user_id and a.deleted_at is not null)`;
+
 const REFUSALS: Record<CloudInviteRefusalReason, { status: number; message: string }> = {
   invalid_code: { status: 400, message: "That isn't a code or an invite link" },
   unknown_code: { status: 404, message: "DAEX doesn't know this code" },
@@ -162,22 +176,6 @@ const REFUSALS: Record<CloudInviteRefusalReason, { status: number; message: stri
   code_used_up: { status: 410, message: "This code has run out" },
   computer_used: { status: 403, message: "This computer already got free credits" },
 };
-
-/** Codes one account may try in a minute: enough for typos, too few to guess codes. */
-const REDEEM_TRIES_PER_MINUTE = 10;
-const REDEEM_WINDOW_MS = 60_000;
-const redeemTries = new Map<string, { at: number; count: number }>();
-
-function admitRedeemTry(userId: string, now: number): boolean {
-  const entry = redeemTries.get(userId);
-  if (!entry || now - entry.at >= REDEEM_WINDOW_MS) {
-    redeemTries.set(userId, { at: now, count: 1 });
-    if (redeemTries.size > 10_000) redeemTries.clear();
-    return true;
-  }
-  entry.count += 1;
-  return entry.count <= REDEEM_TRIES_PER_MINUTE;
-}
 
 function refused(env: CloudEnv, userId: string, reason: CloudInviteRefusalReason, ctx: Ctx, sentence?: string): Response {
   logCloud("cloud.referral.code_refused", { userId, reason });
@@ -194,6 +192,7 @@ async function redeemPromo(env: CloudEnv, userId: string, code: string, ctx: Ctx
   // A failed payment never loses the accepted code: the next account read pays it.
   const rewarded = (await payPromoQuietly(env, userId, ctx)) === "paid";
   const referral = await referralSummary(env, await loadAccount(env, userId, ctx.now), ctx.now);
+  if (!referral) return accountDeleted();
   // An app from before promo codes names `rewardMilli` in its "added" notice, so here it is the code's own amount.
   return json({ result: "accepted", rewarded, referral: { ...referral, rewardMilli: referral.promo?.milli ?? referral.rewardMilli } } satisfies CloudInviteRedeemResult);
 }
@@ -201,12 +200,12 @@ async function redeemPromo(env: CloudEnv, userId: string, code: string, ctx: Ctx
 async function redeem(request: Request, env: CloudEnv, userId: string, ctx: Ctx): Promise<Response> {
   const body = await readJson(request);
   if (!body) return fail("bad_request", UNREADABLE_REQUEST_MESSAGE, 400);
-  if (!admitRedeemTry(userId, ctx.now)) return refused(env, userId, "rate_limited", ctx);
+  if (!await takeRequest(env, userId, "referral_redeem", ctx.now)) return refused(env, userId, "rate_limited", ctx);
   const entered = parseCloudCode(body.code);
   if (!entered) return refused(env, userId, "invalid_code", ctx);
   if (entered.kind === "promo") return redeemPromo(env, userId, entered.code, ctx);
   const { code } = entered;
-  const owner = await env.DB.prepare("select user_id from cloud_invite_codes where code = ?").bind(code).first<{ user_id: string }>();
+  const owner = await env.DB.prepare(INVITE_OWNER_SQL).bind(code).first<{ user_id: string }>();
   // A blocked inviter has no code to give: the same answer as no code at all.
   if (!owner || await isCloudBlocked(env, owner.user_id)) return refused(env, userId, "unknown_code", ctx);
   if (owner.user_id === userId) return refused(env, userId, "own_code", ctx);
@@ -215,8 +214,9 @@ async function redeem(request: Request, env: CloudEnv, userId: string, ctx: Ctx)
   if (taken) {
     // The same code again (an app retrying after a lost answer) is the invite it already has: accepted, nothing written.
     if (taken.referrer_user_id !== owner.user_id) return refused(env, userId, "already_referred", ctx);
-    const repeat: CloudInviteRedeemResult = { result: "accepted", rewarded: false, referral: await referralSummary(env, account, ctx.now) };
-    return json(repeat);
+    const referral = await referralSummary(env, account, ctx.now);
+    if (!referral) return accountDeleted();
+    return json({ result: "accepted", rewarded: false, referral } satisfies CloudInviteRedeemResult);
   }
   // One code per account: a promo code it has keeps every invite out.
   const promo = await readPromoUse(env, userId);
@@ -234,14 +234,18 @@ async function redeem(request: Request, env: CloudEnv, userId: string, ctx: Ctx)
   // The primary key keeps one referrer however many redeems race here, a
   // promo code accepted meanwhile keeps this out, and the reverse-pair check runs inside the same statement, so two accounts
   // entering each other's codes at once can't both be saved.
+  const networkShared = await shareNetwork(env, userId, owner.user_id);
   const inserted = await env.DB.prepare(`
-    insert into cloud_referrals (friend_user_id, referrer_user_id, entered_at, state)
-    select ?, ?, ?, 'pending'
-    where not exists (select 1 from cloud_referrals where friend_user_id = ? and referrer_user_id = ?)
-      and not exists (select 1 from cloud_promo_redemptions where user_id = ?)
+    insert into cloud_referrals (friend_user_id, referrer_user_id, entered_at, state, same_network)
+    select ?1, ?2, ?3, 'pending', ?4
+    where not ${DELETION_RECORDED_SQL} and ?2 = (${INVITE_OWNER_SQL})
+      and not exists (select 1 from cloud_referrals where friend_user_id = ?2 and referrer_user_id = ?1)
+      and not exists (select 1 from cloud_promo_redemptions where user_id = ?1)
     on conflict (friend_user_id) do nothing
-  `).bind(userId, owner.user_id, ctx.now, owner.user_id, userId, userId).run();
+  `).bind(userId, owner.user_id, ctx.now, networkShared ? 1 : 0, code).run();
   if ((inserted.meta.changes ?? 0) !== 1) {
+    if (await deletionRecorded(env, userId)) return accountDeleted();
+    if (!await env.DB.prepare(INVITE_OWNER_SQL).bind(code).first()) return refused(env, userId, "unknown_code", ctx);
     const racedPromo = await readPromoUse(env, userId);
     if (racedPromo) return refused(env, userId, "code_used", ctx, promoUsedMessage(racedPromo.code));
     const mutual = await env.DB.prepare("select 1 as mutual from cloud_referrals where friend_user_id = ? and referrer_user_id = ?").bind(owner.user_id, userId).first();
@@ -253,8 +257,9 @@ async function redeem(request: Request, env: CloudEnv, userId: string, ctx: Ctx)
   // A friend whose first cloud chat already ran is rewarded now.
   const ranCloudChat = await env.DB.prepare("select 1 as ran from cloud_chat_copies where user_id = ? limit 1").bind(userId).first();
   const rewarded = ranCloudChat ? (await rewardReferralIfDue(env, userId, ctx)) === "rewarded" : false;
-  const result: CloudInviteRedeemResult = { result: "accepted", rewarded, referral: await referralSummary(env, await loadAccount(env, userId, ctx.now), ctx.now) };
-  return json(result);
+  const referral = await referralSummary(env, await loadAccount(env, userId, ctx.now), ctx.now);
+  if (!referral) return accountDeleted();
+  return json({ result: "accepted", rewarded, referral } satisfies CloudInviteRedeemResult);
 }
 
 /** Abuse-shaped: three or more friends seen on one computer this friend was seen on. */
@@ -269,6 +274,30 @@ async function reportManyFriendsOnOneComputer(env: CloudEnv, friendId: string): 
   }
 }
 
+/** True when friend and referrer share a recorded sign-up IP or recent unverified/free network prefix. */
+async function shareNetwork(env: CloudEnv, friendId: string, referrerId: string): Promise<boolean> {
+  const row = await env.DB.prepare(`
+    select (
+      exists (
+        select 1 from cloud_signup_ips f
+        join cloud_signup_ips r on r.ip_hash = f.ip_hash
+        where f.user_id = ?1 and r.user_id = ?2
+      )
+      or exists (
+        select 1 from cloud_unverified_ip_accounts f
+        join cloud_unverified_ip_accounts r on r.ip_prefix_hash = f.ip_prefix_hash
+        where f.user_id = ?1 and r.user_id = ?2
+      )
+      or exists (
+        select 1 from cloud_free_ip_accounts f
+        join cloud_free_ip_accounts r on r.ip_prefix_hash = f.ip_prefix_hash
+        where f.user_id = ?1 and r.user_id = ?2
+      )
+    ) as shared
+  `).bind(friendId, referrerId).first<{ shared: number }>();
+  return row?.shared === 1;
+}
+
 /* ---- Reward ---- */
 
 export type ReferralRewardOutcome = "none" | "rewarded" | "refused";
@@ -280,18 +309,33 @@ export type ReferralRewardOutcome = "none" | "rewarded" | "refused";
  * saved cloud chat parts (each save asks, so a failed reward is retried) and at the redeem.
  */
 export async function rewardReferralIfDue(env: CloudEnv, friendId: string, ctx: Ctx): Promise<ReferralRewardOutcome> {
-  const referral = await env.DB.prepare("select referrer_user_id from cloud_referrals where friend_user_id = ? and state = 'pending'")
-    .bind(friendId).first<{ referrer_user_id: string }>();
+  const referral = await env.DB.prepare("select referrer_user_id, same_network from cloud_referrals where friend_user_id = ? and state = 'pending'")
+    .bind(friendId).first<{ referrer_user_id: string; same_network: number }>();
   if (!referral) return "none";
   const referrerId = referral.referrer_user_id;
   // A deleted referrer's rows are re-keyed (`accountDeletion.ts`): the friend is still paid, the referrer isn't.
   const referrerGone = referrerId.startsWith(CLOUD_DELETED_ACCOUNT_PREFIX);
-  const [friend] = await Promise.all([loadAccount(env, friendId, ctx.now), referrerGone ? null : loadAccount(env, referrerId, ctx.now)]);
+  const [friend, referrer] = await Promise.all([loadAccount(env, friendId, ctx.now), referrerGone ? null : loadAccount(env, referrerId, ctx.now)]);
+  // Burst-held or GitHub-held Free accounts keep the referral pending until verified (or upgraded).
+  if (accountRules(friend) === "free" && friend.free_github_hold != null) return "none";
   const shared = await env.DB.prepare(`
     select 1 as shared from cloud_account_computers f
     join cloud_account_computers r on r.computer_hash = f.computer_hash
     where f.user_id = ? and r.user_id = ? limit 1
   `).bind(friendId, referrerId).first();
+  if (!shared && !referrerGone && await isUnverifiedFreeAccount(env, friend)) {
+    let sameNetwork = referral.same_network === 1;
+    if (!sameNetwork && await shareNetwork(env, friendId, referrerId)) {
+      sameNetwork = true;
+      await env.DB.prepare("update cloud_referrals set same_network = 1 where friend_user_id = ? and state = 'pending'")
+        .bind(friendId).run();
+    }
+    // Unverified friends sharing the referrer's network wait durably in `pending` (surviving 7-day
+    // signup IP pruning) until they verify GitHub, add a card, or upgrade.
+    if (sameNetwork) return "none";
+  }
+  const referrerHeld = referrer != null && accountRules(referrer) === "free" && referrer.free_github_hold != null;
+  const skipReferrerGrant = referrerGone || referrerHeld;
   const refusal = friend.free_refused_at != null ? "friend_computer_used" : shared ? "same_computer" : null;
   if (refusal) {
     const result = await env.DB.prepare("update cloud_referrals set state = 'refused', reason = ?, decided_at = ? where friend_user_id = ? and state = 'pending'")
@@ -314,12 +358,13 @@ export async function rewardReferralIfDue(env: CloudEnv, friendId: string, ctx: 
       on conflict (user_id, reason, reference) do nothing
     `).bind(friendId, CLOUD_REFERRAL_REWARD_MILLI, friendId, ctx.now, friendId, token),
     // The cap is counted inside this statement, in this transaction: two rewards at once can't both be the 10th.
+    // A deleted or burst-held Free referrer receives no grant while the eligible friend still keeps theirs.
     env.DB.prepare(`
       insert into cloud_earned_hours (user_id, milli, reason, reference, created_at)
       select ?, ?, '${CLOUD_REFERRAL_REFERRER_REASON}', ?, ? where ${mine} and ? = 0
         and (select count(*) from cloud_earned_hours where user_id = ? and reason = '${CLOUD_REFERRAL_REFERRER_REASON}') < ?
       on conflict (user_id, reason, reference) do nothing
-    `).bind(referrerId, CLOUD_REFERRAL_REWARD_MILLI, friendId, ctx.now, friendId, token, referrerGone ? 1 : 0, referrerId, CLOUD_REFERRAL_REWARD_LIMIT),
+    `).bind(referrerId, CLOUD_REFERRAL_REWARD_MILLI, friendId, ctx.now, friendId, token, skipReferrerGrant ? 1 : 0, referrerId, CLOUD_REFERRAL_REWARD_LIMIT),
     env.DB.prepare(`
       update cloud_referrals set referrer_rewarded = exists (
         select 1 from cloud_earned_hours where user_id = ? and reason = '${CLOUD_REFERRAL_REFERRER_REASON}' and reference = ?
@@ -373,10 +418,12 @@ export async function rewardAfterCloudChat(env: CloudEnv, userId: string, now: n
 export async function routeReferrals(request: Request, path: string, env: CloudEnv, userId: string, ctx: Ctx): Promise<Response | null> {
   if (path === CLOUD_PATHS.referrals) {
     if (request.method !== "GET") return fail("not_found", "DAEX Cloud has no such route.", 404);
-    return json(await referralSummary(env, await loadAccount(env, userId, ctx.now), ctx.now));
+    const referral = await referralSummary(env, await loadAccount(env, userId, ctx.now), ctx.now);
+    return referral ? json(referral) : accountDeleted();
   }
   if (path === CLOUD_PATHS.referralsRedeem) {
     if (request.method !== "POST") return fail("not_found", "DAEX Cloud has no such route.", 404);
+    if (await deletionRecorded(env, userId)) return accountDeleted();
     return redeem(request, env, userId, ctx);
   }
   return null;
@@ -428,7 +475,7 @@ export async function handleInviteLookup(request: Request, env: CloudEnv): Promi
     return answer(200, { firstName: null, promo: { ...promo, credits } } satisfies CloudInviteLookup);
   }
   const code = entered?.code ?? null;
-  const owner = code ? await env.DB.prepare("select user_id from cloud_invite_codes where code = ?").bind(code).first<{ user_id: string }>() : null;
+  const owner = code ? await env.DB.prepare(INVITE_OWNER_SQL).bind(code).first<{ user_id: string }>() : null;
   if (!owner || await isCloudBlocked(env, owner.user_id)) return answer(404, { error: { code: "not_found", message: "That invite isn't valid." } });
   let cached = firstNames.get(owner.user_id);
   if (!cached || now - cached.at > FIRST_NAME_TTL_MS) {

@@ -18,7 +18,9 @@ import {
   type ProjectsScope,
   type WhereScope,
 } from "../../../../shared/whereScope";
+import { isImeComposing } from "../../../lib/imeComposition";
 import { showToast } from "../../app/toast/toastStore";
+import { MCP_CHATS_PICK_UP } from "../mcp/mcpChatsPickUp";
 import { ModernRow } from "../primitives";
 import { WhereScopePicker } from "./WhereScopePicker";
 import { ProjectScopePicker } from "./ProjectScopePicker";
@@ -36,7 +38,7 @@ export function notifyScopeUpdated(): void {
     id: "integration-scope-updated",
     tone: "info",
     title: "Scope updated",
-    message: "Refresh running chats and restart open terminals to use the new access.",
+    message: MCP_CHATS_PICK_UP,
   });
 }
 
@@ -325,7 +327,7 @@ export function IntegrationAccountHeader({
           disabled={disabled || readOnly}
           onChange={(e) => onChangeLabel(e.target.value)}
           onBlur={onCommitLabel}
-          onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); }}
+          onKeyDown={(e) => { if (e.key === "Enter" && !isImeComposing(e)) e.currentTarget.blur(); }}
         />
         {!readOnly ? <PencilSimple size={12} aria-hidden /> : null}
       </label>

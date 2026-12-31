@@ -6728,7 +6728,19 @@ func eventCard(
         switch held {
         case .modelDayOver: body = "Resets at \(workAdeFreeResetTime(workAdeFreeNextReset(after: date)))."
         case .consent: body = "Ads pay for \(Brand.name) Free Models. Turn ads on to resend this message, or switch models."
-        default: body = workAdeFreeLocalReset(cloudPhoneWords(message) ?? held.title, at: date)
+        case .noCards:
+          body = "Ads pay for these models, and none was asked for during a long stretch of work. Send a message with this chat on screen to bring them back."
+        case .locked:
+          let cleaned = cloudPhoneWords(message)
+          let vague = cleaned?.range(of: "Check your account in (ADE|DAEX) for details", options: [.regularExpression, .caseInsensitive]) != nil
+          body = (!vague ? cleaned : nil)
+            ?? "Connect a GitHub account at least 30 days old to unlock \(Brand.name) Free Models, or unlock in \(Brand.name) on a computer."
+        case .tooLarge:
+          body = cloudPhoneWords(message) ?? "Compact it, start a new chat, or switch to another model."
+        case .other:
+          body = cloudPhoneWords(message) ?? "Try again in a moment, or switch to another model."
+        default:
+          body = workAdeFreeLocalReset(cloudPhoneWords(message) ?? held.title, at: date)
         }
         var card = WorkEventCardModel(
           id: envelope.id,
@@ -6744,9 +6756,9 @@ func eventCard(
           nextAction: nil
         )
         card.offersModelSwitch = true
-        card.offersGitHubConnect = held == .connectGitHub
+        card.offersGitHubConnect = held == .connectGitHub || held == .networkLimit || held == .locked
         card.freeModelRefusal = held
-        card.errorCategory = held == .planRequired || held == .consent ? "configuration" : "rate_limit"
+        card.errorCategory = held == .planRequired || held == .consent || held == .locked || held == .tooLarge || held == .other ? "configuration" : "rate_limit"
         return card
       }
       // Title, next action and the technical fold are already resolved on the

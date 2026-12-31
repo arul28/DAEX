@@ -1,8 +1,9 @@
 import * as Sentry from "@sentry/cloudflare";
 import { authenticate, type CallerTokenEnv, type CallerTokenFailureReason } from "./callerToken";
 import { captureJevBonus, type CloudWaitUntil } from "./cloud/analytics";
+import { isCloudBlocked } from "./cloud/blocks";
 import type { CloudPlanId } from "./cloud/contract";
-import { isCompAccount, limitsPlanIdOf, type AccountRow } from "./cloud/store";
+import { isCompAccount, limitsPlanIdOf, takeRequest, type AccountRow } from "./cloud/store";
 import { JEV_IMAGES_HEADER, readJevBonusRequest } from "./jevBonusRequest";
 import { logJevBonusRequest } from "./logging";
 import { refuseSignedOutMachine } from "./machineGrants";
@@ -135,6 +136,8 @@ async function refund(env: JevBonusEnv, day: string, row: string, amount = 1): P
 type JevBonusReason =
   | CallerTokenFailureReason
   | "machine_signed_out"
+  | "account_blocked"
+  | "rate_limited"
   | "method_not_allowed"
   | "not_configured"
   | "too_large"
@@ -254,8 +257,22 @@ export async function handleJevBonusRequest(
   caller = authentication.userId;
   const signedOut = await refuseSignedOutMachine(request, authentication.userId, env);
   if (signedOut) return finish(signedOut, "machine_signed_out");
+  try {
+    if (await isCloudBlocked(env, authentication.userId)) {
+      return finish(json({ error: "account_blocked" }, 403), "account_blocked");
+    }
+  } catch {
+    return finish(json({ error: JEV_BONUS_ERRORS.unavailable }, 503), "budget_unavailable");
+  }
   const key = env.JEV_API_KEY?.trim();
   if (!key) return finish(json({ error: JEV_BONUS_ERRORS.unavailable }, 503), "not_configured");
+  try {
+    if (!await takeRequest(env, authentication.userId, "jev_bonus", nowMs)) {
+      return finish(json({ error: JEV_BONUS_ERRORS.exhausted }, 429, { "retry-after": "60" }), "rate_limited");
+    }
+  } catch {
+    return finish(json({ error: JEV_BONUS_ERRORS.unavailable }, 503), "budget_unavailable");
+  }
 
   const read = await readJevBonusRequest(request, env.JEV_BONUS_MAX_IMAGE_BODY_BYTES);
   mode = read.mode;

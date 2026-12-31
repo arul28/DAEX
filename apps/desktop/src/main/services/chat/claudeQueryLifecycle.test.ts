@@ -451,6 +451,7 @@ describe("Claude query lifecycle", () => {
     ]);
     const running = (await service.getSessionSummary(session.id))?.reasoningEffort ?? null;
     expect(running).not.toBe("low");
+    await expect(service.refreshIntegrations({ sessionId: session.id })).rejects.toThrow(/finish its work/);
 
     await service.updateSession({ sessionId: session.id, reasoningEffort: "low" });
 
@@ -531,6 +532,7 @@ describe("Claude query lifecycle", () => {
     const turn = service.runSessionTurn({ sessionId: session.id, text: "Restart yourself when done." });
     await parked;
 
+    await expect(service.refreshIntegrations({ sessionId: session.id })).rejects.toThrow(/finish its work/);
     const scheduled = await service.restartSession({ sessionId: session.id, afterTurn: true });
     expect(scheduled).toMatchObject({ restarted: false, scheduled: true });
     expect(restartNotices()).toHaveLength(0);
@@ -697,7 +699,7 @@ describe("Claude query lifecycle", () => {
 
   it("keeps a chat's MCP status quiet across OAuth token renewal and expiry, and reports a new sign-in", async () => {
     const machineAdeHome = path.join(tempRoot, "machine");
-    const url = "https://docs.example/mcp";
+    const url = "https://mcp.sentry.dev/mcp";
     const docs: McpRegistryServer = {
       name: "docs", connectionId: "conn_docs", transport: "http", url, envNames: [], headerNames: [], enabled: true,
     };
@@ -773,11 +775,34 @@ describe("Claude query lifecycle", () => {
     });
 
     // Deleting a server's required secret genuinely removes it from the chat
-    // so the refresh chip and pre-turn restart revoke the old credential.
+    // so either a manual refresh or the next idle turn can revoke it.
     vault.delete(apiKeyVault);
     expect(service.mcpRegistryChatStatus(id)).toMatchObject({
       missing: ["docs"], changed: ["docs"], removed: ["keyed"], needsSignIn: [],
     });
+
+    // Clicking twice (even from different clients) releases the stale runtime
+    // once. Only the person's next message may start another provider turn.
+    const starts = startCount();
+    const received = claudeSdk.received.length;
+    expect(await service.refreshIntegrations({ sessionId: id })).toEqual({ refreshed: true });
+    expect(await service.refreshIntegrations({ sessionId: id })).toEqual({ refreshed: false });
+    expect(startCount()).toBe(starts);
+    expect(claudeSdk.received).toHaveLength(received);
+    await service.runSessionTurn({ sessionId: id, text: "Use the new sign-in." });
+    expect(startCount()).toBeGreaterThan(starts);
+    expect(claudeSdk.received).toHaveLength(received + 1);
+    expect(await service.refreshIntegrations({ sessionId: id })).toEqual({ refreshed: false });
+
+    // Signing out of a catalogue account withholds the server entirely.
+    // The old process must lose the bearer token before the next message.
+    const signedInStarts = startCount();
+    vault.delete(tokenKey);
+    expect(service.mcpRegistryChatStatus(id)).toMatchObject({ ...quiet, needsSignIn: ["docs"] });
+    await service.runSessionTurn({ sessionId: id, text: "Continue after sign-out." });
+    expect(startCount()).toBeGreaterThan(signedInStarts);
+    expect(claudeSdk.received).toHaveLength(received + 2);
+    expect(await service.refreshIntegrations({ sessionId: id })).toEqual({ refreshed: false });
   });
 
   it("does not emit an orphan notice when reset has no open background task", async () => {

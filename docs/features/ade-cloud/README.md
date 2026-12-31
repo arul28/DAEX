@@ -2052,14 +2052,25 @@ the inference keys and handles consent and country checks
   `retry-after`, the seconds to the next minute, which OpenCode waits out; the
   desktop's retry row shows the server's sentence and the wait), the size and
   the model; for a call only DAEX's own key can take, the account's run of
-  turns with no ad and its network's limit without GitHub (both below, a 403);
+  turns with no ad (`noAdsHere`, a 403); for any Free Model, its network's
+  limit without GitHub (`unverifiedLimit`, a 403 `free_models_connect_github`),
+  and under sustained zero-fill (`no_fill_streak >= 25`) a 200-call daily cap
+  on Gravity-hosted models (`free_models_no_ads`);
   the account's daily bar (below, a 403); then the limits of the upstream that
   takes it: at Gravity 550 a minute for every account together (a 429 as
-  above), on DAEX's key the two limits on DAEX's money (below). The alias becomes Gravity's
-  model id, `n` and audio go, the output limit is held to 1-65,536, and the
-  server adds `session_id` (the chat's ad session, the same hash the ads
-  send), `email_hash`, `user_ip` (the viewer's address, never the chat
-  machine's) and `stream_options.include_usage`. The stream passes through;
+  above), on DAEX's key the two limits on DAEX's money (below). Empty or
+  missing `messages` return 400 locally; `gravityBody` forwards an explicit
+  OpenAI-compatible allowlist (dropping unknown fields, empty or non-function
+  `tools`, orphaned `tool_choice` and `parallel_tool_calls`, and deduplicating
+  `max_tokens` vs `max_completion_tokens`), holds the output limit to 1-65,536,
+  replaces the alias with Gravity's model id, adds `session_id` (the chat's ad
+  session, the same hash the ads send), `email_hash`, `user_ip` (the viewer's
+  address, never the chat machine's) and `stream_options.include_usage`, and
+  returns `context_length_exceeded` locally when estimated text input exceeds
+  twice the model's context window. Upstream 400/422 responses emit a
+  privacy-safe `cloud.free_models.upstream_invalid_request` structured log
+  (bucketed size/tokens, counts, model alias, closed reason class; never prompt
+  text). The stream passes through;
   its usage chunk is added to `cloud_free_model_chats`.
 - **Verification holds**. See [Free access without GitHub](#free-access-without-github)
   and `freeModelsHoldOf` in `freePlanGithub.ts`. While `free_github_gate` is
@@ -2146,10 +2157,21 @@ the inference keys and handles consent and country checks
   account, sets the count back to 0, so a person who gets ads now and then, on
   a VPN or not, never comes near the line. Gravity failing to answer, or a
   limit or rule of DAEX's, counts nothing. At 10 (`NO_FILL_PAUSE_STREAK`)
-  those calls answer 403 `free_models_no_ads` until a real ad comes; a day of
-  quiet doesn't end it. The models Gravity hosts, OpenCode Zen and the
-  person's own providers go on, and the app asks for an ad with the refused
-  turn too, so the first one served brings the models back.
+  own-key calls answer 403 `free_models_no_ads` until a real ad comes (a day of
+  quiet doesn't end it), further `no_fill` or daily-limit refusals stop
+  resetting the no-cards meter (only a real filled ad or Gravity outage resets
+  it; reaching the meter's 200/400-call thresholds under `noAdsHere` with a
+  prior `card_at` reports `free_models_no_ads` instead of the misleading
+  `free_models_no_cards`), background prefetches and `askFreeModelCoverage`
+  stop, and an atomic `free_models_no_fill_probe` 1/min burst gate activates.
+  Past 10, Gravity ad requests also enter a progressive per-account cooldown
+  (5 min at 11-19, 15 min at 20+, counted under `fm_ad_suppressed`; reply-end
+  asks after a sent `no_fill_send` still record Pricing v3 proofs without
+  resetting the meter), and unverified accounts on a network at its hard limit
+  (`isUnverifiedNetworkFull`) are also suppressed from calling Gravity Ads. At
+  25 (`GRAVITY_NO_FILL_PAUSE_STREAK`) even Gravity-hosted models move from
+  2,900/day to 200/day (`GRAVITY_ZERO_FILL_DAILY_CALLS`), returning 403
+  `free_models_no_ads` until a real ad arrives on a recovery probe.
 - **Refusal events**: every call refused with a 403, 424 or 429 is also one
   `ade_free_models_refused` PostHog event (`captureFreeModelsRefusal` in
   `cloud/analytics.ts`, after the answer) with the closed `code`
@@ -2598,9 +2620,15 @@ behind each new proof or meter reset.
 `free_github_gate` is the safety switch (`on` or `open`; default in code is
 `on`, production runs `open`). With `open`, a Free account needs only a DAEX
 account — no GitHub and no card — for cloud computers of every size, Cloud
-Macs, cloud iPhones, DAEX-hosted projects, automations, DAEX Free Models,
-no-Mac install links (cloud unsigned `.ipa` builds) and cloud TestFlight
-releases. Clients suppress the `no_github` prompt.
+Macs, live cloud iPhones, DAEX-hosted projects, automations, and DAEX Free
+Models. Zero-credit cloud device builds (no-Mac install links / `build.unsigned_ipa`
+and cloud TestFlight releases / `build.release`) require a verified 30+
+day GitHub account, a card on file, or a grandfathered `free_github_exempt`
+exemption on Free (`403 github_required`), even when
+`free_github_gate` is `open`. Clients suppress the `no_github` prompt while
+`freeGithubGate` is `open`, except for accounts individually burst-held with
+`free_github_hold = 'no_github'`, which receive `freeGithubGate: "on"` so
+shipped Desktop/Web/iOS clients immediately surface the Connect GitHub UI.
 
 - **Too-new GitHub = no GitHub.** While `free_github_gate` is `open`, a GitHub
   account younger than 30 days (App-grant or Clerk sign-in) and a Clerk GitHub
@@ -2643,15 +2671,19 @@ releases. Clients suppress the `no_github` prompt.
   (`node scripts/cloud-owner.mjs set free_github_gate open` writes the same
   switch.)
 
-The limiter groups requests by keyed hash of IPv4 address or IPv6 /64.
+The limiter groups requests by keyed hash of IPv4 address or IPv6 /64 (or IPv6
+/48 on pure VPS/datacenter ASNs so rotating across /64 subnets inside one VPS
+allocation shares one bucket; `cloud_free_ip_accounts` / `blockIp` restricts
+/48 grouping to routed-`/48` budget VPS ASNs so multi-tenant cloud regions stay
+/64 for verified/paid users).
 If more than three unverified accounts use a network in seven days, each
 can create only one Small computer, and each has the $0.50 daily bar below. A
 backstop trip does both to every such account for 24 hours. At 20 accounts in
-24 hours, the server refuses new hosted projects, new computers, cloud iPhones,
-automations, cloud device builds and calls on DAEX's own model key. A network
-also gets at most 10 cloud creation requests (computers, iPhones, automations
-and cloud device build starts), 15 hosted project creation requests and 1,500
-model calls per hour, all its unverified accounts together.
+24 hours (4 on datacenter ASNs), the server refuses new hosted projects, new
+computers, cloud iPhones, automations, and calls on DAEX's own model key. A
+network also gets at most 10 cloud creation requests (computers, iPhones,
+simulator builds, and automations), 15 hosted project creation requests and
+1,500 model calls per hour, all its unverified accounts together.
 
 On DAEX Free Models an unverified Free account may use $0.50 a UTC day of
 DAEX's own key (including Muse, MiniMax, Luna and Haiku), regardless of ads.

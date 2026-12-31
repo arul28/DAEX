@@ -147,6 +147,7 @@ export async function handleClientMinimumRequest(request: Request, env: ClientMi
   }
 
   const hasAuthHeader = Boolean(request.headers.get("authorization"));
+  let authenticated = false;
   let ringName = DEFAULT_RING_NAME;
   let ringReadFailed = false;
   if (
@@ -168,9 +169,11 @@ export async function handleClientMinimumRequest(request: Request, env: ClientMi
       try {
         const signedOut = await refuseSignedOutMachine(request, caller.userId, { DB: env.DB });
         if (!signedOut) {
+          authenticated = true;
           ringName = await getAccountRing(env.DB, caller.userId, DEFAULT_APP_ID);
         }
       } catch (error) {
+        authenticated = true;
         ringReadFailed = true;
         reportCloudFailure("client_minimum.ring_read_failed", {
           message: error instanceof Error ? error.message : String(error),
@@ -179,8 +182,10 @@ export async function handleClientMinimumRequest(request: Request, env: ClientMi
     }
   }
 
-  // Authenticated requests never touch the shared module-level isolate cache.
-  const value = await readRawMinimum(env, now, hasAuthHeader);
+  // Only verified authenticated callers bypass the shared isolate cache so
+  // unauthenticated requests with bogus Authorization headers cannot force
+  // repeated D1 reads.
+  const value = await readRawMinimum(env, now, authenticated);
   if (ringReadFailed) {
     // Do not treat a failed ring lookup as a confirmed `default` assignment:
     // fail open so a private-ring user pinned below default is never blocked.
@@ -217,7 +222,7 @@ export async function handleClientMinimumRequest(request: Request, env: ClientMi
     headers: {
       ...CORS_HEADERS,
       "content-type": "application/json; charset=utf-8",
-      "cache-control": hasAuthHeader ? "private, no-store" : "no-store",
+      "cache-control": authenticated ? "private, no-store" : "no-store",
       vary: "Authorization",
     },
   });

@@ -40,6 +40,7 @@ import type { IntegrationScopesState } from "../integrations/useIntegrationScope
 import { McpProjectExceptions, useMcpAccountChoice } from "./McpConnectionAccess";
 import { mcpDestinationChanged, mcpDestinationEditError, type McpAccountChoice } from "../../../../shared/mcpRegistration";
 import type { McpSettingsIndex } from "./mcpProjectSettings";
+import { mcpLocalAddressHint } from "./mcpChatsPickUp";
 import { McpSecretWarnings } from "./McpSecretWarnings";
 import type { McpSecretValue } from "./useMcpRegistry";
 import { captureProblem } from "../../../../shared/sentry/capture";
@@ -436,11 +437,8 @@ export function McpServerDialog({
       .map((field) => ({ ...field, name: field.name.trim() }))
       .filter((field) => field.name.length > 0);
 
-    if (confirmRequired) {
-      setSubmitError(needsDestinationApproval ? "Review where the saved values will be sent."
-        : "Review the other connection before adding this account.");
-      return;
-    }
+    // The footer already says which choice is missing.
+    if (confirmRequired) return;
     const editingMetadata = preserveEditingMetadata(editing);
     const includeWhere = !isEditing && where.mode !== "everywhere";
     const includeProjects = !isEditing && (projects.mode !== "all" || projects.personalChats === false);
@@ -553,7 +551,11 @@ export function McpServerDialog({
 
   const footerValidationHint = isJsonMode
     ? (jsonAttempted ? jsonProblem : null)
-    : editProblem ?? (submitAttempted && firstFormProblem ? firstFormProblem.message : null);
+    : editProblem
+      ?? (submitAttempted && firstFormProblem ? firstFormProblem.message : null)
+      ?? (firstFormProblem || !confirmRequired ? null
+        : needsDestinationApproval ? "Confirm above where the saved values go."
+          : "Choose above how to use this account with your other accounts.");
 
   const primaryActionLabel = isJsonMode
     ? (parsedServers.length > 1 && selectedSnippetIndex !== null ? "Use selected" : "Fill form")
@@ -819,7 +821,7 @@ export function McpServerDialog({
                       </div>
                     ) : (
                       <p id={`${commandId}-hint`} className="ade-mcp-dlg-hint">
-                        A program this computer starts, like <code>npx</code> or <code>uvx</code>.
+                        A program each selected computer needs, like <code>npx</code> or <code>uvx</code>.
                       </p>
                     )}
                   </div>
@@ -872,8 +874,8 @@ export function McpServerDialog({
                     <p id={`${urlId}-error`} className="ade-mcp-dlg-field-error" role="alert">{urlError}</p>
                   ) : (
                     <p id={`${urlId}-hint`} className="ade-mcp-dlg-hint">
-                      {editing ? "Changing the URL may require you to sign in again."
-                        : "If this server needs a browser sign-in, you can sign in after adding it."}
+                      {mcpLocalAddressHint(form.url) ?? (editing ? "Changing the URL may require you to sign in again."
+                        : "If this server needs a browser sign-in, you can sign in after adding it.")}
                     </p>
                   )}
                   <McpSecretWarnings server={{ transport: form.urlTransport, url: form.url }} where="url" />

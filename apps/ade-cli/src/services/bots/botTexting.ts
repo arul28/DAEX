@@ -28,7 +28,7 @@ import fs from "node:fs";
 import { CLOUD_SCOUT_TEXT_CHOICES, CLOUD_SCOUT_TEXT_FILE_MAX_BYTES, CLOUD_SCOUT_TEXTS_PER_DAY, type CloudScoutTextEvent, type CloudScoutTextSend } from "../../../../account-directory/src/cloud/contract";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 import { stageAttachmentBytes } from "../../../../desktop/src/shared/chatAttachmentStagingFs";
-import { isDroppedSteerDeliveryState, isParentVisibleTranscriptEnvelope, steerReachedModel } from "../../../../desktop/src/shared/chatTranscript";
+import { assistantRefreshOffer, isDroppedSteerDeliveryState, isParentVisibleTranscriptEnvelope, steerReachedModel } from "../../../../desktop/src/shared/chatTranscript";
 import { CloudApiError, type CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
 import { parseCodexShellSlashCommand, parseCodexUserShellDraft } from "../../../../desktop/src/shared/codexComposerCommands";
 import { buildDeeplink } from "../../../../desktop/src/shared/deeplinks";
@@ -407,7 +407,9 @@ export function createBotTexting(deps: BotTextingDeps) {
   }
 
   const reply = (botId: BotId, markdown: string, key: string): void => {
-    textBubbles(markdown, linkOf(botId)).forEach((text, index) => void say(botId, text, `${key}:${index}`));
+    // Text messages have no action renderer. Leave explicit sendFromScout text alone.
+    const visible = assistantRefreshOffer(markdown).text;
+    textBubbles(visible, linkOf(botId)).forEach((text, index) => void say(botId, text, `${key}:${index}`));
   };
 
   const stopTyping = (): void => {

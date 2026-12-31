@@ -1,7 +1,7 @@
 import type { AdeFreeModel } from "../../../desktop/src/shared/adeFreeModels";
 import type { CloudWaitUntil } from "./analytics";
 import { sendOwnerAlert } from "./blocks";
-import { barReportLine, holdAllowance, isHold, parkHold, releaseHold, settleHold, takeParkedHolds, usdMicros, type AllowanceHold, type HoldCost, type HoldRefusal } from "./freeModelsBar";
+import { barReportLine, forfeitHold, holdAllowance, isHold, parkHold, releaseHold, settleHold, takeParkedHolds, usdMicros, type AllowanceHold, type HoldCost, type HoldRefusal } from "./freeModelsBar";
 import { ALL, type GravityEnv } from "./gravity";
 import { utcDay } from "./plans";
 import { fallbackMode } from "./sponsoredSwitch";
@@ -9,7 +9,7 @@ export { fallbackMode };
 import { CLOUD_SETTINGS, readCloudSettings, type CloudSettings } from "./settings";
 import { countInSettings, logCloud, readTimeSetting, reportCloudFailure, reportOutage, writeSetting } from "./store";
 import { fallbackAnswerReader, readRefusal, relayHeaders, relayPlain, tokenCount, watchedStream, type UpstreamRefusal } from "./freeModelsStream";
-import { BYTES_PER_TOKEN, estimatedInputTokens, imagesOnly, maxInputTokens, textOnly, withAttachmentNotes } from "./freeModelsContent";
+import { attachmentSize, BYTES_PER_TOKEN, estimatedInputTokens, IMAGE_TOKENS, imagesOnly, maxInputTokens, textOnly, withAttachmentNotes } from "./freeModelsContent";
 
 /**
  * DAEX Free Models on DAEX's own key: OpenRouter's OpenAI-compatible API
@@ -181,6 +181,9 @@ const highestMicros = (prices: FallbackPrices, inputTokens: number, outputTokens
   return Math.ceil(inputTokens * prices.prompt * cacheWrite * (long ? longPrompt : 1) + outputTokens * prices.completion * (long ? longCompletion : 1));
 };
 
+/** Conservative per-image token estimate applied only to concurrent (`most`) holds so parallel image bursts cannot overshoot the account bar. */
+const CONCURRENT_IMAGE_TOKENS = 8_000;
+
 /**
  * What a call may cost, in micros, held before it goes: its text at
  * `BYTES_PER_TOKEN` and its images, at the price ceiling with nothing cached,
@@ -191,11 +194,18 @@ const highestMicros = (prices: FallbackPrices, inputTokens: number, outputTokens
  * bill for the call can pass, for the day of every account together: every
  * byte a token, every image the largest, at the highest price its size can get.
  */
-function estimateMicros(prices: FallbackPrices, sent: { inputTokens: number; maxInputTokens: number; maxTokens: number }): HoldCost {
-  const withAnswer = (tokens: number) => Math.ceil(sent.inputTokens * prices.prompt + tokens * prices.completion);
+function estimateMicros(prices: FallbackPrices, sent: { inputTokens: number; maxInputTokens: number; maxTokens: number; imageCount: number }): HoldCost {
+  const { longOver, longPrompt, longCompletion } = prices.extra ?? { longOver: Infinity, longPrompt: 1, longCompletion: 1 };
+  const usualInput = Math.min(MAX_CONTEXT_TOKENS, sent.inputTokens);
+  const longUsual = usualInput > longOver;
+  const usual = Math.ceil(
+    usualInput * prices.prompt * (longUsual ? longPrompt : 1)
+    + Math.min(sent.maxTokens, USUAL_ANSWER_TOKENS) * prices.completion * (longUsual ? longCompletion : 1),
+  );
+  const concurrentInput = Math.min(MAX_CONTEXT_TOKENS, sent.inputTokens + sent.imageCount * (CONCURRENT_IMAGE_TOKENS - IMAGE_TOKENS));
   return {
-    usual: withAnswer(Math.min(sent.maxTokens, USUAL_ANSWER_TOKENS)),
-    most: withAnswer(sent.maxTokens),
+    usual,
+    most: highestMicros(prices, concurrentInput, sent.maxTokens),
     // Compaction checks the estimate. The fleet must cover input that tokenizes above it.
     ceiling: highestMicros(prices, Math.min(sent.maxInputTokens, MAX_CONTEXT_TOKENS), sent.maxTokens),
   };
@@ -270,6 +280,9 @@ async function alertSpend(env: GravityEnv, day: string, micros: number, warnMicr
     subject: `DAEX Free Models: DAEX's own key spent ${dollars(warnMicros)} today`,
     reason: `Every account together passed the amount set in \`free_models_fallback_daily_usd\`. Nobody is stopped yet: calls on DAEX's own key stop for the day at ${dollars(hardMicros)} (\`free_models_fallback_hard_daily_usd\`). Check the OpenRouter balance.`,
     counts: { Day: day, Spent: dollars(micros), "Warn at": dollars(warnMicros), "Stops at": dollars(hardMicros) },
+    step: "fallback_spend_warn",
+    safetyExtra: { spendMicros: micros, operation: "free_models" },
+    sentryTags: { surface: "free_models", alert: "fallback_spend_warn" },
   }, now, waitUntil);
 }
 
@@ -289,6 +302,9 @@ async function alertHardCap(env: GravityEnv, settings: CloudSettings, now: numbe
       Limit: dollars(cap),
       ...(higher.length ? { "Raise it": `node apps/account-directory/scripts/cloud-owner.mjs settings free_models_fallback_hard_daily_usd <${higher.join("|")}>` } : {}),
     },
+    step: "fallback_hard_cap",
+    safetyExtra: { spendMicros: cap, operation: "free_models" },
+    sentryTags: { surface: "free_models", alert: "fallback_hard_cap" },
   }, now, waitUntil);
 }
 
@@ -334,7 +350,7 @@ function fallbackRequest(
   model: AdeFreeModel,
   prices: FallbackPrices,
   how: { only: boolean; attachmentsAsNotes: boolean; images: boolean; sessionId: string },
-): { json: string; inputTokens: number; maxInputTokens: number; stream: boolean; maxTokens: number } | null {
+): { kind: "ok"; json: string; inputTokens: number; maxInputTokens: number; imageCount: number; stream: boolean; maxTokens: number } | { kind: "too_large" } | null {
   const readable = textOnly(body.messages) || (how.images && imagesOnly(body.messages));
   const messages = readable ? body.messages : how.attachmentsAsNotes ? withAttachmentNotes(body.messages, how.images) : null;
   if (!messages) return null;
@@ -357,8 +373,12 @@ function fallbackRequest(
   out.provider = { data_collection: "deny", max_price: { prompt: prices.prompt, completion: prices.completion }, ...(prices.hosts ? { order: prices.hosts } : {}) };
   const json = JSON.stringify(out);
   const bytes = new TextEncoder().encode(json).byteLength;
-  if (bytes > (how.images ? OWN_KEY_MAX_REQUEST_BYTES : FALLBACK_MAX_REQUEST_BYTES)) return null;
-  return { json, inputTokens: estimatedInputTokens(bytes, messages), maxInputTokens: maxInputTokens(bytes, messages), stream, maxTokens };
+  const attached = attachmentSize(messages);
+  // The 8 MB own-key allowance covers base64 screenshots only; non-attachment text always stays within the 1 MB cap.
+  const hasImages = how.images && attached.count > 0;
+  if (bytes > (hasImages ? OWN_KEY_MAX_REQUEST_BYTES : FALLBACK_MAX_REQUEST_BYTES)) return { kind: "too_large" };
+  if (bytes - attached.bytes > FALLBACK_MAX_REQUEST_BYTES) return { kind: "too_large" };
+  return { kind: "ok", json, inputTokens: estimatedInputTokens(bytes, messages, attached), maxInputTokens: maxInputTokens(bytes, messages, attached), imageCount: attached.count, stream, maxTokens };
 }
 
 /** The fallback's chat completions endpoint and headers. */
@@ -502,8 +522,10 @@ export async function callFallback(call: FallbackCall): Promise<FallbackResult> 
     ? fallbackRequest(call.body, model, prices, { only, attachmentsAsNotes: only || call.gravity === "failed", images: only && model.capabilities.vision, sessionId: call.sessionId })
     : null;
   if (!prices || !sent) return null;
-  // Ask OpenCode to compact before reserving funds or contacting the host.
-  if (prices.maxInputTokens != null && sent.inputTokens > prices.maxInputTokens) return { kind: "context_exceeded" };
+  // When no Gravity route exists, oversized requests should tell the client to compact instead of reporting an outage.
+  if (sent.kind === "too_large") return only ? { kind: "context_exceeded" } : null;
+  // Ask OpenCode to compact before reserving funds or contacting the host (and prevent tiny-image arrays from overflowing context).
+  if (sent.inputTokens > (prices.maxInputTokens ?? MAX_CONTEXT_TOKENS)) return { kind: "context_exceeded" };
   const hold = await holdAllowance(env, call.userId, estimateMicros(prices, sent), call.settings, now);
   if (!isHold(hold)) {
     logFallback("no_room", { limit: hold.limit, spent: hold.spent });
@@ -515,13 +537,19 @@ export async function callFallback(call: FallbackCall): Promise<FallbackResult> 
     await call.keep(releaseHold(env, hold));
     return { kind: "answer", response: stopped };
   }
+  if (call.signal?.aborted) {
+    await call.keep(releaseHold(env, hold));
+    return { kind: "cancelled" };
+  }
   let answer: Response;
   try {
     answer = await fallbackFetch(env, sent.json, sent.stream, call.signal);
   } catch (error) {
     // A stream's headers come before its work: one that broke here did nothing, and the hold goes back.
-    // A plain call may have done its work before its answer was lost: the hold stays, and counts as spent.
+    // A plain call may have done its work before its answer was lost: forfeit at full ceiling so the
+    // account's bar bears the same hold as the fleet cap.
     if (sent.stream) await call.keep(releaseHold(env, hold));
+    else await call.keep(forfeitHold(env, hold, now));
     if (call.signal?.aborted) return { kind: "cancelled" };
     reportCloudFailure("cloud.free_models.fallback_unreachable", { message: error instanceof Error ? error.message : "unknown" });
     return null;
@@ -545,11 +573,19 @@ export async function callFallback(call: FallbackCall): Promise<FallbackResult> 
     if (call.gravity !== "untried" && (refused.status === 400 || refused.status === 413 || refused.status === 422)) return { kind: "refused", refusal: refused };
     return null;
   }
+  const generationId = generationIdOf(answer);
   try {
     await call.count();
   } catch (error) {
-    // The upstream already answered: its work is done or under way, so the hold stays, and counts as spent.
+    // The upstream already answered: park if a generation record exists so the minute cron settles to
+    // real cost and releases the ceiling hold; otherwise forfeit at ceiling on the account's bar.
     await answer.body?.cancel().catch(() => undefined);
+    const settleLater = generationId
+      ? parkHold(env, hold, model.alias, generationId, realCostMicros(prices, null, { inputTokens: sent.inputTokens, answerBytes: 0 }), Date.now())
+      : forfeitHold(env, hold, now);
+    await call.keep(settleLater.catch((parkError: unknown) => {
+      reportCloudFailure("cloud.free_models.settle_failed", { message: parkError instanceof Error ? parkError.message : "unknown" });
+    }));
     throw error;
   }
   // A new stretch starts only when none is running: the window counts from its first call, never its last.
@@ -564,7 +600,6 @@ export async function callFallback(call: FallbackCall): Promise<FallbackResult> 
   // The hold becomes the call's real cost, and its tokens count as any call's. An answer that ended without its
   // cost waits for the upstream's record of it. Its usage never rides on the chat's next card: that is Gravity's
   // own calls' usage only.
-  const generationId = generationIdOf(answer);
   const ended = (usage: Record<string, unknown> | null, answerBytes: number) => call.keep((async () => {
     const micros = realCostMicros(prices, usage, { inputTokens: sent.inputTokens, answerBytes });
     await (!usage
@@ -582,9 +617,10 @@ export async function callFallback(call: FallbackCall): Promise<FallbackResult> 
   try {
     text = await answer.text();
   } catch (error) {
-    // The work was done and its answer lost: it waits for the upstream's record, or with none the hold stays, and
-    // counts as spent. The person stopped it, or hears it failed.
+    // The work was done and its answer lost: it waits for the upstream's record, or with none forfeits at
+    // ceiling on the account's bar so it matches the fleet hold. The person stopped it, or hears it failed.
     if (generationId) await ended(null, 0);
+    else await call.keep(forfeitHold(env, hold, now));
     if (call.signal?.aborted) return { kind: "cancelled" };
     reportCloudFailure("cloud.free_models.fallback_body_failed", { message: error instanceof Error ? error.message : "unknown" });
     return { kind: "unavailable" };

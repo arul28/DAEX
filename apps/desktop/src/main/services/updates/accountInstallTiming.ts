@@ -1,4 +1,5 @@
 import { BRAND } from "../../../shared/brand";
+import { withRefusalCode } from "../../../shared/codedError";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import {
   classifyRemoteUpdateTransportFailure,
@@ -65,10 +66,18 @@ export async function saveInstallTimingOnAccount(
   try {
     return await setTrafficCopInstallTiming({ baseUrl, ...auth, installTiming });
   } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    const code = error && typeof error === "object" && typeof (error as { code?: unknown }).code === "string"
+      ? (error as { code: string }).code
+      : null;
     args.logger?.warn("autoUpdate.account_install_timing_failed", {
       installTiming,
-      error: error instanceof Error ? error.message : String(error),
+      error: message,
+      ...(code ? { code } : {}),
     });
+    if (code === "account_blocked" || code === "rate_limited") {
+      throw new AdeExpectedError(withRefusalCode(code, message), "user", { cause: error });
+    }
     reportAccountUpdateChoiceFailure(error, { baseUrl, step: "account_install_timing" });
     throw notSaved(error);
   }
