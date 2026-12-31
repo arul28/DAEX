@@ -334,6 +334,7 @@ function CloudSignInStepBody({
   const bannerMark = brand.logo.kind === "solid" && !brand.bannerArt && !brand.banner.backgroundImage ? brand.logo : null;
   const pageOpened = Boolean(signIn.url && openedUrl === signIn.url);
   const reasonIsInstruction = !signIn.userCode && (signIn.kind === "api_key" || signIn.kind === "desktop");
+  const recoveryReason = !verifying && words.reason && !reasonIsInstruction ? words.reason : null;
   const numbered = Boolean(signIn.userCode) || pastes;
   return (
     <div className={cn("ade-csi pb-1", className)}>
@@ -350,6 +351,9 @@ function CloudSignInStepBody({
           </>
         )}
       >
+        <p role="status" className={recoveryReason ? cn("m-0 leading-snug text-warning", metaClassName) : "sr-only"}>
+          {recoveryReason ?? ""}
+        </p>
         {verifying ? (
           <ol className="ade-csi-steps" data-testid="cloud-sign-in-verifying">
             <SignInStepLine mark={1} done label="Code sent" />
@@ -367,8 +371,8 @@ function CloudSignInStepBody({
           </ol>
         ) : (
           <>
-            {words.reason ? (
-              <p className={cn(reasonIsInstruction ? "ade-icc-reason m-0" : "m-0 leading-snug text-warning", metaClassName)}>
+            {words.reason && reasonIsInstruction ? (
+              <p className={cn("ade-icc-reason m-0", metaClassName)}>
                 {words.reason}
               </p>
             ) : null}
