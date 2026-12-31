@@ -867,9 +867,12 @@ export function createChatScheduledWorkScheduler(
         takeNewerZenLimit(row, sharedRow);
       }
     }
+    // Reading the global pause rebuilds project config. Share it only within this synchronous merge.
+    let globallyPaused: boolean | undefined;
+    const globalPauseForMerge = () => (globallyPaused ??= options.isGlobalPaused());
     for (const row of rows.values()) {
       if (row.status === "scheduled" || row.status === "paused") {
-        row.status = isPausedForEveryone(row) ? "paused" : "scheduled";
+        row.status = isPausedForEveryone(row, globalPauseForMerge) ? "paused" : "scheduled";
       }
     }
     for (const old of oldTerminalRows(rows.values())) rows.delete(old.id);
@@ -918,8 +921,9 @@ export function createChatScheduledWorkScheduler(
     timers.clearTimeout(handle);
   };
 
-  const isPausedForEveryone = (schedule: ChatScheduledWorkRecord): boolean => (
-    schedule.pausedFlag || pausedSessionIds.has(schedule.sessionId) || options.isGlobalPaused()
+  const readGlobalPause = () => options.isGlobalPaused();
+  const isPausedForEveryone = (schedule: ChatScheduledWorkRecord, globalPause = readGlobalPause): boolean => (
+    schedule.pausedFlag || pausedSessionIds.has(schedule.sessionId) || globalPause()
   );
 
   const isEffectivelyPaused = (schedule: ChatScheduledWorkRecord): boolean => (
