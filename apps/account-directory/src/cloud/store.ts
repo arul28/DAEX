@@ -596,6 +596,12 @@ const REQUESTS_PER_DAY = {
   /** Texts a person sends their scout, and texts it sends back (`scoutTexts.ts`). */
   scout_texts_in: CLOUD_SCOUT_TEXTS_PER_DAY,
   scout_texts_out: CLOUD_SCOUT_TEXTS_PER_DAY,
+  /** Pending setup code verification texts (`scoutTexts.ts`), separate from `scout_texts_in` so a spent day still lets setup finish. */
+  scout_texts_verify: 20,
+  /** Contact card bursts sent by `scoutTexts.ts` on same-phone updates (3 messages + vCard per send). */
+  scout_texts_cards: 5,
+  /** Manual repo-snapshot refreshes (`repoSnapshots.ts`) so client-triggered forceRefresh cannot spin up unbounded unbilled forks. */
+  repo_snapshot_refresh: 20,
 } as const;
 
 export type CloudRequestBucket = keyof typeof REQUESTS_PER_MINUTE | keyof typeof REQUESTS_PER_HOUR | keyof typeof REQUESTS_PER_DAY;
@@ -629,6 +635,16 @@ export async function takeRequest(env: CloudDb, userId: string, bucket: CloudReq
   // Once a window per bucket, at the first refused request.
   if (count - add < limit + 1) logCloud("cloud.rate_limited", { bucket });
   return false;
+}
+
+/** Gives back `amount` requests in the current window when a checked action failed before taking effect. */
+export async function refundRequest(env: CloudDb, userId: string, bucket: CloudRequestBucket, now: number, amount = 1): Promise<void> {
+  const { windowMs } = requestLimitOf(bucket);
+  const sub = Math.max(1, Math.floor(amount));
+  const windowStart = Math.floor(now / windowMs) * windowMs;
+  await env.DB.prepare(
+    "update cloud_request_windows set count = max(0, count - ?) where user_id = ? and bucket = ? and window_start = ?",
+  ).bind(sub, userId, bucket, windowStart).run();
 }
 
 /** One Sentry issue per failure kind and isolate an hour: these repeat each tick while the cause lasts. */

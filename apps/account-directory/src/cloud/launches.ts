@@ -1511,7 +1511,7 @@ async function restartFailedLaunch(env: CloudEnv, userId: string, parsed: Parsed
         + (case when sign_in_free_opened_at / 86400000 = cast(?1 as integer) / 86400000 and sign_in_charged_at is null then 1 else 0 end),
       prior_wait_day = cast(?1 as integer) / 86400000,
       sign_in_free_at = null, sign_in_used_at = null, sign_in_free_opened_at = null, sign_in_charged_at = null,
-      computer_used_at = null, snapshot_info_json = null, updated_at = ?1
+      computer_used_at = null, snapshot_info_json = null, created_at = ?1, updated_at = ?1
     where launch_id = ? and user_id = ? and state = 'retrying'
   `).bind(deps.now, launchId, userId).run();
   if ((released.meta?.changes ?? 0) !== 1) return null;
@@ -1806,7 +1806,7 @@ export async function startServerLaunch(
     on conflict (launch_id) do update set state = 'making', kind = excluded.kind, size_id = excluded.size_id, auto_size = excluded.auto_size,
       project_origin = excluded.project_origin, lane_id = excluded.lane_id, lane_name = excluded.lane_name,
       request_json = excluded.request_json, join_salt = excluded.join_salt, join_hash = excluded.join_hash,
-      updated_at = excluded.updated_at, expires_at = excluded.expires_at,
+      created_at = excluded.created_at, updated_at = excluded.updated_at, expires_at = excluded.expires_at,
       continue_machine_key = excluded.continue_machine_key, continue_chat_id = excluded.continue_chat_id
     where cloud_launches.user_id = excluded.user_id and cloud_launches.state = 'draft'
   `).bind(
@@ -4577,8 +4577,8 @@ export async function expireCloudLaunches(env: CloudEnv, now = Date.now()): Prom
     .bind(now, EXPIRE_PER_TICK).all<Pick<LaunchRow, "launch_id" | "user_id">>()).results ?? [];
   if (rows.length === 0) return 0;
   const bucket = env.CLOUD_CHATS;
+  if (!bucket) return 0;
   for (const row of rows) {
-    if (!bucket) break;
     // Every page: parallel uploads can leave more than the 10 a launch takes, and this is their only cleanup.
     let cursor: string | undefined;
     do {

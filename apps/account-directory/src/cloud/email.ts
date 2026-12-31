@@ -345,6 +345,8 @@ export type LaneShareInviteEmail = {
   giverLabel: string | null;
   /** ADE's own invite link. The only link in the email. */
   link: string;
+  /** Stable per-delivery idempotency key so retries never send duplicate emails. */
+  idempotencyKey?: string;
 };
 
 const INVITE_SENDER_FALLBACK = "A DAEX user";
@@ -395,14 +397,13 @@ function cleanNameWords(text: string): string {
 }
 
 export type DirectEmailOutcome = "sent" | "not_configured" | "failed";
+export type LaneShareInviteEmailOutcome = DirectEmailOutcome | "refused";
 
 /**
- * A lane share invite to the address the giver typed. Returns what happened,
- * so the invite can say whether the email went out; it never throws. The log
- * line carries the kind, the status and Resend's refusal (`readResendRefusal`):
- * no address, no names, no subject.
+ * A lane share invite to the address the giver typed, distinguishing non-retryable
+ * quota/validation refusals (`"refused"`) from transient delivery failures (`"failed"`).
  */
-export async function sendLaneShareInviteEmail(env: CloudEmailEnv, invite: LaneShareInviteEmail): Promise<DirectEmailOutcome> {
+export async function deliverLaneShareInviteEmail(env: CloudEmailEnv, invite: LaneShareInviteEmail): Promise<LaneShareInviteEmailOutcome> {
   const resendKey = env.RESEND_API_KEY?.trim();
   if (!resendKey) {
     logEmail("lane_share.email_skipped", { reason: "not_configured" });
@@ -428,11 +429,16 @@ export async function sendLaneShareInviteEmail(env: CloudEmailEnv, invite: LaneS
         action: { label: "Open the invite", url: invite.link },
         footer: "DAEX lane share invite, sent because a DAEX user entered this address. Replies to this address aren't read.",
       }),
-    });
+    }, invite.idempotencyKey);
     if (!answer.ok) {
+      if (invite.idempotencyKey && answer.status === 409 && answer.refusal.resendError !== "concurrent_idempotent_requests") {
+        logEmail("lane_share.email_sent", { status: answer.status, outcome: "keyed_conflict" });
+        return "sent";
+      }
       logEmail("lane_share.email_refused", { status: answer.status, ...answer.refusal });
-      // The giver types the address. A recipient validation refusal is not an outage.
-      if (!answer.quotaSpent && answer.status !== 400 && answer.status !== 422) emailDeliveryFailed("invite", deliveryCode(answer.status), false);
+      // The giver types the address. A recipient validation refusal or spent daily quota is not an outage.
+      if (answer.quotaSpent || answer.status === 400 || answer.status === 422) return "refused";
+      emailDeliveryFailed("invite", deliveryCode(answer.status), false);
       return "failed";
     }
     logEmail("lane_share.email_sent", { status: answer.status });
@@ -442,4 +448,15 @@ export async function sendLaneShareInviteEmail(env: CloudEmailEnv, invite: LaneS
     emailDeliveryFailed("invite", "unreachable", false);
     return "failed";
   }
+}
+
+/**
+ * A lane share invite to the address the giver typed. Returns what happened,
+ * so the invite can say whether the email went out; it never throws. The log
+ * line carries the kind, the status and Resend's refusal (`readResendRefusal`):
+ * no address, no names, no subject.
+ */
+export async function sendLaneShareInviteEmail(env: CloudEmailEnv, invite: LaneShareInviteEmail): Promise<DirectEmailOutcome> {
+  const outcome = await deliverLaneShareInviteEmail(env, invite);
+  return outcome === "refused" ? "failed" : outcome;
 }
