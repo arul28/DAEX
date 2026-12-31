@@ -7,9 +7,10 @@ import fs from "node:fs";
 import { createServer } from "node:net";
 import path from "node:path";
 import { pinnedToolDownload } from "../../../../../ade-cli/src/services/tools/onDemand";
-import { holdToolInstallsWhileRunning } from "../../../../../ade-cli/src/services/tools/inUse";
+import { holdToolInstalls } from "../../../../../ade-cli/src/services/tools/inUse";
 import { OpenCode, type OpenCodeClient, type OpenCodeEvent } from "@opencode/client";
 import type { Logger } from "../logging/logger";
+import { OffThreadChild, offThreadSpawnEnabled, spawnOffThread } from "../shared/offThreadSpawn";
 import { userProcessEnv } from "../shared/hostRuntimeEnv";
 import { isPathInside } from "../shared/pathCompare";
 import { loadNodeSqlite } from "../projects/readOnlySqlite";
@@ -267,6 +268,10 @@ const serverEntries = new Map<string, OpenCodeServerEntry>();
 const inFlightEntries = new Map<string, Promise<OpenCodeServerEntry>>();
 const protectedLaunchPorts = new Set<number>();
 const activeManagedPids = new Set<number>();
+// Leases miss both ends of the lifetime: a spawn without a PID and a server
+// whose last lease already queued a kill on the worker.
+const workerServers = new Map<OffThreadChild, Promise<void>>();
+let exiting = false;
 
 async function findAvailablePort(): Promise<number> {
   return await new Promise<number>((resolve, reject) => {
@@ -688,19 +693,28 @@ function parseOpenCodeServerListenUrl(line: string): string | null {
 
 async function launchOpenCodeServer(args: OpenCodeServerLaunchArgs): Promise<OpenCodeServerInstance> {
   const launchSpec = buildOpenCodeServeLaunchSpec(args);
-  const proc = spawn(launchSpec.executable, launchSpec.args, {
+  const options = {
     env: withDaexEnvAliases({ ...launchSpec.env }),
-    stdio: ["ignore", "pipe", "pipe"],
-    // Own process group on POSIX so stopping OpenCode ends any child servers or
-    // tool subprocesses it spawned instead of reparenting them to init.
-    detached: process.platform !== "win32",
-    windowsHide: true,
     windowsVerbatimArguments: launchSpec.windowsVerbatimArguments,
-    shell: launchSpec.useShell,
-  });
-  // A long-lived server outlives any record of use: its copy stays while it runs.
-  holdToolInstallsWhileRunning([launchSpec.executable], proc);
-  if (proc.pid) {
+  };
+  // Windows process creation can block the Brain for seconds, even for a native .exe.
+  // Keep cmd shims synchronous. Windows normally ends a non-detached child
+  // with its parent, but the listener behind cmd can outlive it. Record the
+  // wrapper PID before an immediate quit can interrupt the worker handoff.
+  const proc = !launchSpec.wrapped && offThreadSpawnEnabled()
+    ? spawnOffThread(launchSpec.executable, launchSpec.args, options)
+    : spawn(launchSpec.executable, launchSpec.args, {
+        ...options,
+        stdio: ["ignore", "pipe", "pipe"],
+        // Own a POSIX process group so stopping OpenCode ends its descendants too.
+        detached: process.platform !== "win32",
+        windowsHide: true,
+        shell: launchSpec.useShell,
+      });
+  // Hold the install even while the worker is waiting for Windows to return a PID.
+  const releaseInstall = holdToolInstalls([launchSpec.executable]);
+  const registerProcess = () => {
+    if (!proc.pid) return;
     activeManagedPids.add(proc.pid);
     const configFile = launchSpec.env.OPENCODE_CONFIG;
     writeManagedServerRecord({
@@ -710,7 +724,9 @@ async function launchOpenCodeServer(args: OpenCodeServerLaunchArgs): Promise<Ope
       startedAt: Date.now(),
       ...(configFile ? { configFile } : {}),
     });
-  }
+  };
+  if (proc instanceof OffThreadChild) proc.once("spawn", registerProcess);
+  else registerProcess();
 
   let output = "";
   let resolved = false;
@@ -720,6 +736,10 @@ async function launchOpenCodeServer(args: OpenCodeServerLaunchArgs): Promise<Ope
     if (proc.exitCode !== null || proc.signalCode !== null) resolve();
     else proc.once("exit", () => resolve());
   });
+  let finishWorker: (() => void) | undefined;
+  if (proc instanceof OffThreadChild) {
+    workerServers.set(proc, new Promise<void>((resolve) => { finishWorker = resolve; }));
+  }
   const exitHandlers: Array<(error: Error) => void> = [];
   /** Set when the server exits after it started, for a handler added later. */
   let exitError: Error | null = null;
@@ -743,7 +763,7 @@ async function launchOpenCodeServer(args: OpenCodeServerLaunchArgs): Promise<Ope
       clearLookup();
       proc.stdout?.off("data", onStdout);
       proc.stderr?.off("data", onStderr);
-      proc.off("error", onError);
+      if (!(proc instanceof OffThreadChild)) proc.off("error", onError);
     };
 
     const completeStart = (url: string, listenerPid: number | null): void => {
@@ -844,26 +864,46 @@ async function launchOpenCodeServer(args: OpenCodeServerLaunchArgs): Promise<Ope
       output += chunk.toString();
     };
 
-    proc.on("exit", (code, signal) => {
-      if (proc.pid) {
-        activeManagedPids.delete(proc.pid);
-        removeManagedServerRecord(proc.pid, { keepConfig: !handedOver });
+    const clearProcess = () => {
+      if (proc instanceof OffThreadChild) {
+        workerServers.delete(proc);
+        finishWorker?.();
       }
+      releaseInstall();
+      if (proc.pid) activeManagedPids.delete(proc.pid);
       if (trackedListenerPid != null) activeManagedPids.delete(trackedListenerPid);
+    };
+    const notifyExit = (error: Error) => {
+      if (exitError) return;
+      exitError = error;
+      for (const handler of exitHandlers.splice(0)) handler(error);
+    };
+    proc.on("exit", (code: number | null, signal: NodeJS.Signals | null) => {
+      clearProcess();
+      if (proc.pid) removeManagedServerRecord(proc.pid, { keepConfig: !handedOver });
       if (!handedOver) {
         cleanupStartup();
+        // Windows taskkill can report a numeric exit without a signal.
+        if (exiting && proc instanceof OffThreadChild && proc.killed) {
+          reject(markExpected(new OpenCodeLaunchError({ kind: "unknown", message: "OpenCode is shutting down." }), "environment"));
+          return;
+        }
         let message = `Server exited with code ${code}`;
         if (output.trim()) message += `\nServer output: ${output}`;
         reject(new Error(message));
         return;
       }
-      const error = new Error(`OpenCode server exited (code ${code ?? "null"}, signal ${signal ?? "none"}).`);
-      exitError = error;
-      for (const handler of exitHandlers.splice(0)) handler(error);
+      notifyExit(new Error(`OpenCode server exited (code ${code ?? "null"}, signal ${signal ?? "none"}).`));
     });
 
     const onError = (error: Error): void => {
-      if (proc.pid) activeManagedPids.delete(proc.pid);
+      // Losing the worker can end the proxy without an exit event, even after
+      // handoff. Invalidate the lease but keep the on-disk record for recovery.
+      clearProcess();
+      if (handedOver) {
+        notifyExit(error);
+        return;
+      }
       cleanupStartup();
       reject(error);
     };
@@ -885,6 +925,8 @@ async function launchOpenCodeServerWithRetry(
   for (;;) {
     attempts += 1;
     const port = await findAvailablePort();
+    // Shutdown can start during a download, port allocation or retry.
+    if (exiting) throw markExpected(new Error("OpenCode is shutting down."), "environment");
     protectedLaunchPorts.add(port);
     const startTimeoutMs = slowStartRetried ? OPEN_CODE_SERVER_SLOW_START_TIMEOUT_MS : OPEN_CODE_SERVER_START_TIMEOUT_MS;
     try {
@@ -1484,7 +1526,8 @@ export function syncRunningOpenCodeServerApiConnections(
 
 registerApiConnectionServerSync(syncRunningOpenCodeServerApiConnections);
 
-export function shutdownOpenCodeServers(filter: { key?: string } = {}, logger?: Logger | null): void {
+export async function shutdownOpenCodeServers(filter: { key?: string; forExit?: boolean } = {}, logger?: Logger | null): Promise<void> {
+  if (filter.forExit && !filter.key) exiting = true;
   for (const entry of [...serverEntries.values()]) {
     if (filter.key && entry.key !== filter.key) continue;
     closeEntry(entry, "shutdown", logger);
@@ -1494,6 +1537,34 @@ export function shutdownOpenCodeServers(filter: { key?: string } = {}, logger?: 
   for (const [key, pending] of inFlightEntries) {
     if (filter.key && key !== filter.key) continue;
     void pending.then((entry) => closeEntry(entry, "shutdown", logger), () => {});
+  }
+  if (filter.key || !workerServers.size) return;
+
+  // process.exit can discard a queued kill. Give the worker one shared
+  // deadline to stop the trees by child identity, never by a cached PID.
+  // A timeout or worker failure leaves the registry for orphan recovery.
+  const pending = [...workerServers];
+  for (const [child] of pending) {
+    if (!child.killed) stopChildProcess(child);
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      Promise.all(pending.map(([, finished]) => finished)),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(() => {
+          resolve();
+          captureProblem("OpenCode worker shutdown timed out", {
+            level: "warning",
+            tags: { area: "opencode", platform: process.platform },
+            fingerprint: ["opencode", "worker_shutdown_timeout", process.platform],
+            extra: { pendingCount: pending.filter(([child]) => workerServers.has(child)).length },
+          });
+        }, 1_000);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
   }
 }
 

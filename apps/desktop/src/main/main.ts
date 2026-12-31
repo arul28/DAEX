@@ -11553,14 +11553,15 @@ app.whenReady().then(async () => {
     if (isProjectWindow(window)) lastFocusedAdeWindowId = window.id;
   });
 
-  const shutdownOpenCodeServersBestEffort = (): void => {
+  let openCodeExit: Promise<void> | undefined;
+  const shutdownOpenCodeServersBestEffort = (): Promise<void> => openCodeExit ??= (async () => {
     try {
       const { shutdownOpenCodeServers } = require("./services/opencode/openCodeServer");
-      shutdownOpenCodeServers();
+      await shutdownOpenCodeServers({ forExit: true });
     } catch {
       // ignore if module not loaded
     }
-  };
+  })();
 
   /**
    * A login-import read sits behind an OS credential prompt with no timeout by
@@ -11717,7 +11718,7 @@ app.whenReady().then(async () => {
       }
     }
 
-    shutdownOpenCodeServersBestEffort();
+    void shutdownOpenCodeServersBestEffort();
     // Pooled ACP processes (Antigravity, Grok, Kimi, Devin) and one-shot ACP
     // connections survive past chat teardown on a 60 s idle timer unless killed here.
     void import("./services/chat/acpHost/acpSessionPool")
@@ -11926,6 +11927,11 @@ app.whenReady().then(async () => {
         }),
       ]);
 
+      // Staged sends needed live servers. Start the Windows worker drain now
+      // so slow context disposal cannot leave it until the force timer fires.
+      // The final flush and immediate cleanup share this same deadline.
+      if (process.platform === "win32") void shutdownOpenCodeServersBestEffort();
+
       try {
         autoUpdateService?.dispose();
       } catch {
@@ -11992,6 +11998,7 @@ app.whenReady().then(async () => {
         };
         await Promise.all([
           finalPart("analytics", () => settledWithin(productAnalyticsService.shutdown(), 1_000, undefined)),
+          finalPart("opencode", shutdownOpenCodeServersBestEffort),
           finalPart("runtime_drain_and_stop", async () => {
             if (!autoUpdateService.isInstallQuitArmed()) {
               await settledWithin(localRuntimePool.notifyDesktopQuitting(500), 600, undefined);
