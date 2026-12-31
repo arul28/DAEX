@@ -503,33 +503,60 @@ async function handleSeen(request: Request, env: GravityEnv, userId: string, now
   ).run();
   const account = await loadAccount(env, userId, now);
   if (!refreshed.meta?.changes) {
-    // Brand-new chat_id: bound distinct new chats for Free accounts using durable `cloud_sponsored_days`
-    // counters (atomic, immune to consent-toggle clears, old-chat revisits, and `launch:*` stand-ins).
+    // Brand-new chat_id: bound distinct new chats for Free accounts atomically in a single D1 batch
+    // using `cloud_sponsored_days` (immune to consent-toggle clears, old-chat revisits, `launch:*`
+    // stand-ins, and concurrent races — and a rejected hourly/daily check never consumes the other cap).
     if (accountRules(account) === "free" && !chatId.startsWith(LAUNCH_VIEWER_PREFIX)) {
       const day = utcDay(now);
       const hourBucket = `fm_seen_chat_h${new Date(now).getUTCHours()}`;
-      const [hourOk, dayOk] = await Promise.all([
-        countUnder(env, day, userId, hourBucket, FREE_SEEN_CHATS_PER_HOUR),
-        countUnder(env, day, userId, "fm_seen_chat", FREE_SEEN_CHATS_PER_DAY),
+      const [hourRes, , inserted] = await env.DB.batch([
+        env.DB.prepare(`
+          insert into cloud_sponsored_days (day, user_id, kind, count)
+          select ?1, ?2, ?3, 1
+          where not exists (select 1 from cloud_free_model_viewers where user_id = ?2 and chat_id = ?4)
+            and exists (select 1 from cloud_free_model_consent where user_id = ?2 and ${FREE_YES_STORED_SQL})
+            and coalesce((select count from cloud_sponsored_days where day = ?1 and user_id = ?2 and kind = ?3), 0) < ?5
+            and coalesce((select count from cloud_sponsored_days where day = ?1 and user_id = ?2 and kind = 'fm_seen_chat'), 0) < ?6
+          on conflict (day, user_id, kind) do update set count = count + 1
+        `).bind(day, userId, hourBucket, chatId, FREE_SEEN_CHATS_PER_HOUR, FREE_SEEN_CHATS_PER_DAY),
+        env.DB.prepare(`
+          insert into cloud_sponsored_days (day, user_id, kind, count)
+          select ?1, ?2, 'fm_seen_chat', 1 where changes() > 0
+          on conflict (day, user_id, kind) do update set count = count + 1
+        `).bind(day, userId),
+        env.DB.prepare(`
+          insert into cloud_free_model_viewers (user_id, chat_id, ip, ua, device_type, os, os_version, tracking, country, region, seen_at, datacenter)
+          select ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? where changes() > 0
+          on conflict (user_id, chat_id) do update set ip = excluded.ip, ua = excluded.ua, device_type = excluded.device_type,
+            os = excluded.os, os_version = excluded.os_version, tracking = excluded.tracking, country = excluded.country,
+            region = excluded.region, seen_at = excluded.seen_at, datacenter = excluded.datacenter
+        `).bind(userId, chatId, ip, ua, device.type, device.os, device.osVersion ?? null, device.tracking ?? null, who.country, who.region, now, datacenter),
       ]);
-      if (!hourOk || !dayOk) {
-        logCloud("cloud.free_models.seen_chat_cap", { userId, scope: !hourOk ? "hour" : "day" });
-        return json({ ok: false });
+      if (!inserted.meta?.changes) {
+        // Distinguish a concurrent duplicate first-report (row already created) from an actual cap hit.
+        const existsNow = !hourRes.meta?.changes && await env.DB.prepare(
+          "select 1 as one from cloud_free_model_viewers where user_id = ? and chat_id = ?",
+        ).bind(userId, chatId).first<{ one: number }>();
+        if (!existsNow) {
+          logCloud("cloud.free_models.seen_chat_cap", { userId });
+          return json({ ok: false });
+        }
       }
+    } else {
+      // Written only while the answer is still yes, in the same statement: a no that lands meanwhile wins.
+      const looked = await env.DB.prepare(`
+        insert into cloud_free_model_viewers (user_id, chat_id, ip, ua, device_type, os, os_version, tracking, country, region, seen_at, datacenter)
+        select ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+        where exists (select 1 from cloud_free_model_consent where user_id = ? and ${FREE_YES_STORED_SQL})
+        on conflict (user_id, chat_id) do update set ip = excluded.ip, ua = excluded.ua, device_type = excluded.device_type,
+          os = excluded.os, os_version = excluded.os_version, tracking = excluded.tracking, country = excluded.country,
+          region = excluded.region, seen_at = excluded.seen_at, datacenter = excluded.datacenter
+      `).bind(
+        userId, chatId, ip, ua, device.type, device.os, device.osVersion ?? null, device.tracking ?? null, who.country, who.region, now, datacenter,
+        userId,
+      ).run();
+      if (!looked.meta?.changes) return json({ ok: false });
     }
-    // Written only while the answer is still yes, in the same statement: a no that lands meanwhile wins.
-    const looked = await env.DB.prepare(`
-      insert into cloud_free_model_viewers (user_id, chat_id, ip, ua, device_type, os, os_version, tracking, country, region, seen_at, datacenter)
-      select ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-      where exists (select 1 from cloud_free_model_consent where user_id = ? and ${FREE_YES_STORED_SQL})
-      on conflict (user_id, chat_id) do update set ip = excluded.ip, ua = excluded.ua, device_type = excluded.device_type,
-        os = excluded.os, os_version = excluded.os_version, tracking = excluded.tracking, country = excluded.country,
-        region = excluded.region, seen_at = excluded.seen_at, datacenter = excluded.datacenter
-    `).bind(
-      userId, chatId, ip, ua, device.type, device.os, device.osVersion ?? null, device.tracking ?? null, who.country, who.region, now, datacenter,
-      userId,
-    ).run();
-    if (!looked.meta?.changes) return json({ ok: false });
   }
   // The GitHub rule is settled here too, so an account that never read its state is held before its first call.
   await settleForFreeModels(env, account, { now, waitUntil: waitUntilOr(waitUntil) });

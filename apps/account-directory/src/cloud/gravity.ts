@@ -531,8 +531,10 @@ const REAL_APP_DEVICE_UA = /(?:Mozilla\/|Electron\/|(?:DAEX|ADE)(?:-iOS)?\/|CFNe
 
 /**
  * Returns a short refusal tag when a human-UI ad/viewer/proof request looks like a raw script
- * scraper (`curl`, `python`, `axios`, or bare `node`/`undici` without a real app `device.ua`),
- * or `null` for legitimate Desktop, Web, and iOS clients.
+ * scraper (`curl`, `python`, `axios/`, etc., plus bare `node`/`undici` without a real app
+ * `device.ua` on routes that carry device metadata), or `null` for legitimate Desktop, Web, and
+ * iOS clients. Proof routes (`/sent`, `/started`) omit `device` so Desktop Electron main stays
+ * compatible until Desktop sends a custom `User-Agent`.
  */
 export function isScriptedAdClient(request: Request, device?: CloudSponsoredDevice | null): string | null {
   const wireUa = request.headers.get("user-agent")?.trim() ?? "";

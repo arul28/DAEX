@@ -406,7 +406,13 @@ describe("Free Models & Gravity Ads hardening", () => {
     });
     expect(await realDesktopSeen.json()).toEqual({ ok: true });
 
-    // 2. Cap distinct brand-new Free `/seen` chatIds at 20/hour while allowing existing chat refreshes (and immune to consent-toggle clears).
+    const curlAd = await harness.send(OWNER, "POST", "/cloud/sponsored/ad", {
+      instanceId: null, chatId: "chat-1", turnId: "turn-curl", phase: "send", device: DEVICE, messages: [{ role: "user", content: "hi" }],
+    }, { "cf-connecting-ip": PERSON_IP, "user-agent": "curl/8.7.1", [CLOUD_PRICING_HEADER]: CLOUD_PRICING_VERSION });
+    expect(await curlAd.json()).toEqual({ ad: null, reason: "no_fill" });
+
+    // 2. Cap distinct brand-new Free `/seen` chatIds at 20/hour while allowing existing chat refreshes
+    // and ensuring rejected hourly attempts never burn daily quota.
     // `chat-desktop` was new chat #1; add 19 more new ones to reach 20.
     for (let i = 0; i < 19; i += 1) {
       const res = await harness.send(OWNER, "POST", "/cloud/free-models/seen", { chatId: `cards-${i}`, device: DEVICE }, { "cf-connecting-ip": PERSON_IP });
@@ -414,9 +420,30 @@ describe("Free Models & Gravity Ads hardening", () => {
     }
     const cappedNew = await harness.send(OWNER, "POST", "/cloud/free-models/seen", { chatId: "cards-overflow", device: DEVICE }, { "cf-connecting-ip": PERSON_IP });
     expect(await cappedNew.json()).toEqual({ ok: false });
+    // Rejected hourly cap attempts must not increment the daily counter past 20.
+    expect(harness.row("select count from cloud_sponsored_days where day = ? and user_id = ? and kind = 'fm_seen_chat'", day, OWNER)).toEqual({ count: 20 });
     // Refreshing an existing chatId still succeeds.
     const refreshExisting = await harness.send(OWNER, "POST", "/cloud/free-models/seen", { chatId: "chat-1", device: DEVICE }, { "cf-connecting-ip": PERSON_IP });
     expect(await refreshExisting.json()).toEqual({ ok: true });
+
+    // 2b. Canonical Gmail block hashing catches dot / `+tag` / `googlemail.com` variants of a banned Gmail address.
+    const { blockEmailHash, identityBlocked } = await import("../src/cloud/blocks");
+    Object.assign(harness.env, { CLERK_SECRET_KEY: "sk_test_clerk" });
+    const prevFetch = globalThis.fetch;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.endsWith("/v1/users/user_gmail_banned")) {
+        return Response.json({ id: "user_gmail_banned", email_addresses: [{ id: "e1", email_address: "farmbot@gmail.com", verification: { status: "verified" } }], primary_email_address_id: "e1" });
+      }
+      if (url.endsWith("/v1/users/user_gmail_evader")) {
+        return Response.json({ id: "user_gmail_evader", email_addresses: [{ id: "e2", email_address: "f.a.r.m.b.o.t+alias@googlemail.com", verification: { status: "verified" } }], primary_email_address_id: "e2" });
+      }
+      return prevFetch(input, init);
+    });
+    const bannedHash = await blockEmailHash(harness.env, "user_gmail_banned");
+    harness.insert("cloud_blocks", { user_id: "user_gmail_banned", reason: "farm", email_hash: bannedHash, created_at: clock });
+    expect(await identityBlocked(harness.env, "user_gmail_evader", new Request("https://directory.test/cloud/account"))).toBe(true);
+    vi.stubGlobal("fetch", prevFetch);
 
     // 3. Datacenter ASN tightens unverified Free IP cap from 20/day down to 4/day (never affecting verified users).
     for (let i = 0; i < 4; i += 1) {
