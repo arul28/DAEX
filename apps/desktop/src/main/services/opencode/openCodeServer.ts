@@ -7,9 +7,10 @@ import fs from "node:fs";
 import { createServer } from "node:net";
 import path from "node:path";
 import { pinnedToolDownload } from "../../../../../ade-cli/src/services/tools/onDemand";
-import { holdToolInstallsWhileRunning } from "../../../../../ade-cli/src/services/tools/inUse";
+import { holdToolInstalls } from "../../../../../ade-cli/src/services/tools/inUse";
 import { OpenCode, type OpenCodeClient, type OpenCodeEvent } from "@opencode/client";
 import type { Logger } from "../logging/logger";
+import { OffThreadChild, offThreadSpawnEnabled, spawnOffThread } from "../shared/offThreadSpawn";
 import { userProcessEnv } from "../shared/hostRuntimeEnv";
 import { isPathInside } from "../shared/pathCompare";
 import { loadNodeSqlite } from "../projects/readOnlySqlite";
@@ -688,19 +689,25 @@ function parseOpenCodeServerListenUrl(line: string): string | null {
 
 async function launchOpenCodeServer(args: OpenCodeServerLaunchArgs): Promise<OpenCodeServerInstance> {
   const launchSpec = buildOpenCodeServeLaunchSpec(args);
-  const proc = spawn(launchSpec.executable, launchSpec.args, {
+  const options = {
     env: withDaexEnvAliases({ ...launchSpec.env }),
-    stdio: ["ignore", "pipe", "pipe"],
-    // Own process group on POSIX so stopping OpenCode ends any child servers or
-    // tool subprocesses it spawned instead of reparenting them to init.
-    detached: process.platform !== "win32",
-    windowsHide: true,
     windowsVerbatimArguments: launchSpec.windowsVerbatimArguments,
-    shell: launchSpec.useShell,
-  });
-  // A long-lived server outlives any record of use: its copy stays while it runs.
-  holdToolInstallsWhileRunning([launchSpec.executable], proc);
-  if (proc.pid) {
+  };
+  // Windows process creation can block the Brain for seconds, even for a native .exe.
+  const proc = offThreadSpawnEnabled()
+    ? spawnOffThread(launchSpec.executable, launchSpec.args, options)
+    : spawn(launchSpec.executable, launchSpec.args, {
+        ...options,
+        stdio: ["ignore", "pipe", "pipe"],
+        // Own a POSIX process group so stopping OpenCode ends its descendants too.
+        detached: process.platform !== "win32",
+        windowsHide: true,
+        shell: launchSpec.useShell,
+      });
+  // Hold the install even while the worker is waiting for Windows to return a PID.
+  const releaseInstall = holdToolInstalls([launchSpec.executable]);
+  const registerProcess = () => {
+    if (!proc.pid) return;
     activeManagedPids.add(proc.pid);
     const configFile = launchSpec.env.OPENCODE_CONFIG;
     writeManagedServerRecord({
@@ -710,7 +717,9 @@ async function launchOpenCodeServer(args: OpenCodeServerLaunchArgs): Promise<Ope
       startedAt: Date.now(),
       ...(configFile ? { configFile } : {}),
     });
-  }
+  };
+  if (proc instanceof OffThreadChild) proc.once("spawn", registerProcess);
+  else registerProcess();
 
   let output = "";
   let resolved = false;
@@ -743,7 +752,7 @@ async function launchOpenCodeServer(args: OpenCodeServerLaunchArgs): Promise<Ope
       clearLookup();
       proc.stdout?.off("data", onStdout);
       proc.stderr?.off("data", onStderr);
-      proc.off("error", onError);
+      if (!(proc instanceof OffThreadChild)) proc.off("error", onError);
     };
 
     const completeStart = (url: string, listenerPid: number | null): void => {
@@ -844,12 +853,19 @@ async function launchOpenCodeServer(args: OpenCodeServerLaunchArgs): Promise<Ope
       output += chunk.toString();
     };
 
-    proc.on("exit", (code, signal) => {
-      if (proc.pid) {
-        activeManagedPids.delete(proc.pid);
-        removeManagedServerRecord(proc.pid, { keepConfig: !handedOver });
-      }
+    const clearProcess = () => {
+      releaseInstall();
+      if (proc.pid) activeManagedPids.delete(proc.pid);
       if (trackedListenerPid != null) activeManagedPids.delete(trackedListenerPid);
+    };
+    const notifyExit = (error: Error) => {
+      if (exitError) return;
+      exitError = error;
+      for (const handler of exitHandlers.splice(0)) handler(error);
+    };
+    proc.on("exit", (code: number | null, signal: NodeJS.Signals | null) => {
+      clearProcess();
+      if (proc.pid) removeManagedServerRecord(proc.pid, { keepConfig: !handedOver });
       if (!handedOver) {
         cleanupStartup();
         let message = `Server exited with code ${code}`;
@@ -857,13 +873,17 @@ async function launchOpenCodeServer(args: OpenCodeServerLaunchArgs): Promise<Ope
         reject(new Error(message));
         return;
       }
-      const error = new Error(`OpenCode server exited (code ${code ?? "null"}, signal ${signal ?? "none"}).`);
-      exitError = error;
-      for (const handler of exitHandlers.splice(0)) handler(error);
+      notifyExit(new Error(`OpenCode server exited (code ${code ?? "null"}, signal ${signal ?? "none"}).`));
     });
 
     const onError = (error: Error): void => {
-      if (proc.pid) activeManagedPids.delete(proc.pid);
+      // Losing the worker can end the proxy without an exit event, even after
+      // handoff. Invalidate the lease but keep the on-disk record for recovery.
+      clearProcess();
+      if (handedOver) {
+        notifyExit(error);
+        return;
+      }
       cleanupStartup();
       reject(error);
     };
