@@ -1,6 +1,6 @@
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
-import { Check, CircleNotch, Copy, DotsThree, SignOut, Trash } from "@phosphor-icons/react";
+import { Check, CircleNotch, Copy, SignOut, Trash } from "@phosphor-icons/react";
 import type { AdeAccountStatus } from "../../../shared/types/account";
 import { BRAND } from "../../../shared/brand";
 import { accountProviderCaption, publishAccountStatus } from "../../lib/account";
@@ -9,50 +9,13 @@ import { useStreamerMode } from "../../lib/streamerMode";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { useGithubAccountApp } from "../../lib/useGithubAccountApp";
 import { useCloudAccount } from "../../state/cloudAccountStore";
-import { showToast } from "../app/toast/toastStore";
 import { AccountInviteFact } from "../settings/cloudDashboard/CloudInvite";
 import { ModernRow, SettingsMoreRow } from "../settings/primitives";
 import { settingsRouteFor } from "../settings/settingsManifest";
-import { ContextMenu, type ContextMenuState } from "../ui/ContextMenu";
-import { confirmDialog, promptDialog } from "../ui/dialog";
+import { confirmDialog } from "../ui/dialog";
 import { Banner } from "../ui/notice";
+import { AccountDeleteDialog } from "./AccountDeleteDialog";
 import "./accountPage.css";
-
-type AccountBridge = {
-  signOut: () => Promise<AdeAccountStatus>;
-  deleteAccount: () => Promise<AdeAccountStatus>;
-};
-
-function accountBridge(): Partial<AccountBridge> | undefined {
-  return (window.ade as typeof window.ade & { account?: Partial<AccountBridge> }).account;
-}
-
-/**
- * "Delete account": asks for the word "delete", saying what goes and what
- * stays. Resolves true once it was typed.
- */
-async function confirmAccountDeletion(): Promise<boolean> {
-  const answer = await promptDialog({
-    title: `Delete your ${BRAND.NAME} account?`,
-    message: (
-      <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-        <span>This deletes your account for good. It cannot be undone. These go with it:</span>
-        <ul style={{ margin: 0, paddingLeft: 18, display: "flex", flexDirection: "column", gap: 2 }}>
-          <li>Your {BRAND.CLOUD_NAME} computers and the work saved on them</li>
-          <li>Your saved chats</li>
-          <li>Your Passwords &amp; Secrets vault</li>
-          <li>Your project list</li>
-        </ul>
-        <span>Local projects on this computer stay here. Type <strong>delete</strong> to confirm.</span>
-      </div>
-    ),
-    placeholder: "delete",
-    confirmLabel: "Delete account",
-    tone: "error",
-    validate: (value) => (value.trim().toLowerCase() === "delete" ? null : "Type delete to confirm."),
-  });
-  return answer !== null && answer.trim().toLowerCase() === "delete";
-}
 
 /**
  * The account's own facts (email, sign-in method, ID, promo code, delete),
@@ -66,14 +29,11 @@ export function AccountDetailsRows({ status }: { status: AdeAccountStatus }) {
   const cloudAccount = useCloudAccount();
   const [searchParams] = useSearchParams();
   const [signingOut, setSigningOut] = useState(false);
-  const [deleting, setDeleting] = useState(false);
+  const [deleteOpen, setDeleteOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  // "Delete account" sits in a menu, out of the way.
-  const [menu, setMenu] = useState<ContextMenuState>(null);
-  const menuButton = useRef<HTMLButtonElement>(null);
 
   const signOut = useCallback(async () => {
-    const api = accountBridge();
+    const api = window.ade?.account;
     if (!api?.signOut) return;
     const confirmed = await confirmDialog({
       title: `Sign out of ${BRAND.NAME}?`,
@@ -93,31 +53,8 @@ export function AccountDetailsRows({ status }: { status: AdeAccountStatus }) {
     }
   }, []);
 
-  const deleteAccount = useCallback(async () => {
-    const api = accountBridge();
-    if (!api?.deleteAccount || !(await confirmAccountDeletion())) return;
-    setDeleting(true);
-    try {
-      publishAccountStatus(await api.deleteAccount());
-      showToast({
-        tone: "success",
-        title: `Your ${BRAND.NAME} account is deleted`,
-        message: "You are signed out. Local projects on this computer stay here.",
-      });
-    } catch (cause) {
-      showToast({
-        tone: "error",
-        title: "Your account was not deleted",
-        message: ipcErrorMessage(cause) || "Try again.",
-        report: { surface: "account_delete", code: "account_delete_failed" },
-      });
-    } finally {
-      setDeleting(false);
-    }
-  }, []);
-
   const email = streamerMode ? null : status.email?.trim() || null;
-  const canDelete = typeof accountBridge()?.deleteAccount === "function";
+  const canDelete = typeof window.ade?.account?.deleteAccount === "function";
   const inviteParam = searchParams.get("invite");
   return (
     <>
@@ -142,31 +79,22 @@ export function AccountDetailsRows({ status }: { status: AdeAccountStatus }) {
         {canDelete ? (
           <div>
             <button
-              ref={menuButton}
               type="button"
-              className="ade-modern-btn"
-              data-variant="ghost"
-              aria-haspopup="menu"
-              aria-expanded={menu != null}
-              disabled={deleting}
-              onClick={() => {
-                const rect = menuButton.current?.getBoundingClientRect();
-                setMenu(rect ? { x: rect.left, y: rect.bottom + 4 } : null);
-              }}
+              className="kit-btn"
+              data-tone="crit"
+              aria-haspopup="dialog"
+              disabled={signingOut}
+              onClick={() => setDeleteOpen(true)}
             >
-              {deleting ? <CircleNotch size={13} weight="bold" className="animate-spin" aria-hidden /> : <DotsThree size={14} weight="bold" aria-hidden />}
-              {deleting ? "Deleting…" : "Delete account"}
+              <Trash size={13} weight="bold" aria-hidden />
+              Delete account…
             </button>
-            <ContextMenu
-              menu={menu}
-              onClose={() => setMenu(null)}
-              label="Account options"
-              portal
-              entries={[{ kind: "item", key: "delete-account", label: "Delete account…", icon: Trash, danger: true, onSelect: () => void deleteAccount() }]}
-            />
           </div>
         ) : null}
       </SettingsMoreRow>
+      {deleteOpen && canDelete ? (
+        <AccountDeleteDialog key={status.userId ?? status.email} status={status} onClose={() => setDeleteOpen(false)} />
+      ) : null}
       <ModernRow
         anchor="account-sign-out"
         title={isWebClientMode() ? "Sign out of this browser" : "Sign out of this computer"}

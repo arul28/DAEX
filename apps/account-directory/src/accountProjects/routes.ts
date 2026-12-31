@@ -33,6 +33,8 @@ import {
 } from "./contract";
 import {
   AccountProjectLimitError,
+  HostedConfirmationRequiredError,
+  HostedProjectConflictError,
   HostedProjectMissingError,
   addProject,
   listProjects,
@@ -222,13 +224,17 @@ async function routeRequest(request: Request, env: AccountProjectEnv, route: Rou
         return json({ project, cursor });
       }
       case "remove":
-        return await handleRemove(env, userId, route.id, now, waitUntil);
+        return await handleRemove(request, env, userId, route.id, now, waitUntil);
     }
   } catch (error) {
     if (error instanceof BlockLookupUnavailable) {
       reportCloudFailure("account_projects.block_lookup_unavailable", { surface: "worker", component: "account-projects" });
       return fail("unavailable", "DAEX can't check your account right now. Try again soon.", 503);
     }
+    if (error instanceof HostedConfirmationRequiredError) {
+      return fail("hosted_confirmation_required", "Update DAEX or reload the web app to review the 30-day deletion period before removing this private project.", 409);
+    }
+    if (error instanceof HostedProjectConflictError) return fail("state_conflict", "This project changed. Refresh and try again.", 409);
     if (error instanceof HostedProjectMissingError) return badRequest("Create a new project through the hosted project endpoint.");
     if (error instanceof AccountProjectLimitError) {
       logAccountProject({ event: "account_project.refused", userId, code: error.limit });
@@ -407,9 +413,11 @@ async function handleAdd(request: Request, env: AccountProjectEnv, userId: strin
   return json(response, added.created ? 201 : 200);
 }
 
-async function handleRemove(env: AccountProjectEnv, userId: string, id: string, now: number, waitUntil: CloudWaitUntil): Promise<Response> {
+async function handleRemove(request: Request, env: AccountProjectEnv, userId: string, id: string, now: number, waitUntil: CloudWaitUntil): Promise<Response> {
   if (!ACCOUNT_PROJECT_ID_PATTERN.test(id)) return notFound();
-  const removedId = await removeProject(env.DB, userId, id, now);
+  const body = request.body ? await readBody(request) : null;
+  if (body === "too_large") return fail("too_large", "That request is too large.", 413);
+  const removedId = await removeProject(env.DB, userId, id, now, body?.confirmHostedDeletion === true);
   if (!removedId) return notFound();
   const project = await readProject(env.DB, userId, removedId);
   if (!project) throw new Error("account_project_row_missing");

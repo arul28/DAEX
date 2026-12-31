@@ -169,7 +169,7 @@ export async function buildAccountState(
   // `phoneAccessRead`), including `freeModelsAccountState`, `macReaches`, and
   // `periodPhones` (only when phone access is actually `"on"`).
   const [referral, sponsoredRead, priced, freeModels, macShown, periodPhoneRows, upstream] = await Promise.all([
-    growth
+    growth && account.deleted_at == null
       ? referralSummary(env, account, now, growth).catch((error: unknown) => {
         reportCloudFailure("cloud.referral.summary_failed", { userId, message: error instanceof Error ? error.message : "unknown" }, "cloud-referrals");
         return null;

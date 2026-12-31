@@ -1,5 +1,6 @@
 import type { HostedCreateRequest } from "../../../shared/projectCopyPlan";
-import { encodeCodedErrorMessage } from "../../../shared/codedError";
+import { ACCOUNT_DELETE_CODES, encodeCodedErrorMessage } from "../../../shared/codedError";
+import { ACCOUNT_DELETE_TIMEOUT_MS, accountDeleteResponseError, accountDeleteTransportError } from "../../../shared/accountDelete";
 // Main-process bridge for the machine-owned ADE account (Clerk identity, #815).
 //
 // The renderer never holds the account bearer. This bridge owns the shared
@@ -472,7 +473,7 @@ export type AccountBridge = {
    * sentence when the account server refused or could not be reached; the
    * session is kept then.
    */
-  deleteAccount(): Promise<AdeAccountStatus>;
+  deleteAccount(expectedUserId?: string | null): Promise<AdeAccountStatus>;
   listMachines(): Promise<AdeAccountMachinesResult>;
   renameMachine(machineKey: string, customName: string | null): Promise<AdeAccountMachine>;
   pairMachine(
@@ -524,7 +525,7 @@ export type AccountBridge = {
   projectRequest(path: "/account/projects/hosted", body: HostedCreateRequest): Promise<unknown>;
   projectRequest(path: string, body: object): Promise<unknown>;
   addAccountProject(origin: string): Promise<AccountProjectChangeResult>;
-  removeAccountProject(projectId: string): Promise<AccountProjectChangeResult>;
+  removeAccountProject(projectId: string, confirmHostedDeletion?: boolean): Promise<AccountProjectChangeResult>;
   /** Publishes a DAEX-hosted project to GitHub through the account server, with no computer (`accountProjectPublish.ts`). */
   publishAccountProject(projectId: string, input: unknown): Promise<AccountProjectPublishAnswer>;
   directoryBaseUrl(): string | null;
@@ -949,32 +950,37 @@ export function createAccountBridge(options: AccountBridgeOptions): AccountBridg
       await service().waitUntilSessionWritable?.();
     },
 
-    deleteAccount: async () => {
+    deleteAccount: async (owner = service().getStatus().userId) => {
+      const accountService = service();
       let answer: { status: number; body: unknown };
       try {
         answer = await sendLaneShareDirectoryRequest(
-          laneShareDirectoryAccess,
+          {
+            ...laneShareDirectoryAccess,
+            // A 401 retry must never delete an account that signed in meanwhile.
+            getAccessToken: async (options) => {
+              if (!owner || accountService.getStatus().userId !== owner) return null;
+              const token = await laneShareDirectoryAccess.getAccessToken(options);
+              return accountService.getStatus().userId === owner ? token : null;
+            },
+          },
           resolveLaneShareDirectoryBase(laneShareDirectoryAccess),
-          { method: "POST", path: ACCOUNT_DELETE_PATH, body: { confirm: "delete" } },
+          { method: "POST", path: ACCOUNT_DELETE_PATH, body: { confirm: "delete" }, timeoutMs: ACCOUNT_DELETE_TIMEOUT_MS },
         );
       } catch (error) {
-        if (error instanceof LaneShareGrantError && error.code === "signed_out") {
-          throw new Error(`Sign in to ${BRAND.NAME} to delete your account.`);
-        }
-        throw markExpected(new Error(`${BRAND.NAME} couldn't reach your account. Check your connection and try again.`), "network");
+        const failure = accountDeleteTransportError(error);
+        throw markExpected(failure, failure.code === ACCOUNT_DELETE_CODES.signed_out ? "user" : "network");
       }
-      const body = answer.body && typeof answer.body === "object" ? answer.body as Record<string, unknown> : {};
-      if (answer.status < 200 || answer.status >= 300 || body.deleted !== true) {
-        const error = body.error && typeof body.error === "object" ? body.error as Record<string, unknown> : {};
-        options.logger?.warn("account.delete_failed", { status: answer.status, code: typeof error.code === "string" ? error.code : null });
-        throw new Error(typeof error.message === "string" && error.message.trim()
-          ? error.message
-          : "Your account was not deleted. Try again.");
+      const refusal = accountDeleteResponseError(answer);
+      if (refusal) {
+        options.logger?.warn("account.delete_failed", { status: answer.status, code: refusal.code });
+        throw markExpected(refusal, refusal.code === ACCOUNT_DELETE_CODES.unavailable ? "environment" : "user");
       }
       options.logger?.info("account.deleted", {});
       // The account is gone; this computer's session goes with it.
-      const accountService = service();
       await accountService.waitUntilSessionWritable?.();
+      const current = accountService.getStatus();
+      if (current.userId !== owner) return toAccountStatus(current, isLoginConfigured());
       const status = accountService.signOut();
       accountMachineNames.clear();
       reconcileLocalMachines(null, { signedOut: true });
@@ -998,11 +1004,11 @@ export function createAccountBridge(options: AccountBridgeOptions): AccountBridg
       return await changeAccountProject({ method: "POST", path: ACCOUNT_PROJECT_PATHS.root, body: { ...request } });
     },
 
-    removeAccountProject: async (projectId) => {
+    removeAccountProject: async (projectId, confirmHostedDeletion = false) => {
       if (!ACCOUNT_PROJECT_ID_PATTERN.test(projectId)) {
         return { ok: false, code: "not_found", message: "That project is not on your account." };
       }
-      return await changeAccountProject({ method: "POST", path: accountProjectRemovePath(projectId) });
+      return await changeAccountProject({ method: "POST", path: accountProjectRemovePath(projectId), body: { confirmHostedDeletion } });
     },
 
     publishAccountProject: async (projectId, input) => {

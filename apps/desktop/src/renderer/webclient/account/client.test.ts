@@ -8,6 +8,7 @@ import {
   DEVELOPMENT_ADE_CLERK_OAUTH_CLIENT_ID,
 } from "../../../shared/accountDirectory";
 import { MemoryStorage } from "../sync/envStore";
+import { accountDeleteFailureReason, stripElectronErrorWrapper } from "../../../shared/codedError";
 import { BrowserAccountClient, readBrowserAccountConfig } from "./client";
 import { webAccountCloudApi } from "./cloudApi";
 import { BrowserAccountSessionStore } from "./sessionStore";
@@ -853,6 +854,74 @@ describe("BrowserAccountClient", () => {
     await completeSignIn(client, location, assigned);
     await expect(client.removeMachine("alpha")).rejects.toThrow("Couldn't remove that machine (502)");
     expect(client.getSnapshot().machines.map((machine) => machine.machineKey)).toEqual(["alpha"]);
+  });
+
+  describe("account deletion", () => {
+    async function signedInClient(onDelete: (init: RequestInit) => Promise<Response>) {
+      const assigned: string[] = [];
+      const location = browserLocation(assigned);
+      const client = new BrowserAccountClient({
+        config: {
+          issuer: "https://clerk.example",
+          clientId: "client_ade",
+          directoryBaseUrl: "https://directory.example",
+          relayBaseUrls: [],
+        },
+        fetchImpl: async (input, init) => {
+          if (String(input) === "https://clerk.example/oauth/token") {
+            return Response.json({ access_token: accessToken(), refresh_token: "refresh", expires_in: 3600 });
+          }
+          if (String(input) === "https://directory.example/account/delete") return onDelete(init!);
+          return Response.json({ machines: [] });
+        },
+        location,
+        history: { replaceState: () => {} },
+        storage: new MemorySessionStorage(),
+        sessionStore: new BrowserAccountSessionStore(new MemoryStorage()),
+      });
+      await completeSignIn(client, location, assigned);
+      return client;
+    }
+
+    it("allows the server's full deletion window, then reports a timeout without losing the session", async () => {
+      const client = await signedInClient(({ signal }) => new Promise((_, reject) => {
+        signal!.addEventListener("abort", () => reject(signal!.reason), { once: true });
+      }));
+      vi.useFakeTimers();
+      try {
+        const result = client.deleteAccount().catch((error: Error) => error);
+        await vi.advanceTimersByTimeAsync(29_999);
+        expect(vi.getTimerCount()).toBe(1);
+        await vi.advanceTimersByTimeAsync(1);
+        const error = await result;
+        expect(error).toMatchObject({ code: "account_delete_timeout" });
+        expect(accountDeleteFailureReason(error)).toBe("timeout");
+        expect(client.getSnapshot().state).toBe("signed_in");
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("keeps the session on failure and signs out only after a confirmed deletion", async () => {
+      const statuses = [401, 401, 503, 403, 200, 200];
+      const client = await signedInClient(async ({ method, body }) => {
+        expect(method).toBe("POST");
+        expect(JSON.parse(String(body))).toEqual({ confirm: "delete" });
+        const status = statuses.shift();
+        return Response.json(statuses.length ? { error: { message: "Refusal" } } : { deleted: true }, { status });
+      });
+      await expect(client.deleteAccount("another_user")).rejects.toMatchObject({ code: "account_delete_signed_out" });
+      for (const reason of ["unauthorized", "unavailable", "refused", "refused"]) {
+        const error = await client.deleteAccount().catch((cause: Error) => cause);
+        expect(error).toMatchObject({ code: `account_delete_${reason}` });
+        const ipc = new Error(`Error invoking remote method 'deleteAccount': ${String(error)}`);
+        expect(accountDeleteFailureReason(ipc)).toBe(reason);
+        expect(stripElectronErrorWrapper(ipc.message)).toBe("Refusal");
+        expect(client.getSnapshot().state).toBe("signed_in");
+      }
+      await expect(client.deleteAccount()).resolves.toMatchObject({ state: "signed_out" });
+      await expect(client.deleteAccount()).rejects.toMatchObject({ code: "account_delete_signed_out" });
+    });
   });
 
   it("turns a hung directory delete into a timeout the confirm sheet can dismiss", async () => {
