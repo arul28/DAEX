@@ -11553,14 +11553,15 @@ app.whenReady().then(async () => {
     if (isProjectWindow(window)) lastFocusedAdeWindowId = window.id;
   });
 
-  const shutdownOpenCodeServersBestEffort = async (): Promise<void> => {
+  let openCodeExit: Promise<void> | undefined;
+  const shutdownOpenCodeServersBestEffort = (): Promise<void> => openCodeExit ??= (async () => {
     try {
       const { shutdownOpenCodeServers } = require("./services/opencode/openCodeServer");
       await shutdownOpenCodeServers({ forExit: true });
     } catch {
       // ignore if module not loaded
     }
-  };
+  })();
 
   /**
    * A login-import read sits behind an OS credential prompt with no timeout by
@@ -11925,6 +11926,11 @@ app.whenReady().then(async () => {
           });
         }),
       ]);
+
+      // Staged sends needed live servers. Start the Windows worker drain now
+      // so slow context disposal cannot leave it until the force timer fires.
+      // The final flush and immediate cleanup share this same deadline.
+      if (process.platform === "win32") void shutdownOpenCodeServersBestEffort();
 
       try {
         autoUpdateService?.dispose();

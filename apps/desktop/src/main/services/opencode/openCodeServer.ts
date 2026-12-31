@@ -698,7 +698,10 @@ async function launchOpenCodeServer(args: OpenCodeServerLaunchArgs): Promise<Ope
     windowsVerbatimArguments: launchSpec.windowsVerbatimArguments,
   };
   // Windows process creation can block the Brain for seconds, even for a native .exe.
-  const proc = offThreadSpawnEnabled()
+  // Keep cmd shims synchronous. Windows normally ends a non-detached child
+  // with its parent, but the listener behind cmd can outlive it. Record the
+  // wrapper PID before an immediate quit can interrupt the worker handoff.
+  const proc = !launchSpec.wrapped && offThreadSpawnEnabled()
     ? spawnOffThread(launchSpec.executable, launchSpec.args, options)
     : spawn(launchSpec.executable, launchSpec.args, {
         ...options,
@@ -1548,7 +1551,17 @@ export async function shutdownOpenCodeServers(filter: { key?: string; forExit?: 
   try {
     await Promise.race([
       Promise.all(pending.map(([, finished]) => finished)),
-      new Promise<void>((resolve) => { timer = setTimeout(resolve, 1_000); }),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(() => {
+          resolve();
+          captureProblem("OpenCode worker shutdown timed out", {
+            level: "warning",
+            tags: { area: "opencode", platform: process.platform },
+            fingerprint: ["opencode", "worker_shutdown_timeout", process.platform],
+            extra: { pendingCount: pending.filter(([child]) => workerServers.has(child)).length },
+          });
+        }, 1_000);
+      }),
     ]);
   } finally {
     clearTimeout(timer);
