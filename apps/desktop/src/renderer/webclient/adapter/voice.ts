@@ -187,6 +187,10 @@ export function createManagedVoice(infra: AdapterInfra, account: BrowserAccountC
 
 class VoiceRefusal extends Error {
   constructor(readonly status: number, readonly code?: string) {
-    super("Voice is unavailable. Try again later.");
+    super(
+      code === "account_blocked"
+        ? "DAEX Voice is turned off for this account. Contact support."
+        : "Voice is unavailable. Try again later.",
+    );
   }
 }

@@ -22,7 +22,7 @@ import {
 } from "../../../shared/types/iosSimulator";
 import { BRAND } from "../../../shared/brand";
 import { PRODUCT_NAME_PATTERN } from "../../../shared/brandNames";
-import { parseCodedErrorMessage } from "../../../shared/codedError";
+import { parseCodedErrorMessage, withoutRefusalCode } from "../../../shared/codedError";
 
 /**
  * Every helper, `simctl`, registry and IPC failure the Apple pane can meet,
@@ -220,10 +220,13 @@ const CLOUD_VERIFICATION_CODES = new Set(["github_required", "free_github_hold",
  */
 export function describeAppleError(error: unknown): AppleErrorDescription {
   const detail = rawMessage(error);
-  const stripped = stripIpcPrefix(detail).replace(/ Details: \{"code":"[\w.-]+"\}$/, "").trim();
+  const strippedRaw = stripIpcPrefix(detail);
+  const detailsCode = / Details: \{"code":"([\w.-]+)"\}$/.exec(strippedRaw)?.[1] ?? "";
+  const stripped = strippedRaw.replace(/ Details: \{"code":"[\w.-]+"\}$/, "").trim();
   const parsed = parseCodedErrorMessage(stripped);
-  const code = codeOf(error) || parsed.code || "";
-  const message = parsed.message || stripped;
+  const parsedRefusalCode = parsed.code && CLOUD_VERIFICATION_CODES.has(parsed.code) ? parsed.code : "";
+  const code = codeOf(error) || detailsCode || parsedRefusalCode || "";
+  const message = withoutRefusalCode(stripped);
   if (code === APPLE_WAKE_REFUSAL_CODE) {
     return { sentence: message || "Couldn’t wake the computer just now.", detail, notice: true, action: "wake", wakeRefused: true };
   }

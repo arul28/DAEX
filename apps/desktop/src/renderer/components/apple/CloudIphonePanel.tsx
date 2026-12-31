@@ -492,6 +492,8 @@ function CloudPhoneStateCard({ control, failure = control.failure }: { control: 
         />
       );
     }
+    const supportsAction = (action: AppleErrorAction | undefined) =>
+      action === "connect_github" || action === "add_card" || action === "see_plans";
     const handleFailureAction = (action: AppleErrorAction) => {
       if (action === "connect_github") connectGithubForCloud("tool_gate", { waitingToast: true });
       else if (action === "add_card") void addCard();
@@ -501,7 +503,7 @@ function CloudPhoneStateCard({ control, failure = control.failure }: { control: 
       <AppleDeviceStatusStrip
         error={failure}
         busyAction={cardBusy ? "add_card" : null}
-        onAction={handleFailureAction}
+        onAction={supportsAction(described.action) ? handleFailureAction : undefined}
         onDismiss={dismiss}
       />
     );
