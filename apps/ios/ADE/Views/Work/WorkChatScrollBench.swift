@@ -430,7 +430,7 @@ struct WorkChatScrollBenchScreen: View {
     )
     // `-adeBenchCompactComposer`: the CTO's composer configuration.
     view.compactComposer = options.compactComposer
-    if options.supportsRefresh && options.streamCount == 0 { view.resolvedSessionStatus = "idle" }
+    if options.supportsRefresh && held.isEmpty { view.resolvedSessionStatus = "idle" }
     // The real thread header, so the bench measures the transcript under the
     // same top chrome the app draws.
     return view

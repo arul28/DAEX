@@ -457,9 +457,7 @@ export function buildUnifiedIntegrationRows({
     const shown = isWeb ? all.filter((s) => s.enabled) : here;
     if (shown.length || !all.length) return registryRowStatus(shown, registry, isWeb);
     // Keep saved connections discoverable without counting disabled ones as ready.
-    return all.some((s) => s.enabled)
-      ? { statusKind: "on", statusLabel: "Off here" }
-      : { statusKind: "off", statusLabel: "Turned off" };
+    return { statusKind: "off", statusLabel: all.some((s) => s.enabled) ? "Off here" : "Turned off" };
   };
 
   // 4. Direct vendor connections (Sentry, Supabase, Stripe, Notion, Trello, …)
