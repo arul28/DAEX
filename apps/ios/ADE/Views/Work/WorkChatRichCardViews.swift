@@ -2338,10 +2338,20 @@ private struct WorkTurnErrorConnectGitHubButton: View {
     return lockReason == CloudFreeModelsLock.used || lockReason == CloudFreeModelsLock.tooNew
   }
 
+  private var isCheckingFreeModelsLock: Bool {
+    cloudStore.account?.freeModels?.locked?.reason == CloudFreeModelsLock.checking
+      && !shouldSwitch
+      && github.state.isConnected
+  }
+
   var body: some View {
     Button {
       ADEHaptics.light()
-      if let customAction {
+      if isCheckingFreeModelsLock {
+        Task { @MainActor in
+          await SyncMenuSafePublisher.shared.service.refreshCloudServerInstances()
+        }
+      } else if let customAction {
         customAction()
       } else {
         Task { @MainActor in
@@ -2361,12 +2371,20 @@ private struct WorkTurnErrorConnectGitHubButton: View {
           ProgressView()
             .controlSize(.mini)
             .tint(.white)
+        } else if isCheckingFreeModelsLock {
+          Image(systemName: "arrow.clockwise")
+            .font(.system(size: 13, weight: .semibold))
+            .accessibilityHidden(true)
         } else {
           Image("ProviderGitHub").renderingMode(.template).resizable().scaledToFit()
             .frame(width: 14, height: 14)
             .accessibilityHidden(true)
         }
-        Text(github.connecting ? (shouldSwitch ? "Switching…" : "Connecting…") : (shouldSwitch ? "Switch GitHub account" : "Connect GitHub"))
+        Text(
+          isCheckingFreeModelsLock
+            ? "Check again"
+            : (github.connecting ? (shouldSwitch ? "Switching…" : "Connecting…") : (shouldSwitch ? "Switch GitHub account" : "Connect GitHub"))
+        )
       }
     }
     .buttonStyle(ADEKitButtonStyle(prominent: true, adaptive: dynamicTypeSize.isAccessibilitySize))

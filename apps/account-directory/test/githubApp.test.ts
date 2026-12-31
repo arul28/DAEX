@@ -260,10 +260,20 @@ describe("GitHub App sign-in", () => {
     const freeHtml = await connected.text();
     expect(freeHtml).toContain("already unlocked a free plan on another DAEX account");
 
-    // Paid account connecting the same GitHub does not get the Free-plan hold note.
+    // Card-unlocked Free account gets the credits-only note (Free Models are already unlocked).
     const now = Date.now();
-    db.raw.prepare("insert into cloud_accounts (user_id, plan, included_milli, used_milli, period_start, period_end, created_at, updated_at) values (?, 'pro', 2000000, 0, ?, ?, ?, ?)")
-      .run(userId, now, now + 86_400_000, now, now);
+    db.raw.prepare("insert into cloud_accounts (user_id, plan, free_card_unlocked_at, included_milli, used_milli, period_start, period_end, created_at, updated_at) values (?, 'free', ?, 0, 0, ?, ?, ?, ?)")
+      .run(userId, now, now, now + 86_400_000, now, now);
+    const cardPage = await toConfirmPage();
+    const cardConnected = await confirmForm({ signIn: cardPage.signInId, confirm: cardPage.confirm, choice: "connect" });
+    expect(cardConnected.status).toBe(200);
+    const cardHtml = await cardConnected.text();
+    expect(cardHtml).toContain("won&#39;t unlock free cloud credits here");
+    expect(cardHtml).not.toContain("DAEX Free Models");
+
+    // Paid account connecting the same GitHub does not get the Free-plan hold note.
+    db.raw.prepare("update cloud_accounts set plan = 'paid', paid_plan = 'pro', included_milli = 2000000 where user_id = ?")
+      .run(userId);
     const paidPage = await toConfirmPage();
     const paidConnected = await confirmForm({ signIn: paidPage.signInId, confirm: paidPage.confirm, choice: "connect" });
     expect(paidConnected.status).toBe(200);

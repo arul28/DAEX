@@ -817,7 +817,8 @@ async function saveSignIn(
   let freePlanNote: string | null = null;
   if (rt.app.name === "app") {
     const conflict = await rt.db.prepare(`
-      select c.user_id as holder
+      select c.user_id as holder,
+        (select a.free_card_unlocked_at from cloud_accounts a where a.user_id = ?2 limit 1) as card_unlocked_at
       from cloud_free_github_claims c
       where c.github_user_id = ?1
         and c.user_id <> ?2
@@ -825,15 +826,22 @@ async function saveSignIn(
         and not exists (
           select 1 from cloud_accounts a
           where a.user_id = ?2
-            and (a.plan <> 'free' or a.comp_plan is not null or a.free_github_exempt = 1 or a.stripe_subscription_id is not null)
+            and (
+              (a.plan = 'paid' and coalesce(a.stripe_status, '') <> 'past_due')
+              or a.comp_plan is not null
+              or a.free_github_exempt = 1
+              or (a.stripe_subscription_id is not null and coalesce(a.stripe_status, '') <> 'past_due')
+            )
         )
       limit 1
-    `).bind(user.id, row.user_id).first<{ holder: string }>().catch((error: unknown) => {
+    `).bind(user.id, row.user_id).first<{ holder: string; card_unlocked_at: number | null }>().catch((error: unknown) => {
       logSignInApp(rt, { event: "github_app.free_claim_check_failed", userId: row.user_id, message: error instanceof Error ? error.message : "unknown" });
       return null;
     });
     if (conflict) {
-      freePlanNote = `Note: GitHub @${user.login} already unlocked a free plan on another DAEX account, so it won't unlock free credits or DAEX Free Models here. Switch to a different GitHub account in DAEX or pick a paid plan.`;
+      freePlanNote = conflict.card_unlocked_at != null
+        ? `Note: GitHub @${user.login} already unlocked a free plan on another DAEX account, so it won't unlock free cloud credits here. Switch to a different GitHub account in DAEX or pick a paid plan.`
+        : `Note: GitHub @${user.login} already unlocked a free plan on another DAEX account, so it won't unlock free credits or DAEX Free Models here. Switch to a different GitHub account in DAEX or pick a paid plan.`;
     }
   }
   return connectedPage({ githubLogin: user.login, adeAccount: maskEmail(account?.emails[0]) }, replacedLogin, row.setup_action === "request", rt.app.name, freePlanNote);

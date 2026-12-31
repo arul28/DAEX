@@ -3400,7 +3400,13 @@ struct WorkNewChatScreen: View {
     if option.needsGitHubForFreeCredits {
       // Picked all the same: the page then says what the hold is.
       selectMachine(option)
-      Task { await GitHubAccountConnection.shared.connect(forCloudLaunch: true) }
+      Task {
+        if option.switchesGitHubForFreeCredits {
+          await GitHubAccountConnection.shared.switchAccount(forCloudLaunch: true)
+        } else {
+          await GitHubAccountConnection.shared.connect(forCloudLaunch: true)
+        }
+      }
     } else {
       selectMachine(option)
     }

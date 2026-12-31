@@ -586,7 +586,9 @@ export async function finishGithubConnect(input: {
       showToast({
         tone: "warning",
         title: atLogin ? `GitHub ${atLogin} is already used on another account` : "This GitHub account is already used on another account",
-        message: `GitHub is linked for repositories, but each GitHub account can only unlock one ${BRAND.NAME} Free plan. Switch to a different GitHub account (at least 30 days old), or add a card / pick a paid plan.`,
+        message: stillHeld
+          ? `GitHub is linked for repositories, but each GitHub account can only unlock one ${BRAND.NAME} Free plan. Switch to a different GitHub account (at least 30 days old), or pick a paid plan.`
+          : `GitHub is linked for repositories, but each GitHub account can only unlock one ${BRAND.NAME} Free plan. Switch to a different GitHub account (at least 30 days old), add a card (no charge) for Free Models, or pick a paid plan.`,
         actions: [switchAction, openCloudAction],
         durationMs: READABLE_TOAST_DURATION_MS,
       });
