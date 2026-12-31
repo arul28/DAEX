@@ -1,9 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
+import { pathKey } from "../../../../desktop/src/main/services/shared/pathCompare";
 import { withTimeout } from "../../../../desktop/src/main/services/shared/withTimeout";
 import { worktreeParentFromPath } from "../../../../desktop/src/shared/linkedWorktree";
 import type { FolderPresence } from "../../../../desktop/src/shared/projectFolderState";
 import type { WorktreeParentRef } from "../../../../desktop/src/shared/types/core";
+import { volumeOf } from "./projectRootAccessMonitor";
 import { readLinkedWorktreeParentRoot } from "./projectRoots";
 
 /**
@@ -64,6 +66,28 @@ const LAST_ANSWER_LIMIT = 512;
  */
 const lastFolderStates = new Map<string, Exclude<ProjectFolderState, "unknown">>();
 
+// Invalidate cached disk reads at the probe, even if a new list sees the
+// drive back before the previous list gets as far as this project.
+const folderGenerations = new Map<string, () => boolean>();
+
+export function folderReadGuard(rootPath: string): () => boolean {
+  const key = pathKey(rootPath);
+  const previous = folderGenerations.get(key);
+  if (previous) return previous;
+  const valid = (): boolean => folderGenerations.get(key) === valid;
+  folderGenerations.set(key, valid);
+  if (folderGenerations.size > LAST_ANSWER_LIMIT) {
+    const oldest = folderGenerations.keys().next().value;
+    if (oldest !== undefined) folderGenerations.delete(oldest);
+  }
+  return valid;
+}
+
+function markNotAnswering(rootPath: string): void {
+  notAnswering.add(rootPath);
+  folderGenerations.delete(pathKey(rootPath));
+}
+
 function rememberFolderState(rootPath: string, state: ProjectFolderState): void {
   if (state === "unknown") return;
   lastFolderStates.delete(rootPath);
@@ -104,7 +128,8 @@ function volumeRoots(rootPath: string): string[] {
 
 /** Whether `root` is a mount point: another device than its parent folder. */
 async function isMountPoint(root: string): Promise<boolean> {
-  const [own, parent] = await Promise.all([fs.promises.stat(root), fs.promises.stat(path.dirname(root))]);
+  const own = await fs.promises.stat(root);
+  const parent = await fs.promises.stat(path.dirname(root));
   return own.dev !== parent.dev;
 }
 
@@ -160,19 +185,58 @@ function answerWithin(entry: PresenceEntry, budgetMs: number): ProjectFolderStat
   return entry.state;
 }
 
+// A timed-out stat still owns a libuv worker. Reserve two of the default
+// four for other work, and let another drive pass a stalled drive's queue.
+const probingVolumes = new Set<string>();
+const waitingProbes = new Set<() => void>();
+
+async function probeFolder(rootPath: string): Promise<ProjectFolderState> {
+  const volume = pathKey(volumeOf(rootPath));
+  const available = () => probingVolumes.size < 2 && !probingVolumes.has(volume);
+  if (!available()) {
+    let tryStart!: () => void;
+    const slot = new Promise<boolean>((resolve) => {
+      tryStart = () => {
+        if (!available()) return;
+        waitingProbes.delete(tryStart);
+        probingVolumes.add(volume);
+        resolve(true);
+      };
+      waitingProbes.add(tryStart);
+    });
+    if (!await withTimeout(slot, FOLDER_CHECK_BUDGET_MS)) {
+      waitingProbes.delete(tryStart);
+      return "unknown";
+    }
+  } else {
+    probingVolumes.add(volume);
+  }
+  try {
+    return (await fs.promises.stat(rootPath)).isDirectory() ? "present" : "gone";
+  } catch (error) {
+    return isMissing(error as NodeJS.ErrnoException) ? await absentFolderState(rootPath) : "unknown";
+  } finally {
+    probingVolumes.delete(volume);
+    for (const start of waitingProbes) {
+      start();
+      if (probingVolumes.size >= 2) break;
+    }
+  }
+}
+
 function startCheck(rootPath: string): PresenceEntry {
   const entry: PresenceEntry = { startedAt: Date.now(), settledAt: null, state: null, check: Promise.resolve() };
-  entry.check = fs.promises.stat(rootPath).then(
-    (stat): ProjectFolderState | Promise<ProjectFolderState> => (stat.isDirectory() ? "present" : "gone"),
-    (error: NodeJS.ErrnoException) => (isMissing(error) ? absentFolderState(rootPath) : "unknown"),
-  ).then((state) => {
+  entry.check = probeFolder(rootPath).then((state) => {
     entry.state = state;
     entry.settledAt = Date.now();
     // By the usual wait, not `FOLDER_ANSWER_MS`: a busy brain alone takes that long to hear of a deleted folder.
     const answer = answerWithin(entry, FOLDER_CHECK_BUDGET_MS);
     rememberFolderState(rootPath, answer);
-    if (answer === "unknown") notAnswering.add(rootPath);
-    else notAnswering.delete(rootPath);
+    if (answer === "unknown") markNotAnswering(rootPath);
+    else {
+      if (answer !== "present") folderGenerations.delete(pathKey(rootPath));
+      notAnswering.delete(rootPath);
+    }
   });
   folderPresence.set(rootPath, entry);
   return entry;
@@ -183,7 +247,10 @@ async function checkFolderState(rootPath: string, budgetMs: number, fresh: boole
   const now = Date.now();
   // One stat at a time per folder. One still pending past the budget is on
   // a hung mount: answer unknown at once instead of waiting it out again.
-  if (cached && cached.settledAt === null && now - cached.startedAt >= budgetMs) return "unknown";
+  if (cached && cached.settledAt === null && now - cached.startedAt >= budgetMs) {
+    markNotAnswering(rootPath);
+    return "unknown";
+  }
   const entry = cached && (cached.settledAt === null || (!fresh && entryFresh(cached, now))) ? cached : startCheck(rootPath);
   await entry.check;
   return answerWithin(entry, budgetMs);
@@ -191,7 +258,7 @@ async function checkFolderState(rootPath: string, budgetMs: number, fresh: boole
 
 /**
  * Where each project's folder stands, by index. Async stats on the thread
- * pool, all at once, under one deadline: nothing blocks the event loop.
+ * pool under one deadline: nothing blocks the event loop.
  * `fresh` re-checks folders whose answer is cached (a pending check is still
  * shared), for a caller about to act on the answer, like a prune.
  */
@@ -210,7 +277,7 @@ export async function readProjectFolderStates(
     checkFolderState(record.rootPath, budgetMs, options.fresh === true).then((value) => { states[index] = value; })));
   await withTimeout(checks, budgetMs);
   for (const { rootPath } of records) {
-    if (folderPresence.get(rootPath)?.settledAt === null) notAnswering.add(rootPath);
+    if (folderPresence.get(rootPath)?.settledAt === null) markNotAnswering(rootPath);
   }
   // A copy, so a stat that lands after the deadline can't change an answer
   // that was already sent.
@@ -227,7 +294,7 @@ export async function readProjectFolderStates(
 export function folderIsNotAnswering(rootPath: string): boolean {
   const entry = folderPresence.get(rootPath);
   const now = Date.now();
-  if (entry && entry.settledAt === null && now - entry.startedAt >= FOLDER_ANSWER_MS) return true;
+  if (entry && entry.settledAt === null && now - entry.startedAt >= FOLDER_ANSWER_MS) markNotAnswering(rootPath);
   if (!notAnswering.has(rootPath)) return false;
   if (!entry || !entryFresh(entry, now)) startCheck(rootPath);
   return true;

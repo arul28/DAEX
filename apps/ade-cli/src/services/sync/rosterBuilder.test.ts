@@ -175,10 +175,62 @@ describe("buildRosterSnapshot unbooted disk reads", () => {
     expect(offline).toMatchObject([{ projectId, lanes: [], chats: [] }]);
     expect(stats.mock.calls.some(([file]) => String(file).startsWith(rootPath + path.sep))).toBe(false);
 
+    // An open project can hit the same drive through its live service.
+    const listSessions = vi.fn(async () => []);
+    const asyncStats = vi.spyOn(fs.promises, "stat");
+    const open = await buildRosterSnapshot({
+      projectRegistry: registry,
+      scopeRegistry: {
+        ...emptyScopeRegistry,
+        getIfBooted: async () => ({ runtime: { agentChatService: { listSessions } } }),
+      },
+    });
+    expect(open).toMatchObject([{ projectId, booted: true, lanes: [], chats: [] }]);
+    expect(listSessions).not.toHaveBeenCalled();
+    expect(asyncStats.mock.calls.some(([file]) => String(file).startsWith(rootPath + path.sep))).toBe(false);
+
     await readProjectFolderStates([{ rootPath }], { fresh: true });
     const [restored] = await scan();
     expect(restored.projectId).toBe(projectId);
     expect(restored.chats.map((chat) => chat.id)).toEqual(["recoverable"]);
+  });
+
+  it("leaves filesystem capacity for another drive across overlapping lists and timed-out probes", async () => {
+    const drive = process.platform === "win32" ? "Q:\\" : process.platform === "darwin" ? "/Volumes/roster" : "/mnt/roster";
+    const stalled = [1, 2, 3, 4].map((n) => ({ rootPath: path.join(drive, "offline-" + n) }));
+    const healthy = { rootPath: process.platform === "win32" ? "R:\\online" : "/online" };
+    const directory = { isDirectory: () => true } as fs.Stats;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let stuck = 0;
+    vi.useFakeTimers();
+    try {
+      vi.spyOn(fs.promises, "stat").mockImplementation((async (file: fs.PathLike) => {
+        if (file !== healthy.rootPath) {
+          stuck++;
+          await gate;
+        }
+        return directory;
+      }) as typeof fs.promises.stat);
+      const list = () => readProjectFolderStates([...stalled, healthy], { fresh: true });
+      const first = list();
+      const second = list();
+      await vi.advanceTimersByTimeAsync(300);
+      for (const states of await Promise.all([first, second])) {
+        expect(states).toEqual(["unknown", "unknown", "unknown", "unknown", "present"]);
+      }
+      expect(stalled.every(({ rootPath }) => folderIsNotAnswering(rootPath))).toBe(true);
+      const retry = list();
+      await vi.advanceTimersByTimeAsync(300);
+      expect((await retry)[4]).toBe("present");
+      expect(stuck).toBe(1);
+      release();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await list()).toEqual(Array(5).fill("present"));
+    } finally {
+      release();
+      vi.useRealTimers();
+    }
   });
 
   it("reads cold and newly visible chat metadata without synchronous file calls or exposing hidden chats", async () => {
