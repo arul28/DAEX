@@ -163,7 +163,22 @@ export class BlockLookupUnavailable extends Error {
 
 const emailHashes = new Map<string, { hash: string; hashes: string[]; domains: string[]; until: number }>();
 
-/** The account's primary email hash, all verified email hashes + domains, and whether Clerk has no such account. */
+/** Canonicalizes Gmail/Googlemail addresses (strips `+tag` and local-part dots) so banned Gmail accounts cannot evade blocks via alias tricks. */
+function canonicalGmailOf(email: string): string | null {
+  const lower = email.trim().toLowerCase();
+  const at = lower.lastIndexOf("@");
+  if (at <= 0) return null;
+  let local = lower.slice(0, at);
+  let domain = lower.slice(at + 1);
+  if (domain === "googlemail.com") domain = "gmail.com";
+  if (domain !== "gmail.com") return null;
+  const plus = local.indexOf("+");
+  if (plus > 0) local = local.slice(0, plus);
+  local = local.replace(/\./g, "");
+  return local ? `${local}@gmail.com` : null;
+}
+
+/** The account's primary email hash (canonical for Gmail), all verified exact + canonical email hashes + domains, and whether Clerk has no such account. */
 export async function blockEmailOf(env: CloudEnv, userId: string): Promise<{ hash: string | null; hashes: string[]; domains: string[]; missing: boolean }> {
   if (isDeletedAccountKey(userId)) return { hash: null, hashes: [], domains: [], missing: true };
   if (!env.CLERK_SECRET_KEY?.trim()) return { hash: null, hashes: [], domains: [], missing: false };
@@ -181,7 +196,15 @@ export async function blockEmailOf(env: CloudEnv, userId: string): Promise<{ has
     ? [...new Set([primary, ...lookup.user.emails.map((e) => e.trim().toLowerCase())].filter((e): e is string => Boolean(e)))]
     : [];
   if (allEmails.length === 0) return { hash: null, hashes: [], domains: [], missing: lookup.kind === "missing" };
-  const hashes = await Promise.all(allEmails.map((addr) => workerKeyedHash(env, "ade-cloud-block-email-v1", addr)));
+  const primaryCanonical = canonicalGmailOf(allEmails[0]!) ?? allEmails[0]!;
+  const hashInputs = [...new Set([
+    primaryCanonical,
+    ...allEmails.flatMap((addr) => {
+      const canonical = canonicalGmailOf(addr);
+      return canonical && canonical !== addr ? [canonical, addr] : [addr];
+    }),
+  ])];
+  const hashes = await Promise.all(hashInputs.map((addr) => workerKeyedHash(env, "ade-cloud-block-email-v1", addr)));
   const domains = [...new Set(allEmails.map(emailDomainOf).filter((d): d is string => d !== null))];
   const primaryHash = hashes[0]!;
   if (emailHashes.size >= NOT_BLOCKED_MAX) emailHashes.clear();
@@ -233,7 +256,12 @@ export async function identityBlocked(env: CloudEnv, userId: string, request: Re
   if (await cachedEmailDomainBlocked(env, userId, blockedDomains)) return true;
   if (!env.CLERK_SECRET_KEY || !await env.DB.prepare("select 1 from cloud_blocks where email_hash is not null limit 1").first()) return false;
   const { hashes, domains } = await blockEmailOf(env, userId);
-  if (domains.some((domain) => isDomainBlocked(domain, blockedDomains))) return true;
+  if (domains.some((domain) => isDomainBlocked(domain, blockedDomains))) {
+    const activeSubscriber = await env.DB.prepare(
+      "select 1 from cloud_accounts where user_id = ? and stripe_subscription_id is not null limit 1",
+    ).bind(userId).first();
+    if (!activeSubscriber) return true;
+  }
   if (hashes.length === 0) return false;
   if (hashes.length === 1) {
     return !!await env.DB.prepare("select 1 from cloud_blocks where email_hash = ? limit 1").bind(hashes[0]).first();

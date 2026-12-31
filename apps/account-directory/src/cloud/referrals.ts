@@ -19,11 +19,12 @@ import {
 import { readClerkUser } from "./email";
 import { UNREADABLE_REQUEST_MESSAGE, fail, json, readJson } from "./http";
 import { isCloudBlocked } from "./blocks";
+import { isUnverifiedFreeAccount } from "./freePlanGithub";
 import { SHOWN_CREDIT_MILLI } from "./plans";
 import { pricingV3Mode } from "./sponsoredSwitch";
 import { AGE_UNKNOWN_MESSAGE, computerPaidAnother, openPromoCode, payPromoQuietly, promoUseOf, promoUsedMessage, readPromoUse, redeemPromoCode } from "./promoCodes";
 import { checkDeviceRateLimit } from "../deviceAuthorization";
-import { GRANT_LANDED_SQL, loadAccount, logCloud, readableAccountCreatedAt, reportCloudFailure, type AccountRow, type CloudEnv } from "./store";
+import { GRANT_LANDED_SQL, accountRules, loadAccount, logCloud, readableAccountCreatedAt, reportCloudFailure, type AccountRow, type CloudEnv } from "./store";
 
 /**
  * The referral program (README, "Referrals and the free plan"), and the one
@@ -234,13 +235,14 @@ async function redeem(request: Request, env: CloudEnv, userId: string, ctx: Ctx)
   // The primary key keeps one referrer however many redeems race here, a
   // promo code accepted meanwhile keeps this out, and the reverse-pair check runs inside the same statement, so two accounts
   // entering each other's codes at once can't both be saved.
+  const networkShared = await shareNetwork(env, userId, owner.user_id);
   const inserted = await env.DB.prepare(`
-    insert into cloud_referrals (friend_user_id, referrer_user_id, entered_at, state)
-    select ?, ?, ?, 'pending'
+    insert into cloud_referrals (friend_user_id, referrer_user_id, entered_at, state, same_network)
+    select ?, ?, ?, 'pending', ?
     where not exists (select 1 from cloud_referrals where friend_user_id = ? and referrer_user_id = ?)
       and not exists (select 1 from cloud_promo_redemptions where user_id = ?)
     on conflict (friend_user_id) do nothing
-  `).bind(userId, owner.user_id, ctx.now, owner.user_id, userId, userId).run();
+  `).bind(userId, owner.user_id, ctx.now, networkShared ? 1 : 0, owner.user_id, userId, userId).run();
   if ((inserted.meta.changes ?? 0) !== 1) {
     const racedPromo = await readPromoUse(env, userId);
     if (racedPromo) return refused(env, userId, "code_used", ctx, promoUsedMessage(racedPromo.code));
@@ -269,6 +271,30 @@ async function reportManyFriendsOnOneComputer(env: CloudEnv, friendId: string): 
   }
 }
 
+/** True when friend and referrer share a recorded sign-up IP or recent unverified/free network prefix. */
+async function shareNetwork(env: CloudEnv, friendId: string, referrerId: string): Promise<boolean> {
+  const row = await env.DB.prepare(`
+    select (
+      exists (
+        select 1 from cloud_signup_ips f
+        join cloud_signup_ips r on r.ip_hash = f.ip_hash
+        where f.user_id = ?1 and r.user_id = ?2
+      )
+      or exists (
+        select 1 from cloud_unverified_ip_accounts f
+        join cloud_unverified_ip_accounts r on r.ip_prefix_hash = f.ip_prefix_hash
+        where f.user_id = ?1 and r.user_id = ?2
+      )
+      or exists (
+        select 1 from cloud_free_ip_accounts f
+        join cloud_free_ip_accounts r on r.ip_prefix_hash = f.ip_prefix_hash
+        where f.user_id = ?1 and r.user_id = ?2
+      )
+    ) as shared
+  `).bind(friendId, referrerId).first<{ shared: number }>();
+  return row?.shared === 1;
+}
+
 /* ---- Reward ---- */
 
 export type ReferralRewardOutcome = "none" | "rewarded" | "refused";
@@ -280,18 +306,33 @@ export type ReferralRewardOutcome = "none" | "rewarded" | "refused";
  * saved cloud chat parts (each save asks, so a failed reward is retried) and at the redeem.
  */
 export async function rewardReferralIfDue(env: CloudEnv, friendId: string, ctx: Ctx): Promise<ReferralRewardOutcome> {
-  const referral = await env.DB.prepare("select referrer_user_id from cloud_referrals where friend_user_id = ? and state = 'pending'")
-    .bind(friendId).first<{ referrer_user_id: string }>();
+  const referral = await env.DB.prepare("select referrer_user_id, same_network from cloud_referrals where friend_user_id = ? and state = 'pending'")
+    .bind(friendId).first<{ referrer_user_id: string; same_network: number }>();
   if (!referral) return "none";
   const referrerId = referral.referrer_user_id;
   // A deleted referrer's rows are re-keyed (`accountDeletion.ts`): the friend is still paid, the referrer isn't.
   const referrerGone = referrerId.startsWith(CLOUD_DELETED_ACCOUNT_PREFIX);
-  const [friend] = await Promise.all([loadAccount(env, friendId, ctx.now), referrerGone ? null : loadAccount(env, referrerId, ctx.now)]);
+  const [friend, referrer] = await Promise.all([loadAccount(env, friendId, ctx.now), referrerGone ? null : loadAccount(env, referrerId, ctx.now)]);
+  // Burst-held or GitHub-held Free accounts keep the referral pending until verified (or upgraded).
+  if (accountRules(friend) === "free" && friend.free_github_hold != null) return "none";
   const shared = await env.DB.prepare(`
     select 1 as shared from cloud_account_computers f
     join cloud_account_computers r on r.computer_hash = f.computer_hash
     where f.user_id = ? and r.user_id = ? limit 1
   `).bind(friendId, referrerId).first();
+  if (!shared && !referrerGone && await isUnverifiedFreeAccount(env, friend)) {
+    let sameNetwork = referral.same_network === 1;
+    if (!sameNetwork && await shareNetwork(env, friendId, referrerId)) {
+      sameNetwork = true;
+      await env.DB.prepare("update cloud_referrals set same_network = 1 where friend_user_id = ? and state = 'pending'")
+        .bind(friendId).run();
+    }
+    // Unverified friends sharing the referrer's network wait durably in `pending` (surviving 7-day
+    // signup IP pruning) until they verify GitHub, add a card, or upgrade.
+    if (sameNetwork) return "none";
+  }
+  const referrerHeld = referrer != null && accountRules(referrer) === "free" && referrer.free_github_hold != null;
+  const skipReferrerGrant = referrerGone || referrerHeld;
   const refusal = friend.free_refused_at != null ? "friend_computer_used" : shared ? "same_computer" : null;
   if (refusal) {
     const result = await env.DB.prepare("update cloud_referrals set state = 'refused', reason = ?, decided_at = ? where friend_user_id = ? and state = 'pending'")
@@ -314,12 +355,13 @@ export async function rewardReferralIfDue(env: CloudEnv, friendId: string, ctx: 
       on conflict (user_id, reason, reference) do nothing
     `).bind(friendId, CLOUD_REFERRAL_REWARD_MILLI, friendId, ctx.now, friendId, token),
     // The cap is counted inside this statement, in this transaction: two rewards at once can't both be the 10th.
+    // A deleted or burst-held Free referrer receives no grant while the eligible friend still keeps theirs.
     env.DB.prepare(`
       insert into cloud_earned_hours (user_id, milli, reason, reference, created_at)
       select ?, ?, '${CLOUD_REFERRAL_REFERRER_REASON}', ?, ? where ${mine} and ? = 0
         and (select count(*) from cloud_earned_hours where user_id = ? and reason = '${CLOUD_REFERRAL_REFERRER_REASON}') < ?
       on conflict (user_id, reason, reference) do nothing
-    `).bind(referrerId, CLOUD_REFERRAL_REWARD_MILLI, friendId, ctx.now, friendId, token, referrerGone ? 1 : 0, referrerId, CLOUD_REFERRAL_REWARD_LIMIT),
+    `).bind(referrerId, CLOUD_REFERRAL_REWARD_MILLI, friendId, ctx.now, friendId, token, skipReferrerGrant ? 1 : 0, referrerId, CLOUD_REFERRAL_REWARD_LIMIT),
     env.DB.prepare(`
       update cloud_referrals set referrer_rewarded = exists (
         select 1 from cloud_earned_hours where user_id = ? and reason = '${CLOUD_REFERRAL_REFERRER_REASON}' and reference = ?

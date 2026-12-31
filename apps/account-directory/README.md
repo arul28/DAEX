@@ -1209,10 +1209,11 @@ Reopening clears missing and young GitHub holds on the next check.
   send gives the key back). Each names the account, plan, ages, GitHub login,
   reason, counts and the `curl` that blocks it. The alerts:
   - a sign-up burst from one hashed IP/prefix (`SIGNUP_BURST_HOLD_COUNT` = 3 in
-    15 minutes or `SIGNUP_BURST_PER_IP_HOUR` = 5 in an hour, normalized to IPv4
+    15 minutes, `SIGNUP_BURST_PER_IP_HOUR` = 5 in an hour, or
+    `SIGNUP_BURST_DAY_HOLD_COUNT` = 6 in 24 hours, normalized to bare IPv4
     or IPv6 `/64` on each Clerk `user.created`; an account DAEX's one-step GitHub
     sign-in made is counted when its browser takes the sign-in, since Clerk saw
-    only this Worker's address). Reaching either threshold durably flags the
+    only this Worker's address). Reaching any threshold durably flags the
     accounts (`cloud_signup_burst_holds`, migration `0175`) and automatically
     locks unverified Free accounts in the burst (`free_github_hold = 'no_github'`,
     `included_milli = 0`, stripping DAEX Free Models and free credits until they

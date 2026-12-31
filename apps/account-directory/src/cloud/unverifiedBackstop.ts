@@ -25,6 +25,24 @@ type Operation = "hosted_create" | "cloud_create" | "free_model_turn";
 const HOURLY_CAP: Record<Operation, number> = { cloud_create: 10, hosted_create: 15, free_model_turn: 1_500 };
 /** More Free accounts than this on one network in a week make it crowded. */
 const CROWDED_NETWORK_ACCOUNTS = 3;
+/** Max unverified accounts in 24h on a residential/shared IP vs a VPS/datacenter ASN. */
+const UNVERIFIED_DAILY_ACCOUNTS = 20;
+const DATACENTER_UNVERIFIED_DAILY_ACCOUNTS = 4;
+
+/**
+ * Pure VPS / cloud / hosting AS organizations (via Cloudflare's free `request.cf.asOrganization`).
+ * Explicitly excludes consumer ISPs, mobile carriers, universities, corporate office NATs, and
+ * consumer privacy VPN backbone ASNs. Never used to hard-block verified, card-unlocked, or paid
+ * users — only tightens unverified Free limits when multiple unverified accounts share the IP.
+ */
+const DATACENTER_AS_ORG = /\b(?:digitalocean|hetzner|ovh|vultr|choopa|constant company|amazon data services|google cloud|linode|akamai connected cloud|frantech|buyvm|contabo|leaseweb|scaleway|online s\.a\.s|alibaba|aliyun|tencent cloud|hostinger|kamatera|upcloud|equinix|packet host|stark industries|aeza|colocrossing|racknerd|hyonix|clawcloud|hostwinds|ramnode|it7 networks|bandwagon|dmit|virmach)\b/i;
+
+/** True when Cloudflare identifies the caller's ASN as a pure VPS/cloud/hosting datacenter. */
+export function isDatacenterAsn(request: Request): boolean {
+  const cf = (request as Request & { cf?: { asOrganization?: unknown } }).cf;
+  const org = typeof cf?.asOrganization === "string" ? cf.asOrganization.trim() : "";
+  return Boolean(org && DATACENTER_AS_ORG.test(org));
+}
 
 /** Canonicalizes a raw IPv4 or IPv6 string to an IPv4 address (`v4:...`) or IPv6 `/64` prefix (`v6:...::/64`), or null if invalid. */
 export function normalizeIpPrefixString(raw: string): string | null {
@@ -68,6 +86,7 @@ export async function unverifiedLimit(
   kind: Operation,
   now: number,
   waitUntil?: CloudWaitUntil,
+  options?: { datacenter?: boolean },
 ) {
   const none = { refusal: null, soft: false };
   if (kind !== "free_model_turn") await noteFreeNetwork(env as GravityEnv, request, account, now);
@@ -96,19 +115,23 @@ export async function unverifiedLimit(
     env.DB.prepare("select count from cloud_unverified_ip_windows where ip_prefix_hash = ? and window_hour = ? and kind = ?").bind(hash, hour, kind),
   ]);
   const { week, day } = counts.results[0] as { week: number; day: number };
-  const hard = day >= 20 || Number(window.results[0].count) > HOURLY_CAP[kind];
+  const datacenter = options?.datacenter ?? isDatacenterAsn(request);
+  const dailyAccountCap = datacenter ? DATACENTER_UNVERIFIED_DAILY_ACCOUNTS : UNVERIFIED_DAILY_ACCOUNTS;
+  const hard = day >= dailyAccountCap || Number(window.results[0].count) > HOURLY_CAP[kind];
   if (hard) {
-    logCloud("cloud.unverified_ip_rate_limited", { kind });
+    logCloud("cloud.unverified_ip_rate_limited", { kind, ...(datacenter ? { datacenter: true } : {}) });
     captureCloudSafety(env, waitUntil, await deletionRecorded(env, account.user_id) ? gone : account.user_id, "unverified_ip_rate_limited", kind, now, { operation: kind });
   }
-  // A fresh network cannot undo a prior restriction or a recent global trip.
-  const soft = week > CROWDED_NETWORK_ACCOUNTS || (kind === "cloud_create" && !hard && await tightUnverifiedCreates(env, account.user_id, now));
+  // A fresh network cannot undo a prior restriction or a recent global trip. Require 2+ unverified
+  // accounts on a datacenter IP before setting `soft` so a single user on a cloud workstation isn't penalized.
+  const soft = (datacenter && week >= 2) || week > CROWDED_NETWORK_ACCOUNTS || (kind === "cloud_create" && !hard && await tightUnverifiedCreates(env, account.user_id, now));
   return { soft, refusal: hard ? fail("unverified_ip_rate_limited", "This network has reached its limit for unverified accounts. To continue, connect a GitHub account at least 30 days old in Settings.", 429) : null };
 }
 
 /**
  * Read-only check of whether this request's network has already hit the unverified hard limit
- * (20+ unverified accounts in 24h or > hourly Free Models cap on one IP/prefix). Writes nothing.
+ * (20+ unverified accounts in 24h on residential IPs, 4+ on datacenter ASNs, or > hourly Free
+ * Models cap on one IP/prefix). Writes nothing.
  */
 export async function isUnverifiedNetworkFull(
   env: CloudEnv,
@@ -125,7 +148,8 @@ export async function isUnverifiedNetworkFull(
   ]);
   const day = Number(counts.results[0]?.day ?? 0);
   const hourly = Number(window.results[0]?.count ?? 0);
-  return day >= 20 || hourly > HOURLY_CAP.free_model_turn;
+  const dailyAccountCap = isDatacenterAsn(request) ? DATACENTER_UNVERIFIED_DAILY_ACCOUNTS : UNVERIFIED_DAILY_ACCOUNTS;
+  return day >= dailyAccountCap || hourly > HOURLY_CAP.free_model_turn;
 }
 
 /**

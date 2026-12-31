@@ -1,4 +1,4 @@
-import { unverifiedLimit } from "./unverifiedBackstop";
+import { isDatacenterAsn, unverifiedLimit } from "./unverifiedBackstop";
 import {
   ADE_FREE_MODELS,
   ADE_FREE_MODELS_IPHONE_TRACKING_REFUSAL,
@@ -28,6 +28,7 @@ import {
   countUnder,
   gravitySessionId,
   hashedEmailFor,
+  isScriptedAdClient,
   askFreeModelCoverage,
   readDevice,
   sponsoredFormatOf,
@@ -112,7 +113,7 @@ import {
 } from "./freeModelsRefusals";
 import { estimatedInputTokens, fitAttachments, lastUserText, textOnly } from "./freeModelsContent";
 import { readRefusal, relayHeaders, relayPlain, startedStream, tokenCount, usageReader, watchedStream, type UpstreamRefusal } from "./freeModelsStream";
-import { isCompAccount, isProduction, loadAccount, logCloud, planIdOf, reportCloudFailure, takeRequest, type AccountRow } from "./store";
+import { accountRules, isCompAccount, isProduction, loadAccount, logCloud, planIdOf, reportCloudFailure, takeRequest, type AccountRow } from "./store";
 
 /**
  * ADE Free Models: Gravity's hosted models (inference.trygravity.ai) and a
@@ -464,12 +465,21 @@ async function fromOwnComputer(env: GravityEnv, userId: string, request: Request
  * with the chat's calls (the person's, never the chat machine's) and the
  * proof someone watches.
  */
+/** Max distinct new `chatId` rows a Free account may register on `/cloud/free-models/seen` (defeats synthetic `cards-*` rotation). */
+const FREE_SEEN_CHATS_PER_HOUR = 20;
+const FREE_SEEN_CHATS_PER_DAY = 40;
+
 async function handleSeen(request: Request, env: GravityEnv, userId: string, now: number, waitUntil?: CloudWaitUntil): Promise<Response> {
   const body = await readJson(request);
   if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
   const chatId = shortString(body.chatId, 160);
   const device = readDevice(body.device);
   if (!chatId || !isChatId(chatId) || !device) return badRequest("Name the chat and the device.");
+  const scripted = isScriptedAdClient(request, device);
+  if (scripted) {
+    logCloud("cloud.scripted_ad_request_refused", { userId, route: "free_models_seen", reason: scripted });
+    return json({ ok: false });
+  }
   const ip = clientIp(request);
   if (!ip || !(await inferenceReaches(env, userId, await inferenceSwitch(env)))) return json({ ok: false });
   const who = sponsoredRequester(request);
@@ -479,21 +489,76 @@ async function handleSeen(request: Request, env: GravityEnv, userId: string, now
     return json({ ok: false });
   }
   if (!freeYesHolds(env, await startFreeModels(env, userId, who, now), who)) return json({ ok: false });
-  // Written only while the answer is still yes, in the same statement: a no that lands meanwhile wins.
-  const looked = await env.DB.prepare(`
-    insert into cloud_free_model_viewers (user_id, chat_id, ip, ua, device_type, os, os_version, tracking, country, region, seen_at)
-    select ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-    where exists (select 1 from cloud_free_model_consent where user_id = ? and ${FREE_YES_STORED_SQL})
-    on conflict (user_id, chat_id) do update set ip = excluded.ip, ua = excluded.ua, device_type = excluded.device_type,
-      os = excluded.os, os_version = excluded.os_version, tracking = excluded.tracking, country = excluded.country,
-      region = excluded.region, seen_at = excluded.seen_at
+  const datacenter = isDatacenterAsn(request) ? 1 : 0;
+  const ua = clientUa(request, device);
+  // Refreshing an existing chat row is always unlimited and consumes no new-chat quota.
+  const refreshed = await env.DB.prepare(`
+    update cloud_free_model_viewers
+    set ip = ?, ua = ?, device_type = ?, os = ?, os_version = ?, tracking = ?, country = ?, region = ?, seen_at = ?, datacenter = ?
+    where user_id = ? and chat_id = ?
+      and exists (select 1 from cloud_free_model_consent where user_id = ? and ${FREE_YES_STORED_SQL})
   `).bind(
-    userId, chatId, ip, clientUa(request, device), device.type, device.os, device.osVersion ?? null, device.tracking ?? null, who.country, who.region, now,
-    userId,
+    ip, ua, device.type, device.os, device.osVersion ?? null, device.tracking ?? null, who.country, who.region, now, datacenter,
+    userId, chatId, userId,
   ).run();
-  if (!looked.meta?.changes) return json({ ok: false });
-  // The GitHub rule is settled here too, so an account that never read its state is held before its first call.
   const account = await loadAccount(env, userId, now);
+  if (!refreshed.meta?.changes) {
+    // Brand-new chat_id: bound distinct new chats for Free accounts atomically in a single D1 batch
+    // using `cloud_sponsored_days` (immune to consent-toggle clears, old-chat revisits, `launch:*`
+    // stand-ins, and concurrent races — and a rejected hourly/daily check never consumes the other cap).
+    if (accountRules(account) === "free" && !chatId.startsWith(LAUNCH_VIEWER_PREFIX)) {
+      const day = utcDay(now);
+      const hourBucket = `fm_seen_chat_h${new Date(now).getUTCHours()}`;
+      const [hourRes, , inserted] = await env.DB.batch([
+        env.DB.prepare(`
+          insert into cloud_sponsored_days (day, user_id, kind, count)
+          select ?1, ?2, ?3, 1
+          where not exists (select 1 from cloud_free_model_viewers where user_id = ?2 and chat_id = ?4)
+            and exists (select 1 from cloud_free_model_consent where user_id = ?2 and ${FREE_YES_STORED_SQL})
+            and coalesce((select count from cloud_sponsored_days where day = ?1 and user_id = ?2 and kind = ?3), 0) < ?5
+            and coalesce((select count from cloud_sponsored_days where day = ?1 and user_id = ?2 and kind = 'fm_seen_chat'), 0) < ?6
+          on conflict (day, user_id, kind) do update set count = count + 1
+        `).bind(day, userId, hourBucket, chatId, FREE_SEEN_CHATS_PER_HOUR, FREE_SEEN_CHATS_PER_DAY),
+        env.DB.prepare(`
+          insert into cloud_sponsored_days (day, user_id, kind, count)
+          select ?1, ?2, 'fm_seen_chat', 1 where changes() > 0
+          on conflict (day, user_id, kind) do update set count = count + 1
+        `).bind(day, userId),
+        env.DB.prepare(`
+          insert into cloud_free_model_viewers (user_id, chat_id, ip, ua, device_type, os, os_version, tracking, country, region, seen_at, datacenter)
+          select ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? where changes() > 0
+          on conflict (user_id, chat_id) do update set ip = excluded.ip, ua = excluded.ua, device_type = excluded.device_type,
+            os = excluded.os, os_version = excluded.os_version, tracking = excluded.tracking, country = excluded.country,
+            region = excluded.region, seen_at = excluded.seen_at, datacenter = excluded.datacenter
+        `).bind(userId, chatId, ip, ua, device.type, device.os, device.osVersion ?? null, device.tracking ?? null, who.country, who.region, now, datacenter),
+      ]);
+      if (!inserted.meta?.changes) {
+        // Distinguish a concurrent duplicate first-report (row already created) from an actual cap hit.
+        const existsNow = !hourRes.meta?.changes && await env.DB.prepare(
+          "select 1 as one from cloud_free_model_viewers where user_id = ? and chat_id = ?",
+        ).bind(userId, chatId).first<{ one: number }>();
+        if (!existsNow) {
+          logCloud("cloud.free_models.seen_chat_cap", { userId });
+          return json({ ok: false });
+        }
+      }
+    } else {
+      // Written only while the answer is still yes, in the same statement: a no that lands meanwhile wins.
+      const looked = await env.DB.prepare(`
+        insert into cloud_free_model_viewers (user_id, chat_id, ip, ua, device_type, os, os_version, tracking, country, region, seen_at, datacenter)
+        select ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+        where exists (select 1 from cloud_free_model_consent where user_id = ? and ${FREE_YES_STORED_SQL})
+        on conflict (user_id, chat_id) do update set ip = excluded.ip, ua = excluded.ua, device_type = excluded.device_type,
+          os = excluded.os, os_version = excluded.os_version, tracking = excluded.tracking, country = excluded.country,
+          region = excluded.region, seen_at = excluded.seen_at, datacenter = excluded.datacenter
+      `).bind(
+        userId, chatId, ip, ua, device.type, device.os, device.osVersion ?? null, device.tracking ?? null, who.country, who.region, now, datacenter,
+        userId,
+      ).run();
+      if (!looked.meta?.changes) return json({ ok: false });
+    }
+  }
+  // The GitHub rule is settled here too, so an account that never read its state is held before its first call.
   await settleForFreeModels(env, account, { now, waitUntil: waitUntilOr(waitUntil) });
   await noteFreeNetwork(env, request, account, now);
   return json({ ok: true });
@@ -513,7 +578,7 @@ async function handleModels(env: GravityEnv, userId: string, now: number): Promi
   });
 }
 
-type ViewerRow = { ip: string | null; ua: string | null; os: string | null; tracking: string | null; country: string | null; region: string | null; seen_at: number };
+type ViewerRow = { ip: string | null; ua: string | null; os: string | null; tracking: string | null; country: string | null; region: string | null; seen_at: number; datacenter: number };
 
 /** One model call, checked in the order the module comment lists, then sent to Gravity or on DAEX's own key. */
 async function handleChat(request: Request, env: GravityEnv, userId: string, now: number, waitUntil?: CloudWaitUntil): Promise<Response> {
@@ -560,7 +625,7 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
   if (!storedFreeYes(consent)) return refuse("free_models_consent");
   const chatId = shortString(request.headers.get(CLOUD_FREE_MODELS_CHAT_HEADER), 160);
   if (!chatId || !isChatId(chatId)) return refuse("free_models_not_watched", "DAEX Free Models run only in a DAEX chat.");
-  const readViewer = () => env.DB.prepare("select ip, ua, os, tracking, country, region, seen_at from cloud_free_model_viewers where user_id = ? and chat_id = ?")
+  const readViewer = () => env.DB.prepare("select ip, ua, os, tracking, country, region, seen_at, datacenter from cloud_free_model_viewers where user_id = ? and chat_id = ?")
     .bind(userId, chatId).first<ViewerRow>();
   const [found, chat, meter] = await Promise.all([
     readViewer(),
@@ -585,7 +650,7 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
   // Only the trusted viewer record identifies the network that opened the chat.
   const viewerRequest = new Request(request.url, { headers: { "cf-connecting-ip": viewer.ip } });
   // Every call counts there, and past the limit all unverified Free Models require GitHub or a card.
-  const networkFull = (await unverifiedLimit(env, viewerRequest, account, "free_model_turn", now, waitUntil)).refusal != null;
+  const networkFull = (await unverifiedLimit(env, viewerRequest, account, "free_model_turn", now, waitUntil, { datacenter: viewer.datacenter === 1 })).refusal != null;
   // The person's country, from their device: the chat's machine may be anywhere.
   // Countries in `GRAVITY_COUNTRIES` outside `GRAVITY_INFERENCE_COUNTRIES`
   // are served strictly on DAEX's own key (never Gravity Inference) when fallback is on.
@@ -990,14 +1055,15 @@ export async function noteFreeModelLaunch(env: GravityEnv, userId: string, reque
   // stand-in reads as that app with none, so no hashed email goes until the phone reports
   // the chat itself (`hashedEmailFor`).
   const iPhoneApp = /CFNetwork|Darwin/.test(ua ?? "");
+  const datacenter = isDatacenterAsn(request) ? 1 : 0;
   await env.DB.prepare(`
-    insert into cloud_free_model_viewers (user_id, chat_id, ip, ua, os, tracking, country, region, seen_at)
-    select ?, ?, ?, ?, ?, null, ?, ?, ?
+    insert into cloud_free_model_viewers (user_id, chat_id, ip, ua, os, tracking, country, region, seen_at, datacenter)
+    select ?, ?, ?, ?, ?, null, ?, ?, ?, ?
     where exists (select 1 from cloud_free_model_consent where user_id = ? and ${FREE_YES_STORED_SQL})
     on conflict (user_id, chat_id) do update set ip = excluded.ip, ua = excluded.ua, os = excluded.os, tracking = null,
-      country = excluded.country, region = excluded.region, seen_at = excluded.seen_at
+      country = excluded.country, region = excluded.region, seen_at = excluded.seen_at, datacenter = excluded.datacenter
   `).bind(
-    userId, `${LAUNCH_VIEWER_PREFIX}${launchId}`, ip, iPhoneApp ? `${IOS_APP_UA_PREFIX}launch` : ua, iPhoneApp ? "ios" : null, who.country, who.region, now,
+    userId, `${LAUNCH_VIEWER_PREFIX}${launchId}`, ip, iPhoneApp ? `${IOS_APP_UA_PREFIX}launch` : ua, iPhoneApp ? "ios" : null, who.country, who.region, now, datacenter,
     userId,
   ).run();
 }
