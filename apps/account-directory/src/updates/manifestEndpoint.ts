@@ -149,6 +149,17 @@ export type UpdatesRequestOptions = UpdatesAdminOptions & {
    */
   resolveUpstreamVersion?: (appId: string, track: UpdateTrack) => Promise<string | null>;
   /**
+   * Optional host check refusing account-scoped update writes (`PUT /updates/track`,
+   * `PUT /updates/install-timing`, `POST /updates/health`) for blocked accounts so
+   * blocked accounts cannot write D1 state or feed auto-brake decisions.
+   */
+  isAccountBlocked?: (userId: string) => Promise<boolean>;
+  /**
+   * Optional host per-account write rate limiter for Traffic Cop account writes
+   * (`settings` for track/install-timing, `health` for health check-ins).
+   */
+  admitAccountWrite?: (userId: string, kind: "settings" | "health", now: number) => Promise<boolean>;
+  /**
    * A machine newly reporting a failed or rolled-back update, with the ring it
    * is in: closed fields only, never a machine, an account or a path. The DAEX
    * host makes it a Sentry warning so a friend's broken update shows at once.
@@ -857,10 +868,16 @@ async function handleSetTrackRequest(
     if (request.method !== "PUT") return fail("bad_request", "That method isn't allowed here.", 405);
     const auth = await authenticateRequired(request, env);
     if (!auth.ok) return auth.response;
+    const now = options.now ?? Date.now();
+    if (options.isAccountBlocked && await options.isAccountBlocked(auth.userId)) {
+      return fail("account_blocked", "This account cannot change update settings.", 403);
+    }
+    if (options.admitAccountWrite && !await options.admitAccountWrite(auth.userId, "settings", now)) {
+      return fail("rate_limited", "Too many update setting requests. Try again soon.", 429);
+    }
     const body = await readJson(request);
     const track = normalizeTrack(body?.track);
     if (!track) return fail("bad_request", "track must be 'stable' or 'beta'.", 400);
-    const now = options.now ?? Date.now();
     const saved = await setAccountUpdateTrack(env.DB, auth.userId, track, now);
     options.onControlEvent?.(auth.userId, { action: "track_changed", track: saved.track }, saved.track, now);
     return json({ ok: true, track: saved.track, updatedAt: saved.updatedAt });
@@ -878,9 +895,16 @@ async function handleSetInstallTimingRequest(
     if (request.method !== "PUT") return fail("bad_request", "That method isn't allowed here.", 405);
     const auth = await authenticateRequired(request, env);
     if (!auth.ok) return auth.response;
+    const now = options.now ?? Date.now();
+    if (options.isAccountBlocked && await options.isAccountBlocked(auth.userId)) {
+      return fail("account_blocked", "This account cannot change update settings.", 403);
+    }
+    if (options.admitAccountWrite && !await options.admitAccountWrite(auth.userId, "settings", now)) {
+      return fail("rate_limited", "Too many update setting requests. Try again soon.", 429);
+    }
     const installTiming = normalizeInstallTiming((await readJson(request))?.installTiming);
     if (!installTiming) return fail("bad_request", `installTiming must be one of: ${INSTALL_TIMINGS.join(", ")}.`, 400);
-    const saved = await setAccountInstallTiming(env.DB, auth.userId, installTiming, options.now ?? Date.now());
+    const saved = await setAccountInstallTiming(env.DB, auth.userId, installTiming, now);
     return json({ ok: true, installTiming: saved.installTiming, updatedAt: saved.updatedAt });
   };
   return withNoStoreCorsHeaders(await inner(), true, corsOrigin);
@@ -902,6 +926,13 @@ async function handleHealthReportRequest(
     if (request.method !== "POST") return fail("bad_request", "That method isn't allowed here.", 405);
     const auth = await authenticateRequired(request, env);
     if (!auth.ok) return auth.response;
+    const now = options.now ?? Date.now();
+    if (options.isAccountBlocked && await options.isAccountBlocked(auth.userId)) {
+      return fail("account_blocked", "This account cannot report update health.", 403);
+    }
+    if (options.admitAccountWrite && !await options.admitAccountWrite(auth.userId, "health", now)) {
+      return fail("rate_limited", "Too many health check-ins from this account. Try again later.", 429);
+    }
     const machineKey = requestMachineKey(request);
     if (!machineKey) return fail("machine_key_required", "Health check-ins need this computer's machine key.", 400);
     const body = await readJson(request);
@@ -919,7 +950,6 @@ async function handleHealthReportRequest(
       options.onFailure?.("updates.health_unknown_machine", { code: "unknown_machine", platform: input.platform, track: input.track });
       return fail("unknown_machine", "This computer isn't registered to your account yet.", 403);
     }
-    const now = options.now ?? Date.now();
     const [machineHash, accountHash, ringName] = await Promise.all([
       machineHashFor(input.appId, auth.userId, machineKey),
       accountHashFor(input.appId, auth.userId),

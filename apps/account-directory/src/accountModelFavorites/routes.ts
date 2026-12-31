@@ -6,6 +6,7 @@ import {
   CLOUD_PATHS,
   type AccountModelFavorites,
 } from "../cloud/contract";
+import { accountBlocked, isCloudBlocked } from "../cloud/blocks";
 import { UNREADABLE_REQUEST_MESSAGE, fail, json, readJson, tooManyRequests } from "../cloud/http";
 import { logCloud, takeRequest } from "../cloud/store";
 import { matchTrustedWebClientOrigin, type WebClientOriginEnv } from "../trustedOrigin";
@@ -120,6 +121,7 @@ export async function handleAccountModelFavoritesRequest(request: Request, env: 
 }
 
 async function handlePut(request: Request, env: AccountModelFavoritesEnv, userId: string, now: number): Promise<Response> {
+  if (await isCloudBlocked(env, userId)) return accountBlocked();
   if (!await takeRequest(env, userId, "settings", now)) return tooManyRequests();
   const body = await readJson(request);
   const add = idList(body?.add);

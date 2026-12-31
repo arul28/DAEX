@@ -95,7 +95,7 @@ import {
   cloudLaneColorOf,
   cloudRemoteSignInOf,
 } from "./contract";
-import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, UUID_PATTERN, badRequest, clippedText, fail, githubOriginOf, launchOriginOf, json, readJson, shortString } from "./http";
+import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, UUID_PATTERN, badRequest, clippedText, fail, githubOriginOf, launchOriginOf, json, readJson, shortString, tooManyRequests } from "./http";
 export { githubOriginOf, launchOriginOf };
 import { cloneOriginOf, hostedRepoGuard, projectKeysOf } from "./repositoryAddresses";
 import { LEGACY_SIZE_MESSAGE, WAKE_PORT, askedSize, cloudSizeFor, cloudSizeForTier, isLegacySize, isRestingStatus, launchSizeFields, launchSizeOf, sizeFactsOf, sizeKeyOf, sizeOfKey, type CloudSize } from "./plans";
@@ -130,6 +130,7 @@ import {
   readSetting,
   reportCloudFailure,
   stripeRules,
+  takeRequest,
   type CloudEnv,
   type ComputerRow,
 } from "./store";
@@ -3917,6 +3918,7 @@ export async function routeLaunches(request: Request, path: string, env: CloudEn
   if (action === "files" && rest.length === 1) {
     if (request.method === "PUT") return handlePutFile(request, env, userId, launchId, rest[0]!, deps.now);
     if (request.method === "GET") {
+      if (!await takeRequest(env, userId, "launch_file_reads", deps.now)) return tooManyRequests();
       const row = await ownLaunch(env, userId, launchId);
       return row ? handleGetFile(env, row, rest[0]!) : notFound();
     }

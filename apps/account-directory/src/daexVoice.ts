@@ -457,9 +457,18 @@ export async function handleDaexVoiceRequest(
     if (request.method !== "GET") {
       return finish(json({ error: DAEX_VOICE_ERRORS.methodNotAllowed }, 405, { allow: "GET" }), "method_not_allowed");
     }
+    let blocked = false;
+    try {
+      if (!await takeRequest(env, caller, "voice_aux", requestStartMs)) {
+        return finish(json({ error: DAEX_VOICE_ERRORS.safetyCap }, 429, { "retry-after": "60" }), "user_call_cap");
+      }
+      blocked = await isCloudBlocked(env, caller);
+    } catch {
+      return finish(json({ error: DAEX_VOICE_ERRORS.upstreamFailed }, 503), "budget_unavailable");
+    }
     ({ plan, comp } = await planOf(env, caller));
     const configured = Boolean(apiKey && apiBase);
-    const eligible = plan !== "free";
+    const eligible = plan !== "free" && !blocked;
     let capped = false;
     if (eligible && configured) {
       try {
@@ -505,6 +514,16 @@ export async function handleDaexVoiceRequest(
 
   if (pathname === WEBRTC_PATH) {
     if (!apiBase) return finish(json({ error: DAEX_VOICE_ERRORS.notConfigured }, 503), "not_configured");
+    try {
+      if (await isCloudBlocked(env, caller)) {
+        return finish(json({ error: "account_blocked" }, 403), "account_blocked");
+      }
+      if (!await takeRequest(env, caller, "voice_aux", requestStartMs)) {
+        return finish(json({ error: DAEX_VOICE_ERRORS.safetyCap }, 429, { "retry-after": "60" }), "user_call_cap");
+      }
+    } catch {
+      return finish(json({ error: DAEX_VOICE_ERRORS.upstreamFailed }, 503), "budget_unavailable");
+    }
     const input = await readBoundedJson(request, 132_000);
     const { interactionId, authToken, offerSdp } = input ?? {};
     if (!input || Object.keys(input).length !== 3
@@ -553,6 +572,13 @@ export async function handleDaexVoiceRequest(
   if (pathname === REVOKE_PATH) {
     if (!apiKey || !apiBase) {
       return finish(json({ error: DAEX_VOICE_ERRORS.notConfigured }, 503), "not_configured");
+    }
+    try {
+      if (!await takeRequest(env, caller, "voice_aux", requestStartMs)) {
+        return finish(json({ error: DAEX_VOICE_ERRORS.safetyCap }, 429, { "retry-after": "60" }), "user_call_cap");
+      }
+    } catch {
+      return finish(json({ error: DAEX_VOICE_ERRORS.upstreamFailed }, 503), "budget_unavailable");
     }
     const body = await readBoundedJson(request, MAX_REVOKE_BODY_BYTES);
     const interactionId = typeof body?.interactionId === "string" ? body.interactionId.trim() : "";
@@ -620,6 +646,13 @@ export async function handleDaexVoiceRequest(
   // Before the plan gate: a call minted on a paid plan settles even if the plan
   // lapsed during it. The plan is read for the log and analytics only.
   if (pathname === USAGE_PATH) {
+    try {
+      if (!await takeRequest(env, caller, "voice_aux", requestStartMs)) {
+        return finish(json({ error: DAEX_VOICE_ERRORS.safetyCap }, 429, { "retry-after": "60" }), "user_call_cap");
+      }
+    } catch {
+      return finish(json({ error: DAEX_VOICE_ERRORS.upstreamFailed }, 503), "budget_unavailable");
+    }
     ({ plan, comp } = await planOf(env, caller).catch(() => ({ plan: undefined, comp: false })));
     const body = await readBoundedJson(request, MAX_USAGE_BODY_BYTES);
     if (!body) return finish(json({ error: DAEX_VOICE_ERRORS.badRequest }, 400), "bad_request");

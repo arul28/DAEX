@@ -10,8 +10,9 @@
 import * as Sentry from "@sentry/cloudflare";
 
 import { captureUpdateControl, type CloudWaitUntil, type UpdateControlEvent } from "./cloud/analytics";
+import { isCloudBlocked } from "./cloud/blocks";
 import { clerkUserIdsFor } from "./cloud/phoneBeta";
-import { admitThrottledReport, logCloud, reportCloudFailure } from "./cloud/store";
+import { admitThrottledReport, logCloud, reportCloudFailure, takeRequest } from "./cloud/store";
 import { readPublicLatestReleases } from "./latestReleases";
 import type { UpdateFailureReport, UpdatesEnv, UpdatesRequestOptions } from "./updates/manifestEndpoint";
 import { DEFAULT_APP_ID, type UpdateTrack } from "./updates/types";
@@ -117,6 +118,8 @@ export function daexUpdatesOptions(
     resolveEmailUserIds: (email) => clerkUserIdsFor(env, email),
     resolveFallbackTrack: (userId, now) => daexLegacyHeartbeatTrack(env.DB, userId, now),
     verifyMachine: (userId, machineKey) => daexMachineRegistered(env.DB, userId, machineKey),
+    isAccountBlocked: (userId) => isCloudBlocked(env, userId),
+    admitAccountWrite: (userId, kind, now) => takeRequest(env, userId, kind === "health" ? "updates_health" : "settings", now),
     resolveUpstreamVersion: async (appId, track) => {
       if (appId !== DEFAULT_APP_ID) return null;
       try {

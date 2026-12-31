@@ -3626,6 +3626,7 @@ function withCors(response: Response, origin: string): Response {
 /** A blocked account's GET of a route it may still read (CONTRACTS 4). */
 function blockedMayRead(method: string, path: string): boolean {
   if (method !== "GET") return false;
+  if (LAUNCH_FILE_ROUTE.test(path)) return false;
   return CLOUD_BLOCKED_READ_ROUTES.some((route) => path === route || path.startsWith(`${route}/`));
 }
 

@@ -11,6 +11,7 @@ import {
   type AccountSpendTotals,
   type AccountSpendTurnResult,
 } from "../cloud/contract";
+import { accountBlocked, isCloudBlocked } from "../cloud/blocks";
 import { UNREADABLE_REQUEST_MESSAGE, fail, json, readJson, tooManyRequests } from "../cloud/http";
 import { logCloud, takeRequest } from "../cloud/store";
 import { refuseSignedOutMachine } from "../machineGrants";
@@ -123,6 +124,7 @@ async function claimWrites(db: D1Database, userId: string, day: string, wanted: 
 }
 
 async function handleReport(request: Request, env: AccountSpendEnv, userId: string, now: number): Promise<Response> {
+  if (await isCloudBlocked(env, userId)) return accountBlocked();
   if (!await takeRequest(env, userId, "spend", now)) return tooManyRequests();
   const body = await readJson(request);
   if (!body || !Array.isArray(body.turns)) return fail("bad_request", UNREADABLE_REQUEST_MESSAGE, 400);
