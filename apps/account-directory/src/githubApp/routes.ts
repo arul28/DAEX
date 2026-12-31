@@ -232,7 +232,7 @@ async function routeRequest(request: Request, env: GithubAppEnv, route: Route | 
     case "signInRead": return handleSignInRead(rt, userId, route.id, now);
     case "token": return handleToken(request, rt, userId, now);
     case "status": return handleStatus(rt, userId);
-    case "grant": return handleDisconnect(rt, userId);
+    case "grant": return handleDisconnect(rt, userId, now);
     case "adopt": return handleAdopt(request, rt, userId, now, waitUntil);
     case "retire": return handleRetire(request, rt, userId, now);
     default: return notFound();
@@ -907,7 +907,16 @@ async function handleStatus(rt: GithubAppRuntime, userId: string): Promise<Respo
   return json(response);
 }
 
-export async function handleDisconnect(rt: GithubAppRuntime, userId: string): Promise<Response> {
+export async function handleDisconnect(
+  rt: GithubAppRuntime,
+  userId: string,
+  now = Date.now(),
+  beforeRemove?: () => Promise<void>,
+): Promise<Response> {
+  const bucket = rt.app.name === "upstream" ? "upstream_disconnect" : "disconnect";
+  const wait = await overLimit(rt.db, userId, bucket, 20, 60 * 60_000, now);
+  if (wait) return rateLimited(wait);
+  if (beforeRemove) await beforeRemove();
   const { existed, deletedAtGitHub } = await removeGrant(rt, userId);
   if (existed) logSignInApp(rt, { event: "github_app.disconnected", userId, deletedAtGitHub });
   const response: GithubAppDisconnectResponse = { ok: true, deletedAtGitHub, revokeAtGitHubUrl: rt.app.revokeUrl(rt.config.clientId) };
