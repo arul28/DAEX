@@ -402,6 +402,22 @@ describe("searchService", () => {
     expect(after.results.length).toBe(0);
   });
 
+  it("does not restore deleted chat metadata or content from an in-flight lookup", async () => {
+    const chat = makeSession({ id: "gone", title: "Vanishing chat" });
+    sessions.push(chat);
+    writeChatLine(chat.id, { type: "user_message", text: "vanishing content" }, "2026-07-05T10:00:00.000Z");
+    service.dispose();
+    service = createService(undefined, async () => {
+      const snapshot = sessions.pop();
+      service.notifySessionChanged(chat.id, "deleted");
+      return snapshot ?? null;
+    });
+    service.notifyChatEvent(chat.id);
+    await service.processPendingNow();
+    expect(sessions).toHaveLength(0);
+    expect(service.indexStatus().docCount).toBe(0);
+  });
+
   it("ranks exact title above prefix above substring above body", async () => {
     sessions.push(
       makeSession({ id: "s-exact", title: "deploy pipeline", lastActivityAt: "2026-01-01T00:00:00.000Z" }),
@@ -526,13 +542,18 @@ describe("searchService", () => {
     sessions.push(makeSession({ id: "busy" }));
     service.dispose();
     let attempts = 0;
-    service = createService(undefined, async () => {
-      if (++attempts === 1) {
-        const writer = openSearchIndexDb(path.join(root, "cache"));
-        writer.db.exec("BEGIN IMMEDIATE");
-        setImmediate(() => writer.close());
-      }
-      return sessions[0];
+    service = createSearchService({
+      ...searchPaths(root),
+      sessions: { list: async () => sessions },
+      // Take the lock after async path probes, immediately before the metadata write.
+      chatHistoryGeneration: () => {
+        if (++attempts === 1) {
+          const writer = openSearchIndexDb(path.join(root, "cache"));
+          writer.db.exec("BEGIN IMMEDIATE");
+          setImmediate(() => writer.close());
+        }
+        return 1;
+      },
     });
     service.startBackfill();
     await service.processPendingNow();
@@ -597,45 +618,37 @@ describe("searchService classification and lane-git dedup", () => {
     fs.rmSync(root, { recursive: true, force: true });
   });
 
+  const makeWorkLane = () => ({
+    id: "lane-work",
+    name: "feature",
+    laneType: "worktree",
+    baseRef: "main",
+    branchRef: "ade/feature",
+    worktreePath: "/tmp/b",
+    parentLaneId: null,
+    childCount: 0,
+    stackDepth: 0,
+    parentStatus: null,
+    isEditProtected: false,
+    status: { dirty: false, ahead: 0, behind: 0 },
+    color: null,
+    icon: null,
+    tags: [],
+    createdAt: "2026-07-01T00:00:00.000Z"
+  });
+
   it("indexes branches only from the primary lane", async () => {
     const lanes = [
       {
+        ...makeWorkLane(),
         id: "lane-primary",
         name: "main",
         laneType: "primary",
-        baseRef: "main",
         branchRef: "main",
-        worktreePath: "/tmp/a",
-        parentLaneId: null,
-        childCount: 0,
-        stackDepth: 0,
-        parentStatus: null,
-        isEditProtected: false,
-        status: { dirty: false, ahead: 0, behind: 0 },
-        color: null,
-        icon: null,
-        tags: [],
-        createdAt: "2026-07-01T00:00:00.000Z"
+        worktreePath: "/tmp/a"
       },
-      {
-        id: "lane-work",
-        name: "feature",
-        laneType: "worktree",
-        baseRef: "main",
-        branchRef: "ade/feature",
-        worktreePath: "/tmp/b",
-        parentLaneId: null,
-        childCount: 0,
-        stackDepth: 0,
-        parentStatus: null,
-        isEditProtected: false,
-        status: { dirty: false, ahead: 0, behind: 0 },
-        color: null,
-        icon: null,
-        tags: [],
-        createdAt: "2026-07-01T00:00:00.000Z"
-      }
-    ] as never[];
+      makeWorkLane()
+    ];
     const listBranches = vi.fn().mockResolvedValue([
       { name: "main", isCurrent: true, isRemote: false, upstream: null },
       { name: "ade/feature", isCurrent: false, isRemote: false, upstream: null }
@@ -664,26 +677,7 @@ describe("searchService classification and lane-git dedup", () => {
   });
 
   it("emits canonical commit deep links", async () => {
-    const lanes = [
-      {
-        id: "lane-work",
-        name: "feature",
-        laneType: "worktree",
-        baseRef: "main",
-        branchRef: "ade/feature",
-        worktreePath: "/tmp/b",
-        parentLaneId: null,
-        childCount: 0,
-        stackDepth: 0,
-        parentStatus: null,
-        isEditProtected: false,
-        status: { dirty: false, ahead: 0, behind: 0 },
-        color: null,
-        icon: null,
-        tags: [],
-        createdAt: "2026-07-01T00:00:00.000Z"
-      }
-    ] as never[];
+    const lanes = [makeWorkLane()];
     const service = createSearchService({
       ...searchPaths(root),
       repoSlug: async () => ({ owner: "owner", name: "repo" }),
