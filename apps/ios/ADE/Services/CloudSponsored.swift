@@ -1173,7 +1173,9 @@ final class CloudSponsoredStore: ObservableObject {
         return
       }
       guard resets == resetCount else { return }
-      if pausedRecovery, AccountCloudStore.shared.account?.freeModels?.throttle != nil {
+      if pausedRecovery,
+         let freeModels = AccountCloudStore.shared.account?.freeModels,
+         freeModels.throttle != nil || freeModels.hold != nil {
         SyncMenuSafePublisher.shared.service.refreshCloudServerIfStale(force: true)
       }
     }

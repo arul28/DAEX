@@ -165,7 +165,8 @@ final class ModelPickerStore: ObservableObject {
       CrashReporting.breadcrumb("model-picker", message: "favorite refused by the account")
       return try? await accountFavorites.fetch()
     } catch AccountModelFavoritesClient.FavoritesError.blocked {
-      // Account blocked from syncing favorites: roll back cleanly without firing a noisy transport breadcrumb.
+      // Account blocked from syncing favorites: record expected breadcrumb and roll back cleanly.
+      CrashReporting.breadcrumb("model-picker", message: "favorite change blocked by account")
       return nil
     } catch AccountModelFavoritesClient.FavoritesError.stale {
       // Another account now: nothing was saved; its list comes with the next read.

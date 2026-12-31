@@ -410,9 +410,10 @@ extension HubInlineComposer {
       if change?.unconfirmed != true { HubNewProjectRequest.clearAll() }
       if change?.code == "verification_required" || change?.code == "unverified_ip_rate_limited" {
         let account = AccountCloudStore.shared.account
+        let mentionsGitHub = change?.message.localizedCaseInsensitiveContains("github") == true
         let isDeviceCreditRefusal = change?.code == "verification_required" && (
-          account?.freePlan?.state == "refused"
-          || change?.message.localizedCaseInsensitiveContains("already used another account") == true
+          change?.message.localizedCaseInsensitiveContains("already used another account") == true
+          || (!mentionsGitHub && account?.freePlan?.state == "refused")
         )
         errorIsGitHubHold = !isDeviceCreditRefusal
         errorMessage = isDeviceCreditRefusal

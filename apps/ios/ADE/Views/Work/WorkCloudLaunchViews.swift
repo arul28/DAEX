@@ -756,8 +756,9 @@ struct WorkCloudLaunchSetupCard: View {
       if entry.failed, !entry.cancelled, let github = entry.startGitHubAction {
         VStack(alignment: .leading, spacing: 6) {
           switch github.kind {
-          case .connectOAuth:
-            let switchesGitHub = AccountCloudStore.shared.account.map { $0.hasSwitchableGitHubHold || $0.hasYoungGitHubLogin } == true
+          case .connectOAuth(let allowSwitch):
+            let switchesGitHub = allowSwitch
+              && AccountCloudStore.shared.account.map { $0.hasSwitchableGitHubHold || $0.hasYoungGitHubLogin } == true
             WorkChatLaunchCapsuleButton(
               title: accountGitHub.connecting ? "Connecting…" : (switchesGitHub ? "Switch GitHub account" : github.label),
               symbol: "link",

@@ -2069,6 +2069,7 @@ struct WorkTurnErrorBlockView: View, Equatable {
   private var makerKey: String? {
     guard card.offersModelSwitch,
           card.freeModelRefusal != .noAdsAll,
+          card.freeModelRefusal != .noCards,
           card.freeModelRefusal != .locked,
           card.freeModelRefusal != .tooLarge,
           let label = card.turnModelLabel ?? fallbackModelLabel else { return nil }

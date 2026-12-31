@@ -763,9 +763,10 @@ struct RemoteProjectAddSheet: View {
     } catch {
       let change = error as? AccountProjectsClient.ChangeError
       let code = change?.code
+      let mentionsGitHub = change?.message.localizedCaseInsensitiveContains("github") == true
       let isDeviceCreditRefusal = code == "verification_required" && (
-        AccountCloudStore.shared.account?.freePlan?.state == "refused"
-        || change?.message.localizedCaseInsensitiveContains("already used another account") == true
+        change?.message.localizedCaseInsensitiveContains("already used another account") == true
+        || (!mentionsGitHub && AccountCloudStore.shared.account?.freePlan?.state == "refused")
       )
       if (code == "verification_required" && !isDeviceCreditRefusal) || code == "unverified_ip_rate_limited" {
         needsVerification = true
@@ -860,8 +861,9 @@ struct RemoteProjectAddSheet: View {
     if let change = error as? AccountProjectsClient.ChangeError {
       if change.code == "verification_required" {
         let account = AccountCloudStore.shared.account
-        if account?.freePlan?.state == "refused"
-          || change.message.localizedCaseInsensitiveContains("already used another account") {
+        let mentionsGitHub = change.message.localizedCaseInsensitiveContains("github")
+        if change.message.localizedCaseInsensitiveContains("already used another account")
+          || (!mentionsGitHub && account?.freePlan?.state == "refused") {
           return cloudPhoneWords(change.message)
             ?? "This computer already used another account's free plan."
         }
@@ -873,7 +875,11 @@ struct RemoteProjectAddSheet: View {
         return cloudPhoneWords(change.message)
           ?? "This network has reached its limit for unverified accounts. Connect a GitHub account (at least 30 days old) to continue."
       }
-      return cloudPhoneWords(change.message) ?? "\(Brand.name) couldn't complete that right now."
+      // Only sanitize server-originated responses; keep locally built GitHub/repo validation errors intact.
+      if change.status != nil {
+        return cloudPhoneWords(change.message) ?? "\(Brand.name) couldn't complete that right now."
+      }
+      return change.message
     }
     return SyncUserFacingError.message(for: error)
   }

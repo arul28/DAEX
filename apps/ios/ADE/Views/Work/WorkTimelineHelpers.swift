@@ -6728,6 +6728,8 @@ func eventCard(
         switch held {
         case .modelDayOver: body = "Resets at \(workAdeFreeResetTime(workAdeFreeNextReset(after: date)))."
         case .consent: body = "Ads pay for \(Brand.name) Free Models. Turn ads on to resend this message, or switch models."
+        case .noCards:
+          body = "Ads pay for these models, and none was asked for during a long stretch of work. Send a message with this chat on screen to bring them back."
         case .locked:
           let cleaned = cloudPhoneWords(message)
           let vague = cleaned?.range(of: "Check your account in (ADE|DAEX) for details", options: [.regularExpression, .caseInsensitive]) != nil

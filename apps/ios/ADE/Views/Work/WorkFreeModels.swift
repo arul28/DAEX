@@ -281,6 +281,7 @@ func workAdeFreeDayIsUsed(_ message: String) -> Bool {
 /// A refusal of one DAEX Free Model while others run (`adeFreeModelsRefusal.ts`),
 /// by the server's code for ad delivery, verification, plan or usage limits.
 enum WorkAdeFreeHeldRefusal: String {
+  case noCards = "free_models_no_cards"
   case noAds = "free_models_no_ads"
   case noAdsAll = "free_models_no_ads_all"
   case connectGitHub = "free_models_connect_github"
@@ -297,6 +298,7 @@ enum WorkAdeFreeHeldRefusal: String {
   var title: String {
     switch self {
     case .consent: return "Ads are off"
+    case .noCards: return "\(Brand.name) Free Models are paused"
     case .noAds: return "This model needs ads"
     case .noAdsAll: return "\(Brand.name) Free Models are paused"
     case .connectGitHub: return "Free model limit reached"
@@ -346,6 +348,10 @@ func workAdeFreeHeldRefusal(message: String, detail: String?) -> WorkAdeFreeHeld
     || matches("to unlock (ADE|DAEX) Free Models|(ADE|DAEX) Free Models (need a GitHub account|are locked|unlock (on |when |once ))|already unlocked (ADE|DAEX) Free Models") {
     return .locked
   }
+  if carries(WorkAdeFreeHeldRefusal.noCards.rawValue)
+    || matches("(ADE|DAEX) Free Models are paid for by the (sponsored cards|ads)") {
+    return .noCards
+  }
   if carries(WorkAdeFreeHeldRefusal.tooLarge.rawValue)
     || matches("too (long|large) for (ADE|DAEX) Free Models") {
     return .tooLarge
@@ -353,9 +359,11 @@ func workAdeFreeHeldRefusal(message: String, detail: String?) -> WorkAdeFreeHeld
   if message.localizedCaseInsensitiveContains("used today's allowance for this model") { return .modelDayOver }
   if carries(WorkAdeFreeHeldRefusal.modelDayOver.rawValue), message.localizedCaseInsensitiveContains("daily free limit reached") { return .modelDayOver }
   let dayOver = message.range(of: "(comes back|resets) \(workAdeFreeResetWords)", options: [.regularExpression, .caseInsensitive]) != nil
-  if carries(WorkAdeFreeHeldRefusal.modelDayOver.rawValue) && dayOver { return .modelDayOver }
-  if matches("\\bfree_models_[a-z_]+\\b")
-    || matches("(ADE|DAEX) Free Models are paid for by the (sponsored cards|ads)") {
+  if carries(WorkAdeFreeHeldRefusal.modelDayOver.rawValue) {
+    // Minute limits share `free_models_limit`; leave non-day-over ones on the standard rate-limit card.
+    return dayOver ? .modelDayOver : nil
+  }
+  if matches("\\bfree_models_[a-z_]+\\b") {
     return .other
   }
   return nil
@@ -1836,27 +1844,35 @@ struct WorkFreeModelsChatNotice: View {
 
   var body: some View {
     if let line {
-      HStack(alignment: .firstTextBaseline, spacing: 6) {
-        Image(systemName: line.symbol)
-          .font(.system(size: 10.5, weight: .medium))
-          .foregroundStyle(ADEColor.textMuted)
-          .accessibilityHidden(true)
-        Text(line.text)
-          .font(.system(size: 12))
-          .foregroundStyle(ADEColor.textSecondary)
-          .fixedSize(horizontal: false, vertical: true)
-        if let action = line.action {
-          Spacer(minLength: 4)
-          Button(actionLabel(action)) { run(action) }
-            .font(.system(size: 12, weight: .semibold))
-            .foregroundStyle(ADEColor.accent)
-            .buttonStyle(.plain)
-            .disabled(action == .connectGitHub && github.connecting)
-            .accessibilityIdentifier(
-              action == .unlock ? "Work.FreeModels.ChatNotice.Unlock"
-                : action == .connectGitHub ? "Work.FreeModels.ChatNotice.ConnectGitHub"
-                : "Work.FreeModels.ChatNotice.Tracking"
-            )
+      VStack(alignment: .leading, spacing: 4) {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+          Image(systemName: line.symbol)
+            .font(.system(size: 10.5, weight: .medium))
+            .foregroundStyle(ADEColor.textMuted)
+            .accessibilityHidden(true)
+          Text(line.text)
+            .font(.system(size: 12))
+            .foregroundStyle(ADEColor.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+          if let action = line.action {
+            Spacer(minLength: 4)
+            Button(actionLabel(action)) { run(action) }
+              .font(.system(size: 12, weight: .semibold))
+              .foregroundStyle(ADEColor.accent)
+              .buttonStyle(.plain)
+              .disabled(action == .connectGitHub && github.connecting)
+              .accessibilityIdentifier(
+                action == .unlock ? "Work.FreeModels.ChatNotice.Unlock"
+                  : action == .connectGitHub ? "Work.FreeModels.ChatNotice.ConnectGitHub"
+                  : "Work.FreeModels.ChatNotice.Tracking"
+              )
+          }
+        }
+        if line.action == .connectGitHub, let problem = github.problem {
+          Text(problem)
+            .font(.caption)
+            .foregroundStyle(ADEColor.dangerText)
+            .fixedSize(horizontal: false, vertical: true)
         }
       }
       .frame(maxWidth: .infinity, alignment: .leading)

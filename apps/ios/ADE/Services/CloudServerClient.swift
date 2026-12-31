@@ -1737,7 +1737,8 @@ func cloudServerFailure(status: Int, body: Data) -> CloudServerClient.Failure {
       code: code,
       reason: detail?.reason.flatMap { nonEmptyTrimmed($0) },
       installUrl: detail?.installUrl.flatMap { nonEmptyTrimmed($0) },
-      actionLabel: detail?.actionLabel.flatMap { nonEmptyTrimmed($0) }
+      actionLabel: detail?.actionLabel.flatMap { nonEmptyTrimmed($0) },
+      message: message
     )
     return .refused(code: code, message: message ?? "\(Brand.cloudName) can't do that right now.", github: github)
   }
@@ -1752,7 +1753,7 @@ func cloudServerFailure(status: Int, body: Data) -> CloudServerClient.Failure {
 /// `repo_not_selected`).
 struct CloudGitHubRefusalAction: Equatable {
   enum Kind: Equatable {
-    case connectOAuth
+    case connectOAuth(allowSwitch: Bool = false)
     case openInstallURL(URL)
   }
 
@@ -1768,6 +1769,7 @@ struct CloudGitHubRefusalAction: Equatable {
   }
 
   static let codes: Set<String> = ["github_app_not_installed", "git_credential_missing", "github_required", "free_github_hold", "unverified_ip_rate_limited"]
+  private static let switchableCodes: Set<String> = ["github_required", "free_github_hold", "unverified_ip_rate_limited"]
 
   init(label: String, kind: Kind) {
     self.label = label
@@ -1780,9 +1782,12 @@ struct CloudGitHubRefusalAction: Equatable {
   }
 
   /// Nil for a refusal that isn't about GitHub access.
-  init?(code: String, reason: String?, installUrl: String?, actionLabel: String?) {
+  init?(code: String, reason: String?, installUrl: String?, actionLabel: String?, message: String? = nil) {
     guard Self.codes.contains(code) else { return nil }
-    if code == "free_github_hold" && reason == "checking" { return nil }
+    if code == "free_github_hold",
+       reason == "checking" || message?.localizedCaseInsensitiveContains("checking your github") == true {
+      return nil
+    }
     let parsedURL = installUrl
       .flatMap { URL(string: $0) }
       .flatMap { $0.scheme == "https" && $0.host == "github.com" ? $0 : nil }
@@ -1793,7 +1798,7 @@ struct CloudGitHubRefusalAction: Equatable {
       let defaultLabel = reason == "repo_not_selected" ? "Select repo on GitHub" : "Install on GitHub"
       self.init(label: actionLabel ?? defaultLabel, kind: .openInstallURL(parsedURL ?? adeGitHubAppInstallURL))
     } else {
-      self.init(label: actionLabel ?? "Connect GitHub", kind: .connectOAuth)
+      self.init(label: actionLabel ?? "Connect GitHub", kind: .connectOAuth(allowSwitch: Self.switchableCodes.contains(code)))
     }
   }
 }

@@ -392,7 +392,9 @@ struct WorkSponsoredDockSlot: View {
       guard !Task.isCancelled else { return }
       if let ad = answer.shownAd, let key = answer.key {
         timedCard = (key, ad)
-        if liveContext.freeModels != nil, AccountCloudStore.shared.account?.freeModels?.throttle != nil {
+        if liveContext.freeModels != nil,
+           let accountFree = AccountCloudStore.shared.account?.freeModels,
+           accountFree.throttle != nil || accountFree.hold != nil {
           SyncMenuSafePublisher.shared.service.refreshCloudServerIfStale(force: true)
         }
         waitSec = max(everySec, (answer.retryInMs ?? 0) / 1000)
