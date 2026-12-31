@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.161] - 2026-12-31
+
+DAEX 1.2.161 lets you review pull requests while your Cloud computer sleeps, loads earlier Lead messages on iPhone, and keeps Windows responsive while OpenCode starts.
+
+### Improved
+
+- Review, comment on and merge GitHub pull requests without waking a sleeping DAEX Cloud computer (#4299).
+- See which GitHub account needs attention and switch accounts directly from the notice on desktop, web and iPhone (#4317).
+- On Free, cloud install links and TestFlight builds now usually require an eligible GitHub account at least 30 days old or a card on file (#4316).
+- DAEX adds safeguards against automated misuse of Free Models, cloud computers and shared services (#4313, #4314, #4315, #4318, #4319, #4320, #4321, #4322, #4324, #4325).
+- DAEX automatically archives finished terminals created by agent watches and keeps their logs available (#4297).
+- Long chats use less disk space and large file comparisons open faster (#4298).
+- Pull request lists do less work when checking which requests belong to a stack (#4323).
+
+### Fixed
+
+- The merge window shows only the merge methods your repository allows (#4299).
+- DAEX stops repeating failed project recovery checks in quick succession (#4303).
+- Provider icons in Usage can recover after a temporary download failure (#4308).
+- Blocked click reports leave out private page details (#4304).
+
+### iOS
+
+- Pull down to load earlier Lead messages even when the conversation fits on one screen (#4297).
+- Browse mentions without losing your draft or closing the keyboard (#4297).
+- A temporary database lock no longer clears the offline copy of your chats (#4309).
+
+### Windows
+
+- DAEX starts the bundled OpenCode executable in the background so you can keep working while it launches (#4326).
+- DAEX loads small scripts and styles without temporary copies and avoids repeatedly opening the Antigravity session database (#4305).
+
 ## [1.2.160] - 2026-12-30
 
 DAEX 1.2.160 keeps every chat and CLI on the exact account or API key you picked, brings multi-account GitHub Copilot and clearer OpenCode billing across every client, and recovers interrupted DAEX Cloud CLI sign-ins cleanly.
@@ -3509,7 +3541,8 @@ ADE is now DAEX. Existing projects, chats and the `ade` command keep working.
 
 - Initial public release.
 
-[Unreleased]: https://github.com/arul28/DAEX/compare/v1.2.160...HEAD
+[Unreleased]: https://github.com/arul28/DAEX/compare/v1.2.161...HEAD
+[1.2.161]: https://github.com/arul28/DAEX/compare/v1.2.160...v1.2.161
 [1.2.160]: https://github.com/arul28/DAEX/compare/v1.2.159...v1.2.160
 [1.2.159]: https://github.com/arul28/DAEX/compare/v1.2.158...v1.2.159
 [1.2.158]: https://github.com/arul28/DAEX/compare/v1.2.157...v1.2.158
