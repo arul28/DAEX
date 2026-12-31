@@ -122800,6 +122800,18 @@ ${schedule.prompt}`
     resumeSession,
     listSessions,
     listRosterLiveSessions,
+    // While a project drive is unavailable the roster cannot hydrate a chat
+    // or read its transcript. The caller checks the last known visible rows.
+    getRosterWorkInMemory(sessionId: string) {
+      const managed = managedSessions.get(sessionId);
+      if (!managed || managed.closed || managed.deleted || managed.draftWarm || archivingChats.has(sessionId)) return null;
+      const { session } = managed;
+      if (session.archivedAt || hiddenChatMarker(session) || session.botId || session.automationRunId
+        || (session.surface && session.surface !== "work")) return null;
+      const awaitingInput = hasOpenQuestion(managed) || managed.openDeviceCards.size > 0;
+      if (!awaitingInput && session.status !== "active" && !totalBackgroundWork(runtimeBackgroundWork(managed.runtime))) return null;
+      return { laneId: session.laneId, awaitingInput, lastActivityAt: session.lastActivityAt };
+    },
     getRunMetaLight,
     getLiveWork,
     getKnownLiveTranscriptFlushState: readKnownLiveTranscriptFlushState,

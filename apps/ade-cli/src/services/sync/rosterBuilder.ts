@@ -32,6 +32,7 @@ import type { SessionActivePrWatch } from "../../../../desktop/src/shared/prWatc
 import type { SessionToolUse } from "../../../../desktop/src/shared/sessionToolUse";
 import { spawnTakeoverMark } from "../../../../desktop/src/shared/sessionSpawnNesting";
 import {
+  SESSIONS_INVALIDATED_SESSION_ID,
   isTrackedAgentCliToolType,
   type TerminalRuntimeState,
   type TerminalSessionStatus,
@@ -46,6 +47,7 @@ import { cloudComputerIsForMainCheckout } from "../../../../desktop/src/main/ser
 import { isAdeCloudComputer } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
 import { assertStorageAnswering, unansweringRootOf } from "../../../../desktop/src/main/services/state/unansweringRoots";
 import { readRosterDbOffThread } from "./rosterDiskReaderWorker";
+import type { EventBuffer } from "../../eventBuffer";
 import type { SyncForeignChatTranscriptResolver } from "./syncHostService";
 
 // The roster opens each project's `.ade/ade.db` read-only with `node:sqlite`
@@ -156,6 +158,7 @@ export type RosterAgentChatService = {
   ): Promise<RosterLiveSession[]>;
   /** Lightweight roster-specific live projection; skips full summary hydration & sidecar re-reads. */
   listRosterLiveSessions?(): Promise<RosterLiveSession[]>;
+  getRosterWorkInMemory?(sessionId: string): { laneId: string; awaitingInput: boolean; lastActivityAt: string } | null;
   /** chatLogV2 freshness for a chat; live counter for loaded sessions. */
   getChatLogState?(sessionId: string): AgentChatLogState | null;
 };
@@ -190,6 +193,7 @@ function isRosterPlainShellToolType(toolType: string | null | undefined): boolea
 export type RosterBootedScope = {
   runtime: {
     agentChatService?: RosterAgentChatService | null;
+    eventBuffer?: Pick<EventBuffer, "subscribe">;
     ptyService?: RosterPtyService | null;
     /** The booted project's own open database (statements are kept prepared). */
     db?: RosterLiveDb | null;
@@ -1403,6 +1407,65 @@ function emptyRosterProject(record: RosterProjectRecord, account: RosterAccountF
   };
 }
 
+// Busy chats can be archived. Only carry forward chats this runtime
+// actually showed, and revoke visibility on edits, including mid-scan.
+type LiveVisibility = {
+  service?: RosterAgentChatService;
+  revision: number;
+  project?: SyncRosterProject;
+  eligible: Set<string>;
+};
+const liveVisibility = new WeakMap<RosterBootedScope["runtime"], LiveVisibility>();
+
+function trackVisibility(runtime: RosterBootedScope["runtime"]): LiveVisibility | undefined {
+  if (!runtime.eventBuffer || !runtime.agentChatService?.getRosterWorkInMemory) return;
+  const existing = liveVisibility.get(runtime);
+  if (existing) return existing;
+  const state: LiveVisibility = { revision: 0, eligible: new Set() };
+  runtime.eventBuffer.subscribe(({ category, payload }) => {
+    if (category !== "runtime") return;
+    if (payload.type === "terminal_session_changed") {
+      const id = (payload.event as { sessionId?: string } | undefined)?.sessionId;
+      if (!id || id === SESSIONS_INVALIDATED_SESSION_ID) state.eligible.clear();
+      else state.eligible.delete(id);
+    } else if (payload.type === "lane_lifecycle_event" || payload.type === "lane_delete_event") {
+      state.eligible.clear();
+    } else return;
+    if (!state.eligible.size) state.project = undefined;
+    state.revision++;
+  });
+  liveVisibility.set(runtime, state);
+  return state;
+}
+
+function reportLiveWork(
+  project: SyncRosterProject,
+  state: LiveVisibility | undefined,
+  service: RosterAgentChatService | null | undefined,
+): SyncRosterProject {
+  const previous = state?.project;
+  if (!state || !previous || service !== state.service || !service?.getRosterWorkInMemory || previous.projectId !== project.projectId
+    || previous.rootPath !== project.rootPath || previous.accountProjectId !== project.accountProjectId
+    || previous.githubRepoId !== project.githubRepoId) return project;
+  const lanes = new Set<string>();
+  for (const chat of previous.chats) {
+    if (!state.eligible.has(chat.id)) continue;
+    const work = service.getRosterWorkInMemory(chat.id);
+    if (!work || work.laneId !== chat.laneId) continue;
+    lanes.add(chat.laneId);
+    const { id, laneId, title, toolType, snoozedAt, snoozedUntil, spawnKind, orchestrationParentSessionId } = chat;
+    project.chats.push(withoutNullFields({
+      id, laneId, title, toolType, snoozedAt, snoozedUntil, spawnKind, orchestrationParentSessionId,
+      status: work.awaitingInput ? "awaiting" as const : "running" as const,
+      awaitingInput: work.awaitingInput, lastActivityAt: work.lastActivityAt,
+    }));
+    if (work.awaitingInput) project.attentionCount++;
+    else if (!isSessionSnoozed(chat)) project.runningCount++;
+  }
+  project.lanes = previous.lanes.filter((lane) => lanes.has(lane.id));
+  return project;
+}
+
 function unavailable(record: RosterProjectRecord, scopes: RosterScopeRegistry): boolean {
   return scopes.isOpenBlocked(record.projectId)
     || folderIsNotAnswering(record.rootPath)
@@ -1443,13 +1506,17 @@ async function buildRosterProject(
         ),
       ])
     : null;
-  // An open scope still reads SQLite, sidecars and transcripts. Without
-  // them we cannot tell archived or private chats from visible live work.
-  const booted = Boolean(scope?.runtime.agentChatService);
-  const empty = () => emptyRosterProject(record, account, booted);
+  const service = scope?.runtime.agentChatService;
+  const booted = Boolean(service);
+  const visibility = scope ? trackVisibility(scope.runtime) : undefined;
+  const revision = visibility?.revision;
+  const offline = () => {
+    const project = emptyRosterProject(record, account, booted);
+    return scopeRegistry.isOpenBlocked(record.projectId) ? project : reportLiveWork(project, visibility, service);
+  };
   if (unavailable(record, scopeRegistry)) {
     if (currentScan()) evictProjectDisk(record.rootPath);
-    return empty();
+    return offline();
   }
   const available = folderReadGuard(record.rootPath);
   const current = () => currentScan() && available();
@@ -1458,11 +1525,11 @@ async function buildRosterProject(
   const liveDb = scope?.runtime.db;
   const disk = (liveDb ? readProjectFromLiveDb(liveDb, logger) : null)
     ?? await readProjectFromDisk(layout, current, logger);
-  if (!available()) return empty();
+  if (!available()) return offline();
   // The link is part of the key: a sign-out must drop it from a memoized row.
   const recordKey = rosterRecordKey(record, account);
   const sidecarFolderStat = await readSidecarFolderStat(layout.chatSessionsDir);
-  if (!available()) return empty();
+  if (!available()) return offline();
   const nowMs = Date.now();
   const sidecarFolderIdentity = sidecarFolderStat?.identity ?? null;
   const memo = unbootedProjectMemo.get(record.projectId);
@@ -1500,7 +1567,7 @@ async function buildRosterProject(
     // A booted-scope overlay is best-effort; fall back to disk-only fidelity.
   }
 
-  if (!available()) return empty();
+  if (!available()) return offline();
   const visibleLanes = disk.lanes
     .filter((lane) => laneExistsOnDisk(lane, record.rootPath))
     .sort(compareLanes);
@@ -1515,7 +1582,7 @@ async function buildRosterProject(
   const sidecarBySessionId = rowsNeedingSidecars.length > 0
     ? await readProjectSidecars(layout.chatSessionsDir, sidecarFolderStat, rowsNeedingSidecars, current)
     : new Map<string, Sidecar | null>();
-  if (!available()) return empty();
+  if (!available()) return offline();
   const identitySessionIds = new Set<string>();
   for (const row of visibleRows) {
     const liveIdentityKey = liveBySessionId.get(row.id)?.identityKey?.trim() || null;
@@ -1769,7 +1836,14 @@ async function buildRosterProject(
   if (!current()) return project;
   if (booted) {
     unbootedProjectMemo.delete(record.projectId);
-    return reuseUnchangedBootedProject(record.projectId, project);
+    const result = reuseUnchangedBootedProject(record.projectId, project);
+    if (visibility && visibility.revision === revision) {
+      visibility.service = service ?? undefined;
+      visibility.project = result;
+      visibility.eligible = new Set(chats.filter((chat) => liveBySessionId.get(chat.id)?.sidecarResolved === true
+        && !chat.chatSessionId && isRosterTopLevelToolType(chat.toolType)).map((chat) => chat.id));
+    }
+    return result;
   }
   bootedProjectReuseCache.delete(record.projectId);
   unbootedProjectMemo.set(record.projectId, {

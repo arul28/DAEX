@@ -1,5 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
+import { spawnOffThread } from "../../../../desktop/src/main/services/shared/offThreadSpawn";
+import { isEmbeddedAdeRuntime } from "../../../../desktop/src/main/services/shared/processExecution";
 import { pathKey } from "../../../../desktop/src/main/services/shared/pathCompare";
 import { withTimeout } from "../../../../desktop/src/main/services/shared/withTimeout";
 import { worktreeParentFromPath } from "../../../../desktop/src/shared/linkedWorktree";
@@ -185,41 +187,78 @@ function answerWithin(entry: PresenceEntry, budgetMs: number): ProjectFolderStat
   return entry.state;
 }
 
-// A timed-out stat still owns a libuv worker. Reserve two of the default
-// four for other work, and let another drive pass a stalled drive's queue.
-const probingVolumes = new Set<string>();
+// When the libuv probe stalls, check other volumes in disposable
+// processes. Only a positive answer is usable: never prune on a child failure.
+export const FOLDER_PROBE_COMMAND = "__ade-folder-probe";
+
+function isolatedFolderProbe(rootPath: string): Promise<ProjectFolderState> {
+  const args = isEmbeddedAdeRuntime()
+    ? [FOLDER_PROBE_COMMAND]
+    : ["-e", "process.exitCode = require('node:fs').statSync(process.env.ADE_PROBE_FOLDER, {throwIfNoEntry:false})?.isDirectory() ? 0 : 1"];
+  return new Promise<ProjectFolderState>((resolve) => {
+    const child = spawnOffThread(process.execPath, args, {
+      envPatch: { ELECTRON_RUN_AS_NODE: "1", NODE_OPTIONS: undefined, ADE_PROBE_FOLDER: rootPath },
+    });
+    // Keep the slot through actual exit even after the caller's deadline.
+    // A late positive answer is useful on the next list, especially on Windows.
+    const timer = setTimeout(() => child.kill("SIGKILL"), 1_500);
+    const finish = (code: number | null) => {
+      clearTimeout(timer);
+      resolve(code === 0 ? "present" : "unknown");
+    };
+    child.once("close", finish);
+    child.once("error", () => finish(null));
+  });
+}
+
+// Never abandon a stat that still holds a libuv worker. Use one of the
+// default four so two root monitors can stall and leave one worker free.
+let pooledVolume: string | null = null;
 const waitingProbes = new Set<() => void>();
+const isolatedVolumes = new Set<string>();
+type ProbeSlot = "pool" | "isolated";
+
+function acquireProbe(volume: string): Promise<ProbeSlot | null> {
+  return new Promise((resolve) => {
+    let allowIsolation = false;
+    const admit = (slot: ProbeSlot | null) => {
+      waitingProbes.delete(tryStart);
+      clearTimeout(slow);
+      clearTimeout(expiry);
+      if (slot === "pool") pooledVolume = volume;
+      if (slot === "isolated") isolatedVolumes.add(volume);
+      resolve(slot);
+    };
+    const tryStart = () => {
+      if (pooledVolume === volume || isolatedVolumes.has(volume)) return;
+      if (pooledVolume === null) admit("pool");
+      else if (allowIsolation && isolatedVolumes.size < 2) admit("isolated");
+    };
+    const slow = setTimeout(() => {
+      allowIsolation = true;
+      tryStart();
+    }, FOLDER_ANSWER_MS);
+    const expiry = setTimeout(() => admit(null), FOLDER_CHECK_BUDGET_MS);
+    waitingProbes.add(tryStart);
+    tryStart();
+  });
+}
 
 async function probeFolder(rootPath: string): Promise<ProjectFolderState> {
   const volume = pathKey(volumeOf(rootPath));
-  const available = () => probingVolumes.size < 2 && !probingVolumes.has(volume);
-  if (!available()) {
-    let tryStart!: () => void;
-    const slot = new Promise<boolean>((resolve) => {
-      tryStart = () => {
-        if (!available()) return;
-        waitingProbes.delete(tryStart);
-        probingVolumes.add(volume);
-        resolve(true);
-      };
-      waitingProbes.add(tryStart);
-    });
-    if (!await withTimeout(slot, FOLDER_CHECK_BUDGET_MS)) {
-      waitingProbes.delete(tryStart);
-      return "unknown";
-    }
-  } else {
-    probingVolumes.add(volume);
-  }
+  const slot = await acquireProbe(volume);
+  if (!slot) return "unknown";
   try {
+    if (slot === "isolated") return await isolatedFolderProbe(rootPath);
     return (await fs.promises.stat(rootPath)).isDirectory() ? "present" : "gone";
   } catch (error) {
-    return isMissing(error as NodeJS.ErrnoException) ? await absentFolderState(rootPath) : "unknown";
+    return slot === "pool" && isMissing(error as NodeJS.ErrnoException) ? await absentFolderState(rootPath) : "unknown";
   } finally {
-    probingVolumes.delete(volume);
+    if (slot === "isolated") isolatedVolumes.delete(volume);
+    else pooledVolume = null;
     for (const start of waitingProbes) {
       start();
-      if (probingVolumes.size >= 2) break;
+      if (pooledVolume !== null && isolatedVolumes.size >= 2) break;
     }
   }
 }

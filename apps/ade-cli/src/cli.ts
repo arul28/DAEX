@@ -653,7 +653,7 @@ import {
 } from "./services/projects/accountProjectSelector";
 import { createGithubRepoLookup, type GithubApiRequest } from "./services/projects/githubRepoLookup";
 import { createSavedGithubHeaderSweep } from "./services/github/savedGithubHeaderCleanup";
-import { folderIsNotAnswering, readProjectFolderMarks, readProjectFolderStates } from "./services/projects/projectFolderPresence";
+import { FOLDER_PROBE_COMMAND, folderIsNotAnswering, readProjectFolderMarks, readProjectFolderStates } from "./services/projects/projectFolderPresence";
 import { isDevTestMachineHome, isDevTestMachineProcess } from "./services/sync/devTestMachine";
 import type { SyncProjectCatalogListOptions, SyncProjectCatalogProvider } from "./services/sync/syncHostService";
 import { createBrainHomeRegistry, describeOtherBrains, readLinuxThreadGroupId } from "./services/runtime/brainHomeRegistry";
@@ -54455,6 +54455,13 @@ async function main(): Promise<void> {
       // Claude waits on nothing from it, so end it here. Only a guard that
       // refuses (the WorktreeCreate one) exits non-zero.
       process.exit(hookExitCode);
+    }
+    // The standalone executable ignores Node's -e. Check just this folder
+    // in the isolated child, without opening a project or starting a brain.
+    if (process.argv[2] === FOLDER_PROBE_COMMAND) {
+      const root = process.env.ADE_PROBE_FOLDER;
+      process.exitCode = root && (await fs.promises.stat(root).catch(() => null))?.isDirectory() ? 0 : 1;
+      return;
     }
     // The proxy supervisor's synchronous health probe on the standalone runtime.
     if (process.argv[2] === PROXY_HEALTH_PROBE_COMMAND) {

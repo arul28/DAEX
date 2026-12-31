@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { loadNodeSqlite } from "../../../../desktop/src/main/services/projects/readOnlySqlite";
 import { resolveAdeLayout } from "../../../../desktop/src/shared/adeLayout";
 import { removeTestTree } from "../../test/filesystem";
+import { createEventBuffer } from "../../eventBuffer";
 import { createDefaultLeadConfig } from "../../../../desktop/src/shared/lead";
 import { SYNC_ROSTER_CHAT_PAGE_MAX, type SyncRosterProject } from "../../../../desktop/src/shared/types";
 import { resolveMachineAdeLayout } from "../projects/machineLayout";
@@ -175,24 +176,43 @@ describe("buildRosterSnapshot unbooted disk reads", () => {
     expect(offline).toMatchObject([{ projectId, lanes: [], chats: [] }]);
     expect(stats.mock.calls.some(([file]) => String(file).startsWith(rootPath + path.sep))).toBe(false);
 
-    // An open project can hit the same drive through its live service.
-    const listSessions = vi.fn(async () => []);
-    const asyncStats = vi.spyOn(fs.promises, "stat");
-    const open = await buildRosterSnapshot({
-      projectRegistry: registry,
-      scopeRegistry: {
-        ...emptyScopeRegistry,
-        getIfBooted: async () => ({ runtime: { agentChatService: { listSessions } } }),
-      },
-    });
-    expect(open).toMatchObject([{ projectId, booted: true, lanes: [], chats: [] }]);
-    expect(listSessions).not.toHaveBeenCalled();
-    expect(asyncStats.mock.calls.some(([file]) => String(file).startsWith(rootPath + path.sep))).toBe(false);
-
     await readProjectFolderStates([{ rootPath }], { fresh: true });
     const [restored] = await scan();
     expect(restored.projectId).toBe(projectId);
     expect(restored.chats.map((chat) => chat.id)).toEqual(["recoverable"]);
+
+    // Only previously visible work may survive a failure. An archived
+    // session can still have a live runtime which reports activity.
+    insertChats(dbPath, ["identity", "side"]);
+    const eventBuffer = createEventBuffer();
+    const listSessions = vi.fn(async () => [
+      { sessionId: "recoverable", status: "active" as const, sidecarResolved: true as const },
+      { sessionId: "identity", status: "active" as const, sidecarResolved: true as const, identityKey: "cto" },
+      { sessionId: "side", status: "active" as const, sidecarResolved: true as const, sideChatParentSessionId: "recoverable" },
+    ]);
+    let awaitingInput = false;
+    const runtime = { eventBuffer, agentChatService: {
+      listSessions,
+      getRosterWorkInMemory: () => ({ laneId: "lane-1", awaitingInput, lastActivityAt: "2026-01-01T00:00:00Z" }),
+    } };
+    const open = () => buildRosterSnapshot({
+      projectRegistry: registry,
+      scopeRegistry: { ...emptyScopeRegistry, getIfBooted: async () => ({ runtime }) },
+    });
+    expect((await open())[0]?.chats.map((chat) => chat.id)).toEqual(["recoverable"]);
+    const asyncStats = vi.spyOn(fs.promises, "stat");
+    asyncStats.mockRejectedValueOnce(Object.assign(new Error("drive offline"), { code: "EIO" }));
+    await readProjectFolderStates([{ rootPath }], { fresh: true });
+    asyncStats.mockClear();
+    listSessions.mockClear();
+    expect(await open()).toMatchObject([{ booted: true, runningCount: 1, chats: [{ id: "recoverable", status: "running" }] }]);
+    awaitingInput = true;
+    expect(await open()).toMatchObject([{ runningCount: 0, attentionCount: 1, chats: [{ status: "awaiting" }] }]);
+    eventBuffer.push({ timestamp: new Date().toISOString(), category: "runtime",
+      payload: { type: "terminal_session_changed", event: { sessionId: "recoverable", reason: "meta-updated" } } });
+    expect(await open()).toMatchObject([{ booted: true, lanes: [], chats: [] }]);
+    expect(listSessions).not.toHaveBeenCalled();
+    expect(asyncStats.mock.calls.some(([file]) => String(file).startsWith(rootPath + path.sep))).toBe(false);
   });
 
   it("leaves filesystem capacity for another drive across overlapping lists and timed-out probes", async () => {
@@ -212,17 +232,17 @@ describe("buildRosterSnapshot unbooted disk reads", () => {
         }
         return directory;
       }) as typeof fs.promises.stat);
-      const list = () => readProjectFolderStates([...stalled, healthy], { fresh: true });
+      const list = () => readProjectFolderStates([healthy, ...stalled], { fresh: true });
       const first = list();
       const second = list();
       await vi.advanceTimersByTimeAsync(300);
       for (const states of await Promise.all([first, second])) {
-        expect(states).toEqual(["unknown", "unknown", "unknown", "unknown", "present"]);
+        expect(states).toEqual(["present", "unknown", "unknown", "unknown", "unknown"]);
       }
       expect(stalled.every(({ rootPath }) => folderIsNotAnswering(rootPath))).toBe(true);
-      const retry = list();
+      const retry = readProjectFolderStates(stalled, { fresh: true });
       await vi.advanceTimersByTimeAsync(300);
-      expect((await retry)[4]).toBe("present");
+      expect(await retry).toEqual(Array(4).fill("unknown"));
       expect(stuck).toBe(1);
       release();
       await vi.advanceTimersByTimeAsync(0);
@@ -230,6 +250,29 @@ describe("buildRosterSnapshot unbooted disk reads", () => {
     } finally {
       release();
       vi.useRealTimers();
+    }
+
+    // A blocked parent probe leaves the local drive reachable via a real
+    // child. Only the mocked parent sees the synthetic drive.
+    const local = { rootPath: os.tmpdir() };
+    const remote = process.platform === "win32" && local.rootPath.toUpperCase().startsWith("Q:")
+      ? { rootPath: "R:\\offline" } : stalled[0];
+    let unblock!: () => void;
+    const pending = new Promise<void>((resolve) => { unblock = resolve; });
+    vi.mocked(fs.promises.stat).mockClear().mockImplementation(async () => {
+      await pending;
+      throw Object.assign(new Error("drive offline"), { code: "EIO" });
+    });
+    const hanging = readProjectFolderStates([remote], { fresh: true });
+    try {
+      const checkLocal = () => readProjectFolderStates([local], { fresh: true, budgetMs: 3_000 });
+      expect(await Promise.all([checkLocal(), checkLocal()])).toEqual([["present"], ["present"]]);
+      expect(await checkLocal()).toEqual(["present"]);
+      expect(fs.promises.stat).toHaveBeenCalledTimes(1);
+    } finally {
+      unblock();
+      await hanging;
+      await new Promise((resolve) => setImmediate(resolve));
     }
   });
 
