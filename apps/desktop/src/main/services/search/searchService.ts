@@ -868,23 +868,47 @@ export function createSearchService(deps: SearchServiceDeps) {
     withMetaFields: (extra?: Omit<SessionSourceState, "metaHash" | "metaUpdatedAt">) => SessionSourceState;
   };
 
-  const indexSessionTranscript = async (params: {
-    session: TerminalSessionSummary;
-    kind: "chat" | "terminal";
-    sourceKind: "chat-session" | "terminal-session";
-    sourceId: string;
-    filePath: string | null;
-    baseLink: string;
-    checkMovedPath: boolean;
+  type TranscriptReader = {
     onCompressedPass: (ctx: SessionIndexContext, buf: Buffer, isEof: boolean) => number;
     onPlainFile: (ctx: SessionIndexContext, stat: fs.Stats) => Promise<void>;
-  }): Promise<void> => {
-    const { session, kind, sourceKind, sourceId, filePath, baseLink, checkMovedPath, onCompressedPass, onPlainFile } = params;
+  };
+
+  const indexSessionTranscript = async (
+    sessionId: string,
+    sourceKind: "chat-session" | "terminal-session",
+  ): Promise<void> => {
+    // A deletion can arrive during session resolution or any filesystem probe.
     const ingestionToken = { invalidated: false };
-    activeSessionIngestions.set(session.id, ingestionToken);
+    activeSessionIngestions.set(sessionId, ingestionToken);
     const isInvalidated = (): boolean => disposed || ingestionToken.invalidated;
 
     try {
+      const session = await resolveSession(sessionId);
+      if (isInvalidated()) return;
+      if (!session || session.archivedAt) {
+        tryIndexWithoutWaiting(() => removeSessionDocs(sessionId));
+        return;
+      }
+
+      // Legacy chats may have toolType "other". Resolve their path once for
+      // both classification and ingestion. Known chats keep metadata even
+      // without a transcript, and agent CLIs keep the terminal byte reader.
+      const chat = sourceKind === "chat-session";
+      const knownChat = isChatToolType(session.toolType);
+      if (!chat && knownChat) return;
+      const chatPath = await chatTranscriptPathFor(session);
+      const hasChatSource = knownChat || chatPath !== null;
+      if (isInvalidated() || chat !== hasChatSource) return;
+      const baseLink = sessionDeepLink(session, await envelopeForLane(session.laneId), linkOwnershipNow());
+      if (isInvalidated()) return;
+      // Compression can replace a terminal log with its gzip archive during the link lookup.
+      const filePath = chat ? chatPath : await terminalTranscriptPathFor(session);
+      if (isInvalidated()) return;
+      const sourceId = `${chat ? "chat" : "term"}:${sessionId}`;
+      const kind = chat || isAgentCli(session) ? "chat" : "terminal";
+      const { onCompressedPass, onPlainFile } = chat
+        ? chatReader(session, sourceId, baseLink)
+        : terminalReader(session, sourceId, baseLink, kind);
       const prefix = kind === "chat" && !isAgentCli(session) ? "chat" : "term";
       const metaDocId = `${prefix}:${session.id}:meta`;
       const metaFields = sessionMetaFields(session, kind, baseLink);
@@ -960,7 +984,7 @@ export function createSearchService(deps: SearchServiceDeps) {
       }
 
       const isGzip = filePath.endsWith(".gz");
-      if (checkMovedPath) {
+      if (chat) {
         const canonicalFilePath = isGzip ? filePath.slice(0, -3) : filePath;
         const canonicalPriorPath = priorState?.path?.endsWith(".gz") ? priorState.path.slice(0, -3) : priorState?.path;
         if (canonicalPriorPath && canonicalPriorPath !== canonicalFilePath) {
@@ -1084,51 +1108,47 @@ export function createSearchService(deps: SearchServiceDeps) {
 
       await onPlainFile(ctx, stat);
     } finally {
-      if (activeSessionIngestions.get(session.id) === ingestionToken) {
-        activeSessionIngestions.delete(session.id);
+      if (activeSessionIngestions.get(sessionId) === ingestionToken) {
+        activeSessionIngestions.delete(sessionId);
       }
     }
   };
 
-  const chatTranscriptPathFor = (session: TerminalSessionSummary): string | null => {
-    const durable = path.join(deps.chatTranscriptsDir, `${session.id}.jsonl`);
-    if (fs.existsSync(durable)) return durable;
-    if (fs.existsSync(`${durable}.gz`)) return `${durable}.gz`;
-    const legacy = path.join(deps.transcriptsDir, `${session.id}.chat.jsonl`);
-    if (fs.existsSync(legacy)) return legacy;
-    if (fs.existsSync(`${legacy}.gz`)) return `${legacy}.gz`;
-    // Only trust the row's transcriptPath when it is a chat JSONL — terminal
-    // sessions carry a .log path here.
-    if (
-      session.transcriptPath &&
-      session.transcriptPath.endsWith(".jsonl") &&
-      (fs.existsSync(session.transcriptPath) || fs.existsSync(`${session.transcriptPath}.gz`))
-    ) {
-      return fs.existsSync(session.transcriptPath) ? session.transcriptPath : `${session.transcriptPath}.gz`;
+  const firstTranscript = async (paths: string[]): Promise<string | null> => {
+    // Prefer plain to gzip at each location. A row can repeat a canonical path.
+    for (const candidate of new Set(paths)) {
+      for (const file of [candidate, `${candidate}.gz`]) {
+        try {
+          await fs.promises.access(file);
+          return file;
+        } catch {
+          // As with existsSync, inaccessible candidates fall through.
+        }
+      }
     }
     return null;
   };
 
-  /** Chat classification: known chat tool type, or a chat transcript on disk
-   * (legacy rows persisted with toolType "other"). */
-  const isChatSession = (session: TerminalSessionSummary): boolean => {
-    if (isChatToolType(session.toolType)) return true;
-    return chatTranscriptPathFor(session) !== null;
+  const chatTranscriptPathFor = (session: TerminalSessionSummary): Promise<string | null> => {
+    const paths = [
+      path.join(deps.chatTranscriptsDir, `${session.id}.jsonl`),
+      path.join(deps.transcriptsDir, `${session.id}.chat.jsonl`),
+    ];
+    if (session.transcriptPath?.endsWith(".jsonl")) paths.push(session.transcriptPath);
+    return firstTranscript(paths);
   };
 
-  const processChatSession = async (sessionId: string): Promise<void> => {
-    const session = await resolveSession(sessionId);
-    // Archived sessions are out of search, like archived lanes. Unarchiving
-    // emits a meta change, which re-enqueues the session; its source cursor
-    // went with the docs, so it is indexed again from the start.
-    if (!session || session.archivedAt) {
-      tryIndexWithoutWaiting(() => removeSessionDocs(sessionId));
-      return;
-    }
-    if (!isChatSession(session)) return;
-    const sourceId = `chat:${sessionId}`;
-    const filePath = chatTranscriptPathFor(session);
-    const baseLink = sessionDeepLink(session, await envelopeForLane(session.laneId), linkOwnershipNow());
+  const terminalTranscriptPathFor = (session: TerminalSessionSummary): Promise<string | null> => {
+    const paths = [path.join(deps.transcriptsDir, `${session.id}.log`)];
+    if (session.transcriptPath?.endsWith(".log")) paths.unshift(session.transcriptPath);
+    return firstTranscript(paths);
+  };
+
+  const isChatSession = async (session: TerminalSessionSummary): Promise<boolean> =>
+    isChatToolType(session.toolType) || (await chatTranscriptPathFor(session)) !== null;
+
+  const chatReader = (session: TerminalSessionSummary, sourceId: string, baseLink: string): TranscriptReader => {
+    const sessionId = session.id;
     const laneId = session.laneId || null;
     const laneName = session.laneName || null;
 
@@ -1187,14 +1207,7 @@ export function createSearchService(deps: SearchServiceDeps) {
       return { cursor: nextCursor, docSeq };
     };
 
-    await indexSessionTranscript({
-      session,
-      kind: "chat",
-      sourceKind: "chat-session",
-      sourceId,
-      filePath,
-      baseLink,
-      checkMovedPath: true,
+    return {
       onCompressedPass: (ctx, buf, isEof) => {
         const lastNewline = buf.lastIndexOf(0x0a);
         if (lastNewline < 0) {
@@ -1267,36 +1280,16 @@ export function createSearchService(deps: SearchServiceDeps) {
         const updated = indexChatBuffer(ctx, buf.subarray(0, consumed), ctx.withMetaFields({ path: ctx.filePath }));
         if (updated.cursor < fileSize) enqueue("chat-session", sessionId, 0);
       },
-    });
+    };
   };
 
-  const terminalTranscriptPathFor = (session: TerminalSessionSummary): string | null => {
-    if (session.transcriptPath && session.transcriptPath.endsWith(".log")) {
-      if (fs.existsSync(session.transcriptPath)) return session.transcriptPath;
-      if (fs.existsSync(`${session.transcriptPath}.gz`)) return `${session.transcriptPath}.gz`;
-    }
-    const fallback = path.join(deps.transcriptsDir, `${session.id}.log`);
-    if (fs.existsSync(fallback)) return fallback;
-    return fs.existsSync(`${fallback}.gz`) ? `${fallback}.gz` : null;
-  };
-
-  const processTerminalSession = async (sessionId: string): Promise<void> => {
-    const session = await resolveSession(sessionId);
-    // Archived sessions are out of search, like archived lanes. Unarchiving
-    // emits a meta change, which re-enqueues the session; its source cursor
-    // went with the docs, so it is indexed again from the start.
-    if (!session || session.archivedAt) {
-      tryIndexWithoutWaiting(() => removeSessionDocs(sessionId));
-      return;
-    }
-    // A session with a chat transcript is a chat even when its toolType is a
-    // legacy value like "other" — never index it as a terminal.
-    if (isChatSession(session)) return;
-    const sourceId = `term:${sessionId}`;
-    const kind = isAgentCli(session) ? "chat" : "terminal";
-    const baseLink = sessionDeepLink(session, await envelopeForLane(session.laneId), linkOwnershipNow());
-    const filePath = terminalTranscriptPathFor(session);
-
+  const terminalReader = (
+    session: TerminalSessionSummary,
+    sourceId: string,
+    baseLink: string,
+    kind: "chat" | "terminal",
+  ): TranscriptReader => {
+    const sessionId = session.id;
     const indexTerminalBuffer = (
       ctx: SessionIndexContext,
       buf: Buffer,
@@ -1336,14 +1329,7 @@ export function createSearchService(deps: SearchServiceDeps) {
       return { cursor: nextCursor, docSeq, consumedBytes };
     };
 
-    await indexSessionTranscript({
-      session,
-      kind,
-      sourceKind: "terminal-session",
-      sourceId,
-      filePath,
-      baseLink,
-      checkMovedPath: false,
+    return {
       onCompressedPass: (ctx, buf, isEof) => {
         const force = isEof && session.status !== "running";
         return indexTerminalBuffer(ctx, buf, force, ctx.withMetaFields({ path: ctx.filePath })).consumedBytes;
@@ -1368,8 +1354,12 @@ export function createSearchService(deps: SearchServiceDeps) {
         }
         if (updated.cursor < fileSize) enqueue("terminal-session", sessionId, 0);
       },
-    });
+    };
   };
+
+  // PR sweeps serialize on workChain. A deletion must also invalidate rows
+  // already captured in a sweep snapshot, including those not yet visited.
+  let pendingPrSessions: Set<string> | null = null;
 
   /**
    * Re-write the chat meta docs whose PR terms just changed. The terms are read
@@ -1383,10 +1373,12 @@ export function createSearchService(deps: SearchServiceDeps) {
   ): Promise<void> => {
     if (changedSessionIds.size === 0) return;
     const sessions = await deps.sessions.list();
-    const affected = sessions.filter((session) => changedSessionIds.has(session.id) && isChatSession(session));
-    if (affected.length === 0) return;
-    for (const session of affected) {
+    for (const session of sessions) {
+      if (disposed) return;
+      if (session.archivedAt || !changedSessionIds.has(session.id)) continue;
+      if (!(await isChatSession(session))) continue;
       const link = sessionDeepLink(session, await envelopeForLane(session.laneId), linkOwnershipNow());
+      if (disposed || !changedSessionIds.has(session.id)) continue;
       const metaFields = sessionMetaFields(session, "chat", link);
       const sourceId = `chat:${session.id}`;
       tryIndexWithoutWaiting(() => {
@@ -1428,10 +1420,13 @@ export function createSearchService(deps: SearchServiceDeps) {
     const committed = new Map(prTermsByChatSession);
     publishPrTermsByChatSession(next);
     try {
+      pendingPrSessions = changed;
       await reindexChatsForChangedPrTerms(changed, committed);
     } catch (error) {
       publishPrTermsByChatSession(committed);
       throw error;
+    } finally {
+      pendingPrSessions = null;
     }
   };
 
@@ -1636,9 +1631,8 @@ export function createSearchService(deps: SearchServiceDeps) {
       if (disposed) return;
       switch (entry.sourceKind) {
         case "chat-session":
-          return processChatSession(entry.id);
         case "terminal-session":
-          return processTerminalSession(entry.id);
+          return indexSessionTranscript(entry.id, entry.sourceKind);
         case "lane-git":
           return processLaneGit(entry.id);
         case "palette-snapshot":
@@ -1648,6 +1642,7 @@ export function createSearchService(deps: SearchServiceDeps) {
   };
 
   const removeSessionDocs = (sessionId: string): void => {
+    pendingPrSessions?.delete(sessionId);
     const active = activeSessionIngestions.get(sessionId);
     if (active) active.invalidated = true;
     withTransaction(() => {
@@ -1710,16 +1705,24 @@ export function createSearchService(deps: SearchServiceDeps) {
           await retryBackfillStep(() => removeSessionDocs(id));
           await yieldLoop();
         }
-        for (const session of sessions) {
+        // Limit concurrent path probes while preserving queue and deletion order.
+        const batchSize = 8;
+        for (let start = 0; start < sessions.length; start += batchSize) {
           if (disposed) return;
-          if (session.archivedAt) {
-            await retryBackfillStep(() => removeSessionDocs(session.id));
-            await yieldLoop();
-            continue;
+          const batch = sessions.slice(start, start + batchSize);
+          const chats = await Promise.all(batch.map((session) => !session.archivedAt && isChatSession(session)));
+          for (const [i, session] of batch.entries()) {
+            if (disposed) return;
+            if (session.archivedAt) {
+              await retryBackfillStep(() => removeSessionDocs(session.id));
+              continue;
+            }
+            if (chats[i]) enqueue("chat-session", session.id, 0);
+            if (!isChatToolType(session.toolType)) enqueue("terminal-session", session.id, 0);
           }
-          if (isChatSession(session)) enqueue("chat-session", session.id, 0);
-          if (!isChatToolType(session.toolType)) enqueue("terminal-session", session.id, 0);
+          if (start + batchSize < sessions.length) await yieldLoop();
         }
+        if (disposed) return;
         if (deps.prs) enqueue("pr-sweep", "all", 0);
         if (deps.files || deps.artifacts || deps.automations) enqueue("palette-snapshot", "all", 0);
         if (deps.lanes && deps.git) {
@@ -2089,43 +2092,45 @@ export function createSearchService(deps: SearchServiceDeps) {
 
     const scopeChatSessionId = args.callerScope?.chatSessionId?.trim() || null;
     const excludeSessionContent = args.callerScope?.excludeSessionContent === true;
+    // `session:<id>` is also an exact lookup contract, not merely an FTS
+    // filter. Resolve the owning session directly so a newly-created chat is
+    // findable before the background indexer has written its metadata row.
+    const session = parsed.sessionId && matchAll && !excludeSessionContent
+      ? await resolveSession(parsed.sessionId)
+      : null;
+    if (disposed) return { results: [], totalByKind: {}, nextCursor: null };
     const { candidates: ftsCandidates, totals } = queryFtsCandidates(all, parsed, kinds, {
       laneId,
       sessionId: parsed.sessionId,
+      sessionArchived: !!session?.archivedAt,
       scopeChatSessionId,
       excludeSessionContent,
     }, args.allProjects ? { includeExactTotals: false } : undefined);
 
     const delegated: Candidate[] = [];
-    // `session:<id>` is also an exact lookup contract, not merely an FTS
-    // filter. Resolve the owning session directly so a newly-created chat is
-    // findable before the background indexer has written its metadata row.
-    if (parsed.sessionId && matchAll && !excludeSessionContent) {
-      const session = await resolveSession(parsed.sessionId);
-      if (session) {
-        const kind: "chat" | "terminal" = isChatSession(session) || isAgentCli(session) ? "chat" : "terminal";
-        const scopeAllowsSession = !scopeChatSessionId
-          || session.id === scopeChatSessionId
-          || session.chatSessionId === scopeChatSessionId;
-        const laneMatches = !laneId || session.laneId === laneId;
-        const kindMatches = kinds.includes(kind);
-        const sinceMatches = !parsed.sinceIso || sessionUpdatedAt(session) >= parsed.sinceIso;
-        if (scopeAllowsSession && laneMatches && kindMatches && sinceMatches) {
-          delegated.push({
-            docId: `${kind === "chat" && !isAgentCli(session) ? "chat" : "term"}:${session.id}:meta`,
-            kind,
-            title: session.title,
-            rankTitle: session.title,
-            laneId: session.laneId || null,
-            laneName: session.laneName || null,
-            sessionId: session.id,
-            deepLink: sessionDeepLink(session, await envelopeForLane(session.laneId), linkOwnershipNow()),
-            updatedAt: sessionUpdatedAt(session),
-            bm25: 0,
-            snippet: (session.summary || session.lastOutputPreview || session.goal || session.title).slice(0, 240),
-            matchRanges: [],
-          });
-        }
+    if (session && !session.archivedAt) {
+      const kind: "chat" | "terminal" = isAgentCli(session) || (await isChatSession(session)) ? "chat" : "terminal";
+      const scopeAllowsSession = !scopeChatSessionId
+        || session.id === scopeChatSessionId
+        || session.chatSessionId === scopeChatSessionId;
+      const laneMatches = !laneId || session.laneId === laneId;
+      const kindMatches = kinds.includes(kind);
+      const sinceMatches = !parsed.sinceIso || sessionUpdatedAt(session) >= parsed.sinceIso;
+      if (scopeAllowsSession && laneMatches && kindMatches && sinceMatches) {
+        delegated.push({
+          docId: `${kind === "chat" && !isAgentCli(session) ? "chat" : "term"}:${session.id}:meta`,
+          kind,
+          title: session.title,
+          rankTitle: session.title,
+          laneId: session.laneId || null,
+          laneName: session.laneName || null,
+          sessionId: session.id,
+          deepLink: sessionDeepLink(session, await envelopeForLane(session.laneId), linkOwnershipNow()),
+          updatedAt: sessionUpdatedAt(session),
+          bm25: 0,
+          snippet: (session.summary || session.lastOutputPreview || session.goal || session.title).slice(0, 240),
+          matchRanges: [],
+        });
       }
     }
     if (!parsed.sessionId) {
@@ -2231,6 +2236,7 @@ export function createSearchService(deps: SearchServiceDeps) {
     rebuildIndex(): SearchRebuildResult {
       if (disposed) return { started: false };
       queue.clear();
+      pendingPrSessions?.clear();
       for (const active of activeSessionIngestions.values()) active.invalidated = true;
       // Serialize the clear behind any in-flight source processor: clearing
       // mid-source would let that processor resume, write only its later
@@ -2276,6 +2282,8 @@ export function createSearchService(deps: SearchServiceDeps) {
         }
         return;
       }
+      // A rename or archive supersedes any PR sweep's session snapshot.
+      pendingPrSessions?.delete(sessionId);
       // Re-resolve tool type at process time.
       enqueue("chat-session", sessionId);
       enqueue("terminal-session", sessionId);
