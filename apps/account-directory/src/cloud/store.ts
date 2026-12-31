@@ -637,6 +637,16 @@ export async function takeRequest(env: CloudDb, userId: string, bucket: CloudReq
   return false;
 }
 
+/** Gives back `amount` requests in the current window when a checked action failed before taking effect. */
+export async function refundRequest(env: CloudDb, userId: string, bucket: CloudRequestBucket, now: number, amount = 1): Promise<void> {
+  const { windowMs } = requestLimitOf(bucket);
+  const sub = Math.max(1, Math.floor(amount));
+  const windowStart = Math.floor(now / windowMs) * windowMs;
+  await env.DB.prepare(
+    "update cloud_request_windows set count = max(0, count - ?) where user_id = ? and bucket = ? and window_start = ?",
+  ).bind(sub, userId, bucket, windowStart).run();
+}
+
 /** One Sentry issue per failure kind and isolate an hour: these repeat each tick while the cause lasts. */
 const FAILURE_REPORT_INTERVAL_MS = 60 * 60_000;
 const lastFailureReport = new Map<string, number>();

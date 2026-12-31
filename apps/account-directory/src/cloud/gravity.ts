@@ -1155,12 +1155,12 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
   const turnId = shortString(body?.turnId, 160);
   const device = readDevice(body?.device);
   if (turnId === "probe:adblock") {
+    if (!takeAdBlockProbe(userId, now)) return tooManyRequests();
     const probeScripted = isScriptedAdClient(request, device);
     if (probeScripted) {
       logCloud("cloud.scripted_ad_request_refused", { userId, route: "sponsored_ad_probe", reason: probeScripted });
       return json({ ad: null, reason: "no_fill" } satisfies CloudSponsoredAdAnswer);
     }
-    if (!takeAdBlockProbe(userId, now)) return tooManyRequests();
     return json({ ad: null, reason: "no_fill" } satisfies CloudSponsoredAdAnswer);
   }
   if (!await takeRequest(env, userId, "sponsored", now)) return tooManyRequests();

@@ -1268,7 +1268,7 @@ async function routeAppUpload(env: CloudEnv, workspace: WorkspaceRow, app: strin
             .bind(workspace.user_id, day, digest),
         ]);
       } catch {
-        logCloud("cloud.phone_revyl_app_upload_rollback_failed", { userId: workspace.user_id, action: "build.app_upload" });
+        reportCloudFailure("cloud.phone_revyl_app_upload_rollback_failed", { userId: workspace.user_id, action: "build.app_upload" });
       }
     };
     let answer: { status: number; body: Record<string, unknown> | null };
@@ -1307,7 +1307,7 @@ async function routeAppUpload(env: CloudEnv, workspace: WorkspaceRow, app: strin
         "update cloud_phone_app_uploads set upload_id = ? where user_id = ? and day = ? and digest = ? and upload_id = ?",
       ).bind(upload, workspace.user_id, consumed.day, digest, claimToken).run();
     } catch {
-      logCloud("cloud.phone_revyl_app_upload_rollback_failed", { userId: workspace.user_id, action: "build.app_register" });
+      reportCloudFailure("cloud.phone_revyl_app_upload_rollback_failed", { userId: workspace.user_id, action: "build.app_register" });
     }
   };
   const clearClaimToken = async (): Promise<void> => {
@@ -1316,7 +1316,7 @@ async function routeAppUpload(env: CloudEnv, workspace: WorkspaceRow, app: strin
         "update cloud_phone_app_uploads set upload_id = null where user_id = ? and day = ? and digest = ? and upload_id = ?",
       ).bind(workspace.user_id, consumed.day, digest, claimToken).run();
     } catch {
-      logCloud("cloud.phone_revyl_app_upload_rollback_failed", { userId: workspace.user_id, action: "build.app_register_clear" });
+      reportCloudFailure("cloud.phone_revyl_app_upload_rollback_failed", { userId: workspace.user_id, action: "build.app_register_clear" });
     }
   };
   let created: { status: number; body: Record<string, unknown> | null };

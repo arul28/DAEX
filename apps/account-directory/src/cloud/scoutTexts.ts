@@ -36,7 +36,7 @@ import {
 } from "./photon";
 import { randomHex } from "../githubApp/seal";
 import { keyedHash, openJson, sealJson, userKeys } from "./seal";
-import { claimEvery, logCloud, reportCloudFailure, takeRequest, type CloudEnv } from "./store";
+import { claimEvery, logCloud, refundRequest, reportCloudFailure, takeRequest, type CloudEnv } from "./store";
 
 /**
  * Texting a scout from the phone's Messages app (docs/features/bots, "Texting
@@ -387,7 +387,10 @@ async function setUp(request: Request, env: RelayEnv, userId: string, authorizat
     if (cardChanged && !await takeRequest(env, userId, "scout_texts_cards", now)) {
       return fail("rate_limited", "That's a lot of contact card updates today. Try again tomorrow.", 429);
     }
-    if (row.bot_id !== botId && !await writeSetting(env, authorization, botId, now)) return setupFailed();
+    if (row.bot_id !== botId && !await writeSetting(env, authorization, botId, now)) {
+      if (cardChanged) await refundRequest(env, userId, "scout_texts_cards", now).catch(() => reportCloudFailure("scout_texts.card_refund_failed", { userId }));
+      return setupFailed();
+    }
     await env.DB.prepare("update scout_texts set bot_id = ?, set_up_at = ?, sealed = ?, photo = ?, card_due = ?, card_tries = ?, updated_at = ? where user_id = ? and state = 'on'")
       .bind(botId, row.bot_id === botId ? row.set_up_at : now, sealed, photo ?? (row.bot_id === botId ? row.photo : null), cardChanged ? now : row.card_due, cardChanged ? 0 : row.card_tries, now, userId).run();
     const next = await readRow(env, userId);
