@@ -86,7 +86,8 @@ func makeWorkTimelinePresentation(
   let rawVisibleEntries = visibleWorkTimelineEntries(from: timeline, visibleCount: visibleCount)
   let visibleEntries = workTimelineEntriesWithAssistantPreviews(
     rawVisibleEntries,
-    cache: assistantPreviewCache
+    cache: assistantPreviewCache,
+    streamingAssistantMessageId: streamingAssistantMessageId
   )
   let renderEntries = workTimelineRenderEntries(
     from: visibleEntries,
@@ -331,12 +332,12 @@ private func workTimelineCombineMessageTextSignature(_ message: WorkChatMessage,
 
 /// Attach each visible assistant message's preview.
 ///
-/// Assistant answers render whole, so a preview is a pure function of the
-/// message: there is no budget to resolve, no anchor to pick, and no floor to
-/// carry.
+/// Recompute at the end of streaming so an incomplete action marker
+/// becomes ordinary visible text even if the last token did not change.
 private func workTimelineEntriesWithAssistantPreviews(
   _ entries: [WorkTimelineEntry],
-  cache: WorkAssistantPreviewCache
+  cache: WorkAssistantPreviewCache,
+  streamingAssistantMessageId: String?
 ) -> [WorkTimelineEntry] {
   var visibleAssistantMessageIds = Set<String>()
   let hydratedEntries = entries.map { entry -> WorkTimelineEntry in
@@ -345,7 +346,7 @@ private func workTimelineEntriesWithAssistantPreviews(
     else { return entry }
 
     visibleAssistantMessageIds.insert(message.id)
-    message.assistantPreview = cache.preview(for: message)
+    message.assistantPreview = cache.preview(for: message, streaming: message.id == streamingAssistantMessageId)
     return WorkTimelineEntry(
       id: entry.id,
       timestamp: entry.timestamp,
@@ -557,7 +558,9 @@ func workTimelineRenderEntries(
       continue
     }
 
-    let preview = message.assistantPreview ?? workAssistantMessagePreview(message.markdown)
+    let preview = message.assistantPreview ?? workAssistantMessagePreview(
+      message.markdown, streaming: message.id == streamingAssistantMessageId
+    )
     let shownReplyTo = workShouldShowReplyToIndicator(in: entries, at: entryIndex, replyTo: message.replyTo)
       ? message.replyTo
       : nil

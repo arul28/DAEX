@@ -863,7 +863,7 @@ struct WorkChatMessageBubble: View, Equatable {
             .workAssistantMessageContextMenu(
               messageId: message.id,
               block: block,
-              onCopy: { UIPasteboard.general.string = message.markdown },
+              onCopy: { UIPasteboard.general.string = preview.text },
               onOpenFullOutput: onOpenFullOutput,
               linkTexts: block.kind.inlineTexts,
               reaction: assistantReactionInfo,
@@ -885,7 +885,7 @@ struct WorkChatMessageBubble: View, Equatable {
       .frame(maxWidth: .infinity, alignment: .leading)
       .workAssistantMessageContextMenu(
         messageId: message.id,
-        onCopy: { UIPasteboard.general.string = message.markdown },
+        onCopy: { UIPasteboard.general.string = preview.text },
         onOpenFullOutput: onOpenFullOutput,
         linkTexts: [preview.text],
         reaction: assistantReactionInfo,
@@ -1053,7 +1053,7 @@ struct WorkChatMessageBubble: View, Equatable {
   /// here would be a second, disagreeing source of truth — and O(message) on the
   /// main thread for every body pass.
   private var assistantPreview: WorkAssistantMessagePreview {
-    message.assistantPreview ?? workAssistantMessagePreview(message.markdown)
+    message.assistantPreview ?? workAssistantMessagePreview(message.markdown, streaming: isStreaming)
   }
 
   private var userMessageAccessibilityLabel: String {
@@ -1811,9 +1811,10 @@ final class WorkAssistantPreviewCache {
 
   func preview(
     for message: WorkChatMessage,
-    classification: Bool? = nil
+    classification: Bool? = nil,
+    streaming: Bool = false
   ) -> WorkAssistantMessagePreview {
-    let identity = identity(for: message)
+    let identity = identity(for: message) + (streaming ? ":streaming" : "")
     let entry: Entry
     if let existing = entries[message.id], existing.identity == identity {
       entry = existing
@@ -1828,7 +1829,8 @@ final class WorkAssistantPreviewCache {
       classification: classification ?? message.markdownMonospacedClassifier?.usesMonospacedRendering,
       knownLineCount: message.markdownLineCount,
       knownCharacterCount: message.markdownCharacterCount,
-      knownMarkdownHasCarriageReturn: message.markdownHasCarriageReturn
+      knownMarkdownHasCarriageReturn: message.markdownHasCarriageReturn,
+      streaming: streaming
     )
     entry.preview = preview
     return preview
@@ -1850,7 +1852,8 @@ func workAssistantMessagePreview(
   classification: Bool? = nil,
   knownLineCount: Int? = nil,
   knownCharacterCount: Int? = nil,
-  knownMarkdownHasCarriageReturn: Bool? = nil
+  knownMarkdownHasCarriageReturn: Bool? = nil,
+  streaming: Bool = false
 ) -> WorkAssistantMessagePreview {
   // A side chat's `<send_to_main>` blocks draw as a "Sent to the main chat"
   // note, never as raw tags (desktop `sideChatSendBlocksToMarkdown`). The
@@ -1868,7 +1871,7 @@ func workAssistantMessagePreview(
     let trimmed = markdown.trimmingCharacters(in: .whitespacesAndNewlines)
     let lineStart = trimmed.lastIndex(where: { $0.isNewline }).map { trimmed.index(after: $0) } ?? trimmed.startIndex
     let line = trimmed[lineStart...].trimmingCharacters(in: .whitespaces)
-    if line.hasPrefix("[[ref") && marker.hasPrefix(line) {
+    if line == marker || (streaming && line.hasPrefix("[[ref") && marker.hasPrefix(line)) {
       offersRefresh = line == marker
       markdown = String(trimmed[..<lineStart]).trimmingCharacters(in: .newlines)
       classification = nil

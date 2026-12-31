@@ -438,7 +438,7 @@ export function buildAdeBootstrapGuidance(
       ? []
       : ["`mcp__computer_use` drives the user's real screen: use it only on request, after `daex-computer-use`; never substitute `@oai/sky` via `node_repl`."]),
     ...(options.terminal ? [] : [
-      "If a requested MCP tool is missing, check `daex mcp servers --text` and `daex actions run mcp_registry.chatStatus --arg chatSessionId=$DAEX_CHAT_SESSION_ID`. Only for that server in missing or changed, explain and put [[refresh-chat]] alone on the last line of your reply. The button refreshes this chat without sending a message. Tools load on the next idle turn.",
+      "If a requested MCP tool is missing, check `daex mcp servers --text` and `daex actions run mcp_registry.chatStatus --arg chatSessionId=\"$DAEX_CHAT_SESSION_ID\"` (PowerShell uses `chatSessionId=$env:DAEX_CHAT_SESSION_ID`). Only for that server in missing or changed, explain and put [[refresh-chat]] alone on the last line of your reply. The button refreshes this chat without sending a message. Tools load on the next idle turn.",
     ]),
     // Without this line an agent that needed Linear asked for the API key in
     // chat, where it stays in the transcript. Each command shows a card only

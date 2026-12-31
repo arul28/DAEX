@@ -16583,17 +16583,22 @@ export function createAgentChatService(args: {
 
   /**
    * True when an OAuth access token for a server this runtime already carries
-   * was silently rotated in the background. `mcpRegistryChatStatus` stays quiet
+   * rotated, expired or was signed out. `mcpRegistryChatStatus` stays quiet
    * (no "Integration changed" chip), while `refreshIntegrationsBeforeTurn` can
    * silently restart an idle static-header runtime so the next turn gets the
-   * fresh Bearer token.
+   * current credentials.
    */
-  const hasRotatedMcpCredentials = (managed: ManagedChatSession): boolean => {
+  const hasStaleMcpCredentials = (managed: ManagedChatSession): boolean => {
     const launched = mcpRegistryLaunchedBySession.get(managed);
     if (!launched || launched.epoch !== runtimeTeardownEpoch(managed)) return false;
     const registry = registryMcpServersForChat(managed);
     if (!registry) return false;
     const callerOwns = (name: string) => Object.hasOwn(managed.session.mcpServers ?? {}, name);
+    // A signed-out server is reported as needing sign-in, never as removed.
+    // Drop its old static header once, only if we supplied it to this runtime.
+    if (registry.registryReadable && registry.withheld.some((name) =>
+      !callerOwns(name) && launched.passed.has(name) && launched.targets.get(name)?.credential
+    )) return true;
     for (const [name, server] of Object.entries(registry.servers)) {
       if (callerOwns(name) || !launched.passed.has(name)) continue;
       const launchedTarget = launched.targets.get(name);
@@ -16620,8 +16625,8 @@ export function createAgentChatService(args: {
       return false;
     }
     const { missing, removed } = mcpRegistryChatStatus(managed.session.id);
-    const credentialsRotated = !missing.length && !removed.length && hasRotatedMcpCredentials(managed);
-    if (!missing.length && !removed.length && !credentialsRotated) return false;
+    const credentialsStale = !missing.length && !removed.length && hasStaleMcpCredentials(managed);
+    if (!missing.length && !removed.length && !credentialsStale) return false;
     // A click must stay idle. Leave any cleanup note for the next user message.
     teardownRuntime(managed, "restart", { suppressBackgroundLossWake: true });
     logger.info("agent_chat.integrations_refreshed", {
@@ -16629,7 +16634,7 @@ export function createAgentChatService(args: {
       provider: managed.session.provider,
       added: missing.length,
       removed: removed.length,
-      ...(credentialsRotated ? { credentialsRotated: true } : {}),
+      ...(credentialsStale ? { credentialsStale: true } : {}),
     });
     return true;
   };

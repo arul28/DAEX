@@ -390,7 +390,10 @@ extension WorkChatSessionView {
   }
 
   private func assistantMarkdown(messageId: String) -> String? {
-    timelineMessage(id: messageId)?.markdown
+    guard let message = timelineMessage(id: messageId) else { return nil }
+    return (message.assistantPreview ?? workAssistantMessagePreview(
+      message.markdown, streaming: messageId == streamingAssistantMessageId
+    )).text
   }
 
   /// The transcript message with this id, from what is shown first.

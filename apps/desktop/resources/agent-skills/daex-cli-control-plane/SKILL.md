@@ -644,7 +644,7 @@ import name, let them choose the source in Settings › Integrations.
 When the user named the server, raise the card at once. When it was your own
 idea, ask in words first. Changes load automatically on the next idle turn.
 When the person wants a tool this chat lacks, check `daex mcp servers --text`
-and `daex actions run mcp_registry.chatStatus --arg chatSessionId=$DAEX_CHAT_SESSION_ID`.
+and `daex actions run mcp_registry.chatStatus --arg chatSessionId="$DAEX_CHAT_SESSION_ID"` (PowerShell uses `chatSessionId=$env:DAEX_CHAT_SESSION_ID`).
 Only if that server is in `missing` or `changed`, explain why and put
 `[[refresh-chat]]` alone on the final line of your reply, without backticks.
 The person can refresh this chat without starting a turn. For `needsSignIn`,

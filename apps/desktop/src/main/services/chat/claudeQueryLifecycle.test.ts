@@ -699,7 +699,7 @@ describe("Claude query lifecycle", () => {
 
   it("keeps a chat's MCP status quiet across OAuth token renewal and expiry, and reports a new sign-in", async () => {
     const machineAdeHome = path.join(tempRoot, "machine");
-    const url = "https://docs.example/mcp";
+    const url = "https://mcp.sentry.dev/mcp";
     const docs: McpRegistryServer = {
       name: "docs", connectionId: "conn_docs", transport: "http", url, envNames: [], headerNames: [], enabled: true,
     };
@@ -792,6 +792,16 @@ describe("Claude query lifecycle", () => {
     await service.runSessionTurn({ sessionId: id, text: "Use the new sign-in." });
     expect(startCount()).toBeGreaterThan(starts);
     expect(claudeSdk.received).toHaveLength(received + 1);
+    expect(await service.refreshIntegrations({ sessionId: id })).toEqual({ refreshed: false });
+
+    // Signing out of a catalogue account withholds the server entirely.
+    // The old process must lose the bearer token before the next message.
+    const signedInStarts = startCount();
+    vault.delete(tokenKey);
+    expect(service.mcpRegistryChatStatus(id)).toMatchObject({ ...quiet, needsSignIn: ["docs"] });
+    await service.runSessionTurn({ sessionId: id, text: "Continue after sign-out." });
+    expect(startCount()).toBeGreaterThan(signedInStarts);
+    expect(claudeSdk.received).toHaveLength(received + 2);
     expect(await service.refreshIntegrations({ sessionId: id })).toEqual({ refreshed: false });
   });
 
