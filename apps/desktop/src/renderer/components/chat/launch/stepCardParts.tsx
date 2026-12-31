@@ -1,17 +1,20 @@
 import React from "react";
 import { Check, Circle, Minus, Warning, X, type Icon } from "@phosphor-icons/react";
-import type { ChatLaunchSnapshot, ChatLaunchStageStatus, LaneEnvInitStep } from "../../../../shared/types";
+import type { ChatLaunchStageStatus, LaneEnvInitStep } from "../../../../shared/types";
 import { cn } from "../../ui/cn";
 import { showToast } from "../../app/toast/toastStore";
 import { copyTextToClipboard } from "../../../lib/launchPromptClipboard";
+import { publicAssetUrl } from "../../../lib/publicAssetUrl";
 import { CHAT_CARD_WIDTH_CLASS } from "../chatCardPrimitives";
+import { CloudLogo } from "../../remoteTargets/cloudBrand";
+import "./stepCard.css";
 
 /**
  * The parts of a step card, shared by the lane setup card (`LaneSetupCard`)
  * and the ADE Cloud tier-change / move card (`CloudLaneJobCard`): the status
  * palette, the stage line with its tile and status mark, the error callout
- * under a failed step, the header, the small text actions and chips, and
- * Copy details.
+ * under a failed step, the header on its band of sky (`stepCard.css`), the
+ * small text actions, and Copy details.
  *
  * Colour carries status everywhere: running is ADE violet (the Night sky blue
  * on ADE Cloud), done is emerald, warning and failure are amber, never red
@@ -41,33 +44,21 @@ const LABEL_TONE: Record<ChatLaunchStageStatus, string> = {
   done: "text-fg/68",
   warning: "text-amber-100/90",
   failed: "text-amber-100/90",
-  skipped: "text-fg/35",
-  pending: "text-fg/40",
-};
-
-export const PHASE_TILE_TONE: Record<ChatLaunchSnapshot["phase"], string> = {
-  running: TILE_TONE.running,
-  "awaiting-client": TILE_TONE.running,
-  completed: TILE_TONE.done,
-  failed: TILE_TONE.failed,
-  cancelled: TILE_TONE.skipped,
+  skipped: "text-fg/45",
+  pending: "text-fg/50",
 };
 
 /* ── Glyphs ──────────────────────────────────────────────────────────────── */
 
-function SpinnerRing({ size }: { size: number }) {
+/** The one spinner of the launch cards. The HTML wrapper turns, stepped: an animated SVG element repaints on the main thread. */
+export function SpinnerRing({ size }: { size: number }) {
   return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 12 12"
-      className="motion-safe:animate-spin"
-      aria-hidden
-      data-launch-glyph="running"
-    >
-      <circle cx="6" cy="6" r="4.6" fill="none" stroke="currentColor" strokeOpacity="0.22" strokeWidth="1.4" />
-      <path d="M6 1.4 A4.6 4.6 0 0 1 10.6 6" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
-    </svg>
+    <span className="ade-icon-spin inline-flex shrink-0" aria-hidden data-launch-glyph="running">
+      <svg width={size} height={size} viewBox="0 0 12 12">
+        <circle cx="6" cy="6" r="4.6" fill="none" stroke="currentColor" strokeOpacity="0.22" strokeWidth="1.4" />
+        <path d="M6 1.4 A4.6 4.6 0 0 1 10.6 6" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+      </svg>
+    </span>
   );
 }
 
@@ -130,13 +121,13 @@ function StageTile({ icon: IconComponent, status, compact, cloud = false }: { ic
     <span
       className={cn(
         "grid shrink-0 place-items-center rounded-[6px] border transition-colors duration-300",
-        compact ? "h-[18px] w-[18px]" : "h-5 w-5",
+        compact ? "h-[18px] w-[18px]" : "h-[22px] w-[22px]",
         // An ADE Cloud launch runs in the Night sky blue, not the violet.
         cloud && normalized === "running" ? "adec-tile" : TILE_TONE[normalized],
       )}
       aria-hidden
     >
-      <IconComponent size={compact ? 10.5 : 11.5} weight={normalized === "running" ? "bold" : "regular"} />
+      <IconComponent size={compact ? 10.5 : 12.5} weight={normalized === "running" ? "bold" : "regular"} />
     </span>
   );
 }
@@ -153,6 +144,7 @@ export function StageLine({
   trailing,
   compact,
   cloud = false,
+  mark,
 }: {
   icon: Icon;
   status: ChatLaunchStageStatus;
@@ -163,20 +155,24 @@ export function StageLine({
   compact: boolean;
   /** An ADE Cloud launch: the running tone is the Night sky blue. */
   cloud?: boolean;
+  /** In place of the status mark, for a row whose state is no status of its own. */
+  mark?: React.ReactNode;
 }) {
   const stackDetail = compact && Boolean(detail);
   return (
-    <div className={cn("flex min-w-0 gap-2.5", stackDetail ? "items-start py-1" : "items-center", compact ? "min-h-[28px]" : "h-[32px]")}>
-      <StageTile icon={icon} status={status} compact={compact} cloud={cloud} />
+    <div className={compact ? cn("flex min-h-[28px] min-w-0 gap-2.5", stackDetail ? "items-start py-1" : "items-center") : "ade-lsc-line"}>
+      {compact
+        ? <StageTile icon={icon} status={status} compact cloud={cloud} />
+        : <span className="ade-lsc-slot"><StageTile icon={icon} status={status} compact={false} cloud={cloud} /></span>}
       <div className={cn("flex min-w-0 flex-1 gap-2", stackDetail ? "flex-col items-stretch gap-0" : "items-baseline")}>
-        <span className={cn("shrink-0 transition-colors duration-200", LABEL_TONE[status])}>{label}</span>
-        {detail ? <span className="min-w-0 truncate text-fg/35" title={detail}>{detail}</span> : null}
+        <span className={cn("shrink-0 transition-colors duration-200", LABEL_TONE[status], status === "running" && "font-medium")}>{label}</span>
+        {detail ? <span className="min-w-0 truncate text-fg/50" title={detail}>{detail}</span> : null}
         {percent != null ? (
           <span className={cn("shrink-0 tabular-nums", cloud ? "adec-percent" : "text-violet-200/80")}>{`${percent}%`}</span>
         ) : null}
       </div>
       {trailing}
-      <StatusMark status={status} size={compact ? 11 : 12} />
+      {mark ?? <StatusMark status={status} size={compact ? 11 : 12} />}
     </div>
   );
 }
@@ -196,7 +192,7 @@ export function StageErrorCallout({
     <p
       className={cn(
         "mb-1.5 rounded-md border border-amber-400/15 bg-amber-400/[0.06] px-2 py-1.5 leading-snug text-amber-200/85 break-words [overflow-wrap:anywhere]",
-        compact ? "ml-0" : "ml-[30px]",
+        compact ? "ml-0" : "ml-[50px]",
         className,
       )}
     >
@@ -207,71 +203,70 @@ export function StageErrorCallout({
 
 /* ── The card's frame and header ───────────────────────────────────────── */
 
-/** The thread card's outer frame; a failed card wears the amber border. */
-export function stepCardFrameClass(failed: boolean): string {
-  return cn(
-    CHAT_CARD_WIDTH_CLASS,
-    "ade-launch-card-enter rounded-[calc(var(--chat-radius-card,16px)-6px)] border bg-fg/[0.022] px-3.5 pb-2 pt-3 shadow-[inset_0_1px_0_rgba(255,255,255,0.035)]",
-    failed ? "border-amber-400/20" : "border-fg/[0.07]",
-  );
-}
+/** The thread card's outer frame. With `data-failed` its edge is amber and its sky goes dim (`stepCard.css`). */
+export const STEP_CARD_FRAME_CLASS = cn(CHAT_CARD_WIDTH_CLASS, "ade-lsc ade-launch-card-enter");
 
 /**
- * A step card's header: the phase tile, the title, whatever sits after the
- * title (the elapsed time, a fold button), and the chips under it.
+ * A step card's header: a band of the night sky with the mark, the title over
+ * one line of facts, whatever sits at the end (the elapsed time, a fold
+ * button), and the progress rail along its lower edge.
  */
 export function StepCardHeader({
-  tileTone,
-  tileIcon,
+  mark,
   title,
-  failed,
+  meta,
   trailing,
-  chips,
-  metaSize,
+  rail,
   backdrop,
+  small = false,
   titleTestId,
   titleRole,
 }: {
-  tileTone: string;
-  tileIcon: React.ReactNode;
+  mark: React.ReactNode;
   title: React.ReactNode;
-  failed: boolean;
+  /** The facts under the title, one element each. */
+  meta?: React.ReactNode;
   trailing?: React.ReactNode;
-  /** Null hides the chip row. */
-  chips: React.ReactNode | null;
-  metaSize: string;
+  rail?: React.ReactNode;
   /** Drawn behind the header (the ADE Cloud drift). */
   backdrop?: React.ReactNode;
+  /** A corner card: the small picture is enough. */
+  small?: boolean;
   titleTestId?: string;
   titleRole?: string;
 }) {
   return (
-    <div className="relative flex min-w-0 items-start gap-2.5">
-      {backdrop}
-      <span
-        className={cn("relative mt-px grid h-6 w-6 shrink-0 place-items-center rounded-[7px] border transition-colors duration-300", tileTone)}
-        aria-hidden
-      >
-        {tileIcon}
+    <div className="ade-lsc-band">
+      <span className="ade-lsc-sky" aria-hidden>
+        <img src={publicAssetUrl(`scenes/${small ? "thumbs" : "1920"}/twilight-sky.webp`)} alt="" decoding="async" draggable={false} />
       </span>
-      <div className="relative min-w-0 flex-1">
-        <div className="flex min-w-0 items-center gap-2">
-          <span
-            className={cn("min-w-0 truncate font-medium", failed ? "text-amber-200/90" : "text-fg/82")}
-            data-testid={titleTestId}
-            role={titleRole}
-          >
-            {title}
-          </span>
-          {trailing}
-        </div>
-        {chips ? <div className={cn("mt-1 flex min-w-0 flex-wrap items-center gap-1.5", metaSize)}>{chips}</div> : null}
+      {backdrop}
+      <span className="ade-lsc-mark" aria-hidden>{mark}</span>
+      <div className="ade-lsc-words">
+        <div className="ade-lsc-title" data-testid={titleTestId} role={titleRole}>{title}</div>
+        {meta ? <div className="ade-lsc-meta">{meta}</div> : null}
       </div>
+      {trailing ? <span className="ade-lsc-end">{trailing}</span> : null}
+      {rail}
     </div>
   );
 }
 
-/* ── Actions and chips ─────────────────────────────────────────────────── */
+/** DAEX Cloud's logo on the band, its window lit; with a warning sign once the work stopped. */
+export function StepCardCloudMark({ failed = false, size = 24 }: { failed?: boolean; size?: number }) {
+  return (
+    <>
+      <CloudLogo size={size} glow />
+      {failed ? <StepCardWarningBadge /> : null}
+    </>
+  );
+}
+
+export function StepCardWarningBadge() {
+  return <span className="ade-lsc-badge"><Warning size={11} weight="fill" /></span>;
+}
+
+/* ── Actions ───────────────────────────────────────────────────────────── */
 
 export function TextAction({
   children,
@@ -304,20 +299,6 @@ export function TextAction({
     >
       {children}
     </button>
-  );
-}
-
-export function Chip({ children, title, mono }: { children: React.ReactNode; title?: string; mono?: boolean }) {
-  return (
-    <span
-      className={cn(
-        "inline-flex min-w-0 max-w-full items-center gap-1 rounded-full border border-fg/[0.06] bg-fg/[0.03] px-1.5 py-px text-fg/55",
-        mono && "font-mono",
-      )}
-      title={title}
-    >
-      {children}
-    </span>
   );
 }
 

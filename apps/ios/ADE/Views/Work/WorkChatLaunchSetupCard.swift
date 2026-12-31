@@ -31,11 +31,12 @@ struct WorkChatLaunchSetupCard: View {
         .padding(.top, 10)
         .accessibilityElement(children: .combine)
       }
-      WorkChatLaunchProgressRail(segments: chatLaunchRailSegments(launch.stages))
+      let visibleStages = chatLaunchVisibleStages(launch)
+      WorkChatLaunchProgressRail(segments: chatLaunchRailSegments(launch))
         .padding(.top, 12)
         .padding(.bottom, 4)
       VStack(alignment: .leading, spacing: 0) {
-        ForEach(Array(launch.stages.enumerated()), id: \.element.id) { index, stage in
+        ForEach(Array(visibleStages.enumerated()), id: \.element.id) { index, stage in
           if index > 0 { WorkChatLaunchHairline() }
           stageBlock(stage)
         }

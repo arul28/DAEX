@@ -26,14 +26,13 @@ import type { CloudAccountState } from "../../../shared/adeCloud";
 import { ipcErrorMessage } from "../../lib/format";
 import { isWebClientMode } from "../../lib/webClientMode";
 import {
-  Chip,
   StageErrorCallout,
   StageLine,
+  STEP_CARD_FRAME_CLASS,
+  StepCardCloudMark,
   StepCardHeader,
-  TILE_TONE,
   TextAction,
   copyStepCardDetails,
-  stepCardFrameClass,
 } from "../chat/launch/stepCardParts";
 import { LaunchProgressRail } from "../chat/launch/LaunchProgressRail";
 import { useLaunchDurationText } from "../chat/launch/launchClock";
@@ -185,7 +184,6 @@ export const CloudLaneJobCard = React.memo(function CloudLaneJobCard({
   const [error, setError] = useState<string | null>(null);
   const compact = variant === "panel";
   const failed = job.phase === "failed";
-  const live = cloudLaneJobIsLive(job);
   const announces = useAnnouncesJob(headless ? null : job.jobId);
   // A thread card folds to one line. It is open by default only while a
   // step runs or has failed; the person's own choice holds until the job's
@@ -200,8 +198,6 @@ export const CloudLaneJobCard = React.memo(function CloudLaneJobCard({
   const jobErrorLine = failed && job.error && !stageErrors.has(job.error.trim()) ? job.error : null;
   const textSize = compact ? "text-[11.5px]" : "text-[length:calc(var(--chat-font-size)*12/14)]";
   const metaSize = compact ? "text-[10.5px]" : "text-[length:calc(var(--chat-font-size)*11/14)]";
-  // Running wears the ADE Cloud blue; a failed step card stays amber, as the launch card does.
-  const tileTone = live ? "adec-tile" : failed ? TILE_TONE.failed : job.phase === "online" ? TILE_TONE.done : TILE_TONE.skipped;
   const sizes = cloudLaneJobSizes(job);
   const fromLabel = cloudSizeLabel(account, sizes.from);
   const toLabel = cloudSizeLabel(account, sizes.to);
@@ -245,23 +241,20 @@ export const CloudLaneJobCard = React.memo(function CloudLaneJobCard({
       className={cn(
         "font-sans",
         textSize,
-        compact
-          ? "adecl-jobpanel"
-          : stepCardFrameClass(failed),
+        headless ? "adecl-jobpanel" : STEP_CARD_FRAME_CLASS,
         className,
       )}
+      data-failed={failed || undefined}
     >
       {headless ? null : (
       <StepCardHeader
-        tileTone={tileTone}
-        tileIcon={failed ? <Warning size={13} weight="bold" /> : <CloudMark size={13} bold />}
+        mark={<StepCardCloudMark failed={failed} />}
         title={cloudLaneJobTitle(job, account)}
         titleRole={announces ? "status" : undefined}
-        failed={failed}
-        metaSize={metaSize}
+        rail={<LaunchProgressRail stages={job.stages} cloud className="ade-lsc-rail" />}
         trailing={(
           <>
-            <JobElapsed job={job} className={cn("ml-auto text-fg/38", metaSize)} />
+            <JobElapsed job={job} className="ade-lsc-time" />
             {dismissable ? (
               <button
                 type="button"
@@ -288,31 +281,31 @@ export const CloudLaneJobCard = React.memo(function CloudLaneJobCard({
             ) : null}
           </>
         )}
-        chips={open ? (
+        meta={(
           <>
-            <Chip title={job.laneName}>
-              <LaneIcon size={10} className="adecl-lane-ic" />
+            <span title={job.laneName}>
+              <LaneIcon size={12} className="shrink-0" />
               <span className="min-w-0 truncate">{job.laneName}</span>
-            </Chip>
+            </span>
             {cloudLaneJobGrowsDiskOnly(job) ? null : (
-              <Chip title={`${fromLabel ?? "?"} to ${toLabel}`}>
-                {sizes.from ? <CloudSizeIcon tier={sizes.from} size={11} /> : null}
+              <span title={`${fromLabel ?? "?"} to ${toLabel}`}>
+                {sizes.from ? <CloudSizeIcon tier={sizes.from} size={13} /> : null}
                 {fromLabel ? <span>{fromLabel}</span> : null}
-                <span aria-hidden className="text-fg/30">to</span>
-                <CloudSizeIcon tier={sizes.to} size={11} />
+                <span>to</span>
+                <CloudSizeIcon tier={sizes.to} size={13} />
                 <span>{toLabel}</span>
-              </Chip>
+              </span>
             )}
-            {job.kind === "move" ? <Chip title="A new computer gets the old one's files, then the old one goes">New computer</Chip> : null}
-            {job.diskGb ? <Chip title="The disk grows in the same restart">Disk to {job.diskGb} GB</Chip> : null}
+            {job.kind === "move" ? <span title="A new computer gets the old one's files, then the old one goes">New computer</span> : null}
+            {job.diskGb ? <span title="The disk grows in the same restart">Disk to {job.diskGb} GB</span> : null}
           </>
-        ) : null}
+        )}
       />
       )}
       {open ? (
-      <div id={bodyId}>
-      <LaunchProgressRail stages={job.stages} cloud className={headless ? "mb-1" : "mb-1 mt-3"} />
-      <ul className="divide-y divide-fg/[0.045]" aria-label="Steps">
+      <div id={bodyId} className={headless ? undefined : "ade-lsc-body"}>
+      {headless ? <LaunchProgressRail stages={job.stages} cloud className="mb-1" /> : null}
+      <ul className={compact ? "divide-y divide-fg/[0.045]" : "ade-lsc-rows"} aria-label="Steps">
         {job.stages.map((stage) => (
           <li key={stage.id} data-stage-id={stage.id} data-stage-status={stage.status}>
             <StageLine
@@ -345,7 +338,7 @@ export const CloudLaneJobCard = React.memo(function CloudLaneJobCard({
       ) : jobErrorLine ? <StageErrorCallout error={jobErrorLine} compact className={cn("mt-1.5", metaSize)} /> : null}
       {notice ? <p className={cn("mt-1.5 leading-snug text-fg/55", metaSize)}>{notice}</p> : null}
       {failed || canCancel(job) ? (
-        <div className={cn("mt-1 flex min-w-0 flex-wrap items-center gap-x-1 gap-y-1 border-t border-fg/[0.05] pt-1.5", !headless && "-mx-1.5", metaSize)}>
+        <div className={cn(headless ? "mt-1 flex min-w-0 flex-wrap items-center gap-1 border-t border-fg/[0.05] pt-1.5" : "ade-lsc-foot", metaSize)}>
           <span className="ml-auto" aria-hidden />
           {failed && job.keptTarget ? (
             // The old computer is gone, so there is nothing to move again: the way on is the new one.

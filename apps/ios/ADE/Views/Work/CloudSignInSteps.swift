@@ -152,15 +152,6 @@ func cloudSignInLead(_ signIn: CloudLaunchSignIn) -> String? {
   }
 }
 
-/// "You have 15 minutes.": the minutes left of the wait, rounded down. Worked
-/// out when the step renders for another reason; there is no countdown.
-func cloudSignInTimeLine(expiresAt: Double?, now: Date = Date()) -> String? {
-  guard let expiresAt else { return nil }
-  let minutes = Int(((expiresAt - now.timeIntervalSince1970 * 1000) / 60_000).rounded(.down))
-  guard minutes >= 1 else { return nil }
-  return "You have \(minutes) \(minutes == 1 ? "minute" : "minutes")."
-}
-
 /// What the person does for the provider sign-in a launch or a woken chat
 /// waits on (`CloudLaunchSignIn`). The same step on every client. A code or
 /// a link is never logged or kept: the field clears once the code is sent.
@@ -168,7 +159,7 @@ struct CloudSignInStepDetail: View {
   @SavedSetting(StreamerMode.key) private var streamerMode = false
   let signIn: CloudLaunchSignIn
   let instanceId: String?
-  /// The launch this step belongs to: it enables "Start with … instead".
+  /// The launch this step belongs to: it enables "Start with a free model instead".
   /// Nil for a woken chat's step.
   var launchId: String? = nil
   let isCli: Bool
@@ -185,10 +176,10 @@ struct CloudSignInStepDetail: View {
     case sent
   }
 
-  /// The note under "Start with … instead" (`cloudSignInStepWords` on the desktop):
+  /// The note under "Start with a free model instead" (`cloudSignInStepWords` on desktop):
   /// a DAEX Free Model shows ads, OpenCode Zen's none.
-  static let daexFreeModelNote = "The model is free with ads. The computer is charged as usual, from when this wait started."
-  static let zenFreeModelNote = "The model is free. The computer is charged as usual, from when this wait started."
+  static let daexFreeModelNote = "Free · includes ads"
+  static let zenFreeModelNote = "Free · no ads"
 
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   @ObservedObject private var launches = AccountCloudLaunchStore.shared
@@ -245,12 +236,11 @@ struct CloudSignInStepDetail: View {
 
   // Gemini requires an explicit switch even after saving its key.
   private var isKey: Bool { signIn.kind == "api_key" && signIn.provider != "antigravity" }
-  private var waitingGeminiModelId: String? {
-    guard !isCli, signIn.provider == "antigravity", let entry, entry.kind == "chat",
-          entry.record?.state == "waiting_for_sign_in", entry.shownProvider == "antigravity" else { return nil }
-    return nonEmptyTrimmed(entry.shownModelId)
+  /// Only show a paid-wait charge sentence (free-wait copy reads like a bill).
+  private var paidChargeSentence: String? {
+    guard let charge = signIn.charge, !charge.free else { return nil }
+    return charge.sentence
   }
-  @State private var checkingGeminiKey = false
   private var busy: Bool { codeState == .checking }
   /// The code field goes while a code is checked and once it is taken. A refused
   /// code, or a call that failed, brings it back with the text still in it.
@@ -300,9 +290,6 @@ struct CloudSignInStepDetail: View {
             line(reason)
           }
         }
-        if let time = cloudSignInTimeLine(expiresAt: signIn.expiresAt) {
-          line(time, muted: true)
-        }
         if let link = signIn.url.flatMap(URL.init(string:)) {
           Button {
             openURL(link)
@@ -310,6 +297,11 @@ struct CloudSignInStepDetail: View {
             Label("Open sign-in", systemImage: "arrow.up.right.square")
           }
           .buttonStyle(ADEKitButtonStyle())
+        } else if (signIn.kind == "url_paste" || signIn.kind == "device"), signIn.userCode == nil, signIn.reason == nil {
+          HStack(spacing: 6) {
+            ProgressView().controlSize(.mini)
+            line("Getting the sign-in link…")
+          }
         }
         if needsInput {
           HStack(spacing: 8) {
@@ -330,9 +322,12 @@ struct CloudSignInStepDetail: View {
           .frame(maxWidth: 480, alignment: .leading)
         }
         codeLine
-        // Opened again after a code went in: this view has no answer of its own.
-        if signIn.kind == "url_paste", !signIn.needsPastedCode, signIn.jobId != nil, signIn.reason == nil, codeState == .idle {
-          line("Waiting for the sign-in to finish…")
+        // Opened again after a code went in: requires the link to have arrived (`isCloudSignInVerifying` on desktop).
+        if signIn.kind == "url_paste", !signIn.needsPastedCode, signIn.jobId != nil, signIn.url != nil, signIn.reason == nil, codeState == .idle {
+          HStack(spacing: 6) {
+            ProgressView().controlSize(.mini)
+            line("Waiting for \(signIn.label) to confirm it")
+          }
         }
         if let error {
           line(streamerMode ? "Sign-in failed. Check your details and try again." : error, tone: ADEColor.danger)
@@ -340,10 +335,6 @@ struct CloudSignInStepDetail: View {
         waysOut
       }
       if entry?.pendingSwitch == nil {
-        if let modelId = waitingGeminiModelId {
-          geminiKeyOption(modelId)
-            .disabled(busy || freeModelBusy || checkingGeminiKey)
-        }
         if !isTerminal { switchMenu }
         if let freeModelError { line(freeModelError, tone: ADEColor.danger) }
       }
@@ -358,8 +349,7 @@ struct CloudSignInStepDetail: View {
     }
     .task(id: [launchId, signIn.provider]) {
       guard launchId != nil else { return }
-      if waitingGeminiModelId != nil { await refreshGeminiKey() }
-      else { await launches.loadCatalogIfNeeded(using: syncService) }
+      await launches.loadCatalogIfNeeded(using: syncService)
     }
     .onChange(of: entry?.shownModelId) { _, _ in billingChoice = nil }
     // A new link, job or code from the computer: the last code's result is over.
@@ -410,38 +400,6 @@ struct CloudSignInStepDetail: View {
     consentOpen = false
     if let consentChoice { switchModel(consentChoice, afterConsent: true) }
     else { startOnFreeModel(afterConsent: true) }
-  }
-
-  // The waiting model can use the account key even when the catalog lists
-  // only its Google sign-in variant. Saving a key never sends the message.
-  @ViewBuilder private func geminiKeyOption(_ modelId: String) -> some View {
-    if checkingGeminiKey {
-      line("Checking Gemini key…", muted: true)
-    } else if let version = launches.launchKeyVersion("antigravity") {
-      Button("Use Gemini key · billed separately") {
-        let label = launches.catalog?.providers.first { $0.provider == "antigravity" }?
-          .models.first { $0.id == modelId }?.displayName ?? signIn.label
-        billingChoice = Choice(provider: "antigravity", modelId: modelId, label: label, expectedCloudKeyVersion: version)
-      }
-      .buttonStyle(ADEKitButtonStyle())
-    } else if !launches.hasCurrentAccountSignIns || launches.accountSignIns?.launchKeyState("antigravity") == .unknown {
-      Button("Check for Gemini key again") { Task { await refreshGeminiKey() } }
-        .buttonStyle(ADEKitButtonStyle())
-    } else {
-      if launches.accountSignIns?.launchKeyState("antigravity") == .rejected {
-        line("Google rejected the saved key. Replace it or sign in with Google.", tone: ADEColor.danger)
-      }
-      // A new sign-in link or code must not clear a key being typed.
-      CloudGeminiKeyOption(syncService: syncService)
-        .id([launchId, instanceId])
-    }
-  }
-
-  private func refreshGeminiKey() async {
-    checkingGeminiKey = true
-    defer { checkingGeminiKey = false }
-    launches.signInsMayHaveChanged()
-    await launches.loadCatalogIfNeeded(using: syncService)
   }
 
   @ViewBuilder private var switchMenu: some View {
@@ -505,7 +463,10 @@ struct CloudSignInStepDetail: View {
       } catch {
         guard token == attempt else { return }
         freeModelError = cloudServerFailureMessage(error)
-        if choice.provider == "antigravity", choice.expectedCloudKeyVersion != nil { await refreshGeminiKey() }
+        if choice.provider == "antigravity", choice.expectedCloudKeyVersion != nil {
+          launches.signInsMayHaveChanged()
+          await launches.loadCatalogIfNeeded(using: syncService)
+        }
       }
     }
   }
@@ -528,13 +489,10 @@ struct CloudSignInStepDetail: View {
 
   private var terminalStep: some View {
     VStack(alignment: .leading, spacing: 8) {
-      TimelineView(.periodic(from: .now, by: 1)) { tick in
-        let remaining = signIn.expiresAt.map { expires in
-          let seconds = max(0, Int(expires / 1000 - tick.date.timeIntervalSince1970))
-          return String(format: "%d:%02d left", seconds / 60, seconds % 60)
-        }
-        Text([remaining, signIn.charge?.sentence].compactMap { $0 }.joined(separator: " · "))
-          .font(.caption.monospacedDigit()).foregroundStyle(ADEColor.textSecondary)
+      if let sentence = paidChargeSentence {
+        Text(sentence)
+          .font(.caption)
+          .foregroundStyle(ADEColor.textSecondary)
           .fixedSize(horizontal: false, vertical: true)
       }
       HStack {
@@ -604,8 +562,13 @@ struct CloudSignInStepDetail: View {
       VStack(alignment: .leading, spacing: 3) {
         Button { startOnFreeModel() } label: {
           HStack(spacing: 6) {
-            if freeModelBusy { ProgressView().controlSize(.mini) }
-            Text("Start with \(freeModel.label) instead")
+            if freeModelBusy {
+              ProgressView().controlSize(.mini)
+            } else {
+              Image(systemName: "sparkles")
+                .font(.caption.weight(.semibold))
+            }
+            Text("Start with a free model instead")
           }
         }
         .buttonStyle(ADEKitButtonStyle())
@@ -619,7 +582,7 @@ struct CloudSignInStepDetail: View {
     if !isTerminal && signIn.ownComputer && signIn.provider != "antigravity" {
       line("Signed in on your own computer? Turn on Share my sign-ins in Settings › \(Brand.cloudName), and this step goes away.", muted: true)
     }
-    if let sentence = signIn.charge?.sentence {
+    if let sentence = paidChargeSentence {
       line(sentence, muted: true)
     }
   }
@@ -718,96 +681,6 @@ struct CloudSignInStepDetail: View {
         guard token == attempt else { return }
         codeState = .idle
         self.error = cloudServerFailureMessage(error)
-      }
-    }
-  }
-}
-
-/// Saves a Gemini key to the account. The parent offers a separate billing
-/// confirmation once the account reports a usable key version.
-private struct CloudGeminiKeyOption: View {
-  let syncService: SyncService
-
-  @SavedSetting(StreamerMode.key) private var streamerMode = false
-  @Environment(\.openURL) private var openURL
-  @State private var open = false
-  @State private var key = ""
-  @State private var saving = false
-  @State private var problem: String?
-  @FocusState private var focused: Bool
-
-  private var trimmedKey: String { key.trimmingCharacters(in: .whitespacesAndNewlines) }
-
-  var body: some View {
-    VStack(alignment: .leading, spacing: 6) {
-      if open {
-        HStack(spacing: 8) {
-          SecureField("Gemini API key", text: $key)
-            .textInputAutocapitalization(.never)
-            .autocorrectionDisabled()
-            .font(.system(size: 14))
-            .padding(.horizontal, 10)
-            .frame(minHeight: 36)
-            .background(ADEColor.recessedBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .focused($focused)
-            .onSubmit(save)
-          Button(saving ? "Saving…" : "Save", action: save)
-            .buttonStyle(ADEKitButtonStyle(prominent: true))
-            .disabled(saving || trimmedKey.isEmpty)
-        }
-        .frame(maxWidth: 480, alignment: .leading)
-        HStack(spacing: 8) {
-          Button("Cancel") {
-            open = false
-            key = ""
-            problem = nil
-          }
-          .buttonStyle(ADEKitButtonStyle())
-          Button("Get a key") { openURL(geminiApiKeyPage) }
-            .buttonStyle(ADEKitButtonStyle())
-        }
-        .disabled(saving)
-        note("\(Brand.cloudName) saves this key to your account. You’ll confirm before this chat uses it.")
-      } else {
-        Button("Or save a Gemini API key") { open = true }
-          .font(.footnote)
-      }
-      if let problem {
-        Text(streamerMode ? "The key wasn't saved. Try again." : problem)
-          .font(.system(size: 12.5))
-          .foregroundStyle(ADEColor.danger)
-          .fixedSize(horizontal: false, vertical: true)
-      }
-    }
-  }
-
-  private func note(_ text: String) -> some View {
-    Text(text)
-      .font(.system(size: 12.5))
-      .foregroundStyle(ADEColor.textSecondary)
-      .fixedSize(horizontal: false, vertical: true)
-  }
-
-  private func save() {
-    let text = trimmedKey
-    guard !text.isEmpty, !saving else { return }
-    saving = true
-    problem = nil
-    focused = false
-    let launches = AccountCloudLaunchStore.shared
-    let stamp = launches.signInsStamp()
-    Task {
-      defer { saving = false }
-      guard let client = await syncService.cloudServerClient() else {
-        problem = "Sign in to \(Brand.name) again, then try again."
-        return
-      }
-      do {
-        launches.noteAccountSignIns(try await client.saveAccountSignIn("antigravity", key: text), savedAt: stamp)
-        key = ""
-        open = false
-      } catch {
-        problem = cloudServerFailureMessage(error)
       }
     }
   }

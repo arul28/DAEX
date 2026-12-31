@@ -3089,6 +3089,7 @@ type ComposerDraftStorageSnapshot = {
   attachmentOrdinalIds?: AttachmentOrdinalIds;
   submittedDraftTextEdit: SubmittedDraftTextEdit | null;
   attachmentOwnerBinding: OpenProjectBinding | null;
+  attachmentOwnersByPath?: Record<string, OpenProjectBinding>;
   contextAttachments: AgentChatContextAttachment[];
   iosContextItems: IosElementContextItem[];
   appControlContextItems: AppControlContextItem[];
@@ -3130,6 +3131,7 @@ type ComposerDraftMemory = { text: string } & Partial<Pick<
   | "builtInBrowserContextItems"
   | "mentionLabels"
   | "attachmentOwnerBinding"
+  | "attachmentOwnersByPath"
   /** When the draft last changed: the stamp of the save it made, written or not. */
   | "updatedAt"
 >>;
@@ -3284,6 +3286,7 @@ function composerDraftMemoryFromSnapshot(snapshot: ComposerDraftStorageSnapshot)
     builtInBrowserContextItems: snapshot.builtInBrowserContextItems,
     mentionLabels: snapshot.mentionLabels,
     attachmentOwnerBinding: snapshot.attachmentOwnerBinding,
+    ...(snapshot.attachmentOwnersByPath ? { attachmentOwnersByPath: snapshot.attachmentOwnersByPath } : {}),
     updatedAt: snapshot.updatedAt,
   };
 }
@@ -3317,6 +3320,7 @@ function draftMovedToProject(
     attachments: files.attachments,
     attachmentDraftIds: files.attachmentDraftIds,
     attachmentOwnerBinding: files.attachmentOwnerBinding,
+    ...(files.attachmentOwnersByPath ? { attachmentOwnersByPath: files.attachmentOwnersByPath } : {}),
     iosContextItems: files.iosContextItems,
     appControlContextItems: files.appControlContextItems,
     builtInBrowserContextItems: files.builtInBrowserContextItems,
@@ -3349,6 +3353,7 @@ function emptiedDraft(draft: ComposerDraftStorageSnapshot): ComposerDraftStorage
     attachmentDraftIds: [],
     submittedDraftTextEdit: null,
     attachmentOwnerBinding: null,
+    attachmentOwnersByPath: undefined,
     contextAttachments: [],
     iosContextItems: [],
     appControlContextItems: [],
@@ -3470,6 +3475,65 @@ function normalizeComposerAttachmentOwnerBinding(value: unknown): OpenProjectBin
     displayName,
     gitOriginUrl,
   };
+}
+
+function normalizeComposerAttachmentOwnersByPath(
+  value: unknown,
+  attachments: readonly AgentChatFileRef[],
+): Record<string, OpenProjectBinding> | undefined {
+  if (!isRecord(value) || !attachments.length) return undefined;
+  const validPaths = new Set(
+    attachments.filter((file) => file.type !== "image-url").map((file) => file.path),
+  );
+  if (!validPaths.size) return undefined;
+  const owners: Record<string, OpenProjectBinding> = {};
+  let count = 0;
+  for (const [path, rawBinding] of Object.entries(value)) {
+    if (!validPaths.has(path) || path === "__proto__" || path === "constructor" || path === "prototype") continue;
+    const binding = normalizeComposerAttachmentOwnerBinding(rawBinding);
+    if (!binding) continue;
+    owners[path] = binding;
+    count += 1;
+  }
+  return count > 0 ? owners : undefined;
+}
+
+function recordFromAttachmentOwnerMap(
+  owners: ReadonlyMap<string, OpenProjectBinding> | undefined,
+  attachments: readonly AgentChatFileRef[],
+): Record<string, OpenProjectBinding> | undefined {
+  if (!owners?.size || !attachments.length) return undefined;
+  const record: Record<string, OpenProjectBinding> = {};
+  let count = 0;
+  for (const file of attachments) {
+    if (file.type === "image-url") continue;
+    if (file.path === "__proto__" || file.path === "constructor" || file.path === "prototype") continue;
+    const owner = owners.get(file.path);
+    if (!owner || Object.hasOwn(record, file.path)) continue;
+    record[file.path] = owner;
+    count += 1;
+  }
+  return count > 0 ? record : undefined;
+}
+
+function mergeAttachmentOwnersByPath(
+  kept: Record<string, OpenProjectBinding> | undefined,
+  incoming: Record<string, OpenProjectBinding> | undefined,
+  attachments: readonly AgentChatFileRef[],
+): Record<string, OpenProjectBinding> | undefined {
+  if ((!kept && !incoming) || !attachments.length) return undefined;
+  const merged: Record<string, OpenProjectBinding> = {};
+  let count = 0;
+  for (const file of attachments) {
+    if (file.type === "image-url") continue;
+    if (file.path === "__proto__" || file.path === "constructor" || file.path === "prototype") continue;
+    const owner = (kept && Object.hasOwn(kept, file.path) ? kept[file.path] : undefined)
+      ?? (incoming && Object.hasOwn(incoming, file.path) ? incoming[file.path] : undefined);
+    if (!owner || Object.hasOwn(merged, file.path)) continue;
+    merged[file.path] = owner;
+    count += 1;
+  }
+  return count > 0 ? merged : undefined;
 }
 
 type ParallelModelRowState = NativeControlState & {
@@ -5001,6 +5065,7 @@ function normalizeStoredComposerDraft(
     isRecord(value.controls) ? value.controls : {},
     defaults,
   );
+  const attachmentOwnersByPath = normalizeComposerAttachmentOwnersByPath(value.attachmentOwnersByPath, attachments);
   const draft: ComposerDraftStorageSnapshot = {
     version: 1,
     text,
@@ -5020,6 +5085,7 @@ function normalizeStoredComposerDraft(
     attachmentOwnerBinding: normalizeComposerAttachmentOwnerBinding(
       value.attachmentOwnerBinding,
     ),
+    ...(attachmentOwnersByPath ? { attachmentOwnersByPath } : {}),
     contextAttachments: normalizeComposerContextAttachments(value.contextAttachments),
     iosContextItems: normalizeComposerIosContextItems(value.iosContextItems),
     appControlContextItems: normalizeComposerAppControlContextItems(value.appControlContextItems),
@@ -5091,6 +5157,7 @@ type UnsentTextRestoredDetail = {
   appControlContextItems?: AppControlContextItem[];
   builtInBrowserContextItems?: BuiltInBrowserContextItem[];
   attachmentOwnerBinding?: OpenProjectBinding | null;
+  attachmentOwnersByPath?: Record<string, OpenProjectBinding>;
 };
 /**
  * What a send put back in its chat's saved draft when the pane closed before
@@ -5105,6 +5172,7 @@ type UnsentSendRestore = {
   appControlContextItems: AppControlContextItem[];
   builtInBrowserContextItems: BuiltInBrowserContextItem[];
   attachmentOwnerBinding?: OpenProjectBinding | null;
+  attachmentOwnersByPath?: Record<string, OpenProjectBinding>;
 };
 
 // A personal first send can outlive its pane. Only the current send of this
@@ -5293,6 +5361,11 @@ function draftWithUnsent(saved: ComposerDraftStorageSnapshot, unsent: UnsentSend
   const attachments = unsent.attachments.length ? mergeAttachments(saved.attachments, unsent.attachments) : saved.attachments;
   const savedIdByPath = new Map(saved.attachments.map((attachment, index) => [attachment.path, saved.attachmentDraftIds[index]]));
   const unsentIdByPath = new Map(unsent.attachments.map((attachment, index) => [attachment.path, unsent.attachmentDraftIds[index]]));
+  const attachmentOwnersByPath = mergeAttachmentOwnersByPath(
+    saved.attachmentOwnersByPath,
+    unsent.attachmentOwnersByPath,
+    attachments,
+  );
   return {
     ...saved,
     text: draftTextWithUnsent(saved.text, renumberAttachmentTokens(unsent.text, unsent.attachments, attachments)),
@@ -5300,6 +5373,7 @@ function draftWithUnsent(saved: ComposerDraftStorageSnapshot, unsent: UnsentSend
     attachmentDraftIds: attachments.map((attachment) => (
       savedIdByPath.get(attachment.path) ?? unsentIdByPath.get(attachment.path) ?? createDraftAttachmentId()
     )),
+    attachmentOwnersByPath,
     contextAttachments: mergeChatContextAttachments(saved.contextAttachments, unsent.contextAttachments),
     iosContextItems: mergeComposerItemsById(saved.iosContextItems, unsent.iosContextItems),
     appControlContextItems: mergeComposerItemsById(saved.appControlContextItems, unsent.appControlContextItems),
@@ -6610,6 +6684,49 @@ function AgentChatPaneContent({
       current.length === ids.length && current.every((id, index) => id === ids[index]) ? current : ids
     ));
   }, []);
+  const draftAttachmentOwnerBindingRef = useRef<OpenProjectBinding | null>(null);
+  const draftAttachmentOwnersByStorageKeyRef = useRef<Map<string, Map<string, OpenProjectBinding>>>(new Map());
+  const ownersMapForDraftKey = useCallback((storageKey: string): Map<string, OpenProjectBinding> => {
+    let map = draftAttachmentOwnersByStorageKeyRef.current.get(storageKey);
+    if (!map) {
+      map = new Map();
+      draftAttachmentOwnersByStorageKeyRef.current.set(storageKey, map);
+    }
+    return map;
+  }, []);
+  const pruneDraftAttachmentOwners = useCallback((storageKey: string, nextAttachments: readonly AgentChatFileRef[]) => {
+    const existing = draftAttachmentOwnersByStorageKeyRef.current.get(storageKey);
+    if (!existing) return;
+    if (!nextAttachments.length) {
+      draftAttachmentOwnersByStorageKeyRef.current.delete(storageKey);
+      return;
+    }
+    const kept = new Set(
+      nextAttachments.filter((file) => file.type !== "image-url").map((file) => file.path),
+    );
+    for (const path of [...existing.keys()]) {
+      if (!kept.has(path)) existing.delete(path);
+    }
+    if (existing.size === 0) draftAttachmentOwnersByStorageKeyRef.current.delete(storageKey);
+  }, []);
+  const reconcileDraftAttachmentOwners = useCallback((
+    storageKey: string,
+    nextAttachments: readonly AgentChatFileRef[],
+    savedOwnersByPath: Record<string, OpenProjectBinding> | undefined,
+    fallbackOwner: OpenProjectBinding | null,
+  ) => {
+    const next = new Map<string, OpenProjectBinding>();
+    for (const file of nextAttachments) {
+      if (file.type === "image-url") continue;
+      const savedOwner = savedOwnersByPath && Object.hasOwn(savedOwnersByPath, file.path)
+        ? savedOwnersByPath[file.path]
+        : undefined;
+      const owner = savedOwner ?? fallbackOwner;
+      if (owner) next.set(file.path, owner);
+    }
+    if (next.size) draftAttachmentOwnersByStorageKeyRef.current.set(storageKey, next);
+    else draftAttachmentOwnersByStorageKeyRef.current.delete(storageKey);
+  }, []);
   const setAttachments = useCallback((
     update: AgentChatFileRef[] | ((current: AgentChatFileRef[]) => AgentChatFileRef[]),
   ) => {
@@ -6630,10 +6747,11 @@ function AgentChatPaneContent({
       attachmentDraftIdsRef.current,
       next,
     );
+    pruneDraftAttachmentOwners(composerDraftStorageKeyRef.current, next);
     attachmentsRef.current = next;
     setAttachmentsState(next);
     publishAttachmentDraftIds(attachmentDraftIdsRef.current);
-  }, [publishAttachmentDraftIds]);
+  }, [pruneDraftAttachmentOwners, publishAttachmentDraftIds]);
   const setAttachmentsWithIds = useCallback((
     next: AgentChatFileRef[],
     ids: readonly string[],
@@ -6641,6 +6759,7 @@ function AgentChatPaneContent({
   ) => {
     // Clearing what is already clear keeps the state (and the pane) as it is.
     if (next.length === 0 && attachmentsRef.current.length === 0) {
+      if (source !== "hydrate") pruneDraftAttachmentOwners(composerDraftStorageKeyRef.current, next);
       attachmentDraftIdsRef.current = [];
       publishAttachmentDraftIds([]);
       return;
@@ -6657,6 +6776,7 @@ function AgentChatPaneContent({
       clearPersonalFirstSendForDraft(composerDraftStorageKeyRef.current, personalDraftKeyRef.current);
       retiredPersonalDraftRef.current = null;
     }
+    if (source !== "hydrate") pruneDraftAttachmentOwners(composerDraftStorageKeyRef.current, next);
     attachmentsRef.current = next;
     const used = new Set<string>();
     attachmentDraftIdsRef.current = next.map((_, index) => {
@@ -6668,7 +6788,7 @@ function AgentChatPaneContent({
     });
     setAttachmentsState(next);
     publishAttachmentDraftIds(attachmentDraftIdsRef.current);
-  }, [publishAttachmentDraftIds]);
+  }, [pruneDraftAttachmentOwners, publishAttachmentDraftIds]);
   const chatPaneDropTargetRef = useRef<AgentChatAttachmentDropTarget | null>(null);
   const [chatPaneDropActive, setChatPaneDropActive] = useState(false);
   const clearChatPaneDropActive = useCallback(() => setChatPaneDropActive(false), []);
@@ -6696,7 +6816,6 @@ function AgentChatPaneContent({
     event.preventDefault();
     dropTarget.handle(event.dataTransfer);
   }, []);
-  const draftAttachmentOwnerBindingRef = useRef<OpenProjectBinding | null>(null);
   const [contextAttachments, setContextAttachments] = useState<AgentChatContextAttachment[]>([]);
   const [sdkSlashCommands, setSdkSlashCommandsState] = useState<import("../../../shared/types").AgentChatSlashCommand[]>([]);
   // Re-read after every turn; an unchanged list keeps its identity.
@@ -6793,8 +6912,14 @@ function AgentChatPaneContent({
         retired.files = new Set([currentFiles, personalDraftFiles(next, ids, target)]);
       }
     }
+    const draftOwners = ownersMapForDraftKey(composerDraftStorageKeyRef.current);
+    for (const [, replacement] of moved) {
+      if (replacement.type === "image-url") continue;
+      const movedOwner = target ?? attachmentMachine(replacement.path);
+      if (movedOwner) draftOwners.set(replacement.path, movedOwner);
+    }
     setAttachmentsWithIds(next, ids, "transfer");
-  }, [setAttachmentsWithIds]);
+  }, [ownersMapForDraftKey, setAttachmentsWithIds]);
   /**
    * Merges put-back words and their attachments into the composer in one
    * step. The words' tokens number `restored.attachments`; they are
@@ -16802,10 +16927,18 @@ function AgentChatPaneContent({
     if (attachmentsRef.current.some((entry) => entry.path === attachment.path)) return true;
     if (!isPortableDraftAttachment(attachment)
       && !claimDraftAttachmentOwner({ savedOn: attachmentMachine(attachment.path) })) return false;
+    if (attachment.type !== "image-url") {
+      const owner = attachmentMachine(attachment.path)
+        ?? draftAttachmentOwnerBindingRef.current
+        ?? (chatScopeRef.current?.kind === "personal"
+          ? chatScopeRef.current.attachmentBinding ?? null
+          : selectedSessionIdRef.current ? chatRuntimePinRef.current : draftExecutionBindingRef.current);
+      if (owner) ownersMapForDraftKey(composerDraftStorageKeyRef.current).set(attachment.path, owner);
+    }
     notePersonalDraftEdit();
     setAttachments((prev) => [...prev, attachment]);
     return true;
-  }, [claimDraftAttachmentOwner, notePersonalDraftEdit, setAttachments]);
+  }, [claimDraftAttachmentOwner, notePersonalDraftEdit, ownersMapForDraftKey, setAttachments]);
 
   // Stage the image here, but attach it in the same turn as the selection.
   // The account, chat or machine can change before the caller resumes.
@@ -17033,15 +17166,28 @@ function AgentChatPaneContent({
       return true;
     }
     const paneMachine = (chatId ? null : draftAttachmentOwnerBindingRef.current) ?? composerMachine();
+    const sourceDraftOwners = draftAttachmentOwnersByStorageKeyRef.current.get(composerDraftStorageKeyRef.current);
+    const ownerForPath = (path: string): OpenProjectBinding | null => (
+      sourceDraftOwners?.get(path) ?? attachmentMachine(path) ?? paneMachine
+    );
     const paths = carriedMachineFiles(attachmentsRef.current);
     const [firstPath] = paths;
-    const firstOwner = (firstPath ? attachmentMachine(firstPath) : null) ?? paneMachine;
+    const firstOwner = firstPath ? ownerForPath(firstPath) : paneMachine;
     const hasSelections = iosElementContextItems.length || appControlContextItems.length || builtInBrowserContextItems.length;
     // A file can still be on the computer that staged it after moving into a chat.
     // Use that owner when the draft holds one group of files and no device selections.
-    const machine = !hasSelections && paths.every((path) => isSameMachine(attachmentMachine(path) ?? paneMachine, firstOwner))
+    const machine = !hasSelections && paths.every((path) => isSameMachine(ownerForPath(path), firstOwner))
       ? firstOwner
       : paneMachine;
+    const carriedOwners: Record<string, OpenProjectBinding> = {};
+    let carriedOwnerCount = 0;
+    for (const path of paths) {
+      if (path === "__proto__" || path === "constructor" || path === "prototype") continue;
+      const owner = ownerForPath(path);
+      if (!owner || Object.hasOwn(carriedOwners, path)) continue;
+      carriedOwners[path] = owner;
+      carriedOwnerCount += 1;
+    }
     const content = draftContentFor(to.roomForFiles(machine), {
       text: words,
       mentionLabels,
@@ -17052,6 +17198,7 @@ function AgentChatPaneContent({
       appControlContextItems: appControlContextItems,
       builtInBrowserContextItems: builtInBrowserContextItems,
       machine,
+      ...(carriedOwnerCount > 0 ? { attachmentOwnersByPath: carriedOwners } : {}),
     }, getLinkedDraftVisualAttachmentPaths());
     const taken = to.takeDraft(content);
     if (taken !== true) return taken === "refused";
@@ -17088,20 +17235,58 @@ function AgentChatPaneContent({
       return "refused";
     }
     const files = carriedMachineFiles(content.attachments);
+    const carriedOwnerFor = (path: string): OpenProjectBinding | null => (
+      (content.attachmentOwnersByPath && Object.hasOwn(content.attachmentOwnersByPath, path)
+        ? content.attachmentOwnersByPath[path]
+        : undefined)
+      ?? attachmentMachine(path)
+      ?? content.machine
+    );
+    if (files.length) {
+      const existingPaths = new Set(carriedMachineFiles(attachmentsRef.current));
+      if (existingPaths.size > 0) {
+        const existingOwners = draftAttachmentOwnersByStorageKeyRef.current.get(composerDraftStorageKeyRef.current);
+        const existingDraftOwner = selectedSessionIdRef.current ? null : draftAttachmentOwnerBindingRef.current;
+        const hasSamePathOwnerConflict = files.some((path) => {
+          if (!existingPaths.has(path)) return false;
+          const incomingOwner = carriedOwnerFor(path);
+          const existingOwner = existingOwners?.get(path)
+            ?? existingDraftOwner
+            ?? attachmentMachine(path)
+            ?? composerMachine();
+          return incomingOwner?.key !== existingOwner?.key;
+        });
+        if (hasSamePathOwnerConflict) {
+          setError({ message: "The prompt stayed in the other box because it has a file with the same path from another computer.", kind: "status" });
+          return "refused";
+        }
+      }
+    }
     if (selectedSessionIdRef.current) {
       // The send copies them when this chat is on another machine.
-      for (const path of files) if (!attachmentMachine(path)) rememberAttachmentMachine(path, content.machine);
+      const draftOwners = ownersMapForDraftKey(composerDraftStorageKeyRef.current);
+      for (const path of files) {
+        const owner = carriedOwnerFor(path);
+        if (owner && !draftOwners.has(path)) draftOwners.set(path, owner);
+        if (owner && !attachmentMachine(path)) rememberAttachmentMachine(path, owner);
+      }
     } else if (files.length) {
       // Until the copy completes, a new draft can persist only one file owner.
       if (!claimDraftAttachmentOwner({ checkOnly: true })) return "refused";
       if (handleRoomForFiles(content.machine) === "none"
-        || files.some((path) => !isSameMachine(attachmentMachine(path) ?? content.machine, content.machine))) {
+        || files.some((path) => !isSameMachine(carriedOwnerFor(path), content.machine))) {
         setError({ message: "The prompt stayed in the other box because its files are on different computers.", kind: "status" });
         return "refused";
       }
       // The draft copies them to its own machine (`useDraftAttachmentTransfer`).
       const target = composerMachine();
-      draftAttachmentOwnerBindingRef.current = isSameMachine(content.machine, target) ? target : content.machine;
+      const carriedOwner = isSameMachine(content.machine, target) ? target : content.machine;
+      draftAttachmentOwnerBindingRef.current = carriedOwner;
+      const draftOwners = ownersMapForDraftKey(composerDraftStorageKeyRef.current);
+      for (const path of files) {
+        const owner = carriedOwnerFor(path) ?? carriedOwner;
+        if (owner && !draftOwners.has(path)) draftOwners.set(path, owner);
+      }
     }
     setMentionLabels((current) => (Object.keys(content.mentionLabels).length ? { ...current, ...content.mentionLabels } : current));
     let text = content.text;
@@ -17132,6 +17317,14 @@ function AgentChatPaneContent({
     const carry = lateFilesToRef.current;
     if (carry?.sourceKey === composerDraftStorageKeyRef.current) {
       const machine = attachmentMachine(attachment.path) ?? composerMachine();
+      const carriedOwners = machine
+        && attachment.type !== "image-url"
+        && !isPortableDraftAttachment(attachment)
+        && attachment.path !== "__proto__"
+        && attachment.path !== "constructor"
+        && attachment.path !== "prototype"
+        ? { [attachment.path]: machine }
+        : undefined;
       const content = draftContentFor(carry.to.roomForFiles(machine), {
         text: "",
         mentionLabels: {},
@@ -17142,6 +17335,7 @@ function AgentChatPaneContent({
         appControlContextItems: [],
         builtInBrowserContextItems: [],
         machine,
+        ...(carriedOwners ? { attachmentOwnersByPath: carriedOwners } : {}),
       }, new Set());
       if (content.attachments.length && !answersQuestion && carry.to.takeDraft(content) === true) return;
     }
@@ -17880,6 +18074,7 @@ function AgentChatPaneContent({
     sentDraftItemsClearRef.current = null;
     lateFilesToRef.current = null;
     draftAttachmentOwnerBindingRef.current = null;
+    draftAttachmentOwnersByStorageKeyRef.current.clear();
     linkedIosAttachmentPathsRef.current.clear();
     linkedAppControlAttachmentPathsRef.current.clear();
     linkedBuiltInBrowserAttachmentPathsRef.current.clear();
@@ -17938,6 +18133,7 @@ function AgentChatPaneContent({
       | "appControlContextItems"
       | "builtInBrowserContextItems"
       | "attachmentOwnerBinding"
+      | "attachmentOwnersByPath"
     >> = {};
     if (sentItems) {
       const jsonKey = (item: unknown) => JSON.stringify(item);
@@ -17960,6 +18156,15 @@ function AgentChatPaneContent({
           iosContextItems: nextIos.next,
           appControlContextItems: nextAppControl.next,
           builtInBrowserContextItems: nextBrowser.next,
+          ...(nextAtts.changed
+            ? {
+              attachmentOwnersByPath: mergeAttachmentOwnersByPath(
+                newest.attachmentOwnersByPath ?? saved?.attachmentOwnersByPath,
+                undefined,
+                nextAtts.attachments,
+              ),
+            }
+            : {}),
           ...(nextAtts.attachments.length === 0 ? { attachmentOwnerBinding: null } : {}),
         };
       }
@@ -18157,6 +18362,15 @@ function AgentChatPaneContent({
         && nextDetailAttachments.some((file) => !isPortableDraftAttachment(file))) {
         draftAttachmentOwnerBindingRef.current = detail.attachmentOwnerBinding;
       }
+      if (detail.attachmentOwnersByPath && nextDetailAttachments.length > 0) {
+        const currentOwners = ownersMapForDraftKey(composerDraftStorageKeyValue);
+        for (const file of nextDetailAttachments) {
+          if (file.type === "image-url" || currentOwners.has(file.path)) continue;
+          if (!Object.hasOwn(detail.attachmentOwnersByPath, file.path)) continue;
+          const owner = detail.attachmentOwnersByPath[file.path];
+          if (owner) currentOwners.set(file.path, owner);
+        }
+      }
       mergeRestoredIntoComposer({
         text: nextDetailText,
         attachments: nextDetailAttachments,
@@ -18178,7 +18392,7 @@ function AgentChatPaneContent({
     };
     window.addEventListener(UNSENT_TEXT_RESTORED_EVENT, onRestored);
     return () => window.removeEventListener(UNSENT_TEXT_RESTORED_EVENT, onRestored);
-  }, [composerDraftStorageKeyValue, draftStore, mergeRestoredIntoComposer, setContextAttachments]);
+  }, [composerDraftStorageKeyValue, draftStore, mergeRestoredIntoComposer, ownersMapForDraftKey, setContextAttachments]);
   useEffect(() => () => {
     const sendsInDoubt = sendsInDoubtRef.current;
     if (!sendsInDoubt.size) return;
@@ -18453,7 +18667,14 @@ function AgentChatPaneContent({
       setDraft(saved.text);
       updateSubmittedDraftTextEdit(saved.submittedDraftTextEdit);
       if (!keepLiveFiles) {
-        draftAttachmentOwnerBindingRef.current = draftHasFiles(saved) ? saved.attachmentOwnerBinding : null;
+        const restoredOwner = draftHasFiles(saved) ? saved.attachmentOwnerBinding : null;
+        draftAttachmentOwnerBindingRef.current = restoredOwner;
+        reconcileDraftAttachmentOwners(
+          composerDraftStorageKeyValue,
+          saved.attachments,
+          saved.attachmentOwnersByPath,
+          restoredOwner,
+        );
         setAttachmentsWithIds(saved.attachments, saved.attachmentDraftIds, "hydrate");
       }
       restoredComposerRef.current = saved.restoredFor
@@ -18520,7 +18741,14 @@ function AgentChatPaneContent({
     setDraft(remembered?.text ?? "");
     updateSubmittedDraftTextEdit(null);
     if (!keepLiveFiles) {
-      draftAttachmentOwnerBindingRef.current = remembered?.attachmentOwnerBinding ?? null;
+      const restoredOwner = remembered?.attachmentOwnerBinding ?? null;
+      draftAttachmentOwnerBindingRef.current = restoredOwner;
+      reconcileDraftAttachmentOwners(
+        composerDraftStorageKeyValue,
+        remembered?.attachments ?? [],
+        remembered?.attachmentOwnersByPath,
+        restoredOwner,
+      );
       setAttachmentsWithIds(remembered?.attachments ?? [], remembered?.attachmentDraftIds ?? [], "hydrate");
     }
     restoredComposerRef.current = null;
@@ -18554,6 +18782,7 @@ function AgentChatPaneContent({
     lastLaunchConfigStorageKey,
     personalDraftOwner,
     popupDraftMoveRef,
+    reconcileDraftAttachmentOwners,
     selectedSessionId,
     sessionDraftRoot,
     setAttachmentsWithIds,
@@ -18699,36 +18928,44 @@ function AgentChatPaneContent({
 
   // Everything but the text, which is read from the store when the snapshot is
   // taken (see `snapshotWithDraftText`).
-  const currentComposerDraftSnapshotBase = useMemo<Omit<ComposerDraftStorageSnapshot, "text">>(() => ({
-    version: 1,
-    mentionLabels,
-    modelId: !selectedSessionId && draftPayer.baseModelId ? draftPayer.baseModelId : modelId,
-    ...(!selectedSessionId && (draftPayer.chosen?.by === "person" || draftPayer.invalid)
-      ? { draftConnection: draftPayer.chosen ?? null } : {}),
-    reasoningEffort,
-    fastMode,
-    ...(fastMode && fastTier === "ultrafast" ? { fastTier: "ultrafast" as const } : {}),
-    cursorCloudServiceTier,
-    executionMode,
-    controls: {
-      ...currentNativeControls,
-      cursorConfigValues: { ...currentNativeControls.cursorConfigValues },
-    },
-    attachments,
-    attachmentDraftIds: [...attachmentDraftIdsRef.current],
-    submittedDraftTextEdit,
-    attachmentOwnerBinding: draftAttachmentOwnerBindingRef.current,
-    contextAttachments,
-    iosContextItems: iosElementContextItems,
+  const currentComposerDraftSnapshotBase = useMemo<Omit<ComposerDraftStorageSnapshot, "text">>(() => {
+    const attachmentOwnersByPath = recordFromAttachmentOwnerMap(
+      draftAttachmentOwnersByStorageKeyRef.current.get(composerDraftStorageKeyValue),
+      attachments,
+    );
+    return {
+      version: 1,
+      mentionLabels,
+      modelId: !selectedSessionId && draftPayer.baseModelId ? draftPayer.baseModelId : modelId,
+      ...(!selectedSessionId && (draftPayer.chosen?.by === "person" || draftPayer.invalid)
+        ? { draftConnection: draftPayer.chosen ?? null } : {}),
+      reasoningEffort,
+      fastMode,
+      ...(fastMode && fastTier === "ultrafast" ? { fastTier: "ultrafast" as const } : {}),
+      cursorCloudServiceTier,
+      executionMode,
+      controls: {
+        ...currentNativeControls,
+        cursorConfigValues: { ...currentNativeControls.cursorConfigValues },
+      },
+      attachments,
+      attachmentDraftIds: [...attachmentDraftIdsRef.current],
+      submittedDraftTextEdit,
+      attachmentOwnerBinding: draftAttachmentOwnerBindingRef.current,
+      ...(attachmentOwnersByPath ? { attachmentOwnersByPath } : {}),
+      contextAttachments,
+      iosContextItems: iosElementContextItems,
+      appControlContextItems,
+      builtInBrowserContextItems,
+      draftLaunchTargetId,
+      ...(personalDraftOwner ? { draftOwner: personalDraftOwner } : {}),
+      updatedAt: new Date().toISOString(),
+    };
+  }, [
     appControlContextItems,
-    builtInBrowserContextItems,
-    draftLaunchTargetId,
-    ...(personalDraftOwner ? { draftOwner: personalDraftOwner } : {}),
-    updatedAt: new Date().toISOString(),
-  }), [
-    appControlContextItems,
     attachments,
     builtInBrowserContextItems,
+    composerDraftStorageKeyValue,
     contextAttachments,
     cursorCloudServiceTier,
     currentNativeControls,
@@ -18797,6 +19034,7 @@ function AgentChatPaneContent({
       if (pendingComposerDraftWriteRef.current?.storageKey === send.storageKey) pendingComposerDraftWriteRef.current = null;
       draftsPerSessionRef.current.delete(companionStateKey);
       draftAttachmentOwnerBindingRef.current = null;
+      draftAttachmentOwnersByStorageKeyRef.current.delete(send.storageKey);
       setAttachmentsWithIds([], []);
       clearSentAttachmentOriginals(send.sent.attachmentDraftIds, []);
       setContextAttachments(takeBackRestoredItems(live.contextAttachments));
@@ -23592,11 +23830,21 @@ function AgentChatPaneContent({
         text?: string;
         attachments?: AgentChatFileRef[];
         attachmentDraftIds?: string[];
+        attachmentOwnersByPath?: Record<string, OpenProjectBinding>;
         contextAttachments: AgentChatContextAttachment[];
       }) => {
         const putBackAttachments = putBack.attachments ?? [];
         const putBackIds = putBack.attachmentDraftIds ?? [];
         if (paneMountedRef.current && composerDraftStorageKeyRef.current === draftStorageKeyAtQueue) {
+          if (putBack.attachmentOwnersByPath && putBackAttachments.length > 0) {
+            const currentOwners = ownersMapForDraftKey(draftStorageKeyAtQueue);
+            for (const file of putBackAttachments) {
+              if (file.type === "image-url" || currentOwners.has(file.path)) continue;
+              if (!Object.hasOwn(putBack.attachmentOwnersByPath, file.path)) continue;
+              const owner = putBack.attachmentOwnersByPath[file.path];
+              if (owner) currentOwners.set(file.path, owner);
+            }
+          }
           mergeRestoredIntoComposer({
             text: putBack.text ?? "",
             attachments: putBackAttachments,
@@ -23613,6 +23861,7 @@ function AgentChatPaneContent({
           text: putBack.text ?? "",
           attachments: putBackAttachments,
           attachmentDraftIds: putBackIds,
+          attachmentOwnersByPath: putBack.attachmentOwnersByPath,
           contextAttachments: putBack.contextAttachments,
           iosContextItems: [],
           appControlContextItems: [],
@@ -23627,10 +23876,23 @@ function AgentChatPaneContent({
             text: putBack.text ?? "",
             attachments: putBackAttachments,
             attachmentDraftIds: putBackIds,
+            attachmentOwnersByPath: putBack.attachmentOwnersByPath,
             contextAttachments: putBack.contextAttachments,
           },
         }));
       };
+      const draftOwnersAtQueue = draftAttachmentOwnersByStorageKeyRef.current.get(draftStorageKeyAtQueue);
+      const queuedAttachmentOwners = new Map<string, OpenProjectBinding>();
+      for (const file of queuedAttachments) {
+        if (file.type === "image-url") continue;
+        const owner = draftOwnersAtQueue?.get(file.path)
+          ?? attachmentMachine(file.path)
+          ?? draftAttachmentOwnerBindingRef.current
+          ?? activeComposerRuntimeBinding;
+        if (owner) queuedAttachmentOwners.set(file.path, owner);
+        draftOwnersAtQueue?.delete(file.path);
+      }
+      if (draftOwnersAtQueue?.size === 0) draftAttachmentOwnersByStorageKeyRef.current.delete(draftStorageKeyAtQueue);
       setError(null);
       setDraft("");
       forgetSentDraft(draftsPerSessionRef.current, selectedSessionId);
@@ -23647,6 +23909,7 @@ function AgentChatPaneContent({
           ...(queuedContextAttachments.length ? { contextAttachments: queuedContextAttachments } : {}),
         }, {
           attachmentOwner: draftAttachmentOwnerBindingRef.current ?? activeComposerRuntimeBinding,
+          attachmentOwnersByPath: queuedAttachmentOwners,
         });
         if (!issueContextKept) {
           // An older DAEX on the chat's computer queued the words but not the issues.
@@ -23658,6 +23921,7 @@ function AgentChatPaneContent({
           text: draftBeforeQueue,
           attachments: queuedAttachments,
           attachmentDraftIds: queuedAttachmentDraftIds,
+          attachmentOwnersByPath: recordFromAttachmentOwnerMap(queuedAttachmentOwners, queuedAttachments),
           contextAttachments: queuedContextAttachments,
         });
         noteForChat(selectedSessionId, { message: errorMessage(queueError), kind: "failure" });

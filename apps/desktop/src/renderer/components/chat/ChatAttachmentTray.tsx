@@ -6,6 +6,7 @@ import { chatContextAttachmentKey } from "../../../shared/chatContextAttachments
 import { isFinalImageReadError, peekAttachmentImageDataUrl, readAttachmentImageDataUrl } from "../../lib/attachmentImage";
 import { useImagePreviewRetry } from "./useImagePreviewRetry";
 import { attachmentMachine } from "./draftAttachmentSources";
+import { cloudLaunchAttachmentOwner } from "./launch/cloudLaunchAttachmentSources";
 import { useChatImageReader } from "./agentChatApi";
 import { attachmentMedia } from "../../../shared/attachmentMedia";
 import { copyPictureToClipboard } from "../ui/MediaLightbox";
@@ -466,9 +467,10 @@ function ImageAttachmentPreview({
             No preview
           </span>
         ) : null}
+        {/* Top left: clear of the "No preview" label below and the hover actions on the right. */}
         {accepted ? (
           <span
-            className="pointer-events-none absolute bottom-0.5 right-0.5 inline-flex h-3.5 w-3.5 items-center justify-center rounded-full bg-emerald-500 text-white shadow-sm"
+            className="pointer-events-none absolute left-0.5 top-0.5 inline-flex h-3.5 w-3.5 items-center justify-center rounded-full bg-emerald-500 text-white shadow-sm"
             title="Sent to the agent"
             aria-label="Sent to the agent"
             data-testid="chat-image-attachment-accepted"
@@ -921,6 +923,8 @@ type ChatAttachmentTrayProps = {
   mode: ChatSurfaceMode;
   /** The message carrying these attachments reached the agent: image previews get a check. */
   accepted?: boolean;
+  /** Synthetic launch message id (`launch-prompt:*` / `launch-queued:*`), null for real transcript messages. */
+  launchMessageId?: string | null;
   onRemove?: (path: string) => void;
   onRemoveContext?: (key: string) => void;
   onOpenContext?: (attachment: AgentChatContextAttachment) => void;
@@ -955,6 +959,7 @@ export const ChatAttachmentTray = forwardRef<HTMLDivElement, ChatAttachmentTrayP
   machinePin = null,
   mode,
   accepted = false,
+  launchMessageId = null,
   onRemove,
   onRemoveContext,
   onOpenContext,
@@ -967,6 +972,7 @@ export const ChatAttachmentTray = forwardRef<HTMLDivElement, ChatAttachmentTrayP
   annotationHandlers = null,
   className,
 }, ref) {
+  const { sessionId } = useChatRuntimeScope();
   if (!attachments.length && !contextAttachments.length && !pendingImageAttachments.length) return null;
 
   let chipTone: string;
@@ -1049,7 +1055,8 @@ export const ChatAttachmentTray = forwardRef<HTMLDivElement, ChatAttachmentTrayP
           );
         }
         // A draft can include a file staged on another computer until it is copied.
-        const ownerPin = (onRemove ? previewOwner(attachment.path) : null) ?? machinePin;
+        // So can a synthetic stand-in message while its cloud lane is still setting up.
+        const ownerPin = (onRemove ? previewOwner(attachment.path) : cloudLaunchAttachmentOwner(sessionId, attachment.path, launchMessageId)) ?? machinePin;
         const transferring = Boolean(onRemove && transferPaths?.has(attachment.path));
         // Keep the same wrapper and key throughout a move so the preview
         // stays mounted. Progress never takes up space in the tray.
