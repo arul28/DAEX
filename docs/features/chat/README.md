@@ -50,7 +50,7 @@ files are listed in the provider docs; renderer chat files in
 | `main/services/chat/generatedMediaWatcher.ts`, `shared/generatedMedia.ts`, `renderer/components/chat/GeneratedMediaCard.tsx` | [Generated media](#generated-media). |
 | `shared/chatSessionRuntimeProjection.ts`, `shared/titleDelimiters.ts` | The Work-row fields a chat's live state decides; the one cleanup for every chat and CLI title. |
 | `main/services/chat/agentCliWakes.ts`, `agentCliTyping.ts`, `main/services/pty/cliStatusInspector.ts` | Wakes and typed text for tracked agent CLIs; idle-terminal check. |
-| `main/services/chat/spawnMissionOwnership.ts`, `parentWakeBatcher.ts`, `missedLeadReports.ts`, `childReportText.ts`, `childAncestry.ts`, `spawnFailureDiagnostics.ts`, `shared/sessionSpawnNesting.ts`, `renderer/components/chat/SpawnWakeDivider.tsx` | Spawns: who a child works for, parent wakes, child reports, failed-turn quota/auth diagnostics, grouped wake dividers, orphaned children, Work filing. |
+| `main/services/chat/spawnMissionOwnership.ts`, `parentWakeBatcher.ts`, `missedLeadReports.ts`, `childReportText.ts`, `spawnFailureDiagnostics.ts`, `shared/sessionSpawnNesting.ts`, `renderer/components/chat/SpawnWakeDivider.tsx` | Spawns: who a child works for, parent wakes, child reports, failed-turn quota/auth diagnostics, grouped wake dividers, orphaned children, Work filing. |
 | `shared/lead.ts`, `shared/leadOperationalState.ts`, `main/services/chat/leadPrompt.ts`, `main/services/chat/leadAvatarGenerator.ts`, `renderer/components/leads/`, `apps/ios/ADE/Views/Work/WorkLeadsShelf.swift`, `apps/ios/ADE/Views/Work/LeadAvatarView.swift`, `apps/ios/ADE/Views/Work/LeadAvatarCatalog.swift`, `apps/ios/ADE/Views/Work/SvgPathParser.swift` | [DAEX Leads](#daex-leads): full-power coordinating Work chats with `open-bot-avatar` identity (45 curated Jev-matched presets + official-prompt custom regeneration), shared operational state (`leadOperationalState.ts`), Lead-tinted `ThinkingIndicator` (`DaexActivityGlyph`) during own turns + gentle bouncing Lead avatar when helpers work, tucked managed lanes in Chat Actions → Managing, Scout-style `daex chat no-reply` silent wakes, anti-splice report queuing, Grokbot-clean transcripts + bottom status line, mirrored child cards, zero-wake Delete Lead cleanup, and graduation to permanent Scouts. |
 | `main/services/chat/chatScheduledWorkScheduler.ts`, `timersStartedHere.ts`, `claudeCliScheduledWork.ts`, `shared/chatScheduledWork.ts` | Durable scheduled work for chats and tracked Claude CLIs. |
 | `main/services/chat/chatAutoResumeCoordinator.ts`, `shared/chatAutoResume.ts` | Auto-resume after a usage limit. |
@@ -2851,14 +2851,9 @@ written after, since the notice is the dedupe anchor.
   transcript on disk), without touching its
   subagents or Cloud provisioning. Undo and Recently
   deleted bring back one chat, not its subagents.
-- **Parent gone:** a subagent that outlived its parent (its delete failed, or
-  its machine was asleep) reports to the nearest live ancestor, up to the
-  project's CTO (`childAncestry.ts`; deleted links in
-  `.ade/cache/chat-sessions/deleted-parent-links.json`, 90 days). It is relinked
-  with a `spawn_parent_relinked` notice. With nothing above, it is demoted to
-  peer with one `spawn_parent_gone` notice. One that already reported its last
-  turn and would fall to the CTO is settled instead, so the CTO is not woken
-  for it.
+- **Parent gone:** a surviving chat stops reporting and keeps working on its own.
+  The host clears the parent link and records one `spawn_parent_gone` notice.
+  Moving the parent to another computer preserves the link to that same chat.
 - **Delivery failure:** the outbox retries for 24 h before noting it on the
   child; every completion logs `agent_chat.spawn_completion_routed`.
 - **Through the account queue:** before a DAEX Cloud computer rests, reports

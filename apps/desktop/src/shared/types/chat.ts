@@ -8889,7 +8889,7 @@ export type AgentChatDismissSubagentTakeoverPromptArgs = {
  */
 export type AgentChatRuntimeActor =
   | { kind: "agent"; chatSessionId: string | null }
-  | { kind: "cto" };
+  | { kind: "cto"; remoteMcp?: true };
 
 export type AgentChatUpdateSessionArgs = {
   /**

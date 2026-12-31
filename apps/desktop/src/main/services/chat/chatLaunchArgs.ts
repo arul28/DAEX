@@ -160,7 +160,7 @@ export function parseAgentChatCreateFields(value: Record<string, unknown>): Omit
   // record creates its chat with the same permission ceiling a direct create
   // gets. Only a well-formed value is kept.
   const actor = value.runtimeActor as AgentChatCreateArgs["runtimeActor"] | undefined;
-  if (actor?.kind === "cto") parsed.runtimeActor = { kind: "cto" };
+  if (actor?.kind === "cto") parsed.runtimeActor = actor.remoteMcp === true ? { kind: "cto", remoteMcp: true } : { kind: "cto" };
   else if (actor?.kind === "agent") {
     parsed.runtimeActor = { kind: "agent", chatSessionId: asTrimmedString(actor.chatSessionId) ?? null };
   }

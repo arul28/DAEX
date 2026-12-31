@@ -8,6 +8,13 @@ project; the renderer edits and shows them.
 ## Unattended Claude and Codex runs
 
 Scouts on a personal computer use the same sign-in as interactive chats.
+If a Work chat's parent disappears and its reports go to the local Scout,
+the person's messages keep the Work chat's sign-in. Changing who receives
+reports preserves any restrictions inherited at launch.
+For a new local Work chat started through DAEX MCP, the host records that
+origin separately. When the owner starts a turn directly in that chat, new
+subagents can use the local sign-in. An outside request restores the unattended
+restriction. A message label alone cannot grant access.
 Standalone automations, their descendants and Cloud Scouts require a route that
 does not use a Claude or ChatGPT/Codex subscription. `unattendedClaude.ts`
 (`unattendedSubscriptionRefusal` / `unattendedSubscriptionTurnRefusal`,

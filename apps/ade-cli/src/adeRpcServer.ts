@@ -7403,7 +7403,10 @@ async function callerRuntimeActor(
   isUserClient: boolean,
 ): Promise<AgentChatRuntimeActor | null> {
   if (isUserClient && !session.identity.remoteMcpConnectionId) return null;
-  if (await callerIsTrustedCto(runtime, session)) return { kind: "cto" };
+  if (await callerIsTrustedCto(runtime, session)) {
+    return session.identity.remoteMcpConnectionId && !session.identity.chatSessionId
+      ? { kind: "cto", remoteMcp: true } : { kind: "cto" };
+  }
   return { kind: "agent", chatSessionId: asOptionalTrimmedString(session.identity.chatSessionId) ?? null };
 }
 

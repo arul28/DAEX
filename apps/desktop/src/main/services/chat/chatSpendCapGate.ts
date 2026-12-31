@@ -15,6 +15,7 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { isNewWritingOfPerson } from "../../../shared/chatMessageAuthorship";
 import { providerInstanceLaunchEnv } from "../../../shared/cliLaunch";
 import type { AgentChatEvent, AgentChatSendArgs, AgentChatSession, AgentChatUsageAccount } from "../../../shared/types";
 import type { ChatErrorPresentation } from "../../../shared/chatErrorPresentation";
@@ -30,7 +31,11 @@ type GateSession = Pick<AgentChatSession, "id" | "agentLaunched" | "provider" | 
 type Lineage = Partial<GateSession>;
 
 /** Older chats can predate the inherited flag. A parent alone does not imply unattended work. */
-export function isUnattendedSession(session: Lineage, lookup?: (id: string) => Lineage | null | undefined): boolean {
+export function isUnattendedSession(
+  session: Lineage,
+  lookup?: (id: string) => Lineage | null | undefined,
+  localScoutChats = false,
+): boolean {
   const seen = new Set<string>();
   const pending = [session];
   while (pending.length) {
@@ -38,10 +43,20 @@ export function isUnattendedSession(session: Lineage, lookup?: (id: string) => L
     if (current.inheritedUnattended || current.identityKey === "cto" || current.surface === "automation"
       || current.automationId || current.automationRunId) return true;
     if (!lookup) continue;
-    for (const id of [current.orchestrationParentSessionId?.trim(), current.launchedBySessionId?.trim(), current.sideChatParentSessionId?.trim()]) {
+    const launcher = current.launchedBySessionId?.trim();
+    const sideParent = current.sideChatParentSessionId?.trim();
+    for (const id of [current.orchestrationParentSessionId?.trim(), launcher, sideParent]) {
       if (!id || seen.has(id)) continue;
-      seen.add(id);
       const parent = lookup(id);
+      // Orphan recovery can redirect reports to the project Scout long after
+      // launch. Only ignore that reporting edge, never a launch, side chat or
+      // inherited restriction. Another path may still reach this same Scout.
+      // Saved chats before surfaces have a provider. A bare launch request
+      // with just a parent id has no existing reporting relationship.
+      const workChat = current.surface === "work" || (current.surface == null && !!current.provider);
+      if (parent && workChat && id !== launcher && id !== sideParent
+        && isLocalScoutChat(parent, localScoutChats)) continue;
+      seen.add(id);
       if (parent) pending.push(parent);
     }
   }
@@ -68,8 +83,25 @@ export function isLocalScoutChat(session: Lineage, local: boolean): boolean {
 // service stamps its own runs. A display-only sentBy label is not provenance.
 export function isAgentOrAutomationSend(sent: RefusedSend | null): boolean {
   const metadata = sent?.metadata;
-  return Boolean(sent?.runtimeActor?.kind === "agent" || metadata?.agentRelay
-    || metadata?.spawnDispatch || metadata?.automationRun);
+  return Boolean(sent?.runtimeActor?.kind === "agent" || sent?.runtimeActor?.remoteMcp || metadata?.agentRelay
+    || metadata?.remoteMcp || metadata?.spawnDispatch || metadata?.automationRun);
+}
+
+/** Only the host's MCP launch stamp and a new owner message can change this
+ * root's billing context. A relay, automation or new MCP request never can
+ * borrow the owner's turn. Null keeps the existing context for a retry. */
+export function mcpWorkTurn(
+  managed: { session: GateSession; mcpStartedWork?: true },
+  sent: RefusedSend | null,
+  local: boolean,
+): "owner" | "unattended" | null {
+  if (!managed.mcpStartedWork || !sent) return null;
+  const { session } = managed;
+  if (!local || sent.runtimeActor || isAgentOrAutomationSend(sent)) return "unattended";
+  if (sent.sentByUser !== true || !isNewWritingOfPerson(sent.metadata) || session.surface !== "work"
+    || session.orchestrationParentSessionId || session.launchedBySessionId || session.sideChatParentSessionId
+    || session.identityKey || session.automationId || session.automationRunId) return null;
+  return "owner";
 }
 
 export type ChatSpendCapGateDeps<M extends { session: GateSession }> = {
@@ -87,7 +119,7 @@ export type ChatSpendCapGateDeps<M extends { session: GateSession }> = {
   env?: NodeJS.ProcessEnv;
 };
 
-export type RefusedSend = Pick<AgentChatSendArgs, "runtimeActor" | "text" | "displayText" | "attachments" | "contextAttachments" | "metadata">;
+export type RefusedSend = Pick<AgentChatSendArgs, "runtimeActor" | "sentByUser" | "text" | "displayText" | "attachments" | "contextAttachments" | "metadata">;
 
 const MAX_REMEMBERED_SESSIONS = 2_000;
 const MAX_SHOWN_WARNINGS = 256;
@@ -180,8 +212,10 @@ export function createChatSpendCapGate<M extends { session: GateSession; laneWor
     // The Scout exemption covers the person's own sends to their local Scout.
     // An automation or agent send is not theirs, so it gets no exemption and
     // falls through to the lineage check below (a Scout is unattended by identity).
-    const personalScoutSend = isLocalScoutChat(session, deps.localScoutChats === true) && !isAgentOrAutomationSend(sent);
-    if (unattendedProvider && !personalScoutSend && isUnattendedSession(session, deps.lookupParent)) {
+    const localScoutChats = deps.localScoutChats === true && !isAgentOrAutomationSend(sent);
+    const mcpTurn = mcpWorkTurn(managed, sent, deps.localScoutChats === true);
+    if (unattendedProvider && mcpTurn !== "owner" && !isLocalScoutChat(session, localScoutChats)
+      && (mcpTurn === "unattended" || isUnattendedSession(session, deps.lookupParent, localScoutChats))) {
       const plan = deps.resolveLaunchPlan(managed);
       const instance = deps.lookupInstance(unattendedProvider, plan?.instanceId ?? session.instanceId ?? null);
       return unattendedSubscriptionTurnRefusal(unattendedProvider, {
