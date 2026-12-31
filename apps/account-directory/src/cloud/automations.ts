@@ -830,12 +830,16 @@ async function startRunLaunch(env: RelayEnv, rule: RuleRow, run: RunRow, deps: A
     return;
   }
   if (response.status === 409) return; // A create still in flight: the cron's retry finds it.
-  if (response.status === 503 || response.status === 429) {
-    // ADE Cloud can't make computers right now (no provider, no capacity, or hourly launch cap): wait and retry.
+  if (response.status === 503) {
+    // ADE Cloud can't make computers right now (no provider, no capacity): not this run's fault.
     await response.body?.cancel().catch(() => {});
     return waitOrGiveUp("unavailable");
   }
-  const refusal = await response.json().catch(() => null) as { error?: { message?: unknown } } | null;
+  const refusal = await response.json().catch(() => null) as { error?: { code?: unknown; message?: unknown } } | null;
+  if (response.status === 429 && refusal?.error?.code === "rate_limited") {
+    // Hourly launch cap is temporary: let the cron retry once the window clears, while other 429s (unverified cap) still fail immediately.
+    return waitOrGiveUp("unavailable");
+  }
   const message = typeof refusal?.error?.message === "string" ? refusal.error.message : "DAEX Cloud couldn't make this run's computer.";
   await failRun(env, { rule }, run.run_id, message, now, { email: true });
 }
