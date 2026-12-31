@@ -110,6 +110,10 @@ export const FLEET_DAY_USED_ALL_MODELS_MESSAGE = "DAEX has given out all of toda
 export const CONNECT_GITHUB_ALL_MODELS_MESSAGE = "You've used the smaller daily limit for these models. It resets at midnight UTC. Connect a GitHub account at least 30 days old in Settings to raise it, or switch to another provider you already have an account for.";
 /** Too many unverified accounts or calls on one network (`unverifiedLimit`). */
 export const NETWORK_LIMIT_MESSAGE = "This network has reached its limit for unverified accounts. Connect a GitHub account at least 30 days old in Settings to keep using this model, or switch to another provider you already have an account for.";
+/** Every Free Model paused because the account's connection has sustained zero ad fill (`noAdsHere` / `sustainedZeroFill`). */
+export const NO_ADS_ALL_MODELS_MESSAGE = "We can't serve ads on this connection right now, so DAEX Free Models are paused. Turn off a VPN or ad blocker and try again in a few minutes, or switch to another provider you already have an account for.";
+/** Gravity-hosted models slowed after 200 calls with zero ad fill (`noAdsHere` + slowed meter). */
+export const NO_ADS_SLOWED_MESSAGE = "Running slower because ads aren't loading on this connection. Turn off a VPN or ad blocker to return to full speed.";
 /** The turn's own ad request is still with Gravity: its answer decides a `free_models_no_ads`. */
 export const AD_CHECK_MESSAGE = "Checking for an ad to pay for this model.";
 export const AD_CHECK_WAIT_SECONDS = 3;

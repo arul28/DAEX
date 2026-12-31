@@ -1359,14 +1359,14 @@ async function handleStart(request: Request, env: CloudEnv, userId: string, deps
     parsed.project = { origin: canonicalOrigin };
   }
   if (typeof project?.accountProjectId === "string") parsed.project.accountProjectId = project.accountProjectId.trim();
+  // The Mac exists only for an account the switch reaches: anyone else hears the plain size refusal.
+  if (parsed.os === "mac" && !await macReaches(env, userId)) return badRequest("That size isn't one DAEX Cloud offers.");
   // A person's chat on an ADE Free Model: the launch says they watch it until the chat reports itself (`freeModels.ts`).
   if (parsed.chat && isAdeFreeModelId(parsed.chat.modelId) && (!parsed.madeBy || parsed.madeBy.kind === "person")) {
     await noteFreeModelLaunch(env, userId, request, parsed.launchId, deps.now).catch((error: unknown) => {
       reportCloudFailure("cloud.free_models.launch_note_failed", { message: error instanceof Error ? error.message : "unknown" });
     });
   }
-  // The Mac exists only for an account the switch reaches: anyone else hears the plain size refusal.
-  if (parsed.os === "mac" && !await macReaches(env, userId)) return badRequest("That size isn't one DAEX Cloud offers.");
   const retry = body.retry === true;
   let restarted = false;
   if (retry) {

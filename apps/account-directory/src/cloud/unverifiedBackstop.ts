@@ -101,6 +101,28 @@ export async function unverifiedLimit(
 }
 
 /**
+ * Read-only check of whether this request's network has already hit the unverified hard limit
+ * (20+ unverified accounts in 24h or > hourly Free Models cap on one IP/prefix). Writes nothing.
+ */
+export async function isUnverifiedNetworkFull(
+  env: CloudEnv,
+  request: Request,
+  account: AccountRow,
+  now: number,
+): Promise<boolean> {
+  if (!(await isUnverifiedFreeAccount(env, account))) return false;
+  const hash = (await clientPrefixHash(env, request)) ?? (await workerKeyedHash(env, "ade-cloud-unverified-ip-v1", "unknown"));
+  const hour = Math.floor(now / HOUR);
+  const [counts, window] = await env.DB.batch<Record<string, number>>([
+    env.DB.prepare("select count(*) as day from cloud_unverified_ip_accounts where ip_prefix_hash = ? and created_at >= ?").bind(hash, now - DAY),
+    env.DB.prepare("select count from cloud_unverified_ip_windows where ip_prefix_hash = ? and window_hour = ? and kind = 'free_model_turn'").bind(hash, hour),
+  ]);
+  const day = Number(counts.results[0]?.day ?? 0);
+  const hourly = Number(window.results[0]?.count ?? 0);
+  return day >= 20 || hourly > HOURLY_CAP.free_model_turn;
+}
+
+/**
  * What holds a Free account's day on DAEX Free Models below the usual bar, in one read.
  * - `unverified`: no eligible GitHub claim, card, subscription or exemption.
  * - `tight`: its network had more than `CROWDED_NETWORK_ACCOUNTS` Free accounts in the last week, with GitHub or
