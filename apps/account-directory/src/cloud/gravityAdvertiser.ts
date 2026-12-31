@@ -213,12 +213,18 @@ export async function recordGravityOrganicSignup(
   if (inserted.meta?.changes) logCloud("cloud.gravity_advertiser.organic_kept", {});
 }
 
-/** Turning ads off (on either sponsored ads or DAEX Free Models) is the account's "sale/sharing" opt-out: nothing more goes to Gravity. */
+/**
+ * Turning ads off (on sponsored ads, or on DAEX Free Models — ignoring unasked
+ * GPC placeholders when sponsored ads were explicitly granted) is the account's
+ * "sale/sharing" opt-out: nothing more goes to Gravity.
+ */
 async function optedOut(env: Pick<GravityAdvertiserEnv, "DB">, userId: string): Promise<boolean> {
   const row = await env.DB.prepare(`
     select 1 as hit from cloud_sponsored_consent where user_id = ?1 and consent = 'declined'
     union all
-    select 1 as hit from cloud_free_model_consent where user_id = ?1 and consent = 'declined'
+    select 1 as hit from cloud_free_model_consent
+    where user_id = ?1 and consent = 'declined'
+      and (terms_version > 0 or not exists (select 1 from cloud_sponsored_consent s where s.user_id = ?1 and s.consent = 'granted'))
     limit 1
   `).bind(userId).first<{ hit: number }>();
   return row != null;
@@ -510,7 +516,11 @@ async function queueMissedFirstPaidPlans(env: GravityAdvertiserEnv, nowMs: numbe
     select a.user_id, c.paid_plan from ad_attributions a join cloud_accounts c on c.user_id = a.user_id
     where a.subscribed_at is null and a.captured_at >= ? and c.plan = 'paid'
       and not exists (select 1 from cloud_sponsored_consent s where s.user_id = a.user_id and s.consent = 'declined')
-      and not exists (select 1 from cloud_free_model_consent f where f.user_id = a.user_id and f.consent = 'declined')
+      and not exists (
+        select 1 from cloud_free_model_consent f
+        where f.user_id = a.user_id and f.consent = 'declined'
+          and (f.terms_version > 0 or not exists (select 1 from cloud_sponsored_consent s where s.user_id = a.user_id and s.consent = 'granted'))
+      )
     limit 10
   `).bind(nowMs - GRAVITY_ATTRIBUTION_MAX_AGE_MS).all<{ user_id: string; paid_plan: string | null }>()).results ?? [];
   for (const row of missed) {

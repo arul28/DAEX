@@ -1,6 +1,6 @@
 import type { ModelUsage } from "@gravity-ai/api";
 import { isGravityUrl, type CloudPaidPlanId, type CloudSponsoredAd, type CloudSponsoredGravityAd, type CloudSponsoredPick, type CloudSponsoredRenderer, type CloudSponsoredSurface } from "./contract";
-import { boughtPlanIdOf, type AccountRow } from "./store";
+import { boughtPlanIdOf, reportCloudFailure, type AccountRow } from "./store";
 
 // Gravity's answers in DAEX's shapes (`gravity.ts` asks, this module reads):
 // an ad as a card (the checked links and copy, the design for Gravity's own
@@ -234,7 +234,9 @@ export async function inlineFavicon(url: string): Promise<string | null> {
       } as RequestInit);
       if (response.status === 301 || response.status === 302 || response.status === 303 || response.status === 307 || response.status === 308) {
         const location = response.headers.get("location");
-        await response.body?.cancel().catch(() => undefined);
+        await response.body?.cancel().catch((error: unknown) => {
+          reportCloudFailure("cloud.sponsored.favicon_cancel_failed", { message: error instanceof Error ? error.message : "unknown" });
+        });
         if (!location || hops === FAVICON_MAX_REDIRECTS) return remember(null);
         let next: string;
         try {
@@ -251,7 +253,9 @@ export async function inlineFavicon(url: string): Promise<string | null> {
     if (!response) return remember(null);
     const type = (response.headers.get("content-type") ?? "").split(";")[0]!.trim().toLowerCase();
     if (!response.ok || !FAVICON_TYPES.test(type) || !response.body) {
-      await response.body?.cancel().catch(() => undefined);
+      await response.body?.cancel().catch((error: unknown) => {
+        reportCloudFailure("cloud.sponsored.favicon_cancel_failed", { message: error instanceof Error ? error.message : "unknown" });
+      });
       return remember(null);
     }
     if (Number(response.headers.get("content-length") ?? 0) > FAVICON_MAX_BYTES) {

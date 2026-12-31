@@ -664,6 +664,30 @@ export async function takeRequest(env: CloudDb, userId: string, bucket: CloudReq
   return false;
 }
 
+/**
+ * Like `takeRequest`, but increments the counter only when admitted so a
+ * subsequent `refundRequest` restores the exact slot even when concurrent
+ * callers hit the ceiling and are refused.
+ */
+export async function takeCappedRequest(env: CloudDb, userId: string, bucket: CloudRequestBucket, now: number, amount = 1): Promise<boolean> {
+  const { limit, windowMs } = requestLimitOf(bucket);
+  const add = Math.max(1, Math.floor(amount));
+  if (add > limit) return false;
+  const windowStart = Math.floor(now / windowMs) * windowMs;
+  const row = await env.DB.prepare(`
+    insert into cloud_request_windows (user_id, bucket, window_start, count) values (?1, ?2, ?3, ?4)
+    on conflict (user_id, bucket) do update set
+      count = case when cloud_request_windows.window_start = excluded.window_start then cloud_request_windows.count + excluded.count else excluded.count end,
+      window_start = excluded.window_start
+    where cloud_request_windows.window_start <> excluded.window_start
+       or cloud_request_windows.count + excluded.count <= ?5
+    returning count
+  `).bind(userId, bucket, windowStart, add, limit).first<{ count: number }>();
+  if (row) return true;
+  logCloud("cloud.rate_limited", { bucket });
+  return false;
+}
+
 /** Gives back `amount` requests in the current window when a checked action failed before taking effect. */
 export async function refundRequest(env: CloudDb, userId: string, bucket: CloudRequestBucket, now: number, amount = 1): Promise<void> {
   const { windowMs } = requestLimitOf(bucket);

@@ -147,12 +147,14 @@ export async function releaseHold(env: GravityEnv, hold: AllowanceHold): Promise
 
 /**
  * The call may have done its work, its answer was lost, and the upstream gave
- * no record id to look up later: the hold stays at its full ceiling so the
- * account's own bar bears the same cost the fleet cap holds (preventing an
- * account from exhausting the shared fleet cap via aborted plain calls).
+ * no record id to look up later: mark the hold terminally spent at its full
+ * ceiling (without setting `stopped_at`, which routes rows to generation-record
+ * settlement) so the account's bar and fleet cap immediately reflect the loss.
  */
-export async function forfeitHold(env: GravityEnv, hold: AllowanceHold): Promise<void> {
-  await env.DB.prepare("update cloud_free_model_holds set micros = max(micros, most_micros) where id = ?").bind(hold.id).run();
+export async function forfeitHold(env: GravityEnv, hold: AllowanceHold, now = Date.now()): Promise<void> {
+  await env.DB.prepare(
+    "update cloud_free_model_holds set micros = max(micros, most_micros), created_at = min(created_at, ?) where id = ?",
+  ).bind(now - HOLD_STALE_MS - 1, hold.id).run();
 }
 
 /** The call ended without its cost: its hold stays, at the best guess, until the upstream's record of the answer says what it was. */

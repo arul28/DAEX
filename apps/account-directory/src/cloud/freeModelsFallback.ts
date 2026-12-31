@@ -344,7 +344,7 @@ function fallbackRequest(
   model: AdeFreeModel,
   prices: FallbackPrices,
   how: { only: boolean; attachmentsAsNotes: boolean; images: boolean; sessionId: string },
-): { json: string; inputTokens: number; maxInputTokens: number; imageCount: number; stream: boolean; maxTokens: number } | null {
+): { kind: "ok"; json: string; inputTokens: number; maxInputTokens: number; imageCount: number; stream: boolean; maxTokens: number } | { kind: "too_large" } | null {
   const readable = textOnly(body.messages) || (how.images && imagesOnly(body.messages));
   const messages = readable ? body.messages : how.attachmentsAsNotes ? withAttachmentNotes(body.messages, how.images) : null;
   if (!messages) return null;
@@ -370,9 +370,9 @@ function fallbackRequest(
   const attached = attachmentSize(messages);
   // The 8 MB own-key allowance covers base64 screenshots only; non-attachment text always stays within the 1 MB cap.
   const hasImages = how.images && attached.count > 0;
-  if (bytes > (hasImages ? OWN_KEY_MAX_REQUEST_BYTES : FALLBACK_MAX_REQUEST_BYTES)) return null;
-  if (bytes - attached.bytes > FALLBACK_MAX_REQUEST_BYTES) return null;
-  return { json, inputTokens: estimatedInputTokens(bytes, messages, attached), maxInputTokens: maxInputTokens(bytes, messages, attached), imageCount: attached.count, stream, maxTokens };
+  if (bytes > (hasImages ? OWN_KEY_MAX_REQUEST_BYTES : FALLBACK_MAX_REQUEST_BYTES)) return { kind: "too_large" };
+  if (bytes - attached.bytes > FALLBACK_MAX_REQUEST_BYTES) return { kind: "too_large" };
+  return { kind: "ok", json, inputTokens: estimatedInputTokens(bytes, messages, attached), maxInputTokens: maxInputTokens(bytes, messages, attached), imageCount: attached.count, stream, maxTokens };
 }
 
 /** The fallback's chat completions endpoint and headers. */
@@ -516,6 +516,8 @@ export async function callFallback(call: FallbackCall): Promise<FallbackResult> 
     ? fallbackRequest(call.body, model, prices, { only, attachmentsAsNotes: only || call.gravity === "failed", images: only && model.capabilities.vision, sessionId: call.sessionId })
     : null;
   if (!prices || !sent) return null;
+  // When no Gravity route exists, oversized requests should tell the client to compact instead of reporting an outage.
+  if (sent.kind === "too_large") return only ? { kind: "context_exceeded" } : null;
   // Ask OpenCode to compact before reserving funds or contacting the host (and prevent tiny-image arrays from overflowing context).
   if (sent.inputTokens > (prices.maxInputTokens ?? MAX_CONTEXT_TOKENS)) return { kind: "context_exceeded" };
   const hold = await holdAllowance(env, call.userId, estimateMicros(prices, sent), call.settings, now);
@@ -541,7 +543,7 @@ export async function callFallback(call: FallbackCall): Promise<FallbackResult> 
     // A plain call may have done its work before its answer was lost: forfeit at full ceiling so the
     // account's bar bears the same hold as the fleet cap.
     if (sent.stream) await call.keep(releaseHold(env, hold));
-    else await call.keep(forfeitHold(env, hold));
+    else await call.keep(forfeitHold(env, hold, now));
     if (call.signal?.aborted) return { kind: "cancelled" };
     reportCloudFailure("cloud.free_models.fallback_unreachable", { message: error instanceof Error ? error.message : "unknown" });
     return null;
@@ -574,7 +576,7 @@ export async function callFallback(call: FallbackCall): Promise<FallbackResult> 
     await answer.body?.cancel().catch(() => undefined);
     const settleLater = generationId
       ? parkHold(env, hold, model.alias, generationId, realCostMicros(prices, null, { inputTokens: sent.inputTokens, answerBytes: 0 }), Date.now())
-      : forfeitHold(env, hold);
+      : forfeitHold(env, hold, now);
     await call.keep(settleLater.catch((parkError: unknown) => {
       reportCloudFailure("cloud.free_models.settle_failed", { message: parkError instanceof Error ? parkError.message : "unknown" });
     }));
@@ -612,7 +614,7 @@ export async function callFallback(call: FallbackCall): Promise<FallbackResult> 
     // The work was done and its answer lost: it waits for the upstream's record, or with none forfeits at
     // ceiling on the account's bar so it matches the fleet hold. The person stopped it, or hears it failed.
     if (generationId) await ended(null, 0);
-    else await call.keep(forfeitHold(env, hold));
+    else await call.keep(forfeitHold(env, hold, now));
     if (call.signal?.aborted) return { kind: "cancelled" };
     reportCloudFailure("cloud.free_models.fallback_body_failed", { message: error instanceof Error ? error.message : "unknown" });
     return { kind: "unavailable" };
