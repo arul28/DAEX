@@ -153,6 +153,7 @@ export async function deleteCloudAccount(
     `).bind(gone, userId),
     env.DB.prepare("delete from cloud_free_ip_accounts where user_id = ?").bind(userId),
     env.DB.prepare("update or replace cloud_signup_ips set user_id = ? where user_id = ?").bind(gone, userId),
+    env.DB.prepare("delete from cloud_signup_burst_holds where user_id = ?").bind(userId),
     env.DB.prepare("delete from cloud_timer_idle where user_id = ?").bind(userId),
     // The addresses its computers joined from (`newDeviceEmail.ts`).
     env.DB.prepare("delete from cloud_quiet_sign_ins where user_id = ?").bind(userId),

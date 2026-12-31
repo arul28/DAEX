@@ -2,6 +2,7 @@ import { deletedAccountKey, DELETION_RECORDED_SQL } from "./deletedAccount";
 import { CLOUD_DELETED_ACCOUNT_PREFIX, type CloudSustainedCpuReport } from "./contract";
 import { workerKeyedHash } from "./freePlan";
 import { alertedSince, sendOwnerAlert, type OwnerAlertEnv } from "./blocks";
+import { normalizeIpPrefixString } from "./unverifiedBackstop";
 import { logCloud, reportCloudFailure, type CloudDb, type CloudEnv, type ComputerRow } from "./store";
 
 /**
@@ -33,6 +34,9 @@ import { logCloud, reportCloudFailure, type CloudDb, type CloudEnv, type Compute
 /** Sign-ups from one IP address within an hour at which the daily report raises an alarm. */
 export const SIGNUP_BURST_PER_IP_HOUR = 5;
 const SIGNUP_BURST_WINDOW_MS = 60 * 60_000;
+/** Rapid sign-ups from one IP/prefix within 15 minutes that immediately auto-hold unverified accounts until GitHub is connected. */
+export const SIGNUP_BURST_HOLD_COUNT = 3;
+const SIGNUP_BURST_HOLD_WINDOW_MS = 15 * 60_000;
 /** Hashed sign-up addresses are kept this long: enough for the daily report and a week of looking back. */
 export const SIGNUP_IP_KEEP_DAYS = 7;
 const SIGNUP_IP_KEY_LABEL = "ade-cloud-signup-ip-hmac-v1";
@@ -124,7 +128,8 @@ export async function recordSignupIp(env: Pick<CloudEnv, "DB" | "CLOUD_CHAT_MAST
     return null;
   }
   try {
-    const hash = await workerKeyedHash(env, SIGNUP_IP_KEY_LABEL, ip);
+    const normalized = normalizeIpPrefixString(ip) ?? ip;
+    const hash = await workerKeyedHash(env, SIGNUP_IP_KEY_LABEL, normalized);
     await env.DB.prepare(`
       insert into cloud_signup_ips (user_id, ip_hash, signed_up_at)
       select case when ${DELETION_RECORDED_SQL} then ?2 else ?1 end, ?3, ?4
@@ -139,19 +144,103 @@ export async function recordSignupIp(env: Pick<CloudEnv, "DB" | "CLOUD_CHAT_MAST
 }
 
 /**
- * The owner's sign-up burst alert, at once (README, "ADE Cloud safety"): when
- * sign-ups from this hashed address in the last 60 minutes reach
- * {@link SIGNUP_BURST_PER_IP_HOUR}, one email. Alert only: nobody is held.
- * One burst sends one email: none goes out while an alert for this address
- * went out in the last hour, and the hour's key stops two webhooks at once
- * from both sending. Never throws.
+ * True when this account was flagged as part of a same-IP/prefix sign-up burst (`>= 3` in 15 min
+ * or `>= 5` in 60 min): checks the durable `cloud_signup_burst_holds` table (survives 7-day
+ * `cloud_signup_ips` pruning) and falls back to the live `cloud_signup_ips` windows.
  */
-export async function alertSignupBurst(env: OwnerAlertEnv, userId: string, ipHash: string, now: number): Promise<void> {
+export async function isSignupBurstAccount(env: CloudDb, userId: string): Promise<boolean> {
+  const row = await env.DB.prepare(`
+    select (
+      exists (select 1 from cloud_signup_burst_holds where user_id = ?1)
+      or exists (
+        select 1 from cloud_signup_ips mine
+        where mine.user_id = ?1
+          and (
+            (select count(*) from cloud_signup_ips other
+              where other.ip_hash = mine.ip_hash
+                and other.signed_up_at >= mine.signed_up_at - ?2
+                and other.signed_up_at <= mine.signed_up_at) >= ?3
+            or (select count(*) from cloud_signup_ips other
+              where other.ip_hash = mine.ip_hash
+                and other.signed_up_at >= mine.signed_up_at
+                and other.signed_up_at <= mine.signed_up_at + ?2) >= ?3
+            or (select count(*) from cloud_signup_ips other
+              where other.ip_hash = mine.ip_hash
+                and other.signed_up_at >= mine.signed_up_at - ?4
+                and other.signed_up_at <= mine.signed_up_at) >= ?5
+            or (select count(*) from cloud_signup_ips other
+              where other.ip_hash = mine.ip_hash
+                and other.signed_up_at >= mine.signed_up_at
+                and other.signed_up_at <= mine.signed_up_at + ?4) >= ?5
+          )
+      )
+    ) as burst
+  `).bind(userId, SIGNUP_BURST_HOLD_WINDOW_MS, SIGNUP_BURST_HOLD_COUNT, SIGNUP_BURST_WINDOW_MS, SIGNUP_BURST_PER_IP_HOUR).first<{ burst: number }>();
+  return row?.burst === 1;
+}
+
+/**
+ * Durably flags all live accounts in `accounts` in `cloud_signup_burst_holds` and strips unverified
+ * admission (`free_github_hold = 'no_github'`, `included_milli = 0`) from every unverified Free
+ * account among them (preserving existing `github_used`/`github_too_new`/`github_checking` holds,
+ * GitHub-claimed, card-unlocked, exempt, comp, and paid accounts).
+ */
+async function holdBurstUnverifiedAccounts(env: CloudDb, accounts: readonly string[], now: number): Promise<number> {
+  const liveIds = [...new Set(accounts.filter((id) => !id.startsWith(CLOUD_DELETED_ACCOUNT_PREFIX)))];
+  if (liveIds.length === 0) return 0;
+  const idsJson = JSON.stringify(liveIds);
+  const [, updated] = await env.DB.batch([
+    env.DB.prepare(`
+      insert or ignore into cloud_signup_burst_holds (user_id, held_at)
+      select value, ?1 from json_each(?2)
+    `).bind(now, idsJson),
+    env.DB.prepare(`
+      update cloud_accounts
+      set unverified_admitted_at = null,
+          free_github_hold = 'no_github',
+          included_milli = 0,
+          updated_at = ?1
+      where user_id in (select value from json_each(?2))
+        and plan = 'free'
+        and comp_plan is null
+        and free_github_exempt = 0
+        and free_card_unlocked_at is null
+        and stripe_subscription_id is null
+        and (free_github_hold is null or (free_github_hold = 'no_github' and (unverified_admitted_at is not null or included_milli > 0)))
+        and not exists (select 1 from cloud_free_github_claims c where c.user_id = cloud_accounts.user_id)
+    `).bind(now, idsJson),
+  ]);
+  const held = updated?.meta?.changes ?? 0;
+  if (held > 0) logCloud("cloud.signup_burst_held", { accounts: liveIds.length, held });
+  return held;
+}
+
+/**
+ * The owner's sign-up burst alert + automatic unverified hold (README, "ADE Cloud safety"): when
+ * sign-ups from this hashed IP/prefix reach {@link SIGNUP_BURST_HOLD_COUNT} (3) in 15 minutes or
+ * {@link SIGNUP_BURST_PER_IP_HOUR} (5) in 60 minutes, all unverified Free accounts in the burst
+ * are durably held off DAEX Free Models and free credits until they verify a 30+ day GitHub account
+ * (or add a card for Free Models / young GitHub). At {@link SIGNUP_BURST_PER_IP_HOUR} in 60 minutes,
+ * one owner alert email goes out per hour. Never throws.
+ */
+export async function alertSignupBurst(
+  env: OwnerAlertEnv,
+  userId: string,
+  ipHash: string,
+  now: number,
+  options: { skipEmail?: boolean } = {},
+): Promise<void> {
   try {
-    const rows = await env.DB.prepare("select user_id from cloud_signup_ips where ip_hash = ? and signed_up_at > ? order by signed_up_at")
-      .bind(ipHash, now - SIGNUP_BURST_WINDOW_MS).all<{ user_id: string }>();
-    const accounts = (rows.results ?? []).map((row) => row.user_id);
-    if (accounts.length < SIGNUP_BURST_PER_IP_HOUR) return;
+    const rows = await env.DB.prepare("select user_id, signed_up_at from cloud_signup_ips where ip_hash = ? and signed_up_at > ? order by signed_up_at")
+      .bind(ipHash, now - SIGNUP_BURST_WINDOW_MS).all<{ user_id: string; signed_up_at: number }>();
+    const hourAccounts = (rows.results ?? []).map((row) => row.user_id);
+    const rapidAccounts = (rows.results ?? []).filter((row) => row.signed_up_at > now - SIGNUP_BURST_HOLD_WINDOW_MS).map((row) => row.user_id);
+    const rapidBurst = rapidAccounts.length >= SIGNUP_BURST_HOLD_COUNT;
+    const hourBurst = hourAccounts.length >= SIGNUP_BURST_PER_IP_HOUR;
+    if (!rapidBurst && !hourBurst) return;
+    const accounts = hourBurst ? hourAccounts : rapidAccounts;
+    await holdBurstUnverifiedAccounts(env, accounts, now);
+    if (!hourBurst || options.skipEmail) return;
     const prefix = `signup_burst:${ipHash}:`;
     if (await alertedSince(env, prefix, now - SIGNUP_BURST_WINDOW_MS)) return;
     await sendOwnerAlert(env, {
@@ -159,7 +248,7 @@ export async function alertSignupBurst(env: OwnerAlertEnv, userId: string, ipHas
       kind: "signup_burst",
       userId,
       subject: `DAEX: ${accounts.length} sign-ups from one address in an hour`,
-      reason: `${accounts.length} accounts signed up from one IP address in the last hour (alarm at ${SIGNUP_BURST_PER_IP_HOUR}). Nothing was held. The facts below are about the newest; block any of them with the same command and its id.${accounts.some((id) => id.startsWith(CLOUD_DELETED_ACCOUNT_PREFIX)) ? ` An id that starts with "${CLOUD_DELETED_ACCOUNT_PREFIX}" is an account deleted since: blocking it covers the GitHub account and cards it used.` : ""}`,
+      reason: `${accounts.length} accounts signed up from one IP address in the last hour (alarm at ${SIGNUP_BURST_PER_IP_HOUR}). Unverified Free accounts in this burst were automatically locked out of DAEX Free Models and free credits until they connect a 30-day GitHub account. The facts below are about the newest; block any of them with the same command and its id.${accounts.some((id) => id.startsWith(CLOUD_DELETED_ACCOUNT_PREFIX)) ? ` An id that starts with "${CLOUD_DELETED_ACCOUNT_PREFIX}" is an account deleted since: blocking it covers the GitHub account and cards it used.` : ""}`,
       counts: { "Sign-ups in the last hour from this address": accounts.length },
       more: accounts.slice(-20),
       step: "signup_burst",

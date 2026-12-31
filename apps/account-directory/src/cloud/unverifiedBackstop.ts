@@ -26,8 +26,9 @@ const HOURLY_CAP: Record<Operation, number> = { cloud_create: 10, hosted_create:
 /** More Free accounts than this on one network in a week make it crowded. */
 const CROWDED_NETWORK_ACCOUNTS = 3;
 
-export function normalizeClientIpPrefix(request: Request, env: Pick<CloudEnv, "SENTRY_ENVIRONMENT" | "CLOUD_ENVIRONMENT">): string | null {
-  const ip = (request.headers.get("cf-connecting-ip") || (!isProduction(env) && env.CLOUD_ENVIRONMENT !== "production" && request.headers.get("x-forwarded-for")?.split(",")[0]) || "").trim();
+/** Canonicalizes a raw IPv4 or IPv6 string to an IPv4 address (`v4:...`) or IPv6 `/64` prefix (`v6:...::/64`), or null if invalid. */
+export function normalizeIpPrefixString(raw: string): string | null {
+  const ip = raw.trim();
   if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(ip) && ip.split(".").every((n) => Number(n) <= 255)) return "v4:" + ip.split(".").map(Number).join(".");
   if (!ip.includes(":") || !/^[a-f0-9:.]+$/i.test(ip)) return null;
   // URL validates and canonicalizes embedded IPv4 and the compressed zero run.
@@ -39,6 +40,11 @@ export function normalizeClientIpPrefix(request: Request, env: Pick<CloudEnv, "S
     return "v4:" + parts.slice(6).map((part) => parseInt(part, 16)).flatMap((n) => [n >> 8, n & 255]).join(".");
   }
   return "v6:" + parts.slice(0, 4).join(":") + "::/64";
+}
+
+export function normalizeClientIpPrefix(request: Request, env: Pick<CloudEnv, "SENTRY_ENVIRONMENT" | "CLOUD_ENVIRONMENT">): string | null {
+  const ip = (request.headers.get("cf-connecting-ip") || (!isProduction(env) && env.CLOUD_ENVIRONMENT !== "production" && request.headers.get("x-forwarded-for")?.split(",")[0]) || "").trim();
+  return normalizeIpPrefixString(ip);
 }
 
 export async function clientPrefixHash(env: CloudEnv, request: Request) {

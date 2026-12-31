@@ -12,6 +12,7 @@ import {
 import { lookupClerkUser, type ClerkGithubAccount } from "./email";
 import { CLOUD_PLANS, FREE_INCLUDED_MILLI } from "./plans";
 import { readCloudSettings } from "./settings";
+import { isSignupBurstAccount } from "./abuseSignals";
 import { isCloudBlocked, sendOwnerAlert } from "./blocks";
 import { PAID_RULES_SQL, accountRules, isProduction, loadAccount, logCloud, reportCloudFailure, shownRulesOf, type AccountRow, type CloudEnv } from "./store";
 
@@ -449,7 +450,10 @@ async function claimGithub(env: CloudEnv, account: AccountRow, githubUserId: num
   `).bind(githubUserId, account.user_id, ctx.now).run();
   const holder = await env.DB.prepare("select user_id from cloud_free_github_claims where github_user_id = ?").bind(githubUserId).first<{ user_id: string }>();
   const won = holder?.user_id === account.user_id;
-  if (won) settledCardOffer.set(account, false);
+  if (won) {
+    settledCardOffer.set(account, false);
+    await env.DB.prepare("delete from cloud_signup_burst_holds where user_id = ?").bind(account.user_id).run();
+  }
   if (won && (inserted.meta.changes ?? 0) === 1) {
     logCloud("cloud.free_plan.github_claimed", { userId: account.user_id });
     captureCloudFreePlan(env, ctx.waitUntil, account.user_id, "github_claimed", null, ctx.now);
@@ -540,7 +544,9 @@ async function withoutGithub(env: CloudEnv, account: AccountRow, ctx: Ctx, hold:
   if (account.free_github_exempt === 1) return applyHold(env, account, null, ctx);
   // Disconnecting a used GitHub account clears nothing; an unused young one in its place follows the rules below.
   if (hold === "no_github" && account.free_github_hold === "github_used") return false;
-  if (account.free_refused_at == null && (await readCloudSettings(env)).free_github_gate === "open"
+  const gateOpen = (await readCloudSettings(env)).free_github_gate === "open";
+  const burst = !cardOnFile(account) && await isSignupBurstAccount(env, account.user_id);
+  if (account.free_refused_at == null && gateOpen && !burst
       && !await isCloudBlocked(env, account.user_id)) {
     settledCardOffer.set(account, verifiedByClaimOnly(account));
     if (account.unverified_admitted_at == null) {
@@ -555,8 +561,12 @@ async function withoutGithub(env: CloudEnv, account: AccountRow, ctx: Ctx, hold:
   }
   // A card lifts the age hold even with admission closed, without claiming a young identity.
   if (hold === "github_too_new" && cardOnFile(account)) return applyHold(env, account, null, ctx);
-  // Closing admission cannot zero a running computer's hours. New creates recheck the switch.
-  if (account.unverified_admitted_at != null && account.free_github_hold == null) return false;
+  // Closing admission cannot zero a running computer's hours. Burst-flagged accounts are stripped immediately.
+  if (!burst && account.unverified_admitted_at != null && account.free_github_hold == null) return false;
+  if (burst && account.unverified_admitted_at != null) {
+    await env.DB.prepare("update cloud_accounts set unverified_admitted_at = null where user_id = ?").bind(account.user_id).run();
+    account.unverified_admitted_at = null;
+  }
   return applyHold(env, account, hold, ctx);
 }
 
