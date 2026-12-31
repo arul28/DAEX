@@ -14,7 +14,8 @@ export const DEVICE_RATE_LIMIT_WINDOW_MS = 60_000;
 const DEVICE_CODE_RATE_LIMIT_MAX_ATTEMPTS = 10;
 const APPROVAL_RATE_LIMIT_MAX_ATTEMPTS = 10;
 const DEVICE_PREVIEW_RATE_LIMIT_MAX_ATTEMPTS = 120;
-const DEVICE_TOKEN_RATE_LIMIT_MAX_ATTEMPTS = 300;
+// Issuance allows 10 codes/min over a 10m TTL (100 concurrent pending sign-ins × 12 polls/min = 1,200/min).
+const DEVICE_TOKEN_RATE_LIMIT_MAX_ATTEMPTS = 1_200;
 const MAX_TRACKED_PREVIEW_IPS = 4_096;
 const deviceInIsolateRateByIp = new Map<string, { windowStart: number; count: number }>();
 

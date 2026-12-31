@@ -35,7 +35,9 @@ import { bytesToBinary, parseHookEmailAddress, parseInboundEmail } from "./inbou
 import {
   admitWebhookByKey,
   isWebhookDistinctTargetsThrottled,
+  isWebhookKnownTarget,
   isWebhookTargetThrottled,
+  markWebhookKnownTarget,
   noteWebhookDistinctTargetFailure,
   noteWebhookTargetFailure,
 } from "./ipRateLimit";
@@ -359,8 +361,9 @@ export async function handleCustomHookDelivery(
   ctx?: ExecutionContext,
 ): Promise<Response> {
   if (!ACCEPTED_METHODS.has(request.method)) return text("not found", 404);
+  const knownHook = isWebhookKnownTarget("hooks:id", route.hookId);
   if (
-    isWebhookDistinctTargetsThrottled(request, "hooks:notfound-ids", CUSTOM_HOOK_NOTFOUND_DISTINCT_IDS_PER_MIN)
+    (!knownHook && isWebhookDistinctTargetsThrottled(request, "hooks:notfound-ids", CUSTOM_HOOK_NOTFOUND_DISTINCT_IDS_PER_MIN))
     || isWebhookTargetThrottled(request, "hooks:notfound", route.hookId, CUSTOM_HOOK_NOTFOUND_PER_HOOK_LIMIT_PER_MIN)
     || !admitWebhookByKey(request, "hooks:id", route.hookId, CUSTOM_HOOK_PER_HOOK_IP_LIMIT_PER_MIN)
   ) {
@@ -373,6 +376,7 @@ export async function handleCustomHookDelivery(
   };
   const hook = await findHookByToken(env, route);
   if (!hook) return notFound();
+  markWebhookKnownTarget("hooks:id", route.hookId);
 
   if (contentLengthExceedsLimit(request.headers, MAX_CUSTOM_HOOK_BODY_BYTES)) {
     return json({ ok: false, error: "payload_too_large" }, { status: 413 });

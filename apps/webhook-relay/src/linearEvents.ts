@@ -31,7 +31,9 @@ import { linearWebReturnPage } from "../../desktop/src/shared/linearWebSignIn";
 import {
   admitWebhookByKey,
   isWebhookDistinctTargetsThrottled,
+  isWebhookKnownTarget,
   isWebhookTargetThrottled,
+  markWebhookKnownTarget,
   noteWebhookDistinctTargetFailure,
   noteWebhookTargetFailure,
   registerWebhookRateLimitReset,
@@ -55,6 +57,7 @@ type LinearOrganizationRow = {
 const MAX_LINEAR_WEBHOOK_BODY_BYTES = 1024 * 1024;
 const MAX_LINEAR_REGISTRATION_BODY_BYTES = 16 * 1024;
 const MAX_LINEAR_WEBHOOK_SECRET_LENGTH = 512;
+const MAX_LINEAR_ORG_ID_LENGTH = 128;
 const LINEAR_WEBHOOK_REPLAY_WINDOW_MS = 60_000;
 const LINEAR_WEBHOOK_ORG_IP_LIMIT_PER_MIN = 600;
 const LINEAR_WEBHOOK_SIGFAIL_PER_ORG_LIMIT_PER_MIN = 30;
@@ -62,10 +65,12 @@ const LINEAR_WEBHOOK_SIGFAIL_DISTINCT_ORGS_PER_MIN = 30;
 const MAX_TRACKED_UNREGISTERED_APP_BODIES = 2_048;
 const MAX_LINEAR_AUTHORITY_CACHE_ENTRIES = 1_000;
 const recentUnregisteredAppBodies = new Map<string, number>();
+const inFlightUnregisteredAppBodies = new Map<string, Promise<boolean>>();
 const linearWebhookAuthorityByTokenHash = new Map<string, { expiresAt: number }>();
 
 registerWebhookRateLimitReset(() => {
   recentUnregisteredAppBodies.clear();
+  inFlightUnregisteredAppBodies.clear();
   linearWebhookAuthorityByTokenHash.clear();
 });
 
@@ -287,9 +292,6 @@ export function handleLinearOAuthCallback(request: Request): Response {
 
 export async function handleLinearWebhook(request: Request, env: RelayEnv, ctx?: ExecutionContext): Promise<Response> {
   if (request.method !== "POST") return text("method not allowed", 405);
-  if (isWebhookDistinctTargetsThrottled(request, "linear:sigfail-orgs", LINEAR_WEBHOOK_SIGFAIL_DISTINCT_ORGS_PER_MIN)) {
-    return json({ ok: false, error: "rate limited" }, { status: 429, headers: { "retry-after": "60" } });
-  }
   if (contentLengthExceedsLimit(request.headers, MAX_LINEAR_WEBHOOK_BODY_BYTES)) {
     return json({ ok: false, error: "payload too large" }, { status: 413 });
   }
@@ -310,9 +312,13 @@ export async function handleLinearWebhook(request: Request, env: RelayEnv, ctx?:
   }
 
   const organizationId = readString(payload, "organizationId");
-  if (!organizationId) return json({ ok: false, error: "organizationId is required" }, { status: 400 });
+  if (!organizationId || organizationId.length > MAX_LINEAR_ORG_ID_LENGTH) {
+    return json({ ok: false, error: "organizationId is required" }, { status: 400 });
+  }
+  const knownOrg = isWebhookKnownTarget("linear:org", organizationId);
   if (
-    isWebhookTargetThrottled(request, "linear:sigfail", organizationId, LINEAR_WEBHOOK_SIGFAIL_PER_ORG_LIMIT_PER_MIN)
+    (!knownOrg && isWebhookDistinctTargetsThrottled(request, "linear:sigfail-orgs", LINEAR_WEBHOOK_SIGFAIL_DISTINCT_ORGS_PER_MIN))
+    || isWebhookTargetThrottled(request, "linear:sigfail", organizationId, LINEAR_WEBHOOK_SIGFAIL_PER_ORG_LIMIT_PER_MIN)
     || !admitWebhookByKey(request, "linear:org", organizationId, LINEAR_WEBHOOK_ORG_IP_LIMIT_PER_MIN)
   ) {
     return json({ ok: false, error: "rate limited" }, { status: 429, headers: { "retry-after": "60" } });
@@ -363,6 +369,7 @@ export async function handleLinearWebhook(request: Request, env: RelayEnv, ctx?:
     return json({ ok: false, error: "signature mismatch" }, { status: 401 });
   }
 
+  markWebhookKnownTarget("linear:org", organizationId);
   const webhookTimestamp = typeof payload.webhookTimestamp === "number"
     ? payload.webhookTimestamp
     : Number(payload.webhookTimestamp);
@@ -378,46 +385,75 @@ export async function handleLinearWebhook(request: Request, env: RelayEnv, ctx?:
   const bodyHash = await sha256Hex(body);
   const eventId = request.headers.get("linear-delivery")?.trim() || `sha256:${bodyHash}`;
   const unregisteredAppKey = signedByApp && !organization ? `${organizationId}:${bodyHash}` : null;
-  const nowMs = Date.now();
-  if (unregisteredAppKey && hasRecentUnregisteredAppBody(unregisteredAppKey, nowMs)) {
-    return json({ ok: true, duplicate: true, eventId });
+  // Serialize concurrent copies of the same unregistered app-signed body in this
+  // isolate, and only record completion after durable persistence succeeds so a
+  // failed write never causes Linear's retry to be acked as a duplicate.
+  let resolveInFlight: ((persisted: boolean) => void) | null = null;
+  if (unregisteredAppKey) {
+    for (;;) {
+      if (hasRecentUnregisteredAppBody(unregisteredAppKey, Date.now())) {
+        return json({ ok: true, duplicate: true, eventId });
+      }
+      const pending = inFlightUnregisteredAppBodies.get(unregisteredAppKey);
+      if (!pending) break;
+      const persisted = await pending;
+      if (persisted) return json({ ok: true, duplicate: true, eventId });
+    }
+    const flight = new Promise<boolean>((resolve) => {
+      resolveInFlight = resolve;
+    });
+    inFlightUnregisteredAppBodies.set(unregisteredAppKey, flight);
   }
-  const existing = await env.DB
-    .prepare("select event_id from linear_events where org_id = ? and event_id = ? limit 1")
-    .bind(organizationId, eventId)
-    .first<{ event_id: string }>();
-  if (existing) return json({ ok: true, duplicate: true, eventId });
-  if (unregisteredAppKey) recordUnregisteredAppBody(unregisteredAppKey, nowMs);
+  let persistedUnregistered = false;
+  let agentRoute: Awaited<ReturnType<typeof routeLinearAgentSessionEvent>> | null = null;
+  try {
+    const existing = await env.DB
+      .prepare("select event_id from linear_events where org_id = ? and event_id = ? limit 1")
+      .bind(organizationId, eventId)
+      .first<{ event_id: string }>();
+    if (existing) {
+      persistedUnregistered = true;
+      if (unregisteredAppKey) recordUnregisteredAppBody(unregisteredAppKey, Date.now());
+      return json({ ok: true, duplicate: true, eventId });
+    }
 
-  const receivedAt = new Date().toISOString();
+    const receivedAt = new Date().toISOString();
 
-  // Agent sessions belong to the person who started them, not to whichever
-  // account owns the org mapping: route first, then store under that account.
-  // Resolve the org's current account mapping inside the INSERT so a concurrent
-  // registration during signature verification cannot leave the row unowned.
-  const agentRoute = eventType === "AgentSessionEvent"
-    ? await routeLinearAgentSessionEvent(env, organizationId, action, payload, receivedAt)
-    : null;
-  await env.DB
-    .prepare(`
-      insert or ignore into linear_events(org_id, event_id, event_type, action, received_at, body, account_id, routed_account_id)
-      values (?, ?, ?, ?, ?, ?,
-        case when ? = 1 then ? else (select account_id from linear_organizations where org_id = ? limit 1) end,
-        ?)
-    `)
-    .bind(
-      organizationId,
-      eventId,
-      eventType,
-      action,
-      receivedAt,
-      rawBody,
-      agentRoute ? 1 : 0,
-      agentRoute?.routed ? agentRoute.accountId : null,
-      organizationId,
-      agentRoute?.routed ? agentRoute.accountId : null,
-    )
-    .run();
+    // Agent sessions belong to the person who started them, not to whichever
+    // account owns the org mapping: route first, then store under that account.
+    // Resolve the org's current account mapping inside the INSERT so a concurrent
+    // registration during signature verification cannot leave the row unowned.
+    agentRoute = eventType === "AgentSessionEvent"
+      ? await routeLinearAgentSessionEvent(env, organizationId, action, payload, receivedAt)
+      : null;
+    await env.DB
+      .prepare(`
+        insert or ignore into linear_events(org_id, event_id, event_type, action, received_at, body, account_id, routed_account_id)
+        values (?, ?, ?, ?, ?, ?,
+          case when ? = 1 then ? else (select account_id from linear_organizations where org_id = ? limit 1) end,
+          ?)
+      `)
+      .bind(
+        organizationId,
+        eventId,
+        eventType,
+        action,
+        receivedAt,
+        rawBody,
+        agentRoute ? 1 : 0,
+        agentRoute?.routed ? agentRoute.accountId : null,
+        organizationId,
+        agentRoute?.routed ? agentRoute.accountId : null,
+      )
+      .run();
+    persistedUnregistered = true;
+    if (unregisteredAppKey) recordUnregisteredAppBody(unregisteredAppKey, Date.now());
+  } finally {
+    if (unregisteredAppKey) {
+      inFlightUnregisteredAppBodies.delete(unregisteredAppKey);
+      resolveInFlight?.(persistedUnregistered);
+    }
+  }
   // Linear retries unless it sees a 2xx within 5 s, and the first agent
   // activity must land within 10 s of `created`: acknowledgements, wake-ups,
   // and periodic retention pruning run after the response when the runtime

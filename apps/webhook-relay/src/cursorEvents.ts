@@ -29,7 +29,9 @@ import { logCloudflareTransient } from "../../worker-common/src/cloudflareTransi
 import {
   admitWebhookByKey,
   isWebhookDistinctTargetsThrottled,
+  isWebhookKnownTarget,
   isWebhookTargetThrottled,
+  markWebhookKnownTarget,
   noteWebhookDistinctTargetFailure,
   noteWebhookTargetFailure,
 } from "./ipRateLimit";
@@ -55,9 +57,11 @@ const MAX_CURSOR_REGISTRATION_BODY_BYTES = 16 * 1024;
 const MAX_CURSOR_WEBHOOK_SECRET_LENGTH = 512;
 const MIN_CURSOR_WEBHOOK_SECRET_LENGTH = 32;
 const CURSOR_WEBHOOK_REPLAY_WINDOW_MS = 5 * 60_000;
+const MAX_CURSOR_SID_LENGTH = 128;
 const CURSOR_WEBHOOK_TARGET_IP_LIMIT_PER_MIN = 600;
+const CURSOR_WEBHOOK_LEGACY_IP_LIMIT_PER_MIN = 1_200;
 const CURSOR_WEBHOOK_SIGFAIL_SID_LIMIT_PER_MIN = 30;
-const CURSOR_WEBHOOK_SIGFAIL_LEGACY_LIMIT_PER_MIN = 60;
+const CURSOR_WEBHOOK_SIGFAIL_LEGACY_LIMIT_PER_MIN = 240;
 const CURSOR_WEBHOOK_SIGFAIL_DISTINCT_SIDS_PER_MIN = 30;
 const CURSOR_ENV_SECRET_ID = "env";
 /** Stored events one secret keeps; older ones go first. */
@@ -411,13 +415,19 @@ export async function handleCursorRegister(request: Request, env: RelayEnv): Pro
 
 export async function handleCursorWebhook(request: Request, env: RelayEnv, ctx?: ExecutionContext): Promise<Response> {
   if (request.method !== "POST") return text("method not allowed", 405);
-  const secretId = new URL(request.url).searchParams.get("sid")?.trim() || null;
+  const rawSid = new URL(request.url).searchParams.get("sid")?.trim() || null;
+  if (rawSid && rawSid.length > MAX_CURSOR_SID_LENGTH) {
+    return json({ ok: false, error: "signature mismatch" }, { status: 401 });
+  }
+  const secretId = rawSid;
   const targetKey = secretId ?? "legacy";
+  const knownSid = secretId ? isWebhookKnownTarget("cursor:sid", secretId) : false;
   const sigFailLimit = secretId ? CURSOR_WEBHOOK_SIGFAIL_SID_LIMIT_PER_MIN : CURSOR_WEBHOOK_SIGFAIL_LEGACY_LIMIT_PER_MIN;
+  const ipLimit = secretId ? CURSOR_WEBHOOK_TARGET_IP_LIMIT_PER_MIN : CURSOR_WEBHOOK_LEGACY_IP_LIMIT_PER_MIN;
   if (
-    (secretId && isWebhookDistinctTargetsThrottled(request, "cursor:sigfail-sids", CURSOR_WEBHOOK_SIGFAIL_DISTINCT_SIDS_PER_MIN))
+    (secretId && !knownSid && isWebhookDistinctTargetsThrottled(request, "cursor:sigfail-sids", CURSOR_WEBHOOK_SIGFAIL_DISTINCT_SIDS_PER_MIN))
     || isWebhookTargetThrottled(request, "cursor:sigfail", targetKey, sigFailLimit)
-    || !admitWebhookByKey(request, "cursor:sid", targetKey, CURSOR_WEBHOOK_TARGET_IP_LIMIT_PER_MIN)
+    || !admitWebhookByKey(request, "cursor:sid", targetKey, ipLimit)
   ) {
     return json({ ok: false, error: "rate limited" }, { status: 429, headers: { "retry-after": "60" } });
   }
@@ -442,6 +452,7 @@ export async function handleCursorWebhook(request: Request, env: RelayEnv, ctx?:
     if (secretId) noteWebhookDistinctTargetFailure(request, "cursor:sigfail-sids", secretId);
     return json({ ok: false, error: "signature mismatch" }, { status: 401 });
   }
+  if (secretId) markWebhookKnownTarget("cursor:sid", secretId);
 
   const rawBody = new TextDecoder().decode(body);
   let payload: Record<string, unknown>;

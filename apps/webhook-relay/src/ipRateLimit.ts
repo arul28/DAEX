@@ -1,11 +1,13 @@
 import { quotaAddress } from "./shared";
 
 const WINDOW_MS = 60_000;
+const KNOWN_TARGET_TTL_MS = 15 * 60_000;
 const MAX_TRACKED_KEYS = 4_096;
 const MAX_DISTINCT_PER_ENTRY = 64;
 
 const hitBuckets = new Map<string, { windowStart: number; count: number }>();
 const distinctFailBuckets = new Map<string, { windowStart: number; targets: Set<string> }>();
+const knownTargets = new Map<string, number>();
 const resetHooks = new Set<() => void>();
 
 /** Register an auxiliary in-isolate test reset hook (e.g. body-hash dedup caches). */
@@ -17,7 +19,36 @@ export function registerWebhookRateLimitReset(fn: () => void): void {
 export function resetWebhookIpRateLimitsForTests(): void {
   hitBuckets.clear();
   distinctFailBuckets.clear();
+  knownTargets.clear();
   for (const fn of resetHooks) fn();
+}
+
+/** Records a verified valid target (org/secret/hook) so shared-IP enumeration guards never starve it. */
+export function markWebhookKnownTarget(bucket: string, target: string, now = Date.now()): void {
+  const key = `${bucket}:${target}`;
+  if (knownTargets.has(key)) knownTargets.delete(key);
+  if (knownTargets.size >= MAX_TRACKED_KEYS) {
+    for (const [k, exp] of knownTargets) {
+      if (now >= exp) knownTargets.delete(k);
+    }
+    if (knownTargets.size >= MAX_TRACKED_KEYS) {
+      const oldest = knownTargets.keys().next();
+      if (!oldest.done) knownTargets.delete(oldest.value);
+    }
+  }
+  knownTargets.set(key, now + KNOWN_TARGET_TTL_MS);
+}
+
+/** Returns true when `target` was recently verified as a legitimate destination in this isolate. */
+export function isWebhookKnownTarget(bucket: string, target: string, now = Date.now()): boolean {
+  const key = `${bucket}:${target}`;
+  const exp = knownTargets.get(key);
+  if (exp == null) return false;
+  if (now >= exp) {
+    knownTargets.delete(key);
+    return false;
+  }
+  return true;
 }
 
 function normalizedClientIp(request: Request): string | null {

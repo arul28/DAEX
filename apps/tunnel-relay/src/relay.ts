@@ -403,13 +403,16 @@ const DEFAULT_CLAIM_RATE_LIMIT_PER_MIN = 30;
 const CLAIM_RATE_WINDOW_MS = 60_000;
 const PUBLIC_TUNNEL_RATE_LIMIT_PER_MIN = 600;
 const PUBLIC_EXPO_RATE_LIMIT_PER_MIN = 1_200;
+const PUBLIC_EXPO_AGGREGATE_RATE_LIMIT_PER_MIN = 3_600;
 const PUBLIC_MCP_TARGET_RATE_LIMIT_PER_MIN = 600;
 const PUBLIC_MCP_NOTFOUND_DISTINCT_PER_MIN = 60;
 const MAX_TRACKED_CLAIM_IPS = 4_096;
 const MAX_TRACKED_MCP_MISS_TARGETS = 128;
+const KNOWN_MCP_ACCOUNT_TTL_MS = 15 * 60_000;
 const claimRateByIp = new Map<string, { windowStart: number; count: number }>();
 const publicRouteRateByKey = new Map<string, { windowStart: number; count: number }>();
 const mcpNotFoundByIp = new Map<string, { windowStart: number; targets: Set<string> }>();
+const knownMcpAccounts = new Map<string, number>();
 
 const IPV6_HEXTET = /^[0-9a-f]{1,4}$/;
 const IPV4_DOTTED = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
@@ -453,6 +456,31 @@ export function resetTunnelClaimRateLimitsForTests(): void {
   claimRateByIp.clear();
   publicRouteRateByKey.clear();
   mcpNotFoundByIp.clear();
+  knownMcpAccounts.clear();
+}
+
+function isKnownMcpAccount(accountKey: string, now = Date.now()): boolean {
+  const exp = knownMcpAccounts.get(accountKey);
+  if (exp == null) return false;
+  if (now >= exp) {
+    knownMcpAccounts.delete(accountKey);
+    return false;
+  }
+  return true;
+}
+
+function markKnownMcpAccount(accountKey: string, now = Date.now()): void {
+  if (knownMcpAccounts.has(accountKey)) knownMcpAccounts.delete(accountKey);
+  if (knownMcpAccounts.size >= MAX_CACHED_ENDPOINTS) {
+    for (const [k, exp] of knownMcpAccounts) {
+      if (now >= exp) knownMcpAccounts.delete(k);
+    }
+    if (knownMcpAccounts.size >= MAX_CACHED_ENDPOINTS) {
+      const oldest = knownMcpAccounts.keys().next();
+      if (!oldest.done) knownMcpAccounts.delete(oldest.value);
+    }
+  }
+  knownMcpAccounts.set(accountKey, now + KNOWN_MCP_ACCOUNT_TTL_MS);
 }
 
 function admitBucketKey(
@@ -629,8 +657,9 @@ async function routeRequest(request: Request, env: TunnelRelayEnv, ctx?: WaitUnt
     request = new Request(request, { redirect: "manual" });
   }
   if (route.kind === "mcp-account") {
+    const knownAccount = isKnownMcpAccount(route.accountKey);
     if (
-      isMcpNotFoundThrottled(request)
+      (!knownAccount && isMcpNotFoundThrottled(request))
       || !admitPublicRouteByIp(request, "mcp-account", PUBLIC_MCP_TARGET_RATE_LIMIT_PER_MIN, route.accountKey)
     ) {
       logTunnel("public_route_rate_limited", { kind: route.kind });
@@ -638,11 +667,13 @@ async function routeRequest(request: Request, env: TunnelRelayEnv, ctx?: WaitUnt
     }
     const response = await handleAccountMcp(request, env, route.accountKey, ctx);
     if (response.status === 404) noteMcpNotFound(request, `a:${route.accountKey}`);
+    else markKnownMcpAccount(route.accountKey);
     return response;
   }
   if (route.kind === "mcp") {
+    const knownEndpoint = endpointCache.has(route.machineKey);
     if (
-      isMcpNotFoundThrottled(request)
+      (!knownEndpoint && isMcpNotFoundThrottled(request))
       || !admitPublicRouteByIp(request, "mcp", PUBLIC_MCP_TARGET_RATE_LIMIT_PER_MIN, route.machineKey)
     ) {
       logTunnel("public_route_rate_limited", { kind: route.kind });
@@ -675,7 +706,13 @@ async function routeRequest(request: Request, env: TunnelRelayEnv, ctx?: WaitUnt
       { status: 429, headers: { "retry-after": "60" } },
     );
   }
-  if (route.kind === "expo" && !admitPublicRouteByIp(request, "expo", PUBLIC_EXPO_RATE_LIMIT_PER_MIN, route.machineKey)) {
+  if (
+    route.kind === "expo"
+    && (
+      !admitPublicRouteByIp(request, "expo", PUBLIC_EXPO_AGGREGATE_RATE_LIMIT_PER_MIN)
+      || !admitPublicRouteByIp(request, "expo", PUBLIC_EXPO_RATE_LIMIT_PER_MIN, route.machineKey)
+    )
+  ) {
     logTunnel("public_route_rate_limited", { kind: route.kind, machineKeyPrefix: route.machineKey.slice(0, 8) });
     return jsonResponse(
       { ok: false, error: "rate limited" },
