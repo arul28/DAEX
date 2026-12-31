@@ -3721,7 +3721,7 @@ function launchDepsFor(request: Request, env: CloudEnv, userId: string, provider
     },
     signInExtras: async () => {
       const account = await loadAccount(env, userId, ctx.now);
-      const free = await freeModelsAccountState(env as GravityEnv, account, sponsoredRequester(request), ctx.now);
+      const free = await freeModelsAccountState(env as GravityEnv, account, sponsoredRequester(request), ctx.now, request);
       const gate = freeModelGateOf(free);
       // A computer of the person's own: a machine of the account that is not one of its cloud computers.
       const own = await env.DB.prepare(`
@@ -3736,7 +3736,7 @@ function launchDepsFor(request: Request, env: CloudEnv, userId: string, provider
     },
     freeModelGate: async () => {
       const account = await loadAccount(env, userId, ctx.now);
-      return freeModelGateOf(await freeModelsAccountState(env as GravityEnv, account, sponsoredRequester(request), ctx.now));
+      return freeModelGateOf(await freeModelsAccountState(env as GravityEnv, account, sponsoredRequester(request), ctx.now, request));
     },
     cloudKeyVersion: async (provider, explicit) => (await eligibleCloudKey(env, request.headers.get("authorization"), provider, explicit))?.keyVersion,
     cloudNativeKeyAllowed: async (harness, version, explicit) => {
@@ -4141,7 +4141,10 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
     return json((blocked ? { enabled: false, readOnly: true, reason: ACCOUNT_BLOCKED_MESSAGE } : { enabled: true }) satisfies CloudAccess);
   }
   // A blocked account reads what ADE Cloud keeps for it (GET only, `CLOUD_BLOCKED_READ_ROUTES`) and does nothing.
-  if (blocked && !blockedMayRead(request.method, path)) return accountBlocked();
+  if (blocked && !blockedMayRead(request.method, path)) {
+    captureCloudSafety(env, waitUntil, caller.userId, "blocked_route_hit", "cloud", Date.now(), { operation: "cloud" });
+    return accountBlocked();
+  }
   if (blocked && path === CLOUD_PATHS.account) {
     return await jsonWithEtag(request, { ...(await buildAccountState(env, caller.userId, Date.now(), request)), blocked: true });
   }
@@ -4391,8 +4394,7 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
   }
   // Automations on ADE Cloud: rows only, except a run's start (Run now), which makes a computer.
   if (path === CLOUD_PATHS.automations || path.startsWith(`${CLOUD_PATHS.automations}/`)) {
-    const registering = request.method === "PUT" && /^\/[^/]+$/.test(path.slice(CLOUD_PATHS.automations.length));
-    if (registering || (request.method === "POST" && (path === CLOUD_PATHS.automations || path.endsWith("/run")))) {
+    const checkAutomationGate = async (): Promise<Response | null> => {
       const account = preloadedAccount ?? await loadAccount(env, caller.userId, now);
       const network = await unverifiedLimit(env, request, account, "cloud_create", now, waitUntil);
       if (network.refusal) return network.refusal;
@@ -4403,10 +4405,16 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
         }
         return fail("github_required", "Connect GitHub or add a card to run cloud automations.", 403);
       }
+      return null;
+    };
+    if (request.method === "POST" && (path === CLOUD_PATHS.automations || path.endsWith("/run"))) {
+      const refused = await checkAutomationGate();
+      if (refused) return refused;
     }
     return providerCall(() => routeAutomations(request, url, path, env, caller.userId, {
       provider,
       now,
+      checkRegisterGate: checkAutomationGate,
       // The request was counted above, including runs queued for later.
       createComputer: (userId, launchProvider, extras) => createComputer(env, userId, launchProvider, extras, ctx),
     }));

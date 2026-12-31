@@ -501,6 +501,7 @@ export async function handleDaexVoiceRequest(
     }
     return finish(json({
       eligible,
+      ...(blocked ? { reason: "account_blocked" as const } : plan === "free" ? { reason: "plan" as const } : {}),
       planId: plan,
       configured,
       capped,
