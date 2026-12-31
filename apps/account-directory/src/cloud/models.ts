@@ -15,7 +15,7 @@ import {
 } from "../../../desktop/src/shared/modelRegistry";
 import { readNewestSnapshot } from "../modelRegistry";
 import { cloudConnectionModels } from "./apiConnections";
-import { CLOUD_KNOWN_FREE_MODELS_QUERY, CLOUD_MODELS_FREE_QUERY, CLOUD_REMOTE_SIGN_IN, type CloudCatalogModel, type CloudCatalogProvider, type CloudModelCatalog } from "./contract";
+import { CLOUD_MODEL_ID, CLOUD_KNOWN_FREE_MODELS_QUERY, CLOUD_MODELS_FREE_QUERY, CLOUD_REMOTE_SIGN_IN, type CloudCatalogModel, type CloudCatalogProvider, type CloudModelCatalog } from "./contract";
 import { offeredFreeModels } from "./freeModels";
 import { readFreeConsent, yesNamesOtherProviders } from "./freeModelsConsent";
 import type { GravityEnv } from "./gravity";
@@ -169,12 +169,14 @@ function buildCatalog(listings: SnapshotListings, freeRows: FreeRows): CloudMode
         if (!slug) continue;
         const id = `github-copilot/${slug}`;
         const key = id.toLowerCase();
-        if (seen.has(key)) continue;
+        if (!CLOUD_MODEL_ID.test(id) || seen.has(key)) continue;
         seen.add(key);
         models.push({
           id,
           displayName: item.name?.trim() || slug,
-          reasoningTiers: [...(item.efforts ?? [])],
+          // Only the signed-in SDK can confirm which efforts this model accepts.
+          // A new host cannot validate the public listing's tiers on first send.
+          reasoningTiers: [],
           defaultReasoningEffort: null,
           fast: false,
         });

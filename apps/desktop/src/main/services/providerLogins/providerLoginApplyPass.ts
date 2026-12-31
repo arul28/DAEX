@@ -33,6 +33,7 @@ import { isRecord } from "../shared/utils";
 import {
   adoptOldCodexKeyFile,
   applyQwenKey,
+  QWEN_KEY_MODELS_VERSION,
   appliedEntryState,
   appliedEntryUnchanged,
   applySignIn,
@@ -850,8 +851,13 @@ export function createApplyPass(s: SyncShared) {
       // The same copy, and the same owner: nothing to do while the written copy is still intact on disk.
       // A change of owner (a takeover, or the origin's claim back) or a missing/changed file runs through apply.
       const haveDiskState = have && hasAppliedTargets(have) ? appliedEntryState(have) : null;
+      // Upgrade only an intact settings block installed from a saved Cloud key.
+      const refreshQwenModels = want.kind === "key" && want.provider === "qwen"
+        && haveDiskState === "present" && have?.qwen?.wroteProviders
+        && (have.qwen.keyModelsVersion ?? 1) < QWEN_KEY_MODELS_VERSION;
       if (
         have
+        && !refreshQwenModels
         && have.source === wantSource
         && have.contentHash === want.contentHash
         && Boolean(have.owned) === owned

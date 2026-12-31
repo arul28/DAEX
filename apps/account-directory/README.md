@@ -368,9 +368,11 @@ app and this Worker both import. It names each field and its units.
 - `prices`: models.dev per-token prices for each channel in
   `MODEL_REGISTRY_PRICE_CHANNELS`, with context tiers. It keeps the models a
   channel stopped selling.
-- `listings` gives `GET /cloud/models` model names and effort levels for
-  OpenCode Go, OpenCode Zen and GitHub Copilot. It excludes deprecated and
-  alpha models and includes beta models. An empty channel clears its list.
+- `listings` gives `GET /cloud/models` model names for OpenCode Go, OpenCode
+  Zen and GitHub Copilot. OpenCode also uses the listed effort levels. Copilot
+  relies on the signed-in SDK for effort levels and account availability.
+  Listings exclude deprecated and alpha models and include beta models.
+  An empty channel clears its list.
 - `sources` records the last read and outcome for Artificial Analysis and
   models.dev.
 
@@ -1305,7 +1307,7 @@ headers `authorization, content-type`.
 | `GET /cloud/sign-ins` | web | What the account vault holds for ADE Cloud: saved or not, never a value. |
 | `PUT /cloud/sign-ins/:id` | web | Saves a supported API key (`{ key }`) to the account vault. For `claude` the server returns 410. |
 | `DELETE /cloud/sign-ins/:id` | web | Removes the key. For `claude` this purges legacy entries. |
-| `GET /cloud/models` | web, phone | Models per provider with a default, for a picker before any computer exists. OpenCode's are the live ones of the newest [model registry](#model-registry) snapshot (`listings`). |
+| `GET /cloud/models` | web, phone | Models per provider with a default, for a picker before any computer exists. OpenCode and GitHub Copilot use the newest [model registry](#model-registry) snapshot (`listings`). |
 | `PUT /cloud/launches/:id/files/:file` | web, phone, desktop | A file for a launch or a queued message (`src/cloud/launchFiles.ts`, at most 10 of 25 MB per draft). An account holds at most 300 open drafts and 2 GB in them; the upload reserves its size before its body is read (migration 0068). 429 `uploads_full` past either, 410 `files_expired` for an expired draft. |
 
 The launch flow (files, start, Git check, join, run, sign-in, queued

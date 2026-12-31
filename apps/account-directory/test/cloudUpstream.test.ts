@@ -448,6 +448,8 @@ it("lists OpenCode Go and paid OpenCode Zen models in the cloud model catalog", 
       opencode: { "claude-sonnet-5": { name: "Claude Sonnet 5" }, "iceman-free": { name: "Iceman Free" } },
       "github-copilot": {
         auto: { name: "Duplicate Auto" },
+        "bad slug": { name: "Invalid identifier" },
+        ["x".repeat(300)]: { name: "Overlong identifier" },
         "claude-opus-5.6": { name: "Claude Opus 5.6", efforts: ["low", "medium", "high"] },
         "gpt-6.3-astra": { name: "GPT-6.3 Astra" },
       },
@@ -471,7 +473,7 @@ it("lists OpenCode Go and paid OpenCode Zen models in the cloud model catalog", 
     expect(copilot.defaultModelId).toBe("github-copilot/auto");
     expect(copilot.models.map((model) => [model.id, model.displayName, model.reasoningTiers])).toEqual([
       ["github-copilot/auto", "Auto (GitHub Copilot)", []],
-      ["github-copilot/claude-opus-5.6", "Claude Opus 5.6", ["low", "medium", "high"]],
+      ["github-copilot/claude-opus-5.6", "Claude Opus 5.6", []],
       ["github-copilot/gpt-6.3-astra", "GPT-6.3 Astra", []],
     ]);
 

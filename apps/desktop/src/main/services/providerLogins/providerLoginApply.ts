@@ -72,7 +72,7 @@ export type AppliedEntry = {
   kimiConfig?: { path: string };
   /** Only auth.type is ours. Restore the prior OAuth selector on removal. */
   antigravity?: { path: string; previousType?: "oauth-personal" | "oauth-business"; createdAuth: boolean };
-  qwen?: { path: string; partHash: string; envKeys: string[]; wroteProviders: boolean };
+  qwen?: { path: string; partHash: string; envKeys: string[]; wroteProviders: boolean; keyModelsVersion?: number };
   /** Old row identifiers only. Never open, update or remove the OpenCode store from sync. */
   openCode?: OpenCodeAppliedRow;
   openCodeLeft?: OpenCodeAppliedRow[];
@@ -749,13 +749,20 @@ export async function prepareAntigravityNewChat(explicit = false): Promise<boole
     && (current.auth === undefined || (isRecord(current.auth) && current.auth.type == null)));
 }
 
-/** The model a saved Qwen key (a DashScope key) signs in to, as Qwen's own docs set it up. */
+/** Default for a DAEX-managed DashScope key. Keep it first on upgrades. */
 export const QWEN_KEY_MODEL = {
   id: "qwen3.5-plus",
   name: "Qwen 3.5 Plus",
   baseUrl: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
   envKey: "DASHSCOPE_API_KEY",
 } as const;
+
+export const QWEN_KEY_MODELS_VERSION = 2;
+const QWEN_KEY_MODELS = [
+  QWEN_KEY_MODEL,
+  { ...QWEN_KEY_MODEL, id: "qwen4-max", name: "Qwen4 Max" },
+  { ...QWEN_KEY_MODEL, id: "qwen4-35b-a3b", name: "Qwen4 35B-A3B" },
+];
 
 /**
  * A saved ADE Cloud Qwen key in Qwen's `settings.json`: the DashScope model
@@ -777,7 +784,7 @@ export function applyQwenKey(source: string, token: string, ctx: CarryContext, p
   security.auth = { selectedType: "openai" };
   target.security = security;
   target.env = { ...(isRecord(target.env) ? target.env : {}), [QWEN_KEY_MODEL.envKey]: token };
-  target.modelProviders = { openai: [{ ...QWEN_KEY_MODEL }] };
+  target.modelProviders = { openai: QWEN_KEY_MODELS };
   const model = isRecord(target.model) ? target.model : null;
   if (typeof model?.name !== "string" || !model.name.trim()) target.model = { ...(model ?? {}), name: QWEN_KEY_MODEL.id };
   const envKeys = [QWEN_KEY_MODEL.envKey];
@@ -797,7 +804,7 @@ export function applyQwenKey(source: string, token: string, ctx: CarryContext, p
       renewalSafe: true,
       files: [],
       loginHashes: readBackLoginHashes("qwen", null, ctx),
-      qwen: { path: abs, partHash: qwenPartHash(qwenPartOf(target, envKeys)), envKeys, wroteProviders: true },
+      qwen: { path: abs, partHash: qwenPartHash(qwenPartOf(target, envKeys)), envKeys, wroteProviders: true, keyModelsVersion: QWEN_KEY_MODELS_VERSION },
       appliedAt: now,
     },
   };

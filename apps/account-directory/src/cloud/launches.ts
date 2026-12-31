@@ -60,6 +60,7 @@ import {
   CLOUD_LAUNCH_SIGN_IN_TIMED_OUT_KEPT,
   LEGACY_CLOUD_LAUNCH_SIGN_IN_TIMED_OUT,
   CLOUD_SIGN_IN_END_GRACE_MS,
+  CLOUD_MODEL_ID as MODEL_ID,
   CLOUD_PATHS,
   cloudAutoSizeSentence,
   cloudAutoSizeStepTo,
@@ -327,12 +328,6 @@ export type LaunchRouteDeps = {
 const UUID = UUID_PATTERN;
 /** `AgentChatPermissionMode` (the desktop's chat types): the modes a chat on the computer accepts. */
 const CHAT_PERMISSION_MODES: ReadonlySet<string> = new Set(["default", "auto", "plan", "edit", "full-auto", "config-toml"]);
-/**
- * An ADE model registry id, as the desktop sends it: OpenCode and Pi ids carry
- * the provider's own model name `encodeURIComponent`-escaped
- * (`opencode/openrouter/anthropic%2Fclaude-…`), so that alphabet too.
- */
-const MODEL_ID = /^[A-Za-z0-9_.:/%!~*'()-]{1,300}$/;
 const STAGE_ID = /^[a-z][a-z0-9_-]{0,39}$/;
 const STAGE_STATUSES: ReadonlySet<CloudLaunchStageStatus> = new Set(["pending", "running", "done", "failed", "skipped", "warning"]);
 /** Branch names: what git allows that is safe to carry, at a sane length. */
