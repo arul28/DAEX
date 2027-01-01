@@ -1077,6 +1077,11 @@ function ensureEventStream(entry: OpenCodeServerEntry, logger?: Logger | null): 
     let backoffMs = EVENT_STREAM_RETRY_MIN_MS;
     let hadGap = false;
     let consecutiveStalls = 0;
+    let stallStreakSawActivity = false;
+    const resetStalls = () => {
+      consecutiveStalls = 0;
+      stallStreakSawActivity = false;
+    };
     try {
       while (!entry.closed && entry.listeners.size > 0) {
         const abort = new AbortController();
@@ -1095,6 +1100,8 @@ function ensureEventStream(entry: OpenCodeServerEntry, logger?: Logger | null): 
           clearInterval(watchdog);
           stalled = true;
           consecutiveStalls += 1;
+          // Count only stalled attempts. Even a replayed server.connected counts as activity.
+          stallStreakSawActivity ||= sawActivity;
           logger?.warn("opencode.event_stream_stalled", {
             profile: entry.key,
             sawActivity,
@@ -1105,7 +1112,12 @@ function ensureEventStream(entry: OpenCodeServerEntry, logger?: Logger | null): 
             captureProblem("OpenCode event stream stalled", {
               level: "warning",
               tags: { area: "opencode", platform: process.platform },
-              extra: { profile: entry.key, consecutiveStalls, sawActivity },
+              extra: {
+                profile: entry.key,
+                consecutiveStalls,
+                sawActivity,
+                stallStreakActivity: stallStreakSawActivity ? "any_observed" : "none_observed",
+              },
               fingerprint: ["opencode", "event_stream_stalled", process.platform],
             });
           }
@@ -1121,7 +1133,7 @@ function ensureEventStream(entry: OpenCodeServerEntry, logger?: Logger | null): 
           // Only post-connect traffic (keepalive comments or later frames) proves
           // the stream stayed healthy after reconnect; initial `server.connected`
           // must not reset a silence-stall loop.
-          if (sawConnected) consecutiveStalls = 0;
+          if (sawConnected) resetStalls();
         };
         try {
           for await (const event of entry.client.event.subscribe({ signal: abort.signal, onActivity })) {
@@ -1141,7 +1153,7 @@ function ensureEventStream(entry: OpenCodeServerEntry, logger?: Logger | null): 
               }
               continue;
             }
-            consecutiveStalls = 0;
+            resetStalls();
             for (const listener of [...entry.listeners]) {
               try {
                 listener.onEvent(event);
