@@ -86,7 +86,7 @@ Deployment target iOS 26+. iPhone, iPad and iPhone Duo share one design.
   `AttentionActionIntents.swift`).
 - `ADE/Views/` — one folder per area: `Work/`, `Lanes/`, `PRs/`, `Files/`,
   `Cto/`, `Hub/`, `Settings/`, `Activity/`, `Cloud/`, `Duo/`, `Linear/`,
-  `GitHubIssues/`, `CursorCloud/`, `PersonalChats/`, `Components/`.
+  `GitHubIssues/`, `PersonalChats/`, `Components/`.
 - `ADEWidgets/` — lock and home widgets and the Live Activity.
 - `ADE/Debug/ADEInspectorKit/` — DEBUG-only element inspector
   ([inspector](../apple-device/inspector.md)).

@@ -48,7 +48,7 @@ Debian 12, and its main process is the ADE brain.
   `node`. A box has no `/dev/kvm` and never uses it.
 - The agents the baked ADE pins, read-only in `/opt/ade-tools` (the tools
   cache's own layout), installed by that ADE's `ade tools ensure`: by default
-  `codex claude-code opencode copilot cursor-cli droid` (build arg
+  `codex claude-code opencode copilot grok droid` (build arg
   `ADE_BAKED_TOOLS`, or the `ADE_BAKED_TOOLS` env of `build-template.sh`). Each installs alone first;
   one that would take the image's files past `ADE_IMAGE_MAX_BYTES` (13.5 GB,
   under the provider's 15 GB image cap) or fails to download is left out with

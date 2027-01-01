@@ -726,10 +726,6 @@ test("CI runs Windows tests but never builds installers -- packaging belongs to 
 });
 
 test("Windows package smoke requires every bundled provider runtime", () => {
-  assert.ok(
-    pkg.build.asarUnpack.includes("node_modules/@cursor/sdk-win32-x64/**"),
-    "Cursor's Windows native helpers must be unpacked so Electron can execute them",
-  );
   // Cursor and Droid are still bundled; Codex, Claude Code and OpenCode are not.
   // For those three the smoke's job flipped from "prove the bundled copy runs"
   // to "prove the resolver runs and did NOT find a bundled copy" - a bundled
@@ -740,8 +736,6 @@ test("Windows package smoke requires every bundled provider runtime", () => {
   assert.match(winArtifactValidator, /if \(source === "bundled"\)/);
   assert.doesNotMatch(winArtifactValidator, /executable source must be bundled/i);
   assert.match(winArtifactValidator, /--version/);
-  assert.match(winArtifactValidator, /cursorSdkCreateAgentPlatform/);
-  assert.match(winArtifactValidator, /cursorNativeRgPath/);
   assert.match(winArtifactValidator, /droidSdkCreateSession/);
 });
 

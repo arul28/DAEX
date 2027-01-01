@@ -23,7 +23,7 @@ through one MCP URL:
   branches inside a project so multiple coding tasks run in parallel without
   stepping on each other.
 - **Chats** (`chat_start`, `chat_send`, `chat_read`, `chat_status`, `follow`,
-  `events_poll`): real coding agents (Claude Code, Codex, Cursor, OpenCode,
+  `events_poll`): real coding agents (Claude Code, Codex, OpenCode,
   etc.) working inside a lane. They edit code, run tests, drive simulators or
   browsers, open PRs, and file visual proof.
 - **Scouts** (`bots_list`, `bots_ask`): permanent account-wide helpers the

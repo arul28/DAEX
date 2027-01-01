@@ -3,7 +3,7 @@
 A key for the whole computer pops up DAEX's real Work new-chat box over
 whatever app is in front: the same composer as the Work tab, with the model
 picker, permission mode, reasoning effort, the machine picker (this computer,
-paired machines, DAEX Cloud with its size and Linux/Mac choice, Cursor and
+paired machines, DAEX Cloud with its size and Linux/Mac choice and
 Devin Cloud), the lane picker, the three-dot menu, voice, attach, dropped and
 pasted images, and pasted links that become chips. After Send the pop-up says
 **Started** with an **Open** button; the person stays in the app they were
@@ -141,7 +141,7 @@ The box launches exactly as the Work tab does (`openLaunchedDraftSession` in
 `AgentChatPane`). Every draft launch records the machine it was sent to on its
 launch job (`DraftLaunchJob.pin`, the binding the launch went out on), and the
 chat is handed to the pop-up with that pin (`QuickPromptDraftHost`): a local
-launch, a new lane, a DAEX Cloud lane, and Cursor or Devin Cloud. The pop-up
+launch, a new lane, a DAEX Cloud lane, and Devin Cloud. The pop-up
 shows **Started**, "In {lane}" (the lane's display name, so the primary lane
 is "Main checkout") and "on {machine}" for another machine, with **Open** and
 **New prompt**. It hides itself after 4 s (`sent-timeout`) unless something
@@ -185,7 +185,7 @@ chat (the plan hand-off, a subagent's parent), the web client (its DAEX Cloud
 setup cards), or a click on a Settings link, which `RouteForwarder` hands to
 a project window on purpose.
 
-A same-lane chat, Cursor and Devin Cloud reach the pop-up only once their
+A same-lane chat and Devin Cloud reach the pop-up only once their
 launch answered. A new lane (here or on another machine) and a new DAEX Cloud
 lane are handed over at once, with their launch id
 (`QuickPromptDraftLaunch.launchId`), and the card follows that launch in

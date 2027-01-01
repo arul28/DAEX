@@ -655,29 +655,6 @@ import type {
   PiAuthStatusEvent,
   PiLoginMethod,
   PiLoginProvider,
-  CursorSdkAuthEvent,
-  CursorSdkAuthStatus,
-  CursorSdkLoginResult,
-  CursorCloudAgentSummary,
-  CursorCloudArtifactDownload,
-  CursorCloudArtifactSummary,
-  CursorCloudCreateRunRequest,
-  CursorCloudCreateRunResult,
-  CursorCloudFollowUpRequest,
-  CursorCloudFollowUpResult,
-  CursorCloudListAgentsResult,
-  CursorCloudListRunsResult,
-  CursorCloudRepository,
-  CursorCloudOpenChatRequest,
-  CursorCloudOpenChatResult,
-  CursorCloudWatchMirrorRequest,
-  CursorCloudFleetResult,
-  CursorCloudFleetEvent,
-  CursorCloudPullIntoLaneResult,
-  CursorAgentUsage,
-  CursorAgentUsageRequest,
-  CursorCloudStreamRunRequest,
-  CursorCloudStreamRunResult,
   CloudAgentArchiveArgs,
   CloudAgentLaunchArgs,
   CloudAgentList,
@@ -2308,86 +2285,6 @@ declare global {
         }, pin?: OpenProjectBinding | null) => Promise<{ ok: boolean; error?: string }>;
         piLoginCancel: (args: { providerId: string }, pin?: OpenProjectBinding | null) => Promise<void>;
         onPiAuthStatus: (cb: (event: PiAuthStatusEvent) => void, pin?: OpenProjectBinding | null) => () => void;
-        cursorAuthStatus: (pin?: OpenProjectBinding | null) => Promise<CursorSdkAuthStatus>;
-        cursorAuthLogin: (pin?: OpenProjectBinding | null) => Promise<CursorSdkLoginResult>;
-        cursorAuthLogout: (pin?: OpenProjectBinding | null) => Promise<{ ok: boolean; error?: string }>;
-        cursorAuthCancel: (pin?: OpenProjectBinding | null) => Promise<void>;
-        onCursorAuthStatus: (cb: (event: CursorSdkAuthEvent) => void, pin?: OpenProjectBinding | null) => () => void;
-        /** `refresh` skips the host's few-minute cache (Retry). */
-        cursorCloudListRepositories: (args: { refresh?: boolean } | undefined, pin: OpenProjectBinding) => Promise<CursorCloudRepository[]>;
-        cursorCloudListAgents: (args: {
-          includeArchived?: boolean;
-          limit?: number;
-          cursor?: string | null;
-        } | undefined, pin: OpenProjectBinding) => Promise<CursorCloudListAgentsResult>;
-        cursorCloudListRuns: (args: {
-          agentId: string;
-          limit?: number;
-          cursor?: string | null;
-        }, pin: OpenProjectBinding) => Promise<CursorCloudListRunsResult>;
-        cursorCloudCreateRun: (
-          args: CursorCloudCreateRunRequest,
-          pin: OpenProjectBinding,
-        ) => Promise<CursorCloudCreateRunResult>;
-        cursorCloudGetLaneSecretNames: (laneId: string, pin: OpenProjectBinding) => Promise<string[]>;
-        cursorCloudArchiveAgent: (agentId: string, pin: OpenProjectBinding) => Promise<void>;
-        cursorCloudUnarchiveAgent: (agentId: string, pin: OpenProjectBinding) => Promise<void>;
-        cursorCloudDeleteAgent: (agentId: string, pin: OpenProjectBinding) => Promise<void>;
-        cursorCloudGetAgent: (
-          agentId: string,
-          pin: OpenProjectBinding,
-        ) => Promise<CursorCloudAgentSummary | null>;
-        cursorCloudGetUsage: (
-          args: CursorAgentUsageRequest,
-          pin: OpenProjectBinding,
-        ) => Promise<CursorAgentUsage>;
-        cursorCloudStreamRun: (
-          args: CursorCloudStreamRunRequest,
-          pin: OpenProjectBinding,
-        ) => Promise<CursorCloudStreamRunResult>;
-        cursorCloudCancelRun: (args: {
-          agentId: string;
-          runId: string;
-        }, pin: OpenProjectBinding) => Promise<void>;
-        cursorCloudFollowUp: (
-          args: CursorCloudFollowUpRequest,
-          pin: OpenProjectBinding,
-        ) => Promise<CursorCloudFollowUpResult>;
-        cursorCloudListArtifacts: (
-          agentId: string,
-          pin: OpenProjectBinding,
-        ) => Promise<CursorCloudArtifactSummary[]>;
-        cursorCloudDownloadArtifact: (args: {
-          agentId: string;
-          path: string;
-        }, pin?: OpenProjectBinding | null) => Promise<CursorCloudArtifactDownload>;
-        cursorCloudOpenChat: (
-          args: CursorCloudOpenChatRequest,
-          pin: OpenProjectBinding,
-        ) => Promise<CursorCloudOpenChatResult>;
-        cursorCloudWatchMirror: (
-          args: CursorCloudWatchMirrorRequest,
-          pin: OpenProjectBinding,
-        ) => Promise<void>;
-        cursorCloudFleet: (args: {
-          includeArchived?: boolean;
-          limit?: number;
-        } | undefined, pin: OpenProjectBinding) => Promise<CursorCloudFleetResult>;
-        cursorCloudPullIntoLane: (
-          agentId: string,
-          pin: OpenProjectBinding,
-        ) => Promise<CursorCloudPullIntoLaneResult>;
-        cursorCloudResolveLane: (
-          agentId: string,
-          pin: OpenProjectBinding,
-        ) => Promise<{ laneId: string; laneName: string; created: boolean }>;
-        cursorCloudStopRun: (
-          agentId: string,
-          pin: OpenProjectBinding,
-        ) => Promise<{ stopped: boolean }>;
-        onCursorCloudFleetEvent: (
-          cb: (event: CursorCloudFleetEvent) => void,
-        ) => () => void;
       };
       transcription: {
         transcribe: (
@@ -2477,7 +2374,7 @@ declare global {
         getCloudRelayStatus: (pin?: OpenProjectBinding | null) => Promise<SyncCloudRelayStatus>;
         onEvent: (cb: (event: SyncStatusEventPayload) => void, pin?: OpenProjectBinding | null) => () => void;
       };
-      /** Devin Cloud sessions and Cursor Cloud agents, one contract for both panels. */
+      /** Devin Cloud sessions agents, one contract for both panels. */
       cloudAgents: {
         list: (args: CloudAgentListArgs, pin: OpenProjectBinding) => Promise<CloudAgentList>;
         open: (args: CloudAgentRef, pin: OpenProjectBinding) => Promise<CloudAgentOpenResult>;

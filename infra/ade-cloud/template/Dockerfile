@@ -209,7 +209,7 @@ RUN set -eu; \
 # provider's 15 GB image cap) is left out, and a tool whose download fails is left out too; either
 # way the lane downloads it on first use. Each tool installs alone first, so
 # its size is known before it joins the image.
-ARG ADE_BAKED_TOOLS="codex claude-code opencode copilot cursor-cli droid"
+ARG ADE_BAKED_TOOLS="codex claude-code opencode copilot grok droid"
 ARG ADE_IMAGE_MAX_BYTES=13500000000
 RUN set -eu; baked=/opt/ade-tools; scratch=/tmp/ade-bake; mkdir -p "$baked"; \
     for tool in $ADE_BAKED_TOOLS; do \

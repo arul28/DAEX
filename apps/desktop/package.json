@@ -100,7 +100,6 @@
   "//dependencies": "Only packages the PACKAGED runtime resolves from node_modules belong here: electron-builder ships every production dependency into app.asar. main/preload are bundled by tsup (dependencies stay external, so a bare require() in dist/main or dist/preload means the package must ship), the packaged ade-cli resolves its own externals through NODE_PATH into app.asar[.unpacked]/node_modules (see src/main/services/runtime/packagedNodePath.ts), and a few binaries are located by path. Everything the renderer uses is inlined into dist/renderer by Vite and belongs in devDependencies.",
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "0.3.358",
-    "@cursor/sdk": "1.7.0",
     "@factory/droid-sdk": "0.11.0",
     "@microsoft/copilot-sdk": "2.0.16",
     "@modelcontextprotocol/sdk": "^1.29.0",
@@ -282,10 +281,6 @@
       "node_modules/@anthropic-ai/claude-agent-sdk/**",
       "node_modules/@openai/codex/**",
       "node_modules/@opencode/cli/**",
-      "node_modules/@cursor/sdk/**",
-      "node_modules/@cursor/sdk-darwin-arm64/**",
-      "node_modules/@cursor/sdk-darwin-x64/**",
-      "node_modules/@cursor/sdk-win32-x64/**",
       "vendor/crsqlite/**",
       "node_modules/@modelcontextprotocol/sdk/**",
       "node_modules/eventsource/**",
@@ -345,10 +340,6 @@
       {
         "from": "../ade-cli/dist/ptyHostWorker.cjs",
         "to": "ade-cli/ptyHostWorker.cjs"
-      },
-      {
-        "from": "../ade-cli/dist/cursorSdkWorker.cjs",
-        "to": "ade-cli/cursorSdkWorker.cjs"
       },
       {
         "from": "../ade-cli/dist/droidSdkWorker.cjs",

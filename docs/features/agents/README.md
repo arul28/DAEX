@@ -21,7 +21,7 @@ Personal chats live in [Personal chats](../personal-chats/README.md).
 | `apps/desktop/src/shared/agentSkillRoots.ts` | Resolves skill roots for prompts and `ADE_AGENT_SKILLS_DIRS` (ancestor and home `.claude/skills`, `.agents/skills`, `.ade/skills`, `.codex/skills`, env roots, packaged resources). |
 | `apps/desktop/src/shared/adeCliGuidance.ts` | The canonical CLI guidance injected into Work chats, CLI launches, the CTO and phone-started work: finding the CLI, reading skills on demand, row reports, proof, process cleanup. |
 | `apps/desktop/src/main/services/skills/skillDelivery.ts` | `logSkillDelivery`: the one `agent_chat.skill_delivery` telemetry point and its mechanism union. |
-| `apps/desktop/src/main/services/skills/cursorAgentSkillShim.ts` | Per-lane copy of the bundled skills for Cursor's workspace discovery. |
+| `apps/desktop/src/main/services/skills/agentSkillShim.ts` | Per-lane copy of the bundled skills for workspace discovery. |
 | `apps/desktop/src/main/services/chat/spawnMissionOwnership.ts` | Which child inputs continue a mission and still wake the parent. |
 | `apps/desktop/src/main/services/ai/tools/systemPrompt.ts` | Provider-runtime prompt assembly: the shared scheduled-work contract and native-subagent vs DAEX-child routing guidance. |
 | `apps/desktop/src/main/services/ai/piInstallation.ts`, `piAuthService.ts` | DAEX's pinned Pi (CLI path, SDK root, agent dir, provider inventory, `blocker`) and in-app Pi sign-in through Pi's own `ModelRuntime.login`. |
@@ -48,7 +48,7 @@ Personal chats live in [Personal chats](../personal-chats/README.md).
   sessions. A DAEX-owned directory handed to one session is fine.
 - **Advertised skill roots must exist.** `adePromptAgentSkillRoots` checks the
   disk first; the prompt list is capped, so a dead root costs a real one.
-- **Cursor skill shim uses real copies, per lane.** Cursor drops a skill whose
+- **The shared skill shim uses real copies, per lane.** A sandboxed agent may skip a skill whose
   realpath escapes its roots (and Windows needs privileges for symlinks). One
   root per lane, so a rebuild cannot delete files another chat holds open.
 - **Agents cannot settle.** There is no `chat settle`/`session settle` verb.
@@ -104,11 +104,10 @@ the provider's own channel where one exists:
 | OpenCode | `skills.paths` in the generated `OPENCODE_CONFIG` (`opencode-skill-paths`); personal chats get none (one shared server). |
 | Pi | `noSkills: true` plus `additionalSkillPaths` (`pi-additional-paths`), so Pi sees exactly DAEX's catalog. |
 | Qwen | `skills.directories` in a DAEX-owned system-defaults file under `.ade/cache/qwen-skill-defaults/`, named by `QWEN_CODE_SYSTEM_DEFAULTS_PATH` (`qwen-skill-directories`). Lowest tier, union merge, layered over any existing system defaults. |
-| Cursor | Per-lane shim at `<ADE_HOME>/agent-skill-shims/cursor/<lane-key>` passed as an extra `LocalAgentOptions.dirs` root (`cursor-workspace-dirs`); content-hashed; the one read-only path outside the lane the Cursor guard allows. Skipped for personal chats and orchestration leads. A failure falls back to env + catalog. |
 | Copilot | SDK session `skillDirectories` (not personal chats). |
-| Grok | ACP `_meta.pluginDirs` on `session/new` and `session/load` with the bundled plugin root (`grok-plugin-dirs`); Grok trusts a caller's plugin dir for that session only. Not yet checked live. |
-| Antigravity | ACP `session/new` `additionalDirectories` with the lane's Cursor shim (`antigravity-additional-directories`); agy loads `.agents/skills` from every workspace folder and its parents up to the repository root, and lists the skills in its ACP `/` menu, so `/daex-*` runs as agy's own skill. Only a session DAEX creates gets it. Not yet checked live. |
-| Devin | ACP `session/new` `additionalDirectories` with the lane's Cursor shim (`devin-additional-directories`); Devin 3000.15.14 (which advertises `additionalDirectories` and `cognition.ai/multiRootWorkspace`) loads the folder's `.agents/skills` and lists each skill as its own `/<name>` command. Only a session DAEX creates gets it, and not Devin Cloud. Checked with a probe skill and no login. |
+| Grok Build | ACP `_meta.pluginDirs` on `session/new` and `session/load` with the bundled plugin root (`grok-plugin-dirs`); Grok trusts a caller's plugin dir for that session only. Not yet checked live. |
+| Antigravity | ACP `session/new` `additionalDirectories` with the lane's skill shim (`antigravity-additional-directories`); agy loads `.agents/skills` from every workspace folder and its parents up to the repository root, and lists the skills in its ACP `/` menu, so `/daex-*` runs as agy's own skill. Only a session DAEX creates gets it. Not yet checked live. |
+| Devin | ACP `session/new` `additionalDirectories` with the lane's skill shim (`devin-additional-directories`); Devin 3000.15.14 (which advertises `additionalDirectories` and `cognition.ai/multiRootWorkspace`) loads the folder's `.agents/skills` and lists each skill as its own `/<name>` command. Only a session DAEX creates gets it, and not Devin Cloud. Checked with a probe skill and no login. |
 | Droid, Muse, Kimi | No session-scoped root option without writing a provider home: catalog + `daex skill list --text` / `daex skill show <name> [references/<file>] --text`. Kimi 2.8.1's ACP `additionalDirectories` stay the session's own folders, which its skill catalog does not scan (it scans the saved workspace folders), and `kimi acp` takes no `--skills-dir`. |
 
 A `/daex-*` command runs the provider's own skill when it loaded the skill
@@ -119,7 +118,7 @@ for Pi). Otherwise DAEX sends the skill's text.
 
 **CLI terminals.** The PTY boundary adds the same roots through each CLI's own
 flag or env, on the lane's machine (`pty/cliNativeSkills.ts`, logged as
-`pty.cli_skill_delivery`): Claude `--plugin-dir`, Cursor and Antigravity
+`pty.cli_skill_delivery`): Claude `--plugin-dir`, Antigravity
 `--add-dir <shim>`, Pi `--skill <root>`, Qwen `QWEN_CODE_SYSTEM_DEFAULTS_PATH`,
 Copilot `COPILOT_SKILLS_DIRS` (after the person's own value), and Kimi
 `--skills-dir` (it replaces Kimi's discovery, so Kimi's own project and user
@@ -184,8 +183,7 @@ chat's machine lacks the copy or is signed out, the error carries an `agentCli`
 payload. A missing copy shows `AgentCliAuthCard` with Download/Retry
 (`ai.pinnedToolDownload`). Signed out shows the sign-in card in the composer's
 place, which runs the provider's own login through the host's runners
-(`providerInstances.login*`, `ai.cliLogin*`, `ai.antigravitySignIn*`, Cursor's
-login) and resends the turn once the login reads back.
+(`providerInstances.login*`, `ai.cliLogin*`, `ai.antigravitySignIn*`) and resends the turn once the login reads back.
 
 **Pi signs in inside DAEX.** Settings → Providers drives Pi's
 `ModelRuntime.login` (`piAuthService.ts`) and renders its URL, device code,

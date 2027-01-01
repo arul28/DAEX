@@ -67,7 +67,7 @@ const STEPS: StageTab[] = [
 
 const QUESTIONS: Array<[string, string]> = [
   ["What does it cost?", `Your agent uses the AI plan that you already have. Every ${BRAND.NAME} account includes 100 free monthly ${BRAND.UPSTREAM_TAB_LABEL} cloud credits for any ${BRAND.UPSTREAM_TAB_LABEL} computer (any Linux size or Mac), separate from your regular monthly ${BRAND.CLOUD_NAME} credits.`],
-  ["Which agents can I use?", `Claude Code, Codex, Cursor, Gemini and the other agents in ${BRAND.NAME}. You choose one for each issue.`],
+  ["Which agents can I use?", `Claude Code, Codex, Grok Build, Gemini and the other agents in ${BRAND.NAME}. You choose one for each issue.`],
   ["Does it open pull requests on its own?", "No. Your agent shows you the change and asks. After your yes, the pull request comes from your GitHub account."],
   ["Can two people take the same issue?", "No. An issue that you start is held for you, and everyone else sees that it is in progress."],
   ["Which of my issues do people see?", "Open issues with a label that you chose, written by people who worked on your project before."],

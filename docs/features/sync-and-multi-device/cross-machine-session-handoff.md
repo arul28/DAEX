@@ -256,7 +256,7 @@ offer a brief.
 - **OpenCode:** `session.export` → `session.import`, `session.fork`,
   `session.move`.
 
-Cursor and Droid are brief-only across machines (other providers too):
+Droid are brief-only across machines (other providers too):
 `providerSupportsCrossMachineHandoffFork` / `CROSS_MACHINE_HANDOFF_FORK_PROVIDERS`
 is derived from the local fork list minus Droid and replay-forked providers.
 UI, `validateForkTransport` and the destination's `forkHandoffSupport` all gate

@@ -130,7 +130,6 @@ Agent-focused command-line interface for DAEX.
     $ daex tools status | ensure | gc               Inspect and populate the pinned agent-CLI cache
     $ daex actions list | describe | run | status | wait  Escape hatch for every DAEX service action
 
-
   Global options:
     --project-root <path>   DAEX project root. Inside a lane worktree, this resolves to the parent project.
                             A project id (project_…, from daex projects list) works too.
@@ -228,12 +227,12 @@ DAEX Triage
     --agent                Launch nothing; print contextPath, playbookPath,
                            playbookSource, suggestedPrompt and the detected
                            agent CLIs. Use this from inside an agent session.
-    --provider <name>      claude | codex | cursor-agent | opencode | droid | muse.
+    --provider <name>      claude | codex | opencode | droid | muse.
     --text                 Human-readable output.
     --json                 Structured JSON output (default).
 
   Notes:
-    Detection order is claude, codex, cursor-agent, opencode, droid, muse. With no
+    Detection order is claude, codex, opencode, droid, muse. With no
     agent CLI installed, triage prints the --agent output and exits 0 — the
     files are the deliverable, the launch is a convenience.
     When an agent is launched the terminal belongs to it: the file paths are
@@ -992,7 +991,7 @@ Work chats
                             its first line break: send multi-line text this way.
 
   Create flags:
-    --provider <name>       claude | codex | cursor | droid | opencode | pi | muse | qwen | kimi | grok | copilot | devin | antigravity.
+    --provider <name>       claude | codex | droid | opencode | pi | muse | qwen | kimi | grok | copilot | devin | antigravity.
     --model <id>            Required. The model id (daex chat models --provider <p> --text).
     --reasoning-effort <v>  Reasoning tier when the selected model supports it.
                             Common tiers: minimal, low, medium, high, xhigh, ultra, ultracode.
@@ -1182,7 +1181,6 @@ Agent-focused command-line interface for DAEX.
     $ daex update                                   Update DAEX on this machine and restart its brain
     $ daex tools status | ensure | gc               Inspect and populate the pinned agent-CLI cache
     $ daex actions list | describe | run | status | wait  Escape hatch for every DAEX service action
-
 
   Global options:
     --project-root <path>   DAEX project root. Inside a lane worktree, this resolves to the parent project.
@@ -1526,7 +1524,6 @@ Agent-focused command-line interface for DAEX.
     $ daex update                                   Update DAEX on this machine and restart its brain
     $ daex tools status | ensure | gc               Inspect and populate the pinned agent-CLI cache
     $ daex actions list | describe | run | status | wait  Escape hatch for every DAEX service action
-
 
   Global options:
     --project-root <path>   DAEX project root. Inside a lane worktree, this resolves to the parent project.
@@ -2908,6 +2905,3 @@ DAEX actions
     $ daex actions run <domain.action> --input-json '{"key":"value"}'
     $ daex actions run <domain> <action> --input-json '{"key":"value"}'
     $ daex actions status --text                    Runtime action availability
-
-## daex cursor --help
-daex: Unknown command 'cursor'. Run 'daex help'.

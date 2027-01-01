@@ -28,7 +28,7 @@ const positional = argv[0] && !argv[0].startsWith("--") ? argv[0] : undefined;
 const repo = path.resolve(flag("--project") ?? positional ?? path.join(import.meta.dirname, "../../.."));
 const runs = Number(flag("--runs") ?? 5);
 if (!Number.isInteger(runs) || runs < 1) throw new Error("--runs must be a positive integer");
-const clis = ["claude", "codex", "copilot", "agent", "cursor-agent", "gemini", "opencode", "droid", "npx", "npm", "node", "git", "gh", "bun"];
+const clis = ["claude", "codex", "copilot", "grok", "agy", "gemini", "opencode", "droid", "npx", "npm", "node", "git", "gh", "bun"];
 const r1 = (x: number) => Math.round(x * 10) / 10;
 const time = (fn: () => unknown) => { const t = performance.now(); fn(); return performance.now() - t; };
 

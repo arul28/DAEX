@@ -145,7 +145,7 @@ daex chat fallback clear --text
   update's JSON carries `fallbackChainRemoved`, and `--text` says so.
 - The chain moves with the chat to another machine (when the model is kept).
 - The CTO's chat carries one too (its settings call it Fallback chain); its
-  steps must be Claude, Codex, Cursor, OpenCode or Copilot models. A chain
+  steps must be Claude, Codex, OpenCode or Copilot models. A chain
   migrated from the CTO's old backup list has every trigger on.
 - A chat that reports back to another chat carries its own chain.
 - Not for side chats or provider CLIs in a terminal. "Don't
@@ -155,9 +155,8 @@ daex chat fallback clear --text
 |---|---|---|---|
 | Claude | yes | yes | account or `@auto` |
 | Codex | yes | yes | named account only |
-| Cursor | yes | yes | no |
 | OpenCode | yes | yes | no |
 | Copilot | yes | yes | no |
 | Droid | yes (429 / rate-limit errors) | yes | no |
 | Antigravity | yes | yes | no |
-| Pi, Muse, Qwen, Kimi, Grok, Devin | no (no usage-limit signal) | yes, as the last step that runs | no |
+| Pi, Muse, Qwen, Kimi, Grok Build, Devin | no (no usage-limit signal) | yes, as the last step that runs | no |

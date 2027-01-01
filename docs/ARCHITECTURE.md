@@ -27,7 +27,7 @@ client and SSH-attached desktop windows are **clients** that attach to a brain
 and call runtime-owned actions through that one surface.
 
 The brain owns everything that must survive a client closing: lane worktrees,
-agent chats for 13 providers, the CTO agent, automations, PR actions, proof, the
+agent chats for 12 providers, the CTO agent, automations, PR actions, proof, the
 sync service, and the per-machine credential store. Agents run on the machine
 that owns the lane; model calls go from that machine to the provider, never
 through DAEX's servers. DAEX's servers (the Cloudflare Workers in section 2.6)
@@ -753,7 +753,7 @@ Entry points live under `apps/desktop/src/main/services/ai/` and
     `openCodeInventory.ts`, `localModelDiscovery.ts`).
   - Pi as a library in a forked worker (`piSdkPool.ts`, `piSdkWorker.ts`,
     protocol `piSdkProtocol.ts`); Pi's own `AuthStorage` keeps credentials.
-  - Cursor, Droid and the ACP providers (Qwen, Kimi, Grok, Devin, Antigravity)
+  - Droid and the ACP providers (Qwen, Kimi, Grok Build, Devin, Antigravity)
     through their SDK workers or `services/chat/acpHost/`.
 - **Detection**: `authDetector.ts`, `providerCredentialSources.ts`,
   `providerConnectionStatus.ts`, `providerRuntimeHealth.ts`,
@@ -790,7 +790,7 @@ Entry points live under `apps/desktop/src/main/services/ai/` and
 | File (`services/ai/tools/`) | Domain |
 |------|--------|
 | `universalTools.ts` | Mutating tools (`writeFile`, `editFile`), read and search tools, web tools, todos, ask-user. |
-| `ctoOperatorTools.ts` | CTO-only tools, registered through `createCtoRuntimeToolMap` (the `daex-cto` SDK MCP server for Claude, the `daex_cto` namespace for Codex, an HTTP MCP lease for Cursor, Droid and OpenCode). Git mutations need an explicit `laneId`. |
+| `ctoOperatorTools.ts` | CTO-only tools, registered through `createCtoRuntimeToolMap` (the `daex-cto` SDK MCP server for Claude, the `daex_cto` namespace for Codex, an HTTP MCP lease for Droid and OpenCode). Git mutations need an explicit `laneId`. |
 | `readFileRange.ts`, `globSearch.ts`, `grepSearch.ts` | Read-only file tools. |
 | `webFetch.ts`, `webSearch.ts` | Outbound web access. |
 | `systemPrompt.ts` | Base system prompt. |

@@ -383,7 +383,7 @@ the work yourself." Only the lead commits and pushes.
 
 ## Scheduling wake-ups (NEVER sleep-poll in a DAEX Work chat)
 
-**DAEX Work chat (Claude Agent SDK, Codex, Antigravity, Cursor, etc.):**
+**DAEX Work chat (Claude Agent SDK, Codex, Antigravity, etc.):**
 Never run a foreground `sleep`, `Start-Sleep`, `until ... ; do sleep N; done`,
 `gh run watch`, `gh pr checks --watch`, or `tool:sleep` loop while waiting on
 CI, review bots, or rate-limit resets — mid-turn sleeps waste wall time AND

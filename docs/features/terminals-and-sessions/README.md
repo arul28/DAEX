@@ -110,7 +110,7 @@ Renderer and iOS files: [ui-surfaces.md](./ui-surfaces.md#source-file-map).
 - **Persisted chat `running` is not UI running.** Route list/detail reads through `chatSessionProjection.ts`.
 - **Chat rows have no PTY.** Guard PTY-only calls with `isChatToolType(toolType)`.
 - **Mobile/web cannot rebuild an alt-screen TUI from a transcript tail.** `terminal_snapshot.screen` carries the serialized current screen (omitted over 256k chars; never slice CSI). While a phone or web viewer owns the size, desktop fit-resizes are remembered, not applied. Catch-up overflow never closes the socket.
-- **Resume needs a captured id for Pi and Cursor.** `defaultResumeCommandForTool("pi")` is null and Cursor never uses `--continue`, because "most recent session" can be another terminal's.
+- **Resume needs a captured id for Pi.** `defaultResumeCommandForTool("pi")` is null, because "most recent session" can be another terminal's.
 - **Provider session files are held by a descendant of the PTY.** Decide ownership with `handleIsOwnedByTrackedPty`, never `ptyPids.has(pid)`.
 - **Transcripts roll over, not truncate.** `transcriptBytesWritten` is a lifetime logical cursor; `.rollover.json` records the retained base. Range callers must honour returned offsets. A transcript may exist only as `<transcript>.gz`.
 - **Disk pressure gates only the start**: `ptyService.create` refuses a new tracked agent CLI under `exhausted` pressure (`disk_full`). See [Storage and recovery](../storage-and-recovery/README.md#disk-pressure-and-enforcement).
@@ -122,9 +122,8 @@ Renderer and iOS files: [ui-surfaces.md](./ui-surfaces.md#source-file-map).
 
 A session is a `terminal_sessions` row. Tool types
 (`TerminalToolType`, `shared/types/sessions.ts`): `shell`; tracked agent CLIs
-(`claude`, `codex`, `cursor-cli`, `droid`, `opencode`, `pi`, `muse`, `qwen`,
-`kimi`, `grok`, `copilot`, `devin`, `antigravity`); chats (`<provider>-chat`,
-except Cursor's chat, which is `cursor`); `t3-chat`, a read-only copy of a T3
+(`claude`, `codex`, `droid`, `opencode`, `pi`, `muse`, `qwen`,
+`kimi`, `grok`, `copilot`, `devin`, `antigravity`); chats (`<provider>-chat`); `t3-chat`, a read-only copy of a T3
 Code chat with no agent behind it
 ([import](../onboarding-and-settings/first-run.md#import-from-t3-code)); and `aider`, `continue`, `other`.
 
@@ -174,19 +173,18 @@ socket.
 | --- | --- | --- |
 | Claude SDK | `interactionMode` | Outside Plan |
 | Codex app-server | The accepted `turn/start` collaboration mode | Default mode, not external `config.toml` |
-| Cursor SDK | Local `currentMode` | Local Agent mode only |
 | Droid SDK | `interactionMode` | Write-capable, non-Spec permission only |
 | OpenCode SDK | Permission mode | Outside Plan and `config-toml` |
 | Pi SDK | None | POSIX non-personal sessions outside Plan, Bash allowlisted |
 | ACP Qwen, Kimi, Grok | ACP configuration | Not offered |
 | Copilot SDK | Not wired | Not offered |
-| Tracked PTY CLI | None from terminal text | Codex and OpenCode outside Plan, write-capable Droid, Pi full-auto, Cursor with an initial prompt; not Claude. `ADE_ACTIVITY_SESSION_ID` scopes reports. |
+| Tracked PTY CLI | None from terminal text | Codex and OpenCode outside Plan, write-capable Droid, Pi full-auto; not Claude. `ADE_ACTIVITY_SESSION_ID` scopes reports. |
 
 Devin and Antigravity (ACP dialects in `services/chat/acpHost/acpDialects/`)
 and Muse (`museSdkEventMapper.ts`) are not in this table yet; read their
 adapters before relying on a Plan or activity signal.
 
-Pending requests: Claude, Cursor, Droid, OpenCode through their events; Codex
+Pending requests: Claude, Droid, OpenCode through their events; Codex
 through app-server input events; Pi through approval and AskUser; ACP through
 `session/request_permission`.
 

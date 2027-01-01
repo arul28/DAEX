@@ -183,7 +183,6 @@ jobs:
           src/main/packagedRuntimeSmoke.test.ts
           src/main/services/localRuntime/localRuntimeConnectionPool.test.ts
           src/main/services/localRuntime/localRuntimeRepair.test.ts
-          src/main/services/chat/cursorSdkPool.test.ts
           src/main/services/chat/piSdkPool.test.ts
           src/main/services/adeCloud/cloudPhonePack.test.ts
           src/main/services/appControl/appControlLaunchCommand.test.ts
@@ -205,7 +204,6 @@ jobs:
           src/main/services/lanes/hotSpareFs.test.ts
           src/main/services/chat/codexApprovalContainment.test.ts
           src/main/services/chat/agentChatServiceOpenCodeRewind.test.ts
-          src/main/services/chat/cursorSdkPolicy.test.ts
           src/main/services/chat/readOnlyShellCommand.test.ts
           src/main/services/externalSessions/discoveryUtils.test.ts
           src/main/services/externalSessions/discoverProviders.test.ts

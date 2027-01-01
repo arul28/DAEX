@@ -238,12 +238,8 @@ Measured Work run `work-chat-controls-20260512-02`:
   Verify Work coverage through the WorkSidebar tabs and panels; keep exact
   drawer-button rows as fixture-needed/non-Work `AgentChatPane` fixture
   evidence if they remain in the inventory.
-- Cursor permission/mode controls and Cursor Cloud actions only appear after a
-  Cursor-backed model is selected through the real model picker. In the measured
-  run, selecting a Cursor SDK model exposed a native mode select with `Agent`,
-  `Ask`, `Plan`, and `Full auto`; the `Cursor Cloud actions` menu exposed
-  `Send to Cursor Cloud` and `Open existing cloud chat` without launching a
-  cloud session.
+- Select Grok Build in the model picker before measuring its approval menu.
+  Measure effort only when the selected model offers it.
 - `work.chat.composer.clear` is not an empty-draft affordance in the current
   Work composer. The visible `Clear` button is gated by `turnActive` alongside
   steer/stop controls, so measure it with an active-turn fixture or sandbox chat
@@ -720,11 +716,8 @@ cputime over 15 s windows, one chat streaming throughout.
   chat: GPU 46% → 9.5%, renderer 26% → 6.6%.
 - **Do not pulse an SVG element.** `ContextUsageDial` pulsed its `<circle>`
   while a turn ran; the pulse now runs on an HTML wrapper (same look).
-- **Per-pane network reads multiply in a grid.** `useCursorCloudDraftState`
-  ran in every chat pane and called Cursor's repositories endpoint (5/min per
-  account) on mount; six tiles hit the limit. It now runs only for a chat that
-  can still launch to Cursor Cloud (no output yet), and the repo list is
-  shared in flight and cached for 5 minutes.
+- **Per-pane network reads multiply in a grid.** Check that inactive panes
+  skip unnecessary requests and that panes share in-flight account reads.
 
 ### Idle re-render cascades and the brain (seventh pass)
 
@@ -1130,4 +1123,3 @@ values and their parsing. `appStore` imports the parsing and registers itself;
 then a stand-in. Components that the hosted sign-in screen draws must use
 `useAppearanceStore`, not `useAppStore`, or `appStore` (257 KB) returns to the
 signed-out download. `pinKey` is in its own file for the same reason.
-

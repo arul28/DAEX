@@ -43,7 +43,6 @@ Strict mode is **enforced only on Claude**. Every other provider is best-effort 
 |---|---|---|
 | claude | enforced | nothing MCP-wise (user rules/commands/output styles still load: they are not MCP) |
 | codex | best-effort | servers contributed by a Codex *plugin* |
-| cursor | best-effort | user-layer servers (`~/.cursor`; DAEX's own preToolUse hook lives there) |
 | droid | best-effort | tools that appear only after the first disable pass |
 | opencode | best-effort | the global OpenCode config directory (for auth) |
 | muse | best-effort | servers in `~/.config/muse` and a trusted workspace's `.mcp.json` |
@@ -251,7 +250,7 @@ thread.on("event", ({ event }) => {
 |---|---|
 | codex | Yes, from the `resource_link` items of an MCP tool result |
 | claude | Yes, for MCP tools (`mcp__…`) only |
-| cursor, droid, opencode, pi | No. The field is absent |
+| droid, opencode, pi | No. The field is absent |
 
 The field is absent when the result has no links. `@daex-dev/chat-ui` shows them on tool chips as `row.resourceLinks`. See [Chat UI](/sdk/chat-ui#tool-results).
 

@@ -67,7 +67,7 @@ isolated home.
 
 Before shipping, read the MCP caveat on
 ThreadOpenOptions.loadUserMcpServers: withholding the user's own MCP
-config is enforced only on Claude and best-effort on Codex, Cursor, Droid,
+config is enforced only on Claude and best-effort on Codex, Droid,
 Muse and OpenCode. Check `thread.mcpCapability.strictRequested === true` AND
 `.level === "enforced"` before telling your users that only their tools are
 loaded — on a delivery-only thread the level says nothing about isolation.
@@ -173,9 +173,9 @@ outright. Otherwise accepts, in this order:
   - `mcp:<server>:<tool>` — the permission-policy spelling. `*` is a valid
     tool here and is returned as-is.
   - `mcp_<daex-server>_<tool>` / `<daex-server>_<tool>` / `<daex-server>__<tool>`
-    — Antigravity, Droid, OpenCode, and Grok spellings for DAEX-owned servers
+    — Antigravity, Droid, OpenCode, and Grok Build spellings for DAEX-owned servers
     (`daex-cto`, `daex-apps`, legacy `ade-cto`).
-  - `<server>:<tool>` — Codex, Copilot, Cursor, and ACP dialects.
+  - `<server>:<tool>` — Codex, Copilot, and ACP dialects.
   - `<tool>` — a built-in. `server` is null.
 
 Never throws. Surrounding whitespace is trimmed. A name that starts with

@@ -40,7 +40,7 @@ means the OS offers no route and the surface does not exist.
 | Credential storage at rest | Degraded | DPAPI through Electron `safeStorage`. | DPAPI is user-scoped, a weaker boundary than a Keychain item. |
 | Remote runtime bootstrap from a local channel build | Blocked | A local `package:alpha` build sets `ADE_RUNTIME_RESOURCES_ALLOW_HOST_ONLY=1` and ships no Darwin/Linux sidecars. CI-built installers are unaffected. | Darwin binaries cannot be built on Windows. |
 | Windows as an SSH-bootstrap runtime target | Supported | Windows 10 22H2 and Windows 11 x64 over Windows OpenSSH Server. | Needs PowerShell 5.1+ and `tar.exe`. WSL, ARM64 and Windows Server are not targets. |
-| Windows ARM64 | Unavailable | x64 only. Cursor is also gated on ARM64. | Native and provider payloads are incomplete; `@cursor/sdk` has no `win32-arm64` package. |
+| Windows ARM64 | Unavailable | x64 only. | Native and provider payloads are incomplete. |
 | Cross-channel phone-sync launch gate | Degraded | The launch gate answers from the sync-host lock file instead of a listener scan. A brain that holds phone sync without a usable lock file is not seen at launch, so two channels can briefly both hold it. `daex serve` still runs the full scan. | The scan is a full-machine PowerShell query that would block first paint. |
 | Symlink-dependent operations | Degraded | Junctions where possible; a real symlink needs Developer Mode or an elevated shell. | Windows restricts symlink creation. |
 | Moving a project to another folder or drive | Blocked | Settings > This project has no Move button on Windows, and the move preflight refuses ("Moving a project is only available on macOS for now."). | The move uses macOS `ditto`, `df`, `diskutil` and `lsof`. |
@@ -52,8 +52,6 @@ Not downgrades, though often assumed to be:
   `<Git>\<build>\bin\git.exe` directly, not the `cmd\git.exe` launcher
   (`runGit`). A brain started from Git Bash (`MSYSTEM` set) keeps the launcher,
   so measure git costs from PowerShell or the installed app.
-- Cursor runs natively on Windows x64; onboarding installs it with
-  `irm 'https://cursor.com/install?win32=true' | iex`.
 - Reduced motion is honored (Settings > Accessibility > Visual effects >
   Animation effects).
 

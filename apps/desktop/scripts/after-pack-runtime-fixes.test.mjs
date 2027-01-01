@@ -157,7 +157,6 @@ test("build.files drops exactly the native tool packages and nothing else", () =
     "node_modules/@anthropic-ai/claude-agent-sdk/sdk.mjs",
     "node_modules/@openai/codex/bin/codex.js",
     "node_modules/@opencode/cli/package.json",
-    "node_modules/@cursor/sdk-darwin-arm64/bin/rg",
     "node_modules/cpu-features/build/Release/cpufeatures.node",
     "node_modules/node-pty/lib/index.js",
   ]) {

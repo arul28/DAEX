@@ -168,7 +168,7 @@ branch name.
   `chat.resolveBranchVars`; args parsed by `parseResolveLaneBranchVarsArgs`):
   one fast tool-less call, or with `needsTools` a read-only one-shot task with
   the provider's tools and MCP servers. It runs on the helper of the passed
-  `modelId` / `provider`, else on any signed-in Claude, Codex or Cursor
+  `modelId` / `provider`, else on any signed-in Claude or Codex
   helper, else the first other model (never a free or DAEX Free model). No
   model available is an answer with `error`, never a throw.
 

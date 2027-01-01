@@ -264,44 +264,6 @@ const codex = {
   },
 };
 
-// ------------------------------------------------------------------ Cursor
-
-const cursor = {
-  label: "Cursor (cursor-agent -p)",
-  defaultModel: "auto",
-  guard: "seatbelt",
-  armC: false,
-  runtimeKind: "cursor-sdk",
-  bin: () => process.env.ADE_EVAL_CURSOR_BIN ?? newest(path.join(toolsDir, "cursor-agent-darwin-arm64"), "cursor-agent") ?? onPath("cursor-agent"),
-  detect(bin) {
-    if (!bin) return { ok: false, reason: "cursor-agent not found" };
-    const status = spawnSync(bin, ["status"], { encoding: "utf8", timeout: 30_000, env: probeEnv() });
-    if (/not logged in/i.test(`${status.stdout}${status.stderr}`)) return { ok: false, reason: "not signed in (cursor-agent status: Not logged in)" };
-    return { ok: true };
-  },
-  build({ bin, job, sandbox, model }) {
-    // Cursor takes ADE's text in the user turn (no system prompt without
-    // account access), as ADE's Cursor SDK path does.
-    const text = `${fs.readFileSync(sandbox.promptFile, "utf8")}\n\n---\n\n${job.userPrompt}`;
-    return {
-      cmd: bin,
-      argv: ["-p", "--output-format", "stream-json", "--model", model, "--force", "--trust", "--sandbox", "disabled", "--workspace", sandbox.repo, text],
-    };
-  },
-  parse(stdout) {
-    const calls = [];
-    let reply = "";
-    for (const event of jsonLines(stdout)) {
-      if (event.type === "tool_call" && event.subtype === "started") {
-        const shell = event.tool_call?.shellToolCall?.args?.command;
-        calls.push(shell != null ? String(shell) : `tool:${Object.keys(event.tool_call ?? {})[0] ?? "?"}`);
-      }
-      if (event.type === "result") reply = String(event.result ?? "");
-    }
-    return { calls, reply, usage: emptyUsage("parser unverified: Cursor was not signed in when this was written") };
-  },
-};
-
 // ------------------------------------------------------------------ Droid
 
 const droid = {
@@ -606,4 +568,4 @@ const qwen = {
   },
 };
 
-export const PROVIDERS = { claude, codex, cursor, droid, copilot, opencode, pi, qwen };
+export const PROVIDERS = { claude, codex, droid, copilot, opencode, pi, qwen };

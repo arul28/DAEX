@@ -81,7 +81,7 @@ Personal (no-project) chats stay on their machine. Proof (screenshots, recording
 | Lane share | Limited access to one lane for another DAEX account, enforced by the machine that holds the lane. | [lanes/lane-sharing.md](./features/lanes/lane-sharing.md) |
 | Stack | GitHub pull requests that target each other's branches. | [pull-requests](./features/pull-requests/README.md) |
 | Work session | A tracked chat, agent CLI, shell or PTY session. Its lifecycle tells apart working, "your move", "Needs you", failed, ended and settled; settled sessions stay openable. | [terminals-and-sessions](./features/terminals-and-sessions/README.md) |
-| Agent chat | A structured chat with any of the 13 providers that calls DAEX tools, streams events and attaches to a lane. | [chat](./features/chat/README.md) |
+| Agent chat | A structured chat with any of the 12 providers that calls DAEX tools, streams events and attaches to a lane. | [chat](./features/chat/README.md) |
 | Personal chat | An agent chat with `surface: "personal"`: owned by the machine, with no project, lane, Git or PR. | [personal-chats](./features/personal-chats/README.md) |
 | CTO | The persistent project-level agent with durable memory. | [cto](./features/cto/README.md) |
 | Scout | A helper the person keeps on the account: a name, an animal face, one home computer (theirs or DAEX Cloud), an optional project and one long chat with its own memory. Each project's CTO is one. | [bots](./features/bots/README.md) |

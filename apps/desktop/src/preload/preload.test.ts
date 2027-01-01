@@ -264,7 +264,7 @@ describe("preload Apple device input routing", () => {
 
   it("does not fall back chat create when local runtime callAction times out", async () => {
     const binding = LOCAL_BINDING;
-    const created = { id: "chat-1", laneId: "lane-1", provider: "cursor", model: "composer-2.5-fast", modelId: "cursor/composer-2.5-fast" };
+    const created = { id: "chat-1", laneId: "lane-1", provider: "grok", model: "grok-4.7", modelId: "grok/grok-4.7" };
     const invoke = vi.fn(async (channel: string, arg?: unknown) => {
       if (channel === IPC.appGetWindowSession) {
         return { windowId: 1, project: { rootPath: "/repo", displayName: "Project" }, binding };
@@ -283,9 +283,9 @@ describe("preload Apple device input routing", () => {
     const { bridge } = await mountPreloadBridge(invoke);
     await expect(bridge.agentChat.create({
       laneId: "lane-1",
-      provider: "cursor",
-      model: "composer-2.5-fast",
-      modelId: "cursor/composer-2.5-fast",
+      provider: "grok",
+      model: "grok-4.7",
+      modelId: "grok/grok-4.7",
     })).rejects.toThrow(/timed out after 30000ms/);
 
     expect(invoke).toHaveBeenCalledWith(IPC.localRuntimeCallAction, {
@@ -298,7 +298,7 @@ describe("preload Apple device input routing", () => {
     });
     expect(invoke).not.toHaveBeenCalledWith(IPC.agentChatCreate, expect.objectContaining({
       laneId: "lane-1",
-      provider: "cursor",
+      provider: "grok",
     }));
   });
 
