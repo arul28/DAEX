@@ -1,0 +1,1 @@
+import{Znt as e}from"./demo-shared-CWrtveya.js";export{e as AccountPage,e as default};

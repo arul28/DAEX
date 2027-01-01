@@ -1,0 +1,2 @@
+import{G2t as e,W2t as t,Y0t as n,c1t as r,o0t as i}from"./demo-shared-CWrtveya.js";var a={parse:t(async t=>{let n=await r(`info`,t);e.debug(n)},`parse`)},o={version:`11.15.0`},s={parser:a,db:{getVersion:t(()=>o.version,`getVersion`)},renderer:{draw:t((t,r,a)=>{e.debug(`rendering info diagram
+`+t);let o=i(r);n(o,100,400,!0),o.append(`g`).append(`text`).attr(`x`,100).attr(`y`,40).attr(`class`,`version`).attr(`font-size`,32).style(`text-anchor`,`middle`).text(`v${a}`)},`draw`)}};export{s as diagram};

@@ -1,1 +1,0 @@
-import{KB as e}from"./demo-shared-Bh-_YxhG.js";export{e as MermaidDiagram};

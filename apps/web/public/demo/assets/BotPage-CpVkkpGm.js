@@ -1,0 +1,1 @@
+import{t as e}from"./BotPage-CBDiYVBn.js";export{e as BotPage};
