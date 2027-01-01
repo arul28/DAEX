@@ -26628,7 +26628,8 @@ function AgentChatPaneContent({
         if (selectedSessionId !== renderSelectedSessionIdRef.current || modelId !== composerModelIdRef.current) return null;
         if (!isAccountReadCurrent(retryAccount) || cloudAccountNow()?.freeModels?.consent !== "granted") return "Free Models access changed. Review it and retry.";
       }
-      if (deferred.modelChanged || deferred.fastModeChanged) {
+      const retryNeedsUpdate = deferred.modelChanged || deferred.fastModeChanged || deferred.copilotContextTierChanged;
+      if (retryNeedsUpdate) {
         try {
           if (payerBlockRef.current) return payerBlockRef.current;
           confirmedSend = await withChatPin(retryPin, (chatPin) => applyDeferredUpdate(chatPin, {
@@ -26644,7 +26645,7 @@ function AgentChatPaneContent({
         retirePickedEffort(effortPick);
       }
       const retireRetryPick = () => {
-        if (sessionRoutePickRef.current !== retryPick || !(deferred.modelChanged || deferred.fastModeChanged)) return;
+        if (sessionRoutePickRef.current !== retryPick || !retryNeedsUpdate) return;
         if (deferredComposerSessionIdRef.current === selectedSessionId) deferredComposerSessionIdRef.current = null;
         setSessionRoutePick(current => current === retryPick ? null : current);
       };
