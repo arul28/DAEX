@@ -88,7 +88,7 @@ import { LAUNCH_AGENT_STAGE, launchComputerInUse, type LaunchComputerRow } from 
 import { MAC_DELETE_FAILED_CODE, MAC_DELETE_WAIT_SENTENCES, MAC_START_CLAIM_MS, MAC_START_HELD, isMacRow, macStoppedForDelete, markMacDeleteAfterSave, type MacDeleteAfterSave } from "./macProvider";
 import { oweDelete } from "./owedDeletes";
 import { isMeteredStatus, isRestingStatus } from "./plans";
-import { CloudProviderError, TRY_AGAIN_CODE, type CloudEvent, type CloudProvider } from "./provider";
+import { CloudProviderError, isGoneError, TRY_AGAIN_CODE, type CloudEvent, type CloudProvider } from "./provider";
 import { timerIdleSql } from "./timerIdle";
 
 export const WORK_CHANGED_CODE = "work_changed";
@@ -194,10 +194,16 @@ async function unusedLaunch(env: CloudEnv, computer: ComputerRow): Promise<boole
 }
 
 /** Its starts and sleeps as the provider knows them, from the rest on; null when they can't be read. */
-async function readEvents(provider: Pick<CloudProvider, "instanceEvents">, computer: ComputerRow): Promise<CloudEvent[] | null> {
+async function readEvents(
+  provider: Pick<CloudProvider, "instanceEvents">,
+  computer: ComputerRow,
+  options?: { allowGone?: boolean },
+): Promise<CloudEvent[] | null> {
   try {
     return await provider.instanceEvents(computer.instance_id, computer.backup_rest_at ?? undefined);
   } catch (error) {
+    // An owed delete may already be gone at the provider (whose event history goes with the instance).
+    if (options?.allowGone && isGoneError(error)) return null;
     reportCloudFailure("cloud.delete_events_read_failed", { instanceId: computer.instance_id, code: error instanceof CloudProviderError ? error.code : "unknown" });
     return null;
   }
@@ -407,7 +413,7 @@ async function passDeleteGate(env: CloudEnv, provider: CloudProvider, computer: 
 export async function passOwedDelete(env: CloudEnv, provider: Pick<CloudProvider, "instanceEvents">, computer: ComputerRow): Promise<DeletePass | null> {
   const marked = await env.DB.prepare("select 1 from cloud_computers where instance_id = ? and deleted_at is null and mac_delete_after_save_at is not null and mac_delete_after_save_at = ?")
     .bind(computer.instance_id, computer.mac_delete_after_save_at ?? null).first();
-  return marked ? makePass(computer, null, "owed", await readEvents(provider, computer)) : null;
+  return marked ? makePass(computer, null, "owed", await readEvents(provider, computer, { allowGone: true })) : null;
 }
 
 /** The provider said no: the computer is there as it was. Anything else (a time-out, no answer, a 5xx) may have deleted it. */
