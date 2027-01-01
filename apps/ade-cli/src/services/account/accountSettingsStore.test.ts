@@ -1035,8 +1035,10 @@ describe("account settings store", () => {
     await expect(coldStore.sync()).resolves.toBe("ready");
     expect(relay.putAccountSettings.mock.calls[0]?.[0]?.[0]).not.toHaveProperty("ifRevision");
 
-    // Lost acknowledgment on OFF -> ON -> OFF: server commits ON then drops the response while OFF supersedes it.
-    // The retry must preserve the newer OFF edit AND any unrelated remote exclusion.
+    // Lost acknowledgment (both post-failure OFF AND repeated lost acks with an exclusion):
+    // 1) Server starts OFF, user saves ON, upload commits ON then drops ack -> sync fails.
+    // 2) User saves OFF AFTER sync fails -> retry also drops ack while user adds an exclusion.
+    // 3) Next sync resolves conflict against committed ON + unrelated remote exclusion and preserves OFF + BOTH exclusions.
     fs.rmSync(store.cachePathForTests(), { force: true });
     const lostAckStore = makeStore();
     const r0 = "2026-12-03T12:10:00.000Z";
@@ -1049,17 +1051,23 @@ describe("account settings store", () => {
     });
     await lostAckStore.sync();
 
+    // Sync #1: ON upload commits on server, drops response (no superseding edit yet).
     lostAckStore.set("all", "providerLogins.cloud", { v: 1, enabled: true, inUse: {}, off: [] });
     relay.putAccountSettings.mockClear();
+    relay.putAccountSettings.mockRejectedValueOnce(new Error("socket hang up 1"));
+    relay.getAccountSettings.mockResolvedValueOnce({ settings: [], cursor: r0, truncated: false });
+    await expect(lostAckStore.sync()).resolves.toBe("failed");
+
+    // User flips back to OFF AFTER Sync #1 failed; Sync #2 also drops response while user adds an exclusion.
+    lostAckStore.set("all", "providerLogins.cloud", { v: 1, enabled: false, inUse: {}, off: [] });
     relay.putAccountSettings.mockImplementationOnce(async () => {
-      // User flips back to OFF while the ON upload is in flight; relay commits ON then drops the response.
-      lostAckStore.set("all", "providerLogins.cloud", { v: 1, enabled: false, inUse: {}, off: [] });
-      throw new Error("socket hang up");
+      lostAckStore.set("all", "providerLogins.cloud", { v: 1, enabled: false, inUse: {}, off: ["local/excl"] });
+      throw new Error("socket hang up 2");
     });
     relay.getAccountSettings.mockResolvedValueOnce({ settings: [], cursor: r0, truncated: false });
     await expect(lostAckStore.sync()).resolves.toBe("failed");
 
-    // Next sync retries OFF against rev0; relay returns stale with committed ON + an unrelated remote exclusion.
+    // Sync #3 retries against rev0; relay returns stale with committed ON + an unrelated remote exclusion.
     const committedOnWithRemoteOff = record(
       "all",
       "providerLogins.cloud",
@@ -1071,18 +1079,18 @@ describe("account settings store", () => {
       .mockResolvedValueOnce({ updatedAt: r2, results: [{ status: "written", updatedAt: r2 }] });
     relay.getAccountSettings.mockResolvedValueOnce({ settings: [], cursor: r2, truncated: false });
     await expect(lostAckStore.sync()).resolves.toBe("ready");
-    expect(relay.putAccountSettings).toHaveBeenCalledTimes(3);
-    expect(relay.putAccountSettings.mock.calls[2]?.[0]?.[0]).toMatchObject({
+    expect(relay.putAccountSettings).toHaveBeenCalledTimes(4);
+    expect(relay.putAccountSettings.mock.calls[3]?.[0]?.[0]).toMatchObject({
       scope: "all",
       key: "providerLogins.cloud",
       ifRevision: r1,
-      value: { v: 1, enabled: false, inUse: {}, off: ["remote/excl"] },
+      value: { v: 1, enabled: false, inUse: {}, off: ["local/excl", "remote/excl"] },
     });
     expect(lostAckStore.get("all", "providerLogins.cloud")).toEqual({
       v: 1,
       enabled: false,
       inUse: {},
-      off: ["remote/excl"],
+      off: ["local/excl", "remote/excl"],
     });
   });
 });

@@ -105,6 +105,180 @@ function turnedOnTime(entry: unknown): number | null {
 }
 
 /**
+ * Explicit local field changes made to `providerLogins.cloud`, composable across
+ * sequential edits and repeated lost acknowledgments until an authoritative
+ * server revision confirms them.
+ */
+export type CloudSettingDelta = {
+  enabled?: boolean;
+  offAdd?: string[];
+  offRemove?: string[];
+  inUse?: Record<string, string | null>;
+  claudePassMachinesAdd?: Record<string, string[]>;
+  claudePassMachinesRemove?: Record<string, string[]>;
+  turnedOn?: Record<string, Record<string, unknown | null>>;
+  extra?: Record<string, unknown>;
+  extraRemove?: string[];
+};
+
+/** Compose the explicit field changes from `prevRaw -> nextRaw` onto `existing`. */
+export function composeCloudSettingDelta(
+  existing: CloudSettingDelta | undefined,
+  prevRaw: unknown,
+  nextRaw: unknown,
+): CloudSettingDelta {
+  const prevRec = isRecord(prevRaw) ? prevRaw : {};
+  const nextRec = isRecord(nextRaw) ? nextRaw : {};
+  const prev = readCloudSetting(prevRaw);
+  const next = readCloudSetting(nextRaw);
+
+  const delta: CloudSettingDelta = {};
+
+  const enabled = next.enabled !== prev.enabled ? next.enabled : existing?.enabled;
+  if (enabled !== undefined) delta.enabled = enabled;
+
+  const offAdd = new Set(existing?.offAdd ?? []);
+  const offRemove = new Set(existing?.offRemove ?? []);
+  const prevOff = new Set(prev.off);
+  const nextOff = new Set(next.off);
+  for (const key of nextOff) if (!prevOff.has(key)) { offAdd.add(key); offRemove.delete(key); }
+  for (const key of prevOff) if (!nextOff.has(key)) { offRemove.add(key); offAdd.delete(key); }
+  if (offAdd.size > 0) delta.offAdd = [...offAdd].sort();
+  if (offRemove.size > 0) delta.offRemove = [...offRemove].sort();
+
+  const inUse: Record<string, string | null> = { ...(existing?.inUse ?? {}) };
+  for (const place of new Set([...Object.keys(prev.inUse), ...Object.keys(next.inUse)])) {
+    if (next.inUse[place] !== prev.inUse[place]) {
+      inUse[place] = place in next.inUse ? next.inUse[place]! : null;
+    }
+  }
+  if (Object.keys(inUse).length > 0) delta.inUse = inUse;
+
+  const passAdd: Record<string, string[]> = {};
+  const passRemove: Record<string, string[]> = {};
+  for (const machineKey of new Set([
+    ...Object.keys(existing?.claudePassMachinesAdd ?? {}),
+    ...Object.keys(existing?.claudePassMachinesRemove ?? {}),
+    ...Object.keys(prev.claudePassMachines),
+    ...Object.keys(next.claudePassMachines),
+  ])) {
+    const added = new Set(existing?.claudePassMachinesAdd?.[machineKey] ?? []);
+    const removed = new Set(existing?.claudePassMachinesRemove?.[machineKey] ?? []);
+    const prevSet = new Set(prev.claudePassMachines[machineKey] ?? []);
+    const nextSet = new Set(next.claudePassMachines[machineKey] ?? []);
+    for (const key of nextSet) if (!prevSet.has(key)) { added.add(key); removed.delete(key); }
+    for (const key of prevSet) if (!nextSet.has(key)) { removed.add(key); added.delete(key); }
+    if (added.size > 0) passAdd[machineKey] = [...added].sort();
+    if (removed.size > 0) passRemove[machineKey] = [...removed].sort();
+  }
+  if (Object.keys(passAdd).length > 0) delta.claudePassMachinesAdd = passAdd;
+  if (Object.keys(passRemove).length > 0) delta.claudePassMachinesRemove = passRemove;
+
+  const prevTurned = readTurnedOnMap(prevRaw);
+  const nextTurned = readTurnedOnMap(nextRaw);
+  const turnedOn: Record<string, Record<string, unknown | null>> = {};
+  for (const machineKey of new Set([
+    ...Object.keys(existing?.turnedOn ?? {}),
+    ...Object.keys(prevTurned),
+    ...Object.keys(nextTurned),
+  ])) {
+    const entries: Record<string, unknown | null> = { ...(existing?.turnedOn?.[machineKey] ?? {}) };
+    const pPlaces = prevTurned[machineKey] ?? {};
+    const nPlaces = nextTurned[machineKey] ?? {};
+    for (const place of new Set([...Object.keys(pPlaces), ...Object.keys(nPlaces)])) {
+      if (JSON.stringify(nPlaces[place]) !== JSON.stringify(pPlaces[place])) {
+        entries[place] = place in nPlaces ? nPlaces[place]! : null;
+      }
+    }
+    if (Object.keys(entries).length > 0) turnedOn[machineKey] = entries;
+  }
+  if (Object.keys(turnedOn).length > 0) delta.turnedOn = turnedOn;
+
+  const extra: Record<string, unknown> = { ...(existing?.extra ?? {}) };
+  const extraRemove = new Set(existing?.extraRemove ?? []);
+  for (const key of new Set([...Object.keys(prevRec), ...Object.keys(nextRec)])) {
+    if (KNOWN_CLOUD_SETTING_FIELDS.has(key)) continue;
+    if (JSON.stringify(nextRec[key]) !== JSON.stringify(prevRec[key])) {
+      if (key in nextRec) { extra[key] = nextRec[key]; extraRemove.delete(key); }
+      else { delete extra[key]; extraRemove.add(key); }
+    }
+  }
+  if (Object.keys(extra).length > 0) delta.extra = extra;
+  if (extraRemove.size > 0) delta.extraRemove = [...extraRemove].sort();
+
+  return delta;
+}
+
+/** Apply an explicit `CloudSettingDelta` onto `remoteRaw` without clobbering unrelated remote fields. */
+export function applyCloudSettingDelta(
+  remoteRaw: unknown,
+  delta: CloudSettingDelta,
+): Record<string, unknown> {
+  const remoteRec = isRecord(remoteRaw) ? remoteRaw : {};
+  const remote = readCloudSetting(remoteRaw);
+  const merged: Record<string, unknown> = { ...remoteRec };
+
+  if (delta.extraRemove) for (const key of delta.extraRemove) delete merged[key];
+  if (delta.extra) for (const [key, value] of Object.entries(delta.extra)) merged[key] = value;
+
+  merged.v = typeof remoteRec.v === "number" ? remoteRec.v : 1;
+  merged.enabled = delta.enabled !== undefined ? delta.enabled : remote.enabled;
+
+  const nextOff = new Set(remote.off);
+  for (const key of delta.offRemove ?? []) nextOff.delete(key);
+  for (const key of delta.offAdd ?? []) nextOff.add(key);
+  merged.off = [...nextOff].sort();
+
+  const nextInUse: Record<string, string> = { ...remote.inUse };
+  for (const [place, value] of Object.entries(delta.inUse ?? {})) {
+    if (value === null) delete nextInUse[place];
+    else nextInUse[place] = value;
+  }
+  for (const [place, key] of Object.entries(nextInUse)) {
+    if (key !== "key" && nextOff.has(key)) delete nextInUse[place];
+  }
+  merged.inUse = nextInUse;
+
+  const nextMachines: Record<string, string[]> = {};
+  for (const machineKey of new Set([
+    ...Object.keys(remote.claudePassMachines),
+    ...Object.keys(delta.claudePassMachinesAdd ?? {}),
+    ...Object.keys(delta.claudePassMachinesRemove ?? {}),
+  ])) {
+    const mergedSet = new Set(remote.claudePassMachines[machineKey] ?? []);
+    for (const key of delta.claudePassMachinesRemove?.[machineKey] ?? []) mergedSet.delete(key);
+    for (const key of delta.claudePassMachinesAdd?.[machineKey] ?? []) mergedSet.add(key);
+    if (mergedSet.size > 0) nextMachines[machineKey] = [...mergedSet].sort();
+  }
+  if (Object.keys(nextMachines).length > 0) merged.claudePassMachines = nextMachines;
+  else delete merged.claudePassMachines;
+
+  const remoteTurned = readTurnedOnMap(remoteRaw);
+  const nextTurned: Record<string, Record<string, unknown>> = {};
+  for (const machineKey of new Set([
+    ...Object.keys(remoteTurned),
+    ...Object.keys(delta.turnedOn ?? {}),
+  ])) {
+    const mergedPlaces: Record<string, unknown> = { ...(remoteTurned[machineKey] ?? {}) };
+    for (const [place, value] of Object.entries(delta.turnedOn?.[machineKey] ?? {})) {
+      if (value === null) {
+        delete mergedPlaces[place];
+        continue;
+      }
+      const localAt = turnedOnTime(value);
+      const remoteAt = turnedOnTime(mergedPlaces[place]);
+      if (remoteAt !== null && (localAt === null || remoteAt > localAt)) continue;
+      mergedPlaces[place] = value;
+    }
+    if (Object.keys(mergedPlaces).length > 0) nextTurned[machineKey] = mergedPlaces;
+  }
+  if (Object.keys(nextTurned).length > 0) merged.turnedOn = nextTurned;
+  else delete merged.turnedOn;
+
+  return merged;
+}
+
+/**
  * Three-way merge for `providerLogins.cloud` when two devices edit concurrently.
  * Computes the local delta against `baseRaw` and applies it onto `remoteRaw` so
  * independent edits to `enabled`, `off` exclusions, `inUse` picks,
@@ -115,97 +289,7 @@ export function mergeCloudSetting(
   localRaw: unknown,
   remoteRaw: unknown,
 ): Record<string, unknown> {
-  const baseRec = isRecord(baseRaw) ? baseRaw : {};
-  const localRec = isRecord(localRaw) ? localRaw : {};
-  const remoteRec = isRecord(remoteRaw) ? remoteRaw : {};
-  const base = readCloudSetting(baseRaw);
-  const local = readCloudSetting(localRaw);
-  const remote = readCloudSetting(remoteRaw);
-
-  const merged: Record<string, unknown> = { ...remoteRec };
-
-  // Preserve unknown future fields added or changed locally without dropping remote ones.
-  for (const key of new Set([...Object.keys(baseRec), ...Object.keys(localRec)])) {
-    if (KNOWN_CLOUD_SETTING_FIELDS.has(key)) continue;
-    if (JSON.stringify(localRec[key]) !== JSON.stringify(baseRec[key])) {
-      if (key in localRec) merged[key] = localRec[key];
-      else delete merged[key];
-    }
-  }
-
-  merged.v = typeof remoteRec.v === "number" ? remoteRec.v : typeof localRec.v === "number" ? localRec.v : 1;
-  merged.enabled = local.enabled !== base.enabled ? local.enabled : remote.enabled;
-
-  // `off` exclusions: set-delta merge so concurrent exclusions from two devices both survive.
-  const baseOff = new Set(base.off);
-  const localOff = new Set(local.off);
-  const nextOff = new Set(remote.off);
-  for (const key of localOff) if (!baseOff.has(key)) nextOff.add(key);
-  for (const key of baseOff) if (!localOff.has(key)) nextOff.delete(key);
-  merged.off = [...nextOff].sort();
-
-  // `inUse` picks: per-place delta merge, ensuring excluded keys never stay picked.
-  const nextInUse: Record<string, string> = { ...remote.inUse };
-  for (const place of new Set([...Object.keys(base.inUse), ...Object.keys(local.inUse)])) {
-    if (local.inUse[place] !== base.inUse[place]) {
-      if (place in local.inUse) nextInUse[place] = local.inUse[place]!;
-      else delete nextInUse[place];
-    }
-  }
-  for (const [place, key] of Object.entries(nextInUse)) {
-    if (key !== "key" && nextOff.has(key)) delete nextInUse[place];
-  }
-  merged.inUse = nextInUse;
-
-  // `claudePassMachines`: per-machine set-delta merge.
-  const nextMachines: Record<string, string[]> = {};
-  for (const machineKey of new Set([
-    ...Object.keys(base.claudePassMachines),
-    ...Object.keys(local.claudePassMachines),
-    ...Object.keys(remote.claudePassMachines),
-  ])) {
-    const baseSet = new Set(base.claudePassMachines[machineKey] ?? []);
-    const localSet = new Set(local.claudePassMachines[machineKey] ?? []);
-    const mergedSet = new Set(remote.claudePassMachines[machineKey] ?? []);
-    for (const key of localSet) if (!baseSet.has(key)) mergedSet.add(key);
-    for (const key of baseSet) if (!localSet.has(key)) mergedSet.delete(key);
-    if (mergedSet.size > 0) nextMachines[machineKey] = [...mergedSet].sort();
-  }
-  if (Object.keys(nextMachines).length > 0) merged.claudePassMachines = nextMachines;
-  else delete merged.claudePassMachines;
-
-  // `turnedOn`: per-(machineKey, place) merge, preserving concurrent computers.
-  const baseTurned = readTurnedOnMap(baseRaw);
-  const localTurned = readTurnedOnMap(localRaw);
-  const remoteTurned = readTurnedOnMap(remoteRaw);
-  const nextTurned: Record<string, Record<string, unknown>> = {};
-  for (const machineKey of new Set([
-    ...Object.keys(baseTurned),
-    ...Object.keys(localTurned),
-    ...Object.keys(remoteTurned),
-  ])) {
-    const bPlaces = baseTurned[machineKey] ?? {};
-    const lPlaces = localTurned[machineKey] ?? {};
-    const rPlaces = remoteTurned[machineKey] ?? {};
-    const mergedPlaces: Record<string, unknown> = { ...rPlaces };
-    for (const place of new Set([...Object.keys(bPlaces), ...Object.keys(lPlaces)])) {
-      if (JSON.stringify(lPlaces[place]) === JSON.stringify(bPlaces[place])) continue;
-      if (!(place in lPlaces)) {
-        if (JSON.stringify(rPlaces[place]) === JSON.stringify(bPlaces[place])) delete mergedPlaces[place];
-        continue;
-      }
-      const remoteChanged = JSON.stringify(rPlaces[place]) !== JSON.stringify(bPlaces[place]);
-      const localAt = turnedOnTime(lPlaces[place]);
-      const remoteAt = turnedOnTime(rPlaces[place]);
-      if (remoteChanged && remoteAt !== null && (localAt === null || remoteAt > localAt)) continue;
-      mergedPlaces[place] = lPlaces[place];
-    }
-    if (Object.keys(mergedPlaces).length > 0) nextTurned[machineKey] = mergedPlaces;
-  }
-  if (Object.keys(nextTurned).length > 0) merged.turnedOn = nextTurned;
-  else delete merged.turnedOn;
-
-  return merged;
+  return applyCloudSettingDelta(remoteRaw, composeCloudSettingDelta(undefined, baseRaw, localRaw));
 }
 
 const MAX_CLOUD_SHARING_CAS_ATTEMPTS = 5;

@@ -28,7 +28,9 @@ import type {
 import { ACCOUNT_SCOPE_ALL } from "../../../../desktop/src/shared/accountSettingsScope";
 import {
   PROVIDER_LOGINS_CLOUD_SETTING,
-  mergeCloudSetting,
+  applyCloudSettingDelta,
+  composeCloudSettingDelta,
+  type CloudSettingDelta,
 } from "../../../../desktop/src/shared/providerLoginsCloudSetting";
 import {
   ACCOUNT_SETTINGS_REVISION_ABSENT,
@@ -103,8 +105,8 @@ type PendingWrite = {
   parked?: { reason: string; at: string };
 } & LastOnAccount;
 
-/** For a setting that joins (`LANE_TEMPLATES_KEY`, `PROVIDER_LOGINS_CLOUD_SETTING`): what the account held last, and its stamp (`baseAbsent: true` when confirmed absent). Absent when unknown (cold cache or pre-upgrade queue). `uncertainBase` holds a prior in-flight value whose acknowledgment was lost before a superseding local edit. */
-type LastOnAccount = { base?: unknown; baseAt?: string; baseAbsent?: true; uncertainBase?: unknown; times?: LaneTemplateTimes };
+/** For a setting that joins (`LANE_TEMPLATES_KEY`, `PROVIDER_LOGINS_CLOUD_SETTING`): what the account held last, and its stamp (`baseAbsent: true` when confirmed absent). Absent when unknown (cold cache or pre-upgrade queue). `cloudDelta` holds composed explicit local field changes across sequential edits and lost acknowledgments. */
+type LastOnAccount = { base?: unknown; baseAt?: string; baseAbsent?: true; cloudDelta?: CloudSettingDelta; times?: LaneTemplateTimes };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -166,7 +168,7 @@ function decodePendingWrite(value: unknown): PendingWrite | null {
     seq: value.seq,
     ...(typeof value.baseAt === "string" ? { base: rowValue(key, value.base).value, baseAt: value.baseAt } : {}),
     ...(value.baseAbsent === true ? { baseAbsent: true as const } : {}),
-    ...("uncertainBase" in value && value.uncertainBase !== undefined ? { uncertainBase: value.uncertainBase } : {}),
+    ...(isRecord(value.cloudDelta) ? { cloudDelta: value.cloudDelta as CloudSettingDelta } : {}),
     ...(isRecord(value.times) ? { times: value.times as LaneTemplateTimes } : {}),
   };
 }
@@ -226,9 +228,9 @@ export function createAccountSettingsStore(args: {
   ): LastOnAccount => {
     const queued = current.pending.find((entry) => entry.scope === scope && entry.key === key);
     if (queued) {
-      const uncertain = queued.uncertainBase !== undefined ? { uncertainBase: queued.uncertainBase } : {};
-      if (queued.baseAt) return { base: queued.base, baseAt: queued.baseAt, ...uncertain };
-      return queued.baseAbsent ? { baseAbsent: true, ...uncertain } : uncertain;
+      const delta = queued.cloudDelta ? { cloudDelta: queued.cloudDelta } : {};
+      if (queued.baseAt) return { base: queued.base, baseAt: queued.baseAt, ...delta };
+      return queued.baseAbsent ? { baseAbsent: true, ...delta } : delta;
     }
     const row = current.rows[cacheKey(scope, key)];
     // A value over the cap never reached the account.
@@ -325,22 +327,31 @@ export function createAccountSettingsStore(args: {
     abandoned: () => boolean,
   ): Promise<AccountPutAnswer<AccountSettingRecord> | null> => {
     const owner = cache.readCache().accountUserId;
-    let { value, changedAt, uncertainBase } = entry;
+    let { value, changedAt } = entry;
+    const delta = entry.cloudDelta ?? composeCloudSettingDelta(undefined, entry.base, entry.value);
     let last: LastOnAccount = entry.baseAt
       ? { base: entry.base, baseAt: entry.baseAt }
       : entry.baseAbsent
         ? { baseAbsent: true }
         : {};
-    const goOnFrom = (next: unknown, on: LastOnAccount, clearUncertain = false): void => {
+    const goOnFrom = (next: unknown, on: LastOnAccount, committed = false): void => {
       const live = cache.readCache();
       const queued = live.pending.find((other) => !other.deleted && other.scope === entry.scope && other.key === entry.key);
       const row = live.rows[cacheKey(entry.scope, entry.key)];
       if (live.accountUserId === owner && queued && row) {
         if (!isDeepStrictEqual(next, value)) {
-          if (queued.seq === entry.seq) Object.assign(queued, { value: next, changedAt });
-          else queued.value = mergeCloudSetting(value, queued.value, next);
+          if (queued.seq === entry.seq) {
+            Object.assign(queued, { value: next, changedAt });
+          } else {
+            const supersedingDelta = composeCloudSettingDelta(undefined, value, queued.value);
+            queued.value = applyCloudSettingDelta(next, supersedingDelta);
+            if (committed) queued.cloudDelta = supersedingDelta;
+          }
           row.value = queued.value;
           joined();
+        } else if (committed && queued.seq !== entry.seq) {
+          // `value` committed cleanly on the server: only edits made after it remain uncommitted.
+          queued.cloudDelta = composeCloudSettingDelta(undefined, value, queued.value);
         }
         if (on.baseAt) {
           queued.base = on.base;
@@ -355,11 +366,9 @@ export function createAccountSettingsStore(args: {
           delete queued.baseAt;
           delete queued.baseAbsent;
         }
-        if (clearUncertain) delete queued.uncertainBase;
       }
       value = next;
       last = on;
-      if (clearUncertain) uncertainBase = undefined;
     };
     for (let round = 0; round < MAX_JOINS_PER_UPLOAD; round += 1) {
       if (abandoned()) return null;
@@ -387,14 +396,11 @@ export function createAccountSettingsStore(args: {
       }
       const theirs = result.current;
       const remoteValue = theirs && !theirs.deleted ? theirs.value : undefined;
-      let merged = mergeCloudSetting(last.base, value, remoteValue);
-      // If a prior upload's ack was lost before this superseding local edit,
-      // replay the explicit field delta (uncertainBase -> value) over the merged
-      // conflict row so a toggle back to the original value (e.g. OFF->ON->OFF)
-      // is never dropped when the server committed the unacknowledged upload.
-      if (uncertainBase !== undefined) {
-        merged = mergeCloudSetting(uncertainBase, value, merged);
-      }
+      // Replay the composed explicit local field intent (`delta`) over the
+      // authoritative server row so sequential edits and repeated lost
+      // acknowledgments (e.g. OFF -> ON (lost ack) -> OFF -> add exclusion)
+      // preserve every local intent without overwriting unrelated remote fields.
+      const merged = applyCloudSettingDelta(remoteValue, delta);
       const nextLast: LastOnAccount = theirs && !theirs.deleted
         ? { base: theirs.value, baseAt: theirs.updatedAt }
         : { baseAbsent: true };
@@ -402,9 +408,10 @@ export function createAccountSettingsStore(args: {
         const theirsAt = theirs.changedAt ?? theirs.updatedAt;
         if (Date.parse(theirsAt) >= Date.parse(changedAt)) changedAt = theirsAt;
       }
-      goOnFrom(merged, nextLast, true);
-      if (theirs && !theirs.deleted && isDeepStrictEqual(value, theirs.value)) {
-        return { updatedAt: theirs.updatedAt, results: [{ status: "written" }] };
+      const alreadyMatches = Boolean(theirs && !theirs.deleted && isDeepStrictEqual(merged, theirs.value));
+      goOnFrom(merged, nextLast, alreadyMatches);
+      if (alreadyMatches) {
+        return { updatedAt: theirs!.updatedAt, results: [{ status: "written" }] };
       }
     }
     throw new Error("Another computer keeps changing Cloud sign-in settings.");
@@ -440,14 +447,6 @@ export function createAccountSettingsStore(args: {
     joinsNewerRow: (entry) => entry.key === LANE_TEMPLATES_KEY,
     pendingMatches: (existing, write) =>
       existing.scope === write.scope && existing.key === write.key,
-    noteUncertainInFlight: (pending, inFlight) => (
-      isCloudSharingSetting(pending.scope, pending.key)
-      && pending.seq !== inFlight.seq
-      && !pending.deleted
-      && !inFlight.deleted
-        ? { ...pending, uncertainBase: inFlight.value }
-        : pending
-    ),
     pendingKey: (entry) => cacheKey(entry.scope, entry.key),
     remoteKey: (row) => cacheKey(row.scope, row.key),
     decodeRow: decodeCachedSetting,
@@ -641,13 +640,21 @@ export function createAccountSettingsStore(args: {
       return changeSetting(scope, key, options, (current, queue) => {
         const before = current.rows[composite];
         const changedAt = new Date(now()).toISOString();
+        const cloudBase = isCloudSharingSetting(scope, key) ? lastOnAccount(current, scope, key) : null;
         const last: LastOnAccount = key === LANE_TEMPLATES_KEY
           ? {
               ...lastOnAccount(current, scope, key),
               times: editedLaneTemplateTimes(value, before, changedAt),
             }
-          : isCloudSharingSetting(scope, key)
-            ? lastOnAccount(current, scope, key)
+          : cloudBase && (cloudBase.baseAt || cloudBase.baseAbsent)
+            ? {
+                ...cloudBase,
+                cloudDelta: composeCloudSettingDelta(
+                  cloudBase.cloudDelta,
+                  before && !before.deleted ? before.value : undefined,
+                  value,
+                ),
+              }
             : {};
         current.rows[composite] = {
           value,
