@@ -4301,6 +4301,7 @@ export type AgentChatSessionSummary = PersonalAttachmentRootsField & {
   presetId?: string;
   /** API credential this row's session launched under, when there is one. */
   credentialId?: string;
+  antigravityGoogle?: true;
   connectionKeyVersion?: string;
   openCodeSelection?: import("../connectionPreferences").ConnectionSelection;
   piProfileId?: string | null;

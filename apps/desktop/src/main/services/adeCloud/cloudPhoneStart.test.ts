@@ -6,7 +6,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { PNG } from "pngjs";
 import type { CloudPhoneCallRequest, CloudPhoneStart, CloudPhoneState } from "../../../../../account-directory/src/cloud/contract";
 import { CloudProviderError, type CloudProvider } from "./cloudProvider";
-import type { CloudPhoneHeld } from "./cloudPhoneDriver";
+import { CloudPhoneError, type CloudPhoneHeld } from "./cloudPhoneDriver";
+import { createPhoneArtifacts } from "./cloudPhoneArtifacts";
+import { createNomacDriver } from "./cloudPhoneNomacDriver";
 import { createRevylDriver, uprightScreenshot } from "./cloudPhoneRevylDriver";
 import { createCloudPhoneService, detectProjectBundleId } from "./cloudPhoneService";
 import * as phonePack from "./cloudPhonePack";
@@ -415,6 +417,395 @@ describe("DAEX Cloud iPhone starts and cancellation", () => {
       writeConfig(cfg);
       expect(detectProjectBundleId(dir)).toBeUndefined();
     }
+  });
+
+  function nomacFixture(
+    respond: (url: string) => Promise<Response>,
+    logger?: { info?(event: string, meta?: Record<string, unknown>): void; warn?(event: string, meta?: Record<string, unknown>): void },
+  ) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-nomac-busy-"));
+    dirs.push(dir);
+    const file = path.join(dir, "project.tar.gz");
+    fs.writeFileSync(file, "packed");
+    const packed = { file, size: 6, sha256: "a".repeat(64) };
+    const phone: CloudPhoneHeld = {
+      phoneId: "phone-1", provider: "nomac", token: "token", apiBase: "https://nomac.example",
+      renewBy: Date.now() + 3_600_000, device: "iphone", checkedAt: Date.now(), account: "account-1",
+      minutes: { included: 100, used: 0, left: 100 }, points: null,
+    };
+    const fetcher: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/sync/upload")) return Response.json({ upload_url: "https://upload.example/put" });
+      if (url === "https://upload.example/put") return new Response(null);
+      if (url.endsWith("/sync/fetch")) {
+        const root = `/work/${JSON.parse(String(init?.body)).name}`;
+        return Response.json({ state: "done", root, app: `${root}/Demo.app` });
+      }
+      return respond(url);
+    };
+    const driver = createNomacDriver({ fetcher, logger, touched: () => undefined, client: async () => { throw new Error("unused"); } });
+    return { driver, phone, packed, build: () => driver.run(phone, { project: packed, name: "demo" }) };
+  }
+
+  const reply = (text: string) => Response.json({ result: { content: [{ type: "text", text }] } });
+  const busy = () => Response.json({ error: "phone_busy" }, { status: 429 });
+
+  it.each([
+    { operation: "build", queued: false },
+    { operation: "build", queued: true },
+    { operation: "install", queued: false },
+    { operation: "launch", queued: false },
+    { operation: "open_url", queued: false },
+  ])("does not retry a busy $operation after a stop (replacement queued: $queued)", async ({ operation, queued }) => {
+    let attempts = 0;
+    let closed = false;
+    const check = () => { if (closed) throw new CloudPhoneError("Preview closed", "phone_stopped"); };
+    const { driver, phone, packed, build } = nomacFixture(async (url) => {
+      if (!url.endsWith(operation === "build" ? "/tools/app_run" : "/tools/app_control")) throw new Error(url);
+      return ++attempts === 1 ? busy() : reply("Done.");
+    });
+    const start = () => {
+      if (operation === "build") return build();
+      if (operation !== "install") return driver.control(phone, { action: operation, app: "com.example.demo", value: "demo://app" }, { check });
+      return driver.install(phone, { app: {
+        pack: async () => packed, packZip: async () => { throw new Error("unused"); },
+        digest: async () => null, packedDigest: async () => null, packedTarDigest: async () => null,
+        bundleName: "Demo.app", bundleId: null, stillWanted: check,
+      } });
+    };
+    vi.useFakeTimers();
+    try {
+      const result = start().catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(attempts).toBe(1);
+      const replacement = queued ? build().catch((error: unknown) => error) : null;
+      await vi.advanceTimersByTimeAsync(100);
+      closed = true;
+      const stopping = operation === "build" ? driver.cancelRunningJob!(phone) : null;
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(attempts).toBe(1);
+      expect(await result).toMatchObject({ code: operation === "build" ? "job_cancelled" : "phone_stopped" });
+      if (replacement) expect(await replacement).toMatchObject({ code: "job_cancelled" });
+      if (stopping) expect(await stopping).toBe(false);
+      if (queued) {
+        expect(await build()).toMatchObject({ failed: false });
+        expect(attempts).toBe(2);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["artifact", "registered app"])("does not install a preview closed during account lookup (%s)", async (source) => {
+    const phone: CloudPhoneHeld = {
+      phoneId: "phone-1", provider: "revyl", device: "iphone", account: "account-1", points: null,
+      minutes: { included: 100, used: 0, left: 100 }, checkedAt: Date.now(), renewBy: Date.now() + 3_600_000,
+    };
+    let closed = false;
+    const check = () => { if (closed) throw new CloudPhoneError("Preview closed", "phone_stopped"); };
+    const calls: string[] = [];
+    const client = {
+      account: phone.account,
+      phoneCall: async ({ action }: CloudPhoneCallRequest) => {
+        calls.push(action);
+        return { status: 200, type: "application/json", body: Buffer.from(JSON.stringify({ version_id: "version-1" })) };
+      },
+    } as unknown as CloudProvider;
+    const ctx = {
+      touched: () => undefined, fetcher: fetch,
+      client: async () => {
+        if (source === "artifact" || calls.includes("build.app_version")) closed = true;
+        return client;
+      },
+    };
+    const unused = async () => { throw new Error("Already registered"); };
+    const result = source === "artifact"
+      ? createPhoneArtifacts(ctx).install(phone, { kind: "simulator", versionId: "version-1" }, check)
+      : createRevylDriver(ctx).install(phone, { app: {
+        digest: async () => "a".repeat(64), pack: unused, packZip: unused, packedDigest: unused, packedTarDigest: unused,
+        bundleName: "Demo.app", bundleId: null, stillWanted: check,
+      } });
+    await expect(result).rejects.toMatchObject({ code: "phone_stopped" });
+    expect(calls).toEqual(source === "artifact" ? [] : ["build.app_version"]);
+  });
+
+  it.each(["artifact", "launch", "tap"])("blocks a preview closed during token refresh (%s)", async (action) => {
+    const phone: CloudPhoneHeld = {
+      phoneId: "phone-1", provider: "revyl", device: "iphone", account: "account-1", points: null,
+      minutes: { included: 100, used: 0, left: 100 }, checkedAt: Date.now(), renewBy: Date.now() + 3_600_000,
+    };
+    const sent = vi.fn(async () => Response.json({}));
+    let closed = false;
+    const check = () => { if (closed) throw new CloudPhoneError("Preview closed", "phone_stopped"); };
+    const client = createCloudServerProvider({
+      account: "account-1", baseUrl: () => "https://test.invalid", fetch: sent,
+      accessToken: async () => { closed = true; return "test"; },
+    });
+    const ctx = { client: async () => client, touched: () => undefined, fetcher: sent };
+    const driver = createRevylDriver(ctx);
+    const request = action === "artifact"
+      ? createPhoneArtifacts(ctx).install(phone, { kind: "simulator", versionId: "version-1" }, check)
+      : action === "launch"
+        ? driver.control(phone, { action, app: "com.example.demo", skipSettle: true }, { check })
+        : driver.act(phone, ["tap @20,40"], { check });
+    await expect(request).rejects.toMatchObject({ code: "phone_stopped" });
+    expect(sent).not.toHaveBeenCalled();
+  });
+
+  it("never asks the service to replay a superseded build after a delayed 401", async () => {
+    const first = Promise.withResolvers<Response>();
+    const sent = Promise.withResolvers<void>();
+    let attempts = 0;
+    const { build } = nomacFixture(async (url) => {
+      if (!url.endsWith("/tools/app_run")) throw new Error(url);
+      sent.resolve();
+      return ++attempts === 1 ? first.promise : reply("Done.");
+    });
+    const old = build();
+    await sent.promise;
+    const replacement = build();
+    first.resolve(new Response(null, { status: 401 }));
+    await expect(old).rejects.toMatchObject({ code: "job_cancelled" });
+    expect(await replacement).toMatchObject({ failed: false });
+    expect(attempts).toBe(2);
+  });
+
+  it.each([
+    { label: "state failed", body: { state: "failed", result: { content: [{ type: "text", text: "Compile failed" }] } } },
+    { label: "state failed with stale hint", body: { state: "failed", result: { content: [{ type: "text", text: "Call job_status again" }] } } },
+    { label: "legacy isError output", body: { result: { isError: true, content: [{ type: "text", text: "Compile failed" }] } } },
+  ])("frees the slot after a terminal build failure without asking to cancel it ($label)", async ({ body }) => {
+    let submissions = 0;
+    let cancels = 0;
+    const { build } = nomacFixture(async (url) => {
+      if (url.endsWith("/tools/app_run")) return ++submissions === 1 ? reply('Next: job_status {job_id: "job-1"}') : reply("Done.");
+      if (url.endsWith("/tools/job_status")) return Response.json(body);
+      if (url.endsWith("/tools/job_cancel")) cancels += 1;
+      throw new Error(url);
+    });
+    expect(await build()).toMatchObject({ failed: true });
+    expect(cancels).toBe(0);
+    expect(await build()).toMatchObject({ failed: false });
+  });
+
+  it.each([
+    { result: { isError: true, status: "error", content: [] } },
+    { state: "error", result: { content: [] } },
+    { job: { state: "running" }, result: { status: "ERROR", content: [] } },
+  ])("retains the job after a failed original poll and refused cancel (%j)", async (status) => {
+    let submissions = 0;
+    const { build } = nomacFixture(async (url) => {
+      if (url.endsWith("/sessions/phone-1")) return Response.json({ session: { state: "ready" } });
+      if (url.endsWith("/tools/app_run")) return ++submissions === 1 ? reply('Next: job_status {job_id: "job-1"}') : reply("Done.");
+      if (url.endsWith("/tools/job_status")) return Response.json(status);
+      if (url.endsWith("/tools/job_cancel")) return reply("Job not cancelled.");
+      throw new Error(url);
+    });
+    expect(await build()).toMatchObject({ failed: true });
+    await expect(build()).rejects.toMatchObject({ code: "build_busy" });
+    expect(submissions).toBe(1);
+  });
+
+  it.each(["refused", "empty", "negative", "readback throw"])("keeps a build tracked after a refused cancel and an unreadable status (%s)", async (receipt) => {
+    const status = Promise.withResolvers<Response>();
+    const running = Promise.withResolvers<void>();
+    const warnings: string[] = [];
+    let cancels = 0;
+    let submissions = 0;
+    const refused = () => Response.json({ result: { isError: true, status: "error", content: [] } });
+    const { driver, phone, build } = nomacFixture(async (url) => {
+      if (url.endsWith("/sessions/phone-1")) return Response.json({ session: { state: "ready" } });
+      if (url.endsWith("/tools/app_run")) {
+        if (++submissions > 1) return reply("Done.");
+        return reply('Next: job_status {job_id: "job-1"}');
+      }
+      if (url.endsWith("/tools/job_status")) {
+        if (cancels) return refused();
+        running.resolve();
+        return status.promise;
+      }
+      if (url.endsWith("/tools/job_cancel")) {
+        if (++cancels === 1) {
+          if (receipt === "readback throw") return Response.json({ state: "running", id: "cancel-fail" }, { status: 202 });
+          if (receipt === "negative") return reply("Job not cancelled.");
+          return receipt === "refused" ? refused() : Response.json({ result: { content: [] } });
+        }
+        return Response.json({ state: "running", id: "cancel" }, { status: 202 });
+      }
+      if (url.endsWith("/calls/cancel-fail")) throw new Error("readback disconnected");
+      if (url.endsWith("/calls/cancel")) return Response.json({ state: "cancelled", result: { status: "cancelled", content: [{ type: "text", text: "Job job-1 cancelled." }] } });
+      throw new Error(url);
+    }, { warn: (event) => { warnings.push(event); } });
+    vi.useFakeTimers();
+    try {
+      const result = build().catch((error: unknown) => error);
+      await running.promise;
+      const blocked = build().catch((error: unknown) => error);
+      if (receipt === "readback throw") await vi.advanceTimersByTimeAsync(1_000);
+      expect(await blocked).toMatchObject({ code: "build_busy" });
+      expect(submissions).toBe(1);
+      if (receipt === "readback throw") expect(warnings).toContain("cloud_phone.job_cancel_failed");
+      const retry = driver.cancelRunningJob!(phone);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(await retry).toBe(true);
+      status.resolve(reply("Cancelled."));
+      expect(await result).toMatchObject({ code: "job_cancelled" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    { scenario: "on time", latency: 999, taps: 1 },
+    { scenario: "late reply", latency: 1_001, taps: 0 },
+    { scenario: "late look error", latency: 1_001, taps: 0 },
+    { scenario: "deadline during polling", latency: 500, taps: 0 },
+    { scenario: "busy phone", latency: 0, taps: 0 },
+    { scenario: "reconnect", latency: 600, taps: 0 },
+    { scenario: "slow reconnect", latency: 600, taps: 0 },
+    { scenario: "shared reconnect", latency: 0, taps: 1 },
+    { scenario: "expired reconnect keeps shared phone", latency: 0, taps: 1 },
+    { scenario: "slow failure diagnosis", latency: 100, taps: 0 },
+    { scenario: "lost after tap", latency: 100, taps: 1 },
+    { scenario: "stop during look", latency: 100, taps: 0 },
+    { scenario: "stop during tap retry", latency: 100, taps: 1 },
+  ])("only taps after an exact wait succeeds within its deadline ($scenario)", async ({ latency, taps, scenario }) => {
+    const phone: CloudPhoneStart["phone"] = { id: "phone-1", state: "ready", device: "iphone", readyAt: Date.now(), queueUntil: null, endReason: null, stopNotice: null, provider: "nomac" };
+    const minutes = { included: 100, used: 0, left: 100 };
+    const resume = Promise.withResolvers<void>();
+    const warnings: string[] = [];
+    let starts = 0;
+    let sessionReads = 0;
+    const client = {
+      account: "account-1",
+      phoneState: async () => {
+        if (scenario === "slow reconnect" && looks) await resume.promise;
+        return { access: "on", minutes, phone };
+      },
+      phoneStart: async () => {
+        starts += 1;
+        if (scenario === "shared reconnect" && starts === 2) await resume.promise;
+        return { phone, reused: true, token: { token: "token", expiresAt: Date.now() + 3_600_000 }, minutes, apiBase: "https://nomac.example" };
+      },
+      phoneStop: async () => ({ stopped: true }),
+    } as unknown as CloudProvider;
+    let looks = 0;
+    let actions = 0;
+    let stopping: Promise<unknown> | undefined;
+    vi.useFakeTimers();
+    const service = createCloudPhoneService({
+      provider: async () => client, whyNoProvider: async () => null,
+      logger: { warn: (event) => { warnings.push(event); } },
+      fetch: async (input) => {
+        if (String(input).endsWith("/tools/ui_look")) {
+          looks += 1;
+          vi.setSystemTime(Date.now() + latency);
+          if (scenario === "stop during look") stopping = service.stop({});
+          if (scenario === "busy phone" && looks === 1) return busy();
+          if (scenario === "slow failure diagnosis" || scenario === "late look error") return new Response(null, { status: 503 });
+          if ((scenario.endsWith("reconnect") || scenario === "expired reconnect keeps shared phone" || scenario === "lost after tap") && looks === 1) return new Response(null, { status: 401 });
+          if (scenario === "deadline during polling" && looks === 1) return reply('text "Loading" @20,40');
+          return reply('button "Ready" @20,40');
+        }
+        if (String(input).endsWith("/tools/ui_act")) {
+          actions += 1;
+          if (scenario === "stop during tap retry" && actions === 1) {
+            stopping = service.stop({});
+            return busy();
+          }
+          return reply("Tapped.");
+        }
+        if (scenario === "expired reconnect keeps shared phone" && looks && ++sessionReads === 1) {
+          await resume.promise;
+        }
+        if (scenario === "slow failure diagnosis" && looks) await resume.promise;
+        return Response.json({ session: { state: "ready" } });
+      },
+    });
+    try {
+      const steps = ['wait "Ready" 1 exact', 'tap "Ready"'];
+      if (scenario === "lost after tap") steps.unshift('tap "First"');
+      const result = service.act({ steps }).catch((error: unknown) => error);
+      if (scenario === "shared reconnect") {
+        await vi.advanceTimersByTimeAsync(0);
+        expect(starts).toBe(2);
+        const longer = service.act({ steps: ['wait "Ready" 10 exact', 'tap "Ready"'] }).catch((error: unknown) => error);
+        await vi.advanceTimersByTimeAsync(1_001);
+        resume.resolve();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(await result).toMatchObject({ failed: true });
+        expect(await longer).toMatchObject({ failed: false });
+        expect([looks, actions]).toEqual([2, taps]);
+        return;
+      }
+      if (scenario === "expired reconnect keeps shared phone") {
+        await vi.advanceTimersByTimeAsync(0);
+        expect(starts).toBe(2);
+        // A second caller accepts the same reused phone while the first reconnect's readiness read is pending.
+        const second = service.act({ steps: ['tap "Ready"'] });
+        await vi.advanceTimersByTimeAsync(1_001);
+        expect(await result).toMatchObject({ failed: true });
+        resume.resolve();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(await second).toMatchObject({ failed: false });
+        // The reused phone stays held (no third phoneStart needed).
+        expect(await service.look({})).toMatchObject({ failed: false });
+        expect(starts).toBe(2);
+        expect(actions).toBe(taps);
+        return;
+      }
+      await vi.advanceTimersByTimeAsync(1_000);
+      if (scenario === "slow failure diagnosis") {
+        expect(await Promise.race([result, Promise.resolve("still waiting")])).toMatchObject({ code: "http_503" });
+        expect(actions).toBe(0);
+        return;
+      }
+      if (scenario === "slow reconnect") {
+        expect(await Promise.race([result, Promise.resolve("still waiting")])).toMatchObject({ failed: true });
+        resume.resolve();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(starts).toBe(1);
+      }
+      await stopping;
+      if (scenario.startsWith("stop during")) expect(await result).toMatchObject({ code: "phone_stopped" });
+      else if (scenario === "lost after tap") expect(await result).toMatchObject({ code: "phone_ended" });
+      else expect(await result).toMatchObject({ failed: taps === 0 });
+      if (scenario === "late look error") expect(warnings).toContain("cloud_phone.exact_wait_look_failed");
+      if (scenario === "late reply") expect(warnings).not.toContain("cloud_phone.exact_wait_look_failed");
+      expect([looks, actions]).toEqual([scenario === "reconnect" ? 2 : 1, taps]);
+    } finally {
+      resume.resolve();
+      service.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("leaves Revyl panel dimensions uncached when a landscape health probe expires before a later tap", async () => {
+    const phone: CloudPhoneHeld = {
+      phoneId: "revyl-1", provider: "revyl", device: "iphone", account: "account-1", points: null,
+      minutes: { included: 100, used: 0, left: 100 }, checkedAt: Date.now(), renewBy: Date.now() + 3_600_000,
+    };
+    const calls: CloudPhoneCallRequest[] = [];
+    const client = {
+      account: phone.account,
+      phoneCall: async (req: CloudPhoneCallRequest) => {
+        calls.push(req);
+        if (req.action === "proxy.set_orientation") return { status: 200, type: "application/json", body: Buffer.from(JSON.stringify({ success: true })) };
+        if (req.action === "proxy.health") return { status: 200, type: "application/json", body: Buffer.from(JSON.stringify({ screen_width: 400, screen_height: 800 })) };
+        if (req.action === "proxy.hierarchy") return { status: 200, type: "application/json", body: Buffer.from(JSON.stringify({ type: "Application", frame: { x: 0, y: 0, width: 800, height: 400 }, children: [] })) };
+        if (req.action === "proxy.tap") return { status: 200, type: "application/json", body: Buffer.from(JSON.stringify({ success: true })) };
+        throw new Error(req.action);
+      },
+    } as unknown as CloudProvider;
+    const driver = createRevylDriver({ client: async () => client, touched: () => undefined, fetcher: fetch });
+    expect((await driver.control(phone, { action: "orientation", value: "landscape" })).failed).toBe(false);
+    expect(phone.panel).toBeUndefined();
+    await expect(driver.look(phone, {}, { deadlineMs: Date.now() - 1 })).rejects.toMatchObject({ code: "install_timeout" });
+    expect(phone.panel).toBeUndefined();
+    expect((await driver.act(phone, ["tap @100,50"])).failed).toBe(false);
+    expect(phone.panel).toEqual({ width: 400, height: 800 });
+    const tap = calls.find((req) => req.action === "proxy.tap");
+    expect(tap?.body).toEqual({ x: 350, y: 100 });
   });
 
   it("validates NoMac git/delta prefetch after boot, throttles buildProgress broadcasts, and reports planned source bytes when tar is skipped", async () => {

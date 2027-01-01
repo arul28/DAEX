@@ -677,6 +677,7 @@ struct WorkOpenChatPayer: Equatable {
   let presetId: String?
   /// Nil: the computer named none, so the chat runs on its default account.
   let selection: ConnectionSelection?
+  var antigravityGoogle: Bool = false
 
   var onApiConnection: Bool { ConnectionRoute.isConnectionRoute(presetId) }
 }
@@ -1246,6 +1247,12 @@ final class WorkPayerModel: ObservableObject {
       guard option.kind == .account, option.selection == .account(.copilot, instanceId: "github") else { return nil }
       return .connection(ChatSessionConnection(id: option.selection.id), target: .copilot)
     }
+    // An Antigravity chat without `antigravityGoogle == true` may still run on
+    // Agent Platform, so selecting Google must send the explicit connection.
+    if option.harness == .antigravity, option.kind == .account, !openChat.antigravityGoogle {
+      let connection = ChatSessionConnection(id: option.selection.id)
+      return connection.isValid ? .connection(connection, target: .antigravity) : nil
+    }
     // A default account on another agent is still an explicit payer choice.
     let same = openChat.selection.map {
       // A computer that names the chat's key without its version checks that key itself:
@@ -1708,10 +1715,18 @@ struct WorkOpenChatPayers<Content: View>: View {
   }
 
   private var openChat: WorkOpenChatPayer? {
-    guard let summary = sync?.chatSummaryCache[sessionId] else { return nil }
+    guard let summary = sync?.chatSummaryCache[sessionId],
+          (summary.sideChatParentSessionId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true),
+          (summary.identityKey?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true),
+          (summary.automationId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true),
+          (summary.automationRunId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true),
+          summary.inheritedUnattended != true,
+          (summary.surface ?? "work") == "work"
+    else { return nil }
     return WorkOpenChatPayer(
       provider: summary.provider, modelId: summary.modelId ?? summary.model, presetId: summary.presetId,
-      selection: summary.connectionSelection(in: saved.connections)
+      selection: summary.connectionSelection(in: saved.connections),
+      antigravityGoogle: summary.antigravityGoogle == true
     )
   }
 }

@@ -107,6 +107,7 @@ export async function uploadAccountItems<TPending extends AccountCachePending, T
   completedSeqs?: readonly number[];
 }): Promise<AccountCacheUploadResult<TRemote> | null> {
   const completedSeqs: number[] = [...(args.completedSeqs ?? [])];
+  const updatedAtBySeq = new Map<number, string>();
   const rejected: Array<{ seq: number; reason: string }> = [];
   const superseded: Array<{ seq: number; current: TRemote | null }> = [];
   let uploadedAt: string | null = null;
@@ -127,6 +128,8 @@ export async function uploadAccountItems<TPending extends AccountCachePending, T
         const answer = result.results ? result.results[index] : { status: "written" as const };
         if (answer?.status === "written") {
           completedSeqs.push(entry.seq);
+          const itemStamp = answer.updatedAt ?? result.updatedAt;
+          if (itemStamp) updatedAtBySeq.set(entry.seq, itemStamp);
           wrote = true;
         } else if (answer?.status === "rejected") {
           rejected.push({ seq: entry.seq, reason: answer.reason });
@@ -170,6 +173,7 @@ export async function uploadAccountItems<TPending extends AccountCachePending, T
   if (couldNotAsk && !completedSeqs.length && !rejected.length && !superseded.length) return null;
   return {
     updatedAt: uploadedAt,
+    ...(updatedAtBySeq.size ? { updatedAtBySeq } : {}),
     completedSeqs,
     rejected,
     superseded,

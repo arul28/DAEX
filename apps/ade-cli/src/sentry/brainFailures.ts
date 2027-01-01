@@ -2,6 +2,7 @@ import { isSqliteBusyOrLockedError } from "../../../desktop/src/main/services/st
 import { captureProblem, isSentryActive, wasReportedToSentry } from "../../../desktop/src/shared/sentry/capture";
 import { isExpectedFailure, isExpectedOutcome, isProgrammingError } from "../../../desktop/src/shared/sentry/expectedFailure";
 import { createEventLimiter, isIgnoredEvent, type EventLimiter } from "../../../desktop/src/shared/sentry/guardrails";
+import { BRAIN_STARTUP_PACKAGES, type BrainStartupStep } from "../../../desktop/src/shared/sentry/isolatedFailures";
 
 type Stage = "serve" | "sync_initialize" | "paired_rpc" | "command" | "file_request" | "host_apply" | "peer_apply";
 
@@ -77,7 +78,26 @@ function detailCode(error: Error, recoveryCode?: string): string | undefined {
   return undefined;
 }
 
-export function reportBrainFailure(stage: Stage, error: unknown, recoveryCode?: string): void {
+// Only classify the requested specifier. Importer paths and require stacks
+// can name unrelated packages, and even the specifier itself can be private.
+function moduleTarget(error: Error, code?: string): string {
+  if (code === "ERR_DLOPEN_FAILED") return "native";
+  try {
+    const line = error.message.slice(0, 1024).split(/[\r\n]/, 1)[0];
+    const target = /^Cannot find (?:module|package) (['"])([^'"]+)\1(?: imported from .+)?$/.exec(line)?.[2];
+    if (!target) return "unknown";
+    const absolute = /^(?:[a-z]:[\\/]|[\\/]|file:)/i.test(target);
+    if (absolute || /^\.{1,2}(?:[\\/]|$)/.test(target)) {
+      if (/\.node$/i.test(target)) return "native";
+      return absolute ? "absolute_file" : "relative_file";
+    }
+    return BRAIN_STARTUP_PACKAGES.find((name) => target === name || target.startsWith(name + "/")) ?? "other_package";
+  } catch {
+    return "unknown";
+  }
+}
+
+export function reportBrainFailure(stage: Stage, error: unknown, recoveryCode?: string, startupStep?: BrainStartupStep): void {
   try {
     if (!limiter || !(error instanceof Error) || reported.has(error) || wasReportedToSentry(error)) return;
     const kind = failureKind(stage, error);
@@ -85,11 +105,15 @@ export function reportBrainFailure(stage: Stage, error: unknown, recoveryCode?: 
     // The error, stack, method, command, peer and payload can all contain
     // private data. Construct a fresh problem from closed values only.
     reported.add(error);
+    const detail = detailCode(error, recoveryCode);
     captureProblem("DAEX operation failed", {
       level: stage === "serve" ? "fatal" : "error",
       tags: {
         daex_isolated: "brain_failure", area: "brain", stage, failure_kind: kind,
-        detail_code: detailCode(error, recoveryCode),
+        detail_code: detail,
+        ...(stage === "serve" && kind === "module" ? {
+          startup_step: startupStep, module_target: moduleTarget(error, detail),
+        } : {}),
       },
       fingerprint: ["brain", stage, kind],
     });

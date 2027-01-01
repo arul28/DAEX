@@ -1,6 +1,12 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import * as Renderer from "@sentry/electron/renderer";
 import { BrowserClient, defaultStackParser, Scope } from "@sentry/react";
-import { captureProblem, connectSentry, wasReportedToSentry, type SentryApi } from "./capture";
+import { notePinnedConnectionFailure } from "../../renderer/webclient/pinnedConnectionOperation";
+import { createWebClientSentryHooks } from "../../renderer/webclient/sentry";
+import { initRendererSentry } from "../../renderer/sentry/initRenderer";
+import { exceptionPayloadFromSentryEvent } from "../../main/services/analytics/exceptionProductAnalytics";
+import { IPC } from "../ipc";
+import { captureError, captureProblem, connectSentry, wasReportedToSentry, type SentryApi } from "./capture";
 import { ISOLATED_FAILURES } from "./isolatedFailures";
 import {
   enableSentryDiagnostics, recordLogTailLine, registerSentryDiagnosticAttachment,
@@ -17,7 +23,7 @@ import {
 import { verifyAgentElementTarget } from "../agentObservation";
 import { runtimeActionFingerprint } from "./grouping";
 import { codedError } from "../codedError";
-import { AdeExpectedError } from "../expectedError";
+import { AdeExpectedError, markExpected } from "../expectedError";
 import { runtimeActionReplyError } from "../runtimeActionReplyError";
 import { isExpectedOutcome } from "./expectedFailure";
 import { scrubFreeTextThenCut, scrubOutputTail, scrubRecord, scrubRelayPath, scrubString } from "./scrub";
@@ -274,6 +280,40 @@ describe("createSentryEventHooks", () => {
     expect(hooks.beforeSend(handled, { originalException: new Error(message) })).not.toBeNull();
   });
 
+  it("reports only a fixed operation on the matching unhandled web rejection", async () => {
+    const sent: TestEvent[] = [];
+    const client = new BrowserClient({
+      dsn: "https://public@example.invalid/1", integrations: [], stackParser: defaultStackParser,
+      ...createWebClientSentryHooks(),
+      transport: () => ({
+        send: async (envelope) => { sent.push(envelope[1][0]![1] as TestEvent); return { statusCode: 200 }; },
+        flush: async () => true,
+      }),
+    });
+    const message = "The machine is not connected.";
+    const known = markExpected(new Error(message), "network");
+    const unknown = markExpected(new Error(message), "network");
+    notePinnedConnectionFailure(known, ["terminal", "list"]);
+    notePinnedConnectionFailure(unknown, ["terminal", "list", "private-member"]);
+    try {
+      // The browser SDK supplies the rejected object separately from the event.
+      for (const originalException of [unknown, new Error(message), known]) {
+        client.captureEvent({
+          exception: { values: [{ type: "Error", value: message }] },
+          extra: { attempts: 1 }, fingerprint: ["existing"],
+        }, { originalException, mechanism: { handled: false, type: "auto.browser.global_handlers.onunhandledrejection" } });
+      }
+      await client.flush();
+      expect(sent.map((event) => event.extra)).toEqual([
+        { attempts: 1, pinnedOperation: "other" }, { attempts: 1 }, { attempts: 1, pinnedOperation: "terminal_list" },
+      ]);
+      expect(sent.every((event) => event.fingerprint?.[0] === "existing")).toBe(true);
+      expect(JSON.stringify(sent)).not.toContain("private-member");
+    } finally {
+      await client.close();
+    }
+  });
+
   // No server filter on our Sentry plan: a build the update gate blocks drops
   // its own reports. An unread gate, an exempt build or a broken resolver never does.
   const blocked = { required: true } as const;
@@ -353,6 +393,129 @@ describe("createSentryEventHooks", () => {
     const unreported = runtimeActionReplyError({ message: "plain error" }, "fallback");
     expect(wasReportedToSentry(reported)).toBe(true);
     expect(wasReportedToSentry(unreported)).toBe(false);
+  });
+
+  it("keeps renderer error details on the event and out of main's persistent scope", async () => {
+    const scopes: TestEvent[] = [];
+    const events: unknown[] = [];
+    const bridge = {
+      sendRendererStart() {},
+      sendScope(json: string) { scopes.push(JSON.parse(json)); },
+    };
+    // Isolate the SDK's scope listeners and use the preload bridge in memory.
+    vi.stubGlobal("__SENTRY__", {});
+    vi.stubGlobal("window", { __SENTRY_IPC__: { "sentry-ipc": bridge } });
+    try {
+      const hooks = createSentryEventHooks();
+      Renderer.init({
+        defaultIntegrations: [Renderer.breadcrumbsIntegration({ dom: false, xhr: false, fetch: false, history: false })],
+        beforeSend: hooks.beforeSend,
+        beforeBreadcrumb: hooks.beforeBreadcrumb,
+        transport: () => ({
+          send: async (envelope) => { events.push(envelope[1][0]![1]); return { statusCode: 200 }; },
+          flush: async () => true,
+        }),
+      });
+      // Electron reuses the client initialized by the preload.
+      initRendererSentry();
+      Renderer.setTag("ambient", "desktop");
+      const id = captureError(new Error("worker stalled"), {
+        tags: { area: "logo_reveal" }, extra: { attempts: 2 }, level: "warning", fingerprint: ["logo_reveal", "stuck"],
+      });
+      await Renderer.getClient()!.flush();
+      expect(id).toBeTruthy();
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({
+        event_id: id, tags: { ambient: "desktop", area: "logo_reveal" }, extra: { attempts: 2 },
+        level: "warning", fingerprint: ["logo_reveal", "stuck"],
+        exception: { values: [{ mechanism: { type: "ade", handled: true } }] },
+      });
+      expect(scopes).toContainEqual(expect.objectContaining({
+        tags: { ambient: "desktop" },
+        breadcrumbs: expect.arrayContaining([expect.objectContaining({ category: "sentry.event", event_id: id })]),
+      }));
+      for (const scope of scopes) {
+        expect(scope.tags).not.toHaveProperty("area");
+        expect(scope.extra).not.toHaveProperty("attempts");
+      }
+    } finally {
+      connectSentry(null as unknown as SentryApi);
+      await Renderer.getClient()?.close();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("isolates usage and sync timeout phases without changing grouping or product analytics", async () => {
+    let invoke: (event: unknown, label: string, error: Error) => Promise<unknown>;
+    const ipcMain = { handle(_channel: string, handler: typeof invoke) { invoke = handler; } };
+    vi.doMock("electron", () => ({ ipcMain, app: { isReady: () => false }, BrowserWindow: {}, powerMonitor: {} }));
+    const events: TestEvent[] = [];
+    let scope: Scope;
+    connectSentry({
+      withScope: (fn) => { scope = new Scope(); fn(scope); },
+      captureException: (error) => {
+        const { tags, extra, fingerprint } = scope.getScopeData();
+        const event = errorEvent((error as Error).message, { tags, extra, fingerprint });
+        events.push(createSentryEventHooks().beforeSend(event) as TestEvent);
+      },
+      addBreadcrumb() {}, logger: { warn() {}, error() {} },
+    });
+    try {
+      const { installIpcErrorCapture } = await import("../../main/sentry/ipcCapture");
+      installIpcErrorCapture((_channel, args) => String(args[0]));
+      const action = "usage.getAdeUsageStats";
+      const timeout = { code: -32011, message: "Usage statistics read timed out.", frames: ["read:12"] };
+      const report = async (record: object, label = action, channel: string = IPC.localRuntimeCallAction) => {
+        const error = runtimeActionReplyError(record, timeout.message);
+        ipcMain.handle(channel, async (_event, _label, failure) => { throw failure; });
+        await expect(invoke({}, label, error)).rejects.toBe(error);
+        return events.pop()!;
+      };
+      const legacy = await report(timeout);
+      expect(legacy.extra).toEqual({ durationMs: expect.any(Number), brainFrames: timeout.frames });
+      for (const usageStatsPhase of ["init", "read", "close"]) {
+        const event = await report({ ...timeout, usageStatsPhase });
+        expect(event.extra).toEqual({ ...legacy.extra, durationMs: expect.any(Number), usageStatsPhase });
+        expect(event.tags).toEqual(legacy.tags);
+        expect(event.fingerprint).toEqual(legacy.fingerprint);
+        expect(exceptionPayloadFromSentryEvent(event)).toEqual(exceptionPayloadFromSentryEvent(legacy));
+      }
+      const read = { ...timeout, usageStatsPhase: "read" };
+      expect((await report(read, action, IPC.remoteRuntimeCallAction)).extra.usageStatsPhase).toBe("read");
+      for (const changed of [{ usageStatsPhase: "private" }, { usageStatsPhase: ["read"] }, { code: -1 },
+        { message: "different failure" }, { message: undefined }]) {
+        expect((await report({ ...read, ...changed })).extra).not.toHaveProperty("usageStatsPhase");
+      }
+      expect((await report(read, "usage.getUsageSnapshot")).extra).not.toHaveProperty("usageStatsPhase");
+      expect((await report(read, action, IPC.usageGetAdeStats)).extra).not.toHaveProperty("usageStatsPhase");
+      expect(await report({ ...read, expected: "network" })).toBeUndefined();
+      expect(await report({ ...read, reported: true })).toBeUndefined();
+
+      // Overlap two callers of the same channel. Only the IPC deadline gets a
+      // phase, and a nested operation must not overwrite the caller's step.
+      const { markSyncReadPhase } = await import("../../main/sentry/ipcCallScope");
+      const { IpcHandlerTimeoutError } = await import("../../main/sentry/ipcHandlerTimeout");
+      const channel = IPC.syncListDevices;
+      const deadline = new IpcHandlerTimeoutError(channel, 30_000, 1, { timerLateMs: 0, cpuMs: 1 });
+      const failure = new Error("Device read failed");
+      ipcMain.handle(channel, async (_event, _label, error) => {
+        markSyncReadPhase("sync.listDevices", error === deadline ? "register" : "request");
+        await Promise.resolve();
+        markSyncReadPhase("sync.checkReachability", "connect");
+        throw error;
+      });
+      await Promise.all([deadline, failure].map((error) => expect(invoke({}, channel, error)).rejects.toBe(error)));
+      expect(events).toHaveLength(2);
+      const timedOut = events.find((event) => event.extra.limitMs === 30_000)!;
+      expect(timedOut.extra.syncReadPhase).toBe("register");
+      expect(timedOut.tags).not.toHaveProperty("ipc.phase");
+      expect(timedOut.fingerprint).toEqual(["ipc", channel, "Error"]);
+      expect(exceptionPayloadFromSentryEvent(timedOut)).toEqual(exceptionPayloadFromSentryEvent({ ...timedOut, extra: {} }));
+      expect(events.find((event) => event !== timedOut)!.extra).not.toHaveProperty("syncReadPhase");
+    } finally {
+      connectSentry(null as unknown as SentryApi);
+      vi.doUnmock("electron");
+    }
   });
 
   // Keep diagnostics tests last: they turn diagnostics on for the rest of this process.
@@ -458,9 +621,36 @@ describe("createSentryEventHooks", () => {
     expect(other?.tags).not.toHaveProperty("reason");
   });
 
-  it("keeps only the closed account failure diagnostics, and only on the account stages", () => {
+  it("keeps startup diagnostics only for isolated fatal serve module failures", () => {
+    const mirrored: unknown[] = [];
+    setSentryEventMirror((event) => mirrored.push(event));
     const hooks = createSentryEventHooks();
-    const send = (stage: string, kind: string, tags: Record<string, string>) => hooks.beforeSend({
+    const closed = { startup_step: "binding", module_target: "node-pty" };
+    const send = (stage: string, kind: string, level = "fatal", tags: Record<string, string> = {}) =>
+      hooks.beforeSend({
+        level, fingerprint: ["brain", stage, kind], extra: { detail: "private-extra" },
+        exception: { values: [{ type: "AdeProblem", value: "DAEX operation failed", mechanism: { type: "ade", handled: true } }] },
+        tags: { daex_isolated: "brain_failure", area: "brain", stage, failure_kind: kind,
+          detail_code: "MODULE_NOT_FOUND", ...closed, ...tags },
+      });
+    expect(send("serve", "module")?.tags).toMatchObject(closed);
+    for (const event of [
+      send("serve", "module", "fatal", { startup_step: "private-step", module_target: "ws/private-path" }),
+      send("serve", "module", "fatal", { detail_code: "EIO" }),
+      send("serve", "module", "error"),
+      send("serve", "resource"),
+      send("sync_initialize", "module"),
+    ]) {
+      expect(event?.tags.daex_isolated).toBe("brain_failure");
+      expect(event?.tags).not.toHaveProperty("startup_step");
+      expect(event?.tags).not.toHaveProperty("module_target");
+      expect(JSON.stringify(event)).not.toContain("private-");
+    }
+    expect(mirrored).toEqual([]);
+  });
+
+  it("keeps only the closed account failure diagnostics, and only on the account stages", () => {
+    const send = (stage: string, kind: string, tags: Record<string, string>) => createSentryEventHooks().beforeSend({
       fingerprint: ["desktop", stage, kind],
       exception: { values: [{ type: "AdeProblem", value: "DAEX operation failed", mechanism: { type: "ade", handled: true } }] },
       tags: { daex_isolated: "desktop_failure", area: "desktop", stage, failure_kind: kind, ...tags },
@@ -473,6 +663,20 @@ describe("createSentryEventHooks", () => {
     expect(other?.fingerprint).toEqual(["desktop", "account_settings", "get"]);
     expect(other?.tags).not.toHaveProperty("runtime_mode");
     expect(other?.tags).not.toHaveProperty("cause");
+    for (const cause of ["vault_scope_refused", "policy_denied", "runtime_fault"]) {
+      expect(send("account_vault", "get", { route: "machine", cause })?.tags).toMatchObject({ cause });
+      for (const event of [
+        send("account_vault", "get", { route: "project", cause }),
+        send("account_vault", "get", { cause }),
+        send("account_vault", "get", { route: "machine", cause: cause + " private-data" }),
+        send("account_vault", "list", { route: "machine", cause }),
+        send("account_settings", "get", { route: "machine", cause }),
+      ]) {
+        expect(event?.tags.daex_isolated).toBe("desktop_failure");
+        expect(event?.tags).not.toHaveProperty("cause");
+        expect(JSON.stringify(event)).not.toContain("private-data");
+      }
+    }
     const elsewhere = send("project_publish", "outcome_unknown", closed);
     expect(elsewhere?.tags).toBeDefined();
     expect(elsewhere?.tags).not.toHaveProperty("runtime_mode");

@@ -183,14 +183,16 @@ describe("removing a project copy with its folder", () => {
     fs.writeFileSync(path.join(folder, "a.txt"), text, "utf8");
     fs.utimesSync(path.join(folder, "a.txt"), seconds, seconds);
   };
-  it.each<[string, Step, Step, string]>([
+  it.each<[string, Step, Step, string, ("reject" | "drain")?]>([
+    ["keeps the folder when startup rejects during the session check", null, null, "refused:work_running", "reject"],
+    ["keeps the folder while a late runtime is closing", null, null, "refused:work_running", "drain"],
     ["keeps the folder and the entry when the copy changed after the report", null, (folder) => write(folder, "edited after the report\n", 1_700_000_100), "refused:changed"],
     ["deletes the folder, then drops the entry, when the copy is as reported", null, null, "removed:deleted"],
     // The counts stay the same: one changed file, one commit no remote has.
     ["keeps the folder when a file that was already changed changes again", (folder) => write(folder, "first edit\n", 1_700_000_000), (folder) => write(folder, "other edit\n", 1_700_000_100), "refused:changed"],
     ["keeps the folder when a commit no remote has is amended", (_folder, git) => commit(git, "--allow-empty", "-m", "local"), (_folder, git) => commit(git, "--amend", "--allow-empty", "-m", "local, amended"), "refused:changed"],
     ["deletes a copy with work when the work is as reported", (folder) => write(folder, "first edit\n", 1_700_000_000), null, "removed:deleted"],
-  ])("%s", async (_label, beforeReport, afterReport, outcome) => {
+  ])("%s", async (_label, beforeReport, afterReport, outcome, startup) => {
     const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "ade-removal-copy-")));
     const folder = path.join(root, "app");
     fs.mkdirSync(folder);
@@ -207,6 +209,7 @@ describe("removing a project copy with its folder", () => {
       };
       let entries = [record];
       const steps: string[] = [];
+      let checkingRemoval = false;
       const removal = createProjectCopyRemoval({
         projectRegistry: {
           get: (id: string) => entries.find((entry) => entry.projectId === id) ?? null,
@@ -217,12 +220,16 @@ describe("removing a project copy with its folder", () => {
             return true;
           },
         } as never,
-        scopeRegistry: { getIfBooted: () => null } as never,
+        scopeRegistry: {
+          hasPendingDisposal: () => checkingRemoval && startup === "drain",
+          getIfBooted: () => checkingRemoval && startup === "reject" ? Promise.reject(new Error("cold boot timed out")) : null,
+        } as never,
         stopProject: async () => { steps.push("stop"); },
         adeHome: null,
       });
       const report = await removal.inspect("project-1" as never);
       afterReport?.(folder, git);
+      checkingRemoval = true;
 
       const result = await removal.remove("project-1" as never, { deleteFolder: true, stateToken: report.stateToken, acceptWork: true }, "delete");
 

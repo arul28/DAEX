@@ -1,7 +1,7 @@
 import { captureProblem, isSentryActive, wasReportedToSentry } from "../../shared/sentry/capture";
 import { isExpectedFailure, isExpectedOutcome, isProgrammingError } from "../../shared/sentry/expectedFailure";
 import { createEventLimiter } from "../../shared/sentry/guardrails";
-import { ISOLATED_FAILURES, ACCOUNT_CALL_OPERATIONS } from "../../shared/sentry/isolatedFailures";
+import { ISOLATED_FAILURES, ACCOUNT_CALL_OPERATIONS, type AccountFailureCause } from "../../shared/sentry/isolatedFailures";
 
 const failures = ISOLATED_FAILURES.desktop_failure;
 const limiter = createEventLimiter({ perFingerprintPerHour: 1, totalPerHour: 12 });
@@ -28,7 +28,7 @@ type Details = {
   retry?: "initial" | "after_wait";
   /** Account settings and vault only: pool mode at failure reporting time and likely cause. */
   runtime_mode?: "primary" | "isolated" | "app_fallback";
-  cause?: "domain_unavailable" | "project_registration" | "connection" | "brain_reply" | "other";
+  cause?: AccountFailureCause;
 };
 
 /**

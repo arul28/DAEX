@@ -184,6 +184,12 @@ picks one with `ADE_SENTRY_REPLAY_DEV=1` (with `ADE_SENTRY_DEV=1`) or
   and sustained OpenCode event-stream stalls with active listeners (3
   consecutive stalls, one warning per server, fingerprinted
   `["opencode", "event_stream_stalled", platform]`).
+  On a final launch timeout, `opencode.first_timeout_stage` and
+  `opencode.final_timeout_stage` describe what the launcher observed at each
+  deadline. `worker_pending` means the worker had yet to report a process ID.
+  `worker_started`, `direct_started` and `wrapper_started` mean a process ID
+  was observed for that launch method. A wrapper can start before the server
+  does. Other cases use `unknown`. Neither tag contains the ID.
 - The brain's `sync_tunnel.relay_outage` warning after five continuous minutes
   down following a successful connection. Sleep, offline and no-route time
   are excluded. A stable sample of one in four non-Cloud machines reports
@@ -264,6 +270,20 @@ at one event per hour. These limits apply before the shared process budget.
 | `desktop_failure` | Managed Copilot model discovery defects recurring across the 15-minute backoff. A protocol mismatch qualifies immediately. | 4/hour and 1/day per fingerprint |
 | `update_failure`, `desktop_failure` | Update download, verification, install, handoff, recovery and ownership (`last_step`, `retry`), login and background service failures (`install_step` for service installation). | 8/hour shared |
 | `renderer_failure` | Web diff/file saves, settings writes, project creation/publishing, checkout and machine removal, transcript and scene caches and saved chat sync. | 16/hour |
+
+For machine calls to `account_vault.get`, `cause` can distinguish the
+projectless vault restriction (`vault_scope_refused`), a policy denial
+(`policy_denied`) and a redacted internal error (`runtime_fault`). Other
+unclassified replies remain `brain_reply`. The isolated report omits the
+request arguments, error text, reference and wire details.
+
+For fatal Brain `serve` module failures, `startup_step` names the active block
+(preflight, runtime imports, services, RPC, binding, sync or finalization).
+`module_target` classifies the requested module as `ws`, `zod`, `node-pty`,
+`koffi`, `chokidar`, `other_package`, `relative_file`, `absolute_file`,
+`native` or `unknown`. A dependency may request another module. These tags
+cannot establish which concurrent import failed or whether an installation
+is damaged. Raw specifiers, importer paths and require stacks stay local.
 
 The brain service helper skips Electron unless running as Node. Sync stalls
 require 3 completed attempts with the same fault over at least 5 minutes.

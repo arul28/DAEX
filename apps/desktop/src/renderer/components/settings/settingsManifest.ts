@@ -61,13 +61,13 @@ export function isSettingAvailable(entry: SettingEntry): boolean {
     }
     return entry.webOnly !== true;
   }
-  if ((entry.id === "agents.accounts" || entry.id === "agents.provider.claude" || entry.id === "agents.provider.codex" || entry.id === "agents.provider.antigravity" || entry.id === "agents.provider.copilot" || entry.id === "agents.provider.opencode") && webProjectResolver?.().accountProviders) return true;
+  if ((entry.id === "agents.accounts" || entry.id === "agents.provider.claude" || entry.id === "agents.provider.codex" || entry.id === "agents.provider.antigravity" || entry.id === "agents.provider.copilot" || entry.id === "agents.provider.opencode") && webProject()?.accountProviders) return true;
   if (entry.web === "hidden") return false;
   if (webCardNeedsProject(entry) && !hasWebMachineBinding()) return false;
   // A machine-scoped setting writes to the machine the active project tab is
   // bound to. With no tab open there is no such machine, so the control would
   // be a write with nowhere to land — the same reason `hidden` exists.
-  if (entry.webNeedsGithubRepo && !webProjectResolver?.().githubRepo) return false;
+  if (entry.webNeedsGithubRepo && !webProject()?.githubRepo) return false;
   return entry.web !== "machine" || hasWebMachineBinding();
 }
 
@@ -153,7 +153,12 @@ export function sectionWebScope(entryIds: readonly string[]): SettingWebScope | 
  * from live app state instead of pushed here on a lifecycle event that may not
  * have run yet. The desktop never installs one, and never asks.
  */
-let webProjectResolver: (() => WebProject) | null = null;
+type ResolverOwner = "settings" | "palette" | "shell";
+const projectResolvers: Partial<Record<ResolverOwner, () => WebProject>> = {};
+
+function webProject(): WebProject | undefined {
+  return (projectResolvers.palette ?? projectResolvers.settings ?? projectResolvers.shell)?.();
+}
 
 /**
  * The hosted client's open project: whether one is bound, and whether it has a
@@ -162,24 +167,19 @@ let webProjectResolver: (() => WebProject) | null = null;
  */
 export type WebProject = { bound: boolean; githubRepo: boolean; accountProviders: boolean };
 
-export function setWebProjectResolver(resolve: (() => WebProject) | null): void {
-  webProjectResolver = resolve;
+export function setWebProjectResolver(resolve: () => WebProject, owner: ResolverOwner = "settings"): void {
+  projectResolvers[owner] = resolve;
 }
 
-/**
- * Uninstall a resolver, but only if it is still the installed one.
- *
- * Two surfaces install a resolver (the settings page and the palette) and they
- * unmount in no fixed order, so an unconditional clear on unmount would tear
- * down a resolver the OTHER surface had since installed, leaving the manifest
- * answering `false` for a machine that is in fact bound.
- */
+/** Closing one surface must leave the other live resolvers intact. */
 export function clearWebProjectResolver(resolve: () => WebProject): void {
-  if (webProjectResolver === resolve) webProjectResolver = null;
+  for (const owner of Object.keys(projectResolvers) as ResolverOwner[]) {
+    if (projectResolvers[owner] === resolve) delete projectResolvers[owner];
+  }
 }
 
 export function hasWebMachineBinding(): boolean {
-  return webProjectResolver?.().bound ?? false;
+  return webProject()?.bound ?? false;
 }
 
 /** Whether any of these settings is reachable right now. */

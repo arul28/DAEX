@@ -1,4 +1,5 @@
 import { Worker } from "node:worker_threads";
+import { markUsageStatsPhase, USAGE_STATS_TIMEOUT } from "../../../shared/usageStatsTimeout";
 import type { SqlValue } from "../state/kvDb";
 
 export type DailyUsageDatabase = { dbPath: string; projectId: string };
@@ -38,6 +39,7 @@ try {
   if (db.prepare("PRAGMA journal_mode").get()?.journal_mode !== "wal") {
     throw new Error("Daily usage reads require WAL");
   }
+  parentPort.postMessage("ready");
   parentPort.on("message", ({ mode, sql, params }) => {
     if (mode === "close") return close();
     try {
@@ -117,12 +119,17 @@ export async function runUsageStatsReads<T>(
   worker.once("exit", release);
 
   return new Promise<T>((resolve, reject) => {
+    let ready = false;
     let closing = false;
     let settled = false;
     let failure: Error | undefined;
     let shutdownLimit: ReturnType<typeof setTimeout> | undefined;
     let forceStop: ReturnType<typeof setTimeout> | undefined;
-    const deadline = setTimeout(() => stop(new Error("Usage statistics read timed out.")), READ_TIMEOUT_MS);
+    const deadline = setTimeout(() => {
+      const error = new Error(USAGE_STATS_TIMEOUT);
+      markUsageStatsPhase(error, closing ? "close" : ready ? "read" : "init");
+      stop(error);
+    }, READ_TIMEOUT_MS);
     deadline.unref();
     const onAbort = () => stop(new DOMException("Usage statistics read cancelled.", "AbortError"));
 
@@ -158,6 +165,12 @@ export async function runUsageStatsReads<T>(
 
     function advance(rows: unknown) {
       if (closing) return;
+      // The first query is already queued. Only row objects, arrays or null
+      // are query results, so this signal must not advance the plan.
+      if (rows === "ready") {
+        ready = true;
+        return;
+      }
       try {
         const step = plan.next(rows);
         if (step.done) return stop(readFailed);

@@ -6,6 +6,7 @@ import { runWithConcurrency } from "../../../../desktop/src/shared/concurrency";
 import { ADE_DIR_NAMES } from "../../../../desktop/src/shared/adeDirNames";
 import { resolveAdeLayout, type AdeLayoutPaths } from "../../../../desktop/src/shared/adeLayout";
 import { folderIsNotAnswering, folderReadGuard } from "../projects/projectFolderPresence";
+import { withScopeSnapshot } from "../projects/scopeSnapshot";
 import { publicAccountProjectFields } from "../projects/publicProjectRecord";
 import { normalizeGitRemoteIdentity } from "../../../../desktop/src/shared/crossMachineHandoff";
 import { pathKey, pathsEqual } from "../../../../desktop/src/main/services/shared/pathCompare";
@@ -207,7 +208,7 @@ export type RosterLiveDb = {
 
 export type RosterScopeRegistry = {
   /** Non-booting lookup; null when the project is not currently booted. */
-  getIfBooted(projectId: string): Promise<RosterBootedScope> | null;
+  getIfBooted(projectId: string, until?: AbortSignal): Promise<RosterBootedScope> | null;
   /** A project refused as too slow to open: its folder is not read here. */
   isOpenBlocked(projectId: string): boolean;
 };
@@ -1487,12 +1488,13 @@ async function buildRosterProject(
   currentScan: () => boolean,
   scopeRegistry: RosterScopeRegistry,
   activeDbPaths: Set<string>,
+  until: AbortSignal,
   logger?: Pick<Logger, "warn"> | null,
   account: RosterAccountFields = {},
 ): Promise<SyncRosterProject> {
   let bootedPromise: Promise<RosterBootedScope> | null = null;
   try {
-    bootedPromise = scopeRegistry.getIfBooted(record.projectId);
+    bootedPromise = scopeRegistry.getIfBooted(record.projectId, until);
   } catch {
     // A booted-scope overlay is best-effort; fall back to disk-only fidelity.
   }
@@ -1986,7 +1988,8 @@ export async function buildRosterSnapshot(args: BuildRosterSnapshotArgs): Promis
     if (index > 0) await new Promise<void>((resolve) => setImmediate(resolve));
     const record = records[index]!;
     const account = publicAccountProjectFields(record, readAccountUserId);
-    const building = buildRosterProject(record, current, args.scopeRegistry, activeDbPaths, args.logger, account);
+    const building = withScopeSnapshot((until) =>
+      buildRosterProject(record, current, args.scopeRegistry, activeDbPaths, until, args.logger, account));
     const project = await building.catch((error) => {
       args.logger?.warn?.("sync_host.roster_project_build_failed", {
         projectId: record.projectId,

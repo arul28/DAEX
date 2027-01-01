@@ -25137,6 +25137,22 @@ export function createAgentChatService(args: {
     });
   };
 
+  /**
+   * Whether this chat is genuinely closed/gone (deleted, closing, evicted from
+   * `managedSessions`, archived, or explicitly disposed), rather than a resting
+   * chat that loaded ended after a brain stop (`row.status` of `"completed"`,
+   * `"detached"`, etc.). A resting chat is an ordinary idle chat whose next
+   * send reopens it.
+   */
+  const isManagedChatPermanentlyClosed = (managed: ManagedChatSession): boolean => {
+    if (managed.deleted || managed.closing) return true;
+    if (managedSessions.get(managed.session.id) !== managed) return true;
+    const row = sessionService.get(managed.session.id);
+    if (!row || Boolean(row.archivedAt) || row.status === "disposed") return true;
+    if (!managed.closed) return false;
+    return managed.session.status !== "ended";
+  };
+
   type HandoffBlockedReason = { kind: "turn_active" | "awaiting_input" | "closed"; message: string };
 
   const resolveHandoffBlockedReason = (
@@ -25152,8 +25168,9 @@ export function createAgentChatService(args: {
       kind: "awaiting_input",
       message: "Resolve the current approval or question before handing off this chat.",
     };
-    if (managed.closed) return { kind: "closed", message: "This chat is no longer available for handoff." };
+    if (isManagedChatPermanentlyClosed(managed)) return { kind: "closed", message: "This chat is no longer available for handoff." };
     if (managed.session.status === "active") return turnActive;
+    if (managed.awaitingInputAtLoad) return awaitingInput;
     if (!managed.runtime) {
       return deriveTranscriptTurnActive(transcript ?? readTranscriptEnvelopes(managed)) ? turnActive : null;
     }
@@ -31032,9 +31049,14 @@ export function createAgentChatService(args: {
     closedMessage = "The chat was closed before it got this message.",
   ): (() => void) => {
     const { closing, closed } = managed ?? {};
+    const wasManaged = Boolean(managed && managedSessions.get(managed.session.id) === managed);
     return () => {
       if (managed?.deleted) throw new Error("This chat was deleted.");
-      if ((managed?.closing && !closing) || (managed?.closed && !closed)) {
+      if (
+        (managed?.closing && !closing)
+        || (managed?.closed && !closed)
+        || (wasManaged && managed && managedSessions.get(managed.session.id) !== managed)
+      ) {
         throw new AdeExpectedError(closedMessage, "user");
       }
     };
@@ -32928,7 +32950,7 @@ export function createAgentChatService(args: {
     managed: ManagedChatSession,
     continueText: string | null,
   ): Promise<void> => {
-    if (managed.closed) return;
+    if (isManagedChatPermanentlyClosed(managed)) return;
     // A send got there first; its turn start already took the held queue.
     if (managed.turnAcceptedAt || runtimeMidTurn(managed) || managed.session.status === "active") return;
     // A new limit came in first: the queue waits for that one.
@@ -33151,7 +33173,8 @@ export function createAgentChatService(args: {
       return null;
     }
     if (liveForeignChatRuntimeOwner(sessionId) || accountUnknownFromOtherHome(readPersistedState(sessionId))) return null;
-    if (resolveHandoffBlockedReason(managed)) return null;
+    const blocked = resolveHandoffBlockedReason(managed);
+    if (blocked && !(blocked.kind === "awaiting_input" && !hasLivePendingInput(managed))) return null;
     if (
       accountSwitchesInFlight.has(sessionId)
       || usageLimitMoveInFlight.has(sessionId)
@@ -33821,12 +33844,17 @@ export function createAgentChatService(args: {
     const managed = ensureManagedSession(normalizedSessionId);
     // The account may be named by its email; compare and record its id.
     const targetId = requestedAccountId(managed.session.provider, instanceId) ?? instanceId.trim();
-    if (resolveHandoffBlockedReason(managed)
+    const blocked = resolveHandoffBlockedReason(managed);
+    if (blocked
       || accountSwitchesInFlight.has(normalizedSessionId)
       || pendingUsageLimitMoves.has(normalizedSessionId)
       || usageLimitMoveInFlight.has(normalizedSessionId)
       || usageLimitHandoffInFlight.has(normalizedSessionId)) {
-      return { ok: false, reason: "busy", message: "Wait for this turn to finish." };
+      return {
+        ok: false,
+        reason: blocked?.kind === "closed" ? "failed" : "busy",
+        message: blocked?.kind === "closed" || blocked?.kind === "awaiting_input" ? blocked.message : "Wait for this turn to finish.",
+      };
     }
     // A saved key or custom provider pays for these turns, not the account.
     if (managed.session.presetId?.trim() || managed.session.credentialId?.trim()) {
@@ -41950,7 +41978,12 @@ export function createAgentChatService(args: {
     status: TerminalSessionStatus,
     options?: { exitCode?: number | null; summary?: string | null }
   ): Promise<void> => {
-    if (managed.endedNotified) return;
+    // A resting chat loaded ended (`endedNotified = true`, `row.status = "completed"`
+    // or `"detached"`) must still transition its row to `"disposed"`, settle its
+    // schedules, and evict itself when explicitly disposed.
+    const explicitlyDisposingResting = status === "disposed" && managed.endedNotified
+      && sessionService.get(managed.session.id)?.status !== "disposed";
+    if (managed.endedNotified && !explicitlyDisposingResting) return;
     managed.endedNotified = true;
     clearSubagentSnapshots(managed.session.id);
     flushBufferedText(managed);
@@ -106639,7 +106672,7 @@ export function createAgentChatService(args: {
     const pin = confirmedOpenCodeReconnect(before, update, false);
     const check = () => {
       assertChatRuntimeOwnedHere(id, "reconnect");
-      if (managedSessions.get(id) !== managed || managed.deleted || managed.closed || session.modelId !== baseId
+      if (isManagedChatPermanentlyClosed(managed) || session.modelId !== baseId
         || managed.awaitingInputAtLoad || (session.surface ?? "work") !== "work"
         || originalRuntime !== managed.runtime || originalId !== resumeId() || session.sideChatParentSessionId
         || hasUnattendedLineage(session) || hasTurnStartInFlight(id)
@@ -106786,7 +106819,7 @@ export function createAgentChatService(args: {
     const explicitPayer = update.connection !== undefined || explicitOpenCode || update.cloudApiKey !== undefined;
     const cannotChangePayer = () => Boolean(runtimeActor || managed.session.sideChatParentSessionId
       || hasUnattendedLineage(managed.session) || accountSwitchesInFlight.has(sessionId)
-      || hasTurnStartInFlight(sessionId) || runtimeMidTurn(managed) || hasLivePendingInput(managed)
+      || hasTurnStartInFlight(sessionId) || runtimeMidTurn(managed) || hasOpenQuestion(managed)
       || resolveHandoffBlockedReason(managed));
     if (update.cloudKeyVersion !== undefined && update.cloudApiKey === undefined) {
       throw new AdeExpectedError("Choose the Cloud API key and its model together.", "user");
@@ -107318,6 +107351,7 @@ export function createAgentChatService(args: {
         // Held until the chat has the model too: a second switch in between would lose Copilot's session to a refusal of
         // the first one.
         copilotSwitches.add(managed);
+        const wasClosedBeforeCopilotSwitch = managed.closed;
         try {
           await switchCopilotModel(managed, model, effort, contextTier,
             copilotAutoTier !== undefined ? copilotAutoTier : (returnsToMain ? main?.copilotAutoTier : managed.session.copilotAutoTier),
@@ -107344,6 +107378,13 @@ export function createAgentChatService(args: {
           }
         } finally {
           copilotSwitches.delete(managed);
+          // A resting chat opened a temporary Copilot runtime solely to run
+          // `switchCopilotModel` consent. Tear it down once idle so it cannot
+          // sit unreaped (`managed.closed` skips idle reapers); `"idle_ttl"`
+          // preserves the Copilot session pointer for the next send.
+          if (wasClosedBeforeCopilotSwitch && managed.closed && managed.runtime?.kind === "copilot" && !managed.runtime.busy) {
+            teardownRuntime(managed, "idle_ttl");
+          }
         }
       }
     }
@@ -107787,7 +107828,10 @@ export function createAgentChatService(args: {
 
       // Pre-warm the Claude query when the user selects an Anthropic model.
       // This gives natural warmup time while the user types their message.
-      if (modelChanged && nextProvider === "claude") {
+      // Skip resting-ended chats whose row hasn't reopened yet: their next send
+      // reopens them before starting Claude, and attaching a live runtime while
+      // `managed.closed` stays true would bypass the idle reaper.
+      if (modelChanged && nextProvider === "claude" && !managed.closed) {
         ensureClaudeSessionRuntime(managed);
         prewarmClaudeQuery(managed);
       }

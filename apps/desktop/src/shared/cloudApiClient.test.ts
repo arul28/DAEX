@@ -235,6 +235,39 @@ describe("createCloudApiClient bootstrap & conditional ETag caching", () => {
     ]);
   });
 
+  it("keeps the account sign-in deadline when a stale token needs renewal", async () => {
+    vi.useFakeTimers();
+    try {
+      const reply = Promise.withResolvers<Response>();
+      const renewal = Promise.withResolvers<string>();
+      const fetch = vi.fn(() => reply.promise);
+      const accessToken = vi.fn((options?: { forceRefresh?: boolean }) =>
+        options?.forceRefresh ? renewal.promise : "initial");
+      const client = createCloudApiClient({
+        baseUrl: "https://directory.example",
+        accessToken,
+        fetch,
+      });
+      let failure: unknown;
+      void client.accountSignIns({ deadlineAtMs: Date.now() + 28_000 }).catch(error => { failure = error; });
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(fetch).toHaveBeenCalledTimes(1);
+      reply.resolve(Response.json({ code: "account_token_stale" }, { status: 401 }));
+      await vi.advanceTimersByTimeAsync(7_999);
+      expect(accessToken).toHaveBeenLastCalledWith({ forceRefresh: true });
+      expect(failure).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(failure).toMatchObject({ code: "timeout" });
+      expect(expectedErrorKind(failure)).toBe("network");
+      // A refresh that finishes after this caller timed out must not trigger another request.
+      renewal.resolve("renewed");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(fetch).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("marks local signed-out missing-token errors as expected user outcomes while leaving real HTTP 401 server errors unmarked", async () => {
     const signedOutClient = createCloudApiClient({
       baseUrl: "https://directory.example",

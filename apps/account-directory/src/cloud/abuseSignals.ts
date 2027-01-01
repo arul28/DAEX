@@ -1,7 +1,7 @@
 import { deletedAccountKey, DELETION_RECORDED_SQL } from "./deletedAccount";
 import { CLOUD_DELETED_ACCOUNT_PREFIX, type CloudSustainedCpuReport } from "./contract";
 import { workerKeyedHash } from "./freePlan";
-import { captureCloudSafety } from "./analytics";
+import { captureCloudSafety, type CloudWaitUntil } from "./analytics";
 import { alertedSince, sendOwnerAlert, type OwnerAlertEnv } from "./blocks";
 import { normalizeIpPrefixString } from "./unverifiedBackstop";
 import { logCloud, reportCloudFailure, type CloudDb, type CloudEnv, type ComputerRow } from "./store";
@@ -192,11 +192,16 @@ export async function isSignupBurstAccount(env: CloudDb, userId: string): Promis
  * account among them (preserving existing `github_used`/`github_too_new`/`github_checking` holds,
  * GitHub-claimed, card-unlocked, exempt, comp, and paid accounts).
  */
-async function holdBurstUnverifiedAccounts(env: CloudDb, accounts: readonly string[], now: number): Promise<number> {
+async function holdBurstUnverifiedAccounts(
+  env: CloudDb,
+  accounts: readonly string[],
+  now: number,
+  options: { emitSafety?: boolean } = {},
+): Promise<{ inserted: number; held: number }> {
   const liveIds = [...new Set(accounts.filter((id) => !id.startsWith(CLOUD_DELETED_ACCOUNT_PREFIX)))];
-  if (liveIds.length === 0) return 0;
+  if (liveIds.length === 0) return { inserted: 0, held: 0 };
   const idsJson = JSON.stringify(liveIds);
-  const [, updated] = await env.DB.batch([
+  const [insertedRes, updated] = await env.DB.batch([
     env.DB.prepare(`
       insert or ignore into cloud_signup_burst_holds (user_id, held_at)
       select value, ?1 from json_each(?2)
@@ -218,15 +223,18 @@ async function holdBurstUnverifiedAccounts(env: CloudDb, accounts: readonly stri
       returning user_id
     `).bind(now, idsJson),
   ]);
+  const inserted = insertedRes?.meta?.changes ?? 0;
   const heldIds = ((updated?.results ?? []) as Array<{ user_id: string }>).map((row) => row.user_id);
   const held = heldIds.length;
   if (held > 0) {
     logCloud("cloud.signup_burst_held", { accounts: liveIds.length, held });
-    for (const id of heldIds) {
-      captureCloudSafety(env as OwnerAlertEnv, undefined, id, "burst_hold", "signup_burst", now, { operation: "signup" });
+    if (options.emitSafety !== false) {
+      for (const id of heldIds) {
+        captureCloudSafety(env as OwnerAlertEnv, undefined, id, "burst_hold", "signup_burst", now, { operation: "signup" });
+      }
     }
   }
-  return held;
+  return { inserted, held };
 }
 
 /**
@@ -257,6 +265,47 @@ function qualifyingBurstMembers(
 }
 
 /**
+ * Flags email-alias shapes heavily abused by automated disposable-Gmail / bulk-alias sign-up farms
+ * (`googlemail.com`, `+tag` subaddressing, and 3+ dots in a Gmail local part). Only used on
+ * password/OTP sign-ups with no OAuth provider to apply a soft GitHub-verification hold (never a
+ * ban), so legitimate users with such addresses still unlock cleanly by connecting GitHub or a card.
+ */
+export function suspiciousUnverifiedEmailAliasReason(email: string): "googlemail" | "plus_alias" | "gmail_multi_dot" | null {
+  const lower = email.trim().toLowerCase();
+  const at = lower.lastIndexOf("@");
+  if (at <= 0 || at >= lower.length - 1) return null;
+  const local = lower.slice(0, at);
+  const domain = lower.slice(at + 1);
+  if (domain === "googlemail.com") return "googlemail";
+  if (local.includes("+")) return "plus_alias";
+  if (domain === "gmail.com" && (local.match(/\./g)?.length ?? 0) >= 3) return "gmail_multi_dot";
+  return null;
+}
+
+/**
+ * Durably holds one unverified Free account (same soft GitHub-verification hold as burst sign-ups)
+ * so disposable-alias bot sign-ups cannot draw unverified Free Models or free credits without
+ * connecting a 30+ day GitHub account or a card. Never affects paid, comp, or verified accounts.
+ */
+export async function holdSuspiciousEmailAliasAccount(
+  env: OwnerAlertEnv,
+  userId: string,
+  reason: "googlemail" | "plus_alias" | "gmail_multi_dot",
+  now: number,
+  waitUntil?: CloudWaitUntil,
+): Promise<void> {
+  try {
+    const { inserted } = await holdBurstUnverifiedAccounts(env, [userId], now, { emitSafety: false });
+    if (inserted > 0) {
+      logCloud("cloud.suspicious_email_alias_held", { userId, reason });
+      captureCloudSafety(env, waitUntil, userId, "burst_hold", `email_alias:${reason}`, now, { operation: "signup" });
+    }
+  } catch (error) {
+    reportCloudFailure("cloud.suspicious_email_alias_hold_failed", { userId, message: error instanceof Error ? error.message : "unknown" });
+  }
+}
+
+/**
  * The owner's sign-up burst alert + automatic unverified hold (README, "ADE Cloud safety"): when
  * sign-ups from this hashed IP/prefix reach {@link SIGNUP_BURST_HOLD_COUNT} (3) in 15 minutes,
  * {@link SIGNUP_BURST_PER_IP_HOUR} (5) in 60 minutes, or {@link SIGNUP_BURST_DAY_HOLD_COUNT} (6)
@@ -271,6 +320,7 @@ export async function alertSignupBurst(
   ipHash: string,
   now: number,
   signedUpAt: number = now,
+  options: { skipSelfHold?: boolean } = {},
 ): Promise<void> {
   try {
     const rows = await env.DB.prepare(
@@ -281,7 +331,8 @@ export async function alertSignupBurst(
     const hourAccounts = qualifyingBurstMembers(list, signedUpAt, SIGNUP_BURST_WINDOW_MS, SIGNUP_BURST_PER_IP_HOUR);
     const dayAccounts = qualifyingBurstMembers(list, signedUpAt, DAY_MS, SIGNUP_BURST_DAY_HOLD_COUNT);
     const blockedPeer = await hasBlockedSignupFromIp(env, ipHash, signedUpAt);
-    const heldAccounts = [...new Set([...rapidAccounts, ...hourAccounts, ...dayAccounts, ...(blockedPeer ? [userId] : [])])];
+    const heldAccounts = [...new Set([...rapidAccounts, ...hourAccounts, ...dayAccounts, ...(blockedPeer ? [userId] : [])])]
+      .filter((id) => !options.skipSelfHold || id !== userId);
     if (heldAccounts.length === 0) return;
     await holdBurstUnverifiedAccounts(env, heldAccounts, now);
     if (hourAccounts.length < SIGNUP_BURST_PER_IP_HOUR) return;

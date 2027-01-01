@@ -88,6 +88,18 @@ describe("migrateAdeDir", () => {
     expect(read(".git/worktrees/outside/gitdir").trim()).toBe(path.join(os.tmpdir(), "elsewhere", ".git").replace(/\\/g, "/"));
   });
 
+  it("leaves Git records alone if a peer creates a real .ade during project discovery", async () => {
+    seedProjectWithLanes();
+    fs.renameSync(path.join(root, ".ade"), path.join(root, ".daex"));
+    const opening = migrateAdeDir(project());
+    write(".ade/ade.db", "peer");
+
+    await expect(opening).resolves.toMatchObject({ action: "both-exist" });
+    expect(read(".ade/ade.db")).toBe("peer");
+    expect(read(".daex/ade.db")).toBe("database");
+    expect(read(".git/worktrees/lane-b/gitdir").trim()).toBe("../../../.ade/worktrees/lane-b/.git");
+  });
+
   it("leaves both folders alone when both hold data, and the resolver keeps the one with the state", async () => {
     write(".ade/ade.db", "old");
     write(".daex/skills/x/SKILL.md", "from a teammate's commit");

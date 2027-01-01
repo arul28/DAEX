@@ -112,7 +112,7 @@ export function BotsPage({ standalone = false }: { standalone?: boolean }) {
   // The tab opened: read the registry again. On the hosted web client this is
   // how a "needs you" raised on another machine shows up.
   useEffect(() => {
-    void refreshBots();
+    void refreshBots({ joinPending: true });
   }, []);
 
   // `/bots?new=1` (the command palette's "New scout") opens the sheet once.

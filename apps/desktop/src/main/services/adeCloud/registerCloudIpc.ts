@@ -56,6 +56,7 @@ import { isTrustedAdeRendererSenderOrWarn } from "../ipc/trustedRendererSender";
 import { captureError } from "../../../shared/sentry/capture";
 import { failureReason } from "../../sentry/desktopFailure";
 import {
+  ACCOUNT_REQUEST_TIMEOUT_MS,
   cloudAccessDepsFor,
   cloudAccessEnabled,
   cloudNoProviderSentence,
@@ -622,10 +623,12 @@ export function registerCloudIpc(args: {
   // The account server resolves dedicated Cloud keys, exclusions and legacy
   // records by the same rules it uses to admit a launch. Never wake a lane.
   ipcMain.handle(IPC.cloudProviderKeys, async (event): Promise<CloudProviderKeySummary[] | null> => {
+    // Leave time for the unknown result to reach the renderer before the IPC deadline, even on retry.
+    const deadlineAtMs = Date.now() + DESKTOP_CLOUD_TOKEN_WAIT_MS + ACCOUNT_REQUEST_TIMEOUT_MS;
     if (!isTrustedAdeRendererSenderOrWarn(event, logger, IPC.cloudProviderKeys)) return null;
     const owner = account().getStatus().userId;
     if (!owner) return null;
-    const answer = await accountApi().accountSignIns().catch((error: unknown) => {
+    const answer = await accountApi().accountSignIns({ deadlineAtMs }).catch((error: unknown) => {
       logger.warn("cloud.provider_keys_read_failed", { reason: failureReason(error) });
       return null;
     });

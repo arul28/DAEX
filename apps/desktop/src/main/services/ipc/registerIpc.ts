@@ -246,6 +246,7 @@ import type { ProductAnalyticsService } from "../analytics/productAnalyticsServi
 import { createAccountSignInAnalytics } from "../analytics/accountSignInAnalytics";
 import { NO_NOTE_FEEDBACK_MESSAGE, sendSentryUserFeedback } from "../../sentry/userFeedback";
 import { IpcHandlerTimeoutError } from "../../sentry/ipcHandlerTimeout";
+import { markSyncReadPhase } from "../../sentry/ipcCallScope";
 import { reportDesktopFailure } from "../../sentry/desktopFailure";
 import { armDeadline } from "../../../shared/deadlineTimer";
 import { noteRendererMemory } from "../../rendererMemoryLedger";
@@ -2230,6 +2231,7 @@ export function registerIpc({
     params: Record<string, unknown>,
     viaService: (service: ReturnType<typeof createSyncService>) => Promise<T> | T,
   ): Promise<T> => {
+    markSyncReadPhase(method, "service");
     const service = await resolveOptionalSyncService();
     if (service) return await viaService(service);
     const pool = localRuntimeConnectionPool ?? projectRecoveryConnectionPool;

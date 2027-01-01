@@ -443,6 +443,7 @@ import { BRAIN_HEARTBEAT_STALE_MS, readBrainHeartbeat, servesMachineRuntimeEndpo
 import { readExistingOsBoundKeyMaterialAsync } from "./services/credentials/osBoundKeyMaterial";
 import { createBrainLogger } from "./services/runtime/brainLogger";
 import { noteAgentTurnSettled, readBrainClientPresence } from "./services/runtime/brainIdleMemory";
+import { createLinuxBrowserTabs, supportsHeadlessBrowser } from "./services/builtInBrowser/linuxBrowserTabs";
 import { attachChatToLaneScreenBrowser } from "./services/builtInBrowser/laneScreenBrowserAttach";
 import { resolveContinueAfterRestart } from "./services/runtime/continueAfterRestartStore";
 import { createPushRegistrationStore } from "./services/push/pushRegistrationStore";
@@ -3480,12 +3481,18 @@ export async function createAdeRuntime(args: {
     // The bots scope gets the browser too: a scout on a computer with the
     // desktop app open browses in DAEX's browser as a project's CTO does, and
     // with none attached an open says to use the scout's own screen.
+    const headlessBrowser = (!chatOnlyRuntime || scoutSeats) && supportsHeadlessBrowser(process.platform, isAdeCloudComputer(), process.env)
+      ? createLinuxBrowserTabs({
+        projectRoot, logger, cloud: isAdeCloudComputer(),
+        heldBy: (id) => macDesktopService?.personControlling(id) ?? null,
+      }) : null;
     const browserSurface = chatOnlyRuntime && !scoutSeats
       ? null
       : {
         remoteBrowserForwarder: createRemoteBrowserForwarder({
           emitEvent: (payload) => pushEvent("runtime", payload),
           logger,
+          headless: headlessBrowser,
           noDesktopNextStep: (url) => (macDesktopService?.supportsLaneDisplaySync()
             ? scoutSeats
               ? `No ${BRAND.NAME} Desktop is attached to this computer. Open the page on your own screen instead: daex screen start --text, then daex screen open ${url} --text (then daex screen observe --text).`

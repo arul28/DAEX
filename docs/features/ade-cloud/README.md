@@ -4612,7 +4612,8 @@ migration `0106_cloud_repo_snapshots.sql`):
   origin's default branch (`setUpRepositoryOnThisMachine` -> `projectCopyService`
   `refresh` -> `syncSnapshotCheckout`). It holds for a new lane, the main folder and
   a runner, for lean (`daex.leanPrimary=true`) and full checkouts. It records the
-  cloud git credential helper (a snapshot has none) and keeps `node_modules/`.
+  cloud git credential helper (a snapshot has none). Verified installs stay outside
+  Node’s search path until the destination is checked.
 - **Once, before the folder is a project there:** after that, a chat or a person can
   work in it, so nothing moves it (`refresh` runs for a folder that is found, never
   for a registered one, and the outcome is kept in the launch's boot state). A
@@ -4627,8 +4628,22 @@ migration `0106_cloud_repo_snapshots.sql`):
   the code its chat sends with each command. The log line
   `cloud_boot_launch.clone_done` has `snapshotUsed` (the folder came from a
   snapshot) and `snapshotUpdated` (it got the newest code).
-- **Warm installs and refresh:** the lane worktree gets the snapshot's
-  `node_modules` and skips redundant JS installs when the lockfile SHA-256 matches.
+- **Warm installs and refresh:** the temporary fork checks root and nested npm
+  installs against the default branch, npm’s install record and locally cached
+  archives pinned by SHA-512 (enabled only for computers reporting the
+  `snapshot_deps` feature, so older images stay on root lockfile hashes without
+  refresh loops during rollout). It saves only complete verified groups, including
+  declared workspace links and non-hoisted packages. The snapshot fingerprint
+  binds the input files, npm record, links and tree digests. The fork reads
+  package contents and checks the digests again after the 12-second gate.
+  At startup the runtime trusts the sealed per-account snapshot for payload
+  bytes. It checks origin, both checkouts, workspace membership, npm records,
+  package directories, links and command eligibility before publishing a
+  group by rename or by copy-on-write clone for a managed copy. The verified
+  manifest covers npm overrides. Local spares keep their existing rules. Changed inputs, old snapshots without an inventory,
+  missing archives, unsupported workspace patterns, required build scripts
+  and unsupported clone operations leave the configured install in charge.
+  pnpm, Yarn and Bun also run normal setup because they lack equivalent proof.
   The computer asks for a new snapshot (`POST /cloud/snapshots/refresh`) when lockfiles
   changed or the snapshot is >=20 commits behind.
 - **First-launch notice & CLI:** Cold eligible first launches surface

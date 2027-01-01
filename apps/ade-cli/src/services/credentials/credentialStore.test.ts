@@ -30,11 +30,7 @@ import {
   resolveOsBoundKeyMaterialBinding,
   type MacKeychainCommands,
 } from "./osBoundKeyMaterial";
-import {
-  readOrCreateWindowsDpapiMaterial,
-  readOrCreateWindowsDpapiMaterialAsync,
-  resolveWindowsDpapiPowerShellPath,
-} from "./windowsDpapiMaterial";
+import * as dpapi from "./windowsDpapiMaterial";
 
 let tempDir = "";
 
@@ -237,7 +233,7 @@ describe("EncryptedFileCredentialStore", () => {
       process.env.SystemRoot = path.join(tempDir, "attacker-system-root");
       process.env.windir = path.join(tempDir, "attacker-windir");
       try {
-        const resolved = resolveWindowsDpapiPowerShellPath();
+        const resolved = dpapi.resolveWindowsDpapiPowerShellPath();
         expect(path.win32.isAbsolute(resolved)).toBe(true);
         expect(resolved.toLowerCase()).toMatch(
           /\\system32\\windowspowershell\\v1\.0\\powershell\.exe$/,
@@ -261,14 +257,14 @@ describe("EncryptedFileCredentialStore", () => {
       delete process.env.VITEST;
       try {
         const syncDir = path.join(tempDir, "sync-dpapi");
-        const syncMaterial = readOrCreateWindowsDpapiMaterial(syncDir);
+        const syncMaterial = dpapi.readOrCreateWindowsDpapiMaterial(syncDir);
         const protectedKeyPath = path.join(syncDir, ".credential-key.dpapi");
         const protectedKey = fs.readFileSync(protectedKeyPath, "utf8");
 
         expect(syncMaterial).toHaveLength(32);
         expect(protectedKey).toContain("ADE_WINDOWS_DPAPI_KEY_V1");
         expect(protectedKey).not.toContain(syncMaterial.toString("base64"));
-        expect(readOrCreateWindowsDpapiMaterial(syncDir)).toEqual(syncMaterial);
+        expect(dpapi.readOrCreateWindowsDpapiMaterial(syncDir)).toEqual(syncMaterial);
 
         const store = new EncryptedFileCredentialStore({ secretsDir: syncDir });
         store.setSync("account.session.v1", "windows-account-session");
@@ -300,10 +296,13 @@ describe("EncryptedFileCredentialStore", () => {
         }).getSync("account.session.v1")).toBe("custom-key-location");
 
         const asyncDir = path.join(tempDir, "async-dpapi");
-        const asyncMaterial = await readOrCreateWindowsDpapiMaterialAsync(asyncDir);
+        const asyncMaterial = await dpapi.readOrCreateWindowsDpapiMaterialAsync(asyncDir);
         expect(asyncMaterial).toHaveLength(32);
         expect(fs.readFileSync(path.join(asyncDir, ".credential-key.dpapi"), "utf8"))
           .not.toContain(asyncMaterial.toString("base64"));
+        dpapi.invalidateWindowsDpapiMaterial(asyncDir);
+        const reopened = await dpapi.readExistingWindowsDpapiMaterialAsync(asyncDir);
+        expect(reopened?.equals(asyncMaterial)).toBe(true);
       } finally {
         if (previousNodeEnv === undefined) delete process.env.NODE_ENV;
         else process.env.NODE_ENV = previousNodeEnv;
@@ -311,7 +310,7 @@ describe("EncryptedFileCredentialStore", () => {
         else process.env.VITEST = previousVitest;
       }
     },
-    20_000,
+    60_000,
   );
 
   it("persists credentials encrypted on disk", async () => {

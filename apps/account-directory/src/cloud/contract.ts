@@ -3238,14 +3238,18 @@ export const CLOUD_COMPUTER_COMMANDS = {
  * /cloud/instances/:id/use`), so a timer's wakes can be left out of the idle
  * cleanup's clock without missing the person (`timerIdle.ts`). `scout_move`: it
  * can hand its Scouts over to another computer of a move, and take them
- * (`ade cloud adopt-scouts`).
+ * (`ade cloud adopt-scouts`). `snapshot_deps`: it reads verified npm dependency
+ * inventories under `.git/daex-snapshot-deps` and validates `ADE_SNAPSHOT_LOCKFILE_HASH`
+ * against the inventory SHA-256; older images without it keep lockfile-only
+ * fingerprints so they never loop on snapshot refresh during rollout.
  * A computer that reported no list is an older
  * image. The computer also names them on each queue read
  * (`CLOUD_COMPUTER_FEATURES_HEADER`), which is what decides that read.
  */
 /** This reader verifies a direct connection before launching or delivering a message. */
 export const CLOUD_CONNECTION_FEATURE = "direct_connections";
-export const CLOUD_COMPUTER_FEATURES = ["chat_queue", "chat_controls", "remote_wake", "session_edits", "chat_restore", "person_use", "scout_move", CLOUD_CONNECTION_FEATURE] as const;
+export const CLOUD_SNAPSHOT_DEPS_FEATURE = "snapshot_deps";
+export const CLOUD_COMPUTER_FEATURES = ["chat_queue", "chat_controls", "remote_wake", "session_edits", "chat_restore", "person_use", "scout_move", CLOUD_CONNECTION_FEATURE, CLOUD_SNAPSHOT_DEPS_FEATURE] as const;
 export type CloudComputerFeature = typeof CLOUD_COMPUTER_FEATURES[number];
 /** The header a computer names its features in on its queue reads (`GET /cloud/instances/:id/messages`): a comma list. */
 export const CLOUD_COMPUTER_FEATURES_HEADER = "x-ade-computer-features";

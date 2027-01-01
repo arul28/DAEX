@@ -352,7 +352,7 @@ export type CloudProvider = {
    * provider's refusal; only when the server can't be reached. `phoneId`: the
    * held phone; the server refuses `phone_not_running` when it is not the live one.
    */
-  phoneCall?(input: CloudPhoneCallRequest, options?: { timeoutMs?: number; signal?: AbortSignal }): Promise<{ status: number; type: string | null; body: Buffer }>;
+  phoneCall?(input: CloudPhoneCallRequest, options?: { timeoutMs?: number; signal?: AbortSignal; beforeSend?: () => void }): Promise<{ status: number; type: string | null; body: Buffer }>;
   /**
    * The account this client acts for (`cloudAccessKey`), when it knows it. A
    * client is made per call, so this, not the object, says two are the same

@@ -124,18 +124,21 @@ jobs:
           src/commands/deeplinks.test.ts
           src/lib/cliDelegation.test.ts
           src/lib/trustedWindowsTools.test.ts
+          src/sentry/initBrain.test.ts
           src/serviceManager/common.test.ts
           src/serviceManager/installWindows.test.ts
           src/serviceManager/windowsFastRestart.test.ts
           src/serviceManager/processAncestry.test.ts
           src/services/builtInBrowser/desktopBridgeClient.test.ts
           src/services/credentials/credentialStore.test.ts
+          src/services/credentials/windowsDpapiMaterial.test.ts
           src/services/machineDesktop/machineDesktopFileSend.test.ts
           src/services/projects/machineLayout.test.ts
           src/services/projects/projectHome.test.ts
           src/services/projects/projectIconResolver.test.ts
           src/services/projects/projectMove/moveGitLinks.test.ts
           src/services/projects/projectRegistry.test.ts
+          src/services/projects/projectScope.test.ts
           src/services/runtime/adeCliShim.test.ts
           src/services/runtime/brainCleanIdleExit.test.ts
           src/services/runtime/brainQuietAutoUpdater.test.ts
@@ -199,6 +202,8 @@ jobs:
           src/main/services/uiProtocol/legacyOriginMigration.test.ts
           src/renderer/lib/pathUtils.test.ts
           src/renderer/components/chat/sideChatState.test.ts
+          src/main/services/projects/adeDirMigration.test.ts
+          src/main/services/projects/projectRemovalGuard.test.ts
           src/main/services/shared/pathCompare.test.ts
           src/main/services/lanes/hotSpareFs.test.ts
           src/main/services/chat/codexApprovalContainment.test.ts
@@ -219,6 +224,8 @@ jobs:
           src/shared/pathCase.test.ts
           src/shared/pathContainment.test.ts
           src/shared/artifactStreamUrl.test.ts
+          src/shared/sentry/eventFilter.test.ts
+          src/main/services/account/accountBridge.test.ts
           src/main/services/remoteRuntime/remoteBootstrap.test.ts
 
       - name: Test Windows PowerShell session-reference prompt
@@ -269,3 +276,4 @@ jobs:
           src/main/services/sync/deviceRegistryService.test.ts
           src/main/services/sync/syncHostService.test.ts
           src/main/services/sync/syncService.test.ts
+          src/shared/cloudApiClient.test.ts
