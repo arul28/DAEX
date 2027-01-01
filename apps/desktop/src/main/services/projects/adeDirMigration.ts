@@ -5,13 +5,14 @@ import {
   chooseMachineHomeDirName,
   dataFolderNames,
   forgetResolvedAdeDirs,
+  isAtOwnPlace,
   isRealDirectory,
   linkLeadsTo,
   lstatOrNull,
   machineAdeHomeHoldsState,
   projectAdeDirHoldsState,
 } from "../../../shared/adeDirNames";
-import { isPathInside } from "../shared/pathCompare";
+import { isPathInside, pathsEqual } from "../shared/pathCompare";
 import { isWindowsUncLikePath } from "../shared/utils";
 import { runGit } from "../git/git";
 import { forgetResolvedAdeLayouts } from "../../../shared/adeLayout";
@@ -203,9 +204,7 @@ function isEmptyDirectory(dir: string): boolean {
 }
 
 /** The repository's common git dir for a checkout at `root`, or null. Reads files only. */
-function resolveCommonGitDir(root: string): string | null {
-  const dotGit = path.join(root, ".git");
-  const stat = lstatOrNull(dotGit);
+function resolveCommonGitDir(dotGit: string, stat = lstatOrNull(dotGit)): string | null {
   if (!stat) return null;
   let gitDir: string;
   if (stat.isDirectory()) {
@@ -213,7 +212,7 @@ function resolveCommonGitDir(root: string): string | null {
   } else if (stat.isFile()) {
     const match = /^gitdir:\s*(.+?)\s*$/im.exec(fs.readFileSync(dotGit, "utf8"));
     if (!match?.[1]) return null;
-    gitDir = path.resolve(root, match[1]);
+    gitDir = path.resolve(path.dirname(dotGit), match[1]);
   } else {
     return null;
   }
@@ -224,6 +223,15 @@ function resolveCommonGitDir(root: string): string | null {
     // A main checkout has no `commondir`: its git dir is the common one.
   }
   return gitDir;
+}
+
+function sameGitDirectory(previous: string, current: string | null): boolean {
+  if (previous === current) return true;
+  if (!current || !pathsEqual(previous, current)) return false;
+  // Case alone cannot authorize a write on a case-sensitive volume.
+  const a = fs.statSync(previous, { bigint: true });
+  const b = fs.statSync(current, { bigint: true });
+  return a.isDirectory() && b.isDirectory() && a.ino !== 0n && a.ino === b.ino && a.dev === b.dev;
 }
 
 /** `candidate` relative to `base` when it is inside it (by the platform's case rules), else null. */
@@ -265,10 +273,12 @@ function repointMovedWorktrees(args: {
   projectRoot: string;
   legacyDir: string;
   currentDir: string;
+  gitStat?: fs.Stats | null;
   logger?: MigrationLogger | null;
 }): { changed: number; failed: number } {
   const none = { changed: 0, failed: 0 };
-  const commonDir = resolveCommonGitDir(args.projectRoot);
+  const dotGit = path.join(args.projectRoot, ".git");
+  const commonDir = resolveCommonGitDir(dotGit, args.gitStat);
   if (!commonDir) return none;
   const adminRoot = path.join(commonDir, "worktrees");
   let entries: string[];
@@ -294,7 +304,14 @@ function repointMovedWorktrees(args: {
   };
   let changed = 0;
   let failed = 0;
+  // An async probe can go stale. Confirm the repository once, only if a
+  // record actually needs repair. No further yields occur during the writes.
+  let verifyRepository = args.gitStat !== undefined;
   const write = (file: string, content: string, what: string) => {
+    if (verifyRepository) {
+      if (!sameGitDirectory(commonDir, resolveCommonGitDir(dotGit))) throw new Error("Git directory changed during worktree repair");
+      verifyRepository = false;
+    }
     try {
       writeFileAtomically(file, content);
       changed += 1;
@@ -355,6 +372,7 @@ function repairLeftoverWorktreeRecords(args: {
   parentDir: string;
   legacyPath: string;
   currentPath: string;
+  gitStat?: fs.Stats | null;
   logger?: MigrationLogger | null;
 }): void {
   try {
@@ -362,6 +380,7 @@ function repairLeftoverWorktreeRecords(args: {
       projectRoot: args.parentDir,
       legacyDir: args.legacyPath,
       currentDir: args.currentPath,
+      gitStat: args.gitStat,
       logger: args.logger,
     });
     if (changed > 0 || failed > 0) {
@@ -391,8 +410,23 @@ export async function migrateAdeDir(args: AdeDirMigrationArgs, attempt = 0): Pro
   const legacyPath = path.join(args.parentDir, legacy);
   const logger = args.logger;
   const holdsState = args.kind === "project" ? projectAdeDirHoldsState : machineAdeHomeHoldsState;
-  const legacyStat = lstatOrNull(legacyPath);
-  const currentStat = lstatOrNull(currentPath);
+  let legacyStat = lstatOrNull(legacyPath);
+  let currentStat = lstatOrNull(currentPath);
+  let gitStat: fs.Stats | null | undefined;
+  if (args.kind === "project" && currentStat?.isDirectory() && (!legacyStat || legacyStat.isSymbolicLink())) {
+    // A slow .git lookup on an already migrated drive must not block the
+    // Brain. A peer may change either data folder while the probe runs.
+    gitStat = await fs.promises.lstat(path.join(args.parentDir, ".git")).catch((error: unknown) => {
+      const code = errorCode(error) ?? "unknown";
+      if (code !== "ENOENT") {
+        // Keep the project path out of this warning when bootstrap adds its context.
+        logger?.warn?.("daex_dir.worktree_repair_failed", { operation: "lstat_git", code, projectRoot: undefined });
+      }
+      return null;
+    });
+    legacyStat = lstatOrNull(legacyPath);
+    currentStat = lstatOrNull(currentPath);
+  }
 
   if (currentStat && isRealDirectory(currentPath)) {
     if (!legacyStat || legacyStat.isSymbolicLink()) {
@@ -401,7 +435,7 @@ export async function migrateAdeDir(args: AdeDirMigrationArgs, attempt = 0): Pro
         forgetResolvedAdeDirs();
         forgetResolvedAdeLayouts();
       }
-      repairLeftoverWorktreeRecords({ parentDir: args.parentDir, legacyPath, currentPath, logger });
+      repairLeftoverWorktreeRecords({ parentDir: args.parentDir, legacyPath, currentPath, gitStat, logger });
     }
     if (!legacyStat) return { action: "current", linked: ensureLegacyLink(currentPath, legacyPath, logger) };
     if (legacyStat.isSymbolicLink()) {
@@ -409,7 +443,7 @@ export async function migrateAdeDir(args: AdeDirMigrationArgs, attempt = 0): Pro
       if (!linked) logger?.warn?.("daex_dir.legacy_link_elsewhere", { path: legacyPath });
       return { action: "current", linked };
     }
-    if (legacyStat.isDirectory() && isEmptyDirectory(currentPath)) {
+    if (legacyStat.isDirectory() && isEmptyDirectory(currentPath) && isAtOwnPlace(args.parentDir, currentPath)) {
       // An empty new folder (made by hand, or by a build that crashed before
       // writing anything) beside the real data: `rmdir` removes only an empty
       // folder, then the move proceeds as if it was never there.
