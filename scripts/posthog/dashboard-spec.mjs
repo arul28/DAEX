@@ -68,6 +68,7 @@ export const EVENTS = Object.freeze({
   FREE_MODELS_REFUSED: "ade_free_models_refused",
   FREE_MODELS_BAR: "ade_free_models_bar",
   FREE_MODELS_DAY: "ade_free_models_day",
+  OWNER_DAY: "ade_owner_day",
   JEV_BONUS: "ade_jev_bonus",
   DAEX_VOICE: "ade_daex_voice",
   UPDATE_CONTROL: "ade_update_control",
@@ -246,6 +247,61 @@ export const PROPERTIES = Object.freeze({
   AD_SUPPRESSED: "ad_suppressed",
   ZERO_FILL_STREAK_10: "zero_fill_streak_10",
   ZERO_FILL_STREAK_25: "zero_fill_streak_25",
+  // Nightly owner P&L and operational rollup (`ade_owner_day`).
+  COMPUTED_AT_MS: "computed_at_ms",
+  SPEND_CLOUDFLARE_USD: "spend_cloudflare_usd",
+  SPEND_AGENT37_USD: "spend_agent37_usd",
+  SPEND_NOMAC_USD: "spend_nomac_usd",
+  SPEND_REVYL_USD: "spend_revyl_usd",
+  SPEND_OPENROUTER_USD: "spend_openrouter_usd",
+  SPEND_TYPESAFE_USD: "spend_typesafe_usd",
+  SPEND_COMPOSIO_USD: "spend_composio_usd",
+  SPEND_VOICE_USD: "spend_voice_usd",
+  SPEND_DISK_ESTIMATE_USD: "spend_disk_estimate_usd",
+  SPEND_COMPUTE_USD: "spend_compute_usd",
+  SPEND_DISK_USD: "spend_disk_usd",
+  SPEND_SNAPSHOTS_USD: "spend_snapshots_usd",
+  SPEND_PHONE_USD: "spend_phone_usd",
+  SPEND_FREE_MODELS_USD: "spend_free_models_usd",
+  SPEND_TOTAL_USD: "spend_total_usd",
+  FIXED_COSTS_MONTH_USD: "fixed_costs_month_usd",
+  FIXED_COSTS_DAY_USD: "fixed_costs_day_usd",
+  FIXED_COSTS_TO_DATE_USD: "fixed_costs_to_date_usd",
+  STRIPE_GROSS_USD: "stripe_gross_usd",
+  STRIPE_FEES_USD: "stripe_fees_usd",
+  STRIPE_REFUNDS_USD: "stripe_refunds_usd",
+  STRIPE_NET_USD: "stripe_net_usd",
+  STRIPE_EXCLUDED_OWNER_AND_TEST_USD: "stripe_excluded_owner_and_test_usd",
+  GRAVITY_PUBLISHER_ADS_USD: "gravity_publisher_ads_usd",
+  GRAVITY_PUBLISHER_INDEX_USD: "gravity_publisher_index_usd",
+  GRAVITY_ADVERTISE_SPEND_USD: "gravity_advertise_spend_usd",
+  INCOME_TOTAL_USD: "income_total_usd",
+  NET_USD: "net_usd",
+  AD_IMPRESSIONS: "ad_impressions",
+  AD_CLICKS: "ad_clicks",
+  AD_HIDES: "ad_hides",
+  AD_REQUESTS_TOTAL: "ad_requests_total",
+  AD_FILLED_TOTAL: "ad_filled_total",
+  CLOUD_PHONE_AD_REQUESTS: "cloud_phone_ad_requests",
+  CLOUD_PHONE_AD_FILLED: "cloud_phone_ad_filled",
+  FREE_MODELS_AD_REVENUE_USD: "free_models_ad_revenue_usd",
+  FREE_MODELS_AD_IMPRESSIONS: "free_models_ad_impressions",
+  FREE_MODELS_AD_CLICKS: "free_models_ad_clicks",
+  CLOUD_PHONE_AD_REVENUE_USD: "cloud_phone_ad_revenue_usd",
+  CLOUD_PHONE_AD_IMPRESSIONS: "cloud_phone_ad_impressions",
+  CLOUD_PHONE_AD_CLICKS: "cloud_phone_ad_clicks",
+  BALANCE_AGENT37_USD: "balance_agent37_usd",
+  BALANCE_NOMAC_USD: "balance_nomac_usd",
+  BALANCE_OPENROUTER_USD: "balance_openrouter_usd",
+  BALANCE_REVYL_CREDITS_USD: "balance_revyl_credits_usd",
+  IDLE_FAILED_SAVE_BACKLOG: "idle_failed_save_backlog",
+  IDLE_FAILED_SAVE_DISK_USD: "idle_failed_save_disk_usd",
+  OWNER_COST_USD: "owner_cost_usd",
+  GIFTED_COST_USD: "gifted_cost_usd",
+  TEST_COST_USD: "test_cost_usd",
+  FREE_COST_USD: "free_cost_usd",
+  PAID_STRIPE_COST_USD: "paid_stripe_cost_usd",
+  SOURCE_GAPS: "source_gaps",
 });
 
 /**
@@ -463,7 +519,7 @@ const NON_APP_EVENTS = Object.freeze([
   EVENTS.CLOUD_BUILD_ALLOWANCE_HIT,
   EVENTS.ARTIFACTS, EVENTS.SCOUT_TEXTS, EVENTS.UPSTREAM_TASK,
   EVENTS.GITHUB_APP_CONNECT,
-  EVENTS.FREE_MODELS_REFUSED, EVENTS.FREE_MODELS_BAR, EVENTS.FREE_MODELS_DAY, EVENTS.JEV_BONUS,
+  EVENTS.FREE_MODELS_REFUSED, EVENTS.FREE_MODELS_BAR, EVENTS.FREE_MODELS_DAY, EVENTS.OWNER_DAY, EVENTS.JEV_BONUS,
 ]);
 
 /** The desktop "Star ADE on GitHub" pill's facts. */
@@ -823,14 +879,29 @@ function sampleExperimentTable() {
   ) group by arm, follow_up order by follow_up, arm`);
 }
 
-// Keep in sync with GRAVITY_MODELS (cloud/freeModels.ts) and adeFreeModels.ts.
+// Keep in sync with GRAVITY_MODELS (cloud/freeModels.ts) and adeFreeModels.ts
+// (enforced by scripts/check-analytics-tracking-plan.mjs).
 // A hosted-capable alias can still fall back to DAEX's key on a given call.
 const freeModelIds = (aliases) => hogqlList(aliases.map((alias) => `opencode/ade-free/${alias}`));
-const HOSTED_MODELS = freeModelIds(["deepseek-v4.1-flash", "deepseek-v4.1-flash-1214", "glm-5.3-flash"]);
+const HOSTED_MODELS = freeModelIds([
+  "deepseek-v4.1-flash",
+  "deepseek-v4.1-flash-1017",
+  "deepseek-v4.1-flash-1214",
+  "glm-5.3-flash",
+]);
 const METERED_MODELS = freeModelIds([
   "muse-ember-1.1", "minimax-m3.1-flash", "gpt-6-luna", "claude-haiku-5-5",
   "particle-1", "gpt-6.1-terra", "gpt-6.2-sol",
 ]);
+
+/** Closed `error_kind` values representing intentional Free Models policy/plan/limit/ad gates (not real errors). */
+const FREE_MODELS_INTENTIONAL_GATE_KINDS = hogqlList(["plan", "permission", "rate_limit", "budget"]);
+
+/** Ordering tuple for `argMax` deduplication of daily `ade_owner_day` records across reconciliations and late corrections. */
+const OWNER_DAY_DEDUP_ORDER = `tuple(toInt64OrZero(coalesce(toString(properties.${PROPERTIES.COMPUTED_AT_MS}), '0')), timestamp)`;
+const ownerDayFloat = (prop) => `argMax(toFloat64OrNull(toString(properties.${prop})), ${OWNER_DAY_DEDUP_ORDER})`;
+const ownerDayInt = (prop) => `argMax(toInt64OrNull(toString(properties.${prop})), ${OWNER_DAY_DEDUP_ORDER})`;
+const ownerDayRaw = (prop) => `argMax(properties.${prop}, ${OWNER_DAY_DEDUP_ORDER})`;
 
 function turnHealthTable(dimension, where) {
   return hogqlTable(`select ${dimension}, ifNull(properties.trigger, 'unknown') as trigger,
@@ -2604,8 +2675,197 @@ export const dashboardSpec = Object.freeze({
     {
       key: "free-models-hotspots",
       name: "ADE · Free Models, Ad Fill & Cost Hotspots",
-      description: "Free Models refusal hotspots by code/scope/country, daily allowance bar pressure, real ad-fill rates, zero-fill pauses/recoveries, and paid-fallback spend.",
+      description: "Free Models per-model usage, real failure vs. intentional gate rates (user turns, excluding cancelled and scheduled wakes), DAEX Free vs. Zen Free reliability, refusal hotspots, daily allowance bar pressure, ad revenue vs. OpenRouter spend, and ad delivery rates. Daily rollups use UTC days matching the daily email.",
       insights: [
+        insight(
+          "free-models-turns-and-users-by-model",
+          "Free Models: turns and users by model (14d)",
+          "Non-cancelled user turns ($ai_generation, trigger = user) on DAEX Free Models over the last 14 days, grouped by model and hosted-capable vs. metered-only tier.",
+          hogqlTable(`
+            SELECT
+              ifNull(properties.$ai_model, 'unknown') AS model,
+              multiIf(
+                properties.$ai_model IN (${HOSTED_MODELS}), 'hosted-capable',
+                properties.$ai_model IN (${METERED_MODELS}), 'metered-only',
+                'unknown'
+              ) AS model_group,
+              count(DISTINCT person_id) AS users,
+              count() AS user_turns,
+              countIf(properties.outcome = 'completed') AS completed,
+              round(100.0 * countIf(properties.outcome = 'completed') / nullIf(count(), 0), 1) AS completed_pct
+            FROM events
+            WHERE event = '${EVENTS.AI_GENERATION}'
+              AND properties.provider_source = 'daex_free'
+              AND properties.trigger = 'user'
+              AND properties.outcome != 'cancelled'
+              AND timestamp >= now() - INTERVAL 14 DAY
+              AND {filters}
+            GROUP BY model, model_group
+            ORDER BY user_turns DESC
+            LIMIT 50
+          `),
+        ),
+        insight(
+          "free-models-real-failure-vs-gate-by-model",
+          "Free Models: real failure vs. intentional gate rate by model (14d)",
+          "User turns only (excluding cancelled turns and scheduled wakes). Real failures (timeouts, network, upstream, launch, other) and intentional gates (plan, permission, consent, country, limit, ad) each divide by the same user-turn count.",
+          hogqlTable(`
+            SELECT
+              ifNull(properties.$ai_model, 'unknown') AS model,
+              count(DISTINCT person_id) AS users,
+              count() AS user_turns,
+              countIf(properties.outcome = 'failure' AND ifNull(properties.error_kind, 'other') NOT IN (${FREE_MODELS_INTENTIONAL_GATE_KINDS})) AS real_failures,
+              round(100.0 * countIf(properties.outcome = 'failure' AND ifNull(properties.error_kind, 'other') NOT IN (${FREE_MODELS_INTENTIONAL_GATE_KINDS})) / nullIf(count(), 0), 2) AS real_failure_pct,
+              countIf(properties.outcome = 'failure' AND properties.error_kind IN (${FREE_MODELS_INTENTIONAL_GATE_KINDS})) AS intentional_gates,
+              round(100.0 * countIf(properties.outcome = 'failure' AND properties.error_kind IN (${FREE_MODELS_INTENTIONAL_GATE_KINDS})) / nullIf(count(), 0), 2) AS intentional_gate_pct
+            FROM events
+            WHERE event = '${EVENTS.AI_GENERATION}'
+              AND properties.provider_source = 'daex_free'
+              AND properties.trigger = 'user'
+              AND properties.outcome != 'cancelled'
+              AND timestamp >= now() - INTERVAL 14 DAY
+              AND {filters}
+            GROUP BY model
+            ORDER BY user_turns DESC
+            LIMIT 50
+          `),
+        ),
+        insight(
+          "free-models-real-failure-vs-gate-over-time",
+          "Free Models: daily real failure vs. intentional gate rate (30d UTC)",
+          "UTC daily user turns on DAEX Free Models (excluding cancelled turns and scheduled wakes). Real failure rate and intentional gate rate share the exact same non-cancelled user-turn denominator.",
+          hogqlTable(`
+            SELECT
+              toDate(timestamp, 'UTC') AS day,
+              count(DISTINCT person_id) AS users,
+              count() AS user_turns,
+              countIf(properties.outcome = 'failure' AND ifNull(properties.error_kind, 'other') NOT IN (${FREE_MODELS_INTENTIONAL_GATE_KINDS})) AS real_failures,
+              round(100.0 * countIf(properties.outcome = 'failure' AND ifNull(properties.error_kind, 'other') NOT IN (${FREE_MODELS_INTENTIONAL_GATE_KINDS})) / nullIf(count(), 0), 2) AS real_failure_pct,
+              countIf(properties.outcome = 'failure' AND properties.error_kind IN (${FREE_MODELS_INTENTIONAL_GATE_KINDS})) AS intentional_gates,
+              round(100.0 * countIf(properties.outcome = 'failure' AND properties.error_kind IN (${FREE_MODELS_INTENTIONAL_GATE_KINDS})) / nullIf(count(), 0), 2) AS intentional_gate_pct
+            FROM events
+            WHERE event = '${EVENTS.AI_GENERATION}'
+              AND properties.provider_source = 'daex_free'
+              AND properties.trigger = 'user'
+              AND properties.outcome != 'cancelled'
+              AND timestamp >= now() - INTERVAL 30 DAY
+              AND {filters}
+            GROUP BY day
+            ORDER BY day DESC
+            LIMIT 31
+          `),
+        ),
+        insight(
+          "free-models-daex-vs-zen-free",
+          "DAEX Free vs. OpenCode Zen Free: volume & reliability (14d)",
+          "Side-by-side non-cancelled user turns on daex_free vs. opencode_zen_free over the last 14 days, separating real failures from intentional gates on the same user-turn denominator.",
+          hogqlTable(`
+            SELECT
+              properties.provider_source AS source,
+              count(DISTINCT person_id) AS users,
+              count() AS user_turns,
+              countIf(properties.outcome = 'completed') AS completed,
+              round(100.0 * countIf(properties.outcome = 'completed') / nullIf(count(), 0), 1) AS completed_pct,
+              countIf(properties.outcome = 'failure' AND ifNull(properties.error_kind, 'other') NOT IN (${FREE_MODELS_INTENTIONAL_GATE_KINDS})) AS real_failures,
+              round(100.0 * countIf(properties.outcome = 'failure' AND ifNull(properties.error_kind, 'other') NOT IN (${FREE_MODELS_INTENTIONAL_GATE_KINDS})) / nullIf(count(), 0), 2) AS real_failure_pct,
+              countIf(properties.outcome = 'failure' AND properties.error_kind IN (${FREE_MODELS_INTENTIONAL_GATE_KINDS})) AS intentional_gates,
+              round(100.0 * countIf(properties.outcome = 'failure' AND properties.error_kind IN (${FREE_MODELS_INTENTIONAL_GATE_KINDS})) / nullIf(count(), 0), 2) AS intentional_gate_pct
+            FROM events
+            WHERE event = '${EVENTS.AI_GENERATION}'
+              AND properties.provider_source IN ('daex_free', 'opencode_zen_free')
+              AND properties.trigger = 'user'
+              AND properties.outcome != 'cancelled'
+              AND timestamp >= now() - INTERVAL 14 DAY
+              AND {filters}
+            GROUP BY source
+            ORDER BY user_turns DESC
+          `),
+        ),
+        insight(
+          "free-models-ad-revenue-vs-openrouter-spend",
+          "Daily ad revenue vs. OpenRouter spend (30d UTC)",
+          "UTC daily Gravity publisher ad revenue (total, Free Models attributed, and Cloud/Phone attributed) versus OpenRouter fallback spend from deduplicated ade_owner_day records.",
+          hogqlTable(`
+            SELECT
+              day,
+              round(gravity_ads_usd, 2) AS gravity_ads_usd,
+              round(fm_ad_rev_usd, 2) AS free_models_ad_rev_usd,
+              round(cloud_phone_ad_rev_usd, 2) AS cloud_phone_ad_rev_usd,
+              round(openrouter_usd, 2) AS openrouter_spend_usd,
+              round(fm_ad_rev_usd - openrouter_usd, 2) AS free_models_ad_minus_openrouter_usd
+            FROM (
+              SELECT
+                properties.activity_day AS day,
+                ${ownerDayFloat(PROPERTIES.GRAVITY_PUBLISHER_ADS_USD)} AS gravity_ads_usd,
+                ${ownerDayFloat(PROPERTIES.FREE_MODELS_AD_REVENUE_USD)} AS fm_ad_rev_usd,
+                ${ownerDayFloat(PROPERTIES.CLOUD_PHONE_AD_REVENUE_USD)} AS cloud_phone_ad_rev_usd,
+                ${ownerDayFloat(PROPERTIES.SPEND_OPENROUTER_USD)} AS openrouter_usd
+              FROM events
+              WHERE event = '${EVENTS.OWNER_DAY}'
+                AND timestamp >= now() - INTERVAL 31 DAY
+                AND {filters}
+              GROUP BY day
+            )
+            ORDER BY day DESC
+            LIMIT 31
+          `),
+        ),
+        insight(
+          "free-models-ad-delivery-rates",
+          "Daily ad fill rate, CTR & hide rate (30d UTC)",
+          "UTC daily fill rate (overall, Free Models, and Cloud/Phone), CTR (clicks / impressions), and hide rate (hides / filled) from deduplicated ade_owner_day and ade_free_models_day records. Per-product impressions/clicks stay null until Gravity splits them.",
+          hogqlTable(`
+            SELECT
+              o.day AS day,
+              o.ad_requests_total AS total_req,
+              o.ad_filled_total AS total_fill,
+              round(100.0 * o.ad_filled_total / nullIf(o.ad_requests_total, 0), 2) AS total_fill_pct,
+              round(100.0 * fm.fm_filled / nullIf(fm.fm_requests, 0), 2) AS fm_fill_pct,
+              round(100.0 * o.cp_filled / nullIf(o.cp_requests, 0), 2) AS cloud_phone_fill_pct,
+              o.ad_impressions AS impressions,
+              o.ad_clicks AS clicks,
+              round(100.0 * o.ad_clicks / nullIf(o.ad_impressions, 0), 2) AS ctr_pct,
+              o.ad_hides AS hides,
+              round(100.0 * o.ad_hides / nullIf(o.ad_filled_total, 0), 2) AS hide_pct,
+              o.fm_impressions AS fm_impressions,
+              o.fm_clicks AS fm_clicks,
+              o.cp_impressions AS cloud_phone_impressions,
+              o.cp_clicks AS cloud_phone_clicks
+            FROM (
+              SELECT
+                properties.activity_day AS day,
+                ${ownerDayInt(PROPERTIES.AD_REQUESTS_TOTAL)} AS ad_requests_total,
+                ${ownerDayInt(PROPERTIES.AD_FILLED_TOTAL)} AS ad_filled_total,
+                ${ownerDayInt(PROPERTIES.CLOUD_PHONE_AD_REQUESTS)} AS cp_requests,
+                ${ownerDayInt(PROPERTIES.CLOUD_PHONE_AD_FILLED)} AS cp_filled,
+                ${ownerDayInt(PROPERTIES.AD_IMPRESSIONS)} AS ad_impressions,
+                ${ownerDayInt(PROPERTIES.AD_CLICKS)} AS ad_clicks,
+                ${ownerDayInt(PROPERTIES.AD_HIDES)} AS ad_hides,
+                ${ownerDayInt(PROPERTIES.FREE_MODELS_AD_IMPRESSIONS)} AS fm_impressions,
+                ${ownerDayInt(PROPERTIES.FREE_MODELS_AD_CLICKS)} AS fm_clicks,
+                ${ownerDayInt(PROPERTIES.CLOUD_PHONE_AD_IMPRESSIONS)} AS cp_impressions,
+                ${ownerDayInt(PROPERTIES.CLOUD_PHONE_AD_CLICKS)} AS cp_clicks
+              FROM events
+              WHERE event = '${EVENTS.OWNER_DAY}'
+                AND timestamp >= now() - INTERVAL 31 DAY
+                AND {filters}
+              GROUP BY day
+            ) o
+            LEFT JOIN (
+              SELECT
+                properties.activity_day AS day,
+                argMax(toInt64OrNull(toString(properties.ad_requests)), timestamp) AS fm_requests,
+                argMax(toInt64OrNull(toString(properties.ad_filled)), timestamp) AS fm_filled
+              FROM events
+              WHERE event = '${EVENTS.FREE_MODELS_DAY}'
+                AND timestamp >= now() - INTERVAL 31 DAY
+                AND {filters}
+              GROUP BY day
+            ) fm ON fm.day = o.day
+            ORDER BY day DESC
+            LIMIT 31
+          `),
+        ),
         insight(
           "free-models-refusals-by-code-scope-country",
           "Free Models refusals by code, scope & country",
@@ -2728,6 +2988,397 @@ export const dashboardSpec = Object.freeze({
             interval: "day",
             display: "ActionsBarValue",
           }),
+        ),
+      ],
+    },
+    {
+      key: "money",
+      name: "ADE · Money",
+      description: "Owner daily P&L, spend by provider, real Stripe income (excluding owner/test), Gravity publisher income vs. Advertise spend, mutually exclusive cost by account type, fixed costs, latest partner balance snapshots (never sum across days), failed-save backlog, and source gaps. Days are UTC days matching the daily email.",
+      pinned: true,
+      insights: [
+        insight(
+          "money-daily-income-vs-spend-net",
+          "Daily income vs. total spend and net (30d UTC)",
+          "UTC daily real income (Stripe net + Gravity ads + Gravity Index), non-overlapping total spend, and net cash margin from deduplicated ade_owner_day records.",
+          hogqlTable(`
+            SELECT
+              day,
+              round(income_total_usd, 2) AS income_total_usd,
+              round(spend_total_usd, 2) AS spend_total_usd,
+              round(net_usd, 2) AS net_usd
+            FROM (
+              SELECT
+                properties.activity_day AS day,
+                ${ownerDayFloat(PROPERTIES.INCOME_TOTAL_USD)} AS income_total_usd,
+                ${ownerDayFloat(PROPERTIES.SPEND_TOTAL_USD)} AS spend_total_usd,
+                ${ownerDayFloat(PROPERTIES.NET_USD)} AS net_usd
+              FROM events
+              WHERE event = '${EVENTS.OWNER_DAY}'
+                AND timestamp >= now() - INTERVAL 31 DAY
+                AND {filters}
+              GROUP BY day
+            )
+            ORDER BY day DESC
+            LIMIT 31
+          `),
+        ),
+        insight(
+          "money-daily-spend-by-provider",
+          "Daily spend by provider (30d UTC)",
+          "Non-overlapping daily USD spend per provider from deduplicated ade_owner_day records (disk_estimate_usd is shown for comparison and excluded from spend_total_usd). Null means unreadable or unpriced.",
+          hogqlTable(`
+            SELECT
+              day,
+              round(spend_agent37_usd, 2) AS agent37_usd,
+              round(spend_nomac_usd, 2) AS nomac_usd,
+              round(spend_revyl_usd, 2) AS revyl_usd,
+              round(spend_openrouter_usd, 2) AS openrouter_usd,
+              round(spend_cloudflare_usd, 2) AS cloudflare_usd,
+              round(spend_composio_usd, 2) AS composio_usd,
+              round(spend_voice_usd, 2) AS voice_usd,
+              round(spend_typesafe_usd, 2) AS typesafe_usd,
+              round(spend_disk_estimate_usd, 2) AS disk_estimate_usd
+            FROM (
+              SELECT
+                properties.activity_day AS day,
+                ${ownerDayFloat(PROPERTIES.SPEND_AGENT37_USD)} AS spend_agent37_usd,
+                ${ownerDayFloat(PROPERTIES.SPEND_NOMAC_USD)} AS spend_nomac_usd,
+                ${ownerDayFloat(PROPERTIES.SPEND_REVYL_USD)} AS spend_revyl_usd,
+                ${ownerDayFloat(PROPERTIES.SPEND_OPENROUTER_USD)} AS spend_openrouter_usd,
+                ${ownerDayFloat(PROPERTIES.SPEND_CLOUDFLARE_USD)} AS spend_cloudflare_usd,
+                ${ownerDayFloat(PROPERTIES.SPEND_COMPOSIO_USD)} AS spend_composio_usd,
+                ${ownerDayFloat(PROPERTIES.SPEND_VOICE_USD)} AS spend_voice_usd,
+                ${ownerDayFloat(PROPERTIES.SPEND_TYPESAFE_USD)} AS spend_typesafe_usd,
+                ${ownerDayFloat(PROPERTIES.SPEND_DISK_ESTIMATE_USD)} AS spend_disk_estimate_usd
+              FROM events
+              WHERE event = '${EVENTS.OWNER_DAY}'
+                AND timestamp >= now() - INTERVAL 31 DAY
+                AND {filters}
+              GROUP BY day
+            )
+            ORDER BY day DESC
+            LIMIT 31
+          `),
+        ),
+        insight(
+          "money-stripe-cash-income",
+          "Real Stripe gross, fees, refunds & net (30d UTC)",
+          "UTC daily settled Stripe charges minus processing fees minus refunds, already excluding owner and test accounts (excluded charges shown separately).",
+          hogqlTable(`
+            SELECT
+              day,
+              round(stripe_gross_usd, 2) AS gross_usd,
+              round(stripe_fees_usd, 2) AS fees_usd,
+              round(stripe_refunds_usd, 2) AS refunds_usd,
+              round(stripe_net_usd, 2) AS net_usd,
+              round(stripe_excluded_usd, 2) AS excluded_owner_test_usd
+            FROM (
+              SELECT
+                properties.activity_day AS day,
+                ${ownerDayFloat(PROPERTIES.STRIPE_GROSS_USD)} AS stripe_gross_usd,
+                ${ownerDayFloat(PROPERTIES.STRIPE_FEES_USD)} AS stripe_fees_usd,
+                ${ownerDayFloat(PROPERTIES.STRIPE_REFUNDS_USD)} AS stripe_refunds_usd,
+                ${ownerDayFloat(PROPERTIES.STRIPE_NET_USD)} AS stripe_net_usd,
+                ${ownerDayFloat(PROPERTIES.STRIPE_EXCLUDED_OWNER_AND_TEST_USD)} AS stripe_excluded_usd
+              FROM events
+              WHERE event = '${EVENTS.OWNER_DAY}'
+                AND timestamp >= now() - INTERVAL 31 DAY
+                AND {filters}
+              GROUP BY day
+            )
+            ORDER BY day DESC
+            LIMIT 31
+          `),
+        ),
+        insight(
+          "money-gravity-income-vs-ad-spend",
+          "Gravity publisher income & Gravity Advertise spend (30d UTC)",
+          "UTC daily Gravity publisher income (ads + Index) alongside separate Gravity Advertise marketing spend (counted in spend_total_usd, currently null until an advertiser spend API is wired).",
+          hogqlTable(`
+            SELECT
+              day,
+              round(ads_usd, 2) AS publisher_ads_usd,
+              round(index_usd, 2) AS publisher_index_usd,
+              round(coalesce(ads_usd, 0) + coalesce(index_usd, 0), 2) AS publisher_total_usd,
+              round(advertise_spend_usd, 2) AS advertise_spend_usd,
+              round(fm_ad_rev_usd, 2) AS free_models_ad_usd,
+              round(cp_ad_rev_usd, 2) AS cloud_phone_ad_usd
+            FROM (
+              SELECT
+                properties.activity_day AS day,
+                ${ownerDayFloat(PROPERTIES.GRAVITY_PUBLISHER_ADS_USD)} AS ads_usd,
+                ${ownerDayFloat(PROPERTIES.GRAVITY_PUBLISHER_INDEX_USD)} AS index_usd,
+                ${ownerDayFloat(PROPERTIES.GRAVITY_ADVERTISE_SPEND_USD)} AS advertise_spend_usd,
+                ${ownerDayFloat(PROPERTIES.FREE_MODELS_AD_REVENUE_USD)} AS fm_ad_rev_usd,
+                ${ownerDayFloat(PROPERTIES.CLOUD_PHONE_AD_REVENUE_USD)} AS cp_ad_rev_usd
+              FROM events
+              WHERE event = '${EVENTS.OWNER_DAY}'
+                AND timestamp >= now() - INTERVAL 31 DAY
+                AND {filters}
+              GROUP BY day
+            )
+            ORDER BY day DESC
+            LIMIT 31
+          `),
+        ),
+        insight(
+          "money-cost-by-account-type",
+          "Daily cost by account type (30d UTC)",
+          "Mutually exclusive partition of daily DAEX Cloud usage cost across Owner (Arul), Gifted (non-owner comp plans), Test, Free, and Paid Stripe accounts.",
+          hogqlTable(`
+            SELECT
+              day,
+              round(owner_cost_usd, 2) AS owner_usd,
+              round(gifted_cost_usd, 2) AS gifted_usd,
+              round(test_cost_usd, 2) AS test_usd,
+              round(free_cost_usd, 2) AS free_usd,
+              round(paid_stripe_cost_usd, 2) AS paid_stripe_usd
+            FROM (
+              SELECT
+                properties.activity_day AS day,
+                ${ownerDayFloat(PROPERTIES.OWNER_COST_USD)} AS owner_cost_usd,
+                ${ownerDayFloat(PROPERTIES.GIFTED_COST_USD)} AS gifted_cost_usd,
+                ${ownerDayFloat(PROPERTIES.TEST_COST_USD)} AS test_cost_usd,
+                ${ownerDayFloat(PROPERTIES.FREE_COST_USD)} AS free_cost_usd,
+                ${ownerDayFloat(PROPERTIES.PAID_STRIPE_COST_USD)} AS paid_stripe_cost_usd
+              FROM events
+              WHERE event = '${EVENTS.OWNER_DAY}'
+                AND timestamp >= now() - INTERVAL 31 DAY
+                AND {filters}
+              GROUP BY day
+            )
+            ORDER BY day DESC
+            LIMIT 31
+          `),
+        ),
+        insight(
+          "money-fixed-costs",
+          "Fixed costs (30d UTC)",
+          "Monthly, daily prorated, and month-to-date fixed costs from cloud_settings.owner_fixed_costs_usd (excludes Cloudflare, which is tracked in spend_cloudflare_usd). Null when unset.",
+          hogqlTable(`
+            SELECT
+              day,
+              round(fixed_month_usd, 2) AS fixed_month_usd,
+              round(fixed_day_usd, 2) AS fixed_day_usd,
+              round(fixed_to_date_usd, 2) AS fixed_to_date_usd
+            FROM (
+              SELECT
+                properties.activity_day AS day,
+                ${ownerDayFloat(PROPERTIES.FIXED_COSTS_MONTH_USD)} AS fixed_month_usd,
+                ${ownerDayFloat(PROPERTIES.FIXED_COSTS_DAY_USD)} AS fixed_day_usd,
+                ${ownerDayFloat(PROPERTIES.FIXED_COSTS_TO_DATE_USD)} AS fixed_to_date_usd
+              FROM events
+              WHERE event = '${EVENTS.OWNER_DAY}'
+                AND timestamp >= now() - INTERVAL 31 DAY
+                AND {filters}
+              GROUP BY day
+            )
+            ORDER BY day DESC
+            LIMIT 31
+          `),
+        ),
+        insight(
+          "money-latest-partner-balances",
+          "Latest partner balances (snapshot — never sum across days)",
+          "Most recent nightly point-in-time credit balance snapshot per partner (USD). Balances are snapshots, not daily flows — never sum across days.",
+          hogqlTable(`
+            SELECT
+              day AS latest_activity_day,
+              round(balance_agent37_usd, 2) AS agent37_usd,
+              round(balance_openrouter_usd, 2) AS openrouter_usd,
+              round(balance_nomac_usd, 2) AS nomac_usd,
+              round(balance_revyl_credits_usd, 2) AS revyl_credits_usd
+            FROM (
+              SELECT
+                properties.activity_day AS day,
+                ${ownerDayFloat(PROPERTIES.BALANCE_AGENT37_USD)} AS balance_agent37_usd,
+                ${ownerDayFloat(PROPERTIES.BALANCE_OPENROUTER_USD)} AS balance_openrouter_usd,
+                ${ownerDayFloat(PROPERTIES.BALANCE_NOMAC_USD)} AS balance_nomac_usd,
+                ${ownerDayFloat(PROPERTIES.BALANCE_REVYL_CREDITS_USD)} AS balance_revyl_credits_usd
+              FROM events
+              WHERE event = '${EVENTS.OWNER_DAY}'
+                AND timestamp >= now() - INTERVAL 31 DAY
+                AND {filters}
+              GROUP BY day
+            )
+            ORDER BY day DESC
+            LIMIT 1
+          `),
+        ),
+        insight(
+          "money-idle-failed-save-backlog",
+          "Failed-save idle backlog over time (30d UTC)",
+          "Live computers held from idle cleanup due to failed lane saves (idle_failed_save_backlog) and their estimated daily disk burn (idle_failed_save_disk_usd) at each nightly UTC run.",
+          hogqlTable(`
+            SELECT
+              day,
+              backlog AS held_computers,
+              round(disk_usd, 2) AS held_disk_usd_per_day
+            FROM (
+              SELECT
+                properties.activity_day AS day,
+                ${ownerDayInt(PROPERTIES.IDLE_FAILED_SAVE_BACKLOG)} AS backlog,
+                ${ownerDayFloat(PROPERTIES.IDLE_FAILED_SAVE_DISK_USD)} AS disk_usd
+              FROM events
+              WHERE event = '${EVENTS.OWNER_DAY}'
+                AND timestamp >= now() - INTERVAL 31 DAY
+                AND {filters}
+              GROUP BY day
+            )
+            ORDER BY day DESC
+            LIMIT 31
+          `),
+        ),
+        insight(
+          "money-source-gaps-by-day",
+          "Missing data / source gaps by day (30d UTC)",
+          "Unreadable, unavailable, or estimated sources reported by each nightly UTC ade_owner_day run so missing figures are never mistaken for zero.",
+          hogqlTable(`
+            SELECT
+              day,
+              source_gaps
+            FROM (
+              SELECT
+                properties.activity_day AS day,
+                toString(${ownerDayRaw(PROPERTIES.SOURCE_GAPS)}) AS source_gaps
+              FROM events
+              WHERE event = '${EVENTS.OWNER_DAY}'
+                AND timestamp >= now() - INTERVAL 31 DAY
+                AND {filters}
+              GROUP BY day
+            )
+            ORDER BY day DESC
+            LIMIT 31
+          `),
+        ),
+      ],
+    },
+    {
+      key: "growth",
+      name: "ADE · Growth",
+      description: "Sign-ups, activation to a first completed turn, DAU, weekly retention, and paying Stripe conversion (real users only; excludes internal and test accounts). DAEX CMO owns MAU — read canonical MAU from DAEX CMO or 'App DAU / WAU / MAU (rolling) vs 1,000 goal' (insight 13445242 on 'ADE Growth: 1,000 MAU goal').",
+      pinned: false,
+      insights: [
+        insight(
+          "growth-daily-signups",
+          "Daily sign-ups by surface (90d UTC)",
+          "Real new accounts per UTC day from Clerk webhooks (ade_signed_up), broken down by signup_surface, excluding internal and test accounts.",
+          trends({
+            series: [eventNode(EVENTS.SIGNED_UP, "Sign-ups", { math: "dau" })],
+            breakdown: PROPERTIES.SIGNUP_SURFACE,
+            interval: "day",
+            dateFrom: "-90d",
+            display: "ActionsBarValue",
+          }),
+        ),
+        insight(
+          "growth-signup-to-first-completed-turn",
+          "Sign-up to first completed user turn (7d funnel)",
+          "Real accounts that signed up (ade_signed_up) and completed at least one user-started agent turn ($ai_generation, trigger = user, outcome = completed) within 7 days.",
+          funnel({
+            series: [
+              eventNode(EVENTS.SIGNED_UP, "Signed up"),
+              eventNode(EVENTS.AI_GENERATION, "Completed first user turn", {
+                properties: [
+                  eventProperty(PROPERTIES.TRIGGER, "user"),
+                  eventProperty(PROPERTIES.OUTCOME, "completed"),
+                ],
+              }),
+            ],
+            dateFrom: "-60d",
+            windowInterval: 7,
+            windowUnit: "day",
+          }),
+        ),
+        insight(
+          "growth-daily-active-users",
+          "Real DAU (90d — read canonical MAU from DAEX CMO)",
+          "Daily real app active users (same person-activity definition as canonical MAU). DAEX CMO owns MAU: read MAU from DAEX CMO or insight 13445242 ('App DAU / WAU / MAU (rolling) vs 1,000 goal').",
+          trends({
+            series: [
+              eventNode(null, "DAU", { math: "dau", properties: [...APP_ACTIVE_USE] }),
+            ],
+            interval: "day",
+            dateFrom: "-90d",
+          }),
+        ),
+        insight(
+          "growth-weekly-retention",
+          "Weekly retention after sign-up (completed user turns)",
+          "Real sign-up cohorts (ade_signed_up) returning to complete a user-started agent turn ($ai_generation, trigger = user, outcome = completed) in subsequent weeks.",
+          retention({
+            event: EVENTS.SIGNED_UP,
+            returning: {
+              kind: "EventsNode",
+              id: EVENTS.AI_GENERATION,
+              name: "Completed user turn",
+              type: "events",
+              properties: [
+                eventProperty(PROPERTIES.TRIGGER, "user"),
+                eventProperty(PROPERTIES.OUTCOME, "completed"),
+              ],
+            },
+            dateFrom: "-12w",
+            period: "Week",
+            intervals: 12,
+          }),
+        ),
+        insight(
+          "growth-conversion-to-paying",
+          "Weekly sign-up conversion to paying customers (60d UTC)",
+          "Weekly sign-up cohorts reaching a completed user turn and converting to a paying Stripe plan (plus, pro, max; excludes comp = true, internal, and test accounts). Stripe remains authoritative for active subscribers.",
+          hogqlTable(`
+            WITH signups AS (
+              SELECT
+                person_id,
+                toStartOfWeek(toDate(min(timestamp), 'UTC'), 1) AS cohort_week,
+                min(timestamp) AS signed_at
+              FROM events
+              WHERE event = '${EVENTS.SIGNED_UP}'
+                AND timestamp >= now() - INTERVAL 60 DAY
+                AND {filters}
+              GROUP BY person_id
+            ),
+            turns AS (
+              SELECT
+                person_id,
+                min(timestamp) AS first_completed_at
+              FROM events
+              WHERE event = '${EVENTS.AI_GENERATION}'
+                AND properties.trigger = 'user'
+                AND properties.outcome = 'completed'
+                AND timestamp >= now() - INTERVAL 60 DAY
+                AND {filters}
+              GROUP BY person_id
+            ),
+            paid AS (
+              SELECT
+                person_id,
+                min(timestamp) AS first_paid_at
+              FROM events
+              WHERE event = '${EVENTS.CLOUD_ACTION}'
+                AND properties.action = 'plan_change'
+                AND properties.plan IN ('plus', 'pro', 'max')
+                AND ifNull(toString(properties.comp), '') != 'true'
+                AND timestamp >= now() - INTERVAL 60 DAY
+                AND {filters}
+              GROUP BY person_id
+            )
+            SELECT
+              s.cohort_week AS week_utc,
+              count() AS signups,
+              countIf(t.first_completed_at IS NOT NULL AND t.first_completed_at >= s.signed_at) AS activated,
+              round(100.0 * countIf(t.first_completed_at IS NOT NULL AND t.first_completed_at >= s.signed_at) / nullIf(count(), 0), 1) AS activation_pct,
+              countIf(p.first_paid_at IS NOT NULL AND p.first_paid_at >= s.signed_at) AS converted_paid,
+              round(100.0 * countIf(p.first_paid_at IS NOT NULL AND p.first_paid_at >= s.signed_at) / nullIf(count(), 0), 2) AS paid_conversion_pct
+            FROM signups s
+            LEFT JOIN turns t ON t.person_id = s.person_id
+            LEFT JOIN paid p ON p.person_id = s.person_id
+            GROUP BY s.cohort_week
+            ORDER BY s.cohort_week DESC
+            LIMIT 12
+          `),
         ),
       ],
     },

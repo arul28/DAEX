@@ -908,7 +908,7 @@ async function runDaily(env: CloudEnv, provider: CloudProvider, computers: TickC
   const revylDays = Array.from({ length: REVYL_COST_DAYS_BACK }, (_, index) => utcDay(Date.parse(`${today}T00:00:00Z`) - (REVYL_COST_DAYS_BACK - index) * 86_400_000));
   await step("revyl_day_costs", () => recordRevylDayCosts(env, revylDays, now));
   await step("snapshot_storage", () => refreshSnapshotStorage(env, provider, now));
-  await step("cost_report", () => runDailyCostReport(env, yesterday));
+  await step("cost_report", async () => { await runDailyCostReport(env, yesterday, { provider, waitUntil, now }); });
   // Done from here: the owner has the report's email. PostHog sends to every account can outlast this
   // run, and a day not marked would send that email again.
   await writeSetting(env, "last_daily_day", today, now);

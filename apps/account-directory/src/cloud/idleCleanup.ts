@@ -1133,15 +1133,36 @@ async function hold(env: CloudEnv, waitUntil: CloudWaitUntil, fresh: Fresh, { re
   await sendStepEmail(env, waitUntil, account, computer, "held", idleHeldEmail(computer, reason, retryAt, now, state.rule), now);
 }
 
-/** The owner's daily report line: what the idle cleanup did on `day`, and how many computers it keeps now because their save failed. */
-export async function idleCleanupReportLine(env: CloudEnv, day: string): Promise<string> {
+export type IdleCleanupDayReport = {
+  line: string;
+  heldBacklog: number;
+  heldDiskGb: number;
+};
+
+/** The owner's daily report data: what the idle cleanup did on `day`, and how many computers (and non-Mac GB) it keeps now because their save failed. */
+export async function readIdleCleanupDayReport(env: CloudEnv, day: string): Promise<IdleCleanupDayReport> {
   const start = Date.parse(`${day}T00:00:00Z`);
   const [steps, held] = await Promise.all([
     env.DB.prepare("select step, count(*) as n from cloud_idle_cleanup_log where created_at >= ? and created_at < ? group by step")
       .bind(start, start + DAY).all<{ step: string; n: number }>(),
-    env.DB.prepare("select count(*) as n from cloud_computers where deleted_at is null and idle_held_at is not null").first<{ n: number }>(),
+    env.DB.prepare(`
+      select count(*) as n,
+        coalesce(sum(case when type <> 'mac' then coalesce(disk_confirmed_gb, disk_gb) else 0 end), 0) as disk_gb
+      from cloud_computers where deleted_at is null and idle_held_at is not null
+    `).first<{ n: number; disk_gb: number }>(),
   ]);
   const count = new Map((steps.results ?? []).map((row) => [row.step, row.n]));
   const n = (step: string) => count.get(step) ?? 0;
-  return `Idle cleanup: ${n("warned")} warned, ${n("emailed")} follow-up emails, ${n("saved")} saved, ${n("deleted")} deleted, ${n("push_refused")} not deleted because the save failed (${held?.n ?? 0} kept now), ${n("kept")} kept by their owner, ${n("failed")} DAEX failures (an email or a delete; retried later).`;
+  const heldBacklog = Number(held?.n ?? 0) || 0;
+  const heldDiskGb = Number(held?.disk_gb ?? 0) || 0;
+  return {
+    line: `Idle cleanup: ${n("warned")} warned, ${n("emailed")} follow-up emails, ${n("saved")} saved, ${n("deleted")} deleted, ${n("push_refused")} not deleted because the save failed (${heldBacklog} kept now), ${n("kept")} kept by their owner, ${n("failed")} DAEX failures (an email or a delete; retried later).`,
+    heldBacklog,
+    heldDiskGb,
+  };
+}
+
+/** The owner's daily report line: what the idle cleanup did on `day`, and how many computers it keeps now because their save failed. */
+export async function idleCleanupReportLine(env: CloudEnv, day: string): Promise<string> {
+  return (await readIdleCleanupDayReport(env, day)).line;
 }

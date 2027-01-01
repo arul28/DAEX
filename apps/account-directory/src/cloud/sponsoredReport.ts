@@ -5,7 +5,7 @@ import { utcDay } from "./plans";
 import { readCloudSettings } from "./settings";
 import { reportCloudFailure } from "./store";
 import { gravitySwitches, inferenceSwitch } from "./sponsoredSwitch";
-import { adPriceReportLines } from "./adPrice";
+import { adPriceReport, formatAdPriceReportLines } from "./adPrice";
 import { fallbackReportLines } from "./freeModelsFallback";
 
 // The owner's side of sponsored cards (`gravity.ts` serves them): the
@@ -155,26 +155,150 @@ export async function sponsoredAbReport(env: GravityEnv, now: number, days: numb
   };
 }
 
+export type SponsoredDayMetrics = {
+  gravityAdsUsd: number | null;
+  gravityIndexUsd: number | null;
+  adImpressions: number | null;
+  adClicks: number | null;
+  adHides: number;
+  adRequestsTotal: number;
+  adFilledTotal: number;
+  cloudPhoneAdRequests: number;
+  cloudPhoneAdFilled: number;
+  freeModelsAdRevenueUsd: number | null;
+  freeModelsAdImpressions: number | null;
+  freeModelsAdClicks: number | null;
+  cloudPhoneAdRevenueUsd: number | null;
+  cloudPhoneAdImpressions: number | null;
+  cloudPhoneAdClicks: number | null;
+  gaps: string[];
+};
+
+export type SponsoredDayReport = {
+  lines: string[];
+  metrics: SponsoredDayMetrics;
+};
+
+const roundUsd = (value: number): number => Math.round(value * 1_000_000) / 1_000_000;
+
 /**
- * Lines for the owner's daily report: ADE's own counts of the day, and what
- * Gravity says the day paid (ads and the Index), against `freeCostMicros`, the
- * day's cost of free-plan use. With the switches off and no requests in the
- * day, only the fallback's line when it has one. Gravity's reports are best
- * effort: a failed read says so.
+ * Single-read daily sponsored report for `day` (UTC): fetches D1 counters,
+ * Gravity publisher stats, Gravity Index attributions, and `adPriceReport`
+ * once, returning both the daily email lines and structured metrics for
+ * `ade_owner_day`.
  */
-export async function sponsoredReportLines(env: GravityEnv, day: string, freeCostMicros: number | null): Promise<string[]> {
+export async function readSponsoredDayReport(
+  env: GravityEnv,
+  day: string,
+  freeCostMicros: number | null,
+): Promise<SponsoredDayReport> {
   const rows = (await env.DB.prepare("select kind, count from cloud_sponsored_days where day = ? and user_id = ?")
     .bind(day, ALL).all<{ kind: string; count: number }>()).results ?? [];
   const counts = new Map(rows.map((row) => [row.kind, row.count]));
   const { mode, live } = await gravitySwitches(env);
   const inference = await inferenceSwitch(env);
+  const n = (kind: string) => counts.get(kind) ?? 0;
+
+  const adHides = rows
+    .filter((row) => row.kind === "card_hide" || row.kind.startsWith("ad_hide:"))
+    .reduce((sum, row) => sum + (Number(row.count) || 0), 0);
+  const freeModelsAdRequests = n("fm_ad");
+  const freeModelsAdFilled = n("fm_ad_fill");
+  const cloudPhoneAdRequests = n("ad_request") + n("card_request") + n("routed_request");
+  const cloudPhoneAdFilled = Math.max(0, n("ad_fill") - freeModelsAdFilled) + n("card_fill");
+  const adRequestsTotal = freeModelsAdRequests + cloudPhoneAdRequests;
+  const adFilledTotal = freeModelsAdFilled + cloudPhoneAdFilled;
+
+  const gaps: string[] = [];
+  let ads: Record<string, unknown> | null = null;
+  let index: Record<string, unknown> | null = null;
+  const key = env.GRAVITY_API_KEY?.trim();
+  if (key) {
+    const read = async (url: string): Promise<Record<string, unknown> | null> => {
+      const response = await fetch(url, { headers: { "x-api-key": key, accept: "application/json" }, signal: AbortSignal.timeout(10_000) });
+      return response.ok ? await response.json() as Record<string, unknown> : null;
+    };
+    [ads, index] = await Promise.all([
+      read(`${PLATFORM_URL}/publisher-dashboard/stats?start_date=${day}&end_date=${day}`).catch(() => null),
+      read(`${INDEX_REPORT_URL}?side=publisher&start_date=${day}&end_date=${day}`).catch(() => null),
+    ]);
+  } else {
+    gaps.push("gravity_api_key_unset");
+  }
+
+  const adUsd = typeof ads?.totalRevenue === "number" && Number.isFinite(ads.totalRevenue) ? roundUsd(ads.totalRevenue) : null;
+  const adImpressions = typeof ads?.totalImpressions === "number" && Number.isFinite(ads.totalImpressions) ? Math.round(ads.totalImpressions) : null;
+  const adClicks = typeof ads?.totalClicks === "number" && Number.isFinite(ads.totalClicks) ? Math.round(ads.totalClicks) : null;
+  const summary = index?.summary && typeof index.summary === "object" ? index.summary as Record<string, unknown> : null;
+  const indexUsd = typeof summary?.revenue_cents === "number" && Number.isFinite(summary.revenue_cents) ? roundUsd(summary.revenue_cents / 100) : null;
+
+  if (key) {
+    if (adUsd == null) gaps.push("gravity_ads_unreadable");
+    if (indexUsd == null) gaps.push("gravity_index_unreadable");
+  }
+
+  // Gravity's publisher dashboard reports impressions & clicks globally and by UI placement, not split by Free Models vs Cloud/Phone.
+  gaps.push("ad_impressions_clicks_not_split_by_product");
+
+  // Read `adPriceReport` once using the already-fetched Gravity ad revenue.
+  let adPriceLines: string[] = [];
+  let freeModelsAdRevenueUsd: number | null = null;
+  let cloudPhoneAdRevenueUsd: number | null = null;
+  try {
+    const adPrice = await adPriceReport(env, Date.parse(`${day}T12:00:00Z`), 1, {
+      prefetchedIncomeMicros: adUsd == null ? null : Math.round(adUsd * 1_000_000),
+    });
+    adPriceLines = formatAdPriceReportLines(adPrice);
+    if (adUsd != null) {
+      const totalProofs = adPrice.products.reduce((sum, row) => sum + row.replies, 0);
+      if (adUsd === 0) {
+        freeModelsAdRevenueUsd = 0;
+        cloudPhoneAdRevenueUsd = 0;
+      } else if (totalProofs > 0) {
+        const fm = adPrice.products.find((row) => row.product === "free_model");
+        const linux = adPrice.products.find((row) => row.product === "linux");
+        const phone = adPrice.products.find((row) => row.product === "phone");
+        freeModelsAdRevenueUsd = fm?.incomeMicros != null ? roundUsd(fm.incomeMicros / 1_000_000) : null;
+        cloudPhoneAdRevenueUsd = linux?.incomeMicros != null && phone?.incomeMicros != null
+          ? roundUsd((linux.incomeMicros + phone.incomeMicros) / 1_000_000)
+          : null;
+        gaps.push("ad_product_revenue_split_estimated_by_proof_share");
+      } else {
+        gaps.push("ad_product_revenue_split_no_proofs");
+      }
+    }
+  } catch {
+    adPriceLines = ["Ad price: the day's numbers couldn't be read."];
+    gaps.push("ad_price_report_unreadable");
+  }
+
+  const metrics: SponsoredDayMetrics = {
+    gravityAdsUsd: adUsd,
+    gravityIndexUsd: indexUsd,
+    adImpressions,
+    adClicks,
+    adHides,
+    adRequestsTotal,
+    adFilledTotal,
+    cloudPhoneAdRequests,
+    cloudPhoneAdFilled,
+    freeModelsAdRevenueUsd,
+    freeModelsAdImpressions: null,
+    freeModelsAdClicks: null,
+    cloudPhoneAdRevenueUsd,
+    cloudPhoneAdImpressions: null,
+    cloudPhoneAdClicks: null,
+    gaps,
+  };
+
   // Read first: a day's fallback spend shows even when the day has no other row.
   const fallback = await fallbackReportLines(env, day).catch((error: unknown) => {
     reportCloudFailure("cloud.free_models.fallback_report_failed", { message: error instanceof Error ? error.message : "unknown" });
     return ["DAEX Free Models fallback: the day's numbers couldn't be read."];
   });
-  if (mode === "off" && inference.mode === "off" && rows.length === 0) return fallback;
-  const n = (kind: string) => counts.get(kind) ?? 0;
+  if (mode === "off" && inference.mode === "off" && rows.length === 0) {
+    return { lines: fallback, metrics };
+  }
   const lines = [
     `Sponsored (${mode}${live ? ", live" : ", test ads"}): ${n("ad_request")} ad requests, ${n("ad_fill")} filled; `
     + `${n("ad_retry") > 0 ? `${n("ad_retry")} second requests after a send's no card, ${n("ad_retry_fill")} filled; ` : ""}${n("card_request") + n("routed_request") > 0 ? `${n("card_request")} timed and ${n("routed_request")} routed card requests, ${n("card_fill")} filled, ${n("card_hide")} hidden; ` : ""}${n("index_request")} Index searches, ${n("index_pick")} picks.`,
@@ -199,25 +323,24 @@ export async function sponsoredReportLines(env: GravityEnv, day: string, freeCos
     );
   }
   lines.push(...fallback);
-  lines.push(...await adPriceReportLines(env, day).catch(() => ["Ad price: the day's numbers couldn't be read."]));
-  if (!env.GRAVITY_API_KEY?.trim()) return lines;
-  const key = env.GRAVITY_API_KEY.trim();
-  const read = async (url: string): Promise<Record<string, unknown> | null> => {
-    const response = await fetch(url, { headers: { "x-api-key": key, accept: "application/json" }, signal: AbortSignal.timeout(10_000) });
-    return response.ok ? await response.json() as Record<string, unknown> : null;
-  };
-  const [ads, index] = await Promise.all([
-    read(`${PLATFORM_URL}/publisher-dashboard/stats?start_date=${day}&end_date=${day}`).catch(() => null),
-    read(`${INDEX_REPORT_URL}?side=publisher&start_date=${day}&end_date=${day}`).catch(() => null),
-  ]);
-  const adUsd = typeof ads?.totalRevenue === "number" ? ads.totalRevenue : null;
-  const summary = index?.summary && typeof index.summary === "object" ? index.summary as Record<string, unknown> : null;
-  const indexUsd = typeof summary?.revenue_cents === "number" ? summary.revenue_cents / 100 : null;
+  lines.push(...adPriceLines);
+  if (!key) return { lines, metrics };
   const freeCost = freeCostMicros == null ? "an unknown amount (couldn't be read)" : `$${(freeCostMicros / 1_000_000).toFixed(2)}`;
   lines.push(
     adUsd == null && indexUsd == null
       ? `Gravity's reports couldn't be read today. Free-plan cost: ${freeCost}.`
-      : `Gravity paid ${adUsd == null ? "an unknown amount (report unreadable)" : `$${adUsd.toFixed(2)}`} for ads${typeof ads?.totalImpressions === "number" ? ` (${ads.totalImpressions} views, ${ads.totalClicks ?? 0} clicks)` : ""} and ${indexUsd == null ? "an unknown amount (report unreadable)" : `$${indexUsd.toFixed(2)}`} for the Index${typeof summary?.conversions === "number" ? ` (${summary.conversions} sign-ups)` : ""}, against ${freeCost} of free-plan cost.`,
+      : `Gravity paid ${adUsd == null ? "an unknown amount (report unreadable)" : `$${adUsd.toFixed(2)}`} for ads${adImpressions != null ? ` (${adImpressions} views, ${adClicks ?? 0} clicks)` : ""} and ${indexUsd == null ? "an unknown amount (report unreadable)" : `$${indexUsd.toFixed(2)}`} for the Index${typeof summary?.conversions === "number" ? ` (${summary.conversions} sign-ups)` : ""}, against ${freeCost} of free-plan cost.`,
   );
-  return lines;
+  return { lines, metrics };
+}
+
+/**
+ * Lines for the owner's daily report: ADE's own counts of the day, and what
+ * Gravity says the day paid (ads and the Index), against `freeCostMicros`, the
+ * day's cost of free-plan use. With the switches off and no requests in the
+ * day, only the fallback's line when it has one. Gravity's reports are best
+ * effort: a failed read says so.
+ */
+export async function sponsoredReportLines(env: GravityEnv, day: string, freeCostMicros: number | null): Promise<string[]> {
+  return (await readSponsoredDayReport(env, day, freeCostMicros)).lines;
 }

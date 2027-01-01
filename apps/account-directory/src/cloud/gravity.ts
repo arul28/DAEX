@@ -144,6 +144,8 @@ export type GravityEnv = CloudEnv & {
   GRAVITY_INFERENCE_BASE?: string;
   /** Secret. The paid fallback's key (`freeModelsFallback.ts`). Unset: the fallback is off. */
   OPENROUTER_FREE_MODELS_KEY?: string;
+  /** Optional secret. OpenRouter management key for reading the account credit balance (`ownerDayMetrics.ts`). */
+  OPENROUTER_MANAGEMENT_KEY?: string;
   /** The highest the `free_models_fallback` setting may go: `off` (default, a hard off), `on` or `only`. */
   FREE_MODELS_FALLBACK?: string;
   /** The highest the `pricing_v3` setting may go (`adPrice.ts`): `off` (default, a hard off), `testers` or `all`. */
