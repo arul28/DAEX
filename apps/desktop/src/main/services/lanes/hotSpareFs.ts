@@ -745,8 +745,9 @@ async function cloneFile(
   dstFile: string,
   mode: number,
   assertDestSafe?: () => Promise<void>,
+  requireClone = false,
 ): Promise<void> {
-  let flags: number = fs.constants.COPYFILE_FICLONE;
+  let flags: number = requireClone ? fs.constants.COPYFILE_FICLONE_FORCE : fs.constants.COPYFILE_FICLONE;
   let retries = 0;
   for (;;) {
     if (assertDestSafe) await assertDestSafe();
@@ -755,7 +756,7 @@ async function cloneFile(
       break;
     } catch (error) {
       const code = (error as NodeJS.ErrnoException | undefined)?.code;
-      if (flags !== 0 && NO_CLONE_SUPPORT_CODES.has(code)) {
+      if (!requireClone && flags !== 0 && NO_CLONE_SUPPORT_CODES.has(code)) {
         flags = 0;
         continue;
       }
@@ -811,7 +812,7 @@ async function cloneSymlink(
 export async function cloneEntryPreservingSymlinks(
   srcPath: string,
   dstPath: string,
-  options: { signal?: AbortSignal; concurrency?: number; leaveOut?: ReadonlySet<string>; stillInPlace?: () => boolean } = {},
+  options: { signal?: AbortSignal; concurrency?: number; requireClone?: boolean; leaveOut?: ReadonlySet<string>; stillInPlace?: () => boolean } = {},
 ): Promise<void> {
   const { concurrency = CLONE_CONCURRENCY, stillInPlace } = options;
   // With none, nothing would be copied and the copy would still look finished.
@@ -864,7 +865,7 @@ export async function cloneEntryPreservingSymlinks(
         return kept.map((name) => ({ src: path.join(src, name), dst: path.join(dst, name) }));
       }
       if (!stat.isFile()) throw new Error(`Not a file, folder or link: ${src}`);
-      await cloneFile(src, dst, stat.mode, assertDestSafe);
+      await cloneFile(src, dst, stat.mode, assertDestSafe, options.requireClone);
     },
     options.signal,
   );
@@ -1024,7 +1025,7 @@ function declaresWorkspaces(dir: string): boolean {
  * plain paths that lead elsewhere show that it doesn't: what a pattern matches
  * is not worked out here.
  */
-function mayBeNpmWorkspaceOf(root: string, dir: string): boolean {
+function mayBeNpmWorkspaceOf(root: string, dir: string, verified: boolean): boolean {
   const file = path.join(root, "package.json");
   if (!fs.existsSync(file)) return false;
   const manifest = readJsonFileSafe<unknown>(file);
@@ -1032,6 +1033,11 @@ function mayBeNpmWorkspaceOf(root: string, dir: string): boolean {
   if (manifest.workspaces === undefined) return false;
   const patterns = isJsonObject(manifest.workspaces) ? manifest.workspaces.packages : manifest.workspaces;
   return !Array.isArray(patterns) || patterns.some((pattern) => {
+    // A separately verified install outside a simple workspace glob.
+    if (verified && typeof pattern === "string" && /^[\w@.+/-]+\/\*$/.test(pattern) && !pattern.split("/").includes("..")) {
+      const parent = safeRealpathSync(path.join(root, pattern.slice(0, -2)));
+      return pathsEqual(parent, dir) || isPathInside(dir, parent);
+    }
     if (typeof pattern !== "string" || !/^[\w@.+/-]+$/.test(pattern) || pattern.split("/").includes("..")) return true;
     // npm reads `/web` and `./web/` as `web`. By its real path, another spelling or a link is the same folder.
     const workspace = safeRealpathSync(path.join(root, pattern));
@@ -1181,7 +1187,7 @@ export function envChangesNpmInstall(env: NodeJS.ProcessEnv): boolean {
 }
 
 /** Whether an `.npmrc` has a setting that changes what npm installs, whatever its value. One that can't be read may. */
-function npmrcChangesNpmInstall(file: string): boolean {
+function npmrcChangesNpmInstall(file: string, verifiedProject = false): boolean {
   let text: string;
   try {
     text = fs.readFileSync(file, "utf8");
@@ -1192,6 +1198,8 @@ function npmrcChangesNpmInstall(file: string): boolean {
   return text.split(/[\r\n]+/).some((line) => {
     if (/^\s*(?:[;#]|$)/.test(line)) return false;
     const name = line.split("=")[0]!.replace(/["'\s]|\[\]/g, "").toLowerCase().replace(/_/g, "-");
+    // Only the project's own, byte-verified .npmrc can opt into this.
+    if (verifiedProject && /^\s*legacy-peer-deps\s*=\s*true\s*$/i.test(line)) return false;
     return name.includes("${") || NPM_TREE_SETTINGS.has(name);
   });
 }
@@ -1203,7 +1211,7 @@ function npmrcChangesNpmInstall(file: string): boolean {
  * above it, up to `worktreePath`. A setting that sends npm to yet another file
  * counts as a change, so no other file has to be found.
  */
-export function npmSettingsChangeInstall(dir: string, worktreePath: string, env: NodeJS.ProcessEnv): boolean {
+export function npmSettingsChangeInstall(dir: string, worktreePath: string, env: NodeJS.ProcessEnv, verified = false): boolean {
   if (envChangesNpmInstall(env)) return true;
   // Windows has `Path`, and a copy of its environment no longer finds that as `PATH`.
   const fromEnv = (name: string): string | undefined =>
@@ -1212,9 +1220,10 @@ export function npmSettingsChangeInstall(dir: string, worktreePath: string, env:
   // npm would look for it from the folder it runs in.
   if (!path.isAbsolute(home)) return true;
   const [folder, ...above] = foldersUpTo(dir, worktreePath);
-  if (above.some((root) => mayBeNpmWorkspaceOf(root, folder!))) return true;
-  return [path.join(home, ".npmrc"), ...npmGlobalConfigFiles(fromEnv), ...[folder!, ...above].map((at) => path.join(at, ".npmrc"))]
-    .some(npmrcChangesNpmInstall);
+  if (above.some((root) => mayBeNpmWorkspaceOf(root, folder!, verified))) return true;
+  return npmrcChangesNpmInstall(path.join(folder!, ".npmrc"), verified)
+    || [path.join(home, ".npmrc"), ...npmGlobalConfigFiles(fromEnv), ...above.map((at) => path.join(at, ".npmrc"))]
+      .some((file) => npmrcChangesNpmInstall(file));
 }
 
 /** Where npm's settings for the whole computer can be: `etc/npmrc` beside the Node.js that a command finds. */
@@ -1335,9 +1344,9 @@ const NPM_MANIFEST_FIELDS = [
 ] as const;
 
 /** The packages npm installed in `dir`, by folder, when they are what the lockfile asks for here; or null. */
-function checkNpmInstall(dir: string, ignoreScripts: boolean): Record<string, NpmLockPackage> | null {
+function checkNpmInstall(dir: string, ignoreScripts: boolean, verifiedWorkspaces?: string[], installedDir = dir, omitted?: ReadonlySet<string>): Record<string, NpmLockPackage> | null {
   const wanted = readNpmLockPackages(npmLockfilePath(dir));
-  const installed = readNpmLockPackages(npmInstallRecordPath(dir));
+  const installed = readNpmLockPackages(npmInstallRecordPath(installedDir));
   const manifest = readJsonFileSafe<unknown>(path.join(dir, "package.json"));
   const root = wanted?.[""] as Record<string, unknown> | undefined;
   if (!wanted || !installed || !root || !isJsonObject(manifest)) return null;
@@ -1348,20 +1357,31 @@ function checkNpmInstall(dir: string, ignoreScripts: boolean): Record<string, Np
     return JSON.stringify(isJsonObject(value) ? Object.entries(value).sort(([a], [b]) => (a < b ? -1 : 1)) : value ?? []);
   };
   if (NPM_MANIFEST_FIELDS.some((field) => asked(manifest, field) !== asked(root, field))) return null;
-  // The lockfile doesn't keep these, so a change to them can't be seen.
-  if (manifest.overrides !== undefined) return null;
+  // Only snapshot inventories also bind the exact manifest (including overrides).
+  if (manifest.overrides !== undefined && !verifiedWorkspaces) return null;
 
   /** npm leaves out an optional package for another platform, and with it what is nested inside. */
+  const members = new Set(verifiedWorkspaces);
   const isLeftOutHere = (folder: string): boolean => {
     const want = wanted[folder];
     if (!want?.optional || installed[folder]) return false;
+    if (verifiedWorkspaces && omitted?.has(folder)) return true;
     const nestedAt = folder.lastIndexOf("/node_modules/");
     return isForAnotherPlatform(want) || (nestedAt > 0 && isLeftOutHere(folder.slice(0, nestedAt)));
   };
   for (const [folder, want] of Object.entries(wanted)) {
     if (folder === "") continue;
-    // A workspace or a linked or local folder: its content is not in the lockfile.
-    if (!folder.startsWith("node_modules/") || want.link) return null;
+    // Only Cloud snapshots have a separately authenticated inventory of
+    // workspace manifests, links and nested packages. Spares still refuse them.
+    if (want.link) {
+      if (typeof want.resolved !== "string" || !members.has(want.resolved)
+        || installed[folder]?.resolved !== want.resolved || !installed[folder]?.link) return null;
+      continue;
+    }
+    if (!folder.startsWith("node_modules/")) {
+      if (members.has(folder) && installed[folder]) continue;
+      if (!folder.includes("/node_modules/") || !members.has(folder.split("/node_modules/")[0]!)) return null;
+    }
     if (typeof want.resolved === "string" && want.resolved.startsWith("file:") && !want.integrity) return null;
     const have = installed[folder];
     if (!have) {
@@ -1371,7 +1391,7 @@ function checkNpmInstall(dir: string, ignoreScripts: boolean): Record<string, Np
     if (have.version !== want.version || have.resolved !== want.resolved || have.integrity !== want.integrity) return null;
     // Installed for another computer, as with `--os` or `--cpu`.
     if (isForAnotherPlatform(want)) return null;
-    if (!ignoreScripts && needsItsInstallScript(path.join(dir, ...folder.split("/")), have)) return null;
+    if (!ignoreScripts && needsItsInstallScript(path.join(installedDir, ...folder.split("/")), have)) return null;
   }
   return Object.keys(installed).every((folder) => Object.hasOwn(wanted, folder)) ? installed : null;
 }
@@ -1383,8 +1403,8 @@ function checkNpmInstall(dir: string, ignoreScripts: boolean): Record<string, Np
  * after a pull the lockfile is new and the packages are not. Unless the install
  * is one with `ignoreScripts`, no package may need its install script.
  */
-export function npmInstallMatchesLockfile(dir: string, options: { ignoreScripts: boolean }): boolean {
-  return checkNpmInstall(dir, options.ignoreScripts) !== null;
+export function npmInstallMatchesLockfile(dir: string, options: { ignoreScripts: boolean; verifiedWorkspaces?: string[]; installedDir?: string; omitted?: ReadonlySet<string> }): boolean {
+  return checkNpmInstall(dir, options.ignoreScripts, options.verifiedWorkspaces, options.installedDir, options.omitted) !== null;
 }
 
 /**

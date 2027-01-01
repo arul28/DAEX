@@ -192,6 +192,27 @@ describe("workspaceSetup trusted lane template pipeline", () => {
     expect(second.state).toBe("completed");
     expect(fs.existsSync(path.join(f.copyPath, "node_modules", "pkg", "index.js"))).toBe(true);
 
+    // A root install can also own non-hoisted workspace packages.
+    const nested = path.join(f.copyPath, "apps/web/node_modules");
+    fs.mkdirSync(nested, { recursive: true });
+    fs.writeFileSync(path.join(nested, "dep"), "1");
+    fs.writeFileSync(path.join(f.copyPath, "package.json"), '{"workspaces":["apps/*"]}');
+    fs.writeFileSync(path.join(f.copyPath, "apps/web/package.json"), '{"name":"web"}');
+    const setup = () => f.service.ensureSetup({ copyPath: f.copyPath, laneId, setupKey: "copier" });
+    expect((await setup()).dependencyRoots).toContain("apps/web/node_modules");
+    expect((await setup()).reused).toBe(true);
+    fs.writeFileSync(path.join(f.copyPath, "apps/web/package-lock.json"), "{}");
+    expect((await setup()).reused).toBe(false);
+    fs.rmSync(nested, { recursive: true });
+    expect((await setup()).reused).toBe(false);
+
+    fs.mkdirSync(nested);
+    fs.writeFileSync(path.join(nested, "stale"), "1");
+    expect((await setup()).reused).toBe(false);
+    fs.writeFileSync(path.join(f.copyPath, "package.json"), '{"workspaces":["apps/**"]}');
+    await setup();
+    expect((await setup()).reused).toBe(false);
+
     // A forced rerun ignores the completed record.
     const forced = await f.service.ensureSetup({ copyPath: f.copyPath, laneId, setupKey: "copier" }, { force: true });
     expect(forced.reused).toBe(false);
