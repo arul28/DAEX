@@ -68,6 +68,8 @@ export function leadAttempt(input: {
   onLeadReconciledDeleted?: () => Promise<void> | void;
   /** Deletes the Lead's own worktree lane as the final step when the user selected it. */
   deleteOwnLane?: (pick: LaneDeletePick) => Promise<void>;
+  /** `progress` has more in it. */
+  onProgress?: () => void;
 }) {
   const { lead, pin, rows, sources, current, selected, locked, progress } = input;
   const own = rows.find((row) => row.own)!;
@@ -89,6 +91,7 @@ export function leadAttempt(input: {
     confirmedDeleted.add(key);
     progress.chats.add(key);
     going.add(sessionId);
+    input.onProgress?.();
   }
 
   /**
@@ -270,6 +273,7 @@ export function leadAttempt(input: {
   function markChatDeletedWithLocked(row: LeadLaneRow, sessionId: string) {
     progress.chats.add(chatKey(row, sessionId));
     for (const [child, root] of locked) if (root === sessionId) progress.chats.add(child);
+    input.onProgress?.();
   }
 
   /** Matches `/cloud/chats/:m/edits` server batch cap so every chunk re-verifies before sending. */
