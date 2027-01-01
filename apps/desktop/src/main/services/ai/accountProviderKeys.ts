@@ -5,6 +5,7 @@ import { whereAllowsLocalMachine } from "../account/localMachineIdentity";
 import { classicCopilotTokenProblem, cloudSignInVaultKey } from "../../../shared/cloudSignIns";
 import { isRecord } from "../../../shared/guards";
 import { codedError } from "../../../shared/codedError";
+import { markVaultSyncFailure } from "../../sentry/vaultSyncOutcome";
 import { markExpected } from "../../../shared/expectedError";
 import { withDeadline } from "../shared/withTimeout";
 import { DAEX_CLOUD_WHERE_KEY, DEFAULT_WHERE_SCOPE, MAX_MACHINES_IN_LIST, whereAllowsMachine, type WhereScope } from "../../../shared/whereScope";
@@ -73,7 +74,11 @@ function staleKey() {
 async function refresh(account: Account) {
   const synced = await account.vault.sync();
   account.checkOwner();
-  if (!synced.ok || synced.value !== "ready") throw hostUnavailable("Account keys could not sync.");
+  if (!synced.ok || synced.value !== "ready") {
+    const error = hostUnavailable("Account keys could not sync.");
+    markVaultSyncFailure(error, synced);
+    throw error;
+  }
 }
 
 async function accountRows(account: Account) {

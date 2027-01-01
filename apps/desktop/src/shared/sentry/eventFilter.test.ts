@@ -445,11 +445,15 @@ describe("createSentryEventHooks", () => {
     }
   });
 
-  it("isolates usage and sync timeout phases without changing grouping or product analytics", async () => {
-    let invoke: (event: unknown, label: string, error: Error) => Promise<unknown>;
+  it("isolates IPC failure diagnostics without changing grouping or product analytics", async () => {
+    let invoke: (event: unknown, label: string, error: Error) => Promise<unknown> = () => {
+      throw new Error("IPC handler was not registered");
+    };
     const ipcMain = { handle(_channel: string, handler: typeof invoke) { invoke = handler; } };
     vi.doMock("electron", () => ({ ipcMain, app: { isReady: () => false }, BrowserWindow: {}, powerMonitor: {} }));
     const events: TestEvent[] = [];
+    const warnings: TestEvent[] = [];
+    const crumbs: TestEvent[] = [];
     let scope: Scope;
     connectSentry({
       withScope: (fn) => { scope = new Scope(); fn(scope); },
@@ -458,7 +462,8 @@ describe("createSentryEventHooks", () => {
         const event = errorEvent((error as Error).message, { tags, extra, fingerprint });
         events.push(createSentryEventHooks().beforeSend(event) as TestEvent);
       },
-      addBreadcrumb() {}, logger: { warn() {}, error() {} },
+      addBreadcrumb(crumb) { crumbs.push(crumb); },
+      logger: { warn(name, data) { warnings.push({ name, data }); }, error() {} },
     });
     try {
       const { installIpcErrorCapture } = await import("../../main/sentry/ipcCapture");
@@ -512,6 +517,34 @@ describe("createSentryEventHooks", () => {
       expect(timedOut.fingerprint).toEqual(["ipc", channel, "Error"]);
       expect(exceptionPayloadFromSentryEvent(timedOut)).toEqual(exceptionPayloadFromSentryEvent({ ...timedOut, extra: {} }));
       expect(events.find((event) => event !== timedOut)!.extra).not.toHaveProperty("syncReadPhase");
+
+      events.length = 0;
+      const { markVaultSyncFailure } = await import("../../main/sentry/vaultSyncOutcome");
+      const list = IPC.apiCredentialsListAccount;
+      const keyError = () => markExpected(codedError("Account keys could not sync.", "host_unavailable"), "environment");
+      const bridge = keyError();
+      const unknown = keyError();
+      markVaultSyncFailure(bridge, { ok: false, unavailable: true, message: "private reply" });
+      markVaultSyncFailure(unknown, { ok: true, value: "private status" });
+      const fail = async (_event: unknown, _label: unknown, error: Error) => { throw error; };
+      ipcMain.handle(list, fail);
+      warnings.length = crumbs.length = 0;
+      // Two callers can share a single refresh. Its warning still fires only once.
+      await Promise.all([bridge, bridge].map((error) => expect(invoke({}, list, error)).rejects.toBe(error)));
+      expect(warnings).toMatchObject([{ name: `ipc.expected.${list}`, data: { vaultSyncOutcome: "bridge_failure" } }]);
+      // Separate labels isolate repeat suppression for other failures with the same message.
+      await expect(invoke({}, "unknown", unknown)).rejects.toBe(unknown);
+      expect(warnings[1].data.vaultSyncOutcome).toBe("unknown");
+      const unmarkedDeadline = keyError();
+      await expect(invoke({}, "deadline", unmarkedDeadline)).rejects.toBe(unmarkedDeadline);
+      expect(warnings[2].data).not.toHaveProperty("vaultSyncOutcome");
+      ipcMain.handle(IPC.apiCredentialsSaveAccount, fail);
+      await expect(invoke({}, IPC.apiCredentialsSaveAccount, bridge)).rejects.toBe(bridge);
+      expect(warnings[3].data).not.toHaveProperty("vaultSyncOutcome");
+      expect(crumbs).toHaveLength(4);
+      expect(JSON.stringify(crumbs)).not.toContain("vaultSyncOutcome");
+      expect(JSON.stringify([warnings, crumbs])).not.toMatch(/private (reply|status)/);
+      expect(events).toHaveLength(0);
     } finally {
       connectSentry(null as unknown as SentryApi);
       vi.doUnmock("electron");
