@@ -234,14 +234,11 @@ async function settle(env: CloudEnv, account: AccountRow, signal: CloudComputerS
   const hash = await serverComputerHash(env, signal.clientHash);
   let view = await readClaims(env, account.user_id, hash);
   if (!view.seen) {
-    // Bound distinct computer hashes recorded per account so arbitrary `x-ade-computer` headers cannot stuff D1.
-    const MAX_ACCOUNT_COMPUTERS = 64;
     await env.DB.batch([
       env.DB.prepare(`
-        insert or ignore into cloud_account_computers (user_id, computer_hash, first_seen_at, platform)
-        select ?, ?, ?, ?
-        where (select count(*) from cloud_account_computers where user_id = ?) < ?
-      `).bind(account.user_id, hash, ctx.now, signal.platform, account.user_id, MAX_ACCOUNT_COMPUTERS),
+        insert into cloud_account_computers (user_id, computer_hash, first_seen_at, platform) values (?, ?, ?, ?)
+        on conflict (user_id, computer_hash) do nothing
+      `).bind(account.user_id, hash, ctx.now, signal.platform),
       keepPaidPromoComputer(env, account.user_id, hash, ctx.now),
     ]);
   }

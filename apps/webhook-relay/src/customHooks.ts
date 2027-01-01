@@ -46,9 +46,11 @@ export const MAX_CUSTOM_HOOK_BODY_BYTES = 1024 * 1024;
 const MAX_CUSTOM_HOOK_REGISTRATION_BYTES = 8 * 1024;
 /** Undelivered requests per hook. Beyond this the sender gets 503 inbox_full. */
 export const MAX_HELD_REQUESTS_PER_HOOK = 200;
-/** Undelivered stored body bytes per hook (16 MiB) and per account (64 MiB), bounding shared D1 growth. */
+/** Undelivered stored payload bytes (body + headers + query) per hook (16 MiB) and per account (64 MiB). */
 export const MAX_HELD_BYTES_PER_HOOK = 16 * 1024 * 1024;
 export const MAX_HELD_BYTES_PER_ACCOUNT = 64 * 1024 * 1024;
+const INLINE_EXPIRED_SWEEP_LIMIT = 500;
+const UTF8_ENCODER = new TextEncoder();
 /** Hooks one account may register. */
 const MAX_HOOKS_PER_ACCOUNT = 100;
 const MIN_HOOK_TOKEN_LENGTH = 32;
@@ -416,17 +418,20 @@ async function holdHookDelivery(
 ): Promise<{ ok: true; eventId: string } | { ok: false }> {
   const { headers, query } = delivery;
   const { body, encoding } = decodeBody(delivery.bytes);
-  // UTF-8 byte length matches `length(cast(body as blob))` in SQLite (so multibyte UTF-8 cannot bypass byte caps).
-  const bodyBytes = encoding === "utf8" ? delivery.bytes.byteLength : body.length;
   const eventId = crypto.randomUUID();
   const receivedAt = new Date().toISOString();
   const headersJson = JSON.stringify(headers);
+  // Count every sender-controlled stored field in UTF-8 bytes so headers/query
+  // cannot bypass storage caps, and persist the total in `payload_bytes` so the
+  // per-hook and per-account sums read off covering indexes only.
+  const bodyBytes = encoding === "utf8" ? delivery.bytes.byteLength : body.length;
+  const payloadBytes = bodyBytes + UTF8_ENCODER.encode(headersJson).byteLength + UTF8_ENCODER.encode(query).byteLength;
   const tryInsert = () => env.DB.prepare(`
-    insert into custom_hook_events(event_id, hook_id, account_id, method, query, headers_json, body, body_encoding, received_at)
-    select ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9
-    where (select count(*) from custom_hook_events where hook_id = ?2) < ?10
-      and (select coalesce(sum(length(cast(body as blob))), 0) from custom_hook_events where hook_id = ?2) + ?11 <= ?12
-      and (select coalesce(sum(length(cast(body as blob))), 0) from custom_hook_events where account_id = ?3) + ?11 <= ?13
+    insert into custom_hook_events(event_id, hook_id, account_id, method, query, headers_json, body, body_encoding, received_at, payload_bytes)
+    select ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10
+    where (select count(*) from custom_hook_events where hook_id = ?2) < ?11
+      and (select coalesce(sum(payload_bytes), 0) from custom_hook_events where hook_id = ?2) + ?10 <= ?12
+      and (select coalesce(sum(payload_bytes), 0) from custom_hook_events where account_id = ?3) + ?10 <= ?13
   `).bind(
     eventId,
     hook.hook_id,
@@ -437,8 +442,8 @@ async function holdHookDelivery(
     body,
     encoding,
     receivedAt,
+    payloadBytes,
     MAX_HELD_REQUESTS_PER_HOOK,
-    bodyBytes,
     MAX_HELD_BYTES_PER_HOOK,
     MAX_HELD_BYTES_PER_ACCOUNT,
   ).run();
@@ -446,11 +451,19 @@ async function holdHookDelivery(
   let inserted = await tryInsert();
   if ((inserted.meta?.changes ?? 0) === 0) {
     // Expired requests count until a sweep removes them, and the sweep runs
-    // after a stored delivery. Clear this account's expired rows before
-    // refusing, and retry only when something actually expired.
+    // after a stored delivery. Clear a bounded batch of this account's expired
+    // rows before refusing, and retry only when something actually expired.
     const deleted = await env.DB
-      .prepare("delete from custom_hook_events where account_id = ? and received_at < ?")
-      .bind(hook.account_id, retentionCutoff(env, "custom_hook_events"))
+      .prepare(`
+        delete from custom_hook_events
+        where seq in (
+          select seq from custom_hook_events
+          where account_id = ? and received_at < ?
+          order by received_at asc
+          limit ?
+        )
+      `)
+      .bind(hook.account_id, retentionCutoff(env, "custom_hook_events"), INLINE_EXPIRED_SWEEP_LIMIT)
       .run();
     if ((deleted.meta?.changes ?? 0) > 0) {
       inserted = await tryInsert();
