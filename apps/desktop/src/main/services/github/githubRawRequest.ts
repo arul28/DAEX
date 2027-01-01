@@ -13,6 +13,7 @@ import type {
   GitHubRepoStarState,
 } from "../../../shared/types/git";
 import {
+  GithubCooledWhileQueuedError,
   githubCredentialCooldown,
   githubCredentialRepositoryAccess,
   recordGithubOperationFailure,
@@ -73,6 +74,7 @@ export async function requestGithubRawWithCredentialFallback(args: GithubRawRequ
     input: string,
     init: RequestInit,
     accounting: GithubRequestAccountingContext,
+    beforeSend: () => void,
   ) => Promise<Response>;
   userAgent: string;
   defaultHeaders?: Record<string, string>;
@@ -131,7 +133,17 @@ export async function requestGithubRawWithCredentialFallback(args: GithubRawRequ
       redirect: args.redirect,
       signal: args.signal,
     };
-    const response = await args.fetchImpl(args.url, init, { tokenSource: candidate.source });
+    let response: Response;
+    try {
+      response = await args.fetchImpl(args.url, init, { tokenSource: candidate.source }, () => {
+        const cooling = githubCredentialCooldown(candidate, Date.now(), { resource: rateLimitResource });
+        if (cooling) throw new GithubCooledWhileQueuedError(cooling);
+      });
+    } catch (error) {
+      if (!(error instanceof GithubCooledWhileQueuedError)) throw error;
+      firstUnavailable ??= error.cooldown;
+      continue;
+    }
     const manualRedirect = args.redirect === "manual"
       && response.status >= 300
       && response.status < 400;
@@ -161,6 +173,7 @@ export async function requestGithubRawWithCredentialFallback(args: GithubRawRequ
       status: response.status,
       message,
       headers: response.headers,
+      resource: rateLimitResource,
     });
     if (!repositoryNotFound) {
       recordGithubOperationFailure(candidate, failure.authFailure, failure.rateLimit);

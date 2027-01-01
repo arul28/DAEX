@@ -7,6 +7,7 @@ import {
   githubCredentialNonRateLimitCooldown,
   githubCredentialRateLimitCooldown,
   recordGithubCredentialFailure,
+  recordGithubCredentialProbeSuccess,
   recordGithubOperationFailure,
   recordGithubCredentialSuccess,
   registerGithubCredentialIdentity,
@@ -14,6 +15,8 @@ import {
   GITHUB_BACKGROUND_RATE_LIMIT_RESERVE,
   type GithubCredentialCandidate,
 } from "./githubCredentialHealth";
+import { classifyGitHubAuthFailure, classifyGitHubGraphqlCredentialFailure } from "./githubRateLimit";
+import { requestGithubRawWithCredentialFallback } from "./githubRawRequest";
 
 const appCandidate: GithubCredentialCandidate = {
   source: "app",
@@ -150,33 +153,143 @@ describe("githubCredentialHealth", () => {
       ?.failure.kind).toBe("rate_limited");
   });
 
-  it("parks every bucket for a secondary limit, for its short wait only; a primary limit keeps its bucket", () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date("2026-08-01T12:00:00.000Z"));
-    const hourlyReset = "2026-08-01T12:55:00.000Z";
-    // Secondary, no Retry-After: GitHub's guidance is one minute, never the hourly reset.
-    recordGithubCredentialFailure(appCandidate, {
-      kind: "rate_limited",
-      message: "You have exceeded a secondary rate limit. Please wait a few minutes before you try again.",
-      retryAt: hourlyReset,
-    }, { limit: 5000, remaining: 4200, used: 800, resetAt: hourlyReset, resource: "core" });
+  describe("overlapping GitHub rate limits", () => {
+    const now = Date.parse("2026-08-01T12:00:00.000Z");
+    const reset = now + 3_600_000;
+    const message = "You have exceeded a secondary rate limit.";
+    const cooldown = (resource: string, elapsed: number, candidate = appCandidate) =>
+      githubCredentialRateLimitCooldown(candidate, now + elapsed, { resource });
 
-    expect(githubCredentialRateLimitCooldown(appCandidate, Date.now(), { resource: "core" })).not.toBeNull();
-    expect(githubCredentialRateLimitCooldown(appCandidate, Date.now(), { resource: "graphql" })).not.toBeNull();
-    // What PR refresh waits on: the one-minute pause, not the hourly reset.
-    expect(githubRequestBudget(Date.now(), [appCandidate]).retryAt).toBe("2026-08-01T12:01:00.000Z");
-    vi.setSystemTime(new Date("2026-08-01T12:01:01.000Z"));
-    expect(githubCredentialRateLimitCooldown(appCandidate, Date.now(), { resource: "core" })).toBeNull();
-    expect(githubCredentialRateLimitCooldown(appCandidate, Date.now(), { resource: "graphql" })).toBeNull();
+    beforeEach(() => {
+      vi.useFakeTimers();
+      vi.setSystemTime(now);
+    });
 
-    // Primary: the spent REST quota waits for its reset while GraphQL still serves.
-    recordGithubCredentialFailure(appCandidate, {
-      kind: "rate_limited",
-      message: "API rate limit exceeded for user ID 1.",
-      retryAt: hourlyReset,
-    }, { limit: 5000, remaining: 0, used: 5000, resetAt: hourlyReset, resource: "core" });
-    expect(githubCredentialRateLimitCooldown(appCandidate, Date.now(), { resource: "core" })).not.toBeNull();
-    expect(githubCredentialRateLimitCooldown(appCandidate, Date.now(), { resource: "graphql" })).toBeNull();
+    function refuse(remaining: number, retryAfter?: number, resetAt = reset) {
+      const headers = new Headers({
+        "x-ratelimit-resource": "core",
+        "x-ratelimit-limit": "5000",
+        "x-ratelimit-remaining": String(remaining),
+        "x-ratelimit-reset": String(resetAt / 1000),
+      });
+      if (retryAfter != null) headers.set("retry-after", String(retryAfter));
+      const refusal = classifyGitHubAuthFailure({ status: 403, message, headers });
+      recordGithubOperationFailure(appCandidate, refusal.authFailure, refusal.rateLimit);
+    }
+
+    it("keeps a shared wait across an in-flight raw redirect and a headerless probe", async () => {
+      const redirect = requestGithubRawWithCredentialFallback({
+        candidates: [appCandidate],
+        url: "https://api.github.com/repos/o/r/actions/jobs/1/logs",
+        redirect: "manual",
+        userAgent: "test",
+        authMissingMessage: "missing",
+        fetchImpl: async () => new Response(null, { status: 302 }),
+      });
+      refuse(4200);
+      await redirect;
+      expect(cooldown("graphql", 59_999)).not.toBeNull();
+      recordGithubCredentialProbeSuccess(appCandidate, null, "alice");
+      expect(cooldown("core", 59_999)).not.toBeNull();
+      expect(githubRequestBudget().retryAt).toBe(new Date(now + 60_000).toISOString());
+      expect(cooldown("graphql", 60_000)).toBeNull();
+      expect(cooldown("core", 60_000)).toBeNull();
+    });
+
+    it("shares the spent REST quota across tokens while GraphQL resumes after Retry-After", () => {
+      registerGithubCredentialIdentity(ghCandidate, "alice");
+      refuse(0, 120);
+      expect(cooldown("graphql", 119_999)).not.toBeNull();
+      expect(cooldown("graphql", 120_000)).toBeNull();
+      expect(cooldown("graphql", 0, ghCandidate)).toBeNull();
+      for (const candidate of [appCandidate, ghCandidate]) {
+        expect(cooldown("core", 120_000, candidate)?.failure.retryAt).toBe(new Date(reset).toISOString());
+        expect(cooldown("core", reset - now, candidate)).toBeNull();
+      }
+    });
+
+    it("keeps an earlier primary refusal through a secondary refusal and a late success", () => {
+      recordGithubCredentialFailure(appCandidate, {
+        kind: "rate_limited", message: "API rate limit exceeded for user ID 1.", retryAt: null,
+      }, { limit: 5000, remaining: 0, used: 5000, resetAt: new Date(reset).toISOString(), resource: "core" });
+      expect(cooldown("graphql", 0)).toBeNull();
+      refuse(4200);
+      recordGithubCredentialSuccess(appCandidate, new Headers({ "x-ratelimit-resource": "core" }));
+      expect(cooldown("graphql", 60_000)).toBeNull();
+      expect(cooldown("core", 60_000)?.rateLimit?.remaining).toBe(0);
+      expect(githubBackgroundRequestPauseUntilMs(now + 60_000)).toBe(reset);
+    });
+
+    it("retains the REST reserve when a GraphQL refusal reports healthy quota", () => {
+      refuse(100);
+      const graphql = classifyGitHubGraphqlCredentialFailure(
+        { errors: [{ type: "RATE_LIMITED", message }] },
+        new Headers({ "x-ratelimit-remaining": "4000", "x-ratelimit-limit": "5000" }),
+      );
+      if (!graphql) throw new Error("Expected a GraphQL refusal");
+      recordGithubOperationFailure(appCandidate, graphql.authFailure, graphql.rateLimit);
+      expect(githubBackgroundRequestPauseUntilMs(now + 60_000)).toBe(reset);
+    });
+
+    it("keeps a token rejection separate from the same user's exhausted quota", () => {
+      const invalid = { kind: "invalid_token", message: "Bad credentials", retryAt: null } as const;
+      const core = { limit: null, remaining: null, used: null, resetAt: null, resource: "core" };
+      recordGithubCredentialFailure(ghCandidate, invalid, core);
+      refuse(0, 120);
+      recordGithubOperationFailure(appCandidate, invalid, { ...core, resource: "graphql" });
+      recordGithubOperationFailure(appCandidate, invalid, core);
+      // The late core answer says nothing about the GraphQL rejection.
+      recordGithubCredentialProbeSuccess(appCandidate, core, "alice");
+      for (const candidate of [ghCandidate, appCandidate]) {
+        expect(githubCredentialNonRateLimitCooldown(candidate, now + 120_000, { resource: "graphql" })
+          ?.failure.kind).toBe("invalid_token");
+        expect(cooldown("core", 300_000, candidate)?.rateLimit?.remaining).toBe(0);
+      }
+    });
+
+    it("reports the longer shared deadline even when the REST bucket was recorded first", () => {
+      recordGithubCredentialSuccess(appCandidate, new Headers({ "x-ratelimit-resource": "core" }));
+      refuse(0, 600, now + 120_000);
+      expect(githubRequestBudget()).toMatchObject({
+        pausedUntil: new Date(now + 120_000).toISOString(),
+        retryAt: new Date(now + 600_000).toISOString(),
+      });
+      expect(cooldown("core", 599_999)).not.toBeNull();
+      expect(cooldown("core", 600_000)).toBeNull();
+    });
+
+    it("keeps a stale secondary response from replenishing REST or masking a later outage", () => {
+      recordGithubCredentialSuccess(appCandidate, new Headers({
+        "x-ratelimit-resource": "core",
+        "x-ratelimit-remaining": "500",
+        "x-ratelimit-reset": String(reset / 1000),
+      }));
+      refuse(501);
+      expect(githubBackgroundRequestPauseUntilMs()).toBe(reset);
+      recordGithubCredentialSuccess(appCandidate, new Headers({
+        "x-ratelimit-resource": "core",
+        "x-ratelimit-remaining": "501",
+        "x-ratelimit-reset": String(reset / 1000),
+      }));
+      expect(githubBackgroundRequestPauseUntilMs()).toBe(reset);
+      vi.setSystemTime(now + 61_000);
+      recordGithubOperationFailure(appCandidate, {
+        kind: "service_unavailable", message: "Bad gateway", retryAt: null,
+      }, null);
+      expect(githubRequestBudget().failureKind).toBe("service_unavailable");
+    });
+
+    it("honors an explicit Retry-After even when it equals the reset time", () => {
+      refuse(4200, 120, now + 120_000);
+      expect(cooldown("graphql", 119_999)?.failure.retryAt).toBe(new Date(now + 120_000).toISOString());
+      expect(cooldown("graphql", 120_000)).toBeNull();
+    });
+
+    it("drops both expired waits before the 90-second failure window closes", () => {
+      refuse(0, 60, now + 60_000);
+      expect(githubRequestBudget(now + 59_999).failureKind).toBe("rate_limited");
+      expect(githubRequestBudget(now + 60_000).failureKind).toBeNull();
+    });
   });
 
   it("keeps permission-denied cooldowns resource-scoped", () => {
@@ -249,17 +362,17 @@ describe("githubCredentialHealth", () => {
       // `service_unavailable` deliberately carries no cooldown — a 5xx is not
       // the credential's fault — but the kind still has to reach the caller, or
       // an outage looks identical to a healthy GitHub that returned nothing.
-      recordGithubOperationFailure(ghCandidate, {
-        kind: "service_unavailable",
+      const outage = classifyGitHubAuthFailure({
+        status: 503,
         message: "No server is currently available to service your request.",
-        retryAt: null,
-      }, {
-        limit: 5000,
-        remaining: 4321,
-        used: 679,
-        resetAt: RESET_AT,
-        resource: "core",
+        headers: new Headers({
+          "retry-after": "120",
+          "x-ratelimit-resource": "core",
+          "x-ratelimit-remaining": "4321",
+          "x-ratelimit-reset": String(Date.parse(RESET_AT) / 1000),
+        }),
       });
+      recordGithubOperationFailure(ghCandidate, outage.authFailure, outage.rateLimit);
 
       const budget = githubRequestBudget(Date.now(), [ghCandidate]);
       expect(budget.failureKind).toBe("service_unavailable");

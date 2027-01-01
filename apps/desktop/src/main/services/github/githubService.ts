@@ -51,6 +51,7 @@ import {
   selectGithubOperationCredential,
   verifyGithubCredentialSource,
   type GithubOperationCredentialCapability,
+  type GithubStatusCredentialProbeResult,
 } from "../../../shared/githubOperationCredential";
 import {
   classifyGitHubRepositoryApiPath,
@@ -97,7 +98,6 @@ import {
   githubRateLimitErrorMessage,
   githubRateLimitResourceForPath,
   githubRateLimitRetryAtMs,
-  withGithubRateLimitResource,
   readGitHubRateLimitState,
 } from "./githubRateLimit";
 import {
@@ -106,6 +106,9 @@ import {
 } from "../../../shared/fetchTransportFailure";
 import {
   clearGithubCredentialHealth,
+  checkGithubRateLimitBeforeSend,
+  GithubCooledWhileQueuedError,
+  type GithubCooldown,
   githubBackgroundRequestPauseUntilMs,
   githubCredentialCooldown,
   githubCredentialKeys,
@@ -166,15 +169,7 @@ type SharedGithubStatusProbe = {
   repoAccessError: string | null;
 };
 
-export type SharedGithubStatusProbeResult =
-  | { ok: true; value: SharedGithubStatusProbe }
-  | {
-      ok: false;
-      error: string;
-      authFailure: GitHubAuthFailure;
-      rateLimit: GitHubRateLimitState | null;
-      value?: SharedGithubStatusProbe;
-    };
+export type SharedGithubStatusProbeResult = GithubStatusCredentialProbeResult<SharedGithubStatusProbe>;
 
 class GitHubTokenValidationError extends Error {
   constructor(
@@ -331,16 +326,6 @@ function releaseGitHubResponse(response: Response): void {
   void response.body?.cancel().catch(() => {});
 }
 
-/** Why a credential is not being sent right now, and the quota GitHub reported with it. */
-type GithubCooldown = { failure: GitHubAuthFailure; rateLimit: GitHubRateLimitState | null };
-
-/** A queued request whose credential started cooling down while it waited for a slot. */
-class GithubCooledWhileQueuedError extends Error {
-  constructor(readonly cooldown: GithubCooldown) {
-    super(cooldown.failure.message);
-  }
-}
-
 /**
  * GitHub refused for the user's spent primary quota (not a per-endpoint
  * secondary limit), which every credential of that user shares.
@@ -384,7 +369,7 @@ async function fetchGitHub(
   // GitHub's answer, not for ADE's own queue.
   const admission = await admitGithubRequest(input, init);
   const upstreamSignal = admission.signal;
-  if (beforeSend && host.rules.userQuotaIsShared) {
+  if (beforeSend) {
     try {
       beforeSend();
     } catch (error) {
@@ -1055,6 +1040,7 @@ export function createGithubService(host: GithubServiceHost) {
     // unattributed `/user` call here is a standing block of requests nobody can
     // assign to a token. Every caller knows which credential it is holding.
     tokenSource: GithubRequestTokenSource = "unknown",
+    beforeSend?: () => void,
   ): Promise<{
     userLogin: string | null;
     scopes: string[];
@@ -1073,6 +1059,7 @@ export function createGithubService(host: GithubServiceHost) {
         },
       },
       { tokenSource },
+      beforeSend,
     );
 
     const scopes = parseGitHubScopeHeaders(response.headers);
@@ -1082,6 +1069,7 @@ export function createGithubService(host: GithubServiceHost) {
     if (!response.ok) {
       const msg = asString(payload.message) || `GitHub token validation failed (HTTP ${response.status})`;
       const failure = classifyGitHubAuthFailure({
+        resource: "core",
         status: response.status,
         message: msg,
         headers: response.headers,
@@ -1142,6 +1130,7 @@ export function createGithubService(host: GithubServiceHost) {
           },
         },
         { tokenSource: candidate.source },
+        () => checkGithubRateLimitBeforeSend(candidate, "core"),
       );
       if (response.ok) {
         recordGithubCredentialRepositoryAccess(candidate, repo, true);
@@ -1156,6 +1145,7 @@ export function createGithubService(host: GithubServiceHost) {
       const payload = (await response.json().catch(() => ({}))) as Record<string, unknown>;
       const message = asString(payload.message) || `HTTP ${response.status}`;
       const failure = classifyGitHubAuthFailure({
+        resource: "core",
         status: response.status,
         message,
         headers: response.headers,
@@ -1184,6 +1174,7 @@ export function createGithubService(host: GithubServiceHost) {
         rateLimit: failure.rateLimit,
       };
     } catch (error) {
+      if (error instanceof GithubCooledWhileQueuedError) throw error;
       const message = error instanceof Error ? error.message : String(error);
       const failure = classifyGitHubAuthFailure({ message });
       // GitHub did not answer, so this says nothing about the token. With no
@@ -1203,7 +1194,8 @@ export function createGithubService(host: GithubServiceHost) {
     forceRefresh = false,
   ): Promise<SharedGithubStatusProbeResult> => {
     try {
-      const validated = await validateToken(candidate.token, candidate.source);
+      const validated = await validateToken(candidate.token, candidate.source,
+        () => checkGithubRateLimitBeforeSend(candidate, "core"));
       let repoAccessOk: boolean | null = null;
       let repoAccessError: string | null = null;
       if (repo && (candidate.source === "app" || candidate.source === "account_app" || validated.tokenType === "fine-grained")) {
@@ -1224,6 +1216,15 @@ export function createGithubService(host: GithubServiceHost) {
       return { ok: true, value: { validated, repoAccessOk, repoAccessError } };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
+      if (error instanceof GithubCooledWhileQueuedError) {
+        return {
+          ok: false,
+          alreadyCooling: true,
+          error: message,
+          authFailure: error.cooldown.failure,
+          rateLimit: error.cooldown.rateLimit,
+        };
+      }
       if (error instanceof GitHubTokenValidationError) {
         return {
           ok: false,
@@ -1455,7 +1456,7 @@ export function createGithubService(host: GithubServiceHost) {
         );
       } catch (error) {
         releaseConditionalRequest?.();
-        if (!host.rules.userQuotaIsShared || !(error instanceof GithubCooledWhileQueuedError)) {
+        if (!(error instanceof GithubCooledWhileQueuedError)) {
           return recordTransportFailure(error);
         }
         // Nothing was sent: the credential is cooling now, like the check above.
@@ -1497,17 +1498,12 @@ export function createGithubService(host: GithubServiceHost) {
           data,
           `GitHub API request failed (HTTP ${response.status})`,
         );
-        const classified = classifyGitHubAuthFailure({
+        const failure = classifyGitHubAuthFailure({
           status: response.status,
           message,
           headers: response.headers,
+          resource: rateLimitResource,
         });
-        // A primary refusal names the bucket the request spent, even when
-        // GitHub's headers did not, so it does not park the credential's other
-        // bucket. A secondary one stays shared (withGithubRateLimitResource).
-        const failure = classified.authFailure.kind === "rate_limited"
-          ? { ...classified, rateLimit: withGithubRateLimitResource(classified.rateLimit, rateLimitResource, classified.authFailure.message) }
-          : classified;
         const { repositoryNotFound, ambiguousRepositoryNotFound } =
           repositoryFallback.classifyFailure(candidate, response.status);
         if (!repositoryNotFound) {
@@ -1576,12 +1572,9 @@ export function createGithubService(host: GithubServiceHost) {
         throw attemptError;
       }
 
-      const graphqlClassified = rateLimitResource === "graphql"
+      const graphqlFailure = rateLimitResource === "graphql"
         ? classifyGitHubGraphqlCredentialFailure(data, response.headers)
         : null;
-      const graphqlFailure = graphqlClassified?.authFailure.kind === "rate_limited"
-        ? { ...graphqlClassified, rateLimit: withGithubRateLimitResource(graphqlClassified.rateLimit, rateLimitResource, graphqlClassified.message) }
-        : graphqlClassified;
       if (graphqlFailure) {
         const { repositoryNotFound } = repositoryFallback.classifyFailure(
           candidate,
@@ -1851,6 +1844,7 @@ export function createGithubService(host: GithubServiceHost) {
         );
       },
       onRejectedProbe: (candidate, result, context) => {
+        if (result.alreadyCooling) return;
         if (!context.repositoryAccessFailure) {
           recordGithubCredentialFailure(candidate, result.authFailure, result.rateLimit);
         }
@@ -2064,7 +2058,7 @@ export function createGithubService(host: GithubServiceHost) {
         );
       },
       onRejectedProbe: (entry, result, repositoryAccessFailure) => {
-        if (!repositoryAccessFailure) {
+        if (!repositoryAccessFailure && !result.alreadyCooling) {
           recordGithubCredentialFailure(entry, result.authFailure, result.rateLimit);
         }
       },
