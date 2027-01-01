@@ -54,9 +54,27 @@ const SCAN_TIMEOUT_MS = 4_000;
 const WINDOWS_SCAN_TIMEOUT_MS = 10_000;
 const MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
 
-function runText(command: string, args: string[], timeoutMs: number): Promise<string> {
-  if (offThreadSpawnEnabled()) {
+function runText(
+  command: string,
+  args: string[],
+  timeoutMs: number,
+  options?: { linuxOffThread?: boolean },
+): Promise<string> {
+  const linuxOffThread = options?.linuxOffThread === true;
+  if (offThreadSpawnEnabled(process.env, { linux: linuxOffThread })) {
     return execFileOffThread(command, args, { timeoutMs, maxBuffer: MAX_OUTPUT_BYTES }).then((result) => {
+      if (linuxOffThread) {
+        // Reject worker errors, timeouts, maxBuffer overflows, and signal exits
+        // even with partial stdout so a truncated listener table cannot cause
+        // devServerWatcher to forget live servers.
+        if (result.error || result.timedOut || result.exitCode === null) {
+          throw result.error ?? new Error(`${command} terminated without exit code`);
+        }
+        if (result.exitCode !== 0 && !result.stdout) {
+          throw new Error(`${command} exited with code ${result.exitCode}`);
+        }
+        return result.stdout;
+      }
       if ((result.error || result.exitCode !== 0) && !result.stdout) {
         throw result.error ?? new Error(`${command} exited with code ${result.exitCode ?? "null"}`);
       }
@@ -343,9 +361,10 @@ export async function scanListeningProcesses(input: {
     return { sockets, locations };
   }
 
+  const linuxOffThread = platform === "linux";
   let listenersText: string;
   try {
-    listenersText = await runText("lsof", ["-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcn"], SCAN_TIMEOUT_MS);
+    listenersText = await runText("lsof", ["-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcn"], SCAN_TIMEOUT_MS, { linuxOffThread });
   } catch {
     return null;
   }
@@ -363,7 +382,7 @@ export async function scanListeningProcesses(input: {
     // unless the read itself failed: then the next scan asks again.
     let tagReadFailed = false;
     const [cwdText, chatSessionIds] = await Promise.all([
-      runText("lsof", ["-a", "-d", "cwd", "-F", "pn", "-p", unknown.join(",")], SCAN_TIMEOUT_MS)
+      runText("lsof", ["-a", "-d", "cwd", "-F", "pn", "-p", unknown.join(",")], SCAN_TIMEOUT_MS, { linuxOffThread })
         // A process that exited between the two queries has no cwd; it is
         // simply not attributed to a lane.
         .catch(() => ""),
