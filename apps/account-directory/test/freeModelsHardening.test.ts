@@ -341,12 +341,57 @@ describe("Free Models & Gravity Ads hardening", () => {
       }), harness.env as never);
     };
 
-    // 1. Default blocked domain (`dzapi.top`) is auto-blocked at `user.created` without email_hash (avoiding per-request Clerk lookups) or automatic shared IP ban, and skips welcome email.
+    // 1. Default blocked domain (`dzapi.top`) is auto-blocked at `user.created` without email_hash
+    // (avoiding per-request Clerk lookups), records `ip_prefix_hash` so switching email providers
+    // from the same host is refused, skips welcome email & PostHog signup pollution, and best-effort
+    // deletes the spam user in Clerk when `CLERK_SECRET_KEY` is configured.
     const dzRes = await sendSignupWebhook("user_dz_bot_1", "abc@dzapi.top", "203.0.113.200");
-    expect(dzRes.status).toBe(503); // No PostHog token configured, but block + DB steps ran before PostHog capture.
-    const dzBlock = harness.row("select user_id, reason, email_hash, ip_prefix_hash from cloud_blocks where user_id = 'user_dz_bot_1'");
-    expect(dzBlock).toEqual({ user_id: "user_dz_bot_1", reason: "blocked_email_domain:dzapi.top", email_hash: null, ip_prefix_hash: null });
+    expect(dzRes.status).toBe(200);
+    expect(await dzRes.json()).toEqual({ blocked: true });
+    const dzBlock = harness.row("select user_id, reason, email_hash, ip_prefix_hash from cloud_blocks where user_id = 'user_dz_bot_1'") as {
+      user_id: string; reason: string; email_hash: string | null; ip_prefix_hash: string | null;
+    };
+    expect(dzBlock.user_id).toBe("user_dz_bot_1");
+    expect(dzBlock.reason).toBe("blocked_email_domain:dzapi.top");
+    expect(dzBlock.email_hash).toBeNull();
+    expect(dzBlock.ip_prefix_hash).toMatch(/^[a-f0-9]{64}$/);
     expect(harness.rows("select * from welcome_emails where user_id = 'user_dz_bot_1'")).toEqual([]);
+    // Switching from `dzapi.top` to `gmail.com` on the exact same IP soft-holds unverified Free accounts
+    // via `isUnverifiedNetworkFull`, while NEVER hard-blocking paid/verified users sharing that IP.
+    const { identityBlocked } = await import("../src/cloud/blocks");
+    const { isUnverifiedNetworkFull } = await import("../src/cloud/unverifiedBackstop");
+    const switchedReq = new Request("https://directory.test/cloud/free-models/chat", { headers: { "cf-connecting-ip": "203.0.113.200" } });
+    expect(await identityBlocked(harness.env, "user_paid_on_shared_ip", switchedReq)).toBe(false);
+    seedAccount(harness, "user_dz_switched_gmail", { plan: "free", unverified_admitted_at: clock, included_milli: 50_000 });
+    const switchedAcct = harness.row("select * from cloud_accounts where user_id = 'user_dz_switched_gmail'") as never;
+    expect(await isUnverifiedNetworkFull(harness.env, switchedReq, switchedAcct, clock)).toBe(true);
+    seedAccount(harness, "user_paid_on_shared_ip", { plan: "paid", paid_plan: "plus", stripe_status: "active" });
+    const paidAcct = harness.row("select * from cloud_accounts where user_id = 'user_paid_on_shared_ip'") as never;
+    expect(await isUnverifiedNetworkFull(harness.env, switchedReq, paidAcct, clock)).toBe(false);
+
+    // 1b. Non-OAuth disposable-Gmail / `+`-alias sign-ups are durably held for GitHub verification,
+    // while OAuth sign-ups with dots/aliases are unaffected.
+    const sendAliasWebhook = (userId: string, email: string, clientIp: string, externalAccounts: Array<{ provider: string }> = []) => {
+      const body = JSON.stringify({
+        type: "user.created",
+        timestamp: clock,
+        data: { id: userId, created_at: clock, email_addresses: [{ email_address: email }], external_accounts: externalAccounts },
+        event_attributes: { http_request: { client_ip: clientIp, user_agent: "Mozilla/5.0" } },
+      });
+      const timestamp = String(Math.floor(Date.now() / 1000));
+      const signature = createHmac("sha256", webhookSecret).update(`msg_${userId}.${timestamp}.${body}`).digest("base64");
+      return handleSignupAnalyticsRequest(new Request("https://directory.test/webhooks/clerk", {
+        method: "POST",
+        headers: { "svix-id": `msg_${userId}`, "svix-timestamp": timestamp, "svix-signature": `v1,${signature}` },
+        body,
+      }), harness.env as never);
+    };
+    await sendAliasWebhook("user_alias_gmail", "a.b.c.d@googlemail.com", "198.51.100.11");
+    await sendAliasWebhook("user_alias_plus", "bot+1234567890@outlook.com", "198.51.100.12");
+    await sendAliasWebhook("user_alias_oauth", "a.b.c.d+work@gmail.com", "198.51.100.13", [{ provider: "oauth_google" }]);
+    expect(harness.row("select user_id from cloud_signup_burst_holds where user_id = 'user_alias_gmail'")).toEqual({ user_id: "user_alias_gmail" });
+    expect(harness.row("select user_id from cloud_signup_burst_holds where user_id = 'user_alias_plus'")).toEqual({ user_id: "user_alias_plus" });
+    expect(harness.row("select user_id from cloud_signup_burst_holds where user_id = 'user_alias_oauth'")).toBeUndefined();
 
     // 2. Owner can dynamically block and unblock email domains via `/cloud/owner/block` and `/cloud/owner/unblock`, and `user.updated` catches post-signup domain changes.
     const ownerPost = (path: string, body: Row) => handleCloudRequest(new Request(`https://directory.test${path}`, {
@@ -397,6 +442,15 @@ describe("Free Models & Gravity Ads hardening", () => {
       "user-agent": "curl/8.7.1",
     });
     expect(await curlSeen.json()).toEqual({ ok: false });
+
+    const headlessSeen = await harness.send(OWNER, "POST", "/cloud/free-models/seen", {
+      chatId: "chat-headless",
+      device: { type: "desktop", os: "linux", ua: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/154.0.0.0 Safari/537.36" },
+    }, {
+      "cf-connecting-ip": PERSON_IP,
+      "user-agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/154.0.0.0 Safari/537.36",
+    });
+    expect(await headlessSeen.json()).toEqual({ ok: false });
 
     const bareNodeSeen = await harness.send(OWNER, "POST", "/cloud/free-models/seen", { chatId: "chat-node", device: { type: "desktop", os: "linux" } }, {
       "cf-connecting-ip": PERSON_IP,

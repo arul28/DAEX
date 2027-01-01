@@ -251,12 +251,14 @@ export async function identityBlocked(env: CloudEnv, userId: string, request: Re
   const [hash, hash48] = await Promise.all([clientPrefixHash(env, request), clientPrefix48Hash(env, request)]);
   // A shared network is a temporary signal. The identity block itself persists.
   // Checking `/48` alongside `/64` only matches rows explicitly recorded for a blocked VPS/datacenter ASN.
+  // Automatic `blocked_email_domain:%` IP prefixes soft-hold unverified accounts in `unverifiedBackstop.ts`
+  // rather than hard-blocking paid or verified users who may share a NAT/VPN IP.
   const since = Date.now() - 7 * DAY_MS;
   if (hash && hash48 && hash48 !== hash) {
-    if (await env.DB.prepare("select 1 from cloud_blocks where ip_prefix_hash in (?, ?) and created_at > ? limit 1")
+    if (await env.DB.prepare("select 1 from cloud_blocks where ip_prefix_hash in (?, ?) and reason not like 'blocked_email_domain:%' and created_at > ? limit 1")
       .bind(hash, hash48, since).first()) return true;
   } else if (hash) {
-    if (await env.DB.prepare("select 1 from cloud_blocks where ip_prefix_hash = ? and created_at > ? limit 1")
+    if (await env.DB.prepare("select 1 from cloud_blocks where ip_prefix_hash = ? and reason not like 'blocked_email_domain:%' and created_at > ? limit 1")
       .bind(hash, since).first()) return true;
   }
   const { domains: blockedDomains } = await readBlockedEmailDomains(env);
