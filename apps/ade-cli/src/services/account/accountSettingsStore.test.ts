@@ -1024,5 +1024,15 @@ describe("account settings store", () => {
     });
     await expect(store.sync()).resolves.toBe("ready");
     expect(store.get("all", "editor.font")).toBe("serif");
+
+    // A cold/pre-upgrade Cloud sharing write without a known base must NOT send `ifRevision: "absent"` or swallow a revert-to-default.
+    fs.rmSync(store.cachePathForTests(), { force: true });
+    const coldStore = makeStore();
+    coldStore.set("all", "providerLogins.cloud", { v: 1, enabled: true, inUse: {}, off: [] });
+    relay.putAccountSettings.mockClear();
+    relay.putAccountSettings.mockResolvedValueOnce({ updatedAt: "2026-12-03T12:02:00.000Z", results: [{ status: "written" }] });
+    relay.getAccountSettings.mockResolvedValueOnce({ settings: [], cursor: "2026-12-03T12:02:00.000Z", truncated: false });
+    await expect(coldStore.sync()).resolves.toBe("ready");
+    expect(relay.putAccountSettings.mock.calls[0]?.[0]?.[0]).not.toHaveProperty("ifRevision");
   });
 });

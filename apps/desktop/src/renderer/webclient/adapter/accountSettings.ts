@@ -289,8 +289,7 @@ export function createAccountSettingsNamespace(
       return null;
     }
     const cacheKey = scope ?? "";
-    const maxAttempts = fresh ? 3 : 1;
-    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
       if (fresh) {
         await waitForWrites(lease);
         if (!accountClient.isSessionLeaseCurrent(lease)) return null;
@@ -305,7 +304,7 @@ export function createAccountSettingsNamespace(
       const inFlight = inFlightLists.get(cacheKey);
       if (inFlight && (!fresh || inFlight.joinFresh) && inFlight.generation === cache.generation && accountClient.isSessionLeaseCurrent(inFlight.lease)) {
         const joined = await inFlight.promise;
-        if (joined !== null || !fresh || !inFlight.retryAfterWrite) return joined;
+        if (joined !== null || !inFlight.retryAfterWrite) return joined;
         continue;
       }
 
@@ -353,13 +352,28 @@ export function createAccountSettingsNamespace(
           }
           return rows;
         }
-        // A preflight superseded by another GET must not write from its old rows.
+        // A preflight superseded by another GET must not overwrite a newer snapshot,
+        // but must not discard a valid 200 OK if the superseding read failed.
         const latest = inFlightLists.get(cacheKey);
         if (latest !== entry) {
-          if (latest && latest.generation === genAtStart && accountClient.isSessionLeaseCurrent(latest.lease)) return latest.promise;
+          if (latest && latest.generation === genAtStart && accountClient.isSessionLeaseCurrent(latest.lease)) {
+            const latestRows = await latest.promise;
+            if (latestRows !== null) return latestRows;
+            if (latest.retryAfterWrite) {
+              entry.retryAfterWrite = true;
+              return null;
+            }
+          }
           const newer = scopeCache.get(cacheKey);
           if (isFresh(newer, Date.now()) && newer.order > order) return newer.rows;
-          return fresh ? null : rows;
+          if (!accountClient.isSessionLeaseCurrent(lease)) return null;
+          if (cache.generation !== genAtStart) {
+            if (fresh) {
+              entry.retryAfterWrite = true;
+              return null;
+            }
+            return rows;
+          }
         }
         cache.failedKeys.delete(cacheKey);
         return rememberRows(cacheKey, { lease, rows, order, fetchedAtMs: Date.now() });

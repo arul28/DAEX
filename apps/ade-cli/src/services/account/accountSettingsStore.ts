@@ -103,8 +103,8 @@ type PendingWrite = {
   parked?: { reason: string; at: string };
 } & LastOnAccount;
 
-/** For a setting that joins (`LANE_TEMPLATES_KEY`): what the account held last, and its stamp. Absent when unknown. `times` are the value's own (`CachedSetting`). */
-type LastOnAccount = { base?: unknown; baseAt?: string; times?: LaneTemplateTimes };
+/** For a setting that joins (`LANE_TEMPLATES_KEY`, `PROVIDER_LOGINS_CLOUD_SETTING`): what the account held last, and its stamp (`baseAbsent: true` when confirmed absent). Absent when unknown (cold cache or pre-upgrade queue). */
+type LastOnAccount = { base?: unknown; baseAt?: string; baseAbsent?: true; times?: LaneTemplateTimes };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -165,6 +165,7 @@ function decodePendingWrite(value: unknown): PendingWrite | null {
     changedAt,
     seq: value.seq,
     ...(typeof value.baseAt === "string" ? { base: rowValue(key, value.base).value, baseAt: value.baseAt } : {}),
+    ...(value.baseAbsent === true ? { baseAbsent: true as const } : {}),
     ...(isRecord(value.times) ? { times: value.times as LaneTemplateTimes } : {}),
   };
 }
@@ -218,15 +219,23 @@ export function createAccountSettingsStore(args: {
   const logger = args.logger ?? { info: () => {}, warn: () => {} };
 
   const lastOnAccount = (
-    current: { rows: Record<string, CachedSetting>; pending: PendingWrite[] },
+    current: { rows: Record<string, CachedSetting>; pending: PendingWrite[]; cursor: string | null },
     scope: string,
     key: string,
   ): LastOnAccount => {
     const queued = current.pending.find((entry) => entry.scope === scope && entry.key === key);
-    if (queued) return queued.baseAt ? { base: queued.base, baseAt: queued.baseAt } : {};
+    if (queued) {
+      if (queued.baseAt) return { base: queued.base, baseAt: queued.baseAt };
+      return queued.baseAbsent ? { baseAbsent: true } : {};
+    }
     const row = current.rows[cacheKey(scope, key)];
     // A value over the cap never reached the account.
-    if (!row || row.deleted || accountSettingSize(row.value) > MAX_ACCOUNT_SETTING_CHARS) return {};
+    if (!row || row.deleted) {
+      // Only claim the row is absent when this machine has pulled from the account
+      // (or saw a tombstone); a cold pre-pull cache or pre-upgrade write has no base.
+      return row?.deleted || current.cursor !== null ? { baseAbsent: true } : {};
+    }
+    if (accountSettingSize(row.value) > MAX_ACCOUNT_SETTING_CHARS) return {};
     return { base: row.value, baseAt: row.updatedAt };
   };
 
@@ -315,7 +324,11 @@ export function createAccountSettingsStore(args: {
   ): Promise<AccountPutAnswer<AccountSettingRecord> | null> => {
     const owner = cache.readCache().accountUserId;
     let { value, changedAt } = entry;
-    let last: LastOnAccount = { base: entry.base, baseAt: entry.baseAt };
+    let last: LastOnAccount = entry.baseAt
+      ? { base: entry.base, baseAt: entry.baseAt }
+      : entry.baseAbsent
+        ? { baseAbsent: true }
+        : {};
     const goOnFrom = (next: unknown, on: LastOnAccount): void => {
       const live = cache.readCache();
       const queued = live.pending.find((other) => !other.deleted && other.scope === entry.scope && other.key === entry.key);
@@ -330,9 +343,15 @@ export function createAccountSettingsStore(args: {
         if (on.baseAt) {
           queued.base = on.base;
           queued.baseAt = on.baseAt;
+          delete queued.baseAbsent;
+        } else if (on.baseAbsent) {
+          delete queued.base;
+          delete queued.baseAt;
+          queued.baseAbsent = true;
         } else {
           delete queued.base;
           delete queued.baseAt;
+          delete queued.baseAbsent;
         }
       }
       value = next;
@@ -367,7 +386,7 @@ export function createAccountSettingsStore(args: {
       const merged = mergeCloudSetting(last.base, value, remoteValue);
       const nextLast: LastOnAccount = theirs && !theirs.deleted
         ? { base: theirs.value, baseAt: theirs.updatedAt }
-        : {};
+        : { baseAbsent: true };
       if (theirs) {
         const theirsAt = theirs.changedAt ?? theirs.updatedAt;
         if (Date.parse(theirsAt) >= Date.parse(changedAt)) changedAt = theirsAt;
@@ -407,7 +426,7 @@ export function createAccountSettingsStore(args: {
     isFinalRejection: (reason) => reason === ACCOUNT_SCOUTS_LIMIT_REASON,
     hasRelay: () => args.relay !== null,
     relayId: () => args.relay?.baseUrl ?? null,
-    joinsNewerRow: (entry) => entry.key === LANE_TEMPLATES_KEY || isCloudSharingSetting(entry.scope, entry.key),
+    joinsNewerRow: (entry) => entry.key === LANE_TEMPLATES_KEY,
     pendingMatches: (existing, write) =>
       existing.scope === write.scope && existing.key === write.key,
     pendingKey: (entry) => cacheKey(entry.scope, entry.key),
@@ -417,8 +436,10 @@ export function createAccountSettingsStore(args: {
     async upload(pending, abandoned) {
       const relay = args.relay!;
       const completedSeqs: number[] = [];
+      const hasCloudCasBase = (entry: PendingWrite): boolean =>
+        isCloudSharingSetting(entry.scope, entry.key) && (Boolean(entry.baseAt) || entry.baseAbsent === true);
       const writes = pending.filter((entry) => {
-        if (entry.deleted || entry.key === LANE_TEMPLATES_KEY || isCloudSharingSetting(entry.scope, entry.key)) return false;
+        if (entry.deleted || entry.key === LANE_TEMPLATES_KEY || hasCloudCasBase(entry)) return false;
         if (accountSettingSize(entry.value) <= MAX_ACCOUNT_SETTING_CHARS) return true;
         // Retrying it can never succeed, and while it waits in the batch every
         // other setting this machine changes stays off the account too. It
@@ -431,7 +452,7 @@ export function createAccountSettingsStore(args: {
       // held against the rest of the batch.
       let rowsChanged = false;
       const mergedWrites = pending.filter(
-        (entry) => !entry.deleted && (entry.key === LANE_TEMPLATES_KEY || isCloudSharingSetting(entry.scope, entry.key)),
+        (entry) => !entry.deleted && (entry.key === LANE_TEMPLATES_KEY || hasCloudCasBase(entry)),
       );
       const result = await uploadAccountItems<PendingWrite, AccountSettingRecord>({
         groups: [writes, ...mergedWrites.map((entry) => [entry])],
@@ -441,7 +462,7 @@ export function createAccountSettingsStore(args: {
         put: (batch) => {
           const single = batch[0]!;
           if (single.key === LANE_TEMPLATES_KEY) return putLaneTemplates(single, () => { rowsChanged = true; }, abandoned);
-          if (isCloudSharingSetting(single.scope, single.key)) return putCloudSharingSetting(single, () => { rowsChanged = true; }, abandoned);
+          if (hasCloudCasBase(single)) return putCloudSharingSetting(single, () => { rowsChanged = true; }, abandoned);
           return relay.putAccountSettings(
             batch.map((entry) => ({
               scope: entry.scope,

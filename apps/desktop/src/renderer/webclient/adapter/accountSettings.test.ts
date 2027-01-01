@@ -611,12 +611,38 @@ describe("webclient accountSettings adapter", () => {
       }));
     const overlappingWrite = ns.set({ scope: ACCOUNT_SCOPE_ALL, key: "bots.read.bot_1", value: { at: "2026-12-03T12:00:03.000Z" } });
     const freshRead = ns.list({ scope: ACCOUNT_SCOPE_ALL, fresh: true });
+    // A non-fresh read joining that retrying fresh read must also succeed after the retry rather than returning `unavailable`.
+    const joinedRead = ns.list({ scope: ACCOUNT_SCOPE_ALL });
     await vi.waitFor(() => expect(resolveWrite).toBeTypeOf("function"));
     resolveWrite(jsonResponse(200, { ok: true, updatedAt: "2026-12-03T12:00:03.000Z" }));
     expect((await overlappingWrite).ok).toBe(true);
     expect(await freshRead).toMatchObject({
       ok: true,
       value: [{ scope: ACCOUNT_SCOPE_ALL, key: PROVIDER_LOGINS_CLOUD_SETTING, value: { ...initial, enabled: true } }],
+    });
+    expect(await joinedRead).toMatchObject({
+      ok: true,
+      value: [{ scope: ACCOUNT_SCOPE_ALL, key: PROVIDER_LOGINS_CLOUD_SETTING, value: { ...initial, enabled: true } }],
+    });
+
+    // A fresh read superseded by a later GET that fails must keep its own valid 200 OK rows instead of discarding them.
+    const resolveFirstGet = Promise.withResolvers<Response>();
+    fetchMock.mockReset();
+    fetchMock
+      .mockReturnValueOnce(resolveFirstGet.promise)
+      .mockResolvedValueOnce(new Response("err", { status: 500 }));
+    const firstFresh = ns.list({ scope: ACCOUNT_SCOPE_ALL, fresh: true });
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    const failingSecondFresh = ns.list({ scope: ACCOUNT_SCOPE_ALL, fresh: true });
+    expect((await failingSecondFresh).ok).toBe(false);
+    resolveFirstGet.resolve(jsonResponse(200, {
+      ok: true,
+      settings: [{ scope: ACCOUNT_SCOPE_ALL, key: PROVIDER_LOGINS_CLOUD_SETTING, value: { ...initial, enabled: false }, updatedAt: "2026-12-03T12:00:03.500Z" }],
+      truncated: false,
+    }));
+    expect(await firstFresh).toMatchObject({
+      ok: true,
+      value: [{ scope: ACCOUNT_SCOPE_ALL, key: PROVIDER_LOGINS_CLOUD_SETTING, value: { ...initial, enabled: false } }],
     });
 
     // A late PUT resolving after account switch must return rejected (accountChanged) and must not notify the new account.

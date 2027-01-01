@@ -7,7 +7,7 @@
  */
 
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
-import { PROVIDER_LOGINS_CLOUD_SETTING, cloudChoiceKey } from "../../../shared/providerLoginsCloudSetting";
+import { PROVIDER_LOGINS_CLOUD_SETTING, cloudChoiceKey, readCloudSetting } from "../../../shared/providerLoginsCloudSetting";
 import {
   ANTIGRAVITY_LOGIN_CARRY_RETIRED,
   CLAUDE_PASS_RETIRED,
@@ -35,7 +35,7 @@ import { BRAND } from "../../../shared/brand";
 
 export function createWrites(s: SyncShared) {
   const { deps, jobs } = s;
-  const { cloudSetting, captureOffReason, liveSignInKeys, loadState, saveState } = s;
+  const { captureOffReason, liveSignInKeys, loadState, saveState } = s;
 
   async function writableStores(): Promise<{ vault: ProviderLoginVault; settings: ProviderLoginSettings & { set: NonNullable<ProviderLoginSettings["set"]> } }> {
     if (deps.staticOff) throw new Error(OFF_MESSAGES[deps.staticOff]);
@@ -54,16 +54,17 @@ export function createWrites(s: SyncShared) {
    * own removal (`dropKey`). Keep unknown fields intact.
    */
   async function saveSetting(
-    next: CloudSetting,
+    next: CloudSetting | ((current: CloudSetting) => CloudSetting),
     dropKey: string | null = null,
     reconcileOwnPass = false,
   ): Promise<ProviderLoginStatus> {
     const { vault, settings } = await writableStores();
+    const raw = settings.get(ACCOUNT_SCOPE_ALL, PROVIDER_LOGINS_CLOUD_SETTING);
+    const resolved = typeof next === "function" ? next(readCloudSetting(raw)) : next;
     const live = liveSignInKeys(vault);
     const keep = (key: string) => key !== dropKey && (isClaudePassKey(key) || live.has(key));
-    const inUse = Object.fromEntries(Object.entries(next.inUse).filter(([, key]) => key === "key" || keep(key)));
-    const off = [...new Set(next.off.filter(keep))].sort();
-    const raw = settings.get(ACCOUNT_SCOPE_ALL, PROVIDER_LOGINS_CLOUD_SETTING);
+    const inUse = Object.fromEntries(Object.entries(resolved.inUse).filter(([, key]) => key === "key" || keep(key)));
+    const off = [...new Set(resolved.off.filter(keep))].sort();
     const unknownFields: Record<string, unknown> = isRecord(raw) ? { ...raw } : {};
     if (dropKey && isClaudePassKey(dropKey) && isRecord(unknownFields.claudePassMachines)) {
       const nextMachines: Record<string, string[]> = {};
@@ -75,7 +76,7 @@ export function createWrites(s: SyncShared) {
       if (Object.keys(nextMachines).length > 0) unknownFields.claudePassMachines = nextMachines;
       else delete unknownFields.claudePassMachines;
     }
-    const fields = { ...unknownFields, v: 1, enabled: next.enabled, inUse, off };
+    const fields = { ...unknownFields, v: 1, enabled: resolved.enabled, inUse, off };
     if (!settings.set(ACCOUNT_SCOPE_ALL, PROVIDER_LOGINS_CLOUD_SETTING, fields)) {
       throw new Error(`${BRAND.NAME} couldn't save that to your account. Try again in a moment.`);
     }
@@ -145,37 +146,43 @@ export function createWrites(s: SyncShared) {
      */
     async use(args: { provider: ProviderLoginProvider; key: string | null; slot?: string | null }): Promise<ProviderLoginStatus> {
       const { vault } = await writableStores();
-      const setting = cloudSetting();
       if (args.key && args.key !== "key") {
         const found = existingKey(vault, args.key);
         if (found.provider !== args.provider) throw new Error("That sign-in belongs to another provider.");
         await allowCloud(vault, args.key);
-        setting.inUse[found.place] = args.key;
-        setting.off = setting.off.filter((key) => key !== args.key);
-      } else if (args.key === "key") {
-        if (args.provider === "pi" || args.provider === "claude") throw new Error(`${args.provider === "pi" ? "Pi" : "Claude"} has no saved ${BRAND.CLOUD_NAME} key.`);
-        setting.inUse[args.provider] = "key";
-      } else {
-        delete setting.inUse[cloudChoiceKey(args.provider, args.slot ?? "base")];
+        return await saveSetting((setting) => ({
+          ...setting,
+          inUse: { ...setting.inUse, [found.place]: args.key! },
+          off: setting.off.filter((key) => key !== args.key),
+        }));
       }
-      return await saveSetting(setting);
+      if (args.key === "key") {
+        if (args.provider === "pi" || args.provider === "claude") throw new Error(`${args.provider === "pi" ? "Pi" : "Claude"} has no saved ${BRAND.CLOUD_NAME} key.`);
+        return await saveSetting((setting) => ({ ...setting, inUse: { ...setting.inUse, [args.provider]: "key" } }));
+      }
+      const place = cloudChoiceKey(args.provider, args.slot ?? "base");
+      return await saveSetting((setting) => {
+        const inUse = { ...setting.inUse };
+        delete inUse[place];
+        return { ...setting, inUse };
+      });
     },
     /** Only carried sign-ins may be switched on. */
     async setCloud(args: { key: string; on: boolean }): Promise<ProviderLoginStatus> {
       const { vault } = await writableStores();
       const found = existingKey(vault, args.key);
       if (args.on) await allowCloud(vault, args.key);
-      const setting = cloudSetting();
-      setting.off = args.on ? setting.off.filter((key) => key !== args.key) : [...setting.off, args.key];
-      // A carried sign-in switched off stops being the pick.
-      if (!found.pass && !args.on && setting.inUse[found.place] === args.key) delete setting.inUse[found.place];
-      return await saveSetting(setting);
+      return await saveSetting((setting) => {
+        const off = args.on ? setting.off.filter((key) => key !== args.key) : [...setting.off, args.key];
+        const inUse = { ...setting.inUse };
+        // A carried sign-in switched off stops being the pick.
+        if (!found.pass && !args.on && inUse[found.place] === args.key) delete inUse[found.place];
+        return { ...setting, off, inUse };
+      });
     },
     /** The one off switch for all of ADE Cloud's sign-ins. */
     async setCloudAll(args: { on: boolean }): Promise<ProviderLoginStatus> {
-      const setting = cloudSetting();
-      setting.enabled = args.on;
-      return await saveSetting(setting);
+      return await saveSetting((setting) => ({ ...setting, enabled: args.on }));
     },
     /** Remove one sign-in or Claude pass from the account (a tombstone every computer hears), and its setting entries. */
     async remove(args: { key: string }): Promise<ProviderLoginStatus> {
@@ -187,7 +194,7 @@ export function createWrites(s: SyncShared) {
         throw new Error(`${BRAND.NAME} couldn't remove that sign-in from your account. Try again in a moment.`);
       }
       deps.logger.info("provider_login.removed", { provider: found.provider, slot: found.slot ?? "pass", reason: "removed_by_person" });
-      return await saveSetting(cloudSetting(), args.key, found.pass && !deps.cloudComputer);
+      return await saveSetting((setting) => setting, args.key, found.pass && !deps.cloudComputer);
     },
   };
 
