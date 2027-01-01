@@ -7,15 +7,15 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { resolveProjectAdeDir } from "../../../../desktop/src/shared/adeDirNames";
 import type { Logger } from "../../../../desktop/src/main/services/logging/logger";
+import { resolveHeadlessChromiumBinary } from "../../../../desktop/src/main/services/scenes/headlessScenePreviewRenderer";
 import { DesktopBridgeUnavailableError } from "./desktopBridgeClient";
 import { createLinuxBrowserTabs, supportsHeadlessBrowser } from "./linuxBrowserTabs";
-import { launchLinuxChromium, SUPERVISE } from "./linuxChromium";
+import { launchLinuxChromium, type LinuxChromium, SUPERVISE } from "./linuxChromium";
 import { createRemoteBrowserForwarder } from "./remoteBrowserForwarder";
 
 const logger = { info: vi.fn(), debug: vi.fn(), warn: vi.fn(), error: vi.fn() } as unknown as Logger;
 const linux = process.platform === "linux" && fs.existsSync("/usr/bin/python3");
-const chromium = ["/usr/bin/chromium", "/usr/bin/google-chrome"].find((name) => fs.existsSync(name));
-const realBrowser = linux && chromium && process.getuid?.() !== 0;
+const realBrowser = linux && process.getuid?.() !== 0 && !!resolveHeadlessChromiumBinary(process.env.ADE_HEADLESS_CHROMIUM);
 const unavailable = async (): Promise<never> => { throw new DesktopBridgeUnavailableError("socket", "offline"); };
 const caller = { chatSessionId: "chat", laneId: "lane" };
 
@@ -239,31 +239,43 @@ signal.pause()
     const longDir = path.join(projectRoot, "ade-agent-tmp", "30-test-agent-01234567", "browser-contract-nested");
     fs.mkdirSync(longDir, { recursive: true });
     vi.stubEnv("TMPDIR", longDir);
-    // Record just this launch's TMPDIR, never enumerate a shared /tmp.
-    const binary = path.join(projectRoot, "launch");
-    fs.writeFileSync(binary, `#!/bin/sh
-printf '%s' "$TMPDIR" > "$0.profile"
-exec "${chromium}" "$@"
-`, { mode: 0o700 });
+    // Use the same sandboxed binary as production, even on runners with multiple browsers.
+    let browser: LinuxChromium | undefined;
     const tabs = createLinuxBrowserTabs({
       projectRoot, logger, cloud: true,
-      launch: (args) => launchLinuxChromium({ ...args, binary }),
+      launch: async (args) => {
+        browser = await launchLinuxChromium(args);
+        return browser;
+      },
     });
     const server = http.createServer((_req, res) => res.end("<title>Ready</title>"));
     server.listen(0, "127.0.0.1");
     await once(server, "listening");
     try {
       const url = "http://127.0.0.1:" + (server.address() as { port: number }).port + "/";
-      await expect(tabs.dispatch("navigate", { ...caller, url, isolated: true })).resolves.toMatchObject({ url, title: "Ready" });
-      const profile = fs.readFileSync(binary + ".profile", "utf8");
+      const opened = await tabs.dispatch("navigate", { ...caller, url, isolated: true });
+      expect(opened).toMatchObject({ url, title: "Ready" });
+      // Inspect only this browser's profile, without scanning shared temporary directories.
+      if (!browser) throw new Error("Navigation did not launch Chromium");
+      const { processInfo } = await browser.client.send<{ processInfo: { type: string; id: number }[] }>("SystemInfo.getProcessInfo");
+      const pid = processInfo.find((entry) => entry.type === "browser")?.id;
+      if (!pid) throw new Error("CDP did not report the browser PID");
+      const args = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0");
+      expect(args).not.toContain("--no-sandbox");
+      const profile = args.find((arg) => arg.startsWith("--user-data-dir="))?.slice("--user-data-dir=".length);
+      if (!profile) throw new Error("Chromium started without a private profile");
       expect(fs.statSync(profile).mode & 0o777).toBe(0o700);
       expect(fs.existsSync(path.join(profile, "DevToolsActivePort"))).toBe(true);
-      expect(Buffer.byteLength(fs.readlinkSync(path.join(profile, "SingletonSocket")))).toBeLessThan(70);
+      const socket = fs.readlinkSync(path.join(profile, "SingletonSocket"));
+      expect(socket.startsWith(profile + path.sep)).toBe(true);
+      expect(Buffer.byteLength(socket)).toBeLessThan(70);
       await tabs.dispatch("closeTab", caller);
       expect(fs.existsSync(profile)).toBe(false);
+      expect(fs.existsSync(socket)).toBe(false);
     } finally {
       tabs.dispose();
       server.close();
+      await browser?.close();
     }
   });
 
