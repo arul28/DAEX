@@ -918,4 +918,103 @@ describe("brainLoopWatchdog", () => {
     expect(osPreempted?.cause).toBe("ade-code");
     expect(isLowCpuOsPreemption(osPreempted!, { cpuMs: 500 })).toBe(true);
   });
+
+  it("classifies sampled GC share of the longest blamed run using unrounded microseconds and omits it on non-GC stalls", () => {
+    const nodes = [
+      { id: 1, callFrame: { functionName: "(root)", url: "", lineNumber: 0, columnNumber: 0 }, children: [2, 3, 4] },
+      { id: 2, callFrame: { functionName: "(idle)", url: "", lineNumber: 0, columnNumber: 0 } },
+      { id: 3, callFrame: { functionName: "(garbage collector)", url: "", lineNumber: 0, columnNumber: 0 } },
+      { id: 4, callFrame: { functionName: "workLoop", url: "file:///app/dist/cli.cjs", lineNumber: 12, columnNumber: 1 } },
+    ];
+    // Helper: each run is [id, durationUs] pairs terminated by a trailing (idle) sample with idleExitUs.
+    const makeRuns = (runSpecs: Array<{ slices: Array<[number, number]>; idleExitUs?: number }>) => {
+      const samples: number[] = [2];
+      const timeDeltas: number[] = [2_000];
+      for (const spec of runSpecs) {
+        // First sample enters the run; each slice owns the delta to the next sample.
+        let first = true;
+        for (const [id, us] of spec.slices) {
+          if (first) {
+            samples.push(id);
+            timeDeltas.push(2_000);
+            first = false;
+          } else {
+            samples.push(id);
+            timeDeltas.push(0);
+          }
+          samples.push(id);
+          timeDeltas.push(us);
+        }
+        samples.push(2);
+        timeDeltas.push(spec.idleExitUs ?? 2_000);
+      }
+      return { nodes, samples, timeDeltas };
+    };
+
+    // 1. GC concentrated in two shorter runs (2.5 s each) while the longest run (4 s) has zero GC -> none.
+    const gcInShorterRuns = summarizeBrainStallProfile(makeRuns([
+      { slices: [[3, 2_500_000]] },
+      { slices: [[3, 2_500_000]] },
+      { slices: [[4, 800_000], [4, 800_000], [4, 800_000], [4, 800_000], [4, 800_000]] },
+    ]));
+    expect(gcInShorterRuns?.cause).toBe("garbage-collection");
+    expect(gcInShorterRuns?.fingerprint).toEqual(["brain-stall", "garbage-collection"]);
+    expect(gcInShorterRuns?.longestRunGcShare).toBe("none");
+
+    // 2. Exact 50% boundary (1,500,000 us GC + 1,500,000 us JS = 3,000,000 us) -> up_to_half.
+    const exactHalf = summarizeBrainStallProfile(makeRuns([
+      { slices: [[3, 2_100_000]] },
+      { slices: [[3, 1_500_000], [4, 750_000], [4, 750_000]] },
+    ]));
+    expect(exactHalf?.cause).toBe("garbage-collection");
+    expect(exactHalf?.longestRunGcShare).toBe("up_to_half");
+
+    // 3. One microsecond over 50% (1,500,001 us GC + 1,499,999 us JS = 3,000,000 us) -> over_half.
+    const justOverHalf = summarizeBrainStallProfile(makeRuns([
+      { slices: [[3, 1_500_001], [4, 750_000], [4, 749_999]] },
+    ]));
+    expect(justOverHalf?.cause).toBe("garbage-collection");
+    expect(justOverHalf?.longestRunGcShare).toBe("over_half");
+
+    // 4. Tie between two equally long runs in the SAME category -> keeps that category.
+    const sameCategoryTie = summarizeBrainStallProfile(makeRuns([
+      { slices: [[3, 2_000_000], [4, 500_000], [4, 500_000]] },
+      { slices: [[3, 2_500_000], [4, 500_000]] },
+    ]));
+    expect(sameCategoryTie?.cause).toBe("garbage-collection");
+    expect(sameCategoryTie?.longestRunGcShare).toBe("over_half");
+
+    // 5. Tie between equally long runs in DIFFERENT categories -> mixed_tie.
+    const mixedTie = summarizeBrainStallProfile(makeRuns([
+      { slices: [[3, 2_500_000], [4, 500_000]] },
+      { slices: [[3, 1_000_000], [4, 500_000], [4, 500_000], [4, 500_000], [4, 500_000]] },
+    ]));
+    expect(mixedTie?.cause).toBe("garbage-collection");
+    expect(mixedTie?.longestRunGcShare).toBe("mixed_tie");
+
+    // 6. Excluded >1 s JS OS pause in the longest run + huge trailing idle exit delta after GC.
+    const pauseAndIdleExit = summarizeBrainStallProfile(makeRuns([
+      // 4 s JS OS pause excluded -> non-pause run is 1.5 s GC + 1.0 s JS = 2.5 s -> over_half.
+      // 5 s idle exit delta after GC must never be counted.
+      { slices: [[4, 4_000_000], [4, 500_000], [4, 500_000], [3, 1_500_000]], idleExitUs: 5_000_000 },
+    ]));
+    expect(pauseAndIdleExit?.cause).toBe("garbage-collection");
+    expect(pauseAndIdleExit?.longestRunGcShare).toBe("over_half");
+    expect(pauseAndIdleExit?.longestRunMs).toBe(2_500);
+
+    // 7. Trailing idle exit delta on a 50/50 run must not push GC over 50%.
+    const idleExitAfterHalf = summarizeBrainStallProfile(makeRuns([
+      { slices: [[3, 2_100_000]] },
+      { slices: [[4, 750_000], [4, 750_000], [3, 1_500_000]], idleExitUs: 6_000_000 },
+    ]));
+    expect(idleExitAfterHalf?.cause).toBe("garbage-collection");
+    expect(idleExitAfterHalf?.longestRunGcShare).toBe("up_to_half");
+
+    // 8. Non-GC stall omits longestRunGcShare (null).
+    const nonGc = summarizeBrainStallProfile(makeRuns([
+      { slices: [[4, 800_000], [4, 800_000], [4, 800_000], [3, 600_000]] },
+    ]));
+    expect(nonGc?.cause).toBe("ade-code");
+    expect(nonGc?.longestRunGcShare).toBeNull();
+  });
 });
