@@ -672,10 +672,11 @@ struct CloudPhoneAccount: Decodable, Equatable {
     }
     let scout: Scout?
     let ignoredFiles: IgnoredFiles?
+    let deleteEvenIfUnsaved: Bool?
     let held: Held?
 
     private enum CodingKeys: String, CodingKey {
-      case instanceId, name, borrowed, deletesAt, laneName, branch, idleDays, usualDays, bigDiskGb, timersDontCount, scout, ignoredFiles, held
+      case instanceId, name, borrowed, deletesAt, laneName, branch, idleDays, usualDays, bigDiskGb, timersDontCount, scout, ignoredFiles, deleteEvenIfUnsaved, held
     }
 
     init(from decoder: Decoder) throws {
@@ -692,6 +693,7 @@ struct CloudPhoneAccount: Decodable, Equatable {
       timersDontCount = c.lenient(Bool.self, forKey: .timersDontCount)
       scout = c.lenient(Scout.self, forKey: .scout)
       ignoredFiles = c.lenient(IgnoredFiles.self, forKey: .ignoredFiles)
+      deleteEvenIfUnsaved = c.lenient(Bool.self, forKey: .deleteEvenIfUnsaved)
       held = c.lenient(Held.self, forKey: .held)
     }
 

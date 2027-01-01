@@ -3837,33 +3837,20 @@ describe("ADE Cloud idle cleanup", () => {
   });
   const notSaved: Row = { backup_rest_at: null, backup_report_state: "failed", backup_problems_json: JSON.stringify([{ laneId: "lane_pricing", laneName: "pricing-page", reason: "Git LFS files can't travel; push them first. ADE can't save this lane's work until then." }]) };
 
+  const makePaid = () => { harness.exec("update cloud_accounts set plan = 'paid', paid_plan = 'plus' where user_id = ?", OWNER); };
   it.each<[string, Row, () => Promise<void> | void, boolean]>([
-    ["a lane isn't saved: kept as it rests, never woken, and told why", notSaved, () => {}, true],
-    ["it slept on the provider's own timer, with no save: kept", { backup_rest_at: null }, () => {}, true],
-    ["it rested before its ADE saved lane work: kept, and no email (nothing failed)", { backup_rest_at: null, backup_report_id: null, backup_report_state: null }, () => {}, false],
-    ["the account is out of hours: never swept", {}, () => {
-      harness.exec("update cloud_accounts set used_milli = included_milli where user_id = ?", OWNER);
-    }, false],
-    ["the computer was used after its warning: the clock restarts", {}, () => {
-      harness.exec("update cloud_computers set last_awake_at = ? where instance_id = ?", NOW - HOUR, INSTANCE);
-    }, false],
-    ["the person pressed Keep it: the clock restarts with no wake", {}, async () => {
-      expect((await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/keep`)).status).toBe(200);
-    }, false],
-    ["a paid computer announced for later moved to Free: the announced time holds", {}, () => {
-      harness.exec("update cloud_computers set idle_deletes_at = ?, idle_warned_at = ?, idle_emailed_at = ? where instance_id = ?", NOW + 2 * DAY, NOW - DAY, NOW - DAY, INSTANCE);
-    }, false],
-    ["a paid plan's timed wake-up is booked weeks ahead: in use until it fires", { last_awake_at: NOW - 11 * DAY }, () => {
-      harness.exec("update cloud_accounts set plan = 'paid', paid_plan = 'plus' where user_id = ?", OWNER); harness.insert("cloud_wakes", { user_id: OWNER, instance_id: INSTANCE, wake_url: "https://box.agent37.app", wake_at: NOW + 20 * DAY, updated_at: NOW });
-    }, false],
-    ["the server watches a pull request for it: in use until that wakes it", {}, () => {
-      harness.insert("cloud_pr_wakes", { instance_id: INSTANCE, user_id: OWNER, repo_owner: "acme", repo_name: "web", pr_number: 7, updated_at: NOW - DAY });
-    }, false],
-    ["a pull request it sent exactly a month ago: still watched, so still in use", {}, () => {
-      harness.insert("cloud_pr_wakes", { instance_id: INSTANCE, user_id: OWNER, repo_owner: "acme", repo_name: "web", pr_number: 7, updated_at: NOW - CLOUD_PR_WAKE_MAX_AGE_MS });
-    }, false],
+    ["a Paid lane isn't saved: kept as it rests, never woken, and told why", notSaved, makePaid, true],
+    ["a Paid computer slept on the provider's own timer, with no save: kept", { backup_rest_at: null }, makePaid, true],
+    ["a Paid computer rested before its ADE saved lane work: kept, and no email (nothing failed)", { backup_rest_at: null, backup_report_id: null, backup_report_state: null }, makePaid, false],
+    ["the account is out of hours: never swept", {}, () => { harness.exec("update cloud_accounts set used_milli = included_milli where user_id = ?", OWNER); }, false],
+    ["the computer was used after its warning: the clock restarts", {}, () => { harness.exec("update cloud_computers set last_awake_at = ? where instance_id = ?", NOW - HOUR, INSTANCE); }, false],
+    ["the person pressed Keep it: the clock restarts with no wake", {}, async () => { expect((await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/keep`)).status).toBe(200); }, false],
+    ["a paid computer announced for later moved to Free: the announced time holds", {}, () => { harness.exec("update cloud_computers set idle_deletes_at = ?, idle_warned_at = ?, idle_emailed_at = ? where instance_id = ?", NOW + 2 * DAY, NOW - DAY, NOW - DAY, INSTANCE); }, false],
+    ["a paid plan's timed wake-up is booked weeks ahead: in use until it fires", { last_awake_at: NOW - 11 * DAY }, () => { makePaid(); harness.insert("cloud_wakes", { user_id: OWNER, instance_id: INSTANCE, wake_url: "https://box.agent37.app", wake_at: NOW + 20 * DAY, updated_at: NOW }); }, false],
+    ["the server watches a pull request for it: in use until that wakes it", {}, () => { harness.insert("cloud_pr_wakes", { instance_id: INSTANCE, user_id: OWNER, repo_owner: "acme", repo_name: "web", pr_number: 7, updated_at: NOW - DAY }); }, false],
+    ["a pull request it sent exactly a month ago: still watched, so still in use", {}, () => { harness.insert("cloud_pr_wakes", { instance_id: INSTANCE, user_id: OWNER, repo_owner: "acme", repo_name: "web", pr_number: 7, updated_at: NOW - CLOUD_PR_WAKE_MAX_AGE_MS }); }, false],
   ])("not deleted: %s", async (_label, row, arrange, held) => {
-    seedIdle(3 * DAY + HOUR, { ...dueRow, ...row });
+    seedIdle(11 * DAY, { ...dueRow, ...row });
     await arrange();
     sentryCaptureMessageMock.mockClear();
     await run();
@@ -3925,7 +3912,8 @@ describe("ADE Cloud idle cleanup", () => {
     ["a reason stored before the rename that the person can't act on", "ADE couldn't save this lane's work. pricing-page: ADE couldn't reach GitHub to check this lane's work. It checks again at the next rest.", "none"],
     ["a reason it doesn't know", "DAEX couldn't save this lane's work. pricing-page: something new went wrong.", "open_once"],
   ])("a held computer's kind on the account: %s", async (_label, reason, kind) => {
-    seedIdle(3 * DAY + HOUR, { ...dueRow, idle_held_at: NOW - HOUR, idle_held_reason: reason, idle_held_count: 1 });
+    harness.exec("update cloud_accounts set plan = 'paid', paid_plan = 'plus' where user_id = ?", OWNER);
+    seedIdle(11 * DAY, { ...dueRow, idle_held_at: NOW - HOUR, idle_held_reason: reason, idle_held_count: 1 });
 
     const account = (await (await harness.send(OWNER, "GET", "/cloud/account")).json()) as CloudAccountState;
 

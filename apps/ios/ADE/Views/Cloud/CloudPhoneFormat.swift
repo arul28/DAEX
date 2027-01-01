@@ -203,10 +203,18 @@ struct CloudIdleDeletingWords: Equatable {
       losesOutsideLane = false
       return
     }
-    kept = laneName != nil
-      ? "The lane, its chats, and its work that isn't on GitHub"
-      : "Its work that isn't on GitHub"
+    let freeHardDelete = entry.deleteEvenIfUnsaved == true
+    kept = freeHardDelete
+      ? (laneName != nil
+          ? "The lane, saved chats, and any work already saved in \(Brand.cloudName)"
+          : "Any work already saved in \(Brand.cloudName)")
+      : (laneName != nil
+          ? "The lane, its chats, and its work that isn't on GitHub"
+          : "Its work that isn't on GitHub")
     var lost: [String] = []
+    if freeHardDelete {
+      lost.append("Recent unpushed changes or unsaved chats if an automatic save couldn't finish on the Free plan.")
+    }
     if let ignored = entry.ignoredFiles {
       if let list = cloudIgnoredFilesList(ignored) {
         lost.append("\(list) (git ignores \(ignored.paths.count + ignored.more == 1 ? "it" : "them"))")

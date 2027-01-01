@@ -4990,6 +4990,8 @@ export type AgentChatSubagentTranscriptArgs = {
   laneId?: string | null;
   limit?: number | null;
   offset?: number | null;
+  /** When true, only query an already-live provider server (never start a cold server on idle); returns null if unavailable. */
+  liveOnly?: boolean;
 };
 
 export type AgentChatMainTranscriptArgs = {

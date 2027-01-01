@@ -109988,7 +109988,10 @@ export function createAgentChatService(args: {
     const managed = managedSessions.get(normalizedSessionId);
     const runtimeKind = managed?.runtime?.kind ?? null;
     const offline = managed ? null : readPersistedState(normalizedSessionId);
-    const provider = managed?.session.provider ?? (offline?.provider === "antigravity" ? offline.provider : null);
+    const offlineProvider = offline?.provider
+      ?? (!managed && sessionService.get(normalizedSessionId)?.toolType === "opencode-chat" ? "opencode" : null);
+    const provider = managed?.session.provider
+      ?? (offlineProvider === "antigravity" || offlineProvider === "opencode" ? offlineProvider : null);
 
     const normalizedLimit = typeof limit === "number" && Number.isFinite(limit) && limit > 0
       ? Math.min(Math.trunc(limit), 500)
@@ -110138,7 +110141,8 @@ export function createAgentChatService(args: {
       return [];
     }
 
-    if (provider === "opencode" && managed) {
+    if (provider === "opencode") {
+      if (!managed) return input?.liveOnly ? null : [];
       // A child is its own OpenCode session, so its stored messages are the
       // full transcript. Pages are read in order up to what was asked for.
       // Only an OpenCode session id (`ses_…`) names one: a row can ask with
@@ -110147,27 +110151,33 @@ export function createAgentChatService(args: {
       const childSessionId = [normalizedAgentId, normalizedTaskId]
         .find((id): id is string => Boolean(id && OPENCODE_SESSION_ID_PATTERN.test(id)));
       if (!childSessionId || signal?.aborted) return [];
+      const readPages = async (client: OpenCodeSessionHandle["client"]): Promise<AgentChatSubagentTranscriptMessage[]> => {
+        const wanted = (normalizedOffset ?? 0) + (normalizedLimit ?? 500);
+        const messages: Awaited<ReturnType<typeof client.message.list>>["data"] = [];
+        let cursor: string | undefined;
+        do {
+          if (signal?.aborted) return [];
+          // A cursor carries its own order; OpenCode refuses the pair.
+          const page = await client.message.list({
+            sessionID: childSessionId,
+            limit: 100,
+            ...(cursor ? { cursor } : { order: "asc" as const }),
+          }, signal ? { signal } : undefined);
+          if (signal?.aborted) return [];
+          messages.push(...page.data);
+          cursor = page.cursor.next ?? undefined;
+        } while (cursor && messages.length < wanted);
+        const mapped = mapOpenCodeMessagesToTranscript(childSessionId, messages);
+        const sliced = normalizedOffset !== undefined ? mapped.slice(normalizedOffset) : mapped;
+        return normalizedLimit !== undefined ? sliced.slice(0, normalizedLimit) : sliced;
+      };
       try {
-        return await withOpenCodeClient(managed, async (client) => {
-          const wanted = (normalizedOffset ?? 0) + (normalizedLimit ?? 500);
-          const messages: Awaited<ReturnType<typeof client.message.list>>["data"] = [];
-          let cursor: string | undefined;
-          do {
-            if (signal?.aborted) return [];
-            // A cursor carries its own order; OpenCode refuses the pair.
-            const page = await client.message.list({
-              sessionID: childSessionId,
-              limit: 100,
-              ...(cursor ? { cursor } : { order: "asc" as const }),
-            }, signal ? { signal } : undefined);
-            if (signal?.aborted) return [];
-            messages.push(...page.data);
-            cursor = page.cursor.next ?? undefined;
-          } while (cursor && messages.length < wanted);
-          const mapped = mapOpenCodeMessagesToTranscript(childSessionId, messages);
-          const sliced = normalizedOffset !== undefined ? mapped.slice(normalizedOffset) : mapped;
-          return normalizedLimit !== undefined ? sliced.slice(0, normalizedLimit) : sliced;
-        });
+        if (input?.liveOnly) {
+          if (managed.runtime?.kind !== "opencode") return null;
+          const operation = managed.runtime.handle.lease.withClient(readPages);
+          return operation ? await operation : null;
+        }
+        return await withOpenCodeClient(managed, readPages);
       } catch (error) {
         // The SDK wraps fetch cancellation in a transport error. Keep unrelated
         // failures visible even if the caller cancelled at the same time.
