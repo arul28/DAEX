@@ -11,6 +11,10 @@ const brainStartupSteps = ["preflight", "runtime_imports", "services", "rpc", "b
 export type BrainStartupStep = (typeof brainStartupSteps)[number];
 export const BRAIN_STARTUP_PACKAGES = ["ws", "zod", "node-pty", "koffi", "chokidar"] as const;
 
+const accountCauses = ["domain_unavailable", "project_registration", "connection", "brain_reply", "other"] as const;
+const machineVaultReadCauses = ["vault_scope_refused", "policy_denied", "runtime_fault"] as const;
+export type AccountFailureCause = (typeof accountCauses)[number] | (typeof machineVaultReadCauses)[number];
+
 const hostFailures = [
   "TypeError", "RangeError", "ReferenceError", "SyntaxError", "EvalError", "URIError",
   "sqlite", "resource", "module", "assertion", "migration", "unexpected",
@@ -238,7 +242,10 @@ export function isolatedFailureEvent(event: FailureEvent): (FailureEvent & Scrub
     if (stage === "account_settings" || stage === "account_vault") {
       keep("route", ["project", "machine"]);
       keep("runtime_mode", ["primary", "isolated", "app_fallback"]);
-      keep("cause", ["domain_unavailable", "project_registration", "connection", "brain_reply", "other"]);
+      keep("cause", accountCauses);
+      if (stage === "account_vault" && kind === "get" && tags.route === "machine") {
+        keep("cause", machineVaultReadCauses);
+      }
     }
     if (stage === "cloud_account") {
       keep("operation", ACCOUNT_CALL_OPERATIONS);
