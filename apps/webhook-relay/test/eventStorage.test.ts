@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import worker from "../src/index";
-import { handleRequest, signCursorWebhookBody, signGitHubWebhookBody, type RelayEnv } from "../src/relay";
+import { handleRequest, signGitHubWebhookBody, signLinearWebhookBody, type RelayEnv } from "../src/relay";
 import { sqliteD1 } from "./sqliteD1";
 
 const HOUR_MS = 60 * 60 * 1000;
@@ -127,7 +127,7 @@ describe("a full database", () => {
   const freed = (data: Data) => data.writes.filter(({ sql }) => /delete from github_events/.test(sql)).map(({ changes }) => changes).filter((changes) => changes > 0);
   // A day of events and nothing expired: waiting for retention would leave ingest dead.
   const seedLive = (data: Data, count = 600) => seedGitHub(data, count, (index) => hoursAgo(24 * (1 - index / count)), "live");
-  const env = (data: Data) => ({ ...relayEnv(data), CURSOR_WEBHOOK_SECRET: "cursor-cloud-webhook-secret-32chars" });
+  const env = (data: Data) => relayEnv(data);
   let warn: ReturnType<typeof vi.spyOn>;
   /** Time the test's waits and slow deletes took. */
   let elapsedMs = 0;
@@ -193,17 +193,34 @@ describe("a full database", () => {
 
     expect(refused.count).toBe(4);
     expect(freed(data)).toEqual([500]);
-    expect(warn.mock.calls.filter(([line]) => /relay_database_full/.test(String(line)))).toHaveLength(1);
+    expect(warn.mock.calls.filter(([line]: unknown[]) => /relay_database_full/.test(String(line)))).toHaveLength(1);
   });
 
   it("never deletes GitHub events for another sender's insert", async () => {
     const data = sqliteD1();
     seedLive(data);
-    fill(data, "cursor_events", () => false);
-    const body = JSON.stringify({ event: "statusChange", timestamp: new Date().toISOString(), id: "agent", status: "FINISHED" });
-    const request = new Request("https://relay.test/cursor/webhook", {
+    data.insert("linear_organizations", {
+      org_id: "org-1",
+      webhook_secret: "linear-webhook-secret",
+      registered_at: hoursAgo(1),
+      updated_at: hoursAgo(1),
+    });
+    fill(data, "linear_events", () => false);
+    const body = JSON.stringify({
+      action: "update",
+      type: "Issue",
+      organizationId: "org-1",
+      webhookTimestamp: Date.now(),
+      data: { id: "issue-1" },
+    });
+    const request = new Request("https://relay.test/linear/webhook", {
       method: "POST",
-      headers: { "x-webhook-event": "statusChange", "x-webhook-id": "d-1", "x-webhook-signature": await signCursorWebhookBody("cursor-cloud-webhook-secret-32chars", body) },
+      headers: {
+        "content-type": "application/json",
+        "linear-delivery": "d-1",
+        "linear-event": "Issue",
+        "linear-signature": await signLinearWebhookBody("linear-webhook-secret", body),
+      },
       body,
     });
 

@@ -683,7 +683,7 @@ describe.skipIf(!LIVE_BINARY)("live seam: SDK 0.2 host configuration, approvals 
     // that really exists here, not to hard-code one and skip.
     const status = await client.providers.status();
     const models = await client.models.list();
-    const preferred = ["claude", "codex", "opencode", "droid", "cursor", "pi"].find(
+    const preferred = ["claude", "codex", "opencode", "droid", "pi"].find(
       (name) => status[name]?.installed === true && pickCheapest(models, name) !== null,
     );
     hostProvider = preferred ?? "claude";

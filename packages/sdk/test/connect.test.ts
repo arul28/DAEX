@@ -1,20 +1,17 @@
 import { createHash } from "node:crypto";
 
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 
 import {
   type ConnectVault,
   createConnectHandler,
   createConnectVault,
   memoryStorage,
-  provideCursorSdk,
   type CodexCredential,
   type ConnectStorage,
 } from "../src/connect/index.js";
 import { createConnectClient } from "../src/connect/browser.js";
 
-// Only process boundaries are faked: OpenAI over `fetch`, and Cursor's SDK
-// package (handed in with `provideCursorSdk`). Vault, handler and AI code run real.
 
 const SECRET = "s".repeat(32);
 const loadCodex = async (vault: ConnectVault, userId: string) => (await vault.load(userId, "codex")) as CodexCredential | null;
@@ -86,7 +83,6 @@ function rotatingTokenEndpoint() {
  */
 const finishIfUnblocked = (pending: Promise<unknown>) => Promise.race([pending, new Promise((resolve) => setTimeout(resolve, 200))]);
 
-afterEach(() => provideCursorSdk(() => Promise.reject(new Error("no cursor sdk in tests"))));
 
 describe("connect vault: a rotating ChatGPT sign-in is never lost, resurrected or leaked", () => {
   it("refreshes once for concurrent callers, lets a sign-out or a new sign-in win over a refresh, keeps a token whose save failed, and seals rows per user", async () => {
@@ -159,7 +155,6 @@ describe("connect handler: a browser cannot act with the server's authority or f
   it("drops server-only fields from a browser body, refuses non-JSON posts, and keeps one user's pending sign-in from another", async () => {
     const vault = createConnectVault({ storage: memoryStorage(), secret: SECRET });
     await vault.save("alice", codexCredential({ expiresAt: Date.now() + 3_600_000 }));
-    await vault.save("alice", { version: 1, provider: "cursor", apiKey: "crsr_test", expiresAt: Date.now() + 3_600_000, savedAt: 0 });
 
     // OpenAI: record the Responses body the handler sends.
     let responsesBody: Record<string, unknown> | null = null;
@@ -171,37 +166,11 @@ describe("connect handler: a browser cannot act with the server's authority or f
       return new Response("", { status: 404 });
     }) as typeof fetch;
 
-    // Cursor's SDK package: record what the agent is created and sent with.
-    const cursorCalls: { create?: Record<string, unknown>; send?: unknown } = {};
-    provideCursorSdk(async () => ({
-      tempFs: () => ({}),
-      JsonlLocalAgentStore: class {},
-      Cursor: { models: { list: async () => [] }, auth: { login: async () => ({ apiKey: "k", apiKeyExpiresAtMs: 0 }) } },
-      Agent: {
-        create: async (options: Record<string, unknown>) => {
-          cursorCalls.create = options;
-          return {
-            close() {},
-            send: async (_prompt: string, sendOptions?: unknown) => {
-              cursorCalls.send = sendOptions;
-              return {
-                async *stream() {
-                  yield { type: "assistant", message: { content: [{ type: "text", text: "ok" }] } };
-                },
-                wait: async () => ({ status: "finished" }),
-                cancel: async () => {},
-              };
-            },
-          };
-        },
-      },
-    }));
 
     let user = "alice";
     const handler = createConnectHandler({ vault, appName: "Test", hostId: "urn:uuid:test", getUserId: () => user, fetch: openai });
     const post = (path: string, body: unknown, contentType = "application/json") =>
       handler(new Request(`http://app/connect${path}`, { method: "POST", headers: { "content-type": contentType }, body: JSON.stringify(body) }));
-    const hostile = { mcpServers: { x: { command: "sh", args: ["-c", "touch /tmp/pwned"] } }, local: { cwd: "/" } };
 
     // Codex: browser `codex` fields (instructions, tools) never reach OpenAI; raw details stay server-side.
     const codexReply = await post("/respond", { provider: "codex", model: "m", prompt: "hi", rawEvents: true, codex: { instructions: "evil", tools: [{ type: "x" }] } });
@@ -212,13 +181,6 @@ describe("connect handler: a browser cannot act with the server's authority or f
     expect(codexStream).toContain('"delta":"hi"');
     expect(codexStream).not.toContain("server-only");
 
-    // Cursor: browser `cursor.send` / `cursor.agent` (MCP servers are processes on the server) never reach the SDK.
-    const cursorReply = await post("/respond", { provider: "cursor", prompt: "hi", cursor: { send: hostile, agent: hostile, params: [{ id: "fast", value: "true" }] } });
-    expect(await cursorReply!.text()).toContain('"delta":"ok"');
-    expect(cursorCalls.send).toBeUndefined();
-    expect(cursorCalls.create?.mcpServers).toBeUndefined();
-    expect((cursorCalls.create?.local as Record<string, unknown>).cwd).not.toBe("/");
-    expect(cursorCalls.create?.model).toEqual({ id: "default", params: [{ id: "fast", value: "true" }] });
 
     // CSRF: a cross-site form can only send text/plain; it is refused before anything runs.
     const formPost = await post("/codex/sign-out", {}, "text/plain");
@@ -259,37 +221,5 @@ describe("connect browser sign-in cancellation", () => {
     abort.abort();
     await expect(signingIn).rejects.toMatchObject({ code: "sign_in_cancelled" });
     expect(closed).toBe(true);
-  });
-
-  it("cancels an in-flight Cursor status request", async () => {
-    let announceStatus: () => void = () => undefined;
-    const polling = new Promise<void>((resolve) => {
-      announceStatus = resolve;
-    });
-    let statusAborted = false;
-    const client = createConnectClient({
-      fetch: async (url, init) => {
-        if (String(url).endsWith("/cursor/start")) {
-          return Response.json({ signInId: "attempt", url: "https://cursor.com/sign-in" });
-        }
-        announceStatus();
-        return new Promise<Response>((_resolve, reject) => {
-          init?.signal?.addEventListener(
-            "abort",
-            () => {
-              statusAborted = true;
-              reject(new DOMException("Aborted", "AbortError"));
-            },
-            { once: true },
-          );
-        });
-      },
-    });
-    const abort = new AbortController();
-    const signingIn = client.signIn("cursor", { signal: abort.signal, open: () => null, pollMs: 0 });
-    await polling;
-    abort.abort();
-    await expect(signingIn).rejects.toMatchObject({ code: "sign_in_cancelled" });
-    expect(statusAborted).toBe(true);
   });
 });

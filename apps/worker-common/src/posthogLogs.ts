@@ -40,7 +40,7 @@ const SEND_TIMEOUT_MS = 2000;
 // a person chose never reaches a log. Add a word when a Worker gains a route.
 const ROUTE_WORDS = new Set([
   ".well-known", "a", "account", "ack", "activities", "admin", "agent", "agents", "approve", "attention",
-  "bindings", "callback", "claim", "clerk", "code", "coding-agents", "connect", "cursor", "daily",
+  "bindings", "callback", "claim", "clerk", "code", "coding-agents", "connect", "daily",
   "deliveries", "developer-token", "device", "devices", "diagnostics", "events", "github", "graphql", "heal",
   "health", "hooks", "host", "install", "installation", "integrations", "jev", "leaderboards", "linear", "m",
   "machines", "maintain", "mcp", "mcp-account", "members", "models", "music", "notify", "oauth",
