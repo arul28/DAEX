@@ -3,7 +3,7 @@ import { useRef } from "react";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { useAppStore } from "../../state/appStore";
 import { useAccountProvidersInSettings } from "./useAccountProviders";
-import { useGitHubIssuePin, useProjectGitHubRepo } from "../issues/githubIssueStore";
+import { useProjectGitHubRepo } from "../issues/githubIssueStore";
 import type { WebProject } from "./settingsManifest";
 
 /**
@@ -14,8 +14,7 @@ import type { WebProject } from "./settingsManifest";
 export function useWebProject(active = true): WebProject & { repoReading: boolean; resolver: () => WebProject } {
   const ask = active && isWebClientMode();
   const bound = useAppStore((state) => state.projectBinding != null);
-  const { repo, checked } = useProjectGitHubRepo(ask);
-  const canAsk = useGitHubIssuePin() != null;
+  const { repo, checked, canAsk } = useProjectGitHubRepo(ask);
   const accountProviders = useAccountProvidersInSettings();
   const latest = useRef<WebProject>({ bound, githubRepo: false, accountProviders });
   latest.current = { bound, githubRepo: bound && repo != null, accountProviders };

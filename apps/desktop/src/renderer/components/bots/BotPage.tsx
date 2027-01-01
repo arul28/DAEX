@@ -196,7 +196,7 @@ export function BotPage({
   // A scout page opened: read the registry again (on the hosted web client
   // the main way a status raised elsewhere shows up).
   useEffect(() => {
-    void refreshBots();
+    void refreshBots({ joinPending: true });
   }, [botId]);
 
   // A call link (`?call=1`). It leaves the address at once, so no reload or

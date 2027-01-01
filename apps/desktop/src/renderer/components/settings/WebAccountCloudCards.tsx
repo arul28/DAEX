@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { GithubLogo, Plugs, ShareNetwork } from "@phosphor-icons/react";
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
@@ -8,6 +8,7 @@ import { MCP_SERVERS_SETTING_KEY, MCP_TRANSPORT_LABEL, normalizeMcpRegistry, typ
 import { DAEX_CLOUD_WHERE_KEY, normalizeProjectsScope, normalizeWhereScope, whereAllowsMachine } from "../../../shared/whereScope";
 import { settingsRouteFor } from "../../../shared/settingsManifest";
 import { useGithubAccountApp } from "../../lib/useGithubAccountApp";
+import { accountScope } from "../../state/accountScopedStorage";
 import { Banner } from "../ui/notice";
 import { describeCloudGithubSignIn } from "./cloudDashboard/CloudSignIns";
 import { mcpServerTargetLine } from "./mcp/mcpServerStatus";
@@ -29,11 +30,11 @@ type AccountRead<T> = { state: "loading" } | { state: "failed" } | { state: "rea
 
 const READ_FAILED = `${BRAND.NAME} couldn't read this from your account. Try again.`;
 
-function readAccountSetting(key: string): Promise<{ ok: true; value: unknown } | { ok: false }> {
+function readAccountSetting(key: string, fresh = false): Promise<{ ok: true; value: unknown } | { ok: false }> {
   const store = window.ade?.accountSettings;
   if (!store) return Promise.resolve({ ok: false });
   return store
-    .get({ scope: ACCOUNT_SCOPE_ALL, key })
+    .get({ scope: ACCOUNT_SCOPE_ALL, key, fresh })
     .then((answer) => (answer.ok ? { ok: true as const, value: answer.value } : { ok: false as const }))
     .catch((error: unknown) => {
       captureError(error, { level: "warning", handled: true, fingerprint: ["account-settings", "web-card-read", key] });
@@ -45,8 +46,11 @@ function readAccountSetting(key: string): Promise<{ ok: true; value: unknown } |
 function useAccountSetting(key: string): [AccountRead<unknown>, () => void, (value: unknown) => void] {
   const pageShown = useProjectPageShown();
   const [read, setRead] = useState<AccountRead<unknown>>({ state: "loading" });
+  const revision = useRef(0);
   const load = useCallback(() => {
+    const request = ++revision.current;
     void readAccountSetting(key).then((answer) => {
+      if (request !== revision.current) return;
       setRead(answer.ok ? { state: "ready", value: answer.value } : { state: "failed" });
     });
   }, [key]);
@@ -54,9 +58,15 @@ function useAccountSetting(key: string): [AccountRead<unknown>, () => void, (val
     if (!pageShown) return undefined;
     load();
     window.addEventListener("focus", load);
-    return () => window.removeEventListener("focus", load);
+    return () => {
+      revision.current++;
+      window.removeEventListener("focus", load);
+    };
   }, [load, pageShown]);
-  const replace = useCallback((value: unknown) => setRead({ state: "ready", value }), []);
+  const replace = useCallback((value: unknown) => {
+    revision.current++;
+    setRead({ state: "ready", value });
+  }, []);
   return [read, load, replace];
 }
 
@@ -106,7 +116,8 @@ export function WebSignInSharingCard() {
     // the other fields is kept.
     // If that read fails, nothing is written: a write with no base would
     // erase the picks and the keys switched off.
-    const fresh = await readAccountSetting(PROVIDER_LOGINS_CLOUD_SETTING);
+    const expectedAccountUserId = accountScope() ?? undefined;
+    const fresh = await readAccountSetting(PROVIDER_LOGINS_CLOUD_SETTING, true);
     if (!fresh.ok) {
       setError(READ_FAILED);
       setPending(null);
@@ -117,7 +128,7 @@ export function WebSignInSharingCard() {
       : {};
     const value = { ...base, v: 1, enabled: next };
     try {
-      const answer = await store.set({ scope: ACCOUNT_SCOPE_ALL, key: PROVIDER_LOGINS_CLOUD_SETTING, value });
+      const answer = await store.set({ scope: ACCOUNT_SCOPE_ALL, key: PROVIDER_LOGINS_CLOUD_SETTING, value, expectedAccountUserId });
       if (answer.ok) replace(value);
       else setError(`${BRAND.NAME} couldn't save that to your account. Try again.`);
     } catch {

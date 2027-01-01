@@ -4,11 +4,13 @@ import { CloudApiError } from "../../../shared/cloudApiClient";
 import { BOTS_LIMIT_CODE, BOTS_LIMIT_SENTENCE } from "../../../main/services/bots/botRegistryWrites";
 import type { BrowserAccountClient } from "../account/client";
 import { createAccountSettingsNamespace } from "./accountSettings";
+import { createWebBots } from "./bots";
 import { EventBus } from "./infra/eventBus";
 
 function makeAccountClient(initialLease = 1) {
   let currentLease = initialLease;
   const client = {
+    getSnapshot: () => ({ userId: `user_${currentLease}` }),
     captureSessionLease: vi.fn(() => ({ generation: currentLease, userId: `user_${currentLease}` })),
     isSessionLeaseCurrent: vi.fn((lease: { generation: number; userId: string } | null) => (
       lease != null && lease.generation === currentLease
@@ -79,6 +81,62 @@ describe("webclient accountSettings adapter", () => {
     const d = await ns.list({ scope: ACCOUNT_SCOPE_ALL });
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(d.ok && d.value[0]?.value).toBe("light");
+  });
+
+  it("keeps a fresh pre-write read ahead of the all-scope cache and a late scoped GET from another adapter", async () => {
+    const client = makeAccountClient();
+    const first = createAccountSettingsNamespace(undefined, client);
+    const second = createAccountSettingsNamespace(undefined, client);
+    const target = { scope: ACCOUNT_SCOPE_ALL, key: "providerLogins.cloud" };
+    const page = (off: string[]) => jsonResponse(200, {
+      settings: [{ ...target, value: { off }, updatedAt: "2026-12-03T00:00:00Z" }],
+    });
+    const late = Promise.withResolvers<Response>();
+    fetchMock.mockReturnValueOnce(late.promise).mockResolvedValueOnce(page([])).mockResolvedValueOnce(page(["remote"]));
+    const pending = first.get(target);
+    await second.list();
+    const latest = await second.get({ ...target, fresh: true });
+    late.resolve(page([]));
+    await pending;
+    expect(latest).toEqual({ ok: true, value: { off: ["remote"] } });
+    expect(await first.get(target)).toEqual({ ok: true, value: { off: ["remote"] } });
+    expect(await first.list()).toMatchObject({ ok: true, value: [{ ...target, value: { off: ["remote"] } }] });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+
+    fetchMock.mockResolvedValueOnce(page(["newer"]));
+    await second.list({ fresh: true });
+    expect(await first.get(target)).toEqual({ ok: true, value: { off: ["newer"] } });
+
+    fetchMock.mockImplementationOnce(async () => {
+      client.advanceLease();
+      return page(["previous"]);
+    });
+    expect(await first.get({ ...target, fresh: true })).toMatchObject({ ok: false, unavailable: true });
+  });
+
+  it("sees a remote Scout deletion on both refresh and edit even with a warm registry", async () => {
+    const accountClient = makeAccountClient();
+    const settings = createAccountSettingsNamespace(undefined, accountClient);
+    const bots = createWebBots({ accountClient, settings, signedIn: () => true }, null);
+    const id = "bot_aaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const createdAt = "2026-12-14T00:00:00Z";
+    const record = {
+      v: 1, id, kind: "bot", name: "Scanner", createdAt, createdBy: { kind: "person" },
+      look: { animal: "fox", color: "orange" },
+    } as const;
+    const live = { scope: ACCOUNT_SCOPE_ALL, key: `bots.bot.${id}`, value: record, updatedAt: createdAt };
+    const deleted = { ...live, key: `bots.deleted.${id}`, value: { v: 1, deletedAt: "2026-12-15T00:00:00Z" } };
+    fetchMock.mockResolvedValueOnce(jsonResponse(200, { settings: [live] }))
+      .mockImplementation(async () => jsonResponse(200, { settings: [live, deleted] }));
+    try {
+      expect(await bots.namespace.list()).toMatchObject({ ok: true, value: { bots: [{ id }] } });
+      const rename = await bots.namespace.registryWrite({ part: "bot", botId: id, value: { ...record, name: "New" } });
+      expect(rename).toMatchObject({ ok: false, rejected: true, confirmedDeleted: true });
+      expect(await bots.namespace.list()).toMatchObject({ ok: true, value: { bots: [] } });
+      expect(fetchMock.mock.calls.map(([, init]) => init?.method)).toEqual(["GET", "GET", "GET"]);
+    } finally {
+      bots.dispose();
+    }
   });
 
   it("batches same-tick set() writes into one PUT with itemResults and preserves per-item 409 limit rejections", async () => {
@@ -192,7 +250,7 @@ describe("webclient accountSettings adapter", () => {
     });
 
     // Start an overlapping GET for an uncached scope while PUT is still in flight.
-    const overlappingGet = ns.list({ scope: "other" });
+    const overlappingGet = createAccountSettingsNamespace(undefined, client).list({ scope: "other" });
     await vi.waitFor(() => {
       expect(typeof resolveStaleGet).toBe("function");
     });

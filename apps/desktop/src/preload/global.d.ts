@@ -2086,7 +2086,8 @@ declare global {
        */
       bots: {
         list: () => Promise<AccountSettingsResult<BotRegistryParse>>;
-        registryWrite: (write: BotRegistryRequest) => Promise<AccountSettingsResult<true>>;
+        /** An edit can fail after the web adapter reads or saves a permanent tombstone. */
+        registryWrite: (write: BotRegistryRequest) => Promise<AccountSettingsResult<true> & { confirmedDeleted?: boolean }>;
         call: <T = unknown>(request: BotsCallRequest, target: BotMachineTarget) => Promise<T>;
         /**
          * Makes a plain chat a scout on the machine it lives on (`target`): the
@@ -6145,8 +6146,9 @@ declare global {
        * result and keep the machine-local copy.
        */
       accountSettings?: {
-        list: (args?: { scope?: string | null }) => Promise<AccountSettingsResult<AccountSettingRow[]>>;
-        get: (args: { scope: string; key: string }) => Promise<AccountSettingsResult<unknown>>;
+        /** Hosted web bypasses cached and already dispatched reads and rejects invalidated snapshots. */
+        list: (args?: { scope?: string | null; fresh?: boolean }) => Promise<AccountSettingsResult<AccountSettingRow[]>>;
+        get: (args: { scope: string; key: string; fresh?: boolean }) => Promise<AccountSettingsResult<unknown>>;
         set: (
           args: { scope: string; key: string; value: unknown } & AccountSettingsWriteOptions,
         ) => Promise<AccountSettingsResult<null>>;

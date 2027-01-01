@@ -298,10 +298,13 @@ export function CommandPalette({
 }) {
   // The palette lists settings, so it has to agree with the settings page about
   // which ones exist. On web that depends on the open project — the manifest
-  // reads it back through this resolver even while closed.
+  // reads it back through this resolver while the palette is mounted.
   const { githubRepo, resolver } = useWebProject();
-  setWebProjectResolver(resolver);
-  useEffect(() => () => clearWebProjectResolver(resolver), [resolver]);
+  setWebProjectResolver(resolver, "palette");
+  useEffect(() => {
+    setWebProjectResolver(resolver, "palette");
+    return () => clearWebProjectResolver(resolver);
+  }, [resolver]);
 
   // Keep the heavy palette body (store subscriptions, thread index, facet sorts)
   // unmounted while closed; remain mounted only while open or playing its exit

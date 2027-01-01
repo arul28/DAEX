@@ -218,7 +218,13 @@ async function read(): Promise<void> {
       emit({ ...snapshot, load: snapshot.load === "ready" ? "ready" : "unavailable", message: result.message ?? null });
       return;
     }
-    const { ids, byId } = adopt(result.value.bots);
+    // Deleted ids stay taken. A listing that raced the tombstone write can
+    // still contain the live row. Only the failed write itself may undo it.
+    const deleted = result.value.deleted ?? EMPTY_DELETED;
+    const reported = new Set(deleted.map((gone) => gone.id));
+    const retained = snapshot.deleted.filter((gone) => !reported.has(gone.id));
+    const hidden = new Set(retained.map((gone) => gone.id));
+    const { ids, byId } = adopt(retained.length ? result.value.bots.filter((bot) => !hidden.has(bot.id)) : result.value.bots);
     const now = Date.now();
     for (const [id, entry] of queuedSends) {
       if (shouldClearQueuedSend(entry, byId.get(id), now)) queuedSends.delete(id);
@@ -230,7 +236,7 @@ async function read(): Promise<void> {
     const pins = samePins(read, snapshot.pins) ? snapshot.pins : read;
     const readGroups = result.value.groups ?? EMPTY_GROUPS;
     const groups = sameGroups(readGroups, snapshot.groups) ? snapshot.groups : readGroups;
-    emit({ ids, byId, load: "ready", message: null, badges: countBadges(byId), pins, groups, merged: result.value.merged ?? EMPTY_MERGED, deleted: result.value.deleted ?? EMPTY_DELETED });
+    emit({ ids, byId, load: "ready", message: null, badges: countBadges(byId), pins, groups, merged: result.value.merged ?? EMPTY_MERGED, deleted: retained.length ? [...deleted, ...retained] : deleted });
   } catch (error) {
     if (!isAccountReadCurrent(stamp)) return;
     emit({ ...snapshot, load: snapshot.load === "ready" ? "ready" : "unavailable", message: error instanceof Error ? error.message : null });
@@ -291,8 +297,12 @@ export function ensureBotsLoaded(): void {
 }
 
 /** Read the registry again now (after a write this window made, or a Retry). */
-export function refreshBots(): Promise<void> {
+export function refreshBots(options?: { joinPending?: boolean }): Promise<void> {
+  const pending = inFlight;
   ensureBotsLoaded();
+  // A cold ensure already started this read. Page mounts can also share a
+  // pending read, while actual invalidations still queue a follow-up.
+  if (inFlight && (!pending || options?.joinPending)) return inFlight;
   return readNow();
 }
 
@@ -530,6 +540,16 @@ export function noteBotStartFailed(botId: BotId, failed: boolean): void {
   emit({ ...snapshot, byId });
 }
 
+function noteBotDeleted(bot: BotSummary) {
+  const byId = new Map(snapshot.byId);
+  byId.delete(bot.id);
+  const ids = snapshot.ids.filter((id) => id !== bot.id);
+  const gone = { id: bot.id, deletedAt: new Date().toISOString(), project: bot.project };
+  const deleted = [...snapshot.deleted.filter((entry) => entry.id !== bot.id), gone];
+  emit({ ...snapshot, ids, byId, deleted, badges: countBadges(byId) });
+  return gone;
+}
+
 /**
  * Writes one registry part. The change shows at once; a refused write puts
  * the old scout back and throws its sentence. The registry event confirms it.
@@ -542,31 +562,32 @@ export async function writeBotPart(write: BotRegistryWrite): Promise<void> {
     failedStarts.delete(write.botId);
   }
   const held = snapshot.byId.get(write.botId) ?? null;
-  if (held) {
-    const next = applyWrite(held, write);
-    if (next) {
-      const byId = new Map(snapshot.byId);
-      let ids = snapshot.ids;
-      let deleted = snapshot.deleted;
-      if (next === "deleted") {
-        byId.delete(write.botId);
-        ids = snapshot.ids.filter((id) => id !== write.botId);
-        deleted = [...deleted, { id: held.id, deletedAt: new Date().toISOString(), project: held.project }];
-      } else {
-        byId.set(write.botId, next);
-      }
-      emit({ ...snapshot, ids, byId, deleted, badges: countBadges(byId) });
-    }
+  const stamp = accountReadStamp();
+  const next = held && applyWrite(held, write);
+  const optimisticDeleted = held && next === "deleted" ? noteBotDeleted(held) : null;
+  if (next && next !== "deleted") {
+    const byId = new Map(snapshot.byId);
+    byId.set(write.botId, next);
+    emit({ ...snapshot, byId, badges: countBadges(byId) });
   }
-  const result = await api.registryWrite(write);
-  if (!result.ok) {
-    if (held) {
+  let result: Awaited<ReturnType<typeof api.registryWrite>> | undefined;
+  try {
+    result = await api.registryWrite(write);
+    if (!result.ok) throw new Error(result.message ?? "Couldn't save.");
+  } finally {
+    // Roll back even if the bridge threw, but never undo a newer refresh.
+    const failedHere = !result?.ok && isAccountReadCurrent(stamp);
+    if (failedHere && held && result?.confirmedDeleted) {
+      if (snapshot.byId.has(held.id)) noteBotDeleted(held);
+    } else if (failedHere && held && next && (optimisticDeleted
+      ? snapshot.deleted.includes(optimisticDeleted) && !snapshot.byId.has(held.id)
+      : snapshot.byId.get(held.id) === next)) {
       const byId = new Map(snapshot.byId);
       byId.set(held.id, held);
       const ids = snapshot.ids.includes(held.id) ? snapshot.ids : [...snapshot.ids, held.id];
       emit({ ...snapshot, ids, byId, deleted: snapshot.deleted.filter((gone) => gone.id !== held.id), badges: countBadges(byId) });
     }
-    throw new Error(result.message ?? "Couldn't save.");
+    if (failedHere && result && "rejected" in result) scheduleRead();
   }
 }
 
