@@ -27814,7 +27814,9 @@ function AgentChatPaneContent({
     freshDraft: freeDefaultDraftOpen && !draftSkipsLocalSignIn,
     cloudDraft: adeCloudFreeDraft ? { nothingSignedIn: adeCloudAccountNothingSignedIn, freeDefaultModelId: adeCloudFreeDefaultModelId } : null,
     modelId,
-    composerReady: preferencesReady && !loading && !waitingForConnections && !pendingDefault && !draftPayer.chosen && !draftPayer.invalid,
+    composerReady: preferencesReady && !loading && !waitingForConnections && !pendingDefault
+      && !draftPayer.chosen && !draftPayer.invalid
+      && !draftPayer.grokAccount && !draftPayer.cloudKey && !draftPayer.automaticCloudKey,
     personModelChangeRef,
     adeModelChangeRef,
     draftKeepsMachineDefaultsRef,
@@ -29770,6 +29772,7 @@ function AgentChatPaneContent({
       // pick, not a person's choice, so the free-model draft can still swap
       // in a model that runs (no "Sign in first" dead end on a first send).
       const handoffWithoutSignIn = !launch.connection && !launch.presetId && !launch.credentialId
+        && !launch.grokAccount && !launch.grokKeyVersion && !launch.grokAutomaticCloudKeyVersion
         && aiStatus?.freeModels?.nothingSignedIn === true
         && !isFreeModelId(next)
         && !(aiStatus.availableModelIds ?? []).includes(next);
@@ -29833,7 +29836,8 @@ function AgentChatPaneContent({
           || draftPayer.grokMachineKey !== connectionMachineKey)) {
         return rejectHomeLaunch("The destination changed. Check the computer and billing choice before sending.");
       }
-      if (!requested && !launch.connection && !draftPayer.chosen) return true;
+      if (!requested && !launch.connection && !draftPayer.chosen
+        && !launch.grokAccount && launch.grokKeyVersion === undefined && launch.grokAutomaticCloudKeyVersion === undefined) return true;
       if (requested !== modelId || (launch.presetId ?? null) !== draftHarnessPresetId
         || !sameConnection(launch.connection, draftPayer.chosen?.connection)
         || (launch.connection && (launch.connection.harness !== sessionProvider

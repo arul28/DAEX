@@ -261,6 +261,132 @@ export type HomeGrokBillingResolution = {
 };
 
 /**
+ * Visible payer suffix shown on the ModelPicker trigger for Grok Build.
+ * Shared by ModelPicker and Home submit so any target displaying "Grok Build"
+ * pins that payer through handoff instead of falling back to an xAI API key.
+ */
+export function grokBillingTriggerLabel(
+  grokBilling: {
+    active: "account" | "key";
+    keyStatus: "available" | "rejected" | "unavailable";
+    appliesImmediately?: boolean;
+  } | null | undefined,
+): string | null {
+  if (!grokBilling || grokBilling.appliesImmediately === false) return null;
+  if (grokBilling.active === "key") {
+    return grokBilling.keyStatus === "rejected" ? "xAI API key · Rejected" : "xAI API key";
+  }
+  if (grokBilling.keyStatus === "rejected") return "Grok Build · Key rejected";
+  if (grokBilling.keyStatus === "available") return "Grok Build";
+  return null;
+}
+
+/**
+ * Assemble the submitted model id and Grok billing launch fields for a Home
+ * handoff into Work. Pins explicit Grok choices, displayed "Grok Build"
+ * sign-in payers on any machine target, and automatic Cloud xAI keys without
+ * emitting mismatched fields when the model changed or another route overrides.
+ * Leaves signed-out local/remote fallback untouched when no payer was shown.
+ */
+export function buildHomeGrokSubmitLaunch(args: {
+  submittedModelId: string | null;
+  effectiveModelId: string;
+  baseModelId: string;
+  provider: string;
+  personal: boolean;
+  isCloudTarget: boolean;
+  machineKey: string | null;
+  hasExplicitOtherRoute: boolean;
+  homeGrokBilling: HomeGrokBillingResolution;
+  grokKeyStatus: HomeGrokKeyInfo["status"];
+  automaticCloudKey?: { provider: "grok"; version: string } | null;
+}): {
+  modelId: string | null;
+  fields: Partial<Pick<
+    HomePromptLaunch,
+    "connectionMachineKey" | "connectionDefaultModelId" | "connectionAutomaticKey"
+    | "grokAutomaticCloudKeyVersion" | "grokKeyVersion" | "grokAccount" | "credentialId"
+  >>;
+} {
+  const {
+    submittedModelId, effectiveModelId, baseModelId, provider, personal,
+    isCloudTarget, machineKey, hasExplicitOtherRoute, homeGrokBilling,
+    grokKeyStatus, automaticCloudKey,
+  } = args;
+  const unchanged = { modelId: submittedModelId, fields: {} };
+  if (personal || provider !== "grok" || hasExplicitOtherRoute || !effectiveModelId || isFreeModelId(effectiveModelId)) {
+    return unchanged;
+  }
+  // Never attach Grok billing fields when submit already resolved a different model.
+  const modelChanged = submittedModelId != null && submittedModelId !== effectiveModelId;
+  if (modelChanged) return unchanged;
+
+  const activeChoice = homeGrokBilling.activeChoice;
+  if (activeChoice) {
+    const modelId = submittedModelId ?? effectiveModelId;
+    if (activeChoice.mode === "key" && activeChoice.keyVersion) {
+      return {
+        modelId,
+        fields: {
+          connectionMachineKey: activeChoice.machineKey,
+          credentialId: "default",
+          grokKeyVersion: activeChoice.keyVersion,
+        },
+      };
+    }
+    return {
+      modelId,
+      fields: {
+        connectionMachineKey: activeChoice.machineKey,
+        grokAccount: true,
+      },
+    };
+  }
+
+  if (automaticCloudKey?.provider === "grok" && automaticCloudKey.version) {
+    if (!isCloudTarget || baseModelId !== effectiveModelId) return unchanged;
+    return {
+      modelId: submittedModelId ?? effectiveModelId,
+      fields: {
+        connectionAutomaticKey: true,
+        connectionMachineKey: DAEX_CLOUD_WHERE_KEY,
+        connectionDefaultModelId: baseModelId,
+        grokAutomaticCloudKeyVersion: automaticCloudKey.version,
+      },
+    };
+  }
+
+  const displayedPayer = homeGrokBilling.showControl
+    ? grokBillingTriggerLabel({
+      active: homeGrokBilling.effectiveMode,
+      keyStatus: grokKeyStatus,
+      appliesImmediately: true,
+    })
+    : null;
+  if (displayedPayer && homeGrokBilling.effectiveMode === "account" && machineKey) {
+    return {
+      modelId: submittedModelId ?? effectiveModelId,
+      fields: {
+        connectionMachineKey: machineKey,
+        grokAccount: true,
+      },
+    };
+  }
+
+  if (isCloudTarget && submittedModelId === effectiveModelId) {
+    return {
+      modelId: submittedModelId,
+      fields: {
+        connectionMachineKey: DAEX_CLOUD_WHERE_KEY,
+        grokAccount: true,
+      },
+    };
+  }
+
+  return unchanged;
+}
+
+/**
  * Resolve Home's Grok Build billing state across DAEX Cloud and personal
  * computers. Keeps explicit choices strictly scoped to project + destination +
  * machine + Grok provider, and refuses stale/rotated/rejected keys without

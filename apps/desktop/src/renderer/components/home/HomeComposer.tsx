@@ -8,6 +8,7 @@ import { isConnectionHarness } from "../../../shared/connectionPreferences";
 import {
   EMPTY_PAYER,
   applyHomeGrokModelPick,
+  buildHomeGrokSubmitLaunch,
   resolveHomeGrokBilling,
   workDraftDefault,
   workPayerProblem,
@@ -1023,10 +1024,24 @@ export default function HomeComposer({
       // that is connected, as it saves files Home kept on this device.
       // A destination whose catalog Home has not read (this computer too)
       // picks its own default in Work: nothing unread is sent as a choice.
-      const submittedModelId = (defaultChoice ? effectiveModelId : requestedPayer ? requestedModelId : modelChoice?.id)
+      const baseSubmittedModelId = (defaultChoice ? effectiveModelId : requestedPayer ? requestedModelId : modelChoice?.id)
         ?? (requestedConnection ? requestedModelId : null)
         ?? (activeGrokChoice && effectiveModelId ? effectiveModelId : null)
         ?? (aiStatus != null || cloudModels.includes(effectiveModelId) ? (effectiveModelId || null) : null);
+      const grokSubmit = buildHomeGrokSubmitLaunch({
+        submittedModelId: baseSubmittedModelId,
+        effectiveModelId,
+        baseModelId,
+        provider,
+        personal,
+        isCloudTarget,
+        machineKey: machineKey || null,
+        hasExplicitOtherRoute: Boolean(chosenOptions.presetId || chosenOptions.connection || chosenOptions.credentialId),
+        homeGrokBilling,
+        grokKeyStatus: launch.grokKey.status,
+        automaticCloudKey: automatic?.start?.payer.automaticCloudKey ?? null,
+      });
+      const submittedModelId = grokSubmit.modelId;
       const accountUserId = accountProjectListUserId();
       const prompt = text.trim();
       const typedName = selected.kind === "new" ? selected.name.trim() : "";
@@ -1074,31 +1089,11 @@ export default function HomeComposer({
         launch: {
           ...chosenOptions,
           ...(defaultChoice?.machineKey ? { connectionMachineKey: defaultChoice.machineKey, connectionDefaultModelId: baseModelId } : {}),
-          ...(activeGrokChoice && submittedModelId != null && submittedModelId === effectiveModelId
-            && !chosenOptions.presetId && !chosenOptions.connection && !isFreeModelId(effectiveModelId) ? (
-            activeGrokChoice.mode === "key" && activeGrokChoice.keyVersion ? {
-              connectionMachineKey: activeGrokChoice.machineKey,
-              credentialId: "default",
-              grokKeyVersion: activeGrokChoice.keyVersion,
-            } : {
-              connectionMachineKey: activeGrokChoice.machineKey,
-              grokAccount: true as const,
-            }
-          ) : {}),
-          ...(!activeGrokChoice && automatic?.start ? {
+          ...(!activeGrokChoice && automatic?.start && !automatic.start.payer.automaticCloudKey
+            && submittedModelId === effectiveModelId ? {
             connectionAutomaticKey: true as const,
-            ...(automatic.start.payer.automaticCloudKey ? {
-              connectionMachineKey: DAEX_CLOUD_WHERE_KEY,
-              connectionDefaultModelId: baseModelId,
-              grokAutomaticCloudKeyVersion: automatic.start.payer.automaticCloudKey.version,
-            } : {}),
           } : {}),
-          ...(!activeGrokChoice && isCloudTarget && !personal && provider === "grok" && submittedModelId != null && submittedModelId === effectiveModelId
-            && !chosenOptions.presetId && !chosenOptions.credentialId
-            && !chosenOptions.connection && !automatic?.start && !isFreeModelId(effectiveModelId) ? {
-            connectionMachineKey: DAEX_CLOUD_WHERE_KEY,
-            grokAccount: true as const,
-          } : {}),
+          ...grokSubmit.fields,
           ...(payer?.machineKey ? { connectionMachineKey: payer.machineKey } : {}),
           pick: pick ?? null,
           laneMode,

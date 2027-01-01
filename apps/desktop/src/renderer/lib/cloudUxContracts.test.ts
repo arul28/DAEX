@@ -23,7 +23,9 @@ import {
   EMPTY_PAYER,
   applyHomeGrokModelPick,
   assertWorkChatPayer,
+  buildHomeGrokSubmitLaunch,
   clearIncompatibleDraftPayer,
+  grokBillingTriggerLabel,
   homeLaunchPayer,
   implicitCloudKeyProblem,
   payerForChoice,
@@ -656,6 +658,192 @@ it("confirms explicit Grok Build account:grok and key:xai:default switches and r
     cloudPicker,
     false,
   ).payer.invalid).toBe(true);
+
+  // Home submit-to-Work contract: displayed "Grok Build" pins grokAccount on local/remote/Cloud targets;
+  // targets without a displayed payer preserve signed-out xAI key fallback; automatic Cloud key pins modelId
+  // even before cloudModels loads; explicit overrides and changed models never emit mismatched fields.
+  const localDisplayedBilling = resolveHomeGrokBilling({
+    ...baseHomeArgs,
+    isCloudTarget: false,
+    machineKey: "local-machine",
+    scopeKey: localScope,
+    grokKey: { status: "available", version: keyV1, tail: "7k9Q" },
+    cloudKeyStatus: undefined,
+  });
+  expect(grokBillingTriggerLabel({ active: localDisplayedBilling.effectiveMode, keyStatus: "available", appliesImmediately: true }))
+    .toBe("Grok Build");
+  const localDisplayedSubmit = buildHomeGrokSubmitLaunch({
+    submittedModelId: "xai/grok-4-7",
+    effectiveModelId: "xai/grok-4-7",
+    baseModelId: "xai/grok-4-7",
+    provider: "grok",
+    personal: false,
+    isCloudTarget: false,
+    machineKey: "local-machine",
+    hasExplicitOtherRoute: false,
+    homeGrokBilling: localDisplayedBilling,
+    grokKeyStatus: "available",
+  });
+  expect(localDisplayedSubmit).toEqual({
+    modelId: "xai/grok-4-7",
+    fields: { connectionMachineKey: "local-machine", grokAccount: true },
+  });
+  const localDisplayedHandoff = homeLaunchPayer(localDisplayedSubmit.fields, localDisplayedSubmit.modelId, localPicker, false);
+  expect(localDisplayedHandoff.problem).toBeNull();
+  expect(workPayerFields(localDisplayedHandoff.payer, "grok", "xai/grok-4-7", "chat")).toEqual({ disableAutomaticApiKey: true });
+  expect(() => assertWorkChatPayer(localDisplayedHandoff.payer, "xai/grok-4-7", subscription, "grok")).not.toThrow();
+  expect(() => assertWorkChatPayer(localDisplayedHandoff.payer, "xai/grok-4-7", keyed, "grok")).toThrow();
+
+  // Remote computer with rejected xAI key displays "Grok Build · Key rejected" and pins grokAccount for that remote machine.
+  const remoteScope = JSON.stringify(["proj-r", "remote", false, "remote-machine"]);
+  const remoteRejectedBilling = resolveHomeGrokBilling({
+    ...baseHomeArgs,
+    isCloudTarget: false,
+    machineKey: "remote-machine",
+    scopeKey: remoteScope,
+    grokKey: { status: "rejected", version: null, tail: "7k9Q" },
+    cloudKeyStatus: undefined,
+  });
+  expect(grokBillingTriggerLabel({ active: remoteRejectedBilling.effectiveMode, keyStatus: "rejected", appliesImmediately: true }))
+    .toBe("Grok Build · Key rejected");
+  const remoteSubmit = buildHomeGrokSubmitLaunch({
+    submittedModelId: null,
+    effectiveModelId: "xai/grok-4-7",
+    baseModelId: "xai/grok-4-7",
+    provider: "grok",
+    personal: false,
+    isCloudTarget: false,
+    machineKey: "remote-machine",
+    hasExplicitOtherRoute: false,
+    homeGrokBilling: remoteRejectedBilling,
+    grokKeyStatus: "rejected",
+  });
+  expect(remoteSubmit).toEqual({
+    modelId: "xai/grok-4-7",
+    fields: { connectionMachineKey: "remote-machine", grokAccount: true },
+  });
+  const remoteHandoff = homeLaunchPayer(remoteSubmit.fields, remoteSubmit.modelId, remotePicker, false);
+  expect(remoteHandoff.problem).toBeNull();
+  expect(workPayerFields(remoteHandoff.payer, "grok", "xai/grok-4-7", "chat")).toEqual({ disableAutomaticApiKey: true });
+
+  // Local/remote with no displayed payer (key unavailable or no account control) preserves signed-out xAI key fallback.
+  const localNoPayerBilling = resolveHomeGrokBilling({
+    ...baseHomeArgs,
+    isCloudTarget: false,
+    machineKey: "local-machine",
+    scopeKey: localScope,
+    grokKey: { status: "unavailable", version: null, tail: null },
+    cloudKeyStatus: undefined,
+  });
+  expect(localNoPayerBilling.showControl).toBe(false);
+  expect(buildHomeGrokSubmitLaunch({
+    submittedModelId: "xai/grok-4-7",
+    effectiveModelId: "xai/grok-4-7",
+    baseModelId: "xai/grok-4-7",
+    provider: "grok",
+    personal: false,
+    isCloudTarget: false,
+    machineKey: "local-machine",
+    hasExplicitOtherRoute: false,
+    homeGrokBilling: localNoPayerBilling,
+    grokKeyStatus: "unavailable",
+  })).toEqual({ modelId: "xai/grok-4-7", fields: {} });
+
+  // Automatic Cloud Grok key pins modelId even when cloudModels has not loaded (submittedModelId === null) and passes Work handoff.
+  const autoCloudBilling = resolveHomeGrokBilling({
+    ...baseHomeArgs,
+    grokKey: { status: "available", version: keyV1, tail: null },
+    cloudKeyStatus: "saved",
+  });
+  const autoCloudSubmit = buildHomeGrokSubmitLaunch({
+    submittedModelId: null,
+    effectiveModelId: "xai/grok-4-7",
+    baseModelId: "xai/grok-4-7",
+    provider: "grok",
+    personal: false,
+    isCloudTarget: true,
+    machineKey: DAEX_CLOUD_WHERE_KEY,
+    hasExplicitOtherRoute: false,
+    homeGrokBilling: autoCloudBilling,
+    grokKeyStatus: "available",
+    automaticCloudKey: { provider: "grok", version: keyV1 },
+  });
+  expect(autoCloudSubmit).toEqual({
+    modelId: "xai/grok-4-7",
+    fields: {
+      connectionAutomaticKey: true,
+      connectionMachineKey: DAEX_CLOUD_WHERE_KEY,
+      connectionDefaultModelId: "xai/grok-4-7",
+      grokAutomaticCloudKeyVersion: keyV1,
+    },
+  });
+  const autoCloudHandoff = homeLaunchPayer(autoCloudSubmit.fields, autoCloudSubmit.modelId, cloudPicker, false);
+  expect(autoCloudHandoff.problem).toBeNull();
+  expect(workPayerFields(autoCloudHandoff.payer, "grok", "xai/grok-4-7", "chat")).toEqual({ cloudKeyVersion: keyV1 });
+  expect(() => assertWorkChatPayer(autoCloudHandoff.payer, "xai/grok-4-7", keyed, "grok")).not.toThrow();
+
+  // Explicit overrides (explicit Grok choice or other route) and changed model never emit mismatched automatic Cloud key fields.
+  const explicitOverrideBilling = resolveHomeGrokBilling({
+    ...baseHomeArgs,
+    choice: { ...explicitHomeCloudKey, mode: "account", keyVersion: undefined },
+    grokKey: { status: "available", version: keyV1, tail: null },
+    cloudKeyStatus: "saved",
+  });
+  expect(buildHomeGrokSubmitLaunch({
+    submittedModelId: null,
+    effectiveModelId: "xai/grok-4-7",
+    baseModelId: "xai/grok-4-7",
+    provider: "grok",
+    personal: false,
+    isCloudTarget: true,
+    machineKey: DAEX_CLOUD_WHERE_KEY,
+    hasExplicitOtherRoute: false,
+    homeGrokBilling: explicitOverrideBilling,
+    grokKeyStatus: "available",
+    automaticCloudKey: { provider: "grok", version: keyV1 },
+  })).toEqual({
+    modelId: "xai/grok-4-7",
+    fields: { connectionMachineKey: DAEX_CLOUD_WHERE_KEY, grokAccount: true },
+  });
+  expect(buildHomeGrokSubmitLaunch({
+    submittedModelId: "anthropic/claude-sonnet-5",
+    effectiveModelId: "xai/grok-4-7",
+    baseModelId: "xai/grok-4-7",
+    provider: "grok",
+    personal: false,
+    isCloudTarget: true,
+    machineKey: DAEX_CLOUD_WHERE_KEY,
+    hasExplicitOtherRoute: false,
+    homeGrokBilling: autoCloudBilling,
+    grokKeyStatus: "available",
+    automaticCloudKey: { provider: "grok", version: keyV1 },
+  })).toEqual({ modelId: "anthropic/claude-sonnet-5", fields: {} });
+  expect(buildHomeGrokSubmitLaunch({
+    submittedModelId: "xai/grok-4-7",
+    effectiveModelId: "xai/grok-4-7",
+    baseModelId: "xai/grok-4-6",
+    provider: "grok",
+    personal: false,
+    isCloudTarget: true,
+    machineKey: DAEX_CLOUD_WHERE_KEY,
+    hasExplicitOtherRoute: false,
+    homeGrokBilling: autoCloudBilling,
+    grokKeyStatus: "available",
+    automaticCloudKey: { provider: "grok", version: keyV1 },
+  })).toEqual({ modelId: "xai/grok-4-7", fields: {} });
+  expect(buildHomeGrokSubmitLaunch({
+    submittedModelId: "xai/grok-4-7",
+    effectiveModelId: "xai/grok-4-7",
+    baseModelId: "xai/grok-4-7",
+    provider: "grok",
+    personal: false,
+    isCloudTarget: true,
+    machineKey: DAEX_CLOUD_WHERE_KEY,
+    hasExplicitOtherRoute: true,
+    homeGrokBilling: autoCloudBilling,
+    grokKeyStatus: "available",
+    automaticCloudKey: { provider: "grok", version: keyV1 },
+  })).toEqual({ modelId: "xai/grok-4-7", fields: {} });
 
   // Alternate Cloud/batch launch paths keep non-Grok Linear launches intact, emit Cloud Grok disableAutomaticApiKey, and block target drift.
   const baseIssue = buildLinearLaunchIssue({

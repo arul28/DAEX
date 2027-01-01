@@ -20,6 +20,7 @@ import { cn } from "../../ui/cn";
 import { usePortalContainer } from "../../ui/portalContainer";
 import { Z_LAYERS } from "../../ui/zLayers";
 import { ModelPickerContent, type GrokBillingControl, type ModelPickerSelection } from "./ModelPickerContent";
+import { grokBillingTriggerLabel } from "../../chat/workDraftConnections";
 import type { UnsupportedProviderNotice } from "./ModelPickerEmptyState";
 import type { AuthStatus, ModelPickerOpenTarget } from "./ModelPickerRail";
 import type { UnattendedKeyPolicy } from "../UnattendedSignIn";
@@ -827,17 +828,8 @@ export const ModelPicker = memo(function ModelPicker({
   const legacyFastSupported = legacyFastChip
     && (fastModeSupported ?? modelSupportsFastMode(selectedModel));
 
-  const grokTriggerKeyLabel = !activeRoute?.keyLabel
-    && selectedModel?.family === "xai"
-    && grokBilling
-    && grokBilling.appliesImmediately !== false
-    ? (grokBilling.active === "key"
-      ? (grokBilling.keyStatus === "rejected" ? "xAI API key · Rejected" : "xAI API key")
-      : grokBilling.keyStatus === "rejected"
-        ? "Grok Build · Key rejected"
-        : grokBilling.keyStatus === "available"
-          ? "Grok Build"
-          : null)
+  const grokTriggerKeyLabel = !activeRoute?.keyLabel && selectedModel?.family === "xai"
+    ? grokBillingTriggerLabel(grokBilling)
     : null;
 
   return (
