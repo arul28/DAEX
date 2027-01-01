@@ -27,7 +27,11 @@ const HOURLY_CAP: Record<Operation, number> = { cloud_create: 10, hosted_create:
 const CROWDED_NETWORK_ACCOUNTS = 3;
 /** Max unverified accounts in 24h on a residential/shared IP vs a VPS/datacenter ASN. */
 const UNVERIFIED_DAILY_ACCOUNTS = 20;
-const DATACENTER_UNVERIFIED_DAILY_ACCOUNTS = 4;
+/**
+ * On pure VPS/cloud/hosting ASNs, allow 1 solo unverified account (e.g. a dev testing from a
+ * personal cloud workstation or private VPN) and require GitHub/card starting at account #2.
+ */
+const DATACENTER_UNVERIFIED_DAILY_ACCOUNTS = 2;
 
 /**
  * Pure VPS / cloud / hosting AS organizations (via Cloudflare's free `request.cf.asOrganization`).
@@ -36,7 +40,33 @@ const DATACENTER_UNVERIFIED_DAILY_ACCOUNTS = 4;
  * users — only tightens unverified Free limits (`unverifiedLimit` / `isUnverifiedNetworkFull`,
  * grouping IPv6 by `/48`).
  */
-const DATACENTER_AS_ORG = /\b(?:digitalocean|hetzner|ovh|vultr|choopa|constant company|amazon data services|google cloud|linode|akamai connected cloud|frantech|buyvm|contabo|leaseweb|scaleway|online s\.a\.s|alibaba|aliyun|tencent cloud|hostinger|kamatera|upcloud|equinix|packet host|stark industries|aeza|colocrossing|racknerd|hyonix|clawcloud|hostwinds|ramnode|it7 networks|bandwagon|dmit|virmach|onlyservers|packet star)\b/i;
+const DATACENTER_AS_ORG = /\b(?:digitalocean|hetzner|ovh|vultr|choopa|constant company|amazon data services|google cloud|linode|akamai connected cloud|frantech|buyvm|contabo|leaseweb|scaleway|online s\.a\.s|alibaba|aliyun|tencent cloud|hostinger|kamatera|upcloud|equinix|packet host|stark industries|aeza|colocrossing|racknerd|hyonix|clawcloud|hostwinds|ramnode|it7 networks|bandwagon|dmit|virmach|onlyservers|packet star|oracle cloud|ionos|netcup|peg tech|velia\.net)\b/i;
+
+/**
+ * Pure VPS / cloud / hosting numeric ASNs (Cloudflare `request.cf.asn`) paired with
+ * `DATACENTER_AS_ORG` so org-name rebrands (e.g. Linode -> Akamai) never miss a pure host.
+ * Consumer VPN backbones (e.g. M247/Cloudflare WARP) and residential ISPs are intentionally omitted.
+ */
+const DATACENTER_ASNS = new Set<number>([
+  8560,   // IONOS SE
+  12876,  // Scaleway / Online S.A.S.
+  14061,  // DigitalOcean
+  16276,  // OVH
+  20473,  // Vultr / Choopa
+  24940,  // Hetzner
+  29066,  // velia.net
+  31898,  // Oracle Cloud
+  36352,  // ColoCrossing / RackNerd
+  44477,  // Stark Industries
+  47583,  // Hostinger
+  51167,  // Contabo
+  53667,  // FranTech / BuyVM
+  54600,  // Peg Tech
+  60781,  // LeaseWeb Netherlands
+  63949,  // Linode / Akamai Connected Cloud
+  197540, // netcup
+  210644, // Aeza
+]);
 
 /**
  * Budget single-tenant VPS hosts that routinely allocate an entire routed IPv6 `/48` (65,536 `/64`
@@ -51,8 +81,15 @@ function cfAsOrganization(request: Request): string {
   return typeof cf?.asOrganization === "string" ? cf.asOrganization.trim() : "";
 }
 
+function cfAsn(request: Request): number | null {
+  const cf = (request as Request & { cf?: { asn?: unknown } }).cf;
+  return typeof cf?.asn === "number" && Number.isInteger(cf.asn) && cf.asn > 0 ? cf.asn : null;
+}
+
 /** True when Cloudflare identifies the caller's ASN as a pure VPS/cloud/hosting datacenter. */
 export function isDatacenterAsn(request: Request): boolean {
+  const asn = cfAsn(request);
+  if (asn !== null && DATACENTER_ASNS.has(asn)) return true;
   const org = cfAsOrganization(request);
   return Boolean(org && DATACENTER_AS_ORG.test(org));
 }
@@ -86,6 +123,18 @@ export function normalizeIpPrefixString(raw: string): string | null {
 }
 
 /**
+ * Canonicalizes an IPv4 (or IPv4-mapped IPv6) address to its `/24` prefix (`v4:a.b.c.0/24`) for
+ * pure VPS/datacenter ASN grouping so proxy farms rotating adjacent IPs inside one hosting `/24`
+ * share a single unverified bucket. Returns null for native IPv6 or invalid addresses.
+ */
+export function normalizeIpPrefix24String(raw: string): string | null {
+  const normalized = normalizeIpPrefixString(raw);
+  if (!normalized || !normalized.startsWith("v4:")) return null;
+  const octets = normalized.slice(3).split(".");
+  return octets.length === 4 ? `v4:${octets[0]}.${octets[1]}.${octets[2]}.0/24` : null;
+}
+
+/**
  * Canonicalizes a native IPv6 address to its `/48` prefix (`v6:...::/48`) for VPS/datacenter ASN
  * grouping and blocking (a single VPS typically receives a routed `/48` = 65,536 `/64` subnets).
  * Returns null for IPv4, IPv4-mapped IPv6, or invalid addresses.
@@ -102,6 +151,10 @@ function rawClientIp(request: Request, env: Pick<CloudEnv, "SENTRY_ENVIRONMENT" 
 
 export function normalizeClientIpPrefix(request: Request, env: Pick<CloudEnv, "SENTRY_ENVIRONMENT" | "CLOUD_ENVIRONMENT">): string | null {
   return normalizeIpPrefixString(rawClientIp(request, env));
+}
+
+export function normalizeClientIpPrefix24(request: Request, env: Pick<CloudEnv, "SENTRY_ENVIRONMENT" | "CLOUD_ENVIRONMENT">): string | null {
+  return normalizeIpPrefix24String(rawClientIp(request, env));
 }
 
 export function normalizeClientIpPrefix48(request: Request, env: Pick<CloudEnv, "SENTRY_ENVIRONMENT" | "CLOUD_ENVIRONMENT">): string | null {
@@ -131,20 +184,41 @@ export async function clientPrefixHash(env: CloudEnv, request: Request) {
   return prefix ? workerKeyedHash(env, "ade-cloud-unverified-ip-v1", prefix) : null;
 }
 
+export async function clientPrefix24Hash(env: CloudEnv, request: Request) {
+  const prefix = normalizeClientIpPrefix24(request, env);
+  return prefix ? workerKeyedHash(env, "ade-cloud-unverified-ip-v1", prefix) : null;
+}
+
 export async function clientPrefix48Hash(env: CloudEnv, request: Request) {
   const prefix = normalizeClientIpPrefix48(request, env);
   return prefix ? workerKeyedHash(env, "ade-cloud-unverified-ip-v1", prefix) : null;
 }
 
 /**
- * Keyed hash of the caller's network prefix: IPv6 `/48` when on a pure VPS/datacenter ASN so
- * rotating across `/64` subnets inside one VPS allocation shares one bucket; IPv4 or IPv6 `/64`
- * everywhere else so residential ISPs keep per-household granularity.
+ * Keyed hash of the caller's network prefix for Free-network recording (`freeNetworks.ts`) and
+ * owner network blocks (`blocks.ts`): IPv6 `/48` when on a VPS `/48` ASN, and exact IPv4 `/32` or
+ * IPv6 `/64` everywhere else so `blockIp` always matches `isRequestIpBlocked`.
  */
 export async function effectiveClientPrefixHash(env: CloudEnv, request: Request, datacenter: boolean): Promise<string | null> {
   if (datacenter) {
     const hash48 = await clientPrefix48Hash(env, request);
     if (hash48) return hash48;
+  }
+  return clientPrefixHash(env, request);
+}
+
+/**
+ * Keyed hash of the caller's unverified-quota bucket (`unverifiedLimit` / `isUnverifiedNetworkFull`):
+ * IPv6 `/48` or IPv4 `/24` on pure VPS/datacenter ASNs so proxy/VPS farms rotating adjacent IPs
+ * inside one hosting block share a single unverified bucket; exact IPv4 `/32` or IPv6 `/64`
+ * everywhere else so residential ISPs and consumer VPNs keep per-IP granularity.
+ */
+export async function unverifiedBucketPrefixHash(env: CloudEnv, request: Request, datacenter: boolean): Promise<string | null> {
+  if (datacenter) {
+    const hash48 = await clientPrefix48Hash(env, request);
+    if (hash48) return hash48;
+    const hash24 = await clientPrefix24Hash(env, request);
+    if (hash24) return hash24;
   }
   return clientPrefixHash(env, request);
 }
@@ -165,7 +239,7 @@ export async function unverifiedLimit(
   kind: Operation,
   now: number,
   waitUntil?: CloudWaitUntil,
-  options?: { datacenter?: boolean; precomputedUnverified?: boolean },
+  options?: { datacenter?: boolean; vpsSlash48?: boolean; precomputedUnverified?: boolean },
 ) {
   const none = { refusal: null, soft: false };
   if (kind !== "free_model_turn") await noteFreeNetwork(env as GravityEnv, request, account, now);
@@ -174,10 +248,10 @@ export async function unverifiedLimit(
     : await isUnverifiedFreeAccount(env, account);
   if (!unverified) return none;
   const datacenter = options?.datacenter ?? isDatacenterAsn(request);
-  const vpsSlash48 = isVpsSlash48Asn(request);
+  const vpsSlash48 = options?.vpsSlash48 ?? isVpsSlash48Asn(request);
   const exactHash = await clientPrefixHash(env, request);
   const vps48Hash = vpsSlash48 ? await clientPrefix48Hash(env, request) : null;
-  let hash = await effectiveClientPrefixHash(env, request, datacenter);
+  let hash = await unverifiedBucketPrefixHash(env, request, datacenter);
   if (!hash) {
     logCloud("cloud.unverified_ip_missing", { operation: kind });
     // A single shared bucket bounds missing or malformed IPs even during open enrollment.
@@ -227,7 +301,7 @@ export async function unverifiedLimit(
 
 /**
  * Read-only check of whether this request's network has already hit the unverified hard limit
- * (20+ unverified accounts in 24h on residential IPs, 4+ on datacenter ASNs, or > hourly Free
+ * (20+ unverified accounts in 24h on residential IPs, 2+ on datacenter ASNs, or > hourly Free
  * Models cap on one IP/prefix). Writes nothing.
  */
 export async function isUnverifiedNetworkFull(
@@ -241,7 +315,7 @@ export async function isUnverifiedNetworkFull(
   const vpsSlash48 = isVpsSlash48Asn(request);
   const exactHash = await clientPrefixHash(env, request);
   const vps48Hash = vpsSlash48 ? await clientPrefix48Hash(env, request) : null;
-  const hash = (await effectiveClientPrefixHash(env, request, datacenter)) ?? (await workerKeyedHash(env, "ade-cloud-unverified-ip-v1", "unknown"));
+  const hash = (await unverifiedBucketPrefixHash(env, request, datacenter)) ?? (await workerKeyedHash(env, "ade-cloud-unverified-ip-v1", "unknown"));
   const hour = Math.floor(now / HOUR);
   const domainBlockStmt = exactHash && vps48Hash && vps48Hash !== exactHash
     ? env.DB.prepare(`
