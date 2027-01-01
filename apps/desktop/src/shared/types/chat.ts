@@ -3221,6 +3221,8 @@ export type AgentChatEvent =
        * before ADE recorded it, and when the pre-turn snapshot failed.
        */
       dirtyAtStart?: string[];
+      /** Completed after another turn opened. Protect peers' edits without extending this chat's rewind range. */
+      lateForRewind?: true;
     }
   | {
       /**

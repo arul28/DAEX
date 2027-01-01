@@ -763,26 +763,64 @@ describe("createAgentChatService", () => {
       expect(sessionService.setHeadShaStart).toHaveBeenLastCalledWith(session.id, "lane-1-sha");
     });
 
-    it("does not wait for the best-effort HEAD lookup before creating a chat", async () => {
-      let finishGit!: (result: { stdout: string; stderr: string; exitCode: number }) => void;
-      vi.mocked(runGit).mockImplementation(() => new Promise<Awaited<ReturnType<typeof runGit>>>((resolve) => {
-        finishGit = resolve;
-      }));
+    it.each(["close", "reopen"])("creates a chat without waiting for HEAD and saves the result after %s", async (scenario) => {
+      const lookup = Promise.withResolvers<Awaited<ReturnType<typeof runGit>>>();
+      let started = false;
+      const cwd = fs.realpathSync(tmpRoot);
+      await vi.mocked(runGit).withImplementation(async (args, options) => {
+        if (!started && options.cwd === cwd && args.join(" ") === "rev-parse HEAD") {
+          started = true;
+          return lookup.promise;
+        }
+        return { stdout: "end-head", stderr: "", exitCode: 0 };
+      }, async () => {
+        const { service, sessionService } = createService();
+        const session = await service.createSession({
+          laneId: "lane-1",
+          provider: "opencode",
+          model: "",
+          modelId: "opencode/anthropic/claude-sonnet-5",
+        });
 
-      const { service, sessionService } = createService();
-      const session = await service.createSession({
-        laneId: "lane-1",
-        provider: "opencode",
-        model: "",
-        modelId: "opencode/anthropic/claude-sonnet-5",
+        expect(session.id).toBeTruthy();
+        expect(sessionService.setHeadShaStart).not.toHaveBeenCalled();
+
+        await vi.waitFor(() => expect(started).toBe(true));
+        await service.dispose({ sessionId: session.id });
+        expect(sessionService.setHeadShaEnd).toHaveBeenCalledWith(session.id, "end-head");
+        if (scenario === "reopen") await service.resumeSession({ sessionId: session.id });
+        lookup.resolve({ stdout: "lane-1-sha\n", stderr: "", exitCode: 0 });
+        await vi.waitFor(() => {
+          expect(sessionService.setHeadShaStart).toHaveBeenCalledWith(session.id, "lane-1-sha");
+        });
       });
+    });
 
-      expect(session.id).toBeTruthy();
-      expect(sessionService.setHeadShaStart).not.toHaveBeenCalled();
-
-      finishGit({ stdout: "lane-1-sha\n", stderr: "", exitCode: 0 });
-      await vi.waitFor(() => {
-        expect(sessionService.setHeadShaStart).toHaveBeenCalledWith(session.id, "lane-1-sha");
+    it("keeps a refreshed identity baseline when the creation lookup finishes last", async () => {
+      const first = Promise.withResolvers<Awaited<ReturnType<typeof runGit>>>();
+      const cwd = fs.realpathSync(tmpRoot);
+      let started = false;
+      await vi.mocked(runGit).withImplementation(async (args, options) => {
+        if (!started && options.cwd === cwd && args.join(" ") === "rev-parse HEAD") {
+          started = true;
+          return first.promise;
+        }
+        return { stdout: "new-head", stderr: "", exitCode: 0 };
+      }, async () => {
+        const { service, sessionService } = createService();
+        const session = await service.createSession({
+          laneId: "lane-1",
+          provider: "opencode",
+          model: "",
+          modelId: "opencode/anthropic/claude-sonnet-5",
+          identityKey: "cto",
+        });
+        await vi.waitFor(() => expect(started).toBe(true));
+        await service.ensureIdentitySession({ identityKey: "cto", laneId: "lane-2" });
+        await vi.waitFor(() => expect(sessionService.setHeadShaStart).toHaveBeenCalledWith(session.id, "new-head"));
+        first.resolve({ stdout: "old-head", stderr: "", exitCode: 0 });
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(sessionService.setHeadShaStart).toHaveBeenCalledTimes(1);
       });
     });
 
